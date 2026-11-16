@@ -527,7 +527,22 @@ math_filter(const nir_instr *instr, UNUSED const void *data)
        alu->def.bit_size == 16)
       return true;
    return alu->def.bit_size == 32 &&
-          (alu->op == nir_op_iabs || alu->op == nir_op_fsin || alu->op == nir_op_fcos);
+          (alu->op == nir_op_iabs || alu->op == nir_op_fsin || alu->op == nir_op_fcos ||
+           alu->op == nir_op_fsin_agx);
+}
+
+/* fsin_agx consumes a quadrant angle in [0, 4), already reduced by the AGX
+ * sincos lowering. Fold it into the [-1, 1] domain of fsin_factor_agx.
+ */
+static nir_def *
+lower_fsin_agx(nir_builder *b, nir_def *q)
+{
+   nir_def *folded = nir_bcsel(
+      b, nir_flt_imm(b, q, 1.0f), q,
+      nir_bcsel(b, nir_flt_imm(b, q, 3.0f),
+                nir_fsub(b, nir_imm_float(b, 2.0f), q),
+                nir_fadd_imm(b, q, -4.0f)));
+   return nir_fmul(b, folded, nir_fsin_factor_agx(b, folded));
 }
 
 /* Round to nearest, then step one ulp toward zero if that rounded away. */
@@ -578,6 +593,8 @@ lower_math(nir_builder *b, nir_instr *instr, UNUSED void *data)
          components[i] = nir_f2f16(b, wide);
       } else if (alu->op == nir_op_iabs) {
          components[i] = nir_imax(b, x, nir_ineg(b, x));
+      } else if (alu->op == nir_op_fsin_agx) {
+         components[i] = lower_fsin_agx(b, x);
       } else {
          components[i] = lower_sincos(b, x, alu->op == nir_op_fcos);
       }

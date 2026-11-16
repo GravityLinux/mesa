@@ -1097,11 +1097,8 @@ hk_apple9_draw_impl(struct hk_cmd_buffer *cmd, uint32_t draw_id,
     * agreement with the fragment launch, including a pre-existing query CS.
     */
    if (!gfx->render.tilebuffer.nr_samples && dyn->ms.rasterization_samples) {
-      gfx->render.tilebuffer.nr_samples = dyn->ms.rasterization_samples;
-      gfx->render.tilebuffer.sample_size_B = ALIGN_POT(
-         agx_apple9_tile_sample_bytes(0, dyn->ms.rasterization_samples), 8);
-      gfx->render.tilebuffer.tile_size =
-         dyn->ms.rasterization_samples == 4 ? 32 * 16 : 32 * 32;
+      gfx->render.tilebuffer = agx_apple9_build_tilebuffer_layout(
+         NULL, 0, dyn->ms.rasterization_samples, gfx->render.tilebuffer.layered);
    }
    pipeline.samples = MAX2(gfx->render.tilebuffer.nr_samples, 1);
    for (unsigned rt = 0; rt < gfx->render.color_att_count; ++rt) {

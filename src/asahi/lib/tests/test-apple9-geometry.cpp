@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: MIT
  */
 
-#include "asahi/lib/agx_apple9.h"
+#include "agx_apple9.h"
 
 #include <gtest/gtest.h>
 #include <cstring>

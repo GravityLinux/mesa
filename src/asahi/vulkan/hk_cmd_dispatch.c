@@ -349,6 +349,7 @@ hk_apple9_upload_textures(struct hk_cmd_buffer *cmd,
    struct hk_graphics_state *gfx = &cmd->state.gfx;
    struct vk_dynamic_graphics_state *dyn = &cmd->vk.dynamic_graphics_state;
    uint32_t line_stipple = hk_apple9_line_stipple_word(dyn, lines);
+   uint32_t depth_never = gfx->descriptors.root.draw.force_never_in_shader;
    float viewports[AGX_APPLE9_VIEWPORT_TABLE_COUNT][4];
    hk_apple9_viewport_table(dyn, viewports);
    struct agx_apple9_polygon_point_params polygon_points;
@@ -360,6 +361,7 @@ hk_apple9_upload_textures(struct hk_cmd_buffer *cmd,
                sizeof(gfx->apple9_sysvals_blend_constants)) &&
        gfx->apple9_sysvals_color_write_enables == dyn->cb.color_write_enables &&
        gfx->apple9_sysvals_positions == gfx->apple9_sample_positions &&
+       gfx->apple9_sysvals_depth_never == depth_never &&
        gfx->apple9_sysvals_first_fan == first_fan &&
        gfx->apple9_sysvals_line_stipple == line_stipple &&
        !memcmp(gfx->apple9_sysvals_viewports, viewports, sizeof(viewports))) {
@@ -374,6 +376,7 @@ hk_apple9_upload_textures(struct hk_cmd_buffer *cmd,
           &enables, sizeof(enables));
    memcpy((uint8_t *)info + AGX_APPLE9_SAMPLE_POSITIONS_OFFSET,
           &gfx->apple9_sample_positions, sizeof(uint32_t));
+   memcpy(info + AGX_APPLE9_DEPTH_NEVER_OFFSET, &depth_never, sizeof(depth_never));
    uint32_t fan = first_fan;
    memcpy((uint8_t *)info + AGX_APPLE9_FIRST_FAN_OFFSET, &fan, sizeof(fan));
    memcpy((uint8_t *)info + AGX_APPLE9_LINE_STIPPLE_OFFSET, &line_stipple,
@@ -392,6 +395,7 @@ hk_apple9_upload_textures(struct hk_cmd_buffer *cmd,
           sizeof(gfx->apple9_sysvals_blend_constants));
    gfx->apple9_sysvals_color_write_enables = dyn->cb.color_write_enables;
    gfx->apple9_sysvals_positions = gfx->apple9_sample_positions;
+   gfx->apple9_sysvals_depth_never = depth_never;
    gfx->apple9_sysvals_first_fan = first_fan;
    gfx->apple9_sysvals_line_stipple = line_stipple;
    memcpy(gfx->apple9_sysvals_viewports, viewports, sizeof(viewports));

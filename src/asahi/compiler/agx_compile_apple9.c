@@ -308,6 +308,20 @@ apple9_lower_memory_pack(nir_builder *b, nir_alu_instr *alu, void *data)
    nir_def *value;
    b->cursor = nir_before_instr(&alu->instr);
    switch (alu->op) {
+   case nir_op_ubfe:
+   case nir_op_ibfe: {
+      /* SM5 masks both controls to five bits and clips at bit 32. A zero
+       * width returns zero, rather than a shift by 32 wrapping to zero. */
+      nir_def *source = nir_ssa_for_alu_src(b, alu, 0);
+      nir_def *offset = nir_iand_imm(b, nir_ssa_for_alu_src(b, alu, 1), 31);
+      nir_def *bits = nir_umin(b,
+         nir_iand_imm(b, nir_ssa_for_alu_src(b, alu, 2), 31),
+         nir_isub(b, nir_imm_int(b, 32), offset));
+      value = alu->op == nir_op_ibfe
+         ? nir_ibitfield_extract(b, source, offset, bits)
+         : nir_ubitfield_extract(b, source, offset, bits);
+      break;
+   }
    case nir_op_bit_count:
    case nir_op_ufind_msb:
    case nir_op_bitfield_reverse: {
@@ -5323,8 +5337,8 @@ apple9_lower_global_address_pair(nir_builder *b, nir_intrinsic_instr *intr,
 
 /* Keep native binary16 arithmetic, comparisons and special functions.
  * Remaining composite math keeps the common FP32 expansion. */
-static unsigned
-apple9_float_alu_width(const nir_instr *instr, void *data)
+unsigned
+agx_apple9_alu_width(const nir_instr *instr, void *data)
 {
    if (instr->type != nir_instr_type_alu)
       return 0;
@@ -5527,7 +5541,7 @@ apple9_legalize_buffer_accesses(nir_shader *nir)
                        nir_metadata_control_flow, NULL);
    nir_shader_alu_pass(nir, apple9_lower_half_conversion,
                        nir_metadata_control_flow, NULL);
-   nir_lower_bit_size(nir, apple9_float_alu_width, NULL);
+   nir_lower_bit_size(nir, agx_apple9_alu_width, NULL);
    /* The shared zero/scratch-page ABI also applies to software geometry.
     * Resolve its pointer intrinsics before splitting 64-bit addresses. */
    agx_nir_lower_sink_address(nir);
@@ -5591,7 +5605,7 @@ apple9_legalize_buffer_accesses(nir_shader *nir)
    if (nir_lower_pack(nir) |
        nir_shader_alu_pass(nir, apple9_lower_memory_pack,
                            nir_metadata_control_flow, NULL) |
-       nir_lower_bit_size(nir, apple9_float_alu_width, NULL)) {
+       nir_lower_bit_size(nir, agx_apple9_alu_width, NULL)) {
       nir_opt_constant_folding(nir);
       nir_opt_copy_prop(nir);
       nir_opt_cse(nir);
@@ -8704,7 +8718,8 @@ apple9_lower_coverage_sysval(nir_builder *b, nir_intrinsic_instr *intr, void *da
     */
    if (intr->intrinsic == nir_intrinsic_load_helper_invocation) {
       b->cursor = nir_before_instr(&intr->instr);
-      nir_def_replace(&intr->def, nir_build_lowered_load_helper_invocation(b));
+      nir_def *coverage = nir_iand_imm(b, nir_load_sample_mask_in(b), 0xf);
+      nir_def_replace(&intr->def, nir_ieq_imm(b, coverage, 0));
       return true;
    }
    if (intr->intrinsic != nir_intrinsic_load_shader_part_tests_zs_agx)
@@ -9648,7 +9663,7 @@ apple9_collect_color(nir_shader *nir, bool dual_source_by_location)
    nir_function_impl *impl = nir_shader_get_entrypoint(nir);
    nir_builder b = nir_builder_create(impl);
    nir_variable *color[9] = {0};
-   nir_variable *depth = NULL, *sample_mask = NULL;
+   nir_variable *depth = NULL, *stencil = NULL, *sample_mask = NULL;
    nir_foreach_block(block, impl) {
       nir_foreach_instr_safe(instr, block) {
          if (instr->type != nir_instr_type_intrinsic)
@@ -9669,6 +9684,15 @@ apple9_collect_color(nir_shader *nir, bool dual_source_by_location)
                depth = nir_local_variable_create(impl, glsl_float_type(), "depth");
             b.cursor = nir_before_instr(instr);
             nir_store_var(&b, depth, intr->src[0].ssa, 1);
+            nir_instr_remove(instr);
+            continue;
+         }
+         if (intr->intrinsic == nir_intrinsic_store_output &&
+             nir_intrinsic_io_semantics(intr).location == FRAG_RESULT_STENCIL) {
+            if (!stencil)
+               stencil = nir_local_variable_create(impl, glsl_uint_type(), "stencil");
+            b.cursor = nir_before_instr(instr);
+            nir_store_var(&b, stencil, intr->src[0].ssa, 1);
             nir_instr_remove(instr);
             continue;
          }
@@ -9706,6 +9730,15 @@ apple9_collect_color(nir_shader *nir, bool dual_source_by_location)
          nir_instr_remove(instr);
       }
    }
+   if (nir->info.writes_memory && !nir->info.fs.early_fragment_tests &&
+       !(nir->info.outputs_written &
+         (BITFIELD64_BIT(FRAG_RESULT_DEPTH) |
+          BITFIELD64_BIT(FRAG_RESULT_STENCIL)))) {
+      /* Finalize tests after every memory side effect and before colour,
+       * including when a preceding real demote would otherwise test early. */
+      b.cursor = nir_after_impl(impl);
+      nir_demote_samples(&b, nir_imm_intN_t(&b, 0, 16));
+   }
    if (sample_mask) {
       b.cursor = nir_after_impl(impl);
       nir_store_output(&b, nir_load_var(&b, sample_mask), nir_imm_int(&b, 0),
@@ -9717,6 +9750,12 @@ apple9_collect_color(nir_shader *nir, bool dual_source_by_location)
       nir_store_output(&b, nir_load_var(&b, depth), nir_imm_int(&b, 0),
          .write_mask = 1, .src_type = nir_type_float32,
          .io_semantics = {.location = FRAG_RESULT_DEPTH, .num_slots = 1});
+   }
+   if (stencil) {
+      b.cursor = nir_after_impl(impl);
+      nir_store_output(&b, nir_load_var(&b, stencil), nir_imm_int(&b, 0),
+         .write_mask = 1, .src_type = nir_type_uint32,
+         .io_semantics = {.location = FRAG_RESULT_STENCIL, .num_slots = 1});
    }
    /* Collect the dual-source value first, then location 0 before the other
     * render targets so alpha-to-coverage precedes every tile store.
@@ -10283,8 +10322,8 @@ apple9_lower_vertex_input(nir_builder *b, nir_intrinsic_instr *intr, void *data)
       } else {
          stride = nir_imm_int(b, lower->layout->stride[attribute]);
       }
-      offset64 = nir_iadd_imm(b, nir_imul(b, index64, nir_u2u64(b, stride)),
-                              lower->layout->offset[attribute]);
+      nir_def *product = nir_imul(b, index64, nir_u2u64(b, stride));
+      offset64 = nir_iadd_imm(b, product, lower->layout->offset[attribute]);
       /* Robust vertex input treats a whole attribute as out of bounds when
        * any byte of it is. Such an attribute reads the zero sink instead of
        * its buffer, so every component loads unconditionally.
@@ -10300,6 +10339,18 @@ apple9_lower_vertex_input(nir_builder *b, nir_intrinsic_instr *intr, void *data)
       if (!unbounded) {
          nir_def *end = nir_iadd_imm(b, offset64, desc->block.bits / 8);
          nir_def *valid = nir_uge(b, buffer_size, end);
+         /* The widened instance sum has at most 33 bits. Carry from the
+          * high 32-bit product therefore detects every 64-bit multiply
+          * overflow without introducing a 128-bit arithmetic operation. */
+         nir_def *high = nir_umul_high(b, nir_u2u32(b, index64), stride);
+         nir_def *extra = nir_imul(b,
+            nir_u2u32(b, nir_ushr_imm(b, index64, 32)), stride);
+         valid = nir_iand(b, valid, nir_uge(b, nir_iadd(b, high, extra), high));
+         valid = nir_iand(b, valid, nir_uge(b, offset64, product));
+         valid = nir_iand(b, valid, nir_uge(b, end, offset64));
+         nir_def *last_address =
+            nir_iadd(b, buffer_address, nir_iadd_imm(b, end, -1));
+         valid = nir_iand(b, valid, nir_uge(b, last_address, buffer_address));
          buffer_address = nir_bcsel(b, valid, buffer_address,
                                     nir_load_ro_sink_address_poly(b));
          offset64 = nir_bcsel(b, valid, offset64, nir_imm_int64(b, 0));
@@ -11102,6 +11153,48 @@ static nir_def *apple9_pack_color(nir_builder *b, enum pipe_format format,
                                   nir_def *color);
 
 static bool
+apple9_mask_early_color(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   nir_variable *mask = data;
+   b->cursor = nir_before_instr(&intr->instr);
+   if (intr->intrinsic == nir_intrinsic_demote_samples) {
+      /* Early tests already updated Z/S. A later demote only masks colour. */
+      nir_store_var(b, mask, nir_iand(b, nir_load_var(b, mask),
+         nir_inot(b, nir_u2u16(b, intr->src[0].ssa))), 1);
+      nir_instr_remove(&intr->instr);
+      return true;
+   }
+   if (intr->intrinsic == nir_intrinsic_store_local_pixel_agx) {
+      nir_src_rewrite(&intr->src[1], nir_iand(b, intr->src[1].ssa,
+         nir_u2uN(b, nir_load_var(b, mask), intr->src[1].ssa->bit_size)));
+      return true;
+   }
+   return false;
+}
+
+static bool
+apple9_preserve_never_color(nir_builder *b, nir_intrinsic_instr *intr,
+                            UNUSED void *data)
+{
+   if (intr->intrinsic != nir_intrinsic_store_local_pixel_agx)
+      return false;
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def *never = nir_load_ubo(
+      b, 1, 32, nir_imm_int(b, AGX_APPLE9_GRAPHICS_SYSVAL_BINDING),
+      nir_imm_int(b, AGX_APPLE9_DEPTH_NEVER_OFFSET),
+      .align_mul = 4, .range_base = AGX_APPLE9_DEPTH_NEVER_OFFSET, .range = 4);
+   nir_def *color = intr->src[0].ssa;
+   nir_push_if(b, nir_ine_imm(b, never, 0));
+   nir_def *old = nir_load_local_pixel_agx(
+      b, intr->num_components, 32, intr->src[1].ssa,
+      .base = nir_intrinsic_base(intr), .format = nir_intrinsic_format(intr));
+   nir_push_else(b, NULL);
+   nir_pop_if(b, NULL);
+   nir_src_rewrite(&intr->src[0], nir_if_phi(b, old, color));
+   return true;
+}
+
+static bool
 apple9_compile_graphics(nir_shader *nir, struct agx_shader_part *out,
                         const struct agx_apple9_vertex_layout *layout,
                         const struct agx_apple9_varying_layout *producer,
@@ -11227,6 +11320,10 @@ apple9_compile_graphics(nir_shader *nir, struct agx_shader_part *out,
     * masked regions with one backedge before instruction selection. */
    nir_lower_continue_constructs(nir);
    if (nir->info.stage == MESA_SHADER_FRAGMENT) {
+      nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
+      if (nir->info.writes_memory)
+         nir_lower_helper_writes(nir, true);
+      nir_lower_is_helper_invocation(nir);
       apple9_collect_color(nir, blend && blend[0].dual_source_by_location);
       nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
       /* Opaque visibility can discard earlier fragments for the whole pixel.
@@ -11308,6 +11405,15 @@ apple9_compile_graphics(nir_shader *nir, struct agx_shader_part *out,
       }
       nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
       agx_nir_lower_discard_zs_emit(nir);
+      if (nir->info.fs.early_fragment_tests && nir->info.fs.uses_discard) {
+         nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+         nir_builder b = nir_builder_at(nir_before_impl(impl));
+         nir_variable *mask =
+            nir_local_variable_create(impl, glsl_uint16_t_type(), "early color mask");
+         nir_store_var(&b, mask, nir_imm_intN_t(&b, 0xff, 16), 1);
+         nir_shader_intrinsics_pass(nir, apple9_mask_early_color,
+                                    nir_metadata_control_flow, mask);
+      }
       agx_nir_lower_monolithic_msaa(nir, samples);
       if (samples == 1 && blend && blend[0].clamp_early_depth &&
           nir->info.fs.early_fragment_tests) {
@@ -11315,6 +11421,10 @@ apple9_compile_graphics(nir_shader *nir, struct agx_shader_part *out,
                                     nir_metadata_control_flow, (void *)blend);
       }
       apple9_preserve_demotions(nir);
+      if (nir->info.writes_memory && !nir->info.fs.early_fragment_tests) {
+         nir_shader_intrinsics_pass(nir, apple9_preserve_never_color,
+                                    nir_metadata_none, NULL);
+      }
       nir_lower_vars_to_ssa(nir);
       nir_lower_all_phis_to_scalar(nir);
       nir_shader_intrinsics_pass(nir, apple9_lower_coverage_sysval,

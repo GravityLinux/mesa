@@ -356,6 +356,8 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
    if (!dev)
       return vk_error(pdev, VK_ERROR_OUT_OF_HOST_MEMORY);
 
+   hk_apple9_softfp64_init(&dev->softfp64);
+
    struct vk_device_dispatch_table dispatch_table;
 
    /* For secondary command buffer support, overwrite any command entrypoints
@@ -630,6 +632,7 @@ fail_fd:
 fail_init:
    vk_device_finish(&dev->vk);
 fail_alloc:
+   hk_apple9_softfp64_finish(&dev->softfp64);
    vk_free(&dev->vk.alloc, dev);
    return result;
 }
@@ -643,6 +646,7 @@ hk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
       return;
 
    hk_apple9_precompile_finish(dev);
+   hk_apple9_softfp64_finish(&dev->softfp64);
    hk_device_finish_meta(dev);
    hk_apple9_variants_finish(dev);
    hk_apple9_bodies_finish(dev);

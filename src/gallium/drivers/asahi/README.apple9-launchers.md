@@ -224,11 +224,15 @@ Unused low bits of the publication word are zero. Graphics requires compiler
 publication metadata; there is no external prolog or library-default fallback.
 
 The allocation interface accepts zero or power-of-two threadgroup-memory
-sizes from 128 through 16384 bytes. The allocation operand spans three bytes;
-the 16384-byte size sets bit 0 of the third byte. Zero emits the
+sizes from 128 through 32768 bytes, matching `AGX_APPLE9_MAX_SHARED_BYTES`.
+The allocation operand spans three bytes: 16384 sets bit 0 of the third byte
+and 32768 sets bit 1. Zero emits the
 source-generated zero-size allocation form. The compiler lowers aligned 32-bit
 shared accesses and workgroup barriers, rounding the shader's allocation to
-one of those sizes. A shared resource occupies its own argument root with value
+one of those sizes. The low word carries `(bytes << 2) | 0x80`; the third byte
+carries `bytes >> 14`, so it is not limited to the old 16-bit encoding.
+A shared resource
+occupies its own argument root with value
 `0x80000000`; it has no external-buffer read/write hazard. Native probes cover
 multiple arrays, one through three buffer bindings, and partial workgroups.
 Vulkan full-range neighbor exchange also covers 2, 4, 8, and 16 KiB allocations
@@ -304,7 +308,7 @@ compiler's fragment completion model, including discard with spills.
   independent zero/one controls; the combined source encoding leaves them zero.
 - The names of individual allocation-mode bits are unresolved. The supported
   tile/sample combinations and compute allocation sizes are empirical bounds.
-  Larger allocations and shared operations beyond aligned 32-bit loads/stores
+  Allocations above 8192 bytes and shared operations beyond aligned 32-bit loads/stores
   and workgroup barriers remain unsupported.
 - Direct entry using roots, loads, frame, transfers and a branch alone timed
   out. The successful setup protocol is consistent with deferred stage

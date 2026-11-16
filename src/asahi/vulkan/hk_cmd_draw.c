@@ -1179,20 +1179,12 @@ hk_CmdBeginRendering(VkCommandBuffer commandBuffer,
    /* For now, we force layered=true since it makes compatibility problems way
     * easier.
     */
-   render->tilebuffer = agx_build_tilebuffer_layout(
-      formats, render->color_att_count, render->tilebuffer.nr_samples, true);
-
    if (agx_is_apple9(&hk_cmd_buffer_device(cmd)->dev)) {
-      unsigned bytes = 0;
-      for (unsigned rt = 0; rt < render->color_att_count; ++rt) {
-         render->tilebuffer._offset_B[rt] = bytes;
-         bytes += 4 * agx_apple9_color_words(formats[rt]);
-         render->tilebuffer.spilled[rt] = false;
-      }
-      render->tilebuffer.sample_size_B = ALIGN_POT(
-         agx_apple9_tile_sample_bytes(bytes, render->tilebuffer.nr_samples), 8);
-      render->tilebuffer.tile_size = render->tilebuffer.nr_samples == 4
-                                       ? 32 * 16 : 32 * 32;
+      render->tilebuffer = agx_apple9_build_tilebuffer_layout(
+         formats, render->color_att_count, render->tilebuffer.nr_samples, true);
+   } else {
+      render->tilebuffer = agx_build_tilebuffer_layout(
+         formats, render->color_att_count, render->tilebuffer.nr_samples, true);
    }
 
    if (cmd->feedback_decompress) {
@@ -3002,6 +2994,11 @@ hk_apple9_needs_index_copy(struct hk_cmd_buffer *cmd, struct agx_draw draw)
        draw.index_buffer - dev->dev.shader_base >= (1ull << 32) ||
        draw.index_buffer_range_B >
           (1ull << 32) - (draw.index_buffer - dev->dev.shader_base))
+      return true;
+
+   /* Subtracting firstIndex from the hardware range must not underflow. */
+   if (!agx_is_indirect(draw.b) &&
+       ((uint64_t)draw.start << draw.index_size) > draw.index_buffer_range_B)
       return true;
 
    if (!((draw.index_buffer + draw.index_buffer_range_B) & 3))

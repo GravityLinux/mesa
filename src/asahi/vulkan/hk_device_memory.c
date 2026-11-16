@@ -184,14 +184,21 @@ hk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
    }
 
    /* Sparse buffers use a read-only shadow of their backing memory. Devices
-    * without sparse residency never access it; in particular, rebinding a
-    * cached BO's shadow is rejected by the experimental Apple9 kernel.
+    * without sparse residency never access it. Cached and imported BOs keep
+    * the mapping, so bind once per BO even with concurrent imports.
     */
    if (pdev->vk.supported_features.sparseResidencyBuffer &&
        !(mem->bo->flags & AGX_BO_LOW_VA)) {
-      int ret = agx_bo_bind(&dev->dev, mem->bo,
-                         agx_rw_addr_to_ro(&dev->dev, mem->bo->va->addr),
-                         mem->bo->size, 0, DRM_ASAHI_BIND_READ);
+      pthread_mutex_lock(&dev->dev.bo_map_lock);
+      int ret = 0;
+      if (!mem->bo->sparse_ro_mapped) {
+         ret = agx_bo_bind(&dev->dev, mem->bo,
+                           agx_rw_addr_to_ro(&dev->dev, mem->bo->va->addr),
+                           mem->bo->size, 0, DRM_ASAHI_BIND_READ);
+         if (!ret)
+            mem->bo->sparse_ro_mapped = true;
+      }
+      pthread_mutex_unlock(&dev->dev.bo_map_lock);
       if (ret) {
          agx_bo_unreference(&dev->dev, mem->bo);
          result = vk_error(dev, VK_ERROR_UNKNOWN);

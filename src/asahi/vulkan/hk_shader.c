@@ -329,6 +329,7 @@ hk_get_spirv_options(struct vk_physical_device *vk_pdev,
       .phys_ssbo_addr_format = nir_address_format_64bit_global,
       .ubo_addr_format = hk_buffer_addr_format(rs->uniform_buffers),
       .shared_addr_format = nir_address_format_32bit_offset,
+      .require_cmat_memory_access_none_or_aligned = agx_is_apple9(&pdev->dev),
       .min_ssbo_alignment = hk_min_ssbo_alignment(&pdev->dev),
       .min_ubo_alignment = HK_MIN_UBO_ALIGNMENT,
    };
@@ -457,6 +458,15 @@ static void
 hk_preprocess_nir(struct vk_physical_device *vk_pdev, nir_shader *nir,
                   UNUSED const struct vk_pipeline_robustness_state *rs)
 {
+   struct hk_physical_device *pdev =
+      container_of(vk_pdev, struct hk_physical_device, vk);
+   /* Library and cooperative-matrix lowering are fallible and need the
+    * device. Preserve their original operations until compile-group entry. */
+   if (agx_is_apple9(&pdev->dev) &&
+       ((nir->info.stage == MESA_SHADER_COMPUTE &&
+         nir->info.cs.has_cooperative_matrix) || hk_apple9_nir_uses_double(nir)))
+      return;
+
    hk_preprocess_nir_internal(vk_pdev, nir);
    /* Only compute dispatches have a base workgroup. */
    nir_lower_compute_system_values_options csv_options = {
@@ -5126,14 +5136,15 @@ hk_apple9_texture_bindings(nir_shader *nir)
    return true;
 }
 
-/* An early depth/stencil test updates the attachment before the fragment
- * shader runs, and the shader's input-attachment reads then observe this
- * fragment's own write. With a depth/stencil feedback loop, export the
- * interpolated depth at the end instead, so the test follows those reads. */
+/* Feedback reads and observable memory writes must precede late depth/stencil
+ * tests. Export interpolated depth at the end when the shader does not already
+ * export it. The clamp pass can then force a NEVER comparison to fail without
+ * losing the memory writes, even without a depth/stencil feedback loop. */
 static void
-hk_apple9_late_zs(nir_shader *nir)
+hk_apple9_late_zs(nir_shader *nir, bool zs_self_dep)
 {
-   if (nir->info.fs.early_fragment_tests ||
+   if ((!zs_self_dep && !nir->info.writes_memory) ||
+       nir->info.fs.early_fragment_tests ||
        (nir->info.outputs_written & BITFIELD64_BIT(FRAG_RESULT_DEPTH)))
       return;
    nir_function_impl *impl = nir_shader_get_entrypoint(nir);
@@ -7683,9 +7694,8 @@ hk_apple9_compile_graphics_path(struct hk_device *dev, uint32_t count,
              * merging unless the shader itself requires disabling it. */
             bool tri_merging = true;
             if (!nir->info.internal) {
-               if (key.zs_self_dep)
-                  hk_apple9_late_zs(nir);
                nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
+               hk_apple9_late_zs(nir, key.zs_self_dep);
                tri_merging = !nir->info.uses_wide_subgroup_intrinsics &&
                              !nir->info.fs.needs_coarse_quad_helper_invocations &&
                              !nir->info.writes_memory &&
@@ -9207,6 +9217,7 @@ hk_compile_shaders_timed(struct vk_device *vk_dev, uint32_t shader_count,
    agx_timeline_emit(100, 103, 0, shader_count, 0, 0, 0, 0, 0, 0);
    struct hk_device *dev = container_of(vk_dev, struct hk_device, vk);
    nir_shader *shaders[shader_count];
+   const char *deferred_reason = NULL;
 
    /* Lower shaders, notably lowering I/O. This is a prerequisite for
     * intershader optimization.
@@ -9223,6 +9234,19 @@ hk_compile_shaders_timed(struct vk_device *vk_dev, uint32_t shader_count,
       const bool is_multiview = state && state->mv->view_mask != 0;
       enum hk_feature_key hk_features = hk_make_feature_key(features);
       nir_shader *nir = info->nir;
+
+      const bool cooperative_matrix =
+         nir->info.stage == MESA_SHADER_COMPUTE &&
+         nir->info.cs.has_cooperative_matrix;
+      if (agx_is_apple9(&dev->dev) &&
+          (cooperative_matrix || hk_apple9_nir_uses_double(nir))) {
+         if (cooperative_matrix &&
+             !agx_nir_lower_apple9_cooperative_matrix(nir, 32, &deferred_reason))
+            goto fail_deferred;
+         if (!hk_apple9_lower_softfp64(&dev->softfp64, nir, &deferred_reason))
+            goto fail_deferred;
+         hk_preprocess_nir(dev->vk.physical, nir, info->robustness);
+      }
 
       hk_lower_nir(dev, nir, info->robustness, is_multiview,
                    info->set_layout_count, info->set_layouts, hk_features);
@@ -9292,6 +9316,13 @@ hk_compile_shaders_timed(struct vk_device *vk_dev, uint32_t shader_count,
    }
 
    return VK_SUCCESS;
+
+fail_deferred:
+   for (uint32_t i = 0; i < shader_count; i++)
+      ralloc_free(infos[i].nir);
+   memset(shaders_out, 0, shader_count * sizeof(*shaders_out));
+   return vk_errorf(dev, VK_ERROR_FEATURE_NOT_PRESENT,
+                    "Apple9 deferred lowering failed: %s", deferred_reason);
 }
 
 static VkResult

@@ -117,6 +117,8 @@ if with_tests
         'tests/test-border.cpp',
         'tests/test-apple9-cdm.cpp',
         'tests/test-apple9-launch-template.cpp',
+        'tests/test-apple9-launch.cpp',
+        'tests/test-apple9-geometry.cpp',
         'tests/test-tilebuffer.cpp',
         'tests/test-primitive-count.cpp',
         'tests/test-poly-indirect-size.cpp',

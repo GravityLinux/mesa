@@ -234,6 +234,10 @@ agx_apple9_tile_sample_bytes(unsigned color_bytes, unsigned samples)
    return color_bytes || samples <= 1 ? color_bytes : 8;
 }
 
+struct agx_tilebuffer_layout;
+struct agx_tilebuffer_layout agx_apple9_build_tilebuffer_layout(
+   const enum pipe_format *formats, uint8_t count, uint8_t samples, bool layered);
+
 /* Prepare one native stage independently, including background/EOT helpers.
  * The caller retains the shader BO and immutable allocation until completion.
  */

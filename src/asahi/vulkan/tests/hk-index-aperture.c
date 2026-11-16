@@ -46,6 +46,72 @@ main(void)
    cmd->uploader[HK_CMD_POOL_MAIN].chunks[0].base = (uintptr_t)pool;
    list_inithead(&cmd->control_streams);
 
+   const enum agx_index_size sizes[] = {
+      AGX_INDEX_SIZE_U8, AGX_INDEX_SIZE_U16, AGX_INDEX_SIZE_U32,
+   };
+   const struct {
+      enum agx_index_size size;
+      uint32_t first;
+      uint64_t offset;
+      uint32_t remaining;
+   } ranges[] = {
+      {AGX_INDEX_SIZE_U8, UINT32_MAX, UINT64_C(0xffffffff), 0},
+      {AGX_INDEX_SIZE_U16, 0x80000000u, UINT64_C(0x100000000), 0},
+      {AGX_INDEX_SIZE_U32, 0x40000000u, UINT64_C(0x100000000), 0},
+      {AGX_INDEX_SIZE_U32, UINT32_MAX, UINT64_C(0x3fffffffc), 0},
+      {AGX_INDEX_SIZE_U32, 15, 60, 4},
+      {AGX_INDEX_SIZE_U32, 16, 64, 0},
+      {AGX_INDEX_SIZE_U32, 17, 68, 0},
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(ranges); ++i) {
+      struct agx_draw indexed = agx_draw_indexed(
+         1, 1, ranges[i].first, 0, 0, base, 64, ranges[i].size, false);
+      CHECK(agx_indices_to_B(indexed.start, indexed.index_size) ==
+            ranges[i].offset);
+      CHECK(agx_draw_index_buffer(indexed) == base + ranges[i].offset);
+      CHECK(agx_draw_index_range_B(indexed) == ranges[i].remaining);
+      indexed.b = agx_grid_indirect(base + 128);
+      CHECK(agx_draw_index_buffer(indexed) == base);
+      CHECK(agx_draw_index_range_B(indexed) == 64);
+   }
+   dev->vk.enabled_features.robustBufferAccess2 = true;
+   for (unsigned i = 0; i < ARRAY_SIZE(sizes); i++) {
+      unsigned size = agx_index_size_to_B(sizes[i]);
+      struct agx_draw fit = agx_draw_indexed(
+         18, 1, 3, 0, 0, base + 64, 21 * size, sizes[i], false);
+      CHECK(!hk_apple9_needs_index_copy(cmd, fit));
+      fit.index_buffer_range_B--;
+      CHECK(hk_apple9_needs_index_copy(cmd, fit) == (size != 1));
+      fit.index_buffer_range_B = 21 * size - (size == 1 ? 2 : 1);
+      CHECK(hk_apple9_needs_index_copy(cmd, fit));
+      fit.index_buffer = 0x10000;
+      CHECK(hk_apple9_needs_index_copy(cmd, fit));
+   }
+   struct agx_draw overflow = agx_draw_indexed(
+      UINT32_MAX, 1, UINT32_MAX, 0, 0, base, UINT32_MAX,
+      AGX_INDEX_SIZE_U32, false);
+   CHECK(hk_apple9_needs_index_copy(cmd, overflow));
+   overflow.start = 3;
+   overflow.index_buffer_range_B = 63;
+   CHECK(hk_apple9_needs_index_copy(cmd, overflow));
+   overflow.start = UINT32_MAX;
+   overflow.b.count[0] = 1;
+   overflow.index_buffer_range_B = 16;
+   CHECK(hk_apple9_needs_index_copy(cmd, overflow));
+   overflow.index_buffer = UINT64_MAX - 1;
+   CHECK(hk_apple9_needs_index_copy(cmd, overflow));
+   overflow.index_buffer = end - 4;
+   overflow.index_buffer_range_B = 8;
+   overflow.start = 0;
+   overflow.b.count[0] = 2;
+   CHECK(hk_apple9_needs_index_copy(cmd, overflow));
+   overflow.index_buffer = base;
+   overflow.index_buffer_range_B = 32;
+   overflow.b.count[0] = 0;
+   CHECK(!hk_apple9_needs_index_copy(cmd, overflow));
+   dev->vk.enabled_features.robustBufferAccess2 = false;
+   puts("firstIndex, short ranges and arithmetic limits use the live copy policy");
+
    struct agx_draw draw = agx_draw_indexed(3, 1, 0, 0, 0, end + 0x4000, 64,
                                            AGX_INDEX_SIZE_U32, false);
    CHECK(hk_apple9_needs_index_copy(cmd, draw));

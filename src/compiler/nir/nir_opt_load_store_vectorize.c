@@ -728,11 +728,14 @@ calc_alignment(struct entry *entry)
    if (entry->intrin->intrinsic == nir_intrinsic_load_buffer_amd ||
        entry->intrin->intrinsic == nir_intrinsic_store_buffer_amd ||
        entry->intrin->intrinsic == nir_intrinsic_load_global_offset ||
+       entry->intrin->intrinsic == nir_intrinsic_load_global_constant_offset ||
+       entry->intrin->intrinsic == nir_intrinsic_load_global_bounded ||
+       entry->intrin->intrinsic == nir_intrinsic_load_global_constant_bounded ||
        entry->intrin->intrinsic == nir_intrinsic_store_global_offset) {
       /* The alignment is the result of the descriptor and several offset/index sources, so just use
        * the original alignment.
-       * For global_offset, the final address is the sum of the 64b base address and the 32b offset
-       * so we cannot calculate the alignment by looking at the offset alone.
+       * For split global addresses, the resource is the 64b base address.
+       * Its alignment is not implied by the offset's alignment.
        */
       entry->align_mul = nir_intrinsic_align_mul(entry->intrin);
       entry->align_offset = nir_intrinsic_align_offset(entry->intrin);

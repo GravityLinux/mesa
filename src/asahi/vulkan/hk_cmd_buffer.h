@@ -419,6 +419,7 @@ struct hk_graphics_state {
    float apple9_sysvals_blend_constants[4];
    uint32_t apple9_sysvals_color_write_enables;
    uint32_t apple9_sysvals_positions;
+   uint32_t apple9_sysvals_depth_never;
    bool apple9_sysvals_first_fan;
    uint32_t apple9_sysvals_line_stipple;
    struct agx_apple9_polygon_point_params apple9_sysvals_polygon_points;
