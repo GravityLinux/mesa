@@ -9183,6 +9183,16 @@ TEST(Apple9Scheduling, HoistsSamplesOnlyWhenWordPressureDoesNotGrow)
       nir_builder b = nir_builder_init_simple_shader(
          MESA_SHADER_FRAGMENT, &agx_nir_options, "sample_pressure");
       nir_def *coord = nir_imm_vec2(&b, 0.25, 0.75);
+      /* Anchor block pressure right on the 18-GPR G16G occupancy cliff (14
+       * live input words + 1 vec4 sample = 18 words) so hoisting a separate
+       * vec4 sample would cross the 18-GPR cliff (18 -> 22) and must be
+       * rejected, while overlapping live samples stays at 18 and hoists. */
+      nir_def *keep[14];
+      for (unsigned i = 0; i < ARRAY_SIZE(keep); ++i)
+         keep[i] = nir_load_input(&b, 1, 32, nir_imm_int(&b, 0),
+                                  .base = (int)i, .dest_type = nir_type_float32,
+                                  .io_semantics = {.location = VARYING_SLOT_VAR0 + i,
+                                                   .num_slots = 1});
       auto sample = [&]() {
          nir_tex_instr *tex = nir_tex_instr_create(b.shader, 1);
          tex->op = nir_texop_tex;
@@ -9208,12 +9218,139 @@ TEST(Apple9Scheduling, HoistsSamplesOnlyWhenWordPressureDoesNotGrow)
       if (consume_separately)
          store(value);
       nir_tex_instr *second = sample();
-      store(consume_separately ? &second->def : nir_fadd(&b, value, &second->def));
+      nir_def *tail =
+         consume_separately ? &second->def : nir_fadd(&b, value, &second->def);
+      for (unsigned i = 0; i < ARRAY_SIZE(keep); ++i)
+         tail = nir_fadd(&b, tail, keep[i]);
+      store(tail);
       nir_validate_shader(b.shader, "before sample scheduling");
       EXPECT_EQ(agx_nir_hoist_apple9_samples(b.shader), !consume_separately);
       nir_index_instrs(nir_shader_get_entrypoint(b.shader));
       EXPECT_EQ(second->instr.index < last_alu->index, !consume_separately);
       nir_validate_shader(b.shader, "after sample scheduling");
+      ralloc_free(b.shader);
+   }
+}
+
+TEST(Apple9Scheduling, HoistsBufferLoadsWithRoVsRwFencesAndLimitFour)
+{
+   /* Part 1: 8 independent RO buffer loads -> exactly 4 hoisted ahead of first ALU. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "hoist_buf_limit_4");
+      nir_def *base = nir_imm_ivec2(&b, 0x1000, 0);
+      nir_def *loads[8];
+      nir_def *acc = nir_imm_int(&b, 0);
+      nir_instr *first_alu = nullptr;
+      for (unsigned i = 0; i < 8; ++i) {
+         nir_def *addr = nir_vec2(&b, nir_iadd_imm(&b, nir_channel(&b, base, 0), i * 4),
+                                  nir_channel(&b, base, 1));
+         loads[i] = nir_load_global_2x32(
+            &b, 1, 32, addr,
+            .access = (enum gl_access_qualifier)(ACCESS_CAN_REORDER | ACCESS_NON_WRITEABLE),
+            .align_mul = 4);
+         acc = nir_ineg(&b, acc);
+         if (!first_alu)
+            first_alu = nir_def_instr(acc);
+      }
+      for (unsigned i = 0; i < 8; ++i)
+         acc = nir_iadd(&b, acc, loads[i]);
+      nir_store_global_2x32(&b, acc, base, .write_mask = 1, .align_mul = 4);
+      nir_validate_shader(b.shader, "before buf limit 4");
+      EXPECT_TRUE(agx_nir_hoist_apple9_samples(b.shader));
+      nir_validate_shader(b.shader, "after buf limit 4");
+      nir_block *blk = nir_start_block(nir_shader_get_entrypoint(b.shader));
+      unsigned loads_before_alu = 0;
+      nir_foreach_instr(instr, blk) {
+         if (instr == first_alu)
+            break;
+         if (instr->type == nir_instr_type_intrinsic &&
+             nir_instr_as_intrinsic(instr)->intrinsic == nir_intrinsic_load_global_2x32)
+            loads_before_alu++;
+      }
+      EXPECT_EQ(loads_before_alu, 4u);
+      ralloc_free(b.shader);
+   }
+
+   /* Part 2: RO load crosses store_global_2x32; RW load MUST NOT cross it. */
+   for (bool ro : {false, true}) {
+      SCOPED_TRACE(ro);
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "hoist_ro_vs_rw_fence");
+      nir_def *p0 = nir_imm_ivec2(&b, 0x1000, 0);
+      nir_def *p1 = nir_imm_ivec2(&b, 0x2000, 0);
+      nir_def *ld0 = nir_load_global_2x32(
+         &b, 1, 32, p0,
+         .access = (enum gl_access_qualifier)(
+            ro ? (ACCESS_CAN_REORDER | ACCESS_NON_WRITEABLE) : 0),
+         .align_mul = 4);
+      nir_def *v = nir_iadd_imm(&b, ld0, 1);
+      nir_intrinsic_instr *st = nir_store_global_2x32(
+         &b, v, p1, .write_mask = 1, .align_mul = 4);
+      nir_def *ld1 = nir_load_global_2x32(
+         &b, 1, 32, p1,
+         .access = (enum gl_access_qualifier)(
+            ro ? (ACCESS_CAN_REORDER | ACCESS_NON_WRITEABLE) : 0),
+         .align_mul = 4);
+      nir_store_global_2x32(&b, nir_iadd(&b, v, ld1), p0,
+                            .write_mask = 1, .align_mul = 4);
+      nir_validate_shader(b.shader, "before ro/rw fence");
+      agx_nir_hoist_apple9_samples(b.shader);
+      nir_index_instrs(nir_shader_get_entrypoint(b.shader));
+      EXPECT_EQ(nir_def_instr(ld1)->index < st->instr.index, ro);
+      nir_validate_shader(b.shader, "after ro/rw fence");
+      ralloc_free(b.shader);
+   }
+
+   /* Part 3: Positive ALU-only RW-load hoisting (access = 0 MUST hoist across
+    * pure ALU in a write-free region). */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "hoist_rw_across_alu");
+      nir_def *p0 = nir_imm_ivec2(&b, 0x1000, 0);
+      nir_def *p1 = nir_imm_ivec2(&b, 0x2000, 0);
+      nir_def *ld0 = nir_load_global_2x32(&b, 1, 32, p0, .align_mul = 4);
+      nir_def *alu = nir_iadd_imm(&b, ld0, 7);
+      nir_def *ld1 = nir_load_global_2x32(&b, 1, 32, p1, .align_mul = 4);
+      nir_store_global_2x32(&b, nir_iadd(&b, alu, ld1), p0,
+                            .write_mask = 1, .align_mul = 4);
+      nir_validate_shader(b.shader, "before rw alu hoist");
+      EXPECT_TRUE(agx_nir_hoist_apple9_samples(b.shader));
+      nir_index_instrs(nir_shader_get_entrypoint(b.shader));
+      EXPECT_LT(nir_def_instr(ld1)->index, nir_def_instr(alu)->index);
+      nir_validate_shader(b.shader, "after rw alu hoist");
+      ralloc_free(b.shader);
+   }
+
+   /* Part 4: Image writes remain full fences in apple9_hoist_fence(), so
+    * neither RO nor RW buffer loads cross image_store_apple9_agx. */
+   for (bool ro : {false, true}) {
+      SCOPED_TRACE(ro);
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "hoist_image_store_fence");
+      nir_def *p0 = nir_imm_ivec2(&b, 0x1000, 0);
+      nir_def *p1 = nir_imm_ivec2(&b, 0x2000, 0);
+      nir_def *ld0 = nir_load_global_2x32(
+         &b, 1, 32, p0,
+         .access = (enum gl_access_qualifier)(
+            ro ? (ACCESS_CAN_REORDER | ACCESS_NON_WRITEABLE) : 0),
+         .align_mul = 4);
+      nir_intrinsic_instr *ist = nir_image_store_apple9_agx(
+         &b, nir_imm_int(&b, 0), nir_imm_ivec3(&b, 0, 0, 0),
+         nir_vec4(&b, ld0, ld0, ld0, ld0),
+         .src_type = nir_type_uint32, .image_dim = GLSL_SAMPLER_DIM_2D);
+      nir_def *ld1 = nir_load_global_2x32(
+         &b, 1, 32, p1,
+         .access = (enum gl_access_qualifier)(
+            ro ? (ACCESS_CAN_REORDER | ACCESS_NON_WRITEABLE) : 0),
+         .align_mul = 4);
+      nir_store_global_2x32(&b, nir_iadd(&b, ld0, ld1), p0,
+                            .write_mask = 1, .align_mul = 4);
+      nir_validate_shader(b.shader, "before image_store fence");
+      agx_nir_hoist_apple9_samples(b.shader);
+      nir_index_instrs(nir_shader_get_entrypoint(b.shader));
+      EXPECT_GT(nir_def_instr(ld1)->index, ist->instr.index);
+      nir_validate_shader(b.shader, "after image_store fence");
       ralloc_free(b.shader);
    }
 }
