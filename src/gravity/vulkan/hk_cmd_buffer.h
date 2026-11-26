@@ -958,6 +958,7 @@ struct hk_cmd_buffer {
       uint32_t first_vertex, base_instance;
       struct agx_apple9_render_pipeline pipeline;
       struct hk_shader *fragment;
+      uint64_t buffers[2][AGX_APPLE9_MAX_GRAPHICS_BUFFERS];
    } apple9_draw_state;
 
    /* The last linked Apple9 (vertex, fragment) pair, by program id: shader

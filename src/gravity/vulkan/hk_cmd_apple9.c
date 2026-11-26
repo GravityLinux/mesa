@@ -2358,13 +2358,14 @@ hk_apple9_try_cached_draw(struct hk_cmd_buffer *cmd, uint32_t draw_id,
          for (unsigned stage = 0; stage < 2; ++stage) {
             const struct agx_apple9_render_stage *shader =
                stage ? pipeline->fragment : pipeline->vertex;
+            uint64_t *stage_bufs = cmd->apple9_draw_state.buffers[stage];
             for (unsigned slot = 0; slot < shader->resource_count; ++slot) {
                if (shader->resource_binding[slot] == 0)
-                  record->buffers[stage][slot] = root;
+                  stage_bufs[slot] = root;
             }
             tables[stage] = hk_pool_upload_last(
                cmd, stage ? HK_UPLOAD_LAST_FRAGMENT_TABLE : HK_UPLOAD_LAST_VERTEX_TABLE,
-               record->buffers[stage], shader->resource_count * sizeof(uint64_t), 64);
+               stage_bufs, shader->resource_count * sizeof(uint64_t), 64);
          }
          if (!agx_apple9_update_draw_tables_alloc(
                 &dev->dev, cmd, hk_apple9_usc_alloc, cmd, hk_apple9_context_alloc,
@@ -3510,6 +3511,7 @@ hk_apple9_draw_impl(struct hk_cmd_buffer *cmd, uint32_t draw_id,
       hk_apple9_draw_bindings(cmd, draw);
    uint64_t draw_params = bindings.draw_params;
    uint64_t vertex_table = bindings.vertex_buffers;
+   uint64_t stage_buffers[2][AGX_APPLE9_MAX_GRAPHICS_BUFFERS];
    for (unsigned stage = 0; stage < 2; ++stage) {
       const struct agx_apple9_render_stage *s =
          stage ? fragment : vertex;
@@ -3538,11 +3540,11 @@ hk_apple9_draw_impl(struct hk_cmd_buffer *cmd, uint32_t draw_id,
             address = gfx->vb[binding - 32].addr;
          else
             UNSUPPORTED();
-         record->buffers[stage][slot] = address;
+         stage_buffers[stage][slot] = address;
       }
       uint64_t table = hk_pool_upload_last(
          cmd, stage ? HK_UPLOAD_LAST_FRAGMENT_TABLE : HK_UPLOAD_LAST_VERTEX_TABLE,
-         record->buffers[stage], s->resource_count * sizeof(uint64_t), 64);
+         stage_buffers[stage], s->resource_count * sizeof(uint64_t), 64);
       if (stage)
          record->fragment_table = table;
       else
@@ -3588,6 +3590,10 @@ hk_apple9_draw_impl(struct hk_cmd_buffer *cmd, uint32_t draw_id,
       cmd->apple9_draw_state.base_instance = draw.start_instance;
       cmd->apple9_draw_state.pipeline = pipeline;
       cmd->apple9_draw_state.fragment = shaders[1];
+      memcpy(cmd->apple9_draw_state.buffers[0], stage_buffers[0],
+             vertex->resource_count * sizeof(uint64_t));
+      memcpy(cmd->apple9_draw_state.buffers[1], stage_buffers[1],
+             fragment->resource_count * sizeof(uint64_t));
       /* Every dynamic, hk and shader dirty bit is consumed here, so the
        * next clean draw can reuse this state. G16 has no other dirty-bit
        * readers after this point (only shader resolution and the sysval

@@ -1132,361 +1132,28 @@ lower_load_global_bounded(nir_builder *b, nir_intrinsic_instr *intr,
    nir_def_replace(&intr->def, val);
 }
 
-/* Merging loads issues the combined load at the first one, so every later
- * component stays live from there. Apple9 shaders that already reach the
- * register limit then need more copies and swaps, so only merge accesses that
- * are close together (HK_APPLE9_VECTORIZE_WINDOW).
- */
-/* Index of the first use in the load's own block, or -1 if a use is in
- * another block or not an instruction. The vectorizer numbers each block's
- * instructions in order before calling back. */
-static int64_t
-hk_first_use_index(nir_intrinsic_instr *load)
-{
-   int64_t first = INT64_MAX;
-   nir_foreach_use_including_if(use, &load->def) {
-      if (nir_src_is_if(use))
-         return -1;
-      nir_instr *user = nir_src_use_instr(use);
-      if (user->block != load->instr.block)
-         return -1;
-      first = MIN2(first, (int64_t)user->index);
-   }
-   return first == INT64_MAX ? -1 : first;
-}
-
-/* Windowed merging joins loads at most this many instructions apart. */
-#define HK_APPLE9_VECTORIZE_WINDOW 4
-/* Robust fields merge only when their first uses are this close. */
-#define HK_APPLE9_VECTORIZE_USE_WINDOW 2
 /* Largest merged robust load, in bytes. */
 #define HK_APPLE9_ROBUST_MERGE_BYTES 16
 
-/* Peak number of live 32-bit GPR words in a shader, from NIR liveness:
- * a backward walk of each block from its live-out set. 16-bit values count as
- * half a word; constants, undefs, and top-level non-divergent values that
- * nir_opt_preamble hoists into uniform registers are free.
- */
-static bool
-hk_src_is_preamble_eligible(nir_src *src, void *data)
-{
-   return ((const bool *)data)[src->ssa->index];
-}
-
-/* Compute preamble eligibility in a single forward SSA pass (zero recursion),
- * matching the backend's top-level straight-line preamble subset and
- * reorderability requirement. */
-static bool
-hk_instr_preamble_eligible(nir_instr *instr, const nir_def *def,
-                           const bool *preamble_eligible)
-{
-   if (instr->type == nir_instr_type_load_const ||
-       instr->type == nir_instr_type_undef)
-      return true;
-   if (def->divergent || !instr->block ||
-       instr->block->cf_node.parent->type != nir_cf_node_function)
-      return false;
-
-   switch (instr->type) {
-   case nir_instr_type_alu:
-      return nir_foreach_src(instr, hk_src_is_preamble_eligible,
-                             (void *)preamble_eligible);
-   case nir_instr_type_intrinsic: {
-      nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
-      switch (intr->intrinsic) {
-      case nir_intrinsic_load_ubo:
-      case nir_intrinsic_load_preamble:
-      case nir_intrinsic_load_uniform:
-      case nir_intrinsic_load_push_constant:
-      case nir_intrinsic_load_constant_agx:
-      case nir_intrinsic_load_global_constant:
-      case nir_intrinsic_load_ro_sink_address_poly:
-         return nir_foreach_src(instr, hk_src_is_preamble_eligible,
-                                (void *)preamble_eligible);
-      case nir_intrinsic_load_global:
-      case nir_intrinsic_load_global_2x32:
-      case nir_intrinsic_load_global_bounded:
-      case nir_intrinsic_load_ssbo: {
-         enum gl_access_qualifier access = nir_intrinsic_access(intr);
-         return !(access & ACCESS_VOLATILE) &&
-                ((access & ACCESS_CAN_REORDER) != 0) &&
-                nir_foreach_src(instr, hk_src_is_preamble_eligible,
-                                (void *)preamble_eligible);
-      }
-      default:
-         return false;
-      }
-   }
-   default:
-      return false;
-   }
-}
-
-static unsigned
-hk_def_halves(const nir_def *def, const bool *preamble_eligible)
-{
-   if (preamble_eligible[def->index])
-      return 0;
-   return def->num_components * MAX2(def->bit_size, 16) / 16;
-}
-
-static bool
-hk_index_def(nir_def *def, void *data)
-{
-   ((nir_def **)data)[def->index] = def;
-   return true;
-}
-
-struct hk_live_walk {
-   bool *live;
-   const bool *preamble_eligible;
-   unsigned *halves;
-};
-
-static bool
-hk_add_live_src(nir_src *src, void *data)
-{
-   struct hk_live_walk *walk = data;
-   if (!walk->live[src->ssa->index]) {
-      walk->live[src->ssa->index] = true;
-      *walk->halves += hk_def_halves(src->ssa, walk->preamble_eligible);
-   }
-   return true;
-}
-
-static unsigned
-hk_apple9_peak_live_words(nir_shader *nir)
-{
-   nir_divergence_analysis(nir);
-   unsigned peak = 0;
-   nir_foreach_function_impl(impl, nir) {
-      nir_metadata_require(impl, nir_metadata_block_index | nir_metadata_live_defs);
-      nir_def **defs = calloc(impl->ssa_alloc, sizeof(*defs));
-      bool *live = calloc(impl->ssa_alloc, sizeof(*live));
-      bool *preamble_eligible = calloc(impl->ssa_alloc, sizeof(*preamble_eligible));
-      if (!defs || !live || !preamble_eligible) {
-         free(preamble_eligible);
-         free(live);
-         free(defs);
-         continue;
-      }
-      nir_foreach_block(block, impl) {
-         nir_foreach_instr(instr, block) {
-            nir_foreach_def(instr, hk_index_def, defs);
-            nir_def *def = nir_instr_def(instr);
-            if (def) {
-               preamble_eligible[def->index] =
-                  hk_instr_preamble_eligible(instr, def, preamble_eligible);
-            }
-         }
-      }
-      nir_foreach_block(block, impl) {
-         memset(live, 0, impl->ssa_alloc * sizeof(*live));
-         unsigned halves = 0;
-         U_SPARSE_BITSET_FOREACH_SET(&block->live_out, i) {
-            live[i] = true;
-            if (defs[i])
-               halves += hk_def_halves(defs[i], preamble_eligible);
-         }
-         peak = MAX2(peak, halves);
-         nir_foreach_instr_reverse(instr, block) {
-            if (instr->type == nir_instr_type_phi)
-               break;
-            nir_def *def = nir_instr_def(instr);
-            if (def && live[def->index]) {
-               live[def->index] = false;
-               halves -= hk_def_halves(def, preamble_eligible);
-            }
-            struct hk_live_walk walk = {live, preamble_eligible, &halves};
-            nir_foreach_src(instr, hk_add_live_src, &walk);
-            peak = MAX2(peak, halves);
-         }
-      }
-      free(preamble_eligible);
-      free(live);
-      free(defs);
-   }
-   return DIV_ROUND_UP(peak, 2);
-}
-
-/* The issue and first-use windows in hk_apple9_vectorize_cb protect shaders
- * near the register limit, where a merged load keeps later fields live from
- * the first one's issue. Across DXVK they also leave most robust fields of
- * a vector or matrix as separate loads with their own bounds checks and
- * waits. So apply them only when the shader's estimated peak of live words
- * exceeds HK_APPLE9_VECTORIZE_PRESSURE_BUDGET.
- */
-struct hk_vectorize_policy {
-   bool windowed;
-   bool soft_fault;
-};
+static bool hk_apple9_cap_loop_unroll_l1i(nir_shader *nir,
+                                          bool clear_unroll_hints);
 
 static bool hk_apple9_vectorize_cb(unsigned align_mul, unsigned align_offset,
                                    unsigned bit_size, unsigned num_components,
                                    int64_t hole_size, nir_intrinsic_instr *low,
                                    nir_intrinsic_instr *high, void *data);
 
-/* G16G occupancy scales across real cliffs below 48 GPRs and stays flat at
- * 832 threads/core across 48..96 GPRs. Keep unwindowed merging active up to
- * 84 divergent live words (unless it inflates pressure substantially across
- * a real sub-48 occupancy cliff); above 84 words, allow unwindowed merging
- * only when it strictly reduces peak live words by at least 8 and stays
- * within the 96-GPR register file. */
-#define HK_APPLE9_VECTORIZE_PRESSURE_BUDGET 84
-
-static unsigned
-hk_apple9_count_vectorizable_global_ops(const nir_shader *nir)
-{
-   unsigned count = 0;
-   nir_foreach_function_impl(impl, nir) {
-      nir_foreach_block(block, impl) {
-         nir_foreach_instr(instr, block) {
-            if (instr->type != nir_instr_type_intrinsic)
-               continue;
-            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
-            switch (intr->intrinsic) {
-            case nir_intrinsic_load_global:
-            case nir_intrinsic_load_global_constant:
-            case nir_intrinsic_load_global_offset:
-            case nir_intrinsic_load_global_constant_offset:
-            case nir_intrinsic_load_global_bounded:
-            case nir_intrinsic_load_global_constant_bounded:
-            case nir_intrinsic_store_global:
-            case nir_intrinsic_store_global_offset:
-               if (++count >= 2)
-                  return count;
-               break;
-            case nir_intrinsic_load_deref:
-            case nir_intrinsic_store_deref:
-               if (nir_src_as_deref(intr->src[0])->modes & nir_var_mem_global) {
-                  if (++count >= 2)
-                     return count;
-               }
-               break;
-            default:
-               break;
-            }
-         }
-      }
-   }
-   return count;
-}
-
-/* Vectorize global/bounded loads and stores, gating pressure estimation and
- * trial cloning on the presence of candidate ops and reusing the winning
- * vectorized function implementation instead of re-running a third time. */
 static void
 hk_apple9_vectorize_global(nir_shader *nir, bool soft_fault)
 {
-   const unsigned global_ops = hk_apple9_count_vectorizable_global_ops(nir);
-   if (global_ops == 0)
-      return;
-
-   struct hk_vectorize_policy policy = {
-      .windowed = true,
-      .soft_fault = soft_fault,
-   };
    const nir_load_store_vectorize_options vec_opts = {
       .modes = nir_var_mem_global,
       .bounds_checked_modes = nir_var_mem_global,
       .callback = hk_apple9_vectorize_cb,
-      .cb_data = &policy,
+      .cb_data = &soft_fault,
    };
 
-   /* Bounded loads perform their own exact 32-bit non-wrap proof inside
-    * hk_apple9_vectorize_cb (avoiding both false rejects on iand/umin offsets
-    * and false accepts on non-power-of-two gcd strides in check_for_robustness). */
-   if (global_ops == 1) {
-      NIR_PASS(_, nir, nir_opt_load_store_vectorize, &vec_opts);
-      return;
-   }
-
-   /* Below the pressure budget, merge without windows, unless that raises
-    * the shader's peak of live words over windowed merging. */
-   const bool dbg_pressure = agx_apple9_debug_enabled(AGX_A9_DBG_PRESSURE);
-   const unsigned peak = hk_apple9_peak_live_words(nir);
-   policy.windowed = peak > 2 * HK_APPLE9_VECTORIZE_PRESSURE_BUDGET;
-   unsigned peak_windowed = 0, peak_free = 0;
-
-   if (policy.windowed) {
-      NIR_PASS(_, nir, nir_opt_load_store_vectorize, &vec_opts);
-   } else if (exec_list_is_singular(&nir->functions)) {
-      nir_function *func = nir_shader_get_entrypoint(nir)->function;
-      nir_function_impl *orig_impl = func->impl;
-      nir_function_impl *backup_impl =
-         !orig_impl->preamble ? nir_function_impl_clone(nir, orig_impl) : NULL;
-
-      if (!backup_impl) {
-         policy.windowed = true;
-         NIR_PASS(_, nir, nir_opt_load_store_vectorize, &vec_opts);
-      } else {
-         /* Call passes directly while backup_impl is detached from func->impl:
-          * NIR_PASS under NIR_DEBUG=clone/serialize replaces nir's contents
-          * and would free detached children owned by nir. */
-         bool free_progress = nir_opt_load_store_vectorize(nir, &vec_opts);
-         if (!free_progress) {
-            /* Windowed mode is strictly more restrictive than unwindowed, so
-             * it would also make no merges. */
-            peak_free = peak_windowed = peak;
-            ralloc_free(backup_impl);
-         } else {
-            nir_opt_dce(nir);
-            peak_free = hk_apple9_peak_live_words(nir);
-            /* Below 48 GPRs, real G16G occupancy cliffs sit at 18/24/28/32/36/
-             * 40/44 GPRs; across 48..96 GPRs occupancy is flat at 832 thr/core.
-             * Only check windowed fallback below 84 words when unwindowed
-             * merging inflates pressure substantially across a real sub-48
-             * occupancy cliff. */
-            const unsigned occ_before =
-               agx_occupancy_for_register_count(2 * peak).max_threads;
-            const unsigned occ_free =
-               agx_occupancy_for_register_count(2 * peak_free).max_threads;
-            const bool sub48_cliff =
-               peak_free <= HK_APPLE9_VECTORIZE_PRESSURE_BUDGET &&
-               occ_free < occ_before && peak_free >= peak + 4u;
-            if (peak_free <= HK_APPLE9_VECTORIZE_PRESSURE_BUDGET &&
-                !sub48_cliff && !dbg_pressure) {
-               ralloc_free(backup_impl);
-            } else {
-               nir_function_set_impl(func, backup_impl);
-               policy.windowed = true;
-               nir_opt_load_store_vectorize(nir, &vec_opts);
-               if (sub48_cliff || peak_free <= 96u || dbg_pressure) {
-                  nir_opt_dce(nir);
-                  peak_windowed = hk_apple9_peak_live_words(nir);
-               }
-               if (sub48_cliff) {
-                  const unsigned occ_win =
-                     agx_occupancy_for_register_count(2 * peak_windowed).max_threads;
-                  policy.windowed = occ_win > occ_free;
-               } else {
-                  /* Above the 84-word plateau budget, keep windowed merging
-                   * unless unwindowed merging strictly reduces peak live words
-                   * by at least 8 words and stays within the 96-GPR file. */
-                  policy.windowed =
-                     peak_free > HK_APPLE9_VECTORIZE_PRESSURE_BUDGET &&
-                     !(peak_free + 8u <= peak_windowed && peak_free <= 96u);
-               }
-               if (policy.windowed) {
-                  ralloc_free(orig_impl);
-               } else {
-                  nir_function_set_impl(func, orig_impl);
-                  ralloc_free(backup_impl);
-               }
-            }
-         }
-         nir_validate_shader(nir, "after hk_apple9_vectorize_global");
-      }
-   } else {
-      policy.windowed = true;
-      NIR_PASS(_, nir, nir_opt_load_store_vectorize, &vec_opts);
-   }
-
-   if (dbg_pressure)
-      fprintf(stderr,
-              "HK_PRESSURE stage=%u peak=%u windowed=%u merged_peaks=%u/%u\n",
-              nir->info.stage, peak,
-              policy.windowed, peak_windowed, peak_free);
+   NIR_PASS(_, nir, nir_opt_load_store_vectorize, &vec_opts);
 }
 
 /* Compute the proven power-of-two stride modulo 2^32 and constant remainder of
@@ -1691,27 +1358,11 @@ hk_apple9_vectorize_cb(unsigned align_mul, unsigned align_offset,
    if (!agx_mem_vectorize_cb(align_mul, align_offset, bit_size, num_components,
                              hole_size, low, high, NULL))
       return false;
-   const struct hk_vectorize_policy *policy = data;
-   int64_t window = policy->windowed ? HK_APPLE9_VECTORIZE_WINDOW : INT64_MAX;
-   int64_t distance = (int64_t)high->instr.index - (int64_t)low->instr.index;
-   if (llabs(distance) > window)
-      return false;
-   /* A merged load issues every field where the first one was. In shaders
-    * near the register limit that keeps later fields live much longer, so
-    * only merge robust fields whose first uses are close as well. */
-   int64_t use_window = HK_APPLE9_VECTORIZE_USE_WINDOW;
+   const bool soft_fault = *(const bool *)data;
    bool bounded = low->intrinsic == nir_intrinsic_load_global_bounded ||
                   low->intrinsic == nir_intrinsic_load_global_constant_bounded;
-   /* Robust merges of fields whose first uses are adjacent shorten Lethal
-    * Company's light loops without extra spills at the register limit. */
-   int64_t robust_bytes = HK_APPLE9_ROBUST_MERGE_BYTES;
-   if (bounded && num_components * bit_size / 8 > robust_bytes)
+   if (bounded && num_components * bit_size / 8 > HK_APPLE9_ROBUST_MERGE_BYTES)
       return false;
-   if (bounded && policy->windowed) {
-      int64_t low_use = hk_first_use_index(low), high_use = hk_first_use_index(high);
-      if (low_use < 0 || high_use < 0 || llabs(high_use - low_use) > use_window)
-         return false;
-   }
 
    /* A merged bounded load may read past the end of its buffer when only
     * its first components are in bounds. Without soft faults, natural
@@ -1719,22 +1370,14 @@ hk_apple9_vectorize_cb(unsigned align_mul, unsigned align_offset,
     * into another page. With soft faults enabled, 4-byte-aligned 32-bit
     * vec2/vec3/vec4 loads are safe even across page boundaries. */
    if (bounded) {
-      /* Never widen, narrow, or overlap bounded loads past their original
-       * robustness check unit (e.g. u8vec3@0 + u8vec3@3, u32@0 + u16vec2@4,
-       * or overlapping u16vec2@0 + u16@1). */
       if (hole_size != 0 || low->def.bit_size != bit_size ||
           high->def.bit_size != bit_size)
          return false;
       unsigned total_bytes = num_components * bit_size / 8;
       unsigned bytes = util_next_power_of_two(total_bytes);
-      unsigned req_align = (policy->soft_fault && bit_size == 32) ? 4 : bytes;
+      unsigned req_align = (soft_fault && bit_size == 32) ? 4 : bytes;
       if (align_mul < req_align || align_offset % req_align)
          return false;
-      /* Ensure the 32-bit dynamic offset cannot wrap modulo 2^32 across the
-       * merged span (e.g. non-power-of-two stride 20*0x33333333 == 0xfffffffc
-       * wraps at +4). Accept when either the proven power-of-two residue
-       * satisfies rem + total_bytes <= stride or the proven unsigned upper
-       * bound satisfies max_off + total_bytes <= 2^32. */
       if (low->src[1].ssa->bit_size != 32)
          return false;
       nir_scalar off_scalar = nir_get_scalar(low->src[1].ssa, 0);
@@ -3766,7 +3409,6 @@ hk_apple9_lower_tex_2d_as_array(nir_builder *b, nir_tex_instr *tex, void *data)
    return true;
 }
 
-static void hk_apple9_cap_loop_unroll_l1i(nir_shader *nir);
 
 static bool
 hk_deref_chain_is_nonneg_root(nir_deref_instr *d, nir_variable_mode mode)
@@ -4181,7 +3823,10 @@ hk_lower_nir(struct hk_device *dev, nir_shader *nir,
    /* Keep radians until Apple9 range reduction. The common preprocessor
     * otherwise replaces sine/cosine with the older fsin_agx operation. */
    NIR_PASS(_, nir, agx_nir_lower_apple9_math);
-   hk_apple9_cap_loop_unroll_l1i(nir);
+   /* Re-apply the L1I cap and clear remaining Unroll hints before
+    * agx_preprocess_nir() calls generic nir_opt_loop_unroll(), so late
+    * folding cannot expand an oversized loop past the L1I budget. */
+   hk_apple9_cap_loop_unroll_l1i(nir, true);
    agx_preprocess_nir(nir);
    const bool has_global_image_fallback =
       texel_buf_global || buf_addr_global || lower_images_global;
@@ -5017,29 +4662,12 @@ hk_loop_has_indirect_local_deref(struct exec_list *cf_list)
    return false;
 }
 
-struct hk_l1i_unroll_tags {
-   nir_function_impl *impl;
-   nir_variable *none_var;
-   nir_variable *unroll_var;
-};
-
-static nir_variable *
-hk_get_l1i_tag_var(struct hk_l1i_unroll_tags *tags, nir_loop_control control)
-{
-   nir_variable **slot =
-      control == nir_loop_control_unroll ? &tags->unroll_var : &tags->none_var;
-   if (!*slot) {
-      *slot = nir_local_variable_create(tags->impl, glsl_uint_type(),
-                                        "hk_l1i_unroll_tag");
-   }
-   return *slot;
-}
-
-static void
+static bool
 hk_collect_l1i_unroll_caps(const nir_shader *nir, struct exec_list *cf_list,
                            unsigned *est_instrs, unsigned *indirect_est_instrs,
-                           struct hk_l1i_unroll_tags *tags, bool persistent)
+                           bool clear_unroll_hints)
 {
+   bool progress = false;
    const unsigned max_iter =
       MAX2(nir->options->max_unroll_iterations,
            MAX2(nir->options->max_unroll_iterations_aggressive,
@@ -5048,21 +4676,30 @@ hk_collect_l1i_unroll_caps(const nir_shader *nir, struct exec_list *cf_list,
       switch (node->type) {
       case nir_cf_node_if: {
          nir_if *nif = nir_cf_node_as_if(node);
-         hk_collect_l1i_unroll_caps(nir, &nif->then_list, est_instrs,
-                                    indirect_est_instrs, tags, persistent);
-         hk_collect_l1i_unroll_caps(nir, &nif->else_list, est_instrs,
-                                    indirect_est_instrs, tags, persistent);
+         progress |= hk_collect_l1i_unroll_caps(
+            nir, &nif->then_list, est_instrs, indirect_est_instrs,
+            clear_unroll_hints);
+         progress |= hk_collect_l1i_unroll_caps(
+            nir, &nif->else_list, est_instrs, indirect_est_instrs,
+            clear_unroll_hints);
          break;
       }
       case nir_cf_node_loop: {
          nir_loop *loop = nir_cf_node_as_loop(node);
          const unsigned child_indirect_before = *indirect_est_instrs;
-         hk_collect_l1i_unroll_caps(nir, &loop->body, est_instrs,
-                                    indirect_est_instrs, tags, persistent);
+         progress |= hk_collect_l1i_unroll_caps(
+            nir, &loop->body, est_instrs, indirect_est_instrs,
+            clear_unroll_hints);
          const uint64_t child_added =
             *indirect_est_instrs - child_indirect_before;
          const nir_loop_control orig_control = loop->control;
-         if (orig_control == nir_loop_control_dont_unroll || !loop->info)
+         if (orig_control == nir_loop_control_dont_unroll)
+            break;
+         if (clear_unroll_hints && orig_control == nir_loop_control_unroll) {
+            loop->control = nir_loop_control_none;
+            progress = true;
+         }
+         if (!loop->info)
             break;
          const nir_loop_info *li = loop->info;
          unsigned trip_count =
@@ -5072,14 +4709,13 @@ hk_collect_l1i_unroll_caps(const nir_shader *nir, struct exec_list *cf_list,
          if (orig_control != nir_loop_control_unroll &&
              max_iter && trip_count > max_iter)
             break;
-         /* On the non-persistent pass, skip cost-ineligible loops that NIR
-          * itself will not unroll so they never steal budget from eligible
-          * sibling loops in either the regular or indirect-local path. */
+         /* Skip cost-ineligible loops that NIR itself will not unroll so they
+          * never steal budget from eligible sibling loops. */
          const bool nir_cost_ineligible =
             orig_control != nir_loop_control_unroll &&
             !(li->force_unroll && !li->guessed_trip_count) &&
             (uint64_t)li->instr_cost * trip_count > (uint64_t)max_iter * 26u;
-         if (nir_cost_ineligible && !persistent)
+         if (nir_cost_ineligible)
             break;
          const bool indirect_local =
             hk_loop_has_indirect_local_deref(&loop->body);
@@ -5089,54 +4725,26 @@ hk_collect_l1i_unroll_caps(const nir_shader *nir, struct exec_list *cf_list,
             MAX2(li->instr_cost, hk_cf_list_est_instrs(&loop->body));
          const uint64_t eff_body = (uint64_t)body_est + child_added;
          if (indirect_local) {
-            /* Let genuine indirect local-array loops unroll past the normal
-             * L1I cap without stealing the 1,800-instr L1I budget from regular
-             * sibling loops, while capping pathological loops (including
-             * accepted descendant unroll expansion) at
-             * HK_APPLE9_L1I_INDIRECT_UNROLL_INSTR_BUDGET estimated
-             * instructions so huge loops fall back to scratch rather than
-             * thrashing L1I 4x-8x. */
             const uint64_t added =
                (eff_body > HK_APPLE9_L1I_INDIRECT_UNROLL_INSTR_BUDGET)
                   ? (HK_APPLE9_L1I_INDIRECT_UNROLL_INSTR_BUDGET + 1u)
                   : eff_body * (trip_count - 1);
             if ((uint64_t)*indirect_est_instrs + added >
                 HK_APPLE9_L1I_INDIRECT_UNROLL_INSTR_BUDGET) {
-               if (!persistent && tags) {
-                  nir_variable *tag_var = hk_get_l1i_tag_var(tags, orig_control);
-                  if (!tag_var)
-                     break;
-                  nir_builder b =
-                     nir_builder_at(nir_after_phis(nir_loop_first_block(loop)));
-                  nir_load_var(&b, tag_var);
-               }
                loop->control = nir_loop_control_dont_unroll;
+               progress = true;
             } else {
                *indirect_est_instrs += (unsigned)added;
             }
             break;
          }
-         /* Non-indirect-local loops (including li->force_unroll hints without
-          * indirect local-array derefs) stay subject to the 16 KiB L1I budget,
-          * accounting for accepted descendant unroll expansion in eff_body. */
          const uint64_t added =
             (eff_body > HK_APPLE9_L1I_UNROLL_INSTR_BUDGET)
                ? (HK_APPLE9_L1I_UNROLL_INSTR_BUDGET + 1u)
                : eff_body * (trip_count - 1);
          if ((uint64_t)*est_instrs + added > HK_APPLE9_L1I_UNROLL_INSTR_BUDGET) {
-            if (!persistent && tags) {
-               /* Tag the loop's first block with a temporary load of a fresh
-                * local variable so nir_cf_list_clone preserves exact cap
-                * provenance even if an enclosing <=1-iteration loop clones
-                * identical sibling loops. */
-               nir_variable *tag_var = hk_get_l1i_tag_var(tags, orig_control);
-               if (!tag_var)
-                  break;
-               nir_builder b =
-                  nir_builder_at(nir_after_phis(nir_loop_first_block(loop)));
-               nir_load_var(&b, tag_var);
-            }
             loop->control = nir_loop_control_dont_unroll;
+            progress = true;
          } else {
             *est_instrs += (unsigned)added;
             const uint64_t ind_added =
@@ -5154,11 +4762,13 @@ hk_collect_l1i_unroll_caps(const nir_shader *nir, struct exec_list *cf_list,
          break;
       }
    }
+   return progress;
 }
 
-static void
-hk_apple9_cap_loop_unroll_l1i(nir_shader *nir)
+static bool
+hk_apple9_cap_loop_unroll_l1i(nir_shader *nir, bool clear_unroll_hints)
 {
+   bool progress = false;
    const nir_variable_mode indirect_mask = nir->options->force_indirect_unrolling;
    const bool force_sampler = nir->options->force_indirect_unrolling_sampler;
    nir_foreach_function_impl(impl, nir) {
@@ -5166,105 +4776,19 @@ hk_apple9_cap_loop_unroll_l1i(nir_shader *nir)
                            (int)force_sampler);
       unsigned est = hk_cf_list_est_instrs(&impl->body);
       unsigned indirect_est = est;
-      hk_collect_l1i_unroll_caps(nir, &impl->body, &est, &indirect_est, NULL,
-                                 true);
+      bool impl_progress = hk_collect_l1i_unroll_caps(
+         nir, &impl->body, &est, &indirect_est, clear_unroll_hints);
+      nir_progress(impl_progress, impl, nir_metadata_all);
+      progress |= impl_progress;
    }
-}
-
-static void
-hk_restore_l1i_unroll_caps(struct exec_list *cf_list,
-                           const struct hk_l1i_unroll_tags *tags)
-{
-   foreach_list_typed(nir_cf_node, node, node, cf_list) {
-      switch (node->type) {
-      case nir_cf_node_if: {
-         nir_if *nif = nir_cf_node_as_if(node);
-         hk_restore_l1i_unroll_caps(&nif->then_list, tags);
-         hk_restore_l1i_unroll_caps(&nif->else_list, tags);
-         break;
-      }
-      case nir_cf_node_loop: {
-         nir_loop *loop = nir_cf_node_as_loop(node);
-         nir_block *first = nir_loop_first_block(loop);
-         nir_foreach_instr_safe(instr, first) {
-            if (instr->type != nir_instr_type_intrinsic)
-               continue;
-            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
-            if (intr->intrinsic != nir_intrinsic_load_deref)
-               continue;
-            nir_deref_instr *deref = nir_src_as_deref(intr->src[0]);
-            if (!deref || deref->deref_type != nir_deref_type_var)
-               continue;
-            if (deref->var == tags->none_var || deref->var == tags->unroll_var) {
-               loop->control = deref->var == tags->unroll_var
-                                  ? nir_loop_control_unroll
-                                  : nir_loop_control_none;
-               nir_instr_remove(instr);
-               nir_deref_instr_remove_if_unused(deref);
-            }
-         }
-         hk_restore_l1i_unroll_caps(&loop->body, tags);
-         break;
-      }
-      default:
-         break;
-      }
-   }
-}
-
-static void
-hk_cleanup_l1i_tag_vars(struct hk_l1i_unroll_tags *tags)
-{
-   if (tags->none_var) {
-      tags->none_var->data.mode = 0;
-      exec_node_remove(&tags->none_var->node);
-   }
-   if (tags->unroll_var) {
-      tags->unroll_var->data.mode = 0;
-      exec_node_remove(&tags->unroll_var->node);
-   }
+   return progress;
 }
 
 bool
 hk_apple9_opt_loop_unroll(nir_shader *nir)
 {
-   const nir_variable_mode indirect_mask = nir->options->force_indirect_unrolling;
-   const bool force_sampler = nir->options->force_indirect_unrolling_sampler;
-   struct util_dynarray impl_tags = UTIL_DYNARRAY_INIT;
-
-   nir_foreach_function_impl(impl, nir) {
-      nir_metadata_require(impl, nir_metadata_loop_analysis, indirect_mask,
-                           (int)force_sampler);
-      unsigned est = hk_cf_list_est_instrs(&impl->body);
-      unsigned indirect_est = est;
-      struct hk_l1i_unroll_tags tags = {.impl = impl};
-      hk_collect_l1i_unroll_caps(nir, &impl->body, &est, &indirect_est, &tags,
-                                 false);
-      if (tags.none_var || tags.unroll_var) {
-         struct hk_l1i_unroll_tags *slot =
-            util_dynarray_grow(&impl_tags, struct hk_l1i_unroll_tags, 1);
-         if (slot) {
-            *slot = tags;
-         } else {
-            /* OOM saving tag metadata: roll back immediately so no temporary
-             * cap or tag variable can escape into the shader. */
-            hk_restore_l1i_unroll_caps(&impl->body, &tags);
-            hk_cleanup_l1i_tag_vars(&tags);
-            nir_progress(true, impl, nir_metadata_control_flow |
-                                     nir_metadata_loop_analysis);
-         }
-      }
-   }
-
-   bool progress = nir_opt_loop_unroll(nir);
-
-   util_dynarray_foreach(&impl_tags, struct hk_l1i_unroll_tags, tags) {
-      hk_restore_l1i_unroll_caps(&tags->impl->body, tags);
-      hk_cleanup_l1i_tag_vars(tags);
-      nir_progress(true, tags->impl, nir_metadata_control_flow |
-                                     nir_metadata_loop_analysis);
-   }
-   util_dynarray_fini(&impl_tags);
+   bool progress = hk_apple9_cap_loop_unroll_l1i(nir, false);
+   progress |= nir_opt_loop_unroll(nir);
    return progress;
 }
 

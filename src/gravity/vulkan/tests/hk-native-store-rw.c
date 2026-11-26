@@ -2224,182 +2224,8 @@ test_vectorize_preamble_liveness_policy(void)
       ralloc_free(b.shader);
    }
 
-   /* Case 2: High divergent live-word pressure (> 80 divergent words) must
-    * still enable windowed mode when unwindowed merging raises peak pressure,
-    * keeping distant loads unmerged so heavy shaders do not spill. */
-   {
-      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
-                                                     &apple9_nir_options,
-                                                     "cs_high_div_windowed");
-      nir_def *gid = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
-      nir_def *base = nir_imm_int64(&b, 0x100000);
-      nir_def *bound = nir_load_global_constant(&b, 1, 32, nir_imm_int64(&b, 0x20000),
-                                                .align_mul = 4);
-      nir_def *off = nir_amul_imm(&b, gid, 16);
-
-      nir_def *first = nir_load_global_constant_bounded(
-         &b, 1, 32, base, off, bound, .align_mul = 16, .align_offset = 0);
-
-      /* Keep 84 divergent live values spanning between first and second load. */
-      nir_def *div[84];
-      for (unsigned i = 0; i < ARRAY_SIZE(div); ++i) {
-         div[i] = nir_load_global(&b, 1, 32,
-                                  nir_iadd_imm(&b, nir_u2u64(&b, nir_imul_imm(&b, gid, 4)),
-                                               0x40000 + i * 256),
-                                  .align_mul = 4);
-      }
-
-      nir_def *second = nir_load_global_constant_bounded(
-         &b, 1, 32, base, nir_iadd_imm(&b, off, 4), bound,
-         .align_mul = 16, .align_offset = 4);
-      nir_def *acc = nir_fadd(&b, first, second);
-      for (unsigned i = 0; i < ARRAY_SIZE(div); ++i)
-         acc = nir_fadd(&b, acc, div[i]);
-      nir_store_global(&b, acc, nir_imm_int64(&b, 0x80000),
-                       .write_mask = 0x1, .align_mul = 4);
-      nir_shader_gather_info(b.shader, nir_shader_get_entrypoint(b.shader));
-      hk_lower_nir(dev, b.shader, &rs, false, 0, NULL, 0);
-
-      unsigned vec_loads = 0;
-      nir_foreach_block(blk, nir_shader_get_entrypoint(b.shader)) {
-         nir_foreach_instr(ins, blk) {
-            if (ins->type != nir_instr_type_intrinsic)
-               continue;
-            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(ins);
-            if (intr->intrinsic == nir_intrinsic_load_global_constant &&
-                intr->def.num_components > 1)
-               vec_loads++;
-         }
-      }
-      CHECK(vec_loads == 0);
-      ralloc_free(b.shader);
-   }
-
-   /* Case 3: In the flat 48..84 GPR plateau (832 thr/core on G16G), distant
-    * loads with ~82 divergent live words must merge unwindowed instead of
-    * throttling at the old 80-word budget. */
-   {
-      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
-                                                     &apple9_nir_options,
-                                                     "cs_flat_plateau_unwindowed");
-      nir_def *gid = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
-      nir_def *base = nir_imm_int64(&b, 0x100000);
-      nir_def *bound = nir_load_global_constant(&b, 1, 32, nir_imm_int64(&b, 0x20000),
-                                                .align_mul = 4);
-      nir_def *off = nir_amul_imm(&b, gid, 16);
-
-      nir_def *first = nir_load_global_constant_bounded(
-         &b, 1, 32, base, off, bound, .align_mul = 16, .align_offset = 0);
-
-      nir_def *div[78];
-      for (unsigned i = 0; i < ARRAY_SIZE(div); ++i) {
-         div[i] = nir_load_global(&b, 1, 32,
-                                  nir_iadd_imm(&b, nir_u2u64(&b, nir_imul_imm(&b, gid, 4)),
-                                               0x40000 + i * 256),
-                                  .align_mul = 4);
-      }
-
-      nir_def *second = nir_load_global_constant_bounded(
-         &b, 1, 32, base, nir_iadd_imm(&b, off, 4), bound,
-         .align_mul = 16, .align_offset = 4);
-      nir_def *acc = nir_fadd(&b, first, second);
-      for (unsigned i = 0; i < ARRAY_SIZE(div); ++i)
-         acc = nir_fadd(&b, acc, div[i]);
-      nir_store_global(&b, acc, nir_imm_int64(&b, 0x80000),
-                       .write_mask = 0x1, .align_mul = 4);
-      nir_shader_gather_info(b.shader, nir_shader_get_entrypoint(b.shader));
-      hk_lower_nir(dev, b.shader, &rs, false, 0, NULL, 0);
-
-      unsigned vec_loads = 0;
-      nir_foreach_block(blk, nir_shader_get_entrypoint(b.shader)) {
-         nir_foreach_instr(ins, blk) {
-            if (ins->type != nir_instr_type_intrinsic)
-               continue;
-            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(ins);
-            if (intr->intrinsic == nir_intrinsic_load_global_constant &&
-                intr->def.num_components == 2)
-               vec_loads++;
-         }
-      }
-      CHECK(vec_loads == 1);
-      ralloc_free(b.shader);
-   }
-
-   /* Case 4: Below 48 GPRs, unwindowed merging that jumps >= 4 live words
-    * across a real G16G occupancy cliff (24-GPR tier -> 28-GPR tier) must
-    * fall back to windowed merging when windowed preserves the higher tier. */
-   {
-      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
-                                                     &apple9_nir_options,
-                                                     "cs_sub48_cliff_windowed");
-      nir_def *gid = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
-      nir_def *base0 = nir_imm_int64(&b, 0x100000);
-      nir_def *base1 = nir_imm_int64(&b, 0x200000);
-      nir_def *bound = nir_load_global_constant(&b, 1, 32, nir_imm_int64(&b, 0x20000),
-                                                .align_mul = 4);
-      nir_def *off = nir_amul_imm(&b, gid, 16);
-
-      nir_def *a0 = nir_load_global_constant_bounded(
-         &b, 1, 32, base0, off, bound, .align_mul = 16, .align_offset = 0);
-      nir_def *b0 = nir_load_global_constant_bounded(
-         &b, 1, 32, base1, off, bound, .align_mul = 16, .align_offset = 0);
-
-      nir_def *div[16];
-      for (unsigned i = 0; i < ARRAY_SIZE(div); ++i) {
-         div[i] = nir_load_global(&b, 1, 32,
-                                  nir_iadd_imm(&b, nir_u2u64(&b, nir_imul_imm(&b, gid, 4)),
-                                               0x40000 + i * 256),
-                                  .align_mul = 4);
-      }
-
-      nir_def *acc = nir_fadd(&b, a0, b0);
-      for (unsigned i = 0; i < ARRAY_SIZE(div); ++i)
-         acc = nir_fadd(&b, acc, div[i]);
-
-      /* Distant fields hoisted across all 16 live defs would add 6 live words,
-       * crossing the 24-GPR G16G occupancy cliff. */
-      nir_def *a1 = nir_load_global_constant_bounded(
-         &b, 1, 32, base0, nir_iadd_imm(&b, off, 4), bound,
-         .align_mul = 16, .align_offset = 4);
-      nir_def *a2 = nir_load_global_constant_bounded(
-         &b, 1, 32, base0, nir_iadd_imm(&b, off, 8), bound,
-         .align_mul = 16, .align_offset = 8);
-      nir_def *a3 = nir_load_global_constant_bounded(
-         &b, 1, 32, base0, nir_iadd_imm(&b, off, 12), bound,
-         .align_mul = 16, .align_offset = 12);
-      nir_def *b1 = nir_load_global_constant_bounded(
-         &b, 1, 32, base1, nir_iadd_imm(&b, off, 4), bound,
-         .align_mul = 16, .align_offset = 4);
-      nir_def *b2 = nir_load_global_constant_bounded(
-         &b, 1, 32, base1, nir_iadd_imm(&b, off, 8), bound,
-         .align_mul = 16, .align_offset = 8);
-      nir_def *b3 = nir_load_global_constant_bounded(
-         &b, 1, 32, base1, nir_iadd_imm(&b, off, 12), bound,
-         .align_mul = 16, .align_offset = 12);
-      acc = nir_fadd(&b, acc, nir_fadd(&b, nir_fadd(&b, a1, a2), a3));
-      acc = nir_fadd(&b, acc, nir_fadd(&b, nir_fadd(&b, b1, b2), b3));
-      nir_store_global(&b, acc, nir_imm_int64(&b, 0x80000),
-                       .write_mask = 0x1, .align_mul = 4);
-      nir_shader_gather_info(b.shader, nir_shader_get_entrypoint(b.shader));
-      hk_lower_nir(dev, b.shader, &rs, false, 0, NULL, 0);
-
-      unsigned vec4_loads = 0;
-      nir_foreach_block(blk, nir_shader_get_entrypoint(b.shader)) {
-         nir_foreach_instr(ins, blk) {
-            if (ins->type != nir_instr_type_intrinsic)
-               continue;
-            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(ins);
-            if (intr->intrinsic == nir_intrinsic_load_global_constant &&
-                intr->def.num_components == 4)
-               vec4_loads++;
-         }
-      }
-      CHECK(vec4_loads == 0);
-      ralloc_free(b.shader);
-   }
-
    free(dev);
-   puts("vectorize preamble-aware liveness policy: pass");
+   puts("vectorize global single-pass policy: pass");
    return 0;
 }
 
@@ -2524,10 +2350,16 @@ test_l1i_loop_unroll_cap(void)
       NIR_PASS(_, b.shader, nir_opt_copy_prop);
       NIR_PASS(_, b.shader, nir_opt_dce);
       CHECK(shader_loop_count(b.shader) == 1);
-      CHECK(!hk_apple9_opt_loop_unroll(b.shader));
+      bool prog = false;
+      NIR_PASS(prog, b.shader, hk_apple9_opt_loop_unroll);
+      CHECK(prog);
       CHECK(shader_loop_count(b.shader) == 1);
       nir_loop *surviving = shader_nth_loop(b.shader, 0);
-      CHECK(surviving && surviving->control == nir_loop_control_none);
+      CHECK(surviving && surviving->control == nir_loop_control_dont_unroll);
+      prog = false;
+      NIR_PASS(prog, b.shader, hk_apple9_opt_loop_unroll);
+      CHECK(!prog);
+      CHECK(shader_loop_count(b.shader) == 1);
       ralloc_free(b.shader);
    }
 
@@ -2569,93 +2401,6 @@ test_l1i_loop_unroll_cap(void)
       CHECK(shader_loop_count(b.shader) == 1);
       CHECK(hk_apple9_opt_loop_unroll(b.shader));
       CHECK(shader_loop_count(b.shader) == 0);
-      ralloc_free(b.shader);
-   }
-
-   /* Case 4: Identical-body sibling loops inside a 1-iteration parent (tested
-    * in BOTH orders: capped-first / orig-dont_unroll-second, and vice versa).
-    * When the parent unrolls and clones both children, the temporarily capped
-    * child must have its control restored (and unroll after CSE shrinks it
-    * below the L1I budget) while the identical originally-dont_unroll sibling
-    * must preserve dont_unroll. */
-   for (unsigned order = 0; order < 2; ++order) {
-      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
-                                                     &apple9_nir_options,
-                                                     "cs_cloned_identical_siblings");
-      nir_function_impl *impl = nir_shader_get_entrypoint(b.shader);
-      nir_variable *p_idx = nir_local_variable_create(impl, glsl_uint_type(), "p");
-      nir_variable *idx[2] = {
-         nir_local_variable_create(impl, glsl_uint_type(), "c0"),
-         nir_local_variable_create(impl, glsl_uint_type(), "c1"),
-      };
-      nir_variable *acc = nir_local_variable_create(impl, glsl_vec4_type(), "acc");
-      nir_def *gid = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
-      nir_def *handle = nir_imm_int(&b, 0);
-      nir_store_var(&b, p_idx, nir_imm_int(&b, 0), 1);
-      nir_store_var(&b, acc, nir_imm_vec4(&b, 0, 0, 0, 0), 0xf);
-
-      nir_push_loop(&b);
-      {
-         nir_def *p = nir_load_var(&b, p_idx);
-         nir_break_if(&b, nir_uge_imm(&b, p, 1));
-
-         for (unsigned s = 0; s < 2; ++s) {
-            bool is_orig_dont = (s == (order == 0 ? 1u : 0u));
-            nir_store_var(&b, idx[s], nir_imm_int(&b, 0), 1);
-            nir_loop *child = nir_push_loop(&b);
-            if (is_orig_dont)
-               child->control = nir_loop_control_dont_unroll;
-            {
-               nir_def *c = nir_load_var(&b, idx[s]);
-               nir_break_if(&b, nir_uge_imm(&b, c, 27));
-               nir_def *sum = nir_load_var(&b, acc);
-               for (unsigned k = 0; k < 3; ++k) {
-                  nir_def *coord = nir_vec4(&b, c, gid, nir_imm_int(&b, 0),
-                                            nir_imm_int(&b, 0));
-                  nir_def *px = nir_bindless_image_load(
-                     &b, 4, 32, handle, coord, nir_imm_int(&b, 0),
-                     nir_imm_int(&b, 0), .image_dim = GLSL_SAMPLER_DIM_2D,
-                     .dest_type = nir_type_float32,
-                     .access = ACCESS_CAN_REORDER | ACCESS_NON_WRITEABLE);
-                  sum = nir_fadd(&b, sum, px);
-               }
-               nir_store_var(&b, acc, sum, 0xf);
-               nir_store_var(&b, idx[s], nir_iadd_imm(&b, c, 1), 1);
-            }
-            nir_pop_loop(&b, NULL);
-         }
-
-         nir_store_var(&b, p_idx, nir_iadd_imm(&b, p, 1), 1);
-      }
-      nir_pop_loop(&b, NULL);
-
-      nir_store_global(&b, nir_load_var(&b, acc), nir_imm_int64(&b, 0x80000),
-                       .write_mask = 0xf, .align_mul = 4);
-      NIR_PASS(_, b.shader, nir_lower_vars_to_ssa);
-      NIR_PASS(_, b.shader, nir_opt_copy_prop);
-      NIR_PASS(_, b.shader, nir_opt_dce);
-      CHECK(shader_loop_count(b.shader) == 3);
-
-      /* Parent unrolls (3 -> 2 loops), cloning both identical children. */
-      CHECK(hk_apple9_opt_loop_unroll(b.shader));
-      CHECK(shader_loop_count(b.shader) == 2);
-      nir_loop *child0 = shader_nth_loop(b.shader, 0);
-      nir_loop *child1 = shader_nth_loop(b.shader, 1);
-      nir_loop_control expect0 =
-         order == 0 ? nir_loop_control_none : nir_loop_control_dont_unroll;
-      nir_loop_control expect1 =
-         order == 0 ? nir_loop_control_dont_unroll : nir_loop_control_none;
-      CHECK(child0 && child0->control == expect0);
-      CHECK(child1 && child1->control == expect1);
-
-      /* CSE collapses the 3 identical loads per loop to 1 (below 1800 budget),
-       * so a second unroll pass unrolls only the formerly-capped sibling. */
-      NIR_PASS(_, b.shader, nir_opt_cse);
-      NIR_PASS(_, b.shader, nir_opt_dce);
-      CHECK(hk_apple9_opt_loop_unroll(b.shader));
-      CHECK(shader_loop_count(b.shader) == 1);
-      nir_loop *remaining = shader_nth_loop(b.shader, 0);
-      CHECK(remaining && remaining->control == nir_loop_control_dont_unroll);
       ralloc_free(b.shader);
    }
 
@@ -2702,10 +2447,16 @@ test_l1i_loop_unroll_cap(void)
       NIR_PASS(_, b.shader, nir_opt_copy_prop);
       NIR_PASS(_, b.shader, nir_opt_dce);
       CHECK(shader_loop_count(b.shader) == 1);
-      CHECK(!hk_apple9_opt_loop_unroll(b.shader));
+      bool prog = false;
+      NIR_PASS(prog, b.shader, hk_apple9_opt_loop_unroll);
+      CHECK(prog);
       CHECK(shader_loop_count(b.shader) == 1);
       nir_loop *surviving = shader_nth_loop(b.shader, 0);
-      CHECK(surviving && surviving->control == nir_loop_control_unroll);
+      CHECK(surviving && surviving->control == nir_loop_control_dont_unroll);
+      prog = false;
+      NIR_PASS(prog, b.shader, hk_apple9_opt_loop_unroll);
+      CHECK(!prog);
+      CHECK(shader_loop_count(b.shader) == 1);
       ralloc_free(b.shader);
    }
 
@@ -2745,7 +2496,13 @@ test_l1i_loop_unroll_cap(void)
       NIR_PASS(_, b.shader, nir_opt_copy_prop);
       NIR_PASS(_, b.shader, nir_opt_dce);
       CHECK(shader_loop_count(b.shader) == 1);
-      CHECK(!hk_apple9_opt_loop_unroll(b.shader));
+      bool prog = false;
+      NIR_PASS(prog, b.shader, hk_apple9_opt_loop_unroll);
+      CHECK(prog);
+      CHECK(shader_loop_count(b.shader) == 1);
+      prog = false;
+      NIR_PASS(prog, b.shader, hk_apple9_opt_loop_unroll);
+      CHECK(!prog);
       CHECK(shader_loop_count(b.shader) == 1);
       ralloc_free(b.shader);
    }

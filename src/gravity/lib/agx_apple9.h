@@ -182,7 +182,6 @@ struct agx_apple9_uniform_draw {
     */
    uint8_t ppp_record[AGX_APPLE9_PPP_RECORD_MAX];
    uint16_t ppp_size, ppp_viewport_offset, ppp_viewport_words;
-   uint64_t buffers[2][AGX_APPLE9_MAX_GRAPHICS_BUFFERS];
    uint64_t vertex_table;
    uint64_t fragment_table;
    /* Graphics stage indices: vertex = 0, fragment = 1. */
@@ -212,18 +211,15 @@ struct agx_apple9_uniform_draw {
 };
 
 /* Clear a record for reuse without touching its large arrays:
- * agx_apple9_prepare_draw_alloc rebuilds ppp_record, and buffers and
- * viewports are read only up to the counts the caller fills in. */
+ * agx_apple9_prepare_draw_alloc rebuilds ppp_record, and viewports are read
+ * only up to viewport_count. */
 static inline void
 agx_apple9_uniform_draw_reset(struct agx_apple9_uniform_draw *draw)
 {
    memset(draw, 0, offsetof(struct agx_apple9_uniform_draw, ppp_record));
    memset(&draw->ppp_size, 0,
-          offsetof(struct agx_apple9_uniform_draw, buffers) -
-             offsetof(struct agx_apple9_uniform_draw, ppp_size));
-   memset(&draw->vertex_table, 0,
           offsetof(struct agx_apple9_uniform_draw, viewports) -
-             offsetof(struct agx_apple9_uniform_draw, vertex_table));
+             offsetof(struct agx_apple9_uniform_draw, ppp_size));
    memset(&draw->scissor_index, 0,
           sizeof(*draw) -
              offsetof(struct agx_apple9_uniform_draw, scissor_index));
