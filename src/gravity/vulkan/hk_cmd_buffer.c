@@ -1932,6 +1932,8 @@ hk_optimize_empty_vdm(struct hk_cmd_buffer *cmd)
          cmd, &cmd->current_cs.cs, true, HK_SYNC_ALL);
       if (ts_cs) {
          ts_cs->timestamp.end = cs->timestamp.end;
+         if (ts_cs->stats.cmds == 0)
+            hk_emit_timestamp_nop(cmd, HK_SYNC_ALL);
 
          /* If a post-graphics stream exists (e.g., a second timestamp write
           * inside this render pass copying from cs->timestamp.end), place

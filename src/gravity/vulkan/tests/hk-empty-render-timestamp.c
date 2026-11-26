@@ -2,6 +2,26 @@
 #include "../hk_cmd_buffer.h"
 #include "../hk_query_pool.h"
 #include "hk_entrypoints.h"
+#include "libagx_shaders.h"
+
+void __wrap_hk_dispatch_precomp(struct hk_cmd_buffer *cmd, struct agx_grid grid,
+                                enum agx_barrier barrier,
+                                enum libagx_program idx, void *data,
+                                size_t data_size);
+
+void
+__wrap_hk_dispatch_precomp(struct hk_cmd_buffer *cmd, struct agx_grid grid,
+                           enum agx_barrier barrier, enum libagx_program idx,
+                           void *data, size_t data_size)
+{
+   struct hk_cs **target = (barrier & AGX_POSTGFX)  ? &cmd->current_cs.post_gfx
+                           : (barrier & AGX_PREGFX) ? &cmd->current_cs.pre_gfx
+                                                    : &cmd->current_cs.cs;
+   struct hk_cs *cs = hk_cmd_buffer_get_cs_general(
+      cmd, target, true, cmd->sync_scope ?: HK_SYNC_ALL);
+   if (cs)
+      cs->stats.cmds++;
+}
 
 #define CHECK(c)                                                               \
    do {                                                                        \

@@ -1390,17 +1390,25 @@ test_sync_ordering_edge_cases(void)
 
    struct hk_cs *ts_cs1 = hk_cmd_buffer_get_cs_general(
       cmd, &cmd->current_cs.cs, true, HK_SYNC_COMPUTE);
+   ts_cs1->stats.cmds = 1;
+   precomp_calls = 0;
    hk_CmdWriteTimestamp2(hk_cmd_buffer_to_handle(cmd),
                          VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
                          hk_query_pool_to_handle(&ts_qp), 0);
-   CHECK(cmd->current_cs.cs == ts_cs1 && ts_cs1->timestamp.end.handle == 11);
-   /* D2 into ts_cs1, then TS2 splits into ts_cs2. */
-   hk_cmd_sync_work(cmd, ts_cs1, HK_SYNC_COMPUTE);
+   CHECK(precomp_calls == 0);
+   CHECK(cmd->current_cs.cs == NULL && ts_cs1->timestamp.end.handle == 11);
+   /* D2 starts in a fresh stream after TS1, then TS2 attaches to ts_cs2 and
+    * closes it cleanly without dragging D2 before TS1.
+    */
+   struct hk_cs *ts_cs2 = hk_cmd_buffer_get_cs_general(
+      cmd, &cmd->current_cs.cs, true, HK_SYNC_COMPUTE);
+   CHECK(ts_cs2 != NULL && ts_cs2 != ts_cs1 && ts_cs2->timestamp.end.handle == 0);
+   ts_cs2->stats.cmds = 1;
    hk_CmdWriteTimestamp2(hk_cmd_buffer_to_handle(cmd),
                          VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
                          hk_query_pool_to_handle(&ts_qp), 1);
-   struct hk_cs *ts_cs2 = cmd->current_cs.cs;
-   CHECK(ts_cs2 != NULL && ts_cs2 != ts_cs1 && ts_cs2->timestamp.end.handle == 11);
+   CHECK(precomp_calls == 0);
+   CHECK(cmd->current_cs.cs == NULL && ts_cs2->timestamp.end.handle == 11);
    CHECK(ts_cs2->sync_stages == HK_SYNC_COMPUTE);
 
    hk_sync_init(&st);
@@ -1415,6 +1423,55 @@ test_sync_ordering_edge_cases(void)
                                                     struct hk_sync_event),
                          cmd->sync_remap.data, h1_streams, 2, false));
    CHECK(h1_streams[ts_cs2->sync_id].wait.engine[HK_SYNC_CDM] == 1);
+
+   /* --- H2: TS0(TOP_OF_PIPE) -> Dispatch -> TS1(BOTTOM_OF_PIPE) in one CB
+    *         brackets the dispatch cleanly in a separate stream, and emits a
+    *         1-thread NOP only on the otherwise-empty TS0 stream.
+    */
+   list_for_each_entry_safe(struct hk_cs, iter, &cmd->control_streams, node) {
+      list_del(&iter->node);
+      hk_cs_destroy(iter);
+   }
+   cmd->current_cs.cs = cmd->current_cs.gfx = NULL;
+   util_dynarray_clear(&cmd->sync_events);
+   util_dynarray_clear(&cmd->sync_remap);
+   util_dynarray_clear(&cmd->sync_first_event);
+
+   precomp_calls = 0;
+   hk_CmdWriteTimestamp2(hk_cmd_buffer_to_handle(cmd),
+                         VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT,
+                         hk_query_pool_to_handle(&ts_qp), 0);
+   CHECK(precomp_calls == 1 && precomp_last_idx == LIBAGX_TIMESTAMP_NOP);
+   CHECK(cmd->current_cs.cs == NULL);
+   struct hk_cs *h2_cs0 = list_last_entry(&cmd->control_streams, struct hk_cs, node);
+   CHECK(h2_cs0->timestamp.end.handle == 11 && h2_cs0->timestamp.end.offset_B == 0);
+
+   struct hk_cs *h2_cs1 = hk_cmd_buffer_get_cs_general(
+      cmd, &cmd->current_cs.cs, true, HK_SYNC_COMPUTE);
+   CHECK(h2_cs1 != NULL && h2_cs1 != h2_cs0 && h2_cs1->timestamp.end.handle == 0);
+   h2_cs1->stats.cmds = 1;
+
+   precomp_calls = 0;
+   hk_CmdWriteTimestamp2(hk_cmd_buffer_to_handle(cmd),
+                         VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT,
+                         hk_query_pool_to_handle(&ts_qp), 1);
+   CHECK(precomp_calls == 0);
+   CHECK(cmd->current_cs.cs == NULL);
+   CHECK(h2_cs1->timestamp.end.handle == 11 && h2_cs1->timestamp.end.offset_B == 8);
+   CHECK(list_length(&cmd->control_streams) == 2);
+
+   hk_sync_init(&st);
+   struct hk_sync_stream h2_streams[2] = {
+      {.engine = HK_SYNC_CDM, .index = 1, .before = {0, 0},
+       .wait = hk_sync_empty(), .wait_tiling = hk_sync_empty()},
+      {.engine = HK_SYNC_CDM, .index = 2, .before = {0, 1},
+       .wait = hk_sync_empty(), .wait_tiling = hk_sync_empty()},
+   };
+   CHECK(hk_sync_resolve(&st, cmd->sync_events.data,
+                         util_dynarray_num_elements(&cmd->sync_events,
+                                                    struct hk_sync_event),
+                         cmd->sync_remap.data, h2_streams, 2, false));
+   CHECK(h2_streams[h2_cs1->sync_id].wait.engine[HK_SYNC_CDM] == 1);
 
    /* --- M1: Compute-only PIPELINE_STATISTICS EndQuery orders availability
     *         write after an already-closed compute producer stream.

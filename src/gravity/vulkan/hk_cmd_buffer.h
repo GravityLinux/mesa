@@ -1764,6 +1764,7 @@ hk_get_descriptors_state(struct hk_cmd_buffer *cmd,
 
 void hk_flush_ia_stats(struct hk_cmd_buffer *cmd);
 void hk_flush_query_writes(struct hk_cmd_buffer *cmd);
+void hk_emit_timestamp_nop(struct hk_cmd_buffer *cmd, unsigned scope);
 struct hk_cs *hk_occlusion_prepare_draw(struct hk_cmd_buffer *cmd, struct hk_cs *cs);
 
 void hk_cmd_buffer_flush_push_descriptors(struct hk_cmd_buffer *cmd,

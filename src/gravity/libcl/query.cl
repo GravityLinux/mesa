@@ -141,3 +141,14 @@ libagx_write_u32(global uint32_t *address, uint32_t value)
 {
    *address = value;
 }
+
+/* Minimal 1-thread no-op launch so a timestamp-only CDM control stream still
+ * executes a compute launch on Apple9 G16 firmware, which otherwise skips
+ * writing timestamp_end for a stream with zero dispatches.
+ */
+KERNEL(1)
+libagx_timestamp_nop(global uint32_t *dummy)
+{
+   if (dummy)
+      *dummy = 0;
+}

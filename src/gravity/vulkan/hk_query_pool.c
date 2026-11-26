@@ -478,6 +478,15 @@ hk_CmdResetQueryPool(VkCommandBuffer commandBuffer, VkQueryPool queryPool,
    emit_zero_queries(cmd, pool, firstQuery, queryCount, false);
 }
 
+void
+hk_emit_timestamp_nop(struct hk_cmd_buffer *cmd, unsigned scope)
+{
+   unsigned saved_scope = cmd->sync_scope;
+   cmd->sync_scope = scope;
+   libagx_timestamp_nop(cmd, agx_1d(1), 0, 0);
+   cmd->sync_scope = saved_scope;
+}
+
 VKAPI_ATTR void VKAPI_CALL
 hk_CmdWriteTimestamp2(VkCommandBuffer commandBuffer,
                       VkPipelineStageFlags2 stage, VkQueryPool queryPool,
@@ -555,6 +564,35 @@ hk_CmdWriteTimestamp2(VkCommandBuffer commandBuffer,
          .handle = pool->handle,
          .offset_B = hk_query_offset(pool, query),
       };
+   }
+
+   if (!after_gfx) {
+      /* On Apple9 G16 firmware, a CDM control stream with zero compute
+       * launches (only a barrier + terminate) does not write timestamp_end
+       * unless an earlier launch already ran in the same submission. Emit a
+       * minimal 1-thread no-op launch when the stream has no prior dispatches.
+       */
+      if (cs->stats.cmds == 0)
+         hk_emit_timestamp_nop(cmd, ts_scope);
+
+      /* Close the compute stream right after attaching its end timestamp so
+       * subsequent dispatches start in a fresh stream instead of running
+       * before this timestamp is written.
+       */
+      perf_debug(cmd, "Closing compute stream after timestamp");
+      hk_cs_end_hint(cmd, HK_CS_END_QUERY);
+      hk_cmd_buffer_end_compute(cmd);
+
+      /* Order later work in the same stage scope after this timestamp stream
+       * so paired timestamps around a dispatch serialize cleanly.
+       */
+      if (ts_scope == HK_SYNC_COMPUTE) {
+         hk_cmd_sync_barrier(cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                             VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, 0, 0);
+      } else if (ts_scope == HK_SYNC_TRANSFER) {
+         hk_cmd_sync_barrier(cmd, VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT,
+                             VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT, 0, 0);
+      }
    }
 
    /* From the Vulkan spec:
@@ -745,7 +783,7 @@ hk_query_is_available(struct hk_device *dev, struct hk_query_pool *pool,
       const struct hk_query_report *report =
          hk_query_report_map(pool, query);
 
-      return report->value != LIBAGX_QUERY_UNAVAILABLE;
+      return p_atomic_read(&report->value) != LIBAGX_QUERY_UNAVAILABLE;
    }
 }
 
