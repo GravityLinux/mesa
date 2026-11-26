@@ -52,6 +52,10 @@ struct agx_apple9_mesh_key {
    /* Caller detected zero declared vertices or primitives before any
     * primitive-vertex capacity expansion; publication clamps counts to (0, 0). */
    bool empty_output;
+   /* Caller lowered per-primitive outputs via primitive_vertices duplication,
+    * which appends up to `primitives` duplicated provoking vertices at
+    * completion. */
+   bool has_primitive_vertices;
 };
 
 #define AGX_APPLE9_MESH_KEY                                                    \
@@ -137,6 +141,10 @@ struct agx_apple9_mesh_layout {
    /* Exact nonzero index-row bucket (multiple of 4) when all non-empty
     * workgroups share one bucket, or 0 to derive from max_primitives. */
    uint16_t fixed_idx_rows;
+   /* Tight upper bound on published vertices across all SetMeshOutputsEXT
+    * calls when statically bounded below max_vertices (including any
+    * duplicated primitive_vertices), or 0 to use max_vertices. */
+   uint16_t max_emitted_vertices;
 };
 
 static inline unsigned
@@ -191,6 +199,17 @@ agx_apple9_mesh_inv_mod_pow2(uint32_t a, uint32_t mask)
    for (unsigned i = 0; i < 4; ++i)
       inv = (inv * (2u - a * inv)) & mask;
    return inv;
+}
+
+static inline uint32_t
+agx_apple9_mesh_effective_max_vertices(const struct agx_apple9_mesh_layout *layout)
+{
+   if (!layout)
+      return 0;
+   if (layout->max_emitted_vertices &&
+       layout->max_emitted_vertices < layout->max_vertices)
+      return layout->max_emitted_vertices;
+   return layout->max_vertices;
 }
 
 static inline uint64_t
@@ -261,7 +280,8 @@ agx_apple9_mesh_ring_plan_solve(const struct agx_apple9_mesh_layout *layout,
          : 4u;
    if (n > 256 || layout->max_vertices > 256u)
       return false;
-   uint64_t quads = ((uint64_t)layout->max_vertices + 3u) / 4u;
+   uint32_t eff_max_verts = agx_apple9_mesh_effective_max_vertices(layout);
+   uint64_t quads = ((uint64_t)eff_max_verts + 3u) / 4u;
    uint64_t planes = (n + 3u) & ~UINT64_C(3);
    uint64_t idx_rows =
       (!layout->variable_idx_rows && layout->fixed_idx_rows)
@@ -284,7 +304,7 @@ agx_apple9_mesh_ring_plan_solve(const struct agx_apple9_mesh_layout *layout,
             if (out_plan) {
                *out_plan = (struct agx_apple9_mesh_ring_plan){
                   .const_u0_b =
-                     q == quads ? layout->max_vertices : (uint32_t)(q * 4u),
+                     q == quads ? eff_max_verts : (uint32_t)(q * 4u),
                   .max_stride = (uint32_t)stride,
                   .stride_gcd = (uint32_t)stride,
                   .max_live_rows = (uint32_t)live_rows,

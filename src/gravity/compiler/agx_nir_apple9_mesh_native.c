@@ -290,7 +290,7 @@ primitive_outputs(nir_shader *nir, const struct agx_apple9_mesh_key *key,
    bool use_hw_prim =
       allow_hw_prim && user_prim &&
       (force_hw_prim ||
-       (duplicate && vbase + pcount > 256) ||
+       (duplicate && vbase + pcount >= 256) ||
        (user_prim & vertex) != 0);
    if (use_hw_prim)
       *mask &= ~user_prim;
@@ -1248,6 +1248,7 @@ agx_nir_lower_apple9_native_mesh(
    key.pad_variable_idx_planes = options && options->attributes;
    key.clip_linked = clip_linked;
    key.empty_output = empty_output;
+   key.has_primitive_vertices = primitive_vertices != 0;
    if (!agx_nir_lower_apple9_mesh(nir, &key, info, reason))
       return false;
    if (native_object_payload) {

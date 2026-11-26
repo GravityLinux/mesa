@@ -90,6 +90,29 @@ location(const nir_intrinsic_instr *intr)
 }
 
 static bool
+mesh_count_const_or_zero_bcsel(nir_src src, uint32_t *out_val)
+{
+   nir_scalar s = nir_scalar_resolved(src.ssa, 0);
+   if (nir_scalar_is_const(s)) {
+      *out_val = (uint32_t)nir_scalar_as_uint(s);
+      return true;
+   }
+   if (nir_scalar_is_alu(s) && nir_scalar_alu_op(s) == nir_op_bcsel) {
+      nir_scalar a = nir_scalar_chase_alu_src(s, 1);
+      nir_scalar b = nir_scalar_chase_alu_src(s, 2);
+      if (nir_scalar_is_const(a) && nir_scalar_is_const(b)) {
+         uint64_t va = nir_scalar_as_uint(a);
+         uint64_t vb = nir_scalar_as_uint(b);
+         if ((va == 0 || vb == 0 || va == vb) && MAX2(va, vb) <= UINT32_MAX) {
+            *out_val = (uint32_t)MAX2(va, vb);
+            return true;
+         }
+      }
+   }
+   return false;
+}
+
+static bool
 validate(nir_shader *nir, const struct agx_apple9_mesh_key *key,
          struct agx_apple9_mesh_layout *layout, const char **reason)
 {
@@ -170,6 +193,8 @@ validate(nir_shader *nir, const struct agx_apple9_mesh_key *key,
    uint64_t max_idx_rows =
       nir->info.stage == MESA_SHADER_MESH ? agx_apple9_mesh_idx_rows(layout) : 0;
    bool idx_variable = false;
+   bool v_variable = false, p_variable = false, saw_set_counts = false;
+   uint32_t max_v_const = 0, max_p_const = 0;
    uint16_t idx_bucket = 0;
    uint8_t vertex[VARYING_SLOT_MAX] = {0}, primitive[VARYING_SLOT_MAX] = {0};
    nir_foreach_function_impl(impl, nir) {
@@ -250,22 +275,37 @@ validate(nir_shader *nir, const struct agx_apple9_mesh_key *key,
                        nir->info.mesh.max_primitives_out))
                   return fail(reason,
                               "Apple9 mesh counts exceed the output declaration");
+               saw_set_counts = true;
+               uint32_t v_val = 0;
+               if (!v_variable) {
+                  if (!mesh_count_const_or_zero_bcsel(intr->src[0], &v_val) ||
+                      v_val > nir->info.mesh.max_vertices_out)
+                     v_variable = true;
+                  else
+                     max_v_const = MAX2(max_v_const, v_val);
+               }
+               uint32_t p_val = 0;
+               bool p_const =
+                  mesh_count_const_or_zero_bcsel(intr->src[1], &p_val) &&
+                  p_val <= nir->info.mesh.max_primitives_out;
+               if (!p_const)
+                  p_variable = true;
+               else
+                  max_p_const = MAX2(max_p_const, p_val);
                if (max_idx_rows > 4u && !idx_variable) {
-                  if (!nir_src_is_const(intr->src[1])) {
+                  if (!p_const) {
                      idx_variable = true;
-                  } else {
-                     uint64_t p = nir_src_as_uint(intr->src[1]);
-                     if (p > 0) {
-                        uint16_t bucket =
-                           (uint16_t)(DIV_ROUND_UP(
-                                         p * layout->indices_per_primitive,
-                                         64u) *
-                                      4u);
-                        if (!idx_bucket)
-                           idx_bucket = bucket;
-                        else if (idx_bucket != bucket)
-                           idx_variable = true;
-                     }
+                  } else if (p_val > 0) {
+                     uint16_t bucket =
+                        (uint16_t)(DIV_ROUND_UP(
+                                      (uint64_t)p_val *
+                                         layout->indices_per_primitive,
+                                      64u) *
+                                   4u);
+                     if (!idx_bucket)
+                        idx_bucket = bucket;
+                     else if (idx_bucket != bucket)
+                        idx_variable = true;
                   }
                }
             }
@@ -362,6 +402,18 @@ validate(nir_shader *nir, const struct agx_apple9_mesh_key *key,
    } else {
       layout->variable_idx_rows = false;
       layout->fixed_idx_rows = idx_bucket ? idx_bucket : (uint16_t)max_idx_rows;
+   }
+
+   layout->max_emitted_vertices = 0;
+   if (saw_set_counts && !v_variable) {
+      if (!key->has_primitive_vertices) {
+         if (max_v_const > 0 && max_v_const < layout->max_vertices)
+            layout->max_emitted_vertices = (uint16_t)max_v_const;
+      } else if (!p_variable) {
+         uint32_t total_v = max_v_const + max_p_const;
+         if (total_v > 0 && total_v < layout->max_vertices)
+            layout->max_emitted_vertices = (uint16_t)total_v;
+      }
    }
 
    /* ViewportIndex is linked as a flat varying for fragment reads AND packed

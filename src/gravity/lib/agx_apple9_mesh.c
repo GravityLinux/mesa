@@ -81,7 +81,8 @@ agx_apple9_mesh_wg_rows(const struct agx_apple9_mesh_layout *layout,
       return false;
    uint64_t n =
       (uint64_t)layout->vertex_components + (layout->primitive_components != 0);
-   uint64_t quads = ((uint64_t)layout->max_vertices + 3u) / 4u;
+   uint64_t quads =
+      ((uint64_t)agx_apple9_mesh_effective_max_vertices(layout) + 3u) / 4u;
    uint64_t planes = (n + 3u) & ~UINT64_C(3);
    uint64_t header = MAX2(agx_apple9_mesh_idx_rows(layout),
                           (uint64_t)AGX_APPLE9_MESH_RING_HEADER_ROWS);

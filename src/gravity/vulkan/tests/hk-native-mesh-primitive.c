@@ -206,7 +206,7 @@ int
 main(void)
 {
    glsl_type_singleton_init_or_ref();
-   const unsigned shapes[][3] = {{3, 2, 1}, {20, 10, 16}, {64, 124, 32}, {128, 128, 64}};
+   const unsigned shapes[][3] = {{3, 2, 1}, {20, 10, 16}, {64, 124, 32}, {127, 128, 64}};
    for (unsigned s = 0; s < ARRAY_SIZE(shapes); ++s) {
       for (unsigned last = 0; last < 2; ++last) {
          unsigned v = shapes[s][0], p = shapes[s][1], l = shapes[s][2];

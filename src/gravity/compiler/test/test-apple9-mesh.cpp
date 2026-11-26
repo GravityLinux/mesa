@@ -4150,3 +4150,121 @@ TEST(Apple9MeshNativeExpand, CondRenderQueriesDecoupledPayloadAndReadbacks)
       ralloc_free(b.shader);
    }
 }
+
+TEST(Apple9Mesh, TightEmittedVertexBoundAndV128P128Hw0xd0)
+{
+   /* Over-declared V=256/P=256 shaders emitting constant (32/64/96, 32)
+    * (matching dEQP-VK.mesh_shader.ext.query.*) must record a tight
+    * max_emitted_vertices bound so ring_plan_solve finds a wrap-safe U0_B <= 256. */
+   const struct {
+      enum mesa_prim prim;
+      unsigned v, p;
+   } query_cases[] = {
+      {MESA_PRIM_POINTS, 32, 32},
+      {MESA_PRIM_LINES, 64, 32},
+      {MESA_PRIM_TRIANGLES, 96, 32},
+   };
+   for (const auto &c : query_cases) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_MESH, &apple9_nir_options, "query_v256_const_emit");
+      b.shader->info.workgroup_size[0] = 32;
+      b.shader->info.workgroup_size[1] = 1;
+      b.shader->info.workgroup_size[2] = 1;
+      b.shader->info.mesh.primitive_type = c.prim;
+      b.shader->info.mesh.max_vertices_out = 256;
+      b.shader->info.mesh.max_primitives_out = 256;
+      nir_set_vertex_and_primitive_count(&b, nir_imm_int(&b, c.v),
+                                         nir_imm_int(&b, c.p),
+                                         nir_imm_int(&b, 0));
+      nir_def *lane = nir_load_local_invocation_index(&b);
+      nir_store_per_vertex_output(
+         &b, nir_imm_vec4(&b, 0.0f, 0.0f, 0.0f, 1.0f), lane,
+         nir_imm_int(&b, 0), .write_mask = 0xf, .src_type = nir_type_float32,
+         .io_semantics = {.location = VARYING_SLOT_POS, .num_slots = 1});
+      unsigned k = agx_apple9_mesh_indices_per_primitive(c.prim);
+      nir_store_per_primitive_output(
+         &b, nir_imm_zero(&b, k, 32), lane, nir_imm_int(&b, 0),
+         .write_mask = BITFIELD_MASK(k), .src_type = nir_type_uint32,
+         .io_semantics = {.location = VARYING_SLOT_PRIMITIVE_INDICES,
+                          .num_slots = 1});
+      nir_shader_gather_info(b.shader, nir_shader_get_entrypoint(b.shader));
+
+      agx_apple9_native_mesh_options opts = {};
+      opts.physical_threads = 32;
+      opts.packed_index_publication = true;
+      opts.publication_rounds = true;
+      opts.attributes = true;
+      opts.primitive_vertices = true;
+
+      agx_apple9_mesh_body_info info = {};
+      const char *reason = nullptr;
+      ASSERT_TRUE(agx_nir_lower_apple9_native_mesh(b.shader, true, &opts, &info,
+                                                   &reason))
+         << (reason ?: "");
+      EXPECT_EQ(info.layout.max_vertices, 256u);
+      EXPECT_EQ(info.layout.max_emitted_vertices, c.v);
+      EXPECT_FALSE(info.layout.variable_idx_rows);
+      agx_apple9_mesh_ring_plan plan = {};
+      EXPECT_TRUE(agx_apple9_mesh_ring_plan_solve(&info.layout, &plan));
+      EXPECT_LE(plan.const_u0_b, AGX_APPLE9_MESH_SAFE_U0_B_MAX);
+      EXPECT_GE(plan.const_u0_b, c.v);
+      ralloc_free(b.shader);
+   }
+
+   /* V=128/P=128 points with perprimitiveEXT and bcsel(cond, 0, 128) counts
+    * (matching misc.many_task_mesh_work_groups_*) must route to 0xd0 (avoiding
+    * V=256 duplication) and keep a single wrap-safe bucket U0_B=252 <= 256. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_MESH, &apple9_nir_options, "v128_p128_bcsel");
+      b.shader->info.workgroup_size[0] = 32;
+      b.shader->info.workgroup_size[1] = 1;
+      b.shader->info.workgroup_size[2] = 1;
+      b.shader->info.mesh.primitive_type = MESA_PRIM_POINTS;
+      b.shader->info.mesh.max_vertices_out = 128;
+      b.shader->info.mesh.max_primitives_out = 128;
+      nir_def *lane = nir_load_local_invocation_index(&b);
+      nir_def *cond = nir_ine_imm(&b, nir_channel(&b, nir_load_workgroup_id(&b), 0), 999);
+      nir_def *cnt = nir_bcsel(&b, cond, nir_imm_int(&b, 128), nir_imm_int(&b, 0));
+      nir_set_vertex_and_primitive_count(&b, cnt, cnt, nir_imm_int(&b, 0));
+      nir_store_per_vertex_output(
+         &b, nir_imm_vec4(&b, 0.0f, 0.0f, 0.0f, 1.0f), lane,
+         nir_imm_int(&b, 0), .write_mask = 0xf, .src_type = nir_type_float32,
+         .io_semantics = {.location = VARYING_SLOT_POS, .num_slots = 1});
+      nir_store_per_primitive_output(
+         &b, lane, lane, nir_imm_int(&b, 0), .write_mask = 0x1,
+         .src_type = nir_type_uint32,
+         .io_semantics = {.location = VARYING_SLOT_PRIMITIVE_INDICES,
+                          .num_slots = 1});
+      nir_store_per_primitive_output(
+         &b, nir_imm_vec4(&b, 0.0f, 0.0f, 1.0f, 1.0f), lane,
+         nir_imm_int(&b, 0), .write_mask = 0xf, .src_type = nir_type_float32,
+         .io_semantics = {.location = VARYING_SLOT_VAR0, .num_slots = 1});
+      nir_shader_gather_info(b.shader, nir_shader_get_entrypoint(b.shader));
+
+      agx_apple9_native_mesh_options opts = {};
+      opts.physical_threads = 32;
+      opts.packed_index_publication = true;
+      opts.publication_rounds = true;
+      opts.attributes = true;
+      opts.primitive_vertices = true;
+
+      agx_apple9_mesh_body_info info = {};
+      const char *reason = nullptr;
+      ASSERT_TRUE(agx_nir_lower_apple9_native_mesh(b.shader, true, &opts, &info,
+                                                   &reason))
+         << (reason ?: "");
+      EXPECT_EQ(info.layout.max_vertices, 128u);
+      EXPECT_EQ(info.layout.primitive_components, 4u);
+      EXPECT_FALSE(info.layout.variable_idx_rows);
+      EXPECT_EQ(info.layout.fixed_idx_rows, 8u);
+      agx_apple9_mesh_ring_plan plan = {};
+      EXPECT_TRUE(agx_apple9_mesh_ring_plan_solve(&info.layout, &plan));
+      EXPECT_LE(plan.const_u0_b, AGX_APPLE9_MESH_SAFE_U0_B_MAX);
+      EXPECT_GE(plan.const_u0_b, 128u);
+      EXPECT_EQ(plan.const_u0_b, 168u);
+      EXPECT_EQ(plan.max_stride, 344u);
+      EXPECT_GE(AGX_APPLE9_MESH_RING_ROWS % plan.max_stride, plan.max_live_rows);
+      ralloc_free(b.shader);
+   }
+}
