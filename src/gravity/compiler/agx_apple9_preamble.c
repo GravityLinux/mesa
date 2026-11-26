@@ -71,9 +71,11 @@ apple9_preamble_instruction(const nir_instr *instr, const void *data)
       /* Global reads of memory the shader cannot write, such as Honeykrisp
        * descriptors, keep buffer addresses in uniforms like Metal's arguments. */
       nir_intrinsic_instr *intr = nir_instr_as_intrinsic((nir_instr *)instr);
-      accepted = (intr->intrinsic == nir_intrinsic_load_ubo ||
+      accepted = ((intr->intrinsic == nir_intrinsic_load_ubo &&
+                   !(nir_intrinsic_access(intr) & ACCESS_VOLATILE)) ||
                   (intr->intrinsic == nir_intrinsic_load_global_2x32 &&
-                   (nir_intrinsic_access(intr) & ACCESS_CAN_REORDER))) &&
+                   (nir_intrinsic_access(intr) & ACCESS_CAN_REORDER) &&
+                   !(nir_intrinsic_access(intr) & ACCESS_VOLATILE))) &&
                  nir_foreach_src((nir_instr *)instr, apple9_preamble_source, (void *)data);
       break;
    }
@@ -380,13 +382,50 @@ apple9_main_span(nir_instr *instr, const struct hash_table *original_blocks)
    return last > first ? last - first : 0;
 }
 
+static unsigned
+apple9_block_loop_depth(nir_block *block)
+{
+   unsigned depth = 0;
+   for (nir_cf_node *node = block->cf_node.parent; node; node = node->parent)
+      depth += node->type == nir_cf_node_loop;
+   return depth;
+}
+
+static bool
+apple9_alu_is_sfu(nir_op op)
+{
+   switch (op) {
+   case nir_op_frcp:
+   case nir_op_frsq:
+   case nir_op_fsqrt:
+   case nir_op_fexp2:
+   case nir_op_flog2:
+   case nir_op_fsin_factor_agx:
+      return true;
+   default:
+      return false;
+   }
+}
+
 static float
 apple9_preamble_cost(nir_instr *instr, const void *data)
 {
    const struct apple9_preamble_eligibility *eligibility = data;
    if (!apple9_preamble_instruction(instr, data))
       return 0;
-   float cost = instr->type == nir_instr_type_intrinsic ? 8 : 1;
+   float cost = instr->type == nir_instr_type_intrinsic ? 8.0f
+                : (instr->type == nir_instr_type_alu &&
+                   apple9_alu_is_sfu(nir_instr_as_alu(instr)->op))
+                   ? 4.0f
+                   : 1.0f;
+   struct hash_entry *hoisted =
+      eligibility->original_blocks
+         ? _mesa_hash_table_search(eligibility->original_blocks, instr)
+         : NULL;
+   nir_block *orig_block = hoisted ? hoisted->data : instr->block;
+   unsigned depth = apple9_block_loop_depth(orig_block);
+   if (depth)
+      cost *= (float)(1u << MIN2(2 * depth, 6));
    /* One cost unit per 25 main-program instructions of span; measured on
     * ER's draw-time fragments (spills 4,349 -> 1,396). */
    cost += (float)apple9_main_span(instr, eligibility->original_blocks) / 25;
@@ -530,7 +569,34 @@ struct apple9_uniform_hoist {
     * with the constant driver-UBO reads that form their handles. */
    bool descriptor_reads;
    bool descriptor_chain;
+   /* When seeding general uniform ALU / UBO ops under control flow, require
+    * explicit ACCESS_CAN_SPECULATE on load_ubo so unspeculatable driver UBO
+    * reads inside non-uniform control flow (e.g. pipeline stats prologs) stay
+    * guarded. */
+   bool require_speculate_ubo;
 };
+
+static bool
+apple9_alu_can_speculate_preamble(nir_instr *instr)
+{
+   if (instr->type != nir_instr_type_alu)
+      return false;
+   nir_alu_instr *alu = nir_instr_as_alu(instr);
+   if (alu->def.bit_size != 32 && alu->def.bit_size != 16 &&
+       alu->def.bit_size != 1)
+      return false;
+   switch (alu->op) {
+   case nir_op_idiv:
+   case nir_op_udiv:
+   case nir_op_imod:
+   case nir_op_umod:
+   case nir_op_irem:
+      return false;
+   default:
+      break;
+   }
+   return apple9_instruction_is_in_subset(instr, false);
+}
 
 static bool
 apple9_is_bounds_limit(nir_instr *instr)
@@ -621,30 +687,60 @@ apple9_can_hoist_uniform(nir_src *src, void *data)
 {
    struct apple9_uniform_hoist *s = data;
    nir_instr *instr = nir_def_instr(src->ssa);
+   const unsigned shift =
+      s->descriptor_chain ? 2 : (s->require_speculate_ubo ? 4 : 0);
    uint8_t *state = &s->state[src->ssa->index];
-   if (*state)
-      return *state == 2;
-   *state = 1;
-   if (instr->block != s->entry && !nir_instr_can_speculate(instr) &&
-       !apple9_block_runs_once_per_loop_entry(instr->block) &&
-       !(s->safe_reads && apple9_preamble_safe_read(instr)) &&
-       !(s->descriptor_reads && apple9_descriptor_read(instr)) &&
-       !(s->descriptor_chain && apple9_preamble_safe_read(instr) &&
-         nir_instr_as_intrinsic(instr)->intrinsic == nir_intrinsic_load_ubo))
-      return false;
+   uint8_t cached = (*state >> shift) & 3u;
+   if (cached)
+      return cached == 2u;
+   *state |= (uint8_t)(1u << shift);
+   struct hash_entry *orig =
+      s->original_blocks
+         ? _mesa_hash_table_search(s->original_blocks, instr)
+         : NULL;
+   nir_block *orig_block = orig ? orig->data : instr->block;
+   if (orig_block != s->entry) {
+      if (s->require_speculate_ubo) {
+         /* Dependencies of general CF ALU/UBO seeds must strictly satisfy
+          * nir_instr_can_speculate() (or be non-trapping preamble ALU /
+          * load_const) using their original block; never bypass speculation
+          * via the legacy loop-header or safe-read exceptions, even if an
+          * earlier legacy seed already moved the dependency into entry. */
+         if (instr->type == nir_instr_type_intrinsic) {
+            if (!nir_instr_can_speculate(instr))
+               return false;
+         } else if (instr->type == nir_instr_type_alu) {
+            if (!apple9_alu_can_speculate_preamble(instr))
+               return false;
+         } else if (instr->type != nir_instr_type_load_const) {
+            return false;
+         }
+      } else if (instr->block != s->entry &&
+                 !nir_instr_can_speculate(instr) &&
+                 !apple9_block_runs_once_per_loop_entry(instr->block) &&
+                 !(s->safe_reads && apple9_preamble_safe_read(instr)) &&
+                 !(s->descriptor_reads && apple9_descriptor_read(instr)) &&
+                 !(s->descriptor_chain && apple9_preamble_safe_read(instr) &&
+                   nir_instr_as_intrinsic(instr)->intrinsic == nir_intrinsic_load_ubo)) {
+         return false;
+      }
+   }
    if (instr->type == nir_instr_type_intrinsic) {
       nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
-      if (intr->intrinsic != nir_intrinsic_load_ubo &&
-          !(intr->intrinsic == nir_intrinsic_load_global_2x32 &&
-            (nir_intrinsic_access(intr) & ACCESS_CAN_REORDER)))
+      if ((intr->intrinsic != nir_intrinsic_load_ubo &&
+           !(intr->intrinsic == nir_intrinsic_load_global_2x32 &&
+             (nir_intrinsic_access(intr) & ACCESS_CAN_REORDER))) ||
+          (nir_intrinsic_access(intr) & ACCESS_VOLATILE))
          return false;
-   } else if (instr->type != nir_instr_type_alu &&
-              instr->type != nir_instr_type_load_const) {
+   } else if (instr->type == nir_instr_type_alu) {
+      if (orig_block != s->entry && !apple9_alu_can_speculate_preamble(instr))
+         return false;
+   } else if (instr->type != nir_instr_type_load_const) {
       return false;
    }
    if (!nir_foreach_src(instr, apple9_can_hoist_uniform, s))
       return false;
-   *state = 2;
+   *state = (uint8_t)((*state & ~(3u << shift)) | (2u << shift));
    return true;
 }
 
@@ -738,24 +834,39 @@ apple9_hoist_uniform_reads(nir_shader *nir, struct hash_table *original_blocks,
    nir_foreach_block(block, impl) {
       if (block == s.entry)
          continue;
+      const bool loop_head = apple9_block_runs_once_per_loop_entry(block);
       nir_foreach_instr_safe(instr, block) {
-         /* In a run-once loop head, offer whole uniform expressions (the
-          * bounds selects of the reads), not just the reads. */
-         if (!apple9_is_bounds_limit(instr) &&
-             !(instr->type == nir_instr_type_intrinsic &&
-               nir_instr_as_intrinsic(instr)->intrinsic == nir_intrinsic_load_global_2x32) &&
-             !(instr->type == nir_instr_type_alu &&
-               apple9_block_runs_once_per_loop_entry(block)))
+         const bool is_global_read =
+            instr->type == nir_instr_type_intrinsic &&
+            nir_instr_as_intrinsic(instr)->intrinsic ==
+               nir_intrinsic_load_global_2x32;
+         const bool is_spec_ubo =
+            alu_seeds && instr->type == nir_instr_type_intrinsic &&
+            nir_instr_as_intrinsic(instr)->intrinsic ==
+               nir_intrinsic_load_ubo &&
+            nir_instr_can_speculate(instr);
+         const bool is_spec_alu =
+            alu_seeds && instr->type == nir_instr_type_alu &&
+            !nir_op_is_vec_or_mov(nir_instr_as_alu(instr)->op) &&
+            nir_instr_as_alu(instr)->def.bit_size == 32 &&
+            apple9_alu_can_speculate_preamble(instr);
+         const bool is_legacy_seed =
+            apple9_is_bounds_limit(instr) || is_global_read ||
+            (instr->type == nir_instr_type_alu && loop_head);
+         if (!is_legacy_seed && !is_spec_ubo && !is_spec_alu)
             continue;
          nir_src src = nir_src_for_ssa(nir_instr_def(instr));
          s.descriptor_chain = s.descriptor_reads && apple9_descriptor_read(instr);
+         s.require_speculate_ubo = !is_legacy_seed;
          bool hoist = apple9_can_hoist_uniform(&src, &s);
          s.descriptor_chain = false;
+         s.require_speculate_ubo = false;
          if (hoist) {
             apple9_hoist_uniform_source(&src, &s);
             progress = true;
-         } else if (addresses && instr->type == nir_instr_type_intrinsic &&
-                    nir_instr_as_intrinsic(instr)->intrinsic == nir_intrinsic_load_global_2x32) {
+            if (!is_legacy_seed && address_hoists)
+               ++*address_hoists;
+         } else if (addresses && is_global_read) {
             /* The guarded read itself may not speculate, while its uniform
              * address can. Hoist that pure dependency chain so preamble
              * extraction can select bounds checks and redirected pointers

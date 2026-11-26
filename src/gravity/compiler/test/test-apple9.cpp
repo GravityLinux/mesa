@@ -229,6 +229,242 @@ TEST(Apple9Compiler, UniformBoundsAcrossBranchesShareOneLimit)
    ralloc_free(b.shader);
 }
 
+TEST(Apple9Compiler, ControlFlowUniformAluAndSpeculativeUboHoistToPreamble)
+{
+   auto count_sfu = [](const uint8_t *code, unsigned size) {
+      unsigned n = 0;
+      for (unsigned i = 0; i + 10 <= size; i += 2) {
+         if (code[i] == 0xafu && code[i + 1] == 0x00u &&
+             (code[i + 2] & 0xf8u) == 0x50u)
+            ++n;
+      }
+      return n;
+   };
+
+   /* 1. Uniform ALU/SFU chain inside an `if` hoists into straight-line preamble. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "cf_uniform_alu_hoist");
+      nir_def *u = nir_load_ubo(&b, 2, 32, nir_imm_int(&b, 0),
+                                nir_imm_int(&b, 0), .align_mul = 8, .range = 8);
+      nir_def *id = nir_channel(&b, nir_load_local_invocation_id(&b), 0);
+      nir_push_if(&b, nir_ine_imm(&b, id, 0));
+      nir_def *sum = nir_fadd(&b, nir_channel(&b, u, 0), nir_channel(&b, u, 1));
+      nir_def *rcp = nir_frcp(&b, sum);
+      nir_def *scaled = nir_fmul_imm(&b, rcp, 5.0f);
+      nir_def *out = nir_fadd(&b, scaled, nir_u2f32(&b, id));
+      nir_store_ssbo(&b, out, nir_imm_int(&b, 1), id, .align_mul = 4);
+      nir_pop_if(&b, nullptr);
+      nir_validate_shader(b.shader, "cf_uniform_alu_hoist");
+
+      agx_shader_part part = {};
+      agx_apple9_compute_profile profile = {};
+      const char *reason = nullptr;
+      ASSERT_TRUE(agx_compile_apple9_tiny(b.shader, &part, &profile, &reason))
+         << (reason ?: "");
+      ASSERT_GT(part.info.apple9_preamble_size, 0u);
+      const auto *bin = static_cast<const uint8_t *>(part.binary);
+      EXPECT_EQ(count_sfu(bin, part.info.main_size), 0u)
+         << "frcp must move out of main shader";
+      EXPECT_GE(count_sfu(bin + part.info.apple9_preamble_offset,
+                          part.info.apple9_preamble_size), 1u)
+         << "frcp must execute in preamble";
+      free(part.binary);
+      ralloc_free(b.shader);
+   }
+
+   /* 2. Uniform ALU inside a loop body (nested inside an `if`) hoists to preamble. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "loop_uniform_alu_hoist");
+      nir_function_impl *impl = nir_shader_get_entrypoint(b.shader);
+      nir_def *u = nir_load_ubo(&b, 2, 32, nir_imm_int(&b, 0),
+                                nir_imm_int(&b, 0), .align_mul = 8, .range = 8);
+      nir_def *id = nir_channel(&b, nir_load_local_invocation_id(&b), 0);
+      nir_variable *acc = nir_local_variable_create(impl, glsl_float_type(), "acc");
+      nir_variable *idx = nir_local_variable_create(impl, glsl_uint_type(), "i");
+      nir_store_var(&b, acc, nir_imm_float(&b, 0.0f), 1);
+      nir_store_var(&b, idx, nir_imm_int(&b, 0), 1);
+      nir_push_loop(&b);
+      {
+         nir_def *i = nir_load_var(&b, idx);
+         nir_break_if(&b, nir_uge(&b, i, id));
+         nir_push_if(&b, nir_ine_imm(&b, i, 3));
+         nir_def *inv = nir_frcp(&b, nir_fadd(&b, nir_channel(&b, u, 0),
+                                              nir_channel(&b, u, 1)));
+         nir_store_var(&b, acc, nir_fadd(&b, nir_load_var(&b, acc), inv), 1);
+         nir_pop_if(&b, nullptr);
+         nir_store_var(&b, idx, nir_iadd_imm(&b, i, 1), 1);
+      }
+      nir_pop_loop(&b, nullptr);
+      nir_store_ssbo(&b, nir_load_var(&b, acc), nir_imm_int(&b, 1), id,
+                     .align_mul = 4);
+      nir_lower_vars_to_ssa(b.shader);
+      nir_validate_shader(b.shader, "loop_uniform_alu_hoist");
+
+      agx_shader_part part = {};
+      agx_apple9_compute_profile profile = {};
+      const char *reason = nullptr;
+      ASSERT_TRUE(agx_compile_apple9_tiny(b.shader, &part, &profile, &reason))
+         << (reason ?: "");
+      ASSERT_GT(part.info.apple9_preamble_size, 0u);
+      const auto *bin = static_cast<const uint8_t *>(part.binary);
+      EXPECT_EQ(count_sfu(bin, part.info.main_size), 0u)
+         << "loop-invariant frcp must move out of main shader";
+      EXPECT_GE(count_sfu(bin + part.info.apple9_preamble_offset,
+                          part.info.apple9_preamble_size), 1u)
+         << "loop-invariant frcp must execute in preamble";
+      free(part.binary);
+      ralloc_free(b.shader);
+   }
+
+   /* 3. Speculatable UBO load inside `if` hoists; non-speculatable stays guarded. */
+   for (bool speculate : {false, true}) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "cf_ubo_speculate");
+      nir_def *id = nir_channel(&b, nir_load_local_invocation_id(&b), 0);
+      nir_push_if(&b, nir_ine_imm(&b, id, 0));
+      nir_def *val = nir_load_ubo(
+         &b, 1, 32, nir_imm_int(&b, 0), nir_imm_int(&b, 16),
+         .access = speculate ? ACCESS_CAN_SPECULATE : (gl_access_qualifier)0,
+         .align_mul = 4, .range_base = 16, .range = 4);
+      nir_def *res = nir_fadd(&b, nir_frcp(&b, val), nir_u2f32(&b, id));
+      nir_store_ssbo(&b, res, nir_imm_int(&b, 1), id, .align_mul = 4);
+      nir_pop_if(&b, nullptr);
+      nir_validate_shader(b.shader, "cf_ubo_speculate");
+
+      agx_shader_part part = {};
+      agx_apple9_compute_profile profile = {};
+      const char *reason = nullptr;
+      ASSERT_TRUE(agx_compile_apple9_tiny(b.shader, &part, &profile, &reason))
+         << (reason ?: "");
+      const auto *bin = static_cast<const uint8_t *>(part.binary);
+      if (speculate) {
+         ASSERT_GT(part.info.apple9_preamble_size, 0u);
+         EXPECT_EQ(count_sfu(bin, part.info.main_size), 0u);
+         EXPECT_GE(count_sfu(bin + part.info.apple9_preamble_offset,
+                             part.info.apple9_preamble_size), 1u);
+      } else {
+         EXPECT_EQ(part.info.apple9_preamble_size, 0u);
+         EXPECT_GE(count_sfu(bin, part.info.main_size), 1u);
+      }
+      free(part.binary);
+      ralloc_free(b.shader);
+   }
+
+   /* 4. Non-speculatable or ACCESS_VOLATILE UBO load in a top-level loop head
+    *    feeding an ALU seed in a nested branch MUST NOT be hoisted to entry. */
+   for (gl_access_qualifier acc_flags :
+        {(gl_access_qualifier)0, ACCESS_VOLATILE,
+         (gl_access_qualifier)(ACCESS_CAN_SPECULATE | ACCESS_VOLATILE)}) {
+      SCOPED_TRACE(acc_flags);
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "loop_head_volatile_ubo");
+      nir_function_impl *impl = nir_shader_get_entrypoint(b.shader);
+      nir_def *id = nir_channel(&b, nir_load_local_invocation_id(&b), 0);
+      nir_variable *idx = nir_local_variable_create(impl, glsl_uint_type(), "i");
+      nir_store_var(&b, idx, nir_imm_int(&b, 0), 1);
+      nir_push_loop(&b);
+      {
+         nir_def *i = nir_load_var(&b, idx);
+         nir_def *u = nir_load_ubo(&b, 1, 32, nir_imm_int(&b, 0),
+                                   nir_imm_int(&b, 16), .access = acc_flags,
+                                   .align_mul = 4, .range_base = 16, .range = 4);
+         nir_break_if(&b, nir_uge(&b, i, id));
+         nir_push_if(&b, nir_ine_imm(&b, i, 2));
+         nir_def *inv = nir_frcp(&b, u);
+         nir_store_ssbo(&b, inv, nir_imm_int(&b, 1), id, .align_mul = 4);
+         nir_pop_if(&b, nullptr);
+         nir_store_var(&b, idx, nir_iadd_imm(&b, i, 1), 1);
+      }
+      nir_pop_loop(&b, nullptr);
+      nir_lower_vars_to_ssa(b.shader);
+      nir_validate_shader(b.shader, "loop_head_volatile_ubo");
+
+      agx_shader_part part = {};
+      agx_apple9_compute_profile profile = {};
+      const char *reason = nullptr;
+      ASSERT_TRUE(agx_compile_apple9_tiny(b.shader, &part, &profile, &reason))
+         << (reason ?: "");
+      EXPECT_EQ(part.info.apple9_preamble_size, 0u);
+      const auto *bin = static_cast<const uint8_t *>(part.binary);
+      EXPECT_GE(count_sfu(bin, part.info.main_size), 1u);
+      free(part.binary);
+      ralloc_free(b.shader);
+   }
+
+   /* 4b. A non-speculatable UBO load moved to entry by an earlier legacy
+    *     loop-header ALU still remembers its original block, so a nested-branch
+    *     general ALU seed depending on it stays in the branch (not hoisted). */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "loop_head_moved_ubo_dep");
+      nir_function_impl *impl = nir_shader_get_entrypoint(b.shader);
+      nir_def *id = nir_channel(&b, nir_load_local_invocation_id(&b), 0);
+      nir_variable *idx = nir_local_variable_create(impl, glsl_uint_type(), "i");
+      nir_store_var(&b, idx, nir_imm_int(&b, 0), 1);
+      nir_push_loop(&b);
+      {
+         nir_def *i = nir_load_var(&b, idx);
+         nir_def *u = nir_load_ubo(&b, 1, 32, nir_imm_int(&b, 0),
+                                   nir_imm_int(&b, 16), .align_mul = 4,
+                                   .range_base = 16, .range = 4);
+         /* Legacy loop-head ALU triggers early hoist of `u` into entry. */
+         nir_def *hdr_add = nir_fadd_imm(&b, u, 1.0f);
+         nir_store_ssbo(&b, hdr_add, nir_imm_int(&b, 1), nir_imm_int(&b, 0),
+                        .align_mul = 4);
+         nir_break_if(&b, nir_uge(&b, i, id));
+         nir_push_if(&b, nir_ine_imm(&b, i, 2));
+         nir_def *inv = nir_frcp(&b, u);
+         nir_store_ssbo(&b, inv, nir_imm_int(&b, 1), id, .align_mul = 4);
+         nir_pop_if(&b, nullptr);
+         nir_store_var(&b, idx, nir_iadd_imm(&b, i, 1), 1);
+      }
+      nir_pop_loop(&b, nullptr);
+      nir_lower_vars_to_ssa(b.shader);
+      nir_validate_shader(b.shader, "loop_head_moved_ubo_dep");
+
+      agx_shader_part part = {};
+      agx_apple9_compute_profile profile = {};
+      const char *reason = nullptr;
+      ASSERT_TRUE(agx_compile_apple9_tiny(b.shader, &part, &profile, &reason))
+         << (reason ?: "");
+      const auto *bin = static_cast<const uint8_t *>(part.binary);
+      EXPECT_GE(count_sfu(bin, part.info.main_size), 1u)
+         << "nested-branch frcp must not bypass strict check via legacy-moved UBO";
+      if (part.info.apple9_preamble_size) {
+         EXPECT_EQ(count_sfu(bin + part.info.apple9_preamble_offset,
+                             part.info.apple9_preamble_size), 0u);
+      }
+      free(part.binary);
+      ralloc_free(b.shader);
+   }
+
+   /* 5. Integer div/mod by potentially-zero uniform inside `if` is NEVER hoisted. */
+   for (nir_op div_op : {nir_op_udiv, nir_op_idiv, nir_op_umod}) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "cf_no_hoist_int_div");
+      nir_def *u = nir_load_ubo(&b, 2, 32, nir_imm_int(&b, 0),
+                                nir_imm_int(&b, 0), .align_mul = 8, .range = 8);
+      nir_def *num = nir_channel(&b, u, 0);
+      nir_def *den = nir_channel(&b, u, 1);
+      nir_push_if(&b, nir_ine_imm(&b, den, 0));
+      nir_def *q = nir_build_alu(&b, div_op, num, den, nullptr, nullptr);
+      nir_block *guard = nir_def_instr(q)->block;
+      nir_def *addr = nir_vec2(&b, q, nir_imm_int(&b, 0));
+      nir_def *val = nir_load_global_2x32(&b, 1, 32, addr,
+                                          .access = ACCESS_CAN_REORDER,
+                                          .align_mul = 4);
+      nir_store_ssbo(&b, val, nir_imm_int(&b, 1), nir_imm_int(&b, 0),
+                     .align_mul = 4);
+      nir_pop_if(&b, nullptr);
+      agx_nir_hoist_apple9_uniform_reads(b.shader);
+      EXPECT_EQ(nir_def_instr(q)->block, guard);
+      nir_validate_shader(b.shader, "cf_no_hoist_int_div");
+      ralloc_free(b.shader);
+   }
+}
+
 TEST(Apple9Compiler, LinearComputeDerivativeLanePairs)
 {
    const nir_intrinsic_op ops[] = {
