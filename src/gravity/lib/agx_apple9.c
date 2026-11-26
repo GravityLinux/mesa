@@ -928,10 +928,11 @@ agx_apple9_pack_fetch_sampler(void *out)
 
 #define APPLE9_CF_BINDINGS_SIZE AGX_APPLE9_CF_BINDINGS_SIZE
 /* One binding per user scalar in the worst case, then 1/W, primitive ID,
- * Z, point coordinates, two barycentric pairs, per-vertex inputs, optional
- * epilog Z, and optional cull (up to 8) + line-stipple (5) prolog scalars. */
+ * Z, point coordinates, two barycentric pairs, per-vertex inputs, hardware
+ * 0xd0 per-primitive (PrimID + PrimHandle), optional epilog Z, and optional
+ * cull (up to 8) + line-stipple (5) prolog scalars. */
 static_assert(4 + 4 * (AGX_APPLE9_MAX_VARYING_COMPONENTS + 1 + 1 + 1 + 1 + 2 +
-                       AGX_APPLE9_MAX_PER_VERTEX + 1 + 8 + 5) <= APPLE9_CF_BINDINGS_SIZE,
+                       AGX_APPLE9_MAX_PER_VERTEX + 2 + 1 + 8 + 5) <= APPLE9_CF_BINDINGS_SIZE,
               "coefficient table must fit its worst-case bindings");
 
 static unsigned
@@ -949,6 +950,7 @@ apple9_provoking_vertex(unsigned primitive, bool first)
 static unsigned
 apple9_build_cf_bindings(uint8_t *table,
                          const struct agx_apple9_varying_layout *vs_varyings,
+                         unsigned vertex_primitive_components,
                          unsigned components,
                          struct agx_apple9_interp_mask linear_mask,
                          struct agx_apple9_interp_mask flat_mask,
@@ -963,12 +965,24 @@ apple9_build_cf_bindings(uint8_t *table,
    assert(components <= AGX_APPLE9_MAX_VARYING_COMPONENTS);
    memset(table, 0, APPLE9_CF_BINDINGS_SIZE);
    const bool any_reads_z = reads_z || fragment->epilog_z_cf_index > 0;
+   const bool has_prim_handle = vertex_primitive_components > 0;
+   unsigned prim_handle_vs_idx = 0;
+   if (has_prim_handle) {
+      const struct agx_apple9_varying_layout *src_layout =
+         vs_varyings ? vs_varyings : &fragment->varyings;
+      for (unsigned slot = 0; slot < ARRAY_SIZE(src_layout->mask); ++slot) {
+         if (src_layout->group[slot] < 2)
+            prim_handle_vs_idx += util_bitcount(src_layout->mask[slot]);
+      }
+   }
    unsigned extra = 2 * util_bitcount(fragment->barycentric_mask) +
-                    fragment->per_vertex_count;
+                    fragment->per_vertex_count +
+                    2 * fragment->reads_mesh_primitive_outputs;
    unsigned cf_slots = components + 1 + reads_z + 2 * reads_point_coord +
                        reads_primitive_id + extra;
    unsigned vs_slots =
-      (vs_varyings ? vs_varyings->count : components) + 1 + any_reads_z;
+      (vs_varyings ? vs_varyings->count : components) + has_prim_handle + 1 +
+      any_reads_z;
    /* Coefficient zero is 1/W. Keep stable scalar indices across all modes. */
    apple9_put_u32(table + 4, 0x0c);
    unsigned binding = 1;
@@ -1004,6 +1018,8 @@ apple9_build_cf_bindings(uint8_t *table,
             ++start;
             continue;
          }
+         unsigned shift =
+            (has_prim_handle && (unsigned)vs_idx >= prim_handle_vs_idx) ? 1u : 0u;
          unsigned count = 1;
          while (count < 4 && start + count < components) {
             unsigned next = start + count;
@@ -1013,17 +1029,24 @@ apple9_build_cf_bindings(uint8_t *table,
                                                                  : 7;
             int next_vs = agx_apple9_varying_index(vs_varyings, fs_locs[next],
                                                    fs_comps[next]);
-            if (next_shade != shade || next_vs != vs_idx + (int)count)
+            unsigned next_shift =
+               (has_prim_handle && next_vs >= 0 &&
+                (unsigned)next_vs >= prim_handle_vs_idx)
+                  ? 1u : 0u;
+            if (next_shade != shade || next_vs != vs_idx + (int)count ||
+                next_shift != shift)
                break;
             ++count;
          }
-         unsigned src = (unsigned)vs_idx + 1 + any_reads_z;
+         unsigned src = (unsigned)vs_idx + shift + 1 + any_reads_z;
          unsigned dst = start + 1;
          apple9_put_u32(table + 4 + binding * 4,
                         (count - 1) | (shade << 2) | (src << 8) | (dst << 16));
          start += count;
          continue;
       }
+      unsigned shift =
+         (has_prim_handle && start >= prim_handle_vs_idx) ? 1u : 0u;
       unsigned count = 1;
       while (count < 4 && start + count < components) {
          unsigned next = start + count;
@@ -1031,13 +1054,16 @@ apple9_build_cf_bindings(uint8_t *table,
                                   ? flat_shade
                                : agx_apple9_interp_mask_test(linear_mask, next) ? 3
                                                                     : 7;
-         if (next_shade != shade)
+         unsigned next_shift =
+            (has_prim_handle && next >= prim_handle_vs_idx) ? 1u : 0u;
+         if (next_shade != shade || next_shift != shift)
             break;
          ++count;
       }
       unsigned base = start + 1;
       apple9_put_u32(table + 4 + binding * 4,
-                     (count - 1) | (shade << 2) | ((base + any_reads_z) << 8) | (base << 16));
+                     (count - 1) | (shade << 2) |
+                        ((base + shift + any_reads_z) << 8) | (base << 16));
       start += count;
    }
    if (reads_primitive_id) {
@@ -1077,12 +1103,31 @@ apple9_build_cf_bindings(uint8_t *table,
             ? agx_apple9_varying_index(vs_varyings, fs_locs[src_idx],
                                        fs_comps[src_idx])
             : -1;
-         source = mapped >= 0 ? (unsigned)mapped + 1 + any_reads_z : 0;
+         unsigned shift =
+            (has_prim_handle && mapped >= 0 &&
+             (unsigned)mapped >= prim_handle_vs_idx)
+               ? 1u : 0u;
+         source = mapped >= 0 ? (unsigned)mapped + shift + 1 + any_reads_z : 0;
       } else {
-         source = src_idx + 1 + any_reads_z;
+         unsigned shift =
+            (has_prim_handle && src_idx >= prim_handle_vs_idx) ? 1u : 0u;
+         source = src_idx + shift + 1 + any_reads_z;
       }
       apple9_put_u32(table + 4 + binding++ * 4,
                      (6 << 2) | (source << 8) | (coefficient++ << 16));
+   }
+   if (fragment->reads_mesh_primitive_outputs) {
+      /* Hardware 0xd0 per-primitive record bindings:
+       * 1) PrimID word offset: 0x60 | (flat_shade << 2)
+       * 2) PrimHandle (prim_base >> 16) from flat VS slot prim_handle_vs_idx. */
+      apple9_put_u32(table + 4 + binding++ * 4,
+                     0x60 | (flat_shade << 2) | (coefficient++ << 16));
+      uint32_t handle_word =
+         has_prim_handle
+            ? ((prim_handle_vs_idx + 1 + any_reads_z) << 8) |
+                 (flat_shade << 2) | (coefficient++ << 16)
+            : 0x0cu | (coefficient++ << 16);
+      apple9_put_u32(table + 4 + binding++ * 4, handle_word);
    }
    if (fragment->epilog_z_cf_index > 0 && !reads_z) {
       apple9_put_u32(table + 4 + binding++ * 4,
@@ -1094,8 +1139,11 @@ apple9_build_cf_bindings(uint8_t *table,
       if (fragment->prolog_cull_mask) {
          int vs_idx =
             agx_apple9_varying_index(vs_varyings, VARYING_SLOT_CULL_PRIMITIVE, 0);
+         unsigned shift =
+            (has_prim_handle && vs_idx >= 0 &&
+             (unsigned)vs_idx >= prim_handle_vs_idx) ? 1u : 0u;
          uint32_t word = vs_idx >= 0
-            ? (flat_shade << 2) | (((unsigned)vs_idx + 1 + any_reads_z) << 8) |
+            ? (flat_shade << 2) | (((unsigned)vs_idx + shift + 1 + any_reads_z) << 8) |
                  ((unsigned)fragment->prolog_cull_cf_base << 16)
             : 0x0cu | ((unsigned)fragment->prolog_cull_cf_base << 16);
          apple9_put_u32(table + 4 + binding++ * 4, word);
@@ -1108,9 +1156,12 @@ apple9_build_cf_bindings(uint8_t *table,
                if (emitted >= fragment->prolog_cull_count)
                   break;
                int vs_idx = agx_apple9_varying_index(vs_varyings, loc, c);
+               unsigned shift =
+                  (has_prim_handle && vs_idx >= 0 &&
+                   (unsigned)vs_idx >= prim_handle_vs_idx) ? 1u : 0u;
                unsigned dst = (unsigned)fragment->prolog_cull_cf_base + emitted++;
                uint32_t word = vs_idx >= 0
-                  ? (3u << 2) | (((unsigned)vs_idx + 1 + any_reads_z) << 8) |
+                  ? (3u << 2) | (((unsigned)vs_idx + shift + 1 + any_reads_z) << 8) |
                        (dst << 16)
                   : 0x0cu | (dst << 16);
                apple9_put_u32(table + 4 + binding++ * 4, word);
@@ -1124,18 +1175,24 @@ apple9_build_cf_bindings(uint8_t *table,
       assert(fragment->prolog_stipple_cf_base > 0);
       for (unsigned c = 0; c < 3; ++c) {
          int vs_idx = agx_apple9_varying_index(vs_varyings, VARYING_SLOT_TEX6, c);
+         unsigned shift =
+            (has_prim_handle && vs_idx >= 0 &&
+             (unsigned)vs_idx >= prim_handle_vs_idx) ? 1u : 0u;
          unsigned dst = (unsigned)fragment->prolog_stipple_cf_base + c;
          uint32_t word = vs_idx >= 0
-            ? (flat_shade << 2) | (((unsigned)vs_idx + 1 + any_reads_z) << 8) |
+            ? (flat_shade << 2) | (((unsigned)vs_idx + shift + 1 + any_reads_z) << 8) |
                  (dst << 16)
             : 0x0cu | (dst << 16);
          apple9_put_u32(table + 4 + binding++ * 4, word);
       }
       for (unsigned c = 0; c < 2; ++c) {
          int vs_idx = agx_apple9_varying_index(vs_varyings, VARYING_SLOT_TEX7, c);
+         unsigned shift =
+            (has_prim_handle && vs_idx >= 0 &&
+             (unsigned)vs_idx >= prim_handle_vs_idx) ? 1u : 0u;
          unsigned dst = (unsigned)fragment->prolog_stipple_cf_base + 3 + c;
          uint32_t word = vs_idx >= 0
-            ? (3u << 2) | (((unsigned)vs_idx + 1 + any_reads_z) << 8) |
+            ? (3u << 2) | (((unsigned)vs_idx + shift + 1 + any_reads_z) << 8) |
                  (dst << 16)
             : 0x0cu | (dst << 16);
          apple9_put_u32(table + 4 + binding++ * 4, word);
@@ -1150,7 +1207,8 @@ apple9_build_cf_bindings(uint8_t *table,
 unsigned
 agx_apple9_coefficients_size(const struct agx_apple9_render_stage *fragment)
 {
-   bool flat = fragment->apple9_flat_mask.lo || fragment->apple9_flat_mask.hi;
+   bool flat = fragment->apple9_flat_mask.lo || fragment->apple9_flat_mask.hi ||
+               fragment->reads_mesh_primitive_outputs;
    return (flat ? 3 : 1) * AGX_APPLE9_CF_BINDINGS_STRIDE;
 }
 
@@ -1165,7 +1223,8 @@ agx_apple9_init_coefficients(struct agx_device *dev,
    for (unsigned pv = 0; pv < count; ++pv) {
       unsigned offset = pv * AGX_APPLE9_CF_BINDINGS_STRIDE;
       fragment->coefficient_count = apple9_build_cf_bindings(
-         (uint8_t *)allocation.cpu + offset, NULL, fragment->varying_components,
+         (uint8_t *)allocation.cpu + offset, NULL, 0,
+         fragment->varying_components,
          fragment->apple9_linear_mask, fragment->apple9_flat_mask, pv,
          fragment->apple9_reads_z, fragment->reads_point_coord,
          fragment->reads_primitive_id, fragment);
@@ -1619,6 +1678,9 @@ agx_apple9_build_ppp_static(const struct agx_apple9_render_pipeline *pipeline,
       assert(varyings->group[i] < ARRAY_SIZE(counts));
       counts[varyings->group[i]] += util_bitcount(varyings->mask[i]);
    }
+   const unsigned p_comps = pipeline->vertex->primitive_components;
+   const unsigned prim_link = p_comps != 0;
+   counts[1] += prim_link;
    apple9_put_u32(ppp + 4, counts[0] | (counts[1] << 8) | (counts[2] << 16));
    uint8_t *group = ppp + 0x40;
    apple9_build_direct_bind_group(group, pipeline->vertex->varying_components);
@@ -1626,8 +1688,11 @@ agx_apple9_build_ppp_static(const struct agx_apple9_render_pipeline *pipeline,
        pipeline->fragment->epilog_z_cf_index)
       apple9_put_u32(group + 0x20, apple9_get_u32(group + 0x20) | (1u << 21));
    if (agx_apple9_pipeline_reads_hw_prim_id(pipeline->vertex,
-                                            pipeline->fragment))
+                                            pipeline->fragment) ||
+       prim_link)
       apple9_put_u32(group + 0x68, apple9_get_u32(group + 0x68) | (1u << 12));
+   if (prim_link)
+      apple9_put_u32(group + 0x68, apple9_get_u32(group + 0x68) | (1u << 13));
    if (pipeline->vertex->writes_point_size) {
       apple9_put_u32(group + 0x20, apple9_get_u32(group + 0x20) | (1u << 18));
    }
@@ -1635,14 +1700,17 @@ agx_apple9_build_ppp_static(const struct agx_apple9_render_pipeline *pipeline,
       apple9_put_u32(group + 0x20, apple9_get_u32(group + 0x20) | (3u << 19));
    apple9_put_u32(group + 0x20, apple9_get_u32(group + 0x20) |
                   BITFIELD_MASK(pipeline->vertex->clip_distance_count));
+   apple9_put_u32(group + 0x24, p_comps);
    apple9_put_u32(group + 0x2c, 4 + pipeline->vertex->varying_components +
-                  pipeline->vertex->writes_point_size + pipeline->vertex->clip_distance_count +
+                  prim_link + pipeline->vertex->writes_point_size +
+                  pipeline->vertex->clip_distance_count +
                   pipeline->vertex->writes_layer_viewport);
    /* Match the textured setup's native state, including with two user
     * varyings. This field's full resource-count formula is unresolved;
     * the varying-only estimate is insufficient to describe the captures. */
    unsigned max_varyings = MAX2(pipeline->vertex->varying_components,
-                                pipeline->fragment->varying_components);
+                                pipeline->fragment->varying_components) +
+                           p_comps;
    apple9_put_u32(group + 0x18, MAX2(max_varyings / 8, 1));
 }
 
@@ -1708,6 +1776,8 @@ agx_apple9_prepare_draw_alloc(
       !memcmp(&pipeline->vertex->varyings, &pipeline->fragment->varyings,
               sizeof(pipeline->vertex->varyings));
    bool prebaked_cf_valid =
+      !pipeline->vertex->primitive_components &&
+      !pipeline->fragment->reads_mesh_primitive_outputs &&
       !pipeline->fragment->prolog_cull_count &&
       !pipeline->fragment->prolog_line_stipple &&
       !pipeline->fragment->epilog_z_cf_index &&
@@ -1727,6 +1797,7 @@ agx_apple9_prepare_draw_alloc(
       uint8_t contents[APPLE9_CF_BINDINGS_SIZE];
       cf_count = apple9_build_cf_bindings(
          contents, prebaked_cf_valid ? NULL : &pipeline->vertex->varyings,
+         pipeline->vertex->primitive_components,
          pipeline->fragment->varying_components,
          pipeline->fragment->apple9_linear_mask,
          pipeline->fragment->apple9_flat_mask, draw->provoking_vertex,

@@ -221,8 +221,8 @@ main(void)
       ralloc_free(nir);
    }
    /* V=256, P=255 lines with per-primitive color (misc.max_lines shape):
-    * exceeds 256-vertex provoking duplication so native falls back cleanly,
-    * while emulated record sizing accounts for 2-index lines and vec4 color. */
+    * G5 hardware 0xd0 per-primitive output plane now handles V+P > 256
+    * natively without provoking-vertex duplication! */
    {
       nir_shader *nir = source(256, 255, 32);
       nir_builder b = nir_builder_at(nir_after_impl(nir_shader_get_entrypoint(nir)));
@@ -231,11 +231,6 @@ main(void)
          .src_type = nir_type_float32,
          .io_semantics = {.location = VARYING_SLOT_VAR1, .num_slots = 1});
       nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
-      struct hk_apple9_graphics_key key = {0};
-      bool supported = true;
-      const char *why = NULL;
-      CHECK(hk_apple9_native_mesh_check(nir, &key, &supported, &why) == VK_SUCCESS);
-      CHECK(!supported && why);
       struct hk_mesh_info info;
       hk_mesh_gather_info(nir, &info);
       CHECK(info.max_vertices == 256 && info.max_primitives == 255);
@@ -244,6 +239,25 @@ main(void)
       CHECK(hk_mesh_primitives_offset_B(&info) == 16u + 256u * (16u + 16u));
       CHECK(info.group_stride_B ==
             hk_mesh_primitives_offset_B(&info) + 255u * (8u + 16u));
+      struct hk_apple9_graphics_key key = {0};
+      bool supported = false;
+      const char *why = NULL;
+      CHECK(hk_apple9_native_mesh_check(nir, &key, &supported, &why) == VK_SUCCESS);
+      CHECK(supported);
+      struct agx_shader_part part = {0};
+      struct agx_apple9_mesh_body_info body;
+      CHECK(hk_apple9_compile_native_mesh_program(nir, &key, &part, &body, &why));
+      CHECK(body.layout.max_vertices == 256 && body.layout.max_primitives == 255);
+      CHECK(body.layout.primitive_components == 4 &&
+            part.info.apple9_primitive_components == 4);
+      CHECK(hk_apple9_native_shader_valid(&part.info, &body, HK_APPLE9_NATIVE_MESH));
+      struct agx_apple9_mesh_state_parameters state = {
+         .layout = &body.layout, .threads = body.key.physical_threads,
+      };
+      uint32_t words[AGX_APPLE9_MESH_STATE_WORDS];
+      CHECK(agx_apple9_mesh_state_build(words, &state));
+      CHECK(words[2] == 0xd0 && words[12] == 255u * 4u);
+      free(part.binary);
       ralloc_free(nir);
    }
    glsl_type_singleton_decref();

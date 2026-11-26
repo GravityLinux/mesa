@@ -217,7 +217,8 @@ lower_primitive_output(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 
 static bool
 primitive_outputs(nir_shader *nir, const struct agx_apple9_mesh_key *key,
-                  bool duplicate, bool allow_layer_viewport, uint64_t *mask,
+                  bool duplicate, bool allow_layer_viewport,
+                  bool allow_hw_prim, bool force_hw_prim, uint64_t *mask,
                   const char **reason)
 {
    if (!duplicate && (nir->info.mesh.max_primitives_out != 1 ||
@@ -274,6 +275,23 @@ primitive_outputs(nir_shader *nir, const struct agx_apple9_mesh_key *key,
          }
       }
    }
+   if (!*mask)
+      return true;
+   /* Hardware 0xd0 per-primitive output plane carries VAR0..31 and
+    * PRIMITIVE_ID directly in the hardware parameter heap (GET_SR 0xe2/0xe3),
+    * lifting both V + P <= 256 and vertex/primitive slot collisions while
+    * keeping Layer/ViewportIndex on the rasterizer UVS plane. */
+   const uint64_t hw_eligible =
+      VARYING_BIT_PRIMITIVE_ID | BITFIELD64_RANGE(VARYING_SLOT_VAR0, 32);
+   uint64_t user_prim = *mask & hw_eligible;
+   bool use_hw_prim =
+      allow_hw_prim && user_prim &&
+      (force_hw_prim ||
+       (duplicate &&
+        nir->info.mesh.max_vertices_out + nir->info.mesh.max_primitives_out > 256) ||
+       (user_prim & vertex) != 0);
+   if (use_hw_prim)
+      *mask &= ~user_prim;
    if (!*mask)
       return true;
    if (duplicate && nir->info.mesh.max_vertices_out +
@@ -482,9 +500,13 @@ varying_layout(const struct agx_apple9_mesh_body_info *info,
 {
    const struct agx_apple9_mesh_layout *layout = &info->layout;
    memset(varyings, 0, sizeof(*varyings));
-   if (layout->primitive_components || layout->culling)
-      return fail(reason,
-                  "native mesh primitive attributes/culling are not implemented");
+   if (layout->culling)
+      return fail(reason, "native mesh hardware culling is not implemented");
+   if (layout->primitive_components &&
+       (!options || !options->attributes ||
+        (!options->hw_primitive_outputs && !options->primitive_vertices &&
+         !options->primitive_broadcast)))
+      return fail(reason, "native mesh primitive attributes are disabled");
    unsigned count = 0;
    uint64_t flat = (options ? options->outputs_flat : 0) |
                    info->primitive_broadcast | info->primitive_vertices |
@@ -1046,15 +1068,20 @@ agx_nir_lower_apple9_native_mesh(
    uint64_t primitive_vertices = 0;
    unsigned original_max_vertices = nir->info.mesh.max_vertices_out;
    bool allow_layer_viewport = options && options->layer_viewport;
+   bool allow_hw_prim = options && options->attributes &&
+                        (options->hw_primitive_outputs ||
+                         options->primitive_vertices ||
+                         options->primitive_broadcast);
+   bool force_hw_prim = options && options->hw_primitive_outputs;
    if (!empty_output && options && options->attributes &&
        options->primitive_broadcast &&
-       !primitive_outputs(nir, &key, false, allow_layer_viewport,
-                          &primitive_broadcast, reason))
+       !primitive_outputs(nir, &key, false, allow_layer_viewport, allow_hw_prim,
+                          force_hw_prim, &primitive_broadcast, reason))
       return false;
    if (!empty_output && rounds && options->attributes &&
-       options->primitive_vertices &&
-       !primitive_outputs(nir, &key, true, allow_layer_viewport,
-                          &primitive_vertices, reason))
+       (options->primitive_vertices || options->hw_primitive_outputs) &&
+       !primitive_outputs(nir, &key, true, allow_layer_viewport, allow_hw_prim,
+                          force_hw_prim, &primitive_vertices, reason))
       return false;
 
    const bool has_layer =
@@ -1095,7 +1122,8 @@ agx_nir_lower_apple9_native_mesh(
    info->cull_primitive_B = primitive_cull.written ? primitive_cull.base : 0;
    if (info->clip_distances > 8 || info->clip_distances + info->cull_distances > 8)
       return fail(reason, "native mesh supports eight clip plus cull distances");
-   if (4 + varyings.count + info->writes_point_size + info->writes_layer_viewport +
+   if (4 + varyings.count + (layout->primitive_components != 0) +
+       info->writes_point_size + info->writes_layer_viewport +
        info->clip_distances > 4 + AGX_APPLE9_MAX_VARYING_COMPONENTS)
       return fail(reason, "native mesh varyings and rasterizer outputs exceed the UVS");
    nir_shader_intrinsics_pass(nir, consume_count, nir_metadata_none, info);
@@ -1258,6 +1286,26 @@ agx_nir_lower_apple9_native_mesh(
                                                physical_threads);
    if (info->writes_layer_viewport)
       pack_layer_viewport(&b, info, lane, vertices, physical_threads, has_layer);
+   if (layout->primitive_components) {
+      /* Hardware 0xd0 per-primitive output plane: write (uint32_t)(prim_base >> 16)
+       * into the reserved +1 flat linking plane for every published vertex. */
+      nir_def *prim_base = nir_load_mesh_primitive_base_apple9_agx(&b);
+      nir_def *handle = nir_ior(
+         &b, nir_ushr_imm(&b, nir_channel(&b, prim_base, 0), 16),
+         nir_ishl_imm(&b, nir_channel(&b, prim_base, 1), 16));
+      unsigned link_plane =
+         layout->position_B + layout->vertex_components * layout->vertex_pitch_B;
+      for (unsigned first = 0; first < layout->max_vertices;
+           first += physical_threads) {
+         nir_def *v = nir_iadd_imm(&b, lane, first);
+         nir_push_if(&b, nir_ult(&b, v, vertices));
+         nir_store_local_apple9_agx(
+            &b, handle, nir_iadd_imm(&b, nir_imul_imm(&b, v, 4), link_plane),
+            .base = key.output_root, .bit_size = 32);
+         nir_pop_if(&b, NULL);
+      }
+      agx_nir_apple9_mesh_workgroup_barrier(&b);
+   }
    if (options && (options->clip_halfz || options->dynamic_clip_z)) {
       /* Convert the completed homogeneous position, after all body writes and
        * output reads. Doing this at publication also handles scalar/partial
@@ -1361,6 +1409,14 @@ agx_nir_lower_apple9_native_mesh(
     * counts are skipped, never issued empty. */
    const unsigned round = MIN2(physical_threads, AGX_APPLE9_PUBLICATION_ROUND);
    const unsigned clip_distances = info->clip_distances;
+   const bool has_prim_link = layout->primitive_components != 0;
+   unsigned prim_link_channel = 4;
+   if (has_prim_link) {
+      for (unsigned slot = 0; slot < ARRAY_SIZE(varyings.mask); ++slot) {
+         if (varyings.group[slot] < 2)
+            prim_link_channel += util_bitcount(varyings.mask[slot]);
+      }
+   }
    for (unsigned first = 0; first < layout->max_vertices; first += round) {
       nir_def *active = nir_ult(&b, nir_iadd_imm(&b, lane, first), vertices);
       if (round != physical_threads)
@@ -1375,7 +1431,9 @@ agx_nir_lower_apple9_native_mesh(
       }
       for (unsigned slot = 0; slot < ARRAY_SIZE(varyings.mask); ++slot) {
          u_foreach_bit(c, varyings.mask[slot]) {
-            unsigned channel = 4 + agx_apple9_varying_index(&varyings, slot, c);
+            unsigned idx = agx_apple9_varying_index(&varyings, slot, c);
+            unsigned channel =
+               4 + idx + (has_prim_link && varyings.group[slot] == 2 ? 1u : 0u);
             unsigned plane = agx_apple9_mesh_plane_offset(layout, slot, c);
             nir_mesh_submit_channel_apple9_agx(
                &b, nir_imm_int(&b, channel | destination),
@@ -1383,11 +1441,19 @@ agx_nir_lower_apple9_native_mesh(
             device_fence(&b);
          }
       }
-      /* Rasterizer outputs follow the user varyings in VS UVS order:
-       * PointSize, packed Layer/Viewport word, then ClipDistances.
+      if (has_prim_link) {
+         unsigned link_plane =
+            layout->position_B + layout->vertex_components * layout->vertex_pitch_B;
+         nir_mesh_submit_channel_apple9_agx(
+            &b, nir_imm_int(&b, prim_link_channel | destination),
+            nir_imm_int(&b, link_plane + 4 * first));
+         device_fence(&b);
+      }
+      /* Rasterizer outputs follow the user varyings (+ optional 0xd0 link) in
+       * VS UVS order: PointSize, packed Layer/Viewport word, then ClipDistances.
        * The total published channel count equals the PPP output count
-       * 4 + varyings + point_size + layer_viewport + clip_distances. */
-      unsigned raster_channel = 4 + varyings.count;
+       * 4 + varyings + has_prim_link + point_size + layer_viewport + clip_distances. */
+      unsigned raster_channel = 4 + varyings.count + (has_prim_link ? 1u : 0u);
       if (info->writes_point_size) {
          unsigned plane = agx_apple9_mesh_plane_offset(layout, VARYING_SLOT_PSIZ, 0);
          nir_mesh_submit_channel_apple9_agx(
@@ -1471,6 +1537,7 @@ agx_compile_apple9_native_mesh_lowered(
    out->info.apple9_writes_point_size = info->writes_point_size;
    out->info.writes_layer_viewport = info->writes_layer_viewport;
    out->info.apple9_clip_distance_count = info->clip_distances;
+   out->info.apple9_primitive_components = info->layout.primitive_components;
    return varying_layout(info, options, &out->info.apple9_varyings,
                          reason);
 }

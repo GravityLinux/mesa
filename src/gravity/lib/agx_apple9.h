@@ -98,6 +98,8 @@ struct agx_apple9_render_stage {
    struct agx_apple9_interp_mask apple9_linear_mask, apple9_flat_mask;
    bool apple9_reads_z;
    bool reads_primitive_id;
+   bool reads_mesh_primitive_outputs;
+   uint16_t primitive_components;
    bool writes_point_size;
    bool writes_layer_viewport;
    uint8_t clip_distance_count;

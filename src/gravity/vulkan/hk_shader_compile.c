@@ -375,6 +375,8 @@ hk_apple9_init_render_stage(struct hk_shader *s)
       .apple9_flat_mask = i->apple9_flat_mask,
       .apple9_reads_z = i->apple9_reads_z,
       .reads_primitive_id = i->apple9_reads_primitive_id,
+      .reads_mesh_primitive_outputs = i->apple9_reads_mesh_primitive_outputs,
+      .primitive_components = i->apple9_primitive_components,
       .reads_point_coord = i->apple9_reads_point_coord,
       .barycentric_mask = i->apple9_barycentric_mask,
       .per_vertex_count = i->apple9_per_vertex_count,
@@ -2693,6 +2695,8 @@ hk_apple9_compile_graphics_path(struct hk_device *dev, uint32_t count,
    else
       hk_apple9_graphics_key_device(&key, state, hk_device_physical(dev));
    struct agx_apple9_varying_layout varyings = {0};
+   struct agx_apple9_mesh_layout native_mesh_layout = {0};
+   bool have_native_mesh_layout = false;
    nir_shader *native_pv_nir = NULL;
    nir_shader *fused_vs_nir = NULL;
    struct hk_api_shader *fused_vs_obj = NULL;
@@ -2718,10 +2722,18 @@ hk_apple9_compile_graphics_path(struct hk_device *dev, uint32_t count,
       }
    }
 
+   bool has_native_mesh_stage = false;
+   if (native_mesh) {
+      for (unsigned i = 0; i < count; ++i) {
+         if (infos[i].stage == MESA_SHADER_MESH)
+            has_native_mesh_stage = true;
+      }
+   }
    for (unsigned i = 0; i < count; ++i) {
       if (infos[i].stage != MESA_SHADER_FRAGMENT)
          continue;
-      hk_apple9_lower_primitive_fs(infos[i].nir, native_mesh);
+      if (!has_native_mesh_stage)
+         hk_apple9_lower_primitive_fs(infos[i].nir, native_mesh);
    }
 
    /* Per-vertex inputs are read as flat copies, written by the passthrough
@@ -3499,6 +3511,8 @@ hk_apple9_compile_graphics_path(struct hk_device *dev, uint32_t count,
                if (result != VK_SUCCESS)
                   goto done;
                varyings = shader->b.info.apple9_varyings;
+               native_mesh_layout = shader->info.apple9_native.layout;
+               have_native_mesh_layout = true;
                continue;
             }
 
@@ -3520,6 +3534,10 @@ hk_apple9_compile_graphics_path(struct hk_device *dev, uint32_t count,
             varyings = obj->variants[HK_MESH_VARIANT_RAST].b.info.apple9_varyings;
             continue;
          } else {
+            if (has_native_mesh_stage) {
+               hk_apple9_lower_primitive_fs_hw(
+                  nir, have_native_mesh_layout ? &native_mesh_layout : NULL);
+            }
             const bool zs_self_dep =
                state &&
                (state->pipeline_flags &

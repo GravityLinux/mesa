@@ -130,6 +130,8 @@ void hk_apple9_lower_fs_statistics(nir_shader *nir);
 void hk_apple9_lower_prerast_sysvals(nir_shader *nir,
                                      mesa_shader_stage sw_stage);
 void hk_apple9_lower_primitive_fs(nir_shader *nir, bool native_mesh);
+void hk_apple9_lower_primitive_fs_hw(
+   nir_shader *nir, const struct agx_apple9_mesh_layout *mesh_layout);
 
 /* hk_shader_compile.c */
 bool hk_apple9_body_alloc(struct hk_device *dev, struct hk_apple9_body *body);

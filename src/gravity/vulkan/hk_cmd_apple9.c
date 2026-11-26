@@ -2631,7 +2631,8 @@ hk_apple9_draw_impl(struct hk_cmd_buffer *cmd, uint32_t draw_id,
                      fragment->apple9_reads_z +
                      2 * fragment->reads_point_coord +
                      2 * util_bitcount(fragment->barycentric_mask) +
-                     fragment->per_vertex_count);
+                     fragment->per_vertex_count +
+                     2 * fragment->reads_mesh_primitive_outputs);
    uint8_t cull_cf_base = 0;
    uint8_t stipple_cf_base = 0;
    if (need_cull_prolog) {

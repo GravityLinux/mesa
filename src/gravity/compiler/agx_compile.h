@@ -235,6 +235,8 @@ struct agx_shader_info {
    bool apple9_body_only;
    bool apple9_reads_z;
    bool apple9_reads_primitive_id;
+   bool apple9_reads_mesh_primitive_outputs;
+   uint16_t apple9_primitive_components;
    bool apple9_reads_tile;
    bool apple9_writes_point_size;
    uint8_t apple9_clip_distance_count;

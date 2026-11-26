@@ -4828,3 +4828,104 @@ hk_apple9_lower_primitive_fs(nir_shader *nir, bool native_mesh)
    nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
 }
 
+struct hk_apple9_hw_prim_fs {
+   const struct agx_apple9_mesh_layout *layout;
+};
+
+static bool
+hk_lower_per_primitive_input_hw(nir_builder *b, nir_intrinsic_instr *intr,
+                                void *data)
+{
+   const struct hk_apple9_hw_prim_fs *st = data;
+   const struct agx_apple9_mesh_layout *l = st->layout;
+
+   bool is_per_prim = intr->intrinsic == nir_intrinsic_load_per_primitive_input;
+   bool is_prim_id_input =
+      intr->intrinsic == nir_intrinsic_load_input &&
+      nir_src_is_const(intr->src[0]) &&
+      nir_intrinsic_io_semantics(intr).location + nir_src_as_uint(intr->src[0]) ==
+         VARYING_SLOT_PRIMITIVE_ID &&
+      l->primitive_component[VARYING_SLOT_PRIMITIVE_ID][0] !=
+         AGX_APPLE9_MESH_UNUSED;
+   bool is_prim_id_sysval =
+      intr->intrinsic == nir_intrinsic_load_primitive_id &&
+      l->primitive_component[VARYING_SLOT_PRIMITIVE_ID][0] !=
+         AGX_APPLE9_MESH_UNUSED;
+   if (!is_per_prim && !is_prim_id_input && !is_prim_id_sysval)
+      return false;
+
+   b->cursor = nir_before_instr(&intr->instr);
+   unsigned slot = VARYING_SLOT_PRIMITIVE_ID;
+   unsigned comp = 0;
+   if (!is_prim_id_sysval) {
+      nir_io_semantics sem = nir_intrinsic_io_semantics(intr);
+      if (is_per_prim &&
+          (sem.location == VARYING_SLOT_LAYER ||
+           sem.location == VARYING_SLOT_VIEWPORT)) {
+         /* Rasterizer builtins travel via fixed-function Layer / flat Viewport. */
+         nir_def *value = nir_load_input(
+            b, intr->def.num_components, intr->def.bit_size, intr->src[0].ssa,
+            .base = nir_intrinsic_base(intr), .range = sem.num_slots,
+            .component = nir_intrinsic_component(intr),
+            .dest_type = nir_intrinsic_dest_type(intr), .io_semantics = sem);
+         nir_def_replace(&intr->def, value);
+         return true;
+      }
+      if (!nir_src_is_const(intr->src[0]))
+         return false;
+      slot = sem.location + nir_src_as_uint(intr->src[0]);
+      comp = nir_intrinsic_component(intr);
+   }
+
+   /* Hardware 0xd0 per-primitive record address:
+    *   addr = ((uint64_t)handle << 16) + ((uint64_t)word_offset << 2) + ch * 4 */
+   nir_def *word_off = nir_load_mesh_primitive_word_offset_apple9_agx(b);
+   nir_def *handle = nir_load_mesh_primitive_handle_apple9_agx(b);
+   nir_def *base_addr = nir_iadd(
+      b, nir_ishl_imm(b, nir_u2u64(b, handle), 16),
+      nir_ishl_imm(b, nir_u2u64(b, word_off), 2));
+
+   nir_def *comps[4] = {0};
+   for (unsigned c = 0; c < intr->def.num_components; ++c) {
+      unsigned ch = (slot < VARYING_SLOT_MAX && comp + c < 4)
+                       ? l->primitive_component[slot][comp + c]
+                       : AGX_APPLE9_MESH_UNUSED;
+      if (ch == AGX_APPLE9_MESH_UNUSED) {
+         comps[c] = nir_imm_int(b, 0);
+      } else {
+         comps[c] = nir_load_global(
+            b, 1, 32, nir_iadd_imm(b, base_addr, (uint64_t)ch * 4u),
+            .align_mul = 4, .access = ACCESS_NON_WRITEABLE);
+      }
+   }
+   nir_def *value = nir_vec(b, comps, intr->def.num_components);
+   if (intr->def.bit_size != 32) {
+      nir_alu_type dtype =
+         is_prim_id_sysval ? nir_type_uint32 : nir_intrinsic_dest_type(intr);
+      value = nir_alu_type_get_base_type(dtype) == nir_type_float
+                 ? nir_f2fN(b, value, intr->def.bit_size)
+                 : nir_u2uN(b, value, intr->def.bit_size);
+   }
+   nir_def_replace(&intr->def, value);
+   return true;
+}
+
+void
+hk_apple9_lower_primitive_fs_hw(
+   nir_shader *nir, const struct agx_apple9_mesh_layout *mesh_layout)
+{
+   if (!mesh_layout || !mesh_layout->primitive_components) {
+      hk_apple9_lower_primitive_fs(nir, true);
+      return;
+   }
+   struct hk_apple9_hw_prim_fs st = {.layout = mesh_layout};
+   if (!nir_shader_intrinsics_pass(nir, hk_lower_per_primitive_input_hw,
+                                   nir_metadata_control_flow, &st))
+      return;
+
+   NIR_PASS(_, nir, nir_shader_intrinsics_pass,
+            hk_apple9_lower_layer_viewport_fs, nir_metadata_control_flow, NULL);
+   NIR_PASS(_, nir, nir_opt_dce);
+   nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
+}
+

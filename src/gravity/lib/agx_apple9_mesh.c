@@ -18,8 +18,8 @@ agx_apple9_mesh_state_build(uint32_t out[AGX_APPLE9_MESH_STATE_WORDS],
    if (p->task_payload_size_B > AGX_APPLE9_MAX_TASK_PAYLOAD_BYTES ||
        (p->task_payload_size_B && !p->has_object_stage) ||
        p->primitive_output.components ||
-       p->primitive_output.stride_B || l->primitive_components ||
-       l->primitive_stride_B)
+       p->primitive_output.stride_B ||
+       l->primitive_stride_B != l->primitive_components * 4u)
       return false;
    unsigned n = l->vertex_components + (l->primitive_components != 0);
    if (!l->max_vertices || l->max_vertices > 256 || !l->max_primitives ||

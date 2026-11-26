@@ -3862,3 +3862,122 @@ TEST(Apple9MeshNativeExpand, GcdMultiBucketSafeU0BAndHighU0B)
       ralloc_free(b.shader);
    }
 }
+
+TEST(Apple9MeshNativeExpand, HardwarePrimitivePlane0xd0AndGetSr0xe2)
+{
+   /* Verify G5 hardware 0xd0 per-primitive output plane:
+    * 1. Mesh shader writing V=8/P=4 with smooth VAR0 (4 comps), linear VAR1
+    *    (1 comp), and per-primitive VAR2 (4 comps) routes per-primitive output
+    *    to 0xd0 via GET_SR 0xe2/0xe3 (never stale 0x62/0x63) and sets
+    *    apple9_primitive_components == 4.
+    * 2. Fragment shader reading load_mesh_primitive_word_offset_apple9_agx and
+    *    load_mesh_primitive_handle_apple9_agx compiles cleanly, sets
+    *    apple9_reads_mesh_primitive_outputs == true, and reserves +2 CF slots. */
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_MESH, &agx_nir_options, "hw_prim_0xd0_mesh");
+   b.shader->info.io_lowered = true;
+   b.shader->info.workgroup_size[0] = 32;
+   b.shader->info.workgroup_size[1] = b.shader->info.workgroup_size[2] = 1;
+   b.shader->info.mesh.max_vertices_out = 8;
+   b.shader->info.mesh.max_primitives_out = 4;
+   b.shader->info.mesh.primitive_type = MESA_PRIM_TRIANGLES;
+
+   nir_def *lane = nir_load_local_invocation_index(&b);
+   nir_push_if(&b, nir_ieq_imm(&b, lane, 0));
+   nir_set_vertex_and_primitive_count(&b, nir_imm_int(&b, 8),
+                                      nir_imm_int(&b, 4), nir_imm_int(&b, 0));
+   nir_pop_if(&b, nullptr);
+   nir_push_if(&b, nir_ult_imm(&b, lane, 8));
+   nir_store_per_vertex_output(
+      &b, nir_imm_vec4(&b, 0.0f, 0.0f, 0.5f, 1.0f), lane, nir_imm_int(&b, 0),
+      .write_mask = 0xf, .src_type = nir_type_float32,
+      .io_semantics = {.location = VARYING_SLOT_POS, .num_slots = 1});
+   nir_store_per_vertex_output(
+      &b, nir_imm_vec4(&b, 1.0f, 2.0f, 3.0f, 4.0f), lane, nir_imm_int(&b, 0),
+      .write_mask = 0xf, .src_type = nir_type_float32,
+      .io_semantics = {.location = VARYING_SLOT_VAR0, .num_slots = 1});
+   nir_store_per_vertex_output(
+      &b, nir_imm_float(&b, 5.0f), lane, nir_imm_int(&b, 0),
+      .write_mask = 0x1, .src_type = nir_type_float32,
+      .io_semantics = {.location = VARYING_SLOT_VAR1, .num_slots = 1});
+   nir_pop_if(&b, nullptr);
+   nir_push_if(&b, nir_ult_imm(&b, lane, 4));
+   nir_store_per_primitive_output(
+      &b, nir_imm_ivec3(&b, 0, 1, 2), lane, nir_imm_int(&b, 0),
+      .write_mask = 0x7, .src_type = nir_type_uint32,
+      .io_semantics = {.location = VARYING_SLOT_PRIMITIVE_INDICES,
+                       .num_slots = 1});
+   nir_store_per_primitive_output(
+      &b, nir_imm_vec4(&b, 0.25f, 0.5f, 0.75f, 1.0f), lane, nir_imm_int(&b, 0),
+      .write_mask = 0xf, .src_type = nir_type_float32,
+      .io_semantics = {.location = VARYING_SLOT_VAR2, .num_slots = 1});
+   nir_pop_if(&b, nullptr);
+   nir_shader_gather_info(b.shader, nir_shader_get_entrypoint(b.shader));
+
+   agx_apple9_native_mesh_options opts = {};
+   opts.physical_threads = 32;
+   opts.packed_index_publication = true;
+   opts.publication_rounds = true;
+   opts.attributes = true;
+   opts.hw_primitive_outputs = true;
+   opts.outputs_linear = VARYING_BIT_VAR(1);
+
+   agx_shader_part code = {};
+   agx_apple9_mesh_body_info info = {};
+   const char *reason = nullptr;
+   ASSERT_TRUE(agx_compile_apple9_native_mesh(b.shader, true, &opts, &code,
+                                              &info, &reason))
+      << (reason ?: "");
+   EXPECT_EQ(info.layout.primitive_components, 4u);
+   EXPECT_EQ(info.layout.primitive_stride_B, 16u);
+   EXPECT_EQ(code.info.apple9_primitive_components, 4u);
+   EXPECT_EQ(code.info.apple9_varyings.count, 5u);
+   EXPECT_EQ(code.info.apple9_varyings.group[VARYING_SLOT_VAR0], 0u);
+   EXPECT_EQ(code.info.apple9_varyings.group[VARYING_SLOT_VAR1], 2u);
+
+   /* Scan emitted binary for GET_SR 0xe2 (32-bit, low nibble 0x0c) and 0xe3
+    * (zext16, low nibble 0x04), and verify stale 0x62/0x63 are absent. */
+   bool found_e2 = false, found_e3 = false, found_62_63 = false;
+   const uint8_t *bytes = static_cast<const uint8_t *>(code.binary);
+   for (unsigned off = 0; off + 4 <= code.info.binary_size; off += 2) {
+      const uint8_t *ins = bytes + off;
+      if (((ins[0] & 0x0f) == 0x0c || (ins[0] & 0x0f) == 0x04) &&
+          (ins[3] & 0x1f) == 0x06) {
+         if (ins[1] == 0xe2 && (ins[0] & 0x0f) == 0x0c)
+            found_e2 = true;
+         else if (ins[1] == 0xe3 && (ins[0] & 0x0f) == 0x04)
+            found_e3 = true;
+         else if (ins[1] == 0x62 || ins[1] == 0x63)
+            found_62_63 = true;
+      }
+   }
+   EXPECT_TRUE(found_e2);
+   EXPECT_TRUE(found_e3);
+   EXPECT_FALSE(found_62_63);
+   free(code.binary);
+   ralloc_free(b.shader);
+
+   /* Fragment side: reading 0xd0 word_offset + handle via DEVICE_LOAD. */
+   nir_builder fb = nir_builder_init_simple_shader(
+      MESA_SHADER_FRAGMENT, &agx_nir_options, "hw_prim_0xd0_fs");
+   fb.shader->info.io_lowered = true;
+   nir_def *word_off = nir_load_mesh_primitive_word_offset_apple9_agx(&fb);
+   nir_def *handle = nir_load_mesh_primitive_handle_apple9_agx(&fb);
+   nir_def *base = nir_ishl_imm(&fb, nir_u2u64(&fb, handle), 16);
+   nir_def *addr =
+      nir_iadd(&fb, base, nir_ishl_imm(&fb, nir_u2u64(&fb, word_off), 2));
+   nir_def *val = nir_load_global(&fb, 4, 32, addr, .align_mul = 4);
+   nir_store_output(&fb, val, nir_imm_int(&fb, 0), .write_mask = 0xf,
+                    .src_type = nir_type_float32,
+                    .io_semantics = {.location = FRAG_RESULT_DATA0,
+                                     .num_slots = 1});
+   nir_shader_gather_info(fb.shader, nir_shader_get_entrypoint(fb.shader));
+
+   agx_shader_part fs_code = {};
+   ASSERT_TRUE(agx_compile_apple9_fragment(fb.shader, &fs_code, &reason))
+      << (reason ?: "");
+   EXPECT_TRUE(fs_code.info.apple9_reads_mesh_primitive_outputs);
+   EXPECT_GE(fs_code.info.varyings.fs.nr_cf, 3u); /* 1/W + word_off + handle */
+   free(fs_code.binary);
+   ralloc_free(fb.shader);
+}

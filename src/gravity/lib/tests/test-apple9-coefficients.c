@@ -478,6 +478,81 @@ main(void)
       memcpy(&ppp_z, draw.ppp_record + 0x40 + 0x20, 4);
       CHECK(ppp_z & (1u << 21));
    }
+   /* Hardware 0xd0 per-primitive output plane (pprim_v8p4 exact contract):
+    * 4 smooth vertex varyings + 4 primitive components -> PPP[0] +1 flat,
+    * PPP[2].w2 = 4, PPP[2].w4 = 9 (4+4+1), PPP[6].w2 |= 0x3000, and CF table
+    * matches Metal capture bit-for-bit across all 3 provoking vertices. */
+   {
+      struct agx_apple9_render_stage vs = {
+         .bo = &bo,
+         .binary = code,
+         .binary_size = sizeof(code),
+         .publication_count_valid = true,
+         .publication_count = 32,
+         .position_components = 4,
+         .varying_components = 4,
+         .primitive_components = 4,
+         .program_id = 50,
+      };
+      vs.varyings.mask[VARYING_SLOT_VAR0] = 0xf;
+      vs.varyings.group[VARYING_SLOT_VAR0] = 0;
+      vs.varyings.count = 4;
+
+      struct agx_apple9_render_stage fs = {
+         .bo = &bo,
+         .binary = code,
+         .binary_size = sizeof(code),
+         .publication_count_valid = true,
+         .publication_count = 32,
+         .varying_components = 4,
+         .reads_mesh_primitive_outputs = true,
+         .program_id = 51,
+      };
+      fs.varyings.mask[VARYING_SLOT_VAR0] = 0xf;
+      fs.varyings.count = 4;
+
+      const uint32_t expected_prim_id[3] = {0x00050060u, 0x00050078u, 0x00050068u};
+      const uint32_t expected_handle[3] = {0x00060500u, 0x00060518u, 0x00060508u};
+      for (unsigned pv = 0; pv < 3; ++pv) {
+         struct agx_apple9_render_pipeline pipeline;
+         CHECK(agx_apple9_link_render_pipeline(&pipeline, &vs, &fs));
+         pipeline.primitive =
+            pv == 1 ? AGX_PRIMITIVE_TRIANGLE_FAN : AGX_PRIMITIVE_TRIANGLES;
+         pipeline.flatshade_first = pv != 2;
+
+         struct arena usc = {.gpu = dev->shader_base + 0x20000,
+                             .cf_gpu = dev->shader_base + 0x30000};
+         struct arena context = {
+            .gpu = AGX_APPLE9_RENDER_CONTEXT_BASE + 0x10000};
+         struct agx_apple9_uniform_draw draw = {
+            .flatshade_first = pv != 2,
+            .object_type = AGX_OBJECT_TYPE_TRIANGLE,
+            .scissor_max = {32, 32},
+            .vertex_table = 0x40000,
+            .fragment_table = 0x50000,
+         };
+         CHECK(agx_apple9_prepare_draw_alloc(dev, &usc, allocate, &context,
+                                             allocate, &pipeline, &draw, NULL));
+         CHECK(draw.provoking_vertex == pv);
+         CHECK(draw.cf_count == 4);
+         const uint32_t *w = (const uint32_t *)usc.coefficients;
+         CHECK(w[0] == 0x00000706u);
+         CHECK(w[1] == 0x0000000cu);
+         CHECK(w[2] == 0x0001011fu);
+         CHECK(w[3] == expected_prim_id[pv]);
+         CHECK(w[4] == expected_handle[pv]);
+
+         uint32_t ppp0, ppp2_w2, ppp2_w4, ppp6_w2;
+         memcpy(&ppp0, draw.ppp_record + 0x04, 4);
+         memcpy(&ppp2_w2, draw.ppp_record + 0x40 + 0x24, 4);
+         memcpy(&ppp2_w4, draw.ppp_record + 0x40 + 0x2c, 4);
+         memcpy(&ppp6_w2, draw.ppp_record + 0x40 + 0x68, 4);
+         CHECK(ppp0 == (4u | (1u << 8)));
+         CHECK(ppp2_w2 == 4u);
+         CHECK(ppp2_w4 == 9u);
+         CHECK((ppp6_w2 & 0x3000u) == 0x3000u);
+      }
+   }
    simple_mtx_destroy(&dev->apple9_entry_lock);
    free(dev);
    printf(

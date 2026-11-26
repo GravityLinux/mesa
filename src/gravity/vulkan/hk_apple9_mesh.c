@@ -392,7 +392,9 @@ hk_apple9_native_mesh_round_shape_eligible_ex(const nir_shader *nir,
           (!(nir->info.per_primitive_outputs &
              ~(VARYING_BIT_PRIMITIVE_INDICES | VARYING_BIT_CULL_PRIMITIVE)) ||
            (hk_apple9_native_mesh_primitive_lowering_enabled() &&
-            nir->info.mesh.max_vertices_out + nir->info.mesh.max_primitives_out <= 256)) &&
+            (!(nir->info.per_primitive_outputs &
+               (VARYING_BIT_LAYER | VARYING_BIT_VIEWPORT)) ||
+             nir->info.mesh.max_vertices_out + nir->info.mesh.max_primitives_out <= 256))) &&
           model_counts_eligible(
              nir->info.workgroup_size, nir->info.mesh.max_vertices_out,
              nir->info.mesh.max_primitives_out) &&
@@ -642,6 +644,8 @@ hk_apple9_native_shader_valid(const struct agx_shader_info *code,
       unsigned pitch_B = ALIGN_POT(l->max_vertices, 4) * 4;
       unsigned non_varying = 4 + body->writes_point_size +
                              body->writes_layer_viewport + body->clip_distances;
+      unsigned link = l->primitive_components != 0;
+      unsigned n = l->vertex_components + link;
       return k->physical_threads == AGX_APPLE9_NATIVE_SERIAL_THREADS &&
              !body->primitive_broadcast &&
              (l->indices_per_primitive == 3 ||
@@ -649,13 +653,16 @@ hk_apple9_native_shader_valid(const struct agx_shader_info *code,
                !body->cull_primitive && !body->cull_distances)) &&
              body->writes_point_size == (l->indices_per_primitive == 1) &&
              l->vertex_components >= non_varying &&
-             l->vertex_components <= 4 + AGX_APPLE9_MAX_VARYING_COMPONENTS &&
+             n <= 4 + AGX_APPLE9_MAX_VARYING_COMPONENTS &&
              code->apple9_varyings.count == l->vertex_components - non_varying &&
-             !l->primitive_components && !l->primitive_stride_B && !l->culling &&
+             l->primitive_components <= 128 &&
+             l->primitive_stride_B == l->primitive_components * 4 &&
+             code->apple9_primitive_components == l->primitive_components &&
+             !l->culling &&
              l->primitive_count_B == count_B && l->vertex_count_B == count_B + 4 &&
              l->cull_B == position_B && l->position_B == position_B &&
              l->vertex_pitch_B == pitch_B &&
-             l->local_size_B == position_B + l->vertex_components * pitch_B;
+             l->local_size_B == position_B + n * pitch_B;
    }
   unsigned logical_limit =
       k->physical_threads == AGX_APPLE9_NATIVE_THREADS
@@ -689,13 +696,18 @@ hk_apple9_native_shader_valid(const struct agx_shader_info *code,
              l->local_size_B == position_B + 4 * pitch_B;
    }
    unsigned non_varying = 4 + body->writes_layer_viewport + body->clip_distances;
+   unsigned link = l->primitive_components != 0;
+   unsigned n = l->vertex_components + link;
    return l->max_vertices == 3 && l->max_primitives == 1 &&
           l->indices_per_primitive == 3 && !body->writes_point_size &&
           l->vertex_components >= non_varying &&
-          l->vertex_components <= 4 + AGX_APPLE9_MAX_VARYING_COMPONENTS &&
+          n <= 4 + AGX_APPLE9_MAX_VARYING_COMPONENTS &&
           code->apple9_varyings.count == l->vertex_components - non_varying &&
-          !l->primitive_components && !l->primitive_stride_B && !l->culling &&
-          l->local_size_B == 32 + 16 * l->vertex_components && l->position_B == 32 &&
+          l->primitive_components <= 128 &&
+          l->primitive_stride_B == l->primitive_components * 4 &&
+          code->apple9_primitive_components == l->primitive_components &&
+          !l->culling &&
+          l->local_size_B == 32 + 16 * n && l->position_B == 32 &&
           l->vertex_pitch_B == 16;
 }
 

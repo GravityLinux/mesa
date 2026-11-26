@@ -318,9 +318,9 @@ validate(nir_shader *nir, const struct agx_apple9_mesh_key *key,
                          slot == AGX_APPLE9_CLIP_MIRROR_SLOT + 1) && !prim;
             bool psiz = slot == VARYING_SLOT_PSIZ && !prim &&
                         nir->info.mesh.primitive_type == MESA_PRIM_POINTS;
-            bool scalar_builtin = !prim && (slot == VARYING_SLOT_PRIMITIVE_ID ||
-                                            slot == VARYING_SLOT_LAYER ||
-                                            slot == VARYING_SLOT_VIEWPORT);
+            bool scalar_builtin = slot == VARYING_SLOT_PRIMITIVE_ID ||
+                                  (!prim && (slot == VARYING_SLOT_LAYER ||
+                                             slot == VARYING_SLOT_VIEWPORT));
             if ((psiz || scalar_builtin) && (comp || components != 1))
                return fail(reason,
                            "Apple9 native scalar output builtin must be scalar");
@@ -415,17 +415,18 @@ validate(nir_shader *nir, const struct agx_apple9_mesh_key *key,
     * whenever a GCD multi-bucket ring plan exists and the padded layout still
     * fits in both the 32 KiB local allocation and 128-component UVS limit. */
    if (key->pad_variable_idx_planes && layout->variable_idx_rows &&
-       !layout->primitive_components && !layout->culling &&
-       layout->max_vertices > 0) {
-      unsigned planes = ALIGN_POT(layout->vertex_components, 4u);
+       !layout->culling && layout->max_vertices > 0) {
+      unsigned link = layout->primitive_components != 0;
+      unsigned planes = ALIGN_POT(layout->vertex_components + link, 4u);
       if ((planes & 7u) == 0u) {
-         unsigned target = planes + 1u;
+         unsigned target_n = planes + 1u;
+         unsigned target = target_n - link;
          unsigned padded_local_B =
-            layout->position_B + layout->vertex_pitch_B * target;
+            layout->position_B + layout->vertex_pitch_B * target_n;
          unsigned padded_shared_off = ALIGN_POT(padded_local_B, 16);
          struct agx_apple9_mesh_layout trial = *layout;
          trial.vertex_components = target;
-         if (target <= 4u + AGX_APPLE9_MAX_VARYING_COMPONENTS &&
+         if (target_n <= 4u + AGX_APPLE9_MAX_VARYING_COMPONENTS &&
              padded_local_B <= AGX_APPLE9_MAX_SHARED_BYTES &&
              ALIGN_POT(nir->info.shared_size, 4) <=
                 AGX_APPLE9_MAX_SHARED_BYTES - padded_shared_off &&

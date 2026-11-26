@@ -573,6 +573,10 @@ struct agx_apple9_native_mesh_options {
    /* Exact single-primitive lowering; no native primitive-record ABI. */
    bool primitive_broadcast;
    bool primitive_vertices;
+   /* Hardware 0xd0 per-primitive output plane (GET_SR 0xe2/0xe3 + +1 flat
+    * linking plane). Automatically selected on V + P > 256 or vertex/primitive
+    * slot collisions, or forced when set. */
+   bool hw_primitive_outputs;
    /* Provisional packed-index publication. Compiler-only opt-in until the
     * narrow declaration class and launch path receive device qualification. */
    bool packed_index_publication;

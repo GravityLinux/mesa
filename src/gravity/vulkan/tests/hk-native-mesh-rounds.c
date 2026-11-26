@@ -170,11 +170,15 @@ check(unsigned logical, unsigned v, unsigned p, bool attributes, bool prim,
       CHECK(body.logical_size[0] == logical);
       CHECK(part.info.workgroup_size[0] == expected && !part.info.scratch_size);
       CHECK(hk_apple9_native_shader_valid(&part.info, &body, HK_APPLE9_NATIVE_MESH));
-      unsigned raw_vc = (attributes ? 7 : 4) + prim;
+      unsigned raw_vc = (attributes ? 7 : 4) +
+                        (prim && !body.layout.primitive_components ? 1 : 0);
       CHECK(body.layout.vertex_components == raw_vc ||
             (body.layout.variable_idx_rows &&
              (ALIGN_POT(raw_vc, 4u) & 7u) == 0u &&
              body.layout.vertex_components == ALIGN_POT(raw_vc, 4u) + 1u));
+      if (prim && v + p > 256)
+         CHECK(body.layout.primitive_components == 1 &&
+               part.info.apple9_primitive_components == 1);
       /* Uploads cannot reinterpret the binary under another width or size. */
       struct agx_apple9_mesh_body_info stale = body;
       stale.key.physical_threads = expected == 16 ? 32 : 16;
@@ -192,7 +196,14 @@ check(unsigned logical, unsigned v, unsigned p, bool attributes, bool prim,
       CHECK(agx_apple9_mesh_state_build(words, &state));
       CHECK(words[10] == ((p - 1) | ((DIV_ROUND_UP(p, 16) - 1) << 16)));
       CHECK(words[11] == (0x400800 | expected));
-      CHECK(words[13] == 1 + DIV_ROUND_UP(v + (prim ? p : 0), 4) * body.layout.vertex_components);
+      unsigned expected_v = v + (prim && !body.layout.primitive_components ? p : 0);
+      unsigned expected_n =
+         body.layout.vertex_components + (body.layout.primitive_components != 0);
+      CHECK(words[13] == 1 + DIV_ROUND_UP(expected_v, 4) * expected_n);
+      if (body.layout.primitive_components) {
+         CHECK(words[2] == 0xd0);
+         CHECK(words[12] == p * body.layout.primitive_components);
+      }
       printf("L%u V%u P%u: T%u planes=%u bytes=%u gprs=%u\n", logical, v, p,
              expected, body.layout.vertex_components, part.info.binary_size,
              part.info.nr_gprs);
@@ -264,7 +275,8 @@ main(int argc, char **argv)
       size[0] = AGX_APPLE9_NATIVE_MAX_INVOCATIONS + 1;
       CHECK(!hk_apple9_native_mesh_round_counts_eligible(size, 64, 126));
       check(32, 64, 126, true, true, 32);
-      check(32, 128, 129, true, true, 0);
+      /* G5: V+P > 256 per-primitive outputs now compile natively via 0xd0! */
+      check(32, 128, 129, true, true, 32);
       /* G21: V=0 / P=0 empty-output declarations clamp to V=1,P=1 internally
        * while emitting zero vertices/primitives. */
       for (unsigned mode = 0; mode < 3; ++mode) {

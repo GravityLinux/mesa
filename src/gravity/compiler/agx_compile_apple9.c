@@ -165,7 +165,7 @@ apple9_system_source(nir_scalar scalar, struct apple9_system_source *source)
 
    switch (op) {
    case nir_intrinsic_load_mesh_primitive_base_apple9_agx:
-      base = 0x62;
+      base = 0xe2;
       components = 2;
       zext16 = scalar.comp == 1;
       break;
@@ -1044,6 +1044,8 @@ apple9_instruction_is_in_subset(nir_instr *instr, bool graphics)
            op == nir_intrinsic_load_barycentric_coord_centroid ||
            op == nir_intrinsic_load_barycentric_coord_at_sample ||
            op == nir_intrinsic_load_input_vertex ||
+           op == nir_intrinsic_load_mesh_primitive_word_offset_apple9_agx ||
+           op == nir_intrinsic_load_mesh_primitive_handle_apple9_agx ||
            op == nir_intrinsic_load_interpolated_input ||
            op == nir_intrinsic_load_input ||
            op == nir_intrinsic_load_coefficients_agx ||
@@ -1179,6 +1181,7 @@ struct apple9_dag_lower {
    bool handed_off_tile_preamble;
    bool reads_point_coord;
    bool reads_primitive_id;
+   bool reads_mesh_primitive_outputs;
    /* Barycentric weights (bit 0 perspective, bit 1 linear) and the varying
     * scalars read per vertex, which own one raw-vertex coefficient each. */
    uint8_t barycentric_mask;
@@ -3422,6 +3425,22 @@ apple9_lower_dag_scalar(struct apple9_dag_lower *lower, nir_scalar scalar)
                  nir_def_as_intrinsic(scalar.def)->intrinsic ==
                     nir_intrinsic_load_input_vertex) {
          value = apple9_lower_input_vertex(lower, scalar);
+      } else if (nir_def_instr_type(scalar.def) == nir_instr_type_intrinsic &&
+                 (nir_def_as_intrinsic(scalar.def)->intrinsic ==
+                     nir_intrinsic_load_mesh_primitive_word_offset_apple9_agx ||
+                  nir_def_as_intrinsic(scalar.def)->intrinsic ==
+                     nir_intrinsic_load_mesh_primitive_handle_apple9_agx)) {
+         if (lower->nir->info.stage != MESA_SHADER_FRAGMENT ||
+             !lower->reads_mesh_primitive_outputs || !lower->varyings ||
+             scalar.comp != 0)
+            return AGX_APPLE9_VREG_INVALID;
+         unsigned cf = apple9_extra_coefficient_base(lower) +
+                       2 * util_bitcount(lower->barycentric_mask) +
+                       lower->per_vertex_count +
+                       (nir_def_as_intrinsic(scalar.def)->intrinsic ==
+                           nir_intrinsic_load_mesh_primitive_handle_apple9_agx
+                           ? 1u : 0u);
+         value = agx_apple9_vir_emit_iter_flat(&lower->program, cf);
       } else if (nir_def_instr_type(scalar.def) == nir_instr_type_intrinsic &&
           (nir_def_as_intrinsic(scalar.def)->intrinsic ==
               nir_intrinsic_load_interpolated_input ||
@@ -9030,6 +9049,11 @@ apple9_compile_dag_once(nir_shader *nir, struct agx_shader_part *out,
          /* Coefficients after the point coordinates depend on it. */
          if (intr->intrinsic == nir_intrinsic_load_point_coord)
             lower.reads_point_coord = true;
+         if (intr->intrinsic ==
+                nir_intrinsic_load_mesh_primitive_word_offset_apple9_agx ||
+             intr->intrinsic ==
+                nir_intrinsic_load_mesh_primitive_handle_apple9_agx)
+            lower.reads_mesh_primitive_outputs = true;
          if (apple9_is_barycentric_coord(intr->intrinsic)) {
             lower.barycentric_mask |=
                nir_intrinsic_interp_mode(intr) == INTERP_MODE_NOPERSPECTIVE ? 2 : 1;
@@ -9576,6 +9600,8 @@ apple9_compile_dag_once(nir_shader *nir, struct agx_shader_part *out,
    out->info.apple9_linear_mask = lower.linear_mask;
    out->info.apple9_reads_z = lower.reads_z;
    out->info.apple9_reads_primitive_id = lower.reads_primitive_id;
+   out->info.apple9_reads_mesh_primitive_outputs =
+      lower.reads_mesh_primitive_outputs;
    out->info.depth_layout = lower.writes_z ? FRAG_DEPTH_LAYOUT_ANY
                                           : FRAG_DEPTH_LAYOUT_UNCHANGED;
    out->info.apple9_reads_point_coord = lower.reads_point_coord;
@@ -9632,7 +9658,8 @@ apple9_compile_dag_once(nir_shader *nir, struct agx_shader_part *out,
       out->info.varyings.fs.nr_cf = (varyings ? varyings->count : 0) + 1 + lower.reads_z +
                                   lower.reads_primitive_id + 2 * lower.reads_point_coord +
                                   2 * util_bitcount(lower.barycentric_mask) +
-                                  lower.per_vertex_count;
+                                  lower.per_vertex_count +
+                                  2 * lower.reads_mesh_primitive_outputs;
    out->info.main_size = emitter.bytes.size;
    out->info.binary_size = emitter.bytes.size;
    if (agx_apple9_debug_enabled(AGX_A9_DBG_BINARY)) {

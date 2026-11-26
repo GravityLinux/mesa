@@ -245,10 +245,24 @@ main(void)
          }
       }
       struct hk_apple9_graphics_key key = {0};
-      bool supported = true;
+      bool supported = false;
       const char *why = NULL;
       CHECK(hk_apple9_native_mesh_check(nir, &key, &supported, &why) == VK_SUCCESS);
-      CHECK(!supported && why);
+      if (bad == 0 || bad == 3) {
+         /* G6 (bad == 0: vertex/primitive same-slot collision on VAR0) and
+          * G5 (bad == 3: V+P = 133+124 = 257 > 256) now route natively via
+          * the hardware 0xd0 per-primitive output plane. */
+         CHECK(supported);
+         struct agx_shader_part part = {0};
+         struct agx_apple9_mesh_body_info body;
+         CHECK(hk_apple9_compile_native_mesh_program(nir, &key, &part, &body, &why));
+         CHECK(body.layout.primitive_components > 0 &&
+               part.info.apple9_primitive_components == body.layout.primitive_components);
+         CHECK(hk_apple9_native_shader_valid(&part.info, &body, HK_APPLE9_NATIVE_MESH));
+         free(part.binary);
+      } else {
+         CHECK(!supported && why);
+      }
       CHECK(nir->info.per_primitive_outputs & VARYING_BIT_VAR(4));
       ralloc_free(nir);
    }

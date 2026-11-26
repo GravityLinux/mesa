@@ -145,8 +145,17 @@ int main(void)
       struct agx_shader_part code = {0};
       struct agx_apple9_mesh_body_info info;
       const char *reason = NULL;
-      CHECK(!agx_compile_apple9_native_mesh(nir, true, &options, &code, &info, &reason));
-      CHECK(reason && !code.binary);
+      bool ok = agx_compile_apple9_native_mesh(nir, true, &options, &code, &info, &reason);
+      if (k == 3) {
+         /* G6: same-slot vertex+primitive outputs now route cleanly via the
+          * hardware 0xd0 per-primitive output plane. */
+         CHECK(ok && code.binary);
+         CHECK(info.layout.primitive_components > 0);
+         CHECK(code.info.apple9_primitive_components == info.layout.primitive_components);
+         free(code.binary);
+      } else {
+         CHECK(!ok && reason && !code.binary);
+      }
       ralloc_free(nir);
    }
    glsl_type_singleton_decref();

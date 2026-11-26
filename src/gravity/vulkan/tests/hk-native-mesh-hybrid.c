@@ -11,7 +11,7 @@
 
 static unsigned allocations, live_bos, fail_allocation;
 static unsigned native_compiles, emulated_compiles, fragment_compiles;
-static bool reject_native, primitive_copies;
+static bool reject_native, primitive_copies, hw_primitive_plane;
 
 bool __real_agx_compile_apple9_native_mesh_lowered(
    nir_shader *, const struct agx_apple9_native_mesh_options *,
@@ -226,14 +226,23 @@ check_programs(struct hk_api_shader *mesh, struct hk_api_shader *fs, bool native
                     sizeof(nm->apple9_native_pair_id)));
       CHECK(nm->variants[HK_MESH_VARIANT_MAIN].info.apple9_native_stage == HK_APPLE9_NATIVE_MESH);
       CHECK(nm->variants[HK_MESH_VARIANT_OBJECT].info.apple9_native_stage == HK_APPLE9_NATIVE_OBJECT);
-      CHECK(nm->variants[HK_MESH_VARIANT_MAIN].b.info.apple9_varyings.mask[VARYING_SLOT_VAR0] == 15);
-      CHECK(nf->variants[0].b.info.apple9_varyings.mask[VARYING_SLOT_VAR0] == 15);
-      if (primitive_copies) {
+      if (hw_primitive_plane) {
          const struct agx_apple9_mesh_body_info *body =
             &nm->variants[HK_MESH_VARIANT_MAIN].info.apple9_native;
-         CHECK(body->primitive_vertices == VARYING_BIT_VAR(0));
-         CHECK(body->original_max_vertices == 64 && body->layout.max_vertices == 188);
-         CHECK(nf->variants[0].b.info.apple9_varyings.group[VARYING_SLOT_VAR0] == 1);
+         CHECK(body->layout.max_vertices == 224 && body->layout.max_primitives == 64);
+         CHECK(body->layout.primitive_components == 4);
+         CHECK(nm->variants[HK_MESH_VARIANT_MAIN].b.info.apple9_primitive_components == 4);
+         CHECK(nf->variants[0].b.info.apple9_reads_mesh_primitive_outputs);
+      } else {
+         CHECK(nm->variants[HK_MESH_VARIANT_MAIN].b.info.apple9_varyings.mask[VARYING_SLOT_VAR0] == 15);
+         CHECK(nf->variants[0].b.info.apple9_varyings.mask[VARYING_SLOT_VAR0] == 15);
+         if (primitive_copies) {
+            const struct agx_apple9_mesh_body_info *body =
+               &nm->variants[HK_MESH_VARIANT_MAIN].info.apple9_native;
+            CHECK(body->primitive_vertices == VARYING_BIT_VAR(0));
+            CHECK(body->original_max_vertices == 64 && body->layout.max_vertices == 188);
+            CHECK(nf->variants[0].b.info.apple9_varyings.group[VARYING_SLOT_VAR0] == 1);
+         }
       }
       CHECK(nm->variants[HK_MESH_VARIANT_MAIN].data_size == mesh->variants[HK_MESH_VARIANT_MAIN].data_size);
       CHECK(!memcmp(nm->variants[HK_MESH_VARIANT_MAIN].data_ptr,
@@ -249,8 +258,9 @@ compile(struct hk_device *dev, bool native, unsigned failure)
 {
    struct vk_shader_compile_info infos[] = {
       {.stage = MESA_SHADER_MESH,
-       .nir = source(false, native ? (primitive_copies ? 64 : 3) : 224,
-                            native ? (primitive_copies ? 124 : 1) : 64),
+       .nir = source(false,
+                     native ? (hw_primitive_plane ? 224 : (primitive_copies ? 64 : 3)) : 257,
+                     native ? (hw_primitive_plane ? 64 : (primitive_copies ? 124 : 1)) : 64),
        .robustness = &vk_robustness_disabled},
       {.stage = MESA_SHADER_FRAGMENT, .nir = source(true, 0, 0),
        .robustness = &vk_robustness_disabled},
@@ -1000,6 +1010,9 @@ main(void)
    primitive_copies = true;
    compile(dev, true, 0);
    primitive_copies = false;
+   hw_primitive_plane = true;
+   compile(dev, true, 0);
+   hw_primitive_plane = false;
    count = compile_native_only(dev, false, 0);
    for (unsigned i = 1; i <= count; ++i)
       compile_native_only(dev, false, i);
