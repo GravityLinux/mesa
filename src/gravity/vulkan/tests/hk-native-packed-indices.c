@@ -175,7 +175,9 @@ main(int argc, char **argv)
       /* Range corners and fixed interior values, not an exact logical list. */
       for (unsigned logical = 1; logical <= 128; ++logical)
          check(source(3, 1, logical), enabled);
-      check(source(3, 1, 129), false);
+      check(source(3, 1, 256), enabled);
+      check(source(3, 1, 1024), enabled);
+      check(source(3, 1, AGX_APPLE9_NATIVE_MAX_INVOCATIONS + 1), false);
       nir_shader *logical = source(3, 1, 8);
       logical->info.workgroup_size[1] = 8;
       check(logical, enabled);

@@ -196,7 +196,7 @@ hk_hash_apple9_native_mesh_abi(struct mesa_blake3 *ctx)
       1, /* Guarded empty-grid taskless object/mesh for indirect & cond render. */
       1, /* Multiview native mesh layer lowering from root.draw.view_index. */
       1, /* Native-only indirect output-slot lowering without fallback bloat. */
-      5, /* GCD multi-bucket U0_B(b), U0_B>256, words[9] multi-KiB payload, & widened V32/V24 P42 fused tess meshlets. */
+      6, /* G1/G8/G11/G13/G14/G16/G20/G21/G22 native unlocks & 0x72000600 VDM indirect OBJECT+MESH. */
       hk_apple9_tess_multipatch_enabled(),
    };
    _mesa_blake3_update(ctx, abi, sizeof(abi));

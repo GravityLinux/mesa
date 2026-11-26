@@ -545,6 +545,9 @@ TEST(Apple9NativeObject, WorkgroupSizes1To128AndSysvals)
       {64, 1, 1, 32},
       {4, 4, 4, 32},
       {128, 1, 1, 32},
+      {256, 1, 1, 32},
+      {16, 16, 2, 32},
+      {1024, 1, 1, 32},
    };
    for (const Shape &s : shapes) {
       nir_shader *nir = build_app_task_shader(s.x, s.y, s.z, 64, 128, false, true);
@@ -573,8 +576,8 @@ TEST(Apple9NativeObject, WorkgroupSizes1To128AndSysvals)
       ralloc_free(nir);
    }
 
-   /* > 128 invocations must be rejected cleanly. */
-   for (const Shape &bad : std::initializer_list<Shape>{{129, 1, 1, 32}, {8, 8, 4, 32}}) {
+   /* > 1024 invocations must be rejected cleanly. */
+   for (const Shape &bad : std::initializer_list<Shape>{{1025, 1, 1, 32}, {16, 16, 5, 32}}) {
       nir_shader *nir = build_app_task_shader(bad.x, bad.y, bad.z, 0, 0, false, false);
       agx_apple9_mesh_key key = AGX_APPLE9_MESH_KEY;
       key.physical_threads = bad.phys;

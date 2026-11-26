@@ -178,7 +178,7 @@ static void check(unsigned x, unsigned y, unsigned z)
 
 static void reject(void)
 {
-   const unsigned sizes[][3] = {{0,1,1}, {129,1,1}, {8,8,3}, {65535,65535,65535}};
+   const unsigned sizes[][3] = {{0,1,1}, {1025,1,1}, {16,16,5}, {65535,65535,65535}};
    for (unsigned test = 0; test < 8; ++test) {
       nir_shader *nir = source(1,1,1);
       struct agx_apple9_native_mesh_options options = {.physical_threads = 32};

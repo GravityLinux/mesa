@@ -374,8 +374,14 @@ check_capabilities(void)
    nir->info.task_payload_size = 16;
    check_capability(nir, false);
    nir = producer(true);
-   nir->info.workgroup_size[0] = 129;
+   nir->info.workgroup_size[0] = AGX_APPLE9_NATIVE_MAX_INVOCATIONS + 1;
    check_capability(nir, false);
+   nir = producer(true);
+   nir->info.workgroup_size[0] = 256;
+   check_capability(nir, true);
+   nir = producer(true);
+   nir->info.workgroup_size[0] = 1024;
+   check_capability(nir, true);
    nir = producer(true);
    nir->info.workgroup_size[0] = 128;
    check_capability(nir, true);
@@ -538,12 +544,13 @@ int main(void)
       {1, 1, 1}, {16, 1, 1}, {17, 1, 1}, {32, 1, 1},
       {33, 1, 1}, {64, 1, 1}, {127, 1, 1}, {128, 1, 1},
       {1, 128, 1}, {1, 1, 128}, {4, 4, 4}, {2, 4, 16},
-      {0, 1, 1}, {1, 0, 1}, {1, 1, 0}, {129, 1, 1},
-      {1, 129, 1}, {1, 1, 129}, {16, 16, 1}, {65535, 65535, 65535},
+      {16, 16, 1}, {1024, 1, 1},
+      {0, 1, 1}, {1, 0, 1}, {1, 1, 0}, {1025, 1, 1},
+      {1, 1025, 1}, {1, 1, 1025}, {16, 16, 5}, {65535, 65535, 65535},
    };
    for (unsigned i = 0; i < ARRAY_SIZE(shapes); ++i)
       for (unsigned shared = 0; shared < 2; ++shared)
-         check_workgroup_key(shapes[i], shared, i < 2 ? 16 : i < 12 ? 32 : 0);
+         check_workgroup_key(shapes[i], shared, i < 2 ? 16 : i < 14 ? 32 : 0);
    CHECK(!hk_apple9_native_mesh_threads(NULL));
    glsl_type_singleton_decref();
    puts("hk native key: halfz/W, interpolation, output arrays, T128 shapes, shared allocation and immutable capability checks pass");

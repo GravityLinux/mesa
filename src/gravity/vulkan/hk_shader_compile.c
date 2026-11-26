@@ -1544,8 +1544,10 @@ hk_apple9_lower_native_mesh_multiview(nir_shader *nir)
       return false;
    unsigned max_verts = nir->info.mesh.max_vertices_out;
    unsigned max_prims = nir->info.mesh.max_primitives_out;
-   if (!max_verts || max_verts > 256 || !max_prims || max_prims > 256)
+   if (max_verts > 256 || max_prims > 256)
       return false;
+   if (!max_verts || !max_prims)
+      return true;
    uint64_t logical_threads = (uint64_t)nir->info.workgroup_size[0] *
                               nir->info.workgroup_size[1] *
                               nir->info.workgroup_size[2];
@@ -1604,6 +1606,13 @@ hk_apple9_nir_reads_num_workgroups(const nir_shader *nir)
 }
 
 static VkResult
+hk_apple9_native_mesh_check_info(nir_shader *nir,
+                                 const struct hk_apple9_graphics_key *key,
+                                 bool *supported,
+                                 struct agx_apple9_mesh_body_info *info_out,
+                                 const char **reason);
+
+static VkResult
 hk_apple9_native_object_check(struct hk_device *dev, nir_shader *task,
                               nir_shader *mesh,
                               const struct hk_apple9_graphics_key *key,
@@ -1631,14 +1640,7 @@ hk_apple9_native_object_check(struct hk_device *dev, nir_shader *task,
          *reason = "native object task payload exceeds kernel payload limit";
       return VK_SUCCESS;
    }
-   /* Dynamic unbounded EmitMeshTasksEXT counts cannot be bounded against the
-    * single-render TVB/ring cap at draw time; let those use the task bridge
-    * (which supports runtime overflow to emulation) instead of failing at draw. */
-   if (hk_nir_task_mesh_bound(task) == UINT32_MAX) {
-      if (reason)
-         *reason = "native object requires bounded EmitMeshTasksEXT count";
-      return VK_SUCCESS;
-   }
+   bool unbounded_emit = hk_nir_task_mesh_bound(task) == UINT32_MAX;
 
    nir_shader *task_probe = nir_shader_clone(NULL, task);
    if (!task_probe)
@@ -1662,7 +1664,23 @@ hk_apple9_native_object_check(struct hk_device *dev, nir_shader *task,
          *reason = "native object shared allocation exceeds kernel limit";
       return VK_SUCCESS;
    }
-   return hk_apple9_native_mesh_check(mesh, key, supported, reason);
+   struct agx_apple9_mesh_body_info mesh_info = {0};
+   bool mesh_ok = false;
+   VkResult res =
+      hk_apple9_native_mesh_check_info(mesh, key, &mesh_ok, &mesh_info, reason);
+   if (res != VK_SUCCESS || !mesh_ok)
+      return res;
+   /* Unbounded EmitMeshTasksEXT counts cannot be bounded on the CPU; admit
+    * them natively whenever the mesh layout has a wrap-safe 64 KiB ring plan,
+    * and route ring-limited layouts to the Task Bridge overflow path. */
+   if (unbounded_emit &&
+       !agx_apple9_mesh_ring_plan_solve(&mesh_info.layout, NULL)) {
+      if (reason)
+         *reason = "native object unbounded EmitMeshTasksEXT requires wrap-safe ring layout";
+      return VK_SUCCESS;
+   }
+   *supported = true;
+   return VK_SUCCESS;
 }
 
 /* Native incompatibility is a capability result, not a Vulkan error. Run the
@@ -1670,10 +1688,12 @@ hk_apple9_native_object_check(struct hk_device *dev, nir_shader *task,
  * This runs at pipeline/library/shader creation even when final compilation
  * is deferred, so a shader's shape cannot first fail at EndCommandBuffer.
  */
-VkResult
-hk_apple9_native_mesh_check(nir_shader *nir,
-                           const struct hk_apple9_graphics_key *key,
-                           bool *supported, const char **reason)
+static VkResult
+hk_apple9_native_mesh_check_info(nir_shader *nir,
+                                 const struct hk_apple9_graphics_key *key,
+                                 bool *supported,
+                                 struct agx_apple9_mesh_body_info *info_out,
+                                 const char **reason)
 {
    *supported = false;
    if (reason)
@@ -1706,15 +1726,25 @@ hk_apple9_native_mesh_check(nir_shader *nir,
       hk_apple9_native_mesh_options(probe, key);
    if (!options.physical_threads) {
       if (reason)
-         *reason = "native mesh supports 1..128 logical invocations";
+         *reason = "native mesh supports 1..1024 logical invocations";
       ralloc_free(probe);
       return VK_SUCCESS;
    }
    struct agx_apple9_mesh_body_info info;
    *supported = agx_nir_lower_apple9_native_mesh(probe, true, &options,
                                                 &info, reason);
+   if (*supported && info_out)
+      *info_out = info;
    ralloc_free(probe);
    return VK_SUCCESS;
+}
+
+VkResult
+hk_apple9_native_mesh_check(nir_shader *nir,
+                           const struct hk_apple9_graphics_key *key,
+                           bool *supported, const char **reason)
+{
+   return hk_apple9_native_mesh_check_info(nir, key, supported, NULL, reason);
 }
 
 bool
@@ -1737,7 +1767,7 @@ hk_apple9_compile_native_mesh_program(
       hk_apple9_native_mesh_options(nir, key);
    if (!options.physical_threads) {
       if (reason)
-         *reason = "native mesh supports 1..128 logical invocations";
+         *reason = "native mesh supports 1..1024 logical invocations";
       return false;
    }
    memset(out, 0, sizeof(*out));
@@ -2738,7 +2768,7 @@ hk_apple9_compile_graphics_path(struct hk_device *dev, uint32_t count,
             goto done;
          }
       }
-      if (fs_nir && !stage_nir[MESA_SHADER_GEOMETRY] &&
+      if (fs_nir && !stage_nir[MESA_SHADER_GEOMETRY] && !native_mesh &&
           hk_apple9_lower_per_vertex_copies(
              fs_nir, pre_nir ? pre_nir->info.outputs_written : 0, &per_vertex)) {
          copies_from_gs = !pre_nir || pre_nir->info.stage != MESA_SHADER_MESH;
@@ -3840,7 +3870,7 @@ hk_apple9_compile_graphics_mode(struct hk_device *dev, uint32_t count,
    if (!hk_apple9_native_mesh_available_device(dev)) {
       /* Kernel does not advertise DRM_ASAHI_FEATURE_NATIVE_MESH (or native
        * paths are disabled): skip all native compilation probes cleanly. */
-   } else if (mesh && task && !per_vertex && !key.polygon_points) {
+   } else if (mesh && task && !key.polygon_points) {
       if (hk_apple9_native_object_available_device(dev)) {
          uint32_t payload_B =
             MAX2(task_nir->info.task_payload_size, mesh->info.task_payload_size);
@@ -3871,7 +3901,7 @@ hk_apple9_compile_graphics_mode(struct hk_device *dev, uint32_t count,
          if (!native)
             key.native_task_bridge = false;
       }
-   } else if (mesh && !task && !per_vertex && !key.polygon_points) {
+   } else if (mesh && !task && !key.polygon_points) {
       result = hk_apple9_native_mesh_check(mesh, &key, &native, &reason);
    } else if (gs && !mesh && !task && !tess && !per_vertex &&
             (!fs_inputs || hk_apple9_native_gs_enabled()) &&

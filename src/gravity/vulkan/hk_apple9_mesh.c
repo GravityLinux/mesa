@@ -358,7 +358,7 @@ model_counts_eligible(const uint16_t size[3], unsigned vertices,
                       unsigned primitives)
 {
    return hk_apple9_native_mesh_enabled() && hk_apple9_native_mesh_threads(size) &&
-          vertices && vertices <= 256 && primitives && primitives <= 256;
+          vertices <= 256 && primitives <= 256;
 }
 
 bool
@@ -378,6 +378,8 @@ hk_apple9_native_mesh_round_shape_eligible_ex(const nir_shader *nir,
 {
    bool points_or_lines = nir->info.mesh.primitive_type == MESA_PRIM_POINTS ||
                           nir->info.mesh.primitive_type == MESA_PRIM_LINES;
+   bool empty_output = !nir->info.mesh.max_vertices_out ||
+                       !nir->info.mesh.max_primitives_out;
    bool payload_ok = allow_task_payload
                         ? nir->info.task_payload_size <=
                              AGX_APPLE9_MAX_TASK_PAYLOAD_BYTES
@@ -391,7 +393,6 @@ hk_apple9_native_mesh_round_shape_eligible_ex(const nir_shader *nir,
              ~(VARYING_BIT_PRIMITIVE_INDICES | VARYING_BIT_CULL_PRIMITIVE)) ||
            (hk_apple9_native_mesh_primitive_lowering_enabled() &&
             nir->info.mesh.max_vertices_out + nir->info.mesh.max_primitives_out <= 256)) &&
-          !nir->info.outputs_written_16bit &&
           model_counts_eligible(
              nir->info.workgroup_size, nir->info.mesh.max_vertices_out,
              nir->info.mesh.max_primitives_out) &&
@@ -400,7 +401,9 @@ hk_apple9_native_mesh_round_shape_eligible_ex(const nir_shader *nir,
           /* Within one round, position-only shapes stay under the explicit
            * class list (T16V16P16 is deliberately excluded); the model takes
            * only the outputs that path cannot carry. */
-          (points_or_lines || allow_task_payload ||
+          (points_or_lines || empty_output || allow_task_payload ||
+           nir->info.clip_distance_array_size ||
+           nir->info.cull_distance_array_size ||
            hk_apple9_native_mesh_round_counts_eligible(
               nir->info.workgroup_size, nir->info.mesh.max_vertices_out,
               nir->info.mesh.max_primitives_out) ||
@@ -425,10 +428,11 @@ hk_apple9_native_mesh_packed_shape_eligible(const nir_shader *nir)
    return nir->info.stage == MESA_SHADER_MESH &&
           nir->info.mesh.primitive_type == MESA_PRIM_TRIANGLES &&
           !nir->info.task_payload_size && !nir->info.shared_size &&
+          !nir->info.clip_distance_array_size &&
+          !nir->info.cull_distance_array_size &&
           hk_apple9_native_mesh_workgroup_eligible(nir) &&
           !(nir->info.outputs_written &
             ~(VARYING_BIT_POS | VARYING_BIT_PRIMITIVE_INDICES)) &&
-          !nir->info.outputs_written_16bit &&
           !(nir->info.per_primitive_outputs & ~VARYING_BIT_PRIMITIVE_INDICES) &&
           packed_class_enabled(threads, nir->info.mesh.max_vertices_out,
                                 nir->info.mesh.max_primitives_out);
@@ -464,6 +468,22 @@ hk_apple9_native_mesh_grid_valid(const uint32_t groups[3])
    for (unsigned i = 0; i < 3; ++i) {
       if (!groups[i] || groups[i] > HK_APPLE9_NATIVE_MAX_GROUP_COUNT ||
           groups[i] > HK_APPLE9_NATIVE_MAX_GROUP_TOTAL / total)
+         return false;
+      total *= groups[i];
+   }
+   return true;
+}
+
+bool
+hk_apple9_native_object_grid_valid(const uint32_t groups[3])
+{
+   if (!groups)
+      return false;
+
+   unsigned total = 1;
+   for (unsigned i = 0; i < 3; ++i) {
+      if (!groups[i] || groups[i] > HK_APPLE9_NATIVE_MAX_GROUP_COUNT ||
+          groups[i] > AGX_NATIVE_OBJECT_MAX_GROUPS / total)
          return false;
       total *= groups[i];
    }
@@ -527,8 +547,7 @@ hk_apple9_native_shader_valid(const struct agx_shader_info *code,
 {
    if (!code || !body || stage == HK_APPLE9_NATIVE_NONE ||
        stage > HK_APPLE9_NATIVE_MESH || !code->apple9_body_only ||
-       !code->binary_size || code->scratch_size ||
-       code->apple9_atomic_frame_size ||
+       !code->binary_size || code->scratch_size > UINT16_MAX ||
        code->workgroup_size[1] != 1 || code->workgroup_size[2] != 1 ||
        body->requires_mesh_completion || body->requires_object_completion ||
        body->argument_uniform_words != AGX_APPLE9_MESH_ARGUMENT_WORDS)
@@ -613,6 +632,10 @@ hk_apple9_native_shader_valid(const struct agx_shader_info *code,
                                                          l->max_vertices,
                                                          l->max_primitives))
       return false;
+   if (body->empty_output &&
+       (!body->publication_rounds || l->max_vertices != 1 ||
+        l->max_primitives != 1))
+      return false;
    if (body->publication_rounds) {
       unsigned count_B = ALIGN_POT(l->indices_per_primitive * l->max_primitives, 16);
       unsigned position_B = count_B + 16;
@@ -692,16 +715,17 @@ hk_apple9_native_launch_parameters(
        code->apple9_preamble_size >
           code->binary_size - code->apple9_preamble_offset)
       return false;
-   /* Native frame backing is an entry/call requirement independent of spill
-    * allocation. The measured T16 class uses object 16/16 and mesh 64/64.
-    * Scratch and returned-atomic frames need separate qualification. */
+   /* Native frame backing is an entry/call requirement (object 16, mesh 64);
+    * expand frame_extent_a for returned atomics and both extents for spills. */
    unsigned frame = stage == HK_APPLE9_NATIVE_OBJECT ? 16 : 64;
+   unsigned scratch = code->scratch_size;
+   unsigned atomic = code->apple9_atomic_frame_size;
    *out = (struct agx_apple9_launch_parameters){
       .shader_base = shader_base,
       .entry_offset = code_address - shader_base,
       .publication_count = code->apple9_publication_count,
-      .frame_extent_a = frame,
-      .frame_extent_b = frame,
+      .frame_extent_a = MAX2(frame, MAX2(scratch, atomic)),
+      .frame_extent_b = MAX2(frame, scratch),
       .threadgroup_memory_bytes = stage == HK_APPLE9_NATIVE_OBJECT
                                     ? (uint32_t)hk_apple9_native_object_tg_memory_bytes(body)
                                     : util_next_power_of_two(MAX2(
@@ -782,7 +806,7 @@ hk_apple9_mesh_command_build_delta_ex(void *out, size_t capacity,
        p->ppp_viewport_offset > AGX_APPLE9_PPP_RECORD_MAX - 12)
       return false;
    if (multi_parent) {
-      if (!hk_apple9_native_mesh_grid_valid(groups) ||
+      if (!hk_apple9_native_object_grid_valid(groups) ||
           (object_local_size[0] != AGX_APPLE9_NATIVE_THREADS &&
            object_local_size[0] != AGX_APPLE9_NATIVE_SERIAL_THREADS))
          return false;
@@ -833,4 +857,65 @@ hk_apple9_mesh_command_build_delta(void *out, size_t capacity,
    return hk_apple9_mesh_command_build_delta_ex(
       out, capacity, p, state, groups, object_local_size, enable, false,
       previous, record, bytes);
+}
+
+/* Native 6-word VDM indirect OBJECT+MESH dispatch packet (0x72000600):
+ * [0x70000000 | BIT(25) | (prim << 8)] [addr_hi] [addr_lo] [tpx] [tpy] [tpz]
+ * pointing directly at {uint32_t x, y, z} with zero CDM compute pre-pass. */
+bool
+hk_apple9_mesh_command_build_indirect_delta(
+   void *out, size_t capacity, const struct agx_apple9_render_pipeline *p,
+   const uint32_t state[AGX_APPLE9_MESH_STATE_WORDS], uint64_t indirect_addr,
+   const uint32_t object_local_size[3], bool enable,
+   const uint8_t *previous, const uint8_t *record, size_t *bytes)
+{
+   if (!enable || !out || !p || !state || !indirect_addr || (indirect_addr & 3) ||
+       !object_local_size || !bytes ||
+       capacity < HK_APPLE9_MESH_INDIRECT_COMMAND_BYTES ||
+       (object_local_size[0] != AGX_APPLE9_NATIVE_THREADS &&
+        object_local_size[0] != AGX_APPLE9_NATIVE_SERIAL_THREADS) ||
+       object_local_size[1] != 1 || object_local_size[2] != 1 ||
+       p->primitive > 0xf || (p->ppp & 3) ||
+       p->ppp > UINT32_MAX - AGX_APPLE9_PPP_RECORD_MAX ||
+       p->ppp_viewport_words > 255 || (p->ppp_viewport_offset & 3) ||
+       p->ppp_viewport_offset > AGX_APPLE9_PPP_RECORD_MAX - 12)
+      return false;
+
+   uint32_t words[HK_APPLE9_MESH_INDIRECT_COMMAND_BYTES / 4];
+   memcpy(words, state, AGX_APPLE9_MESH_STATE_WORDS * 4);
+   unsigned at = AGX_APPLE9_MESH_STATE_WORDS;
+   uint16_t offset[9];
+   uint8_t length[9];
+   unsigned blocks = hk_apple9_ppp_blocks(p, offset, length);
+   for (unsigned i = 0; i < blocks; ++i) {
+      if (previous && record && i &&
+          !memcmp(previous + offset[i], record + offset[i], length[i] * 4u))
+         continue;
+      words[at++] = length[i] << 8;
+      words[at++] = p->ppp + offset[i];
+   }
+   words[at++] = 0x72000000u | (p->primitive << 8);
+   words[at++] = (uint32_t)(indirect_addr >> 32);
+   words[at++] = (uint32_t)indirect_addr;
+   for (unsigned i = 0; i < 3; ++i)
+      words[at++] = object_local_size[i];
+   words[at++] = 0xc0000000u;
+   assert(at <= ARRAY_SIZE(words));
+   memcpy(out, words, at * 4);
+   *bytes = at * 4;
+   return true;
+}
+
+bool
+hk_apple9_mesh_command_build_indirect(
+   void *out, size_t capacity,
+   const struct agx_apple9_render_pipeline *pipeline,
+   const uint32_t state[AGX_APPLE9_MESH_STATE_WORDS], uint64_t indirect_addr,
+   const uint32_t object_local_size[3], bool enable)
+{
+   size_t bytes;
+   return hk_apple9_mesh_command_build_indirect_delta(
+             out, capacity, pipeline, state, indirect_addr, object_local_size,
+             enable, NULL, NULL, &bytes) &&
+          bytes == HK_APPLE9_MESH_INDIRECT_COMMAND_BYTES;
 }

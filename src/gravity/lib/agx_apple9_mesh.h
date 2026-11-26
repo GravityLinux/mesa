@@ -21,8 +21,11 @@ struct agx_apple9_mesh_state_parameters {
    /* Hardware object stage presence, including a taskless grid shim.
     * This is independent of application task-shader/payload presence. */
    bool has_object_stage;
+   /* True when the OBJECT stage reads gl_NumWorkGroups (sets state[4] BIT(6),
+    * matching Metal's 0x01000040 encoding). */
+   bool object_reads_num_workgroups;
    /* Application task payload and per-primitive outputs are different
-    * interfaces. Neither has a qualified native state contract yet. */
+    * interfaces. */
    uint32_t task_payload_size_B;
    struct {
       uint32_t components, stride_B;

@@ -193,6 +193,9 @@ hk_apple9_native_object_tg_memory_bytes(
 /* Validate a nonempty direct child grid without overflowing the product.
  * The draw entrypoint handles zero dimensions as a no-op before calling this. */
 bool hk_apple9_native_mesh_grid_valid(const uint32_t groups[3]);
+/* Validate a nonempty parent OBJECT grid up to AGX_NATIVE_OBJECT_MAX_GROUPS
+ * (2^22) and HK_APPLE9_NATIVE_MAX_GROUP_COUNT per axis. */
+bool hk_apple9_native_object_grid_valid(const uint32_t groups[3]);
 
 /* Zero rejects an invalid logical shape before any multiplication overflows. */
 unsigned hk_apple9_native_mesh_threads(const uint16_t local_size[3]);
@@ -222,6 +225,7 @@ bool hk_apple9_native_launch_parameters(
    uint64_t code_address);
 
 #define HK_APPLE9_MESH_COMMAND_BYTES 160
+#define HK_APPLE9_MESH_INDIRECT_COMMAND_BYTES 156
 bool hk_apple9_mesh_command_build_delta_ex(
    void *out, size_t capacity, const struct agx_apple9_render_pipeline *p,
    const uint32_t state[AGX_APPLE9_MESH_STATE_WORDS], const uint32_t groups[3],
@@ -244,3 +248,13 @@ bool hk_apple9_mesh_command_build(
    const uint32_t state[AGX_APPLE9_MESH_STATE_WORDS],
    const uint32_t object_groups[3], const uint32_t object_local_size[3],
    bool enable);
+bool hk_apple9_mesh_command_build_indirect_delta(
+   void *out, size_t capacity, const struct agx_apple9_render_pipeline *p,
+   const uint32_t state[AGX_APPLE9_MESH_STATE_WORDS], uint64_t indirect_addr,
+   const uint32_t object_local_size[3], bool enable,
+   const uint8_t *previous, const uint8_t *record, size_t *bytes);
+bool hk_apple9_mesh_command_build_indirect(
+   void *out, size_t capacity,
+   const struct agx_apple9_render_pipeline *pipeline,
+   const uint32_t state[AGX_APPLE9_MESH_STATE_WORDS], uint64_t indirect_addr,
+   const uint32_t object_local_size[3], bool enable);

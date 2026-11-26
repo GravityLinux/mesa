@@ -37,11 +37,9 @@ eligible(nir_shader *nir, unsigned physical_threads, bool packed_indices,
       if (nir->info.stage != MESA_SHADER_MESH ||
           (!allow_task_payload && nir->info.task_payload_size) ||
           !agx_apple9_mesh_indices_per_primitive(nir->info.mesh.primitive_type) ||
-          !nir->info.mesh.max_vertices_out ||
           nir->info.mesh.max_vertices_out > 256 ||
-          !nir->info.mesh.max_primitives_out ||
           nir->info.mesh.max_primitives_out > 256)
-         return fail(reason, "packed index candidate requires V1..256 P1..256 points, lines or triangles");
+         return fail(reason, "packed index candidate requires V0..256 P0..256 points, lines or triangles");
    } else if (nir->info.stage != MESA_SHADER_MESH ||
               (!allow_task_payload && nir->info.task_payload_size) ||
               nir->info.mesh.max_vertices_out != 3 ||
@@ -1041,16 +1039,20 @@ agx_nir_lower_apple9_native_mesh(
       gather_mesh_info_preserving_clips(nir, cull.clip);
    }
 
+   const bool empty_output =
+      !nir->info.mesh.max_vertices_out || !nir->info.mesh.max_primitives_out;
    struct agx_apple9_mesh_key key = AGX_APPLE9_MESH_KEY;
    uint64_t primitive_broadcast = 0;
    uint64_t primitive_vertices = 0;
    unsigned original_max_vertices = nir->info.mesh.max_vertices_out;
    bool allow_layer_viewport = options && options->layer_viewport;
-   if (options && options->attributes && options->primitive_broadcast &&
+   if (!empty_output && options && options->attributes &&
+       options->primitive_broadcast &&
        !primitive_outputs(nir, &key, false, allow_layer_viewport,
                           &primitive_broadcast, reason))
       return false;
-   if (rounds && options->attributes && options->primitive_vertices &&
+   if (!empty_output && rounds && options->attributes &&
+       options->primitive_vertices &&
        !primitive_outputs(nir, &key, true, allow_layer_viewport,
                           &primitive_vertices, reason))
       return false;
@@ -1061,6 +1063,7 @@ agx_nir_lower_apple9_native_mesh(
    key.physical_threads = physical_threads;
    key.hw_payload = native_object_hw_payload;
    key.pad_variable_idx_planes = options && options->attributes;
+   key.clip_linked = clip_linked;
    if (!agx_nir_lower_apple9_mesh(nir, &key, info, reason))
       return false;
    if (native_object_payload) {
@@ -1092,11 +1095,6 @@ agx_nir_lower_apple9_native_mesh(
    info->cull_primitive_B = primitive_cull.written ? primitive_cull.base : 0;
    if (info->clip_distances > 8 || info->clip_distances + info->cull_distances > 8)
       return fail(reason, "native mesh supports eight clip plus cull distances");
-   for (unsigned d = 0; d < info->clip_distances; ++d) {
-      if (layout->vertex_component[VARYING_SLOT_CLIP_DIST0 + d / 4][d % 4] ==
-          AGX_APPLE9_MESH_UNUSED)
-         return fail(reason, "native mesh clip distance is declared but not written");
-   }
    if (4 + varyings.count + info->writes_point_size + info->writes_layer_viewport +
        info->clip_distances > 4 + AGX_APPLE9_MAX_VARYING_COMPONENTS)
       return fail(reason, "native mesh varyings and rasterizer outputs exceed the UVS");
@@ -1156,10 +1154,11 @@ agx_nir_lower_apple9_native_mesh(
       /* All physical lanes rendezvous before any application cull store. */
       agx_nir_apple9_mesh_workgroup_barrier(&entry);
    }
-   if (info->writes_point_size || info->writes_layer_viewport) {
-      /* Initialize default PointSize (1.0f) and Layer/Viewport (0) planes
-       * before the application body runs so omitted or conditionally unwritten
-       * outputs never read stale LDS values from a prior workgroup. */
+   if (info->writes_point_size || info->writes_layer_viewport ||
+       info->clip_distances) {
+      /* Initialize default PointSize (1.0f), Layer/Viewport (0), and
+       * ClipDistance (0.0f) planes before the application body runs so omitted
+       * or conditionally unwritten outputs never read stale LDS values. */
       nir_def *lane = nir_load_local_invocation_index(&entry);
       unsigned psiz_plane =
          info->writes_point_size
@@ -1189,6 +1188,20 @@ agx_nir_lower_apple9_native_mesh(
             nir_store_local_apple9_agx(&entry, nir_imm_int(&entry, 0),
                                        nir_iadd_imm(&entry, off, vp_plane),
                                        .base = key.output_root, .bit_size = 32);
+         for (unsigned d = 0; d < info->clip_distances; ++d) {
+            unsigned clip_plane = agx_apple9_mesh_plane_offset(
+               layout, VARYING_SLOT_CLIP_DIST0 + d / 4, d % 4);
+            nir_store_local_apple9_agx(&entry, nir_imm_int(&entry, 0),
+                                       nir_iadd_imm(&entry, off, clip_plane),
+                                       .base = key.output_root, .bit_size = 32);
+            if (info->clip_linked) {
+               unsigned mirror_plane = agx_apple9_mesh_plane_offset(
+                  layout, AGX_APPLE9_CLIP_MIRROR_SLOT + d / 4, d % 4);
+               nir_store_local_apple9_agx(&entry, nir_imm_int(&entry, 0),
+                                          nir_iadd_imm(&entry, off, mirror_plane),
+                                          .base = key.output_root, .bit_size = 32);
+            }
+         }
          nir_pop_if(&entry, NULL);
       }
       agx_nir_apple9_mesh_workgroup_barrier(&entry);
@@ -1219,14 +1232,22 @@ agx_nir_lower_apple9_native_mesh(
     * actual shader publication, not maxima or register-descriptor constants.
     * U0 consumes and clears its A halfword; B's wider meaning is unresolved.
     * The qualified one-triangle class supplies actual vertex count to B. */
-   nir_def *primitives = nir_load_local_apple9_agx(
-      &b, nir_imm_int(&b, layout->primitive_count_B), .base = key.output_root);
+   nir_def *primitives =
+      info->empty_output
+         ? nir_imm_int(&b, 0)
+         : nir_load_local_apple9_agx(
+              &b, nir_imm_int(&b, layout->primitive_count_B),
+              .base = key.output_root);
    /* The output ABI writes only the low halfword. Ignore the unrelated upper
     * bytes before bounding cull loops and index publication by this count. */
-   if (key.primitive_count_bits == 16)
+   if (!info->empty_output && key.primitive_count_bits == 16)
       primitives = nir_iand_imm(&b, primitives, 0xffff);
-   nir_def *vertices = nir_load_local_apple9_agx(
-      &b, nir_imm_int(&b, layout->vertex_count_B), .base = key.output_root);
+   nir_def *vertices =
+      info->empty_output
+         ? nir_imm_int(&b, 0)
+         : nir_load_local_apple9_agx(
+              &b, nir_imm_int(&b, layout->vertex_count_B),
+              .base = key.output_root);
    nir_def *lane = nir_load_local_invocation_index(&b);
    if (primitive_broadcast)
       broadcast_primitive(&b, info, lane, vertices);

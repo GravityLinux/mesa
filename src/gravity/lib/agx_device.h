@@ -86,7 +86,10 @@ int agx_bind_timestamps(struct agx_device *dev, struct agx_bo *bo,
 #define AGX_NATIVE_OBJECT_MP_PAYLOAD_BYTES   16384u
 #define AGX_NATIVE_OBJECT_MAX_THREADS        32u
 #define AGX_NATIVE_OBJECT_MAX_SHARED_BYTES   32768u
-#define AGX_NATIVE_OBJECT_MAX_GROUPS         ((1u << 20) - 1)
+/* Parent OBJECT VDM grids (0x70000600 / 0x72000600) run up to 2^22 (4,194,304)
+ * workgroups in one draw on T8132; only child MESH grids exported via
+ * OBJECT_GRID_EXPORT are capped at 2^20 - 1 and 65,535 per axis. */
+#define AGX_NATIVE_OBJECT_MAX_GROUPS         (1u << 22)
 
 struct agx_device {
    uint32_t debug;

@@ -181,7 +181,7 @@ check(unsigned logical, unsigned v, unsigned p, bool attributes, bool prim,
       CHECK(!hk_apple9_native_shader_valid(&part.info, &stale, HK_APPLE9_NATIVE_MESH));
       stale = body; stale.publication_rounds = false;
       CHECK(!hk_apple9_native_shader_valid(&part.info, &stale, HK_APPLE9_NATIVE_MESH));
-      stale = body; stale.logical_size[0] = 129;
+      stale = body; stale.logical_size[0] = AGX_APPLE9_NATIVE_MAX_INVOCATIONS + 1;
       CHECK(!hk_apple9_native_shader_valid(&part.info, &stale, HK_APPLE9_NATIVE_MESH));
       stale = body; stale.layout.max_vertices = 257;
       CHECK(!hk_apple9_native_shader_valid(&part.info, &stale, HK_APPLE9_NATIVE_MESH));
@@ -261,10 +261,57 @@ main(int argc, char **argv)
       }
       CHECK(!hk_apple9_native_mesh_round_counts_eligible(size, 257, 126));
       CHECK(!hk_apple9_native_mesh_round_counts_eligible(size, 64, 257));
-      size[0] = 129;
+      size[0] = AGX_APPLE9_NATIVE_MAX_INVOCATIONS + 1;
       CHECK(!hk_apple9_native_mesh_round_counts_eligible(size, 64, 126));
       check(32, 64, 126, true, true, 32);
       check(32, 128, 129, true, true, 0);
+      /* G21: V=0 / P=0 empty-output declarations clamp to V=1,P=1 internally
+       * while emitting zero vertices/primitives. */
+      for (unsigned mode = 0; mode < 3; ++mode) {
+         nir_shader *nir = source(32, 4, 2, false, false);
+         nir->info.mesh.max_vertices_out = mode == 1 ? 4 : 0;
+         nir->info.mesh.max_primitives_out = mode == 0 ? 2 : 0;
+         nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+         nir_foreach_block(block, impl) {
+            nir_foreach_instr_safe(instr, block) {
+               if (instr->type != nir_instr_type_intrinsic)
+                  continue;
+               nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+               if (intr->intrinsic == nir_intrinsic_set_vertex_and_primitive_count) {
+                  nir_builder eb = nir_builder_at(nir_before_instr(instr));
+                  nir_set_vertex_and_primitive_count(&eb, nir_imm_int(&eb, 0),
+                                                     nir_imm_int(&eb, 0),
+                                                     nir_imm_int(&eb, 0));
+                  nir_instr_remove(instr);
+               }
+            }
+         }
+         struct hk_apple9_graphics_key key = {0};
+         struct agx_shader_part part = {0};
+         struct agx_apple9_mesh_body_info body = {0};
+         const char *why = NULL;
+         CHECK(hk_apple9_compile_native_mesh_program(nir, &key, &part, &body, &why));
+         CHECK(body.empty_output && body.publication_rounds);
+         CHECK(body.layout.max_vertices == 1 && body.layout.max_primitives == 1);
+         CHECK(hk_apple9_native_shader_valid(&part.info, &body, HK_APPLE9_NATIVE_MESH));
+         free(part.binary);
+         ralloc_free(nir);
+      }
+      /* G20: declared-but-unwritten gl_ClipDistance planes compile cleanly and
+       * allocate zero-initialized planes. */
+      {
+         nir_shader *nir = source(32, 4, 2, false, false);
+         nir->info.clip_distance_array_size = 4;
+         struct hk_apple9_graphics_key key = {.fs_reads_clip_distance = true};
+         struct agx_shader_part part = {0};
+         struct agx_apple9_mesh_body_info body = {0};
+         const char *why = NULL;
+         CHECK(hk_apple9_compile_native_mesh_program(nir, &key, &part, &body, &why));
+         CHECK(body.clip_distances == 4 && part.info.apple9_clip_distance_count == 4);
+         CHECK(hk_apple9_native_shader_valid(&part.info, &body, HK_APPLE9_NATIVE_MESH));
+         free(part.binary);
+         ralloc_free(nir);
+      }
       /* ClipDistance: planes linked as varyings plus rasterizer channels
        * 4 + varyings + d in every round; PPP sees the count. */
       for (clip_distances = 1; clip_distances <= 8; clip_distances += 7) {

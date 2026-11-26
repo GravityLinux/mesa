@@ -63,8 +63,34 @@ check_contract(bool object, unsigned attributes)
    bad.apple9_body_only = false;
    CHECK(!hk_apple9_native_shader_valid(&bad, &info, stage));
    bad = part.info;
-   bad.scratch_size = 4;
+   bad.scratch_size = UINT16_MAX + 1u;
    CHECK(!hk_apple9_native_shader_valid(&bad, &info, stage));
+   /* G1: scratch spills and returned-atomic frames within uint16_t are admitted
+    * and wired into frame_extent_a / frame_extent_b. */
+   struct agx_shader_info framed = part.info;
+   framed.scratch_size = 128;
+   framed.apple9_atomic_frame_size = 192;
+   CHECK(hk_apple9_native_shader_valid(&framed, &info, stage));
+   struct agx_apple9_launch_parameters framed_launch;
+   CHECK(hk_apple9_native_launch_parameters(&framed_launch, &framed, &info,
+                                            stage, UINT64_C(0x1200000000),
+                                            UINT64_C(0x1200123400)));
+   CHECK(framed_launch.frame_extent_a == 192);
+   CHECK(framed_launch.frame_extent_b == 128);
+   framed.scratch_size = 256;
+   framed.apple9_atomic_frame_size = 128;
+   CHECK(hk_apple9_native_launch_parameters(&framed_launch, &framed, &info,
+                                            stage, UINT64_C(0x1200000000),
+                                            UINT64_C(0x1200123400)));
+   CHECK(framed_launch.frame_extent_a == 256);
+   CHECK(framed_launch.frame_extent_b == 256);
+   framed.scratch_size = 8;
+   framed.apple9_atomic_frame_size = 0;
+   CHECK(hk_apple9_native_launch_parameters(&framed_launch, &framed, &info,
+                                            stage, UINT64_C(0x1200000000),
+                                            UINT64_C(0x1200123400)));
+   CHECK(framed_launch.frame_extent_a == (object ? 16 : 64));
+   CHECK(framed_launch.frame_extent_b == (object ? 16 : 64));
    bad = part.info;
    bad.local_size = 128;
    CHECK(!hk_apple9_native_shader_valid(&bad, &info, stage));
@@ -276,7 +302,7 @@ check_shared_admission(unsigned attributes, unsigned shared_bytes,
    bad.logical_size[0] = 0;
    check_bad_allocation(&part.info, &bad);
    bad = info;
-   bad.logical_size[0] = 129;
+   bad.logical_size[0] = AGX_APPLE9_NATIVE_MAX_INVOCATIONS + 1;
    check_bad_allocation(&part.info, &bad);
    bad = info;
    bad.key.physical_threads = 64;
@@ -288,10 +314,7 @@ check_shared_admission(unsigned attributes, unsigned shared_bytes,
    wrong.workgroup_size[0] = threads == 16 ? 32 : 16;
    check_bad_allocation(&wrong, &info);
    wrong = part.info;
-   wrong.scratch_size = 4;
-   check_bad_allocation(&wrong, &info);
-   wrong = part.info;
-   wrong.apple9_atomic_frame_size = 4;
+   wrong.scratch_size = UINT16_MAX + 1u;
    check_bad_allocation(&wrong, &info);
    free(part.binary);
    ralloc_free(nir);

@@ -3739,6 +3739,8 @@ hk_lower_nir(struct hk_device *dev, nir_shader *nir,
                nir_lower_io_use_interpolated_input_intrinsics);
    NIR_PASS(_, nir, nir_shader_intrinsics_pass, hk_lower_io_16bit_to_32bit,
             nir_metadata_control_flow, NULL);
+   nir->info.outputs_written_16bit = 0;
+   nir->info.inputs_read_16bit = 0;
 
    /* The qualified index profile publishes Position only. It cannot consume
     * per-primitive fragment inputs, so keep their original early lowering.

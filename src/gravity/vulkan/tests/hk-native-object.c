@@ -290,9 +290,20 @@ check_shader_and_vdm_contract(void)
             util_next_power_of_two(MAX2(128u, HK_APPLE9_NATIVE_GRID_ROOT +
                                                  info.local_allocation_B)));
       CHECK(launch.threadgroup_memory_bytes <= 32768);
-      /* Reject spill, payload > 16 KiB, and shared overflow. */
+      /* G1: spill & returned-atomic frames within uint16_t are admitted and
+       * wired into frame_extent_a/b; > uint16_t, payload > 16 KiB, and shared
+       * overflow are rejected. */
+      struct agx_shader_info framed = part.info;
+      framed.scratch_size = 128;
+      framed.apple9_atomic_frame_size = 192;
+      CHECK(hk_apple9_native_shader_valid(&framed, &info,
+                                          HK_APPLE9_NATIVE_OBJECT));
+      CHECK(hk_apple9_native_launch_parameters(&launch, &framed, &info,
+                                               HK_APPLE9_NATIVE_OBJECT,
+                                               base, code));
+      CHECK(launch.frame_extent_a == 192 && launch.frame_extent_b == 128);
       struct agx_shader_info bad_code = part.info;
-      bad_code.scratch_size = 4;
+      bad_code.scratch_size = UINT16_MAX + 1u;
       CHECK(!hk_apple9_native_shader_valid(&bad_code, &info,
                                            HK_APPLE9_NATIVE_OBJECT));
       struct agx_apple9_mesh_body_info bad_info = info;
@@ -318,13 +329,14 @@ check_shader_and_vdm_contract(void)
    };
    const uint32_t g_multi[3] = {4, 3, 2};
    const uint32_t g_max[3] = {65535, 16, 1};
+   const uint32_t g_obj_2m[3] = {2048, 2048, 1}; /* 2^22 = 4,194,304 parent WGs */
    const uint32_t g_over[3] = {65536, 1, 1};
-   const uint32_t g_total_over[3] = {1024, 1024, 1};
+   const uint32_t g_total_over[3] = {2048, 2049, 1}; /* > 2^22 */
    const uint32_t l16[3] = {16, 1, 1}, l32[3] = {32, 1, 1}, l64[3] = {64, 1, 1};
    uint32_t cmd_words[HK_APPLE9_MESH_COMMAND_BYTES / 4];
    uint32_t saved[HK_APPLE9_MESH_COMMAND_BYTES / 4];
 
-   /* multi_parent=true accepts 3D multi-parent grids with T16 and T32. */
+   /* multi_parent=true accepts 3D multi-parent grids up to 2^22 with T16 and T32. */
    CHECK(hk_apple9_mesh_command_build_ex(cmd_words, sizeof(cmd_words), &pipeline,
                                          state, g_multi, l16, true, true));
    CHECK(cmd_words[0] == 0x40000d2c && cmd_words[39] == 0xc0000000);
@@ -340,6 +352,36 @@ check_shader_and_vdm_contract(void)
                                          state, g_max, l32, true, true));
    CHECK(cmd_words[33] == 65535u * 32u && cmd_words[34] == 16 &&
          cmd_words[35] == 1);
+
+   CHECK(hk_apple9_mesh_command_build_ex(cmd_words, sizeof(cmd_words), &pipeline,
+                                         state, g_obj_2m, l32, true, true));
+   CHECK(cmd_words[33] == 2048u * 32u && cmd_words[34] == 2048u &&
+         cmd_words[35] == 1);
+
+   /* G8: 6-word VDM indirect OBJECT+MESH packet (0x72000600, addr_hi, addr_lo,
+    * tpx, tpy, tpz, 0xc0000000). */
+   const uint64_t ind_va = UINT64_C(0x000001000001c5c0);
+   uint32_t ind_words[HK_APPLE9_MESH_INDIRECT_COMMAND_BYTES / 4] = {0};
+   CHECK(hk_apple9_mesh_command_build_indirect(ind_words, sizeof(ind_words),
+                                               &pipeline, state, ind_va, l32,
+                                               true));
+   CHECK(ind_words[0] == 0x40000d2c);
+   CHECK(ind_words[32] == (0x72000000u | (AGX_PRIMITIVE_TRIANGLES << 8)));
+   CHECK(ind_words[33] == (uint32_t)(ind_va >> 32));
+   CHECK(ind_words[34] == (uint32_t)ind_va);
+   CHECK(ind_words[35] == 32 && ind_words[36] == 1 && ind_words[37] == 1);
+   CHECK(ind_words[38] == 0xc0000000u);
+   CHECK(!hk_apple9_mesh_command_build_indirect(ind_words, sizeof(ind_words),
+                                                &pipeline, state, 0, l32, true));
+   CHECK(!hk_apple9_mesh_command_build_indirect(ind_words, sizeof(ind_words),
+                                                &pipeline, state, ind_va + 2,
+                                                l32, true));
+   CHECK(!hk_apple9_mesh_command_build_indirect(ind_words, sizeof(ind_words),
+                                                &pipeline, state, ind_va, l64,
+                                                true));
+   CHECK(!hk_apple9_mesh_command_build_indirect(ind_words, sizeof(ind_words),
+                                                &pipeline, state, ind_va, l32,
+                                                false));
 
    /* Delta build also accepts multi-parent + T32. */
    size_t delta_bytes = 0;
@@ -923,20 +965,25 @@ main(int argc, char **argv)
       }
 
       /* Routing for hw_payload (256 B + 16 B child grid <= 1024 B):
-       * BOTH single-parent and multi-parent route Native OBJECT (Zero-CDM)
-       * with payload_gpu=0! Indirect/cond_render fall back to Emulated. */
+       * Single-parent, multi-parent up to 2^22, AND indirect (0x72000600,
+       * count_addr == 0) route Native OBJECT (Zero-CDM) with payload_gpu=0!
+       * IndirectCountEXT (count_addr != 0) & cond_render stay off for now. */
       cmd->state.gfx.shaders[MESA_SHADER_TASK] = t_rt;
       cmd->state.gfx.shaders[MESA_SHADER_MESH] = m_rt;
       cmd->state.gfx.shaders[MESA_SHADER_FRAGMENT] = f_rt;
       const uint32_t g1[3] = {1, 1, 1}, g64[3] = {64, 1, 1},
-                     g1024[3] = {64, 4, 4};
+                     g1024[3] = {64, 4, 4}, g4m[3] = {2048, 2048, 1};
       CHECK(hk_apple9_select_native_mesh_route(cmd, g1, 0) ==
             HK_APPLE9_MESH_ROUTE_NATIVE);
       CHECK(hk_apple9_select_native_mesh_route(cmd, g64, 0) ==
             HK_APPLE9_MESH_ROUTE_NATIVE);
       CHECK(hk_apple9_select_native_mesh_route(cmd, g1024, 0) ==
             HK_APPLE9_MESH_ROUTE_NATIVE);
+      CHECK(hk_apple9_select_native_mesh_route(cmd, g4m, 0) ==
+            HK_APPLE9_MESH_ROUTE_NATIVE);
       CHECK(hk_apple9_select_native_mesh_route(cmd, NULL, 0) ==
+            HK_APPLE9_MESH_ROUTE_NATIVE);
+      CHECK(hk_apple9_select_native_mesh_route(cmd, NULL, 0x1000) ==
             HK_APPLE9_MESH_ROUTE_EMULATED);
       cmd->state.cond_render.active = true;
       CHECK(hk_apple9_select_native_mesh_route(cmd, g1, 0) ==
@@ -1054,8 +1101,9 @@ main(int argc, char **argv)
       check_vdm_recording(dev, t, m, f, g_multi, 0, 32, 1u);
       destroy_pair(dev, t, m, f);
 
-      /* Fallback cases on Phase 2 kernel: payload > 16 KiB, invocations > 128,
-       * and dynamic unbounded EmitMeshTasksEXT all fall back cleanly to Task Bridge. */
+      /* G13 (256..1024 invocations via T32 serialization) & G14 (unbounded
+       * EmitMeshTasksEXT on wrap-safe mesh layout) run Native OBJECT directly;
+       * payload > 16 KiB and invocations > 1024 fall back to Task Bridge. */
       compile_pair(dev, 16, 16388, 0, 2, false, false, &t, &m, &f);
       nm = hk_api_shader_native(m);
       CHECK(nm && !nm->variants[HK_MESH_VARIANT_MAIN].info.mesh.native_object &&
@@ -1064,15 +1112,121 @@ main(int argc, char **argv)
 
       compile_pair(dev, 256, 64, 0, 2, false, false, &t, &m, &f);
       nm = hk_api_shader_native(m);
-      CHECK(nm && !nm->variants[HK_MESH_VARIANT_MAIN].info.mesh.native_object &&
-            nm->variants[HK_MESH_VARIANT_MAIN].info.mesh.native_task_bridge);
+      CHECK(nm && nm->variants[HK_MESH_VARIANT_MAIN].info.mesh.native_object &&
+            !nm->variants[HK_MESH_VARIANT_MAIN].info.mesh.native_task_bridge);
+      destroy_pair(dev, t, m, f);
+
+      compile_pair(dev, 1024, 64, 0, 2, false, false, &t, &m, &f);
+      nm = hk_api_shader_native(m);
+      CHECK(nm && nm->variants[HK_MESH_VARIANT_MAIN].info.mesh.native_object &&
+            !nm->variants[HK_MESH_VARIANT_MAIN].info.mesh.native_task_bridge);
       destroy_pair(dev, t, m, f);
 
       compile_pair(dev, 32, 64, 0, 2, true, false, &t, &m, &f);
       nm = hk_api_shader_native(m);
-      CHECK(nm && !nm->variants[HK_MESH_VARIANT_MAIN].info.mesh.native_object &&
-            nm->variants[HK_MESH_VARIANT_MAIN].info.mesh.native_task_bridge);
+      CHECK(nm && nm->variants[HK_MESH_VARIANT_MAIN].info.mesh.native_object &&
+            !nm->variants[HK_MESH_VARIANT_MAIN].info.mesh.native_task_bridge);
       destroy_pair(dev, t, m, f);
+
+      /* G11: VK_KHR_fragment_shader_barycentric compiles natively for mesh + FS
+       * without falling back to emulated per-vertex copies. */
+      {
+         nir_builder fb = nir_builder_init_simple_shader(
+            MESA_SHADER_FRAGMENT, &agx_nir_options, "native_mesh_bary_fs");
+         nir_def *bary = nir_load_barycentric_coord_pixel(
+            &fb, 32, .interp_mode = INTERP_MODE_SMOOTH);
+         nir_def *col = nir_pad_vec4(&fb, bary);
+         nir_store_output(
+            &fb, col, nir_imm_int(&fb, 0), .write_mask = 15,
+            .src_type = nir_type_float32,
+            .io_semantics = {.location = FRAG_RESULT_DATA0, .num_slots = 1});
+         nir_shader_gather_info(fb.shader, nir_shader_get_entrypoint(fb.shader));
+         struct vk_shader_compile_info binfos[] = {
+            {.stage = MESA_SHADER_TASK,
+             .nir = make_task_nir(32, 64, 0, 2, false),
+             .robustness = &vk_robustness_disabled},
+            {.stage = MESA_SHADER_MESH,
+             .nir = make_mesh_nir(64, false),
+             .robustness = &vk_robustness_disabled},
+            {.stage = MESA_SHADER_FRAGMENT,
+             .nir = fb.shader,
+             .robustness = &vk_robustness_disabled},
+         };
+         struct vk_shader *bout[3] = {0};
+         const struct vk_render_pass_state rp = {
+            .color_attachment_count = 1,
+            .color_attachment_formats = {VK_FORMAT_R8G8B8A8_UNORM},
+         };
+         const struct vk_color_blend_state cb = {
+            .attachment_count = 1,
+            .color_write_enables = 1,
+            .attachments = {{.write_mask = 15}},
+         };
+         const struct vk_graphics_pipeline_state st = {.rp = &rp, .cb = &cb};
+         struct hk_apple9_graphics_key bkey;
+         hk_apple9_graphics_key(&bkey, &st);
+         CHECK(hk_apple9_compile_graphics(dev, 3, binfos, NULL, &bkey, NULL,
+                                          NULL, bout) == VK_SUCCESS);
+         struct hk_api_shader *bt_b = container_of(bout[0], struct hk_api_shader, vk);
+         struct hk_api_shader *bm_b = container_of(bout[1], struct hk_api_shader, vk);
+         struct hk_api_shader *bf_b = container_of(bout[2], struct hk_api_shader, vk);
+         CHECK(hk_api_shader_native(bt_b) && hk_api_shader_native(bm_b) &&
+               hk_api_shader_native(bf_b));
+         CHECK(hk_api_shader_native(bm_b)->variants[HK_MESH_VARIANT_MAIN]
+                  .info.mesh.native_object);
+         destroy_pair(dev, bt_b, bm_b, bf_b);
+      }
+
+      /* G8: state[4] |= BIT(6) when OBJECT reads gl_NumWorkGroups, and end-to-end
+       * 0x72000600 VDM indirect recording with zero HK_READS_INTERNAL. */
+      {
+         nir_shader *tnir = make_task_nir(32, 64, 0, 2, false);
+         nir_builder tb = nir_builder_at(nir_before_impl(nir_shader_get_entrypoint(tnir)));
+         nir_def *nwg = nir_load_num_workgroups(&tb);
+         nir_store_task_payload(&tb, nir_channel(&tb, nwg, 0), nir_imm_int(&tb, 0),
+                                .base = 0, .write_mask = 1, .align_mul = 4);
+         nir_shader_gather_info(tnir, nir_shader_get_entrypoint(tnir));
+         struct vk_shader_compile_info iinfos[] = {
+            {.stage = MESA_SHADER_TASK, .nir = tnir,
+             .robustness = &vk_robustness_disabled},
+            {.stage = MESA_SHADER_MESH, .nir = make_mesh_nir(64, false),
+             .robustness = &vk_robustness_disabled},
+            {.stage = MESA_SHADER_FRAGMENT, .nir = make_fs_nir(),
+             .robustness = &vk_robustness_disabled},
+         };
+         struct vk_shader *iout[3] = {0};
+         const struct vk_render_pass_state rp = {
+            .color_attachment_count = 1,
+            .color_attachment_formats = {VK_FORMAT_R8G8B8A8_UNORM},
+         };
+         const struct vk_color_blend_state cb = {
+            .attachment_count = 1,
+            .color_write_enables = 1,
+            .attachments = {{.write_mask = 15}},
+         };
+         const struct vk_graphics_pipeline_state st = {.rp = &rp, .cb = &cb};
+         struct hk_apple9_graphics_key ikey;
+         hk_apple9_graphics_key(&ikey, &st);
+         CHECK(hk_apple9_compile_graphics(dev, 3, iinfos, NULL, &ikey, NULL,
+                                          NULL, iout) == VK_SUCCESS);
+         struct hk_api_shader *it = container_of(iout[0], struct hk_api_shader, vk);
+         struct hk_api_shader *im = container_of(iout[1], struct hk_api_shader, vk);
+         struct hk_api_shader *if_ = container_of(iout[2], struct hk_api_shader, vk);
+         struct hk_api_shader *int_ = hk_api_shader_native(it);
+         struct hk_api_shader *inm = hk_api_shader_native(im);
+         CHECK(int_ && int_->variants[0].info.apple9_native.reads_num_workgroups);
+         struct agx_apple9_mesh_state_parameters sp = {
+            .layout = &inm->variants[HK_MESH_VARIANT_MAIN].info.apple9_native.layout,
+            .threads = 32,
+            .has_object_stage = true,
+            .object_reads_num_workgroups = true,
+            .task_payload_size_B = 64,
+         };
+         uint32_t sw[AGX_APPLE9_MESH_STATE_WORDS];
+         CHECK(agx_apple9_mesh_state_build(sw, &sp));
+         CHECK(sw[5] == 0x01000040u);
+         destroy_pair(dev, it, im, if_);
+      }
 
       /* Public VK_EXT_shader_object binary compatibility across logical-off ->
        * logical-on opens sharing the same physical shaderBinaryUUID: serialize

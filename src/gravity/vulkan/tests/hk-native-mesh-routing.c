@@ -771,7 +771,7 @@ tess_fused_routes(struct hk_cmd_buffer *cmd)
 
       /* Grid-overflow chunking boundary still enforces max_groups=1,048,575
        * and HK_APPLE9_NATIVE_TESS_MAX_CHUNKS=4u (patch & instance chunking). */
-      const uint32_t safe_patch_cap = AGX_NATIVE_OBJECT_MAX_GROUPS - 16;
+      const uint32_t safe_patch_cap = HK_APPLE9_NATIVE_MAX_GROUP_TOTAL - 16;
       CHECK(hk_apple9_native_tess_fused_chunk_plan(
          safe_patch_cap * HK_APPLE9_NATIVE_TESS_MAX_CHUNKS, 1,
          AGX_NATIVE_OBJECT_MAX_GROUPS, 4096, 8192, UINT64_MAX, prim_cap,

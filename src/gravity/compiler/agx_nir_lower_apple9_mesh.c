@@ -43,7 +43,7 @@ agx_apple9_native_workgroup_valid(const nir_shader *nir,
                      max_invocations == AGX_APPLE9_NATIVE_THREADS
                         ? "native mesh/object supports 1..16 API invocations at "
                           "physical T16; wider launches are unqualified"
-                        : "native mesh supports 1..128 API invocations at physical T32");
+                        : "native mesh supports 1..1024 API invocations at physical T32");
       threads *= size;
    }
    return true;
@@ -151,12 +151,14 @@ validate(nir_shader *nir, const struct agx_apple9_mesh_key *key,
    memset(layout->primitive_component, 0xff,
           sizeof(layout->primitive_component));
    if (nir->info.stage == MESA_SHADER_MESH) {
-      layout->max_vertices = nir->info.mesh.max_vertices_out;
-      layout->max_primitives = nir->info.mesh.max_primitives_out;
+      bool empty = !nir->info.mesh.max_vertices_out ||
+                   !nir->info.mesh.max_primitives_out;
+      layout->max_vertices = empty ? 1u : nir->info.mesh.max_vertices_out;
+      layout->max_primitives = empty ? 1u : nir->info.mesh.max_primitives_out;
       layout->indices_per_primitive =
          agx_apple9_mesh_indices_per_primitive(nir->info.mesh.primitive_type);
-      if (!layout->max_vertices || layout->max_vertices > 256 ||
-          !layout->max_primitives || layout->max_primitives > 512 ||
+      if (nir->info.mesh.max_vertices_out > 256 ||
+          nir->info.mesh.max_primitives_out > 512 ||
           !layout->indices_per_primitive)
          return fail(
             reason,
@@ -240,9 +242,11 @@ validate(nir_shader *nir, const struct agx_apple9_mesh_key *key,
             if (intr->intrinsic ==
                 nir_intrinsic_set_vertex_and_primitive_count) {
                if ((nir_src_is_const(intr->src[0]) &&
-                    nir_src_as_uint(intr->src[0]) > layout->max_vertices) ||
+                    nir_src_as_uint(intr->src[0]) >
+                       nir->info.mesh.max_vertices_out) ||
                    (nir_src_is_const(intr->src[1]) &&
-                    nir_src_as_uint(intr->src[1]) > layout->max_primitives))
+                    nir_src_as_uint(intr->src[1]) >
+                       nir->info.mesh.max_primitives_out))
                   return fail(reason,
                               "Apple9 mesh counts exceed the output declaration");
                if (max_idx_rows > 4u && !idx_variable) {
@@ -368,6 +372,15 @@ validate(nir_shader *nir, const struct agx_apple9_mesh_key *key,
     * when gl_PointSize is omitted. */
    if (nir->info.mesh.primitive_type == MESA_PRIM_POINTS)
       vertex[VARYING_SLOT_PSIZ] |= 1;
+
+   /* Always allocate every declared gl_ClipDistance plane (and its rasterizer
+    * mirror when linked to FS) so declared-but-unwritten clip distances are
+    * zero-initialized at entry rather than rejecting the native path. */
+   for (unsigned d = 0; d < MIN2(nir->info.clip_distance_array_size, 8u); ++d) {
+      vertex[VARYING_SLOT_CLIP_DIST0 + d / 4] |= BITFIELD_BIT(d % 4);
+      if (key->clip_linked)
+         vertex[AGX_APPLE9_CLIP_MIRROR_SLOT + d / 4] |= BITFIELD_BIT(d % 4);
+   }
 
    /* Output contract validated with the retained opaque mesh completion at
     * 256V/32P, 64V/512P and 64V/32P with primitive attributes (dynamic indices).
@@ -810,11 +823,16 @@ lower_intrinsic(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    case nir_intrinsic_set_vertex_and_primitive_count: {
       /* Bound runtime counts before publishing or narrowing either operand.
        * Completion must not submit channels beyond the declared layout.
-       * Use a single empty shape even when only one input count is zero. */
-      nir_def *v = nir_umin(b, intr->src[0].ssa,
-                            nir_imm_int(b, l->max_vertices));
-      nir_def *p = nir_umin(b, intr->src[1].ssa,
-                            nir_imm_int(b, l->max_primitives));
+       * Use a single empty shape even when only one input count is zero, or
+       * when the shader declared max_vertices == 0 or max_primitives == 0. */
+      nir_def *v = s->info->empty_output
+                      ? nir_imm_int(b, 0)
+                      : nir_umin(b, intr->src[0].ssa,
+                                 nir_imm_int(b, l->max_vertices));
+      nir_def *p = s->info->empty_output
+                      ? nir_imm_int(b, 0)
+                      : nir_umin(b, intr->src[1].ssa,
+                                 nir_imm_int(b, l->max_primitives));
       nir_def *nonempty = nir_iand(b, nir_ine_imm(b, v, 0),
                                     nir_ine_imm(b, p, 0));
       v = nir_bcsel(b, nonempty, v, nir_imm_int(b, 0));
@@ -942,6 +960,9 @@ agx_nir_lower_apple9_mesh(nir_shader *nir,
    }
    result.task_payload_size_B = nir->info.task_payload_size;
    result.task_payload_stride_B = ALIGN_POT(nir->info.task_payload_size, 16);
+   result.empty_output =
+      nir->info.stage == MESA_SHADER_MESH &&
+      (!nir->info.mesh.max_vertices_out || !nir->info.mesh.max_primitives_out);
    memcpy(result.logical_size, nir->info.workgroup_size,
           sizeof(result.logical_size));
    result.argument_uniform_words = agx_apple9_mesh_argument_words(key);
@@ -1221,11 +1242,14 @@ agx_nir_lower_apple9_native_object_ex(
 
    nir_function_impl *impl = nir_shader_get_entrypoint(nir);
    struct util_dynarray launches = UTIL_DYNARRAY_INIT;
+   bool reads_num_workgroups = false;
    nir_foreach_block(block, impl) {
       nir_foreach_instr(instr, block) {
          if (instr->type != nir_instr_type_intrinsic)
             continue;
          nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic == nir_intrinsic_load_num_workgroups)
+            reads_num_workgroups = true;
          if (intr->intrinsic ==
              nir_intrinsic_launch_mesh_workgroups_with_payload_deref) {
             util_dynarray_fini(&launches);
@@ -1284,6 +1308,7 @@ agx_nir_lower_apple9_native_object_ex(
    memcpy(info->logical_size, logical_size, sizeof(logical_size));
    info->task_payload_stride_B = payload_stride_B;
    info->writes_child_grid = write_child_grid;
+   info->reads_num_workgroups = reads_num_workgroups;
    nir_lower_returns(nir);
    if (!agx_nir_mask_apple9_mesh_body(nir, &physical, NULL, reason))
       return false;

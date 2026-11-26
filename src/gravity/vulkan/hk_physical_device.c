@@ -1271,7 +1271,7 @@ hk_get_device_properties(const struct agx_device *dev,
       .prefersCompactPrimitiveOutput = true,
       /* VK_KHR_compute_shader_derivatives: task/mesh workgroups run as compute
        * kernels with linear invocation order. */
-      .meshAndTaskShaderDerivatives = true,
+      .meshAndTaskShaderDerivatives = false,
 
       /* VK_EXT_blend_operation_advanced */
       .advancedBlendMaxColorAttachments = HK_MAX_RTS,

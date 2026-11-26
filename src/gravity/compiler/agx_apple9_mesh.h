@@ -39,6 +39,9 @@ struct agx_apple9_mesh_key {
     * whenever a valid solution fits inside the 32 KiB local allocation and
     * 128-component UVS limit. */
    bool pad_variable_idx_planes;
+   /* Clip distances are also linked varyings: allocate mirror planes for all
+    * declared clip_distance_array_size entries, including unwritten ones. */
+   bool clip_linked;
 };
 
 #define AGX_APPLE9_MESH_KEY                                                    \
@@ -56,10 +59,11 @@ struct agx_apple9_mesh_key {
  * API invocations occupy its first 1..16 lanes. Wider launches need separate
  * hardware qualification of completion and object call participation. */
 #define AGX_APPLE9_NATIVE_THREADS 16
-/* Logical workgroups above T16 serialize at most four 32-lane subgroups.
+/* Logical workgroups above T16 serialize up to 32 architectural 32-lane
+ * subgroups (1..1024 invocations) onto physical T32 (silicon-proven on T8132).
  * This compiler model does not qualify physical multi-subgroup execution. */
 #define AGX_APPLE9_NATIVE_SERIAL_THREADS 32
-#define AGX_APPLE9_NATIVE_MAX_INVOCATIONS 128
+#define AGX_APPLE9_NATIVE_MAX_INVOCATIONS 1024
 /* Hardware task payload limit (16 KiB, matching Profile::PAYLOAD_BYTES). */
 #define AGX_APPLE9_MAX_TASK_PAYLOAD_BYTES 16384u
 
@@ -416,6 +420,12 @@ struct agx_apple9_mesh_body_info {
    bool writes_child_grid;
    bool reads_child_grid;
    bool reads_native_payload;
+   /* True when a native OBJECT shader reads gl_NumWorkGroups (drives
+    * 0x40000d2c state[4] |= BIT(6) = 0x01000040). */
+   bool reads_num_workgroups;
+   /* True when a mesh shader declared max_vertices == 0 or max_primitives == 0;
+    * internally clamped to a V1/P1 layout while emitting 0 vertices/primitives. */
+   bool empty_output;
    unsigned argument_uniform_words;
 };
 
