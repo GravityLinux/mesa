@@ -165,10 +165,11 @@ agx_apple9_mesh_plane_offset(const struct agx_apple9_mesh_layout *layout,
  * rem >= vtx_rows + idx_rows passes bit-exact across 16,384 workgroups). */
 #define AGX_APPLE9_MESH_RING_ROWS        4096u
 #define AGX_APPLE9_MESH_RING_HEADER_ROWS 8u
-/* MESH_CONTROL U0_B is a 16-bit auxiliary vertex count. Hardware qualification
- * proved U0_B > 256 (e.g. U0_B = 496 on V=256/P=255 lines -> stride 1024).
- * With planes >= 4 and idx_rows >= 4, stride <= 2048 bounds U0_B <= 2044. */
-#define AGX_APPLE9_MESH_SAFE_U0_B_MAX    2044u
+/* MESH_CONTROL U0_B is hardware-bounded to the 256-vertex meshlet limit
+ * (0..256). Values > 256 (e.g. U0_B=504/508 on V=256/P=256 query streams or
+ * U0_B=680 on V=256/P=128) corrupt or hang the 64 KiB mesh output ring once
+ * workgroups wrap across row 4,096 on T8132 silicon. */
+#define AGX_APPLE9_MESH_SAFE_U0_B_MAX    256u
 #define AGX_APPLE9_MESH_SAFE_STRIDE_MAX  2048u
 
 static inline uint32_t

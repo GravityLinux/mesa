@@ -1959,7 +1959,8 @@ hk_apple9_prepare_native_mesh_ex(
    if (object->apple9_stage.resource_count ||
        object->b.info.apple9_texture_mask ||
        object->b.info.apple9_sampler_mask ||
-       object->b.info.apple9_image_mask) {
+       object->b.info.apple9_image_mask ||
+       object->b.info.apple9_uses_texel_fetch) {
       uint64_t obj_tex = 0, obj_smp = 0, obj_sysvals = 0, obj_buf_table = 0;
       bool obj_needs_sysvals = false;
       for (unsigned slot = 0; slot < object->apple9_stage.resource_count; ++slot) {
@@ -1973,6 +1974,15 @@ hk_apple9_prepare_native_mesh_ex(
          if (!hk_apple9_upload_textures(cmd, object, true, false, false,
                                         &obj_tex, &obj_smp, &obj_sysvals))
             return false;
+      } else {
+         /* Vulkan descriptor-set textures and storage images are bindless and
+          * address descriptors relative to dev->dev.shader_base (matching
+          * hk_apple9_upload_textures). */
+         obj_tex = dev->dev.shader_base;
+         obj_smp = (object->b.info.apple9_uses_texel_fetch &&
+                    dev->apple9_fetch_sampler)
+                      ? dev->apple9_fetch_sampler->va->addr
+                      : dev->dev.shader_base;
       }
       if (object->apple9_stage.resource_count) {
          uint64_t obj_buffers[AGX_APPLE9_COMPUTE_MAX_RESOURCES];

@@ -476,18 +476,28 @@ check_mesh_ring_fits(void)
       CHECK(agx_apple9_mesh_ring_max_groups(&q6_dynp, &q6_max) &&
             q6_max == UINT64_MAX);
 
-      /* Silicon-proven U0_B > 256 (V=256, P=255 lines, comps=8, fixed_idx=32):
-       * live_rows = 64*8 + 32 = 544 -> smallest wrap-safe U0_B = 280 > 256
-       * (stride = 70*8 + 32 = 592, rem = 4096 % 592 = 544 == live_rows), unbounded! */
+      /* Hardware MESH_CONTROL U0_B is capped at 256 (values > 256 corrupt or
+       * hang the 64 KiB mesh output ring once workgroups wrap row 4,096 on
+       * T8132 silicon). Layouts requiring U0_B > 256 (V=256/P=255 lines
+       * live_rows=544, or V=256/P=32 query lines live_rows=260) stay ring-
+       * bounded to 4096 / live_rows non-wrapping workgroups per render pass. */
       struct agx_apple9_mesh_layout max_lines = {
          .max_vertices = 256, .max_primitives = 255, .indices_per_primitive = 2,
          .vertex_components = 8, .fixed_idx_rows = 32,
       };
-      CHECK(agx_apple9_mesh_safe_u0_b(&max_lines, &u0, &st) &&
-            u0 == 280 && st == 592);
+      CHECK(!agx_apple9_mesh_safe_u0_b(&max_lines, &u0, &st));
       uint64_t lines_max = 0;
       CHECK(agx_apple9_mesh_ring_max_groups(&max_lines, &lines_max) &&
-            lines_max == UINT64_MAX);
+            lines_max == 4096u / (64u * 8u + 32u));
+      CHECK(agx_apple9_mesh_ring_fits(&max_lines, 1));
+      struct agx_apple9_mesh_layout query_lines = {
+         .max_vertices = 256, .max_primitives = 256, .indices_per_primitive = 2,
+         .vertex_components = 4, .fixed_idx_rows = 4,
+      };
+      CHECK(!agx_apple9_mesh_safe_u0_b(&query_lines, &u0, &st));
+      uint64_t qlines_max = 0;
+      CHECK(agx_apple9_mesh_ring_max_groups(&query_lines, &qlines_max) &&
+            qlines_max == 4096u / (64u * 4u + 32u));
    }
 
    /* Huge footprints exceeding the 2048-row safe-stride ceiling remain bounded
