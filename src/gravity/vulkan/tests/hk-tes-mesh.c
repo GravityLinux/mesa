@@ -3949,6 +3949,33 @@ wg_exec_block(struct nir_wg_exec *ex, nir_block *blk, uint32_t active)
                   ex->ssa[l][intr->def.index].u[0] = mask;
             break;
          }
+         case nir_intrinsic_read_invocation: {
+            for (unsigned l = 0; l < 32; ++l) {
+               if (!(active & (1u << l)))
+                  continue;
+               uint32_t src_l = (uint32_t)wg_src_u(ex, l, intr->src[1], 0);
+               CHECK(src_l < 32 && (active & (1u << src_l)));
+               for (unsigned c = 0; c < intr->def.num_components; ++c)
+                  ex->ssa[l][intr->def.index].u[c] =
+                     wg_src_u(ex, src_l, intr->src[0], c);
+            }
+            break;
+         }
+         case nir_intrinsic_reduce: {
+            CHECK(nir_intrinsic_reduction_op(intr) == nir_op_iadd);
+            CHECK(nir_intrinsic_cluster_size(intr) == 0 ||
+                  nir_intrinsic_cluster_size(intr) == 32);
+            uint32_t sum = 0;
+            for (unsigned l = 0; l < 32; ++l) {
+               if (active & (1u << l))
+                  sum += (uint32_t)wg_src_u(ex, l, intr->src[0], 0);
+            }
+            for (unsigned l = 0; l < 32; ++l) {
+               if (active & (1u << l))
+                  ex->ssa[l][intr->def.index].u[0] = sum;
+            }
+            break;
+         }
          case nir_intrinsic_barrier:
             break;
          case nir_intrinsic_launch_mesh_workgroups:
