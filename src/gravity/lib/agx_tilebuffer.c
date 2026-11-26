@@ -9,11 +9,10 @@
 
 struct agx_tilebuffer_layout
 agx_build_tilebuffer_layout(const enum pipe_format *formats, uint8_t nr_cbufs,
-                            uint8_t nr_samples, bool layered)
+                            uint8_t nr_samples)
 {
    struct agx_tilebuffer_layout tib = {
       .nr_samples = nr_samples,
-      .layered = layered,
    };
 
    unsigned bytes = 0;

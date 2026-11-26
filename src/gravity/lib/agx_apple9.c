@@ -1256,10 +1256,10 @@ apple9_build_direct_bind_group(uint8_t *page, unsigned varying_components)
       apple9_put_u32(page + g16_static[i].offset, g16_static[i].value);
 
    assert(varying_components <= AGX_APPLE9_MAX_VARYING_COMPONENTS);
-   /* Draw prep fills +0x08 (draw->coefficients) and +0x14 (fragment launch). */
+   /* Draw prep fills +0x08 (draw->coefficients), +0x14 (fragment launch), and
+    * agx_apple9_build_ppp_static fills +0x18. */
    apple9_put_u32(page + 0x04,
                   0x100 | (apple9_cf_binding_count(varying_components) << 16));
-   apple9_put_u32(page + 0x18, varying_components / 8);
    apple9_put_u32(page + 0x2c, 4 + varying_components);
 }
 

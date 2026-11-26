@@ -39,9 +39,6 @@ struct agx_tilebuffer_layout {
    /* Number of samples per pixel */
    uint8_t nr_samples;
 
-   /* If layered rendering is used */
-   bool layered;
-
    /* Selected tile size in pixels. Either 32*32 or 32*16. */
    uint16_t tile_size;
 };
@@ -56,7 +53,7 @@ agx_tilebuffer_set_drm_cmd(struct drm_asahi_cmd_render *c,
 
 struct agx_tilebuffer_layout
 agx_build_tilebuffer_layout(const enum pipe_format *formats, uint8_t nr_cbufs,
-                            uint8_t nr_samples, bool layered);
+                            uint8_t nr_samples);
 
 bool agx_nir_lower_to_per_sample(struct nir_shader *shader);
 

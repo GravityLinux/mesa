@@ -372,6 +372,9 @@ struct hk_rendering_state {
     * zls_last if it is also the first, zls_partial_last otherwise. */
    struct hk_cs *first_cs;
    struct agx_zls_control_packed zls_last, zls_partial_last;
+
+   /* Partial renderArea was 32x32 tile-aligned, so BG/ZLS elided RAM loads. */
+   bool elided_partial_load;
 };
 
 struct hk_index_buffer_state {
@@ -1012,6 +1015,8 @@ struct hk_cmd_buffer {
    uint8_t merge_no_store_ds_mask;
    uint8_t merge_store_none_ds_mask;
    bool merge_feedback;
+   bool merge_elided_partial_load;
+   VkRect2D merge_area;
    /* The open render is a suspended render pass, which only its resuming
     * render pass may continue. */
    bool merge_suspended;

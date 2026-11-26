@@ -141,7 +141,23 @@ hk_GetRenderingAreaGranularityKHR(
    VkDevice device, const VkRenderingAreaInfoKHR *pRenderingAreaInfo,
    VkExtent2D *pGranularity)
 {
-   *pGranularity = (VkExtent2D){.width = 1, .height = 1};
+   /* 32x32 matches ISP tiles, color utiles, ZLS tiles, and compression blocks. */
+   *pGranularity = (VkExtent2D){.width = 32, .height = 32};
+}
+
+static bool
+hk_render_area_unaligned(const struct hk_rendering_state *render)
+{
+   const uint32_t align = 32;
+   if (render->area.offset.x < 0 || render->area.offset.y < 0)
+      return true;
+   const uint32_t x = (uint32_t)render->area.offset.x;
+   const uint32_t y = (uint32_t)render->area.offset.y;
+   const uint32_t end_x = x + render->area.extent.width;
+   const uint32_t end_y = y + render->area.extent.height;
+   return (x % align) != 0 || (y % align) != 0 ||
+          (end_x < render->cr.width && (end_x % align) != 0) ||
+          (end_y < render->cr.height && (end_y % align) != 0);
 }
 
 static bool
@@ -467,6 +483,9 @@ hk_render_merge_begin(struct hk_cmd_buffer *cmd, const VkRenderingInfo *info,
    bool empty = cmd->empty_barriers.size != 0;
    if (empty && memcmp(&info->renderArea, &cmd->merge_empty_render->area,
                        sizeof(info->renderArea)))
+      return false;
+   if (cmd->merge_elided_partial_load &&
+       memcmp(&info->renderArea, &cmd->merge_area, sizeof(info->renderArea)))
       return false;
    const VkRenderingAttachmentInfo *ds[2] = {
       info->pDepthAttachment, info->pStencilAttachment};
@@ -1064,12 +1083,7 @@ hk_feedback_prepare_write(struct hk_cmd_buffer *cmd, uint8_t write_color_mask,
    if (dyn_fb)
       render->feedback = true;
 
-   const bool incomplete_render_area =
-      render->area.offset.x > 0 || render->area.offset.y > 0 ||
-      render->area.extent.width < render->cr.width ||
-      render->area.extent.height < render->cr.height ||
-      (render->view_mask &&
-       render->view_mask != BITFIELD64_MASK(render->cr.layers));
+   const bool unaligned_render_area = hk_render_area_unaligned(render);
 
    if (!mask && !zs_view) {
       if (!promote_c && !promote_ds)
@@ -1115,14 +1129,14 @@ hk_feedback_prepare_write(struct hk_cmd_buffer *cmd, uint8_t write_color_mask,
       }
       if (promote_c) {
          render->cr.eot.partial =
-            hk_build_bg_eot(cmd, &info, true, true, incomplete_render_area);
+            hk_build_bg_eot(cmd, &info, true, true, unaligned_render_area);
          if (cs) {
             cs->cr.eot.partial = render->cr.eot.partial;
             cs->cr.eot.main = render->cr.eot.partial;
          }
       }
       if (promote_ds) {
-         hk_feedback_rebuild_zls(render, &info, incomplete_render_area);
+         hk_feedback_rebuild_zls(render, &info, unaligned_render_area);
          if (render->raw_zs)
             hk_feedback_make_zs_raw(render);
          if (cs) {
@@ -1178,7 +1192,7 @@ hk_feedback_prepare_write(struct hk_cmd_buffer *cmd, uint8_t write_color_mask,
    u_foreach_bit(i, promote_c & ~render->raw_color_mask)
       hk_feedback_invalidate_view(cmd, render->color_att[i].iview);
    if (promote_ds)
-      hk_feedback_rebuild_zls(render, &info, incomplete_render_area);
+      hk_feedback_rebuild_zls(render, &info, unaligned_render_area);
    if (zs_view || render->raw_zs) {
       hk_feedback_make_zs_raw(render);
    } else if (promote_ds) {
@@ -1191,9 +1205,9 @@ hk_feedback_prepare_write(struct hk_cmd_buffer *cmd, uint8_t write_color_mask,
    render->depth_att.clear = false;
    render->stencil_att.clear = false;
    render->cr.eot.main =
-      hk_build_bg_eot(cmd, &info, true, false, incomplete_render_area);
+      hk_build_bg_eot(cmd, &info, true, false, unaligned_render_area);
    render->cr.eot.partial =
-      hk_build_bg_eot(cmd, &info, true, true, incomplete_render_area);
+      hk_build_bg_eot(cmd, &info, true, true, unaligned_render_area);
    cmd->sync_render_continuation = false;
    cmd->state.gfx.render_gen++;
    hk_cmd_buffer_dirty_all(cmd);
@@ -1467,11 +1481,8 @@ hk_CmdBeginRendering(VkCommandBuffer commandBuffer,
       formats[i] = hk_format_to_pipe_format(render->color_att[i].vk_format);
    }
 
-   /* For now, we force layered=true since it makes compatibility problems way
-    * easier.
-    */
    render->tilebuffer = agx_build_tilebuffer_layout(
-      formats, render->color_att_count, render->tilebuffer.nr_samples, true);
+      formats, render->color_att_count, render->tilebuffer.nr_samples);
 
    if (cmd->feedback_decompress) {
       /* A self-blit must retire each whole compression block before another
@@ -1490,34 +1501,38 @@ hk_CmdBeginRendering(VkCommandBuffer commandBuffer,
 
    hk_cmd_buffer_dirty_render_pass(cmd);
 
-   /* Determine whether the render area is complete, enabling us to use a
-    * fast-clear.
-    *
-    * TODO: If it is incomplete but tile aligned, it should be possibly to fast
-    * clear with the appropriate settings. This is critical for performance.
+   /* incomplete_render_area gates process_empty_tiles (fast-clear must not
+    * touch tiles outside renderArea or unset view_mask layers).
+    * unaligned_render_area gates BG/ZLS RAM loads: when renderArea is aligned
+    * to 32x32 tiles, no tile straddles the boundary, so LOAD_OP_CLEAR and
+    * LOAD_OP_DONT_CARE do not need to reload prior contents from RAM.
     */
-   bool incomplete_render_area =
+   const bool incomplete_render_area =
       render->area.offset.x > 0 || render->area.offset.y > 0 ||
       render->area.extent.width < render->cr.width ||
       render->area.extent.height < render->cr.height ||
       (render->view_mask &&
        render->view_mask != BITFIELD64_MASK(render->cr.layers));
+   const bool unaligned_render_area = hk_render_area_unaligned(render);
+   render->elided_partial_load =
+      incomplete_render_area && !unaligned_render_area;
 
-   perf_debug(cmd, "Rendering %ux%ux%u@%u %s%s", render->cr.width,
+   perf_debug(cmd, "Rendering %ux%ux%u@%u %s%s%s", render->cr.width,
               render->cr.height, render->cr.layers,
               render->tilebuffer.nr_samples,
               render->view_mask ? " multiview" : "",
-              incomplete_render_area ? " incomplete" : "");
+              incomplete_render_area ? " incomplete" : "",
+              unaligned_render_area ? " unaligned" : "");
 
    render->cr.bg.main = hk_build_bg_eot(cmd, pRenderingInfo, false, false,
-                                        incomplete_render_area);
+                                        unaligned_render_area);
    render->cr.bg.partial =
-      hk_build_bg_eot(cmd, pRenderingInfo, false, true, incomplete_render_area);
+      hk_build_bg_eot(cmd, pRenderingInfo, false, true, unaligned_render_area);
 
    render->cr.eot.main =
-      hk_build_bg_eot(cmd, pRenderingInfo, true, false, incomplete_render_area);
+      hk_build_bg_eot(cmd, pRenderingInfo, true, false, unaligned_render_area);
    render->cr.eot.partial =
-      hk_build_bg_eot(cmd, pRenderingInfo, true, true, incomplete_render_area);
+      hk_build_bg_eot(cmd, pRenderingInfo, true, true, unaligned_render_area);
 
    render->cr.isp_bgobjvals = 0x300;
 
@@ -1628,11 +1643,11 @@ hk_CmdBeginRendering(VkCommandBuffer commandBuffer,
    }
 
    hk_pack_zls_control(&render->cr.zls_control, z_layout, s_layout, attach_z,
-                       attach_s, incomplete_render_area, false, false, NULL,
+                       attach_s, unaligned_render_area, false, false, NULL,
                        no_store_ds_mask);
 
    hk_pack_zls_control(&render->cr.zls_control_partial, z_layout, s_layout,
-                       attach_z, attach_s, incomplete_render_area, true, false,
+                       attach_z, attach_s, unaligned_render_area, true, false,
                        NULL, no_store_ds_mask);
 
    const bool drop_stores = !(render->flags & VK_RENDERING_SUSPENDING_BIT);
@@ -1640,19 +1655,19 @@ hk_CmdBeginRendering(VkCommandBuffer commandBuffer,
    if (!resume && !merge) {
       render->chain_load[0] =
          attach_z && attach_z->imageView &&
-         (attach_z->loadOp == VK_ATTACHMENT_LOAD_OP_LOAD || incomplete_render_area);
+         (attach_z->loadOp == VK_ATTACHMENT_LOAD_OP_LOAD || unaligned_render_area);
       render->chain_load[1] =
          attach_s && attach_s->imageView &&
-         (attach_s->loadOp == VK_ATTACHMENT_LOAD_OP_LOAD || incomplete_render_area);
+         (attach_s->loadOp == VK_ATTACHMENT_LOAD_OP_LOAD || unaligned_render_area);
    } else {
       memcpy(render->chain_load, cmd->merge_chain_load, sizeof(render->chain_load));
    }
    hk_pack_zls_control(&render->zls_last, z_layout, s_layout, attach_z,
-                       attach_s, incomplete_render_area, false, drop_stores,
+                       attach_s, unaligned_render_area, false, drop_stores,
                        (resume || merge) ? render->chain_load : NULL,
                        no_store_ds_mask);
    hk_pack_zls_control(&render->zls_partial_last, z_layout, s_layout, attach_z,
-                       attach_s, incomplete_render_area, true, drop_stores,
+                       attach_s, unaligned_render_area, true, drop_stores,
                        (resume || merge) ? render->chain_load : NULL,
                        no_store_ds_mask);
    if (raw_zs)
@@ -1854,6 +1869,8 @@ hk_CmdEndRendering2KHR(VkCommandBuffer commandBuffer,
       cmd->merge_no_store_ds_mask = render->no_store_ds_mask;
       cmd->merge_store_none_ds_mask = render->store_none_ds_mask;
       cmd->merge_feedback = render->feedback;
+      cmd->merge_elided_partial_load = render->elided_partial_load;
+      cmd->merge_area = render->area;
       cmd->merge_reach = hk_merge_graphics_stages() | render->merge_reach;
       cmd->merge_cs = cs;
       cmd->merge_first_cs = cs == render->first_cs;
