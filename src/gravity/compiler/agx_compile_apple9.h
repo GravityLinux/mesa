@@ -35,7 +35,6 @@ bool agx_apple9_texture_offset_mode(uint16_t mode, uint16_t *offset_mode);
 
 bool agx_nir_hoist_apple9_uniform_reads(nir_shader *shader);
 bool agx_nir_lower_apple9_math(nir_shader *shader);
-bool agx_nir_opt_apple9_unpack_norm(nir_shader *nir);
 bool agx_nir_opt_apple9_bounds(nir_shader *shader);
 bool agx_nir_lower_apple9_compute_derivatives(nir_shader *shader);
 bool agx_nir_lower_apple9_denorms(nir_shader *shader);
@@ -85,12 +84,8 @@ bool agx_compile_apple9_tiny(nir_shader *nir, struct agx_shader_part *out,
  * outputs include format-aware color stores, blending, and depth export.
  *
  * The caller supplies hardware clip coordinates and compatible stage and
- * render-target state. The single-target entry point below retains RGBA8
- * defaults; the MRT entry point takes explicit attachment formats and state.
+ * render-target state via agx_compile_apple9_fragment_mrt().
  */
-bool agx_compile_apple9_fragment(nir_shader *nir,
-                                 struct agx_shader_part *out,
-                                 const char **reason);
 
 /* Internal per-draw system values share the ordinary buffer-address table.
  * API UBOs use 0..31; vertex bindings use 32..63. */
@@ -423,18 +418,6 @@ agx_apple9_block_export_format(enum pipe_format format)
    }
 }
 
-enum agx_apple9_sampler_flags {
-   AGX_APPLE9_CLAMP_SHADOW_REFERENCE = 1 << 1,
-};
-
-struct agx_apple9_sampler_key {
-   uint32_t flags;
-   uint8_t wrap[3];
-   uint8_t min_filter, mag_filter, mip_filter, compare_func, seamless_cube_map;
-   float min_lod, max_lod, lod_bias;
-   unsigned max_anisotropy;
-};
-
 void agx_nir_legalize_apple9_texture_sources(nir_shader *nir);
 struct nir_builder;
 struct nir_tex_instr;
@@ -445,11 +428,7 @@ struct nir_def *agx_apple9_sampler_field(struct nir_builder *b,
                                          const struct nir_tex_instr *tex,
                                          unsigned field);
 bool agx_nir_lower_apple9_runtime_sampler_state(nir_shader *nir, const char **reason);
-/* A NULL key reads the runtime sampler metadata; otherwise specialize to key. */
-
-bool agx_nir_lower_apple9_texture_offsets(
-   nir_shader *nir, const struct agx_apple9_sampler_key key[32],
-   const char **reason);
+bool agx_nir_lower_apple9_texture_offsets(nir_shader *nir, const char **reason);
 
 /* Apple9 backend texture flags. They share nir_tex_instr::backend_flags with
  * the AGX_TEXTURE_FLAG_* bits in agx_nir_texture.h, so keep them disjoint. */
@@ -466,10 +445,6 @@ bool agx_nir_lower_apple9_texture_offsets(
  * includes the sampler's LOD bias: the per-draw sampler bias must not be
  * applied again. */
 #define AGX_APPLE9_TEXTURE_BIASED_LEVEL (1 << 13)
-
-bool agx_nir_lower_apple9_sampler_state(
-   nir_shader *nir, const struct agx_apple9_sampler_key key[32],
-   const char **reason);
 
 struct agx_apple9_fs_epilog_key {
    struct agx_apple9_fs_epilog_iface iface;
@@ -521,16 +496,6 @@ bool agx_compile_apple9_fragment_mrt(
    const struct agx_apple9_blend *blend, unsigned nr_targets,
    struct agx_shader_part *out, const char **reason);
 
-bool agx_compile_apple9_fragment_blend(
-   nir_shader *nir, const struct agx_apple9_varying_layout *varyings,
-   const struct agx_apple9_blend *blend,
-   struct agx_shader_part *out, const char **reason);
-
-/* Specialize fragment coefficient reads to the producing vertex layout. */
-bool agx_compile_apple9_fragment_inputs(
-   nir_shader *nir, const struct agx_apple9_varying_layout *varyings,
-   struct agx_shader_part *out, const char **reason);
-
 /* With AGX_APPLE9_ASM, print the shader's final hardware-state info as one
  * APPLE9_INFO line, so identity checks see state the program bytes don't
  * carry. Call it once the driver has made its last change to the info. */
@@ -576,7 +541,6 @@ struct agx_apple9_vertex_layout {
     * default, keeps robust fetches. Requires dynamic_stride, and the driver
     * must describe a null binding as the zero page with size and stride 0. */
    bool unbounded;
-   bool clip_halfz;      /* Convert GL [-w,w] depth to hardware [0,w]. */
    uint8_t clip_distance_enable;
    bool cull_distance_mask; /* Cull signs are combined by software geometry. */
    bool capture_xfb;

@@ -15,7 +15,7 @@ static bool
 check_stage(bool task, unsigned primitives)
 {
    nir_builder b = nir_builder_init_simple_shader(
-      task ? MESA_SHADER_TASK : MESA_SHADER_MESH, &agx_nir_options, "mesh queries");
+      task ? MESA_SHADER_TASK : MESA_SHADER_MESH, &apple9_nir_options, "mesh queries");
    b.shader->info.workgroup_size[0] = 2;
    b.shader->info.workgroup_size[1] = 3;
    b.shader->info.workgroup_size[2] = 4;

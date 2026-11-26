@@ -106,7 +106,7 @@ test_input_attachment_offset_and_high_index(struct hk_device *dev)
    struct vk_descriptor_set_layout *layouts[] = {&layout->vk};
 
    nir_builder b = nir_builder_init_simple_shader(
-      MESA_SHADER_FRAGMENT, &agx_nir_options, "c1 input attachment");
+      MESA_SHADER_FRAGMENT, &apple9_nir_options, "c1 input attachment");
    b.shader->info.internal = false;
    b.shader->info.io_lowered = true;
 
@@ -191,7 +191,7 @@ static void
 test_volatile_bindless_image_texel_address(void)
 {
    nir_builder b = nir_builder_init_simple_shader(
-      MESA_SHADER_COMPUTE, &agx_nir_options, "c2 volatile texel address");
+      MESA_SHADER_COMPUTE, &apple9_nir_options, "c2 volatile texel address");
    b.shader->info.workgroup_size[0] = 1;
    b.shader->info.workgroup_size[1] = 1;
    b.shader->info.workgroup_size[2] = 1;
@@ -227,7 +227,7 @@ static void
 test_gpl_per_vertex_fs_native_companion(struct hk_device *dev)
 {
    nir_builder b = nir_builder_init_simple_shader(
-      MESA_SHADER_FRAGMENT, &agx_nir_options, "c4 gpl per-vertex fs");
+      MESA_SHADER_FRAGMENT, &apple9_nir_options, "c4 gpl per-vertex fs");
    b.shader->info.internal = false;
    b.shader->info.io_lowered = true;
 
@@ -340,7 +340,7 @@ static void
 test_gs_strip_apple9_image_side_effects(void)
 {
    nir_builder b = nir_builder_init_simple_shader(
-      MESA_SHADER_GEOMETRY, &agx_nir_options, "c5 mutable storage image gs");
+      MESA_SHADER_GEOMETRY, &apple9_nir_options, "c5 mutable storage image gs");
    b.shader->info.io_lowered = true;
    b.shader->info.gs.input_primitive = MESA_PRIM_TRIANGLES;
    b.shader->info.gs.output_primitive = MESA_PRIM_TRIANGLE_STRIP;
@@ -424,7 +424,7 @@ static nir_shader *
 simple_vs_with_attrib(void)
 {
    nir_builder b = nir_builder_init_simple_shader(
-      MESA_SHADER_VERTEX, &agx_nir_options, "gpl robustness vs");
+      MESA_SHADER_VERTEX, &apple9_nir_options, "gpl robustness vs");
    b.shader->info.internal = false;
    b.shader->info.io_lowered = true;
    nir_def *attr = nir_load_input(
@@ -558,7 +558,7 @@ static void
 test_no_position_gs_polygon_points_rejected(struct hk_device *dev)
 {
    nir_builder b = nir_builder_init_simple_shader(
-      MESA_SHADER_GEOMETRY, &agx_nir_options, "no-pos gs");
+      MESA_SHADER_GEOMETRY, &apple9_nir_options, "no-pos gs");
    b.shader->info.internal = false;
    b.shader->info.io_lowered = true;
    b.shader->info.gs.input_primitive = MESA_PRIM_TRIANGLES;
@@ -603,7 +603,7 @@ test_workgroup_explicit_layout_ptr_as_array(void)
    /* Case 1: direct array element -> ptr_stride=0 cast -> ptr_as_array(+1) */
    {
       nir_builder b = nir_builder_init_simple_shader(
-         MESA_SHADER_COMPUTE, &agx_nir_options, "c7b direct explicit wg");
+         MESA_SHADER_COMPUTE, &apple9_nir_options, "c7b direct explicit wg");
       b.shader->info.shared_memory_explicit_layout = true;
       const struct glsl_type *arr_t = glsl_array_type(glsl_uint_type(), 17, 4);
       struct glsl_struct_field field = {
@@ -655,7 +655,7 @@ test_workgroup_explicit_layout_ptr_as_array(void)
     * stride 16 without any depth-limit fallback to natural stride 4. */
    {
       nir_builder b = nir_builder_init_simple_shader(
-         MESA_SHADER_COMPUTE, &agx_nir_options, "c7b deep bcsel explicit wg");
+         MESA_SHADER_COMPUTE, &apple9_nir_options, "c7b deep bcsel explicit wg");
       b.shader->info.shared_memory_explicit_layout = true;
       const struct glsl_type *arr_t = glsl_array_type(glsl_uint_type(), 8, 16);
       struct glsl_struct_field field = {

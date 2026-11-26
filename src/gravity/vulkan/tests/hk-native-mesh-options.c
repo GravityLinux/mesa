@@ -27,7 +27,7 @@ static nir_shader *
 producer(bool mesh)
 {
    nir_builder b = nir_builder_init_simple_shader(
-      mesh ? MESA_SHADER_MESH : MESA_SHADER_VERTEX, &agx_nir_options,
+      mesh ? MESA_SHADER_MESH : MESA_SHADER_VERTEX, &apple9_nir_options,
       "hk native key producer");
    b.shader->info.io_lowered = true;
    if (mesh) {
@@ -75,7 +75,7 @@ static nir_shader *
 consumer(unsigned flat, unsigned linear)
 {
    nir_builder b = nir_builder_init_simple_shader(
-      MESA_SHADER_FRAGMENT, &agx_nir_options, "hk native key consumer");
+      MESA_SHADER_FRAGMENT, &apple9_nir_options, "hk native key consumer");
    b.shader->info.io_lowered = true;
    nir_def *values[4];
    for (unsigned i = 0; i < ARRAY_SIZE(slots); ++i) {
@@ -120,8 +120,8 @@ check_key(bool halfz, unsigned flat, unsigned linear)
    CHECK(!memcmp(&native.info.apple9_varyings, &vertex.info.apple9_varyings,
                   sizeof(native.info.apple9_varyings)));
    nir_shader *fs = consumer(flat, linear);
-   CHECK(agx_compile_apple9_fragment_inputs(fs, &native.info.apple9_varyings,
-                                           &fragment, &reason));
+   CHECK(agx_compile_apple9_fragment_mrt(fs, &native.info.apple9_varyings, NULL,
+                                         1, &fragment, &reason));
    CHECK(!memcmp(&fragment.info.apple9_varyings, &vertex.info.apple9_varyings,
                   sizeof(vertex.info.apple9_varyings)));
 
@@ -485,7 +485,7 @@ check_no_fallback_if_else_bloat(void)
    dev->dev.chip = pdev.dev.chip = AGX_CHIP_G16G;
 
    nir_builder b = nir_builder_init_simple_shader(
-      MESA_SHADER_MESH, &agx_nir_options, "no fallback if-else bloat");
+      MESA_SHADER_MESH, &apple9_nir_options, "no fallback if-else bloat");
    nir_shader *nir = b.shader;
    nir->info.workgroup_size[0] = 32;
    nir->info.workgroup_size[1] = nir->info.workgroup_size[2] = 1;

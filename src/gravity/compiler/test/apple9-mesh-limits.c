@@ -15,7 +15,7 @@ source(unsigned attributes, unsigned shared, bool cull,
        bool constant_counts, unsigned vertices, unsigned primitives)
 {
    nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_MESH,
-      &agx_nir_options, "mesh output capacity");
+      &apple9_nir_options, "mesh output capacity");
    nir_shader *nir = b.shader;
    nir->info.workgroup_size[0] = LANES;
    nir->info.workgroup_size[1] = nir->info.workgroup_size[2] = 1;

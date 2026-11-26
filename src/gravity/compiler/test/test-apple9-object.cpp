@@ -154,7 +154,7 @@ static void
 check_live_values(unsigned pressure, unsigned calls, std::set<unsigned> &lanes)
 {
    nir_builder b = nir_builder_init_simple_shader(
-      MESA_SHADER_TASK, &agx_nir_options, "object_call_live_values");
+      MESA_SHADER_TASK, &apple9_nir_options, "object_call_live_values");
    nir_block logical = {};
    agx_apple9_vir_program p;
    agx_apple9_vir_init(&p);
@@ -374,7 +374,7 @@ build_app_task_shader(unsigned wx, unsigned wy, unsigned wz,
                       bool use_atomics, bool use_sysvals)
 {
    nir_builder b = nir_builder_init_simple_shader(
-      MESA_SHADER_TASK, &agx_nir_options, "app_native_object");
+      MESA_SHADER_TASK, &apple9_nir_options, "app_native_object");
    b.shader->info.workgroup_size[0] = wx;
    b.shader->info.workgroup_size[1] = wy;
    b.shader->info.workgroup_size[2] = wz;
@@ -492,7 +492,7 @@ TEST(Apple9NativeObject, PayloadLoadStoreAndAtomics)
 
    /* Out-of-bounds static payload offset > 16 KiB must be rejected. */
    nir_builder b = nir_builder_init_simple_shader(
-      MESA_SHADER_TASK, &agx_nir_options, "oob_payload");
+      MESA_SHADER_TASK, &apple9_nir_options, "oob_payload");
    b.shader->info.workgroup_size[0] = 16;
    b.shader->info.workgroup_size[1] = b.shader->info.workgroup_size[2] = 1;
    b.shader->info.task_payload_size = 16384;
@@ -604,7 +604,7 @@ TEST(Apple9NativeObject, ZeroGridConditionalAndEarlyReturn)
 {
    for (unsigned mode = 0; mode < 4; ++mode) {
       nir_builder b = nir_builder_init_simple_shader(
-         MESA_SHADER_TASK, &agx_nir_options, "zero_or_cond_task");
+         MESA_SHADER_TASK, &apple9_nir_options, "zero_or_cond_task");
       b.shader->info.workgroup_size[0] = mode == 3 ? 64 : 16;
       b.shader->info.workgroup_size[1] = b.shader->info.workgroup_size[2] = 1;
       b.shader->info.task_payload_size = 32;
@@ -651,7 +651,7 @@ build_mesh_with_payload(unsigned payload_B, bool read_num_workgroups,
                         bool illegal_store)
 {
    nir_builder b = nir_builder_init_simple_shader(
-      MESA_SHADER_MESH, &agx_nir_options, "mesh_with_payload");
+      MESA_SHADER_MESH, &apple9_nir_options, "mesh_with_payload");
    b.shader->info.workgroup_size[0] = 16;
    b.shader->info.workgroup_size[1] = b.shader->info.workgroup_size[2] = 1;
    b.shader->info.task_payload_size = payload_B;

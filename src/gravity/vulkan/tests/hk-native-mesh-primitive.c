@@ -18,7 +18,7 @@ static nir_shader *
 source(unsigned max_v, unsigned max_p, unsigned logical, bool cull)
 {
    nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_MESH,
-      &agx_nir_options, "primitive vertex transport");
+      &apple9_nir_options, "primitive vertex transport");
    nir_shader *nir = b.shader;
    nir->info.io_lowered = true;
    nir->info.workgroup_size[0] = logical;

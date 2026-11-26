@@ -97,13 +97,13 @@ apple9_ra_spill_scratch_bytes(const struct agx_apple9_vir_program *program,
    return spill_bytes + ALIGN_POT(priv_size, 16u);
 }
 
-void
+static void
 apple9_ra_spill_coalesce_destroy(struct apple9_ra_spill_interference *g)
 {
    ralloc_free(g);
 }
 
-struct apple9_ra_spill_interference *
+static struct apple9_ra_spill_interference *
 apple9_ra_spill_coalesce_prepare(const struct agx_apple9_vir_program *program,
                                  const struct apple9_ra_spill_state *state)
 {
@@ -450,72 +450,6 @@ write_mem_slots(const struct apple9_ra_spill_interference *g,
             mem_slot[v + c] = base + c;
       }
    }
-}
-
-bool
-apple9_ra_spill_coalesce_apply(const struct agx_apple9_vir_program *program,
-                               const struct apple9_ra_spill_state *state,
-                               struct apple9_ra_spill_interference *g,
-                               uint32_t *mem_slot, unsigned *frame_words)
-{
-   if (!program || !state || !g || !mem_slot || !frame_words)
-      return false;
-
-   unsigned base_words = apple9_ra_spill_base_words(program);
-   if (*frame_words < base_words)
-      return false;
-
-   void *memctx = ralloc_context(NULL);
-   unsigned *old = ralloc_array(memctx, unsigned, g->n);
-   if (!old) {
-      ralloc_free(memctx);
-      return false;
-   }
-   for (unsigned i = 0; i < g->n; ++i)
-      old[i] = UINT32_MAX;
-
-   bool success = false;
-
-   /* Validate existing assignment against the interference graph before
-    * mutating anything. */
-   for (unsigned v = 0; v < g->alloc; ++v) {
-      unsigned node = g->node[v];
-      if (node == UINT32_MAX)
-         continue;
-      unsigned slot = mem_slot[v];
-      if (slot == UINT32_MAX || slot < base_words ||
-          slot + g->width[node] > *frame_words)
-         goto out;
-      old[node] = slot;
-   }
-
-   for (unsigned x = 0; x < g->n; ++x) {
-      if (old[x] == UINT32_MAX)
-         goto out;
-      unsigned y;
-      BITSET_FOREACH_SET(y, neighbors(g, x), g->n) {
-         if (slots_overlap(old[x], g->width[x], old[y], g->width[y]))
-            goto out;
-      }
-   }
-
-   unsigned *group = ralloc_array(memctx, unsigned, g->n);
-   unsigned *color = ralloc_array(memctx, unsigned, g->n);
-   if (!group || !color)
-      goto out;
-   unsigned high = base_words;
-
-   if (!dsatur_color_groups(g, memctx, true, base_words, *frame_words,
-                            group, color, &high))
-      goto out;
-
-   write_mem_slots(g, state, group, color, mem_slot);
-   *frame_words = high;
-   success = true;
-
-out:
-   ralloc_free(memctx);
-   return success;
 }
 
 bool

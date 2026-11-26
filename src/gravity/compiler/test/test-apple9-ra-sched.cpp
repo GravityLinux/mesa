@@ -15,6 +15,12 @@ extern "C" {
 #include "apple9_ra_pcopy.h"
 #include "apple9_ra_sched.h"
 
+static bool
+apple9_ra_pressure_schedule(struct agx_apple9_vir_program *p)
+{
+   return apple9_ra_pressure_schedule_opts(p, nullptr);
+}
+
 namespace {
 
 static uint32_t
@@ -860,7 +866,6 @@ TEST(Apple9RaPressureSchedule, PreservesMemoryBarrierTileAtomicAndCfOrder)
    /* Schedule with generous latency slack to aggressively test all hazards. */
    apple9_ra_sched_options opts = {
       .latency = true,
-      .pressure_slack = 8,
       .rejected_pressure_increase = 0,
    };
    ASSERT_TRUE(apple9_ra_pressure_schedule_opts(&p, &opts));
@@ -914,53 +919,6 @@ TEST(Apple9RaPressureSchedule, LatencyHidingRespectsPressureSlack)
       agx_apple9_vir_finish(&p);
    }
 
-   /* Part B: Two sequential load+tile_store pairs overlap iff pressure_slack > 0
-    * (overlapping keeps both loads live simultaneously: +1 32-bit GPR). */
-   for (unsigned slack : {0u, 2u}) {
-      SCOPED_TRACE(slack);
-      agx_apple9_vir_program p;
-      agx_apple9_vir_init(&p);
-      agx_apple9_block *b0 = agx_apple9_block_create(&p);
-      ASSERT_NE(b0, nullptr);
-      agx_apple9_block_begin(&p, b0);
-
-      uint32_t idx = agx_apple9_vir_input(&p, 0);
-      ASSERT_TRUE(agx_apple9_vir_add_live_out(&p, idx));
-      uint32_t l0 = emit_dev_load(&p, 0, idx, 1);
-      agx_apple9_vir_instr *l0_ins = p.instructions[p.instruction_count - 1];
-      ASSERT_TRUE(agx_apple9_vir_emit_side_effect(
-         &p, AGX_APPLE9_VIR_TILE_STORE, AGX_APPLE9_ENC_TILE_STORE, &l0, 1, 0));
-      agx_apple9_vir_instr *u0_ins = p.instructions[p.instruction_count - 1];
-
-      uint32_t l1 = emit_dev_load(&p, 1, idx, 1);
-      agx_apple9_vir_instr *l1_ins = p.instructions[p.instruction_count - 1];
-      ASSERT_TRUE(agx_apple9_vir_emit_side_effect(
-         &p, AGX_APPLE9_VIR_TILE_STORE, AGX_APPLE9_ENC_TILE_STORE, &l1, 1, 0));
-      agx_apple9_vir_instr *u1_ins = p.instructions[p.instruction_count - 1];
-
-      apple9_ra_sched_options opts = {
-         .latency = true,
-         .pressure_slack = slack,
-         .rejected_pressure_increase = 0,
-      };
-      ASSERT_TRUE(apple9_ra_pressure_schedule_opts(&p, &opts));
-
-      unsigned p_l0 = instr_pos_in_block(b0, l0_ins);
-      unsigned p_u0 = instr_pos_in_block(b0, u0_ins);
-      unsigned p_l1 = instr_pos_in_block(b0, l1_ins);
-      unsigned p_u1 = instr_pos_in_block(b0, u1_ins);
-      EXPECT_LT(p_l0, p_u0);
-      EXPECT_LT(p_l1, p_u1);
-
-      bool overlapped = std::max(p_l0, p_l1) < std::min(p_u0, p_u1);
-      EXPECT_EQ(overlapped, slack != 0);
-      if (slack == 0) {
-         EXPECT_GT(opts.rejected_pressure_increase, 0u);
-      }
-
-      verify_ssa_def_before_use_in_block(&p, b0);
-      agx_apple9_vir_finish(&p);
-   }
 }
 
 TEST(Apple9RaPressureSchedule, RespectsLowBankR0R15ConstrainedLifetimes)
@@ -1070,7 +1028,6 @@ TEST(Apple9RaPressureSchedule, LatencySlackDoesNotExceedR0R15BankCeiling)
 
    apple9_ra_sched_options opts = {
       .latency = true,
-      .pressure_slack = 4,
       .rejected_pressure_increase = 0,
    };
    ASSERT_TRUE(apple9_ra_pressure_schedule_opts(&p, &opts));
@@ -1117,8 +1074,6 @@ TEST(Apple9RaPressureSchedule, AutoTierSlackOverlapsLoadsWithoutDroppingTier)
 
    apple9_ra_sched_options opts = {
       .latency = true,
-      .pressure_slack = 0,
-      .auto_tier_slack = true,
       .rejected_pressure_increase = 0,
    };
    ASSERT_TRUE(apple9_ra_pressure_schedule_opts(&p, &opts));
@@ -1201,8 +1156,6 @@ TEST(Apple9RaPressureSchedule, RematLongSpanDerivedAluDropsHighBlockPressure)
 
    apple9_ra_sched_options opts = {
       .latency = true,
-      .pressure_slack = 0,
-      .auto_tier_slack = true,
       .rejected_pressure_increase = 0,
    };
    ASSERT_TRUE(apple9_ra_pressure_schedule_opts(&p, &opts));
@@ -1255,8 +1208,6 @@ TEST(Apple9RaPressureSchedule, AutoTierSlackCompressesSub45TierEvenWithCallerSla
 
    apple9_ra_sched_options opts = {
       .latency = true,
-      .pressure_slack = 10,
-      .auto_tier_slack = true,
       .rejected_pressure_increase = 0,
    };
    ASSERT_TRUE(apple9_ra_pressure_schedule_opts(&p, &opts));
@@ -1299,8 +1250,6 @@ TEST(Apple9RaPressureSchedule, AutoTierSlackPreservesOverlapInFlat45To96Band)
 
    apple9_ra_sched_options opts = {
       .latency = true,
-      .pressure_slack = 0,
-      .auto_tier_slack = true,
       .rejected_pressure_increase = 0,
    };
    ASSERT_TRUE(apple9_ra_pressure_schedule_opts(&p, &opts));
@@ -1356,8 +1305,6 @@ TEST(Apple9RaPressureSchedule, FivePipeDualIssueInterleavesAluImadSfu)
 
    apple9_ra_sched_options opts = {
       .latency = true,
-      .pressure_slack = 0,
-      .auto_tier_slack = true,
       .rejected_pressure_increase = 0,
    };
    ASSERT_TRUE(apple9_ra_pressure_schedule_opts(&p, &opts));
@@ -1406,8 +1353,6 @@ TEST(Apple9RaPressureSchedule, CapsInFlightDeviceLoadsAtFourWave)
 
    apple9_ra_sched_options opts = {
       .latency = true,
-      .pressure_slack = 0,
-      .auto_tier_slack = true,
       .rejected_pressure_increase = 0,
    };
    ASSERT_TRUE(apple9_ra_pressure_schedule_opts(&p, &opts));
@@ -1481,8 +1426,6 @@ TEST(Apple9RaPressureSchedule, CapsMultiLoadConsumerAtFourInFlightLoads)
 
    apple9_ra_sched_options opts = {
       .latency = true,
-      .pressure_slack = 0,
-      .auto_tier_slack = true,
       .rejected_pressure_increase = 0,
    };
    ASSERT_TRUE(apple9_ra_pressure_schedule_opts(&p, &opts));
@@ -1588,8 +1531,6 @@ TEST(Apple9RaPressureSchedule, CrossBlockRematPreservesPhiOperands)
 
    apple9_ra_sched_options opts = {
       .latency = true,
-      .pressure_slack = 0,
-      .auto_tier_slack = true,
       .rejected_pressure_increase = 0,
    };
    ASSERT_TRUE(apple9_ra_pressure_schedule_opts(&p, &opts));
@@ -1795,8 +1736,6 @@ TEST(Apple9RaSched, PredicateCompareHoistsAboveIndependentAluBeforeLoopUpdate)
 
    apple9_ra_sched_options opts = {
       .latency = true,
-      .pressure_slack = 0,
-      .auto_tier_slack = true,
       .rejected_pressure_increase = 0,
    };
    ASSERT_TRUE(apple9_ra_pressure_schedule_opts(&p, &opts));
@@ -1861,7 +1800,6 @@ TEST(Apple9RaSched, IndependentTextureSamplesBatchWithPostSchedulePublications)
 
    struct apple9_ra_assign_options opts = apple9_ra_assign_default_options();
    opts.latency_schedule = true;
-   opts.auto_tier_slack = true;
    opts.validate = true;
    struct apple9_ra_assign_result res = {};
    ASSERT_TRUE(apple9_ra_allocate_native(&p, &opts, &res))
@@ -1944,8 +1882,6 @@ TEST(Apple9RaSched, TextureSamplePreservesImageStoreAndHandoffOrdering)
 
    apple9_ra_sched_options opts = {
       .latency = true,
-      .pressure_slack = 0,
-      .auto_tier_slack = true,
       .rejected_pressure_increase = 0,
    };
    ASSERT_TRUE(apple9_ra_pressure_schedule_opts(&p, &opts));
@@ -2002,8 +1938,6 @@ TEST(Apple9RaSched, TextureSampleMlpRespectsGprTierAndWaveCap)
 
    apple9_ra_sched_options opts = {
       .latency = true,
-      .pressure_slack = 0,
-      .auto_tier_slack = true,
       .rejected_pressure_increase = 0,
    };
    ASSERT_TRUE(apple9_ra_pressure_schedule_opts(&p, &opts));
@@ -2236,8 +2170,6 @@ TEST(Apple9RaPressureSchedule, MidTierHeavyTexBlockUnserializesWithSafeMlpHeadro
 
    apple9_ra_sched_options opts = {
       .latency = true,
-      .pressure_slack = 0,
-      .auto_tier_slack = true,
       .rejected_pressure_increase = 0,
    };
    ASSERT_TRUE(apple9_ra_pressure_schedule_opts(&p, &opts));
@@ -2318,8 +2250,6 @@ TEST(Apple9RaPressureSchedule, TextureWaveDoesNotPrematurelyRetireAcrossWeightAl
 
    apple9_ra_sched_options opts = {
       .latency = true,
-      .pressure_slack = 0,
-      .auto_tier_slack = true,
       .rejected_pressure_increase = 0,
    };
    ASSERT_TRUE(apple9_ra_pressure_schedule_opts(&p, &opts));
@@ -2392,8 +2322,6 @@ TEST(Apple9RaPressureSchedule, PerBlockSpillingLatencyUnlock)
 
    apple9_ra_sched_options opts = {
       .latency = true,
-      .pressure_slack = 0,
-      .auto_tier_slack = true,
       .rejected_pressure_increase = 0,
    };
    ASSERT_TRUE(apple9_ra_pressure_schedule_opts(&p, &opts));

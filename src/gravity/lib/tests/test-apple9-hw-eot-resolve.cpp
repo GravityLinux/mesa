@@ -71,7 +71,7 @@ TEST(Apple9HwEotResolve, AverageAndSampleZeroEmit1xBlockStoreModes)
       key.resolve_sample0_mask = c.sample0 ? 0x1 : 0x0;
       key.formats[0] = c.fmt;
 
-      nir_shader *eot = agx_nir_apple9_tilebuffer(&agx_nir_options, &key);
+      nir_shader *eot = agx_nir_apple9_tilebuffer(&apple9_nir_options, &key);
       ASSERT_NE(eot, nullptr);
       nir_validate_shader(eot, "hw eot msaa resolve");
       EXPECT_EQ(eot->info.num_images, 16u);
@@ -104,7 +104,7 @@ TEST(Apple9HwEotResolve, DualExportStoreAndResolveBindsRtAndRtPlus8)
       key.formats[0] = PIPE_FORMAT_R8G8B8A8_SRGB;
       key.formats[1] = PIPE_FORMAT_R32_UINT;
 
-      nir_shader *eot = agx_nir_apple9_tilebuffer(&agx_nir_options, &key);
+      nir_shader *eot = agx_nir_apple9_tilebuffer(&apple9_nir_options, &key);
       ASSERT_NE(eot, nullptr);
       nir_validate_shader(eot, "hw eot dual store+resolve");
       EXPECT_EQ(eot->info.num_images, 16u);
@@ -150,7 +150,7 @@ TEST(Apple9HwEotResolve, EightRtDualExportUsesAllSixteenSlots)
       blend[rt] = {.format = key.formats[rt], .samples = 4};
    }
 
-   nir_shader *eot = agx_nir_apple9_tilebuffer(&agx_nir_options, &key);
+   nir_shader *eot = agx_nir_apple9_tilebuffer(&apple9_nir_options, &key);
    ASSERT_NE(eot, nullptr);
    nir_validate_shader(eot, "hw eot 8-rt 16-slot dual export");
    EXPECT_EQ(eot->info.num_images, 16u);
@@ -182,7 +182,7 @@ TEST(Apple9Tilebuffer, MsaaBackgroundMasksBySampleMaskIn)
       bg_key.clear_mask = clear_mask;
       bg_key.formats[0] = PIPE_FORMAT_R8G8B8A8_UNORM;
 
-      nir_shader *bg = agx_nir_apple9_tilebuffer(&agx_nir_options, &bg_key);
+      nir_shader *bg = agx_nir_apple9_tilebuffer(&apple9_nir_options, &bg_key);
       ASSERT_NE(bg, nullptr);
       nir_validate_shader(bg, "msaa bg coverage mask");
       EXPECT_TRUE(nir_has_intrinsic(bg, nir_intrinsic_load_sample_mask_in));

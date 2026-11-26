@@ -39,6 +39,117 @@ struct apple9_preamble_eligibility {
 };
 
 static bool
+apple9_preamble_alu_supported(const nir_alu_instr *alu)
+{
+   switch (alu->op) {
+   case nir_op_mov:
+   case nir_op_vec2:
+   case nir_op_vec3:
+   case nir_op_vec4:
+   case nir_op_b2b1:
+   case nir_op_b2i8:
+   case nir_op_b2i16:
+   case nir_op_b2i32:
+   case nir_op_b2f32:
+   case nir_op_bcsel:
+   case nir_op_bit_count:
+   case nir_op_ufind_msb:
+   case nir_op_bitfield_reverse:
+   case nir_op_inot:
+   case nir_op_ineg:
+   case nir_op_fabs:
+   case nir_op_fneg:
+   case nir_op_u2f16:
+   case nir_op_i2f16:
+   case nir_op_u2f32:
+   case nir_op_i2f32:
+   case nir_op_f2i32:
+   case nir_op_f2u32:
+   case nir_op_f2i16:
+   case nir_op_f2u16:
+   case nir_op_f2i8:
+   case nir_op_f2u8:
+   case nir_op_f2f16:
+   case nir_op_f2f16_rtne:
+   case nir_op_f2f32:
+   case nir_op_f2bf:
+   case nir_op_bf2f:
+   case nir_op_pack_half_2x16:
+   case nir_op_pack_half_2x16_split:
+   case nir_op_pack_unorm_2x16:
+   case nir_op_pack_unorm_4x8:
+   case nir_op_pack_snorm_2x16:
+   case nir_op_pack_snorm_4x8:
+   case nir_op_unpack_unorm_2x16:
+   case nir_op_unpack_snorm_2x16:
+   case nir_op_unpack_unorm_4x8:
+   case nir_op_unpack_snorm_4x8:
+   case nir_op_unpack_half_2x16:
+   case nir_op_i2i8:
+   case nir_op_i2i16:
+   case nir_op_i2i32:
+   case nir_op_u2u8:
+   case nir_op_u2u16:
+   case nir_op_u2u32:
+   case nir_op_iadd:
+   case nir_op_isub:
+   case nir_op_iadd_sat:
+   case nir_op_uadd_sat:
+   case nir_op_isub_sat:
+   case nir_op_usub_sat:
+   case nir_op_imul:
+   case nir_op_imul_high:
+   case nir_op_umul_high:
+   case nir_op_imul_2x32_64:
+   case nir_op_umul_2x32_64:
+   case nir_op_unpack_64_2x32_split_x:
+   case nir_op_unpack_64_2x32_split_y:
+   case nir_op_amul:
+   case nir_op_iand:
+   case nir_op_ior:
+   case nir_op_ixor:
+   case nir_op_ishl:
+   case nir_op_ishr:
+   case nir_op_ushr:
+   case nir_op_imin:
+   case nir_op_imax:
+   case nir_op_umin:
+   case nir_op_umax:
+   case nir_op_fadd:
+   case nir_op_fsub:
+   case nir_op_fmul:
+   case nir_op_fsat:
+   case nir_op_frsq:
+   case nir_op_fsqrt:
+   case nir_op_fsin_factor_agx:
+   case nir_op_fexp2:
+   case nir_op_flog2:
+   case nir_op_ffloor:
+   case nir_op_fceil:
+   case nir_op_ftrunc:
+   case nir_op_fround_even:
+   case nir_op_frcp:
+   case nir_op_fmin:
+   case nir_op_fmax:
+   case nir_op_ffma:
+   case nir_op_ffma_weak:
+   case nir_op_ieq:
+   case nir_op_ine:
+   case nir_op_ilt:
+   case nir_op_ige:
+   case nir_op_ult:
+   case nir_op_uge:
+   case nir_op_feq:
+   case nir_op_fneu:
+   case nir_op_flt:
+   case nir_op_fge:
+      return true;
+   default:
+      return false;
+   }
+}
+
+static bool
 apple9_preamble_source(nir_src *src, void *data);
 
 static bool
@@ -64,7 +175,7 @@ apple9_preamble_instruction(const nir_instr *instr, const void *data)
       accepted = true;
       break;
    case nir_instr_type_alu:
-      accepted = apple9_instruction_is_in_subset((nir_instr *)instr, false) &&
+      accepted = apple9_preamble_alu_supported(nir_instr_as_alu((nir_instr *)instr)) &&
                  nir_foreach_src((nir_instr *)instr, apple9_preamble_source, (void *)data);
       break;
    case nir_instr_type_intrinsic: {
@@ -595,7 +706,7 @@ apple9_alu_can_speculate_preamble(nir_instr *instr)
    default:
       break;
    }
-   return apple9_instruction_is_in_subset(instr, false);
+   return apple9_preamble_alu_supported(alu);
 }
 
 static bool

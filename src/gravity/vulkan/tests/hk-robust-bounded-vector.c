@@ -41,7 +41,7 @@ check(unsigned components, unsigned offset, unsigned bound, bool dynamic,
       bool soft_fault)
 {
    nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
-                                                  &agx_nir_options, "robust_vector");
+                                                  &apple9_nir_options, "robust_vector");
    nir_def *runtime = nir_load_global(&b, 2, 32, nir_imm_int64(&b, 0x4000),
                                       .align_mul = 8);
    nir_def *off = dynamic ? nir_channel(&b, runtime, 0) : nir_imm_int(&b, offset);

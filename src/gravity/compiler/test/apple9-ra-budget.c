@@ -17,7 +17,7 @@ static void
 check_pressure(unsigned count, bool banks, bool latency, bool masks)
 {
    nir_builder nir = nir_builder_init_simple_shader(
-      MESA_SHADER_COMPUTE, &agx_nir_options, "spill budget");
+      MESA_SHADER_COMPUTE, &apple9_nir_options, "spill budget");
    nir.shader->info.workgroup_size[0] = 32;
    nir.shader->info.workgroup_size[1] = nir.shader->info.workgroup_size[2] = 1;
    nir_block logical[4] = {0};
@@ -80,14 +80,16 @@ check_pressure(unsigned count, bool banks, bool latency, bool masks)
    agx_apple9_vir_init(&full);
    agx_apple9_vir_init(&second);
    bool copy_reg = true;
-   CHECK(apple9_run_native_candidate(&p, banks, latency, 0, true, &copy_reg,
-                                     &full, &reason, NULL));
+   CHECK(apple9_run_native_candidate(&p, banks, latency,
+                                     true, &copy_reg, &full, &reason,
+                                     NULL));
    uint64_t cost = apple9_allocation_cost(&full).spills;
    CHECK(count <= 96 || cost > 0);
    CHECK(agx_apple9_validate_vir_allocation(&full, &reason));
    copy_reg = true;
-   CHECK(apple9_run_native_candidate(&p, banks, latency, 0, true, &copy_reg,
-                                     &second, &reason, NULL));
+   CHECK(apple9_run_native_candidate(&p, banks, latency,
+                                     true, &copy_reg, &second, &reason,
+                                     NULL));
    CHECK(full.instruction_count == second.instruction_count);
    for (unsigned i = 0; i < full.instruction_count; ++i) {
       struct agx_apple9_packed_instruction a = {0}, b = {0};

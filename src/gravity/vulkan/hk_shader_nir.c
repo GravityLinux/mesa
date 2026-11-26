@@ -4038,10 +4038,6 @@ hk_lower_nir(struct hk_device *dev, nir_shader *nir,
       if (progress)
          NIR_PASS(_, nir, nir_opt_dce);
       bool alg_progress = false;
-      /* Match exact 0-ULP normalized unpack divisions (u8/255, u16/65535,
-       * max(s8/127, -1), max(s16/32767, -1)) before the first algebraic pass
-       * lowers fdiv by a constant into an approximate reciprocal multiply. */
-      NIR_PASS(alg_progress, nir, agx_nir_opt_apple9_unpack_norm);
       NIR_PASS(alg_progress, nir, nir_opt_algebraic);
       if (alg_progress) {
          NIR_PASS(_, nir, nir_opt_dce);
@@ -5299,10 +5295,6 @@ hk_nir_opts(nir_shader *nir, void *data)
                });
 
       NIR_PASS(progress, nir, nir_opt_phi_precision);
-      /* Match exact 0-ULP normalized unpack divisions (u8/255, u16/65535,
-       * max(s8/127, -1), max(s16/32767, -1)) before nir_opt_algebraic lowers
-       * fdiv by a constant to approximate reciprocal fmul. */
-      NIR_PASS(progress, nir, agx_nir_opt_apple9_unpack_norm);
       NIR_PASS(progress, nir, nir_opt_algebraic);
       NIR_PASS(progress, nir, nir_opt_constant_folding);
 
@@ -5365,7 +5357,7 @@ nir_shader *
 hk_apple9_build_fs_stats_prolog_nir(void)
 {
    nir_builder b = nir_builder_init_simple_shader(
-      MESA_SHADER_FRAGMENT, &agx_nir_options, "apple9_fs_stats_prolog");
+      MESA_SHADER_FRAGMENT, &apple9_nir_options, "apple9_fs_stats_prolog");
    nir_shader *nir = b.shader;
    nir->info.internal = true;
 

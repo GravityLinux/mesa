@@ -29,7 +29,7 @@ static bool
 addresses(mesa_shader_stage stage, unsigned bits, unsigned components,
           unsigned offset, bool root_uniform)
 {
-   nir_builder b = nir_builder_init_simple_shader(stage, &agx_nir_options,
+   nir_builder b = nir_builder_init_simple_shader(stage, &apple9_nir_options,
                                                   "constant_data_address");
    b.shader->constant_data_size = 256;
    b.shader->constant_data = rzalloc_size(b.shader, 256);
@@ -124,7 +124,7 @@ static bool
 extract(bool mutable, bool dynamic)
 {
    nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
-                              &agx_nir_options, "constant_data_extraction");
+                              &apple9_nir_options, "constant_data_extraction");
    nir_variable *array = nir_local_variable_create(b.impl,
       glsl_array_type(glsl_vector_type(GLSL_TYPE_UINT, 2), 64, 0), "table");
    nir_deref_instr *d = nir_build_deref_var(&b, array);

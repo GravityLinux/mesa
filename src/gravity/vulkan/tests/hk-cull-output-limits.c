@@ -89,7 +89,7 @@ mask_semantics(void)
                   if (first + n > 6 || (split && first < 3 && first + n > 3))
                      continue;
                   nir_builder b = nir_builder_init_simple_shader(
-                     MESA_SHADER_GEOMETRY, &agx_nir_options,
+                     MESA_SHADER_GEOMETRY, &apple9_nir_options,
                      "cull_mask_semantics");
                   b.shader->info.io_lowered = true;
                   b.shader->info.gs.input_primitive = MESA_PRIM_POINTS;
@@ -192,7 +192,7 @@ int main(void)
       unsigned users = budgets[t] - 4 - psiz - vp - layer - clips - culls;
       mesa_shader_stage s = stage == 0 ? MESA_SHADER_VERTEX :
          stage == 1 ? MESA_SHADER_TESS_EVAL : MESA_SHADER_GEOMETRY;
-      nir_builder b = nir_builder_init_simple_shader(s, &agx_nir_options, "boundary122");
+      nir_builder b = nir_builder_init_simple_shader(s, &apple9_nir_options, "boundary122");
       if (stage == 1) {
          b.shader->info.tess.point_mode = point;
          b.shader->info.tess._primitive_mode = TESS_PRIMITIVE_TRIANGLES;
@@ -282,7 +282,7 @@ int main(void)
       bool fs_ok = false;
       if (ok) {
          nir_builder fs = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
-            &agx_nir_options, "complete_boundary_consumer");
+            &apple9_nir_options, "complete_boundary_consumer");
          fs.shader->info.io_lowered = true;
          nir_def *sum = nir_imm_float(&fs, 0);
          nir_def *bary = nir_load_barycentric_pixel(&fs, 32,
@@ -306,8 +306,8 @@ int main(void)
             .io_semantics={.location=FRAG_RESULT_DATA0,.num_slots=1});
          nir_shader_gather_info(fs.shader,nir_shader_get_entrypoint(fs.shader));
          struct agx_shader_part fragment = {0};
-         fs_ok = agx_compile_apple9_fragment_inputs(fs.shader,
-                         &out.info.apple9_varyings,&fragment,&fs_reason);
+         fs_ok = agx_compile_apple9_fragment_mrt(fs.shader,
+                         &out.info.apple9_varyings,NULL,1,&fragment,&fs_reason);
          free(fragment.binary);ralloc_free(fs.shader);
       }
       printf("%s,%u,%u,%u,%u,%u,%u,%u,%u,%s,%u,%u,%s,%s\n",

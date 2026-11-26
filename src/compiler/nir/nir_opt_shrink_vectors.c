@@ -105,14 +105,27 @@ shrink_dest_to_read_mask(nir_def *def, bool shrink_start)
       offset_src = nir_get_io_offset_src(intr);
    }
 
-   shrink_start &= intr && (nir_intrinsic_has_component(intr) || offset_src) &&
+   shrink_start &= intr &&
+                   (nir_intrinsic_has_component(intr) ||
+                    (offset_src && def->bit_size >= 8)) &&
                    is_only_used_by_alu(def);
 
    int last_bit = util_last_bit(mask);
    int first_bit = shrink_start ? (ffs(mask) - 1) : 0;
 
-   const unsigned comps = last_bit - first_bit;
-   const unsigned rounded = round_up_components_no_vec5(comps);
+   unsigned comps = last_bit - first_bit;
+   unsigned rounded = round_up_components_no_vec5(comps);
+
+   /* Leading-lane trimming must keep the rounded load inside the original
+    * component range so wide (>4-component) loads never read past their
+    * original byte extent. */
+   if (first_bit > 0 && first_bit + rounded > def->num_components) {
+      first_bit = 0;
+      comps = last_bit;
+      rounded = round_up_components_no_vec5(comps);
+   }
+   if (first_bit + rounded > def->num_components)
+      return false;
 
    if ((def->num_components > rounded) || first_bit > 0) {
       def->num_components = rounded;
@@ -129,9 +142,12 @@ shrink_dest_to_read_mask(nir_def *def, bool shrink_start)
             unsigned offset = (def->bit_size / 8) * first_bit;
 
             if (nir_intrinsic_has_align_offset(intr)) {
-               unsigned align_offset = (nir_intrinsic_align_offset(intr) + offset) %
-                                       nir_intrinsic_align_mul(intr);
-               nir_intrinsic_set_align_offset(intr, align_offset);
+               unsigned align_mul = nir_intrinsic_align_mul(intr);
+               if (align_mul) {
+                  unsigned align_offset =
+                     (nir_intrinsic_align_offset(intr) + offset) % align_mul;
+                  nir_intrinsic_set_align_offset(intr, align_offset);
+               }
             }
 
             nir_builder b = nir_builder_at(nir_before_instr(&intr->instr));
@@ -388,6 +404,10 @@ opt_shrink_vectors_intrinsic(nir_builder *b, nir_intrinsic_instr *instr,
    case nir_intrinsic_load_attr_pan: {
       /* Must be a vectorized intrinsic that we can resize. */
       assert(instr->num_components != 0);
+
+      if (nir_intrinsic_has_access(instr) &&
+          (nir_intrinsic_access(instr) & ACCESS_VOLATILE))
+         return false;
 
       /* Trim the dest to the used channels */
       if (!shrink_dest_to_read_mask(&instr->def, shrink_start))

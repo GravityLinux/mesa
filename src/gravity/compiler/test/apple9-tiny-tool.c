@@ -25,7 +25,7 @@ static nir_shader *
 store_shader(enum tool_program program, unsigned first, unsigned second)
 {
    nir_builder b = nir_builder_init_simple_shader(
-      MESA_SHADER_COMPUTE, &agx_nir_options, "apple9_tiny_tool");
+      MESA_SHADER_COMPUTE, &apple9_nir_options, "apple9_tiny_tool");
 
    b.shader->info.workgroup_size[0] = 256;
    b.shader->info.workgroup_size[1] = 1;
@@ -83,7 +83,7 @@ render_shader(bool fragment, bool constant, bool perspective, bool small,
               bool alternate)
 {
    nir_builder b = nir_builder_init_simple_shader(
-      fragment ? MESA_SHADER_FRAGMENT : MESA_SHADER_VERTEX, &agx_nir_options,
+      fragment ? MESA_SHADER_FRAGMENT : MESA_SHADER_VERTEX, &apple9_nir_options,
       "apple9_render_tool");
    nir_def *color;
    if (fragment) {
@@ -227,7 +227,8 @@ usage:
    const char *reason = NULL;
    bool compiled_ok =
       vertex     ? agx_compile_apple9_vertex(nir, &compiled, &reason)
-      : fragment ? agx_compile_apple9_fragment(nir, &compiled, &reason)
+      : fragment ? agx_compile_apple9_fragment_mrt(nir, NULL, NULL, 1,
+                                                   &compiled, &reason)
                  : agx_compile_apple9_tiny(nir, &compiled, &profile, &reason);
    if (!compiled_ok) {
       fprintf(stderr, "Apple9 compilation failed: %s\n", reason);

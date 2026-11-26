@@ -3982,7 +3982,7 @@ nir_shader *
 hk_apple9_null_fs_nir(bool sample_mask)
 {
    nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
-                                                 &agx_nir_options, "empty FS");
+                                                 &apple9_nir_options, "empty FS");
    /* With a full API sample mask the program has no work at all: no
     * coverage, no root reads, as Metal's empty fragment program. */
    if (!sample_mask)

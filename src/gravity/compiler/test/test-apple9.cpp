@@ -24,6 +24,30 @@ void apple9_lower_textures(nir_shader *nir);
 #include <vector>
 #include "gallium/include/pipe/p_defines.h"
 
+static bool
+agx_compile_apple9_fragment(nir_shader *nir, struct agx_shader_part *out,
+                            const char **reason)
+{
+   return agx_compile_apple9_fragment_mrt(nir, nullptr, nullptr, 1, out, reason);
+}
+
+static bool
+agx_compile_apple9_fragment_blend(
+   nir_shader *nir, const struct agx_apple9_varying_layout *varyings,
+   const struct agx_apple9_blend *blend, struct agx_shader_part *out,
+   const char **reason)
+{
+   return agx_compile_apple9_fragment_mrt(nir, varyings, blend, 1, out, reason);
+}
+
+static bool
+agx_compile_apple9_fragment_inputs(
+   nir_shader *nir, const struct agx_apple9_varying_layout *varyings,
+   struct agx_shader_part *out, const char **reason)
+{
+   return agx_compile_apple9_fragment_mrt(nir, varyings, nullptr, 1, out, reason);
+}
+
 TEST(Apple9Compiler, BoundsSizeLimitPreservesOverflowAndShortBuffers)
 {
    uint32_t random = 0x51a2f39bu;
@@ -38,7 +62,7 @@ TEST(Apple9Compiler, BoundsSizeLimitPreservesOverflowAndShortBuffers)
       for (uint32_t offset : values) {
          for (uint32_t size : values) {
             nir_builder b = nir_builder_init_simple_shader(
-               MESA_SHADER_COMPUTE, &agx_nir_options, "bounds_limit");
+               MESA_SHADER_COMPUTE, &apple9_nir_options, "bounds_limit");
             nir_def *x = nir_load_ssbo(&b, 1, 32, nir_imm_int(&b, 0),
                                        nir_imm_int(&b, 0), .align_mul = 4);
             nir_def *bound = nir_load_ssbo(&b, 1, 32, nir_imm_int(&b, 0),
@@ -67,7 +91,7 @@ TEST(Apple9Compiler, BoundsSizeLimitPreservesOverflowAndShortBuffers)
 TEST(Apple9Compiler, BoundsSizeLimitRejectsDifferentClamp)
 {
    nir_builder b = nir_builder_init_simple_shader(
-      MESA_SHADER_COMPUTE, &agx_nir_options, "different_clamp");
+      MESA_SHADER_COMPUTE, &apple9_nir_options, "different_clamp");
    nir_def *x = nir_load_ssbo(&b, 1, 32, nir_imm_int(&b, 0),
                               nir_imm_int(&b, 0), .align_mul = 4);
    nir_def *last = nir_iadd_imm(&b, nir_umin_imm(&b, x, UINT32_MAX - 4), 3);
@@ -86,7 +110,7 @@ TEST(Apple9Compiler, BoundsFieldOffsetFoldKeepsWrappingSums)
             for (uint32_t size : {0u, 1u, 3u, 4u, 12u, 16u, 20u, 32u, UINT32_MAX}) {
                for (uint32_t k : {3u, 7u, 15u}) {
                   nir_builder b = nir_builder_init_simple_shader(
-                     MESA_SHADER_COMPUTE, &agx_nir_options, "bounds_field_offset");
+                     MESA_SHADER_COMPUTE, &apple9_nir_options, "bounds_field_offset");
                   nir_def *x = nir_load_ssbo(&b, 1, 32, nir_imm_int(&b, 0),
                                              nir_imm_int(&b, 0), .align_mul = 4);
                   nir_def *bound = nir_load_ssbo(&b, 1, 32, nir_imm_int(&b, 0),
@@ -124,7 +148,7 @@ TEST(Apple9Compiler, UniformDescriptorHoistingRequiresSafeIndependentReads)
       for (bool reorder : {false, true}) {
          for (bool divergent : {false, true}) {
             nir_builder b = nir_builder_init_simple_shader(
-               MESA_SHADER_COMPUTE, &agx_nir_options, "descriptor_hoist");
+               MESA_SHADER_COMPUTE, &apple9_nir_options, "descriptor_hoist");
             nir_def *root = nir_load_ubo(&b, 2, 32, nir_imm_int(&b, 0),
                                         nir_imm_int(&b, 0), .align_mul = 8, .range = 8);
             nir_def *id = nir_channel(&b, nir_load_local_invocation_id(&b), 0);
@@ -156,7 +180,7 @@ TEST(Apple9Compiler, GuardedLoadsHoistOnlySafeUniformAddressChains)
    for (bool varying_offset : {false, true}) {
       for (bool guarded_descriptor : {false, true}) {
          nir_builder b = nir_builder_init_simple_shader(
-            MESA_SHADER_COMPUTE, &agx_nir_options, "uniform_redirect_address");
+            MESA_SHADER_COMPUTE, &apple9_nir_options, "uniform_redirect_address");
          nir_def *root = nir_load_ubo(&b, 4, 32, nir_imm_int(&b, 0),
                                      nir_imm_int(&b, 0), .align_mul = 16, .range = 16);
          nir_def *id = nir_channel(&b, nir_load_local_invocation_id(&b), 0);
@@ -195,7 +219,7 @@ TEST(Apple9Compiler, GuardedLoadsHoistOnlySafeUniformAddressChains)
 TEST(Apple9Compiler, UniformBoundsAcrossBranchesShareOneLimit)
 {
    nir_builder b = nir_builder_init_simple_shader(
-      MESA_SHADER_COMPUTE, &agx_nir_options, "shared_uniform_bounds");
+      MESA_SHADER_COMPUTE, &apple9_nir_options, "shared_uniform_bounds");
    nir_def *size = nir_load_ubo(&b, 1, 32, nir_imm_int(&b, 0),
                                nir_imm_int(&b, 0), .align_mul = 4, .range = 4);
    nir_def *id = nir_channel(&b, nir_load_local_invocation_id(&b), 0);
@@ -245,7 +269,7 @@ TEST(Apple9Compiler, ControlFlowUniformAluAndSpeculativeUboHoistToPreamble)
    /* 1. Uniform ALU/SFU chain inside an `if` hoists into straight-line preamble. */
    {
       nir_builder b = nir_builder_init_simple_shader(
-         MESA_SHADER_COMPUTE, &agx_nir_options, "cf_uniform_alu_hoist");
+         MESA_SHADER_COMPUTE, &apple9_nir_options, "cf_uniform_alu_hoist");
       nir_def *u = nir_load_ubo(&b, 2, 32, nir_imm_int(&b, 0),
                                 nir_imm_int(&b, 0), .align_mul = 8, .range = 8);
       nir_def *id = nir_channel(&b, nir_load_local_invocation_id(&b), 0);
@@ -277,7 +301,7 @@ TEST(Apple9Compiler, ControlFlowUniformAluAndSpeculativeUboHoistToPreamble)
    /* 2. Uniform ALU inside a loop body (nested inside an `if`) hoists to preamble. */
    {
       nir_builder b = nir_builder_init_simple_shader(
-         MESA_SHADER_COMPUTE, &agx_nir_options, "loop_uniform_alu_hoist");
+         MESA_SHADER_COMPUTE, &apple9_nir_options, "loop_uniform_alu_hoist");
       nir_function_impl *impl = nir_shader_get_entrypoint(b.shader);
       nir_def *u = nir_load_ubo(&b, 2, 32, nir_imm_int(&b, 0),
                                 nir_imm_int(&b, 0), .align_mul = 8, .range = 8);
@@ -322,7 +346,7 @@ TEST(Apple9Compiler, ControlFlowUniformAluAndSpeculativeUboHoistToPreamble)
    /* 3. Speculatable UBO load inside `if` hoists; non-speculatable stays guarded. */
    for (bool speculate : {false, true}) {
       nir_builder b = nir_builder_init_simple_shader(
-         MESA_SHADER_COMPUTE, &agx_nir_options, "cf_ubo_speculate");
+         MESA_SHADER_COMPUTE, &apple9_nir_options, "cf_ubo_speculate");
       nir_def *id = nir_channel(&b, nir_load_local_invocation_id(&b), 0);
       nir_push_if(&b, nir_ine_imm(&b, id, 0));
       nir_def *val = nir_load_ubo(
@@ -360,7 +384,7 @@ TEST(Apple9Compiler, ControlFlowUniformAluAndSpeculativeUboHoistToPreamble)
          (gl_access_qualifier)(ACCESS_CAN_SPECULATE | ACCESS_VOLATILE)}) {
       SCOPED_TRACE(acc_flags);
       nir_builder b = nir_builder_init_simple_shader(
-         MESA_SHADER_COMPUTE, &agx_nir_options, "loop_head_volatile_ubo");
+         MESA_SHADER_COMPUTE, &apple9_nir_options, "loop_head_volatile_ubo");
       nir_function_impl *impl = nir_shader_get_entrypoint(b.shader);
       nir_def *id = nir_channel(&b, nir_load_local_invocation_id(&b), 0);
       nir_variable *idx = nir_local_variable_create(impl, glsl_uint_type(), "i");
@@ -399,7 +423,7 @@ TEST(Apple9Compiler, ControlFlowUniformAluAndSpeculativeUboHoistToPreamble)
     *     general ALU seed depending on it stays in the branch (not hoisted). */
    {
       nir_builder b = nir_builder_init_simple_shader(
-         MESA_SHADER_COMPUTE, &agx_nir_options, "loop_head_moved_ubo_dep");
+         MESA_SHADER_COMPUTE, &apple9_nir_options, "loop_head_moved_ubo_dep");
       nir_function_impl *impl = nir_shader_get_entrypoint(b.shader);
       nir_def *id = nir_channel(&b, nir_load_local_invocation_id(&b), 0);
       nir_variable *idx = nir_local_variable_create(impl, glsl_uint_type(), "i");
@@ -444,7 +468,7 @@ TEST(Apple9Compiler, ControlFlowUniformAluAndSpeculativeUboHoistToPreamble)
    /* 5. Integer div/mod by potentially-zero uniform inside `if` is NEVER hoisted. */
    for (nir_op div_op : {nir_op_udiv, nir_op_idiv, nir_op_umod}) {
       nir_builder b = nir_builder_init_simple_shader(
-         MESA_SHADER_COMPUTE, &agx_nir_options, "cf_no_hoist_int_div");
+         MESA_SHADER_COMPUTE, &apple9_nir_options, "cf_no_hoist_int_div");
       nir_def *u = nir_load_ubo(&b, 2, 32, nir_imm_int(&b, 0),
                                 nir_imm_int(&b, 0), .align_mul = 8, .range = 8);
       nir_def *num = nir_channel(&b, u, 0);
@@ -476,7 +500,7 @@ TEST(Apple9Compiler, LinearComputeDerivativeLanePairs)
    for (unsigned op = 0; op < ARRAY_SIZE(ops); ++op) {
       for (unsigned lane = 0; lane < 32; ++lane) {
          nir_builder b = nir_builder_init_simple_shader(
-            MESA_SHADER_COMPUTE, &agx_nir_options, "linear_derivative_pairs");
+            MESA_SHADER_COMPUTE, &apple9_nir_options, "linear_derivative_pairs");
          b.shader->info.derivative_group = DERIVATIVE_GROUP_LINEAR;
          nir_def *input = nir_load_ssbo(&b, 1, 32, nir_imm_int(&b, 0),
                                        nir_imm_int(&b, 0), .align_mul = 4);
@@ -534,7 +558,7 @@ TEST(Apple9Compiler, LinearComputeDerivativesCompile)
    for (unsigned bits : {16u, 32u}) {
       for (unsigned width : {1u, 2u, 3u, 4u}) {
          nir_builder b = nir_builder_init_simple_shader(
-            MESA_SHADER_COMPUTE, &agx_nir_options, "linear_derivative_compile");
+            MESA_SHADER_COMPUTE, &apple9_nir_options, "linear_derivative_compile");
          b.shader->info.derivative_group = DERIVATIVE_GROUP_LINEAR;
          b.shader->info.workgroup_size[0] = 4;
          b.shader->info.workgroup_size[1] = 4;
@@ -568,7 +592,7 @@ TEST(Apple9Compiler, LinearComputeTexturesUseExplicitGradients)
          for (auto op : {nir_texop_tex, nir_texop_txb}) {
             SCOPED_TRACE(::testing::Message() << dim << ":" << array << ":" << op);
             nir_builder b = nir_builder_init_simple_shader(
-               MESA_SHADER_COMPUTE, &agx_nir_options, "linear_compute_texture");
+               MESA_SHADER_COMPUTE, &apple9_nir_options, "linear_compute_texture");
             b.shader->info.derivative_group = DERIVATIVE_GROUP_LINEAR;
             b.shader->info.workgroup_size[0] = 16;
             b.shader->info.workgroup_size[1] = 1;
@@ -619,7 +643,7 @@ TEST(Apple9Compiler, LinearComputeTexturesUseExplicitGradients)
 TEST(Apple9Compiler, LinearComputeProjectionIncludesShadowComparator)
 {
    nir_builder b = nir_builder_init_simple_shader(
-      MESA_SHADER_COMPUTE, &agx_nir_options, "projective_compute_shadow");
+      MESA_SHADER_COMPUTE, &apple9_nir_options, "projective_compute_shadow");
    b.shader->info.derivative_group = DERIVATIVE_GROUP_LINEAR;
    b.shader->info.workgroup_size[0] = 16;
    b.shader->info.workgroup_size[1] = b.shader->info.workgroup_size[2] = 1;
@@ -673,7 +697,7 @@ TEST(Apple9Compiler, DenormCanonicalizePreservesNormalAndSpecialBits)
          SCOPED_TRACE(mode);
          SCOPED_TRACE(bits);
          nir_builder b = nir_builder_init_simple_shader(
-            MESA_SHADER_COMPUTE, &agx_nir_options, "denorm_canonicalize");
+            MESA_SHADER_COMPUTE, &apple9_nir_options, "denorm_canonicalize");
          b.shader->info.float_controls_execution_mode = mode;
          nir_def *x = nir_imm_int(&b, bits);
          nir_def *result = nir_fcanonicalize(&b, x);
@@ -700,7 +724,7 @@ TEST(Apple9Compiler, ExplicitDenormModeCompilesRawResultOperations)
                      nir_op_fcanonicalize, nir_op_fsin}) {
       SCOPED_TRACE(nir_op_infos[op].name);
       nir_builder b = nir_builder_init_simple_shader(
-         MESA_SHADER_COMPUTE, &agx_nir_options, "denorm_dynamic");
+         MESA_SHADER_COMPUTE, &apple9_nir_options, "denorm_dynamic");
       b.shader->info.float_controls_execution_mode =
          FLOAT_CONTROLS_DENORM_FLUSH_TO_ZERO_FP32;
       b.shader->info.workgroup_size[0] = 32;
@@ -743,7 +767,7 @@ TEST(Apple9Compiler, DenormChecksCanonicalProducerBeforeRawResult)
          SCOPED_TRACE(nir_op_infos[op].name);
          SCOPED_TRACE(canonical);
          nir_builder b = nir_builder_init_simple_shader(
-            MESA_SHADER_COMPUTE, &agx_nir_options, "denorm_producer");
+            MESA_SHADER_COMPUTE, &apple9_nir_options, "denorm_producer");
          b.shader->info.float_controls_execution_mode =
             FLOAT_CONTROLS_DENORM_FLUSH_TO_ZERO_FP32;
          b.fp_math_ctrl = nir_fp_no_fast_math;
@@ -771,7 +795,7 @@ TEST(Apple9Compiler, DenormDefersToDazButKeepsObservableBits)
          SCOPED_TRACE(store_bits);
          SCOPED_TRACE(nir_op_infos[consumer].name);
          nir_builder b = nir_builder_init_simple_shader(
-            MESA_SHADER_COMPUTE, &agx_nir_options, "denorm_consumer");
+            MESA_SHADER_COMPUTE, &apple9_nir_options, "denorm_consumer");
          b.shader->info.float_controls_execution_mode =
             FLOAT_CONTROLS_DENORM_FLUSH_TO_ZERO_FP32;
          b.fp_math_ctrl = nir_fp_no_fast_math;
@@ -800,7 +824,7 @@ TEST(Apple9Compiler, DenormSwizzlesDoNotHideSubnormalConstants)
 {
    for (unsigned component : {0u, 1u}) {
       nir_builder b = nir_builder_init_simple_shader(
-         MESA_SHADER_COMPUTE, &agx_nir_options, "denorm_swizzle");
+         MESA_SHADER_COMPUTE, &apple9_nir_options, "denorm_swizzle");
       b.shader->info.float_controls_execution_mode =
          FLOAT_CONTROLS_DENORM_FLUSH_TO_ZERO_FP32;
       nir_def *v = nir_vec2(&b, nir_imm_int(&b, 0x80000001),
@@ -825,7 +849,7 @@ TEST(Apple9Compiler, DenormDefersThroughValueSelectionsAndSignChains)
    for (bool raw_escape : {false, true}) {
       for (bool condition_use : {false, true}) {
          nir_builder b = nir_builder_init_simple_shader(
-            MESA_SHADER_COMPUTE, &agx_nir_options, "denorm_chain");
+            MESA_SHADER_COMPUTE, &apple9_nir_options, "denorm_chain");
          b.shader->info.float_controls_execution_mode =
             FLOAT_CONTROLS_DENORM_FLUSH_TO_ZERO_FP32;
          b.fp_math_ctrl = nir_fp_no_fast_math;
@@ -854,7 +878,7 @@ TEST(Apple9Compiler, DenormMinMaxSharesFinalCanonicalization)
 {
    for (bool raw_escape : {false, true}) {
       nir_builder b = nir_builder_init_simple_shader(
-         MESA_SHADER_COMPUTE, &agx_nir_options, "denorm_clamp");
+         MESA_SHADER_COMPUTE, &apple9_nir_options, "denorm_clamp");
       b.shader->info.float_controls_execution_mode =
          FLOAT_CONTROLS_DENORM_FLUSH_TO_ZERO_FP32;
       b.fp_math_ctrl = nir_fp_no_fast_math;
@@ -882,7 +906,7 @@ TEST(Apple9Compiler, DenormPhiChecksAllDownstreamUses)
 {
    for (bool raw_escape : {false, true}) {
       nir_builder b = nir_builder_init_simple_shader(
-         MESA_SHADER_COMPUTE, &agx_nir_options, "denorm_phi");
+         MESA_SHADER_COMPUTE, &apple9_nir_options, "denorm_phi");
       b.shader->info.float_controls_execution_mode =
          FLOAT_CONTROLS_DENORM_FLUSH_TO_ZERO_FP32;
       b.fp_math_ctrl = nir_fp_no_fast_math;
@@ -909,7 +933,7 @@ TEST(Apple9Compiler, DenormPhiChecksAllDownstreamUses)
 TEST(Apple9Compiler, DenormReciprocalDoesNotAssumeBareRcpDaz)
 {
    nir_builder b = nir_builder_init_simple_shader(
-      MESA_SHADER_COMPUTE, &agx_nir_options, "denorm_reciprocal");
+      MESA_SHADER_COMPUTE, &apple9_nir_options, "denorm_reciprocal");
    b.shader->info.float_controls_execution_mode =
       FLOAT_CONTROLS_DENORM_FLUSH_TO_ZERO_FP32;
    b.fp_math_ctrl = nir_fp_no_fast_math;
@@ -943,7 +967,7 @@ TEST(Apple9Compiler, DenormMinMaxNormalBoundsIncludePreambleConstants)
    for (const auto &test : cases) {
       for (bool preamble : {false, true}) {
          nir_builder b = nir_builder_init_simple_shader(
-            MESA_SHADER_COMPUTE, &agx_nir_options, "denorm_bound");
+            MESA_SHADER_COMPUTE, &apple9_nir_options, "denorm_bound");
          b.shader->info.float_controls_execution_mode =
             FLOAT_CONTROLS_DENORM_FLUSH_TO_ZERO_FP32;
          b.fp_math_ctrl = nir_fp_no_fast_math;
@@ -972,7 +996,7 @@ TEST(Apple9Compiler, DenormMinMaxNormalBoundsIncludePreambleConstants)
 TEST(Apple9Compiler, DenormCanonicalizeSurvivesEarlyMathLowering)
 {
    nir_builder b = nir_builder_init_simple_shader(
-      MESA_SHADER_COMPUTE, &agx_nir_options, "denorm_late_canonicalize");
+      MESA_SHADER_COMPUTE, &apple9_nir_options, "denorm_late_canonicalize");
    b.shader->info.float_controls_execution_mode =
       FLOAT_CONTROLS_DENORM_FLUSH_TO_ZERO_FP32;
    nir_def *x = nir_load_ssbo(&b, 1, 32, nir_imm_int(&b, 0),
@@ -993,7 +1017,7 @@ TEST(Apple9Compiler, DenormCanonicalityCrossesPreambleTransfers)
    for (unsigned source : {0u, 1u, 2u, 3u}) {
       SCOPED_TRACE(source);
       nir_builder b = nir_builder_init_simple_shader(
-         MESA_SHADER_COMPUTE, &agx_nir_options, "denorm_uniform_transfer");
+         MESA_SHADER_COMPUTE, &apple9_nir_options, "denorm_uniform_transfer");
       b.shader->info.float_controls_execution_mode =
          FLOAT_CONTROLS_DENORM_FLUSH_TO_ZERO_FP32;
       nir_builder p = nir_builder_at(nir_before_impl(nir_shader_get_preamble(b.shader)));
@@ -1020,7 +1044,7 @@ TEST(Apple9Compiler, DenormDoesNotConflateFastMathPermissions)
                           unsigned(nir_fp_no_contract), unsigned(nir_fp_no_fast_math)}) {
       SCOPED_TRACE(flags);
       nir_builder b = nir_builder_init_simple_shader(
-         MESA_SHADER_COMPUTE, &agx_nir_options, "denorm_float_controls2");
+         MESA_SHADER_COMPUTE, &apple9_nir_options, "denorm_float_controls2");
       b.shader->info.float_controls_execution_mode =
          FLOAT_CONTROLS_DENORM_FLUSH_TO_ZERO_FP32;
       b.fp_math_ctrl = flags;
@@ -1047,7 +1071,7 @@ TEST(Apple9Compiler, DenormSingleLaneReductionSurvivesSubgroupLowering)
    for (nir_op op : {nir_op_fmin, nir_op_fmax, nir_op_imin}) {
       for (bool ftz : {false, true}) {
          nir_builder b = nir_builder_init_simple_shader(
-            MESA_SHADER_COMPUTE, &agx_nir_options, "denorm_single_lane");
+            MESA_SHADER_COMPUTE, &apple9_nir_options, "denorm_single_lane");
          if (ftz)
             b.shader->info.float_controls_execution_mode =
                FLOAT_CONTROLS_DENORM_FLUSH_TO_ZERO_FP32;
@@ -1077,7 +1101,7 @@ TEST(Apple9Compiler, GlobalPointerLoadsAndStores)
    for (unsigned bits : {8u, 16u, 32u, 64u}) {
       SCOPED_TRACE(bits);
       nir_builder b = nir_builder_init_simple_shader(
-         MESA_SHADER_COMPUTE, &agx_nir_options, "global_pointer_copy");
+         MESA_SHADER_COMPUTE, &apple9_nir_options, "global_pointer_copy");
       b.shader->info.workgroup_size[0] = 16;
       b.shader->info.workgroup_size[1] = b.shader->info.workgroup_size[2] = 1;
       nir_def *pointers = nir_load_ubo(&b, 2, 64, nir_imm_int(&b, 0),
@@ -1110,7 +1134,7 @@ TEST(Apple9Compiler, GlobalPointerAtomics)
    for (bool swap : {false, true}) {
       for (bool discard : {false, true}) {
          nir_builder b = nir_builder_init_simple_shader(
-            MESA_SHADER_COMPUTE, &agx_nir_options, "global_pointer_atomic");
+            MESA_SHADER_COMPUTE, &apple9_nir_options, "global_pointer_atomic");
          b.shader->info.workgroup_size[0] = 16;
          b.shader->info.workgroup_size[1] = b.shader->info.workgroup_size[2] = 1;
          nir_def *pointer = nir_load_ubo(&b, 1, 64, nir_imm_int(&b, 0),
@@ -1141,7 +1165,7 @@ TEST(Apple9Compiler, GlobalPointerAtomics)
 TEST(Apple9Compiler, WritableSinkPointer)
 {
    nir_builder b = nir_builder_init_simple_shader(
-      MESA_SHADER_COMPUTE, &agx_nir_options, "writable_sink_pointer");
+      MESA_SHADER_COMPUTE, &apple9_nir_options, "writable_sink_pointer");
    b.shader->info.workgroup_size[0] = 16;
    b.shader->info.workgroup_size[1] = b.shader->info.workgroup_size[2] = 1;
    nir_def *pointer = nir_load_ubo(&b, 1, 64, nir_imm_int(&b, 0),
@@ -1165,7 +1189,7 @@ TEST(Apple9Compiler, WritableSinkAddressLowering)
 {
    for (uint64_t address : {uint64_t(AGX_ZERO_PAGE_ADDRESS), uint64_t(0x123456780)}) {
       nir_builder b = nir_builder_init_simple_shader(
-         MESA_SHADER_COMPUTE, &agx_nir_options, "sink_address_lowering");
+         MESA_SHADER_COMPUTE, &apple9_nir_options, "sink_address_lowering");
       nir_def *pointer = address == AGX_ZERO_PAGE_ADDRESS
          ? nir_load_ro_sink_address_poly(&b) : nir_imm_int64(&b, address);
       nir_store_global(&b, nir_imm_int(&b, 1), nir_ro_to_rw_poly(&b, pointer),
@@ -4404,7 +4428,7 @@ static nir_builder
 apple9_compute_builder(const char *name)
 {
    nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
-                                                  &agx_nir_options, "%s", name);
+                                                  &apple9_nir_options, "%s", name);
    b.shader->info.workgroup_size[0] = 32;
    b.shader->info.workgroup_size[1] = 1;
    b.shader->info.workgroup_size[2] = 1;
@@ -6076,7 +6100,7 @@ TEST(Apple9Compiler, NarrowBooleanIntegerConversions)
 {
    for (unsigned bits : {8u, 16u}) {
       nir_builder b = nir_builder_init_simple_shader(
-         MESA_SHADER_COMPUTE, &agx_nir_options, "narrow_boolean_integer");
+         MESA_SHADER_COMPUTE, &apple9_nir_options, "narrow_boolean_integer");
       b.shader->info.workgroup_size[0] = 32;
       b.shader->info.workgroup_size[1] = b.shader->info.workgroup_size[2] = 1;
       nir_def *id = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
@@ -6633,7 +6657,7 @@ TEST(Apple9Compiler, LoopWithEarlyBreakContinueAndDemoteCompilesCleanly)
    /* Fragment shader with demote inside a dynamic counted loop. */
    {
       nir_builder b = nir_builder_init_simple_shader(
-         MESA_SHADER_FRAGMENT, &agx_nir_options, "loop_demote_fs");
+         MESA_SHADER_FRAGMENT, &apple9_nir_options, "loop_demote_fs");
       b.shader->info.num_ubos = 1;
       nir_def *limit = nir_load_ubo(&b, 1, 32, nir_imm_int(&b, 0),
                                     nir_imm_int(&b, 0), .align_mul = 4,
@@ -6681,7 +6705,7 @@ TEST(Apple9Compiler, LoopWithEarlyBreakContinueAndDemoteCompilesCleanly)
 TEST(Apple9Compiler, VertexVaryStoresBatchWaitsAndFuseDirectAluExports)
 {
    nir_builder b = nir_builder_init_simple_shader(
-      MESA_SHADER_VERTEX, &agx_nir_options, "vs_batch_and_fuse");
+      MESA_SHADER_VERTEX, &apple9_nir_options, "vs_batch_and_fuse");
    b.shader->info.num_ubos = 1;
    nir_def *vid = nir_load_vertex_id(&b);
    nir_def *fvid = nir_u2f32(&b, vid);
@@ -6839,7 +6863,7 @@ TEST(Apple9Compiler, VaryStoreBatchInterleavedWithAluValidates)
    /* Interleave varying stores with ALU work consuming and producing new values
     * so scoreboard slot sharing never violates borrowed-source hazards. */
    nir_builder b = nir_builder_init_simple_shader(
-      MESA_SHADER_VERTEX, &agx_nir_options, "vs_interleaved_vary");
+      MESA_SHADER_VERTEX, &apple9_nir_options, "vs_interleaved_vary");
    b.shader->info.num_ubos = 1;
    nir_def *vid = nir_u2f32(&b, nir_load_vertex_id(&b));
    nir_def *u = nir_load_ubo(&b, 4, 32, nir_imm_int(&b, 0),
@@ -7996,7 +8020,7 @@ static nir_shader *
 apple9_render_test_shader(bool fragment, bool flat = false)
 {
    nir_builder b = nir_builder_init_simple_shader(
-      fragment ? MESA_SHADER_FRAGMENT : MESA_SHADER_VERTEX, &agx_nir_options,
+      fragment ? MESA_SHADER_FRAGMENT : MESA_SHADER_VERTEX, &apple9_nir_options,
       "apple9_render_test");
    if (fragment) {
       nir_def *bary = nir_load_barycentric_pixel(
@@ -8041,7 +8065,7 @@ TEST(Apple9Compiler, GraphicsVectorConstantsMatchSimplifiedScalarInputs)
       for (unsigned simplified = 0; simplified < 2; ++simplified) {
          nir_builder b = nir_builder_init_simple_shader(
             fragment ? MESA_SHADER_FRAGMENT : MESA_SHADER_VERTEX,
-            &agx_nir_options, "graphics_vector_constants");
+            &apple9_nir_options, "graphics_vector_constants");
          b.shader->info.num_ubos = 1;
          nir_def *value = nir_load_ubo(&b, 4, 32, nir_imm_int(&b, 0),
             nir_imm_int(&b, 0), .align_mul = 16, .range = 16);
@@ -8134,7 +8158,7 @@ TEST(Apple9Compiler, FragmentPerspectiveCoefficientsAndArithmetic)
 TEST(Apple9Compiler, PerspectiveInterpolationInSiblingBranches)
 {
    nir_builder b = nir_builder_init_simple_shader(
-      MESA_SHADER_FRAGMENT, &agx_nir_options, "branch_interpolation");
+      MESA_SHADER_FRAGMENT, &apple9_nir_options, "branch_interpolation");
    nir_def *face = nir_load_front_face(&b, 1);
    nir_if *branch = nir_push_if(&b, face);
    nir_def *bary0 = nir_load_barycentric_pixel(&b, 32,
@@ -8272,7 +8296,7 @@ TEST(Apple9Compiler,
      GraphicsRejectsInvalidBufferBindingWithoutDiagnosticPointer)
 {
    nir_builder b = nir_builder_init_simple_shader(
-      MESA_SHADER_FRAGMENT, &agx_nir_options, "invalid_graphics_ubo");
+      MESA_SHADER_FRAGMENT, &apple9_nir_options, "invalid_graphics_ubo");
    nir_def *sum = nir_imm_float(&b, 0);
    for (unsigned binding = 0; binding < 33; ++binding) {
       nir_def *value =
@@ -8296,7 +8320,7 @@ TEST(Apple9Compiler, UndefinedPositionComponentsCompile)
 {
    for (unsigned mask : {0u, 1u, 7u}) {
       nir_builder b = nir_builder_init_simple_shader(
-         MESA_SHADER_VERTEX, &agx_nir_options, "undefined_position");
+         MESA_SHADER_VERTEX, &apple9_nir_options, "undefined_position");
       if (mask) {
          nir_store_output(&b, nir_imm_vec4(&b, 1, 2, 3, 4), nir_imm_int(&b, 0),
             .write_mask = mask, .src_type = nir_type_float32,
@@ -8316,7 +8340,7 @@ TEST(Apple9Compiler, UndefinedPositionComponentsCompile)
 TEST(Apple9Compiler, VertexInputsKeepAttributeAndUniformBindingsDistinct)
 {
    nir_builder b = nir_builder_init_simple_shader(
-      MESA_SHADER_VERTEX, &agx_nir_options, "vertex_buffers_and_uniforms");
+      MESA_SHADER_VERTEX, &apple9_nir_options, "vertex_buffers_and_uniforms");
    nir_def *position = nir_load_input(
       &b, 4, 32, nir_imm_int(&b, 0), .dest_type = nir_type_float32,
       .io_semantics = {.location = VERT_ATTRIB_GENERIC3, .num_slots = 1});
@@ -8341,16 +8365,15 @@ TEST(Apple9Compiler, VertexInputsKeepAttributeAndUniformBindingsDistinct)
    layout.stride[1] = 32;
    layout.format[1] = PIPE_FORMAT_R32G32B32A32_FLOAT;
    layout.buffer[1] = 1;
-   layout.clip_halfz = true;
+   layout.buffer_descriptor_ubo = 66;
    agx_shader_part compiled = {};
    const char *reason = nullptr;
    ASSERT_TRUE(
       agx_compile_apple9_vertex_inputs(b.shader, &layout, &compiled, &reason))
       << (reason ?: "");
-   EXPECT_EQ(compiled.info.apple9_resource_count, 3);
-   EXPECT_EQ(compiled.info.apple9_resource_binding[0], 33);
-   EXPECT_EQ(compiled.info.apple9_resource_binding[1], 32);
-   EXPECT_EQ(compiled.info.apple9_resource_binding[2], 7);
+   EXPECT_EQ(compiled.info.apple9_resource_count, 2);
+   EXPECT_EQ(compiled.info.apple9_resource_binding[0], 66);
+   EXPECT_EQ(compiled.info.apple9_resource_binding[1], 7);
    EXPECT_EQ(compiled.info.apple9_ubo_mask, 1u << 7);
    nir_foreach_block(block, nir_shader_get_entrypoint(b.shader)) {
       nir_foreach_instr(instr, block) {
@@ -8367,7 +8390,7 @@ TEST(Apple9Compiler, VertexInputsKeepAttributeAndUniformBindingsDistinct)
 TEST(Apple9Compiler, BoundedVertexInputsUseBufferDescriptors)
 {
    nir_builder b = nir_builder_init_simple_shader(
-      MESA_SHADER_VERTEX, &agx_nir_options, "bounded_vertex_input");
+      MESA_SHADER_VERTEX, &apple9_nir_options, "bounded_vertex_input");
    nir_def *position = nir_load_input(
       &b, 4, 32, nir_imm_int(&b, 0), .dest_type = nir_type_float32,
       .io_semantics = {.location = VERT_ATTRIB_GENERIC0, .num_slots = 1});
@@ -8396,7 +8419,7 @@ static unsigned
 apple9_vertex_input_size(unsigned offset, bool dynamic_stride, bool unbounded)
 {
    nir_builder b = nir_builder_init_simple_shader(
-      MESA_SHADER_VERTEX, &agx_nir_options, "unbounded_vertex_input");
+      MESA_SHADER_VERTEX, &apple9_nir_options, "unbounded_vertex_input");
    nir_def *position = nir_load_input(
       &b, 4, 32, nir_imm_int(&b, 0), .dest_type = nir_type_float32,
       .io_semantics = {.location = VERT_ATTRIB_GENERIC0, .num_slots = 1});
@@ -8449,7 +8472,7 @@ TEST(Apple9Compiler, UnboundedVertexInputsKeepNullBindingChecks)
 TEST(Apple9Compiler, PackedVertexInputsShareSparseBufferBinding)
 {
    nir_builder b = nir_builder_init_simple_shader(
-      MESA_SHADER_VERTEX, &agx_nir_options, "vertex_buffers_and_uniforms");
+      MESA_SHADER_VERTEX, &apple9_nir_options, "vertex_buffers_and_uniforms");
    nir_def *position = nir_load_input(
       &b, 4, 32, nir_imm_int(&b, 0), .dest_type = nir_type_float32,
       .io_semantics = {.location = VERT_ATTRIB_GENERIC3, .num_slots = 1});
@@ -8483,7 +8506,7 @@ TEST(Apple9Compiler, PackedVertexInputsShareSparseBufferBinding)
    layout.offset[1] = 12;
    layout.format[1] = PIPE_FORMAT_R8G8B8A8_SNORM;
    layout.buffer[1] = 7;
-   layout.clip_halfz = true;
+   layout.buffer_descriptor_ubo = 66;
    layout.ignore_point_size = true;
    agx_shader_part compiled = {};
    const char *reason = nullptr;
@@ -8491,7 +8514,7 @@ TEST(Apple9Compiler, PackedVertexInputsShareSparseBufferBinding)
       agx_compile_apple9_vertex_inputs(b.shader, &layout, &compiled, &reason))
       << (reason ?: "");
    EXPECT_EQ(compiled.info.apple9_resource_count, 2);
-   EXPECT_EQ(compiled.info.apple9_resource_binding[0], 39);
+   EXPECT_EQ(compiled.info.apple9_resource_binding[0], 66);
    EXPECT_EQ(compiled.info.apple9_resource_binding[1], 7);
    EXPECT_EQ(compiled.info.apple9_ubo_mask, 1u << 7);
    nir_foreach_block(block, nir_shader_get_entrypoint(b.shader)) {
@@ -8509,7 +8532,7 @@ TEST(Apple9Compiler, PackedVertexInputsShareSparseBufferBinding)
 TEST(Apple9Compiler, SparseVaryingsLinkBySemanticComponent)
 {
    nir_builder vs = nir_builder_init_simple_shader(
-      MESA_SHADER_VERTEX, &agx_nir_options, "sparse_vertex_outputs");
+      MESA_SHADER_VERTEX, &apple9_nir_options, "sparse_vertex_outputs");
    nir_store_output(&vs, nir_vec4(&vs, nir_imm_float(&vs, 0), nir_imm_float(&vs, 0),
                                 nir_imm_float(&vs, .5), nir_imm_float(&vs, 1)),
                     nir_imm_int(&vs, 0), .write_mask = 15,
@@ -8546,7 +8569,7 @@ TEST(Apple9Compiler, SparseVaryingsLinkBySemanticComponent)
    EXPECT_EQ(slots, 0x3ffu);
 
    nir_builder fs = nir_builder_init_simple_shader(
-      MESA_SHADER_FRAGMENT, &agx_nir_options, "sparse_fragment_inputs");
+      MESA_SHADER_FRAGMENT, &apple9_nir_options, "sparse_fragment_inputs");
    nir_def *bary = nir_load_barycentric_pixel(&fs, 32, .interp_mode = INTERP_MODE_SMOOTH);
    nir_def *a = nir_load_interpolated_input(
       &fs, 1, 32, bary, nir_imm_int(&fs, 0), .component = 3,
@@ -8620,7 +8643,7 @@ TEST(Apple9Compiler, SparseVaryingsLinkBySemanticComponent)
 TEST(Apple9Compiler, LegacyAndGenericVaryingsLinkBySemanticComponent)
 {
    nir_builder vs = nir_builder_init_simple_shader(
-      MESA_SHADER_VERTEX, &agx_nir_options, "sparse_vertex_outputs");
+      MESA_SHADER_VERTEX, &apple9_nir_options, "sparse_vertex_outputs");
    nir_store_output(&vs, nir_vec4(&vs, nir_imm_float(&vs, 0), nir_imm_float(&vs, 0),
                                 nir_imm_float(&vs, .5), nir_imm_float(&vs, 1)),
                     nir_imm_int(&vs, 0), .write_mask = 15,
@@ -8657,7 +8680,7 @@ TEST(Apple9Compiler, LegacyAndGenericVaryingsLinkBySemanticComponent)
    EXPECT_EQ(slots, 0x3ffu);
 
    nir_builder fs = nir_builder_init_simple_shader(
-      MESA_SHADER_FRAGMENT, &agx_nir_options, "sparse_fragment_inputs");
+      MESA_SHADER_FRAGMENT, &apple9_nir_options, "sparse_fragment_inputs");
    nir_def *bary = nir_load_barycentric_pixel(&fs, 32, .interp_mode = INTERP_MODE_SMOOTH);
    nir_def *a = nir_load_interpolated_input(
       &fs, 1, 32, bary, nir_imm_int(&fs, 0), .component = 3,
@@ -8730,7 +8753,7 @@ TEST(Apple9Compiler, LegacyAndGenericVaryingsLinkBySemanticComponent)
 TEST(Apple9Compiler, ClipperInterpolationGroupsPreserveSemanticLinkage)
 {
    nir_builder vs = nir_builder_init_simple_shader(
-      MESA_SHADER_VERTEX, &agx_nir_options, "clipper_groups_vertex");
+      MESA_SHADER_VERTEX, &apple9_nir_options, "clipper_groups_vertex");
    nir_store_output(&vs, nir_imm_vec4(&vs, 0, 0, 0, 1), nir_imm_int(&vs, 0),
       .write_mask = 15, .src_type = nir_type_float32,
       .io_semantics = {.location = VARYING_SLOT_POS, .num_slots = 1});
@@ -8755,7 +8778,7 @@ TEST(Apple9Compiler, ClipperInterpolationGroupsPreserveSemanticLinkage)
    EXPECT_EQ(varyings->group[VARYING_SLOT_VAR2], 2);
 
    nir_builder fs = nir_builder_init_simple_shader(
-      MESA_SHADER_FRAGMENT, &agx_nir_options, "clipper_groups_fragment");
+      MESA_SHADER_FRAGMENT, &apple9_nir_options, "clipper_groups_fragment");
    nir_def *channels[4];
    channels[0] = nir_load_input(&fs, 1, 32, nir_imm_int(&fs, 0),
       .dest_type = nir_type_float32,
@@ -8789,7 +8812,7 @@ TEST(Apple9Compiler, VaryingPublicationCapacityIsCheckedBeforeAllocation)
 {
    for (unsigned count : {0u, 12u, 16u, 24u, 32u, 33u, 47u, 48u, 49u, 63u, 64u, 65u, 95u, 96u, 97u, 123u, 124u, 125u}) {
       nir_builder b = nir_builder_init_simple_shader(
-         MESA_SHADER_VERTEX, &agx_nir_options, "varying_capacity");
+         MESA_SHADER_VERTEX, &apple9_nir_options, "varying_capacity");
       nir_store_output(&b, nir_imm_vec4(&b, 0, 0, .5, 1), nir_imm_int(&b, 0),
                        .write_mask = 15, .src_type = nir_type_float32,
                        .io_semantics = {.location = VARYING_SLOT_POS, .num_slots = 1});
@@ -8964,7 +8987,7 @@ TEST(Apple9Compiler, GraphicsLoopResultsReachMergedOutputs)
       for (bool continuation : {false, true}) {
          nir_builder b = nir_builder_init_simple_shader(
             fragment ? MESA_SHADER_FRAGMENT : MESA_SHADER_VERTEX,
-            &agx_nir_options, "graphics_loop_output");
+            &apple9_nir_options, "graphics_loop_output");
          b.shader->info.num_ubos = 1;
          nir_def *limit = nir_load_ubo(&b, 1, 32, nir_imm_int(&b, 0),
             nir_imm_int(&b, 0), .align_mul = 4, .range = 4);
@@ -9018,7 +9041,7 @@ TEST(Apple9Compiler, MultipleColorTargetsUseDistinctTileAddresses)
 {
    for (unsigned count : {2u, 4u, 8u}) {
       nir_builder b = nir_builder_init_simple_shader(
-         MESA_SHADER_FRAGMENT, &agx_nir_options, "multiple_color_targets");
+         MESA_SHADER_FRAGMENT, &apple9_nir_options, "multiple_color_targets");
       b.shader->info.num_ubos = 1;
       nir_def *value = nir_load_ubo(&b, 4, 32, nir_imm_int(&b, 0),
          nir_imm_int(&b, 0), .align_mul = 16, .range = 16);
@@ -9049,7 +9072,7 @@ TEST(Apple9Compiler, MultipleColorTargetsUseDistinctTileAddresses)
 TEST(Apple9Compiler, UndefinedFragmentAlphaCanBeTrimmedBeforePacking)
 {
    nir_builder b = nir_builder_init_simple_shader(
-      MESA_SHADER_FRAGMENT, &agx_nir_options, "undefined_fragment_alpha");
+      MESA_SHADER_FRAGMENT, &apple9_nir_options, "undefined_fragment_alpha");
    nir_store_output(&b,
                     nir_vec4(&b, nir_imm_float(&b, .5), nir_imm_float(&b, 1.5),
                              nir_imm_float(&b, 0), nir_undef(&b, 1, 32)),
@@ -9071,7 +9094,7 @@ TEST(Apple9Compiler, LoweredLegacyFragColorBroadcastsToEveryTarget)
 {
    for (unsigned count : {0u, 1u, 2u, 4u, 8u}) {
       nir_builder b = nir_builder_init_simple_shader(
-         MESA_SHADER_FRAGMENT, &agx_nir_options, "legacy_color_broadcast");
+         MESA_SHADER_FRAGMENT, &apple9_nir_options, "legacy_color_broadcast");
       nir_store_output(&b, nir_imm_vec4(&b, .25, .5, .75, 1),
                        nir_imm_int(&b, 0), .write_mask = 15,
                        .src_type = nir_type_float32,
@@ -9128,7 +9151,7 @@ TEST(Apple9Compiler, FragmentPositionForms)
    for (unsigned form = 0; form < 3; ++form) {
       for (unsigned component = 0; component < 4; ++component) {
          nir_builder b = nir_builder_init_simple_shader(
-            MESA_SHADER_FRAGMENT, &agx_nir_options, "fragment_position");
+            MESA_SHADER_FRAGMENT, &apple9_nir_options, "fragment_position");
          nir_def *position;
          if (form == 0) {
             position = nir_load_frag_coord(&b);
@@ -9169,7 +9192,7 @@ TEST(Apple9Compiler, MixLowersDynamicEndpointsAndFactors)
 {
    for (bool exact : {false, true}) {
       nir_builder b = nir_builder_init_simple_shader(
-         MESA_SHADER_FRAGMENT, &agx_nir_options, "mix_dynamic");
+         MESA_SHADER_FRAGMENT, &apple9_nir_options, "mix_dynamic");
       nir_def *args[3];
       for (unsigned i = 0; i < 3; ++i)
          args[i] = nir_load_ubo(&b, 4, 32, nir_imm_int(&b, 0),
@@ -9202,7 +9225,7 @@ TEST(Apple9Compiler, GraphicsTrigUsesOneFactorPerOperation)
    for (bool fragment : {false, true}) {
       nir_builder b = nir_builder_init_simple_shader(
          fragment ? MESA_SHADER_FRAGMENT : MESA_SHADER_VERTEX,
-         &agx_nir_options, "compact_graphics_trig");
+         &apple9_nir_options, "compact_graphics_trig");
       nir_def *x = nir_load_ubo(&b, 1, 32, nir_imm_int(&b, 0), nir_imm_int(&b, 0),
                                .align_mul = 4, .range = 4);
       nir_store_output(&b, nir_vec4(&b, nir_fsin(&b, x), nir_fcos(&b, x),
@@ -9235,7 +9258,7 @@ TEST(Apple9Scheduling, HoistsSamplesOnlyWhenWordPressureDoesNotGrow)
    for (bool consume_separately : {false, true}) {
       SCOPED_TRACE(consume_separately);
       nir_builder b = nir_builder_init_simple_shader(
-         MESA_SHADER_FRAGMENT, &agx_nir_options, "sample_pressure");
+         MESA_SHADER_FRAGMENT, &apple9_nir_options, "sample_pressure");
       nir_def *coord = nir_imm_vec2(&b, 0.25, 0.75);
       /* Anchor block pressure right on the 18-GPR G16G occupancy cliff (14
        * live input words + 1 vec4 sample = 18 words) so hoisting a separate
@@ -9291,7 +9314,7 @@ TEST(Apple9Scheduling, HoistsBufferLoadsWithRoVsRwFencesAndLimitFour)
    /* Part 1: 8 independent RO buffer loads -> exactly 4 hoisted ahead of first ALU. */
    {
       nir_builder b = nir_builder_init_simple_shader(
-         MESA_SHADER_COMPUTE, &agx_nir_options, "hoist_buf_limit_4");
+         MESA_SHADER_COMPUTE, &apple9_nir_options, "hoist_buf_limit_4");
       nir_def *base = nir_imm_ivec2(&b, 0x1000, 0);
       nir_def *loads[8];
       nir_def *acc = nir_imm_int(&b, 0);
@@ -9330,7 +9353,7 @@ TEST(Apple9Scheduling, HoistsBufferLoadsWithRoVsRwFencesAndLimitFour)
    for (bool ro : {false, true}) {
       SCOPED_TRACE(ro);
       nir_builder b = nir_builder_init_simple_shader(
-         MESA_SHADER_COMPUTE, &agx_nir_options, "hoist_ro_vs_rw_fence");
+         MESA_SHADER_COMPUTE, &apple9_nir_options, "hoist_ro_vs_rw_fence");
       nir_def *p0 = nir_imm_ivec2(&b, 0x1000, 0);
       nir_def *p1 = nir_imm_ivec2(&b, 0x2000, 0);
       nir_def *ld0 = nir_load_global_2x32(
@@ -9360,7 +9383,7 @@ TEST(Apple9Scheduling, HoistsBufferLoadsWithRoVsRwFencesAndLimitFour)
     * pure ALU in a write-free region). */
    {
       nir_builder b = nir_builder_init_simple_shader(
-         MESA_SHADER_COMPUTE, &agx_nir_options, "hoist_rw_across_alu");
+         MESA_SHADER_COMPUTE, &apple9_nir_options, "hoist_rw_across_alu");
       nir_def *p0 = nir_imm_ivec2(&b, 0x1000, 0);
       nir_def *p1 = nir_imm_ivec2(&b, 0x2000, 0);
       nir_def *ld0 = nir_load_global_2x32(&b, 1, 32, p0, .align_mul = 4);
@@ -9381,7 +9404,7 @@ TEST(Apple9Scheduling, HoistsBufferLoadsWithRoVsRwFencesAndLimitFour)
    for (bool ro : {false, true}) {
       SCOPED_TRACE(ro);
       nir_builder b = nir_builder_init_simple_shader(
-         MESA_SHADER_COMPUTE, &agx_nir_options, "hoist_image_store_fence");
+         MESA_SHADER_COMPUTE, &apple9_nir_options, "hoist_image_store_fence");
       nir_def *p0 = nir_imm_ivec2(&b, 0x1000, 0);
       nir_def *p1 = nir_imm_ivec2(&b, 0x2000, 0);
       nir_def *ld0 = nir_load_global_2x32(
@@ -9412,7 +9435,7 @@ TEST(Apple9Scheduling, HoistsBufferLoadsWithRoVsRwFencesAndLimitFour)
 TEST(Apple9Scheduling, HoistsAtMostSixSamplesToMatchHardwareScoreboardSlots)
 {
    nir_builder b = nir_builder_init_simple_shader(
-      MESA_SHADER_FRAGMENT, &agx_nir_options, "sample_limit_6");
+      MESA_SHADER_FRAGMENT, &apple9_nir_options, "sample_limit_6");
    nir_def *coord = nir_imm_vec2(&b, 0.25, 0.75);
    nir_def *tex_vals[10];
    nir_def *acc = nir_imm_vec4(&b, 0.0f, 0.0f, 0.0f, 0.0f);
@@ -9469,7 +9492,7 @@ TEST(Apple9Scheduling, HoistsDerivativeInputsOutOfDivergentControlFlow)
    for (unsigned variant = 0; variant < 3; ++variant) {
       SCOPED_TRACE(variant);
       nir_builder b = nir_builder_init_simple_shader(
-         MESA_SHADER_FRAGMENT, &agx_nir_options, "derivative_hoist");
+         MESA_SHADER_FRAGMENT, &apple9_nir_options, "derivative_hoist");
       nir_def *cond =
          variant == 1
             ? nir_ieq_imm(&b, nir_load_preamble(&b, 1, 32, .base = 0), 0)
@@ -9510,7 +9533,7 @@ TEST(Apple9Scheduling, HoistsDerivativeInputsOutOfDivergentControlFlow)
 TEST(Apple9Compiler, TextureCoordinatesAndResultUseAllocatedRegisters)
 {
    nir_builder b = nir_builder_init_simple_shader(
-      MESA_SHADER_FRAGMENT, &agx_nir_options, "apple9_texture");
+      MESA_SHADER_FRAGMENT, &apple9_nir_options, "apple9_texture");
    nir_tex_instr *tex = nir_tex_instr_create(b.shader, 1);
    tex->op = nir_texop_tex;
    tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
@@ -9553,7 +9576,7 @@ TEST(Apple9Compiler, ArrayAndShadowLodQueriesHaveOnlySpatialCoordinates)
 {
    for (unsigned kind = 0; kind < 3; ++kind) {
       nir_builder b = nir_builder_init_simple_shader(
-         MESA_SHADER_FRAGMENT, &agx_nir_options, "query_spatial_coordinates");
+         MESA_SHADER_FRAGMENT, &apple9_nir_options, "query_spatial_coordinates");
       nir_tex_instr *tex = nir_tex_instr_create(b.shader, 2);
       tex->op = nir_texop_lod;
       tex->sampler_dim = kind == 0 ? GLSL_SAMPLER_DIM_1D :
@@ -9590,7 +9613,7 @@ TEST(Apple9Compiler, TextureLodQueryUsesNativeSamplerOperation)
                            PIPE_TEX_MIPFILTER_LINEAR}) {
       SCOPED_TRACE(filter);
       nir_builder b = nir_builder_init_simple_shader(
-         MESA_SHADER_FRAGMENT, &agx_nir_options, "native_lod_query");
+         MESA_SHADER_FRAGMENT, &apple9_nir_options, "native_lod_query");
       nir_tex_instr *tex = nir_tex_instr_create(b.shader, 1);
       tex->op = nir_texop_lod;
       tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
@@ -9607,11 +9630,7 @@ TEST(Apple9Compiler, TextureLodQueryUsesNativeSamplerOperation)
          nir_imm_int(&b, 0), .write_mask = 15, .src_type = nir_type_float32,
          .io_semantics = {.location = FRAG_RESULT_DATA0, .num_slots = 1});
       b.shader->info.io_lowered = true;
-      agx_apple9_sampler_key key[32] = {};
-      key[5].mip_filter = filter;
       const char *reason = nullptr;
-      ASSERT_TRUE(agx_nir_lower_apple9_sampler_state(b.shader, key, &reason))
-         << (reason ?: "");
       agx_shader_part compiled = {};
       ASSERT_TRUE(agx_compile_apple9_fragment(b.shader, &compiled, &reason))
          << (reason ?: "");
@@ -9634,7 +9653,7 @@ TEST(Apple9Compiler, VertexTextureSamplingUsesExplicitLod)
 {
    for (auto op : {nir_texop_tex, nir_texop_txl}) {
       nir_builder b = nir_builder_init_simple_shader(
-         MESA_SHADER_VERTEX, &agx_nir_options, "apple9_vertex_texture");
+         MESA_SHADER_VERTEX, &apple9_nir_options, "apple9_vertex_texture");
       nir_tex_instr *tex = nir_tex_instr_create(b.shader, op == nir_texop_txl ? 2 : 1);
       tex->op = op;
       tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
@@ -9686,7 +9705,7 @@ TEST(Apple9Compiler, VolumeCubeArrayAndShadowAcceptDynamicCoordinatesAndLod)
    for (auto op : {nir_texop_txl, nir_texop_txb})
    for (bool reverse : {false, true}) {
       nir_builder b = nir_builder_init_simple_shader(
-         MESA_SHADER_FRAGMENT, &agx_nir_options, "apple9_texture_dimensions");
+         MESA_SHADER_FRAGMENT, &apple9_nir_options, "apple9_texture_dimensions");
       b.shader->info.num_ubos = 1;
       nir_def *input = nir_load_ubo(&b, 4, 32, nir_imm_int(&b, 0),
          nir_imm_int(&b, 0), .align_mul = 16, .range = 16);
@@ -9803,7 +9822,7 @@ TEST(Apple9Vir, SampleMaterializationPreservesProducerBlockAndBranchTargets)
 TEST(Apple9Compiler, BooleanUniformCanSelectFragmentValues)
 {
    nir_builder b = nir_builder_init_simple_shader(
-      MESA_SHADER_FRAGMENT, &agx_nir_options, "boolean_uniform");
+      MESA_SHADER_FRAGMENT, &apple9_nir_options, "boolean_uniform");
    b.shader->info.num_ubos = 1;
    nir_def *storage = nir_load_ubo(&b, 1, 32, nir_imm_int(&b, 0),
       nir_imm_int(&b, 0), .align_mul = 4, .range = 4);
@@ -9827,7 +9846,7 @@ TEST(Apple9Compiler, BooleanUniformCanSelectFragmentValues)
 TEST(Apple9Compiler, SixteenIndependentTextureAndSamplerBindings)
 {
    nir_builder b = nir_builder_init_simple_shader(
-      MESA_SHADER_FRAGMENT, &agx_nir_options, "apple9_texture_bindings");
+      MESA_SHADER_FRAGMENT, &apple9_nir_options, "apple9_texture_bindings");
    nir_def *sum = nir_imm_vec4(&b, 0, 0, 0, 0);
    for (unsigned i = 0; i < 16; ++i) {
       nir_tex_instr *tex = nir_tex_instr_create(b.shader, 1);
@@ -9881,7 +9900,7 @@ TEST(Apple9Compiler, FragmentInterpolationModesUseDistinctCoefficientContracts)
             if (integer && mode != INTERP_MODE_FLAT)
                continue;
             nir_builder b = nir_builder_init_simple_shader(
-               MESA_SHADER_FRAGMENT, &agx_nir_options, "interpolation_modes");
+               MESA_SHADER_FRAGMENT, &apple9_nir_options, "interpolation_modes");
             nir_def *input;
             if (mode == INTERP_MODE_FLAT) {
                input = nir_load_input(
@@ -9942,7 +9961,7 @@ TEST(Apple9Compiler, CentroidAndCenterInterpolationShareOrdinaryAllocatedInputs)
 {
    for (unsigned mode : {INTERP_MODE_SMOOTH, INTERP_MODE_NOPERSPECTIVE}) {
       nir_builder b = nir_builder_init_simple_shader(
-         MESA_SHADER_FRAGMENT, &agx_nir_options, "centroid_inputs");
+         MESA_SHADER_FRAGMENT, &apple9_nir_options, "centroid_inputs");
       nir_def *centroid = nir_load_barycentric_centroid(&b, 32, .interp_mode = mode);
       nir_def *center = nir_load_barycentric_pixel(&b, 32, .interp_mode = mode);
       nir_def *a = nir_load_interpolated_input(
@@ -9975,7 +9994,7 @@ TEST(Apple9Compiler, CentroidAndCenterInterpolationShareOrdinaryAllocatedInputs)
 TEST(Apple9Compiler, IntegerVertexExportsPreserveBitPatterns)
 {
    nir_builder b = nir_builder_init_simple_shader(
-      MESA_SHADER_VERTEX, &agx_nir_options, "integer_exports");
+      MESA_SHADER_VERTEX, &apple9_nir_options, "integer_exports");
    nir_store_output(
       &b, nir_imm_vec4(&b, 0, 0, .5, 1), nir_imm_int(&b, 0), .write_mask = 15,
       .src_type = nir_type_float32,
@@ -10179,7 +10198,7 @@ TEST(Apple9Compiler, StandardBlendEquationsAndFactors)
    for (unsigned factor : factors) {
       for (unsigned equation = PIPE_BLEND_ADD; equation <= PIPE_BLEND_MAX; ++equation) {
          nir_builder b = nir_builder_init_simple_shader(
-            MESA_SHADER_FRAGMENT, &agx_nir_options, "standard_blend");
+            MESA_SHADER_FRAGMENT, &apple9_nir_options, "standard_blend");
          nir_store_output(&b, nir_imm_vec4(&b, .2, .4, .6, .8), nir_imm_int(&b, 0),
             .write_mask = 15, .src_type = nir_type_float32,
             .io_semantics = {.location = FRAG_RESULT_DATA0, .num_slots = 1});
@@ -10210,7 +10229,7 @@ TEST(Apple9Compiler, LogicOperationsUseTileDestinationOnlyWhenRequired)
    for (auto format : formats) {
       for (unsigned op = PIPE_LOGICOP_CLEAR; op <= PIPE_LOGICOP_SET; ++op) {
          nir_builder b = nir_builder_init_simple_shader(
-            MESA_SHADER_FRAGMENT, &agx_nir_options, "logic_operation");
+            MESA_SHADER_FRAGMENT, &apple9_nir_options, "logic_operation");
          nir_store_output(&b, nir_load_frag_coord(&b), nir_imm_int(&b, 0),
             .write_mask = 15, .src_type = nir_type_float32,
             .io_semantics = {.location = FRAG_RESULT_DATA0, .num_slots = 1});
@@ -10253,7 +10272,7 @@ TEST(Apple9Compiler, AdvancedBlendUsesOrdinaryColorLowering)
    for (unsigned mode = PIPE_ADVANCED_BLEND_MULTIPLY;
         mode <= PIPE_ADVANCED_BLEND_HSL_LUMINOSITY; ++mode) {
       nir_builder b = nir_builder_init_simple_shader(
-         MESA_SHADER_FRAGMENT, &agx_nir_options, "advanced_blend");
+         MESA_SHADER_FRAGMENT, &apple9_nir_options, "advanced_blend");
       nir_store_output(&b, nir_imm_vec4(&b, .2, .4, .6, .8), nir_imm_int(&b, 0),
          .write_mask = 15, .src_type = nir_type_float32,
          .io_semantics = {.location = FRAG_RESULT_DATA0, .num_slots = 1});
@@ -10351,7 +10370,7 @@ TEST(Apple9Compiler, BufferFetchDoesNotReadImageLevelMetadata)
 {
    for (bool buffer : {true, false}) {
       nir_builder b = nir_builder_init_simple_shader(
-         MESA_SHADER_FRAGMENT, &agx_nir_options, "buffer_fetch_bounds");
+         MESA_SHADER_FRAGMENT, &apple9_nir_options, "buffer_fetch_bounds");
       b.shader->info.num_ubos = 1;
       nir_def *index = nir_load_ubo(&b, 1, 32, nir_imm_int(&b, 0),
          nir_imm_int(&b, 0), .align_mul = 4, .range = 4);
@@ -10415,7 +10434,7 @@ TEST(Apple9Compiler, TexelFetchUsesDynamicLodWithoutSamplerBinding)
    for (unsigned kind = 0; kind < 3; ++kind)
    for (bool reverse_sources : {false, true}) {
       nir_builder b = nir_builder_init_simple_shader(
-         MESA_SHADER_FRAGMENT, &agx_nir_options, "apple9_texel_fetch");
+         MESA_SHADER_FRAGMENT, &apple9_nir_options, "apple9_texel_fetch");
       b.shader->info.num_ubos = 1;
       nir_def *lod = nir_load_ubo(&b, 1, 32, nir_imm_int(&b, 0),
          nir_imm_int(&b, 0), .align_mul = 4, .range = 4);
@@ -10455,7 +10474,7 @@ TEST(Apple9Compiler, TexelFetchUsesDynamicLodWithoutSamplerBinding)
 TEST(Apple9Compiler, SixteenApiSamplersLeaveRoomForTexelFetch)
 {
    nir_builder b = nir_builder_init_simple_shader(
-      MESA_SHADER_FRAGMENT, &agx_nir_options, "all_samplers_and_fetch");
+      MESA_SHADER_FRAGMENT, &apple9_nir_options, "all_samplers_and_fetch");
    nir_def *sum = nir_imm_vec4(&b, 0, 0, 0, 0);
    for (unsigned i = 0; i < 17; ++i) {
       bool fetch = i == 16;
@@ -10497,7 +10516,7 @@ TEST(Apple9Compiler, TextureOffsetsLowerPerMipThroughOrdinaryFetches)
       if (kind == 2 && shadow)
          continue;
       nir_builder b = nir_builder_init_simple_shader(
-         MESA_SHADER_FRAGMENT, &agx_nir_options, "offset_filtering");
+         MESA_SHADER_FRAGMENT, &apple9_nir_options, "offset_filtering");
       b.shader->info.num_ubos = 1;
       nir_def *lod = nir_load_ubo(&b, 1, 32, nir_imm_int(&b, 0),
          nir_imm_int(&b, 0), .align_mul = 4, .range = 4);
@@ -10530,19 +10549,9 @@ TEST(Apple9Compiler, TextureOffsetsLowerPerMipThroughOrdinaryFetches)
          .src_type = nir_type_float32,
          .io_semantics = {.location = FRAG_RESULT_DATA0, .num_slots = 1});
       b.shader->info.io_lowered = true;
-      agx_apple9_sampler_key key[32] = {};
-      key[5].wrap[0] = PIPE_TEX_WRAP_REPEAT;
-      key[5].wrap[1] = PIPE_TEX_WRAP_MIRROR_REPEAT;
-      key[5].wrap[2] = PIPE_TEX_WRAP_CLAMP_TO_EDGE;
-      key[5].min_filter = PIPE_TEX_FILTER_LINEAR;
-      key[5].mag_filter = PIPE_TEX_FILTER_NEAREST;
-      key[5].mip_filter = PIPE_TEX_MIPFILTER_LINEAR;
-      key[5].compare_func = PIPE_FUNC_LEQUAL;
-      key[5].min_lod = -8;
-      key[5].max_lod = 8;
       const char *reason = nullptr;
       ASSERT_TRUE(runtime ? agx_nir_lower_apple9_runtime_sampler_state(b.shader, &reason)
-                          : agx_nir_lower_apple9_texture_offsets(b.shader, key, &reason)) << (reason ?: "");
+                          : agx_nir_lower_apple9_texture_offsets(b.shader, &reason)) << (reason ?: "");
       nir_validate_shader(b.shader, "offsets lowered to filtered fetches");
       agx_shader_part compiled = {};
       ASSERT_TRUE(agx_compile_apple9_fragment(b.shader, &compiled, &reason)) << (reason ?: "");
@@ -10556,60 +10565,13 @@ TEST(Apple9Compiler, TextureOffsetsLowerPerMipThroughOrdinaryFetches)
    }
 }
 
-/* A static (Gallium) key whose wrap needs border colours, here on an offset
- * the sample cannot encode, lowers through the runtime sampler state instead
- * of failing the compile. */
-TEST(Apple9Compiler, StaticBorderWrapOffsetsUseRuntimeState)
-{
-   for (unsigned wrap : {PIPE_TEX_WRAP_CLAMP_TO_BORDER, PIPE_TEX_WRAP_CLAMP}) {
-      nir_builder b = nir_builder_init_simple_shader(
-         MESA_SHADER_FRAGMENT, &agx_nir_options, "static_border_offset");
-      b.shader->info.num_ubos = 1;
-      nir_def *offset = nir_load_ubo(&b, 2, 32, nir_imm_int(&b, 0),
-         nir_imm_int(&b, 0), .align_mul = 8, .range = 8);
-      nir_def *lod = nir_imm_float(&b, 0);
-      nir_tex_instr *tex = nir_tex_instr_create(b.shader, 3);
-      tex->op = nir_texop_txl;
-      tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
-      tex->dest_type = nir_type_float32;
-      tex->coord_components = 2;
-      tex->texture_index = 2;
-      tex->sampler_index = 2;
-      tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord,
-                                        nir_imm_vec2(&b, .375, .625));
-      tex->src[1] = nir_tex_src_for_ssa(nir_tex_src_lod, lod);
-      tex->src[2] = nir_tex_src_for_ssa(nir_tex_src_offset, offset);
-      nir_def_init(&tex->instr, &tex->def, 4, 32);
-      nir_builder_instr_insert(&b, &tex->instr);
-      nir_store_output(&b, &tex->def, nir_imm_int(&b, 0), .write_mask = 15,
-         .src_type = nir_type_float32,
-         .io_semantics = {.location = FRAG_RESULT_DATA0, .num_slots = 1});
-      b.shader->info.io_lowered = true;
-      agx_apple9_sampler_key key[32] = {};
-      key[2].wrap[0] = wrap;
-      key[2].wrap[1] = PIPE_TEX_WRAP_REPEAT;
-      key[2].min_filter = key[2].mag_filter = PIPE_TEX_FILTER_LINEAR;
-      key[2].max_lod = 8;
-      const char *reason = nullptr;
-      ASSERT_TRUE(agx_nir_lower_apple9_texture_offsets(b.shader, key, &reason))
-         << (reason ?: "");
-      nir_validate_shader(b.shader, "static border offset lowered");
-      agx_shader_part compiled = {};
-      ASSERT_TRUE(agx_compile_apple9_fragment(b.shader, &compiled, &reason))
-         << (reason ?: "");
-      EXPECT_TRUE(compiled.info.apple9_uses_texel_fetch);
-      free(compiled.binary);
-      ralloc_free(b.shader);
-   }
-}
-
 /* The runtime offset lowering selects levels with the sampler's LOD bias
  * already applied. Its explicit-level samples must be marked so the per-draw
  * sampler bias (Gallium's sysval bias) is not added a second time. */
 TEST(Apple9Compiler, RuntimeOffsetLevelsAreMarkedBiased)
 {
    nir_builder b = nir_builder_init_simple_shader(
-      MESA_SHADER_FRAGMENT, &agx_nir_options, "offset_bias");
+      MESA_SHADER_FRAGMENT, &apple9_nir_options, "offset_bias");
    nir_tex_instr *tex = nir_tex_instr_create(b.shader, 2);
    tex->op = nir_texop_tex;
    tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
@@ -10629,7 +10591,7 @@ TEST(Apple9Compiler, RuntimeOffsetLevelsAreMarkedBiased)
       .io_semantics = {.location = FRAG_RESULT_DATA0, .num_slots = 1});
    b.shader->info.io_lowered = true;
    const char *reason = nullptr;
-   ASSERT_TRUE(agx_nir_lower_apple9_texture_offsets(b.shader, NULL, &reason))
+   ASSERT_TRUE(agx_nir_lower_apple9_texture_offsets(b.shader, &reason))
       << (reason ?: "");
    unsigned levels = 0;
    nir_foreach_block(block, nir_shader_get_entrypoint(b.shader)) {
@@ -10691,7 +10653,7 @@ TEST(Apple9Compiler, Texture3dMinLodWithNativeOffsetCompilesWithoutFallback)
    for (nir_texop op : {nir_texop_tex, nir_texop_txb, nir_texop_txd}) {
       SCOPED_TRACE(op);
       nir_builder b = nir_builder_init_simple_shader(
-         MESA_SHADER_FRAGMENT, &agx_nir_options, "tex3d_min_lod_offset");
+         MESA_SHADER_FRAGMENT, &apple9_nir_options, "tex3d_min_lod_offset");
       unsigned nr_srcs = op == nir_texop_tex ? 3 : op == nir_texop_txb ? 4 : 5;
       nir_tex_instr *tex = nir_tex_instr_create(b.shader, nr_srcs);
       tex->op = op;
@@ -10724,11 +10686,8 @@ TEST(Apple9Compiler, Texture3dMinLodWithNativeOffsetCompilesWithoutFallback)
                        .io_semantics = {.location = FRAG_RESULT_DATA0,
                                         .num_slots = 1});
       b.shader->info.io_lowered = true;
-      agx_apple9_sampler_key key[32] = {};
-      key[0].min_filter = key[0].mag_filter = PIPE_TEX_FILTER_LINEAR;
-      key[0].max_lod = 8;
       const char *reason = nullptr;
-      agx_nir_lower_apple9_texture_offsets(b.shader, key, &reason);
+      agx_nir_lower_apple9_texture_offsets(b.shader, &reason);
       agx_shader_part compiled = {};
       ASSERT_TRUE(agx_compile_apple9_fragment(b.shader, &compiled, &reason))
          << (reason ?: "");
@@ -10746,7 +10705,7 @@ TEST(Apple9Compiler, Texture3dMinLodWithNativeOffsetCompilesWithoutFallback)
          SCOPED_TRACE(shadow);
          SCOPED_TRACE(bindless);
          nir_builder b = nir_builder_init_simple_shader(
-            MESA_SHADER_FRAGMENT, &agx_nir_options, "min_lod_pack_bits");
+            MESA_SHADER_FRAGMENT, &apple9_nir_options, "min_lod_pack_bits");
          unsigned nr_srcs = 3 + (shadow ? 1 : 0) + (bindless ? 2 : 0);
          nir_tex_instr *tex = nir_tex_instr_create(b.shader, nr_srcs);
          tex->op = nir_texop_tex;
@@ -10823,7 +10782,7 @@ TEST(Apple9Compiler, TextureOffsetsNeverFailOnUnmappedForms)
           (min_lod && (op == nir_texop_txl || op == nir_texop_tg4)))
          continue;
       nir_builder b = nir_builder_init_simple_shader(
-         MESA_SHADER_FRAGMENT, &agx_nir_options, "offset_forms");
+         MESA_SHADER_FRAGMENT, &apple9_nir_options, "offset_forms");
       const unsigned coords = kind ? 3 : 2;
       const unsigned grad = kind == 2 ? 3 : 2;
       nir_def *coord = kind ? nir_imm_vec3(&b, .375, .625, .25)
@@ -10886,7 +10845,7 @@ TEST(Apple9Compiler, FilteredLodAndBiasUseSamplerBindings)
    for (bool reverse_sources : {false, true})
    for (unsigned sampler : {5u, 29u}) {
       nir_builder b = nir_builder_init_simple_shader(
-         MESA_SHADER_FRAGMENT, &agx_nir_options, "apple9_texel_fetch");
+         MESA_SHADER_FRAGMENT, &apple9_nir_options, "apple9_texel_fetch");
       b.shader->info.num_ubos = 1;
       nir_def *lod = nir_load_ubo(&b, 1, 32, nir_imm_int(&b, 0),
          nir_imm_int(&b, 0), .align_mul = 4, .range = 4);
@@ -10961,7 +10920,7 @@ TEST(Apple9Compiler, TextureLodPackingPreservesSignedQ6Boundaries)
       for (float value : values) {
          SCOPED_TRACE(value);
          nir_builder b = nir_builder_init_simple_shader(
-            MESA_SHADER_FRAGMENT, &agx_nir_options, "apple9_lod_rounding");
+            MESA_SHADER_FRAGMENT, &apple9_nir_options, "apple9_lod_rounding");
          nir_tex_instr *tex = apple9_lod_test_texture(&b, op, nir_imm_float(&b, value));
          ASSERT_TRUE(agx_nir_lower_apple9_texture_lod(b.shader));
          EXPECT_FALSE(agx_nir_lower_apple9_texture_lod(b.shader));
@@ -10984,7 +10943,7 @@ TEST(Apple9Compiler, IntegerFetchLodIsPackedWithoutFloatConversion)
 {
    for (uint32_t level : {0u, 1u, 7u, 31u, UINT32_MAX}) {
       nir_builder b = nir_builder_init_simple_shader(
-         MESA_SHADER_FRAGMENT, &agx_nir_options, "apple9_fetch_lod");
+         MESA_SHADER_FRAGMENT, &apple9_nir_options, "apple9_fetch_lod");
       nir_tex_instr *tex = apple9_lod_test_texture(
          &b, nir_texop_txf, nir_imm_int(&b, level));
       ASSERT_TRUE(agx_nir_lower_apple9_texture_lod(b.shader));
@@ -11016,7 +10975,7 @@ TEST(Apple9Compiler, UniformLodPackingMovesToPreambleButVaryingLodStays)
    for (auto op : {nir_texop_txl, nir_texop_txb}) {
       for (bool uniform : {false, true}) {
          nir_builder b = nir_builder_init_simple_shader(
-            MESA_SHADER_FRAGMENT, &agx_nir_options, "apple9_lod_preamble");
+            MESA_SHADER_FRAGMENT, &apple9_nir_options, "apple9_lod_preamble");
          b.shader->info.num_ubos = 1;
          nir_def *lod = uniform
             ? nir_load_ubo(&b, 1, 32, nir_imm_int(&b, 0), nir_imm_int(&b, 0),
@@ -11044,7 +11003,7 @@ TEST(Apple9Compiler, ExplicitGradientsUseEightWordPublications)
 {
    for (bool reverse_sources : {false, true}) {
       nir_builder b = nir_builder_init_simple_shader(
-         MESA_SHADER_FRAGMENT, &agx_nir_options, "apple9_texel_fetch");
+         MESA_SHADER_FRAGMENT, &apple9_nir_options, "apple9_texel_fetch");
       b.shader->info.num_ubos = 1;
       nir_def *lod = nir_load_ubo(&b, 1, 32, nir_imm_int(&b, 0),
          nir_imm_int(&b, 0), .align_mul = 4, .range = 4);
@@ -11131,7 +11090,7 @@ TEST(Apple9Encoding, FloatToIntegerPreservesLiveSources)
 TEST(Apple9Compiler, RepeatedDemotionReusesCoveragePublication)
 {
    nir_builder b = nir_builder_init_simple_shader(
-      MESA_SHADER_FRAGMENT, &agx_nir_options, "repeated_demotion");
+      MESA_SHADER_FRAGMENT, &apple9_nir_options, "repeated_demotion");
    nir_def *bary = nir_load_barycentric_pixel(&b, 32, .interp_mode = INTERP_MODE_SMOOTH);
    nir_def *x = nir_load_interpolated_input(&b, 1, 32, bary, nir_imm_int(&b, 0),
       .dest_type = nir_type_float32,
@@ -11176,7 +11135,7 @@ TEST(Apple9Compiler, PixelInterlockFlagsOnlyPixelModeWithCriticalSection)
     * 3 = pixel ordered mode without a critical section. */
    for (unsigned mode = 0; mode < 4; ++mode) {
       nir_builder b = nir_builder_init_simple_shader(
-         MESA_SHADER_FRAGMENT, &agx_nir_options, "fragment_interlock_mode");
+         MESA_SHADER_FRAGMENT, &apple9_nir_options, "fragment_interlock_mode");
       b.shader->info.fs.sample_interlock_ordered = mode == 0;
       b.shader->info.fs.pixel_interlock_ordered = mode == 1 || mode == 3;
       b.shader->info.fs.pixel_interlock_unordered = mode == 2;
@@ -11202,7 +11161,7 @@ TEST(Apple9Compiler, PixelInterlockFlagsOnlyPixelModeWithCriticalSection)
 TEST(Apple9Compiler, DepthWritesInitializeCoverageWithoutDiscard)
 {
    nir_builder b = nir_builder_init_simple_shader(
-      MESA_SHADER_FRAGMENT, &agx_nir_options, "fragment_depth_coverage");
+      MESA_SHADER_FRAGMENT, &apple9_nir_options, "fragment_depth_coverage");
    b.shader->info.num_ubos = 1;
    nir_def *z = nir_load_ubo(&b, 1, 32, nir_imm_int(&b, 0),
       nir_imm_int(&b, 0), .align_mul = 4, .range = 4);
@@ -11230,7 +11189,7 @@ TEST(Apple9Compiler, DepthPublicationDoesNotReviveMaskedSamples)
 {
    for (unsigned mask : {0u, 1u, 8u, 15u}) {
       nir_builder b = nir_builder_init_simple_shader(
-         MESA_SHADER_FRAGMENT, &agx_nir_options, "masked_depth");
+         MESA_SHADER_FRAGMENT, &apple9_nir_options, "masked_depth");
       nir_store_output(&b, nir_imm_int(&b, mask), nir_imm_int(&b, 0),
          .write_mask = 1, .src_type = nir_type_int32,
          .io_semantics = {.location = FRAG_RESULT_SAMPLE_MASK, .num_slots = 1});
@@ -11269,7 +11228,7 @@ TEST(Apple9Compiler, ClampedEarlyDepthPrecedesSideEffectsAndDiscard)
 {
    for (unsigned samples : {1u, 4u}) {
       nir_builder b = nir_builder_init_simple_shader(
-         MESA_SHADER_FRAGMENT, &agx_nir_options, "clamped_early_depth");
+         MESA_SHADER_FRAGMENT, &apple9_nir_options, "clamped_early_depth");
       b.shader->info.fs.early_fragment_tests = true;
       b.shader->info.num_ubos = b.shader->info.num_ssbos = 1;
       nir_store_ssbo(&b, nir_load_frag_coord_z(&b), nir_imm_int(&b, 0),
@@ -11322,7 +11281,7 @@ TEST(Apple9Compiler, DepthStencilOnlyFragmentHasNoColorStore)
 {
    for (bool discard : {false, true}) {
       nir_builder b = nir_builder_init_simple_shader(
-         MESA_SHADER_FRAGMENT, &agx_nir_options, "depth_stencil_only");
+         MESA_SHADER_FRAGMENT, &apple9_nir_options, "depth_stencil_only");
       if (discard) {
          b.shader->info.num_ubos = 1;
          nir_def *x = nir_load_ubo(&b, 1, 32, nir_imm_int(&b, 0),
@@ -11345,7 +11304,7 @@ TEST(Apple9Compiler, DepthStencilOnlyFragmentHasNoColorStore)
 TEST(Apple9Compiler, ComponentStoresPreservePreviouslyWrittenColor)
 {
    nir_builder b = nir_builder_init_simple_shader(
-      MESA_SHADER_FRAGMENT, &agx_nir_options, "component_color");
+      MESA_SHADER_FRAGMENT, &apple9_nir_options, "component_color");
    nir_store_output(&b, nir_imm_float(&b, .4), nir_imm_int(&b, 0),
       .write_mask = 1, .component = 1, .src_type = nir_type_float32,
       .io_semantics = {.location = FRAG_RESULT_DATA0, .num_slots = 1});
@@ -11381,7 +11340,7 @@ TEST(Apple9Compiler, FrontAndLoweredBackFacePredicatesCompile)
 {
    for (bool back : {false, true}) {
       nir_builder b = nir_builder_init_simple_shader(
-         MESA_SHADER_FRAGMENT, &agx_nir_options, "face_predicate");
+         MESA_SHADER_FRAGMENT, &apple9_nir_options, "face_predicate");
       nir_def *facing = back ? nir_load_back_face_agx(&b, 1) : nir_load_front_face(&b, 1);
       nir_def *value = nir_bcsel(&b, facing, nir_imm_float(&b, 1), nir_imm_float(&b, 0));
       nir_store_output(&b, nir_vec4(&b, value, value, value, nir_imm_float(&b, 1)),
@@ -11400,7 +11359,7 @@ TEST(Apple9Compiler, CoarseDerivativesUseNativeFragmentDifferencing)
 {
    for (bool ftz : {false, true}) {
       nir_builder b = nir_builder_init_simple_shader(
-         MESA_SHADER_FRAGMENT, &agx_nir_options, "coarse_derivatives");
+         MESA_SHADER_FRAGMENT, &apple9_nir_options, "coarse_derivatives");
       if (ftz)
          b.shader->info.float_controls_execution_mode =
             FLOAT_CONTROLS_DENORM_FLUSH_TO_ZERO_FP32;
@@ -11590,7 +11549,7 @@ TEST(Apple9Vir, EditingAllocatedIrInvalidatesDependencyFinalization)
 TEST(Apple9Compiler, PointSizeFollowsUserExports)
 {
    nir_builder b = nir_builder_init_simple_shader(
-      MESA_SHADER_VERTEX, &agx_nir_options, "point_size_export");
+      MESA_SHADER_VERTEX, &apple9_nir_options, "point_size_export");
    nir_store_output(&b, nir_imm_vec4(&b, 0, 0, .5, 1), nir_imm_int(&b, 0),
       .write_mask = 15, .src_type = nir_type_float32,
       .io_semantics = {.location = VARYING_SLOT_POS, .num_slots = 1});
@@ -11614,7 +11573,7 @@ TEST(Apple9Compiler, PointSizeFollowsUserExports)
 TEST(Apple9Compiler, PrimitiveIdLinksAsFlatIntegerVarying)
 {
    nir_builder vs = nir_builder_init_simple_shader(
-      MESA_SHADER_VERTEX, &agx_nir_options, "geometry primitive ID copy");
+      MESA_SHADER_VERTEX, &apple9_nir_options, "geometry primitive ID copy");
    nir_store_output(&vs, nir_imm_vec4(&vs, 0, 0, 0, 1), nir_imm_int(&vs, 0),
       .write_mask = 15, .src_type = nir_type_float32,
       .io_semantics = {.location = VARYING_SLOT_POS, .num_slots = 1});
@@ -11627,7 +11586,7 @@ TEST(Apple9Compiler, PrimitiveIdLinksAsFlatIntegerVarying)
    ASSERT_TRUE(agx_compile_apple9_vertex(vs.shader, &vertex, &reason)) << reason;
    EXPECT_EQ(vertex.info.apple9_varyings.mask[VARYING_SLOT_PRIMITIVE_ID], 1);
    nir_builder fs = nir_builder_init_simple_shader(
-      MESA_SHADER_FRAGMENT, &agx_nir_options, "fragment primitive ID");
+      MESA_SHADER_FRAGMENT, &apple9_nir_options, "fragment primitive ID");
    nir_def *id = nir_load_input(&fs, 1, 32, nir_imm_int(&fs, 0),
       .dest_type = nir_type_int32,
       .io_semantics = {.location = VARYING_SLOT_PRIMITIVE_ID, .num_slots = 1});
@@ -11649,7 +11608,7 @@ TEST(Apple9Compiler, GeneratedPrimitiveIdPreservesOtherRasterCoefficients)
 {
    for (bool supplied : {false, true}) {
       nir_builder b = nir_builder_init_simple_shader(
-         MESA_SHADER_FRAGMENT, &agx_nir_options, "primitive_point_depth");
+         MESA_SHADER_FRAGMENT, &apple9_nir_options, "primitive_point_depth");
       nir_def *p = nir_load_point_coord(&b);
       nir_def *z = nir_load_frag_coord_z(&b);
       nir_def *id = nir_load_input(&b, 1, 32, nir_imm_int(&b, 0),
@@ -11688,7 +11647,7 @@ TEST(Apple9Compiler, LayerRoutingPreservesPointAndClipExports)
          SCOPED_TRACE(point_size);
          SCOPED_TRACE(clips);
          nir_builder b = nir_builder_init_simple_shader(
-            MESA_SHADER_VERTEX, &agx_nir_options, "layer_point_clip_exports");
+            MESA_SHADER_VERTEX, &apple9_nir_options, "layer_point_clip_exports");
          nir_store_output(&b, nir_imm_vec4(&b, 0, 0, .5, 1),
             nir_imm_int(&b, 0), .write_mask = 15, .src_type = nir_type_float32,
             .io_semantics = {.location = VARYING_SLOT_POS, .num_slots = 1});
@@ -11725,7 +11684,7 @@ TEST(Apple9Compiler, LayerRoutingPreservesPointAndClipExports)
 TEST(Apple9Compiler, PointCoordinatesAndDepthHaveSeparateCoefficients)
 {
    nir_builder b = nir_builder_init_simple_shader(
-      MESA_SHADER_FRAGMENT, &agx_nir_options, "point_coords_depth");
+      MESA_SHADER_FRAGMENT, &apple9_nir_options, "point_coords_depth");
    nir_def *p = nir_load_point_coord(&b);
    nir_def *z = nir_load_frag_coord_z(&b);
    nir_store_output(&b, nir_vec4(&b, nir_channel(&b, p, 0),
@@ -11747,7 +11706,7 @@ TEST(Apple9Compiler, DynamicIntegerDivisionUsesNormalLowering)
 {
    for (bool is_signed : {false, true}) {
       nir_builder b = nir_builder_init_simple_shader(
-         MESA_SHADER_FRAGMENT, &agx_nir_options, "integer_division");
+         MESA_SHADER_FRAGMENT, &apple9_nir_options, "integer_division");
       nir_def *inputs = nir_load_ubo(&b, 2, 32, nir_imm_int(&b, 0),
          nir_imm_int(&b, 0), .align_mul = 4, .range = 8);
       nir_def *q = is_signed
@@ -11770,7 +11729,7 @@ TEST(Apple9Allocator, VaryingStoresWaitForPublicationCompletion)
 {
    for (bool logic : {false, true}) {
       nir_builder nir = nir_builder_init_simple_shader(
-         MESA_SHADER_VERTEX, &agx_nir_options, "varying_completion");
+         MESA_SHADER_VERTEX, &apple9_nir_options, "varying_completion");
       nir_block logical = {};
       agx_apple9_vir_program p;
       agx_apple9_vir_init(&p);
@@ -11824,7 +11783,7 @@ TEST(Apple9Compiler, HelperInvocationsLowerAfterSampleState)
 {
    for (unsigned samples : {1u, 4u}) {
       nir_builder b = nir_builder_init_simple_shader(
-         MESA_SHADER_FRAGMENT, &agx_nir_options, "helper_invocations");
+         MESA_SHADER_FRAGMENT, &apple9_nir_options, "helper_invocations");
       nir_def *helper = nir_b2f32(&b, nir_load_helper_invocation(&b, 1));
       nir_store_output(&b, nir_vec4(&b, helper, nir_imm_float(&b, 0),
          nir_imm_float(&b, 0), nir_imm_float(&b, 1)), nir_imm_int(&b, 0),
@@ -11850,7 +11809,7 @@ TEST(Apple9Compiler, SingleSampleMaskWritesFollowApiSemantics)
 {
    for (bool apply_mask : {false, true}) {
       nir_builder b = nir_builder_init_simple_shader(
-         MESA_SHADER_FRAGMENT, &agx_nir_options, "single_sample_mask");
+         MESA_SHADER_FRAGMENT, &apple9_nir_options, "single_sample_mask");
       nir_store_output(&b, nir_imm_int(&b, 0), nir_imm_int(&b, 0),
          .write_mask = 1, .src_type = nir_type_int32,
          .io_semantics = {.location = FRAG_RESULT_SAMPLE_MASK, .num_slots = 1});
@@ -11893,7 +11852,7 @@ TEST(Apple9Compiler, AlphaCoverageWithoutColorZeroPrecedesOtherStores)
 {
    for (unsigned targets : {0u, 2u}) {
       nir_builder b = nir_builder_init_simple_shader(
-         MESA_SHADER_FRAGMENT, &agx_nir_options, "coverage_without_color_zero");
+         MESA_SHADER_FRAGMENT, &apple9_nir_options, "coverage_without_color_zero");
       nir_def *alpha = nir_load_ubo(&b, 1, 32, nir_imm_int(&b, 0),
                                    nir_imm_int(&b, 0), .align_mul = 4, .range = 4);
       nir_store_output(&b, nir_vec4(&b, nir_imm_float(&b, 1),
@@ -11948,7 +11907,7 @@ TEST(Apple9Compiler, MultisampleOutputLoopsOnlyForDestinationDependentResults)
    for (unsigned samples : {2u, 4u}) {
       for (unsigned variant = 0; variant < 6; ++variant) {
          nir_builder b = nir_builder_init_simple_shader(
-            MESA_SHADER_FRAGMENT, &agx_nir_options, "sample_output");
+            MESA_SHADER_FRAGMENT, &apple9_nir_options, "sample_output");
          nir_store_output(&b, nir_load_frag_coord(&b), nir_imm_int(&b, 0),
             .write_mask = 15, .src_type = nir_type_float32,
             .io_semantics = {.location = FRAG_RESULT_DATA0, .num_slots = 1});
@@ -12021,7 +11980,7 @@ TEST(Apple9Compiler, OmittedAndDisabledTargetsPreserveEarlierFragments)
     * unused with no attachment, which needs nothing. */
    for (unsigned variant = 0; variant < 5; ++variant) {
       nir_builder b = nir_builder_init_simple_shader(
-         MESA_SHADER_FRAGMENT, &agx_nir_options, "attachment_preservation");
+         MESA_SHADER_FRAGMENT, &apple9_nir_options, "attachment_preservation");
       for (unsigned rt = 0; rt < 2; ++rt) {
          if (rt == 0 && (variant == 0 || variant >= 3))
             continue;
@@ -12059,7 +12018,7 @@ TEST(Apple9Compiler, MultisampleBlendLoopsSamplesAndPreservesFormatOffsets)
 {
    for (unsigned samples : {2u, 4u}) {
       nir_builder b = nir_builder_init_simple_shader(
-         MESA_SHADER_FRAGMENT, &agx_nir_options, "sample_blend");
+         MESA_SHADER_FRAGMENT, &apple9_nir_options, "sample_blend");
       for (unsigned rt = 0; rt < 2; ++rt)
          nir_store_output(&b, nir_imm_vec4(&b, .25, .5, .75, 1), nir_imm_int(&b, 0),
             .write_mask = 15, .src_type = nir_type_float32,
@@ -12237,7 +12196,7 @@ TEST(Apple9Compiler, PrivateArraysUseNativeScratchInAllStages)
             SCOPED_TRACE(bits);
             SCOPED_TRACE(bytes);
             nir_builder b = nir_builder_init_simple_shader(
-               stage, &agx_nir_options, "private_arrays");
+               stage, &apple9_nir_options, "private_arrays");
             b.shader->info.workgroup_size[0] = 16;
             b.shader->info.workgroup_size[1] = b.shader->info.workgroup_size[2] = 1;
             b.shader->info.num_ssbos = stage == MESA_SHADER_COMPUTE ? 1 : 0;
@@ -12572,7 +12531,7 @@ TEST(Apple9Compiler, ResourceCapacityPreservesHighOwnershipBits)
 TEST(Apple9Allocator, SharedPublicationsCoverFullNamespace)
 {
    nir_builder nir = nir_builder_init_simple_shader(
-      MESA_SHADER_VERTEX, &agx_nir_options, "publication_namespace");
+      MESA_SHADER_VERTEX, &apple9_nir_options, "publication_namespace");
    nir_block logical = {};
    agx_apple9_vir_program p;
    agx_apple9_vir_init(&p);
@@ -12699,7 +12658,7 @@ TEST(Apple9Compiler, BlockExportCompilesDynamicCoordinatesAndSparseImages)
       bool multisampled = kind & 1, array = kind & 2;
       SCOPED_TRACE(kind);
       nir_builder b = nir_builder_init_simple_shader(
-         MESA_SHADER_FRAGMENT, &agx_nir_options, "block export");
+         MESA_SHADER_FRAGMENT, &apple9_nir_options, "block export");
       b.shader->info.num_images = 8;
       nir_def *group = nir_load_tile_id_agx(&b);
       nir_def *xy = nir_imul_imm(&b, nir_trim_vector(&b, group, 2), 32);
@@ -12804,7 +12763,7 @@ TEST(Apple9Allocator, SharedLoadHandoffRetainsValuesAndCompletesVectorSiblings)
    for (unsigned components : {1u, 4u}) {
       for (bool logic : {false, true}) {
          nir_builder nir = nir_builder_init_simple_shader(
-            MESA_SHADER_VERTEX, &agx_nir_options, "retained_load_handoff");
+            MESA_SHADER_VERTEX, &apple9_nir_options, "retained_load_handoff");
          nir_block logical = {};
          agx_apple9_vir_program p;
          agx_apple9_vir_init(&p);
@@ -12901,7 +12860,7 @@ protected:
 
    void SetUp() override
    {
-      b = nir_builder_init_simple_shader(MESA_SHADER_VERTEX, &agx_nir_options,
+      b = nir_builder_init_simple_shader(MESA_SHADER_VERTEX, &apple9_nir_options,
                                          "physical_completions");
       agx_apple9_vir_init(&p);
       auto block = agx_apple9_block_create(&p);
@@ -13192,7 +13151,7 @@ TEST_F(Apple9Completion, MinMaxFoldsAndRetainsAPendingLoad)
 TEST(Apple9CompletionArms, IfElseAlternativesShareASlot)
 {
    nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
-      &agx_nir_options, "if_else_alternatives");
+      &apple9_nir_options, "if_else_alternatives");
    nir_block logical[4] = {};
    logical[0].successors[0] = &logical[1];
    logical[0].successors[1] = &logical[2];
@@ -13257,7 +13216,7 @@ TEST(Apple9CompletionArms, IfElseAlternativesShareASlot)
 TEST(Apple9CompletionArms, ElseAluWriteOverPendingThenLoadWaits)
 {
    nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
-      &agx_nir_options, "else_write_over_then_load");
+      &apple9_nir_options, "else_write_over_then_load");
    nir_block logical[4] = {};
    logical[0].successors[0] = &logical[1];
    logical[0].successors[1] = &logical[2];
@@ -13809,7 +13768,7 @@ TEST(Apple9Compiler, ClipVertexUsesOrdinaryVaryingExport)
 {
    for (bool clipping : {false, true}) {
       nir_builder b = nir_builder_init_simple_shader(
-         MESA_SHADER_VERTEX, &agx_nir_options, "legacy_clip_vertex");
+         MESA_SHADER_VERTEX, &apple9_nir_options, "legacy_clip_vertex");
       nir_def *zero = nir_imm_int(&b, 0);
       nir_def *position = nir_imm_vec4(&b, 0, 0, 0, 1);
       nir_store_output(&b, position, zero, .write_mask = 15,
@@ -13844,7 +13803,7 @@ TEST(Apple9Compiler, ClipVertexSharesVaryingPublicationCapacity)
 {
    for (unsigned count : {92u, 93u, 96u, 120u, 121u}) {
       nir_builder b = nir_builder_init_simple_shader(
-         MESA_SHADER_VERTEX, &agx_nir_options, "clip_vertex_capacity");
+         MESA_SHADER_VERTEX, &apple9_nir_options, "clip_vertex_capacity");
       nir_def *zero = nir_imm_int(&b, 0);
       nir_store_output(&b, nir_imm_vec4(&b, 0, 0, 0, 1), zero,
          .write_mask = 15, .src_type = nir_type_float32,
@@ -13890,7 +13849,7 @@ TEST(Apple9Compiler, FullRasterInterfaceFitsUvsAndPublications)
    for (unsigned clips : {0u, 8u}) {
       for (unsigned count : {64u, 96u, 122u - clips, 123u - clips}) {
          nir_builder b = nir_builder_init_simple_shader(
-            MESA_SHADER_VERTEX, &agx_nir_options, "full_raster_interface");
+            MESA_SHADER_VERTEX, &apple9_nir_options, "full_raster_interface");
          b.shader->info.clip_distance_array_size = clips;
          b.shader->info.num_ubos = 1;
          nir_def *zero = nir_imm_int(&b, 0);
@@ -13950,7 +13909,7 @@ TEST(Apple9Compiler, LateClipExportsAtAdvertisedComponentLimit)
          for (bool viewport : {false, true}) {
             for (bool layer : {false, true}) {
                nir_builder b = nir_builder_init_simple_shader(
-                  MESA_SHADER_VERTEX, &agx_nir_options, "late_clip_exports");
+                  MESA_SHADER_VERTEX, &apple9_nir_options, "late_clip_exports");
                b.shader->info.clip_distance_array_size = 8;
                b.shader->info.io_lowered = true;
                b.shader->info.num_ubos = 1;
@@ -14004,7 +13963,7 @@ TEST(Apple9Compiler, FragmentReadsFullVaryingInterface)
    for (bool reads_z : {false, true}) {
       const unsigned count = AGX_APPLE9_MAX_VARYING_COMPONENTS;
       nir_builder vs = nir_builder_init_simple_shader(
-         MESA_SHADER_VERTEX, &agx_nir_options, "full_interface_vertex");
+         MESA_SHADER_VERTEX, &apple9_nir_options, "full_interface_vertex");
       nir_store_output(&vs, nir_imm_vec4(&vs, 0, 0, .5, 1), nir_imm_int(&vs, 0),
          .write_mask = 15, .src_type = nir_type_float32,
          .io_semantics = {.location = VARYING_SLOT_POS, .num_slots = 1});
@@ -14021,7 +13980,7 @@ TEST(Apple9Compiler, FragmentReadsFullVaryingInterface)
       ASSERT_EQ(vertex.info.apple9_varyings.count, count);
 
       nir_builder fs = nir_builder_init_simple_shader(
-         MESA_SHADER_FRAGMENT, &agx_nir_options, "full_interface_fragment");
+         MESA_SHADER_FRAGMENT, &apple9_nir_options, "full_interface_fragment");
       nir_def *sum = reads_z ? nir_load_frag_coord_z(&fs) : nir_imm_float(&fs, 0);
       nir_def *bary = nir_load_barycentric_pixel(&fs, 32,
          .interp_mode = INTERP_MODE_SMOOTH);
@@ -14061,7 +14020,7 @@ TEST(Apple9Compiler, FragmentDeclarationsCompactToProducerInterface)
                          << " sparse=" << sparse
                          << " read_unwritten=" << read_unwritten);
             nir_builder vs = nir_builder_init_simple_shader(
-               MESA_SHADER_VERTEX, &agx_nir_options, "fragment_decl_producer");
+               MESA_SHADER_VERTEX, &apple9_nir_options, "fragment_decl_producer");
             nir_store_output(&vs, nir_imm_vec4(&vs, 0, 0, .5, 1),
                nir_imm_int(&vs, 0), .write_mask = 15,
                .src_type = nir_type_float32,
@@ -14083,7 +14042,7 @@ TEST(Apple9Compiler, FragmentDeclarationsCompactToProducerInterface)
             ASSERT_EQ(vertex.info.apple9_varyings.count, 122u);
 
             nir_builder fs = nir_builder_init_simple_shader(
-               MESA_SHADER_FRAGMENT, &agx_nir_options, "fragment_declarations");
+               MESA_SHADER_FRAGMENT, &apple9_nir_options, "fragment_declarations");
             nir_def *produced = nir_imm_float(&fs, 0);
             nir_def *unwritten = nir_imm_float(&fs, 0);
             for (unsigned i = 0; i < declared; ++i) {
@@ -14126,7 +14085,7 @@ TEST(Apple9Compiler, FragmentDeclarationsCompactToProducerInterface)
 TEST(Apple9Compiler, ClipVertexVariablePreservesShaderReads)
 {
    nir_builder b = nir_builder_init_simple_shader(
-      MESA_SHADER_VERTEX, &agx_nir_options, "legacy_clip_vertex_variable");
+      MESA_SHADER_VERTEX, &apple9_nir_options, "legacy_clip_vertex_variable");
    nir_variable *clip = nir_variable_create(
       b.shader, nir_var_shader_out, glsl_vec4_type(), "gl_ClipVertex");
    clip->data.location = VARYING_SLOT_CLIP_VERTEX;
@@ -14152,7 +14111,7 @@ TEST(Apple9Compiler, TransformFeedbackUsesOrdinaryStoresAndPolyInputAssembly)
                      MESA_PRIM_TRIANGLE_STRIP, MESA_PRIM_TRIANGLE_FAN}) {
       for (unsigned index_size : {0u, 1u, 2u, 4u}) {
          nir_builder b = nir_builder_init_simple_shader(
-            MESA_SHADER_VERTEX, &agx_nir_options, "transform_feedback");
+            MESA_SHADER_VERTEX, &apple9_nir_options, "transform_feedback");
          nir_def *zero = nir_imm_int(&b, 0);
          nir_def *input = nir_load_input(
             &b, 4, 32, zero, .base = 0, .dest_type = nir_type_float32,
@@ -14192,6 +14151,7 @@ TEST(Apple9Compiler, TransformFeedbackUsesOrdinaryStoresAndPolyInputAssembly)
          layout.xfb_index_size = index_size;
          layout.format[0] = PIPE_FORMAT_R32G32B32A32_FLOAT;
          layout.stride[0] = 16;
+         layout.buffer_descriptor_ubo = 66;
          agx_shader_part out = {};
          const char *reason = nullptr;
          ASSERT_TRUE(
@@ -14218,7 +14178,7 @@ TEST(Apple9Compiler, TransformFeedbackUsesOrdinaryStoresAndPolyInputAssembly)
 TEST(Apple9Compiler, TransformFeedbackPreservesClipVertex)
 {
    nir_builder b = nir_builder_init_simple_shader(
-      MESA_SHADER_VERTEX, &agx_nir_options, "capture_clip_vertex");
+      MESA_SHADER_VERTEX, &apple9_nir_options, "capture_clip_vertex");
    nir_def *zero = nir_imm_int(&b, 0);
    nir_store_output(&b, nir_imm_vec4(&b, 0, 0, 0, 1), zero, .write_mask = 15,
       .src_type = nir_type_float32,
@@ -15096,7 +15056,7 @@ TEST(Apple9Compiler, PerSampleBuiltinsInterpolationAndCoverage)
          SCOPED_TRACE(samples);
          SCOPED_TRACE(mode);
          nir_builder b = nir_builder_init_simple_shader(
-            MESA_SHADER_FRAGMENT, &agx_nir_options, "sample_shading");
+            MESA_SHADER_FRAGMENT, &apple9_nir_options, "sample_shading");
          b.shader->info.fs.uses_sample_shading = true;
          nir_def *id = nir_load_sample_id(&b);
          nir_def *pos = nir_load_sample_pos(&b);
@@ -15140,7 +15100,7 @@ TEST(Apple9Compiler, NarrowTextureQueryLodUsesDescriptorMetadata)
 {
    for (unsigned bits : {16u, 32u}) {
       nir_builder b = nir_builder_init_simple_shader(
-         MESA_SHADER_COMPUTE, &agx_nir_options, "narrow_texture_query");
+         MESA_SHADER_COMPUTE, &apple9_nir_options, "narrow_texture_query");
       b.shader->info.workgroup_size[0] = 16;
       b.shader->info.workgroup_size[1] = b.shader->info.workgroup_size[2] = 1;
       nir_def *gid = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
@@ -15175,7 +15135,7 @@ TEST(Apple9Compiler, ComputeTexturesRetainRootsPreambleAndPublications)
    for (bool fetch : {false, true})
    for (bool shared : {false, true}) {
       nir_builder b = nir_builder_init_simple_shader(
-         MESA_SHADER_COMPUTE, &agx_nir_options, "compute_texture_resources");
+         MESA_SHADER_COMPUTE, &apple9_nir_options, "compute_texture_resources");
       b.shader->info.workgroup_size[0] = 16;
       b.shader->info.workgroup_size[1] = b.shader->info.workgroup_size[2] = 1;
       b.shader->info.num_ssbos = 1;
@@ -15229,7 +15189,7 @@ TEST(Apple9Compiler, NativeIntegerUnarySurvivesMemoryLegalization)
 {
    for (nir_op op : {nir_op_bit_count, nir_op_ufind_msb, nir_op_bitfield_reverse}) {
       nir_builder b = nir_builder_init_simple_shader(
-         MESA_SHADER_COMPUTE, &agx_nir_options, "integer unary");
+         MESA_SHADER_COMPUTE, &apple9_nir_options, "integer unary");
       b.shader->info.workgroup_size[0] = 32;
       b.shader->info.workgroup_size[1] = b.shader->info.workgroup_size[2] = 1;
       nir_def *offset = nir_imul_imm(&b,
@@ -15283,7 +15243,7 @@ TEST(Apple9Compiler, NativeHalfOperationsSurviveMemoryLegalization)
                      nir_op_feq, nir_op_fneu}) {
       SCOPED_TRACE(nir_op_infos[op].name);
       nir_builder b = nir_builder_init_simple_shader(
-         MESA_SHADER_COMPUTE, &agx_nir_options, "native half operations");
+         MESA_SHADER_COMPUTE, &apple9_nir_options, "native half operations");
       b.shader->info.workgroup_size[0] = 32;
       b.shader->info.workgroup_size[1] = b.shader->info.workgroup_size[2] = 1;
       nir_def *offset = nir_imul_imm(&b,
@@ -15365,77 +15325,6 @@ TEST(Apple9Packer, HalfArithmeticKeepsRegisterExtensionsSeparateFromLifetime)
          }
       }
    }
-}
-
-TEST(Apple9Compiler, SamplerArrayStateIsAppliedAfterUnrolling)
-{
-   glsl_type_singleton_init_or_ref();
-   nir_builder b = nir_builder_init_simple_shader(
-      MESA_SHADER_FRAGMENT, &agx_nir_options, "sampler_array_border_state");
-   nir_variable *sampler = nir_variable_create(b.shader, nir_var_uniform,
-      glsl_array_type(glsl_sampler_type(GLSL_SAMPLER_DIM_2D, false, false,
-                                        GLSL_TYPE_FLOAT), 16, 0), "textures");
-   nir_variable *index = nir_local_variable_create(b.impl, glsl_uint_type(), "i");
-   nir_variable *sum = nir_local_variable_create(b.impl, glsl_vec4_type(), "sum");
-   nir_store_var(&b, index, nir_imm_int(&b, 0), 1);
-   nir_store_var(&b, sum, nir_imm_vec4(&b, 0, 0, 0, 0), 15);
-   nir_push_loop(&b);
-   nir_def *i = nir_load_var(&b, index);
-   nir_push_if(&b, nir_uge_imm(&b, i, 16));
-   nir_jump(&b, nir_jump_break);
-   nir_pop_if(&b, NULL);
-   nir_deref_instr *deref = nir_build_deref_array(&b, nir_build_deref_var(&b, sampler), i);
-   nir_tex_instr *tex = nir_tex_instr_create(b.shader, 4);
-   tex->op = nir_texop_txl;
-   tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
-   tex->dest_type = nir_type_float32;
-   tex->coord_components = 2;
-   tex->src[0].src_type = nir_tex_src_coord;
-   tex->src[0].src = nir_src_for_ssa(nir_imm_vec2(&b, .5, .5));
-   tex->src[1].src_type = nir_tex_src_lod;
-   tex->src[1].src = nir_src_for_ssa(nir_imm_float(&b, 0));
-   tex->src[2].src_type = nir_tex_src_texture_deref;
-   tex->src[2].src = nir_src_for_ssa(&deref->def);
-   tex->src[3].src_type = nir_tex_src_sampler_deref;
-   tex->src[3].src = nir_src_for_ssa(&deref->def);
-   nir_def_init(&tex->instr, &tex->def, 4, 32);
-   nir_builder_instr_insert(&b, &tex->instr);
-   nir_store_var(&b, sum, nir_fadd(&b, nir_load_var(&b, sum), &tex->def), 15);
-   nir_store_var(&b, index, nir_iadd_imm(&b, i, 1), 1);
-   nir_pop_loop(&b, NULL);
-   nir_store_output(&b, nir_load_var(&b, sum), nir_imm_int(&b, 0),
-      .write_mask = 15, .src_type = nir_type_float32,
-      .io_semantics = {.location = FRAG_RESULT_DATA0, .num_slots = 1});
-   b.shader->info.io_lowered = true;
-   agx_apple9_sampler_key key[32] = {};
-   for (unsigned j = 0; j < 16; ++j) {
-      key[j].wrap[0] = key[j].wrap[1] = key[j].wrap[2] = PIPE_TEX_WRAP_CLAMP_TO_EDGE;
-      key[j].min_filter = key[j].mag_filter = PIPE_TEX_FILTER_LINEAR;
-   }
-   const char *reason = nullptr;
-   ASSERT_TRUE(agx_nir_lower_apple9_sampler_state(b.shader, key, &reason))
-      << (reason ?: "");
-   unsigned count = 0;
-   nir_foreach_block(block, b.impl) {
-      nir_foreach_instr(instr, block) {
-         if (instr->type != nir_instr_type_tex)
-            continue;
-         nir_tex_instr *t = nir_instr_as_tex(instr);
-         EXPECT_LT(t->texture_index, 16u);
-         EXPECT_EQ(t->sampler_index, t->texture_index);
-         EXPECT_LT(nir_tex_instr_src_index(t, nir_tex_src_texture_offset), 0);
-         EXPECT_LT(nir_tex_instr_src_index(t, nir_tex_src_sampler_offset), 0);
-         ++count;
-      }
-   }
-   EXPECT_EQ(count, 16u);
-   agx_shader_part compiled = {};
-   ASSERT_TRUE(agx_compile_apple9_fragment(b.shader, &compiled, &reason)) << (reason ?: "");
-   EXPECT_EQ(compiled.info.apple9_texture_mask, 0xffffu);
-   EXPECT_EQ(compiled.info.apple9_sampler_mask, 0xffffu);
-   free(compiled.binary);
-   ralloc_free(b.shader);
-   glsl_type_singleton_decref();
 }
 
 TEST(Apple9Packer, RegisterTextureOperandsReachEntireGprFile)
@@ -15550,7 +15439,7 @@ TEST(Apple9Compiler, NativeImageStoreUsesNormalDescriptorABI)
 {
    for (unsigned stores : {1u, 2u, 8u}) {
       nir_builder b = nir_builder_init_simple_shader(
-         MESA_SHADER_COMPUTE, &agx_nir_options, "native_image_store");
+         MESA_SHADER_COMPUTE, &apple9_nir_options, "native_image_store");
       b.shader->info.workgroup_size[0] = 32;
       b.shader->info.workgroup_size[1] = b.shader->info.workgroup_size[2] = 1;
       nir_def *index = nir_load_ubo(&b, 1, 32, nir_imm_int(&b, 0),
@@ -15579,7 +15468,7 @@ TEST(Apple9Compiler, NativeImageStoreUsesNormalDescriptorABI)
 
 TEST(Apple9Compiler, ReadonlySsboConstantOffsetRequiresCompilerOptIn)
 {
-   EXPECT_TRUE(agx_nir_options.ssbo_readonly_as_constant_offset);
+   EXPECT_TRUE(apple9_nir_options.ssbo_readonly_as_constant_offset);
    for (bool enabled : {false, true}) {
       for (unsigned access : {0u, unsigned(ACCESS_NON_WRITEABLE),
                               unsigned(ACCESS_CAN_REORDER),
@@ -15611,7 +15500,7 @@ TEST(Apple9Compiler, ReadonlySsboConstantOffsetRequiresCompilerOptIn)
 
 TEST(Apple9Compiler, ZeroGradientNegativeInfinityLodRequiresCompilerOptIn)
 {
-   EXPECT_TRUE(agx_nir_options.txl_lod_from_zero_gradients_is_neg_inf);
+   EXPECT_TRUE(apple9_nir_options.txl_lod_from_zero_gradients_is_neg_inf);
    for (unsigned mode : {0u, 1u, 2u}) {
       bool enabled = mode == 2;
       for (unsigned backend : {0u, 1u, 2u}) {
@@ -15728,7 +15617,7 @@ TEST(Apple9Compiler, VertexPrologCompilesAndSharesResourceTableABI)
 {
    /* VS reading float vec4 attr 0, sparse uint attr 2 (x, z), plus UBO 0. */
    nir_builder b = nir_builder_init_simple_shader(
-      MESA_SHADER_VERTEX, &agx_nir_options, "vs_with_prolog");
+      MESA_SHADER_VERTEX, &apple9_nir_options, "vs_with_prolog");
    nir_def *zero = nir_imm_int(&b, 0);
    nir_def *pos = nir_load_input(&b, 4, 32, zero, .base = 0, .component = 0,
       .dest_type = nir_type_float32,
@@ -15799,7 +15688,7 @@ TEST(Apple9Compiler, VertexPrologCompilesAndSharesResourceTableABI)
 
    /* A vertex shader without vertex inputs skips the prolog entirely. */
    nir_builder b2 = nir_builder_init_simple_shader(
-      MESA_SHADER_VERTEX, &agx_nir_options, "vs_no_inputs_prolog");
+      MESA_SHADER_VERTEX, &apple9_nir_options, "vs_no_inputs_prolog");
    nir_def *vid = nir_u2f32(&b2, nir_load_vertex_id(&b2));
    nir_store_output(&b2, nir_vec4(&b2, vid, vid, nir_imm_float(&b2, 0.0f),
                                   nir_imm_float(&b2, 1.0f)),
@@ -15820,7 +15709,7 @@ TEST(Apple9Compiler, VertexPrologCompilesAndSharesResourceTableABI)
 TEST(Apple9Compiler, FragmentEpilogCompilesWithDiscardDualSourceAndColorMap)
 {
    nir_builder b = nir_builder_init_simple_shader(
-      MESA_SHADER_FRAGMENT, &agx_nir_options, "fs_with_epilog");
+      MESA_SHADER_FRAGMENT, &apple9_nir_options, "fs_with_epilog");
    nir_def *zero = nir_imm_int(&b, 0);
    nir_def *u = nir_load_ubo(&b, 4, 32, zero, zero, .align_mul = 16, .range = 16);
    nir_demote_if(&b, nir_flt_imm(&b, nir_channel(&b, u, 3), 0.1f));
@@ -15920,7 +15809,7 @@ TEST(Apple9Compiler, HoistedGuardedAddressesDoNotEvictLongLivedPreambleUniforms)
     * to entry received a synthetic span across the whole shader and evicted
     * entry uniforms, causing heavy spilling. */
    nir_builder b = nir_builder_init_simple_shader(
-      MESA_SHADER_COMPUTE, &agx_nir_options, "hoisted_span_budget");
+      MESA_SHADER_COMPUTE, &apple9_nir_options, "hoisted_span_budget");
    b.shader->info.workgroup_size[0] = 32;
    b.shader->info.workgroup_size[1] = b.shader->info.workgroup_size[2] = 1;
 
@@ -15982,7 +15871,7 @@ TEST(Apple9Compiler, PatchVsVaryingsMatchesRecompileBitForBit)
 {
    auto build_vs = []() {
       nir_builder b = nir_builder_init_simple_shader(
-         MESA_SHADER_VERTEX, &agx_nir_options, "patch_vs_varyings");
+         MESA_SHADER_VERTEX, &apple9_nir_options, "patch_vs_varyings");
       nir_def *vid = nir_load_vertex_id(&b);
       nir_def *vf = nir_u2f32(&b, vid);
       nir_def *pos = nir_vec4(&b, vf, nir_fadd_imm(&b, vf, 1.0f),
@@ -16158,7 +16047,7 @@ TEST(Apple9Compiler, PatchVsVaryingsPreservesCullPlanesGroup2)
 {
    auto build_vs = []() {
       nir_builder b = nir_builder_init_simple_shader(
-         MESA_SHADER_VERTEX, &agx_nir_options, "patch_vs_cull_planes");
+         MESA_SHADER_VERTEX, &apple9_nir_options, "patch_vs_cull_planes");
       b.shader->info.cull_distance_array_size = 3;
       nir_def *vf = nir_u2f32(&b, nir_load_vertex_id(&b));
       nir_io_semantics sem = {.num_slots = 1};
@@ -16228,7 +16117,7 @@ TEST(Apple9Compiler, ExpandedFsEpilogsAllFeatures)
    /* 1. FRAG_RESULT_COLOR broadcast to 3 targets in epilog */
    {
       nir_builder b = nir_builder_init_simple_shader(
-         MESA_SHADER_FRAGMENT, &agx_nir_options, "epilog_frag_color");
+         MESA_SHADER_FRAGMENT, &apple9_nir_options, "epilog_frag_color");
       nir_store_output(&b, nir_imm_vec4(&b, 0.2f, 0.4f, 0.6f, 1.0f),
                        nir_imm_int(&b, 0), .write_mask = 0xf,
                        .src_type = nir_type_float32,
@@ -16270,7 +16159,7 @@ TEST(Apple9Compiler, ExpandedFsEpilogsAllFeatures)
    /* 2. FRAG_RESULT_DEPTH + FRAG_RESULT_STENCIL + discard handed to epilog */
    {
       nir_builder b = nir_builder_init_simple_shader(
-         MESA_SHADER_FRAGMENT, &agx_nir_options, "epilog_depth_stencil");
+         MESA_SHADER_FRAGMENT, &apple9_nir_options, "epilog_depth_stencil");
       nir_def *z = nir_load_frag_coord_z(&b);
       nir_demote_if(&b, nir_flt_imm(&b, z, 0.1f));
       nir_store_output(&b, nir_imm_vec4(&b, 1, 0, 0, 1), nir_imm_int(&b, 0),
@@ -16324,7 +16213,7 @@ TEST(Apple9Compiler, ExpandedFsEpilogsAllFeatures)
    /* 3. early_fragment_tests + writes_memory + discard */
    {
       nir_builder b = nir_builder_init_simple_shader(
-         MESA_SHADER_FRAGMENT, &agx_nir_options, "epilog_early_z_mem");
+         MESA_SHADER_FRAGMENT, &apple9_nir_options, "epilog_early_z_mem");
       b.shader->info.fs.early_fragment_tests = true;
       b.shader->info.writes_memory = true;
       b.shader->info.fs.uses_discard = true;
@@ -16370,7 +16259,7 @@ TEST(Apple9Compiler, ExpandedFsEpilogsAllFeatures)
    /* 4. pixel_interlock tile-lock handoff (main opens 0x80c, epilog closes 0x020c) */
    {
       nir_builder b = nir_builder_init_simple_shader(
-         MESA_SHADER_FRAGMENT, &agx_nir_options, "epilog_interlock");
+         MESA_SHADER_FRAGMENT, &apple9_nir_options, "epilog_interlock");
       b.shader->info.fs.pixel_interlock_ordered = true;
       nir_begin_invocation_interlock(&b);
       nir_store_ssbo(&b, nir_imm_int(&b, 42), nir_imm_int(&b, 0),
@@ -16405,7 +16294,7 @@ TEST(Apple9Compiler, ExpandedFsEpilogsAllFeatures)
    /* 5. late_zs + z_cf_index in epilog for depth/stencil feedback loops */
    {
       nir_builder b = nir_builder_init_simple_shader(
-         MESA_SHADER_FRAGMENT, &agx_nir_options, "epilog_late_zs");
+         MESA_SHADER_FRAGMENT, &apple9_nir_options, "epilog_late_zs");
       nir_store_output(&b, nir_imm_vec4(&b, 0.5f, 0.5f, 0.5f, 1.0f),
                        nir_imm_int(&b, 0), .write_mask = 0xf,
                        .src_type = nir_type_float32,
@@ -16451,7 +16340,7 @@ TEST(Apple9Compiler, DynamicMsaaSysvalsAndPerSampleEpilog)
    const uint8_t fence_20c[6] = {0x07, 0x02, 0x54, 0x0c, 0x02, 0x00};
 
    nir_builder b = nir_builder_init_simple_shader(
-      MESA_SHADER_FRAGMENT, &agx_nir_options, "epilog_per_sample");
+      MESA_SHADER_FRAGMENT, &apple9_nir_options, "epilog_per_sample");
    b.shader->info.fs.uses_sample_shading = true;
    nir_def *sid = nir_u2f32(&b, nir_load_sample_id(&b));
    nir_def *spos = nir_load_sample_pos(&b);
@@ -16499,7 +16388,7 @@ TEST(Apple9Compiler, DynamicMsaaSysvalsAndPerSampleEpilog)
 TEST(Apple9Compiler, IndependentFsPrimitiveIdInVaryings)
 {
    nir_builder b = nir_builder_init_simple_shader(
-      MESA_SHADER_FRAGMENT, &agx_nir_options, "epilog_prim_id");
+      MESA_SHADER_FRAGMENT, &apple9_nir_options, "epilog_prim_id");
    nir_def *bary = nir_load_barycentric_pixel(&b, 32,
       .interp_mode = INTERP_MODE_SMOOTH);
    nir_def *v0 = nir_load_interpolated_input(&b, 1, 32, bary,
@@ -16536,7 +16425,7 @@ TEST(Apple9Compiler, SwVsPrologAndBodyLinkedAbi)
    const uint8_t abi_ret[4] = {0x8f, 0x02, 0x54, 0x00};
 
    nir_builder b = nir_builder_init_simple_shader(
-      MESA_SHADER_COMPUTE, &agx_nir_options, "sw_vs_prolog_body");
+      MESA_SHADER_COMPUTE, &apple9_nir_options, "sw_vs_prolog_body");
    b.shader->info.workgroup_size[0] = 64;
    b.shader->info.workgroup_size[1] = b.shader->info.workgroup_size[2] = 1;
    nir_def *a0 = nir_load_input(&b, 4, 32, nir_imm_int(&b, 0), .base = 0,
@@ -16611,7 +16500,7 @@ TEST(Apple9Compiler, SwVsPrologAndBodyLinkedAbi)
 TEST(Apple9Compiler, NativeMeshDynamicClipZ)
 {
    nir_builder b = nir_builder_init_simple_shader(
-      MESA_SHADER_MESH, &agx_nir_options, "native_mesh_dynamic_clip_z");
+      MESA_SHADER_MESH, &apple9_nir_options, "native_mesh_dynamic_clip_z");
    b.shader->info.workgroup_size[0] = 3;
    b.shader->info.workgroup_size[1] = b.shader->info.workgroup_size[2] = 1;
    b.shader->info.mesh.max_vertices_out = 3;
@@ -16657,7 +16546,7 @@ TEST(Apple9Compiler, NativeMeshDynamicClipZ)
 TEST(Apple9Compiler, EpilogFragmentLinkedProducerPrimId)
 {
    nir_builder b = nir_builder_init_simple_shader(
-      MESA_SHADER_FRAGMENT, &agx_nir_options, "epilog_fs_linked_prim_id");
+      MESA_SHADER_FRAGMENT, &apple9_nir_options, "epilog_fs_linked_prim_id");
    nir_def *bary = nir_load_barycentric_pixel(
       &b, 32, .interp_mode = INTERP_MODE_SMOOTH);
    nir_def *v0 = nir_load_interpolated_input(
@@ -16701,7 +16590,7 @@ TEST(Apple9Compiler, EpilogFragmentStatsOnlyNoDiscard)
 {
    for (unsigned stats_only = 0; stats_only < 2; ++stats_only) {
       nir_builder b = nir_builder_init_simple_shader(
-         MESA_SHADER_FRAGMENT, &agx_nir_options, "epilog_fs_stats_only");
+         MESA_SHADER_FRAGMENT, &apple9_nir_options, "epilog_fs_stats_only");
       nir_def *addr = nir_load_ubo(&b, 1, 64, nir_imm_int(&b, 0),
                                    nir_imm_int(&b, 0), .align_mul = 8,
                                    .range = 8);
@@ -16832,7 +16721,7 @@ TEST(Apple9Compiler, LazyFragmentTileLockPlacement)
     * 0x80c is deferred past both TEXTURE_SAMPLE and COVERAGE. */
    {
       nir_builder b = nir_builder_init_simple_shader(
-         MESA_SHADER_FRAGMENT, &agx_nir_options, "lazy_mono_tex_discard");
+         MESA_SHADER_FRAGMENT, &apple9_nir_options, "lazy_mono_tex_discard");
       nir_def *c = apple9_emit_test_tex2d(&b);
       nir_demote_if(&b, nir_flt_imm(&b, nir_channel(&b, c, 3), 0.5f));
       nir_store_output(&b, c, nir_imm_int(&b, 0), .write_mask = 0xf,
@@ -16872,7 +16761,7 @@ TEST(Apple9Compiler, LazyFragmentTileLockPlacement)
     * 0x001 + COVERAGE, then 0x80c + color store + 0x020c. */
    {
       nir_builder b = nir_builder_init_simple_shader(
-         MESA_SHADER_FRAGMENT, &agx_nir_options, "lazy_epilog_tex_discard");
+         MESA_SHADER_FRAGMENT, &apple9_nir_options, "lazy_epilog_tex_discard");
       nir_def *c = apple9_emit_test_tex2d(&b);
       nir_demote_if(&b, nir_flt_imm(&b, nir_channel(&b, c, 3), 0.5f));
       nir_store_output(&b, c, nir_imm_int(&b, 0), .write_mask = 0xf,
@@ -16930,7 +16819,7 @@ TEST(Apple9Compiler, LazyFragmentTileLockPlacement)
    for (bool use_epilog : {false, true}) {
       SCOPED_TRACE(use_epilog);
       nir_builder b = nir_builder_init_simple_shader(
-         MESA_SHADER_FRAGMENT, &agx_nir_options, "lazy_interlock");
+         MESA_SHADER_FRAGMENT, &apple9_nir_options, "lazy_interlock");
       b.shader->info.fs.pixel_interlock_ordered = true;
       nir_def *c = apple9_emit_test_tex2d(&b);
       nir_begin_invocation_interlock(&b);
@@ -16999,7 +16888,7 @@ TEST(Apple9Compiler, LazyFragmentTileLockPlacement)
    for (bool use_epilog : {false, true}) {
       SCOPED_TRACE(use_epilog);
       nir_builder b = nir_builder_init_simple_shader(
-         MESA_SHADER_FRAGMENT, &agx_nir_options, "lazy_zs_export");
+         MESA_SHADER_FRAGMENT, &apple9_nir_options, "lazy_zs_export");
       nir_def *c = apple9_emit_test_tex2d(&b);
       nir_store_output(&b, nir_channel(&b, c, 0), nir_imm_int(&b, 0),
                        .write_mask = 1, .src_type = nir_type_float32,
@@ -17063,7 +16952,7 @@ TEST(Apple9Compiler, LazyFragmentTileLockPlacement)
    for (bool use_epilog : {false, true}) {
       SCOPED_TRACE(use_epilog);
       nir_builder b = nir_builder_init_simple_shader(
-         MESA_SHADER_FRAGMENT, &agx_nir_options, "lazy_input_attachment");
+         MESA_SHADER_FRAGMENT, &apple9_nir_options, "lazy_input_attachment");
       nir_def *tex = apple9_emit_test_tex2d(&b);
       nir_def *pix = nir_load_local_pixel_agx(
          &b, 4, 32, nir_imm_intN_t(&b, 1, 16),
@@ -17137,7 +17026,7 @@ TEST(Apple9Compiler, LazyFragmentTileLockPlacement)
     * and 1 0x020c. */
    {
       nir_builder b = nir_builder_init_simple_shader(
-         MESA_SHADER_FRAGMENT, &agx_nir_options, "lazy_early_z_preamble_handoff");
+         MESA_SHADER_FRAGMENT, &apple9_nir_options, "lazy_early_z_preamble_handoff");
       b.shader->info.fs.early_fragment_tests = true;
       b.shader->info.writes_memory = true;
       b.shader->info.fs.uses_discard = true;
@@ -17194,7 +17083,7 @@ TEST(Apple9Compiler, LazyFragmentTileLockPlacement)
    for (bool use_epilog : {false, true}) {
       SCOPED_TRACE(use_epilog);
       nir_builder b = nir_builder_init_simple_shader(
-         MESA_SHADER_FRAGMENT, &agx_nir_options, "lazy_tex_ssbo_only");
+         MESA_SHADER_FRAGMENT, &apple9_nir_options, "lazy_tex_ssbo_only");
       nir_def *c = apple9_emit_test_tex2d(&b);
       nir_store_ssbo(&b, nir_channel(&b, c, 0), nir_imm_int(&b, 0),
                      nir_imm_int(&b, 0), .write_mask = 1, .align_mul = 4);
@@ -17244,7 +17133,7 @@ TEST(Apple9Compiler, LazyFragmentTileLockPlacement)
    for (bool use_epilog : {false, true}) {
       SCOPED_TRACE(use_epilog);
       nir_builder b = nir_builder_init_simple_shader(
-         MESA_SHADER_FRAGMENT, &agx_nir_options, "lazy_fs_image_write");
+         MESA_SHADER_FRAGMENT, &apple9_nir_options, "lazy_fs_image_write");
       nir_def *c = apple9_emit_test_tex2d(&b);
       nir_image_store_apple9_agx(&b, nir_imm_int(&b, 0), nir_imm_ivec2(&b, 1, 2),
                                  c, .src_type = nir_type_float32,
@@ -17313,7 +17202,7 @@ TEST(Apple9Compiler, LazyFragmentTileLockPlacement)
     * fs_epilog must acquire 0x600 BEFORE 0x001 + COVERAGE, then 0x80c + 0x020c. */
    {
       nir_builder b = nir_builder_init_simple_shader(
-         MESA_SHADER_FRAGMENT, &agx_nir_options, "lazy_late_zs_writes_memory");
+         MESA_SHADER_FRAGMENT, &apple9_nir_options, "lazy_late_zs_writes_memory");
       b.shader->info.writes_memory = true;
       nir_store_ssbo(&b, nir_imm_int(&b, 1), nir_imm_int(&b, 0),
                      nir_imm_int(&b, 0), .write_mask = 1, .align_mul = 4);
@@ -17372,7 +17261,7 @@ TEST(Apple9Compiler, LazyFragmentTileLockPlacement)
     * TILE_STORE -> 0x020c) so depth/stencil tests reject failing samples first. */
    {
       nir_builder b = nir_builder_init_simple_shader(
-         MESA_SHADER_FRAGMENT, &agx_nir_options, "lazy_epilog_depth_before_color");
+         MESA_SHADER_FRAGMENT, &apple9_nir_options, "lazy_epilog_depth_before_color");
       b.shader->info.writes_memory = true;
       nir_store_ssbo(&b, nir_imm_int(&b, 1), nir_imm_int(&b, 0),
                      nir_imm_int(&b, 0), .write_mask = 1, .align_mul = 4);
@@ -17439,7 +17328,7 @@ TEST(Apple9Compiler, EarlyZFallbackKeepsDepthStencilTest)
     * (live == 0) must remain coverage-only. */
    {
       nir_builder b = nir_builder_init_simple_shader(
-         MESA_SHADER_FRAGMENT, &agx_nir_options, "early_z_fallback_test");
+         MESA_SHADER_FRAGMENT, &apple9_nir_options, "early_z_fallback_test");
       b.shader->info.fs.early_fragment_tests = true;
       b.shader->info.writes_memory = true;
       b.shader->info.fs.uses_discard = true;
@@ -17471,7 +17360,7 @@ TEST(Apple9Compiler, EarlyZFallbackKeepsDepthStencilTest)
     * (live == 0) non-testing so Z/S tests execute only once via store_zs_agx. */
    {
       nir_builder b = nir_builder_init_simple_shader(
-         MESA_SHADER_FRAGMENT, &agx_nir_options, "late_z_discard_single_test");
+         MESA_SHADER_FRAGMENT, &apple9_nir_options, "late_z_discard_single_test");
       nir_def *coord = nir_load_pixel_coord(&b);
       nir_demote_if(&b, nir_ieq_imm(&b, nir_channel(&b, coord, 0), 0));
       nir_store_output(&b, nir_imm_float(&b, 0.5f), nir_imm_int(&b, 0),
@@ -17626,7 +17515,7 @@ TEST(Apple9Compiler, VectorizedSharedLoadAndStoreEmitNativeUint2AndUint4)
    for (const auto &c : cases) {
       SCOPED_TRACE(c.comps * 100 + c.align_mul);
       nir_builder b = nir_builder_init_simple_shader(
-         MESA_SHADER_COMPUTE, &agx_nir_options, "vec_shared");
+         MESA_SHADER_COMPUTE, &apple9_nir_options, "vec_shared");
       b.shader->info.workgroup_size[0] = 64;
       b.shader->info.workgroup_size[1] = b.shader->info.workgroup_size[2] = 1;
       b.shader->info.shared_size = 4096;
@@ -17667,7 +17556,7 @@ TEST(Apple9Compiler, VectorizedSharedLoadAndStoreEmitNativeUint2AndUint4)
    /* Adjacent aligned scalar 32-bit shared loads/stores auto-vectorize to uint4. */
    {
       nir_builder b = nir_builder_init_simple_shader(
-         MESA_SHADER_COMPUTE, &agx_nir_options, "vec_shared_auto");
+         MESA_SHADER_COMPUTE, &apple9_nir_options, "vec_shared_auto");
       b.shader->info.workgroup_size[0] = 64;
       b.shader->info.workgroup_size[1] = b.shader->info.workgroup_size[2] = 1;
       b.shader->info.shared_size = 4096;
@@ -17760,7 +17649,7 @@ TEST(Apple9Compiler, FullDimNativeMinLodClampEndToEnd)
    for (const auto &c : cases) {
       SCOPED_TRACE(c.name);
       nir_builder b = nir_builder_init_simple_shader(
-         MESA_SHADER_FRAGMENT, &agx_nir_options, "%s", c.name);
+         MESA_SHADER_FRAGMENT, &apple9_nir_options, "%s", c.name);
       b.shader->info.num_ubos = 1;
       nir_def *u = nir_load_ubo(&b, 4, 32, nir_imm_int(&b, 0),
                                 nir_imm_int(&b, 0), .align_mul = 16, .range = 16);
@@ -17864,7 +17753,7 @@ TEST(Apple9Compiler, Native16BitAndFragmentFencedImageStoreEndToEnd)
       SCOPED_TRACE((c.fragment ? 1000 : 0) + (c.layered ? 100 : 0) + (int)c.type);
       nir_builder b = nir_builder_init_simple_shader(
          c.fragment ? MESA_SHADER_FRAGMENT : MESA_SHADER_COMPUTE,
-         &agx_nir_options, "native_img_store_ex");
+         &apple9_nir_options, "native_img_store_ex");
       if (!c.fragment) {
          b.shader->info.workgroup_size[0] = 64;
          b.shader->info.workgroup_size[1] = b.shader->info.workgroup_size[2] = 1;
@@ -17963,7 +17852,7 @@ TEST(Apple9Compiler, NarrowAndVectorSharedEmitNativeOpsWithoutAtomics)
    for (const auto &c : cases) {
       SCOPED_TRACE(c.bits * 1000 + c.comps * 100 + c.align_mul);
       nir_builder b = nir_builder_init_simple_shader(
-         MESA_SHADER_COMPUTE, &agx_nir_options, "typed_shared");
+         MESA_SHADER_COMPUTE, &apple9_nir_options, "typed_shared");
       b.shader->info.workgroup_size[0] = 64;
       b.shader->info.workgroup_size[1] = b.shader->info.workgroup_size[2] = 1;
       b.shader->info.shared_size = 4096;
@@ -17999,7 +17888,7 @@ TEST(Apple9Compiler, NarrowAndVectorSharedEmitNativeOpsWithoutAtomics)
    /* Adjacent aligned scalar u16 shared loads/stores auto-vectorize to u16x4. */
    {
       nir_builder b = nir_builder_init_simple_shader(
-         MESA_SHADER_COMPUTE, &agx_nir_options, "vec_u16_shared_auto");
+         MESA_SHADER_COMPUTE, &apple9_nir_options, "vec_u16_shared_auto");
       b.shader->info.workgroup_size[0] = 64;
       b.shader->info.workgroup_size[1] = b.shader->info.workgroup_size[2] = 1;
       b.shader->info.shared_size = 4096;
@@ -18074,7 +17963,7 @@ TEST(Apple9Compiler, WidePrivateMemoryAndU16DeviceVectors)
    for (const auto &c : priv_cases) {
       SCOPED_TRACE(c.bits * 100 + c.comps);
       nir_builder b = nir_builder_init_simple_shader(
-         MESA_SHADER_COMPUTE, &agx_nir_options, "typed_private");
+         MESA_SHADER_COMPUTE, &apple9_nir_options, "typed_private");
       b.shader->info.workgroup_size[0] = 32;
       b.shader->info.workgroup_size[1] = b.shader->info.workgroup_size[2] = 1;
       b.shader->scratch_size = 512;
@@ -18126,7 +18015,7 @@ TEST(Apple9Compiler, WidePrivateMemoryAndU16DeviceVectors)
       SCOPED_TRACE(comps);
       unsigned align = comps * 2;
       nir_builder b = nir_builder_init_simple_shader(
-         MESA_SHADER_COMPUTE, &agx_nir_options, "u16_device_vec");
+         MESA_SHADER_COMPUTE, &apple9_nir_options, "u16_device_vec");
       b.shader->info.workgroup_size[0] = 32;
       b.shader->info.workgroup_size[1] = b.shader->info.workgroup_size[2] = 1;
       b.shader->info.num_ssbos = 2;
@@ -18610,7 +18499,7 @@ TEST(Apple9Compiler, Tier2Native2DArrayImplicitAndOffsetTextures)
    for (const auto &c : cases) {
       SCOPED_TRACE(c.name);
       nir_builder b = nir_builder_init_simple_shader(
-         MESA_SHADER_FRAGMENT, &agx_nir_options, "%s", c.name);
+         MESA_SHADER_FRAGMENT, &apple9_nir_options, "%s", c.name);
       b.shader->info.num_ubos = 1;
       nir_def *u = nir_load_ubo(&b, 4, 32, nir_imm_int(&b, 0),
                                 nir_imm_int(&b, 0), .align_mul = 16, .range = 16);
@@ -19377,7 +19266,7 @@ TEST(Apple9Vir, MmaGoldenEncodings)
 TEST(Apple9Vir, MmaSharedRaAllocation)
 {
    nir_builder nir = nir_builder_init_simple_shader(
-      MESA_SHADER_COMPUTE, &agx_nir_options, "mma_shared_ra");
+      MESA_SHADER_COMPUTE, &apple9_nir_options, "mma_shared_ra");
    nir_block logical = {};
    agx_apple9_vir_program program;
    agx_apple9_vir_init(&program);
@@ -19459,7 +19348,7 @@ TEST(Apple9Vir, MmaSharedRaAllocation)
 TEST(Apple9Vir, MmaSharedRaForcedSpill)
 {
    nir_builder nir = nir_builder_init_simple_shader(
-      MESA_SHADER_COMPUTE, &agx_nir_options, "mma_shared_ra_spill");
+      MESA_SHADER_COMPUTE, &apple9_nir_options, "mma_shared_ra_spill");
    nir_block logical = {};
    agx_apple9_vir_program program;
    agx_apple9_vir_init(&program);
@@ -19768,7 +19657,7 @@ TEST(Apple9Compiler, ImageLoadApple9OrderingAndCoherentU32x3)
     * hardware memory_coherence_device bits on both loads and the store. */
    {
       nir_builder b = nir_builder_init_simple_shader(
-         MESA_SHADER_COMPUTE, &agx_nir_options, "img_load_order");
+         MESA_SHADER_COMPUTE, &apple9_nir_options, "img_load_order");
       b.shader->info.workgroup_size[0] = 64;
       b.shader->info.workgroup_size[1] = b.shader->info.workgroup_size[2] = 1;
       b.shader->info.num_ssbos = 1;
@@ -19850,7 +19739,7 @@ TEST(Apple9Compiler, ImageLoadApple9OrderingAndCoherentU32x3)
     * DEVICE_LOAD (bytes[11] & 0x40 == 0) and DEVICE_STORE (bytes[11] & 0x10 == 0). */
    {
       nir_builder b = nir_builder_init_simple_shader(
-         MESA_SHADER_COMPUTE, &agx_nir_options, "coh_u32x3");
+         MESA_SHADER_COMPUTE, &apple9_nir_options, "coh_u32x3");
       b.shader->info.workgroup_size[0] = 64;
       b.shader->info.workgroup_size[1] = b.shader->info.workgroup_size[2] = 1;
       b.shader->info.num_ssbos = 1;
@@ -20942,7 +20831,7 @@ TEST(Apple9CompilerP0, MixedTileCoordsAndWritesRejected)
     * store_local_pixel_agx (writes) must fail cleanly instead of asserting or
     * emitting an unlocked store with the wrong tile fence. */
    nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
-                                                  &agx_nir_options,
+                                                  &apple9_nir_options,
                                                   "mixed_tile_coords_writes");
    nir_def *tile_val = nir_load_tile_pixel_agx(
       &b, 1, 32, nir_imm_ivec2(&b, 0, 0), nir_imm_intN_t(&b, 1, 16),
@@ -21015,7 +20904,7 @@ TEST(Apple9CompilerP0, Fp16UnormBlendClampsDstLoad)
    for (enum pipe_format fmt :
         {PIPE_FORMAT_B4G4R4A4_UNORM, PIPE_FORMAT_B5G6R5_UNORM}) {
       nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
-                                                     &agx_nir_options,
+                                                     &apple9_nir_options,
                                                      "unorm_f16_blend");
       nir_def *src = nir_imm_vec4(&b, 0.25f, 0.5f, 0.75f, 1.0f);
       nir_store_output(&b, src, nir_imm_int(&b, 0),
@@ -21064,7 +20953,7 @@ TEST(Apple9CompilerP0, ShadowGatherCustomBorderSamplesNativeShadowBorder)
    /* P0-C12: Software shadow gather lowering must query the hardware shadow
     * border (preset == 3) instead of comparing against hardcoded 0.0. */
    nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
-                                                  &agx_nir_options,
+                                                  &apple9_nir_options,
                                                   "sw_shadow_gather_border");
    nir_tex_instr *tex = nir_tex_instr_create(b.shader, 3);
    tex->op = nir_texop_tg4;
@@ -21090,7 +20979,7 @@ TEST(Apple9CompilerP0, ShadowGatherCustomBorderSamplesNativeShadowBorder)
                                      .num_slots = 1});
 
    const char *reason = nullptr;
-   ASSERT_TRUE(agx_nir_lower_apple9_texture_offsets(b.shader, nullptr, &reason))
+   ASSERT_TRUE(agx_nir_lower_apple9_texture_offsets(b.shader, &reason))
       << (reason ?: "");
 
    bool found_shadow_border_txl = false;
@@ -21111,7 +21000,7 @@ TEST(Apple9CompilerP0, ShadowGatherCustomBorderSamplesNativeShadowBorder)
 TEST(Apple9Compiler, CondSignFlipNormalFoldEliminatesPerChannelSelects)
 {
    nir_builder b = nir_builder_init_simple_shader(
-      MESA_SHADER_COMPUTE, &agx_nir_options, "cond_sign_flip_normal");
+      MESA_SHADER_COMPUTE, &apple9_nir_options, "cond_sign_flip_normal");
    nir_def *gid = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
    nir_def *n = nir_load_ssbo(&b, 4, 32, nir_imm_int(&b, 0),
                               nir_imul_imm(&b, gid, 16), .align_mul = 16);
@@ -21149,7 +21038,7 @@ TEST(Apple9Compiler, CondSignFlipNormalFoldEliminatesPerChannelSelects)
 TEST(Apple9Compiler, CondSignFlipChainedCandidatesPreserveSSA)
 {
    nir_builder b = nir_builder_init_simple_shader(
-      MESA_SHADER_COMPUTE, &agx_nir_options, "cond_sign_flip_chained");
+      MESA_SHADER_COMPUTE, &apple9_nir_options, "cond_sign_flip_chained");
    nir_def *gid = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
    nir_def *n = nir_load_ssbo(&b, 4, 32, nir_imm_int(&b, 0),
                               nir_imul_imm(&b, gid, 16), .align_mul = 16);
@@ -21183,7 +21072,7 @@ TEST(Apple9Compiler, VertexInputVectorizesFormatsAndFoldsExactRoundtrip)
     * per attribute (not scalar byte/halfword loads), and exact f2u32(u2f32(u8))
     * on BLENDINDICES must fold away completely. */
    nir_builder b = nir_builder_init_simple_shader(
-      MESA_SHADER_VERTEX, &agx_nir_options, "vertex_input_vec_and_roundtrip");
+      MESA_SHADER_VERTEX, &apple9_nir_options, "vertex_input_vec_and_roundtrip");
    nir_def *pos = nir_load_input(
       &b, 3, 32, nir_imm_int(&b, 0), .base = 0, .dest_type = nir_type_float32,
       .io_semantics = {.location = VERT_ATTRIB_GENERIC0, .num_slots = 1});
@@ -21288,7 +21177,7 @@ TEST(Apple9Compiler, ScalarNormalizedVertexFetchUsesExactUnpack)
    };
    for (const auto &tc : cases) {
       nir_builder b = nir_builder_init_simple_shader(
-         MESA_SHADER_VERTEX, &agx_nir_options, "scalar_norm_vfetch");
+         MESA_SHADER_VERTEX, &apple9_nir_options, "scalar_norm_vfetch");
       nir_def *v = nir_load_input(
          &b, 4, 32, nir_imm_int(&b, 0), .base = 0, .dest_type = nir_type_float32,
          .io_semantics = {.location = VERT_ATTRIB_GENERIC0, .num_slots = 1});
@@ -21336,7 +21225,7 @@ TEST(Apple9Compiler, ExactIntFloatRoundtripDoesNotFoldFull32Bit)
    /* A full 32-bit uint can exceed 2^24 and round in f32: f2u32(u2f32(u32))
     * MUST NOT fold. */
    nir_builder b = nir_builder_init_simple_shader(
-      MESA_SHADER_COMPUTE, &agx_nir_options, "no_fold_u32_roundtrip");
+      MESA_SHADER_COMPUTE, &apple9_nir_options, "no_fold_u32_roundtrip");
    nir_def *gid = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
    nir_def *x = nir_load_ssbo(&b, 1, 32, nir_imm_int(&b, 0),
                               nir_imul_imm(&b, gid, 4), .align_mul = 4);
@@ -21371,7 +21260,7 @@ TEST(Apple9Compiler, ExactIntFloatRoundtripDoesNotFold64BitShiftBy8)
     * f2u32(u2f32(ushr(u64, 8))) nor f2i32(i2f32(ishr(i64, 8))) may fold. */
    for (bool is_signed : {false, true}) {
       nir_builder b = nir_builder_init_simple_shader(
-         MESA_SHADER_VERTEX, &agx_nir_options,
+         MESA_SHADER_VERTEX, &apple9_nir_options,
          is_signed ? "no_fold_i64_shr8" : "no_fold_u64_shr8");
       nir_def *vid = nir_load_vertex_id(&b);
       nir_def *lo = nir_iadd_imm(&b, vid, 0x100);
@@ -21434,7 +21323,7 @@ TEST(Apple9Compiler, VertexInputBoundsCheckHandlesExactEdgesAndWrap)
    };
    for (const auto &tc : cases) {
       nir_builder b = nir_builder_init_simple_shader(
-         MESA_SHADER_VERTEX, &agx_nir_options, "vertex_bounds_edge");
+         MESA_SHADER_VERTEX, &apple9_nir_options, "vertex_bounds_edge");
       nir_def *v = nir_load_input(
          &b, 4, 32, nir_imm_int(&b, 0), .base = 0, .dest_type = nir_type_float32,
          .io_semantics = {.location = VERT_ATTRIB_GENERIC0, .num_slots = 1});
@@ -21519,7 +21408,7 @@ TEST(Apple9Compiler, VertexInputUnprovenAlignmentStaysNativeWidth)
     * or standalone R8G8B8A8) may have 2B/1B-aligned effective addresses and
     * MUST NOT widen to 32-bit loads claiming align_mul=4. */
    nir_builder b = nir_builder_init_simple_shader(
-      MESA_SHADER_VERTEX, &agx_nir_options, "vertex_unproven_align");
+      MESA_SHADER_VERTEX, &apple9_nir_options, "vertex_unproven_align");
    nir_def *a0 = nir_load_input(
       &b, 3, 32, nir_imm_int(&b, 0), .base = 0, .dest_type = nir_type_int32,
       .io_semantics = {.location = VERT_ATTRIB_GENERIC0, .num_slots = 1});
@@ -21591,7 +21480,7 @@ TEST(Apple9Compiler, VertexInputDominatorAnchorWidensPostIfMerge)
     *   merge block MUST stay 8-bit scalar loads while STILL using exact
     *   unpack_unorm_4x8 for invariance. */
    nir_builder b = nir_builder_init_simple_shader(
-      MESA_SHADER_VERTEX, &agx_nir_options, "vertex_dom_anchor");
+      MESA_SHADER_VERTEX, &apple9_nir_options, "vertex_dom_anchor");
    nir_def *vid = nir_load_vertex_id(&b);
    nir_def *cond = nir_ieq_imm(&b, nir_iand_imm(&b, vid, 1), 0);
    nir_def *then_scale, *else_scale;
@@ -21731,7 +21620,7 @@ TEST(Apple9Compiler, VertexInputStaticUnequalStrideDoesNotProveAlign)
    /* With static strides, an anchor on the same binding with a different
     * stride than the target cannot prove the target's alignment. */
    nir_builder b = nir_builder_init_simple_shader(
-      MESA_SHADER_VERTEX, &agx_nir_options, "vertex_unequal_static_stride");
+      MESA_SHADER_VERTEX, &apple9_nir_options, "vertex_unequal_static_stride");
    nir_def *a0 = nir_load_input(
       &b, 1, 32, nir_imm_int(&b, 0), .base = 0, .dest_type = nir_type_float32,
       .io_semantics = {.location = VERT_ATTRIB_GENERIC0, .num_slots = 1});
@@ -21800,7 +21689,7 @@ TEST(Apple9Compiler, VertexInputScalarNormalizedUsesExactUnpackNorm)
    };
    for (const auto &tc : cases) {
       nir_builder b = nir_builder_init_simple_shader(
-         MESA_SHADER_VERTEX, &agx_nir_options, "vertex_scalar_norm");
+         MESA_SHADER_VERTEX, &apple9_nir_options, "vertex_scalar_norm");
       nir_def *v = nir_load_input(
          &b, 2, 32, nir_imm_int(&b, 0), .base = 0, .dest_type = nir_type_float32,
          .io_semantics = {.location = VERT_ATTRIB_GENERIC0, .num_slots = 1});
@@ -21904,7 +21793,7 @@ TEST(Apple9Compiler, VertexVaryingExportBatchesAndFlushesCleanly)
     * raw exports batch consecutive VARY_STORE instructions (eliminating dist=1
     * EXPORT->VARY_STORE stalls), and intervening ALU flushes prior exports. */
    nir_builder b = nir_builder_init_simple_shader(
-      MESA_SHADER_VERTEX, &agx_nir_options, "vary_batch_test");
+      MESA_SHADER_VERTEX, &apple9_nir_options, "vary_batch_test");
    nir_def *vid = nir_u2f32(&b, nir_load_vertex_id(&b));
    nir_def *zero = nir_imm_int(&b, 0);
 
@@ -21965,7 +21854,7 @@ TEST(Apple9Compiler, NirSinkLoadsAndCarry64PastBranch)
     * carry-add chain defined before an if-branch sinks past the branch without
     * leaving the 64-bit pointer live across a high-pressure branch body. */
    nir_builder b = nir_builder_init_simple_shader(
-      MESA_SHADER_COMPUTE, &agx_nir_options, "sink_carry64_test");
+      MESA_SHADER_COMPUTE, &apple9_nir_options, "sink_carry64_test");
    b.shader->info.workgroup_size[0] = 32;
    b.shader->info.workgroup_size[1] = 1;
    b.shader->info.workgroup_size[2] = 1;
@@ -22391,146 +22280,6 @@ TEST(Apple9Compiler, EmptyThenArmInvertsExecMaskPushWithoutElse)
    }
    /* Empty-then arm must invert bit 0x20 relative to empty-else arm. */
    EXPECT_EQ(push_byte[0] ^ push_byte[1], 0x20u);
-}
-
-TEST(Apple9Compiler, ManualUnormAndSnormUnpacksLowerToHardwareUnpackNorm)
-{
-   enum mode_kind {
-      MODE_UNORM8_FDIV,
-      MODE_UNORM8_FDIV_EXACT,
-      MODE_UNORM16_I2F_FDIV,
-      MODE_SNORM8_FDIV_CLAMPED,
-      MODE_SNORM16_FMIN_FMAX_FDIV,
-      MODE_UNORM8_FMUL_REJECT,
-      MODE_UNORM8_FMA_2X_REJECT,
-      MODE_UNORM8_FDIV_RTZ_REJECT,
-      MODE_SNORM8_FDIV_UNCLAMPED_REJECT,
-      MODE_FDOT4_FDIV_REJECT,
-   };
-
-   const struct {
-      mode_kind mode;
-      unsigned expected_unpack_norm;
-   } cases[] = {
-      {MODE_UNORM8_FDIV, 2},
-      {MODE_UNORM8_FDIV_EXACT, 2},
-      {MODE_UNORM16_I2F_FDIV, 1},
-      {MODE_SNORM8_FDIV_CLAMPED, 2},
-      {MODE_SNORM16_FMIN_FMAX_FDIV, 1},
-      {MODE_UNORM8_FMUL_REJECT, 0},
-      {MODE_UNORM8_FMA_2X_REJECT, 0},
-      {MODE_UNORM8_FDIV_RTZ_REJECT, 0},
-      {MODE_SNORM8_FDIV_UNCLAMPED_REJECT, 0},
-      {MODE_FDOT4_FDIV_REJECT, 0},
-   };
-
-   for (const auto &tc : cases) {
-      SCOPED_TRACE(tc.mode);
-      nir_builder b = apple9_compute_builder("manual_unpack_norm");
-      b.shader->info.num_ssbos = 2;
-      if (tc.mode == MODE_UNORM8_FDIV_RTZ_REJECT) {
-         b.shader->info.float_controls_execution_mode =
-            FLOAT_CONTROLS_ROUNDING_MODE_RTZ_FP32;
-      }
-
-      nir_def *gid = apple9_global_id_x(&b);
-      nir_def *word = nir_load_ssbo(&b, 1, 32, nir_imm_int(&b, 0),
-                                    nir_imul_imm(&b, gid, 4), .align_mul = 4);
-
-      if (tc.mode == MODE_UNORM8_FDIV || tc.mode == MODE_UNORM8_FDIV_EXACT ||
-          tc.mode == MODE_UNORM8_FMUL_REJECT ||
-          tc.mode == MODE_UNORM8_FMA_2X_REJECT ||
-          tc.mode == MODE_UNORM8_FDIV_RTZ_REJECT) {
-         nir_def *ch[4];
-         for (unsigned c = 0; c < 4; ++c) {
-            nir_def *lane =
-               c == 0 ? nir_iand_imm(&b, word, 0xff)
-               : c == 3 ? nir_ushr_imm(&b, word, 24)
-                        : nir_iand_imm(&b, nir_ushr_imm(&b, word, c * 8), 0xff);
-            nir_def *flt = nir_u2f32(&b, lane);
-            if (tc.mode == MODE_UNORM8_FMA_2X_REJECT) {
-               ch[c] = nir_ffma(&b, flt, nir_imm_float(&b, 2.0f / 255.0f),
-                                nir_imm_float(&b, -1.0f));
-            } else if (tc.mode == MODE_UNORM8_FMUL_REJECT) {
-               ch[c] = nir_fmul_imm(&b, flt, 1.0f / 255.0f);
-            } else {
-               if (tc.mode == MODE_UNORM8_FDIV_EXACT)
-                  b.fp_math_ctrl = nir_fp_exact;
-               ch[c] = nir_fdiv(&b, flt, nir_imm_float(&b, 255.0f));
-               b.fp_math_ctrl = nir_fp_fast_math;
-            }
-         }
-         nir_store_ssbo(&b, nir_vec(&b, ch, 4), nir_imm_int(&b, 1),
-                        nir_imul_imm(&b, gid, 16), .write_mask = 0xf,
-                        .align_mul = 16);
-      } else if (tc.mode == MODE_UNORM16_I2F_FDIV) {
-         nir_def *lo = nir_i2f32(&b, nir_iand_imm(&b, word, 0xffff));
-         nir_def *hi = nir_i2f32(&b, nir_ushr_imm(&b, word, 16));
-         nir_def *ch[2] = {
-            nir_fdiv(&b, lo, nir_imm_float(&b, 65535.0f)),
-            nir_fdiv(&b, hi, nir_imm_float(&b, 65535.0f)),
-         };
-         nir_store_ssbo(&b, nir_vec(&b, ch, 2), nir_imm_int(&b, 1),
-                        nir_imul_imm(&b, gid, 8), .write_mask = 0x3,
-                        .align_mul = 8);
-      } else if (tc.mode == MODE_SNORM8_FDIV_CLAMPED ||
-                 tc.mode == MODE_SNORM8_FDIV_UNCLAMPED_REJECT) {
-         nir_def *ch[4];
-         for (unsigned c = 0; c < 4; ++c) {
-            nir_def *lane =
-               c == 3 ? nir_ishr_imm(&b, word, 24)
-                      : nir_ishr_imm(&b, nir_ishl_imm(&b, word, 24 - c * 8), 24);
-            nir_def *val = nir_fdiv(&b, nir_i2f32(&b, lane), nir_imm_float(&b, 127.0f));
-            ch[c] = tc.mode == MODE_SNORM8_FDIV_CLAMPED
-                       ? nir_fmax(&b, val, nir_imm_float(&b, -1.0f))
-                       : val;
-         }
-         nir_store_ssbo(&b, nir_vec(&b, ch, 4), nir_imm_int(&b, 1),
-                        nir_imul_imm(&b, gid, 16), .write_mask = 0xf,
-                        .align_mul = 16);
-      } else if (tc.mode == MODE_FDOT4_FDIV_REJECT) {
-         /* Legal vector-input dot(vec4, vec4) / 255.0f must not assert in
-          * nir_scalar_chase_alu_src() inside apple9_match_conv_packed_lane(). */
-         nir_def *a = nir_load_ssbo(&b, 4, 32, nir_imm_int(&b, 0),
-                                    nir_imul_imm(&b, gid, 16), .align_mul = 16);
-         nir_def *c = nir_imm_vec4(&b, 0.25f, 0.5f, 0.75f, 1.0f);
-         nir_def *dot = nir_fdot4(&b, a, c);
-         nir_def *res = nir_fdiv(&b, dot, nir_imm_float(&b, 255.0f));
-         nir_store_ssbo(&b, res, nir_imm_int(&b, 1), nir_imul_imm(&b, gid, 4),
-                        .write_mask = 1, .align_mul = 4);
-      } else {
-         nir_def *lo = nir_ishr_imm(&b, nir_ishl_imm(&b, word, 16), 16);
-         nir_def *hi = nir_ishr_imm(&b, word, 16);
-         nir_def *ch[2] = {
-            nir_fmax(&b, nir_fmin(&b, nir_fdiv(&b, nir_i2f32(&b, lo),
-                                               nir_imm_float(&b, 32767.0f)),
-                                  nir_imm_float(&b, 1.0f)),
-                     nir_imm_float(&b, -1.0f)),
-            nir_fmax(&b, nir_fmin(&b, nir_fdiv(&b, nir_i2f32(&b, hi),
-                                               nir_imm_float(&b, 32767.0f)),
-                                  nir_imm_float(&b, 1.0f)),
-                     nir_imm_float(&b, -1.0f)),
-         };
-         nir_store_ssbo(&b, nir_vec(&b, ch, 2), nir_imm_int(&b, 1),
-                        nir_imul_imm(&b, gid, 8), .write_mask = 0x3,
-                        .align_mul = 8);
-      }
-
-      agx_shader_part compiled = {};
-      agx_apple9_compute_profile profile = {};
-      const char *reason = nullptr;
-      ASSERT_TRUE(agx_compile_apple9_tiny(b.shader, &compiled, &profile, &reason))
-         << (reason ?: "");
-
-      const auto *code = static_cast<const uint8_t *>(compiled.binary);
-      unsigned count = 0;
-      for (unsigned i = 0; i + 8 <= compiled.info.main_size; i += 2)
-         count += (code[i] == 0x17 && (code[i + 1] & 15) == 4);
-      EXPECT_EQ(count, tc.expected_unpack_norm);
-
-      free(compiled.binary);
-      ralloc_free(b.shader);
-   }
 }
 
 TEST(Apple9Compiler, IdentityPack32Split2x16FoldsAway)

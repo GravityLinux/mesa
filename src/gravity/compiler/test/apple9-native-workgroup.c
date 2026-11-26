@@ -88,7 +88,7 @@ static nir_shader *
 source(bool object, unsigned x, unsigned y, unsigned z, bool probe)
 {
    nir_builder b = nir_builder_init_simple_shader(
-      object ? MESA_SHADER_TASK : MESA_SHADER_MESH, &agx_nir_options,
+      object ? MESA_SHADER_TASK : MESA_SHADER_MESH, &apple9_nir_options,
       "native_workgroup_fixture");
    b.shader->info.workgroup_size[0] = x;
    b.shader->info.workgroup_size[1] = y;

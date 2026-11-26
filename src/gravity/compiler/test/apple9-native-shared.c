@@ -31,7 +31,7 @@ source(unsigned x, unsigned y, unsigned z, unsigned bytes,
 {
    unsigned total = x * y * z;
    nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_MESH,
-      &agx_nir_options, "native mesh shared/output allocation");
+      &apple9_nir_options, "native mesh shared/output allocation");
    nir_shader *nir = b.shader;
    nir->info.workgroup_size[0] = x;
    nir->info.workgroup_size[1] = y;

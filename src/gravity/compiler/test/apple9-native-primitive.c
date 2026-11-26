@@ -13,7 +13,7 @@ static nir_shader *
 source(unsigned threads, unsigned builtin, bool collision)
 {
    nir_builder b = nir_builder_init_simple_shader(
-      MESA_SHADER_MESH, &agx_nir_options, "primitive flat broadcast");
+      MESA_SHADER_MESH, &apple9_nir_options, "primitive flat broadcast");
    b.shader->info.workgroup_size[0] = threads;
    b.shader->info.workgroup_size[1] = b.shader->info.workgroup_size[2] = 1;
    b.shader->info.mesh.max_vertices_out = 3;

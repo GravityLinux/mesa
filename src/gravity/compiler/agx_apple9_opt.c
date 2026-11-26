@@ -1779,10 +1779,3 @@ cleanup:
    free(replacement);
    return success;
 }
-
-
-bool
-agx_apple9_optimize_vir(struct agx_apple9_vir_program *p)
-{
-   return agx_apple9_optimize_vir_with_constants(p, NULL);
-}

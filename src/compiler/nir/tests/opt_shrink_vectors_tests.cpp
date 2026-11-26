@@ -577,3 +577,50 @@ TEST_F(nir_opt_shrink_vectors_test, opt_shrink_phis_loop_phi_out)
    ASSERT_FALSE(nir_opt_shrink_vectors(b->shader, true));
    ASSERT_TRUE(phi_def->num_components == 4);
 }
+
+TEST_F(nir_opt_shrink_vectors_test, opt_shrink_vectors_volatile_load)
+{
+   nir_def *addr = nir_imm_int64(b, 0x1000);
+   nir_def *load = nir_load_global(b, 4, 32, addr);
+   nir_intrinsic_instr *intr = nir_def_as_intrinsic(load);
+   nir_intrinsic_set_access(intr, ACCESS_VOLATILE);
+   nir_intrinsic_set_align(intr, 16, 0);
+
+   /* Only lane 2 is used, but volatile loads must not be narrowed or shifted. */
+   nir_store_var(b, out_var, nir_channel(b, load, 2), 1);
+
+   nir_validate_shader(b->shader, NULL);
+   ASSERT_FALSE(nir_opt_shrink_vectors(b->shader, true));
+   nir_validate_shader(b->shader, NULL);
+
+   EXPECT_EQ(load->num_components, 4u);
+   EXPECT_EQ(intr->num_components, 4u);
+   EXPECT_EQ(nir_intrinsic_align_mul(intr), 16u);
+   EXPECT_EQ(nir_intrinsic_align_offset(intr), 0u);
+   EXPECT_EQ(intr->src[0].ssa, addr);
+}
+
+TEST_F(nir_opt_shrink_vectors_test, opt_shrink_vectors_vec8_load_bounds)
+{
+   nir_def *addr = nir_imm_int64(b, 0x1000);
+   nir_def *load = nir_load_global(b, 8, 32, addr);
+   nir_intrinsic_instr *intr = nir_def_as_intrinsic(load);
+   nir_intrinsic_set_align(intr, 32, 0);
+
+   /* Using lanes 2..7 spans 6 components; rounding back up to vec8 after
+    * shifting the base address by 2 lanes would read past the original extent. */
+   nir_def *sum = nir_channel(b, load, 2);
+   for (unsigned c = 3; c < 8; ++c)
+      sum = nir_iadd(b, sum, nir_channel(b, load, c));
+   nir_store_var(b, out_var, sum, 1);
+
+   nir_validate_shader(b->shader, NULL);
+   ASSERT_FALSE(nir_opt_shrink_vectors(b->shader, true));
+   nir_validate_shader(b->shader, NULL);
+
+   EXPECT_EQ(load->num_components, 8u);
+   EXPECT_EQ(intr->num_components, 8u);
+   EXPECT_EQ(nir_intrinsic_align_mul(intr), 32u);
+   EXPECT_EQ(nir_intrinsic_align_offset(intr), 0u);
+   EXPECT_EQ(intr->src[0].ssa, addr);
+}

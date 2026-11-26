@@ -148,9 +148,11 @@ bool apple9_ra_spill(struct agx_apple9_vir_program *program,
  * (in power-of-two aligned 32-bit GPR units, excluding RA_MEM and publication
  * values). Useful for verifying the spiller post-condition (demand <= k).
  */
+#ifdef APPLE9_RA_VALIDATE
 unsigned apple9_ra_spill_calc_gpr_demand(
    const struct agx_apple9_vir_program *program,
    const struct apple9_ra_spill_state *state);
+#endif
 
 /*
  * Native VIR Braun SSA repair over agx_apple9_block logical CFG.
@@ -186,34 +188,6 @@ unsigned apple9_ra_spill_base_words(
  */
 unsigned apple9_ra_spill_scratch_bytes(
    const struct agx_apple9_vir_program *program, unsigned frame_words);
-
-/* Opaque interference graph for RA_MEM SSA values. */
-struct apple9_ra_spill_interference;
-
-/*
- * Build interference graph over all RA_MEM SSA values while program is in SSA.
- * Returns NULL if there are no RA_MEM values (or > 4096 dense bound).
- */
-struct apple9_ra_spill_interference *
-apple9_ra_spill_coalesce_prepare(const struct agx_apple9_vir_program *program,
-                                 const struct apple9_ra_spill_state *state);
-
-void apple9_ra_spill_coalesce_destroy(struct apple9_ra_spill_interference *g);
-
-/*
- * Bounded DSATUR spill-home recoloring against an existing RA_MEM assignment:
- * - mem_slot[v] holds each RA_MEM value's assigned 32-bit invocation-frame
- *   word slot (>= apple9_ra_spill_base_words(program)), length >= value_count.
- * - *frame_words holds the current spill-region high-water mark in 32-bit
- *   words (including atomic base offset); updated on success.
- * - If contraction cannot fit within *frame_words, leaves mem_slot[] and
- *   *frame_words unchanged and returns false.
- */
-bool apple9_ra_spill_coalesce_apply(
-   const struct agx_apple9_vir_program *program,
-   const struct apple9_ra_spill_state *state,
-   struct apple9_ra_spill_interference *g,
-   uint32_t *mem_slot, unsigned *frame_words);
 
 /*
  * Direct DSATUR spill-home coloring from scratch (no prior assignment needed):

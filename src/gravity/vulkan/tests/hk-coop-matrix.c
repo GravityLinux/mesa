@@ -15,7 +15,7 @@ static bool
 struct_wrapped_16x16_mixed_and_volatile(void)
 {
    nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
-                              &agx_nir_options, "coop_matrix_struct_16x16");
+                              &apple9_nir_options, "coop_matrix_struct_16x16");
    b.shader->info.cs.has_cooperative_matrix = true;
    b.shader->info.workgroup_size[0] = 32;
    b.shader->info.workgroup_size[1] = 1;
@@ -179,7 +179,7 @@ static bool
 unused_volatile_load_and_dead_16x16_local(void)
 {
    nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
-                              &agx_nir_options, "coop_matrix_volatile_unused");
+                              &apple9_nir_options, "coop_matrix_volatile_unused");
    b.shader->info.cs.has_cooperative_matrix = true;
    b.shader->info.workgroup_size[0] = 32;
    b.shader->info.workgroup_size[1] = 1;
@@ -233,7 +233,7 @@ unused_volatile_load_and_dead_16x16_local(void)
    /* Unused 16x16 local alone must report progress when cleaned up. */
    {
       nir_builder b2 = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
-                                 &agx_nir_options, "coop_matrix_dead_only");
+                                 &apple9_nir_options, "coop_matrix_dead_only");
       b2.shader->info.cs.has_cooperative_matrix = true;
       b2.shader->info.workgroup_size[0] = 32;
       b2.shader->info.workgroup_size[1] = 1;
@@ -248,7 +248,7 @@ unused_volatile_load_and_dead_16x16_local(void)
    /* Recursive DCE (nir_instr_free_and_dce) must also preserve ACCESS_VOLATILE. */
    {
       nir_builder b3 = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
-                                 &agx_nir_options, "coop_matrix_free_and_dce");
+                                 &apple9_nir_options, "coop_matrix_free_and_dce");
       nir_deref_instr *p = nir_build_deref_cast(
          &b3, nir_imm_int64(&b3, 0x20000), nir_var_mem_global,
          glsl_scalar_type(GLSL_TYPE_UINT), 4);
@@ -278,7 +278,7 @@ static bool
 large_64bit_stride_no_wrap(void)
 {
    nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
-                              &agx_nir_options, "coop_matrix_large_stride");
+                              &apple9_nir_options, "coop_matrix_large_stride");
    b.shader->info.cs.has_cooperative_matrix = true;
    b.shader->info.workgroup_size[0] = 32;
    b.shader->info.workgroup_size[1] = 1;
@@ -377,7 +377,7 @@ static bool
 bfloat16_muladd_and_convert(void)
 {
    nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
-                              &agx_nir_options, "coop_matrix_bf16");
+                              &apple9_nir_options, "coop_matrix_bf16");
    b.shader->info.cs.has_cooperative_matrix = true;
    b.shader->info.workgroup_size[0] = 32;
    b.shader->info.workgroup_size[1] = 1;

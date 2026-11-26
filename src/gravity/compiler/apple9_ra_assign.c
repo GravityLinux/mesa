@@ -4691,8 +4691,6 @@ apple9_ra_allocate_native(struct agx_apple9_vir_program *program,
    if (!opts.skip_schedule) {
       struct apple9_ra_sched_options sched_opts = {
          .latency = opts.latency_schedule,
-         .pressure_slack = opts.pressure_slack,
-         .auto_tier_slack = opts.auto_tier_slack,
          .rejected_pressure_increase = 0,
          .liveness_out = &liveness,
       };

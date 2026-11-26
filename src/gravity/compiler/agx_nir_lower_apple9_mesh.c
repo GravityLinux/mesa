@@ -685,7 +685,7 @@ agx_nir_mask_apple9_mesh_body(nir_shader *nir,
 
    /* Flatten the physical launch without changing the application's 3D IDs,
     * GlobalInvocationID, WorkgroupSize, or subgroup count. Because
-    * agx_nir_options.has_cs_global_id is true, nir_lower_compute_system_values
+    * apple9_nir_options.has_cs_global_id is true, nir_lower_compute_system_values
     * leaves load_global_invocation_id intact, which would read the physical
     * launch stride instead of the logical workgroup size. */
    nir_lower_system_values(nir);

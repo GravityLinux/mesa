@@ -46,16 +46,10 @@ struct apple9_ra_liveness_info {
 
 /* Tuning options for the native VIR pressure / latency / resource scheduler. */
 struct apple9_ra_sched_options {
-   /* Enable latency-hiding scheduling using apple9_ra_dependency_delay().
-    * When false, optimizes strictly for minimum 32-bit GPR register pressure. */
+   /* Enable tier-aware latency-hiding scheduling using
+    * apple9_ra_dependency_delay(). When false, optimizes strictly for minimum
+    * 32-bit GPR register pressure. */
    bool latency;
-   /* Maximum allowed peak 32-bit GPR pressure increase (in 32-bit GPR units)
-    * when hiding latency stalls. Ignored when !latency. */
-   unsigned pressure_slack;
-   /* Automatically derive per-block occupancy-tier slack from exact post-DCE
-    * CFG liveness and avoid overriding lower-stall schedules for intra-tier
-    * 1-GPR savings. */
-   bool auto_tier_slack;
    /* Output: largest peak 32-bit GPR pressure increase rejected across blocks. */
    unsigned rejected_pressure_increase;
    /* Optional output: when non-NULL, transfers ownership of the post-schedule
@@ -125,7 +119,6 @@ bool apple9_ra_liveness(struct agx_apple9_vir_program *p,
                         struct apple9_ra_liveness_info *out);
 
 /* Native VIR intra-block pressure / latency / resource DAG scheduler. */
-bool apple9_ra_pressure_schedule(struct agx_apple9_vir_program *p);
 bool apple9_ra_pressure_schedule_opts(struct agx_apple9_vir_program *p,
                                       struct apple9_ra_sched_options *opts);
 

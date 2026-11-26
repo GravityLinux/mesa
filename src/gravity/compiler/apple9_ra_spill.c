@@ -545,6 +545,7 @@ vir_compute_liveness(struct agx_apple9_vir_program *program,
    return true;
 }
 
+#ifdef APPLE9_RA_VALIDATE
 unsigned
 apple9_ra_spill_calc_gpr_demand(const struct agx_apple9_vir_program *program,
                                 const struct apple9_ra_spill_state *state)
@@ -662,6 +663,7 @@ apple9_ra_spill_calc_gpr_demand(const struct agx_apple9_vir_program *program,
    ralloc_free(memctx);
    return peak;
 }
+#endif
 
 /* -------------------------------------------------------------------------
  * Next-use map (sparse hash_table_u64, O(live variables))

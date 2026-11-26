@@ -1279,7 +1279,6 @@ TEST_F(Apple9RaAssignTest, ForceSpillWithLatencyScheduleAndCosting)
    opts.force_spill = true;
    opts.cost_register_constraints = true;
    opts.latency_schedule = true;
-   opts.pressure_slack = 4;
    apple9_ra_assign_result res = {};
    ASSERT_TRUE(apple9_ra_allocate_native(&p, &opts, &res))
       << (res.error ? res.error : "");

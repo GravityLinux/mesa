@@ -13,7 +13,7 @@ static nir_shader *
 consumer(void)
 {
    nir_builder b = nir_builder_init_simple_shader(
-      MESA_SHADER_MESH, &agx_nir_options, "task bridge ownership");
+      MESA_SHADER_MESH, &apple9_nir_options, "task bridge ownership");
    b.shader->info.io_lowered = true;
    b.shader->info.workgroup_size[0] = b.shader->info.workgroup_size[1] = 2;
    b.shader->info.workgroup_size[2] = 1;
@@ -154,7 +154,7 @@ bounds(void)
 {
    for (unsigned c = 0; c < 6; ++c) {
       nir_builder b = nir_builder_init_simple_shader(
-         MESA_SHADER_TASK, &agx_nir_options, "task child bounds");
+         MESA_SHADER_TASK, &apple9_nir_options, "task child bounds");
       b.shader->info.workgroup_size[0] = 32;
       b.shader->info.workgroup_size[1] = b.shader->info.workgroup_size[2] = 1;
       b.shader->info.max_subgroup_size = b.shader->info.min_subgroup_size = 32;

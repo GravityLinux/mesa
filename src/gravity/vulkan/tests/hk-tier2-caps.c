@@ -147,7 +147,7 @@ static int
 test_subgroup_rotate_compile(void)
 {
    nir_builder b = nir_builder_init_simple_shader(
-      MESA_SHADER_COMPUTE, &agx_nir_options, "subgroup_rotate_test");
+      MESA_SHADER_COMPUTE, &apple9_nir_options, "subgroup_rotate_test");
    b.shader->info.workgroup_size[0] = 32;
    b.shader->info.workgroup_size[1] = 1;
    b.shader->info.workgroup_size[2] = 1;

@@ -47,7 +47,7 @@ static nir_shader *
 source(unsigned max_v, unsigned max_p, unsigned logical)
 {
    nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_MESH,
-      &agx_nir_options, "native line publication");
+      &apple9_nir_options, "native line publication");
    nir_shader *nir = b.shader;
    nir->info.io_lowered = true;
    nir->info.workgroup_size[0] = logical;

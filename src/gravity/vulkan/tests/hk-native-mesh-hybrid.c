@@ -135,7 +135,7 @@ static nir_shader *
 source(bool fragment, unsigned vertices, unsigned primitives)
 {
    nir_builder b = nir_builder_init_simple_shader(
-      fragment ? MESA_SHADER_FRAGMENT : MESA_SHADER_MESH, &agx_nir_options,
+      fragment ? MESA_SHADER_FRAGMENT : MESA_SHADER_MESH, &apple9_nir_options,
       "hybrid ownership");
    b.shader->info.io_lowered = true;
    if (fragment) {
@@ -351,7 +351,7 @@ compile_native_only(struct hk_device *dev, bool reject, unsigned failure)
 static nir_shader *
 gs_source(mesa_shader_stage stage, unsigned vertices)
 {
-   nir_builder b = nir_builder_init_simple_shader(stage, &agx_nir_options,
+   nir_builder b = nir_builder_init_simple_shader(stage, &apple9_nir_options,
                                                   "native GS ownership");
    b.shader->info.io_lowered = true;
    if (stage == MESA_SHADER_GEOMETRY) {
@@ -490,7 +490,7 @@ tess_source(mesa_shader_stage stage, unsigned vertices)
 {
    if (stage == MESA_SHADER_VERTEX || stage == MESA_SHADER_FRAGMENT)
       return gs_source(stage, 0);
-   nir_builder b = nir_builder_init_simple_shader(stage, &agx_nir_options,
+   nir_builder b = nir_builder_init_simple_shader(stage, &apple9_nir_options,
                                                   "native TES ownership");
    b.shader->info.io_lowered = true;
    if (stage == MESA_SHADER_TESS_CTRL) {
@@ -708,7 +708,7 @@ check_tess_vbo_pack_pairing(struct hk_device *dev)
       /* VS: attr 0 = POS (float4), attr 1..4 = narrow norm vec4. */
       {
          nir_builder b = nir_builder_init_simple_shader(
-            MESA_SHADER_VERTEX, &agx_nir_options, "vbo_pair_vs");
+            MESA_SHADER_VERTEX, &apple9_nir_options, "vbo_pair_vs");
          b.shader->info.io_lowered = true;
          nir_def *z = nir_imm_int(&b, 0);
          nir_def *p = nir_load_input(
@@ -733,7 +733,7 @@ check_tess_vbo_pack_pairing(struct hk_device *dev)
       /* TCS: pcp=1 passthrough. */
       {
          nir_builder b = nir_builder_init_simple_shader(
-            MESA_SHADER_TESS_CTRL, &agx_nir_options, "vbo_pair_tcs");
+            MESA_SHADER_TESS_CTRL, &apple9_nir_options, "vbo_pair_tcs");
          b.shader->info.io_lowered = true;
          b.shader->info.tess.tcs_vertices_out = 1;
          nir_def *inv = nir_load_invocation_id(&b);
@@ -772,7 +772,7 @@ check_tess_vbo_pack_pairing(struct hk_device *dev)
       /* TES: 4 passthrough vec4s (VAR0..3) + 5 smooth tess-coord vec4s (VAR4..8). */
       {
          nir_builder b = nir_builder_init_simple_shader(
-            MESA_SHADER_TESS_EVAL, &agx_nir_options, "vbo_pair_tes");
+            MESA_SHADER_TESS_EVAL, &apple9_nir_options, "vbo_pair_tes");
          b.shader->info.io_lowered = true;
          b.shader->info.tess._primitive_mode = TESS_PRIMITIVE_QUADS;
          b.shader->info.tess.spacing = TESS_SPACING_EQUAL;
@@ -815,7 +815,7 @@ check_tess_vbo_pack_pairing(struct hk_device *dev)
       /* FS: sums all 9 vec4 smooth varyings. */
       {
          nir_builder b = nir_builder_init_simple_shader(
-            MESA_SHADER_FRAGMENT, &agx_nir_options, "vbo_pair_fs");
+            MESA_SHADER_FRAGMENT, &apple9_nir_options, "vbo_pair_fs");
          b.shader->info.io_lowered = true;
          nir_def *bary =
             nir_load_barycentric_pixel(&b, 32, .interp_mode = INTERP_MODE_SMOOTH);

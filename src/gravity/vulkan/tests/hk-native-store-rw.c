@@ -263,7 +263,7 @@ build_storage_shader_bits(mesa_shader_stage stage, enum glsl_sampler_dim dim,
                           bool array, enum pipe_format format,
                           nir_alu_type src_type, bool do_store, bool do_load)
 {
-   nir_builder b = nir_builder_init_simple_shader(stage, &agx_nir_options,
+   nir_builder b = nir_builder_init_simple_shader(stage, &apple9_nir_options,
                                                   "storage_test");
    b.shader->info.internal = false;
    if (stage == MESA_SHADER_COMPUTE) {
@@ -477,7 +477,7 @@ test_branchless_storage_and_tbuf(void)
     *    uniform if (size == 12), with 0 nested bounds branches around txf. */
    {
       nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
-                                                     &agx_nir_options, "tbuf");
+                                                     &apple9_nir_options, "tbuf");
       b.shader->info.internal = false;
       b.shader->info.workgroup_size[0] = 64;
       b.shader->info.workgroup_size[1] = b.shader->info.workgroup_size[2] = 1;
@@ -629,7 +629,7 @@ static nir_shader *
 build_simple_vs(void)
 {
    nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_VERTEX,
-                                                  &agx_nir_options, "gpl_vs");
+                                                  &apple9_nir_options, "gpl_vs");
    b.shader->info.io_lowered = true;
    nir_store_output(&b, nir_imm_vec4(&b, 0.0f, 0.0f, 0.5f, 1.0f),
                     nir_imm_int(&b, 0), .write_mask = 0xf,
@@ -784,7 +784,7 @@ test_soft_fault_ssbo_and_4b_vectorize(void)
     * 2) high constant UBO offsets (>255) share one usub_sat(bound, offs_imm)
     * across all vector components. */
    nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
-                                                  &agx_nir_options,
+                                                  &apple9_nir_options,
                                                   "soft_fault_ssbo");
    nir_def *base = nir_imm_int64(&b, 0x100000);
    nir_def *dyn_off = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
@@ -843,7 +843,7 @@ test_soft_fault_ssbo_and_4b_vectorize(void)
 
    /* Case A: potential 32-bit wrap at x and iadd(x, 4) stays unmerged. */
    nir_builder wb = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
-                                                   &agx_nir_options,
+                                                   &apple9_nir_options,
                                                    "bounded_wrap_no_merge");
    nir_def *wbase = nir_imm_int64(&wb, 0x100000);
    nir_def *wx = nir_channel(&wb, nir_load_global_invocation_id(&wb, 32), 0);
@@ -874,7 +874,7 @@ test_soft_fault_ssbo_and_4b_vectorize(void)
 
    /* Case B: safe 4B-aligned u32 pair at offsets 4 and 8 merges into vec2. */
    nir_builder mb = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
-                                                   &agx_nir_options,
+                                                   &apple9_nir_options,
                                                    "bounded_4b_u32_merge");
    nir_def *mbase = nir_imm_int64(&mb, 0x100000);
    nir_def *mbound = nir_load_global_constant(&mb, 1, 32, nir_imm_int64(&mb, 0x20000),
@@ -905,7 +905,7 @@ test_soft_fault_ssbo_and_4b_vectorize(void)
 
    /* Case C: narrow u16 at byte 4 + u16vec3 at byte 6 MUST NOT widen to 32-bit. */
    nir_builder nb = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
-                                                   &agx_nir_options,
+                                                   &apple9_nir_options,
                                                    "bounded_u16_no_widen");
    nir_def *nbase = nir_imm_int64(&nb, 0x100000);
    nir_def *nbound = nir_imm_int(&nb, 6);
@@ -937,7 +937,7 @@ test_soft_fault_ssbo_and_4b_vectorize(void)
     * u8vec3@0 + u8vec3@3 (bound=3) must stay 8-bit, and u32@0 + u16vec2@4
     * (bound=6) must not widen the u16vec2 into a 32-bit robustness unit. */
    nir_builder b8 = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
-                                                   &agx_nir_options,
+                                                   &apple9_nir_options,
                                                    "bounded_u8vec3_no_widen");
    nir_def *b8_base = nir_imm_int64(&b8, 0x100000);
    nir_def *b8_bound = nir_imm_int(&b8, 3);
@@ -964,7 +964,7 @@ test_soft_fault_ssbo_and_4b_vectorize(void)
    ralloc_free(b8.shader);
 
    nir_builder b32_16 = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
-                                                       &agx_nir_options,
+                                                       &apple9_nir_options,
                                                        "bounded_u32_u16vec2_no_widen");
    nir_def *m32_base = nir_imm_int64(&b32_16, 0x100000);
    nir_def *m32_bound = nir_imm_int(&b32_16, 6);
@@ -1002,7 +1002,7 @@ test_soft_fault_ssbo_and_4b_vectorize(void)
     * 0xfffffffc (+4 -> 0) and MUST NOT merge, while 16*i + 4 vec2/vec3 (4+12<=16)
     * is provably wrap-free and DOES merge into vec3. */
    nir_builder s20 = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
-                                                    &agx_nir_options,
+                                                    &apple9_nir_options,
                                                     "bounded_stride20_no_merge");
    nir_def *s20_base = nir_imm_int64(&s20, 0x100000);
    nir_def *s20_i = nir_channel(&s20, nir_load_global_invocation_id(&s20, 32), 0);
@@ -1034,7 +1034,7 @@ test_soft_fault_ssbo_and_4b_vectorize(void)
    ralloc_free(s20.shader);
 
    nir_builder s16 = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
-                                                    &agx_nir_options,
+                                                    &apple9_nir_options,
                                                     "bounded_stride16_off4_merge");
    nir_def *s16_base = nir_imm_int64(&s16, 0x100000);
    nir_def *s16_i = nir_channel(&s16, nir_load_global_invocation_id(&s16, 32), 0);
@@ -1069,7 +1069,7 @@ test_soft_fault_ssbo_and_4b_vectorize(void)
 
    /* 32*i + 4 vec4 (4 + 16 <= 32) is provably wrap-free and merges into vec4. */
    nir_builder s32 = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
-                                                    &agx_nir_options,
+                                                    &apple9_nir_options,
                                                     "bounded_stride32_off4_vec4");
    nir_def *s32_base = nir_imm_int64(&s32, 0x100000);
    nir_def *s32_i = nir_channel(&s32, nir_load_global_invocation_id(&s32, 32), 0);
@@ -1108,7 +1108,7 @@ test_soft_fault_ssbo_and_4b_vectorize(void)
     * 0xfffffff8. */
    {
       nir_builder ib = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
-                                                      &agx_nir_options,
+                                                      &apple9_nir_options,
                                                       "bounded_iand_residue_vec2");
       nir_def *ibase = nir_imm_int64(&ib, 0x100000);
       nir_def *ii = nir_channel(&ib, nir_load_global_invocation_id(&ib, 32), 0);
@@ -1141,7 +1141,7 @@ test_soft_fault_ssbo_and_4b_vectorize(void)
 
       /* Same (16*i + 8) & ~3 for vec3 (8+12=20 > 16): MUST NOT merge to vec3. */
       nir_builder ib3 = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
-                                                       &agx_nir_options,
+                                                       &apple9_nir_options,
                                                        "bounded_iand_residue_no_vec3");
       nir_def *i3base = nir_imm_int64(&ib3, 0x100000);
       nir_def *i3i = nir_channel(&ib3, nir_load_global_invocation_id(&ib3, 32), 0);
@@ -1181,7 +1181,7 @@ test_soft_fault_ssbo_and_4b_vectorize(void)
     * merges into vec4. */
    {
       nir_builder ub = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
-                                                      &agx_nir_options,
+                                                      &apple9_nir_options,
                                                       "bounded_umin_stride20_vec4");
       nir_def *ubase = nir_imm_int64(&ub, 0x100000);
       nir_def *ui = nir_channel(&ub, nir_load_global_invocation_id(&ub, 32), 0);
@@ -1231,7 +1231,7 @@ test_soft_fault_ssbo_and_4b_vectorize(void)
          .images = VK_PIPELINE_ROBUSTNESS_IMAGE_BEHAVIOR_DISABLED_EXT,
       };
       nir_builder mb2 = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
-                                                       &agx_nir_options,
+                                                       &apple9_nir_options,
                                                        "mutable_ubo_robust_vec4");
       nir_def *idx = nir_channel(&mb2, nir_load_global_invocation_id(&mb2, 32), 0);
       nir_def *res = nir_vulkan_resource_index(&mb2, 4, 32, nir_imm_int(&mb2, 0),
@@ -1292,7 +1292,7 @@ test_coalesced_lazy_image_fences(void)
    /* 4 back-to-back imageStores followed by 1 imageLoad must coalesce into
     * ONE fence_image_write + ONE fence_tex_invalidate pair (instead of 4x). */
    nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
-                                                  &agx_nir_options,
+                                                  &apple9_nir_options,
                                                   "coalesced_4_stores");
    b.shader->info.internal = false;
    b.shader->info.workgroup_size[0] = 64;
@@ -1348,7 +1348,7 @@ test_coalesced_lazy_image_fences(void)
     * so the backend emits workgroup-scoped 0x0e51 + 0x0ed1 without an extra
     * eager per-store fence pair. */
    nir_builder wb = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
-                                                   &agx_nir_options,
+                                                   &apple9_nir_options,
                                                    "workgroup_image_barrier");
    wb.shader->info.internal = false;
    wb.shader->info.workgroup_size[0] = 64;
@@ -1400,7 +1400,7 @@ test_coalesced_lazy_image_fences(void)
     * no global image fallback exists, so nir_var_mem_global must NOT be added
     * (no extra 0x0885 barrier). */
    nir_builder pb = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
-                                                   &agx_nir_options,
+                                                   &apple9_nir_options,
                                                    "pure_native_wg_img_barrier");
    pb.shader->info.internal = false;
    pb.shader->info.workgroup_size[0] = 64;
@@ -1444,7 +1444,7 @@ test_coalesced_lazy_image_fences(void)
     * imageStore and imageLoad drains PBE before the barrier and MUST STILL
     * emit fence_tex_invalidate before the subsequent imageLoad. */
    nir_builder db = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
-                                                   &agx_nir_options,
+                                                   &apple9_nir_options,
                                                    "device_ssbo_barrier_tex_inv");
    db.shader->info.internal = false;
    db.shader->info.workgroup_size[0] = 64;
@@ -1482,7 +1482,7 @@ test_coalesced_lazy_image_fences(void)
     * both fence_image_write and fence_tex_invalidate before post-loop load. */
    for (unsigned nested = 0; nested < 2; ++nested) {
       nir_builder lb = nir_builder_init_simple_shader(
-         MESA_SHADER_COMPUTE, &agx_nir_options,
+         MESA_SHADER_COMPUTE, &apple9_nir_options,
          nested ? "nested_loop_break_fence" : "direct_loop_break_fence");
       lb.shader->info.internal = false;
       lb.shader->info.workgroup_size[0] = 64;
@@ -1559,7 +1559,7 @@ test_coalesced_lazy_image_fences(void)
     * memory_coherence_device bits + immediate PBE drain (0x0650), with ZERO
     * global fallback stores and non-CSEable image_load_apple9_agx ordering. */
    nir_builder gb = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
-                                                   &agx_nir_options,
+                                                   &apple9_nir_options,
                                                    "native_coherent_rw_and_nocse");
    gb.shader->info.internal = false;
    gb.shader->info.workgroup_size[0] = 64;
@@ -1609,7 +1609,7 @@ test_coalesced_lazy_image_fences(void)
     * store sets memory_coherence_device without an eager 0x0650 PBE drain
     * (coalesced lazy fences drain before barriers/atomics/reads), 0 global stores. */
    nir_builder sb = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
-                                                   &agx_nir_options,
+                                                   &apple9_nir_options,
                                                    "store_only_native_then_coherent");
    sb.shader->info.internal = false;
    sb.shader->info.workgroup_size[0] = 64;
@@ -1641,7 +1641,7 @@ test_coalesced_lazy_image_fences(void)
    /* Volatile store MUST still emit an immediate fence_image_write (0x0650). */
    {
       nir_builder vsb = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
-                                                       &agx_nir_options,
+                                                       &apple9_nir_options,
                                                        "store_only_volatile");
       vsb.shader->info.internal = false;
       vsb.shader->info.workgroup_size[0] = 64;
@@ -1674,7 +1674,7 @@ test_coalesced_lazy_image_fences(void)
     *    2D store stays non-coherent. */
    {
       nir_builder pb2 = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
-                                                       &agx_nir_options,
+                                                       &apple9_nir_options,
                                                        "atomic_same_class_may_alias");
       pb2.shader->info.internal = false;
       pb2.shader->info.workgroup_size[0] = 64;
@@ -1713,7 +1713,7 @@ test_coalesced_lazy_image_fences(void)
       const struct glsl_type *img2d_type =
          glsl_image_type(GLSL_SAMPLER_DIM_2D, false, GLSL_TYPE_UINT);
       nir_builder db2 = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
-                                                       &agx_nir_options,
+                                                       &apple9_nir_options,
                                                        "atomic_deref_restrict_disjoint");
       db2.shader->info.internal = false;
       db2.shader->info.workgroup_size[0] = 64;
@@ -1756,7 +1756,7 @@ test_coalesced_lazy_image_fences(void)
    }
    {
       nir_builder icb = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
-                                                       &agx_nir_options,
+                                                       &apple9_nir_options,
                                                        "atomic_1d_vs_2d_disjoint");
       icb.shader->info.internal = false;
       icb.shader->info.workgroup_size[0] = 64;
@@ -1790,7 +1790,7 @@ test_coalesced_lazy_image_fences(void)
     * 5) MS atomic CANNOT alias single-sample 2D image -> stays non-coherent. */
    {
       nir_builder btb = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
-                                                       &agx_nir_options,
+                                                       &apple9_nir_options,
                                                        "atomic_buf_may_alias_linear_2d");
       btb.shader->info.internal = false;
       btb.shader->info.workgroup_size[0] = 64;
@@ -1820,7 +1820,7 @@ test_coalesced_lazy_image_fences(void)
    }
    {
       nir_builder msb = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
-                                                       &agx_nir_options,
+                                                       &apple9_nir_options,
                                                        "atomic_ms_vs_2d_disjoint");
       msb.shader->info.internal = false;
       msb.shader->info.workgroup_size[0] = 64;
@@ -1855,7 +1855,7 @@ test_coalesced_lazy_image_fences(void)
     * and shared-memory writes. */
    {
       nir_builder ib = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
-                                                      &agx_nir_options,
+                                                      &apple9_nir_options,
                                                       "interlock_pbe_drain");
       ib.shader->info.internal = false;
       nir_def *h = nir_bindless_image_agx(&ib, nir_imm_int(&ib, 0), .desc_set = 0);
@@ -1893,7 +1893,7 @@ test_coalesced_lazy_image_fences(void)
       const struct glsl_type *img2d_f_type =
          glsl_image_type(GLSL_SAMPLER_DIM_2D, false, GLSL_TYPE_FLOAT);
       nir_builder mb = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
-                                                      &agx_nir_options,
+                                                      &apple9_nir_options,
                                                       "make_avail_exec_barrier_and_shared_drain");
       mb.shader->info.internal = false;
       mb.shader->info.workgroup_size[0] = 64;
@@ -1975,7 +1975,7 @@ test_coalesced_lazy_image_fences(void)
     * nir_var_image barrier MUST keep nir_var_mem_global on the barrier, and
     * promote the coexisting image store to ACCESS_COHERENT. */
    nir_builder ab = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
-                                                   &agx_nir_options,
+                                                   &apple9_nir_options,
                                                    "atomic_plus_native_wg_barrier");
    ab.shader->info.internal = false;
    ab.shader->info.workgroup_size[0] = 64;
@@ -2029,7 +2029,7 @@ test_coalesced_lazy_image_fences(void)
     * be cleared on image_load_apple9_agx. */
    {
       nir_builder vb = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
-                                                      &agx_nir_options,
+                                                      &apple9_nir_options,
                                                       "volatile_dead_and_noreorder");
       vb.shader->info.internal = false;
       vb.shader->info.workgroup_size[0] = 64;
@@ -2105,7 +2105,7 @@ test_vectorize_preamble_liveness_policy(void)
     * vectorize into one vec4 load. */
    {
       nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_VERTEX,
-                                                     &agx_nir_options,
+                                                     &apple9_nir_options,
                                                      "vs_uniform_heavy_vec4");
       nir_def *u[28];
       for (unsigned i = 0; i < ARRAY_SIZE(u); ++i) {
@@ -2164,7 +2164,7 @@ test_vectorize_preamble_liveness_policy(void)
     * keeping distant loads unmerged so heavy shaders do not spill. */
    {
       nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
-                                                     &agx_nir_options,
+                                                     &apple9_nir_options,
                                                      "cs_high_div_windowed");
       nir_def *gid = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
       nir_def *base = nir_imm_int64(&b, 0x100000);
@@ -2215,7 +2215,7 @@ test_vectorize_preamble_liveness_policy(void)
     * throttling at the old 80-word budget. */
    {
       nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
-                                                     &agx_nir_options,
+                                                     &apple9_nir_options,
                                                      "cs_flat_plateau_unwindowed");
       nir_def *gid = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
       nir_def *base = nir_imm_int64(&b, 0x100000);
@@ -2265,7 +2265,7 @@ test_vectorize_preamble_liveness_policy(void)
     * fall back to windowed merging when windowed preserves the higher tier. */
    {
       nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
-                                                     &agx_nir_options,
+                                                     &apple9_nir_options,
                                                      "cs_sub48_cliff_windowed");
       nir_def *gid = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
       nir_def *base0 = nir_imm_int64(&b, 0x100000);
@@ -2397,7 +2397,7 @@ test_l1i_loop_unroll_cap(void)
    /* Case 1: Normal small loop (4 iterations of light ALU) still unrolls. */
    {
       nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
-                                                     &agx_nir_options,
+                                                     &apple9_nir_options,
                                                      "cs_small_loop_unroll");
       nir_function_impl *impl = nir_shader_get_entrypoint(b.shader);
       nir_variable *idx = nir_local_variable_create(impl, glsl_uint_type(), "i");
@@ -2428,7 +2428,7 @@ test_l1i_loop_unroll_cap(void)
     * L1I budget stays rolled and preserves its original loop->control. */
    {
       nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
-                                                     &agx_nir_options,
+                                                     &apple9_nir_options,
                                                      "cs_heavy_image_loop_capped");
       nir_function_impl *impl = nir_shader_get_entrypoint(b.shader);
       nir_variable *idx = nir_local_variable_create(impl, glsl_uint_type(), "i");
@@ -2470,7 +2470,7 @@ test_l1i_loop_unroll_cap(void)
     * when heavy so local arrays promote to SSA instead of scratch memory. */
    {
       nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
-                                                     &agx_nir_options,
+                                                     &apple9_nir_options,
                                                      "cs_indirect_temp_unroll");
       nir_function_impl *impl = nir_shader_get_entrypoint(b.shader);
       nir_variable *idx = nir_local_variable_create(impl, glsl_uint_type(), "i");
@@ -2515,7 +2515,7 @@ test_l1i_loop_unroll_cap(void)
     * must preserve dont_unroll. */
    for (unsigned order = 0; order < 2; ++order) {
       nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
-                                                     &agx_nir_options,
+                                                     &apple9_nir_options,
                                                      "cs_cloned_identical_siblings");
       nir_function_impl *impl = nir_shader_get_entrypoint(b.shader);
       nir_variable *p_idx = nir_local_variable_create(impl, glsl_uint_type(), "p");
@@ -2600,7 +2600,7 @@ test_l1i_loop_unroll_cap(void)
     * L1I budget instead of inheriting the indirect-local bypass. */
    {
       nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
-                                                     &agx_nir_options,
+                                                     &apple9_nir_options,
                                                      "cs_force_unroll_l1i_cap");
       nir_function_impl *impl = nir_shader_get_entrypoint(b.shader);
       nir_variable *idx = nir_local_variable_create(impl, glsl_uint_type(), "i");
@@ -2648,7 +2648,7 @@ test_l1i_loop_unroll_cap(void)
     * indirect cap stays rolled instead of blowing out to 32,768 insns. */
    {
       nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
-                                                     &agx_nir_options,
+                                                     &apple9_nir_options,
                                                      "cs_indirect_huge_capped");
       nir_function_impl *impl = nir_shader_get_entrypoint(b.shader);
       nir_variable *idx = nir_local_variable_create(impl, glsl_uint_type(), "i");
@@ -2693,7 +2693,7 @@ test_l1i_loop_unroll_cap(void)
     * child_added, the outer loop would steal budget and block the sibling. */
    {
       nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
-                                                     &agx_nir_options,
+                                                     &apple9_nir_options,
                                                      "cs_nested_loop_l1i_cap");
       nir_function_impl *impl = nir_shader_get_entrypoint(b.shader);
       nir_variable *oi = nir_local_variable_create(impl, glsl_uint_type(), "oi");

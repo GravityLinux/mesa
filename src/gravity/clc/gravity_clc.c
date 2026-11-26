@@ -81,7 +81,7 @@ optimize(nir_shader *nir)
 static nir_shader *
 compile(void *memctx, const uint32_t *spirv, size_t spirv_size)
 {
-   const nir_shader_compiler_options *nir_options = &agx_nir_options;
+   const nir_shader_compiler_options *nir_options = &apple9_nir_options;
 
    assert(spirv_size % 4 == 0);
    nir_shader *nir =
@@ -257,7 +257,7 @@ main(int argc, char **argv)
 
       for (unsigned v = 0; v < nr_vars; ++v) {
          nir_shader *s = nir_precompiled_build_variant(
-            libfunc, MESA_SHADER_COMPUTE, v, &agx_nir_options, &opt,
+            libfunc, MESA_SHADER_COMPUTE, v, &apple9_nir_options, &opt,
             load_kernel_input);
 
          nir_link_shader_functions(s, nir);

@@ -12,7 +12,7 @@
 static nir_shader *source(unsigned v, unsigned p, unsigned threads)
 {
    nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_MESH,
-      &agx_nir_options, "packed index publication proposal");
+      &apple9_nir_options, "packed index publication proposal");
    b.shader->info.workgroup_size[0] = threads;
    b.shader->info.workgroup_size[1] = b.shader->info.workgroup_size[2] = 1;
    b.shader->info.mesh.max_vertices_out = v;
@@ -39,7 +39,7 @@ static nir_shader *source(unsigned v, unsigned p, unsigned threads)
 static void participation(void)
 {
    for (unsigned k=1;k<=3;++k) for (unsigned p=0;p<=128;++p) {
-      nir_builder b=nir_builder_init_simple_shader(MESA_SHADER_MESH,&agx_nir_options,"prefix count");
+      nir_builder b=nir_builder_init_simple_shader(MESA_SHADER_MESH,&apple9_nir_options,"prefix count");
       nir_def *n=agx_nir_apple9_index_publication_lanes(&b,nir_imm_int(&b,p),k);
       nir_store_global(&b,n,nir_imm_int64(&b,0x10000),.align_mul=4);
       nir_opt_constant_folding(b.shader);

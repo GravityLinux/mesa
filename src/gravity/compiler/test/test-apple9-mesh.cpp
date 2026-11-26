@@ -260,7 +260,7 @@ TEST(Apple9MeshIR, AllocationPreservesReadClearAndTupleInputsUsedLater)
       for (bool high : {false, true}) {
          for (unsigned primitive_count : {0u, 1u, 2u}) {
             nir_builder b = nir_builder_init_simple_shader(
-               MESA_SHADER_MESH, &agx_nir_options, "mesh_destructive_operands");
+               MESA_SHADER_MESH, &apple9_nir_options, "mesh_destructive_operands");
             nir_block logical = {};
             agx_apple9_vir_program p;
             agx_apple9_vir_init(&p);
@@ -415,7 +415,7 @@ TEST(Apple9MeshIR, AllocationPreservesReadClearAndTupleInputsUsedLater)
 TEST(Apple9MeshIR, CountOnlyProducerSurvivesAndDrainsInputs)
 {
    nir_builder b = nir_builder_init_simple_shader(
-      MESA_SHADER_MESH, &agx_nir_options, "mesh_count_only");
+      MESA_SHADER_MESH, &apple9_nir_options, "mesh_count_only");
    nir_block logical = {};
    agx_apple9_vir_program p;
    agx_apple9_vir_init(&p);
@@ -467,7 +467,7 @@ TEST(Apple9MeshIR, SubmitsDrainIndependentProducers)
          SCOPED_TRACE(::testing::Message() << "channel=" << channel
                                           << " producers=" << count);
          nir_builder b = nir_builder_init_simple_shader(
-            MESA_SHADER_MESH, &agx_nir_options, "mesh_completion_consumer");
+            MESA_SHADER_MESH, &apple9_nir_options, "mesh_completion_consumer");
          nir_block logical = {};
          agx_apple9_vir_program p;
          agx_apple9_vir_init(&p);
@@ -548,7 +548,7 @@ TEST(Apple9MeshIR, ConsumedLoadDoesNotCreateASubmitWait)
 {
    for (bool channel : {false, true}) {
       nir_builder b = nir_builder_init_simple_shader(
-         MESA_SHADER_MESH, &agx_nir_options, "mesh_after_input_handoff");
+         MESA_SHADER_MESH, &apple9_nir_options, "mesh_after_input_handoff");
       nir_block logical = {};
       agx_apple9_vir_program p;
       agx_apple9_vir_init(&p);
@@ -681,7 +681,7 @@ protected:
 
    void SetUp() override
    {
-      b = nir_builder_init_simple_shader(MESA_SHADER_MESH, &agx_nir_options,
+      b = nir_builder_init_simple_shader(MESA_SHADER_MESH, &apple9_nir_options,
                                          "mesh_fixed_producer");
       agx_apple9_vir_init(&p);
       begin(0);
@@ -1240,7 +1240,7 @@ TEST_F(Apple9MeshCompletion, JoinedSlotTwoLoadSurvivesSlotOneControlWait)
 TEST(Apple9MeshIR, AuxiliaryClassRetainsLiveValueAndDetectsClobberMutation)
 {
    nir_builder b = nir_builder_init_simple_shader(
-      MESA_SHADER_MESH, &agx_nir_options, "mesh_auxiliary_preservation");
+      MESA_SHADER_MESH, &apple9_nir_options, "mesh_auxiliary_preservation");
    nir_block logical = {};
    agx_apple9_vir_program p;
    agx_apple9_vir_init(&p);
@@ -2555,7 +2555,7 @@ static nir_shader *
 build_native_mesh_shader(const NativeMeshSpec &spec)
 {
    nir_builder b = nir_builder_init_simple_shader(
-      MESA_SHADER_MESH, &agx_nir_options, "native_mesh_expand_test");
+      MESA_SHADER_MESH, &apple9_nir_options, "native_mesh_expand_test");
    nir_shader *nir = b.shader;
    nir->info.io_lowered = true;
    for (unsigned d = 0; d < 3; ++d)
@@ -3206,7 +3206,7 @@ TEST(Apple9MeshNativeExpand, GlobalInvocationIdLogicalStride)
                    << " T=" << c.physical);
       auto build = [&]() {
          nir_builder b = nir_builder_init_simple_shader(
-            MESA_SHADER_MESH, &agx_nir_options, "global_id_mesh");
+            MESA_SHADER_MESH, &apple9_nir_options, "global_id_mesh");
          nir_shader *nir = b.shader;
          nir->info.io_lowered = true;
          memcpy(nir->info.workgroup_size, c.wg, sizeof(c.wg));
@@ -3311,7 +3311,7 @@ TEST(Apple9MeshNativeExpand, SixteenBitOutputsRejectedAndWidenedAccepted)
 {
    auto build_i16_mesh = [](bool per_primitive, bool widen_to_32bit) {
       nir_builder b = nir_builder_init_simple_shader(
-         MESA_SHADER_MESH, &agx_nir_options, "mesh_i16_io");
+         MESA_SHADER_MESH, &apple9_nir_options, "mesh_i16_io");
       nir_shader *nir = b.shader;
       nir->info.workgroup_size[0] = 32;
       nir->info.workgroup_size[1] = 1;
@@ -3429,7 +3429,7 @@ TEST(Apple9MeshNativeExpand, GuardEmptyGridObjectAndMeshCompile)
    free(obj_code.binary);
    ralloc_free(obj);
 
-   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_MESH, &agx_nir_options,
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_MESH, &apple9_nir_options,
                                                   "guard_empty_grid_mesh");
    b.shader->info.workgroup_size[0] = 16;
    b.shader->info.workgroup_size[1] = 1;
@@ -3473,7 +3473,7 @@ TEST(Apple9MeshNativeExpand, PerVertexLayerAndViewportPreserveLayerBits)
 {
    for (bool with_vp : {false, true}) {
       nir_builder b = nir_builder_init_simple_shader(
-         MESA_SHADER_MESH, &agx_nir_options, "per_vertex_layer_vp_mesh");
+         MESA_SHADER_MESH, &apple9_nir_options, "per_vertex_layer_vp_mesh");
       b.shader->info.io_lowered = true;
       b.shader->info.workgroup_size[0] = 32;
       b.shader->info.workgroup_size[1] = 1;
@@ -3562,7 +3562,7 @@ TEST(Apple9MeshNativeExpand, SafeU0BUnlocksWgRows32AndGt40)
     * and resolves a wrap-safe U0_B stride, keeping the ring unbounded. */
    for (unsigned user_comps = 0; user_comps <= 36; ++user_comps) {
       nir_builder b = nir_builder_init_simple_shader(
-         MESA_SHADER_MESH, &agx_nir_options, "safe_u0b_v4");
+         MESA_SHADER_MESH, &apple9_nir_options, "safe_u0b_v4");
       b.shader->info.io_lowered = true;
       b.shader->info.workgroup_size[0] = 32;
       b.shader->info.workgroup_size[1] = 1;
@@ -3641,7 +3641,7 @@ TEST(Apple9MeshNativeExpand, SafeU0BUnlocksWgRows32AndGt40)
     * vertex_components and safe U0_B == 20. */
    {
       nir_builder b = nir_builder_init_simple_shader(
-         MESA_SHADER_MESH, &agx_nir_options, "safe_u0b_v16_p32");
+         MESA_SHADER_MESH, &apple9_nir_options, "safe_u0b_v16_p32");
       b.shader->info.io_lowered = true;
       b.shader->info.workgroup_size[0] = 32;
       b.shader->info.workgroup_size[1] = 1;
@@ -3711,7 +3711,7 @@ TEST(Apple9MeshNativeExpand, SafeU0BUnlocksWgRows32AndGt40)
       unsigned max_v = mode == 2 ? 16u : 32u;
       unsigned max_p = mode == 2 ? 18u : 42u;
       nir_builder b = nir_builder_init_simple_shader(
-         MESA_SHADER_MESH, &agx_nir_options, "idx_bucket_guard");
+         MESA_SHADER_MESH, &apple9_nir_options, "idx_bucket_guard");
       b.shader->info.io_lowered = true;
       b.shader->info.workgroup_size[0] = 32;
       b.shader->info.workgroup_size[1] = 1;
@@ -3814,7 +3814,7 @@ TEST(Apple9MeshNativeExpand, GcdMultiBucketSafeU0BAndHighU0B)
    };
    for (unsigned ci = 0; ci < ARRAY_SIZE(cases); ++ci) {
       nir_builder b = nir_builder_init_simple_shader(
-         MESA_SHADER_MESH, &agx_nir_options, "gcd_multi_bucket");
+         MESA_SHADER_MESH, &apple9_nir_options, "gcd_multi_bucket");
       b.shader->info.io_lowered = true;
       b.shader->info.workgroup_size[0] = 32;
       b.shader->info.workgroup_size[1] = b.shader->info.workgroup_size[2] = 1;
@@ -3889,7 +3889,7 @@ TEST(Apple9MeshNativeExpand, HardwarePrimitivePlane0xd0AndGetSr0xe2)
     *    load_mesh_primitive_handle_apple9_agx compiles cleanly, sets
     *    apple9_reads_mesh_primitive_outputs == true, and reserves +2 CF slots. */
    nir_builder b = nir_builder_init_simple_shader(
-      MESA_SHADER_MESH, &agx_nir_options, "hw_prim_0xd0_mesh");
+      MESA_SHADER_MESH, &apple9_nir_options, "hw_prim_0xd0_mesh");
    b.shader->info.io_lowered = true;
    b.shader->info.workgroup_size[0] = 32;
    b.shader->info.workgroup_size[1] = b.shader->info.workgroup_size[2] = 1;
@@ -3974,7 +3974,7 @@ TEST(Apple9MeshNativeExpand, HardwarePrimitivePlane0xd0AndGetSr0xe2)
 
    /* Fragment side: reading 0xd0 word_offset + handle via DEVICE_LOAD. */
    nir_builder fb = nir_builder_init_simple_shader(
-      MESA_SHADER_FRAGMENT, &agx_nir_options, "hw_prim_0xd0_fs");
+      MESA_SHADER_FRAGMENT, &apple9_nir_options, "hw_prim_0xd0_fs");
    fb.shader->info.io_lowered = true;
    nir_def *word_off = nir_load_mesh_primitive_word_offset_apple9_agx(&fb);
    nir_def *handle = nir_load_mesh_primitive_handle_apple9_agx(&fb);
@@ -3989,7 +3989,8 @@ TEST(Apple9MeshNativeExpand, HardwarePrimitivePlane0xd0AndGetSr0xe2)
    nir_shader_gather_info(fb.shader, nir_shader_get_entrypoint(fb.shader));
 
    agx_shader_part fs_code = {};
-   ASSERT_TRUE(agx_compile_apple9_fragment(fb.shader, &fs_code, &reason))
+   ASSERT_TRUE(agx_compile_apple9_fragment_mrt(fb.shader, NULL, NULL, 1,
+                                               &fs_code, &reason))
       << (reason ?: "");
    EXPECT_TRUE(fs_code.info.apple9_reads_mesh_primitive_outputs);
    EXPECT_GE(fs_code.info.varyings.fs.nr_cf, 3u); /* 1/W + word_off + handle */
@@ -4004,7 +4005,7 @@ TEST(Apple9MeshNativeExpand, CondRenderQueriesDecoupledPayloadAndReadbacks)
     *    (child grid at 0xe0/0xe1 + 0, user payload at +16 B). */
    {
       nir_builder b = nir_builder_init_simple_shader(
-         MESA_SHADER_TASK, &agx_nir_options, "decoupled_cond_query_task");
+         MESA_SHADER_TASK, &apple9_nir_options, "decoupled_cond_query_task");
       b.shader->info.io_lowered = true;
       b.shader->info.workgroup_size[0] = 32;
       b.shader->info.workgroup_size[1] = b.shader->info.workgroup_size[2] = 1;
@@ -4055,7 +4056,7 @@ TEST(Apple9MeshNativeExpand, CondRenderQueriesDecoupledPayloadAndReadbacks)
     *    gl_PrimitiveLineIndicesEXT). */
    {
       nir_builder b = nir_builder_init_simple_shader(
-         MESA_SHADER_MESH, &agx_nir_options, "decoupled_query_cull_readback_mesh");
+         MESA_SHADER_MESH, &apple9_nir_options, "decoupled_query_cull_readback_mesh");
       b.shader->info.io_lowered = true;
       b.shader->info.workgroup_size[0] = 32;
       b.shader->info.workgroup_size[1] = b.shader->info.workgroup_size[2] = 1;

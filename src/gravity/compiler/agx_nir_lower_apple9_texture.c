@@ -155,7 +155,6 @@ compare_depth(nir_builder *b, nir_def *ref, nir_def *depth, unsigned func)
 
 struct offset_sample {
    nir_tex_instr *tex;
-   const struct agx_apple9_sampler_key *state;
    unsigned dims;
    nir_def *coord, *offset, *comparator, *layer;
    nir_def *base_size[3];
@@ -343,18 +342,12 @@ fetch(nir_builder *b, const struct offset_sample *s, nir_def *coord,
    nir_def *value = nir_bcsel(b, border, border_val, &txf->def);
    if (!s->tex->is_shadow)
       return value;
-   nir_def *result;
-   if (s->state) {
-      result = compare_depth(b, s->comparator, nir_channel(b, value, 0),
-                             s->state->compare_func);
-   } else {
-      result = nir_imm_float(b, 0);
-      for (unsigned f = PIPE_FUNC_NEVER; f <= PIPE_FUNC_ALWAYS; ++f)
-         result = nir_bcsel(
-            b, nir_ieq_imm(b, s->compare, f),
-            compare_depth(b, s->comparator, nir_channel(b, value, 0), f),
-            result);
-   }
+   nir_def *result = nir_imm_float(b, 0);
+   for (unsigned f = PIPE_FUNC_NEVER; f <= PIPE_FUNC_ALWAYS; ++f)
+      result = nir_bcsel(
+         b, nir_ieq_imm(b, s->compare, f),
+         compare_depth(b, s->comparator, nir_channel(b, value, 0), f),
+         result);
    if (s->shadow_border && s->custom_border)
       result = nir_bcsel(b, nir_iand(b, border, s->custom_border),
                          s->shadow_border, result);
@@ -386,8 +379,7 @@ filter_level(nir_builder *b, const struct offset_sample *s, nir_def *lod,
       nir_def *border = nir_imm_false(b);
       for (unsigned c = 0; c < s->dims; ++c) {
          nir_def *i = nir_iadd_imm(b, base[c], (tap >> c) & 1);
-         coord[c] = s->state ? wrap_texel(b, i, size[c], s->state->wrap[c])
-                             : wrap_dynamic(b, i, size[c], s->wrap[c]);
+         coord[c] = wrap_dynamic(b, i, size[c], s->wrap[c]);
          border = nir_ior(
             b, border,
             nir_iand(b,
@@ -431,21 +423,9 @@ static nir_def *
 first_level(nir_builder *b, const struct offset_sample *s, nir_def *lod,
             nir_def *lambda)
 {
-   if (!s->state) {
-      nir_def *filter =
-         nir_bcsel(b, nir_fge(b, nir_imm_float(b, 0), lambda), s->mag, s->min);
-      return filter_dynamic(b, s, lod, filter);
-   }
-   bool min = s->state->min_filter == PIPE_TEX_FILTER_LINEAR;
-   bool mag = s->state->mag_filter == PIPE_TEX_FILTER_LINEAR;
-   if (min == mag)
-      return filter_level(b, s, lod, min);
-   nir_push_if(b, nir_fge(b, nir_imm_float(b, 0), lambda));
-   nir_def *magnified = filter_level(b, s, lod, mag);
-   nir_push_else(b, NULL);
-   nir_def *minified = filter_level(b, s, lod, min);
-   nir_pop_if(b, NULL);
-   return nir_if_phi(b, magnified, minified);
+   nir_def *filter =
+      nir_bcsel(b, nir_fge(b, nir_imm_float(b, 0), lambda), s->mag, s->min);
+   return filter_dynamic(b, s, lod, filter);
 }
 
 /* textureGather returns one component of each texel in the level-zero 2x2
@@ -473,8 +453,7 @@ gather(nir_builder *b, const struct offset_sample *s)
       nir_def *border = nir_imm_false(b);
       for (unsigned c = 0; c < 2; ++c) {
          nir_def *i = nir_iadd_imm(b, base[c], taps[tap][c]);
-         coord[c] = s->state ? wrap_texel(b, i, s->base_size[c], s->state->wrap[c])
-                             : wrap_dynamic(b, i, s->base_size[c], s->wrap[c]);
+         coord[c] = wrap_dynamic(b, i, s->base_size[c], s->wrap[c]);
          border = nir_ior(
             b, border,
             nir_iand(b,
@@ -655,9 +634,7 @@ agx_apple9_texture_native_offset(const nir_tex_instr *tex, uint16_t *bits)
 }
 
 bool
-agx_nir_lower_apple9_texture_offsets(nir_shader *nir,
-                                     const struct agx_apple9_sampler_key key[32],
-                                     const char **reason)
+agx_nir_lower_apple9_texture_offsets(nir_shader *nir, const char **reason)
 {
    agx_nir_legalize_apple9_texture_sources(nir);
    nir_function_impl *impl = nir_shader_get_entrypoint(nir);
@@ -675,9 +652,7 @@ agx_nir_lower_apple9_texture_offsets(nir_shader *nir,
             continue;
          /* The sample instruction encodes these offsets itself unless the
           * backend finds no offset form for the sample's final form. It then
-          * lowers the offset with runtime sampler state, which the driver
-          * must supply for any stage that samples with an offset, static
-          * key or not. */
+          * lowers the offset with runtime sampler state. */
          if (agx_apple9_texture_native_offset(tex, NULL))
             continue;
          if ((tex->op != nir_texop_tex && tex->op != nir_texop_txb &&
@@ -690,23 +665,9 @@ agx_nir_lower_apple9_texture_offsets(nir_shader *nir,
                "Apple9 software sampling requires a bound 2D, array, or 3D texture";
             return false;
          }
-         /* Static wraps are specialized only for the modes the software
-          * filter evaluates without border colours. Others read the runtime
-          * sampler state, whose border path covers every preset and custom
-          * colour. */
-         const struct agx_apple9_sampler_key *state =
-            key ? &key[tex->sampler_index] : NULL;
          unsigned dims = tex->sampler_dim == GLSL_SAMPLER_DIM_3D ? 3 : 2;
-         for (unsigned c = 0; state && c < dims; ++c) {
-            unsigned wrap = state->wrap[c];
-            if (wrap != PIPE_TEX_WRAP_REPEAT &&
-                wrap != PIPE_TEX_WRAP_MIRROR_REPEAT &&
-                wrap != PIPE_TEX_WRAP_CLAMP_TO_EDGE)
-               state = NULL;
-         }
          struct offset_sample s = {
             .tex = tex,
-            .state = state,
             .dims = dims,
             .coord =
                tex->src[nir_tex_instr_src_index(tex, nir_tex_src_coord)].src.ssa,
@@ -716,75 +677,62 @@ agx_nir_lower_apple9_texture_offsets(nir_shader *nir,
             s.comparator =
                tex->src[nir_tex_instr_src_index(tex, nir_tex_src_comparator)]
                   .src.ssa;
-            if (key && tex->texture_index < 32 &&
-                (key[tex->texture_index].flags &
-                 AGX_APPLE9_CLAMP_SHADOW_REFERENCE))
-               s.comparator = nir_fsat(&b, s.comparator);
          }
-         if (s.state) {
-            for (unsigned c = 0; c < s.dims; ++c)
-               s.wrap[c] = nir_imm_int(&b, s.state->wrap[c]);
-            s.min_lod = nir_imm_float(&b, s.state->min_lod);
-            s.max_lod = nir_imm_float(&b, s.state->max_lod);
-            s.bias = nir_imm_float(&b, s.state->lod_bias);
-            s.border = nir_imm_ivec4(&b, 0, 0, 0, 0);
-         } else {
-            for (unsigned c = 0; c < s.dims; ++c)
-               s.wrap[c] = agx_apple9_sampler_field(&b, tex,
-                                         AGX_APPLE9_SAMP_WRAP_S + c);
-            s.min = agx_apple9_sampler_field(&b, tex, AGX_APPLE9_SAMP_MIN);
-            s.mag = agx_apple9_sampler_field(&b, tex, AGX_APPLE9_SAMP_MAG);
-            s.mip = agx_apple9_sampler_field(&b, tex, AGX_APPLE9_SAMP_MIP);
-            s.compare =
-               agx_apple9_sampler_field(&b, tex, AGX_APPLE9_SAMP_COMPARE);
-            s.min_lod =
-               agx_apple9_sampler_field(&b, tex, AGX_APPLE9_SAMP_MIN_LOD);
-            s.max_lod =
-               agx_apple9_sampler_field(&b, tex, AGX_APPLE9_SAMP_MAX_LOD);
-            s.bias =
-               agx_apple9_sampler_field(&b, tex, AGX_APPLE9_SAMP_BIAS);
-            nir_def *preset =
-               agx_apple9_sampler_field(&b, tex, AGX_APPLE9_SAMP_BORDER);
-            bool floating =
-               tex->is_shadow ||
-               nir_alu_type_get_base_type(tex->dest_type) == nir_type_float;
-            nir_def *one = floating ? nir_imm_float(&b, 1) : nir_imm_int(&b, 1);
-            nir_def *rgb = nir_bcsel(&b, nir_ieq_imm(&b, preset, 2), one,
-                                     nir_imm_int(&b, 0));
-            nir_def *alpha = nir_bcsel(&b, nir_ine_imm(&b, preset, 0), one,
-                                       nir_imm_int(&b, 0));
-            /* Fetches use the view's composed format/component swizzle. Apply
-             * that same mapping to software border taps before selecting a
-             * gather component, including constant zero/one channels.
-             */
-            nir_def *swizzle = agx_apple9_texture_info(&b, tex, 7);
-            nir_def *rgba[4];
-            for (unsigned c = 0; c < 4; ++c) {
-               nir_def *channel =
-                  nir_iand_imm(&b, nir_ushr_imm(&b, swizzle, 3 * c), 7);
-               nir_def *value = nir_bcsel(&b, nir_ieq_imm(&b, channel, PIPE_SWIZZLE_W),
-                                          alpha, rgb);
-               value = nir_bcsel(&b, nir_ieq_imm(&b, channel, PIPE_SWIZZLE_1), one, value);
-               rgba[c] = nir_bcsel(&b, nir_ieq_imm(&b, channel, PIPE_SWIZZLE_0),
-                                    nir_imm_int(&b, 0), value);
-            }
-            s.border = nir_vec(&b, rgba, 4);
-            /* A custom border colour (preset 3) is known only to the native
-             * sampler record, in the view's encoding. Take it from the
-             * hardware: an explicit-LOD sample outside the image on every
-             * axis returns the swizzled border (or the native shadow depth
-             * comparison against the custom border depth for shadow gathers). */
-            s.custom_border = nir_ieq_imm(&b, preset, 3);
-            nir_def *shadow_default = tex->is_shadow ? nir_imm_float(&b, 0) : NULL;
-            nir_push_if(&b, s.custom_border);
-            nir_def *custom =
-               sample_border(&b, tex, s.coord, s.comparator, s.dims);
-            nir_pop_if(&b, NULL);
-            if (tex->is_shadow)
-               s.shadow_border = nir_if_phi(&b, custom, shadow_default);
-            else
-               s.border = nir_if_phi(&b, custom, s.border);
+         for (unsigned c = 0; c < s.dims; ++c)
+            s.wrap[c] = agx_apple9_sampler_field(&b, tex,
+                                      AGX_APPLE9_SAMP_WRAP_S + c);
+         s.min = agx_apple9_sampler_field(&b, tex, AGX_APPLE9_SAMP_MIN);
+         s.mag = agx_apple9_sampler_field(&b, tex, AGX_APPLE9_SAMP_MAG);
+         s.mip = agx_apple9_sampler_field(&b, tex, AGX_APPLE9_SAMP_MIP);
+         s.compare =
+            agx_apple9_sampler_field(&b, tex, AGX_APPLE9_SAMP_COMPARE);
+         s.min_lod =
+            agx_apple9_sampler_field(&b, tex, AGX_APPLE9_SAMP_MIN_LOD);
+         s.max_lod =
+            agx_apple9_sampler_field(&b, tex, AGX_APPLE9_SAMP_MAX_LOD);
+         s.bias =
+            agx_apple9_sampler_field(&b, tex, AGX_APPLE9_SAMP_BIAS);
+         nir_def *preset =
+            agx_apple9_sampler_field(&b, tex, AGX_APPLE9_SAMP_BORDER);
+         bool floating =
+            tex->is_shadow ||
+            nir_alu_type_get_base_type(tex->dest_type) == nir_type_float;
+         nir_def *one = floating ? nir_imm_float(&b, 1) : nir_imm_int(&b, 1);
+         nir_def *rgb = nir_bcsel(&b, nir_ieq_imm(&b, preset, 2), one,
+                                  nir_imm_int(&b, 0));
+         nir_def *alpha = nir_bcsel(&b, nir_ine_imm(&b, preset, 0), one,
+                                    nir_imm_int(&b, 0));
+         /* Fetches use the view's composed format/component swizzle. Apply
+          * that same mapping to software border taps before selecting a
+          * gather component, including constant zero/one channels.
+          */
+         nir_def *swizzle = agx_apple9_texture_info(&b, tex, 7);
+         nir_def *rgba[4];
+         for (unsigned c = 0; c < 4; ++c) {
+            nir_def *channel =
+               nir_iand_imm(&b, nir_ushr_imm(&b, swizzle, 3 * c), 7);
+            nir_def *value = nir_bcsel(&b, nir_ieq_imm(&b, channel, PIPE_SWIZZLE_W),
+                                       alpha, rgb);
+            value = nir_bcsel(&b, nir_ieq_imm(&b, channel, PIPE_SWIZZLE_1), one, value);
+            rgba[c] = nir_bcsel(&b, nir_ieq_imm(&b, channel, PIPE_SWIZZLE_0),
+                                 nir_imm_int(&b, 0), value);
          }
+         s.border = nir_vec(&b, rgba, 4);
+         /* A custom border colour (preset 3) is known only to the native
+          * sampler record, in the view's encoding. Take it from the
+          * hardware: an explicit-LOD sample outside the image on every
+          * axis returns the swizzled border (or the native shadow depth
+          * comparison against the custom border depth for shadow gathers). */
+         s.custom_border = nir_ieq_imm(&b, preset, 3);
+         nir_def *shadow_default = tex->is_shadow ? nir_imm_float(&b, 0) : NULL;
+         nir_push_if(&b, s.custom_border);
+         nir_def *custom =
+            sample_border(&b, tex, s.coord, s.comparator, s.dims);
+         nir_pop_if(&b, NULL);
+         if (tex->is_shadow)
+            s.shadow_border = nir_if_phi(&b, custom, shadow_default);
+         else
+            s.border = nir_if_phi(&b, custom, s.border);
          for (unsigned c = 0; c < s.dims; ++c)
             s.base_size[c] = agx_apple9_texture_info(&b, tex, c);
          if (tex->is_array) {
@@ -812,27 +760,11 @@ agx_nir_lower_apple9_texture_offsets(nir_shader *nir,
                &b, nir_f2i32(&b, nir_fceil(&b, nir_fadd_imm(&b, level, 0.5))),
                -1),
             nir_imm_int(&b, 0));
-         nir_def *lod =
-            !s.state
-               ? nir_bcsel(
-                    &b, nir_ieq_imm(&b, s.mip, PIPE_TEX_MIPFILTER_NONE),
-                    nir_imm_int(&b, 0),
-                    nir_bcsel(
-                       &b, nir_ieq_imm(&b, s.mip, PIPE_TEX_MIPFILTER_NEAREST),
-                       nearest_lod, nir_f2i32(&b, nir_ffloor(&b, level))))
-            : s.state->mip_filter == PIPE_TEX_MIPFILTER_NONE
-               ? nir_imm_int(&b, 0)
-            : s.state->mip_filter == PIPE_TEX_MIPFILTER_NEAREST
-               ? nir_imax(&b,
-                          nir_iadd_imm(
-                             &b,
-                             nir_f2i32(&b, nir_fceil(&b, nir_fadd_imm(&b, level,
-                                                                      0.5))),
-                             -1),
-                          nir_imm_int(&b, 0))
-               : nir_f2i32(&b, nir_ffloor(&b, level));
-         bool floating = tex->is_shadow || nir_alu_type_get_base_type(
-                                              tex->dest_type) == nir_type_float;
+         nir_def *lod = nir_bcsel(
+            &b, nir_ieq_imm(&b, s.mip, PIPE_TEX_MIPFILTER_NONE),
+            nir_imm_int(&b, 0),
+            nir_bcsel(&b, nir_ieq_imm(&b, s.mip, PIPE_TEX_MIPFILTER_NEAREST),
+                      nearest_lod, nir_f2i32(&b, nir_ffloor(&b, level))));
          /* Runtime sampler state: let the hardware filter each level when
           * an explicit integer LOD selects exactly the level(s) the
           * software path would filter. That holds unless level 0 is
@@ -840,52 +772,38 @@ agx_nir_lower_apple9_texture_offsets(nir_shader *nir,
           * selects the magnification filter), or the sampler's LOD clamp
           * would move the explicit LOD off the integer level.
           */
-         nir_def *native = NULL;
-         nir_def *fast = NULL;
-         if (!s.state) {
-            nir_def *next = nir_imin(&b, nir_iadd_imm(&b, lod, 1), last);
-            nir_def *linear = nir_ieq_imm(&b, s.mip, PIPE_TEX_MIPFILTER_LINEAR);
-            fast = nir_iand(
-               &b,
-               nir_ior(&b, nir_ieq(&b, s.min, s.mag),
-                       nir_ior(&b, nir_fge(&b, nir_imm_float(&b, 0), lambda),
-                               nir_ige_imm(&b, lod, 1))),
-               nir_iand(&b, nir_fge(&b, nir_i2f32(&b, lod), s.min_lod),
-                        nir_ior(&b, nir_inot(&b, linear),
-                                nir_fge(&b, s.max_lod, nir_i2f32(&b, next)))));
-            nir_push_if(&b, fast);
-            native = native_offset_level(&b, &s, lod);
-            if (floating) {
-               nir_push_if(&b, linear);
-               nir_def *second = native_offset_level(&b, &s, next);
-               nir_def *mixed =
-                  blend_taps(&b, native, second, nir_ffract(&b, level), tex->is_sparse);
-               nir_pop_if(&b, NULL);
-               native = nir_if_phi(&b, mixed, native);
-            }
-            nir_push_else(&b, NULL);
+         nir_def *next = nir_imin(&b, nir_iadd_imm(&b, lod, 1), last);
+         nir_def *linear = nir_ieq_imm(&b, s.mip, PIPE_TEX_MIPFILTER_LINEAR);
+         nir_def *fast = nir_iand(
+            &b,
+            nir_ior(&b, nir_ieq(&b, s.min, s.mag),
+                    nir_ior(&b, nir_fge(&b, nir_imm_float(&b, 0), lambda),
+                            nir_ige_imm(&b, lod, 1))),
+            nir_iand(&b, nir_fge(&b, nir_i2f32(&b, lod), s.min_lod),
+                     nir_ior(&b, nir_inot(&b, linear),
+                             nir_fge(&b, s.max_lod, nir_i2f32(&b, next)))));
+         nir_push_if(&b, fast);
+         nir_def *native = native_offset_level(&b, &s, lod);
+         if (floating) {
+            nir_push_if(&b, linear);
+            nir_def *second = native_offset_level(&b, &s, next);
+            nir_def *mixed =
+               blend_taps(&b, native, second, nir_ffract(&b, level), tex->is_sparse);
+            nir_pop_if(&b, NULL);
+            native = nir_if_phi(&b, mixed, native);
          }
+         nir_push_else(&b, NULL);
          nir_def *value = first_level(&b, &s, lod, lambda);
-         if (!s.state && floating) {
-            nir_push_if(&b, nir_ieq_imm(&b, s.mip, PIPE_TEX_MIPFILTER_LINEAR));
-            nir_def *next = nir_imin(&b, nir_iadd_imm(&b, lod, 1), last);
+         if (floating) {
+            nir_push_if(&b, linear);
             nir_def *second = filter_dynamic(&b, &s, next, s.min);
             nir_def *mixed = blend_taps(&b, value, second, nir_ffract(&b, level),
                                         tex->is_sparse);
             nir_pop_if(&b, NULL);
             value = nir_if_phi(&b, mixed, value);
-         } else if (s.state &&
-                    s.state->mip_filter == PIPE_TEX_MIPFILTER_LINEAR) {
-            nir_def *next = nir_imin(&b, nir_iadd_imm(&b, lod, 1), last);
-            nir_def *second = filter_level(
-               &b, &s, next, s.state->min_filter == PIPE_TEX_FILTER_LINEAR);
-            value = blend_taps(&b, value, second, nir_ffract(&b, level),
-                               tex->is_sparse);
          }
-         if (fast) {
-            nir_pop_if(&b, NULL);
-            value = nir_if_phi(&b, native, value);
-         }
+         nir_pop_if(&b, NULL);
+         value = nir_if_phi(&b, native, value);
          nir_def_rewrite_uses(&tex->def, value);
          nir_instr_remove(instr);
          progress = true;
@@ -896,13 +814,11 @@ agx_nir_lower_apple9_texture_offsets(nir_shader *nir,
    return true;
 }
 
-/* Vulkan samplers are mutable descriptor contents, available at recording time.
- * Gallium continues to specialize the same filtering implementation with keys. */
 bool
 agx_nir_lower_apple9_runtime_sampler_state(nir_shader *nir, const char **reason)
 {
    agx_nir_legalize_apple9_texture_sources(nir);
    nir_shader_tex_pass(nir, normalize_runtime_coordinates,
                        nir_metadata_control_flow, NULL);
-   return agx_nir_lower_apple9_texture_offsets(nir, NULL, reason);
+   return agx_nir_lower_apple9_texture_offsets(nir, reason);
 }

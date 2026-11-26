@@ -83,7 +83,7 @@ static void
 check_size(const struct agx_texture_packed *tex, unsigned w, unsigned h, unsigned d)
 {
    nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
-                                                   &agx_nir_options, "sliced size");
+                                                   &apple9_nir_options, "sliced size");
    nir_def *size = nir_bindless_image_size(&b, 3, 32, nir_imm_int(&b, 0),
       nir_imm_int(&b, 0), .image_dim = GLSL_SAMPLER_DIM_3D);
    nir_store_global(&b, size, nir_imm_int64(&b, 0x2000),
@@ -101,7 +101,7 @@ check_address(const struct agx_pbe_packed *pbe, enum pipe_format format,
               unsigned x, unsigned y, unsigned z, uint64_t expected)
 {
    nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
-                                                   &agx_nir_options, "sliced address");
+                                                   &apple9_nir_options, "sliced address");
    nir_def *addr = nir_bindless_image_texel_address(&b, 64, nir_imm_int(&b, 0),
       nir_imm_ivec4(&b, x, y, z, 0), nir_imm_int(&b, 0),
       .image_dim = GLSL_SAMPLER_DIM_3D, .format = format);

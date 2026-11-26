@@ -30,7 +30,7 @@ static int
 geometry_outputs(void)
 {
    nir_builder b = nir_builder_init_simple_shader(
-      MESA_SHADER_GEOMETRY, &agx_nir_options, "gs_output_boundary");
+      MESA_SHADER_GEOMETRY, &apple9_nir_options, "gs_output_boundary");
    b.shader->info.gs.input_primitive = MESA_PRIM_POINTS;
    b.shader->info.gs.output_primitive = MESA_PRIM_POINTS;
    b.shader->info.gs.vertices_in = b.shader->info.gs.vertices_out = 1;
@@ -98,7 +98,7 @@ polygon_points_no_position(void)
     * vertices. */
    {
       nir_builder b = nir_builder_init_simple_shader(
-         MESA_SHADER_GEOMETRY, &agx_nir_options, "gs_pp_no_pos");
+         MESA_SHADER_GEOMETRY, &apple9_nir_options, "gs_pp_no_pos");
       b.shader->info.gs.input_primitive = MESA_PRIM_TRIANGLES;
       b.shader->info.gs.output_primitive = MESA_PRIM_POINTS;
       b.shader->info.gs.vertices_in = 3;
@@ -137,7 +137,7 @@ polygon_points_no_position(void)
     * VARYING_BIT_POS emits a behind-the-eye POS without calling load. */
    {
       nir_builder b = nir_builder_init_simple_shader(
-         MESA_SHADER_VERTEX, &agx_nir_options, "vs_pp_no_pos");
+         MESA_SHADER_VERTEX, &apple9_nir_options, "vs_pp_no_pos");
       b.shader->info.io_lowered = true;
 
       struct hk_pp_info pp_info = {
@@ -161,7 +161,7 @@ polygon_points_no_position(void)
     * POS for all three vertices and emits output points. */
    {
       nir_builder b = nir_builder_init_simple_shader(
-         MESA_SHADER_GEOMETRY, &agx_nir_options, "gs_pp_with_pos");
+         MESA_SHADER_GEOMETRY, &apple9_nir_options, "gs_pp_with_pos");
       b.shader->info.gs.input_primitive = MESA_PRIM_TRIANGLES;
       b.shader->info.gs.output_primitive = MESA_PRIM_POINTS;
       b.shader->info.gs.vertices_in = 3;
@@ -246,7 +246,7 @@ int main(void)
    for (unsigned t = 0; t < ARRAY_SIZE(counts); ++t) {
       unsigned users = counts[t];
       nir_builder b = nir_builder_init_simple_shader(
-         MESA_SHADER_TESS_EVAL, &agx_nir_options, "tes_output_boundary");
+         MESA_SHADER_TESS_EVAL, &apple9_nir_options, "tes_output_boundary");
       b.shader->info.tess.point_mode = true;
       b.shader->info.tess._primitive_mode = TESS_PRIMITIVE_TRIANGLES;
       b.shader->info.io_lowered = true;

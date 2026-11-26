@@ -165,6 +165,7 @@ bool apple9_ra_lower_phi_edge(struct agx_apple9_vir_program *program,
                               const struct apple9_ra_assignment *assign,
                               const struct apple9_ra_pcopy_opts *opts);
 
+#ifdef APPLE9_RA_VALIDATE
 /* Lower all canonical VIR_PHI edges across the entire program into each
  * predecessor block right before `apple9_ra_after_logical_end(ins)`.
  * If `remove_phis` is true, removes the lowered VIR_PHI pseudos afterward. */
@@ -187,6 +188,29 @@ bool apple9_ra_validate_ssa(const struct agx_apple9_vir_program *program,
 bool apple9_ra_validate_post_ra(const struct agx_apple9_vir_program *program,
                                 const struct apple9_ra_assignment *assign,
                                 struct apple9_ra_validate_error *err);
+#else
+static inline bool
+apple9_ra_validate_ssa(const struct agx_apple9_vir_program *program,
+                       struct apple9_ra_validate_error *err)
+{
+   (void)program;
+   if (err)
+      err->failed = false;
+   return true;
+}
+
+static inline bool
+apple9_ra_validate_post_ra(const struct agx_apple9_vir_program *program,
+                           const struct apple9_ra_assignment *assign,
+                           struct apple9_ra_validate_error *err)
+{
+   (void)program;
+   (void)assign;
+   if (err)
+      err->failed = false;
+   return true;
+}
+#endif
 
 #ifdef __cplusplus
 }

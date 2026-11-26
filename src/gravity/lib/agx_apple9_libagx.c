@@ -61,7 +61,7 @@ agx_apple9_libagx_deserialize(const void *data, size_t size, void *mem_ctx)
       invalid_blob("incompatible kernel blob format");
 
    nir_function *function =
-      nir_deserialize_function(mem_ctx, &agx_nir_options, &reader);
+      nir_deserialize_function(mem_ctx, &apple9_nir_options, &reader);
    if (reader.overrun || reader.current != reader.end || !function)
       invalid_blob("invalid kernel function stream");
    nir_shader *nir = function->shader;

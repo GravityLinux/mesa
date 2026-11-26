@@ -74,7 +74,7 @@ int main(int argc, char **argv)
    };
    mesa_shader_stage stage = !strcmp(argv[1], "mesh") ? MESA_SHADER_MESH : MESA_SHADER_TASK;
    nir_shader *nir = spirv_to_nir(words, size / 4, NULL, stage, argv[2],
-                                 &opts, &agx_nir_options);
+                                 &opts, &apple9_nir_options);
    free(words);
    if (!nir) return 3;
    NIR_PASS(_, nir, nir_lower_variable_initializers, nir_var_function_temp);

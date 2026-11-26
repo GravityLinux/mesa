@@ -42,20 +42,6 @@ apple9_collect_vs_prolog_iface(nir_builder *b, nir_intrinsic_instr *intr,
                                void *data)
 {
    struct apple9_vs_prolog_lower *state = data;
-   if (intr->intrinsic == nir_intrinsic_store_output && state->layout &&
-       state->layout->clip_halfz &&
-       nir_intrinsic_io_semantics(intr).location == VARYING_SLOT_POS) {
-      if (intr->num_components != 4 || nir_intrinsic_component(intr)) {
-         state->valid = false;
-         return false;
-      }
-      b->cursor = nir_before_instr(&intr->instr);
-      nir_def *pos = intr->src[0].ssa;
-      nir_def *z = nir_fmul_imm(b, nir_fadd(b, nir_channel(b, pos, 2),
-                                           nir_channel(b, pos, 3)), .5f);
-      nir_src_rewrite(&intr->src[0], nir_vector_insert_imm(b, pos, z, 2));
-      return true;
-   }
    if (intr->intrinsic != nir_intrinsic_load_input)
       return false;
 
@@ -1660,24 +1646,6 @@ agx_compile_apple9_sw_vs_prolog_key(
 }
 
 bool
-agx_compile_apple9_fragment(nir_shader *nir, struct agx_shader_part *out,
-                            const char **reason)
-{
-   return nir->info.stage == MESA_SHADER_FRAGMENT &&
-          apple9_compile_graphics(nir, out, NULL, NULL, NULL, 1, reason);
-}
-
-bool
-agx_compile_apple9_fragment_blend(
-   nir_shader *nir, const struct agx_apple9_varying_layout *varyings,
-   const struct agx_apple9_blend *blend, struct agx_shader_part *out,
-   const char **reason)
-{
-   return nir->info.stage == MESA_SHADER_FRAGMENT &&
-          apple9_compile_graphics(nir, out, NULL, varyings, blend, 1, reason);
-}
-
-bool
 agx_compile_apple9_fragment_mrt(
    nir_shader *nir, const struct agx_apple9_varying_layout *varyings,
    const struct agx_apple9_blend *blend, unsigned nr_targets,
@@ -1686,15 +1654,6 @@ agx_compile_apple9_fragment_mrt(
    return nr_targets <= 8 &&
           nir->info.stage == MESA_SHADER_FRAGMENT &&
           apple9_compile_graphics(nir, out, NULL, varyings, blend, nr_targets, reason);
-}
-
-bool
-agx_compile_apple9_fragment_inputs(
-   nir_shader *nir, const struct agx_apple9_varying_layout *varyings,
-   struct agx_shader_part *out, const char **reason)
-{
-   return nir->info.stage == MESA_SHADER_FRAGMENT &&
-          apple9_compile_graphics(nir, out, NULL, varyings, NULL, 1, reason);
 }
 
 bool

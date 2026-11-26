@@ -33,15 +33,9 @@ struct apple9_ra_assign_options {
    /* Enable bank-scarcity and operand-preference costing during assignment. */
    bool cost_register_constraints;
 
-   /* Enable latency-hiding scheduling in apple9_ra_pressure_schedule_opts(). */
+   /* Enable tier-aware latency-hiding scheduling in
+    * apple9_ra_pressure_schedule_opts(). */
    bool latency_schedule;
-
-   /* Pressure slack (in 32-bit GPR units) for latency scheduling when
-    * latency_schedule is enabled; 0 enforces strict minimum pressure. */
-   unsigned pressure_slack;
-
-   /* Derive per-block occupancy-tier slack from exact post-DCE CFG liveness. */
-   bool auto_tier_slack;
 
    /* Disable immutable-uniform pure-ALU rematerialization when spilling. */
    bool disable_uniform_remat;
@@ -103,8 +97,6 @@ apple9_ra_assign_default_options(void)
    opts.reserved_gprs = 0;
    opts.cost_register_constraints = false;
    opts.latency_schedule = false;
-   opts.pressure_slack = 0;
-   opts.auto_tier_slack = false;
    opts.disable_uniform_remat = false;
    opts.validate = false;
    opts.keep_ssa_ir = false;

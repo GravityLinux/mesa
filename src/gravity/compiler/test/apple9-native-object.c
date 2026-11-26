@@ -92,7 +92,7 @@ check_variant(unsigned root, unsigned offset, const uint32_t groups[3])
    CHECK(m.grid_fences == ALL_LANES && m.grid_exports == 7);
    CHECK(!memcmp(m.grid, groups, sizeof(m.grid)));
    nir_builder b = nir_builder_init_simple_shader(
-      MESA_SHADER_TASK, &agx_nir_options, "test_object_export");
+      MESA_SHADER_TASK, &apple9_nir_options, "test_object_export");
    b.shader->info.workgroup_size[0] = 16;
    b.shader->info.workgroup_size[1] = b.shader->info.workgroup_size[2] = 1;
    CHECK(agx_nir_apple9_object_grid_export(&b, &key));
@@ -137,7 +137,7 @@ static void
 check_rejected_caller(unsigned width, bool divergent)
 {
    nir_builder b = nir_builder_init_simple_shader(
-      MESA_SHADER_TASK, &agx_nir_options, "unsupported_object_caller");
+      MESA_SHADER_TASK, &apple9_nir_options, "unsupported_object_caller");
    b.shader->info.workgroup_size[0] = width;
    b.shader->info.workgroup_size[1] = b.shader->info.workgroup_size[2] = 1;
    if (divergent)
@@ -158,7 +158,7 @@ static void
 check_multiple_calls(unsigned pressure)
 {
    nir_builder b = nir_builder_init_simple_shader(
-      MESA_SHADER_TASK, &agx_nir_options, "object_calls_live_nir");
+      MESA_SHADER_TASK, &apple9_nir_options, "object_calls_live_nir");
    b.shader->info.workgroup_size[0] = 16;
    b.shader->info.workgroup_size[1] = b.shader->info.workgroup_size[2] = 1;
    nir_def *address = nir_pack_64_2x32(&b,
@@ -209,7 +209,7 @@ static void
 check_rejected_region(unsigned kind)
 {
    nir_builder b = nir_builder_init_simple_shader(
-      MESA_SHADER_TASK, &agx_nir_options, "invalid_object_region");
+      MESA_SHADER_TASK, &apple9_nir_options, "invalid_object_region");
    b.shader->info.workgroup_size[0] = 16;
    b.shader->info.workgroup_size[1] = b.shader->info.workgroup_size[2] = 1;
    if (kind == 0) {
@@ -286,7 +286,7 @@ static void
 check_app_object_execution(bool emit_nonzero)
 {
    nir_builder b = nir_builder_init_simple_shader(
-      MESA_SHADER_TASK, &agx_nir_options, "exec_app_object");
+      MESA_SHADER_TASK, &apple9_nir_options, "exec_app_object");
    b.shader->info.workgroup_size[0] = 16;
    b.shader->info.workgroup_size[1] = b.shader->info.workgroup_size[2] = 1;
    b.shader->info.shared_size = 64;

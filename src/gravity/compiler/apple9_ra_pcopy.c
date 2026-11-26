@@ -1037,6 +1037,7 @@ apple9_ra_lower_phi_edge(struct agx_apple9_vir_program *program,
    return ok;
 }
 
+#ifdef APPLE9_RA_VALIDATE
 bool
 apple9_ra_lower_all_phi_edges(struct agx_apple9_vir_program *program,
                               const struct apple9_ra_assignment *assign,
@@ -1105,3 +1106,4 @@ apple9_ra_lower_all_phi_edges(struct agx_apple9_vir_program *program,
    agx_apple9_vir_ensure_indexed(program);
    return true;
 }
+#endif

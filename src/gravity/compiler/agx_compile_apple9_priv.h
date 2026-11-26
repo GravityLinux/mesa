@@ -98,7 +98,6 @@ bool apple9_cf_list_has_control_flow(struct exec_list *list);
 void apple9_texture_table_masks(const nir_tex_instr *tex, uint32_t *textures,
                                 uint32_t *samplers, bool *fetch);
 bool apple9_texture_supported(const nir_tex_instr *tex);
-bool apple9_instruction_is_in_subset(nir_instr *instr, bool graphics);
 bool apple9_collect_buffer_map(nir_shader *nir, struct apple9_buffer_map *map,
                                const char **reason);
 void apple9_legalize_buffer_accesses(nir_shader *nir);

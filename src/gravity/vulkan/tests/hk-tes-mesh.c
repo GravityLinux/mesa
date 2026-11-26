@@ -26,7 +26,7 @@ static nir_shader *
 make_fused_vs(unsigned extra_vars, bool with_vbo)
 {
    nir_builder b = nir_builder_init_simple_shader(
-      MESA_SHADER_VERTEX, &agx_nir_options, "fused_tess_vs");
+      MESA_SHADER_VERTEX, &apple9_nir_options, "fused_tess_vs");
    b.shader->info.io_lowered = true;
    nir_def *vid = nir_u2f32(&b, nir_load_vertex_id(&b));
    nir_def *iid = nir_u2f32(&b, nir_load_instance_id(&b));
@@ -58,7 +58,7 @@ make_fused_tcs(unsigned out_v, unsigned extra_vars, float outer_val,
                bool dynamic_levels)
 {
    nir_builder b = nir_builder_init_simple_shader(
-      MESA_SHADER_TESS_CTRL, &agx_nir_options, "fused_tess_tcs");
+      MESA_SHADER_TESS_CTRL, &apple9_nir_options, "fused_tess_tcs");
    b.shader->info.io_lowered = true;
    b.shader->info.tess.tcs_vertices_out = out_v;
    if (split_vkd3d_modes) {
@@ -124,7 +124,7 @@ make_fused_tes(enum tess_primitive_mode domain, enum gl_tess_spacing spacing,
                bool read_patch_const, bool read_raw_levels)
 {
    nir_builder b = nir_builder_init_simple_shader(
-      MESA_SHADER_TESS_EVAL, &agx_nir_options, "fused_tess_tes");
+      MESA_SHADER_TESS_EVAL, &apple9_nir_options, "fused_tess_tes");
    b.shader->info.io_lowered = true;
    b.shader->info.tess._primitive_mode = domain;
    if (!split_vkd3d_modes) {
@@ -527,7 +527,7 @@ fused_tess_suite(void)
    {
       nir_shader *vs = make_fused_vs(2, false);
       nir_builder b = nir_builder_init_simple_shader(
-         MESA_SHADER_TESS_CTRL, &agx_nir_options, "fused_tess_rmw_chain_tcs");
+         MESA_SHADER_TESS_CTRL, &apple9_nir_options, "fused_tess_rmw_chain_tcs");
       b.shader->info.io_lowered = true;
       b.shader->info.tess.tcs_vertices_out = 3;
       b.shader->info.tess.spacing = TESS_SPACING_FRACTIONAL_ODD;
@@ -1440,7 +1440,7 @@ fused_tess_astra_regression_suite(void)
    {
       nir_shader *vs = make_fused_vs(0, false);
       nir_builder cb = nir_builder_init_simple_shader(
-         MESA_SHADER_TESS_CTRL, &agx_nir_options, "f6_barrier_tcs");
+         MESA_SHADER_TESS_CTRL, &apple9_nir_options, "f6_barrier_tcs");
       cb.shader->info.io_lowered = true;
       cb.shader->info.tess.tcs_vertices_out = 2;
       nir_def *inv = nir_load_invocation_id(&cb);
@@ -1559,7 +1559,7 @@ fused_tess_astra_regression_suite(void)
       };
       for (unsigned i = 0; i < ARRAY_SIZE(f7_cases); ++i) {
          nir_builder mb = nir_builder_init_simple_shader(
-            MESA_SHADER_MESH, &agx_nir_options, "f7_dyn_mesh");
+            MESA_SHADER_MESH, &apple9_nir_options, "f7_dyn_mesh");
          mb.shader->info.io_lowered = true;
          mb.shader->info.workgroup_size[0] = 32;
          mb.shader->info.workgroup_size[1] = mb.shader->info.workgroup_size[2] = 1;
@@ -2516,7 +2516,7 @@ fused_tess_multipatch_suite(void)
       for (unsigned out_v = 3; out_v <= 4; ++out_v) {
          nir_shader *vs = make_fused_vs(2, false);
          nir_builder cb = nir_builder_init_simple_shader(
-            MESA_SHADER_TESS_CTRL, &agx_nir_options, "mp_multi_inv_tcs");
+            MESA_SHADER_TESS_CTRL, &apple9_nir_options, "mp_multi_inv_tcs");
          cb.shader->info.io_lowered = true;
          cb.shader->info.tess.tcs_vertices_out = out_v;
          nir_def *inv = nir_load_invocation_id(&cb);
@@ -2562,7 +2562,7 @@ fused_tess_multipatch_suite(void)
       {
          nir_shader *vs = make_fused_vs(1, false);
          nir_builder cb = nir_builder_init_simple_shader(
-            MESA_SHADER_TESS_CTRL, &agx_nir_options, "t1_mod_cp");
+            MESA_SHADER_TESS_CTRL, &apple9_nir_options, "t1_mod_cp");
          cb.shader->info.io_lowered = true;
          cb.shader->info.tess.tcs_vertices_out = 3;
          nir_def *inv = nir_load_invocation_id(&cb);
@@ -2608,7 +2608,7 @@ fused_tess_multipatch_suite(void)
       {
          nir_shader *vs = make_fused_vs(3, false);
          nir_builder cb = nir_builder_init_simple_shader(
-            MESA_SHADER_TESS_CTRL, &agx_nir_options, "t1_wide_k10");
+            MESA_SHADER_TESS_CTRL, &apple9_nir_options, "t1_wide_k10");
          cb.shader->info.io_lowered = true;
          cb.shader->info.tess.tcs_vertices_out = 3;
          nir_def *inv = nir_load_invocation_id(&cb);
@@ -2678,7 +2678,7 @@ fused_tess_multipatch_suite(void)
       {
          nir_shader *vs = make_fused_vs(1, false);
          nir_builder cb = nir_builder_init_simple_shader(
-            MESA_SHADER_TESS_CTRL, &agx_nir_options, "t1_cross_cp");
+            MESA_SHADER_TESS_CTRL, &apple9_nir_options, "t1_cross_cp");
          cb.shader->info.io_lowered = true;
          cb.shader->info.tess.tcs_vertices_out = 3;
          nir_def *inv = nir_load_invocation_id(&cb);
@@ -2721,7 +2721,7 @@ fused_tess_multipatch_suite(void)
       {
          nir_shader *vs = make_fused_vs(1, false);
          nir_builder cb = nir_builder_init_simple_shader(
-            MESA_SHADER_TESS_CTRL, &agx_nir_options, "t1_cond_cp");
+            MESA_SHADER_TESS_CTRL, &apple9_nir_options, "t1_cond_cp");
          cb.shader->info.io_lowered = true;
          cb.shader->info.tess.tcs_vertices_out = 3;
          nir_def *inv = nir_load_invocation_id(&cb);
@@ -2815,7 +2815,7 @@ fused_tess_multipatch_suite(void)
       /* 3g: Heavy VS with loop -> rejected from Tier 2, runs Tier 1 */
       {
          nir_builder vb = nir_builder_init_simple_shader(
-            MESA_SHADER_VERTEX, &agx_nir_options, "t1_loop_vs");
+            MESA_SHADER_VERTEX, &apple9_nir_options, "t1_loop_vs");
          vb.shader->info.io_lowered = true;
          nir_def *pos = nir_load_input(
             &vb, 4, 32, nir_imm_int(&vb, 0), .dest_type = nir_type_float32,
@@ -2857,7 +2857,7 @@ fused_tess_multipatch_suite(void)
       /* 3h: Heavy VS with >1 texture fetch + TCS with top-level barrier -> Tier 1 */
       {
          nir_builder vb = nir_builder_init_simple_shader(
-            MESA_SHADER_VERTEX, &agx_nir_options, "t1_2tex_vs");
+            MESA_SHADER_VERTEX, &apple9_nir_options, "t1_2tex_vs");
          vb.shader->info.io_lowered = true;
          nir_def *pos = nir_load_input(
             &vb, 4, 32, nir_imm_int(&vb, 0), .dest_type = nir_type_float32,
@@ -2885,7 +2885,7 @@ fused_tess_multipatch_suite(void)
          nir_shader_gather_info(vb.shader, nir_shader_get_entrypoint(vb.shader));
 
          nir_builder cb = nir_builder_init_simple_shader(
-            MESA_SHADER_TESS_CTRL, &agx_nir_options, "t1_barrier_tcs");
+            MESA_SHADER_TESS_CTRL, &apple9_nir_options, "t1_barrier_tcs");
          cb.shader->info.io_lowered = true;
          cb.shader->info.tess.tcs_vertices_out = 3;
          nir_def *inv = nir_load_invocation_id(&cb);
@@ -3017,7 +3017,7 @@ fused_tess_multipatch_suite(void)
          bool raw_lvls = (kind == 2);
          /* Pure header/level TCS reading no VS inputs so host eval needs no VBO. */
          nir_builder vb = nir_builder_init_simple_shader(
-            MESA_SHADER_VERTEX, &agx_nir_options, "cull_zero_vs");
+            MESA_SHADER_VERTEX, &apple9_nir_options, "cull_zero_vs");
          vb.shader->info.io_lowered = true;
          nir_store_output(&vb, nir_imm_vec4(&vb, 0, 0, 0, 1), nir_imm_int(&vb, 0),
                           .write_mask = 0xf, .src_type = nir_type_float32,
@@ -3029,7 +3029,7 @@ fused_tess_multipatch_suite(void)
          nir_shader *tes;
          if (header_only) {
             nir_builder eb = nir_builder_init_simple_shader(
-               MESA_SHADER_TESS_EVAL, &agx_nir_options, "hdr_only_tes");
+               MESA_SHADER_TESS_EVAL, &apple9_nir_options, "hdr_only_tes");
             eb.shader->info.io_lowered = true;
             eb.shader->info.tess._primitive_mode = TESS_PRIMITIVE_TRIANGLES;
             eb.shader->info.tess.spacing = TESS_SPACING_EQUAL;
@@ -3113,7 +3113,7 @@ fused_tess_multipatch_suite(void)
           * patch 2=1 (small), patch 3=8 (large) -> odd n_segs=3! Compare K=16
           * emitted PrimitiveID sequence & bit-exact vertex positions against K=1! */
          nir_builder vb = nir_builder_init_simple_shader(
-            MESA_SHADER_VERTEX, &agx_nir_options, "e2e_vs");
+            MESA_SHADER_VERTEX, &apple9_nir_options, "e2e_vs");
          vb.shader->info.io_lowered = true;
          nir_store_output(&vb, nir_imm_vec4(&vb, 0, 0, 0, 1), nir_imm_int(&vb, 0),
                           .write_mask = 0xf, .src_type = nir_type_float32,
@@ -3121,7 +3121,7 @@ fused_tess_multipatch_suite(void)
          nir_shader_gather_info(vb.shader, nir_shader_get_entrypoint(vb.shader));
 
          nir_builder cb = nir_builder_init_simple_shader(
-            MESA_SHADER_TESS_CTRL, &agx_nir_options, "e2e_mixed_tcs");
+            MESA_SHADER_TESS_CTRL, &apple9_nir_options, "e2e_mixed_tcs");
          cb.shader->info.io_lowered = true;
          cb.shader->info.tess.tcs_vertices_out = 3;
          nir_def *inv = nir_load_invocation_id(&cb);
@@ -3307,7 +3307,7 @@ fused_tess_multipatch_suite(void)
        * rejects fused tessellation cleanly even when TCS reads no VS inputs. */
       {
          nir_builder vb = nir_builder_init_simple_shader(
-            MESA_SHADER_VERTEX, &agx_nir_options, "t1_atomic_vs");
+            MESA_SHADER_VERTEX, &apple9_nir_options, "t1_atomic_vs");
          vb.shader->info.io_lowered = true;
          nir_def *g = nir_load_global(
             &vb, 4, 32, nir_imm_int64(&vb, 0x100000), .align_mul = 4,
@@ -3330,7 +3330,7 @@ fused_tess_multipatch_suite(void)
       }
       {
          nir_builder vb = nir_builder_init_simple_shader(
-            MESA_SHADER_VERTEX, &agx_nir_options, "volatile_vs");
+            MESA_SHADER_VERTEX, &apple9_nir_options, "volatile_vs");
          vb.shader->info.io_lowered = true;
          nir_def *g = nir_load_global(
             &vb, 4, 32, nir_imm_int64(&vb, 0x100000), .align_mul = 4,
@@ -3341,7 +3341,7 @@ fused_tess_multipatch_suite(void)
          nir_shader_gather_info(vb.shader, nir_shader_get_entrypoint(vb.shader));
          /* TCS writes constant output without reading ANY VS inputs. */
          nir_builder cb = nir_builder_init_simple_shader(
-            MESA_SHADER_TESS_CTRL, &agx_nir_options, "no_vs_read_tcs");
+            MESA_SHADER_TESS_CTRL, &apple9_nir_options, "no_vs_read_tcs");
          cb.shader->info.io_lowered = true;
          cb.shader->info.tess.tcs_vertices_out = 3;
          nir_def *inv = nir_load_invocation_id(&cb);
@@ -3374,7 +3374,7 @@ fused_tess_multipatch_suite(void)
       for (unsigned mode = 0; mode < 3; ++mode) {
          nir_shader *vs = make_fused_vs(1, false);
          nir_builder cb = nir_builder_init_simple_shader(
-            MESA_SHADER_TESS_CTRL, &agx_nir_options, "t2_dev_bar_tcs");
+            MESA_SHADER_TESS_CTRL, &apple9_nir_options, "t2_dev_bar_tcs");
          cb.shader->info.io_lowered = true;
          cb.shader->info.tess.tcs_vertices_out = 3;
          nir_def *inv = nir_load_invocation_id(&cb);
@@ -3470,7 +3470,7 @@ fused_tess_multipatch_suite(void)
          for (unsigned oi = 0; oi < 2; ++oi) {
             nir_shader *vs = make_fused_vs(1, false);
             nir_builder cb = nir_builder_init_simple_shader(
-               MESA_SHADER_TESS_CTRL, &agx_nir_options, "unguarded_const_tcs");
+               MESA_SHADER_TESS_CTRL, &apple9_nir_options, "unguarded_const_tcs");
             cb.shader->info.io_lowered = true;
             cb.shader->info.tess.tcs_vertices_out = ovs[oi];
             nir_def *inv = nir_load_invocation_id(&cb);
@@ -3512,7 +3512,7 @@ fused_tess_multipatch_suite(void)
          nir_shader *tcs = make_fused_tcs(16, 3, 2.0f, 2.0f, false, false, false,
                                           TESS_SPACING_EQUAL, false, false);
          nir_builder eb = nir_builder_init_simple_shader(
-            MESA_SHADER_TESS_EVAL, &agx_nir_options, "wide16_tes");
+            MESA_SHADER_TESS_EVAL, &apple9_nir_options, "wide16_tes");
          eb.shader->info.io_lowered = true;
          eb.shader->info.tess._primitive_mode = TESS_PRIMITIVE_TRIANGLES;
          eb.shader->info.tess.spacing = TESS_SPACING_EQUAL;
@@ -3558,7 +3558,7 @@ fused_tess_multipatch_suite(void)
       {
          nir_shader *vs = make_fused_vs(1, false);
          nir_builder cb = nir_builder_init_simple_shader(
-            MESA_SHADER_TESS_CTRL, &agx_nir_options, "t2_vec_guard_tcs");
+            MESA_SHADER_TESS_CTRL, &apple9_nir_options, "t2_vec_guard_tcs");
          cb.shader->info.io_lowered = true;
          cb.shader->info.tess.tcs_vertices_out = 3;
          nir_def *inv = nir_load_invocation_id(&cb);
@@ -4017,7 +4017,7 @@ fused_tess_hightess_chunker_suite(void)
     *    inner/outer mismatches, and all 4 meshlet shapes! */
    {
       nir_builder vb = nir_builder_init_simple_shader(
-         MESA_SHADER_VERTEX, &agx_nir_options, "ht_vs");
+         MESA_SHADER_VERTEX, &apple9_nir_options, "ht_vs");
       vb.shader->info.io_lowered = true;
       nir_store_output(&vb, nir_imm_vec4(&vb, 0, 0, 0, 1), nir_imm_int(&vb, 0),
                        .write_mask = 0xf, .src_type = nir_type_float32,
@@ -4026,7 +4026,7 @@ fused_tess_hightess_chunker_suite(void)
 
       /* TCS reading 6 floats [o0,o1,o2,o3,i0,i1] from UBO 0 for patch 0. */
       nir_builder cb = nir_builder_init_simple_shader(
-         MESA_SHADER_TESS_CTRL, &agx_nir_options, "ht_ubo_tcs");
+         MESA_SHADER_TESS_CTRL, &apple9_nir_options, "ht_ubo_tcs");
       cb.shader->info.io_lowered = true;
       cb.shader->info.tess.tcs_vertices_out = 3;
       nir_def *inv = nir_load_invocation_id(&cb);
@@ -4252,7 +4252,7 @@ fused_tess_hightess_chunker_suite(void)
          ubo_mix[k] = f32_to_u32(mix_lvls[k]);
 
       nir_builder mcb = nir_builder_init_simple_shader(
-         MESA_SHADER_TESS_CTRL, &agx_nir_options, "ht_mix16_tcs");
+         MESA_SHADER_TESS_CTRL, &apple9_nir_options, "ht_mix16_tcs");
       mcb.shader->info.io_lowered = true;
       mcb.shader->info.tess.tcs_vertices_out = 3;
       nir_def *minv = nir_load_invocation_id(&mcb);
@@ -4503,7 +4503,7 @@ fused_tess_hightess_chunker_suite(void)
        *      in OBJECT and produce bit-identical output vs dynamic (0). */
       {
          nir_builder svb = nir_builder_init_simple_shader(
-            MESA_SHADER_VERTEX, &agx_nir_options, "ht_vec_vs");
+            MESA_SHADER_VERTEX, &apple9_nir_options, "ht_vec_vs");
          svb.shader->info.io_lowered = true;
          nir_def *svid = nir_load_vertex_id(&svb);
          nir_def *sf = nir_u2f32(&svb, svid);
@@ -4517,7 +4517,7 @@ fused_tess_hightess_chunker_suite(void)
          /* Tier 1 general TCS: reads VS pos (triggers VS->SHM), writes modified
           * per-vertex VAR0 + patch constant PATCH0. */
          nir_builder scb = nir_builder_init_simple_shader(
-            MESA_SHADER_TESS_CTRL, &agx_nir_options, "ht_vec_tcs");
+            MESA_SHADER_TESS_CTRL, &apple9_nir_options, "ht_vec_tcs");
          scb.shader->info.io_lowered = true;
          scb.shader->info.tess.tcs_vertices_out = 3;
          nir_def *sinv = nir_load_invocation_id(&scb);
@@ -4548,7 +4548,7 @@ fused_tess_hightess_chunker_suite(void)
          /* Pre-scalarized TES (4 separate scalar loads per CP + 4 scalar PATCH0
           * loads, mimicking DXVK/SPIR-V scalarized IO). */
          nir_builder seb = nir_builder_init_simple_shader(
-            MESA_SHADER_TESS_EVAL, &agx_nir_options, "ht_vec_tes");
+            MESA_SHADER_TESS_EVAL, &apple9_nir_options, "ht_vec_tes");
          seb.shader->info.io_lowered = true;
          seb.shader->info.tess._primitive_mode = TESS_PRIMITIVE_TRIANGLES;
          seb.shader->info.tess.spacing = TESS_SPACING_EQUAL;
@@ -4737,7 +4737,7 @@ fused_tess_hightess_chunker_suite(void)
           * + 16 B PATCH0 + 24 B raw levels (payload 15,976 B <= 16 KiB,
           * SHM 16,896 + 15,888 > 32 KiB -> forces tcs_to_shm = false). */
          nir_builder dvb = nir_builder_init_simple_shader(
-            MESA_SHADER_VERTEX, &agx_nir_options, "k1_direct_vs");
+            MESA_SHADER_VERTEX, &apple9_nir_options, "k1_direct_vs");
          dvb.shader->info.io_lowered = true;
          nir_def *vid = nir_u2f32(&dvb, nir_load_vertex_id(&dvb));
          nir_store_output(&dvb, nir_vec4(&dvb, vid, nir_imm_float(&dvb, 2.0f),
@@ -4756,7 +4756,7 @@ fused_tess_hightess_chunker_suite(void)
          nir_shader_gather_info(dvb.shader, nir_shader_get_entrypoint(dvb.shader));
 
          nir_builder dcb = nir_builder_init_simple_shader(
-            MESA_SHADER_TESS_CTRL, &agx_nir_options, "k1_direct_tcs");
+            MESA_SHADER_TESS_CTRL, &apple9_nir_options, "k1_direct_tcs");
          dcb.shader->info.io_lowered = true;
          dcb.shader->info.tess.tcs_vertices_out = 32;
          nir_def *inv = nir_load_invocation_id(&dcb);
@@ -4798,7 +4798,7 @@ fused_tess_hightess_chunker_suite(void)
          nir_shader_gather_info(dcb.shader, nir_shader_get_entrypoint(dcb.shader));
 
          nir_builder deb = nir_builder_init_simple_shader(
-            MESA_SHADER_TESS_EVAL, &agx_nir_options, "k1_direct_tes");
+            MESA_SHADER_TESS_EVAL, &apple9_nir_options, "k1_direct_tes");
          deb.shader->info.io_lowered = true;
          deb.shader->info.tess._primitive_mode = TESS_PRIMITIVE_TRIANGLES;
          deb.shader->info.tess.spacing = TESS_SPACING_EQUAL;

@@ -106,7 +106,7 @@ hk_apple9_tile_helper(struct hk_device *dev,
       goto done;
    }
 
-   nir = agx_nir_apple9_tilebuffer(&agx_nir_options, key);
+   nir = agx_nir_apple9_tilebuffer(&apple9_nir_options, key);
    if (!agx_compile_apple9_fragment_mrt(nir, NULL, blend, key->count, &part,
                                         &reason)) {
       fprintf(stderr, "Apple9 tile helper: %s\n",

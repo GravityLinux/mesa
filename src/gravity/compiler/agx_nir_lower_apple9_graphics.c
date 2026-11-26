@@ -424,7 +424,7 @@ apple9_lower_compute_lod_query(nir_builder *b, nir_instr *instr, void *data)
  * hardware returns continuous LODs; GL additionally applies mip selection to
  * the first component. Bias goes through the normal sample-bias operand. */
 static bool
-apple9_lower_texture_lod_query(nir_builder *b, nir_instr *instr, void *data)
+apple9_lower_texture_lod_query(nir_builder *b, nir_instr *instr, UNUSED void *data)
 {
    if (instr->type != nir_instr_type_tex)
       return false;
@@ -464,114 +464,11 @@ apple9_lower_texture_lod_query(nir_builder *b, nir_instr *instr, void *data)
     * destination fails NIR validation after the next pass with progress. */
    b->cursor = nir_after_instr(instr);
    tex->def.num_components = nir_tex_instr_dest_size(tex);
-   nir_def *level = nir_channel(b, &tex->def, 0);
-   if (data && tex->sampler_index < 32) {
-      const struct agx_apple9_sampler_key *key = data;
-      if (key[tex->sampler_index].mip_filter == PIPE_TEX_MIPFILTER_NONE)
-         level = nir_imm_float(b, 0);
-      else if (key[tex->sampler_index].mip_filter == PIPE_TEX_MIPFILTER_NEAREST)
-         level = nir_fadd_imm(b, nir_fceil(b, nir_fadd_imm(b, level, 0.5)), -1.0);
-   }
-   nir_def *result = nir_vec2(b, level, nir_channel(b, &tex->def, 1));
+   nir_def *result =
+      nir_vec2(b, nir_channel(b, &tex->def, 0), nir_channel(b, &tex->def, 1));
    nir_def_rewrite_uses_after(&tex->def, result);
    return true;
 }
-
-/* Sampler bias is per-draw state, independent of a shader's explicit bias.
- * Keep this in FP32, matching the rest of the Apple9 texture operands. */
-bool
-agx_nir_lower_apple9_sampler_state(
-   nir_shader *nir, const struct agx_apple9_sampler_key key[32],
-   const char **reason)
-{
-   nir_lower_global_vars_to_local(nir);
-   nir_split_var_copies(nir);
-   nir_lower_var_copies(nir);
-   nir_lower_vars_to_ssa(nir);
-   bool optimized;
-   do {
-      optimized = nir_opt_constant_folding(nir);
-      optimized |= nir_opt_copy_prop(nir);
-      optimized |= nir_opt_remove_phis(nir);
-      optimized |= nir_opt_loop_unroll(nir);
-      optimized |= nir_opt_dead_cf(nir);
-      optimized |= nir_opt_dce(nir);
-   } while (optimized);
-   nir_lower_samplers(nir);
-   nir_opt_constant_folding(nir);
-   nir_shader_instructions_pass(nir, apple9_lower_rectangle,
-                                nir_metadata_control_flow, NULL);
-   const nir_lower_tex_options options = {
-      .lower_txp = ~0u, .lower_1d = true,
-      .lower_rect = true, .lower_rect_offset = true,
-   };
-   nir_lower_tex(nir, &options);
-   nir_shader_instructions_pass(nir, apple9_lower_texture_lod_query,
-                                nir_metadata_control_flow, (void *)key);
-   if (!agx_nir_lower_apple9_texture_offsets(nir, key, reason))
-      return false;
-   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
-   nir_foreach_block(block, impl) {
-      nir_foreach_instr(instr, block) {
-         if (instr->type != nir_instr_type_tex)
-            continue;
-         nir_tex_instr *tex = nir_instr_as_tex(instr);
-         if (tex->texture_index >= 32 || tex->sampler_index >= 32) {
-            *reason = "Apple9 texture binding exceeds 32 entries";
-            return false;
-         }
-      }
-   }
-   nir_builder b = nir_builder_create(impl);
-   bool progress = false;
-   nir_foreach_block(block, impl) {
-      nir_foreach_instr_safe(instr, block) {
-         if (instr->type != nir_instr_type_tex)
-            continue;
-         nir_tex_instr *tex = nir_instr_as_tex(instr);
-         if (tex->op != nir_texop_tex && tex->op != nir_texop_txb &&
-             tex->op != nir_texop_txl && tex->op != nir_texop_txd)
-            continue;
-         if (tex->backend_flags & AGX_APPLE9_TEXTURE_LOD_QUERY)
-            continue;
-         /* Normalized depth formats clamp the comparison reference to [0,1].
-          * Z24 uses float storage through u_transfer_helper, so the texture
-          * descriptor cannot infer this API-format requirement. */
-         if (tex->is_shadow &&
-             (key[tex->texture_index].flags & AGX_APPLE9_CLAMP_SHADOW_REFERENCE)) {
-            int cmp = nir_tex_instr_src_index(tex, nir_tex_src_comparator);
-            if (cmp >= 0) {
-               b.cursor = nir_before_instr(instr);
-               nir_src_rewrite(&tex->src[cmp].src,
-                              nir_fsat(&b, tex->src[cmp].src.ssa));
-               progress = true;
-            }
-         }
-         const struct agx_apple9_sampler_key *state = &key[tex->sampler_index];
-         bool cube = tex->sampler_dim == GLSL_SAMPLER_DIM_CUBE;
-         /* Comparison samples stay native: as an array layer they take the
-          * array-comparison form, whose implicit-LOD encoding returns the
-          * stored depth instead of the comparison result. 2D arrays reroute
-          * that through gradients; a cube face here keeps the native cube
-          * sample and its per-face clamp. */
-         /* Implicit-LOD samples stay native too. As an array layer, each
-          * pixel picks its own face, so a quad straddling a face edge gets a
-          * discontinuous derivative and selects too high a level; the native
-          * cube derives the LOD from the direction vector. */
-         bool implicit_lod = tex->op == nir_texop_tex || tex->op == nir_texop_txb;
-         if (cube && !state->seamless_cube_map && !tex->is_shadow && !implicit_lod) {
-            /* Cube filtering always clamps the selected face on Apple9.
-             * Sampling that face as an array layer restores ordinary 2D
-             * wrapping when seamless cube filtering is disabled. */
-            tex->backend_flags |= AGX_APPLE9_TEXTURE_CUBE_AS_ARRAY;
-            progress = true;
-         }
-      }
-   }
-   nir_progress(progress, impl, nir_metadata_control_flow);
-   return true;
-}
-
 
 static nir_def *
 apple9_fetch_buffer(nir_builder *b, const nir_tex_instr *orig, nir_def *index)
@@ -1875,23 +1772,8 @@ static bool
 apple9_lower_vertex_input(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 {
    struct apple9_vertex_lower *lower = data;
-   if (intr->intrinsic == nir_intrinsic_store_output && lower->layout &&
-       lower->layout->clip_halfz &&
-       nir_intrinsic_io_semantics(intr).location == VARYING_SLOT_POS) {
-      if (intr->num_components != 4 || nir_intrinsic_component(intr)) {
-         lower->valid = false;
-         return false;
-      }
-      b->cursor = nir_before_instr(&intr->instr);
-      nir_def *pos = intr->src[0].ssa;
-      nir_def *z = nir_fmul_imm(b, nir_fadd(b, nir_channel(b, pos, 2),
-                                           nir_channel(b, pos, 3)), .5f);
-      nir_src_rewrite(&intr->src[0], nir_vector_insert_imm(b, pos, z, 2));
-      return true;
-   }
    if (intr->intrinsic != nir_intrinsic_load_input)
       return false;
-   /* Gallium compacts elements independently of API attribute locations. */
    unsigned attribute = nir_intrinsic_base(intr);
    if (lower->layout && attribute < 16 && intr->def.bit_size == 32 &&
        lower->layout->format[attribute] == PIPE_FORMAT_NONE) {
@@ -1908,7 +1790,8 @@ apple9_lower_vertex_input(nir_builder *b, nir_intrinsic_instr *intr, void *data)
       nir_def_replace(&intr->def, nir_vec(b, values, intr->num_components));
       return true;
    }
-   if (!lower->layout || attribute >= 16 || intr->def.bit_size != 32 ||
+   if (!lower->layout || !lower->layout->buffer_descriptor_ubo ||
+       attribute >= 16 || intr->def.bit_size != 32 ||
        intr->num_components < 1 || intr->num_components > 4 ||
        nir_intrinsic_component(intr) + intr->num_components > 4 ||
        !nir_src_is_const(intr->src[0]) || nir_src_as_uint(intr->src[0]) ||
@@ -1939,9 +1822,7 @@ apple9_lower_vertex_input(nir_builder *b, nir_intrinsic_instr *intr, void *data)
       const struct util_format_channel_description *ch = &desc->channel[swizzle];
       bool packed = (ch->size % 8) || (ch->shift % 8);
       unsigned bytes = packed ? 4 : ch->size / 8;
-      unsigned add = lower->layout->offset[attribute] + (packed ? 0 : ch->shift / 8);
-      if (!bytes || (!lower->layout->buffer_descriptor_ubo &&
-                     ((lower->layout->stride[attribute] % bytes) || (add % bytes)))) {
+      if (!bytes) {
          lower->valid = false;
          return false;
       }
@@ -1973,8 +1854,7 @@ apple9_lower_vertex_input(nir_builder *b, nir_intrinsic_instr *intr, void *data)
       return true;
    }
 
-   /* Choose vectorized load mode on the descriptor path (and for 32-bit
-    * aligned arrays on the legacy UBO path). */
+   /* Choose vectorized load mode on the descriptor path. */
    enum {
       VTX_LOAD_SCALAR,
       VTX_LOAD_PACKED32,
@@ -1993,18 +1873,16 @@ apple9_lower_vertex_input(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    } else if (uniform_bits_ok && uniform_bits == 32) {
       load_mode = VTX_LOAD_ARRAY32;
       load_align = 4;
-   } else if (lower->layout->buffer_descriptor_ubo && uniform_bits_ok &&
-              uniform_bits == 16 && (block_bytes == 4 || block_bytes == 8) &&
+   } else if (uniform_bits_ok && uniform_bits == 16 &&
+              (block_bytes == 4 || block_bytes == 8) &&
               apple9_vertex_attr_proven_align(lower, proven_block, attribute, 4)) {
       load_mode = VTX_LOAD_ARRAY16_U32;
       load_align = 4;
-   } else if (lower->layout->buffer_descriptor_ubo && uniform_bits_ok &&
-              uniform_bits == 8 && block_bytes == 4 &&
+   } else if (uniform_bits_ok && uniform_bits == 8 && block_bytes == 4 &&
               apple9_vertex_attr_proven_align(lower, proven_block, attribute, 4)) {
       load_mode = VTX_LOAD_ARRAY8_U32;
       load_align = 4;
-   } else if (lower->layout->buffer_descriptor_ubo && uniform_bits_ok &&
-              uniform_bits == 8 && block_bytes == 2 &&
+   } else if (uniform_bits_ok && uniform_bits == 8 && block_bytes == 2 &&
               apple9_vertex_attr_proven_align(lower, proven_block, attribute, 2)) {
       load_mode = VTX_LOAD_ARRAY8_U16;
       load_align = 2;
@@ -2024,15 +1902,11 @@ apple9_lower_vertex_input(nir_builder *b, nir_intrinsic_instr *intr, void *data)
                        nir_imm_int(b, lower->layout->draw_params_ubo),
                        nir_imm_int(b, 4), .align_mul = 4,
                        .range_base = 4, .range = 4);
-      index = nir_iadd(b, index, base_instance);
       index64 = nir_iadd(b, index64, nir_u2u64(b, base_instance));
    }
-   nir_def *offset = nir_iadd_imm(b,
-      nir_imul_imm(b, index, lower->layout->stride[attribute]),
-      lower->layout->offset[attribute]);
    nir_def *safe_base = NULL;
    uint64_t safe_disp = 0;
-   if (lower->layout->buffer_descriptor_ubo) {
+   {
       unsigned descriptor_size = lower->layout->dynamic_stride ? 32 : 16;
       unsigned descriptor_offset =
          lower->layout->buffer[attribute] * descriptor_size;
@@ -2110,30 +1984,18 @@ apple9_lower_vertex_input(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    bool packed_half_2x16 = false;
 
    if (load_mode == VTX_LOAD_PACKED32) {
-      if (safe_base) {
-         loaded_vec = nir_load_global_constant(
-            b, 1, 32, apple9_vertex_addr_with_disp(b, safe_base, safe_disp),
-            .align_mul = 4);
-      } else {
-         loaded_vec = nir_load_ubo(
-            b, 1, 32, nir_imm_int(b, 32 + lower->layout->buffer[attribute]),
-            offset, .align_mul = 4, .range = ~0u);
-      }
+      loaded_vec = nir_load_global_constant(
+         b, 1, 32, apple9_vertex_addr_with_disp(b, safe_base, safe_disp),
+         .align_mul = 4);
    } else if (load_mode == VTX_LOAD_ARRAY32) {
       unsigned min_ch = min_byte / 4;
       unsigned max_ch = (max_byte - 1) / 4;
       unsigned comps = max_ch - min_ch + 1;
       vec_base_unit = min_ch;
-      if (safe_base) {
-         loaded_vec = nir_load_global_constant(
-            b, comps, 32,
-            apple9_vertex_addr_with_disp(b, safe_base, safe_disp + min_ch * 4),
-            .align_mul = 4);
-      } else {
-         loaded_vec = nir_load_ubo(
-            b, comps, 32, nir_imm_int(b, 32 + lower->layout->buffer[attribute]),
-            nir_iadd_imm(b, offset, min_ch * 4), .align_mul = 4, .range = ~0u);
-      }
+      loaded_vec = nir_load_global_constant(
+         b, comps, 32,
+         apple9_vertex_addr_with_disp(b, safe_base, safe_disp + min_ch * 4),
+         .align_mul = 4);
    } else if (load_mode == VTX_LOAD_ARRAY16_U32) {
       unsigned min_w = min_byte / 4;
       unsigned max_w = (max_byte - 1) / 4;
@@ -2267,18 +2129,10 @@ apple9_lower_vertex_input(nir_builder *b, nir_intrinsic_instr *intr, void *data)
          }
       } else {
          unsigned bytes = ch->size / 8;
-         if (safe_base) {
-            value = nir_load_global_constant(
-               b, 1, ch->size,
-               apple9_vertex_addr_with_disp(b, safe_base, safe_disp + ch->shift / 8),
-               .align_mul = bytes);
-         } else {
-            value = nir_load_ubo(
-               b, 1, ch->size,
-               nir_imm_int(b, 32 + lower->layout->buffer[attribute]),
-               nir_iadd_imm(b, offset, ch->shift / 8),
-               .align_mul = bytes, .range = ~0u);
-         }
+         value = nir_load_global_constant(
+            b, 1, ch->size,
+            apple9_vertex_addr_with_disp(b, safe_base, safe_disp + ch->shift / 8),
+            .align_mul = bytes);
          value = apple9_convert_vertex_channel(b, value, ch);
       }
       components[c] = value;
@@ -2874,7 +2728,7 @@ apple9_lower_textures(nir_shader *nir)
        * sampler descriptor (AGX_BORDER_COLOUR_CUSTOM), so sample_border()
        * returns the swizzled custom border without any shader lowering. */
       const char *offset_reason = NULL;
-      agx_nir_lower_apple9_texture_offsets(nir, NULL, &offset_reason);
+      agx_nir_lower_apple9_texture_offsets(nir, &offset_reason);
    }
    nir_shader_instructions_pass(nir, apple9_lower_buffer_texture,
                                 nir_metadata_none, NULL);

@@ -10,6 +10,7 @@
  */
 
 #include "agx_apple9_ir_priv.h"
+#include "agx_apple9_mesh_encoding.h"
 #include "agx_compile.h"
 #include "util/hash_table.h"
 #include "util/u_dynarray.h"
@@ -1853,4 +1854,85 @@ agx_apple9_assign_vir_scoreboard_slots(struct agx_apple9_vir_program *program,
 fail:
    free(handoff_slot);
    return false;
+}
+
+bool
+agx_apple9_decode_mesh(const uint8_t in[6],
+                       struct agx_apple9_mesh_instruction *ins)
+{
+   if (!in || !ins)
+      return false;
+   uint64_t word = 0;
+   for (unsigned i = 0; i < 6; ++i)
+      word |= (uint64_t)in[i] << (8 * i);
+
+   struct agx_apple9_mesh_instruction decoded = {0};
+   decoded.input_wait_mask = (word >> 12) & 0x3f;
+   word &= ~(UINT64_C(0x3f) << 12);
+   const uint64_t count_mask =
+      (UINT64_C(255) << 24) | (UINT64_C(255) << 33) | (UINT64_C(1) << 42);
+   const uint64_t submit_mask = (UINT64_C(255) << 24) | (UINT64_C(3) << 35);
+   if ((word & ~count_mask) == UINT64_C(0x300000540357)) {
+      unsigned a = (word >> 24) & 255, b = (word >> 33) & 255;
+      decoded.kind = AGX_APPLE9_MESH_CONTROL;
+      decoded.count_gpr = a / 2;
+      decoded.count_high = a & 1;
+      decoded.auxiliary_gpr = b / 2;
+      decoded.auxiliary_high = b & 1;
+      decoded.control42 = (word >> 42) & 1;
+      if (decoded.count_gpr >= AGX_APPLE9_GPR_COUNT ||
+          decoded.auxiliary_gpr >= AGX_APPLE9_GPR_COUNT)
+         return false;
+   } else if ((word & ~submit_mask) == UINT64_C(0x0006005406d7)) {
+      decoded.kind = AGX_APPLE9_MESH_SUBMIT;
+      decoded.source_gpr = (word >> 24) & 127;
+      decoded.release = (word >> 31) & 1;
+      decoded.mode = (word >> 35) & 3;
+      if (decoded.mode > AGX_APPLE9_MESH_SUBMIT_CHANNEL ||
+          (decoded.mode == AGX_APPLE9_MESH_SUBMIT_CULL && decoded.input_wait_mask) ||
+          decoded.source_gpr >= AGX_APPLE9_GPR_COUNT ||
+          (decoded.mode != AGX_APPLE9_MESH_SUBMIT_CULL &&
+           decoded.source_gpr + 1 >= AGX_APPLE9_GPR_COUNT))
+         return false;
+   } else {
+      return false;
+   }
+
+   *ins = decoded;
+   return true;
+}
+
+bool
+agx_apple9_optimize_vir(struct agx_apple9_vir_program *p)
+{
+   return agx_apple9_optimize_vir_with_constants(p, NULL);
+}
+
+bool
+agx_apple9_encoding_accepts_gpr_tuple(enum agx_apple9_encoding encoding,
+                                      const unsigned *gprs,
+                                      unsigned operand_count, unsigned bits)
+{
+   const struct agx_apple9_encoding_info *info =
+      agx_apple9_encoding_info(encoding);
+
+   unsigned gpr_operand_count = 0;
+   for (unsigned i = 0; i < info->operand_count; ++i)
+      gpr_operand_count += !!(info->operands[i].files & AGX_APPLE9_FILE_GPR);
+
+   if (operand_count != gpr_operand_count)
+      return false;
+
+   unsigned gpr_index = 0;
+   for (unsigned i = 0; i < info->operand_count; ++i) {
+      const struct agx_apple9_operand_constraint *operand = &info->operands[i];
+      if (!(operand->files & AGX_APPLE9_FILE_GPR))
+         continue;
+      if (!agx_apple9_encoding_accepts_gpr(encoding, operand->role,
+                                           gprs[gpr_index], bits))
+         return false;
+      ++gpr_index;
+   }
+
+   return true;
 }

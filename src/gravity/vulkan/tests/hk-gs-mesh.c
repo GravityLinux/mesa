@@ -116,7 +116,7 @@ static nir_shader *
 make_vs_vbo(bool with_var0, bool use_vbo, unsigned extra_alu)
 {
    nir_builder b = nir_builder_init_simple_shader(
-      MESA_SHADER_VERTEX, &agx_nir_options, "fused VS");
+      MESA_SHADER_VERTEX, &apple9_nir_options, "fused VS");
    b.shader->info.io_lowered = true;
    nir_def *vid = nir_load_vertex_id(&b);
    nir_def *iid = nir_load_instance_id(&b);
@@ -156,7 +156,7 @@ static nir_shader *
 make_fs_simple(bool reads_var0, bool reads_clip, bool reads_vp)
 {
    nir_builder b = nir_builder_init_simple_shader(
-      MESA_SHADER_FRAGMENT, &agx_nir_options, "fused FS");
+      MESA_SHADER_FRAGMENT, &apple9_nir_options, "fused FS");
    b.shader->info.io_lowered = true;
    nir_def *color = nir_imm_vec4(&b, 0.25f, 0.5f, 0.75f, 1.0f);
    if (reads_var0) {
@@ -199,7 +199,7 @@ make_gs_passthrough(enum mesa_prim in_prim, enum mesa_prim out_prim,
    unsigned k = in_prim == MESA_PRIM_POINTS ? 1
               : in_prim == MESA_PRIM_LINES  ? 2 : 3;
    nir_builder b = nir_builder_init_simple_shader(
-      MESA_SHADER_GEOMETRY, &agx_nir_options, "fused GS");
+      MESA_SHADER_GEOMETRY, &apple9_nir_options, "fused GS");
    b.shader->info.io_lowered = true;
    b.shader->info.gs.input_primitive = in_prim;
    b.shader->info.gs.output_primitive = out_prim;
@@ -318,7 +318,7 @@ static nir_shader *
 make_gs_split4(void)
 {
    nir_builder b = nir_builder_init_simple_shader(
-      MESA_SHADER_GEOMETRY, &agx_nir_options, "gs4 split");
+      MESA_SHADER_GEOMETRY, &apple9_nir_options, "gs4 split");
    b.shader->info.io_lowered = true;
    b.shader->info.gs.input_primitive = MESA_PRIM_TRIANGLES;
    b.shader->info.gs.output_primitive = MESA_PRIM_TRIANGLE_STRIP;
@@ -731,7 +731,7 @@ test_fused_nir_topologies_and_indices(void)
     *    + component-packed VS->GS varyings (VAR0.x, VAR0.yz, VAR0.w). */
    for (unsigned neg_bias = 0; neg_bias < 2; ++neg_bias) {
       nir_builder vb = nir_builder_init_simple_shader(
-         MESA_SHADER_VERTEX, &agx_nir_options, "fused_vs_zb");
+         MESA_SHADER_VERTEX, &apple9_nir_options, "fused_vs_zb");
       vb.shader->info.io_lowered = true;
       nir_def *vid = nir_load_vertex_id(&vb);
       nir_def *vzb = nir_load_vertex_id_zero_base(&vb);
@@ -760,7 +760,7 @@ test_fused_nir_topologies_and_indices(void)
       nir_shader_gather_info(vb.shader, nir_shader_get_entrypoint(vb.shader));
 
       nir_builder gb = nir_builder_init_simple_shader(
-         MESA_SHADER_GEOMETRY, &agx_nir_options, "fused_gs_zb");
+         MESA_SHADER_GEOMETRY, &apple9_nir_options, "fused_gs_zb");
       gb.shader->info.io_lowered = true;
       gb.shader->info.gs.input_primitive = MESA_PRIM_TRIANGLES;
       gb.shader->info.gs.output_primitive = MESA_PRIM_TRIANGLE_STRIP;

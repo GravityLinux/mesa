@@ -1585,7 +1585,7 @@ apple9_estimate_vir_pressure(const struct agx_apple9_vir_program *program)
 
 static bool
 apple9_run_native_candidate(struct agx_apple9_vir_program *program,
-                            bool cost_constraints, bool latency, unsigned slack,
+                            bool cost_constraints, bool latency,
                             bool uniform_remat, bool *copy_register,
                             struct agx_apple9_vir_program *out,
                             const char **reason, bool *remat_used)
@@ -1604,8 +1604,6 @@ apple9_run_native_candidate(struct agx_apple9_vir_program *program,
       opts.reserved_gprs = *copy_register ? 1u : 0u;
       opts.cost_register_constraints = cost_constraints;
       opts.latency_schedule = latency;
-      opts.pressure_slack = slack;
-      opts.auto_tier_slack = latency;
       opts.disable_uniform_remat = !uniform_remat;
       const uint64_t dbg = agx_get_compiler_debug();
       opts.skip_physical_schedule = true;
@@ -1662,17 +1660,6 @@ apple9_allocate_native_driver(struct agx_apple9_vir_program *program,
     * latency scheduling on spilling blocks (min_all > 80) while preserving
     * load/texture overlap on all low-pressure blocks of the same shader. */
    const bool first_latency = long_dependencies > 1;
-   unsigned first_slack = 0;
-   if (first_latency) {
-      unsigned clamped_peak =
-         MIN2(MAX2(peak_gprs, 1u), (unsigned)AGX_APPLE9_GPR_COUNT);
-      struct agx_occupancy tier =
-         agx_occupancy_for_register_count(2u * clamped_peak);
-      unsigned tier_gprs =
-         MIN2(tier.max_registers / 2u, (unsigned)AGX_APPLE9_GPR_COUNT);
-      if (tier_gprs > peak_gprs + 1)
-         first_slack = MIN2(8u, tier_gprs - peak_gprs - 1);
-   }
 
    struct agx_apple9_vir_program best, alternative;
    agx_apple9_vir_init(&best);
@@ -1682,13 +1669,13 @@ apple9_allocate_native_driver(struct agx_apple9_vir_program *program,
    bool used_banks = first_banks;
 
    bool ok = apple9_run_native_candidate(program, first_banks, first_latency,
-                                         first_slack, true, &copy_register,
+                                         true, &copy_register,
                                          &best, reason, &remat_used);
    if (!ok && (!first_banks || first_latency)) {
       agx_apple9_vir_finish(&best);
       agx_apple9_vir_init(&best);
       used_banks = true;
-      ok = apple9_run_native_candidate(program, true, false, 0, true,
+      ok = apple9_run_native_candidate(program, true, false, true,
                                        &copy_register, &best, reason,
                                        &remat_used);
    }
@@ -1705,7 +1692,7 @@ apple9_allocate_native_driver(struct agx_apple9_vir_program *program,
          bool alt_remat = false;
          bool alt_copy = copy_register;
          if (apple9_run_native_candidate(program, true, first_latency,
-                                         first_slack, true, &alt_copy,
+                                         true, &alt_copy,
                                          &alternative, &unused_reason,
                                          &alt_remat)) {
             struct agx_apple9_allocation_cost alt_cost =
@@ -1725,7 +1712,7 @@ apple9_allocate_native_driver(struct agx_apple9_vir_program *program,
          const char *unused_reason = NULL;
          bool alt_copy = copy_register;
          if (apple9_run_native_candidate(program, true, first_latency,
-                                         first_slack, false, &alt_copy,
+                                         false, &alt_copy,
                                          &alternative, &unused_reason, NULL)) {
             struct agx_apple9_allocation_cost alt_cost =
                apple9_allocation_cost(&alternative);

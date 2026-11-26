@@ -54,7 +54,7 @@ __wrap_agx_bo_unreference(struct agx_device *dev, struct agx_bo *bo)
 static nir_shader *
 mesh_source(void)
 {
-   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_MESH, &agx_nir_options,
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_MESH, &apple9_nir_options,
                                                   "tri merging mesh");
    b.shader->info.io_lowered = true;
    b.shader->info.workgroup_size[0] = b.shader->info.workgroup_size[1] =
@@ -86,7 +86,7 @@ mesh_source(void)
 static nir_shader *
 fragment_source(bool centroid)
 {
-   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, &agx_nir_options,
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, &apple9_nir_options,
                                                   "tri merging fragment");
    /* An application shader: hk does not gate internal ones. */
    b.shader->info.internal = false;
@@ -220,7 +220,7 @@ main(void)
     * exports while leaving FS unstippled for the draw-time stipple prolog. */
    {
       nir_builder gb = nir_builder_init_simple_shader(
-         MESA_SHADER_GEOMETRY, &agx_nir_options, "gs_dyn_stipple");
+         MESA_SHADER_GEOMETRY, &apple9_nir_options, "gs_dyn_stipple");
       gb.shader->info.internal = false;
       gb.shader->info.gs.input_primitive = MESA_PRIM_LINES;
       gb.shader->info.gs.output_primitive = MESA_PRIM_LINE_STRIP;

@@ -63,7 +63,7 @@ static void
 readers(void)
 {
    nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_VERTEX,
-                                                 &agx_nir_options, "push mask");
+                                                 &apple9_nir_options, "push mask");
    CHECK(hk_nir_push_constant_mask(b.shader) == 0);
    nir_load_push_constant(&b, 2, 32, nir_imm_int(&b, 8), .base = 4, .range = 256);
    CHECK(hk_nir_push_constant_mask(b.shader) == BITFIELD64_RANGE(3, 2));
@@ -74,7 +74,7 @@ readers(void)
    CHECK(hk_nir_push_constant_mask(b.shader) == UINT64_MAX);
    ralloc_free(b.shader);
 
-   b = nir_builder_init_simple_shader(MESA_SHADER_VERTEX, &agx_nir_options,
+   b = nir_builder_init_simple_shader(MESA_SHADER_VERTEX, &apple9_nir_options,
                                       "lowered push mask");
    nir_def *root = nir_load_root_agx(&b);
    nir_load_global_constant(&b, 4, 32,
@@ -101,7 +101,7 @@ check_final_reader(void)
 {
    const unsigned push = offsetof(struct hk_root_descriptor_table, push);
    nir_builder b = nir_builder_init_simple_shader(
-      MESA_SHADER_VERTEX, &agx_nir_options, "final root reader");
+      MESA_SHADER_VERTEX, &apple9_nir_options, "final root reader");
    nir_def *root = nir_load_ubo(&b, 1, 64, nir_imm_int(&b, 0),
       nir_imm_int(&b, offsetof(struct hk_root_descriptor_table, root_desc_addr)),
       .align_mul = 8, .range = UINT32_MAX);
@@ -120,7 +120,7 @@ check_final_reader(void)
    CHECK(hk_nir_final_push_constant_mask(b.shader) == UINT64_MAX);
    ralloc_free(b.shader);
 
-   b = nir_builder_init_simple_shader(MESA_SHADER_VERTEX, &agx_nir_options,
+   b = nir_builder_init_simple_shader(MESA_SHADER_VERTEX, &apple9_nir_options,
                                       "final loaded descriptor boundary");
    nir_def *set = nir_load_ubo(&b, 1, 64, nir_imm_int(&b, 0),
       nir_imm_int(&b, offsetof(struct hk_root_descriptor_table, sets)),

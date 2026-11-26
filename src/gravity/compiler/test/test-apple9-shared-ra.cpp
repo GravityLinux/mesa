@@ -18,7 +18,7 @@ TEST(Apple9SharedRa, ShiftRetainsLiveInputWithoutCopies)
    for (bool retained : {false, true}) {
       SCOPED_TRACE(retained);
       nir_builder nir = nir_builder_init_simple_shader(
-         MESA_SHADER_COMPUTE, &agx_nir_options, "shift_clobber");
+         MESA_SHADER_COMPUTE, &apple9_nir_options, "shift_clobber");
       nir_block logical = {};
       agx_apple9_vir_program p;
       agx_apple9_vir_init(&p);
@@ -87,7 +87,7 @@ TEST(Apple9SharedRa, ShiftRetainsLiveInputWithoutCopies)
 TEST(Apple9SharedRa, LoadWaitFoldsIntoConsumerAfterIndependentArithmetic)
 {
    nir_builder nir = nir_builder_init_simple_shader(
-      MESA_SHADER_COMPUTE, &agx_nir_options, "late_load_wait");
+      MESA_SHADER_COMPUTE, &apple9_nir_options, "late_load_wait");
    nir_block logical = {};
    agx_apple9_vir_program p;
    agx_apple9_vir_init(&p);
@@ -145,7 +145,7 @@ static void
 check_loop_register_pressure()
 {
    nir_builder nir = nir_builder_init_simple_shader(
-      MESA_SHADER_COMPUTE, &agx_nir_options, "physical_spill_loop");
+      MESA_SHADER_COMPUTE, &apple9_nir_options, "physical_spill_loop");
    nir.shader->info.workgroup_size[0] = 32;
    nir.shader->info.workgroup_size[1] = nir.shader->info.workgroup_size[2] = 1;
    nir_block logical[4] = {};
@@ -323,7 +323,7 @@ TEST(Apple9SharedRa, TexturePublicationPressurePreservesEarlyHandoffs)
    for (unsigned count : {2u, 3u, 6u, 8u, 9u, 12u}) {
       SCOPED_TRACE(count);
       nir_builder nir = nir_builder_init_simple_shader(
-         MESA_SHADER_COMPUTE, &agx_nir_options, "publication_pressure");
+         MESA_SHADER_COMPUTE, &apple9_nir_options, "publication_pressure");
       nir_block logical = {};
       agx_apple9_vir_program p;
       agx_apple9_vir_init(&p);
@@ -368,7 +368,7 @@ TEST(Apple9SharedRa, GradientPublicationFitsItsWholeEncodingWindow)
          SCOPED_TRACE(dimension);
          SCOPED_TRACE(pending);
          nir_builder nir = nir_builder_init_simple_shader(
-            MESA_SHADER_COMPUTE, &agx_nir_options, "gradient_publication_window");
+            MESA_SHADER_COMPUTE, &apple9_nir_options, "gradient_publication_window");
          nir_block logical = {};
          agx_apple9_vir_program p;
          agx_apple9_vir_init(&p);
@@ -446,7 +446,7 @@ TEST(Apple9SharedRa, PublicationHandoffStaysInProducerBlock)
 TEST(Apple9SharedRa, SubgroupMaxWaitsForInputAndPreservesSource)
 {
    nir_builder nir = nir_builder_init_simple_shader(
-      MESA_SHADER_COMPUTE, &agx_nir_options, "subgroup_max_load");
+      MESA_SHADER_COMPUTE, &apple9_nir_options, "subgroup_max_load");
    nir_block logical = {};
    agx_apple9_vir_program p;
    agx_apple9_vir_init(&p);
@@ -497,7 +497,7 @@ TEST(Apple9SharedRa, MultiSlotSharedPrivateAndSharedAtomicOverlapWithoutWaits)
    for (unsigned kind = 0; kind < 3; ++kind) {
       SCOPED_TRACE(kind);
       nir_builder nir = nir_builder_init_simple_shader(
-         MESA_SHADER_COMPUTE, &agx_nir_options, "multislot_mem");
+         MESA_SHADER_COMPUTE, &apple9_nir_options, "multislot_mem");
       nir_block logical = {};
       agx_apple9_vir_program p;
       agx_apple9_vir_init(&p);
@@ -577,7 +577,7 @@ TEST(Apple9SharedRa, AsyncImageStoresOverlapSixTuplesZeroJoinsAndDrainAtFence)
    for (unsigned count : {6u, 7u}) {
       SCOPED_TRACE(count);
       nir_builder nir = nir_builder_init_simple_shader(
-         MESA_SHADER_COMPUTE, &agx_nir_options, "async_imgwrite_6x");
+         MESA_SHADER_COMPUTE, &apple9_nir_options, "async_imgwrite_6x");
       nir_block logical = {};
       agx_apple9_vir_program p;
       agx_apple9_vir_init(&p);
@@ -662,7 +662,7 @@ TEST(Apple9SharedRa, VectorSharedLoadStoreAllocatesAndPacksUint2Uint4)
    for (unsigned comps : {2u, 4u}) {
       SCOPED_TRACE(comps);
       nir_builder nir = nir_builder_init_simple_shader(
-         MESA_SHADER_COMPUTE, &agx_nir_options, "vec_shared_ra");
+         MESA_SHADER_COMPUTE, &apple9_nir_options, "vec_shared_ra");
       nir_block logical = {};
       agx_apple9_vir_program p;
       agx_apple9_vir_init(&p);
@@ -804,7 +804,7 @@ TEST(Apple9SharedRa, AllocationCheaperBucketsRegistersByOccupancyTier)
 TEST(Apple9SharedRa, NativeImageStoreExAndVolumeMinLodAllocateAndPack)
 {
    nir_builder nir = nir_builder_init_simple_shader(
-      MESA_SHADER_FRAGMENT, &agx_nir_options, "native_img_and_minlod");
+      MESA_SHADER_FRAGMENT, &apple9_nir_options, "native_img_and_minlod");
    nir_block logical = {};
    agx_apple9_vir_program p;
    agx_apple9_vir_init(&p);
@@ -864,7 +864,7 @@ TEST(Apple9SharedRa, ImageFenceSlotMaskPropagatesAcrossReadFreeLoop)
     * must both appear in the post-loop FENCE_IMAGE_WRITE fence_slot_mask, even
     * though loop headers reset pending scoreboard state. */
    nir_builder nir = nir_builder_init_simple_shader(
-      MESA_SHADER_COMPUTE, &agx_nir_options, "img_fence_across_loop");
+      MESA_SHADER_COMPUTE, &apple9_nir_options, "img_fence_across_loop");
    nir_block b0 = {}, b1 = {}, b_latch = {}, b2 = {};
    b0.successors[0] = &b1;
    b1.successors[0] = &b_latch;
@@ -943,7 +943,7 @@ TEST(Apple9SharedRa, ImageFenceSlotMaskPropagatesAcrossReadFreeLoop)
 TEST(Apple9SharedRa, TypedSharedPrivateDeviceU16AndAsyncGetSrAllocateAndPack)
 {
    nir_builder nir = nir_builder_init_simple_shader(
-      MESA_SHADER_COMPUTE, &agx_nir_options, "typed_mem_and_get_sr_async");
+      MESA_SHADER_COMPUTE, &apple9_nir_options, "typed_mem_and_get_sr_async");
    nir_block logical = {};
    agx_apple9_vir_program p;
    agx_apple9_vir_init(&p);
@@ -1039,7 +1039,7 @@ TEST(Apple9SharedRa, TypedSharedPrivateDeviceU16AndAsyncGetSrAllocateAndPack)
 TEST(Apple9SharedRa, SubgroupAluUnlocksAndCompactImageStoreAllocateAndPack)
 {
    nir_builder nir = nir_builder_init_simple_shader(
-      MESA_SHADER_FRAGMENT, &agx_nir_options, "hw_unlock_wave2_e2e");
+      MESA_SHADER_FRAGMENT, &apple9_nir_options, "hw_unlock_wave2_e2e");
    nir_block logical = {};
    agx_apple9_vir_program p;
    agx_apple9_vir_init(&p);
@@ -1143,7 +1143,7 @@ TEST(Apple9SharedRa, SubgroupAluUnlocksAndCompactImageStoreAllocateAndPack)
 TEST(Apple9SharedRa, TexturePublicationRotationAndBindlessHandleWarExemption)
 {
    nir_builder nir = nir_builder_init_simple_shader(
-      MESA_SHADER_COMPUTE, &agx_nir_options, "tex_pub_rotate_and_handle_war");
+      MESA_SHADER_COMPUTE, &apple9_nir_options, "tex_pub_rotate_and_handle_war");
    agx_apple9_vir_program p;
    agx_apple9_vir_init(&p);
 
@@ -1215,7 +1215,7 @@ TEST(Apple9SharedRa, ImageFenceCfgFixpointAndReusedDeviceLoadWait)
     * slot bit via CFG fixpoint, AND block 2's FENCE_IMAGE_WRITE must NOT
     * prematurely retire the reused DEVICE_LOAD slot. */
    nir_builder nir = nir_builder_init_simple_shader(
-      MESA_SHADER_COMPUTE, &agx_nir_options, "img_fence_cfg_reused_slot");
+      MESA_SHADER_COMPUTE, &apple9_nir_options, "img_fence_cfg_reused_slot");
    nir_block logical[4] = {};
    logical[0].successors[0] = &logical[1];
    logical[0].successors[1] = &logical[2];
@@ -1330,7 +1330,7 @@ TEST(Apple9SharedRa, CrossDomainAcquireBarrierDeviceAndShared)
     * DEVICE_LOAD -> SHARED_LOAD and SHARED_LOAD -> DEVICE_LOAD. */
    for (unsigned dir = 0; dir < 2; ++dir) {
       nir_builder nir = nir_builder_init_simple_shader(
-         MESA_SHADER_COMPUTE, &agx_nir_options,
+         MESA_SHADER_COMPUTE, &apple9_nir_options,
          dir == 0 ? "acquire_dev_to_shared" : "acquire_shared_to_dev");
       agx_apple9_vir_program p;
       agx_apple9_vir_init(&p);
@@ -1402,7 +1402,7 @@ TEST(Apple9SharedRa, CrossDomainAcquireBarrierDeviceAndShared)
 TEST(Apple9SharedRa, EmptyProgramAllocatesCleanly)
 {
    nir_builder nir = nir_builder_init_simple_shader(
-      MESA_SHADER_COMPUTE, &agx_nir_options, "empty_vir");
+      MESA_SHADER_COMPUTE, &apple9_nir_options, "empty_vir");
    agx_apple9_vir_program p;
    agx_apple9_vir_init(&p);
    const char *reason = nullptr;

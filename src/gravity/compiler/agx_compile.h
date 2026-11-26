@@ -30,17 +30,6 @@ struct agx_interp_info {
 };
 static_assert(sizeof(struct agx_interp_info) == 16, "packed");
 
-struct agx_rodata {
-   /* Offset in the binary */
-   uint32_t offset;
-
-   /* Base uniform to map constants */
-   uint16_t base_uniform;
-
-   /* Number of 16-bit constants to map contiguously there */
-   uint16_t size_16;
-};
-
 /* Produced user scalars: position occupies four of the 128 publication
  * entries. Other system outputs share the remaining bank. This is not a
  * limit on declared fragment inputs: semantic locations are compacted
@@ -262,35 +251,17 @@ struct agx_shader_info {
 
    union agx_varyings varyings;
 
-   /* Number of uniforms */
-   uint16_t push_count;
-
    /* Local memory allocation in bytes */
    uint16_t local_size;
 
-   /* Local imageblock allocation in bytes per thread */
-   uint16_t imageblock_stride;
+   /* Scratch memory allocation in bytes for main */
+   unsigned scratch_size;
 
-   /* Scratch memory allocation in bytes for main/preamble respectively */
-   unsigned scratch_size, preamble_scratch_size;
-
-   /* Size in bytes of the main sahder */
+   /* Size in bytes of the main shader */
    unsigned main_size;
-
-   /* Does the shader have a preamble? If so, it is at offset preamble_offset.
-    * The main shader is at offset main_offset. The preamble is executed first.
-    */
-   bool has_preamble;
-   unsigned preamble_offset, main_offset;
-
-   /* Does the shader read the tilebuffer? */
-   bool reads_tib;
 
    /* Does the shader require early fragment tests? */
    bool early_fragment_tests;
-
-   /* Does the shader potentially draw to a nonzero viewport? */
-   bool nonzero_viewport;
 
    /* Does the shader write layer and/or viewport index? Written together */
    bool writes_layer_viewport;
@@ -301,45 +272,20 @@ struct agx_shader_info {
    /* Depth layout, never equal to NONE */
    enum gl_frag_depth_layout depth_layout;
 
-   /* Based only the compiled shader, should tag writes be disabled? This is set
-    * based on what is outputted. Note if rasterizer discard is used, that needs
-    * to disable tag writes regardless of this flag.
-    */
-   bool tag_write_disable;
-
    /* Shader is incompatible with triangle merging */
    bool disable_tri_merging;
 
    /* Reads draw ID system value */
    bool uses_draw_id;
 
-   /* Reads base vertex/instance */
-   bool uses_base_param;
-
-   /* Uses txf and hence needs a txf sampler mapped */
-   bool uses_txf;
-
-   /* Potentially uses the sampler heap (conservative) */
-   bool uses_sampler_heap;
-
-   /* Number of texture/sampler state registers pushed by the preamble. */
-   uint8_t texture_state_count, sampler_state_count;
-
-   /* Number of 16-bit registers used by the main shader and preamble
-    * respectively.
-    */
-   uint16_t nr_gprs, nr_preamble_gprs;
+   /* Number of 16-bit registers used by the main shader. */
+   uint16_t nr_gprs;
 
    /* Output mask set during driver lowering */
    uint64_t outputs;
 
    /* Workgroup size */
    uint16_t workgroup_size[3];
-
-   /* There may be constants in the binary. The driver must map these to uniform
-    * registers as specified hre.
-    */
-   struct agx_rodata rodata;
 
    struct agx2_stats stats;
 };
@@ -377,71 +323,6 @@ struct agx_occupancy {
 };
 
 struct agx_occupancy agx_occupancy_for_register_count(unsigned halfregs);
-
-static const nir_shader_compiler_options agx_nir_options = {
-   .lower_fdiv = true,
-   .float_mul_add16 = nir_float_muladd_support_has_ffma | nir_float_muladd_support_fuse,
-   .float_mul_add32 = nir_float_muladd_support_has_ffma | nir_float_muladd_support_fuse,
-   .lower_flrp16 = true,
-   .lower_flrp32 = true,
-   .lower_flrp64 = true,
-   .lower_fpow = true,
-   .lower_fmod = true,
-   .lower_bitfield_extract8 = true,
-   .lower_bitfield_extract16 = true,
-   .lower_bitfield_insert = true,
-   .lower_ifind_msb = true,
-   .lower_find_lsb = true,
-   .lower_uadd_carry = true,
-   .lower_usub_borrow = true,
-   .lower_fisnormal = true,
-   .lower_scmp = true,
-   .lower_isign = true,
-   .lower_fsign = true,
-   .lower_iabs = true,
-   .lower_fminmax_signed_zero = true,
-   .lower_fdph = true,
-   .lower_ffract = true,
-   .lower_pack_half_2x16 = true,
-   .lower_pack_unorm_2x16 = true,
-   .lower_pack_snorm_2x16 = true,
-   .lower_pack_unorm_4x8 = true,
-   .lower_pack_snorm_4x8 = true,
-   .lower_pack_64_2x32 = true,
-   .lower_unpack_half_2x16 = true,
-   .lower_unpack_unorm_2x16 = true,
-   .lower_unpack_snorm_2x16 = true,
-   .lower_unpack_unorm_4x8 = true,
-   .lower_unpack_snorm_4x8 = true,
-   .lower_extract_byte = true,
-   .lower_insert_byte = true,
-   .lower_insert_word = true,
-   .has_cs_global_id = true,
-   .lower_device_index_to_zero = true,
-   .lower_hadd = true,
-   .has_amul = true,
-   .has_isub = true,
-   .txl_lod_from_zero_gradients_is_neg_inf = true,
-   .ssbo_readonly_as_constant_offset = true,
-   .has_load_global_bounded = true,
-   .support_16bit_alu = true,
-   .max_unroll_iterations = 32,
-   .lower_uniforms_to_ubo = true,
-   .late_lower_int64 = true,
-   .lower_int64_options =
-      (nir_lower_int64_options) ~(nir_lower_iadd64 | nir_lower_imul_2x32_64),
-   .lower_doubles_options = (nir_lower_doubles_options)(~0),
-   .support_indirect_inputs = BITFIELD_BIT(MESA_SHADER_TESS_CTRL) |
-                              BITFIELD_BIT(MESA_SHADER_TESS_EVAL) |
-                              BITFIELD_BIT(MESA_SHADER_FRAGMENT),
-   .support_indirect_outputs = (uint8_t)BITFIELD_MASK(MESA_SHADER_STAGES),
-   .max_samples = 4,
-   .lower_fquantize2f16 = true,
-   .compact_arrays = true,
-   .discard_is_demote = true,
-   .scalarize_ddx = true,
-   .io_options = nir_io_always_interpolate_convergent_fs_inputs,
-};
 
 /* Unified Apple9 NIR compiler options shared between hk_get_nir_options() and
  * the Apple9 backend passes so algebraic loops do not undo one another. */

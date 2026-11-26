@@ -12,8 +12,8 @@ static unsigned failures;
 static void
 make(unsigned components, unsigned bit_size, nir_shader **vs, nir_shader **fs)
 {
-   nir_builder v = nir_builder_init_simple_shader(MESA_SHADER_VERTEX, &agx_nir_options, "vs");
-   nir_builder f = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, &agx_nir_options, "fs");
+   nir_builder v = nir_builder_init_simple_shader(MESA_SHADER_VERTEX, &apple9_nir_options, "vs");
+   nir_builder f = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, &apple9_nir_options, "fs");
    unsigned per_slot = bit_size == 64 ? 2 : 4;
    for (unsigned slot = 0; components; ++slot) {
       unsigned n = MIN2(components, per_slot);
@@ -68,8 +68,8 @@ main(void)
    CHECK(s.start && s.axis);
 
    /* Thirty-one used generic slots leave room for only one. */
-   nir_builder v = nir_builder_init_simple_shader(MESA_SHADER_VERTEX, &agx_nir_options, "vs");
-   nir_builder f = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, &agx_nir_options, "fs");
+   nir_builder v = nir_builder_init_simple_shader(MESA_SHADER_VERTEX, &apple9_nir_options, "vs");
+   nir_builder f = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, &apple9_nir_options, "fs");
    for (unsigned k = 0; k < 31; ++k) {
       unsigned loc = VARYING_SLOT_VAR0 + k;
       nir_store_output(&v, nir_imm_float(&v, 0), nir_imm_int(&v, 0),

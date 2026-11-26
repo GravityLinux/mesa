@@ -482,7 +482,7 @@ hk_build_meta_shader_locked(struct hk_device *dev, struct hk_internal_key *key,
          return NULL;
    } else {
       nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
-                                                     &agx_nir_options, NULL);
+                                                     &apple9_nir_options, NULL);
       builder(&b, key->key);
 
       const struct vk_pipeline_robustness_state rs = {

@@ -18,11 +18,13 @@
 #include <stdlib.h>
 #include <string.h>
 
+#ifdef APPLE9_RA_VALIDATE
 unsigned
 agx_apple9_vir_opcode_count(void)
 {
    return AGX_APPLE9_VIR_OPCODE_COUNT;
 }
+#endif
 
 const struct agx_apple9_vir_opcode_info *
 agx_apple9_vir_opcode_info(enum agx_apple9_vir_opcode op)
@@ -1489,6 +1491,7 @@ agx_apple9_vir_emit_image_store_ex(struct agx_apple9_vir_program *program,
    return true;
 }
 
+#ifdef APPLE9_RA_VALIDATE
 bool
 agx_apple9_vir_emit_image_store(struct agx_apple9_vir_program *program,
                                 const uint32_t xy[2], const uint32_t rgba[4],
@@ -1502,6 +1505,7 @@ agx_apple9_vir_emit_image_store(struct agx_apple9_vir_program *program,
                                              layered ? 2 : 0, 32, integer,
                                              false);
 }
+#endif
 
 static bool
 apple9_shared_type_valid(unsigned components, unsigned bits, unsigned *gprs_out)
@@ -1555,6 +1559,7 @@ agx_apple9_vir_emit_shared_load_typed(struct agx_apple9_vir_program *program,
    return dest;
 }
 
+#ifdef APPLE9_RA_VALIDATE
 uint32_t
 agx_apple9_vir_emit_shared_load(struct agx_apple9_vir_program *program,
                                 uint32_t index, unsigned root,
@@ -1563,6 +1568,7 @@ agx_apple9_vir_emit_shared_load(struct agx_apple9_vir_program *program,
    return agx_apple9_vir_emit_shared_load_typed(program, index, root,
                                                 components, 32);
 }
+#endif
 
 bool
 agx_apple9_vir_emit_shared_store_typed(struct agx_apple9_vir_program *program,
@@ -1592,6 +1598,7 @@ agx_apple9_vir_emit_shared_store_typed(struct agx_apple9_vir_program *program,
    return true;
 }
 
+#ifdef APPLE9_RA_VALIDATE
 bool
 agx_apple9_vir_emit_shared_store(struct agx_apple9_vir_program *program,
                                  const uint32_t *data, unsigned components,
@@ -1600,6 +1607,7 @@ agx_apple9_vir_emit_shared_store(struct agx_apple9_vir_program *program,
    return agx_apple9_vir_emit_shared_store_typed(program, data, components, 32,
                                                  index, root);
 }
+#endif
 
 static bool
 apple9_private_type_valid(unsigned components, unsigned bits)
@@ -2388,6 +2396,7 @@ agx_apple9_vir_emit_collect(struct agx_apple9_vir_program *program,
    return dest;
 }
 
+#ifdef APPLE9_RA_VALIDATE
 uint32_t
 agx_apple9_vir_emit_split(struct agx_apple9_vir_program *program,
                           uint32_t src, unsigned components)
@@ -2418,7 +2427,9 @@ agx_apple9_vir_emit_split(struct agx_apple9_vir_program *program,
    };
    return dest;
 }
+#endif
 
+#ifdef APPLE9_RA_VALIDATE
 uint32_t
 agx_apple9_vir_emit_mov(struct agx_apple9_vir_program *program, uint32_t src)
 {
@@ -2427,7 +2438,9 @@ agx_apple9_vir_emit_mov(struct agx_apple9_vir_program *program, uint32_t src)
    return agx_apple9_vir_emit(program, AGX_APPLE9_VIR_MOV,
                               AGX_APPLE9_ENC_PSEUDO, &src, 1, 0);
 }
+#endif
 
+#ifdef APPLE9_RA_VALIDATE
 bool
 agx_apple9_vir_emit_swap(struct agx_apple9_vir_program *program,
                          uint32_t a, uint32_t b)
@@ -2439,6 +2452,7 @@ agx_apple9_vir_emit_swap(struct agx_apple9_vir_program *program,
    return agx_apple9_vir_emit_side_effect(program, AGX_APPLE9_VIR_SWAP,
                                           AGX_APPLE9_ENC_PSEUDO, srcs, 2, 0);
 }
+#endif
 
 uint32_t
 agx_apple9_vir_emit_phi(struct agx_apple9_vir_program *program,
@@ -2662,6 +2676,7 @@ agx_apple9_place_phis(struct agx_apple9_vir_program *program)
    agx_apple9_vir_reindex(program);
 }
 
+#ifdef APPLE9_RA_VALIDATE
 bool
 agx_apple9_resolve_phi_edge(const struct agx_apple9_vir_program *program,
    const struct agx_apple9_vir_instr *edge,
@@ -2751,6 +2766,7 @@ agx_apple9_resolve_phi_edge(const struct agx_apple9_vir_program *program,
 
    return true;
 }
+#endif
 
 bool
 agx_apple9_vir_values_form_tuple(const struct agx_apple9_vir_program *program,
@@ -3094,6 +3110,7 @@ agx_apple9_vir_set_load_address(struct agx_apple9_vir_program *program,
    return false;
 }
 
+#ifdef APPLE9_RA_VALIDATE
 bool
 agx_apple9_vir_set_device_load_index_kind(
    struct agx_apple9_vir_program *program, uint32_t value,
@@ -3123,6 +3140,7 @@ agx_apple9_vir_set_device_load_index_kind(
 
    return false;
 }
+#endif
 
 static bool
 apple9_vir_append_live_out(struct agx_apple9_vir_program *program,
@@ -3158,12 +3176,14 @@ apple9_vir_append_live_out(struct agx_apple9_vir_program *program,
    return true;
 }
 
+#ifdef APPLE9_RA_VALIDATE
 bool
 agx_apple9_vir_add_live_out(struct agx_apple9_vir_program *program,
                             uint32_t value)
 {
    return apple9_vir_append_live_out(program, value, AGX_APPLE9_PHYS_INVALID, true);
 }
+#endif
 
 bool
 agx_apple9_vir_add_abi_output(struct agx_apple9_vir_program *program,
@@ -3281,6 +3301,7 @@ agx_apple9_uses(const struct agx_apple9_vir_program *program, uint32_t value)
 /* Rewrite one register source. A valid use analysis stays valid: the use moves
  * to the new value's chain at its layout position, so passes that edit
  * operands between queries do not rebuild the whole analysis per edit. */
+#ifdef APPLE9_RA_VALIDATE
 void
 agx_apple9_vir_set_source(struct agx_apple9_vir_program *program,
                           struct agx_apple9_vir_instr *instr, unsigned source,
@@ -3328,6 +3349,7 @@ agx_apple9_vir_set_source(struct agx_apple9_vir_program *program,
    if (!use->next)
       a->last[value] = use;
 }
+#endif
 
 bool
 agx_apple9_vir_is_control_side_effect(enum agx_apple9_vir_opcode op)
@@ -4271,6 +4293,7 @@ agx_apple9_materialize_pending_result_at(struct agx_apple9_vir_program *program,
    return true;
 }
 
+#ifdef APPLE9_RA_VALIDATE
 unsigned
 agx_apple9_vir_first_consumer(const struct agx_apple9_vir_program *program,
                       unsigned producer_index)
@@ -4295,6 +4318,7 @@ agx_apple9_vir_first_consumer(const struct agx_apple9_vir_program *program,
    }
    return first_use;
 }
+#endif
 
 static void
 packed_init(struct agx_apple9_packed_instruction *packed, const uint8_t *bytes,
@@ -4390,6 +4414,7 @@ agx_apple9_pack_get_sr_ex(unsigned dst, uint8_t selector, uint8_t datapath,
    return true;
 }
 
+#ifdef APPLE9_RA_VALIDATE
 bool
 agx_apple9_pack_get_sr(unsigned dst, uint8_t selector, uint8_t datapath,
                        struct agx_apple9_packed_instruction *packed)
@@ -4398,6 +4423,7 @@ agx_apple9_pack_get_sr(unsigned dst, uint8_t selector, uint8_t datapath,
                                     AGX_APPLE9_SCOREBOARD_SLOT_1, false,
                                     packed);
 }
+#endif
 
 bool
 agx_apple9_pack_get_sr_zext16(unsigned dst, uint8_t selector,
@@ -4741,6 +4767,7 @@ agx_apple9_pack_mov_imm32(unsigned dst, uint32_t value,
    return true;
 }
 
+#ifdef APPLE9_RA_VALIDATE
 bool
 agx_apple9_pack_mov(unsigned dst, unsigned src,
                     struct agx_apple9_packed_instruction *packed)
@@ -4754,7 +4781,9 @@ agx_apple9_pack_mov(unsigned dst, unsigned src,
    packed_init(packed, bytes, sizeof(bytes));
    return true;
 }
+#endif
 
+#ifdef APPLE9_RA_VALIDATE
 bool
 agx_apple9_pack_device_load_u32_raw(
    unsigned dst, unsigned index, unsigned binding,
@@ -4766,6 +4795,7 @@ agx_apple9_pack_device_load_u32_raw(
       dst, index, binding, 32, index_kind, flags, incoming_slot,
       raw_token, packed);
 }
+#endif
 
 bool
 agx_apple9_pack_device_load_scalar_raw(

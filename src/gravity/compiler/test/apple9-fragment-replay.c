@@ -66,7 +66,7 @@ main(int argc, char **argv)
    struct blob_reader reader;
    blob_reader_init(&reader, data + fixed + varyings_size + blends * blend_size,
                     nir_size);
-   nir_shader *nir = nir_deserialize(NULL, &agx_nir_options, &reader);
+   nir_shader *nir = nir_deserialize(NULL, &apple9_nir_options, &reader);
    if (!nir || reader.overrun) {
       fprintf(stderr, "%s: NIR deserialization failed\n", argv[1]);
       return 1;

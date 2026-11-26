@@ -143,7 +143,7 @@ make_task_nir(unsigned wx, unsigned payload_B, unsigned shared_B,
               unsigned child_x, bool dynamic_count)
 {
    nir_builder b = nir_builder_init_simple_shader(
-      MESA_SHADER_TASK, &agx_nir_options, "test_native_object_task");
+      MESA_SHADER_TASK, &apple9_nir_options, "test_native_object_task");
    b.shader->info.workgroup_size[0] = wx;
    b.shader->info.workgroup_size[1] = b.shader->info.workgroup_size[2] = 1;
    b.shader->info.task_payload_size = payload_B;
@@ -184,7 +184,7 @@ static nir_shader *
 make_mesh_nir(unsigned payload_B, bool read_num_workgroups)
 {
    nir_builder b = nir_builder_init_simple_shader(
-      MESA_SHADER_MESH, &agx_nir_options, "test_native_object_mesh");
+      MESA_SHADER_MESH, &apple9_nir_options, "test_native_object_mesh");
    b.shader->info.workgroup_size[0] = 16;
    b.shader->info.workgroup_size[1] = b.shader->info.workgroup_size[2] = 1;
    b.shader->info.task_payload_size = payload_B;
@@ -225,7 +225,7 @@ static nir_shader *
 make_fs_nir(void)
 {
    nir_builder b = nir_builder_init_simple_shader(
-      MESA_SHADER_FRAGMENT, &agx_nir_options, "test_native_object_fs");
+      MESA_SHADER_FRAGMENT, &apple9_nir_options, "test_native_object_fs");
    nir_store_output(&b, nir_imm_vec4(&b, 0.2f, 0.4f, 0.6f, 1.0f),
                     nir_imm_int(&b, 0), .write_mask = 15,
                     .src_type = nir_type_float32,
@@ -654,7 +654,7 @@ check_bridge_prepare_and_record(struct hk_device *dev,
     *    and records both views with VK_SUCCESS (never hitting UNSUPPORTED()). */
    {
       nir_builder b = nir_builder_init_simple_shader(
-         MESA_SHADER_VERTEX, &agx_nir_options, "test_mv_vs");
+         MESA_SHADER_VERTEX, &apple9_nir_options, "test_mv_vs");
       nir_variable *pos =
          nir_variable_create(b.shader, nir_var_shader_out, glsl_vec4_type(), "pos");
       pos->data.location = VARYING_SLOT_POS;
@@ -1135,7 +1135,7 @@ main(int argc, char **argv)
        * without falling back to emulated per-vertex copies. */
       {
          nir_builder fb = nir_builder_init_simple_shader(
-            MESA_SHADER_FRAGMENT, &agx_nir_options, "native_mesh_bary_fs");
+            MESA_SHADER_FRAGMENT, &apple9_nir_options, "native_mesh_bary_fs");
          nir_def *bary = nir_load_barycentric_coord_pixel(
             &fb, 32, .interp_mode = INTERP_MODE_SMOOTH);
          nir_def *col = nir_pad_vec4(&fb, bary);
@@ -1242,7 +1242,7 @@ main(int argc, char **argv)
          CHECK(hk_apple9_native_mesh_available(pdev) &&
                !hk_apple9_native_mesh_available_device(dev));
          nir_builder cb = nir_builder_init_simple_shader(
-            MESA_SHADER_COMPUTE, &agx_nir_options, "cs_compat");
+            MESA_SHADER_COMPUTE, &apple9_nir_options, "cs_compat");
          cb.shader->info.workgroup_size[0] = 1;
          cb.shader->info.workgroup_size[1] = 1;
          cb.shader->info.workgroup_size[2] = 1;
@@ -1325,7 +1325,7 @@ main(int argc, char **argv)
           * binary import, even while optional native leaves are stripped. */
          {
             nir_builder fb = nir_builder_init_simple_shader(
-               MESA_SHADER_FRAGMENT, &agx_nir_options, "fs_pv_compat");
+               MESA_SHADER_FRAGMENT, &apple9_nir_options, "fs_pv_compat");
             fb.shader->info.internal = false;
             fb.shader->info.separate_shader = true;
             nir_def *bary = nir_load_barycentric_coord_pixel(

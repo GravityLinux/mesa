@@ -718,7 +718,7 @@ hk_nir_mesh_rast_pp(const nir_shader *mesh, const struct hk_mesh_info *info,
                     const struct hk_pp_info *pp_info, bool point_size)
 {
    nir_builder b = nir_builder_init_simple_shader(
-      MESA_SHADER_VERTEX, &agx_nir_options, "%s rast points",
+      MESA_SHADER_VERTEX, &apple9_nir_options, "%s rast points",
       mesh && mesh->info.name ? mesh->info.name : "mesh");
    nir_shader *s = b.shader;
 
@@ -839,7 +839,7 @@ hk_nir_mesh_rast(const nir_shader *mesh, const struct hk_mesh_info *info,
       return hk_nir_mesh_rast_pp(mesh, info, polygon_points, point_size);
 
    nir_builder b = nir_builder_init_simple_shader(
-      MESA_SHADER_VERTEX, &agx_nir_options, "%s rast",
+      MESA_SHADER_VERTEX, &apple9_nir_options, "%s rast",
       mesh && mesh->info.name ? mesh->info.name : "mesh");
    nir_shader *s = b.shader;
 

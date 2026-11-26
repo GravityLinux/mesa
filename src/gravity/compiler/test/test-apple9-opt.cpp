@@ -37,7 +37,7 @@ TEST(Apple9Compiler, TextureChannelSelectionReachesPackedNativeResults)
    for (unsigned mask = 1; mask < 16; ++mask) {
       SCOPED_TRACE(mask);
       nir_builder b = nir_builder_init_simple_shader(
-         MESA_SHADER_FRAGMENT, &agx_nir_options, "packed_texture_%u", mask);
+         MESA_SHADER_FRAGMENT, &apple9_nir_options, "packed_texture_%u", mask);
       nir_tex_instr *tex = nir_tex_instr_create(b.shader, 1);
       tex->op = nir_texop_tex;
       tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
@@ -62,7 +62,8 @@ TEST(Apple9Compiler, TextureChannelSelectionReachesPackedNativeResults)
       b.shader->info.io_lowered = true;
       agx_shader_part compiled = {};
       const char *reason = nullptr;
-      ASSERT_TRUE(agx_compile_apple9_fragment(b.shader, &compiled, &reason))
+      ASSERT_TRUE(agx_compile_apple9_fragment_mrt(b.shader, nullptr, nullptr, 1,
+                                                  &compiled, &reason))
          << (reason ?: "");
       const auto *code = static_cast<const uint8_t *>(compiled.binary);
       unsigned samples = 0;
@@ -227,7 +228,7 @@ TEST_F(Apple9Optimization, UniformAndImmediateOperandsLeaveOnlyGprUses)
    EXPECT_EQ(agx_apple9_uses(&p, uniform), nullptr);
    const char *reason = nullptr;
    nir_builder nir = nir_builder_init_simple_shader(
-      MESA_SHADER_COMPUTE, &agx_nir_options, "inline_sources");
+      MESA_SHADER_COMPUTE, &apple9_nir_options, "inline_sources");
    ASSERT_TRUE(agx_apple9_allocate_publications(&p, &reason)) << reason;
    ASSERT_TRUE(agx_apple9_allocate_shared(&p, nir.shader, &reason)) << reason;
    ASSERT_TRUE(agx_apple9_validate_vir_allocation(&p, &reason)) << reason;
@@ -286,7 +287,7 @@ TEST_F(Apple9Optimization, SelectUniformOperandsDoNotOccupyGprs)
              agx_apple9_definition(&p, p.output)->src[1]);
    const char *reason = nullptr;
    nir_builder nir = nir_builder_init_simple_shader(
-      MESA_SHADER_COMPUTE, &agx_nir_options, "select_uniform_sources");
+      MESA_SHADER_COMPUTE, &apple9_nir_options, "select_uniform_sources");
    ASSERT_TRUE(agx_apple9_allocate_shared(&p, nir.shader, &reason)) << reason;
    ASSERT_TRUE(agx_apple9_validate_vir_allocation(&p, &reason)) << reason;
    ralloc_free(nir.shader);
@@ -593,7 +594,7 @@ TEST(Apple9Compiler, NativeBFloatPairAndRoundtripReachOrdinaryNir)
     * (with the high-half input coming from an async SSBO load so scoreboard
     * wait folding and split_result RA are covered) plus standalone f2bf/bf2f. */
    nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
-      &agx_nir_options, "native_bfloat_pair");
+      &apple9_nir_options, "native_bfloat_pair");
    b.shader->info.workgroup_size[0] = 32;
    b.shader->info.workgroup_size[1] = b.shader->info.workgroup_size[2] = 1;
    b.shader->info.num_ssbos = 2;
@@ -672,7 +673,7 @@ TEST(Apple9Compiler, NativeUnormPackingSurvivesOrdinaryNirLowering)
 {
    for (unsigned channels : {2u, 4u}) {
       nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
-         &agx_nir_options, "native_unorm_%u", channels);
+         &apple9_nir_options, "native_unorm_%u", channels);
       b.shader->info.workgroup_size[0] = 32;
       b.shader->info.workgroup_size[1] = b.shader->info.workgroup_size[2] = 1;
       b.shader->info.num_ssbos = 2;
@@ -700,7 +701,7 @@ TEST(Apple9Compiler, NativeHalfPackingAndHighMultiplyReachOrdinaryNir)
 {
    for (unsigned operation = 0; operation < 8; ++operation) {
       nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
-         &agx_nir_options, "native_convert_%u", operation);
+         &apple9_nir_options, "native_convert_%u", operation);
       b.shader->info.workgroup_size[0] = 32;
       b.shader->info.workgroup_size[1] = b.shader->info.workgroup_size[2] = 1;
       b.shader->info.num_ssbos = 2;
@@ -961,7 +962,7 @@ TEST_F(Apple9Optimization, UniformWritesEndUniformReadCseScope)
 TEST(Apple9Compiler, OversizePreambleFallsBackToOrdinaryMain)
 {
    nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
-      &agx_nir_options, "large_uniform_expression");
+      &apple9_nir_options, "large_uniform_expression");
    b.shader->info.workgroup_size[0] = 32;
    b.shader->info.workgroup_size[1] = b.shader->info.workgroup_size[2] = 1;
    auto u = nir_load_ubo(&b, 3, 32, nir_imm_int(&b, 7), nir_imm_int(&b, 0),
@@ -1037,7 +1038,7 @@ TEST(Apple9Compiler, IntegerPreambleStoresFuseWithoutAllocatingUniformGprs)
       }
       EXPECT_EQ(stores, 1u);
       auto b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
-         &agx_nir_options, "uniform_destination");
+         &apple9_nir_options, "uniform_destination");
       const char *reason = nullptr;
       ASSERT_TRUE(agx_apple9_allocate_shared(&p, b.shader, &reason)) << (reason ?: "");
       for (unsigned i = 0; i < p.instruction_count; ++i) {

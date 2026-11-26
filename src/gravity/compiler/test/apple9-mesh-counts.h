@@ -10,7 +10,7 @@ static nir_shader *
 conditional_counts(unsigned mode, unsigned threads)
 {
    nir_builder b = nir_builder_init_simple_shader(
-      MESA_SHADER_MESH, &agx_nir_options, "native runtime output counts");
+      MESA_SHADER_MESH, &apple9_nir_options, "native runtime output counts");
    nir_shader *nir = b.shader;
    nir->info.workgroup_size[0] = threads;
    nir->info.workgroup_size[1] = nir->info.workgroup_size[2] = 1;

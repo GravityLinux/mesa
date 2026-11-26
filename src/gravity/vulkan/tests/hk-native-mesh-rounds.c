@@ -20,7 +20,7 @@ source(unsigned logical, unsigned vertices, unsigned primitives, bool attributes
        bool primitive_attribute)
 {
    nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_MESH,
-      &agx_nir_options, "native mesh publication rounds");
+      &apple9_nir_options, "native mesh publication rounds");
    nir_shader *nir = b.shader;
    nir->info.io_lowered = true;
    nir->info.workgroup_size[0] = logical;
@@ -442,7 +442,7 @@ main(int argc, char **argv)
        * validation, while stale metadata flags are rejected. */
       for (unsigned mode = 0; mode < 3; ++mode) {
          nir_builder pb = nir_builder_init_simple_shader(
-            MESA_SHADER_MESH, &agx_nir_options, "points_round_valid");
+            MESA_SHADER_MESH, &apple9_nir_options, "points_round_valid");
          nir_shader *pnir = pb.shader;
          pnir->info.io_lowered = true;
          pnir->info.workgroup_size[0] = 32;

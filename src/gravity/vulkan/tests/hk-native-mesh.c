@@ -16,7 +16,7 @@ static nir_shader *
 mesh_source(unsigned attributes)
 {
    nir_builder b = nir_builder_init_simple_shader(
-      MESA_SHADER_MESH, &agx_nir_options, "native runtime contract");
+      MESA_SHADER_MESH, &apple9_nir_options, "native runtime contract");
    b.shader->info.workgroup_size[0] = 1;
    b.shader->info.workgroup_size[1] = b.shader->info.workgroup_size[2] = 1;
    b.shader->info.mesh.max_vertices_out = 3;

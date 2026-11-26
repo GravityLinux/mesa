@@ -11,7 +11,6 @@ libgravity_compiler_files = files(
   'agx_apple9_ra.c',
   'apple9_ra_sched.c',
   'apple9_ra_pcopy.c',
-  'apple9_ra_validate.c',
   'apple9_ra_assign.c',
   'apple9_ra_spill.c',
   'apple9_ra_repair_ssa.c',
@@ -54,11 +53,18 @@ agx_apple9_machine_table = custom_target(
   ],
 )
 
+with_apple9_ra_validate = with_tests or not with_mesa_ndebug
+gravity_compiler_c_args = [no_override_init_args, '-Wno-c2x-extensions']
+if with_apple9_ra_validate
+  libgravity_compiler_files += files('apple9_ra_validate.c')
+  gravity_compiler_c_args += ['-DAPPLE9_RA_VALIDATE=1']
+endif
+
 libgravity_compiler = static_library(
   'gravity_compiler',
   [libgravity_compiler_files, agx_apple9_machine_table],
   dependencies: [idep_gravity_debug, idep_nir, idep_mesautil, idep_gravity_cl, idep_libpoly],
-  c_args : [no_override_init_args, '-Wno-c2x-extensions'],
+  c_args : gravity_compiler_c_args,
   gnu_symbol_visibility : 'hidden',
   build_by_default : false,
 )
@@ -87,13 +93,13 @@ if with_tests
     'gravity_compiler_test_support',
     files('agx_apple9_ir_test_support.c'),
     dependencies: [idep_gravity_debug, idep_nir, idep_mesautil],
-    c_args : [no_override_init_args, '-Wno-c2x-extensions'],
+    c_args : [no_override_init_args, '-Wno-c2x-extensions', '-DAPPLE9_RA_VALIDATE=1'],
     gnu_symbol_visibility : 'hidden',
     build_by_default : false,
   )
   gravity_ra_budget_test = executable('gravity-apple9-ra-budget',
     'test/apple9-ra-budget.c',
-    c_args : [c_msvc_compat_args, no_override_init_args],
+    c_args : [c_msvc_compat_args, no_override_init_args, '-DAPPLE9_RA_VALIDATE=1'],
     gnu_symbol_visibility : 'hidden',
     dependencies : [idep_nir, idep_mesautil],
     link_with : [libgravity_compiler_test_support, libgravity_compiler],
@@ -191,7 +197,8 @@ if with_tests
          'test/test-apple9-ra-spill.cpp',
          'test/test-apple9-ra-assign.cpp',
       ),
-      c_args : [c_msvc_compat_args, no_override_init_args],
+      c_args : [c_msvc_compat_args, no_override_init_args, '-DAPPLE9_RA_VALIDATE=1'],
+      cpp_args : ['-DAPPLE9_RA_VALIDATE=1'],
       gnu_symbol_visibility : 'hidden',
       dependencies: [idep_gtest, idep_nir, idep_mesautil],
       link_with : [libgravity_compiler_test_support, libgravity_compiler],

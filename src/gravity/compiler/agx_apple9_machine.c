@@ -71,32 +71,3 @@ agx_apple9_encoding_accepts_gpr(enum agx_apple9_encoding encoding,
                            : natural_alignment;
    return (first_half % alignment) == 0;
 }
-
-bool
-agx_apple9_encoding_accepts_gpr_tuple(enum agx_apple9_encoding encoding,
-                                      const unsigned *gprs,
-                                      unsigned operand_count, unsigned bits)
-{
-   const struct agx_apple9_encoding_info *info =
-      agx_apple9_encoding_info(encoding);
-
-   unsigned gpr_operand_count = 0;
-   for (unsigned i = 0; i < info->operand_count; ++i)
-      gpr_operand_count += !!(info->operands[i].files & AGX_APPLE9_FILE_GPR);
-
-   if (operand_count != gpr_operand_count)
-      return false;
-
-   unsigned gpr_index = 0;
-   for (unsigned i = 0; i < info->operand_count; ++i) {
-      const struct agx_apple9_operand_constraint *operand = &info->operands[i];
-      if (!(operand->files & AGX_APPLE9_FILE_GPR))
-         continue;
-      if (!agx_apple9_encoding_accepts_gpr(encoding, operand->role,
-                                           gprs[gpr_index], bits))
-         return false;
-      ++gpr_index;
-   }
-
-   return true;
-}
