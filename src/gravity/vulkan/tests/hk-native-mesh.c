@@ -120,7 +120,7 @@ check_contract(bool object, unsigned attributes)
    launch.launch_address = base + 0x448000;
    enum agx_apple9_launch_stage kind = object ? AGX_APPLE9_LAUNCH_TASK
                                              : AGX_APPLE9_LAUNCH_MESH;
-   uint8_t bytes[256], templated[256];
+   uint8_t bytes[256];
    CHECK(agx_apple9_launch_build(bytes, sizeof(bytes), kind, &launch));
    size_t at = agx_apple9_launch_call_offset(kind, 0);
    uint64_t encoded = 0;
@@ -128,11 +128,6 @@ check_contract(bool object, unsigned attributes)
       encoded |= (uint64_t)bytes[at + 2 + i] << (8 * i);
    CHECK(encoded == 2 * code + 0x2a);
    CHECK(bytes[at + 8] == (object ? 2 : 6));
-   struct agx_apple9_launch_template tmpl;
-   CHECK(agx_apple9_launch_template_init(&tmpl, sizeof(bytes), kind, &launch));
-   CHECK(agx_apple9_launch_template_emit(templated, &tmpl, launch.resource_table,
-                                          launch.entry_offset, launch.launch_address));
-   CHECK(!memcmp(bytes, templated, sizeof(bytes)));
    CHECK(!hk_apple9_native_launch_parameters(&launch, &part.info, &info,
                                               stage, base, base - 2));
    CHECK(!hk_apple9_native_launch_parameters(&launch, &part.info, &info,

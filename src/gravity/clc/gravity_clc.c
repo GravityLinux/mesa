@@ -7,7 +7,8 @@
 #include "gravity_clc.h"
 #include "gravity/compiler/agx_compile.h"
 #include "gravity/compiler/agx_nir.h"
-#include "gravity/lib/agx_apple9_libagx.h"
+#define AGX_LIBAGX_METADATA_ONLY
+#include "gravity/lib/agx_libagx.h"
 #include "compiler/glsl_types.h"
 #include "compiler/spirv/nir_spirv.h"
 #include "nir.h"

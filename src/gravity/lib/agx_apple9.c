@@ -3,7 +3,6 @@
  * SPDX-License-Identifier: MIT
  */
 
-#include "gravity/debug.h"
 #include "agx_apple9.h"
 #include "gravity/compiler/agx_apple9_encoding.h"
 #include "gravity/compiler/agx_apple9_ir.h"
@@ -315,21 +314,6 @@ apple9_build_compute_launch(uint8_t *out, uint64_t usc_exec_base,
       out, AGX_APPLE9_COMPUTE_LAUNCH_SIZE, AGX_APPLE9_LAUNCH_COMPUTE, &params);
 }
 
-bool
-agx_apple9_compute_launch_template(struct agx_apple9_launch_template *tmpl,
-                                   const struct agx_apple9_compute_profile *profile,
-                                   uint64_t usc_exec_base,
-                                   uint64_t preamble_address)
-{
-   struct agx_apple9_launch_parameters params;
-   memset(tmpl, 0, sizeof(*tmpl));
-   return apple9_compute_launch_params(&params, usc_exec_base, profile,
-                                       preamble_address) &&
-          agx_apple9_launch_template_init(
-             tmpl, AGX_APPLE9_COMPUTE_LAUNCH_SIZE,
-             AGX_APPLE9_LAUNCH_COMPUTE, &params);
-}
-
 static bool apple9_build_body_entry(uint8_t *out, uint64_t entry,
                                     uint64_t body);
 
@@ -466,15 +450,14 @@ apple9_shader_entry(struct agx_device *dev, void *allocator,
 }
 
 bool
-agx_apple9_prepare_compute_dispatch_alloc_tmpl(
+agx_apple9_prepare_compute_dispatch_alloc(
    struct agx_device *dev, void *allocator,
    struct agx_ptr (*alloc)(void *, size_t, size_t),
    struct agx_shader_body *body,
    const struct agx_apple9_compute_profile *profile, const uint64_t *resources,
    unsigned resource_count, uint64_t textures, uint64_t samplers,
    const struct agx_apple9_compute_geometry *geometry,
-   uint64_t preamble_address, const struct agx_apple9_launch_template *tmpl,
-   uint64_t *launch_address)
+   uint64_t preamble_address, uint64_t *launch_address)
 {
    if (!resources || !geometry || !launch_address ||
        !apple9_compute_profile_valid(profile) ||
@@ -521,31 +504,10 @@ agx_apple9_prepare_compute_dispatch_alloc_tmpl(
    struct agx_ptr launch = alloc(allocator, AGX_APPLE9_COMPUTE_LAUNCH_SIZE, 64);
    if (!launch.cpu)
       return false;
-   if (tmpl && tmpl->valid) {
-      /* The template was built from this profile and preamble; only the
-       * record, entry and program address differ per dispatch. */
-      assert(tmpl->preamble_address == preamble_address &&
-             tmpl->shader_base == dev->shader_base);
-      if (entry < AGX_APPLE9_ENTRY_HEADER_SIZE + AGX_APPLE9_ENTRY_CODE_OFFSET ||
-          !agx_apple9_launch_template_emit(launch.cpu, tmpl, record.gpu, entry,
-                                           launch.gpu) ||
-          !agx_apple9_launch_template_set_roots(launch.cpu, tmpl, record.cpu))
-         return false;
-      if (agx_apple9_debug_enabled(AGX_A9_DBG_LAUNCH_CHECK)) {
-         uint8_t ref[AGX_APPLE9_COMPUTE_LAUNCH_SIZE];
-         if (!apple9_build_compute_launch(ref, dev->shader_base, launch.gpu,
-                                          record.gpu, record.cpu, entry,
-                                          profile, preamble_address) ||
-             memcmp(ref, launch.cpu, sizeof(ref))) {
-            fprintf(stderr, "AGX_APPLE9_DEBUG=launch_check: template launch differs\n");
-            abort();
-         }
-      }
-   } else if (!apple9_build_compute_launch(launch.cpu, dev->shader_base,
-                                           launch.gpu, record.gpu, record.cpu,
-                                           entry, profile, preamble_address)) {
+   if (!apple9_build_compute_launch(launch.cpu, dev->shader_base, launch.gpu,
+                                    record.gpu, record.cpu, entry, profile,
+                                    preamble_address))
       return false;
-   }
    *launch_address = launch.gpu;
    return true;
 }
@@ -1397,95 +1359,10 @@ apple9_build_body_entry(uint8_t *out, uint64_t entry, uint64_t body)
    return true;
 }
 
-void
-agx_apple9_stage_launch_cache_init(struct agx_apple9_stage_launch_cache *c)
-{
-   memset(c, 0, sizeof(*c));
-   simple_mtx_init(&c->lock, mtx_plain);
-}
-
-void
-agx_apple9_stage_launch_cache_finish(struct agx_apple9_stage_launch_cache *c)
-{
-   simple_mtx_destroy(&c->lock);
-}
-
 static struct agx_shader_body *
 apple9_stage_body(const struct agx_apple9_render_stage *stage)
 {
    return stage->body ? stage->body : &stage->bo->apple9_body;
-}
-
-static void
-apple9_graphics_launch_params(struct agx_apple9_launch_parameters *params,
-                              const struct agx_device *dev,
-                              const struct agx_apple9_render_stage *shader,
-                              bool fragment, unsigned tile_bytes,
-                              unsigned samples)
-{
-   *params = (struct agx_apple9_launch_parameters){
-      .preamble_address = shader->preamble_size
-         ? (shader->preamble_base ?: apple9_stage_body(shader)->addr) +
-              shader->preamble_offset
-         : 0,
-      .shader_base = dev->shader_base,
-      .publication_count = shader->publication_count,
-      .frame_extent_a = MAX2(shader->scratch_size, shader->atomic_frame_size),
-      .frame_extent_b = shader->scratch_size,
-      .tile_bytes = fragment ? tile_bytes : 0,
-      .samples = fragment ? samples : 0,
-   };
-}
-
-/* Linear search of the first count published templates. */
-static const struct agx_apple9_launch_template *
-apple9_stage_launch_find(struct agx_apple9_stage_launch_cache *c,
-                         unsigned count, unsigned tile_bytes, unsigned samples)
-{
-   for (unsigned i = 0; i < count; ++i) {
-      if (c->entry[i].tile_bytes == tile_bytes &&
-          c->entry[i].samples == samples)
-         return &c->entry[i].tmpl;
-   }
-   return NULL;
-}
-
-/* The stage's template for this tile allocation and sample count, building
- * it on first use; NULL if the cache is full or the parameters are rejected.
- * Published entries are immutable: lookups read the count with acquire
- * ordering and take no lock; only building locks. */
-static const struct agx_apple9_launch_template *
-apple9_stage_launch_template(const struct agx_device *dev,
-                             const struct agx_apple9_render_stage *shader,
-                             bool fragment, unsigned tile_bytes,
-                             unsigned samples)
-{
-   struct agx_apple9_stage_launch_cache *c = shader->launch_cache;
-   if (!fragment)
-      tile_bytes = samples = 0;
-   const struct agx_apple9_launch_template *found = apple9_stage_launch_find(
-      c, __atomic_load_n(&c->count, __ATOMIC_ACQUIRE), tile_bytes, samples);
-   if (found)
-      return found;
-   simple_mtx_lock(&c->lock);
-   unsigned i = c->count;
-   found = apple9_stage_launch_find(c, i, tile_bytes, samples);
-   if (!found && i < AGX_APPLE9_STAGE_LAUNCH_TEMPLATES) {
-      struct agx_apple9_launch_parameters params;
-      apple9_graphics_launch_params(&params, dev, shader, fragment,
-                                    tile_bytes, samples);
-      if (agx_apple9_launch_template_init(
-             &c->entry[i].tmpl, AGX_APPLE9_GRAPHICS_LAUNCH_SIZE,
-             fragment ? AGX_APPLE9_LAUNCH_FRAGMENT : AGX_APPLE9_LAUNCH_VERTEX,
-             &params)) {
-         c->entry[i].tile_bytes = tile_bytes;
-         c->entry[i].samples = samples;
-         found = &c->entry[i].tmpl;
-         __atomic_store_n(&c->count, i + 1, __ATOMIC_RELEASE);
-      }
-   }
-   simple_mtx_unlock(&c->lock);
-   return found;
 }
 
 bool
@@ -1514,60 +1391,29 @@ agx_apple9_prepare_graphics_stage(
     * another 192 bytes of zeros per stage without any consumer. */
    enum { roots_size = ALIGN_POT(AGX_APPLE9_GRAPHICS_ROOT_WORDS * 4, 64) };
    const unsigned launch_size = AGX_APPLE9_GRAPHICS_LAUNCH_SIZE;
-   struct agx_apple9_launch_parameters params;
-   apple9_graphics_launch_params(&params, dev, shader, fragment, tile_bytes,
-                                 samples);
-   params.entry_offset = entry;
-
-   /* With a template, only the roots address, entry and program address are
-    * per launch: emit the program next to fresh roots, without encoding it
-    * or hashing it into the upload cache. */
-   const struct agx_apple9_launch_template *tmpl =
-      shader->launch_cache
-         ? apple9_stage_launch_template(dev, shader, fragment, tile_bytes,
-                                        samples)
-         : NULL;
-   if (tmpl) {
-      struct agx_ptr state = alloc(allocator, roots_size + launch_size, 64);
-      if (!state.cpu)
-         return false;
-      uint8_t *roots = state.cpu;
-      memset(roots, 0, roots_size);
-      apple9_put_u64(roots, textures);
-      apple9_put_u64(roots + 8, samplers);
-      apple9_put_u64(roots + 0x10, table);
-      if (!agx_apple9_launch_template_emit(roots + roots_size, tmpl, state.gpu,
-                                           entry, state.gpu + roots_size))
-         return false;
-      if (agx_apple9_debug_enabled(AGX_A9_DBG_LAUNCH_CHECK)) {
-         uint8_t ref[AGX_APPLE9_GRAPHICS_LAUNCH_SIZE];
-         params.resource_table = state.gpu;
-         params.launch_address = state.gpu + roots_size;
-         if (!agx_apple9_launch_build(
-                ref, launch_size,
-                fragment ? AGX_APPLE9_LAUNCH_FRAGMENT : AGX_APPLE9_LAUNCH_VERTEX,
-                &params) ||
-             memcmp(ref, roots + roots_size, launch_size)) {
-            fprintf(stderr, "HK_APPLE9_LAUNCH_CHECK: graphics template launch differs\n");
-            abort();
-         }
-      }
-      *launch = agx_usc_addr(dev, state.gpu + roots_size);
-      return true;
-   }
-
-   uint8_t canonical[roots_size + AGX_APPLE9_GRAPHICS_LAUNCH_SIZE] = {0};
-   uint8_t *roots = canonical;
+   struct agx_ptr state = alloc(allocator, roots_size + launch_size, 64);
+   if (!state.cpu)
+      return false;
+   uint8_t *roots = state.cpu;
+   memset(roots, 0, roots_size);
    apple9_put_u64(roots, textures);
    apple9_put_u64(roots + 8, samplers);
    apple9_put_u64(roots + 0x10, table);
-   struct agx_ptr state = alloc(allocator, sizeof(canonical), 64);
-   if (!state.cpu)
-      return false;
-   roots = state.cpu;
-   memcpy(roots, canonical, roots_size);
-   params.launch_address = state.gpu + roots_size;
-   params.resource_table = state.gpu;
+   struct agx_apple9_launch_parameters params = {
+      .preamble_address = shader->preamble_size
+         ? (shader->preamble_base ?: apple9_stage_body(shader)->addr) +
+              shader->preamble_offset
+         : 0,
+      .shader_base = dev->shader_base,
+      .resource_table = state.gpu,
+      .entry_offset = entry,
+      .publication_count = shader->publication_count,
+      .frame_extent_a = MAX2(shader->scratch_size, shader->atomic_frame_size),
+      .frame_extent_b = shader->scratch_size,
+      .tile_bytes = fragment ? tile_bytes : 0,
+      .samples = fragment ? samples : 0,
+      .launch_address = state.gpu + roots_size,
+   };
    if (!agx_apple9_launch_build(
           roots + roots_size, launch_size,
           fragment ? AGX_APPLE9_LAUNCH_FRAGMENT : AGX_APPLE9_LAUNCH_VERTEX,

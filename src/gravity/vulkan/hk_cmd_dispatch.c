@@ -400,11 +400,10 @@ hk_apple9_dispatch(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    uint64_t preamble_base =
       shader && shader->apple9_body ? shader->apple9_body->addr : body->addr;
    uint64_t launch;
-   if (!root || !agx_apple9_prepare_compute_dispatch_alloc_tmpl(
+   if (!root || !agx_apple9_prepare_compute_dispatch_alloc(
           &dev->dev, cmd, hk_apple9_alloc, body, p, resources,
           p->resource_binding_count, textures, samplers, &geometry,
-          p->preamble_size ? preamble_base + p->preamble_offset : 0,
-          shader && shader->apple9_body == body ? shader->apple9_launch : NULL, &launch)) {
+          p->preamble_size ? preamble_base + p->preamble_offset : 0, &launch)) {
       fprintf(stderr, "Apple9 dispatch failed (5)\n");
       vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
       return;
@@ -665,7 +664,7 @@ hk_tess_fold_dispatch(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                       struct agx_grid grid, const void *data, size_t size)
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
-   struct agx_precompiled_shader *prog = agx_get_precompiled(&dev->bg_eot, idx);
+   struct agx_precompiled_shader *prog = agx_get_precompiled(&dev->precomp, idx);
    uint64_t args = hk_pool_upload(cmd, data, size, 8);
    if (!prog || !args) {
       vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);

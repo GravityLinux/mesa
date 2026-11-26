@@ -381,7 +381,6 @@ hk_apple9_init_render_stage(struct hk_shader *s)
       .writes_layer_viewport = i->writes_layer_viewport,
       .clip_distance_count = i->apple9_clip_distance_count,
       .render_targets = s->info.apple9_render_targets,
-      .launch_cache = s->apple9_stage_launch,
       .image_mask = i->apple9_image_mask,
       .reads_tile = i->apple9_reads_tile,
       .uses_discard = i->apple9_uses_discard,
@@ -427,23 +426,9 @@ hk_upload_shader(struct hk_device *dev, struct hk_shader *shader)
                           ALIGN_POT((uint64_t)shader->code_size, HK_MIN_UBO_ALIGNMENT);
    hk_gpu_busy_shader(shader->apple9_body->addr, shader->code_ptr, shader->code_size,
                       shader->info.stage);
-   if (shader->info.stage == MESA_SHADER_COMPUTE) {
-      const struct agx_apple9_compute_profile *p = &shader->info.apple9;
-      struct agx_apple9_launch_template *t = malloc(sizeof(*t));
-      if (t && agx_apple9_compute_launch_template(
-                  t, p, dev->dev.shader_base,
-                  p->preamble_size ? shader->apple9_body->addr + p->preamble_offset
-                                   : 0))
-         shader->apple9_launch = t;
-      else
-         free(t);
-   } else {
+   if (shader->info.stage != MESA_SHADER_COMPUTE) {
       shader->apple9_program_id =
          p_atomic_inc_return(&dev->apple9_last_program_id);
-      shader->apple9_stage_launch =
-         malloc(sizeof(*shader->apple9_stage_launch));
-      if (shader->apple9_stage_launch)
-         agx_apple9_stage_launch_cache_init(shader->apple9_stage_launch);
       hk_apple9_init_render_stage(shader);
       if (shader->info.stage == MESA_SHADER_FRAGMENT &&
           !shader->b.info.apple9_reads_mesh_primitive_outputs) {

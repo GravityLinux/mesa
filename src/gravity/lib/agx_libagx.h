@@ -1,4 +1,5 @@
 /*
+ * Copyright 2022 Alyssa Rosenzweig
  * Copyright 2026 Niklas Sheth
  * SPDX-License-Identifier: MIT
  */
@@ -6,6 +7,15 @@
 #pragma once
 
 #include "compiler/nir/nir.h"
+
+#ifndef AGX_LIBAGX_METADATA_ONLY
+#include <stdbool.h>
+#include <stdint.h>
+#include "gravity/compiler/agx_apple9_profile.h"
+#include "util/simple_mtx.h"
+#include "agx_bo.h"
+#include "libagx_shaders.h"
+#endif
 
 #ifdef __cplusplus
 extern "C" {
@@ -43,7 +53,34 @@ nir_shader *agx_apple9_libagx_nir(unsigned program, void *mem_ctx);
  * release builds too. data excludes the generated array's byte-count word.
  */
 nir_shader *agx_apple9_libagx_deserialize(const void *data, size_t size,
-                                       void *mem_ctx);
+                                          void *mem_ctx);
+
+#ifndef AGX_LIBAGX_METADATA_ONLY
+struct agx_device;
+
+struct agx_precompiled_shader {
+   struct agx_bo *bo;
+   struct agx_apple9_compute_profile apple9_profile;
+};
+
+struct agx_libagx_cache {
+   struct agx_device *dev;
+   simple_mtx_t lock;
+   void *mem_ctx;
+
+   struct agx_precompiled_shader *precomp[LIBAGX_NUM_PROGRAMS];
+};
+
+/*
+ * Get a precompiled Apple9 internal compute shader, compiling and uploading on
+ * first use. Thread-safe.
+ */
+struct agx_precompiled_shader *
+agx_get_precompiled(struct agx_libagx_cache *cache, unsigned program);
+
+void agx_libagx_init(struct agx_libagx_cache *cache, struct agx_device *dev);
+void agx_libagx_cleanup(struct agx_libagx_cache *cache);
+#endif
 
 #ifdef __cplusplus
 }

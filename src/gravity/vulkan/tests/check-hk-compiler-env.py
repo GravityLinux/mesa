@@ -26,7 +26,7 @@ presence = {
 boolean = {
     'merge': 'HK_APPLE9_MERGE_TRACE',
     'tiling': 'HK_TILING_ELISION_STATS',
-    'launch_check': 'HK_APPLE9_LAUNCH_CHECK', 'bo_labels': 'AGX_BO_TRACE_LABELS',
+    'bo_labels': 'AGX_BO_TRACE_LABELS',
     'replay': 'HK_REPLAY_DEBUG',
 }
 seen = 0

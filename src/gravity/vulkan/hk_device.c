@@ -10,7 +10,7 @@
 #include "vk_util.h"
 #include "wsi_common_entrypoints.h"
 
-#include "agx_bg_eot.h"
+#include "agx_libagx.h"
 #include "agx_apple9.h"
 #include "agx_helpers.h"
 #include "hk_cmd_buffer.h"
@@ -349,15 +349,15 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
       goto fail_samplers;
 
    /* XXX: error handling, and should this even go on the device? */
-   agx_bg_eot_init(&dev->bg_eot, &dev->dev);
-   if (!dev->bg_eot.mem_ctx) {
+   agx_libagx_init(&dev->precomp, &dev->dev);
+   if (!dev->precomp.mem_ctx) {
       result = VK_ERROR_OUT_OF_HOST_MEMORY;
       goto fail_rodata;
    }
 
    result = hk_init_internal_shaders(&dev->kernels);
    if (result != VK_SUCCESS)
-      goto fail_bg_eot;
+      goto fail_precomp;
 
    for (unsigned i = 0; i < pCreateInfo->queueCreateInfoCount; i++) {
       for (unsigned q = 0; q < pCreateInfo->pQueueCreateInfos[i].queueCount;
@@ -393,18 +393,7 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
    simple_mtx_init(&dev->apple9_tile_helpers.lock, mtx_plain);
    simple_mtx_init(&dev->sparse_buffers.lock, mtx_plain);
    list_inithead(&dev->sparse_buffers.list);
-   simple_mtx_init(&dev->apple9_vs_prologs.lock, mtx_plain);
-   simple_mtx_init(&dev->apple9_fs_epilogs.lock, mtx_plain);
-   simple_mtx_init(&dev->apple9_linked_entries.lock, mtx_plain);
-   list_inithead(&dev->apple9_linked_entries.lru);
-   simple_mtx_init(&dev->apple9_vs_vary_variants.lock, mtx_plain);
-   list_inithead(&dev->apple9_vs_vary_variants.lru);
-   simple_mtx_init(&dev->apple9_cull_prologs.lock, mtx_plain);
-   simple_mtx_init(&dev->apple9_stipple_prologs.lock, mtx_plain);
-   simple_mtx_init(&dev->apple9_stats_prolog.lock, mtx_plain);
-   simple_mtx_init(&dev->apple9_sw_vs_prologs.lock, mtx_plain);
-   simple_mtx_init(&dev->apple9_per_sample_trampolines.lock, mtx_plain);
-   list_inithead(&dev->apple9_per_sample_trampolines.lru);
+   hk_apple9_shader_caches_init(dev);
    simple_mtx_init(&dev->va_alias_lock, mtx_plain);
    dev->va_alias_bos = _mesa_hash_table_u64_create(NULL);
    if (!dev->va_alias_bos) {
@@ -438,27 +427,11 @@ fail_meta:
 fail_mem_cache:
    vk_pipeline_cache_destroy(dev->vk.mem_cache, NULL);
    hk_cmd_bo_cache_finish(dev);
-   hk_apple9_per_sample_trampolines_finish(dev);
-   hk_apple9_linked_entries_finish(dev);
-   hk_apple9_vs_vary_variants_finish(dev);
-   hk_apple9_cull_prologs_finish(dev);
-   hk_apple9_stipple_prologs_finish(dev);
-   hk_apple9_stats_prolog_finish(dev);
-   hk_apple9_sw_vs_prologs_finish(dev);
-   hk_apple9_vs_prologs_finish(dev);
-   hk_apple9_fs_epilogs_finish(dev);
+   hk_apple9_shader_caches_finish(dev);
    hk_apple9_bodies_finish(dev);
    hk_apple9_tile_helpers_finish(dev);
    assert(list_is_empty(&dev->apple9_bodies.slabs));
-   simple_mtx_destroy(&dev->apple9_per_sample_trampolines.lock);
-   simple_mtx_destroy(&dev->apple9_sw_vs_prologs.lock);
-   simple_mtx_destroy(&dev->apple9_stats_prolog.lock);
-   simple_mtx_destroy(&dev->apple9_stipple_prologs.lock);
-   simple_mtx_destroy(&dev->apple9_cull_prologs.lock);
-   simple_mtx_destroy(&dev->apple9_vs_vary_variants.lock);
-   simple_mtx_destroy(&dev->apple9_linked_entries.lock);
-   simple_mtx_destroy(&dev->apple9_fs_epilogs.lock);
-   simple_mtx_destroy(&dev->apple9_vs_prologs.lock);
+   hk_apple9_shader_caches_destroy_locks(dev);
    simple_mtx_destroy(&dev->apple9_bodies.lock);
    simple_mtx_destroy(&dev->apple9_tile_helpers.lock);
    simple_mtx_destroy(&dev->sparse_buffers.lock);
@@ -471,8 +444,8 @@ fail_queues:
       hk_queue_finish(dev, queue);
    }
    hk_destroy_internal_shaders(dev, &dev->kernels);
-fail_bg_eot:
-   agx_bg_eot_cleanup(&dev->bg_eot);
+fail_precomp:
+   agx_libagx_cleanup(&dev->precomp);
 fail_rodata:
    agx_bo_unreference(&dev->dev, dev->rodata.bo);
 fail_samplers:
@@ -500,15 +473,7 @@ hk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
       return;
 
    hk_device_finish_meta(dev);
-   hk_apple9_per_sample_trampolines_finish(dev);
-   hk_apple9_linked_entries_finish(dev);
-   hk_apple9_vs_vary_variants_finish(dev);
-   hk_apple9_cull_prologs_finish(dev);
-   hk_apple9_stipple_prologs_finish(dev);
-   hk_apple9_stats_prolog_finish(dev);
-   hk_apple9_sw_vs_prologs_finish(dev);
-   hk_apple9_vs_prologs_finish(dev);
-   hk_apple9_fs_epilogs_finish(dev);
+   hk_apple9_shader_caches_finish(dev);
    hk_apple9_bodies_finish(dev);
    hk_apple9_tile_helpers_finish(dev);
    hk_destroy_internal_shaders(dev, &dev->kernels);
@@ -530,15 +495,7 @@ hk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
    }
    if (dev->null_fs_trivial)
       hk_api_shader_destroy(&dev->vk, &dev->null_fs_trivial->vk, pAllocator);
-   simple_mtx_destroy(&dev->apple9_per_sample_trampolines.lock);
-   simple_mtx_destroy(&dev->apple9_sw_vs_prologs.lock);
-   simple_mtx_destroy(&dev->apple9_stats_prolog.lock);
-   simple_mtx_destroy(&dev->apple9_stipple_prologs.lock);
-   simple_mtx_destroy(&dev->apple9_cull_prologs.lock);
-   simple_mtx_destroy(&dev->apple9_vs_vary_variants.lock);
-   simple_mtx_destroy(&dev->apple9_linked_entries.lock);
-   simple_mtx_destroy(&dev->apple9_fs_epilogs.lock);
-   simple_mtx_destroy(&dev->apple9_vs_prologs.lock);
+   hk_apple9_shader_caches_destroy_locks(dev);
    assert(list_is_empty(&dev->apple9_bodies.slabs));
    simple_mtx_destroy(&dev->apple9_bodies.lock);
    simple_mtx_destroy(&dev->apple9_tile_helpers.lock);
@@ -563,7 +520,7 @@ hk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
       _mesa_hash_table_u64_destroy(dev->va_alias_bos);
    simple_mtx_destroy(&dev->va_alias_lock);
    agx_bo_unreference(&dev->dev, dev->mesh_heap);
-   agx_bg_eot_cleanup(&dev->bg_eot);
+   agx_libagx_cleanup(&dev->precomp);
    hk_device_finish_usc_heap(dev);
    agx_close_device(&dev->dev);
    vk_free(&dev->vk.alloc, dev);

@@ -17,15 +17,13 @@ shader cache explicitly when a cached shader would otherwise suppress output.
 | `vectorize` | `HK_APPLE9_TRACE_VECTORIZE` | Presence |
 | `merge` | `HK_APPLE9_MERGE_TRACE` | Boolean |
 | `tiling` | `HK_TILING_ELISION_STATS` | Boolean |
-| `launch_check` | `HK_APPLE9_LAUNCH_CHECK` | Boolean |
 | `bo_labels` | `AGX_BO_TRACE_LABELS` | Boolean |
 | `replay` | `HK_REPLAY_DEBUG` | Boolean |
 
 Presence aliases enable output for any value, including an empty string or
 `0`. Boolean aliases use Mesa's boolean parser, so `0` and `false` disable
 them. Namespace flags and enabled aliases combine. Options are read once per
-process. `launch_check` validates emitted launch templates against the normal
-packer and aborts on a mismatch; it does not select a different command stream.
+process.
 
 The existing timeline/timing controls and fragment-dump output directory keep
 their interfaces. `AGX_MESA_DEBUG` remains separate because it mixes upstream

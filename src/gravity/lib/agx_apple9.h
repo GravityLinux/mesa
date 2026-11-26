@@ -44,24 +44,6 @@ struct agx_device;
 struct agx_bo;
 struct agx_shader_body;
 
-/* Graphics launch programs of one compiled stage, built on first use for each
- * fragment tile allocation and sample count (vertex stages use 0/0) and then
- * patched per launch. Entries are immutable once published; owned by the
- * compiled shader alongside its BO. */
-#define AGX_APPLE9_STAGE_LAUNCH_TEMPLATES 4
-struct agx_apple9_stage_launch_cache {
-   simple_mtx_t lock;
-   /* Published entries; written with release ordering under the lock. */
-   unsigned count;
-   struct {
-      uint8_t tile_bytes, samples;
-      struct agx_apple9_launch_template tmpl;
-   } entry[AGX_APPLE9_STAGE_LAUNCH_TEMPLATES];
-};
-
-void agx_apple9_stage_launch_cache_init(struct agx_apple9_stage_launch_cache *c);
-void agx_apple9_stage_launch_cache_finish(struct agx_apple9_stage_launch_cache *c);
-
 struct agx_apple9_render_stage {
    /* Stable compiled-object identity; zero for externally supplied stages. */
    uint64_t program_id;
@@ -112,8 +94,6 @@ struct agx_apple9_render_stage {
    uint8_t per_vertex_count;
    uint8_t per_vertex[AGX_APPLE9_MAX_PER_VERTEX];
    uint8_t render_targets;
-   /* Optional per-shader launch templates; NULL builds every launch. */
-   struct agx_apple9_stage_launch_cache *launch_cache;
    /* Fragment-owned interpolation tables for each provoking vertex. */
    uint32_t coefficients[3];
    uint16_t coefficient_count;
@@ -405,24 +385,15 @@ bool agx_apple9_build_compute_geometry_fields(
    void *record, size_t record_size, uint64_t record_address,
    const struct agx_apple9_compute_geometry *geometry);
 
-/* Build immutable resource and launch records in the batch's USC pool,
- * emitting the launch program from tmpl (agx_apple9_compute_launch_template of
- * the same profile and preamble) when it is non-NULL and valid. */
-bool agx_apple9_prepare_compute_dispatch_alloc_tmpl(
+/* Build immutable resource and launch records in the batch's USC pool. */
+bool agx_apple9_prepare_compute_dispatch_alloc(
    struct agx_device *dev, void *allocator,
    struct agx_ptr (*alloc)(void *, size_t, size_t),
    struct agx_shader_body *body,
    const struct agx_apple9_compute_profile *profile, const uint64_t *resources,
    unsigned resource_count, uint64_t textures, uint64_t samplers,
    const struct agx_apple9_compute_geometry *geometry,
-   uint64_t preamble_address, const struct agx_apple9_launch_template *tmpl,
-   uint64_t *launch_address);
-
-/* Build a compute pipeline's launch template, once at pipeline creation. */
-bool agx_apple9_compute_launch_template(
-   struct agx_apple9_launch_template *tmpl,
-   const struct agx_apple9_compute_profile *profile, uint64_t usc_exec_base,
-   uint64_t preamble_address);
+   uint64_t preamble_address, uint64_t *launch_address);
 
 /* Record-size constants include the optional trailing CDM barrier. Without
  * it, the emitted launch is one uint32_t shorter; the caller supplies the next

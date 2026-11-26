@@ -61,7 +61,6 @@ struct hk_apple9_tile_helper {
    struct agx_apple9_tilebuffer_key key;
    struct agx_bo *bo;
    struct agx_shader_info info;
-   struct agx_apple9_stage_launch_cache launch;
 };
 
 #define HK_DEFINE_KEY_HASH_EQ(prefix, key_type)                                \
@@ -137,9 +136,7 @@ hk_apple9_tile_helper(struct hk_device *dev,
       goto done;
    }
    memcpy(map, part.binary, part.info.binary_size);
-   agx_apple9_stage_launch_cache_init(&created->launch);
    if (!_mesa_hash_table_insert(ht, &created->key, created)) {
-      agx_apple9_stage_launch_cache_finish(&created->launch);
       agx_bo_unreference(&dev->dev, created->bo);
       free(created);
       *error_out = VK_ERROR_OUT_OF_HOST_MEMORY;
@@ -161,7 +158,6 @@ hk_apple9_tile_helpers_finish(struct hk_device *dev)
       return;
    hash_table_foreach(dev->apple9_tile_helpers.ht, entry) {
       struct hk_apple9_tile_helper *helper = entry->data;
-      agx_apple9_stage_launch_cache_finish(&helper->launch);
       agx_bo_unreference(&dev->dev, helper->bo);
       free(helper);
    }
@@ -169,9 +165,174 @@ hk_apple9_tile_helpers_finish(struct hk_device *dev)
    dev->apple9_tile_helpers.ht = NULL;
 }
 
-struct hk_apple9_vs_prolog {
-   struct agx_apple9_vertex_prolog_key key;
+struct hk_apple9_part_entry {
    struct agx_shader_body *body;
+   const void *key;
+};
+
+struct hk_apple9_lru_entry {
+   struct agx_shader_body body;
+   struct list_head lru_link;
+   const void *key;
+};
+
+static struct agx_shader_body *
+hk_apple9_upload_part(struct hk_device *dev, struct agx_shader_part *part)
+{
+   struct hk_shader upload = {
+      .code_ptr = part->binary,
+      .code_size = part->info.binary_size,
+   };
+   struct agx_shader_body *body = hk_apple9_body_upload(dev, &upload);
+   free(part->binary);
+   part->binary = NULL;
+   return body;
+}
+
+static void *
+hk_apple9_part_cache_get(
+   struct hk_device *dev, struct hk_apple9_part_cache *cache,
+   uint32_t (*hash)(const void *), bool (*equal)(const void *, const void *),
+   const void *key,
+   struct hk_apple9_part_entry *(*build)(struct hk_device *dev, const void *key,
+                                         const void *ctx),
+   const void *ctx)
+{
+   simple_mtx_lock(&cache->lock);
+   if (!cache->ht)
+      cache->ht = _mesa_hash_table_create(NULL, hash, equal);
+   struct hash_table *ht = cache->ht;
+   struct hash_entry *entry = ht ? _mesa_hash_table_search(ht, key) : NULL;
+   if (entry) {
+      void *found = entry->data;
+      simple_mtx_unlock(&cache->lock);
+      return found;
+   }
+   simple_mtx_unlock(&cache->lock);
+   if (!ht)
+      return NULL;
+
+   struct hk_apple9_part_entry *created = build(dev, key, ctx);
+   if (!created)
+      return NULL;
+
+   simple_mtx_lock(&cache->lock);
+   entry = _mesa_hash_table_search(cache->ht, key);
+   if (entry) {
+      void *existing = entry->data;
+      simple_mtx_unlock(&cache->lock);
+      agx_shader_body_unreference(&dev->dev, created->body);
+      free(created);
+      return existing;
+   }
+   if (!_mesa_hash_table_insert(cache->ht, created->key, created)) {
+      simple_mtx_unlock(&cache->lock);
+      agx_shader_body_unreference(&dev->dev, created->body);
+      free(created);
+      return NULL;
+   }
+   simple_mtx_unlock(&cache->lock);
+   return created;
+}
+
+static void
+hk_apple9_part_cache_finish(struct hk_device *dev,
+                            struct hk_apple9_part_cache *cache)
+{
+   if (!cache->ht)
+      return;
+   hash_table_foreach(cache->ht, entry) {
+      struct hk_apple9_part_entry *part = entry->data;
+      agx_shader_body_unreference(&dev->dev, part->body);
+      free(part);
+   }
+   _mesa_hash_table_destroy(cache->ht, NULL);
+   cache->ht = NULL;
+}
+
+static void *
+hk_apple9_lru_cache_get(
+   struct hk_device *dev, struct hk_apple9_lru_cache *cache,
+   uint32_t (*hash)(const void *), bool (*equal)(const void *, const void *),
+   const void *key, unsigned max_entries,
+   struct hk_apple9_lru_entry *(*build)(struct hk_device *dev, const void *key,
+                                        const void *ctx),
+   const void *ctx)
+{
+   simple_mtx_lock(&cache->lock);
+   if (!cache->ht) {
+      cache->ht = _mesa_hash_table_create(NULL, hash, equal);
+      list_inithead(&cache->lru);
+   }
+   struct hash_table *ht = cache->ht;
+   struct hash_entry *he = ht ? _mesa_hash_table_search(ht, key) : NULL;
+   if (he) {
+      struct hk_apple9_lru_entry *found = he->data;
+      list_move_to(&found->lru_link, &cache->lru);
+      agx_shader_body_reference(&found->body);
+      simple_mtx_unlock(&cache->lock);
+      return found;
+   }
+   simple_mtx_unlock(&cache->lock);
+   if (!ht)
+      return NULL;
+
+   struct hk_apple9_lru_entry *created = build(dev, key, ctx);
+   if (!created)
+      return NULL;
+
+   struct hk_apple9_lru_entry *evicted = NULL;
+   simple_mtx_lock(&cache->lock);
+   he = _mesa_hash_table_search(cache->ht, key);
+   if (he) {
+      struct hk_apple9_lru_entry *existing = he->data;
+      list_move_to(&existing->lru_link, &cache->lru);
+      agx_shader_body_reference(&existing->body);
+      simple_mtx_unlock(&cache->lock);
+      created->body.refcnt = 1;
+      agx_shader_body_unreference(&dev->dev, &created->body);
+      return existing;
+   }
+   if (!_mesa_hash_table_insert(cache->ht, created->key, created)) {
+      simple_mtx_unlock(&cache->lock);
+      created->body.refcnt = 1;
+      agx_shader_body_unreference(&dev->dev, &created->body);
+      return NULL;
+   }
+   list_add(&created->lru_link, &cache->lru);
+   cache->count++;
+   if (cache->count > max_entries) {
+      evicted = list_last_entry(&cache->lru, struct hk_apple9_lru_entry, lru_link);
+      list_del(&evicted->lru_link);
+      _mesa_hash_table_remove_key(cache->ht, evicted->key);
+      cache->count--;
+   }
+   simple_mtx_unlock(&cache->lock);
+
+   if (evicted)
+      agx_shader_body_unreference(&dev->dev, &evicted->body);
+   return created;
+}
+
+static void
+hk_apple9_lru_cache_finish(struct hk_device *dev,
+                           struct hk_apple9_lru_cache *cache)
+{
+   if (!cache->ht)
+      return;
+   list_for_each_entry_safe(struct hk_apple9_lru_entry, entry,
+                            &cache->lru, lru_link) {
+      list_del(&entry->lru_link);
+      agx_shader_body_unreference(&dev->dev, &entry->body);
+   }
+   _mesa_hash_table_destroy(cache->ht, NULL);
+   cache->ht = NULL;
+   cache->count = 0;
+}
+
+struct hk_apple9_vs_prolog {
+   struct hk_apple9_part_entry base;
+   struct agx_apple9_vertex_prolog_key key;
    uint16_t publication_count;
    uint32_t scratch_size;
    uint8_t atomic_frame_size;
@@ -179,26 +340,11 @@ struct hk_apple9_vs_prolog {
 
 HK_DEFINE_KEY_HASH_EQ(hk_apple9_vs_prolog, struct agx_apple9_vertex_prolog_key)
 
-static struct hk_apple9_vs_prolog *
-hk_apple9_get_vs_prolog(struct hk_device *dev,
-                        const struct agx_apple9_vertex_prolog_key *key)
+static struct hk_apple9_part_entry *
+hk_apple9_build_vs_prolog(struct hk_device *dev, const void *key_ptr,
+                          UNUSED const void *ctx)
 {
-   simple_mtx_lock(&dev->apple9_vs_prologs.lock);
-   if (!dev->apple9_vs_prologs.ht) {
-      dev->apple9_vs_prologs.ht = _mesa_hash_table_create(
-         NULL, hk_apple9_vs_prolog_hash, hk_apple9_vs_prolog_equal);
-   }
-   struct hash_table *ht = dev->apple9_vs_prologs.ht;
-   struct hash_entry *entry = ht ? _mesa_hash_table_search(ht, key) : NULL;
-   if (entry) {
-      struct hk_apple9_vs_prolog *found = entry->data;
-      simple_mtx_unlock(&dev->apple9_vs_prologs.lock);
-      return found;
-   }
-   simple_mtx_unlock(&dev->apple9_vs_prologs.lock);
-   if (!ht)
-      return NULL;
-
+   const struct agx_apple9_vertex_prolog_key *key = key_ptr;
    struct agx_shader_part part = {0};
    const char *reason = NULL;
    if (!agx_compile_apple9_vertex_prolog_key(key, &part, &reason)) {
@@ -207,64 +353,36 @@ hk_apple9_get_vs_prolog(struct hk_device *dev,
       free(part.binary);
       return NULL;
    }
-
-   struct hk_shader upload = {
-      .code_ptr = part.binary,
-      .code_size = part.info.binary_size,
-   };
-   struct agx_shader_body *body = hk_apple9_body_upload(dev, &upload);
-   free(part.binary);
+   struct agx_shader_body *body = hk_apple9_upload_part(dev, &part);
    if (!body)
       return NULL;
-
    struct hk_apple9_vs_prolog *created = calloc(1, sizeof(*created));
    if (!created) {
       agx_shader_body_unreference(&dev->dev, body);
       return NULL;
    }
    memcpy(&created->key, key, sizeof(*key));
-   created->body = body;
+   created->base.body = body;
+   created->base.key = &created->key;
    created->publication_count = part.info.apple9_publication_count;
    created->scratch_size = part.info.scratch_size;
    created->atomic_frame_size = part.info.apple9_atomic_frame_size;
-
-   simple_mtx_lock(&dev->apple9_vs_prologs.lock);
-   entry = _mesa_hash_table_search(dev->apple9_vs_prologs.ht, key);
-   if (entry) {
-      struct hk_apple9_vs_prolog *existing = entry->data;
-      simple_mtx_unlock(&dev->apple9_vs_prologs.lock);
-      agx_shader_body_unreference(&dev->dev, created->body);
-      free(created);
-      return existing;
-   }
-   if (!_mesa_hash_table_insert(dev->apple9_vs_prologs.ht, &created->key,
-                                created)) {
-      simple_mtx_unlock(&dev->apple9_vs_prologs.lock);
-      agx_shader_body_unreference(&dev->dev, created->body);
-      free(created);
-      return NULL;
-   }
-   simple_mtx_unlock(&dev->apple9_vs_prologs.lock);
-   return created;
+   return &created->base;
 }
 
-void
-hk_apple9_vs_prologs_finish(struct hk_device *dev)
+static struct hk_apple9_vs_prolog *
+hk_apple9_get_vs_prolog(struct hk_device *dev,
+                        const struct agx_apple9_vertex_prolog_key *key)
 {
-   if (!dev->apple9_vs_prologs.ht)
-      return;
-   hash_table_foreach(dev->apple9_vs_prologs.ht, entry) {
-      struct hk_apple9_vs_prolog *prolog = entry->data;
-      agx_shader_body_unreference(&dev->dev, prolog->body);
-      free(prolog);
-   }
-   _mesa_hash_table_destroy(dev->apple9_vs_prologs.ht, NULL);
-   dev->apple9_vs_prologs.ht = NULL;
+   return hk_apple9_part_cache_get(dev, &dev->apple9_vs_prologs,
+                                   hk_apple9_vs_prolog_hash,
+                                   hk_apple9_vs_prolog_equal, key,
+                                   hk_apple9_build_vs_prolog, NULL);
 }
 
 struct hk_apple9_fs_epilog {
+   struct hk_apple9_part_entry base;
    struct agx_apple9_fs_epilog_key key;
-   struct agx_shader_body *body;
    uint16_t publication_count;
    uint32_t scratch_size;
    uint8_t atomic_frame_size;
@@ -275,26 +393,11 @@ struct hk_apple9_fs_epilog {
 
 HK_DEFINE_KEY_HASH_EQ(hk_apple9_fs_epilog, struct agx_apple9_fs_epilog_key)
 
-static struct hk_apple9_fs_epilog *
-hk_apple9_get_fs_epilog(struct hk_device *dev,
-                        const struct agx_apple9_fs_epilog_key *key)
+static struct hk_apple9_part_entry *
+hk_apple9_build_fs_epilog(struct hk_device *dev, const void *key_ptr,
+                          UNUSED const void *ctx)
 {
-   simple_mtx_lock(&dev->apple9_fs_epilogs.lock);
-   if (!dev->apple9_fs_epilogs.ht) {
-      dev->apple9_fs_epilogs.ht = _mesa_hash_table_create(
-         NULL, hk_apple9_fs_epilog_hash, hk_apple9_fs_epilog_equal);
-   }
-   struct hash_table *ht = dev->apple9_fs_epilogs.ht;
-   struct hash_entry *entry = ht ? _mesa_hash_table_search(ht, key) : NULL;
-   if (entry) {
-      struct hk_apple9_fs_epilog *found = entry->data;
-      simple_mtx_unlock(&dev->apple9_fs_epilogs.lock);
-      return found;
-   }
-   simple_mtx_unlock(&dev->apple9_fs_epilogs.lock);
-   if (!ht)
-      return NULL;
-
+   const struct agx_apple9_fs_epilog_key *key = key_ptr;
    struct agx_shader_part part = {0};
    const char *reason = NULL;
    if (!agx_compile_apple9_fragment_epilog_key(key, &part, &reason)) {
@@ -303,23 +406,17 @@ hk_apple9_get_fs_epilog(struct hk_device *dev,
       free(part.binary);
       return NULL;
    }
-
-   struct hk_shader upload = {
-      .code_ptr = part.binary,
-      .code_size = part.info.binary_size,
-   };
-   struct agx_shader_body *body = hk_apple9_body_upload(dev, &upload);
-   free(part.binary);
+   struct agx_shader_body *body = hk_apple9_upload_part(dev, &part);
    if (!body)
       return NULL;
-
    struct hk_apple9_fs_epilog *created = calloc(1, sizeof(*created));
    if (!created) {
       agx_shader_body_unreference(&dev->dev, body);
       return NULL;
    }
    memcpy(&created->key, key, sizeof(*key));
-   created->body = body;
+   created->base.body = body;
+   created->base.key = &created->key;
    created->publication_count = part.info.apple9_publication_count;
    created->scratch_size = part.info.scratch_size;
    created->atomic_frame_size = part.info.apple9_atomic_frame_size;
@@ -327,73 +424,35 @@ hk_apple9_get_fs_epilog(struct hk_device *dev,
    created->uses_discard = part.info.apple9_uses_discard;
    created->writes_depth =
       part.info.depth_layout != FRAG_DEPTH_LAYOUT_UNCHANGED;
-
-   simple_mtx_lock(&dev->apple9_fs_epilogs.lock);
-   entry = _mesa_hash_table_search(dev->apple9_fs_epilogs.ht, key);
-   if (entry) {
-      struct hk_apple9_fs_epilog *existing = entry->data;
-      simple_mtx_unlock(&dev->apple9_fs_epilogs.lock);
-      agx_shader_body_unreference(&dev->dev, created->body);
-      free(created);
-      return existing;
-   }
-   if (!_mesa_hash_table_insert(dev->apple9_fs_epilogs.ht, &created->key,
-                                created)) {
-      simple_mtx_unlock(&dev->apple9_fs_epilogs.lock);
-      agx_shader_body_unreference(&dev->dev, created->body);
-      free(created);
-      return NULL;
-   }
-   simple_mtx_unlock(&dev->apple9_fs_epilogs.lock);
-   return created;
+   return &created->base;
 }
 
-void
-hk_apple9_fs_epilogs_finish(struct hk_device *dev)
+static struct hk_apple9_fs_epilog *
+hk_apple9_get_fs_epilog(struct hk_device *dev,
+                        const struct agx_apple9_fs_epilog_key *key)
 {
-   if (!dev->apple9_fs_epilogs.ht)
-      return;
-   hash_table_foreach(dev->apple9_fs_epilogs.ht, entry) {
-      struct hk_apple9_fs_epilog *epilog = entry->data;
-      agx_shader_body_unreference(&dev->dev, epilog->body);
-      free(epilog);
-   }
-   _mesa_hash_table_destroy(dev->apple9_fs_epilogs.ht, NULL);
-   dev->apple9_fs_epilogs.ht = NULL;
+   return hk_apple9_part_cache_get(dev, &dev->apple9_fs_epilogs,
+                                   hk_apple9_fs_epilog_hash,
+                                   hk_apple9_fs_epilog_equal, key,
+                                   hk_apple9_build_fs_epilog, NULL);
 }
 
 struct hk_apple9_cull_prolog {
+   struct hk_apple9_part_entry base;
    struct agx_apple9_cull_prolog_key key;
-   struct agx_shader_body *body;
    uint64_t program_id;
    uint16_t publication_count;
    uint32_t scratch_size;
    uint8_t atomic_frame_size;
-   struct agx_apple9_stage_launch_cache launch_cache;
 };
 
 HK_DEFINE_KEY_HASH_EQ(hk_apple9_cull_prolog, struct agx_apple9_cull_prolog_key)
 
-static struct hk_apple9_cull_prolog *
-hk_apple9_get_cull_prolog(struct hk_device *dev,
-                          const struct agx_apple9_cull_prolog_key *key)
+static struct hk_apple9_part_entry *
+hk_apple9_build_cull_prolog(struct hk_device *dev, const void *key_ptr,
+                            UNUSED const void *ctx)
 {
-   simple_mtx_lock(&dev->apple9_cull_prologs.lock);
-   if (!dev->apple9_cull_prologs.ht) {
-      dev->apple9_cull_prologs.ht = _mesa_hash_table_create(
-         NULL, hk_apple9_cull_prolog_hash, hk_apple9_cull_prolog_equal);
-   }
-   struct hash_table *ht = dev->apple9_cull_prologs.ht;
-   struct hash_entry *entry = ht ? _mesa_hash_table_search(ht, key) : NULL;
-   if (entry) {
-      struct hk_apple9_cull_prolog *found = entry->data;
-      simple_mtx_unlock(&dev->apple9_cull_prologs.lock);
-      return found;
-   }
-   simple_mtx_unlock(&dev->apple9_cull_prologs.lock);
-   if (!ht)
-      return NULL;
-
+   const struct agx_apple9_cull_prolog_key *key = key_ptr;
    struct agx_shader_part part = {0};
    const char *reason = NULL;
    if (!agx_compile_apple9_cull_prolog(key, &part, &reason)) {
@@ -402,98 +461,50 @@ hk_apple9_get_cull_prolog(struct hk_device *dev,
       free(part.binary);
       return NULL;
    }
-
-   struct hk_shader upload = {
-      .code_ptr = part.binary,
-      .code_size = part.info.binary_size,
-   };
-   struct agx_shader_body *body = hk_apple9_body_upload(dev, &upload);
-   free(part.binary);
+   struct agx_shader_body *body = hk_apple9_upload_part(dev, &part);
    if (!body)
       return NULL;
-
    struct hk_apple9_cull_prolog *created = calloc(1, sizeof(*created));
    if (!created) {
       agx_shader_body_unreference(&dev->dev, body);
       return NULL;
    }
    memcpy(&created->key, key, sizeof(*key));
-   created->body = body;
+   created->base.body = body;
+   created->base.key = &created->key;
    created->program_id = p_atomic_inc_return(&dev->apple9_last_program_id);
    created->publication_count = part.info.apple9_publication_count;
    created->scratch_size = part.info.scratch_size;
    created->atomic_frame_size = part.info.apple9_atomic_frame_size;
-   agx_apple9_stage_launch_cache_init(&created->launch_cache);
-
-   simple_mtx_lock(&dev->apple9_cull_prologs.lock);
-   entry = _mesa_hash_table_search(dev->apple9_cull_prologs.ht, key);
-   if (entry) {
-      struct hk_apple9_cull_prolog *existing = entry->data;
-      simple_mtx_unlock(&dev->apple9_cull_prologs.lock);
-      agx_apple9_stage_launch_cache_finish(&created->launch_cache);
-      agx_shader_body_unreference(&dev->dev, created->body);
-      free(created);
-      return existing;
-   }
-   if (!_mesa_hash_table_insert(dev->apple9_cull_prologs.ht, &created->key,
-                                created)) {
-      simple_mtx_unlock(&dev->apple9_cull_prologs.lock);
-      agx_apple9_stage_launch_cache_finish(&created->launch_cache);
-      agx_shader_body_unreference(&dev->dev, created->body);
-      free(created);
-      return NULL;
-   }
-   simple_mtx_unlock(&dev->apple9_cull_prologs.lock);
-   return created;
+   return &created->base;
 }
 
-void
-hk_apple9_cull_prologs_finish(struct hk_device *dev)
+static struct hk_apple9_cull_prolog *
+hk_apple9_get_cull_prolog(struct hk_device *dev,
+                          const struct agx_apple9_cull_prolog_key *key)
 {
-   if (!dev->apple9_cull_prologs.ht)
-      return;
-   hash_table_foreach(dev->apple9_cull_prologs.ht, entry) {
-      struct hk_apple9_cull_prolog *prolog = entry->data;
-      agx_apple9_stage_launch_cache_finish(&prolog->launch_cache);
-      agx_shader_body_unreference(&dev->dev, prolog->body);
-      free(prolog);
-   }
-   _mesa_hash_table_destroy(dev->apple9_cull_prologs.ht, NULL);
-   dev->apple9_cull_prologs.ht = NULL;
+   return hk_apple9_part_cache_get(dev, &dev->apple9_cull_prologs,
+                                   hk_apple9_cull_prolog_hash,
+                                   hk_apple9_cull_prolog_equal, key,
+                                   hk_apple9_build_cull_prolog, NULL);
 }
 
 struct hk_apple9_stipple_prolog {
+   struct hk_apple9_part_entry base;
    struct agx_apple9_stipple_prolog_key key;
-   struct agx_shader_body *body;
    uint64_t program_id;
    uint16_t publication_count;
    uint32_t scratch_size;
    uint8_t atomic_frame_size;
-   struct agx_apple9_stage_launch_cache launch_cache;
 };
 
 HK_DEFINE_KEY_HASH_EQ(hk_apple9_stipple_prolog, struct agx_apple9_stipple_prolog_key)
 
-static struct hk_apple9_stipple_prolog *
-hk_apple9_get_stipple_prolog(struct hk_device *dev,
-                             const struct agx_apple9_stipple_prolog_key *key)
+static struct hk_apple9_part_entry *
+hk_apple9_build_stipple_prolog(struct hk_device *dev, const void *key_ptr,
+                               UNUSED const void *ctx)
 {
-   simple_mtx_lock(&dev->apple9_stipple_prologs.lock);
-   if (!dev->apple9_stipple_prologs.ht) {
-      dev->apple9_stipple_prologs.ht = _mesa_hash_table_create(
-         NULL, hk_apple9_stipple_prolog_hash, hk_apple9_stipple_prolog_equal);
-   }
-   struct hash_table *ht = dev->apple9_stipple_prologs.ht;
-   struct hash_entry *entry = ht ? _mesa_hash_table_search(ht, key) : NULL;
-   if (entry) {
-      struct hk_apple9_stipple_prolog *found = entry->data;
-      simple_mtx_unlock(&dev->apple9_stipple_prologs.lock);
-      return found;
-   }
-   simple_mtx_unlock(&dev->apple9_stipple_prologs.lock);
-   if (!ht)
-      return NULL;
-
+   const struct agx_apple9_stipple_prolog_key *key = key_ptr;
    struct agx_shader_part part = {0};
    const char *reason = NULL;
    if (!agx_compile_apple9_stipple_prolog(key, &part, &reason)) {
@@ -502,64 +513,32 @@ hk_apple9_get_stipple_prolog(struct hk_device *dev,
       free(part.binary);
       return NULL;
    }
-
-   struct hk_shader upload = {
-      .code_ptr = part.binary,
-      .code_size = part.info.binary_size,
-   };
-   struct agx_shader_body *body = hk_apple9_body_upload(dev, &upload);
-   free(part.binary);
+   struct agx_shader_body *body = hk_apple9_upload_part(dev, &part);
    if (!body)
       return NULL;
-
    struct hk_apple9_stipple_prolog *created = calloc(1, sizeof(*created));
    if (!created) {
       agx_shader_body_unreference(&dev->dev, body);
       return NULL;
    }
    memcpy(&created->key, key, sizeof(*key));
-   created->body = body;
+   created->base.body = body;
+   created->base.key = &created->key;
    created->program_id = p_atomic_inc_return(&dev->apple9_last_program_id);
    created->publication_count = part.info.apple9_publication_count;
    created->scratch_size = part.info.scratch_size;
    created->atomic_frame_size = part.info.apple9_atomic_frame_size;
-   agx_apple9_stage_launch_cache_init(&created->launch_cache);
-
-   simple_mtx_lock(&dev->apple9_stipple_prologs.lock);
-   entry = _mesa_hash_table_search(dev->apple9_stipple_prologs.ht, key);
-   if (entry) {
-      struct hk_apple9_stipple_prolog *existing = entry->data;
-      simple_mtx_unlock(&dev->apple9_stipple_prologs.lock);
-      agx_apple9_stage_launch_cache_finish(&created->launch_cache);
-      agx_shader_body_unreference(&dev->dev, created->body);
-      free(created);
-      return existing;
-   }
-   if (!_mesa_hash_table_insert(dev->apple9_stipple_prologs.ht, &created->key,
-                                created)) {
-      simple_mtx_unlock(&dev->apple9_stipple_prologs.lock);
-      agx_apple9_stage_launch_cache_finish(&created->launch_cache);
-      agx_shader_body_unreference(&dev->dev, created->body);
-      free(created);
-      return NULL;
-   }
-   simple_mtx_unlock(&dev->apple9_stipple_prologs.lock);
-   return created;
+   return &created->base;
 }
 
-void
-hk_apple9_stipple_prologs_finish(struct hk_device *dev)
+static struct hk_apple9_stipple_prolog *
+hk_apple9_get_stipple_prolog(struct hk_device *dev,
+                             const struct agx_apple9_stipple_prolog_key *key)
 {
-   if (!dev->apple9_stipple_prologs.ht)
-      return;
-   hash_table_foreach(dev->apple9_stipple_prologs.ht, entry) {
-      struct hk_apple9_stipple_prolog *prolog = entry->data;
-      agx_apple9_stage_launch_cache_finish(&prolog->launch_cache);
-      agx_shader_body_unreference(&dev->dev, prolog->body);
-      free(prolog);
-   }
-   _mesa_hash_table_destroy(dev->apple9_stipple_prologs.ht, NULL);
-   dev->apple9_stipple_prologs.ht = NULL;
+   return hk_apple9_part_cache_get(dev, &dev->apple9_stipple_prologs,
+                                   hk_apple9_stipple_prolog_hash,
+                                   hk_apple9_stipple_prolog_equal, key,
+                                   hk_apple9_build_stipple_prolog, NULL);
 }
 
 struct hk_apple9_stats_prolog {
@@ -610,12 +589,7 @@ hk_apple9_get_stats_prolog(struct hk_device *dev)
       return NULL;
    }
 
-   struct hk_shader upload = {
-      .code_ptr = part.binary,
-      .code_size = part.info.binary_size,
-   };
-   struct agx_shader_body *body = hk_apple9_body_upload(dev, &upload);
-   free(part.binary);
+   struct agx_shader_body *body = hk_apple9_upload_part(dev, &part);
    if (!body)
       return NULL;
 
@@ -642,45 +616,19 @@ hk_apple9_get_stats_prolog(struct hk_device *dev)
    return created;
 }
 
-void
-hk_apple9_stats_prolog_finish(struct hk_device *dev)
-{
-   struct hk_apple9_stats_prolog *prolog = dev->apple9_stats_prolog.prolog;
-   if (!prolog)
-      return;
-   agx_shader_body_unreference(&dev->dev, prolog->body);
-   free(prolog);
-   dev->apple9_stats_prolog.prolog = NULL;
-}
-
 struct hk_apple9_sw_vs_prolog {
+   struct hk_apple9_part_entry base;
    struct agx_apple9_sw_vs_prolog_key key;
-   struct agx_shader_body *body;
    struct agx_apple9_compute_profile profile;
 };
 
 HK_DEFINE_KEY_HASH_EQ(hk_apple9_sw_vs_prolog, struct agx_apple9_sw_vs_prolog_key)
 
-static struct hk_apple9_sw_vs_prolog *
-hk_apple9_get_sw_vs_prolog(struct hk_device *dev,
-                           const struct agx_apple9_sw_vs_prolog_key *key)
+static struct hk_apple9_part_entry *
+hk_apple9_build_sw_vs_prolog(struct hk_device *dev, const void *key_ptr,
+                             UNUSED const void *ctx)
 {
-   simple_mtx_lock(&dev->apple9_sw_vs_prologs.lock);
-   if (!dev->apple9_sw_vs_prologs.ht) {
-      dev->apple9_sw_vs_prologs.ht = _mesa_hash_table_create(
-         NULL, hk_apple9_sw_vs_prolog_hash, hk_apple9_sw_vs_prolog_equal);
-   }
-   struct hash_table *ht = dev->apple9_sw_vs_prologs.ht;
-   struct hash_entry *entry = ht ? _mesa_hash_table_search(ht, key) : NULL;
-   if (entry) {
-      struct hk_apple9_sw_vs_prolog *found = entry->data;
-      simple_mtx_unlock(&dev->apple9_sw_vs_prologs.lock);
-      return found;
-   }
-   simple_mtx_unlock(&dev->apple9_sw_vs_prologs.lock);
-   if (!ht)
-      return NULL;
-
+   const struct agx_apple9_sw_vs_prolog_key *key = key_ptr;
    struct agx_shader_part part = {0};
    struct agx_apple9_compute_profile profile = {0};
    const char *reason = NULL;
@@ -690,57 +638,29 @@ hk_apple9_get_sw_vs_prolog(struct hk_device *dev,
       free(part.binary);
       return NULL;
    }
-
-   struct hk_shader upload = {
-      .code_ptr = part.binary,
-      .code_size = part.info.binary_size,
-   };
-   struct agx_shader_body *body = hk_apple9_body_upload(dev, &upload);
-   free(part.binary);
+   struct agx_shader_body *body = hk_apple9_upload_part(dev, &part);
    if (!body)
       return NULL;
-
    struct hk_apple9_sw_vs_prolog *created = calloc(1, sizeof(*created));
    if (!created) {
       agx_shader_body_unreference(&dev->dev, body);
       return NULL;
    }
    memcpy(&created->key, key, sizeof(*key));
-   created->body = body;
+   created->base.body = body;
+   created->base.key = &created->key;
    created->profile = profile;
-
-   simple_mtx_lock(&dev->apple9_sw_vs_prologs.lock);
-   entry = _mesa_hash_table_search(dev->apple9_sw_vs_prologs.ht, key);
-   if (entry) {
-      struct hk_apple9_sw_vs_prolog *existing = entry->data;
-      simple_mtx_unlock(&dev->apple9_sw_vs_prologs.lock);
-      agx_shader_body_unreference(&dev->dev, created->body);
-      free(created);
-      return existing;
-   }
-   if (!_mesa_hash_table_insert(dev->apple9_sw_vs_prologs.ht, &created->key,
-                                created)) {
-      simple_mtx_unlock(&dev->apple9_sw_vs_prologs.lock);
-      agx_shader_body_unreference(&dev->dev, created->body);
-      free(created);
-      return NULL;
-   }
-   simple_mtx_unlock(&dev->apple9_sw_vs_prologs.lock);
-   return created;
+   return &created->base;
 }
 
-void
-hk_apple9_sw_vs_prologs_finish(struct hk_device *dev)
+static struct hk_apple9_sw_vs_prolog *
+hk_apple9_get_sw_vs_prolog(struct hk_device *dev,
+                           const struct agx_apple9_sw_vs_prolog_key *key)
 {
-   if (!dev->apple9_sw_vs_prologs.ht)
-      return;
-   hash_table_foreach(dev->apple9_sw_vs_prologs.ht, entry) {
-      struct hk_apple9_sw_vs_prolog *prolog = entry->data;
-      agx_shader_body_unreference(&dev->dev, prolog->body);
-      free(prolog);
-   }
-   _mesa_hash_table_destroy(dev->apple9_sw_vs_prologs.ht, NULL);
-   dev->apple9_sw_vs_prologs.ht = NULL;
+   return hk_apple9_part_cache_get(dev, &dev->apple9_sw_vs_prologs,
+                                   hk_apple9_sw_vs_prolog_hash,
+                                   hk_apple9_sw_vs_prolog_equal, key,
+                                   hk_apple9_build_sw_vs_prolog, NULL);
 }
 
 #define HK_APPLE9_LINKED_ENTRY_CACHE_SIZE 4096
@@ -797,14 +717,12 @@ struct hk_apple9_linked_entry_key {
 };
 
 struct hk_apple9_linked_entry {
+   struct hk_apple9_lru_entry lru;
    struct hk_apple9_linked_entry_key key;
-   struct agx_shader_body body;
    struct agx_shader_body *fourth_ref;
    struct agx_shader_body *fifth_ref;
    struct agx_shader_body *stub_ref;
    uint64_t program_id;
-   struct agx_apple9_stage_launch_cache launch_cache;
-   struct list_head lru_link;
 };
 
 HK_DEFINE_KEY_HASH_EQ(hk_apple9_linked_entry, struct hk_apple9_linked_entry_key)
@@ -814,20 +732,85 @@ hk_apple9_linked_entry_destroy(struct agx_device *dev,
                                struct agx_shader_body *body)
 {
    struct hk_apple9_linked_entry *entry =
-      container_of(body, struct hk_apple9_linked_entry, body);
-   agx_shader_body_unreference(dev, entry->body.first_ref);
-   agx_shader_body_unreference(dev, entry->body.second_ref);
-   agx_shader_body_unreference(dev, entry->body.third_ref);
+      container_of(body, struct hk_apple9_linked_entry, lru.body);
+   agx_shader_body_unreference(dev, entry->lru.body.first_ref);
+   agx_shader_body_unreference(dev, entry->lru.body.second_ref);
+   agx_shader_body_unreference(dev, entry->lru.body.third_ref);
    agx_shader_body_unreference(dev, entry->fourth_ref);
    agx_shader_body_unreference(dev, entry->fifth_ref);
    agx_shader_body_unreference(dev, entry->stub_ref);
-   agx_apple9_stage_launch_cache_finish(&entry->launch_cache);
    free(entry);
+}
+
+struct hk_apple9_linked_build_ctx {
+   struct agx_shader_body *first, *second, *third, *fourth, *fifth;
+};
+
+static struct hk_apple9_lru_entry *
+hk_apple9_build_linked_entry(struct hk_device *dev, const void *key_ptr,
+                             const void *ctx_ptr)
+{
+   const struct hk_apple9_linked_entry_key *key = key_ptr;
+   const struct hk_apple9_linked_build_ctx *ctx = ctx_ptr;
+   struct agx_shader_body *raw_stub = NULL;
+   if (ctx->fourth) {
+      void *map = NULL;
+      size_t stub_bytes = ctx->fifth ? HK_APPLE9_LINKED_STUB_5_MAX_BYTES
+                                     : AGX_APPLE9_LINKED_STUB_4_MAX_BYTES;
+      raw_stub = hk_apple9_body_alloc_raw(dev, stub_bytes, &map);
+      if (!raw_stub)
+         return NULL;
+      size_t built = ctx->fifth
+         ? hk_apple9_build_linked_stub_5(map, stub_bytes, raw_stub->addr,
+                                         ctx->first->addr, ctx->second->addr,
+                                         ctx->third->addr, ctx->fourth->addr,
+                                         ctx->fifth->addr)
+         : agx_apple9_build_linked_stub_4(map, stub_bytes, raw_stub->addr,
+                                          ctx->first->addr, ctx->second->addr,
+                                          ctx->third->addr, ctx->fourth->addr);
+      if (!built) {
+         agx_shader_body_unreference(&dev->dev, raw_stub);
+         return NULL;
+      }
+   }
+
+   struct hk_apple9_linked_entry *result = calloc(1, sizeof(*result));
+   if (!result) {
+      if (raw_stub)
+         agx_shader_body_unreference(&dev->dev, raw_stub);
+      return NULL;
+   }
+   memcpy(&result->key, key, sizeof(*key));
+   result->lru.key = &result->key;
+   result->program_id = p_atomic_inc_return(&dev->apple9_last_program_id);
+   agx_shader_body_reference(ctx->first);
+   agx_shader_body_reference(ctx->second);
+   if (ctx->third)
+      agx_shader_body_reference(ctx->third);
+   if (ctx->fourth)
+      agx_shader_body_reference(ctx->fourth);
+   if (ctx->fifth)
+      agx_shader_body_reference(ctx->fifth);
+   result->fourth_ref = ctx->fourth;
+   result->fifth_ref = ctx->fifth;
+   result->stub_ref = raw_stub;
+   result->lru.body = (struct agx_shader_body){
+      .bo = raw_stub ? raw_stub->bo : ctx->first->bo,
+      .addr = raw_stub ? raw_stub->addr : ctx->first->addr,
+      .mid_addr = raw_stub ? 0 : (ctx->third ? ctx->second->addr : 0),
+      .tail_addr = raw_stub ? 0 : (ctx->third ? ctx->third->addr : ctx->second->addr),
+      .first_ref = ctx->first,
+      .second_ref = ctx->second,
+      .third_ref = ctx->third,
+      .refcnt = 2, /* 1 for cache + 1 for caller */
+      .destroy = hk_apple9_linked_entry_destroy,
+   };
+   return &result->lru;
 }
 
 /* Returns a referenced linked entry (2-stage when third == NULL, 3-stage when
  * third != NULL and fourth == NULL, or a slab-allocated 4/5-stage stub when
- * fourth != NULL); caller must unreference &entry->body once pinned or unused. */
+ * fourth != NULL); caller must unreference &entry->lru.body once pinned or unused. */
 static struct hk_apple9_linked_entry *
 hk_apple9_get_linked_entry(struct hk_device *dev,
                            struct agx_shader_body *first,
@@ -850,129 +833,15 @@ hk_apple9_get_linked_entry(struct hk_device *dev,
    key.publication_count = publication_count;
    key.stage_kind = stage_kind;
 
-   struct hk_apple9_linked_entry *result = NULL;
-   struct hk_apple9_linked_entry *evicted = NULL;
-
-   simple_mtx_lock(&dev->apple9_linked_entries.lock);
-   if (!dev->apple9_linked_entries.ht) {
-      dev->apple9_linked_entries.ht = _mesa_hash_table_create(
-         NULL, hk_apple9_linked_entry_hash, hk_apple9_linked_entry_equal);
-      list_inithead(&dev->apple9_linked_entries.lru);
-   }
-   struct hash_table *ht = dev->apple9_linked_entries.ht;
-   struct hash_entry *he = ht ? _mesa_hash_table_search(ht, &key) : NULL;
-   if (he) {
-      result = he->data;
-      list_move_to(&result->lru_link, &dev->apple9_linked_entries.lru);
-      agx_shader_body_reference(&result->body);
-      simple_mtx_unlock(&dev->apple9_linked_entries.lock);
-      return result;
-   }
-   if (!ht) {
-      simple_mtx_unlock(&dev->apple9_linked_entries.lock);
-      return NULL;
-   }
-
-   struct agx_shader_body *raw_stub = NULL;
-   if (fourth) {
-      simple_mtx_unlock(&dev->apple9_linked_entries.lock);
-      void *map = NULL;
-      size_t stub_bytes = fifth ? HK_APPLE9_LINKED_STUB_5_MAX_BYTES
-                                : AGX_APPLE9_LINKED_STUB_4_MAX_BYTES;
-      raw_stub = hk_apple9_body_alloc_raw(dev, stub_bytes, &map);
-      if (!raw_stub)
-         return NULL;
-      size_t built = fifth
-         ? hk_apple9_build_linked_stub_5(map, stub_bytes, raw_stub->addr,
-                                         first->addr, second->addr, third->addr,
-                                         fourth->addr, fifth->addr)
-         : agx_apple9_build_linked_stub_4(map, stub_bytes, raw_stub->addr,
-                                          first->addr, second->addr, third->addr,
-                                          fourth->addr);
-      if (!built) {
-         agx_shader_body_unreference(&dev->dev, raw_stub);
-         return NULL;
-      }
-      simple_mtx_lock(&dev->apple9_linked_entries.lock);
-      ht = dev->apple9_linked_entries.ht;
-      he = _mesa_hash_table_search(ht, &key);
-      if (he) {
-         result = he->data;
-         list_move_to(&result->lru_link, &dev->apple9_linked_entries.lru);
-         agx_shader_body_reference(&result->body);
-         simple_mtx_unlock(&dev->apple9_linked_entries.lock);
-         agx_shader_body_unreference(&dev->dev, raw_stub);
-         return result;
-      }
-   }
-
-   result = calloc(1, sizeof(*result));
-   if (!result) {
-      simple_mtx_unlock(&dev->apple9_linked_entries.lock);
-      if (raw_stub)
-         agx_shader_body_unreference(&dev->dev, raw_stub);
-      return NULL;
-   }
-   memcpy(&result->key, &key, sizeof(key));
-   result->program_id = p_atomic_inc_return(&dev->apple9_last_program_id);
-   agx_apple9_stage_launch_cache_init(&result->launch_cache);
-   agx_shader_body_reference(first);
-   agx_shader_body_reference(second);
-   if (third)
-      agx_shader_body_reference(third);
-   if (fourth)
-      agx_shader_body_reference(fourth);
-   if (fifth)
-      agx_shader_body_reference(fifth);
-   result->fourth_ref = fourth;
-   result->fifth_ref = fifth;
-   result->stub_ref = raw_stub;
-   result->body = (struct agx_shader_body){
-      .bo = raw_stub ? raw_stub->bo : first->bo,
-      .addr = raw_stub ? raw_stub->addr : first->addr,
-      .mid_addr = raw_stub ? 0 : (third ? second->addr : 0),
-      .tail_addr = raw_stub ? 0 : (third ? third->addr : second->addr),
-      .first_ref = first,
-      .second_ref = second,
-      .third_ref = third,
-      .refcnt = 2, /* 1 for cache + 1 for caller */
-      .destroy = hk_apple9_linked_entry_destroy,
+   const struct hk_apple9_linked_build_ctx ctx = {
+      .first = first, .second = second, .third = third,
+      .fourth = fourth, .fifth = fifth,
    };
-   if (!_mesa_hash_table_insert(ht, &result->key, result)) {
-      simple_mtx_unlock(&dev->apple9_linked_entries.lock);
-      result->body.refcnt = 1;
-      agx_shader_body_unreference(&dev->dev, &result->body);
-      return NULL;
-   }
-   list_add(&result->lru_link, &dev->apple9_linked_entries.lru);
-   dev->apple9_linked_entries.count++;
-   if (dev->apple9_linked_entries.count > HK_APPLE9_LINKED_ENTRY_CACHE_SIZE) {
-      evicted = list_last_entry(&dev->apple9_linked_entries.lru,
-                                struct hk_apple9_linked_entry, lru_link);
-      list_del(&evicted->lru_link);
-      _mesa_hash_table_remove_key(ht, &evicted->key);
-      dev->apple9_linked_entries.count--;
-   }
-   simple_mtx_unlock(&dev->apple9_linked_entries.lock);
-
-   if (evicted)
-      agx_shader_body_unreference(&dev->dev, &evicted->body);
-   return result;
-}
-
-void
-hk_apple9_linked_entries_finish(struct hk_device *dev)
-{
-   if (!dev->apple9_linked_entries.ht)
-      return;
-   list_for_each_entry_safe(struct hk_apple9_linked_entry, entry,
-                            &dev->apple9_linked_entries.lru, lru_link) {
-      list_del(&entry->lru_link);
-      agx_shader_body_unreference(&dev->dev, &entry->body);
-   }
-   _mesa_hash_table_destroy(dev->apple9_linked_entries.ht, NULL);
-   dev->apple9_linked_entries.ht = NULL;
-   dev->apple9_linked_entries.count = 0;
+   return hk_apple9_lru_cache_get(dev, &dev->apple9_linked_entries,
+                                  hk_apple9_linked_entry_hash,
+                                  hk_apple9_linked_entry_equal, &key,
+                                  HK_APPLE9_LINKED_ENTRY_CACHE_SIZE,
+                                  hk_apple9_build_linked_entry, &ctx);
 }
 
 #define HK_APPLE9_TRAMPOLINE_CACHE_SIZE 4096
@@ -992,13 +861,11 @@ struct hk_apple9_per_sample_trampoline_key {
 };
 
 struct hk_apple9_per_sample_trampoline {
+   struct hk_apple9_lru_entry lru;
    struct hk_apple9_per_sample_trampoline_key key;
-   struct agx_shader_body body;
    struct agx_shader_body *prolog_ref;
    struct agx_shader_body *prolog2_ref;
    uint64_t program_id;
-   struct agx_apple9_stage_launch_cache launch_cache;
-   struct list_head lru_link;
 };
 
 HK_DEFINE_KEY_HASH_EQ(hk_apple9_per_sample_trampoline,
@@ -1009,14 +876,65 @@ hk_apple9_per_sample_trampoline_destroy(struct agx_device *dev,
                                         struct agx_shader_body *body)
 {
    struct hk_apple9_per_sample_trampoline *tramp =
-      container_of(body, struct hk_apple9_per_sample_trampoline, body);
-   agx_shader_body_unreference(dev, tramp->body.first_ref);
-   agx_shader_body_unreference(dev, tramp->body.second_ref);
-   agx_shader_body_unreference(dev, tramp->body.third_ref);
+      container_of(body, struct hk_apple9_per_sample_trampoline, lru.body);
+   agx_shader_body_unreference(dev, tramp->lru.body.first_ref);
+   agx_shader_body_unreference(dev, tramp->lru.body.second_ref);
+   agx_shader_body_unreference(dev, tramp->lru.body.third_ref);
    agx_shader_body_unreference(dev, tramp->prolog_ref);
    agx_shader_body_unreference(dev, tramp->prolog2_ref);
-   agx_apple9_stage_launch_cache_finish(&tramp->launch_cache);
    free(tramp);
+}
+
+struct hk_apple9_tramp_build_ctx {
+   struct agx_shader_body *prolog, *prolog2, *fs_main, *epilog;
+};
+
+static struct hk_apple9_lru_entry *
+hk_apple9_build_per_sample_trampoline(struct hk_device *dev,
+                                      const void *key_ptr, const void *ctx_ptr)
+{
+   const struct hk_apple9_per_sample_trampoline_key *key = key_ptr;
+   const struct hk_apple9_tramp_build_ctx *ctx = ctx_ptr;
+   void *map = NULL;
+   struct agx_shader_body *raw = hk_apple9_body_alloc_raw(
+      dev, AGX_APPLE9_PER_SAMPLE_TRAMPOLINE_MAX_BYTES, &map);
+   if (!raw)
+      return NULL;
+   size_t len = agx_apple9_build_per_sample_trampoline_prologs(
+      map, AGX_APPLE9_PER_SAMPLE_TRAMPOLINE_MAX_BYTES, raw->addr, key->samples,
+      key->prolog_addr, key->prolog2_addr, key->main_addr, key->epilog_addr,
+      key->tile_access_mode, key->emit_zs_release, key->emit_tile_fence);
+   if (!len) {
+      agx_shader_body_unreference(&dev->dev, raw);
+      return NULL;
+   }
+
+   struct hk_apple9_per_sample_trampoline *created = calloc(1, sizeof(*created));
+   if (!created) {
+      agx_shader_body_unreference(&dev->dev, raw);
+      return NULL;
+   }
+   memcpy(&created->key, key, sizeof(*key));
+   created->lru.key = &created->key;
+   created->program_id = p_atomic_inc_return(&dev->apple9_last_program_id);
+   agx_shader_body_reference(ctx->fs_main);
+   agx_shader_body_reference(ctx->epilog);
+   if (ctx->prolog)
+      agx_shader_body_reference(ctx->prolog);
+   if (ctx->prolog2)
+      agx_shader_body_reference(ctx->prolog2);
+   created->prolog_ref = ctx->prolog;
+   created->prolog2_ref = ctx->prolog2;
+   created->lru.body = (struct agx_shader_body){
+      .bo = raw->bo,
+      .addr = raw->addr,
+      .first_ref = raw,
+      .second_ref = ctx->fs_main,
+      .third_ref = ctx->epilog,
+      .refcnt = 2, /* 1 for cache + 1 for caller */
+      .destroy = hk_apple9_per_sample_trampoline_destroy,
+   };
+   return &created->lru;
 }
 
 static struct hk_apple9_per_sample_trampoline *
@@ -1041,118 +959,143 @@ hk_apple9_get_per_sample_trampoline(
    key.emit_zs_release = emit_zs_release;
    key.emit_tile_fence = emit_tile_fence;
 
-   simple_mtx_lock(&dev->apple9_per_sample_trampolines.lock);
-   if (!dev->apple9_per_sample_trampolines.ht) {
-      dev->apple9_per_sample_trampolines.ht = _mesa_hash_table_create(
-         NULL, hk_apple9_per_sample_trampoline_hash,
-         hk_apple9_per_sample_trampoline_equal);
-      list_inithead(&dev->apple9_per_sample_trampolines.lru);
-   }
-   struct hash_table *ht = dev->apple9_per_sample_trampolines.ht;
-   struct hash_entry *he = ht ? _mesa_hash_table_search(ht, &key) : NULL;
-   if (he) {
-      struct hk_apple9_per_sample_trampoline *found = he->data;
-      list_move_to(&found->lru_link, &dev->apple9_per_sample_trampolines.lru);
-      agx_shader_body_reference(&found->body);
-      simple_mtx_unlock(&dev->apple9_per_sample_trampolines.lock);
-      return found;
-   }
-   simple_mtx_unlock(&dev->apple9_per_sample_trampolines.lock);
-   if (!ht)
-      return NULL;
-
-   void *map = NULL;
-   struct agx_shader_body *raw = hk_apple9_body_alloc_raw(
-      dev, AGX_APPLE9_PER_SAMPLE_TRAMPOLINE_MAX_BYTES, &map);
-   if (!raw)
-      return NULL;
-   size_t len = agx_apple9_build_per_sample_trampoline_prologs(
-      map, AGX_APPLE9_PER_SAMPLE_TRAMPOLINE_MAX_BYTES, raw->addr, samples,
-      key.prolog_addr, key.prolog2_addr, key.main_addr, key.epilog_addr,
-      tile_access_mode, emit_zs_release, emit_tile_fence);
-   if (!len) {
-      agx_shader_body_unreference(&dev->dev, raw);
-      return NULL;
-   }
-
-   struct hk_apple9_per_sample_trampoline *created = calloc(1, sizeof(*created));
-   if (!created) {
-      agx_shader_body_unreference(&dev->dev, raw);
-      return NULL;
-   }
-   memcpy(&created->key, &key, sizeof(key));
-   created->program_id = p_atomic_inc_return(&dev->apple9_last_program_id);
-   agx_apple9_stage_launch_cache_init(&created->launch_cache);
-   agx_shader_body_reference(fs_main);
-   agx_shader_body_reference(epilog);
-   if (prolog)
-      agx_shader_body_reference(prolog);
-   if (prolog2)
-      agx_shader_body_reference(prolog2);
-   created->prolog_ref = prolog;
-   created->prolog2_ref = prolog2;
-   created->body = (struct agx_shader_body){
-      .bo = raw->bo,
-      .addr = raw->addr,
-      .first_ref = raw,
-      .second_ref = fs_main,
-      .third_ref = epilog,
-      .refcnt = 2, /* 1 for cache + 1 for caller */
-      .destroy = hk_apple9_per_sample_trampoline_destroy,
+   const struct hk_apple9_tramp_build_ctx ctx = {
+      .prolog = prolog, .prolog2 = prolog2,
+      .fs_main = fs_main, .epilog = epilog,
    };
+   return hk_apple9_lru_cache_get(dev, &dev->apple9_per_sample_trampolines,
+                                  hk_apple9_per_sample_trampoline_hash,
+                                  hk_apple9_per_sample_trampoline_equal, &key,
+                                  HK_APPLE9_TRAMPOLINE_CACHE_SIZE,
+                                  hk_apple9_build_per_sample_trampoline, &ctx);
+}
 
-   struct hk_apple9_per_sample_trampoline *evicted = NULL;
-   simple_mtx_lock(&dev->apple9_per_sample_trampolines.lock);
-   he = _mesa_hash_table_search(dev->apple9_per_sample_trampolines.ht, &key);
-   if (he) {
-      struct hk_apple9_per_sample_trampoline *existing = he->data;
-      list_move_to(&existing->lru_link,
-                   &dev->apple9_per_sample_trampolines.lru);
-      agx_shader_body_reference(&existing->body);
-      simple_mtx_unlock(&dev->apple9_per_sample_trampolines.lock);
-      created->body.refcnt = 1;
-      agx_shader_body_unreference(&dev->dev, &created->body);
-      return existing;
-   }
-   if (!_mesa_hash_table_insert(dev->apple9_per_sample_trampolines.ht,
-                                &created->key, created)) {
-      simple_mtx_unlock(&dev->apple9_per_sample_trampolines.lock);
-      created->body.refcnt = 1;
-      agx_shader_body_unreference(&dev->dev, &created->body);
+struct hk_apple9_vs_vary_key {
+   uint64_t vs_program_id;
+   uint64_t flat_mask;
+   uint64_t linear_mask;
+};
+
+struct hk_apple9_vs_vary_variant {
+   struct hk_apple9_part_entry base;
+   struct hk_apple9_vs_vary_key key;
+   uint64_t program_id;
+   struct agx_apple9_varying_layout varyings;
+};
+
+HK_DEFINE_KEY_HASH_EQ(hk_apple9_vs_vary, struct hk_apple9_vs_vary_key)
+
+static struct hk_apple9_part_entry *
+hk_apple9_build_vs_vary_variant(struct hk_device *dev, const void *key_ptr,
+                                const void *ctx_ptr)
+{
+   const struct hk_apple9_vs_vary_key *key = key_ptr;
+   const struct hk_shader *vs = ctx_ptr;
+   uint8_t *patched = malloc(vs->code_size);
+   if (!patched)
+      return NULL;
+   struct agx_apple9_varying_layout new_layout = {0};
+   if (!agx_apple9_patch_vs_varyings(vs->code_ptr, vs->code_size, &vs->b.info,
+                                     key->flat_mask, key->linear_mask, patched,
+                                     &new_layout)) {
+      free(patched);
       return NULL;
    }
-   list_add(&created->lru_link, &dev->apple9_per_sample_trampolines.lru);
-   dev->apple9_per_sample_trampolines.count++;
-   if (dev->apple9_per_sample_trampolines.count >
-       HK_APPLE9_TRAMPOLINE_CACHE_SIZE) {
-      evicted = list_last_entry(&dev->apple9_per_sample_trampolines.lru,
-                                struct hk_apple9_per_sample_trampoline,
-                                lru_link);
-      list_del(&evicted->lru_link);
-      _mesa_hash_table_remove_key(dev->apple9_per_sample_trampolines.ht,
-                                  &evicted->key);
-      dev->apple9_per_sample_trampolines.count--;
+   struct hk_shader upload = {
+      .code_ptr = patched,
+      .code_size = vs->code_size,
+      .data_ptr = vs->data_ptr,
+      .data_size = vs->data_size,
+   };
+   struct agx_shader_body *body = hk_apple9_body_upload(dev, &upload);
+   free(patched);
+   if (!body)
+      return NULL;
+   struct hk_apple9_vs_vary_variant *created = calloc(1, sizeof(*created));
+   if (!created) {
+      agx_shader_body_unreference(&dev->dev, body);
+      return NULL;
    }
-   simple_mtx_unlock(&dev->apple9_per_sample_trampolines.lock);
+   memcpy(&created->key, key, sizeof(*key));
+   created->base.body = body;
+   created->base.key = &created->key;
+   created->program_id = p_atomic_inc_return(&dev->apple9_last_program_id);
+   created->varyings = new_layout;
+   return &created->base;
+}
 
-   if (evicted)
-      agx_shader_body_unreference(&dev->dev, &evicted->body);
-   return created;
+static struct hk_apple9_vs_vary_variant *
+hk_apple9_get_vs_vary_variant(struct hk_device *dev,
+                              const struct hk_shader *vs,
+                              uint64_t fs_flat, uint64_t fs_linear)
+{
+   if (!vs || !vs->code_ptr || !vs->code_size || !vs->apple9_program_id ||
+       !vs->b.info.apple9_vary_relocs_valid)
+      return NULL;
+
+   uint64_t written = 0;
+   for (unsigned s = 0; s < ARRAY_SIZE(vs->b.info.apple9_varyings.mask); ++s) {
+      if (vs->b.info.apple9_varyings.mask[s])
+         written |= BITFIELD64_BIT(s);
+   }
+   struct hk_apple9_vs_vary_key key;
+   memset(&key, 0, sizeof(key));
+   key.vs_program_id = vs->apple9_program_id;
+   key.flat_mask = fs_flat & written;
+   key.linear_mask = fs_linear & written;
+
+   return hk_apple9_part_cache_get(dev, &dev->apple9_vs_vary_variants,
+                                   hk_apple9_vs_vary_hash,
+                                   hk_apple9_vs_vary_equal, &key,
+                                   hk_apple9_build_vs_vary_variant, vs);
 }
 
 void
-hk_apple9_per_sample_trampolines_finish(struct hk_device *dev)
+hk_apple9_shader_caches_init(struct hk_device *dev)
 {
-   if (!dev->apple9_per_sample_trampolines.ht)
-      return;
-   list_for_each_entry_safe(struct hk_apple9_per_sample_trampoline, tramp,
-                            &dev->apple9_per_sample_trampolines.lru, lru_link) {
-      list_del(&tramp->lru_link);
-      agx_shader_body_unreference(&dev->dev, &tramp->body);
+   simple_mtx_init(&dev->apple9_vs_prologs.lock, mtx_plain);
+   simple_mtx_init(&dev->apple9_fs_epilogs.lock, mtx_plain);
+   simple_mtx_init(&dev->apple9_cull_prologs.lock, mtx_plain);
+   simple_mtx_init(&dev->apple9_stipple_prologs.lock, mtx_plain);
+   simple_mtx_init(&dev->apple9_sw_vs_prologs.lock, mtx_plain);
+   simple_mtx_init(&dev->apple9_vs_vary_variants.lock, mtx_plain);
+   simple_mtx_init(&dev->apple9_linked_entries.lock, mtx_plain);
+   list_inithead(&dev->apple9_linked_entries.lru);
+   simple_mtx_init(&dev->apple9_per_sample_trampolines.lock, mtx_plain);
+   list_inithead(&dev->apple9_per_sample_trampolines.lru);
+   simple_mtx_init(&dev->apple9_stats_prolog.lock, mtx_plain);
+}
+
+void
+hk_apple9_shader_caches_finish(struct hk_device *dev)
+{
+   hk_apple9_lru_cache_finish(dev, &dev->apple9_per_sample_trampolines);
+   hk_apple9_lru_cache_finish(dev, &dev->apple9_linked_entries);
+   hk_apple9_part_cache_finish(dev, &dev->apple9_vs_vary_variants);
+   hk_apple9_part_cache_finish(dev, &dev->apple9_cull_prologs);
+   hk_apple9_part_cache_finish(dev, &dev->apple9_stipple_prologs);
+   if (dev->apple9_stats_prolog.prolog) {
+      agx_shader_body_unreference(&dev->dev, dev->apple9_stats_prolog.prolog->body);
+      free(dev->apple9_stats_prolog.prolog);
+      dev->apple9_stats_prolog.prolog = NULL;
    }
-   _mesa_hash_table_destroy(dev->apple9_per_sample_trampolines.ht, NULL);
-   dev->apple9_per_sample_trampolines.ht = NULL;
-   dev->apple9_per_sample_trampolines.count = 0;
+   hk_apple9_part_cache_finish(dev, &dev->apple9_sw_vs_prologs);
+   hk_apple9_part_cache_finish(dev, &dev->apple9_vs_prologs);
+   hk_apple9_part_cache_finish(dev, &dev->apple9_fs_epilogs);
+}
+
+void
+hk_apple9_shader_caches_destroy_locks(struct hk_device *dev)
+{
+   simple_mtx_destroy(&dev->apple9_per_sample_trampolines.lock);
+   simple_mtx_destroy(&dev->apple9_sw_vs_prologs.lock);
+   simple_mtx_destroy(&dev->apple9_stats_prolog.lock);
+   simple_mtx_destroy(&dev->apple9_stipple_prologs.lock);
+   simple_mtx_destroy(&dev->apple9_cull_prologs.lock);
+   simple_mtx_destroy(&dev->apple9_vs_vary_variants.lock);
+   simple_mtx_destroy(&dev->apple9_linked_entries.lock);
+   simple_mtx_destroy(&dev->apple9_fs_epilogs.lock);
+   simple_mtx_destroy(&dev->apple9_vs_prologs.lock);
 }
 
 void
@@ -1210,16 +1153,16 @@ hk_apple9_dispatch_sw_vs_prolog(
    uint64_t preamble_addr =
       merged.preamble_size ? s->apple9_body->addr + merged.preamble_offset : 0;
    struct hk_apple9_linked_entry *linked = hk_apple9_get_linked_entry(
-      dev, prolog->body, s->apple9_body, NULL, NULL, NULL, preamble_addr,
+      dev, prolog->base.body, s->apple9_body, NULL, NULL, NULL, preamble_addr,
       MAX2(merged.scratch_size, merged.atomic_frame_size),
       merged.publication_count, 2 /* compute */);
    if (!linked) {
       vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
       return;
    }
-   hk_apple9_dispatch(cmd, cs, &linked->body, &merged, grid,
+   hk_apple9_dispatch(cmd, cs, &linked->lru.body, &merged, grid,
                       cmd->state.gfx.root, s, bindings);
-   agx_shader_body_unreference(&dev->dev, &linked->body);
+   agx_shader_body_unreference(&dev->dev, &linked->lru.body);
 }
 
 struct hk_shader *
@@ -1271,128 +1214,6 @@ hk_apple9_select_mesh_rast(struct hk_cmd_buffer *cmd,
    struct hk_api_shader *meta = hk_apple9_mesh_rast_meta(
       dev, mesh_main, fs, want_stipple, want_pp);
    return meta ? &meta->variants[HK_VS_VARIANT_HW] : mesh_rast;
-}
-
-struct hk_apple9_vs_vary_key {
-   uint64_t vs_program_id;
-   uint64_t flat_mask;
-   uint64_t linear_mask;
-};
-
-struct hk_apple9_vs_vary_variant {
-   struct hk_apple9_vs_vary_key key;
-   struct agx_shader_body *body;
-   uint64_t program_id;
-   struct agx_apple9_varying_layout varyings;
-   struct agx_apple9_stage_launch_cache launch_cache;
-};
-
-HK_DEFINE_KEY_HASH_EQ(hk_apple9_vs_vary, struct hk_apple9_vs_vary_key)
-
-static struct hk_apple9_vs_vary_variant *
-hk_apple9_get_vs_vary_variant(struct hk_device *dev,
-                              const struct hk_shader *vs,
-                              uint64_t fs_flat, uint64_t fs_linear)
-{
-   if (!vs || !vs->code_ptr || !vs->code_size || !vs->apple9_program_id ||
-       !vs->b.info.apple9_vary_relocs_valid)
-      return NULL;
-
-   uint64_t written = 0;
-   for (unsigned s = 0; s < ARRAY_SIZE(vs->b.info.apple9_varyings.mask); ++s) {
-      if (vs->b.info.apple9_varyings.mask[s])
-         written |= BITFIELD64_BIT(s);
-   }
-   struct hk_apple9_vs_vary_key key;
-   memset(&key, 0, sizeof(key));
-   key.vs_program_id = vs->apple9_program_id;
-   key.flat_mask = fs_flat & written;
-   key.linear_mask = fs_linear & written;
-
-   simple_mtx_lock(&dev->apple9_vs_vary_variants.lock);
-   if (!dev->apple9_vs_vary_variants.ht) {
-      dev->apple9_vs_vary_variants.ht = _mesa_hash_table_create(
-         NULL, hk_apple9_vs_vary_hash, hk_apple9_vs_vary_equal);
-   }
-   struct hash_table *ht = dev->apple9_vs_vary_variants.ht;
-   struct hash_entry *entry = ht ? _mesa_hash_table_search(ht, &key) : NULL;
-   if (entry) {
-      struct hk_apple9_vs_vary_variant *found = entry->data;
-      simple_mtx_unlock(&dev->apple9_vs_vary_variants.lock);
-      return found;
-   }
-   simple_mtx_unlock(&dev->apple9_vs_vary_variants.lock);
-   if (!ht)
-      return NULL;
-
-   uint8_t *patched = malloc(vs->code_size);
-   if (!patched)
-      return NULL;
-   struct agx_apple9_varying_layout new_layout = {0};
-   if (!agx_apple9_patch_vs_varyings(vs->code_ptr, vs->code_size, &vs->b.info,
-                                     key.flat_mask, key.linear_mask, patched,
-                                     &new_layout)) {
-      free(patched);
-      return NULL;
-   }
-
-   struct hk_shader upload = {
-      .code_ptr = patched,
-      .code_size = vs->code_size,
-      .data_ptr = vs->data_ptr,
-      .data_size = vs->data_size,
-   };
-   struct agx_shader_body *body = hk_apple9_body_upload(dev, &upload);
-   free(patched);
-   if (!body)
-      return NULL;
-
-   struct hk_apple9_vs_vary_variant *created = calloc(1, sizeof(*created));
-   if (!created) {
-      agx_shader_body_unreference(&dev->dev, body);
-      return NULL;
-   }
-   memcpy(&created->key, &key, sizeof(key));
-   created->body = body;
-   created->program_id = p_atomic_inc_return(&dev->apple9_last_program_id);
-   created->varyings = new_layout;
-   agx_apple9_stage_launch_cache_init(&created->launch_cache);
-
-   simple_mtx_lock(&dev->apple9_vs_vary_variants.lock);
-   entry = _mesa_hash_table_search(dev->apple9_vs_vary_variants.ht, &key);
-   if (entry) {
-      struct hk_apple9_vs_vary_variant *existing = entry->data;
-      simple_mtx_unlock(&dev->apple9_vs_vary_variants.lock);
-      agx_apple9_stage_launch_cache_finish(&created->launch_cache);
-      agx_shader_body_unreference(&dev->dev, created->body);
-      free(created);
-      return existing;
-   }
-   if (!_mesa_hash_table_insert(dev->apple9_vs_vary_variants.ht, &created->key,
-                                created)) {
-      simple_mtx_unlock(&dev->apple9_vs_vary_variants.lock);
-      agx_apple9_stage_launch_cache_finish(&created->launch_cache);
-      agx_shader_body_unreference(&dev->dev, created->body);
-      free(created);
-      return NULL;
-   }
-   simple_mtx_unlock(&dev->apple9_vs_vary_variants.lock);
-   return created;
-}
-
-void
-hk_apple9_vs_vary_variants_finish(struct hk_device *dev)
-{
-   if (!dev->apple9_vs_vary_variants.ht)
-      return;
-   hash_table_foreach(dev->apple9_vs_vary_variants.ht, entry) {
-      struct hk_apple9_vs_vary_variant *v = entry->data;
-      agx_apple9_stage_launch_cache_finish(&v->launch_cache);
-      agx_shader_body_unreference(&dev->dev, v->body);
-      free(v);
-   }
-   _mesa_hash_table_destroy(dev->apple9_vs_vary_variants.ht, NULL);
-   dev->apple9_vs_vary_variants.ht = NULL;
 }
 
 /* These inputs depend on attachment dimensions and clear values, not on which
@@ -1576,7 +1397,6 @@ hk_apple9_build_bg_eot(struct hk_cmd_buffer *cmd, const VkRenderingInfo *info,
       goto fail;
    struct agx_apple9_render_stage shader = {
       .bo = helper->bo,
-      .launch_cache = &helper->launch,
       .binary_size = part_info->binary_size,
       .preamble_offset = part_info->apple9_preamble_offset,
       .preamble_size = part_info->apple9_preamble_size,
@@ -2777,13 +2597,12 @@ hk_apple9_draw_impl(struct hk_cmd_buffer *cmd, uint32_t draw_id,
             UNSUPPORTED();
          cmd->apple9_linked_vs = *vertex;
          cmd->apple9_linked_vs.program_id = vv->program_id;
-         cmd->apple9_linked_vs.body = vv->body;
-         cmd->apple9_linked_vs.bo = vv->body->bo;
-         cmd->apple9_linked_vs.preamble_base = vv->body->addr;
+         cmd->apple9_linked_vs.body = vv->base.body;
+         cmd->apple9_linked_vs.bo = vv->base.body->bo;
+         cmd->apple9_linked_vs.preamble_base = vv->base.body->addr;
          cmd->apple9_linked_vs.varyings = vv->varyings;
-         cmd->apple9_linked_vs.launch_cache = &vv->launch_cache;
          vertex = &cmd->apple9_linked_vs;
-         vs_main_body = vv->body;
+         vs_main_body = vv->base.body;
          vs_vary_id = vv->program_id;
       }
    }
@@ -2830,20 +2649,19 @@ hk_apple9_draw_impl(struct hk_cmd_buffer *cmd, uint32_t draw_id,
             ? vs_main_body->addr + vertex->preamble_offset
             : 0;
       linked_vs_entry = hk_apple9_get_linked_entry(
-         dev, prolog->body, vs_main_body, NULL, NULL, NULL, preamble_addr,
+         dev, prolog->base.body, vs_main_body, NULL, NULL, NULL, preamble_addr,
          MAX2(scratch_size, atomic_frame), pub_count, 0);
       if (!linked_vs_entry)
          UNSUPPORTED();
       if (vertex != &cmd->apple9_linked_vs)
          cmd->apple9_linked_vs = *vertex;
       cmd->apple9_linked_vs.program_id = linked_vs_entry->program_id;
-      cmd->apple9_linked_vs.body = &linked_vs_entry->body;
-      cmd->apple9_linked_vs.bo = linked_vs_entry->body.bo;
+      cmd->apple9_linked_vs.body = &linked_vs_entry->lru.body;
+      cmd->apple9_linked_vs.bo = linked_vs_entry->lru.body.bo;
       cmd->apple9_linked_vs.preamble_base = vs_main_body->addr;
       cmd->apple9_linked_vs.publication_count = pub_count;
       cmd->apple9_linked_vs.scratch_size = scratch_size;
       cmd->apple9_linked_vs.atomic_frame_size = atomic_frame;
-      cmd->apple9_linked_vs.launch_cache = &linked_vs_entry->launch_cache;
       vertex = &cmd->apple9_linked_vs;
    }
    /* Determine whether linked cull-distance and/or line-stipple fragment
@@ -2963,32 +2781,30 @@ hk_apple9_draw_impl(struct hk_cmd_buffer *cmd, uint32_t draw_id,
       }
       if (null_trivial && need_cull_prolog && !need_stipple_prolog) {
          cmd->apple9_linked_fs.program_id = cull_p->program_id;
-         cmd->apple9_linked_fs.body = cull_p->body;
-         cmd->apple9_linked_fs.bo = cull_p->body->bo;
+         cmd->apple9_linked_fs.body = cull_p->base.body;
+         cmd->apple9_linked_fs.bo = cull_p->base.body->bo;
          cmd->apple9_linked_fs.preamble_base = 0;
          cmd->apple9_linked_fs.preamble_size = 0;
          cmd->apple9_linked_fs.publication_count = cull_p->publication_count;
          cmd->apple9_linked_fs.scratch_size = cull_p->scratch_size;
          cmd->apple9_linked_fs.atomic_frame_size = cull_p->atomic_frame_size;
-         cmd->apple9_linked_fs.launch_cache = &cull_p->launch_cache;
       } else if (null_trivial && !need_cull_prolog && need_stipple_prolog) {
          cmd->apple9_linked_fs.program_id = stipple_p->program_id;
-         cmd->apple9_linked_fs.body = stipple_p->body;
-         cmd->apple9_linked_fs.bo = stipple_p->body->bo;
+         cmd->apple9_linked_fs.body = stipple_p->base.body;
+         cmd->apple9_linked_fs.bo = stipple_p->base.body->bo;
          cmd->apple9_linked_fs.preamble_base = 0;
          cmd->apple9_linked_fs.preamble_size = 0;
          cmd->apple9_linked_fs.publication_count = stipple_p->publication_count;
          cmd->apple9_linked_fs.scratch_size = stipple_p->scratch_size;
          cmd->apple9_linked_fs.atomic_frame_size = stipple_p->atomic_frame_size;
-         cmd->apple9_linked_fs.launch_cache = &stipple_p->launch_cache;
       } else {
          struct agx_shader_body *s1 = NULL, *s2 = NULL, *s3 = NULL;
          uint16_t pub_count = 0;
          uint32_t scratch_size = 0;
          uint8_t atomic_frame = 0;
          if (null_trivial) {
-            s1 = cull_p->body;
-            s2 = stipple_p->body;
+            s1 = cull_p->base.body;
+            s2 = stipple_p->base.body;
             pub_count = MAX2(cull_p->publication_count,
                              stipple_p->publication_count);
             scratch_size = MAX2(cull_p->scratch_size, stipple_p->scratch_size);
@@ -3001,11 +2817,11 @@ hk_apple9_draw_impl(struct hk_cmd_buffer *cmd, uint32_t draw_id,
             scratch_size = fragment->scratch_size;
             atomic_frame = fragment->atomic_frame_size;
             if (cull_p && stipple_p) {
-               s1 = cull_p->body;
-               s2 = stipple_p->body;
+               s1 = cull_p->base.body;
+               s2 = stipple_p->base.body;
                s3 = shaders[1]->apple9_body;
             } else {
-               s1 = cull_p ? cull_p->body : stipple_p->body;
+               s1 = cull_p ? cull_p->base.body : stipple_p->base.body;
                s2 = shaders[1]->apple9_body;
             }
             if (cull_p) {
@@ -3025,14 +2841,13 @@ hk_apple9_draw_impl(struct hk_cmd_buffer *cmd, uint32_t draw_id,
          if (!linked_fs_entry)
             UNSUPPORTED();
          cmd->apple9_linked_fs.program_id = linked_fs_entry->program_id;
-         cmd->apple9_linked_fs.body = &linked_fs_entry->body;
-         cmd->apple9_linked_fs.bo = linked_fs_entry->body.bo;
+         cmd->apple9_linked_fs.body = &linked_fs_entry->lru.body;
+         cmd->apple9_linked_fs.bo = linked_fs_entry->lru.body.bo;
          cmd->apple9_linked_fs.preamble_base = 0;
          cmd->apple9_linked_fs.preamble_size = 0;
          cmd->apple9_linked_fs.publication_count = pub_count;
          cmd->apple9_linked_fs.scratch_size = scratch_size;
          cmd->apple9_linked_fs.atomic_frame_size = atomic_frame;
-         cmd->apple9_linked_fs.launch_cache = &linked_fs_entry->launch_cache;
       }
       fragment = &cmd->apple9_linked_fs;
    } else if (shaders[1]->b.info.apple9_fs_epilog.uses_epilog) {
@@ -3069,9 +2884,9 @@ hk_apple9_draw_impl(struct hk_cmd_buffer *cmd, uint32_t draw_id,
             UNSUPPORTED();
       }
       struct agx_shader_body *prolog1 =
-         cull_p ? cull_p->body : (stipple_p ? stipple_p->body : NULL);
+         cull_p ? cull_p->base.body : (stipple_p ? stipple_p->base.body : NULL);
       struct agx_shader_body *prolog2 =
-         (cull_p && stipple_p) ? stipple_p->body : NULL;
+         (cull_p && stipple_p) ? stipple_p->base.body : NULL;
       const unsigned nr_targets = MIN2(gfx->render.color_att_count, 8);
       const unsigned samples =
          dyn->ms.rasterization_samples
@@ -3207,35 +3022,33 @@ hk_apple9_draw_impl(struct hk_cmd_buffer *cmd, uint32_t draw_id,
                                 ekey.iface.early_fragment_tests ||
                                 ekey.late_zs || ekey.prolog_defers_zs_test;
          tramp_fs_entry = hk_apple9_get_per_sample_trampoline(
-            dev, prolog1, prolog2, shaders[1]->apple9_body, epilog->body,
+            dev, prolog1, prolog2, shaders[1]->apple9_body, epilog->base.body,
             (uint8_t)samples, tile_access_mode, emit_zs_release, emit_tile_fence,
             preamble_addr, MAX2(scratch_size, atomic_frame), pub_count);
          if (!tramp_fs_entry)
             UNSUPPORTED();
          cmd->apple9_linked_fs.program_id = tramp_fs_entry->program_id;
-         cmd->apple9_linked_fs.body = &tramp_fs_entry->body;
-         cmd->apple9_linked_fs.bo = tramp_fs_entry->body.bo;
-         cmd->apple9_linked_fs.launch_cache = &tramp_fs_entry->launch_cache;
+         cmd->apple9_linked_fs.body = &tramp_fs_entry->lru.body;
+         cmd->apple9_linked_fs.bo = tramp_fs_entry->lru.body.bo;
       } else {
          struct agx_shader_body *stages[5] = {NULL};
          unsigned nstages = 0;
          if (cull_p)
-            stages[nstages++] = cull_p->body;
+            stages[nstages++] = cull_p->base.body;
          if (stipple_p)
-            stages[nstages++] = stipple_p->body;
+            stages[nstages++] = stipple_p->base.body;
          if (stats_p)
             stages[nstages++] = stats_p->body;
          stages[nstages++] = shaders[1]->apple9_body;
-         stages[nstages++] = epilog->body;
+         stages[nstages++] = epilog->base.body;
          linked_fs_entry = hk_apple9_get_linked_entry(
             dev, stages[0], stages[1], stages[2], stages[3], stages[4],
             preamble_addr, MAX2(scratch_size, atomic_frame), pub_count, 1);
          if (!linked_fs_entry)
             UNSUPPORTED();
          cmd->apple9_linked_fs.program_id = linked_fs_entry->program_id;
-         cmd->apple9_linked_fs.body = &linked_fs_entry->body;
-         cmd->apple9_linked_fs.bo = linked_fs_entry->body.bo;
-         cmd->apple9_linked_fs.launch_cache = &linked_fs_entry->launch_cache;
+         cmd->apple9_linked_fs.body = &linked_fs_entry->lru.body;
+         cmd->apple9_linked_fs.bo = linked_fs_entry->lru.body.bo;
       }
       cmd->apple9_linked_fs.preamble_base = shaders[1]->apple9_body->addr;
       cmd->apple9_linked_fs.publication_count = pub_count;
@@ -3310,15 +3123,15 @@ hk_apple9_draw_impl(struct hk_cmd_buffer *cmd, uint32_t draw_id,
             ? shaders[1]->apple9_body->addr + fragment->preamble_offset
             : 0;
       linked_fs_entry = hk_apple9_get_linked_entry(
-         dev, cull_p ? cull_p->body : stipple_p->body,
-         (cull_p && stipple_p) ? stipple_p->body : shaders[1]->apple9_body,
+         dev, cull_p ? cull_p->base.body : stipple_p->base.body,
+         (cull_p && stipple_p) ? stipple_p->base.body : shaders[1]->apple9_body,
          (cull_p && stipple_p) ? shaders[1]->apple9_body : NULL, NULL, NULL,
          preamble_addr, MAX2(scratch_size, atomic_frame), pub_count, 1);
       if (!linked_fs_entry)
          UNSUPPORTED();
       cmd->apple9_linked_fs.program_id = linked_fs_entry->program_id;
-      cmd->apple9_linked_fs.body = &linked_fs_entry->body;
-      cmd->apple9_linked_fs.bo = linked_fs_entry->body.bo;
+      cmd->apple9_linked_fs.body = &linked_fs_entry->lru.body;
+      cmd->apple9_linked_fs.bo = linked_fs_entry->lru.body.bo;
       cmd->apple9_linked_fs.preamble_base = shaders[1]->apple9_body->addr;
       cmd->apple9_linked_fs.publication_count = pub_count;
       cmd->apple9_linked_fs.scratch_size = scratch_size;
@@ -3330,7 +3143,6 @@ hk_apple9_draw_impl(struct hk_cmd_buffer *cmd, uint32_t draw_id,
       cmd->apple9_linked_fs.prolog_cull_cf_base = cull_cf_base;
       cmd->apple9_linked_fs.prolog_line_stipple = need_stipple_prolog;
       cmd->apple9_linked_fs.prolog_stipple_cf_base = stipple_cf_base;
-      cmd->apple9_linked_fs.launch_cache = &linked_fs_entry->launch_cache;
       fragment = &cmd->apple9_linked_fs;
    }
    const uint64_t link_vs_id =
@@ -3801,11 +3613,11 @@ hk_apple9_draw_impl(struct hk_cmd_buffer *cmd, uint32_t draw_id,
    }
 cleanup:
    if (linked_vs_entry)
-      agx_shader_body_unreference(&dev->dev, &linked_vs_entry->body);
+      agx_shader_body_unreference(&dev->dev, &linked_vs_entry->lru.body);
    if (linked_fs_entry)
-      agx_shader_body_unreference(&dev->dev, &linked_fs_entry->body);
+      agx_shader_body_unreference(&dev->dev, &linked_fs_entry->lru.body);
    if (tramp_fs_entry)
-      agx_shader_body_unreference(&dev->dev, &tramp_fs_entry->body);
+      agx_shader_body_unreference(&dev->dev, &tramp_fs_entry->lru.body);
    return;
 unsupported:
    fprintf(

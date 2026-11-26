@@ -20,7 +20,7 @@
 #include "agx_timeline_uapi.h"
 #include "hk_buffer.h"
 
-#include "agx_bg_eot.h"
+#include "agx_libagx.h"
 #include "agx_bo.h"
 #include "agx_device.h"
 #include "agx_hw.h"

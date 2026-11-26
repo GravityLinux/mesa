@@ -15,7 +15,6 @@ static const struct debug_named_value apple9_debug_options[] = {
    {"vectorize", AGX_A9_DBG_VECTORIZE, "Load vectorization trace"},
    {"merge", AGX_A9_DBG_MERGE, "Render merge statistics"},
    {"tiling", AGX_A9_DBG_TILING, "Tiling dependency statistics"},
-   {"launch_check", AGX_A9_DBG_LAUNCH_CHECK, "Compare launch template packing"},
    {"bo_labels", AGX_A9_DBG_BO_LABELS, "Buffer allocation labels"},
    {"replay", AGX_A9_DBG_REPLAY, "Capture replay addresses"},
    DEBUG_NAMED_VALUE_END,
@@ -39,7 +38,6 @@ static const struct {
    {"HK_APPLE9_TRACE_VECTORIZE", AGX_A9_DBG_VECTORIZE, false},
    {"HK_APPLE9_MERGE_TRACE", AGX_A9_DBG_MERGE, true},
    {"HK_TILING_ELISION_STATS", AGX_A9_DBG_TILING, true},
-   {"HK_APPLE9_LAUNCH_CHECK", AGX_A9_DBG_LAUNCH_CHECK, true},
    {"AGX_BO_TRACE_LABELS", AGX_A9_DBG_BO_LABELS, true},
    {"HK_REPLAY_DEBUG", AGX_A9_DBG_REPLAY, true},
 };

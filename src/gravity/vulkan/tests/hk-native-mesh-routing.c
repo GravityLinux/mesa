@@ -1107,8 +1107,7 @@ main(void)
    dev->dev.fd = -1;
    dev->dev.bo_cache.forked = true;
    dev->dev.ops.bo_alloc = mock_bo_alloc;
-   dev->bg_eot.dev = &dev->dev;
-   simple_mtx_init(&dev->bg_eot.lock, mtx_plain);
+   agx_libagx_init(&dev->precomp, &dev->dev);
    simple_mtx_init(&dev->dev.vma_lock, mtx_plain);
    glsl_type_singleton_init_or_ref();
    cmd->vk.base.type = VK_OBJECT_TYPE_COMMAND_BUFFER;
@@ -1119,7 +1118,7 @@ main(void)
    tess_fused_routes(cmd);
    transitions(cmd);
    simple_mtx_destroy(&dev->dev.vma_lock);
-   simple_mtx_destroy(&dev->bg_eot.lock);
+   agx_libagx_cleanup(&dev->precomp);
    glsl_type_singleton_decref();
    free(cmd);
    free(dev);

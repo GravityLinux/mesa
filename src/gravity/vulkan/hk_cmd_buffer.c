@@ -1719,7 +1719,7 @@ hk_dispatch_precomp(struct hk_cmd_buffer *cmd, struct agx_grid grid,
                     void *data, size_t data_size)
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
-   struct agx_precompiled_shader *prog = agx_get_precompiled(&dev->bg_eot, idx);
+   struct agx_precompiled_shader *prog = agx_get_precompiled(&dev->precomp, idx);
    /* Apple9 internal programs are uploaded on first use and can fail when
     * the USC aperture is full. */
    if (!prog) {

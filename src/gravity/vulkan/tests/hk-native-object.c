@@ -720,8 +720,7 @@ check_bridge_prepare_and_record(struct hk_device *dev,
    util_dynarray_fini(&cmd->sync_events);
    util_dynarray_fini(&cmd->sync_remap);
    util_dynarray_fini(&cmd->sync_first_event);
-   hk_apple9_linked_entries_finish(dev);
-   hk_apple9_fs_epilogs_finish(dev);
+   hk_apple9_shader_caches_finish(dev);
    list_for_each_entry_safe(struct agx_shader_body, body,
                             &dev->dev.apple9_entry_lru, entry_link) {
       body->entry_offset = 0;
@@ -742,8 +741,7 @@ check_dual_leaf_failure_cleanup(struct hk_device *dev)
    /* OOM injection across every vk_shader allocation point (emulated 1..3,
     * primary native_object 4..6, and secondary apple9_task_bridge 7..9) must
     * return VK_ERROR_OUT_OF_HOST_MEMORY, leave out[] NULL, and leak 0 BOs. */
-   hk_apple9_linked_entries_finish(dev);
-   hk_apple9_fs_epilogs_finish(dev);
+   hk_apple9_shader_caches_finish(dev);
    hk_apple9_bodies_finish(dev);
    unsigned before_oom_bos = live_bos;
 
@@ -829,9 +827,7 @@ main(int argc, char **argv)
    simple_mtx_init(&dev->dev.apple9_entry_back_lock, mtx_plain);
    simple_mtx_init(&dev->apple9_bodies.lock, mtx_plain);
    list_inithead(&dev->apple9_bodies.slabs);
-   simple_mtx_init(&dev->apple9_fs_epilogs.lock, mtx_plain);
-   simple_mtx_init(&dev->apple9_linked_entries.lock, mtx_plain);
-   list_inithead(&dev->apple9_linked_entries.lru);
+   hk_apple9_shader_caches_init(dev);
    simple_mtx_init(&pdev->debug_compile_lock, mtx_plain);
 
    struct hk_cmd_buffer *cmd = calloc(1, sizeof(*cmd));
@@ -1476,10 +1472,8 @@ main(int argc, char **argv)
 
    free(cmd);
    simple_mtx_destroy(&pdev->debug_compile_lock);
-   hk_apple9_linked_entries_finish(dev);
-   hk_apple9_fs_epilogs_finish(dev);
-   simple_mtx_destroy(&dev->apple9_linked_entries.lock);
-   simple_mtx_destroy(&dev->apple9_fs_epilogs.lock);
+   hk_apple9_shader_caches_finish(dev);
+   hk_apple9_shader_caches_destroy_locks(dev);
    hk_apple9_bodies_finish(dev);
    simple_mtx_destroy(&dev->apple9_bodies.lock);
    simple_mtx_destroy(&dev->dev.apple9_entry_back_lock);

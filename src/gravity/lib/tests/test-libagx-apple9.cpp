@@ -6,7 +6,7 @@
 #include "gravity/compiler/agx_compile_apple9.h"
 #include "compiler/glsl_types.h"
 #include "compiler/nir/nir_serialize.h"
-#include "agx_apple9_libagx.h"
+#include "agx_libagx.h"
 #include "agx_apple9.h"
 #include <array>
 
@@ -68,14 +68,14 @@ TEST_F(LibagxBlob, RejectsOldToolBeforeFunctionDecode)
    agx_apple9_libagx_metadata stale = {};
    stale.format = 32;
    EXPECT_DEATH(agx_apple9_libagx_deserialize(&stale, sizeof(stale), NULL),
-                "incompatible kernel blob format; rebuild asahi_clc");
+                "incompatible kernel blob format; rebuild gravity_clc");
 }
 
 TEST_F(LibagxBlob, RejectsTruncatedMetadata)
 {
    uint32_t format = AGX_APPLE9_LIBAGX_FORMAT;
    EXPECT_DEATH(agx_apple9_libagx_deserialize(&format, sizeof(format), NULL),
-                "truncated kernel metadata; rebuild asahi_clc");
+                "truncated kernel metadata; rebuild gravity_clc");
 }
 
 TEST_F(LibagxBlob, RejectsTrailingFunctionData)
@@ -91,7 +91,7 @@ TEST_F(LibagxBlob, RejectsTrailingFunctionData)
    blob_write_uint32(&serialized, 0xbad);
    EXPECT_DEATH(agx_apple9_libagx_deserialize(serialized.data, serialized.size,
                                            NULL),
-                "invalid kernel function stream; rebuild asahi_clc");
+                "invalid kernel function stream; rebuild gravity_clc");
    blob_finish(&serialized);
    ralloc_free(nir);
 }

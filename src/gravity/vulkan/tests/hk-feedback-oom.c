@@ -10,7 +10,6 @@ struct test_apple9_tile_helper {
    struct agx_apple9_tilebuffer_key key;
    struct agx_bo *bo;
    struct agx_shader_info info;
-   struct agx_apple9_stage_launch_cache launch;
 };
 
 #define CHECK(c) do { if (!(c)) { fprintf(stderr, "%u: %s\n", __LINE__, #c); abort(); } } while (0)
@@ -124,8 +123,11 @@ main(void)
     */
    struct agx_va dummy_va = {.addr = 0x80000000, .size_B = 4096};
    struct agx_bo dummy_bo = {.va = &dummy_va, .size = 4096};
+   struct agx_bo store_bo = {.va = &dummy_va, .size = 4096};
    dummy_bo.apple9_body.entry_offset = 0x2000;
+   store_bo.apple9_body.entry_offset = 0x2200;
    list_addtail(&dummy_bo.apple9_body.entry_link, &dev->dev.apple9_entry_lru);
+   list_addtail(&store_bo.apple9_body.entry_link, &dev->dev.apple9_entry_lru);
    struct test_apple9_tile_helper h_nostore = {0}, h_store = {0},
                                   h_empty_bg = {0}, h_empty_eot = {0};
    h_nostore.key.count = h_store.key.count = 1;
@@ -137,15 +139,12 @@ main(void)
    h_empty_bg.key.samples = h_empty_eot.key.samples = 1;
    h_empty_bg.key.store = false;
    h_empty_eot.key.store = true;
-   h_nostore.bo = h_store.bo = h_empty_bg.bo = h_empty_eot.bo = &dummy_bo;
+   h_nostore.bo = h_empty_bg.bo = h_empty_eot.bo = &dummy_bo;
+   h_store.bo = &store_bo;
    h_nostore.info.binary_size = h_store.info.binary_size = 16;
    h_empty_bg.info.binary_size = h_empty_eot.info.binary_size = 16;
    h_nostore.info.apple9_image_mask = 0;
    h_store.info.apple9_image_mask = 1;
-   agx_apple9_stage_launch_cache_init(&h_nostore.launch);
-   agx_apple9_stage_launch_cache_init(&h_store.launch);
-   agx_apple9_stage_launch_cache_init(&h_empty_bg.launch);
-   agx_apple9_stage_launch_cache_init(&h_empty_eot.launch);
    _mesa_hash_table_insert(dev->apple9_tile_helpers.ht, &h_nostore.key, &h_nostore);
    _mesa_hash_table_insert(dev->apple9_tile_helpers.ht, &h_store.key, &h_store);
    _mesa_hash_table_insert(dev->apple9_tile_helpers.ht, &h_empty_bg.key, &h_empty_bg);
@@ -413,12 +412,12 @@ main(void)
       hk_apple9_build_bg_eot(cmd, &ro_info, true, true, false);
    CHECK(!vk_command_buffer_has_error(&cmd->vk));
    CHECK(eot_main_ro.usc != 0 && eot_part_ro.usc != 0);
-   CHECK(h_nostore.launch.count == 1 && h_store.launch.count == 0);
+   CHECK(dummy_bo.apple9_body.entry_fixed && !store_bo.apple9_body.entry_fixed);
    cmd->state.gfx.render.no_store_color_mask = 0;
    struct hk_bg_eot eot_main_wr =
       hk_apple9_build_bg_eot(cmd, &ro_info, true, false, false);
    CHECK(!vk_command_buffer_has_error(&cmd->vk));
-   CHECK(eot_main_wr.usc != 0 && h_store.launch.count == 1);
+   CHECK(eot_main_wr.usc != 0 && store_bo.apple9_body.entry_fixed);
    free_cmd(cmd);
 
    /* 6. Secondary CBs and suspend/resume retain deferred no-store masks on
@@ -666,7 +665,6 @@ main(void)
       ms_helpers[i]->key.formats[0] = PIPE_FORMAT_R8G8B8A8_UNORM;
       ms_helpers[i]->bo = &dummy_bo;
       ms_helpers[i]->info.binary_size = 16;
-      agx_apple9_stage_launch_cache_init(&ms_helpers[i]->launch);
    }
    h_ms_bg_clear.key.store = false;
    h_ms_bg_clear.key.mask = 1;
@@ -727,14 +725,8 @@ main(void)
    }
    CHECK(saw_res_sync);
    free_cmd(cmd);
-   for (unsigned i = 0; i < ARRAY_SIZE(ms_helpers); ++i)
-      agx_apple9_stage_launch_cache_finish(&ms_helpers[i]->launch);
 
    puts("failed feedback BeginRendering, discard safety, and deferred store-none promotion: PASS");
-   agx_apple9_stage_launch_cache_finish(&h_nostore.launch);
-   agx_apple9_stage_launch_cache_finish(&h_store.launch);
-   agx_apple9_stage_launch_cache_finish(&h_empty_bg.launch);
-   agx_apple9_stage_launch_cache_finish(&h_empty_eot.launch);
    _mesa_hash_table_destroy(dev->apple9_tile_helpers.ht, NULL);
    free(usc_pool);
    free(pool);

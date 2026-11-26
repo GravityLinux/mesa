@@ -388,13 +388,6 @@ struct hk_shader {
    struct agx_bo *bo;
    struct agx_shader_body *apple9_body;
 
-   /* G16 compute: launch program template, built once at upload from the
-    * profile and preamble address and patched per dispatch. NULL falls back
-    * to building the program every dispatch. */
-   struct agx_apple9_launch_template *apple9_launch;
-   /* G16 graphics: launch templates per tile allocation and sample count,
-    * built on first use. NULL builds every launch. */
-   struct agx_apple9_stage_launch_cache *apple9_stage_launch;
    /* G16 graphics: device-unique id of this compiled stage, so consecutive
     * draws with the same shaders reuse launches and coefficient tables (see
     * agx_apple9_prepare_draw_alloc). Zero disables the reuse. */

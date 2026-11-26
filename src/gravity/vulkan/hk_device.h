@@ -13,7 +13,7 @@
 #include "util/simple_mtx.h"
 #include "util/u_queue.h"
 #include "util/u_dynarray.h"
-#include "agx_bg_eot.h"
+#include "agx_libagx.h"
 #include "agx_hw.h"
 #include "hk_cmd_pool.h"
 #include "vk_cmd_queue.h"
@@ -33,6 +33,18 @@ struct nir_builder;
 struct vk_pipeline_cache;
 
 typedef void (*hk_internal_builder_t)(struct nir_builder *b, const void *key);
+
+struct hk_apple9_part_cache {
+   simple_mtx_t lock;
+   struct hash_table *ht;
+};
+
+struct hk_apple9_lru_cache {
+   simple_mtx_t lock;
+   struct hash_table *ht;
+   struct list_head lru;
+   unsigned count;
+};
 
 struct hk_internal_key {
    hk_internal_builder_t builder;
@@ -70,7 +82,7 @@ struct hk_device {
    } events;
 
    struct vk_meta_device meta;
-   struct agx_bg_eot_cache bg_eot;
+   struct agx_libagx_cache precomp;
 
    struct {
       struct agx_bo *bo;
@@ -109,57 +121,22 @@ struct hk_device {
       uint32_t count;
    } sparse_buffers;
 
-   /* Apple9 vertex prologs, keyed by agx_apple9_vertex_prolog_key. */
-   struct {
-      simple_mtx_t lock;
-      struct hash_table *ht;
-   } apple9_vs_prologs;
+   /* Apple9 shader-part caches (prologs, epilogs, VS varying variants). */
+   struct hk_apple9_part_cache apple9_vs_prologs;
+   struct hk_apple9_part_cache apple9_fs_epilogs;
+   struct hk_apple9_part_cache apple9_cull_prologs;
+   struct hk_apple9_part_cache apple9_stipple_prologs;
+   struct hk_apple9_part_cache apple9_sw_vs_prologs;
+   struct hk_apple9_part_cache apple9_vs_vary_variants;
 
-   /* Apple9 fragment epilogs, keyed by agx_apple9_fs_epilog_key. */
-   struct {
-      simple_mtx_t lock;
-      struct hash_table *ht;
-   } apple9_fs_epilogs;
+   /* Apple9 bounded LRU caches for linked entry stubs & per-sample trampolines. */
+   struct hk_apple9_lru_cache apple9_linked_entries;
+   struct hk_apple9_lru_cache apple9_per_sample_trampolines;
 
-   /* Apple9 linked (first -> second) shader entry stubs shared by vertex
-    * prologs and fragment epilogs. */
-   struct {
-      simple_mtx_t lock;
-      struct hash_table *ht;
-      struct list_head lru;
-      unsigned count;
-   } apple9_linked_entries;
-
-   /* Apple9 VS binary variants whose user-varying VARY_STORE slots were
-    * patched for a paired fragment shader's (flat, linear) group masks. */
-   struct {
-      simple_mtx_t lock;
-      struct hash_table *ht;
-      struct list_head lru;
-      unsigned count;
-   } apple9_vs_vary_variants;
-   struct {
-      simple_mtx_t lock;
-      struct hash_table *ht;
-   } apple9_cull_prologs;
-   struct {
-      simple_mtx_t lock;
-      struct hash_table *ht;
-   } apple9_stipple_prologs;
    struct {
       simple_mtx_t lock;
       struct hk_apple9_stats_prolog *prolog;
    } apple9_stats_prolog;
-   struct {
-      simple_mtx_t lock;
-      struct hash_table *ht;
-   } apple9_sw_vs_prologs;
-   struct {
-      simple_mtx_t lock;
-      struct hash_table *ht;
-      struct list_head lru;
-      unsigned count;
-   } apple9_per_sample_trampolines;
 
    /* Indirected for common secondary emulation */
    struct vk_device_dispatch_table cmd_dispatch;

@@ -1802,15 +1802,9 @@ void hk_apple9_tile_helpers_finish(struct hk_device *dev);
 void hk_apple9_prepare_hw_resolve(struct hk_cmd_buffer *cmd,
                                   const VkRenderingInfo *info,
                                   bool incomplete_render_area);
-void hk_apple9_vs_prologs_finish(struct hk_device *dev);
-void hk_apple9_fs_epilogs_finish(struct hk_device *dev);
-void hk_apple9_cull_prologs_finish(struct hk_device *dev);
-void hk_apple9_stipple_prologs_finish(struct hk_device *dev);
-void hk_apple9_stats_prolog_finish(struct hk_device *dev);
-void hk_apple9_sw_vs_prologs_finish(struct hk_device *dev);
-void hk_apple9_per_sample_trampolines_finish(struct hk_device *dev);
-void hk_apple9_linked_entries_finish(struct hk_device *dev);
-void hk_apple9_vs_vary_variants_finish(struct hk_device *dev);
+void hk_apple9_shader_caches_init(struct hk_device *dev);
+void hk_apple9_shader_caches_finish(struct hk_device *dev);
+void hk_apple9_shader_caches_destroy_locks(struct hk_device *dev);
 struct agx_shader_body *hk_apple9_body_upload(struct hk_device *dev,
                                               const struct hk_shader *shader);
 struct agx_shader_body *hk_apple9_body_alloc_raw(struct hk_device *dev,

@@ -531,13 +531,6 @@ hk_shader_destroy(struct hk_device *dev, struct hk_shader *s)
       hk_usc_heap_free(&dev->usc_heap, &s->apple9_coefficients);
       simple_mtx_unlock(&dev->usc_heap_lock);
    }
-   free(s->apple9_launch);
-   s->apple9_launch = NULL;
-   if (s->apple9_stage_launch) {
-      agx_apple9_stage_launch_cache_finish(s->apple9_stage_launch);
-      free(s->apple9_stage_launch);
-      s->apple9_stage_launch = NULL;
-   }
 }
 
 

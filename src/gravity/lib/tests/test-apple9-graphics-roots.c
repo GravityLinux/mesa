@@ -1,6 +1,8 @@
 /* SPDX-License-Identifier: MIT */
 #include "agx_apple9.h"
+#include "agx_apple9_layout.h"
 #include "agx_device.h"
+#include "gravity/compiler/agx_apple9_encoding.h"
 #define CHECK(c) do { if (!(c)) { fprintf(stderr, "%u: %s\n", __LINE__, #c); abort(); } } while (0)
 struct allocation { uint8_t data[512]; uint64_t gpu; size_t size; };
 static struct agx_ptr
@@ -27,47 +29,100 @@ int main(void)
       .bo = &bo, .publication_count_valid = true,
       .publication_count = 32, .binary_size = 128,
    };
-   for (unsigned cached = 0; cached < 2; ++cached) {
-      for (unsigned fragment = 0; fragment < 2; ++fragment) {
-         for (unsigned samples = 1; samples <= 4; samples *= 2) {
-            for (unsigned preamble = 0; preamble < 2; ++preamble) {
-               struct agx_apple9_stage_launch_cache cache;
-               agx_apple9_stage_launch_cache_init(&cache);
-               shader.launch_cache = cached ? &cache : NULL;
-               shader.preamble_size = preamble ? 64 : 0;
-               shader.preamble_offset = preamble ? 64 : 0;
-               struct allocation a;
-               memset(&a, 0xa5, sizeof(a));
-               a.gpu = dev->shader_base + 0x20000;
-               uint32_t launch = 0;
-               CHECK(agx_apple9_prepare_graphics_stage(
-                  dev, &a, allocate, &shader, fragment, 0x30000, 0x40000,
-                  0x50000, 16, samples, &launch));
-               CHECK(a.size == 64 + AGX_APPLE9_GRAPHICS_LAUNCH_SIZE);
-               CHECK(launch == a.gpu + 64 - dev->shader_base);
-               const uint64_t roots[8] = {0x40000, 0x50000, 0x30000};
-               CHECK(!memcmp(a.data, roots, sizeof(roots)));
-               struct agx_apple9_launch_parameters p = {
-                  .shader_base = dev->shader_base,
-                  .entry_offset = bo.apple9_body.entry_offset,
-                  .publication_count = shader.publication_count,
-                  .resource_table = a.gpu, .launch_address = a.gpu + 64,
-                  .tile_bytes = fragment ? 16 : 0,
-                  .samples = fragment ? samples : 0,
-                  .preamble_address = preamble ? va.addr + 64 : 0,
-               };
-               uint8_t reference[AGX_APPLE9_GRAPHICS_LAUNCH_SIZE];
-               CHECK(agx_apple9_launch_build(reference, sizeof(reference),
-                  fragment ? AGX_APPLE9_LAUNCH_FRAGMENT : AGX_APPLE9_LAUNCH_VERTEX, &p));
-               CHECK(!memcmp(reference, a.data + 64, sizeof(reference)));
-               for (unsigned i = a.size; i < sizeof(a.data); ++i)
-                  CHECK(a.data[i] == 0xa5);
-               agx_apple9_stage_launch_cache_finish(&cache);
-            }
+   for (unsigned fragment = 0; fragment < 2; ++fragment) {
+      for (unsigned samples = 1; samples <= 4; samples *= 2) {
+         for (unsigned preamble = 0; preamble < 2; ++preamble) {
+            shader.preamble_size = preamble ? 64 : 0;
+            shader.preamble_offset = preamble ? 64 : 0;
+            struct allocation a;
+            memset(&a, 0xa5, sizeof(a));
+            a.gpu = dev->shader_base + 0x20000;
+            uint32_t launch = 0;
+            CHECK(agx_apple9_prepare_graphics_stage(
+               dev, &a, allocate, &shader, fragment, 0x30000, 0x40000,
+               0x50000, 16, samples, &launch));
+            CHECK(a.size == 64 + AGX_APPLE9_GRAPHICS_LAUNCH_SIZE);
+            CHECK(launch == a.gpu + 64 - dev->shader_base);
+            const uint64_t roots[8] = {0x40000, 0x50000, 0x30000};
+            CHECK(!memcmp(a.data, roots, sizeof(roots)));
+            struct agx_apple9_launch_parameters p = {
+               .shader_base = dev->shader_base,
+               .entry_offset = bo.apple9_body.entry_offset,
+               .publication_count = shader.publication_count,
+               .resource_table = a.gpu, .launch_address = a.gpu + 64,
+               .tile_bytes = fragment ? 16 : 0,
+               .samples = fragment ? samples : 0,
+               .preamble_address = preamble ? va.addr + 64 : 0,
+            };
+            uint8_t reference[AGX_APPLE9_GRAPHICS_LAUNCH_SIZE];
+            CHECK(agx_apple9_launch_build(reference, sizeof(reference),
+               fragment ? AGX_APPLE9_LAUNCH_FRAGMENT : AGX_APPLE9_LAUNCH_VERTEX, &p));
+            CHECK(!memcmp(reference, a.data + 64, sizeof(reference)));
+            for (unsigned i = a.size; i < sizeof(a.data); ++i)
+               CHECK(a.data[i] == 0xa5);
          }
       }
    }
+   /* Compute launches materialize their root words as literals across every
+    * supported resource count and refuse NULL root_words. */
+   {
+      struct agx_apple9_launch_parameters cp = {
+         .shader_base = 1ull << 40,
+         .entry_offset = 0x1000,
+      };
+      for (unsigned resources = 1;
+           resources <= AGX_APPLE9_COMPUTE_DIRECT_MAX_RESOURCES; ++resources) {
+         cp.resource_count = resources;
+         uint32_t roots[2 * (AGX_APPLE9_COMPUTE_VISIBLE_ARGUMENT_BASE +
+                             AGX_APPLE9_COMPUTE_DIRECT_MAX_RESOURCES)];
+         for (unsigned i = 0; i < ARRAY_SIZE(roots); ++i)
+            roots[i] = 0x01020304u * (i + 1);
+         uint8_t out[AGX_APPLE9_COMPUTE_LAUNCH_SIZE];
+         cp.root_words = NULL;
+         CHECK(!agx_apple9_launch_build(out, sizeof(out),
+                                        AGX_APPLE9_LAUNCH_COMPUTE, &cp));
+         cp.root_words = roots;
+         CHECK(agx_apple9_launch_build(out, sizeof(out),
+                                       AGX_APPLE9_LAUNCH_COMPUTE, &cp));
+         const unsigned words = agx_apple9_compute_root_words(resources);
+         for (unsigned i = 0; i < words; ++i) {
+            uint8_t literal[8];
+            CHECK(agx_apple9_encode_literal32(literal, 18 + i, roots[i]));
+            CHECK(!memcmp(out + 16 + 8 * i, literal, 8));
+         }
+         const unsigned call = agx_apple9_launch_call_offset(
+            AGX_APPLE9_LAUNCH_COMPUTE, resources);
+         CHECK(call == 16 + 8 * words + 8 + 2);
+         CHECK((out[call - 2 + 20 + 3] & 0x40) == 0);
+      }
+
+      /* Non-power-of-two threadgroup memory allocation encoding. */
+      const uint32_t valid_tgm[] = {0, 128, 192, 384, 12288, 24576, 32768};
+      const uint32_t invalid_tgm[] = {64, 144, 196, 32832};
+      for (unsigned i = 0; i < ARRAY_SIZE(valid_tgm); ++i)
+         CHECK(agx_apple9_launch_threadgroup_memory_supported(valid_tgm[i]));
+      for (unsigned i = 0; i < ARRAY_SIZE(invalid_tgm); ++i)
+         CHECK(!agx_apple9_launch_threadgroup_memory_supported(invalid_tgm[i]));
+
+      uint32_t zero_roots[2 * (AGX_APPLE9_COMPUTE_VISIBLE_ARGUMENT_BASE + 1)] = {0};
+      cp.resource_count = 1;
+      cp.root_words = zero_roots;
+      const uint32_t check_tgm[] = {192, 384, 12288, 24576};
+      for (unsigned i = 0; i < ARRAY_SIZE(check_tgm); ++i) {
+         cp.threadgroup_memory_bytes = check_tgm[i];
+         uint8_t out[AGX_APPLE9_COMPUTE_LAUNCH_SIZE];
+         CHECK(agx_apple9_launch_build(out, sizeof(out),
+                                       AGX_APPLE9_LAUNCH_COMPUTE, &cp));
+         const unsigned alloc_off = 16 + 8 * agx_apple9_compute_root_words(1);
+         CHECK((out[alloc_off + 4] & 0x80u) == 0x80u);
+         uint32_t encoded = ((uint32_t)(out[alloc_off + 4] & 0x7fu) |
+                             ((uint32_t)out[alloc_off + 5] << 8) |
+                             ((uint32_t)out[alloc_off + 6] << 16)) >> 2;
+         CHECK(encoded == check_tgm[i]);
+      }
+   }
+
    simple_mtx_destroy(&dev->apple9_entry_lock);
    free(dev);
-   puts("PASS 24 graphics allocations: roots, full launch bytes, preambles and bounds");
+   puts("PASS 12 graphics allocations + compute root literals + non-POT TGM");
 }
