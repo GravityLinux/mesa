@@ -1789,6 +1789,332 @@ test_cross_submit_overlap_and_image_writer_tracking(void)
    return 0;
 }
 
+static int
+test_query_stats_overlap_and_tiling_watermark(void)
+{
+   struct hk_device *dev = calloc(1, sizeof(*dev));
+   struct hk_queue *queue = calloc(1, sizeof(*queue));
+   struct hk_cmd_buffer *cmd = calloc(1, sizeof(*cmd));
+   uint8_t *upload_mem = calloc(1, HK_CMD_BO_SIZE);
+   CHECK(dev && queue && cmd && upload_mem);
+
+   dev->dev.chip = AGX_CHIP_G16G;
+   dev->dev.ops.submit = mock_submit;
+   dev->dev.ops.syncobj_transfer = mock_syncobj_transfer;
+   dev->dev.params.features = DRM_ASAHI_FEATURE_FRAGMENT_BARRIER;
+   dev->dev.params.max_commands_per_submission = 64;
+
+   vk_object_base_init(&dev->vk, &queue->vk.base, VK_OBJECT_TYPE_QUEUE);
+   hk_gpu_busy_init(queue);
+   hk_sync_init(&queue->sync);
+   queue->drm.id = 1;
+   queue->drm.syncobj = 99;
+
+   vk_object_base_init(&dev->vk, &cmd->vk.base, VK_OBJECT_TYPE_COMMAND_BUFFER);
+   cmd->sync_events = UTIL_DYNARRAY_INIT;
+   cmd->sync_remap = UTIL_DYNARRAY_INIT;
+   cmd->sync_first_event = UTIL_DYNARRAY_INIT;
+   cmd->occlusion_accum = UTIL_DYNARRAY_INIT;
+   cmd->query_adds = UTIL_DYNARRAY_INIT;
+   cmd->query_writes = UTIL_DYNARRAY_INIT;
+   cmd->uploader[HK_CMD_POOL_MAIN].chunks[0].map = upload_mem;
+   cmd->uploader[HK_CMD_POOL_MAIN].chunks[0].base = 0x2000000000ull;
+   list_inithead(&cmd->control_streams);
+
+   struct agx_va pool_va = {.addr = 0x3000000000ull, .size_B = 4096};
+   struct agx_bo pool_bo = {.va = &pool_va};
+   struct hk_query_pool qpool = {
+      .vk = {
+         .query_type = VK_QUERY_TYPE_PIPELINE_STATISTICS,
+         .query_count = 4,
+         .pipeline_statistics =
+            VK_QUERY_PIPELINE_STATISTIC_FRAGMENT_SHADER_INVOCATIONS_BIT |
+            VK_QUERY_PIPELINE_STATISTIC_TESSELLATION_EVALUATION_SHADER_INVOCATIONS_BIT |
+            VK_QUERY_PIPELINE_STATISTIC_CLIPPING_INVOCATIONS_BIT |
+            VK_QUERY_PIPELINE_STATISTIC_CLIPPING_PRIMITIVES_BIT,
+      },
+      .bo = &pool_bo,
+      .query_start = 64,
+      .query_stride = 32,
+   };
+   vk_object_base_init(&dev->vk, &qpool.vk.base, VK_OBJECT_TYPE_QUERY_POOL);
+
+   struct hk_buffer dst_buf = {
+      .vk = {
+         .device_address = 0x4000000000ull,
+         .size = 4096,
+      },
+   };
+   vk_object_base_init(&dev->vk, &dst_buf.vk.base, VK_OBJECT_TYPE_BUFFER);
+
+   struct vk_command_buffer *cbs[1] = {&cmd->vk};
+   struct vk_queue_submit submit = {
+      .command_buffer_count = 1,
+      .command_buffers = cbs,
+   };
+   uint8_t buf[256] = {0};
+
+   /* Part 1: Real query lifecycle (BeginQuery -> renders -> EndQuery ->
+    * CopyQueryPoolResults) + render-split watermark across a slice boundary:
+    * Force max_commands_per_submission = 3 so Q3 (idx 3, non-deferred, waits
+    * on Q2) ends slice 0 and Q4 (idx 4, split continuation with wait=3,
+    * wait_tiling=2, HK_READS_IMAGES) opens slice 1. */
+   dev->dev.params.max_commands_per_submission = 3;
+   hk_CmdBeginQueryIndexedEXT(hk_cmd_buffer_to_handle(cmd),
+                              hk_query_pool_to_handle(&qpool), 0, 0, 0);
+   CHECK(cmd->state.gfx.descriptors.root.draw.pipeline_stats_flags ==
+         qpool.vk.pipeline_statistics);
+
+   struct hk_cs *q1 = add_test_cs(cmd, HK_CS_VDM, HK_SYNC_GRAPHICS, buf, sizeof(buf));
+   q1->writes_query_stats = true;
+   q1->pre_raster_writes_query_stats = true;
+   hk_cmd_sync_barrier(cmd, VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT,
+                       VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT,
+                       VK_ACCESS_2_MEMORY_WRITE_BIT,
+                       VK_ACCESS_2_SHADER_READ_BIT);
+   struct hk_cs *q2 = add_test_cs(cmd, HK_CS_VDM, HK_SYNC_GRAPHICS, buf, sizeof(buf));
+   q2->pre_raster_reads = HK_READS_BUFFERS | HK_READS_IMAGES;
+   q2->writes_query_stats = true;
+   q2->pre_raster_writes_query_stats = true;
+   q2->image_store = true;
+   hk_cmd_sync_barrier(cmd, VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT,
+                       VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT,
+                       VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+                       VK_ACCESS_2_SHADER_READ_BIT);
+   struct hk_cs *q3 = add_test_cs(cmd, HK_CS_VDM, HK_SYNC_GRAPHICS, buf, sizeof(buf));
+   q3->pre_raster_reads = HK_READS_IMAGES;
+   q3->image_store = true;
+   /* Render split continuation: only fragment depends on q3; wait_tiling stays 2. */
+   hk_cmd_sync_barrier(cmd, VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT,
+                       VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+                       VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+                       VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT);
+   struct hk_cs *q4 = add_test_cs(cmd, HK_CS_VDM, HK_SYNC_GRAPHICS, buf, sizeof(buf));
+   q4->pre_raster_reads = HK_READS_IMAGES;
+   q4->image_store = true;
+   hk_cmd_sync_barrier(cmd, VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT,
+                       VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT,
+                       VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+                       VK_ACCESS_2_SHADER_READ_BIT);
+   struct hk_cs *q5 = add_test_cs(cmd, HK_CS_VDM, HK_SYNC_GRAPHICS, buf, sizeof(buf));
+   q5->pre_raster_reads = HK_READS_IMAGES;
+   q5->writes_query_stats = true;
+
+   /* Real EndQuery + CopyQueryPoolResults must flush query availability and
+    * emit a CDM stream waiting on Q5 (no manual barrier needed). */
+   hk_CmdEndQueryIndexedEXT(hk_cmd_buffer_to_handle(cmd),
+                            hk_query_pool_to_handle(&qpool), 0, 0);
+   CHECK(cmd->state.gfx.descriptors.root.draw.pipeline_stats_flags == 0);
+   hk_CmdCopyQueryPoolResults(hk_cmd_buffer_to_handle(cmd),
+                              hk_query_pool_to_handle(&qpool), 0, 1,
+                              hk_buffer_to_handle(&dst_buf), 0, 64,
+                              VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
+   hk_cmd_buffer_end_compute(cmd);
+   /* Trailing independent compute CS so CopyQueryPoolResults is not the last
+    * command in the final slice (queue join cannot supply its vdm_barrier). */
+   add_test_cs(cmd, HK_CS_CDM, HK_SYNC_COMPUTE, buf, sizeof(buf));
+
+   mock_slice_count = 0;
+   CHECK(hk_queue_submit(&queue->vk, &submit) == VK_SUCCESS);
+   /* 5 VDM + 3 CDM (flush + copy + trailing compute) = 8 cmds across 3 slices:
+    * [3, 3, 2]. */
+   CHECK(mock_slice_count == 3);
+   CHECK(mock_slices[0].cmd_count == 3 && mock_slices[1].cmd_count == 3 &&
+         mock_slices[2].cmd_count == 2);
+   /* Slice 0: Q1, Q2 (deferred, waits on Q1), Q3 (non-deferred, waits on Q2). */
+   CHECK(mock_slices[0].cmds[1].vdm_barrier == 1 &&
+         (mock_slices[0].cmds[1].render_flags &
+          DRM_ASAHI_RENDER_VDM_BARRIER_FRAGMENT));
+   CHECK(mock_slices[0].cmds[2].vdm_barrier == 2 &&
+         !(mock_slices[0].cmds[2].render_flags &
+           DRM_ASAHI_RENDER_VDM_BARRIER_FRAGMENT));
+   /* Slice 1: Q4 crosses slice boundary; watermark=2 satisfies wait_tiling=2,
+    * while retaining its rebased fragment wait (0 = all of slice 0 incl. Q3). */
+   CHECK(mock_slices[1].cmds[0].vdm_barrier == 0 &&
+         (mock_slices[1].cmds[0].render_flags &
+          DRM_ASAHI_RENDER_VDM_BARRIER_FRAGMENT));
+   /* Q5 has wait_tiling=4 > watermark=2 and Q4 wrote image_store -> non-deferred. */
+   CHECK(mock_slices[1].cmds[1].vdm_barrier == 1 &&
+         !(mock_slices[1].cmds[1].render_flags &
+           DRM_ASAHI_RENDER_VDM_BARRIER_FRAGMENT));
+   /* hk_flush_query_writes CDM waits on Q5 (local index 2 in slice 1). */
+   CHECK(mock_slices[1].cmds[2].cmd_type == DRM_ASAHI_CMD_COMPUTE &&
+         mock_slices[1].cmds[2].vdm_barrier == 2);
+   /* Slice 2: CopyQueryPoolResults CDM is cmds[0] (not join) and waits on Q5
+    * (rebased to 0 = prior slice); trailing compute cmds[1] gets no join wait
+    * because cmds[0] already set slice_waits_vdm. */
+   CHECK(mock_slices[2].cmds[0].cmd_type == DRM_ASAHI_CMD_COMPUTE &&
+         mock_slices[2].cmds[0].vdm_barrier == 0);
+   CHECK(mock_slices[2].cmds[1].cmd_type == DRM_ASAHI_CMD_COMPUTE &&
+         mock_slices[2].cmds[1].vdm_barrier == DRM_ASAHI_BARRIER_NONE);
+
+   /* Part 2: Cross-submit watermark reset + cross-submit ResetQueryPool:
+    * Submit 2 has a render with image_store=true followed by Submit 3 with a
+    * render reading images (wait_tiling=0) -> Submit 3 must NOT inherit Submit 1
+    * or Submit 2's watermark; then Submit 4 calls real hk_CmdResetQueryPool ->
+    * CDM waits on Submit 3's render (vdm_barrier=0). */
+   dev->dev.params.max_commands_per_submission = 64;
+   list_for_each_entry_safe(struct hk_cs, cs, &cmd->control_streams, node) {
+      list_del(&cs->node);
+      hk_cs_destroy(cs);
+   }
+   util_dynarray_clear(&cmd->sync_events);
+   util_dynarray_clear(&cmd->sync_remap);
+   util_dynarray_clear(&cmd->sync_first_event);
+   struct hk_cs *s2_r = add_test_cs(cmd, HK_CS_VDM, HK_SYNC_GRAPHICS, buf, sizeof(buf));
+   s2_r->image_store = true;
+   hk_cmd_sync_barrier(cmd, VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT,
+                       VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT,
+                       VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+                       VK_ACCESS_2_SHADER_READ_BIT);
+   mock_slice_count = 0;
+   CHECK(hk_queue_submit(&queue->vk, &submit) == VK_SUCCESS);
+
+   list_for_each_entry_safe(struct hk_cs, cs, &cmd->control_streams, node) {
+      list_del(&cs->node);
+      hk_cs_destroy(cs);
+   }
+   util_dynarray_clear(&cmd->sync_events);
+   util_dynarray_clear(&cmd->sync_remap);
+   util_dynarray_clear(&cmd->sync_first_event);
+   struct hk_cs *s3_r = add_test_cs(cmd, HK_CS_VDM, HK_SYNC_GRAPHICS, buf, sizeof(buf));
+   s3_r->pre_raster_reads = HK_READS_IMAGES;
+   mock_slice_count = 0;
+   CHECK(hk_queue_submit(&queue->vk, &submit) == VK_SUCCESS);
+   CHECK(mock_slice_count == 1 && mock_slices[0].cmd_count == 1);
+   CHECK(mock_slices[0].cmds[0].vdm_barrier == 0 &&
+         !(mock_slices[0].cmds[0].render_flags &
+           DRM_ASAHI_RENDER_VDM_BARRIER_FRAGMENT));
+
+   list_for_each_entry_safe(struct hk_cs, cs, &cmd->control_streams, node) {
+      list_del(&cs->node);
+      hk_cs_destroy(cs);
+   }
+   util_dynarray_clear(&cmd->sync_events);
+   util_dynarray_clear(&cmd->sync_remap);
+   util_dynarray_clear(&cmd->sync_first_event);
+   hk_CmdResetQueryPool(hk_cmd_buffer_to_handle(cmd),
+                        hk_query_pool_to_handle(&qpool), 0, 1);
+   hk_cmd_buffer_end_compute(cmd);
+   /* Trailing VDM render so ResetQueryPool is not the last command (queue join
+    * cannot supply its vdm_barrier) and to verify Reset's HK_SYNC_ALL blocks
+    * subsequent VDM tiling via cdm_barrier=1. */
+   add_test_cs(cmd, HK_CS_VDM, HK_SYNC_GRAPHICS, buf, sizeof(buf));
+   mock_slice_count = 0;
+   CHECK(hk_queue_submit(&queue->vk, &submit) == VK_SUCCESS);
+   CHECK(mock_slice_count == 1 && mock_slices[0].cmd_count == 2);
+   CHECK(mock_slices[0].cmds[0].cmd_type == DRM_ASAHI_CMD_COMPUTE &&
+         mock_slices[0].cmds[0].vdm_barrier == 0);
+   CHECK(mock_slices[0].cmds[1].cmd_type == DRM_ASAHI_CMD_RENDER &&
+         mock_slices[0].cmds[1].cdm_barrier == 1);
+
+   /* Part 3: hk_track_render_writes() retirement using s->wait (not wait_tiling):
+    * W1 (merge_writes=true, image_store=true) -> ALL_GRAPHICS -> W2 (no reads,
+    * defers on W1, merge_writes=true, image_store=true) -> ALL_GRAPHICS->FRAGMENT
+    * -> W3 (HK_READS_BUFFERS | HK_READS_IMAGES, wait=2 (W2), wait_tiling=1 (W1)).
+    * W3 does NOT defer, waiting on W2 (immediate predecessor), so BOTH
+    * render_writer_pending and render_image_writer_pending MUST clear. */
+   list_for_each_entry_safe(struct hk_cs, cs, &cmd->control_streams, node) {
+      list_del(&cs->node);
+      hk_cs_destroy(cs);
+   }
+   util_dynarray_clear(&cmd->sync_events);
+   util_dynarray_clear(&cmd->sync_remap);
+   util_dynarray_clear(&cmd->sync_first_event);
+   hk_sync_init(&queue->sync);
+   queue->render_writer_pending = false;
+   queue->render_image_writer_pending = false;
+
+   struct hk_cs *w1 = add_test_cs(cmd, HK_CS_VDM, HK_SYNC_GRAPHICS, buf, sizeof(buf));
+   w1->merge_writes = true;
+   w1->image_store = true;
+   hk_cmd_sync_barrier(cmd, VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT,
+                       VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT,
+                       VK_ACCESS_2_MEMORY_WRITE_BIT,
+                       VK_ACCESS_2_SHADER_READ_BIT);
+   struct hk_cs *w2 = add_test_cs(cmd, HK_CS_VDM, HK_SYNC_GRAPHICS, buf, sizeof(buf));
+   w2->pre_raster_reads = 0;
+   w2->merge_writes = true;
+   w2->image_store = true;
+   hk_cmd_sync_barrier(cmd, VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT,
+                       VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+                       VK_ACCESS_2_MEMORY_WRITE_BIT,
+                       VK_ACCESS_2_SHADER_READ_BIT);
+   struct hk_cs *w3 = add_test_cs(cmd, HK_CS_VDM, HK_SYNC_GRAPHICS, buf, sizeof(buf));
+   w3->pre_raster_reads = HK_READS_BUFFERS | HK_READS_IMAGES;
+
+   mock_slice_count = 0;
+   CHECK(hk_queue_submit(&queue->vk, &submit) == VK_SUCCESS);
+   CHECK(mock_slice_count == 1 && mock_slices[0].cmd_count == 3);
+   CHECK(mock_slices[0].cmds[1].vdm_barrier == 1 &&
+         (mock_slices[0].cmds[1].render_flags &
+          DRM_ASAHI_RENDER_VDM_BARRIER_FRAGMENT));
+   CHECK(mock_slices[0].cmds[2].vdm_barrier == 2 &&
+         !(mock_slices[0].cmds[2].render_flags &
+           DRM_ASAHI_RENDER_VDM_BARRIER_FRAGMENT));
+   CHECK(!queue->render_writer_pending);
+   CHECK(!queue->render_image_writer_pending);
+
+   /* Also verify Q4 in-slice exact barrier index (wait=3, wait_tiling=2). */
+   list_for_each_entry_safe(struct hk_cs, cs, &cmd->control_streams, node) {
+      list_del(&cs->node);
+      hk_cs_destroy(cs);
+   }
+   util_dynarray_clear(&cmd->sync_events);
+   util_dynarray_clear(&cmd->sync_remap);
+   util_dynarray_clear(&cmd->sync_first_event);
+   hk_sync_init(&queue->sync);
+   queue->render_writer_pending = false;
+   queue->render_image_writer_pending = false;
+
+   struct hk_cs *s1 = add_test_cs(cmd, HK_CS_VDM, HK_SYNC_GRAPHICS, buf, sizeof(buf));
+   s1->image_store = true;
+   hk_cmd_sync_barrier(cmd, VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT,
+                       VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT,
+                       VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+                       VK_ACCESS_2_SHADER_READ_BIT);
+   struct hk_cs *s2 = add_test_cs(cmd, HK_CS_VDM, HK_SYNC_GRAPHICS, buf, sizeof(buf));
+   s2->pre_raster_reads = HK_READS_IMAGES;
+   s2->image_store = true;
+   hk_cmd_sync_barrier(cmd, VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT,
+                       VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+                       VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+                       VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT);
+   struct hk_cs *s3 = add_test_cs(cmd, HK_CS_VDM, HK_SYNC_GRAPHICS, buf, sizeof(buf));
+   s3->pre_raster_reads = HK_READS_IMAGES;
+
+   mock_slice_count = 0;
+   CHECK(hk_queue_submit(&queue->vk, &submit) == VK_SUCCESS);
+   CHECK(mock_slice_count == 1 && mock_slices[0].cmd_count == 3);
+   CHECK(mock_slices[0].cmds[1].vdm_barrier == 1 &&
+         !(mock_slices[0].cmds[1].render_flags &
+           DRM_ASAHI_RENDER_VDM_BARRIER_FRAGMENT));
+   CHECK(mock_slices[0].cmds[2].vdm_barrier == 2 &&
+         (mock_slices[0].cmds[2].render_flags &
+          DRM_ASAHI_RENDER_VDM_BARRIER_FRAGMENT));
+
+   list_for_each_entry_safe(struct hk_cs, cs, &cmd->control_streams, node) {
+      list_del(&cs->node);
+      hk_cs_destroy(cs);
+   }
+   util_dynarray_fini(&cmd->sync_events);
+   util_dynarray_fini(&cmd->sync_remap);
+   util_dynarray_fini(&cmd->sync_first_event);
+   util_dynarray_fini(&cmd->occlusion_accum);
+   util_dynarray_fini(&cmd->query_adds);
+   util_dynarray_fini(&cmd->query_writes);
+   vk_object_base_finish(&dst_buf.vk.base);
+   vk_object_base_finish(&qpool.vk.base);
+   vk_object_base_finish(&cmd->vk.base);
+   hk_gpu_busy_finish(queue);
+   vk_object_base_finish(&queue->vk.base);
+   free(upload_mem);
+   free(cmd);
+   free(queue);
+   free(dev);
+   return 0;
+}
+
 int
 main(void)
 {
@@ -1811,6 +2137,8 @@ main(void)
    if (test_sync_ordering_edge_cases())
       return 1;
    if (test_cross_submit_overlap_and_image_writer_tracking())
+      return 1;
+   if (test_query_stats_overlap_and_tiling_watermark())
       return 1;
    puts("PASS barrier-vk Commits 1-3: all barrier, batching, sync_fallback, scope, in-pass, event, and sync-review checks");
    return 0;

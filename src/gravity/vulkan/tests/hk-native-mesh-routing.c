@@ -1170,16 +1170,72 @@ transitions(struct hk_cmd_buffer *cmd)
                cs_c->ppp_multisamplectl != pos_a);
          mark_draw(cs_c, false);
 
-         /* (b) Memory-writing draw after a hoisted barrier split. */
+         /* (b) Internal pipeline-statistics / mesh-primitives query writes must
+          * NOT set cs->merge_writes or cs->pre_raster_writes, split a hoisted
+          * barrier stream, or invalidate cmd->feedback_raw. */
+         struct hk_api_shader *ro_mesh = shader(MESA_SHADER_MESH);
+         struct hk_api_shader *ro_tes = shader(MESA_SHADER_TESS_EVAL);
+         struct hk_api_shader *ro_tes_nat = shader(MESA_SHADER_TESS_EVAL);
+         ro_tes->apple9_native = ro_tes_nat;
+         ro_tes_nat->variants[0].info.apple9_tess_fused = true;
+         cs_c->merge_hoisted = true;
+         cs_c->merge_writes = false;
+         cs_c->pre_raster_writes = false;
+         cs_c->writes_query_stats = false;
+         cs_c->pre_raster_writes_query_stats = false;
+         cmd->state.gfx.shaders[MESA_SHADER_MESH] = ro_mesh;
+         cmd->state.gfx.descriptors.root.draw.pipeline_stats_flags =
+            VK_QUERY_PIPELINE_STATISTIC_FRAGMENT_SHADER_INVOCATIONS_BIT |
+            VK_QUERY_PIPELINE_STATISTIC_MESH_SHADER_INVOCATIONS_BIT_EXT |
+            VK_QUERY_PIPELINE_STATISTIC_CLIPPING_INVOCATIONS_BIT |
+            VK_QUERY_PIPELINE_STATISTIC_CLIPPING_PRIMITIVES_BIT;
+         util_dynarray_append(&cmd->feedback_raw, UINT64_C(0xfeedface));
+         CHECK(hk_apple9_prepare_draw(cmd, true, false));
+         CHECK(cmd->current_cs.gfx == cs_c);
+         CHECK(!cs_c->merge_writes && !cs_c->pre_raster_writes);
+         CHECK(cs_c->writes_query_stats && cs_c->pre_raster_writes_query_stats);
+         CHECK(cmd->feedback_raw.size == sizeof(uint64_t));
+
+         cmd->state.gfx.shaders[MESA_SHADER_MESH] = NULL;
+         cmd->state.gfx.shaders[MESA_SHADER_TESS_EVAL] = ro_tes;
+         cmd->state.gfx.descriptors.root.draw.pipeline_stats_flags =
+            VK_QUERY_PIPELINE_STATISTIC_TESSELLATION_EVALUATION_SHADER_INVOCATIONS_BIT |
+            VK_QUERY_PIPELINE_STATISTIC_FRAGMENT_SHADER_INVOCATIONS_BIT;
+         cs_c->writes_query_stats = false;
+         cs_c->pre_raster_writes_query_stats = false;
+         CHECK(hk_apple9_prepare_draw(cmd, true, true));
+         CHECK(cmd->current_cs.gfx == cs_c);
+         CHECK(!cs_c->merge_writes && !cs_c->pre_raster_writes);
+         CHECK(cs_c->writes_query_stats && cs_c->pre_raster_writes_query_stats);
+         CHECK(cmd->feedback_raw.size == sizeof(uint64_t));
+         util_dynarray_clear(&cmd->feedback_raw);
+         cmd->state.gfx.shaders[MESA_SHADER_TESS_EVAL] = NULL;
+         cmd->state.gfx.descriptors.root.draw.pipeline_stats_flags = 0;
+         free(ro_tes_nat);
+         free(ro_tes);
+         free(ro_mesh);
+
+         /* (c) Application memory-writing draw after a hoisted barrier split.
+          * Keep sample locations fixed at sl_b so only split_hoisted can force
+          * the split (not split_samples), then switch to sl_a on a separate
+          * draw to verify cs_d retained sl_b. */
+         uint32_t pos_b = cs_c->ppp_multisamplectl;
          struct hk_api_shader *writer_mesh = shader(MESA_SHADER_MESH);
          writer_mesh->writes_memory = true;
          cmd->state.gfx.shaders[MESA_SHADER_MESH] = writer_mesh;
          cs_c->merge_hoisted = true;
-         cmd->vk.dynamic_graphics_state.ms.sample_locations = &sl_a;
          CHECK(hk_apple9_prepare_draw(cmd, false, false));
          struct hk_cs *cs_d = cmd->current_cs.gfx;
          CHECK(cs_d != cs_c && cs_d->has_sample_locations &&
-               cs_d->ppp_multisamplectl == pos_a);
+               cs_d->ppp_multisamplectl == pos_b);
+         CHECK(cs_d->merge_writes && cs_d->pre_raster_writes);
+         mark_draw(cs_d, false);
+         cmd->vk.dynamic_graphics_state.ms.sample_locations = &sl_a;
+         CHECK(hk_apple9_prepare_draw(cmd, false, false));
+         struct hk_cs *cs_e = cmd->current_cs.gfx;
+         CHECK(cs_e != cs_d && cs_e->has_sample_locations &&
+               cs_e->ppp_multisamplectl == pos_a &&
+               cs_d->ppp_multisamplectl == pos_b);
 
          /* M5: Shader writes from MESA_SHADER_MESH / MESA_SHADER_TASK invalidate
           * cmd->feedback_raw on both native and emulated graphics preparation. */

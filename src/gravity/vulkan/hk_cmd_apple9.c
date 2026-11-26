@@ -1793,7 +1793,12 @@ hk_apple9_prepare_draw_ex(struct hk_cmd_buffer *cmd, bool reads_buffers,
       cs->cr.dbias_is_int != u_tristate_make(dbias_is_int);
 
    /* A stream that continued across a hoisted image barrier must not write
-    * memory: tiles of its earlier passes may still read what it writes. */
+    * application memory: tiles of its earlier passes may still read what it
+    * writes. Internal driver query-pool atomic counter updates target private
+    * query-pool BOs that application graphics shaders never read (only CDM
+    * copy/reset/availability dispatches or host reads observe them, all of
+    * which flush render merging and synchronize via HK_SYNC_GRAPHICS -> CDM),
+    * so track them separately from application writes/pre_raster_writes. */
    bool pre_raster_writes = gfx->xfb_enabled;
    for (unsigned s = 0; s < ARRAY_SIZE(gfx->shaders) && !pre_raster_writes; ++s) {
       if (s != MESA_SHADER_FRAGMENT && s != MESA_SHADER_COMPUTE && gfx->shaders[s])
@@ -1806,7 +1811,7 @@ hk_apple9_prepare_draw_ex(struct hk_cmd_buffer *cmd, bool reads_buffers,
       hk_native_producer_main(
          hk_api_shader_native(gfx->shaders[MESA_SHADER_TESS_EVAL]))
          ->info.apple9_tess_fused;
-   pre_raster_writes |=
+   bool pre_raster_writes_query_stats =
       (gfx->shaders[MESA_SHADER_MESH] &&
        (gfx->mesh_pg_query ||
         (gfx->descriptors.root.draw.pipeline_stats_flags &
@@ -1819,12 +1824,14 @@ hk_apple9_prepare_draw_ex(struct hk_cmd_buffer *cmd, bool reads_buffers,
         (VK_QUERY_PIPELINE_STATISTIC_TESSELLATION_EVALUATION_SHADER_INVOCATIONS_BIT |
          VK_QUERY_PIPELINE_STATISTIC_CLIPPING_INVOCATIONS_BIT |
          VK_QUERY_PIPELINE_STATISTIC_CLIPPING_PRIMITIVES_BIT)));
+   bool writes_query_stats =
+      pre_raster_writes_query_stats ||
+      !!(gfx->descriptors.root.draw.pipeline_stats_flags &
+         VK_QUERY_PIPELINE_STATISTIC_FRAGMENT_SHADER_INVOCATIONS_BIT);
    bool writes =
       pre_raster_writes ||
       (gfx->shaders[MESA_SHADER_FRAGMENT] &&
-       gfx->shaders[MESA_SHADER_FRAGMENT]->writes_memory) ||
-      !!(gfx->descriptors.root.draw.pipeline_stats_flags &
-         VK_QUERY_PIPELINE_STATISTIC_FRAGMENT_SHADER_INVOCATIONS_BIT);
+       gfx->shaders[MESA_SHADER_FRAGMENT]->writes_memory);
    const bool split_hoisted = writes && cs->merge_hoisted;
 
    if (unlikely(split_native || split_occlusion || split_samples ||
@@ -1862,6 +1869,7 @@ hk_apple9_prepare_draw_ex(struct hk_cmd_buffer *cmd, bool reads_buffers,
       (void)success;
    }
    cs->merge_writes |= writes;
+   cs->writes_query_stats |= writes_query_stats;
    if (writes && cmd->feedback_raw.size)
       hk_feedback_invalidate(cmd);
 
@@ -1893,6 +1901,7 @@ hk_apple9_prepare_draw_ex(struct hk_cmd_buffer *cmd, bool reads_buffers,
    }
    cs->pre_raster_reads |= reads;
    cs->pre_raster_writes |= pre_raster_writes;
+   cs->pre_raster_writes_query_stats |= pre_raster_writes_query_stats;
    cs->linear_store |= gfx->render.linear_store;
    cs->image_store |= gfx->render.image_store;
 

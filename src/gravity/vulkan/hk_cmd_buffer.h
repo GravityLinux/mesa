@@ -534,8 +534,8 @@ struct hk_cs {
    uint32_t pass_grid[3];
    uint32_t pass_count;
 
-   /* Render merging: a draw of this stream writes memory, and an image
-    * barrier was hoisted ahead of this stream (hk_cmd_sync_barrier). */
+   /* Render merging: a draw of this stream writes application memory, and an
+    * image barrier was hoisted ahead of this stream (hk_cmd_sync_barrier). */
    bool merge_writes, merge_hoisted;
    /* An attachment barrier was moved ahead of this render to keep it open.
     * Its fragment dependency must also follow the render when it closes.
@@ -545,9 +545,18 @@ struct hk_cs {
    /* enum hk_pre_raster_reads of the stream's draws: what their
     * pre-rasterization stages read (hk_queue's tiling-wait elision). */
    uint8_t pre_raster_reads;
-   /* A draw's pre-rasterization stage writes memory (stores, atomics, XFB):
-    * a fragment-read -> pre-raster-write WAR barrier must wait before tiling. */
+   /* A draw's pre-rasterization stage writes application memory (stores,
+    * atomics, XFB): a fragment-read -> pre-raster-write WAR barrier must wait
+    * before tiling. */
    bool pre_raster_writes;
+   /* A draw of this stream updates internal driver query-pool counters via
+    * atomics (fragment or pre-raster). Query-pool BOs are private and never
+    * read by application graphics shaders, so these do not participate in
+    * application write tracking (merge_writes/pre_raster_writes/tiling-wait
+    * elision); CDM copy/reset/availability dispatches synchronize via
+    * HK_SYNC_GRAPHICS -> CDM. */
+   bool writes_query_stats;
+   bool pre_raster_writes_query_stats;
    /* The stream's render stores a linear colour attachment. */
    bool linear_store;
    /* The stream's render stores an attachment that may be read as an image. */

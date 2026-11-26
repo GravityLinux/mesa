@@ -1118,13 +1118,21 @@ hk_tiling_stat(enum hk_tiling_class cls, bool meta)
 
 static bool
 hk_defer_render_wait(struct hk_device *dev, struct hk_queue *queue,
-                     const struct hk_cs *cs, const struct hk_sync_stream *s)
+                     const struct hk_cs *cs, const struct hk_sync_stream *s,
+                     uint32_t vdm_tiling_waited_vdm)
 {
    if (!(dev->dev.params.features & DRM_ASAHI_FEATURE_FRAGMENT_BARRIER) ||
        s->wait.engine[HK_SYNC_RENDER] == HK_SYNC_NONE)
       return false;
+   uint32_t wait_tiling = s->wait_tiling.engine[HK_SYNC_RENDER];
+   /* VDM tiling runs in FIFO order on a queue, so a tiling dependency already
+    * waited on by an earlier non-deferred render in this submit is satisfied. */
+   if (wait_tiling != HK_SYNC_NONE &&
+       vdm_tiling_waited_vdm != HK_SYNC_NONE &&
+       wait_tiling <= vdm_tiling_waited_vdm)
+      wait_tiling = HK_SYNC_NONE;
    enum hk_tiling_class cls =
-      s->wait_tiling.engine[HK_SYNC_RENDER] == HK_SYNC_NONE ? HK_TILING_FRAGMENT_ONLY
+      wait_tiling == HK_SYNC_NONE                          ? HK_TILING_FRAGMENT_ONLY
       : (cs->pre_raster_reads & HK_READS_INTERNAL)         ? HK_TILING_INTERNAL
       : (cs->pre_raster_reads & HK_READS_UNKNOWN)          ? HK_TILING_UNKNOWN
       : cs->pre_raster_writes                              ? HK_TILING_WRITER
@@ -1145,8 +1153,8 @@ static void
 hk_track_render_writes(struct hk_queue *queue, const struct hk_cs *cs,
                        const struct hk_sync_stream *s, bool deferred)
 {
-   if (!deferred && s->wait_tiling.engine[HK_SYNC_RENDER] != HK_SYNC_NONE &&
-       s->wait_tiling.engine[HK_SYNC_RENDER] + 1 == s->index) {
+   if (!deferred && s->wait.engine[HK_SYNC_RENDER] != HK_SYNC_NONE &&
+       s->wait.engine[HK_SYNC_RENDER] + 1 == s->index) {
       queue->render_writer_pending = false;
       queue->render_image_writer_pending = false;
    }
@@ -1331,6 +1339,7 @@ queue_submit(struct hk_device *dev, struct hk_queue *queue,
    size_t last_cmd_offset = 0;
    bool slice_waits_vdm = false, slice_waits_cdm = false;
    uint32_t vdm_waited_cdm = HK_SYNC_NONE, cdm_waited_vdm = HK_SYNC_NONE;
+   uint32_t vdm_tiling_waited_vdm = HK_SYNC_NONE;
    const unsigned slice_limit = max_commands_per_submit(dev);
 
    for (unsigned i = 0; i < submit->command_buffer_count; ++i) {
@@ -1439,9 +1448,15 @@ queue_submit(struct hk_device *dev, struct hk_queue *queue,
             struct drm_asahi_cmd_render cmd;
             hk_fill_vdm_command(dev, cs, &cmd);
             const bool deferred =
-               hk_defer_render_wait(dev, queue, cs, &streams[cs->sync_id]);
-            if (deferred)
+               hk_defer_render_wait(dev, queue, cs, &streams[cs->sync_id],
+                                    vdm_tiling_waited_vdm);
+            if (deferred) {
                cmd.flags |= DRM_ASAHI_RENDER_VDM_BARRIER_FRAGMENT;
+            } else if (wait_vdm != HK_SYNC_NONE &&
+                       (vdm_tiling_waited_vdm == HK_SYNC_NONE ||
+                        vdm_tiling_waited_vdm < wait_vdm)) {
+               vdm_tiling_waited_vdm = wait_vdm;
+            }
             hk_track_render_writes(queue, cs, &streams[cs->sync_id], deferred);
             /* Render keys omit the per-frame draw count, which varies. */
             /* Diagnostic key: meta / decompression blit / feedback render. */
