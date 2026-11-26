@@ -995,6 +995,8 @@ apple9_instruction_is_in_subset(nir_instr *instr, bool graphics)
       case nir_op_f2f16:
       case nir_op_f2f16_rtne:
       case nir_op_f2f32:
+      case nir_op_f2bf:
+      case nir_op_bf2f:
       case nir_op_pack_half_2x16:
       case nir_op_pack_half_2x16_split:
       case nir_op_pack_unorm_2x16:
@@ -3853,6 +3855,23 @@ apple9_lower_dag_scalar(struct apple9_dag_lower *lower, nir_scalar scalar)
                   narrow ? AGX_APPLE9_VIR_F2F16 : AGX_APPLE9_VIR_UNPACK_HALF,
                   narrow ? AGX_APPLE9_ENC_FLOAT_TO_HALF_ZEXT
                          : AGX_APPLE9_ENC_HALF_TO_FLOAT, &source, 1, half);
+         } else if (op == nir_op_f2bf || op == nir_op_bf2f) {
+            nir_scalar source_scalar = nir_scalar_chase_alu_src(scalar, 0);
+            if ((op == nir_op_f2bf && source_scalar.def->bit_size != 32) ||
+                (op == nir_op_bf2f && source_scalar.def->bit_size != 16)) {
+               lower->reason = "unsupported Apple9 bfloat16 conversion width";
+               return AGX_APPLE9_VREG_INVALID;
+            }
+            uint32_t source = apple9_lower_dag_scalar(lower, source_scalar);
+            if (source != AGX_APPLE9_VREG_INVALID) {
+               if (op == nir_op_f2bf) {
+                  value = apple9_dag_emit(lower, AGX_APPLE9_VIR_F2BF,
+                                          AGX_APPLE9_ENC_FLOAT_TO_BFLOAT_ZEXT,
+                                          &source, 1, 0);
+               } else {
+                  value = apple9_dag_shift_imm(lower, nir_op_ishl, source, 16);
+               }
+            }
          } else if (op == nir_op_unpack_unorm_2x16 || op == nir_op_unpack_snorm_2x16 ||
                     op == nir_op_unpack_unorm_4x8 || op == nir_op_unpack_snorm_4x8) {
             bool narrow = op == nir_op_unpack_unorm_4x8 || op == nir_op_unpack_snorm_4x8;
@@ -4357,6 +4376,52 @@ apple9_lower_dag_scalar(struct apple9_dag_lower *lower, nir_scalar scalar)
                                                              hi, lo, k);
                      lower->ssa_to_vreg[key] = value;
                      return value;
+                  }
+               }
+            }
+            /* (u2u32(f2bf(hi)) << 16) | u2u32(f2bf(lo)) -> PACK_BFLOAT_2X16. */
+            for (unsigned i = 0; op == nir_op_ior &&
+                                 scalar.def->bit_size == 32 && i < 2; ++i) {
+               nir_scalar hi_shl =
+                  apple9_chase_trivial(nir_scalar_chase_alu_src(scalar, i));
+               nir_scalar lo_u32 =
+                  apple9_chase_trivial(nir_scalar_chase_alu_src(scalar, 1 - i));
+               uint32_t shl_amt;
+               if (nir_def_instr_type(hi_shl.def) == nir_instr_type_alu &&
+                   nir_scalar_alu_op(hi_shl) == nir_op_ishl &&
+                   apple9_const_u32(nir_scalar_chase_alu_src(hi_shl, 1), &shl_amt) &&
+                   (shl_amt & 31) == 16) {
+                  nir_scalar hi_u32 =
+                     apple9_chase_trivial(nir_scalar_chase_alu_src(hi_shl, 0));
+                  if (nir_def_instr_type(hi_u32.def) == nir_instr_type_alu &&
+                      nir_scalar_alu_op(hi_u32) == nir_op_u2u32 &&
+                      nir_def_instr_type(lo_u32.def) == nir_instr_type_alu &&
+                      nir_scalar_alu_op(lo_u32) == nir_op_u2u32) {
+                     nir_scalar hi_bf =
+                        apple9_chase_trivial(nir_scalar_chase_alu_src(hi_u32, 0));
+                     nir_scalar lo_bf =
+                        apple9_chase_trivial(nir_scalar_chase_alu_src(lo_u32, 0));
+                     if (nir_def_instr_type(hi_bf.def) == nir_instr_type_alu &&
+                         nir_scalar_alu_op(hi_bf) == nir_op_f2bf &&
+                         nir_def_instr_type(lo_bf.def) == nir_instr_type_alu &&
+                         nir_scalar_alu_op(lo_bf) == nir_op_f2bf) {
+                        nir_scalar hi_f32 = nir_scalar_chase_alu_src(hi_bf, 0);
+                        nir_scalar lo_f32 = nir_scalar_chase_alu_src(lo_bf, 0);
+                        if (hi_f32.def->bit_size == 32 &&
+                            lo_f32.def->bit_size == 32) {
+                           uint32_t sources[2] = {
+                              apple9_lower_dag_scalar(lower, lo_f32),
+                              apple9_lower_dag_scalar(lower, hi_f32),
+                           };
+                           if (sources[0] != AGX_APPLE9_VREG_INVALID &&
+                               sources[1] != AGX_APPLE9_VREG_INVALID)
+                              value = apple9_dag_emit(
+                                 lower, AGX_APPLE9_VIR_PACK_BFLOAT_2X16,
+                                 AGX_APPLE9_ENC_PACK_BFLOAT_2X16, sources, 2, 0);
+                           lower->ssa_to_vreg[key] = value;
+                           return value;
+                        }
+                     }
                   }
                }
             }

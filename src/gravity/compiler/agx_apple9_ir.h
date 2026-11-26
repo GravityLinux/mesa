@@ -58,9 +58,11 @@ enum agx_apple9_vir_opcode {
    AGX_APPLE9_VIR_F2U16,
    AGX_APPLE9_VIR_F2I8,
    AGX_APPLE9_VIR_F2U8,
-   /* Native binary16 conversions. Values still occupy 32-bit SSA registers. */
+   /* Native binary16 and bfloat16 conversions. Values occupy 32-bit SSA registers. */
    AGX_APPLE9_VIR_F2F16,
    AGX_APPLE9_VIR_PACK_HALF_2X16,
+   AGX_APPLE9_VIR_F2BF,
+   AGX_APPLE9_VIR_PACK_BFLOAT_2X16,
    AGX_APPLE9_VIR_PACK_UNORM_2X16,
    AGX_APPLE9_VIR_PACK_UNORM_4X8,
    AGX_APPLE9_VIR_PACK_SNORM_2X16,

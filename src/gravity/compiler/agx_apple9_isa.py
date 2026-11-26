@@ -380,6 +380,9 @@ ENCODINGS: tuple[Encoding, ...] = (
     enc("float_to_half_zext", 10, [gpr(DST, 63), gpr(SRC0)], dep=DEP_IDX_45_47, retains=True),
     enc("pack_half_2x16", 12, gprs(DST, SRC0, SRC1), dep=DEP_IDX_45_47, retains=True,
         split_result=True),
+    enc("float_to_bfloat_zext", 12, [gpr(DST, 63), gpr(SRC0)], dep=DEP_MASK_45_61, retains=True),
+    enc("pack_bfloat_2x16", 16, gprs(DST, SRC0, SRC1), dep=DEP_MASK_45_61, retains=True,
+        split_result=True),
     enc("pack_unorm_2x16", 10, gprs(DST, SRC0, SRC1), dep=DEP_MASK_12_17, retains=True),
     # Two native instructions; sub-instruction 0 carries the folded wait.
     enc("pack_unorm_4x8", 20, [gpr(DST), *src_gprs(4)], dep=DEP_MASK_12_17, retains=True,
@@ -1146,9 +1149,11 @@ VIR_OPCODES: tuple[VirOpcode, ...] = (
     _f2i("F2I8", "float_to_narrow_int", False, 0x48, 0x02),
     _f2i("F2U8", "float_to_narrow_int", False, 0x88, 0x02),
 
-    # Half/norm/format pack & unpack.
+    # Half/bfloat/norm/format pack & unpack.
     vir("F2F16", K_CUSTOM, enc_name="float_to_half_zext", arity=1, props=P_PURE),
     vir("PACK_HALF_2X16", K_CUSTOM, enc_name="pack_half_2x16", arity=2, props=P_PURE),
+    vir("F2BF", K_CUSTOM, enc_name="float_to_bfloat_zext", arity=1, props=P_PURE),
+    vir("PACK_BFLOAT_2X16", K_CUSTOM, enc_name="pack_bfloat_2x16", arity=2, props=P_PURE),
     vir("PACK_UNORM_2X16", K_CUSTOM, enc_name="pack_unorm_2x16", arity=2, props=P_PURE),
     vir("PACK_UNORM_4X8", K_CUSTOM, enc_name="pack_unorm_4x8", arity=4, props=P_PURE),
     vir("PACK_SNORM_2X16", K_CUSTOM, enc_name="pack_snorm_2x16", arity=2, props=P_PURE),

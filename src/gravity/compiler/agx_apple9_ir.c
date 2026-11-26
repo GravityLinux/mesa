@@ -6869,10 +6869,18 @@ pack_vir_instruction_body(const struct agx_apple9_vir_instr *instruction,
    }
    case AGX_APPLE9_VIR_F2F16:
    case AGX_APPLE9_VIR_PACK_HALF_2X16:
+   case AGX_APPLE9_VIR_F2BF:
+   case AGX_APPLE9_VIR_PACK_BFLOAT_2X16:
    case AGX_APPLE9_VIR_UNPACK_HALF: {
-      bool pair = instruction->op == AGX_APPLE9_VIR_PACK_HALF_2X16;
+      bool bfloat = instruction->op == AGX_APPLE9_VIR_F2BF ||
+                    instruction->op == AGX_APPLE9_VIR_PACK_BFLOAT_2X16;
+      bool pair = instruction->op == AGX_APPLE9_VIR_PACK_HALF_2X16 ||
+                  instruction->op == AGX_APPLE9_VIR_PACK_BFLOAT_2X16;
       bool widen = instruction->op == AGX_APPLE9_VIR_UNPACK_HALF;
-      enum agx_apple9_encoding encoding = pair ? AGX_APPLE9_ENC_PACK_HALF_2X16
+      enum agx_apple9_encoding encoding =
+         bfloat ? (pair ? AGX_APPLE9_ENC_PACK_BFLOAT_2X16
+                        : AGX_APPLE9_ENC_FLOAT_TO_BFLOAT_ZEXT)
+         : pair ? AGX_APPLE9_ENC_PACK_HALF_2X16
          : widen ? AGX_APPLE9_ENC_HALF_TO_FLOAT
                  : AGX_APPLE9_ENC_FLOAT_TO_HALF_ZEXT;
       unsigned dst = phys[instruction->dest];
@@ -6882,18 +6890,23 @@ pack_vir_instruction_body(const struct agx_apple9_vir_instr *instruction,
           instruction->immediate > (widen ? 1 : 0))
          return false;
 
-      /* Compact FALU conversion shares the scattered GPR map. A narrowing
-       * write changes just one destination half. Both halves are defined
-       * here: either two conversions or the native zero-extension companion.
-       * The paired form materializes pending sources before entering this
-       * sequence, since its two conversions have separate dependency fields. */
-      uint8_t bytes[12] = {0};
+      /* Compact/extended FALU conversion shares the scattered GPR map. A
+       * narrowing write changes just one destination half. Both halves are
+       * defined here: either two conversions or the native zero-extension
+       * companion. The paired form forbids src == dst via split_result. */
+      const unsigned part_len = bfloat ? 8 : 6;
+      uint8_t bytes[16] = {0};
       for (unsigned s = 0; s < (pair ? 2 : 1); ++s) {
          unsigned src = phys[instruction->src[s]];
          if (src >= AGX_APPLE9_GPR_COUNT || (pair && src == dst))
             return false;
-         uint8_t *part = bytes + 6 * s;
-         memcpy(part, (uint8_t[]){0x01, 0x01, 0x1c, 0x81, 0x00, 0x02}, 6);
+         uint8_t *part = bytes + part_len * s;
+         memcpy(part, (uint8_t[]){0x01, 0x01, 0x1c, 0x81,
+                                  bfloat ? 0x01 : 0x00, 0x02}, 6);
+         if (bfloat) {
+            part[6] = 0x40;
+            part[7] = 0x00;
+         }
          set_bits(part, 4, 4, dst & 15);
          set_bits(part, 22, 2, (dst >> 4) & 3);
          set_bits(part, 44, 1, dst >> 6);
@@ -6912,11 +6925,12 @@ pack_vir_instruction_body(const struct agx_apple9_vir_instr *instruction,
          }
       }
       if (!widen && !pair) {
-         bytes[6] = ((dst & 15) << 4) | 3;
-         bytes[8] = (dst >> 4) << 6;
-         bytes[9] = 1;
+         bytes[part_len] = ((dst & 15) << 4) | 3;
+         bytes[part_len + 2] = (dst >> 4) << 6;
+         bytes[part_len + 3] = 1;
       }
-      packed_init(packed, bytes, pair ? 12 : widen ? 6 : 10);
+      packed_init(packed, bytes,
+                  pair ? part_len * 2 : widen ? 6 : part_len + 4);
       return true;
    }
    case AGX_APPLE9_VIR_IMUL_WIDE:

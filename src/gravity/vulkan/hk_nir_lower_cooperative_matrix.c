@@ -107,6 +107,30 @@ store_cmat_src(nir_builder *b, nir_src dst, nir_def *val)
                    nir_component_mask(val->num_components));
 }
 
+static nir_def *
+convert_cmat_base_type(nir_builder *b, nir_def *src,
+                       enum glsl_base_type src_type,
+                       enum glsl_base_type dst_type)
+{
+   if (dst_type == src_type)
+      return src;
+
+   if (src_type == GLSL_TYPE_BFLOAT16) {
+      src = nir_bf2f(b, src);
+      return convert_cmat_base_type(b, src, GLSL_TYPE_FLOAT, dst_type);
+   }
+   if (dst_type == GLSL_TYPE_BFLOAT16) {
+      src = convert_cmat_base_type(b, src, src_type, GLSL_TYPE_FLOAT);
+      return nir_f2bf(b, src);
+   }
+
+   nir_op op = nir_type_conversion_op(
+      nir_get_nir_type_for_glsl_base_type(src_type),
+      nir_get_nir_type_for_glsl_base_type(dst_type),
+      nir_rounding_mode_undef);
+   return nir_build_alu1(b, op, src);
+}
+
 static enum agx_apple9_mma_type
 glsl_to_apple9_mma_type(enum glsl_base_type type)
 {
@@ -256,8 +280,12 @@ lower_cmat_instr(nir_builder *b, nir_instr *instr, struct hk_lower_cmat_ctx *ctx
       enum agx_apple9_mma_type ty_a = glsl_to_apple9_mma_type(a_desc.element_type);
       enum agx_apple9_mma_type ty_b = glsl_to_apple9_mma_type(b_desc.element_type);
       enum agx_apple9_mma_type ty_c = glsl_to_apple9_mma_type(c_desc.element_type);
+      /* Apple9 has no BF16-destination MMA encoding: accumulate in FP32 and
+       * round both lanes back to bfloat16 via native fadd.bfloat. */
       enum agx_apple9_mma_type ty_dst =
-         glsl_to_apple9_mma_type(dst_desc.element_type);
+         dst_desc.element_type == GLSL_TYPE_BFLOAT16
+            ? AGX_APPLE9_MMA_F32
+            : glsl_to_apple9_mma_type(dst_desc.element_type);
 
       nir_def *a = load_cmat_src(b, intr->src[1]);
       nir_def *b_mat = load_cmat_src(b, intr->src[2]);
@@ -277,6 +305,8 @@ lower_cmat_instr(nir_builder *b, nir_instr *instr, struct hk_lower_cmat_ctx *ctx
 
       if (dst_desc.element_type == GLSL_TYPE_FLOAT16)
          d = nir_unpack_bits(b, d, 16);
+      else if (dst_desc.element_type == GLSL_TYPE_BFLOAT16)
+         d = nir_f2bf(b, d);
 
       store_cmat_src(b, intr->src[0], d);
       nir_instr_remove(instr);
@@ -286,8 +316,13 @@ lower_cmat_instr(nir_builder *b, nir_instr *instr, struct hk_lower_cmat_ctx *ctx
    case nir_intrinsic_cmat_unary_op:
    case nir_intrinsic_cmat_binary_op:
    case nir_intrinsic_cmat_scalar_op: {
+      struct glsl_cmat_description desc = cmat_src_desc(intr->src[0]);
+      bool is_bf16 = desc.element_type == GLSL_TYPE_BFLOAT16;
       nir_def *a = load_cmat_src(b, intr->src[1]);
       b->fp_math_ctrl = nir_intrinsic_fp_math_ctrl(intr);
+
+      if (is_bf16)
+         a = nir_bf2f(b, a);
 
       nir_def *r;
       if (intr->intrinsic == nir_intrinsic_cmat_unary_op) {
@@ -296,8 +331,13 @@ lower_cmat_instr(nir_builder *b, nir_instr *instr, struct hk_lower_cmat_ctx *ctx
          nir_def *y = intr->intrinsic == nir_intrinsic_cmat_binary_op
                          ? load_cmat_src(b, intr->src[2])
                          : intr->src[2].ssa;
+         if (is_bf16)
+            y = nir_bf2f(b, y);
          r = nir_build_alu2(b, nir_intrinsic_alu_op(intr), a, y);
       }
+
+      if (is_bf16)
+         r = nir_f2bf(b, r);
 
       b->fp_math_ctrl = nir_fp_fast_math;
       store_cmat_src(b, intr->src[0], r);
@@ -318,11 +358,8 @@ lower_cmat_instr(nir_builder *b, nir_instr *instr, struct hk_lower_cmat_ctx *ctx
 
       if (dst.element_type != src.element_type) {
          b->fp_math_ctrl = nir_intrinsic_fp_math_ctrl(intr);
-         nir_op op = nir_type_conversion_op(
-            nir_get_nir_type_for_glsl_base_type(src.element_type),
-            nir_get_nir_type_for_glsl_base_type(dst.element_type),
-            nir_rounding_mode_undef);
-         ret = nir_build_alu1(b, op, ret);
+         ret = convert_cmat_base_type(b, ret, src.element_type,
+                                      dst.element_type);
          b->fp_math_ctrl = nir_fp_fast_math;
       }
 

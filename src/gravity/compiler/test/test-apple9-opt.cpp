@@ -550,6 +550,80 @@ TEST(Apple9Packer, NativeHalfPairDefinesBothHalvesAndRetainsRepeatedInput)
    EXPECT_FALSE(agx_apple9_pack_vir_instruction(&I, phys, &packed, &reason));
 }
 
+TEST(Apple9Packer, NativeBFloatConversionAndPairEncoding)
+{
+   const char *reason = nullptr;
+   agx_apple9_packed_instruction packed;
+
+   /* Single f2bf zext: r2l.bfloat = fadd(r0, -0.0), wait slot 6, then mov r2h, 0. */
+   {
+      uint8_t phys[] = {2, 0};
+      agx_apple9_vir_instr I = {};
+      I.op = AGX_APPLE9_VIR_F2BF;
+      I.encoding = AGX_APPLE9_ENC_FLOAT_TO_BFLOAT_ZEXT;
+      I.dest = 0; I.src[0] = 1; I.nr_srcs = 1;
+      I.scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_6;
+      ASSERT_TRUE(agx_apple9_pack_vir_instruction(&I, phys, &packed, &reason)) << reason;
+      const uint8_t expected[] = {0x21, 0x01, 0x1c, 0x81, 0x01, 0x02, 0x40, 0x80,
+                                  0x23, 0x00, 0x00, 0x01};
+      ASSERT_EQ(packed.length, sizeof(expected));
+      EXPECT_EQ(memcmp(packed.bytes, expected, sizeof(expected)), 0);
+   }
+
+   /* Paired pack_bfloat_2x16: r2l = f2bf(r0), r2h = f2bf(r1). */
+   {
+      uint8_t phys[] = {2, 0, 1};
+      agx_apple9_vir_instr I = {};
+      I.op = AGX_APPLE9_VIR_PACK_BFLOAT_2X16;
+      I.encoding = AGX_APPLE9_ENC_PACK_BFLOAT_2X16;
+      I.dest = 0; I.src[0] = 1; I.src[1] = 2; I.nr_srcs = 2;
+      ASSERT_TRUE(agx_apple9_pack_vir_instruction(&I, phys, &packed, &reason)) << reason;
+      const uint8_t expected[] = {0x21, 0x01, 0x1c, 0x81, 0x01, 0x02, 0x40, 0x00,
+                                  0x21, 0x03, 0x1c, 0x81, 0x05, 0x02, 0x40, 0x00};
+      ASSERT_EQ(packed.length, sizeof(expected));
+      EXPECT_EQ(memcmp(packed.bytes, expected, sizeof(expected)), 0);
+      phys[1] = 2;
+      EXPECT_FALSE(agx_apple9_pack_vir_instruction(&I, phys, &packed, &reason));
+   }
+}
+
+TEST(Apple9Compiler, NativeBFloatPairAndRoundtripReachOrdinaryNir)
+{
+   /* Exercise NIR -> VIR -> RA -> machine packing for packed f2bf pairs
+    * (with the high-half input coming from an async SSBO load so scoreboard
+    * wait folding and split_result RA are covered) plus standalone f2bf/bf2f. */
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+      &agx_nir_options, "native_bfloat_pair");
+   b.shader->info.workgroup_size[0] = 32;
+   b.shader->info.workgroup_size[1] = b.shader->info.workgroup_size[2] = 1;
+   b.shader->info.num_ssbos = 2;
+   auto lo = nir_fadd_imm(&b, nir_u2f32(&b, nir_channel(&b, nir_load_local_invocation_id(&b), 0)), 1.5);
+   auto hi = nir_load_ssbo(&b, 1, 32, nir_imm_int(&b, 1),
+                           nir_imm_int(&b, 0), .access = ACCESS_NON_WRITEABLE, .align_mul = 4);
+   auto lo_bf = nir_f2bf(&b, lo);
+   auto hi_bf = nir_f2bf(&b, hi);
+   auto packed = nir_ior(&b, nir_u2u32(&b, lo_bf),
+                         nir_ishl_imm(&b, nir_u2u32(&b, hi_bf), 16));
+   auto rt = nir_bf2f(&b, hi_bf);
+   nir_store_ssbo(&b, nir_vec2(&b, packed, rt), nir_imm_int(&b, 0),
+                  nir_imm_int(&b, 0), .align_mul = 8);
+   agx_shader_part compiled = {};
+   const char *reason = nullptr;
+   ASSERT_TRUE(agx_compile_apple9_tiny(b.shader, &compiled, nullptr, &reason))
+      << (reason ?: "");
+   /* Expect two 8B fadd.bfloat instructions (byte 3 == 0x81, byte 6 == 0x40). */
+   const auto *code = static_cast<const uint8_t *>(compiled.binary);
+   unsigned bfloat_ops = 0;
+   for (unsigned i = 0; i + 8 <= compiled.info.main_size; i += 2) {
+      if ((code[i] & 0x0f) == 0x01 && code[i + 3] == 0x81 &&
+          (code[i + 4] & 0x01) == 0x01 && code[i + 6] == 0x40)
+         ++bfloat_ops;
+   }
+   EXPECT_GE(bfloat_ops, 2u);
+   free(compiled.binary);
+   ralloc_free(b.shader);
+}
+
 TEST(Apple9Packer, WideMultiplyRequiresAlignedAdjacentProductWords)
 {
    uint8_t phys[] = {94,95,64,80};

@@ -158,18 +158,18 @@ advertised_properties(void)
    uint32_t count = 0;
    CHECK(hk_GetPhysicalDeviceCooperativeMatrixPropertiesKHR(handle, &count, NULL) ==
          VK_SUCCESS);
-   CHECK(count == 8);
+   CHECK(count == 14);
 
-   VkCooperativeMatrixPropertiesKHR props[8] = {0};
-   for (unsigned i = 0; i < 8; ++i)
+   VkCooperativeMatrixPropertiesKHR props[14] = {0};
+   for (unsigned i = 0; i < 14; ++i)
       props[i].sType = VK_STRUCTURE_TYPE_COOPERATIVE_MATRIX_PROPERTIES_KHR;
    CHECK(hk_GetPhysicalDeviceCooperativeMatrixPropertiesKHR(handle, &count, props) ==
          VK_SUCCESS);
-   CHECK(count == 8);
-   for (unsigned i = 0; i < 8; ++i) {
+   CHECK(count == 14);
+   for (unsigned i = 0; i < 14; ++i) {
       CHECK(props[i].scope == VK_SCOPE_SUBGROUP_KHR);
       CHECK(props[i].saturatingAccumulation == VK_FALSE);
-      unsigned dim = i < 4 ? 8 : 16;
+      unsigned dim = i < 7 ? 8 : 16;
       CHECK(props[i].MSize == dim && props[i].NSize == dim && props[i].KSize == dim);
    }
    return true;
@@ -373,6 +373,95 @@ large_64bit_stride_no_wrap(void)
    return true;
 }
 
+static bool
+bfloat16_muladd_and_convert(void)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                              &agx_nir_options, "coop_matrix_bf16");
+   b.shader->info.cs.has_cooperative_matrix = true;
+   b.shader->info.workgroup_size[0] = 32;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[2] = 1;
+
+   struct glsl_cmat_description desc_a = {
+      .element_type = GLSL_TYPE_BFLOAT16,
+      .scope = SCOPE_SUBGROUP,
+      .rows = 8, .cols = 8,
+      .use = GLSL_CMAT_USE_A,
+   };
+   struct glsl_cmat_description desc_b = desc_a;
+   desc_b.use = GLSL_CMAT_USE_B;
+   struct glsl_cmat_description desc_c = desc_a;
+   desc_c.use = GLSL_CMAT_USE_ACCUMULATOR;
+   struct glsl_cmat_description desc_f16 = desc_c;
+   desc_f16.element_type = GLSL_TYPE_FLOAT16;
+
+   nir_variable *va =
+      nir_local_variable_create(b.impl, glsl_cmat_type(&desc_a), "a");
+   nir_variable *vb =
+      nir_local_variable_create(b.impl, glsl_cmat_type(&desc_b), "b");
+   nir_variable *vc =
+      nir_local_variable_create(b.impl, glsl_cmat_type(&desc_c), "c");
+   nir_variable *vd =
+      nir_local_variable_create(b.impl, glsl_cmat_type(&desc_c), "d");
+   nir_variable *vf =
+      nir_local_variable_create(b.impl, glsl_cmat_type(&desc_f16), "f");
+
+   nir_deref_instr *ptr = nir_build_deref_cast(
+      &b, nir_imm_int64(&b, 0x200000), nir_var_mem_global,
+      glsl_scalar_type(GLSL_TYPE_BFLOAT16), 2);
+   nir_cmat_load(&b, &nir_build_deref_var(&b, va)->def, &ptr->def,
+                 nir_imm_int(&b, 8), .matrix_layout = GLSL_MATRIX_LAYOUT_ROW_MAJOR);
+   nir_cmat_load(&b, &nir_build_deref_var(&b, vb)->def, &ptr->def,
+                 nir_imm_int(&b, 8), .matrix_layout = GLSL_MATRIX_LAYOUT_ROW_MAJOR);
+   nir_cmat_load(&b, &nir_build_deref_var(&b, vc)->def, &ptr->def,
+                 nir_imm_int(&b, 8), .matrix_layout = GLSL_MATRIX_LAYOUT_ROW_MAJOR);
+   nir_cmat_muladd(&b, &nir_build_deref_var(&b, vd)->def,
+                   &nir_build_deref_var(&b, va)->def,
+                   &nir_build_deref_var(&b, vb)->def,
+                   &nir_build_deref_var(&b, vc)->def,
+                   .cmat_signed_mask = 0);
+   nir_cmat_convert(&b, &nir_build_deref_var(&b, vf)->def,
+                    &nir_build_deref_var(&b, vd)->def);
+   nir_cmat_convert(&b, &nir_build_deref_var(&b, vd)->def,
+                    &nir_build_deref_var(&b, vf)->def);
+   nir_cmat_store(&b, &ptr->def, &nir_build_deref_var(&b, vd)->def,
+                  nir_imm_int(&b, 8), .matrix_layout = GLSL_MATRIX_LAYOUT_ROW_MAJOR);
+
+   CHECK(hk_nir_lower_cooperative_matrix(b.shader));
+   nir_validate_shader(b.shader, "coop_matrix_bf16");
+
+   unsigned mma_bf16 = 0, f2bf_cnt = 0, bf2f_cnt = 0;
+   nir_foreach_block(block, b.impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type == nir_instr_type_intrinsic) {
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic == nir_intrinsic_cmat_muladd_agx) {
+               uint32_t flags = nir_intrinsic_flags(intr);
+               CHECK(agx_apple9_mma_src_type(flags, 0) == AGX_APPLE9_MMA_BF16);
+               CHECK(agx_apple9_mma_src_type(flags, 1) == AGX_APPLE9_MMA_BF16);
+               CHECK(agx_apple9_mma_src_type(flags, 2) == AGX_APPLE9_MMA_BF16);
+               CHECK(agx_apple9_mma_dst_type(flags) == AGX_APPLE9_MMA_F32);
+               CHECK(intr->def.num_components == 2);
+               ++mma_bf16;
+            }
+         } else if (instr->type == nir_instr_type_alu) {
+            nir_alu_instr *alu = nir_instr_as_alu(instr);
+            if (alu->op == nir_op_f2bf)
+               ++f2bf_cnt;
+            else if (alu->op == nir_op_bf2f)
+               ++bf2f_cnt;
+         }
+      }
+   }
+   CHECK(mma_bf16 == 1);
+   CHECK(f2bf_cnt == 2);
+   CHECK(bf2f_cnt == 1);
+
+   ralloc_free(b.shader);
+   return true;
+}
+
 int
 main(void)
 {
@@ -380,7 +469,8 @@ main(void)
    bool ok = struct_wrapped_16x16_mixed_and_volatile() &&
              advertised_properties() &&
              unused_volatile_load_and_dead_16x16_local() &&
-             large_64bit_stride_no_wrap();
+             large_64bit_stride_no_wrap() &&
+             bfloat16_muladd_and_convert();
    glsl_type_singleton_decref();
    return ok ? 0 : 1;
 }
