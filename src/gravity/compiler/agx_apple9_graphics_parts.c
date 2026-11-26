@@ -1041,7 +1041,10 @@ agx_compile_apple9_fragment_epilog_key(
          .io_semantics = {.location = FRAG_RESULT_DATA0 + rt, .num_slots = 1});
    }
 
-   bool preserves_color = false;
+   /* Early-Z alpha-to-coverage and early-Z discard mask tile stores instead of
+    * emitting a late sample demote, so omitted samples must preserve existing
+    * tilebuffer color via ordered tile access. */
+   bool preserves_color = a2c_mask != NULL || (early_z && loaded_killed != NULL);
    for (unsigned rt = 0; rt < nr_targets; ++rt) {
       if (blend[rt].color_attachment_unused) {
          preserves_color |= blend[rt].format != PIPE_FORMAT_NONE;

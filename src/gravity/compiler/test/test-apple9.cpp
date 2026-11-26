@@ -17199,6 +17199,7 @@ TEST(Apple9Compiler, EarlyTestAlphaToCoverageMasksAllTargetsBeforeRemapping)
       ASSERT_TRUE(agx_compile_apple9_fragment_epilog_key(&ekey, &ep_out, &reason))
          << (reason ?: "");
       EXPECT_FALSE(ep_out.info.apple9_uses_discard);
+      EXPECT_TRUE(ep_out.info.apple9_reads_tile);
       std::vector<std::pair<uint8_t, uint8_t>> stores;
       find_tile_stores(ep_out, stores);
       ASSERT_EQ(stores.size(), 2u);

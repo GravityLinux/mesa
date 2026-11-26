@@ -1842,12 +1842,8 @@ clear_attachment_as_image(struct hk_cmd_buffer *cmd,
    if (!att->clear || !view || !(view->vk.aspects & aspect))
       return;
 
-   const uint32_t layer_count = render->view_mask
-                                   ? util_last_bit(render->view_mask)
-                                   : render->layer_count;
-
-   const VkImageSubresourceRange range = {
-      .layerCount = layer_count,
+   VkImageSubresourceRange range = {
+      .layerCount = render->layer_count,
       .levelCount = 1,
       .baseArrayLayer = view->vk.base_array_layer,
       .baseMipLevel = view->vk.base_mip_level,
@@ -1864,6 +1860,24 @@ clear_attachment_as_image(struct hk_cmd_buffer *cmd,
    }
 
    struct hk_image *image = container_of(view->vk.image, struct hk_image, vk);
+   if (render->view_mask) {
+      uint32_t remaining = render->view_mask;
+      while (remaining) {
+         unsigned start = ffs(remaining) - 1;
+         unsigned count = 0;
+         while (start + count < 32 &&
+                (remaining & BITFIELD_BIT(start + count))) {
+            remaining &= ~BITFIELD_BIT(start + count);
+            count++;
+         }
+         range.baseArrayLayer = view->vk.base_array_layer + start;
+         range.layerCount = count;
+         hk_clear_image(cmd, image, vk_format_to_pipe_format(format),
+                        att->clear_colour, &range, false /* partially clear 3D */);
+      }
+      return;
+   }
+
    hk_clear_image(cmd, image, vk_format_to_pipe_format(format),
                   att->clear_colour, &range, false /* partially clear 3D */);
 }

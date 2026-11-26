@@ -110,6 +110,7 @@ void hk_apple9_write_primitive_id(nir_shader *s);
 bool hk_apple9_polygon_point_budget(const nir_shader *last,
                                     const nir_shader *fs,
                                     uint64_t reserved, unsigned *face_slot);
+void hk_lower_multiview(nir_shader *nir, bool preserve_existing);
 void hk_lower_nir(struct hk_device *dev, nir_shader *nir,
                   const struct vk_pipeline_robustness_state *rs,
                   bool is_multiview, uint32_t set_layout_count,

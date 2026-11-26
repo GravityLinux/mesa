@@ -509,7 +509,10 @@ hk_hash_graphics_state(struct vk_physical_device *device,
    }
 
    if (state && state->mv &&
-       (stages & (VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT |
+       (stages & (VK_SHADER_STAGE_VERTEX_BIT |
+                  VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT |
+                  VK_SHADER_STAGE_GEOMETRY_BIT |
+                  VK_SHADER_STAGE_FRAGMENT_BIT |
                   VK_SHADER_STAGE_MESH_BIT_EXT))) {
       const bool is_multiview = state->mv->view_mask != 0;
       _mesa_blake3_update(&blake3_ctx, &is_multiview, sizeof(is_multiview));
@@ -603,6 +606,16 @@ hk_compile_shaders_timed(struct vk_device *vk_dev, uint32_t shader_count,
    struct hk_device *dev = container_of(vk_dev, struct hk_device, vk);
    nir_shader *shaders[shader_count];
 
+   mesa_shader_stage last_prerast = MESA_SHADER_NONE;
+   for (uint32_t i = 0; i < shader_count; i++) {
+      if (infos[i].stage == MESA_SHADER_VERTEX ||
+          infos[i].stage == MESA_SHADER_TESS_EVAL ||
+          infos[i].stage == MESA_SHADER_GEOMETRY)
+         last_prerast = MAX2(last_prerast, (int)infos[i].stage);
+      else if (infos[i].stage == MESA_SHADER_MESH)
+         last_prerast = MESA_SHADER_MESH;
+   }
+
    /* Lower shaders, notably lowering I/O. This is a prerequisite for
     * intershader optimization.
     */
@@ -614,10 +627,31 @@ hk_compile_shaders_timed(struct vk_device *vk_dev, uint32_t shader_count,
          infos[i].robustness = &dev->vk.robustness_state;
 
       const struct vk_shader_compile_info *info = &infos[i];
-      /* TODO: Multiview with ESO */
-      const bool is_multiview = state && state->mv->view_mask != 0;
+      /* For pipelines, multiview is known statically from state->mv. For
+       * shader objects (state == NULL), root.draw.view_index is 0 when
+       * view_mask == 0 and view_idx during multiview passes, so every ESO
+       * stage that may act as the last pre-rasterization stage emits
+       * VARYING_SLOT_LAYER = view_index (unless it already writes gl_Layer).
+       * ESO fragment input attachments read nir_load_layer_id, which matches
+       * both non-multiview gl_Layer and multiview view_index. */
+      const bool is_multiview = state && state->mv && state->mv->view_mask != 0;
+      const bool eso_may_be_last_prerast =
+         !state &&
+         (info->stage == MESA_SHADER_GEOMETRY ||
+          (info->stage == MESA_SHADER_TESS_EVAL &&
+           info->next_stage_mask != VK_SHADER_STAGE_GEOMETRY_BIT) ||
+          (info->stage == MESA_SHADER_VERTEX &&
+           (!info->next_stage_mask ||
+            (info->next_stage_mask & VK_SHADER_STAGE_FRAGMENT_BIT))));
+      const bool lower_mv_layer =
+         (is_multiview && info->stage == last_prerast &&
+          info->stage != MESA_SHADER_MESH) ||
+         eso_may_be_last_prerast;
       enum hk_feature_key hk_features = hk_make_feature_key(features);
       nir_shader *nir = info->nir;
+
+      if (lower_mv_layer)
+         hk_lower_multiview(nir, state == NULL /* preserve_existing */);
 
       hk_lower_nir(dev, nir, info->robustness, is_multiview,
                    info->set_layout_count, info->set_layouts, hk_features);

@@ -1883,32 +1883,51 @@ glsl_type_size(const struct glsl_type *type, bool bindless)
  * The "proper" implementation on AGX would use vertex amplification, but a
  * MacBook is not a VR headset.
  */
-static void
-hk_lower_multiview(nir_shader *nir)
+void
+hk_lower_multiview(nir_shader *nir, bool preserve_existing)
 {
-   /* If there's an existing layer ID write, ignore it. This avoids validation
-    * splat with vk_meta.
+   /* If there's an existing layer ID write, ignore it for explicit multiview
+    * pipelines (this avoids validation splat with vk_meta), but preserve it
+    * for shader objects (ESO) which may also be bound in non-multiview
+    * layered render passes.
     */
    nir_variable *existing = nir_find_variable_with_location(
       nir, nir_var_shader_out, VARYING_SLOT_LAYER);
 
    if (existing) {
+      if (preserve_existing)
+         return;
       existing->data.mode = nir_var_shader_temp;
       existing->data.location = 0;
       nir_fixup_deref_modes(nir);
    }
 
-   /* Now write the view index as the layer */
-   nir_builder b =
-      nir_builder_at(nir_after_impl(nir_shader_get_entrypoint(nir)));
-
    nir_variable *layer =
       nir_variable_create(nir, nir_var_shader_out, glsl_uint_type(), NULL);
-
    layer->data.location = VARYING_SLOT_LAYER;
 
-   nir_store_var(&b, layer, nir_load_view_index(&b), nir_component_mask(1));
-   b.shader->info.outputs_written |= VARYING_BIT_LAYER;
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   if (nir->info.stage == MESA_SHADER_GEOMETRY) {
+      nir_builder b = nir_builder_create(impl);
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr_safe(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic == nir_intrinsic_emit_vertex ||
+                intr->intrinsic == nir_intrinsic_emit_vertex_with_counter) {
+               b.cursor = nir_before_instr(instr);
+               nir_store_var(&b, layer, nir_load_view_index(&b),
+                             nir_component_mask(1));
+            }
+         }
+      }
+   } else {
+      /* Now write the view index as the layer */
+      nir_builder b = nir_builder_at(nir_after_impl(impl));
+      nir_store_var(&b, layer, nir_load_view_index(&b), nir_component_mask(1));
+   }
+   nir->info.outputs_written |= VARYING_BIT_LAYER;
 }
 
 static nir_def *
@@ -3590,12 +3609,6 @@ hk_lower_nir(struct hk_device *dev, nir_shader *nir,
       NIR_PASS(_, nir, nir_shader_tex_pass, lower_subpass_dim, nir_metadata_all,
                NULL);
       NIR_PASS(_, nir, nir_lower_wpos_center);
-   }
-
-   /* XXX: should be last geometry stage, how do I get to that? */
-   if (nir->info.stage == MESA_SHADER_VERTEX) {
-      if (is_multiview)
-         hk_lower_multiview(nir);
    }
 
    if (nir->info.stage == MESA_SHADER_TESS_EVAL) {
