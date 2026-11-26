@@ -2,6 +2,7 @@
  * SPDX-License-Identifier: MIT
  */
 #include "agx_apple9_ir.h"
+#include "agx_apple9_builder.h"
 #include "agx_apple9_mesh.h"
 #include "agx_apple9_mesh_encoding.h"
 #include "agx_compile_apple9.h"
@@ -283,7 +284,7 @@ TEST(Apple9MeshIR, AllocationPreservesReadClearAndTupleInputsUsedLater)
             ASSERT_TRUE(agx_apple9_vir_emit_side_effect(
                &p, AGX_APPLE9_VIR_WORKGROUP_BARRIER,
                AGX_APPLE9_ENC_WORKGROUP_BARRIER, nullptr, 0, 0));
-            ASSERT_TRUE(agx_apple9_vir_emit_mesh_control(&p, values[0],
+            ASSERT_TRUE(a9_mesh_control(&p, values[0],
                                                          values[1], true));
             p.instructions[p.instruction_count - 1]->src_hi_mask = high;
             const auto *control = p.instructions[p.instruction_count - 1];
@@ -300,9 +301,9 @@ TEST(Apple9MeshIR, AllocationPreservesReadClearAndTupleInputsUsedLater)
                                                  AGX_APPLE9_OPERAND_SRC1)
                             ->flags & AGX_APPLE9_OPERAND_CLOBBER);
             uint32_t pair[] = {values[2], values[3]};
-            ASSERT_TRUE(agx_apple9_vir_emit_mesh_submit(&p, pair, true, true));
+            ASSERT_TRUE(a9_mesh_submit(&p, pair, true, true));
             uint32_t scalar[] = {values[1], zero};
-            ASSERT_TRUE(agx_apple9_vir_emit_mesh_submit(&p, scalar, false, false));
+            ASSERT_TRUE(a9_mesh_submit(&p, scalar, false, false));
             ASSERT_TRUE(agx_apple9_vir_emit_side_effect(
                &p, AGX_APPLE9_VIR_STORE_UNIFORM, AGX_APPLE9_ENC_STORE_UNIFORM,
                &zero, 1, values.size()));
@@ -431,7 +432,7 @@ TEST(Apple9MeshIR, CountOnlyProducerSurvivesAndDrainsInputs)
    };
    auto count = agx_apple9_vir_emit_device_load(&p, 0, zero, &load);
    auto auxiliary = agx_apple9_vir_emit_device_load(&p, 1, zero, &load);
-   ASSERT_TRUE(agx_apple9_vir_emit_mesh_control(&p, count, auxiliary, true));
+   ASSERT_TRUE(a9_mesh_control(&p, count, auxiliary, true));
    const char *reason = nullptr;
    ASSERT_TRUE(agx_apple9_allocate_shared(&p, b.shader, &reason)) << reason;
    unsigned controls = 0, pending = 0;
@@ -487,7 +488,7 @@ TEST(Apple9MeshIR, SubmitsDrainIndependentProducers)
             values.push_back(agx_apple9_vir_emit_device_load(
                &p, i + 1, zero, &contract));
          uint32_t pair[] = {one, zero};
-         ASSERT_TRUE(agx_apple9_vir_emit_mesh_submit(&p, pair, channel, false));
+         ASSERT_TRUE(a9_mesh_submit(&p, pair, channel, false));
          for (unsigned i = 0; i < count; ++i)
             ASSERT_TRUE(agx_apple9_vir_emit_side_effect(
                &p, AGX_APPLE9_VIR_STORE_UNIFORM, AGX_APPLE9_ENC_STORE_UNIFORM,
@@ -566,7 +567,7 @@ TEST(Apple9MeshIR, ConsumedLoadDoesNotCreateASubmitWait)
       auto value = agx_apple9_vir_emit(
          &p, AGX_APPLE9_VIR_IXOR, AGX_APPLE9_ENC_LOGIC_EXTENDED, src, 2, 0);
       uint32_t pair[] = {value, zero};
-      ASSERT_TRUE(agx_apple9_vir_emit_mesh_submit(&p, pair, channel, false));
+      ASSERT_TRUE(a9_mesh_submit(&p, pair, channel, false));
       ASSERT_TRUE(agx_apple9_vir_emit_side_effect(
          &p, AGX_APPLE9_VIR_STORE_UNIFORM, AGX_APPLE9_ENC_STORE_UNIFORM,
          &loaded, 1, 0));
@@ -712,7 +713,7 @@ protected:
    void control()
    {
       auto count = imm(1), auxiliary = imm(3);
-      ASSERT_TRUE(agx_apple9_vir_emit_mesh_control(&p, count, auxiliary, true));
+      ASSERT_TRUE(a9_mesh_control(&p, count, auxiliary, true));
    }
 
    void fence()
@@ -731,7 +732,7 @@ protected:
    void submit(bool channel)
    {
       uint32_t pair[] = {imm(3), imm(0)};
-      ASSERT_TRUE(agx_apple9_vir_emit_mesh_submit(&p, pair, channel, false));
+      ASSERT_TRUE(a9_mesh_submit(&p, pair, channel, false));
    }
 
    void allocate(unsigned expected_waits)
@@ -1256,7 +1257,7 @@ TEST(Apple9MeshIR, AuxiliaryClassRetainsLiveValueAndDetectsClobberMutation)
    };
    auto a = agx_apple9_vir_emit_device_load(&p, 0, zero, &load);
    auto v = agx_apple9_vir_emit_device_load(&p, 1, zero, &load);
-   ASSERT_TRUE(agx_apple9_vir_emit_mesh_control(&p, a, v, true));
+   ASSERT_TRUE(a9_mesh_control(&p, a, v, true));
    ASSERT_TRUE(agx_apple9_vir_emit_side_effect(
       &p, AGX_APPLE9_VIR_STORE_UNIFORM, AGX_APPLE9_ENC_STORE_UNIFORM, &v, 1, 0));
    const char *reason = nullptr;
@@ -1818,7 +1819,7 @@ TEST(Apple9MemEncoding, FullDimensionMinLodClampModes)
    uint32_t grad_srcs[10];
    for (unsigned i = 0; i < 10; ++i)
       grad_srcs[i] = zero;
-   uint32_t res = agx_apple9_vir_emit_texture_grad(&p, grad_srcs, 0, 0, 3,
+   uint32_t res = a9_emit_tex_grad(&p, grad_srcs, 0, 0, 3,
                                                    false, true);
    ASSERT_NE(res, AGX_APPLE9_VREG_INVALID);
    const agx_apple9_vir_instr *params = p.instructions[p.instruction_count - 2];

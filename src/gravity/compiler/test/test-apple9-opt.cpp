@@ -2,6 +2,7 @@
  * SPDX-License-Identifier: MIT
  */
 #include "agx_apple9_ir.h"
+#include "agx_apple9_builder.h"
 #include "agx_compile_apple9.h"
 #include "compiler/nir/nir_builder.h"
 #include <gtest/gtest.h>
@@ -486,9 +487,9 @@ TEST_F(Apple9Optimization, SaturationIsPartOfTheExpressionIdentity)
 TEST_F(Apple9Optimization, RewritesBothProductWordsButKeepsSignedness)
 {
    uint32_t src[] = {agx_apple9_vir_input(&p, 4), agx_apple9_vir_input(&p, 5)};
-   auto first = agx_apple9_vir_emit_mul_wide(&p, src, false);
-   auto same = agx_apple9_vir_emit_mul_wide(&p, src, false);
-   auto signed_product = agx_apple9_vir_emit_mul_wide(&p, src, true);
+   auto first = a9_tuple(&p, AGX_APPLE9_VIR_IMUL_WIDE, AGX_APPLE9_ENC_INT_MUL_WIDE, 2, src, 2, false);
+   auto same = a9_tuple(&p, AGX_APPLE9_VIR_IMUL_WIDE, AGX_APPLE9_ENC_INT_MUL_WIDE, 2, src, 2, false);
+   auto signed_product = a9_tuple(&p, AGX_APPLE9_VIR_IMUL_WIDE, AGX_APPLE9_ENC_INT_MUL_WIDE, 2, src, 2, true);
    auto low = add(first, same);
    auto high = add(same + 1, signed_product + 1);
    p.output = same + 1;
@@ -1014,7 +1015,7 @@ TEST(Apple9Compiler, IntegerPreambleStoresFuseWithoutAllocatingUniformGprs)
       for (unsigned i = 0; i < 3; ++i)
          src[i] = agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_GET_SR, AGX_APPLE9_ENC_GET_SR, nullptr, 0, 0x10a0 + (i));
       bool wide = op == AGX_APPLE9_VIR_IMUL_WIDE;
-      auto value = wide ? agx_apple9_vir_emit_mul_wide(&p, src, true)
+      auto value = wide ? a9_tuple(&p, AGX_APPLE9_VIR_IMUL_WIDE, AGX_APPLE9_ENC_INT_MUL_WIDE, 2, src, 2, true)
          : agx_apple9_vir_emit(&p, op,
               op == AGX_APPLE9_VIR_IMAD ? AGX_APPLE9_ENC_INT_MAD_EXTENDED
                                        : AGX_APPLE9_ENC_INT_ADD_EXTENDED,
@@ -1481,10 +1482,10 @@ TEST_F(Apple9Optimization, CseDeduplicatesIterAndCubeRespectingControlFlow)
    auto it1 = agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_ITER, AGX_APPLE9_ENC_ITER,
                                   nullptr, 0, 0);
    /* Duplicate VIR_CUBE (both 2-comp imm=0 and 1-comp imm=1) CSE in-block. */
-   auto c0a = agx_apple9_vir_emit_cube(&p, xyz, 0);
-   auto c0b = agx_apple9_vir_emit_cube(&p, xyz, 0);
-   auto c1a = agx_apple9_vir_emit_cube(&p, xyz, 1);
-   auto c1b = agx_apple9_vir_emit_cube(&p, xyz, 1);
+   auto c0a = a9_tuple(&p, AGX_APPLE9_VIR_CUBE, AGX_APPLE9_ENC_CUBE, 2, xyz, 3, 0);
+   auto c0b = a9_tuple(&p, AGX_APPLE9_VIR_CUBE, AGX_APPLE9_ENC_CUBE, 2, xyz, 3, 0);
+   auto c1a = a9_alu3(&p, AGX_APPLE9_VIR_CUBE, AGX_APPLE9_ENC_CUBE, xyz[0], xyz[1], xyz[2], 1);
+   auto c1b = a9_alu3(&p, AGX_APPLE9_VIR_CUBE, AGX_APPLE9_ENC_CUBE, xyz[0], xyz[1], xyz[2], 1);
 
    uint32_t s_it[] = {it0, it1};
    auto sum_it = agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_FADD,
@@ -1500,7 +1501,7 @@ TEST_F(Apple9Optimization, CseDeduplicatesIterAndCubeRespectingControlFlow)
       AGX_APPLE9_ENC_EXEC_MASK_PUSH, nullptr, 0, AGX_APPLE9_EXEC_MASK_SOURCE(0)));
    auto it_after = agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_ITER,
                                        AGX_APPLE9_ENC_ITER, nullptr, 0, 0);
-   auto c1_after = agx_apple9_vir_emit_cube(&p, xyz, 1);
+   auto c1_after = a9_alu3(&p, AGX_APPLE9_VIR_CUBE, AGX_APPLE9_ENC_CUBE, xyz[0], xyz[1], xyz[2], 1);
    uint32_t s_cf[] = {it_after, c1_after};
    auto sum_cf = agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_FADD,
                                      AGX_APPLE9_ENC_FLOAT2_COMPACT, s_cf, 2, 0);

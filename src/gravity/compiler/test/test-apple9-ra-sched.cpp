@@ -11,6 +11,7 @@
 extern "C" {
 #include "agx_apple9_ir_priv.h"
 }
+#include "agx_apple9_builder.h"
 #include "apple9_ra_assign.h"
 #include "apple9_ra_pcopy.h"
 #include "apple9_ra_sched.h"
@@ -638,7 +639,7 @@ TEST(Apple9RaLiveness, SkipsPublicationsInlineUniformsAndUnreachableBlocks)
    agx_apple9_vir_instr *use_ins = p.instructions[p.instruction_count - 1];
 
    agx_apple9_block_begin(&p, inf);
-   ASSERT_TRUE(agx_apple9_vir_emit_branch(&p, AGX_APPLE9_VIR_JMP_EXEC_ANY,
+   ASSERT_TRUE(a9_branch(&p, AGX_APPLE9_VIR_JMP_EXEC_ANY,
                                           AGX_APPLE9_ENC_JMP_EXEC_ANY, inf));
 
    agx_apple9_block_begin(&p, synth);
@@ -855,7 +856,7 @@ TEST(Apple9RaPressureSchedule, PreservesMemoryBarrierTileAtomicAndCfOrder)
    agx_apple9_vir_instr *final_st = p.instructions[p.instruction_count - 1];
 
    /* Pinned CF instruction at tail must stay last. */
-   ASSERT_TRUE(agx_apple9_vir_emit_branch(&p, AGX_APPLE9_VIR_JMP_EXEC_NONE,
+   ASSERT_TRUE(a9_branch(&p, AGX_APPLE9_VIR_JMP_EXEC_NONE,
                                           AGX_APPLE9_ENC_JMP_EXEC_NONE, b1));
    agx_apple9_vir_instr *jmp = p.instructions[p.instruction_count - 1];
 
@@ -2019,7 +2020,7 @@ TEST(Apple9RaSched, CollectDoesNotRetireTexturePublicationOnUnrelatedLane)
     * (tex.x). The publication must remain live through instruction 4 (lane 1
     * consumer), NOT retire early at instruction 3 (lane 0 consumer). */
    uint32_t gsrc[6] = {u, v, du, dv, du, dv};
-   uint32_t tex = agx_apple9_vir_emit_texture_grad(&p, gsrc, 0, 0, 0, false, false);
+   uint32_t tex = a9_emit_tex_grad(&p, gsrc, 0, 0, 0, false, false);
    ASSERT_NE(tex, AGX_APPLE9_VREG_INVALID);
 
    uint32_t csrc[2] = {unrelated, tex};
@@ -2060,7 +2061,7 @@ TEST(Apple9RaSched, CollectDoesNotRetireTexturePublicationOnUnrelatedLane)
    unrelated = agx_apple9_vir_input(&p, 4);
 
    uint32_t gsrc2[6] = {u, v, du, dv, du, dv};
-   tex = agx_apple9_vir_emit_texture_grad(&p, gsrc2, 0, 0, 0, false, false);
+   tex = a9_emit_tex_grad(&p, gsrc2, 0, 0, 0, false, false);
    ASSERT_NE(tex, AGX_APPLE9_VREG_INVALID);
 
    uint32_t csrc2[2] = {tex, unrelated};
@@ -2096,7 +2097,7 @@ TEST(Apple9RaSched, CollectDoesNotRetireTexturePublicationOnUnrelatedLane)
    unrelated = agx_apple9_vir_input(&p, 4);
 
    uint32_t gsrc3[6] = {u, v, du, dv, du, dv};
-   tex = agx_apple9_vir_emit_texture_grad(&p, gsrc3, 0, 0, 0, false, false);
+   tex = a9_emit_tex_grad(&p, gsrc3, 0, 0, 0, false, false);
    ASSERT_NE(tex, AGX_APPLE9_VREG_INVALID);
 
    uint32_t csrc3[2] = {unrelated, tex};
@@ -2111,7 +2112,7 @@ TEST(Apple9RaSched, CollectDoesNotRetireTexturePublicationOnUnrelatedLane)
    sum = emit_iadd(&p, use_unrelated, use_tex);
    for (unsigned k = 0; k < 4; ++k) {
       uint32_t gk[6] = {u, v, du, dv, du, dv};
-      uint32_t tk = agx_apple9_vir_emit_texture_grad(&p, gk, 0, 0, 0, false, false);
+      uint32_t tk = a9_emit_tex_grad(&p, gk, 0, 0, 0, false, false);
       ASSERT_NE(tk, AGX_APPLE9_VREG_INVALID);
       uint32_t ck[2] = {unrelated, tk};
       uint32_t colk = agx_apple9_vir_emit_collect(&p, ck, 2);

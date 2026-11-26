@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: MIT
  */
 
+#include "agx_apple9_builder.h"
 #include "apple9_ra_pcopy.h"
 
 #include <gtest/gtest.h>
@@ -590,7 +591,7 @@ TEST_F(Apple9RaPcopyTest, LowerPhiEdgeDiamondBeforeLogicalEnd)
    agx_apple9_block_begin(&p, b1);
    uint32_t v2 = emit_iadd(v0, v1);
    uint32_t v3 = emit_iadd(v1, v2);
-   ASSERT_TRUE(agx_apple9_vir_emit_branch(
+   ASSERT_TRUE(a9_branch(
       &p, AGX_APPLE9_VIR_JMP_EXEC_NONE, AGX_APPLE9_ENC_JMP_EXEC_NONE, b2));
 
    /* b2 (else): opens with EXEC_MASK_ELSE, defines v4, v5, ends with EXEC_MASK_POP */
@@ -684,7 +685,7 @@ TEST_F(Apple9RaPcopyTest, LowerPhiEdgeMixedGprMemLoop)
    uint32_t phi_mem = agx_apple9_vir_emit_phi_canonical(&p, b1, 2);
    uint32_t reload = agx_apple9_vir_emit_mov(&p, phi_mem);
    uint32_t sum = emit_iadd(phi_gpr, reload);
-   ASSERT_TRUE(agx_apple9_vir_emit_branch(
+   ASSERT_TRUE(a9_branch(
       &p, AGX_APPLE9_VIR_JMP_EXEC_ANY, AGX_APPLE9_ENC_JMP_EXEC_ANY, b1));
 
    /* b2 (exit): use sum */
@@ -1085,7 +1086,7 @@ TEST_F(Apple9RaPcopyTest, ValidatePostRaCatchesEncodingRangeViolations)
    uint32_t v_low = emit_imm(5, AGX_APPLE9_ENC_MOV_IMM_COMPACT); /* r0..r15 */
    uint32_t v_mid = emit_imm(0x12345, AGX_APPLE9_ENC_MOV_IMM32); /* r0..r63 */
    /* PRIVATE_LOAD: BOTH dest and src0 restricted to r0..r63 */
-   uint32_t v_pload = agx_apple9_vir_emit_private_load(&p, v_mid, 0, 1, 32);
+   uint32_t v_pload = a9_emit_local_load(&p, true, v_mid, 0, 1, 32);
    uint32_t v_hi = emit_iadd(v_low, v_pload); /* r0..r95 */
    cfg_set_active(&p, {b0});
 
@@ -1215,7 +1216,7 @@ TEST_F(Apple9RaPcopyTest, ValidatePostRaCatchesClobberAndReuseKilledAndTuple)
       agx_apple9_block_begin(&p, b0);
       uint32_t prim = emit_imm(3);
       uint32_t aux = emit_imm(4);
-      ASSERT_TRUE(agx_apple9_vir_emit_mesh_control(&p, prim, aux, false));
+      ASSERT_TRUE(a9_mesh_control(&p, prim, aux, false));
       /* Using prim after MESH_CONTROL (which clobbers src0) is illegal! */
       uint32_t bad = emit_iadd(prim, aux);
       (void)bad;
@@ -1330,7 +1331,7 @@ TEST_F(Apple9RaPcopyTest, ThenArmTrailingExecMaskElsePlacesPhiCopiesBeforeElse)
    ASSERT_TRUE(agx_apple9_vir_emit_side_effect(
       &p, AGX_APPLE9_VIR_EXEC_MASK_ELSE, AGX_APPLE9_ENC_EXEC_MASK_ELSE, nullptr,
       0, 0));
-   ASSERT_TRUE(agx_apple9_vir_emit_branch(
+   ASSERT_TRUE(a9_branch(
       &p, AGX_APPLE9_VIR_JMP_EXEC_NONE, AGX_APPLE9_ENC_JMP_EXEC_NONE, b_pop));
 
    agx_apple9_block_begin(&p, b_else);

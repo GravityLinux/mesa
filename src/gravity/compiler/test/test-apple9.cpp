@@ -4,6 +4,7 @@
  */
 
 #include "agx_apple9_ir.h"
+#include "agx_apple9_builder.h"
 #include "agx_apple9_machine.h"
 #include "agx_apple9_mesh.h"
 #include "agx_compile_apple9.h"
@@ -4337,7 +4338,7 @@ TEST(Apple9Vir, MemoryTupleLegalizationPreservesControlFlowTargets)
       uint32_t sources[] = {agx_apple9_vir_input(&program, 2),
                             agx_apple9_vir_input(&program, 4),
                             agx_apple9_vir_input(&program, 6)};
-      ASSERT_TRUE(agx_apple9_vir_emit_branch(
+      ASSERT_TRUE(a9_branch(
          &program, AGX_APPLE9_VIR_JMP_EXEC_NONE,
          AGX_APPLE9_ENC_JMP_EXEC_NONE, blocks[target]));
       for (unsigned i = 0; i < 2; ++i) {
@@ -4351,7 +4352,7 @@ TEST(Apple9Vir, MemoryTupleLegalizationPreservesControlFlowTargets)
          store.memory_components = 2;
       }
       agx_apple9_block_begin(&program, blocks[3]);
-      ASSERT_TRUE(agx_apple9_vir_emit_branch(
+      ASSERT_TRUE(a9_branch(
          &program, AGX_APPLE9_VIR_JMP_EXEC_ANY,
          AGX_APPLE9_ENC_JMP_EXEC_ANY, blocks[target]));
       agx_apple9_block_begin(&program, blocks[4]);
@@ -10018,8 +10019,8 @@ TEST(Apple9Allocator, FlatCoefficientTuplesUseScoreboardAndKeepUnusedLanesLive)
    for (unsigned component : {1u, 2u}) {
       agx_apple9_vir_program program;
       agx_apple9_vir_init(&program);
-      uint32_t a = agx_apple9_vir_emit_coefficients(&program, 1) + component;
-      uint32_t b = agx_apple9_vir_emit_coefficients(&program, 32) + component;
+      uint32_t a = a9_coefficients(&program, 1) + component;
+      uint32_t b = a9_coefficients(&program, 32) + component;
       uint32_t aa[] = {a, a}, bb[] = {b, b};
       uint32_t x = agx_apple9_vir_emit(&program, AGX_APPLE9_VIR_IOR,
                                        AGX_APPLE9_ENC_LOGIC_EXTENDED, aa, 2, 0);
@@ -11420,7 +11421,7 @@ TEST(Apple9Vir, RemovingLastInstructionKeepsEmptyTargetBlockAlive)
    auto *entry = agx_apple9_block_create(&p);
    auto *target = agx_apple9_block_create(&p);
    agx_apple9_block_begin(&p, entry);
-   ASSERT_TRUE(agx_apple9_vir_emit_branch(&p, AGX_APPLE9_VIR_JMP_EXEC_NONE,
+   ASSERT_TRUE(a9_branch(&p, AGX_APPLE9_VIR_JMP_EXEC_NONE,
       AGX_APPLE9_ENC_JMP_EXEC_NONE, target));
    auto *branch = p.instructions[0];
    /* Growing the indexed view must not move instruction or block objects. */
@@ -13453,7 +13454,8 @@ TEST(Apple9Packer, CubeWritesMagnitudeFacePairAndHalfCoordinates)
       uint32_t src[] = {agx_apple9_vir_input(&p, 0),
                         agx_apple9_vir_input(&p, 1),
                         agx_apple9_vir_input(&p, 2)};
-      uint32_t result = agx_apple9_vir_emit_cube(&p, src, mode);
+      uint32_t result = a9_tuple(&p, AGX_APPLE9_VIR_CUBE, AGX_APPLE9_ENC_CUBE,
+                                 mode == 0 ? 2 : 1, src, 3, mode);
       ASSERT_NE(result, AGX_APPLE9_VREG_INVALID);
       auto *ins = p.instructions[0];
       EXPECT_EQ(ins->dest_components, mode == 0 ? 2 : 1);
@@ -20253,7 +20255,7 @@ TEST(Apple9CompactIsa, GoldenUniformBindlessTextureImageAndInlineImmLod)
       uint32_t samp_u = agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_IOR_UNIFORM,
                                             AGX_APPLE9_ENC_UNIFORM_MOVE, NULL, 0, 15);
       uint32_t coords[2] = {u_coord, u_coord};
-      uint32_t res = agx_apple9_vir_emit_texture_lod_imm(&p, coords, 0, 0, 0);
+      uint32_t res = a9_tex_2d(&p, coords, true, 0, 0, 0);
       ASSERT_NE(res, AGX_APPLE9_VREG_INVALID);
       agx_apple9_vir_instr *sample = p.instructions[p.instruction_count - 1];
       sample->texture_bindless = true;
@@ -20743,7 +20745,7 @@ TEST(Apple9CompactIsa, RegressionChecks)
       agx_apple9_vir_init(&p);
       uint32_t idx = agx_apple9_vir_input(&p, 4);
       uint32_t srcs[2] = {idx, idx};
-      uint32_t prod = agx_apple9_vir_emit_mul_wide(&p, srcs, false);
+      uint32_t prod = a9_tuple(&p, AGX_APPLE9_VIR_IMUL_WIDE, AGX_APPLE9_ENC_INT_MUL_WIDE, 2, srcs, 2, false);
       agx_apple9_vir_instr *mi = p.instructions[p.instruction_count - 1];
       mi->nr_srcs = 1;
       mi->alu_src_immediate_mask = 2;
@@ -20765,7 +20767,7 @@ TEST(Apple9CompactIsa, RegressionChecks)
       uint32_t w1 = agx_apple9_vir_emit(&pphys, AGX_APPLE9_VIR_IMM,
                                         AGX_APPLE9_ENC_MOV_IMM32, NULL, 0, 0x3f000000u);
       uint32_t coords[2] = {w0, w1};
-      uint32_t tex = agx_apple9_vir_emit_texture_sample_mov(&pphys, coords, 0, 0);
+      uint32_t tex = a9_tex_2d(&pphys, coords, false, 0, 0, 0);
       ASSERT_NE(tex, AGX_APPLE9_VREG_INVALID);
       ASSERT_TRUE(agx_apple9_allocate_publications(&pphys, &reason)) << (reason ?: "");
       pphys.phys[w0] = 0;
@@ -20790,7 +20792,7 @@ TEST(Apple9CompactIsa, RegressionChecks)
       agx_apple9_vir_program psh;
       agx_apple9_vir_init(&psh);
       uint32_t sidx = agx_apple9_vir_input(&psh, 3);
-      uint32_t dst = agx_apple9_vir_emit_shared_load_typed(&psh, sidx, 0, 2, 32);
+      uint32_t dst = a9_emit_local_load(&psh, false, sidx, 0, 2, 32);
       agx_apple9_vir_instr *ld = psh.instructions[psh.instruction_count - 1];
       ld->producer_scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_1;
       ASSERT_TRUE(agx_apple9_allocate_publications(&psh, &reason)) << (reason ?: "");

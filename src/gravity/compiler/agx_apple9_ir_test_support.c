@@ -10,6 +10,7 @@
  */
 
 #include "agx_apple9_ir_priv.h"
+#include "agx_apple9_builder.h"
 #include "agx_apple9_vir_table.h"
 #include "agx_apple9_encoding.h"
 #include "agx_apple9_mesh_encoding.h"
@@ -1966,8 +1967,7 @@ agx_apple9_vir_emit_shared_load(struct agx_apple9_vir_program *program,
                                 uint32_t index, unsigned root,
                                 unsigned components)
 {
-   return agx_apple9_vir_emit_shared_load_typed(program, index, root,
-                                                components, 32);
+   return a9_emit_local_load(program, false, index, root, components, 32);
 }
 
 bool
@@ -1975,8 +1975,69 @@ agx_apple9_vir_emit_shared_store(struct agx_apple9_vir_program *program,
                                  const uint32_t *data, unsigned components,
                                  uint32_t index, unsigned root)
 {
-   return agx_apple9_vir_emit_shared_store_typed(program, data, components, 32,
-                                                 index, root);
+   return a9_emit_local_store(program, false, data, components, 32, index, root);
+}
+
+uint32_t
+agx_apple9_vir_emit_device_load(
+   struct agx_apple9_vir_program *program, unsigned binding, uint32_t index,
+   const struct agx_apple9_device_load_contract *contract)
+{
+   return a9_emit_device_load(program, binding, index, 1, 32, contract);
+}
+
+uint32_t
+agx_apple9_vir_emit_device_load_vector(
+   struct agx_apple9_vir_program *program, unsigned binding, uint32_t index,
+   unsigned components, const struct agx_apple9_device_load_contract *contract)
+{
+   if (components < 2)
+      return AGX_APPLE9_VREG_INVALID;
+   return a9_emit_device_load(program, binding, index, components, 32, contract);
+}
+
+uint32_t
+agx_apple9_vir_emit_texture_sample(struct agx_apple9_vir_program *program,
+                                   const uint32_t coords[2], uint32_t one,
+                                   unsigned texture, unsigned sampler)
+{
+   if (!coords)
+      return AGX_APPLE9_VREG_INVALID;
+   const struct a9_tex_desc d = {
+      .pub_enc = AGX_APPLE9_ENC_TEXTURE_COORDS,
+      .sample_enc = AGX_APPLE9_ENC_TEXTURE_SAMPLE,
+      .pub_comps = 2,
+      .nr_pub_srcs = 3,
+      .texture = texture,
+      .sampler = sampler,
+      .pub_srcs = {coords[0], coords[1], one},
+   };
+   return a9_emit_tex(program, &d);
+}
+
+uint32_t
+agx_apple9_vir_emit_texture_lod(struct agx_apple9_vir_program *program,
+                                const uint32_t coords[2], uint32_t packed_lod,
+                                unsigned texture, unsigned sampler, bool bias)
+{
+   return a9_tex_lod(program, coords, packed_lod, texture, sampler, bias);
+}
+
+bool
+agx_apple9_vir_emit_phi_source(struct agx_apple9_vir_program *program,
+                               uint32_t target, uint32_t source)
+{
+   if (!program || target >= program->value_count ||
+       source >= program->value_count)
+      return false;
+   struct agx_apple9_vir_instr *ins = a9_emit_raw(
+      program, AGX_APPLE9_VIR_PHI_SRC, AGX_APPLE9_ENC_LOGIC_EXTENDED, 0,
+      &source, 1, 0);
+   if (!ins)
+      return false;
+   ins->target = target;
+   ins->phi_edge = ins;
+   return true;
 }
 
 uint32_t

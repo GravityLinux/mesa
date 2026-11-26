@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: MIT
  */
 
+#include "agx_apple9_builder.h"
 #include "apple9_ra_assign.h"
 #include "apple9_ra_pcopy.h"
 #include "apple9_ra_sched.h"
@@ -790,7 +791,7 @@ TEST_F(Apple9RaAssignTest, ClobberOperandKilledElidedVsLivePreserved)
                                          AGX_APPLE9_ENC_MOV_IMM32, nullptr, 0,
                                          0);
       /* MESH_CONTROL clobbers src0 (prim). */
-      ASSERT_TRUE(agx_apple9_vir_emit_mesh_control(&prog, prim, aux, false));
+      ASSERT_TRUE(a9_mesh_control(&prog, prim, aux, false));
 
       if (keep_live) {
          uint32_t s[2] = {prim, aux};
@@ -1297,11 +1298,11 @@ TEST_F(Apple9RaAssignTest, EvenGprAlignedUnpackNormAndImulWide)
    /* Occupy r0 so next free GPR would be odd r1 unless even alignment is enforced! */
    uint32_t a = emit_imm(0x12345678u);
    uint32_t b = emit_imm(0x9abcdef0u);
-   uint32_t unp = agx_apple9_vir_emit_unpack_norm(&p, a, AGX_APPLE9_UNPACK_UNORM16);
+   uint32_t unp = a9_tuple(&p, AGX_APPLE9_VIR_UNPACK_NORM, AGX_APPLE9_ENC_UNPACK_NORM, 2, &a, 1, AGX_APPLE9_UNPACK_UNORM16);
    ASSERT_NE(unp, AGX_APPLE9_VREG_INVALID);
 
    uint32_t msrcs[2] = {a, b};
-   uint32_t wide = agx_apple9_vir_emit_mul_wide(&p, msrcs, false);
+   uint32_t wide = a9_tuple(&p, AGX_APPLE9_VIR_IMUL_WIDE, AGX_APPLE9_ENC_INT_MUL_WIDE, 2, msrcs, 2, false);
    ASSERT_NE(wide, AGX_APPLE9_VREG_INVALID);
 
    uint32_t s1 = emit_iadd(unp + 0, unp + 1);

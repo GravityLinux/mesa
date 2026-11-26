@@ -1084,61 +1084,24 @@ bool agx_apple9_vir_emit_side_effect(struct agx_apple9_vir_program *program,
                                      const uint32_t *src, unsigned nr_srcs,
                                      uint32_t immediate);
 
-bool agx_apple9_vir_emit_mesh_control(struct agx_apple9_vir_program *program,
-                                      uint32_t primitives, uint32_t auxiliary,
-                                      bool control42);
-bool agx_apple9_vir_emit_mesh_submit(struct agx_apple9_vir_program *program,
-                                     const uint32_t src[2], bool channel,
-                                     bool release);
-
 /* After RA/scheduling, before packing. The main must end in HALT. No
  * instructions are introduced. Returns true also when there are no calls. */
 bool agx_apple9_layout_object_calls(struct agx_apple9_vir_program *program,
                                    const char **reason);
 
-bool agx_apple9_vir_emit_branch(struct agx_apple9_vir_program *program,
-                                enum agx_apple9_vir_opcode op,
-                                enum agx_apple9_encoding encoding,
-                                struct agx_apple9_block *target);
-
 uint32_t agx_apple9_vir_input(struct agx_apple9_vir_program *program,
                               unsigned phys);
 bool agx_apple9_vir_set_load_address(struct agx_apple9_vir_program *program,
                                      uint32_t value, uint32_t address);
-uint32_t agx_apple9_vir_emit_coefficients(struct agx_apple9_vir_program *program,
-                                         unsigned coefficient);
-uint32_t agx_apple9_vir_emit_iter_flat(struct agx_apple9_vir_program *program,
-                                       unsigned coefficient);
 
+#ifdef APPLE9_RA_VALIDATE
 uint32_t agx_apple9_vir_emit_device_load(
    struct agx_apple9_vir_program *program, unsigned binding, uint32_t index,
    const struct agx_apple9_device_load_contract *contract);
-/* mode 0 returns magnitude and a face in the low 16 bits of the next GPR.
- * Modes 1/2 return the signed half-coordinate for U/V, respectively. */
-uint32_t agx_apple9_vir_emit_cube(struct agx_apple9_vir_program *program,
-                                 const uint32_t src[3], unsigned mode);
-uint32_t agx_apple9_vir_emit_unpack_norm(struct agx_apple9_vir_program *program,
-                                        uint32_t src, unsigned mode);
-uint32_t agx_apple9_vir_emit_mul_wide(struct agx_apple9_vir_program *program,
-                                     const uint32_t src[2], bool is_signed);
-
 uint32_t agx_apple9_vir_emit_device_load_vector(
    struct agx_apple9_vir_program *program, unsigned binding, uint32_t index,
    unsigned components, const struct agx_apple9_device_load_contract *contract);
-/* Native 16-bit vector device load (i16x2 -> 1 packed GPR, i16x4 -> 2 packed
- * adjacent GPRs). Index scales by 4B (i16x2) or 8B (i16x4). */
-uint32_t agx_apple9_vir_emit_device_load_vector_u16(
-   struct agx_apple9_vir_program *program, unsigned binding, uint32_t index,
-   unsigned components, const struct agx_apple9_device_load_contract *contract);
-bool agx_apple9_vir_emit_device_store_vector_u16(
-   struct agx_apple9_vir_program *program, unsigned binding, uint32_t index,
-   const uint32_t *data, unsigned components);
-/* Publish two words to an even-aligned publication pair. Publications are
- * normally lane-major. A split pair instead publishes one word (src[0] ==
- * src[1]), with lanes 0-15 in the first publication and 16-31 in the second. */
-uint32_t
-agx_apple9_vir_emit_publication_pair(struct agx_apple9_vir_program *program,
-                                     const uint32_t src[2], bool split);
+#endif
 
 /* Formatless 32-bit write through an ordinary bindless PBE table index, as
  * float or integer data. Pass layer != AGX_APPLE9_VREG_INVALID for a 2D-array
@@ -1162,10 +1125,6 @@ bool agx_apple9_vir_emit_image_store_ex(struct agx_apple9_vir_program *program,
                                       unsigned dimension, unsigned bits,
                                       bool integer, bool fragment);
 
-/* Aligned threadgroup (shared) memory loads and stores. components may be
- * 1, 2, 3, or 4 for 32-bit elements (4B/8B/12B/16B-scaled index). Loads
- * allocate an adjacent SSA tuple with AUTO scoreboard slot; stores consume
- * an adjacent data tuple. Both address r0..r95 and accept input waits. */
 #ifdef APPLE9_RA_VALIDATE
 uint32_t agx_apple9_vir_emit_shared_load(struct agx_apple9_vir_program *program,
                                          uint32_t index, unsigned root,
@@ -1174,36 +1133,6 @@ bool agx_apple9_vir_emit_shared_store(struct agx_apple9_vir_program *program,
                                       const uint32_t *data, unsigned components,
                                       uint32_t index, unsigned root);
 #endif
-/* Typed threadgroup (shared) memory loads and stores:
- * - bits=8:  components=1 (1 GPR low byte, 1B-scaled index)
- * - bits=16: components=1 (1 GPR low half, 2B-scaled), components=2 (1 packed
- *            GPR, 4B-scaled), components=4 (2 packed GPRs, 8B-scaled)
- * - bits=32: components=1..4 (1..4 GPRs, 4B/8B/12B/16B-scaled) */
-uint32_t agx_apple9_vir_emit_shared_load_typed(
-   struct agx_apple9_vir_program *program, uint32_t index, unsigned root,
-   unsigned components, unsigned bits);
-bool agx_apple9_vir_emit_shared_store_typed(
-   struct agx_apple9_vir_program *program, const uint32_t *data,
-   unsigned components, unsigned bits, uint32_t index, unsigned root);
-
-/* Typed invocation-private (scratch) memory loads and stores with multi-slot
- * scoreboard allocation (1..6) and input wait mask:
- * - bits=8,  components=1: 1B-scaled index
- * - bits=16, components=1: 2B-scaled index
- * - bits=32, components=1: 4B-scaled index
- * - bits=32, components=2: 8B-scaled index (2 adjacent GPRs)
- * - bits=32, components=4: 1B-scaled (caller pre-shifts index by 4; 4 GPRs) */
-uint32_t agx_apple9_vir_emit_private_load(
-   struct agx_apple9_vir_program *program, uint32_t index, unsigned word_offset,
-   unsigned components, unsigned bits);
-bool agx_apple9_vir_emit_private_store(
-   struct agx_apple9_vir_program *program, const uint32_t *data,
-   unsigned components, unsigned bits, uint32_t index, unsigned word_offset);
-
-/* Asynchronous multi-slot (1..6) GET_SR targeting r0..r95 (8-byte extended form,
- * automatically compacted to 4-byte GET_SR when allocated to r0..r63). */
-uint32_t agx_apple9_vir_emit_get_sr_async(
-   struct agx_apple9_vir_program *program, uint8_t selector, uint8_t datapath);
 
 enum agx_apple9_subgroup_reduce_op {
    AGX_APPLE9_SUBGROUP_REDUCE_AND = 0,
@@ -1237,41 +1166,6 @@ enum agx_apple9_subgroup_shuffle_mode {
    AGX_APPLE9_QUAD_SHUFFLE_IDX = 4,
    AGX_APPLE9_QUAD_SHUFFLE_XOR = 5,
 };
-
-/* Native 1-instruction SIMD & Quad reductions and exclusive prefix scans.
- * Integer ops support bits=16 or 32; FADD/FMUL/FMIN/FMAX require bits=32;
- * HADD/HMIN/HMAX require bits=16. Exclusive prefix scans are supported for
- * IADD (32/16-bit), FADD, FMUL (32-bit), and HADD (16-bit). */
-uint32_t agx_apple9_vir_emit_subgroup_reduce(
-   struct agx_apple9_vir_program *program,
-   enum agx_apple9_subgroup_reduce_op op, uint32_t src, unsigned bits,
-   bool quad, bool prefix_exclusive);
-
-/* 2-instruction inclusive prefix scan (exclusive scan + IADD/FADD/FMUL/HADD). */
-uint32_t agx_apple9_vir_emit_subgroup_inclusive_scan(
-   struct agx_apple9_vir_program *program,
-   enum agx_apple9_subgroup_reduce_op op, uint32_t src, unsigned bits,
-   bool quad);
-
-/* Native 10-byte SIMD & Quad shuffles (register or 5-bit immediate lane/delta). */
-uint32_t agx_apple9_vir_emit_subgroup_shuffle(
-   struct agx_apple9_vir_program *program,
-   enum agx_apple9_subgroup_shuffle_mode mode, uint32_t src,
-   uint32_t lane_or_delta);
-uint32_t agx_apple9_vir_emit_subgroup_shuffle_imm(
-   struct agx_apple9_vir_program *program,
-   enum agx_apple9_subgroup_shuffle_mode mode, uint32_t src,
-   uint8_t lane_or_delta);
-
-/* Native 12-byte simd_shuffle_and_fill_down (C7 06) for subgroupRotate:
- * shifts data down by delta (register or 0..31 immediate), filling upper lanes
- * from fill (pass fill == data for full 32-lane rotate). */
-uint32_t agx_apple9_vir_emit_subgroup_rotate(
-   struct agx_apple9_vir_program *program, uint32_t data, uint32_t fill,
-   uint32_t delta);
-uint32_t agx_apple9_vir_emit_subgroup_rotate_imm(
-   struct agx_apple9_vir_program *program, uint32_t data, uint32_t fill,
-   uint8_t delta);
 
 /* Apple9 (G16G) 8x8x8 SIMD-group MMA (opcode 0xCF: CF 02 FP32 dst, CF 00 FP16 dst). */
 enum agx_apple9_mma_type {
@@ -1367,101 +1261,19 @@ uint32_t agx_apple9_vir_emit_mma(struct agx_apple9_vir_program *program,
                                  const uint32_t *src_c,
                                  uint32_t flags);
 
-/* Native single-instruction ALU unlocks. */
-uint32_t agx_apple9_vir_emit_iadd_sat(struct agx_apple9_vir_program *program,
-                                      uint32_t a, uint32_t b, bool is_sub,
-                                      bool is_signed);
-uint32_t agx_apple9_vir_emit_iandn(struct agx_apple9_vir_program *program,
-                                   uint32_t a, uint32_t b);
-uint32_t agx_apple9_vir_emit_extr(struct agx_apple9_vir_program *program,
-                                  uint32_t hi, uint32_t lo, uint32_t shift);
-uint32_t agx_apple9_vir_emit_extr_imm(struct agx_apple9_vir_program *program,
-                                      uint32_t hi, uint32_t lo, uint8_t shift);
-/* Masked left shift: (src & ((1u << width) - 1)) << shift (width 1..31). */
-uint32_t agx_apple9_vir_emit_bfi_imm(struct agx_apple9_vir_program *program,
-                                     uint32_t src, uint8_t shift,
-                                     uint8_t width);
-uint32_t agx_apple9_vir_emit_pack_snorm_2x16(
-   struct agx_apple9_vir_program *program, uint32_t a, uint32_t b);
-uint32_t agx_apple9_vir_emit_pack_snorm_4x8(
-   struct agx_apple9_vir_program *program, const uint32_t src[4]);
-uint32_t agx_apple9_vir_emit_int_to_f16(struct agx_apple9_vir_program *program,
-                                        uint32_t src, unsigned src_bits,
-                                        bool is_signed);
-uint32_t agx_apple9_vir_emit_f32_to_narrow_int(
-   struct agx_apple9_vir_program *program, uint32_t src, unsigned dst_bits,
-   bool is_signed);
-
-/* 1D and 1D-array texture sample (0x0080/0x00a0) or fetch (0x0c80/0x0ca0).
- * Pass layer_or_invalid == AGX_APPLE9_VREG_INVALID for non-array 1D. */
-uint32_t agx_apple9_vir_emit_texture_1d(struct agx_apple9_vir_program *program,
-                                        uint32_t coord,
-                                        uint32_t layer_or_invalid, uint32_t one,
-                                        unsigned texture, unsigned sampler,
-                                        bool fetch);
-
-/* Implicit-LOD array / shadow sample using a 4-word parameter tuple:
- * - dimension=2 (2D-array): !shadow (0x0408, +offset 0x0301) or shadow (0x0420,
- *   +offset 0x0321)
- * - dimension=4 (Cube-array): shadow (0x0430) */
-uint32_t agx_apple9_vir_emit_texture_array_implicit(
-   struct agx_apple9_vir_program *program, const uint32_t coords[4],
-   unsigned texture, unsigned sampler, unsigned dimension, bool shadow);
-
 bool agx_apple9_vir_emit_block_image_store(
    struct agx_apple9_vir_program *program, const uint32_t src[4],
    unsigned image, unsigned format, bool multisampled, bool array,
    bool sample_zero);
 
+#ifdef APPLE9_RA_VALIDATE
 uint32_t agx_apple9_vir_emit_texture_sample(
    struct agx_apple9_vir_program *program, const uint32_t coords[2],
    uint32_t one, unsigned texture, unsigned sampler);
-uint32_t agx_apple9_vir_emit_texture_sample_mov(
-   struct agx_apple9_vir_program *program, const uint32_t coords[2],
-   unsigned texture, unsigned sampler);
-uint32_t agx_apple9_vir_emit_texture_lod_imm(
-   struct agx_apple9_vir_program *program, const uint32_t coords[2],
-   uint8_t lod_uq4_2, unsigned texture, unsigned sampler);
-uint32_t agx_apple9_vir_emit_texture_ms(
-   struct agx_apple9_vir_program *program, const uint32_t coords[4],
-   unsigned texture, unsigned sampler, bool array);
-
-/* Form an adjacent register tuple from independent scalar SSA values before
- * register allocation. The pseudo is coalesced when possible and otherwise
- * lowered to copies after allocation, following the Apple8 AGX IR model. */
-/* FP32 coordinates and signed Q6 LOD packed in bits16..27. */
 uint32_t agx_apple9_vir_emit_texture_lod(
    struct agx_apple9_vir_program *program, const uint32_t coords[2],
    uint32_t packed_lod, unsigned texture, unsigned sampler, bool bias);
-
-uint32_t agx_apple9_vir_emit_texture_volume(
-   struct agx_apple9_vir_program *program, const uint32_t coords[3],
-   uint32_t packed_lod, unsigned texture, unsigned sampler, unsigned dimension,
-   bool bias, bool shadow);
-
-/* Volume / cube / array / shadow sample with native min_lod_clamp in word 3
- * (packed Q6 min_lod << 16 for implicit forms, or bias<<16 | min_lod for
- * non-array biased forms):
- * - 2D (0): !shadow bias=true (0x0804, +offset 0x02c1);
- *           shadow bias=false (0x0820), bias=true (0x0824)
- * - Cube (1): !shadow bias=false (0x0810), bias=true (0x0814)
- * - 2D-array (2): !shadow bias=true (+offset 0x03c1);
- *                 shadow bias=false (0x0c20, +offset 0x0361)
- * - 3D (3): !shadow bias=false (0x2180), bias=true (0x2190)
- * - Cube-array (4): !shadow bias=false (0x0c10) */
-uint32_t agx_apple9_vir_emit_texture_volume_min_lod(
-   struct agx_apple9_vir_program *program, const uint32_t coords[3],
-   uint32_t packed_min_lod, unsigned texture, unsigned sampler,
-   unsigned dimension, bool bias, bool shadow);
-
-/* Coordinates followed by derivatives interleaved by texture axis. Extended
- * forms publish four coordinate words, then four (array/shadow/min LOD) or
- * six (3D) derivatives. Array layers are unsigned integers in the low half
- * of coordinate word 3, and a minimum LOD occupies its high half. */
-uint32_t agx_apple9_vir_emit_texture_grad(struct agx_apple9_vir_program *program,
-                                          const uint32_t *src, unsigned texture,
-                                          unsigned sampler, unsigned dimension,
-                                          bool shadow, bool min_lod);
+#endif
 bool agx_apple9_vir_set_texture_sparse(struct agx_apple9_vir_program *program,
                                        struct agx_apple9_vir_instr *sample,
                                        unsigned mask);
@@ -1497,8 +1309,10 @@ uint32_t agx_apple9_vir_emit_phi_canonical(struct agx_apple9_vir_program *progra
 /* Convert VIR_PHI + VIR_PHI_SRC records into canonical variable-arity VIR_PHI
  * nodes placed at logical block entry, indexed by block->cfg_preds[]. */
 bool agx_apple9_vir_canonicalize_phis(struct agx_apple9_vir_program *program);
+#ifdef APPLE9_RA_VALIDATE
 bool agx_apple9_vir_emit_phi_source(struct agx_apple9_vir_program *program,
                                      uint32_t target, uint32_t source);
+#endif
 struct agx_apple9_vir_copy {
    uint32_t target, source;
 };

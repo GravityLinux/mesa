@@ -2036,21 +2036,14 @@ apple9_lower_vertex_input(nir_builder *b, nir_intrinsic_instr *intr, void *data)
             }
          }
       }
-   } else if (load_mode == VTX_LOAD_ARRAY8_U32) {
+   } else if (load_mode == VTX_LOAD_ARRAY8_U32 ||
+              load_mode == VTX_LOAD_ARRAY8_U16) {
+      unsigned bits = load_mode == VTX_LOAD_ARRAY8_U16 ? 16 : 32;
       loaded_vec = nir_load_global_constant(
-         b, 1, 32, apple9_vertex_addr_with_disp(b, safe_base, safe_disp),
-         .align_mul = 4);
-      bool is_signed = false;
-      if (apple9_vertex_format_uniform_norm(format, desc, &is_signed)) {
-         packed_norm_4x8 = true;
-         unpacked_4x8 = is_signed ? nir_unpack_snorm_4x8(b, loaded_vec)
-                                  : nir_unpack_unorm_4x8(b, loaded_vec);
-      }
-   } else if (load_mode == VTX_LOAD_ARRAY8_U16) {
-      loaded_vec = nir_u2u32(
-         b, nir_load_global_constant(
-               b, 1, 16, apple9_vertex_addr_with_disp(b, safe_base, safe_disp),
-               .align_mul = 2));
+         b, 1, bits, apple9_vertex_addr_with_disp(b, safe_base, safe_disp),
+         .align_mul = bits / 8);
+      if (bits == 16)
+         loaded_vec = nir_u2u32(b, loaded_vec);
       bool is_signed = false;
       if (apple9_vertex_format_uniform_norm(format, desc, &is_signed)) {
          packed_norm_4x8 = true;
@@ -2097,7 +2090,8 @@ apple9_lower_vertex_input(nir_builder *b, nir_intrinsic_instr *intr, void *data)
             }
             value = apple9_convert_vertex_channel(b, value, ch);
          }
-      } else if (load_mode == VTX_LOAD_ARRAY8_U32) {
+      } else if (load_mode == VTX_LOAD_ARRAY8_U32 ||
+                 load_mode == VTX_LOAD_ARRAY8_U16) {
          unsigned byte_idx = ch->shift / 8;
          if (packed_norm_4x8) {
             value = nir_channel(b, unpacked_4x8, byte_idx);
@@ -2111,19 +2105,6 @@ apple9_lower_vertex_input(nir_builder *b, nir_intrinsic_instr *intr, void *data)
                                 : loaded_vec;
                if (byte_idx < 3)
                   value = nir_iand_imm(b, value, 0xff);
-            }
-            value = apple9_convert_vertex_channel(b, value, ch);
-         }
-      } else if (load_mode == VTX_LOAD_ARRAY8_U16) {
-         unsigned byte_idx = ch->shift / 8;
-         if (packed_norm_4x8) {
-            value = nir_channel(b, unpacked_4x8, byte_idx);
-         } else {
-            if (ch->type == UTIL_FORMAT_TYPE_SIGNED) {
-               value = nir_ishr_imm(b, nir_ishl_imm(b, loaded_vec, (3 - byte_idx) * 8), 24);
-            } else {
-               value = byte_idx ? nir_iand_imm(b, nir_ushr_imm(b, loaded_vec, 8), 0xff)
-                                : nir_iand_imm(b, loaded_vec, 0xff);
             }
             value = apple9_convert_vertex_channel(b, value, ch);
          }
