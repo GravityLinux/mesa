@@ -4323,8 +4323,10 @@ agx_apple9_pack_local_store(unsigned data, unsigned root, unsigned index,
 
    /* Constant versus dynamic authored MSL index stores establish NONE/GPR,
     * not a narrow/wide register selector. Displacements count bytes even for
-    * narrow data; GPR indices count elements. Keep both operand lifetimes
-    * separate from the data-format and index-source fields. */
+    * narrow data; GPR indices count elements. Byte 9 bit 1 (0x02) matches
+    * SHARED_STORE and already retains the data register; setting bit 0 (0x01)
+    * corrupts native mesh local_store execution on T8132 silicon. */
+   (void)retain_data;
    const uint8_t bytes[14] = {
       0xe7,
       0x02,
@@ -4337,7 +4339,7 @@ agx_apple9_pack_local_store(unsigned data, unsigned root, unsigned index,
       bits == 8    ? 0x84
       : bits == 16 ? 0x04
                    : 0x44,
-      0x02 | retain_data | ((offset_B & 31) << 3),
+      0x02 | ((offset_B & 31) << 3),
       offset_B >> 5,
       bits == 32 ? 0x30 : bits == 16 ? 0x20 : 0x10,
       index_kind == AGX_APPLE9_LOCAL_INDEX_GPR ? 0x02 : 0,

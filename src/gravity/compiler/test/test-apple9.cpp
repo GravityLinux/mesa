@@ -22261,13 +22261,15 @@ TEST(Apple9Packer, Commit1BugFixesRetainsAndHighBankReach)
       EXPECT_EQ(packed.bytes[9] & 0x30u, 0x00u);
    }
 
-   /* 2. Dynamic 16-bit local_store: byte 11 = 0x20 (2B stride) and r64..r95. */
+   /* 2. Dynamic 16-bit local_store: byte 11 = 0x20 (2B stride), byte 9 = 0x02
+    * (no bit-0 corruption when retain_data=true), and r64..r95. */
    {
       ASSERT_TRUE(agx_apple9_pack_local_store(
          68, 0, 71, 16, AGX_APPLE9_LOCAL_INDEX_GPR, 0, true, false, &packed));
       EXPECT_EQ(packed.bytes[3], 68u << 1);
       EXPECT_EQ(packed.bytes[5], (71u & 63u) << 2);
       EXPECT_EQ(packed.bytes[6], 0x01u);
+      EXPECT_EQ(packed.bytes[9], 0x02u);
       EXPECT_EQ(packed.bytes[11], 0x20u);
    }
 
