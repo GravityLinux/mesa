@@ -1399,28 +1399,6 @@ cleanup:
    return success;
 }
 
-
-bool
-agx_apple9_allocation_cheaper(struct agx_apple9_allocation_cost a,
-                              struct agx_apple9_allocation_cost b)
-{
-   if (a.spills != b.spills)
-      return a.spills < b.spills;
-   unsigned a_threads =
-      agx_occupancy_for_register_count(2 * MAX2(a.registers, 1)).max_threads;
-   unsigned b_threads =
-      agx_occupancy_for_register_count(2 * MAX2(b.registers, 1)).max_threads;
-   if (a_threads != b_threads)
-      return a_threads > b_threads;
-   if (a.dependency_gaps != b.dependency_gaps)
-      return a.dependency_gaps < b.dependency_gaps;
-   if (a.instructions != b.instructions)
-      return a.instructions < b.instructions;
-   if (a.bytes != b.bytes)
-      return a.bytes < b.bytes;
-   return a.registers < b.registers;
-}
-
 /* Estimate peak live 32-bit GPRs across the VIR program in O(N + V) so
  * agx_apple9_allocate_shared can select bank-cost / latency-scheduling policy
  * directly without running a multi-candidate brute-force search. */

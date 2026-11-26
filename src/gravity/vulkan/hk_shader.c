@@ -439,6 +439,7 @@ hk_preprocess_nir_internal(struct vk_physical_device *vk_pdev, nir_shader *nir)
 {
    hk_preprocess_nir_early(vk_pdev, nir);
    NIR_PASS(_, nir, agx_nir_lower_apple9_math);
+   hk_apple9_cap_loop_unroll_l1i(nir, true);
    agx_preprocess_nir(nir);
 }
 

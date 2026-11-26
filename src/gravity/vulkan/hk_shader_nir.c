@@ -16,7 +16,6 @@
 
 #include "poly/nir/poly_nir.h"
 #include "poly/geometry.h"
-#include "gallium/include/pipe/p_defines.h"
 #include "agx_debug.h"
 #include "hk_apple9_polygon_points.h"
 #include "gravity/compiler/agx_compile_apple9.h"
@@ -1134,9 +1133,6 @@ lower_load_global_bounded(nir_builder *b, nir_intrinsic_instr *intr,
 
 /* Largest merged robust load, in bytes. */
 #define HK_APPLE9_ROBUST_MERGE_BYTES 16
-
-static bool hk_apple9_cap_loop_unroll_l1i(nir_shader *nir,
-                                          bool clear_unroll_hints);
 
 static bool hk_apple9_vectorize_cb(unsigned align_mul, unsigned align_offset,
                                    unsigned bit_size, unsigned num_components,
@@ -4765,7 +4761,7 @@ hk_collect_l1i_unroll_caps(const nir_shader *nir, struct exec_list *cf_list,
    return progress;
 }
 
-static bool
+bool
 hk_apple9_cap_loop_unroll_l1i(nir_shader *nir, bool clear_unroll_hints)
 {
    bool progress = false;
@@ -4825,6 +4821,41 @@ hk_nir_opts(nir_shader *nir, void *data)
    } while (progress);
 }
 
+/* Emit the wave-elected non-helper atomic increment into the active
+ * FRAGMENT_SHADER_INVOCATIONS pipeline-statistics slot. Reads
+ * draw.pipeline_stats (and draw.pipeline_stats_flags when flags == NULL)
+ * directly from UBO 0 (gfx->root) inside non-uniform control flow without
+ * ACCESS_CAN_SPECULATE so preamble extraction never hoists them.
+ */
+static void
+hk_apple9_emit_fs_stats_inc(nir_builder *b, nir_def *flags)
+{
+   nir_def *helper = nir_load_helper_invocation(b, 1);
+   nir_def *lanes = nir_ballot(b, 1, 32, nir_inot(b, helper));
+   nir_if *counted = nir_push_if(b, nir_inot(b, helper));
+   counted->control = nir_selection_control_dont_flatten;
+   nir_push_if(b, nir_elect(b, 1));
+   unsigned stats_off = hk_root_descriptor_offset(draw.pipeline_stats);
+   nir_def *base = nir_load_ubo(b, 1, 64, nir_imm_int(b, 0),
+                                nir_imm_int(b, stats_off), .align_mul = 8,
+                                .range_base = stats_off, .range = 8);
+   if (!flags) {
+      unsigned flags_off = hk_root_descriptor_offset(draw.pipeline_stats_flags);
+      flags = nir_load_ubo(b, 1, 32, nir_imm_int(b, 0),
+                           nir_imm_int(b, flags_off), .align_mul = 4,
+                           .range_base = flags_off, .range = 4);
+   }
+   const VkQueryPipelineStatisticFlagBits bit =
+      VK_QUERY_PIPELINE_STATISTIC_FRAGMENT_SHADER_INVOCATIONS_BIT;
+   nir_def *idx = nir_bit_count(b, nir_iand_imm(b, flags, bit - 1));
+   nir_def *addr = nir_iadd(
+      b, base, nir_amul_imm(b, nir_u2u64(b, idx), sizeof(uint64_t)));
+   nir_global_atomic(b, 32, addr, nir_bit_count(b, lanes),
+                     .atomic_op = nir_atomic_op_iadd);
+   nir_pop_if(b, NULL);
+   nir_pop_if(b, NULL);
+}
+
 /* Count fragment shader invocations for pipeline statistics queries. The
  * counter is behind a uniform test of the active query flags, so draws
  * without the query issue no atomics. With the query active, one lane adds
@@ -4846,34 +4877,15 @@ hk_apple9_lower_fs_statistics(nir_shader *nir)
    nir_if *active = nir_push_if(&b, nir_test_mask(&b, flags,
       VK_QUERY_PIPELINE_STATISTIC_FRAGMENT_SHADER_INVOCATIONS_BIT));
    active->control = nir_selection_control_dont_flatten;
-   {
-      nir_def *helper = nir_load_helper_invocation(&b, 1);
-      nir_def *lanes = nir_ballot(&b, 1, 32, nir_inot(&b, helper));
-      nir_if *counted = nir_push_if(&b, nir_inot(&b, helper));
-      counted->control = nir_selection_control_dont_flatten;
-      nir_push_if(&b, nir_elect(&b, 1));
-      nir_def *addr = nir_load_stat_query_address_poly(
-         &b, .base = PIPE_STAT_QUERY_PS_INVOCATIONS);
-      nir_global_atomic(&b, 32, addr, nir_bit_count(&b, lanes),
-                        .atomic_op = nir_atomic_op_iadd);
-      nir_pop_if(&b, NULL);
-      nir_pop_if(&b, NULL);
-   }
+   hk_apple9_emit_fs_stats_inc(&b, flags);
    nir_pop_if(&b, NULL);
    nir_progress(true, impl, nir_metadata_none);
-   NIR_PASS(_, nir, hk_lower_uvs_index, MESA_SHADER_FRAGMENT, 0);
-   NIR_PASS(_, nir, nir_shader_intrinsics_pass, hk_apple9_lower_roots,
-            nir_metadata_control_flow, NULL);
 }
 
 /* Standalone linked fragment prolog that counts active non-helper invocations
  * into the active FRAGMENT_SHADER_INVOCATIONS pipeline-statistics slot. Linked
  * at draw time only while the query is active, keeping the counter out of
  * normal fragment shaders.
- *
- * Reads draw.pipeline_stats and draw.pipeline_stats_flags directly from UBO 0
- * (gfx->root) inside non-uniform control flow without ACCESS_CAN_SPECULATE so
- * preamble extraction never hoists them into a preamble.
  */
 nir_shader *
 hk_apple9_build_fs_stats_prolog_nir(void)
@@ -4883,28 +4895,7 @@ hk_apple9_build_fs_stats_prolog_nir(void)
    nir_shader *nir = b.shader;
    nir->info.internal = true;
 
-   nir_def *helper = nir_load_helper_invocation(&b, 1);
-   nir_def *lanes = nir_ballot(&b, 1, 32, nir_inot(&b, helper));
-   nir_if *counted = nir_push_if(&b, nir_inot(&b, helper));
-   counted->control = nir_selection_control_dont_flatten;
-   nir_push_if(&b, nir_elect(&b, 1));
-   unsigned stats_off = hk_root_descriptor_offset(draw.pipeline_stats);
-   unsigned flags_off = hk_root_descriptor_offset(draw.pipeline_stats_flags);
-   nir_def *base = nir_load_ubo(&b, 1, 64, nir_imm_int(&b, 0),
-                                nir_imm_int(&b, stats_off), .align_mul = 8,
-                                .range_base = stats_off, .range = 8);
-   nir_def *flags = nir_load_ubo(&b, 1, 32, nir_imm_int(&b, 0),
-                                 nir_imm_int(&b, flags_off), .align_mul = 4,
-                                 .range_base = flags_off, .range = 4);
-   const VkQueryPipelineStatisticFlagBits bit =
-      VK_QUERY_PIPELINE_STATISTIC_FRAGMENT_SHADER_INVOCATIONS_BIT;
-   nir_def *idx = nir_bit_count(&b, nir_iand_imm(&b, flags, bit - 1));
-   nir_def *addr = nir_iadd(
-      &b, base, nir_amul_imm(&b, nir_u2u64(&b, idx), sizeof(uint64_t)));
-   nir_global_atomic(&b, 32, addr, nir_bit_count(&b, lanes),
-                     .atomic_op = nir_atomic_op_iadd);
-   nir_pop_if(&b, NULL);
-   nir_pop_if(&b, NULL);
+   hk_apple9_emit_fs_stats_inc(&b, NULL);
    return nir;
 }
 

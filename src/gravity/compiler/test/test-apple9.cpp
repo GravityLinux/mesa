@@ -6813,10 +6813,10 @@ apple9_test_insn_len(const uint8_t *code, unsigned size, unsigned off)
    return 0;
 }
 
-TEST(Apple9Compiler, VertexVaryStoresBatchWaitsAndFuseDirectAluExports)
+TEST(Apple9Compiler, VertexVaryStoresBatchWaitsAndUseCompactMov4Exports)
 {
    nir_builder b = nir_builder_init_simple_shader(
-      MESA_SHADER_VERTEX, &apple9_nir_options, "vs_batch_and_fuse");
+      MESA_SHADER_VERTEX, &apple9_nir_options, "vs_batch_and_mov4");
    b.shader->info.num_ubos = 1;
    nir_def *vid = nir_load_vertex_id(&b);
    nir_def *fvid = nir_u2f32(&b, vid);
@@ -6833,8 +6833,8 @@ TEST(Apple9Compiler, VertexVaryStoresBatchWaitsAndFuseDirectAluExports)
                                      .num_slots = 1});
    b.shader->info.outputs_written |= BITFIELD64_BIT(VARYING_SLOT_POS);
 
-   /* 4 vec4 varyings = 16 scalar VARY_STOREs: v0/v1 raw copies, v2/v3 direct
-    * FMUL/FADD exports into pX. */
+   /* 4 vec4 varyings = 16 scalar VARY_STOREs fed by compact MOV4 exports
+    * into pX (no 8B FLOAT2_EXPORT fusion), batched across scoreboard waits. */
    nir_def *outs[4] = {
       a,
       bvec,

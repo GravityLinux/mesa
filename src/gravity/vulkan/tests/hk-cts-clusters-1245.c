@@ -266,7 +266,6 @@ test_gpl_per_vertex_fs_native_companion(struct hk_device *dev)
       .attachments = {{.write_mask = 0xf}},
    };
    const struct vk_graphics_pipeline_state state = {
-      .pipeline_flags = VK_PIPELINE_CREATE_2_LIBRARY_BIT_KHR,
       .rp = &rp,
       .cb = &cb,
    };

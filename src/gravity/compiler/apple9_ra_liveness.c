@@ -9,6 +9,7 @@
 #include "agx_compile.h"
 
 #include <assert.h>
+#include <limits.h>
 #include <stdlib.h>
 #include <string.h>
 #include "util/bitset.h"
@@ -803,6 +804,8 @@ liveness_val_tracked(const struct agx_apple9_vir_program *p,
                      const struct apple9_ra_liveness_config *cfg,
                      const BITSET_WORD *pub_defs, uint32_t v)
 {
+   if (cfg->mode == APPLE9_RA_LIVENESS_MEM)
+      return v < p->value_count && cfg->mem_nodes[v] != UINT32_MAX;
    if (!is_valid_gpr(p, pub_defs, v))
       return false;
    if (cfg->mode == APPLE9_RA_LIVENESS_SPILL && cfg->skip_mem &&
@@ -819,6 +822,14 @@ liveness_instr_defs(const struct agx_apple9_vir_program *p,
 {
    if (ins->dest == AGX_APPLE9_VREG_INVALID)
       return 0;
+
+   if (cfg->mode == APPLE9_RA_LIVENESS_MEM) {
+      if (ins->dest < p->value_count && cfg->mem_nodes[ins->dest] != UINT32_MAX) {
+         out[0] = ins->dest;
+         return 1;
+      }
+      return 0;
+   }
 
    const unsigned comps =
       (cfg->mode == APPLE9_RA_LIVENESS_VALIDATE && ins->dest_components == 0)
@@ -903,6 +914,10 @@ apple9_ra_liveness_run(struct agx_apple9_vir_program *p,
       return false;
 
    const enum apple9_ra_liveness_mode mode = cfg->mode;
+   if (mode == APPLE9_RA_LIVENESS_MEM &&
+       (!cfg->mem_nodes || !cfg->flat_live_out || !cfg->flat_live_words))
+      return false;
+
    struct apple9_ra_liveness_info local_info;
    struct apple9_ra_liveness_info *info =
       (mode == APPLE9_RA_LIVENESS_GPR)
@@ -929,8 +944,9 @@ apple9_ra_liveness_run(struct agx_apple9_vir_program *p,
 
    const unsigned vcount = p->value_count;
    const size_t live_words =
-      cfg->flat_live_words ? (size_t)cfg->flat_live_words
-                           : BITSET_WORDS(MAX2(vcount, 1u));
+      (mode != APPLE9_RA_LIVENESS_MEM && cfg->flat_live_words)
+         ? (size_t)cfg->flat_live_words
+         : BITSET_WORDS(MAX2(vcount, 1u));
    const size_t live_bytes = live_words * sizeof(BITSET_WORD);
 
    void *mem_ctx = (info && cfg->gpr_out) ? ralloc_context(NULL) : NULL;
@@ -1072,7 +1088,8 @@ apple9_ra_liveness_run(struct agx_apple9_vir_program *p,
          if (mode == APPLE9_RA_LIVENESS_VALIDATE) {
             if (is_validate_phys_op(p, I))
                continue;
-         } else if (I->op == AGX_APPLE9_VIR_DEVICE_ATOMIC_RESULT) {
+         } else if (mode != APPLE9_RA_LIVENESS_MEM &&
+                    I->op == AGX_APPLE9_VIR_DEVICE_ATOMIC_RESULT) {
             continue;
          }
 
@@ -1088,7 +1105,8 @@ apple9_ra_liveness_run(struct agx_apple9_vir_program *p,
             }
          }
 
-         if (I->op == AGX_APPLE9_VIR_ABI_RETURN) {
+         if (mode != APPLE9_RA_LIVENESS_MEM &&
+             I->op == AGX_APPLE9_VIR_ABI_RETURN) {
             has_abi_ret = true;
             for (unsigned k = 0; k < p->live_out_count; ++k) {
                if (mode == APPLE9_RA_LIVENESS_GPR &&
@@ -1102,7 +1120,9 @@ apple9_ra_liveness_run(struct agx_apple9_vir_program *p,
             continue;
          }
 
-         if (I->op == AGX_APPLE9_VIR_SPLIT && mode != APPLE9_RA_LIVENESS_SPILL) {
+         if (I->op == AGX_APPLE9_VIR_SPLIT &&
+             mode != APPLE9_RA_LIVENESS_SPILL &&
+             mode != APPLE9_RA_LIVENESS_MEM) {
             if (mode == APPLE9_RA_LIVENESS_VALIDATE) {
                unsigned comps = (I->dest == AGX_APPLE9_VREG_INVALID)
                                    ? 0u
@@ -1162,7 +1182,8 @@ apple9_ra_liveness_run(struct agx_apple9_vir_program *p,
          }
       }
 
-      if (!blk->cfg_succs[0] && !blk->cfg_succs[1]) {
+      if (mode != APPLE9_RA_LIVENESS_MEM &&
+          !blk->cfg_succs[0] && !blk->cfg_succs[1]) {
          blk_is_exit[b] = true;
          blk_has_abi_ret[b] =
             (mode == APPLE9_RA_LIVENESS_SPILL) ? prog_has_abi_ret : has_abi_ret;
@@ -1187,7 +1208,8 @@ apple9_ra_liveness_run(struct agx_apple9_vir_program *p,
    const size_t cross_words = BITSET_WORDS(MAX2(cross_count, 1u));
    const size_t flat_word_limit = 2u * 1024u * 1024u;
    const bool use_compact =
-      !num_blocks || cross_words <= flat_word_limit / num_blocks;
+      mode == APPLE9_RA_LIVENESS_MEM || !num_blocks ||
+      cross_words <= flat_word_limit / num_blocks;
    const bool use_sparse_cfg = (!use_compact && mode == APPLE9_RA_LIVENESS_GPR);
    const size_t row_words = use_compact ? cross_words : live_words;
    const size_t row_bytes = row_words * sizeof(BITSET_WORD);
@@ -1205,7 +1227,12 @@ apple9_ra_liveness_run(struct agx_apple9_vir_program *p,
    uint32_t *def_arr = util_dynarray_begin(&all_defs);
 
    if (use_compact) {
-      const unsigned total_words = MAX2((unsigned)((size_t)num_blocks * cross_words), 1u);
+      if (num_blocks &&
+          (cross_words > UINT_MAX / num_blocks ||
+           cross_words > SIZE_MAX / sizeof(BITSET_WORD) / num_blocks))
+         goto fail;
+      const unsigned total_words =
+         (unsigned)MAX2((size_t)num_blocks * cross_words, (size_t)1);
       vreg_to_compact = ralloc_array(scratch_ctx, uint32_t, MAX2(vcount, 1u));
       compact_to_vreg = ralloc_array(scratch_ctx, uint32_t, MAX2(cross_count, 1u));
       live_in_flat = rzalloc_array(scratch_ctx, BITSET_WORD, total_words);
@@ -1356,7 +1383,7 @@ apple9_ra_liveness_run(struct agx_apple9_vir_program *p,
          if (has_phis) {
             memcpy(edge_base, b_li, row_bytes);
             agx_apple9_foreach_phi(blk, phi) {
-               if (phi->dest < vcount && is_valid_gpr(p, pub_defs, phi->dest)) {
+               if (liveness_val_tracked(p, cfg, pub_defs, phi->dest)) {
                   uint32_t idx = use_compact ? vreg_to_compact[phi->dest] : phi->dest;
                   if (idx != UINT32_MAX)
                      BITSET_CLEAR(edge_base, idx);
@@ -1520,6 +1547,22 @@ apple9_ra_liveness_run(struct agx_apple9_vir_program *p,
 
          info->block_peak_gprs[b] = block_peak;
          global_peak = MAX2(global_peak, block_peak);
+         continue;
+      }
+
+      if (mode == APPLE9_RA_LIVENESS_MEM) {
+         BITSET_WORD *dst_out =
+            cfg->flat_live_out + (size_t)b * cfg->flat_live_words;
+         memset(dst_out, 0, cfg->flat_live_words * sizeof(BITSET_WORD));
+         const BITSET_WORD *lo = live_out_flat + (size_t)b * cross_words;
+         for (size_t w = 0; w < cross_words; ++w) {
+            uint32_t word = lo[w];
+            while (word) {
+               unsigned bit = u_bit_scan(&word);
+               uint32_t v = compact_to_vreg[w * BITSET_WORDBITS + bit];
+               BITSET_SET(dst_out, cfg->mem_nodes[v]);
+            }
+         }
          continue;
       }
 

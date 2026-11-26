@@ -115,11 +115,12 @@ apple9_ra_exec_pipe(const struct agx_apple9_vir_instr *ins);
 bool apple9_ra_dce(struct agx_apple9_vir_program *p);
 bool apple9_ra_dce_ex(struct agx_apple9_vir_program *p, bool post_spill_only);
 
-/* Unified CFG liveness engine modes shared by scheduling, spilling, and
- * post-RA validation. */
+/* Unified CFG liveness engine modes shared by scheduling, spilling, spill
+ * coalescing, and post-RA validation. */
 enum apple9_ra_liveness_mode {
    APPLE9_RA_LIVENESS_GPR,
    APPLE9_RA_LIVENESS_SPILL,
+   APPLE9_RA_LIVENESS_MEM,
    APPLE9_RA_LIVENESS_VALIDATE,
 };
 
@@ -130,6 +131,7 @@ struct apple9_ra_liveness_config {
    const BITSET_WORD *pub_defs;
    const BITSET_WORD *direct_lanes;
    const struct apple9_ra_spill_state *spill_state;
+   const uint32_t *mem_nodes;
    bool skip_mem;
    bool set_kills;
    struct apple9_ra_liveness_info *gpr_out;

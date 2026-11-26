@@ -745,63 +745,6 @@ TEST(Apple9SharedRa, G16OccupancyStepFunctionMatchesSilicon)
    }
 }
 
-TEST(Apple9SharedRa, AllocationCheaperBucketsRegistersByOccupancyTier)
-{
-   /* On G16G, 31 and 32 GPRs sit in the same 1280-thread occupancy tier
-    * (<= 32 GPRs), while 33 GPRs drops to 1152 threads/core. Meanwhile
-    * 50, 53, and 80 GPRs all sit in the flat 45..96 GPR (832-thread) tier. */
-   const unsigned base_gprs = 31;
-   const unsigned same_tier_gprs = 32;
-   const unsigned worse_tier_gprs = 33;
-
-   /* Latency-hiding schedule uses +1 GPR (same occupancy tier) and +2 bytes,
-    * but eliminates 16 dependency-gap stalls: MUST NOT be vetoed. */
-   agx_apple9_allocation_cost plain = {
-      .spills = 0, .instructions = 10, .bytes = 80, .dependency_gaps = 32,
-      .registers = base_gprs, .peak_registers = base_gprs,
-   };
-   agx_apple9_allocation_cost latency = {
-      .spills = 0, .instructions = 10, .bytes = 82, .dependency_gaps = 16,
-      .registers = same_tier_gprs, .peak_registers = same_tier_gprs,
-   };
-   EXPECT_TRUE(agx_apple9_allocation_cheaper(latency, plain));
-   EXPECT_FALSE(agx_apple9_allocation_cheaper(plain, latency));
-
-   /* Dropping to a lower real G16G occupancy tier IS vetoed even with fewer dep gaps. */
-   agx_apple9_allocation_cost low_occ = latency;
-   low_occ.registers = worse_tier_gprs;
-   low_occ.dependency_gaps = 0;
-   EXPECT_TRUE(agx_apple9_allocation_cheaper(plain, low_occ));
-   EXPECT_FALSE(agx_apple9_allocation_cheaper(low_occ, plain));
-
-   /* In the flat 45..96 GPR shelf (all 832 thr/core), latency hiding at 64 GPRs
-    * beats 52 GPRs with higher stalls, and spilling to hit 52 GPRs is rejected. */
-   agx_apple9_allocation_cost flat52 = {
-      .spills = 0, .instructions = 20, .bytes = 120, .dependency_gaps = 32,
-      .registers = 52, .peak_registers = 52,
-   };
-   agx_apple9_allocation_cost flat64 = {
-      .spills = 0, .instructions = 20, .bytes = 120, .dependency_gaps = 8,
-      .registers = 64, .peak_registers = 64,
-   };
-   EXPECT_TRUE(agx_apple9_allocation_cheaper(flat64, flat52));
-   EXPECT_FALSE(agx_apple9_allocation_cheaper(flat52, flat64));
-
-   /* Spills remain strictly highest priority over occupancy and dep gaps. */
-   agx_apple9_allocation_cost spilling = plain;
-   spilling.spills = 1;
-   spilling.dependency_gaps = 0;
-   EXPECT_TRUE(agx_apple9_allocation_cheaper(low_occ, spilling));
-   EXPECT_FALSE(agx_apple9_allocation_cheaper(spilling, low_occ));
-
-   /* Equal spills, occupancy tier, and dep gaps tie-break by instrs -> bytes -> regs. */
-   agx_apple9_allocation_cost fewer_bytes = plain;
-   fewer_bytes.bytes = plain.bytes - 2;
-   fewer_bytes.registers = same_tier_gprs;
-   EXPECT_TRUE(agx_apple9_allocation_cheaper(fewer_bytes, plain));
-   EXPECT_FALSE(agx_apple9_allocation_cheaper(plain, fewer_bytes));
-}
-
 TEST(Apple9SharedRa, NativeImageStoreExAndVolumeMinLodAllocateAndPack)
 {
    nir_builder nir = nir_builder_init_simple_shader(

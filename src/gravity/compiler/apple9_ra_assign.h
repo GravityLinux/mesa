@@ -84,7 +84,6 @@ struct apple9_ra_assign_result {
    unsigned num_copies_emitted;  /* Physical GPR moves + swaps emitted */
    unsigned num_spills_emitted;  /* Physical spill stores + loads emitted */
    bool has_spills;              /* True if any RA_MEM spill occurred */
-   bool uniform_remat_used;      /* True if immutable-uniform remat fired */
    bool needs_copy_register;     /* True if a high-bank immediate needed COPY_REG */
    bool needs_spill_headroom;    /* True if eviction ran out of free GPRs */
 };

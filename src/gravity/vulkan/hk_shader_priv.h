@@ -174,5 +174,6 @@ VkResult hk_apple9_compile_graphics(
    const struct hk_apple9_graphics_key *key_in, const uint64_t *fs_interp,
    const VkAllocationCallbacks *alloc, struct vk_shader **out);
 nir_shader *hk_apple9_null_fs_nir(bool sample_mask);
+bool hk_apple9_cap_loop_unroll_l1i(nir_shader *nir, bool clear_unroll_hints);
 void hk_apple9_graphics_key(struct hk_apple9_graphics_key *key,
                             const struct vk_graphics_pipeline_state *state);

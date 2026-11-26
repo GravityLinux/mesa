@@ -1354,13 +1354,6 @@ uint32_t agx_apple9_vir_emit_entry_reg(struct agx_apple9_vir_program *program,
 bool agx_apple9_vir_emit_abi_return(struct agx_apple9_vir_program *program);
 
 struct nir_shader;
-struct agx_apple9_allocation_cost {
-   uint64_t spills, instructions, bytes, dependency_gaps;
-   unsigned registers, peak_registers;
-   bool has_copies;
-};
-bool agx_apple9_allocation_cheaper(struct agx_apple9_allocation_cost a,
-                                   struct agx_apple9_allocation_cost b);
 bool agx_apple9_allocate_shared(struct agx_apple9_vir_program *program,
                                  struct nir_shader *nir, const char **reason);
 bool agx_apple9_prepare_publications(struct agx_apple9_vir_program *program,

@@ -12,11 +12,11 @@
  */
 
 #include "apple9_ra_spill.h"
+#include "apple9_ra_sched.h"
 #include "util/bitset.h"
 #include "util/macros.h"
 #include "util/ralloc.h"
 #include "util/u_math.h"
-#include "util/u_worklist.h"
 
 #include <assert.h>
 #include <limits.h>
@@ -192,80 +192,32 @@ apple9_ra_spill_coalesce_prepare(const struct agx_apple9_vir_program *program,
    }
    assert(idx == n);
 
-   /* Compute exact RA_MEM liveness over logical CFG (compact g->n bitsets). */
-   BITSET_WORD *live_in = calloc((size_t)num_blocks * g->stride, sizeof(BITSET_WORD));
-   BITSET_WORD *live_out = calloc((size_t)num_blocks * g->stride, sizeof(BITSET_WORD));
-   BITSET_WORD *edge_live = calloc(g->stride, sizeof(BITSET_WORD));
-   if (!live_in || !live_out || !edge_live) {
-      free(live_in);
+   /* Compute exact RA_MEM liveness over logical CFG via shared liveness engine. */
+   if (num_blocks > SIZE_MAX / g->stride) {
+      free(cfg_blocks);
+      ralloc_free(g);
+      return NULL;
+   }
+   BITSET_WORD *live_out =
+      calloc((size_t)num_blocks * g->stride, sizeof(BITSET_WORD));
+   BITSET_WORD *live = calloc(g->stride, sizeof(BITSET_WORD));
+   const struct apple9_ra_liveness_config lcfg = {
+      .mode = APPLE9_RA_LIVENESS_MEM,
+      .cfg_blocks = cfg_blocks,
+      .num_blocks = num_blocks,
+      .mem_nodes = g->node,
+      .flat_live_out = live_out,
+      .flat_live_words = g->stride,
+   };
+   if (!live_out || !live || !apple9_ra_liveness_run(mut, &lcfg)) {
       free(live_out);
-      free(edge_live);
+      free(live);
       free(cfg_blocks);
       ralloc_free(g);
       return NULL;
    }
 
-   u_worklist worklist;
-   u_worklist_init(&worklist, num_blocks, NULL);
-   for (unsigned bi = 0; bi < num_blocks; ++bi)
-      u_worklist_push_head(&worklist, cfg_blocks[bi], cfg_index);
-
-   while (!u_worklist_is_empty(&worklist)) {
-      struct agx_apple9_block *blk =
-         u_worklist_pop_head(&worklist, struct agx_apple9_block, cfg_index);
-      BITSET_WORD *in = live_in + (size_t)blk->cfg_index * g->stride;
-      BITSET_WORD *out = live_out + (size_t)blk->cfg_index * g->stride;
-      memcpy(in, out, g->stride * sizeof(BITSET_WORD));
-
-      for (struct agx_apple9_vir_instr *I = agx_apple9_block_last_instr(blk); I;
-           I = agx_apple9_instr_prev(I)) {
-         if (I->op == AGX_APPLE9_VIR_PHI)
-            continue;
-         if (I->dest < alloc && g->node[I->dest] != UINT32_MAX)
-            BITSET_CLEAR(in, g->node[I->dest]);
-         unsigned ns = agx_apple9_vir_nr_srcs(I);
-         for (unsigned s = 0; s < ns; ++s) {
-            uint32_t sv = agx_apple9_vir_src(I, s);
-            if (sv < alloc && g->node[sv] != UINT32_MAX)
-               BITSET_SET(in, g->node[sv]);
-         }
-      }
-
-      for (unsigned p = 0; p < blk->num_cfg_preds; ++p) {
-         struct agx_apple9_block *pred = blk->cfg_preds[p];
-         if (!pred || !pred->cfg_active)
-            continue;
-         memcpy(edge_live, in, g->stride * sizeof(BITSET_WORD));
-
-         agx_apple9_foreach_phi(blk, phi) {
-            if (phi->dest < alloc && g->node[phi->dest] != UINT32_MAX)
-               BITSET_CLEAR(edge_live, g->node[phi->dest]);
-         }
-         agx_apple9_foreach_phi(blk, phi) {
-            if (p >= agx_apple9_vir_nr_srcs(phi))
-               continue;
-            uint32_t sv = agx_apple9_vir_src(phi, p);
-            if (sv < alloc && g->node[sv] != UINT32_MAX)
-               BITSET_SET(edge_live, g->node[sv]);
-         }
-
-         BITSET_WORD *pred_out = live_out + (size_t)pred->cfg_index * g->stride;
-         bool changed = false;
-         for (unsigned w = 0; w < g->stride; ++w) {
-            BITSET_WORD merged = pred_out[w] | edge_live[w];
-            if (merged != pred_out[w]) {
-               pred_out[w] = merged;
-               changed = true;
-            }
-         }
-         if (changed)
-            u_worklist_push_tail(&worklist, pred, cfg_index);
-      }
-   }
-   u_worklist_fini(&worklist);
-
    /* Build exact RA_MEM interference graph. */
-   BITSET_WORD *live = edge_live;
    for (unsigned bi = 0; bi < num_blocks; ++bi) {
       struct agx_apple9_block *block = cfg_blocks[bi];
       memcpy(live, live_out + (size_t)bi * g->stride,
@@ -302,9 +254,8 @@ apple9_ra_spill_coalesce_prepare(const struct agx_apple9_vir_program *program,
       clique(g, live);
    }
 
-   free(live_in);
    free(live_out);
-   free(edge_live);
+   free(live);
    free(cfg_blocks);
    return g;
 }

@@ -4794,7 +4794,6 @@ apple9_ra_allocate_native(struct agx_apple9_vir_program *program,
          goto cleanup;
       }
       res->has_spills = spill_state.has_spills;
-      res->uniform_remat_used = spill_state.uniform_remat_used;
       if (spill_state.has_spills)
          reserved = spill_reserved;
 
