@@ -50,7 +50,8 @@ agx_compile_apple9_precompiled(struct agx_bg_eot_cache *cache,
       abort();
    }
    ralloc_free(nir);
-   p->bo = agx_bo_create(cache->dev, part.info.binary_size, 0,
+   /* Reserve a 1 KiB mapped USC instruction prefetch tail past STOP. */
+   p->bo = agx_bo_create(cache->dev, part.info.binary_size + 1024, 0,
                          AGX_BO_EXEC | AGX_BO_LOW_VA | AGX_BO_WRITEBACK,
                          "Apple9 internal shader");
    if (!p->bo) {

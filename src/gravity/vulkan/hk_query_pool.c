@@ -61,16 +61,24 @@ hk_reports_per_query(struct hk_query_pool *pool)
 static void
 hk_flush_if_timestamp(struct hk_cmd_buffer *cmd, struct hk_query_pool *pool)
 {
-   /* There might not be a barrier between the timestamp write and the copy
-    * otherwise but we need one to give the CPU a chance to write the timestamp.
-    * This could maybe optimized.
+   /* Only end streams that have a pending timestamp write targeting this pool
+    * (or graphics post_gfx timestamp copies), avoiding splits on unrelated
+    * open compute or graphics streams.
     */
    if (pool->vk.query_type == VK_QUERY_TYPE_TIMESTAMP) {
-      perf_debug(cmd, "Flushing for timestamp copy");
-      hk_cs_end_hint(cmd, HK_CS_END_QUERY);
-      hk_cmd_buffer_end_graphics(cmd);
-      hk_cs_end_hint(cmd, HK_CS_END_QUERY);
-      hk_cmd_buffer_end_compute(cmd);
+      if (cmd->current_cs.gfx &&
+          (cmd->current_cs.gfx->timestamp.end.handle == pool->handle ||
+           cmd->current_cs.post_gfx != NULL)) {
+         perf_debug(cmd, "Flushing gfx for timestamp copy");
+         hk_cs_end_hint(cmd, HK_CS_END_QUERY);
+         hk_cmd_buffer_end_graphics(cmd);
+      }
+      if (cmd->current_cs.cs &&
+          cmd->current_cs.cs->timestamp.end.handle == pool->handle) {
+         perf_debug(cmd, "Flushing compute for timestamp copy");
+         hk_cs_end_hint(cmd, HK_CS_END_QUERY);
+         hk_cmd_buffer_end_compute(cmd);
+      }
    }
 }
 
@@ -141,7 +149,7 @@ hk_dispatch_imm_writes(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
 
 void
 hk_queue_write(struct hk_cmd_buffer *cmd, uint64_t address, uint32_t value,
-               bool after_gfx)
+               bool after_gfx, bool flush)
 {
    unsigned scope = cmd->sync_scope ?: HK_SYNC_ALL;
    struct hk_cs *cs = hk_cmd_buffer_get_cs_general(
@@ -162,17 +170,16 @@ hk_queue_write(struct hk_cmd_buffer *cmd, uint64_t address, uint32_t value,
       return;
    }
 
-   /* As soon as we mark a query available, it needs to be available system
-    * wide, otherwise a CPU-side get result can query. As such, we cache flush
-    * before and then let coherency works its magic. Without this barrier, we
-    * get flakes in
-    *
-    * dEQP-VK.query_pool.occlusion_query.get_results_conservative_size_64_wait_query_without_availability_draw_triangles_discard
+   /* As soon as we mark a query available or signal a host-visible event,
+    * prior GPU writes need to be visible system wide. Resetting an event does
+    * not publish GPU memory writes to host and skips this flush.
     */
-   struct hk_device *dev = hk_cmd_buffer_device(cmd);
-   if (!hk_ensure_cs_has_space(cmd, cs, AGX_CDM_BARRIER_LENGTH))
-      return;
-   hk_cdm_cache_flush(dev, cs);
+   if (flush) {
+      struct hk_device *dev = hk_cmd_buffer_device(cmd);
+      if (!hk_ensure_cs_has_space(cmd, cs, AGX_CDM_BARRIER_LENGTH))
+         return;
+      hk_cdm_cache_flush(dev, cs);
+   }
 
    perf_debug(cmd, "Queued write");
    libagx_write_u32(cmd, agx_1d(1), AGX_BARRIER_ALL, address, value);
@@ -361,7 +368,6 @@ hk_CreateQueryPool(VkDevice device, const VkQueryPoolCreateInfo *pCreateInfo,
    VK_FROM_HANDLE(hk_device, dev, device);
    struct hk_query_pool *pool;
 
-   bool occlusion = pCreateInfo->queryType == VK_QUERY_TYPE_OCCLUSION;
    bool timestamp = pCreateInfo->queryType == VK_QUERY_TYPE_TIMESTAMP;
 
    pool =
@@ -369,16 +375,13 @@ hk_CreateQueryPool(VkDevice device, const VkQueryPoolCreateInfo *pCreateInfo,
    if (!pool)
       return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
 
-   /* We place the availability first and then data */
+   /* We place the availability first and then data. Occlusion queries are
+    * accumulated into pool->bo by compute (ISP writes cs->occlusion_base), so
+    * pool->bo needs neither page alignment nor an uncached CPU mapping. */
    pool->query_start = 0;
    if (hk_has_available(pool)) {
-      /* Keep visibility results page aligned, as with the former standalone
-       * hardware table. CPU report alignment alone is insufficient.
-       */
-      unsigned alignment =
-         occlusion ? AIL_PAGESIZE : sizeof(struct hk_query_report);
-      pool->query_start =
-         align64((uint64_t)pool->vk.query_count * sizeof(uint32_t), alignment);
+      pool->query_start = align64((uint64_t)pool->vk.query_count * sizeof(uint32_t),
+                                  sizeof(struct hk_query_report));
    }
 
    uint32_t reports_per_query = hk_reports_per_query(pool);
@@ -388,8 +391,7 @@ hk_CreateQueryPool(VkDevice device, const VkQueryPoolCreateInfo *pCreateInfo,
       uint64_t bo_size = pool->query_start +
                          (uint64_t)pool->query_stride * pool->vk.query_count;
 
-      /* Preserve the uncached CPU mapping of native visibility results. */
-      enum agx_bo_flags flags = occlusion ? 0 : AGX_BO_WRITEBACK;
+      enum agx_bo_flags flags = AGX_BO_WRITEBACK;
       /* The kernel requires that timestamp buffers are SHARED. */
       if (timestamp)
          flags |= AGX_BO_SHARED;
@@ -680,10 +682,10 @@ hk_cmd_begin_end_query(struct hk_cmd_buffer *cmd, struct hk_query_pool *pool,
                              VK_ACCESS_2_SHADER_WRITE_BIT);
          unsigned saved_scope = cmd->sync_scope;
          cmd->sync_scope = HK_SYNC_COMPUTE;
-         hk_queue_write(cmd, available, 1, false);
+         hk_queue_write(cmd, available, 1, false, true);
          cmd->sync_scope = saved_scope;
       } else {
-         hk_queue_write(cmd, available, 1, false);
+         hk_queue_write(cmd, available, 1, false, true);
       }
    }
 }

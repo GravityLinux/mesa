@@ -1197,8 +1197,13 @@ hk_bound_sw_vs_before_gs(struct hk_graphics_state *gfx)
    return &api->variants[HK_VS_VARIANT_SW];
 }
 
+struct agx_ptr hk_pool_alloc_tail(struct hk_cmd_buffer *cmd, uint32_t size,
+                                  uint32_t alignment,
+                                  enum hk_cmd_pool_kind kind, uint32_t tail);
+
 struct agx_ptr hk_pool_alloc_internal(struct hk_cmd_buffer *cmd, uint32_t size,
-                                      uint32_t alignment, enum hk_cmd_pool_kind kind);
+                                      uint32_t alignment,
+                                      enum hk_cmd_pool_kind kind);
 
 uint64_t hk_pool_upload(struct hk_cmd_buffer *cmd, const void *data,
                         uint32_t size, uint32_t alignment);
@@ -1228,8 +1233,9 @@ static inline struct agx_ptr
 hk_pool_cs_alloc(struct hk_cmd_buffer *cmd, uint32_t size, uint32_t alignment,
                  bool compute)
 {
-   return !compute ? hk_pool_context_alloc(cmd, size, alignment)
-                   : hk_pool_alloc(cmd, size, alignment);
+   return hk_pool_alloc_tail(cmd, size, alignment,
+                             compute ? HK_CMD_POOL_MAIN : HK_CMD_POOL_CONTEXT,
+                             HK_CS_PREFETCH_TAIL);
 }
 
 static inline void
@@ -1477,6 +1483,15 @@ hk_cmd_buffer_get_cs(struct hk_cmd_buffer *cmd, bool compute)
                 HK_SYNC_GRAPHICS | HK_SYNC_DRAW_INDIRECT;
    return hk_cmd_buffer_get_cs_general(cmd, ptr, compute, stages);
 }
+
+/* Tail bytes reserved at the end of every control stream chunk so stream
+ * links, terminators, and CDM end-of-stream cache flushes always fit in-place.
+ */
+#define HK_VDM_TAIL_RESERVE \
+   MAX2(AGX_VDM_STREAM_LINK_LENGTH, AGX_VDM_STREAM_TERMINATE_LENGTH)
+#define HK_CDM_TAIL_RESERVE \
+   (AGX_CDM_BARRIER_LENGTH + \
+    MAX2(AGX_CDM_STREAM_LINK_LENGTH, AGX_CDM_STREAM_TERMINATE_LENGTH))
 
 bool hk_ensure_cs_has_space(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                             size_t space);
@@ -1774,7 +1789,7 @@ void hk_dispatch_precomp(struct hk_cmd_buffer *cmd, struct agx_grid grid,
 #define MESA_DISPATCH_PRECOMP hk_dispatch_precomp
 
 void hk_queue_write(struct hk_cmd_buffer *cmd, uint64_t address, uint32_t value,
-                    bool after_gfx);
+                    bool after_gfx, bool flush);
 
 struct agx_robustness hk_prolog_robustness(struct hk_device *dev);
 

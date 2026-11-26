@@ -569,7 +569,11 @@ agx_open_device(void *memctx, struct agx_device *dev)
    assert(reservation == LIBAGX_PRINTF_BUFFER_ADDRESS);
    reservation += LIBAGX_PRINTF_BUFFER_SIZE;
 
-   dev->guard_size = AIL_PAGESIZE;
+   /* Under soft-fault (always enabled on Apple9 unless AGX_DBG_NOSOFT),
+    * bounded loads and vertex pulls validate bounds in software and shader/CS
+    * prefetch tails live inside mapped BOs, so an unmapped trailing VA guard
+    * page per BO is unnecessary and wastes scarce 4 GiB USC/context VA space. */
+   dev->guard_size = agx_has_soft_fault(dev) ? 0 : AIL_PAGESIZE;
    uint64_t default_shader_base =
       ALIGN_POT(MAX2(dev->params.vm_start, reservation), 0x100000000ull);
 

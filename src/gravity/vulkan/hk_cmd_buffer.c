@@ -325,18 +325,21 @@ hk_cmd_buffer_alloc_bo(struct hk_cmd_buffer *cmd, enum hk_cmd_pool_kind kind,
 }
 
 struct agx_ptr
-hk_pool_alloc_internal(struct hk_cmd_buffer *cmd, uint32_t size,
-                       uint32_t alignment, enum hk_cmd_pool_kind kind)
+hk_pool_alloc_tail(struct hk_cmd_buffer *cmd, uint32_t size,
+                   uint32_t alignment, enum hk_cmd_pool_kind kind,
+                   uint32_t tail)
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    struct hk_uploader *uploader = &cmd->uploader[kind];
+   assert(tail < HK_CMD_BO_SIZE);
+   const uint32_t usable = HK_CMD_BO_SIZE - tail;
 
    /* Specially handle large allocations owned by the command buffer, e.g. used
     * for statically allocated vertex output buffers with geometry shaders.
     */
-   if (size > HK_CMD_BO_SIZE) {
+   if (size > usable) {
       struct agx_bo *bo =
-         agx_bo_create(&dev->dev, size, alignment,
+         agx_bo_create(&dev->dev, size + tail, alignment,
                        hk_cmd_pool_bo_flags(dev, kind), "Large pool allocation");
       if (!bo) {
          vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
@@ -363,11 +366,11 @@ hk_pool_alloc_internal(struct hk_cmd_buffer *cmd, uint32_t size,
       };
    }
 
-   assert(size <= HK_CMD_BO_SIZE);
+   assert(size <= usable);
    assert(alignment > 0);
 
    struct hk_upload_chunk *chunk =
-      hk_upload_find_chunk(uploader->chunks, HK_CMD_BO_SIZE, size, alignment);
+      hk_upload_find_chunk(uploader->chunks, usable, size, alignment);
    if (chunk) {
       uint32_t offset = align(chunk->offset, alignment);
       chunk->offset = offset + size;
@@ -395,6 +398,13 @@ hk_pool_alloc_internal(struct hk_cmd_buffer *cmd, uint32_t size,
       .gpu = bo->bo->va->addr,
       .cpu = bo->map,
    };
+}
+
+struct agx_ptr
+hk_pool_alloc_internal(struct hk_cmd_buffer *cmd, uint32_t size,
+                       uint32_t alignment, enum hk_cmd_pool_kind kind)
+{
+   return hk_pool_alloc_tail(cmd, size, alignment, kind, 0);
 }
 
 /* Upload a per-draw table, reusing the previous upload of the same kind when
@@ -1793,16 +1803,18 @@ hk_ensure_cs_has_space(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
 
    size_t link_length =
       vdm ? AGX_VDM_STREAM_LINK_LENGTH : AGX_CDM_STREAM_LINK_LENGTH;
+   /* Always leave room for a link tag or finalization (CDM appends a cache
+    * flush before its terminate or merge link). Hardware VDM/CDM prefetch
+    * tail (HK_CS_PREFETCH_TAIL) is reserved once at the end of each command
+    * BO by hk_pool_cs_alloc(), so every chunk is followed by mapped memory
+    * without cutting 0x800 out of each chunk.
+    */
+   size_t tail_reserve = vdm ? HK_VDM_TAIL_RESERVE : HK_CDM_TAIL_RESERVE;
 
    /* Assert that we have space for a link tag */
    assert((cs->current + link_length) <= cs->end && "Encoder overflowed");
 
-   /* Always leave room for a link tag, in case we run out of space later,
-    * plus padding because VDM apparently overreads?
-    *
-    * 0x200 is not enough. 0x400 seems to work. 0x800 for safety.
-    */
-   space += link_length + 0x800;
+   space += tail_reserve;
 
    /* If there is room in the command buffer, we're done */
    if (likely((cs->end - cs->current) >= space))

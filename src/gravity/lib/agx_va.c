@@ -161,10 +161,7 @@ agx_va_alloc(struct agx_device *dev, uint64_t size_B, uint64_t align_B,
    if (!va)
       return NULL;
 
-   /* All allocations need a guard at the end to prevent overreads.
-    *
-    * TODO: Even with soft fault?
-    */
+   /* Append trailing guard VA space when non-zero (disabled under soft-fault). */
    size_B += dev->guard_size;
 
    struct util_vma_heap *heap = agx_vma_heap(dev, flags);

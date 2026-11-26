@@ -250,7 +250,7 @@ hk_CmdSetEvent2(VkCommandBuffer commandBuffer, VkEvent _event,
 
    unsigned saved_scope = cmd->sync_scope;
    cmd->sync_scope = HK_SYNC_COMPUTE;
-   hk_queue_write(cmd, event->addr, VK_EVENT_SET, false);
+   hk_queue_write(cmd, event->addr, VK_EVENT_SET, false, true);
    cmd->sync_scope = saved_scope;
 }
 
@@ -275,7 +275,7 @@ hk_CmdResetEvent2(VkCommandBuffer commandBuffer, VkEvent _event,
 
    unsigned saved_scope = cmd->sync_scope;
    cmd->sync_scope = HK_SYNC_COMPUTE;
-   hk_queue_write(cmd, event->addr, VK_EVENT_RESET, false);
+   hk_queue_write(cmd, event->addr, VK_EVENT_RESET, false, false);
    cmd->sync_scope = saved_scope;
 }
 

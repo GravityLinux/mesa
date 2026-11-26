@@ -114,7 +114,8 @@ hk_apple9_tile_helper(struct hk_device *dev,
       goto done;
    memcpy(&created->key, key, sizeof(*key));
    created->info = part.info;
-   created->bo = agx_bo_create(&dev->dev, part.info.binary_size, 0,
+   /* Reserve a 1 KiB mapped USC instruction prefetch tail past STOP. */
+   created->bo = agx_bo_create(&dev->dev, part.info.binary_size + 1024, 0,
                                AGX_BO_EXEC | AGX_BO_LOW_VA | AGX_BO_WRITEBACK,
                                "Vulkan Apple9 tile helper");
    if (!created->bo) {

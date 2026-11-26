@@ -187,7 +187,7 @@ hk_apple9_body_alloc(struct hk_device *dev, struct hk_apple9_body *body)
       simple_mtx_unlock(&dev->apple9_bodies.lock);
       agx_bo_unreference(&dev->dev, failed_bo);
    } else {
-      bo = agx_bo_create(&dev->dev, body->alloc_size, 0,
+      bo = agx_bo_create(&dev->dev, body->alloc_size + HK_APPLE9_BODY_TAIL, 0,
                          AGX_BO_EXEC | AGX_BO_LOW_VA, "Apple9 shader");
    }
    if (!bo)

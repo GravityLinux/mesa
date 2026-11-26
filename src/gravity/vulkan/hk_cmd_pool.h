@@ -14,6 +14,8 @@
 #include "vk_command_pool.h"
 
 #define HK_CMD_BO_SIZE (1024 * 128)
+/* Mapped prefetch tail reserved at the end of command BOs for VDM/CDM chunks. */
+#define HK_CS_PREFETCH_TAIL 0x800
 
 /* Idle command BOs kept by the device across all pools, in bytes. Beyond it,
  * returned BOs go to the BO cache, which ages them out. */
