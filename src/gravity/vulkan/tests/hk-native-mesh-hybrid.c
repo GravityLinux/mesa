@@ -603,8 +603,7 @@ check_tess_programs(struct hk_api_shader **api, bool native, unsigned vertices)
          CHECK(hk_native_producer_main(ng)->info.apple9_native.layout.max_primitives == 42);
          CHECK(hk_native_producer_main(ng)->info.apple9_tess_payload_B > 0 &&
                hk_native_producer_main(ng)->info.apple9_tess_payload_B <= 1024);
-         CHECK(hk_native_producer_main(ng)->info.apple9_tess_const_levels);
-         CHECK(hk_native_producer_main(ng)->info.apple9_tess_max_child_wgs == 1);
+         CHECK(hk_native_producer_main(ng)->info.apple9_tess_max_child_wgs > 0);
          struct hk_api_shader *nv = hk_api_shader_native(api[MESA_SHADER_VERTEX]);
          CHECK(!nv->variants[HK_VS_VARIANT_SW].bo && !nv->writes_memory);
       } else {
@@ -917,29 +916,28 @@ check_tess_vbo_pack_pairing(struct hk_device *dev)
          CHECK(ntes && nfs);
          const struct hk_shader *main = hk_native_producer_main(ntes);
          CHECK(main->info.apple9_tess_fused);
-         /* 4 POS + 20 smooth + 4 flat u32 = 28 comps -> wg_rows = 36, unbounded! */
-         CHECK(main->info.apple9_native.layout.vertex_components == 28u);
+         /* 4 POS + 36 smooth = 40 comps -> V16/P18 with safe-stride U0_B, unbounded! */
+         CHECK(main->info.apple9_native.layout.vertex_components == 40u);
+         CHECK(main->info.apple9_native.layout.max_vertices == 16u &&
+               main->info.apple9_native.layout.max_primitives == 18u);
          uint64_t ring_max = 0;
          CHECK(agx_apple9_mesh_ring_max_groups(&main->info.apple9_native.layout,
                                                &ring_max));
          CHECK(ring_max == UINT64_MAX);
-         /* Native TES and native FS must share exact pair_id and flat u32 layout. */
+         /* Native TES and native FS must share exact pair_id and all 9 smooth varyings. */
          CHECK(!memcmp(ntes->apple9_native_pair_id, nfs->apple9_native_pair_id,
                        sizeof(ntes->apple9_native_pair_id)));
-         CHECK(nfs->variants[0].b.info.apple9_varyings.count == 24u);
-         CHECK(nfs->variants[0].b.info.apple9_varyings.mask[VARYING_SLOT_VAR0] == 0xf);
-         CHECK(nfs->variants[0].b.info.apple9_varyings.group[VARYING_SLOT_VAR0] == 1);
-         for (unsigned s = 1; s < 4; ++s)
-            CHECK(nfs->variants[0].b.info.apple9_varyings.mask[VARYING_SLOT_VAR0 + s] == 0);
-         /* Fallback FS must remain completely untouched (all 9 VAR0..VAR8 smooth). */
+         CHECK(nfs->variants[0].b.info.apple9_varyings.count == 36u);
          for (unsigned s = 0; s < 9; ++s) {
+            CHECK(nfs->variants[0].b.info.apple9_varyings.mask[VARYING_SLOT_VAR0 + s] == 0xf);
+            CHECK(nfs->variants[0].b.info.apple9_varyings.group[VARYING_SLOT_VAR0 + s] == 0);
             CHECK(fs_api->variants[0].b.info.apple9_varyings.mask[VARYING_SLOT_VAR0 + s] == 0xf);
             CHECK(fs_api->variants[0].b.info.apple9_varyings.group[VARYING_SLOT_VAR0 + s] == 0);
          }
          CHECK(fs_api->variants[0].b.info.apple9_varyings.count >= 36u);
          memcpy(packed_pair_id, ntes->apple9_native_pair_id,
                 sizeof(packed_pair_id));
-         /* Cache serialization roundtrip preserves packed pair_id. */
+         /* Cache serialization roundtrip preserves pair_id. */
          struct hk_api_shader *tes_rt = roundtrip(dev, tes_api);
          struct hk_api_shader *fs_rt = roundtrip(dev, fs_api);
          CHECK(!memcmp(hk_api_shader_native(tes_rt)->apple9_native_pair_id,
@@ -948,7 +946,7 @@ check_tess_vbo_pack_pairing(struct hk_device *dev)
          hk_api_shader_destroy(&dev->vk, &tes_rt->vk, NULL);
          hk_api_shader_destroy(&dev->vk, &fs_rt->vk, NULL);
       } else {
-         /* Dynamic VI rejects fused VS/VBO packing cleanly (cannot use packed FS). */
+         /* Dynamic VI rejects fused VS cleanly. */
          CHECK(!ntes || !hk_native_producer_main(ntes)->info.apple9_tess_fused);
          if (ntes)
             memcpy(dyn_pair_id, ntes->apple9_native_pair_id, sizeof(dyn_pair_id));

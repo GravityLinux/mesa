@@ -195,7 +195,7 @@ hk_hash_apple9_native_mesh_abi(struct mesa_blake3 *ctx)
       1, /* Guarded empty-grid taskless object/mesh for indirect & cond render. */
       1, /* Multiview native mesh layer lowering from root.draw.view_index. */
       1, /* Native-only indirect output-slot lowering without fallback bloat. */
-      7, /* Native 0xd0 per-primitive output plane + GET_SR 0xe2/0xe3 + G1/G8/G11/G13/G14/G16/G20/G21/G22 unlocks. */
+      8, /* Native 0xd0 per-primitive output plane + GET_SR 0xe2/0xe3 + unified K>=1 fused tess payload. */
       hk_apple9_tess_multipatch_enabled(),
    };
    _mesa_blake3_update(ctx, abi, sizeof(abi));

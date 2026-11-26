@@ -85,35 +85,6 @@ struct hk_tess_fused_options {
    uint8_t fs_var_read_mask[32];
 };
 
-enum hk_apple9_tess_level_kind {
-   HK_APPLE9_TESS_LEVEL_DYNAMIC = 0,
-   HK_APPLE9_TESS_LEVEL_CONST = 1,
-   HK_APPLE9_TESS_LEVEL_PUSH = 2,
-   /* Upper bound min(const_value, push_float) when push_float is non-NaN;
-    * falls back to const_value if push_float is NaN. */
-   HK_APPLE9_TESS_LEVEL_PUSH_BOUND = 3,
-};
-
-struct hk_apple9_tess_level_src {
-   uint8_t kind;
-   uint8_t _pad;
-   uint16_t push_offset;
-   float const_value;
-};
-
-struct hk_apple9_tess_push_levels {
-   bool valid;
-   uint8_t domain;
-   uint8_t spacing;
-   uint8_t shape_max_v;
-   uint8_t shape_max_p;
-   uint8_t shape_p_strip;
-   uint8_t shape_tile_w;
-   uint8_t shape_tile_h;
-   bool shape_allow_whole;
-   struct hk_apple9_tess_level_src levels[6]; /* 0..3 outer, 4..5 inner */
-};
-
 struct hk_tess_fused_info {
    uint8_t domain;
    uint8_t spacing;
@@ -127,28 +98,7 @@ struct hk_tess_fused_info {
    uint16_t max_prims_per_patch;
    uint8_t mesh_max_vertices;
    uint8_t mesh_max_primitives;
-   bool constant_tess_levels;
-   struct hk_apple9_tess_push_levels push_levels;
 };
-
-struct hk_shader_info;
-
-/* Evaluate exact per-patch child mesh WG and primitive counts for a fused
- * tessellation shader using its compile-time bounds or draw-time push
- * constants when all active tess levels come from constants / push constants. */
-void hk_nir_tess_fused_eval_counts(const struct hk_shader_info *info,
-                                   const uint8_t *push_data,
-                                   uint32_t *out_max_child_wgs,
-                                   uint32_t *out_max_patch_prims);
-
-/* Bit-exact lossless packing for statically-typed UNORM8/SNORM8 (and
- * UNORM16/SNORM16) vertex-attribute passthroughs across monolithic
- * VS -> TCS -> TES -> FS fused tessellation pipelines. Packs qualifying
- * patch-constant TES->FS varyings into a single flat u32 varying (and compacts
- * exclusive TCS->TES task payload slots) without altering fallback NIR. */
-bool hk_nir_tess_fused_pack_vbo_varyings(
-   nir_shader *vs, nir_shader *tcs, nir_shader *tes, nir_shader *fs,
-   const struct agx_apple9_vertex_layout *vertex);
 
 /* Zero-PREGFX fused OBJECT(VS+TCS) -> MESH(TES) lowering over per-parent
  * GET_SR 0xe0/0xe1 task payload. Clones all inputs without mutating them. */
@@ -348,14 +298,12 @@ struct hk_shader_info {
    uint16_t apple9_gs_prims_per_run;
    /* Zero-PREGFX fused OBJECT(VS+TCS) -> MESH(TES) metadata. */
    bool apple9_tess_fused;
-   bool apple9_tess_const_levels;
    bool apple9_tess_pipeline_stats;
    uint8_t apple9_tess_patches_per_group;
    uint8_t apple9_tess_max_input_pcp;
    uint16_t apple9_tess_payload_B;
    uint16_t apple9_tess_max_child_wgs;
    uint16_t apple9_tess_max_patch_prims;
-   struct hk_apple9_tess_push_levels apple9_tess_push_levels;
    struct agx_apple9_mesh_body_info apple9_native;
 
    uint8_t apple9_render_targets;

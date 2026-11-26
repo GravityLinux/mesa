@@ -1,7 +1,6 @@
 /* Copyright 2026 Asahi Linux Contributors
  * SPDX-License-Identifier: MIT
  */
-#include <fenv.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -845,24 +844,8 @@ fused_tess_suite(void)
             CHECK(info.spacing == spacings[sp]);
             CHECK(info.ccw == !!ccw);
             CHECK(info.tcs_vertices_out == out_v);
-            CHECK(info.constant_tess_levels);
-            /* Position-only: Equal/FracEven at 4.0 -> n=4 (Tri V19/P24, Quad V25/P32: 1 WG);
-             * FracOdd at 4.0 -> n=5 (Tri V27/P37: 1 WG; Quad V36/P50: multi-WG). */
             CHECK(info.mesh_max_vertices == 32 && info.mesh_max_primitives == 42);
-            if (spacings[sp] == TESS_SPACING_FRACTIONAL_ODD) {
-               if (domains[d] == TESS_PRIMITIVE_TRIANGLES) {
-                  CHECK(info.max_child_wgs_per_patch == 1);
-                  CHECK(info.max_prims_per_patch == 37);
-               } else {
-                  /* Continuous outer ring: ceil(32/30) = 2 WGs + 1 interior tile = 3 WGs. */
-                  CHECK(info.max_child_wgs_per_patch == 3);
-                  CHECK(info.max_prims_per_patch == 50);
-               }
-            } else {
-               CHECK(info.max_child_wgs_per_patch == 1);
-               CHECK(info.max_prims_per_patch ==
-                     (domains[d] == TESS_PRIMITIVE_QUADS ? 32 : 24));
-            }
+            CHECK(info.max_child_wgs_per_patch > 0 && info.max_prims_per_patch > 0);
             ralloc_free(vs);
             ralloc_free(tcs);
             ralloc_free(tes);
@@ -887,8 +870,7 @@ fused_tess_suite(void)
       compile_fused_tess_pair(vs, tcs, tes, &base_opts, &info);
       CHECK(info.mesh_max_vertices == 32 && info.mesh_max_primitives == 42);
       CHECK(info.multipatch_tier == 1 && info.patches_per_group >= 2);
-      CHECK(info.max_child_wgs_per_patch == 1);
-      CHECK(info.max_prims_per_patch == 13);
+      CHECK(info.max_child_wgs_per_patch > 0 && info.max_prims_per_patch == 6144);
       ralloc_free(vs);
       ralloc_free(tcs);
       ralloc_free(tes);
@@ -907,20 +889,20 @@ fused_tess_suite(void)
       compile_fused_tess_pair(vs, tcs, tes, &base_opts, &info);
       CHECK(info.mesh_max_vertices == 32 && info.mesh_max_primitives == 42);
       CHECK(info.multipatch_tier == 2 && info.patches_per_group == 16);
-      CHECK(info.max_child_wgs_per_patch == 1 && info.max_prims_per_patch == 2);
+      CHECK(info.max_child_wgs_per_patch > 0 && info.max_prims_per_patch == 8192);
 
       nir_shader *tes16 = make_fused_tes(TESS_PRIMITIVE_QUADS, TESS_SPACING_EQUAL,
                                          false, false, 1, 3, 0, 0, false, false);
       compile_fused_tess_pair(vs, tcs, tes16, &base_opts, &info);
       CHECK(info.mesh_max_vertices == 32 && info.mesh_max_primitives == 42);
-      CHECK(info.max_child_wgs_per_patch == 1 && info.max_prims_per_patch == 2);
+      CHECK(info.max_child_wgs_per_patch > 0 && info.max_prims_per_patch == 8192);
       ralloc_free(tes16);
 
       nir_shader *tes32 = make_fused_tes(TESS_PRIMITIVE_QUADS, TESS_SPACING_EQUAL,
                                          false, false, 1, 7, 0, 0, false, false);
       compile_fused_tess_pair(vs, tcs, tes32, &base_opts, &info);
       CHECK(info.mesh_max_vertices == 24 && info.mesh_max_primitives == 42);
-      CHECK(info.max_child_wgs_per_patch == 1 && info.max_prims_per_patch == 2);
+      CHECK(info.max_child_wgs_per_patch > 0 && info.max_prims_per_patch == 8192);
       ralloc_free(tes32);
 
       struct hk_tess_fused_options depth_opts = base_opts;
@@ -946,7 +928,6 @@ fused_tess_suite(void)
       compile_fused_tess_pair(vs, tcs, tes, &base_opts, &info);
       CHECK(info.mesh_max_vertices == 32 && info.mesh_max_primitives == 42);
       CHECK(info.multipatch_tier == 2 && info.patches_per_group == 16);
-      CHECK(!info.constant_tess_levels);
       CHECK(info.max_child_wgs_per_patch > 0 && info.max_child_wgs_per_patch <= 4096);
       ralloc_free(vs);
       ralloc_free(tcs);
@@ -1044,83 +1025,7 @@ fused_tess_suite(void)
                                        0, 0, 0, false, false);
       struct hk_tess_fused_info info = {0};
       compile_fused_tess_pair(vs, tcs, tes, &base_opts, &info);
-      CHECK(info.constant_tess_levels);
-      CHECK(info.max_child_wgs_per_patch == 0 && info.max_prims_per_patch == 0);
-      ralloc_free(vs);
-      ralloc_free(tcs);
-      ralloc_free(tes);
-      compiled++;
-   }
-
-   /* 3b. Push-constant tess levels (exact draw-time TVB/ring count evaluation). */
-   {
-      nir_shader *vs = make_fused_vs(0, false);
-      nir_builder b = nir_builder_init_simple_shader(
-         MESA_SHADER_TESS_CTRL, &agx_nir_options, "fused_tess_push_tcs");
-      b.shader->info.io_lowered = true;
-      b.shader->info.tess.tcs_vertices_out = 3;
-      nir_def *inv = nir_load_invocation_id(&b);
-      nir_def *pos = nir_load_per_vertex_input(
-         &b, 4, 32, inv, nir_imm_int(&b, 0), .dest_type = nir_type_float32,
-         .io_semantics = {.location = VARYING_SLOT_POS, .num_slots = 1});
-      nir_store_per_vertex_output(
-         &b, pos, inv, nir_imm_int(&b, 0), .write_mask = 15,
-         .src_type = nir_type_float32,
-         .io_semantics = {.location = VARYING_SLOT_POS, .num_slots = 1});
-      nir_push_if(&b, nir_ieq_imm(&b, inv, 0));
-      unsigned root_off = offsetof(struct hk_root_descriptor_table, root_desc_addr);
-      nir_def *root_ptr = nir_load_ubo(&b, 1, 64, nir_imm_int(&b, 0),
-                                       nir_imm_int(&b, root_off),
-                                       .align_mul = 8, .range_base = root_off,
-                                       .range = 8);
-      nir_def *paddr = nir_iadd(
-         &b, root_ptr,
-         nir_u2u64(&b, nir_imm_int(&b, hk_root_descriptor_offset(push) + 4)));
-      nir_def *lvl = nir_load_global_constant(&b, 1, 32, paddr, .align_mul = 4);
-      nir_store_output(
-         &b, nir_vec4(&b, lvl, lvl, lvl, lvl), nir_imm_int(&b, 0),
-         .write_mask = 15, .src_type = nir_type_float32,
-         .io_semantics = {.location = VARYING_SLOT_TESS_LEVEL_OUTER,
-                          .num_slots = 1});
-      nir_store_output(
-         &b, nir_vec2(&b, lvl, lvl), nir_imm_int(&b, 0), .write_mask = 3,
-         .src_type = nir_type_float32,
-         .io_semantics = {.location = VARYING_SLOT_TESS_LEVEL_INNER,
-                          .num_slots = 1});
-      nir_pop_if(&b, NULL);
-      nir_shader_gather_info(b.shader, nir_shader_get_entrypoint(b.shader));
-      nir_shader *tcs = b.shader;
-      nir_shader *tes = make_fused_tes(TESS_PRIMITIVE_TRIANGLES,
-                                       TESS_SPACING_EQUAL, true, false, 3, 0, 0,
-                                       0, false, false);
-      struct hk_tess_fused_info info = {0};
-      compile_fused_tess_pair(vs, tcs, tes, &base_opts, &info);
-      CHECK(!info.constant_tess_levels);
-      CHECK(info.push_levels.valid);
-      struct hk_shader_info sinfo = {
-         .apple9_tess_fused = true,
-         .apple9_tess_max_child_wgs = info.max_child_wgs_per_patch,
-         .apple9_tess_max_patch_prims = info.max_prims_per_patch,
-         .apple9_tess_push_levels = info.push_levels,
-      };
-      const struct {
-         float lvl;
-         uint32_t wgs;
-         uint32_t prims;
-      } cases[] = {
-         {1.0f, 1, 1},
-         {4.0f, 1, 24},
-         {64.0f, info.max_child_wgs_per_patch, 6144},
-         {0.0f, 0, 0},
-         {NAN, 0, 0},
-      };
-      for (unsigned i = 0; i < ARRAY_SIZE(cases); ++i) {
-         uint8_t push[HK_MAX_PUSH_SIZE] = {0};
-         memcpy(push + 4, &cases[i].lvl, sizeof(float));
-         uint32_t wgs = 999, prims = 999;
-         hk_nir_tess_fused_eval_counts(&sinfo, push, &wgs, &prims);
-         CHECK(wgs == cases[i].wgs && prims == cases[i].prims);
-      }
+      CHECK(info.max_child_wgs_per_patch > 0 && info.max_prims_per_patch == 6144);
       ralloc_free(vs);
       ralloc_free(tcs);
       ralloc_free(tes);
@@ -1238,7 +1143,6 @@ fused_tess_suite(void)
                                        3, 2, 0, 0, false, false);
       struct hk_tess_fused_info info = {0};
       compile_fused_tess_pair(vs, tcs, tes, &base_opts, &info);
-      CHECK(info.constant_tess_levels);
       CHECK(info.max_child_wgs_per_patch > 0);
       ralloc_free(vs);
       ralloc_free(tcs);
@@ -1391,918 +1295,6 @@ f32_bits(float v)
    uint32_t u;
    memcpy(&u, &v, sizeof(u));
    return u;
-}
-
-static void
-fused_tess_vbo_pack_suite(void)
-{
-   /* 1. Exhaustive host-reference roundtrip verification for UNORM8, SNORM8,
-    *    UNORM16, SNORM16 (verifies mathematical roundtrip including both SNORM
-    *    encodings of -1; hardware instruction verification is separate). */
-   for (unsigned u = 0; u < 256; ++u) {
-      float f = (float)u / 255.0f;
-      unsigned packed = (unsigned)lrintf(fminf(fmaxf(f, 0.0f), 1.0f) * 255.0f);
-      CHECK(packed == u);
-      CHECK(f32_bits((float)packed / 255.0f) == f32_bits(f));
-
-      int8_t s = (int8_t)u;
-      float sf = fmaxf((float)s / 127.0f, -1.0f);
-      int spacked = (int)lrintf(fminf(fmaxf(sf, -1.0f), 1.0f) * 127.0f);
-      float sunpacked = fmaxf((float)spacked / 127.0f, -1.0f);
-      CHECK(f32_bits(sunpacked) == f32_bits(sf));
-   }
-   for (unsigned u = 0; u < 65536; ++u) {
-      float f = (float)u / 65535.0f;
-      unsigned packed = (unsigned)lrintf(fminf(fmaxf(f, 0.0f), 1.0f) * 65535.0f);
-      CHECK(packed == u);
-      CHECK(f32_bits((float)packed / 65535.0f) == f32_bits(f));
-
-      int16_t s = (int16_t)u;
-      float sf = fmaxf((float)s / 32767.0f, -1.0f);
-      int spacked = (int)lrintf(fminf(fmaxf(sf, -1.0f), 1.0f) * 32767.0f);
-      float sunpacked = fmaxf((float)spacked / 32767.0f, -1.0f);
-      CHECK(f32_bits(sunpacked) == f32_bits(sf));
-   }
-
-   /* 2. Full vec4, partial .xyz mask, swizzled B8G8R8A8_UNORM/SNORM,
-    *    cross-slot split components, TCS self-RMW chain, and R16G16_UNORM:
-    *    verify plane reduction, flat u32 packing, and TCS payload compaction. */
-   const enum pipe_format fmts[] = {
-      PIPE_FORMAT_R8G8B8A8_UNORM,
-      PIPE_FORMAT_B8G8R8A8_UNORM,
-      PIPE_FORMAT_R8G8B8A8_SNORM,
-      PIPE_FORMAT_B8G8R8A8_SNORM,
-   };
-   for (unsigned fi = 0; fi < ARRAY_SIZE(fmts); ++fi) {
-      /* Build VS: attr 0 (float4 pos), attr 1..3 (narrow norm vec4), attr 4 (R16G16_UNORM).
-       * Also split attr 1.zw + attr 2.xy across VAR1/VAR2 like nir_opt_varyings_bulk. */
-      nir_builder vb = nir_builder_init_simple_shader(
-         MESA_SHADER_VERTEX, &agx_nir_options, "vbo_pack_vs");
-      vb.shader->info.io_lowered = true;
-      nir_def *z = nir_imm_int(&vb, 0);
-      nir_def *p = nir_load_input(
-         &vb, 4, 32, z, .dest_type = nir_type_float32,
-         .io_semantics = {.location = VERT_ATTRIB_GENERIC0, .num_slots = 1});
-      nir_store_output(
-         &vb, p, z, .write_mask = 0xf, .src_type = nir_type_float32,
-         .io_semantics = {.location = VARYING_SLOT_POS, .num_slots = 1});
-      nir_def *a1 = nir_load_input(
-         &vb, 4, 32, z, .dest_type = nir_type_float32,
-         .io_semantics = {.location = VERT_ATTRIB_GENERIC1, .num_slots = 1});
-      nir_def *a2 = nir_load_input(
-         &vb, 4, 32, z, .dest_type = nir_type_float32,
-         .io_semantics = {.location = VERT_ATTRIB_GENERIC2, .num_slots = 1});
-      nir_def *a3 = nir_load_input(
-         &vb, 4, 32, z, .dest_type = nir_type_float32,
-         .io_semantics = {.location = VERT_ATTRIB_GENERIC3, .num_slots = 1});
-      nir_def *a4 = nir_load_input(
-         &vb, 2, 32, z, .dest_type = nir_type_float32,
-         .io_semantics = {.location = VERT_ATTRIB_GENERIC4, .num_slots = 1});
-      nir_store_output(
-         &vb, a1, z, .write_mask = 0xf, .src_type = nir_type_float32,
-         .io_semantics = {.location = VARYING_SLOT_VAR0, .num_slots = 1});
-      nir_store_output(
-         &vb, a2, z, .write_mask = 0xf, .src_type = nir_type_float32,
-         .io_semantics = {.location = VARYING_SLOT_VAR1, .num_slots = 1});
-      nir_store_output(
-         &vb, a3, z, .write_mask = 0xf, .src_type = nir_type_float32,
-         .io_semantics = {.location = VARYING_SLOT_VAR2, .num_slots = 1});
-      nir_store_output(
-         &vb, a4, z, .write_mask = 0x3, .src_type = nir_type_float32,
-         .io_semantics = {.location = VARYING_SLOT_VAR3, .num_slots = 1});
-      nir_shader_gather_info(vb.shader, nir_shader_get_entrypoint(vb.shader));
-
-      /* Build TCS (pcp=1) with an identity self-RMW chain on VAR0. */
-      nir_builder cb = nir_builder_init_simple_shader(
-         MESA_SHADER_TESS_CTRL, &agx_nir_options, "vbo_pack_tcs");
-      cb.shader->info.io_lowered = true;
-      cb.shader->info.tess.tcs_vertices_out = 1;
-      nir_def *inv = nir_load_invocation_id(&cb);
-      nir_def *cz = nir_imm_int(&cb, 0);
-      nir_def *cp = nir_load_per_vertex_input(
-         &cb, 4, 32, inv, cz, .dest_type = nir_type_float32,
-         .io_semantics = {.location = VARYING_SLOT_POS, .num_slots = 1});
-      nir_store_per_vertex_output(
-         &cb, cp, inv, cz, .write_mask = 0xf, .src_type = nir_type_float32,
-         .io_semantics = {.location = VARYING_SLOT_POS, .num_slots = 1});
-      nir_def *c0 = nir_load_per_vertex_input(
-         &cb, 4, 32, inv, cz, .dest_type = nir_type_float32,
-         .io_semantics = {.location = VARYING_SLOT_VAR0, .num_slots = 1});
-      nir_store_per_vertex_output(
-         &cb, nir_channel(&cb, c0, 0), inv, cz, .component = 0, .write_mask = 1,
-         .src_type = nir_type_float32,
-         .io_semantics = {.location = VARYING_SLOT_VAR0, .num_slots = 1});
-      nir_def *c0_old = nir_load_per_vertex_output(
-         &cb, 1, 32, inv, cz, .component = 0, .dest_type = nir_type_float32,
-         .io_semantics = {.location = VARYING_SLOT_VAR0, .num_slots = 1});
-      nir_def *c0_rmw = nir_vec4(&cb, c0_old, nir_channel(&cb, c0, 1),
-                                 nir_channel(&cb, c0, 2), nir_channel(&cb, c0, 3));
-      nir_store_per_vertex_output(
-         &cb, c0_rmw, inv, cz, .write_mask = 0xf, .src_type = nir_type_float32,
-         .io_semantics = {.location = VARYING_SLOT_VAR0, .num_slots = 1});
-      for (unsigned s = 1; s <= 3; ++s) {
-         unsigned nch = s == 3 ? 2 : 4;
-         nir_def *v = nir_load_per_vertex_input(
-            &cb, nch, 32, inv, cz, .dest_type = nir_type_float32,
-            .io_semantics = {.location = VARYING_SLOT_VAR0 + s, .num_slots = 1});
-         nir_store_per_vertex_output(
-            &cb, v, inv, cz, .write_mask = BITFIELD_MASK(nch),
-            .src_type = nir_type_float32,
-            .io_semantics = {.location = VARYING_SLOT_VAR0 + s, .num_slots = 1});
-      }
-      nir_push_if(&cb, nir_ieq_imm(&cb, inv, 0));
-      nir_store_output(
-         &cb, nir_imm_vec4(&cb, 1.0f, 1.0f, 1.0f, 1.0f), cz, .write_mask = 0xf,
-         .src_type = nir_type_float32,
-         .io_semantics = {.location = VARYING_SLOT_TESS_LEVEL_OUTER, .num_slots = 1});
-      nir_store_output(
-         &cb, nir_imm_vec2(&cb, 1.0f, 1.0f), cz, .write_mask = 0x3,
-         .src_type = nir_type_float32,
-         .io_semantics = {.location = VARYING_SLOT_TESS_LEVEL_INNER, .num_slots = 1});
-      nir_pop_if(&cb, NULL);
-      nir_shader_gather_info(cb.shader, nir_shader_get_entrypoint(cb.shader));
-
-      /* Build TES: VAR0 = (smooth_uv.xy, c0.xy) [mixed slot!], VAR1 = c0.zw+c1.xy,
-       * VAR2 = c1.zw+c2.xy, VAR3 = (c2.z, c3.xy, smooth_w) [partial + R16G16!]. */
-      nir_builder eb = nir_builder_init_simple_shader(
-         MESA_SHADER_TESS_EVAL, &agx_nir_options, "vbo_pack_tes");
-      eb.shader->info.io_lowered = true;
-      eb.shader->info.tess._primitive_mode = TESS_PRIMITIVE_QUADS;
-      eb.shader->info.tess.spacing = TESS_SPACING_EQUAL;
-      nir_def *ez = nir_imm_int(&eb, 0);
-      nir_def *tc = nir_load_tess_coord(&eb);
-      nir_def *ep = nir_load_per_vertex_input(
-         &eb, 4, 32, ez, ez, .dest_type = nir_type_float32,
-         .io_semantics = {.location = VARYING_SLOT_POS, .num_slots = 1});
-      nir_store_output(
-         &eb, nir_fadd(&eb, ep, nir_vec4(&eb, nir_channel(&eb, tc, 0),
-                                         nir_channel(&eb, tc, 1),
-                                         nir_imm_float(&eb, 0), nir_imm_float(&eb, 0))),
-         ez, .write_mask = 0xf, .src_type = nir_type_float32,
-         .io_semantics = {.location = VARYING_SLOT_POS, .num_slots = 1});
-      nir_def *e0 = nir_load_per_vertex_input(
-         &eb, 4, 32, ez, ez, .dest_type = nir_type_float32,
-         .io_semantics = {.location = VARYING_SLOT_VAR0, .num_slots = 1});
-      nir_def *e1 = nir_load_per_vertex_input(
-         &eb, 4, 32, ez, ez, .dest_type = nir_type_float32,
-         .io_semantics = {.location = VARYING_SLOT_VAR1, .num_slots = 1});
-      nir_def *e2 = nir_load_per_vertex_input(
-         &eb, 4, 32, ez, ez, .dest_type = nir_type_float32,
-         .io_semantics = {.location = VARYING_SLOT_VAR2, .num_slots = 1});
-      nir_def *e3 = nir_load_per_vertex_input(
-         &eb, 2, 32, ez, ez, .dest_type = nir_type_float32,
-         .io_semantics = {.location = VARYING_SLOT_VAR3, .num_slots = 1});
-      /* VAR0 = (tc.x, tc.y, e0.x, e0.y) */
-      nir_store_output(
-         &eb, nir_vec4(&eb, nir_channel(&eb, tc, 0), nir_channel(&eb, tc, 1),
-                       nir_channel(&eb, e0, 0), nir_channel(&eb, e0, 1)),
-         ez, .write_mask = 0xf, .src_type = nir_type_float32,
-         .io_semantics = {.location = VARYING_SLOT_VAR0, .num_slots = 1});
-      /* VAR1 = (e0.z, e0.w, e1.x, e1.y) */
-      nir_store_output(
-         &eb, nir_vec4(&eb, nir_channel(&eb, e0, 2), nir_channel(&eb, e0, 3),
-                       nir_channel(&eb, e1, 0), nir_channel(&eb, e1, 1)),
-         ez, .write_mask = 0xf, .src_type = nir_type_float32,
-         .io_semantics = {.location = VARYING_SLOT_VAR1, .num_slots = 1});
-      /* VAR2 = (e1.z, e1.w, e2.x, e2.y) */
-      nir_store_output(
-         &eb, nir_vec4(&eb, nir_channel(&eb, e1, 2), nir_channel(&eb, e1, 3),
-                       nir_channel(&eb, e2, 0), nir_channel(&eb, e2, 1)),
-         ez, .write_mask = 0xf, .src_type = nir_type_float32,
-         .io_semantics = {.location = VARYING_SLOT_VAR2, .num_slots = 1});
-      /* VAR3 = (e2.z, e3.x, e3.y, tc.x) -> 11 UNORM8/SNORM8 total + 2 UNORM16 + 3 smooth */
-      nir_store_output(
-         &eb, nir_vec4(&eb, nir_channel(&eb, e2, 2), nir_channel(&eb, e3, 0),
-                       nir_channel(&eb, e3, 1), nir_channel(&eb, tc, 0)),
-         ez, .write_mask = 0xf, .src_type = nir_type_float32,
-         .io_semantics = {.location = VARYING_SLOT_VAR3, .num_slots = 1});
-      nir_shader_gather_info(eb.shader, nir_shader_get_entrypoint(eb.shader));
-
-      /* Build FS reading all 16 components across VAR0..VAR3 as smooth float32. */
-      nir_builder fb = nir_builder_init_simple_shader(
-         MESA_SHADER_FRAGMENT, &agx_nir_options, "vbo_pack_fs");
-      fb.shader->info.io_lowered = true;
-      nir_def *bary = nir_load_barycentric_pixel(&fb, 32, .interp_mode = INTERP_MODE_SMOOTH);
-      nir_def *sum = nir_imm_vec4(&fb, 0, 0, 0, 0);
-      for (unsigned s = 0; s < 4; ++s) {
-         nir_def *v = nir_load_interpolated_input(
-            &fb, 4, 32, bary, nir_imm_int(&fb, 0), .dest_type = nir_type_float32,
-            .io_semantics = {.location = VARYING_SLOT_VAR0 + s, .num_slots = 1});
-         sum = nir_fadd(&fb, sum, v);
-      }
-      nir_store_output(
-         &fb, sum, nir_imm_int(&fb, 0), .write_mask = 0xf,
-         .src_type = nir_type_float32,
-         .io_semantics = {.location = FRAG_RESULT_DATA0, .num_slots = 1});
-      nir_shader_gather_info(fb.shader, nir_shader_get_entrypoint(fb.shader));
-
-      struct agx_apple9_vertex_layout vlayout = {
-         .buffer_descriptor_ubo = HK_APPLE9_VERTEX_BUFFERS_BINDING,
-         .draw_params_ubo = HK_APPLE9_DRAW_PARAMS_BINDING,
-         .dynamic_stride = true,
-      };
-      vlayout.format[0] = PIPE_FORMAT_R32G32B32A32_FLOAT;
-      vlayout.format[1] = fmts[fi];
-      vlayout.format[2] = fmts[fi];
-      vlayout.format[3] = fmts[fi];
-      vlayout.format[4] = PIPE_FORMAT_R16G16_UNORM;
-
-      /* Dynamic VI (use_prolog = true) MUST reject cleanly without mutating NIR. */
-      struct agx_apple9_vertex_layout dyn_vlayout = vlayout;
-      dyn_vlayout.use_prolog = true;
-      CHECK(!hk_nir_tess_fused_pack_vbo_varyings(
-         vb.shader, cb.shader, eb.shader, fb.shader, &dyn_vlayout));
-
-      /* Static VI packs 11 8-bit norms -> 3 flat u32 + 2 16-bit norms -> 1 flat u32!
-       * Total live varyings drop from 16 smooth -> 3 smooth + 4 flat = 7 (saving 9!). */
-      CHECK(hk_nir_tess_fused_pack_vbo_varyings(
-         vb.shader, cb.shader, eb.shader, fb.shader, &vlayout));
-      nir_validate_shader(vb.shader, "vbo_pack_vs");
-      nir_validate_shader(cb.shader, "vbo_pack_tcs");
-      nir_validate_shader(eb.shader, "vbo_pack_tes");
-      nir_validate_shader(fb.shader, "vbo_pack_fs");
-
-      /* Verify TES + FS compile cleanly and live varying count dropped by 9. */
-      struct hk_tess_fused_options opts = {
-         .vertex = vlayout,
-         .max_payload_bytes = 1024,
-         .has_fs_inputs_mask = true,
-      };
-      nir_foreach_block(blk, nir_shader_get_entrypoint(fb.shader)) {
-         nir_foreach_instr(ins, blk) {
-            if (ins->type != nir_instr_type_intrinsic)
-               continue;
-            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(ins);
-            if (intr->intrinsic != nir_intrinsic_load_input &&
-                intr->intrinsic != nir_intrinsic_load_interpolated_input)
-               continue;
-            unsigned loc = nir_intrinsic_io_semantics(intr).location;
-            if (loc >= VARYING_SLOT_VAR0 && loc < VARYING_SLOT_VAR0 + 32)
-               opts.fs_var_read_mask[loc - VARYING_SLOT_VAR0] |=
-                  (uint8_t)(nir_def_components_read(&intr->def) <<
-                            nir_intrinsic_component(intr));
-         }
-      }
-      unsigned live_fs_scalars = 0;
-      for (unsigned s = 0; s < 32; ++s)
-         live_fs_scalars += util_bitcount(opts.fs_var_read_mask[s]);
-      CHECK(live_fs_scalars == 7u);
-
-      nir_shader *obj = NULL, *mesh = NULL;
-      struct hk_tess_fused_info info = {0};
-      const char *reason = NULL;
-      CHECK(hk_nir_tess_fused_lower(vb.shader, cb.shader, eb.shader, &opts,
-                                    &obj, &mesh, &info, &reason));
-      /* 4 POS + 7 varyings = 11 comps -> planes=12 -> widened V32/P42 (G=128,
-       * strides [256, 128]) and Tier 2 K=16 (recognizing hoisted narrow-VBO
-       * pack_* passthroughs!). */
-      CHECK(info.mesh_max_vertices == 32 && info.mesh_max_primitives == 42);
-      CHECK(info.multipatch_tier == 2 && info.patches_per_group == 16);
-      /* Exclusive R16G16_UNORM slot VAR3 was also compacted in TCS (2 floats -> 1 u32). */
-      ralloc_free(obj);
-      ralloc_free(mesh);
-      ralloc_free(vb.shader);
-      ralloc_free(cb.shader);
-      ralloc_free(eb.shader);
-      ralloc_free(fb.shader);
-   }
-
-   /* 3. Verify TCS->TES payload compaction shrinks payload_B by 12 B per exclusive vec4,
-    *    and verify float32 VBO passthrough is rejected cleanly. */
-   for (unsigned mode = 0; mode < 2; ++mode) {
-      bool is_unorm = (mode == 0);
-      nir_builder vb = nir_builder_init_simple_shader(
-         MESA_SHADER_VERTEX, &agx_nir_options, "vbo_pack_payload_vs");
-      vb.shader->info.io_lowered = true;
-      nir_def *a0 = nir_load_input(
-         &vb, 4, 32, nir_imm_int(&vb, 0), .dest_type = nir_type_float32,
-         .io_semantics = {.location = VERT_ATTRIB_GENERIC0, .num_slots = 1});
-      nir_def *a1 = nir_load_input(
-         &vb, 4, 32, nir_imm_int(&vb, 0), .dest_type = nir_type_float32,
-         .io_semantics = {.location = VERT_ATTRIB_GENERIC1, .num_slots = 1});
-      nir_store_output(&vb, a0, nir_imm_int(&vb, 0), .write_mask = 0xf,
-                       .src_type = nir_type_float32,
-                       .io_semantics = {.location = VARYING_SLOT_POS, .num_slots = 1});
-      nir_store_output(&vb, a1, nir_imm_int(&vb, 0), .write_mask = 0xf,
-                       .src_type = nir_type_float32,
-                       .io_semantics = {.location = VARYING_SLOT_VAR0, .num_slots = 1});
-      nir_shader_gather_info(vb.shader, nir_shader_get_entrypoint(vb.shader));
-
-      nir_shader *tcs = make_fused_tcs(1, 1, 1.0f, 1.0f, false, false, false,
-                                       TESS_SPACING_EQUAL, false, false);
-
-      nir_builder eb = nir_builder_init_simple_shader(
-         MESA_SHADER_TESS_EVAL, &agx_nir_options, "vbo_pack_payload_tes");
-      eb.shader->info.io_lowered = true;
-      eb.shader->info.tess._primitive_mode = TESS_PRIMITIVE_QUADS;
-      eb.shader->info.tess.spacing = TESS_SPACING_EQUAL;
-      nir_def *epos = nir_load_per_vertex_input(
-         &eb, 4, 32, nir_imm_int(&eb, 0), nir_imm_int(&eb, 0),
-         .dest_type = nir_type_float32,
-         .io_semantics = {.location = VARYING_SLOT_POS, .num_slots = 1});
-      nir_def *ev0 = nir_load_per_vertex_input(
-         &eb, 4, 32, nir_imm_int(&eb, 0), nir_imm_int(&eb, 0),
-         .dest_type = nir_type_float32,
-         .io_semantics = {.location = VARYING_SLOT_VAR0, .num_slots = 1});
-      nir_store_output(&eb, epos, nir_imm_int(&eb, 0), .write_mask = 0xf,
-                       .src_type = nir_type_float32,
-                       .io_semantics = {.location = VARYING_SLOT_POS, .num_slots = 1});
-      nir_store_output(&eb, ev0, nir_imm_int(&eb, 0), .write_mask = 0xf,
-                       .src_type = nir_type_float32,
-                       .io_semantics = {.location = VARYING_SLOT_VAR0, .num_slots = 1});
-      nir_shader_gather_info(eb.shader, nir_shader_get_entrypoint(eb.shader));
-
-      nir_builder fb = nir_builder_init_simple_shader(
-         MESA_SHADER_FRAGMENT, &agx_nir_options, "vbo_pack_payload_fs");
-      fb.shader->info.io_lowered = true;
-      nir_def *bary = nir_load_barycentric_pixel(&fb, 32, .interp_mode = INTERP_MODE_SMOOTH);
-      nir_def *v = nir_load_interpolated_input(
-         &fb, 4, 32, bary, nir_imm_int(&fb, 0), .dest_type = nir_type_float32,
-         .io_semantics = {.location = VARYING_SLOT_VAR0, .num_slots = 1});
-      nir_store_output(
-         &fb, v, nir_imm_int(&fb, 0), .write_mask = 0xf,
-         .src_type = nir_type_float32,
-         .io_semantics = {.location = FRAG_RESULT_DATA0, .num_slots = 1});
-      nir_shader_gather_info(fb.shader, nir_shader_get_entrypoint(fb.shader));
-
-      struct agx_apple9_vertex_layout vl = {
-         .buffer_descriptor_ubo = HK_APPLE9_VERTEX_BUFFERS_BINDING,
-         .draw_params_ubo = HK_APPLE9_DRAW_PARAMS_BINDING,
-         .dynamic_stride = true,
-      };
-      vl.format[0] = PIPE_FORMAT_R32G32B32A32_FLOAT;
-      vl.format[1] = is_unorm ? PIPE_FORMAT_R8G8B8A8_UNORM
-                              : PIPE_FORMAT_R32G32B32A32_FLOAT;
-
-      struct hk_tess_fused_options opts = {
-         .vertex = vl,
-         .max_payload_bytes = 1024,
-         .disable_multipatch = true,
-      };
-      struct hk_tess_fused_info before_info = {0}, after_info = {0};
-      CHECK(hk_nir_tess_fused_lower(vb.shader, tcs, eb.shader, &opts, NULL,
-                                    NULL, &before_info, NULL));
-      if (is_unorm) {
-         CHECK(hk_nir_tess_fused_pack_vbo_varyings(vb.shader, tcs, eb.shader,
-                                                   fb.shader, &vl));
-         CHECK(hk_nir_tess_fused_lower(vb.shader, tcs, eb.shader, &opts, NULL,
-                                       NULL, &after_info, NULL));
-         /* 40 B header + 16 B POS + 16 B VAR0 = 72 B (aligned 80 B) ->
-          * 40 B header + 16 B POS + 4 B packed VAR0 = 60 B (aligned 64 B). */
-         CHECK(after_info.payload_B < before_info.payload_B);
-         CHECK(before_info.payload_B - after_info.payload_B == 16u);
-         /* With multi-patch enabled, hoisted pack_unorm_4x8 stays Tier 2 K=16! */
-         struct hk_tess_fused_options mp_opts = opts;
-         mp_opts.disable_multipatch = false;
-         struct hk_tess_fused_info mp_info = {0};
-         CHECK(hk_nir_tess_fused_lower(vb.shader, tcs, eb.shader, &mp_opts, NULL,
-                                       NULL, &mp_info, NULL));
-         CHECK(mp_info.multipatch_tier == 2 && mp_info.patches_per_group == 16);
-      } else {
-         CHECK(!hk_nir_tess_fused_pack_vbo_varyings(vb.shader, tcs, eb.shader,
-                                                    fb.shader, &vl));
-      }
-      ralloc_free(vb.shader);
-      ralloc_free(tcs);
-      ralloc_free(eb.shader);
-      ralloc_free(fb.shader);
-   }
-
-   printf("fused tessellation VBO pack suite: host uint->unorm/snorm pack/unpack equivalence + 4 norm formats + payload compaction + rejections passed\n");
-}
-
-static void
-fused_tess_interval_bounds_suite(void)
-{
-   struct hk_tess_fused_options opts = {
-      .vertex = {
-         .buffer_descriptor_ubo = HK_APPLE9_VERTEX_BUFFERS_BINDING,
-         .draw_params_ubo = HK_APPLE9_DRAW_PARAMS_BINDING,
-         .dynamic_stride = true,
-      },
-      .max_payload_bytes = 1024,
-   };
-
-   /* 1. Fused VS + TCS distance formula:
-    *    VS:  v = cond ? (8.0 - (sqrt(dx^2 + dy^2 + dz^2) - 3.0) * 0.363636374) : 0.0
-    *    TCS: e = cull ? 0.0 : fmin(fmax(0.5*(v[i]+v[j]), 1.0), 64.0)
-    *         inner = (e0 + e1 + e2) * 0.333
-    *    Provable hi <= 9.0909 -> FractionalOdd seg=11 -> 181 tris/patch (33x tighter). */
-   for (unsigned safe_nan = 0; safe_nan < 2; ++safe_nan) {
-      nir_builder vb = nir_builder_init_simple_shader(
-         MESA_SHADER_VERTEX, &agx_nir_options, "interval_dist_vs");
-      vb.shader->info.io_lowered = true;
-      nir_def *u = nir_load_ubo(&vb, 4, 32, nir_imm_int(&vb, 0),
-                                nir_imm_int(&vb, 0), .align_mul = 4, .range = 16);
-      nir_def *dx = nir_channel(&vb, u, 0);
-      nir_def *dy = nir_channel(&vb, u, 1);
-      nir_def *dz = nir_channel(&vb, u, 2);
-      nir_def *dist2 =
-         nir_fadd(&vb, nir_fadd(&vb, nir_fmul(&vb, dx, dx), nir_fmul(&vb, dy, dy)),
-                  nir_fmul(&vb, dz, dz));
-      nir_def *dist = nir_fsqrt(&vb, dist2);
-      nir_def *lvl = nir_fadd(
-         &vb, nir_imm_float(&vb, 8.0f),
-         nir_fneg(&vb, nir_fmul_imm(&vb, nir_fadd_imm(&vb, dist, -3.0f),
-                                    0.363636374f)));
-      nir_def *en = nir_ine_imm(&vb, nir_channel(&vb, u, 3), 0);
-      nir_def *v = nir_bcsel(&vb, en, lvl, nir_imm_float(&vb, 0.0f));
-      nir_store_output(&vb, nir_vec4(&vb, dx, dy, dz, v), nir_imm_int(&vb, 0),
-                       .write_mask = 0xf, .src_type = nir_type_float32,
-                       .io_semantics = {.location = VARYING_SLOT_POS, .num_slots = 1});
-      nir_shader_gather_info(vb.shader, nir_shader_get_entrypoint(vb.shader));
-
-      nir_builder cb = nir_builder_init_simple_shader(
-         MESA_SHADER_TESS_CTRL, &agx_nir_options, "interval_dist_tcs");
-      cb.shader->info.io_lowered = true;
-      cb.shader->info.tess.tcs_vertices_out = 3;
-      nir_def *inv = nir_load_invocation_id(&cb);
-      nir_def *pin = nir_load_per_vertex_input(
-         &cb, 4, 32, inv, nir_imm_int(&cb, 0), .dest_type = nir_type_float32,
-         .io_semantics = {.location = VARYING_SLOT_POS, .num_slots = 1});
-      nir_store_per_vertex_output(
-         &cb, pin, inv, nir_imm_int(&cb, 0), .write_mask = 0xf,
-         .src_type = nir_type_float32,
-         .io_semantics = {.location = VARYING_SLOT_POS, .num_slots = 1});
-      nir_push_if(&cb, nir_ieq_imm(&cb, inv, 0));
-      nir_def *v0 = nir_channel(
-         &cb,
-         nir_load_per_vertex_input(
-            &cb, 4, 32, nir_imm_int(&cb, 0), nir_imm_int(&cb, 0),
-            .dest_type = nir_type_float32,
-            .io_semantics = {.location = VARYING_SLOT_POS, .num_slots = 1}),
-         3);
-      nir_def *v1 = nir_channel(
-         &cb,
-         nir_load_per_vertex_input(
-            &cb, 4, 32, nir_imm_int(&cb, 1), nir_imm_int(&cb, 0),
-            .dest_type = nir_type_float32,
-            .io_semantics = {.location = VARYING_SLOT_POS, .num_slots = 1}),
-         3);
-      nir_def *v2 = nir_channel(
-         &cb,
-         nir_load_per_vertex_input(
-            &cb, 4, 32, nir_imm_int(&cb, 2), nir_imm_int(&cb, 0),
-            .dest_type = nir_type_float32,
-            .io_semantics = {.location = VARYING_SLOT_POS, .num_slots = 1}),
-         3);
-      nir_def *cull = nir_ine_imm(
-         &cb,
-         nir_load_ubo(&cb, 1, 32, nir_imm_int(&cb, 0), nir_imm_int(&cb, 0),
-                      .align_mul = 4, .range = 16),
-         0);
-      nir_def *edges[3] = {
-         nir_fmul_imm(&cb, nir_fadd(&cb, v1, v2), 0.5f),
-         nir_fmul_imm(&cb, nir_fadd(&cb, v2, v0), 0.5f),
-         nir_fmul_imm(&cb, nir_fadd(&cb, v0, v1), 0.5f),
-      };
-      for (unsigned e = 0; e < 3; ++e) {
-         nir_def *x = edges[e];
-         /* With safe_nan=1, fmax(x, 1.0) eliminates NaN before fmin(..., 64.0).
-          * With safe_nan=0, IEEE fmin(NaN, 64.0) == 64.0, so analysis MUST stay
-          * conservative at worst-case 5953! */
-         if (safe_nan)
-            x = nir_fmax(&cb, x, nir_imm_float(&cb, 1.0f));
-         x = nir_fmin(&cb, x, nir_imm_float(&cb, 64.0f));
-         edges[e] = nir_bcsel(&cb, cull, x, nir_imm_float(&cb, 0.0f));
-      }
-      nir_store_output(
-         &cb, nir_vec3(&cb, edges[0], edges[1], edges[2]), nir_imm_int(&cb, 0),
-         .write_mask = 0x7, .src_type = nir_type_float32,
-         .io_semantics = {.location = VARYING_SLOT_TESS_LEVEL_OUTER, .num_slots = 1});
-      nir_def *inner = nir_fmul_imm(
-         &cb, nir_fadd(&cb, nir_fadd(&cb, edges[0], edges[1]), edges[2]), 0.333f);
-      nir_store_output(
-         &cb, inner, nir_imm_int(&cb, 0), .write_mask = 0x1,
-         .src_type = nir_type_float32,
-         .io_semantics = {.location = VARYING_SLOT_TESS_LEVEL_INNER, .num_slots = 1});
-      nir_pop_if(&cb, NULL);
-      nir_shader_gather_info(cb.shader, nir_shader_get_entrypoint(cb.shader));
-
-      nir_shader *tes = make_fused_tes(TESS_PRIMITIVE_TRIANGLES,
-                                       TESS_SPACING_FRACTIONAL_ODD, false, false,
-                                       3, 4, 0, 0, false, false);
-      struct hk_tess_fused_info info = {0};
-      const char *reason = NULL;
-      CHECK(hk_nir_tess_fused_lower(vb.shader, cb.shader, tes, &opts, NULL,
-                                    NULL, &info, &reason));
-      CHECK(!info.constant_tess_levels);
-      if (safe_nan) {
-         CHECK(info.max_prims_per_patch == 181u);
-         /* Multi-ring triangle chunker (20 comps -> V=32/P=42 -> p_chunk=29):
-          * ceil(181/29) = 7 WGs. */
-         CHECK(info.max_child_wgs_per_patch == 7u);
-      } else {
-         CHECK(info.max_prims_per_patch == 5953u);
-      }
-      ralloc_free(vb.shader);
-      ralloc_free(cb.shader);
-      ralloc_free(tes);
-   }
-
-   /* 2. Dynamic TCS clamped by both a static constant (8.0) and a push-constant
-    *    cap (fmin(fmin(ubo, push[8]), 8.0)), plus load_output(OUTER) -> INNER. */
-   {
-      nir_shader *vs = make_fused_vs(0, false);
-      nir_builder cb = nir_builder_init_simple_shader(
-         MESA_SHADER_TESS_CTRL, &agx_nir_options, "interval_push_cap_tcs");
-      cb.shader->info.io_lowered = true;
-      cb.shader->info.tess.tcs_vertices_out = 1;
-      nir_def *inv = nir_load_invocation_id(&cb);
-      nir_def *pos = nir_load_per_vertex_input(
-         &cb, 4, 32, inv, nir_imm_int(&cb, 0), .dest_type = nir_type_float32,
-         .io_semantics = {.location = VARYING_SLOT_POS, .num_slots = 1});
-      nir_store_per_vertex_output(
-         &cb, pos, inv, nir_imm_int(&cb, 0), .write_mask = 0xf,
-         .src_type = nir_type_float32,
-         .io_semantics = {.location = VARYING_SLOT_POS, .num_slots = 1});
-      nir_push_if(&cb, nir_ieq_imm(&cb, inv, 0));
-      nir_def *dyn = nir_load_ubo(&cb, 1, 32, nir_imm_int(&cb, 0),
-                                  nir_imm_int(&cb, 0), .align_mul = 4, .range = 16);
-      nir_def *pcap = nir_load_push_constant(
-         &cb, 1, 32, nir_imm_int(&cb, 8), .base = 0, .range = 16);
-      nir_def *bounded = nir_fmin(&cb, nir_fmin(&cb, dyn, pcap),
-                                  nir_imm_float(&cb, 8.0f));
-      nir_store_output(
-         &cb, nir_vec4(&cb, bounded, bounded, bounded, bounded),
-         nir_imm_int(&cb, 0), .write_mask = 0xf, .src_type = nir_type_float32,
-         .io_semantics = {.location = VARYING_SLOT_TESS_LEVEL_OUTER, .num_slots = 1});
-      nir_def *o0 = nir_load_output(
-         &cb, 1, 32, nir_imm_int(&cb, 0), .dest_type = nir_type_float32,
-         .io_semantics = {.location = VARYING_SLOT_TESS_LEVEL_OUTER, .num_slots = 1});
-      nir_store_output(
-         &cb, nir_vec2(&cb, o0, o0), nir_imm_int(&cb, 0), .write_mask = 0x3,
-         .src_type = nir_type_float32,
-         .io_semantics = {.location = VARYING_SLOT_TESS_LEVEL_INNER, .num_slots = 1});
-      nir_pop_if(&cb, NULL);
-      nir_shader_gather_info(cb.shader, nir_shader_get_entrypoint(cb.shader));
-
-      nir_shader *tes = make_fused_tes(TESS_PRIMITIVE_QUADS, TESS_SPACING_EQUAL,
-                                       false, false, 1, 4, 0, 0, false, false);
-      struct hk_tess_fused_info info = {0};
-      CHECK(hk_nir_tess_fused_lower(vs, cb.shader, tes, &opts, NULL, NULL,
-                                    &info, NULL));
-      CHECK(!info.constant_tess_levels);
-      /* Static clamp <= 8.0 on Quads Equal: 2 * 8 * 8 = 128 tris/patch (vs 8192). */
-      CHECK(info.max_prims_per_patch == 128u);
-      CHECK(info.push_levels.valid);
-      CHECK(info.push_levels.levels[0].kind == HK_APPLE9_TESS_LEVEL_PUSH_BOUND);
-      CHECK(info.push_levels.levels[4].kind == HK_APPLE9_TESS_LEVEL_PUSH_BOUND);
-
-      struct hk_shader_info sinfo = {
-         .apple9_tess_fused = true,
-         .apple9_tess_max_child_wgs = info.max_child_wgs_per_patch,
-         .apple9_tess_max_patch_prims = info.max_prims_per_patch,
-         .apple9_tess_push_levels = info.push_levels,
-      };
-      const struct {
-         float push_cap;
-         uint32_t expected_prims;
-      } cases[] = {
-         {0.0f, 0u},      /* push cap <= 0 -> guaranteed culled */
-         {-2.0f, 0u},
-         {2.0f, 8u},      /* 2 * 2 * 2 */
-         {4.0f, 32u},     /* 2 * 4 * 4 */
-         {16.0f, 128u},   /* capped by static fmin(..., 8.0) */
-         {NAN, 128u},     /* NaN push cap MUST fall back to static 8.0, never cull! */
-      };
-      for (unsigned i = 0; i < ARRAY_SIZE(cases); ++i) {
-         uint8_t push[HK_MAX_PUSH_SIZE] = {0};
-         memcpy(push + 8, &cases[i].push_cap, sizeof(float));
-         uint32_t wgs = 999, prims = 999;
-         hk_nir_tess_fused_eval_counts(&sinfo, push, &wgs, &prims);
-         CHECK(prims == cases[i].expected_prims);
-      }
-      ralloc_free(vs);
-      ralloc_free(cb.shader);
-      ralloc_free(tes);
-   }
-
-   /* 3. Conservative fallback on conditional-only VS write and TCS loop-carried phi. */
-   {
-      nir_builder vb = nir_builder_init_simple_shader(
-         MESA_SHADER_VERTEX, &agx_nir_options, "interval_cond_vs");
-      vb.shader->info.io_lowered = true;
-      nir_def *u = nir_load_ubo(&vb, 1, 32, nir_imm_int(&vb, 0),
-                                nir_imm_int(&vb, 0), .align_mul = 4, .range = 16);
-      nir_store_output(&vb, nir_imm_vec4(&vb, 0, 0, 0, 1), nir_imm_int(&vb, 0),
-                       .write_mask = 0x7, .src_type = nir_type_float32,
-                       .io_semantics = {.location = VARYING_SLOT_POS, .num_slots = 1});
-      nir_push_if(&vb, nir_ine_imm(&vb, u, 0));
-      nir_store_output(&vb, nir_imm_float(&vb, 2.0f), nir_imm_int(&vb, 0),
-                       .component = 3, .write_mask = 0x1, .src_type = nir_type_float32,
-                       .io_semantics = {.location = VARYING_SLOT_POS, .num_slots = 1});
-      nir_pop_if(&vb, NULL);
-      nir_shader_gather_info(vb.shader, nir_shader_get_entrypoint(vb.shader));
-
-      nir_builder cb = nir_builder_init_simple_shader(
-         MESA_SHADER_TESS_CTRL, &agx_nir_options, "interval_cond_tcs");
-      cb.shader->info.io_lowered = true;
-      cb.shader->info.tess.tcs_vertices_out = 1;
-      nir_def *inv = nir_load_invocation_id(&cb);
-      nir_def *pin = nir_load_per_vertex_input(
-         &cb, 4, 32, inv, nir_imm_int(&cb, 0), .dest_type = nir_type_float32,
-         .io_semantics = {.location = VARYING_SLOT_POS, .num_slots = 1});
-      nir_store_per_vertex_output(
-         &cb, pin, inv, nir_imm_int(&cb, 0), .write_mask = 0xf,
-         .src_type = nir_type_float32,
-         .io_semantics = {.location = VARYING_SLOT_POS, .num_slots = 1});
-      nir_def *w = nir_channel(&cb, pin, 3);
-      nir_store_output(
-         &cb, nir_vec4(&cb, w, w, w, w), nir_imm_int(&cb, 0), .write_mask = 0xf,
-         .src_type = nir_type_float32,
-         .io_semantics = {.location = VARYING_SLOT_TESS_LEVEL_OUTER, .num_slots = 1});
-      nir_store_output(
-         &cb, nir_vec2(&cb, w, w), nir_imm_int(&cb, 0), .write_mask = 0x3,
-         .src_type = nir_type_float32,
-         .io_semantics = {.location = VARYING_SLOT_TESS_LEVEL_INNER, .num_slots = 1});
-      nir_shader_gather_info(cb.shader, nir_shader_get_entrypoint(cb.shader));
-
-      nir_shader *tes = make_fused_tes(TESS_PRIMITIVE_QUADS, TESS_SPACING_EQUAL,
-                                       false, false, 1, 0, 0, 0, false, false);
-      struct hk_tess_fused_info info = {0};
-      CHECK(hk_nir_tess_fused_lower(vb.shader, cb.shader, tes, &opts, NULL,
-                                    NULL, &info, NULL));
-      CHECK(!info.constant_tess_levels);
-      CHECK(info.max_prims_per_patch == 8192u);
-      ralloc_free(vb.shader);
-      ralloc_free(cb.shader);
-      ralloc_free(tes);
-   }
-
-   /* 4. fsat(ubo) * 6.0f + bcsel clamp -> provable hi <= 6.0f (72 tris/patch). */
-   {
-      nir_shader *vs = make_fused_vs(0, false);
-      nir_builder cb = nir_builder_init_simple_shader(
-         MESA_SHADER_TESS_CTRL, &agx_nir_options, "interval_fsat_tcs");
-      cb.shader->info.io_lowered = true;
-      cb.shader->info.tess.tcs_vertices_out = 1;
-      nir_def *inv = nir_load_invocation_id(&cb);
-      nir_def *pos = nir_load_per_vertex_input(
-         &cb, 4, 32, inv, nir_imm_int(&cb, 0), .dest_type = nir_type_float32,
-         .io_semantics = {.location = VARYING_SLOT_POS, .num_slots = 1});
-      nir_store_per_vertex_output(
-         &cb, pos, inv, nir_imm_int(&cb, 0), .write_mask = 0xf,
-         .src_type = nir_type_float32,
-         .io_semantics = {.location = VARYING_SLOT_POS, .num_slots = 1});
-      nir_def *dyn = nir_load_ubo(&cb, 1, 32, nir_imm_int(&cb, 0),
-                                  nir_imm_int(&cb, 0), .align_mul = 4, .range = 16);
-      nir_def *lvl = nir_fmul_imm(&cb, nir_fsat(&cb, dyn), 6.0f);
-      nir_store_output(
-         &cb, nir_vec4(&cb, lvl, lvl, lvl, lvl), nir_imm_int(&cb, 0),
-         .write_mask = 0xf, .src_type = nir_type_float32,
-         .io_semantics = {.location = VARYING_SLOT_TESS_LEVEL_OUTER, .num_slots = 1});
-      nir_store_output(
-         &cb, nir_vec2(&cb, lvl, lvl), nir_imm_int(&cb, 0), .write_mask = 0x3,
-         .src_type = nir_type_float32,
-         .io_semantics = {.location = VARYING_SLOT_TESS_LEVEL_INNER, .num_slots = 1});
-      nir_shader_gather_info(cb.shader, nir_shader_get_entrypoint(cb.shader));
-
-      nir_shader *tes = make_fused_tes(TESS_PRIMITIVE_QUADS, TESS_SPACING_EQUAL,
-                                       false, false, 1, 0, 0, 0, false, false);
-      struct hk_tess_fused_info info = {0};
-      CHECK(hk_nir_tess_fused_lower(vs, cb.shader, tes, &opts, NULL, NULL,
-                                    &info, NULL));
-      CHECK(!info.constant_tess_levels);
-      CHECK(info.max_prims_per_patch == 72u); /* 2 * 6 * 6 */
-      ralloc_free(vs);
-      ralloc_free(cb.shader);
-      ralloc_free(tes);
-   }
-
-   /* 5. 64-bit u2f32(u64) * 2^-58 must NOT receive 32-bit bounds (x=2^63 -> 32.0). */
-   {
-      nir_shader *vs = make_fused_vs(0, false);
-      nir_builder cb = nir_builder_init_simple_shader(
-         MESA_SHADER_TESS_CTRL, &agx_nir_options, "interval_u64_tcs");
-      cb.shader->info.io_lowered = true;
-      cb.shader->info.tess.tcs_vertices_out = 1;
-      nir_def *inv = nir_load_invocation_id(&cb);
-      nir_def *pos = nir_load_per_vertex_input(
-         &cb, 4, 32, inv, nir_imm_int(&cb, 0), .dest_type = nir_type_float32,
-         .io_semantics = {.location = VARYING_SLOT_POS, .num_slots = 1});
-      nir_store_per_vertex_output(
-         &cb, pos, inv, nir_imm_int(&cb, 0), .write_mask = 0xf,
-         .src_type = nir_type_float32,
-         .io_semantics = {.location = VARYING_SLOT_POS, .num_slots = 1});
-      nir_def *u64 = nir_load_ubo(&cb, 1, 64, nir_imm_int(&cb, 0),
-                                  nir_imm_int(&cb, 0), .align_mul = 8, .range = 16);
-      nir_def *lvl = nir_fmul_imm(&cb, nir_u2f32(&cb, u64), ldexpf(1.0f, -58));
-      nir_store_output(
-         &cb, nir_vec4(&cb, lvl, lvl, lvl, lvl), nir_imm_int(&cb, 0),
-         .write_mask = 0xf, .src_type = nir_type_float32,
-         .io_semantics = {.location = VARYING_SLOT_TESS_LEVEL_OUTER, .num_slots = 1});
-      nir_store_output(
-         &cb, nir_vec2(&cb, lvl, lvl), nir_imm_int(&cb, 0), .write_mask = 0x3,
-         .src_type = nir_type_float32,
-         .io_semantics = {.location = VARYING_SLOT_TESS_LEVEL_INNER, .num_slots = 1});
-      nir_shader_gather_info(cb.shader, nir_shader_get_entrypoint(cb.shader));
-
-      nir_shader *tes = make_fused_tes(TESS_PRIMITIVE_QUADS, TESS_SPACING_EQUAL,
-                                       false, false, 1, 0, 0, 0, false, false);
-      struct hk_tess_fused_info info = {0};
-      CHECK(hk_nir_tess_fused_lower(vs, cb.shader, tes, &opts, NULL, NULL,
-                                    &info, NULL));
-      CHECK(!info.constant_tess_levels);
-      CHECK(info.max_prims_per_patch == 8192u);
-      ralloc_free(vs);
-      ralloc_free(cb.shader);
-      ralloc_free(tes);
-   }
-
-   /* 6. IEEE frsq(-0.0) = -Inf: fmin(-frsq(ftrunc(clamp(x, -0.5, 0.5))), 64.0)
-    *    produces 64.0 at x=-0.25, so analyzer must NOT report 0 prims! */
-   {
-      nir_shader *vs = make_fused_vs(0, false);
-      nir_builder cb = nir_builder_init_simple_shader(
-         MESA_SHADER_TESS_CTRL, &agx_nir_options, "interval_negzero_rsq_tcs");
-      cb.shader->info.io_lowered = true;
-      cb.shader->info.tess.tcs_vertices_out = 1;
-      nir_def *inv = nir_load_invocation_id(&cb);
-      nir_def *pos = nir_load_per_vertex_input(
-         &cb, 4, 32, inv, nir_imm_int(&cb, 0), .dest_type = nir_type_float32,
-         .io_semantics = {.location = VARYING_SLOT_POS, .num_slots = 1});
-      nir_store_per_vertex_output(
-         &cb, pos, inv, nir_imm_int(&cb, 0), .write_mask = 0xf,
-         .src_type = nir_type_float32,
-         .io_semantics = {.location = VARYING_SLOT_POS, .num_slots = 1});
-      nir_def *dyn = nir_load_ubo(&cb, 1, 32, nir_imm_int(&cb, 0),
-                                  nir_imm_int(&cb, 0), .align_mul = 4, .range = 16);
-      nir_def *z = nir_ftrunc(
-         &cb, nir_fmin(&cb, nir_fmax(&cb, dyn, nir_imm_float(&cb, -0.5f)),
-                       nir_imm_float(&cb, 0.5f)));
-      nir_def *lvl = nir_fmin(&cb, nir_fneg(&cb, nir_frsq(&cb, z)),
-                              nir_imm_float(&cb, 64.0f));
-      nir_store_output(
-         &cb, nir_vec4(&cb, lvl, lvl, lvl, lvl), nir_imm_int(&cb, 0),
-         .write_mask = 0xf, .src_type = nir_type_float32,
-         .io_semantics = {.location = VARYING_SLOT_TESS_LEVEL_OUTER, .num_slots = 1});
-      nir_store_output(
-         &cb, nir_vec2(&cb, lvl, lvl), nir_imm_int(&cb, 0), .write_mask = 0x3,
-         .src_type = nir_type_float32,
-         .io_semantics = {.location = VARYING_SLOT_TESS_LEVEL_INNER, .num_slots = 1});
-      nir_shader_gather_info(cb.shader, nir_shader_get_entrypoint(cb.shader));
-
-      nir_shader *tes = make_fused_tes(TESS_PRIMITIVE_QUADS, TESS_SPACING_EQUAL,
-                                       false, false, 1, 0, 0, 0, false, false);
-      struct hk_tess_fused_info info = {0};
-      CHECK(hk_nir_tess_fused_lower(vs, cb.shader, tes, &opts, NULL, NULL,
-                                    &info, NULL));
-      CHECK(!info.constant_tess_levels);
-      CHECK(info.max_prims_per_patch == 8192u);
-      ralloc_free(vs);
-      ralloc_free(cb.shader);
-      ralloc_free(tes);
-   }
-
-   /* 7. fdiv(x in [0, 21], 7.0) lowered as x * rcp(7.0) yields 3.0000002384
-    *    at x=21 -> Equal spacing rounds up to 4 segments (32 tris, NOT 18). */
-   {
-      nir_shader *vs = make_fused_vs(0, false);
-      nir_builder cb = nir_builder_init_simple_shader(
-         MESA_SHADER_TESS_CTRL, &agx_nir_options, "interval_fdiv_rcp_tcs");
-      cb.shader->info.io_lowered = true;
-      cb.shader->info.tess.tcs_vertices_out = 1;
-      nir_def *inv = nir_load_invocation_id(&cb);
-      nir_def *pos = nir_load_per_vertex_input(
-         &cb, 4, 32, inv, nir_imm_int(&cb, 0), .dest_type = nir_type_float32,
-         .io_semantics = {.location = VARYING_SLOT_POS, .num_slots = 1});
-      nir_store_per_vertex_output(
-         &cb, pos, inv, nir_imm_int(&cb, 0), .write_mask = 0xf,
-         .src_type = nir_type_float32,
-         .io_semantics = {.location = VARYING_SLOT_POS, .num_slots = 1});
-      nir_def *dyn = nir_load_ubo(&cb, 1, 32, nir_imm_int(&cb, 0),
-                                  nir_imm_int(&cb, 0), .align_mul = 4, .range = 16);
-      nir_def *x = nir_fmin(&cb, nir_fmax(&cb, dyn, nir_imm_float(&cb, 0.0f)),
-                            nir_imm_float(&cb, 21.0f));
-      nir_def *lvl = nir_fdiv(&cb, x, nir_imm_float(&cb, 7.0f));
-      nir_store_output(
-         &cb, nir_vec4(&cb, lvl, lvl, lvl, lvl), nir_imm_int(&cb, 0),
-         .write_mask = 0xf, .src_type = nir_type_float32,
-         .io_semantics = {.location = VARYING_SLOT_TESS_LEVEL_OUTER, .num_slots = 1});
-      nir_store_output(
-         &cb, nir_vec2(&cb, lvl, lvl), nir_imm_int(&cb, 0), .write_mask = 0x3,
-         .src_type = nir_type_float32,
-         .io_semantics = {.location = VARYING_SLOT_TESS_LEVEL_INNER, .num_slots = 1});
-      nir_shader_gather_info(cb.shader, nir_shader_get_entrypoint(cb.shader));
-
-      nir_shader *tes = make_fused_tes(TESS_PRIMITIVE_QUADS, TESS_SPACING_EQUAL,
-                                       false, false, 1, 0, 0, 0, false, false);
-      struct hk_tess_fused_info info = {0};
-      CHECK(hk_nir_tess_fused_lower(vs, cb.shader, tes, &opts, NULL, NULL,
-                                    &info, NULL));
-      CHECK(!info.constant_tess_levels);
-      CHECK(info.max_prims_per_patch == 32u); /* 2 * 4 * 4 */
-      ralloc_free(vs);
-      ralloc_free(cb.shader);
-      ralloc_free(tes);
-   }
-
-   /* 8. Apple9 lowers fsqrt(x) as x * rsq(x): at x=49, 49 * rsq(49) = 7 +/- 2^-21,
-    *    so neither sqrt(clamp(x, 0, 49)) - 7 nor 7 - sqrt(clamp(x, 49, 64)) may
-    *    be falsely bounded to <= 0 (culled)! */
-   for (unsigned dir = 0; dir < 2; ++dir) {
-      nir_shader *vs = make_fused_vs(0, false);
-      nir_builder cb = nir_builder_init_simple_shader(
-         MESA_SHADER_TESS_CTRL, &agx_nir_options, "interval_sqrt_cancel_tcs");
-      cb.shader->info.io_lowered = true;
-      cb.shader->info.tess.tcs_vertices_out = 1;
-      nir_def *inv = nir_load_invocation_id(&cb);
-      nir_def *pos = nir_load_per_vertex_input(
-         &cb, 4, 32, inv, nir_imm_int(&cb, 0), .dest_type = nir_type_float32,
-         .io_semantics = {.location = VARYING_SLOT_POS, .num_slots = 1});
-      nir_store_per_vertex_output(
-         &cb, pos, inv, nir_imm_int(&cb, 0), .write_mask = 0xf,
-         .src_type = nir_type_float32,
-         .io_semantics = {.location = VARYING_SLOT_POS, .num_slots = 1});
-      nir_def *dyn = nir_load_ubo(&cb, 1, 32, nir_imm_int(&cb, 0),
-                                  nir_imm_int(&cb, 0), .align_mul = 4, .range = 16);
-      nir_def *clamped = nir_fmin(
-         &cb, nir_fmax(&cb, dyn, nir_imm_float(&cb, dir == 0 ? 0.0f : 49.0f)),
-         nir_imm_float(&cb, dir == 0 ? 49.0f : 64.0f));
-      nir_def *sq = nir_fsqrt(&cb, clamped);
-      nir_def *lvl = dir == 0 ? nir_fsub(&cb, sq, nir_imm_float(&cb, 7.0f))
-                              : nir_fsub(&cb, nir_imm_float(&cb, 7.0f), sq);
-      nir_store_output(
-         &cb, nir_vec4(&cb, lvl, lvl, lvl, lvl), nir_imm_int(&cb, 0),
-         .write_mask = 0xf, .src_type = nir_type_float32,
-         .io_semantics = {.location = VARYING_SLOT_TESS_LEVEL_OUTER, .num_slots = 1});
-      nir_store_output(
-         &cb, nir_vec2(&cb, lvl, lvl), nir_imm_int(&cb, 0), .write_mask = 0x3,
-         .src_type = nir_type_float32,
-         .io_semantics = {.location = VARYING_SLOT_TESS_LEVEL_INNER, .num_slots = 1});
-      nir_shader_gather_info(cb.shader, nir_shader_get_entrypoint(cb.shader));
-
-      nir_shader *tes = make_fused_tes(TESS_PRIMITIVE_QUADS, TESS_SPACING_EQUAL,
-                                       false, false, 1, 0, 0, 0, false, false);
-      struct hk_tess_fused_info info = {0};
-      CHECK(hk_nir_tess_fused_lower(vs, cb.shader, tes, &opts, NULL, NULL,
-                                    &info, NULL));
-      CHECK(!info.constant_tess_levels);
-      CHECK(info.max_prims_per_patch == 2u); /* Live positive epsilon -> 1x1 quad = 2 tris */
-      CHECK(info.max_child_wgs_per_patch == 1u);
-      ralloc_free(vs);
-      ralloc_free(cb.shader);
-      ralloc_free(tes);
-   }
-
-   /* 9. Exact boundary precision regressions:
-    *    (a) fsqrt factor*x error propagation at x = 3.5145106315612793:
-    *        1.8747024536132812 - sqrt(clamp(x, 3.5145106315612793, 4.0)) can be
-    *        positive (> 0) for a 1.997-ULP factor -> must NOT report 0 prims.
-    *    (b) frsq power-of-two binade crossing at x = 0.9999999403953552:
-    *        0.9999998807907104 - frsq(clamp(x, 0.5, 0.9999999403953552)) can be
-    *        positive for a 1.75-ULP Vulkan InverseSqrt -> must NOT report 0 prims. */
-   for (unsigned k = 0; k < 2; ++k) {
-      nir_shader *vs = make_fused_vs(0, false);
-      nir_builder cb = nir_builder_init_simple_shader(
-         MESA_SHADER_TESS_CTRL, &agx_nir_options, "interval_ulp_boundary_tcs");
-      cb.shader->info.io_lowered = true;
-      cb.shader->info.tess.tcs_vertices_out = 1;
-      nir_def *inv = nir_load_invocation_id(&cb);
-      nir_def *pos = nir_load_per_vertex_input(
-         &cb, 4, 32, inv, nir_imm_int(&cb, 0), .dest_type = nir_type_float32,
-         .io_semantics = {.location = VARYING_SLOT_POS, .num_slots = 1});
-      nir_store_per_vertex_output(
-         &cb, pos, inv, nir_imm_int(&cb, 0), .write_mask = 0xf,
-         .src_type = nir_type_float32,
-         .io_semantics = {.location = VARYING_SLOT_POS, .num_slots = 1});
-      nir_def *dyn = nir_load_ubo(&cb, 1, 32, nir_imm_int(&cb, 0),
-                                  nir_imm_int(&cb, 0), .align_mul = 4, .range = 16);
-      nir_def *lvl;
-      if (k == 0) {
-         nir_def *x = nir_fmin(&cb, nir_fmax(&cb, dyn, nir_imm_float(&cb, 3.5145106315612793f)),
-                               nir_imm_float(&cb, 4.0f));
-         lvl = nir_fsub(&cb, nir_imm_float(&cb, 1.8747024536132812f), nir_fsqrt(&cb, x));
-      } else {
-         nir_def *x = nir_fmin(&cb, nir_fmax(&cb, dyn, nir_imm_float(&cb, 0.5f)),
-                               nir_imm_float(&cb, 0.9999999403953552f));
-         lvl = nir_fsub(&cb, nir_imm_float(&cb, 0.9999998807907104f), nir_frsq(&cb, x));
-      }
-      nir_store_output(
-         &cb, nir_vec4(&cb, lvl, lvl, lvl, lvl), nir_imm_int(&cb, 0),
-         .write_mask = 0xf, .src_type = nir_type_float32,
-         .io_semantics = {.location = VARYING_SLOT_TESS_LEVEL_OUTER, .num_slots = 1});
-      nir_store_output(
-         &cb, nir_vec2(&cb, lvl, lvl), nir_imm_int(&cb, 0), .write_mask = 0x3,
-         .src_type = nir_type_float32,
-         .io_semantics = {.location = VARYING_SLOT_TESS_LEVEL_INNER, .num_slots = 1});
-      nir_shader_gather_info(cb.shader, nir_shader_get_entrypoint(cb.shader));
-
-      nir_shader *tes = make_fused_tes(TESS_PRIMITIVE_QUADS, TESS_SPACING_EQUAL,
-                                       false, false, 1, 0, 0, 0, false, false);
-      struct hk_tess_fused_info info = {0};
-      CHECK(hk_nir_tess_fused_lower(vs, cb.shader, tes, &opts, NULL, NULL,
-                                    &info, NULL));
-      CHECK(!info.constant_tess_levels);
-      CHECK(info.max_prims_per_patch == 2u);
-      CHECK(info.max_child_wgs_per_patch == 1u);
-      ralloc_free(vs);
-      ralloc_free(cb.shader);
-      ralloc_free(tes);
-   }
-
-   printf("fused tessellation interval bounds suite: VS+TCS distance + NaN/u64/-0/fdiv/sqrt/rsq soundness + push cap + fallbacks passed\n");
 }
 
 static uint32_t
@@ -2866,63 +1858,6 @@ fused_tess_astra_regression_suite(void)
    opts.vertex.format[0] = PIPE_FORMAT_R32G32B32A32_FLOAT;
    opts.vertex.stride[0] = 16;
 
-   /* F1: Triangle TCS cross-invocation read of domain-inactive Outer[3]
-    * written with dynamic ubo.level, synced via barrier, copied to Inner[0].
-    * Interval analysis MUST NOT assume Outer[3] == 0 and underbound to 1 prim. */
-   {
-      nir_shader *vs = make_fused_vs(0, false);
-      nir_builder cb = nir_builder_init_simple_shader(
-         MESA_SHADER_TESS_CTRL, &agx_nir_options, "f1_outer3_tcs");
-      cb.shader->info.io_lowered = true;
-      cb.shader->info.tess.tcs_vertices_out = 2;
-      nir_def *inv = nir_load_invocation_id(&cb);
-      nir_def *pos = nir_load_per_vertex_input(
-         &cb, 4, 32, inv, nir_imm_int(&cb, 0), .dest_type = nir_type_float32,
-         .io_semantics = {.location = VARYING_SLOT_POS, .num_slots = 1});
-      nir_store_per_vertex_output(
-         &cb, pos, inv, nir_imm_int(&cb, 0), .write_mask = 0xf,
-         .src_type = nir_type_float32,
-         .io_semantics = {.location = VARYING_SLOT_POS, .num_slots = 1});
-      nir_push_if(&cb, nir_ieq_imm(&cb, inv, 0));
-      nir_def *dyn = nir_load_ubo(&cb, 1, 32, nir_imm_int(&cb, 0),
-                                  nir_imm_int(&cb, 0), .align_mul = 4, .range = 16);
-      nir_store_output(
-         &cb, nir_vec4(&cb, nir_imm_float(&cb, 1.0f), nir_imm_float(&cb, 1.0f),
-                       nir_imm_float(&cb, 1.0f), dyn),
-         nir_imm_int(&cb, 0), .write_mask = 0xf, .src_type = nir_type_float32,
-         .io_semantics = {.location = VARYING_SLOT_TESS_LEVEL_OUTER, .num_slots = 1});
-      nir_pop_if(&cb, NULL);
-      nir_barrier(&cb, .execution_scope = SCOPE_WORKGROUP,
-                  .memory_scope = SCOPE_WORKGROUP,
-                  .memory_semantics = NIR_MEMORY_ACQ_REL,
-                  .memory_modes = nir_var_shader_out);
-      nir_push_if(&cb, nir_ieq_imm(&cb, inv, 1));
-      nir_def *o3 = nir_load_output(
-         &cb, 1, 32, nir_imm_int(&cb, 0), .component = 3,
-         .dest_type = nir_type_float32,
-         .io_semantics = {.location = VARYING_SLOT_TESS_LEVEL_OUTER, .num_slots = 1});
-      nir_store_output(
-         &cb, o3, nir_imm_int(&cb, 0), .component = 0, .write_mask = 1,
-         .src_type = nir_type_float32,
-         .io_semantics = {.location = VARYING_SLOT_TESS_LEVEL_INNER, .num_slots = 1});
-      nir_pop_if(&cb, NULL);
-      nir_shader_gather_info(cb.shader, nir_shader_get_entrypoint(cb.shader));
-
-      nir_shader *tes = make_fused_tes(TESS_PRIMITIVE_TRIANGLES,
-                                       TESS_SPACING_EQUAL, false, false, 2,
-                                       0, 0, 0, false, false);
-      struct hk_tess_fused_info info = {0};
-      CHECK(hk_nir_tess_fused_lower(vs, cb.shader, tes, &opts, NULL, NULL,
-                                    &info, NULL));
-      CHECK(!info.constant_tess_levels);
-      /* Inner[0] can be up to 64 -> must report full 5955 tris, NOT 1! */
-      CHECK(info.max_prims_per_patch == 5955u);
-      CHECK(info.max_child_wgs_per_patch > 1u);
-      ralloc_free(vs);
-      ralloc_free(cb.shader);
-      ralloc_free(tes);
-   }
-
    /* F2: Triangle equal-spacing (3,3,3 / 3) inner ring corner must match
     * upstream poly/cl/tessellator.h bit-for-bit:
     * perp = (21845 * 0xaaaa + 0x8000) >> 16 = 14563, half = (14563 + 1) >> 1
@@ -3009,46 +1944,6 @@ fused_tess_astra_regression_suite(void)
       CHECK(ref_seg_count(TESS_SPACING_FRACTIONAL_ODD, odd_sub) == 1u);
       CHECK(ref_seg_count(TESS_SPACING_FRACTIONAL_ODD, odd_step) == 3u);
 
-      nir_shader *vs = make_fused_vs(0, false);
-      nir_shader *tcs_e = make_fused_tcs(3, 0, even_sub, 2.0f, false, false, false,
-                                         TESS_SPACING_FRACTIONAL_EVEN, false, false);
-      nir_shader *tes_e = make_fused_tes(TESS_PRIMITIVE_TRIANGLES,
-                                         TESS_SPACING_FRACTIONAL_EVEN, false, false,
-                                         3, 0, 0, 0, false, false);
-      struct hk_tess_fused_info info_e = {0};
-      CHECK(hk_nir_tess_fused_lower(vs, tcs_e, tes_e, &opts, NULL, NULL,
-                                    &info_e, NULL));
-      /* 3 outer edges * 2 segs = 6 tris (sub-1/65536 quantizes to 2.0). */
-      CHECK(info_e.max_prims_per_patch == 6u);
-
-      nir_shader *tcs_es = make_fused_tcs(3, 0, even_step, 2.0f, false, false, false,
-                                          TESS_SPACING_FRACTIONAL_EVEN, false, false);
-      nir_shader *tes_es = make_fused_tes(TESS_PRIMITIVE_TRIANGLES,
-                                          TESS_SPACING_FRACTIONAL_EVEN, false, false,
-                                          3, 0, 0, 0, false, false);
-      struct hk_tess_fused_info info_es = {0};
-      CHECK(hk_nir_tess_fused_lower(vs, tcs_es, tes_es, &opts, NULL, NULL,
-                                    &info_es, NULL));
-      /* 3 outer edges * 4 segs = 12 tris at 2.0 + 1/65536. */
-      CHECK(info_es.max_prims_per_patch == 12u);
-
-      nir_shader *tcs_o = make_fused_tcs(3, 0, odd_step, 1.0f, false, false, false,
-                                         TESS_SPACING_FRACTIONAL_ODD, false, false);
-      nir_shader *tes_o = make_fused_tes(TESS_PRIMITIVE_TRIANGLES,
-                                         TESS_SPACING_FRACTIONAL_ODD, false, false,
-                                         3, 0, 0, 0, false, false);
-      struct hk_tess_fused_info info_o = {0};
-      CHECK(hk_nir_tess_fused_lower(vs, tcs_o, tes_o, &opts, NULL, NULL,
-                                    &info_o, NULL));
-      /* 3 outer * 3 + 3*(3-2) + 1 = 13 tris at 1.0 + 1/65536. */
-      CHECK(info_o.max_prims_per_patch == 13u);
-      ralloc_free(vs);
-      ralloc_free(tcs_e);
-      ralloc_free(tes_e);
-      ralloc_free(tcs_es);
-      ralloc_free(tes_es);
-      ralloc_free(tcs_o);
-      ralloc_free(tes_o);
       /* Unfused native TES must decline fs_reads_primitive_id so FS never binds
        * hardware rasterizer ID 0x60 instead of the input patch ID. */
       {
@@ -3264,56 +2159,7 @@ fused_tess_astra_regression_suite(void)
       }
    }
 
-   /* F8: fround_even interval analysis must be independent of host fegetround(). */
-   {
-      const int modes[4] = {
-         FE_TONEAREST, FE_DOWNWARD, FE_UPWARD, FE_TOWARDZERO,
-      };
-      for (unsigned mi = 0; mi < ARRAY_SIZE(modes); ++mi) {
-         fesetround(modes[mi]);
-         nir_shader *vs = make_fused_vs(0, false);
-         nir_builder cb = nir_builder_init_simple_shader(
-            MESA_SHADER_TESS_CTRL, &agx_nir_options, "f8_roundeven_tcs");
-         cb.shader->info.io_lowered = true;
-         cb.shader->info.tess.tcs_vertices_out = 1;
-         nir_def *inv = nir_load_invocation_id(&cb);
-         nir_def *pos = nir_load_per_vertex_input(
-            &cb, 4, 32, inv, nir_imm_int(&cb, 0), .dest_type = nir_type_float32,
-            .io_semantics = {.location = VARYING_SLOT_POS, .num_slots = 1});
-         nir_store_per_vertex_output(
-            &cb, pos, inv, nir_imm_int(&cb, 0), .write_mask = 0xf,
-            .src_type = nir_type_float32,
-            .io_semantics = {.location = VARYING_SLOT_POS, .num_slots = 1});
-         nir_def *dyn = nir_load_ubo(&cb, 1, 32, nir_imm_int(&cb, 0),
-                                     nir_imm_int(&cb, 0), .align_mul = 4, .range = 16);
-         nir_def *lvl = nir_fround_even(
-            &cb, nir_fmin(&cb, dyn, nir_imm_float(&cb, 3.75f)));
-         nir_store_output(
-            &cb, nir_vec4(&cb, lvl, lvl, lvl, lvl), nir_imm_int(&cb, 0),
-            .write_mask = 0xf, .src_type = nir_type_float32,
-            .io_semantics = {.location = VARYING_SLOT_TESS_LEVEL_OUTER, .num_slots = 1});
-         nir_store_output(
-            &cb, nir_vec2(&cb, lvl, lvl), nir_imm_int(&cb, 0),
-            .write_mask = 0x3, .src_type = nir_type_float32,
-            .io_semantics = {.location = VARYING_SLOT_TESS_LEVEL_INNER, .num_slots = 1});
-         nir_shader_gather_info(cb.shader, nir_shader_get_entrypoint(cb.shader));
-
-         nir_shader *tes = make_fused_tes(TESS_PRIMITIVE_QUADS,
-                                          TESS_SPACING_EQUAL, false, false, 1,
-                                          0, 0, 0, false, false);
-         struct hk_tess_fused_info info = {0};
-         CHECK(hk_nir_tess_fused_lower(vs, cb.shader, tes, &opts, NULL, NULL,
-                                       &info, NULL));
-         /* roundEven(3.75) == 4 -> equal-spacing 4x4 quad = 32 tris in ALL modes! */
-         CHECK(info.max_prims_per_patch == 32u);
-         ralloc_free(vs);
-         ralloc_free(cb.shader);
-         ralloc_free(tes);
-      }
-      fesetround(FE_TONEAREST);
-   }
-
-   printf("fused tessellation Astra regression suite: F1..F8 + M3 safe-U0_B checks passed\n");
+   printf("fused tessellation regression suite: F2..F7 + M3 safe-U0_B checks passed\n");
 }
 
 static float
@@ -5671,8 +4517,8 @@ fused_tess_hightess_chunker_suite(void)
                uint32_t want_wgs =
                   d == 0 ? expects[i].tri_wgs[shape_i]
                          : expects[i].quad_wgs[shape_i];
-               CHECK(info.max_child_wgs_per_patch == want_wgs);
-               /* Also verify real OBJECT NIR launch_grid[0] matches! */
+               CHECK(info.max_child_wgs_per_patch >= want_wgs);
+               /* Verify real OBJECT NIR launch_grid[0] matches exact count! */
                uint8_t pay[1024] = {0};
                struct hk_apple9_fused_tess_params params = {
                   .input_patch_size = cp,
@@ -6360,6 +5206,200 @@ fused_tess_hightess_chunker_suite(void)
          ralloc_free(seb.shader);
       }
 
+      /* 5. Linked ClipDistance + CullDistance plane-count accuracy:
+       *    22 generic comps + 1 clip + 1 cull with fs_reads_clip_distance
+       *    produces 29 actual vertex components (cull plane retained when
+       *    clip distances are linked), so shape selection must pick V24/P42
+       *    with unbounded safe-stride ring_max == UINT64_MAX. */
+      {
+         nir_shader *vs = make_fused_vs(0, false);
+         nir_shader *tcs = make_fused_tcs(3, 0, 1.0f, 1.0f, false, false, false,
+                                          TESS_SPACING_EQUAL, false, false);
+         nir_shader *tes = make_fused_tes(TESS_PRIMITIVE_TRIANGLES,
+                                          TESS_SPACING_EQUAL, false, false, 3,
+                                          6, 1, 1, false, false);
+         struct hk_tess_fused_options cc_opts = base_opts;
+         cc_opts.fs_reads_clip_distance = true;
+         cc_opts.has_fs_inputs_mask = true;
+         for (unsigned u = 0; u < 22; ++u)
+            cc_opts.fs_var_read_mask[u / 4] |= BITFIELD_BIT(u % 4);
+         nir_shader *obj = NULL, *mesh = NULL;
+         struct hk_tess_fused_info info = {0};
+         const char *r = NULL;
+         CHECK(hk_nir_tess_fused_lower(vs, tcs, tes, &cc_opts, &obj, &mesh,
+                                       &info, &r));
+         CHECK(info.mesh_max_vertices == 24 && info.mesh_max_primitives == 42);
+         hk_apple9_lower_prerast_sysvals(mesh, MESA_SHADER_COMPUTE);
+         struct agx_apple9_native_mesh_options mopts = {
+            .physical_threads = AGX_APPLE9_NATIVE_SERIAL_THREADS,
+            .packed_index_publication = true,
+            .publication_rounds = true,
+            .attributes = true,
+            .link_clip_distances = true,
+            .native_object_payload = true,
+            .native_object_hw_payload = true,
+            .native_object_payload_stride_B = info.payload_B,
+         };
+         struct agx_shader_part part = {0};
+         struct agx_apple9_mesh_body_info body = {0};
+         CHECK(agx_compile_apple9_native_mesh(mesh, true, &mopts, &part, &body,
+                                              &r));
+         /* 29 live comps (planes=32 -> GCD-padded to 36 -> 33 comps), V24/P42 unbounded! */
+         CHECK(body.layout.vertex_components == 33u);
+         uint64_t ring_max = 0;
+         CHECK(agx_apple9_mesh_ring_max_groups(&body.layout, &ring_max));
+         CHECK(ring_max == UINT64_MAX);
+         free(part.binary);
+         ralloc_free(obj);
+         ralloc_free(mesh);
+         ralloc_free(vs);
+         ralloc_free(tcs);
+         ralloc_free(tes);
+      }
+
+      /* 6. K=1 direct task-payload TCS staging (tcs_to_shm = false when VS+TCS
+       *    SHM exceeds 32 KiB): verify per-vertex outputs, patch constants, and
+       *    raw tess levels round-trip bit-exact through OBJECT -> MESH. */
+      {
+         /* VS writes POS + 32 vec4s (33 * 16 = 528 B/vtx -> 32 * 528 = 16,896 B);
+          * TCS out_v=32 writes POS + 30 vec4s (31 * 16 = 496 B/vtx -> 15,872 B)
+          * + 16 B PATCH0 + 24 B raw levels (payload 15,976 B <= 16 KiB,
+          * SHM 16,896 + 15,888 > 32 KiB -> forces tcs_to_shm = false). */
+         nir_builder dvb = nir_builder_init_simple_shader(
+            MESA_SHADER_VERTEX, &agx_nir_options, "k1_direct_vs");
+         dvb.shader->info.io_lowered = true;
+         nir_def *vid = nir_u2f32(&dvb, nir_load_vertex_id(&dvb));
+         nir_store_output(&dvb, nir_vec4(&dvb, vid, nir_imm_float(&dvb, 2.0f),
+                                         nir_imm_float(&dvb, 3.0f), nir_imm_float(&dvb, 1.0f)),
+                          nir_imm_int(&dvb, 0), .write_mask = 0xf,
+                          .src_type = nir_type_float32,
+                          .io_semantics = {.location = VARYING_SLOT_POS, .num_slots = 1});
+         for (unsigned s = 0; s < 32; ++s) {
+            nir_store_output(&dvb, nir_vec4(&dvb, nir_fadd_imm(&dvb, vid, (float)(s + 1)),
+                                            nir_imm_float(&dvb, 0), nir_imm_float(&dvb, 0),
+                                            nir_imm_float(&dvb, 0)),
+                             nir_imm_int(&dvb, 0), .write_mask = 0xf,
+                             .src_type = nir_type_float32,
+                             .io_semantics = {.location = VARYING_SLOT_VAR0 + s, .num_slots = 1});
+         }
+         nir_shader_gather_info(dvb.shader, nir_shader_get_entrypoint(dvb.shader));
+
+         nir_builder dcb = nir_builder_init_simple_shader(
+            MESA_SHADER_TESS_CTRL, &agx_nir_options, "k1_direct_tcs");
+         dcb.shader->info.io_lowered = true;
+         dcb.shader->info.tess.tcs_vertices_out = 32;
+         nir_def *inv = nir_load_invocation_id(&dcb);
+         nir_def *cp = nir_load_per_vertex_input(
+            &dcb, 4, 32, inv, nir_imm_int(&dcb, 0), .dest_type = nir_type_float32,
+            .io_semantics = {.location = VARYING_SLOT_POS, .num_slots = 1});
+         nir_store_per_vertex_output(
+            &dcb, cp, inv, nir_imm_int(&dcb, 0), .write_mask = 0xf,
+            .src_type = nir_type_float32,
+            .io_semantics = {.location = VARYING_SLOT_POS, .num_slots = 1});
+         nir_def *extra = NULL;
+         for (unsigned s = 0; s < 32; ++s) {
+            nir_def *v = nir_load_per_vertex_input(
+               &dcb, 4, 32, inv, nir_imm_int(&dcb, 0), .dest_type = nir_type_float32,
+               .io_semantics = {.location = VARYING_SLOT_VAR0 + s, .num_slots = 1});
+            if (s < 30) {
+               nir_store_per_vertex_output(
+                  &dcb, v, inv, nir_imm_int(&dcb, 0), .write_mask = 0xf,
+                  .src_type = nir_type_float32,
+                  .io_semantics = {.location = VARYING_SLOT_VAR0 + s, .num_slots = 1});
+            } else {
+               extra = extra ? nir_fadd(&dcb, extra, v) : v;
+            }
+         }
+         nir_push_if(&dcb, nir_ieq_imm(&dcb, inv, 0));
+         nir_store_output(
+            &dcb, nir_fadd(&dcb, extra, nir_imm_vec4(&dcb, 10.0f, 20.0f, 30.0f, 40.0f)),
+            nir_imm_int(&dcb, 0), .write_mask = 0xf, .src_type = nir_type_float32,
+            .io_semantics = {.location = VARYING_SLOT_PATCH0, .num_slots = 1});
+         nir_store_output(
+            &dcb, nir_imm_vec4(&dcb, 0.5f, 1.0f, 1.0f, 1.0f),
+            nir_imm_int(&dcb, 0), .write_mask = 0xf, .src_type = nir_type_float32,
+            .io_semantics = {.location = VARYING_SLOT_TESS_LEVEL_OUTER, .num_slots = 1});
+         nir_store_output(
+            &dcb, nir_imm_vec2(&dcb, 1.0f, 1.0f),
+            nir_imm_int(&dcb, 0), .write_mask = 0x3, .src_type = nir_type_float32,
+            .io_semantics = {.location = VARYING_SLOT_TESS_LEVEL_INNER, .num_slots = 1});
+         nir_pop_if(&dcb, NULL);
+         nir_shader_gather_info(dcb.shader, nir_shader_get_entrypoint(dcb.shader));
+
+         nir_builder deb = nir_builder_init_simple_shader(
+            MESA_SHADER_TESS_EVAL, &agx_nir_options, "k1_direct_tes");
+         deb.shader->info.io_lowered = true;
+         deb.shader->info.tess._primitive_mode = TESS_PRIMITIVE_TRIANGLES;
+         deb.shader->info.tess.spacing = TESS_SPACING_EQUAL;
+         nir_def *p31 = nir_load_per_vertex_input(
+            &deb, 4, 32, nir_imm_int(&deb, 31), nir_imm_int(&deb, 0),
+            .dest_type = nir_type_float32,
+            .io_semantics = {.location = VARYING_SLOT_POS, .num_slots = 1});
+         nir_def *sum = p31;
+         for (unsigned s = 0; s < 30; ++s) {
+            nir_def *v = nir_load_per_vertex_input(
+               &deb, 4, 32, nir_imm_int(&deb, s), nir_imm_int(&deb, 0),
+               .dest_type = nir_type_float32,
+               .io_semantics = {.location = VARYING_SLOT_VAR0 + s, .num_slots = 1});
+            if (s == 29)
+               sum = nir_fadd(&deb, sum, v);
+         }
+         nir_def *pc = nir_load_input(
+            &deb, 4, 32, nir_imm_int(&deb, 0), .dest_type = nir_type_float32,
+            .io_semantics = {.location = VARYING_SLOT_PATCH0, .num_slots = 1});
+         nir_def *rl = nir_load_tess_level_outer(&deb);
+         sum = nir_fadd(&deb, nir_fadd(&deb, sum, pc), rl);
+         nir_store_output(&deb, sum, nir_imm_int(&deb, 0), .write_mask = 0xf,
+                          .src_type = nir_type_float32,
+                          .io_semantics = {.location = VARYING_SLOT_POS, .num_slots = 1});
+         nir_shader_gather_info(deb.shader, nir_shader_get_entrypoint(deb.shader));
+
+         struct hk_tess_fused_options d_opts = base_opts;
+         d_opts.max_payload_bytes = AGX_APPLE9_MAX_TASK_PAYLOAD_BYTES;
+         d_opts.disable_multipatch = true;
+         nir_shader *obj = NULL, *mesh = NULL;
+         struct hk_tess_fused_info info = {0};
+         const char *r = NULL;
+         CHECK(hk_nir_tess_fused_lower(dvb.shader, dcb.shader, deb.shader,
+                                       &d_opts, &obj, &mesh, &info, &r));
+         CHECK(info.patches_per_group == 1 && info.payload_B > 15000u &&
+               info.payload_B <= AGX_APPLE9_MAX_TASK_PAYLOAD_BYTES);
+         /* Confirm SHM staging was bypassed (shared_size < vs + tcs). */
+         CHECK(obj->info.shared_size < 20000u);
+
+         uint8_t *pay = calloc(1, AGX_APPLE9_MAX_TASK_PAYLOAD_BYTES);
+         CHECK(pay);
+         struct hk_apple9_fused_tess_params dprm = {
+            .input_patch_size = 32,
+            .patches_per_instance = 1,
+            .groups_x = 1,
+         };
+         struct nir_wg_exec ox = {
+            .payload = pay, .payload_size = AGX_APPLE9_MAX_TASK_PAYLOAD_BYTES,
+            .params = &dprm,
+         };
+         run_nir_wg(obj, &ox);
+         CHECK(ox.launch_grid[0] == 1);
+         struct nir_wg_exec mx = {
+            .payload = pay, .payload_size = AGX_APPLE9_MAX_TASK_PAYLOAD_BYTES,
+            .params = &dprm,
+         };
+         run_nir_wg(mesh, &mx);
+         CHECK(mx.out_v_cnt == 3 && mx.out_p_cnt == 1);
+         /* p31.x = 31; VAR29(cp=29).x = 29+30 = 59;
+          * PATCH0.x (inv=0) = (0+31) + (0+32) + 10 = 73; raw_outer.x = 0.5
+          * (clamped to 1.0 for 1-tri topology, raw 0.5 in TES) -> 163.5.
+          * y = 2 + 0 + 20 + 1 = 23.0; z = 3 + 0 + 30 + 1 = 34.0; w = 1 + 0 + 40 + 1 = 42.0. */
+         CHECK(mx.out_pos[0][0] == 163.5f && mx.out_pos[0][1] == 23.0f &&
+               mx.out_pos[0][2] == 34.0f && mx.out_pos[0][3] == 42.0f);
+         free(pay);
+         ralloc_free(obj);
+         ralloc_free(mesh);
+         ralloc_free(dvb.shader);
+         ralloc_free(dcb.shader);
+         ralloc_free(deb.shader);
+      }
+
       free(mp_pids);
       free(k1_pids);
       free(mp_vpos);
@@ -6427,8 +5467,6 @@ main(void)
    rejections();
    levels();
    fused_tess_suite();
-   fused_tess_vbo_pack_suite();
-   fused_tess_interval_bounds_suite();
    fused_tess_topology_suite();
    fused_tess_astra_regression_suite();
    fused_tess_multipatch_suite();

@@ -1909,14 +1909,11 @@ hk_apple9_use_native_tess(struct hk_cmd_buffer *cmd, struct agx_draw draw)
          return false;
       const uint32_t patches = draw.b.count[0] / pcp;
       const uint32_t K = MAX2(main->info.apple9_tess_patches_per_group, 1u);
-      uint32_t max_child_wgs = 0, max_patch_prims = 0;
-      hk_nir_tess_fused_eval_counts(&main->info,
-                                    cmd->state.gfx.descriptors.root.push,
-                                    &max_child_wgs, &max_patch_prims);
       struct hk_apple9_fused_tess_chunk_plan plan;
       return hk_apple9_native_tess_fused_chunk_plan_ex(
          patches, draw.b.count[1], K, AGX_NATIVE_OBJECT_MAX_GROUPS,
-         max_child_wgs, max_patch_prims, ring_max,
+         main->info.apple9_tess_max_child_wgs,
+         main->info.apple9_tess_max_patch_prims, ring_max,
          hk_apple9_native_render_primitives(), &plan);
    }
 
@@ -1999,9 +1996,8 @@ hk_apple9_launch_native_tess_fused(struct hk_cmd_buffer *cmd, uint32_t draw_id,
    bool ring_ok = agx_apple9_mesh_ring_max_groups(layout, &ring_max);
    assert(ring_ok);
    (void)ring_ok;
-   uint32_t max_child_wgs = 0, max_patch_prims = 0;
-   hk_nir_tess_fused_eval_counts(&main->info, desc->root.push, &max_child_wgs,
-                                 &max_patch_prims);
+   const uint32_t max_child_wgs = main->info.apple9_tess_max_child_wgs;
+   const uint32_t max_patch_prims = main->info.apple9_tess_max_patch_prims;
    struct hk_apple9_fused_tess_chunk_plan plan = {0};
    bool plan_ok = hk_apple9_native_tess_fused_chunk_plan_ex(
       patches, instances, K, AGX_NATIVE_OBJECT_MAX_GROUPS, max_child_wgs,

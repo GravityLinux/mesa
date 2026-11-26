@@ -735,7 +735,6 @@ tess_fused_routes(struct hk_cmd_buffer *cmd)
    main->info.apple9_native_stage = HK_APPLE9_NATIVE_MESH;
    obj->info.apple9_native_stage = HK_APPLE9_NATIVE_OBJECT;
    main->info.apple9_tess_fused = true;
-   main->info.apple9_tess_const_levels = true;
    main->info.apple9_tess_payload_B = 192;
    main->info.apple9_tess_max_child_wgs = 1;
    main->info.apple9_tess_max_patch_prims = 32;
