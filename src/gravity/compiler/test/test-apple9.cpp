@@ -22,7 +22,7 @@ void apple9_lower_textures(nir_shader *nir);
 #include <vector>
 #include <cmath>
 #include <vector>
-#include "gallium/include/pipe/p_defines.h"
+#include "gravity/lib/agx_hw.h"
 
 static bool
 agx_compile_apple9_fragment(nir_shader *nir, struct agx_shader_part *out,
@@ -9609,8 +9609,8 @@ TEST(Apple9Compiler, ArrayAndShadowLodQueriesHaveOnlySpatialCoordinates)
 
 TEST(Apple9Compiler, TextureLodQueryUsesNativeSamplerOperation)
 {
-   for (unsigned filter : {PIPE_TEX_MIPFILTER_NONE, PIPE_TEX_MIPFILTER_NEAREST,
-                           PIPE_TEX_MIPFILTER_LINEAR}) {
+   for (unsigned filter : {AGX_MIP_FILTER_NONE, AGX_MIP_FILTER_NEAREST,
+                           AGX_MIP_FILTER_LINEAR}) {
       SCOPED_TRACE(filter);
       nir_builder b = nir_builder_init_simple_shader(
          MESA_SHADER_FRAGMENT, &apple9_nir_options, "native_lod_query");

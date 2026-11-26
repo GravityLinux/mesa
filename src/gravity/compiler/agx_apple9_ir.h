@@ -286,7 +286,9 @@ struct agx_apple9_vir_opcode_info {
    uint32_t props;
 };
 
+#ifdef APPLE9_RA_VALIDATE
 unsigned agx_apple9_vir_opcode_count(void);
+#endif
 const struct agx_apple9_vir_opcode_info *
 agx_apple9_vir_opcode_info(enum agx_apple9_vir_opcode op);
 
@@ -859,9 +861,11 @@ const struct agx_apple9_vir_instr *agx_apple9_definition(
    const struct agx_apple9_vir_program *program, uint32_t value);
 const struct agx_apple9_use *agx_apple9_uses(
    const struct agx_apple9_vir_program *program, uint32_t value);
+#ifdef APPLE9_RA_VALIDATE
 void agx_apple9_vir_set_source(struct agx_apple9_vir_program *program,
                                struct agx_apple9_vir_instr *instr,
                                unsigned source, uint32_t value);
+#endif
 
 void agx_apple9_vir_init(struct agx_apple9_vir_program *program);
 void agx_apple9_vir_finish(struct agx_apple9_vir_program *program);
@@ -1139,9 +1143,11 @@ agx_apple9_vir_emit_publication_pair(struct agx_apple9_vir_program *program,
 /* Formatless 32-bit write through an ordinary bindless PBE table index, as
  * float or integer data. Pass layer != AGX_APPLE9_VREG_INVALID for a 2D-array
  * PBE descriptor. */
+#ifdef APPLE9_RA_VALIDATE
 bool agx_apple9_vir_emit_image_store(struct agx_apple9_vir_program *program,
                                    const uint32_t xy[2], const uint32_t rgba[4],
                                    uint32_t index, uint32_t layer, bool integer);
+#endif
 
 /* Generalized bindless PBE image write:
  * - dimension: 0 = 2D, 1 = Cube, 2 = 2D-array (layered), 3 = 3D
@@ -1160,12 +1166,14 @@ bool agx_apple9_vir_emit_image_store_ex(struct agx_apple9_vir_program *program,
  * 1, 2, 3, or 4 for 32-bit elements (4B/8B/12B/16B-scaled index). Loads
  * allocate an adjacent SSA tuple with AUTO scoreboard slot; stores consume
  * an adjacent data tuple. Both address r0..r95 and accept input waits. */
+#ifdef APPLE9_RA_VALIDATE
 uint32_t agx_apple9_vir_emit_shared_load(struct agx_apple9_vir_program *program,
                                          uint32_t index, unsigned root,
                                          unsigned components);
 bool agx_apple9_vir_emit_shared_store(struct agx_apple9_vir_program *program,
                                       const uint32_t *data, unsigned components,
                                       uint32_t index, unsigned root);
+#endif
 /* Typed threadgroup (shared) memory loads and stores:
  * - bits=8:  components=1 (1 GPR low byte, 1B-scaled index)
  * - bits=16: components=1 (1 GPR low half, 2B-scaled), components=2 (1 packed
@@ -1460,17 +1468,21 @@ bool agx_apple9_vir_set_texture_sparse(struct agx_apple9_vir_program *program,
 
 uint32_t agx_apple9_vir_emit_collect(struct agx_apple9_vir_program *program,
                                      const uint32_t *src, unsigned components);
+#ifdef APPLE9_RA_VALIDATE
 uint32_t agx_apple9_vir_emit_split(struct agx_apple9_vir_program *program,
                                    uint32_t src, unsigned components);
 uint32_t agx_apple9_vir_emit_mov(struct agx_apple9_vir_program *program,
                                  uint32_t src);
 bool agx_apple9_vir_emit_swap(struct agx_apple9_vir_program *program,
                               uint32_t a, uint32_t b);
+#endif
 void agx_apple9_place_phis(struct agx_apple9_vir_program *program);
+#ifdef APPLE9_RA_VALIDATE
 /* Native 32-bit GPR parallel-copy scheduler (decoupled from agx_context). */
 bool agx_apple9_resolve_phi_edge(const struct agx_apple9_vir_program *program,
    const struct agx_apple9_vir_instr *edge,
    bool (*emit)(void *data, bool swap, unsigned dest, unsigned source), void *data);
+#endif
 
 uint32_t agx_apple9_vir_emit_phi(struct agx_apple9_vir_program *program,
                                   struct agx_apple9_block *block);
@@ -1514,11 +1526,13 @@ bool agx_apple9_vir_set_device_load_contract(
 bool agx_apple9_vir_set_device_load_raw_contract(
    struct agx_apple9_vir_program *program, uint32_t value, uint8_t flags,
    uint16_t raw_token);
+#ifdef APPLE9_RA_VALIDATE
 bool agx_apple9_vir_set_device_load_index_kind(
    struct agx_apple9_vir_program *program, uint32_t value,
    enum agx_apple9_device_load_index_kind index_kind);
 bool agx_apple9_vir_add_live_out(struct agx_apple9_vir_program *program,
                                  uint32_t value);
+#endif
 bool agx_apple9_vir_add_abi_output(struct agx_apple9_vir_program *program,
                                    uint32_t value, unsigned phys_gpr);
 uint32_t agx_apple9_vir_emit_entry_reg(struct agx_apple9_vir_program *program,
@@ -1574,8 +1588,10 @@ bool agx_apple9_pack_vir_instruction(
    const struct agx_apple9_vir_instr *instruction, const uint8_t *phys,
    struct agx_apple9_packed_instruction *packed, const char **reason);
 
+#ifdef APPLE9_RA_VALIDATE
 bool agx_apple9_pack_get_sr(unsigned dst, uint8_t selector, uint8_t datapath,
                             struct agx_apple9_packed_instruction *packed);
+#endif
 /* Multi-slot (1..6, or NONE for slot 1) GET_SR. Set extended=true for the
  * 8-byte r0..r95 form; extended=false emits the 4-byte r0..r63 form. */
 bool agx_apple9_pack_get_sr_ex(unsigned dst, uint8_t selector, uint8_t datapath,
@@ -1597,6 +1613,7 @@ bool agx_apple9_pack_mov_imm(unsigned dst, unsigned value,
                              struct agx_apple9_packed_instruction *packed);
 bool agx_apple9_pack_mov_imm32(unsigned dst, uint32_t value,
                                struct agx_apple9_packed_instruction *packed);
+#ifdef APPLE9_RA_VALIDATE
 bool agx_apple9_pack_mov(unsigned dst, unsigned src,
                          struct agx_apple9_packed_instruction *packed);
 bool agx_apple9_pack_device_load_u32_raw(
@@ -1604,6 +1621,7 @@ bool agx_apple9_pack_device_load_u32_raw(
    enum agx_apple9_device_load_index_kind index_kind, uint8_t flags,
    enum agx_apple9_scoreboard_slot incoming_slot, uint16_t raw_token,
    struct agx_apple9_packed_instruction *packed);
+#endif
 
 /* Aligned native vector memory forms.  A load defines components consecutive
  * 32-bit GPRs beginning at dst and publishes the complete tuple through one

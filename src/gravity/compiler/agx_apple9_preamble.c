@@ -41,112 +41,42 @@ struct apple9_preamble_eligibility {
 static bool
 apple9_preamble_alu_supported(const nir_alu_instr *alu)
 {
-   switch (alu->op) {
-   case nir_op_mov:
-   case nir_op_vec2:
-   case nir_op_vec3:
-   case nir_op_vec4:
-   case nir_op_b2b1:
-   case nir_op_b2i8:
-   case nir_op_b2i16:
-   case nir_op_b2i32:
-   case nir_op_b2f32:
-   case nir_op_bcsel:
-   case nir_op_bit_count:
-   case nir_op_ufind_msb:
-   case nir_op_bitfield_reverse:
-   case nir_op_inot:
-   case nir_op_ineg:
-   case nir_op_fabs:
-   case nir_op_fneg:
-   case nir_op_u2f16:
-   case nir_op_i2f16:
-   case nir_op_u2f32:
-   case nir_op_i2f32:
-   case nir_op_f2i32:
-   case nir_op_f2u32:
-   case nir_op_f2i16:
-   case nir_op_f2u16:
-   case nir_op_f2i8:
-   case nir_op_f2u8:
-   case nir_op_f2f16:
-   case nir_op_f2f16_rtne:
-   case nir_op_f2f32:
-   case nir_op_f2bf:
-   case nir_op_bf2f:
-   case nir_op_pack_half_2x16:
-   case nir_op_pack_half_2x16_split:
-   case nir_op_pack_unorm_2x16:
-   case nir_op_pack_unorm_4x8:
-   case nir_op_pack_snorm_2x16:
-   case nir_op_pack_snorm_4x8:
-   case nir_op_unpack_unorm_2x16:
-   case nir_op_unpack_snorm_2x16:
-   case nir_op_unpack_unorm_4x8:
-   case nir_op_unpack_snorm_4x8:
-   case nir_op_unpack_half_2x16:
-   case nir_op_i2i8:
-   case nir_op_i2i16:
-   case nir_op_i2i32:
-   case nir_op_u2u8:
-   case nir_op_u2u16:
-   case nir_op_u2u32:
-   case nir_op_iadd:
-   case nir_op_isub:
-   case nir_op_iadd_sat:
-   case nir_op_uadd_sat:
-   case nir_op_isub_sat:
-   case nir_op_usub_sat:
-   case nir_op_imul:
-   case nir_op_imul_high:
-   case nir_op_umul_high:
-   case nir_op_imul_2x32_64:
-   case nir_op_umul_2x32_64:
-   case nir_op_unpack_64_2x32_split_x:
-   case nir_op_unpack_64_2x32_split_y:
-   case nir_op_amul:
-   case nir_op_iand:
-   case nir_op_ior:
-   case nir_op_ixor:
-   case nir_op_ishl:
-   case nir_op_ishr:
-   case nir_op_ushr:
-   case nir_op_imin:
-   case nir_op_imax:
-   case nir_op_umin:
-   case nir_op_umax:
-   case nir_op_fadd:
-   case nir_op_fsub:
-   case nir_op_fmul:
-   case nir_op_fsat:
-   case nir_op_frsq:
-   case nir_op_fsqrt:
-   case nir_op_fsin_factor_agx:
-   case nir_op_fexp2:
-   case nir_op_flog2:
-   case nir_op_ffloor:
-   case nir_op_fceil:
-   case nir_op_ftrunc:
-   case nir_op_fround_even:
-   case nir_op_frcp:
-   case nir_op_fmin:
-   case nir_op_fmax:
-   case nir_op_ffma:
-   case nir_op_ffma_weak:
-   case nir_op_ieq:
-   case nir_op_ine:
-   case nir_op_ilt:
-   case nir_op_ige:
-   case nir_op_ult:
-   case nir_op_uge:
-   case nir_op_feq:
-   case nir_op_fneu:
-   case nir_op_flt:
-   case nir_op_fge:
-      return true;
-   default:
-      return false;
-   }
+   static const bool supported[nir_num_opcodes] = {
+      [nir_op_mov] = true, [nir_op_vec2] = true, [nir_op_vec3] = true, [nir_op_vec4] = true,
+      [nir_op_b2b1] = true, [nir_op_b2i8] = true, [nir_op_b2i16] = true, [nir_op_b2i32] = true,
+      [nir_op_b2f32] = true, [nir_op_bcsel] = true, [nir_op_bit_count] = true,
+      [nir_op_ufind_msb] = true, [nir_op_bitfield_reverse] = true, [nir_op_inot] = true,
+      [nir_op_ineg] = true, [nir_op_fabs] = true, [nir_op_fneg] = true,
+      [nir_op_u2f16] = true, [nir_op_i2f16] = true, [nir_op_u2f32] = true, [nir_op_i2f32] = true,
+      [nir_op_f2i32] = true, [nir_op_f2u32] = true, [nir_op_f2i16] = true, [nir_op_f2u16] = true,
+      [nir_op_f2i8] = true, [nir_op_f2u8] = true, [nir_op_f2f16] = true,
+      [nir_op_f2f16_rtne] = true, [nir_op_f2f32] = true, [nir_op_f2bf] = true, [nir_op_bf2f] = true,
+      [nir_op_pack_half_2x16] = true, [nir_op_pack_half_2x16_split] = true,
+      [nir_op_pack_unorm_2x16] = true, [nir_op_pack_unorm_4x8] = true,
+      [nir_op_pack_snorm_2x16] = true, [nir_op_pack_snorm_4x8] = true,
+      [nir_op_unpack_unorm_2x16] = true, [nir_op_unpack_snorm_2x16] = true,
+      [nir_op_unpack_unorm_4x8] = true, [nir_op_unpack_snorm_4x8] = true,
+      [nir_op_unpack_half_2x16] = true,
+      [nir_op_i2i8] = true, [nir_op_i2i16] = true, [nir_op_i2i32] = true,
+      [nir_op_u2u8] = true, [nir_op_u2u16] = true, [nir_op_u2u32] = true,
+      [nir_op_iadd] = true, [nir_op_isub] = true, [nir_op_iadd_sat] = true,
+      [nir_op_uadd_sat] = true, [nir_op_isub_sat] = true, [nir_op_usub_sat] = true,
+      [nir_op_imul] = true, [nir_op_imul_high] = true, [nir_op_umul_high] = true,
+      [nir_op_imul_2x32_64] = true, [nir_op_umul_2x32_64] = true,
+      [nir_op_unpack_64_2x32_split_x] = true, [nir_op_unpack_64_2x32_split_y] = true,
+      [nir_op_amul] = true, [nir_op_iand] = true, [nir_op_ior] = true, [nir_op_ixor] = true,
+      [nir_op_ishl] = true, [nir_op_ishr] = true, [nir_op_ushr] = true,
+      [nir_op_imin] = true, [nir_op_imax] = true, [nir_op_umin] = true, [nir_op_umax] = true,
+      [nir_op_fadd] = true, [nir_op_fsub] = true, [nir_op_fmul] = true, [nir_op_fsat] = true,
+      [nir_op_frsq] = true, [nir_op_fsqrt] = true, [nir_op_fsin_factor_agx] = true,
+      [nir_op_fexp2] = true, [nir_op_flog2] = true, [nir_op_ffloor] = true, [nir_op_fceil] = true,
+      [nir_op_ftrunc] = true, [nir_op_fround_even] = true, [nir_op_frcp] = true,
+      [nir_op_fmin] = true, [nir_op_fmax] = true, [nir_op_ffma] = true, [nir_op_ffma_weak] = true,
+      [nir_op_ieq] = true, [nir_op_ine] = true, [nir_op_ilt] = true, [nir_op_ige] = true,
+      [nir_op_ult] = true, [nir_op_uge] = true,
+      [nir_op_feq] = true, [nir_op_fneu] = true, [nir_op_flt] = true, [nir_op_fge] = true,
+   };
+   return alu->op < ARRAY_SIZE(supported) && supported[alu->op];
 }
 
 static bool
@@ -696,16 +626,7 @@ apple9_alu_can_speculate_preamble(nir_instr *instr)
    if (alu->def.bit_size != 32 && alu->def.bit_size != 16 &&
        alu->def.bit_size != 1)
       return false;
-   switch (alu->op) {
-   case nir_op_idiv:
-   case nir_op_udiv:
-   case nir_op_imod:
-   case nir_op_umod:
-   case nir_op_irem:
-      return false;
-   default:
-      break;
-   }
+   /* Integer div/mod are already excluded from apple9_preamble_alu_supported(). */
    return apple9_preamble_alu_supported(alu);
 }
 

@@ -15,6 +15,13 @@ extern "C" {
 /* Internal VIR helpers shared between agx_apple9_ir.c and
  * agx_apple9_ir_test_support.c (test-only support TU). */
 
+struct agx_apple9_use_analysis {
+   bool valid;
+   struct agx_apple9_vir_instr **definitions;
+   struct agx_apple9_use **first, **last;
+   struct agx_apple9_use *uses;
+};
+
 bool agx_apple9_dependency_slot_valid(enum agx_apple9_dependency_layout layout,
                                       uint8_t slot);
 
@@ -56,6 +63,15 @@ bool agx_apple9_materialize_pending_result_at(
 
 unsigned agx_apple9_vir_first_consumer(
    const struct agx_apple9_vir_program *program, unsigned producer_index);
+
+bool agx_apple9_vir_append_values(struct agx_apple9_vir_program *program,
+                                  unsigned count);
+
+struct agx_apple9_vir_instr *
+agx_apple9_vir_append_instruction(struct agx_apple9_vir_program *program);
+
+bool agx_apple9_vir_append_live_out(struct agx_apple9_vir_program *program,
+                                    uint32_t value, uint8_t reg, bool dedup);
 
 #ifdef __cplusplus
 }

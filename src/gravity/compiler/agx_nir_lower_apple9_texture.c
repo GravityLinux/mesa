@@ -3,7 +3,7 @@
  */
 #include "agx_nir_texture.h"
 #include "compiler/nir/nir_builder.h"
-#include "gallium/include/pipe/p_defines.h"
+#include "gravity/lib/agx_hw.h"
 #include "agx_compile_apple9.h"
 
 void
@@ -112,9 +112,9 @@ agx_apple9_texture_info(nir_builder *b, const nir_tex_instr *tex, unsigned field
 static nir_def *
 wrap_texel(nir_builder *b, nir_def *i, nir_def *size, unsigned wrap)
 {
-   if (wrap == PIPE_TEX_WRAP_REPEAT)
+   if (wrap == AGX_WRAP_REPEAT)
       return nir_imod(b, i, size);
-   if (wrap == PIPE_TEX_WRAP_MIRROR_REPEAT) {
+   if (wrap == AGX_WRAP_MIRRORED_REPEAT) {
       nir_def *period = nir_ishl_imm(b, size, 1);
       nir_def *j = nir_imod(b, i, period);
       return nir_imin(b, j, nir_isub(b, nir_iadd_imm(b, period, -1), j));
@@ -127,23 +127,23 @@ compare_depth(nir_builder *b, nir_def *ref, nir_def *depth, unsigned func)
 {
    nir_def *test;
    switch (func) {
-   case PIPE_FUNC_NEVER:
+   case AGX_COMPARE_FUNC_NEVER:
       return nir_imm_float(b, 0);
-   case PIPE_FUNC_ALWAYS:
+   case AGX_COMPARE_FUNC_ALWAYS:
       return nir_imm_float(b, 1);
-   case PIPE_FUNC_LESS:
+   case AGX_COMPARE_FUNC_LESS:
       test = nir_flt(b, ref, depth);
       break;
-   case PIPE_FUNC_LEQUAL:
+   case AGX_COMPARE_FUNC_LEQUAL:
       test = nir_fge(b, depth, ref);
       break;
-   case PIPE_FUNC_GREATER:
+   case AGX_COMPARE_FUNC_GREATER:
       test = nir_flt(b, depth, ref);
       break;
-   case PIPE_FUNC_GEQUAL:
+   case AGX_COMPARE_FUNC_GEQUAL:
       test = nir_fge(b, ref, depth);
       break;
-   case PIPE_FUNC_EQUAL:
+   case AGX_COMPARE_FUNC_EQUAL:
       test = nir_feq(b, ref, depth);
       break;
    default:
@@ -271,19 +271,19 @@ sample_border(nir_builder *b, nir_tex_instr *tex, nir_def *coord,
 static nir_def *
 wrap_dynamic(nir_builder *b, nir_def *i, nir_def *size, nir_def *wrap)
 {
-   nir_def *edge = wrap_texel(b, i, size, PIPE_TEX_WRAP_CLAMP_TO_EDGE);
-   nir_def *repeat = wrap_texel(b, i, size, PIPE_TEX_WRAP_REPEAT);
-   nir_def *mirror = wrap_texel(b, i, size, PIPE_TEX_WRAP_MIRROR_REPEAT);
+   nir_def *edge = wrap_texel(b, i, size, AGX_WRAP_CLAMP_TO_EDGE);
+   nir_def *repeat = wrap_texel(b, i, size, AGX_WRAP_REPEAT);
+   nir_def *mirror = wrap_texel(b, i, size, AGX_WRAP_MIRRORED_REPEAT);
    nir_def *mirror_edge =
       nir_imin(b,
                nir_bcsel(b, nir_ilt_imm(b, i, 0),
                          nir_iadd_imm(b, nir_ineg(b, i), -1), i),
                nir_iadd_imm(b, size, -1));
    return nir_bcsel(
-      b, nir_ieq_imm(b, wrap, PIPE_TEX_WRAP_REPEAT), repeat,
+      b, nir_ieq_imm(b, wrap, AGX_WRAP_REPEAT), repeat,
       nir_bcsel(
-         b, nir_ieq_imm(b, wrap, PIPE_TEX_WRAP_MIRROR_REPEAT), mirror,
-         nir_bcsel(b, nir_ieq_imm(b, wrap, PIPE_TEX_WRAP_MIRROR_CLAMP_TO_EDGE),
+         b, nir_ieq_imm(b, wrap, AGX_WRAP_MIRRORED_REPEAT), mirror,
+         nir_bcsel(b, nir_ieq_imm(b, wrap, AGX_WRAP_MIRRORED_CLAMP_TO_EDGE),
                    mirror_edge, edge)));
 }
 
@@ -343,7 +343,9 @@ fetch(nir_builder *b, const struct offset_sample *s, nir_def *coord,
    if (!s->tex->is_shadow)
       return value;
    nir_def *result = nir_imm_float(b, 0);
-   for (unsigned f = PIPE_FUNC_NEVER; f <= PIPE_FUNC_ALWAYS; ++f)
+   static_assert(AGX_COMPARE_FUNC_LEQUAL == 0 && AGX_COMPARE_FUNC_NEVER == 7,
+                 "agx_compare_func range");
+   for (unsigned f = AGX_COMPARE_FUNC_LEQUAL; f <= AGX_COMPARE_FUNC_NEVER; ++f)
       result = nir_bcsel(
          b, nir_ieq_imm(b, s->compare, f),
          compare_depth(b, s->comparator, nir_channel(b, value, 0), f),
@@ -383,7 +385,7 @@ filter_level(nir_builder *b, const struct offset_sample *s, nir_def *lod,
          border = nir_ior(
             b, border,
             nir_iand(b,
-                     nir_ieq_imm(b, s->wrap[c], PIPE_TEX_WRAP_CLAMP_TO_BORDER),
+                     nir_ieq_imm(b, s->wrap[c], AGX_WRAP_CLAMP_TO_BORDER),
                      nir_uge(b, i, size[c])));
       }
       if (s->tex->is_array)
@@ -411,7 +413,7 @@ filter_dynamic(nir_builder *b, const struct offset_sample *s, nir_def *lod,
    if (!s->tex->is_shadow &&
        nir_alu_type_get_base_type(s->tex->dest_type) != nir_type_float)
       return filter_level(b, s, lod, false);
-   nir_push_if(b, nir_ieq_imm(b, filter, PIPE_TEX_FILTER_LINEAR));
+   nir_push_if(b, nir_ieq_imm(b, filter, AGX_FILTER_LINEAR));
    nir_def *linear = filter_level(b, s, lod, true);
    nir_push_else(b, NULL);
    nir_def *nearest = filter_level(b, s, lod, false);
@@ -457,7 +459,7 @@ gather(nir_builder *b, const struct offset_sample *s)
          border = nir_ior(
             b, border,
             nir_iand(b,
-                     nir_ieq_imm(b, s->wrap[c], PIPE_TEX_WRAP_CLAMP_TO_BORDER),
+                     nir_ieq_imm(b, s->wrap[c], AGX_WRAP_CLAMP_TO_BORDER),
                      nir_uge(b, i, s->base_size[c])));
       }
       if (s->tex->is_array)
@@ -761,9 +763,9 @@ agx_nir_lower_apple9_texture_offsets(nir_shader *nir, const char **reason)
                -1),
             nir_imm_int(&b, 0));
          nir_def *lod = nir_bcsel(
-            &b, nir_ieq_imm(&b, s.mip, PIPE_TEX_MIPFILTER_NONE),
+            &b, nir_ieq_imm(&b, s.mip, AGX_MIP_FILTER_NONE),
             nir_imm_int(&b, 0),
-            nir_bcsel(&b, nir_ieq_imm(&b, s.mip, PIPE_TEX_MIPFILTER_NEAREST),
+            nir_bcsel(&b, nir_ieq_imm(&b, s.mip, AGX_MIP_FILTER_NEAREST),
                       nearest_lod, nir_f2i32(&b, nir_ffloor(&b, level))));
          /* Runtime sampler state: let the hardware filter each level when
           * an explicit integer LOD selects exactly the level(s) the
@@ -773,7 +775,7 @@ agx_nir_lower_apple9_texture_offsets(nir_shader *nir, const char **reason)
           * would move the explicit LOD off the integer level.
           */
          nir_def *next = nir_imin(&b, nir_iadd_imm(&b, lod, 1), last);
-         nir_def *linear = nir_ieq_imm(&b, s.mip, PIPE_TEX_MIPFILTER_LINEAR);
+         nir_def *linear = nir_ieq_imm(&b, s.mip, AGX_MIP_FILTER_LINEAR);
          nir_def *fast = nir_iand(
             &b,
             nir_ior(&b, nir_ieq(&b, s.min, s.mag),

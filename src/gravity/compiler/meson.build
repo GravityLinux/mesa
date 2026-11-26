@@ -9,6 +9,7 @@ libgravity_compiler_files = files(
   'agx_apple9_ir.c',
   'agx_apple9_opt.c',
   'agx_apple9_ra.c',
+  'apple9_ra_liveness.c',
   'apple9_ra_sched.c',
   'apple9_ra_pcopy.c',
   'apple9_ra_assign.c',
@@ -90,7 +91,7 @@ endif
 if with_tests
   libgravity_compiler_test_support = static_library(
     'gravity_compiler_test_support',
-    files('agx_apple9_ir_test_support.c'),
+    [files('agx_apple9_ir_test_support.c'), agx_apple9_machine_table[2]],
     dependencies: [idep_gravity_debug, idep_nir, idep_mesautil],
     c_args : [no_override_init_args, '-Wno-c2x-extensions', '-DAPPLE9_RA_VALIDATE=1'],
     gnu_symbol_visibility : 'hidden',

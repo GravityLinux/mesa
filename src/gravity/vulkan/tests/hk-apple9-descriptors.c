@@ -158,26 +158,26 @@ static const struct golden_entry g_golden[] = {
    {"iv.bc3_alias_3d_1slice.ia", UINT64_C(0x9c278c0e0f215cda)},
    {"iv.bc3_alias_3d_1slice.storage.meta_native", UINT64_C(0x447fb68eb47cd206)},
    {"iv.bc3_alias_3d_1slice.render", UINT64_C(0x905c46996fb26d60)},
-   {"samp.basic_aniso.p0", UINT64_C(0x6dee693687473509)},
-   {"samp.tiny_minlod_border_white.p0", UINT64_C(0x6410c7314dff8e96)},
-   {"samp.min_gt_max_unnorm.p0", UINT64_C(0x87f803cb862ea388)},
-   {"samp.compare_0.p0", UINT64_C(0x20f8459f14d0a042)},
-   {"samp.compare_1.p0", UINT64_C(0xeaaefcceef1b39c5)},
-   {"samp.compare_2.p0", UINT64_C(0x82fe82791d07590f)},
-   {"samp.compare_3.p0", UINT64_C(0x85ca9108c236a920)},
-   {"samp.compare_4.p0", UINT64_C(0xf04d1b3b57e29288)},
-   {"samp.compare_5.p0", UINT64_C(0xb6eda2bbe990bbb0)},
-   {"samp.compare_6.p0", UINT64_C(0xc104bea05649fc61)},
-   {"samp.compare_7.p0", UINT64_C(0x85d2d1a33b7a87ad)},
-   {"samp.border_tblack.p0", UINT64_C(0x08d8e0314189ab2c)},
-   {"samp.border_oblack.p0", UINT64_C(0x2d41b8bc1301659d)},
-   {"samp.custom_rgba8.p0", UINT64_C(0x119ac10cedd6d663)},
-   {"samp.custom_srgb.p0", UINT64_C(0x8a9b816e579941ac)},
-   {"samp.custom_b4g4r4a4.p0", UINT64_C(0x0f7f2f2617a9cd71)},
-   {"samp.custom_s8.p0", UINT64_C(0x8803fb2dccfb02de)},
-   {"samp.custom_astc4x4.p0", UINT64_C(0x92a8e3aa55920b13)},
-   {"samp.custom_no_fmt.p0", UINT64_C(0xf5d74cb9bcb6ed76)},
-   {"samp.ycbcr_2plane_d3d.p0", UINT64_C(0x3e66a5bd87981110)},
+   {"samp.basic_aniso.p0", UINT64_C(0xcfe42e599cd0194c)},
+   {"samp.tiny_minlod_border_white.p0", UINT64_C(0xe6e466fa87fcebcf)},
+   {"samp.min_gt_max_unnorm.p0", UINT64_C(0x6b59e12803e7af4b)},
+   {"samp.compare_0.p0", UINT64_C(0x64308623972b4f9d)},
+   {"samp.compare_1.p0", UINT64_C(0x0b7529da9a9ed5ca)},
+   {"samp.compare_2.p0", UINT64_C(0xc909be7a03faa719)},
+   {"samp.compare_3.p0", UINT64_C(0x0e9cd839f6e09727)},
+   {"samp.compare_4.p0", UINT64_C(0x5636998a43837fdb)},
+   {"samp.compare_5.p0", UINT64_C(0xc97ea1054ea34060)},
+   {"samp.compare_6.p0", UINT64_C(0xb79a88d77e534d2a)},
+   {"samp.compare_7.p0", UINT64_C(0x0e2f3ec567d31870)},
+   {"samp.border_tblack.p0", UINT64_C(0x32556764742c5119)},
+   {"samp.border_oblack.p0", UINT64_C(0x150716c15b9de918)},
+   {"samp.custom_rgba8.p0", UINT64_C(0x22960e13ff414b72)},
+   {"samp.custom_srgb.p0", UINT64_C(0xf0745d0acbeb41dd)},
+   {"samp.custom_b4g4r4a4.p0", UINT64_C(0xf51833b954913540)},
+   {"samp.custom_s8.p0", UINT64_C(0xe119e1b4e9e3bf2f)},
+   {"samp.custom_astc4x4.p0", UINT64_C(0xe160e33abeb2b5ae)},
+   {"samp.custom_no_fmt.p0", UINT64_C(0x4b96b64b9afe081f)},
+   {"samp.ycbcr_2plane_d3d.p0", UINT64_C(0x8a0f6c2ed7323480)},
    {"samp.fetch", UINT64_C(0xbb0d86bca535f3c5)},
    {"tbuf.r8_off0", UINT64_C(0x2095d6d652ea65c4)},
    {"tbuf.r8_off15_max", UINT64_C(0x88151e6f88a98a13)},
@@ -417,6 +417,12 @@ test_sampler_case(struct hk_device *dev, const char *tag,
    struct hk_sampler *s = hk_sampler_from_handle(handle);
    char buf[128];
    for (unsigned p = 0; p < s->plane_count; ++p) {
+      const uint32_t *rt = s->planes[p].apple9.runtime_sampler;
+      CHECK(rt[AGX_APPLE9_SAMP_MIP] == AGX_MIP_FILTER_NEAREST ||
+            rt[AGX_APPLE9_SAMP_MIP] == AGX_MIP_FILTER_LINEAR);
+      CHECK(rt[AGX_APPLE9_SAMP_MIN] == AGX_FILTER_NEAREST ||
+            rt[AGX_APPLE9_SAMP_MIN] == AGX_FILTER_LINEAR);
+      CHECK(rt[AGX_APPLE9_SAMP_COMPARE] <= AGX_COMPARE_FUNC_NEVER);
       snprintf(buf, sizeof(buf), "samp.%s.p%u", tag, p);
       verify_bytes(buf, &s->planes[p].apple9, sizeof(s->planes[p].apple9));
    }

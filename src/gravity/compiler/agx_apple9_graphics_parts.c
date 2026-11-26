@@ -14,7 +14,7 @@
 #include "compiler/nir/nir_builder.h"
 #include "compiler/nir/nir_builtin_builder.h"
 #include "compiler/nir/nir_format_convert.h"
-#include "gallium/include/pipe/p_defines.h"
+#include "util/format/u_format.h"
 #include "poly/cl/libpoly.h"
 #include "poly/geometry.h"
 #include "util/format/u_format.h"

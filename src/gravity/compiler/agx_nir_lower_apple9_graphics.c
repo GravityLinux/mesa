@@ -14,7 +14,7 @@
 #include "compiler/nir/nir_format_convert.h"
 #include "compiler/nir/nir_lower_blend.h"
 #include "compiler/nir/nir_xfb_info.h"
-#include "gallium/include/pipe/p_defines.h"
+#include "gravity/lib/agx_hw.h"
 #include "poly/cl/libpoly.h"
 #include "poly/geometry.h"
 #include "util/format/u_format.h"
@@ -409,9 +409,9 @@ apple9_lower_compute_lod_query(nir_builder *b, nir_instr *instr, void *data)
    int view_min = nir_tex_instr_src_index(tex, nir_tex_src_min_lod);
    if (view_min >= 0)
       level = nir_fmax(b, level, nir_f2f32(b, tex->src[view_min].src.ssa));
-   level = nir_bcsel(b, nir_ieq_imm(b, mip, PIPE_TEX_MIPFILTER_NEAREST),
+   level = nir_bcsel(b, nir_ieq_imm(b, mip, AGX_MIP_FILTER_NEAREST),
       nir_fadd_imm(b, nir_fceil(b, nir_fadd_imm(b, level, 0.5)), -1.0), level);
-   level = nir_bcsel(b, nir_ieq_imm(b, mip, PIPE_TEX_MIPFILTER_NONE),
+   level = nir_bcsel(b, nir_ieq_imm(b, mip, AGX_MIP_FILTER_NONE),
                        nir_imm_float(b, 0), level);
    nir_def *result = nir_bcsel(b, nir_ieq_imm(b, levels, 0),
       nir_imm_vec2(b, 0, 0), nir_vec2(b, level, lod));

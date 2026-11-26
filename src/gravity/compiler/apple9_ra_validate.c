@@ -966,139 +966,15 @@ compute_liveness(const struct agx_apple9_vir_program *program,
                  BITSET_WORD *live_in, BITSET_WORD *live_out,
                  unsigned live_words)
 {
-   BITSET_WORD *tmp = calloc(live_words, sizeof(BITSET_WORD));
-   if (!tmp)
-      return false;
-
-   /* Seed live-out values on logical CFG exit blocks identically to
-    * apple9_ra_liveness(). */
-   for (unsigned bi = 0; bi < num_blocks; ++bi) {
-      struct agx_apple9_block *b = blocks[bi];
-      if (b->cfg_succs[0] || b->cfg_succs[1])
-         continue;
-      BITSET_WORD *out = &live_out[bi * live_words];
-      bool has_abi_ret = false;
-      for (struct agx_apple9_vir_instr *ins = agx_apple9_block_first_instr(b);
-           ins; ins = agx_apple9_instr_next(ins)) {
-         if (ins->op == AGX_APPLE9_VIR_ABI_RETURN) {
-            has_abi_ret = true;
-            break;
-         }
-      }
-      if (program->output < program->value_count &&
-          !is_publication_val(program, program->output))
-         BITSET_SET(out, program->output);
-      for (unsigned k = 0; k < program->live_out_count; ++k) {
-         if (has_abi_ret &&
-             program->live_out_reg[k] != AGX_APPLE9_PHYS_INVALID)
-            continue;
-         uint32_t v = program->live_out[k];
-         if (v < program->value_count && !is_publication_val(program, v))
-            BITSET_SET(out, v);
-      }
-   }
-
-   bool changed = true;
-   while (changed) {
-      changed = false;
-      for (unsigned bi = num_blocks; bi-- > 0; ) {
-         struct agx_apple9_block *b = blocks[bi];
-         BITSET_WORD *in = &live_in[bi * live_words];
-         BITSET_WORD *out = &live_out[bi * live_words];
-
-         memcpy(tmp, out, live_words * sizeof(BITSET_WORD));
-
-         for (struct agx_apple9_vir_instr *ins = agx_apple9_block_last_instr(b);
-              ins; ins = agx_apple9_instr_prev(ins)) {
-            if (ins->op == AGX_APPLE9_VIR_PHI || is_phys_op(program, ins))
-               continue;
-
-            unsigned comps = vir_dest_components(ins);
-            for (unsigned c = 0; c < comps; ++c) {
-               if (ins->op == AGX_APPLE9_VIR_SPLIT &&
-                   (ins->dead_dest_mask & (1u << c)))
-                  continue;
-               uint32_t v = ins->dest + c;
-               if (v < program->value_count)
-                  BITSET_CLEAR(tmp, v);
-            }
-
-            if (ins->op == AGX_APPLE9_VIR_ABI_RETURN) {
-               for (unsigned k = 0; k < program->live_out_count; ++k) {
-                  uint32_t v = program->live_out[k];
-                  if (v < program->value_count && !is_publication_val(program, v))
-                     BITSET_SET(tmp, v);
-               }
-            }
-
-            if (ins->op == AGX_APPLE9_VIR_SPLIT) {
-               for (unsigned c = 0; c < comps; ++c) {
-                  if (ins->dead_dest_mask & (1u << c))
-                     continue;
-                  uint32_t sv = vir_split_src_lane(ins, c);
-                  if (sv < program->value_count &&
-                      !is_publication_val(program, sv))
-                     BITSET_SET(tmp, sv);
-               }
-               continue;
-            }
-
-            unsigned nr_srcs = agx_apple9_vir_nr_srcs(ins);
-            for (unsigned s = 0; s < nr_srcs; ++s) {
-               uint32_t v = agx_apple9_vir_src(ins, s);
-               if (v < program->value_count && !is_publication_val(program, v))
-                  BITSET_SET(tmp, v);
-            }
-         }
-
-         if (memcmp(in, tmp, live_words * sizeof(BITSET_WORD)) != 0) {
-            memcpy(in, tmp, live_words * sizeof(BITSET_WORD));
-            changed = true;
-         }
-
-         /* Propagate to each predecessor's live_out (killing PHI dests and
-          * adding this predecessor's PHI sources). */
-         for (unsigned p = 0; p < b->num_cfg_preds; ++p) {
-            unsigned p_idx = b->cfg_preds[p]->cfg_index;
-            BITSET_WORD *p_out = &live_out[p_idx * live_words];
-
-            memcpy(tmp, in, live_words * sizeof(BITSET_WORD));
-            for (struct agx_apple9_vir_instr *ins = agx_apple9_block_first_instr(b);
-                 ins; ins = agx_apple9_instr_next(ins)) {
-               if (is_block_entry_prefix_op(ins))
-                  continue;
-               if (ins->op != AGX_APPLE9_VIR_PHI)
-                  break;
-               if (ins->dest < program->value_count)
-                  BITSET_CLEAR(tmp, ins->dest);
-            }
-            for (struct agx_apple9_vir_instr *ins = agx_apple9_block_first_instr(b);
-                 ins; ins = agx_apple9_instr_next(ins)) {
-               if (is_block_entry_prefix_op(ins))
-                  continue;
-               if (ins->op != AGX_APPLE9_VIR_PHI)
-                  break;
-               if (p < agx_apple9_vir_nr_srcs(ins)) {
-                  uint32_t sv = agx_apple9_vir_src(ins, p);
-                  if (sv < program->value_count &&
-                      !is_publication_val(program, sv))
-                     BITSET_SET(tmp, sv);
-               }
-            }
-
-            for (unsigned w = 0; w < live_words; ++w) {
-               BITSET_WORD merged = p_out[w] | tmp[w];
-               if (merged != p_out[w]) {
-                  p_out[w] = merged;
-                  changed = true;
-               }
-            }
-         }
-      }
-   }
-
-   free(tmp);
-   return true;
+   const struct apple9_ra_liveness_config cfg = {
+      .mode = APPLE9_RA_LIVENESS_VALIDATE,
+      .cfg_blocks = blocks,
+      .num_blocks = num_blocks,
+      .flat_live_in = live_in,
+      .flat_live_out = live_out,
+      .flat_live_words = live_words,
+   };
+   return apple9_ra_liveness_run((struct agx_apple9_vir_program *)program, &cfg);
 }
 
 static bool

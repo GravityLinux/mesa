@@ -12,6 +12,7 @@
  */
 
 #include "apple9_ra_spill.h"
+#include "apple9_ra_sched.h"
 #include "gravity/debug.h"
 #include "util/bitscan.h"
 #include "util/bitset.h"
@@ -403,146 +404,17 @@ vir_compute_liveness(struct agx_apple9_vir_program *program,
                      bool skip_mem,
                      bool set_kills)
 {
-   unsigned n = program->value_count;
-   unsigned words = BITSET_WORDS(MAX2(n, 1u));
-   unsigned num_blocks = program->num_cfg_blocks;
-   if (!num_blocks)
-      return true;
-
-   bool has_abi_ret = vir_has_abi_return(program);
-
-   u_worklist worklist;
-   u_worklist_init(&worklist, num_blocks, NULL);
-
-   for (unsigned bi = 0; bi < num_blocks; ++bi) {
-      struct agx_apple9_block *b = cfg_blocks[bi];
-      if (b->live_words < words || !b->live_in || !b->live_out) {
-         BITSET_WORD *new_in = calloc(words, sizeof(BITSET_WORD));
-         BITSET_WORD *new_out = calloc(words, sizeof(BITSET_WORD));
-         if (!new_in || !new_out) {
-            free(new_in);
-            free(new_out);
-            u_worklist_fini(&worklist);
-            return false;
-         }
-         free(b->live_in);
-         free(b->live_out);
-         b->live_in = new_in;
-         b->live_out = new_out;
-         b->live_words = words;
-      } else {
-         memset(b->live_in, 0, words * sizeof(BITSET_WORD));
-         memset(b->live_out, 0, words * sizeof(BITSET_WORD));
-      }
-
-      /* Seed exit blocks with program->output (and live_out[] if there is no
-       * explicit VIR_ABI_RETURN). */
-      if (vir_block_is_exit(b)) {
-         if (program->output < n && !BITSET_TEST(is_pub, program->output) &&
-             (!skip_mem || !apple9_ra_value_is_mem(state, program->output)))
-            BITSET_SET(b->live_out, program->output);
-         if (!has_abi_ret) {
-            for (unsigned k = 0; k < program->live_out_count; ++k) {
-               uint32_t v = program->live_out[k];
-               if (v < n && !BITSET_TEST(is_pub, v) &&
-                   (!skip_mem || !apple9_ra_value_is_mem(state, v)))
-                  BITSET_SET(b->live_out, v);
-            }
-         }
-      }
-
-      u_worklist_push_head(&worklist, b, cfg_index);
-   }
-
-   BITSET_WORD *edge_live = malloc(words * sizeof(BITSET_WORD));
-   if (!edge_live) {
-      u_worklist_fini(&worklist);
-      return false;
-   }
-
-   while (!u_worklist_is_empty(&worklist)) {
-      struct agx_apple9_block *blk =
-         u_worklist_pop_head(&worklist, struct agx_apple9_block, cfg_index);
-
-      memcpy(blk->live_in, blk->live_out, words * sizeof(BITSET_WORD));
-
-      for (struct agx_apple9_vir_instr *I = agx_apple9_block_last_instr(blk); I;
-           I = agx_apple9_instr_prev(I)) {
-         if (I->op == AGX_APPLE9_VIR_PHI) {
-            if (set_kills)
-               I->kill_mask = 0;
-            continue;
-         }
-         if (I->op == AGX_APPLE9_VIR_DEVICE_ATOMIC_RESULT)
-            continue;
-
-         uint32_t dests[8];
-         unsigned nd = vir_instr_dests(I, is_pub, direct_lanes, n, dests);
-         for (unsigned d = 0; d < nd; ++d)
-            BITSET_CLEAR(blk->live_in, dests[d]);
-
-         if (I->op == AGX_APPLE9_VIR_ABI_RETURN) {
-            for (unsigned k = 0; k < program->live_out_count; ++k) {
-               uint32_t v = program->live_out[k];
-               if (v < n && !BITSET_TEST(is_pub, v) &&
-                   (!skip_mem || !apple9_ra_value_is_mem(state, v)))
-                  BITSET_SET(blk->live_in, v);
-            }
-            continue;
-         }
-
-         if (set_kills)
-            I->kill_mask = 0;
-         unsigned nr_srcs = agx_apple9_vir_nr_srcs(I);
-         for (unsigned s = 0; s < nr_srcs; ++s) {
-            uint32_t v = agx_apple9_vir_src(I, s);
-            if (v >= n || BITSET_TEST(is_pub, v))
-               continue;
-            if (skip_mem && apple9_ra_value_is_mem(state, v))
-               continue;
-            if (set_kills && s < AGX_APPLE9_MAX_VIR_SRCS)
-               agx_apple9_vir_set_src_killed(I, s, !BITSET_TEST(blk->live_in, v));
-            BITSET_SET(blk->live_in, v);
-         }
-      }
-
-      for (unsigned p = 0; p < blk->num_cfg_preds; ++p) {
-         struct agx_apple9_block *pred = blk->cfg_preds[p];
-         if (!pred || !pred->cfg_active)
-            continue;
-
-         memcpy(edge_live, blk->live_in, words * sizeof(BITSET_WORD));
-
-         /* Phis logically execute in parallel on the incoming edge. */
-         agx_apple9_foreach_phi(blk, phi) {
-            if (phi->dest < n)
-               BITSET_CLEAR(edge_live, phi->dest);
-         }
-         agx_apple9_foreach_phi(blk, phi) {
-            if (p >= agx_apple9_vir_nr_srcs(phi))
-               continue;
-            uint32_t sv = agx_apple9_vir_src(phi, p);
-            if (sv < n && !BITSET_TEST(is_pub, sv) &&
-                (!skip_mem || !apple9_ra_value_is_mem(state, sv)))
-               BITSET_SET(edge_live, sv);
-         }
-
-         bool changed = false;
-         for (unsigned w = 0; w < words; ++w) {
-            BITSET_WORD merged = pred->live_out[w] | edge_live[w];
-            if (merged != pred->live_out[w]) {
-               pred->live_out[w] = merged;
-               changed = true;
-            }
-         }
-         if (changed)
-            u_worklist_push_tail(&worklist, pred, cfg_index);
-      }
-   }
-
-   free(edge_live);
-   u_worklist_fini(&worklist);
-   return true;
+   const struct apple9_ra_liveness_config cfg = {
+      .mode = APPLE9_RA_LIVENESS_SPILL,
+      .cfg_blocks = cfg_blocks,
+      .num_blocks = program->num_cfg_blocks,
+      .pub_defs = is_pub,
+      .direct_lanes = direct_lanes,
+      .spill_state = state,
+      .skip_mem = skip_mem,
+      .set_kills = set_kills,
+   };
+   return apple9_ra_liveness_run(program, &cfg);
 }
 
 #ifdef APPLE9_RA_VALIDATE
@@ -2310,106 +2182,13 @@ hoist_loop_invariant_spills(struct agx_apple9_vir_program *program,
  * Post-spill dead pure-ALU / MOV / PHI cleanup (removes dead remat origins)
  * ------------------------------------------------------------------------- */
 
-static bool
-vir_can_dce_post_spill(const struct agx_apple9_vir_instr *I,
-                       const BITSET_WORD *is_pub, unsigned n)
-{
-   if (I->dest == AGX_APPLE9_VREG_INVALID || I->dest >= n ||
-       BITSET_TEST(is_pub, I->dest) || I->publication_handoff)
-      return false;
-
-   if (I->op == AGX_APPLE9_VIR_MOV || I->op == AGX_APPLE9_VIR_PHI ||
-       I->op == AGX_APPLE9_VIR_COLLECT || I->op == AGX_APPLE9_VIR_SPLIT)
-      return true;
-
-   return agx_apple9_instr_is_pure_alu(I);
-}
-
 static void
 vir_post_spill_dce(struct agx_apple9_vir_program *program,
-                   const struct apple9_ra_spill_state *state)
+                   struct apple9_ra_spill_state *state)
 {
-   unsigned n = program->value_count;
-   if (!n)
+   /* Best-effort cleanup: leave the valid spilled program intact on OOM. */
+   if (!apple9_ra_dce_ex(program, true))
       return;
-
-   void *memctx = ralloc_context(NULL);
-   BITSET_WORD *is_pub = build_pub_bitset(program, memctx, n);
-   BITSET_WORD *direct_lanes = build_direct_lanes_bitset(program, is_pub, memctx, n);
-   BITSET_WORD *live = rzalloc_array(memctx, BITSET_WORD, BITSET_WORDS(n));
-   if (!is_pub || !direct_lanes || !live) {
-      ralloc_free(memctx);
-      return;
-   }
-
-   if (program->output < n)
-      BITSET_SET(live, program->output);
-   for (unsigned k = 0; k < program->live_out_count; ++k) {
-      if (program->live_out[k] < n)
-         BITSET_SET(live, program->live_out[k]);
-   }
-
-   /* Fixed-point liveness mark over instructions (handles loop phis). */
-   bool progress;
-   do {
-      progress = false;
-      for (struct agx_apple9_block *b = program->last_block; b; b = b->prev) {
-         if (!b->cfg_active)
-            continue;
-         for (struct agx_apple9_vir_instr *I = agx_apple9_block_last_instr(b); I;
-              I = agx_apple9_instr_prev(I)) {
-            bool needed = !vir_can_dce_post_spill(I, is_pub, n);
-            if (!needed) {
-               uint32_t dests[8];
-               unsigned nd = vir_instr_dests(I, is_pub, direct_lanes, n, dests);
-               for (unsigned d = 0; d < nd; ++d) {
-                  if (BITSET_TEST(live, dests[d])) {
-                     needed = true;
-                     break;
-                  }
-               }
-            }
-            if (!needed)
-               continue;
-
-            unsigned nr_srcs = agx_apple9_vir_nr_srcs(I);
-            for (unsigned s = 0; s < nr_srcs; ++s) {
-               uint32_t sv = agx_apple9_vir_src(I, s);
-               if (sv < n && !BITSET_TEST(live, sv)) {
-                  BITSET_SET(live, sv);
-                  progress = true;
-               }
-            }
-         }
-      }
-   } while (progress);
-
-   struct util_dynarray to_remove = UTIL_DYNARRAY_INIT;
-   for (struct agx_apple9_block *b = program->blocks; b; b = b->next) {
-      if (!b->cfg_active)
-         continue;
-      for (struct agx_apple9_vir_instr *I = agx_apple9_block_first_instr(b); I;
-           I = agx_apple9_instr_next(I)) {
-         if (!vir_can_dce_post_spill(I, is_pub, n))
-            continue;
-         uint32_t dests[8];
-         unsigned nd = vir_instr_dests(I, is_pub, direct_lanes, n, dests);
-         bool any_live = false;
-         for (unsigned d = 0; d < nd; ++d) {
-            if (BITSET_TEST(live, dests[d])) {
-               any_live = true;
-               break;
-            }
-         }
-         if (!any_live)
-            util_dynarray_append(&to_remove, I);
-      }
-   }
-
-   unsigned remove_count =
-      util_dynarray_num_elements(&to_remove, struct agx_apple9_vir_instr *);
-   if (remove_count)
-      agx_apple9_vir_remove_many(program, to_remove.data, remove_count);
 
    /* Refresh has_spills in case all RA_MEM defs were dead/removed. */
    if (state && state->is_mem) {
@@ -2424,11 +2203,8 @@ vir_post_spill_dce(struct agx_apple9_vir_program *program,
                any_mem = true;
          }
       }
-      ((struct apple9_ra_spill_state *)state)->has_spills = any_mem;
+      state->has_spills = any_mem;
    }
-
-   util_dynarray_fini(&to_remove);
-   ralloc_free(memctx);
 }
 
 /* -------------------------------------------------------------------------

@@ -11,7 +11,6 @@
 #include "hk_instance.h"
 #include "hk_physical_device.h"
 
-#include "gallium/include/pipe/p_defines.h"
 #include "util/half_float.h"
 #include "vk_format.h"
 #include "vk_sampler.h"
@@ -35,25 +34,6 @@ translate_address_mode(VkSamplerAddressMode addr_mode)
 
    assert(addr_mode < ARRAY_SIZE(translate));
    return translate[addr_mode];
-}
-
-static inline uint32_t
-translate_runtime_wrap(VkSamplerAddressMode addr_mode)
-{
-   switch (addr_mode) {
-   case VK_SAMPLER_ADDRESS_MODE_REPEAT:
-      return PIPE_TEX_WRAP_REPEAT;
-   case VK_SAMPLER_ADDRESS_MODE_MIRRORED_REPEAT:
-      return PIPE_TEX_WRAP_MIRROR_REPEAT;
-   case VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE:
-      return PIPE_TEX_WRAP_CLAMP_TO_EDGE;
-   case VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER:
-      return PIPE_TEX_WRAP_CLAMP_TO_BORDER;
-   case VK_SAMPLER_ADDRESS_MODE_MIRROR_CLAMP_TO_EDGE:
-      return PIPE_TEX_WRAP_MIRROR_CLAMP_TO_EDGE;
-   default:
-      UNREACHABLE("Invalid address mode");
-   }
 }
 
 static enum agx_compare_func
@@ -192,20 +172,13 @@ pack_sampler_part(const VkSamplerCreateInfo *info, bool custom_to_1,
    /* Runtime sampler state read by software sampling / LOD query paths. */
    uint32_t *rt = part->runtime_sampler;
    memset(rt, 0, AGX_APPLE9_RUNTIME_SAMPLER_STRIDE);
-   rt[AGX_APPLE9_SAMP_WRAP_S] = translate_runtime_wrap(info->addressModeU);
-   rt[AGX_APPLE9_SAMP_WRAP_T] = translate_runtime_wrap(info->addressModeV);
-   rt[AGX_APPLE9_SAMP_WRAP_R] = translate_runtime_wrap(info->addressModeW);
-   rt[AGX_APPLE9_SAMP_MIN] =
-      min == AGX_FILTER_LINEAR ? PIPE_TEX_FILTER_LINEAR : PIPE_TEX_FILTER_NEAREST;
-   rt[AGX_APPLE9_SAMP_MAG] =
-      mag == AGX_FILTER_LINEAR ? PIPE_TEX_FILTER_LINEAR : PIPE_TEX_FILTER_NEAREST;
-   rt[AGX_APPLE9_SAMP_MIP] = mip == AGX_MIP_FILTER_LINEAR
-                                ? PIPE_TEX_MIPFILTER_LINEAR
-                                : PIPE_TEX_MIPFILTER_NEAREST;
-   static_assert((int)VK_COMPARE_OP_NEVER == (int)PIPE_FUNC_NEVER &&
-                 (int)VK_COMPARE_OP_ALWAYS == (int)PIPE_FUNC_ALWAYS);
-   rt[AGX_APPLE9_SAMP_COMPARE] =
-      info->compareEnable ? (uint32_t)info->compareOp : PIPE_FUNC_LEQUAL;
+   rt[AGX_APPLE9_SAMP_WRAP_S] = desc.wrap_s;
+   rt[AGX_APPLE9_SAMP_WRAP_T] = desc.wrap_t;
+   rt[AGX_APPLE9_SAMP_WRAP_R] = desc.wrap_r;
+   rt[AGX_APPLE9_SAMP_MIN] = desc.minify;
+   rt[AGX_APPLE9_SAMP_MAG] = desc.magnify;
+   rt[AGX_APPLE9_SAMP_MIP] = desc.mip_filter;
+   rt[AGX_APPLE9_SAMP_COMPARE] = desc.compare_func;
    rt[AGX_APPLE9_SAMP_MIN_LOD] = fui(agx_unpack_lod(agx_pack_lod(info->minLod)));
    rt[AGX_APPLE9_SAMP_MAX_LOD] = fui(agx_unpack_lod(agx_pack_lod(info->maxLod)));
    rt[AGX_APPLE9_SAMP_BIAS] = 0;
