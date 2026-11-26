@@ -235,16 +235,26 @@ hk_heap_prepare_submit(struct hk_device *dev, uint64_t min_B)
    /* Earlier submissions may still use the heap. */
    vk_foreach_queue(iter, &dev->vk) {
       struct hk_queue *queue = container_of(iter, struct hk_queue, vk);
-      int err;
-      do {
-         err = drmSyncobjTimelineWait(dev->dev.fd, &queue->drm.syncobj,
-                                      &queue->drm.timeline_value, 1, INT64_MAX,
-                                      DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT,
-                                      NULL);
-      } while (err < 0 && errno == EINTR);
-      if (err)
+      uint64_t point = queue->drm.timeline_value;
+      for (;;) {
+         int64_t timeout_ns =
+            (int64_t)os_time_get_absolute_timeout(100000000ULL);
+         int err = drmSyncobjTimelineWait(dev->dev.fd, &queue->drm.syncobj,
+                                          &point, 1, timeout_ns,
+                                          DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT,
+                                          NULL);
+         if (err == 0)
+            break;
+         if (errno == EINTR)
+            continue;
+         if (errno == ETIME) {
+            if (vk_device_is_lost_no_report(&dev->vk))
+               return VK_ERROR_DEVICE_LOST;
+            continue;
+         }
          return vk_errorf(dev, VK_ERROR_DEVICE_LOST,
                           "Geometry heap wait failed: %m");
+      }
    }
 
    perf_debug_dev(&dev->dev, "Growing the geometry heap to %" PRIu64 " MiB",

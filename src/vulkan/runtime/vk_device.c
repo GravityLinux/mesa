@@ -660,13 +660,17 @@ vk_common_DeviceWaitIdle(VkDevice _device)
    VK_FROM_HANDLE(vk_device, device, _device);
    const struct vk_device_dispatch_table *disp = &device->dispatch_table;
 
+   VkResult first_err = VK_SUCCESS;
    vk_foreach_queue(queue, device) {
       VkResult result = disp->QueueWaitIdle(vk_queue_to_handle(queue));
-      if (result != VK_SUCCESS)
-         return result;
+      if (result == VK_ERROR_DEVICE_LOST) {
+         first_err = VK_ERROR_DEVICE_LOST;
+      } else if (result != VK_SUCCESS && first_err == VK_SUCCESS) {
+         first_err = result;
+      }
    }
 
-   return VK_SUCCESS;
+   return first_err;
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL

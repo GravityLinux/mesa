@@ -39,9 +39,28 @@
 #include "vulkan/vulkan_core.h"
 
 #include "hk_private.h"
+#include "hk_entrypoints.h"
 #include "layout.h"
+#include "util/os_time.h"
+#include "vk_common_entrypoints.h"
 #include "vk_drm_syncobj.h"
 #include "vk_sync.h"
+
+static _Thread_local struct hk_queue *hk_wsi_present_queue;
+
+struct hk_queue *
+hk_queue_wsi_present_begin(struct hk_queue *queue)
+{
+   struct hk_queue *prev = hk_wsi_present_queue;
+   hk_wsi_present_queue = queue;
+   return prev;
+}
+
+void
+hk_queue_wsi_present_end(struct hk_queue *prev)
+{
+   hk_wsi_present_queue = prev;
+}
 
 /*
  * We need to specially handle submits with no control streams. The kernel
@@ -67,6 +86,28 @@ queue_submit_empty(struct hk_device *dev, struct hk_queue *queue,
                    struct vk_queue_submit *submit)
 {
    UNUSED int fd = dev->dev.fd;
+   /* WSI no-blit presents submit with 0 command buffers to tie present
+    * fences/semaphores to the client's present wait semaphores. Keep them on
+    * queue->drm.present_syncobj (rather than queue->drm.syncobj) so present
+    * fences stay strictly ordered and vkQueueWaitIdle still covers them,
+    * without setting queue->empty_wait_timeline and stalling the next frame's
+    * GPU submission in drm_sched behind the prior frame's completion.
+    *
+    * If the queue is in threaded-submit mode, this runs on the submit worker
+    * thread where hk_wsi_present_queue is NULL and safely falls back to
+    * queue->drm.syncobj (joining any earlier immediate-mode presents once).
+    */
+   const bool is_wsi_present =
+      hk_wsi_present_queue == queue && queue->drm.present_syncobj != 0;
+   const uint32_t target_syncobj =
+      is_wsi_present ? queue->drm.present_syncobj : queue->drm.syncobj;
+   uint64_t *target_timeline = is_wsi_present
+                                  ? &queue->drm.present_timeline_value
+                                  : &queue->drm.timeline_value;
+   const bool join_present_for_threaded =
+      !is_wsi_present && queue->drm.present_syncobj != 0 &&
+      queue->vk.submit.mode == VK_QUEUE_SUBMIT_MODE_THREADED &&
+      queue->drm.present_timeline_value > queue->drm.present_joined_value;
    unsigned import_count = 0;
    for (unsigned i = 0; i < submit->wait_count; ++i) {
       if (submit->waits[i].stage_mask != VK_PIPELINE_STAGE_2_NONE)
@@ -89,8 +130,9 @@ queue_submit_empty(struct hk_device *dev, struct hk_queue *queue,
       };
    }
    wd_signals[submit->signal_count] = (struct drm_asahi_sync){
-      .handle = queue->drm.syncobj,
-      .timeline_value = queue->drm.timeline_value + import_count,
+      .handle = target_syncobj,
+      .timeline_value =
+         *target_timeline + import_count + (join_present_for_threaded ? 1 : 0),
    };
    struct u_watchdog_objects wd_waits = {
       .objects = &wd_syncs[0].handle, .points = &wd_syncs[0].timeline_value,
@@ -108,11 +150,26 @@ queue_submit_empty(struct hk_device *dev, struct hk_queue *queue,
 #endif
    int wd_result = 0, wd_error = 0;
 
+   if (join_present_for_threaded) {
+      uint64_t next_point = queue->drm.timeline_value + 1;
+      int ret = hk_syncobj_transfer(dev, queue->drm.syncobj,
+                                    next_point,
+                                    queue->drm.present_syncobj,
+                                    queue->drm.present_timeline_value, 0);
+      u_watchdog_ioctl("HK empty submit present join", fd, ret, errno);
+      if (ret) {
+         wd_result = ret;
+         wd_error = errno;
+      } else {
+         queue->drm.timeline_value = next_point;
+         queue->drm.present_joined_value = queue->drm.present_timeline_value;
+      }
+   }
 
-   /* Transfer waits with a non-empty stage scope into the queue timeline.
+   /* Transfer waits with a non-empty stage scope into the target timeline.
     * VK_PIPELINE_STAGE_2_NONE waits have an empty execution scope and must
     * not block subsequent signal-only submits on queue->drm.syncobj. */
-   for (unsigned i = 0; i < submit->wait_count; ++i) {
+   for (unsigned i = 0; !wd_result && i < submit->wait_count; ++i) {
       struct vk_sync_wait *wait = &submit->waits[i];
 
       assert(vk_sync_type_is_drm_syncobj(wait->sync->type));
@@ -127,9 +184,11 @@ queue_submit_empty(struct hk_device *dev, struct hk_queue *queue,
 
       int ret = 0;
       if (wait->stage_mask != VK_PIPELINE_STAGE_2_NONE) {
-         ret = hk_syncobj_transfer(dev, queue->drm.syncobj,
-                                   ++queue->drm.timeline_value,
+         uint64_t next_point = *target_timeline + 1;
+         ret = hk_syncobj_transfer(dev, target_syncobj, next_point,
                                    syncobj->syncobj, wait->wait_value, 0);
+         if (!ret)
+            *target_timeline = next_point;
       }
       int transfer_error = errno;
       if (queue->completion_initialized) {
@@ -155,10 +214,10 @@ queue_submit_empty(struct hk_device *dev, struct hk_queue *queue,
       }
    }
 
-   /* Transfer the queue timeline into each out fence. They will all be
+   /* Transfer the target timeline into each out fence. They will all be
     * signalled when we reach this point.
     */
-   for (unsigned i = 0; i < submit->signal_count; ++i) {
+   for (unsigned i = 0; !wd_result && i < submit->signal_count; ++i) {
       struct vk_sync_signal *signal = &submit->signals[i];
 
       assert(vk_sync_type_is_drm_syncobj(signal->sync->type));
@@ -166,8 +225,7 @@ queue_submit_empty(struct hk_device *dev, struct hk_queue *queue,
          vk_sync_as_drm_syncobj(signal->sync);
 
       int ret = hk_syncobj_transfer(dev, syncobj->syncobj, signal->signal_value,
-                                    queue->drm.syncobj,
-                                    queue->drm.timeline_value, 0);
+                                    target_syncobj, *target_timeline, 0);
       u_watchdog_ioctl("HK empty submit signal transfer", fd, ret, errno);
       if (ret) {
          wd_result = ret;
@@ -189,7 +247,7 @@ queue_submit_empty(struct hk_device *dev, struct hk_queue *queue,
       return VK_ERROR_DEVICE_LOST;
    }
 
-   if (import_count > 0)
+   if (import_count > 0 && !is_wsi_present)
       queue->empty_wait_timeline = queue->drm.timeline_value;
 
    return VK_SUCCESS;
@@ -1439,8 +1497,17 @@ queue_submit(struct hk_device *dev, struct hk_queue *queue,
    }
 
    const uint64_t pending_empty_wait = queue->empty_wait_timeline;
+   const bool join_present_for_threaded =
+      hk_wsi_present_queue != queue && queue->drm.present_syncobj != 0 &&
+      queue->vk.submit.mode == VK_QUEUE_SUBMIT_MODE_THREADED &&
+      queue->drm.present_timeline_value > queue->drm.present_joined_value;
+   const bool wait_present_for_submit =
+      join_present_for_threaded ||
+      (hk_wsi_present_queue == queue && queue->drm.present_syncobj != 0 &&
+       queue->drm.present_timeline_value > 1);
    STACK_ARRAY(struct drm_asahi_sync, syncs,
                submit->wait_count + (pending_empty_wait ? 1 : 0) +
+               (wait_present_for_submit ? 1 : 0) +
                submit->signal_count + 1);
    if (!syncs) {
       hk_feedback_plan_fini(&fb_plan);
@@ -1456,6 +1523,16 @@ queue_submit(struct hk_device *dev, struct hk_queue *queue,
          .sync_type = DRM_ASAHI_SYNC_TIMELINE_SYNCOBJ,
          .handle = queue->drm.syncobj,
          .timeline_value = pending_empty_wait,
+      };
+   }
+   if (wait_present_for_submit) {
+      /* Order a blit present (or the first command-bearing threaded submit
+       * after an immediate-mode present) after earlier immediate-mode presents
+       * on the same queue. */
+      syncs[wait_count++] = (struct drm_asahi_sync){
+         .sync_type = DRM_ASAHI_SYNC_TIMELINE_SYNCOBJ,
+         .handle = queue->drm.present_syncobj,
+         .timeline_value = queue->drm.present_timeline_value,
       };
    }
 
@@ -1745,11 +1822,29 @@ queue_submit(struct hk_device *dev, struct hk_queue *queue,
       }
    }
 
+   if (result == VK_SUCCESS && hk_wsi_present_queue == queue &&
+       queue->drm.present_syncobj != 0) {
+      uint64_t next_present = queue->drm.present_timeline_value + 1;
+      int ret = hk_syncobj_transfer(dev, queue->drm.present_syncobj,
+                                    next_present,
+                                    queue->drm.syncobj,
+                                    queue->drm.timeline_value, 0);
+      if (ret) {
+         mesa_loge("present syncobj mirror transfer failed: %s",
+                   strerror(errno));
+         result = VK_ERROR_DEVICE_LOST;
+      } else {
+         queue->drm.present_timeline_value = next_present;
+      }
+   }
+
    free(reasons);
    hk_feedback_plan_fini(&fb_plan);
    util_dynarray_fini(&payload);
    STACK_ARRAY_FINISH(syncs);
    if (result == VK_SUCCESS) {
+      if (join_present_for_threaded)
+         queue->drm.present_joined_value = queue->drm.present_timeline_value;
       if (pending_empty_wait)
          queue->empty_wait_timeline = 0;
       if (vdm_waited_cdm != HK_SYNC_NONE) {
@@ -1787,7 +1882,7 @@ hk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
    struct hk_queue *queue = container_of(vk_queue, struct hk_queue, vk);
    struct hk_device *dev = hk_queue_device(queue);
 
-   if (vk_queue_is_lost(&queue->vk))
+   if (vk_queue_is_lost(&queue->vk) || vk_device_is_lost_no_report(&dev->vk))
       return VK_ERROR_DEVICE_LOST;
 
    if (hk_cpu_level) {
@@ -1832,15 +1927,22 @@ hk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
 
    if (dev->dev.debug & AGX_DBG_SYNC) {
       /* Wait for completion */
+      const bool wait_present =
+         hk_wsi_present_queue == queue && queue->drm.present_syncobj != 0;
+      uint32_t wait_syncobj =
+         wait_present ? queue->drm.present_syncobj : queue->drm.syncobj;
+      uint64_t wait_value =
+         wait_present ? queue->drm.present_timeline_value
+                      : queue->drm.timeline_value;
       U_WATCHDOG_SCOPE(wd, "HK debug queue wait", dev->dev.fd,
-                       queue->drm.syncobj, queue->drm.timeline_value, 0,
+                       wait_syncobj, wait_value, 0,
                        UINT64_MAX, ((struct u_watchdog_objects){0}));
       int err = drmSyncobjTimelineWait(
-         dev->dev.fd, &queue->drm.syncobj, &queue->drm.timeline_value, 1,
+         dev->dev.fd, &wait_syncobj, &wait_value, 1,
          INT64_MAX, DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT, NULL);
       u_watchdog_ioctl("drmSyncobjTimelineWait", dev->dev.fd, err, errno);
       if (!err)
-         u_watchdog_complete(dev->dev.fd, queue->drm.syncobj, queue->drm.timeline_value);
+         u_watchdog_complete(dev->dev.fd, wait_syncobj, wait_value);
 
       if (err) {
          result = vk_queue_set_lost(&queue->vk, "Wait failed");
@@ -1940,6 +2042,21 @@ hk_queue_init(struct hk_device *dev, const VkDeviceQueueCreateInfo *pCreateInfo,
    }
    queue->drm.timeline_value = initial_value;
 
+   if (drmSyncobjCreate(dev->dev.fd, 0, &queue->drm.present_syncobj)) {
+      mesa_loge("drmSyncobjCreate(present) failed %d\n", errno);
+      hk_queue_finish(dev, queue);
+      return vk_errorf(dev, VK_ERROR_OUT_OF_HOST_MEMORY,
+                       "DRM_IOCTL_SYNCOBJ_CREATE failed: %m");
+   }
+   if (drmSyncobjTimelineSignal(dev->dev.fd, &queue->drm.present_syncobj,
+                                &initial_value, 1)) {
+      hk_queue_finish(dev, queue);
+      return vk_errorf(dev, VK_ERROR_OUT_OF_HOST_MEMORY,
+                       "DRM_IOCTL_TIMELINE_SYNCOBJ_SIGNAL failed: %m");
+   }
+   queue->drm.present_timeline_value = initial_value;
+   queue->drm.present_joined_value = initial_value;
+
    int status = hk_queue_completion_init(&queue->completion, dev->dev.fd);
    if (status < 0) {
       hk_queue_finish(dev, queue);
@@ -1956,13 +2073,71 @@ hk_queue_init(struct hk_device *dev, const VkDeviceQueueCreateInfo *pCreateInfo,
 void
 hk_queue_finish(struct hk_device *dev, struct hk_queue *queue)
 {
+   if (queue->vk.submit.mode == VK_QUEUE_SUBMIT_MODE_THREADED)
+      vk_queue_stop_submit_thread(&queue->vk);
+
    hk_gpu_busy_finish(queue);
    if (queue->completion_initialized)
       hk_queue_completion_finish(&queue->completion);
    hk_feedback_queue_finish(dev, queue->drm.syncobj);
    u_watchdog_forget_queue(dev->dev.fd, queue->drm.id);
+   if (queue->drm.present_syncobj)
+      drmSyncobjDestroy(dev->dev.fd, queue->drm.present_syncobj);
    drmSyncobjDestroy(dev->dev.fd, queue->drm.syncobj);
    agx_destroy_command_queue(&dev->dev, queue->drm.id);
    vk_queue_finish(&queue->vk);
    vk_free(&dev->vk.alloc, queue);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+hk_QueueWaitIdle(VkQueue _queue)
+{
+   VK_FROM_HANDLE(hk_queue, queue, _queue);
+   struct hk_device *dev = hk_queue_device(queue);
+
+   VkResult result = vk_common_QueueWaitIdle(_queue);
+   if (result != VK_SUCCESS)
+      goto out;
+
+   if (queue->drm.present_syncobj != 0 &&
+       queue->drm.present_timeline_value > 1 &&
+       dev->dev.fd >= 0) {
+      uint64_t point = queue->drm.present_timeline_value;
+      for (;;) {
+         int64_t timeout_ns =
+            (int64_t)os_time_get_absolute_timeout(100000000ULL);
+         int ret = drmSyncobjTimelineWait(dev->dev.fd,
+                                          &queue->drm.present_syncobj, &point,
+                                          1, timeout_ns,
+                                          DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL,
+                                          NULL);
+         if (ret == 0)
+            break;
+         if (errno == EINTR)
+            continue;
+         if (errno == ETIME) {
+            VkResult status = vk_device_check_status(&dev->vk);
+            if (status != VK_SUCCESS) {
+               result = status;
+               goto out;
+            }
+            continue;
+         }
+         result = vk_device_set_lost(&dev->vk,
+                                     "DRM_IOCTL_SYNCOBJ_TIMELINE_WAIT failed: %m");
+         goto out;
+      }
+
+      VkResult status = vk_device_check_status(&dev->vk);
+      if (status != VK_SUCCESS) {
+         result = status;
+         goto out;
+      }
+   }
+
+out:
+   if (result == VK_ERROR_DEVICE_LOST &&
+       queue->vk.submit.mode == VK_QUEUE_SUBMIT_MODE_THREADED)
+      vk_queue_stop_submit_thread(&queue->vk);
+   return result;
 }

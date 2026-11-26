@@ -674,9 +674,17 @@ vk_common_GetSemaphoreFdKHR(VkDevice _device,
        * block for long.
        */
       if (vk_device_supports_threaded_submit(device)) {
-         result = vk_sync_wait(device, sync, 0,
-                               VK_SYNC_WAIT_PENDING,
-                               UINT64_MAX);
+         for (;;) {
+            result = vk_sync_wait(device, sync, 0,
+                                  VK_SYNC_WAIT_PENDING,
+                                  os_time_get_absolute_timeout(100000000ULL));
+            if (result == VK_TIMEOUT) {
+               if (vk_device_is_lost_no_report(device))
+                  return VK_ERROR_DEVICE_LOST;
+               continue;
+            }
+            break;
+         }
          if (unlikely(result != VK_SUCCESS))
             return result;
       }

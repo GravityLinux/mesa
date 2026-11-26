@@ -23,6 +23,7 @@
 
 #include "vk_queue.h"
 
+#include "util/os_time.h"
 #include "util/perf/cpu_trace.h"
 #include "util/u_debug.h"
 #include <inttypes.h>
@@ -568,9 +569,18 @@ vk_queue_drain(struct vk_queue *queue)
          break;
       }
 
-      int ret = cnd_wait(&queue->submit.pop, &queue->submit.mutex);
+      struct timespec ts;
+      timespec_get(&ts, TIME_UTC);
+      ts.tv_nsec += 100000000L;
+      if (ts.tv_nsec >= 1000000000L) {
+         ts.tv_sec += 1;
+         ts.tv_nsec -= 1000000000L;
+      }
+      int ret = cnd_timedwait(&queue->submit.pop, &queue->submit.mutex, &ts);
+      if (ret == thrd_timedout)
+         continue;
       if (ret == thrd_error) {
-         result = vk_queue_set_lost(queue, "cnd_wait failed");
+         result = vk_queue_set_lost(queue, "cnd_timedwait failed");
          break;
       }
    }
@@ -746,6 +756,9 @@ vk_queue_submit_thread_func(void *_data)
          if (ret == thrd_error) {
             mtx_unlock(&queue->submit.mutex);
             vk_queue_set_lost(queue, "cnd_wait failed");
+            mtx_lock(&queue->submit.mutex);
+            cnd_broadcast(&queue->submit.pop);
+            mtx_unlock(&queue->submit.mutex);
             return 1;
          }
          continue;
@@ -758,17 +771,36 @@ vk_queue_submit_thread_func(void *_data)
       /* Drop the lock while we wait */
       mtx_unlock(&queue->submit.mutex);
 
-      result = vk_sync_wait_many(queue->base.device,
-                                 submit->wait_count, submit->waits,
-                                 VK_SYNC_WAIT_PENDING, UINT64_MAX);
-      if (unlikely(result != VK_SUCCESS)) {
-         vk_queue_set_lost(queue, "Wait for time points failed");
+      for (;;) {
+         result = vk_sync_wait_many(queue->base.device,
+                                    submit->wait_count, submit->waits,
+                                    VK_SYNC_WAIT_PENDING,
+                                    os_time_get_absolute_timeout(100000000ULL));
+         if (result == VK_TIMEOUT) {
+            if (vk_device_is_lost_no_report(queue->base.device)) {
+               result = VK_ERROR_DEVICE_LOST;
+               break;
+            }
+            continue;
+         }
+         break;
+      }
+      if (unlikely(result != VK_SUCCESS ||
+                   vk_device_is_lost_no_report(queue->base.device))) {
+         if (!vk_device_is_lost_no_report(queue->base.device))
+            vk_queue_set_lost(queue, "Wait for time points failed");
+         mtx_lock(&queue->submit.mutex);
+         cnd_broadcast(&queue->submit.pop);
+         mtx_unlock(&queue->submit.mutex);
          return 1;
       }
 
       result = vk_queue_submit_final(queue, submit);
       if (unlikely(result != VK_SUCCESS)) {
          vk_queue_set_lost(queue, "queue::driver_submit failed");
+         mtx_lock(&queue->submit.mutex);
+         cnd_broadcast(&queue->submit.pop);
+         mtx_unlock(&queue->submit.mutex);
          return 1;
       }
 
@@ -825,7 +857,8 @@ vk_queue_stop_submit_thread(struct vk_queue *queue)
 
    thrd_join(queue->submit.thread, NULL);
 
-   assert(list_is_empty(&queue->submit.submits));
+   assert(list_is_empty(&queue->submit.submits) ||
+          vk_device_is_lost_no_report(queue->base.device));
    queue->submit.mode = VK_QUEUE_SUBMIT_MODE_IMMEDIATE;
 }
 
@@ -1025,8 +1058,17 @@ vk_queue_submit_move_binary_waits_to_temps(struct vk_device *device,
        * won't actually block for long.  This ensures that the
        * vk_sync_move below will succeed.
        */
-      result = vk_sync_wait(device, submit->waits[i].sync, 0,
-                            VK_SYNC_WAIT_PENDING, UINT64_MAX);
+      for (;;) {
+         result = vk_sync_wait(device, submit->waits[i].sync, 0,
+                               VK_SYNC_WAIT_PENDING,
+                               os_time_get_absolute_timeout(100000000ULL));
+         if (result == VK_TIMEOUT) {
+            if (vk_device_is_lost_no_report(device))
+               return VK_ERROR_DEVICE_LOST;
+            continue;
+         }
+         break;
+      }
       if (unlikely(result != VK_SUCCESS))
          return result;
 
@@ -1461,6 +1503,33 @@ get_cpu_wait_type(struct vk_physical_device *pdevice)
    UNREACHABLE("You must have a non-timeline CPU wait sync type");
 }
 
+static void
+vk_queue_discard_submits_locked(struct vk_queue *queue)
+{
+   while (!list_is_empty(&queue->submit.submits)) {
+      struct vk_queue_submit *submit =
+         list_first_entry(&queue->submit.submits,
+                          struct vk_queue_submit, link);
+      list_del(&submit->link);
+      vk_queue_submit_destroy(queue, submit);
+   }
+}
+
+static void
+vk_queue_remove_sync_signal_submit(struct vk_queue *queue,
+                                   const struct vk_sync *sync)
+{
+   mtx_lock(&queue->submit.mutex);
+   list_for_each_entry_safe(struct vk_queue_submit, submit,
+                            &queue->submit.submits, link) {
+      if (submit->signal_count == 1 && submit->signals[0].sync == sync) {
+         list_del(&submit->link);
+         vk_queue_submit_destroy(queue, submit);
+      }
+   }
+   mtx_unlock(&queue->submit.mutex);
+}
+
 VKAPI_ATTR VkResult VKAPI_CALL
 vk_common_QueueWaitIdle(VkQueue _queue)
 {
@@ -1469,8 +1538,14 @@ vk_common_QueueWaitIdle(VkQueue _queue)
    VK_FROM_HANDLE(vk_queue, queue, _queue);
    VkResult result;
 
-   if (vk_device_is_lost(queue->base.device))
+   if (vk_device_is_lost(queue->base.device)) {
+      if (queue->submit.mode == VK_QUEUE_SUBMIT_MODE_THREADED)
+         vk_queue_stop_submit_thread(queue);
+      mtx_lock(&queue->submit.mutex);
+      vk_queue_discard_submits_locked(queue);
+      mtx_unlock(&queue->submit.mutex);
       return VK_ERROR_DEVICE_LOST;
+   }
 
    const struct vk_sync_type *sync_type =
       get_cpu_wait_type(queue->base.device->physical);
@@ -1481,17 +1556,58 @@ vk_common_QueueWaitIdle(VkQueue _queue)
       return result;
 
    result = vk_queue_signal_sync(queue, sync, 0);
-   if (unlikely(result != VK_SUCCESS))
+   if (unlikely(result != VK_SUCCESS)) {
+      if (vk_device_is_lost_no_report(queue->base.device)) {
+         if (queue->submit.mode == VK_QUEUE_SUBMIT_MODE_THREADED)
+            vk_queue_stop_submit_thread(queue);
+         mtx_lock(&queue->submit.mutex);
+         vk_queue_discard_submits_locked(queue);
+         mtx_unlock(&queue->submit.mutex);
+      } else {
+         vk_queue_remove_sync_signal_submit(queue, sync);
+      }
+      vk_sync_destroy(queue->base.device, sync);
       return result;
+   }
 
-   result = vk_sync_wait(queue->base.device, sync, 0,
-                         VK_SYNC_WAIT_COMPLETE, UINT64_MAX);
+   for (;;) {
+      result = vk_sync_wait(queue->base.device, sync, 0,
+                            VK_SYNC_WAIT_COMPLETE,
+                            os_time_get_absolute_timeout(100000000ULL));
+      if (result == VK_TIMEOUT) {
+         VkResult status = vk_device_check_status(queue->base.device);
+         if (status != VK_SUCCESS) {
+            result = status;
+            break;
+         }
+         continue;
+      }
+      break;
+   }
+
+   if (result == VK_SUCCESS) {
+      VkResult device_status = vk_device_check_status(queue->base.device);
+      if (device_status != VK_SUCCESS)
+         result = device_status;
+   }
+
+   if (unlikely(result != VK_SUCCESS) &&
+       !vk_device_is_lost_no_report(queue->base.device) &&
+       queue->submit.mode == VK_QUEUE_SUBMIT_MODE_THREADED) {
+      vk_queue_drain(queue);
+   }
+
+   if (vk_device_is_lost_no_report(queue->base.device)) {
+      if (queue->submit.mode == VK_QUEUE_SUBMIT_MODE_THREADED)
+         vk_queue_stop_submit_thread(queue);
+      mtx_lock(&queue->submit.mutex);
+      vk_queue_discard_submits_locked(queue);
+      mtx_unlock(&queue->submit.mutex);
+   } else if (unlikely(result != VK_SUCCESS)) {
+      vk_queue_remove_sync_signal_submit(queue, sync);
+   }
 
    vk_sync_destroy(queue->base.device, sync);
-
-   VkResult device_status = vk_device_check_status(queue->base.device);
-   if (device_status != VK_SUCCESS)
-      return device_status;
 
    return result;
 }

@@ -70,8 +70,22 @@ struct hk_queue {
        * syncobj's value equals timeline_value, then all work is complete.
        */
       uint64_t timeline_value;
+
+      /* Separate timeline syncobj ordering WSI presents on this queue so
+       * present wait semaphores preserve present-fence order and
+       * vkQueueWaitIdle coverage without stalling subsequent vkQueueSubmit
+       * batches behind the previous frame's completion.
+       */
+      uint32_t present_syncobj;
+      uint64_t present_timeline_value;
+      uint64_t present_joined_value;
    } drm;
 };
+
+struct hk_queue *hk_queue_wsi_present_begin(struct hk_queue *queue);
+void hk_queue_wsi_present_end(struct hk_queue *prev);
+
+VK_DEFINE_HANDLE_CASTS(hk_queue, vk.base, VkQueue, VK_OBJECT_TYPE_QUEUE)
 
 static inline struct hk_device *
 hk_queue_device(struct hk_queue *queue)

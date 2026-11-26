@@ -584,7 +584,12 @@ hk_QueuePresentKHR(VkQueue queue, const VkPresentInfoKHR *info)
       mode = mode_info->pPresentModes[0];
    struct agx_timeline_scope trace = agx_timeline_scope_begin(
       100, (uintptr_t)queue, info->swapchainCount, 0, 0, mode);
+   VK_FROM_HANDLE(hk_queue, hk_q, queue);
+   struct hk_queue *prev_wsi_queue = hk_queue_wsi_present_begin(hk_q);
    VkResult result = wsi_QueuePresentKHR(queue, info);
+   hk_queue_wsi_present_end(prev_wsi_queue);
+   if (vk_device_is_lost(hk_q->vk.base.device))
+      result = VK_ERROR_DEVICE_LOST;
    agx_timeline_scope_end(&trace, result);
    if (result == VK_SUCCESS || result == VK_SUBOPTIMAL_KHR)
       agx_timeline_presented();

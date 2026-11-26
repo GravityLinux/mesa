@@ -86,6 +86,9 @@ struct recorded_transfer {
 static struct recorded_transfer mock_transfers[32];
 static unsigned mock_transfer_count;
 
+static int mock_transfer_fail_on = -1;
+static unsigned mock_transfer_attempts = 0;
+
 static int
 mock_syncobj_transfer(struct agx_device *dev, uint32_t dst_handle,
                       uint64_t dst_point, uint32_t src_handle,
@@ -93,6 +96,11 @@ mock_syncobj_transfer(struct agx_device *dev, uint32_t dst_handle,
 {
    (void)dev;
    (void)flags;
+   unsigned attempt = mock_transfer_attempts++;
+   if (mock_transfer_fail_on >= 0 && (int)attempt == mock_transfer_fail_on) {
+      errno = EIO;
+      return -1;
+   }
    if (mock_transfer_count < ARRAY_SIZE(mock_transfers)) {
       mock_transfers[mock_transfer_count] = (struct recorded_transfer){
          .dst_handle = dst_handle,
@@ -2776,6 +2784,255 @@ test_per_image_tiling_deferral(void)
    return 0;
 }
 
+static int
+test_wsi_present_syncobj_ordering(void)
+{
+   struct hk_device *dev = calloc(1, sizeof(*dev));
+   struct hk_queue *queue = calloc(1, sizeof(*queue));
+   struct hk_cmd_buffer *cmd = calloc(1, sizeof(*cmd));
+   CHECK(dev && queue && cmd);
+
+   dev->dev.fd = -1;
+   dev->dev.params.max_commands_per_submission = 64;
+   dev->dev.params.features = DRM_ASAHI_FEATURE_FRAGMENT_BARRIER;
+   dev->dev.ops.submit = mock_submit;
+   dev->dev.ops.syncobj_transfer = mock_syncobj_transfer;
+   vk_object_base_init(&dev->vk, &dev->vk.base, VK_OBJECT_TYPE_DEVICE);
+
+   vk_object_base_init(&dev->vk, &queue->vk.base, VK_OBJECT_TYPE_QUEUE);
+   queue->drm.id = 1;
+   queue->drm.syncobj = 99;
+   queue->drm.timeline_value = 1;
+   queue->drm.present_syncobj = 100;
+   queue->drm.present_timeline_value = 1;
+   queue->drm.present_joined_value = 1;
+   hk_sync_init(&queue->sync);
+
+   vk_object_base_init(&dev->vk, &cmd->vk.base, VK_OBJECT_TYPE_COMMAND_BUFFER);
+   list_inithead(&cmd->control_streams);
+
+   struct vk_sync_type syncobj_type = { .finish = vk_drm_syncobj_finish };
+   struct vk_drm_syncobj wait_a = {
+      .base = { .type = &syncobj_type },
+      .syncobj = 201,
+   };
+   struct vk_drm_syncobj fence_a = {
+      .base = { .type = &syncobj_type },
+      .syncobj = 202,
+   };
+   struct vk_drm_syncobj fence_b = {
+      .base = { .type = &syncobj_type },
+      .syncobj = 203,
+   };
+   struct vk_drm_syncobj app_sig = {
+      .base = { .type = &syncobj_type },
+      .syncobj = 204,
+   };
+
+   uint8_t buf[64] = {0};
+   struct vk_command_buffer *cbs[1] = { &cmd->vk };
+
+   /* Seed an unwaited CDM (e.g. end-of-frame query flush) on the queue. */
+   add_test_cs(cmd, HK_CS_VDM, HK_SYNC_GRAPHICS, buf, sizeof(buf));
+   add_test_cs(cmd, HK_CS_CDM, HK_SYNC_QUERY, buf, sizeof(buf));
+   struct vk_queue_submit frame_n = {
+      .command_buffer_count = 1,
+      .command_buffers = cbs,
+   };
+   mock_slice_count = 0;
+   mock_transfer_count = 0;
+   CHECK(hk_queue_submit(&queue->vk, &frame_n) == VK_SUCCESS);
+   CHECK(queue->drm.timeline_value == 2);
+   CHECK(queue->sync.cdm_unwaited);
+
+   /* 1. WSI Present A waits on wait_a and signals fence_a: imports wait_a onto
+    *    queue->drm.present_syncobj (100), signals fence_a from 100@2, leaves
+    *    queue->drm.syncobj (99) and queue->empty_wait_timeline untouched! */
+   struct vk_sync_wait wt_a = {
+      .sync = &wait_a.base,
+      .stage_mask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+      .wait_value = 0,
+   };
+   struct vk_sync_signal sig_a = {
+      .sync = &fence_a.base,
+      .stage_mask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+      .signal_value = 0,
+   };
+   struct vk_queue_submit present_a = {
+      .wait_count = 1,
+      .waits = &wt_a,
+      .signal_count = 1,
+      .signals = &sig_a,
+   };
+   mock_transfer_count = 0;
+   struct hk_queue *prev = hk_queue_wsi_present_begin(queue);
+   CHECK(hk_queue_submit(&queue->vk, &present_a) == VK_SUCCESS);
+   hk_queue_wsi_present_end(prev);
+   CHECK(mock_transfer_count == 2);
+   CHECK(mock_transfers[0].dst_handle == 100 && mock_transfers[0].dst_point == 2);
+   CHECK(mock_transfers[0].src_handle == 201);
+   CHECK(mock_transfers[1].dst_handle == 202);
+   CHECK(mock_transfers[1].src_handle == 100 && mock_transfers[1].src_point == 2);
+   CHECK(queue->drm.timeline_value == 2);
+   CHECK(queue->drm.present_timeline_value == 2);
+   CHECK(queue->empty_wait_timeline == 0);
+
+   /* 2. WSI Present B (0 waits, signals fence_b): inherits present_syncobj@2
+    *    so fence_b cannot signal ahead of fence_a! */
+   struct vk_sync_signal sig_b = {
+      .sync = &fence_b.base,
+      .stage_mask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+      .signal_value = 0,
+   };
+   struct vk_queue_submit present_b = {
+      .signal_count = 1,
+      .signals = &sig_b,
+   };
+   mock_transfer_count = 0;
+   prev = hk_queue_wsi_present_begin(queue);
+   CHECK(hk_queue_submit(&queue->vk, &present_b) == VK_SUCCESS);
+   hk_queue_wsi_present_end(prev);
+   CHECK(mock_transfer_count == 1);
+   CHECK(mock_transfers[0].dst_handle == 203);
+   CHECK(mock_transfers[0].src_handle == 100 && mock_transfers[0].src_point == 2);
+   CHECK(queue->empty_wait_timeline == 0);
+
+   /* 3. Frame N+1 (VDM-only with signal app_sig): NOT stalled by WSI present's
+    *    wait — zero in_syncs, cdm_barrier=NONE, transfer_out_signals active! */
+   list_for_each_entry_safe(struct hk_cs, cs, &cmd->control_streams, node) {
+      list_del(&cs->node);
+      hk_cs_destroy(cs);
+   }
+   util_dynarray_clear(&cmd->sync_events);
+   util_dynarray_clear(&cmd->sync_remap);
+   util_dynarray_clear(&cmd->sync_first_event);
+   add_test_cs(cmd, HK_CS_VDM, HK_SYNC_GRAPHICS, buf, sizeof(buf));
+   struct vk_sync_signal sig_app = {
+      .sync = &app_sig.base,
+      .stage_mask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+      .signal_value = 0,
+   };
+   struct vk_queue_submit frame_n1 = {
+      .command_buffer_count = 1,
+      .command_buffers = cbs,
+      .signal_count = 1,
+      .signals = &sig_app,
+   };
+   mock_slice_count = 0;
+   mock_transfer_count = 0;
+   CHECK(hk_queue_submit(&queue->vk, &frame_n1) == VK_SUCCESS);
+   CHECK(mock_slice_count == 1 && mock_slices[0].cmd_count == 1);
+   CHECK(mock_slices[0].in_sync_count == 0);
+   CHECK(mock_slices[0].cmds[0].cdm_barrier == DRM_ASAHI_BARRIER_NONE);
+   CHECK(mock_transfer_count == 1 && mock_transfers[0].dst_handle == 204 &&
+         mock_transfers[0].src_handle == 99);
+
+   /* 4. Earlier non-WSI empty wait sets empty_wait_timeline and survives a
+    *    subsequent WSI present until consumed by the next real submit. */
+   struct vk_queue_submit app_empty = {
+      .wait_count = 1,
+      .waits = &wt_a,
+   };
+   mock_transfer_count = 0;
+   CHECK(hk_queue_submit(&queue->vk, &app_empty) == VK_SUCCESS);
+   CHECK(queue->empty_wait_timeline == queue->drm.timeline_value);
+   uint64_t saved_empty = queue->empty_wait_timeline;
+
+   prev = hk_queue_wsi_present_begin(queue);
+   CHECK(hk_queue_submit(&queue->vk, &present_a) == VK_SUCCESS);
+   hk_queue_wsi_present_end(prev);
+   CHECK(queue->empty_wait_timeline == saved_empty);
+
+   mock_slice_count = 0;
+   mock_transfer_count = 0;
+   CHECK(hk_queue_submit(&queue->vk, &frame_n1) == VK_SUCCESS);
+   CHECK(mock_slices[0].in_sync_count == 1);
+   CHECK(queue->empty_wait_timeline == 0);
+
+   /* 5. Blit present (command_count > 0 inside WSI present) waits on earlier
+    *    present_syncobj and mirrors queue->drm.syncobj into present_syncobj. */
+   uint64_t pt_before = queue->drm.present_timeline_value;
+   mock_slice_count = 0;
+   mock_transfer_count = 0;
+   prev = hk_queue_wsi_present_begin(queue);
+   CHECK(hk_queue_submit(&queue->vk, &frame_n1) == VK_SUCCESS);
+   hk_queue_wsi_present_end(prev);
+   CHECK(mock_slices[0].in_sync_count == 1 &&
+         mock_slices[0].in_handle == 100 &&
+         mock_slices[0].in_timeline_value == pt_before);
+   CHECK(queue->drm.present_timeline_value == pt_before + 1);
+   CHECK(mock_transfer_count >= 1);
+   CHECK(mock_transfers[mock_transfer_count - 1].dst_handle == 100 &&
+         mock_transfers[mock_transfer_count - 1].dst_point == pt_before + 1 &&
+         mock_transfers[mock_transfer_count - 1].src_handle == 99);
+
+   /* 6. Immediate -> threaded transition joins present_syncobj onto
+    *    queue->drm.syncobj once on an empty submit so threaded presents remain
+    *    ordered, and also waits on present_syncobj for a command-bearing
+    *    threaded submit (e.g. present with timestamp command buffer). */
+   queue->vk.submit.mode = VK_QUEUE_SUBMIT_MODE_THREADED;
+   mock_transfer_count = 0;
+   CHECK(hk_queue_submit(&queue->vk, &present_b) == VK_SUCCESS);
+   CHECK(mock_transfer_count == 2);
+   CHECK(mock_transfers[0].dst_handle == 99 &&
+         mock_transfers[0].src_handle == 100 &&
+         mock_transfers[0].src_point == queue->drm.present_timeline_value);
+   CHECK(mock_transfers[1].dst_handle == 203 &&
+         mock_transfers[1].src_handle == 99);
+   CHECK(queue->drm.present_joined_value == queue->drm.present_timeline_value);
+
+   /* 6b. Command-bearing threaded submit after a new immediate present waits
+    *     on present_syncobj via in_syncs and advances present_joined_value. */
+   queue->vk.submit.mode = VK_QUEUE_SUBMIT_MODE_IMMEDIATE;
+   prev = hk_queue_wsi_present_begin(queue);
+   CHECK(hk_queue_submit(&queue->vk, &present_a) == VK_SUCCESS);
+   hk_queue_wsi_present_end(prev);
+   CHECK(queue->drm.present_timeline_value > queue->drm.present_joined_value);
+
+   queue->vk.submit.mode = VK_QUEUE_SUBMIT_MODE_THREADED;
+   mock_slice_count = 0;
+   CHECK(hk_queue_submit(&queue->vk, &frame_n1) == VK_SUCCESS);
+   CHECK(mock_slice_count == 1 && mock_slices[0].in_sync_count == 1 &&
+         mock_slices[0].in_handle == 100 &&
+         mock_slices[0].in_timeline_value == queue->drm.present_timeline_value);
+   CHECK(queue->drm.present_joined_value == queue->drm.present_timeline_value);
+   queue->vk.submit.mode = VK_QUEUE_SUBMIT_MODE_IMMEDIATE;
+
+   /* 7. Transfer failure after first output succeeds stops remaining output
+    *    attempts and returns VK_ERROR_DEVICE_LOST. */
+   struct vk_sync_signal three_sigs[3] = { sig_a, sig_b, sig_app };
+   struct vk_queue_submit present_three = {
+      .wait_count = 1,
+      .waits = &wt_a,
+      .signal_count = 3,
+      .signals = three_sigs,
+   };
+   mock_transfer_count = 0;
+   mock_transfer_attempts = 0;
+   mock_transfer_fail_on = 2; /* 0: wait ok, 1: sig_a ok, 2: sig_b fails */
+   prev = hk_queue_wsi_present_begin(queue);
+   CHECK(hk_queue_submit(&queue->vk, &present_three) == VK_ERROR_DEVICE_LOST);
+   hk_queue_wsi_present_end(prev);
+   mock_transfer_fail_on = -1;
+   CHECK(mock_transfer_count == 2);    /* wait + sig_a succeeded */
+   CHECK(mock_transfer_attempts == 3); /* sig_app was NOT attempted */
+
+   list_for_each_entry_safe(struct hk_cs, cs, &cmd->control_streams, node) {
+      list_del(&cs->node);
+      hk_cs_destroy(cs);
+   }
+   util_dynarray_fini(&cmd->sync_events);
+   util_dynarray_fini(&cmd->sync_remap);
+   util_dynarray_fini(&cmd->sync_first_event);
+   vk_object_base_finish(&cmd->vk.base);
+   hk_gpu_busy_finish(queue);
+   vk_object_base_finish(&queue->vk.base);
+   free(cmd);
+   free(queue);
+   free(dev);
+   return 0;
+}
+
 int
 main(void)
 {
@@ -2802,6 +3059,8 @@ main(void)
    if (test_query_stats_overlap_and_tiling_watermark())
       return 1;
    if (test_per_image_tiling_deferral())
+      return 1;
+   if (test_wsi_present_syncobj_ordering())
       return 1;
    puts("PASS barrier-vk Commits 1-3: all barrier, batching, sync_fallback, scope, in-pass, event, and sync-review checks");
    return 0;
