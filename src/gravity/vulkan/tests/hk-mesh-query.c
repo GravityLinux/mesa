@@ -60,10 +60,10 @@ check_stage(bool task, unsigned primitives)
          }
       }
    }
-   CHECK(atomics == (task ? 2 : 4));
+   CHECK(atomics == (task ? 2 : 8));
    CHECK(invocations == 1);
-   CHECK(primitive_counts == (task ? 0 : 1));
-   CHECK(carries == (task ? 1 : 2));
+   CHECK(primitive_counts == (task ? 0 : 3));
+   CHECK(carries == (task ? 1 : 4));
    ralloc_free(b.shader);
    return true;
 }

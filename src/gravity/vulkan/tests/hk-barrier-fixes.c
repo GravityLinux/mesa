@@ -1625,10 +1625,11 @@ test_cross_submit_overlap_and_image_writer_tracking(void)
    mock_transfer_count = 0;
    CHECK(hk_queue_submit(&queue->vk, &submit_sig) == VK_SUCCESS);
    CHECK(mock_slice_count == 1 && mock_slices[0].cmd_count == 1);
+   CHECK(mock_slices[0].in_sync_count == 1);
    CHECK(mock_slices[0].cmds[0].cdm_barrier == 0);
    CHECK(mock_slices[0].out_sync_count == 2);
    CHECK(mock_transfer_count == 0);
-   queue->empty_wait_timeline = 0;
+   CHECK(queue->empty_wait_timeline == 0);
 
    /* CDM-only submit waiting on semaphore S at ALL_COMMANDS sets
     * cdm_has_unjoined_wait so the first VDM command of the next VDM-only

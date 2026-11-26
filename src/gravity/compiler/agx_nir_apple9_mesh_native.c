@@ -1433,7 +1433,6 @@ agx_nir_lower_apple9_native_mesh(
     * bytes before bounding cull loops and index publication by this count. */
    if (!info->empty_output && key.primitive_count_bits == 16)
       primitives = nir_iand_imm(&b, primitives, 0xffff);
-   nir_def *emitted_primitives = primitives;
    nir_def *vertices =
       info->empty_output
          ? nir_imm_int(&b, 0)
@@ -1468,7 +1467,7 @@ agx_nir_lower_apple9_native_mesh(
       agx_nir_apple9_emit_query_add(
          &b, qptr,
          offsetof(struct agx_apple9_mesh_query_params, mesh_primitives),
-         emitted_primitives);
+         primitives);
       /* Apple9 exposes no fixed-function post-clipping primitive counter;
        * report post-cull primitives for both clipping invocations and clipping
        * primitives, matching hk_ia_update() and hk_nir_tess_fused.c. */

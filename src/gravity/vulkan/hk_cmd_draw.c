@@ -2918,8 +2918,12 @@ hk_apple9_native_mesh_fs_compatible(const struct hk_api_shader *mesh,
        f->info.fs.reads_emulated_primitive_inputs)
       return false;
    const struct hk_shader *primary = &api_fs->variants[0];
-   if ((primary->info.fs.per_vertex_copies ||
-        primary->info.fs.per_vertex_bary[0] ||
+   /* Apple9 ITER evaluates pervertexEXT (load_input_vertex) post-clipping on
+    * frustum-clipped triangles; keep per_vertex_copies routed to flat copies
+    * until native mesh lowers them to 0xd0, while allowing gl_BaryCoordEXT. */
+   if (primary->info.fs.per_vertex_copies)
+      return false;
+   if ((primary->info.fs.per_vertex_bary[0] ||
         primary->info.fs.per_vertex_bary[1]) &&
        !api_fs->apple9_fs_native_per_vertex)
       return false;
@@ -3439,6 +3443,10 @@ hk_apple9_draw_mesh(struct hk_cmd_buffer *cmd, uint32_t draw_id,
                   .mesh_primitives = gfx->mesh_pg_query,
                   .mesh_invocations = hk_mesh_stat(
                      cmd, VK_QUERY_PIPELINE_STATISTIC_MESH_SHADER_INVOCATIONS_BIT_EXT),
+                  .clip_invocations = hk_mesh_stat(
+                     cmd, VK_QUERY_PIPELINE_STATISTIC_CLIPPING_INVOCATIONS_BIT),
+                  .clip_primitives = hk_mesh_stat(
+                     cmd, VK_QUERY_PIPELINE_STATISTIC_CLIPPING_PRIMITIVES_BIT),
                };
                for (unsigned v = 0; v < ARRAY_SIZE(ep->primitive_varying_B); ++v) {
                   ep->primitive_varying_B[v] = hk_mesh_slot_offset_B(
@@ -3567,6 +3575,10 @@ hk_apple9_draw_mesh(struct hk_cmd_buffer *cmd, uint32_t draw_id,
                cmd, VK_QUERY_PIPELINE_STATISTIC_MESH_SHADER_INVOCATIONS_BIT_EXT),
             .task_invocations = hk_mesh_stat(
                cmd, VK_QUERY_PIPELINE_STATISTIC_TASK_SHADER_INVOCATIONS_BIT_EXT),
+            .clip_invocations = hk_mesh_stat(
+               cmd, VK_QUERY_PIPELINE_STATISTIC_CLIPPING_INVOCATIONS_BIT),
+            .clip_primitives = hk_mesh_stat(
+               cmd, VK_QUERY_PIPELINE_STATISTIC_CLIPPING_PRIMITIVES_BIT),
          };
          if (cpu_setup) {
             p->outputs = hk_pool_alloc(cmd, records_B, 16).gpu;

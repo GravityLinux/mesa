@@ -36,15 +36,17 @@ struct libagx_mesh_params {
    uint32_t pad;
 
    /* 64-bit counters of an active query, or zero: mesh primitives generated,
-    * and mesh and task shader invocations.
+    * mesh/task shader invocations, and clipping invocations/primitives.
     */
    DEVICE(uint64_t) mesh_primitives;
    DEVICE(uint64_t) mesh_invocations;
    DEVICE(uint64_t) task_invocations;
+   DEVICE(uint64_t) clip_invocations;
+   DEVICE(uint64_t) clip_primitives;
 
    /* Offset in a primitive of each of the user varyings VAR0 to VAR31, which
     * fragment shaders read from the output records.
     */
    uint16_t primitive_varying_B[32];
 } PACKED;
-static_assert(sizeof(struct libagx_mesh_params) == 168, "packed");
+static_assert(sizeof(struct libagx_mesh_params) == 184, "packed");

@@ -1799,12 +1799,24 @@ hk_apple9_prepare_draw_ex(struct hk_cmd_buffer *cmd, bool reads_buffers,
       if (s != MESA_SHADER_FRAGMENT && s != MESA_SHADER_COMPUTE && gfx->shaders[s])
          pre_raster_writes = gfx->shaders[s]->writes_memory;
    }
+   bool fused_native_tess =
+      native_mesh && gfx->shaders[MESA_SHADER_TESS_EVAL] &&
+      !gfx->shaders[MESA_SHADER_GEOMETRY] &&
+      hk_api_shader_native(gfx->shaders[MESA_SHADER_TESS_EVAL]) &&
+      hk_native_producer_main(
+         hk_api_shader_native(gfx->shaders[MESA_SHADER_TESS_EVAL]))
+         ->info.apple9_tess_fused;
    pre_raster_writes |=
-      gfx->shaders[MESA_SHADER_MESH] &&
-      (gfx->mesh_pg_query ||
+      (gfx->shaders[MESA_SHADER_MESH] &&
+       (gfx->mesh_pg_query ||
+        (gfx->descriptors.root.draw.pipeline_stats_flags &
+         (VK_QUERY_PIPELINE_STATISTIC_TASK_SHADER_INVOCATIONS_BIT_EXT |
+          VK_QUERY_PIPELINE_STATISTIC_MESH_SHADER_INVOCATIONS_BIT_EXT |
+          VK_QUERY_PIPELINE_STATISTIC_CLIPPING_INVOCATIONS_BIT |
+          VK_QUERY_PIPELINE_STATISTIC_CLIPPING_PRIMITIVES_BIT)))) ||
+      (fused_native_tess &&
        (gfx->descriptors.root.draw.pipeline_stats_flags &
-        (VK_QUERY_PIPELINE_STATISTIC_TASK_SHADER_INVOCATIONS_BIT_EXT |
-         VK_QUERY_PIPELINE_STATISTIC_MESH_SHADER_INVOCATIONS_BIT_EXT |
+        (VK_QUERY_PIPELINE_STATISTIC_TESSELLATION_EVALUATION_SHADER_INVOCATIONS_BIT |
          VK_QUERY_PIPELINE_STATISTIC_CLIPPING_INVOCATIONS_BIT |
          VK_QUERY_PIPELINE_STATISTIC_CLIPPING_PRIMITIVES_BIT)));
    bool writes =
@@ -1868,13 +1880,6 @@ hk_apple9_prepare_draw_ex(struct hk_cmd_buffer *cmd, bool reads_buffers,
       hk_native_producer_main(
          hk_api_shader_native(gfx->shaders[MESA_SHADER_GEOMETRY]))
          ->info.apple9_gs_fused;
-   bool fused_native_tess =
-      native_mesh && gfx->shaders[MESA_SHADER_TESS_EVAL] &&
-      !gfx->shaders[MESA_SHADER_GEOMETRY] &&
-      hk_api_shader_native(gfx->shaders[MESA_SHADER_TESS_EVAL]) &&
-      hk_native_producer_main(
-         hk_api_shader_native(gfx->shaders[MESA_SHADER_TESS_EVAL]))
-         ->info.apple9_tess_fused;
    if (gfx->xfb_enabled ||
        ((gfx->shaders[MESA_SHADER_TESS_CTRL] ||
          gfx->shaders[MESA_SHADER_TESS_EVAL]) && !fused_native_tess) ||

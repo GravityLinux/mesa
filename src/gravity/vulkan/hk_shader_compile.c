@@ -3869,7 +3869,8 @@ hk_apple9_compile_graphics_mode(struct hk_device *dev, uint32_t count,
               *tcs = NULL, *tes = NULL, *fs_nir = NULL;
    uint32_t tes_next_stage_mask = 0;
    VkShaderCreateFlagsEXT mesh_flags = 0;
-   bool task = false, tess = false, per_vertex = false, fs_inputs = false;
+   bool task = false, tess = false, per_vertex = false, per_vertex_inputs = false,
+        fs_inputs = false;
    bool producer_effects = false;
    for (unsigned i = 0; i < count; ++i) {
       if (infos[i].stage != MESA_SHADER_FRAGMENT)
@@ -3916,9 +3917,10 @@ hk_apple9_compile_graphics_mode(struct hk_device *dev, uint32_t count,
                if (instr->type != nir_instr_type_intrinsic)
                   continue;
                nir_intrinsic_op op = nir_instr_as_intrinsic(instr)->intrinsic;
-               per_vertex |= op == nir_intrinsic_load_input_vertex ||
-                             op == nir_intrinsic_load_per_vertex_input ||
-                             hk_is_barycentric_coord(op);
+               bool is_pv_input = op == nir_intrinsic_load_input_vertex ||
+                                  op == nir_intrinsic_load_per_vertex_input;
+               per_vertex_inputs |= is_pv_input;
+               per_vertex |= is_pv_input || hk_is_barycentric_coord(op);
             }
          }
       }
@@ -3937,7 +3939,7 @@ hk_apple9_compile_graphics_mode(struct hk_device *dev, uint32_t count,
    if (!hk_apple9_native_mesh_available_device(dev)) {
       /* Kernel does not advertise DRM_ASAHI_FEATURE_NATIVE_MESH (or native
        * paths are disabled): skip all native compilation probes cleanly. */
-   } else if (mesh && task && !key.polygon_points) {
+   } else if (mesh && task && !per_vertex_inputs && !key.polygon_points) {
       if (hk_apple9_native_object_available_device(dev)) {
          uint32_t payload_B =
             MAX2(task_nir->info.task_payload_size, mesh->info.task_payload_size);
@@ -4002,7 +4004,7 @@ hk_apple9_compile_graphics_mode(struct hk_device *dev, uint32_t count,
             key.native_object_decoupled_payload = false;
          }
       }
-   } else if (mesh && !task && !key.polygon_points) {
+   } else if (mesh && !task && !per_vertex_inputs && !key.polygon_points) {
       /* G7: Standalone MESH shader object / GPL pre-raster library. If it uses
        * task payload or is an ESO mesh reading gl_NumWorkGroups without
        * NO_TASK_SHADER_BIT_EXT, compile against the decoupled 0xe0/0xe1 ABI;

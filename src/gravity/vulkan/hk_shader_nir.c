@@ -329,18 +329,24 @@ hk_apple9_lower_per_vertex_copies(nir_shader *fs, uint64_t producer_outputs,
          }
          if (intr->intrinsic != nir_intrinsic_load_input_vertex)
             continue;
-         if (!nir_src_is_const(intr->src[0]) || !nir_src_is_const(intr->src[1]))
+         if (!nir_src_is_const(intr->src[0]) || !nir_src_is_const(intr->src[1])) {
+            memset(map, 0, sizeof(*map));
             return false;
+         }
          unsigned location = nir_intrinsic_io_semantics(intr).location +
                              nir_src_as_uint(intr->src[1]);
-         if (location < VARYING_SLOT_VAR0 || location >= VARYING_SLOT_VAR0 + 32)
+         if (location < VARYING_SLOT_VAR0 || location >= VARYING_SLOT_VAR0 + 32) {
+            memset(map, 0, sizeof(*map));
             return false;
+         }
          uint8_t var = location - VARYING_SLOT_VAR0;
          unsigned j;
          for (j = 0; j < map->count && map->location[j] != var; ++j);
          if (j == map->count) {
-            if (map->count == HK_MAX_PER_VERTEX_COPIES)
+            if (map->count == HK_MAX_PER_VERTEX_COPIES) {
+               memset(map, 0, sizeof(*map));
                return false;
+            }
             map->location[map->count++] = var;
          }
       }
@@ -366,8 +372,10 @@ hk_apple9_lower_per_vertex_copies(nir_shader *fs, uint64_t producer_outputs,
       while (next >= 2 &&
              (used & BITFIELD64_RANGE(VARYING_SLOT_VAR0 + next - 2, 3)))
          --next;
-      if (next < 2)
+      if (next < 2) {
+         memset(map, 0, sizeof(*map));
          return false;
+      }
       map->copy_base[j] = VARYING_SLOT_VAR0 + next - 2;
       used |= BITFIELD64_RANGE(VARYING_SLOT_VAR0 + next - 2, 3);
       next -= 3;

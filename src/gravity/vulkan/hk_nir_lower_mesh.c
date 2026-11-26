@@ -270,9 +270,17 @@ hk_lower_mesh_intrinsic(nir_builder *b, nir_intrinsic_instr *intr, void *data)
       nir_push_if(b, nir_ieq_imm(b, nir_load_local_invocation_index(b), 0));
       nir_store_global(b, counts, state->group, .align_mul = 16,
                        .write_mask = 0x3);
-      hk_mesh_count(b, state->params,
-                    offsetof(struct libagx_mesh_params, mesh_primitives),
-                    nir_channel(b, counts, 1));
+      if (!(state->info->primitive_slots & VARYING_BIT_CULL_PRIMITIVE)) {
+         hk_mesh_count(b, state->params,
+                       offsetof(struct libagx_mesh_params, mesh_primitives),
+                       nir_channel(b, counts, 1));
+         hk_mesh_count(b, state->params,
+                       offsetof(struct libagx_mesh_params, clip_invocations),
+                       nir_channel(b, counts, 1));
+         hk_mesh_count(b, state->params,
+                       offsetof(struct libagx_mesh_params, clip_primitives),
+                       nir_channel(b, counts, 1));
+      }
       nir_pop_if(b, NULL);
       nir_instr_remove(&intr->instr);
       return true;
@@ -536,8 +544,53 @@ hk_nir_lower_mesh_main(nir_shader *nir, const struct hk_mesh_info *info)
                .memory_modes = nir_var_mem_global);
    nir_progress(true, impl, nir_metadata_none);
 
+   if (info->primitive_slots & VARYING_BIT_CULL_PRIMITIVE)
+      NIR_PASS(_, nir, nir_lower_returns);
+
    nir_shader_intrinsics_pass(nir, hk_lower_mesh_intrinsic, nir_metadata_none,
                               &state);
+
+   if (info->primitive_slots & VARYING_BIT_CULL_PRIMITIVE) {
+      b = nir_builder_at(nir_after_impl(impl));
+      nir_barrier(&b, .execution_scope = SCOPE_WORKGROUP,
+                  .memory_scope = SCOPE_WORKGROUP,
+                  .memory_semantics = NIR_MEMORY_ACQ_REL,
+                  .memory_modes = nir_var_mem_global);
+      nir_push_if(&b, nir_ieq_imm(&b, nir_load_local_invocation_index(&b), 0));
+      nir_def *prim_count = nir_umin_imm(
+         &b, nir_load_global(&b, 1, 32, nir_iadd_imm(&b, state.group, 4),
+                             .align_mul = 4),
+         info->max_primitives);
+      nir_variable *idx = nir_local_variable_create(impl, glsl_uint_type(), "p");
+      nir_variable *surv = nir_local_variable_create(impl, glsl_uint_type(), "s");
+      nir_store_var(&b, idx, nir_imm_int(&b, 0), 1);
+      nir_store_var(&b, surv, nir_imm_int(&b, 0), 1);
+      nir_push_loop(&b);
+      nir_def *p = nir_load_var(&b, idx);
+      nir_push_if(&b, nir_uge(&b, p, prim_count));
+      nir_jump(&b, nir_jump_break);
+      nir_pop_if(&b, NULL);
+      nir_def *cull_addr = hk_mesh_slot(&b, info, state.group, true, p,
+                                        VARYING_SLOT_CULL_PRIMITIVE, NULL);
+      nir_def *culled = nir_load_global(&b, 1, 32, cull_addr, .align_mul = 4);
+      nir_def *keep = nir_b2i32(&b, nir_ieq_imm(&b, culled, 0));
+      nir_store_var(&b, surv, nir_iadd(&b, nir_load_var(&b, surv), keep), 1);
+      nir_store_var(&b, idx, nir_iadd_imm(&b, p, 1), 1);
+      nir_pop_loop(&b, NULL);
+      nir_def *surviving = nir_load_var(&b, surv);
+      hk_mesh_count(&b, params,
+                    offsetof(struct libagx_mesh_params, mesh_primitives),
+                    surviving);
+      hk_mesh_count(&b, params,
+                    offsetof(struct libagx_mesh_params, clip_invocations),
+                    surviving);
+      hk_mesh_count(&b, params,
+                    offsetof(struct libagx_mesh_params, clip_primitives),
+                    surviving);
+      nir_pop_if(&b, NULL);
+      nir_progress(true, impl, nir_metadata_none);
+      NIR_PASS(_, nir, nir_lower_vars_to_ssa);
+   }
 }
 
 static bool

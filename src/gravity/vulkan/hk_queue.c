@@ -1301,8 +1301,10 @@ queue_submit(struct hk_device *dev, struct hk_queue *queue,
       return result;
    }
 
+   const uint64_t pending_empty_wait = queue->empty_wait_timeline;
    STACK_ARRAY(struct drm_asahi_sync, syncs,
-               submit->wait_count + submit->signal_count + 1);
+               submit->wait_count + (pending_empty_wait ? 1 : 0) +
+               submit->signal_count + 1);
    if (!syncs) {
       hk_feedback_plan_fini(&fb_plan);
       hk_feedback_device_invalidate_all(dev);
@@ -1310,6 +1312,15 @@ queue_submit(struct hk_device *dev, struct hk_queue *queue,
    }
    unsigned wait_count =
       hk_fill_submit_wait_syncs(syncs, submit->waits, submit->wait_count);
+   if (pending_empty_wait) {
+      /* Preserve pending non-NONE empty-submit wait dependencies across both
+       * VDM and CDM engines before advancing queue->drm.timeline_value. */
+      syncs[wait_count++] = (struct drm_asahi_sync){
+         .sync_type = DRM_ASAHI_SYNC_TIMELINE_SYNCOBJ,
+         .handle = queue->drm.syncobj,
+         .timeline_value = pending_empty_wait,
+      };
+   }
 
    /* Now setup the command structs */
    struct util_dynarray payload = UTIL_DYNARRAY_INIT;
@@ -1591,15 +1602,24 @@ queue_submit(struct hk_device *dev, struct hk_queue *queue,
    util_dynarray_fini(&payload);
    STACK_ARRAY_FINISH(syncs);
    if (result == VK_SUCCESS) {
+      if (pending_empty_wait)
+         queue->empty_wait_timeline = 0;
       if (vdm_waited_cdm != HK_SYNC_NONE) {
          queue->cdm_has_unjoined_wait = false;
       } else if (nr_cdm > 0 && nr_vdm == 0) {
-         for (unsigned w = 0; w < submit->wait_count; ++w) {
-            unsigned dst_stages =
-               hk_sync_stage_mask(submit->waits[w].stage_mask, false);
-            if (dst_stages & ~(HK_SYNC_COMPUTE | HK_SYNC_DISPATCH_INDIRECT)) {
-               queue->cdm_has_unjoined_wait = true;
-               break;
+         if (pending_empty_wait) {
+            /* A pending empty-submit wait was imported onto this CDM-only
+             * submit; keep the next VDM-only submit ordered after CDM so the
+             * wait is not lost across separate compute and graphics submits. */
+            queue->cdm_has_unjoined_wait = true;
+         } else {
+            for (unsigned w = 0; w < submit->wait_count; ++w) {
+               unsigned dst_stages =
+                  hk_sync_stage_mask(submit->waits[w].stage_mask, false);
+               if (dst_stages & ~(HK_SYNC_COMPUTE | HK_SYNC_DISPATCH_INDIRECT)) {
+                  queue->cdm_has_unjoined_wait = true;
+                  break;
+               }
             }
          }
       }
