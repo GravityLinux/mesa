@@ -74,6 +74,8 @@ bool hk_apple9_compile_tes_mesh_program(
 struct hk_tess_fused_options {
    struct agx_apple9_vertex_layout vertex;
    uint32_t max_payload_bytes;
+   /* Static patchControlPoints (1..32), or 0 when dynamic. */
+   uint8_t input_patch_size;
    bool fs_reads_clip_distance;
    bool fs_reads_primitive_id;
    bool has_fs_inputs_mask;
@@ -928,6 +930,9 @@ struct hk_apple9_graphics_key {
    bool native_tess_fused;
    /* Pipeline compiles for a multiview render pass (viewMask != 0). */
    bool is_multiview;
+   /* Static VkPipelineTessellationStateCreateInfo::patchControlPoints (1..32),
+    * or 0 when VK_DYNAMIC_STATE_PATCH_CONTROL_POINTS_EXT is active / unknown. */
+   uint8_t static_patch_control_points;
    /* Independently keyed stage admission; never implied by a native mesh. */
    uint8_t native_stages;
 };

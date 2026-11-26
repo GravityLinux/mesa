@@ -1978,6 +1978,7 @@ hk_apple9_native_tess_fused_check(struct hk_device *dev,
    struct hk_tess_fused_options opts = {
       .vertex = key->vertex,
       .max_payload_bytes = AGX_NATIVE_OBJECT_MP_PAYLOAD_BYTES,
+      .input_patch_size = key->static_patch_control_points,
       .fs_reads_clip_distance = key->fs_reads_clip_distance,
       .fs_reads_primitive_id = key->fs_reads_primitive_id || !has_fs_mask,
       .has_fs_inputs_mask = has_fs_mask,
@@ -2354,6 +2355,12 @@ hk_apple9_graphics_key(struct hk_apple9_graphics_key *key,
    key->is_library =
       !!(state->pipeline_flags & VK_PIPELINE_CREATE_2_LIBRARY_BIT_KHR);
    key->is_multiview = state->mv && state->mv->view_mask != 0;
+   if (!key->is_library && state->ts &&
+       !BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_TS_PATCH_CONTROL_POINTS) &&
+       state->ts->patch_control_points >= 1 &&
+       state->ts->patch_control_points <= 32) {
+      key->static_patch_control_points = state->ts->patch_control_points;
+   }
    if (state->cal) {
       for (unsigned rt = 0; rt < ARRAY_SIZE(key->color_map); ++rt)
          key->color_map[rt] = state->cal->color_map[rt];
@@ -3194,6 +3201,7 @@ hk_apple9_compile_graphics_path(struct hk_device *dev, uint32_t count,
                   struct hk_tess_fused_options tess_opts = {
                      .vertex = key.vertex,
                      .max_payload_bytes = AGX_NATIVE_OBJECT_MP_PAYLOAD_BYTES,
+                     .input_patch_size = key.static_patch_control_points,
                      .fs_reads_clip_distance = key.fs_reads_clip_distance,
                      .fs_reads_primitive_id =
                         key.fs_reads_primitive_id || !has_fs_var_read_mask,

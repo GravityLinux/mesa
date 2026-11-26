@@ -2339,12 +2339,19 @@ nir_seg_count_from_factor(nir_builder *b, nir_def *clamped,
    return odd ? nir_iadd_imm(b, r, -1) : r;
 }
 
+/* Exact ceil(num / div) for bounded tessellation counts (num + div - 1 <= 8192,
+ * div in [1..64]): 2-instruction multiply-shift instead of general integer div. */
 static nir_def *
 nir_div_round_up_imm(nir_builder *b, nir_def *num, unsigned div)
 {
+   assert(div >= 1 && div <= 64);
    if (div == 1)
       return num;
-   return nir_udiv_imm(b, nir_iadd_imm(b, num, div - 1), div);
+   nir_def *x = nir_iadd_imm(b, num, div - 1);
+   if (util_is_power_of_two_nonzero(div))
+      return nir_ushr_imm(b, x, util_logbase2(div));
+   unsigned magic = ((1u << 19) + div - 1u) / div;
+   return nir_ushr_imm(b, nir_imul_imm(b, x, magic), 19);
 }
 
 /* =========================================================================
@@ -2931,6 +2938,338 @@ analyze_tcs_passthrough(const nir_shader *vs_source, const nir_shader *vs,
 }
 
 /* =========================================================================
+ * Shared IO Vectorization & Constant Small-Divisor Helpers
+ * ========================================================================= */
+
+/* Exact unsigned div/mod by small compile-time constant c in [1..32] for
+ * dividends v < 1024 (workgroup lane / K*pcp / max_cps indices). */
+static void
+nir_udiv_umod_small_const(nir_builder *b, nir_def *v, unsigned c,
+                          nir_def **out_q, nir_def **out_r)
+{
+   assert(c >= 1 && c <= 32);
+   if (c == 1) {
+      *out_q = v;
+      *out_r = nir_imm_int(b, 0);
+      return;
+   }
+   if (util_is_power_of_two_nonzero(c)) {
+      unsigned shift = util_logbase2(c);
+      *out_q = nir_ushr_imm(b, v, shift);
+      *out_r = nir_iand_imm(b, v, c - 1);
+      return;
+   }
+   unsigned magic = (65536u + c - 1u) / c;
+   nir_def *q = nir_ushr_imm(b, nir_imul_imm(b, v, magic), 16);
+   *out_q = q;
+   *out_r = nir_isub(b, v, nir_imul_imm(b, q, c));
+}
+
+static unsigned
+tess_pot_align(unsigned val)
+{
+   if (!val)
+      return 16u;
+   unsigned a = val & -val;
+   return MIN2(a, 16u);
+}
+
+static nir_def *
+emit_tess_mem_load(nir_builder *b, nir_def *base, const unsigned *offs,
+                   unsigned num, bool is_shared, unsigned base_align)
+{
+   assert(num >= 1 && num <= 4);
+   nir_def *comps[4] = {NULL};
+   for (unsigned i = 0; i < num;) {
+      unsigned run = 1;
+      while (i + run < num && offs[i + run] == offs[i] + run * 4u)
+         run++;
+      unsigned w = run;
+      unsigned amul = is_shared ? base_align : 4u;
+      unsigned aoff = is_shared ? (offs[i] & (amul - 1u)) : 0u;
+      if (is_shared) {
+         unsigned eff = nir_combined_align(amul, aoff);
+         if (w >= 4 && eff >= 16)
+            w = 4;
+         else if (w >= 3 && eff >= 16)
+            w = 3;
+         else if (w >= 2 && eff >= 8)
+            w = 2;
+         else
+            w = 1;
+      }
+      nir_def *addr = base ? (offs[i] ? nir_iadd_imm(b, base, offs[i]) : base)
+                           : nir_imm_int(b, offs[i]);
+      nir_def *v = is_shared
+                      ? nir_load_shared(b, w, 32, addr, .align_mul = amul,
+                                        .align_offset = aoff)
+                      : nir_load_task_payload(b, w, 32, addr, .align_mul = 4);
+      for (unsigned k = 0; k < w; ++k)
+         comps[i + k] = w == 1 ? v : nir_channel(b, v, k);
+      i += w;
+   }
+   return num == 1 ? comps[0] : nir_vec(b, comps, num);
+}
+
+static void
+emit_tess_mem_store(nir_builder *b, nir_def *base, nir_def **vals,
+                    const unsigned *offs, unsigned count, bool is_shared,
+                    unsigned base_align)
+{
+   for (unsigned i = 0; i < count;) {
+      unsigned run = 1;
+      while (i + run < count && run < 4 && offs[i + run] == offs[i] + run * 4u)
+         run++;
+      unsigned w = run;
+      unsigned amul = is_shared ? base_align : 4u;
+      unsigned aoff = is_shared ? (offs[i] & (amul - 1u)) : 0u;
+      if (is_shared) {
+         unsigned eff = nir_combined_align(amul, aoff);
+         if (w >= 4 && eff >= 16)
+            w = 4;
+         else if (w >= 3 && eff >= 16)
+            w = 3;
+         else if (w >= 2 && eff >= 8)
+            w = 2;
+         else
+            w = 1;
+      }
+      nir_def *addr = base ? (offs[i] ? nir_iadd_imm(b, base, offs[i]) : base)
+                           : nir_imm_int(b, offs[i]);
+      nir_def *vec = w == 1 ? vals[i] : nir_vec(b, &vals[i], w);
+      if (is_shared) {
+         nir_store_shared(b, vec, addr, .align_mul = amul, .align_offset = aoff,
+                          .write_mask = nir_component_mask(w));
+      } else {
+         nir_store_task_payload(b, vec, addr, .align_mul = 4,
+                                .write_mask = nir_component_mask(w));
+      }
+      i += w;
+   }
+}
+
+static void
+emit_shm_zero_vec4(nir_builder *b, nir_function_impl *impl, nir_def *lane,
+                   unsigned base_off_B, unsigned size_B)
+{
+   assert((base_off_B & 15u) == 0 && (size_B & 15u) == 0);
+   unsigned n_vec4 = size_B / 16u;
+   if (!n_vec4)
+      return;
+   nir_def *zero4 = nir_imm_ivec4(b, 0, 0, 0, 0);
+   unsigned iters = DIV_ROUND_UP(n_vec4, 32u);
+   if (iters <= 2u) {
+      for (unsigned it = 0; it < iters; ++it) {
+         nir_def *q = it ? nir_iadd_imm(b, lane, it * 32u) : lane;
+         nir_push_if(b, nir_ult_imm(b, q, n_vec4));
+         nir_def *off =
+            base_off_B ? nir_iadd_imm(b, nir_ishl_imm(b, q, 4), base_off_B)
+                       : nir_ishl_imm(b, q, 4);
+         nir_store_shared(b, zero4, off, .align_mul = 16, .write_mask = 15);
+         nir_pop_if(b, NULL);
+      }
+   } else {
+      nir_variable *q_v =
+         nir_local_variable_create(impl, glsl_uint_type(), "ft_z4_q");
+      nir_store_var(b, q_v, lane, 1);
+      nir_loop *loop = nir_push_loop(b);
+      loop->control = nir_loop_control_dont_unroll;
+      {
+         nir_def *q = nir_load_var(b, q_v);
+         nir_push_if(b, nir_uge_imm(b, q, n_vec4));
+         nir_jump(b, nir_jump_break);
+         nir_pop_if(b, NULL);
+         nir_def *off =
+            base_off_B ? nir_iadd_imm(b, nir_ishl_imm(b, q, 4), base_off_B)
+                       : nir_ishl_imm(b, q, 4);
+         nir_store_shared(b, zero4, off, .align_mul = 16, .write_mask = 15);
+         nir_store_var(b, q_v, nir_iadd_imm(b, q, 32), 1);
+      }
+      nir_pop_loop(b, loop);
+   }
+}
+
+static void
+emit_shm_to_payload_copy(nir_builder *b, nir_function_impl *impl, nir_def *lane,
+                         nir_def *src_base, nir_def *dst_base,
+                         unsigned copy_bytes, unsigned src_align)
+{
+   assert((copy_bytes & 3u) == 0);
+   unsigned n_vec4 = src_align >= 16u ? copy_bytes / 16u : 0u;
+   unsigned rem_off = n_vec4 * 16u;
+   if (n_vec4 > 0) {
+      unsigned iters = DIV_ROUND_UP(n_vec4, 32u);
+      if (iters <= 2u) {
+         for (unsigned it = 0; it < iters; ++it) {
+            nir_def *q = it ? nir_iadd_imm(b, lane, it * 32u) : lane;
+            nir_push_if(b, nir_ult_imm(b, q, n_vec4));
+            nir_def *off = nir_ishl_imm(b, q, 4);
+            nir_def *v = nir_load_shared(b, 4, 32, nir_iadd(b, src_base, off),
+                                         .align_mul = 16);
+            nir_store_task_payload(b, v, nir_iadd(b, dst_base, off),
+                                   .align_mul = 4, .write_mask = 15);
+            nir_pop_if(b, NULL);
+         }
+      } else {
+         nir_variable *q_v =
+            nir_local_variable_create(impl, glsl_uint_type(), "ft_cp_q4");
+         nir_store_var(b, q_v, lane, 1);
+         nir_loop *loop = nir_push_loop(b);
+         loop->control = nir_loop_control_dont_unroll;
+         {
+            nir_def *q = nir_load_var(b, q_v);
+            nir_push_if(b, nir_uge_imm(b, q, n_vec4));
+            nir_jump(b, nir_jump_break);
+            nir_pop_if(b, NULL);
+            nir_def *off = nir_ishl_imm(b, q, 4);
+            nir_def *v = nir_load_shared(b, 4, 32, nir_iadd(b, src_base, off),
+                                         .align_mul = 16);
+            nir_store_task_payload(b, v, nir_iadd(b, dst_base, off),
+                                   .align_mul = 4, .write_mask = 15);
+            nir_store_var(b, q_v, nir_iadd_imm(b, q, 32), 1);
+         }
+         nir_pop_loop(b, loop);
+      }
+   }
+
+   unsigned rem_bytes = copy_bytes - rem_off;
+   if (rem_bytes == 0)
+      return;
+
+   if (src_align >= 16u && (rem_bytes == 12u || rem_bytes == 8u)) {
+      unsigned w = rem_bytes / 4u;
+      nir_push_if(b, nir_ieq_imm(b, lane, 0));
+      nir_def *src_a = rem_off ? nir_iadd_imm(b, src_base, rem_off) : src_base;
+      nir_def *dst_a = rem_off ? nir_iadd_imm(b, dst_base, rem_off) : dst_base;
+      nir_def *v = nir_load_shared(b, w, 32, src_a, .align_mul = 16);
+      nir_store_task_payload(b, v, dst_a, .align_mul = 4,
+                             .write_mask = nir_component_mask(w));
+      nir_pop_if(b, NULL);
+      return;
+   }
+
+   if (src_align >= 8u && rem_bytes >= 8u && n_vec4 == 0) {
+      unsigned n_vec2 = rem_bytes / 8u;
+      unsigned iters = DIV_ROUND_UP(n_vec2, 32u);
+      if (iters <= 2u) {
+         for (unsigned it = 0; it < iters; ++it) {
+            nir_def *q = it ? nir_iadd_imm(b, lane, it * 32u) : lane;
+            nir_push_if(b, nir_ult_imm(b, q, n_vec2));
+            nir_def *off = nir_ishl_imm(b, q, 3);
+            nir_def *v = nir_load_shared(b, 2, 32, nir_iadd(b, src_base, off),
+                                         .align_mul = 8);
+            nir_store_task_payload(b, v, nir_iadd(b, dst_base, off),
+                                   .align_mul = 4, .write_mask = 3);
+            nir_pop_if(b, NULL);
+         }
+      } else {
+         nir_variable *q_v =
+            nir_local_variable_create(impl, glsl_uint_type(), "ft_cp_q2");
+         nir_store_var(b, q_v, lane, 1);
+         nir_loop *loop = nir_push_loop(b);
+         loop->control = nir_loop_control_dont_unroll;
+         {
+            nir_def *q = nir_load_var(b, q_v);
+            nir_push_if(b, nir_uge_imm(b, q, n_vec2));
+            nir_jump(b, nir_jump_break);
+            nir_pop_if(b, NULL);
+            nir_def *off = nir_ishl_imm(b, q, 3);
+            nir_def *v = nir_load_shared(b, 2, 32, nir_iadd(b, src_base, off),
+                                         .align_mul = 8);
+            nir_store_task_payload(b, v, nir_iadd(b, dst_base, off),
+                                   .align_mul = 4, .write_mask = 3);
+            nir_store_var(b, q_v, nir_iadd_imm(b, q, 32), 1);
+         }
+         nir_pop_loop(b, loop);
+      }
+      rem_off += n_vec2 * 8u;
+      rem_bytes = copy_bytes - rem_off;
+   }
+
+   if (rem_bytes == 0)
+      return;
+
+   unsigned n_words = rem_bytes / 4u;
+   unsigned iters = DIV_ROUND_UP(n_words, 32u);
+   if (iters <= 2u) {
+      for (unsigned it = 0; it < iters; ++it) {
+         nir_def *w = it ? nir_iadd_imm(b, lane, it * 32u) : lane;
+         nir_push_if(b, nir_ult_imm(b, w, n_words));
+         nir_def *off =
+            rem_off ? nir_iadd_imm(b, nir_ishl_imm(b, w, 2), rem_off)
+                    : nir_ishl_imm(b, w, 2);
+         nir_def *v = nir_load_shared(b, 1, 32, nir_iadd(b, src_base, off),
+                                      .align_mul = 4);
+         nir_store_task_payload(b, v, nir_iadd(b, dst_base, off),
+                                .align_mul = 4, .write_mask = 1);
+         nir_pop_if(b, NULL);
+      }
+   } else {
+      nir_variable *w_v =
+         nir_local_variable_create(impl, glsl_uint_type(), "ft_cp_w");
+      nir_store_var(b, w_v, lane, 1);
+      nir_loop *loop = nir_push_loop(b);
+      loop->control = nir_loop_control_dont_unroll;
+      {
+         nir_def *w = nir_load_var(b, w_v);
+         nir_push_if(b, nir_uge_imm(b, w, n_words));
+         nir_jump(b, nir_jump_break);
+         nir_pop_if(b, NULL);
+         nir_def *off =
+            rem_off ? nir_iadd_imm(b, nir_ishl_imm(b, w, 2), rem_off)
+                    : nir_ishl_imm(b, w, 2);
+         nir_def *v = nir_load_shared(b, 1, 32, nir_iadd(b, src_base, off),
+                                      .align_mul = 4);
+         nir_store_task_payload(b, v, nir_iadd(b, dst_base, off),
+                                .align_mul = 4, .write_mask = 1);
+         nir_store_var(b, w_v, nir_iadd_imm(b, w, 32), 1);
+      }
+      nir_pop_loop(b, loop);
+   }
+}
+
+static bool
+tess_mem_vectorize_cb(unsigned align_mul, unsigned align_offset,
+                      unsigned bit_size, unsigned num_components,
+                      int64_t hole_size, nir_intrinsic_instr *low,
+                      nir_intrinsic_instr *high, void *data)
+{
+   if (hole_size != 0 || bit_size != 32 || num_components < 2 ||
+       num_components > 4)
+      return false;
+   unsigned align = nir_combined_align(align_mul, align_offset);
+   if (low->intrinsic == nir_intrinsic_load_shared ||
+       low->intrinsic == nir_intrinsic_store_shared) {
+      unsigned req = num_components == 2 ? 8 : 16;
+      return align >= req;
+   }
+   return align >= 4;
+}
+
+/* Vectorize task_payload and shared loads/stores BEFORE agx_nir_lower_apple9_mesh
+ * wraps 32-bit payload offsets in u2u64 (which would otherwise block merging
+ * pre-scalarized DXVK/SPIR-V TES payload reads into vec2/vec3/vec4). */
+static void
+tess_opt_vectorize_io(nir_shader *nir)
+{
+   if (nir->options)
+      NIR_PASS(_, nir, nir_opt_algebraic);
+   NIR_PASS(_, nir, nir_opt_constant_folding);
+   NIR_PASS(_, nir, nir_opt_copy_prop);
+   NIR_PASS(_, nir, nir_opt_cse);
+   NIR_PASS(_, nir, nir_opt_dce);
+   const nir_load_store_vectorize_options vec_opts = {
+      .modes = nir_var_mem_task_payload | nir_var_mem_shared,
+      .callback = tess_mem_vectorize_cb,
+   };
+   if (nir_opt_load_store_vectorize(nir, &vec_opts)) {
+      NIR_PASS(_, nir, nir_opt_copy_prop);
+      NIR_PASS(_, nir, nir_opt_cse);
+      NIR_PASS(_, nir, nir_opt_dce);
+   }
+}
+
+/* =========================================================================
  * Part 1: Synthesize OBJECT(VS + TCS) NIR Shader
  * ========================================================================= */
 
@@ -2943,6 +3282,7 @@ struct tcs_lower_state {
    unsigned max_input_pcp;
    bool tcs_to_shm;
    unsigned tcs_shm_off_B;
+   unsigned tcs_shm_stride_B;
    nir_def *inv_id;
    nir_def *patch_local; /* NULL for K=1 */
    nir_def *patch_id;
@@ -2986,12 +3326,13 @@ lower_tcs_intr(nir_builder *b, nir_intrinsic_instr *intr, void *data)
             : vidx;
       nir_def *vbase = nir_iadd_imm(
          b, nir_imul_imm(b, vslot, s->vs_stride_B), s->vs_shm_off_B);
-      nir_def *comps[4];
-      for (unsigned i = 0; i < num; ++i) {
-         nir_def *off = nir_iadd_imm(b, vbase, s->vs_shm_off[loc][comp + i]);
-         comps[i] = nir_load_shared(b, 1, 32, off, .align_mul = 4);
-      }
-      nir_def_replace(&intr->def, nir_vec(b, comps, num));
+      unsigned offs[4];
+      for (unsigned i = 0; i < num; ++i)
+         offs[i] = s->vs_shm_off[loc][comp + i];
+      unsigned base_align =
+         MIN2(tess_pot_align(s->vs_shm_off_B), tess_pot_align(s->vs_stride_B));
+      nir_def_replace(&intr->def, emit_tess_mem_load(b, vbase, offs, num, true,
+                                                     base_align));
       return true;
    }
    case nir_intrinsic_store_per_vertex_output: {
@@ -3000,31 +3341,43 @@ lower_tcs_intr(nir_builder *b, nir_intrinsic_instr *intr, void *data)
       unsigned comp = nir_intrinsic_component(intr);
       unsigned wmask = nir_intrinsic_write_mask(intr);
       if (s->pl->mp_tier != 2 && loc < VARYING_SLOT_MAX && s->pl->pv_mask[loc]) {
-         nir_def *vidx =
-            nir_umin(b, intr->src[1].ssa, nir_imm_int(b, s->pl->out_v - 1));
-         nir_def *vbase;
-         if (s->tcs_to_shm) {
-            nir_def *pbase =
-               s->patch_local
-                  ? nir_iadd_imm(b, nir_imul_imm(b, s->patch_local, s->pl->tcs_copy_B),
-                                 s->tcs_shm_off_B)
-                  : nir_imm_int(b, s->tcs_shm_off_B);
-            vbase = nir_iadd(b, pbase, nir_imul_imm(b, vidx, s->pl->pv_stride_B));
-         } else {
-            vbase = nir_iadd_imm(b, nir_imul_imm(b, vidx, s->pl->pv_stride_B),
-                                 HK_TESS_PAYLOAD_HEADER_B);
-         }
+         nir_def *vals[4];
+         unsigned offs[4];
+         unsigned n = 0;
          u_foreach_bit(i, wmask) {
             unsigned c = comp + i;
             if (!(s->pl->pv_mask[loc] & BITFIELD_BIT(c)))
                continue;
-            nir_def *off = nir_iadd_imm(b, vbase, s->pl->pv_off[loc][c]);
-            if (s->tcs_to_shm)
-               nir_store_shared(b, nir_channel(b, intr->src[0].ssa, i), off,
-                                .align_mul = 4, .write_mask = 1);
-            else
-               nir_store_task_payload(b, nir_channel(b, intr->src[0].ssa, i), off,
-                                      .align_mul = 4, .write_mask = 1);
+            vals[n] = nir_channel(b, intr->src[0].ssa, i);
+            offs[n] = s->pl->pv_off[loc][c];
+            n++;
+         }
+         if (n > 0) {
+            nir_def *vidx =
+               nir_umin(b, intr->src[1].ssa, nir_imm_int(b, s->pl->out_v - 1));
+            nir_def *vbase;
+            unsigned base_align = 4;
+            if (s->tcs_to_shm) {
+               nir_def *pbase =
+                  s->patch_local
+                     ? nir_iadd_imm(b,
+                                    nir_imul_imm(b, s->patch_local,
+                                                 s->tcs_shm_stride_B),
+                                    s->tcs_shm_off_B)
+                     : nir_imm_int(b, s->tcs_shm_off_B);
+               vbase = nir_iadd(b, pbase, nir_imul_imm(b, vidx, s->pl->pv_stride_B));
+               unsigned patch_align =
+                  s->patch_local
+                     ? MIN2(tess_pot_align(s->tcs_shm_off_B),
+                            tess_pot_align(s->tcs_shm_stride_B))
+                     : tess_pot_align(s->tcs_shm_off_B);
+               base_align = MIN2(patch_align, tess_pot_align(s->pl->pv_stride_B));
+            } else {
+               vbase = nir_iadd_imm(b, nir_imul_imm(b, vidx, s->pl->pv_stride_B),
+                                    HK_TESS_PAYLOAD_HEADER_B);
+            }
+            emit_tess_mem_store(b, vbase, vals, offs, n, s->tcs_to_shm,
+                                base_align);
          }
       }
       nir_instr_remove(&intr->instr);
@@ -3039,42 +3392,61 @@ lower_tcs_intr(nir_builder *b, nir_intrinsic_instr *intr, void *data)
           loc == VARYING_SLOT_TESS_LEVEL_INNER) {
          unsigned base_idx = loc == VARYING_SLOT_TESS_LEVEL_INNER ? 4 : 0;
          unsigned max_c = loc == VARYING_SLOT_TESS_LEVEL_INNER ? 2 : 4;
-         nir_def *lbase = s->patch_local
-                             ? nir_imul_imm(b, s->patch_local, HK_TESS_SHM_LEVELS_B)
-                             : nir_imm_int(b, 0);
+         nir_def *vals[4];
+         unsigned offs[4];
+         unsigned n = 0;
          u_foreach_bit(i, wmask) {
             unsigned c = comp + i;
             if (c >= max_c)
                continue;
-            nir_store_shared(b, nir_channel(b, intr->src[0].ssa, i),
-                             nir_iadd_imm(b, lbase, (base_idx + c) * 4),
-                             .align_mul = 4, .write_mask = 1);
+            vals[n] = nir_channel(b, intr->src[0].ssa, i);
+            offs[n] = (base_idx + c) * 4u;
+            n++;
+         }
+         if (n > 0) {
+            nir_def *lbase =
+               s->patch_local
+                  ? nir_imul_imm(b, s->patch_local, HK_TESS_SHM_LEVELS_B)
+                  : NULL;
+            unsigned l_align =
+               s->patch_local ? tess_pot_align(HK_TESS_SHM_LEVELS_B) : 16u;
+            emit_tess_mem_store(b, lbase, vals, offs, n, true, l_align);
          }
       } else if (s->pl->mp_tier != 2 && loc >= VARYING_SLOT_PATCH0 &&
                  loc < VARYING_SLOT_PATCH0 + 32) {
          unsigned p = loc - VARYING_SLOT_PATCH0;
-         nir_def *pbase = NULL;
-         if (s->tcs_to_shm) {
-            pbase =
-               s->patch_local
-                  ? nir_iadd_imm(b, nir_imul_imm(b, s->patch_local, s->pl->tcs_copy_B),
-                                 s->tcs_shm_off_B)
-                  : nir_imm_int(b, s->tcs_shm_off_B);
-         }
+         nir_def *vals[4];
+         unsigned offs[4];
+         unsigned n = 0;
          u_foreach_bit(i, wmask) {
             unsigned c = comp + i;
             if (!(s->pl->pc_mask[p] & BITFIELD_BIT(c)))
                continue;
+            vals[n] = nir_channel(b, intr->src[0].ssa, i);
+            offs[n] = s->tcs_to_shm
+                         ? (s->pl->pc_off[p][c] - HK_TESS_PAYLOAD_HEADER_B)
+                         : s->pl->pc_off[p][c];
+            n++;
+         }
+         if (n > 0) {
+            nir_def *pbase = NULL;
+            unsigned base_align = 4;
             if (s->tcs_to_shm) {
-               unsigned rel = s->pl->pc_off[p][c] - HK_TESS_PAYLOAD_HEADER_B;
-               nir_store_shared(b, nir_channel(b, intr->src[0].ssa, i),
-                                nir_iadd_imm(b, pbase, rel), .align_mul = 4,
-                                .write_mask = 1);
-            } else {
-               nir_store_task_payload(b, nir_channel(b, intr->src[0].ssa, i),
-                                      nir_imm_int(b, s->pl->pc_off[p][c]),
-                                      .align_mul = 4, .write_mask = 1);
+               pbase =
+                  s->patch_local
+                     ? nir_iadd_imm(b,
+                                    nir_imul_imm(b, s->patch_local,
+                                                 s->tcs_shm_stride_B),
+                                    s->tcs_shm_off_B)
+                     : nir_imm_int(b, s->tcs_shm_off_B);
+               base_align =
+                  s->patch_local
+                     ? MIN2(tess_pot_align(s->tcs_shm_off_B),
+                            tess_pot_align(s->tcs_shm_stride_B))
+                     : tess_pot_align(s->tcs_shm_off_B);
             }
+            emit_tess_mem_store(b, pbase, vals, offs, n, s->tcs_to_shm,
+                                base_align);
          }
       }
       nir_instr_remove(&intr->instr);
@@ -3088,14 +3460,14 @@ lower_tcs_intr(nir_builder *b, nir_intrinsic_instr *intr, void *data)
       unsigned base_idx = loc == VARYING_SLOT_TESS_LEVEL_INNER ? 4 : 0;
       nir_def *lbase = s->patch_local
                           ? nir_imul_imm(b, s->patch_local, HK_TESS_SHM_LEVELS_B)
-                          : nir_imm_int(b, 0);
-      nir_def *comps[4];
-      for (unsigned i = 0; i < num; ++i) {
-         comps[i] = nir_load_shared(
-            b, 1, 32, nir_iadd_imm(b, lbase, (base_idx + comp + i) * 4),
-            .align_mul = 4);
-      }
-      nir_def_replace(&intr->def, nir_vec(b, comps, num));
+                          : NULL;
+      unsigned l_align =
+         s->patch_local ? tess_pot_align(HK_TESS_SHM_LEVELS_B) : 16u;
+      unsigned offs[4];
+      for (unsigned i = 0; i < num; ++i)
+         offs[i] = (base_idx + comp + i) * 4u;
+      nir_def_replace(&intr->def, emit_tess_mem_load(b, lbase, offs, num, true,
+                                                     l_align));
       return true;
    }
    case nir_intrinsic_barrier: {
@@ -3350,7 +3722,7 @@ build_object_shader(nir_shader *vs, nir_shader *tcs,
                     enum gl_tess_spacing spacing,
                     const struct tess_payload_layout *pl,
                     const struct tess_meshlet_shape *shape,
-                    const char **reason)
+                    unsigned static_input_patch_size, const char **reason)
 {
    /* Scan VS outputs actually read by TCS. */
    uint8_t vs_read_mask[VARYING_SLOT_MAX];
@@ -3367,10 +3739,20 @@ build_object_shader(nir_shader *vs, nir_shader *tcs,
       }
    }
 
+   const unsigned shm_levels_B = ALIGN_POT(HK_TESS_SHM_LEVELS_B, 16);
    const unsigned shm_limit =
       AGX_APPLE9_MAX_SHARED_BYTES - HK_APPLE9_NATIVE_GRID_ROOT - 16;
+   if (vs_any_read) {
+      unsigned vs16 = ALIGN_POT(vs_stride_B, 16);
+      unsigned vs8 = ALIGN_POT(vs_stride_B, 8);
+      unsigned tcs_need = ALIGN_POT(pl->tcs_copy_B, 16);
+      if (ALIGN_POT(shm_levels_B + 32u * vs16, 16) + tcs_need <= shm_limit)
+         vs_stride_B = vs16;
+      else if (ALIGN_POT(shm_levels_B + 32u * vs8, 16) + tcs_need <= shm_limit)
+         vs_stride_B = vs8;
+   }
    unsigned vs_shm_end =
-      ALIGN_POT(HK_TESS_SHM_LEVELS_B + 32u * vs_stride_B, 16);
+      ALIGN_POT(shm_levels_B + 32u * vs_stride_B, 16);
    if (vs_shm_end > shm_limit) {
       if (reason)
          *reason = "fused tess VS->TCS shared staging exceeds 32 KiB";
@@ -3381,8 +3763,9 @@ build_object_shader(nir_shader *vs, nir_shader *tcs,
    bool tcs_to_shm =
       pl->tcs_copy_B > 0 && ALIGN_POT(vs_shm_end + pl->tcs_copy_B, 16) <= shm_limit;
    unsigned tcs_shm_off_B = tcs_to_shm ? vs_shm_end : 0;
+   unsigned tcs_shm_size_B = tcs_to_shm ? ALIGN_POT(pl->tcs_copy_B, 16) : 0;
    unsigned shared_bytes =
-      tcs_to_shm ? ALIGN_POT(tcs_shm_off_B + pl->tcs_copy_B, 16) : vs_shm_end;
+      tcs_to_shm ? tcs_shm_off_B + tcs_shm_size_B : vs_shm_end;
 
    /* Prepare VS template for single-instance inlining into OBJECT. */
    nir_variable *vs_slot_vars[VARYING_SLOT_MAX] = {NULL};
@@ -3466,8 +3849,11 @@ build_object_shader(nir_shader *vs, nir_shader *tcs,
       &b, tp, offsetof(struct hk_apple9_fused_tess_params, index_buffer_size));
    nir_def *index_size_B = hk_nir_fused_param_u32(
       &b, tp, offsetof(struct hk_apple9_fused_tess_params, index_size_B));
-   nir_def *input_patch_size = hk_nir_fused_param_u32(
-      &b, tp, offsetof(struct hk_apple9_fused_tess_params, input_patch_size));
+   nir_def *input_patch_size =
+      static_input_patch_size
+         ? nir_imm_int(&b, static_input_patch_size)
+         : hk_nir_fused_param_u32(
+              &b, tp, offsetof(struct hk_apple9_fused_tess_params, input_patch_size));
    nir_def *first_vertex = hk_nir_fused_param_u32(
       &b, tp, offsetof(struct hk_apple9_fused_tess_params, first_vertex));
    nir_def *base_instance = hk_nir_fused_param_u32(
@@ -3491,37 +3877,39 @@ build_object_shader(nir_shader *vs, nir_shader *tcs,
    nir_def *instance_id =
       nir_iadd(&b, nir_channel(&b, wg, 2), first_instance_offset);
 
-   /* Zero-init shared tess_levels[0..5] in parallel across lanes 0..5. */
-   nir_push_if(&b, nir_ult_imm(&b, lane, 6));
-   nir_store_shared(&b, nir_imm_float(&b, 0.0f), nir_ishl_imm(&b, lane, 2),
-                    .align_mul = 4, .write_mask = 1);
-   nir_pop_if(&b, NULL);
+   /* Zero-init shared tess_levels[0..5] (padded to 32 B) with 2 vec4 stores. */
+   emit_shm_zero_vec4(&b, impl, lane, 0, shm_levels_B);
 
    /* Zero-init TCS output staging (in SHM when tcs_to_shm, else payload). */
    if (tcs_to_shm) {
-      unsigned n_words = pl->tcs_copy_B / 4u;
-      unsigned iters = DIV_ROUND_UP(n_words, 32u);
       nir_push_if(&b, patch_in_bounds);
-      for (unsigned it = 0; it < iters; ++it) {
-         nir_def *w = it ? nir_iadd_imm(&b, lane, it * 32u) : lane;
-         nir_push_if(&b, nir_ult_imm(&b, w, n_words));
-         nir_store_shared(&b, nir_imm_int(&b, 0),
-                          nir_iadd_imm(&b, nir_ishl_imm(&b, w, 2), tcs_shm_off_B),
-                          .align_mul = 4, .write_mask = 1);
-         nir_pop_if(&b, NULL);
-      }
+      emit_shm_zero_vec4(&b, impl, lane, tcs_shm_off_B, tcs_shm_size_B);
       nir_pop_if(&b, NULL);
    } else if (pl->tcs_copy_B > 0) {
-      unsigned body_end = HK_TESS_PAYLOAD_HEADER_B + pl->tcs_copy_B;
-      unsigned iters = DIV_ROUND_UP(pl->tcs_copy_B, 32u * 4u);
+      unsigned n_vec4 = pl->tcs_copy_B / 16u;
+      unsigned rem_off = n_vec4 * 16u;
+      unsigned rem_words = (pl->tcs_copy_B - rem_off) / 4u;
       nir_push_if(&b, patch_in_bounds);
-      for (unsigned it = 0; it < iters; ++it) {
-         nir_def *off =
+      if (n_vec4 > 0) {
+         nir_def *zero4 = nir_imm_ivec4(&b, 0, 0, 0, 0);
+         unsigned iters = DIV_ROUND_UP(n_vec4, 32u);
+         for (unsigned it = 0; it < iters; ++it) {
+            nir_def *q = it ? nir_iadd_imm(&b, lane, it * 32u) : lane;
+            nir_push_if(&b, nir_ult_imm(&b, q, n_vec4));
+            nir_store_task_payload(
+               &b, zero4,
+               nir_iadd_imm(&b, nir_ishl_imm(&b, q, 4), HK_TESS_PAYLOAD_HEADER_B),
+               .align_mul = 4, .write_mask = 15);
+            nir_pop_if(&b, NULL);
+         }
+      }
+      if (rem_words > 0) {
+         nir_push_if(&b, nir_ult_imm(&b, lane, rem_words));
+         nir_store_task_payload(
+            &b, nir_imm_int(&b, 0),
             nir_iadd_imm(&b, nir_ishl_imm(&b, lane, 2),
-                         HK_TESS_PAYLOAD_HEADER_B + it * 128u);
-         nir_push_if(&b, nir_ult_imm(&b, off, body_end));
-         nir_store_task_payload(&b, nir_imm_int(&b, 0), off, .align_mul = 4,
-                                .write_mask = 1);
+                         HK_TESS_PAYLOAD_HEADER_B + rem_off),
+            .align_mul = 4, .write_mask = 1);
          nir_pop_if(&b, NULL);
       }
       nir_pop_if(&b, NULL);
@@ -3584,16 +3972,22 @@ build_object_shader(nir_shader *vs, nir_shader *tcs,
 
          /* Store live VS outputs to threadgroup shared memory for TCS. */
          nir_def *vbase = nir_iadd_imm(
-            &b, nir_imul_imm(&b, lane, vs_stride_B), HK_TESS_SHM_LEVELS_B);
+            &b, nir_imul_imm(&b, lane, vs_stride_B), shm_levels_B);
+         unsigned vs_align =
+            MIN2(tess_pot_align(shm_levels_B), tess_pot_align(vs_stride_B));
          for (unsigned loc = 0; loc < VARYING_SLOT_MAX; ++loc) {
             if (!obj_vs_out[loc])
                continue;
             nir_def *val = nir_load_var(&b, obj_vs_out[loc]);
+            nir_def *vals[4];
+            unsigned offs[4];
+            unsigned n = 0;
             u_foreach_bit(c, vs_read_mask[loc]) {
-               nir_store_shared(&b, nir_channel(&b, val, c),
-                                nir_iadd_imm(&b, vbase, vs_shm_off[loc][c]),
-                                .align_mul = 4, .write_mask = 1);
+               vals[n] = nir_channel(&b, val, c);
+               offs[n] = vs_shm_off[loc][c];
+               n++;
             }
+            emit_tess_mem_store(&b, vbase, vals, offs, n, true, vs_align);
          }
       }
       nir_pop_if(&b, vs_active);
@@ -3636,10 +4030,11 @@ build_object_shader(nir_shader *vs, nir_shader *tcs,
       .vs_read_mask = vs_read_mask,
       .vs_shm_off = vs_shm_off,
       .vs_stride_B = vs_stride_B,
-      .vs_shm_off_B = HK_TESS_SHM_LEVELS_B,
+      .vs_shm_off_B = shm_levels_B,
       .max_input_pcp = 32,
       .tcs_to_shm = tcs_to_shm,
       .tcs_shm_off_B = tcs_shm_off_B,
+      .tcs_shm_stride_B = pl->tcs_copy_B,
       .inv_id = lane,
       .patch_local = NULL,
       .patch_id = patch_id,
@@ -3672,15 +4067,17 @@ build_object_shader(nir_shader *vs, nir_shader *tcs,
    lane0_if->control = nir_selection_control_dont_flatten;
    {
       const unsigned n_edges = domain == TESS_PRIMITIVE_QUADS ? 4 : 3;
-      nir_def *raw_out[4], *raw_in[2];
-      for (unsigned e = 0; e < 4; ++e) {
-         raw_out[e] = nir_load_shared(&b, 1, 32, nir_imm_int(&b, e * 4),
-                                      .align_mul = 4);
-      }
-      for (unsigned a = 0; a < 2; ++a) {
-         raw_in[a] = nir_load_shared(&b, 1, 32, nir_imm_int(&b, (4 + a) * 4),
-                                     .align_mul = 4);
-      }
+      nir_def *raw_out_v =
+         nir_load_shared(&b, 4, 32, nir_imm_int(&b, 0), .align_mul = 16);
+      nir_def *raw_in_v =
+         nir_load_shared(&b, 2, 32, nir_imm_int(&b, 16), .align_mul = 16);
+      nir_def *raw_out[4] = {
+         nir_channel(&b, raw_out_v, 0), nir_channel(&b, raw_out_v, 1),
+         nir_channel(&b, raw_out_v, 2), nir_channel(&b, raw_out_v, 3),
+      };
+      nir_def *raw_in[2] = {
+         nir_channel(&b, raw_in_v, 0), nir_channel(&b, raw_in_v, 1),
+      };
 
       nir_def *alive = nir_imm_true(&b);
       for (unsigned e = 0; e < n_edges; ++e)
@@ -3696,16 +4093,12 @@ build_object_shader(nir_shader *vs, nir_shader *tcs,
          nir_store_task_payload(
             &b, nir_vec4(&b, tc.f_out[0], tc.f_out[1], tc.f_out[2], tc.f_out[3]),
             nir_imm_int(&b, 0), .align_mul = 4, .write_mask = 15);
-         nir_store_task_payload(&b, nir_vec2(&b, tc.f_in[0], tc.f_in[1]),
-                                nir_imm_int(&b, 16), .align_mul = 4, .write_mask = 3);
-         nir_store_task_payload(&b, patch_id, nir_imm_int(&b, 24),
-                                .align_mul = 4, .write_mask = 1);
-         nir_store_task_payload(&b, tc.packed_n_out, nir_imm_int(&b, 28),
-                                .align_mul = 4, .write_mask = 1);
-         nir_store_task_payload(&b, tc.packed_n_in_flags, nir_imm_int(&b, 32),
-                                .align_mul = 4, .write_mask = 1);
-         nir_store_task_payload(&b, tc.w_prefix, nir_imm_int(&b, 36),
-                                .align_mul = 4, .write_mask = 1);
+         nir_store_task_payload(
+            &b, nir_vec4(&b, tc.f_in[0], tc.f_in[1], patch_id, tc.packed_n_out),
+            nir_imm_int(&b, 16), .align_mul = 4, .write_mask = 15);
+         nir_store_task_payload(
+            &b, nir_vec2(&b, tc.packed_n_in_flags, tc.w_prefix),
+            nir_imm_int(&b, 32), .align_mul = 4, .write_mask = 3);
 
          if (pl->has_raw_levels) {
             nir_store_task_payload(
@@ -3731,20 +4124,9 @@ build_object_shader(nir_shader *vs, nir_shader *tcs,
       nir_if *copy_if = nir_push_if(&b, any_alive);
       copy_if->control = nir_selection_control_dont_flatten;
       {
-         unsigned n_words = pl->tcs_copy_B / 4u;
-         unsigned iters = DIV_ROUND_UP(n_words, 32u);
-         for (unsigned it = 0; it < iters; ++it) {
-            nir_def *w = it ? nir_iadd_imm(&b, lane, it * 32u) : lane;
-            nir_push_if(&b, nir_ult_imm(&b, w, n_words));
-            nir_def *val = nir_load_shared(
-               &b, 1, 32, nir_iadd_imm(&b, nir_ishl_imm(&b, w, 2), tcs_shm_off_B),
-               .align_mul = 4);
-            nir_store_task_payload(
-               &b, val,
-               nir_iadd_imm(&b, nir_ishl_imm(&b, w, 2), HK_TESS_PAYLOAD_HEADER_B),
-               .align_mul = 4, .write_mask = 1);
-            nir_pop_if(&b, NULL);
-         }
+         emit_shm_to_payload_copy(&b, impl, lane, nir_imm_int(&b, tcs_shm_off_B),
+                                  nir_imm_int(&b, HK_TESS_PAYLOAD_HEADER_B),
+                                  pl->tcs_copy_B, tess_pot_align(tcs_shm_off_B));
       }
       nir_pop_if(&b, copy_if);
       nir_barrier(&b, .execution_scope = SCOPE_WORKGROUP,
@@ -3783,6 +4165,7 @@ build_object_shader(nir_shader *vs, nir_shader *tcs,
    NIR_PASS(_, obj, nir_opt_constant_folding);
    NIR_PASS(_, obj, nir_opt_dce);
    NIR_PASS(_, obj, nir_opt_dead_cf);
+   tess_opt_vectorize_io(obj);
    NIR_PASS(_, obj, nir_remove_dead_variables,
             nir_var_shader_in | nir_var_shader_out, NULL);
    nir_shader_gather_info(obj, impl);
@@ -3837,7 +4220,8 @@ build_object_shader_mp(nir_shader *vs, nir_shader *tcs_in,
                        const struct tess_payload_layout *pl,
                        const struct tess_meshlet_shape *shape,
                        const struct tcs_passthrough_info *pt,
-                       unsigned max_input_pcp, const char **reason)
+                       unsigned max_input_pcp, unsigned static_input_patch_size,
+                       const char **reason)
 {
    const unsigned K = pl->mp_k;
    const bool tier2 = pl->mp_tier == 2;
@@ -3871,18 +4255,40 @@ build_object_shader_mp(nir_shader *vs, nir_shader *tcs_in,
       }
    }
 
+   const unsigned shm_limit =
+      AGX_APPLE9_MAX_SHARED_BYTES - HK_APPLE9_NATIVE_GRID_ROOT - 16;
    const unsigned shm_levels_B = ALIGN_POT(K * HK_TESS_SHM_LEVELS_B, 16);
    const unsigned shm_compact_off_B = shm_levels_B;
    const unsigned shm_compact_B = ALIGN_POT(K * 16u, 16);
    const unsigned shm_vs_off_B = shm_compact_off_B + shm_compact_B;
+   unsigned shm_tcs_stride_B =
+      (!tier2 && pl->tcs_copy_B > 0) ? pl->tcs_copy_B : 0;
+   if (vs_any_read) {
+      unsigned vs16 = ALIGN_POT(vs_stride_B, 16);
+      unsigned vs8 = ALIGN_POT(vs_stride_B, 8);
+      unsigned base_tcs_B =
+         shm_tcs_stride_B ? ALIGN_POT(K * shm_tcs_stride_B, 16) : 0;
+      if (shm_vs_off_B + ALIGN_POT(K * max_input_pcp * vs16, 16) + base_tcs_B <=
+          shm_limit)
+         vs_stride_B = vs16;
+      else if (shm_vs_off_B + ALIGN_POT(K * max_input_pcp * vs8, 16) +
+                  base_tcs_B <= shm_limit)
+         vs_stride_B = vs8;
+   }
    const unsigned shm_vs_B =
       vs_any_read ? ALIGN_POT(K * max_input_pcp * vs_stride_B, 16) : 0;
    const unsigned shm_tcs_off_B = shm_vs_off_B + shm_vs_B;
+   if (shm_tcs_stride_B > 0) {
+      unsigned tcs16 = ALIGN_POT(shm_tcs_stride_B, 16);
+      unsigned tcs8 = ALIGN_POT(shm_tcs_stride_B, 8);
+      if (shm_tcs_off_B + ALIGN_POT(K * tcs16, 16) <= shm_limit)
+         shm_tcs_stride_B = tcs16;
+      else if (shm_tcs_off_B + ALIGN_POT(K * tcs8, 16) <= shm_limit)
+         shm_tcs_stride_B = tcs8;
+   }
    const unsigned shm_tcs_B =
-      (!tier2 && pl->tcs_copy_B > 0) ? ALIGN_POT(K * pl->tcs_copy_B, 16) : 0;
+      shm_tcs_stride_B ? ALIGN_POT(K * shm_tcs_stride_B, 16) : 0;
    const unsigned shared_bytes = shm_tcs_off_B + shm_tcs_B;
-   const unsigned shm_limit =
-      AGX_APPLE9_MAX_SHARED_BYTES - HK_APPLE9_NATIVE_GRID_ROOT - 16;
    if (shared_bytes > shm_limit) {
       ralloc_free(tcs);
       if (reason)
@@ -3971,8 +4377,11 @@ build_object_shader_mp(nir_shader *vs, nir_shader *tcs_in,
       &b, tp, offsetof(struct hk_apple9_fused_tess_params, index_buffer_size));
    nir_def *index_size_B = hk_nir_fused_param_u32(
       &b, tp, offsetof(struct hk_apple9_fused_tess_params, index_size_B));
-   nir_def *input_patch_size = hk_nir_fused_param_u32(
-      &b, tp, offsetof(struct hk_apple9_fused_tess_params, input_patch_size));
+   nir_def *input_patch_size =
+      static_input_patch_size
+         ? nir_imm_int(&b, static_input_patch_size)
+         : hk_nir_fused_param_u32(
+              &b, tp, offsetof(struct hk_apple9_fused_tess_params, input_patch_size));
    nir_def *first_vertex = hk_nir_fused_param_u32(
       &b, tp, offsetof(struct hk_apple9_fused_tess_params, first_vertex));
    nir_def *base_instance = hk_nir_fused_param_u32(
@@ -4000,31 +4409,12 @@ build_object_shader_mp(nir_shader *vs, nir_shader *tcs_in,
       nir_iadd(&b, nir_channel(&b, wg, 2), first_instance_offset);
 
    /* Zero-init shared tess_levels (K * 6 floats) and Tier 1 SHM_TCS in SHM
-    * (zero 0xe0/0xe1 payload writes before culling!). */
+    * via 16-byte aligned vec4 stores (zero 0xe0/0xe1 writes before culling!). */
    {
-      unsigned lvl_words = K * 6u;
-      unsigned iters = DIV_ROUND_UP(lvl_words, 32u);
       nir_push_if(&b, wg_has_patches);
-      for (unsigned it = 0; it < iters; ++it) {
-         nir_def *w = it ? nir_iadd_imm(&b, lane, it * 32u) : lane;
-         nir_push_if(&b, nir_ult_imm(&b, w, lvl_words));
-         nir_store_shared(&b, nir_imm_float(&b, 0.0f), nir_ishl_imm(&b, w, 2),
-                          .align_mul = 4, .write_mask = 1);
-         nir_pop_if(&b, NULL);
-      }
-      if (shm_tcs_B > 0) {
-         unsigned tcs_words = (K * pl->tcs_copy_B) / 4u;
-         unsigned t_iters = DIV_ROUND_UP(tcs_words, 32u);
-         for (unsigned it = 0; it < t_iters; ++it) {
-            nir_def *w = it ? nir_iadd_imm(&b, lane, it * 32u) : lane;
-            nir_push_if(&b, nir_ult_imm(&b, w, tcs_words));
-            nir_store_shared(
-               &b, nir_imm_int(&b, 0),
-               nir_iadd_imm(&b, nir_ishl_imm(&b, w, 2), shm_tcs_off_B),
-               .align_mul = 4, .write_mask = 1);
-            nir_pop_if(&b, NULL);
-         }
-      }
+      emit_shm_zero_vec4(&b, impl, lane, 0, shm_levels_B);
+      if (shm_tcs_B > 0)
+         emit_shm_zero_vec4(&b, impl, lane, shm_tcs_off_B, shm_tcs_B);
       nir_pop_if(&b, NULL);
    }
 
@@ -4049,73 +4439,106 @@ build_object_shader_mp(nir_shader *vs, nir_shader *tcs_in,
       }
 
       nir_def *total_vs = nir_imul(&b, in_bounds_patches, input_patch_size);
+      const bool single_wave_vs =
+         static_input_patch_size > 0 && K * static_input_patch_size <= 32u;
       nir_variable *v_var =
-         nir_local_variable_create(impl, glsl_uint_type(), "ft_mp_v");
-      nir_store_var(&b, v_var, lane, 1);
+         single_wave_vs
+            ? NULL
+            : nir_local_variable_create(impl, glsl_uint_type(), "ft_mp_v");
+      if (v_var)
+         nir_store_var(&b, v_var, lane, 1);
 
-      nir_loop *vs_loop = nir_push_loop(&b);
+      nir_loop *vs_loop = single_wave_vs ? NULL : nir_push_loop(&b);
       {
-         nir_def *v = nir_load_var(&b, v_var);
-         nir_push_if(&b, nir_uge(&b, v, total_vs));
-         nir_jump(&b, nir_jump_break);
-         nir_pop_if(&b, NULL);
-
-         nir_def *p_local = nir_udiv(&b, v, input_patch_size);
-         nir_def *cp_local = nir_umod(&b, v, input_patch_size);
-         nir_def *p_id = nir_iadd(&b, first_patch, nir_iadd(&b, wg_patch_base, p_local));
-
-         for (unsigned loc = 0; loc < VARYING_SLOT_MAX; ++loc) {
-            if (!obj_vs_out[loc])
-               continue;
-            nir_def *def = loc == VARYING_SLOT_POS
-                              ? nir_imm_vec4(&b, 0, 0, 0, 1)
-                              : nir_imm_vec4(&b, 0, 0, 0, 0);
-            nir_store_var(&b, obj_vs_out[loc], def, 15);
+         nir_def *v = v_var ? nir_load_var(&b, v_var) : lane;
+         if (vs_loop) {
+            nir_push_if(&b, nir_uge(&b, v, total_vs));
+            nir_jump(&b, nir_jump_break);
+            nir_pop_if(&b, NULL);
          }
-         nir_def *vpos =
-            nir_iadd(&b, nir_imul(&b, p_id, input_patch_size), cp_local);
-         nir_def *vid_zb = hk_nir_fused_fetch_vertex_id_zero_base(
-            &b, vpos, index_buffer, index_buffer_size, index_size_B);
-         nir_def *vid = nir_iadd(&b, vid_zb, first_vertex);
-         nir_store_var(&b, obj_vpos, vid_zb, 1);
-         nir_store_var(&b, obj_vid, vid, 1);
-         nir_store_var(&b, obj_iid, instance_id, 1);
-         nir_store_var(&b, obj_fv, first_vertex, 1);
-         nir_store_var(&b, obj_bi, base_instance, 1);
+         nir_if *vs_if =
+            single_wave_vs ? nir_push_if(&b, nir_ult(&b, v, total_vs)) : NULL;
+         if (vs_if)
+            vs_if->control = nir_selection_control_dont_flatten;
+         {
+            nir_def *p_local = NULL, *cp_local = NULL;
+            if (static_input_patch_size > 0) {
+               nir_udiv_umod_small_const(&b, v, static_input_patch_size,
+                                         &p_local, &cp_local);
+            } else {
+               p_local = nir_udiv(&b, v, input_patch_size);
+               cp_local = nir_umod(&b, v, input_patch_size);
+            }
+            nir_def *p_id =
+               nir_iadd(&b, first_patch, nir_iadd(&b, wg_patch_base, p_local));
 
-         struct hash_table *remap = _mesa_pointer_hash_table_create(NULL);
-         _mesa_hash_table_insert(remap, vs_lower.in_vertex_id, obj_vid);
-         _mesa_hash_table_insert(remap, vs_lower.in_vertex_pos, obj_vpos);
-         _mesa_hash_table_insert(remap, vs_lower.in_instance_id, obj_iid);
-         _mesa_hash_table_insert(remap, vs_lower.in_first_vertex, obj_fv);
-         _mesa_hash_table_insert(remap, vs_lower.in_base_instance, obj_bi);
-         for (unsigned loc = 0; loc < VARYING_SLOT_MAX; ++loc) {
-            if (vs_slot_vars[loc])
-               _mesa_hash_table_insert(remap, vs_slot_vars[loc], obj_vs_out[loc]);
-         }
-         nir_inline_function_impl(&b, nir_shader_get_entrypoint(vs), NULL, remap);
-         _mesa_hash_table_destroy(remap, NULL);
+            for (unsigned loc = 0; loc < VARYING_SLOT_MAX; ++loc) {
+               if (!obj_vs_out[loc])
+                  continue;
+               nir_def *def = loc == VARYING_SLOT_POS
+                                 ? nir_imm_vec4(&b, 0, 0, 0, 1)
+                                 : nir_imm_vec4(&b, 0, 0, 0, 0);
+               nir_store_var(&b, obj_vs_out[loc], def, 15);
+            }
+            nir_def *vpos =
+               nir_iadd(&b, nir_imul(&b, p_id, input_patch_size), cp_local);
+            nir_def *vid_zb = hk_nir_fused_fetch_vertex_id_zero_base(
+               &b, vpos, index_buffer, index_buffer_size, index_size_B);
+            nir_def *vid = nir_iadd(&b, vid_zb, first_vertex);
+            nir_store_var(&b, obj_vpos, vid_zb, 1);
+            nir_store_var(&b, obj_vid, vid, 1);
+            nir_store_var(&b, obj_iid, instance_id, 1);
+            nir_store_var(&b, obj_fv, first_vertex, 1);
+            nir_store_var(&b, obj_bi, base_instance, 1);
 
-         nir_def *cp_clamped =
-            nir_umin(&b, cp_local, nir_imm_int(&b, max_input_pcp - 1));
-         nir_def *vslot =
-            nir_iadd(&b, nir_imul_imm(&b, p_local, max_input_pcp), cp_clamped);
-         nir_def *vbase =
-            nir_iadd_imm(&b, nir_imul_imm(&b, vslot, vs_stride_B), shm_vs_off_B);
-         for (unsigned loc = 0; loc < VARYING_SLOT_MAX; ++loc) {
-            if (!obj_vs_out[loc])
-               continue;
-            nir_def *val = nir_load_var(&b, obj_vs_out[loc]);
-            u_foreach_bit(c, vs_read_mask[loc]) {
-               nir_store_shared(&b, nir_channel(&b, val, c),
-                                nir_iadd_imm(&b, vbase, vs_shm_off[loc][c]),
-                                .align_mul = 4, .write_mask = 1);
+            struct hash_table *remap = _mesa_pointer_hash_table_create(NULL);
+            _mesa_hash_table_insert(remap, vs_lower.in_vertex_id, obj_vid);
+            _mesa_hash_table_insert(remap, vs_lower.in_vertex_pos, obj_vpos);
+            _mesa_hash_table_insert(remap, vs_lower.in_instance_id, obj_iid);
+            _mesa_hash_table_insert(remap, vs_lower.in_first_vertex, obj_fv);
+            _mesa_hash_table_insert(remap, vs_lower.in_base_instance, obj_bi);
+            for (unsigned loc = 0; loc < VARYING_SLOT_MAX; ++loc) {
+               if (vs_slot_vars[loc])
+                  _mesa_hash_table_insert(remap, vs_slot_vars[loc],
+                                          obj_vs_out[loc]);
+            }
+            nir_inline_function_impl(&b, nir_shader_get_entrypoint(vs), NULL,
+                                     remap);
+            _mesa_hash_table_destroy(remap, NULL);
+
+            nir_def *cp_clamped =
+               (static_input_patch_size > 0 &&
+                static_input_patch_size <= max_input_pcp)
+                  ? cp_local
+                  : nir_umin(&b, cp_local, nir_imm_int(&b, max_input_pcp - 1));
+            nir_def *vslot =
+               nir_iadd(&b, nir_imul_imm(&b, p_local, max_input_pcp), cp_clamped);
+            nir_def *vbase =
+               nir_iadd_imm(&b, nir_imul_imm(&b, vslot, vs_stride_B), shm_vs_off_B);
+            unsigned vs_align =
+               MIN2(tess_pot_align(shm_vs_off_B), tess_pot_align(vs_stride_B));
+            for (unsigned loc = 0; loc < VARYING_SLOT_MAX; ++loc) {
+               if (!obj_vs_out[loc])
+                  continue;
+               nir_def *val = nir_load_var(&b, obj_vs_out[loc]);
+               nir_def *vals[4];
+               unsigned offs[4];
+               unsigned n = 0;
+               u_foreach_bit(c, vs_read_mask[loc]) {
+                  vals[n] = nir_channel(&b, val, c);
+                  offs[n] = vs_shm_off[loc][c];
+                  n++;
+               }
+               emit_tess_mem_store(&b, vbase, vals, offs, n, true, vs_align);
             }
          }
-
-         nir_store_var(&b, v_var, nir_iadd_imm(&b, v, 32), 1);
+         if (vs_if)
+            nir_pop_if(&b, vs_if);
+         if (vs_loop)
+            nir_store_var(&b, v_var, nir_iadd_imm(&b, v, 32), 1);
       }
-      nir_pop_loop(&b, vs_loop);
+      if (vs_loop)
+         nir_pop_loop(&b, vs_loop);
    }
 
    /* Top-level barrier: VS outputs + SHM zero-init visible to TCS. */
@@ -4137,8 +4560,8 @@ build_object_shader_mp(nir_shader *vs, nir_shader *tcs_in,
       tcs_inv_id = nir_imm_int(&b, 0);
       tcs_cond = nir_ult(&b, lane, in_bounds_patches);
    } else {
-      tcs_patch_local = nir_udiv_imm(&b, lane, pl->out_v);
-      tcs_inv_id = nir_umod_imm(&b, lane, pl->out_v);
+      nir_udiv_umod_small_const(&b, lane, pl->out_v, &tcs_patch_local,
+                                &tcs_inv_id);
       tcs_cond = nir_iand(&b, nir_ult_imm(&b, lane, K * pl->out_v),
                           nir_ult(&b, tcs_patch_local, in_bounds_patches));
    }
@@ -4177,6 +4600,7 @@ build_object_shader_mp(nir_shader *vs, nir_shader *tcs_in,
       .max_input_pcp = max_input_pcp,
       .tcs_to_shm = !tier2,
       .tcs_shm_off_B = shm_tcs_off_B,
+      .tcs_shm_stride_B = shm_tcs_stride_B,
       .inv_id = tcs_inv_id,
       .patch_local = tcs_patch_local,
       .patch_id = tcs_patch_id,
@@ -4242,15 +4666,18 @@ build_object_shader_mp(nir_shader *vs, nir_shader *tcs_in,
    {
       const unsigned n_edges = domain == TESS_PRIMITIVE_QUADS ? 4 : 3;
       nir_def *lbase = nir_imul_imm(&b, lane, HK_TESS_SHM_LEVELS_B);
-      nir_def *raw_out[4], *raw_in[2];
-      for (unsigned e = 0; e < 4; ++e) {
-         raw_out[e] = nir_load_shared(&b, 1, 32, nir_iadd_imm(&b, lbase, e * 4),
-                                      .align_mul = 4);
-      }
-      for (unsigned a = 0; a < 2; ++a) {
-         raw_in[a] = nir_load_shared(&b, 1, 32, nir_iadd_imm(&b, lbase, (4 + a) * 4),
-                                     .align_mul = 4);
-      }
+      nir_def *ro01 = nir_load_shared(&b, 2, 32, lbase, .align_mul = 8);
+      nir_def *ro23 =
+         nir_load_shared(&b, 2, 32, nir_iadd_imm(&b, lbase, 8), .align_mul = 8);
+      nir_def *ri01 =
+         nir_load_shared(&b, 2, 32, nir_iadd_imm(&b, lbase, 16), .align_mul = 8);
+      nir_def *raw_out[4] = {
+         nir_channel(&b, ro01, 0), nir_channel(&b, ro01, 1),
+         nir_channel(&b, ro23, 0), nir_channel(&b, ro23, 1),
+      };
+      nir_def *raw_in[2] = {
+         nir_channel(&b, ri01, 0), nir_channel(&b, ri01, 1),
+      };
 
       nir_def *alive = nir_imm_true(&b);
       for (unsigned e = 0; e < n_edges; ++e)
@@ -4310,22 +4737,20 @@ build_object_shader_mp(nir_shader *vs, nir_shader *tcs_in,
          /* Write compacted 40 B patch_meta[dst_slot] directly to 0xe0/0xe1. */
          nir_def *mbase = nir_iadd_imm(
             &b, nir_imul_imm(&b, dst_slot, pl->per_patch_B), pl->mp_meta_off);
+         nir_def *f_in_val = nir_load_var(&b, f_in_var);
          nir_store_task_payload(&b, nir_load_var(&b, f_out_var), mbase,
                                 .align_mul = 4, .write_mask = 15);
-         nir_store_task_payload(&b, nir_load_var(&b, f_in_var),
-                                nir_iadd_imm(&b, mbase, 16), .align_mul = 4,
-                                .write_mask = 3);
-         nir_store_task_payload(&b, p3_patch_id, nir_iadd_imm(&b, mbase, 24),
-                                .align_mul = 4, .write_mask = 1);
-         nir_store_task_payload(&b, nir_load_var(&b, pk_nout_var),
-                                nir_iadd_imm(&b, mbase, 28), .align_mul = 4,
-                                .write_mask = 1);
-         nir_store_task_payload(&b, nir_load_var(&b, pk_nin_var),
-                                nir_iadd_imm(&b, mbase, 32), .align_mul = 4,
-                                .write_mask = 1);
-         nir_store_task_payload(&b, nir_load_var(&b, w_or_vp_var),
-                                nir_iadd_imm(&b, mbase, 36), .align_mul = 4,
-                                .write_mask = 1);
+         nir_store_task_payload(
+            &b,
+            nir_vec4(&b, nir_channel(&b, f_in_val, 0),
+                     nir_channel(&b, f_in_val, 1), p3_patch_id,
+                     nir_load_var(&b, pk_nout_var)),
+            nir_iadd_imm(&b, mbase, 16), .align_mul = 4, .write_mask = 15);
+         nir_store_task_payload(
+            &b,
+            nir_vec2(&b, nir_load_var(&b, pk_nin_var),
+                     nir_load_var(&b, w_or_vp_var)),
+            nir_iadd_imm(&b, mbase, 32), .align_mul = 4, .write_mask = 3);
          if (pl->has_raw_levels) {
             nir_store_task_payload(&b, nir_load_var(&b, raw_out_var),
                                    nir_iadd_imm(&b, mbase, pl->raw_levels_off),
@@ -4336,7 +4761,7 @@ build_object_shader_mp(nir_shader *vs, nir_shader *tcs_in,
                .write_mask = 3);
          }
 
-         /* Record compact metadata in SHM (16 B/slot):
+         /* Record compact metadata in SHM (16 B/slot, 16-byte aligned):
           * (v_small or large_wgs, p_small, orig_lane, is_small ? 1 : 0). */
          nir_def *cbase =
             nir_iadd_imm(&b, nir_ishl_imm(&b, dst_slot, 4), shm_compact_off_B);
@@ -4345,7 +4770,7 @@ build_object_shader_mp(nir_shader *vs, nir_shader *tcs_in,
          nir_store_shared(&b,
                           nir_vec4(&b, nir_load_var(&b, v_or_w_var),
                                    nir_load_var(&b, p_cnt_var), lane, sm_flag),
-                          cbase, .align_mul = 4, .write_mask = 15);
+                          cbase, .align_mul = 16, .write_mask = 15);
       }
       nir_pop_if(&b, NULL);
 
@@ -4357,8 +4782,8 @@ build_object_shader_mp(nir_shader *vs, nir_shader *tcs_in,
 
       /* Tier 1 ONLY: parallel SHM_TCS -> 0xe0/0xe1 copy for surviving patches. */
       if (!tier2 && pl->tcs_copy_B > 0) {
-         unsigned n_words = pl->tcs_copy_B / 4u;
-         unsigned iters = DIV_ROUND_UP(n_words, 32u);
+         unsigned src_align =
+            MIN2(tess_pot_align(shm_tcs_off_B), tess_pot_align(shm_tcs_stride_B));
          nir_variable *s_var =
             nir_local_variable_create(impl, glsl_uint_type(), "ft_mp_s");
          nir_store_var(&b, s_var, nir_imm_int(&b, 0), 1);
@@ -4372,22 +4797,14 @@ build_object_shader_mp(nir_shader *vs, nir_shader *tcs_in,
             nir_def *orig_p = nir_load_shared(
                &b, 1, 32,
                nir_iadd_imm(&b, nir_ishl_imm(&b, s, 4), shm_compact_off_B + 8),
-               .align_mul = 4);
+               .align_mul = 8);
             nir_def *src_base = nir_iadd_imm(
-               &b, nir_imul_imm(&b, orig_p, pl->tcs_copy_B), shm_tcs_off_B);
+               &b, nir_imul_imm(&b, orig_p, shm_tcs_stride_B), shm_tcs_off_B);
             nir_def *dst_base = nir_iadd_imm(
                &b, nir_imul_imm(&b, s, pl->per_patch_B),
                pl->mp_meta_off + HK_TESS_PAYLOAD_HEADER_B);
-            for (unsigned it = 0; it < iters; ++it) {
-               nir_def *w = it ? nir_iadd_imm(&b, lane, it * 32u) : lane;
-               nir_push_if(&b, nir_ult_imm(&b, w, n_words));
-               nir_def *w_off = nir_ishl_imm(&b, w, 2);
-               nir_def *val = nir_load_shared(&b, 1, 32, nir_iadd(&b, src_base, w_off),
-                                              .align_mul = 4);
-               nir_store_task_payload(&b, val, nir_iadd(&b, dst_base, w_off),
-                                      .align_mul = 4, .write_mask = 1);
-               nir_pop_if(&b, NULL);
-            }
+            emit_shm_to_payload_copy(&b, impl, lane, src_base, dst_base,
+                                     pl->tcs_copy_B, src_align);
             nir_store_var(&b, s_var, nir_iadd_imm(&b, s, 1), 1);
          }
          nir_pop_loop(&b, cp_loop);
@@ -4436,7 +4853,7 @@ build_object_shader_mp(nir_shader *vs, nir_shader *tcs_in,
 
             nir_def *cbase =
                nir_iadd_imm(&b, nir_ishl_imm(&b, i, 4), shm_compact_off_B);
-            nir_def *c = nir_load_shared(&b, 4, 32, cbase, .align_mul = 4);
+            nir_def *c = nir_load_shared(&b, 4, 32, cbase, .align_mul = 16);
             nir_def *vw = nir_channel(&b, c, 0);
             nir_def *pp = nir_channel(&b, c, 1);
             nir_def *is_sm = nir_ine_imm(&b, nir_channel(&b, c, 3), 0);
@@ -4585,6 +5002,7 @@ build_object_shader_mp(nir_shader *vs, nir_shader *tcs_in,
    NIR_PASS(_, obj, nir_opt_constant_folding);
    NIR_PASS(_, obj, nir_opt_dce);
    NIR_PASS(_, obj, nir_opt_dead_cf);
+   tess_opt_vectorize_io(obj);
    NIR_PASS(_, obj, nir_remove_dead_variables,
             nir_var_shader_in | nir_var_shader_out, NULL);
    nir_shader_gather_info(obj, impl);
@@ -4925,15 +5343,12 @@ lower_tes_intr(nir_builder *b, nir_intrinsic_instr *intr, void *data)
          return true;
       }
       unsigned p = loc - VARYING_SLOT_PATCH0;
-      nir_def *comps[4];
-      for (unsigned i = 0; i < num; ++i) {
-         unsigned rel = s->pl->pc_off[p][comp + i];
-         nir_def *off = s->patch_meta_base
-                           ? nir_iadd_imm(b, s->patch_meta_base, rel)
-                           : nir_imm_int(b, rel);
-         comps[i] = nir_load_task_payload(b, 1, 32, off, .align_mul = 4);
-      }
-      nir_def_replace(&intr->def, nir_vec(b, comps, num));
+      unsigned offs[4];
+      for (unsigned i = 0; i < num; ++i)
+         offs[i] = s->pl->pc_off[p][comp + i];
+      nir_def_replace(
+         &intr->def,
+         emit_tess_mem_load(b, s->patch_meta_base, offs, num, false, 4));
       return true;
    }
    case nir_intrinsic_load_per_vertex_input: {
@@ -4943,6 +5358,9 @@ lower_tes_intr(nir_builder *b, nir_intrinsic_instr *intr, void *data)
       unsigned num = intr->def.num_components;
       nir_def *vidx =
          nir_umin(b, intr->src[0].ssa, nir_imm_int(b, s->pl->out_v - 1));
+      unsigned offs[4];
+      for (unsigned i = 0; i < num; ++i)
+         offs[i] = s->pl->pv_off[loc][comp + i];
       if (s->tier2_shm) {
          nir_def *cp_slot =
             s->pl->out_v == 1
@@ -4950,24 +5368,17 @@ lower_tes_intr(nir_builder *b, nir_intrinsic_instr *intr, void *data)
                : nir_iadd(b, nir_imul_imm(b, s->local_patch_idx, s->pl->out_v),
                           vidx);
          nir_def *vbase = nir_imul_imm(b, cp_slot, s->pl->pv_stride_B);
-         nir_def *comps[4];
-         for (unsigned i = 0; i < num; ++i) {
-            nir_def *off = nir_iadd_imm(b, vbase, s->pl->pv_off[loc][comp + i]);
-            comps[i] = nir_load_shared(b, 1, 32, off, .align_mul = 4);
-         }
-         nir_def_replace(&intr->def, nir_vec(b, comps, num));
+         nir_def_replace(&intr->def,
+                         emit_tess_mem_load(b, vbase, offs, num, true,
+                                            tess_pot_align(s->pl->pv_stride_B)));
          return true;
       }
       nir_def *pbase = s->patch_meta_base
                           ? nir_iadd_imm(b, s->patch_meta_base, HK_TESS_PAYLOAD_HEADER_B)
                           : nir_imm_int(b, HK_TESS_PAYLOAD_HEADER_B);
       nir_def *vbase = nir_iadd(b, pbase, nir_imul_imm(b, vidx, s->pl->pv_stride_B));
-      nir_def *comps[4];
-      for (unsigned i = 0; i < num; ++i) {
-         nir_def *off = nir_iadd_imm(b, vbase, s->pl->pv_off[loc][comp + i]);
-         comps[i] = nir_load_task_payload(b, 1, 32, off, .align_mul = 4);
-      }
-      nir_def_replace(&intr->def, nir_vec(b, comps, num));
+      nir_def_replace(&intr->def,
+                      emit_tess_mem_load(b, vbase, offs, num, false, 4));
       return true;
    }
    case nir_intrinsic_store_output: {
@@ -6029,26 +6440,25 @@ build_mesh_shader(nir_shader *tes, enum tess_primitive_mode domain,
    nir_def *lane = nir_load_local_invocation_index(&b);
    nir_def *wg_id = nir_channel(&b, nir_load_workgroup_id(&b), 0);
 
-   /* Load the 40 B payload header from GET_SR 0xe0/0xe1 task payload. */
+   /* Load the 40 B payload header from GET_SR 0xe0/0xe1 task payload in 3
+    * vectorized loads (vec4 + vec4 + vec2). */
    nir_def *f_out_v =
       nir_load_task_payload(&b, 4, 32, nir_imm_int(&b, 0), .align_mul = 4);
-   nir_def *f_in_v =
-      nir_load_task_payload(&b, 2, 32, nir_imm_int(&b, 16), .align_mul = 4);
-   nir_def *patch_id =
-      nir_load_task_payload(&b, 1, 32, nir_imm_int(&b, 24), .align_mul = 4);
-   nir_def *packed_n_out =
-      nir_load_task_payload(&b, 1, 32, nir_imm_int(&b, 28), .align_mul = 4);
-   nir_def *packed_n_in_flags =
-      nir_load_task_payload(&b, 1, 32, nir_imm_int(&b, 32), .align_mul = 4);
-   nir_def *w_prefix =
-      nir_load_task_payload(&b, 1, 32, nir_imm_int(&b, 36), .align_mul = 4);
+   nir_def *hdr_mid =
+      nir_load_task_payload(&b, 4, 32, nir_imm_int(&b, 16), .align_mul = 4);
+   nir_def *hdr_tail =
+      nir_load_task_payload(&b, 2, 32, nir_imm_int(&b, 32), .align_mul = 4);
+   nir_def *patch_id = nir_channel(&b, hdr_mid, 2);
+   nir_def *packed_n_out = nir_channel(&b, hdr_mid, 3);
+   nir_def *packed_n_in_flags = nir_channel(&b, hdr_tail, 0);
+   nir_def *w_prefix = nir_channel(&b, hdr_tail, 1);
 
    nir_def *f_out[4] = {
       nir_channel(&b, f_out_v, 0), nir_channel(&b, f_out_v, 1),
       nir_channel(&b, f_out_v, 2), nir_channel(&b, f_out_v, 3),
    };
    nir_def *f_in[2] = {
-      nir_channel(&b, f_in_v, 0), nir_channel(&b, f_in_v, 1),
+      nir_channel(&b, hdr_mid, 0), nir_channel(&b, hdr_mid, 1),
    };
    nir_def *n_out[4];
    for (unsigned e = 0; e < 4; ++e) {
@@ -6483,6 +6893,7 @@ build_mesh_shader(nir_shader *tes, enum tess_primitive_mode domain,
    NIR_PASS(_, tes, nir_opt_constant_folding);
    NIR_PASS(_, tes, nir_opt_dce);
    NIR_PASS(_, tes, nir_opt_dead_cf);
+   tess_opt_vectorize_io(tes);
    NIR_PASS(_, tes, nir_remove_dead_variables,
             nir_var_shader_in | nir_var_shader_out, NULL);
    nir_shader_gather_info(tes, impl);
@@ -6511,6 +6922,7 @@ build_mesh_shader_mp(nir_shader *tes, nir_shader *vs_tes,
                      const struct tess_meshlet_shape *shape,
                      const struct tcs_passthrough_info *pt,
                      unsigned clip_size, unsigned cull_size,
+                     unsigned static_input_patch_size,
                      bool export_primitive_id, bool enable_pipeline_stats)
 {
    const bool tier2 = pl->mp_tier == 2;
@@ -6852,14 +7264,12 @@ build_mesh_shader_mp(nir_shader *tes, nir_shader *vs_tes,
                &b, nir_imul_imm(&b, ps, pl->per_patch_B), pl->mp_meta_off);
             nir_def *f_out_v =
                nir_load_task_payload(&b, 4, 32, mbase, .align_mul = 4);
-            nir_def *f_in_v = nir_load_task_payload(
-               &b, 2, 32, nir_iadd_imm(&b, mbase, 16), .align_mul = 4);
-            nir_def *pid = nir_load_task_payload(
-               &b, 1, 32, nir_iadd_imm(&b, mbase, 24), .align_mul = 4);
-            nir_def *pk_nout = nir_load_task_payload(
-               &b, 1, 32, nir_iadd_imm(&b, mbase, 28), .align_mul = 4);
+            nir_def *hdr_mid = nir_load_task_payload(
+               &b, 4, 32, nir_iadd_imm(&b, mbase, 16), .align_mul = 4);
             nir_def *pk_nin = nir_load_task_payload(
                &b, 1, 32, nir_iadd_imm(&b, mbase, 32), .align_mul = 4);
+            nir_def *pid = nir_channel(&b, hdr_mid, 2);
+            nir_def *pk_nout = nir_channel(&b, hdr_mid, 3);
             nir_store_var(&b, v_pid_var, pid, 1);
 
             nir_def *f_out[4] = {
@@ -6867,7 +7277,7 @@ build_mesh_shader_mp(nir_shader *tes, nir_shader *vs_tes,
                nir_channel(&b, f_out_v, 2), nir_channel(&b, f_out_v, 3),
             };
             nir_def *f_in[2] = {
-               nir_channel(&b, f_in_v, 0), nir_channel(&b, f_in_v, 1),
+               nir_channel(&b, hdr_mid, 0), nir_channel(&b, hdr_mid, 1),
             };
             nir_def *n_out[4];
             for (unsigned e = 0; e < 4; ++e)
@@ -6920,16 +7330,14 @@ build_mesh_shader_mp(nir_shader *tes, nir_shader *vs_tes,
       if (domain == TESS_PRIMITIVE_QUADS) {
          nir_def *f_out_v =
             nir_load_task_payload(&b, 4, 32, mbase, .align_mul = 4);
-         nir_def *f_in_v = nir_load_task_payload(
-            &b, 2, 32, nir_iadd_imm(&b, mbase, 16), .align_mul = 4);
-         nir_def *pid = nir_load_task_payload(
-            &b, 1, 32, nir_iadd_imm(&b, mbase, 24), .align_mul = 4);
-         nir_def *pk_nout = nir_load_task_payload(
-            &b, 1, 32, nir_iadd_imm(&b, mbase, 28), .align_mul = 4);
-         nir_def *pk_nin = nir_load_task_payload(
-            &b, 1, 32, nir_iadd_imm(&b, mbase, 32), .align_mul = 4);
-         nir_def *w_prefix = nir_load_task_payload(
-            &b, 1, 32, nir_iadd_imm(&b, mbase, 36), .align_mul = 4);
+         nir_def *hdr_mid = nir_load_task_payload(
+            &b, 4, 32, nir_iadd_imm(&b, mbase, 16), .align_mul = 4);
+         nir_def *hdr_tail = nir_load_task_payload(
+            &b, 2, 32, nir_iadd_imm(&b, mbase, 32), .align_mul = 4);
+         nir_def *pid = nir_channel(&b, hdr_mid, 2);
+         nir_def *pk_nout = nir_channel(&b, hdr_mid, 3);
+         nir_def *pk_nin = nir_channel(&b, hdr_tail, 0);
+         nir_def *w_prefix = nir_channel(&b, hdr_tail, 1);
          nir_store_var(&b, v_pid_var, pid, 1);
 
          nir_def *f_out[4] = {
@@ -6937,7 +7345,7 @@ build_mesh_shader_mp(nir_shader *tes, nir_shader *vs_tes,
             nir_channel(&b, f_out_v, 2), nir_channel(&b, f_out_v, 3),
          };
          nir_def *f_in[2] = {
-            nir_channel(&b, f_in_v, 0), nir_channel(&b, f_in_v, 1),
+            nir_channel(&b, hdr_mid, 0), nir_channel(&b, hdr_mid, 1),
          };
          nir_def *n_out[4];
          for (unsigned e = 0; e < 4; ++e)
@@ -7254,8 +7662,11 @@ build_mesh_shader_mp(nir_shader *tes, nir_shader *vs_tes,
          &b, tp, offsetof(struct hk_apple9_fused_tess_params, index_buffer_size));
       nir_def *index_size_B = hk_nir_fused_param_u32(
          &b, tp, offsetof(struct hk_apple9_fused_tess_params, index_size_B));
-      nir_def *input_patch_size = hk_nir_fused_param_u32(
-         &b, tp, offsetof(struct hk_apple9_fused_tess_params, input_patch_size));
+      nir_def *input_patch_size =
+         static_input_patch_size
+            ? nir_imm_int(&b, static_input_patch_size)
+            : hk_nir_fused_param_u32(
+                 &b, tp, offsetof(struct hk_apple9_fused_tess_params, input_patch_size));
       nir_def *first_vertex = hk_nir_fused_param_u32(
          &b, tp, offsetof(struct hk_apple9_fused_tess_params, first_vertex));
       nir_def *base_instance = hk_nir_fused_param_u32(
@@ -7305,18 +7716,21 @@ build_mesh_shader_mp(nir_shader *tes, nir_shader *vs_tes,
          if (cp_act)
             cp_act->control = nir_selection_control_dont_flatten;
          {
-            nir_def *lp =
-               pl->out_v == 1 ? idx : nir_udiv_imm(&b, idx, pl->out_v);
-            nir_def *cp =
-               pl->out_v == 1 ? nir_imm_int(&b, 0) : nir_umod_imm(&b, idx, pl->out_v);
+            nir_def *lp = NULL, *cp = NULL;
+            nir_udiv_umod_small_const(&b, idx, pl->out_v, &lp, &cp);
             nir_def *pslot = nir_iadd(&b, b_start, lp);
             nir_def *pid_off = nir_iadd_imm(
                &b, nir_imul_imm(&b, pslot, pl->per_patch_B), pl->mp_meta_off + 24);
             nir_def *p_id =
                nir_load_task_payload(&b, 1, 32, pid_off, .align_mul = 4);
             nir_def *vbase = nir_imul_imm(&b, idx, pl->pv_stride_B);
+            unsigned pv_align = tess_pot_align(pl->pv_stride_B);
+            const bool cp_always_valid =
+               static_input_patch_size > 0 &&
+               static_input_patch_size >= pl->out_v;
 
-            nir_push_if(&b, nir_ult(&b, cp, input_patch_size));
+            if (!cp_always_valid)
+               nir_push_if(&b, nir_ult(&b, cp, input_patch_size));
             {
                for (unsigned loc = 0; loc < VARYING_SLOT_MAX; ++loc) {
                   if (!m_vs_out[loc])
@@ -7356,6 +7770,11 @@ build_mesh_shader_mp(nir_shader *tes, nir_shader *vs_tes,
 
                /* Store mapped/packed TCS per-vertex outputs into MESH SHM. */
                for (unsigned loc = 0; loc < VARYING_SLOT_MAX; ++loc) {
+                  if (!pl->pv_mask[loc])
+                     continue;
+                  nir_def *vals[4];
+                  unsigned offs[4];
+                  unsigned n = 0;
                   u_foreach_bit(c, pl->pv_mask[loc]) {
                      const struct tcs_pt_channel *ch = &pt->map[loc][c];
                      nir_def *out_val = NULL;
@@ -7384,24 +7803,34 @@ build_mesh_shader_mp(nir_shader *tes, nir_shader *vs_tes,
                         else
                            out_val = nir_pack_snorm_2x16(&b, nir_vec2(&b, elems[0], elems[1]));
                      }
-                     nir_store_shared(&b, out_val,
-                                      nir_iadd_imm(&b, vbase, pl->pv_off[loc][c]),
-                                      .align_mul = 4, .write_mask = 1);
+                     vals[n] = out_val;
+                     offs[n] = pl->pv_off[loc][c];
+                     n++;
                   }
+                  emit_tess_mem_store(&b, vbase, vals, offs, n, true, pv_align);
                }
             }
-            nir_push_else(&b, NULL);
-            {
-               /* Out-of-range CP when pcp < out_v: zero-init matching K=1. */
-               for (unsigned loc = 0; loc < VARYING_SLOT_MAX; ++loc) {
-                  u_foreach_bit(c, pl->pv_mask[loc]) {
-                     nir_store_shared(&b, nir_imm_int(&b, 0),
-                                      nir_iadd_imm(&b, vbase, pl->pv_off[loc][c]),
-                                      .align_mul = 4, .write_mask = 1);
+            if (!cp_always_valid) {
+               nir_push_else(&b, NULL);
+               {
+                  /* Out-of-range CP when pcp < out_v: zero-init matching K=1. */
+                  for (unsigned loc = 0; loc < VARYING_SLOT_MAX; ++loc) {
+                     if (!pl->pv_mask[loc])
+                        continue;
+                     nir_def *vals[4];
+                     unsigned offs[4];
+                     unsigned n = 0;
+                     u_foreach_bit(c, pl->pv_mask[loc]) {
+                        vals[n] = nir_imm_int(&b, 0);
+                        offs[n] = pl->pv_off[loc][c];
+                        n++;
+                     }
+                     emit_tess_mem_store(&b, vbase, vals, offs, n, true,
+                                         pv_align);
                   }
                }
+               nir_pop_if(&b, NULL);
             }
-            nir_pop_if(&b, NULL);
          }
          if (cp_act)
             nir_pop_if(&b, cp_act);
@@ -7486,6 +7915,7 @@ build_mesh_shader_mp(nir_shader *tes, nir_shader *vs_tes,
    NIR_PASS(_, tes, nir_opt_constant_folding);
    NIR_PASS(_, tes, nir_opt_dce);
    NIR_PASS(_, tes, nir_opt_dead_cf);
+   tess_opt_vectorize_io(tes);
    NIR_PASS(_, tes, nir_remove_dead_variables,
             nir_var_shader_in | nir_var_shader_out, NULL);
    nir_shader_gather_info(tes, impl);
@@ -7990,6 +8420,12 @@ hk_nir_tess_fused_lower(const nir_shader *vs_source,
       hk_apple9_tess_multipatch_enabled() &&
       !(options && options->disable_multipatch);
 
+   const unsigned static_pcp =
+      (options && options->input_patch_size >= 1 &&
+       options->input_patch_size <= 32)
+         ? options->input_patch_size
+         : 0u;
+
    struct tcs_passthrough_info pt_info = {0};
    unsigned selected_tier = 0;
    unsigned selected_k = 1;
@@ -8034,8 +8470,13 @@ hk_nir_tess_fused_lower(const nir_shader *vs_source,
             continue;
 
          unsigned pcp_try =
-            !cull_vs_any ? 32u : MIN2(32u, MAX3(out_v, max_const_vidx, 4u));
-         unsigned pcp_min = !cull_vs_any ? 32u : MIN2(32u, MAX2(out_v, max_const_vidx));
+            !cull_vs_any ? 32u
+                         : (static_pcp ? static_pcp
+                                       : MIN2(32u, MAX3(out_v, max_const_vidx, 4u)));
+         unsigned pcp_min =
+            !cull_vs_any ? 32u
+                         : (static_pcp ? static_pcp
+                                       : MIN2(32u, MAX2(out_v, max_const_vidx)));
          unsigned base_shm =
             ALIGN_POT(k * HK_TESS_SHM_LEVELS_B, 16) + ALIGN_POT(k * 16u, 16);
          unsigned vs_shm =
@@ -8072,8 +8513,13 @@ hk_nir_tess_fused_lower(const nir_shader *vs_source,
          if (calc_mp_payload_bytes(k, per_patch_t1) > t1_max_payload)
             continue;
          unsigned pcp_try =
-            !t1_vs_any ? 32u : MIN2(32u, MAX3(out_v, max_const_vidx, 4u));
-         unsigned pcp_min = !t1_vs_any ? 32u : MIN2(32u, MAX2(out_v, max_const_vidx));
+            !t1_vs_any ? 32u
+                       : (static_pcp ? static_pcp
+                                     : MIN2(32u, MAX3(out_v, max_const_vidx, 4u)));
+         unsigned pcp_min =
+            !t1_vs_any ? 32u
+                       : (static_pcp ? static_pcp
+                                     : MIN2(32u, MAX2(out_v, max_const_vidx)));
          unsigned base_shm =
             ALIGN_POT(k * HK_TESS_SHM_LEVELS_B, 16) + ALIGN_POT(k * 16u, 16) +
             (pl.tcs_copy_B ? ALIGN_POT(k * pl.tcs_copy_B, 16) : 0u);
@@ -8119,8 +8565,9 @@ hk_nir_tess_fused_lower(const nir_shader *vs_source,
       selected_k >= 2
          ? build_object_shader_mp(vs, tcs, domain, spacing, &pl, &shape,
                                   selected_tier == 2 ? &pt_info : NULL,
-                                  selected_max_pcp, reason)
-         : build_object_shader(vs, tcs, domain, spacing, &pl, &shape, reason);
+                                  selected_max_pcp, static_pcp, reason)
+         : build_object_shader(vs, tcs, domain, spacing, &pl, &shape,
+                               static_pcp, reason);
    ralloc_free(vs);
    if (!obj) {
       if (selected_k < 2)
@@ -8134,11 +8581,12 @@ hk_nir_tess_fused_lower(const nir_shader *vs_source,
       selected_k >= 2
          ? build_mesh_shader_mp(tes, vs_tes, domain, spacing, &pl, &shape,
                                 selected_tier == 2 ? &pt_info : NULL,
-                                clip_size, cull_size, export_primitive_id,
-                                options->enable_pipeline_stats)
+                                clip_size, cull_size, static_pcp,
+                                export_primitive_id,
+                                options && options->enable_pipeline_stats)
          : build_mesh_shader(tes, domain, spacing, &pl, &shape, clip_size,
                              cull_size, export_primitive_id,
-                             options->enable_pipeline_stats);
+                             options && options->enable_pipeline_stats);
    ralloc_free(vs_tes);
    if (!mesh) {
       ralloc_free(obj);
