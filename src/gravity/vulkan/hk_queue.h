@@ -31,6 +31,19 @@ struct hk_queue {
     * atomics, transform feedback) was submitted, and no later render's
     * tiling has waited for its completion since (hk_queue.c). */
    bool render_writer_pending;
+   /* A render that writes memory or stores an attachment that may be read
+    * as an image (sampled, storage, input attachment, aliased, sparse,
+    * external, or linear) was submitted, and no later render's tiling has
+    * waited for its completion since (hk_queue.c). */
+   bool render_image_writer_pending;
+   /* An earlier CDM-only submit had external wait semaphores targeting stages
+    * that may execute on VDM, and no later VDM has joined CDM since. */
+   bool cdm_has_unjoined_wait;
+   /* Latest queue->drm.syncobj point containing an external wait imported by
+    * an empty submit. While non-zero, deferred output-signal transfers from
+    * queue->drm.syncobj are disabled so unrelated GPU signals cannot inherit
+    * it. */
+   uint64_t empty_wait_timeline;
 
    struct {
       /* Asahi kernel queue ID */

@@ -61,6 +61,9 @@ typedef struct {
                     size_t size);
    ssize_t (*get_params)(struct agx_device *dev, void *buf, size_t size);
    int (*submit)(struct agx_device *dev, struct drm_asahi_submit *submit);
+   int (*syncobj_transfer)(struct agx_device *dev, uint32_t dst_handle,
+                           uint64_t dst_point, uint32_t src_handle,
+                           uint64_t src_point, uint32_t flags);
    int (*bo_bind_object)(struct agx_device *dev,
                          struct drm_asahi_gem_bind_object *bind);
    int (*bo_unbind_object)(struct agx_device *dev, uint32_t object_handle);

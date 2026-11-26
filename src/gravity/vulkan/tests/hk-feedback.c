@@ -629,8 +629,7 @@ main(void)
    memcpy(remap_copy, cb_meta.sync_remap.data, sizeof(remap_copy));
    remap_copy[cs_decomp->sync_id] = HK_SYNC_NONE;
    struct hk_sync_state st;
-   for (unsigned i = 0; i < HK_SYNC_STAGE_COUNT; ++i)
-      st.frontier[i] = st.pending[i] = hk_sync_empty();
+   hk_sync_init(&st);
    struct hk_sync_stream resolved[3] = {0};
    uint32_t next[HK_SYNC_ENGINE_COUNT] = {0, 0};
    list_for_each_entry(struct hk_cs, cs, &cb_meta.control_streams, node) {

@@ -288,6 +288,10 @@ struct hk_rendering_state {
    /* A stored colour attachment is linear, so buffers aliasing its memory
     * can observe the render's writes (hk_queue's tiling-wait elision). */
    bool linear_store;
+   /* A stored colour or depth/stencil attachment may be read as an image
+    * (sampled, storage, input attachment, aliased, sparse, external, or
+    * linear) by a later render's pre-rasterization shaders. */
+   bool image_store;
    /* Feedback stores stay raw until the end of this render instance. */
    uint8_t raw_color_mask;
    /* The depth/stencil planes are raw: ZLS loads and stores uncompressed. */
@@ -532,8 +536,13 @@ struct hk_cs {
    /* enum hk_pre_raster_reads of the stream's draws: what their
     * pre-rasterization stages read (hk_queue's tiling-wait elision). */
    uint8_t pre_raster_reads;
+   /* A draw's pre-rasterization stage writes memory (stores, atomics, XFB):
+    * a fragment-read -> pre-raster-write WAR barrier must wait before tiling. */
+   bool pre_raster_writes;
    /* The stream's render stores a linear colour attachment. */
    bool linear_store;
+   /* The stream's render stores an attachment that may be read as an image. */
+   bool image_store;
 
    /* The stream contains at least one native object/mesh dispatch and is
     * submitted with DRM_ASAHI_RENDER_NATIVE_MESH (opaque VDM stream; ordinary
@@ -1475,12 +1484,17 @@ hk_cmd_buffer_end_graphics(struct hk_cmd_buffer *cmd)
       cmd->sync_render_continuation = true;
    }
 
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
    const struct hk_rendering_state *empty_render =
       restore ? cmd->merge_empty_render : &cmd->state.gfx.render;
-   const bool keep_raw_clear =
+   /* Keep drawless full-tile clears on VDM when raw storage is required or
+    * fragment-barrier deferral is supported: converting them to a CDM fast
+    * clear inserts a VDM -> CDM -> VDM fence that blocks pre-raster overlap. */
+   const bool keep_vdm_clear =
       cs && cs->cr.process_empty_tiles &&
-      (empty_render->raw_color_mask || empty_render->raw_zs);
-   if (cs && cs->stats.cmds == 0 && !keep_raw_clear) {
+      (empty_render->raw_color_mask || empty_render->raw_zs ||
+       (dev->dev.params.features & DRM_ASAHI_FEATURE_FRAGMENT_BARRIER));
+   if (cs && cs->stats.cmds == 0 && !keep_vdm_clear) {
       if (restore) {
          struct hk_rendering_state *render = &cmd->state.gfx.render;
          memcpy(render, cmd->merge_empty_render, sizeof(*render));

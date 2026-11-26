@@ -1794,13 +1794,15 @@ hk_apple9_prepare_draw_ex(struct hk_cmd_buffer *cmd, bool reads_buffers,
 
    /* A stream that continued across a hoisted image barrier must not write
     * memory: tiles of its earlier passes may still read what it writes. */
-   bool writes = gfx->xfb_enabled;
-   for (unsigned s = 0; s < MESA_SHADER_FRAGMENT + 1 && !writes; ++s) {
-      if (s != MESA_SHADER_COMPUTE && gfx->shaders[s])
-         writes = gfx->shaders[s]->writes_memory;
+   bool pre_raster_writes = gfx->xfb_enabled;
+   for (unsigned s = 0; s < ARRAY_SIZE(gfx->shaders) && !pre_raster_writes; ++s) {
+      if (s != MESA_SHADER_FRAGMENT && s != MESA_SHADER_COMPUTE && gfx->shaders[s])
+         pre_raster_writes = gfx->shaders[s]->writes_memory;
    }
-   writes |= gfx->shaders[MESA_SHADER_TASK] && gfx->shaders[MESA_SHADER_TASK]->writes_memory;
-   writes |= gfx->shaders[MESA_SHADER_MESH] && gfx->shaders[MESA_SHADER_MESH]->writes_memory;
+   bool writes =
+      pre_raster_writes ||
+      (gfx->shaders[MESA_SHADER_FRAGMENT] &&
+       gfx->shaders[MESA_SHADER_FRAGMENT]->writes_memory);
    const bool split_hoisted = writes && cs->merge_hoisted;
 
    if (unlikely(split_native || split_occlusion || split_samples ||
@@ -1875,7 +1877,9 @@ hk_apple9_prepare_draw_ex(struct hk_cmd_buffer *cmd, bool reads_buffers,
       reads |= gfx->shaders[s]->pre_raster_reads;
    }
    cs->pre_raster_reads |= reads;
+   cs->pre_raster_writes |= pre_raster_writes;
    cs->linear_store |= gfx->render.linear_store;
+   cs->image_store |= gfx->render.image_store;
 
    return true;
 }

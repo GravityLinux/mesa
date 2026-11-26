@@ -49,11 +49,29 @@
  * synchronization purposes only. Rather than submit a no-op job (slow),
  * we simply tie the fences together.
  */
+static inline int
+hk_syncobj_transfer(struct hk_device *dev, uint32_t dst_handle,
+                    uint64_t dst_point, uint32_t src_handle,
+                    uint64_t src_point, uint32_t flags)
+{
+   if (unlikely(dev->dev.ops.syncobj_transfer)) {
+      return dev->dev.ops.syncobj_transfer(&dev->dev, dst_handle, dst_point,
+                                           src_handle, src_point, flags);
+   }
+   return drmSyncobjTransfer(dev->dev.fd, dst_handle, dst_point, src_handle,
+                             src_point, flags);
+}
+
 static VkResult
 queue_submit_empty(struct hk_device *dev, struct hk_queue *queue,
                    struct vk_queue_submit *submit)
 {
-   int fd = dev->dev.fd;
+   UNUSED int fd = dev->dev.fd;
+   unsigned import_count = 0;
+   for (unsigned i = 0; i < submit->wait_count; ++i) {
+      if (submit->waits[i].stage_mask != VK_PIPELINE_STAGE_2_NONE)
+         import_count++;
+   }
 #ifdef HK_WAIT_WATCHDOG
    unsigned wd_count = submit->wait_count + submit->signal_count + 1;
    STACK_ARRAY(struct drm_asahi_sync, wd_syncs, wd_count);
@@ -72,7 +90,7 @@ queue_submit_empty(struct hk_device *dev, struct hk_queue *queue,
    }
    wd_signals[submit->signal_count] = (struct drm_asahi_sync){
       .handle = queue->drm.syncobj,
-      .timeline_value = queue->drm.timeline_value + submit->wait_count,
+      .timeline_value = queue->drm.timeline_value + import_count,
    };
    struct u_watchdog_objects wd_waits = {
       .objects = &wd_syncs[0].handle, .points = &wd_syncs[0].timeline_value,
@@ -91,7 +109,9 @@ queue_submit_empty(struct hk_device *dev, struct hk_queue *queue,
    int wd_result = 0, wd_error = 0;
 
 
-   /* Transfer the waits into the queue timeline. */
+   /* Transfer waits with a non-empty stage scope into the queue timeline.
+    * VK_PIPELINE_STAGE_2_NONE waits have an empty execution scope and must
+    * not block subsequent signal-only submits on queue->drm.syncobj. */
    for (unsigned i = 0; i < submit->wait_count; ++i) {
       struct vk_sync_wait *wait = &submit->waits[i];
 
@@ -105,16 +125,20 @@ queue_submit_empty(struct hk_device *dev, struct hk_queue *queue,
          break;
       }
 
-      int ret = drmSyncobjTransfer(fd, queue->drm.syncobj, ++queue->drm.timeline_value,
-                                  syncobj->syncobj, wait->wait_value, 0);
+      int ret = 0;
+      if (wait->stage_mask != VK_PIPELINE_STAGE_2_NONE) {
+         ret = hk_syncobj_transfer(dev, queue->drm.syncobj,
+                                   ++queue->drm.timeline_value,
+                                   syncobj->syncobj, wait->wait_value, 0);
+      }
       int transfer_error = errno;
       if (queue->completion_initialized) {
          /* Retain each imported fence independently. Appending another point
           * may otherwise garbage-collect a signaled error from the timeline.
           */
          if (!ret) {
-            ret = drmSyncobjTransfer(fd, queue->completion.syncobj, 0,
-                                     syncobj->syncobj, wait->wait_value, 0);
+            ret = hk_syncobj_transfer(dev, queue->completion.syncobj, 0,
+                                      syncobj->syncobj, wait->wait_value, 0);
             transfer_error = errno;
          }
          int status = hk_queue_completion_end(&queue->completion, ret == 0);
@@ -141,8 +165,9 @@ queue_submit_empty(struct hk_device *dev, struct hk_queue *queue,
       const struct vk_drm_syncobj *syncobj =
          vk_sync_as_drm_syncobj(signal->sync);
 
-      int ret = drmSyncobjTransfer(fd, syncobj->syncobj, signal->signal_value,
-                                  queue->drm.syncobj, queue->drm.timeline_value, 0);
+      int ret = hk_syncobj_transfer(dev, syncobj->syncobj, signal->signal_value,
+                                    queue->drm.syncobj,
+                                    queue->drm.timeline_value, 0);
       u_watchdog_ioctl("HK empty submit signal transfer", fd, ret, errno);
       if (ret) {
          wd_result = ret;
@@ -163,6 +188,9 @@ queue_submit_empty(struct hk_device *dev, struct hk_queue *queue,
       mesa_loge("empty submit syncobj transfer failed: %s", strerror(wd_error));
       return VK_ERROR_DEVICE_LOST;
    }
+
+   if (import_count > 0)
+      queue->empty_wait_timeline = queue->drm.timeline_value;
 
    return VK_SUCCESS;
 }
@@ -1099,7 +1127,9 @@ hk_defer_render_wait(struct hk_device *dev, struct hk_queue *queue,
       s->wait_tiling.engine[HK_SYNC_RENDER] == HK_SYNC_NONE ? HK_TILING_FRAGMENT_ONLY
       : (cs->pre_raster_reads & HK_READS_INTERNAL)         ? HK_TILING_INTERNAL
       : (cs->pre_raster_reads & HK_READS_UNKNOWN)          ? HK_TILING_UNKNOWN
-      : (cs->pre_raster_reads & HK_READS_IMAGES)           ? HK_TILING_IMAGES
+      : cs->pre_raster_writes                              ? HK_TILING_WRITER
+      : ((cs->pre_raster_reads & HK_READS_IMAGES) &&
+         queue->render_image_writer_pending)               ? HK_TILING_IMAGES
       : ((cs->pre_raster_reads & HK_READS_BUFFERS) &&
          queue->render_writer_pending)                     ? HK_TILING_WRITER
                                                            : HK_TILING_ELIDED;
@@ -1116,10 +1146,14 @@ hk_track_render_writes(struct hk_queue *queue, const struct hk_cs *cs,
                        const struct hk_sync_stream *s, bool deferred)
 {
    if (!deferred && s->wait_tiling.engine[HK_SYNC_RENDER] != HK_SYNC_NONE &&
-       s->wait_tiling.engine[HK_SYNC_RENDER] + 1 == s->index)
+       s->wait_tiling.engine[HK_SYNC_RENDER] + 1 == s->index) {
       queue->render_writer_pending = false;
+      queue->render_image_writer_pending = false;
+   }
    if (cs->merge_writes || cs->linear_store)
       queue->render_writer_pending = true;
+   if (cs->merge_writes || cs->linear_store || cs->image_store)
+      queue->render_image_writer_pending = true;
 }
 
 static uint16_t
@@ -1172,6 +1206,15 @@ queue_submit(struct hk_device *dev, struct hk_queue *queue,
     */
    if (debug_get_option_hk_null_submit())
       return queue_submit_empty(dev, queue, submit);
+
+   if (queue->empty_wait_timeline != 0 &&
+       !dev->dev.ops.syncobj_transfer && dev->dev.fd >= 0) {
+      uint64_t completed = 0;
+      if (drmSyncobjQuery(dev->dev.fd, &queue->drm.syncobj, &completed, 1) == 0 &&
+          completed >= queue->empty_wait_timeline) {
+         queue->empty_wait_timeline = 0;
+      }
+   }
 
    bool has_future_wait = false;
    for (unsigned w = 0; w < submit->wait_count; ++w) {
@@ -1250,7 +1293,7 @@ queue_submit(struct hk_device *dev, struct hk_queue *queue,
       hk_feedback_plan_fini(&fb_plan);
       VkResult result = queue_submit_empty(dev, queue, submit);
       if (result == VK_SUCCESS) {
-         hk_sync_next_submit(&sync);
+         hk_sync_next_submit_waited(&sync, HK_SYNC_NONE, HK_SYNC_NONE, 0);
          queue->sync = sync;
       } else {
          hk_feedback_device_invalidate_all(dev);
@@ -1268,18 +1311,6 @@ queue_submit(struct hk_device *dev, struct hk_queue *queue,
    unsigned wait_count =
       hk_fill_submit_wait_syncs(syncs, submit->waits, submit->wait_count);
 
-   for (unsigned i = 0; i < submit->signal_count; ++i) {
-      asahi_fill_sync(&syncs[wait_count + i], submit->signals[i].sync,
-                      submit->signals[i].signal_value);
-   }
-
-   /* Signal progress on the queue itself */
-   syncs[wait_count + submit->signal_count] = (struct drm_asahi_sync){
-      .sync_type = DRM_ASAHI_SYNC_TIMELINE_SYNCOBJ,
-      .handle = queue->drm.syncobj,
-      .timeline_value = ++queue->drm.timeline_value,
-   };
-
    /* Now setup the command structs */
    struct util_dynarray payload = UTIL_DYNARRAY_INIT;
 
@@ -1288,6 +1319,7 @@ queue_submit(struct hk_device *dev, struct hk_queue *queue,
    unsigned slice_cmds = 0;
    size_t last_cmd_offset = 0;
    bool slice_waits_vdm = false, slice_waits_cdm = false;
+   uint32_t vdm_waited_cdm = HK_SYNC_NONE, cdm_waited_vdm = HK_SYNC_NONE;
    const unsigned slice_limit = max_commands_per_submit(dev);
 
    for (unsigned i = 0; i < submit->command_buffer_count; ++i) {
@@ -1319,10 +1351,31 @@ queue_submit(struct hk_device *dev, struct hk_queue *queue,
          }
          slice_cmds++;
          const struct hk_sync_dep *wait = &streams[cs->sync_id].wait;
+         uint32_t wait_vdm = wait->engine[HK_SYNC_RENDER];
+         uint32_t wait_cdm = wait->engine[HK_SYNC_CDM];
+         UNUSED bool injected_cdm_wait = false;
+         if (cs->type == HK_CS_VDM && nr_vdm == 0 &&
+             queue->cdm_has_unjoined_wait && wait_cdm == HK_SYNC_NONE) {
+            /* An earlier CDM-only submit had wait semaphores targeting stages
+             * that VDM can execute; join CDM before the first VDM command. */
+            wait_cdm = 0;
+            injected_cdm_wait = true;
+         }
+         if (cs->type == HK_CS_VDM && wait_cdm != HK_SYNC_NONE) {
+            /* VDM subqueue order means a later render does not need to repeat
+             * a CDM wait already satisfied by an earlier render's tiling. */
+            if (vdm_waited_cdm != HK_SYNC_NONE && wait_cdm <= vdm_waited_cdm)
+               wait_cdm = HK_SYNC_NONE;
+            else
+               vdm_waited_cdm = wait_cdm;
+         } else if (cs->type == HK_CS_CDM && wait_vdm != HK_SYNC_NONE) {
+            if (cdm_waited_vdm == HK_SYNC_NONE || cdm_waited_vdm < wait_vdm)
+               cdm_waited_vdm = wait_vdm;
+         }
          struct drm_asahi_cmd_header header =
             agx_cmd_header(cs->type == HK_CS_CDM,
-                           hk_ioctl_barrier(wait->engine[HK_SYNC_RENDER], slice_vdm),
-                           hk_ioctl_barrier(wait->engine[HK_SYNC_CDM], slice_cdm));
+                           hk_ioctl_barrier(wait_vdm, slice_vdm),
+                           hk_ioctl_barrier(wait_cdm, slice_cdm));
 
          last_cmd_offset = payload.size;
          slice_waits_vdm |= header.vdm_barrier == 0;
@@ -1391,9 +1444,11 @@ queue_submit(struct hk_device *dev, struct hk_queue *queue,
                const struct hk_sync_stream *ws = &streams[cs->sync_id];
                unsigned waits =
                   (ws->wait.engine[HK_SYNC_RENDER] != HK_SYNC_NONE) |
-                  ((ws->wait.engine[HK_SYNC_CDM] != HK_SYNC_NONE) << 1) |
+                  ((wait_cdm != HK_SYNC_NONE) << 1) |
                   ((!deferred && ws->wait_tiling.engine[HK_SYNC_RENDER] != HK_SYNC_NONE) << 2) |
-                  ((ws->wait_tiling.engine[HK_SYNC_CDM] != HK_SYNC_NONE) << 3);
+                  ((wait_cdm != HK_SYNC_NONE &&
+                    (injected_cdm_wait ||
+                     ws->wait_tiling.engine[HK_SYNC_CDM] != HK_SYNC_NONE)) << 3);
                agx_timeline_emit(TL_RENDER_INFO, waits, tl_timestamp_key(cmd.ts_vtx.start),
                   cs->diag.color0, cs->diag.depth,
                   cs->diag.area | ((uint64_t)cs->diag.view << 32),
@@ -1425,22 +1480,66 @@ queue_submit(struct hk_device *dev, struct hk_queue *queue,
     * order. If an engine is absent from the final ioctl and no command in the
     * final ioctl already waits on it, join it on the final command so earlier
     * commands in the slice are not stalled unnecessarily.
+    *
+    * When CDM is absent from the whole submission (slice_cdm == 0) and only
+    * older submits have unwaited CDMs (with no unjoined CDM-only wait
+    * semaphores), queue->drm.syncobj's timeline chain already covers them:
+    * avoid stalling VDM tiling with join->cdm_barrier=0 and transfer the
+    * timeline point to user out-syncs after submit instead (unless an
+    * unsatisfied empty-submit wait is sitting on queue->drm.syncobj).
     */
+   bool transfer_out_signals = false;
    struct drm_asahi_cmd_header *join = payload.data + last_cmd_offset;
    if (nr_vdm == slice_vdm && !slice_waits_vdm) {
       assert(join->vdm_barrier == DRM_ASAHI_BARRIER_NONE);
       join->vdm_barrier = 0;
+      if (cdm_waited_vdm == HK_SYNC_NONE || cdm_waited_vdm < slice_vdm)
+         cdm_waited_vdm = slice_vdm;
    }
    if (nr_cdm == slice_cdm && !slice_waits_cdm) {
-      assert(join->cdm_barrier == DRM_ASAHI_BARRIER_NONE);
-      join->cdm_barrier = 0;
+      if (slice_cdm > 0) {
+         if (vdm_waited_cdm == HK_SYNC_NONE || vdm_waited_cdm < slice_cdm) {
+            assert(join->cdm_barrier == DRM_ASAHI_BARRIER_NONE);
+            join->cdm_barrier = 0;
+            vdm_waited_cdm = slice_cdm;
+         }
+      } else if (sync.cdm_unwaited && vdm_waited_cdm == HK_SYNC_NONE) {
+         if ((dev->dev.params.features & DRM_ASAHI_FEATURE_FRAGMENT_BARRIER) &&
+             !queue->cdm_has_unjoined_wait &&
+             (submit->signal_count == 0 ||
+              (queue->empty_wait_timeline == 0 &&
+               (dev->dev.ops.syncobj_transfer || dev->dev.fd >= 0)))) {
+            transfer_out_signals = submit->signal_count > 0;
+         } else {
+            assert(join->cdm_barrier == DRM_ASAHI_BARRIER_NONE);
+            join->cdm_barrier = 0;
+            vdm_waited_cdm = 0;
+         }
+      }
+   }
+
+   /* Signal progress on the queue itself (and user out-syncs unless deferred
+    * to post-submit drmSyncobjTransfer). */
+   const struct drm_asahi_sync queue_signal = {
+      .sync_type = DRM_ASAHI_SYNC_TIMELINE_SYNCOBJ,
+      .handle = queue->drm.syncobj,
+      .timeline_value = ++queue->drm.timeline_value,
+   };
+   if (transfer_out_signals) {
+      syncs[wait_count] = queue_signal;
+   } else {
+      for (unsigned i = 0; i < submit->signal_count; ++i) {
+         asahi_fill_sync(&syncs[wait_count + i], submit->signals[i].sync,
+                         submit->signals[i].signal_value);
+      }
+      syncs[wait_count + submit->signal_count] = queue_signal;
    }
 
    struct drm_asahi_submit submit_ioctl = {
       .flags = 0,
       .queue_id = queue->drm.id,
       .in_sync_count = wait_count,
-      .out_sync_count = submit->signal_count + 1,
+      .out_sync_count = transfer_out_signals ? 1 : submit->signal_count + 1,
       .cmdbuf_size = payload.size,
       .syncs = (uint64_t)(uintptr_t)(syncs),
       .cmdbuf = (uint64_t)(uintptr_t)(payload.data),
@@ -1469,12 +1568,42 @@ queue_submit(struct hk_device *dev, struct hk_queue *queue,
                                    queue, reasons);
    }
 
+   if (result == VK_SUCCESS && transfer_out_signals) {
+      for (unsigned i = 0; i < submit->signal_count; ++i) {
+         const struct vk_sync_signal *signal = &submit->signals[i];
+         assert(vk_sync_type_is_drm_syncobj(signal->sync->type));
+         const struct vk_drm_syncobj *syncobj =
+            vk_sync_as_drm_syncobj(signal->sync);
+         int ret = hk_syncobj_transfer(dev, syncobj->syncobj,
+                                       signal->signal_value,
+                                       queue->drm.syncobj,
+                                       queue->drm.timeline_value, 0);
+         if (ret) {
+            mesa_loge("syncobj signal transfer failed: %s", strerror(errno));
+            result = VK_ERROR_DEVICE_LOST;
+            break;
+         }
+      }
+   }
+
    free(reasons);
    hk_feedback_plan_fini(&fb_plan);
    util_dynarray_fini(&payload);
    STACK_ARRAY_FINISH(syncs);
    if (result == VK_SUCCESS) {
-      hk_sync_next_submit(&sync);
+      if (vdm_waited_cdm != HK_SYNC_NONE) {
+         queue->cdm_has_unjoined_wait = false;
+      } else if (nr_cdm > 0 && nr_vdm == 0) {
+         for (unsigned w = 0; w < submit->wait_count; ++w) {
+            unsigned dst_stages =
+               hk_sync_stage_mask(submit->waits[w].stage_mask, false);
+            if (dst_stages & ~(HK_SYNC_COMPUTE | HK_SYNC_DISPATCH_INDIRECT)) {
+               queue->cdm_has_unjoined_wait = true;
+               break;
+            }
+         }
+      }
+      hk_sync_next_submit_waited(&sync, vdm_waited_cdm, cdm_waited_vdm, nr_cdm);
       queue->sync = sync;
    } else {
       hk_feedback_queue_finish(dev, queue->drm.syncobj);
@@ -1529,7 +1658,7 @@ hk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
    if (result != VK_SUCCESS) {
       hk_feedback_queue_finish(dev, queue->drm.syncobj);
       hk_feedback_device_invalidate_all(dev);
-      result = vk_queue_set_lost(&queue->vk, "Submit failed");
+      return vk_queue_set_lost(&queue->vk, "Submit failed");
    }
 
    if (dev->dev.debug & AGX_DBG_SYNC) {

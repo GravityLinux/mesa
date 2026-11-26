@@ -54,6 +54,18 @@ struct hk_sync_dep {
 struct hk_sync_state {
    struct hk_sync_dep frontier[HK_SYNC_STAGE_COUNT];
    struct hk_sync_dep pending[HK_SYNC_STAGE_COUNT];
+   /* Cross-engine dependencies not yet satisfied on the opposite engine.
+    * Mirrors frontier/pending, except that once the opposite engine waits
+    * on engine e up to index W, entries <= W are cleared at submit boundary
+    * instead of being promoted to 0 (which would falsely wait on later work
+    * of engine e).
+    */
+   struct hk_sync_dep cross_frontier[HK_SYNC_STAGE_COUNT];
+   struct hk_sync_dep cross_pending[HK_SYNC_STAGE_COUNT];
+   /* True when a previously submitted CDM has not yet been waited on by any
+    * render command on this queue.
+    */
+   bool cdm_unwaited;
 };
 
 struct hk_sync_event {
@@ -139,7 +151,10 @@ hk_sync_init(struct hk_sync_state *state)
    for (unsigned s = 0; s < HK_SYNC_STAGE_COUNT; ++s) {
       state->frontier[s] = hk_sync_empty();
       state->pending[s] = hk_sync_empty();
+      state->cross_frontier[s] = hk_sync_empty();
+      state->cross_pending[s] = hk_sync_empty();
    }
+   state->cdm_unwaited = false;
 }
 
 /* Each barrier is processed separately: unioning all source and destination
@@ -151,17 +166,34 @@ static inline void
 hk_sync_barrier(struct hk_sync_state *state, unsigned src, unsigned dst)
 {
    struct hk_sync_dep dep = hk_sync_empty();
+   struct hk_sync_dep cross_dep = hk_sync_empty();
    for (unsigned s = 0; s < HK_SYNC_STAGE_COUNT; ++s) {
       if (src & (1u << s)) {
          hk_sync_join(&dep, state->frontier[s]);
          hk_sync_join(&dep, state->pending[s]);
+         hk_sync_join(&cross_dep, state->cross_frontier[s]);
+         hk_sync_join(&cross_dep, state->cross_pending[s]);
       }
    }
 
    for (unsigned s = 0; s < HK_SYNC_STAGE_COUNT; ++s) {
-      if (dst & (1u << s))
+      if (dst & (1u << s)) {
          hk_sync_join(&state->pending[s], dep);
+         hk_sync_join(&state->cross_pending[s], cross_dep);
+      }
    }
+}
+
+static inline struct hk_sync_dep
+hk_sync_stage_pending(const struct hk_sync_state *state, unsigned s,
+                      enum hk_sync_engine engine)
+{
+   enum hk_sync_engine other =
+      engine == HK_SYNC_RENDER ? HK_SYNC_CDM : HK_SYNC_RENDER;
+   struct hk_sync_dep dep = hk_sync_empty();
+   dep.engine[engine] = state->pending[s].engine[engine];
+   dep.engine[other] = state->cross_pending[s].engine[other];
+   return dep;
 }
 
 /* Dependency of work in the given stages, without recording that work. */
@@ -172,7 +204,7 @@ hk_sync_pending(const struct hk_sync_state *state, unsigned stages,
    struct hk_sync_dep dep = hk_sync_empty();
    for (unsigned s = 0; s < HK_SYNC_STAGE_COUNT; ++s) {
       if (stages & (1u << s))
-         hk_sync_join(&dep, state->pending[s]);
+         hk_sync_join(&dep, hk_sync_stage_pending(state, s, engine));
    }
    if (dep.engine[engine] == index)
       dep.engine[engine] = HK_SYNC_NONE;
@@ -187,13 +219,16 @@ hk_sync_work(struct hk_sync_state *state, unsigned stages,
    struct hk_sync_dep dep = hk_sync_empty();
    for (unsigned s = 0; s < HK_SYNC_STAGE_COUNT; ++s) {
       if (stages & (1u << s)) {
-         hk_sync_join(&dep, state->pending[s]);
+         hk_sync_join(&dep, hk_sync_stage_pending(state, s, engine));
          /* Subqueue order makes the latest producer cover older producers on
           * that engine, but says nothing about the other engine.
           */
          uint32_t *last = &state->frontier[s].engine[engine];
          if (*last == HK_SYNC_NONE || *last < index)
             *last = index;
+         uint32_t *cross_last = &state->cross_frontier[s].engine[engine];
+         if (*cross_last == HK_SYNC_NONE || *cross_last < index)
+            *cross_last = index;
       }
    }
 
@@ -213,18 +248,52 @@ hk_sync_rebase(uint32_t index, uint32_t submitted)
    return index > submitted ? index - submitted : 0;
 }
 
-/* A later ioctl can only name the latest completion of an older subqueue. */
+/* A later ioctl can only name the latest completion of an older subqueue.
+ * Cross-engine dependencies already waited on by the opposite engine in this
+ * submit are satisfied for every subsequent command on that opposite engine
+ * (by subqueue FIFO order) and are pruned rather than promoted to 0.
+ */
 static inline void
-hk_sync_next_submit(struct hk_sync_state *state)
+hk_sync_next_submit_waited(struct hk_sync_state *state,
+                           uint32_t vdm_waited_cdm, uint32_t cdm_waited_vdm,
+                           uint32_t nr_cdm)
 {
+   const uint32_t cross_waited[HK_SYNC_ENGINE_COUNT] = {
+      [HK_SYNC_RENDER] = cdm_waited_vdm,
+      [HK_SYNC_CDM] = vdm_waited_cdm,
+   };
    for (unsigned s = 0; s < HK_SYNC_STAGE_COUNT; ++s) {
       for (unsigned e = 0; e < HK_SYNC_ENGINE_COUNT; ++e) {
          if (state->frontier[s].engine[e] != HK_SYNC_NONE)
             state->frontier[s].engine[e] = 0;
          if (state->pending[s].engine[e] != HK_SYNC_NONE)
             state->pending[s].engine[e] = 0;
+
+         uint32_t w = cross_waited[e];
+         if (state->cross_frontier[s].engine[e] != HK_SYNC_NONE) {
+            state->cross_frontier[s].engine[e] =
+               (w != HK_SYNC_NONE && state->cross_frontier[s].engine[e] <= w)
+                  ? HK_SYNC_NONE
+                  : 0;
+         }
+         if (state->cross_pending[s].engine[e] != HK_SYNC_NONE) {
+            state->cross_pending[s].engine[e] =
+               (w != HK_SYNC_NONE && state->cross_pending[s].engine[e] <= w)
+                  ? HK_SYNC_NONE
+                  : 0;
+         }
       }
    }
+   if (nr_cdm > 0)
+      state->cdm_unwaited = (vdm_waited_cdm == HK_SYNC_NONE || vdm_waited_cdm < nr_cdm);
+   else if (vdm_waited_cdm != HK_SYNC_NONE)
+      state->cdm_unwaited = false;
+}
+
+static inline void
+hk_sync_next_submit(struct hk_sync_state *state)
+{
+   hk_sync_next_submit_waited(state, HK_SYNC_NONE, HK_SYNC_NONE, 0);
 }
 
 #ifdef __cplusplus

@@ -54,19 +54,55 @@ struct recorded_cmd {
    uint16_t cmd_type;
    uint16_t vdm_barrier;
    uint16_t cdm_barrier;
+   uint64_t render_flags;
 };
 
 struct recorded_slice {
    uint32_t in_sync_count;
    uint32_t out_sync_count;
    uint32_t in_handle;
+   uint64_t in_timeline_value;
+   uint32_t last_in_handle;
+   uint64_t last_in_timeline_value;
    uint32_t out_handle;
+   uint64_t out_timeline_value;
    unsigned cmd_count;
    struct recorded_cmd cmds[64];
 };
 
 static struct recorded_slice mock_slices[32];
 static unsigned mock_slice_count;
+
+struct recorded_transfer {
+   uint32_t dst_handle;
+   uint64_t dst_point;
+   uint32_t src_handle;
+   uint64_t src_point;
+   unsigned slice_count_before;
+};
+
+static struct recorded_transfer mock_transfers[32];
+static unsigned mock_transfer_count;
+
+static int
+mock_syncobj_transfer(struct agx_device *dev, uint32_t dst_handle,
+                      uint64_t dst_point, uint32_t src_handle,
+                      uint64_t src_point, uint32_t flags)
+{
+   (void)dev;
+   (void)flags;
+   if (mock_transfer_count < ARRAY_SIZE(mock_transfers)) {
+      mock_transfers[mock_transfer_count] = (struct recorded_transfer){
+         .dst_handle = dst_handle,
+         .dst_point = dst_point,
+         .src_handle = src_handle,
+         .src_point = src_point,
+         .slice_count_before = mock_slice_count,
+      };
+   }
+   mock_transfer_count++;
+   return 0;
+}
 
 static int
 mock_submit(struct agx_device *dev, struct drm_asahi_submit *submit)
@@ -78,20 +114,33 @@ mock_submit(struct agx_device *dev, struct drm_asahi_submit *submit)
    s->out_sync_count = submit->out_sync_count;
    const struct drm_asahi_sync *syncs =
       (const struct drm_asahi_sync *)(uintptr_t)submit->syncs;
-   if (s->in_sync_count)
+   if (s->in_sync_count) {
       s->in_handle = syncs[0].handle;
-   if (s->out_sync_count)
+      s->in_timeline_value = syncs[0].timeline_value;
+      s->last_in_handle = syncs[s->in_sync_count - 1].handle;
+      s->last_in_timeline_value = syncs[s->in_sync_count - 1].timeline_value;
+   }
+   if (s->out_sync_count) {
       s->out_handle = syncs[s->in_sync_count].handle;
+      s->out_timeline_value = syncs[s->in_sync_count].timeline_value;
+   }
 
    const uint8_t *buf = (const uint8_t *)(uintptr_t)submit->cmdbuf;
    uint32_t offs = 0;
    while (offs < submit->cmdbuf_size) {
       const struct drm_asahi_cmd_header *hdr = (const void *)(buf + offs);
       assert(s->cmd_count < ARRAY_SIZE(s->cmds));
+      uint64_t render_flags = 0;
+      if (hdr->cmd_type == DRM_ASAHI_CMD_RENDER &&
+          hdr->size >= sizeof(struct drm_asahi_cmd_render)) {
+         const struct drm_asahi_cmd_render *r = (const void *)(hdr + 1);
+         render_flags = r->flags;
+      }
       s->cmds[s->cmd_count++] = (struct recorded_cmd){
          .cmd_type = hdr->cmd_type,
          .vdm_barrier = hdr->vdm_barrier,
          .cdm_barrier = hdr->cdm_barrier,
+         .render_flags = render_flags,
       };
       offs += sizeof(*hdr) + hdr->size;
    }
@@ -263,8 +312,14 @@ test_mixed_engine_multislice_in_syncs(void)
       .base = {.type = &syncobj_type},
       .syncobj = 77,
    };
-   struct vk_sync_wait wait = {.sync = &wait_syncobj.base};
-   struct vk_sync_signal signal = {.sync = &signal_syncobj.base};
+   struct vk_sync_wait wait = {
+      .sync = &wait_syncobj.base,
+      .stage_mask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+   };
+   struct vk_sync_signal signal = {
+      .sync = &signal_syncobj.base,
+      .stage_mask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+   };
    struct vk_command_buffer *cbs[] = {&cmd->vk};
    struct vk_queue_submit submit = {
       .wait_count = 1,
@@ -433,8 +488,14 @@ test_batched_submit_and_intra_barriers(void)
       .base = {.type = &syncobj_type},
       .syncobj = 77,
    };
-   struct vk_sync_wait wait = {.sync = &wait_syncobj.base};
-   struct vk_sync_signal signal = {.sync = &signal_syncobj.base};
+   struct vk_sync_wait wait = {
+      .sync = &wait_syncobj.base,
+      .stage_mask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+   };
+   struct vk_sync_signal signal = {
+      .sync = &signal_syncobj.base,
+      .stage_mask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+   };
    struct vk_command_buffer *cbs[] = {&cmd->vk};
    struct vk_queue_submit submit = {
       .wait_count = 1,
@@ -1420,6 +1481,313 @@ test_sync_ordering_edge_cases(void)
    return 0;
 }
 
+static int
+test_cross_submit_overlap_and_image_writer_tracking(void)
+{
+   struct hk_device *dev = calloc(1, sizeof(*dev));
+   struct hk_queue *queue = calloc(1, sizeof(*queue));
+   struct hk_cmd_buffer *cmd = calloc(1, sizeof(*cmd));
+   CHECK(dev && queue && cmd);
+
+   dev->dev.chip = AGX_CHIP_G16G;
+   dev->dev.params.max_commands_per_submission = 64;
+   dev->dev.params.features = DRM_ASAHI_FEATURE_FRAGMENT_BARRIER;
+   dev->dev.ops.submit = mock_submit;
+   dev->dev.ops.syncobj_transfer = mock_syncobj_transfer;
+   vk_object_base_init(&dev->vk, &queue->vk.base, VK_OBJECT_TYPE_QUEUE);
+   vk_object_base_init(&dev->vk, &cmd->vk.base, VK_OBJECT_TYPE_COMMAND_BUFFER);
+   list_inithead(&cmd->control_streams);
+   hk_sync_init(&queue->sync);
+   queue->drm.syncobj = 99;
+
+   struct vk_sync_type syncobj_type = {.finish = vk_drm_syncobj_finish};
+   struct vk_drm_syncobj signal_syncobj = {
+      .base = {.type = &syncobj_type},
+      .syncobj = 77,
+   };
+   struct vk_drm_syncobj wait_syncobj = {
+      .base = {.type = &syncobj_type},
+      .syncobj = 55,
+   };
+   struct vk_sync_signal sig = {
+      .sync = &signal_syncobj.base,
+      .stage_mask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+      .signal_value = 0,
+   };
+   struct vk_sync_wait wt = {
+      .sync = &wait_syncobj.base,
+      .stage_mask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+      .wait_value = 0,
+   };
+
+   uint8_t buf[256] = {0};
+   /* Submit 1: CDM #1 -> GRAPHICS barrier -> VDM #1 -> VDM #2 (redundant
+    * cdm_barrier elided) -> TRANSFER CDM #2 (e.g. query copy). */
+   add_test_cs(cmd, HK_CS_CDM, HK_SYNC_FRAGMENT, buf, sizeof(buf));
+   hk_cmd_sync_barrier(cmd, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                       VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT,
+                       VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+                       VK_ACCESS_2_MEMORY_READ_BIT);
+   add_test_cs(cmd, HK_CS_VDM, HK_SYNC_GRAPHICS, buf, sizeof(buf));
+   hk_cmd_sync_barrier(cmd, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                       VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+                       VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+                       VK_ACCESS_2_SHADER_READ_BIT);
+   add_test_cs(cmd, HK_CS_VDM, HK_SYNC_GRAPHICS, buf, sizeof(buf));
+   hk_cmd_sync_barrier(cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                       VK_PIPELINE_STAGE_2_COPY_BIT,
+                       VK_ACCESS_2_MEMORY_WRITE_BIT,
+                       VK_ACCESS_2_TRANSFER_READ_BIT);
+   add_test_cs(cmd, HK_CS_CDM, HK_SYNC_TRANSFER, buf, sizeof(buf));
+
+   struct vk_command_buffer *cbs[] = {&cmd->vk};
+   struct vk_queue_submit submit = {
+      .command_buffer_count = 1,
+      .command_buffers = cbs,
+   };
+
+   mock_slice_count = 0;
+   mock_transfer_count = 0;
+   CHECK(hk_queue_submit(&queue->vk, &submit) == VK_SUCCESS);
+   CHECK(mock_slice_count == 1 && mock_slices[0].cmd_count == 4);
+   /* VDM #1 waits on CDM #1; VDM #2 elides redundant cdm_barrier! */
+   CHECK(mock_slices[0].cmds[1].cdm_barrier == 1);
+   CHECK(mock_slices[0].cmds[2].cdm_barrier == DRM_ASAHI_BARRIER_NONE);
+   CHECK(queue->sync.cdm_unwaited);
+
+   /* Submit 2 (VDM-only with signal semaphore, e.g. present-blit): must NOT
+    * fabricate cdm_barrier=0 on Submit 1's query copy, must defer vdm_barrier
+    * to fragment, and must transfer queue->drm.syncobj to signal_syncobj! */
+   list_for_each_entry_safe(struct hk_cs, cs, &cmd->control_streams, node) {
+      list_del(&cs->node);
+      hk_cs_destroy(cs);
+   }
+   util_dynarray_clear(&cmd->sync_events);
+   util_dynarray_clear(&cmd->sync_remap);
+   util_dynarray_clear(&cmd->sync_first_event);
+
+   add_test_cs(cmd, HK_CS_VDM, HK_SYNC_GRAPHICS, buf, sizeof(buf));
+   struct vk_queue_submit submit_sig = {
+      .command_buffer_count = 1,
+      .command_buffers = cbs,
+      .signal_count = 1,
+      .signals = &sig,
+   };
+   mock_slice_count = 0;
+   mock_transfer_count = 0;
+   CHECK(hk_queue_submit(&queue->vk, &submit_sig) == VK_SUCCESS);
+   CHECK(mock_slice_count == 1 && mock_slices[0].cmd_count == 1);
+   CHECK(mock_slices[0].cmds[0].cdm_barrier == DRM_ASAHI_BARRIER_NONE);
+   CHECK(mock_slices[0].cmds[0].render_flags &
+         DRM_ASAHI_RENDER_VDM_BARRIER_FRAGMENT);
+   CHECK(mock_slices[0].out_sync_count == 1 && mock_slices[0].out_handle == 99);
+   CHECK(mock_transfer_count == 1);
+   CHECK(mock_transfers[0].dst_handle == 77 && mock_transfers[0].dst_point == 0);
+   CHECK(mock_transfers[0].src_handle == 99 &&
+         mock_transfers[0].src_point == queue->drm.timeline_value);
+
+   /* Empty wait at VK_PIPELINE_STAGE_2_NONE has empty execution scope and must
+    * NOT import into queue->drm.syncobj (so neither signal-only submits nor
+    * transfer_out_signals can deadlock on it). */
+   struct vk_sync_wait wt_none = {
+      .sync = &wait_syncobj.base,
+      .stage_mask = VK_PIPELINE_STAGE_2_NONE,
+      .wait_value = 0,
+   };
+   struct vk_queue_submit empty_none_wait = {
+      .wait_count = 1,
+      .waits = &wt_none,
+   };
+   mock_transfer_count = 0;
+   CHECK(hk_queue_submit(&queue->vk, &empty_none_wait) == VK_SUCCESS);
+   CHECK(mock_transfer_count == 0);
+   CHECK(queue->empty_wait_timeline == 0);
+
+   /* Empty wait with a real stage scope (e.g. COMPUTE_SHADER) imports into
+    * queue->drm.syncobj and sets queue->empty_wait_timeline so a subsequent
+    * VDM-only submit with older unwaited CDM does NOT copy queue->drm.syncobj
+    * to its out-signal, falling back to join->cdm_barrier=0 + direct out_syncs. */
+   struct vk_sync_wait wt_empty_comp = {
+      .sync = &wait_syncobj.base,
+      .stage_mask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+      .wait_value = 0,
+   };
+   struct vk_queue_submit empty_comp_wait = {
+      .wait_count = 1,
+      .waits = &wt_empty_comp,
+   };
+   mock_transfer_count = 0;
+   CHECK(hk_queue_submit(&queue->vk, &empty_comp_wait) == VK_SUCCESS);
+   CHECK(mock_transfer_count == 1 && mock_transfers[0].dst_handle == 99);
+   CHECK(queue->empty_wait_timeline == queue->drm.timeline_value);
+
+   mock_slice_count = 0;
+   mock_transfer_count = 0;
+   CHECK(hk_queue_submit(&queue->vk, &submit_sig) == VK_SUCCESS);
+   CHECK(mock_slice_count == 1 && mock_slices[0].cmd_count == 1);
+   CHECK(mock_slices[0].cmds[0].cdm_barrier == 0);
+   CHECK(mock_slices[0].out_sync_count == 2);
+   CHECK(mock_transfer_count == 0);
+   queue->empty_wait_timeline = 0;
+
+   /* CDM-only submit waiting on semaphore S at ALL_COMMANDS sets
+    * cdm_has_unjoined_wait so the first VDM command of the next VDM-only
+    * submit joins CDM with cdm_barrier=0 (preserving wait ordering), and then
+    * clears cdm_has_unjoined_wait. */
+   list_for_each_entry_safe(struct hk_cs, cs, &cmd->control_streams, node) {
+      list_del(&cs->node);
+      hk_cs_destroy(cs);
+   }
+   util_dynarray_clear(&cmd->sync_events);
+   util_dynarray_clear(&cmd->sync_remap);
+   util_dynarray_clear(&cmd->sync_first_event);
+   hk_sync_init(&queue->sync);
+   add_test_cs(cmd, HK_CS_CDM, HK_SYNC_COMPUTE, buf, sizeof(buf));
+   struct vk_queue_submit submit_wait = {
+      .wait_count = 1,
+      .waits = &wt,
+      .command_buffer_count = 1,
+      .command_buffers = cbs,
+   };
+   mock_slice_count = 0;
+   CHECK(hk_queue_submit(&queue->vk, &submit_wait) == VK_SUCCESS);
+   CHECK(queue->cdm_has_unjoined_wait);
+
+   list_for_each_entry_safe(struct hk_cs, cs, &cmd->control_streams, node) {
+      list_del(&cs->node);
+      hk_cs_destroy(cs);
+   }
+   util_dynarray_clear(&cmd->sync_events);
+   util_dynarray_clear(&cmd->sync_remap);
+   util_dynarray_clear(&cmd->sync_first_event);
+   add_test_cs(cmd, HK_CS_VDM, HK_SYNC_GRAPHICS, buf, sizeof(buf));
+   add_test_cs(cmd, HK_CS_VDM, HK_SYNC_GRAPHICS, buf, sizeof(buf));
+   mock_slice_count = 0;
+   CHECK(hk_queue_submit(&queue->vk, &submit) == VK_SUCCESS);
+   CHECK(mock_slice_count == 1 && mock_slices[0].cmd_count == 2);
+   CHECK(mock_slices[0].cmds[0].cdm_barrier == 0);
+   CHECK(mock_slices[0].cmds[1].cdm_barrier == DRM_ASAHI_BARRIER_NONE);
+   CHECK(!queue->cdm_has_unjoined_wait);
+
+   /* CDM-only submit waiting ONLY at COMPUTE_SHADER (disjoint from VDM) does
+    * NOT set cdm_has_unjoined_wait, so a subsequent signal-less VDM-only
+    * submit stays unblocked (cdm_barrier=NONE). */
+   list_for_each_entry_safe(struct hk_cs, cs, &cmd->control_streams, node) {
+      list_del(&cs->node);
+      hk_cs_destroy(cs);
+   }
+   util_dynarray_clear(&cmd->sync_events);
+   util_dynarray_clear(&cmd->sync_remap);
+   util_dynarray_clear(&cmd->sync_first_event);
+   hk_sync_init(&queue->sync);
+   add_test_cs(cmd, HK_CS_CDM, HK_SYNC_COMPUTE, buf, sizeof(buf));
+   struct vk_sync_wait wt_comp = {
+      .sync = &wait_syncobj.base,
+      .stage_mask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+      .wait_value = 0,
+   };
+   struct vk_queue_submit submit_comp_wait = {
+      .wait_count = 1,
+      .waits = &wt_comp,
+      .command_buffer_count = 1,
+      .command_buffers = cbs,
+   };
+   CHECK(hk_queue_submit(&queue->vk, &submit_comp_wait) == VK_SUCCESS);
+   CHECK(!queue->cdm_has_unjoined_wait);
+
+   list_for_each_entry_safe(struct hk_cs, cs, &cmd->control_streams, node) {
+      list_del(&cs->node);
+      hk_cs_destroy(cs);
+   }
+   util_dynarray_clear(&cmd->sync_events);
+   util_dynarray_clear(&cmd->sync_remap);
+   util_dynarray_clear(&cmd->sync_first_event);
+   add_test_cs(cmd, HK_CS_VDM, HK_SYNC_GRAPHICS, buf, sizeof(buf));
+   mock_slice_count = 0;
+   CHECK(hk_queue_submit(&queue->vk, &submit) == VK_SUCCESS);
+   CHECK(mock_slice_count == 1 && mock_slices[0].cmd_count == 1);
+   CHECK(mock_slices[0].cmds[0].cdm_barrier == DRM_ASAHI_BARRIER_NONE);
+
+   /* Image-writer & pre_raster_writes tracking for tiling deferral:
+    * - R1 (image_store=false) -> ALL_GRAPHICS -> R2 (HK_READS_IMAGES, image_store=true):
+    *   R2 defers because no prior render wrote a readable image.
+    * - R2 -> ALL_GRAPHICS -> R3 (HK_READS_IMAGES, image_store=false):
+    *   R3 does NOT defer because R2 wrote a readable image (RAW hazard).
+    * - R3 -> ALL_GRAPHICS -> R4 (HK_READS_IMAGES, image_store=false):
+    *   R4 defers again because R3 waited for R2 and wrote no readable image.
+    * - R4 -> FRAGMENT->PRE_RASTER -> R5 (pre_raster_writes=true):
+    *   R5 does NOT defer (fragment-read -> pre-raster-write WAR hazard).
+    */
+   list_for_each_entry_safe(struct hk_cs, cs, &cmd->control_streams, node) {
+      list_del(&cs->node);
+      hk_cs_destroy(cs);
+   }
+   util_dynarray_clear(&cmd->sync_events);
+   util_dynarray_clear(&cmd->sync_remap);
+   util_dynarray_clear(&cmd->sync_first_event);
+   hk_sync_init(&queue->sync);
+   queue->render_writer_pending = false;
+   queue->render_image_writer_pending = false;
+
+   struct hk_cs *r1 = add_test_cs(cmd, HK_CS_VDM, HK_SYNC_GRAPHICS, buf, sizeof(buf));
+   r1->image_store = false;
+   hk_cmd_sync_barrier(cmd, VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT,
+                       VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT,
+                       VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+                       VK_ACCESS_2_SHADER_READ_BIT);
+   struct hk_cs *r2 = add_test_cs(cmd, HK_CS_VDM, HK_SYNC_GRAPHICS, buf, sizeof(buf));
+   r2->pre_raster_reads = HK_READS_IMAGES;
+   r2->image_store = true;
+   hk_cmd_sync_barrier(cmd, VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT,
+                       VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT,
+                       VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+                       VK_ACCESS_2_SHADER_READ_BIT);
+   struct hk_cs *r3 = add_test_cs(cmd, HK_CS_VDM, HK_SYNC_GRAPHICS, buf, sizeof(buf));
+   r3->pre_raster_reads = HK_READS_IMAGES;
+   r3->image_store = false;
+   hk_cmd_sync_barrier(cmd, VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT,
+                       VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT,
+                       VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+                       VK_ACCESS_2_SHADER_READ_BIT);
+   struct hk_cs *r4 = add_test_cs(cmd, HK_CS_VDM, HK_SYNC_GRAPHICS, buf, sizeof(buf));
+   r4->pre_raster_reads = HK_READS_IMAGES;
+   r4->image_store = false;
+   hk_cmd_sync_barrier(cmd, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+                       VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT,
+                       VK_ACCESS_2_SHADER_READ_BIT,
+                       VK_ACCESS_2_SHADER_WRITE_BIT);
+   struct hk_cs *r5 = add_test_cs(cmd, HK_CS_VDM, HK_SYNC_GRAPHICS, buf, sizeof(buf));
+   r5->pre_raster_reads = HK_READS_IMAGES;
+   r5->pre_raster_writes = true;
+
+   mock_slice_count = 0;
+   CHECK(hk_queue_submit(&queue->vk, &submit) == VK_SUCCESS);
+   CHECK(mock_slice_count == 1 && mock_slices[0].cmd_count == 5);
+   CHECK(mock_slices[0].cmds[1].render_flags &
+         DRM_ASAHI_RENDER_VDM_BARRIER_FRAGMENT);
+   CHECK(!(mock_slices[0].cmds[2].render_flags &
+           DRM_ASAHI_RENDER_VDM_BARRIER_FRAGMENT));
+   CHECK(mock_slices[0].cmds[3].render_flags &
+         DRM_ASAHI_RENDER_VDM_BARRIER_FRAGMENT);
+   CHECK(!(mock_slices[0].cmds[4].render_flags &
+           DRM_ASAHI_RENDER_VDM_BARRIER_FRAGMENT));
+
+   list_for_each_entry_safe(struct hk_cs, cs, &cmd->control_streams, node) {
+      list_del(&cs->node);
+      hk_cs_destroy(cs);
+   }
+   util_dynarray_fini(&cmd->sync_events);
+   util_dynarray_fini(&cmd->sync_remap);
+   util_dynarray_fini(&cmd->sync_first_event);
+   vk_object_base_finish(&cmd->vk.base);
+   hk_gpu_busy_finish(queue);
+   vk_object_base_finish(&queue->vk.base);
+   free(cmd);
+   free(queue);
+   free(dev);
+   return 0;
+}
+
 int
 main(void)
 {
@@ -1440,6 +1808,8 @@ main(void)
    if (test_narrowed_events())
       return 1;
    if (test_sync_ordering_edge_cases())
+      return 1;
+   if (test_cross_submit_overlap_and_image_writer_tracking())
       return 1;
    puts("PASS barrier-vk Commits 1-3: all barrier, batching, sync_fallback, scope, in-pass, event, and sync-review checks");
    return 0;

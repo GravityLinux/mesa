@@ -470,3 +470,68 @@ TEST(SyncIndex, MergeAndRemove)
    hk_sync_reindex_events(first, events, 0, 2);
    EXPECT_EQ(first[0], HK_SYNC_NONE);
 }
+
+TEST_F(Sync, SatisfiedCrossEngineCdmDoesNotFabricateWaitOnLaterQueryCopy)
+{
+   /* Frame N: CDM #1 (clear) -> GRAPHICS barrier -> RENDER #1 (waits CDM #1)
+    * -> RENDER #2 -> TRANSFER CDM #2 (query copy, no barrier to GRAPHICS). */
+   unsigned clear = stream(HK_SYNC_CDM);
+   unsigned r1 = stream(HK_SYNC_RENDER);
+   unsigned r2 = stream(HK_SYNC_RENDER);
+   unsigned qcopy = stream(HK_SYNC_CDM);
+   work(clear, HK_SYNC_FRAGMENT);
+   barrier(HK_SYNC_FRAGMENT, HK_SYNC_GRAPHICS);
+   work(r1, HK_SYNC_GRAPHICS);
+   barrier(HK_SYNC_GRAPHICS, HK_SYNC_GRAPHICS);
+   work(r2, HK_SYNC_GRAPHICS);
+   barrier(HK_SYNC_ALL, HK_SYNC_TRANSFER);
+   work(qcopy, HK_SYNC_TRANSFER);
+   ASSERT_TRUE(resolve());
+   expect(r1, HK_SYNC_NONE, 1);
+   expect(qcopy, 2, 1);
+
+   /* RENDER #1 waited on CDM #1; qcopy (CDM #2) was not waited on by VDM. */
+   hk_sync_next_submit_waited(&state, /*vdm_waited_cdm=*/1,
+                              /*cdm_waited_vdm=*/2, /*nr_cdm=*/2);
+   EXPECT_TRUE(state.cdm_unwaited);
+
+   /* Frame N+1: RENDER #1 has NO barrier from TRANSFER, so it must NOT wait
+    * on CDM #2 (the stale pending CDM #1 was already satisfied). */
+   streams.clear(), remap.clear(), events.clear(), next[0] = next[1] = 0;
+   unsigned next_r1 = stream(HK_SYNC_RENDER);
+   unsigned next_r2 = stream(HK_SYNC_RENDER);
+   work(next_r1, HK_SYNC_GRAPHICS);
+   /* An explicit TRANSFER -> GRAPHICS barrier must still observe CDM #2! */
+   barrier(HK_SYNC_TRANSFER, HK_SYNC_GRAPHICS);
+   work(next_r2, HK_SYNC_GRAPHICS);
+   ASSERT_TRUE(resolve());
+   expect(next_r1, 0, HK_SYNC_NONE);
+   expect(next_r2, 0, 0);
+}
+
+TEST_F(Sync, SatisfiedCrossEngineCdmPreservesSameEngineCdmBarrier)
+{
+   unsigned c1 = stream(HK_SYNC_CDM);
+   unsigned r1 = stream(HK_SYNC_RENDER);
+   work(c1, HK_SYNC_COMPUTE);
+   barrier(HK_SYNC_COMPUTE, HK_SYNC_COMPUTE);
+   barrier(HK_SYNC_COMPUTE, HK_SYNC_GRAPHICS);
+   work(r1, HK_SYNC_GRAPHICS);
+   ASSERT_TRUE(resolve());
+   expect(r1, HK_SYNC_NONE, 1);
+
+   /* RENDER #1 waited on CDM #1, but no CDM waited on CDM #1. */
+   hk_sync_next_submit_waited(&state, /*vdm_waited_cdm=*/1, HK_SYNC_NONE,
+                              /*nr_cdm=*/1);
+   EXPECT_FALSE(state.cdm_unwaited);
+
+   streams.clear(), remap.clear(), events.clear(), next[0] = next[1] = 0;
+   unsigned r2 = stream(HK_SYNC_RENDER);
+   unsigned c2 = stream(HK_SYNC_CDM);
+   work(r2, HK_SYNC_GRAPHICS);
+   work(c2, HK_SYNC_COMPUTE);
+   ASSERT_TRUE(resolve());
+   /* Future RENDER needs no CDM wait, while future CDM retains its own wait. */
+   expect(r2, HK_SYNC_NONE, HK_SYNC_NONE);
+   expect(c2, HK_SYNC_NONE, 0);
+}

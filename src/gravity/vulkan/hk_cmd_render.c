@@ -937,6 +937,26 @@ hk_feedback_rebuild_zls(struct hk_rendering_state *render,
  *    promotion).
  */
 static bool
+hk_image_view_may_be_read_as_image(const struct hk_image_view *view,
+                                   VkImageAspectFlags aspects)
+{
+   if (!view)
+      return false;
+   const struct hk_image *image =
+      container_of(view->vk.image, struct hk_image, vk);
+   const VkImageUsageFlags2KHR usage = vk_image_usage(&image->vk, aspects);
+   return (usage & (VK_IMAGE_USAGE_SAMPLED_BIT |
+                    VK_IMAGE_USAGE_STORAGE_BIT |
+                    VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT)) != 0 ||
+          (image->vk.create_flags & (VK_IMAGE_CREATE_ALIAS_BIT |
+                                     VK_IMAGE_CREATE_SPARSE_BINDING_BIT)) != 0 ||
+          image->vk.external_handle_types != 0 ||
+          image->vk.tiling == VK_IMAGE_TILING_LINEAR ||
+          image->planes[view->planes[0].image_plane].layout.tiling ==
+             AIL_TILING_LINEAR;
+}
+
+static bool
 hk_feedback_prepare_write(struct hk_cmd_buffer *cmd, uint8_t write_color_mask,
                           uint8_t write_ds_mask)
 {
@@ -1048,6 +1068,11 @@ hk_feedback_prepare_write(struct hk_cmd_buffer *cmd, uint8_t write_color_mask,
                if (cs)
                   cs->linear_store = true;
             }
+            if (hk_image_view_may_be_read_as_image(view, view->vk.aspects)) {
+               render->image_store = true;
+               if (cs)
+                  cs->image_store = true;
+            }
          }
          if (!(render->raw_color_mask & BITFIELD_BIT(i)))
             hk_feedback_invalidate_view(cmd, view);
@@ -1055,6 +1080,15 @@ hk_feedback_prepare_write(struct hk_cmd_buffer *cmd, uint8_t write_color_mask,
       u_foreach_bit(i, promote_ds) {
          if (is_attachment_stored(&zs[i]))
             render->ds_store_mask |= BITFIELD_BIT(i);
+         struct hk_image_view *view =
+            i == 0 ? render->depth_att.iview : render->stencil_att.iview;
+         if (hk_image_view_may_be_read_as_image(
+                view, i == 0 ? VK_IMAGE_ASPECT_DEPTH_BIT
+                             : VK_IMAGE_ASPECT_STENCIL_BIT)) {
+            render->image_store = true;
+            if (cs)
+               cs->image_store = true;
+         }
       }
       if (promote_ds && !render->raw_zs) {
          hk_feedback_invalidate_view(
@@ -1108,11 +1142,19 @@ hk_feedback_prepare_write(struct hk_cmd_buffer *cmd, uint8_t write_color_mask,
          if (image->planes[view->planes[0].image_plane].layout.tiling ==
              AIL_TILING_LINEAR)
             render->linear_store = true;
+         if (hk_image_view_may_be_read_as_image(view, view->vk.aspects))
+            render->image_store = true;
       }
    }
    u_foreach_bit(i, promote_ds) {
       if (is_attachment_stored(&zs[i]))
          render->ds_store_mask |= BITFIELD_BIT(i);
+      struct hk_image_view *view =
+         i == 0 ? render->depth_att.iview : render->stencil_att.iview;
+      if (hk_image_view_may_be_read_as_image(
+             view, i == 0 ? VK_IMAGE_ASPECT_DEPTH_BIT
+                          : VK_IMAGE_ASPECT_STENCIL_BIT))
+         render->image_store = true;
    }
    u_foreach_bit(i, promote_c & ~render->raw_color_mask)
       hk_feedback_invalidate_view(cmd, render->color_att[i].iview);
@@ -1358,13 +1400,30 @@ hk_CmdBeginRendering(VkCommandBuffer commandBuffer,
       hk_merge_render_iview(render, render->color_att[i].iview, false);
    }
 
-   u_foreach_bit(i, render->store_mask) {
+   /* Track every attachment that may be written by either main or partial
+    * EOT/ZLS stores (split or suspended renders also store DONT_CARE
+    * attachments unless masked in no_store_*_mask). */
+   for (uint32_t i = 0; i < render->color_att_count; i++) {
       struct hk_image_view *view = render->color_att[i].iview;
+      if (!view || (render->no_store_color_mask & BITFIELD_BIT(i)))
+         continue;
       struct hk_image *image = container_of(view->vk.image, struct hk_image, vk);
       if (image->planes[view->planes[0].image_plane].layout.tiling ==
           AIL_TILING_LINEAR)
          render->linear_store = true;
+      if (hk_image_view_may_be_read_as_image(view, view->vk.aspects))
+         render->image_store = true;
    }
+   if (render->depth_att.iview &&
+       !(render->no_store_ds_mask & BITFIELD_BIT(0)) &&
+       hk_image_view_may_be_read_as_image(render->depth_att.iview,
+                                          VK_IMAGE_ASPECT_DEPTH_BIT))
+      render->image_store = true;
+   if (render->stencil_att.iview &&
+       !(render->no_store_ds_mask & BITFIELD_BIT(1)) &&
+       hk_image_view_may_be_read_as_image(render->stencil_att.iview,
+                                          VK_IMAGE_ASPECT_STENCIL_BIT))
+      render->image_store = true;
 
    hk_merge_render_iview(
       render, render->depth_att.iview ?: render->stencil_att.iview, true);
@@ -1546,7 +1605,7 @@ hk_CmdBeginRendering(VkCommandBuffer commandBuffer,
          render->cr.stencil.meta_stride = (stride_lines - 1) << 14;
       }
 
-      render->cr.isp_bgobjvals |= attach_s->clearValue.depthStencil.stencil;
+      render->cr.isp_bgobjvals |= attach_s->clearValue.depthStencil.stencil & 0xff;
    }
 
    hk_pack_zls_control(&render->cr.zls_control, z_layout, s_layout, attach_z,
@@ -1593,6 +1652,8 @@ hk_CmdBeginRendering(VkCommandBuffer commandBuffer,
       render->first_cs = cmd->merge_first_cs ? cmd->merge_cs : NULL;
       render->feedback |= cmd->merge_feedback;
       render->resumed = true;
+      cmd->merge_cs->linear_store |= render->linear_store;
+      cmd->merge_cs->image_store |= render->image_store;
       hk_render_inherit_empty_clears(cmd);
       cmd->merge_cs = NULL;
       cmd->merge_empty = false;
@@ -1612,6 +1673,8 @@ hk_CmdBeginRendering(VkCommandBuffer commandBuffer,
       /* The render's earlier passes may have read their attachments too. */
       render->feedback |= cmd->merge_feedback;
       render->merge_reach = cmd->merge_reach;
+      cmd->merge_cs->linear_store |= render->linear_store;
+      cmd->merge_cs->image_store |= render->image_store;
       hk_render_inherit_empty_clears(cmd);
       cmd->merge_cs = NULL;
       cmd->merge_empty = false;
@@ -1630,6 +1693,7 @@ hk_CmdBeginRendering(VkCommandBuffer commandBuffer,
    cs->cr.bg.main = render->cr.bg.main;
    cs->cr.zls_control = render->cr.zls_control;
    cs->linear_store = render->linear_store;
+   cs->image_store = render->image_store;
    render->first_cs = cs;
 
    /* Reordering barrier for post-gfx, in case we had any. */

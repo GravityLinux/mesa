@@ -17,6 +17,8 @@
 #include "hk_feedback.h"
 #include "hk_image_view.h"
 #include "hk_physical_device.h"
+#include "vk_format.h"
+#include "vk_meta.h"
 
 #include "libagx_dgc.h"
 #include "libagx_shaders.h"
@@ -78,7 +80,8 @@ hk_clear_image(struct hk_cmd_buffer *cmd, struct hk_image *image,
          }
 
          uint32_t c[4];
-         util_format_pack_rgba(format, c, &clear_value[stencil ? 1 : 0], 1);
+         uint32_t stencil_val[4] = {clear_value[1] & 0xff, 0, 0, 0};
+         util_format_pack_rgba(format, c, stencil ? stencil_val : clear_value, 1);
 
          unsigned blocksize_B = util_format_get_blocksize(format);
          assert(util_is_power_of_two_nonzero(blocksize_B) && blocksize_B <= 16);
@@ -131,6 +134,158 @@ hk_clear_image(struct hk_cmd_buffer *cmd, struct hk_image *image,
    }
 }
 
+/* On devices with fragment-barrier deferral, execute renderable 2D single-mip
+ * single-layer image clears on VDM rather than CDM so they do not erect a
+ * VDM -> CDM -> VDM fence that blocks pre-rasterization overlap.
+ */
+static bool
+hk_try_clear_image_vdm(struct hk_cmd_buffer *cmd, struct hk_image *image,
+                       const VkImageSubresourceRange *range,
+                       const VkClearValue *clear_value, bool is_depth_stencil)
+{
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   if (!(dev->dev.params.features & DRM_ASAHI_FEATURE_FRAGMENT_BARRIER))
+      return false;
+   if (cmd->vk.level != VK_COMMAND_BUFFER_LEVEL_PRIMARY || cmd->rendering)
+      return false;
+   if (image->vk.image_type != VK_IMAGE_TYPE_2D)
+      return false;
+   if (image->vk.create_flags & (VK_IMAGE_CREATE_SPARSE_BINDING_BIT |
+                                 VK_IMAGE_CREATE_SUBSAMPLED_BIT_EXT |
+                                 VK_IMAGE_CREATE_EXTENDED_USAGE_BIT))
+      return false;
+
+   const uint32_t level_count =
+      vk_image_subresource_level_count(&image->vk, range);
+   const uint32_t layer_count =
+      vk_image_subresource_layer_count(&image->vk, range);
+   if (level_count != 1 || layer_count != 1)
+      return false;
+
+   const VkExtent3D extent =
+      vk_image_mip_level_extent(&image->vk, range->baseMipLevel);
+   if (extent.width == 0 || extent.height == 0 ||
+       extent.width > 16384 || extent.height > 16384)
+      return false;
+
+   VkFormatFeatureFlags2 feats = hk_get_image_format_features(
+      hk_device_physical(dev), image->vk.format, image->vk.tiling);
+   const VkImageAspectFlags aspects = range->aspectMask & image->vk.aspects;
+   if (!aspects)
+      return false;
+
+   if (is_depth_stencil) {
+      if (!(image->vk.usage & VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) ||
+          !(feats & VK_FORMAT_FEATURE_2_DEPTH_STENCIL_ATTACHMENT_BIT) ||
+          !vk_format_is_depth_or_stencil(image->vk.format))
+         return false;
+      /* ZLS enables compression from the whole-image flag; keep small mips
+       * without allocated compression metadata on the per-level CDM path. */
+      if (aspects & VK_IMAGE_ASPECT_DEPTH_BIT) {
+         const struct ail_layout *z = &image->planes[0].layout;
+         if (z->compressed &&
+             !ail_is_level_logically_compressed(z, range->baseMipLevel))
+            return false;
+      }
+      if (aspects & VK_IMAGE_ASPECT_STENCIL_BIT) {
+         const struct ail_layout *s = &image->planes[image->plane_count - 1].layout;
+         if (s->compressed &&
+             !ail_is_level_logically_compressed(s, range->baseMipLevel))
+            return false;
+      }
+   } else {
+      if (image->plane_count != 1 ||
+          aspects != VK_IMAGE_ASPECT_COLOR_BIT ||
+          !(image->vk.usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) ||
+          !(feats & VK_FORMAT_FEATURE_2_COLOR_ATTACHMENT_BIT))
+         return false;
+      const struct ail_layout *c = &image->planes[0].layout;
+      if (c->tiling == AIL_TILING_LINEAR)
+         return false;
+      if (c->compressed &&
+          !ail_is_level_logically_compressed(c, range->baseMipLevel))
+         return false;
+   }
+
+   const VkImageViewUsageCreateInfo view_usage = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO,
+      .usage = is_depth_stencil ? VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT
+                                : VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+   };
+   const VkImageViewCreateInfo view_info = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+      .pNext = &view_usage,
+      .flags = VK_IMAGE_VIEW_CREATE_DRIVER_INTERNAL_BIT_MESA,
+      .image = hk_image_to_handle(image),
+      .viewType = VK_IMAGE_VIEW_TYPE_2D,
+      .format = image->vk.format,
+      .subresourceRange = {
+         .aspectMask = aspects,
+         .baseMipLevel = range->baseMipLevel,
+         .levelCount = 1,
+         .baseArrayLayer = range->baseArrayLayer,
+         .layerCount = 1,
+      },
+   };
+   VkImageView view = VK_NULL_HANDLE;
+   if (vk_meta_create_image_view(&cmd->vk, &dev->meta, &view_info, &view) !=
+       VK_SUCCESS)
+      return false;
+
+   /* Verify the image view actually has a valid Apple9 render store descriptor
+    * (e.g. rejects linear images whose row pitch exceeds the PBE limit) so we
+    * fall back cleanly to CDM instead of recording an error in BeginRendering. */
+   if (!is_depth_stencil) {
+      VK_FROM_HANDLE(hk_image_view, iview, view);
+      if (!iview->apple9_render[0].store_valid)
+         return false;
+   }
+
+   VkRenderingAttachmentInfo color_att = {
+      .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+      .imageView = view,
+      .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+      .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+      .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+      .clearValue = *clear_value,
+   };
+   VkRenderingAttachmentInfo ds_att = {
+      .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+      .imageView = view,
+      .imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+      .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+      .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+      .clearValue = *clear_value,
+   };
+   VkRenderingInfo rendering = {
+      .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+      .renderArea = {
+         .offset = {0, 0},
+         .extent = {extent.width, extent.height},
+      },
+      .layerCount = 1,
+      .colorAttachmentCount = is_depth_stencil ? 0 : 1,
+      .pColorAttachments = is_depth_stencil ? NULL : &color_att,
+      .pDepthAttachment =
+         (is_depth_stencil && (aspects & VK_IMAGE_ASPECT_DEPTH_BIT)) ? &ds_att : NULL,
+      .pStencilAttachment =
+         (is_depth_stencil && (aspects & VK_IMAGE_ASPECT_STENCIL_BIT)) ? &ds_att : NULL,
+   };
+
+   const bool saved_in_meta = cmd->in_meta;
+   const VkImageAspectFlags saved_feedback =
+      cmd->vk.dynamic_graphics_state.feedback_loops;
+   cmd->in_meta = true;
+   cmd->vk.dynamic_graphics_state.feedback_loops = 0;
+
+   hk_CmdBeginRendering(hk_cmd_buffer_to_handle(cmd), &rendering);
+   hk_CmdEndRendering2KHR(hk_cmd_buffer_to_handle(cmd), NULL);
+
+   cmd->vk.dynamic_graphics_state.feedback_loops = saved_feedback;
+   cmd->in_meta = saved_in_meta;
+   return true;
+}
+
 VKAPI_ATTR void VKAPI_CALL
 hk_CmdClearColorImage(VkCommandBuffer commandBuffer, VkImage _image,
                       VkImageLayout imageLayout,
@@ -147,7 +302,10 @@ hk_CmdClearColorImage(VkCommandBuffer commandBuffer, VkImage _image,
    cmd->merge_move_stage = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT |
                            VK_PIPELINE_STAGE_2_CLEAR_BIT;
 
+   VkClearValue clear_value = {.color = *pColor};
    for (uint32_t r = 0; r < rangeCount; r++) {
+      if (hk_try_clear_image_vdm(cmd, image, &pRanges[r], &clear_value, false))
+         continue;
       hk_clear_image(cmd, image, PIPE_FORMAT_NONE, pColor->uint32, &pRanges[r],
                      true /* whole 3D */);
    }
@@ -173,7 +331,10 @@ hk_CmdClearDepthStencilImage(VkCommandBuffer commandBuffer, VkImage _image,
    cmd->merge_move_stage = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT |
                            VK_PIPELINE_STAGE_2_CLEAR_BIT;
 
+   VkClearValue clear_value = {.depthStencil = *pDepthStencil};
    for (uint32_t r = 0; r < rangeCount; r++) {
+      if (hk_try_clear_image_vdm(cmd, image, &pRanges[r], &clear_value, true))
+         continue;
       uint32_t colour[4] = {fui(pDepthStencil->depth), pDepthStencil->stencil};
       hk_clear_image(cmd, image, PIPE_FORMAT_NONE, colour, &pRanges[r],
                      true /* whole 3D */);

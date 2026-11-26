@@ -53,13 +53,18 @@ hk_sync_resolve(struct hk_sync_state *state,
                   group_source = *state;
                   group = ev->barrier_group;
                }
-               for (unsigned s = 0; s < HK_SYNC_STAGE_COUNT; ++s)
+               for (unsigned s = 0; s < HK_SYNC_STAGE_COUNT; ++s) {
                   group_source.frontier[s] = state->frontier[s];
+                  group_source.cross_frontier[s] = state->cross_frontier[s];
+               }
                struct hk_sync_state scoped = group_source;
                hk_sync_barrier(&scoped, ev->src, ev->dst);
                for (unsigned s = 0; s < HK_SYNC_STAGE_COUNT; ++s) {
-                  if (ev->dst & (1u << s))
+                  if (ev->dst & (1u << s)) {
                      hk_sync_join(&state->pending[s], scoped.pending[s]);
+                     hk_sync_join(&state->cross_pending[s],
+                                  scoped.cross_pending[s]);
+                  }
                }
             }
             continue;
