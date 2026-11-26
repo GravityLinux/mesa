@@ -37,7 +37,6 @@
 #define HK_TESS_PAYLOAD_HEADER_B 40u
 #define HK_TESS_MP_HDR_B         16u /* packed_counts, instance_id, pad[2] */
 #define HK_TESS_MP_MAX_K         16u
-#define HK_TESS_MP_TIER1_MAX_K   16u
 /* Keep Tier 1 multi-patch hardware payload <= 4 KiB (words[9] <= 4) so the
  * 512 KiB 0x1ca48 aperture retains >= 128 concurrent parent WGs while packing
  * up to K = 32 / out_v (K = 10 for 3-CP tris, K = 8 for 4-CP quads). */
@@ -46,7 +45,6 @@
 
 #define HK_TESS_FLAG_FLIP_WINDING (1u << 0)
 #define HK_TESS_FLAG_ALL_ONES     (1u << 1)
-#define HK_TESS_FLAG_WHOLE_PATCH  (1u << 2)
 
 /* Minimum positive 16.16 fixed-point epsilon matching src/poly/cl/tessellator.h. */
 #define HK_TESS_ODD_MIN_PLUS_EPS       (1.0f + 1.0f / 65536.0f)
@@ -989,9 +987,9 @@ compute_payload_layout(const nir_shader *tes, unsigned out_v,
  * Static Passthrough-TCS Analyzer (Tier 2 Compact-Descriptor Multi-Patch)
  *
  * Proves when every live per-vertex TCS output read by TES is an unconditional
- * per-invocation passthrough (or narrow-VBO pack_*) of the corresponding VS
- * output at gl_InvocationID, with no patch constants or raw-level TES reads,
- * and a cheap pure VS. When eligible:
+ * per-invocation passthrough of the corresponding VS output at gl_InvocationID,
+ * with no patch constants or raw-level TES reads, and a cheap pure VS. When
+ * eligible:
  *  - OBJECT strips per-vertex TCS stores, DCEs non-cull VS outputs (so culled
  *    patches never fetch normal/tangent/UV VBOs), and packs K <= 16 patches
  *    into <= 720 B <= 1,024 B of native 0xe0/0xe1 task payload.
@@ -999,25 +997,10 @@ compute_payload_layout(const nir_shader *tes, unsigned out_v,
  *    SHM before running the single shared TES body across packed patches.
  * ========================================================================= */
 
-enum tcs_pt_kind {
-   TCS_PT_NONE = 0,
-   TCS_PT_SCALAR,
-   TCS_PT_PACK_UNORM8,
-   TCS_PT_PACK_SNORM8,
-   TCS_PT_PACK_UNORM16,
-   TCS_PT_PACK_SNORM16,
-};
-
-struct tcs_pt_src {
-   bool is_const_zero;
+struct tcs_pt_channel {
+   bool mapped;
    uint16_t vs_loc;
    uint8_t vs_comp;
-};
-
-struct tcs_pt_channel {
-   enum tcs_pt_kind kind;
-   uint8_t src_count;
-   struct tcs_pt_src srcs[4];
 };
 
 struct tcs_passthrough_info {
@@ -1041,15 +1024,15 @@ is_tcs_self_vidx(nir_def *def, unsigned out_v)
    return false;
 }
 
+/* Recognize direct TCS per-vertex passthrough channels (load_per_vertex_input
+ * from the invocation's own control point). Packed/ALU-transformed TCS outputs
+ * are intentionally excluded from Tier 2 and route cleanly to Tier 1. */
 static bool
-resolve_tcs_pt_scalar(nir_def *val, unsigned comp, unsigned out_v,
-                      struct tcs_pt_src *out, bool allow_zero)
+resolve_tcs_pt_channel(nir_def *val, unsigned comp, unsigned out_v,
+                       struct tcs_pt_channel *out)
 {
+   memset(out, 0, sizeof(*out));
    nir_scalar s = nir_scalar_resolved(val, comp);
-   if (allow_zero && nir_scalar_is_const(s) && nir_scalar_as_uint(s) == 0u) {
-      *out = (struct tcs_pt_src){.is_const_zero = true};
-      return true;
-   }
    nir_instr *ins = nir_def_instr(s.def);
    if (ins->type != nir_instr_type_intrinsic)
       return false;
@@ -1062,58 +1045,11 @@ resolve_tcs_pt_scalar(nir_def *val, unsigned comp, unsigned out_v,
    unsigned vcomp = nir_intrinsic_component(ld) + s.comp;
    if (vloc >= VARYING_SLOT_MAX || vcomp >= 4)
       return false;
-   *out = (struct tcs_pt_src){
-      .is_const_zero = false,
+   *out = (struct tcs_pt_channel){
+      .mapped = true,
       .vs_loc = (uint16_t)vloc,
       .vs_comp = (uint8_t)vcomp,
    };
-   return true;
-}
-
-static bool
-resolve_tcs_pt_channel(nir_def *val, unsigned comp, unsigned out_v,
-                       struct tcs_pt_channel *out)
-{
-   memset(out, 0, sizeof(*out));
-   if (resolve_tcs_pt_scalar(val, comp, out_v, &out->srcs[0], false)) {
-      out->kind = TCS_PT_SCALAR;
-      out->src_count = 1;
-      return true;
-   }
-   nir_scalar s = nir_scalar_resolved(val, comp);
-   nir_instr *ins = nir_def_instr(s.def);
-   if (ins->type != nir_instr_type_alu)
-      return false;
-   nir_alu_instr *alu = nir_instr_as_alu(ins);
-   enum tcs_pt_kind kind = TCS_PT_NONE;
-   unsigned count = 0;
-   switch (alu->op) {
-   case nir_op_pack_unorm_4x8:
-      kind = TCS_PT_PACK_UNORM8;
-      count = 4;
-      break;
-   case nir_op_pack_snorm_4x8:
-      kind = TCS_PT_PACK_SNORM8;
-      count = 4;
-      break;
-   case nir_op_pack_unorm_2x16:
-      kind = TCS_PT_PACK_UNORM16;
-      count = 2;
-      break;
-   case nir_op_pack_snorm_2x16:
-      kind = TCS_PT_PACK_SNORM16;
-      count = 2;
-      break;
-   default:
-      return false;
-   }
-   for (unsigned j = 0; j < count; ++j) {
-      if (!resolve_tcs_pt_scalar(alu->src[0].src.ssa, alu->src[0].swizzle[j],
-                                 out_v, &out->srcs[j], true))
-         return false;
-   }
-   out->kind = kind;
-   out->src_count = count;
    return true;
 }
 
@@ -1278,8 +1214,8 @@ analyze_tcs_passthrough(const nir_shader *vs_source, const nir_shader *vs,
    }
 
    /* Verify every live TES per-vertex input component is unconditionally
-    * written at top level by TCS as a direct passthrough (or narrow-VBO pack_*)
-    * of gl_in[gl_InvocationID]. */
+    * written at top level by TCS as a direct passthrough of
+    * gl_in[gl_InvocationID]. */
    bool seen[VARYING_SLOT_MAX][4] = {{false}};
    nir_function_impl *tcs_impl = nir_shader_get_entrypoint((nir_shader *)tcs);
    nir_foreach_block(block, tcs_impl) {
@@ -1319,11 +1255,7 @@ analyze_tcs_passthrough(const nir_shader *vs_source, const nir_shader *vs,
          if (!seen[loc][c])
             return false;
          const struct tcs_pt_channel *ch = &out->map[loc][c];
-         for (unsigned j = 0; j < ch->src_count; ++j) {
-            if (!ch->srcs[j].is_const_zero)
-               out->vs_tes_read_mask[ch->srcs[j].vs_loc] |=
-                  BITFIELD_BIT(ch->srcs[j].vs_comp);
-         }
+         out->vs_tes_read_mask[ch->vs_loc] |= BITFIELD_BIT(ch->vs_comp);
       }
    }
 
@@ -1450,6 +1382,15 @@ analyze_tcs_passthrough(const nir_shader *vs_source, const nir_shader *vs,
 /* =========================================================================
  * Shared IO Vectorization & Constant Small-Divisor Helpers
  * ========================================================================= */
+
+static void
+nir_udiv_umod_dyn(nir_builder *b, nir_def *num, nir_def *den, nir_def **out_q,
+                  nir_def **out_r)
+{
+   nir_def *q = nir_udiv(b, num, den);
+   *out_q = q;
+   *out_r = nir_isub(b, num, nir_imul(b, q, den));
+}
 
 /* Exact unsigned div/mod by small compile-time constant c in [1..32] for
  * dividends v < 1024 (workgroup lane / K*pcp / max_cps indices). */
@@ -1600,6 +1541,54 @@ emit_shm_zero_vec4(nir_builder *b, nir_function_impl *impl, nir_def *lane,
 }
 
 static void
+emit_shm_to_payload_chunk(nir_builder *b, nir_function_impl *impl,
+                          nir_def *lane, nir_def *src_base, nir_def *dst_base,
+                          unsigned base_off, unsigned count, unsigned comps,
+                          const char *var_name)
+{
+   assert(comps == 1 || comps == 2 || comps == 4);
+   const unsigned elem_bytes = comps * 4u;
+   const unsigned shift = util_logbase2(elem_bytes);
+   const unsigned wmask = nir_component_mask(comps);
+   const unsigned iters = DIV_ROUND_UP(count, 32u);
+   if (iters <= 2u) {
+      for (unsigned it = 0; it < iters; ++it) {
+         nir_def *q = it ? nir_iadd_imm(b, lane, it * 32u) : lane;
+         nir_push_if(b, nir_ult_imm(b, q, count));
+         nir_def *off = base_off
+                           ? nir_iadd_imm(b, nir_ishl_imm(b, q, shift), base_off)
+                           : nir_ishl_imm(b, q, shift);
+         nir_def *v = nir_load_shared(b, comps, 32, nir_iadd(b, src_base, off),
+                                      .align_mul = elem_bytes);
+         nir_store_task_payload(b, v, nir_iadd(b, dst_base, off),
+                                .align_mul = 4, .write_mask = wmask);
+         nir_pop_if(b, NULL);
+      }
+   } else {
+      nir_variable *q_v =
+         nir_local_variable_create(impl, glsl_uint_type(), var_name);
+      nir_store_var(b, q_v, lane, 1);
+      nir_loop *loop = nir_push_loop(b);
+      loop->control = nir_loop_control_dont_unroll;
+      {
+         nir_def *q = nir_load_var(b, q_v);
+         nir_push_if(b, nir_uge_imm(b, q, count));
+         nir_jump(b, nir_jump_break);
+         nir_pop_if(b, NULL);
+         nir_def *off = base_off
+                           ? nir_iadd_imm(b, nir_ishl_imm(b, q, shift), base_off)
+                           : nir_ishl_imm(b, q, shift);
+         nir_def *v = nir_load_shared(b, comps, 32, nir_iadd(b, src_base, off),
+                                      .align_mul = elem_bytes);
+         nir_store_task_payload(b, v, nir_iadd(b, dst_base, off),
+                                .align_mul = 4, .write_mask = wmask);
+         nir_store_var(b, q_v, nir_iadd_imm(b, q, 32), 1);
+      }
+      nir_pop_loop(b, loop);
+   }
+}
+
+static void
 emit_shm_to_payload_copy(nir_builder *b, nir_function_impl *impl, nir_def *lane,
                          nir_def *src_base, nir_def *dst_base,
                          unsigned copy_bytes, unsigned src_align)
@@ -1608,38 +1597,8 @@ emit_shm_to_payload_copy(nir_builder *b, nir_function_impl *impl, nir_def *lane,
    unsigned n_vec4 = src_align >= 16u ? copy_bytes / 16u : 0u;
    unsigned rem_off = n_vec4 * 16u;
    if (n_vec4 > 0) {
-      unsigned iters = DIV_ROUND_UP(n_vec4, 32u);
-      if (iters <= 2u) {
-         for (unsigned it = 0; it < iters; ++it) {
-            nir_def *q = it ? nir_iadd_imm(b, lane, it * 32u) : lane;
-            nir_push_if(b, nir_ult_imm(b, q, n_vec4));
-            nir_def *off = nir_ishl_imm(b, q, 4);
-            nir_def *v = nir_load_shared(b, 4, 32, nir_iadd(b, src_base, off),
-                                         .align_mul = 16);
-            nir_store_task_payload(b, v, nir_iadd(b, dst_base, off),
-                                   .align_mul = 4, .write_mask = 15);
-            nir_pop_if(b, NULL);
-         }
-      } else {
-         nir_variable *q_v =
-            nir_local_variable_create(impl, glsl_uint_type(), "ft_cp_q4");
-         nir_store_var(b, q_v, lane, 1);
-         nir_loop *loop = nir_push_loop(b);
-         loop->control = nir_loop_control_dont_unroll;
-         {
-            nir_def *q = nir_load_var(b, q_v);
-            nir_push_if(b, nir_uge_imm(b, q, n_vec4));
-            nir_jump(b, nir_jump_break);
-            nir_pop_if(b, NULL);
-            nir_def *off = nir_ishl_imm(b, q, 4);
-            nir_def *v = nir_load_shared(b, 4, 32, nir_iadd(b, src_base, off),
-                                         .align_mul = 16);
-            nir_store_task_payload(b, v, nir_iadd(b, dst_base, off),
-                                   .align_mul = 4, .write_mask = 15);
-            nir_store_var(b, q_v, nir_iadd_imm(b, q, 32), 1);
-         }
-         nir_pop_loop(b, loop);
-      }
+      emit_shm_to_payload_chunk(b, impl, lane, src_base, dst_base, 0, n_vec4, 4,
+                                "ft_cp_q4");
    }
 
    unsigned rem_bytes = copy_bytes - rem_off;
@@ -1660,82 +1619,176 @@ emit_shm_to_payload_copy(nir_builder *b, nir_function_impl *impl, nir_def *lane,
 
    if (src_align >= 8u && rem_bytes >= 8u && n_vec4 == 0) {
       unsigned n_vec2 = rem_bytes / 8u;
-      unsigned iters = DIV_ROUND_UP(n_vec2, 32u);
-      if (iters <= 2u) {
-         for (unsigned it = 0; it < iters; ++it) {
-            nir_def *q = it ? nir_iadd_imm(b, lane, it * 32u) : lane;
-            nir_push_if(b, nir_ult_imm(b, q, n_vec2));
-            nir_def *off = nir_ishl_imm(b, q, 3);
-            nir_def *v = nir_load_shared(b, 2, 32, nir_iadd(b, src_base, off),
-                                         .align_mul = 8);
-            nir_store_task_payload(b, v, nir_iadd(b, dst_base, off),
-                                   .align_mul = 4, .write_mask = 3);
-            nir_pop_if(b, NULL);
-         }
-      } else {
-         nir_variable *q_v =
-            nir_local_variable_create(impl, glsl_uint_type(), "ft_cp_q2");
-         nir_store_var(b, q_v, lane, 1);
-         nir_loop *loop = nir_push_loop(b);
-         loop->control = nir_loop_control_dont_unroll;
-         {
-            nir_def *q = nir_load_var(b, q_v);
-            nir_push_if(b, nir_uge_imm(b, q, n_vec2));
-            nir_jump(b, nir_jump_break);
-            nir_pop_if(b, NULL);
-            nir_def *off = nir_ishl_imm(b, q, 3);
-            nir_def *v = nir_load_shared(b, 2, 32, nir_iadd(b, src_base, off),
-                                         .align_mul = 8);
-            nir_store_task_payload(b, v, nir_iadd(b, dst_base, off),
-                                   .align_mul = 4, .write_mask = 3);
-            nir_store_var(b, q_v, nir_iadd_imm(b, q, 32), 1);
-         }
-         nir_pop_loop(b, loop);
-      }
+      emit_shm_to_payload_chunk(b, impl, lane, src_base, dst_base, 0, n_vec2, 2,
+                                "ft_cp_q2");
       rem_off += n_vec2 * 8u;
       rem_bytes = copy_bytes - rem_off;
    }
 
-   if (rem_bytes == 0)
+   if (rem_bytes > 0) {
+      emit_shm_to_payload_chunk(b, impl, lane, src_base, dst_base, rem_off,
+                                rem_bytes / 4u, 1, "ft_cp_w");
+   }
+}
+
+struct tess_wave_loop {
+   nir_variable *idx_v;
+   nir_loop *loop;
+   nir_if *guard_if;
+   nir_def *idx;
+};
+
+static void
+tess_wave_loop_begin(nir_builder *b, nir_function_impl *impl, nir_def *lane,
+                     nir_def *limit, bool multi_iter, bool dont_unroll,
+                     const char *name, struct tess_wave_loop *wl)
+{
+   *wl = (struct tess_wave_loop){0};
+   if (multi_iter) {
+      wl->idx_v = nir_local_variable_create(impl, glsl_uint_type(), name);
+      nir_store_var(b, wl->idx_v, lane, 1);
+      wl->loop = nir_push_loop(b);
+      if (dont_unroll)
+         wl->loop->control = nir_loop_control_dont_unroll;
+      wl->idx = nir_load_var(b, wl->idx_v);
+      nir_push_if(b, nir_uge(b, wl->idx, limit));
+      nir_jump(b, nir_jump_break);
+      nir_pop_if(b, NULL);
+   } else {
+      wl->idx = lane;
+      wl->guard_if = nir_push_if(b, nir_ult(b, wl->idx, limit));
+      wl->guard_if->control = nir_selection_control_dont_flatten;
+   }
+}
+
+static void
+tess_wave_loop_end(nir_builder *b, struct tess_wave_loop *wl)
+{
+   if (wl->guard_if)
+      nir_pop_if(b, wl->guard_if);
+   if (wl->loop) {
+      nir_store_var(b, wl->idx_v, nir_iadd_imm(b, wl->idx, 32), 1);
+      nir_pop_loop(b, wl->loop);
+   }
+}
+
+struct tess_fused_vs_ctx {
+   nir_shader *vs;
+   const uint8_t *read_mask;
+   nir_variable *slot_vars[VARYING_SLOT_MAX];
+   struct hk_nir_fused_vs_lower lower;
+};
+
+struct tess_fused_vs_dst {
+   nir_variable *vid;
+   nir_variable *vpos;
+   nir_variable *iid;
+   nir_variable *fv;
+   nir_variable *bi;
+   nir_variable *out[VARYING_SLOT_MAX];
+};
+
+static bool
+prepare_fused_vs_template(nir_shader *vs, const uint8_t *read_mask,
+                          struct tess_fused_vs_ctx *ctx)
+{
+   memset(ctx, 0, sizeof(*ctx));
+   ctx->vs = vs;
+   ctx->read_mask = read_mask;
+   ctx->lower.vs_read_mask = read_mask;
+   ctx->lower.vs_slot_vars = ctx->slot_vars;
+   if (!vs || !read_mask)
+      return false;
+
+   bool any_read = false;
+   for (unsigned loc = 0; loc < VARYING_SLOT_MAX; ++loc) {
+      if (read_mask[loc]) {
+         any_read = true;
+         ctx->slot_vars[loc] = nir_variable_create(
+            vs, nir_var_shader_temp, glsl_vec4_type(), "ft_vs_slot");
+      }
+   }
+   if (!any_read)
+      return false;
+
+   ctx->lower.in_vertex_id =
+      nir_variable_create(vs, nir_var_shader_temp, glsl_uint_type(), "ft_vid");
+   ctx->lower.in_vertex_pos =
+      nir_variable_create(vs, nir_var_shader_temp, glsl_uint_type(), "ft_vpos");
+   ctx->lower.in_instance_id =
+      nir_variable_create(vs, nir_var_shader_temp, glsl_uint_type(), "ft_iid");
+   ctx->lower.in_first_vertex =
+      nir_variable_create(vs, nir_var_shader_temp, glsl_uint_type(), "ft_fv");
+   ctx->lower.in_base_instance =
+      nir_variable_create(vs, nir_var_shader_temp, glsl_uint_type(), "ft_bi");
+   NIR_PASS(_, vs, nir_shader_intrinsics_pass, hk_nir_fused_lower_vs_intr,
+            nir_metadata_none, &ctx->lower);
+   NIR_PASS(_, vs, nir_opt_dce);
+   NIR_PASS(_, vs, nir_opt_dead_cf);
+   return true;
+}
+
+static void
+create_fused_vs_dst_vars(nir_shader *dst, const uint8_t *read_mask,
+                         struct tess_fused_vs_dst *d)
+{
+   memset(d, 0, sizeof(*d));
+   d->vid = nir_variable_create(dst, nir_var_shader_temp, glsl_uint_type(),
+                                "ft_v_vid");
+   d->vpos = nir_variable_create(dst, nir_var_shader_temp, glsl_uint_type(),
+                                 "ft_v_vpos");
+   d->iid = nir_variable_create(dst, nir_var_shader_temp, glsl_uint_type(),
+                                "ft_v_iid");
+   d->fv = nir_variable_create(dst, nir_var_shader_temp, glsl_uint_type(),
+                               "ft_v_fv");
+   d->bi = nir_variable_create(dst, nir_var_shader_temp, glsl_uint_type(),
+                               "ft_v_bi");
+   for (unsigned loc = 0; loc < VARYING_SLOT_MAX; ++loc) {
+      if (read_mask[loc])
+         d->out[loc] = nir_variable_create(dst, nir_var_shader_temp,
+                                           glsl_vec4_type(), "ft_v_out");
+   }
+}
+
+static void
+inline_fused_vs_eval(nir_builder *b, const struct tess_fused_vs_ctx *ctx,
+                     const struct tess_fused_vs_dst *d, bool run_vs,
+                     nir_def *vpos, nir_def *index_buffer,
+                     nir_def *index_buffer_size, nir_def *index_size_B,
+                     nir_def *first_vertex, nir_def *instance_id,
+                     nir_def *base_instance)
+{
+   for (unsigned loc = 0; loc < VARYING_SLOT_MAX; ++loc) {
+      if (!d->out[loc])
+         continue;
+      nir_def *def = loc == VARYING_SLOT_POS ? nir_imm_vec4(b, 0, 0, 0, 1)
+                                             : nir_imm_vec4(b, 0, 0, 0, 0);
+      nir_store_var(b, d->out[loc], def, 15);
+   }
+   if (!run_vs)
       return;
 
-   unsigned n_words = rem_bytes / 4u;
-   unsigned iters = DIV_ROUND_UP(n_words, 32u);
-   if (iters <= 2u) {
-      for (unsigned it = 0; it < iters; ++it) {
-         nir_def *w = it ? nir_iadd_imm(b, lane, it * 32u) : lane;
-         nir_push_if(b, nir_ult_imm(b, w, n_words));
-         nir_def *off =
-            rem_off ? nir_iadd_imm(b, nir_ishl_imm(b, w, 2), rem_off)
-                    : nir_ishl_imm(b, w, 2);
-         nir_def *v = nir_load_shared(b, 1, 32, nir_iadd(b, src_base, off),
-                                      .align_mul = 4);
-         nir_store_task_payload(b, v, nir_iadd(b, dst_base, off),
-                                .align_mul = 4, .write_mask = 1);
-         nir_pop_if(b, NULL);
-      }
-   } else {
-      nir_variable *w_v =
-         nir_local_variable_create(impl, glsl_uint_type(), "ft_cp_w");
-      nir_store_var(b, w_v, lane, 1);
-      nir_loop *loop = nir_push_loop(b);
-      loop->control = nir_loop_control_dont_unroll;
-      {
-         nir_def *w = nir_load_var(b, w_v);
-         nir_push_if(b, nir_uge_imm(b, w, n_words));
-         nir_jump(b, nir_jump_break);
-         nir_pop_if(b, NULL);
-         nir_def *off =
-            rem_off ? nir_iadd_imm(b, nir_ishl_imm(b, w, 2), rem_off)
-                    : nir_ishl_imm(b, w, 2);
-         nir_def *v = nir_load_shared(b, 1, 32, nir_iadd(b, src_base, off),
-                                      .align_mul = 4);
-         nir_store_task_payload(b, v, nir_iadd(b, dst_base, off),
-                                .align_mul = 4, .write_mask = 1);
-         nir_store_var(b, w_v, nir_iadd_imm(b, w, 32), 1);
-      }
-      nir_pop_loop(b, loop);
+   nir_def *vid_zb = hk_nir_fused_fetch_vertex_id_zero_base(
+      b, vpos, index_buffer, index_buffer_size, index_size_B);
+   nir_def *vid = nir_iadd(b, vid_zb, first_vertex);
+   nir_store_var(b, d->vpos, vid_zb, 1);
+   nir_store_var(b, d->vid, vid, 1);
+   nir_store_var(b, d->iid, instance_id, 1);
+   nir_store_var(b, d->fv, first_vertex, 1);
+   nir_store_var(b, d->bi, base_instance, 1);
+
+   struct hash_table *remap = _mesa_pointer_hash_table_create(NULL);
+   _mesa_hash_table_insert(remap, ctx->lower.in_vertex_id, d->vid);
+   _mesa_hash_table_insert(remap, ctx->lower.in_vertex_pos, d->vpos);
+   _mesa_hash_table_insert(remap, ctx->lower.in_instance_id, d->iid);
+   _mesa_hash_table_insert(remap, ctx->lower.in_first_vertex, d->fv);
+   _mesa_hash_table_insert(remap, ctx->lower.in_base_instance, d->bi);
+   for (unsigned loc = 0; loc < VARYING_SLOT_MAX; ++loc) {
+      if (ctx->slot_vars[loc])
+         _mesa_hash_table_insert(remap, ctx->slot_vars[loc], d->out[loc]);
    }
+   nir_inline_function_impl(b, nir_shader_get_entrypoint(ctx->vs), NULL, remap);
+   _mesa_hash_table_destroy(remap, NULL);
 }
 
 static bool
@@ -1794,7 +1847,7 @@ struct tcs_lower_state {
    unsigned tcs_shm_off_B;
    unsigned tcs_shm_stride_B;
    nir_def *inv_id;
-   nir_def *patch_local; /* NULL for K=1 */
+   nir_def *patch_local;
    nir_def *patch_id;
    nir_def *instance_id;
    nir_def *base_instance;
@@ -1805,6 +1858,7 @@ static bool
 lower_tcs_intr(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 {
    struct tcs_lower_state *s = data;
+   assert(s->patch_local);
    b->cursor = nir_before_instr(&intr->instr);
    switch (intr->intrinsic) {
    case nir_intrinsic_load_invocation_id:
@@ -1831,9 +1885,7 @@ lower_tcs_intr(nir_builder *b, nir_intrinsic_instr *intr, void *data)
       nir_def *vidx =
          nir_umin(b, intr->src[0].ssa, nir_imm_int(b, s->max_input_pcp - 1));
       nir_def *vslot =
-         s->patch_local
-            ? nir_iadd(b, nir_imul_imm(b, s->patch_local, s->max_input_pcp), vidx)
-            : vidx;
+         nir_iadd(b, nir_imul_imm(b, s->patch_local, s->max_input_pcp), vidx);
       nir_def *vbase = nir_iadd_imm(
          b, nir_imul_imm(b, vslot, s->vs_stride_B), s->vs_shm_off_B);
       unsigned offs[4];
@@ -1868,19 +1920,13 @@ lower_tcs_intr(nir_builder *b, nir_intrinsic_instr *intr, void *data)
             nir_def *vbase;
             unsigned base_align = 4;
             if (s->tcs_to_shm) {
-               nir_def *pbase =
-                  s->patch_local
-                     ? nir_iadd_imm(b,
-                                    nir_imul_imm(b, s->patch_local,
-                                                 s->tcs_shm_stride_B),
-                                    s->tcs_shm_off_B)
-                     : nir_imm_int(b, s->tcs_shm_off_B);
+               nir_def *pbase = nir_iadd_imm(
+                  b, nir_imul_imm(b, s->patch_local, s->tcs_shm_stride_B),
+                  s->tcs_shm_off_B);
                vbase = nir_iadd(b, pbase, nir_imul_imm(b, vidx, s->pl->pv_stride_B));
                unsigned patch_align =
-                  s->patch_local
-                     ? MIN2(tess_pot_align(s->tcs_shm_off_B),
-                            tess_pot_align(s->tcs_shm_stride_B))
-                     : tess_pot_align(s->tcs_shm_off_B);
+                  MIN2(tess_pot_align(s->tcs_shm_off_B),
+                       tess_pot_align(s->tcs_shm_stride_B));
                base_align = MIN2(patch_align, tess_pot_align(s->pl->pv_stride_B));
             } else {
                vbase = nir_iadd_imm(b, nir_imul_imm(b, vidx, s->pl->pv_stride_B),
@@ -1915,12 +1961,9 @@ lower_tcs_intr(nir_builder *b, nir_intrinsic_instr *intr, void *data)
          }
          if (n > 0) {
             nir_def *lbase =
-               s->patch_local
-                  ? nir_imul_imm(b, s->patch_local, HK_TESS_SHM_LEVELS_B)
-                  : NULL;
-            unsigned l_align =
-               s->patch_local ? tess_pot_align(HK_TESS_SHM_LEVELS_B) : 16u;
-            emit_tess_mem_store(b, lbase, vals, offs, n, true, l_align);
+               nir_imul_imm(b, s->patch_local, HK_TESS_SHM_LEVELS_B);
+            emit_tess_mem_store(b, lbase, vals, offs, n, true,
+                                tess_pot_align(HK_TESS_SHM_LEVELS_B));
          }
       } else if (s->pl->mp_tier != 2 && loc >= VARYING_SLOT_PATCH0 &&
                  loc < VARYING_SLOT_PATCH0 + 32) {
@@ -1942,18 +1985,11 @@ lower_tcs_intr(nir_builder *b, nir_intrinsic_instr *intr, void *data)
             nir_def *pbase = NULL;
             unsigned base_align = 4;
             if (s->tcs_to_shm) {
-               pbase =
-                  s->patch_local
-                     ? nir_iadd_imm(b,
-                                    nir_imul_imm(b, s->patch_local,
-                                                 s->tcs_shm_stride_B),
-                                    s->tcs_shm_off_B)
-                     : nir_imm_int(b, s->tcs_shm_off_B);
-               base_align =
-                  s->patch_local
-                     ? MIN2(tess_pot_align(s->tcs_shm_off_B),
-                            tess_pot_align(s->tcs_shm_stride_B))
-                     : tess_pot_align(s->tcs_shm_off_B);
+               pbase = nir_iadd_imm(
+                  b, nir_imul_imm(b, s->patch_local, s->tcs_shm_stride_B),
+                  s->tcs_shm_off_B);
+               base_align = MIN2(tess_pot_align(s->tcs_shm_off_B),
+                                 tess_pot_align(s->tcs_shm_stride_B));
             } else {
                pbase = nir_imm_int(b, s->pl->mp_meta_off);
             }
@@ -1970,16 +2006,14 @@ lower_tcs_intr(nir_builder *b, nir_intrinsic_instr *intr, void *data)
       unsigned comp = nir_intrinsic_component(intr);
       unsigned num = intr->def.num_components;
       unsigned base_idx = loc == VARYING_SLOT_TESS_LEVEL_INNER ? 4 : 0;
-      nir_def *lbase = s->patch_local
-                          ? nir_imul_imm(b, s->patch_local, HK_TESS_SHM_LEVELS_B)
-                          : NULL;
-      unsigned l_align =
-         s->patch_local ? tess_pot_align(HK_TESS_SHM_LEVELS_B) : 16u;
+      nir_def *lbase = nir_imul_imm(b, s->patch_local, HK_TESS_SHM_LEVELS_B);
       unsigned offs[4];
       for (unsigned i = 0; i < num; ++i)
          offs[i] = (base_idx + comp + i) * 4u;
-      nir_def_replace(&intr->def, emit_tess_mem_load(b, lbase, offs, num, true,
-                                                     l_align));
+      nir_def_replace(
+         &intr->def,
+         emit_tess_mem_load(b, lbase, offs, num, true,
+                            tess_pot_align(HK_TESS_SHM_LEVELS_B)));
       return true;
    }
    case nir_intrinsic_barrier: {
@@ -2213,12 +2247,8 @@ emit_patch_tess_calc(nir_builder *b, enum tess_primitive_mode domain,
    res->packed_n_out = nir_ior(
       b, nir_ior(b, n_out[0], nir_ishl_imm(b, n_out[1], 8)),
       nir_ior(b, nir_ishl_imm(b, n_out[2], 16), nir_ishl_imm(b, n_out[3], 24)));
-   nir_def *flags = nir_ior(
-      b,
-      nir_bcsel(b, all_ones, nir_imm_int(b, HK_TESS_FLAG_ALL_ONES),
-                nir_imm_int(b, 0)),
-      nir_bcsel(b, whole_patch, nir_imm_int(b, HK_TESS_FLAG_WHOLE_PATCH),
-                nir_imm_int(b, 0)));
+   nir_def *flags = nir_bcsel(
+      b, all_ones, nir_imm_int(b, HK_TESS_FLAG_ALL_ONES), nir_imm_int(b, 0));
    res->packed_n_in_flags =
       nir_ior(b, nir_ior(b, n_in[0], nir_ishl_imm(b, n_in[1], 8)),
               nir_ishl_imm(b, flags, 16));
@@ -2396,32 +2426,9 @@ build_object_shader_mp(nir_shader *vs, nir_shader *tcs_in,
    }
 
    /* Prepare VS template (DCE'd to only live VS->TCS cull outputs). */
-   nir_variable *vs_slot_vars[VARYING_SLOT_MAX] = {NULL};
-   struct hk_nir_fused_vs_lower vs_lower = {
-      .vs_read_mask = vs_read_mask,
-      .vs_slot_vars = vs_slot_vars,
-   };
-   if (vs_any_read) {
-      vs_lower.in_vertex_id =
-         nir_variable_create(vs, nir_var_shader_temp, glsl_uint_type(), "ft_vid");
-      vs_lower.in_vertex_pos =
-         nir_variable_create(vs, nir_var_shader_temp, glsl_uint_type(), "ft_vpos");
-      vs_lower.in_instance_id =
-         nir_variable_create(vs, nir_var_shader_temp, glsl_uint_type(), "ft_iid");
-      vs_lower.in_first_vertex =
-         nir_variable_create(vs, nir_var_shader_temp, glsl_uint_type(), "ft_fv");
-      vs_lower.in_base_instance =
-         nir_variable_create(vs, nir_var_shader_temp, glsl_uint_type(), "ft_bi");
-      for (unsigned loc = 0; loc < VARYING_SLOT_MAX; ++loc) {
-         if (vs_read_mask[loc])
-            vs_slot_vars[loc] = nir_variable_create(
-               vs, nir_var_shader_temp, glsl_vec4_type(), "ft_vs_slot");
-      }
-      NIR_PASS(_, vs, nir_shader_intrinsics_pass, hk_nir_fused_lower_vs_intr,
-               nir_metadata_none, &vs_lower);
-      NIR_PASS(_, vs, nir_opt_dce);
-      NIR_PASS(_, vs, nir_opt_dead_cf);
-   }
+   struct tess_fused_vs_ctx vs_ctx;
+   if (vs_any_read)
+      prepare_fused_vs_template(vs, vs_read_mask, &vs_ctx);
 
    nir_shader *obj = tcs;
    nir_function_impl *impl = nir_shader_get_entrypoint(obj);
@@ -2547,128 +2554,64 @@ build_object_shader_mp(nir_shader *vs, nir_shader *tcs_in,
    /* Phase 1: Parallel VS execution across in_bounds_patches * input_patch_size
     * vertices in waves of 32 lanes (only live VS->TCS outputs). */
    if (vs_any_read) {
-      nir_variable *obj_vid =
-         nir_variable_create(obj, nir_var_shader_temp, glsl_uint_type(), "ft_o_vid");
-      nir_variable *obj_vpos =
-         nir_variable_create(obj, nir_var_shader_temp, glsl_uint_type(), "ft_o_vpos");
-      nir_variable *obj_iid =
-         nir_variable_create(obj, nir_var_shader_temp, glsl_uint_type(), "ft_o_iid");
-      nir_variable *obj_fv =
-         nir_variable_create(obj, nir_var_shader_temp, glsl_uint_type(), "ft_o_fv");
-      nir_variable *obj_bi =
-         nir_variable_create(obj, nir_var_shader_temp, glsl_uint_type(), "ft_o_bi");
-      nir_variable *obj_vs_out[VARYING_SLOT_MAX] = {NULL};
-      for (unsigned loc = 0; loc < VARYING_SLOT_MAX; ++loc) {
-         if (vs_read_mask[loc])
-            obj_vs_out[loc] = nir_variable_create(
-               obj, nir_var_shader_temp, glsl_vec4_type(), "ft_o_vs_out");
-      }
+      struct tess_fused_vs_dst vs_dst;
+      create_fused_vs_dst_vars(obj, vs_read_mask, &vs_dst);
 
       nir_def *total_vs = nir_imul(&b, in_bounds_patches, input_patch_size);
       const bool single_wave_vs =
          K == 1 ||
          (static_input_patch_size > 0 && K * static_input_patch_size <= 32u);
-      nir_variable *v_var =
-         single_wave_vs
-            ? NULL
-            : nir_local_variable_create(impl, glsl_uint_type(), "ft_mp_v");
-      if (v_var)
-         nir_store_var(&b, v_var, lane, 1);
-
-      nir_loop *vs_loop = single_wave_vs ? NULL : nir_push_loop(&b);
+      struct tess_wave_loop wl;
+      tess_wave_loop_begin(&b, impl, lane, total_vs, !single_wave_vs, false,
+                           "ft_mp_v", &wl);
       {
-         nir_def *v = v_var ? nir_load_var(&b, v_var) : lane;
-         if (vs_loop) {
-            nir_push_if(&b, nir_uge(&b, v, total_vs));
-            nir_jump(&b, nir_jump_break);
-            nir_pop_if(&b, NULL);
+         nir_def *v = wl.idx;
+         nir_def *p_local = NULL, *cp_local = NULL;
+         if (K == 1) {
+            p_local = nir_imm_int(&b, 0);
+            cp_local = v;
+         } else if (static_input_patch_size > 0) {
+            nir_udiv_umod_small_const(&b, v, static_input_patch_size, &p_local,
+                                      &cp_local);
+         } else {
+            p_local = nir_udiv(&b, v, input_patch_size);
+            cp_local = nir_umod(&b, v, input_patch_size);
          }
-         nir_if *vs_if =
-            single_wave_vs ? nir_push_if(&b, nir_ult(&b, v, total_vs)) : NULL;
-         if (vs_if)
-            vs_if->control = nir_selection_control_dont_flatten;
-         {
-            nir_def *p_local = NULL, *cp_local = NULL;
-            if (K == 1) {
-               p_local = nir_imm_int(&b, 0);
-               cp_local = v;
-            } else if (static_input_patch_size > 0) {
-               nir_udiv_umod_small_const(&b, v, static_input_patch_size,
-                                         &p_local, &cp_local);
-            } else {
-               p_local = nir_udiv(&b, v, input_patch_size);
-               cp_local = nir_umod(&b, v, input_patch_size);
-            }
-            nir_def *p_id =
-               nir_iadd(&b, first_patch, nir_iadd(&b, wg_patch_base, p_local));
+         nir_def *p_id =
+            nir_iadd(&b, first_patch, nir_iadd(&b, wg_patch_base, p_local));
+         nir_def *vpos =
+            nir_iadd(&b, nir_imul(&b, p_id, input_patch_size), cp_local);
+         inline_fused_vs_eval(&b, &vs_ctx, &vs_dst, true, vpos, index_buffer,
+                              index_buffer_size, index_size_B, first_vertex,
+                              instance_id, base_instance);
 
-            for (unsigned loc = 0; loc < VARYING_SLOT_MAX; ++loc) {
-               if (!obj_vs_out[loc])
-                  continue;
-               nir_def *def = loc == VARYING_SLOT_POS
-                                 ? nir_imm_vec4(&b, 0, 0, 0, 1)
-                                 : nir_imm_vec4(&b, 0, 0, 0, 0);
-               nir_store_var(&b, obj_vs_out[loc], def, 15);
+         nir_def *cp_clamped =
+            (static_input_patch_size > 0 &&
+             static_input_patch_size <= max_input_pcp)
+               ? cp_local
+               : nir_umin(&b, cp_local, nir_imm_int(&b, max_input_pcp - 1));
+         nir_def *vslot =
+            nir_iadd(&b, nir_imul_imm(&b, p_local, max_input_pcp), cp_clamped);
+         nir_def *vbase =
+            nir_iadd_imm(&b, nir_imul_imm(&b, vslot, vs_stride_B), shm_vs_off_B);
+         unsigned vs_align =
+            MIN2(tess_pot_align(shm_vs_off_B), tess_pot_align(vs_stride_B));
+         for (unsigned loc = 0; loc < VARYING_SLOT_MAX; ++loc) {
+            if (!vs_dst.out[loc])
+               continue;
+            nir_def *val = nir_load_var(&b, vs_dst.out[loc]);
+            nir_def *vals[4];
+            unsigned offs[4];
+            unsigned n = 0;
+            u_foreach_bit(c, vs_read_mask[loc]) {
+               vals[n] = nir_channel(&b, val, c);
+               offs[n] = vs_shm_off[loc][c];
+               n++;
             }
-            nir_def *vpos =
-               nir_iadd(&b, nir_imul(&b, p_id, input_patch_size), cp_local);
-            nir_def *vid_zb = hk_nir_fused_fetch_vertex_id_zero_base(
-               &b, vpos, index_buffer, index_buffer_size, index_size_B);
-            nir_def *vid = nir_iadd(&b, vid_zb, first_vertex);
-            nir_store_var(&b, obj_vpos, vid_zb, 1);
-            nir_store_var(&b, obj_vid, vid, 1);
-            nir_store_var(&b, obj_iid, instance_id, 1);
-            nir_store_var(&b, obj_fv, first_vertex, 1);
-            nir_store_var(&b, obj_bi, base_instance, 1);
-
-            struct hash_table *remap = _mesa_pointer_hash_table_create(NULL);
-            _mesa_hash_table_insert(remap, vs_lower.in_vertex_id, obj_vid);
-            _mesa_hash_table_insert(remap, vs_lower.in_vertex_pos, obj_vpos);
-            _mesa_hash_table_insert(remap, vs_lower.in_instance_id, obj_iid);
-            _mesa_hash_table_insert(remap, vs_lower.in_first_vertex, obj_fv);
-            _mesa_hash_table_insert(remap, vs_lower.in_base_instance, obj_bi);
-            for (unsigned loc = 0; loc < VARYING_SLOT_MAX; ++loc) {
-               if (vs_slot_vars[loc])
-                  _mesa_hash_table_insert(remap, vs_slot_vars[loc],
-                                          obj_vs_out[loc]);
-            }
-            nir_inline_function_impl(&b, nir_shader_get_entrypoint(vs), NULL,
-                                     remap);
-            _mesa_hash_table_destroy(remap, NULL);
-
-            nir_def *cp_clamped =
-               (static_input_patch_size > 0 &&
-                static_input_patch_size <= max_input_pcp)
-                  ? cp_local
-                  : nir_umin(&b, cp_local, nir_imm_int(&b, max_input_pcp - 1));
-            nir_def *vslot =
-               nir_iadd(&b, nir_imul_imm(&b, p_local, max_input_pcp), cp_clamped);
-            nir_def *vbase =
-               nir_iadd_imm(&b, nir_imul_imm(&b, vslot, vs_stride_B), shm_vs_off_B);
-            unsigned vs_align =
-               MIN2(tess_pot_align(shm_vs_off_B), tess_pot_align(vs_stride_B));
-            for (unsigned loc = 0; loc < VARYING_SLOT_MAX; ++loc) {
-               if (!obj_vs_out[loc])
-                  continue;
-               nir_def *val = nir_load_var(&b, obj_vs_out[loc]);
-               nir_def *vals[4];
-               unsigned offs[4];
-               unsigned n = 0;
-               u_foreach_bit(c, vs_read_mask[loc]) {
-                  vals[n] = nir_channel(&b, val, c);
-                  offs[n] = vs_shm_off[loc][c];
-                  n++;
-               }
-               emit_tess_mem_store(&b, vbase, vals, offs, n, true, vs_align);
-            }
+            emit_tess_mem_store(&b, vbase, vals, offs, n, true, vs_align);
          }
-         if (vs_if)
-            nir_pop_if(&b, vs_if);
-         if (vs_loop)
-            nir_store_var(&b, v_var, nir_iadd_imm(&b, v, 32), 1);
       }
-      if (vs_loop)
-         nir_pop_loop(&b, vs_loop);
+      tess_wave_loop_end(&b, &wl);
    }
 
    /* Top-level barrier: VS outputs + SHM zero-init visible to TCS. */
@@ -3470,17 +3413,17 @@ lower_tes_intr(nir_builder *b, nir_intrinsic_instr *intr, void *data)
       return true;
    case nir_intrinsic_load_tess_level_outer:
    case nir_intrinsic_load_tess_level_inner: {
+      assert(s->patch_meta_base);
       unsigned rel = s->pl->raw_levels_off +
                      (intr->intrinsic == nir_intrinsic_load_tess_level_inner ? 16 : 0);
-      nir_def *off = s->patch_meta_base
-                        ? nir_iadd_imm(b, s->patch_meta_base, rel)
-                        : nir_imm_int(b, rel);
+      nir_def *off = nir_iadd_imm(b, s->patch_meta_base, rel);
       nir_def *v = nir_load_task_payload(
          b, intr->def.num_components, 32, off, .align_mul = 4);
       nir_def_replace(&intr->def, v);
       return true;
    }
    case nir_intrinsic_load_input: {
+      assert(s->patch_meta_base);
       unsigned loc = nir_intrinsic_io_semantics(intr).location +
                      nir_src_as_uint(intr->src[0]);
       unsigned comp = nir_intrinsic_component(intr);
@@ -3490,9 +3433,7 @@ lower_tes_intr(nir_builder *b, nir_intrinsic_instr *intr, void *data)
          unsigned rel = s->pl->raw_levels_off +
                         (loc == VARYING_SLOT_TESS_LEVEL_INNER ? 16 : 0) +
                         comp * 4;
-         nir_def *off = s->patch_meta_base
-                           ? nir_iadd_imm(b, s->patch_meta_base, rel)
-                           : nir_imm_int(b, rel);
+         nir_def *off = nir_iadd_imm(b, s->patch_meta_base, rel);
          nir_def *v = nir_load_task_payload(b, num, 32, off, .align_mul = 4);
          nir_def_replace(&intr->def, v);
          return true;
@@ -3528,9 +3469,9 @@ lower_tes_intr(nir_builder *b, nir_intrinsic_instr *intr, void *data)
                                             tess_pot_align(s->pl->pv_stride_B)));
          return true;
       }
-      nir_def *pbase = s->patch_meta_base
-                          ? nir_iadd_imm(b, s->patch_meta_base, HK_TESS_PAYLOAD_HEADER_B)
-                          : nir_imm_int(b, HK_TESS_PAYLOAD_HEADER_B);
+      assert(s->patch_meta_base);
+      nir_def *pbase =
+         nir_iadd_imm(b, s->patch_meta_base, HK_TESS_PAYLOAD_HEADER_B);
       nir_def *vbase = nir_iadd(b, pbase, nir_imul_imm(b, vidx, s->pl->pv_stride_B));
       nir_def_replace(&intr->def,
                       emit_tess_mem_load(b, vbase, offs, num, false, 4));
@@ -3570,135 +3511,6 @@ lower_tes_intr(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    default:
       return false;
    }
-}
-
-/* Shared whole-patch vertex (u, v) and primitive emission helpers used by
- * multi-patch packed Branch 1 (with per-patch vertex offset v_off), preserving
- * 100% bit-identical F1..F8 coordinates and winding with single-patch MESH. */
-static nir_def *
-emit_whole_patch_quad_uv(nir_builder *b, enum gl_tess_spacing spacing,
-                         nir_def *lv, nir_def *const n_out[4],
-                         nir_def *const f_out[4], nir_def *n_in_u,
-                         nir_def *n_in_v, nir_def *const f_in[2])
-{
-   nir_def *s3 = nir_iadd(b, nir_iadd(b, n_out[0], n_out[1]),
-                          nir_iadd(b, n_out[2], n_out[3]));
-   nir_def *iw = nir_usub_sat(b, n_in_u, nir_imm_int(b, 1));
-   nir_def *false_v = nir_imm_false(b);
-   nir_def *zero_f = nir_imm_float(b, 0.0f);
-   struct quad_uv_params po = {0};
-   nir_def *ku_i = NULL, *kv_i = NULL;
-   nir_push_if(b, nir_ult(b, lv, s3));
-   {
-      nir_quad_outer_uv_params(b, lv, n_out, f_out, &po);
-   }
-   nir_push_else(b, NULL);
-   {
-      nir_def *idx = nir_isub(b, lv, s3);
-      nir_def *iw_safe = nir_umax(b, iw, nir_imm_int(b, 1));
-      ku_i = nir_iadd_imm(b, nir_umod(b, idx, iw_safe), 1);
-      kv_i = nir_iadd_imm(b, nir_udiv(b, idx, iw_safe), 1);
-   }
-   nir_pop_if(b, NULL);
-   struct quad_uv_params p = {
-      .u_is_const = nir_if_phi(b, po.u_is_const, false_v),
-      .u_const = nir_if_phi(b, po.u_const, zero_f),
-      .nu = nir_if_phi(b, po.nu, n_in_u),
-      .fu = nir_if_phi(b, po.fu, f_in[0]),
-      .ku = nir_if_phi(b, po.ku, ku_i),
-      .v_is_const = nir_if_phi(b, po.v_is_const, false_v),
-      .v_const = nir_if_phi(b, po.v_const, zero_f),
-      .nv = nir_if_phi(b, po.nv, n_in_v),
-      .fv = nir_if_phi(b, po.fv, f_in[1]),
-      .kv = nir_if_phi(b, po.kv, kv_i),
-   };
-   return nir_quad_eval_uv_params(b, spacing, &p);
-}
-
-static void
-emit_whole_patch_quad_prim(nir_builder *b, nir_function_impl *impl,
-                           nir_def *p_slot, nir_def *lp, nir_def *v_off,
-                           nir_def *const n_out[4], nir_def *n_in_u,
-                           nir_def *n_in_v, nir_def *flip_winding)
-{
-   nir_def *s0 = n_out[0];
-   nir_def *s1 = nir_iadd(b, s0, n_out[1]);
-   nir_def *s2 = nir_iadd(b, s1, n_out[2]);
-   nir_def *s3 = nir_iadd(b, s2, n_out[3]);
-   nir_def *iw = nir_usub_sat(b, n_in_u, nir_imm_int(b, 1));
-   nir_def *ih = nir_usub_sat(b, n_in_v, nir_imm_int(b, 1));
-   nir_def *qu = nir_usub_sat(b, n_in_u, nir_imm_int(b, 2));
-   nir_def *qv = nir_usub_sat(b, n_in_v, nir_imm_int(b, 2));
-   nir_def *ep1 = nir_iadd(b, n_out[0], qv);
-   nir_def *ep2 = nir_iadd(b, ep1, nir_iadd(b, n_out[1], qu));
-   nir_def *ep3 = nir_iadd(b, ep2, nir_iadd(b, n_out[2], qv));
-   nir_def *ep4 = nir_iadd(b, ep3, nir_iadd(b, n_out[3], qu));
-   nir_push_if(b, nir_ult(b, lp, ep4));
-   {
-      nir_def *e = nir_bcsel(
-         b, nir_ult(b, lp, ep1), nir_imm_int(b, 0),
-         nir_bcsel(b, nir_ult(b, lp, ep2), nir_imm_int(b, 1),
-                   nir_bcsel(b, nir_ult(b, lp, ep3), nir_imm_int(b, 2),
-                             nir_imm_int(b, 3))));
-      nir_def *ep_prev = nir_bcsel(
-         b, nir_ieq_imm(b, e, 0), nir_imm_int(b, 0),
-         nir_bcsel(b, nir_ieq_imm(b, e, 1), ep1,
-                   nir_bcsel(b, nir_ieq_imm(b, e, 2), ep2, ep3)));
-      nir_def *t = nir_isub(b, lp, ep_prev);
-      nir_def *n_o = nir_bcsel(
-         b, nir_ieq_imm(b, e, 0), n_out[0],
-         nir_bcsel(b, nir_ieq_imm(b, e, 1), n_out[1],
-                   nir_bcsel(b, nir_ieq_imm(b, e, 2), n_out[2], n_out[3])));
-      nir_def *n_is =
-         nir_bcsel(b, nir_ine_imm(b, nir_iand_imm(b, e, 1), 0), qu, qv);
-      nir_def *step_i = NULL;
-      nir_def *ii = nir_stitch_i_and_step(b, impl, n_o, n_is, t, &step_i);
-      nir_def *oi = nir_isub(b, t, ii);
-      nir_def *ebase = nir_bcsel(
-         b, nir_ieq_imm(b, e, 0), nir_imm_int(b, 0),
-         nir_bcsel(b, nir_ieq_imm(b, e, 1), s0,
-                   nir_bcsel(b, nir_ieq_imm(b, e, 2), s1, s2)));
-      nir_def *ov0 = nir_umod(b, nir_iadd(b, ebase, oi), s3);
-      nir_def *ov1 = nir_umod(b, nir_iadd_imm(b, nir_iadd(b, ebase, oi), 1), s3);
-      nir_def *iv[2];
-      for (unsigned d = 0; d < 2; ++d) {
-         nir_def *k = d ? nir_iadd_imm(b, ii, 1) : ii;
-         nir_def *gx = nir_bcsel(
-            b, nir_ieq_imm(b, e, 0), nir_imm_int(b, 0),
-            nir_bcsel(b, nir_ieq_imm(b, e, 1), k,
-                      nir_bcsel(b, nir_ieq_imm(b, e, 2), nir_iadd_imm(b, iw, -1),
-                                nir_isub(b, nir_iadd_imm(b, iw, -1), k))));
-         nir_def *gy = nir_bcsel(
-            b, nir_ieq_imm(b, e, 0), nir_isub(b, nir_iadd_imm(b, ih, -1), k),
-            nir_bcsel(b, nir_ieq_imm(b, e, 1), nir_imm_int(b, 0),
-                      nir_bcsel(b, nir_ieq_imm(b, e, 2), k,
-                                nir_iadd_imm(b, ih, -1))));
-         iv[d] = nir_iadd(b, s3, nir_iadd(b, nir_imul(b, gy, iw), gx));
-      }
-      nir_def *a = NULL, *bv = NULL, *cv = NULL;
-      nir_stitch_prim_tuple(b, nir_imm_true(b), n_o, n_is, t, ov0, ov1, iv[0],
-                            iv[1], step_i, &a, &bv, &cv);
-      emit_triangle_prim(b, p_slot, nir_iadd(b, v_off, a),
-                         nir_iadd(b, v_off, bv), nir_iadd(b, v_off, cv),
-                         flip_winding);
-   }
-   nir_push_else(b, NULL);
-   {
-      nir_def *ip = nir_isub(b, lp, ep4);
-      nir_def *q = nir_ushr_imm(b, ip, 1);
-      nir_def *tri = nir_iand_imm(b, ip, 1);
-      nir_def *qu_safe = nir_umax(b, qu, nir_imm_int(b, 1));
-      nir_def *qx = nir_umod(b, q, qu_safe);
-      nir_def *qy = nir_udiv(b, q, qu_safe);
-      nir_def *v00 =
-         nir_iadd(b, v_off, nir_iadd(b, s3, nir_iadd(b, nir_imul(b, qy, iw), qx)));
-      nir_def *v10 = nir_iadd_imm(b, v00, 1);
-      nir_def *v01 = nir_iadd(b, v00, iw);
-      nir_def *v11 = nir_iadd_imm(b, v01, 1);
-      emit_quad_cell_tri(b, p_slot, v00, v10, v01, v11, tri, qx, qy, qu, qv,
-                         flip_winding);
-   }
-   nir_pop_if(b, NULL);
 }
 
 /* Locate (ring r, edge e, point k) for whole-patch triangle vertex lv so both
@@ -3858,64 +3670,57 @@ nir_ring_arc_local_idx(nir_builder *b, nir_def *vbase, nir_def *pos,
    return nir_iadd(b, vbase, off);
 }
 
-/* Multi-WG Quad chunker: continuous 4-edge outer border ring (local_wg < w_outer)
- * plus shape-invariant row-major interior chunking (local_wg >= w_outer).
- * Emits primitives in identical order across all meshlet shapes and whole-patch
- * mode (Vulkan tessellation invariance rule 1). */
 static void
-emit_quad_multi_wg(nir_builder *b, nir_function_impl *impl,
-                   enum gl_tess_spacing spacing,
-                   const struct tess_meshlet_shape *shape, nir_def *lane,
-                   nir_def *local_wg, nir_def *const n_out[4],
-                   nir_def *const f_out[4], nir_def *n_in_u, nir_def *n_in_v,
-                   nir_def *const f_in[2], nir_def *w_prefix,
-                   nir_def *flip_winding, nir_variable *v_live_var,
-                   nir_variable *p_live_var, nir_variable *uv_var)
+nir_ring_wrap_pair(nir_builder *b, nir_def *lin, nir_def *rs, bool check_ctr,
+                   nir_def **out_v0, nir_def **out_v1)
 {
-   const unsigned prim_iters = DIV_ROUND_UP(shape->max_p, 32u);
+   nir_def *next = nir_iadd_imm(b, lin, 1);
+   nir_def *w0 = nir_uge(b, lin, rs);
+   nir_def *w1 = nir_uge(b, next, rs);
+   if (check_ctr) {
+      nir_def *is_ctr = nir_ieq_imm(b, rs, 1);
+      w0 = nir_ior(b, is_ctr, w0);
+      w1 = nir_ior(b, is_ctr, w1);
+   }
+   *out_v0 = nir_bcsel(b, w0, nir_imm_int(b, 0), lin);
+   *out_v1 = nir_bcsel(b, w1, nir_imm_int(b, 0), next);
+}
+
+struct quad_mwg_state {
+   nir_def *v_live;
+   nir_def *p_live;
+   /* Compact packed state passed to unified Quad prim & UV evaluators:
+    *   s0: bit 31 = is_outer, bits 0..30 = t0 (outer) or q0 (interior)
+    *   s1: outer: o_st | (i_st << 8) | (no << 16); interior: g_first | (len << 16)
+    *   s2: outer: 0; interior: gap */
+   nir_def *s0;
+   nir_def *s1;
+   nir_def *s2;
+};
+
+/* Multi-WG Quad chunk setup: computes uniform chunk parameters for either
+ * the continuous 4-edge outer border ring (local_wg < w_outer) or the
+ * row-major interior grid (local_wg >= w_outer), converging into one shared
+ * primitive emitter and one shared UV evaluator with packed Branch 1. */
+static void
+emit_quad_multi_wg_setup(nir_builder *b, nir_function_impl *impl,
+                         const struct tess_meshlet_shape *shape, nir_def *lane,
+                         nir_def *local_wg, nir_def *const n_out[4],
+                         nir_def *n_in_u, nir_def *n_in_v, nir_def *w_prefix,
+                         struct quad_mwg_state *out)
+{
    const unsigned q_chunk = tess_quad_int_chunk_cells(shape);
-   nir_def *w_outer = w_prefix;
    nir_def *qu = nir_usub_sat(b, n_in_u, nir_imm_int(b, 2));
    nir_def *qv = nir_usub_sat(b, n_in_v, nir_imm_int(b, 2));
 
-   nir_variable *qu_ic_v =
-      nir_local_variable_create(impl, glsl_bool_type(), "ft_q_uic");
-   nir_variable *qu_c_v =
-      nir_local_variable_create(impl, glsl_float_type(), "ft_q_uc");
-   nir_variable *qu_n_v =
-      nir_local_variable_create(impl, glsl_uint_type(), "ft_q_un");
-   nir_variable *qu_f_v =
-      nir_local_variable_create(impl, glsl_float_type(), "ft_q_uf");
-   nir_variable *qu_k_v =
-      nir_local_variable_create(impl, glsl_uint_type(), "ft_q_uk");
-   nir_variable *qv_ic_v =
-      nir_local_variable_create(impl, glsl_bool_type(), "ft_q_vic");
-   nir_variable *qv_c_v =
-      nir_local_variable_create(impl, glsl_float_type(), "ft_q_vc");
-   nir_variable *qv_n_v =
-      nir_local_variable_create(impl, glsl_uint_type(), "ft_q_vn");
-   nir_variable *qv_f_v =
-      nir_local_variable_create(impl, glsl_float_type(), "ft_q_vf");
-   nir_variable *qv_k_v =
-      nir_local_variable_create(impl, glsl_uint_type(), "ft_q_vk");
-   nir_store_var(b, qu_ic_v, nir_imm_true(b), 1);
-   nir_store_var(b, qu_c_v, nir_imm_float(b, 0.0f), 1);
-   nir_store_var(b, qu_n_v, nir_imm_int(b, 1), 1);
-   nir_store_var(b, qu_f_v, nir_imm_float(b, 1.0f), 1);
-   nir_store_var(b, qu_k_v, nir_imm_int(b, 0), 1);
-   nir_store_var(b, qv_ic_v, nir_imm_true(b), 1);
-   nir_store_var(b, qv_c_v, nir_imm_float(b, 0.0f), 1);
-   nir_store_var(b, qv_n_v, nir_imm_int(b, 1), 1);
-   nir_store_var(b, qv_f_v, nir_imm_float(b, 1.0f), 1);
-   nir_store_var(b, qv_k_v, nir_imm_int(b, 0), 1);
+   nir_def *vl_o = NULL, *pl_o = NULL, *s0_o = NULL, *s1_o = NULL;
+   nir_def *vl_i = NULL, *pl_i = NULL, *s0_i = NULL, *s1_i = NULL, *s2_i = NULL;
+   nir_def *zero = nir_imm_int(b, 0);
 
-   nir_push_if(b, nir_ult(b, local_wg, w_outer));
+   nir_push_if(b, nir_ult(b, local_wg, w_prefix));
    {
-      /* Continuous 4-edge outer border ring chunk. */
-      nir_def *s0 = n_out[0];
-      nir_def *s1 = nir_iadd(b, s0, n_out[1]);
-      nir_def *s2 = nir_iadd(b, s1, n_out[2]);
-      nir_def *outer_sum = nir_iadd(b, s2, n_out[3]);
+      nir_def *outer_sum = nir_iadd(b, nir_iadd(b, n_out[0], n_out[1]),
+                                    nir_iadd(b, n_out[2], n_out[3]));
       nir_def *inner_perim = nir_ishl_imm(b, nir_iadd(b, qu, qv), 1);
       nir_def *inner_rs = nir_umax(b, inner_perim, nir_imm_int(b, 1));
       nir_def *t_total = nir_iadd(b, outer_sum, inner_perim);
@@ -3925,8 +3730,7 @@ emit_quad_multi_wg(nir_builder *b, nir_function_impl *impl,
 
       /* Compute uniform chunk endpoints t0 (lane 0) and t1 (lane 1) in one
        * shared nir_quad_outer_pos_at call and broadcast via read_invocation. */
-      nir_def *is_l1 = nir_ieq_imm(b, lane, 1);
-      nir_def *t_q = nir_bcsel(b, is_l1, t1, t0);
+      nir_def *t_q = nir_bcsel(b, nir_ieq_imm(b, lane, 1), t1, t0);
       nir_def *o_q = NULL, *i_q = NULL;
       nir_quad_outer_pos_at(b, impl, t_q, n_out, qu, qv, false, &o_q, &i_q,
                             NULL, NULL, NULL, NULL);
@@ -3935,126 +3739,24 @@ emit_quad_multi_wg(nir_builder *b, nir_function_impl *impl,
       nir_def *o1 = nir_read_invocation(b, o_q, nir_imm_int(b, 1));
       nir_def *i1 = nir_read_invocation(b, i_q, nir_imm_int(b, 1));
 
-      nir_def *no_raw = nir_iadd_imm(b, nir_isub(b, o1, o0), 1);
-      nir_def *no = nir_umin(b, no_raw, outer_sum);
+      nir_def *no = nir_umin(b, nir_iadd_imm(b, nir_isub(b, o1, o0), 1), outer_sum);
       nir_def *o_st = nir_bcsel(
          b, nir_ior(b, nir_ieq(b, no, outer_sum), nir_uge(b, o0, outer_sum)),
          nir_imm_int(b, 0), o0);
-      nir_def *ni_raw = nir_iadd_imm(b, nir_isub(b, i1, i0), 1);
-      nir_def *ni_v = nir_umin(b, ni_raw, inner_rs);
+      nir_def *ni_v = nir_umin(b, nir_iadd_imm(b, nir_isub(b, i1, i0), 1), inner_rs);
       nir_def *i_st = nir_bcsel(
          b, nir_ior(b, nir_ieq(b, ni_v, inner_rs), nir_uge(b, i0, inner_rs)),
          nir_imm_int(b, 0), i0);
-      nir_def *vl = nir_bcsel(b, nir_ieq_imm(b, cnt, 0), nir_imm_int(b, 0),
-                              nir_iadd(b, no, ni_v));
-
-      nir_store_var(b, v_live_var, vl, 1);
-      nir_store_var(b, p_live_var, cnt, 1);
-
-      nir_push_if(b, nir_ult(b, lane, vl));
-      {
-         nir_push_if(b, nir_ult(b, lane, no));
-         {
-            nir_def *raw = nir_iadd(b, o_st, lane);
-            nir_def *pos = nir_bcsel(b, nir_uge(b, raw, outer_sum),
-                                     nir_isub(b, raw, outer_sum), raw);
-            struct quad_uv_params po = {0};
-            nir_quad_outer_uv_params(b, pos, n_out, f_out, &po);
-            nir_store_var(b, qu_ic_v, po.u_is_const, 1);
-            nir_store_var(b, qu_c_v, po.u_const, 1);
-            nir_store_var(b, qu_n_v, po.nu, 1);
-            nir_store_var(b, qu_f_v, po.fu, 1);
-            nir_store_var(b, qu_k_v, po.ku, 1);
-            nir_store_var(b, qv_ic_v, po.v_is_const, 1);
-            nir_store_var(b, qv_c_v, po.v_const, 1);
-            nir_store_var(b, qv_n_v, po.nv, 1);
-            nir_store_var(b, qv_f_v, po.fv, 1);
-            nir_store_var(b, qv_k_v, po.kv, 1);
-         }
-         nir_push_else(b, NULL);
-         {
-            nir_def *raw = nir_iadd(b, i_st, nir_isub(b, lane, no));
-            nir_def *pos = nir_bcsel(b, nir_uge(b, raw, inner_rs),
-                                     nir_isub(b, raw, inner_rs), raw);
-            nir_def *iu = NULL, *iv = NULL;
-            nir_quad_inner_perim_ij(b, pos, n_in_u, n_in_v, &iu, &iv);
-            nir_store_var(b, qu_ic_v, nir_imm_false(b), 1);
-            nir_store_var(b, qu_n_v, n_in_u, 1);
-            nir_store_var(b, qu_f_v, f_in[0], 1);
-            nir_store_var(b, qu_k_v, iu, 1);
-            nir_store_var(b, qv_ic_v, nir_imm_false(b), 1);
-            nir_store_var(b, qv_n_v, n_in_v, 1);
-            nir_store_var(b, qv_f_v, f_in[1], 1);
-            nir_store_var(b, qv_k_v, iv, 1);
-         }
-         nir_pop_if(b, NULL);
-      }
-      nir_pop_if(b, NULL);
-
-      nir_def *is_ctr = nir_ieq_imm(b, inner_perim, 0);
-      nir_variable *p_v =
-         prim_iters > 1
-            ? nir_local_variable_create(impl, glsl_uint_type(), "ft_qo_p")
-            : NULL;
-      if (p_v)
-         nir_store_var(b, p_v, lane, 1);
-      nir_loop *p_loop = prim_iters > 1 ? nir_push_loop(b) : NULL;
-      if (p_loop)
-         p_loop->control = nir_loop_control_dont_unroll;
-      {
-         nir_def *p = p_v ? nir_load_var(b, p_v) : lane;
-         if (p_loop) {
-            nir_push_if(b, nir_uge(b, p, cnt));
-            nir_jump(b, nir_jump_break);
-            nir_pop_if(b, NULL);
-         }
-         nir_if *p_if = p_loop ? NULL : nir_push_if(b, nir_ult(b, p, cnt));
-         if (p_if)
-            p_if->control = nir_selection_control_dont_flatten;
-         {
-            nir_def *t = nir_iadd(b, t0, p);
-            nir_def *o_lin = NULL, *i_lin = NULL, *step_i = NULL;
-            nir_def *n_o = NULL, *n_is = NULL, *t_e = NULL;
-            nir_quad_outer_pos_at(b, impl, t, n_out, qu, qv, true, &o_lin,
-                                  &i_lin, &step_i, &n_o, &n_is, &t_e);
-            nir_def *ov0 = nir_bcsel(b, nir_uge(b, o_lin, outer_sum),
-                                     nir_imm_int(b, 0), o_lin);
-            nir_def *o_next = nir_iadd_imm(b, o_lin, 1);
-            nir_def *ov1 = nir_bcsel(b, nir_uge(b, o_next, outer_sum),
-                                     nir_imm_int(b, 0), o_next);
-            nir_def *iv0 =
-               nir_bcsel(b, nir_ior(b, is_ctr, nir_uge(b, i_lin, inner_rs)),
-                         nir_imm_int(b, 0), i_lin);
-            nir_def *i_next = nir_iadd_imm(b, i_lin, 1);
-            nir_def *iv1 =
-               nir_bcsel(b, nir_ior(b, is_ctr, nir_uge(b, i_next, inner_rs)),
-                         nir_imm_int(b, 0), i_next);
-            nir_def *ov0_l =
-               nir_ring_arc_local_idx(b, nir_imm_int(b, 0), ov0, o_st, outer_sum);
-            nir_def *ov1_l =
-               nir_ring_arc_local_idx(b, nir_imm_int(b, 0), ov1, o_st, outer_sum);
-            nir_def *iv0_l = nir_ring_arc_local_idx(b, no, iv0, i_st, inner_rs);
-            nir_def *iv1_l = nir_ring_arc_local_idx(b, no, iv1, i_st, inner_rs);
-            nir_def *a = NULL, *bv = NULL, *cv = NULL;
-            nir_stitch_prim_tuple(b, nir_imm_true(b), n_o, n_is, t_e, ov0_l,
-                                  ov1_l, iv0_l, iv1_l, step_i, &a, &bv, &cv);
-            emit_triangle_prim(b, p, a, bv, cv, flip_winding);
-         }
-         if (p_if)
-            nir_pop_if(b, p_if);
-         if (p_loop)
-            nir_store_var(b, p_v, nir_iadd_imm(b, p, 32), 1);
-      }
-      if (p_loop)
-         nir_pop_loop(b, p_loop);
+      vl_o = nir_bcsel(b, nir_ieq_imm(b, cnt, 0), nir_imm_int(b, 0),
+                       nir_iadd(b, no, ni_v));
+      pl_o = cnt;
+      s0_o = nir_ior_imm(b, t0, 1u << 31);
+      s1_o = nir_ior(b, nir_ior(b, o_st, nir_ishl_imm(b, i_st, 8)),
+                     nir_ishl_imm(b, no, 16));
    }
    nir_push_else(b, NULL);
    {
-      /* Shape-invariant row-major quad interior chunk [q0, q1).
-       * On the (qu+1) x (qv+1) interior grid (row stride iw = qu + 1), the
-       * touched vertices form [g_first .. g_top_end] U [g_first+iw .. g_top_end+iw]
-       * with gap = usub_sat(iw, L) where L = g_top_end - g_first + 1. */
-      nir_def *int_id = nir_isub(b, local_wg, w_outer);
+      nir_def *int_id = nir_isub(b, local_wg, w_prefix);
       nir_def *tot_q = nir_imul(b, qu, qv);
       nir_def *q0 = nir_imul_imm(b, int_id, q_chunk);
       nir_def *q1 = nir_umin(b, nir_iadd_imm(b, q0, q_chunk), tot_q);
@@ -4063,112 +3765,29 @@ emit_quad_multi_wg(nir_builder *b, nir_function_impl *impl,
       nir_def *qu_safe = nir_umax(b, qu, nir_imm_int(b, 1));
       nir_def *iw = nir_iadd_imm(b, qu, 1);
 
-      nir_def *x0 = nir_umod(b, q0, qu_safe);
-      nir_def *y0 = nir_udiv(b, q0, qu_safe);
-      nir_def *x1 = nir_umod(b, q1_last, qu_safe);
-      nir_def *y1 = nir_udiv(b, q1_last, qu_safe);
-      nir_def *g_first = nir_iadd(b, nir_imul(b, y0, iw), x0);
+      nir_def *q_q = nir_bcsel(b, nir_ieq_imm(b, lane, 1), q1_last, q0);
+      nir_def *y_q = NULL, *x_q = NULL;
+      nir_udiv_umod_dyn(b, q_q, qu_safe, &y_q, &x_q);
+      nir_def *g_q = nir_iadd(b, nir_imul(b, y_q, iw), x_q);
+      nir_def *g_first = nir_read_invocation(b, g_q, nir_imm_int(b, 0));
       nir_def *g_top_end =
-         nir_iadd_imm(b, nir_iadd(b, nir_imul(b, y1, iw), x1), 1);
-      nir_def *g_bot_start = nir_iadd(b, g_first, iw);
+         nir_iadd_imm(b, nir_read_invocation(b, g_q, nir_imm_int(b, 1)), 1);
       nir_def *len = nir_iadd_imm(b, nir_usub_sat(b, g_top_end, g_first), 1);
       nir_def *gap = nir_usub_sat(b, iw, len);
-      nir_def *vl = nir_bcsel(b, nir_ieq_imm(b, q_cnt, 0), nir_imm_int(b, 0),
-                              nir_iadd(b, len, nir_umin(b, len, iw)));
-      nir_def *pl_c = nir_ishl_imm(b, q_cnt, 1);
-
-      nir_store_var(b, v_live_var, vl, 1);
-      nir_store_var(b, p_live_var, pl_c, 1);
-
-      nir_push_if(b, nir_ult(b, lane, vl));
-      {
-         nir_def *g = nir_iadd(
-            b, nir_iadd(b, g_first, lane),
-            nir_bcsel(b, nir_uge(b, lane, len), gap, nir_imm_int(b, 0)));
-         nir_def *vx = nir_umod(b, g, iw);
-         nir_def *vy = nir_udiv(b, g, iw);
-         nir_store_var(b, qu_ic_v, nir_imm_false(b), 1);
-         nir_store_var(b, qu_n_v, n_in_u, 1);
-         nir_store_var(b, qu_f_v, f_in[0], 1);
-         nir_store_var(b, qu_k_v, nir_iadd_imm(b, vx, 1), 1);
-         nir_store_var(b, qv_ic_v, nir_imm_false(b), 1);
-         nir_store_var(b, qv_n_v, n_in_v, 1);
-         nir_store_var(b, qv_f_v, f_in[1], 1);
-         nir_store_var(b, qv_k_v, nir_iadd_imm(b, vy, 1), 1);
-      }
-      nir_pop_if(b, NULL);
-
-      nir_variable *p_v =
-         prim_iters > 1
-            ? nir_local_variable_create(impl, glsl_uint_type(), "ft_qi_p")
-            : NULL;
-      if (p_v)
-         nir_store_var(b, p_v, lane, 1);
-      nir_loop *p_loop = prim_iters > 1 ? nir_push_loop(b) : NULL;
-      if (p_loop)
-         p_loop->control = nir_loop_control_dont_unroll;
-      {
-         nir_def *p = p_v ? nir_load_var(b, p_v) : lane;
-         if (p_loop) {
-            nir_push_if(b, nir_uge(b, p, pl_c));
-            nir_jump(b, nir_jump_break);
-            nir_pop_if(b, NULL);
-         }
-         nir_if *p_if = p_loop ? NULL : nir_push_if(b, nir_ult(b, p, pl_c));
-         if (p_if)
-            p_if->control = nir_selection_control_dont_flatten;
-         {
-            nir_def *q = nir_iadd(b, q0, nir_ushr_imm(b, p, 1));
-            nir_def *tri = nir_iand_imm(b, p, 1);
-            nir_def *gx = nir_umod(b, q, qu_safe);
-            nir_def *gy = nir_udiv(b, q, qu_safe);
-            nir_def *g00 = nir_iadd(b, nir_imul(b, gy, iw), gx);
-            nir_def *g10 = nir_iadd_imm(b, g00, 1);
-            nir_def *g01 = nir_iadd(b, g00, iw);
-            nir_def *g11 = nir_iadd_imm(b, g01, 1);
-            nir_def *v00 = nir_isub(
-               b, nir_isub(b, g00, g_first),
-               nir_bcsel(b, nir_uge(b, g00, g_bot_start), gap, nir_imm_int(b, 0)));
-            nir_def *v10 = nir_isub(
-               b, nir_isub(b, g10, g_first),
-               nir_bcsel(b, nir_uge(b, g10, g_bot_start), gap, nir_imm_int(b, 0)));
-            nir_def *v01 = nir_isub(
-               b, nir_isub(b, g01, g_first),
-               nir_bcsel(b, nir_uge(b, g01, g_bot_start), gap, nir_imm_int(b, 0)));
-            nir_def *v11 = nir_isub(
-               b, nir_isub(b, g11, g_first),
-               nir_bcsel(b, nir_uge(b, g11, g_bot_start), gap, nir_imm_int(b, 0)));
-            emit_quad_cell_tri(b, p, v00, v10, v01, v11, tri, gx, gy, qu, qv,
-                               flip_winding);
-         }
-         if (p_if)
-            nir_pop_if(b, p_if);
-         if (p_loop)
-            nir_store_var(b, p_v, nir_iadd_imm(b, p, 32), 1);
-      }
-      if (p_loop)
-         nir_pop_loop(b, p_loop);
+      vl_i = nir_bcsel(b, nir_ieq_imm(b, q_cnt, 0), nir_imm_int(b, 0),
+                       nir_iadd(b, len, nir_umin(b, len, iw)));
+      pl_i = nir_ishl_imm(b, q_cnt, 1);
+      s0_i = q0;
+      s1_i = nir_ior(b, g_first, nir_ishl_imm(b, len, 16));
+      s2_i = gap;
    }
    nir_pop_if(b, NULL);
 
-   /* Single shared nir_eval_1d pair for all multi-WG Quad vertices. */
-   nir_push_if(b, nir_ult(b, lane, nir_load_var(b, v_live_var)));
-   {
-      struct quad_uv_params qp = {
-         .u_is_const = nir_load_var(b, qu_ic_v),
-         .u_const = nir_load_var(b, qu_c_v),
-         .nu = nir_load_var(b, qu_n_v),
-         .fu = nir_load_var(b, qu_f_v),
-         .ku = nir_load_var(b, qu_k_v),
-         .v_is_const = nir_load_var(b, qv_ic_v),
-         .v_const = nir_load_var(b, qv_c_v),
-         .nv = nir_load_var(b, qv_n_v),
-         .fv = nir_load_var(b, qv_f_v),
-         .kv = nir_load_var(b, qv_k_v),
-      };
-      nir_store_var(b, uv_var, nir_quad_eval_uv_params(b, spacing, &qp), 3);
-   }
-   nir_pop_if(b, NULL);
+   out->v_live = nir_if_phi(b, vl_o, vl_i);
+   out->p_live = nir_if_phi(b, pl_o, pl_i);
+   out->s0 = nir_if_phi(b, s0_o, s0_i);
+   out->s1 = nir_if_phi(b, s1_o, s1_i);
+   out->s2 = nir_if_phi(b, zero, s2_i);
 }
 
 static nir_def *
@@ -4517,19 +4136,9 @@ emit_tri_prim_step(nir_builder *b, nir_function_impl *impl, nir_def *p,
       nir_tri_ring_pos_at(b, impl, r, t_in_ring, n_out, ni, true, &o_lin,
                           &i_lin, &step_i, &s_o, &s_i, &t_e);
 
-      nir_def *ov0 =
-         nir_bcsel(b, nir_uge(b, o_lin, o_rs), nir_imm_int(b, 0), o_lin);
-      nir_def *o_next = nir_iadd_imm(b, o_lin, 1);
-      nir_def *ov1 =
-         nir_bcsel(b, nir_uge(b, o_next, o_rs), nir_imm_int(b, 0), o_next);
-      nir_def *is_ctr_in = nir_ieq_imm(b, i_rs, 1);
-      nir_def *iv0 =
-         nir_bcsel(b, nir_ior(b, is_ctr_in, nir_uge(b, i_lin, i_rs)),
-                   nir_imm_int(b, 0), i_lin);
-      nir_def *i_next = nir_iadd_imm(b, i_lin, 1);
-      nir_def *iv1 =
-         nir_bcsel(b, nir_ior(b, is_ctr_in, nir_uge(b, i_next, i_rs)),
-                   nir_imm_int(b, 0), i_next);
+      nir_def *ov0 = NULL, *ov1 = NULL, *iv0 = NULL, *iv1 = NULL;
+      nir_ring_wrap_pair(b, o_lin, o_rs, false, &ov0, &ov1);
+      nir_ring_wrap_pair(b, i_lin, i_rs, true, &iv0, &iv1);
 
       nir_def *ov0_l = nir_ring_arc_local_idx(b, vb_o, ov0, st_o, o_rs);
       nir_def *ov1_l = nir_ring_arc_local_idx(b, vb_o, ov1, st_o, o_rs);
@@ -4594,37 +4203,10 @@ build_mesh_shader_mp(nir_shader *tes, nir_shader *vs_tes,
       tier2_has_vs ? ALIGN_POT(max_cps * pl->pv_stride_B, 16) : 0u;
 
    /* Prepare Tier 2 VS clone for cooperative SHM evaluation in MESH. */
-   nir_variable *vs_slot_vars[VARYING_SLOT_MAX] = {NULL};
-   struct hk_nir_fused_vs_lower vs_lower = {
-      .vs_read_mask = tier2_has_vs ? pt->vs_tes_read_mask : NULL,
-      .vs_slot_vars = vs_slot_vars,
-   };
-   bool vs_tes_any_read = false;
-   if (tier2_has_vs) {
-      for (unsigned loc = 0; loc < VARYING_SLOT_MAX; ++loc) {
-         if (pt->vs_tes_read_mask[loc]) {
-            vs_tes_any_read = true;
-            vs_slot_vars[loc] = nir_variable_create(
-               vs_tes, nir_var_shader_temp, glsl_vec4_type(), "ft_m_vs_slot");
-         }
-      }
-      if (vs_tes_any_read) {
-         vs_lower.in_vertex_id = nir_variable_create(
-            vs_tes, nir_var_shader_temp, glsl_uint_type(), "ft_m_vid");
-         vs_lower.in_vertex_pos = nir_variable_create(
-            vs_tes, nir_var_shader_temp, glsl_uint_type(), "ft_m_vpos");
-         vs_lower.in_instance_id = nir_variable_create(
-            vs_tes, nir_var_shader_temp, glsl_uint_type(), "ft_m_iid");
-         vs_lower.in_first_vertex = nir_variable_create(
-            vs_tes, nir_var_shader_temp, glsl_uint_type(), "ft_m_fv");
-         vs_lower.in_base_instance = nir_variable_create(
-            vs_tes, nir_var_shader_temp, glsl_uint_type(), "ft_m_bi");
-         NIR_PASS(_, vs_tes, nir_shader_intrinsics_pass,
-                  hk_nir_fused_lower_vs_intr, nir_metadata_none, &vs_lower);
-         NIR_PASS(_, vs_tes, nir_opt_dce);
-         NIR_PASS(_, vs_tes, nir_opt_dead_cf);
-      }
-   }
+   struct tess_fused_vs_ctx vs_ctx;
+   bool vs_tes_any_read =
+      tier2_has_vs &&
+      prepare_fused_vs_template(vs_tes, pt->vs_tes_read_mask, &vs_ctx);
 
    NIR_PASS(_, tes, nir_lower_returns);
    NIR_PASS(_, tes, nir_lower_tess_coord_z, domain == TESS_PRIMITIVE_TRIANGLES);
@@ -4740,25 +4322,23 @@ build_mesh_shader_mp(nir_shader *tes, nir_shader *vs_tes,
       nir_store_var(&b, my_p_pk[it], seg_start, 1);
    }
 
-   /* Compact multi-WG Triangle state carried from Branch 2 into the unified
-    * single-site primitive loop & UV evaluator (5 u32 scalars total). */
-   nir_variable *mwg_p0_v = NULL, *mwg_rst_v = NULL, *mwg_vb_v = NULL;
-   nir_variable *mwg_pknout_v = NULL, *mwg_pknin_v = NULL;
-   if (domain == TESS_PRIMITIVE_TRIANGLES) {
-      mwg_p0_v = nir_local_variable_create(impl, glsl_uint_type(), "ft_mp_p0");
-      mwg_rst_v =
-         nir_local_variable_create(impl, glsl_uint_type(), "ft_mp_rst");
-      mwg_vb_v = nir_local_variable_create(impl, glsl_uint_type(), "ft_mp_vb");
-      mwg_pknout_v =
-         nir_local_variable_create(impl, glsl_uint_type(), "ft_mp_pkno");
-      mwg_pknin_v =
-         nir_local_variable_create(impl, glsl_uint_type(), "ft_mp_pkni");
-      nir_store_var(&b, mwg_p0_v, nir_imm_int(&b, 0), 1);
-      nir_store_var(&b, mwg_rst_v, nir_imm_int(&b, 0), 1);
-      nir_store_var(&b, mwg_vb_v, nir_imm_int(&b, 0), 1);
-      nir_store_var(&b, mwg_pknout_v, nir_imm_int(&b, 0x01010101u), 1);
-      nir_store_var(&b, mwg_pknin_v, nir_imm_int(&b, 1), 1);
-   }
+   /* Compact multi-WG state carried from Branch 2 into the unified single-site
+    * primitive loop & UV evaluator (5 u32 scalars total for both domains). */
+   nir_variable *mwg_s0_v =
+      nir_local_variable_create(impl, glsl_uint_type(), "ft_mp_s0");
+   nir_variable *mwg_s1_v =
+      nir_local_variable_create(impl, glsl_uint_type(), "ft_mp_s1");
+   nir_variable *mwg_s2_v =
+      nir_local_variable_create(impl, glsl_uint_type(), "ft_mp_s2");
+   nir_variable *mwg_pknout_v =
+      nir_local_variable_create(impl, glsl_uint_type(), "ft_mp_pkno");
+   nir_variable *mwg_pknin_v =
+      nir_local_variable_create(impl, glsl_uint_type(), "ft_mp_pkni");
+   nir_store_var(&b, mwg_s0_v, nir_imm_int(&b, 0), 1);
+   nir_store_var(&b, mwg_s1_v, nir_imm_int(&b, 0), 1);
+   nir_store_var(&b, mwg_s2_v, nir_imm_int(&b, 0), 1);
+   nir_store_var(&b, mwg_pknout_v, nir_imm_int(&b, 0x01010101u), 1);
+   nir_store_var(&b, mwg_pknin_v, nir_imm_int(&b, 1), 1);
 
    /* ---- Branch 1 (seg_cnt != 0): Packed Consecutive Small Patches ---- */
    nir_if *br_packed = nir_push_if(&b, is_packed);
@@ -4831,149 +4411,8 @@ build_mesh_shader_mp(nir_shader *tes, nir_shader *vs_tes,
       }
       nir_pop_loop(&b, ps_loop);
 
-      nir_def *vl = nir_load_var(&b, v_acc_v);
-      nir_def *pl_c = nir_load_var(&b, p_acc_v);
-      nir_store_var(&b, v_live_var, vl, 1);
-      nir_store_var(&b, p_live_var, pl_c, 1);
-
-      if (domain == TESS_PRIMITIVE_QUADS) {
-         /* Emit packed quad primitives via runtime loop when prim_iters > 1. */
-         nir_variable *p_v =
-            prim_iters > 1
-               ? nir_local_variable_create(impl, glsl_uint_type(), "ft_mp_qp")
-               : NULL;
-         if (p_v)
-            nir_store_var(&b, p_v, lane, 1);
-         nir_loop *p_loop = prim_iters > 1 ? nir_push_loop(&b) : NULL;
-         if (p_loop)
-            p_loop->control = nir_loop_control_dont_unroll;
-         {
-            nir_def *p_it = p_v ? nir_load_var(&b, p_v) : lane;
-            if (p_loop) {
-               nir_push_if(&b, nir_uge(&b, p_it, pl_c));
-               nir_jump(&b, nir_jump_break);
-               nir_pop_if(&b, NULL);
-            }
-            nir_if *p_if =
-               p_loop ? NULL : nir_push_if(&b, nir_ult(&b, p_it, pl_c));
-            if (p_if)
-               p_if->control = nir_selection_control_dont_flatten;
-            {
-               nir_def *pk = nir_load_var(&b, my_p_pk[0]);
-               if (prim_iters > 1) {
-                  pk = nir_bcsel(&b, nir_uge_imm(&b, p_it, 32),
-                                 nir_load_var(&b, my_p_pk[1]), pk);
-               }
-               nir_def *ps = nir_iand_imm(&b, pk, 0xff);
-               nir_def *lp = nir_iand_imm(&b, nir_ushr_imm(&b, pk, 8), 0xff);
-               nir_def *voff = nir_ushr_imm(&b, pk, 16);
-               nir_def *mbase = nir_iadd_imm(
-                  &b, nir_imul_imm(&b, ps, pl->per_patch_B), pl->mp_meta_off);
-               nir_def *pk_pair = nir_load_task_payload(
-                  &b, 2, 32, nir_iadd_imm(&b, mbase, 28), .align_mul = 4);
-               nir_def *pk_nout = nir_channel(&b, pk_pair, 0);
-               nir_def *pk_nin = nir_channel(&b, pk_pair, 1);
-               nir_def *n_out[4];
-               for (unsigned e = 0; e < 4; ++e)
-                  n_out[e] =
-                     nir_iand_imm(&b, nir_ushr_imm(&b, pk_nout, 8 * e), 0xff);
-               nir_def *n_in_u = nir_iand_imm(&b, pk_nin, 0xff);
-               nir_def *n_in_v =
-                  nir_iand_imm(&b, nir_ushr_imm(&b, pk_nin, 8), 0xff);
-               nir_def *is_ao = nir_ine_imm(
-                  &b,
-                  nir_iand_imm(&b, nir_ushr_imm(&b, pk_nin, 16),
-                               HK_TESS_FLAG_ALL_ONES),
-                  0);
-
-               nir_push_if(&b, is_ao);
-               {
-                  nir_def *is_p1 = nir_ine_imm(&b, lp, 0);
-                  emit_triangle_prim(
-                     &b, p_it,
-                     nir_iadd(&b, voff,
-                              nir_bcsel(&b, is_p1, nir_imm_int(&b, 1),
-                                        nir_imm_int(&b, 0))),
-                     nir_iadd(&b, voff,
-                              nir_bcsel(&b, is_p1, nir_imm_int(&b, 2),
-                                        nir_imm_int(&b, 1))),
-                     nir_iadd_imm(&b, voff, 3), flip_winding);
-               }
-               nir_push_else(&b, NULL);
-               {
-                  emit_whole_patch_quad_prim(&b, impl, p_it, lp, voff, n_out,
-                                             n_in_u, n_in_v, flip_winding);
-               }
-               nir_pop_if(&b, NULL);
-            }
-            if (p_if)
-               nir_pop_if(&b, p_if);
-            if (p_loop)
-               nir_store_var(&b, p_v, nir_iadd_imm(&b, p_it, 32), 1);
-         }
-         if (p_loop)
-            nir_pop_loop(&b, p_loop);
-
-         /* Compute packed quad vertex (u, v) and patch_id for lane < v_live. */
-         nir_if *v_if = nir_push_if(&b, nir_ult(&b, lane, vl));
-         v_if->control = nir_selection_control_dont_flatten;
-         {
-            nir_def *ps = nir_load_var(&b, v_pslot_var);
-            nir_def *lv = nir_load_var(&b, my_vl_v);
-            nir_def *mbase = nir_iadd_imm(
-               &b, nir_imul_imm(&b, ps, pl->per_patch_B), pl->mp_meta_off);
-            nir_def *f_out_v =
-               nir_load_task_payload(&b, 4, 32, mbase, .align_mul = 4);
-            nir_def *hdr_mid = nir_load_task_payload(
-               &b, 4, 32, nir_iadd_imm(&b, mbase, 16), .align_mul = 4);
-            nir_def *pk_nin = nir_load_task_payload(
-               &b, 1, 32, nir_iadd_imm(&b, mbase, 32), .align_mul = 4);
-            nir_def *pid = nir_channel(&b, hdr_mid, 2);
-            nir_def *pk_nout = nir_channel(&b, hdr_mid, 3);
-            nir_store_var(&b, v_pid_var, pid, 1);
-
-            nir_def *f_out[4] = {
-               nir_channel(&b, f_out_v, 0), nir_channel(&b, f_out_v, 1),
-               nir_channel(&b, f_out_v, 2), nir_channel(&b, f_out_v, 3),
-            };
-            nir_def *f_in[2] = {
-               nir_channel(&b, hdr_mid, 0), nir_channel(&b, hdr_mid, 1),
-            };
-            nir_def *n_out[4];
-            for (unsigned e = 0; e < 4; ++e)
-               n_out[e] =
-                  nir_iand_imm(&b, nir_ushr_imm(&b, pk_nout, 8 * e), 0xff);
-            nir_def *n_in_u = nir_iand_imm(&b, pk_nin, 0xff);
-            nir_def *n_in_v =
-               nir_iand_imm(&b, nir_ushr_imm(&b, pk_nin, 8), 0xff);
-            nir_def *is_ao = nir_ine_imm(
-               &b,
-               nir_iand_imm(&b, nir_ushr_imm(&b, pk_nin, 16),
-                            HK_TESS_FLAG_ALL_ONES),
-               0);
-
-            nir_push_if(&b, is_ao);
-            {
-               nir_def *u = nir_bcsel(
-                  &b, nir_ior(&b, nir_ieq_imm(&b, lv, 1), nir_ieq_imm(&b, lv, 2)),
-                  nir_imm_float(&b, 1.0f), nir_imm_float(&b, 0.0f));
-               nir_def *v = nir_bcsel(&b, nir_uge_imm(&b, lv, 2),
-                                      nir_imm_float(&b, 1.0f),
-                                      nir_imm_float(&b, 0.0f));
-               nir_store_var(&b, uv_var, nir_vec2(&b, u, v), 3);
-            }
-            nir_push_else(&b, NULL);
-            {
-               nir_store_var(
-                  &b, uv_var,
-                  emit_whole_patch_quad_uv(&b, spacing, lv, n_out, f_out,
-                                           n_in_u, n_in_v, f_in),
-                  3);
-            }
-            nir_pop_if(&b, NULL);
-         }
-         nir_pop_if(&b, v_if);
-      }
+      nir_store_var(&b, v_live_var, nir_load_var(&b, v_acc_v), 1);
+      nir_store_var(&b, p_live_var, nir_load_var(&b, p_acc_v), 1);
    }
    /* ---- Branch 2 (seg_cnt == 0): Multi-WG Large Patch ---- */
    nir_push_else(&b, br_packed);
@@ -4988,34 +4427,27 @@ build_mesh_shader_mp(nir_shader *tes, nir_shader *vs_tes,
       nir_def *mbase = nir_iadd_imm(
          &b, nir_imul_imm(&b, pslot, pl->per_patch_B), pl->mp_meta_off);
       if (domain == TESS_PRIMITIVE_QUADS) {
-         nir_def *f_out_v =
-            nir_load_task_payload(&b, 4, 32, mbase, .align_mul = 4);
-         nir_def *hdr_mid = nir_load_task_payload(
-            &b, 4, 32, nir_iadd_imm(&b, mbase, 16), .align_mul = 4);
-         nir_def *hdr_tail = nir_load_task_payload(
-            &b, 2, 32, nir_iadd_imm(&b, mbase, 32), .align_mul = 4);
-         nir_def *pid = nir_channel(&b, hdr_mid, 2);
-         nir_def *pk_nout = nir_channel(&b, hdr_mid, 3);
-         nir_def *pk_nin = nir_channel(&b, hdr_tail, 0);
-         nir_def *w_prefix = nir_channel(&b, hdr_tail, 1);
-         nir_store_var(&b, v_pid_var, pid, 1);
-
-         nir_def *f_out[4] = {
-            nir_channel(&b, f_out_v, 0), nir_channel(&b, f_out_v, 1),
-            nir_channel(&b, f_out_v, 2), nir_channel(&b, f_out_v, 3),
-         };
-         nir_def *f_in[2] = {
-            nir_channel(&b, hdr_mid, 0), nir_channel(&b, hdr_mid, 1),
-         };
+         nir_def *pk_tri = nir_load_task_payload(
+            &b, 3, 32, nir_iadd_imm(&b, mbase, 28), .align_mul = 4);
+         nir_def *pk_nout = nir_channel(&b, pk_tri, 0);
+         nir_def *pk_nin = nir_channel(&b, pk_tri, 1);
+         nir_def *w_prefix = nir_channel(&b, pk_tri, 2);
          nir_def *n_out[4];
          for (unsigned e = 0; e < 4; ++e)
             n_out[e] =
                nir_iand_imm(&b, nir_ushr_imm(&b, pk_nout, 8 * e), 0xff);
          nir_def *n_in_u = nir_iand_imm(&b, pk_nin, 0xff);
          nir_def *n_in_v = nir_iand_imm(&b, nir_ushr_imm(&b, pk_nin, 8), 0xff);
-         emit_quad_multi_wg(&b, impl, spacing, shape, lane, local_wg, n_out,
-                            f_out, n_in_u, n_in_v, f_in, w_prefix, flip_winding,
-                            v_live_var, p_live_var, uv_var);
+         struct quad_mwg_state qmwg = {0};
+         emit_quad_multi_wg_setup(&b, impl, shape, lane, local_wg, n_out,
+                                  n_in_u, n_in_v, w_prefix, &qmwg);
+         nir_store_var(&b, v_live_var, qmwg.v_live, 1);
+         nir_store_var(&b, p_live_var, qmwg.p_live, 1);
+         nir_store_var(&b, mwg_s0_v, qmwg.s0, 1);
+         nir_store_var(&b, mwg_s1_v, qmwg.s1, 1);
+         nir_store_var(&b, mwg_s2_v, qmwg.s2, 1);
+         nir_store_var(&b, mwg_pknout_v, pk_nout, 1);
+         nir_store_var(&b, mwg_pknin_v, pk_nin, 1);
       } else {
          nir_def *pk_pair = nir_load_task_payload(
             &b, 2, 32, nir_iadd_imm(&b, mbase, 28), .align_mul = 4);
@@ -5031,203 +4463,510 @@ build_mesh_shader_mp(nir_shader *tes, nir_shader *vs_tes,
                                  &mwg);
          nir_store_var(&b, v_live_var, mwg.v_live, 1);
          nir_store_var(&b, p_live_var, mwg.p_live, 1);
-         nir_store_var(&b, mwg_p0_v, mwg.p0, 1);
+         nir_store_var(&b, mwg_s0_v, mwg.p0, 1);
          nir_def *rst_pk =
             nir_ior(&b, nir_ior(&b, mwg.r0, nir_ishl_imm(&b, mwg.arc_st0, 8)),
                     nir_ishl_imm(&b, mwg.arc_st1, 16));
          nir_def *vb_pk =
             nir_ior(&b, nir_ior(&b, mwg.vb[1], nir_ishl_imm(&b, mwg.vb[2], 10)),
                     nir_ishl_imm(&b, mwg.vb[3], 20));
-         nir_store_var(&b, mwg_rst_v, rst_pk, 1);
-         nir_store_var(&b, mwg_vb_v, vb_pk, 1);
+         nir_store_var(&b, mwg_s1_v, rst_pk, 1);
+         nir_store_var(&b, mwg_s2_v, vb_pk, 1);
          nir_store_var(&b, mwg_pknout_v, pk_nout, 1);
          nir_store_var(&b, mwg_pknin_v, pk_nin, 1);
       }
    }
    nir_pop_if(&b, br_packed);
 
-   /* ---- Unified Triangle Primitive Emission & UV Evaluation (Single Site) ---- */
-   if (domain == TESS_PRIMITIVE_TRIANGLES) {
-      nir_def *vl_cur = nir_load_var(&b, v_live_var);
-      nir_def *pl_cur = nir_load_var(&b, p_live_var);
-      nir_def *rst_pk = nir_load_var(&b, mwg_rst_v);
-      nir_def *vb_pk = nir_load_var(&b, mwg_vb_v);
-      nir_def *mwg_r0 = nir_iand_imm(&b, rst_pk, 0xff);
-      nir_def *mwg_st0 = nir_iand_imm(&b, nir_ushr_imm(&b, rst_pk, 8), 0xff);
-      nir_def *mwg_st1 = nir_ushr_imm(&b, rst_pk, 16);
-      nir_def *mwg_vb[4] = {
-         nir_imm_int(&b, 0),
-         nir_iand_imm(&b, vb_pk, 0x3ff),
-         nir_iand_imm(&b, nir_ushr_imm(&b, vb_pk, 10), 0x3ff),
-         nir_ushr_imm(&b, vb_pk, 20),
-      };
+   nir_def *vl_cur = nir_load_var(&b, v_live_var);
+   nir_def *pl_cur = nir_load_var(&b, p_live_var);
+   nir_def *mwg_s0 = nir_load_var(&b, mwg_s0_v);
+   nir_def *mwg_s1 = nir_load_var(&b, mwg_s1_v);
+   nir_def *mwg_s2 = nir_load_var(&b, mwg_s2_v);
 
-      /* One shared primitive emission loop across Branch 1 & Branch 2. */
-      nir_variable *p_v =
-         prim_iters > 1
-            ? nir_local_variable_create(impl, glsl_uint_type(), "ft_mp_tp")
-            : NULL;
-      if (p_v)
-         nir_store_var(&b, p_v, lane, 1);
-      nir_loop *p_loop = prim_iters > 1 ? nir_push_loop(&b) : NULL;
-      if (p_loop)
-         p_loop->control = nir_loop_control_dont_unroll;
+   /* ---- Unified Quad Primitive Emission & UV Evaluation (Single Site) ---- */
+   if (domain == TESS_PRIMITIVE_QUADS) {
+      nir_def *mwg_is_outer = nir_ine_imm(&b, nir_ushr_imm(&b, mwg_s0, 31), 0);
+      nir_def *mwg_base = nir_iand_imm(&b, mwg_s0, 0x7fffffffu);
+      nir_def *mwg_ost = nir_iand_imm(&b, mwg_s1, 0xff);
+      nir_def *mwg_ist = nir_iand_imm(&b, nir_ushr_imm(&b, mwg_s1, 8), 0xff);
+      nir_def *mwg_no = nir_iand_imm(&b, nir_ushr_imm(&b, mwg_s1, 16), 0xff);
+      nir_def *mwg_g_first = nir_iand_imm(&b, mwg_s1, 0xffff);
+      nir_def *mwg_len = nir_ushr_imm(&b, mwg_s1, 16);
+      nir_def *mwg_gap = mwg_s2;
+
+      struct tess_wave_loop pwl;
+      tess_wave_loop_begin(&b, impl, lane, pl_cur, prim_iters > 1, true,
+                           "ft_mp_qp", &pwl);
       {
-         nir_def *p = p_v ? nir_load_var(&b, p_v) : lane;
-         if (p_loop) {
-            nir_push_if(&b, nir_uge(&b, p, pl_cur));
-            nir_jump(&b, nir_jump_break);
-            nir_pop_if(&b, NULL);
-         }
-         nir_if *p_if =
-            p_loop ? NULL : nir_push_if(&b, nir_ult(&b, p, pl_cur));
-         if (p_if)
-            p_if->control = nir_selection_control_dont_flatten;
+         nir_def *p = pwl.idx;
+         nir_def *pk_nout_p = NULL, *pk_nin_p = NULL, *ao_p = NULL;
+         nir_def *outer_p = NULL, *tq_p = NULL, *tri_p = NULL, *voff_p = NULL;
+         nir_def *pk_nout_m = NULL, *pk_nin_m = NULL;
+         nir_def *tq_m = NULL, *tri_m = NULL;
+         nir_def *false_v = nir_imm_false(&b);
+         nir_def *zero_v = nir_imm_int(&b, 0);
+
+         nir_push_if(&b, is_packed);
          {
-            nir_def *pk_nout_p = NULL, *pk_nin_p = NULL;
-            nir_def *ao_p = NULL, *r_p = NULL, *t_p = NULL;
-            nir_def *vbo_p = NULL, *vbi_p = NULL, *sto_p = NULL, *sti_p = NULL;
-            nir_def *pk_nout_m = NULL, *pk_nin_m = NULL;
-            nir_def *r_m = NULL, *t_m = NULL;
-            nir_def *vbo_m = NULL, *vbi_m = NULL, *sto_m = NULL, *sti_m = NULL;
-            nir_def *false_p = nir_imm_false(&b);
+            nir_def *pk = nir_load_var(&b, my_p_pk[0]);
+            if (prim_iters > 1) {
+               pk = nir_bcsel(&b, nir_uge_imm(&b, p, 32),
+                              nir_load_var(&b, my_p_pk[1]), pk);
+            }
+            nir_def *ps = nir_iand_imm(&b, pk, 0xff);
+            nir_def *lp = nir_iand_imm(&b, nir_ushr_imm(&b, pk, 8), 0xff);
+            voff_p = nir_ushr_imm(&b, pk, 16);
+            nir_def *mbase = nir_iadd_imm(
+               &b, nir_imul_imm(&b, ps, pl->per_patch_B), pl->mp_meta_off);
+            nir_def *pk_pair = nir_load_task_payload(
+               &b, 2, 32, nir_iadd_imm(&b, mbase, 28), .align_mul = 4);
+            pk_nout_p = nir_channel(&b, pk_pair, 0);
+            pk_nin_p = nir_channel(&b, pk_pair, 1);
+            nir_def *no_p[4];
+            for (unsigned e = 0; e < 4; ++e)
+               no_p[e] =
+                  nir_iand_imm(&b, nir_ushr_imm(&b, pk_nout_p, 8 * e), 0xff);
+            nir_def *qu_p = nir_usub_sat(&b, nir_iand_imm(&b, pk_nin_p, 0xff),
+                                         nir_imm_int(&b, 2));
+            nir_def *qv_p = nir_usub_sat(
+               &b, nir_iand_imm(&b, nir_ushr_imm(&b, pk_nin_p, 8), 0xff),
+               nir_imm_int(&b, 2));
+            nir_def *ep4 = nir_iadd(
+               &b,
+               nir_iadd(&b, nir_iadd(&b, no_p[0], no_p[1]),
+                        nir_iadd(&b, no_p[2], no_p[3])),
+               nir_ishl_imm(&b, nir_iadd(&b, qu_p, qv_p), 1));
+            ao_p = nir_ine_imm(
+               &b,
+               nir_iand_imm(&b, nir_ushr_imm(&b, pk_nin_p, 16),
+                            HK_TESS_FLAG_ALL_ONES),
+               0);
+            outer_p = nir_iand(&b, nir_inot(&b, ao_p), nir_ult(&b, lp, ep4));
+            nir_def *ip = nir_usub_sat(&b, lp, ep4);
+            tq_p = nir_bcsel(&b, outer_p, lp, nir_ushr_imm(&b, ip, 1));
+            tri_p = nir_bcsel(&b, ao_p, lp, nir_iand_imm(&b, ip, 1));
+         }
+         nir_push_else(&b, NULL);
+         {
+            pk_nout_m = nir_load_var(&b, mwg_pknout_v);
+            pk_nin_m = nir_load_var(&b, mwg_pknin_v);
+            tq_m = nir_iadd(
+               &b, mwg_base,
+               nir_bcsel(&b, mwg_is_outer, p, nir_ushr_imm(&b, p, 1)));
+            tri_m = nir_iand_imm(&b, p, 1);
+         }
+         nir_pop_if(&b, NULL);
 
-            nir_push_if(&b, is_packed);
+         nir_def *pk_nout_u = nir_if_phi(&b, pk_nout_p, pk_nout_m);
+         nir_def *pk_nin_u = nir_if_phi(&b, pk_nin_p, pk_nin_m);
+         nir_def *ao_u = nir_if_phi(&b, ao_p, false_v);
+         nir_def *is_outer_u = nir_if_phi(&b, outer_p, mwg_is_outer);
+         nir_def *tq_u = nir_if_phi(&b, tq_p, tq_m);
+         nir_def *tri_u = nir_if_phi(&b, tri_p, tri_m);
+         nir_def *voff_u = nir_if_phi(&b, voff_p, zero_v);
+
+         nir_def *no_u[4];
+         for (unsigned e = 0; e < 4; ++e)
+            no_u[e] = nir_iand_imm(&b, nir_ushr_imm(&b, pk_nout_u, 8 * e), 0xff);
+         nir_def *ni_u = nir_iand_imm(&b, pk_nin_u, 0xff);
+         nir_def *ni_v = nir_iand_imm(&b, nir_ushr_imm(&b, pk_nin_u, 8), 0xff);
+         nir_def *outer_sum = nir_iadd(&b, nir_iadd(&b, no_u[0], no_u[1]),
+                                       nir_iadd(&b, no_u[2], no_u[3]));
+         nir_def *qu = nir_usub_sat(&b, ni_u, nir_imm_int(&b, 2));
+         nir_def *qv = nir_usub_sat(&b, ni_v, nir_imm_int(&b, 2));
+         nir_def *iw = nir_usub_sat(&b, ni_u, nir_imm_int(&b, 1));
+
+         nir_push_if(&b, ao_u);
+         {
+            nir_def *is_p1 = nir_ine_imm(&b, tri_u, 0);
+            emit_triangle_prim(
+               &b, p,
+               nir_iadd(&b, voff_u,
+                        nir_bcsel(&b, is_p1, nir_imm_int(&b, 1),
+                                  nir_imm_int(&b, 0))),
+               nir_iadd(&b, voff_u,
+                        nir_bcsel(&b, is_p1, nir_imm_int(&b, 2),
+                                  nir_imm_int(&b, 1))),
+               nir_iadd_imm(&b, voff_u, 3), flip_winding);
+         }
+         nir_push_else(&b, NULL);
+         {
+            nir_push_if(&b, is_outer_u);
             {
-               nir_def *pk = nir_load_var(&b, my_p_pk[0]);
-               if (prim_iters > 1) {
-                  pk = nir_bcsel(&b, nir_uge_imm(&b, p, 32),
-                                 nir_load_var(&b, my_p_pk[1]), pk);
+               nir_def *o_lin = NULL, *i_lin = NULL, *step_i = NULL;
+               nir_def *n_o = NULL, *n_is = NULL, *t_e = NULL;
+               nir_quad_outer_pos_at(&b, impl, tq_u, no_u, qu, qv, true, &o_lin,
+                                     &i_lin, &step_i, &n_o, &n_is, &t_e);
+               nir_def *inner_rs =
+                  nir_umax(&b, nir_ishl_imm(&b, nir_iadd(&b, qu, qv), 1),
+                           nir_imm_int(&b, 1));
+               nir_def *ov0 = NULL, *ov1 = NULL, *iv_raw[2] = {NULL, NULL};
+               nir_ring_wrap_pair(&b, o_lin, outer_sum, false, &ov0, &ov1);
+               nir_ring_wrap_pair(&b, i_lin, inner_rs, true, &iv_raw[0],
+                                  &iv_raw[1]);
+               nir_def *o_st =
+                  nir_bcsel(&b, is_packed, nir_imm_int(&b, 0), mwg_ost);
+               nir_def *ov0_l =
+                  nir_ring_arc_local_idx(&b, voff_u, ov0, o_st, outer_sum);
+               nir_def *ov1_l =
+                  nir_ring_arc_local_idx(&b, voff_u, ov1, o_st, outer_sum);
+               nir_def *iv_p[2] = {NULL, NULL}, *iv_m[2] = {NULL, NULL};
+               nir_push_if(&b, is_packed);
+               {
+                  nir_def *gbase = nir_iadd(&b, voff_u, outer_sum);
+                  for (unsigned d = 0; d < 2; ++d) {
+                     nir_def *iu = NULL, *iv = NULL;
+                     nir_quad_inner_perim_ij(&b, iv_raw[d], ni_u, ni_v, &iu,
+                                             &iv);
+                     nir_def *gx = nir_iadd_imm(&b, iu, -1);
+                     nir_def *gy = nir_iadd_imm(&b, iv, -1);
+                     iv_p[d] =
+                        nir_iadd(&b, gbase, nir_iadd(&b, nir_imul(&b, gy, iw), gx));
+                  }
                }
-               nir_def *ps = nir_iand_imm(&b, pk, 0xff);
-               nir_def *lp = nir_iand_imm(&b, nir_ushr_imm(&b, pk, 8), 0xff);
-               nir_def *voff = nir_ushr_imm(&b, pk, 16);
-               nir_def *mbase = nir_iadd_imm(
-                  &b, nir_imul_imm(&b, ps, pl->per_patch_B), pl->mp_meta_off);
-               nir_def *pk_pair = nir_load_task_payload(
-                  &b, 2, 32, nir_iadd_imm(&b, mbase, 28), .align_mul = 4);
-               pk_nout_p = nir_channel(&b, pk_pair, 0);
-               pk_nin_p = nir_channel(&b, pk_pair, 1);
-               nir_def *no_p[3];
-               for (unsigned e = 0; e < 3; ++e)
-                  no_p[e] =
-                     nir_iand_imm(&b, nir_ushr_imm(&b, pk_nout_p, 8 * e), 0xff);
-               nir_def *ni_p = nir_iand_imm(&b, pk_nin_p, 0xff);
-               ao_p = nir_ine_imm(
-                  &b,
-                  nir_iand_imm(&b, nir_ushr_imm(&b, pk_nin_p, 16),
-                               HK_TESS_FLAG_ALL_ONES),
-                  0);
-               nir_def *outer_sum =
-                  nir_iadd(&b, nir_iadd(&b, no_p[0], no_p[1]), no_p[2]);
-               nir_def *nim2 = nir_usub_sat(&b, ni_p, nir_imm_int(&b, 2));
-               nir_def *t0_ring =
-                  nir_iadd(&b, outer_sum, nir_imul_imm(&b, nim2, 3));
-               nir_def *rng_p = nir_ushr_imm(&b, ni_p, 1);
-
-               nir_def *zero_p = nir_imm_int(&b, 0);
-               nir_def *r_loc = NULL, *t_loc = NULL;
-               nir_push_if(&b, ao_p);
                nir_push_else(&b, NULL);
                {
-                  nir_tri_locate_prim_ring(&b, impl, lp, t0_ring, ni_p, rng_p,
-                                           &r_loc, &t_loc);
+                  for (unsigned d = 0; d < 2; ++d)
+                     iv_m[d] = nir_ring_arc_local_idx(&b, mwg_no, iv_raw[d],
+                                                      mwg_ist, inner_rs);
                }
                nir_pop_if(&b, NULL);
-               r_p = nir_if_phi(&b, zero_p, r_loc);
-               t_p = nir_if_phi(&b, zero_p, t_loc);
-               nir_def *ob = nir_bcsel(
-                  &b, nir_ieq_imm(&b, r_p, 0), nir_imm_int(&b, 0),
-                  nir_iadd(&b, outer_sum,
-                           nir_imul_imm(&b,
-                                        nir_imul(&b, nir_iadd_imm(&b, r_p, -1),
-                                                 nir_usub_sat(&b, ni_p, r_p)),
-                                        3)));
-               nir_def *ors = nir_tri_ring_rs(&b, r_p, outer_sum, ni_p);
-               vbo_p = nir_bcsel(&b, ao_p, voff, nir_iadd(&b, voff, ob));
-               vbi_p = nir_iadd(&b, vbo_p, ors);
-               sto_p = nir_imm_int(&b, 0);
-               sti_p = nir_imm_int(&b, 0);
+               nir_def *iv0_l = nir_if_phi(&b, iv_p[0], iv_m[0]);
+               nir_def *iv1_l = nir_if_phi(&b, iv_p[1], iv_m[1]);
+               nir_def *a = NULL, *bv = NULL, *cv = NULL;
+               nir_stitch_prim_tuple(&b, nir_imm_true(&b), n_o, n_is, t_e, ov0_l,
+                                     ov1_l, iv0_l, iv1_l, step_i, &a, &bv, &cv);
+               emit_triangle_prim(&b, p, a, bv, cv, flip_winding);
             }
             nir_push_else(&b, NULL);
             {
-               pk_nout_m = nir_load_var(&b, mwg_pknout_v);
-               pk_nin_m = nir_load_var(&b, mwg_pknin_v);
-               nir_def *n0 = nir_iand_imm(&b, pk_nout_m, 0xff);
-               nir_def *n1 =
-                  nir_iand_imm(&b, nir_ushr_imm(&b, pk_nout_m, 8), 0xff);
-               nir_def *n2 =
-                  nir_iand_imm(&b, nir_ushr_imm(&b, pk_nout_m, 16), 0xff);
-               nir_def *ni_m = nir_iand_imm(&b, pk_nin_m, 0xff);
-               nir_def *outer_sum = nir_iadd(&b, nir_iadd(&b, n0, n1), n2);
-               nir_def *nim2 = nir_usub_sat(&b, ni_m, nir_imm_int(&b, 2));
-               nir_def *t0_ring =
-                  nir_iadd(&b, outer_sum, nir_imul_imm(&b, nim2, 3));
-               nir_def *p_int = nir_ushr_imm(
-                  &b, nir_imul_imm(&b, nir_imul(&b, nim2, nim2), 3), 1);
-               nir_def *p_total = nir_iadd(&b, t0_ring, p_int);
-               nir_def *rng_m = nir_ushr_imm(&b, ni_m, 1);
-               nir_def *pb0 = nir_tri_ring_pbase(&b, mwg_r0, t0_ring, ni_m,
-                                                 rng_m, p_total);
-               nir_def *pb1 = nir_tri_ring_pbase(
-                  &b, nir_iadd_imm(&b, mwg_r0, 1), t0_ring, ni_m, rng_m,
-                  p_total);
-               nir_def *pb2 = nir_tri_ring_pbase(
-                  &b, nir_iadd_imm(&b, mwg_r0, 2), t0_ring, ni_m, rng_m,
-                  p_total);
-               nir_def *gp = nir_iadd(&b, nir_load_var(&b, mwg_p0_v), p);
-               nir_def *in0 = nir_ult(&b, gp, pb1);
-               nir_def *in1 = nir_ult(&b, gp, pb2);
-               nir_def *k = nir_bcsel(
-                  &b, in0, nir_imm_int(&b, 0),
-                  nir_bcsel(&b, in1, nir_imm_int(&b, 1), nir_imm_int(&b, 2)));
-               r_m = nir_iadd(&b, mwg_r0, k);
-               nir_def *pbase =
-                  nir_bcsel(&b, in0, pb0, nir_bcsel(&b, in1, pb1, pb2));
-               t_m = nir_isub(&b, gp, pbase);
-               vbo_m = nir_bcsel(
-                  &b, in0, mwg_vb[0], nir_bcsel(&b, in1, mwg_vb[1], mwg_vb[2]));
-               vbi_m = nir_bcsel(
-                  &b, in0, mwg_vb[1], nir_bcsel(&b, in1, mwg_vb[2], mwg_vb[3]));
-               sto_m = nir_bcsel(
-                  &b, in0, mwg_st0,
-                  nir_bcsel(&b, in1, mwg_st1, nir_imm_int(&b, 0)));
-               sti_m = nir_bcsel(&b, in0, mwg_st1, nir_imm_int(&b, 0));
+               nir_def *qu_safe = nir_umax(&b, qu, nir_imm_int(&b, 1));
+               nir_def *gy = NULL, *gx = NULL;
+               nir_udiv_umod_dyn(&b, tq_u, qu_safe, &gy, &gx);
+               nir_def *g00 = nir_iadd(&b, nir_imul(&b, gy, iw), gx);
+               nir_def *g10 = nir_iadd_imm(&b, g00, 1);
+               nir_def *g01 = nir_iadd(&b, g00, iw);
+               nir_def *g11 = nir_iadd_imm(&b, g01, 1);
+               nir_def *cell_base = nir_bcsel(
+                  &b, is_packed, nir_iadd(&b, voff_u, outer_sum),
+                  nir_imm_int(&b, 0));
+               nir_def *g_first =
+                  nir_bcsel(&b, is_packed, nir_imm_int(&b, 0), mwg_g_first);
+               nir_def *g_bot = nir_iadd(&b, g_first, iw);
+               nir_def *gap =
+                  nir_bcsel(&b, is_packed, nir_imm_int(&b, 0), mwg_gap);
+               nir_def *gs[4] = {g00, g10, g01, g11};
+               nir_def *vs[4];
+               for (unsigned k = 0; k < 4; ++k) {
+                  nir_def *d = nir_isub(&b, gs[k], g_first);
+                  nir_def *adj = nir_isub(
+                     &b, d,
+                     nir_bcsel(&b, nir_uge(&b, gs[k], g_bot), gap,
+                               nir_imm_int(&b, 0)));
+                  vs[k] = nir_iadd(&b, cell_base, adj);
+               }
+               emit_quad_cell_tri(&b, p, vs[0], vs[1], vs[2], vs[3], tri_u, gx,
+                                  gy, qu, qv, flip_winding);
             }
             nir_pop_if(&b, NULL);
-
-            nir_def *pk_nout_u = nir_if_phi(&b, pk_nout_p, pk_nout_m);
-            nir_def *pk_nin_u = nir_if_phi(&b, pk_nin_p, pk_nin_m);
-            nir_def *ao_u = nir_if_phi(&b, ao_p, false_p);
-            nir_def *r_u = nir_if_phi(&b, r_p, r_m);
-            nir_def *t_u = nir_if_phi(&b, t_p, t_m);
-            nir_def *vbo_u = nir_if_phi(&b, vbo_p, vbo_m);
-            nir_def *vbi_u = nir_if_phi(&b, vbi_p, vbi_m);
-            nir_def *sto_u = nir_if_phi(&b, sto_p, sto_m);
-            nir_def *sti_u = nir_if_phi(&b, sti_p, sti_m);
-
-            nir_def *no_u[3];
-            for (unsigned e = 0; e < 3; ++e)
-               no_u[e] =
-                  nir_iand_imm(&b, nir_ushr_imm(&b, pk_nout_u, 8 * e), 0xff);
-            nir_def *ni_u = nir_iand_imm(&b, pk_nin_u, 0xff);
-            nir_def *rng_u = nir_ushr_imm(&b, ni_u, 1);
-            nir_def *outer_sum_u =
-               nir_iadd(&b, nir_iadd(&b, no_u[0], no_u[1]), no_u[2]);
-            nir_def *ors_u = nir_tri_ring_rs(&b, r_u, outer_sum_u, ni_u);
-            nir_def *irs_u = nir_tri_ring_rs(&b, nir_iadd_imm(&b, r_u, 1),
-                                             outer_sum_u, ni_u);
-            emit_tri_prim_step(&b, impl, p, ao_u, r_u, rng_u, t_u, no_u, ni_u,
-                               vbo_u, vbi_u, sto_u, sti_u, ors_u, irs_u,
-                               flip_winding);
          }
-         if (p_if)
-            nir_pop_if(&b, p_if);
-         if (p_loop)
-            nir_store_var(&b, p_v, nir_iadd_imm(&b, p, 32), 1);
+         nir_pop_if(&b, NULL);
       }
-      if (p_loop)
-         nir_pop_loop(&b, p_loop);
+      tess_wave_loop_end(&b, &pwl);
+
+      /* One shared Quad vertex header load & UV evaluation across Branch 1 & 2. */
+      nir_if *v_if = nir_push_if(&b, nir_ult(&b, lane, vl_cur));
+      v_if->control = nir_selection_control_dont_flatten;
+      {
+         nir_def *ps = nir_load_var(&b, v_pslot_var);
+         nir_def *mbase = nir_iadd_imm(
+            &b, nir_imul_imm(&b, ps, pl->per_patch_B), pl->mp_meta_off);
+         nir_def *f_out_v =
+            nir_load_task_payload(&b, 4, 32, mbase, .align_mul = 4);
+         nir_def *hdr_mid = nir_load_task_payload(
+            &b, 4, 32, nir_iadd_imm(&b, mbase, 16), .align_mul = 4);
+         nir_def *pk_nin = nir_load_task_payload(
+            &b, 1, 32, nir_iadd_imm(&b, mbase, 32), .align_mul = 4);
+         nir_def *pid = nir_channel(&b, hdr_mid, 2);
+         nir_def *pk_nout = nir_channel(&b, hdr_mid, 3);
+         nir_store_var(&b, v_pid_var, pid, 1);
+
+         nir_def *f_out[4] = {
+            nir_channel(&b, f_out_v, 0), nir_channel(&b, f_out_v, 1),
+            nir_channel(&b, f_out_v, 2), nir_channel(&b, f_out_v, 3),
+         };
+         nir_def *f_in[2] = {
+            nir_channel(&b, hdr_mid, 0), nir_channel(&b, hdr_mid, 1),
+         };
+         nir_def *n_out[4];
+         for (unsigned e = 0; e < 4; ++e)
+            n_out[e] = nir_iand_imm(&b, nir_ushr_imm(&b, pk_nout, 8 * e), 0xff);
+         nir_def *n_in_u = nir_iand_imm(&b, pk_nin, 0xff);
+         nir_def *n_in_v = nir_iand_imm(&b, nir_ushr_imm(&b, pk_nin, 8), 0xff);
+         nir_def *outer_sum = nir_iadd(&b, nir_iadd(&b, n_out[0], n_out[1]),
+                                       nir_iadd(&b, n_out[2], n_out[3]));
+         nir_def *ao_u = nir_iand(
+            &b, is_packed,
+            nir_ine_imm(&b,
+                        nir_iand_imm(&b, nir_ushr_imm(&b, pk_nin, 16),
+                                     HK_TESS_FLAG_ALL_ONES),
+                        0));
+         nir_def *lv = nir_bcsel(&b, is_packed, nir_load_var(&b, my_vl_v), lane);
+         nir_def *is_outer_v = nir_bcsel(
+            &b, is_packed, nir_ult(&b, lv, outer_sum),
+            nir_iand(&b, mwg_is_outer, nir_ult(&b, lane, mwg_no)));
+         nir_def *is_grid_v =
+            nir_bcsel(&b, is_packed, nir_uge(&b, lv, outer_sum),
+                      nir_inot(&b, mwg_is_outer));
+
+         nir_def *true_v = nir_imm_true(&b);
+         nir_def *false_v = nir_imm_false(&b);
+         nir_def *zero_f = nir_imm_float(&b, 0.0f);
+         nir_def *one_f = nir_imm_float(&b, 1.0f);
+         nir_def *one_u = nir_imm_int(&b, 1);
+         nir_def *zero_u = nir_imm_int(&b, 0);
+
+         nir_def *ao_u_c = NULL, *ao_v_c = NULL;
+         struct quad_uv_params po = {0}, p_non_ao = {0};
+         nir_push_if(&b, ao_u);
+         {
+            ao_u_c = nir_bcsel(
+               &b, nir_ior(&b, nir_ieq_imm(&b, lv, 1), nir_ieq_imm(&b, lv, 2)),
+               one_f, zero_f);
+            ao_v_c = nir_bcsel(&b, nir_uge_imm(&b, lv, 2), one_f, zero_f);
+         }
+         nir_push_else(&b, NULL);
+         {
+            nir_def *ku_i = NULL, *kv_i = NULL;
+            nir_push_if(&b, is_outer_v);
+            {
+               nir_def *raw =
+                  nir_bcsel(&b, is_packed, lv, nir_iadd(&b, mwg_ost, lane));
+               nir_def *pos = nir_bcsel(&b, nir_uge(&b, raw, outer_sum),
+                                        nir_isub(&b, raw, outer_sum), raw);
+               nir_quad_outer_uv_params(&b, pos, n_out, f_out, &po);
+            }
+            nir_push_else(&b, NULL);
+            {
+               nir_def *ku_g = NULL, *kv_g = NULL, *ku_p = NULL, *kv_p = NULL;
+               nir_push_if(&b, is_grid_v);
+               {
+                  nir_def *g_mwg = nir_iadd(
+                     &b, nir_iadd(&b, mwg_g_first, lane),
+                     nir_bcsel(&b, nir_uge(&b, lane, mwg_len), mwg_gap, zero_u));
+                  nir_def *g = nir_bcsel(&b, is_packed,
+                                         nir_isub(&b, lv, outer_sum), g_mwg);
+                  nir_def *iw_safe =
+                     nir_umax(&b, nir_usub_sat(&b, n_in_u, one_u), one_u);
+                  nir_def *gy = NULL, *gx = NULL;
+                  nir_udiv_umod_dyn(&b, g, iw_safe, &gy, &gx);
+                  ku_g = nir_iadd_imm(&b, gx, 1);
+                  kv_g = nir_iadd_imm(&b, gy, 1);
+               }
+               nir_push_else(&b, NULL);
+               {
+                  nir_def *qu = nir_usub_sat(&b, n_in_u, nir_imm_int(&b, 2));
+                  nir_def *qv = nir_usub_sat(&b, n_in_v, nir_imm_int(&b, 2));
+                  nir_def *inner_rs =
+                     nir_umax(&b, nir_ishl_imm(&b, nir_iadd(&b, qu, qv), 1),
+                              one_u);
+                  nir_def *raw =
+                     nir_iadd(&b, mwg_ist, nir_isub(&b, lane, mwg_no));
+                  nir_def *pos = nir_bcsel(&b, nir_uge(&b, raw, inner_rs),
+                                           nir_isub(&b, raw, inner_rs), raw);
+                  nir_quad_inner_perim_ij(&b, pos, n_in_u, n_in_v, &ku_p, &kv_p);
+               }
+               nir_pop_if(&b, NULL);
+               ku_i = nir_if_phi(&b, ku_g, ku_p);
+               kv_i = nir_if_phi(&b, kv_g, kv_p);
+            }
+            nir_pop_if(&b, NULL);
+            p_non_ao = (struct quad_uv_params){
+               .u_is_const = nir_if_phi(&b, po.u_is_const, false_v),
+               .u_const = nir_if_phi(&b, po.u_const, zero_f),
+               .nu = nir_if_phi(&b, po.nu, n_in_u),
+               .fu = nir_if_phi(&b, po.fu, f_in[0]),
+               .ku = nir_if_phi(&b, po.ku, ku_i),
+               .v_is_const = nir_if_phi(&b, po.v_is_const, false_v),
+               .v_const = nir_if_phi(&b, po.v_const, zero_f),
+               .nv = nir_if_phi(&b, po.nv, n_in_v),
+               .fv = nir_if_phi(&b, po.fv, f_in[1]),
+               .kv = nir_if_phi(&b, po.kv, kv_i),
+            };
+         }
+         nir_pop_if(&b, NULL);
+
+         struct quad_uv_params qp = {
+            .u_is_const = nir_if_phi(&b, true_v, p_non_ao.u_is_const),
+            .u_const = nir_if_phi(&b, ao_u_c, p_non_ao.u_const),
+            .nu = nir_if_phi(&b, one_u, p_non_ao.nu),
+            .fu = nir_if_phi(&b, one_f, p_non_ao.fu),
+            .ku = nir_if_phi(&b, zero_u, p_non_ao.ku),
+            .v_is_const = nir_if_phi(&b, true_v, p_non_ao.v_is_const),
+            .v_const = nir_if_phi(&b, ao_v_c, p_non_ao.v_const),
+            .nv = nir_if_phi(&b, one_u, p_non_ao.nv),
+            .fv = nir_if_phi(&b, one_f, p_non_ao.fv),
+            .kv = nir_if_phi(&b, zero_u, p_non_ao.kv),
+         };
+         nir_store_var(&b, uv_var, nir_quad_eval_uv_params(&b, spacing, &qp), 3);
+      }
+      nir_pop_if(&b, v_if);
+   }
+
+   /* ---- Unified Triangle Primitive Emission & UV Evaluation (Single Site) ---- */
+   if (domain == TESS_PRIMITIVE_TRIANGLES) {
+      nir_def *mwg_r0 = nir_iand_imm(&b, mwg_s1, 0xff);
+      nir_def *mwg_st0 = nir_iand_imm(&b, nir_ushr_imm(&b, mwg_s1, 8), 0xff);
+      nir_def *mwg_st1 = nir_ushr_imm(&b, mwg_s1, 16);
+      nir_def *mwg_vb[4] = {
+         nir_imm_int(&b, 0),
+         nir_iand_imm(&b, mwg_s2, 0x3ff),
+         nir_iand_imm(&b, nir_ushr_imm(&b, mwg_s2, 10), 0x3ff),
+         nir_ushr_imm(&b, mwg_s2, 20),
+      };
+
+      /* One shared primitive emission loop across Branch 1 & Branch 2. */
+      struct tess_wave_loop pwl;
+      tess_wave_loop_begin(&b, impl, lane, pl_cur, prim_iters > 1, true,
+                           "ft_mp_tp", &pwl);
+      {
+         nir_def *p = pwl.idx;
+         nir_def *pk_nout_p = NULL, *pk_nin_p = NULL;
+         nir_def *ao_p = NULL, *r_p = NULL, *t_p = NULL;
+         nir_def *vbo_p = NULL, *vbi_p = NULL, *sto_p = NULL, *sti_p = NULL;
+         nir_def *pk_nout_m = NULL, *pk_nin_m = NULL;
+         nir_def *r_m = NULL, *t_m = NULL;
+         nir_def *vbo_m = NULL, *vbi_m = NULL, *sto_m = NULL, *sti_m = NULL;
+         nir_def *false_p = nir_imm_false(&b);
+
+         nir_push_if(&b, is_packed);
+         {
+            nir_def *pk = nir_load_var(&b, my_p_pk[0]);
+            if (prim_iters > 1) {
+               pk = nir_bcsel(&b, nir_uge_imm(&b, p, 32),
+                              nir_load_var(&b, my_p_pk[1]), pk);
+            }
+            nir_def *ps = nir_iand_imm(&b, pk, 0xff);
+            nir_def *lp = nir_iand_imm(&b, nir_ushr_imm(&b, pk, 8), 0xff);
+            nir_def *voff = nir_ushr_imm(&b, pk, 16);
+            nir_def *mbase = nir_iadd_imm(
+               &b, nir_imul_imm(&b, ps, pl->per_patch_B), pl->mp_meta_off);
+            nir_def *pk_pair = nir_load_task_payload(
+               &b, 2, 32, nir_iadd_imm(&b, mbase, 28), .align_mul = 4);
+            pk_nout_p = nir_channel(&b, pk_pair, 0);
+            pk_nin_p = nir_channel(&b, pk_pair, 1);
+            nir_def *no_p[3];
+            for (unsigned e = 0; e < 3; ++e)
+               no_p[e] =
+                  nir_iand_imm(&b, nir_ushr_imm(&b, pk_nout_p, 8 * e), 0xff);
+            nir_def *ni_p = nir_iand_imm(&b, pk_nin_p, 0xff);
+            ao_p = nir_ine_imm(
+               &b,
+               nir_iand_imm(&b, nir_ushr_imm(&b, pk_nin_p, 16),
+                            HK_TESS_FLAG_ALL_ONES),
+               0);
+            nir_def *outer_sum =
+               nir_iadd(&b, nir_iadd(&b, no_p[0], no_p[1]), no_p[2]);
+            nir_def *nim2 = nir_usub_sat(&b, ni_p, nir_imm_int(&b, 2));
+            nir_def *t0_ring =
+               nir_iadd(&b, outer_sum, nir_imul_imm(&b, nim2, 3));
+            nir_def *rng_p = nir_ushr_imm(&b, ni_p, 1);
+
+            nir_def *zero_p = nir_imm_int(&b, 0);
+            nir_def *r_loc = NULL, *t_loc = NULL;
+            nir_push_if(&b, ao_p);
+            nir_push_else(&b, NULL);
+            {
+               nir_tri_locate_prim_ring(&b, impl, lp, t0_ring, ni_p, rng_p,
+                                        &r_loc, &t_loc);
+            }
+            nir_pop_if(&b, NULL);
+            r_p = nir_if_phi(&b, zero_p, r_loc);
+            t_p = nir_if_phi(&b, zero_p, t_loc);
+            nir_def *ob = nir_bcsel(
+               &b, nir_ieq_imm(&b, r_p, 0), nir_imm_int(&b, 0),
+               nir_iadd(&b, outer_sum,
+                        nir_imul_imm(&b,
+                                     nir_imul(&b, nir_iadd_imm(&b, r_p, -1),
+                                              nir_usub_sat(&b, ni_p, r_p)),
+                                     3)));
+            nir_def *ors = nir_tri_ring_rs(&b, r_p, outer_sum, ni_p);
+            vbo_p = nir_bcsel(&b, ao_p, voff, nir_iadd(&b, voff, ob));
+            vbi_p = nir_iadd(&b, vbo_p, ors);
+            sto_p = nir_imm_int(&b, 0);
+            sti_p = nir_imm_int(&b, 0);
+         }
+         nir_push_else(&b, NULL);
+         {
+            pk_nout_m = nir_load_var(&b, mwg_pknout_v);
+            pk_nin_m = nir_load_var(&b, mwg_pknin_v);
+            nir_def *n0 = nir_iand_imm(&b, pk_nout_m, 0xff);
+            nir_def *n1 =
+               nir_iand_imm(&b, nir_ushr_imm(&b, pk_nout_m, 8), 0xff);
+            nir_def *n2 =
+               nir_iand_imm(&b, nir_ushr_imm(&b, pk_nout_m, 16), 0xff);
+            nir_def *ni_m = nir_iand_imm(&b, pk_nin_m, 0xff);
+            nir_def *outer_sum = nir_iadd(&b, nir_iadd(&b, n0, n1), n2);
+            nir_def *nim2 = nir_usub_sat(&b, ni_m, nir_imm_int(&b, 2));
+            nir_def *t0_ring =
+               nir_iadd(&b, outer_sum, nir_imul_imm(&b, nim2, 3));
+            nir_def *p_int = nir_ushr_imm(
+               &b, nir_imul_imm(&b, nir_imul(&b, nim2, nim2), 3), 1);
+            nir_def *p_total = nir_iadd(&b, t0_ring, p_int);
+            nir_def *rng_m = nir_ushr_imm(&b, ni_m, 1);
+            nir_def *pb0 = nir_tri_ring_pbase(&b, mwg_r0, t0_ring, ni_m, rng_m,
+                                              p_total);
+            nir_def *pb1 = nir_tri_ring_pbase(
+               &b, nir_iadd_imm(&b, mwg_r0, 1), t0_ring, ni_m, rng_m, p_total);
+            nir_def *pb2 = nir_tri_ring_pbase(
+               &b, nir_iadd_imm(&b, mwg_r0, 2), t0_ring, ni_m, rng_m, p_total);
+            nir_def *gp = nir_iadd(&b, mwg_s0, p);
+            nir_def *in0 = nir_ult(&b, gp, pb1);
+            nir_def *in1 = nir_ult(&b, gp, pb2);
+            nir_def *k = nir_bcsel(
+               &b, in0, nir_imm_int(&b, 0),
+               nir_bcsel(&b, in1, nir_imm_int(&b, 1), nir_imm_int(&b, 2)));
+            r_m = nir_iadd(&b, mwg_r0, k);
+            nir_def *pbase =
+               nir_bcsel(&b, in0, pb0, nir_bcsel(&b, in1, pb1, pb2));
+            t_m = nir_isub(&b, gp, pbase);
+            vbo_m = nir_bcsel(
+               &b, in0, mwg_vb[0], nir_bcsel(&b, in1, mwg_vb[1], mwg_vb[2]));
+            vbi_m = nir_bcsel(
+               &b, in0, mwg_vb[1], nir_bcsel(&b, in1, mwg_vb[2], mwg_vb[3]));
+            sto_m = nir_bcsel(
+               &b, in0, mwg_st0,
+               nir_bcsel(&b, in1, mwg_st1, nir_imm_int(&b, 0)));
+            sti_m = nir_bcsel(&b, in0, mwg_st1, nir_imm_int(&b, 0));
+         }
+         nir_pop_if(&b, NULL);
+
+         nir_def *pk_nout_u = nir_if_phi(&b, pk_nout_p, pk_nout_m);
+         nir_def *pk_nin_u = nir_if_phi(&b, pk_nin_p, pk_nin_m);
+         nir_def *ao_u = nir_if_phi(&b, ao_p, false_p);
+         nir_def *r_u = nir_if_phi(&b, r_p, r_m);
+         nir_def *t_u = nir_if_phi(&b, t_p, t_m);
+         nir_def *vbo_u = nir_if_phi(&b, vbo_p, vbo_m);
+         nir_def *vbi_u = nir_if_phi(&b, vbi_p, vbi_m);
+         nir_def *sto_u = nir_if_phi(&b, sto_p, sto_m);
+         nir_def *sti_u = nir_if_phi(&b, sti_p, sti_m);
+
+         nir_def *no_u[3];
+         for (unsigned e = 0; e < 3; ++e)
+            no_u[e] = nir_iand_imm(&b, nir_ushr_imm(&b, pk_nout_u, 8 * e), 0xff);
+         nir_def *ni_u = nir_iand_imm(&b, pk_nin_u, 0xff);
+         nir_def *rng_u = nir_ushr_imm(&b, ni_u, 1);
+         nir_def *outer_sum_u =
+            nir_iadd(&b, nir_iadd(&b, no_u[0], no_u[1]), no_u[2]);
+         nir_def *ors_u = nir_tri_ring_rs(&b, r_u, outer_sum_u, ni_u);
+         nir_def *irs_u = nir_tri_ring_rs(&b, nir_iadd_imm(&b, r_u, 1),
+                                          outer_sum_u, ni_u);
+         emit_tri_prim_step(&b, impl, p, ao_u, r_u, rng_u, t_u, no_u, ni_u,
+                            vbo_u, vbi_u, sto_u, sti_u, ors_u, irs_u,
+                            flip_winding);
+      }
+      tess_wave_loop_end(&b, &pwl);
 
       /* One shared vertex header load & UV evaluation across Branch 1 & 2. */
       nir_if *v_if = nir_push_if(&b, nir_ult(&b, lane, vl_cur));
@@ -5336,22 +5075,8 @@ build_mesh_shader_mp(nir_shader *tes, nir_shader *vs_tes,
       nir_def *base_instance = hk_nir_fused_param_u32(
          &b, tp, offsetof(struct hk_apple9_fused_tess_params, base_instance));
 
-      nir_variable *m_vid =
-         nir_variable_create(tes, nir_var_shader_temp, glsl_uint_type(), "ft_mv_vid");
-      nir_variable *m_vpos =
-         nir_variable_create(tes, nir_var_shader_temp, glsl_uint_type(), "ft_mv_vpos");
-      nir_variable *m_iid =
-         nir_variable_create(tes, nir_var_shader_temp, glsl_uint_type(), "ft_mv_iid");
-      nir_variable *m_fv =
-         nir_variable_create(tes, nir_var_shader_temp, glsl_uint_type(), "ft_mv_fv");
-      nir_variable *m_bi =
-         nir_variable_create(tes, nir_var_shader_temp, glsl_uint_type(), "ft_mv_bi");
-      nir_variable *m_vs_out[VARYING_SLOT_MAX] = {NULL};
-      for (unsigned loc = 0; loc < VARYING_SLOT_MAX; ++loc) {
-         if (pt->vs_tes_read_mask[loc])
-            m_vs_out[loc] = nir_variable_create(
-               tes, nir_var_shader_temp, glsl_vec4_type(), "ft_mv_out");
-      }
+      struct tess_fused_vs_dst m_vs_dst;
+      create_fused_vs_dst_vars(tes, pt->vs_tes_read_mask, &m_vs_dst);
 
       nir_def *b_start = nir_load_var(&b, bin_start_var);
       nir_def *b_cnt = nir_load_var(&b, bin_count_var);
@@ -5360,79 +5085,53 @@ build_mesh_shader_mp(nir_shader *tes, nir_shader *vs_tes,
       const unsigned cp_iters = DIV_ROUND_UP(max_cps, 32u);
 
       /* Use a loop when max_cps > 32 so VS is inlined only ONCE in MESH. */
-      nir_variable *cp_it_v =
-         cp_iters > 1
-            ? nir_local_variable_create(impl, glsl_uint_type(), "ft_mp_cpit")
-            : NULL;
-      if (cp_it_v)
-         nir_store_var(&b, cp_it_v, lane, 1);
-
-      nir_loop *cp_loop = cp_iters > 1 ? nir_push_loop(&b) : NULL;
+      struct tess_wave_loop cwl;
+      tess_wave_loop_begin(&b, impl, lane, total_cps, cp_iters > 1, false,
+                           "ft_mp_cpit", &cwl);
       {
-         nir_def *idx = cp_it_v ? nir_load_var(&b, cp_it_v) : lane;
-         if (cp_loop) {
-            nir_push_if(&b, nir_uge(&b, idx, total_cps));
-            nir_jump(&b, nir_jump_break);
-            nir_pop_if(&b, NULL);
-         }
-         nir_if *cp_act =
-            cp_loop ? NULL : nir_push_if(&b, nir_ult(&b, idx, total_cps));
-         if (cp_act)
-            cp_act->control = nir_selection_control_dont_flatten;
+         nir_def *idx = cwl.idx;
+         nir_def *lp = NULL, *cp = NULL;
+         nir_udiv_umod_small_const(&b, idx, pl->out_v, &lp, &cp);
+         nir_def *pslot = nir_iadd(&b, b_start, lp);
+         nir_def *pid_off = nir_iadd_imm(
+            &b, nir_imul_imm(&b, pslot, pl->per_patch_B), pl->mp_meta_off + 24);
+         nir_def *p_id =
+            nir_load_task_payload(&b, 1, 32, pid_off, .align_mul = 4);
+         nir_def *vbase = nir_imul_imm(&b, idx, pl->pv_stride_B);
+         unsigned pv_align = tess_pot_align(pl->pv_stride_B);
+         const bool cp_always_valid =
+            static_input_patch_size > 0 && static_input_patch_size >= pl->out_v;
+
+         if (!cp_always_valid)
+            nir_push_if(&b, nir_ult(&b, cp, input_patch_size));
          {
-            nir_def *lp = NULL, *cp = NULL;
-            nir_udiv_umod_small_const(&b, idx, pl->out_v, &lp, &cp);
-            nir_def *pslot = nir_iadd(&b, b_start, lp);
-            nir_def *pid_off = nir_iadd_imm(
-               &b, nir_imul_imm(&b, pslot, pl->per_patch_B), pl->mp_meta_off + 24);
-            nir_def *p_id =
-               nir_load_task_payload(&b, 1, 32, pid_off, .align_mul = 4);
-            nir_def *vbase = nir_imul_imm(&b, idx, pl->pv_stride_B);
-            unsigned pv_align = tess_pot_align(pl->pv_stride_B);
-            const bool cp_always_valid =
-               static_input_patch_size > 0 &&
-               static_input_patch_size >= pl->out_v;
+            nir_def *vpos =
+               nir_iadd(&b, nir_imul(&b, p_id, input_patch_size), cp);
+            inline_fused_vs_eval(&b, &vs_ctx, &m_vs_dst, vs_tes_any_read, vpos,
+                                 index_buffer, index_buffer_size, index_size_B,
+                                 first_vertex, instance_id, base_instance);
 
-            if (!cp_always_valid)
-               nir_push_if(&b, nir_ult(&b, cp, input_patch_size));
+            /* Store mapped TCS per-vertex outputs into MESH SHM. */
+            for (unsigned loc = 0; loc < VARYING_SLOT_MAX; ++loc) {
+               if (!pl->pv_mask[loc])
+                  continue;
+               nir_def *vals[4];
+               unsigned offs[4];
+               unsigned n = 0;
+               u_foreach_bit(c, pl->pv_mask[loc]) {
+                  const struct tcs_pt_channel *ch = &pt->map[loc][c];
+                  nir_def *v = nir_load_var(&b, m_vs_dst.out[ch->vs_loc]);
+                  vals[n] = nir_channel(&b, v, ch->vs_comp);
+                  offs[n] = pl->pv_off[loc][c];
+                  n++;
+               }
+               emit_tess_mem_store(&b, vbase, vals, offs, n, true, pv_align);
+            }
+         }
+         if (!cp_always_valid) {
+            nir_push_else(&b, NULL);
             {
-               for (unsigned loc = 0; loc < VARYING_SLOT_MAX; ++loc) {
-                  if (!m_vs_out[loc])
-                     continue;
-                  nir_def *def = loc == VARYING_SLOT_POS
-                                    ? nir_imm_vec4(&b, 0, 0, 0, 1)
-                                    : nir_imm_vec4(&b, 0, 0, 0, 0);
-                  nir_store_var(&b, m_vs_out[loc], def, 15);
-               }
-               if (vs_tes_any_read) {
-                  nir_def *vpos =
-                     nir_iadd(&b, nir_imul(&b, p_id, input_patch_size), cp);
-                  nir_def *vid_zb = hk_nir_fused_fetch_vertex_id_zero_base(
-                     &b, vpos, index_buffer, index_buffer_size, index_size_B);
-                  nir_def *vid = nir_iadd(&b, vid_zb, first_vertex);
-                  nir_store_var(&b, m_vpos, vid_zb, 1);
-                  nir_store_var(&b, m_vid, vid, 1);
-                  nir_store_var(&b, m_iid, instance_id, 1);
-                  nir_store_var(&b, m_fv, first_vertex, 1);
-                  nir_store_var(&b, m_bi, base_instance, 1);
-
-                  struct hash_table *remap = _mesa_pointer_hash_table_create(NULL);
-                  _mesa_hash_table_insert(remap, vs_lower.in_vertex_id, m_vid);
-                  _mesa_hash_table_insert(remap, vs_lower.in_vertex_pos, m_vpos);
-                  _mesa_hash_table_insert(remap, vs_lower.in_instance_id, m_iid);
-                  _mesa_hash_table_insert(remap, vs_lower.in_first_vertex, m_fv);
-                  _mesa_hash_table_insert(remap, vs_lower.in_base_instance, m_bi);
-                  for (unsigned loc = 0; loc < VARYING_SLOT_MAX; ++loc) {
-                     if (vs_slot_vars[loc])
-                        _mesa_hash_table_insert(remap, vs_slot_vars[loc],
-                                                m_vs_out[loc]);
-                  }
-                  nir_inline_function_impl(&b, nir_shader_get_entrypoint(vs_tes),
-                                           NULL, remap);
-                  _mesa_hash_table_destroy(remap, NULL);
-               }
-
-               /* Store mapped/packed TCS per-vertex outputs into MESH SHM. */
+               /* Out-of-range CP when pcp < out_v: zero-init matching K=1. */
                for (unsigned loc = 0; loc < VARYING_SLOT_MAX; ++loc) {
                   if (!pl->pv_mask[loc])
                      continue;
@@ -5440,69 +5139,17 @@ build_mesh_shader_mp(nir_shader *tes, nir_shader *vs_tes,
                   unsigned offs[4];
                   unsigned n = 0;
                   u_foreach_bit(c, pl->pv_mask[loc]) {
-                     const struct tcs_pt_channel *ch = &pt->map[loc][c];
-                     nir_def *out_val = NULL;
-                     if (ch->kind == TCS_PT_SCALAR) {
-                        nir_def *v = nir_load_var(&b, m_vs_out[ch->srcs[0].vs_loc]);
-                        out_val = nir_channel(&b, v, ch->srcs[0].vs_comp);
-                     } else {
-                        nir_def *elems[4];
-                        for (unsigned k = 0; k < ch->src_count; ++k) {
-                           if (ch->srcs[k].is_const_zero) {
-                              elems[k] = nir_imm_float(&b, 0.0f);
-                           } else {
-                              nir_def *v =
-                                 nir_load_var(&b, m_vs_out[ch->srcs[k].vs_loc]);
-                              elems[k] = nir_channel(&b, v, ch->srcs[k].vs_comp);
-                           }
-                        }
-                        if (ch->kind == TCS_PT_PACK_UNORM8)
-                           out_val = nir_pack_unorm_4x8(
-                              &b, nir_vec4(&b, elems[0], elems[1], elems[2], elems[3]));
-                        else if (ch->kind == TCS_PT_PACK_SNORM8)
-                           out_val = nir_pack_snorm_4x8(
-                              &b, nir_vec4(&b, elems[0], elems[1], elems[2], elems[3]));
-                        else if (ch->kind == TCS_PT_PACK_UNORM16)
-                           out_val = nir_pack_unorm_2x16(&b, nir_vec2(&b, elems[0], elems[1]));
-                        else
-                           out_val = nir_pack_snorm_2x16(&b, nir_vec2(&b, elems[0], elems[1]));
-                     }
-                     vals[n] = out_val;
+                     vals[n] = nir_imm_int(&b, 0);
                      offs[n] = pl->pv_off[loc][c];
                      n++;
                   }
                   emit_tess_mem_store(&b, vbase, vals, offs, n, true, pv_align);
                }
             }
-            if (!cp_always_valid) {
-               nir_push_else(&b, NULL);
-               {
-                  /* Out-of-range CP when pcp < out_v: zero-init matching K=1. */
-                  for (unsigned loc = 0; loc < VARYING_SLOT_MAX; ++loc) {
-                     if (!pl->pv_mask[loc])
-                        continue;
-                     nir_def *vals[4];
-                     unsigned offs[4];
-                     unsigned n = 0;
-                     u_foreach_bit(c, pl->pv_mask[loc]) {
-                        vals[n] = nir_imm_int(&b, 0);
-                        offs[n] = pl->pv_off[loc][c];
-                        n++;
-                     }
-                     emit_tess_mem_store(&b, vbase, vals, offs, n, true,
-                                         pv_align);
-                  }
-               }
-               nir_pop_if(&b, NULL);
-            }
+            nir_pop_if(&b, NULL);
          }
-         if (cp_act)
-            nir_pop_if(&b, cp_act);
-         if (cp_loop)
-            nir_store_var(&b, cp_it_v, nir_iadd_imm(&b, idx, 32), 1);
       }
-      if (cp_loop)
-         nir_pop_loop(&b, cp_loop);
+      tess_wave_loop_end(&b, &cwl);
 
       nir_barrier(&b, .execution_scope = SCOPE_WORKGROUP,
                   .memory_scope = SCOPE_WORKGROUP,
@@ -5860,6 +5507,30 @@ narrow_tcs_rmw_stores(nir_shader *tcs)
  * Public Entry Point
  * ========================================================================= */
 
+static bool
+tess_fit_vs_shm(unsigned k, unsigned out_v, unsigned static_pcp,
+                unsigned max_const_vidx, bool vs_any, unsigned vs_stride,
+                unsigned base_shm, unsigned shm_limit, unsigned *out_pcp)
+{
+   unsigned pcp_try =
+      !vs_any ? 32u
+              : (static_pcp ? static_pcp
+                            : MIN2(32u, MAX3(out_v, max_const_vidx, 4u)));
+   unsigned pcp_min =
+      !vs_any ? 32u
+              : (static_pcp ? static_pcp
+                            : MIN2(32u, MAX2(out_v, max_const_vidx)));
+   unsigned vs_shm = vs_any ? ALIGN_POT(k * pcp_try * vs_stride, 16) : 0u;
+   if (base_shm + vs_shm > shm_limit && pcp_try > pcp_min) {
+      pcp_try = pcp_min;
+      vs_shm = ALIGN_POT(k * pcp_try * vs_stride, 16);
+   }
+   if (base_shm + vs_shm > shm_limit)
+      return false;
+   *out_pcp = pcp_try;
+   return true;
+}
+
 bool
 hk_nir_tess_fused_lower(const nir_shader *vs_source,
                         const nir_shader *tcs_source,
@@ -6065,33 +5736,21 @@ hk_nir_tess_fused_lower(const nir_shader *vs_source,
          if (mesh_out_est_B + mesh_vs_shm > AGX_APPLE9_MAX_SHARED_BYTES - 1024u)
             continue;
 
-         unsigned pcp_try =
-            !cull_vs_any ? 32u
-                         : (static_pcp ? static_pcp
-                                       : MIN2(32u, MAX3(out_v, max_const_vidx, 4u)));
-         unsigned pcp_min =
-            !cull_vs_any ? 32u
-                         : (static_pcp ? static_pcp
-                                       : MIN2(32u, MAX2(out_v, max_const_vidx)));
          unsigned base_shm =
             ALIGN_POT(k * HK_TESS_SHM_LEVELS_B, 16) + ALIGN_POT(k * 16u, 16);
-         unsigned vs_shm =
-            cull_vs_any ? ALIGN_POT(k * pcp_try * cull_vs_stride, 16) : 0u;
-         if (base_shm + vs_shm > shm_limit && pcp_try > pcp_min) {
-            pcp_try = pcp_min;
-            vs_shm = ALIGN_POT(k * pcp_try * cull_vs_stride, 16);
-         }
-         if (base_shm + vs_shm <= shm_limit) {
+         unsigned pcp_fit = 0;
+         if (tess_fit_vs_shm(k, out_v, static_pcp, max_const_vidx, cull_vs_any,
+                             cull_vs_stride, base_shm, shm_limit, &pcp_fit)) {
             selected_tier = 2;
             selected_k = k;
-            selected_max_pcp = pcp_try;
+            selected_max_pcp = pcp_fit;
             break;
          }
       }
    }
 
    if (allow_mp && selected_tier == 0 && out_v <= 16) {
-      /* Tier 1: General-TCS Full-Payload Multi-Patch Packing (K = 2..8). */
+      /* Tier 1: General-TCS Full-Payload Multi-Patch Packing (K = 2..16). */
       uint8_t t1_vs_mask[VARYING_SLOT_MAX] = {0};
       bool t1_vs_any = false;
       unsigned max_const_vidx = 0;
@@ -6104,31 +5763,19 @@ hk_nir_tess_fused_lower(const nir_shader *vs_source,
          HK_TESS_PAYLOAD_HEADER_B + pl.tcs_copy_B + (pl.has_raw_levels ? 24u : 0u);
       const unsigned t1_max_payload =
          MIN2(max_payload, HK_TESS_MP_TIER1_MAX_PAYLOAD_B);
-      unsigned k_max = MIN2(HK_TESS_MP_TIER1_MAX_K, 32u / out_v);
+      unsigned k_max = MIN2(HK_TESS_MP_MAX_K, 32u / out_v);
       for (unsigned k = k_max; k >= 2; --k) {
          if (calc_mp_payload_bytes(k, per_patch_t1) > t1_max_payload)
             continue;
-         unsigned pcp_try =
-            !t1_vs_any ? 32u
-                       : (static_pcp ? static_pcp
-                                     : MIN2(32u, MAX3(out_v, max_const_vidx, 4u)));
-         unsigned pcp_min =
-            !t1_vs_any ? 32u
-                       : (static_pcp ? static_pcp
-                                     : MIN2(32u, MAX2(out_v, max_const_vidx)));
          unsigned base_shm =
             ALIGN_POT(k * HK_TESS_SHM_LEVELS_B, 16) + ALIGN_POT(k * 16u, 16) +
             (pl.tcs_copy_B ? ALIGN_POT(k * pl.tcs_copy_B, 16) : 0u);
-         unsigned vs_shm =
-            t1_vs_any ? ALIGN_POT(k * pcp_try * t1_vs_stride, 16) : 0u;
-         if (base_shm + vs_shm > shm_limit && pcp_try > pcp_min) {
-            pcp_try = pcp_min;
-            vs_shm = ALIGN_POT(k * pcp_try * t1_vs_stride, 16);
-         }
-         if (base_shm + vs_shm <= shm_limit) {
+         unsigned pcp_fit = 0;
+         if (tess_fit_vs_shm(k, out_v, static_pcp, max_const_vidx, t1_vs_any,
+                             t1_vs_stride, base_shm, shm_limit, &pcp_fit)) {
             selected_tier = 1;
             selected_k = k;
-            selected_max_pcp = pcp_try;
+            selected_max_pcp = pcp_fit;
             break;
          }
       }
