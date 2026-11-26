@@ -1164,7 +1164,7 @@ apple9_taskless_object(const struct agx_apple9_mesh_key *key, bool guard_empty)
        key->grid_offset_B > AGX_APPLE9_MAX_SHARED_BYTES - 12)
       return NULL;
    nir_builder b = nir_builder_init_simple_shader(
-      MESA_SHADER_TASK, &agx_nir_options,
+      MESA_SHADER_TASK, &apple9_nir_options,
       guard_empty ? "apple9_taskless_object_guarded" : "apple9_taskless_object");
    b.shader->info.workgroup_size[0] = 1;
    b.shader->info.workgroup_size[1] = b.shader->info.workgroup_size[2] = 1;

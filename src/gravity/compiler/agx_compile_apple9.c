@@ -10095,7 +10095,7 @@ apple9_compile_dag_once(nir_shader *nir, struct agx_shader_part *out,
       profile->resource_write_mask = resource_map.write_mask;
       profile->writes_global = resource_map.writes_global;
       profile->required_threadgroup_memory_bytes = nir->info.shared_size
-         ? util_next_power_of_two(MAX2(nir->info.shared_size, 128)) : 0;
+         ? ALIGN_POT(MAX2(nir->info.shared_size, 128u), 64u) : 0;
       for (unsigned i = 0; i < profile->resource_binding_count; ++i) {
          profile->resource_binding[i] = resource_map.resource[i].binding;
          profile->resource_kind[i] = resource_map.resource[i].kind;

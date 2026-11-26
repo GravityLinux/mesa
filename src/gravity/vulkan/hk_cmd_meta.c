@@ -891,7 +891,7 @@ hk_meta_copy_image_to_buffer2(struct vk_command_buffer *cmd,
 
          VkPipelineLayout pipeline_layout;
          result = get_image_copy_pipeline_layout(device, meta, &key, set_layout,
-                                                 &pipeline_layout, false);
+                                                 &pipeline_layout, IMG2BUF);
          if (unlikely(result != VK_SUCCESS)) {
             vk_command_buffer_set_error(cmd, result);
             return;
@@ -1084,7 +1084,7 @@ hk_meta_copy_buffer_to_image2(struct vk_command_buffer *cmd,
 
          VkPipelineLayout pipeline_layout;
          result = get_image_copy_pipeline_layout(device, meta, &key, set_layout,
-                                                 &pipeline_layout, true);
+                                                 &pipeline_layout, BUF2IMG);
          if (unlikely(result != VK_SUCCESS)) {
             vk_command_buffer_set_error(cmd, result);
             return;
@@ -1192,7 +1192,7 @@ hk_meta_copy_image2(struct vk_command_buffer *cmd, struct vk_meta_device *meta,
 
    VkDescriptorSetLayout set_layout;
    VkResult result =
-      get_image_copy_descriptor_set_layout(device, meta, &set_layout, BUF2IMG);
+      get_image_copy_descriptor_set_layout(device, meta, &set_layout, IMG2IMG);
    if (unlikely(result != VK_SUCCESS)) {
       vk_command_buffer_set_error(cmd, result);
       return;
@@ -1258,7 +1258,7 @@ hk_meta_copy_image2(struct vk_command_buffer *cmd, struct vk_meta_device *meta,
 
             VkPipelineLayout pipeline_layout;
             result = get_image_copy_pipeline_layout(
-               device, meta, &key, set_layout, &pipeline_layout, true);
+               device, meta, &key, set_layout, &pipeline_layout, IMG2IMG);
             if (unlikely(result != VK_SUCCESS)) {
                vk_command_buffer_set_error(cmd, result);
                return;

@@ -106,3 +106,30 @@ TEST(Apple9LaunchTemplate, ComputeRootsAreLiterals)
       EXPECT_EQ(out[call - 2 + 20 + 3] & 0x40, 0) << "first argument transfer waits";
    }
 }
+
+TEST(Apple9LaunchTemplate, NonPotThreadgroupMemory)
+{
+   for (uint32_t valid : {0u, 128u, 192u, 384u, 12288u, 24576u, 32768u})
+      EXPECT_TRUE(agx_apple9_launch_threadgroup_memory_supported(valid)) << valid;
+   for (uint32_t invalid : {64u, 144u, 196u, 32832u})
+      EXPECT_FALSE(agx_apple9_launch_threadgroup_memory_supported(invalid)) << invalid;
+
+   struct agx_apple9_launch_parameters p = {};
+   p.shader_base = 1ull << 40;
+   p.entry_offset = 0x1000;
+   p.resource_count = 1;
+   uint32_t roots[2 * (AGX_APPLE9_COMPUTE_VISIBLE_ARGUMENT_BASE + 1)] = {0};
+   p.root_words = roots;
+   for (uint32_t bytes : {192u, 384u, 12288u, 24576u}) {
+      p.threadgroup_memory_bytes = bytes;
+      uint8_t out[AGX_APPLE9_COMPUTE_LAUNCH_SIZE];
+      ASSERT_TRUE(agx_apple9_launch_build(out, sizeof(out), AGX_APPLE9_LAUNCH_COMPUTE, &p))
+         << bytes;
+      const unsigned alloc_off = 16 + 8 * agx_apple9_compute_root_words(1);
+      EXPECT_EQ(out[alloc_off + 4] & 0x80u, 0x80u);
+      uint32_t encoded = ((uint32_t)(out[alloc_off + 4] & 0x7fu) |
+                          ((uint32_t)out[alloc_off + 5] << 8) |
+                          ((uint32_t)out[alloc_off + 6] << 16)) >> 2;
+      EXPECT_EQ(encoded, bytes);
+   }
+}

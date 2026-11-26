@@ -32,12 +32,11 @@ struct hk_sampler {
    uint16_t txl_nudge_fp16;
 
    struct {
-      struct hk_rc_sampler *hw;
       struct hk_apple9_sampler_part apple9;
    } planes[2];
 };
 
-/* Opaque capture data of a sampler: the sampler heap index of each plane. */
+/* Apple9 sampler descriptors are inline; no heap index needs capture/replay. */
 struct hk_sampler_capture_data {
    uint32_t index[2];
 };

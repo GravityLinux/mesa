@@ -124,29 +124,14 @@ check_view(struct hk_device *dev, VkFormat format, unsigned samples,
    struct hk_image_view *view = hk_image_view_from_handle(handle);
    for (unsigned layered = 0; layered < 2; ++layered) {
       const struct hk_apple9_render_view *owned = &view->apple9_render[layered];
-      agx_unpack(stderr,
-                 layered ? &view->planes[0].layered_background
-                         : &view->planes[0].background,
-                 TEXTURE, legacy);
-      CHECK(owned->dimensions[0] == u_minify(legacy.width, legacy.first_level));
-      CHECK(owned->dimensions[1] ==
-            u_minify(legacy.height, legacy.first_level));
-      CHECK(owned->dimensions[2] == legacy.depth);
+      CHECK(owned->dimensions[0] == u_minify(image.vk.extent.width, level));
+      CHECK(owned->dimensions[1] == u_minify(image.vk.extent.height, level));
+      CHECK(owned->dimensions[2] == layers);
       CHECK(owned->dimensions[3] == 1);
-      CHECK(owned->array ==
-            (legacy.dimension == AGX_TEXTURE_DIMENSION_2D_ARRAY ||
-             legacy.dimension == AGX_TEXTURE_DIMENSION_2D_ARRAY_MULTISAMPLED));
-      legacy.srgb = legacy.srgb_2_channel = false;
-      struct agx_texture_packed packed;
-      agx_pack(&packed, TEXTURE, cfg) {
-         cfg = legacy;
-      }
+      CHECK(owned->array == (layered != 0 && layers > 1));
+      CHECK(owned->texture_valid == !(linear && layers > 1));
       uint8_t expected[AGX_APPLE9_TEXTURE_TABLE_STRIDE] = {0};
-      bool valid = agx_apple9_translate_texture(expected, &packed);
-      CHECK(owned->texture_valid == valid);
-      if (valid)
-         CHECK(!memcmp(owned->texture, expected, sizeof(expected)));
-      valid = hk_apple9_image_view_eot(view, layered, false, expected);
+      bool valid = hk_apple9_image_view_eot(view, layered, false, expected);
       CHECK(owned->store_valid == valid);
       if (valid)
          CHECK(!memcmp(owned->store, expected, sizeof(expected)));

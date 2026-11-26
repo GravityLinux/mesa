@@ -789,15 +789,6 @@ lower_tex(nir_builder *b, nir_tex_instr *tex,
          load_image_handle(b, ctx, nir_src_for_ssa(texture), plane_offset_B);
 
       nir_tex_instr_add_src(tex, nir_tex_src_texture_handle, handle);
-
-      const unsigned set = tex_set, binding = tex_binding;
-      const VkDescriptorBindingFlags late =
-         VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT |
-         VK_DESCRIPTOR_BINDING_UPDATE_UNUSED_WHILE_PENDING_BIT |
-         VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT |
-         VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT;
-      if (get_binding_layout(set, binding, ctx)->flags & late)
-         tex->backend_flags |= HK_APPLE9_TEX_DESCRIPTOR_HANDLE;
    }
 
    if (sampler != NULL) {

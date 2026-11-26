@@ -15,7 +15,6 @@
 #include "agx_apple9.h"
 #include "agx_helpers.h"
 #include "hk_cmd_buffer.h"
-#include "hk_descriptor_table.h"
 #include "hk_entrypoints.h"
 #include "hk_image.h"
 #include "hk_instance.h"
@@ -179,117 +178,6 @@ hk_device_finish_usc_heap(struct hk_device *dev)
    simple_mtx_destroy(&dev->usc_heap_lock);
 }
 
-DERIVE_HASH_TABLE(agx_sampler_packed);
-
-static VkResult
-hk_init_sampler_heap(struct hk_device *dev, struct hk_sampler_heap *h)
-{
-   h->ht = agx_sampler_packed_table_create(NULL);
-   if (!h->ht)
-      return VK_ERROR_OUT_OF_HOST_MEMORY;
-
-   VkResult result =
-      hk_descriptor_table_init(dev, &h->table, AGX_SAMPLER_LENGTH, 1024, 1024);
-
-   if (result != VK_SUCCESS) {
-      ralloc_free(h->ht);
-      return result;
-   }
-
-   simple_mtx_init(&h->lock, mtx_plain);
-   return VK_SUCCESS;
-}
-
-static void
-hk_destroy_sampler_heap(struct hk_device *dev, struct hk_sampler_heap *h)
-{
-   hk_descriptor_table_finish(dev, &h->table);
-   ralloc_free(h->ht);
-   simple_mtx_destroy(&h->lock);
-}
-
-static VkResult
-hk_sampler_heap_add_locked(struct hk_device *dev, struct hk_sampler_heap *h,
-                           struct agx_sampler_packed desc, uint32_t index,
-                           struct hk_rc_sampler **out)
-{
-   struct hash_entry *ent = _mesa_hash_table_search(h->ht, &desc);
-   if (ent != NULL) {
-      /* Identical samplers share an entry at capture, and so at replay. */
-      if (index != HK_DESCRIPTOR_TABLE_ANY_INDEX &&
-          ((struct hk_rc_sampler *)ent->data)->index != index)
-         return vk_errorf(dev, VK_ERROR_INVALID_OPAQUE_CAPTURE_ADDRESS,
-                          "Sampler replayed at index %u, already at %u",
-                          index, ((struct hk_rc_sampler *)ent->data)->index);
-
-      *out = ent->data;
-
-      assert((*out)->refcount != 0);
-      (*out)->refcount++;
-
-      return VK_SUCCESS;
-   }
-
-   struct hk_rc_sampler *rc = ralloc(h->ht, struct hk_rc_sampler);
-   if (!rc)
-      return VK_ERROR_OUT_OF_HOST_MEMORY;
-
-   VkResult result =
-      hk_descriptor_table_add(dev, &h->table, &desc, sizeof(desc), &index);
-   if (result != VK_SUCCESS) {
-      ralloc_free(rc);
-      return result;
-   }
-
-   *rc = (struct hk_rc_sampler){
-      .key = desc,
-      .refcount = 1,
-      .index = index,
-   };
-
-   _mesa_hash_table_insert(h->ht, &rc->key, rc);
-   *out = rc;
-
-   return VK_SUCCESS;
-}
-
-VkResult
-hk_sampler_heap_add(struct hk_device *dev, struct agx_sampler_packed desc,
-                    uint32_t index, struct hk_rc_sampler **out)
-{
-   struct hk_sampler_heap *h = &dev->samplers;
-
-   simple_mtx_lock(&h->lock);
-   VkResult result = hk_sampler_heap_add_locked(dev, h, desc, index, out);
-   simple_mtx_unlock(&h->lock);
-
-   return result;
-}
-
-static void
-hk_sampler_heap_remove_locked(struct hk_device *dev, struct hk_sampler_heap *h,
-                              struct hk_rc_sampler *rc)
-{
-   assert(rc->refcount != 0);
-   rc->refcount--;
-
-   if (rc->refcount == 0) {
-      hk_descriptor_table_remove(dev, &h->table, rc->index);
-      _mesa_hash_table_remove_key(h->ht, &rc->key);
-      ralloc_free(rc);
-   }
-}
-
-void
-hk_sampler_heap_remove(struct hk_device *dev, struct hk_rc_sampler *rc)
-{
-   struct hk_sampler_heap *h = &dev->samplers;
-
-   simple_mtx_lock(&h->lock);
-   hk_sampler_heap_remove_locked(dev, h, rc);
-   simple_mtx_unlock(&h->lock);
-}
-
 static VkResult
 hk_check_status(struct vk_device *device)
 {
@@ -425,10 +313,6 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
    assert(dev->dev.user_timestamp_to_ns.num ==
              dev->dev.user_timestamp_to_ns.den &&
           "user timestamps are in ns");
-
-   result = hk_init_sampler_heap(dev, &dev->samplers);
-   if (result != VK_SUCCESS)
-      goto fail_dev;
 
    dev->apple9_fetch_sampler =
       agx_bo_create(&dev->dev, 64 + AGX_APPLE9_SAMPLER_TABLE_STRIDE, 0,
@@ -599,8 +483,6 @@ fail_samplers:
       agx_bo_unreference(&dev->dev, dev->apple9_fetch_sampler);
    if (dev->apple9_compute_sysvals)
       agx_bo_unreference(&dev->dev, dev->apple9_compute_sysvals);
-   hk_destroy_sampler_heap(dev, &dev->samplers);
-fail_dev:
    hk_device_finish_usc_heap(dev);
    agx_close_device(&dev->dev);
 fail_fd:
@@ -670,7 +552,6 @@ hk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
    if (dev->apple9_compute_sysvals)
       agx_bo_unreference(&dev->dev, dev->apple9_compute_sysvals);
    hk_cmd_bo_cache_finish(dev);
-   hk_destroy_sampler_heap(dev, &dev->samplers);
    agx_bo_unreference(&dev->dev, dev->rodata.bo);
    if (dev->heap_va) {
       if (dev->heap_overflows) {

@@ -623,15 +623,18 @@ pack_pbe(struct hk_device *dev, struct hk_image_view *view, unsigned view_plane,
  * initialization (internal views do not allocate native storage PBEs).
  */
 static void
-hk_apple9_init_view_descriptors(struct hk_image_view *view)
+hk_apple9_init_view_descriptors(struct hk_device *dev,
+                                struct hk_image_view *view)
 {
    float min_lod = MAX2(view->vk.min_lod - view->vk.base_mip_level, 0.0);
    for (unsigned p = 0; p < view->plane_count; ++p) {
+      struct agx_texture_packed sampled, ia;
+      pack_texture(view, p, HK_DESC_USAGE_SAMPLED, &sampled);
+      pack_texture(view, p, HK_DESC_USAGE_INPUT, &ia);
       for (unsigned input = 0; input < 2; ++input) {
          struct hk_apple9_image_part *part = input ? &view->planes[p].apple9_ia
-                                                  : &view->planes[p].apple9_sampled;
-         const struct agx_texture_packed *tex = input ? &view->planes[p].ia
-                                                     : &view->planes[p].sampled;
+                                                   : &view->planes[p].apple9_sampled;
+         const struct agx_texture_packed *tex = input ? &ia : &sampled;
          part->min_lod_fp16 = _mesa_float_to_half(min_lod);
          part->min_lod_uint16 = min_lod;
          agx_apple9_translate_texture(part->texture, tex);
@@ -642,9 +645,14 @@ hk_apple9_init_view_descriptors(struct hk_image_view *view)
    if (view->plane_count != 1)
       return;
 
+   struct agx_texture_packed ro_storage;
+   struct agx_pbe_packed storage_pbe;
+   pack_texture(view, 0, HK_DESC_USAGE_STORAGE, &ro_storage);
+   pack_pbe(dev, view, 0, HK_DESC_USAGE_STORAGE, &storage_pbe);
+
    struct hk_apple9_storage_descriptor *storage = &view->apple9_storage;
    *storage = (struct hk_apple9_storage_descriptor){0};
-   storage->pbe_sw = view->planes[0].storage;
+   storage->pbe_sw = storage_pbe;
    enum pipe_format format = vk_format_to_pipe_format(view->vk.format);
    storage->size_B = util_format_get_blocksize(format);
 
@@ -684,7 +692,7 @@ hk_apple9_init_view_descriptors(struct hk_image_view *view)
          bs);
       uint64_t rows = DIV_ROUND_UP(size_el, AGX_TEXTURE_BUFFER_WIDTH);
 
-      agx_unpack(stderr, &view->planes[0].ro_storage, TEXTURE, tex);
+      agx_unpack(stderr, &ro_storage, TEXTURE, tex);
       tex.dimension = AGX_TEXTURE_DIMENSION_2D;
       tex.layout = AGX_LAYOUT_LINEAR;
       tex.width = AGX_TEXTURE_BUFFER_WIDTH;
@@ -712,8 +720,7 @@ hk_apple9_init_view_descriptors(struct hk_image_view *view)
          agx_apple9_set_null_texture(storage->texture);
       }
    } else {
-      if (!agx_apple9_translate_texture(storage->texture,
-                                        &view->planes[0].ro_storage))
+      if (!agx_apple9_translate_texture(storage->texture, &ro_storage))
          agx_apple9_set_null_texture(storage->texture);
       if (image->planes[image_plane].sparse_map != NULL)
          storage->native_ok |= HK_APPLE9_STORAGE_SPARSE;
@@ -746,7 +753,7 @@ hk_apple9_init_view_descriptors(struct hk_image_view *view)
                .tiling = AIL_TILING_LINEAR, .format = pbe_fmt,
                .linear_stride_B = AGX_TEXTURE_BUFFER_WIDTH * bs,
             };
-            ok = agx_apple9_translate_pbe(storage->pbe, &view->planes[0].storage,
+            ok = agx_apple9_translate_pbe(storage->pbe, &storage_pbe,
                                           pbe_fmt, &ms_pbe, base, 0, 1, false,
                                           AGX_TEXTURE_DIMENSION_2D);
          }
@@ -768,7 +775,7 @@ hk_apple9_init_view_descriptors(struct hk_image_view *view)
                .tiling = AIL_TILING_LINEAR, .format = pbe_fmt,
                .linear_stride_B = AGX_TEXTURE_BUFFER_WIDTH * bs,
             };
-            ok = agx_apple9_translate_pbe(storage->pbe, &view->planes[0].storage,
+            ok = agx_apple9_translate_pbe(storage->pbe, &storage_pbe,
                                           pbe_fmt, &alias_pbe, base, 0, 1, false,
                                           AGX_TEXTURE_DIMENSION_2D);
          }
@@ -790,7 +797,7 @@ hk_apple9_init_view_descriptors(struct hk_image_view *view)
                ail_get_layer_level_B(layout, first,
                                      block_view ? view->vk.base_mip_level : 0);
             ok = agx_apple9_translate_pbe(
-               storage->pbe, &view->planes[0].storage, pbe_fmt, &pbe_layout,
+               storage->pbe, &storage_pbe, pbe_fmt, &pbe_layout,
                base, pbe_level, count, layered,
                layered ? AGX_TEXTURE_DIMENSION_2D_ARRAY
                        : AGX_TEXTURE_DIMENSION_2D);
@@ -806,16 +813,20 @@ hk_apple9_init_render_view(struct hk_image_view *view)
 {
    for (unsigned layered = 0; layered < 2; ++layered) {
       struct hk_apple9_render_view *out = &view->apple9_render[layered];
-      const struct agx_texture_packed *texture =
-         layered ? &view->planes[0].layered_background
-                 : &view->planes[0].background;
-      agx_unpack(stderr, texture, TEXTURE, image);
+      struct agx_texture_packed background;
+      pack_texture(view, 0,
+                   layered ? HK_DESC_USAGE_LAYERED_BG_EOT : HK_DESC_USAGE_BG_EOT,
+                   &background);
+      agx_unpack(stderr, &background, TEXTURE, image);
       out->array =
          image.dimension == AGX_TEXTURE_DIMENSION_2D_ARRAY ||
          image.dimension == AGX_TEXTURE_DIMENSION_2D_ARRAY_MULTISAMPLED;
       out->dimensions[0] = u_minify(image.width, image.first_level);
       out->dimensions[1] = u_minify(image.height, image.first_level);
-      out->dimensions[2] = image.depth;
+      out->dimensions[2] =
+         image.layout == AGX_LAYOUT_LINEAR
+            ? (image.extended ? image.depth_linear : 1)
+            : image.depth;
       out->dimensions[3] = image.last_level - image.first_level + 1;
       /* Tile words retain encoded sRGB. Hardware reloads must not decode it. */
       image.srgb = image.srgb_2_channel = false;
@@ -860,24 +871,14 @@ hk_image_view_init(struct hk_device *dev, struct hk_image_view *view,
       }
    }
 
-   /* Fill in each view plane separately */
-   for (unsigned p = 0; p < view->plane_count; p++) {
-      pack_texture(view, p, HK_DESC_USAGE_SAMPLED, &view->planes[p].sampled);
-      pack_texture(view, p, HK_DESC_USAGE_STORAGE, &view->planes[p].ro_storage);
-      pack_texture(view, p, HK_DESC_USAGE_INPUT, &view->planes[p].ia);
-      pack_texture(view, p, HK_DESC_USAGE_BG_EOT, &view->planes[p].background);
-      pack_texture(view, p, HK_DESC_USAGE_LAYERED_BG_EOT,
-                   &view->planes[p].layered_background);
-
-      pack_pbe(dev, view, p, HK_DESC_USAGE_STORAGE, &view->planes[p].storage);
-      pack_pbe(dev, view, p, HK_DESC_USAGE_BG_EOT, &view->planes[p].eot);
-      pack_pbe(dev, view, p, HK_DESC_USAGE_LAYERED_BG_EOT,
-               &view->planes[p].layered_eot);
-   }
-
-   hk_apple9_init_view_descriptors(view);
-   if (view->vk.usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)
+   hk_apple9_init_view_descriptors(dev, view);
+   if (view->plane_count == 1 &&
+       ((view->vk.usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) ||
+        (view->vk.create_flags & VK_IMAGE_VIEW_CREATE_DRIVER_INTERNAL_BIT_MESA))) {
+      pack_pbe(dev, view, 0, HK_DESC_USAGE_BG_EOT, &view->apple9_eot[0]);
+      pack_pbe(dev, view, 0, HK_DESC_USAGE_LAYERED_BG_EOT, &view->apple9_eot[1]);
       hk_apple9_init_render_view(view);
+   }
 
    return VK_SUCCESS;
 }
@@ -979,8 +980,7 @@ hk_apple9_image_view_eot(const struct hk_image_view *view, bool layered, bool ra
     * descriptor, like the legacy PBE above, stores the base-level depth. */
    unsigned layers = view->vk.view_type == VK_IMAGE_VIEW_TYPE_3D
                         ? image->vk.extent.depth : view->vk.layer_count;
-   const struct agx_pbe_packed *state =
-      layered ? &view->planes[0].layered_eot : &view->planes[0].eot;
+   const struct agx_pbe_packed *state = &view->apple9_eot[layered];
    /* Use the same dimension selection as pack_pbe without unpacking the
     * descriptor on the render submission path. */
    enum agx_texture_dimension dimension = translate_image_view_type(

@@ -207,7 +207,8 @@ check_workgroup_key(const uint16_t size[3], bool shared, unsigned expected)
       struct agx_apple9_launch_parameters launch;
       CHECK(hk_apple9_native_launch_parameters(&launch, &part.info, &info,
          HK_APPLE9_NATIVE_MESH, 0, 0x1000));
-      CHECK(launch.threadgroup_memory_bytes == (shared ? 32768 : 256));
+      CHECK(launch.threadgroup_memory_bytes ==
+            ALIGN_POT(MAX2(128u, info.local_allocation_B), 64u));
       CHECK(info.shared_size_B == (shared ? 28672 : 0));
    } else {
       CHECK(reason && !part.binary);

@@ -913,7 +913,7 @@ agx_compile_apple9_fragment_epilog_key(
    }
 
    nir_builder b = nir_builder_init_simple_shader(
-      MESA_SHADER_FRAGMENT, &agx_nir_options, "apple9_fs_epilog");
+      MESA_SHADER_FRAGMENT, &apple9_nir_options, "apple9_fs_epilog");
    nir_shader *nir = b.shader;
 
    nir_def *loaded[8] = {NULL};
@@ -1189,7 +1189,7 @@ agx_compile_apple9_cull_prolog(
    }
 
    nir_builder b = nir_builder_init_simple_shader(
-      MESA_SHADER_FRAGMENT, &agx_nir_options, "apple9_cull_prolog");
+      MESA_SHADER_FRAGMENT, &apple9_nir_options, "apple9_cull_prolog");
    nir_shader *nir = b.shader;
 
    struct agx_apple9_varying_layout varyings = {0};
@@ -1279,7 +1279,7 @@ agx_compile_apple9_stipple_prolog(
    }
 
    nir_builder b = nir_builder_init_simple_shader(
-      MESA_SHADER_FRAGMENT, &agx_nir_options, "apple9_stipple_prolog");
+      MESA_SHADER_FRAGMENT, &apple9_nir_options, "apple9_stipple_prolog");
    nir_shader *nir = b.shader;
 
    /* TEX6.xyz (flat, group 1) -> indices 0..2; TEX7.xy (linear, group 2) -> 3..4. */
@@ -1432,7 +1432,7 @@ agx_compile_apple9_vertex_prolog_key(
    }
 
    nir_builder b = nir_builder_init_simple_shader(
-      MESA_SHADER_VERTEX, &agx_nir_options, "apple9_vs_prolog");
+      MESA_SHADER_VERTEX, &apple9_nir_options, "apple9_vs_prolog");
    nir_shader *nir = b.shader;
 
    if (!apple9_emit_vertex_prolog_inputs(&b, key, false, reason)) {
@@ -1579,7 +1579,7 @@ agx_compile_apple9_sw_vs_prolog_key(
    }
 
    nir_builder b = nir_builder_init_simple_shader(
-      MESA_SHADER_COMPUTE, &agx_nir_options, "apple9_sw_vs_prolog");
+      MESA_SHADER_COMPUTE, &apple9_nir_options, "apple9_sw_vs_prolog");
    nir_shader *nir = b.shader;
    nir->info.workgroup_size_variable = false;
    nir->info.workgroup_size[0] = 64;

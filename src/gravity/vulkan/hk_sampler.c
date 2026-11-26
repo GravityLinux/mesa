@@ -172,25 +172,10 @@ hk_CreateSampler(VkDevice device,
    VK_FROM_HANDLE(hk_device, dev, device);
    struct hk_physical_device *pdev = hk_device_physical(dev);
    struct hk_sampler *sampler;
-   VkResult result;
 
    sampler = vk_sampler_create(&dev->vk, info, pAllocator, sizeof(*sampler));
    if (!sampler)
       return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
-
-   /* Descriptors carry the sampler heap index of each plane. A replayed
-    * sampler takes the indices it was captured with.
-    */
-   struct hk_sampler_capture_data replay = {
-      .index = {HK_DESCRIPTOR_TABLE_ANY_INDEX, HK_DESCRIPTOR_TABLE_ANY_INDEX},
-   };
-   if (info->flags & VK_SAMPLER_CREATE_DESCRIPTOR_BUFFER_CAPTURE_REPLAY_BIT_EXT) {
-      const VkOpaqueCaptureDescriptorDataCreateInfoEXT *cap_info =
-         vk_find_struct_const(info->pNext,
-                              OPAQUE_CAPTURE_DESCRIPTOR_DATA_CREATE_INFO_EXT);
-      if (cap_info && cap_info->opaqueCaptureDescriptorData)
-         memcpy(&replay, cap_info->opaqueCaptureDescriptorData, sizeof(replay));
-   }
 
    /* Apple9 samples custom border colours natively, with the border format the
     * application provides (customBorderColorWithoutFormat is not exposed). */
@@ -211,8 +196,8 @@ hk_CreateSampler(VkDevice device,
                       bc.uint32, vk_format_to_pipe_format(sampler->vk.format));
    }
 
-   struct agx_sampler_packed samp;
-   pack_sampler(pdev, info, true, native_custom, &samp);
+   struct agx_sampler_packed samp[2];
+   pack_sampler(pdev, info, true, native_custom, &samp[0]);
 
    /* LOD bias passed in the descriptor set */
    sampler->lod_bias_fp16 = _mesa_float_to_half(info->mipLodBias);
@@ -227,25 +212,8 @@ hk_CreateSampler(VkDevice device,
        info->mipmapMode == VK_SAMPLER_MIPMAP_MODE_NEAREST)
       sampler->txl_nudge_fp16 = _mesa_float_to_half(1.0f / 64.0f);
 
-   result =
-      hk_sampler_heap_add(dev, samp, replay.index[sampler->plane_count],
-                          &sampler->planes[sampler->plane_count].hw);
-   if (result != VK_SUCCESS) {
-      hk_DestroySampler(device, hk_sampler_to_handle(sampler), pAllocator);
-      return result;
-   }
+   sampler->plane_count = 1;
 
-   sampler->plane_count++;
-
-   /* In order to support CONVERSION_SEPARATE_RECONSTRUCTION_FILTER_BIT, we
-    * need multiple sampler planes: at minimum we will need one for luminance
-    * (the default), and one for chroma.  Each sampler plane needs its own
-    * sampler table entry.  However, sampler table entries are very rare on
-    * G13, and each plane would burn one of those. So we make sure to allocate
-    * only the minimum amount that we actually need (i.e., either 1 or 2), and
-    * then just copy the last sampler plane out as far as we need to fill the
-    * number of image planes.
-    */
    if (sampler->vk.ycbcr_conversion) {
       assert(!uses_border(info) &&
              "consequence of VUID-VkSamplerCreateInfo-addressModeU-01646");
@@ -258,27 +226,16 @@ hk_CreateSampler(VkDevice device,
          plane2_info.magFilter = chroma_filter;
          plane2_info.minFilter = chroma_filter;
 
-         pack_sampler(pdev, &plane2_info, false, false, &samp);
-         result = hk_sampler_heap_add(
-            dev, samp, replay.index[sampler->plane_count],
-            &sampler->planes[sampler->plane_count].hw);
-
-         if (result != VK_SUCCESS) {
-            hk_DestroySampler(device, hk_sampler_to_handle(sampler),
-                              pAllocator);
-            return result;
-         }
-
-         sampler->plane_count++;
+         pack_sampler(pdev, &plane2_info, false, false, &samp[1]);
+         sampler->plane_count = 2;
       }
    }
 
    for (unsigned p = 0; p < sampler->plane_count; ++p) {
       struct hk_apple9_sampler_part *part = &sampler->planes[p].apple9;
-      hk_apple9_native_sampler(part->sampler, &sampler->planes[p].hw->key,
+      hk_apple9_native_sampler(part->sampler, &samp[p],
                                false, sampler->apple9_border);
-      hk_apple9_runtime_sampler(part->runtime_sampler,
-                                &sampler->planes[p].hw->key, false);
+      hk_apple9_runtime_sampler(part->runtime_sampler, &samp[p], false);
       part->lod_bias_fp16 = sampler->lod_bias_fp16;
       part->txl_nudge_fp16 = sampler->txl_nudge_fp16;
    }
@@ -298,26 +255,14 @@ hk_DestroySampler(VkDevice device, VkSampler _sampler,
    if (!sampler)
       return;
 
-   for (uint8_t plane = 0; plane < sampler->plane_count; plane++) {
-      hk_sampler_heap_remove(dev, sampler->planes[plane].hw);
-   }
-
    vk_sampler_destroy(&dev->vk, pAllocator, &sampler->vk);
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL
 hk_GetSamplerOpaqueCaptureDescriptorDataEXT(
-   UNUSED VkDevice device, const VkSamplerCaptureDescriptorDataInfoEXT *pInfo,
+   UNUSED VkDevice device, UNUSED const VkSamplerCaptureDescriptorDataInfoEXT *pInfo,
    void *pData)
 {
-   VK_FROM_HANDLE(hk_sampler, sampler, pInfo->sampler);
-
-   struct hk_sampler_capture_data data = {
-      .index = {HK_DESCRIPTOR_TABLE_ANY_INDEX, HK_DESCRIPTOR_TABLE_ANY_INDEX},
-   };
-   for (unsigned i = 0; i < sampler->plane_count; i++)
-      data.index[i] = sampler->planes[i].hw->index;
-
-   memcpy(pData, &data, sizeof(data));
+   memset(pData, 0, sizeof(struct hk_sampler_capture_data));
    return VK_SUCCESS;
 }

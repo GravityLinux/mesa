@@ -2116,8 +2116,7 @@ hk_apple9_lower_texel_buffer(nir_builder *b, nir_tex_instr *tex, UNUSED void *da
    fetch->texture_index = tex->texture_index;
    fetch->texture_non_uniform = tex->texture_non_uniform;
    /* Bounds are enforced via HK_APPLE9_TBUF_OOB_SENTINEL, and level is zero. */
-   fetch->backend_flags = (tex->backend_flags & HK_APPLE9_TEX_DESCRIPTOR_HANDLE) |
-                          AGX_APPLE9_TEXTURE_FETCH_BOUNDED;
+   fetch->backend_flags = AGX_APPLE9_TEXTURE_FETCH_BOUNDED;
    fetch->src[0] = (nir_tex_src){.src_type = nir_tex_src_texture_handle,
       .src = nir_src_for_ssa(tex->src[handle_idx].src.ssa)};
    fetch->src[1] = (nir_tex_src){.src_type = nir_tex_src_coord,
@@ -4198,7 +4197,6 @@ hk_apple9_texture_bindings(nir_shader *nir)
             continue;
          nir_tex_instr *tex = nir_instr_as_tex(instr);
          for (unsigned sampler = 0; sampler < 2; ++sampler) {
-            tex->backend_flags &= ~HK_APPLE9_TEX_DESCRIPTOR_HANDLE;
             if (nir_tex_instr_src_index(tex, sampler
                    ? nir_tex_src_sampler_handle : nir_tex_src_texture_handle) < 0)
                continue;

@@ -474,16 +474,23 @@ void
 hk_cmd_upgrade_narrow_cdm_barriers(struct hk_cmd_buffer *cmd,
                                    const struct hk_device *dev)
 {
+   /* Monotonic upgrade levels derived from a single atomic decision:
+    *   0 = 0x60000160 (same-VA compute barrier)
+    *   1 = 0x60000170 (G16G fixed-mapping VA-alias drain)
+    *   2 = full agx_cdm_barrier (sparse page rebinds, RO shadow, non-G16G) */
+   const bool use_0x170 = hk_apple9_va_alias_uses_0x170(dev);
+   const uint32_t target_level = use_0x170 ? 1u : 2u;
    if (!cmd->cdm_narrow_barriers.size ||
-       __atomic_load_n(&cmd->cdm_narrow_upgraded, __ATOMIC_ACQUIRE))
+       __atomic_load_n(&cmd->cdm_narrow_upgraded, __ATOMIC_ACQUIRE) >= target_level)
       return;
 
-   uint32_t full;
-   agx_cdm_barrier(&full, dev->dev.chip);
+   uint32_t alias_barrier = 0x60000170u;
+   if (!use_0x170)
+      agx_cdm_barrier(&alias_barrier, dev->dev.chip);
    util_dynarray_foreach(&cmd->cdm_narrow_barriers, uint32_t *, word) {
-      __atomic_store_n(*word, full, __ATOMIC_RELAXED);
+      __atomic_store_n(*word, alias_barrier, __ATOMIC_RELAXED);
    }
-   __atomic_store_n(&cmd->cdm_narrow_upgraded, 1, __ATOMIC_RELEASE);
+   __atomic_store_n(&cmd->cdm_narrow_upgraded, target_level, __ATOMIC_RELEASE);
 }
 
 /*
@@ -1017,8 +1024,7 @@ hk_cmd_sync_barrier_group(struct hk_cmd_buffer *cmd,
       if (!hk_ensure_cs_has_space(cmd, cs, AGX_CDM_BARRIER_LENGTH))
          return;
       if (!(dst_stages & HK_SYNC_DISPATCH_INDIRECT) &&
-          !(dst & VK_PIPELINE_STAGE_2_HOST_BIT) &&
-          !hk_device_has_va_alias(dev))
+          !(dst & VK_PIPELINE_STAGE_2_HOST_BIT))
          hk_cdm_compute_barrier(dev, cs);
       else
          hk_cdm_cache_flush(dev, cs);

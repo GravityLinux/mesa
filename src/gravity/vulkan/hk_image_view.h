@@ -39,15 +39,11 @@ struct hk_image_view {
        */
       uint32_t alias_width_el;
 
-      struct agx_texture_packed ia, sampled, ro_storage, background,
-         layered_background;
-
-      struct agx_pbe_packed storage, eot, layered_eot;
-
       /* Immutable descriptor bodies. Residency is resolved at the write,
        * since image memory can be bound after creating a view. */
       struct hk_apple9_image_part apple9_sampled, apple9_ia;
    } planes[3];
+   struct agx_pbe_packed apple9_eot[2]; /* single layer, layered */
    struct hk_apple9_storage_descriptor apple9_storage;
 };
 

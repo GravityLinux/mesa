@@ -1532,15 +1532,7 @@ hk_image_plane_bind(struct hk_device *dev, struct hk_image_plane *plane,
       *offset_B = align64(*offset_B, HK_PLANE_ALIGN_B);
 
    if (plane->va) {
-#if 0
-      agx_bo_bind_vma(dev->ws_dev,
-                             mem->bo,
-                             plane->addr,
-                             plane->va,
-                             *offset_B,
-                             plane->nil.pte_kind);
-#endif
-      UNREACHABLE("todo");
+      UNREACHABLE("sparse images bind through vkQueueBindSparse");
    } else {
       plane->addr = mem->bo->va->addr + *offset_B;
       plane->bo = mem->bo;

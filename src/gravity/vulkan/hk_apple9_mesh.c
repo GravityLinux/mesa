@@ -740,9 +740,9 @@ hk_apple9_native_launch_parameters(
       .frame_extent_b = MAX2(frame, scratch),
       .threadgroup_memory_bytes = stage == HK_APPLE9_NATIVE_OBJECT
                                     ? (uint32_t)hk_apple9_native_object_tg_memory_bytes(body)
-                                    : util_next_power_of_two(MAX2(
+                                    : ALIGN_POT(MAX2(
                                          HK_APPLE9_NATIVE_LOCAL_BYTES,
-                                         body->local_allocation_B)),
+                                         body->local_allocation_B), 64u),
       .preamble_address = code->apple9_preamble_size
                              ? code_address + code->apple9_preamble_offset : 0,
    };

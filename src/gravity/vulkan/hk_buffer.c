@@ -284,7 +284,7 @@ hk_CreateBuffer(VkDevice device, const VkBufferCreateInfo *pCreateInfo,
 
       if (hk_buffer_needs_cdm_full_flush(dev, buffer)) {
          buffer->va_alias_guard = true;
-         p_atomic_inc(&dev->va_alias_count);
+         p_atomic_inc(&dev->sparse_cdm_full_flush_count);
       }
    }
 
@@ -305,7 +305,7 @@ hk_DestroyBuffer(VkDevice device, VkBuffer _buffer,
       return;
 
    if (buffer->va_alias_guard) {
-      p_atomic_dec(&dev->va_alias_count);
+      p_atomic_dec(&dev->sparse_cdm_full_flush_count);
       buffer->va_alias_guard = false;
    }
    hk_memory_remove_va_bind(dev, buffer->va_bind_bo_key, buffer->va_bind_id);

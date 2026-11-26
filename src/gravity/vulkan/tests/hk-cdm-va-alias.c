@@ -8,6 +8,8 @@
 #include "../hk_device_memory.h"
 #include "../hk_entrypoints.h"
 #include "../hk_image.h"
+#include "../hk_physical_device.h"
+#include "vk_alloc.h"
 #include "util/hash_table.h"
 
 #define CHECK(c)                                                               \
@@ -277,22 +279,24 @@ test_cdm_barriers_under_va_alias(void)
       .bo = &bo,
    };
    CHECK(hk_memory_init_va_tracking(dev, &mem));
-   hk_memory_record_va_bind(dev, &mem, 0, 65536, 0x5000000000ull, NULL, NULL);
+   uint64_t fk1 = 0, fid1 = 0, fk2 = 0, fid2 = 0;
+   hk_memory_record_va_bind(dev, &mem, 0, 65536, 0x5000000000ull, &fk1, &fid1);
    CHECK(!hk_device_has_va_alias(dev));
 
-   /* Phase 0: single sparse buffer (no alias) -> 0x60000160 for both merged
+   /* Phase 0: single fixed buffer (no alias) -> 0x60000160 for both merged
     * CDM junction and inline COMPUTE->COMPUTE barrier.
-    * Phase 1: second sparse buffer aliases same mem -> full flush for both.
+    * Phase 1: second fixed buffer aliases same mem on G16G -> 0x60000170 drain.
     * Phase 2: mem freed -> back to 0x60000160 for both.
     */
    for (unsigned phase = 0; phase < 3; ++phase) {
       if (phase == 1)
-         hk_memory_record_va_bind(dev, &mem, 0, 65536, 0x6000000000ull, NULL, NULL);
+         hk_memory_record_va_bind(dev, &mem, 0, 65536, 0x6000000000ull, &fk2, &fid2);
       else if (phase == 2)
          hk_memory_finish_va_tracking(dev, &mem);
 
       bool expect_narrow = (phase != 1);
       CHECK(hk_device_has_va_alias(dev) == !expect_narrow);
+      CHECK(!hk_device_needs_sparse_cdm_full_flush(dev));
 
       /* Merged CDM junction */
       uint8_t a_bytes[256] = {0}, b_bytes[256] = {0};
@@ -307,7 +311,7 @@ test_cdm_barriers_under_va_alias(void)
       uint32_t full = *(uint32_t *)a_bytes;
       CHECK(full != 0x60000160 && full != 0);
       hk_cs_merge_cdm(&a, &b, dev);
-      CHECK(*(uint32_t *)a_bytes == (expect_narrow ? 0x60000160 : full));
+      CHECK(*(uint32_t *)a_bytes == (expect_narrow ? 0x60000160 : 0x60000170));
 
       /* Inline COMPUTE -> COMPUTE barrier */
       uint8_t c_bytes[4096] = {0};
@@ -319,18 +323,30 @@ test_cdm_barriers_under_va_alias(void)
                           VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
                           VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
                           VK_ACCESS_2_SHADER_STORAGE_READ_BIT);
-      CHECK(*(uint32_t *)c_bytes == (expect_narrow ? 0x60000160 : full));
+      CHECK(*(uint32_t *)c_bytes == (expect_narrow ? 0x60000160 : 0x60000170));
       cmd->current_cs.cs = NULL;
+      if (phase == 1) {
+         /* Directly recorded 0x60000170 barriers must still be tracked so a
+          * later sparse bind promotes them to the full flush. */
+         CHECK(util_dynarray_num_elements(&cmd->cdm_narrow_barriers, uint32_t *) == 2);
+         hk_memory_record_va_bind(dev, &mem, 0, 65536, 0x7000000000ull, NULL, NULL);
+         CHECK(hk_device_needs_sparse_cdm_full_flush(dev));
+         hk_cmd_upgrade_narrow_cdm_barriers(cmd, dev);
+         CHECK(*(uint32_t *)a_bytes == full && *(uint32_t *)c_bytes == full);
+         CHECK(cmd->cdm_narrow_upgraded == 2);
+      }
       util_dynarray_clear(&cmd->cdm_narrow_barriers);
       cmd->cdm_narrow_upgraded = 0;
    }
 
    /* Record-before-alias submit upgrade: record CB with both a merged CDM
     * junction and an inline COMPUTE->COMPUTE barrier while va_alias_count == 0
-    * (both bake 0x60000160), THEN create an alias and upgrade at submit time.
+    * (both bake 0x60000160), THEN:
+    *   1. Fixed VA alias arrives -> upgrades to 0x60000170 (level 1).
+    *   2. Sparse page rebind arrives -> monotonically upgrades to full flush (level 2).
     */
    CHECK(hk_memory_init_va_tracking(dev, &mem));
-   hk_memory_record_va_bind(dev, &mem, 0, 65536, 0x5000000000ull, NULL, NULL);
+   hk_memory_record_va_bind(dev, &mem, 0, 65536, 0x5000000000ull, &fk1, &fid1);
    CHECK(!hk_device_has_va_alias(dev));
 
    uint8_t a_bytes[256] = {0}, b_bytes[256] = {0}, c_bytes[4096] = {0};
@@ -357,21 +373,63 @@ test_cdm_barriers_under_va_alias(void)
    CHECK(*(uint32_t *)c_bytes == 0x60000160);
    cmd->current_cs.cs = NULL;
 
-   /* Alias arrives after CB recording (e.g. vkQueueBindSparse before submit). */
-   hk_memory_record_va_bind(dev, &mem, 0, 65536, 0x6000000000ull, NULL, NULL);
+   /* Fixed alias arrives after CB recording -> upgrades 0x60000160 to 0x60000170 on G16G. */
+   hk_memory_record_va_bind(dev, &mem, 0, 65536, 0x6000000000ull, &fk2, &fid2);
    CHECK(hk_device_has_va_alias(dev));
+   CHECK(!hk_device_needs_sparse_cdm_full_flush(dev));
 
-   /* Submit-time upgrade rewrites every 0x60000160 word to full flush. */
    hk_cmd_upgrade_narrow_cdm_barriers(cmd, dev);
-   CHECK(*(uint32_t *)a_bytes == full);
-   CHECK(*(uint32_t *)c_bytes == full);
+   CHECK(*(uint32_t *)a_bytes == 0x60000170);
+   CHECK(*(uint32_t *)c_bytes == 0x60000170);
    CHECK(cmd->cdm_narrow_upgraded == 1);
    /* Re-submitting an already upgraded reusable CB is an idempotent no-op. */
    hk_cmd_upgrade_narrow_cdm_barriers(cmd, dev);
+   CHECK(*(uint32_t *)a_bytes == 0x60000170 && *(uint32_t *)c_bytes == 0x60000170);
+
+   /* Sparse bind arrives on the same BO -> G16G keeps full flush (level 2)
+    * and monotonically upgrades already-0x60000170 words to full. */
+   hk_memory_record_va_bind(dev, &mem, 0, 65536, 0x7000000000ull, NULL, NULL);
+   CHECK(hk_device_needs_sparse_cdm_full_flush(dev));
+   CHECK(hk_apple9_va_alias_barrier_word(dev) == full);
+   hk_cmd_upgrade_narrow_cdm_barriers(cmd, dev);
    CHECK(*(uint32_t *)a_bytes == full && *(uint32_t *)c_bytes == full);
+   CHECK(cmd->cdm_narrow_upgraded == 2);
+
+   /* Direct hk_cdm_compute_barrier() under sparse full-flush must clear
+    * cdm_dirty/cdm_compute_barrier (avoiding a duplicate full flush at end)
+    * and must not append to cdm_narrow_barriers. */
+   uint8_t s_bytes[16] = {0};
+   struct hk_cs s_cs = {
+      .cmd = cmd,
+      .type = HK_CS_CDM,
+      .current = s_bytes,
+      .end = s_bytes + sizeof(s_bytes),
+      .cdm_dirty = true,
+      .cdm_compute_barrier = true,
+   };
+   const unsigned narrow_before =
+      util_dynarray_num_elements(&cmd->cdm_narrow_barriers, uint32_t *);
+   hk_cdm_compute_barrier(dev, &s_cs);
+   CHECK(*(uint32_t *)s_bytes == full);
+   CHECK(!s_cs.cdm_dirty && !s_cs.cdm_compute_barrier && s_cs.head_flushed);
+   CHECK(util_dynarray_num_elements(&cmd->cdm_narrow_barriers, uint32_t *) ==
+         narrow_before);
 
    hk_memory_finish_va_tracking(dev, &mem);
    CHECK(!hk_device_has_va_alias(dev));
+   CHECK(!hk_device_needs_sparse_cdm_full_flush(dev));
+
+   /* Non-G16G chips (e.g. G16C) keep the full flush even for fixed VA aliases. */
+   dev->dev.chip = AGX_CHIP_G16C;
+   uint32_t g16c_full = 0;
+   agx_cdm_barrier(&g16c_full, AGX_CHIP_G16C);
+   CHECK(hk_apple9_va_alias_barrier_word(dev) == g16c_full);
+   *(uint32_t *)a_bytes = 0x60000160;
+   *(uint32_t *)c_bytes = 0x60000160;
+   cmd->cdm_narrow_upgraded = 0;
+   hk_cmd_upgrade_narrow_cdm_barriers(cmd, dev);
+   CHECK(*(uint32_t *)a_bytes == g16c_full && *(uint32_t *)c_bytes == g16c_full);
+   dev->dev.chip = AGX_CHIP_G16G;
 
    util_dynarray_fini(&cmd->sync_events);
    util_dynarray_fini(&cmd->sync_remap);
@@ -382,12 +440,49 @@ test_cdm_barriers_under_va_alias(void)
    return 0;
 }
 
+static int
+test_over_1024_samplers(void)
+{
+   struct hk_device *dev = make_device();
+   struct hk_physical_device *pdev = calloc(1, sizeof(*pdev));
+   CHECK(dev != NULL && pdev != NULL);
+   dev->vk.physical = &pdev->vk;
+   dev->vk.alloc = *vk_default_allocator();
+
+   /* Verify deleting the dead 1,024-entry G13 sampler table lets Apple9
+    * create > 1,024 distinct samplers (advertising maxSamplerAllocationCount = 4000). */
+   const unsigned count = 1500;
+   VkSampler *samplers = calloc(count, sizeof(*samplers));
+   CHECK(samplers != NULL);
+   for (unsigned i = 0; i < count; ++i) {
+      VkSamplerCreateInfo info = {
+         .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
+         .magFilter = VK_FILTER_LINEAR,
+         .minFilter = VK_FILTER_LINEAR,
+         .mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR,
+         .addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+         .addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+         .addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+         .minLod = (float)i * 0.01f,
+         .maxLod = 16.0f,
+      };
+      CHECK(hk_CreateSampler(hk_device_to_handle(dev), &info, NULL, &samplers[i]) ==
+            VK_SUCCESS);
+   }
+   for (unsigned i = 0; i < count; ++i)
+      hk_DestroySampler(hk_device_to_handle(dev), samplers[i], NULL);
+   free(samplers);
+   free(pdev);
+   destroy_device(dev);
+   return 0;
+}
+
 int
 main(void)
 {
    if (test_sparse_ro_address() || test_va_alias_tracking() ||
-       test_cdm_barriers_under_va_alias())
+       test_cdm_barriers_under_va_alias() || test_over_1024_samplers())
       return 1;
-   puts("PASS sparse RO suppression, VA-alias tracking, and CDM junction/inline barriers");
+   puts("PASS sparse RO suppression, VA-alias tracking, 0x60000170 CDM barriers, and >1024 samplers");
    return 0;
 }

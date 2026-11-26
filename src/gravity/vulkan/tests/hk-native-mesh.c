@@ -114,7 +114,7 @@ check_contract(bool object, unsigned attributes)
    CHECK(launch.frame_extent_a == (object ? 16 : 64));
    CHECK(launch.frame_extent_b == launch.frame_extent_a);
    CHECK(launch.threadgroup_memory_bytes == (object ? 128 :
-      util_next_power_of_two(MAX2(128, 96 + 16 * attributes))));
+      ALIGN_POT(MAX2(128, 96 + 16 * attributes), 64)));
    CHECK(launch.entry_offset == code - base);
    launch.resource_table = base + 0x445000;
    launch.launch_address = base + 0x448000;
@@ -275,7 +275,7 @@ check_shared_admission(unsigned attributes, unsigned shared_bytes,
    struct agx_apple9_launch_parameters launch;
    CHECK(hk_apple9_native_launch_parameters(&launch, &part.info, &info,
       HK_APPLE9_NATIVE_MESH, 0, 0x1000));
-   CHECK(launch.threadgroup_memory_bytes == util_next_power_of_two(MAX2(128, total)));
+   CHECK(launch.threadgroup_memory_bytes == ALIGN_POT(MAX2(128, total), 64));
    /* User shared storage changes the launch allocation, not output rows. */
    struct agx_apple9_mesh_state_parameters state = {
       .layout = &info.layout, .object_launch = 0x2400, .mesh_launch = 0x2000,

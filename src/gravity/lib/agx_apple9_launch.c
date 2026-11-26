@@ -21,8 +21,10 @@ write16(uint8_t *p, uint16_t value)
 bool
 agx_apple9_launch_threadgroup_memory_supported(uint32_t bytes)
 {
+   /* encode_allocation() stores the 64B-granularity size above bit 7 (0x80). */
    return bytes == 0 ||
-          (bytes >= 128 && bytes <= AGX_APPLE9_MAX_SHARED_BYTES && !(bytes & (bytes - 1)));
+          (bytes >= 128 && bytes <= AGX_APPLE9_MAX_SHARED_BYTES &&
+           !(bytes & 63));
 }
 
 size_t

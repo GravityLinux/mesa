@@ -716,6 +716,28 @@ void hk_cmd_upgrade_narrow_cdm_barriers(struct hk_cmd_buffer *cmd,
  * Helper to merge two compute control streams, concatenating the second control
  * stream to the first one. Must sync with hk_cs.
  */
+static inline bool
+hk_apple9_va_alias_uses_0x170(const struct hk_device *dev)
+{
+   /* Silicon-proven on T8132/G16G (T10e/T10f): 0x60000170 (0x60000160 | BIT(4))
+    * drains virtually-tagged compute caches across fixed-mapping VA aliases.
+    * Keep the full flush for sparse residency / RO-shadow / sparse-rebind
+    * aliases (where freshly rebound sparse pages need additional invalidate
+    * bits beyond BIT(4)) and on chips where cross-VA ordering is not probed. */
+   return dev->dev.chip == AGX_CHIP_G16G &&
+          !hk_device_needs_sparse_cdm_full_flush(dev);
+}
+
+static inline uint32_t
+hk_apple9_va_alias_barrier_word(const struct hk_device *dev)
+{
+   if (hk_apple9_va_alias_uses_0x170(dev))
+      return 0x60000170u;
+   uint32_t full;
+   agx_cdm_barrier(&full, dev->dev.chip);
+   return full;
+}
+
 static inline void
 hk_cs_merge_cdm(struct hk_cs *a, const struct hk_cs *b,
                 const struct hk_device *dev)
@@ -732,15 +754,22 @@ hk_cs_merge_cdm(struct hk_cs *a, const struct hk_cs *b,
     * compute timestamp) would leave the narrowed junction as the last flush,
     * and without the drain the end timestamp never lands. The CDM fetches
     * indirect grids itself, and cross-VA aliases of the same physical memory
-    * need the drain because Apple9's shader cache is virtually tagged; keep
-    * the full flush in both cases.
+    * need the bit-4 cache drain on G16G fixed-mapping aliases (or full flush
+    * for sparse page rebinds / RO shadow / other chips) because Apple9's
+    * shader cache is virtually tagged.
     */
    if (a->end_flush && b->end_flush &&
        (uint8_t *)a->end_flush + AGX_CDM_BARRIER_LENGTH == a->current &&
-       !b->head_indirect && !hk_device_has_va_alias(dev) &&
-       dev->dev.chip == AGX_CHIP_G16G) {
-      *a->end_flush = 0x60000160;
-      hk_cmd_record_narrow_cdm_barrier(a->cmd, a->end_flush);
+       !b->head_indirect && dev->dev.chip == AGX_CHIP_G16G) {
+      if (hk_device_has_va_alias(dev)) {
+         const uint32_t word = hk_apple9_va_alias_barrier_word(dev);
+         *a->end_flush = word;
+         if (word == 0x60000170u)
+            hk_cmd_record_narrow_cdm_barrier(a->cmd, a->end_flush);
+      } else {
+         *a->end_flush = 0x60000160;
+         hk_cmd_record_narrow_cdm_barrier(a->cmd, a->end_flush);
+      }
    }
 
    agx_cdm_jump(a->current, b->addr);

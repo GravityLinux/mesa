@@ -37,10 +37,12 @@ hk_cmd_bind_compute_shader(struct hk_cmd_buffer *cmd,
    desc->root_dirty = true;
 }
 
-/* The compute-only barrier: Metal's 0x160 mask orders later dispatches after
- * earlier ones and makes their shader writes visible to them. Consumers
- * outside the shader core (indirect grid fetches, queries, the stream end)
- * still need the full flush, so cdm_dirty stays set.
+/* The compute-only barrier: 0x60000160 orders later dispatches after earlier
+ * ones and makes same-VA shader writes visible; 0x60000170 adds the bit-4
+ * virtually-tagged cache drain required across VA-aliased memory without a
+ * full 0x600fffff flush. Consumers outside the shader core (indirect grid
+ * fetches, queries, the stream end) still need the full flush, so cdm_dirty
+ * stays set.
  */
 void
 hk_cdm_compute_barrier(struct hk_device *dev, struct hk_cs *cs)
@@ -49,10 +51,21 @@ hk_cdm_compute_barrier(struct hk_device *dev, struct hk_cs *cs)
    assert(cs->current + AGX_CDM_BARRIER_LENGTH < cs->end &&
           "caller must ensure space");
 
-   uint32_t *barrier = (uint32_t *)cs->current;
-   cs->current = agx_cdm_barrier(cs->current, dev->dev.chip);
-   *barrier = 0x60000160;
-   hk_cmd_record_narrow_cdm_barrier(cs->cmd, barrier);
+   if (hk_device_has_va_alias(dev)) {
+      if (!hk_apple9_va_alias_uses_0x170(dev)) {
+         hk_cdm_cache_flush(dev, cs);
+         return;
+      }
+      uint32_t *barrier = (uint32_t *)cs->current;
+      cs->current = agx_cdm_barrier(cs->current, dev->dev.chip);
+      *barrier = 0x60000170u;
+      hk_cmd_record_narrow_cdm_barrier(cs->cmd, barrier);
+   } else {
+      uint32_t *barrier = (uint32_t *)cs->current;
+      cs->current = agx_cdm_barrier(cs->current, dev->dev.chip);
+      *barrier = 0x60000160u;
+      hk_cmd_record_narrow_cdm_barrier(cs->cmd, barrier);
+   }
    cs->stats.flushes++;
    cs->cdm_dirty = true;
    cs->cdm_compute_barrier = true;
@@ -573,24 +586,28 @@ hk_apple9_dispatch(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
       return;
    }
-   bool compute_barrier = barrier && !hk_device_has_va_alias(dev);
-   if (compute_barrier) {
-      agx_apple9_set_compute_barrier(cs->current, record_size);
-      hk_cmd_record_narrow_cdm_barrier(
-         cmd,
+   bool full_tail_flush = false;
+   if (barrier) {
+      uint32_t *tail =
          (uint32_t *)((uint8_t *)cs->current + record_size -
-                      AGX_CDM_BARRIER_LENGTH));
+                      AGX_CDM_BARRIER_LENGTH);
+      if (hk_device_has_va_alias(dev)) {
+         const uint32_t word = hk_apple9_va_alias_barrier_word(dev);
+         *tail = word;
+         if (word == 0x60000170u)
+            hk_cmd_record_narrow_cdm_barrier(cmd, tail);
+         else
+            full_tail_flush = true;
+      } else {
+         agx_apple9_set_compute_barrier(cs->current, record_size);
+         hk_cmd_record_narrow_cdm_barrier(cmd, tail);
+      }
    }
    cs->current += record_size;
-   if (barrier && !compute_barrier) {
-      /* agx_apple9_emit_*_dispatch already emitted a full barrier word. */
-      cs->cdm_dirty = false;
-      cs->cdm_compute_barrier = false;
+   cs->cdm_dirty = !full_tail_flush;
+   cs->cdm_compute_barrier = barrier && !full_tail_flush;
+   if (full_tail_flush)
       cs->head_flushed = true;
-   } else {
-      cs->cdm_dirty = true;
-      cs->cdm_compute_barrier = compute_barrier;
-   }
    cs->stats.flushes += barrier;
    cs->stats.cmds++;
    cs->stats.calls++;
@@ -895,10 +912,7 @@ hk_tess_batch_flush(struct hk_cmd_buffer *cmd)
          data += size;
       }
 
-      if (!hk_device_has_va_alias(dev))
-         hk_cdm_compute_barrier(dev, cs);
-      else
-         hk_cdm_cache_flush(dev, cs);
+      hk_cdm_compute_barrier(dev, cs);
       util_dynarray_clear(lane);
    }
 }

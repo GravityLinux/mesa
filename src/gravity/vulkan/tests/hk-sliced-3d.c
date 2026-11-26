@@ -235,11 +235,12 @@ check_view(struct hk_device *dev, VkExtent3D extent, unsigned levels, unsigned l
    unsigned depth = u_minify(extent.depth, level);
    unsigned slices = count == VK_REMAINING_3D_SLICES_EXT ? depth - offset : count;
    CHECK(s->vk.storage.z_slice_offset == offset && s->vk.storage.z_slice_count == slices);
-   CHECK(!memcmp(&f->planes[0].sampled, &s->planes[0].sampled, sizeof(f->planes[0].sampled)));
-   CHECK(!memcmp(&f->planes[0].ia, &s->planes[0].ia, sizeof(f->planes[0].ia)));
-   CHECK(!memcmp(&f->planes[0].background, &s->planes[0].background, sizeof(f->planes[0].background)));
-   CHECK(!memcmp(&f->planes[0].eot, &s->planes[0].eot, sizeof(f->planes[0].eot)));
-   CHECK(!memcmp(&f->planes[0].layered_eot, &s->planes[0].layered_eot, sizeof(f->planes[0].layered_eot)));
+   CHECK(!memcmp(&f->planes[0].apple9_sampled, &s->planes[0].apple9_sampled,
+                 sizeof(f->planes[0].apple9_sampled)));
+   CHECK(!memcmp(&f->planes[0].apple9_ia, &s->planes[0].apple9_ia,
+                 sizeof(f->planes[0].apple9_ia)));
+   CHECK(!memcmp(&f->apple9_render, &s->apple9_render, sizeof(f->apple9_render)));
+   CHECK(!memcmp(&f->apple9_eot, &s->apple9_eot, sizeof(f->apple9_eot)));
    struct hk_apple9_image_part full_sampled, sliced_sampled;
    get_descriptor(dev, full, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, &full_sampled);
    get_descriptor(dev, sliced, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, &sliced_sampled);
@@ -278,20 +279,14 @@ check_view(struct hk_device *dev, VkExtent3D extent, unsigned levels, unsigned l
       CHECK(desc.alias_3d.tile_h_el == layout->tilesize_el[level].height_el);
    }
    agx_unpack(NULL, &desc.pbe_sw, PBE, pbe);
-   agx_unpack(NULL, &s->planes[0].ro_storage, TEXTURE, native);
-   CHECK(native.depth == extent.depth);
    CHECK(pbe.level == (alias ? 0 : level));
    CHECK(pbe.layer_stride_sw == layout->layer_stride_B);
    CHECK(pbe.level_offset_sw == (alias ? 0 : layout->level_offsets_B[level]));
    CHECK(pbe.buffer == image.planes[0].addr + offset * (uint64_t)layout->layer_stride_B +
          (alias ? layout->level_offsets_B[level] : 0));
-   CHECK(native.address == pbe.buffer);
    uint64_t native_address;
    memcpy(&native_address, desc.texture + 8, 8);
    if (!linear_2d) {
-      uint8_t native_expected[AGX_APPLE9_TEXTURE_TABLE_STRIDE] = {0};
-      CHECK(agx_apple9_translate_texture(native_expected, &s->planes[0].ro_storage));
-      CHECK(!memcmp(desc.texture, native_expected, sizeof(native_expected)));
       /* Independently inspect the native depth bits: a Z-major image must retain
        * its full mip-tree depth even when only one slice is visible to storage. */
       CHECK(((native_address >> 46) & 0x7ff) + 1 == extent.depth);
@@ -307,7 +302,9 @@ check_view(struct hk_device *dev, VkExtent3D extent, unsigned levels, unsigned l
    CHECK(desc.extent[0] == w && desc.extent[1] == h &&
          desc.extent[2] == slices && desc.extent[3] == 1);
    if (!alias)
-      check_size(&f->planes[0].sampled, w, h, depth);
+      CHECK(f->planes[0].apple9_sampled.texture_info[0] == w &&
+            f->planes[0].apple9_sampled.texture_info[1] == h &&
+            f->planes[0].apple9_sampled.texture_info[2] == depth);
    enum pipe_format view_format = vk_format_to_pipe_format(vi.format);
    check_address(&desc.pbe_sw, view_format, 0, 0, 0,
       image.planes[0].addr + ail_get_layer_level_B(layout, offset, level));

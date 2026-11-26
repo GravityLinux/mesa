@@ -184,11 +184,12 @@ hk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
       }
    }
 
-   /* Sparse buffers use a read-only shadow of their backing memory. Devices
-    * without sparse residency never access it; in particular, rebinding a
-    * cached BO's shadow is rejected by the experimental Apple9 kernel.
+   /* Sparse buffers only use the read-only shadow VA when soft faults are
+    * disabled (hk_buffer_address_ro falls back to the primary VA under soft
+    * faults). Skip the redundant VM_BIND on soft-fault devices.
     */
    if (pdev->vk.supported_features.sparseResidencyBuffer &&
+       !agx_has_soft_fault(&dev->dev) &&
        !(mem->bo->flags & AGX_BO_LOW_VA)) {
       int ret = agx_bo_bind(&dev->dev, mem->bo,
                          agx_rw_addr_to_ro(&dev->dev, mem->bo->va->addr),
@@ -360,6 +361,8 @@ hk_va_bo_destroy(struct hk_device *dev, struct hk_va_bo *va_bo)
    util_dynarray_fini(&va_bo->other_ranges);
    if (va_bo->aliased)
       p_atomic_dec(&dev->va_alias_count);
+   if (va_bo->sparse_aliased)
+      p_atomic_dec(&dev->sparse_cdm_full_flush_count);
    simple_mtx_destroy(&va_bo->lock);
    free(va_bo);
 }
@@ -452,10 +455,16 @@ hk_va_ranges_remove_id(struct util_dynarray *ranges, uint64_t bind_id)
 }
 
 static void
-hk_va_bo_mark_aliased(struct hk_device *dev, struct hk_va_bo *va_bo)
+hk_va_bo_mark_aliased(struct hk_device *dev, struct hk_va_bo *va_bo, bool sparse)
 {
-   va_bo->aliased = true;
-   p_atomic_inc(&dev->va_alias_count);
+   if (!va_bo->aliased) {
+      va_bo->aliased = true;
+      p_atomic_inc(&dev->va_alias_count);
+   }
+   if ((sparse || va_bo->has_sparse_bind) && !va_bo->sparse_aliased) {
+      va_bo->sparse_aliased = true;
+      p_atomic_inc(&dev->sparse_cdm_full_flush_count);
+   }
    util_dynarray_fini(&va_bo->primary_ranges);
    util_dynarray_fini(&va_bo->other_ranges);
 }
@@ -476,9 +485,16 @@ hk_memory_record_va_bind(struct hk_device *dev, struct hk_device_memory *mem,
    const uint64_t start = mem_offset & ~127ull;
    const uint64_t end = align64(mem_offset + size, 128);
    const uint64_t va_base = gpu_addr - mem_offset;
+   const bool sparse_bind = (out_bind_id == NULL);
 
    simple_mtx_lock(&va_bo->lock);
+   if (sparse_bind)
+      va_bo->has_sparse_bind = true;
    if (va_bo->aliased) {
+      if (sparse_bind && !va_bo->sparse_aliased) {
+         va_bo->sparse_aliased = true;
+         p_atomic_inc(&dev->sparse_cdm_full_flush_count);
+      }
       simple_mtx_unlock(&va_bo->lock);
       return;
    }
@@ -494,7 +510,7 @@ hk_memory_record_va_bind(struct hk_device *dev, struct hk_device_memory *mem,
                                            va_base);
 
    if (aliased) {
-      hk_va_bo_mark_aliased(dev, va_bo);
+      hk_va_bo_mark_aliased(dev, va_bo, sparse_bind);
       simple_mtx_unlock(&va_bo->lock);
       return;
    }
@@ -534,7 +550,7 @@ hk_memory_record_va_bind(struct hk_device *dev, struct hk_device_memory *mem,
       }
       if (merged_idx == UINT32_MAX) {
          if (n >= HK_VA_MAX_SPARSE_RANGES) {
-            hk_va_bo_mark_aliased(dev, va_bo);
+            hk_va_bo_mark_aliased(dev, va_bo, true);
             simple_mtx_unlock(&va_bo->lock);
             return;
          }

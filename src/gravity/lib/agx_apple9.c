@@ -45,7 +45,7 @@ agx_apple9_translate_pbe(void *out, const struct agx_pbe_packed *state,
    unsigned descriptor_level = linear ? level : 0;
    uint64_t base = layer_base + layout->level_offsets_B[descriptor_level] -
                    layout->level_offsets_B[0];
-   if ((base & 15) || (base >> 44))
+   if ((base & 15) || (base >> 48))
       return false;
    uint64_t address = base >> 4;
    uint32_t stride = linear ? ail_get_linear_stride_B(layout, level) : 0;
@@ -166,7 +166,7 @@ apple9_compute_profile_valid(const struct agx_apple9_compute_profile *profile,
    const uint32_t resource_mask = BITFIELD_MASK(active);
    const uint32_t read_mask = profile->resource_read_mask;
    const uint32_t write_mask = profile->resource_write_mask;
-   if ((!write_mask && !profile->writes_global) || ((read_mask | write_mask) & ~resource_mask))
+   if ((read_mask | write_mask) & ~resource_mask)
       return false;
 
    uint64_t local_threads = 1;

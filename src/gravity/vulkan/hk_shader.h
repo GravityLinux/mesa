@@ -196,10 +196,6 @@ hk_tess_info_merge(struct hk_tess_info a, struct hk_tess_info b)
    return out;
 }
 
-/* Texture operations whose descriptors may change after binding, or be
- * partially bound, must read them at execution time on G16. */
-#define HK_APPLE9_TEX_DESCRIPTOR_HANDLE (1u << 30)
-
 /* On a nir_texop_lod_bias query: load the sampler's explicit-LOD nudge
  * instead of its LOD bias, see hk_lower_d3d_txl_rounding. */
 #define HK_TEX_TXL_NUDGE (1u << 29)

@@ -29,8 +29,6 @@ gravity_vk_files = files(
   'hk_descriptor_set.c',
   'hk_descriptor_set_layout.c',
   'hk_descriptor_set_layout.h',
-  'hk_descriptor_table.c',
-  'hk_descriptor_table.h',
   'hk_device.c',
   'hk_cpu_timing.c',
   'hk_device.h',

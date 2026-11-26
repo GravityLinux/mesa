@@ -443,6 +443,10 @@ static const nir_shader_compiler_options agx_nir_options = {
    .io_options = nir_io_always_interpolate_convergent_fs_inputs,
 };
 
+/* Unified Apple9 NIR compiler options shared between hk_get_nir_options() and
+ * the Apple9 backend passes so algebraic loops do not undo one another. */
+extern const nir_shader_compiler_options apple9_nir_options;
+
 /*
  * Return the standard sample positions, packed into a 32-bit word with fixed
  * point nibbles for each x/y component of the (at most 4) samples. This is

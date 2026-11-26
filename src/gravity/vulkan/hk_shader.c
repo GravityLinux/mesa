@@ -294,7 +294,7 @@ const nir_shader_compiler_options *
 hk_get_nir_options(struct vk_physical_device *vk_pdev, mesa_shader_stage stage,
                    UNUSED const struct vk_pipeline_robustness_state *rs)
 {
-   return &agx_nir_options;
+   return &apple9_nir_options;
 }
 
 static struct spirv_to_nir_options

@@ -42,6 +42,8 @@ struct hk_va_bo {
    uint32_t mem_refcnt;
    uint32_t obj_refcnt;
    bool aliased;
+   bool has_sparse_bind;
+   bool sparse_aliased;
 };
 
 struct hk_device_memory {

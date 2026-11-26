@@ -125,14 +125,15 @@ main(void)
       b.current = b_bytes + AGX_CDM_BARRIER_LENGTH;
       b.end_flush = flushless ? NULL : (uint32_t *)b_bytes;
       hk_cs_merge_cdm(&a, &b, dev);
-      CHECK(*(uint32_t *)a_bytes == (c == 0 ? 0x60000160 : full));
+      CHECK(*(uint32_t *)a_bytes ==
+            (c == 0 ? 0x60000160 : (va_alias ? 0x60000170 : full)));
       CHECK(a.end_flush == b.end_flush && a.current == b.current);
    }
    dev->dev.chip = AGX_CHIP_G16G;
    dev->va_alias_count = 0;
 
-   /* Inline COMPUTE -> COMPUTE barrier also keeps full flush when VA aliasing
-    * is active on the device.
+   /* Inline COMPUTE -> COMPUTE barrier emits 0x60000170 when VA aliasing
+    * is active on the device (leaving cdm_dirty set for non-shader consumers).
     */
    {
       uint8_t alias_bytes[4096] = {0};
@@ -149,9 +150,8 @@ main(void)
                           VK_ACCESS_2_SHADER_STORAGE_READ_BIT);
       CHECK(cmd->current_cs.cs == &alias_cs);
       CHECK(alias_cs.current == alias_bytes + AGX_CDM_BARRIER_LENGTH);
-      CHECK(*(uint32_t *)alias_bytes != 0x60000160 &&
-            *(uint32_t *)alias_bytes != 0);
-      CHECK(!alias_cs.cdm_dirty && !alias_cs.cdm_compute_barrier);
+      CHECK(*(uint32_t *)alias_bytes == 0x60000170);
+      CHECK(alias_cs.cdm_dirty && alias_cs.cdm_compute_barrier);
       dev->va_alias_count = 0;
       cmd->current_cs.cs = NULL;
    }

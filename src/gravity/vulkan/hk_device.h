@@ -21,7 +21,6 @@
 
 #include "hk_private.h"
 
-#include "hk_descriptor_table.h"
 #include "hk_queue.h"
 #include "hk_usc_heap.h"
 #include "vk_device.h"
@@ -46,30 +45,9 @@ struct hk_internal_shaders {
    struct hash_table *ht;
 };
 
-struct hk_rc_sampler {
-   struct agx_sampler_packed key;
-
-   /* Reference count for this hardware sampler, protected by the heap mutex */
-   uint16_t refcount;
-
-   /* Index of this hardware sampler in the hardware sampler heap */
-   uint16_t index;
-};
-
-struct hk_sampler_heap {
-   simple_mtx_t lock;
-
-   struct hk_descriptor_table table;
-
-   /* Map of agx_sampler_packed to hk_rc_sampler */
-   struct hash_table *ht;
-};
-
 struct hk_device {
    struct vk_device vk;
    struct agx_device dev;
-
-   struct hk_sampler_heap samplers;
 
    simple_mtx_t usc_heap_lock;
    struct hk_usc_heap usc_heap;
@@ -219,17 +197,26 @@ struct hk_device {
    struct hash_table_u64 *va_alias_bos;
    uint64_t next_va_bind_id;
    uint32_t va_alias_count;
-
    uint32_t perftest;
 
+   /* Active sparse residency / RO-shadow / sparse-rebind aliases requiring a
+    * full CDM flush (0x600fffff) rather than G16G's 0x60000170 drain. */
+   uint32_t sparse_cdm_full_flush_count;
 };
 
 VK_DEFINE_HANDLE_CASTS(hk_device, vk.base, VkDevice, VK_OBJECT_TYPE_DEVICE)
 
 static inline bool
+hk_device_needs_sparse_cdm_full_flush(const struct hk_device *dev)
+{
+   return unlikely(p_atomic_read(&dev->sparse_cdm_full_flush_count) > 0);
+}
+
+static inline bool
 hk_device_has_va_alias(const struct hk_device *dev)
 {
-   return unlikely(p_atomic_read(&dev->va_alias_count) > 0);
+   return unlikely(p_atomic_read(&dev->va_alias_count) > 0 ||
+                   p_atomic_read(&dev->sparse_cdm_full_flush_count) > 0);
 }
 
 /* Sparse resources shadow their pages read-only at sparse_ro_offset in the
@@ -257,13 +244,6 @@ hk_device_physical(struct hk_device *dev)
 
 VkResult hk_device_init_meta(struct hk_device *dev);
 void hk_device_finish_meta(struct hk_device *dev);
-
-/* index: HK_DESCRIPTOR_TABLE_ANY_INDEX, or the captured index to replay. */
-VkResult hk_sampler_heap_add(struct hk_device *dev,
-                             struct agx_sampler_packed desc, uint32_t index,
-                             struct hk_rc_sampler **out);
-
-void hk_sampler_heap_remove(struct hk_device *dev, struct hk_rc_sampler *rc);
 
 /* With soft faults, accesses to unmapped GPU pages read zero and drop
  * writes, which is strict sparse residency. Apple9 then leaves unbound
