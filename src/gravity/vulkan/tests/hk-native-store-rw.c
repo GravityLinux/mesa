@@ -2261,6 +2261,185 @@ test_l1i_loop_unroll_cap(void)
       ralloc_free(b.shader);
    }
 
+   /* Case 5: A heavy loop with li->force_unroll (indirect shader_temp array
+    * deref) or explicit nir_loop_control_unroll but NO indirect local-array
+    * deref (function_temp/shader_in/shader_out) stays capped by the 1,800-insn
+    * L1I budget instead of inheriting the indirect-local bypass. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                     &agx_nir_options,
+                                                     "cs_force_unroll_l1i_cap");
+      nir_function_impl *impl = nir_shader_get_entrypoint(b.shader);
+      nir_variable *idx = nir_local_variable_create(impl, glsl_uint_type(), "i");
+      nir_variable *acc = nir_local_variable_create(impl, glsl_vec4_type(), "acc");
+      nir_variable *sh_arr = nir_variable_create(
+         b.shader, nir_var_shader_temp, glsl_array_type(glsl_vec4_type(), 27, 0),
+         "sh_arr");
+      nir_store_var(&b, idx, nir_imm_int(&b, 0), 1);
+      nir_store_var(&b, acc, nir_imm_vec4(&b, 0, 0, 0, 0), 0xf);
+      nir_def *handle = nir_imm_int(&b, 0);
+      nir_loop *loop = nir_push_loop(&b);
+      loop->control = nir_loop_control_unroll;
+      {
+         nir_def *i = nir_load_var(&b, idx);
+         nir_break_if(&b, nir_uge_imm(&b, i, 27));
+         nir_def *sum = nir_load_var(&b, acc);
+         for (unsigned k = 0; k < 3; ++k) {
+            nir_def *coord = nir_vec4(&b, i, nir_imm_int(&b, k),
+                                      nir_imm_int(&b, 0), nir_imm_int(&b, 0));
+            nir_def *px = nir_bindless_image_load(
+               &b, 4, 32, handle, coord, nir_imm_int(&b, 0), nir_imm_int(&b, 0),
+               .image_dim = GLSL_SAMPLER_DIM_2D, .dest_type = nir_type_float32);
+            sum = nir_fadd(&b, sum, px);
+         }
+         nir_store_array_var(&b, sh_arr, i, sum, 0xf);
+         nir_store_var(&b, acc, sum, 0xf);
+         nir_store_var(&b, idx, nir_iadd_imm(&b, i, 1), 1);
+      }
+      nir_pop_loop(&b, NULL);
+      nir_store_global(&b, nir_load_array_var_imm(&b, sh_arr, 5),
+                       nir_imm_int64(&b, 0x80000), .write_mask = 0xf,
+                       .align_mul = 4);
+      NIR_PASS(_, b.shader, nir_lower_vars_to_ssa);
+      NIR_PASS(_, b.shader, nir_opt_copy_prop);
+      NIR_PASS(_, b.shader, nir_opt_dce);
+      CHECK(shader_loop_count(b.shader) == 1);
+      CHECK(!hk_apple9_opt_loop_unroll(b.shader));
+      CHECK(shader_loop_count(b.shader) == 1);
+      nir_loop *surviving = shader_nth_loop(b.shader, 0);
+      CHECK(surviving && surviving->control == nir_loop_control_unroll);
+      ralloc_free(b.shader);
+   }
+
+   /* Case 6: Pathological indirect function_temp loop exceeding the 4,096-insn
+    * indirect cap stays rolled instead of blowing out to 32,768 insns. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                     &agx_nir_options,
+                                                     "cs_indirect_huge_capped");
+      nir_function_impl *impl = nir_shader_get_entrypoint(b.shader);
+      nir_variable *idx = nir_local_variable_create(impl, glsl_uint_type(), "i");
+      nir_variable *arr = nir_local_variable_create(
+         impl, glsl_array_type(glsl_vec4_type(), 32, 0), "arr");
+      nir_store_var(&b, idx, nir_imm_int(&b, 0), 1);
+      nir_def *handle = nir_imm_int(&b, 0);
+      nir_push_loop(&b);
+      {
+         nir_def *i = nir_load_var(&b, idx);
+         nir_break_if(&b, nir_uge_imm(&b, i, 32));
+         nir_def *sum = nir_imm_vec4(&b, 0, 0, 0, 0);
+         for (unsigned k = 0; k < 6; ++k) {
+            nir_def *coord = nir_vec4(&b, i, nir_imm_int(&b, k),
+                                      nir_imm_int(&b, 0), nir_imm_int(&b, 0));
+            nir_def *px = nir_bindless_image_load(
+               &b, 4, 32, handle, coord, nir_imm_int(&b, 0), nir_imm_int(&b, 0),
+               .image_dim = GLSL_SAMPLER_DIM_2D, .dest_type = nir_type_float32);
+            sum = nir_fadd(&b, sum, px);
+         }
+         nir_store_array_var(&b, arr, i, sum, 0xf);
+         nir_store_var(&b, idx, nir_iadd_imm(&b, i, 1), 1);
+      }
+      nir_pop_loop(&b, NULL);
+      nir_store_global(&b, nir_load_array_var_imm(&b, arr, 5),
+                       nir_imm_int64(&b, 0x80000), .write_mask = 0xf,
+                       .align_mul = 4);
+      NIR_PASS(_, b.shader, nir_lower_vars_to_ssa);
+      NIR_PASS(_, b.shader, nir_opt_copy_prop);
+      NIR_PASS(_, b.shader, nir_opt_dce);
+      CHECK(shader_loop_count(b.shader) == 1);
+      CHECK(!hk_apple9_opt_loop_unroll(b.shader));
+      CHECK(shader_loop_count(b.shader) == 1);
+      ralloc_free(b.shader);
+   }
+
+   /* Case 7: Nested non-indirect loops account for accepted child expansion
+    * (child_added) in the same pass: with child_added included, the outer loop
+    * (8 * ~500 > 1,800) is capped rather than consuming ~350 of the 1,800-insn
+    * budget, leaving room for a following sibling loop (~960 added) to unroll
+    * in the very first hk_apple9_opt_loop_unroll() invocation. Without
+    * child_added, the outer loop would steal budget and block the sibling. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                     &agx_nir_options,
+                                                     "cs_nested_loop_l1i_cap");
+      nir_function_impl *impl = nir_shader_get_entrypoint(b.shader);
+      nir_variable *oi = nir_local_variable_create(impl, glsl_uint_type(), "oi");
+      nir_variable *ii = nir_local_variable_create(impl, glsl_uint_type(), "ii");
+      nir_variable *si = nir_local_variable_create(impl, glsl_uint_type(), "si");
+      nir_variable *acc = nir_local_variable_create(impl, glsl_vec4_type(), "acc");
+      nir_store_var(&b, oi, nir_imm_int(&b, 0), 1);
+      nir_store_var(&b, acc, nir_imm_vec4(&b, 0, 0, 0, 0), 0xf);
+      nir_def *handle = nir_imm_int(&b, 0);
+      nir_push_loop(&b);
+      {
+         nir_def *o = nir_load_var(&b, oi);
+         nir_break_if(&b, nir_uge_imm(&b, o, 8));
+         nir_store_var(&b, ii, nir_imm_int(&b, 0), 1);
+         nir_push_loop(&b);
+         {
+            nir_def *j = nir_load_var(&b, ii);
+            nir_break_if(&b, nir_uge_imm(&b, j, 16));
+            nir_def *coord = nir_vec4(&b, o, j, nir_imm_int(&b, 0),
+                                      nir_imm_int(&b, 0));
+            nir_def *px = nir_bindless_image_load(
+               &b, 4, 32, handle, coord, nir_imm_int(&b, 0), nir_imm_int(&b, 0),
+               .image_dim = GLSL_SAMPLER_DIM_2D, .dest_type = nir_type_float32);
+            nir_store_var(&b, acc, nir_fadd(&b, nir_load_var(&b, acc), px), 0xf);
+            nir_store_var(&b, ii, nir_iadd_imm(&b, j, 1), 1);
+         }
+         nir_pop_loop(&b, NULL);
+         /* Pad outer body (~20 est) so without child_added it fits in 1800
+          * (480 + 7*60 = 900) and leaves <900 for the sibling loop. */
+         nir_def *pad_coord = nir_vec4(&b, o, nir_imm_int(&b, 99),
+                                       nir_imm_int(&b, 0), nir_imm_int(&b, 0));
+         nir_def *pad_px = nir_bindless_image_load(
+            &b, 4, 32, handle, pad_coord, nir_imm_int(&b, 0), nir_imm_int(&b, 0),
+            .image_dim = GLSL_SAMPLER_DIM_2D, .dest_type = nir_type_float32);
+         nir_store_var(&b, acc, nir_fadd(&b, nir_load_var(&b, acc), pad_px), 0xf);
+         nir_store_var(&b, oi, nir_iadd_imm(&b, o, 1), 1);
+      }
+      nir_pop_loop(&b, NULL);
+
+      /* Following sibling loop (~1,050 added): fits only when the outer loop
+       * above is capped using child_added (est ~570 + 1,050 <= 1,800 vs
+       * uncapped ~1,000 + 1,050 > 1,800). */
+      nir_store_var(&b, si, nir_imm_int(&b, 0), 1);
+      nir_push_loop(&b);
+      {
+         nir_def *s = nir_load_var(&b, si);
+         nir_break_if(&b, nir_uge_imm(&b, s, 20));
+         nir_def *c0 = nir_vec4(&b, s, nir_imm_int(&b, 1),
+                                nir_imm_int(&b, 0), nir_imm_int(&b, 0));
+         nir_def *c1 = nir_vec4(&b, s, nir_imm_int(&b, 2),
+                                nir_imm_int(&b, 0), nir_imm_int(&b, 0));
+         nir_def *p0 = nir_bindless_image_load(
+            &b, 4, 32, handle, c0, nir_imm_int(&b, 0), nir_imm_int(&b, 0),
+            .image_dim = GLSL_SAMPLER_DIM_2D, .dest_type = nir_type_float32);
+         nir_def *p1 = nir_bindless_image_load(
+            &b, 4, 32, handle, c1, nir_imm_int(&b, 0), nir_imm_int(&b, 0),
+            .image_dim = GLSL_SAMPLER_DIM_2D, .dest_type = nir_type_float32);
+         nir_store_var(&b, acc, nir_fadd(&b, nir_load_var(&b, acc),
+                                         nir_fadd(&b, p0, p1)), 0xf);
+         nir_store_var(&b, si, nir_iadd_imm(&b, s, 1), 1);
+      }
+      nir_pop_loop(&b, NULL);
+
+      nir_store_global(&b, nir_load_var(&b, acc), nir_imm_int64(&b, 0x80000),
+                       .write_mask = 0xf, .align_mul = 4);
+      NIR_PASS(_, b.shader, nir_lower_vars_to_ssa);
+      NIR_PASS(_, b.shader, nir_opt_copy_prop);
+      NIR_PASS(_, b.shader, nir_opt_dce);
+      CHECK(shader_loop_count(b.shader) == 3);
+      /* First call must unroll BOTH the inner loop and the sibling loop
+       * (leaving only the capped outer loop = 1 loop remaining). */
+      CHECK(hk_apple9_opt_loop_unroll(b.shader));
+      CHECK(shader_loop_count(b.shader) == 1);
+      /* Second call must keep the outer loop rolled. */
+      CHECK(!hk_apple9_opt_loop_unroll(b.shader));
+      CHECK(shader_loop_count(b.shader) == 1);
+      ralloc_free(b.shader);
+   }
+
    puts("L1I-aware loop unroll cap: pass");
    return 0;
 }

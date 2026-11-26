@@ -4365,8 +4365,14 @@ hk_apple9_strip_unread_outputs(nir_shader *nir)
 /* G16G L1I cache is 16 KiB/core; crossing 16 KiB degrades real fragment
  * shader throughput by 8%-60%. Weight pre-lowering NIR ops by their post-
  * lowering Apple9 instruction count so ~1800 weighted instructions tracks
- * ~15 KiB of packed machine code (~8.5 B/insn). */
-#define HK_APPLE9_L1I_UNROLL_INSTR_BUDGET 1800u
+ * ~15 KiB of packed machine code (~8.5 B/insn).
+ *
+ * Loops with genuine indirect local-array derefs get a wider budget (4096
+ * weighted instructions) so small/medium local arrays still promote to SSA
+ * instead of spilling to scratch memory, while preventing massive PBR/matmul
+ * loops from blowing 4x-8x past L1I. */
+#define HK_APPLE9_L1I_UNROLL_INSTR_BUDGET          1800u
+#define HK_APPLE9_L1I_INDIRECT_UNROLL_INSTR_BUDGET 4096u
 
 static unsigned
 hk_nir_intrinsic_est_instrs(const nir_intrinsic_instr *intr)
@@ -4513,42 +4519,92 @@ hk_get_l1i_tag_var(struct hk_l1i_unroll_tags *tags, nir_loop_control control)
 
 static void
 hk_collect_l1i_unroll_caps(const nir_shader *nir, struct exec_list *cf_list,
-                           unsigned *est_instrs,
+                           unsigned *est_instrs, unsigned *indirect_est_instrs,
                            struct hk_l1i_unroll_tags *tags, bool persistent)
 {
-   const unsigned max_iter = nir->options->max_unroll_iterations;
+   const unsigned max_iter =
+      MAX2(nir->options->max_unroll_iterations,
+           MAX2(nir->options->max_unroll_iterations_aggressive,
+                nir->options->max_unroll_iterations_fp64));
    foreach_list_typed(nir_cf_node, node, node, cf_list) {
       switch (node->type) {
       case nir_cf_node_if: {
          nir_if *nif = nir_cf_node_as_if(node);
-         hk_collect_l1i_unroll_caps(nir, &nif->then_list, est_instrs, tags,
-                                    persistent);
-         hk_collect_l1i_unroll_caps(nir, &nif->else_list, est_instrs, tags,
-                                    persistent);
+         hk_collect_l1i_unroll_caps(nir, &nif->then_list, est_instrs,
+                                    indirect_est_instrs, tags, persistent);
+         hk_collect_l1i_unroll_caps(nir, &nif->else_list, est_instrs,
+                                    indirect_est_instrs, tags, persistent);
          break;
       }
       case nir_cf_node_loop: {
          nir_loop *loop = nir_cf_node_as_loop(node);
-         hk_collect_l1i_unroll_caps(nir, &loop->body, est_instrs, tags,
-                                    persistent);
+         const unsigned child_indirect_before = *indirect_est_instrs;
+         hk_collect_l1i_unroll_caps(nir, &loop->body, est_instrs,
+                                    indirect_est_instrs, tags, persistent);
+         const uint64_t child_added =
+            *indirect_est_instrs - child_indirect_before;
          const nir_loop_control orig_control = loop->control;
          if (orig_control == nir_loop_control_dont_unroll || !loop->info)
             break;
          const nir_loop_info *li = loop->info;
          unsigned trip_count =
             li->max_trip_count ? li->max_trip_count : li->guessed_trip_count;
-         if (li->force_unroll || trip_count <= 1 || li->instr_cost == 0)
+         if (trip_count <= 1 || li->instr_cost == 0)
             break;
          if (orig_control != nir_loop_control_unroll &&
              max_iter && trip_count > max_iter)
             break;
-         if (hk_loop_has_indirect_local_deref(&loop->body))
+         /* On the non-persistent pass, skip cost-ineligible loops that NIR
+          * itself will not unroll so they never steal budget from eligible
+          * sibling loops in either the regular or indirect-local path. */
+         const bool nir_cost_ineligible =
+            orig_control != nir_loop_control_unroll &&
+            !(li->force_unroll && !li->guessed_trip_count) &&
+            (uint64_t)li->instr_cost * trip_count > (uint64_t)max_iter * 26u;
+         if (nir_cost_ineligible && !persistent)
             break;
+         const bool indirect_local =
+            hk_loop_has_indirect_local_deref(&loop->body);
          /* Estimate scalarized post-lowering body cost so pre-scalarization
           * vector/image loops do not underestimate post-unroll code size. */
          unsigned body_est =
             MAX2(li->instr_cost, hk_cf_list_est_instrs(&loop->body));
-         uint64_t added = (uint64_t)body_est * (trip_count - 1);
+         const uint64_t eff_body = (uint64_t)body_est + child_added;
+         if (indirect_local) {
+            /* Let genuine indirect local-array loops unroll past the normal
+             * L1I cap without stealing the 1,800-instr L1I budget from regular
+             * sibling loops, while capping pathological loops (including
+             * accepted descendant unroll expansion) at
+             * HK_APPLE9_L1I_INDIRECT_UNROLL_INSTR_BUDGET estimated
+             * instructions so huge loops fall back to scratch rather than
+             * thrashing L1I 4x-8x. */
+            const uint64_t added =
+               (eff_body > HK_APPLE9_L1I_INDIRECT_UNROLL_INSTR_BUDGET)
+                  ? (HK_APPLE9_L1I_INDIRECT_UNROLL_INSTR_BUDGET + 1u)
+                  : eff_body * (trip_count - 1);
+            if ((uint64_t)*indirect_est_instrs + added >
+                HK_APPLE9_L1I_INDIRECT_UNROLL_INSTR_BUDGET) {
+               if (!persistent && tags) {
+                  nir_variable *tag_var = hk_get_l1i_tag_var(tags, orig_control);
+                  if (!tag_var)
+                     break;
+                  nir_builder b =
+                     nir_builder_at(nir_after_phis(nir_loop_first_block(loop)));
+                  nir_load_var(&b, tag_var);
+               }
+               loop->control = nir_loop_control_dont_unroll;
+            } else {
+               *indirect_est_instrs += (unsigned)added;
+            }
+            break;
+         }
+         /* Non-indirect-local loops (including li->force_unroll hints without
+          * indirect local-array derefs) stay subject to the 16 KiB L1I budget,
+          * accounting for accepted descendant unroll expansion in eff_body. */
+         const uint64_t added =
+            (eff_body > HK_APPLE9_L1I_UNROLL_INSTR_BUDGET)
+               ? (HK_APPLE9_L1I_UNROLL_INSTR_BUDGET + 1u)
+               : eff_body * (trip_count - 1);
          if ((uint64_t)*est_instrs + added > HK_APPLE9_L1I_UNROLL_INSTR_BUDGET) {
             if (!persistent && tags) {
                /* Tag the loop's first block with a temporary load of a fresh
@@ -4565,6 +4621,14 @@ hk_collect_l1i_unroll_caps(const nir_shader *nir, struct exec_list *cf_list,
             loop->control = nir_loop_control_dont_unroll;
          } else {
             *est_instrs += (unsigned)added;
+            const uint64_t ind_added =
+               (eff_body > HK_APPLE9_L1I_INDIRECT_UNROLL_INSTR_BUDGET)
+                  ? (HK_APPLE9_L1I_INDIRECT_UNROLL_INSTR_BUDGET + 1u)
+                  : eff_body * (trip_count - 1);
+            const uint64_t next_ind =
+               (uint64_t)*indirect_est_instrs + ind_added;
+            *indirect_est_instrs =
+               (next_ind > UINT32_MAX) ? UINT32_MAX : (unsigned)next_ind;
          }
          break;
       }
@@ -4583,7 +4647,9 @@ hk_apple9_cap_loop_unroll_l1i(nir_shader *nir)
       nir_metadata_require(impl, nir_metadata_loop_analysis, indirect_mask,
                            (int)force_sampler);
       unsigned est = hk_cf_list_est_instrs(&impl->body);
-      hk_collect_l1i_unroll_caps(nir, &impl->body, &est, NULL, true);
+      unsigned indirect_est = est;
+      hk_collect_l1i_unroll_caps(nir, &impl->body, &est, &indirect_est, NULL,
+                                 true);
    }
 }
 
@@ -4652,8 +4718,10 @@ hk_apple9_opt_loop_unroll(nir_shader *nir)
       nir_metadata_require(impl, nir_metadata_loop_analysis, indirect_mask,
                            (int)force_sampler);
       unsigned est = hk_cf_list_est_instrs(&impl->body);
+      unsigned indirect_est = est;
       struct hk_l1i_unroll_tags tags = {.impl = impl};
-      hk_collect_l1i_unroll_caps(nir, &impl->body, &est, &tags, false);
+      hk_collect_l1i_unroll_caps(nir, &impl->body, &est, &indirect_est, &tags,
+                                 false);
       if (tags.none_var || tags.unroll_var) {
          struct hk_l1i_unroll_tags *slot =
             util_dynarray_grow(&impl_tags, struct hk_l1i_unroll_tags, 1);
