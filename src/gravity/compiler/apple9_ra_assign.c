@@ -786,7 +786,7 @@ a9_calc_gpr_demand(const struct agx_apple9_vir_program *program,
          if (ins->dest != AGX_APPLE9_VREG_INVALID && ins->dest_components > 0 &&
              !a9_is_pub_val(program, ins->dest) &&
              !apple9_ra_value_is_mem(spill, ins->dest)) {
-            insn_need += util_next_power_of_two(ins->dest_components);
+            insn_need += ins->dest_components;
          }
 
          if (ins->op == AGX_APPLE9_VIR_SPLIT) {
@@ -827,7 +827,7 @@ a9_calc_gpr_demand(const struct agx_apple9_vir_program *program,
             if (dup)
                continue;
             unsigned sw = (def_w && sv < vcount) ? def_w[sv] : 1u;
-            insn_need += util_next_power_of_two(sw);
+            insn_need += sw;
             if (agx_apple9_vir_src_killed(ins, s))
                late_kill += 1;
          }
@@ -842,7 +842,7 @@ a9_calc_gpr_demand(const struct agx_apple9_vir_program *program,
                   dup |= (program->live_out[p] == sv);
                if (!dup) {
                   unsigned sw = (def_w && sv < vcount) ? def_w[sv] : 1u;
-                  insn_need += util_next_power_of_two(sw);
+                  insn_need += sw;
                }
             }
          }

@@ -609,7 +609,7 @@ apple9_ra_spill_calc_gpr_demand(const struct agx_apple9_vir_program *program,
       unsigned pressure = 0;
       unsigned v;
       BITSET_FOREACH_SET(v, live, n)
-         pressure += util_next_power_of_two(widths[v]);
+         pressure += widths[v];
       peak = MAX2(peak, pressure);
 
       for (struct agx_apple9_vir_instr *I = agx_apple9_block_last_instr(b); I;
@@ -625,7 +625,7 @@ apple9_ra_spill_calc_gpr_demand(const struct agx_apple9_vir_program *program,
             uint32_t dv = dests[d];
             if (apple9_ra_value_is_mem(state, dv))
                continue;
-            unsigned sz = util_next_power_of_two(widths[dv]);
+            unsigned sz = widths[dv];
             defs += sz;
             if (BITSET_TEST(live, dv)) {
                BITSET_CLEAR(live, dv);
@@ -639,7 +639,7 @@ apple9_ra_spill_calc_gpr_demand(const struct agx_apple9_vir_program *program,
                if (sv < n && !BITSET_TEST(is_pub, sv) &&
                    !apple9_ra_value_is_mem(state, sv) && !BITSET_TEST(live, sv)) {
                   BITSET_SET(live, sv);
-                  pressure += util_next_power_of_two(widths[sv]);
+                  pressure += widths[sv];
                }
             }
          } else {
@@ -649,7 +649,7 @@ apple9_ra_spill_calc_gpr_demand(const struct agx_apple9_vir_program *program,
                if (sv < n && !BITSET_TEST(is_pub, sv) &&
                    !apple9_ra_value_is_mem(state, sv) && !BITSET_TEST(live, sv)) {
                   BITSET_SET(live, sv);
-                  pressure += util_next_power_of_two(widths[sv]);
+                  pressure += widths[sv];
                }
             }
          }
@@ -870,7 +870,7 @@ spill_block(struct spill_ctx *ctx, const struct agx_apple9_block *block)
 static inline unsigned
 node_size(const struct spill_ctx *ctx, unsigned node)
 {
-   return util_next_power_of_two(ctx->widths[node]);
+   return ctx->widths[node];
 }
 
 /* -------------------------------------------------------------------------
@@ -956,7 +956,7 @@ find_apple9_remat(struct agx_apple9_vir_program *program,
            I; I = agx_apple9_instr_next(I)) {
          if (can_remat_leaf(I, is_pub, n)) {
             cost[I->dest] = 1;
-            peak[I->dest] = util_next_power_of_two(widths[I->dest]);
+            peak[I->dest] = widths[I->dest];
          }
       }
    }
@@ -989,11 +989,11 @@ find_apple9_remat(struct agx_apple9_vir_program *program,
                chain_uniform |= uses_uniform[sv];
                total += cost[sv];
                demand = MAX2(demand, held + peak[sv]);
-               held += util_next_power_of_two(widths[sv]);
+               held += widths[sv];
             }
 
             if (total <= 4 && (!chain_uniform || allow_uniform_remat)) {
-               unsigned width = util_next_power_of_two(widths[I->dest]);
+               unsigned width = widths[I->dest];
                demand = MAX2(demand, held + width);
                if (demand - width > max_extra)
                   continue;
@@ -2543,7 +2543,7 @@ apple9_ra_spill(struct agx_apple9_vir_program *program,
          uint32_t dests[8];
          unsigned nd = vir_instr_dests(I, is_pub, direct_lanes, n, dests);
          for (unsigned d = 0; d < nd; ++d)
-            needed += util_next_power_of_two(widths[dests[d]]);
+            needed += widths[dests[d]];
 
          if (I->op == AGX_APPLE9_VIR_ABI_RETURN) {
             for (unsigned j = 0; j < program->live_out_count; ++j) {
@@ -2554,7 +2554,7 @@ apple9_ra_spill(struct agx_apple9_vir_program *program,
                for (unsigned prev = 0; prev < j; ++prev)
                   dup |= (program->live_out[prev] == sv);
                if (!dup)
-                  needed += util_next_power_of_two(widths[sv]);
+                  needed += widths[sv];
             }
          } else {
             unsigned nr_srcs = agx_apple9_vir_nr_srcs(I);
@@ -2566,7 +2566,7 @@ apple9_ra_spill(struct agx_apple9_vir_program *program,
                for (unsigned prev = 0; prev < s; ++prev)
                   dup |= (agx_apple9_vir_src(I, prev) == sv);
                if (!dup)
-                  needed += util_next_power_of_two(widths[sv]);
+                  needed += widths[sv];
             }
          }
          minimum = MAX2(minimum, needed);

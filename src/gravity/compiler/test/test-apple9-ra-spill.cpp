@@ -277,7 +277,8 @@ TEST(Apple9RaSpill, MultiWordTupleSpillCollectSplit)
    verify_vir_ssa_and_classes(&p, &state);
    EXPECT_LE(apple9_ra_spill_calc_gpr_demand(&p, &state), 10u);
 
-   /* Verify multi-word tuple spills retained their width and aligned slots. */
+   /* Verify multi-word tuple spills retained their exact width and contiguous
+    * 1-word-aligned slots (no power-of-two inflation). */
    bool saw_tuple_mem = false;
    std::vector<uint32_t> mem_slot(p.value_count, UINT32_MAX);
    unsigned frame_words = 0;
@@ -287,10 +288,9 @@ TEST(Apple9RaSpill, MultiWordTupleSpillCollectSplit)
       if (!apple9_ra_value_is_mem(&state, v))
          continue;
       unsigned w = apple9_ra_value_width(&state, v);
-      unsigned pot = util_next_power_of_two(w);
       ASSERT_NE(mem_slot[v], UINT32_MAX);
-      EXPECT_EQ(mem_slot[v] % pot, 0u)
-         << "Misaligned spill slot " << mem_slot[v] << " for width " << w;
+      for (unsigned c = 1; c < w && v + c < p.value_count; ++c)
+         EXPECT_EQ(mem_slot[v + c], mem_slot[v] + c);
       if (w > 1)
          saw_tuple_mem = true;
    }
@@ -1626,6 +1626,101 @@ TEST(Apple9RaSpill, PredefinedEntryInputsSpillCleanly)
          EXPECT_TRUE(res.has_spills);
       }
 
+      agx_apple9_vir_finish(&p);
+   }
+}
+
+TEST(Apple9RaSpill, Vec3TuplesPackWithoutPowerOfTwoInflation)
+{
+   /* 3 simultaneous live vec3 DEVICE_LOADs + 1 index + 3-wide SPLIT dest = 13
+    * GPRs exact (previously POT-inflated to 3*4 + 1 + 3 = 16 GPRs). Verify:
+    *   1. With k = 13 GPRs, 0 spills occur and exact demand == 13.
+    *   2. With k = 10 GPRs (forcing vec3 spills), spilled vec3s occupy exact
+    *      3-word contiguous scratch slots without POT 4-word padding. */
+   const agx_apple9_device_load_contract contract = {
+      .index_kind = AGX_APPLE9_DEVICE_LOAD_INDEX_RETAINED_GPR,
+      .flags = 0,
+      .raw_token = AGX_APPLE9_DEVICE_LOAD_TOKEN_1100,
+   };
+
+   for (unsigned avail_k : {13u, 10u}) {
+      SCOPED_TRACE(avail_k);
+      agx_apple9_vir_program p;
+      agx_apple9_vir_init(&p);
+      nir_block nb;
+      agx_apple9_block *b0 = make_cfg_block(&p, &nb);
+      agx_apple9_block_begin(&p, b0);
+
+      uint32_t idx = agx_apple9_vir_input(&p, 0);
+      uint32_t v0 = agx_apple9_vir_emit_device_load_vector(&p, 0, idx, 3, &contract);
+      uint32_t v1 = agx_apple9_vir_emit_device_load_vector(&p, 1, idx, 3, &contract);
+      uint32_t v2 = agx_apple9_vir_emit_device_load_vector(&p, 2, idx, 3, &contract);
+      ASSERT_NE(v0, AGX_APPLE9_VREG_INVALID);
+      ASSERT_NE(v1, AGX_APPLE9_VREG_INVALID);
+      ASSERT_NE(v2, AGX_APPLE9_VREG_INVALID);
+
+      /* Consume all 3 vec3 tuples after all 3 are defined so all 3 overlap. */
+      uint32_t s0 = agx_apple9_vir_emit_split(&p, v0, 3);
+      uint32_t s1 = agx_apple9_vir_emit_split(&p, v1, 3);
+      uint32_t s2 = agx_apple9_vir_emit_split(&p, v2, 3);
+      uint32_t acc = emit_iadd(&p, s0, s1);
+      acc = emit_iadd(&p, acc, s2);
+      acc = emit_iadd(&p, acc, emit_iadd(&p, s0 + 1, s1 + 1));
+      acc = emit_iadd(&p, acc, emit_iadd(&p, s2 + 1, s0 + 2));
+      acc = emit_iadd(&p, acc, emit_iadd(&p, s1 + 2, s2 + 2));
+      acc = emit_iadd(&p, acc, idx);
+      agx_apple9_vir_add_live_out(&p, acc);
+
+      apple9_ra_spill_state state;
+      apple9_ra_spill_state_init(&state);
+      apple9_ra_spill_options opts = apple9_ra_spill_default_options();
+      opts.max_gprs = avail_k + APPLE9_RA_SPILL_RESERVED_GPRS;
+      ASSERT_TRUE(apple9_ra_spill(&p, &state, &opts));
+      verify_vir_ssa_and_classes(&p, &state);
+      EXPECT_LE(apple9_ra_spill_calc_gpr_demand(&p, &state), avail_k);
+
+      if (avail_k == 13u) {
+         EXPECT_FALSE(state.has_spills);
+      } else {
+         EXPECT_TRUE(state.has_spills);
+         std::vector<uint32_t> mem_slot(p.value_count, UINT32_MAX);
+         unsigned frame_words = 0;
+         ASSERT_TRUE(apple9_ra_spill_coalesce_color(&p, &state, mem_slot.data(),
+                                                    &frame_words));
+         /* 2 spilled vec3s = 6 words (not 8 under POT 4-word inflation). */
+         EXPECT_EQ(frame_words, 6u);
+      }
+
+      apple9_ra_spill_state_finish(&state);
+      agx_apple9_vir_finish(&p);
+   }
+
+   /* Also verify full end-to-end native RA allocation packs vec3s tightly. */
+   {
+      agx_apple9_vir_program p;
+      agx_apple9_vir_init(&p);
+      agx_apple9_block *blk = agx_apple9_block_create(&p);
+      agx_apple9_block_begin(&p, blk);
+      uint32_t idx = agx_apple9_vir_input(&p, 0);
+      uint32_t v0 = agx_apple9_vir_emit_device_load_vector(&p, 0, idx, 3, &contract);
+      uint32_t v1 = agx_apple9_vir_emit_device_load_vector(&p, 1, idx, 3, &contract);
+      uint32_t s0 = agx_apple9_vir_emit_split(&p, v0, 3);
+      uint32_t s1 = agx_apple9_vir_emit_split(&p, v1, 3);
+      uint32_t out3[3] = {
+         emit_iadd(&p, s0, s1),
+         emit_iadd(&p, s0 + 1, s1 + 1),
+         emit_iadd(&p, s0 + 2, s1 + 2),
+      };
+      ASSERT_TRUE(agx_apple9_vir_emit_device_store(&p, 2, idx, out3, 3, 32));
+      ASSERT_TRUE(agx_apple9_vir_build_logical_cfg(&p));
+      apple9_ra_assign_options aopts = apple9_ra_assign_default_options();
+      aopts.validate = true;
+      apple9_ra_assign_result res = {};
+      ASSERT_TRUE(apple9_ra_allocate_native(&p, &aopts, &res))
+         << (res.error ? res.error : "");
+      EXPECT_FALSE(res.has_spills);
+      /* 1 idx + 2 vec3 loads + vec3 store tuple <= 10 GPRs (odd starts allowed). */
+      EXPECT_LE(res.peak_live_gprs, 10u);
       agx_apple9_vir_finish(&p);
    }
 }

@@ -185,7 +185,7 @@ apple9_ra_spill_coalesce_prepare(const struct agx_apple9_vir_program *program,
                   : 0u;
             unsigned w = MAX2(apple9_ra_value_width(state, v),
                               (unsigned)I->dest_components);
-            g->width[idx] = (uint8_t)util_next_power_of_two(w);
+            g->width[idx] = (uint8_t)w;
             ++idx;
          }
       }
@@ -405,9 +405,11 @@ dsatur_color_groups(struct apple9_ra_spill_interference *g, void *memctx,
 
       BITSET_WORD *used = blocked + (size_t)best * color_stride;
       unsigned width = g->width[representative[best]];
-      unsigned first_aligned = ALIGN_POT(base_words, width) - base_words;
+      /* SAVE/FILL and scalar PRIVATE_LOAD/STORE address 32-bit scratch words
+       * at 1-word granularity, so multi-word tuples (e.g. vec3) pack densely
+       * without power-of-two padding or alignment waste. */
       unsigned rel;
-      for (rel = first_aligned; rel + width <= span; rel += width) {
+      for (rel = 0; rel + width <= span; ++rel) {
          if (!BITSET_TEST_COUNT(used, rel, width))
             break;
       }
@@ -562,13 +564,11 @@ apple9_ra_spill_coalesce_color(const struct agx_apple9_vir_program *program,
             any_mem = true;
             unsigned raw_w = MAX2((unsigned)I->dest_components,
                                   apple9_ra_value_width(state, v));
-            unsigned w = util_next_power_of_two(raw_w);
-            cursor = ALIGN_POT(cursor, w);
-            if (cursor + w > max_words)
+            if (cursor + raw_w > max_words)
                return false;
             for (unsigned c = 0; c < raw_w && v + c < program->value_count; ++c)
                mem_slot[v + c] = cursor + c;
-            cursor += w;
+            cursor += raw_w;
          }
       }
       *frame_words = any_mem ? cursor : 0u;
