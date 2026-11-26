@@ -5122,8 +5122,7 @@ apple9_emit_graphics_output(struct apple9_dag_lower *lower,
       /* Export publications stay live until completion, so a value stored to
        * several UVS slots (a clip distance's varying and rasterizer copies)
        * publishes once. UVS transport is untyped: IOR(v, v) packs to 4B MOV4
-       * on slot 1 and still allows fold_alu_exports() to fuse preceding
-       * float/logic ALU directly into FLOAT2_EXPORT / LOGIC_EXPORT. */
+       * on slot 1. */
       uint32_t exported = AGX_APPLE9_VREG_INVALID;
       for (unsigned m = 0; lower->share_exports && m < lower->cache.export_memo_count; ++m) {
          if (lower->cache.export_memo[m].value == values[k])
@@ -7177,208 +7176,6 @@ apple9_mem_vectorize_cb(unsigned align_mul, unsigned align_offset,
                                num_components, hole_size, low, high, data);
 }
 
-struct apple9_sign_flip_cand {
-   nir_alu_instr *bcsel;
-   nir_scalar cond;
-   bool flip_when_true;
-   bool cond_was_inot;
-   nir_scalar val;
-   bool exact_neg;
-   nir_alu_instr *fmul;
-   nir_scalar mul_a;
-   nir_scalar mul_b;
-};
-
-static bool
-apple9_match_fneg_of(nir_scalar maybe_neg, nir_scalar base, bool *exact_out)
-{
-   if (!nir_scalar_is_alu(maybe_neg))
-      return false;
-   nir_alu_instr *alu = nir_def_as_alu(maybe_neg.def);
-   if (alu->op == nir_op_fneg) {
-      nir_scalar s0 = nir_scalar_chase_alu_src(maybe_neg, 0);
-      if (nir_scalar_equal(s0, base)) {
-         *exact_out = (alu->fp_math_ctrl & nir_fp_exact) != 0;
-         return true;
-      }
-   } else if (alu->op == nir_op_ixor) {
-      nir_scalar s0 = nir_scalar_chase_alu_src(maybe_neg, 0);
-      nir_scalar s1 = nir_scalar_chase_alu_src(maybe_neg, 1);
-      if (nir_scalar_is_const(s1) && nir_scalar_as_uint(s1) == 0x80000000u &&
-          nir_scalar_equal(s0, base)) {
-         *exact_out = false;
-         return true;
-      }
-      if (nir_scalar_is_const(s0) && nir_scalar_as_uint(s0) == 0x80000000u &&
-          nir_scalar_equal(s1, base)) {
-         *exact_out = false;
-         return true;
-      }
-   }
-   return false;
-}
-
-static bool
-apple9_fmul_used_only_by_sign_flip(nir_alu_instr *fmul, nir_alu_instr *bcsel,
-                                   nir_def *neg_def)
-{
-   nir_foreach_use_including_if(src, &fmul->def) {
-      if (nir_src_is_if(src))
-         return false;
-      nir_instr *parent = nir_src_use_instr(src);
-      if (parent == &bcsel->instr)
-         continue;
-      if (neg_def && parent == nir_def_instr(neg_def))
-         continue;
-      return false;
-   }
-   return true;
-}
-
-/* Fold repeated conditional IEEE-754 sign flips (e.g., gl_FrontFacing normal
- * flips: bcsel(!ff, -n.c, n.c) across x/y/z) into a single shared sign-mask
- * select + bitwise IXOR — and when multiple flips multiply by a shared scalar
- * factor (e.g. inv_len from normalization), flip the shared factor once! */
-static bool
-apple9_opt_cond_sign_flip(nir_shader *nir)
-{
-   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
-   struct util_dynarray cands;
-   util_dynarray_init(&cands, NULL);
-
-   nir_foreach_block(block, impl) {
-      nir_foreach_instr(instr, block) {
-         if (instr->type != nir_instr_type_alu)
-            continue;
-         nir_alu_instr *alu = nir_instr_as_alu(instr);
-         if (alu->op != nir_op_bcsel || alu->def.num_components != 1 ||
-             alu->def.bit_size != 32)
-            continue;
-         nir_scalar cond = nir_get_scalar(alu->src[0].src.ssa,
-                                          alu->src[0].swizzle[0]);
-         if (cond.def->bit_size != 1)
-            continue;
-         nir_scalar s1 = nir_get_scalar(alu->src[1].src.ssa,
-                                        alu->src[1].swizzle[0]);
-         nir_scalar s2 = nir_get_scalar(alu->src[2].src.ssa,
-                                        alu->src[2].swizzle[0]);
-         bool flip_when_true = false;
-         bool exact_neg = false;
-         nir_scalar base;
-         nir_def *neg_def = NULL;
-         if (apple9_match_fneg_of(s1, s2, &exact_neg)) {
-            flip_when_true = true;
-            base = s2;
-            neg_def = s1.def;
-         } else if (apple9_match_fneg_of(s2, s1, &exact_neg)) {
-            flip_when_true = false;
-            base = s1;
-            neg_def = s2.def;
-         } else {
-            continue;
-         }
-
-         bool cond_was_inot = false;
-         if (nir_scalar_is_alu(cond) &&
-             nir_def_as_alu(cond.def)->op == nir_op_inot) {
-            cond = nir_scalar_chase_alu_src(cond, 0);
-            flip_when_true = !flip_when_true;
-            cond_was_inot = true;
-         }
-
-         nir_alu_instr *fmul = NULL;
-         nir_scalar mul_a = {0}, mul_b = {0};
-         if (!exact_neg && nir_scalar_is_alu(base)) {
-            nir_alu_instr *ba = nir_def_as_alu(base.def);
-            if (ba->op == nir_op_fmul && ba->def.num_components == 1 &&
-                ba->def.bit_size == 32 &&
-                !(ba->fp_math_ctrl & (nir_fp_exact | nir_fp_preserve_nan)) &&
-                apple9_fmul_used_only_by_sign_flip(ba, alu, neg_def)) {
-               fmul = ba;
-               mul_a = nir_scalar_chase_alu_src(base, 0);
-               mul_b = nir_scalar_chase_alu_src(base, 1);
-            }
-         }
-
-         struct apple9_sign_flip_cand cand = {
-            .bcsel = alu,
-            .cond = cond,
-            .flip_when_true = flip_when_true,
-            .cond_was_inot = cond_was_inot,
-            .val = base,
-            .exact_neg = exact_neg,
-            .fmul = fmul,
-            .mul_a = mul_a,
-            .mul_b = mul_b,
-         };
-         util_dynarray_append(&cands, cand);
-      }
-   }
-
-   unsigned n = util_dynarray_num_elements(&cands, struct apple9_sign_flip_cand);
-   if (n == 0) {
-      util_dynarray_fini(&cands);
-      return false;
-   }
-
-   struct apple9_sign_flip_cand *arr = util_dynarray_begin(&cands);
-   nir_builder b = nir_builder_create(impl);
-   bool progress = false;
-
-   /* Process candidates in reverse definition order so downstream consumers are
-    * rewritten while upstream bcsel definitions are still live; replacing an
-    * upstream bcsel then updates every rewritten consumer via nir_def_replace. */
-   for (unsigned i = n; i-- > 0;) {
-      unsigned same_cond = 0;
-      unsigned share_a = 0, share_b = 0;
-      for (unsigned j = 0; j < n; ++j) {
-         if (nir_scalar_equal(arr[i].cond, arr[j].cond) &&
-             arr[i].flip_when_true == arr[j].flip_when_true) {
-            same_cond++;
-            if (arr[i].fmul && arr[j].fmul) {
-               if (nir_scalar_equal(arr[i].mul_a, arr[j].mul_a) ||
-                   nir_scalar_equal(arr[i].mul_a, arr[j].mul_b))
-                  share_a++;
-               if (nir_scalar_equal(arr[i].mul_b, arr[j].mul_a) ||
-                   nir_scalar_equal(arr[i].mul_b, arr[j].mul_b))
-                  share_b++;
-            }
-         }
-      }
-      if (same_cond < 2 && !arr[i].cond_was_inot)
-         continue;
-
-      b.cursor = nir_before_instr(&arr[i].bcsel->instr);
-      nir_def *cond_def = nir_mov_scalar(&b, arr[i].cond);
-      nir_def *sign_bit = nir_imm_int(&b, 0x80000000u);
-      nir_def *zero = nir_imm_int(&b, 0u);
-      nir_def *mask = arr[i].flip_when_true
-                         ? nir_bcsel(&b, cond_def, sign_bit, zero)
-                         : nir_bcsel(&b, cond_def, zero, sign_bit);
-
-      nir_def *res;
-      if (arr[i].fmul && (share_a >= 2 || share_b >= 2)) {
-         nir_scalar shared = share_a >= share_b ? arr[i].mul_a : arr[i].mul_b;
-         nir_scalar other = share_a >= share_b ? arr[i].mul_b : arr[i].mul_a;
-         nir_def *flipped_shared =
-            nir_ixor(&b, nir_mov_scalar(&b, shared), mask);
-         uint32_t saved_fp = b.fp_math_ctrl;
-         b.fp_math_ctrl = arr[i].fmul->fp_math_ctrl;
-         res = nir_fmul(&b, flipped_shared, nir_mov_scalar(&b, other));
-         b.fp_math_ctrl = saved_fp;
-      } else {
-         res = nir_ixor(&b, nir_mov_scalar(&b, arr[i].val), mask);
-      }
-      nir_def_replace(&arr[i].bcsel->def, res);
-      progress = true;
-   }
-
-   util_dynarray_fini(&cands);
-   if (progress)
-      nir_progress(true, impl, nir_metadata_control_flow);
-   return progress;
-}
-
 void
 apple9_prepare_dag(nir_shader *nir)
 {
@@ -7433,7 +7230,6 @@ apple9_prepare_dag(nir_shader *nir)
    bool late_progress = nir_opt_algebraic_late(nir);
    late_progress |= nir_shader_alu_pass(nir, apple9_lower_memory_pack,
                                         nir_metadata_control_flow, NULL);
-   late_progress |= apple9_opt_cond_sign_flip(nir);
    if (late_progress) {
       do {
          progress = nir_opt_constant_folding(nir);
@@ -8512,89 +8308,6 @@ apple9_alu_sink_pressure_safe(nir_alu_instr *alu, nir_block *target_block)
    return new_words <= def_words;
 }
 
-/* Recognize the high-word half of a lowered 64-bit constant-offset add:
- *   lo_add = iadd(lo, const_like)
- *   carry  = b2i32(ult(lo_add, lo))
- *   hi_out = iadd(carry, hi)
- * Considered alone, hi_out looks like a 2-source 1-word add, stranding the
- * entire 64-bit pointer calculation above downstream branches/loops. When
- * lo_add's other uses are also dominated by target_block, sinking hi_out lets
- * all four instructions sink together with 2 inputs <= 2 outputs (zero net
- * pressure increase) and unlocks sinking of the underlying base address. */
-static bool
-apple9_alu_is_sinkable_carry_hi(nir_alu_instr *alu, nir_block *target_block)
-{
-   if (alu->op != nir_op_iadd || alu->def.num_components != 1 ||
-       alu->def.bit_size != 32)
-      return false;
-
-   for (unsigned ci = 0; ci < 2; ++ci) {
-      nir_instr *c_ins = nir_def_instr(alu->src[ci].src.ssa);
-      if (c_ins->block != alu->instr.block || c_ins->type != nir_instr_type_alu)
-         continue;
-      nir_alu_instr *b2i = nir_instr_as_alu(c_ins);
-      if (b2i->op != nir_op_b2i32)
-         continue;
-      nir_instr *u_ins = nir_def_instr(b2i->src[0].src.ssa);
-      if (u_ins->block != alu->instr.block || u_ins->type != nir_instr_type_alu)
-         continue;
-      nir_alu_instr *ult = nir_instr_as_alu(u_ins);
-      if (ult->op != nir_op_ult)
-         continue;
-
-      nir_instr *l_ins = nir_def_instr(ult->src[0].src.ssa);
-      if (l_ins->block != alu->instr.block || l_ins->type != nir_instr_type_alu)
-         continue;
-      nir_alu_instr *lo_add = nir_instr_as_alu(l_ins);
-      if (lo_add->op != nir_op_iadd)
-         continue;
-
-      nir_def *cmp_rhs = ult->src[1].src.ssa;
-      bool matches_lo =
-         (lo_add->src[0].src.ssa == cmp_rhs &&
-          apple9_src_is_const_like(&lo_add->src[1].src)) ||
-         (lo_add->src[1].src.ssa == cmp_rhs &&
-          apple9_src_is_const_like(&lo_add->src[0].src));
-      if (!matches_lo)
-         continue;
-
-      /* Verify all other uses of lo_add, ult, and b2i are dominated by
-       * target_block so the full 4-op chain sinks together. */
-      bool all_dominated = true;
-      nir_foreach_use_including_if(u, &b2i->def) {
-         if (!nir_src_is_if(u) && nir_src_use_instr(u) == &alu->instr)
-            continue;
-         if (!nir_block_dominates(target_block, nir_src_get_block(u))) {
-            all_dominated = false;
-            break;
-         }
-      }
-      if (!all_dominated)
-         continue;
-      nir_foreach_use_including_if(u, &ult->def) {
-         if (!nir_src_is_if(u) && nir_src_use_instr(u) == &b2i->instr)
-            continue;
-         if (!nir_block_dominates(target_block, nir_src_get_block(u))) {
-            all_dominated = false;
-            break;
-         }
-      }
-      if (!all_dominated)
-         continue;
-      nir_foreach_use_including_if(u, &lo_add->def) {
-         if (!nir_src_is_if(u) && nir_src_use_instr(u) == &ult->instr)
-            continue;
-         if (!nir_block_dominates(target_block, nir_src_get_block(u))) {
-            all_dominated = false;
-            break;
-         }
-      }
-      if (all_dominated)
-         return true;
-   }
-   return false;
-}
-
 /* nir_opt_sink does not recognize Apple9's lowered load_global_2x32 nor
  * multi-source bcsel/ALU wrappers around reorderable loads, leaving multi-vec4
  * loads and 64-bit bounds-checked pointers live across downstream branches and
@@ -8640,7 +8353,6 @@ apple9_nir_sink_loads(nir_shader *nir)
                   if (!use_block || use_block == instr->block)
                      continue;
                   if (!apple9_alu_sink_pressure_safe(alu, use_block) &&
-                      !apple9_alu_is_sinkable_carry_hi(alu, use_block) &&
                       !apple9_bcsel_unlocks_load_sink(alu, use_block))
                      continue;
                   nir_instr_remove(instr);

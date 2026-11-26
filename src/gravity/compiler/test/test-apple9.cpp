@@ -6703,6 +6703,116 @@ TEST(Apple9Compiler, LoopWithEarlyBreakContinueAndDemoteCompilesCleanly)
    }
 }
 
+/* Minimal exact-length decoder covering only the opcodes emitted by the two
+ * vertex/fragment publication tests below; any other opcode returns 0 and
+ * triggers an assertion failure rather than guessing a length. */
+static unsigned
+apple9_test_insn_len(const uint8_t *code, unsigned size, unsigned off)
+{
+   if (off >= size || size - off < 2)
+      return 0;
+   unsigned rem = size - off;
+   const uint8_t *b = code + off;
+   uint8_t lo = b[0] & 0x0f;
+   if (b[0] == 0x06)
+      return 2;
+   if (b[0] == 0x0e)
+      return rem >= 4 ? 4 : 0;
+   if (lo == 0x0c) {
+      if (rem >= 4 && (b[2] & 0x3f) == 0x10 && (b[3] & 0x1f) == 0x06)
+         return 4;
+      if (rem >= 8 && (b[2] & 0x3f) == 0x11 && (b[3] & 0x1f) == 0x06)
+         return 8;
+      if (rem >= 8 && (b[1] & 0x80) && (b[2] & 0x3f) == 0x02)
+         return 8;
+      if ((b[1] & 0x80) == 0)
+         return 2;
+      return 0;
+   }
+   if (lo == 0x0b) {
+      if (rem < 4)
+         return 0;
+      if ((b[2] & 0x07) >= 6)
+         return rem >= 10 ? 10 : 0;
+      return 4;
+   }
+   if (lo == 0x09) {
+      if (rem < 4)
+         return 0;
+      unsigned sub = b[2] & 0x07;
+      if ((b[2] & 0x04) == 0)
+         return 4;
+      if (sub == 7)
+         return rem >= 8 ? 8 : 0;
+      if (rem < 6)
+         return 0;
+      if (sub == 6) {
+         unsigned len = 6u + 2u * (b[4] & 0x03u);
+         return rem >= len ? len : 0;
+      }
+      if ((sub == 4 || sub == 5) && (b[4] & 0x41) == 0x41)
+         return rem >= 8 ? 8 : 0;
+      if ((b[4] & 0x03) == 0)
+         return 6;
+      if ((b[4] & 0x03) == 1)
+         return rem >= 8 ? 8 : 0;
+      if ((b[4] & 0x03) == 2)
+         return sub == 5 ? (rem >= 12 ? 12 : 0) : (rem >= 10 ? 10 : 0);
+      return 0;
+   }
+   if (lo == 0x02) {
+      if (rem < 6)
+         return 0;
+      if (b[2] & 0x01)
+         return (b[4] & 0x08) ? (rem >= 14 ? 14 : 0) : (rem >= 10 ? 10 : 0);
+      return 6;
+   }
+   if (lo == 0x07) {
+      uint8_t sub = b[1] & 0x0f;
+      if (b[0] == 0x57) {
+         if (sub == 0x04)
+            return rem >= 6 ? 6 : 0;
+         if (sub == 0x06)
+            return rem >= 8 ? 8 : 0;
+         return 0;
+      }
+      if (b[0] == 0x87)
+         return sub == 0x02 ? (rem >= 6 ? 6 : 0) : 0;
+      if (b[0] == 0x07)
+         return (sub == 0x02 || sub == 0x04) ? (rem >= 6 ? 6 : 0) : 0;
+      if (b[0] == 0xa7) {
+         if (sub == 0x07)
+            return rem >= 8 ? 8 : 0;
+         if (sub == 0x00)
+            return rem >= 12 ? 12 : 0;
+         return 0;
+      }
+      if (b[0] == 0x97)
+         return sub == 0x04 ? (rem >= 10 ? 10 : 0) : 0;
+      if (b[0] == 0x67)
+         return (sub == 0x00 || sub == 0x01) ? (rem >= 14 ? 14 : 0) : 0;
+      if (b[0] == 0xe7)
+         return sub == 0x06 ? (rem >= 12 ? 12 : 0) : 0;
+      return 0;
+   }
+   if (lo == 0x0f) {
+      if (b[0] == 0x2f)
+         return b[1] == 0x05 ? (rem >= 10 ? 10 : 0) : 0;
+      if (b[0] == 0xaf)
+         return b[1] == 0x00 ? (rem >= 10 ? 10 : 0) : 0;
+      if (b[0] == 0x9f) {
+         uint8_t sub = b[1] & 0x0f;
+         if (sub == 0x00)
+            return rem >= 12 ? 12 : 0;
+         if (sub == 0x01)
+            return rem >= 10 ? 10 : 0;
+         return 0;
+      }
+      return 0;
+   }
+   return 0;
+}
+
 TEST(Apple9Compiler, VertexVaryStoresBatchWaitsAndFuseDirectAluExports)
 {
    nir_builder b = nir_builder_init_simple_shader(
@@ -6745,33 +6855,48 @@ TEST(Apple9Compiler, VertexVaryStoresBatchWaitsAndFuseDirectAluExports)
       << (reason ?: "");
 
    const uint8_t *bytes = (const uint8_t *)compiled.binary;
-   unsigned vary_stores = 0, vary_waits = 0, float2_exports = 0, mov4_exports = 0;
-   for (unsigned i = 0; i + 8 <= compiled.info.binary_size; i += 2) {
-      if (bytes[i] == 0x57 && (bytes[i + 1] & 0x0f) == 0x06 &&
-          (bytes[i + 2] & 0xfc) == 0x54 && (bytes[i + 5] & 0xc0) == 0x40) {
+   const unsigned main_size =
+      compiled.info.main_size ? compiled.info.main_size : compiled.info.binary_size;
+   unsigned vary_stores = 0, vary_waits = 0, standalone_waits = 0;
+   unsigned float2_exports = 0, mov4_exports = 0;
+   unsigned i = 0;
+   while (i < main_size) {
+      unsigned len = apple9_test_insn_len(bytes, main_size, i);
+      ASSERT_GT(len, 0u) << "unrecognized insn at offset " << i
+                         << " bytes[0..3]=" << std::hex
+                         << unsigned(bytes[i]) << " "
+                         << (i + 1 < main_size ? unsigned(bytes[i + 1]) : 0u) << " "
+                         << (i + 2 < main_size ? unsigned(bytes[i + 2]) : 0u) << " "
+                         << (i + 3 < main_size ? unsigned(bytes[i + 3]) : 0u);
+      const uint8_t *b = bytes + i;
+      if (len == 2 && b[0] == 0x06 && (b[1] & 0x03) == 0 && (b[1] >> 2) != 0) {
+         standalone_waits++;
+      } else if (len == 8 && b[0] == 0x57 && (b[1] & 0x0f) == 0x06 &&
+                 (b[2] & 0xfc) == 0x54 && (b[5] & 0xc0) == 0x40) {
          vary_stores++;
-         unsigned wait_mask = (bytes[i + 1] >> 4) | ((bytes[i + 2] & 0x03) << 4);
+         unsigned wait_mask = (b[1] >> 4) | ((b[2] & 0x03) << 4);
          if (wait_mask)
             vary_waits++;
-      } else if ((bytes[i] & 0x0f) == 0x09 && bytes[i + 4] == 0x41 &&
-                 bytes[i + 5] == 0x00 && bytes[i + 6] == 0x00) {
+      } else if (len == 8 && (b[0] & 0x0f) == 0x09 &&
+                 ((b[2] & 0x07) == 4 || (b[2] & 0x07) == 5) &&
+                 (b[4] & 0x41) == 0x41) {
          float2_exports++;
-      }
-   }
-   for (unsigned i = 0; i + 4 <= compiled.info.binary_size; i += 2) {
-      if ((bytes[i] & 0x0f) == 0x0b && (bytes[i + 2] & 0x3f) == 0x21 &&
-          bytes[i + 3] == 0x04)
+      } else if (len == 4 && (b[0] & 0x0f) == 0x0b &&
+                 (b[2] & 0x37) == 0x21 && (b[3] & 0x0c) == 0x04) {
          mov4_exports++;
+      }
+      i += len;
    }
+   EXPECT_EQ(i, main_size);
    EXPECT_EQ(vary_stores, 20u);
-   /* 20 VARY_STOREs batched at up to 7/slot: 4 batches -> exactly 4 waits
-    * (never 0, never unbatched 20). */
-   EXPECT_GE(vary_waits, 3u);
-   EXPECT_LE(vary_waits, 4u);
-   /* 4 fused FMUL + 4 fused FADD = 8 FLOAT2_EXPORTs; 4 unfused POS + 8 raw
-    * copies = 12 untyped exports packing to 4B MOV4 on slot 1. */
-   EXPECT_EQ(float2_exports, 8u);
-   EXPECT_EQ(mov4_exports, 12u);
+   /* 20 VARY_STOREs batched across scoreboard slots (including any standalone
+    * WAITs, never unbatched 20). */
+   EXPECT_GE(vary_waits + standalone_waits, 3u);
+   EXPECT_LE(vary_waits + standalone_waits, 6u);
+   /* Without fold_alu_exports, varying exports stay untyped (no 8B async
+    * FLOAT2_EXPORTs) and pack primarily to 4B compact MOV4 on slot 1. */
+   EXPECT_EQ(float2_exports, 0u);
+   EXPECT_GE(mov4_exports, 16u);
    free(compiled.binary);
    ralloc_free(b.shader);
 }
@@ -11107,22 +11232,98 @@ TEST(Apple9Compiler, RepeatedDemotionReusesCoveragePublication)
    const char *reason = nullptr;
    ASSERT_TRUE(agx_compile_apple9_fragment_inputs(b.shader, nullptr, &part, &reason)) << reason;
    const uint8_t *code = static_cast<const uint8_t *>(part.binary);
-   unsigned coverage = 0, acquires = 0, releases = 0;
+   const unsigned main_size =
+      part.info.main_size ? part.info.main_size : part.info.binary_size;
+   unsigned coverage = 0, p0_producers = 0, acquires = 0, releases = 0;
    const uint8_t acquire[] = {0x87, 2, 0x54, 1, 0, 0};
    const uint8_t release[] = {0x07, 2, 0x54, 1, 0, 0};
-   for (unsigned i = 0; i + 6 <= part.info.binary_size; ++i) {
-      acquires += memcmp(code + i, acquire, 6) == 0;
-      releases += memcmp(code + i, release, 6) == 0;
-      /* Bits 12..17 wait for the coverage publication supplying the
-       * operand, which the tile access before it leaves pending. */
-      if (code[i] == 0x57 && (code[i+1] & 0x0f) == 0x04 &&
-          (code[i+2] & ~3) == 0x54) {
-         EXPECT_EQ(code[i+3], 0u);
-         EXPECT_NE((code[i+1] >> 4) | ((code[i+2] & 3) << 4), 0);
+   bool p0_published = false;
+   unsigned p0_pending_slot = 0;
+   auto retire_mask = [&](unsigned mask) {
+      if (p0_pending_slot && (mask & (1u << (p0_pending_slot - 1))))
+         p0_pending_slot = 0;
+   };
+   auto retire_slot = [&](unsigned slot) {
+      if (slot >= 1 && slot <= 6)
+         retire_mask(1u << (slot - 1));
+   };
+   unsigned i = 0;
+   while (i < main_size) {
+      unsigned len = apple9_test_insn_len(code, main_size, i);
+      ASSERT_GT(len, 0u) << "unrecognized insn at offset " << i
+                         << " (main_size=" << main_size << ") bytes[0..3]="
+                         << std::hex
+                         << unsigned(code[i]) << " "
+                         << (i + 1 < main_size ? unsigned(code[i + 1]) : 0u) << " "
+                         << (i + 2 < main_size ? unsigned(code[i + 2]) : 0u) << " "
+                         << (i + 3 < main_size ? unsigned(code[i + 3]) : 0u);
+      const uint8_t *b = code + i;
+      if (len == 6) {
+         acquires += memcmp(b, acquire, 6) == 0;
+         releases += memcmp(b, release, 6) == 0;
+      }
+      if (len == 2 && b[0] == 0x06 && (b[1] & 0x03) == 0) {
+         retire_mask(b[1] >> 2);
+      } else if (len == 4 && (b[0] & 0x0f) == 0x0b && (b[2] & 0x17) == 0x01 &&
+                 (b[3] & 0x08) == 0) {
+         /* 4B MOV4 (0x0b, op=1, !src_is_uniform): retire inline wait_slot first,
+          * then if targeting publication p0 (dst_is_uniform_or_cr, dst==0),
+          * record slot 1 publication. */
+         retire_slot(b[3] >> 5);
+         unsigned dst = (b[0] >> 4) | (((b[2] >> 6) & 3u) << 4);
+         if ((b[3] & 0x04) && (b[2] & 0x20) && dst == 0) {
+            p0_published = true;
+            p0_pending_slot = 1;
+            ++p0_producers;
+         }
+      } else if (len == 10 && (b[0] & 0x0f) == 0x0b) {
+         unsigned wait_mask = ((b[5] >> 5) & 7u) | (((b[7] >> 5) & 7u) << 3);
+         retire_mask(wait_mask);
+         if (b[4] & 0x40) {
+            unsigned dst = (b[0] >> 4) | (((b[2] >> 6) & 3u) << 4) |
+                           (((b[5] >> 4) & 1u) << 6);
+            if (dst == 0) {
+               p0_published = true;
+               p0_pending_slot = ((b[7] >> 2) & 7u) + 1u;
+               ++p0_producers;
+            }
+         }
+      } else if (len == 8 && (b[0] & 0x0f) == 0x09 &&
+                 ((b[2] & 0x07) == 4 || (b[2] & 0x07) == 5) &&
+                 (b[4] & 0x41) == 0x41) {
+         /* 8B FLOAT2_EXPORT (FADD/FSUB=4, FMUL=5; excludes FFMA=6): retire
+          * incoming DEP_MASK_45_61 wait mask first, then record p0 slot. */
+         unsigned wait_mask = ((b[5] >> 5) & 7u) | (((b[7] >> 5) & 7u) << 3);
+         retire_mask(wait_mask);
+         unsigned dst = (b[0] >> 4) | (((b[2] >> 6) & 3u) << 4) |
+                        (((b[5] >> 4) & 1u) << 6);
+         if (dst == 0) {
+            p0_published = true;
+            p0_pending_slot = ((b[7] >> 2) & 7u) + 1u;
+            ++p0_producers;
+         }
+      } else if (len == 6 && b[0] == 0x57 && (b[1] & 0x0f) == 0x04 &&
+                 (b[2] & ~3) == 0x54) {
+         /* Every demotion must consume an observed p0 publication and either
+          * wait inline for that producer's slot or see it already retired. */
+         EXPECT_TRUE(p0_published) << "demotion " << coverage << " missing p0 producer";
+         EXPECT_EQ(b[3], 0u);
+         unsigned wait_mask = (b[1] >> 4) | ((b[2] & 3) << 4);
+         if (p0_pending_slot) {
+            EXPECT_NE(wait_mask & (1u << (p0_pending_slot - 1)), 0u)
+               << "demotion " << coverage << " missing wait on slot "
+               << p0_pending_slot;
+         }
+         retire_mask(wait_mask);
+         p0_published = false;
+         p0_pending_slot = 0;
          ++coverage;
       }
+      i += len;
    }
+   EXPECT_EQ(i, main_size);
    /* The last demotion also finalizes tests; color stores do not repeat it. */
+   EXPECT_EQ(p0_producers, 20u);
    EXPECT_EQ(coverage, 20u);
    EXPECT_EQ(acquires, 1u);
    EXPECT_EQ(releases, 1u);
@@ -20996,44 +21197,6 @@ TEST(Apple9CompilerP0, ShadowGatherCustomBorderSamplesNativeShadowBorder)
       }
    }
    EXPECT_TRUE(found_shadow_border_txl);
-   ralloc_free(b.shader);
-}
-
-TEST(Apple9Compiler, CondSignFlipNormalFoldEliminatesPerChannelSelects)
-{
-   nir_builder b = nir_builder_init_simple_shader(
-      MESA_SHADER_COMPUTE, &apple9_nir_options, "cond_sign_flip_normal");
-   nir_def *gid = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
-   nir_def *n = nir_load_ssbo(&b, 4, 32, nir_imm_int(&b, 0),
-                              nir_imul_imm(&b, gid, 16), .align_mul = 16);
-   nir_def *nx = nir_channel(&b, n, 0);
-   nir_def *ny = nir_channel(&b, n, 1);
-   nir_def *nz = nir_channel(&b, n, 2);
-   nir_def *inv_len = nir_frsq(&b, nir_fadd(&b, nir_fmul(&b, nx, nx),
-                                            nir_fadd(&b, nir_fmul(&b, ny, ny),
-                                                     nir_fmul(&b, nz, nz))));
-   nir_def *ff = nir_ine_imm(&b, nir_channel(&b, n, 3), 0);
-   nir_def *not_ff = nir_inot(&b, ff);
-
-   nir_def *mx = nir_fmul(&b, inv_len, nx);
-   nir_def *my = nir_fmul(&b, inv_len, ny);
-   nir_def *mz = nir_fmul(&b, inv_len, nz);
-
-   nir_def *fx = nir_bcsel(&b, not_ff, nir_fneg(&b, mx), mx);
-   nir_def *fy = nir_bcsel(&b, not_ff, nir_fneg(&b, my), my);
-   nir_def *fz = nir_bcsel(&b, not_ff, nir_fneg(&b, mz), mz);
-   nir_def *out = nir_vec4(&b, fx, fy, fz, nir_imm_float(&b, 1.0f));
-   nir_store_ssbo(&b, out, nir_imm_int(&b, 1), nir_imul_imm(&b, gid, 16),
-                  .write_mask = 0xf, .align_mul = 16);
-
-   agx_shader_part compiled = {};
-   const char *reason = nullptr;
-   ASSERT_TRUE(agx_compile_apple9_tiny(b.shader, &compiled, nullptr, &reason))
-      << (reason ?: "");
-   /* Folding bcsel(!ff, -fmul(inv_len, c), fmul(inv_len, c)) onto inv_len
-    * eliminates the 3 per-channel SELECTs + the inot SELECT. */
-   EXPECT_LT(compiled.info.binary_size, 180u);
-   free(compiled.binary);
    ralloc_free(b.shader);
 }
 
