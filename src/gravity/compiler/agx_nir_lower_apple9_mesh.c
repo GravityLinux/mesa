@@ -151,10 +151,11 @@ validate(nir_shader *nir, const struct agx_apple9_mesh_key *key,
    memset(layout->primitive_component, 0xff,
           sizeof(layout->primitive_component));
    if (nir->info.stage == MESA_SHADER_MESH) {
-      bool empty = !nir->info.mesh.max_vertices_out ||
-                   !nir->info.mesh.max_primitives_out;
-      layout->max_vertices = empty ? 1u : nir->info.mesh.max_vertices_out;
-      layout->max_primitives = empty ? 1u : nir->info.mesh.max_primitives_out;
+      /* Preserve storage for any nonzero declared axis so legal body accesses
+       * (e.g. max_vertices=64, max_primitives=0) stay strictly within the
+       * output allocation; publication clamps both counts to (0, 0). */
+      layout->max_vertices = MAX2(nir->info.mesh.max_vertices_out, 1u);
+      layout->max_primitives = MAX2(nir->info.mesh.max_primitives_out, 1u);
       layout->indices_per_primitive =
          agx_apple9_mesh_indices_per_primitive(nir->info.mesh.primitive_type);
       if (nir->info.mesh.max_vertices_out > 256 ||
@@ -973,7 +974,8 @@ agx_nir_lower_apple9_mesh(nir_shader *nir,
    result.task_payload_stride_B = ALIGN_POT(nir->info.task_payload_size, 16);
    result.empty_output =
       nir->info.stage == MESA_SHADER_MESH &&
-      (!nir->info.mesh.max_vertices_out || !nir->info.mesh.max_primitives_out);
+      (key->empty_output || !nir->info.mesh.max_vertices_out ||
+       !nir->info.mesh.max_primitives_out);
    memcpy(result.logical_size, nir->info.workgroup_size,
           sizeof(result.logical_size));
    result.argument_uniform_words = agx_apple9_mesh_argument_words(key);

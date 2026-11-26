@@ -156,6 +156,7 @@ struct primitive_lower {
    uint64_t mask;
    unsigned root, cull_B;
    unsigned vertex_base;
+   bool duplicate;
 };
 
 static bool
@@ -191,7 +192,7 @@ lower_primitive_output(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    }
    sem.location = slot;
    sem.num_slots = 1;
-   nir_def *vertex = lower->vertex_base
+   nir_def *vertex = lower->duplicate
       ? nir_iadd_imm(b, intr->src[store ? 1 : 0].ssa, lower->vertex_base)
       : nir_imm_int(b, 0);
    if (store) {
@@ -284,28 +285,29 @@ primitive_outputs(nir_shader *nir, const struct agx_apple9_mesh_key *key,
    const uint64_t hw_eligible =
       VARYING_BIT_PRIMITIVE_ID | BITFIELD64_RANGE(VARYING_SLOT_VAR0, 32);
    uint64_t user_prim = *mask & hw_eligible;
+   unsigned vbase = nir->info.mesh.max_vertices_out;
+   unsigned pcount = MAX2(nir->info.mesh.max_primitives_out, 1u);
    bool use_hw_prim =
       allow_hw_prim && user_prim &&
       (force_hw_prim ||
-       (duplicate &&
-        nir->info.mesh.max_vertices_out + nir->info.mesh.max_primitives_out > 256) ||
+       (duplicate && vbase + pcount > 256) ||
        (user_prim & vertex) != 0);
    if (use_hw_prim)
       *mask &= ~user_prim;
    if (!*mask)
       return true;
-   if (duplicate && nir->info.mesh.max_vertices_out +
-                    nir->info.mesh.max_primitives_out > 256)
+   if (duplicate && vbase + pcount > 256)
       return fail(reason, "primitive vertex copies exceed 256 native vertices");
    if (*mask & vertex)
       return fail(reason, "primitive and vertex outputs cannot share a broadcast slot");
    struct primitive_lower lower = {
       .mask = *mask, .root = key->output_root,
       .cull_B = agx_apple9_mesh_primitive_count_offset(
-                   nir->info.mesh.max_primitives_out,
+                   pcount,
                    agx_apple9_mesh_indices_per_primitive(
                       nir->info.mesh.primitive_type)) + 8,
-      .vertex_base = duplicate ? nir->info.mesh.max_vertices_out : 0,
+      .vertex_base = duplicate ? vbase : 0,
+      .duplicate = duplicate,
    };
    nir_shader_intrinsics_pass(nir, lower_primitive_output, nir_metadata_none, &lower);
    nir->info.per_primitive_outputs &= ~*mask;
@@ -326,7 +328,7 @@ primitive_outputs(nir_shader *nir, const struct agx_apple9_mesh_key *key,
             }
          }
       }
-      nir->info.mesh.max_vertices_out += nir->info.mesh.max_primitives_out;
+      nir->info.mesh.max_vertices_out = vbase + pcount;
    }
    return true;
 }
@@ -367,10 +369,6 @@ duplicate_primitive_vertices(nir_builder *b,
          nir_imul_imm(b, nir_iand_imm(b, byte, 3), 8)), 0xff);
       for (unsigned slot = 0; slot < VARYING_SLOT_MAX; ++slot) {
          bool primitive = slot < 64 && (info->primitive_vertices & BITFIELD64_BIT(slot));
-         /* A reserved Layer plane (when only ViewportIndex was authored) is
-          * populated by pack_layer_viewport after duplication completes. */
-         if (slot == VARYING_SLOT_LAYER && !primitive)
-            continue;
          for (unsigned c = 0; c < 4; ++c) {
             unsigned component = l->vertex_component[slot][c];
             if (component == AGX_APPLE9_MESH_UNUSED)
@@ -600,8 +598,12 @@ move_cull_distance(nir_builder *b, nir_intrinsic_instr *intr, void *data)
          st->failed = true;
          return false;
       }
-      b->cursor = nir_after_instr(&intr->instr);
+      b->cursor = nir_before_instr(&intr->instr);
       nir_def *vertex = intr->src[0].ssa;
+      nir_def *slot_off = intr->src[1].ssa;
+      nir_io_semantics sem = nir_intrinsic_io_semantics(intr);
+      unsigned base_comp = nir_intrinsic_component(intr);
+      nir_alu_type dest_type = nir_intrinsic_dest_type(intr);
       nir_def *comps[4] = {0};
       for (unsigned c = 0; c < intr->def.num_components; ++c) {
          if (cull_mask & BITFIELD_BIT(c)) {
@@ -611,13 +613,19 @@ move_cull_distance(nir_builder *b, nir_intrinsic_instr *intr, void *data)
             comps[c] = nir_load_shared(b, 1, 32, offset,
                                        .base = st->base, .align_mul = 4);
          } else {
-            comps[c] = nir_channel(b, &intr->def, c);
+            /* Narrow remaining ClipDistance lanes to scalar loads so validate()
+             * never allocates phantom vertex planes for redirected CullDistance
+             * lanes. */
+            comps[c] = nir_load_per_vertex_output(
+               b, 1, intr->def.bit_size, vertex, slot_off,
+               .base = nir_intrinsic_base(intr),
+               .range = nir_intrinsic_range(intr),
+               .component = base_comp + c, .dest_type = dest_type,
+               .io_semantics = sem);
          }
       }
       nir_def *vec = nir_vec(b, comps, intr->def.num_components);
-      nir_def_rewrite_uses_after(&intr->def, vec);
-      if (!(mask & ~cull_mask))
-         nir_instr_remove(&intr->instr);
+      nir_def_replace(&intr->def, vec);
       return true;
    }
    b->cursor = nir_before_instr(&intr->instr);
@@ -853,7 +861,7 @@ cull_primitives(nir_builder *b, const struct agx_apple9_mesh_body_info *info,
 
    nir_def *final_p = nir_load_var(b, out_p_var);
    nir_store_local_apple9_agx(
-      b, nir_u2u16(b, final_p), nir_imm_int(b, l->primitive_count_B),
+      b, final_p, nir_imm_int(b, l->primitive_count_B),
       .base = root, .bit_size = info->key.primitive_count_bits);
    nir_push_if(b, nir_ieq_imm(b, final_p, 0));
    nir_store_local_apple9_agx(
@@ -1139,15 +1147,16 @@ agx_nir_lower_apple9_native_mesh(
       .keep_outputs = options && options->link_clip_distances,
    };
    if (cull.cull) {
+      unsigned cull_verts = MAX2(nir->info.mesh.max_vertices_out, 1u);
       if (!packed_indices || cull.cull > 8 ||
           cull.base > AGX_APPLE9_MAX_SHARED_BYTES ||
-          nir->info.mesh.max_vertices_out * cull.cull * 4 >
+          cull_verts * cull.cull * 4 >
              AGX_APPLE9_MAX_SHARED_BYTES - cull.base)
          return fail(reason, "native mesh cull distances need packed indices and shared space");
       nir_shader_intrinsics_pass(nir, move_cull_distance, nir_metadata_control_flow, &cull);
       if (cull.failed)
          return fail(reason, "native mesh cull distances must be constant-indexed per-vertex stores");
-      nir->info.shared_size = cull.base + nir->info.mesh.max_vertices_out * cull.cull * 4;
+      nir->info.shared_size = cull.base + cull_verts * cull.cull * 4;
       nir->info.cull_distance_array_size = 0;
    }
    struct primitive_cull_storage primitive_cull = {
@@ -1159,12 +1168,12 @@ agx_nir_lower_apple9_native_mesh(
       if (primitive_cull.failed)
          return fail(reason, "native mesh CullPrimitive requires scalar stores with zero slot offset");
       if (primitive_cull.written) {
+         unsigned cull_prims = MAX2(nir->info.mesh.max_primitives_out, 1u);
          if (primitive_cull.base > AGX_APPLE9_MAX_SHARED_BYTES ||
-             nir->info.mesh.max_primitives_out * 4 >
+             cull_prims * 4 >
                 AGX_APPLE9_MAX_SHARED_BYTES - primitive_cull.base)
             return fail(reason, "native mesh CullPrimitive exceeds local shared capacity");
-         nir->info.shared_size = primitive_cull.base +
-                                nir->info.mesh.max_primitives_out * 4;
+         nir->info.shared_size = primitive_cull.base + cull_prims * 4;
          gather_mesh_info_preserving_clips(nir, cull.clip);
       }
    }
@@ -1223,7 +1232,7 @@ agx_nir_lower_apple9_native_mesh(
        !primitive_outputs(nir, &key, false, allow_layer_viewport, allow_hw_prim,
                           force_hw_prim, &primitive_broadcast, reason))
       return false;
-   if (!empty_output && rounds && options->attributes &&
+   if (rounds && options && options->attributes &&
        (options->primitive_vertices || options->hw_primitive_outputs) &&
        !primitive_outputs(nir, &key, true, allow_layer_viewport, allow_hw_prim,
                           force_hw_prim, &primitive_vertices, reason))
@@ -1238,6 +1247,7 @@ agx_nir_lower_apple9_native_mesh(
    key.cull_compaction = cull.cull || primitive_cull.written;
    key.pad_variable_idx_planes = options && options->attributes;
    key.clip_linked = clip_linked;
+   key.empty_output = empty_output;
    if (!agx_nir_lower_apple9_mesh(nir, &key, info, reason))
       return false;
    if (native_object_payload) {
@@ -1402,6 +1412,11 @@ agx_nir_lower_apple9_native_mesh(
    }
    nir_builder b = nir_builder_at(nir_after_impl(impl));
 
+   /* If software culling will compact 0xd0 per-primitive records in global
+    * memory on lane 0, flush all lanes' global stores before the workgroup
+    * barrier so lane 0 reads completed per-primitive records. */
+   if (layout->primitive_components && (info->cull_distances || info->cull_primitive))
+      device_fence(&b);
    agx_nir_apple9_mesh_workgroup_barrier(&b);
 
    /* Counts are the
@@ -1454,6 +1469,9 @@ agx_nir_lower_apple9_native_mesh(
          &b, qptr,
          offsetof(struct agx_apple9_mesh_query_params, mesh_primitives),
          emitted_primitives);
+      /* Apple9 exposes no fixed-function post-clipping primitive counter;
+       * report post-cull primitives for both clipping invocations and clipping
+       * primitives, matching hk_ia_update() and hk_nir_tess_fused.c. */
       agx_nir_apple9_emit_query_add(
          &b, qptr,
          offsetof(struct agx_apple9_mesh_query_params, clip_invocations),
@@ -1540,7 +1558,9 @@ agx_nir_lower_apple9_native_mesh(
     * U0_B for every non-empty workgroup so all dynamic SetMeshOutputsEXT(v, p)
     * counts share one wrap-safe stride across the 4,096-row ring while
     * MESH_SUBMIT_CHANNEL / MESH_SUBMIT_SCALAR still publish the exact runtime
-    * vertex count. */
+    * vertex count. When no wrap-safe plan exists (ring_plan_solve == false),
+    * agx_apple9_mesh_ring_max_groups() caps each render at 4096 / wg_rows
+    * workgroups (limited = true) so actual strides <= wg_rows never wrap. */
    device_fence(&b);
    nir_def *u0_b = vertices;
    struct agx_apple9_mesh_ring_plan ring_plan;

@@ -598,7 +598,8 @@ hk_apple9_native_shader_valid(const struct agx_shader_info *code,
       return false;
    const struct agx_apple9_mesh_layout *l = &body->layout;
    if (body->primitive_vertices) {
-      if (!body->publication_rounds || !body->original_max_vertices ||
+      if (!body->publication_rounds ||
+          (!body->original_max_vertices && !body->empty_output) ||
           body->original_max_vertices + l->max_primitives != l->max_vertices ||
           body->primitive_broadcast ||
           (body->primitive_vertices &
@@ -622,20 +623,22 @@ hk_apple9_native_shader_valid(const struct agx_shader_info *code,
         body->cull_primitive_B > body->shared_size_B ||
         l->max_primitives > (body->shared_size_B - body->cull_primitive_B) / 4))
       return false;
+   /* Compiled layouts must always carry nonzero capacities (empty_output bodies
+    * preserve nonzero declared axes and clamp only zero axes to 1). */
+   if (!l->max_vertices || !l->max_primitives)
+      return false;
    /* The lowering flag binds the binary to this path: a class binary with
     * stale metadata cannot pass as a masked T32 round binary, or vice versa. */
    if (body->publication_rounds
           ? !model_counts_eligible(body->logical_size, l->max_vertices,
                                    l->max_primitives) ||
-               (l->indices_per_primitive == 3 &&
+               (!body->empty_output && l->indices_per_primitive == 3 &&
                 l->max_vertices == 3 && l->max_primitives == 1)
           : hk_apple9_native_mesh_round_counts_eligible(body->logical_size,
                                                          l->max_vertices,
                                                          l->max_primitives))
       return false;
-   if (body->empty_output &&
-       (!body->publication_rounds || l->max_vertices != 1 ||
-        l->max_primitives != 1))
+   if (body->empty_output && !body->publication_rounds)
       return false;
    if (body->publication_rounds) {
       unsigned count_B = ALIGN_POT(l->indices_per_primitive * l->max_primitives, 16);
@@ -791,6 +794,17 @@ hk_apple9_ppp_blocks(const struct agx_apple9_render_pipeline *p,
    return 9;
 }
 
+static bool
+hk_apple9_ppp_viewport_valid(const struct agx_apple9_render_pipeline *p)
+{
+   if (p->ppp_viewport_words > 255 || (p->ppp_viewport_offset & 3))
+      return false;
+   const uint32_t vp_off = p->ppp_viewport_offset ? p->ppp_viewport_offset : 0xc0u;
+   const uint32_t vp_words = p->ppp_viewport_words ? p->ppp_viewport_words : 10u;
+   return vp_off <= AGX_APPLE9_PPP_RECORD_MAX &&
+          vp_words * 4u <= AGX_APPLE9_PPP_RECORD_MAX - vp_off;
+}
+
 /* As hk_apple9_mesh_command_build_ex, but when the previous native block of the
  * same render left PPP state `previous` (CPU bytes of its record), update only
  * the blocks whose bytes changed, always including the first (its header):
@@ -811,8 +825,7 @@ hk_apple9_mesh_command_build_delta_ex(void *out, size_t capacity,
        object_local_size[1] != 1 || object_local_size[2] != 1 ||
        p->primitive > 0xf || (p->ppp & 3) ||
        p->ppp > UINT32_MAX - AGX_APPLE9_PPP_RECORD_MAX ||
-       p->ppp_viewport_words > 255 || (p->ppp_viewport_offset & 3) ||
-       p->ppp_viewport_offset > AGX_APPLE9_PPP_RECORD_MAX - 12)
+       !hk_apple9_ppp_viewport_valid(p))
       return false;
    if (multi_parent) {
       if (!hk_apple9_native_object_grid_valid(groups) ||
@@ -833,6 +846,7 @@ hk_apple9_mesh_command_build_delta_ex(void *out, size_t capacity,
    unsigned blocks = hk_apple9_ppp_blocks(p, offset, length);
    for (unsigned i = 0; i < blocks; ++i) {
       if (previous && record && i &&
+          (i != 5 || (offset[i] == 0xc0 && length[i] == 10)) &&
           !memcmp(previous + offset[i], record + offset[i], length[i] * 4u))
          continue;
       words[at++] = length[i] << 8;
@@ -886,8 +900,7 @@ hk_apple9_mesh_command_build_indirect_delta(
        object_local_size[1] != 1 || object_local_size[2] != 1 ||
        p->primitive > 0xf || (p->ppp & 3) ||
        p->ppp > UINT32_MAX - AGX_APPLE9_PPP_RECORD_MAX ||
-       p->ppp_viewport_words > 255 || (p->ppp_viewport_offset & 3) ||
-       p->ppp_viewport_offset > AGX_APPLE9_PPP_RECORD_MAX - 12)
+       !hk_apple9_ppp_viewport_valid(p))
       return false;
 
    uint32_t words[HK_APPLE9_MESH_INDIRECT_COMMAND_BYTES / 4];
@@ -898,6 +911,7 @@ hk_apple9_mesh_command_build_indirect_delta(
    unsigned blocks = hk_apple9_ppp_blocks(p, offset, length);
    for (unsigned i = 0; i < blocks; ++i) {
       if (previous && record && i &&
+          (i != 5 || (offset[i] == 0xc0 && length[i] == 10)) &&
           !memcmp(previous + offset[i], record + offset[i], length[i] * 4u))
          continue;
       words[at++] = length[i] << 8;

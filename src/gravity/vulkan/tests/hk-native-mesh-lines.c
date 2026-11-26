@@ -255,6 +255,7 @@ main(void)
       const char *why = NULL;
       CHECK(hk_apple9_native_mesh_check(nir, &key, &supported, &why) == VK_SUCCESS);
       CHECK(supported);
+      nir_shader *mv_nir = nir_shader_clone(NULL, nir);
       struct agx_shader_part part = {0};
       struct agx_apple9_mesh_body_info body;
       CHECK(hk_apple9_compile_native_mesh_program(nir, &key, &part, &body, &why));
@@ -269,6 +270,40 @@ main(void)
       CHECK(agx_apple9_mesh_state_build(words, &state));
       CHECK(words[2] == 0xd0 && words[12] == 255u * 4u);
       free(part.binary);
+
+      /* Multiview on V=256/P=255 lines with 0xd0 per-primitive outputs must
+       * stay native (per-vertex Layer injection avoids V+P <= 256 limit). */
+      struct hk_apple9_graphics_key mv_key = {.is_multiview = true};
+      bool mv_ok = false;
+      CHECK(hk_apple9_native_mesh_check(mv_nir, &mv_key, &mv_ok, &why) == VK_SUCCESS);
+      CHECK(mv_ok);
+      struct agx_shader_part mv_part = {0};
+      struct agx_apple9_mesh_body_info mv_body;
+      CHECK(hk_apple9_compile_native_mesh_program(mv_nir, &mv_key, &mv_part,
+                                                  &mv_body, &why));
+      CHECK(mv_body.writes_layer_viewport &&
+            mv_body.layout.primitive_components == 4);
+      CHECK(hk_apple9_native_shader_valid(&mv_part.info, &mv_body,
+                                          HK_APPLE9_NATIVE_MESH));
+      free(mv_part.binary);
+      ralloc_free(mv_nir);
+      ralloc_free(nir);
+   }
+   /* Emulated fallback safety: same-location per-vertex (VAR0.x) and
+    * per-primitive (VAR0.y) must classify independently into vertex_slots
+    * and primitive_slots so vertex stores never index the primitive array. */
+   {
+      nir_shader *nir = source(16, 4, 16);
+      nir_builder b = nir_builder_at(nir_after_impl(nir_shader_get_entrypoint(nir)));
+      nir_store_per_primitive_output(&b, nir_imm_float(&b, 2.0f),
+         nir_imm_int(&b, 0), nir_imm_int(&b, 0), .component = 1, .write_mask = 1,
+         .src_type = nir_type_float32,
+         .io_semantics = {.location = VARYING_SLOT_VAR0, .num_slots = 1});
+      nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
+      struct hk_mesh_info info;
+      hk_mesh_gather_info(nir, &info);
+      CHECK(info.vertex_slots & VARYING_BIT_VAR(0));
+      CHECK(info.primitive_slots & VARYING_BIT_VAR(0));
       ralloc_free(nir);
    }
    glsl_type_singleton_decref();

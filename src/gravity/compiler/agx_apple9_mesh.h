@@ -49,6 +49,9 @@ struct agx_apple9_mesh_key {
    /* Clip distances are also linked varyings: allocate mirror planes for all
     * declared clip_distance_array_size entries, including unwritten ones. */
    bool clip_linked;
+   /* Caller detected zero declared vertices or primitives before any
+    * primitive-vertex capacity expansion; publication clamps counts to (0, 0). */
+   bool empty_output;
 };
 
 #define AGX_APPLE9_MESH_KEY                                                    \
@@ -419,9 +422,11 @@ struct agx_apple9_mesh_body_info {
    bool guard_empty_grid;
    /* Hardware task payload bytes (<= 16 KiB) and 16-byte aligned stride.
     * When writes_child_grid is set, the object epilogue stores the emitted
-    * child mesh grid (3 x u32) at task_payload_stride_B so a paired native
-    * mesh shader reading gl_NumWorkGroups reads the child grid instead of the
-    * task draw grid. */
+    * child mesh grid (3 x u32) at task_payload_stride_B (legacy paired ABI,
+    * key.payload_data_offset_B == 0) or at byte offset 0 with user payload
+    * shifted +16 B (decoupled ABI, key.payload_data_offset_B == 16) so a
+    * native mesh shader reading gl_NumWorkGroups reads the child grid instead
+    * of the task draw grid. */
    unsigned task_payload_size_B;
    unsigned task_payload_stride_B;
    bool writes_child_grid;
@@ -431,7 +436,8 @@ struct agx_apple9_mesh_body_info {
     * 0x40000d2c state[4] |= BIT(6) = 0x01000040). */
    bool reads_num_workgroups;
    /* True when a mesh shader declared max_vertices == 0 or max_primitives == 0;
-    * internally clamped to a V1/P1 layout while emitting 0 vertices/primitives. */
+    * nonzero declared axes are preserved (zero axes clamped to 1) while
+    * publication emits 0 vertices and 0 primitives. */
    bool empty_output;
    /* True when native OBJECT prologue checks root.draw.cond_render_predicate
     * and emits a (0, 0, 0) child grid when predicated out. */
@@ -562,7 +568,7 @@ struct agx_apple9_native_object_options {
 };
 
 /* Application or taskless task NIR -> native Apple9 OBJECT program.
- * Supports 1..16 invocations at physical T16 or 1..128 invocations at physical
+ * Supports 1..16 invocations at physical T16 or 1..1024 invocations at physical
  * T32 (serialized), user shared memory (<= 32 KiB minus grid header), task
  * payload (<= 16 KiB) with loads/stores/atomics via AGX_APPLE9_MESH_PAYLOAD_UNIFORM,
  * and 0/1/conditional launch_mesh_workgroups. Both entrypoints retain body_only. */
@@ -607,7 +613,7 @@ bool agx_compile_apple9_mesh_lowered(nir_shader *nir,
 /* Fragment interpolation uses the same grouped scalar order as VS output.
  * NULL selects the position-only, zero-to-one-depth contract. */
 struct agx_apple9_native_mesh_options {
-   /* Zero uses the qualified T16 launch. T32 executes up to 128 logical
+   /* Zero uses the qualified T16 launch. T32 executes up to 1024 logical
     * invocations as serialized subgroups; the driver must qualify that launch. */
    unsigned physical_threads;
    bool clip_halfz;
@@ -639,10 +645,11 @@ struct agx_apple9_native_mesh_options {
     * rendering) launched as a (1, 1, 1) dummy workgroup by the guarded object. */
    bool guard_empty_grid;
    /* Mesh shader paired with a native hardware OBJECT stage: allow task payload
-    * up to AGX_APPLE9_MAX_TASK_PAYLOAD_BYTES directly via
-    * AGX_APPLE9_MESH_PAYLOAD_UNIFORM (or GET_SR 0xe0/0xe1 when
-    * native_object_hw_payload is set), and lower load_num_workgroups from the
-    * emitted child grid at native_object_payload_stride_B. */
+    * up to AGX_APPLE9_MAX_TASK_PAYLOAD_BYTES (or 16,368 B in decoupled +16 B
+    * mode) directly via AGX_APPLE9_MESH_PAYLOAD_UNIFORM (or GET_SR 0xe0/0xe1
+    * when native_object_hw_payload is set), and lower load_num_workgroups from
+    * the emitted child grid at offset 0 (decoupled ABI) or
+    * native_object_payload_stride_B (legacy paired ABI). */
    bool native_object_payload;
    bool native_object_hw_payload;
    unsigned native_object_payload_stride_B;
@@ -670,8 +677,8 @@ nir_def *agx_nir_apple9_index_publication_lanes(struct nir_builder *b,
                                               nir_def *primitives, unsigned k);
 
 /* Compiler-only native development gate, disabled unless explicitly enabled.
- * This accepts API sizes 1..16 at physical T16, or 1..128 at explicit T32,
- * and V3/P1. It emits the
+ * This accepts API sizes 1..16 at physical T16, or 1..1024 at explicit T32,
+ * and V3/P1 (or V0..256/P0..256 with packed-index publication). It emits the
  * complete mesh body and hardware output submissions in one compile.
  * clip_halfz converts final Z from [-W,W] to [0,W] before submission.
  * The result still requires a native launch/object contract; generic shader

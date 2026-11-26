@@ -22,9 +22,10 @@
 #include "nir_intrinsics.h"
 
 static bool
-hk_mesh_is_primitive_slot(const nir_shader *nir, unsigned slot)
+hk_mesh_is_primitive_io(nir_intrinsic_op op, unsigned slot)
 {
-   return (nir->info.per_primitive_outputs & BITFIELD64_BIT(slot)) ||
+   return op == nir_intrinsic_store_per_primitive_output ||
+          op == nir_intrinsic_load_per_primitive_output ||
           slot == VARYING_SLOT_PRIMITIVE_INDICES ||
           slot == VARYING_SLOT_CULL_PRIMITIVE;
 }
@@ -49,7 +50,7 @@ hk_mesh_gather_info(const nir_shader *nir, struct hk_mesh_info *info)
             if (sem.location == VARYING_SLOT_PRIMITIVE_COUNT)
                continue;
             uint64_t slots = BITFIELD64_RANGE(sem.location, sem.num_slots);
-            if (hk_mesh_is_primitive_slot(nir, sem.location))
+            if (hk_mesh_is_primitive_io(intr->intrinsic, sem.location))
                info->primitive_slots |= slots;
             else
                info->vertex_slots |= slots;
@@ -284,7 +285,7 @@ hk_lower_mesh_intrinsic(nir_builder *b, nir_intrinsic_instr *intr, void *data)
          nir_instr_remove(&intr->instr);
          return true;
       }
-      bool primitive = hk_mesh_is_primitive_slot(b->shader, sem.location);
+      bool primitive = hk_mesh_is_primitive_io(intr->intrinsic, sem.location);
       nir_def *addr = hk_mesh_slot(b, state->info, state->group, primitive,
                                    intr->src[1].ssa, sem.location,
                                    intr->src[2].ssa);
@@ -304,7 +305,7 @@ hk_lower_mesh_intrinsic(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    case nir_intrinsic_load_per_vertex_output:
    case nir_intrinsic_load_per_primitive_output: {
       nir_io_semantics sem = nir_intrinsic_io_semantics(intr);
-      bool primitive = hk_mesh_is_primitive_slot(b->shader, sem.location);
+      bool primitive = hk_mesh_is_primitive_io(intr->intrinsic, sem.location);
       nir_def *addr = hk_mesh_slot(b, state->info, state->group, primitive,
                                    intr->src[0].ssa, sem.location,
                                    intr->src[1].ssa);
@@ -614,7 +615,8 @@ hk_mesh_pp_load(nir_builder *b, void *data, unsigned vertex, unsigned location,
 {
    struct hk_mesh_pp *pp = data;
    const struct hk_mesh_info *info = pp->info;
-   bool primitive = info->primitive_slots & BITFIELD64_BIT(location);
+   bool primitive = (info->primitive_slots & BITFIELD64_BIT(location)) &&
+                    !(info->vertex_slots & BITFIELD64_BIT(location));
    nir_def *value;
    if ((info->vertex_slots | info->primitive_slots) & BITFIELD64_BIT(location)) {
       value = nir_load_global(
@@ -711,7 +713,7 @@ hk_nir_mesh_rast_pp(const nir_shader *mesh, const struct hk_mesh_info *info,
       if (hk_mesh_varying_in_memory(slot))
          memory |= BITFIELD64_BIT(slot);
    }
-   outputs &= ~memory;
+   outputs &= ~(memory & ~info->vertex_slots);
    /* Without polygonModePointSize, polygon points have size 1. */
    if (!point_size)
       outputs &= ~VARYING_BIT_PSIZ;
@@ -724,7 +726,7 @@ hk_nir_mesh_rast_pp(const nir_shader *mesh, const struct hk_mesh_info *info,
    pp_out.outputs = outputs;
    pp_out.output_components = components;
    /* Per-primitive values are equal at the three corners: keep them exact. */
-   pp_out.flat |= info->primitive_slots;
+   pp_out.flat |= info->primitive_slots & ~info->vertex_slots;
    pp_out.face_slot = VARYING_SLOT_FOGC;
 
    nir_def *last = nir_ieq_imm(
@@ -834,9 +836,10 @@ hk_nir_mesh_rast(const nir_shader *mesh, const struct hk_mesh_info *info,
       if (hk_mesh_varying_in_memory(slot))
          memory |= BITFIELD64_BIT(slot);
    }
-   outputs &= ~memory;
+   outputs &= ~(memory & ~info->vertex_slots);
    u_foreach_bit64(slot, outputs) {
-      bool primitive = info->primitive_slots & BITFIELD64_BIT(slot);
+      bool primitive = (info->primitive_slots & BITFIELD64_BIT(slot)) &&
+                       !(info->vertex_slots & BITFIELD64_BIT(slot));
       nir_def *value;
       if ((info->vertex_slots | info->primitive_slots) & BITFIELD64_BIT(slot)) {
          value = nir_load_global(

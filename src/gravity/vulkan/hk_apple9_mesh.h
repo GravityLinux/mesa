@@ -185,7 +185,7 @@ hk_apple9_native_object_tg_memory_bytes(
 /* Profitability cap on multi-chunk splitting for fused native tessellation
  * draws. Ring-bounded layouts allow at most one chunk; unbounded layouts
  * split only when the parent object grid exceeds AGX_NATIVE_OBJECT_MAX_GROUPS
- * (2^20 - 1 patches) and each chunk flushes a separate multi-parent dispatch.
+ * (2^22 patches) and each chunk flushes a separate multi-parent dispatch.
  * Capping at 4 chunks preserves small/medium draws Zero-PREGFX while sending
  * giant multi-chunk draws cleanly to SW tess. */
 #define HK_APPLE9_NATIVE_TESS_MAX_CHUNKS 4u
@@ -224,6 +224,9 @@ bool hk_apple9_native_launch_parameters(
    enum hk_apple9_native_stage stage, uint64_t shader_base,
    uint64_t code_address);
 
+/* Delta builders require `previous` and `record` (when non-NULL) to share the
+ * same PPP record size and viewport block layout (ppp_viewport_offset and
+ * ppp_viewport_words), as enforced by hk_cmd_apple9.c before passing previous. */
 #define HK_APPLE9_MESH_COMMAND_BYTES 160
 #define HK_APPLE9_MESH_INDIRECT_COMMAND_BYTES 156
 bool hk_apple9_mesh_command_build_delta_ex(

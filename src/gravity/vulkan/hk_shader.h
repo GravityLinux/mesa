@@ -231,14 +231,15 @@ struct hk_mesh_info {
 };
 
 /* Fragment shaders read user per-primitive varyings from the output records,
- * at the byte offset of the primitive, passed in this flat varying.
+ * at the byte offset of the primitive, passed in this dedicated Vulkan-unused
+ * flat varying so all 32 user VAR0..VAR31 locations remain collision-free.
  */
-#define HK_MESH_PRIMITIVE_SLOT VARYING_SLOT_VAR31
+#define HK_MESH_PRIMITIVE_SLOT VARYING_SLOT_EDGE
 
 static inline bool
 hk_mesh_varying_in_memory(unsigned slot)
 {
-   return slot >= VARYING_SLOT_VAR0 && slot < VARYING_SLOT_VAR31;
+   return slot >= VARYING_SLOT_VAR0 && slot <= VARYING_SLOT_VAR31;
 }
 
 static inline unsigned

@@ -451,7 +451,8 @@ hk_upload_shader(struct hk_device *dev, struct hk_shader *shader)
       if (shader->apple9_stage_launch)
          agx_apple9_stage_launch_cache_init(shader->apple9_stage_launch);
       hk_apple9_init_render_stage(shader);
-      if (shader->info.stage == MESA_SHADER_FRAGMENT) {
+      if (shader->info.stage == MESA_SHADER_FRAGMENT &&
+          !shader->b.info.apple9_reads_mesh_primitive_outputs) {
          simple_mtx_lock(&dev->usc_heap_lock);
          bool allocated = hk_usc_heap_alloc(
             &dev->usc_heap,
@@ -1372,7 +1373,7 @@ hk_apple9_compile_gs(struct hk_device *dev, nir_shader *nir,
       struct agx_apple9_vertex_layout layout = *vertex;
       layout.outputs_flat |=
          VARYING_BIT_PRIMITIVE_ID | VARYING_BIT_VIEWPORT |
-         VARYING_BIT_FOGC | VARYING_BIT_TEX6;
+         VARYING_BIT_FOGC | VARYING_BIT_EDGE | VARYING_BIT_TEX6;
       layout.outputs_linear |= VARYING_BIT_TEX7;
       layout.cull_distance_mask = cull_mask;
       layout.rasterize_points = info.mode == MESA_PRIM_POINTS;
@@ -1437,7 +1438,7 @@ hk_apple9_compile_mesh(struct hk_device *dev, nir_shader *nir,
       struct agx_apple9_vertex_layout layout = *vertex;
       layout.outputs_flat |=
          VARYING_BIT_PRIMITIVE_ID | VARYING_BIT_VIEWPORT |
-         VARYING_BIT_FOGC | VARYING_BIT_TEX6;
+         VARYING_BIT_FOGC | VARYING_BIT_EDGE | VARYING_BIT_TEX6;
       layout.outputs_linear |= VARYING_BIT_TEX7;
       layout.rasterize_points =
          info.prim == MESA_PRIM_POINTS || info.polygon_points;
@@ -1523,7 +1524,8 @@ static bool
 strip_mesh_layer_store(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 {
    bool *has_indirect = data;
-   if (intr->intrinsic != nir_intrinsic_store_per_primitive_output)
+   if (intr->intrinsic != nir_intrinsic_store_per_primitive_output &&
+       intr->intrinsic != nir_intrinsic_store_per_vertex_output)
       return false;
    nir_io_semantics sem = nir_intrinsic_io_semantics(intr);
    if (!nir_src_is_const(intr->src[2])) {
@@ -1540,11 +1542,11 @@ strip_mesh_layer_store(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 }
 
 /* Multiview renders each enabled view into its own attachment layer via
- * hk_foreach_view(cmd) + root.draw.view_index. Inject a per-primitive Layer
- * store of root.draw.view_index across every declared primitive slot before
- * native mesh lowering so both P1 (primitive_broadcast) and multi-round
- * (primitive_vertices) paths pack (view_index & 0xffff) | (viewport << 16)
- * into the hardware UVS Layer/Viewport word. */
+ * hk_foreach_view(cmd) + root.draw.view_index. Inject a per-vertex Layer store
+ * of root.draw.view_index across every declared vertex slot before native mesh
+ * lowering so pack_layer_viewport packs (view_index & 0xffff) | (viewport << 16)
+ * into the hardware UVS Layer/Viewport word without requiring per-primitive
+ * vertex duplication (preserving V + P > 256 layouts such as V=256/P=255 lines). */
 static bool
 hk_apple9_lower_native_mesh_multiview(nir_shader *nir)
 {
@@ -1575,24 +1577,24 @@ hk_apple9_lower_native_mesh_multiview(nir_shader *nir)
                                     nir_imm_int(&b, offset), .align_mul = 4,
                                     .range_base = offset, .range = 4);
    nir_def *lane = nir_load_local_invocation_index(&b);
-   for (unsigned first = 0; first < max_prims;
+   for (unsigned first = 0; first < max_verts;
         first += (unsigned)logical_threads) {
-      nir_def *p = nir_iadd_imm(&b, lane, first);
+      nir_def *v = nir_iadd_imm(&b, lane, first);
       nir_if *nif = NULL;
-      if (first + logical_threads > max_prims)
-         nif = nir_push_if(&b, nir_ult_imm(&b, p, max_prims));
-      nir_store_per_primitive_output(&b, view_idx, p, nir_imm_int(&b, 0),
-                                     .write_mask = 0x1,
-                                     .src_type = nir_type_uint32,
-                                     .io_semantics = {
-                                        .location = VARYING_SLOT_LAYER,
-                                        .num_slots = 1,
-                                     });
+      if (first + logical_threads > max_verts)
+         nif = nir_push_if(&b, nir_ult_imm(&b, v, max_verts));
+      nir_store_per_vertex_output(&b, view_idx, v, nir_imm_int(&b, 0),
+                                  .write_mask = 0x1,
+                                  .src_type = nir_type_uint32,
+                                  .io_semantics = {
+                                     .location = VARYING_SLOT_LAYER,
+                                     .num_slots = 1,
+                                  });
       if (nif)
          nir_pop_if(&b, nif);
    }
    nir->info.outputs_written |= VARYING_BIT_LAYER;
-   nir->info.per_primitive_outputs |= VARYING_BIT_LAYER;
+   nir->info.per_primitive_outputs &= ~VARYING_BIT_LAYER;
    nir_progress(true, impl, nir_metadata_none);
    return true;
 }
@@ -1648,7 +1650,12 @@ hk_apple9_native_object_check(struct hk_device *dev, nir_shader *task,
          *reason = "native object task payload exceeds kernel payload limit";
       return VK_SUCCESS;
    }
-   bool unbounded_emit = hk_nir_task_mesh_bound(task) == UINT32_MAX;
+   uint32_t max_mesh_groups = hk_nir_task_mesh_bound(task);
+   if (max_mesh_groups > HK_APPLE9_NATIVE_MAX_GROUP_TOTAL) {
+      if (reason)
+         *reason = "native object EmitMeshTasksEXT bound exceeds 2^20 - 1 child hardware limit";
+      return VK_SUCCESS;
+   }
 
    nir_shader *task_probe = nir_shader_clone(NULL, task);
    if (!task_probe)
@@ -1692,15 +1699,6 @@ hk_apple9_native_object_check(struct hk_device *dev, nir_shader *task,
       hk_apple9_native_mesh_check_info(mesh, key, &mesh_ok, &mesh_info, reason);
    if (res != VK_SUCCESS || !mesh_ok)
       return res;
-   /* Unbounded EmitMeshTasksEXT counts cannot be bounded on the CPU; admit
-    * them natively whenever the mesh layout has a wrap-safe 64 KiB ring plan,
-    * and route ring-limited layouts to the Task Bridge overflow path. */
-   if (unbounded_emit &&
-       !agx_apple9_mesh_ring_plan_solve(&mesh_info.layout, NULL)) {
-      if (reason)
-         *reason = "native object unbounded EmitMeshTasksEXT requires wrap-safe ring layout";
-      return VK_SUCCESS;
-   }
    *supported = true;
    return VK_SUCCESS;
 }
@@ -2222,7 +2220,8 @@ hk_apple9_compile_native_mesh(struct hk_device *dev, nir_shader *nir,
       return VK_ERROR_FEATURE_NOT_PRESENT;
    }
    if (mesh_key.is_multiview && !mesh_key.native_stage_generated) {
-      if (!mesh->info.apple9_native.writes_layer_viewport) {
+      if (!mesh->info.apple9_native.writes_layer_viewport &&
+          !mesh->info.apple9_native.empty_output) {
          *unsupported = true;
          return VK_ERROR_FEATURE_NOT_PRESENT;
       }
@@ -3658,6 +3657,8 @@ hk_apple9_compile_graphics_path(struct hk_device *dev, uint32_t count,
                   hk_nir_push_constant_mask(native_pv_nir);
                pv_shader->info.set_count = shader->info.set_count;
                pv_shader->info.apple9_render_targets = key.targets;
+               pv_shader->info.fs.reads_emulated_primitive_inputs =
+                  fs_lowered_emulated_prim;
                const uint64_t pv_flat =
                   native_pv_nir->info.inputs_read &
                   ~(native_pv_nir->info.perspective_varyings |
@@ -3926,6 +3927,11 @@ hk_apple9_compile_graphics_mode(struct hk_device *dev, uint32_t count,
    bool native = false;
    bool bridge_fallback = false;
    bool native_decoupled = false;
+   const bool standalone_mesh_stage =
+      key.is_library || (!state && (!task || !mesh || !fs_nir));
+   if (standalone_mesh_stage && !fs_nir && mesh &&
+       mesh->info.clip_distance_array_size)
+      key.fs_reads_clip_distance = true;
    VkResult result = VK_SUCCESS;
    const char *reason = NULL;
    if (!hk_apple9_native_mesh_available_device(dev)) {
@@ -3935,10 +3941,12 @@ hk_apple9_compile_graphics_mode(struct hk_device *dev, uint32_t count,
       if (hk_apple9_native_object_available_device(dev)) {
          uint32_t payload_B =
             MAX2(task_nir->info.task_payload_size, mesh->info.task_payload_size);
-         bool write_child_grid = hk_apple9_nir_reads_num_workgroups(mesh);
-         bool decoupled_payload =
-            write_child_grid &&
+         bool fits_decoupled =
             ALIGN_POT(payload_B, 16) + 16u <= AGX_NATIVE_OBJECT_MP_PAYLOAD_BYTES;
+         bool write_child_grid =
+            hk_apple9_nir_reads_num_workgroups(mesh) ||
+            (standalone_mesh_stage && fits_decoupled);
+         bool decoupled_payload = write_child_grid && fits_decoupled;
          uint32_t payload_alloc_B =
             ALIGN_POT(payload_B, 16) + (write_child_grid ? 16u : 0u);
          key.native_object = true;
@@ -3953,7 +3961,9 @@ hk_apple9_compile_graphics_mode(struct hk_device *dev, uint32_t count,
                                                 &native, &reason);
          if (result == VK_SUCCESS && native) {
             bridge_fallback = hk_apple9_native_task_bridge_enabled();
-            native_decoupled = key.native_object_decoupled_payload || !state || key.is_library;
+            native_decoupled =
+               key.native_object_decoupled_payload ||
+               (!payload_B && !write_child_grid && standalone_mesh_stage);
          } else {
             key.native_object = false;
             key.native_object_payload_B = 0;
@@ -3998,13 +4008,11 @@ hk_apple9_compile_graphics_mode(struct hk_device *dev, uint32_t count,
        * NO_TASK_SHADER_BIT_EXT, compile against the decoupled 0xe0/0xe1 ABI;
        * otherwise compile taskless (which also pairs decoupled with standalone
        * TASK leaves when payload and child gl_NumWorkGroups are unused). */
-      bool standalone = !state || key.is_library;
+      bool standalone = standalone_mesh_stage;
       bool needs_task_payload =
          mesh->info.task_payload_size > 0 ||
          (!state && !(mesh_flags & VK_SHADER_CREATE_NO_TASK_SHADER_BIT_EXT) &&
           hk_apple9_nir_reads_num_workgroups(mesh));
-      if (standalone && !fs_nir && mesh->info.clip_distance_array_size)
-         key.fs_reads_clip_distance = true;
       if (standalone && needs_task_payload) {
          uint32_t payload_B = mesh->info.task_payload_size;
          if (hk_apple9_native_object_available_device(dev) &&
@@ -4131,6 +4139,7 @@ hk_apple9_compile_graphics_mode(struct hk_device *dev, uint32_t count,
       key.native_object_write_child_grid = false;
       key.native_object_hw_payload = false;
       key.native_object_decoupled_payload = false;
+      native_decoupled = false;
       key.native_task_bridge = true;
       bool bridge_ok = false;
       nir_shader *bridge_mesh = NULL;
@@ -4380,7 +4389,7 @@ hk_apple9_compile_internal_mesh_rast(struct hk_device *dev, nir_shader *nir,
    struct agx_apple9_vertex_layout layout = {
       .outputs_flat = (fs_interp ? fs_interp[0] : 0) |
                       VARYING_BIT_PRIMITIVE_ID | VARYING_BIT_VIEWPORT |
-                      VARYING_BIT_FOGC | VARYING_BIT_TEX6,
+                      VARYING_BIT_FOGC | VARYING_BIT_EDGE | VARYING_BIT_TEX6,
       .outputs_linear = (fs_interp ? fs_interp[1] : 0) | VARYING_BIT_TEX7,
       .clip_distance_enable = 0xff,
       .rasterize_points = info->prim == MESA_PRIM_POINTS || polygon_points,

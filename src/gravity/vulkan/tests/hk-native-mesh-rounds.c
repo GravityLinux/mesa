@@ -304,8 +304,15 @@ main(int argc, char **argv)
          const char *why = NULL;
          CHECK(hk_apple9_compile_native_mesh_program(nir, &key, &part, &body, &why));
          CHECK(body.empty_output && body.publication_rounds);
-         CHECK(body.layout.max_vertices == 1 && body.layout.max_primitives == 1);
+         CHECK(body.layout.max_vertices == (mode == 1 ? 4u : 1u) &&
+               body.layout.max_primitives == (mode == 0 ? 2u : 1u));
          CHECK(hk_apple9_native_shader_valid(&part.info, &body, HK_APPLE9_NATIVE_MESH));
+         /* Compiled validator must reject unnormalized zero-capacity layouts. */
+         struct agx_apple9_mesh_body_info zero_body = body;
+         zero_body.empty_output = false;
+         zero_body.layout.max_primitives = 0;
+         CHECK(!hk_apple9_native_shader_valid(&part.info, &zero_body,
+                                              HK_APPLE9_NATIVE_MESH));
          free(part.binary);
          ralloc_free(nir);
       }

@@ -443,14 +443,32 @@ check_multiview_key(void)
       ralloc_free(mesh);
    }
 
-   /* V + P > 256 cannot allocate provoking-vertex layer duplicates and must
-    * decline multiview native admission cleanly without mutating NIR. */
-   nir_shader *oversized = producer(true);
-   oversized->info.mesh.max_vertices_out = 200;
-   oversized->info.mesh.max_primitives_out = 100;
+   /* Per-vertex multiview Layer injection avoids provoking-vertex duplication,
+    * so V + P > 256 (e.g. V=200/P=100) stays native under multiview too. */
+   nir_shader *wide = producer(true);
+   wide->info.mesh.max_vertices_out = 200;
+   wide->info.mesh.max_primitives_out = 100;
    struct hk_apple9_graphics_key key = {.is_multiview = true};
-   bool supported = true;
+   bool supported = false;
    const char *reason = NULL;
+   CHECK(hk_apple9_native_mesh_check(wide, &key, &supported, &reason) == VK_SUCCESS);
+   CHECK(supported);
+   struct agx_shader_part wide_part = {0};
+   struct agx_apple9_mesh_body_info wide_info;
+   CHECK(hk_apple9_compile_native_mesh_program(wide, &key, &wide_part, &wide_info,
+                                               &reason));
+   CHECK(wide_info.writes_layer_viewport && wide_part.info.writes_layer_viewport);
+   CHECK(hk_apple9_native_shader_valid(&wide_part.info, &wide_info,
+                                       HK_APPLE9_NATIVE_MESH));
+   free(wide_part.binary);
+   ralloc_free(wide);
+
+   /* Vertices > 256 still decline multiview native admission cleanly. */
+   nir_shader *oversized = producer(true);
+   oversized->info.mesh.max_vertices_out = 257;
+   oversized->info.mesh.max_primitives_out = 100;
+   supported = true;
+   reason = NULL;
    CHECK(hk_apple9_native_mesh_check(oversized, &key, &supported, &reason) == VK_SUCCESS);
    CHECK(!supported && reason);
    ralloc_free(oversized);

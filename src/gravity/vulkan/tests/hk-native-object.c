@@ -1122,10 +1122,13 @@ main(int argc, char **argv)
             !nm->variants[HK_MESH_VARIANT_MAIN].info.mesh.native_task_bridge);
       destroy_pair(dev, t, m, f);
 
+      /* Unbounded EmitMeshTasksEXT can legally emit > 2^20 - 1 child groups
+       * (maxMeshWorkGroupTotalCount == 2^22), which hardware OBJECT_GRID_EXPORT
+       * drops: route cleanly to Task Bridge (which has GPU overflow fallback). */
       compile_pair(dev, 32, 64, 0, 2, true, false, &t, &m, &f);
       nm = hk_api_shader_native(m);
-      CHECK(nm && nm->variants[HK_MESH_VARIANT_MAIN].info.mesh.native_object &&
-            !nm->variants[HK_MESH_VARIANT_MAIN].info.mesh.native_task_bridge);
+      CHECK(nm && !nm->variants[HK_MESH_VARIANT_MAIN].info.mesh.native_object &&
+            nm->variants[HK_MESH_VARIANT_MAIN].info.mesh.native_task_bridge);
       destroy_pair(dev, t, m, f);
 
       /* G11: VK_KHR_fragment_shader_barycentric compiles natively for mesh + FS

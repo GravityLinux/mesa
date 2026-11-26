@@ -3002,7 +3002,11 @@ hk_apple9_native_mesh_leaves_eligible(struct hk_cmd_buffer *cmd,
     * empty grid on the GPU and launch a safe (1, 1, 1) dummy group; require the
     * compiler-emitted empty-grid guard on the mesh shader binary. Native OBJECT
     * indirect (0x72000600) natively launches zero workgroups on zero counts,
-    * and predicated OBJECT draws check cond_render_predicate in the prologue. */
+    * and predicated OBJECT draws check cond_render_predicate in the prologue.
+    * Task-bridge dispatches lack a predicate check and must decline when
+    * conditional rendering applies. */
+   if (hk_cond_render_applies(cmd) && has_task && !use_native_object)
+      return false;
    if ((!direct || hk_cond_render_applies(cmd)) &&
        !use_native_object &&
        !main->info.apple9_native.guard_empty_grid)
@@ -3032,7 +3036,8 @@ hk_apple9_native_mesh_leaves_eligible(struct hk_cmd_buffer *cmd,
          agx_apple9_task_payload_alloc_bytes(&main->info.apple9_native);
       bool uses_payload = t->info.apple9_native.task_payload_size_B ||
                           t->info.apple9_native.writes_child_grid ||
-                          main->info.apple9_native.reads_native_payload;
+                          main->info.apple9_native.reads_native_payload ||
+                          main->info.apple9_native.reads_child_grid;
       if (!hk_apple9_native_object_available_device(dev) ||
           (hk_cond_render_applies(cmd) &&
            !t->info.apple9_native.cond_render_guard) ||
@@ -3043,9 +3048,14 @@ hk_apple9_native_mesh_leaves_eligible(struct hk_cmd_buffer *cmd,
           t->info.apple9_native.task_payload_size_B >
              AGX_NATIVE_OBJECT_MAX_PAYLOAD_BYTES ||
           hk_apple9_native_object_tg_memory_bytes(&t->info.apple9_native) >
-             AGX_NATIVE_OBJECT_MAX_SHARED_BYTES)
+             AGX_NATIVE_OBJECT_MAX_SHARED_BYTES ||
+          /* Hardware OBJECT_GRID_EXPORT silently drops child mesh grids >
+           * 2^20 - 1; enforce the per-parent child cap independently of the
+           * 2^22 parent OBJECT grid limit and wrap-safe ring state. */
+          t->info.task.max_mesh_groups > HK_APPLE9_NATIVE_MAX_GROUP_TOTAL)
          return false;
-      if (main->info.apple9_native.reads_native_payload) {
+      if (main->info.apple9_native.reads_native_payload ||
+          main->info.apple9_native.reads_child_grid) {
          if (t->info.apple9_native.key.hw_payload !=
                 main->info.apple9_native.key.hw_payload ||
              t->info.apple9_native.key.payload_data_offset_B !=
@@ -3069,7 +3079,7 @@ hk_apple9_native_mesh_leaves_eligible(struct hk_cmd_buffer *cmd,
               mesh_payload_alloc_B > AGX_NATIVE_OBJECT_MP_PAYLOAD_BYTES))
             return false;
          if (ring_max != UINT64_MAX) {
-            if (!max_groups || t->info.task.max_mesh_groups == UINT32_MAX ||
+            if (!max_groups ||
                 (t->info.task.max_mesh_groups &&
                  groups > max_groups / t->info.task.max_mesh_groups))
                return false;
@@ -3426,6 +3436,9 @@ hk_apple9_draw_mesh(struct hk_cmd_buffer *cmd, uint32_t draw_id,
                   .task_grids = p->task_grids,
                   .task_count = groups,
                   .payload_stride_B = p->payload_stride_B,
+                  .mesh_primitives = gfx->mesh_pg_query,
+                  .mesh_invocations = hk_mesh_stat(
+                     cmd, VK_QUERY_PIPELINE_STATISTIC_MESH_SHADER_INVOCATIONS_BIT_EXT),
                };
                for (unsigned v = 0; v < ARRAY_SIZE(ep->primitive_varying_B); ++v) {
                   ep->primitive_varying_B[v] = hk_mesh_slot_offset_B(

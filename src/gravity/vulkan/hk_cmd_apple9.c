@@ -1799,10 +1799,20 @@ hk_apple9_prepare_draw_ex(struct hk_cmd_buffer *cmd, bool reads_buffers,
       if (s != MESA_SHADER_FRAGMENT && s != MESA_SHADER_COMPUTE && gfx->shaders[s])
          pre_raster_writes = gfx->shaders[s]->writes_memory;
    }
+   pre_raster_writes |=
+      gfx->shaders[MESA_SHADER_MESH] &&
+      (gfx->mesh_pg_query ||
+       (gfx->descriptors.root.draw.pipeline_stats_flags &
+        (VK_QUERY_PIPELINE_STATISTIC_TASK_SHADER_INVOCATIONS_BIT_EXT |
+         VK_QUERY_PIPELINE_STATISTIC_MESH_SHADER_INVOCATIONS_BIT_EXT |
+         VK_QUERY_PIPELINE_STATISTIC_CLIPPING_INVOCATIONS_BIT |
+         VK_QUERY_PIPELINE_STATISTIC_CLIPPING_PRIMITIVES_BIT)));
    bool writes =
       pre_raster_writes ||
       (gfx->shaders[MESA_SHADER_FRAGMENT] &&
-       gfx->shaders[MESA_SHADER_FRAGMENT]->writes_memory);
+       gfx->shaders[MESA_SHADER_FRAGMENT]->writes_memory) ||
+      !!(gfx->descriptors.root.draw.pipeline_stats_flags &
+         VK_QUERY_PIPELINE_STATISTIC_FRAGMENT_SHADER_INVOCATIONS_BIT);
    const bool split_hoisted = writes && cs->merge_hoisted;
 
    if (unlikely(split_native || split_occlusion || split_samples ||
@@ -2528,7 +2538,8 @@ hk_apple9_draw_impl(struct hk_cmd_buffer *cmd, uint32_t draw_id,
        vertex->varying_components) {
       const uint64_t fs_flat =
          shaders[1]->info.fs.interp.flat | VARYING_BIT_PRIMITIVE_ID |
-         VARYING_BIT_VIEWPORT | VARYING_BIT_FOGC | VARYING_BIT_TEX6;
+         VARYING_BIT_VIEWPORT | VARYING_BIT_FOGC | VARYING_BIT_EDGE |
+         VARYING_BIT_TEX6;
       const uint64_t fs_linear =
          (shaders[1]->info.fs.interp.linear | VARYING_BIT_TEX7) & ~fs_flat;
       bool group_mismatch = false;

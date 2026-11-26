@@ -11,7 +11,8 @@ agx_apple9_mesh_state_build(uint32_t out[AGX_APPLE9_MESH_STATE_WORDS],
    if (!out || !p || !p->layout)
       return false;
    const struct agx_apple9_mesh_layout *l = p->layout;
-   /* Per-primitive outputs still need a separate completion and PPP contract.
+   /* Hardware 0xd0 per-primitive outputs are driven via layout->primitive_components
+    * (the separate primitive_output struct remains reserved/must be zero).
     * Hardware OBJECT -> MESH payloads up to 16 KiB are encoded in words[9] as
     * ceil(payload_bytes / 1024) (1..16 KiB slots inside the 512 KiB 0x1ca48
     * payload aperture). */

@@ -1269,8 +1269,8 @@ hk_get_device_properties(const struct agx_device *dev,
       .prefersLocalInvocationPrimitiveOutput = false,
       .prefersCompactVertexOutput = true,
       .prefersCompactPrimitiveOutput = true,
-      /* VK_KHR_compute_shader_derivatives: task/mesh workgroups run as compute
-       * kernels with linear invocation order. */
+      /* VK_KHR_compute_shader_derivatives: not advertised on task/mesh stages
+       * so native OBJECT/MESH launches are not constrained to quad alignment. */
       .meshAndTaskShaderDerivatives = false,
 
       /* VK_EXT_blend_operation_advanced */
