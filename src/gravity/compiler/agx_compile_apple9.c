@@ -6309,7 +6309,10 @@ apple9_emit_block(struct apple9_dag_lower *lower, struct util_dynarray *stores,
          }
          if (intr->intrinsic == nir_intrinsic_image_store_block_agx) {
             bool multisampled = nir_intrinsic_image_dim(intr) == GLSL_SAMPLER_DIM_MS;
+            bool sample_zero =
+               (nir_intrinsic_access(intr) & AGX_APPLE9_BLOCK_STORE_SAMPLE_ZERO) != 0;
             if ((!multisampled && nir_intrinsic_image_dim(intr) != GLSL_SAMPLER_DIM_2D) ||
+                (multisampled && sample_zero) ||
                 nir_intrinsic_explicit_coord(intr))
                return false;
             enum pipe_format format = nir_intrinsic_format(intr);
@@ -6333,7 +6336,8 @@ apple9_emit_block(struct apple9_dag_lower *lower, struct util_dynarray *stores,
             src[2] = apple9_dag_shift_imm(lower, nir_op_ishl, src[2], 16);
             if (!agx_apple9_vir_emit_block_image_store(&lower->program, src, image,
                                                        tile_format, multisampled,
-                                                       nir_intrinsic_image_array(intr)))
+                                                       nir_intrinsic_image_array(intr),
+                                                       sample_zero))
                return false;
             continue;
          }

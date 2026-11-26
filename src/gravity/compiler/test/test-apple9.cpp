@@ -12775,6 +12775,26 @@ TEST(Apple9Encoding, BlockExportUsesAllocatedTupleAndImageSlot)
    phys[1] = 10;
    EXPECT_FALSE(agx_apple9_pack_vir_instruction(&store, phys, &packed, &reason));
    phys[1] = 9;
+   /* 1x SAMPLE_ZERO sets mode bit 6 (0x40 -> 0x5e8 2D / 0x568 2D Array) and
+    * rejects multisampled + sample_zero combinations. */
+   store.block_store_sample_zero = true;
+   EXPECT_FALSE(agx_apple9_pack_vir_instruction(&store, phys, &packed, &reason));
+   store.texture_multisampled = false;
+   store.texture_dimension = 2;
+   ASSERT_TRUE(agx_apple9_pack_vir_instruction(&store, phys, &packed, &reason));
+   EXPECT_EQ(packed.bytes[8], 0x68);
+   EXPECT_EQ(packed.bytes[9], 0x15);
+   store.texture_dimension = 0;
+   store.encoding = AGX_APPLE9_ENC_BLOCK_IMAGE_STORE;
+   store.nr_srcs = 3;
+   ASSERT_TRUE(agx_apple9_pack_vir_instruction(&store, phys, &packed, &reason));
+   EXPECT_EQ(packed.bytes[8], 0xe8);
+   EXPECT_EQ(packed.bytes[9], 0x15);
+   store.block_store_sample_zero = false;
+   ASSERT_TRUE(agx_apple9_pack_vir_instruction(&store, phys, &packed, &reason));
+   EXPECT_EQ(packed.bytes[8], 0xa8);
+   EXPECT_EQ(packed.bytes[9], 0x15);
+   phys[1] = 9;
    store.texture_index = 16;
    EXPECT_FALSE(agx_apple9_pack_vir_instruction(&store, phys, &packed, &reason));
 }
@@ -13703,7 +13723,7 @@ TEST_F(Apple9Completion, BlockImageStoresConsumeTheirCoordinatePublications)
    for (unsigned i = 0; i < 4; ++i) {
       uint32_t src[] = {x, y, offset, zero};
       ASSERT_TRUE(agx_apple9_vir_emit_block_image_store(
-         &p, src, i, 0, false, false));
+         &p, src, i, 0, false, false, false));
       uint32_t add[] = {x, y};
       x = agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_IADD,
          AGX_APPLE9_ENC_INT_ADD_EXTENDED, add, 2, 0);

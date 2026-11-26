@@ -328,7 +328,8 @@ if with_tests
                            inc_src, inc_gravity],
     dependencies : [gravity_vk_deps], link_with : [libgravity_vk],
     link_args : ['-Wl,--wrap=agx_bo_create', '-Wl,--wrap=agx_bo_unreference',
-                 '-Wl,--wrap=agx_bo_cache_evict_all', '-Wl,--wrap=__vk_errorf']), suite : ['gravity'])
+                 '-Wl,--wrap=agx_bo_cache_evict_all', '-Wl,--wrap=__vk_errorf',
+                 '-Wl,--wrap=agx_compile_apple9_fragment_mrt']), suite : ['gravity'])
   test('gravity-hk-push-uploads', executable('gravity-hk-push-uploads', 'tests/hk-push-uploads.c',
     include_directories : [inc_gallium, inc_gallium_aux, inc_include,
                            inc_src, inc_gravity],

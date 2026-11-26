@@ -583,7 +583,7 @@ hk_render_merge_end(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
    struct hk_image_view *views[HK_MAX_RTS] = {NULL};
 
    if (!cs || cs->timestamp.end.handle || render->feedback ||
-       render->inline_resolve_2a_mask || render->inline_resolve_2b_mask ||
+       render->hw_resolve_mask ||
        !hk_render_merge_enabled(cmd) ||
        cmd->sync_fallback || cmd->current_cs.pre_gfx ||
        cmd->current_cs.post_gfx || cmd->tess_batch.draws ||
@@ -1526,10 +1526,17 @@ hk_CmdBeginRendering(VkCommandBuffer commandBuffer,
               unaligned_render_area ? " unaligned" : "");
 
    if (!merge && !resume) {
-      hk_apple9_prepare_inline_resolve(cmd, pRenderingInfo,
-                                       incomplete_render_area);
-      u_foreach_bit(i, render->inline_resolve_2b_mask) {
-         hk_feedback_invalidate_view(cmd, render->color_att[i].resolve_iview);
+      hk_apple9_prepare_hw_resolve(cmd, pRenderingInfo, incomplete_render_area);
+      u_foreach_bit(i, render->hw_resolve_mask) {
+         struct hk_image_view *rview = render->color_att[i].resolve_iview;
+         const struct hk_image *rimg =
+            container_of(rview->vk.image, struct hk_image, vk);
+         if (rimg->planes[rview->planes[0].image_plane].layout.tiling ==
+             AIL_TILING_LINEAR)
+            render->linear_store = true;
+         if (hk_image_view_may_be_read_as_image(rview, rview->vk.aspects))
+            hk_render_note_image_store(render, NULL, rview);
+         hk_feedback_invalidate_view(cmd, rview);
       }
    }
 
@@ -1830,10 +1837,10 @@ hk_CmdBeginRendering(VkCommandBuffer commandBuffer,
        * roundtrip of memory-->tilebuffer-->memory wastes a tremendous amount of
        * memory bandwidth. Any draw marks a tile as non-empty, so we only need
        * to process empty tiles if the background+EOT programs have a side
-       * effect. This is the case exactly when there is an attachment we are
-       * fast clearing and then storing.
+       * effect: a fast clear being stored, or a hardware EOT MSAA resolve.
        */
-      cs->cr.process_empty_tiles = resolved_clear;
+      cs->cr.process_empty_tiles =
+         resolved_clear || render->hw_resolve_mask != 0;
    }
 }
 
@@ -1847,12 +1854,22 @@ hk_CmdEndRendering2KHR(VkCommandBuffer commandBuffer,
 
    struct hk_rendering_state *render = &cmd->state.gfx.render;
 
-   hk_apple9_emit_inline_resolve(cmd);
-
    /* The last control stream of the render pass is special since it gets its
-    * stores dropped. Swap it in.
+    * stores dropped (and runs any hardware EOT MSAA resolves). Swap it in.
     */
    struct hk_cs *cs = cmd->current_cs.gfx;
+   if (render->hw_resolve_mask) {
+      if (!cs)
+         cs = hk_cmd_buffer_get_cs(cmd, false);
+      if (cs) {
+         cs->cr.process_empty_tiles = true;
+         cs->linear_store |= render->linear_store;
+         hk_cs_merge_written_images(cs, render);
+      }
+      u_foreach_bit(rt, render->hw_resolve_mask) {
+         render->color_att[rt].resolve_mode = VK_RESOLVE_MODE_NONE;
+      }
+   }
    if (cs) {
       cs->cr.eot.main = (render->flags & VK_RENDERING_SUSPENDING_BIT)
                            ? render->cr.eot.partial : render->cr.eot.main;

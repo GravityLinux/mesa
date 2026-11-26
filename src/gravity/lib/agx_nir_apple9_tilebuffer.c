@@ -20,32 +20,41 @@ agx_nir_apple9_tilebuffer(const nir_shader_compiler_options *options,
    nir_builder b = nir_builder_init_simple_shader(
       MESA_SHADER_FRAGMENT, options,
       key->store ? "color store" : "color reload");
-   if (!key->mask) {
+   if (!key->mask && !(key->store && key->resolve_1x_mask)) {
       nir_shader_gather_info(b.shader, b.impl);
       return b.shader;
    }
    if (key->store) {
-      b.shader->info.num_images = key->count;
+      b.shader->info.num_images = key->resolve_1x_mask ? 16 : key->count;
       nir_def *group = nir_load_tile_id_agx(&b);
       nir_def *xy =
          nir_vec2(&b, nir_imul_imm(&b, nir_channel(&b, group, 0), 32),
                   nir_imul_imm(&b, nir_channel(&b, group, 1),
                                key->samples == 4 ? 16 : 32));
+      nir_def *coords =
+         key->layered
+            ? nir_vec4(&b, nir_channel(&b, xy, 0), nir_channel(&b, xy, 1),
+                       nir_load_layer_id(&b), nir_imm_int(&b, 0))
+            : nir_pad_vec4(&b, xy);
       unsigned offset = 0;
       for (unsigned rt = 0; rt < key->count; ++rt) {
+         enum pipe_format tile_fmt = agx_apple9_color_tile_format(key->formats[rt]);
          if (key->mask & BITFIELD_BIT(rt)) {
-            bool export_1x = (key->resolve_1x_mask & BITFIELD_BIT(rt)) != 0;
             nir_image_store_block_agx(
-               &b, nir_imm_int(&b, rt), nir_imm_int(&b, offset),
-               key->layered
-                  ? nir_vec4(&b, nir_channel(&b, xy, 0), nir_channel(&b, xy, 1),
-                             nir_load_layer_id(&b), nir_imm_int(&b, 0))
-                  : nir_pad_vec4(&b, xy),
+               &b, nir_imm_int(&b, rt), nir_imm_int(&b, offset), coords,
                .image_array = key->layered,
-               .format = agx_apple9_color_tile_format(key->formats[rt]),
+               .format = tile_fmt,
                .image_dim =
-                  (key->samples > 1 && !export_1x) ? GLSL_SAMPLER_DIM_MS
-                                                   : GLSL_SAMPLER_DIM_2D);
+                  key->samples > 1 ? GLSL_SAMPLER_DIM_MS : GLSL_SAMPLER_DIM_2D);
+         }
+         if (key->resolve_1x_mask & BITFIELD_BIT(rt)) {
+            bool sample0 = (key->resolve_sample0_mask & BITFIELD_BIT(rt)) != 0;
+            nir_image_store_block_agx(
+               &b, nir_imm_int(&b, 8 + rt), nir_imm_int(&b, offset), coords,
+               .image_array = key->layered,
+               .format = tile_fmt,
+               .image_dim = GLSL_SAMPLER_DIM_2D,
+               .access = sample0 ? AGX_APPLE9_BLOCK_STORE_SAMPLE_ZERO : 0);
          }
          offset += 4 * agx_apple9_color_words(key->formats[rt]);
       }
@@ -135,112 +144,7 @@ agx_nir_apple9_tilebuffer(const nir_shader_compiler_options *options,
       }
    }
    nir_shader_gather_info(b.shader, b.impl);
-   return b.shader;
-}
-
-nir_shader *
-agx_nir_apple9_inline_resolve(const nir_shader_compiler_options *options,
-                              const struct agx_apple9_inline_resolve_key *key)
-{
-   nir_builder b = nir_builder_init_simple_shader(
-      MESA_SHADER_FRAGMENT, options, "apple9 inline msaa resolve");
-
-   nir_def *xy = key->image_write_mask
-                    ? nir_u2u32(&b, nir_load_pixel_coord(&b))
-                    : NULL;
-   nir_def *coords = NULL;
-   if (key->image_write_mask) {
-      coords = nir_vec3(&b, nir_channel(&b, xy, 0), nir_channel(&b, xy, 1),
-                        key->layered ? nir_load_layer_id(&b)
-                                     : nir_imm_int(&b, 0));
-   }
-
-   unsigned offset = 0;
-   for (unsigned rt = 0; rt < key->count; ++rt) {
-      enum pipe_format format = key->formats[rt];
-      unsigned words = agx_apple9_color_words(format);
-      enum agx_apple9_resolve_op op = key->ops[rt];
-      if (op == AGX_APPLE9_RESOLVE_NONE) {
-         offset += 4 * words;
-         continue;
-      }
-
-      enum pipe_format tile_format =
-         util_format_linear(agx_apple9_color_tile_format(format));
-      bool is_sint = util_format_is_pure_sint(format);
-      bool is_uint = util_format_is_pure_uint(format);
-      bool is_srgb = util_format_is_srgb(format) &&
-                     !(key->srgb_skip_transfer_mask & BITFIELD_BIT(rt));
-      unsigned nsamples =
-         op == AGX_APPLE9_RESOLVE_SAMPLE_ZERO ? 1 : key->samples;
-
-      nir_def *acc = NULL;
-      for (unsigned s = 0; s < nsamples; ++s) {
-         nir_def *packed = nir_load_local_pixel_agx(
-            &b, words, 32, nir_imm_intN_t(&b, 1u << s, 16),
-            .base = offset, .format = agx_apple9_color_raw_format(words));
-         nir_def *c = nir_format_unpack_rgba(&b, packed, tile_format);
-         if (util_format_is_float(tile_format)) {
-            if (util_format_is_unorm(format))
-               c = nir_fsat(&b, c);
-            else if (util_format_is_snorm(format))
-               c = nir_fclamp(&b, c, nir_imm_float(&b, -1.0f),
-                              nir_imm_float(&b, 1.0f));
-         }
-         if (is_srgb && op == AGX_APPLE9_RESOLVE_AVERAGE) {
-            nir_def *alpha = nir_channel(&b, c, 3);
-            c = nir_vector_insert_imm(&b, nir_format_srgb_to_linear(&b, c),
-                                      alpha, 3);
-         }
-
-         if (s == 0) {
-            acc = c;
-         } else if (op == AGX_APPLE9_RESOLVE_AVERAGE) {
-            acc = nir_fadd(&b, acc, c);
-         } else if (op == AGX_APPLE9_RESOLVE_MIN) {
-            acc = is_sint ? nir_imin(&b, acc, c)
-                  : is_uint ? nir_umin(&b, acc, c)
-                            : nir_fmin(&b, acc, c);
-         } else if (op == AGX_APPLE9_RESOLVE_MAX) {
-            acc = is_sint ? nir_imax(&b, acc, c)
-                  : is_uint ? nir_umax(&b, acc, c)
-                            : nir_fmax(&b, acc, c);
-         }
-      }
-
-      if (op == AGX_APPLE9_RESOLVE_AVERAGE) {
-         acc = nir_fmul_imm(&b, acc, 1.0f / (float)key->samples);
-         if (is_srgb) {
-            nir_def *alpha = nir_channel(&b, acc, 3);
-            acc = nir_vector_insert_imm(&b, nir_format_linear_to_srgb(&b, acc),
-                                        alpha, 3);
-         }
-      }
-
-      if (key->image_write_mask & BITFIELD_BIT(rt)) {
-         nir_alu_type src_type = is_sint ? nir_type_int32
-                                 : is_uint ? nir_type_uint32
-                                           : nir_type_float32;
-         nir_image_store_apple9_agx(&b, nir_imm_int(&b, rt), coords, acc,
-                                    .src_type = src_type,
-                                    .image_dim = GLSL_SAMPLER_DIM_2D,
-                                    .image_array = key->layered);
-      }
-
-      if (key->tile_write_mask & BITFIELD_BIT(rt)) {
-         nir_def *packed = nir_format_pack_rgba(&b, tile_format, acc);
-         packed = nir_u2u32(&b, packed);
-         nir_store_local_pixel_agx(
-            &b, nir_trim_vector(&b, packed, words),
-            nir_imm_intN_t(&b, BITFIELD_MASK(key->samples), 16),
-            nir_undef(&b, 2, 16), .base = offset,
-            .format = agx_apple9_color_raw_format(words),
-            .write_mask = BITFIELD_MASK(words));
-      }
-
-      offset += 4 * words;
-   }
-
-   nir_shader_gather_info(b.shader, b.impl);
+   if (key->store)
+      b.shader->info.num_images = key->resolve_1x_mask ? 16 : key->count;
    return b.shader;
 }

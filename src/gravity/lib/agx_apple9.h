@@ -34,6 +34,10 @@ extern "C" {
 /* Linear sampled textures encode (row_bytes / 16) - 1 in 16 bits. */
 #define AGX_APPLE9_MAX_LINEAR_STRIDE (1u << 20)
 
+/* PBE bit 125 (address word bit 61): linear-space sRGB decode -> average ->
+ * encode during hardware 1x MSAA resolve BLOCK_IMAGE_STORE. */
+#define AGX_APPLE9_PBE_ADDR_SRGB (UINT64_C(1) << 61)
+
 struct agx_device;
 struct agx_bo;
 struct agx_shader_body;

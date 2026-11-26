@@ -224,8 +224,8 @@ hk_get_device_extensions(const struct hk_instance *instance,
       .EXT_depth_clamp_control = true,
       .EXT_ycbcr_2plane_444_formats = true,
       .EXT_ycbcr_image_arrays = true,
-      /* Resolves are vk_meta blits, which honor the transfer function
-       * flags. */
+      /* Hardware EOT MSAA resolves control the sRGB transfer function via PBE
+       * bit 125; fallback resolves use vk_meta blits which also honor the flag. */
       .KHR_maintenance10 = true,
 
       /* Apple9 native / emulated feature extensions */

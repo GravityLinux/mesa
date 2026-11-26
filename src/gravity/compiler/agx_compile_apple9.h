@@ -95,6 +95,9 @@ bool agx_compile_apple9_fragment(nir_shader *nir,
 /* Internal per-draw system values share the ordinary buffer-address table.
  * API UBOs use 0..31; vertex bindings use 32..63. */
 #define AGX_APPLE9_GRAPHICS_SYSVAL_BINDING 64
+/* image_store_block_agx access flag: export sample 0 verbatim (mode |= 0x40)
+ * instead of hardware averaging when resolving an MSAA tile to a 1x target. */
+#define AGX_APPLE9_BLOCK_STORE_SAMPLE_ZERO ACCESS_RESTRICT
 #define AGX_APPLE9_SAMPLER_BIAS_OFFSET 16
 #define AGX_APPLE9_SAMPLER_BIAS_COUNT 32
 #define AGX_APPLE9_TEXTURE_INFO_OFFSET (16 + AGX_APPLE9_SAMPLER_BIAS_COUNT * sizeof(float))

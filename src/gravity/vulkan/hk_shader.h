@@ -679,6 +679,15 @@ hk_native_producer_object(struct hk_api_shader *shader)
 struct vk_graphics_pipeline_state;
 struct vk_depth_stencil_state;
 
+static inline VkResult
+hk_apple9_compile_failure_code(const char *reason)
+{
+   if (!reason || strstr(reason, "out of memory") != NULL ||
+       strstr(reason, "OOM") != NULL)
+      return VK_ERROR_OUT_OF_HOST_MEMORY;
+   return VK_ERROR_FEATURE_NOT_PRESENT;
+}
+
 bool hk_apple9_zs_writes(const struct vk_depth_stencil_state *ds,
                          VkImageAspectFlags aspects);
 

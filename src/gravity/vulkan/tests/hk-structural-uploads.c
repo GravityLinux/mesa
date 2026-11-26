@@ -16,13 +16,38 @@
 static struct agx_bo *bos[128];
 static unsigned allocations, live_bos, view_cases;
 static bool fail_alloc;
+static bool fail_compile_oom;
+#ifndef main
+bool __real_agx_compile_apple9_fragment_mrt(
+   nir_shader *, const struct agx_apple9_varying_layout *,
+   const struct agx_apple9_blend *, unsigned, struct agx_shader_part *,
+   const char **);
+bool __wrap_agx_compile_apple9_fragment_mrt(
+   nir_shader *, const struct agx_apple9_varying_layout *,
+   const struct agx_apple9_blend *, unsigned, struct agx_shader_part *,
+   const char **);
+bool
+__wrap_agx_compile_apple9_fragment_mrt(
+   nir_shader *nir, const struct agx_apple9_varying_layout *varyings,
+   const struct agx_apple9_blend *blend, unsigned count,
+   struct agx_shader_part *out, const char **reason)
+{
+   if (fail_compile_oom) {
+      if (reason)
+         *reason = "out of memory emitting Apple9 machine code";
+      return false;
+   }
+   return __real_agx_compile_apple9_fragment_mrt(nir, varyings, blend, count,
+                                                 out, reason);
+}
+#endif
 VkResult __wrap___vk_errorf(const void *, VkResult, const char *, int,
                             const char *, ...);
 VkResult
 __wrap___vk_errorf(const void *obj, VkResult error, const char *file, int line,
                    const char *format, ...)
 {
-   CHECK(fail_alloc);
+   CHECK(fail_alloc || fail_compile_oom);
    return error;
 }
 struct agx_bo *__wrap_agx_bo_create(struct agx_device *, size_t, unsigned,
@@ -141,6 +166,256 @@ check_view(struct hk_device *dev, VkFormat format, unsigned samples,
    ++view_cases;
 }
 
+static void
+init_test_image_view(struct hk_device *dev, struct hk_image *image,
+                     VkImageView *handle_out, VkFormat format,
+                     unsigned samples, unsigned width, unsigned height,
+                     unsigned layers, bool compressed, uint64_t base_addr)
+{
+   const VkImageCreateInfo ci = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+      .imageType = VK_IMAGE_TYPE_2D,
+      .format = format,
+      .extent = {width, height, 1},
+      .mipLevels = 1,
+      .arrayLayers = layers,
+      .samples = samples,
+      .tiling = VK_IMAGE_TILING_OPTIMAL,
+      .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+   };
+   memset(image, 0, sizeof(*image));
+   vk_image_init(&dev->vk, &image->vk, &ci);
+   image->plane_count = 1;
+   image->planes[0].addr = base_addr;
+   struct ail_layout *layout = &image->planes[0].layout;
+   *layout = (struct ail_layout){
+      .width_px = width,
+      .height_px = height,
+      .depth_px = layers,
+      .levels = 1,
+      .sample_count_sa = samples,
+      .format = vk_format_to_pipe_format(format),
+      .tiling = AIL_TILING_GPU,
+      .renderable = true,
+      .compressed = compressed,
+   };
+   ail_make_miptree(layout);
+   VkImageViewCreateInfo vi = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+      .image = hk_image_to_handle(image),
+      .viewType =
+         layers > 1 ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D,
+      .format = format,
+      .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, layers},
+   };
+   CHECK(hk_CreateImageView(hk_device_to_handle(dev), &vi, NULL, handle_out) ==
+         VK_SUCCESS);
+}
+
+static void
+check_hw_eot_resolve(struct hk_device *dev, struct hk_cmd_buffer *cmd)
+{
+   VkDevice device = hk_device_to_handle(dev);
+   struct hk_image ms_srgb, r_srgb, ms_f32, r_f32;
+   VkImageView ms_srgb_h, r_srgb_h, ms_f32_h, r_f32_h;
+   const uint64_t addr_ms_srgb = UINT64_C(0x2000000000);
+   const uint64_t addr_r_srgb  = UINT64_C(0x2010000000);
+   const uint64_t addr_ms_f32  = UINT64_C(0x2020000000);
+   const uint64_t addr_r_f32   = UINT64_C(0x2030000000);
+   init_test_image_view(dev, &ms_srgb, &ms_srgb_h, VK_FORMAT_R8G8B8A8_SRGB, 4,
+                        128, 64, 1, false, addr_ms_srgb);
+   init_test_image_view(dev, &r_srgb, &r_srgb_h, VK_FORMAT_R8G8B8A8_SRGB, 1,
+                        128, 64, 1, true, addr_r_srgb);
+   init_test_image_view(dev, &ms_f32, &ms_f32_h, VK_FORMAT_R32_SFLOAT, 4,
+                        128, 64, 1, false, addr_ms_f32);
+   init_test_image_view(dev, &r_f32, &r_f32_h, VK_FORMAT_R32_SFLOAT, 1,
+                        128, 64, 1, false, addr_r_f32);
+
+   struct hk_rendering_state *render = &cmd->state.gfx.render;
+   VkRenderingAttachmentInfo att[2] = {
+      {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+         .imageView = ms_srgb_h,
+         .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+         .resolveMode = VK_RESOLVE_MODE_AVERAGE_BIT,
+         .resolveImageView = r_srgb_h,
+         .resolveImageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+         .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+         .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+      },
+      {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+         .imageView = ms_f32_h,
+         .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+         .resolveMode = VK_RESOLVE_MODE_AVERAGE_BIT,
+         .resolveImageView = r_f32_h,
+         .resolveImageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+         .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+         .storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
+      },
+   };
+   VkRenderingInfo info = {
+      .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+      .renderArea = {{0, 0}, {128, 64}},
+      .layerCount = 1,
+      .colorAttachmentCount = 2,
+      .pColorAttachments = att,
+   };
+
+   memset(render, 0, sizeof(*render));
+   render->color_att_count = 2;
+   render->color_att[0].iview = hk_image_view_from_handle(ms_srgb_h);
+   render->color_att[0].resolve_iview = hk_image_view_from_handle(r_srgb_h);
+   render->color_att[1].iview = hk_image_view_from_handle(ms_f32_h);
+   render->color_att[1].resolve_iview = hk_image_view_from_handle(r_f32_h);
+   render->tilebuffer.nr_samples = 4;
+   render->cr.width = 128;
+   render->cr.height = 64;
+   render->cr.layers = 1;
+
+   /* Incomplete render area must fall back to meta. */
+   hk_apple9_prepare_hw_resolve(cmd, &info, true);
+   CHECK(render->hw_resolve_mask == 0);
+
+   /* RT0 (SRGB AVERAGE) qualifies; RT1 (F32 AVERAGE) falls back to meta. */
+   hk_apple9_prepare_hw_resolve(cmd, &info, false);
+   CHECK(render->hw_resolve_mask == 0x1);
+   CHECK(render->hw_resolve_sample0_mask == 0x0);
+
+   /* RT1 (F32 SAMPLE_ZERO) qualifies with sample0 bit set; MIN/MAX fall back. */
+   att[1].resolveMode = VK_RESOLVE_MODE_MIN_BIT;
+   render->hw_resolve_mask = render->hw_resolve_sample0_mask = 0;
+   hk_apple9_prepare_hw_resolve(cmd, &info, false);
+   CHECK(render->hw_resolve_mask == 0x1);
+
+   att[1].resolveMode = VK_RESOLVE_MODE_SAMPLE_ZERO_BIT;
+   render->hw_resolve_mask = render->hw_resolve_sample0_mask = 0;
+   hk_apple9_prepare_hw_resolve(cmd, &info, false);
+   CHECK(render->hw_resolve_mask == 0x3);
+   CHECK(render->hw_resolve_sample0_mask == 0x2);
+
+   /* Verify EOT PBE bit 125 (AGX_APPLE9_PBE_ADDR_SRGB) for sRGB AVERAGE,
+    * SKIP_TRANSFER_FUNCTION_BIT_KHR, and sRGB SAMPLE_ZERO, plus exact target
+    * addresses in dual-export slot packing (slot 0 = RT0 MSAA, slot 1 = RT0 1x,
+    * slot 2 = RT1 1x). */
+   const uint64_t addr_mask = BITFIELD64_MASK(44);
+   CHECK(hk_apple9_render_inputs(cmd, &info));
+   for (unsigned mode = 0; mode < 3; ++mode) {
+      render->color_att[0].flags =
+         mode == 1 ? VK_RENDERING_ATTACHMENT_RESOLVE_SKIP_TRANSFER_FUNCTION_BIT_KHR
+                   : 0;
+      render->hw_resolve_sample0_mask = (mode == 2 ? 0x1 : 0x0) | 0x2;
+      struct hk_upload_chunk *chunk = &cmd->uploader[HK_CMD_POOL_MAIN].chunks[0];
+      uint32_t before = chunk->offset;
+      struct hk_bg_eot eot = hk_apple9_build_bg_eot(cmd, &info, true, false, false);
+      CHECK(eot.usc != 0);
+      uint8_t *table = (uint8_t *)chunk->map + ALIGN_POT(before, 64);
+      uint64_t addr0 = 0, addr1 = 0, addr2 = 0;
+      memcpy(&addr0, table + 0 * AGX_APPLE9_TEXTURE_TABLE_STRIDE + 8, 8);
+      memcpy(&addr1, table + 1 * AGX_APPLE9_TEXTURE_TABLE_STRIDE + 8, 8);
+      memcpy(&addr2, table + 2 * AGX_APPLE9_TEXTURE_TABLE_STRIDE + 8, 8);
+      CHECK((addr0 & addr_mask) == (addr_ms_srgb >> 4));
+      CHECK((addr1 & addr_mask) == (addr_r_srgb >> 4));
+      CHECK((addr2 & addr_mask) == (addr_r_f32 >> 4));
+      CHECK((addr0 & AGX_APPLE9_PBE_ADDR_SRGB) == 0);
+      CHECK(((addr1 & AGX_APPLE9_PBE_ADDR_SRGB) != 0) == (mode == 0));
+      CHECK((addr2 & AGX_APPLE9_PBE_ADDR_SRGB) == 0);
+   }
+
+   /* Verify 8-RT dual-export packs all 16 PBE descriptors (slots 0..7 = MSAA,
+    * slots 8..15 = 1x resolves) to their distinct image addresses. */
+   struct hk_image ms8[8], r8[8];
+   VkImageView ms8_h[8], r8_h[8];
+   VkRenderingAttachmentInfo att8[8] = {0};
+   memset(render, 0, sizeof(*render));
+   render->color_att_count = 8;
+   render->tilebuffer.nr_samples = 4;
+   render->cr.width = 64;
+   render->cr.height = 64;
+   render->cr.layers = 1;
+   for (unsigned rt = 0; rt < 8; ++rt) {
+      VkFormat fmt = (rt & 1) ? VK_FORMAT_R8G8B8A8_UNORM : VK_FORMAT_R8G8B8A8_SRGB;
+      init_test_image_view(dev, &ms8[rt], &ms8_h[rt], fmt, 4, 64, 64, 1, false,
+                           UINT64_C(0x2100000000) + rt * UINT64_C(0x10000000));
+      init_test_image_view(dev, &r8[rt], &r8_h[rt], fmt, 1, 64, 64, 1, false,
+                           UINT64_C(0x2200000000) + rt * UINT64_C(0x10000000));
+      render->color_att[rt].iview = hk_image_view_from_handle(ms8_h[rt]);
+      render->color_att[rt].resolve_iview = hk_image_view_from_handle(r8_h[rt]);
+      att8[rt] = (VkRenderingAttachmentInfo){
+         .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+         .imageView = ms8_h[rt],
+         .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+         .resolveMode = (rt == 6) ? VK_RESOLVE_MODE_SAMPLE_ZERO_BIT
+                                  : VK_RESOLVE_MODE_AVERAGE_BIT,
+         .resolveImageView = r8_h[rt],
+         .resolveImageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+         .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+         .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+      };
+   }
+   VkRenderingInfo info8 = {
+      .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+      .renderArea = {{0, 0}, {64, 64}},
+      .layerCount = 1,
+      .colorAttachmentCount = 8,
+      .pColorAttachments = att8,
+   };
+   hk_apple9_prepare_hw_resolve(cmd, &info8, false);
+   CHECK(render->hw_resolve_mask == 0xff);
+   CHECK(render->hw_resolve_sample0_mask == BITFIELD_BIT(6));
+   CHECK(hk_apple9_render_inputs(cmd, &info8));
+   struct hk_upload_chunk *chunk = &cmd->uploader[HK_CMD_POOL_MAIN].chunks[0];
+   uint32_t before = chunk->offset;
+   struct hk_bg_eot eot8 = hk_apple9_build_bg_eot(cmd, &info8, true, false, false);
+   CHECK(eot8.usc != 0);
+   uint8_t *table8 = (uint8_t *)chunk->map + ALIGN_POT(before, 64);
+   for (unsigned rt = 0; rt < 8; ++rt) {
+      uint64_t ms_addr = 0, r_addr = 0;
+      memcpy(&ms_addr, table8 + rt * AGX_APPLE9_TEXTURE_TABLE_STRIDE + 8, 8);
+      memcpy(&r_addr, table8 + (8 + rt) * AGX_APPLE9_TEXTURE_TABLE_STRIDE + 8, 8);
+      CHECK((ms_addr & addr_mask) ==
+            ((UINT64_C(0x2100000000) + rt * UINT64_C(0x10000000)) >> 4));
+      CHECK((r_addr & addr_mask) ==
+            ((UINT64_C(0x2200000000) + rt * UINT64_C(0x10000000)) >> 4));
+      CHECK((ms_addr & AGX_APPLE9_PBE_ADDR_SRGB) == 0);
+      bool expect_srgb = ((rt & 1) == 0) && rt != 6;
+      CHECK(((r_addr & AGX_APPLE9_PBE_ADDR_SRGB) != 0) == expect_srgb);
+   }
+
+   /* Cold-cache tile helper BO allocation OOM must record DEVICE_MEMORY OOM,
+    * and compiler host OOM must record HOST_MEMORY OOM (not FEATURE_NOT_PRESENT). */
+   att8[0].storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+   fail_alloc = true;
+   struct hk_bg_eot oom_eot =
+      hk_apple9_build_bg_eot(cmd, &info8, true, false, false);
+   fail_alloc = false;
+   CHECK(oom_eot.usc == 0);
+   CHECK(cmd->vk.record_result == VK_ERROR_OUT_OF_DEVICE_MEMORY);
+   cmd->vk.record_result = VK_SUCCESS;
+
+   fail_compile_oom = true;
+   oom_eot = hk_apple9_build_bg_eot(cmd, &info8, true, false, false);
+   fail_compile_oom = false;
+   CHECK(oom_eot.usc == 0);
+   CHECK(cmd->vk.record_result == VK_ERROR_OUT_OF_HOST_MEMORY);
+   cmd->vk.record_result = VK_SUCCESS;
+
+   for (unsigned rt = 0; rt < 8; ++rt) {
+      hk_DestroyImageView(device, ms8_h[rt], NULL);
+      hk_DestroyImageView(device, r8_h[rt], NULL);
+      vk_image_finish(&ms8[rt].vk);
+      vk_image_finish(&r8[rt].vk);
+   }
+   hk_DestroyImageView(device, ms_srgb_h, NULL);
+   hk_DestroyImageView(device, r_srgb_h, NULL);
+   hk_DestroyImageView(device, ms_f32_h, NULL);
+   hk_DestroyImageView(device, r_f32_h, NULL);
+   vk_image_finish(&ms_srgb.vk);
+   vk_image_finish(&r_srgb.vk);
+   vk_image_finish(&ms_f32.vk);
+   vk_image_finish(&r_f32.vk);
+}
+
 int
 main(void)
 {
@@ -155,6 +430,17 @@ main(void)
       vk_common_AllocateCommandBuffers;
    dev->vk.dispatch_table.ResetCommandBuffer = hk_ResetCommandBuffer;
    dev->dev.chip = AGX_CHIP_G16G;
+   simple_mtx_init(&dev->usc_heap_lock, mtx_plain);
+   simple_mtx_init(&dev->apple9_tile_helpers.lock, mtx_plain);
+   simple_mtx_init(&dev->dev.apple9_entry_lock, mtx_plain);
+   list_inithead(&dev->dev.apple9_entry_lru);
+   util_vma_heap_init(&dev->dev.apple9_entry_heap, AGX_APPLE9_ENTRY_HEADER_SIZE,
+                      AGX_APPLE9_ENTRY_CHUNK_SIZE - AGX_APPLE9_ENTRY_HEADER_SIZE);
+   dev->dev.apple9_entry_heap.alloc_high = false;
+   struct agx_bo entry_chunk = {.size = AGX_APPLE9_ENTRY_CHUNK_SIZE,
+                                ._map = calloc(1, 65536)};
+   CHECK(entry_chunk._map);
+   dev->dev.apple9_entry_chunks[0] = &entry_chunk;
    hk_device_init_usc_heap(dev);
    const VkFormat formats[] = {
       VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_R8G8B8A8_SRGB,
@@ -273,8 +559,16 @@ main(void)
    CHECK(hk_ResetCommandBuffer(cb, VK_COMMAND_BUFFER_RESET_RELEASE_RESOURCES_BIT) == VK_SUCCESS);
    CHECK(!cmd->state.gfx.apple9_render_sysvals);
    CHECK(!cmd->upload_last[HK_UPLOAD_LAST_RENDER_PARAMS].gpu);
+   check_hw_eot_resolve(dev, cmd);
+   hk_apple9_tile_helpers_finish(dev);
    hk_DestroyCommandPool(device, pool, NULL);
+   hk_cmd_bo_cache_finish(dev);
    hk_device_finish_usc_heap(dev);
+   util_vma_heap_finish(&dev->dev.apple9_entry_heap);
+   free(entry_chunk._map);
+   simple_mtx_destroy(&dev->dev.apple9_entry_lock);
+   simple_mtx_destroy(&dev->apple9_tile_helpers.lock);
+   simple_mtx_destroy(&dev->usc_heap_lock);
    CHECK(live_bos == 0);
    free(pdev);
    free(dev);

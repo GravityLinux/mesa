@@ -2063,9 +2063,10 @@ agx_apple9_vir_emit_texture_array_implicit(
 bool
 agx_apple9_vir_emit_block_image_store(
    struct agx_apple9_vir_program *program, const uint32_t src[4],
-   unsigned image, unsigned format, bool multisampled, bool array)
+   unsigned image, unsigned format, bool multisampled, bool array,
+   bool sample_zero)
 {
-   if (image >= 16 || format > 15)
+   if (image >= 16 || format > 15 || (multisampled && sample_zero))
       return false;
    for (unsigned i = 0; i < (array ? 4 : 3); ++i)
       if (src[i] >= program->value_count)
@@ -2102,9 +2103,12 @@ agx_apple9_vir_emit_block_image_store(
                        : AGX_APPLE9_ENC_BLOCK_IMAGE_STORE,
           sources, count, format))
       return false;
-   program->instructions[program->instruction_count - 1]->texture_index = image;
-   program->instructions[program->instruction_count - 1]->texture_dimension = array ? 2 : 0;
-   program->instructions[program->instruction_count - 1]->texture_multisampled = multisampled;
+   struct agx_apple9_vir_instr *store =
+      program->instructions[program->instruction_count - 1];
+   store->texture_index = image;
+   store->texture_dimension = array ? 2 : 0;
+   store->texture_multisampled = multisampled;
+   store->block_store_sample_zero = sample_zero;
    return true;
 }
 
@@ -8247,18 +8251,23 @@ pack_vir_instruction_body(const struct agx_apple9_vir_instr *instruction,
           (extended && phys[instruction->src[3]] != coord + 3) ||
           instruction->texture_index >= 16 || instruction->immediate > 15 ||
           (instruction->texture_dimension != 0 && instruction->texture_dimension != 2) ||
+          (instruction->texture_multisampled && instruction->block_store_sample_zero) ||
           extended != (instruction->texture_dimension == 2 ||
                        instruction->texture_multisampled))
          return false;
       /* Publication: (X, Y, offset << 16) for 2D, and
        * (X, Y, layer, offset << 16) for arrays or MSAA (layer zero for
        * non-array MSAA). Multisample modes export every sample from the
-       * implicit tile. The PBE descriptor supplies layout,
-       * bounds, conversion and sample count. Release the complete tuple
-       * and synchronously join export slot 1. */
+       * implicit tile. For 1x exports inside an MSAA pass, bit 6 (0x40)
+       * selects sample 0 verbatim (0x5e8/0x568) instead of hardware averaging
+       * (0x5a8/0x528). The PBE descriptor supplies layout, bounds, conversion
+       * and sample count. Release the complete tuple and synchronously join
+       * export slot 1. */
       unsigned mode = instruction->texture_dimension == 2 ?
          (instruction->texture_multisampled ? 0x028 : 0x528) :
          instruction->texture_multisampled ? 0x228 : 0x5a8;
+      if (instruction->block_store_sample_zero)
+         mode |= 0x40;
       const uint8_t bytes[] = {
          0x57, 0x10, 0x54, coord << 1, 0, instruction->texture_index << 4,
          0, 0x80, mode & 0xff,

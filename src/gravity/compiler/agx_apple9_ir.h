@@ -543,6 +543,9 @@ struct agx_apple9_vir_instr {
    bool texture_fetch;
    bool texture_lod_query;
    bool texture_multisampled;
+   /* For 1x BLOCK_IMAGE_STORE inside an MSAA pass: select sample 0 (mode |= 0x40)
+    * instead of hardware MSAA averaging. */
+   bool block_store_sample_zero;
    /* Gather one channel (texture_gather_component) of the 2x2 footprint at
     * the view's base level, returned as a dense RGBA tuple. */
    bool texture_gather;
@@ -1399,7 +1402,8 @@ uint32_t agx_apple9_vir_emit_texture_array_implicit(
 
 bool agx_apple9_vir_emit_block_image_store(
    struct agx_apple9_vir_program *program, const uint32_t src[4],
-   unsigned image, unsigned format, bool multisampled, bool array);
+   unsigned image, unsigned format, bool multisampled, bool array,
+   bool sample_zero);
 
 uint32_t agx_apple9_vir_emit_texture_sample(
    struct agx_apple9_vir_program *program, const uint32_t coords[2],

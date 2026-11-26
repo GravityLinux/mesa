@@ -593,6 +593,143 @@ main(void)
    CHECK(vk_command_buffer_has_error(&cmd->vk));
    free_cmd(cmd);
 
+   /* Split HW EOT MSAA resolve pass where the final stream is drawless (created
+    * at hk_CmdEndRendering2KHR after a mid-pass split): must stay on VDM with
+    * process_empty_tiles=true, swap in eot.main, propagate linear_store, and
+    * record the 1x resolve target's sync_id in written_image_ids. */
+   struct hk_image ms_img = {
+      .vk = {.base = {.type = VK_OBJECT_TYPE_IMAGE},
+             .image_type = VK_IMAGE_TYPE_2D,
+             .format = VK_FORMAT_R8G8B8A8_UNORM,
+             .extent = {64, 64, 1},
+             .mip_levels = 1,
+             .array_layers = 1,
+             .samples = VK_SAMPLE_COUNT_4_BIT,
+             .aspects = VK_IMAGE_ASPECT_COLOR_BIT,
+             .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT},
+      .plane_count = 1,
+      .sync_id = 101,
+      .planes = {{.layout = {.width_px = 64, .height_px = 64, .depth_px = 1,
+                             .levels = 1, .sample_count_sa = 4,
+                             .format = PIPE_FORMAT_R8G8B8A8_UNORM,
+                             .tiling = AIL_TILING_GPU}}},
+   };
+   struct hk_image res_img = {
+      .vk = {.base = {.type = VK_OBJECT_TYPE_IMAGE},
+             .image_type = VK_IMAGE_TYPE_2D,
+             .format = VK_FORMAT_R8G8B8A8_UNORM,
+             .extent = {64, 64, 1},
+             .mip_levels = 1,
+             .array_layers = 1,
+             .samples = VK_SAMPLE_COUNT_1_BIT,
+             .aspects = VK_IMAGE_ASPECT_COLOR_BIT,
+             .tiling = VK_IMAGE_TILING_LINEAR,
+             .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                      VK_IMAGE_USAGE_SAMPLED_BIT},
+      .plane_count = 1,
+      .sync_id = 202,
+      .planes = {{.layout = {.width_px = 64, .height_px = 64, .depth_px = 1,
+                             .levels = 1, .sample_count_sa = 1,
+                             .format = PIPE_FORMAT_R8G8B8A8_UNORM,
+                             .tiling = AIL_TILING_LINEAR}}},
+   };
+   struct hk_image_view ms_view = {
+      .vk = {.base = {.type = VK_OBJECT_TYPE_IMAGE_VIEW},
+             .image = &ms_img.vk, .view_type = VK_IMAGE_VIEW_TYPE_2D,
+             .format = VK_FORMAT_R8G8B8A8_UNORM,
+             .aspects = VK_IMAGE_ASPECT_COLOR_BIT,
+             .base_mip_level = 0, .level_count = 1,
+             .base_array_layer = 0, .layer_count = 1,
+             .extent = {64, 64, 1}},
+      .plane_count = 1,
+      .apple9_render = {{.dimensions = {64, 64, 1, 1}, .store_valid = true}},
+   };
+   struct hk_image_view res_view = {
+      .vk = {.base = {.type = VK_OBJECT_TYPE_IMAGE_VIEW},
+             .image = &res_img.vk, .view_type = VK_IMAGE_VIEW_TYPE_2D,
+             .format = VK_FORMAT_R8G8B8A8_UNORM,
+             .aspects = VK_IMAGE_ASPECT_COLOR_BIT,
+             .base_mip_level = 0, .level_count = 1,
+             .base_array_layer = 0, .layer_count = 1,
+             .extent = {64, 64, 1}},
+      .plane_count = 1,
+      .apple9_render = {{.dimensions = {64, 64, 1, 1}, .store_valid = true}},
+   };
+   struct test_apple9_tile_helper h_ms_bg_clear = {0}, h_ms_bg_load = {0},
+                                  h_ms_eot_res = {0}, h_ms_eot_partial = {0};
+   struct test_apple9_tile_helper *ms_helpers[] = {
+      &h_ms_bg_clear, &h_ms_bg_load, &h_ms_eot_res, &h_ms_eot_partial,
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(ms_helpers); ++i) {
+      ms_helpers[i]->key.count = 1;
+      ms_helpers[i]->key.samples = 4;
+      ms_helpers[i]->key.formats[0] = PIPE_FORMAT_R8G8B8A8_UNORM;
+      ms_helpers[i]->bo = &dummy_bo;
+      ms_helpers[i]->info.binary_size = 16;
+      agx_apple9_stage_launch_cache_init(&ms_helpers[i]->launch);
+   }
+   h_ms_bg_clear.key.store = false;
+   h_ms_bg_clear.key.mask = 1;
+   h_ms_bg_clear.key.clear_mask = 1;
+   h_ms_bg_load.key.store = false;
+   h_ms_bg_load.key.mask = 1;
+   h_ms_eot_res.key.store = true;
+   h_ms_eot_res.key.mask = 0;
+   h_ms_eot_res.key.clear_mask = 1;
+   h_ms_eot_res.key.resolve_1x_mask = 1;
+   h_ms_eot_res.info.apple9_image_mask = 1u << 8;
+   h_ms_eot_partial.key.store = true;
+   h_ms_eot_partial.key.mask = 1;
+   h_ms_eot_partial.info.apple9_image_mask = 1u << 0;
+   for (unsigned i = 0; i < ARRAY_SIZE(ms_helpers); ++i)
+      _mesa_hash_table_insert(dev->apple9_tile_helpers.ht, &ms_helpers[i]->key,
+                              ms_helpers[i]);
+   cmd = new_cmd(dev, pool, usc_pool);
+   fail_decompress = false;
+   VkRenderingAttachmentInfo hw_res_att = {
+      .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+      .imageView = hk_image_view_to_handle(&ms_view),
+      .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+      .resolveMode = VK_RESOLVE_MODE_AVERAGE_BIT,
+      .resolveImageView = hk_image_view_to_handle(&res_view),
+      .resolveImageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+      .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+      .storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
+   };
+   VkRenderingInfo hw_res_info = {
+      .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+      .renderArea = {{0, 0}, {64, 64}},
+      .layerCount = 1,
+      .colorAttachmentCount = 1,
+      .pColorAttachments = &hw_res_att,
+   };
+   hk_CmdBeginRendering(hk_cmd_buffer_to_handle(cmd), &hw_res_info);
+   CHECK(cmd->state.gfx.render.hw_resolve_mask == 0x1);
+   CHECK(cmd->current_cs.gfx && cmd->current_cs.gfx->cr.process_empty_tiles);
+   uint32_t expected_eot = cmd->state.gfx.render.cr.eot.main.usc;
+   /* Simulate a mid-pass split leaving current_cs.gfx == NULL at EndRendering. */
+   cmd->current_cs.gfx->stats.cmds = 1;
+   hk_cmd_buffer_end_graphics(cmd);
+   CHECK(cmd->current_cs.gfx == NULL);
+   hk_CmdEndRendering2KHR(hk_cmd_buffer_to_handle(cmd), NULL);
+   struct hk_cs *final_cs =
+      list_last_entry(&cmd->control_streams, struct hk_cs, node);
+   CHECK(final_cs->type == HK_CS_VDM);
+   CHECK(final_cs->stats.cmds == 0);
+   CHECK(final_cs->cr.process_empty_tiles);
+   CHECK(final_cs->cr.eot.main.usc == expected_eot);
+   CHECK(final_cs->linear_store);
+   CHECK(final_cs->image_store);
+   bool saw_res_sync = false;
+   for (unsigned i = 0; i < final_cs->written_image_count; ++i) {
+      if ((final_cs->written_image_ids[i] & ~HK_IMAGE_SYNC_ALIAS_FLAG) == 202)
+         saw_res_sync = true;
+   }
+   CHECK(saw_res_sync);
+   free_cmd(cmd);
+   for (unsigned i = 0; i < ARRAY_SIZE(ms_helpers); ++i)
+      agx_apple9_stage_launch_cache_finish(&ms_helpers[i]->launch);
+
    puts("failed feedback BeginRendering, discard safety, and deferred store-none promotion: PASS");
    agx_apple9_stage_launch_cache_finish(&h_nostore.launch);
    agx_apple9_stage_launch_cache_finish(&h_store.launch);
