@@ -566,7 +566,7 @@ test_fork_during_close(void)
       pthread_mutex_unlock(&dev->bo_map_lock);
       CHECK(!pthread_mutex_trylock(&dev->bo_cache.lock));
       pthread_mutex_unlock(&dev->bo_cache.lock);
-      CHECK(!agx_bo_cache_fetch(dev, 16384, 16384, 0, true));
+      CHECK(!agx_bo_cache_fetch(dev, 16384, 16384, 0));
       agx_bo_unreference(dev, shared);
       agx_bo_unreference(dev, ordinary);
       CHECK(!shared->size && !ordinary->size);

@@ -7,7 +7,6 @@
 #include "gravity/debug.h"
 #include "agx_bo.h"
 #include <inttypes.h>
-#include <dlfcn.h>
 #include <stdlib.h>
 #include <sys/mman.h>
 #include <unistd.h>
@@ -104,29 +103,9 @@ agx_bo_cache_remove_locked(struct agx_device *dev, struct agx_bo *bo)
  * BO cache. If it succeeds, it returns that BO and removes the BO from the
  * cache. If it fails, it returns NULL signaling the caller to allocate a new
  * BO. */
-
-typedef int (*reused_fn)(int, uint32_t);
-
-/* The m1n1 shim's reuse hook, looked up once. The pointer itself is the
- * published value, so a racing reader sees either "unresolved" or the hook. */
-#define AGX_BO_REUSED_UNRESOLVED ((reused_fn)(uintptr_t)1)
-
-static reused_fn
-agx_bo_reused_hook(void)
-{
-   static reused_fn hook = AGX_BO_REUSED_UNRESOLVED;
-
-   reused_fn fn = p_atomic_read(&hook);
-   if (fn == AGX_BO_REUSED_UNRESOLVED) {
-      fn = (reused_fn)dlsym(RTLD_DEFAULT, "asahi_m1n1_bo_reused");
-      p_atomic_set(&hook, fn);
-   }
-   return fn;
-}
-
 struct agx_bo *
 agx_bo_cache_fetch(struct agx_device *dev, size_t size, size_t align,
-                   uint32_t flags, const bool dontwait)
+                   uint32_t flags)
 {
    if (unlikely(dev->bo_cache.forked))
       return NULL;
@@ -156,17 +135,6 @@ agx_bo_cache_fetch(struct agx_device *dev, size_t size, size_t align,
    }
    pthread_mutex_unlock(&dev->bo_cache.lock);
 
-   if (bo) {
-      /* A cached allocation has a new owner. The remote copy may contain
-       * writes by the previous GPU user even where the host bytes did not
-       * change. Start a new upload baseline before exposing it for CPU use. */
-      reused_fn reused = agx_bo_reused_hook();
-      if (reused && reused(dev->fd, bo->uapi_handle)) {
-         agx_bo_free(dev, bo);
-         bo = NULL;
-      }
-   }
-
    return bo;
 }
 
@@ -187,15 +155,6 @@ agx_bo_cache_put_locked(struct agx_device *dev, struct agx_bo *bo)
 
    /* Update statistics */
    dev->bo_cache.size += bo->size;
-
-   if (0) {
-      printf("BO cache: %zu KiB (+%zu KiB from %s, hit/miss %" PRIu64
-             "/%" PRIu64 ")\n",
-             DIV_ROUND_UP(dev->bo_cache.size, 1024),
-             DIV_ROUND_UP(bo->size, 1024), bo->label,
-             p_atomic_read(&dev->bo_cache.hits),
-             p_atomic_read(&dev->bo_cache.misses));
-   }
 
    /* Update label for debug */
    bo->label = "Unused (BO cache)";
@@ -700,7 +659,7 @@ agx_bo_create(struct agx_device *dev, size_t size, unsigned align,
    align = MAX2(align, AIL_PAGESIZE);
 
    /* See if we have a BO already in the cache */
-   bo = agx_bo_cache_fetch(dev, size, align, flags, true);
+   bo = agx_bo_cache_fetch(dev, size, align, flags);
 
    /* Update stats based on the first attempt to fetch */
    if (bo != NULL)
@@ -708,14 +667,14 @@ agx_bo_create(struct agx_device *dev, size_t size, unsigned align,
    else
       p_atomic_inc(&dev->bo_cache.misses);
 
-   /* Otherwise, allocate a fresh BO. If allocation fails, we can try waiting
-    * for something in the cache. But if there's no nothing suitable, we should
-    * flush the cache to make space for the new allocation.
+   /* Otherwise, allocate a fresh BO. If allocation fails, retry the cache in
+    * case another thread returned a compatible BO while bo_alloc was running,
+    * then flush the cache to make space for a fresh allocation.
     */
    if (!bo)
       bo = dev->ops.bo_alloc(dev, size, align, flags, 0, 0);
    if (!bo)
-      bo = agx_bo_cache_fetch(dev, size, align, flags, false);
+      bo = agx_bo_cache_fetch(dev, size, align, flags);
    if (!bo) {
       agx_bo_cache_evict_all(dev);
       agx_bo_cache_wait(dev);
@@ -778,24 +737,4 @@ agx_bo_finish_create(struct agx_device *dev, struct agx_bo *bo,
       agx_bo_dump_all_periodic(dev);
       pthread_mutex_unlock(&dev->bo_map_lock);
    }
-}
-
-/* Native DRM mappings are coherent; the remote shim needs an explicit hook. */
-typedef void (*agx_note_cpu_write_fn)(int, uint32_t, uint64_t, uint64_t);
-static agx_note_cpu_write_fn agx_note_cpu_write_cb;
-static once_flag agx_note_cpu_write_once = ONCE_FLAG_INIT;
-
-static void
-agx_resolve_note_cpu_write(void)
-{
-   agx_note_cpu_write_cb =
-      (agx_note_cpu_write_fn)dlsym(RTLD_DEFAULT, "asahi_m1n1_cpu_written");
-}
-
-void
-agx_bo_note_cpu_write(struct agx_bo *bo, uint64_t offset, uint64_t size)
-{
-   call_once(&agx_note_cpu_write_once, agx_resolve_note_cpu_write);
-   if (agx_note_cpu_write_cb)
-      agx_note_cpu_write_cb(bo->dev->fd, bo->uapi_handle, offset, size);
 }

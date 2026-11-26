@@ -2639,7 +2639,7 @@ TEST(Apple9Packer, RegisterFormsMatchValidatedProbeTemplates)
       << reason;
    ASSERT_EQ(packed.length, 10u);
 
-   /* Same all-sources-dead envelope as EXP-M4-16's hardware probe. */
+   /* All-sources-dead integer add envelope. */
    uint8_t expected[] = {0x9f, 0x01, 0x54, 0x00, 0x02,
                          0x00, 0x00, 0xa8, 0x17, 0x05};
    uint64_t word = 0;
@@ -8841,8 +8841,8 @@ TEST(Apple9Compiler, VaryingPublicationCapacityIsCheckedBeforeAllocation)
 
 TEST(Apple9Encoding, TileReadMaskUsesDedicatedLastUseBit)
 {
-   /* EXP-M4-75: the mask addresses a 16-bit register half. Its last use is
-    * instruction bit 69, separate from both the address and result slot. */
+   /* The mask addresses a 16-bit register half; its last use is instruction
+    * bit 69, separate from both the address and result slot. */
    agx_apple9_vir_instr load = {};
    load.op = AGX_APPLE9_VIR_TILE_LOAD;
    load.encoding = AGX_APPLE9_ENC_TILE_LOAD_MASK;
@@ -20688,12 +20688,12 @@ TEST(Apple9CompactIsa, GoldenAluImmModifiersAndSharedOffsets)
    }
 }
 
-TEST(Apple9CompactIsa, CodexAuditRegressionChecks)
+TEST(Apple9CompactIsa, RegressionChecks)
 {
    struct agx_apple9_packed_instruction packed = {};
    const char *reason = nullptr;
 
-   /* Codex #1 & #2: IMAGE_STORE must require cdef->dest == src[8] and must not
+   /* IMAGE_STORE must require cdef->dest == src[8] and must not
     * consult initial constant table in programs that write uniforms. */
    {
       agx_apple9_vir_program p;
@@ -20737,7 +20737,7 @@ TEST(Apple9CompactIsa, CodexAuditRegressionChecks)
       agx_apple9_vir_finish(&p2);
    }
 
-   /* Codex #6: Validator accepts IMUL_WIDE (2-word dest) and rejects non-adjacent SHARED_LOAD. */
+   /* Validator accepts IMUL_WIDE (2-word dest) and rejects non-adjacent SHARED_LOAD. */
    {
       agx_apple9_vir_program p;
       agx_apple9_vir_init(&p);
@@ -20757,7 +20757,7 @@ TEST(Apple9CompactIsa, CodexAuditRegressionChecks)
       EXPECT_TRUE(agx_apple9_validate_vir_allocation(&p, &reason)) << (reason ?: "");
       agx_apple9_vir_finish(&p);
 
-      /* Codex #3: Physical-VIR publication validation must not abort on reused GPR IDs. */
+      /* Physical-VIR publication validation must not abort on reused GPR IDs. */
       agx_apple9_vir_program pphys;
       agx_apple9_vir_init(&pphys);
       uint32_t w0 = agx_apple9_vir_emit(&pphys, AGX_APPLE9_VIR_IMM,
@@ -20807,7 +20807,7 @@ TEST(Apple9CompactIsa, CodexAuditRegressionChecks)
       agx_apple9_vir_finish(&psh);
    }
 
-   /* Codex #8: Reject out-of-range GPRs (>= 96) in agx_apple9_pack_mov and pack_iadd. */
+   /* Reject out-of-range GPRs (>= 96) in agx_apple9_pack_mov and pack_iadd. */
    {
       EXPECT_FALSE(agx_apple9_pack_mov(0, 96, &packed));
       EXPECT_FALSE(agx_apple9_pack_mov(0, 127, &packed));

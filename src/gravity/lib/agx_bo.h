@@ -153,6 +153,5 @@ void agx_bo_cache_finish(struct agx_device *dev);
 void agx_bo_cache_wait(struct agx_device *dev);
 void agx_bo_reclaim(struct agx_device *dev, struct agx_bo *bo);
 struct agx_bo *agx_bo_cache_fetch(struct agx_device *dev, size_t size,
-                                  size_t align, uint32_t flags,
-                                  const bool dontwait);
+                                  size_t align, uint32_t flags);
 void agx_bo_cache_evict_all(struct agx_device *dev);

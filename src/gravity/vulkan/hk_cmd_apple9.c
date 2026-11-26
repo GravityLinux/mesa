@@ -138,7 +138,6 @@ hk_apple9_tile_helper(struct hk_device *dev,
       goto done;
    }
    memcpy(map, part.binary, part.info.binary_size);
-   agx_bo_note_cpu_write(created->bo, 0, part.info.binary_size);
    agx_apple9_stage_launch_cache_init(&created->launch);
    if (!_mesa_hash_table_insert(ht, &created->key, created)) {
       agx_apple9_stage_launch_cache_finish(&created->launch);
@@ -895,9 +894,6 @@ hk_apple9_get_linked_entry(struct hk_device *dev,
          agx_shader_body_unreference(&dev->dev, raw_stub);
          return NULL;
       }
-      agx_bo_note_cpu_write(raw_stub->bo,
-                            raw_stub->addr - raw_stub->bo->va->addr,
-                            stub_bytes);
       simple_mtx_lock(&dev->apple9_linked_entries.lock);
       ht = dev->apple9_linked_entries.ht;
       he = _mesa_hash_table_search(ht, &key);
@@ -1079,8 +1075,6 @@ hk_apple9_get_per_sample_trampoline(
       agx_shader_body_unreference(&dev->dev, raw);
       return NULL;
    }
-   agx_bo_note_cpu_write(raw->bo, raw->addr - raw->bo->va->addr,
-                         AGX_APPLE9_PER_SAMPLE_TRAMPOLINE_MAX_BYTES);
 
    struct hk_apple9_per_sample_trampoline *created = calloc(1, sizeof(*created));
    if (!created) {

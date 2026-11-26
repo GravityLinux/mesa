@@ -1732,8 +1732,8 @@ agx_apple9_assign_vir_scoreboard_slots(struct agx_apple9_vir_program *program,
       struct agx_apple9_vir_instr *producer = program->instructions[i];
 
       /* Consume an input handoff before allocating a result produced by the
-       * same instruction. EXP-M4-51 proves that a returning atomic may reuse
-       * its pending input's slot, including under full six-slot pressure. */
+       * same instruction; a returning atomic may reuse its pending input's
+       * scoreboard slot, including under full six-slot pressure. */
       if (handoff_slot[i] != AGX_APPLE9_SCOREBOARD_SLOT_NONE) {
          struct agx_apple9_vir_instr *consumer = program->instructions[i];
          const uint8_t slot = handoff_slot[i];

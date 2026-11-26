@@ -139,11 +139,10 @@ struct apple9_system_source {
 };
 
 /*
- * EXP-M4-29 establishes two regular compute system-register forms.  Global
- * and workgroup positions are direct 32-bit values.  Local position/index,
- * SIMD indices, and workgroup-size components use the same narrow GET_SR plus
- * zero-extension pair and differ only in the selector.  Native asymmetric-3D
- * executions establish selectors 0x98..0x9a as the local-size XYZ tuple.
+ * Two regular compute system-register forms: global and workgroup positions
+ * are direct 32-bit values, while local position/index, SIMD indices, and
+ * workgroup-size components use the same narrow GET_SR plus zero-extension
+ * pair and differ only in the selector (0x98..0x9a for local-size XYZ).
  */
 static bool
 apple9_system_source(nir_scalar scalar, struct apple9_system_source *source)

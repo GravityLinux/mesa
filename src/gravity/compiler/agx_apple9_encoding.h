@@ -8,11 +8,11 @@
 #include <stdint.h>
 #include <string.h>
 
-/* EXP-M4-37: native mode 2 materializes an arbitrary 32-bit value into
- * r0..r63. Shared by ordinary compiler lowering and stage ABI setup.
+/* Native mode 2 materializes an arbitrary 32-bit value into r0..r63.
+ * Shared by ordinary compiler lowering and stage ABI setup.
  * Destination bits 0..3 occupy byte 0's high nibble; bits 4..5 occupy
  * byte 2 bits 6..7. Byte 2 bit 5 is a separate native modifier, not a
- * destination extension; this established scalar form leaves it clear. */
+ * destination extension; this scalar form leaves it clear. */
 static inline bool
 agx_apple9_encode_literal32(uint8_t out[8], unsigned dst, uint32_t value)
 {

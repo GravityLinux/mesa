@@ -306,10 +306,10 @@ apple9_can_fold_wait(const struct agx_apple9_vir_instr *ins,
    /* An instruction that only orders against the producer (it overwrites
     * the result or a borrowed source, or accesses the same memory) waits in
     * its own dependency field before it executes, as a standalone WAIT
-    * would. Atomics' dependency field gates their inputs (EXP-M4-50). */
+    * would. Atomics' dependency field gates their inputs. */
    if (!reads)
       return ins->op != AGX_APPLE9_VIR_DEVICE_ATOMIC;
-   /* Publication readers wait through their input mask (EXP-M4-61);
+   /* Publication readers wait through their input mask;
     * native coverage instructions wait for their publication the same way. */
    if (apple9_scalar_publication(producer))
       return (ins->op == AGX_APPLE9_VIR_VARY_STORE ||

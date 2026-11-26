@@ -1717,7 +1717,7 @@ TEST_F(Apple9RaAssignTest, PrefixEntryPhiLivenessPreservesPhiSource)
 }
 
 /* =========================================================================
- * 21. Codex MEDIUM #5: Uniform-Bindless TEXTURE_SAMPLE Unlocks r64..r95
+ * 21. Uniform-Bindless TEXTURE_SAMPLE Unlocks r64..r95
  * ========================================================================= */
 
 TEST_F(Apple9RaAssignTest, UniformBindlessTextureSampleUnlocksHighGprs)

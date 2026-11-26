@@ -44,7 +44,6 @@ agx_va_release_locked(struct agx_device *dev, struct agx_va *va)
 {
    list_del(&va->link);
    dev->va_quarantine.bytes[agx_va_heap_index(va->heap_flags)] -= va->size_B;
-   dev->va_quarantine.heap_used_B[agx_va_heap_index(va->heap_flags)] -= va->size_B;
    util_vma_heap_free(agx_vma_heap(dev, va->heap_flags), va->addr, va->size_B);
    free(va);
 }
@@ -67,10 +66,6 @@ agx_va_unquarantine_locked(struct agx_device *dev, enum agx_va_flags flags,
          continue;
       }
       agx_va_release_locked(dev, va);
-      if (flags & AGX_VA_FIXED)
-         dev->va_quarantine.released_fixed++;
-      else
-         dev->va_quarantine.released_exhaustion++;
       released = true;
    }
    return released;
@@ -86,7 +81,6 @@ agx_va_quarantine_init(struct agx_device *dev, uint64_t main_B,
    dev->va_quarantine.cap[0] = MIN2(main_B / 8, max_B);
    dev->va_quarantine.cap[1] = MIN2(usc_B / 8, max_B);
    dev->va_quarantine.cap[2] = MIN2(context_B / 8, max_B);
-   dev->va_quarantine.context_size_B = context_B;
    /* Replay heaps keep cap 0: replay needs its exact addresses back. */
 }
 
@@ -112,20 +106,11 @@ agx_va_retire(struct agx_device *dev, struct agx_va *va)
    simple_mtx_lock(&dev->vma_lock);
    list_addtail(&va->link, &dev->va_quarantine.list);
    dev->va_quarantine.bytes[heap] += va->size_B;
-   dev->va_quarantine.retired++;
-   uint64_t total = 0;
-   for (unsigned i = 0; i < ARRAY_SIZE(dev->va_quarantine.bytes); ++i)
-      total += dev->va_quarantine.bytes[i];
-   dev->va_quarantine.high_water_B = MAX2(dev->va_quarantine.high_water_B, total);
    list_for_each_entry_safe(struct agx_va, old, &dev->va_quarantine.list, link) {
       if (dev->va_quarantine.bytes[heap] <= dev->va_quarantine.cap[heap])
          break;
-      if (agx_va_heap_index(old->heap_flags) == heap) {
+      if (agx_va_heap_index(old->heap_flags) == heap)
          agx_va_release_locked(dev, old);
-         /* A zero cap (replay heaps) is no quarantine: not a cap release. */
-         if (dev->va_quarantine.cap[heap])
-            dev->va_quarantine.released_cap++;
-      }
    }
    simple_mtx_unlock(&dev->vma_lock);
 }
@@ -177,13 +162,6 @@ agx_va_alloc(struct agx_device *dev, uint64_t size_B, uint64_t align_B,
          addr = util_vma_heap_alloc(heap, size_B, align_B);
       }
    }
-   if (addr) {
-      unsigned index = agx_va_heap_index(flags);
-      dev->va_quarantine.heap_used_B[index] += size_B;
-      dev->va_quarantine.heap_high_water_B[index] =
-         MAX2(dev->va_quarantine.heap_high_water_B[index],
-              dev->va_quarantine.heap_used_B[index]);
-   }
    simple_mtx_unlock(&dev->vma_lock);
 
    if (addr == 0) {
@@ -213,7 +191,6 @@ agx_va_free(struct agx_device *dev, struct agx_va *va, bool unbind)
    struct util_vma_heap *heap = agx_vma_heap(dev, va->heap_flags);
 
    simple_mtx_lock(&dev->vma_lock);
-   dev->va_quarantine.heap_used_B[agx_va_heap_index(va->heap_flags)] -= va->size_B;
    util_vma_heap_free(heap, va->addr, va->size_B);
    simple_mtx_unlock(&dev->vma_lock);
    free(va);

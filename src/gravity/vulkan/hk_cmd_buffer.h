@@ -1798,8 +1798,6 @@ void hk_dispatch_precomp(struct hk_cmd_buffer *cmd, struct agx_grid grid,
 void hk_queue_write(struct hk_cmd_buffer *cmd, uint64_t address, uint32_t value,
                     bool after_gfx, bool flush);
 
-struct agx_robustness hk_prolog_robustness(struct hk_device *dev);
-
 void hk_apple9_tile_helpers_finish(struct hk_device *dev);
 void hk_apple9_prepare_hw_resolve(struct hk_cmd_buffer *cmd,
                                   const VkRenderingInfo *info,

@@ -84,7 +84,6 @@ test_cap_releases_oldest(void)
       agx_va_retire(&dev, vas[i]);
    CHECK(dev.va_quarantine.bytes[0] <= dev.va_quarantine.cap[0]);
    CHECK(dev.va_quarantine.bytes[0] == 64 * 2 * PAGE);
-   CHECK(dev.va_quarantine.released_cap == 16 && dev.va_quarantine.retired == 80);
    /* The oldest is free again: a fixed allocation there needs no flush. */
    uint64_t before = dev.va_quarantine.bytes[0];
    struct agx_va *f = alloc(PAGE, AGX_VA_FIXED, first);
@@ -107,7 +106,6 @@ test_fixed_conflict(void)
    CHECK(dev.va_quarantine.bytes[0] == 2 * PAGE); /* b is still quarantined */
    struct agx_va *g = alloc(PAGE, AGX_VA_FIXED, other);
    CHECK(g && g->addr == other && dev.va_quarantine.bytes[0] == 0);
-   CHECK(dev.va_quarantine.released_fixed == 2 && dev.va_quarantine.released_exhaustion == 0);
    agx_va_free(&dev, f, false);
    agx_va_free(&dev, g, false);
    finish();
@@ -143,8 +141,6 @@ test_exhaustion_flush(void)
    CHECK(dev.va_quarantine.bytes[0] == 4 * 2 * PAGE);
    struct agx_va *x = alloc(PAGE, 0, 0);
    CHECK(x && dev.va_quarantine.bytes[0] == 0);
-   CHECK(dev.va_quarantine.released_exhaustion == 4 &&
-         dev.va_quarantine.high_water_B == 4 * 2 * PAGE);
    agx_va_free(&dev, x, false);
    for (unsigned i = 4; i < 32; ++i)
       agx_va_free(&dev, vas[i], false);
@@ -204,29 +200,6 @@ test_finish_releases_all(void)
    finish();
 }
 
-/* Heap use counts live and quarantined VAs and keeps its high water; the
- * context heap's figure is what the report prints. */
-static void
-test_context_high_water(void)
-{
-   init(1024);
-   util_vma_heap_init(&dev.context_heap, USC_BASE + (1ull << 30), 1ull << 28);
-   agx_va_quarantine_init(&dev, 1024 * PAGE, 1ull << 28, 1ull << 28);
-   CHECK(dev.va_quarantine.context_size_B == 1ull << 28);
-   struct agx_va *a = alloc(PAGE, AGX_VA_CONTEXT, 0);
-   struct agx_va *b = alloc(3 * PAGE, AGX_VA_CONTEXT, 0);
-   CHECK(a && b && dev.va_quarantine.heap_used_B[2] == 6 * PAGE);
-   agx_va_retire(&dev, a); /* quarantined VA space is still taken */
-   CHECK(dev.va_quarantine.heap_used_B[2] == 6 * PAGE);
-   agx_va_free(&dev, b, false);
-   CHECK(dev.va_quarantine.heap_used_B[2] == 2 * PAGE);
-   CHECK(dev.va_quarantine.heap_high_water_B[2] == 6 * PAGE);
-   CHECK(dev.va_quarantine.heap_used_B[0] == 0);
-   finish();
-   CHECK(dev.va_quarantine.heap_used_B[2] == 0);
-   util_vma_heap_finish(&dev.context_heap);
-}
-
 int
 main(void)
 {
@@ -238,7 +211,6 @@ main(void)
    test_flush_is_per_heap();
    test_forked_child_no_flush();
    test_finish_releases_all();
-   test_context_high_water();
    printf("va-quarantine: 8 tests passed\n");
    return 0;
 }

@@ -873,7 +873,6 @@ agx_apple9_entry_write(struct agx_device *dev, uint32_t offset,
       uint32_t in_chunk = offset % AGX_APPLE9_ENTRY_CHUNK_SIZE;
       uint32_t n = MIN2(size, AGX_APPLE9_ENTRY_CHUNK_SIZE - in_chunk);
       memcpy((uint8_t *)agx_bo_map(bo) + in_chunk, src, n);
-      agx_bo_note_cpu_write(bo, in_chunk, n);
       offset += n;
       src += n;
       size -= n;

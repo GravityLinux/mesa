@@ -15,15 +15,6 @@ static bool fail_create, fail_map;
 static uint64_t next_va = 0x100000;
 static bool gate_uploads;
 static util_barrier upload_gate;
-void __wrap_agx_bo_note_cpu_write(struct agx_bo *, uint64_t, uint64_t);
-void
-__wrap_agx_bo_note_cpu_write(struct agx_bo *bo, uint64_t offset, uint64_t size)
-{
-   if (bo)
-      CHECK(offset + size <= bo->size);
-   if (gate_uploads)
-      util_barrier_wait(&upload_gate);
-}
 static void *
 map_fail(struct agx_device *dev, struct agx_bo *bo, void *addr, size_t size)
 {
@@ -63,8 +54,13 @@ __wrap_agx_bo_reference(struct agx_bo *bo)
 void
 __wrap_agx_bo_unreference(struct agx_device *dev, struct agx_bo *bo)
 {
-   if (!bo)
+   if (!bo) {
+      /* hk_apple9_body_alloc calls agx_bo_unreference(dev, failed_bo) after
+       * releasing dev->apple9_bodies.lock and before publishing into the cache. */
+      if (gate_uploads)
+         util_barrier_wait(&upload_gate);
       return;
+   }
    CHECK(bo->refcnt);
    if (--bo->refcnt)
       return;

@@ -66,7 +66,6 @@ agx_compile_apple9_precompiled(struct agx_bg_eot_cache *cache,
       return false;
    }
    memcpy(map, part.binary, part.info.binary_size);
-   agx_bo_note_cpu_write(p->bo, 0, part.info.binary_size);
    free(part.binary);
    return true;
 }

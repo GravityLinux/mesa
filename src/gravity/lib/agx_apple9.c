@@ -107,50 +107,35 @@ apple9_initialize_compute_helpers(void)
    apple9_build_sentinel_constant_program(apple9_compute_constant, 30);
 }
 
-struct apple9_compute_abi_desc {
-   uint8_t resource_count;
-   uint16_t resource_record_size;
-   uint32_t cdm_config;
-   uint32_t cdm_constant;
-   uint32_t cdm_tail;
-   bool supports_indirect_dispatch;
-};
+#define APPLE9_CDM_CONFIG   0x00880000u
+#define APPLE9_CDM_CONSTANT 0x01000040u
+/* Match the full post-dispatch CDM barrier used by the Apple8 path.
+ * GPU cache ordering is independent of asynchronous CPU submission. */
+#define APPLE9_CDM_TAIL     0x600fffffu
 
-static const struct apple9_compute_abi_desc *
-apple9_compute_abi(const struct agx_apple9_compute_profile *profile)
+static bool
+apple9_compute_abi_supported(const struct agx_apple9_compute_profile *profile)
 {
-   static const struct apple9_compute_abi_desc ssbo8_superset = {
-      .resource_count = AGX_APPLE9_COMPUTE_MAX_RESOURCES,
-      .resource_record_size = AGX_APPLE9_COMPUTE_SUPERSET_RESOURCE_STRIDE,
-      .cdm_config = 0x00880000,
-      .cdm_constant = 0x01000040,
-      /* Match the full post-dispatch CDM barrier used by the Apple8 path.
-       * GPU cache ordering is independent of asynchronous CPU submission. */
-      .cdm_tail = 0x600fffff,
-      .supports_indirect_dispatch = true,
-   };
-
    if (!profile)
-      return NULL;
+      return false;
 
    switch (profile->abi) {
    case AGX_APPLE9_COMPUTE_ABI_DIRECT_BUFFERS:
    case AGX_APPLE9_COMPUTE_ABI_DESCRIPTOR_TABLES:
       util_call_once(&apple9_compute_helpers_once,
                      apple9_initialize_compute_helpers);
-      return &ssbo8_superset;
+      return true;
    default:
-      return NULL;
+      return false;
    }
 }
 
 static bool
-apple9_compute_profile_valid(const struct agx_apple9_compute_profile *profile,
-                             const struct apple9_compute_abi_desc *abi)
+apple9_compute_profile_valid(const struct agx_apple9_compute_profile *profile)
 {
-   if (!profile || !abi ||
+   if (!apple9_compute_abi_supported(profile) ||
        profile->resource_binding_count == 0 ||
-       profile->resource_binding_count > abi->resource_count ||
+       profile->resource_binding_count > AGX_APPLE9_COMPUTE_MAX_RESOURCES ||
        (profile->abi == AGX_APPLE9_COMPUTE_ABI_DIRECT_BUFFERS &&
         profile->resource_binding_count > AGX_APPLE9_COMPUTE_DIRECT_MAX_RESOURCES) ||
        !agx_apple9_launch_threadgroup_memory_supported(
@@ -275,8 +260,7 @@ apple9_compute_launch_params(struct agx_apple9_launch_parameters *out,
                              const struct agx_apple9_compute_profile *profile,
                              uint64_t preamble_address)
 {
-   const struct apple9_compute_abi_desc *abi = apple9_compute_abi(profile);
-   if (!abi || !apple9_compute_profile_valid(profile, abi))
+   if (!apple9_compute_profile_valid(profile))
       return false;
 
    struct agx_apple9_launch_parameters params = {
@@ -315,7 +299,7 @@ apple9_build_compute_launch(uint8_t *out, uint64_t usc_exec_base,
    params.launch_address = launch_address;
    params.root_words = root_words;
    return agx_apple9_launch_build(
-      out, agx_apple9_compute_launch_size(profile), AGX_APPLE9_LAUNCH_COMPUTE, &params);
+      out, AGX_APPLE9_COMPUTE_LAUNCH_SIZE, AGX_APPLE9_LAUNCH_COMPUTE, &params);
 }
 
 bool
@@ -329,24 +313,8 @@ agx_apple9_compute_launch_template(struct agx_apple9_launch_template *tmpl,
    return apple9_compute_launch_params(&params, usc_exec_base, profile,
                                        preamble_address) &&
           agx_apple9_launch_template_init(
-             tmpl, agx_apple9_compute_launch_size(profile),
+             tmpl, AGX_APPLE9_COMPUTE_LAUNCH_SIZE,
              AGX_APPLE9_LAUNCH_COMPUTE, &params);
-}
-
-size_t
-agx_apple9_compute_launch_size(const struct agx_apple9_compute_profile *profile)
-{
-   const struct apple9_compute_abi_desc *abi = apple9_compute_abi(profile);
-   return abi ? AGX_APPLE9_COMPUTE_LAUNCH_SIZE : 0;
-}
-
-static size_t
-apple9_compute_resource_record_size_for_abi(
-   const struct apple9_compute_abi_desc *abi)
-{
-   return abi && abi->resource_record_size
-             ? abi->resource_record_size
-             : AGX_APPLE9_COMPUTE_RESOURCE_STRIDE;
 }
 
 static bool apple9_build_body_entry(uint8_t *out, uint64_t entry,
@@ -485,22 +453,6 @@ apple9_shader_entry(struct agx_device *dev, void *allocator,
 }
 
 bool
-agx_apple9_prepare_compute_dispatch_alloc(
-   struct agx_device *dev, void *allocator,
-   struct agx_ptr (*alloc)(void *, size_t, size_t),
-   struct agx_shader_body *body,
-   const struct agx_apple9_compute_profile *profile, const uint64_t *resources,
-   unsigned resource_count, uint64_t textures, uint64_t samplers,
-   const struct agx_apple9_compute_geometry *geometry,
-   uint64_t preamble_address, uint64_t *launch_address)
-{
-   return agx_apple9_prepare_compute_dispatch_alloc_tmpl(
-      dev, allocator, alloc, body, profile, resources, resource_count, textures,
-      samplers, geometry, preamble_address, NULL, launch_address);
-}
-
-
-bool
 agx_apple9_prepare_compute_dispatch_alloc_tmpl(
    struct agx_device *dev, void *allocator,
    struct agx_ptr (*alloc)(void *, size_t, size_t),
@@ -511,9 +463,8 @@ agx_apple9_prepare_compute_dispatch_alloc_tmpl(
    uint64_t preamble_address, const struct agx_apple9_launch_template *tmpl,
    uint64_t *launch_address)
 {
-   const struct apple9_compute_abi_desc *abi = apple9_compute_abi(profile);
-   if (!abi || !resources || !geometry || !launch_address ||
-       !apple9_compute_profile_valid(profile, abi) ||
+   if (!resources || !geometry || !launch_address ||
+       !apple9_compute_profile_valid(profile) ||
        resource_count != profile->resource_binding_count ||
        !!preamble_address != !!profile->preamble_size)
       return false;
@@ -522,7 +473,7 @@ agx_apple9_prepare_compute_dispatch_alloc_tmpl(
    if (!entry)
       return false;
 
-   size_t record_size = apple9_compute_resource_record_size_for_abi(abi);
+   const size_t record_size = AGX_APPLE9_COMPUTE_SUPERSET_RESOURCE_STRIDE;
    /* The launch materializes its root words from the record's head. */
    struct agx_apple9_launch_parameters lp;
    if (!apple9_compute_launch_params(&lp, dev->shader_base, profile,
@@ -554,7 +505,7 @@ agx_apple9_prepare_compute_dispatch_alloc_tmpl(
                        resources[i]);
    }
 
-   struct agx_ptr launch = alloc(allocator, agx_apple9_compute_launch_size(profile), 64);
+   struct agx_ptr launch = alloc(allocator, AGX_APPLE9_COMPUTE_LAUNCH_SIZE, 64);
    if (!launch.cpu)
       return false;
    if (tmpl && tmpl->valid) {
@@ -569,12 +520,11 @@ agx_apple9_prepare_compute_dispatch_alloc_tmpl(
          return false;
       if (agx_apple9_debug_enabled(AGX_A9_DBG_LAUNCH_CHECK)) {
          uint8_t ref[AGX_APPLE9_COMPUTE_LAUNCH_SIZE];
-         size_t size = agx_apple9_compute_launch_size(profile);
          if (!apple9_build_compute_launch(ref, dev->shader_base, launch.gpu,
                                           record.gpu, record.cpu, entry,
                                           profile, preamble_address) ||
-             memcmp(ref, launch.cpu, size)) {
-            fprintf(stderr, "HK_APPLE9_LAUNCH_CHECK: template launch differs\n");
+             memcmp(ref, launch.cpu, sizeof(ref))) {
+            fprintf(stderr, "AGX_APPLE9_DEBUG=launch_check: template launch differs\n");
             abort();
          }
       }
@@ -600,16 +550,13 @@ agx_apple9_dispatch_reject_reason(
    const uint32_t global[3], const uint32_t local[3],
    const struct agx_apple9_compute_profile *profile)
 {
-   const struct apple9_compute_abi_desc *abi = apple9_compute_abi(profile);
-   if (!abi)
+   if (!apple9_compute_abi_supported(profile))
       return "no compute ABI for the profile";
    if (launch & 0x3f)
       return "launch address not 64-byte aligned";
-   if (!apple9_compute_profile_valid(profile, abi))
+   if (!apple9_compute_profile_valid(profile))
       return "invalid compute profile";
    if (indirect) {
-      if (!abi->supports_indirect_dispatch)
-         return "ABI has no indirect dispatch";
       if (!indirect_address)
          return "null indirect address";
       if (indirect_address & 3)
@@ -640,7 +587,6 @@ agx_apple9_emit_direct_dispatch(
    const uint32_t local[3], const struct agx_apple9_compute_profile *profile,
    bool barrier)
 {
-   const struct apple9_compute_abi_desc *abi = apple9_compute_abi(profile);
    if (!out ||
        agx_apple9_dispatch_reject_reason(launch, false, 0, global, local, profile))
       return false;
@@ -648,15 +594,15 @@ agx_apple9_emit_direct_dispatch(
    uint8_t *record = out;
    uint64_t shader = ((launch >> 6) & 0xffffffffull) |
                      ((0x40000000ull | (launch >> 40)) << 32);
-   apple9_put_u32(record + 0x00, abi->cdm_config);
-   apple9_put_u32(record + 0x04, abi->cdm_constant);
+   apple9_put_u32(record + 0x00, APPLE9_CDM_CONFIG);
+   apple9_put_u32(record + 0x04, APPLE9_CDM_CONSTANT);
    apple9_put_u64(record + 0x08, shader);
    for (unsigned i = 0; i < 3; ++i) {
       apple9_put_u32(record + 0x10 + (i * 4), global[i]);
       apple9_put_u32(record + 0x1c + (i * 4), local[i]);
    }
    if (barrier)
-      apple9_put_u32(record + 0x28, abi->cdm_tail);
+      apple9_put_u32(record + 0x28, APPLE9_CDM_TAIL);
    return true;
 }
 
@@ -666,7 +612,6 @@ agx_apple9_emit_indirect_dispatch(
    bool indirect_local, const struct agx_apple9_compute_profile *profile,
    bool barrier)
 {
-   const struct apple9_compute_abi_desc *abi = apple9_compute_abi(profile);
    if (!out ||
        agx_apple9_dispatch_reject_reason(launch, true, indirect, NULL, local,
                                          profile))
@@ -675,9 +620,9 @@ agx_apple9_emit_indirect_dispatch(
    uint8_t *record = out;
    uint64_t shader = ((launch >> 6) & 0xffffffffull) |
                      ((0x40000000ull | (launch >> 40)) << 32);
-   apple9_put_u32(record + 0x00, abi->cdm_config |
+   apple9_put_u32(record + 0x00, APPLE9_CDM_CONFIG |
                   (indirect_local ? 0x10000000 : 0x08000000));
-   apple9_put_u32(record + 0x04, abi->cdm_constant);
+   apple9_put_u32(record + 0x04, APPLE9_CDM_CONSTANT);
    apple9_put_u64(record + 0x08, shader);
    /* Native Apple9 indirect CDM stores the pointer halves high then low. */
    apple9_put_u32(record + 0x10, indirect >> 32);
@@ -689,23 +634,21 @@ agx_apple9_emit_indirect_dispatch(
          apple9_put_u32(record + 0x18 + d * 4, local[d]);
    }
    if (barrier)
-      apple9_put_u32(record + (indirect_local ? 0x18 : 0x24), abi->cdm_tail);
+      apple9_put_u32(record + (indirect_local ? 0x18 : 0x24), APPLE9_CDM_TAIL);
    return true;
 }
 
 static unsigned
 apple9_sampler_address(unsigned wrap)
 {
-   /* EXP-M4-08: native descriptor address codes, independently captured for
-    * each axis. Wrapping in hardware preserves filtering across seams. */
+   /* Native Apple9 descriptor address codes, independent per axis.
+    * Wrapping in hardware preserves filtering across seams. */
    switch (wrap) {
    case PIPE_TEX_WRAP_CLAMP_TO_EDGE: return 0;
    case PIPE_TEX_WRAP_REPEAT: return 1;
    case PIPE_TEX_WRAP_MIRROR_REPEAT: return 2;
    case PIPE_TEX_WRAP_CLAMP_TO_BORDER: return 3;
    case PIPE_TEX_WRAP_CLAMP: return 4;
-   /* Mirrored clamp-to-edge descriptor code, from change-one-parameter
-    * descriptor captures (tmp/agx-re docs/descriptors). */
    case PIPE_TEX_WRAP_MIRROR_CLAMP_TO_EDGE: return 5;
    default: UNREACHABLE("unsupported Apple9 sampler address mode");
    }
@@ -2004,9 +1947,8 @@ struct agx_apple9_ppp_update {
 
 /*
  * These payload objects describe fixed-function state, not shaders or
- * scheduler state.  Their contents live in the client context and are built
- * by the same source serializers as the T8140 path.  Packetizing their
- * addresses here makes the command stream itself Mesa-owned.
+ * scheduler state.  Their contents live in the client context and are
+ * packetized into the command stream here.
  */
 static_assert(AGX_APPLE9_PPP_RECORD_MAX >=
                  ALIGN_POT(0x100 + (8 * AGX_APPLE9_MAX_VIEWPORTS + 2) * 4, 64),

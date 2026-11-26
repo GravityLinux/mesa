@@ -269,7 +269,6 @@ hk_apple9_body_upload(struct hk_device *dev, const struct hk_shader *shader)
    if (shader->data_size)
       memcpy((char *)map + data_offset,
              shader->data_ptr, shader->data_size);
-   agx_bo_note_cpu_write(bo, offset, body->alloc_size);
 
    struct list_head evicted;
    list_inithead(&evicted);
@@ -366,8 +365,6 @@ hk_apple9_init_render_stage(struct hk_shader *s)
       .scratch_size = i->scratch_size,
       .atomic_frame_size = i->apple9_atomic_frame_size,
       .resource_count = i->apple9_resource_count,
-      .resource_ssbo_mask = i->apple9_resource_ssbo_mask,
-      .resource_write_mask = i->apple9_resource_write_mask,
       .position_components = fragment ? 0 : 4,
       .varying_components = i->apple9_varyings.count,
       .varyings = i->apple9_varyings,
@@ -385,10 +382,7 @@ hk_apple9_init_render_stage(struct hk_shader *s)
       .clip_distance_count = i->apple9_clip_distance_count,
       .render_targets = s->info.apple9_render_targets,
       .launch_cache = s->apple9_stage_launch,
-      .texture_mask = i->apple9_texture_mask,
-      .sampler_mask = i->apple9_sampler_mask,
       .image_mask = i->apple9_image_mask,
-      .uses_texel_fetch = i->apple9_uses_texel_fetch,
       .reads_tile = i->apple9_reads_tile,
       .uses_discard = i->apple9_uses_discard,
       .writes_depth = i->depth_layout != FRAG_DEPTH_LAYOUT_UNCHANGED,

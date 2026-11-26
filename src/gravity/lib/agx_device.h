@@ -130,15 +130,6 @@ struct agx_device {
    struct {
       struct list_head list;
       uint64_t bytes[5], cap[5];
-      /* Statistics: retired VAs, the largest total quarantined, and releases
-       * by cause.
-       */
-      uint64_t retired, high_water_B;
-      uint64_t released_cap, released_exhaustion, released_fixed;
-      /* Bytes taken from each heap (live plus quarantined), its high water,
-       * and the context heap's size, for the same report.
-       */
-      uint64_t heap_used_B[5], heap_high_water_B[5], context_size_B;
    } va_quarantine;
 
    /* To emulate sparse-resident buffers, we map buffers in both the bottom half
@@ -251,8 +242,6 @@ agx_rw_addr_to_ro(struct agx_device *dev, uint64_t addr)
    assert(!agx_addr_is_ro(dev, addr));
    return addr + dev->sparse_ro_offset;
 }
-
-void agx_bo_note_cpu_write(struct agx_bo *bo, uint64_t offset, uint64_t size);
 
 /* Back the shader entry arena up to end_B. Must NOT be called with
  * apple9_entry_lock held (takes apple9_entry_back_lock -> bo_map_lock ->

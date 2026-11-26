@@ -315,8 +315,7 @@ if with_tests
                            inc_src, inc_gravity],
     dependencies : [gravity_vk_deps], link_with : [libgravity_vk],
     link_args : ['-Wl,--wrap=agx_bo_create', '-Wl,--wrap=agx_bo_reference',
-                 '-Wl,--wrap=agx_bo_unreference',
-                 '-Wl,--wrap=agx_bo_note_cpu_write']), suite : ['gravity'])
+                 '-Wl,--wrap=agx_bo_unreference']), suite : ['gravity'])
   test('gravity-hk-sliced-3d', executable('gravity-hk-sliced-3d', 'tests/hk-sliced-3d.c',
     include_directories : [inc_gallium, inc_gallium_aux, inc_include,
                            inc_src, inc_gravity],

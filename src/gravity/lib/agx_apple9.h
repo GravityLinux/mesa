@@ -41,7 +41,6 @@ extern "C" {
 struct agx_device;
 struct agx_bo;
 struct agx_shader_body;
-struct agx_apple9_graphics;
 
 /* Graphics launch programs of one compiled stage, built on first use for each
  * fragment tile allocation and sample count (vertex stages use 0/0) and then
@@ -74,7 +73,6 @@ struct agx_apple9_render_stage {
    const uint8_t *binary;
    size_t binary_size;
    uint32_t preamble_offset, preamble_size;
-   uint32_t ubo_mask;
    uint32_t scratch_size;
    uint8_t atomic_frame_size;
    uint16_t publication_count;
@@ -82,11 +80,9 @@ struct agx_apple9_render_stage {
    /* Native mesh uses the same raster interface/PPP serializer but supplies
     * object/mesh launches through the mesh command packet. */
    bool native_mesh;
-   uint32_t resource_ssbo_mask, resource_write_mask;
    uint8_t resource_count;
    uint8_t resource_binding[AGX_APPLE9_MAX_GRAPHICS_BUFFERS];
-   uint32_t texture_mask, sampler_mask, image_mask;
-   bool uses_texel_fetch;
+   uint32_t image_mask;
    bool uses_discard;
    bool writes_depth;
    bool reads_tile;
@@ -155,8 +151,6 @@ struct agx_apple9_render_pipeline {
    const struct agx_apple9_render_stage *vertex;
    const struct agx_apple9_render_stage *fragment;
 
-   /* Color surfaces in draw-buffer order; absent attachments have address 0. */
-   uint64_t color_targets[8];
    enum pipe_format color_formats[8];
    uint8_t samples;
 
@@ -207,7 +201,6 @@ struct agx_apple9_uniform_draw {
    uint8_t ppp_record[AGX_APPLE9_PPP_RECORD_MAX];
    uint16_t ppp_size, ppp_viewport_offset, ppp_viewport_words;
    uint64_t buffers[2][AGX_APPLE9_MAX_GRAPHICS_BUFFERS];
-   uint8_t buffer_count[2];
    uint64_t vertex_table;
    uint64_t fragment_table;
    /* Graphics stage indices: vertex = 0, fragment = 1. */
@@ -246,9 +239,9 @@ agx_apple9_uniform_draw_reset(struct agx_apple9_uniform_draw *draw)
    memset(&draw->ppp_size, 0,
           offsetof(struct agx_apple9_uniform_draw, buffers) -
              offsetof(struct agx_apple9_uniform_draw, ppp_size));
-   memset(&draw->buffer_count, 0,
+   memset(&draw->vertex_table, 0,
           offsetof(struct agx_apple9_uniform_draw, viewports) -
-             offsetof(struct agx_apple9_uniform_draw, buffer_count));
+             offsetof(struct agx_apple9_uniform_draw, vertex_table));
    memset(&draw->scissor_index, 0,
           sizeof(*draw) -
              offsetof(struct agx_apple9_uniform_draw, scissor_index));
@@ -391,9 +384,6 @@ bool agx_apple9_update_draw_tables_alloc(
 #define AGX_APPLE9_COMPUTE_INDIRECT_LOCAL_CDM_RECORD_SIZE 0x1cu
 #define AGX_APPLE9_RENDER_CONTEXT_BASE UINT64_C(0x1000000000)
 
-size_t agx_apple9_compute_launch_size(
-   const struct agx_apple9_compute_profile *profile);
-
 enum agx_apple9_compute_geometry_mode {
    AGX_APPLE9_COMPUTE_GEOMETRY_DIRECT,
    AGX_APPLE9_COMPUTE_GEOMETRY_INDIRECT,
@@ -413,20 +403,9 @@ bool agx_apple9_build_compute_geometry_fields(
    void *record, size_t record_size, uint64_t record_address,
    const struct agx_apple9_compute_geometry *geometry);
 
-/* Build immutable resource and launch records in the batch's USC pool. */
-bool agx_apple9_prepare_compute_dispatch_alloc(
-   struct agx_device *dev, void *allocator,
-   struct agx_ptr (*alloc)(void *, size_t, size_t),
-   struct agx_shader_body *body,
-   const struct agx_apple9_compute_profile *profile, const uint64_t *resources,
-   unsigned resource_count, uint64_t textures, uint64_t samplers,
-   const struct agx_apple9_compute_geometry *geometry,
-   uint64_t preamble_address, uint64_t *launch_address);
-
-/* As agx_apple9_prepare_compute_dispatch_alloc, emitting the launch program
- * from tmpl (agx_apple9_compute_launch_template of the same profile and
- * preamble) when it is non-NULL and valid. HK_APPLE9_LAUNCH_CHECK=1 compares
- * every templated program with a full build. */
+/* Build immutable resource and launch records in the batch's USC pool,
+ * emitting the launch program from tmpl (agx_apple9_compute_launch_template of
+ * the same profile and preamble) when it is non-NULL and valid. */
 bool agx_apple9_prepare_compute_dispatch_alloc_tmpl(
    struct agx_device *dev, void *allocator,
    struct agx_ptr (*alloc)(void *, size_t, size_t),
