@@ -14,12 +14,9 @@
 bool hk_apple9_native_mesh_enabled(void);
 struct hk_physical_device;
 struct hk_device;
-/* Default publication policy is separate from the broader research opt-in. */
-bool hk_apple9_native_index_enabled(const struct hk_physical_device *pdev);
 bool hk_apple9_native_mesh_available(const struct hk_physical_device *pdev);
 bool hk_apple9_native_mesh_available_device(struct hk_device *dev);
-uint64_t hk_apple9_native_index_shapes(void);
-/* Separate default-off GS route; also requires native mesh and exact classes. */
+/* Separate default-off fused GS/TES routes; also require native mesh. */
 bool hk_apple9_native_gs_enabled(void);
 bool hk_apple9_native_tess_enabled(void);
 bool hk_apple9_tess_multipatch_enabled(void);
@@ -38,36 +35,6 @@ hk_apple9_native_vertex_slot(unsigned location)
    return location == VARYING_SLOT_POS ||
           (location >= VARYING_SLOT_VAR0 && location < VARYING_SLOT_VAR0 + 32);
 }
-
-/* Research (HK_APPLE9_NATIVE_GS_PACK, default off): native GS runs up to
- * HK_APPLE9_NATIVE_GS_PACK input triangles per T32 mesh group, one GS
- * invocation per lane, in fixed per-lane output slots (T32 V24/P17 for 3
- * output vertices, T32 V32/P16 for 4). A packed body is recognised by its
- * T32 class alone. */
-#define HK_APPLE9_NATIVE_GS_PACK 8
-bool hk_apple9_native_gs_pack_enabled(void);
-/* Research (HK_APPLE9_NATIVE_TES_PACK, default off): native TES evaluates
- * HK_APPLE9_NATIVE_GS_PACK tessellated triangles per T32 mesh group (lane l
- * evaluates corner l % 3 of triangle l / 3), published as T32 V24/P17. */
-bool hk_apple9_native_tes_pack_enabled(void);
-/* Whether a GS mesh body's class is one of the two packed layouts. */
-bool hk_apple9_native_gs_packed_class(unsigned threads, unsigned vertices,
-                                      unsigned primitives);
-
-/* Stage policy is narrower than native-index qualification. These bits name
- * the API producer, not the generated mesh/object execution stages. */
-#define HK_APPLE9_NATIVE_GS_BIT (1u << 0)
-#define HK_APPLE9_NATIVE_TES_BIT (1u << 1)
-#define HK_APPLE9_NATIVE_STAGE_BITS \
-   (HK_APPLE9_NATIVE_GS_BIT | HK_APPLE9_NATIVE_TES_BIT)
-uint8_t hk_apple9_native_stage_policy(const struct hk_physical_device *pdev);
-bool hk_apple9_native_stage_available_device(struct hk_device *dev,
-                                             mesa_shader_stage stage);
-bool hk_apple9_native_stage_class(mesa_shader_stage stage, unsigned threads,
-                                  unsigned vertices, unsigned primitives);
-
-bool hk_apple9_native_mesh_attributes_enabled(void);
-bool hk_apple9_native_mesh_primitive_lowering_enabled(void);
 
 /* Per-draw parameters for Zero-PREGFX fused VS + GS -> native MESH draws.
  * Uploaded to root.draw.geometry_params (loaded via geometry_param_buffer_poly). */
@@ -127,24 +94,6 @@ struct hk_apple9_fused_tess_params {
    uint64_t stat_clip_invocations;
    uint64_t stat_clip_primitives;
 };
-
-/* Explicit research selection, e.g. T16V3P2,T32V32P42, after qualification.
- * Empty, boolean/wildcard or malformed selections enable no new class.
- * The pure parser/predicate are shared with host tests. */
-uint64_t hk_apple9_packed_mesh_shapes_parse(const char *selection);
-uint64_t hk_apple9_native_mesh_packed_shapes(void);
-bool hk_apple9_packed_mesh_class_selected(uint64_t selection,
-                                         unsigned threads, unsigned vertices,
-                                         unsigned primitives);
-bool hk_apple9_packed_mesh_class_fit(uint64_t selection,
-                                     unsigned min_threads,
-                                     unsigned min_vertices,
-                                     unsigned min_primitives,
-                                     unsigned *out_threads,
-                                     unsigned *out_vertices,
-                                     unsigned *out_primitives);
-bool hk_apple9_native_mesh_packed_shape_eligible(const nir_shader *nir);
-bool hk_apple9_native_mesh_workgroup_eligible(const nir_shader *nir);
 
 enum hk_apple9_native_stage {
    HK_APPLE9_NATIVE_NONE,

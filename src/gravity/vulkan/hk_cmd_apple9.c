@@ -1684,7 +1684,6 @@ hk_apple9_draw_sample_positions(const struct vk_dynamic_graphics_state *dyn,
 }
 
 DEBUG_GET_ONCE_BOOL_OPTION(native_blocks, "HK_APPLE9_NATIVE_BLOCKS", true)
-DEBUG_GET_ONCE_BOOL_OPTION(native_lanes, "HK_APPLE9_NATIVE_LANES", true)
 DEBUG_GET_ONCE_BOOL_OPTION(native_batch_log, "HK_APPLE9_NATIVE_BATCH_LOG", false)
 DEBUG_GET_ONCE_NUM_OPTION(native_render_primitives, "HK_APPLE9_NATIVE_RENDER_PRIMITIVES",
                           HK_APPLE9_NATIVE_RENDER_PRIMITIVES)
@@ -1722,19 +1721,6 @@ bool
 hk_apple9_native_blocks_enabled(const struct hk_device *dev)
 {
    return hk_apple9_native_profile(dev).blocks;
-}
-
-/* Whether native GS/TES producer passes of batched native renders use the
- * tessellation batch lanes (hk_tess_batch_flush): one compute barrier per
- * stage for all of a render's draws instead of one per pass. They follow the
- * native blocks profile; HK_APPLE9_NATIVE_LANES=0 opts out.
- * hk_cmd_buffer_end_graphics flushes the lanes into the ending render's own
- * pre_gfx stream, so every pass still completes before the tiling that
- * consumes it. */
-bool
-hk_apple9_native_lanes(const struct hk_device *dev)
-{
-   return hk_apple9_native_blocks_enabled(dev) && debug_get_option_native_lanes();
 }
 
 /* Whether a draw may share the open graphics render pass, under the device's
@@ -2651,10 +2637,10 @@ hk_apple9_draw_impl(struct hk_cmd_buffer *cmd, uint32_t draw_id,
       mesh = use_bridge_leaf ? hk_api_shader_task_bridge(mesh)
                              : hk_api_shader_native(mesh ?: gs ?: tes);
       if (!mesh || (use_bridge_leaf && (gs || tes)) ||
-          (gs && !hk_apple9_native_stage_available_device(
-                     dev, MESA_SHADER_GEOMETRY)) ||
-          (tes && !hk_apple9_native_stage_available_device(
-                     dev, MESA_SHADER_TESS_EVAL)))
+          (gs && (!hk_apple9_native_mesh_available_device(dev) ||
+                  !hk_apple9_native_gs_enabled())) ||
+          (tes && (!hk_apple9_native_mesh_available_device(dev) ||
+                   !hk_apple9_native_tess_enabled())))
          UNSUPPORTED();
    }
    /* Without an API fragment shader (or when rasterizer discard suppresses

@@ -29,14 +29,7 @@
 #define HK_APPLE9_DRAW_PARAMS_BINDING 65
 #define HK_APPLE9_VERTEX_BUFFERS_BINDING 66
 
-/* Compiler-only research: no native GS draw routing is enabled. */
 struct hk_apple9_graphics_key;
-nir_shader *hk_nir_gs_mesh(const nir_shader *source, const char **reason);
-nir_shader *hk_nir_gs_mesh_take(nir_shader *nir, const char **reason);
-bool hk_apple9_compile_gs_mesh_program(
-   const nir_shader *source, const struct hk_apple9_graphics_key *key,
-   struct agx_shader_part *out, struct agx_apple9_mesh_body_info *info,
-   const char **reason);
 
 struct hk_gs_fused_options {
    struct agx_apple9_vertex_layout vertex;
@@ -60,15 +53,6 @@ bool hk_apple9_compile_gs_fused_mesh_program(
    const nir_shader *vs_source, const nir_shader *gs_source,
    const struct hk_apple9_graphics_key *key, struct agx_shader_part *out,
    struct agx_apple9_mesh_body_info *info, struct hk_gs_fused_info *fused_info,
-   const char **reason);
-
-/* Position-only TES realization over the existing tessellator index stream. */
-nir_shader *hk_nir_tes_mesh(const nir_shader *source, const char **reason);
-nir_shader *hk_nir_tes_mesh_take(nir_shader *nir, const char **reason);
-nir_shader *hk_nir_tes_mesh_object(void);
-bool hk_apple9_compile_tes_mesh_program(
-   const nir_shader *source, const struct hk_apple9_graphics_key *key,
-   struct agx_shader_part *out, struct agx_apple9_mesh_body_info *info,
    const char **reason);
 
 struct hk_tess_fused_options {
@@ -619,10 +603,6 @@ struct hk_api_shader {
    /* A native TES uses the program-info union for mesh metadata. Retain
     * the API tessellation mode independently for the existing producer. */
    struct hk_tess_info apple9_native_tess;
-   /* Production admission of the API producer. Zero denotes ordinary fallback
-    * or an explicitly selected research realization. */
-   uint8_t apple9_native_stage_mask;
-
    /* True once compiled variants are populated (false on test-stub shells). */
    bool compiled;
 
@@ -894,8 +874,6 @@ struct hk_apple9_graphics_key {
     * export the patch ID via a flat linked mesh varying rather than letting FS
     * bind the rasterizer's generated triangle ID (0x60). */
    bool fs_reads_primitive_id;
-   /* Per-device policy; actual use still requires an exact qualified mesh. */
-   bool native_index;
    /* Immutable task records feed native mesh children. API task stays compute. */
    bool native_task_bridge;
    /* True native hardware OBJECT -> MESH with <= 16 KiB task payload. */
@@ -923,8 +901,6 @@ struct hk_apple9_graphics_key {
    /* Static VkPipelineTessellationStateCreateInfo::patchControlPoints (1..32),
     * or 0 when VK_DYNAMIC_STATE_PATCH_CONTROL_POINTS_EXT is active / unknown. */
    uint8_t static_patch_control_points;
-   /* Independently keyed stage admission; never implied by a native mesh. */
-   uint8_t native_stages;
 };
 
 bool hk_apple9_compile_native_mesh_program(

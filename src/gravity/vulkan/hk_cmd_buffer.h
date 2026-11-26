@@ -1835,7 +1835,6 @@ void hk_apple9_unpin_entries(struct hk_cmd_buffer *cmd);
  * indirect arguments). */
 struct hk_apple9_native_profile hk_apple9_native_profile(const struct hk_device *dev);
 bool hk_apple9_native_blocks_enabled(const struct hk_device *dev);
-bool hk_apple9_native_lanes(const struct hk_device *dev);
 uint64_t hk_apple9_native_render_primitives(void);
 void hk_apple9_end_native_batch(struct hk_cmd_buffer *cmd);
 enum hk_apple9_native_mesh_route {

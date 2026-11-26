@@ -61,10 +61,16 @@ main(void)
    memcpy(nf->apple9_native_pair_id, ng->apple9_native_pair_id, sizeof(ng->apple9_native_pair_id));
    struct hk_shader *main_ = hk_native_producer_main(ng);
    main_->info.apple9_native_stage = HK_APPLE9_NATIVE_MESH;
+   main_->info.apple9_gs_fused = true;
+   main_->info.apple9_gs_input_primitive = MESA_PRIM_TRIANGLES;
+   main_->info.apple9_gs_invocations = 1;
+   main_->info.apple9_gs_pack = 1;
+   main_->info.apple9_gs_prims_per_run = 1;
    hk_native_producer_object(ng)->info.apple9_native_stage = HK_APPLE9_NATIVE_OBJECT;
-   main_->info.apple9_native.key.physical_threads = 16;
+   main_->info.apple9_native.key.physical_threads = 32;
    main_->info.apple9_native.layout.max_vertices = 3;
    main_->info.apple9_native.layout.max_primitives = 1;
+   main_->info.apple9_native.layout.vertex_components = 4;
    gfx->shaders[MESA_SHADER_GEOMETRY] = gs;
    gfx->shaders[MESA_SHADER_VERTEX] = vs;
    gfx->shaders[MESA_SHADER_FRAGMENT] = fs;

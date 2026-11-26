@@ -99,16 +99,9 @@ static once_flag hk_compiler_env_hash_once = ONCE_FLAG_INIT;
  */
 static const char *const hk_codegen_env[] = {
    "HK_APPLE9_NATIVE_MESH",
-   "HK_APPLE9_NATIVE_MESH_ATTRIBUTES",
-   "HK_APPLE9_NATIVE_MESH_PRIMITIVE_LOWERING",
-   "HK_APPLE9_NATIVE_MESH_PACKED_SHAPES",
-   "HK_APPLE9_NATIVE_INDEX",
-   "HK_APPLE9_NATIVE_STAGES",
    "HK_APPLE9_NATIVE_TASK_BRIDGE",
    "HK_APPLE9_NATIVE_OBJECT",
-   "HK_APPLE9_GS_MESH_PROBE",
    "HK_APPLE9_GS_NATIVE",
-   "HK_APPLE9_TESS_MESH_PROBE",
    "HK_APPLE9_TESS_NATIVE",
    "HK_APPLE9_TESS_MULTIPATCH",
 };
@@ -120,7 +113,7 @@ static const char *const hk_ignored_env[] = {
    "AGX_VA_QUARANTINE_STATS",        "HK_APPLE9_DUMP_FRAGMENT_DIR",
    "HK_APPLE9_MESH_ROUTE_LOG",       "HK_APPLE9_GS_ROUTE_LOG",
    "HK_APPLE9_TESS_ROUTE_LOG",
-   "HK_APPLE9_NATIVE_BLOCKS",        "HK_APPLE9_NATIVE_LANES",
+   "HK_APPLE9_NATIVE_BLOCKS",
    "HK_APPLE9_NATIVE_BATCH_LOG",     "HK_APPLE9_NATIVE_RENDER_PRIMITIVES",
 };
 
@@ -165,7 +158,6 @@ void
 hk_hash_apple9_native_mesh_abi(struct mesa_blake3 *ctx)
 {
    const struct agx_apple9_mesh_key k = AGX_APPLE9_MESH_KEY;
-   uint64_t packed_shapes = hk_apple9_native_mesh_packed_shapes();
    const uint32_t abi[] = {
       AGX_APPLE9_MESH_ABI_VERSION,
       k.reserved_uniform_words,
@@ -177,17 +169,12 @@ hk_hash_apple9_native_mesh_abi(struct mesa_blake3 *ctx)
       k.physical_threads,
       AGX_APPLE9_MESH_DRAW_UNIFORM,
       AGX_APPLE9_MESH_ARGUMENT_WORDS,
-      hk_apple9_native_mesh_attributes_enabled(),
       2, /* Explicit native pairing and on-demand deferred realizations. */
-      packed_shapes,
-      packed_shapes >> 32,
       hk_apple9_native_gs_enabled(),
       hk_apple9_native_tess_enabled(),
-      hk_apple9_native_gs_pack_enabled() ? HK_APPLE9_NATIVE_GS_PACK : 1,
-      hk_apple9_native_tes_pack_enabled() ? HK_APPLE9_NATIVE_GS_PACK : 1,
       1, /* Native GS runs every invocation of each input primitive. */
       1, /* P1 logical workgroups independent of physical output class. */
-      2, /* Destination-addressed publication rounds beyond 32 entries. */
+      3, /* Unified T32 publication rounds for all non-V3/P1 shapes. */
       hk_apple9_native_task_bridge_enabled(),
       2, /* 2D/3D-linearized compute-task records and dynamic overflow bridge. */
       hk_apple9_native_object_enabled(),
@@ -273,8 +260,6 @@ hk_physical_device_compiler_flags(const struct hk_physical_device *pdev)
                     ((uint64_t)pdev->apple9_layered_2d << 63) |
                     ((uint64_t)agx_has_soft_fault((struct agx_device *)&pdev->dev) << 62) |
                     ((uint64_t)pdev->apple9_d3d_mip_rounding << 61) |
-                    ((uint64_t)hk_apple9_native_index_enabled(pdev) << 60) |
-                    ((uint64_t)hk_apple9_native_stage_policy(pdev) << 58) |
                     ((uint64_t)(hk_apple9_native_mesh_enabled() &&
                                 agx_has_native_mesh(&pdev->dev)) << 57);
    uint64_t native_obj_hash = 0;
@@ -815,21 +800,6 @@ hk_deserialize_api_shader_inner(struct vk_device *vk_dev, struct blob_reader *bl
    obj->apple9_native_candidate = native_candidate;
    obj->apple9_native_cull_primitive = blob_read_uint8(blob);
    obj->apple9_native_leaf = blob_read_uint8(blob);
-   obj->apple9_native_stage_mask = blob_read_uint8(blob);
-   uint8_t stage_policy = hk_apple9_native_stage_policy(hk_device_physical(dev));
-   uint8_t mask = obj->apple9_native_stage_mask;
-   bool pair_stage =
-      mask == 0 ||
-      (mask == HK_APPLE9_NATIVE_GS_BIT &&
-       (stage == MESA_SHADER_VERTEX || stage == MESA_SHADER_GEOMETRY ||
-        stage == MESA_SHADER_FRAGMENT)) ||
-      (mask == HK_APPLE9_NATIVE_TES_BIT &&
-       (stage == MESA_SHADER_VERTEX || stage == MESA_SHADER_TESS_CTRL ||
-        stage == MESA_SHADER_TESS_EVAL || stage == MESA_SHADER_FRAGMENT));
-   if (!pair_stage || (mask & ~stage_policy)) {
-      hk_api_shader_destroy(vk_dev, &obj->vk, pAllocator);
-      return vk_error(dev, VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT);
-   }
    blob_copy_bytes(blob, obj->apple9_native_pair_id,
                    sizeof(obj->apple9_native_pair_id));
    obj->apple9_native_decoupled = blob_read_uint8(blob);
@@ -847,12 +817,10 @@ hk_deserialize_api_shader_inner(struct vk_device *vk_dev, struct blob_reader *bl
    const bool leaf_object_ok = drop_native_leaf && !allow_native
                                   ? hk_apple9_native_object_available(pdev)
                                   : hk_apple9_native_object_available_device(dev);
-   bool gs_leaf = (hk_apple9_native_gs_enabled() ||
-                   (obj->apple9_native_stage_mask == HK_APPLE9_NATIVE_GS_BIT)) &&
+   bool gs_leaf = hk_apple9_native_gs_enabled() &&
                   (stage == MESA_SHADER_VERTEX || stage == MESA_SHADER_GEOMETRY);
    bool tess_leaf =
-      (hk_apple9_native_tess_enabled() ||
-       (obj->apple9_native_stage_mask == HK_APPLE9_NATIVE_TES_BIT)) &&
+      hk_apple9_native_tess_enabled() &&
       (stage == MESA_SHADER_VERTEX || stage == MESA_SHADER_TESS_CTRL ||
        stage == MESA_SHADER_TESS_EVAL);
    bool task_leaf =
@@ -934,8 +902,7 @@ hk_deserialize_api_shader_inner(struct vk_device *vk_dev, struct blob_reader *bl
                    sizeof(obj->push_constant_mask));
    bool has_native = blob_read_uint8(blob);
    if (blob->overrun ||
-       (has_native && (!allow_native || obj->apple9_native_leaf)) ||
-       (mask && !has_native && !obj->apple9_native_leaf)) {
+       (has_native && (!allow_native || obj->apple9_native_leaf))) {
       hk_api_shader_destroy(vk_dev, &obj->vk, pAllocator);
       return vk_error(dev, VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT);
    }
@@ -949,8 +916,7 @@ hk_deserialize_api_shader_inner(struct vk_device *vk_dev, struct blob_reader *bl
       }
       obj->apple9_native = container_of(native, struct hk_api_shader, vk);
       if (native->stage != stage ||
-          !obj->apple9_native->apple9_native_leaf ||
-          obj->apple9_native->apple9_native_stage_mask != mask) {
+          !obj->apple9_native->apple9_native_leaf) {
          hk_api_shader_destroy(vk_dev, &obj->vk, pAllocator);
          return vk_error(dev, VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT);
       }
@@ -977,8 +943,7 @@ hk_deserialize_api_shader_inner(struct vk_device *vk_dev, struct blob_reader *bl
       obj->apple9_task_bridge = container_of(bridge, struct hk_api_shader, vk);
       bool bridge_valid =
          bridge->stage == stage &&
-         obj->apple9_task_bridge->apple9_native_leaf &&
-         obj->apple9_task_bridge->apple9_native_stage_mask == 0;
+         obj->apple9_task_bridge->apple9_native_leaf;
       if (bridge_valid && stage == MESA_SHADER_TASK) {
          bridge_valid =
             obj->apple9_task_bridge->variants[0].info.apple9_native_stage ==
@@ -1004,7 +969,6 @@ hk_deserialize_api_shader_inner(struct vk_device *vk_dev, struct blob_reader *bl
          hk_api_shader_destroy(vk_dev, &obj->apple9_native->vk, pAllocator);
          obj->apple9_native = NULL;
       }
-      obj->apple9_native_stage_mask = 0;
       p_atomic_set(&obj->apple9_native_candidate, false);
    }
 
@@ -1094,7 +1058,6 @@ hk_api_shader_serialize(struct vk_device *vk_dev,
    blob_write_uint8(blob, p_atomic_read(&obj->apple9_native_candidate));
    blob_write_uint8(blob, obj->apple9_native_cull_primitive);
    blob_write_uint8(blob, obj->apple9_native_leaf);
-   blob_write_uint8(blob, obj->apple9_native_stage_mask);
    blob_write_bytes(blob, obj->apple9_native_pair_id,
                     sizeof(obj->apple9_native_pair_id));
    blob_write_uint8(blob, obj->apple9_native_decoupled);

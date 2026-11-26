@@ -879,19 +879,13 @@ hk_apple9_robust_index(struct hk_cmd_buffer *cmd, struct agx_draw draw)
 }
 
 static void
-hk_apple9_merge_tess_info(struct hk_cmd_buffer *cmd, bool native)
+hk_apple9_merge_tess_info(struct hk_cmd_buffer *cmd)
 {
    struct hk_graphics_state *gfx = &cmd->state.gfx;
    struct hk_api_shader *tcs_api = gfx->shaders[MESA_SHADER_TESS_CTRL];
    struct hk_api_shader *tes_api = gfx->shaders[MESA_SHADER_TESS_EVAL];
-   if (native) {
-      tcs_api = hk_api_shader_native(tcs_api);
-      tes_api = hk_api_shader_native(tes_api);
-   }
    struct hk_shader *tcs = hk_only_variant(tcs_api);
-   struct hk_tess_info tes_info = native
-                                     ? tes_api->apple9_native_tess
-                                     : hk_any_variant(tes_api)->info.tess.info;
+   struct hk_tess_info tes_info = hk_any_variant(tes_api)->info.tess.info;
    gfx->tess.info = hk_tess_info_merge(tes_info, tcs->info.tess.info);
    if (gfx->tess.info.points)
       gfx->tess.prim = MESA_PRIM_POINTS;
@@ -906,8 +900,7 @@ hk_apple9_merge_tess_info(struct hk_cmd_buffer *cmd, bool native)
  * domain.
  */
 static struct agx_draw
-hk_apple9_launch_tess(struct hk_cmd_buffer *cmd, struct agx_draw draw,
-                      bool native)
+hk_apple9_launch_tess(struct hk_cmd_buffer *cmd, struct agx_draw draw)
 {
    /* Largest direct draw, in patches x instances, that is batched. */
    const unsigned max_batch_patches = 2048;
@@ -916,19 +909,13 @@ hk_apple9_launch_tess(struct hk_cmd_buffer *cmd, struct agx_draw draw,
    struct vk_dynamic_graphics_state *dyn = &cmd->vk.dynamic_graphics_state;
    struct hk_api_shader *tcs_api = gfx->shaders[MESA_SHADER_TESS_CTRL];
    struct hk_api_shader *vs_api = gfx->shaders[MESA_SHADER_VERTEX];
-   if (native) {
-      tcs_api = hk_api_shader_native(tcs_api);
-      vs_api = hk_api_shader_native(vs_api);
-   }
    struct hk_shader *vs = &vs_api->variants[HK_VS_VARIANT_SW];
    struct hk_shader *tcs = hk_only_variant(tcs_api);
 
    struct hk_apple9_prerast_bindings bindings =
       hk_apple9_draw_bindings(cmd, draw);
 
-   desc->root.draw.vertex_params =
-      native ? hk_upload_vertex_params_for_vs(cmd, draw, vs)
-             : hk_upload_vertex_params(cmd, draw);
+   desc->root.draw.vertex_params = hk_upload_vertex_params(cmd, draw);
    struct agx_ptr tess_args =
       hk_pool_alloc(cmd, sizeof(struct poly_tess_params), 4);
    if (!tess_args.cpu)
@@ -1011,14 +998,7 @@ hk_apple9_launch_tess(struct hk_cmd_buffer *cmd, struct agx_draw draw,
       agx_is_indirect(draw.b) ? 0
                               : (draw.b.count[0] / input_patch_size) *
                                    draw.b.count[1];
-   /* The native object reads this draw's count. Keep all five producer passes
-    * inline in pre_gfx, after flushing older lanes, so no later batch flush can
-    * move the count write behind its consumer. Each pass has HK_SYNC_ALL.
-    * Batched native renders record them into the lanes too:
-    * hk_cmd_buffer_end_graphics flushes the lanes into the ending render's
-    * own pre_gfx stream, so they still complete before its tiling. */
    bool batch =
-      (!native || hk_apple9_native_lanes(hk_cmd_buffer_device(cmd))) &&
       !agx_is_indirect(draw.b) &&
       batch_patches <= max_batch_patches &&
       !hk_stat_enabled(hk_pipeline_stat_addr(
@@ -1541,32 +1521,6 @@ hk_apple9_draw_late_zs(const struct vk_dynamic_graphics_state *dyn,
 static struct agx_draw hk_apple9_predicate_draw(struct hk_cmd_buffer *cmd,
                                                 struct agx_draw draw);
 
-/* Input triangles per instance of a direct triangle list, strip or fan. */
-static uint32_t
-hk_apple9_native_gs_triangles(const struct vk_dynamic_graphics_state *dyn,
-                              struct agx_draw draw)
-{
-   if (dyn->ia.primitive_topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST)
-      return draw.b.count[0] / 3;
-   return draw.b.count[0] >= 3 ? draw.b.count[0] - 2 : 0;
-}
-
-/* Direct triangle lists, strips and fans, indexed or not: one mesh group per
- * input triangle and instance, within one grid dimension each. Strips and
- * fans map corners as the fallback's software input assembly does
- * (hk_nir_gs_mesh), from the topology in the draw's geometry parameters. The software VS runs once per
- * index position (applying the index buffer, firstIndex, vertexOffset and
- * firstInstance as for the fallback GS), so a list's triangle x reads VS
- * outputs 3x..3x+2 either way. Groups publish in index order, so API
- * primitive order holds. Multiple GS invocations, primitive restart and
- * other topologies need their own input mapping.
- *
- * Native GS/TES draws are direct and exclude conditional rendering and
- * queries, so no GPU pass writes a native block's words, launch records or
- * argument words: they are CPU-written before SUBMIT. The kernel may rely on
- * this to decode native renders without waiting for their producers. Keep it
- * true (or tell the kernel) before admitting indirect, predicated or queried
- * native draws. */
 static bool
 hk_apple9_native_layers_samples_eligible(const struct hk_graphics_state *gfx,
                                          const struct vk_dynamic_graphics_state *dyn,
@@ -1642,15 +1596,14 @@ hk_apple9_native_gs_common_state_eligible(struct hk_cmd_buffer *cmd,
 {
    const struct hk_graphics_state *gfx = &cmd->state.gfx;
    const struct vk_dynamic_graphics_state *dyn = &cmd->vk.dynamic_graphics_state;
-   if (!hk_apple9_native_stage_available_device(hk_cmd_buffer_device(cmd),
-                                                MESA_SHADER_GEOMETRY) ||
+   if (!hk_apple9_native_mesh_available_device(hk_cmd_buffer_device(cmd)) ||
+       !hk_apple9_native_gs_enabled() ||
        cmd->in_meta || agx_is_indirect(draw.b) || draw.restart ||
        draw.b.count[2] != 1 || dyn->ia.primitive_restart_enable ||
        gfx->shaders[MESA_SHADER_TESS_CTRL] ||
        gfx->shaders[MESA_SHADER_TESS_EVAL] || gfx->shaders[MESA_SHADER_TASK] ||
        gfx->shaders[MESA_SHADER_MESH] || gfx->render.view_mask ||
-       !hk_apple9_native_layers_samples_eligible(
-          gfx, dyn, hk_apple9_native_gs_enabled()) ||
+       !hk_apple9_native_layers_samples_eligible(gfx, dyn, true) ||
        hk_cond_render_applies(cmd) ||
        gfx->descriptors.root.draw.pipeline_stats_flags ||
        gfx->occlusion.active_count || gfx->mesh_pg_query || gfx->xfb_enabled ||
@@ -1667,24 +1620,6 @@ hk_apple9_native_gs_common_state_eligible(struct hk_cmd_buffer *cmd,
 }
 
 static bool
-hk_apple9_native_gs_state_eligible(struct hk_cmd_buffer *cmd,
-                                  struct agx_draw draw)
-{
-   const struct vk_dynamic_graphics_state *dyn = &cmd->vk.dynamic_graphics_state;
-   if (!hk_apple9_native_gs_common_state_eligible(cmd, draw) ||
-       draw.b.count[0] < 3 ||
-       (dyn->ia.primitive_topology != VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST &&
-        dyn->ia.primitive_topology != VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP &&
-        dyn->ia.primitive_topology != VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN) ||
-       (dyn->ia.primitive_topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST &&
-        draw.b.count[0] % 3) ||
-       !hk_apple9_native_mesh_grid_valid(
-          (const uint32_t[]){hk_apple9_native_gs_triangles(dyn, draw), draw.b.count[1], 1}))
-      return false;
-   return true;
-}
-
-static bool
 hk_apple9_native_tess_common_state_eligible(struct hk_cmd_buffer *cmd,
                                             struct agx_draw draw,
                                             bool allow_pipeline_stats)
@@ -1692,8 +1627,8 @@ hk_apple9_native_tess_common_state_eligible(struct hk_cmd_buffer *cmd,
    const struct hk_graphics_state *gfx = &cmd->state.gfx;
    const struct vk_dynamic_graphics_state *dyn =
       &cmd->vk.dynamic_graphics_state;
-   if (!hk_apple9_native_stage_available_device(hk_cmd_buffer_device(cmd),
-                                                MESA_SHADER_TESS_EVAL) ||
+   if (!hk_apple9_native_mesh_available_device(hk_cmd_buffer_device(cmd)) ||
+       !hk_apple9_native_tess_enabled() ||
        cmd->in_meta || agx_is_indirect(draw.b) || draw.restart ||
        !dyn->ts.patch_control_points || dyn->ts.patch_control_points > 32 ||
        draw.b.count[0] < dyn->ts.patch_control_points || !draw.b.count[1] ||
@@ -1706,8 +1641,7 @@ hk_apple9_native_tess_common_state_eligible(struct hk_cmd_buffer *cmd,
        !gfx->shaders[MESA_SHADER_TESS_EVAL] ||
        gfx->shaders[MESA_SHADER_GEOMETRY] || gfx->shaders[MESA_SHADER_TASK] ||
        gfx->shaders[MESA_SHADER_MESH] || gfx->render.view_mask ||
-       !hk_apple9_native_layers_samples_eligible(
-          gfx, dyn, hk_apple9_native_tess_enabled()) ||
+       !hk_apple9_native_layers_samples_eligible(gfx, dyn, true) ||
        hk_cond_render_applies(cmd) ||
        (!allow_pipeline_stats &&
         gfx->descriptors.root.draw.pipeline_stats_flags) ||
@@ -1722,21 +1656,6 @@ hk_apple9_native_tess_common_state_eligible(struct hk_cmd_buffer *cmd,
          return false;
    }
    return true;
-}
-
-/* Stage 2 admits one direct patch and one instance only. As for GS, native
- * block words stay CPU-written (hk_apple9_native_gs_state_eligible); the TES
- * mesh grid itself is GPU-written, but only the object shader reads it. */
-static bool
-hk_apple9_native_tess_state_eligible(struct hk_cmd_buffer *cmd,
-                                     struct agx_draw draw)
-{
-   const struct vk_dynamic_graphics_state *dyn =
-      &cmd->vk.dynamic_graphics_state;
-   return hk_apple9_native_tess_common_state_eligible(cmd, draw, false) &&
-          !draw.indexed && !draw.start && !draw.start_instance &&
-          draw.b.count[0] == dyn->ts.patch_control_points &&
-          draw.b.count[1] == 1;
 }
 
 bool
@@ -1852,9 +1771,7 @@ hk_apple9_use_native_tess(struct hk_cmd_buffer *cmd, struct agx_draw draw)
    const struct hk_graphics_state *gfx = &cmd->state.gfx;
    struct hk_api_shader *tes =
       hk_api_shader_native(gfx->shaders[MESA_SHADER_TESS_EVAL]);
-   if (!tes || !tes->apple9_native_leaf ||
-       (!hk_apple9_native_tess_enabled() &&
-        tes->apple9_native_stage_mask != HK_APPLE9_NATIVE_TES_BIT))
+   if (!tes || !tes->apple9_native_leaf || !hk_apple9_native_tess_enabled())
       return false;
    const mesa_shader_stage stages[] = {
       MESA_SHADER_VERTEX,
@@ -1869,7 +1786,6 @@ hk_apple9_use_native_tess(struct hk_cmd_buffer *cmd, struct agx_draw draw)
       api = hk_api_shader_native(api);
       if (!api || !api->apple9_native_leaf ||
           (stages[i] != MESA_SHADER_FRAGMENT && api->writes_memory) ||
-          api->apple9_native_stage_mask != tes->apple9_native_stage_mask ||
           memcmp(tes->apple9_native_pair_id, api->apple9_native_pair_id,
                  sizeof(tes->apple9_native_pair_id)))
          return false;
@@ -1878,66 +1794,42 @@ hk_apple9_use_native_tess(struct hk_cmd_buffer *cmd, struct agx_draw draw)
    const struct hk_shader *object = hk_native_producer_object(tes);
    const struct agx_apple9_mesh_body_info *body = &main->info.apple9_native;
    if (main->info.apple9_native_stage != HK_APPLE9_NATIVE_MESH ||
-       object->info.apple9_native_stage != HK_APPLE9_NATIVE_OBJECT)
+       object->info.apple9_native_stage != HK_APPLE9_NATIVE_OBJECT ||
+       !main->info.apple9_tess_fused)
       return false;
 
-   if (main->info.apple9_tess_fused) {
-      if (!hk_apple9_native_tess_enabled() ||
-          !hk_apple9_native_object_available_device(dev) ||
-          !hk_apple9_native_tess_common_state_eligible(
-             cmd, draw, main->info.apple9_tess_pipeline_stats) ||
-          main->info.apple9_tess_payload_B >
-             AGX_NATIVE_OBJECT_MP_PAYLOAD_BYTES ||
-          object->b.info.workgroup_size[0] >
-             AGX_NATIVE_OBJECT_MAX_THREADS ||
-          hk_apple9_native_object_tg_memory_bytes(&object->info.apple9_native) >
-             AGX_NATIVE_OBJECT_MAX_SHARED_BYTES)
+   if (!hk_apple9_native_object_available_device(dev) ||
+       !hk_apple9_native_tess_common_state_eligible(
+          cmd, draw, main->info.apple9_tess_pipeline_stats) ||
+       main->info.apple9_tess_payload_B >
+          AGX_NATIVE_OBJECT_MP_PAYLOAD_BYTES ||
+       object->b.info.workgroup_size[0] >
+          AGX_NATIVE_OBJECT_MAX_THREADS ||
+       hk_apple9_native_object_tg_memory_bytes(&object->info.apple9_native) >
+          AGX_NATIVE_OBJECT_MAX_SHARED_BYTES)
+      return false;
+   if (draw.indexed) {
+      unsigned isz = agx_index_size_to_B(draw.index_size);
+      if (isz != 1 && isz != 2 && isz != 4)
          return false;
-      if (draw.indexed) {
-         unsigned isz = agx_index_size_to_B(draw.index_size);
-         if (isz != 1 && isz != 2 && isz != 4)
-            return false;
-      }
-      uint64_t ring_max = 0;
-      if (!agx_apple9_mesh_ring_max_groups(&body->layout, &ring_max))
-         return false;
-      const uint32_t pcp = cmd->vk.dynamic_graphics_state.ts.patch_control_points;
-      const uint32_t max_pcp = main->info.apple9_tess_max_input_pcp
-                                  ? main->info.apple9_tess_max_input_pcp
-                                  : 32u;
-      if (pcp > max_pcp)
-         return false;
-      const uint32_t patches = draw.b.count[0] / pcp;
-      const uint32_t K = MAX2(main->info.apple9_tess_patches_per_group, 1u);
-      struct hk_apple9_fused_tess_chunk_plan plan;
-      return hk_apple9_native_tess_fused_chunk_plan_ex(
-         patches, draw.b.count[1], K, AGX_NATIVE_OBJECT_MAX_GROUPS,
-         main->info.apple9_tess_max_child_wgs,
-         main->info.apple9_tess_max_patch_prims, ring_max,
-         hk_apple9_native_render_primitives(), &plan);
    }
-
-   if (!hk_apple9_native_tess_state_eligible(cmd, draw))
+   uint64_t ring_max = 0;
+   if (!agx_apple9_mesh_ring_max_groups(&body->layout, &ring_max))
       return false;
-   /* One patch produces at most 2 * 64 * 64 triangles (packed TES launches
-    * one group per HK_APPLE9_NATIVE_GS_PACK triangles). */
-   const uint64_t max_tes_groups =
-      body->layout.max_vertices == 3 * HK_APPLE9_NATIVE_GS_PACK
-         ? DIV_ROUND_UP(2u * 64u * 64u, HK_APPLE9_NATIVE_GS_PACK)
-         : 2u * 64u * 64u;
-   const uint64_t prim_cap = hk_apple9_native_render_primitives();
-   if (prim_cap && 2u * 64u * 64u > prim_cap)
+   const uint32_t pcp = cmd->vk.dynamic_graphics_state.ts.patch_control_points;
+   const uint32_t max_pcp = main->info.apple9_tess_max_input_pcp
+                               ? main->info.apple9_tess_max_input_pcp
+                               : 32u;
+   if (pcp > max_pcp)
       return false;
-   return hk_apple9_native_stage_class(
-             MESA_SHADER_TESS_EVAL, body->key.physical_threads,
-             body->layout.max_vertices, body->layout.max_primitives) &&
-          hk_apple9_packed_mesh_class_selected(
-             hk_apple9_native_mesh_packed_shapes(),
-             hk_apple9_native_tess_enabled() && body->publication_rounds
-                ? hk_apple9_native_mesh_threads(body->logical_size)
-                : body->key.physical_threads,
-             body->layout.max_vertices, body->layout.max_primitives) &&
-          agx_apple9_mesh_ring_fits(&body->layout, max_tes_groups);
+   const uint32_t patches = draw.b.count[0] / pcp;
+   const uint32_t K = MAX2(main->info.apple9_tess_patches_per_group, 1u);
+   struct hk_apple9_fused_tess_chunk_plan plan;
+   return hk_apple9_native_tess_fused_chunk_plan_ex(
+      patches, draw.b.count[1], K, AGX_NATIVE_OBJECT_MAX_GROUPS,
+      main->info.apple9_tess_max_child_wgs,
+      main->info.apple9_tess_max_patch_prims, ring_max,
+      hk_apple9_native_render_primitives(), &plan);
 }
 
 DEBUG_GET_ONCE_BOOL_OPTION(tess_route_log, "HK_APPLE9_TESS_ROUTE_LOG", false)
@@ -2138,28 +2030,6 @@ hk_apple9_launch_native_tess_fused(struct hk_cmd_buffer *cmd, uint32_t draw_id,
    }
 }
 
-static void
-hk_apple9_launch_native_tess(struct hk_cmd_buffer *cmd, uint32_t draw_id,
-                             struct agx_draw draw)
-{
-   struct hk_graphics_state *gfx = &cmd->state.gfx;
-   struct hk_descriptor_state *desc = &gfx->descriptors;
-   if (!hk_apple9_native_lanes(hk_cmd_buffer_device(cmd)))
-      hk_tess_batch_flush(cmd);
-   hk_apple9_merge_tess_info(cmd, true);
-   desc->root.draw.geometry_params = 0;
-   desc->root.draw.api_gs = false;
-   desc->root.draw.rasterization_stream = 0;
-   desc->root.draw.draw_id = draw_id;
-   desc->root_dirty = true;
-   hk_apple9_launch_tess(cmd, draw, true);
-   /* The render consumes both the count written by prefix sum and the
-    * indices/coordinates written by emit. HK_READS_INTERNAL in prepare_draw
-    * gives it the pre_gfx tiling dependency, including merge continuations. */
-   if (!vk_command_buffer_has_error(&cmd->vk))
-      hk_apple9_draw_native_mesh(cmd, draw_id, gfx->tess.out_draws);
-}
-
 struct hk_apple9_fused_gs_chunk_plan {
    uint32_t inst_chunk_cap;
    uint32_t prim_chunk_cap;
@@ -2250,9 +2120,6 @@ hk_apple9_native_gs_fused_chunk_plan(uint32_t input_prims, uint32_t instances,
    return true;
 }
 
-static uint32_t hk_apple9_native_gs_groups(const struct hk_cmd_buffer *cmd,
-                                           struct agx_draw draw);
-
 bool
 hk_apple9_use_native_gs(struct hk_cmd_buffer *cmd, struct agx_draw draw)
 {
@@ -2265,9 +2132,7 @@ hk_apple9_use_native_gs(struct hk_cmd_buffer *cmd, struct agx_draw draw)
        gfx->shaders[MESA_SHADER_GEOMETRY]->is_passthrough ||
        gs->is_passthrough || !gs->apple9_native_leaf ||
        !vs->apple9_native_leaf || vs->writes_memory ||
-       (!hk_apple9_native_gs_enabled() &&
-        gs->apple9_native_stage_mask != HK_APPLE9_NATIVE_GS_BIT) ||
-       vs->apple9_native_stage_mask != gs->apple9_native_stage_mask ||
+       !hk_apple9_native_gs_enabled() ||
        memcmp(gs->apple9_native_pair_id, vs->apple9_native_pair_id,
               sizeof(gs->apple9_native_pair_id)))
       return false;
@@ -2275,7 +2140,6 @@ hk_apple9_use_native_gs(struct hk_cmd_buffer *cmd, struct agx_draw draw)
    if (fs && fs != hk_cmd_buffer_device(cmd)->null_fs) {
       fs = hk_api_shader_native(fs);
       if (!fs || !fs->apple9_native_leaf ||
-          fs->apple9_native_stage_mask != gs->apple9_native_stage_mask ||
           memcmp(gs->apple9_native_pair_id, fs->apple9_native_pair_id,
                  sizeof(gs->apple9_native_pair_id)))
          return false;
@@ -2284,81 +2148,33 @@ hk_apple9_use_native_gs(struct hk_cmd_buffer *cmd, struct agx_draw draw)
    const struct agx_apple9_mesh_body_info *body = &main->info.apple9_native;
    if (main->info.apple9_native_stage != HK_APPLE9_NATIVE_MESH ||
        hk_native_producer_object(gs)->info.apple9_native_stage !=
-          HK_APPLE9_NATIVE_OBJECT)
+          HK_APPLE9_NATIVE_OBJECT ||
+       !main->info.apple9_gs_fused)
       return false;
 
-   if (main->info.apple9_gs_fused) {
-      if (!hk_apple9_native_gs_enabled() ||
-          !hk_apple9_native_gs_common_state_eligible(cmd, draw))
+   if (!hk_apple9_native_gs_common_state_eligible(cmd, draw))
+      return false;
+   const uint32_t input_prims = hk_apple9_native_gs_fused_input_primitives(
+      &cmd->vk.dynamic_graphics_state, draw,
+      main->info.apple9_gs_input_primitive);
+   if (draw.indexed) {
+      unsigned isz = agx_index_size_to_B(draw.index_size);
+      if (isz != 1 && isz != 2 && isz != 4)
          return false;
-      const uint32_t input_prims = hk_apple9_native_gs_fused_input_primitives(
-         &cmd->vk.dynamic_graphics_state, draw,
-         main->info.apple9_gs_input_primitive);
-      if (draw.indexed) {
-         unsigned isz = agx_index_size_to_B(draw.index_size);
-         if (isz != 1 && isz != 2 && isz != 4)
-            return false;
-      }
-      const uint32_t inv = MAX2(main->info.apple9_gs_invocations, 1u);
-      const uint32_t pack = MAX2(main->info.apple9_gs_pack, 1u);
-      const uint32_t prims_per_run = MAX2(main->info.apple9_gs_prims_per_run, 1u);
-      uint64_t ring_max = 0;
-      if (!agx_apple9_mesh_ring_max_groups(&body->layout, &ring_max))
-         return false;
-      struct hk_apple9_fused_gs_chunk_plan plan;
-      return hk_apple9_native_gs_fused_chunk_plan(
-         input_prims, draw.b.count[1], inv, pack, prims_per_run, ring_max,
-         hk_apple9_native_render_primitives(), &plan);
    }
-
-   if (!hk_apple9_native_gs_state_eligible(cmd, draw))
+   const uint32_t inv = MAX2(main->info.apple9_gs_invocations, 1u);
+   const uint32_t pack = MAX2(main->info.apple9_gs_pack, 1u);
+   const uint32_t prims_per_run = MAX2(main->info.apple9_gs_prims_per_run, 1u);
+   uint64_t ring_max = 0;
+   if (!agx_apple9_mesh_ring_max_groups(&body->layout, &ring_max))
       return false;
-   const uint32_t gs_groups = hk_apple9_native_gs_groups(cmd, draw);
-   const uint64_t gs_total_groups = (uint64_t)gs_groups * draw.b.count[1];
-   const uint64_t prim_cap = hk_apple9_native_render_primitives();
-   if (prim_cap && body->layout.max_primitives &&
-       gs_total_groups > prim_cap / body->layout.max_primitives)
-      return false;
-   return (hk_apple9_native_gs_enabled() || hk_apple9_native_stage_class(
-             MESA_SHADER_GEOMETRY, body->key.physical_threads,
-             body->layout.max_vertices, body->layout.max_primitives)) &&
-          hk_apple9_packed_mesh_class_selected(
-             hk_apple9_native_mesh_packed_shapes(),
-             hk_apple9_native_gs_enabled() && body->publication_rounds
-                ? hk_apple9_native_mesh_threads(body->logical_size)
-                : body->key.physical_threads,
-             body->layout.max_vertices, body->layout.max_primitives) &&
-          /* GS invocations multiply the groups beyond the draw-only bound. */
-          hk_apple9_native_mesh_grid_valid(
-             (const uint32_t[]){gs_groups, draw.b.count[1], 1}) &&
-          agx_apple9_mesh_ring_fits(&body->layout, gs_total_groups);
+   struct hk_apple9_fused_gs_chunk_plan plan;
+   return hk_apple9_native_gs_fused_chunk_plan(
+      input_prims, draw.b.count[1], inv, pack, prims_per_run, ring_max,
+      hk_apple9_native_render_primitives(), &plan);
 }
 
 DEBUG_GET_ONCE_BOOL_OPTION(gs_route_log, "HK_APPLE9_GS_ROUTE_LOG", false)
-
-/* Mesh groups per instance of a native GS draw: one per logical GS run
- * (input triangle and invocation), or one per HK_APPLE9_NATIVE_GS_PACK runs
- * for a packed body, recognised by its exact class (hk_nir_gs_mesh). */
-static uint32_t
-hk_apple9_native_gs_groups(const struct hk_cmd_buffer *cmd, struct agx_draw draw)
-{
-   const struct hk_graphics_state *gfx = &cmd->state.gfx;
-   const struct agx_apple9_mesh_body_info *body =
-      &hk_native_producer_main(hk_api_shader_native(gfx->shaders[MESA_SHADER_GEOMETRY]))
-          ->info.apple9_native;
-   /* One logical GS run per input triangle and GS invocation. */
-   const uint64_t runs =
-      (uint64_t)hk_apple9_native_gs_triangles(&cmd->vk.dynamic_graphics_state, draw) *
-      MAX2(hk_native_producer_main(hk_api_shader_native(gfx->shaders[MESA_SHADER_GEOMETRY]))
-              ->info.apple9_gs_invocations, 1);
-   bool packed = hk_apple9_native_gs_packed_class(
-      body->key.physical_threads, body->layout.max_vertices, body->layout.max_primitives);
-   /* Unpacked bodies publish V(n)/P(n-2) (T32 only for n > 16 on the
-    * development route), never a packed class, so the class alone decides. */
-   const uint64_t groups = packed ? DIV_ROUND_UP(runs, HK_APPLE9_NATIVE_GS_PACK) : runs;
-   /* Saturate so an oversized grid fails hk_apple9_native_mesh_grid_valid. */
-   return MIN2(groups, UINT32_MAX);
-}
 
 /* Zero-PREGFX fused VS + GS launch: executes 100% inside the render pass with
  * no CDM compute dispatch, no geometry heap round-trip, and no R->C->R barrier. */
@@ -2457,59 +2273,6 @@ hk_apple9_launch_native_gs_fused(struct hk_cmd_buffer *cmd, uint32_t draw_id,
       }
       first_inst += chunk_insts;
    }
-}
-
-static void
-hk_apple9_launch_native_gs(struct hk_cmd_buffer *cmd, uint32_t draw_id,
-                           struct agx_draw draw)
-{
-   struct hk_graphics_state *gfx = &cmd->state.gfx;
-   struct hk_descriptor_state *desc = &gfx->descriptors;
-   struct hk_api_shader *vs_api =
-      hk_api_shader_native(gfx->shaders[MESA_SHADER_VERTEX]);
-   struct hk_shader *vs = &vs_api->variants[HK_VS_VARIANT_SW];
-   /* Complete any previously captured pre-raster lanes before this VS.
-    * The existing pre_gfx stream is a dependency of the isolated render;
-    * HK_READS_INTERNAL keeps the wait at tiling, never fragment-only.
-    * In a batched native render the VS joins lane 0 instead (see
-    * hk_apple9_native_lanes). */
-   bool lanes = hk_apple9_native_lanes(hk_cmd_buffer_device(cmd)) &&
-                !agx_is_indirect(draw.b) &&
-                !desc->root.draw.pipeline_stats_flags;
-   if (!lanes)
-      hk_tess_batch_flush(cmd);
-   struct hk_apple9_prerast_bindings bindings = hk_apple9_draw_bindings(cmd, draw);
-   desc->root.draw.vertex_params = hk_upload_vertex_params_for_vs(cmd, draw, vs);
-   /* The body reads only input_topology (list, strip or fan). */
-   const struct poly_geometry_params gp = {
-      .input_topology =
-         vk_topology_to_mesa(cmd->vk.dynamic_graphics_state.ia.primitive_topology),
-   };
-   desc->root.draw.geometry_params = hk_pool_upload(cmd, &gp, sizeof(gp), 8);
-   if (!desc->root.draw.geometry_params)
-      return;
-   desc->root.draw.api_gs = true;
-   desc->root.draw.rasterization_stream = 0;
-   desc->root.draw.draw_id = draw_id;
-   desc->root_dirty = true;
-   hk_cmd_buffer_flush_push_descriptors(cmd, desc);
-   gfx->root = hk_cmd_buffer_upload_root(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS);
-   if (vk_command_buffer_has_error(&cmd->vk))
-      return;
-   cmd->tess_batch.capture = lanes ? &cmd->tess_batch.lane[0] : NULL;
-   hk_apple9_dispatch_prerast(cmd, vs, draw.b, &bindings);
-   cmd->tess_batch.capture = NULL;
-   if (lanes)
-      cmd->tess_batch.draws++;
-   if (vk_command_buffer_has_error(&cmd->vk))
-      return;
-   /* One mesh group per input triangle (x) and instance (y), or per
-    * HK_APPLE9_NATIVE_GS_PACK triangles for a packed (T32) body; the body
-    * reads its corners from the VS buffer (hk_nir_gs_mesh). */
-   const uint32_t groups[] = {hk_apple9_native_gs_groups(cmd, draw), draw.b.count[1], 1};
-   uint64_t grid = hk_pool_upload(cmd, groups, sizeof(groups), 4);
-   if (grid)
-      hk_apple9_draw_native_mesh(cmd, draw_id, grid);
 }
 
 /* Index size and primitive restart come from command buffer state, not the
@@ -2666,26 +2429,7 @@ hk_draw(struct hk_cmd_buffer *cmd, uint16_t draw_id, struct agx_draw draw_)
               body ? body->layout.max_primitives : 0);
    }
    if (native_gs) {
-      const struct hk_shader *gs_main = hk_native_producer_main(
-         hk_api_shader_native(gfx->shaders[MESA_SHADER_GEOMETRY]));
-      if (gs_main->info.apple9_gs_fused) {
-         hk_apple9_launch_native_gs_fused(cmd, draw_id, draw_);
-         return;
-      }
-      /* Each mesh group of each instance emits at most the body's
-       * declared primitives (hk_apple9_native_gs_state_eligible). */
-      const struct agx_apple9_mesh_layout *gs_layout =
-         &gs_main->info.apple9_native.layout;
-      uint64_t gs_groups =
-         (uint64_t)hk_apple9_native_gs_groups(cmd, draw_) * draw_.b.count[1];
-      cmd->apple9_draw_primitives = gs_layout->max_primitives * gs_groups;
-      hk_apple9_set_draw_ring_usage(cmd, gs_layout, gs_groups);
-      /* The software VS writes every vertex of every instance. The grid
-       * bound keeps that buffer small today; check it as fallback does. */
-      if (!hk_sw_vs_outputs_fit(cmd, draw_))
-         return;
-      if (hk_apple9_prepare_draw(cmd, true, true))
-         hk_apple9_launch_native_gs(cmd, draw_id, draw_);
+      hk_apple9_launch_native_gs_fused(cmd, draw_id, draw_);
       return;
    }
    if (producer == MESA_SHADER_TESS_EVAL && source &&
@@ -2694,24 +2438,7 @@ hk_draw(struct hk_cmd_buffer *cmd, uint16_t draw_id, struct agx_draw draw_)
               native_tess, p_atomic_read(&source->apple9_native_candidate),
               prefer_native);
    if (native_tess) {
-      const struct hk_shader *tes_main = hk_native_producer_main(
-         hk_api_shader_native(gfx->shaders[MESA_SHADER_TESS_EVAL]));
-      if (tes_main->info.apple9_tess_fused) {
-         hk_apple9_launch_native_tess_fused(cmd, draw_id, draw_);
-         return;
-      }
-      /* One patch (hk_apple9_native_tess_state_eligible), at most a
-       * fully tessellated triangle domain: 2 * 64 * 64 triangles. */
-      const struct agx_apple9_mesh_body_info *tes_body =
-         &tes_main->info.apple9_native;
-      uint64_t max_tes_groups =
-         tes_body->key.physical_threads == 32
-            ? DIV_ROUND_UP(2u * 64u * 64u, HK_APPLE9_NATIVE_GS_PACK)
-            : 2u * 64u * 64u;
-      cmd->apple9_draw_primitives = 2 * 64 * 64;
-      hk_apple9_set_draw_ring_usage(cmd, &tes_body->layout, max_tes_groups);
-      if (hk_apple9_prepare_draw(cmd, true, true))
-         hk_apple9_launch_native_tess(cmd, draw_id, draw_);
+      hk_apple9_launch_native_tess_fused(cmd, draw_id, draw_);
       return;
    }
    if (defer_prepare &&
@@ -2740,7 +2467,7 @@ hk_draw(struct hk_cmd_buffer *cmd, uint16_t draw_id, struct agx_draw draw_)
       hk_ia_update(cmd, draw_, ia_verts, ia_prims, vs_inv, c_prims, c_inv);
    }
    if (cmd->state.gfx.shaders[MESA_SHADER_TESS_EVAL])
-      hk_apple9_merge_tess_info(cmd, false);
+      hk_apple9_merge_tess_info(cmd);
    hk_handle_passthrough_gs(cmd, draw_);
    if (!hk_sw_vs_outputs_fit(cmd, draw_))
       return;
@@ -2780,7 +2507,7 @@ hk_draw(struct hk_cmd_buffer *cmd, uint16_t draw_id, struct agx_draw draw_)
       }
       if (cmd->state.gfx.shaders[MESA_SHADER_TESS_EVAL]) {
          uint64_t t = hk_cpu_sub_begin();
-         draw = hk_apple9_launch_tess(cmd, draw, false);
+         draw = hk_apple9_launch_tess(cmd, draw);
          hk_cpu_sub_end(t, HK_CPU_SUB_TESS);
       }
       if (cmd->state.gfx.shaders[MESA_SHADER_GEOMETRY]) {

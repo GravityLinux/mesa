@@ -52,7 +52,7 @@ assert read(AGX_APPLE9_DEBUG='asm', AGX_APPLE9_STATS='0') == (base, a | b)
 for name in ('AGX_VA_QUARANTINE_STATS', 'HK_APPLE9_DUMP_FRAGMENT_DIR',
              'HK_APPLE9_MESH_ROUTE_LOG', 'HK_APPLE9_GS_ROUTE_LOG',
              'HK_APPLE9_TESS_ROUTE_LOG',
-             'HK_APPLE9_NATIVE_BLOCKS', 'HK_APPLE9_NATIVE_LANES',
+             'HK_APPLE9_NATIVE_BLOCKS',
              'HK_APPLE9_NATIVE_BATCH_LOG', 'HK_APPLE9_NATIVE_RENDER_PRIMITIVES'):
     for value in ('0', '1', '/tmp/trace-a', '/tmp/trace-b'):
         assert read(**{name: value}) == (base, 0), (name, value)
@@ -65,7 +65,7 @@ spill_key = read(AGX_MESA_DEBUG='spill')[0]
 assert spill_key != base
 assert read(AGX_MESA_DEBUG='novalidate,spill')[0] == spill_key
 for name in ('HK_APPLE9_NATIVE_MESH',
-             'HK_APPLE9_TESS_NATIVE', 'HK_APPLE9_NATIVE_INDEX'):
+             'HK_APPLE9_TESS_NATIVE', 'HK_APPLE9_GS_NATIVE'):
     zero = read(**{name: '0'})[0]
     one = read(**{name: '1'})[0]
     assert len({base, zero, one}) == 3, name

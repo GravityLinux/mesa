@@ -881,26 +881,6 @@ hk_apple9_compile_vertex_culls(nir_shader *nir,
    return agx_compile_apple9_vertex_inputs(nir, &layout, out, reason);
 }
 
-DEBUG_GET_ONCE_BOOL_OPTION(tess_mesh_probe, "HK_APPLE9_TESS_MESH_PROBE", false)
-
-bool
-hk_apple9_compile_tes_mesh_program(
-   const nir_shader *source, const struct hk_apple9_graphics_key *key,
-   struct agx_shader_part *out, struct agx_apple9_mesh_body_info *info,
-   const char **reason)
-{
-   nir_shader *mesh = hk_nir_tes_mesh(source, reason);
-   if (!mesh)
-      return false;
-   hk_apple9_lower_prerast_sysvals(mesh, MESA_SHADER_COMPUTE);
-   struct hk_apple9_graphics_key stage_key = *key;
-   stage_key.native_stage_generated = true;
-   bool compiled =
-      hk_apple9_compile_native_mesh_program(mesh, &stage_key, out, info, reason);
-   ralloc_free(mesh);
-   return compiled;
-}
-
 static unsigned
 hk_apple9_output_publications(const nir_shader *nir)
 {
@@ -982,18 +962,6 @@ hk_apple9_compile_tes(struct hk_device *dev, nir_shader *nir,
                       struct hk_api_shader *obj, VkShaderStageFlags next,
                       const char **reason)
 {
-   /* Compile an immutable diagnostic clone; discard all probe code. */
-   if (debug_get_option_tess_mesh_probe()) {
-      struct agx_shader_part part = {0};
-      struct agx_apple9_mesh_body_info body = {0};
-      const char *why = NULL;
-      const struct hk_apple9_graphics_key key = {.vertex = *vertex};
-      bool compiled = hk_apple9_compile_tes_mesh_program(
-         nir, &key, &part, &body, &why);
-      fprintf(stderr, "HK_TESS_MESH_PROBE compiled=%u bytes=%u submitted=0 reason=%s\n",
-              compiled, part.info.binary_size, why ? why : "supported");
-      free(part.binary);
-   }
    struct hk_shader *hw = &obj->variants[HK_VS_VARIANT_HW];
    struct hk_shader *sw = &obj->variants[HK_VS_VARIANT_SW];
    hk_apple9_gather_tess_info(hw, nir);
@@ -1286,25 +1254,6 @@ hk_apple9_lower_gs_polygon_points(nir_shader *gs, struct hk_pp_info info,
  * followed by an ordinary hardware vertex program that rasterizes it.
  * Does not take ownership of nir.
  */
-DEBUG_GET_ONCE_BOOL_OPTION(gs_mesh_probe, "HK_APPLE9_GS_MESH_PROBE", false)
-
-bool
-hk_apple9_compile_gs_mesh_program(
-   const nir_shader *source, const struct hk_apple9_graphics_key *key,
-   struct agx_shader_part *out, struct agx_apple9_mesh_body_info *info,
-   const char **reason)
-{
-   nir_shader *mesh = hk_nir_gs_mesh(source, reason);
-   if (!mesh)
-      return false;
-   hk_apple9_lower_prerast_sysvals(mesh, MESA_SHADER_COMPUTE);
-   struct hk_apple9_graphics_key stage_key = *key;
-   stage_key.native_stage_generated = true;
-   bool compiled = hk_apple9_compile_native_mesh_program(mesh, &stage_key, out, info, reason);
-   ralloc_free(mesh);
-   return compiled;
-}
-
 bool
 hk_apple9_compile_gs_fused_mesh_program(
    const nir_shader *vs_source, const nir_shader *gs_source,
@@ -1336,19 +1285,6 @@ hk_apple9_compile_gs(struct hk_device *dev, nir_shader *nir,
                      bool cull_mask, struct hk_api_shader *obj,
                      const char **reason)
 {
-   /* This diagnostic probe does not select a submission path. The separate
-    * default-off GS option and draw predicate own native routing. */
-   if (debug_get_option_gs_mesh_probe()) {
-      struct agx_shader_part part = {0};
-      struct agx_apple9_mesh_body_info body = {0};
-      const char *why = NULL;
-      const struct hk_apple9_graphics_key key = {.vertex = *vertex};
-      bool compiled = hk_apple9_compile_gs_mesh_program(
-         nir, &key, &part, &body, &why);
-      fprintf(stderr, "HK_GS_MESH_PROBE compiled=%u bytes=%u submitted=0 reason=%s\n",
-              compiled, part.info.binary_size, why ? why : "supported");
-      free(part.binary);
-   }
    struct hk_shader *rast_shader = &obj->variants[HK_GS_VARIANT_RAST];
    nir_shader *count = NULL, *rast = NULL, *pre = NULL;
    struct poly_gs_info info = {0};
@@ -1479,9 +1415,6 @@ hk_apple9_native_mesh_options(nir_shader *nir,
 {
    bool rounds =
       hk_apple9_native_mesh_round_shape_eligible_ex(nir, key->native_object);
-   bool packed = !key->native_object &&
-                 (key->native_index || hk_apple9_native_mesh_enabled()) &&
-                 hk_apple9_native_mesh_packed_shape_eligible(nir);
    unsigned payload_B =
       key->native_object
          ? MAX2(nir->info.task_payload_size, key->native_object_payload_B)
@@ -1494,13 +1427,13 @@ hk_apple9_native_mesh_options(nir_shader *nir,
       .dynamic_clip_z = key->clip_negative_one_to_one_dynamic,
       .clip_z_ubo = 0,
       .clip_z_offset_B = hk_root_descriptor_offset(draw.clip_z_coeff),
-      .attributes = (rounds || !packed) && hk_apple9_native_mesh_attributes_enabled(),
-      .primitive_broadcast = !rounds && !packed && hk_apple9_native_mesh_primitive_lowering_enabled(),
-      .primitive_vertices = rounds && hk_apple9_native_mesh_primitive_lowering_enabled(),
-      .packed_index_publication = rounds || packed,
+      .attributes = true,
+      .primitive_broadcast = !rounds,
+      .primitive_vertices = rounds,
+      .packed_index_publication = rounds,
       .publication_rounds = rounds,
       .link_clip_distances = key->fs_reads_clip_distance,
-      .layer_viewport = hk_apple9_native_mesh_primitive_lowering_enabled(),
+      .layer_viewport = true,
       .guard_empty_grid = hk_apple9_native_mesh_enabled() &&
                           !key->native_task_bridge &&
                           !key->native_object &&
@@ -1719,10 +1652,7 @@ hk_apple9_native_mesh_check_info(nir_shader *nir,
    *supported = false;
    if (reason)
       *reason = NULL;
-   if ((!hk_apple9_native_mesh_enabled() && !key->native_index) ||
-       key->line_stipple ||
-       (key->is_multiview && !key->native_stage_generated &&
-        !hk_apple9_native_mesh_enabled()))
+   if (!hk_apple9_native_mesh_enabled() || key->line_stipple)
       return VK_SUCCESS;
 
    nir_shader *probe = nir_shader_clone(NULL, nir);
@@ -1737,11 +1667,6 @@ hk_apple9_native_mesh_check_info(nir_shader *nir,
    }
    if (key->native_task_bridge)
       hk_nir_lower_native_mesh_task(probe);
-   if (!hk_apple9_native_mesh_enabled() &&
-       !hk_apple9_native_mesh_packed_shape_eligible(probe)) {
-      ralloc_free(probe);
-      return VK_SUCCESS;
-   }
 
    struct agx_apple9_native_mesh_options options =
       hk_apple9_native_mesh_options(probe, key);
@@ -1793,8 +1718,7 @@ hk_apple9_compile_native_mesh_program(
    }
    memset(out, 0, sizeof(*out));
    if (!agx_nir_lower_apple9_native_mesh(
-      nir, hk_apple9_native_mesh_enabled() ||
-           (key->native_index && options.packed_index_publication),
+      nir, hk_apple9_native_mesh_enabled(),
       &options, info, reason))
       return false;
    if (info->primitive_vertices)
@@ -1802,86 +1726,7 @@ hk_apple9_compile_native_mesh_program(
    return agx_compile_apple9_native_mesh_lowered(nir, &options, out, info, reason);
 }
 
-/* Research varyings use the existing mesh publication model (T32 for shapes
- * beyond V3/P1). Keep the stage's explicit declaration-class selection; this
- * does not extend production Position-only qualification. */
-static bool
-hk_apple9_native_stage_varyings(const nir_shader *mesh, bool production)
-{
-   return !production && hk_apple9_native_mesh_enabled() &&
-          hk_apple9_native_mesh_attributes_enabled() &&
-          (mesh->info.outputs_written & (UINT64_MAX << VARYING_SLOT_VAR0)) &&
-          hk_apple9_packed_mesh_class_selected(
-             hk_apple9_native_mesh_packed_shapes(),
-             hk_apple9_native_mesh_threads(mesh->info.workgroup_size),
-             mesh->info.mesh.max_vertices_out, mesh->info.mesh.max_primitives_out);
-}
-
-/* GS capability is established on an immutable clone before normal
- * fallback lowering. Require an explicitly selected packed class even at P1;
- * enabling GS routing does not inherit old lane-0 qualification. */
 DEBUG_GET_ONCE_BOOL_OPTION(gs_native_log, "HK_APPLE9_GS_ROUTE_LOG", false)
-
-VkResult
-hk_apple9_native_gs_check(const nir_shader *source,
-                         const struct hk_apple9_graphics_key *key,
-                         bool *supported, const char **reason)
-{
-   *supported = false;
-   bool production = key->native_stages & HK_APPLE9_NATIVE_GS_BIT;
-   if (!production && !hk_apple9_native_gs_enabled())
-      return VK_SUCCESS;
-   /* Reject common declaration/interface exclusions before cloning NIR. The
-    * normal lowering still validates every instruction in admitted sources. */
-   if (production &&
-       (source->info.gs.input_primitive != MESA_PRIM_TRIANGLES ||
-        source->info.gs.output_primitive != MESA_PRIM_TRIANGLE_STRIP ||
-        !source->info.gs.invocations || source->info.gs.invocations > 32 ||
-        source->info.gs.active_stream_mask != 1 ||
-        source->info.gs.vertices_out < 3 || source->info.gs.vertices_out > 4 ||
-        source->info.outputs_written != VARYING_BIT_POS ||
-        (source->info.inputs_read & ~VARYING_BIT_POS) ||
-        source->info.clip_distance_array_size || source->info.cull_distance_array_size ||
-        source->xfb_info || source->info.writes_memory)) {
-      if (reason)
-         *reason = "GS declaration/interface is outside the admitted stage contract";
-      return VK_SUCCESS;
-   }
-   const char *local_reason = NULL;
-   if (!reason)
-      reason = &local_reason;
-   /* Early admission precedes graphics root lowering. Normalize an owned
-    * clone just as the real graphics path does, so descriptor-backed counts
-    * are checked as the loads that will reach the native backend. */
-   nir_shader *normalized = nir_shader_clone(NULL, source);
-   if (!normalized)
-      return VK_ERROR_OUT_OF_HOST_MEMORY;
-   NIR_PASS(_, normalized, nir_shader_intrinsics_pass, hk_apple9_lower_roots,
-            nir_metadata_control_flow, NULL);
-   nir_shader *mesh = hk_nir_gs_mesh_take(normalized, reason);
-   if (!mesh) {
-      if (debug_get_option_gs_native_log())
-         fprintf(stderr, "HK_GS_CAP accepted=0 reason=%s\n", *reason ?: "lowering");
-      return VK_SUCCESS;
-   }
-   VkResult result = VK_SUCCESS;
-   if ((hk_apple9_native_mesh_packed_shape_eligible(mesh) ||
-        hk_apple9_native_stage_varyings(mesh, production)) &&
-       (!production || hk_apple9_native_stage_class(
-          source->info.stage, mesh->info.workgroup_size[0],
-          mesh->info.mesh.max_vertices_out, mesh->info.mesh.max_primitives_out))) {
-      hk_apple9_lower_prerast_sysvals(mesh, MESA_SHADER_COMPUTE);
-      struct hk_apple9_graphics_key stage_key = *key;
-      stage_key.native_stage_generated = true;
-      result = hk_apple9_native_mesh_check(mesh, &stage_key, supported, reason);
-   } else {
-      *reason = "GS declaration is outside the admitted stage classes";
-   }
-   if (debug_get_option_gs_native_log())
-      fprintf(stderr, "HK_GS_CAP accepted=%u reason=%s\n", *supported, *reason ?: "supported");
-   ralloc_free(mesh);
-   return result;
-}
 
 VkResult
 hk_apple9_native_gs_fused_check(const nir_shader *vs_source,
@@ -2097,71 +1942,6 @@ hk_apple9_native_tess_fused_check(struct hk_device *dev,
    return result;
 }
 
-VkResult
-hk_apple9_native_tess_check(const nir_shader *source,
-                            const struct hk_apple9_graphics_key *key,
-                            bool *supported, const char **reason)
-{
-   *supported = false;
-   bool production = key->native_stages & HK_APPLE9_NATIVE_TES_BIT;
-   if (!production && !hk_apple9_native_tess_enabled())
-      return VK_SUCCESS;
-   if (key->fs_reads_primitive_id) {
-      if (reason)
-         *reason = "native unfused TES does not export fragment PrimitiveID";
-      return VK_SUCCESS;
-   }
-   if (production &&
-       ((source->info.tess._primitive_mode != TESS_PRIMITIVE_TRIANGLES &&
-         source->info.tess._primitive_mode != TESS_PRIMITIVE_QUADS) ||
-        source->info.tess.point_mode || source->info.patch_inputs_read ||
-        source->info.outputs_written != VARYING_BIT_POS ||
-        (source->info.inputs_read & ~(VARYING_BIT_POS | VARYING_BIT_TESS_LEVEL_INNER |
-                                     VARYING_BIT_TESS_LEVEL_OUTER)) ||
-        source->info.clip_distance_array_size || source->info.cull_distance_array_size ||
-        source->xfb_info || source->info.writes_memory)) {
-      if (reason)
-         *reason = "TES declaration/interface is outside the admitted stage contract";
-      return VK_SUCCESS;
-   }
-   const char *local_reason = NULL;
-   if (!reason)
-      reason = &local_reason;
-   /* Early admission precedes graphics root lowering. Normalize an owned
-    * clone just as the real graphics path does, so descriptor-backed counts
-    * are checked as the loads that will reach the native backend. */
-   nir_shader *normalized = nir_shader_clone(NULL, source);
-   if (!normalized)
-      return VK_ERROR_OUT_OF_HOST_MEMORY;
-   NIR_PASS(_, normalized, nir_shader_intrinsics_pass, hk_apple9_lower_roots,
-            nir_metadata_control_flow, NULL);
-   nir_shader *mesh = hk_nir_tes_mesh_take(normalized, reason);
-   if (!mesh) {
-      if (debug_get_option_tess_native_log())
-         fprintf(stderr, "HK_TESS_CAP accepted=0 reason=%s\n",
-                 *reason ?: "lowering");
-      return VK_SUCCESS;
-   }
-   VkResult result = VK_SUCCESS;
-   if ((hk_apple9_native_mesh_packed_shape_eligible(mesh) ||
-        hk_apple9_native_stage_varyings(mesh, production)) &&
-       (!production || hk_apple9_native_stage_class(
-          source->info.stage, mesh->info.workgroup_size[0],
-          mesh->info.mesh.max_vertices_out, mesh->info.mesh.max_primitives_out))) {
-      hk_apple9_lower_prerast_sysvals(mesh, MESA_SHADER_COMPUTE);
-      struct hk_apple9_graphics_key stage_key = *key;
-      stage_key.native_stage_generated = true;
-      result = hk_apple9_native_mesh_check(mesh, &stage_key, supported, reason);
-   } else {
-      *reason = "TES declaration is outside the admitted stage classes";
-   }
-   if (debug_get_option_tess_native_log())
-      fprintf(stderr, "HK_TESS_CAP accepted=%u reason=%s\n", *supported,
-              *reason ?: "supported");
-   ralloc_free(mesh);
-   return result;
-}
-
 /* A native mesh API shader owns two ordinary compiled programs. The
  * generated object publishes the draw's mesh grid; it is not an API task shader.
  * Both BOs use the existing shader cache, upload and destruction paths. */
@@ -2221,11 +2001,9 @@ hk_apple9_compile_native_mesh(struct hk_device *dev, nir_shader *nir,
 
    struct agx_apple9_mesh_key k = AGX_APPLE9_MESH_KEY;
    nir_shader *generated =
-      obj->vk.stage == MESA_SHADER_TESS_EVAL
-         ? hk_nir_tes_mesh_object()
-         : mesh->info.apple9_native.guard_empty_grid
-              ? agx_nir_apple9_taskless_object_guarded(&k)
-              : agx_nir_apple9_taskless_object(&k);
+      mesh->info.apple9_native.guard_empty_grid
+         ? agx_nir_apple9_taskless_object_guarded(&k)
+         : agx_nir_apple9_taskless_object(&k);
    if (!generated)
       return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
    object->info.stage = MESA_SHADER_TASK;
@@ -2544,9 +2322,8 @@ hk_apple9_graphics_key_device(struct hk_apple9_graphics_key *key,
                               const struct vk_graphics_pipeline_state *state,
                               const struct hk_physical_device *pdev)
 {
+   (void)pdev;
    hk_apple9_graphics_key(key, state);
-   key->native_index = hk_apple9_native_index_enabled(pdev);
-   key->native_stages = hk_apple9_native_stage_policy(pdev);
 }
 
 static bool
@@ -3320,26 +3097,9 @@ hk_apple9_compile_graphics_path(struct hk_device *dev, uint32_t count,
                   varyings = main->b.info.apple9_varyings;
                   continue;
                }
-               obj->apple9_native_tess = (struct hk_tess_info){
-                  .mode = nir->info.tess._primitive_mode,
-                  .spacing = nir->info.tess.spacing,
-                  .ccw = nir->info.tess.ccw,
-                  .points = nir->info.tess.point_mode,
-               };
-               nir_shader *mesh = hk_nir_tes_mesh(nir, &reason);
-               if (!mesh) {
-                  *native_unsupported = true;
-                  result = VK_ERROR_FEATURE_NOT_PRESENT;
-                  goto done;
-               }
-               hk_apple9_lower_prerast_sysvals(mesh, MESA_SHADER_COMPUTE);
-               result = hk_apple9_compile_native_mesh(
-                  dev, mesh, obj, &key, &reason, native_unsupported);
-               ralloc_free(mesh);
-               if (result != VK_SUCCESS)
-                  goto done;
-               varyings = hk_native_producer_main(obj)->b.info.apple9_varyings;
-               continue;
+               *native_unsupported = true;
+               result = VK_ERROR_FEATURE_NOT_PRESENT;
+               goto done;
             }
             bool may_polygon_point_gs =
                key.polygon_points ||
@@ -3391,8 +3151,6 @@ hk_apple9_compile_graphics_path(struct hk_device *dev, uint32_t count,
                         shader->info.set_count,
                         fused_vs_obj->variants[0].info.set_count);
                   }
-               } else {
-                  mesh = hk_nir_gs_mesh(nir, &reason);
                }
                if (!mesh) {
                   *native_unsupported = true;
@@ -3406,17 +3164,12 @@ hk_apple9_compile_graphics_path(struct hk_device *dev, uint32_t count,
                if (result != VK_SUCCESS)
                   goto done;
                struct hk_shader *main = hk_native_producer_main(obj);
-               if (key.native_gs_fused && fused_vs_nir && fused_vs_obj) {
-                  main->info.apple9_gs_fused = true;
-                  main->info.apple9_gs_invocations = fused_info.invocations;
-                  main->info.apple9_gs_pack = fused_info.pack;
-                  main->info.apple9_gs_input_primitive =
-                     fused_info.input_primitive;
-                  main->info.apple9_gs_prims_per_run = fused_info.prims_per_run;
-               } else {
-                  main->info.apple9_gs_invocations =
-                     MAX2(nir->info.gs.invocations, 1);
-               }
+               main->info.apple9_gs_fused = true;
+               main->info.apple9_gs_invocations = fused_info.invocations;
+               main->info.apple9_gs_pack = fused_info.pack;
+               main->info.apple9_gs_input_primitive =
+                  fused_info.input_primitive;
+               main->info.apple9_gs_prims_per_run = fused_info.prims_per_run;
                varyings = main->b.info.apple9_varyings;
                continue;
             }
@@ -3753,21 +3506,12 @@ hk_apple9_identify_native_pair(uint32_t count, struct vk_shader **shaders,
             _mesa_blake3_update(&ctx, shader->data_ptr, shader->data_size);
       }
    }
-   uint8_t stage_mask = 0;
-   for (unsigned i = 0; i < count; ++i) {
-      if (shaders[i]->stage == MESA_SHADER_GEOMETRY)
-         stage_mask = key->native_stages & HK_APPLE9_NATIVE_GS_BIT;
-      if (shaders[i]->stage == MESA_SHADER_TESS_EVAL)
-         stage_mask = key->native_stages & HK_APPLE9_NATIVE_TES_BIT;
-   }
-   _mesa_blake3_update(&ctx, &stage_mask, sizeof(stage_mask));
    blake3_hash id;
    _mesa_blake3_final(&ctx, id);
    for (unsigned i = 0; i < count; ++i) {
       struct hk_api_shader *obj =
          container_of(shaders[i], struct hk_api_shader, vk);
       obj->apple9_native_leaf = true;
-      obj->apple9_native_stage_mask = stage_mask;
       memcpy(obj->apple9_native_pair_id, id, sizeof(id));
       if (obj->vk.stage == MESA_SHADER_MESH ||
           obj->vk.stage == MESA_SHADER_GEOMETRY ||
@@ -3839,8 +3583,7 @@ hk_apple9_compile_graphics_mode(struct hk_device *dev, uint32_t count,
               *tcs = NULL, *tes = NULL, *fs_nir = NULL;
    uint32_t tes_next_stage_mask = 0;
    VkShaderCreateFlagsEXT mesh_flags = 0;
-   bool task = false, tess = false, per_vertex = false, per_vertex_inputs = false,
-        fs_inputs = false;
+   bool task = false, tess = false, per_vertex = false, per_vertex_inputs = false;
    bool producer_effects = false;
    for (unsigned i = 0; i < count; ++i) {
       if (infos[i].stage != MESA_SHADER_FRAGMENT)
@@ -3867,7 +3610,6 @@ hk_apple9_compile_graphics_mode(struct hk_device *dev, uint32_t count,
               infos[i].stage == MESA_SHADER_TESS_EVAL;
       task |= infos[i].stage == MESA_SHADER_TASK;
       if (infos[i].stage == MESA_SHADER_FRAGMENT) {
-         fs_inputs |= infos[i].nir->info.inputs_read & ~VARYING_BIT_POS;
          key.vertex.outputs_flat = infos[i].nir->info.inputs_read &
                                    ~(infos[i].nir->info.perspective_varyings |
                                      infos[i].nir->info.linear_varyings);
@@ -4008,20 +3750,17 @@ hk_apple9_compile_graphics_mode(struct hk_device *dev, uint32_t count,
          if (result == VK_SUCCESS && native && standalone)
             native_decoupled = true;
       }
-   } else if (gs && !mesh && !task && !tess && !per_vertex &&
-            (!fs_inputs || hk_apple9_native_gs_enabled()) &&
+   } else if (gs && vs && !mesh && !task && !tess && !per_vertex &&
+            hk_apple9_native_gs_enabled() &&
             !producer_effects &&
             !key.polygon_points && !key.line_stipple) {
-      if (vs && hk_apple9_native_gs_enabled()) {
-         result = hk_apple9_native_gs_fused_check(vs, gs, &key, &native,
-                                                  &reason);
-         if (result == VK_SUCCESS && native)
-            key.native_gs_fused = true;
-      } else if (!hk_apple9_native_gs_enabled()) {
-         result = hk_apple9_native_gs_check(gs, &key, &native, &reason);
-      }
-   } else if (tes && !gs && !mesh && !task && !per_vertex &&
-            (!fs_inputs || hk_apple9_native_tess_enabled()) &&
+      result = hk_apple9_native_gs_fused_check(vs, gs, &key, &native,
+                                               &reason);
+      if (result == VK_SUCCESS && native)
+         key.native_gs_fused = true;
+   } else if (tes && vs && tcs && !gs && !mesh && !task && !per_vertex &&
+            hk_apple9_native_tess_enabled() &&
+            hk_apple9_native_object_available_device(dev) &&
             !producer_effects &&
             !key.polygon_points && !key.line_stipple) {
       bool has_fs_mask =
@@ -4029,20 +3768,12 @@ hk_apple9_compile_graphics_mode(struct hk_device *dev, uint32_t count,
          (!fs_interp && !key.is_library && !key.has_passthrough_fs &&
           !(tes_next_stage_mask & VK_SHADER_STAGE_FRAGMENT_BIT) && state &&
           !(state->pipeline_flags & VK_PIPELINE_CREATE_2_LIBRARY_BIT_KHR));
-      if (vs && tcs && hk_apple9_native_tess_enabled() &&
-          hk_apple9_native_object_available_device(dev)) {
-         result = hk_apple9_native_tess_fused_check(
-            dev, vs, tcs, tes, fs_nir, has_fs_mask, &key, &native, &reason);
-         if (result == VK_SUCCESS && native) {
-            key.native_tess_fused = true;
-            key.native_object = true;
-            key.native_object_hw_payload = true;
-         }
-      } else {
-         struct hk_apple9_graphics_key tes_key = key;
-         if (!has_fs_mask)
-            tes_key.fs_reads_primitive_id = true;
-         result = hk_apple9_native_tess_check(tes, &tes_key, &native, &reason);
+      result = hk_apple9_native_tess_fused_check(
+         dev, vs, tcs, tes, fs_nir, has_fs_mask, &key, &native, &reason);
+      if (result == VK_SUCCESS && native) {
+         key.native_tess_fused = true;
+         key.native_object = true;
+         key.native_object_hw_payload = true;
       }
    }
 
@@ -4225,7 +3956,6 @@ hk_apple9_compile_graphics_mode(struct hk_device *dev, uint32_t count,
                                      infos[i].stage == MESA_SHADER_TESS_EVAL;
       obj->apple9_native_cull_primitive =
          obj->apple9_native->apple9_native_cull_primitive;
-      obj->apple9_native_stage_mask = obj->apple9_native->apple9_native_stage_mask;
       hk_api_shader_init_constant_data(obj);
    }
    return VK_SUCCESS;

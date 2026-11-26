@@ -5413,8 +5413,7 @@ hk_apple9_lower_prerast_sysvals(nir_shader *nir, mesa_shader_stage sw_stage)
 bool
 hk_apple9_lower_primitive_fs(nir_shader *nir, bool native_mesh)
 {
-   bool broadcast =
-      native_mesh && hk_apple9_native_mesh_primitive_lowering_enabled();
+   bool broadcast = native_mesh && hk_apple9_native_mesh_enabled();
    if (!nir_shader_intrinsics_pass(nir, hk_lower_per_primitive_input,
                                    nir_metadata_control_flow, &broadcast))
       return false;

@@ -154,7 +154,6 @@ check_key(bool halfz, unsigned flat, unsigned linear)
 static void
 check_primitive_key(void)
 {
-   CHECK(hk_apple9_native_mesh_primitive_lowering_enabled());
    nir_shader *mesh = producer(true);
    nir_builder b = nir_builder_at(nir_after_impl(nir_shader_get_entrypoint(mesh)));
    nir_store_per_primitive_output(&b, nir_imm_int(&b, 37),
@@ -546,7 +545,6 @@ check_no_fallback_if_else_bloat(void)
 int main(void)
 {
    CHECK(hk_apple9_native_mesh_enabled());
-   CHECK(hk_apple9_native_mesh_attributes_enabled());
    glsl_type_singleton_init_or_ref();
    for (unsigned halfz = 0; halfz < 2; ++halfz) {
       check_key(halfz, 0, 1);

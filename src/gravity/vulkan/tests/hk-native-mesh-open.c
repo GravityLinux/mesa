@@ -59,12 +59,11 @@ struct agx_bo *__wrap_agx_bo_create(struct agx_device *dev, size_t size, unsigne
 }
 
 static uint64_t
-check(unsigned gen, uint64_t features, bool expected_native, bool kill)
+check(unsigned gen, uint64_t features, bool expected_native)
 {
    struct hk_physical_device *pdev = calloc(1, sizeof(*pdev));
    CHECK(pdev);
    pdev->dev.fd = 101;
-   pdev->disable_native_index = kill;
    opening_device = &pdev->dev;
    generation = gen;
    mock_features = features;
@@ -74,8 +73,7 @@ check(unsigned gen, uint64_t features, bool expected_native, bool kill)
       CHECK(!"device open returned before allocation boundary");
    }
    CHECK(agx_has_native_mesh(&pdev->dev) == expected_native);
-   CHECK(hk_apple9_native_index_enabled(pdev) == (expected_native && !kill));
-   CHECK(hk_apple9_native_mesh_available(pdev) == (expected_native && !kill));
+   CHECK(hk_apple9_native_mesh_available(pdev) == expected_native);
    uint64_t flags = hk_physical_device_compiler_flags(pdev);
    CHECK(!pdev->dev.bo_cache.started);
    agx_bo_cache_finish(&pdev->dev);
@@ -132,15 +130,14 @@ check_vdm_render_flags(void)
 
 int main(void)
 {
-   uint64_t positive = check(16, DRM_ASAHI_FEATURE_NATIVE_MESH, true, false);
-   uint64_t negative = check(16, 0, false, false);
-   CHECK((positive ^ negative) == (1ull << 60));
-   CHECK(check(16, DRM_ASAHI_FEATURE_NATIVE_MESH, true, true) == negative);
+   uint64_t positive = check(16, DRM_ASAHI_FEATURE_NATIVE_MESH, true);
+   uint64_t negative = check(16, 0, false);
+   CHECK(positive != negative);
    CHECK(check(16, DRM_ASAHI_FEATURE_FEW_PRIMITIVES | DRM_ASAHI_FEATURE_FRAGMENT_BARRIER,
-               false, false) == negative);
+               false) == negative);
    /* Non-G16G chips do not enable native mesh even if bit 28 is set. */
-   CHECK(check(17, DRM_ASAHI_FEATURE_NATIVE_MESH, false, false) == negative);
+   CHECK(check(17, DRM_ASAHI_FEATURE_NATIVE_MESH, false) == negative);
    check_vdm_render_flags();
-   puts("PASS: bit-28 feature detection, compiler bit 60, VDM flag mutual exclusion; GPU execution=0");
+   puts("PASS: bit-28 feature detection, compiler flags, VDM flag mutual exclusion; GPU execution=0");
    return 0;
 }

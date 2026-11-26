@@ -52,9 +52,7 @@ int main(int argc, char **argv)
       fprintf(stderr, "usage: %s mesh|task entry file.spv [--research]\n", argv[0]);
       return 2;
    }
-   if (!research && (getenv("HK_APPLE9_NATIVE_MESH") ||
-       (getenv("HK_APPLE9_NATIVE_INDEX") &&
-        strcmp(getenv("HK_APPLE9_NATIVE_INDEX"), "1"))))
+   if (!research && getenv("HK_APPLE9_NATIVE_MESH"))
       return 2;
    FILE *f = fopen(argv[3], "rb");
    if (!f) return 2;
@@ -130,15 +128,14 @@ int main(int argc, char **argv)
       }
    }
    unsigned threads = hk_apple9_native_mesh_threads(nir->info.workgroup_size);
-   bool class_match = stage == MESA_SHADER_MESH &&
-      hk_apple9_packed_mesh_class_selected(hk_apple9_native_index_shapes(), threads,
-         nir->info.mesh.max_vertices_out, nir->info.mesh.max_primitives_out);
    struct hk_physical_device pdev = {
       .dev.chip = AGX_CHIP_G16G,
       .dev.params.features = DRM_ASAHI_FEATURE_NATIVE_MESH,
    };
-   bool enabled = hk_apple9_native_index_enabled(&pdev);
-   bool gate = enabled && hk_apple9_native_mesh_packed_shape_eligible(nir);
+   bool enabled = hk_apple9_native_mesh_available(&pdev);
+   bool gate = enabled &&
+               (agx_apple9_native_mesh_shape_eligible(nir) ||
+                hk_apple9_native_mesh_round_shape_eligible(nir));
    /* Observe the existing body-layout model independently of completion.
     * This cannot admit a shader: native entry, publication and primitive
     * linking are still required even when the body lowering succeeds. */
@@ -185,8 +182,8 @@ int main(int argc, char **argv)
           "\"body_layout_supported\":%s,\"vertex_components\":%u,\"primitive_components\":%u,"
           "\"index_words\":%u,\"position_offset\":%u,\"vertex_pitch\":%u,"
           "\"output_bytes\":%u,\"local_allocation_bytes\":%u,\"primitive_stride\":%u",
-          enabled ? "true" : "false", gate ? "true" : "false", class_match ? "true" : "false",
-          hk_apple9_native_mesh_workgroup_eligible(nir) ? "true" : "false",
+          enabled ? "true" : "false", gate ? "true" : "false", "false",
+          threads ? "true" : "false",
           nir->info.workgroup_size[0], nir->info.workgroup_size[1], nir->info.workgroup_size[2],
           threads, stage == MESA_SHADER_MESH ? nir->info.mesh.max_vertices_out : 0,
           stage == MESA_SHADER_MESH ? nir->info.mesh.max_primitives_out : 0,

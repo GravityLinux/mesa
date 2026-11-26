@@ -42,8 +42,6 @@ def main():
                 env = dict(base, LD_PRELOAD=str(args.shim),
                            VK_DRIVER_FILES=str(getattr(args, label + "_icd")),
                            HK_APPLE9_NATIVE_MESH="1",
-                           HK_APPLE9_NATIVE_MESH_ATTRIBUTES="1",
-                           HK_APPLE9_NATIVE_MESH_PRIMITIVE_LOWERING="1",
                            hk_enable_vertex_pipeline_stores_atomics="true",
                            MESA_SHADER_CACHE_DISABLE="true",
                            ASAHI_HOST_TRACE_DIR=str(directory))

@@ -50,7 +50,6 @@ gravity_vk_files = files(
   'hk_nir_lower_mesh.c',
   'hk_nir_fused_vs.c',
   'hk_nir_gs_mesh.c',
-  'hk_nir_tes_mesh.c',
   'hk_nir_tess_fused.c',
   'hk_physical_device.c',
   'hk_physical_device.h',
@@ -287,7 +286,7 @@ if with_tests
     dependencies : [gravity_vk_deps], link_with : [libgravity_vk],
     link_args : ['-Wl,--wrap=drmGetVersion', '-Wl,--wrap=drmFreeVersion',
                  '-Wl,--wrap=drmIoctl',
-                 '-Wl,--wrap=agx_bo_create']), env : ['HK_APPLE9_NATIVE_INDEX=1'],
+                 '-Wl,--wrap=agx_bo_create']), env : ['HK_APPLE9_NATIVE_MESH=1'],
     suite : ['gravity'])
   gravity_routing_test = executable(
     'gravity-hk-native-mesh-routing', 'tests/hk-native-mesh-routing.c',
@@ -375,8 +374,7 @@ if with_tests
                            inc_src, inc_gravity],
     dependencies : [gravity_vk_deps], link_with : [libgravity_vk],
     link_args : ['-Wl,--wrap=__vk_errorf']),
-    env : ['HK_APPLE9_NATIVE_MESH=1', 'HK_APPLE9_GS_NATIVE=1',
-           'HK_APPLE9_NATIVE_MESH_PACKED_SHAPES=T16V3P1,T16V4P2'],
+    env : ['HK_APPLE9_NATIVE_MESH=1', 'HK_APPLE9_GS_NATIVE=1'],
     suite : ['gravity'])
   test('gravity-hk-native-task-routing', gravity_routing_test,
     env : ['HK_APPLE9_NATIVE_MESH=1', 'HK_APPLE9_NATIVE_TASK_BRIDGE=1'],
@@ -403,12 +401,10 @@ if with_tests
     env : ['HK_APPLE9_NATIVE_MESH=0'],
     suite : ['gravity'])
   test('gravity-hk-native-gs-routing', gravity_routing_test,
-    env : ['HK_APPLE9_NATIVE_MESH=1', 'HK_APPLE9_GS_NATIVE=1',
-           'HK_APPLE9_NATIVE_MESH_PACKED_SHAPES=T16V3P1,T16V4P2'],
+    env : ['HK_APPLE9_NATIVE_MESH=1', 'HK_APPLE9_GS_NATIVE=1'],
     suite : ['gravity'])
   test('gravity-hk-native-tess-routing', gravity_routing_test,
-    env : ['HK_APPLE9_NATIVE_MESH=1', 'HK_APPLE9_TESS_NATIVE=1',
-           'HK_APPLE9_NATIVE_MESH_PACKED_SHAPES=T16V3P1,T16V4P2'],
+    env : ['HK_APPLE9_NATIVE_MESH=1', 'HK_APPLE9_TESS_NATIVE=1'],
     suite : ['gravity'])
   gravity_hybrid_test = executable(
     'gravity-hk-native-mesh-hybrid', 'tests/hk-native-mesh-hybrid.c',
@@ -421,75 +417,14 @@ if with_tests
                  '-Wl,--wrap=agx_compile_apple9_tiny',
                  '-Wl,--wrap=agx_compile_apple9_fragment_mrt'],
   )
-  gravity_native_stage_policy = executable(
-    'gravity-hk-native-stage-policy', 'tests/hk-native-stage-policy.c',
-    include_directories : [inc_gallium, inc_gallium_aux, inc_include,
-                           inc_src, inc_gravity],
-    dependencies : [gravity_vk_deps], link_with : [libgravity_vk],
-    link_args : ['-Wl,--wrap=agx_bo_create', '-Wl,--wrap=agx_bo_reference',
-                 '-Wl,--wrap=agx_bo_unreference', '-Wl,--wrap=agx_bo_cache_evict_all',
-                 '-Wl,--wrap=__vk_errorf', '-Wl,--wrap=agx_compile_apple9_native_mesh_lowered',
-                 '-Wl,--wrap=agx_compile_apple9_tiny',
-                 '-Wl,--wrap=agx_compile_apple9_fragment_mrt'],
-  )
-  test('gravity-hk-native-stage-policy', prog_python,
-    args : [files('tests/check-native-stage-policy.py'), gravity_native_stage_policy],
-    suite : ['gravity'])
-  test('gravity-hk-native-stage-policy-gs-pack', prog_python,
-    args : [files('tests/check-native-stage-policy.py'), gravity_native_stage_policy],
-    env : ['HK_APPLE9_NATIVE_GS_PACK=1'],
-    suite : ['gravity'])
-  test('gravity-hk-native-stage-policy-tes-pack', prog_python,
-    args : [files('tests/check-native-stage-policy.py'), gravity_native_stage_policy],
-    env : ['HK_APPLE9_NATIVE_TES_PACK=1'],
-    suite : ['gravity'])
-  gravity_native_index_identity = executable(
-    'gravity-hk-native-index-identity', 'tests/hk-native-index-identity.c',
-    include_directories : [inc_gallium, inc_gallium_aux, inc_include,
-                           inc_src, inc_gravity],
-    dependencies : [gravity_vk_deps], link_with : [libgravity_vk],
-    link_args : ['-Wl,--wrap=agx_bo_create', '-Wl,--wrap=agx_bo_reference',
-                 '-Wl,--wrap=agx_bo_unreference', '-Wl,--wrap=__vk_errorf',
-                 '-Wl,--wrap=agx_compile_apple9_native_mesh_lowered',
-                 '-Wl,--wrap=agx_compile_apple9_tiny',
-                 '-Wl,--wrap=agx_compile_apple9_fragment_mrt'],
-  )
-  gravity_native_index_recording = executable(
-    'gravity-hk-native-index-recording', 'tests/hk-native-index-recording.c',
-    include_directories : [inc_gallium, inc_gallium_aux, inc_include,
-                           inc_src, inc_gravity],
-    dependencies : [gravity_vk_deps], link_with : [libgravity_vk],
-    link_args : ['-Wl,--wrap=agx_bo_create', '-Wl,--wrap=agx_bo_unreference',
-                 '-Wl,--wrap=agx_bo_cache_evict_all'],
-  )
-  foreach mode, controls : {
-    'default': [], 'enabled': ['HK_APPLE9_NATIVE_INDEX=1'],
-    'env': ['HK_APPLE9_NATIVE_INDEX=0'],
-    'drirc': ['HK_APPLE9_NATIVE_INDEX=1'],
-    'kernel-absent': ['HK_APPLE9_NATIVE_INDEX=1'],
-    'vm-absent': ['HK_APPLE9_NATIVE_INDEX=1'],
-  }
-    test('gravity-hk-native-index-recording-' + mode, gravity_native_index_recording,
-      args : [mode], env : controls, suite : ['gravity'])
-  endforeach
-  test('gravity-hk-native-gs-hybrid', gravity_hybrid_test,
-    env : ['HK_APPLE9_NATIVE_MESH=1', 'HK_APPLE9_GS_NATIVE=1',
-           'HK_APPLE9_NATIVE_MESH_PACKED_SHAPES=T16V3P1,T16V4P2'],
-    suite : ['gravity'])
   test('gravity-hk-native-gs-fused-hybrid', gravity_hybrid_test,
     env : ['HK_APPLE9_NATIVE_MESH=1', 'HK_APPLE9_GS_NATIVE=1'],
-    suite : ['gravity'])
-  test('gravity-hk-native-tess-hybrid', gravity_hybrid_test,
-    env : ['HK_APPLE9_NATIVE_MESH=1', 'HK_APPLE9_TESS_NATIVE=1',
-           'HK_APPLE9_NATIVE_OBJECT=0',
-           'HK_APPLE9_NATIVE_MESH_PACKED_SHAPES=T16V3P1,T16V4P2'],
     suite : ['gravity'])
   test('gravity-hk-native-tess-fused-hybrid', gravity_hybrid_test,
     env : ['HK_APPLE9_NATIVE_MESH=1', 'HK_APPLE9_TESS_NATIVE=1'],
     suite : ['gravity'])
   test('gravity-hk-native-mesh-hybrid', gravity_hybrid_test,
-    env : ['HK_APPLE9_NATIVE_MESH=1', 'HK_APPLE9_NATIVE_MESH_ATTRIBUTES=1',
-           'HK_APPLE9_NATIVE_MESH_PRIMITIVE_LOWERING=1'],
+    env : ['HK_APPLE9_NATIVE_MESH=1'],
     suite : ['gravity'],
   )
   test(
@@ -501,23 +436,9 @@ if with_tests
       dependencies : [gravity_vk_deps],
       link_with : [libgravity_vk],
     ),
-    env : ['HK_APPLE9_NATIVE_MESH=1', 'HK_APPLE9_NATIVE_MESH_ATTRIBUTES=1',
-           'HK_APPLE9_NATIVE_MESH_PRIMITIVE_LOWERING=1'],
+    env : ['HK_APPLE9_NATIVE_MESH=1'],
     suite : ['gravity'],
   )
-  gravity_native_stage_varyings = executable(
-    'gravity-hk-native-stage-varyings', 'tests/hk-native-stage-varyings.c',
-    include_directories : [inc_gallium, inc_gallium_aux, inc_include,
-                           inc_src, inc_gravity],
-    dependencies : [gravity_vk_deps], link_with : [libgravity_vk],
-  )
-  foreach packed : ['0', '1']
-    test('gravity-hk-native-stage-varyings-pack-' + packed, gravity_native_stage_varyings,
-         env : ['HK_APPLE9_NATIVE_MESH=1', 'HK_APPLE9_NATIVE_GS_PACK=' + packed,
-                'HK_APPLE9_NATIVE_TES_PACK=' + packed,
-                'HK_APPLE9_NATIVE_MESH_PACKED_SHAPES=T16V3P1,T16V4P2,T32V24P17,T32V32P16'],
-         suite : ['gravity'])
-  endforeach
   gravity_native_rounds_test = executable(
     'gravity-hk-native-mesh-rounds', 'tests/hk-native-mesh-rounds.c',
     include_directories : [inc_gallium, inc_gallium_aux, inc_include,
@@ -544,7 +465,7 @@ if with_tests
     dependencies : [gravity_vk_deps], link_with : [libgravity_vk],
   )
   test('gravity-hk-native-mesh-lines', gravity_native_lines_test,
-    env : ['HK_APPLE9_NATIVE_MESH=1', 'HK_APPLE9_NATIVE_MESH_ATTRIBUTES=1'],
+    env : ['HK_APPLE9_NATIVE_MESH=1'],
     suite : ['gravity'])
   gravity_native_primitive_test = executable(
     'gravity-hk-native-mesh-primitive', 'tests/hk-native-mesh-primitive.c',
@@ -553,49 +474,8 @@ if with_tests
     dependencies : [gravity_vk_deps], link_with : [libgravity_vk],
   )
   test('gravity-hk-native-mesh-primitive', gravity_native_primitive_test,
-    env : ['HK_APPLE9_NATIVE_MESH=1', 'HK_APPLE9_NATIVE_MESH_ATTRIBUTES=1',
-           'HK_APPLE9_NATIVE_MESH_PRIMITIVE_LOWERING=1'],
+    env : ['HK_APPLE9_NATIVE_MESH=1'],
     suite : ['gravity'])
-  gravity_packed_indices_test = executable(
-    'gravity-hk-native-packed-indices', 'tests/hk-native-packed-indices.c',
-    include_directories : [inc_gallium, inc_gallium_aux, inc_include,
-                           inc_src, inc_gravity],
-    dependencies : [gravity_vk_deps], link_with : [libgravity_vk],
-  )
-  foreach mode, selection : {
-    'base': '',
-    'subset': 'T16V3P2,T16V4P2',
-    'capacity': 'T16V16P21,T32V32P42',
-    'v16': 'T16V16P16',
-    'boolean': '1',
-    'unlisted': 'T16V3P2,T16V16P15',
-    'off': 'T16V3P2',
-  }
-    test('gravity-hk-native-packed-indices-' + mode, gravity_packed_indices_test,
-      args : [mode],
-      env : ['HK_APPLE9_NATIVE_MESH=' + (mode == 'off' ? '0' : '1'),
-             'HK_APPLE9_NATIVE_MESH_PACKED_SHAPES=' + selection],
-      suite : ['gravity'])
-  endforeach
-  foreach mode, controls : {
-    'default': [],
-    'enabled': ['HK_APPLE9_NATIVE_INDEX=1'],
-    'shape-cannot-widen': ['HK_APPLE9_NATIVE_INDEX=1',
-                           'HK_APPLE9_NATIVE_MESH_PACKED_SHAPES=T16V16P16'],
-    'killed': ['HK_APPLE9_NATIVE_INDEX=0'],
-    'legacy-off': ['HK_APPLE9_NATIVE_INDEX=1', 'HK_APPLE9_NATIVE_MESH=0'],
-    'drirc': ['HK_APPLE9_NATIVE_INDEX=1'],
-  }
-    argument = mode
-    if mode == 'shape-cannot-widen'
-      argument = 'enabled'
-    elif mode == 'legacy-off'
-      argument = 'killed'
-    endif
-    test('gravity-hk-native-index-' + mode, gravity_packed_indices_test,
-      args : [argument],
-      env : controls, suite : ['gravity'])
-  endforeach
   test(
     'gravity_sparse_residency',
     executable(

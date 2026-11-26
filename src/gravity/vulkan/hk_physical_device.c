@@ -1528,9 +1528,7 @@ hk_create_drm_physical_device(struct vk_instance *_instance,
    /* Set by driconf for vkd3d-proton, see hk_apple9_arrayed_2d_views. */
    pdev->apple9_layered_2d = instance->drirc.misc.apple9_arrayed_2d_views;
    pdev->apple9_d3d_mip_rounding = instance->drirc.misc.apple9_d3d_mip_rounding;
-   pdev->disable_native_index = instance->drirc.misc.disable_native_index;
    pdev->disable_native_blocks = instance->drirc.misc.disable_native_blocks;
-   pdev->disable_native_stages = instance->drirc.misc.disable_native_stages;
 
    hk_physical_device_init_pipeline_cache(pdev);
 

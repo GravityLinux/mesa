@@ -190,7 +190,6 @@ roundtrip(struct hk_device *dev, struct hk_api_shader *src)
    blob_finish(&blob);
    struct hk_api_shader *copy = container_of(result, struct hk_api_shader, vk);
    CHECK(copy->apple9_native_leaf == src->apple9_native_leaf);
-   CHECK(copy->apple9_native_stage_mask == src->apple9_native_stage_mask);
    CHECK(!memcmp(copy->apple9_native_pair_id, src->apple9_native_pair_id,
                  sizeof(copy->apple9_native_pair_id)));
    if (src->apple9_native) {
@@ -419,30 +418,16 @@ check_gs_programs(struct hk_api_shader **api, bool native, unsigned vertices)
       CHECK(hk_native_producer_object(ng)->bo);
       CHECK(hk_native_producer_main(ng)->info.apple9_native_stage == HK_APPLE9_NATIVE_MESH);
       CHECK(hk_native_producer_object(ng)->info.apple9_native_stage == HK_APPLE9_NATIVE_OBJECT);
-      /* Packed GS publishes HK_APPLE9_NATIVE_GS_PACK triangles' fixed slots;
-       * fused GS packs automatically to ring-safe native classes. */
       const struct hk_shader_info *gs_info = &hk_native_producer_main(ng)->info;
       const struct agx_apple9_mesh_layout *l = &gs_info->apple9_native.layout;
-      if (gs_info->apple9_gs_fused) {
-         CHECK(gs_info->apple9_gs_pack >= 1);
-         CHECK(l->max_vertices >= gs_info->apple9_gs_pack * vertices);
-         CHECK(l->max_primitives >= gs_info->apple9_gs_pack * (vertices - 2));
-         CHECK(gs_info->apple9_gs_prims_per_run == vertices - 2);
-      } else if (hk_apple9_native_gs_pack_enabled() && (vertices == 3 || vertices == 4)) {
-         CHECK(l->max_vertices == HK_APPLE9_NATIVE_GS_PACK * vertices);
-         CHECK(l->max_primitives == (vertices == 3 ? 17 : 16));
-      } else {
-         CHECK(l->max_vertices == vertices);
-         CHECK(l->max_primitives == vertices - 2);
-      }
+      CHECK(gs_info->apple9_gs_fused);
+      CHECK(gs_info->apple9_gs_pack >= 1);
+      CHECK(l->max_vertices >= gs_info->apple9_gs_pack * vertices);
+      CHECK(l->max_primitives >= gs_info->apple9_gs_pack * (vertices - 2));
+      CHECK(gs_info->apple9_gs_prims_per_run == vertices - 2);
       struct hk_api_shader *nv = hk_api_shader_native(api[MESA_SHADER_VERTEX]);
       CHECK(!nv->writes_memory);
-      if (hk_native_producer_main(ng)->info.apple9_gs_fused) {
-         CHECK(!nv->variants[HK_VS_VARIANT_SW].bo);
-      } else {
-         CHECK(nv->variants[HK_VS_VARIANT_SW].bo);
-         CHECK(nv->variants[HK_VS_VARIANT_SW].b.info.outputs & VARYING_BIT_POS);
-      }
+      CHECK(!nv->variants[HK_VS_VARIANT_SW].bo);
    } else {
       CHECK(api[MESA_SHADER_GEOMETRY]->variants[HK_GS_VARIANT_RAST].bo);
       CHECK(!api[MESA_SHADER_GEOMETRY]->variants[0].info.apple9_native_stage);
@@ -474,20 +459,9 @@ compile_gs(struct hk_device *dev, unsigned vertices, bool reject,
       hk_apple9_compile_graphics(dev, 3, infos, NULL, NULL, NULL, NULL, out);
    unsigned compiled_allocations = allocations;
    bool fused_enabled = hk_apple9_native_gs_enabled();
-   bool policy_native =
-      (hk_apple9_native_stage_policy(hk_device_physical(dev)) &
-       HK_APPLE9_NATIVE_GS_BIT) != 0;
-   bool fused_fits =
-      vertices <= 256 &&
-      (vertices > 32 ||
-       hk_apple9_packed_mesh_class_fit(hk_apple9_native_mesh_packed_shapes(),
-                                       16, vertices, vertices - 2, NULL, NULL,
-                                       NULL));
    bool native =
       hk_apple9_native_mesh_available_device(dev) &&
-      ((fused_enabled && fused_fits) ||
-       (!fused_enabled && policy_native && vertices <= 4)) &&
-      !reject;
+      fused_enabled && vertices <= 256 && !reject;
    if (failure) {
       CHECK(result == VK_ERROR_OUT_OF_DEVICE_MEMORY);
       CHECK(!out[0] && !out[1] && !out[2]);
@@ -595,30 +569,16 @@ check_tess_programs(struct hk_api_shader **api, bool native, unsigned vertices)
             HK_APPLE9_NATIVE_MESH);
       CHECK(hk_native_producer_object(ng)->info.apple9_native_stage ==
             HK_APPLE9_NATIVE_OBJECT);
-      const bool fused = hk_native_producer_main(ng)->info.apple9_tess_fused;
-      if (fused) {
-         CHECK(hk_native_producer_main(ng)->info.apple9_native.key.hw_payload);
-         CHECK(hk_native_producer_object(ng)->info.apple9_native.key.hw_payload);
-         CHECK(hk_native_producer_main(ng)->info.apple9_native.layout.max_vertices == 32);
-         CHECK(hk_native_producer_main(ng)->info.apple9_native.layout.max_primitives == 42);
-         CHECK(hk_native_producer_main(ng)->info.apple9_tess_payload_B > 0 &&
-               hk_native_producer_main(ng)->info.apple9_tess_payload_B <= 1024);
-         CHECK(hk_native_producer_main(ng)->info.apple9_tess_max_child_wgs > 0);
-         struct hk_api_shader *nv = hk_api_shader_native(api[MESA_SHADER_VERTEX]);
-         CHECK(!nv->variants[HK_VS_VARIANT_SW].bo && !nv->writes_memory);
-      } else {
-         /* Packed TES evaluates HK_APPLE9_NATIVE_GS_PACK triangles per group
-          * using qualified T32 V32/P16 (avoids wg_rows=32 TVB-grow divisor). */
-         const bool tes_pack = hk_apple9_native_tes_pack_enabled();
-         CHECK(
-            hk_native_producer_main(ng)->info.apple9_native.layout.max_vertices ==
-            (tes_pack ? 32 : 3));
-         CHECK(hk_native_producer_main(ng)
-                  ->info.apple9_native.layout.max_primitives == (tes_pack ? 16 : 1));
-         struct hk_api_shader *nv = hk_api_shader_native(api[MESA_SHADER_VERTEX]);
-         CHECK(nv->variants[HK_VS_VARIANT_SW].bo && !nv->writes_memory);
-         CHECK(nv->variants[HK_VS_VARIANT_SW].b.info.outputs & VARYING_BIT_POS);
-      }
+      CHECK(hk_native_producer_main(ng)->info.apple9_tess_fused);
+      CHECK(hk_native_producer_main(ng)->info.apple9_native.key.hw_payload);
+      CHECK(hk_native_producer_object(ng)->info.apple9_native.key.hw_payload);
+      CHECK(hk_native_producer_main(ng)->info.apple9_native.layout.max_vertices == 32);
+      CHECK(hk_native_producer_main(ng)->info.apple9_native.layout.max_primitives == 42);
+      CHECK(hk_native_producer_main(ng)->info.apple9_tess_payload_B > 0 &&
+            hk_native_producer_main(ng)->info.apple9_tess_payload_B <= 1024);
+      CHECK(hk_native_producer_main(ng)->info.apple9_tess_max_child_wgs > 0);
+      struct hk_api_shader *nv = hk_api_shader_native(api[MESA_SHADER_VERTEX]);
+      CHECK(!nv->variants[HK_VS_VARIANT_SW].bo && !nv->writes_memory);
       struct hk_api_shader *nc =
          hk_api_shader_native(api[MESA_SHADER_TESS_CTRL]);
       CHECK(nc->variants[0].bo && !nc->writes_memory);
@@ -661,8 +621,8 @@ compile_tess(struct hk_device *dev, unsigned vertices, bool reject,
    unsigned compiled_allocations = allocations;
    bool native =
       hk_apple9_native_mesh_available_device(dev) &&
-      (hk_apple9_native_tess_enabled() ||
-       (hk_apple9_native_stage_policy(hk_device_physical(dev)) & HK_APPLE9_NATIVE_TES_BIT)) &&
+      hk_apple9_native_tess_enabled() &&
+      hk_apple9_native_object_available_device(dev) &&
       vertices <= 32 && !reject;
    if (failure) {
       CHECK(result == VK_ERROR_OUT_OF_DEVICE_MEMORY);
