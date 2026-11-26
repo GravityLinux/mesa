@@ -11,13 +11,16 @@
 #include "hk_instance.h"
 #include "hk_physical_device.h"
 
+#include "gallium/include/pipe/p_defines.h"
+#include "util/half_float.h"
 #include "vk_format.h"
 #include "vk_sampler.h"
 
-#include "gravity/genxml/agx_pack.h"
+#include "gravity/lib/agx_apple9.h"
 #include "gravity/lib/agx_helpers.h"
+#include "gravity/lib/agx_hw.h"
 
-static inline uint32_t
+static inline enum agx_wrap
 translate_address_mode(VkSamplerAddressMode addr_mode)
 {
 #define MODE(VK, AGX_) [VK_SAMPLER_ADDRESS_MODE_##VK] = AGX_WRAP_##AGX_
@@ -34,7 +37,26 @@ translate_address_mode(VkSamplerAddressMode addr_mode)
    return translate[addr_mode];
 }
 
-static uint32_t
+static inline uint32_t
+translate_runtime_wrap(VkSamplerAddressMode addr_mode)
+{
+   switch (addr_mode) {
+   case VK_SAMPLER_ADDRESS_MODE_REPEAT:
+      return PIPE_TEX_WRAP_REPEAT;
+   case VK_SAMPLER_ADDRESS_MODE_MIRRORED_REPEAT:
+      return PIPE_TEX_WRAP_MIRROR_REPEAT;
+   case VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE:
+      return PIPE_TEX_WRAP_CLAMP_TO_EDGE;
+   case VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER:
+      return PIPE_TEX_WRAP_CLAMP_TO_BORDER;
+   case VK_SAMPLER_ADDRESS_MODE_MIRROR_CLAMP_TO_EDGE:
+      return PIPE_TEX_WRAP_MIRROR_CLAMP_TO_EDGE;
+   default:
+      UNREACHABLE("Invalid address mode");
+   }
+}
+
+static enum agx_compare_func
 translate_texsamp_compare_op(VkCompareOp op)
 {
 #define OP(VK, AGX_) [VK_COMPARE_OP_##VK] = AGX_COMPARE_FUNC_##AGX_
@@ -121,47 +143,78 @@ translate_border_color(VkBorderColor color, bool custom_to_1)
 }
 
 static void
-pack_sampler(const struct hk_physical_device *pdev,
-             const struct VkSamplerCreateInfo *info, bool custom_to_1,
-             bool native_custom, struct agx_sampler_packed *out)
+pack_sampler_part(const VkSamplerCreateInfo *info, bool custom_to_1,
+                  bool native_custom, const uint32_t border[4],
+                  uint16_t lod_bias_fp16, uint16_t txl_nudge_fp16,
+                  struct hk_apple9_sampler_part *part)
 {
-   agx_pack(out, SAMPLER, cfg) {
-      cfg.minimum_lod = info->minLod;
-      cfg.maximum_lod = info->maxLod;
-      /* A positive minimum LOD always minifies, but the 4.6 fixed-point
-       * field truncates small minimums to zero, where the hardware would
-       * magnify. Selecting the minification filter keeps the API result. */
-      cfg.magnify = translate_filter(info->minLod > 0.0f ? info->minFilter
-                                                         : info->magFilter);
-      cfg.minify = translate_filter(info->minFilter);
-      cfg.mip_filter = translate_mipfilter(info->mipmapMode);
-      cfg.wrap_s = translate_address_mode(info->addressModeU);
-      cfg.wrap_t = translate_address_mode(info->addressModeV);
-      cfg.wrap_r = translate_address_mode(info->addressModeW);
-      cfg.pixel_coordinates = info->unnormalizedCoordinates;
-
-      cfg.seamful_cube_maps =
-         info->flags & VK_SAMPLER_CREATE_NON_SEAMLESS_CUBE_MAP_BIT_EXT;
-
-      if (info->compareEnable) {
-         cfg.compare_func = translate_texsamp_compare_op(info->compareOp);
-         cfg.compare_enable = true;
-      }
-
-      if (info->anisotropyEnable) {
-         cfg.maximum_anisotropy =
-            util_next_power_of_two(MAX2(info->maxAnisotropy, 1));
-      } else {
-         cfg.maximum_anisotropy = 1;
-      }
-
-      if (uses_border(info)) {
-         cfg.border_colour =
-            native_custom ? AGX_BORDER_COLOUR_CUSTOM
-                          : translate_border_color(info->borderColor,
-                                                   custom_to_1);
-      }
+   /* A positive minimum LOD always minifies, but the 4.6 fixed-point field
+    * truncates small minimums to zero, where the hardware would magnify.
+    * Selecting the minification filter keeps the API result. */
+   enum agx_filter mag =
+      translate_filter(info->minLod > 0.0f ? info->minFilter : info->magFilter);
+   enum agx_filter min = translate_filter(info->minFilter);
+   enum agx_mip_filter mip = translate_mipfilter(info->mipmapMode);
+   unsigned max_anisotropy =
+      info->anisotropyEnable
+         ? util_next_power_of_two(CLAMP((unsigned)MAX2(info->maxAnisotropy, 1.0f),
+                                        1u, 16u))
+         : 1;
+   enum agx_border_colour border_colour = AGX_BORDER_COLOUR_TRANSPARENT_BLACK;
+   if (uses_border(info)) {
+      border_colour =
+         native_custom ? AGX_BORDER_COLOUR_CUSTOM
+                       : translate_border_color(info->borderColor, custom_to_1);
    }
+
+   const struct agx_apple9_sampler_desc desc = {
+      .minify = min,
+      .magnify = mag,
+      .mip_filter = mip,
+      .wrap_s = translate_address_mode(info->addressModeU),
+      .wrap_t = translate_address_mode(info->addressModeV),
+      .wrap_r = translate_address_mode(info->addressModeW),
+      .border_colour = border_colour,
+      .compare_func = info->compareEnable
+                         ? translate_texsamp_compare_op(info->compareOp)
+                         : AGX_COMPARE_FUNC_LEQUAL,
+      .compare_enable = info->compareEnable,
+      .seamful_cube_maps =
+         (info->flags & VK_SAMPLER_CREATE_NON_SEAMLESS_CUBE_MAP_BIT_EXT) != 0,
+      .min_lod = info->minLod,
+      .max_lod = info->maxLod,
+      .max_anisotropy = max_anisotropy,
+   };
+   bool ok = agx_apple9_pack_sampler(part->sampler, &desc, border);
+   assert(ok);
+   (void)ok;
+
+   /* Runtime sampler state read by software sampling / LOD query paths. */
+   uint32_t *rt = part->runtime_sampler;
+   memset(rt, 0, AGX_APPLE9_RUNTIME_SAMPLER_STRIDE);
+   rt[AGX_APPLE9_SAMP_WRAP_S] = translate_runtime_wrap(info->addressModeU);
+   rt[AGX_APPLE9_SAMP_WRAP_T] = translate_runtime_wrap(info->addressModeV);
+   rt[AGX_APPLE9_SAMP_WRAP_R] = translate_runtime_wrap(info->addressModeW);
+   rt[AGX_APPLE9_SAMP_MIN] =
+      min == AGX_FILTER_LINEAR ? PIPE_TEX_FILTER_LINEAR : PIPE_TEX_FILTER_NEAREST;
+   rt[AGX_APPLE9_SAMP_MAG] =
+      mag == AGX_FILTER_LINEAR ? PIPE_TEX_FILTER_LINEAR : PIPE_TEX_FILTER_NEAREST;
+   rt[AGX_APPLE9_SAMP_MIP] = mip == AGX_MIP_FILTER_LINEAR
+                                ? PIPE_TEX_MIPFILTER_LINEAR
+                                : PIPE_TEX_MIPFILTER_NEAREST;
+   static_assert((int)VK_COMPARE_OP_NEVER == (int)PIPE_FUNC_NEVER &&
+                 (int)VK_COMPARE_OP_ALWAYS == (int)PIPE_FUNC_ALWAYS);
+   rt[AGX_APPLE9_SAMP_COMPARE] =
+      info->compareEnable ? (uint32_t)info->compareOp : PIPE_FUNC_LEQUAL;
+   rt[AGX_APPLE9_SAMP_MIN_LOD] = fui(agx_unpack_lod(agx_pack_lod(info->minLod)));
+   rt[AGX_APPLE9_SAMP_MAX_LOD] = fui(agx_unpack_lod(agx_pack_lod(info->maxLod)));
+   rt[AGX_APPLE9_SAMP_BIAS] = 0;
+   rt[AGX_APPLE9_SAMP_BORDER] = border_colour;
+   rt[AGX_APPLE9_SAMP_PIXEL_COORDS] = info->unnormalizedCoordinates ? 1 : 0;
+   rt[AGX_APPLE9_SAMP_MAX_ANISOTROPY] = fui((float)max_anisotropy);
+
+   part->lod_bias_fp16 = lod_bias_fp16;
+   part->txl_nudge_fp16 = txl_nudge_fp16;
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL
@@ -187,17 +240,14 @@ hk_CreateSampler(VkDevice device,
    if (native_custom) {
       /* The hardware applies the image view's swizzle to the native border
        * colour itself, so the border colour component mapping hint must not
-       * be applied again here (it is for the emulated path below). */
+       * be applied again here. */
       VkClearColorValue bc = sampler->vk.border_color_value;
       static_assert(sizeof(sampler->apple9_border) ==
                        sizeof(struct agx_border_packed),
-                    "G13 border layout");
+                    "border layout");
       agx_pack_border((struct agx_border_packed *)sampler->apple9_border,
                       bc.uint32, vk_format_to_pipe_format(sampler->vk.format));
    }
-
-   struct agx_sampler_packed samp[2];
-   pack_sampler(pdev, info, true, native_custom, &samp[0]);
 
    /* LOD bias passed in the descriptor set */
    sampler->lod_bias_fp16 = _mesa_float_to_half(info->mipLodBias);
@@ -213,6 +263,9 @@ hk_CreateSampler(VkDevice device,
       sampler->txl_nudge_fp16 = _mesa_float_to_half(1.0f / 64.0f);
 
    sampler->plane_count = 1;
+   pack_sampler_part(info, true, native_custom, sampler->apple9_border,
+                     sampler->lod_bias_fp16, sampler->txl_nudge_fp16,
+                     &sampler->planes[0].apple9);
 
    if (sampler->vk.ycbcr_conversion) {
       assert(!uses_border(info) &&
@@ -226,18 +279,11 @@ hk_CreateSampler(VkDevice device,
          plane2_info.magFilter = chroma_filter;
          plane2_info.minFilter = chroma_filter;
 
-         pack_sampler(pdev, &plane2_info, false, false, &samp[1]);
+         pack_sampler_part(&plane2_info, false, false, sampler->apple9_border,
+                           sampler->lod_bias_fp16, sampler->txl_nudge_fp16,
+                           &sampler->planes[1].apple9);
          sampler->plane_count = 2;
       }
-   }
-
-   for (unsigned p = 0; p < sampler->plane_count; ++p) {
-      struct hk_apple9_sampler_part *part = &sampler->planes[p].apple9;
-      hk_apple9_native_sampler(part->sampler, &samp[p],
-                               false, sampler->apple9_border);
-      hk_apple9_runtime_sampler(part->runtime_sampler, &samp[p], false);
-      part->lod_bias_fp16 = sampler->lod_bias_fp16;
-      part->txl_nudge_fp16 = sampler->txl_nudge_fp16;
    }
 
    *pSampler = hk_sampler_to_handle(sampler);

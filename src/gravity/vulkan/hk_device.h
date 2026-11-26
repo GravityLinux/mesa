@@ -14,7 +14,7 @@
 #include "util/u_queue.h"
 #include "util/u_dynarray.h"
 #include "agx_bg_eot.h"
-#include "agx_pack.h"
+#include "agx_hw.h"
 #include "hk_cmd_pool.h"
 #include "vk_cmd_queue.h"
 #include "vk_dispatch_table.h"

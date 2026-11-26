@@ -12,6 +12,7 @@
 
 #include "hk_device.h"
 #include "gravity/compiler/agx_compile_apple9.h"
+#include "gravity/lib/agx_abi.h"
 #include "gravity/lib/agx_apple9.h"
 #include "vk_descriptor_update_template.h"
 #include "vk_object.h"
@@ -39,7 +40,7 @@ struct hk_apple9_texel_metadata {
  * unit. Like hk_apple9_image_part, the descriptor holds the native
  * texture entry for shaders that address it directly. */
 struct hk_apple9_texel_descriptor {
-   struct agx_texture_packed tex;
+   uint32_t pad[6];
    struct hk_apple9_texel_metadata metadata;
    uint8_t texture[AGX_APPLE9_TEXTURE_TABLE_STRIDE];
 };
@@ -71,9 +72,10 @@ bool hk_apple9_native_store_format(enum pipe_format format);
  * storage texel buffers alike, eliminating per-view USC side-table
  * allocations and enabling capture-replay directly. */
 struct hk_apple9_storage_descriptor {
-   /* [0..23] 24B: software PBE for image atomics and MSAA sample addressing.
-    * Placed at offset 0 so storage handles address the descriptor base. */
-   struct agx_pbe_packed pbe_sw;
+   /* [0..23] 24B: software image address info for image atomics and MSAA
+    * sample addressing. Placed at offset 0 so storage handles address the
+    * descriptor base. */
+   struct agx_image_addr_info addr;
    /* [24..27] 4B: enum hk_apple9_storage_native_flags + texel-buffer tail. */
    uint32_t native_ok;
    /* [28..31] 4B: texel block size in bytes (1..16). */
@@ -113,8 +115,8 @@ struct hk_apple9_storage_descriptor {
 };
 static_assert(sizeof(struct hk_apple9_storage_descriptor) == 128,
               "Apple9 storage descriptor retains the 128-byte ABI");
-static_assert(offsetof(struct hk_apple9_storage_descriptor, pbe_sw) == 0,
-              "software PBE sits at the descriptor base");
+static_assert(offsetof(struct hk_apple9_storage_descriptor, addr) == 0,
+              "software address info sits at the descriptor base");
 static_assert(offsetof(struct hk_apple9_storage_descriptor, pbe) == 64,
               "inline native PBE is 32-byte aligned at slot 2");
 static_assert(offsetof(struct hk_apple9_storage_descriptor, texture) ==
@@ -173,12 +175,31 @@ static_assert(offsetof(struct hk_apple9_sampler_part, sampler) ==
    (sizeof(struct hk_apple9_image_part) + sizeof(struct hk_apple9_sampler_part))
 #define HK_MAX_SAMPLED_DESCRIPTOR_SIZE (3 * HK_APPLE9_COMBINED_DESCRIPTOR_SIZE)
 
-void hk_apple9_texture_info(uint32_t *data, const struct agx_texture_packed *state);
-bool hk_apple9_runtime_sampler(uint32_t *data, const struct agx_sampler_packed *state,
-                               bool clamp_to_edge);
-/* A custom border sampler takes its packed colour from border. */
-bool hk_apple9_native_sampler(void *out, const struct agx_sampler_packed *state,
-                              bool clamp_to_edge, const uint32_t *border);
+/* Fill texture_info for a null image descriptor (0 levels, 0000 swizzle). */
+static inline void
+hk_apple9_set_null_texture_info(uint32_t *data)
+{
+   memset(data, 0, AGX_APPLE9_TEXTURE_INFO_STRIDE);
+   data[0] = 1;
+   data[1] = 1;
+   data[2] = 1;
+   data[3] = 0;
+   data[4] = 1;
+   data[7] = (PIPE_SWIZZLE_0 << 0) | (PIPE_SWIZZLE_0 << 3) |
+             (PIPE_SWIZZLE_0 << 6) | (PIPE_SWIZZLE_0 << 9);
+}
+
+/* Fill software address info for a null storage descriptor. */
+static inline void
+hk_apple9_set_null_storage_addr(struct agx_image_addr_info *addr)
+{
+   *addr = (struct agx_image_addr_info){
+      .base = AGX_SCRATCH_PAGE_ADDRESS,
+      .stride_B = 1,
+      .tile_w_px = 1,
+      .tile_h_px = 1,
+   };
+}
 
 /* This has to match nir_address_format_64bit_bounded_global */
 struct hk_buffer_address {

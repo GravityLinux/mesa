@@ -6,7 +6,7 @@
 #include <string.h>
 #include "hk_apple9_mesh.h"
 #include "hk_apple9_native_batch.h"
-#include "agx_pack.h"
+#include "agx_hw.h"
 #include "gravity/compiler/agx_nir.h"
 #include "compiler/nir/nir_builder.h"
 

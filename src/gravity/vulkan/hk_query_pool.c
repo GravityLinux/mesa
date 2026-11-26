@@ -7,7 +7,7 @@
 #include "hk_query_pool.h"
 
 #include "agx_compile.h"
-#include "agx_pack.h"
+#include "agx_hw.h"
 #include "hk_buffer.h"
 #include "hk_cmd_buffer.h"
 #include "hk_device.h"

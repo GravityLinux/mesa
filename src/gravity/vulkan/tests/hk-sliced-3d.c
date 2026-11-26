@@ -30,7 +30,6 @@ evaluate(nir_builder *b, const void *descriptor, size_t bytes,
          uint64_t *result, unsigned components)
 {
    agx_nir_lower_images(b->shader);
-   agx_nir_lower_texture_queries(b->shader);
    bool progress;
    do {
       progress = nir_opt_constant_folding(b->shader);
@@ -80,25 +79,9 @@ evaluate(nir_builder *b, const void *descriptor, size_t bytes,
 }
 
 static void
-check_size(const struct agx_texture_packed *tex, unsigned w, unsigned h, unsigned d)
-{
-   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
-                                                   &apple9_nir_options, "sliced size");
-   nir_def *size = nir_bindless_image_size(&b, 3, 32, nir_imm_int(&b, 0),
-      nir_imm_int(&b, 0), .image_dim = GLSL_SAMPLER_DIM_3D);
-   nir_store_global(&b, size, nir_imm_int64(&b, 0x2000),
-                    .align_mul = 4, .write_mask = 7);
-   uint64_t value[3];
-   evaluate(&b, tex, sizeof(*tex), value, 3);
-   if (value[0] != w || value[1] != h || value[2] != d)
-      fprintf(stderr, "query: got %" PRIu64 "x%" PRIu64 "x%" PRIu64
-                      ", expected %ux%ux%u\n", value[0], value[1], value[2], w, h, d);
-   CHECK(value[0] == w && value[1] == h && value[2] == d);
-}
-
-static void
-check_address(const struct agx_pbe_packed *pbe, enum pipe_format format,
-              unsigned x, unsigned y, unsigned z, uint64_t expected)
+check_address(const struct agx_image_addr_info *addr_info,
+              enum pipe_format format, unsigned x, unsigned y, unsigned z,
+              uint64_t expected)
 {
    nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
                                                    &apple9_nir_options, "sliced address");
@@ -108,7 +91,7 @@ check_address(const struct agx_pbe_packed *pbe, enum pipe_format format,
    nir_store_global(&b, addr, nir_imm_int64(&b, 0x2000),
                     .align_mul = 8, .write_mask = 1);
    uint64_t value;
-   evaluate(&b, pbe, sizeof(*pbe), &value, 1);
+   evaluate(&b, addr_info, sizeof(*addr_info), &value, 1);
    CHECK(value == expected);
 }
 
@@ -240,7 +223,6 @@ check_view(struct hk_device *dev, VkExtent3D extent, unsigned levels, unsigned l
    CHECK(!memcmp(&f->planes[0].apple9_ia, &s->planes[0].apple9_ia,
                  sizeof(f->planes[0].apple9_ia)));
    CHECK(!memcmp(&f->apple9_render, &s->apple9_render, sizeof(f->apple9_render)));
-   CHECK(!memcmp(&f->apple9_eot, &s->apple9_eot, sizeof(f->apple9_eot)));
    struct hk_apple9_image_part full_sampled, sliced_sampled;
    get_descriptor(dev, full, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, &full_sampled);
    get_descriptor(dev, sliced, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, &sliced_sampled);
@@ -278,23 +260,26 @@ check_view(struct hk_device *dev, VkExtent3D extent, unsigned levels, unsigned l
       CHECK(desc.alias_3d.tile_w_el == layout->tilesize_el[level].width_el);
       CHECK(desc.alias_3d.tile_h_el == layout->tilesize_el[level].height_el);
    }
-   agx_unpack(NULL, &desc.pbe_sw, PBE, pbe);
-   CHECK(pbe.level == (alias ? 0 : level));
-   CHECK(pbe.layer_stride_sw == layout->layer_stride_B);
-   CHECK(pbe.level_offset_sw == (alias ? 0 : layout->level_offsets_B[level]));
-   CHECK(pbe.buffer == image.planes[0].addr + offset * (uint64_t)layout->layer_stride_B +
-         (alias ? layout->level_offsets_B[level] : 0));
+   uint64_t expected_base =
+      image.planes[0].addr + ail_get_layer_level_B(layout, offset, level);
+   uint64_t expected_tex_base =
+      image.planes[0].addr + offset * (uint64_t)layout->layer_stride_B +
+      (alias ? layout->level_offsets_B[level] : 0);
+   CHECK(desc.addr.base == expected_base);
+   CHECK(desc.addr.layer_stride_B == layout->layer_stride_B);
+   CHECK(desc.addr.tile_w_px == layout->tilesize_el[level].width_el);
+   CHECK(desc.addr.tile_h_px == layout->tilesize_el[level].height_el);
    uint64_t native_address;
    memcpy(&native_address, desc.texture + 8, 8);
    if (!linear_2d) {
       /* Independently inspect the native depth bits: a Z-major image must retain
        * its full mip-tree depth even when only one slice is visible to storage. */
       CHECK(((native_address >> 46) & 0x7ff) + 1 == extent.depth);
-      CHECK((native_address & ((UINT64_C(1) << 40) - 1)) << 4 == pbe.buffer);
+      CHECK((native_address & ((UINT64_C(1) << 40) - 1)) << 4 == expected_tex_base);
    } else {
       CHECK((desc.texture[0] & 0xf) == AGX_TEXTURE_DIMENSION_2D);
       CHECK(((desc.texture[0] >> 4) & 0x3) == AGX_LAYOUT_LINEAR);
-      CHECK((native_address & ((UINT64_C(1) << 40) - 1)) << 4 == pbe.buffer);
+      CHECK((native_address & ((UINT64_C(1) << 40) - 1)) << 4 == expected_tex_base);
    }
    unsigned w = u_minify(extent.width, level), h = u_minify(extent.height, level);
    w = util_format_get_nblocksx(layout->format, w);
@@ -306,14 +291,14 @@ check_view(struct hk_device *dev, VkExtent3D extent, unsigned levels, unsigned l
             f->planes[0].apple9_sampled.texture_info[1] == h &&
             f->planes[0].apple9_sampled.texture_info[2] == depth);
    enum pipe_format view_format = vk_format_to_pipe_format(vi.format);
-   check_address(&desc.pbe_sw, view_format, 0, 0, 0,
+   check_address(&desc.addr, view_format, 0, 0, 0,
       image.planes[0].addr + ail_get_layer_level_B(layout, offset, level));
-   check_address(&desc.pbe_sw, view_format, 0, 0, slices - 1,
+   check_address(&desc.addr, view_format, 0, 0, slices - 1,
       image.planes[0].addr + ail_get_layer_level_B(layout, offset + slices - 1, level));
    /* Last tile origin exercises row/tile arithmetic in addition to Z and mip. */
    unsigned x = (w - 1) & ~(layout->tilesize_el[level].width_el - 1);
    unsigned y = (h - 1) & ~(layout->tilesize_el[level].height_el - 1);
-   check_address(&desc.pbe_sw, view_format, x, y, slices - 1,
+   check_address(&desc.addr, view_format, x, y, slices - 1,
       image.planes[0].addr + ail_get_twiddled_block_B(layout, level,
          x * util_format_get_blockwidth(layout->format),
          y * util_format_get_blockheight(layout->format), offset + slices - 1));

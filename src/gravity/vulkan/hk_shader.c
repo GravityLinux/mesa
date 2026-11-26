@@ -16,7 +16,6 @@
 
 #include "poly/nir/poly_nir.h"
 #include "poly/geometry.h"
-#include "pipe/p_defines.h"
 #include "agx_debug.h"
 #include "hk_apple9_polygon_points.h"
 #include "gravity/compiler/agx_compile_apple9.h"

@@ -151,10 +151,8 @@ check(void)
 
    info.imageView = VK_NULL_HANDLE;
    struct hk_apple9_image_part null = {0};
-   struct agx_texture_packed tex;
-   agx_set_null_texture(&tex);
-   agx_apple9_translate_texture(null.texture, &tex);
-   hk_apple9_texture_info(null.texture_info, &tex);
+   agx_apple9_set_null_texture(null.texture);
+   hk_apple9_set_null_texture_info(null.texture_info);
    CHECK(check_writers(dev, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, info, &null, sizeof(null)));
    CHECK(check_writers(dev, VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT, info, &null, sizeof(null)));
    CHECK(null.texture_info[3] == 0 && null.min_lod_fp16 == 0);
@@ -172,18 +170,18 @@ check(void)
    }
    CHECK(check_writers(dev, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, info,
                        combined, sizeof(combined)));
-   struct hk_apple9_texel_descriptor texel = {.tex = tex};
+   struct hk_apple9_texel_descriptor texel = {0};
    memcpy(texel.texture, null.texture, sizeof(texel.texture));
    CHECK(check_writers(dev, VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, info,
                        &texel, sizeof(texel)));
    struct hk_apple9_storage_descriptor storage_texel = {0};
-   agx_set_null_pbe(&storage_texel.pbe_sw);
+   hk_apple9_set_null_storage_addr(&storage_texel.addr);
    agx_apple9_set_null_pbe(storage_texel.pbe);
    agx_apple9_set_null_texture(storage_texel.texture);
    CHECK(check_writers(dev, VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER, info,
                        &storage_texel, sizeof(storage_texel)));
    storage = (struct hk_apple9_storage_descriptor){0};
-   agx_set_null_pbe(&storage.pbe_sw);
+   hk_apple9_set_null_storage_addr(&storage.addr);
    agx_apple9_set_null_pbe(storage.pbe);
    agx_apple9_set_null_texture(storage.texture);
    CHECK(check_writers(dev, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, info, &storage, sizeof(storage)));

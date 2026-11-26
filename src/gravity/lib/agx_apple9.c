@@ -7,7 +7,6 @@
 #include "agx_apple9.h"
 #include "gravity/compiler/agx_apple9_encoding.h"
 #include "gravity/compiler/agx_apple9_ir.h"
-#include "pipe/p_defines.h"
 #include "agx_apple9_launch.h"
 
 #include <assert.h>
@@ -17,23 +16,24 @@
 
 #include "gravity/libcl/libagx_dgc.h"
 #include "util/compress.h"
+#include "util/format/u_format.h"
 #include "util/list.h"
 #include "util/u_call_once.h"
 #include "util/u_debug.h"
 #include "util/u_math.h"
 #include "agx_device.h"
-#include "agx_pack.h"
+#include "agx_hw.h"
 #include "agx_helpers.h"
 #include "gravity/layout/layout.h"
 
 bool
-agx_apple9_translate_pbe(void *out, const struct agx_pbe_packed *state,
-                        enum pipe_format format, const struct ail_layout *layout,
-                        uint64_t layer_base, unsigned level,
-                        unsigned layer_count, bool layered,
-                        unsigned dimension)
+agx_apple9_pack_pbe(void *out, enum pipe_format format,
+                    const struct ail_layout *layout, uint64_t layer_base,
+                    uint64_t metadata_base, unsigned level,
+                    unsigned layer_count, bool layered,
+                    enum agx_texture_dimension dimension)
 {
-   if (dimension > 15 || !layout->levels || layout->levels > 16 ||
+   if ((unsigned)dimension > 15 || !layout->levels || layout->levels > 16 ||
        level >= layout->levels || !layout->width_px || !layout->height_px ||
        layout->width_px > 16384 || layout->height_px > 16384 ||
        !layer_count || layer_count > 65536)
@@ -55,28 +55,41 @@ agx_apple9_translate_pbe(void *out, const struct agx_pbe_packed *state,
 
    uint8_t descriptor[AGX_APPLE9_TEXTURE_TABLE_STRIDE] = {0};
    if (layout->compressed) {
-      agx_unpack(stderr, state, PBE, pbe);
-      if (!pbe.compressed || !pbe.extended ||
-          !pbe.acceleration_buffer || (pbe.acceleration_buffer & 15) ||
-          (pbe.acceleration_buffer >> 48))
+      if (!metadata_base || (metadata_base & 15) || (metadata_base >> 48))
          return false;
-      uint64_t metadata = pbe.acceleration_buffer >> 4;
+      uint64_t metadata = metadata_base >> 4;
       memcpy(descriptor + 16, &metadata, sizeof(metadata));
       address |= UINT64_C(1) << 63;
    }
-   uint32_t header[2];
-   memcpy(header, state, sizeof(header));
+
+   /* Packed tile words already have memory channel order. */
+   uint32_t swizzle = 0;
+   if (agx_apple9_color_is_packed(agx_apple9_color_tile_format(format))) {
+      swizzle = 0xe4;
+   } else {
+      const struct util_format_description *desc =
+         util_format_description(format);
+      assert(desc->nr_channels >= 1 && desc->nr_channels <= 4);
+      for (unsigned i = 0; i < desc->nr_channels; ++i) {
+         if (desc->swizzle[i] <= PIPE_SWIZZLE_W) {
+            unsigned shift = 2 * desc->swizzle[i];
+            swizzle = (swizzle & ~(3u << shift)) | (i << shift);
+         }
+      }
+   }
+
    unsigned width = u_minify(layout->width_px, descriptor_level);
    unsigned height = u_minify(layout->height_px, descriptor_level);
    enum agx_layout pbe_layout = agx_translate_layout(layout->tiling);
-   header[0] = (header[0] & 0x00ffffc0) | dimension | (pbe_layout << 4) |
-               ((width - 1) << 24);
-   header[1] = ((width - 1) >> 8) | ((height - 1) << 6) |
-               (header[1] & 0x01000000) |
-               ((uint32_t)layout->compressed << 27);
-   /* Packed tile words already have memory channel order. */
-   if (agx_apple9_color_is_packed(agx_apple9_color_tile_format(format)))
-      header[0] = (header[0] & ~0x00ff0000u) | 0x00e40000;
+   const struct ail_pixel_format_entry *fmt = &ail_pixel_format[format];
+   uint32_t header[2] = {
+      (uint32_t)dimension | ((uint32_t)pbe_layout << 4) |
+         ((uint32_t)fmt->channels << 6) | ((uint32_t)fmt->type << 13) |
+         (swizzle << 16) | ((width - 1) << 24),
+      ((width - 1) >> 8) | ((height - 1) << 6) |
+         ((uint32_t)(layout->sample_count_sa == 4) << 24) |
+         ((uint32_t)layout->compressed << 27),
+   };
    if (!linear && layout->levels > 1) {
       header[1] |= 1u << 26;
       address |= UINT64_C(1) << 63;
@@ -638,206 +651,149 @@ agx_apple9_emit_indirect_dispatch(
    return true;
 }
 
-static unsigned
-apple9_sampler_address(unsigned wrap)
-{
-   /* Native Apple9 descriptor address codes, independent per axis.
-    * Wrapping in hardware preserves filtering across seams. */
-   switch (wrap) {
-   case PIPE_TEX_WRAP_CLAMP_TO_EDGE: return 0;
-   case PIPE_TEX_WRAP_REPEAT: return 1;
-   case PIPE_TEX_WRAP_MIRROR_REPEAT: return 2;
-   case PIPE_TEX_WRAP_CLAMP_TO_BORDER: return 3;
-   case PIPE_TEX_WRAP_CLAMP: return 4;
-   case PIPE_TEX_WRAP_MIRROR_CLAMP_TO_EDGE: return 5;
-   default: UNREACHABLE("unsupported Apple9 sampler address mode");
-   }
-}
-
-void
-agx_apple9_pack_sampler(void *out, bool min_linear, bool mag_linear,
-                         unsigned mip_filter, float min_lod, float max_lod,
-                         unsigned wrap_s, unsigned wrap_t, unsigned max_anisotropy)
-{
-   assert(mip_filter <= 2);
-   unsigned anisotropy = util_logbase2(util_next_power_of_two(
-      CLAMP(max_anisotropy, 1, 16)));
-   max_lod = CLAMP(max_lod, 0.0f, 14.0f);
-   min_lod = CLAMP(min_lod, 0.0f, max_lod);
-   /* Minimum and maximum LOD are unsigned Q6 fields at bits 0-9 and 10-19.
-    * Fractional maximum LODs blend into the next level, as a biased
-    * trilinear sample clamped to 2.1 shows. */
-   const uint32_t words[2] = {
-      (uint32_t)roundf(min_lod * 64) | ((uint32_t)roundf(max_lod * 64) << 10) |
-      (anisotropy << 20) | (mag_linear << 23) | (min_linear << 25) | (mip_filter << 27) |
-      (apple9_sampler_address(wrap_s) << 29),
-      apple9_sampler_address(wrap_t) | (1u << 7) | (7u << 8),
-   };
-   memcpy(out, words, sizeof(words));
-}
-
-bool
-agx_apple9_translate_texture(void *out, const struct agx_texture_packed *state)
-{
-   agx_unpack(stderr, state, TEXTURE, tex);
-   return agx_apple9_pack_texture(out, &tex);
-}
-
 void
 agx_apple9_set_null_texture(void *out)
 {
-   /* A null texture is a one-texel, zero-swizzled view of the zero page.
-    * Its format/dimension prefix is shared with Apple8, but the native
-    * address starts two bits earlier. Construct that native record directly
-    * instead of unpacking and translating a complete legacy descriptor. */
-   struct agx_texture_packed prefix;
-   agx_set_null_texture(&prefix);
-   memset(out, 0, AGX_APPLE9_TEXTURE_TABLE_STRIDE);
-   memcpy(out, &prefix, 8);
+   /* 1x1 twiddled R8 1D texture on the zero page with 0000 swizzle. */
+   const uint32_t w0 = ((uint32_t)AGX_LAYOUT_TWIDDLED << 4) |
+                       ((uint32_t)AGX_CHANNEL_0 << 16) |
+                       ((uint32_t)AGX_CHANNEL_0 << 19) |
+                       ((uint32_t)AGX_CHANNEL_0 << 22) |
+                       ((uint32_t)AGX_CHANNEL_0 << 25);
    uint64_t address = AGX_ZERO_PAGE_ADDRESS >> 4;
+   memset(out, 0, AGX_APPLE9_TEXTURE_TABLE_STRIDE);
+   memcpy(out, &w0, sizeof(w0));
    memcpy((uint8_t *)out + 8, &address, sizeof(address));
 }
 
 void
 agx_apple9_set_null_pbe(void *out)
 {
-   /* A null PBE is a 1x1 twiddled R8 2D view of the RW scratch page so an
-    * unchecked native IMAGE_WRITE to a nullDescriptor discards safely. */
-   struct agx_pbe_packed prefix;
-   agx_set_null_pbe(&prefix);
-   uint32_t header[2];
-   memcpy(header, &prefix, sizeof(header));
-   header[0] = (header[0] & 0x00fffff0) | AGX_TEXTURE_DIMENSION_2D;
-   header[1] = header[1] & 0x01000000;
-   memset(out, 0, AGX_APPLE9_TEXTURE_TABLE_STRIDE);
-   memcpy(out, header, sizeof(header));
+   /* 1x1 twiddled R8 2D view of the RW scratch page so an unchecked native
+    * IMAGE_WRITE to a nullDescriptor discards safely. */
+   const uint32_t w0 = (uint32_t)AGX_TEXTURE_DIMENSION_2D |
+                       ((uint32_t)AGX_LAYOUT_TWIDDLED << 4);
    uint64_t address = AGX_SCRATCH_PAGE_ADDRESS >> 4;
+   memset(out, 0, AGX_APPLE9_TEXTURE_TABLE_STRIDE);
+   memcpy(out, &w0, sizeof(w0));
    memcpy((uint8_t *)out + 8, &address, sizeof(address));
 }
 
 bool
-agx_apple9_pack_texture(void *out, const struct AGX_TEXTURE *state)
+agx_apple9_pack_texture(void *out, const struct agx_apple9_texture_desc *desc)
 {
-   struct AGX_TEXTURE tex = *state;
-   if ((tex.address & 15) || (tex.address >> 48))
+   if ((desc->address & 15) || (desc->address >> 48) ||
+       !desc->width || desc->width > 16384 ||
+       !desc->height || desc->height > 16384 ||
+       desc->first_level > 15 || desc->last_level > 15)
       return false;
 
-   if (tex.dimension == AGX_TEXTURE_DIMENSION_3D &&
-       tex.depth > AGX_APPLE9_MAX_3D_TEXTURE_DIMENSION)
+   if (desc->dimension == AGX_TEXTURE_DIMENSION_3D &&
+       (!desc->depth || desc->depth > AGX_APPLE9_MAX_3D_TEXTURE_DIMENSION))
       return false;
 
-   bool single_layer_linear = tex.layout == AGX_LAYOUT_LINEAR && tex.extended &&
-      (tex.dimension == AGX_TEXTURE_DIMENSION_1D ||
-       tex.dimension == AGX_TEXTURE_DIMENSION_2D ||
-       tex.dimension == AGX_TEXTURE_DIMENSION_1D_ARRAY ||
-       tex.dimension == AGX_TEXTURE_DIMENSION_2D_ARRAY) && tex.depth_linear == 1;
-   if ((tex.extended && !tex.compressed && !single_layer_linear) ||
-       (tex.compressed &&
-        (!tex.extended || tex.layout == AGX_LAYOUT_LINEAR ||
-         !tex.acceleration_buffer || (tex.acceleration_buffer & 15) ||
-         (tex.acceleration_buffer >> 48))) ||
-       (tex.mode != AGX_IMAGE_MODE_NORMAL &&
-        tex.mode != AGX_IMAGE_MODE_SPARSE) ||
-       (tex.layout != AGX_LAYOUT_LINEAR && tex.layout != AGX_LAYOUT_TWIDDLED &&
-        tex.layout != AGX_LAYOUT_GPU))
+   if (desc->layout != AGX_LAYOUT_LINEAR &&
+       desc->layout != AGX_LAYOUT_TWIDDLED &&
+       desc->layout != AGX_LAYOUT_GPU)
       return false;
 
-   bool array = tex.dimension == AGX_TEXTURE_DIMENSION_2D_ARRAY ||
-                tex.dimension == AGX_TEXTURE_DIMENSION_2D_ARRAY_MULTISAMPLED ||
-                tex.dimension == AGX_TEXTURE_DIMENSION_1D_ARRAY;
-   bool ms = tex.dimension == AGX_TEXTURE_DIMENSION_2D_MULTISAMPLED ||
-             tex.dimension == AGX_TEXTURE_DIMENSION_2D_ARRAY_MULTISAMPLED;
+   if (desc->mode != AGX_IMAGE_MODE_NORMAL &&
+       desc->mode != AGX_IMAGE_MODE_SPARSE)
+      return false;
 
-   /* Cube arrays keep their native dimension, with the layer count field
-    * holding the number of cubes. */
-   array |= tex.dimension == AGX_TEXTURE_DIMENSION_CUBE_ARRAY;
-   /* A single linear layer needs no extended array stride. Preserve the
-    * dimension expected by the shader, including array coordinates. */
-   if (single_layer_linear) {
-      tex.extended = false;
-      /* The legacy extended flag overlaps the unpacked stride's top bit. */
-      tex.stride &= BITFIELD_MASK(21);
-      tex.depth = 1;
+   if (desc->compressed &&
+       (desc->layout == AGX_LAYOUT_LINEAR || !desc->acceleration_buffer ||
+        (desc->acceleration_buffer & 15) || (desc->acceleration_buffer >> 48)))
+      return false;
+
+   bool array = desc->dimension == AGX_TEXTURE_DIMENSION_2D_ARRAY ||
+                desc->dimension == AGX_TEXTURE_DIMENSION_2D_ARRAY_MULTISAMPLED ||
+                desc->dimension == AGX_TEXTURE_DIMENSION_1D_ARRAY ||
+                desc->dimension == AGX_TEXTURE_DIMENSION_CUBE_ARRAY;
+   bool ms = desc->dimension == AGX_TEXTURE_DIMENSION_2D_MULTISAMPLED ||
+             desc->dimension == AGX_TEXTURE_DIMENSION_2D_ARRAY_MULTISAMPLED;
+
+   if (desc->layout == AGX_LAYOUT_LINEAR) {
+      if (desc->depth > 1 || (desc->linear_stride_B & 15) ||
+          desc->linear_stride_B > AGX_APPLE9_MAX_TEXTURE_LINEAR_STRIDE)
+         return false;
+   } else if (array && (!desc->depth || desc->depth > 16384)) {
+      return false;
    }
+
    uint8_t *descriptor = out;
    memset(descriptor, 0, AGX_APPLE9_TEXTURE_TABLE_STRIDE);
-   /* Only the format and dimensions use the legacy layout. In particular,
-    * never route the native 48-bit byte address through its 40-bit field.
-    */
-   struct agx_texture_packed prefix;
-   agx_pack(&prefix, TEXTURE, cfg) {
-      cfg.dimension = tex.dimension;
-      cfg.layout = tex.layout;
-      cfg.channels = tex.channels;
-      cfg.type = tex.type;
-      cfg.swizzle_r = tex.swizzle_r;
-      cfg.swizzle_g = tex.swizzle_g;
-      cfg.swizzle_b = tex.swizzle_b;
-      cfg.swizzle_a = tex.swizzle_a;
-      cfg.width = tex.width;
-      cfg.height = tex.height;
-   }
-   memcpy(descriptor, &prefix, 8);
-   uint32_t dimensions;
-   memcpy(&dimensions, descriptor + 4, 4);
-   dimensions = (dimensions & 0x00ffffff) |
-                ((ms && tex.samples == AGX_SAMPLE_COUNT_4) << 24) |
-                (tex.unk_mipmapped << 26) | (tex.compressed << 27) |
-                ((uint32_t)tex.mode << 28);
-   memcpy(descriptor + 4, &dimensions, 4);
 
-   /* The address starts two bits earlier than Apple8. Depth/linear stride,
-    * sRGB and tiled layer alignment retain their positions. */
-   uint64_t address = tex.address >> 4;
-   if (tex.layout == AGX_LAYOUT_LINEAR)
-      address |= (uint64_t)(tex.stride >> 4) << 46;
-   else {
-      if (array || tex.dimension == AGX_TEXTURE_DIMENSION_3D)
-         address |= (uint64_t)(tex.depth - 1) << 46;
-      address |= (uint64_t)tex.page_aligned_layers << 62;
+   uint32_t w = desc->width - 1;
+   uint32_t h = desc->height - 1;
+   uint32_t words[2] = {
+      ((uint32_t)desc->dimension & 0xfu) |
+         (((uint32_t)desc->layout & 0x3u) << 4) |
+         (((uint32_t)desc->channels & 0x7fu) << 6) |
+         (((uint32_t)desc->type & 0x7u) << 13) |
+         (((uint32_t)desc->swizzle[0] & 0x7u) << 16) |
+         (((uint32_t)desc->swizzle[1] & 0x7u) << 19) |
+         (((uint32_t)desc->swizzle[2] & 0x7u) << 22) |
+         (((uint32_t)desc->swizzle[3] & 0x7u) << 25) |
+         ((w & 0xfu) << 28),
+      (w >> 4) | (h << 10) |
+         ((uint32_t)(ms && desc->samples == 4) << 24) |
+         ((uint32_t)desc->unk_mipmapped << 26) |
+         ((uint32_t)desc->compressed << 27) |
+         ((uint32_t)desc->mode << 28),
+   };
+   memcpy(descriptor, words, sizeof(words));
+
+   uint64_t address = desc->address >> 4;
+   if (desc->layout == AGX_LAYOUT_LINEAR) {
+      uint32_t stride_q =
+         desc->linear_stride_B >= 16 ? (desc->linear_stride_B - 16) >> 4 : 0;
+      address |= (uint64_t)stride_q << 46;
+   } else {
+      if (array || desc->dimension == AGX_TEXTURE_DIMENSION_3D)
+         address |= (uint64_t)(desc->depth - 1) << 46;
+      address |= (uint64_t)desc->page_aligned_layers << 62;
    }
-   address |= (uint64_t)(tex.unk_mipmapped || tex.compressed) << 63;
-   address |= (uint64_t)tex.srgb << 44;
-   address |= (uint64_t)tex.srgb_2_channel << 45;
+   address |= (uint64_t)(desc->unk_mipmapped || desc->compressed) << 63;
+   address |= (uint64_t)desc->srgb << 44;
+   address |= (uint64_t)desc->srgb_2_channel << 45;
    memcpy(descriptor + 8, &address, sizeof(address));
-   if (tex.compressed) {
-      uint64_t metadata = tex.acceleration_buffer >> 4;
+
+   if (desc->compressed) {
+      uint64_t metadata = desc->acceleration_buffer >> 4;
       memcpy(descriptor + 16, &metadata, sizeof(metadata));
    }
-   descriptor[21] |= tex.first_level << 4;
-   descriptor[22] = tex.last_level;
+   descriptor[21] |= desc->first_level << 4;
+   descriptor[22] = desc->last_level;
    return true;
 }
 
 bool
-agx_apple9_pack_sampler_state(void *out, const struct AGX_SAMPLER *state)
+agx_apple9_pack_sampler(void *out, const struct agx_apple9_sampler_desc *desc,
+                        const uint32_t *border)
 {
-   const struct AGX_SAMPLER sampler = *state;
-   if (sampler.magnify > AGX_FILTER_LINEAR ||
-       sampler.minify > AGX_FILTER_LINEAR || sampler.mip_filter > AGX_MIP_FILTER_LINEAR ||
-       sampler.wrap_s > AGX_WRAP_MIRRORED_CLAMP_TO_EDGE ||
-       sampler.wrap_t > AGX_WRAP_MIRRORED_CLAMP_TO_EDGE ||
-       sampler.wrap_r > AGX_WRAP_MIRRORED_CLAMP_TO_EDGE ||
-       sampler.border_colour == AGX_BORDER_COLOUR_CUSTOM ||
-       sampler.pixel_coordinates)
+   if (desc->magnify > AGX_FILTER_LINEAR || desc->minify > AGX_FILTER_LINEAR ||
+       desc->mip_filter > AGX_MIP_FILTER_LINEAR ||
+       desc->wrap_s > AGX_WRAP_MIRRORED_CLAMP_TO_EDGE ||
+       desc->wrap_t > AGX_WRAP_MIRRORED_CLAMP_TO_EDGE ||
+       desc->wrap_r > AGX_WRAP_MIRRORED_CLAMP_TO_EDGE)
       return false;
 
-   const unsigned wrap[] = {
-      PIPE_TEX_WRAP_CLAMP_TO_EDGE, PIPE_TEX_WRAP_REPEAT,
-      PIPE_TEX_WRAP_MIRROR_REPEAT, PIPE_TEX_WRAP_CLAMP_TO_BORDER,
-      PIPE_TEX_WRAP_CLAMP, PIPE_TEX_WRAP_MIRROR_CLAMP_TO_EDGE,
+   unsigned anisotropy = util_logbase2(
+      util_next_power_of_two(CLAMP(desc->max_anisotropy, 1u, 16u)));
+   uint32_t max_lod = agx_pack_lod(desc->max_lod);
+   uint32_t min_lod = MIN2(agx_pack_lod(desc->min_lod), max_lod);
+
+   uint32_t words[2] = {
+      min_lod | (max_lod << 10) | (anisotropy << 20) |
+         ((uint32_t)(desc->magnify == AGX_FILTER_LINEAR) << 23) |
+         ((uint32_t)(desc->minify == AGX_FILTER_LINEAR) << 25) |
+         ((uint32_t)desc->mip_filter << 27) | ((uint32_t)desc->wrap_s << 29),
+      (uint32_t)desc->wrap_t | ((uint32_t)desc->wrap_r << 3) | (1u << 7) |
+         (7u << 8) | ((uint32_t)desc->border_colour << 29) |
+         ((uint32_t)desc->seamful_cube_maps << 31),
    };
-   memset(out, 0, AGX_APPLE9_SAMPLER_TABLE_STRIDE);
-   agx_apple9_pack_sampler(out, sampler.minify == AGX_FILTER_LINEAR,
-      sampler.magnify == AGX_FILTER_LINEAR, sampler.mip_filter,
-      sampler.minimum_lod, sampler.maximum_lod, wrap[sampler.wrap_s],
-      wrap[sampler.wrap_t], sampler.maximum_anisotropy);
-   uint32_t modes;
-   memcpy(&modes, (uint8_t *)out + 4, 4);
-   modes |= sampler.wrap_r << 3;
-   modes |= sampler.border_colour << 29;
-   modes |= (uint32_t)sampler.seamful_cube_maps << 31;
-   if (sampler.compare_enable) {
+   if (desc->compare_enable) {
       static const uint16_t comparisons[] = {
          [AGX_COMPARE_FUNC_LEQUAL] = 0x400,
          [AGX_COMPARE_FUNC_GEQUAL] = 0x480,
@@ -848,9 +804,13 @@ agx_apple9_pack_sampler_state(void *out, const struct AGX_SAMPLER *state)
          [AGX_COMPARE_FUNC_ALWAYS] = 0x700,
          [AGX_COMPARE_FUNC_NEVER] = 0x780,
       };
-      modes = (modes & ~0x780u) | comparisons[sampler.compare_func];
+      words[1] = (words[1] & ~0x780u) | comparisons[desc->compare_func];
    }
-   memcpy((uint8_t *)out + 4, &modes, 4);
+
+   memset(out, 0, AGX_APPLE9_SAMPLER_TABLE_STRIDE);
+   memcpy(out, words, sizeof(words));
+   if (desc->border_colour == AGX_BORDER_COLOUR_CUSTOM && border)
+      memcpy((uint8_t *)out + 8, border, 4 * sizeof(uint32_t));
    return true;
 }
 
@@ -860,13 +820,39 @@ agx_apple9_pack_sampler_state(void *out, const struct AGX_SAMPLER *state)
 void
 agx_apple9_pack_fetch_sampler(void *out)
 {
-   agx_apple9_pack_sampler(out, false, false, 1, 0, 14,
-                           PIPE_TEX_WRAP_CLAMP_TO_BORDER,
-                           PIPE_TEX_WRAP_CLAMP_TO_BORDER, 1);
-   uint32_t modes;
-   memcpy(&modes, (uint8_t *)out + 4, 4);
-   modes |= apple9_sampler_address(PIPE_TEX_WRAP_CLAMP_TO_BORDER) << 3;
-   memcpy((uint8_t *)out + 4, &modes, 4);
+   const struct agx_apple9_sampler_desc desc = {
+      .minify = AGX_FILTER_NEAREST,
+      .magnify = AGX_FILTER_NEAREST,
+      .mip_filter = AGX_MIP_FILTER_NEAREST,
+      .wrap_s = AGX_WRAP_CLAMP_TO_BORDER,
+      .wrap_t = AGX_WRAP_CLAMP_TO_BORDER,
+      .wrap_r = AGX_WRAP_CLAMP_TO_BORDER,
+      .min_lod = 0.0f,
+      .max_lod = 14.0f,
+      .max_anisotropy = 1,
+   };
+   bool ok = agx_apple9_pack_sampler(out, &desc, NULL);
+   assert(ok);
+   (void)ok;
+}
+
+void
+agx_apple9_pack_reload_sampler(void *out)
+{
+   const struct agx_apple9_sampler_desc desc = {
+      .minify = AGX_FILTER_NEAREST,
+      .magnify = AGX_FILTER_NEAREST,
+      .mip_filter = AGX_MIP_FILTER_NEAREST,
+      .wrap_s = AGX_WRAP_CLAMP_TO_EDGE,
+      .wrap_t = AGX_WRAP_CLAMP_TO_EDGE,
+      .wrap_r = AGX_WRAP_CLAMP_TO_EDGE,
+      .min_lod = 0.0f,
+      .max_lod = 14.0f,
+      .max_anisotropy = 1,
+   };
+   bool ok = agx_apple9_pack_sampler(out, &desc, NULL);
+   assert(ok);
+   (void)ok;
 }
 
 #define APPLE9_CF_BINDINGS_SIZE AGX_APPLE9_CF_BINDINGS_SIZE
@@ -1965,21 +1951,9 @@ agx_apple9_link_render_pipeline(
    const struct agx_apple9_render_stage *vertex,
    const struct agx_apple9_render_stage *fragment)
 {
-   return agx_apple9_link_render_pipeline_with_prolog(pipeline, NULL, vertex,
-                                                      fragment);
-}
-
-bool
-agx_apple9_link_render_pipeline_with_prolog(
-   struct agx_apple9_render_pipeline *pipeline,
-   const struct agx_apple9_render_stage *vertex_prolog,
-   const struct agx_apple9_render_stage *vertex,
-   const struct agx_apple9_render_stage *fragment)
-{
    if (!pipeline || !vertex || !fragment || !vertex->binary ||
        !vertex->binary_size || !fragment->binary || !fragment->binary_size ||
-       vertex->binary_size > UINT32_MAX || fragment->binary_size > UINT32_MAX ||
-       (vertex_prolog && (vertex_prolog->binary || vertex_prolog->binary_size)))
+       vertex->binary_size > UINT32_MAX || fragment->binary_size > UINT32_MAX)
       return false;
 
    /*

@@ -23,7 +23,7 @@
 #include "agx_bg_eot.h"
 #include "agx_bo.h"
 #include "agx_device.h"
-#include "agx_pack.h"
+#include "agx_hw.h"
 #include "hk_cmd_buffer.h"
 #include "hk_device.h"
 #include "hk_feedback.h"
@@ -286,10 +286,7 @@ hk_fill_vdm_command(struct hk_device *dev, struct hk_cs *cs,
       c->flags |= DRM_ASAHI_RENDER_FEW_PRIMITIVES;
    }
 
-   agx_pack(&c->ppp_ctrl, CR_PPP_CONTROL, cfg) {
-      cfg.enable_w_clamp = true;
-      cfg.fixed_point_format = 1;
-   }
+   c->ppp_ctrl = agx_pack_cr_ppp_control(false, true, false, 1);
 
    c->width_px = cs->cr.width;
    c->height_px = cs->cr.height;
@@ -300,10 +297,8 @@ hk_fill_vdm_command(struct hk_device *dev, struct hk_cs *cs,
    static_assert(sizeof(c->zls_ctrl) == sizeof(cs->cr.zls_control));
    memcpy(&c->zls_ctrl, &cs->cr.zls_control, sizeof(cs->cr.zls_control));
 
-   agx_pack(&c->isp_zls_pixels, CR_ISP_ZLS_PIXELS, cfg) {
-      cfg.x = cs->cr.zls_width;
-      cfg.y = cs->cr.zls_height;
-   }
+   c->isp_zls_pixels =
+      agx_pack_cr_isp_zls_pixels(cs->cr.zls_width, cs->cr.zls_height);
 
    c->depth.base = cs->cr.depth.buffer;
    c->depth.stride = cs->cr.depth.stride;
@@ -709,14 +704,10 @@ hk_flush_bind(struct hk_bind_builder *b)
          uint64_t page_in_layer = target_page % layer_stride_page;
          unsigned idx = ail_page_to_sparse_index_el(layout, z, page_in_layer);
 
-         agx_pack(map + idx, SPARSE_BLOCK, cfg) {
-            cfg.enabled = b->mem != NULL;
-            cfg.unknown = cfg.enabled;
-
-            if (cfg.enabled) {
-               cfg.address = va_addr + (offs_page * AIL_PAGESIZE);
-            }
-         }
+         bool enabled = b->mem != NULL;
+         map[idx] = agx_pack_sparse_block(
+            enabled ? va_addr + (offs_page * AIL_PAGESIZE) : 0, enabled,
+            enabled);
       }
    }
 

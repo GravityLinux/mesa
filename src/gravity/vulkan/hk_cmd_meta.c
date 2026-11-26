@@ -9,7 +9,7 @@
 #include "util/format/u_formats.h"
 #include "util/u_math.h"
 #include "vulkan/vulkan_core.h"
-#include "agx_pack.h"
+#include "agx_hw.h"
 #include "hk_buffer.h"
 #include "hk_cmd_buffer.h"
 #include "hk_device.h"

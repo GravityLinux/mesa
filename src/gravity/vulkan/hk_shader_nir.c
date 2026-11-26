@@ -16,7 +16,7 @@
 
 #include "poly/nir/poly_nir.h"
 #include "poly/geometry.h"
-#include "pipe/p_defines.h"
+#include "gallium/include/pipe/p_defines.h"
 #include "agx_debug.h"
 #include "hk_apple9_polygon_points.h"
 #include "gravity/compiler/agx_compile_apple9.h"
@@ -4175,10 +4175,6 @@ hk_lower_nir(struct hk_device *dev, nir_shader *nir,
             nir_metadata_control_flow, NULL);
    bool lower_images_global = false;
    NIR_PASS(lower_images_global, nir, agx_nir_lower_images);
-   /* Sampled views' queries (AGX_TEXTURE_FLAG_METADATA_QUERY) are answered
-    * from texture metadata by the Apple9 backend; uniform texel buffers use
-    * agx_nir_lower_texture_queries on their prefix. */
-   NIR_PASS(_, nir, agx_nir_lower_texture_queries);
 
    /* Keep radians until Apple9 range reduction. The common preprocessor
     * otherwise replaces sine/cosine with the older fsin_agx operation. */

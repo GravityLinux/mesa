@@ -3,7 +3,7 @@
 #include <gtest/gtest.h>
 
 #include "agx_border.h"
-#include "agx_pack.h"
+#include "agx_hw.h"
 #include "util/format/u_format.h"
 
 TEST(Border, AstcLdrChannels)
@@ -21,11 +21,10 @@ TEST(Border, AstcLdrChannels)
       SCOPED_TRACE(desc->name);
       struct agx_border_packed packed;
       agx_pack_border(&packed, rgba, format);
-      agx_unpack(stderr, &packed, BORDER, border);
-      EXPECT_EQ(border.channel_0, 512u);
-      EXPECT_EQ(border.channel_1, 1024u);
-      EXPECT_EQ(border.channel_2, 2048u);
-      EXPECT_EQ(border.channel_3,
+      EXPECT_EQ(packed.opaque[0], 512u);
+      EXPECT_EQ(packed.opaque[1], 1024u);
+      EXPECT_EQ(packed.opaque[2], 2048u);
+      EXPECT_EQ(packed.opaque[3],
                 desc->colorspace == UTIL_FORMAT_COLORSPACE_SRGB ? 255u : 4095u);
    }
 }
@@ -52,11 +51,10 @@ TEST(Border, FormatChannelOrder)
       SCOPED_TRACE(c.format);
       struct agx_border_packed packed;
       agx_pack_border(&packed, rgba, c.format);
-      agx_unpack(stderr, &packed, BORDER, border);
-      EXPECT_EQ(border.channel_0, c.memory_channels[0]);
-      EXPECT_EQ(border.channel_1, c.memory_channels[1]);
-      EXPECT_EQ(border.channel_2, c.memory_channels[2]);
-      EXPECT_EQ(border.channel_3, c.memory_channels[3]);
+      EXPECT_EQ(packed.opaque[0], c.memory_channels[0]);
+      EXPECT_EQ(packed.opaque[1], c.memory_channels[1]);
+      EXPECT_EQ(packed.opaque[2], c.memory_channels[2]);
+      EXPECT_EQ(packed.opaque[3], c.memory_channels[3]);
    }
 }
 
@@ -71,15 +69,11 @@ TEST(Border, StencilReadsRed)
       SCOPED_TRACE(format);
       struct agx_border_packed packed;
       agx_pack_border(&packed, rgba, format);
-      agx_unpack(stderr, &packed, BORDER, border);
       const struct util_format_description *desc =
          util_format_description(format);
       for (unsigned i = 0; i < 4; ++i) {
-         if (desc->swizzle[i] <= PIPE_SWIZZLE_W) {
-            uint32_t ch[] = {border.channel_0, border.channel_1,
-                             border.channel_2, border.channel_3};
-            EXPECT_EQ(ch[desc->swizzle[i]], 173u);
-         }
+         if (desc->swizzle[i] <= PIPE_SWIZZLE_W)
+            EXPECT_EQ(packed.opaque[desc->swizzle[i]], 173u);
       }
    }
 }
@@ -89,7 +83,6 @@ TEST(Border, ReplicatedChannelUsesFirstComponent)
    const uint32_t rgba[] = {fui(0.2f), fui(0.4f), fui(0.6f), fui(0.8f)};
    struct agx_border_packed packed;
    agx_pack_border(&packed, rgba, PIPE_FORMAT_L8A8_UNORM);
-   agx_unpack(stderr, &packed, BORDER, border);
-   EXPECT_EQ(border.channel_0, 51u);
-   EXPECT_EQ(border.channel_1, 204u);
+   EXPECT_EQ(packed.opaque[0], 51u);
+   EXPECT_EQ(packed.opaque[1], 204u);
 }

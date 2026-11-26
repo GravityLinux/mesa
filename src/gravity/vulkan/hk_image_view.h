@@ -8,7 +8,7 @@
 #pragma once
 
 #include "agx_apple9_layout.h"
-#include "agx_pack.h"
+#include "agx_hw.h"
 #include "hk_descriptor_memory.h"
 #include "hk_descriptor_set.h"
 #include "hk_private.h"
@@ -43,7 +43,6 @@ struct hk_image_view {
        * since image memory can be bound after creating a view. */
       struct hk_apple9_image_part apple9_sampled, apple9_ia;
    } planes[3];
-   struct agx_pbe_packed apple9_eot[2]; /* single layer, layered */
    struct hk_apple9_storage_descriptor apple9_storage;
 };
 

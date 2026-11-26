@@ -116,7 +116,8 @@ check_view(struct hk_device *dev, VkFormat format, unsigned samples,
       .arrayLayers = layers + 1,
       .samples = samples,
       .tiling = linear ? VK_IMAGE_TILING_LINEAR : VK_IMAGE_TILING_OPTIMAL,
-      .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+      .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+               ((linear && layers > 1) ? 0 : VK_IMAGE_USAGE_SAMPLED_BIT),
    };
    struct hk_image image = {0};
    vk_image_init(&dev->vk, &image.vk, &ci);

@@ -5,7 +5,6 @@
 #include "gravity/lib/agx_abi.h"
 #include "compiler/libcl/libcl_vk.h"
 #include "poly/geometry.h"
-#include "agx_pack.h"
 #include "libagx_dgc.h"
 
 /* Convert the XFB byte counter on the GPU so that the ordinary indirect

@@ -13,8 +13,8 @@
 #include "util/format/u_formats.h"
 
 #include "agx_helpers.h"
+#include "agx_hw.h"
 #include "agx_nir_texture.h"
-#include "agx_pack.h"
 #include "hk_buffer.h"
 #include "hk_device.h"
 #include "hk_entrypoints.h"
@@ -72,12 +72,11 @@ hk_get_buffer_format_features(struct hk_physical_device *pdev,
 void
 hk_pack_texel_buffer(struct hk_device *dev, enum pipe_format format,
                      uint64_t ro_addr, uint64_t rw_addr, uint32_t elements,
-                     uint64_t residency, struct agx_texture_packed *tex,
-                     struct agx_pbe_packed *pbe,
-                     struct hk_apple9_texel_metadata *m,
+                     uint64_t residency, struct hk_apple9_texel_metadata *m,
                      uint8_t *apple9_texture, uint8_t *apple9_pbe,
                      uint32_t *apple9_store)
 {
+   (void)dev;
    const struct util_format_description *desc = util_format_description(format);
 
    uint8_t format_swizzle[4] = {
@@ -104,8 +103,6 @@ hk_pack_texel_buffer(struct hk_device *dev, enum pipe_format format,
        * read directly via 3x32-bit global loads using metadata.{base,elements,size_B},
        * so any 4-byte-aligned offset (including non-multiple-of-12 sub-16B tails)
        * is valid without packing a native 2D texture or PBE descriptor. */
-      agx_set_null_texture(tex);
-      agx_set_null_pbe(pbe);
       agx_apple9_set_null_texture(apple9_texture);
       if (apple9_pbe) {
          agx_apple9_set_null_pbe(apple9_pbe);
@@ -120,9 +117,6 @@ hk_pack_texel_buffer(struct hk_device *dev, enum pipe_format format,
 
    /* Decompose the offset into a multiple of 16-bytes (which we can include in
     * the address) and an extra texel-aligned tail offset of up to 15 bytes.
-    *
-    * This lets us offset partially in the shader instead, getting
-    * around alignment restrictions on the base address pointer.
     */
    uint64_t rw_base = rw_addr & ~0xfull;
    uint64_t ro_base = ro_addr & ~0xfull;
@@ -131,88 +125,45 @@ hk_pack_texel_buffer(struct hk_device *dev, enum pipe_format format,
    uint32_t tail_offset_el = tail_offset_B / bs;
    assert(tail_offset_el * bs == tail_offset_B && "must be texel aligned");
 
-   (void)dev;
-   struct AGX_TEXTURE texture = {AGX_TEXTURE_header};
-   texture.dimension = AGX_TEXTURE_DIMENSION_2D;
-   texture.layout = AGX_LAYOUT_LINEAR;
-   texture.channels = ail_pixel_format[format].channels;
-   texture.type = ail_pixel_format[format].type;
-   texture.swizzle_r = agx_channel_from_pipe(format_swizzle[0]);
-   texture.swizzle_g = agx_channel_from_pipe(format_swizzle[1]);
-   texture.swizzle_b = agx_channel_from_pipe(format_swizzle[2]);
-   texture.swizzle_a = agx_channel_from_pipe(format_swizzle[3]);
+   uint64_t rows =
+      DIV_ROUND_UP((uint64_t)elements + tail_offset_el, AGX_TEXTURE_BUFFER_WIDTH);
+   bool srgb = desc->colorspace == UTIL_FORMAT_COLORSPACE_SRGB;
 
-   texture.width = AGX_TEXTURE_BUFFER_WIDTH;
-   texture.height = MAX2(DIV_ROUND_UP(elements + tail_offset_el, texture.width), 1);
-   texture.first_level = texture.last_level = 0;
+   struct agx_apple9_texture_desc tex_desc = {
+      .dimension = AGX_TEXTURE_DIMENSION_2D,
+      .layout = AGX_LAYOUT_LINEAR,
+      .channels = ail_pixel_format[format].channels,
+      .type = ail_pixel_format[format].type,
+      .swizzle =
+         {
+            agx_channel_from_pipe(format_swizzle[0]),
+            agx_channel_from_pipe(format_swizzle[1]),
+            agx_channel_from_pipe(format_swizzle[2]),
+            agx_channel_from_pipe(format_swizzle[3]),
+         },
+      .width = AGX_TEXTURE_BUFFER_WIDTH,
+      .height = MAX2(rows, 1),
+      .depth = 1,
+      .samples = 1,
+      .address = ro_base,
+      .linear_stride_B = AGX_TEXTURE_BUFFER_WIDTH * bs,
+      .srgb = srgb,
+      .srgb_2_channel = srgb && util_format_colormask(desc) == 0x3,
+   };
 
-   texture.address = ro_base;
-   texture.buffer_size_sw = elements;
-   texture.buffer_offset_sw = tail_offset_el;
-
-   texture.srgb = (desc->colorspace == UTIL_FORMAT_COLORSPACE_SRGB);
-   texture.srgb_2_channel = texture.srgb && util_format_colormask(desc) == 0x3;
-
-   texture.depth = 1;
-   texture.stride = (texture.width * util_format_get_blocksize(format)) - 16;
-
-   bool packed = agx_apple9_pack_texture(apple9_texture, &texture);
+   bool packed = agx_apple9_pack_texture(apple9_texture, &tex_desc);
    assert(packed);
    (void)packed;
-   /* The common prefix is software query state on G16. Storage accesses
-    * use the full address in apple9 metadata, not a legacy PBE pointer.
-    */
-   texture.address = 0;
-   agx_pack(tex, TEXTURE, cfg) {
-      cfg = texture;
-   }
-
-   agx_pack(pbe, PBE, cfg) {
-      cfg.dimension = AGX_TEXTURE_DIMENSION_2D;
-      cfg.layout = AGX_LAYOUT_LINEAR;
-      cfg.channels = ail_pixel_format[format].channels;
-      cfg.type = ail_pixel_format[format].type;
-      cfg.srgb = util_format_is_srgb(format);
-
-      assert(desc->nr_channels >= 1 && desc->nr_channels <= 4);
-
-      for (unsigned i = 0; i < desc->nr_channels; ++i) {
-         if (desc->swizzle[i] == 0)
-            cfg.swizzle_r = i;
-         else if (desc->swizzle[i] == 1)
-            cfg.swizzle_g = i;
-         else if (desc->swizzle[i] == 2)
-            cfg.swizzle_b = i;
-         else if (desc->swizzle[i] == 3)
-            cfg.swizzle_a = i;
-      }
-
-      cfg.buffer = 0;
-      cfg.buffer_offset_sw = tail_offset_el;
-
-      cfg.width = AGX_TEXTURE_BUFFER_WIDTH;
-      cfg.height = DIV_ROUND_UP(elements, cfg.width);
-      cfg.level = 0;
-      cfg.stride = (cfg.width * util_format_get_blocksize(format)) - 4;
-      cfg.layers = 1;
-      cfg.levels = 1;
-   };
 
    m->base = rw_addr;
    m->elements = elements;
-   m->size_B = util_format_get_blocksize(format);
+   m->size_B = bs;
    m->residency = residency;
 
    /* Native storage writes see the buffer as a linear 2D image 16384 texels
     * wide from the 16-byte aligned base, element e + tail at
-    * ((e + tail) % 16384, (e + tail) / 16384), as Metal's buffer textures.
-    * Stores bound the element index against the view first, so rows past
-    * the buffer are never written. Sparse residency buffers check
-    * buf_residency before issuing PBE stores. */
+    * ((e + tail) % 16384, (e + tail) / 16384). */
    if (apple9_pbe) {
-      unsigned bs = util_format_get_blocksize(format);
-      uint64_t rows = DIV_ROUND_UP((uint64_t)elements + tail_offset_el,
-                                   AGX_TEXTURE_BUFFER_WIDTH);
       bool ok = hk_apple9_native_store_format(format) &&
                 rows <= AGX_TEXTURE_BUFFER_MAX_HEIGHT;
       if (ok) {
@@ -223,8 +174,8 @@ hk_pack_texel_buffer(struct hk_device *dev, enum pipe_format format,
             .tiling = AIL_TILING_LINEAR, .format = format,
             .linear_stride_B = AGX_TEXTURE_BUFFER_WIDTH * bs,
          };
-         ok = agx_apple9_translate_pbe(apple9_pbe, pbe, format, &layout, rw_base,
-                                       0, 1, false, AGX_TEXTURE_DIMENSION_2D);
+         ok = agx_apple9_pack_pbe(apple9_pbe, format, &layout, rw_base, 0,
+                                  0, 1, false, AGX_TEXTURE_DIMENSION_2D);
       }
       if (!ok)
          agx_apple9_set_null_pbe(apple9_pbe);
@@ -250,8 +201,7 @@ hk_CreateBufferView(VkDevice _device, const VkBufferViewCreateInfo *pCreateInfo,
                         hk_buffer_address_ro(buffer, view->vk.offset),
                         hk_buffer_address_rw(buffer, view->vk.offset),
                         view->vk.elements, hk_buffer_apple9_residency(buffer),
-                        &view->tex, &view->pbe, &view->apple9,
-                        view->apple9_texture, view->apple9_pbe,
+                        &view->apple9, view->apple9_texture, view->apple9_pbe,
                         &view->apple9_store);
 
    *pBufferView = hk_buffer_view_to_handle(view);

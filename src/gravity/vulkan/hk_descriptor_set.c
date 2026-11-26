@@ -155,10 +155,8 @@ hk_apple9_pack_sampled_image(struct hk_device *dev, void *out,
                           : view->planes[p].apple9_sampled;
          } else {
             *part = (struct hk_apple9_image_part){0};
-            struct agx_texture_packed null;
-            agx_set_null_texture(&null);
             agx_apple9_set_null_texture(part->texture);
-            hk_apple9_texture_info(part->texture_info, &null);
+            hk_apple9_set_null_texture_info(part->texture_info);
          }
          dst += sizeof(*part);
       }
@@ -239,7 +237,7 @@ hk_pack_storage_image(struct hk_device *dev, void *out,
       hk_gpu_busy_storage_format(view->vk.format, ext->native_ok);
    } else {
       *ext = (struct hk_apple9_storage_descriptor){0};
-      agx_set_null_pbe(&ext->pbe_sw);
+      hk_apple9_set_null_storage_addr(&ext->addr);
       agx_apple9_set_null_pbe(ext->pbe);
       agx_apple9_set_null_texture(ext->texture);
    }
@@ -303,8 +301,6 @@ write_dynamic_buffer_desc(struct hk_descriptor_set *set,
 static size_t
 hk_pack_texel_buffer_desc(struct hk_device *dev, void *out,
                           VkDescriptorType type,
-                          const struct agx_texture_packed *tex,
-                          const struct agx_pbe_packed *pbe,
                           const struct hk_apple9_texel_metadata *m,
                           const uint8_t *apple9_texture,
                           const uint8_t *apple9_pbe, uint32_t apple9_store)
@@ -312,20 +308,17 @@ hk_pack_texel_buffer_desc(struct hk_device *dev, void *out,
    /* G16 uniform texel buffers carry load metadata, also in mutable bindings. */
    if (type == VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER) {
       struct hk_apple9_texel_descriptor desc = {};
-      if (tex) {
-         desc.tex = *tex;
+      if (m) {
          desc.metadata = *m;
          memcpy(desc.texture, apple9_texture, sizeof(desc.texture));
       } else {
-         agx_set_null_texture(&desc.tex);
          agx_apple9_set_null_texture(desc.texture);
       }
       memcpy(out, &desc, sizeof(desc));
       return sizeof(desc);
    } else {
       struct hk_apple9_storage_descriptor desc = {};
-      if (tex) {
-         desc.pbe_sw = *pbe;
+      if (m) {
          desc.native_ok = apple9_store;
          desc.size_B = m->size_B;
          desc.buf.elements = m->elements;
@@ -334,7 +327,7 @@ hk_pack_texel_buffer_desc(struct hk_device *dev, void *out,
          memcpy(desc.pbe, apple9_pbe, sizeof(desc.pbe));
          memcpy(desc.texture, apple9_texture, sizeof(desc.texture));
       } else {
-         agx_set_null_pbe(&desc.pbe_sw);
+         hk_apple9_set_null_storage_addr(&desc.addr);
          agx_apple9_set_null_pbe(desc.pbe);
          agx_apple9_set_null_texture(desc.texture);
       }
@@ -352,9 +345,9 @@ write_buffer_view_desc(struct hk_descriptor_set *set,
    struct hk_device *dev = (struct hk_device *)set->layout->vk.base.device;
    uint8_t out[HK_MAX_DESCRIPTOR_SIZE];
    size_t size = hk_pack_texel_buffer_desc(
-      dev, out, type, view ? &view->tex : NULL, view ? &view->pbe : NULL,
-      view ? &view->apple9 : NULL, view ? view->apple9_texture : NULL,
-      view ? view->apple9_pbe : NULL, view ? view->apple9_store : 0);
+      dev, out, type, view ? &view->apple9 : NULL,
+      view ? view->apple9_texture : NULL, view ? view->apple9_pbe : NULL,
+      view ? view->apple9_store : 0);
    write_desc(set, binding, elem, out, size);
    hk_descriptor_set_note_image(set, binding, elem, 0);
 }
@@ -1153,8 +1146,6 @@ hk_get_texel_buffer_descriptor(struct hk_device *dev, VkDescriptorType type,
    uint8_t out[HK_MAX_DESCRIPTOR_SIZE];
    size_t size;
    if (info && info->address) {
-      struct agx_texture_packed tex;
-      struct agx_pbe_packed pbe;
       struct hk_apple9_texel_metadata m = {0};
       uint8_t texture[AGX_APPLE9_TEXTURE_TABLE_STRIDE] = {0};
       uint8_t native[AGX_APPLE9_TEXTURE_TABLE_STRIDE] = {0};
@@ -1166,12 +1157,11 @@ hk_get_texel_buffer_descriptor(struct hk_device *dev, VkDescriptorType type,
                                                     info->range)
          : 0;
       hk_pack_texel_buffer(dev, format, info->address, info->address, elements,
-                           residency, &tex, &pbe, &m, texture, native, &store);
-      size = hk_pack_texel_buffer_desc(dev, out, type, &tex, &pbe, &m, texture,
-                                       native, store);
+                           residency, &m, texture, native, &store);
+      size = hk_pack_texel_buffer_desc(dev, out, type, &m, texture, native,
+                                       store);
    } else {
-      size = hk_pack_texel_buffer_desc(dev, out, type, NULL, NULL, NULL, NULL,
-                                       NULL, 0);
+      size = hk_pack_texel_buffer_desc(dev, out, type, NULL, NULL, NULL, 0);
    }
    hk_store_descriptor(dst, data_size, out, size);
 }

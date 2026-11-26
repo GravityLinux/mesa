@@ -17,7 +17,7 @@
 #include "agx_bo.h"
 #include "agx_helpers.h"
 #include "agx_linker.h"
-#include "agx_pack.h"
+#include "agx_hw.h"
 #include "agx_tilebuffer.h"
 #include "libagx_dgc.h"
 #include "shader_enums.h"

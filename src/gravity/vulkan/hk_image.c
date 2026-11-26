@@ -418,26 +418,31 @@ hk_GetPhysicalDeviceImageFormatProperties2(
        pImageFormatInfo->type != VK_IMAGE_TYPE_2D)
       return VK_ERROR_FORMAT_NOT_SUPPORTED;
 
+   const VkPhysicalDeviceImageDrmFormatModifierInfoEXT *mod_info =
+      pImageFormatInfo->tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT
+         ? vk_find_struct_const(
+              pImageFormatInfo->pNext,
+              PHYSICAL_DEVICE_IMAGE_DRM_FORMAT_MODIFIER_INFO_EXT)
+         : NULL;
+   const bool linear_tiling =
+      pImageFormatInfo->tiling == VK_IMAGE_TILING_LINEAR ||
+      (mod_info && mod_info->drmFormatModifier == DRM_FORMAT_MOD_LINEAR);
+
    /* A compressed modifier is a promise of a compressed layout. Image creation
     * cannot honour it for usage or flags that rule compression out, such as
     * storage or incompatible mutable formats, so do not advertise it there.
     */
-   if (pImageFormatInfo->tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT) {
-      const VkPhysicalDeviceImageDrmFormatModifierInfoEXT *mod_info =
-         vk_find_struct_const(pImageFormatInfo->pNext,
-                              PHYSICAL_DEVICE_IMAGE_DRM_FORMAT_MODIFIER_INFO_EXT);
-      if (mod_info &&
-          mod_info->drmFormatModifier == DRM_FORMAT_MOD_APPLE_GPU_TILED_COMPRESSED) {
-         unsigned planes = vk_format_get_plane_count(pImageFormatInfo->format);
-         for (unsigned plane = 0; plane < planes; ++plane) {
-            if (!hk_can_use_compressed_modifier(&pdev->dev,
-                                                pImageFormatInfo->format, plane,
-                                                64, 64, 1,
-                                                pImageFormatInfo->flags,
-                                                pImageFormatInfo->usage,
-                                                pImageFormatInfo->pNext))
-               return VK_ERROR_FORMAT_NOT_SUPPORTED;
-         }
+   if (mod_info &&
+       mod_info->drmFormatModifier == DRM_FORMAT_MOD_APPLE_GPU_TILED_COMPRESSED) {
+      unsigned planes = vk_format_get_plane_count(pImageFormatInfo->format);
+      for (unsigned plane = 0; plane < planes; ++plane) {
+         if (!hk_can_use_compressed_modifier(&pdev->dev,
+                                             pImageFormatInfo->format, plane,
+                                             64, 64, 1,
+                                             pImageFormatInfo->flags,
+                                             pImageFormatInfo->usage,
+                                             pImageFormatInfo->pNext))
+            return VK_ERROR_FORMAT_NOT_SUPPORTED;
       }
    }
 
@@ -461,8 +466,7 @@ hk_GetPhysicalDeviceImageFormatProperties2(
       return VK_ERROR_FORMAT_NOT_SUPPORTED;
 
    if (pImageFormatInfo->flags & VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT &&
-       (pImageFormatInfo->type == VK_IMAGE_TYPE_1D ||
-        pImageFormatInfo->tiling == VK_IMAGE_TILING_LINEAR))
+       (pImageFormatInfo->type == VK_IMAGE_TYPE_1D || linear_tiling))
       return VK_ERROR_FORMAT_NOT_SUPPORTED;
 
    /* VUID-VkImageCreateInfo-imageType-00971: 3D sparse residency requires
@@ -535,12 +539,12 @@ hk_GetPhysicalDeviceImageFormatProperties2(
    default:
       UNREACHABLE("Invalid image type");
    }
-   if (pImageFormatInfo->tiling == VK_IMAGE_TILING_LINEAR)
+   if (linear_tiling)
       maxArraySize = 1;
 
    assert(util_is_power_of_two_nonzero(max_dim));
    uint32_t maxMipLevels = util_logbase2(max_dim) + 1;
-   if (ycbcr_info != NULL || pImageFormatInfo->tiling == VK_IMAGE_TILING_LINEAR)
+   if (ycbcr_info != NULL || linear_tiling)
       maxMipLevels = 1;
 
    VkSampleCountFlags sampleCounts = VK_SAMPLE_COUNT_1_BIT;
@@ -1018,10 +1022,28 @@ hk_image_init(struct hk_device *dev, struct hk_image *image,
       const uint8_t height_scale =
          ycbcr_info ? ycbcr_info->planes[plane].denominator_scales[1] : 1;
 
+      const enum pipe_format pfmt = hk_format_to_pipe_format(format);
+      const uint32_t width_px = pCreateInfo->extent.width / width_scale;
+      const uint32_t height_px = pCreateInfo->extent.height / height_scale;
+
       uint32_t linear_stride_B = 0;
       if (mod_explicit_info &&
-          image->vk.drm_format_mod == DRM_FORMAT_MOD_LINEAR)
-         linear_stride_B = mod_explicit_info->pPlaneLayouts[plane].rowPitch;
+          image->vk.drm_format_mod == DRM_FORMAT_MOD_LINEAR &&
+          plane < mod_explicit_info->drmFormatModifierPlaneCount) {
+         uint64_t row_pitch = mod_explicit_info->pPlaneLayouts[plane].rowPitch;
+         uint64_t min_stride =
+            (uint64_t)util_format_get_nblocksx(pfmt, width_px) *
+            util_format_get_blocksize(pfmt);
+         uint64_t max_stride =
+            (image->vk.usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                                VK_IMAGE_USAGE_STORAGE_BIT))
+               ? AGX_APPLE9_MAX_LINEAR_STRIDE
+               : AGX_APPLE9_MAX_TEXTURE_LINEAR_STRIDE;
+         if ((row_pitch % 16) || row_pitch < min_stride ||
+             row_pitch > max_stride)
+            return VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT;
+         linear_stride_B = row_pitch;
+      }
 
       bool compressed =
          hk_map_compression(dev, pCreateInfo, plane, image->vk.drm_format_mod);
@@ -1030,12 +1052,12 @@ hk_image_init(struct hk_device *dev, struct hk_image *image,
          .tiling = hk_map_tiling(dev, pCreateInfo, image->vk.drm_format_mod),
          .compressed = compressed,
          .mipmapped_z = pCreateInfo->imageType == VK_IMAGE_TYPE_3D,
-         .format = hk_format_to_pipe_format(format),
+         .format = pfmt,
 
          .linear_stride_B = linear_stride_B,
 
-         .width_px = pCreateInfo->extent.width / width_scale,
-         .height_px = pCreateInfo->extent.height / height_scale,
+         .width_px = width_px,
+         .height_px = height_px,
          .depth_px = MAX2(pCreateInfo->extent.depth, pCreateInfo->arrayLayers),
 
          .levels = pCreateInfo->mipLevels,

@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: MIT
  */
 
-#include "agx_pack.h"
+#include "agx_hw.h"
 #include "agx_apple9.h"
 
 #include <gtest/gtest.h>
@@ -28,22 +28,10 @@ const struct {
    {INFINITY, 0x380, true},
 };
 
-const struct {
-   uint32_t group_size;
-   uint32_t length;
-   uint32_t value;
-   uint32_t encoded;
-} group_cases[] = {
-   /* Groups of 16 in a 4-bit word */
-   {16, 4, 0, 0x1},   {16, 4, 1, 0x1},   {16, 4, 16, 0x1},  {16, 4, 17, 0x2},
-   {16, 4, 31, 0x2},  {16, 4, 32, 0x2},  {16, 4, 33, 0x3},  {16, 4, 239, 0xF},
-   {16, 4, 240, 0xF}, {16, 4, 241, 0x0}, {16, 4, 255, 0x0}, {16, 4, 256, 0x0},
-};
-
 TEST(LODClamp, Encode)
 {
    for (unsigned i = 0; i < ARRAY_SIZE(lod_cases); ++i)
-      ASSERT_EQ(__gen_pack_lod(lod_cases[i].f, 0, 9), lod_cases[i].encoded);
+      ASSERT_EQ(agx_pack_lod(lod_cases[i].f), lod_cases[i].encoded);
 }
 
 TEST(LODClamp, Decode)
@@ -52,50 +40,22 @@ TEST(LODClamp, Decode)
       if (lod_cases[i].inexact)
          continue;
 
-      uint32_t cl;
-      memcpy(&cl, &lod_cases[i].encoded, sizeof(lod_cases[i].encoded));
-
-      ASSERT_EQ(__gen_unpack_lod(&cl, 0, 10), lod_cases[i].f);
-   }
-}
-
-TEST(Groups, Encode)
-{
-   for (unsigned i = 0; i < ARRAY_SIZE(group_cases); ++i) {
-      ASSERT_EQ(__gen_to_groups(group_cases[i].value, group_cases[i].group_size,
-                                group_cases[i].length),
-                group_cases[i].encoded);
-   }
-}
-
-TEST(Groups, Decode)
-{
-   for (unsigned i = 0; i < ARRAY_SIZE(group_cases); ++i) {
-      unsigned expected =
-         ALIGN_POT(group_cases[i].value, group_cases[i].group_size);
-
-      /* Clamp to minimum encodable */
-      if (group_cases[i].value == 0)
-         expected = group_cases[i].group_size;
-
-      ASSERT_EQ(
-         __gen_from_groups(group_cases[i].encoded, group_cases[i].group_size,
-                           group_cases[i].length),
-         expected);
+      ASSERT_EQ(agx_unpack_lod(lod_cases[i].encoded), lod_cases[i].f);
    }
 }
 
 /* Apple9 keeps VA[47:4] below the sRGB and stride fields. Exercise each of
- * the eight address bits which cannot pass through a legacy descriptor.
+ * the eight high address bits.
  */
 TEST(Apple9Texture, FullAddressDoesNotOverlapFlagsOrStride)
 {
-   struct AGX_TEXTURE tex = {AGX_TEXTURE_header};
+   struct agx_apple9_texture_desc tex = {};
    tex.dimension = AGX_TEXTURE_DIMENSION_2D;
    tex.layout = AGX_LAYOUT_LINEAR;
    tex.width = 1024;
    tex.height = 3;
-   tex.stride = 4096 - 16;
+   tex.depth = 1;
+   tex.linear_stride_B = 4096;
    tex.srgb = true;
    tex.srgb_2_channel = true;
 
@@ -107,7 +67,7 @@ TEST(Apple9Texture, FullAddressDoesNotOverlapFlagsOrStride)
       EXPECT_EQ((address_word & ((UINT64_C(1) << 44) - 1)) << 4,
                 tex.address);
       EXPECT_EQ((address_word >> 44) & 3, 3u);
-      EXPECT_EQ(address_word >> 46, tex.stride >> 4);
+      EXPECT_EQ(address_word >> 46, (tex.linear_stride_B - 16) >> 4);
    }
    uint32_t words[AGX_APPLE9_TEXTURE_TABLE_STRIDE / 4];
    tex.address = UINT64_C(1) << 48;
@@ -118,7 +78,7 @@ TEST(Apple9Texture, FullAddressDoesNotOverlapFlagsOrStride)
 
 TEST(Apple9Texture, ThreeDimensionalDepthHasElevenBits)
 {
-   struct AGX_TEXTURE tex = {AGX_TEXTURE_header};
+   struct agx_apple9_texture_desc tex = {};
    tex.dimension = AGX_TEXTURE_DIMENSION_3D;
    tex.layout = AGX_LAYOUT_TWIDDLED;
    tex.width = tex.height = 2;
@@ -141,16 +101,17 @@ TEST(Apple9Texture, ThreeDimensionalDepthHasElevenBits)
 
 TEST(Apple9Texture, LinearR32fWithHighAddress)
 {
-   struct AGX_TEXTURE tex = {AGX_TEXTURE_header};
+   struct agx_apple9_texture_desc tex = {};
    tex.dimension = AGX_TEXTURE_DIMENSION_2D;
    tex.layout = AGX_LAYOUT_LINEAR;
    tex.channels = AGX_CHANNELS_R32;
    tex.type = AGX_TEXTURE_TYPE_FLOAT;
-   tex.swizzle_r = AGX_CHANNEL_R;
-   tex.swizzle_g = tex.swizzle_b = AGX_CHANNEL_0;
-   tex.swizzle_a = AGX_CHANNEL_1;
+   tex.swizzle[0] = AGX_CHANNEL_R;
+   tex.swizzle[1] = tex.swizzle[2] = AGX_CHANNEL_0;
+   tex.swizzle[3] = AGX_CHANNEL_1;
    tex.width = 17;
    tex.height = 9;
+   tex.depth = 1;
    tex.address = UINT64_C(0x10000018000);
    uint32_t words[8];
    ASSERT_TRUE(agx_apple9_pack_texture(words, &tex));

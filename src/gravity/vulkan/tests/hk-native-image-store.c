@@ -198,15 +198,13 @@ test_storage_native_descriptors(void)
    const uint32_t max_el = AGX_TEXTURE_BUFFER_MAX_SIZE - 16;
    const uint64_t tbuf_offsets[] = {0, 1, 15};
    for (unsigned i = 0; i < ARRAY_SIZE(tbuf_offsets); ++i) {
-      struct agx_texture_packed tex;
-      struct agx_pbe_packed pbe;
       struct hk_apple9_texel_metadata meta = {0};
       uint8_t a9_tex[AGX_APPLE9_TEXTURE_TABLE_STRIDE] = {0};
       uint8_t a9_pbe[AGX_APPLE9_TEXTURE_TABLE_STRIDE] = {0};
       uint32_t a9_store = 0;
       uint64_t addr = UINT64_C(0x2000000000) + tbuf_offsets[i];
       hk_pack_texel_buffer(dev, PIPE_FORMAT_R8_UINT, addr, addr, max_el, 0,
-                           &tex, &pbe, &meta, a9_tex, a9_pbe, &a9_store);
+                           &meta, a9_tex, a9_pbe, &a9_store);
       CHECK(memcmp(a9_tex, null_tex, sizeof(null_tex)) != 0);
       CHECK(memcmp(a9_pbe, null_pbe, sizeof(null_pbe)) != 0);
       CHECK(((a9_store >> HK_APPLE9_STORAGE_TAIL_SHIFT) &
@@ -216,15 +214,13 @@ test_storage_native_descriptors(void)
    /* RGB32 uniform texel buffer at non-multiple-of-12 sub-16B offset (24) must
     * pack cleanly without tripping texel-tail assertions. */
    {
-      struct agx_texture_packed tex;
-      struct agx_pbe_packed pbe;
       struct hk_apple9_texel_metadata meta = {0};
       uint8_t a9_tex[AGX_APPLE9_TEXTURE_TABLE_STRIDE] = {0};
       uint8_t a9_pbe[AGX_APPLE9_TEXTURE_TABLE_STRIDE] = {0};
       uint32_t a9_store = 0;
       uint64_t addr = UINT64_C(0x2000000000) + 24;
       hk_pack_texel_buffer(dev, PIPE_FORMAT_R32G32B32_FLOAT, addr, addr, 16, 0,
-                           &tex, &pbe, &meta, a9_tex, a9_pbe, &a9_store);
+                           &meta, a9_tex, a9_pbe, &a9_store);
       CHECK(meta.base == addr && meta.elements == 16 && meta.size_B == 12);
       CHECK(memcmp(a9_tex, null_tex, sizeof(null_tex)) == 0);
       CHECK(memcmp(a9_pbe, null_pbe, sizeof(null_pbe)) == 0);
@@ -278,7 +274,7 @@ int main(void)
       CHECK(!hk_apple9_native_store_format(fallback[i]));
    CHECK(sizeof(struct hk_apple9_storage_descriptor) == 128);
    CHECK(HK_APPLE9_DB_STORAGE_SIZE == 128);
-   CHECK(offsetof(struct hk_apple9_storage_descriptor, pbe_sw) == 0);
+   CHECK(offsetof(struct hk_apple9_storage_descriptor, addr) == 0);
    CHECK(offsetof(struct hk_apple9_storage_descriptor, native_ok) == 24);
    CHECK(offsetof(struct hk_apple9_storage_descriptor, extent) == 32);
    CHECK(offsetof(struct hk_apple9_storage_descriptor, buf_residency) == 48);
@@ -297,19 +293,15 @@ int main(void)
       .sample_count_sa = 1, .format = PIPE_FORMAT_R11G11B10_FLOAT,
       .tiling = AIL_TILING_TWIDDLED, .layer_stride_B = 0x4000,
    };
-   struct agx_pbe_packed legacy = {0};
-   ((uint8_t *)&legacy)[0] = AGX_TEXTURE_DIMENSION_2D_ARRAY;
-   struct agx_pbe_packed saved = legacy;
    uint8_t entry[AGX_APPLE9_TEXTURE_TABLE_STRIDE];
    uint64_t base = UINT64_C(0x2ffff00000) + ail_get_layer_offset_B(&layout, 3);
-   CHECK(agx_apple9_translate_pbe(entry, &legacy, layout.format, &layout, base,
-                                  0, 12, true, AGX_TEXTURE_DIMENSION_2D_ARRAY));
+   CHECK(agx_apple9_pack_pbe(entry, layout.format, &layout, base, 0, 0, 12,
+                             true, AGX_TEXTURE_DIMENSION_2D_ARRAY));
    CHECK((entry[0] & 0xf) == AGX_TEXTURE_DIMENSION_2D_ARRAY);
    uint64_t address;
    memcpy(&address, entry + 8, sizeof(address));
    CHECK((address & ((UINT64_C(1) << 40) - 1)) == base >> 4);
    CHECK(((address >> 44) & 0xffff) == 12 - 1);
-   CHECK(!memcmp(&legacy, &saved, sizeof(legacy)));
 
    uint8_t null_pbe[AGX_APPLE9_TEXTURE_TABLE_STRIDE];
    agx_apple9_set_null_pbe(null_pbe);

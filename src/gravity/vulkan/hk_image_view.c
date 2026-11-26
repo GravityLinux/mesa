@@ -11,8 +11,8 @@
 #include "vulkan/vulkan_core.h"
 
 #include "agx_helpers.h"
+#include "agx_hw.h"
 #include "agx_nir_texture.h"
-#include "agx_pack.h"
 #include "hk_device.h"
 #include "hk_descriptor_set.h"
 #include "hk_entrypoints.h"
@@ -253,8 +253,9 @@ format_for_plane(const struct hk_image_view *view, unsigned view_plane)
 }
 
 static void
-pack_texture(struct hk_image_view *view, unsigned view_plane,
-             enum hk_desc_usage usage, struct agx_texture_packed *out)
+fill_texture_desc(struct hk_image_view *view, unsigned view_plane,
+                  enum hk_desc_usage usage,
+                  struct agx_apple9_texture_desc *out)
 {
    struct hk_image *image = container_of(view->vk.image, struct hk_image, vk);
    const uint8_t image_plane = view->planes[view_plane].image_plane;
@@ -315,339 +316,214 @@ pack_texture(struct hk_image_view *view, unsigned view_plane,
    } else if (!cubes_to_2d &&
               (view->vk.view_type == VK_IMAGE_VIEW_TYPE_CUBE ||
                view->vk.view_type == VK_IMAGE_VIEW_TYPE_CUBE_ARRAY)) {
-
       layers /= 6;
    }
 
    util_format_compose_swizzles(format_swizzle, view_swizzle, out_swizzle);
 
-   agx_pack(out, TEXTURE, cfg) {
-      cfg.dimension = translate_image_view_type(
-         view->vk.view_type, view->vk.image->samples > 1, layers > 1, usage);
-      /* Apple9 texture instructions must match the descriptor's arrayness:
-       * a mismatch drops the layer and level coordinates. D3D12 binds 2D
-       * views to array declarations and the reverse, so with the
-       * hk_apple9_arrayed_2d_views driconf option sampled 1D/2D views are
-       * one-layer arrays, and hk_apple9_lower_tex_2d_as_array samples every
-       * 2D texture as one. */
-      struct hk_device *dev =
-         container_of(view->vk.base.device, struct hk_device, vk);
-      if (hk_device_physical(dev)->apple9_layered_2d &&
-          usage == HK_DESC_USAGE_SAMPLED) {
-         if (cfg.dimension == AGX_TEXTURE_DIMENSION_2D)
-            cfg.dimension = AGX_TEXTURE_DIMENSION_2D_ARRAY;
-         else if (cfg.dimension == AGX_TEXTURE_DIMENSION_2D_MULTISAMPLED)
-            cfg.dimension = AGX_TEXTURE_DIMENSION_2D_ARRAY_MULTISAMPLED;
-      }
-      cfg.layout = agx_translate_layout(layout->tiling);
-      cfg.channels = ail_pixel_format[p_format].channels;
-      cfg.type = ail_pixel_format[p_format].type;
-      cfg.srgb = util_format_is_srgb(p_format);
+   *out = (struct agx_apple9_texture_desc){0};
+   out->dimension = translate_image_view_type(
+      view->vk.view_type, view->vk.image->samples > 1, layers > 1, usage);
+   /* Apple9 texture instructions must match the descriptor's arrayness:
+    * a mismatch drops the layer and level coordinates. D3D12 binds 2D
+    * views to array declarations and the reverse, so with the
+    * hk_apple9_arrayed_2d_views driconf option sampled 1D/2D views are
+    * one-layer arrays, and hk_apple9_lower_tex_2d_as_array samples every
+    * 2D texture as one. */
+   struct hk_device *dev =
+      container_of(view->vk.base.device, struct hk_device, vk);
+   if (hk_device_physical(dev)->apple9_layered_2d &&
+       usage == HK_DESC_USAGE_SAMPLED) {
+      if (out->dimension == AGX_TEXTURE_DIMENSION_2D)
+         out->dimension = AGX_TEXTURE_DIMENSION_2D_ARRAY;
+      else if (out->dimension == AGX_TEXTURE_DIMENSION_2D_MULTISAMPLED)
+         out->dimension = AGX_TEXTURE_DIMENSION_2D_ARRAY_MULTISAMPLED;
+   }
+   out->layout = agx_translate_layout(layout->tiling);
+   out->channels = ail_pixel_format[p_format].channels;
+   out->type = ail_pixel_format[p_format].type;
+   for (unsigned c = 0; c < 4; ++c)
+      out->swizzle[c] = agx_channel_from_pipe(out_swizzle[c]);
 
-      cfg.swizzle_r = agx_channel_from_pipe(out_swizzle[0]);
-      cfg.swizzle_g = agx_channel_from_pipe(out_swizzle[1]);
-      cfg.swizzle_b = agx_channel_from_pipe(out_swizzle[2]);
-      cfg.swizzle_a = agx_channel_from_pipe(out_swizzle[3]);
+   if (denom.x > 1) {
+      assert(view->vk.level_count == 1);
+      assert(view->vk.layer_count == 1);
 
-      if (denom.x > 1) {
-         assert(view->vk.level_count == 1);
-         assert(view->vk.layer_count == 1);
-
-         cfg.address = base_addr + ail_get_layer_level_B(layout, layer, level);
-         if (usage == HK_DESC_USAGE_STORAGE && layout->tiling == AIL_TILING_GPU) {
-            unsigned phys_w, phys_h;
-            hk_apple9_block_alias_extent(layout, level, &phys_w, &phys_h);
-            cfg.width = phys_w;
-            cfg.height = phys_h;
-            cfg.first_level = 0;
-            cfg.last_level = 0;
-         } else {
-            cfg.width = alias_width_el(view, view_plane, usage, layout, level, denom.x);
-            cfg.height = DIV_ROUND_UP(u_minify(layout->height_px, level), denom.y);
-            cfg.first_level = 0;
-            cfg.last_level = 1;
-         }
+      out->address = base_addr + ail_get_layer_level_B(layout, layer, level);
+      if (usage == HK_DESC_USAGE_STORAGE && layout->tiling == AIL_TILING_GPU) {
+         hk_apple9_block_alias_extent(layout, level, &out->width, &out->height);
+         out->first_level = 0;
+         out->last_level = 0;
       } else {
-         cfg.address = base_addr + ail_get_layer_offset_B(layout, layer);
-         cfg.width = layout->width_px;
-         cfg.height = layout->height_px;
-         cfg.first_level = level;
-         cfg.last_level = level + view->vk.level_count - 1;
+         out->width =
+            alias_width_el(view, view_plane, usage, layout, level, denom.x);
+         out->height =
+            DIV_ROUND_UP(u_minify(layout->height_px, level), denom.y);
+         out->first_level = 0;
+         out->last_level = 1;
       }
+   } else {
+      out->address = base_addr + ail_get_layer_offset_B(layout, layer);
+      out->width = layout->width_px;
+      out->height = layout->height_px;
+      out->first_level = level;
+      out->last_level = level + view->vk.level_count - 1;
+   }
 
-      /* To implement sparse resident textures, the hardware texture descriptor
-       * can instead point to a secondary page table controlled in userspace.
-       * This allows remapping pages and - crucially - disabling unmapped pages
-       * to read zero and report non-resident with shader residency queries.
-       * When we have a sparse map, we need to point to it here.
-       *
-       * Non-aliased views (denom.x == 1) always start at page 0 of the target
-       * layer, so their sparse table offset is folio-aligned (2048 B) and
-       * AGX_IMAGE_MODE_SPARSE stays active even for views starting inside the
-       * mip tail.
-       *
-       * VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT is rejected for
-       * sparse-resident images in hk_get_image_format_properties(), so
-       * denom.x > 1 with a sparse_map only arises for driver-internal transfer
-       * views (which never query residency). Those offset directly into a
-       * single mip level where a sparse-table byte offset can be unaligned
-       * (< 16 B) or mid-folio; keep AGX_IMAGE_MODE_NORMAL and read through the
-       * RO shadow VA so bound pages read live data and unbound pages read
-       * zero_bo.
-       */
-      if (plane->sparse_map) {
-         if (denom.x == 1) {
-            cfg.mode = AGX_IMAGE_MODE_SPARSE;
-            cfg.address = plane->sparse_map->va->addr +
-                          ail_page_to_sparse_index_el(layout, layer, 0) *
-                             AIL_SPARSE_ELSIZE_B;
-         } else if (hk_va_has_ro_shadow(dev, base_addr)) {
-            cfg.address = agx_rw_addr_to_ro(&dev->dev, cfg.address);
-         }
+   /* Sparse resident textures point at a userspace secondary page table
+    * (folio-aligned at page 0 of the target layer for non-aliased views).
+    * Internal block-aliased transfer views offset into a single mip level and
+    * read through the RO shadow VA instead. */
+   if (plane->sparse_map) {
+      if (denom.x == 1) {
+         out->mode = AGX_IMAGE_MODE_SPARSE;
+         out->address = plane->sparse_map->va->addr +
+                        ail_page_to_sparse_index_el(layout, layer, 0) *
+                           AIL_SPARSE_ELSIZE_B;
+      } else if (hk_va_has_ro_shadow(dev, base_addr)) {
+         out->address = agx_rw_addr_to_ro(&dev->dev, out->address);
       }
+   }
 
-      cfg.srgb = (desc->colorspace == UTIL_FORMAT_COLORSPACE_SRGB);
-      cfg.unk_mipmapped =
-         (denom.x > 1 && usage == HK_DESC_USAGE_STORAGE) ? false : layout->levels > 1;
-      cfg.srgb_2_channel = cfg.srgb && util_format_colormask(desc) == 0x3;
+   out->srgb = (desc->colorspace == UTIL_FORMAT_COLORSPACE_SRGB);
+   out->srgb_2_channel = out->srgb && util_format_colormask(desc) == 0x3;
+   out->unk_mipmapped =
+      (denom.x > 1 && usage == HK_DESC_USAGE_STORAGE) ? false : layout->levels > 1;
 
-      if (layout->compressed) {
-         cfg.compressed = true;
-         cfg.extended = true;
-      }
+   if (layout->compressed) {
+      out->compressed = true;
+      out->acceleration_buffer = base_addr + layout->metadata_offset_B +
+                                 (layer * layout->compression_layer_stride_B);
+   }
 
-      if (layout->compressed) {
-         cfg.acceleration_buffer = base_addr + layout->metadata_offset_B +
-                                   (layer * layout->compression_layer_stride_B);
-      }
+   assert((layout->tiling != AIL_TILING_LINEAR) ||
+          hk_image_view_type_is_array(view->vk.view_type) || (layers == 1));
+   out->depth = layers;
+   out->samples = view->vk.image->samples;
 
-      if (layout->tiling == AIL_TILING_LINEAR &&
-          (hk_image_view_type_is_array(view->vk.view_type))) {
-
-         cfg.depth_linear = layers;
-         cfg.layer_stride_linear = layout->layer_stride_B - 0x80;
-         cfg.extended = true;
-      } else {
-         assert((layout->tiling != AIL_TILING_LINEAR) || (layers == 1));
-         cfg.depth = layers;
-      }
-
-      if (view->vk.image->samples > 1) {
-         cfg.samples = agx_translate_sample_count(view->vk.image->samples);
-      }
-
-      if (layout->tiling == AIL_TILING_LINEAR) {
-         cfg.stride = ail_get_linear_stride_B(layout, 0) - 16;
-      } else {
-         cfg.page_aligned_layers = layout->page_aligned_layers;
-      }
+   if (layout->tiling == AIL_TILING_LINEAR) {
+      out->linear_stride_B = ail_get_linear_stride_B(layout, 0);
+   } else {
+      out->page_aligned_layers = layout->page_aligned_layers;
    }
 }
 
+/* Per-view texture metadata read by shader queries and bounds checks. */
 static void
-pack_pbe(struct hk_device *dev, struct hk_image_view *view, unsigned view_plane,
-         enum hk_desc_usage usage, struct agx_pbe_packed *out)
+fill_texture_info(uint32_t *data, const struct agx_apple9_texture_desc *desc)
+{
+   memset(data, 0, AGX_APPLE9_TEXTURE_INFO_STRIDE);
+   data[0] = u_minify(desc->width, desc->first_level);
+   data[1] = u_minify(desc->height, desc->first_level);
+   data[2] = desc->dimension == AGX_TEXTURE_DIMENSION_3D
+                ? u_minify(desc->depth, desc->first_level)
+                : desc->depth;
+   data[3] = desc->address == AGX_ZERO_PAGE_ADDRESS
+                ? 0
+                : desc->last_level - desc->first_level + 1;
+   data[4] = (desc->dimension == AGX_TEXTURE_DIMENSION_2D_MULTISAMPLED ||
+              desc->dimension == AGX_TEXTURE_DIMENSION_2D_ARRAY_MULTISAMPLED)
+                ? desc->samples
+                : 1;
+   for (unsigned c = 0; c < 4; ++c) {
+      unsigned swizzle = desc->swizzle[c] == AGX_CHANNEL_0   ? PIPE_SWIZZLE_0
+                         : desc->swizzle[c] == AGX_CHANNEL_1 ? PIPE_SWIZZLE_1
+                                                             : desc->swizzle[c];
+      data[7] |= swizzle << (3 * c);
+   }
+}
+
+/* Populate the 24-byte software addressing sideband for storage image atomics
+ * and MSAA storage sample addressing. */
+static void
+fill_storage_addr_info(struct hk_image_view *view,
+                       struct agx_image_addr_info *out)
 {
    struct hk_image *image = container_of(view->vk.image, struct hk_image, vk);
-   const uint8_t image_plane = view->planes[view_plane].image_plane;
-   struct ail_layout *layout = &image->planes[image_plane].layout;
+   const uint8_t image_plane = view->planes[0].image_plane;
+   const struct ail_layout *layout = &image->planes[image_plane].layout;
    uint64_t base_addr = hk_image_base_address(image, image_plane);
-
    unsigned level = view->vk.base_mip_level;
-   unsigned layer = view->vk.base_array_layer;
-
-   if (usage == HK_DESC_USAGE_STORAGE &&
-       view->vk.view_type == VK_IMAGE_VIEW_TYPE_3D)
-      layer = view->vk.storage.z_slice_offset;
-
-   enum pipe_format p_format = format_for_plane(view, view_plane);
-   const struct util_format_description *desc =
-      util_format_description(p_format);
-
-   bool eot =
-      usage == HK_DESC_USAGE_BG_EOT || usage == HK_DESC_USAGE_LAYERED_BG_EOT;
-
-   /* The tilebuffer is already in sRGB space if needed. Do not convert for
-    * end-of-tile descriptors.
-    */
-   if (eot)
-      p_format = util_format_linear(p_format);
-
-   bool msaa = view->vk.image->samples > 1;
+   unsigned layer = view->vk.view_type == VK_IMAGE_VIEW_TYPE_3D
+                       ? view->vk.storage.z_slice_offset
+                       : view->vk.base_array_layer;
+   bool msaa = image->vk.samples > 1;
    struct hk_3d denom = view_denominator(view);
 
-   unsigned layers = view->vk.view_type == VK_IMAGE_VIEW_TYPE_3D
-                        ? image->vk.extent.depth
-                        : view->vk.layer_count;
-
-   agx_pack(out, PBE, cfg) {
-      cfg.dimension =
-         translate_image_view_type(view->vk.view_type, msaa, layers > 1, usage);
-      cfg.layout = agx_translate_layout(layout->tiling);
-      cfg.channels = ail_pixel_format[p_format].channels;
-      cfg.type = ail_pixel_format[p_format].type;
-      cfg.srgb = util_format_is_srgb(p_format);
-
-      assert(desc->nr_channels >= 1 && desc->nr_channels <= 4);
-
-      for (unsigned i = 0; i < desc->nr_channels; ++i) {
-         if (desc->swizzle[i] == 0)
-            cfg.swizzle_r = i;
-         else if (desc->swizzle[i] == 1)
-            cfg.swizzle_g = i;
-         else if (desc->swizzle[i] == 2)
-            cfg.swizzle_b = i;
-         else if (desc->swizzle[i] == 3)
-            cfg.swizzle_a = i;
-      }
-
-      cfg.buffer = base_addr + ail_get_layer_offset_B(layout, layer);
-      cfg.unk_mipmapped = layout->levels > 1;
-
-      if (msaa & !eot) {
-         /* Multisampled images are bound like buffer textures, with
-          * addressing arithmetic to determine the texel to write.
-          *
-          * Note that the end-of-tile program uses real multisample images
-          * with image_write_block instructions.
-          */
-         unsigned blocksize_B = util_format_get_blocksize(p_format);
-         uint64_t size_px =
-            (layout->size_B - (uint64_t)layout->layer_stride_B * layer) /
-            blocksize_B;
-         uint64_t rows = DIV_ROUND_UP(size_px, AGX_TEXTURE_BUFFER_WIDTH);
-
-         cfg.dimension = AGX_TEXTURE_DIMENSION_2D;
-         cfg.layout = AGX_LAYOUT_LINEAR;
-         cfg.width = AGX_TEXTURE_BUFFER_WIDTH;
-         cfg.height = CLAMP(rows, 1, AGX_TEXTURE_BUFFER_MAX_HEIGHT);
-         cfg.stride = (cfg.width * blocksize_B) - 4;
-         cfg.layers = 1;
-         cfg.levels = 1;
-
-         cfg.buffer += layout->level_offsets_B[level];
-         cfg.level = 0;
-      } else {
-         if (denom.x > 1) {
-            assert(denom.z == 1 && "todo how to handle?");
-            assert(view->vk.level_count == 1);
-            assert(view->vk.layer_count == 1);
-
-            cfg.buffer =
-               base_addr + ail_get_layer_level_B(layout, layer, level);
-            if (layout->tiling == AIL_TILING_GPU) {
-               unsigned phys_w, phys_h;
-               hk_apple9_block_alias_extent(layout, level, &phys_w, &phys_h);
-               cfg.width = phys_w;
-               cfg.height = phys_h;
-            } else {
-               cfg.width = alias_width_el(view, view_plane, usage, layout, level, denom.x);
-               cfg.height =
-                  DIV_ROUND_UP(u_minify(layout->height_px, level), denom.y);
-            }
-            cfg.level = 0;
-         } else {
-            cfg.buffer = base_addr + ail_get_layer_offset_B(layout, layer);
-            cfg.width = layout->width_px;
-            cfg.height = layout->height_px;
-            cfg.level = level;
-         }
-
-         if (layout->tiling == AIL_TILING_LINEAR &&
-             (hk_image_view_type_is_array(view->vk.view_type))) {
-
-            cfg.depth_linear = layers;
-            cfg.layer_stride_linear = (layout->layer_stride_B - 0x80);
-            cfg.extended = true;
-         } else {
-            assert((layout->tiling != AIL_TILING_LINEAR) || (layers == 1));
-            cfg.layers = layers;
-         }
-
-         cfg.levels = image->vk.mip_levels;
-
-         if (layout->tiling == AIL_TILING_LINEAR) {
-            cfg.stride = ail_get_linear_stride_B(layout, level) - 4;
-            assert(cfg.levels == 1);
-         } else {
-            cfg.page_aligned_layers = layout->page_aligned_layers;
-         }
-
-         if (image->vk.samples > 1)
-            cfg.samples = agx_translate_sample_count(image->vk.samples);
-      }
-
-      if (layout->compressed) {
-         cfg.compressed = true;
-         cfg.extended = true;
-
-         cfg.acceleration_buffer = base_addr + layout->metadata_offset_B +
-                                   (layer * layout->compression_layer_stride_B);
-      }
-
-      /* When the descriptor isn't extended architecturally, we use
-       * the last 8 bytes as a sideband to accelerate image atomics.
-       */
-      if (!cfg.extended && layout->writeable_image) {
-
-         if (msaa) {
-            assert(denom.x == 1 && "no MSAA of block-compressed");
-
-            cfg.aligned_width_msaa_sw =
-               align(u_minify(layout->width_px, level),
-                     layout->tilesize_el[level].width_el);
-
-            cfg.sample_count_log2_sw = util_logbase2(image->vk.samples);
-         } else {
-            cfg.level_offset_sw = ail_get_level_offset_B(layout, cfg.level);
-         }
-
-         if (layout->tiling != AIL_TILING_LINEAR) {
-            struct ail_tile tile_size = layout->tilesize_el[level];
-            cfg.tile_width_sw = tile_size.width_el;
-            cfg.tile_height_sw = tile_size.height_el;
-
-            cfg.layer_stride_sw = layout->layer_stride_B;
-         }
-      }
+   *out = (struct agx_image_addr_info){
+      .base = base_addr + ail_get_layer_level_B(layout, layer, level),
+      .layer_stride_B = layout->layer_stride_B,
    };
+
+   if (!msaa && layout->tiling == AIL_TILING_LINEAR) {
+      out->is_linear = 1;
+      out->stride_B = ail_get_linear_stride_B(layout, level);
+      return;
+   }
+
+   if (!layout->compressed && layout->writeable_image) {
+      struct ail_tile ts = layout->tilesize_el[level];
+      unsigned w_px;
+      if (msaa) {
+         assert(denom.x == 1 && "no MSAA of block-compressed");
+         w_px = u_minify(layout->width_px, level);
+         out->samples_log2 = util_logbase2(image->vk.samples);
+      } else if (denom.x > 1) {
+         if (layout->tiling == AIL_TILING_GPU) {
+            unsigned h_px;
+            hk_apple9_block_alias_extent(layout, level, &w_px, &h_px);
+         } else {
+            w_px = alias_width_el(view, 0, HK_DESC_USAGE_STORAGE, layout, level,
+                                  denom.x);
+         }
+      } else {
+         w_px = u_minify(layout->width_px, level);
+      }
+      out->stride_B = align(w_px, ts.width_el);
+      out->tile_w_px = ts.width_el;
+      out->tile_h_px = ts.height_el;
+   }
 }
 
 /* Image views own the immutable native descriptor bytes. The writer adds
  * residency and the PBE allocation, whose lifetimes are separate from this
  * initialization (internal views do not allocate native storage PBEs).
  */
-static void
+static VkResult
 hk_apple9_init_view_descriptors(struct hk_device *dev,
                                 struct hk_image_view *view)
 {
    float min_lod = MAX2(view->vk.min_lod - view->vk.base_mip_level, 0.0);
    for (unsigned p = 0; p < view->plane_count; ++p) {
-      struct agx_texture_packed sampled, ia;
-      pack_texture(view, p, HK_DESC_USAGE_SAMPLED, &sampled);
-      pack_texture(view, p, HK_DESC_USAGE_INPUT, &ia);
       for (unsigned input = 0; input < 2; ++input) {
          struct hk_apple9_image_part *part = input ? &view->planes[p].apple9_ia
                                                    : &view->planes[p].apple9_sampled;
-         const struct agx_texture_packed *tex = input ? &ia : &sampled;
+         struct agx_apple9_texture_desc desc;
+         fill_texture_desc(view, p,
+                           input ? HK_DESC_USAGE_INPUT : HK_DESC_USAGE_SAMPLED,
+                           &desc);
          part->min_lod_fp16 = _mesa_float_to_half(min_lod);
          part->min_lod_uint16 = min_lod;
-         agx_apple9_translate_texture(part->texture, tex);
-         hk_apple9_texture_info(part->texture_info, tex);
+         if (!agx_apple9_pack_texture(part->texture, &desc)) {
+            agx_apple9_set_null_texture(part->texture);
+            VkImageUsageFlags req = input ? VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT
+                                          : VK_IMAGE_USAGE_SAMPLED_BIT;
+            if (view->vk.usage & req)
+               return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+         }
+         fill_texture_info(part->texture_info, &desc);
       }
    }
 
    if (view->plane_count != 1)
-      return;
+      return VK_SUCCESS;
 
-   struct agx_texture_packed ro_storage;
-   struct agx_pbe_packed storage_pbe;
-   pack_texture(view, 0, HK_DESC_USAGE_STORAGE, &ro_storage);
-   pack_pbe(dev, view, 0, HK_DESC_USAGE_STORAGE, &storage_pbe);
+   struct agx_apple9_texture_desc ro_storage;
+   fill_texture_desc(view, 0, HK_DESC_USAGE_STORAGE, &ro_storage);
 
    struct hk_apple9_storage_descriptor *storage = &view->apple9_storage;
    *storage = (struct hk_apple9_storage_descriptor){0};
-   storage->pbe_sw = storage_pbe;
+   fill_storage_addr_info(view, &storage->addr);
    enum pipe_format format = vk_format_to_pipe_format(view->vk.format);
    storage->size_B = util_format_get_blocksize(format);
 
@@ -698,21 +574,19 @@ hk_apple9_init_view_descriptors(struct hk_device *dev,
          bs);
       uint64_t rows = DIV_ROUND_UP(size_el, AGX_TEXTURE_BUFFER_WIDTH);
 
-      agx_unpack(stderr, &ro_storage, TEXTURE, tex);
-      tex.dimension = AGX_TEXTURE_DIMENSION_2D;
-      tex.layout = AGX_LAYOUT_LINEAR;
-      tex.width = AGX_TEXTURE_BUFFER_WIDTH;
-      tex.height = MAX2(rows, 1);
-      tex.depth = 1;
-      tex.first_level = 0;
-      tex.last_level = 0;
-      tex.unk_mipmapped = false;
-      tex.extended = false;
-      tex.mode = AGX_IMAGE_MODE_NORMAL;
-      tex.address = ro_base;
-      tex.stride = (AGX_TEXTURE_BUFFER_WIDTH * bs) - 16;
+      ro_storage.dimension = AGX_TEXTURE_DIMENSION_2D;
+      ro_storage.layout = AGX_LAYOUT_LINEAR;
+      ro_storage.width = AGX_TEXTURE_BUFFER_WIDTH;
+      ro_storage.height = MAX2(rows, 1);
+      ro_storage.depth = 1;
+      ro_storage.first_level = 0;
+      ro_storage.last_level = 0;
+      ro_storage.unk_mipmapped = false;
+      ro_storage.mode = AGX_IMAGE_MODE_NORMAL;
+      ro_storage.address = ro_base;
+      ro_storage.linear_stride_B = AGX_TEXTURE_BUFFER_WIDTH * bs;
       if (rows <= AGX_TEXTURE_BUFFER_MAX_HEIGHT &&
-          agx_apple9_pack_texture(storage->texture, &tex)) {
+          agx_apple9_pack_texture(storage->texture, &ro_storage)) {
          storage->native_ok |= HK_APPLE9_STORAGE_LINEAR_2D_INDEX;
          unsigned phys_w, phys_h;
          hk_apple9_block_alias_extent(layout, view->vk.base_mip_level,
@@ -726,7 +600,7 @@ hk_apple9_init_view_descriptors(struct hk_device *dev,
          agx_apple9_set_null_texture(storage->texture);
       }
    } else {
-      if (!agx_apple9_translate_texture(storage->texture, &ro_storage))
+      if (!agx_apple9_pack_texture(storage->texture, &ro_storage))
          agx_apple9_set_null_texture(storage->texture);
       if (image->planes[image_plane].sparse_map != NULL)
          storage->native_ok |= HK_APPLE9_STORAGE_SPARSE;
@@ -759,9 +633,8 @@ hk_apple9_init_view_descriptors(struct hk_device *dev,
                .tiling = AIL_TILING_LINEAR, .format = pbe_fmt,
                .linear_stride_B = AGX_TEXTURE_BUFFER_WIDTH * bs,
             };
-            ok = agx_apple9_translate_pbe(storage->pbe, &storage_pbe,
-                                          pbe_fmt, &ms_pbe, base, 0, 1, false,
-                                          AGX_TEXTURE_DIMENSION_2D);
+            ok = agx_apple9_pack_pbe(storage->pbe, pbe_fmt, &ms_pbe, base, 0,
+                                     0, 1, false, AGX_TEXTURE_DIMENSION_2D);
          }
       } else if (linear_2d_3d) {
          unsigned bs = util_format_get_blocksize(pbe_fmt);
@@ -781,9 +654,8 @@ hk_apple9_init_view_descriptors(struct hk_device *dev,
                .tiling = AIL_TILING_LINEAR, .format = pbe_fmt,
                .linear_stride_B = AGX_TEXTURE_BUFFER_WIDTH * bs,
             };
-            ok = agx_apple9_translate_pbe(storage->pbe, &storage_pbe,
-                                          pbe_fmt, &alias_pbe, base, 0, 1, false,
-                                          AGX_TEXTURE_DIMENSION_2D);
+            ok = agx_apple9_pack_pbe(storage->pbe, pbe_fmt, &alias_pbe, base, 0,
+                                     0, 1, false, AGX_TEXTURE_DIMENSION_2D);
          }
       } else {
          struct ail_layout pbe_layout;
@@ -802,9 +674,9 @@ hk_apple9_init_view_descriptors(struct hk_device *dev,
             uint64_t base = hk_image_base_address(image, image_plane) +
                ail_get_layer_level_B(layout, first,
                                      block_view ? view->vk.base_mip_level : 0);
-            ok = agx_apple9_translate_pbe(
-               storage->pbe, &storage_pbe, pbe_fmt, &pbe_layout,
-               base, pbe_level, count, layered,
+            ok = agx_apple9_pack_pbe(
+               storage->pbe, pbe_fmt, &pbe_layout, base, 0, pbe_level, count,
+               layered,
                layered ? AGX_TEXTURE_DIMENSION_2D_ARRAY
                        : AGX_TEXTURE_DIMENSION_2D);
          }
@@ -812,6 +684,7 @@ hk_apple9_init_view_descriptors(struct hk_device *dev,
       if (!ok)
          agx_apple9_set_null_pbe(storage->pbe);
    }
+   return VK_SUCCESS;
 }
 
 static void
@@ -819,28 +692,21 @@ hk_apple9_init_render_view(struct hk_image_view *view)
 {
    for (unsigned layered = 0; layered < 2; ++layered) {
       struct hk_apple9_render_view *out = &view->apple9_render[layered];
-      struct agx_texture_packed background;
-      pack_texture(view, 0,
-                   layered ? HK_DESC_USAGE_LAYERED_BG_EOT : HK_DESC_USAGE_BG_EOT,
-                   &background);
-      agx_unpack(stderr, &background, TEXTURE, image);
+      struct agx_apple9_texture_desc desc;
+      fill_texture_desc(view, 0,
+                        layered ? HK_DESC_USAGE_LAYERED_BG_EOT
+                                : HK_DESC_USAGE_BG_EOT,
+                        &desc);
       out->array =
-         image.dimension == AGX_TEXTURE_DIMENSION_2D_ARRAY ||
-         image.dimension == AGX_TEXTURE_DIMENSION_2D_ARRAY_MULTISAMPLED;
-      out->dimensions[0] = u_minify(image.width, image.first_level);
-      out->dimensions[1] = u_minify(image.height, image.first_level);
-      out->dimensions[2] =
-         image.layout == AGX_LAYOUT_LINEAR
-            ? (image.extended ? image.depth_linear : 1)
-            : image.depth;
-      out->dimensions[3] = image.last_level - image.first_level + 1;
+         desc.dimension == AGX_TEXTURE_DIMENSION_2D_ARRAY ||
+         desc.dimension == AGX_TEXTURE_DIMENSION_2D_ARRAY_MULTISAMPLED;
+      out->dimensions[0] = u_minify(desc.width, desc.first_level);
+      out->dimensions[1] = u_minify(desc.height, desc.first_level);
+      out->dimensions[2] = desc.depth;
+      out->dimensions[3] = desc.last_level - desc.first_level + 1;
       /* Tile words retain encoded sRGB. Hardware reloads must not decode it. */
-      image.srgb = image.srgb_2_channel = false;
-      struct agx_texture_packed packed;
-      agx_pack(&packed, TEXTURE, cfg) {
-         cfg = image;
-      }
-      out->texture_valid = agx_apple9_translate_texture(out->texture, &packed);
+      desc.srgb = desc.srgb_2_channel = false;
+      out->texture_valid = agx_apple9_pack_texture(out->texture, &desc);
       out->store_valid = hk_apple9_image_view_eot(view, layered, false, out->store);
    }
 }
@@ -877,12 +743,12 @@ hk_image_view_init(struct hk_device *dev, struct hk_image_view *view,
       }
    }
 
-   hk_apple9_init_view_descriptors(dev, view);
+   VkResult result = hk_apple9_init_view_descriptors(dev, view);
+   if (result != VK_SUCCESS)
+      return result;
    if (view->plane_count == 1 &&
        ((view->vk.usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) ||
         (view->vk.create_flags & VK_IMAGE_VIEW_CREATE_DRIVER_INTERNAL_BIT_MESA))) {
-      pack_pbe(dev, view, 0, HK_DESC_USAGE_BG_EOT, &view->apple9_eot[0]);
-      pack_pbe(dev, view, 0, HK_DESC_USAGE_LAYERED_BG_EOT, &view->apple9_eot[1]);
       hk_apple9_init_render_view(view);
    }
 
@@ -980,23 +846,26 @@ hk_apple9_image_view_eot(const struct hk_image_view *view, bool layered, bool ra
       container_of(view->vk.image, struct hk_image, vk);
    unsigned plane = view->planes[0].image_plane;
    const struct ail_layout *layout = &image->planes[plane].layout;
-   uint64_t base = hk_image_base_address(image, plane) +
-                   ail_get_layer_level_B(layout, view->vk.base_array_layer, 0);
+   uint64_t base_addr = hk_image_base_address(image, plane);
+   uint64_t base =
+      base_addr + ail_get_layer_level_B(layout, view->vk.base_array_layer, 0);
    /* A 3D view has one array layer but spans all depth slices. The native
-    * descriptor, like the legacy PBE above, stores the base-level depth. */
+    * descriptor stores the base-level depth. */
    unsigned layers = view->vk.view_type == VK_IMAGE_VIEW_TYPE_3D
                         ? image->vk.extent.depth : view->vk.layer_count;
-   const struct agx_pbe_packed *state = &view->apple9_eot[layered];
-   /* Use the same dimension selection as pack_pbe without unpacking the
-    * descriptor on the render submission path. */
    enum agx_texture_dimension dimension = translate_image_view_type(
       view->vk.view_type, view->vk.image->samples > 1, layers > 1,
       layered ? HK_DESC_USAGE_LAYERED_BG_EOT : HK_DESC_USAGE_BG_EOT);
    struct ail_layout store_layout = *layout;
    store_layout.compressed &= !raw;
-   return agx_apple9_translate_pbe(
-      out, state, format_for_plane(view, 0), &store_layout, base, view->vk.base_mip_level,
-      layered ? layers : 1, layered, dimension);
+   uint64_t metadata_base =
+      store_layout.compressed
+         ? base_addr + layout->metadata_offset_B +
+              (view->vk.base_array_layer * layout->compression_layer_stride_B)
+         : 0;
+   return agx_apple9_pack_pbe(out, format_for_plane(view, 0), &store_layout,
+                              base, metadata_base, view->vk.base_mip_level,
+                              layered ? layers : 1, layered, dimension);
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL

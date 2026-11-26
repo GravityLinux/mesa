@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 #pragma once
 
-#include "gravity/genxml/agx_pack.h"
+#include "gravity/lib/agx_hw.h"
 
 /* macOS enables the few-primitives ISP mode for 1..4 statically known
  * primitives across all draws and instances in a render pass. Saturate at

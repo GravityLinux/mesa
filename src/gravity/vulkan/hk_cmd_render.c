@@ -26,7 +26,7 @@
 #include "hk_private.h"
 #include "hk_shader.h"
 
-#include "gravity/genxml/agx_pack.h"
+#include "gravity/lib/agx_hw.h"
 #include "gravity/libcl/libagx.h"
 #include "gravity/libcl/mesh.h"
 #include "gravity/libcl/query.h"
@@ -38,7 +38,7 @@
 #include "util/format/u_formats.h"
 #include "util/macros.h"
 #include "util/ralloc.h"
-#include "util/u_prim.h"
+#include "compiler/shader_enums.h"
 #include "vulkan/vulkan_core.h"
 #include "layout.h"
 #include "libagx_dgc.h"
@@ -267,13 +267,10 @@ hk_pack_zls_control(struct agx_zls_control_packed *packed,
 static void
 hk_zls_control_make_raw(struct agx_zls_control_packed *packed)
 {
-   struct agx_zls_control_packed compress;
-   agx_pack(&compress, ZLS_CONTROL, cfg) {
-      cfg.z_load_compress = cfg.z_store_compress = true;
-      cfg.s_load_compress = cfg.s_store_compress = true;
-   }
-   for (unsigned i = 0; i < ARRAY_SIZE(packed->opaque); ++i)
-      packed->opaque[i] &= ~compress.opaque[i];
+   uint64_t val;
+   memcpy(&val, packed, sizeof(val));
+   val &= ~AGX_ZLS_CONTROL_COMPRESS_MASK;
+   memcpy(packed, &val, sizeof(val));
 }
 
 /* Render-pass merging: continue the hardware render of a render pass in the

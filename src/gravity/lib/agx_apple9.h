@@ -20,6 +20,7 @@ struct agx_ptr;
 
 #include "gravity/lib/agx_apple9_layout.h"
 #include "gravity/lib/agx_apple9_launch.h"
+#include "gravity/lib/agx_hw.h"
 #include "gravity/compiler/agx_apple9_profile.h"
 #include "gravity/compiler/agx_compile.h"
 #include "gravity/compiler/agx_compile_apple9.h"
@@ -31,8 +32,9 @@ extern "C" {
 /* Direct resource table slot size; sampler payloads occupy only eight bytes. */
 #define AGX_APPLE9_SAMPLER_TABLE_STRIDE 32
 
-/* Linear sampled textures encode (row_bytes / 16) - 1 in 16 bits. */
+/* Linear PBEs encode (row_bytes / 16) - 1 in 16 bits; sampled textures in 18 bits. */
 #define AGX_APPLE9_MAX_LINEAR_STRIDE (1u << 20)
+#define AGX_APPLE9_MAX_TEXTURE_LINEAR_STRIDE ((1u << 18) * 16u)
 
 /* PBE bit 125 (address word bit 61): linear-space sRGB decode -> average ->
  * encode during hardware 1x MSAA resolve BLOCK_IMAGE_STORE. */
@@ -451,32 +453,28 @@ bool agx_apple9_emit_indirect_dispatch(
  */
 void agx_apple9_set_compute_barrier(void *record, unsigned record_size);
 
-/* Translate common image/sampler state to native Apple9 table records. */
-struct agx_texture_packed;
-struct agx_sampler_packed;
-struct AGX_SAMPLER;
-struct AGX_TEXTURE;
-bool agx_apple9_pack_texture(void *out, const struct AGX_TEXTURE *state);
+/* Pack native Apple9 texture, PBE, and sampler descriptors directly. */
+struct agx_apple9_texture_desc;
+struct agx_apple9_sampler_desc;
+struct ail_layout;
+bool agx_apple9_pack_texture(void *out,
+                             const struct agx_apple9_texture_desc *desc);
 void agx_apple9_set_null_texture(void *out);
 void agx_apple9_set_null_pbe(void *out);
-bool agx_apple9_pack_sampler_state(void *out, const struct AGX_SAMPLER *state);
-bool agx_apple9_translate_texture(void *out,
-                                  const struct agx_texture_packed *state);
-struct agx_pbe_packed;
-struct ail_layout;
 /* layer_base is the selected first layer's level-zero address. The native
  * descriptor retains the allocation's mip tree and selects level separately.
  */
-bool agx_apple9_translate_pbe(void *out, const struct agx_pbe_packed *state,
-                            enum pipe_format format, const struct ail_layout *layout,
-                            uint64_t layer_base, unsigned level,
-                            unsigned layer_count, bool layered,
-                            unsigned dimension);
+bool agx_apple9_pack_pbe(void *out, enum pipe_format format,
+                         const struct ail_layout *layout, uint64_t layer_base,
+                         uint64_t metadata_base, unsigned level,
+                         unsigned layer_count, bool layered,
+                         enum agx_texture_dimension dimension);
 
-void agx_apple9_pack_sampler(void *out, bool min_linear, bool mag_linear,
-                              unsigned mip_filter, float min_lod, float max_lod,
-                         unsigned wrap_s, unsigned wrap_t, unsigned max_anisotropy);
+bool agx_apple9_pack_sampler(void *out,
+                             const struct agx_apple9_sampler_desc *desc,
+                             const uint32_t *border);
 void agx_apple9_pack_fetch_sampler(void *out);
+void agx_apple9_pack_reload_sampler(void *out);
 
 /*
  * Apple9 command and shader ABIs are intentionally kept outside the older
@@ -489,12 +487,6 @@ void agx_apple9_pack_fetch_sampler(void *out);
 bool
 agx_apple9_link_render_pipeline(
    struct agx_apple9_render_pipeline *pipeline,
-   const struct agx_apple9_render_stage *vertex,
-   const struct agx_apple9_render_stage *fragment);
-
-bool agx_apple9_link_render_pipeline_with_prolog(
-   struct agx_apple9_render_pipeline *pipeline,
-   const struct agx_apple9_render_stage *vertex_prolog,
    const struct agx_apple9_render_stage *vertex,
    const struct agx_apple9_render_stage *fragment);
 

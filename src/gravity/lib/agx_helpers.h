@@ -6,10 +6,11 @@
 #pragma once
 
 #include <stdbool.h>
+#include <string.h>
 #include "gravity/layout/layout.h"
 #include "agx_abi.h"
 #include "agx_border.h"
-#include "agx_pack.h"
+#include "agx_hw.h"
 #include "libagx_shaders.h"
 
 /* Channels agree for RGBA but are weird for force 0/1 */
@@ -71,42 +72,27 @@ agx_pack_zls_control(struct agx_zls_control_packed *packed,
                      const struct ail_layout *z, const struct ail_layout *s,
                      struct agx_zls *args)
 {
-   agx_pack(packed, ZLS_CONTROL, cfg) {
-      if (z) {
-         cfg.z_store = args->z_store;
-         cfg.z_load = args->z_load;
-         cfg.z_load_compress = cfg.z_store_compress = z->compressed;
-         cfg.z_load_tiling = cfg.z_store_tiling =
-            agx_translate_zls_tiling(z->tiling);
+   uint64_t val = 0;
 
-         if (z->format == PIPE_FORMAT_Z16_UNORM) {
-            cfg.z_format = AGX_ZLS_FORMAT_16;
-         } else {
-            cfg.z_format = AGX_ZLS_FORMAT_32F;
-         }
-      }
-
-      if (s) {
-         cfg.s_load = args->s_load;
-         cfg.s_store = args->s_store;
-         cfg.s_load_compress = cfg.s_store_compress = s->compressed;
-         cfg.s_load_tiling = cfg.s_store_tiling =
-            agx_translate_zls_tiling(s->tiling);
-      }
+   if (z) {
+      uint64_t tiling = agx_translate_zls_tiling(z->tiling);
+      uint64_t compress = z->compressed;
+      uint64_t fmt = z->format == PIPE_FORMAT_Z16_UNORM ? AGX_ZLS_FORMAT_16
+                                                        : AGX_ZLS_FORMAT_32F;
+      val |= (tiling << 1) | (compress << 2) | (tiling << 5) |
+             (compress << 6) | ((uint64_t)args->z_load << 15) |
+             ((uint64_t)args->z_store << 19) | (fmt << 25);
    }
-}
 
-static enum agx_sample_count
-agx_translate_sample_count(unsigned samples)
-{
-   switch (samples) {
-   case 2:
-      return AGX_SAMPLE_COUNT_2;
-   case 4:
-      return AGX_SAMPLE_COUNT_4;
-   default:
-      UNREACHABLE("Invalid sample count");
+   if (s) {
+      uint64_t tiling = agx_translate_zls_tiling(s->tiling);
+      uint64_t compress = s->compressed;
+      val |= (tiling << 3) | (compress << 4) | (tiling << 7) |
+             (compress << 8) | ((uint64_t)args->s_load << 14) |
+             ((uint64_t)args->s_store << 18);
    }
+
+   memcpy(packed, &val, sizeof(val));
 }
 
 static inline uint32_t
@@ -117,44 +103,4 @@ agx_pack_line_width(float line_width)
 
    /* Clamp to maximum line width */
    return MIN2(line_width_fixed, 0xFF);
-}
-
-/*
- * Despite having both a layout *and* a flag that I only see Metal use with null
- * textures, AGX doesn't seem to have "real" null textures. Instead we need to
- * bind an arbitrary address and throw away the results to read all 0's.
- * Accordingly, the caller must pass some address that lives at least as long as
- * the texture descriptor itself.
- */
-static void
-agx_set_null_texture(struct agx_texture_packed *tex)
-{
-   agx_pack(tex, TEXTURE, cfg) {
-      cfg.layout = AGX_LAYOUT_TWIDDLED;
-      cfg.channels = AGX_CHANNELS_R8;
-      cfg.type = AGX_TEXTURE_TYPE_UNORM /* don't care */;
-      cfg.swizzle_r = AGX_CHANNEL_0;
-      cfg.swizzle_g = AGX_CHANNEL_0;
-      cfg.swizzle_b = AGX_CHANNEL_0;
-      cfg.swizzle_a = AGX_CHANNEL_0;
-      cfg.address = AGX_ZERO_PAGE_ADDRESS;
-   }
-}
-
-static void
-agx_set_null_pbe(struct agx_pbe_packed *pbe)
-{
-   agx_pack(pbe, PBE, cfg) {
-      cfg.width = 1;
-      cfg.height = 1;
-      cfg.levels = 1;
-      cfg.layout = AGX_LAYOUT_TWIDDLED;
-      cfg.channels = AGX_CHANNELS_R8;
-      cfg.type = AGX_TEXTURE_TYPE_UNORM /* don't care */;
-      cfg.swizzle_r = AGX_CHANNEL_R;
-      cfg.swizzle_g = AGX_CHANNEL_R;
-      cfg.swizzle_b = AGX_CHANNEL_R;
-      cfg.swizzle_a = AGX_CHANNEL_R;
-      cfg.buffer = AGX_SCRATCH_PAGE_ADDRESS;
-   }
 }

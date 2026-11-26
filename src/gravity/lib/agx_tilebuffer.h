@@ -10,7 +10,7 @@
 #include <stdint.h>
 #include "drm-uapi/asahi_drm.h"
 #include "util/format/u_formats.h"
-#include "agx_pack.h"
+#include "agx_hw.h"
 
 #ifdef __cplusplus
 extern "C" {

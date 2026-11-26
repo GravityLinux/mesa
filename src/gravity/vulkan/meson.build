@@ -105,7 +105,6 @@ gravity_vk_deps = [
   idep_vulkan_util,
   idep_vulkan_wsi,
   idep_vulkan_wsi_headers,
-  idep_gravity_pack,
   idep_gravity_cl,
   idep_gravity_cl_shaders_h,
 ]
@@ -130,8 +129,6 @@ libgravity_vk = static_library(
     sha1_h,
   ],
   include_directories : [
-    inc_gallium,
-    inc_gallium_aux,
     inc_include,
     inc_src,
     inc_gravity,
@@ -165,7 +162,7 @@ if with_tests
     suite : ['gravity'])
   foreach t : ['hk-index-aperture', 'hk-index-memory', 'hk-texture-upload-failure', 'hk-line-stipple-limit']
     gravity_shader_test = executable('gravity-' + t, 'tests/' + t + '.c',
-      include_directories : [inc_gallium, inc_gallium_aux, inc_include,
+      include_directories : [inc_include,
                              inc_src, inc_gravity],
       dependencies : [gravity_vk_deps], link_with : [libgravity_vk],
       link_args : {'hk-index-aperture': ['-Wl,--wrap=hk_dispatch_precomp'],
@@ -178,7 +175,7 @@ if with_tests
     'gravity-hk-heap-oom',
     executable(
       'gravity-hk-heap-oom', 'tests/hk-heap-oom.c',
-      include_directories : [inc_gallium, inc_gallium_aux, inc_include,
+      include_directories : [inc_include,
                              inc_src, inc_gravity],
       dependencies : [gravity_vk_deps],
       link_with : [libgravity_vk],
@@ -188,28 +185,28 @@ if with_tests
     suite : ['gravity'],
   )
   test('gravity-hk-heap-grow', executable('gravity-hk-heap-grow', 'tests/hk-heap-grow.c',
-    include_directories : [inc_gallium, inc_gallium_aux, inc_include,
+    include_directories : [inc_include,
                            inc_src, inc_gravity],
     dependencies : [gravity_vk_deps], link_with : [libgravity_vk],
     link_args : ['-Wl,--wrap=agx_bo_create', '-Wl,--wrap=agx_bo_unreference',
                  '-Wl,--wrap=agx_bo_bind']),
     suite : ['gravity'])
   test('gravity-hk-cmd-bo-cache', executable('gravity-hk-cmd-bo-cache', 'tests/hk-cmd-bo-cache.c',
-    include_directories : [inc_gallium, inc_gallium_aux, inc_include,
+    include_directories : [inc_include,
                            inc_src, inc_gravity],
     dependencies : [gravity_vk_deps], link_with : [libgravity_vk],
     link_args : ['-Wl,--wrap=agx_bo_create', '-Wl,--wrap=agx_bo_unreference',
                  '-Wl,--wrap=agx_bo_cache_evict_all']),
     suite : ['gravity'])
   test('gravity-hk-p0-fixes', executable('gravity-hk-p0-fixes', 'tests/hk-p0-fixes.c',
-    include_directories : [inc_gallium, inc_gallium_aux, inc_include,
+    include_directories : [inc_include,
                            inc_src, inc_gravity],
     dependencies : [gravity_vk_deps], link_with : [libgravity_vk],
     link_args : ['-Wl,--wrap=agx_bo_create', '-Wl,--wrap=agx_bo_unreference',
                  '-Wl,--wrap=agx_bo_cache_evict_all']),
     suite : ['gravity'])
   test('gravity-hk-feedback-oom', executable('gravity-hk-feedback-oom', 'tests/hk-feedback-oom.c',
-    include_directories : [inc_gallium, inc_gallium_aux, inc_include,
+    include_directories : [inc_include,
                            inc_src, inc_gravity],
     dependencies : [gravity_vk_deps], link_with : [libgravity_vk],
     link_args : ['-Wl,--wrap=hk_meta_decompress_view', '-Wl,--wrap=__vk_errorf']),
@@ -218,7 +215,7 @@ if with_tests
     'gravity-hk-tess-fold-oom',
     executable(
       'gravity-hk-tess-fold-oom', 'tests/hk-tess-fold-oom.c',
-      include_directories : [inc_gallium, inc_gallium_aux, inc_include,
+      include_directories : [inc_include,
                              inc_src, inc_gravity],
       dependencies : [gravity_vk_deps],
       link_with : [libgravity_vk],
@@ -226,11 +223,11 @@ if with_tests
     ),
     suite : ['gravity'],
   )
-  foreach t : ['hk-feedback', 'hk-descriptor-parts', 'hk-constant-data', 'hk-coop-matrix', 'hk-draw-state-cache', 'hk-render-merge', 'hk-empty-clear-barriers', 'hk-empty-render-timestamp', 'hk-tier2-caps', 'hk-image-limits', 'hk-stage-output-limits', 'hk-cull-output-limits', 'hk-pregfx-recording', 'hk-heap-resubmit', 'hk-heap-addresses', 'hk-native-image-store', 'hk-native-store-rw', 'hk-mesh-query', 'hk-native-mesh', 'hk-robust-bounded-vector', 'hk-tes-mesh']
+  foreach t : ['hk-feedback', 'hk-descriptor-parts', 'hk-apple9-descriptors', 'hk-constant-data', 'hk-coop-matrix', 'hk-draw-state-cache', 'hk-render-merge', 'hk-empty-clear-barriers', 'hk-empty-render-timestamp', 'hk-tier2-caps', 'hk-image-limits', 'hk-stage-output-limits', 'hk-cull-output-limits', 'hk-pregfx-recording', 'hk-heap-resubmit', 'hk-heap-addresses', 'hk-native-image-store', 'hk-native-store-rw', 'hk-mesh-query', 'hk-native-mesh', 'hk-robust-bounded-vector', 'hk-tes-mesh']
     gravity_contract_test = executable(
       'gravity-' + t,
       'tests/' + t + '.c',
-      include_directories : [inc_gallium, inc_gallium_aux, inc_include,
+      include_directories : [inc_include,
                              inc_src, inc_gravity],
       dependencies : [gravity_vk_deps],
       link_with : [libgravity_vk],
@@ -272,7 +269,7 @@ if with_tests
     suite : ['gravity'])
   # Corpus inspection is an explicit host tool, not part of the driver.
   executable('gravity-hk-native-mesh-coverage', 'tests/hk-native-mesh-coverage.c',
-    include_directories : [inc_gallium, inc_gallium_aux, inc_include,
+    include_directories : [inc_include,
                            inc_src, inc_gravity],
     dependencies : [gravity_vk_deps], link_with : [libgravity_vk], build_by_default : false)
   test('gravity-hk-native-batch-admits',
@@ -290,19 +287,19 @@ if with_tests
     suite : ['gravity'])
   gravity_routing_test = executable(
     'gravity-hk-native-mesh-routing', 'tests/hk-native-mesh-routing.c',
-    include_directories : [inc_gallium, inc_gallium_aux, inc_include,
+    include_directories : [inc_include,
                            inc_src, inc_gravity],
     dependencies : [gravity_vk_deps], link_with : [libgravity_vk],
   )
   test('gravity-hk-native-task-bridge', executable(
     'gravity-hk-native-task-bridge', 'tests/hk-native-task-bridge.c',
-    include_directories : [inc_gallium, inc_gallium_aux, inc_include,
+    include_directories : [inc_include,
                            inc_src, inc_gravity],
     dependencies : [gravity_vk_deps], link_with : [libgravity_vk]),
     suite : ['gravity'])
   gravity_compiler_env_test = executable(
     'gravity-hk-compiler-env', 'tests/hk-compiler-env.c',
-    include_directories : [inc_gallium, inc_gallium_aux, inc_include,
+    include_directories : [inc_include,
                            inc_src, inc_gravity],
     dependencies : [gravity_vk_deps], link_with : [libgravity_vk],
   )
@@ -311,32 +308,32 @@ if with_tests
     suite : ['gravity'],
   )
   test('gravity-hk-shader-memory', executable('gravity-hk-shader-memory', 'tests/hk-shader-memory.c',
-    include_directories : [inc_gallium, inc_gallium_aux, inc_include,
+    include_directories : [inc_include,
                            inc_src, inc_gravity],
     dependencies : [gravity_vk_deps], link_with : [libgravity_vk],
     link_args : ['-Wl,--wrap=agx_bo_create', '-Wl,--wrap=agx_bo_reference',
                  '-Wl,--wrap=agx_bo_unreference']), suite : ['gravity'])
   test('gravity-hk-sliced-3d', executable('gravity-hk-sliced-3d', 'tests/hk-sliced-3d.c',
-    include_directories : [inc_gallium, inc_gallium_aux, inc_include,
+    include_directories : [inc_include,
                            inc_src, inc_gravity],
     dependencies : [gravity_vk_deps], link_with : [libgravity_vk]),
     suite : ['gravity'])
   test('gravity-hk-structural-uploads', executable('gravity-hk-structural-uploads', 'tests/hk-structural-uploads.c',
-    include_directories : [inc_gallium, inc_gallium_aux, inc_include,
+    include_directories : [inc_include,
                            inc_src, inc_gravity],
     dependencies : [gravity_vk_deps], link_with : [libgravity_vk],
     link_args : ['-Wl,--wrap=agx_bo_create', '-Wl,--wrap=agx_bo_unreference',
                  '-Wl,--wrap=agx_bo_cache_evict_all', '-Wl,--wrap=__vk_errorf',
                  '-Wl,--wrap=agx_compile_apple9_fragment_mrt']), suite : ['gravity'])
   test('gravity-hk-push-uploads', executable('gravity-hk-push-uploads', 'tests/hk-push-uploads.c',
-    include_directories : [inc_gallium, inc_gallium_aux, inc_include,
+    include_directories : [inc_include,
                            inc_src, inc_gravity],
     dependencies : [gravity_vk_deps], link_with : [libgravity_vk],
     link_args : ['-Wl,--wrap=agx_bo_create', '-Wl,--wrap=agx_bo_unreference',
                  '-Wl,--wrap=agx_bo_cache_evict_all', '-Wl,--wrap=__vk_errorf']),
     suite : ['gravity'])
   test('gravity-hk-memory', executable('gravity-hk-memory', 'tests/hk-memory.c',
-    include_directories : [inc_gallium, inc_gallium_aux, inc_include,
+    include_directories : [inc_include,
                            inc_src, inc_gravity],
     dependencies : [gravity_vk_deps], link_with : [libgravity_vk],
     link_args : ['-Wl,--wrap=agx_bo_create', '-Wl,--wrap=agx_bo_unreference',
@@ -345,7 +342,7 @@ if with_tests
     'gravity-hk-fragment-tri-merging',
     executable(
       'gravity-hk-fragment-tri-merging', 'tests/hk-fragment-tri-merging.c',
-      include_directories : [inc_gallium, inc_gallium_aux, inc_include,
+      include_directories : [inc_include,
                              inc_src, inc_gravity],
       dependencies : [gravity_vk_deps], link_with : [libgravity_vk],
       link_args : ['-Wl,--wrap=agx_bo_create', '-Wl,--wrap=agx_bo_reference',
@@ -357,7 +354,7 @@ if with_tests
     'gravity-hk-cts-clusters-1245',
     executable(
       'gravity-hk-cts-clusters-1245', 'tests/hk-cts-clusters-1245.c',
-      include_directories : [inc_gallium, inc_gallium_aux, inc_include,
+      include_directories : [inc_include,
                              inc_src, inc_gravity],
       dependencies : [gravity_vk_deps], link_with : [libgravity_vk],
       link_args : ['-Wl,--wrap=agx_bo_create', '-Wl,--wrap=agx_bo_reference',
@@ -369,7 +366,7 @@ if with_tests
     env : ['HK_APPLE9_NATIVE_MESH=1'],
     suite : ['gravity'])
   test('gravity-hk-native-draw-state', executable('gravity-hk-native-draw-state', 'tests/hk-native-draw-state.c',
-    include_directories : [inc_gallium, inc_gallium_aux, inc_include,
+    include_directories : [inc_include,
                            inc_src, inc_gravity],
     dependencies : [gravity_vk_deps], link_with : [libgravity_vk],
     link_args : ['-Wl,--wrap=__vk_errorf']),
@@ -407,7 +404,7 @@ if with_tests
     suite : ['gravity'])
   gravity_hybrid_test = executable(
     'gravity-hk-native-mesh-hybrid', 'tests/hk-native-mesh-hybrid.c',
-    include_directories : [inc_gallium, inc_gallium_aux, inc_include,
+    include_directories : [inc_include,
                            inc_src, inc_gravity],
     dependencies : [gravity_vk_deps], link_with : [libgravity_vk],
     link_args : ['-Wl,--wrap=agx_bo_create', '-Wl,--wrap=agx_bo_reference',
@@ -430,7 +427,7 @@ if with_tests
     'gravity-hk-native-mesh-options',
     executable(
       'gravity-hk-native-mesh-options', 'tests/hk-native-mesh-options.c',
-      include_directories : [inc_gallium, inc_gallium_aux, inc_include,
+      include_directories : [inc_include,
                              inc_src, inc_gravity],
       dependencies : [gravity_vk_deps],
       link_with : [libgravity_vk],
@@ -440,7 +437,7 @@ if with_tests
   )
   gravity_native_rounds_test = executable(
     'gravity-hk-native-mesh-rounds', 'tests/hk-native-mesh-rounds.c',
-    include_directories : [inc_gallium, inc_gallium_aux, inc_include,
+    include_directories : [inc_include,
                            inc_src, inc_gravity],
     dependencies : [gravity_vk_deps], link_with : [libgravity_vk],
   )
@@ -451,7 +448,7 @@ if with_tests
     suite : ['gravity'])
   gravity_native_cull_test = executable(
     'gravity-hk-native-mesh-cull', 'tests/hk-native-mesh-cull.c',
-    include_directories : [inc_gallium, inc_gallium_aux, inc_include,
+    include_directories : [inc_include,
                            inc_src, inc_gravity],
     dependencies : [gravity_vk_deps], link_with : [libgravity_vk],
   )
@@ -459,7 +456,7 @@ if with_tests
     env : ['HK_APPLE9_NATIVE_MESH=1'], suite : ['gravity'])
   gravity_native_lines_test = executable(
     'gravity-hk-native-mesh-lines', 'tests/hk-native-mesh-lines.c',
-    include_directories : [inc_gallium, inc_gallium_aux, inc_include,
+    include_directories : [inc_include,
                            inc_src, inc_gravity],
     dependencies : [gravity_vk_deps], link_with : [libgravity_vk],
   )
@@ -468,7 +465,7 @@ if with_tests
     suite : ['gravity'])
   gravity_native_primitive_test = executable(
     'gravity-hk-native-mesh-primitive', 'tests/hk-native-mesh-primitive.c',
-    include_directories : [inc_gallium, inc_gallium_aux, inc_include,
+    include_directories : [inc_include,
                            inc_src, inc_gravity],
     dependencies : [gravity_vk_deps], link_with : [libgravity_vk],
   )
@@ -480,7 +477,7 @@ if with_tests
     executable(
       'gravity_sparse_residency',
       'tests/hk-sparse-residency.c',
-      include_directories : [inc_gallium, inc_gallium_aux, inc_include,
+      include_directories : [inc_include,
                              inc_src, inc_gravity],
       dependencies : [gravity_vk_deps],
       link_with : [libgravity_vk],
@@ -492,7 +489,7 @@ if with_tests
     executable(
       'gravity_barrier_recording',
       'tests/hk_barrier_recording.c',
-      include_directories : [inc_gallium, inc_gallium_aux, inc_include,
+      include_directories : [inc_include,
                              inc_src, inc_gravity],
       dependencies : [gravity_vk_deps],
       link_with : [libgravity_vk],
@@ -504,7 +501,7 @@ if with_tests
     executable(
       'gravity_cdm_va_alias',
       'tests/hk-cdm-va-alias.c',
-      include_directories : [inc_gallium, inc_gallium_aux, inc_include,
+      include_directories : [inc_include,
                              inc_src, inc_gravity],
       dependencies : [gravity_vk_deps],
       link_with : [libgravity_vk],
@@ -517,7 +514,7 @@ if with_tests
       'gravity_barrier_fixes',
       'tests/hk-barrier-fixes.c',
       c_args : gravity_diagnostic_c_args,
-      include_directories : [inc_gallium, inc_gallium_aux, inc_include,
+      include_directories : [inc_include,
                              inc_src, inc_gravity],
       dependencies : [gravity_vk_deps],
       link_with : [libgravity_vk],

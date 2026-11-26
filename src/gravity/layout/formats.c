@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: MIT
  */
 
-#include "agx_pack.h"
+#include "gravity/lib/agx_hw.h"
 #include "layout.h"
 
 #define AIL_ISA_FORMAT__ PIPE_FORMAT_NONE

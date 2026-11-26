@@ -18,7 +18,7 @@
 #include "util/u_thread.h"
 #include "util/vma.h"
 #include "agx_bo.h"
-#include "agx_pack.h"
+#include "agx_hw.h"
 #include "layout.h"
 #include "libagx_dgc.h"
 

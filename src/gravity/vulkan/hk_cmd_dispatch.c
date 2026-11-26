@@ -10,8 +10,7 @@
 #include "vulkan/vulkan_core.h"
 #include "agx_helpers.h"
 #include "agx_apple9.h"
-#include "pipe/p_defines.h"
-#include "agx_pack.h"
+#include "agx_hw.h"
 #include "agx_tilebuffer.h"
 #include "hk_buffer.h"
 #include "hk_cmd_buffer.h"
@@ -89,111 +88,6 @@ static struct agx_ptr
 hk_apple9_alloc(void *data, size_t size, size_t alignment)
 {
    return hk_pool_usc_alloc(data, size, alignment);
-}
-
-/* Per-view texture metadata read by shader queries and bounds checks. */
-void
-hk_apple9_texture_info(uint32_t *data, const struct agx_texture_packed *state)
-{
-   memset(data, 0, AGX_APPLE9_TEXTURE_INFO_STRIDE);
-   agx_unpack(stderr, state, TEXTURE, image);
-   data[0] = u_minify(image.width, image.first_level);
-   data[1] = u_minify(image.height, image.first_level);
-   data[2] = image.dimension == AGX_TEXTURE_DIMENSION_3D
-      ? u_minify(image.depth, image.first_level)
-      : image.layout == AGX_LAYOUT_LINEAR && image.extended
-         ? image.depth_linear : image.depth;
-   /* Null images use a dummy zero-page texture for safe hardware sampling.
-    * Preserve their logical emptiness for shader-side LOD queries. */
-   data[3] = image.address == AGX_ZERO_PAGE_ADDRESS
-                ? 0 : image.last_level - image.first_level + 1;
-   data[4] = (image.dimension == AGX_TEXTURE_DIMENSION_2D_MULTISAMPLED ||
-              image.dimension == AGX_TEXTURE_DIMENSION_2D_ARRAY_MULTISAMPLED)
-      ? (2 << image.samples) : 1;
-   const unsigned channels[] = {image.swizzle_r, image.swizzle_g,
-                                image.swizzle_b, image.swizzle_a};
-   for (unsigned c = 0; c < 4; ++c) {
-      unsigned swizzle = channels[c] == AGX_CHANNEL_0 ? PIPE_SWIZZLE_0 :
-                         channels[c] == AGX_CHANNEL_1 ? PIPE_SWIZZLE_1 : channels[c];
-      data[7] |= swizzle << (3 * c);
-   }
-}
-
-/* Sampler state for the software sampling paths. */
-bool
-hk_apple9_runtime_sampler(uint32_t *data, const struct agx_sampler_packed *state,
-                          bool clamp_to_edge)
-{
-   static const uint32_t wraps[] = {
-      PIPE_TEX_WRAP_CLAMP_TO_EDGE, PIPE_TEX_WRAP_REPEAT,
-      PIPE_TEX_WRAP_MIRROR_REPEAT, PIPE_TEX_WRAP_CLAMP_TO_BORDER,
-      PIPE_TEX_WRAP_CLAMP, PIPE_TEX_WRAP_MIRROR_CLAMP_TO_EDGE,
-   };
-   static const uint32_t comparisons[] = {
-      PIPE_FUNC_LEQUAL, PIPE_FUNC_GEQUAL, PIPE_FUNC_LESS, PIPE_FUNC_GREATER,
-      PIPE_FUNC_EQUAL, PIPE_FUNC_NOTEQUAL, PIPE_FUNC_ALWAYS, PIPE_FUNC_NEVER,
-   };
-
-   memset(data, 0, AGX_APPLE9_RUNTIME_SAMPLER_STRIDE);
-   agx_unpack(stderr, state, SAMPLER, sampler);
-   if (clamp_to_edge) {
-      sampler.wrap_s = AGX_WRAP_CLAMP_TO_EDGE;
-      sampler.wrap_t = AGX_WRAP_CLAMP_TO_EDGE;
-      sampler.wrap_r = AGX_WRAP_CLAMP_TO_EDGE;
-   }
-   if (sampler.wrap_s >= ARRAY_SIZE(wraps) ||
-       sampler.wrap_t >= ARRAY_SIZE(wraps) || sampler.wrap_r >= ARRAY_SIZE(wraps))
-      return false;
-   data[AGX_APPLE9_SAMP_WRAP_S] = wraps[sampler.wrap_s];
-   data[AGX_APPLE9_SAMP_WRAP_T] = wraps[sampler.wrap_t];
-   data[AGX_APPLE9_SAMP_WRAP_R] = wraps[sampler.wrap_r];
-   data[AGX_APPLE9_SAMP_MIN] = sampler.minify == AGX_FILTER_LINEAR
-      ? PIPE_TEX_FILTER_LINEAR : PIPE_TEX_FILTER_NEAREST;
-   data[AGX_APPLE9_SAMP_MAG] = sampler.magnify == AGX_FILTER_LINEAR
-      ? PIPE_TEX_FILTER_LINEAR : PIPE_TEX_FILTER_NEAREST;
-   data[AGX_APPLE9_SAMP_MIP] = sampler.mip_filter == AGX_MIP_FILTER_NONE
-      ? PIPE_TEX_MIPFILTER_NONE : sampler.mip_filter == AGX_MIP_FILTER_LINEAR
-      ? PIPE_TEX_MIPFILTER_LINEAR : PIPE_TEX_MIPFILTER_NEAREST;
-   data[AGX_APPLE9_SAMP_COMPARE] = comparisons[sampler.compare_func];
-   data[AGX_APPLE9_SAMP_MIN_LOD] = fui(sampler.minimum_lod);
-   data[AGX_APPLE9_SAMP_MAX_LOD] = fui(sampler.maximum_lod);
-   /* Honeykrisp already applies sampler bias when lowering descriptors. */
-   data[AGX_APPLE9_SAMP_BIAS] = 0;
-   data[AGX_APPLE9_SAMP_BORDER] = sampler.border_colour;
-   data[AGX_APPLE9_SAMP_PIXEL_COORDS] = sampler.pixel_coordinates;
-   data[AGX_APPLE9_SAMP_MAX_ANISOTROPY] = fui(sampler.maximum_anisotropy);
-   return true;
-}
-
-bool
-hk_apple9_native_sampler(void *out, const struct agx_sampler_packed *state,
-                         bool clamp_to_edge, const uint32_t *border)
-{
-   agx_unpack(stderr, state, SAMPLER, sampler);
-   /* Shader lowering normalizes coordinates using per-view dimensions. */
-   sampler.pixel_coordinates = false;
-   if (clamp_to_edge) {
-      sampler.wrap_s = AGX_WRAP_CLAMP_TO_EDGE;
-      sampler.wrap_t = AGX_WRAP_CLAMP_TO_EDGE;
-      sampler.wrap_r = AGX_WRAP_CLAMP_TO_EDGE;
-   }
-   bool custom = sampler.border_colour == AGX_BORDER_COLOUR_CUSTOM;
-   if (custom)
-      sampler.border_colour = AGX_BORDER_COLOUR_TRANSPARENT_BLACK;
-   memset(out, 0, AGX_APPLE9_SAMPLER_TABLE_STRIDE);
-   if (!agx_apple9_pack_sampler_state(out, &sampler))
-      return false;
-   if (custom) {
-      /* Custom border mode, with the packed colour after the 8-byte record
-       * as in G13 extended samplers. */
-      uint32_t modes;
-      memcpy(&modes, (uint8_t *)out + 4, 4);
-      modes |= (uint32_t)AGX_BORDER_COLOUR_CUSTOM << 29;
-      memcpy((uint8_t *)out + 4, &modes, 4);
-      if (border)
-         memcpy((uint8_t *)out + 8, border, 4 * sizeof(uint32_t));
-   }
-   return true;
 }
 
 void

@@ -6,7 +6,6 @@
  */
 #include "hk_device.h"
 #include "hk_apple9_mesh.h"
-#include "pipe/p_defines.h"
 #include "agx_timeline.h"
 #include "vk_util.h"
 #include "wsi_common_entrypoints.h"
@@ -21,9 +20,9 @@
 #include "hk_physical_device.h"
 #include "hk_shader.h"
 
-#include "gravity/genxml/agx_pack.h"
 #include "gravity/lib/agx_bo.h"
 #include "gravity/lib/agx_device.h"
+#include "gravity/lib/agx_hw.h"
 #include "compiler/nir/nir_builder.h"
 #include "poly/geometry.h"
 #include "util/hash_table.h"
@@ -328,9 +327,7 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
    }
    memset(samplers, 0, 64 + AGX_APPLE9_SAMPLER_TABLE_STRIDE);
    agx_apple9_pack_fetch_sampler(samplers);
-   agx_apple9_pack_sampler(samplers + 64, false, false, 1, 0, 14,
-                           PIPE_TEX_WRAP_CLAMP_TO_EDGE,
-                           PIPE_TEX_WRAP_CLAMP_TO_EDGE, 1);
+   agx_apple9_pack_reload_sampler(samplers + 64);
    dev->apple9_reload_sampler = dev->apple9_fetch_sampler->va->addr + 64;
 
    dev->apple9_compute_sysvals =

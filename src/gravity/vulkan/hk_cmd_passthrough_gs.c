@@ -29,7 +29,7 @@
 #include "hk_shader.h"
 #include "hk_shader_priv.h"
 
-#include "gravity/genxml/agx_pack.h"
+#include "gravity/lib/agx_hw.h"
 #include "gravity/libcl/libagx.h"
 #include "gravity/libcl/mesh.h"
 #include "gravity/libcl/query.h"
@@ -41,7 +41,7 @@
 #include "util/format/u_formats.h"
 #include "util/macros.h"
 #include "util/ralloc.h"
-#include "util/u_prim.h"
+#include "compiler/shader_enums.h"
 #include "vulkan/vulkan_core.h"
 #include "layout.h"
 #include "libagx_dgc.h"

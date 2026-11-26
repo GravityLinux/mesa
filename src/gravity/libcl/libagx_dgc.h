@@ -7,12 +7,7 @@
 
 #include "compiler/libcl/libcl.h"
 #include "compiler/shader_enums.h"
-#include "agx_pack.h"
-
-#define agx_push(ptr, T, cfg)                                                  \
-   for (unsigned _loop = 0; _loop < 1;                                         \
-        ++_loop, ptr = (GLOBAL void *)(((uintptr_t)ptr) + AGX_##T##_LENGTH))   \
-      agx_pack(ptr, T, cfg)
+#include "gravity/lib/agx_hw.h"
 
 static inline enum agx_index_size
 agx_translate_index_size(uint8_t size_B)
@@ -206,88 +201,43 @@ enum agx_chip {
 static inline GLOBAL uint32_t *
 agx_cdm_barrier(GLOBAL uint32_t *out, enum agx_chip chip)
 {
-   agx_push(out, CDM_BARRIER, cfg) {
-      cfg.unk_5 = true;
-      cfg.unk_6 = true;
-      cfg.unk_8 = true;
-      // cfg.unk_11 = true;
-      // cfg.unk_20 = true;
-      // cfg.unk_24 = true; if clustered?
-      if (chip == AGX_CHIP_G13X) {
-         cfg.unk_4 = true;
-         // cfg.unk_26 = true;
-      }
-
-      /* With multiple launches in the same CDM stream, we can get cache
-       * coherency (? or sync?) issues. We hit this with blits, which need - in
-       * between dispatches - need the PBE cache to be flushed and the texture
-       * cache to be invalidated. Until we know what bits mean what exactly,
-       * let's just set these after every launch to be safe. We can revisit in
-       * the future when we figure out what the bits mean.
-       */
-      cfg.unk_0 = true;
-      cfg.unk_1 = true;
-      cfg.unk_2 = true;
-      cfg.usc_cache_inval = true;
-      cfg.unk_4 = true;
-      cfg.unk_5 = true;
-      cfg.unk_6 = true;
-      cfg.unk_7 = true;
-      cfg.unk_8 = true;
-      cfg.unk_9 = true;
-      cfg.unk_10 = true;
-      cfg.unk_11 = true;
-      cfg.unk_12 = true;
-      cfg.unk_13 = true;
-      cfg.unk_14 = true;
-      cfg.unk_15 = true;
-      cfg.unk_16 = true;
-      cfg.unk_17 = true;
-      cfg.unk_18 = true;
-      cfg.unk_19 = true;
-   }
-
-   return out;
+   (void)chip;
+   /* CDM block type 3 (Barrier) with full cache flush/invalidation bits 0..19. */
+   out[0] = 0x600fffffu;
+   return out + 1;
 }
 
 static inline GLOBAL uint32_t *
 agx_cdm_terminate(GLOBAL uint32_t *out)
 {
-   agx_push(out, CDM_STREAM_TERMINATE, _)
-      ;
-
-   return out;
+   out[0] = 2u << 29;
+   out[1] = 0;
+   return out + 2;
 }
 
 static inline GLOBAL uint32_t *
 agx_vdm_terminate(GLOBAL uint32_t *out)
 {
-   agx_push(out, VDM_STREAM_TERMINATE, _)
-      ;
-
-   return out;
+   out[0] = 6u << 29;
+   for (unsigned i = 1; i < 8; ++i)
+      out[i] = 0;
+   return out + 8;
 }
 
 static inline GLOBAL uint32_t *
 agx_cdm_jump(GLOBAL uint32_t *out, uint64_t target)
 {
-   agx_push(out, CDM_STREAM_LINK, cfg) {
-      cfg.target_lo = target & BITFIELD_MASK(32);
-      cfg.target_hi = target >> 32;
-   }
-
-   return out;
+   out[0] = (1u << 29) | ((uint32_t)(target >> 32) & 0xffu);
+   out[1] = (uint32_t)target;
+   return out + 2;
 }
 
 static inline GLOBAL uint32_t *
 agx_vdm_jump(GLOBAL uint32_t *out, uint64_t target)
 {
-   agx_push(out, VDM_STREAM_LINK, cfg) {
-      cfg.target_lo = target & BITFIELD_MASK(32);
-      cfg.target_hi = target >> 32;
-   }
-
-   return out;
+   out[0] = (4u << 29) | ((uint32_t)(target >> 32) & 0xffu);
+   out[1] = (uint32_t)target;
+   return out + 2;
 }
 
 static inline GLOBAL uint32_t *

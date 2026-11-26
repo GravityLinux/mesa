@@ -4,7 +4,7 @@
  * Copyright 2022-2023 Collabora Ltd. and Red Hat Inc.
  * SPDX-License-Identifier: MIT
  */
-#include "pipe/p_defines.h"
+#include "gallium/include/pipe/p_defines.h"
 #include "vulkan/vulkan_core.h"
 #include "agx_abi.h"
 #include "agx_nir_texture.h"

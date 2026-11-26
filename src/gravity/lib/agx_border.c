@@ -7,7 +7,7 @@
 #include "util/format/u_format.h"
 #include "util/half_float.h"
 #include "agx_border.h"
-#include "agx_pack.h"
+#include "agx_hw.h"
 
 /*
  * AGX allows the sampler descriptor to specify a custom border colour. The
@@ -185,10 +185,8 @@ agx_pack_border(struct agx_border_packed *out, const uint32_t in[4],
             desc->colorspace == UTIL_FORMAT_COLORSPACE_ZS ? 0 : i;
    }
 
-   agx_pack(out, BORDER, cfg) {
-      cfg.channel_0 = pack_channel(in[channel_map[0]], format, 0);
-      cfg.channel_1 = pack_channel(in[channel_map[1]], format, 1);
-      cfg.channel_2 = pack_channel(in[channel_map[2]], format, 2);
-      cfg.channel_3 = pack_channel(in[channel_map[3]], format, 3);
-   }
+   out->opaque[0] = pack_channel(in[channel_map[0]], format, 0);
+   out->opaque[1] = pack_channel(in[channel_map[1]], format, 1);
+   out->opaque[2] = pack_channel(in[channel_map[2]], format, 2);
+   out->opaque[3] = pack_channel(in[channel_map[3]], format, 3);
 }

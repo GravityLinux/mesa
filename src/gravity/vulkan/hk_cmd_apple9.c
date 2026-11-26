@@ -6,9 +6,8 @@
 #include "gravity/compiler/agx_nir.h"
 #include "gravity/lib/agx_apple9.h"
 #include "gravity/lib/agx_nir_apple9_tilebuffer.h"
-#include "pipe/p_defines.h"
+#include "util/blend.h"
 #include "util/u_math.h"
-#include "util/u_prim.h"
 #include "util/u_debug.h"
 #include "vk_blend.h"
 #include "vk_util.h"
@@ -3531,14 +3530,9 @@ hk_apple9_draw_impl(struct hk_cmd_buffer *cmd, uint32_t draw_id,
          clamp_min = dyn->vp.depth_clamp_range.minDepthClamp;
          clamp_max = dyn->vp.depth_clamp_range.maxDepthClamp;
       }
-      agx_pack(&scissors[v], SCISSOR, cfg) {
-         cfg.min_x = minx;
-         cfg.min_y = miny;
-         cfg.max_x = maxx;
-         cfg.max_y = maxy;
-         cfg.min_z = dyn->rs.depth_clamp_enable ? clamp_min : 0;
-         cfg.max_z = dyn->rs.depth_clamp_enable ? clamp_max : 1;
-      }
+      agx_pack_scissor(&scissors[v], minx, maxx, miny, maxy,
+                       dyn->rs.depth_clamp_enable ? clamp_min : 0.0f,
+                       dyn->rs.depth_clamp_enable ? clamp_max : 1.0f);
       /* The scissor range bounds fixed-function depth only; shaders clamp
        * their own depth exports (hk_apple9_clamp_depth_export). */
       if (v == 0) {
@@ -3615,11 +3609,9 @@ hk_apple9_draw_impl(struct hk_cmd_buffer *cmd, uint32_t draw_id,
                                   : 1.0f;
       assert(cs->cr.dbias_is_int == (unorm ? U_TRISTATE_YES : U_TRISTATE_NO));
       struct agx_depth_bias_packed depth_bias;
-      agx_pack(&depth_bias, DEPTH_BIAS, cfg) {
-         cfg.depth_bias = dyn->rs.depth_bias.constant_factor * scale;
-         cfg.slope_scale = dyn->rs.depth_bias.slope_factor;
-         cfg.clamp = dyn->rs.depth_bias.clamp;
-      }
+      agx_pack_depth_bias(&depth_bias, dyn->rs.depth_bias.constant_factor * scale,
+                          dyn->rs.depth_bias.slope_factor,
+                          dyn->rs.depth_bias.clamp);
       unsigned count = cs->depth_bias.size / AGX_DEPTH_BIAS_LENGTH;
       if (count && !memcmp((uint8_t *)cs->depth_bias.data +
                               (count - 1) * AGX_DEPTH_BIAS_LENGTH,
@@ -3652,27 +3644,21 @@ hk_apple9_draw_impl(struct hk_cmd_buffer *cmd, uint32_t draw_id,
       const struct vk_stencil_test_face_state *st =
          face ? &dyn->ds.stencil.back : &dyn->ds.stencil.front;
       record->depth_face[face] |= st->reference & 0xff;
-      agx_pack(&record->stencil[face], FRAGMENT_STENCIL, cfg) {
-         cfg.compare = stencil ? st->op.compare : AGX_ZS_FUNC_ALWAYS;
-         cfg.write_mask = stencil ? st->write_mask : 0xff;
-         cfg.read_mask = stencil ? st->compare_mask : 0xff;
-         cfg.depth_pass = stencil ? st->op.pass : AGX_STENCIL_OP_KEEP;
-         cfg.depth_fail = stencil ? st->op.depth_fail : AGX_STENCIL_OP_KEEP;
-         cfg.stencil_fail = stencil ? st->op.fail : AGX_STENCIL_OP_KEEP;
-      }
+      record->stencil[face] = agx_pack_fragment_stencil(
+         stencil ? st->write_mask : 0xff, stencil ? st->compare_mask : 0xff,
+         stencil ? (enum agx_stencil_op)st->op.pass : AGX_STENCIL_OP_KEEP,
+         stencil ? (enum agx_stencil_op)st->op.depth_fail : AGX_STENCIL_OP_KEEP,
+         stencil ? (enum agx_stencil_op)st->op.fail : AGX_STENCIL_OP_KEEP,
+         stencil ? (enum agx_zs_func)st->op.compare : AGX_ZS_FUNC_ALWAYS);
    }
-   struct agx_cull_packed cull;
-   agx_pack(&cull, CULL, cfg) {
-      cfg.cull_front = dyn->rs.cull_mode & VK_CULL_MODE_FRONT_BIT;
-      cfg.cull_back = dyn->rs.cull_mode & VK_CULL_MODE_BACK_BIT;
-      cfg.depth_clip = vk_rasterization_state_depth_clip_enable(&dyn->rs);
-      cfg.depth_clamp = !cfg.depth_clip;
-      cfg.rasterizer_discard = rasterizer_discard;
+   bool depth_clip = vk_rasterization_state_depth_clip_enable(&dyn->rs);
+   record->raster_control = agx_pack_cull(
+      (dyn->rs.cull_mode & VK_CULL_MODE_FRONT_BIT) != 0,
+      (dyn->rs.cull_mode & VK_CULL_MODE_BACK_BIT) != 0, 0, depth_clip,
+      !depth_clip,
       /* Bresenham lines cover every sample of a covered pixel. */
-      cfg.primitive_msaa =
-         lines && dyn->rs.line.mode == VK_LINE_RASTERIZATION_MODE_BRESENHAM_KHR;
-   }
-   memcpy(&record->raster_control, &cull, 4);
+      lines && dyn->rs.line.mode == VK_LINE_RASTERIZATION_MODE_BRESENHAM_KHR,
+      false, rasterizer_discard);
    bool front_ccw = dyn->rs.front_face == VK_FRONT_FACE_COUNTER_CLOCKWISE;
    /* The hardware-VS TES consumes the tessellator's unswapped indices, so
     * encode its domain winding here. Native TES already applies the existing

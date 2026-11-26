@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: MIT
 
 inc_gravity = include_directories([
-   '.', 'layout', 'lib', 'genxml', 'compiler'
+   '.', 'layout', 'lib', 'compiler'
 ])
 
 libgravity_debug = static_library(
@@ -14,7 +14,6 @@ libgravity_debug = static_library(
 )
 idep_gravity_debug = declare_dependency(link_with : [libgravity_debug])
 
-subdir('genxml')
 subdir('libcl')
 subdir('compiler')
 subdir('clc')

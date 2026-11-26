@@ -35,11 +35,11 @@ idep_gravity_cl_shaders_h = declare_dependency(
 
 libgravity_lib = static_library(
   'gravity_lib',
-  [libgravity_lib_files, gravity_libcl_shaders, gravity_pack, sha1_h],
-  include_directories : [inc_gallium, inc_gravity],
+  [libgravity_lib_files, gravity_libcl_shaders, sha1_h],
+  include_directories : [inc_gravity],
   c_args : [no_override_init_args, '-Wno-c2x-extensions'],
   gnu_symbol_visibility : 'hidden',
-  link_with: [libpoly_nir],
+  link_with: [libpoly_nir, libgravity_layout],
   dependencies: [idep_gravity_debug, dep_libdrm, dep_valgrind, idep_nir, idep_mesautil, idep_gravity_cl, idep_libpoly],
   build_by_default : false,
 )
@@ -89,7 +89,8 @@ if with_tests
       ),
       c_args : [c_msvc_compat_args, no_override_init_args],
       gnu_symbol_visibility : 'hidden',
-      dependencies: [idep_gtest, idep_gravity_pack, idep_mesautil, idep_nir],
+      include_directories : [inc_gravity],
+      dependencies: [idep_gtest, idep_mesautil, idep_nir],
       link_with : [libgravity_lib, libgravity_layout, libgravity_compiler],
     ),
     suite : ['gravity'],

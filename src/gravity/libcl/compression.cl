@@ -3,9 +3,10 @@
  * SPDX-License-Identifier: MIT
  */
 #include "compiler/libcl/libcl.h"
+#include "compiler/libcl/libcl.h"
+#include "util/bitpack_helpers.h"
 #include "compiler/nir/nir_defines.h"
 #include "compiler/shader_enums.h"
-#include "agx_pack.h"
 #include "libagx_intrinsics.h"
 
 /*
