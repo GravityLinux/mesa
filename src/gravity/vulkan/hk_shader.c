@@ -477,7 +477,9 @@ hk_make_feature_key(const struct vk_features *feats)
           ((!feats || feats->conditionalRendering)
               ? HK_FEAT_COND_RENDER : 0) |
           ((!feats || feats->meshShaderQueries)
-              ? HK_FEAT_MESH_QUERIES : 0);
+              ? HK_FEAT_MESH_QUERIES : 0) |
+          ((!feats || feats->fragmentShaderBarycentric)
+              ? HK_FEAT_BARYCENTRIC : 0);
 }
 
 static void

@@ -343,32 +343,6 @@ hk_apple9_native_launch_parameters(
    return true;
 }
 
-bool
-hk_apple9_mesh_command_build_ex(void *out, size_t capacity,
-                                const struct agx_apple9_render_pipeline *p,
-                                const uint32_t state[AGX_APPLE9_MESH_STATE_WORDS],
-                                const uint32_t groups[3],
-                                const uint32_t object_local_size[3], bool enable,
-                                bool multi_parent)
-{
-   size_t bytes;
-   return hk_apple9_mesh_command_build_delta_ex(
-             out, capacity, p, state, groups, object_local_size, enable,
-             multi_parent, NULL, NULL, &bytes) &&
-          bytes == HK_APPLE9_MESH_COMMAND_BYTES;
-}
-
-bool
-hk_apple9_mesh_command_build(void *out, size_t capacity,
-                             const struct agx_apple9_render_pipeline *p,
-                             const uint32_t state[AGX_APPLE9_MESH_STATE_WORDS],
-                             const uint32_t groups[3],
-                             const uint32_t object_local_size[3], bool enable)
-{
-   return hk_apple9_mesh_command_build_ex(out, capacity, p, state, groups,
-                                          object_local_size, enable, false);
-}
-
 /* The PPP state blocks of a record, in update-chain order: byte offset and
  * length in words. The viewport block may move and grow (several viewports). */
 static unsigned
@@ -399,39 +373,26 @@ hk_apple9_ppp_viewport_valid(const struct agx_apple9_render_pipeline *p)
           vp_words * 4u <= AGX_APPLE9_PPP_RECORD_MAX - vp_off;
 }
 
-/* As hk_apple9_mesh_command_build_ex, but when the previous native block of the
- * same render left PPP state `previous` (CPU bytes of its record), update only
- * the blocks whose bytes changed, always including the first (its header):
- * PPP state persists across a render's blocks, and Metal's second block of a
- * render updates one block (Air D2 capture). *bytes is the block length. */
-bool
-hk_apple9_mesh_command_build_delta_ex(void *out, size_t capacity,
-                                      const struct agx_apple9_render_pipeline *p,
-                                      const uint32_t state[AGX_APPLE9_MESH_STATE_WORDS],
-                                      const uint32_t groups[3],
-                                      const uint32_t object_local_size[3],
-                                      bool enable, bool multi_parent,
-                                      const uint8_t *previous,
-                                      const uint8_t *record, size_t *bytes)
+/* Validate common VDM mesh packet invariants and emit the mesh state header
+ * plus PPP delta updates. When the previous native block of the same render
+ * left PPP state `previous` (CPU bytes of its record), update only the blocks
+ * whose bytes changed, always including the first (its header). */
+static bool
+hk_apple9_mesh_command_emit_prefix(
+   uint32_t *words, unsigned *at_out, void *out, size_t capacity,
+   size_t min_capacity, const struct agx_apple9_render_pipeline *p,
+   const uint32_t state[AGX_APPLE9_MESH_STATE_WORDS],
+   const uint32_t object_local_size[3], bool enable, const uint8_t *previous,
+   const uint8_t *record, size_t *bytes)
 {
-   if (!enable || !out || !p || !state || !groups || !object_local_size ||
-       !bytes || capacity < HK_APPLE9_MESH_COMMAND_BYTES ||
+   if (!enable || !out || !p || !state || !object_local_size || !bytes ||
+       capacity < min_capacity ||
        object_local_size[1] != 1 || object_local_size[2] != 1 ||
        p->primitive > 0xf || (p->ppp & 3) ||
        p->ppp > UINT32_MAX - AGX_APPLE9_PPP_RECORD_MAX ||
        !hk_apple9_ppp_viewport_valid(p))
       return false;
-   if (multi_parent) {
-      if (!hk_apple9_native_object_grid_valid(groups) ||
-          (object_local_size[0] != AGX_APPLE9_NATIVE_THREADS &&
-           object_local_size[0] != AGX_APPLE9_NATIVE_SERIAL_THREADS))
-         return false;
-   } else {
-      if (groups[0] != 1 || groups[1] != 1 || groups[2] != 1 ||
-          object_local_size[0] != AGX_APPLE9_NATIVE_THREADS)
-         return false;
-   }
-   uint32_t words[HK_APPLE9_MESH_COMMAND_BYTES / 4];
+
    memcpy(words, state, AGX_APPLE9_MESH_STATE_WORDS * 4);
    unsigned at = AGX_APPLE9_MESH_STATE_WORDS;
    /* Each update names a block; the word before it carries its length. */
@@ -446,6 +407,40 @@ hk_apple9_mesh_command_build_delta_ex(void *out, size_t capacity,
       words[at++] = length[i] << 8;
       words[at++] = p->ppp + offset[i];
    }
+   *at_out = at;
+   return true;
+}
+
+bool
+hk_apple9_mesh_command_build_delta_ex(void *out, size_t capacity,
+                                      const struct agx_apple9_render_pipeline *p,
+                                      const uint32_t state[AGX_APPLE9_MESH_STATE_WORDS],
+                                      const uint32_t groups[3],
+                                      const uint32_t object_local_size[3],
+                                      bool enable, bool multi_parent,
+                                      const uint8_t *previous,
+                                      const uint8_t *record, size_t *bytes)
+{
+   if (!groups)
+      return false;
+   if (multi_parent) {
+      if (!hk_apple9_native_object_grid_valid(groups) ||
+          (object_local_size &&
+           object_local_size[0] != AGX_APPLE9_NATIVE_THREADS &&
+           object_local_size[0] != AGX_APPLE9_NATIVE_SERIAL_THREADS))
+         return false;
+   } else {
+      if (groups[0] != 1 || groups[1] != 1 || groups[2] != 1 ||
+          (object_local_size &&
+           object_local_size[0] != AGX_APPLE9_NATIVE_THREADS))
+         return false;
+   }
+   uint32_t words[HK_APPLE9_MESH_COMMAND_BYTES / 4];
+   unsigned at = 0;
+   if (!hk_apple9_mesh_command_emit_prefix(
+          words, &at, out, capacity, HK_APPLE9_MESH_COMMAND_BYTES, p, state,
+          object_local_size, enable, previous, record, bytes))
+      return false;
    words[at++] = 0x70000000 | (p->primitive << 8);
    /* The dispatch tail carries total threads, then local threads. The mesh
     * state count is independent of object entry participation. Launch the
@@ -462,20 +457,6 @@ hk_apple9_mesh_command_build_delta_ex(void *out, size_t capacity,
    return true;
 }
 
-bool
-hk_apple9_mesh_command_build_delta(void *out, size_t capacity,
-                                   const struct agx_apple9_render_pipeline *p,
-                                   const uint32_t state[AGX_APPLE9_MESH_STATE_WORDS],
-                                   const uint32_t groups[3],
-                                   const uint32_t object_local_size[3], bool enable,
-                                   const uint8_t *previous, const uint8_t *record,
-                                   size_t *bytes)
-{
-   return hk_apple9_mesh_command_build_delta_ex(
-      out, capacity, p, state, groups, object_local_size, enable, false,
-      previous, record, bytes);
-}
-
 /* Native 6-word VDM indirect OBJECT+MESH dispatch packet (0x72000600):
  * [0x70000000 | BIT(25) | (prim << 8)] [addr_hi] [addr_lo] [tpx] [tpy] [tpz]
  * pointing directly at {uint32_t x, y, z} with zero CDM compute pre-pass. */
@@ -486,31 +467,17 @@ hk_apple9_mesh_command_build_indirect_delta(
    const uint32_t object_local_size[3], bool enable,
    const uint8_t *previous, const uint8_t *record, size_t *bytes)
 {
-   if (!enable || !out || !p || !state || !indirect_addr || (indirect_addr & 3) ||
-       !object_local_size || !bytes ||
-       capacity < HK_APPLE9_MESH_INDIRECT_COMMAND_BYTES ||
-       (object_local_size[0] != AGX_APPLE9_NATIVE_THREADS &&
-        object_local_size[0] != AGX_APPLE9_NATIVE_SERIAL_THREADS) ||
-       object_local_size[1] != 1 || object_local_size[2] != 1 ||
-       p->primitive > 0xf || (p->ppp & 3) ||
-       p->ppp > UINT32_MAX - AGX_APPLE9_PPP_RECORD_MAX ||
-       !hk_apple9_ppp_viewport_valid(p))
+   if (!indirect_addr || (indirect_addr & 3) ||
+       (object_local_size &&
+        object_local_size[0] != AGX_APPLE9_NATIVE_THREADS &&
+        object_local_size[0] != AGX_APPLE9_NATIVE_SERIAL_THREADS))
       return false;
-
    uint32_t words[HK_APPLE9_MESH_INDIRECT_COMMAND_BYTES / 4];
-   memcpy(words, state, AGX_APPLE9_MESH_STATE_WORDS * 4);
-   unsigned at = AGX_APPLE9_MESH_STATE_WORDS;
-   uint16_t offset[9];
-   uint8_t length[9];
-   unsigned blocks = hk_apple9_ppp_blocks(p, offset, length);
-   for (unsigned i = 0; i < blocks; ++i) {
-      if (previous && record && i &&
-          (i != 5 || (offset[i] == 0xc0 && length[i] == 10)) &&
-          !memcmp(previous + offset[i], record + offset[i], length[i] * 4u))
-         continue;
-      words[at++] = length[i] << 8;
-      words[at++] = p->ppp + offset[i];
-   }
+   unsigned at = 0;
+   if (!hk_apple9_mesh_command_emit_prefix(
+          words, &at, out, capacity, HK_APPLE9_MESH_INDIRECT_COMMAND_BYTES, p,
+          state, object_local_size, enable, previous, record, bytes))
+      return false;
    words[at++] = 0x72000000u | (p->primitive << 8);
    words[at++] = (uint32_t)(indirect_addr >> 32);
    words[at++] = (uint32_t)indirect_addr;
@@ -521,18 +488,4 @@ hk_apple9_mesh_command_build_indirect_delta(
    memcpy(out, words, at * 4);
    *bytes = at * 4;
    return true;
-}
-
-bool
-hk_apple9_mesh_command_build_indirect(
-   void *out, size_t capacity,
-   const struct agx_apple9_render_pipeline *pipeline,
-   const uint32_t state[AGX_APPLE9_MESH_STATE_WORDS], uint64_t indirect_addr,
-   const uint32_t object_local_size[3], bool enable)
-{
-   size_t bytes;
-   return hk_apple9_mesh_command_build_indirect_delta(
-             out, capacity, pipeline, state, indirect_addr, object_local_size,
-             enable, NULL, NULL, &bytes) &&
-          bytes == HK_APPLE9_MESH_INDIRECT_COMMAND_BYTES;
 }

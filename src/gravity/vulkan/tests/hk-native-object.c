@@ -23,6 +23,35 @@
    } while (0)
 #include "hk-test-usc.h"
 
+static bool
+build_mesh_command_ex(void *out, size_t capacity,
+                      const struct agx_apple9_render_pipeline *p,
+                      const uint32_t state[AGX_APPLE9_MESH_STATE_WORDS],
+                      const uint32_t groups[3],
+                      const uint32_t object_local_size[3], bool enable,
+                      bool multi_parent)
+{
+   size_t bytes = 0;
+   return hk_apple9_mesh_command_build_delta_ex(
+             out, capacity, p, state, groups, object_local_size, enable,
+             multi_parent, NULL, NULL, &bytes) &&
+          bytes == HK_APPLE9_MESH_COMMAND_BYTES;
+}
+
+static bool
+build_mesh_command_indirect(void *out, size_t capacity,
+                            const struct agx_apple9_render_pipeline *p,
+                            const uint32_t state[AGX_APPLE9_MESH_STATE_WORDS],
+                            uint64_t indirect_addr,
+                            const uint32_t object_local_size[3], bool enable)
+{
+   size_t bytes = 0;
+   return hk_apple9_mesh_command_build_indirect_delta(
+             out, capacity, p, state, indirect_addr, object_local_size, enable,
+             NULL, NULL, &bytes) &&
+          bytes == HK_APPLE9_MESH_INDIRECT_COMMAND_BYTES;
+}
+
 static unsigned allocations, live_bos, vk_allocs, fail_vk_alloc_at;
 
 static void *
@@ -363,23 +392,23 @@ check_shader_and_vdm_contract(void)
    uint32_t saved[HK_APPLE9_MESH_COMMAND_BYTES / 4];
 
    /* multi_parent=true accepts 3D multi-parent grids up to 2^22 with T16 and T32. */
-   CHECK(hk_apple9_mesh_command_build_ex(cmd_words, sizeof(cmd_words), &pipeline,
+   CHECK(build_mesh_command_ex(cmd_words, sizeof(cmd_words), &pipeline,
                                          state, g_multi, l16, true, true));
    CHECK(cmd_words[0] == 0x40000d2c && cmd_words[39] == 0xc0000000);
    CHECK(cmd_words[33] == 64 && cmd_words[34] == 3 && cmd_words[35] == 2);
    CHECK(cmd_words[36] == 16 && cmd_words[37] == 1 && cmd_words[38] == 1);
 
-   CHECK(hk_apple9_mesh_command_build_ex(cmd_words, sizeof(cmd_words), &pipeline,
+   CHECK(build_mesh_command_ex(cmd_words, sizeof(cmd_words), &pipeline,
                                          state, g_multi, l32, true, true));
    CHECK(cmd_words[33] == 128 && cmd_words[34] == 3 && cmd_words[35] == 2);
    CHECK(cmd_words[36] == 32 && cmd_words[37] == 1 && cmd_words[38] == 1);
 
-   CHECK(hk_apple9_mesh_command_build_ex(cmd_words, sizeof(cmd_words), &pipeline,
+   CHECK(build_mesh_command_ex(cmd_words, sizeof(cmd_words), &pipeline,
                                          state, g_max, l32, true, true));
    CHECK(cmd_words[33] == 65535u * 32u && cmd_words[34] == 16 &&
          cmd_words[35] == 1);
 
-   CHECK(hk_apple9_mesh_command_build_ex(cmd_words, sizeof(cmd_words), &pipeline,
+   CHECK(build_mesh_command_ex(cmd_words, sizeof(cmd_words), &pipeline,
                                          state, g_obj_2m, l32, true, true));
    CHECK(cmd_words[33] == 2048u * 32u && cmd_words[34] == 2048u &&
          cmd_words[35] == 1);
@@ -388,7 +417,7 @@ check_shader_and_vdm_contract(void)
     * tpx, tpy, tpz, 0xc0000000). */
    const uint64_t ind_va = UINT64_C(0x000001000001c5c0);
    uint32_t ind_words[HK_APPLE9_MESH_INDIRECT_COMMAND_BYTES / 4] = {0};
-   CHECK(hk_apple9_mesh_command_build_indirect(ind_words, sizeof(ind_words),
+   CHECK(build_mesh_command_indirect(ind_words, sizeof(ind_words),
                                                &pipeline, state, ind_va, l32,
                                                true));
    CHECK(ind_words[0] == 0x40000d2c);
@@ -397,15 +426,15 @@ check_shader_and_vdm_contract(void)
    CHECK(ind_words[34] == (uint32_t)ind_va);
    CHECK(ind_words[35] == 32 && ind_words[36] == 1 && ind_words[37] == 1);
    CHECK(ind_words[38] == 0xc0000000u);
-   CHECK(!hk_apple9_mesh_command_build_indirect(ind_words, sizeof(ind_words),
+   CHECK(!build_mesh_command_indirect(ind_words, sizeof(ind_words),
                                                 &pipeline, state, 0, l32, true));
-   CHECK(!hk_apple9_mesh_command_build_indirect(ind_words, sizeof(ind_words),
+   CHECK(!build_mesh_command_indirect(ind_words, sizeof(ind_words),
                                                 &pipeline, state, ind_va + 2,
                                                 l32, true));
-   CHECK(!hk_apple9_mesh_command_build_indirect(ind_words, sizeof(ind_words),
+   CHECK(!build_mesh_command_indirect(ind_words, sizeof(ind_words),
                                                 &pipeline, state, ind_va, l64,
                                                 true));
-   CHECK(!hk_apple9_mesh_command_build_indirect(ind_words, sizeof(ind_words),
+   CHECK(!build_mesh_command_indirect(ind_words, sizeof(ind_words),
                                                 &pipeline, state, ind_va, l32,
                                                 false));
 
@@ -419,21 +448,21 @@ check_shader_and_vdm_contract(void)
 
    /* Reject out-of-range grids / local sizes without mutating cmd_words. */
    memcpy(saved, cmd_words, sizeof(cmd_words));
-   CHECK(!hk_apple9_mesh_command_build_ex(cmd_words, sizeof(cmd_words), &pipeline,
+   CHECK(!build_mesh_command_ex(cmd_words, sizeof(cmd_words), &pipeline,
                                           state, g_over, l32, true, true));
    CHECK(!memcmp(saved, cmd_words, sizeof(cmd_words)));
-   CHECK(!hk_apple9_mesh_command_build_ex(cmd_words, sizeof(cmd_words), &pipeline,
+   CHECK(!build_mesh_command_ex(cmd_words, sizeof(cmd_words), &pipeline,
                                           state, g_total_over, l32, true, true));
    CHECK(!memcmp(saved, cmd_words, sizeof(cmd_words)));
-   CHECK(!hk_apple9_mesh_command_build_ex(cmd_words, sizeof(cmd_words), &pipeline,
+   CHECK(!build_mesh_command_ex(cmd_words, sizeof(cmd_words), &pipeline,
                                           state, g_multi, l64, true, true));
    CHECK(!memcmp(saved, cmd_words, sizeof(cmd_words)));
    /* Phase 1 multi_parent=false strictly rejects groups > 1 and T32. */
-   CHECK(!hk_apple9_mesh_command_build_ex(cmd_words, sizeof(cmd_words), &pipeline,
+   CHECK(!build_mesh_command_ex(cmd_words, sizeof(cmd_words), &pipeline,
                                           state, g_multi, l16, true, false));
    CHECK(!memcmp(saved, cmd_words, sizeof(cmd_words)));
    const uint32_t g1[3] = {1, 1, 1};
-   CHECK(!hk_apple9_mesh_command_build_ex(cmd_words, sizeof(cmd_words), &pipeline,
+   CHECK(!build_mesh_command_ex(cmd_words, sizeof(cmd_words), &pipeline,
                                           state, g1, l32, true, false));
    CHECK(!memcmp(saved, cmd_words, sizeof(cmd_words)));
 }
@@ -536,8 +565,9 @@ check_vdm_recording(struct hk_device *dev, struct hk_api_shader *task,
    };
    const struct agx_apple9_uniform_draw record = {0};
    const struct agx_draw draw = {.b = agx_3d(3, 1, 1)};
-   CHECK(hk_apple9_record_draw(cmd, &cs, &pipeline, draw, 0x8000, groups,
-                               payload_gpu, native_mesh, main, &record));
+   CHECK(hk_apple9_record_draw_ex(cmd, &cs, &pipeline, draw, 0x8000, groups,
+                                  false, payload_gpu, native_mesh, main,
+                                  &record, NULL));
    CHECK(cmd->vk.record_result == VK_SUCCESS);
    CHECK(cs.apple9_native_mesh);
    CHECK(!(cs.pre_raster_reads & HK_READS_INTERNAL));
@@ -909,6 +939,107 @@ check_indirect_count_recording(struct hk_device *dev,
             a->out_grid);
    }
    CHECK(indirect_helper_args[0].out_grid != indirect_helper_args[1].out_grid);
+   CHECK(dev->mesh_heap == NULL);
+
+   /* 3. Multiview IndirectCountEXT (2 views, both batched and split-stream):
+    * dispatches the view-independent clamp ONCE on view 0, reuses the same
+    * out_grid VA in both views' VDM packets, and marks HK_READS_INTERNAL on
+    * every consuming graphics stream. */
+   {
+      struct vk_shader_compile_info mv_infos[] = {
+         {.stage = MESA_SHADER_TASK,
+          .nir = make_task_nir(32, 64, 0, 2, false),
+          .robustness = &vk_robustness_disabled},
+         {.stage = MESA_SHADER_MESH,
+          .nir = make_mesh_nir(64, false),
+          .robustness = &vk_robustness_disabled},
+         {.stage = MESA_SHADER_FRAGMENT,
+          .nir = make_fs_nir(),
+          .robustness = &vk_robustness_disabled},
+      };
+      struct vk_shader *mv_out[3] = {0};
+      const struct vk_render_pass_state mv_rp = {
+         .color_attachment_count = 1,
+         .color_attachment_formats = {VK_FORMAT_R8G8B8A8_UNORM},
+      };
+      const struct vk_color_blend_state mv_cb = {
+         .attachment_count = 1,
+         .color_write_enables = 1,
+         .attachments = {{.write_mask = 15}},
+      };
+      const struct vk_multiview_state mv_state = {.view_mask = 0x3};
+      const struct vk_graphics_pipeline_state mv_gstate = {
+         .rp = &mv_rp, .cb = &mv_cb, .mv = &mv_state,
+      };
+      CHECK(hk_apple9_compile_graphics(dev, 3, mv_infos, &mv_gstate, NULL, NULL,
+                                       NULL, mv_out) == VK_SUCCESS);
+      struct hk_api_shader *mv_task = container_of(mv_out[0], struct hk_api_shader, vk);
+      struct hk_api_shader *mv_mesh = container_of(mv_out[1], struct hk_api_shader, vk);
+      struct hk_api_shader *mv_fs = container_of(mv_out[2], struct hk_api_shader, vk);
+
+      cmd->state.gfx.shaders[MESA_SHADER_TASK] = mv_task;
+      cmd->state.gfx.shaders[MESA_SHADER_MESH] = mv_mesh;
+      cmd->state.gfx.shaders[MESA_SHADER_FRAGMENT] = mv_fs;
+      cmd->state.gfx.render.view_mask = 0x3;
+      cmd->state.gfx.render.layer_count = 2;
+
+      hk_cmd_buffer_end_graphics(cmd);
+      indirect_helper_calls = 0;
+      hk_CmdDrawMeshTasksIndirectCountEXT(hk_cmd_buffer_to_handle(cmd),
+                                          hk_buffer_to_handle(&grid_buf), 48,
+                                          hk_buffer_to_handle(&count_buf), 8, 1,
+                                          16);
+      CHECK(cmd->vk.record_result == VK_SUCCESS);
+      CHECK(indirect_helper_calls == 1);
+      struct hk_cs *cs_mv = cmd->current_cs.gfx;
+      CHECK(cs_mv && cs_mv->apple9_native_mesh &&
+            cs_mv->apple9_native_dispatches == 2);
+      CHECK(cs_mv->pre_raster_reads & HK_READS_INTERNAL);
+      uint64_t mv_grid = indirect_helper_args[0].out_grid;
+      CHECK(mv_grid != 0 && mv_grid != grid_buf.vk.device_address + 48);
+      CHECK(find_indirect_vdm_addr((const uint32_t *)cs_mv->start,
+                                   (const uint32_t *)cs_mv->current, 0) == mv_grid);
+      CHECK(find_indirect_vdm_addr((const uint32_t *)cs_mv->start,
+                                   (const uint32_t *)cs_mv->current, 1) == mv_grid);
+
+      /* Split-stream multiview: disable native block batching so view 0 and
+       * view 1 split into two separate graphics streams, while still running
+       * only ONE clamp dispatch and marking HK_READS_INTERNAL on both. */
+      struct hk_physical_device *pdev = hk_device_physical(dev);
+      bool saved_disable = pdev->disable_native_blocks;
+      pdev->disable_native_blocks = true;
+      hk_cmd_buffer_end_graphics(cmd);
+      indirect_helper_calls = 0;
+      hk_CmdDrawMeshTasksIndirectCountEXT(hk_cmd_buffer_to_handle(cmd),
+                                          hk_buffer_to_handle(&grid_buf), 64,
+                                          hk_buffer_to_handle(&count_buf), 8, 1,
+                                          16);
+      pdev->disable_native_blocks = saved_disable;
+      CHECK(cmd->vk.record_result == VK_SUCCESS);
+      CHECK(indirect_helper_calls == 1);
+      struct hk_cs *cs_v1 = cmd->current_cs.gfx;
+      CHECK(cs_v1 && cs_v1->apple9_native_mesh &&
+            cs_v1->apple9_native_dispatches == 1);
+      CHECK(cs_v1->pre_raster_reads & HK_READS_INTERNAL);
+      struct hk_cs *cs_v0 =
+         list_entry(cs_v1->node.prev, struct hk_cs, node);
+      CHECK(cs_v0 && cs_v0 != cs_v1 && cs_v0->apple9_native_mesh &&
+            cs_v0->apple9_native_dispatches == 1);
+      CHECK(cs_v0->pre_raster_reads & HK_READS_INTERNAL);
+      uint64_t split_grid = indirect_helper_args[0].out_grid;
+      CHECK(find_indirect_vdm_addr((const uint32_t *)cs_v0->start,
+                                   (const uint32_t *)cs_v0->current, 0) == split_grid);
+      CHECK(find_indirect_vdm_addr((const uint32_t *)cs_v1->start,
+                                   (const uint32_t *)cs_v1->current, 0) == split_grid);
+
+      cmd->state.gfx.shaders[MESA_SHADER_TASK] = task;
+      cmd->state.gfx.shaders[MESA_SHADER_MESH] = mesh;
+      cmd->state.gfx.shaders[MESA_SHADER_FRAGMENT] = fs;
+      cmd->state.gfx.render.view_mask = 0;
+      cmd->state.gfx.render.layer_count = 1;
+      for (unsigned i = 0; i < 3; ++i)
+         hk_api_shader_destroy(&dev->vk, mv_out[i], NULL);
+   }
    CHECK(dev->mesh_heap == NULL);
 
    hk_apple9_unpin_entries(cmd);

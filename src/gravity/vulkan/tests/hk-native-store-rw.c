@@ -666,6 +666,35 @@ check_vs_sw_variant(struct hk_device *dev,
    return 0;
 }
 
+static bool
+host_usc_create(void *data, uint64_t size, uint64_t reserve,
+                struct hk_descriptor_backing *out)
+{
+   struct agx_device *dev = data;
+   static uint64_t next_off = 0x200000;
+   uint8_t *map = calloc(1, size);
+   if (!map)
+      return false;
+   *out = (struct hk_descriptor_backing){
+      .addr = dev->shader_base + next_off,
+      .map = map,
+      .size = size,
+   };
+   next_off += MAX2(size, reserve) + 0x10000;
+   return true;
+}
+
+static void
+host_usc_destroy(void *data, struct hk_descriptor_backing *backing)
+{
+   free(backing->map);
+}
+
+static const struct hk_descriptor_memory_ops host_usc_ops = {
+   .create = host_usc_create,
+   .destroy = host_usc_destroy,
+};
+
 static int
 test_gpl_sw_needed(void)
 {
@@ -677,6 +706,9 @@ test_gpl_sw_needed(void)
    dev->vk.alloc = *vk_default_allocator();
    dev->dev.chip = pdev.dev.chip = AGX_CHIP_G16G;
    dev->dev.shader_base = UINT64_C(0x1000000000);
+   simple_mtx_init(&pdev.debug_compile_lock, mtx_plain);
+   simple_mtx_init(&dev->usc_heap_lock, mtx_plain);
+   hk_usc_heap_init(&dev->usc_heap, &host_usc_ops, &dev->dev);
    simple_mtx_init(&dev->apple9_bodies.lock, mtx_plain);
    list_inithead(&dev->apple9_bodies.slabs);
 
@@ -710,22 +742,54 @@ test_gpl_sw_needed(void)
       .line.stipple.enable = true,
    };
 
-   /* 1. Normal DXVK/CS2-style GPL VS (LIBRARY_BIT, FILL, next=FRAGMENT, even
-    *    with transformFeedback enabled): must NOT waste a SW-VS compile. */
+   /* 1. Normal DXVK/CS2-style GPL VS (pipeline_flags stripped of LIBRARY_BIT by
+    *    vk_pipeline_flags_init, FILL, next=FRAGMENT, even with
+    *    transformFeedback enabled): must NOT waste a SW-VS compile. */
    dev->vk.enabled_features = (struct vk_features){.transformFeedback = true};
    struct vk_graphics_pipeline_state gpl_normal = {
-      .pipeline_flags = VK_PIPELINE_CREATE_2_LIBRARY_BIT_KHR,
       .rs = &rs_fill,
    };
    CHECK(check_vs_sw_variant(dev, &gpl_normal, VK_SHADER_STAGE_FRAGMENT_BIT, false) == 0);
 
-   /* 2. Monolithic depth-only VS (!LIBRARY_BIT, !has_fragment, even with
-    *    fragmentShaderBarycentric enabled): cannot link an FS, skip SW-VS. */
+   /* 2. Linked VS+FS partition with fragmentShaderBarycentric enabled when FS
+    *    does not read barycentrics: skip SW-VS. */
    dev->vk.enabled_features = (struct vk_features){.fragmentShaderBarycentric = true};
-   struct vk_graphics_pipeline_state mono_depth = {.rs = &rs_fill};
-   CHECK(check_vs_sw_variant(dev, &mono_depth, VK_SHADER_STAGE_FRAGMENT_BIT, false) == 0);
+   {
+      nir_builder fb = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &apple9_nir_options, "simple_fs");
+      nir_store_output(&fb, nir_imm_vec4(&fb, 1, 0, 0, 1), nir_imm_int(&fb, 0),
+                       .write_mask = 0xf, .src_type = nir_type_float32,
+                       .io_semantics = {.location = FRAG_RESULT_DATA0, .num_slots = 1});
+      nir_shader_gather_info(fb.shader, nir_shader_get_entrypoint(fb.shader));
+      struct vk_shader_compile_info infos[2] = {
+         {
+            .stage = MESA_SHADER_VERTEX,
+            .next_stage_mask = VK_SHADER_STAGE_FRAGMENT_BIT,
+            .nir = build_simple_vs(),
+            .robustness = &vk_robustness_disabled,
+         },
+         {
+            .stage = MESA_SHADER_FRAGMENT,
+            .nir = fb.shader,
+            .robustness = &vk_robustness_disabled,
+         },
+      };
+      struct vk_shader *outs[2] = {NULL, NULL};
+      bool native_rejected = false;
+      VkResult res = hk_apple9_compile_graphics_path(dev, 2, infos, &gpl_normal,
+                                                     NULL, NULL, NULL, outs,
+                                                     false, &native_rejected);
+      CHECK(res == VK_SUCCESS && outs[0] != NULL && outs[1] != NULL);
+      struct hk_api_shader *vs_api = container_of(outs[0], struct hk_api_shader, vk);
+      bool has_hw = vs_api->variants[HK_VS_VARIANT_HW].bo != NULL;
+      bool has_sw = vs_api->variants[HK_VS_VARIANT_SW].bo != NULL;
+      hk_api_shader_destroy(&dev->vk, outs[0], NULL);
+      hk_api_shader_destroy(&dev->vk, outs[1], NULL);
+      CHECK(has_hw && !has_sw);
+   }
 
-   /* 3. GPL VS with fragmentShaderBarycentric enabled (CTS fast_linked_library):
+   /* 3. Standalone GPL pre-raster VS (!has_fragment, even with LIBRARY_BIT
+    *    stripped from pipeline_flags) with fragmentShaderBarycentric enabled:
     *    MUST compile SW-VS for potential passthrough GS copies. */
    CHECK(check_vs_sw_variant(dev, &gpl_normal, VK_SHADER_STAGE_FRAGMENT_BIT, true) == 0);
 
@@ -739,7 +803,6 @@ test_gpl_sw_needed(void)
    BITSET_SET(gpl_dyn_poly.dynamic, MESA_VK_DYNAMIC_RS_POLYGON_MODE);
    CHECK(check_vs_sw_variant(dev, &gpl_dyn_poly, VK_SHADER_STAGE_FRAGMENT_BIT, true) == 0);
    struct vk_graphics_pipeline_state gpl_static_point = {
-      .pipeline_flags = VK_PIPELINE_CREATE_2_LIBRARY_BIT_KHR,
       .rs = &rs_point,
    };
    CHECK(check_vs_sw_variant(dev, &gpl_static_point, VK_SHADER_STAGE_FRAGMENT_BIT, true) == 0);
@@ -749,7 +812,6 @@ test_gpl_sw_needed(void)
    BITSET_SET(gpl_dyn_stipple.dynamic, MESA_VK_DYNAMIC_RS_LINE_STIPPLE_ENABLE);
    CHECK(check_vs_sw_variant(dev, &gpl_dyn_stipple, VK_SHADER_STAGE_FRAGMENT_BIT, true) == 0);
    struct vk_graphics_pipeline_state gpl_static_stipple = {
-      .pipeline_flags = VK_PIPELINE_CREATE_2_LIBRARY_BIT_KHR,
       .rs = &rs_stipple,
    };
    CHECK(check_vs_sw_variant(dev, &gpl_static_stipple, VK_SHADER_STAGE_FRAGMENT_BIT, true) == 0);
@@ -764,6 +826,9 @@ test_gpl_sw_needed(void)
    CHECK(check_vs_sw_variant(dev, NULL, VK_SHADER_STAGE_FRAGMENT_BIT, true) == 0);
 
    hk_apple9_bodies_finish(dev);
+   hk_usc_heap_finish(&dev->usc_heap);
+   simple_mtx_destroy(&dev->usc_heap_lock);
+   simple_mtx_destroy(&pdev.debug_compile_lock);
    util_vma_heap_finish(&slab->heap);
    simple_mtx_destroy(&dev->apple9_bodies.lock);
    free(slab_mem);

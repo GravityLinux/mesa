@@ -177,7 +177,7 @@ main(void)
    CHECK(!disables_merging(dev, false, false));
    CHECK(!disables_merging(dev, false, true));
 
-   /* Cache key distinguishes static vs dynamic polygon mode / line stipple / GPL. */
+   /* Cache key distinguishes static vs dynamic polygon mode / line stipple / missing RS+VP. */
    {
       const struct vk_rasterization_state rs_fill = {
          .polygon_mode = VK_POLYGON_MODE_FILL,
@@ -187,23 +187,22 @@ main(void)
       BITSET_SET(s_dyn_poly.dynamic, MESA_VK_DYNAMIC_RS_POLYGON_MODE);
       struct vk_graphics_pipeline_state s_dyn_stipple = s_static;
       BITSET_SET(s_dyn_stipple.dynamic, MESA_VK_DYNAMIC_RS_LINE_STIPPLE_ENABLE);
-      struct vk_graphics_pipeline_state s_gpl = s_static;
-      s_gpl.pipeline_flags = VK_PIPELINE_CREATE_2_LIBRARY_BIT_KHR;
+      struct vk_graphics_pipeline_state s_fs_lib = {0};
 
-      struct hk_apple9_graphics_key k_static, k_dyn_poly, k_dyn_stipple, k_gpl;
+      struct hk_apple9_graphics_key k_static, k_dyn_poly, k_dyn_stipple, k_fs_lib;
       hk_apple9_graphics_key(&k_static, &s_static);
       hk_apple9_graphics_key(&k_dyn_poly, &s_dyn_poly);
       hk_apple9_graphics_key(&k_dyn_stipple, &s_dyn_stipple);
-      hk_apple9_graphics_key(&k_gpl, &s_gpl);
+      hk_apple9_graphics_key(&k_fs_lib, &s_fs_lib);
 
-      CHECK(!k_static.may_polygon_points && !k_static.may_line_stipple &&
-            !k_static.is_library);
+      CHECK(!k_static.may_polygon_points && !k_static.may_line_stipple);
       CHECK(k_dyn_poly.may_polygon_points && !k_dyn_poly.polygon_points);
       CHECK(k_dyn_stipple.may_line_stipple && !k_dyn_stipple.line_stipple);
-      CHECK(k_gpl.is_library);
+      CHECK(k_fs_lib.may_polygon_points && k_fs_lib.may_line_stipple &&
+            k_fs_lib.clip_negative_one_to_one_dynamic);
       CHECK(memcmp(&k_static, &k_dyn_poly, sizeof(k_static)) != 0);
       CHECK(memcmp(&k_static, &k_dyn_stipple, sizeof(k_static)) != 0);
-      CHECK(memcmp(&k_static, &k_gpl, sizeof(k_static)) != 0);
+      CHECK(memcmp(&k_static, &k_fs_lib, sizeof(k_static)) != 0);
    }
 
    /* Feature key distinguishes pipelineStatisticsQuery & primitivesGeneratedQuery. */

@@ -25,17 +25,6 @@ bool hk_apple9_native_object_enabled(void);
 bool hk_apple9_native_object_available(const struct hk_physical_device *pdev);
 bool hk_apple9_native_object_available_device(struct hk_device *dev);
 
-/* Generic 32-bit stage I/O shares the native mesh per-vertex layout. Builtins
- * other than Position need their own stage/rasterization semantics. */
-#define HK_APPLE9_NATIVE_VERTEX_IO \
-   (VARYING_BIT_POS | (UINT64_MAX << VARYING_SLOT_VAR0))
-static inline bool
-hk_apple9_native_vertex_slot(unsigned location)
-{
-   return location == VARYING_SLOT_POS ||
-          (location >= VARYING_SLOT_VAR0 && location < VARYING_SLOT_VAR0 + 32);
-}
-
 /* Per-draw parameters for Zero-PREGFX fused VS + GS -> native MESH draws.
  * Uploaded to root.draw.geometry_params (loaded via geometry_param_buffer_poly). */
 struct hk_apple9_fused_gs_params {
@@ -106,9 +95,6 @@ enum hk_apple9_native_stage {
 #define HK_APPLE9_NATIVE_LOCAL_BYTES 128
 #define HK_APPLE9_NATIVE_OUTPUT_ROOT 0
 #define HK_APPLE9_NATIVE_GRID_ROOT 64
-/* Fits alongside the entire admitted V3/P1 output interface (2080 bytes)
- * in one 32-KiB allocation. Larger output classes need a new storage model. */
-#define HK_APPLE9_NATIVE_SHARED_BYTES 28672
 
 /* Actual hardware threadgroup memory allocation (power of two, >= 128 B)
  * requested by hk_apple9_native_launch_parameters() for a native OBJECT stage. */
@@ -171,30 +157,8 @@ bool hk_apple9_mesh_command_build_delta_ex(
    const uint32_t state[AGX_APPLE9_MESH_STATE_WORDS], const uint32_t groups[3],
    const uint32_t object_local_size[3], bool enable, bool multi_parent,
    const uint8_t *previous, const uint8_t *record, size_t *bytes);
-bool hk_apple9_mesh_command_build_delta(
-   void *out, size_t capacity, const struct agx_apple9_render_pipeline *p,
-   const uint32_t state[AGX_APPLE9_MESH_STATE_WORDS], const uint32_t groups[3],
-   const uint32_t object_local_size[3], bool enable, const uint8_t *previous,
-   const uint8_t *record, size_t *bytes);
-bool hk_apple9_mesh_command_build_ex(
-   void *out, size_t capacity,
-   const struct agx_apple9_render_pipeline *pipeline,
-   const uint32_t state[AGX_APPLE9_MESH_STATE_WORDS],
-   const uint32_t object_groups[3], const uint32_t object_local_size[3],
-   bool enable, bool multi_parent);
-bool hk_apple9_mesh_command_build(
-   void *out, size_t capacity,
-   const struct agx_apple9_render_pipeline *pipeline,
-   const uint32_t state[AGX_APPLE9_MESH_STATE_WORDS],
-   const uint32_t object_groups[3], const uint32_t object_local_size[3],
-   bool enable);
 bool hk_apple9_mesh_command_build_indirect_delta(
    void *out, size_t capacity, const struct agx_apple9_render_pipeline *p,
    const uint32_t state[AGX_APPLE9_MESH_STATE_WORDS], uint64_t indirect_addr,
    const uint32_t object_local_size[3], bool enable,
    const uint8_t *previous, const uint8_t *record, size_t *bytes);
-bool hk_apple9_mesh_command_build_indirect(
-   void *out, size_t capacity,
-   const struct agx_apple9_render_pipeline *pipeline,
-   const uint32_t state[AGX_APPLE9_MESH_STATE_WORDS], uint64_t indirect_addr,
-   const uint32_t object_local_size[3], bool enable);

@@ -46,6 +46,8 @@ enum hk_feature_key {
    HK_FEAT_COND_RENDER = BITFIELD_BIT(8),
    /* Mesh shader queries instrument native OBJECT/MESH shaders. */
    HK_FEAT_MESH_QUERIES = BITFIELD_BIT(9),
+   /* Standalone pre-raster stages compile SW-VS when barycentric FS may link. */
+   HK_FEAT_BARYCENTRIC = BITFIELD_BIT(10),
 };
 
 

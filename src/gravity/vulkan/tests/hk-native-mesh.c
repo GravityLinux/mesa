@@ -12,6 +12,34 @@
 
 #define CHECK(c) do { if (!(c)) { fprintf(stderr, "%u: %s\n", __LINE__, #c); exit(1); } } while (0)
 
+static bool
+build_mesh_command(void *out, size_t capacity,
+                   const struct agx_apple9_render_pipeline *p,
+                   const uint32_t state[AGX_APPLE9_MESH_STATE_WORDS],
+                   const uint32_t groups[3],
+                   const uint32_t object_local_size[3], bool enable)
+{
+   size_t bytes = 0;
+   return hk_apple9_mesh_command_build_delta_ex(
+             out, capacity, p, state, groups, object_local_size, enable, false,
+             NULL, NULL, &bytes) &&
+          bytes == HK_APPLE9_MESH_COMMAND_BYTES;
+}
+
+static bool
+build_mesh_command_delta(void *out, size_t capacity,
+                         const struct agx_apple9_render_pipeline *p,
+                         const uint32_t state[AGX_APPLE9_MESH_STATE_WORDS],
+                         const uint32_t groups[3],
+                         const uint32_t object_local_size[3], bool enable,
+                         const uint8_t *previous, const uint8_t *record,
+                         size_t *bytes)
+{
+   return hk_apple9_mesh_command_build_delta_ex(
+      out, capacity, p, state, groups, object_local_size, enable, false,
+      previous, record, bytes);
+}
+
 static nir_shader *
 mesh_source(unsigned attributes)
 {
@@ -149,7 +177,7 @@ check_contract(bool object, unsigned attributes)
       const uint32_t groups[] = {1, 1, 1}, wide[] = {2, 1, 1};
       const uint32_t local[] = {16, 1, 1}, scalar[] = {1, 1, 1};
       uint32_t command[HK_APPLE9_MESH_COMMAND_BYTES / 4], before[40];
-      CHECK(hk_apple9_mesh_command_build(command, sizeof(command), &pipeline,
+      CHECK(build_mesh_command(command, sizeof(command), &pipeline,
                                           packet, groups, local, true));
       CHECK(!memcmp(command, packet, sizeof(packet)));
       CHECK(command[32] == (0x70000000 | (AGX_PRIMITIVE_TRIANGLES << 8)));
@@ -159,13 +187,13 @@ check_contract(bool object, unsigned attributes)
       }
       CHECK(command[39] == 0xc0000000);
       memcpy(before, command, sizeof(command));
-      CHECK(!hk_apple9_mesh_command_build(command, sizeof(command), &pipeline,
+      CHECK(!build_mesh_command(command, sizeof(command), &pipeline,
                                            packet, groups, local, false));
       CHECK(!memcmp(before, command, sizeof(command)));
-      CHECK(!hk_apple9_mesh_command_build(command, sizeof(command), &pipeline,
+      CHECK(!build_mesh_command(command, sizeof(command), &pipeline,
                                            packet, wide, local, true));
       CHECK(!memcmp(before, command, sizeof(command)));
-      CHECK(!hk_apple9_mesh_command_build(command, sizeof(command), &pipeline,
+      CHECK(!build_mesh_command(command, sizeof(command), &pipeline,
                                            packet, groups, scalar, true));
       CHECK(!memcmp(before, command, sizeof(command)));
       state.task_payload_size_B = 4;
@@ -211,7 +239,7 @@ mask_fixtures(void)
          .ppp = 0x4000, .primitive = AGX_PRIMITIVE_TRIANGLES,
       };
       uint32_t command[HK_APPLE9_MESH_COMMAND_BYTES / 4];
-      CHECK(hk_apple9_mesh_command_build(command, sizeof(command), &pipeline,
+      CHECK(build_mesh_command(command, sizeof(command), &pipeline,
                                           state, groups, local, true));
       printf("object-mask logical=%u physical=%u dispatch=", sizes[i], local[0]);
       for (unsigned c = 33; c < 39; ++c)
@@ -551,8 +579,8 @@ check_ppp_delta(void)
       previous[i] = i * 7;
    memcpy(record, previous, sizeof(record));
    size_t bytes;
-   CHECK(hk_apple9_mesh_command_build(full, sizeof(full), &pipeline, state, groups, local, true));
-   CHECK(hk_apple9_mesh_command_build_delta(delta, sizeof(delta), &pipeline, state, groups,
+   CHECK(build_mesh_command(full, sizeof(full), &pipeline, state, groups, local, true));
+   CHECK(build_mesh_command_delta(delta, sizeof(delta), &pipeline, state, groups,
                                             local, true, NULL, NULL, &bytes));
    CHECK(bytes == sizeof(full) && !memcmp(full, delta, sizeof(full)));
 
@@ -561,7 +589,7 @@ check_ppp_delta(void)
    for (unsigned pass = 0; pass < 2; ++pass) {
       if (pass)
          record[0x30] ^= 0xff;
-      CHECK(hk_apple9_mesh_command_build_delta(delta, sizeof(delta), &pipeline, state, groups,
+      CHECK(build_mesh_command_delta(delta, sizeof(delta), &pipeline, state, groups,
                                                local, true, previous, record, &bytes));
       CHECK(bytes == (s + 2 + tail) * 4);
       CHECK(!memcmp(delta, state, sizeof(state)));
@@ -574,7 +602,7 @@ check_ppp_delta(void)
    record[0] ^= 1;
    record[0x70 + 7 * 4 - 1] ^= 1;
    record[0xc0] ^= 1;
-   CHECK(hk_apple9_mesh_command_build_delta(delta, sizeof(delta), &pipeline, state, groups,
+   CHECK(build_mesh_command_delta(delta, sizeof(delta), &pipeline, state, groups,
                                             local, true, previous, record, &bytes));
    CHECK(bytes == (s + 6 + tail) * 4);
    CHECK(delta[s] == 0x500 && delta[s + 1] == 0x4000);
@@ -589,7 +617,7 @@ check_ppp_delta(void)
    };
    memcpy(record, previous, sizeof(record));
    record[0x100 + 18 * 4 - 1] ^= 1;
-   CHECK(hk_apple9_mesh_command_build_delta(delta, sizeof(delta), &moved, state, groups,
+   CHECK(build_mesh_command_delta(delta, sizeof(delta), &moved, state, groups,
                                             local, true, previous, record, &bytes));
    CHECK(bytes == (s + 4 + tail) * 4);
    CHECK(delta[s + 2] == 18 << 8 && delta[s + 3] == 0x4100);

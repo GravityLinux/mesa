@@ -1753,18 +1753,6 @@ hk_apple9_native_tess_fused_chunk_plan_ex(
 }
 
 bool
-hk_apple9_native_tess_fused_chunk_plan(
-   uint32_t patches_per_inst, uint32_t instances, uint32_t max_groups,
-   uint32_t max_child_wgs_per_patch, uint32_t max_prims_per_patch,
-   uint64_t ring_max, uint64_t render_prim_cap,
-   struct hk_apple9_fused_tess_chunk_plan *out)
-{
-   return hk_apple9_native_tess_fused_chunk_plan_ex(
-      patches_per_inst, instances, 1u, max_groups, max_child_wgs_per_patch,
-      max_prims_per_patch, ring_max, render_prim_cap, out);
-}
-
-bool
 hk_apple9_use_native_tess(struct hk_cmd_buffer *cmd, struct agx_draw draw)
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
@@ -3113,6 +3101,7 @@ hk_apple9_draw_mesh(struct hk_cmd_buffer *cmd, uint32_t draw_id,
          desc->root.draw.cond_render_inverted = cond_inv;
          desc->root_dirty = true;
       }
+      uint64_t hoisted_indirect_grid = 0;
       hk_foreach_view(cmd) {
          cmd->apple9_draw_primitives = draw_primitives;
          cmd->apple9_draw_ring_rows = draw_ring_rows;
@@ -3130,14 +3119,20 @@ hk_apple9_draw_mesh(struct hk_cmd_buffer *cmd, uint32_t draw_id,
                if (!direct) {
                   uint64_t indirect_grid = grid_addr;
                   if (count_addr) {
-                     indirect_grid =
-                        hk_pool_alloc(cmd, 3 * sizeof(uint32_t), 4).gpu;
-                     if (!indirect_grid)
-                        return;
-                     libagx_mesh_indirect_native(
-                        cmd, agx_1d(1), AGX_BARRIER_ALL | AGX_PREGFX,
-                        indirect_grid, grid_addr, count_addr, draw_id,
-                        AGX_NATIVE_OBJECT_MAX_GROUPS);
+                     /* The indirect-count clamp is view-independent; dispatch
+                      * it once on the first view (after prepare_draw_ex) and
+                      * reuse the clamped {x, y, z} buffer across views. */
+                     if (!hoisted_indirect_grid) {
+                        hoisted_indirect_grid =
+                           hk_pool_alloc(cmd, 3 * sizeof(uint32_t), 4).gpu;
+                        if (!hoisted_indirect_grid)
+                           return;
+                        libagx_mesh_indirect_native(
+                           cmd, agx_1d(1), AGX_BARRIER_ALL | AGX_PREGFX,
+                           hoisted_indirect_grid, grid_addr, count_addr,
+                           draw_id, AGX_NATIVE_OBJECT_MAX_GROUPS);
+                     }
+                     indirect_grid = hoisted_indirect_grid;
                      struct hk_cs *cs = hk_cmd_buffer_get_cs(cmd, false);
                      if (!cs)
                         return;

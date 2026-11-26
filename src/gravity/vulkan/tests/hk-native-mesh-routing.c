@@ -472,39 +472,39 @@ tess_fused_routes(struct hk_cmd_buffer *cmd)
       draw.b.count[0] = 4 * 20000;
       CHECK(hk_apple9_use_native_tess(cmd, draw));
       struct hk_apple9_fused_tess_chunk_plan plan = {0};
-      CHECK(hk_apple9_native_tess_fused_chunk_plan(
-         20000, 1, AGX_NATIVE_OBJECT_MAX_GROUPS, 4096, 8192, UINT64_MAX,
+      CHECK(hk_apple9_native_tess_fused_chunk_plan_ex(
+         20000, 1, 1u, AGX_NATIVE_OBJECT_MAX_GROUPS, 4096, 8192, UINT64_MAX,
          prim_cap, &plan));
       CHECK(plan.inst_chunk_cap == 1 && plan.patch_chunk_cap == 20000);
 
       /* Grid-overflow chunking boundary still enforces max_groups=1,048,575
        * and HK_APPLE9_NATIVE_TESS_MAX_CHUNKS=4u (patch & instance chunking). */
       const uint32_t safe_patch_cap = HK_APPLE9_NATIVE_MAX_GROUP_TOTAL - 16;
-      CHECK(hk_apple9_native_tess_fused_chunk_plan(
-         safe_patch_cap * HK_APPLE9_NATIVE_TESS_MAX_CHUNKS, 1,
+      CHECK(hk_apple9_native_tess_fused_chunk_plan_ex(
+         safe_patch_cap * HK_APPLE9_NATIVE_TESS_MAX_CHUNKS, 1, 1u,
          AGX_NATIVE_OBJECT_MAX_GROUPS, 4096, 8192, UINT64_MAX, prim_cap,
          &plan));
       CHECK(plan.inst_chunk_cap == 1 && plan.patch_chunk_cap == safe_patch_cap);
-      CHECK(!hk_apple9_native_tess_fused_chunk_plan(
-         safe_patch_cap * HK_APPLE9_NATIVE_TESS_MAX_CHUNKS + 1, 1,
+      CHECK(!hk_apple9_native_tess_fused_chunk_plan_ex(
+         safe_patch_cap * HK_APPLE9_NATIVE_TESS_MAX_CHUNKS + 1, 1, 1u,
          AGX_NATIVE_OBJECT_MAX_GROUPS, 4096, 8192, UINT64_MAX, prim_cap,
          &plan));
       /* Instance chunking on grid cap: 600,000 patches -> 1 inst/chunk -> 4 OK, 5 reject. */
-      CHECK(hk_apple9_native_tess_fused_chunk_plan(
-         600000, HK_APPLE9_NATIVE_TESS_MAX_CHUNKS,
+      CHECK(hk_apple9_native_tess_fused_chunk_plan_ex(
+         600000, HK_APPLE9_NATIVE_TESS_MAX_CHUNKS, 1u,
          AGX_NATIVE_OBJECT_MAX_GROUPS, 4096, 8192, UINT64_MAX, prim_cap,
          &plan));
       CHECK(plan.inst_chunk_cap == 1 && plan.patch_chunk_cap == 600000);
-      CHECK(!hk_apple9_native_tess_fused_chunk_plan(
-         600000, HK_APPLE9_NATIVE_TESS_MAX_CHUNKS + 1,
+      CHECK(!hk_apple9_native_tess_fused_chunk_plan_ex(
+         600000, HK_APPLE9_NATIVE_TESS_MAX_CHUNKS + 1, 1u,
          AGX_NATIVE_OBJECT_MAX_GROUPS, 4096, 8192, UINT64_MAX, prim_cap,
          &plan));
       /* Ring-bounded (ring_max != UINT64_MAX) still strictly enforces 1-chunk
        * ring AND render_prim_cap limits. */
-      CHECK(!hk_apple9_native_tess_fused_chunk_plan(
-         200, 1, AGX_NATIVE_OBJECT_MAX_GROUPS, 1, 8192, 4096, prim_cap, &plan));
-      CHECK(hk_apple9_native_tess_fused_chunk_plan(
-         100, 1, AGX_NATIVE_OBJECT_MAX_GROUPS, 1, 8192, 4096, prim_cap, &plan));
+      CHECK(!hk_apple9_native_tess_fused_chunk_plan_ex(
+         200, 1, 1u, AGX_NATIVE_OBJECT_MAX_GROUPS, 1, 8192, 4096, prim_cap, &plan));
+      CHECK(hk_apple9_native_tess_fused_chunk_plan_ex(
+         100, 1, 1u, AGX_NATIVE_OBJECT_MAX_GROUPS, 1, 8192, 4096, prim_cap, &plan));
       CHECK(plan.inst_chunk_cap == 1 && plan.patch_chunk_cap == 100);
 
       /* Multi-patch K=16 chunk planning: 2,000,000 patches pack into

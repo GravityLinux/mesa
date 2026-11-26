@@ -2273,21 +2273,6 @@ hk_apple9_record_draw_ex(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    return true;
 }
 
-static UNUSED bool
-hk_apple9_record_draw(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
-                       const struct agx_apple9_render_pipeline *pipeline,
-                       struct agx_draw draw, uint64_t native_grid,
-                       const uint32_t *native_object_groups,
-                       uint64_t native_payload,
-                       struct hk_api_shader *mesh,
-                       const struct hk_shader *vertex,
-                       const struct agx_apple9_uniform_draw *record)
-{
-   return hk_apple9_record_draw_ex(cmd, cs, pipeline, draw, native_grid,
-                                   native_object_groups, false, native_payload,
-                                   mesh, vertex, record, NULL);
-}
-
 static void
 hk_apple9_account_draw(struct hk_cs *cs,
                        const struct agx_apple9_render_pipeline *pipeline,

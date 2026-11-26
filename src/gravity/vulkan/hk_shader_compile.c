@@ -2180,10 +2180,8 @@ hk_apple9_graphics_key(struct hk_apple9_graphics_key *key,
          hk_root_descriptor_offset(draw.depth_clamp);
       return;
    }
-   key->is_library =
-      !!(state->pipeline_flags & VK_PIPELINE_CREATE_2_LIBRARY_BIT_KHR);
    key->is_multiview = state->mv && state->mv->view_mask != 0;
-   if (!key->is_library && state->ts &&
+   if (state->ts &&
        !BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_TS_PATCH_CONTROL_POINTS) &&
        state->ts->patch_control_points >= 1 &&
        state->ts->patch_control_points <= 32) {
@@ -2194,7 +2192,6 @@ hk_apple9_graphics_key(struct hk_apple9_graphics_key *key,
          key->color_map[rt] = state->cal->color_map[rt];
    }
    if (!state->vp ||
-       key->is_library ||
        BITSET_TEST(state->dynamic,
                    MESA_VK_DYNAMIC_VP_DEPTH_CLIP_NEGATIVE_ONE_TO_ONE)) {
       key->clip_negative_one_to_one_dynamic = true;
@@ -2577,7 +2574,7 @@ hk_apple9_compile_graphics_path(struct hk_device *dev, uint32_t count,
       key.line_stipple ||
       (key.may_line_stipple && ((state && state->rs) || has_stipple_feature));
    bool may_polygon_points =
-      key.may_polygon_points || key.is_library || !state;
+      key.may_polygon_points || !state;
    unsigned polygon_face_slot = 0;
    bool gs_dynamic_polygon_points = false;
    mesa_shader_stage polygon_stage = MESA_SHADER_NONE;
@@ -2803,9 +2800,8 @@ hk_apple9_compile_graphics_path(struct hk_device *dev, uint32_t count,
    if (has_fragment) {
       hk_apple9_gather_fs_var_read_mask(fs_stage_nir, fs_var_read_mask);
       has_fs_var_read_mask = true;
-   } else if (!fs_interp && !key.is_library && !key.has_passthrough_fs &&
-              !(tes_next_stage_mask & VK_SHADER_STAGE_FRAGMENT_BIT) && state &&
-              !(state->pipeline_flags & VK_PIPELINE_CREATE_2_LIBRARY_BIT_KHR)) {
+   } else if (!fs_interp && !key.has_passthrough_fs &&
+              !(tes_next_stage_mask & VK_SHADER_STAGE_FRAGMENT_BIT) && state) {
       has_fs_var_read_mask = true;
    }
 
@@ -2892,7 +2888,6 @@ hk_apple9_compile_graphics_path(struct hk_device *dev, uint32_t count,
                 VK_SHADER_STAGE_GEOMETRY_BIT |
                 VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT)) &&
              state &&
-             !(state->pipeline_flags & VK_PIPELINE_CREATE_2_LIBRARY_BIT_KHR) &&
              !hk_per_vertex_copies_used(&per_vertex))
             hk_apple9_strip_unread_outputs(nir);
 
@@ -2940,7 +2935,7 @@ hk_apple9_compile_graphics_path(struct hk_device *dev, uint32_t count,
                        static_point_mode)
                     : dev->vk.enabled_features.fillModeNonSolid));
             bool may_link_barycentric =
-               (!state || key.is_library) && !has_fragment &&
+               !has_fragment &&
                dev->vk.enabled_features.fragmentShaderBarycentric;
             bool unknown_next_stage =
                !infos[i].next_stage_mask &&
@@ -3132,7 +3127,7 @@ hk_apple9_compile_graphics_path(struct hk_device *dev, uint32_t count,
                 ((state && state->rs) ||
                  dev->vk.enabled_features.fillModeNonSolid));
             bool may_link_barycentric =
-               (!state || key.is_library) && !has_fragment &&
+               !has_fragment &&
                dev->vk.enabled_features.fragmentShaderBarycentric;
             bool unknown_next_stage =
                !infos[i].next_stage_mask &&
@@ -3668,8 +3663,7 @@ hk_apple9_compile_graphics_mode(struct hk_device *dev, uint32_t count,
     * pre-raster mesh/task stages without a fragment stage (GPL pre-raster
     * library, PRE_RASTER|FOI library, fast-link partition, ESO, or no-FS
     * pipeline) compiles decoupled so it can pair with a separate FS leaf. */
-   const bool standalone_mesh_stage =
-      key.is_library || !fs_nir || (!state && (!task || !mesh));
+   const bool standalone_mesh_stage = !fs_nir || (!state && (!task || !mesh));
    if (standalone_mesh_stage && !fs_nir && mesh &&
        mesh->info.clip_distance_array_size)
       key.fs_reads_clip_distance = true;
@@ -3803,9 +3797,8 @@ hk_apple9_compile_graphics_mode(struct hk_device *dev, uint32_t count,
             !key.polygon_points && !key.line_stipple) {
       bool has_fs_mask =
          fs_nir != NULL ||
-         (!fs_interp && !key.is_library && !key.has_passthrough_fs &&
-          !(tes_next_stage_mask & VK_SHADER_STAGE_FRAGMENT_BIT) && state &&
-          !(state->pipeline_flags & VK_PIPELINE_CREATE_2_LIBRARY_BIT_KHR));
+         (!fs_interp && !key.has_passthrough_fs &&
+          !(tes_next_stage_mask & VK_SHADER_STAGE_FRAGMENT_BIT) && state);
       result = hk_apple9_native_tess_fused_check(
          dev, vs, tcs, tes, fs_nir, has_fs_mask, &key, &native, &reason);
       if (result == VK_SUCCESS && native) {
