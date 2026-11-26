@@ -5976,17 +5976,21 @@ fused_tess_hightess_chunker_suite(void)
          struct hk_tess_fused_options opts_k1 = opts_mp;
          opts_k1.disable_multipatch = true;
 
-         /* Verify unqueried devices omit pipeline statistics atomics entirely. */
+         /* Verify unqueried devices omit pipeline statistics atomics from BOTH
+          * OBJECT and MESH shaders. */
          {
             nir_shader *o0 = NULL, *m0 = NULL;
             struct hk_tess_fused_info i0 = {0};
             CHECK(hk_nir_tess_fused_lower(vb.shader, mcb.shader, tes, &base_opts,
                                           &o0, &m0, &i0, NULL));
-            nir_foreach_block(blk, nir_shader_get_entrypoint(m0)) {
-               nir_foreach_instr(ins, blk) {
-                  if (ins->type == nir_instr_type_intrinsic)
-                     CHECK(nir_instr_as_intrinsic(ins)->intrinsic !=
-                           nir_intrinsic_global_atomic);
+            nir_shader *pair0[2] = {o0, m0};
+            for (unsigned s = 0; s < 2; ++s) {
+               nir_foreach_block(blk, nir_shader_get_entrypoint(pair0[s])) {
+                  nir_foreach_instr(ins, blk) {
+                     if (ins->type == nir_instr_type_intrinsic)
+                        CHECK(nir_instr_as_intrinsic(ins)->intrinsic !=
+                              nir_intrinsic_global_atomic);
+                  }
                }
             }
             ralloc_free(o0);
@@ -6001,6 +6005,66 @@ fused_tess_hightess_chunker_suite(void)
                                        &obj_k1, &mesh_k1, &info_k1, NULL));
          CHECK(info_mp.multipatch_tier == 2 && info_mp.patches_per_group == 16);
 
+         /* Clipping statistics and small-patch TES statistics are hoisted to
+          * parent OBJECT; child MESH keeps at most 1 masked global_atomic (only
+          * for large multi-WG patches whose boundary vertices run TES per WG). */
+         nir_shader *meshes[2] = {mesh_mp, mesh_k1};
+         for (unsigned s = 0; s < 2; ++s) {
+            unsigned mesh_atomics = 0;
+            nir_foreach_block(blk, nir_shader_get_entrypoint(meshes[s])) {
+               nir_foreach_instr(ins, blk) {
+                  if (ins->type == nir_instr_type_intrinsic &&
+                      nir_instr_as_intrinsic(ins)->intrinsic ==
+                         nir_intrinsic_global_atomic)
+                     mesh_atomics++;
+               }
+            }
+            CHECK(mesh_atomics == 1);
+         }
+         /* Verify parent OBJECT with hoisted nir_reduce + global_atomic and
+          * child MESH (< 16 KiB L1I cache!) compile cleanly through Apple9. */
+         {
+            nir_shader *oc = nir_shader_clone(NULL, obj_mp);
+            hk_apple9_lower_prerast_sysvals(oc, MESA_SHADER_COMPUTE);
+            struct agx_apple9_mesh_key okey = AGX_APPLE9_MESH_KEY;
+            okey.physical_threads = AGX_APPLE9_NATIVE_SERIAL_THREADS;
+            struct agx_apple9_native_object_options oopts = {
+               .payload_stride_B = info_mp.payload_B,
+               .write_child_grid = false,
+               .hw_payload = true,
+            };
+            struct agx_shader_part opart = {0};
+            struct agx_apple9_mesh_body_info oinfo = {0};
+            const char *oreason = NULL;
+            CHECK(agx_compile_apple9_native_object_ex(oc, true, &okey, &oopts,
+                                                      &opart, &oinfo, &oreason));
+            CHECK(opart.binary && opart.info.binary_size);
+            free(opart.binary);
+            ralloc_free(oc);
+
+            nir_shader *mc = nir_shader_clone(NULL, mesh_mp);
+            hk_apple9_lower_prerast_sysvals(mc, MESA_SHADER_COMPUTE);
+            struct hk_apple9_graphics_key mkey = {
+               .native_stage_generated = true,
+               .native_tess_fused = true,
+               .native_object = true,
+               .native_object_hw_payload = true,
+               .native_object_payload_B = info_mp.payload_B,
+            };
+            struct agx_shader_part mpart = {0};
+            struct agx_apple9_mesh_body_info minfo = {0};
+            CHECK(hk_apple9_compile_native_mesh_program(mc, &mkey, &mpart,
+                                                        &minfo, &oreason));
+            /* Keep fused MESH binaries comfortably inside the 16 KiB L1I cache. */
+            CHECK(mpart.binary &&
+                  mpart.info.binary_size <= (d == 0 ? 12800u : 15360u));
+            free(mpart.binary);
+            ralloc_free(mc);
+         }
+
+         /* Small-patch unique TES vertices in mix_lvls (tess=1,2,4 on V32/P42):
+          * Tri: 4*3 + 3*7 + 2*19 = 71; Quad: 4*4 + 3*9 + 2*25 = 93. */
+         static const uint32_t exp_small_tes_verts[2] = {71u, 93u};
          uint32_t mp_stat_tes = 0, mp_stat_cinv = 0, mp_stat_cprim = 0;
          uint32_t k1_stat_tes = 0, k1_stat_cinv = 0, k1_stat_cprim = 0;
          struct hk_apple9_fused_tess_params params = {
@@ -6016,6 +6080,11 @@ fused_tess_hightess_chunker_suite(void)
             .params = &params, .ubo0 = ubo_mix, .ubo0_words = 16,
          };
          run_nir_wg(obj_mp, &oex_mp);
+         /* Parent OBJECT alone must publish exact clipping totals + small-patch
+          * TES invocations BEFORE any child MESH WG runs. */
+         CHECK(mp_stat_tes == exp_small_tes_verts[d]);
+         CHECK(mp_stat_cinv == (d == 0 ? 646u : 864u));
+         CHECK(mp_stat_cprim == (d == 0 ? 646u : 864u));
          uint32_t mp_prims = 0, mp_verts_sum = 0;
          for (uint32_t cwg = 0; cwg < oex_mp.launch_grid[0]; ++cwg) {
             struct nir_wg_exec mex = {
@@ -6043,6 +6112,7 @@ fused_tess_hightess_chunker_suite(void)
                mp_prims++;
             }
          }
+         /* Total TES invocations must match exact executed child out_v_cnt sum. */
          CHECK(mp_stat_tes == mp_verts_sum);
          CHECK(mp_stat_cinv == mp_prims && mp_stat_cprim == mp_prims);
 
@@ -6095,7 +6165,7 @@ fused_tess_hightess_chunker_suite(void)
             }
             CHECK(patch_prims == exp_patch_prims[d][p_i]);
          }
-         CHECK(k1_stat_tes == k1_verts_sum);
+         CHECK(k1_stat_tes == k1_verts_sum && k1_stat_tes == mp_stat_tes);
          CHECK(k1_stat_cinv == k1_prims && k1_stat_cprim == k1_prims);
          CHECK(mp_prims == k1_prims && mp_prims == (d == 0 ? 646u : 864u));
          for (uint32_t pr = 0; pr < mp_prims; ++pr) {

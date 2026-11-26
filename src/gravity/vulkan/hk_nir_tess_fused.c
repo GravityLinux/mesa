@@ -3527,9 +3527,59 @@ struct patch_tess_calc {
    nir_def *w_prefix;
    nir_def *child_wgs;
    nir_def *is_small;
-   nir_def *v_small;
-   nir_def *p_small;
+   nir_def *v_patch;
+   nir_def *p_patch;
 };
+
+/* Emit pipeline statistics atomics ONCE per parent OBJECT WG (hoisted from
+ * child MESH WGs so high-tessellation draws execute 10x-300x fewer global L2
+ * atomics while preserving exact Vulkan domain-point & primitive counts).
+ * When reduce is true (multi-patch K >= 2), must be called in uniform CF
+ * across all 32 lanes; when false (K = 1), called on lane 0 directly. */
+static void
+emit_tess_pipeline_stats_wg(nir_builder *b, nir_def *tp, nir_def *lane,
+                            nir_def *v_val, nir_def *p_val, bool reduce)
+{
+   nir_def *mask = hk_nir_fused_param_u32(
+      b, tp, offsetof(struct hk_apple9_fused_tess_params, stat_mask));
+   nir_if *if_any = nir_push_if(b, nir_ine_imm(b, mask, 0));
+   if_any->control = nir_selection_control_dont_flatten;
+   {
+      nir_def *v_tot =
+         reduce ? nir_reduce(b, v_val, .reduction_op = nir_op_iadd) : v_val;
+      nir_def *p_tot =
+         reduce ? nir_reduce(b, p_val, .reduction_op = nir_op_iadd) : p_val;
+
+      nir_if *if_l0 = reduce ? nir_push_if(b, nir_ieq_imm(b, lane, 0)) : NULL;
+      if (if_l0)
+         if_l0->control = nir_selection_control_dont_flatten;
+      {
+         nir_if *if_tes = nir_push_if(
+            b, nir_iand(b, nir_test_mask(b, mask, 1u), nir_ine_imm(b, v_tot, 0)));
+         nir_def *a_tes = hk_nir_fused_param_u64(
+            b, tp, offsetof(struct hk_apple9_fused_tess_params, stat_tes_invocations));
+         nir_global_atomic(b, 32, a_tes, v_tot, .atomic_op = nir_atomic_op_iadd);
+         nir_pop_if(b, if_tes);
+
+         nir_if *if_cinv = nir_push_if(
+            b, nir_iand(b, nir_test_mask(b, mask, 2u), nir_ine_imm(b, p_tot, 0)));
+         nir_def *a_cinv = hk_nir_fused_param_u64(
+            b, tp, offsetof(struct hk_apple9_fused_tess_params, stat_clip_invocations));
+         nir_global_atomic(b, 32, a_cinv, p_tot, .atomic_op = nir_atomic_op_iadd);
+         nir_pop_if(b, if_cinv);
+
+         nir_if *if_cprim = nir_push_if(
+            b, nir_iand(b, nir_test_mask(b, mask, 4u), nir_ine_imm(b, p_tot, 0)));
+         nir_def *a_cprim = hk_nir_fused_param_u64(
+            b, tp, offsetof(struct hk_apple9_fused_tess_params, stat_clip_primitives));
+         nir_global_atomic(b, 32, a_cprim, p_tot, .atomic_op = nir_atomic_op_iadd);
+         nir_pop_if(b, if_cprim);
+      }
+      if (if_l0)
+         nir_pop_if(b, if_l0);
+   }
+   nir_pop_if(b, if_any);
+}
 
 /* Shared per-patch clamping, 16.16 fixed-point seg-count derivation, whole-patch
  * classification, and multi-WG count calculation (identical across K=1 and K>=2). */
@@ -3602,24 +3652,22 @@ emit_patch_tess_calc(nir_builder *b, enum tess_primitive_mode domain,
                                     nir_iadd(b, n_out[2], n_out[3]));
       nir_def *qu = nir_usub_sat(b, n_in[0], nir_imm_int(b, 2));
       nir_def *qv = nir_usub_sat(b, n_in[1], nir_imm_int(b, 2));
+      nir_def *t_outer =
+         nir_iadd(b, outer_sum, nir_ishl_imm(b, nir_iadd(b, qu, qv), 1));
+      nir_def *v_patch = nir_iadd(
+         b, outer_sum,
+         nir_imul(b, nir_usub_sat(b, n_in[0], nir_imm_int(b, 1)),
+                  nir_usub_sat(b, n_in[1], nir_imm_int(b, 1))));
+      nir_def *p_patch =
+         nir_iadd(b, t_outer, nir_ishl_imm(b, nir_imul(b, qu, qv), 1));
+      v_patch_val = nir_bcsel(b, all_ones, nir_imm_int(b, 4), v_patch);
+      p_patch_val = nir_bcsel(b, all_ones, nir_imm_int(b, 2), p_patch);
       if (shape->allow_whole_patch) {
-         nir_def *v_patch = nir_iadd(
-            b, outer_sum,
-            nir_imul(b, nir_usub_sat(b, n_in[0], nir_imm_int(b, 1)),
-                     nir_usub_sat(b, n_in[1], nir_imm_int(b, 1))));
-         nir_def *p_patch = nir_iadd(
-            b,
-            nir_iadd(b, outer_sum, nir_ishl_imm(b, nir_iadd(b, qu, qv), 1)),
-            nir_ishl_imm(b, nir_imul(b, qu, qv), 1));
          whole_patch = nir_iand(
             b, nir_inot(b, all_ones),
             nir_iand(b, nir_ule_imm(b, v_patch, shape->max_v),
                      nir_ule_imm(b, p_patch, shape->max_p)));
-         v_patch_val = nir_bcsel(b, all_ones, nir_imm_int(b, 4), v_patch);
-         p_patch_val = nir_bcsel(b, all_ones, nir_imm_int(b, 2), p_patch);
       }
-      nir_def *t_outer =
-         nir_iadd(b, outer_sum, nir_ishl_imm(b, nir_iadd(b, qu, qv), 1));
       nir_def *w_outer = nir_div_round_up_imm(b, t_outer, shape->p_strip);
       nir_def *w_int = nir_div_round_up_imm(b, nir_imul(b, qu, qv),
                                             tess_quad_int_chunk_cells(shape));
@@ -3637,20 +3685,20 @@ emit_patch_tess_calc(nir_builder *b, enum tess_primitive_mode domain,
          nir_ushr_imm(b, nir_imul_imm(b, nir_imul(b, nim2, nim2), 3), 1);
       nir_def *p_patch = nir_iadd(
          b, nir_iadd(b, outer_sum, nir_imul_imm(b, nim2, 3)), p_int);
+      nir_def *m =
+         nir_ushr_imm(b, nir_usub_sat(b, ni, nir_imm_int(b, 1)), 1);
+      nir_def *even =
+         nir_ixor(b, nir_iand_imm(b, ni, 1), nir_imm_int(b, 1));
+      nir_def *v_int = nir_iadd(
+         b, nir_imul_imm(b, nir_imul(b, m, nir_iadd(b, m, even)), 3), even);
+      nir_def *v_patch = nir_iadd(b, outer_sum, v_int);
+      v_patch_val = nir_bcsel(b, all_ones, nir_imm_int(b, 3), v_patch);
+      p_patch_val = nir_bcsel(b, all_ones, nir_imm_int(b, 1), p_patch);
       if (shape->allow_whole_patch) {
-         nir_def *m =
-            nir_ushr_imm(b, nir_usub_sat(b, ni, nir_imm_int(b, 1)), 1);
-         nir_def *even =
-            nir_ixor(b, nir_iand_imm(b, ni, 1), nir_imm_int(b, 1));
-         nir_def *v_int = nir_iadd(
-            b, nir_imul_imm(b, nir_imul(b, m, nir_iadd(b, m, even)), 3), even);
-         nir_def *v_patch = nir_iadd(b, outer_sum, v_int);
          whole_patch = nir_iand(
             b, nir_inot(b, all_ones),
             nir_iand(b, nir_ule_imm(b, v_patch, shape->max_v),
                      nir_ule_imm(b, p_patch, shape->max_p)));
-         v_patch_val = nir_bcsel(b, all_ones, nir_imm_int(b, 3), v_patch);
-         p_patch_val = nir_bcsel(b, all_ones, nir_imm_int(b, 1), p_patch);
       }
       nir_def *w_multi =
          nir_div_round_up_imm(b, p_patch, tess_tri_chunk_prims(shape));
@@ -3682,8 +3730,8 @@ emit_patch_tess_calc(nir_builder *b, enum tess_primitive_mode domain,
    res->w_prefix = w_prefix;
    res->child_wgs = child_wgs;
    res->is_small = nir_ior(b, all_ones, whole_patch);
-   res->v_small = v_patch_val;
-   res->p_small = p_patch_val;
+   res->v_patch = v_patch_val;
+   res->p_patch = p_patch_val;
 }
 
 static void
@@ -3722,7 +3770,8 @@ build_object_shader(nir_shader *vs, nir_shader *tcs,
                     enum gl_tess_spacing spacing,
                     const struct tess_payload_layout *pl,
                     const struct tess_meshlet_shape *shape,
-                    unsigned static_input_patch_size, const char **reason)
+                    unsigned static_input_patch_size,
+                    bool enable_pipeline_stats, const char **reason)
 {
    /* Scan VS outputs actually read by TCS. */
    uint8_t vs_read_mask[VARYING_SLOT_MAX];
@@ -4111,6 +4160,13 @@ build_object_shader(nir_shader *vs, nir_shader *tcs,
                .write_mask = 3);
          }
 
+         if (enable_pipeline_stats) {
+            nir_def *v_obj =
+               nir_bcsel(&b, tc.is_small, tc.v_patch, nir_imm_int(&b, 0));
+            emit_tess_pipeline_stats_wg(&b, tp, lane, v_obj, tc.p_patch,
+                                        false);
+         }
+
          nir_store_var(&b, launch_x, tc.child_wgs, 1);
          nir_store_var(&b, lane0_alive_var, nir_imm_true(&b), 1);
       }
@@ -4221,7 +4277,7 @@ build_object_shader_mp(nir_shader *vs, nir_shader *tcs_in,
                        const struct tess_meshlet_shape *shape,
                        const struct tcs_passthrough_info *pt,
                        unsigned max_input_pcp, unsigned static_input_patch_size,
-                       const char **reason)
+                       bool enable_pipeline_stats, const char **reason)
 {
    const unsigned K = pl->mp_k;
    const bool tier2 = pl->mp_tier == 2;
@@ -4651,12 +4707,24 @@ build_object_shader_mp(nir_shader *vs, nir_shader *tcs_in,
       nir_local_variable_create(impl, glsl_uint_type(), "ft_mp_vorw");
    nir_variable *p_cnt_var =
       nir_local_variable_create(impl, glsl_uint_type(), "ft_mp_pcnt");
+   nir_variable *v_stat_var =
+      enable_pipeline_stats
+         ? nir_local_variable_create(impl, glsl_uint_type(), "ft_mp_vstat")
+         : NULL;
+   nir_variable *p_stat_var =
+      enable_pipeline_stats
+         ? nir_local_variable_create(impl, glsl_uint_type(), "ft_mp_pstat")
+         : NULL;
    nir_variable *launch_x =
       nir_local_variable_create(impl, glsl_uint_type(), "ft_launch_x");
 
    nir_store_var(&b, is_small_var, nir_imm_false(&b), 1);
    nir_store_var(&b, is_large_var, nir_imm_false(&b), 1);
    nir_store_var(&b, launch_x, nir_imm_int(&b, 0), 1);
+   if (enable_pipeline_stats) {
+      nir_store_var(&b, v_stat_var, nir_imm_int(&b, 0), 1);
+      nir_store_var(&b, p_stat_var, nir_imm_int(&b, 0), 1);
+   }
 
    nir_def *p3_patch_id =
       nir_iadd(&b, first_patch, nir_iadd(&b, wg_patch_base, lane));
@@ -4705,12 +4773,18 @@ build_object_shader_mp(nir_shader *vs, nir_shader *tcs_in,
          nir_store_var(&b, pk_nout_var, tc.packed_n_out, 1);
          nir_store_var(&b, pk_nin_var, tc.packed_n_in_flags, 1);
          nir_def *vp_packed =
-            nir_ior(&b, tc.v_small, nir_ishl_imm(&b, tc.p_small, 16));
+            nir_ior(&b, tc.v_patch, nir_ishl_imm(&b, tc.p_patch, 16));
          nir_store_var(&b, w_or_vp_var,
                        nir_bcsel(&b, tc.is_small, vp_packed, tc.w_prefix), 1);
          nir_store_var(&b, v_or_w_var,
-                       nir_bcsel(&b, tc.is_small, tc.v_small, tc.child_wgs), 1);
-         nir_store_var(&b, p_cnt_var, tc.p_small, 1);
+                       nir_bcsel(&b, tc.is_small, tc.v_patch, tc.child_wgs), 1);
+         nir_store_var(&b, p_cnt_var, tc.p_patch, 1);
+         if (enable_pipeline_stats) {
+            nir_store_var(
+               &b, v_stat_var,
+               nir_bcsel(&b, tc.is_small, tc.v_patch, nir_imm_int(&b, 0)), 1);
+            nir_store_var(&b, p_stat_var, tc.p_patch, 1);
+         }
       }
       nir_pop_if(&b, alive_if);
    }
@@ -4728,6 +4802,10 @@ build_object_shader_mp(nir_shader *vs, nir_shader *tcs_in,
    nir_if *any_surv = nir_push_if(&b, nir_ine_imm(&b, surv, 0));
    any_surv->control = nir_selection_control_dont_flatten;
    {
+      if (enable_pipeline_stats) {
+         emit_tess_pipeline_stats_wg(&b, tp, lane, nir_load_var(&b, v_stat_var),
+                                     nir_load_var(&b, p_stat_var), true);
+      }
       nir_push_if(&b, is_alive);
       {
          nir_def *lt_mask =
@@ -6388,37 +6466,25 @@ emit_tri_prim_step(nir_builder *b, nir_function_impl *impl, nir_def *p,
    nir_pop_if(b, NULL);
 }
 
+/* Large multi-WG patches duplicate boundary vertices across child MESH WGs, so
+ * TES runs v_live times per child WG (exceeding unique domain points). Clipping
+ * stats and small-patch TES stats stay hoisted in parent OBJECT; large child
+ * MESH WGs emit only this single masked TES invocation atomic on lane 0. */
 static void
-emit_mesh_pipeline_stats(nir_builder *b, nir_def *v_live, nir_def *p_live)
+emit_mesh_tes_invocations_stat(nir_builder *b, nir_def *v_live)
 {
    nir_def *tp = nir_load_tess_param_buffer_poly(b);
    nir_def *mask = hk_nir_fused_param_u32(
       b, tp, offsetof(struct hk_apple9_fused_tess_params, stat_mask));
-   nir_if *if_any = nir_push_if(b, nir_ine_imm(b, mask, 0));
-   if_any->control = nir_selection_control_dont_flatten;
+   nir_if *if_tes = nir_push_if(
+      b, nir_iand(b, nir_test_mask(b, mask, 1u), nir_ine_imm(b, v_live, 0)));
+   if_tes->control = nir_selection_control_dont_flatten;
    {
-      nir_if *if_tes = nir_push_if(
-         b, nir_iand(b, nir_test_mask(b, mask, 1u), nir_ine_imm(b, v_live, 0)));
       nir_def *a_tes = hk_nir_fused_param_u64(
          b, tp, offsetof(struct hk_apple9_fused_tess_params, stat_tes_invocations));
       nir_global_atomic(b, 32, a_tes, v_live, .atomic_op = nir_atomic_op_iadd);
-      nir_pop_if(b, if_tes);
-
-      nir_if *if_cinv = nir_push_if(
-         b, nir_iand(b, nir_test_mask(b, mask, 2u), nir_ine_imm(b, p_live, 0)));
-      nir_def *a_cinv = hk_nir_fused_param_u64(
-         b, tp, offsetof(struct hk_apple9_fused_tess_params, stat_clip_invocations));
-      nir_global_atomic(b, 32, a_cinv, p_live, .atomic_op = nir_atomic_op_iadd);
-      nir_pop_if(b, if_cinv);
-
-      nir_if *if_cprim = nir_push_if(
-         b, nir_iand(b, nir_test_mask(b, mask, 4u), nir_ine_imm(b, p_live, 0)));
-      nir_def *a_cprim = hk_nir_fused_param_u64(
-         b, tp, offsetof(struct hk_apple9_fused_tess_params, stat_clip_primitives));
-      nir_global_atomic(b, 32, a_cprim, p_live, .atomic_op = nir_atomic_op_iadd);
-      nir_pop_if(b, if_cprim);
    }
-   nir_pop_if(b, if_any);
+   nir_pop_if(b, if_tes);
 }
 
 static nir_shader *
@@ -6476,6 +6542,7 @@ build_mesh_shader(nir_shader *tes, enum tess_primitive_mode domain,
       shape->allow_whole_patch
          ? nir_ine_imm(&b, nir_iand_imm(&b, flags, HK_TESS_FLAG_WHOLE_PATCH), 0)
          : nir_imm_false(&b);
+   nir_def *is_small = nir_ior(&b, is_all_ones, is_whole_patch);
 
    /* Shared state computed before the single TES body. */
    nir_variable *v_live_var =
@@ -6616,7 +6683,6 @@ build_mesh_shader(nir_shader *tes, enum tess_primitive_mode domain,
       nir_store_var(&b, mwg_rst_v, nir_imm_int(&b, 0), 1);
       nir_store_var(&b, mwg_vb_v, nir_imm_int(&b, 0), 1);
 
-      nir_def *is_small = nir_ior(&b, is_all_ones, is_whole_patch);
       nir_push_if(&b, is_small);
       {
          nir_def *vl = nir_imm_int(&b, 3);
@@ -6831,8 +6897,12 @@ build_mesh_shader(nir_shader *tes, enum tess_primitive_mode domain,
 
    nir_push_if(&b, nir_ieq_imm(&b, lane, 0));
    nir_set_vertex_and_primitive_count(&b, v_live, p_live, nir_imm_int(&b, 0));
-   if (enable_pipeline_stats)
-      emit_mesh_pipeline_stats(&b, v_live, p_live);
+   if (enable_pipeline_stats) {
+      nir_if *if_lg = nir_push_if(&b, nir_inot(&b, is_small));
+      if_lg->control = nir_selection_control_dont_flatten;
+      emit_mesh_tes_invocations_stat(&b, v_live);
+      nir_pop_if(&b, if_lg);
+   }
    nir_pop_if(&b, NULL);
 
    /* ---- Single Shared TES Body Execution (Parallel Across V_live Lanes) ---- */
@@ -7649,8 +7719,12 @@ build_mesh_shader_mp(nir_shader *tes, nir_shader *vs_tes,
    nir_def *p_live = nir_load_var(&b, p_live_var);
    nir_push_if(&b, nir_ieq_imm(&b, lane, 0));
    nir_set_vertex_and_primitive_count(&b, v_live, p_live, nir_imm_int(&b, 0));
-   if (enable_pipeline_stats)
-      emit_mesh_pipeline_stats(&b, v_live, p_live);
+   if (enable_pipeline_stats) {
+      nir_if *if_lg = nir_push_if(&b, nir_inot(&b, is_packed));
+      if_lg->control = nir_selection_control_dont_flatten;
+      emit_mesh_tes_invocations_stat(&b, v_live);
+      nir_pop_if(&b, if_lg);
+   }
    nir_pop_if(&b, NULL);
 
    /* ---- Tier 2 ONLY: Cooperative Parallel VS Evaluation into MESH SHM ---- */
@@ -8561,13 +8635,15 @@ hk_nir_tess_fused_lower(const nir_shader *vs_source,
       }
    }
 
+   const bool enable_pipeline_stats = options && options->enable_pipeline_stats;
    nir_shader *obj =
       selected_k >= 2
          ? build_object_shader_mp(vs, tcs, domain, spacing, &pl, &shape,
                                   selected_tier == 2 ? &pt_info : NULL,
-                                  selected_max_pcp, static_pcp, reason)
+                                  selected_max_pcp, static_pcp,
+                                  enable_pipeline_stats, reason)
          : build_object_shader(vs, tcs, domain, spacing, &pl, &shape,
-                               static_pcp, reason);
+                               static_pcp, enable_pipeline_stats, reason);
    ralloc_free(vs);
    if (!obj) {
       if (selected_k < 2)
@@ -8582,11 +8658,10 @@ hk_nir_tess_fused_lower(const nir_shader *vs_source,
          ? build_mesh_shader_mp(tes, vs_tes, domain, spacing, &pl, &shape,
                                 selected_tier == 2 ? &pt_info : NULL,
                                 clip_size, cull_size, static_pcp,
-                                export_primitive_id,
-                                options && options->enable_pipeline_stats)
+                                export_primitive_id, enable_pipeline_stats)
          : build_mesh_shader(tes, domain, spacing, &pl, &shape, clip_size,
                              cull_size, export_primitive_id,
-                             options && options->enable_pipeline_stats);
+                             enable_pipeline_stats);
    ralloc_free(vs_tes);
    if (!mesh) {
       ralloc_free(obj);
