@@ -836,10 +836,9 @@ struct hk_apple9_graphics_key {
    bool sample_shading;
    /* The depth/stencil attachment is also read as an input attachment. */
    bool zs_self_dep;
-   /* True when a deferred/fallback VS is resolved alongside a separately
-    * compiled passthrough FS; prevents stripping generic varyings and separates
-    * the cache key from a true depth-only draw. */
-   bool has_passthrough_fs;
+   /* rasterizerDiscardEnable statically true (not dynamic): no fragment stage
+    * can execute, so generic vertex varyings without XFB may be stripped. */
+   bool rasterizer_discard;
    /* No fragment-invocation statistics query is active: omit the counter
     * (hk_apple9_lower_fs_statistics). Draw-time variants only; pipelines
     * compiled with their state keep it. */

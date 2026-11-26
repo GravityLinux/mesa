@@ -2209,6 +2209,9 @@ hk_apple9_graphics_key(struct hk_apple9_graphics_key *key,
    key->sample_shading = state->ms && state->ms->sample_shading_enable;
    key->zs_self_dep = !!(state->pipeline_flags &
                          VK_PIPELINE_CREATE_2_DEPTH_STENCIL_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT);
+   key->rasterizer_discard =
+      state->rs && state->rs->rasterizer_discard_enable &&
+      !BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_RS_RASTERIZER_DISCARD_ENABLE);
    key->line_stipple =
       state->rs && state->rs->line.stipple.enable &&
       !BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_RS_LINE_STIPPLE_ENABLE);
@@ -2800,8 +2803,9 @@ hk_apple9_compile_graphics_path(struct hk_device *dev, uint32_t count,
    if (has_fragment) {
       hk_apple9_gather_fs_var_read_mask(fs_stage_nir, fs_var_read_mask);
       has_fs_var_read_mask = true;
-   } else if (!fs_interp && !key.has_passthrough_fs &&
-              !(tes_next_stage_mask & VK_SHADER_STAGE_FRAGMENT_BIT) && state) {
+   } else if (!fs_interp &&
+              (key.rasterizer_discard ||
+               (!state && !(tes_next_stage_mask & VK_SHADER_STAGE_FRAGMENT_BIT)))) {
       has_fs_var_read_mask = true;
    }
 
@@ -2877,17 +2881,23 @@ hk_apple9_compile_graphics_path(struct hk_device *dev, uint32_t count,
                      hk_apple9_lower_clip_z_coeff, nir_metadata_control_flow,
                      &dynamic_clip);
          }
-         /* Shadow and depth-prepass draws: a vertex shader rasterized without
-          * a fragment stage computes only what the rasterizer reads. Never
-          * strip outputs for GPL libraries or shader objects that may later
-          * link with a fragment stage. */
+         /* Strip generic varyings when no fragment, geometry, or tessellation
+          * stage can ever consume them:
+          *  - Graphics pipelines with static rasterizerDiscardEnable=true
+          *    (never strip normal GPL pre-rasterization libraries, where
+          *    vk_pipeline.c always sets next_stage_mask = FRAGMENT_BIT).
+          *  - Shader objects (state == NULL) whose nextStage omits FRAGMENT,
+          *    GEOMETRY, and TESSELLATION_CONTROL. */
+         bool no_geom_next =
+            !(infos[i].next_stage_mask &
+              (VK_SHADER_STAGE_GEOMETRY_BIT |
+               VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT));
+         bool no_consumer_stage =
+            key.rasterizer_discard ||
+            (!state && !(infos[i].next_stage_mask & VK_SHADER_STAGE_FRAGMENT_BIT));
          if (stage == MESA_SHADER_VERTEX && stage == last_prerast &&
              !has_fragment && !fs_interp && !nir->xfb_info &&
-             !(infos[i].next_stage_mask &
-               (VK_SHADER_STAGE_FRAGMENT_BIT |
-                VK_SHADER_STAGE_GEOMETRY_BIT |
-                VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT)) &&
-             state &&
+             no_geom_next && no_consumer_stage &&
              !hk_per_vertex_copies_used(&per_vertex))
             hk_apple9_strip_unread_outputs(nir);
 
@@ -3797,8 +3807,9 @@ hk_apple9_compile_graphics_mode(struct hk_device *dev, uint32_t count,
             !key.polygon_points && !key.line_stipple) {
       bool has_fs_mask =
          fs_nir != NULL ||
-         (!fs_interp && !key.has_passthrough_fs &&
-          !(tes_next_stage_mask & VK_SHADER_STAGE_FRAGMENT_BIT) && state);
+         (!fs_interp &&
+          (key.rasterizer_discard ||
+           (!state && !(tes_next_stage_mask & VK_SHADER_STAGE_FRAGMENT_BIT))));
       result = hk_apple9_native_tess_fused_check(
          dev, vs, tcs, tes, fs_nir, has_fs_mask, &key, &native, &reason);
       if (result == VK_SUCCESS && native) {

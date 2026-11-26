@@ -666,6 +666,47 @@ check_vs_sw_variant(struct hk_device *dev,
    return 0;
 }
 
+static int
+check_vs_strip_unread_outputs(struct hk_device *dev,
+                              const struct vk_graphics_pipeline_state *state,
+                              VkShaderStageFlags next_stage_mask,
+                              bool expect_var0_kept)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_VERTEX,
+                                                  &apple9_nir_options,
+                                                  "strip_vs");
+   b.shader->info.io_lowered = true;
+   nir_def *vid = nir_u2f32(&b, nir_load_vertex_id(&b));
+   nir_store_output(&b, nir_vec4(&b, vid, vid, nir_imm_float(&b, 0.5f),
+                                 nir_imm_float(&b, 1.0f)),
+                    nir_imm_int(&b, 0), .write_mask = 0xf,
+                    .src_type = nir_type_float32,
+                    .io_semantics = {.location = VARYING_SLOT_POS, .num_slots = 1});
+   nir_store_output(&b, nir_vec4(&b, vid, vid, vid, vid),
+                    nir_imm_int(&b, 0), .write_mask = 0xf,
+                    .src_type = nir_type_float32,
+                    .io_semantics = {.location = VARYING_SLOT_VAR0, .num_slots = 1});
+   nir_shader_gather_info(b.shader, nir_shader_get_entrypoint(b.shader));
+
+   struct vk_shader_compile_info info = {
+      .stage = MESA_SHADER_VERTEX,
+      .next_stage_mask = next_stage_mask,
+      .nir = b.shader,
+      .robustness = &vk_robustness_disabled,
+   };
+   struct vk_shader *out = NULL;
+   bool native_rejected = false;
+   VkResult res = hk_apple9_compile_graphics_path(dev, 1, &info, state, NULL,
+                                                  NULL, NULL, &out, false,
+                                                  &native_rejected);
+   CHECK(res == VK_SUCCESS && out != NULL);
+   struct hk_api_shader *api = container_of(out, struct hk_api_shader, vk);
+   bool has_var0 = api->variants[HK_VS_VARIANT_HW].b.info.apple9_varyings.mask[VARYING_SLOT_VAR0] != 0;
+   hk_api_shader_destroy(&dev->vk, out, NULL);
+   CHECK(has_var0 == expect_var0_kept);
+   return 0;
+}
+
 static bool
 host_usc_create(void *data, uint64_t size, uint64_t reserve,
                 struct hk_descriptor_backing *out)
@@ -824,6 +865,26 @@ test_gpl_sw_needed(void)
    /* 8. ESO VS (state == NULL, e.g. Zink SSO): MUST compile SW-VS. */
    dev->vk.enabled_features = (struct vk_features){0};
    CHECK(check_vs_sw_variant(dev, NULL, VK_SHADER_STAGE_FRAGMENT_BIT, true) == 0);
+
+   /* 9. Unread varying stripping:
+    *    - Normal GPL pre-rast VS (next=FRAGMENT, rasterizer_discard=false): keep VAR0.
+    *    - Static rasterizerDiscardEnable=true (!dynamic): strip VAR0.
+    *    - Dynamic rasterizerDiscardEnable: keep VAR0.
+    *    - ESO VS (state == NULL): strip VAR0 iff nextStage omits FRAGMENT/GS/TCS. */
+   const struct vk_rasterization_state rs_discard = {
+      .polygon_mode = VK_POLYGON_MODE_FILL,
+      .rasterizer_discard_enable = true,
+   };
+   struct vk_graphics_pipeline_state gpl_static_discard = {
+      .rs = &rs_discard,
+   };
+   struct vk_graphics_pipeline_state gpl_dyn_discard = gpl_static_discard;
+   BITSET_SET(gpl_dyn_discard.dynamic, MESA_VK_DYNAMIC_RS_RASTERIZER_DISCARD_ENABLE);
+   CHECK(check_vs_strip_unread_outputs(dev, &gpl_normal, VK_SHADER_STAGE_FRAGMENT_BIT, true) == 0);
+   CHECK(check_vs_strip_unread_outputs(dev, &gpl_static_discard, VK_SHADER_STAGE_FRAGMENT_BIT, false) == 0);
+   CHECK(check_vs_strip_unread_outputs(dev, &gpl_dyn_discard, VK_SHADER_STAGE_FRAGMENT_BIT, true) == 0);
+   CHECK(check_vs_strip_unread_outputs(dev, NULL, 0, false) == 0);
+   CHECK(check_vs_strip_unread_outputs(dev, NULL, VK_SHADER_STAGE_FRAGMENT_BIT, true) == 0);
 
    hk_apple9_bodies_finish(dev);
    hk_usc_heap_finish(&dev->usc_heap);
