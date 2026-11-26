@@ -12,6 +12,7 @@
 
 extern "C" {
 #include "agx_nir.h"
+void apple9_lower_textures(nir_shader *nir);
 }
 
 #include "compiler/nir/nir_builder.h"
@@ -1693,10 +1694,59 @@ TEST(Apple9Packer, DeviceAtomicEncodesOperationRegistersAndReturnMode)
       AGX_APPLE9_SCOREBOARD_SLOT_NONE, &packed));
    static const uint8_t discard[] = {
       0x67, 0x01, 0x54, 0x00, 0x00, 0x09, 0x82,
-      0x82, 0x00, 0x40, 0x00, 0x00, 0x7e, 0x02,
+      0x82, 0x00, 0x00, 0x00, 0x00, 0x7e, 0x02,
    };
    ASSERT_EQ(packed.length, sizeof(discard));
    EXPECT_EQ(memcmp(packed.bytes, discard, sizeof(discard)), 0);
+
+   /* Verify VIR-level discard_index (b8:0x01), discard_data (b9:0x40),
+    * discard_ptr (b9:0x20), and retains=True without CLOBBER flags. */
+   const struct agx_apple9_encoding_info *ai =
+      agx_apple9_encoding_info(AGX_APPLE9_ENC_DEVICE_ATOMIC);
+   const struct agx_apple9_encoding_info *aii =
+      agx_apple9_encoding_info(AGX_APPLE9_ENC_DEVICE_ATOMIC_INDIRECT);
+   const struct agx_apple9_encoding_info *si =
+      agx_apple9_encoding_info(AGX_APPLE9_ENC_DEVICE_STORE);
+   const struct agx_apple9_encoding_info *sii =
+      agx_apple9_encoding_info(AGX_APPLE9_ENC_DEVICE_STORE_INDIRECT);
+   EXPECT_TRUE(ai->dependency_retains_sources);
+   EXPECT_TRUE(aii->dependency_retains_sources);
+   EXPECT_TRUE(si->dependency_retains_sources);
+   EXPECT_TRUE(sii->dependency_retains_sources);
+   for (unsigned o = 0; o < aii->operand_count; ++o)
+      EXPECT_EQ(aii->operands[o].flags & AGX_APPLE9_OPERAND_CLOBBER, 0u);
+
+   agx_apple9_vir_instr vir = {};
+   vir.op = AGX_APPLE9_VIR_DEVICE_ATOMIC;
+   vir.encoding = AGX_APPLE9_ENC_DEVICE_ATOMIC_INDIRECT;
+   vir.dest = AGX_APPLE9_VREG_INVALID;
+   vir.atomic_op = AGX_APPLE9_ATOMIC_ADD;
+   vir.atomic_discard = true;
+   vir.memory_bits = 32;
+   vir.memory_components = 1;
+   vir.nr_srcs = 4;
+   vir.src[0] = 0; /* data -> r4 */
+   vir.src[1] = 1; /* index -> r5 */
+   vir.src[2] = 2; /* ptr_lo -> r6 */
+   vir.src[3] = 3; /* ptr_hi -> r7 */
+   uint8_t phys[4] = {4, 5, 6, 7};
+   /* All live: none of discard_index/discard_data/discard_ptr may be set. */
+   vir.live_after_mask = 0xf;
+   ASSERT_TRUE(agx_apple9_pack_vir_instruction(&vir, phys, &packed, nullptr));
+   EXPECT_EQ(packed.bytes[8] & 0x01, 0x00);
+   EXPECT_EQ(packed.bytes[9] & 0x60, 0x00);
+   /* All dead: discard_index (0x01), discard_data (0x40), discard_ptr (0x20) set. */
+   vir.live_after_mask = 0x0;
+   ASSERT_TRUE(agx_apple9_pack_vir_instruction(&vir, phys, &packed, nullptr));
+   EXPECT_EQ(packed.bytes[8] & 0x01, 0x01);
+   EXPECT_EQ(packed.bytes[9] & 0x60, 0x60);
+   /* Aliased data == index with data live: must NOT set discard_index! */
+   uint8_t alias_phys[4] = {4, 4, 6, 7};
+   vir.live_after_mask = 0x1; /* data live, index/ptr dead */
+   ASSERT_TRUE(agx_apple9_pack_vir_instruction(&vir, alias_phys, &packed, nullptr));
+   EXPECT_EQ(packed.bytes[8] & 0x01, 0x00);
+   EXPECT_EQ(packed.bytes[9] & 0x40, 0x00);
+   EXPECT_EQ(packed.bytes[9] & 0x20, 0x20);
 
    ASSERT_TRUE(agx_apple9_pack_device_atomic(
       5, 4, 9, AGX_APPLE9_ATOMIC_XOR, true,
@@ -3605,7 +3655,7 @@ TEST(Apple9Vir, ReturningAtomicUsesAdjacentNativeResultMaterializer)
    EXPECT_EQ(atomic.bytes[0], 0x67);
    EXPECT_EQ(atomic.bytes[1], 0x01);
    EXPECT_EQ(atomic.bytes[2], 0x54);
-   EXPECT_EQ(atomic.bytes[9], 0x02);
+   EXPECT_EQ(atomic.bytes[9] & 0x0e, 0x02);
    ASSERT_EQ(materialize.length, 8u);
    EXPECT_EQ(materialize.bytes[0] & 0x0f, 0x0c);
    EXPECT_EQ(materialize.bytes[0] >> 4,
@@ -5456,8 +5506,8 @@ apple9_binary_count_atomics(const struct agx_shader_part *compiled,
       const uint8_t *bytes = binary + i;
       count += bytes[0] == 0x67 &&
                (bytes[1] & 0x0f) == 0x01 && (bytes[2] & 0xfc) == 0x54 &&
-               bytes[8] == 0x00 &&
-               bytes[9] == (discard ? 0x40 : 0x02) &&
+               (bytes[8] & 0xfe) == 0x00 &&
+               (bytes[9] & 0x0e) == (discard ? 0x00 : 0x02) &&
                bytes[12] == ((op << 1) | 0x40) && bytes[13] == 0x02;
    }
    return count;
@@ -5471,7 +5521,7 @@ apple9_binary_first_atomic_dependency(const struct agx_shader_part *compiled,
    for (size_t i = 0; i + 14 <= compiled->info.binary_size; ++i) {
       const uint8_t *bytes = binary + i;
       if (bytes[0] == 0x67 && (bytes[1] & 0x0f) == 0x01 &&
-          (bytes[2] & 0xfc) == 0x54 && bytes[8] == 0x00 &&
+          (bytes[2] & 0xfc) == 0x54 && (bytes[8] & 0xfe) == 0x00 &&
           bytes[12] == ((op << 1) | 0x40) && bytes[13] == 0x02)
          return ((bytes[1] >> 4) & 0x0f) | ((bytes[2] & 0x03) << 4);
    }
@@ -5671,14 +5721,18 @@ TEST(Apple9Compiler, PendingLoadCompletesInReturningAtomic)
 
 TEST(Apple9Compiler, LiveAfterPendingAtomicOperandIsMaterializedSelectively)
 {
+   /* With DEVICE_ATOMIC retains=True and discard_data controlled by live-after
+    * liveness (byte 9 bit 6 = 0), a pending load operand that remains live
+    * after the atomic folds its scoreboard wait directly into DEVICE_ATOMIC. */
    nir_shader *nir = apple9_pending_load_atomic_shader(true, false);
    struct agx_shader_part compiled = {};
    const char *reason = nullptr;
    ASSERT_TRUE(agx_compile_apple9_tiny(nir, &compiled, nullptr, &reason))
       << (reason ? reason : "no diagnostic");
-   EXPECT_EQ(apple9_binary_first_atomic_dependency(
-                &compiled, AGX_APPLE9_ATOMIC_ADD),
-             0u);
+   unsigned dep = apple9_binary_first_atomic_dependency(
+      &compiled, AGX_APPLE9_ATOMIC_ADD);
+   EXPECT_NE(dep, 0u);
+   EXPECT_NE(dep, UINT_MAX);
    free(compiled.binary);
    ralloc_free(nir);
 }
@@ -10601,22 +10655,159 @@ TEST(Apple9Compiler, TextureOffsetModesCoverOnlyMeasuredForms)
    EXPECT_EQ(mode, 0x0211);
    EXPECT_TRUE(agx_apple9_texture_offset_mode(0x0114, &mode));
    EXPECT_EQ(mode, 0x0249);
-   /* The explicit-LOD (0x0651), gradient (0x0309), shadow explicit-LOD
-    * (0x027B), and 3D min_lod (0x0255 / 0x0359) offset forms are all native;
-    * unmapped forms (e.g. 0x040c) still return false. */
+   /* All 2D, 2D-array, and 3D standard offset forms are native. */
+   EXPECT_TRUE(agx_apple9_texture_offset_mode(0x040c, &mode));
+   EXPECT_EQ(mode, 0x0381);
    EXPECT_TRUE(agx_apple9_texture_offset_mode(0x0508, &mode));
    EXPECT_EQ(mode, 0x0651);
    EXPECT_TRUE(agx_apple9_texture_offset_mode(0x050c, &mode));
    EXPECT_EQ(mode, 0x0309);
+   EXPECT_TRUE(agx_apple9_texture_offset_mode(0x051c, &mode));
+   EXPECT_EQ(mode, 0x0349);
    EXPECT_TRUE(agx_apple9_texture_offset_mode(0x0528, &mode));
    EXPECT_EQ(mode, 0x027b);
+   EXPECT_TRUE(agx_apple9_texture_offset_mode(0x052c, &mode));
+   EXPECT_EQ(mode, 0x0329);
+   EXPECT_TRUE(agx_apple9_texture_offset_mode(0x0820, &mode));
+   EXPECT_EQ(mode, 0x0261);
+   EXPECT_TRUE(agx_apple9_texture_offset_mode(0x0824, &mode));
+   EXPECT_EQ(mode, 0x02e1);
+   EXPECT_TRUE(agx_apple9_texture_offset_mode(0x0134, &mode));
+   EXPECT_EQ(mode, 0x0269);
+   EXPECT_TRUE(agx_apple9_texture_offset_mode(0x2180, &mode));
+   EXPECT_EQ(mode, 0x0391);
    EXPECT_TRUE(agx_apple9_texture_offset_mode(0x2190, &mode));
-   EXPECT_EQ(mode, 0x0255);
+   EXPECT_EQ(mode, 0x02d9);
    EXPECT_TRUE(agx_apple9_texture_offset_mode(0x219c, &mode));
    EXPECT_EQ(mode, 0x0359);
-   EXPECT_FALSE(agx_apple9_texture_offset_mode(0x040c, &mode));
+   /* Cube / unmapped forms still return false. */
+   EXPECT_FALSE(agx_apple9_texture_offset_mode(0x0300, &mode));
    EXPECT_EQ(agx_apple9_texture_mode(true, false, false, 0, false, false),
              0x0100);
+}
+
+TEST(Apple9Compiler, Texture3dMinLodWithNativeOffsetCompilesWithoutFallback)
+{
+   for (nir_texop op : {nir_texop_tex, nir_texop_txb, nir_texop_txd}) {
+      SCOPED_TRACE(op);
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options, "tex3d_min_lod_offset");
+      unsigned nr_srcs = op == nir_texop_tex ? 3 : op == nir_texop_txb ? 4 : 5;
+      nir_tex_instr *tex = nir_tex_instr_create(b.shader, nr_srcs);
+      tex->op = op;
+      tex->sampler_dim = GLSL_SAMPLER_DIM_3D;
+      tex->dest_type = nir_type_float32;
+      tex->coord_components = 3;
+      tex->texture_index = 0;
+      tex->sampler_index = 0;
+      unsigned s = 0;
+      tex->src[s++] = nir_tex_src_for_ssa(nir_tex_src_coord,
+                                          nir_imm_vec3(&b, 0.25f, 0.5f, 0.75f));
+      tex->src[s++] = nir_tex_src_for_ssa(nir_tex_src_min_lod,
+                                          nir_imm_float(&b, 1.0f));
+      tex->src[s++] = nir_tex_src_for_ssa(nir_tex_src_offset,
+                                          nir_imm_ivec3(&b, 1, 2, 3));
+      if (op == nir_texop_txb) {
+         tex->src[s++] = nir_tex_src_for_ssa(nir_tex_src_bias,
+                                             nir_imm_float(&b, 0.5f));
+      } else if (op == nir_texop_txd) {
+         tex->src[s++] = nir_tex_src_for_ssa(nir_tex_src_ddx,
+                                             nir_imm_vec3(&b, 0.01f, 0.0f, 0.0f));
+         tex->src[s++] = nir_tex_src_for_ssa(nir_tex_src_ddy,
+                                             nir_imm_vec3(&b, 0.0f, 0.01f, 0.0f));
+      }
+      nir_def_init(&tex->instr, &tex->def, 4, 32);
+      nir_builder_instr_insert(&b, &tex->instr);
+      EXPECT_TRUE(agx_apple9_texture_native_offset(tex, nullptr));
+      nir_store_output(&b, &tex->def, nir_imm_int(&b, 0), .write_mask = 15,
+                       .src_type = nir_type_float32,
+                       .io_semantics = {.location = FRAG_RESULT_DATA0,
+                                        .num_slots = 1});
+      b.shader->info.io_lowered = true;
+      agx_apple9_sampler_key key[32] = {};
+      key[0].min_filter = key[0].mag_filter = PIPE_TEX_FILTER_LINEAR;
+      key[0].max_lod = 8;
+      const char *reason = nullptr;
+      agx_nir_lower_apple9_texture_offsets(b.shader, key, &reason);
+      agx_shader_part compiled = {};
+      ASSERT_TRUE(agx_compile_apple9_fragment(b.shader, &compiled, &reason))
+         << (reason ?: "");
+      EXPECT_FALSE(compiled.info.apple9_uses_texel_fetch);
+      free(compiled.binary);
+      ralloc_free(b.shader);
+   }
+
+   /* Table-addressed implicit 3D and Depth2D samples with min_lod + offset
+    * become txb in apple9_lower_sampler_bias() and must pack Q6 min_lod into
+    * bits 0..11 (0x0040 for 1.0), whereas bindless samplers stay implicit and
+    * pack Q6 min_lod into bits 16..27 (0x00400000 for 1.0). */
+   for (bool shadow : {false, true}) {
+      for (bool bindless : {false, true}) {
+         SCOPED_TRACE(shadow);
+         SCOPED_TRACE(bindless);
+         nir_builder b = nir_builder_init_simple_shader(
+            MESA_SHADER_FRAGMENT, &agx_nir_options, "min_lod_pack_bits");
+         unsigned nr_srcs = 3 + (shadow ? 1 : 0) + (bindless ? 2 : 0);
+         nir_tex_instr *tex = nir_tex_instr_create(b.shader, nr_srcs);
+         tex->op = nir_texop_tex;
+         tex->sampler_dim = shadow ? GLSL_SAMPLER_DIM_2D : GLSL_SAMPLER_DIM_3D;
+         tex->is_shadow = shadow;
+         tex->is_new_style_shadow = shadow;
+         tex->dest_type = nir_type_float32;
+         tex->coord_components = shadow ? 2 : 3;
+         tex->texture_index = 0;
+         tex->sampler_index = 0;
+         unsigned s = 0;
+         tex->src[s++] = nir_tex_src_for_ssa(
+            nir_tex_src_coord,
+            shadow ? nir_imm_vec2(&b, 0.25f, 0.5f)
+                   : nir_imm_vec3(&b, 0.25f, 0.5f, 0.75f));
+         if (shadow)
+            tex->src[s++] = nir_tex_src_for_ssa(nir_tex_src_comparator,
+                                                nir_imm_float(&b, 0.5f));
+         tex->src[s++] = nir_tex_src_for_ssa(nir_tex_src_min_lod,
+                                             nir_imm_float(&b, 1.0f));
+         tex->src[s++] = nir_tex_src_for_ssa(
+            nir_tex_src_offset,
+            shadow ? nir_imm_ivec2(&b, 1, 2) : nir_imm_ivec3(&b, 1, 2, 3));
+         if (bindless) {
+            nir_def *tex_h = nir_bindless_image_agx(&b, nir_imm_int(&b, 0),
+                                                    .desc_set = 0);
+            nir_def *smp_h = nir_bindless_image_agx(&b, nir_imm_int(&b, 64),
+                                                    .desc_set = 0);
+            tex->src[s++] = nir_tex_src_for_ssa(nir_tex_src_texture_handle, tex_h);
+            tex->src[s++] = nir_tex_src_for_ssa(nir_tex_src_sampler_handle, smp_h);
+         }
+         nir_def_init(&tex->instr, &tex->def, shadow ? 1 : 4, 32);
+         nir_builder_instr_insert(&b, &tex->instr);
+         nir_def *out = shadow ? nir_vec4(&b, &tex->def, &tex->def, &tex->def, &tex->def)
+                               : &tex->def;
+         nir_store_output(&b, out, nir_imm_int(&b, 0), .write_mask = 15,
+                          .src_type = nir_type_float32,
+                          .io_semantics = {.location = FRAG_RESULT_DATA0,
+                                           .num_slots = 1});
+         b.shader->info.io_lowered = true;
+         nir_validate_shader(b.shader, "before min_lod_pack_bits");
+         apple9_lower_textures(b.shader);
+         nir_opt_constant_folding(b.shader);
+         nir_validate_shader(b.shader, "after min_lod_pack_bits");
+         nir_tex_instr *lowered_tex = nullptr;
+         nir_foreach_block(blk, nir_shader_get_entrypoint(b.shader)) {
+            nir_foreach_instr(ins, blk) {
+               if (ins->type == nir_instr_type_tex)
+                  lowered_tex = nir_instr_as_tex(ins);
+            }
+         }
+         ASSERT_NE(lowered_tex, nullptr);
+         EXPECT_EQ(lowered_tex->op, bindless ? nir_texop_tex : nir_texop_txb);
+         int b2 = nir_tex_instr_src_index(lowered_tex, nir_tex_src_backend2);
+         ASSERT_GE(b2, 0);
+         ASSERT_TRUE(nir_src_is_const(lowered_tex->src[b2].src));
+         EXPECT_EQ(nir_src_as_uint(lowered_tex->src[b2].src),
+                   bindless ? (64u << 16) : 64u);
+         ralloc_free(b.shader);
+      }
+   }
 }
 
 /* Every constant-offset sample compiles with runtime sampler state: either

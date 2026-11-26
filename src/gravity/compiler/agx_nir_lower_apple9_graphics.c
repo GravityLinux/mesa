@@ -647,25 +647,36 @@ apple9_lower_buffer_texture(nir_builder *b, nir_instr *instr, UNUSED void *data)
    return true;
 }
 
-/* Native hardware min_lod_clamp for gradient samples: 2D (0x0114 / 0x0249
- * with offset), 2D-array (0x051c), and 3D (0x219c). */
+/* Native hardware min_lod_clamp for gradient samples: 2D (0x0114 / 0x0249),
+ * 2D shadow (0x0134 / 0x0269), 2D-array (0x051c / 0x0349), 2D-array shadow
+ * with offset (0x0369), and 3D (0x219c / 0x0359). */
 static bool
 apple9_native_min_lod_grad(const nir_tex_instr *tex)
 {
-   if (tex->op != nir_texop_txd || tex->is_shadow ||
+   if (tex->op != nir_texop_txd ||
        nir_tex_instr_src_index(tex, nir_tex_src_min_lod) < 0)
       return false;
-   if (nir_tex_instr_src_index(tex, nir_tex_src_offset) >= 0)
-      return tex->sampler_dim == GLSL_SAMPLER_DIM_2D && !tex->is_array &&
+   bool has_offset = nir_tex_instr_src_index(tex, nir_tex_src_offset) >= 0;
+   if (tex->is_shadow) {
+      if (tex->sampler_dim != GLSL_SAMPLER_DIM_2D)
+         return false;
+      if (tex->is_array)
+         return has_offset && agx_apple9_texture_native_offset(tex, NULL);
+      return !has_offset || agx_apple9_texture_native_offset(tex, NULL);
+   }
+   if (has_offset)
+      return (tex->sampler_dim == GLSL_SAMPLER_DIM_2D ||
+              tex->sampler_dim == GLSL_SAMPLER_DIM_3D) &&
              agx_apple9_texture_native_offset(tex, NULL);
    return tex->sampler_dim == GLSL_SAMPLER_DIM_2D ||
           tex->sampler_dim == GLSL_SAMPLER_DIM_3D;
 }
 
 /* Native hardware min_lod_clamp for fragment implicit and biased samples:
- * 2D (0x0804 / 0x02c1), 2D-array (0x040c / 0x03c1), 3D (0x2180 / 0x2190),
- * Cube implicit (0x0810), bindless Cube-array implicit (0x0c10), Depth2D
- * (0x0820 / 0x0824), and bindless Depth2D-array implicit (0x0c20 / 0x0361). */
+ * 2D (0x0804 / 0x02c1), 2D-array (0x040c / 0x03c1), 3D (0x2180 / 0x0391 and
+ * 0x2190 / 0x02d9), Cube implicit (0x0810), bindless Cube-array implicit
+ * (0x0c10), Depth2D (0x0820 / 0x0261 and 0x0824 / 0x02e1), and bindless
+ * Depth2D-array implicit (0x0c20 / 0x0361). */
 static bool
 apple9_native_min_lod_sample(const nir_tex_instr *tex, mesa_shader_stage stage)
 {
@@ -676,12 +687,15 @@ apple9_native_min_lod_sample(const nir_tex_instr *tex, mesa_shader_stage stage)
    const bool bindless_sampler =
       nir_tex_instr_src_index(tex, nir_tex_src_sampler_handle) >= 0;
    if (nir_tex_instr_src_index(tex, nir_tex_src_offset) >= 0) {
-      if (tex->sampler_dim != GLSL_SAMPLER_DIM_2D ||
-          !agx_apple9_texture_native_offset(tex, NULL))
+      if (!agx_apple9_texture_native_offset(tex, NULL))
+         return false;
+      if (tex->sampler_dim == GLSL_SAMPLER_DIM_3D)
+         return !tex->is_shadow;
+      if (tex->sampler_dim != GLSL_SAMPLER_DIM_2D)
          return false;
       if (!tex->is_shadow)
          return true;
-      return tex->is_array && tex->op == nir_texop_tex && bindless_sampler;
+      return !tex->is_array || (tex->op == nir_texop_tex && bindless_sampler);
    }
    const bool cube_as_array = !!(tex->backend_flags & AGX_APPLE9_TEXTURE_CUBE_AS_ARRAY);
    if (tex->is_shadow) {
@@ -717,13 +731,24 @@ apple9_offset_form_encodable(const nir_tex_instr *tex)
    bool min_lod = nir_tex_instr_src_index(tex, nir_tex_src_min_lod) >= 0 ||
                   nir_tex_instr_src_index(tex, nir_tex_src_backend2) >= 0;
    if (min_lod) {
+      if (tex->sampler_dim == GLSL_SAMPLER_DIM_3D)
+         return !tex->is_shadow &&
+                (tex->op == nir_texop_tex || tex->op == nir_texop_txb ||
+                 tex->op == nir_texop_txd);
       if (tex->sampler_dim != GLSL_SAMPLER_DIM_2D)
          return false;
-      if (tex->is_shadow)
-         return dimension == 2 && tex->op == nir_texop_tex && bindless_sampler;
-      /* 2D-array bias+min_lod+offset uses explicit mode 0x03c1. */
+      if (tex->is_shadow) {
+         if (dimension == 0)
+            return tex->op == nir_texop_tex || tex->op == nir_texop_txb ||
+                   tex->op == nir_texop_txd;
+         return dimension == 2 &&
+                ((tex->op == nir_texop_tex && bindless_sampler) ||
+                 tex->op == nir_texop_txd);
+      }
+      /* 2D-array bias+min_lod+offset uses explicit mode 0x03c1; grad uses 0x0349. */
       if (dimension == 2)
-         return tex->op == nir_texop_tex || tex->op == nir_texop_txb;
+         return tex->op == nir_texop_tex || tex->op == nir_texop_txb ||
+                tex->op == nir_texop_txd;
    }
    bool explicit_lod = false, bias = false, gradient = false;
    switch (tex->op) {
@@ -741,18 +766,25 @@ apple9_offset_form_encodable(const nir_tex_instr *tex)
       explicit_lod = true;
       break;
    case nir_texop_txb:
-      /* 2D-array shadow txb lowers to txd (no measured offset mode). */
-      if (dimension == 2 && tex->is_shadow)
-         return false;
+      /* 2D-array shadow txb lowers to txd (offset mode 0x0329). */
+      if (dimension == 2 && tex->is_shadow) {
+         gradient = true;
+         break;
+      }
       explicit_lod = bias = true;
       break;
    case nir_texop_tex:
       if (dimension == 2 && !min_lod) {
          /* Table-addressed 2D-array tex becomes txb (or txd for shadow) in
           * apple9_lower_sampler_bias / apple9_lower_implicit_gradients. */
-         if (!bindless_sampler)
-            return false;
-         explicit_lod = bias = false;
+         if (!bindless_sampler) {
+            if (tex->is_shadow)
+               gradient = true;
+            else
+               explicit_lod = bias = true;
+         } else {
+            explicit_lod = bias = false;
+         }
       } else {
          explicit_lod = bias = volume || min_lod;
       }
@@ -2756,11 +2788,19 @@ apple9_lower_min_lod(nir_builder *b, nir_instr *instr, UNUSED void *data)
       b->fp_math_ctrl = fp_math_ctrl;
       /* Q6 min_lod occupies bits 16..27 (word 3, or word 2 for 2D-array txb)
        * in every native mode except non-array biased samples (2D 0x0804/0x02c1,
-       * 3D 0x2190, Depth2D 0x0824), where bias takes bits 16..27 and min_lod
-       * occupies bits 0..11. */
+       * 3D 0x2190/0x02d9, Depth2D 0x0824/0x02e1), where bias takes bits 16..27
+       * and min_lod occupies bits 0..11. Account for table-addressed implicit
+       * samples that apple9_lower_sampler_bias() will later rewrite to txb so
+       * min_lod does not collide with the bias field. */
+      const bool will_become_txb =
+         native_sample && tex->op == nir_texop_tex &&
+         nir_tex_instr_src_index(tex, nir_tex_src_sampler_handle) < 0 &&
+         !(tex->backend_flags & AGX_APPLE9_TEXTURE_BIASED_LEVEL) &&
+         tex->sampler_index < AGX_APPLE9_SAMPLER_BIAS_COUNT;
+      const bool final_txb = (tex->op == nir_texop_txb) || will_become_txb;
       bool shift_high =
-         native_grad || tex->op != nir_texop_txb || tex->is_array ||
-         cube_as_array;
+         native_grad || !final_txb || tex->is_array || cube_as_array ||
+         tex->sampler_dim == GLSL_SAMPLER_DIM_CUBE;
       nir_tex_instr_add_src(tex, nir_tex_src_backend2,
                             shift_high ? nir_ishl_imm(b, fixed, 16) : fixed);
       return true;

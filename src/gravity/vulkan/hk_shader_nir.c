@@ -2572,9 +2572,11 @@ hk_apple9_native_store(nir_builder *b, nir_intrinsic_instr *intr,
    if (helpers)
       nir_pop_if(b, NULL);
 
-   /* Coherent/volatile writes may be observed by other workgroups without a
-    * shader barrier: drain the PBE write immediately. */
-   if (access & (ACCESS_COHERENT | ACCESS_VOLATILE))
+   /* Volatile writes may be observed by other workgroups without a shader
+    * barrier or atomic: drain the PBE write immediately. Non-volatile coherent
+    * writes rely on hk_apple9_insert_lazy_image_fences() to drain before
+    * barriers, atomics, global ops, image/texture reads, and loop backedges. */
+   if (access & ACCESS_VOLATILE)
       nir_fence_image_write_apple9_agx(b);
 }
 
@@ -2638,7 +2640,7 @@ hk_apple9_native_buffer_store(nir_builder *b, nir_intrinsic_instr *intr,
    if (helpers)
       nir_pop_if(b, NULL);
 
-   if (access & (ACCESS_COHERENT | ACCESS_VOLATILE))
+   if (access & ACCESS_VOLATILE)
       nir_fence_image_write_apple9_agx(b);
 }
 
@@ -2792,19 +2794,293 @@ hk_apple9_lower_sparse_residency(nir_shader *nir)
    return progress;
 }
 
+#define HK_APPLE9_MAX_ATOMIC_BINDINGS 32
+
+enum hk_apple9_image_alias_class {
+   HK_APPLE9_IMG_ALIAS_BUF = 0,
+   HK_APPLE9_IMG_ALIAS_1D = 1,
+   HK_APPLE9_IMG_ALIAS_MS = 2,
+   HK_APPLE9_IMG_ALIAS_2D_3D_CUBE = 3,
+};
+
+static enum hk_apple9_image_alias_class
+hk_apple9_image_alias_class_for_dim(enum glsl_sampler_dim dim)
+{
+   switch (dim) {
+   case GLSL_SAMPLER_DIM_BUF:
+      return HK_APPLE9_IMG_ALIAS_BUF;
+   case GLSL_SAMPLER_DIM_1D:
+      return HK_APPLE9_IMG_ALIAS_1D;
+   case GLSL_SAMPLER_DIM_MS:
+      return HK_APPLE9_IMG_ALIAS_MS;
+   default:
+      /* 2D, 2D-array, 3D, and Cube views can alias via
+       * VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT / CUBE_COMPATIBLE_BIT. */
+      return HK_APPLE9_IMG_ALIAS_2D_3D_CUBE;
+   }
+}
+
+static bool
+hk_apple9_image_alias_classes_may_overlap(enum hk_apple9_image_alias_class a,
+                                          enum hk_apple9_image_alias_class b)
+{
+   if (a == b)
+      return true;
+   /* A storage texel buffer can alias a linear 1D/2D/3D storage image in
+    * VK_IMAGE_LAYOUT_GENERAL. Multisampled images (samples > 1) cannot use
+    * linear tiling or alias single-sample views, and 1D images cannot be
+    * viewed as 2D/3D/Cube. */
+   if (a == HK_APPLE9_IMG_ALIAS_MS || b == HK_APPLE9_IMG_ALIAS_MS)
+      return false;
+   return a == HK_APPLE9_IMG_ALIAS_BUF || b == HK_APPLE9_IMG_ALIAS_BUF;
+}
+
+static bool
+hk_apple9_unbounded_mask_may_overlap(uint32_t mask,
+                                     enum hk_apple9_image_alias_class cls)
+{
+   for (unsigned b = 0; b <= HK_APPLE9_IMG_ALIAS_2D_3D_CUBE; ++b) {
+      if ((mask & BITFIELD_BIT(b)) &&
+          hk_apple9_image_alias_classes_may_overlap(
+             (enum hk_apple9_image_alias_class)b, cls))
+         return true;
+   }
+   return false;
+}
+
+struct hk_apple9_deref_atomic {
+   const nir_variable *var;
+   enum hk_apple9_image_alias_class cls;
+   bool is_restrict;
+};
+
+/* Promote storage image deref loads/stores that may alias an image atomic
+ * (which lowers to global-memory DEVICE_ATOMIC) to ACCESS_COHERENT while
+ * nir_variable and SPIR-V Restrict decorations are still intact.
+ *
+ * Non-aliasing is proven ONLY when:
+ *  - the Vulkan image aliasing classes cannot overlap (MS vs non-MS, or 1D vs
+ *    2D/3D/Cube; BUF may overlap linear 1D/2D/3D images), OR
+ *  - both derefs resolve to distinct nir_variables and at least one carries
+ *    ACCESS_RESTRICT (matching nir_deref.c:737-740). Two elements of the same
+ *    image array share one nir_variable and are conservatively promoted.
+ *
+ * Returns true if all storage image ops in the shader were deref-based and
+ * have been analyzed here (no pre-existing bindless storage image ops). */
+static bool
+hk_apple9_promote_deref_image_atomic_coherency(nir_shader *nir)
+{
+   struct hk_apple9_deref_atomic atomics[HK_APPLE9_MAX_ATOMIC_BINDINGS];
+   unsigned atomic_count = 0;
+   uint32_t unbounded_class_mask = 0;
+   bool has_bindless_image = false;
+
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            switch (intr->intrinsic) {
+            case nir_intrinsic_bindless_image_load:
+            case nir_intrinsic_bindless_image_sparse_load:
+            case nir_intrinsic_bindless_image_store:
+            case nir_intrinsic_bindless_image_atomic:
+            case nir_intrinsic_bindless_image_atomic_swap:
+               has_bindless_image = true;
+               break;
+            case nir_intrinsic_image_deref_atomic:
+            case nir_intrinsic_image_deref_atomic_swap: {
+               enum hk_apple9_image_alias_class cls =
+                  hk_apple9_image_alias_class_for_dim(nir_intrinsic_image_dim(intr));
+               nir_deref_instr *deref = nir_src_as_deref(intr->src[0]);
+               const nir_variable *var =
+                  deref ? nir_deref_instr_get_variable(deref) : NULL;
+               bool is_restrict =
+                  (var && (var->data.access & ACCESS_RESTRICT)) ||
+                  (nir_intrinsic_access(intr) & ACCESS_RESTRICT);
+               if (!var) {
+                  unbounded_class_mask |= BITFIELD_BIT(cls);
+                  break;
+               }
+               bool found = false;
+               for (unsigned i = 0; i < atomic_count; ++i) {
+                  if (atomics[i].var == var && atomics[i].cls == cls) {
+                     atomics[i].is_restrict &= is_restrict;
+                     found = true;
+                     break;
+                  }
+               }
+               if (!found) {
+                  if (atomic_count < HK_APPLE9_MAX_ATOMIC_BINDINGS) {
+                     atomics[atomic_count++] = (struct hk_apple9_deref_atomic){
+                        .var = var,
+                        .cls = cls,
+                        .is_restrict = is_restrict,
+                     };
+                  } else {
+                     unbounded_class_mask |= BITFIELD_BIT(cls);
+                  }
+               }
+               break;
+            }
+            default:
+               break;
+            }
+         }
+      }
+   }
+
+   if (atomic_count == 0 && unbounded_class_mask == 0)
+      return !has_bindless_image;
+
+   nir_foreach_function_impl(impl, nir) {
+      bool impl_progress = false;
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic != nir_intrinsic_image_deref_load &&
+                intr->intrinsic != nir_intrinsic_image_deref_sparse_load &&
+                intr->intrinsic != nir_intrinsic_image_deref_store)
+               continue;
+            enum gl_access_qualifier access = nir_intrinsic_access(intr);
+            if (access & ACCESS_COHERENT)
+               continue;
+            enum hk_apple9_image_alias_class cls =
+               hk_apple9_image_alias_class_for_dim(nir_intrinsic_image_dim(intr));
+            bool may_alias =
+               hk_apple9_unbounded_mask_may_overlap(unbounded_class_mask, cls);
+            if (!may_alias) {
+               nir_deref_instr *deref = nir_src_as_deref(intr->src[0]);
+               const nir_variable *var =
+                  deref ? nir_deref_instr_get_variable(deref) : NULL;
+               bool is_restrict =
+                  (var && (var->data.access & ACCESS_RESTRICT)) ||
+                  (access & ACCESS_RESTRICT);
+               for (unsigned i = 0; i < atomic_count; ++i) {
+                  if (!hk_apple9_image_alias_classes_may_overlap(atomics[i].cls,
+                                                                 cls))
+                     continue;
+                  bool disjoint = var && atomics[i].var != var &&
+                                  (atomics[i].is_restrict || is_restrict);
+                  if (!disjoint) {
+                     may_alias = true;
+                     break;
+                  }
+               }
+            }
+            if (may_alias) {
+               nir_intrinsic_set_access(intr, access | ACCESS_COHERENT);
+               impl_progress = true;
+            }
+         }
+      }
+      nir_progress(impl_progress, impl, nir_metadata_all);
+   }
+
+   return !has_bindless_image;
+}
+
+struct hk_apple9_atomic_binding {
+   uint32_t desc_set;
+   enum hk_apple9_image_alias_class cls;
+   bool is_restrict;
+};
+
 struct hk_apple9_storage_lowering {
    /* Test residency before native stores to sparse residency buffers. */
    bool buffer_residency;
-   /* Promote native image/buffer stores & loads to coherent(device) when
-    * global-memory image atomics coexist on the same resource class. */
-   bool has_image_atomics;
-   bool has_buf_atomics;
+   /* True when hk_apple9_promote_deref_image_atomic_coherency() already
+    * analyzed all image ops before descriptor lowering. */
+   bool deref_atomics_checked;
+   /* Conservative bindless fallback: promote native image/buffer stores & loads
+    * to coherent(device) whenever an atomic exists in the same Vulkan aliasing
+    * class, unless proven disjoint (distinct descriptor sets + ACCESS_RESTRICT). */
+   uint32_t unbounded_class_mask;
+   unsigned atomic_binding_count;
+   struct hk_apple9_atomic_binding atomic_bindings[HK_APPLE9_MAX_ATOMIC_BINDINGS];
 };
+
+static bool
+hk_apple9_handle_desc_set(nir_def *handle_def, uint32_t *desc_set_out)
+{
+   nir_instr *hi = nir_def_instr(handle_def);
+   if (hi->type != nir_instr_type_intrinsic)
+      return false;
+   nir_intrinsic_instr *handle = nir_instr_as_intrinsic(hi);
+   if (handle->intrinsic != nir_intrinsic_bindless_image_agx)
+      return false;
+   *desc_set_out = nir_intrinsic_desc_set(handle);
+   return true;
+}
+
+static void
+hk_apple9_record_atomic_binding(struct hk_apple9_storage_lowering *lower,
+                                nir_def *handle_def,
+                                enum hk_apple9_image_alias_class cls,
+                                bool is_restrict)
+{
+   uint32_t desc_set = 0;
+   if (!hk_apple9_handle_desc_set(handle_def, &desc_set)) {
+      lower->unbounded_class_mask |= BITFIELD_BIT(cls);
+      return;
+   }
+   for (unsigned i = 0; i < lower->atomic_binding_count; ++i) {
+      if (lower->atomic_bindings[i].cls == cls &&
+          lower->atomic_bindings[i].desc_set == desc_set) {
+         lower->atomic_bindings[i].is_restrict &= is_restrict;
+         return;
+      }
+   }
+   if (lower->atomic_binding_count < HK_APPLE9_MAX_ATOMIC_BINDINGS) {
+      lower->atomic_bindings[lower->atomic_binding_count++] =
+         (struct hk_apple9_atomic_binding){
+            .desc_set = desc_set,
+            .cls = cls,
+            .is_restrict = is_restrict,
+         };
+   } else {
+      lower->unbounded_class_mask |= BITFIELD_BIT(cls);
+   }
+}
+
+static bool
+hk_apple9_handle_needs_atomic_coherency(
+   const struct hk_apple9_storage_lowering *lower, nir_def *handle_def,
+   enum hk_apple9_image_alias_class cls, bool is_restrict)
+{
+   if (lower->deref_atomics_checked)
+      return false;
+   if (hk_apple9_unbounded_mask_may_overlap(lower->unbounded_class_mask, cls))
+      return true;
+   if (lower->atomic_binding_count == 0)
+      return false;
+   uint32_t desc_set = 0;
+   bool has_set = hk_apple9_handle_desc_set(handle_def, &desc_set);
+   for (unsigned i = 0; i < lower->atomic_binding_count; ++i) {
+      if (!hk_apple9_image_alias_classes_may_overlap(
+             lower->atomic_bindings[i].cls, cls))
+         continue;
+      /* Different descriptor sets are guaranteed to come from distinct
+       * variables; within the same descriptor set, different constant offsets
+       * can still alias or index the same array, so promote conservatively. */
+      bool disjoint = has_set &&
+                      lower->atomic_bindings[i].desc_set != desc_set &&
+                      (lower->atomic_bindings[i].is_restrict || is_restrict);
+      if (!disjoint)
+         return true;
+   }
+   return false;
+}
 
 static void
 hk_apple9_scan_image_atomics(const nir_shader *nir,
                              struct hk_apple9_storage_lowering *lower)
 {
+   if (lower->deref_atomics_checked)
+      return;
    nir_foreach_function_impl(impl, nir) {
       nir_foreach_block(block, impl) {
          nir_foreach_instr(instr, block) {
@@ -2814,10 +3090,11 @@ hk_apple9_scan_image_atomics(const nir_shader *nir,
             if (intr->intrinsic != nir_intrinsic_bindless_image_atomic &&
                 intr->intrinsic != nir_intrinsic_bindless_image_atomic_swap)
                continue;
-            if (nir_intrinsic_image_dim(intr) == GLSL_SAMPLER_DIM_BUF)
-               lower->has_buf_atomics = true;
-            else
-               lower->has_image_atomics = true;
+            enum hk_apple9_image_alias_class cls =
+               hk_apple9_image_alias_class_for_dim(nir_intrinsic_image_dim(intr));
+            bool is_restrict = (nir_intrinsic_access(intr) & ACCESS_RESTRICT) != 0;
+            hk_apple9_record_atomic_binding(lower, intr->src[0].ssa, cls,
+                                            is_restrict);
          }
       }
    }
@@ -2862,8 +3139,9 @@ hk_apple9_lower_storage_image(nir_builder *b, nir_intrinsic_instr *intr,
    nir_def *desc = nir_load_from_texture_handle_agx(b, intr->src[0].ssa);
    nir_def *coord = intr->src[1].ssa;
    enum gl_access_qualifier access = nir_intrinsic_access(intr);
-   if (dim == GLSL_SAMPLER_DIM_BUF ? lower->has_buf_atomics
-                                   : lower->has_image_atomics)
+   if (hk_apple9_handle_needs_atomic_coherency(
+          lower, intr->src[0].ssa, hk_apple9_image_alias_class_for_dim(dim),
+          (access & ACCESS_RESTRICT) != 0))
       access |= ACCESS_COHERENT;
 
    if (load) {
@@ -2978,11 +3256,19 @@ hk_apple9_instr_fence_need(const nir_instr *instr)
       if (hk_apple9_addr_is_printf_buf(intr->src[0].ssa, 0))
          return (struct hk_lazy_fence_state){0};
       return (struct hk_lazy_fence_state){.pbe = true};
+   case nir_intrinsic_end_invocation_interlock:
+      return (struct hk_lazy_fence_state){.pbe = true};
+   case nir_intrinsic_store_shared:
+   case nir_intrinsic_shared_atomic:
+   case nir_intrinsic_shared_atomic_swap:
+      /* A shared-memory store/atomic can release a prior MakeTexelAvailable
+       * PBE write to another invocation in the same workgroup after
+       * nir_lower_memory_model removes the standalone MAKE_AVAILABLE barrier. */
+      return (struct hk_lazy_fence_state){.pbe = true};
    case nir_intrinsic_barrier: {
-      unsigned modes = nir_intrinsic_memory_modes(intr);
-      unsigned scope = nir_intrinsic_memory_scope(intr);
-      if (scope == SCOPE_NONE ||
-          !(modes & (nir_var_image | nir_var_mem_global | nir_var_mem_ssbo)))
+      unsigned exec_scope = nir_intrinsic_execution_scope(intr);
+      unsigned mem_scope = nir_intrinsic_memory_scope(intr);
+      if (exec_scope < SCOPE_SUBGROUP && mem_scope < SCOPE_SUBGROUP)
          return (struct hk_lazy_fence_state){0};
       return (struct hk_lazy_fence_state){.pbe = true};
    }
@@ -3071,23 +3357,26 @@ hk_apple9_fence_cf_list(struct exec_list *cf_list,
                }
                if (intr->intrinsic == nir_intrinsic_barrier) {
                   unsigned modes = nir_intrinsic_memory_modes(intr);
-                  unsigned scope = nir_intrinsic_memory_scope(intr);
-                  if (scope == SCOPE_WORKGROUP && (modes & nir_var_image)) {
+                  unsigned mem_scope = nir_intrinsic_memory_scope(intr);
+                  unsigned exec_scope = nir_intrinsic_execution_scope(intr);
+                  if (mem_scope == SCOPE_WORKGROUP && (modes & nir_var_image)) {
                      /* Workgroup texture barrier (0x0e51/0x0e50) drains PBE
                       * and invalidates texture cache directly. */
                      st.pbe = false;
                      st.tex = false;
                      continue;
                   }
-                  if (st.pbe && scope != SCOPE_NONE &&
-                      (modes & (nir_var_image | nir_var_mem_global |
-                                nir_var_mem_ssbo))) {
-                     /* Drain PBE writes before the barrier; leave st.tex true
-                      * so non-image barriers (e.g. memoryBarrierBuffer) still
-                      * invalidate the texture cache before a subsequent read.
-                      * Image barriers already have an explicit
-                      * fence_tex_invalidate right after them, which clears
-                      * st.tex on the next iteration. */
+                  if (st.pbe &&
+                      (exec_scope >= SCOPE_SUBGROUP ||
+                       mem_scope >= SCOPE_SUBGROUP)) {
+                     /* Drain PBE writes before any subgroup/workgroup/device
+                      * execution or memory barrier (including execution-only
+                      * or shared-memory barriers after nir_lower_memory_model
+                      * lowers MakeTexelAvailable to ACCESS_COHERENT). Leave
+                      * st.tex true so non-image barriers still invalidate the
+                      * texture cache before a subsequent read. Image barriers
+                      * already have an explicit fence_tex_invalidate right
+                      * after them, which clears st.tex on the next iteration. */
                      hk_apple9_emit_lazy_fence(nir_before_instr(instr), true, false);
                      st.pbe = false;
                   }
@@ -3723,6 +4012,11 @@ hk_lower_nir(struct hk_device *dev, nir_shader *nir,
       NIR_PASS(_, nir, agx_nir_lower_image_view_min_lod);
    }
 
+   /* Analyze image-atomic aliasing while image_deref_* still carry nir_variable
+    * and SPIR-V Restrict decorations, before descriptor lowering drops them. */
+   bool deref_atomics_checked =
+      hk_apple9_promote_deref_image_atomic_coherency(nir);
+
    NIR_PASS(_, nir, hk_nir_lower_descriptors, rs, set_layout_count,
             set_layouts, true);
    NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_global,
@@ -3872,6 +4166,7 @@ hk_lower_nir(struct hk_device *dev, nir_shader *nir,
             hk_apple9_lower_texel_buffer, nir_metadata_none, NULL);
    struct hk_apple9_storage_lowering lower = {
       .buffer_residency = (features & HK_FEAT_STORE_BUFFER_RESIDENCY) != 0,
+      .deref_atomics_checked = deref_atomics_checked,
    };
    hk_apple9_scan_image_atomics(nir, &lower);
    NIR_PASS(_, nir, nir_shader_intrinsics_pass, hk_apple9_lower_storage_image,

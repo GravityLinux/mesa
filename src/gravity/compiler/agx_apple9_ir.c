@@ -2285,8 +2285,7 @@ agx_apple9_vir_emit_texture_grad(struct agx_apple9_vir_program *program,
     * (9 words for coords + 6 derivatives, or 10 for 3D + min_lod). */
    unsigned components = volume_block ? 16 : 8;
    if (dimension > 4 || (volume_block && shadow) ||
-       ((dimension == 1 || dimension == 4) && min_lod) ||
-       (min_lod && shadow))
+       ((dimension == 1 || dimension == 4) && min_lod))
       return AGX_APPLE9_VREG_INVALID;
    if (!program || !src || texture >= AGX_APPLE9_GRAPHICS_MAX_TEXTURES ||
        sampler >= AGX_APPLE9_GRAPHICS_MAX_SAMPLERS)
@@ -5003,7 +5002,7 @@ agx_apple9_pack_device_atomic(
       (uint8_t)(((data >> 1) & 0x3f) | ((index & 1) << 7)),
       (uint8_t)(0x80 | ((index >> 1) & 0x3f)),
       0x00,
-      discard_result ? 0x40 : 0x02,
+      discard_result ? 0x00 : 0x02,
       0x00,
       0x00,
       (uint8_t)((op << 1) | 0x40),
@@ -7154,8 +7153,25 @@ pack_vir_instruction_body(const struct agx_apple9_vir_instr *instruction,
 
       const unsigned data = phys[instruction->src[0]];
       const unsigned index = phys[instruction->src[gprs]];
-      const bool release_index =
-         !(instruction->live_after_mask & (1u << gprs));
+      bool data_live = false;
+      for (unsigned c = 0; c < gprs; ++c) {
+         if (instruction->live_after_mask & (1u << c))
+            data_live = true;
+      }
+      const bool index_live = (instruction->live_after_mask & (1u << gprs)) != 0;
+      unsigned address = 0;
+      bool ptr_live = false;
+      if (indirect) {
+         address = phys[instruction->src[gprs + 1]];
+         if (address >= AGX_APPLE9_GPR_COUNT - 1 ||
+             phys[instruction->src[gprs + 2]] != address + 1)
+            return false;
+         ptr_live = (instruction->live_after_mask & (3u << (gprs + 1))) != 0;
+      }
+      const bool idx_aliases_live =
+         (data_live && index >= data && index < data + gprs) ||
+         (ptr_live && (index == address || index == address + 1));
+      const bool release_index = !index_live && !idx_aliases_live;
       for (unsigned c = 1; c < gprs; ++c) {
          if (phys[instruction->src[c]] != data + c)
             return false;
@@ -7179,12 +7195,13 @@ pack_vir_instruction_body(const struct agx_apple9_vir_instr *instruction,
       if (!ok)
          return false;
       if (indirect) {
-         unsigned address = phys[instruction->src[gprs + 1]];
-         if (address >= AGX_APPLE9_GPR_COUNT - 1 ||
-             phys[instruction->src[gprs + 2]] != address + 1)
-            return false;
          packed->bytes[4] = address;
          packed->bytes[12] |= 0x08;
+         const bool ptr_aliases_live =
+            (index_live && (index == address || index == address + 1)) ||
+            (data_live && address < data + gprs && data < address + 2);
+         if (!ptr_live && !ptr_aliases_live)
+            packed->bytes[9] |= 0x01;
       }
       if (instruction->memory_coherent)
          packed->bytes[11] &= ~0x10;
@@ -7193,35 +7210,60 @@ pack_vir_instruction_body(const struct agx_apple9_vir_instr *instruction,
    case AGX_APPLE9_VIR_DEVICE_ATOMIC: {
       const bool indirect =
          instruction->encoding == AGX_APPLE9_ENC_DEVICE_ATOMIC_INDIRECT;
+      const unsigned components = instruction->memory_components;
       if ((instruction->encoding != AGX_APPLE9_ENC_DEVICE_ATOMIC && !indirect) ||
           instruction->memory_bits != 32 ||
-          instruction->nr_srcs != instruction->memory_components + (indirect ? 3 : 1) ||
-          instruction->memory_components < 1 ||
-          instruction->memory_components > 2)
+          instruction->nr_srcs != components + (indirect ? 3 : 1) ||
+          components < 1 || components > 2)
          break;
-      for (unsigned c = 1; c < instruction->memory_components; ++c) {
-         if (phys[instruction->src[c]] != phys[instruction->src[0]] + c)
+      const unsigned data = phys[instruction->src[0]];
+      const unsigned index = phys[instruction->src[components]];
+      for (unsigned c = 1; c < components; ++c) {
+         if (phys[instruction->src[c]] != data + c)
             return false;
       }
       unsigned base = instruction->immediate;
       if (indirect) {
-         base = phys[instruction->src[instruction->memory_components + 1]];
+         base = phys[instruction->src[components + 1]];
          if (base >= AGX_APPLE9_GPR_COUNT - 1 ||
-             phys[instruction->src[instruction->memory_components + 2]] != base + 1)
+             phys[instruction->src[components + 2]] != base + 1)
             return false;
       }
       if (!agx_apple9_pack_device_atomic(
-         phys[instruction->src[instruction->memory_components]],
-         phys[instruction->src[0]], base,
+         index, data, base,
          instruction->atomic_op, instruction->atomic_discard,
          instruction->scoreboard_slot, packed))
          return false;
+      bool data_live = false;
+      for (unsigned c = 0; c < components; ++c) {
+         if (instruction->live_after_mask & (1u << c))
+            data_live = true;
+      }
+      const bool index_live =
+         (instruction->live_after_mask & (1u << components)) != 0;
+      const bool ptr_live =
+         indirect &&
+         ((instruction->live_after_mask & (3u << (components + 1))) != 0);
+      const bool idx_aliases_live =
+         (data_live && index >= data && index < data + components) ||
+         (ptr_live && (index == base || index == base + 1));
+      const bool data_aliases_live =
+         (index_live && index >= data && index < data + components) ||
+         (ptr_live && base < data + components && data < base + 2);
+      const bool ptr_aliases_live =
+         indirect &&
+         ((index_live && (index == base || index == base + 1)) ||
+          (data_live && base < data + components && data < base + 2));
+      if (!index_live && !idx_aliases_live)
+         packed->bytes[8] |= 0x01;
+      if (!data_live && !data_aliases_live)
+         packed->bytes[9] |= 0x40;
       if (indirect) {
          /* The register-pointer form uses the same base selector, with an
-          * adjacent high word. Our pointer add and compare-exchange Metal
-          * probes establish the address-mode bits independently of the
-          * data tuple, element index, and result publication. */
-         packed->bytes[9] |= 0x20;
+          * adjacent high word. Byte 9 bit 5 (0x20) is discard_ptr; keep it
+          * clear when the pointer pair remains live after the atomic. */
+         if (!ptr_live && !ptr_aliases_live)
+            packed->bytes[9] |= 0x20;
          packed->bytes[13] |= 0x01;
       }
       return true;

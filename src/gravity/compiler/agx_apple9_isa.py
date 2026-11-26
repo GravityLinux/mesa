@@ -569,13 +569,13 @@ ENCODINGS: tuple[Encoding, ...] = (
     enc("uniform_move", 4, [gpr(DST, 63, flags=_ALLOC_SCAT)], ev=BYTE_DIFF,
         dep=DEP_IDX_29_31),
     enc("device_store", 14, [gpr(INDEX), gpr(STORE_DATA, widths=W16_32_64, align=1)],
-        dep=DEP_MASK_12_17),
-    enc("device_atomic", 14, gprs(INDEX, ATOMIC_DATA, flags=_ALLOC_SCAT_CLOB),
-        dep=DEP_MASK_12_17),
+        dep=DEP_MASK_12_17, retains=True),
+    enc("device_atomic", 14, gprs(INDEX, ATOMIC_DATA, flags=_ALLOC_SCAT),
+        dep=DEP_MASK_12_17, retains=True),
     enc("device_atomic_indirect", 14,
-        [*gprs(INDEX, ATOMIC_DATA, flags=_ALLOC_SCAT_CLOB),
-         gpr(SRC1, 94, flags=_ALLOC_CLOB), gpr(SRC2, flags=_ALLOC_CLOB)],
-        dep=DEP_MASK_12_17),
+        [*gprs(INDEX, ATOMIC_DATA, flags=_ALLOC_SCAT),
+         gpr(SRC1, 94), gpr(SRC2)],
+        dep=DEP_MASK_12_17, retains=True),
 
     # Subgroup ops and cooperative matrix (MMA).
     enc("subgroup_ballot", 10, gprs(DST, SRC0), ev=BYTE_DIFF,
@@ -614,7 +614,7 @@ ENCODINGS: tuple[Encoding, ...] = (
     enc("spill_load", 8, [gpr(DST, flags=_ALLOC_SCAT)], dep=DEP_MASK_45_61),
     enc("device_store_indirect", 14,
         [gpr(INDEX), gpr(STORE_DATA, widths=W16_32_64, align=1), gpr(SRC1, 94), gpr(SRC2)],
-        dep=DEP_MASK_12_17),
+        dep=DEP_MASK_12_17, retains=True),
     enc("tile_load_coords", 12, gprs(DST, SRC0)),
     # Standalone scoreboard wait (byte 0 = 0x06, bits 10..15 = 6-slot mask).
     enc("wait", 2),
@@ -1417,21 +1417,28 @@ TEXTURE_OFFSET_PAIRS: tuple[tuple[int, int], ...] = (
     (0x0804, 0x02C1),  # 2D bias + min_lod
     (0x0100, 0x0211),  # 2D explicit LOD
     (0x0408, 0x0301),  # 2D array implicit LOD / gather
+    (0x040C, 0x0381),  # 2D array bias
     (0x0508, 0x0651),  # 2D array explicit LOD
     (0x050C, 0x0309),  # 2D array gradient
+    (0x051C, 0x0349),  # 2D array gradient + min_lod
     (0x0528, 0x027B),  # 2D array compare explicit LOD
+    (0x052C, 0x0329),  # 2D array compare gradient
     (0x0104, 0x0209),  # 2D gradient
     (0x0114, 0x0249),  # 2D gradient + min_lod
     (0x0020, 0x0221),  # 2D compare implicit LOD
     (0x0024, 0x02A1),  # 2D compare bias
+    (0x0820, 0x0261),  # 2D compare + min_lod
+    (0x0824, 0x02E1),  # 2D compare bias + min_lod
     (0x0120, 0x0231),  # 2D compare explicit LOD
     (0x0124, 0x0229),  # 2D compare gradient
+    (0x0134, 0x0269),  # 2D compare gradient + min_lod
     (0x0420, 0x0321),  # 2D array compare implicit LOD / gather
     (0x042C, 0x03A1),  # 2D array compare dynamic bias
     (0x0C20, 0x0361),  # 2D array compare + min_lod
     (0x0180, 0x0291),  # 3D implicit LOD (historical measured pair)
+    (0x2180, 0x0391),  # 3D implicit LOD + min_lod
     (0x0190, 0x0299),  # 3D bias
-    (0x2190, 0x0255),  # 3D bias + min_lod
+    (0x2190, 0x02D9),  # 3D bias + min_lod
     (0x2188, 0x0219),  # 3D explicit LOD
     (0x019C, 0x0319),  # 3D gradient
     (0x219C, 0x0359),  # 3D gradient + min_lod
@@ -1439,6 +1446,12 @@ TEXTURE_OFFSET_PAIRS: tuple[tuple[int, int], ...] = (
 
 # Rows: (kind, dim, shadow, min_lod, base_mode, offset_mode)
 # Dimensions: 0=2D, 1=Cube, 2=2D-array, 3=3D, 4=Cube-array, 5=1D, 6=1D-array.
+# Note: 2DA bias+min_lod base (0x000C) and 2DA shadow bias+min_lod base/off
+# (0x0042 / 0x0102) use an extended 5/6-param tuple (b11=0x08 for shadow) and
+# are intentionally omitted from the 4-param volume table below. Unbiased
+# 2D/2DA implicit min_lod+offset modes (0x0241 / 0x0341) are likewise omitted
+# because apple9_lower_min_lod() lowers 2D/2DA implicit min_lod to zero-bias
+# txb (0x02C1 / 0x03C1).
 TEXTURE_MODES: tuple[tuple[int, int, bool, bool, int | None, int | None], ...] = (
     # Implicit LOD (ENC_TEXTURE_SAMPLE for 2D/1D/1D-array; ENC_TEXTURE_LOD imm=2 for array).
     (TEX_IMPLICIT, 0, False, False, 0x0000, 0x0201),
@@ -1454,7 +1467,7 @@ TEXTURE_MODES: tuple[tuple[int, int, bool, bool, int | None, int | None], ...] =
     # Explicit LOD (ENC_TEXTURE_LOD imm=0; with min_lod=True this is implicit+min_lod).
     (TEX_EXPLICIT, 0, False, False, 0x0100, 0x0211),
     (TEX_EXPLICIT, 0, True,  False, 0x0120, 0x0231),
-    (TEX_EXPLICIT, 0, True,  True,  0x0820, None),
+    (TEX_EXPLICIT, 0, True,  True,  0x0820, 0x0261),
     (TEX_EXPLICIT, 1, False, False, 0x0300, None),
     (TEX_EXPLICIT, 1, False, True,  0x0810, None),
     (TEX_EXPLICIT, 1, True,  False, 0x0320, None),
@@ -1462,7 +1475,7 @@ TEXTURE_MODES: tuple[tuple[int, int, bool, bool, int | None, int | None], ...] =
     (TEX_EXPLICIT, 2, True,  False, 0x0528, 0x027B),
     (TEX_EXPLICIT, 2, True,  True,  0x0C20, 0x0361),
     (TEX_EXPLICIT, 3, False, False, 0x2188, 0x0219),
-    (TEX_EXPLICIT, 3, False, True,  0x2180, None),
+    (TEX_EXPLICIT, 3, False, True,  0x2180, 0x0391),
     (TEX_EXPLICIT, 3, True,  False, 0x21A8, None),
     (TEX_EXPLICIT, 4, False, False, 0x0308, None),
     (TEX_EXPLICIT, 4, False, True,  0x0C10, None),
@@ -1476,15 +1489,15 @@ TEXTURE_MODES: tuple[tuple[int, int, bool, bool, int | None, int | None], ...] =
     (TEX_BIAS, 0, False, False, 0x0004, 0x0281),
     (TEX_BIAS, 0, False, True,  0x0804, 0x02C1),
     (TEX_BIAS, 0, True,  False, 0x0024, 0x02A1),
-    (TEX_BIAS, 0, True,  True,  0x0824, None),
+    (TEX_BIAS, 0, True,  True,  0x0824, 0x02E1),
     (TEX_BIAS, 1, False, False, 0x0014, None),
     (TEX_BIAS, 1, False, True,  0x0814, None),
     (TEX_BIAS, 1, True,  False, 0x0034, None),
-    (TEX_BIAS, 2, False, False, 0x040C, None),
+    (TEX_BIAS, 2, False, False, 0x040C, 0x0381),
     (TEX_BIAS, 2, False, True,  None,   0x03C1),  # offset-only measured form
     (TEX_BIAS, 2, True,  False, 0x042C, 0x03A1),
     (TEX_BIAS, 3, False, False, 0x0190, 0x0299),
-    (TEX_BIAS, 3, False, True,  0x2190, 0x0255),
+    (TEX_BIAS, 3, False, True,  0x2190, 0x02D9),
     (TEX_BIAS, 3, True,  False, 0x01B0, None),
     (TEX_BIAS, 4, False, False, 0x001C, None),
     (TEX_BIAS, 4, True,  False, 0x0038, None),
@@ -1497,11 +1510,13 @@ TEXTURE_MODES: tuple[tuple[int, int, bool, bool, int | None, int | None], ...] =
     (TEX_GRAD, 0, False, False, 0x0104, 0x0209),
     (TEX_GRAD, 0, False, True,  0x0114, 0x0249),
     (TEX_GRAD, 0, True,  False, 0x0124, 0x0229),
+    (TEX_GRAD, 0, True,  True,  0x0134, 0x0269),
     (TEX_GRAD, 1, False, False, 0x0304, None),
     (TEX_GRAD, 1, True,  False, 0x0324, None),
     (TEX_GRAD, 2, False, False, 0x050C, 0x0309),
-    (TEX_GRAD, 2, False, True,  0x051C, None),
-    (TEX_GRAD, 2, True,  False, 0x052C, None),
+    (TEX_GRAD, 2, False, True,  0x051C, 0x0349),
+    (TEX_GRAD, 2, True,  False, 0x052C, 0x0329),
+    (TEX_GRAD, 2, True,  True,  None,   0x0369),  # offset-only measured form
     (TEX_GRAD, 3, False, False, 0x019C, 0x0319),
     (TEX_GRAD, 3, False, True,  0x219C, 0x0359),
     (TEX_GRAD, 3, True,  False, 0x01BC, None),

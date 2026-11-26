@@ -926,9 +926,12 @@ apple9_texture_supported(const nir_tex_instr *tex)
       bool cube_as_array = !!(tex->backend_flags & AGX_APPLE9_TEXTURE_CUBE_AS_ARRAY);
       bool ok = tex->src[min_lod].src.ssa->bit_size == 32;
       if (gradient) {
-         ok &= !tex->is_shadow &&
-               (tex->sampler_dim == GLSL_SAMPLER_DIM_2D ||
-                tex->sampler_dim == GLSL_SAMPLER_DIM_3D);
+         bool has_offset = nir_tex_instr_src_index(tex, nir_tex_src_offset) >= 0;
+         ok &= tex->is_shadow
+                  ? (tex->sampler_dim == GLSL_SAMPLER_DIM_2D &&
+                     (!tex->is_array || has_offset))
+                  : (tex->sampler_dim == GLSL_SAMPLER_DIM_2D ||
+                     tex->sampler_dim == GLSL_SAMPLER_DIM_3D);
       } else if (tex->op == nir_texop_txb) {
          ok &= tex->is_shadow
             ? (tex->sampler_dim == GLSL_SAMPLER_DIM_2D && !tex->is_array)

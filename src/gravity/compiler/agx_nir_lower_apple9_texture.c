@@ -619,16 +619,24 @@ agx_apple9_texture_native_offset(const nir_tex_instr *tex, uint16_t *bits)
         tex->op != nir_texop_tg4) ||
        (tex->sampler_dim != GLSL_SAMPLER_DIM_2D &&
         tex->sampler_dim != GLSL_SAMPLER_DIM_3D) ||
-       /* Minimum-LOD + offset is native for non-shadow 2D tex/txb/txd
-        * (0x02c1 / 0x0249), non-shadow 2D-array tex/txb (0x03c1), and
-        * bindless shadow 2D-array tex (0x0c20 -> 0x0361). */
+       /* Minimum-LOD + offset is native for non-shadow 2D/2D-array/3D
+        * tex/txb/txd (0x02c1/0x0249, 0x03c1/0x0349, 0x0391/0x02d9/0x0359),
+        * 2D shadow tex/txb/txd (0x0261/0x02e1/0x0269), and 2D-array shadow
+        * bindless tex (0x0361) or txd (0x0369). */
        (has_min_lod &&
-        (tex->sampler_dim != GLSL_SAMPLER_DIM_2D ||
-         (tex->is_shadow
-             ? (!tex->is_array || tex->op != nir_texop_tex ||
-                nir_tex_instr_src_index(tex, nir_tex_src_sampler_handle) < 0)
-             : (tex->op != nir_texop_tex && tex->op != nir_texop_txb &&
-                (tex->op != nir_texop_txd || tex->is_array))))))
+        (tex->sampler_dim == GLSL_SAMPLER_DIM_3D
+            ? (tex->is_shadow ||
+               (tex->op != nir_texop_tex && tex->op != nir_texop_txb &&
+                tex->op != nir_texop_txd))
+            : (tex->is_shadow
+                  ? (tex->is_array
+                        ? (tex->op != nir_texop_txd &&
+                           (tex->op != nir_texop_tex ||
+                            nir_tex_instr_src_index(tex, nir_tex_src_sampler_handle) < 0))
+                        : (tex->op != nir_texop_tex && tex->op != nir_texop_txb &&
+                           tex->op != nir_texop_txd))
+                  : (tex->op != nir_texop_tex && tex->op != nir_texop_txb &&
+                     tex->op != nir_texop_txd)))))
       return false;
    unsigned dims = tex->sampler_dim == GLSL_SAMPLER_DIM_3D ? 3 : 2;
    nir_src src = tex->src[offset].src;

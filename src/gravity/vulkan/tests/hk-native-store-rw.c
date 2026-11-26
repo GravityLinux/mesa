@@ -1606,7 +1606,8 @@ test_coalesced_lazy_image_fences(void)
    ralloc_free(gb.shader);
 
    /* Store-only shader with normal + coherent store: both native PBE, coherent
-    * store emits immediate fence_image_write (0x0650), 0 global stores. */
+    * store sets memory_coherence_device without an eager 0x0650 PBE drain
+    * (coalesced lazy fences drain before barriers/atomics/reads), 0 global stores. */
    nir_builder sb = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
                                                    &agx_nir_options,
                                                    "store_only_native_then_coherent");
@@ -1632,10 +1633,342 @@ test_coalesced_lazy_image_fences(void)
    hk_lower_nir(dev, sb.shader, &rs, false, 1, img_sets, 0);
    struct nir_stats sst = gather_stats(sb.shader);
    CHECK(sst.native_stores == 2 && sst.native_store_coherent == 1);
-   CHECK(sst.fence_image_write == 1 && sst.fence_tex_invalidate == 0);
+   CHECK(sst.fence_image_write == 0 && sst.fence_tex_invalidate == 0);
    CHECK(sst.global_stores == 0);
    CHECK(compile_lowered_compute(sb.shader) == 0);
    ralloc_free(sb.shader);
+
+   /* Volatile store MUST still emit an immediate fence_image_write (0x0650). */
+   {
+      nir_builder vsb = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                       &agx_nir_options,
+                                                       "store_only_volatile");
+      vsb.shader->info.internal = false;
+      vsb.shader->info.workgroup_size[0] = 64;
+      vsb.shader->info.workgroup_size[1] = vsb.shader->info.workgroup_size[2] = 1;
+      nir_def *vgid = nir_load_global_invocation_id(&vsb, 32);
+      nir_def *vhandle = nir_bindless_image_agx(&vsb, nir_imm_int(&vsb, 0), .desc_set = 0);
+      nir_def *vcoord = nir_vec4(&vsb, nir_channel(&vsb, vgid, 0), nir_channel(&vsb, vgid, 1),
+                                 nir_imm_int(&vsb, 0), nir_imm_int(&vsb, 0));
+      nir_bindless_image_store(&vsb, vhandle, vcoord, nir_imm_int(&vsb, 0),
+                               nir_imm_vec4(&vsb, 1.0f, 2.0f, 3.0f, 4.0f),
+                               nir_imm_int(&vsb, 0), .image_dim = GLSL_SAMPLER_DIM_2D,
+                               .format = PIPE_FORMAT_R32G32B32A32_FLOAT,
+                               .src_type = nir_type_float32,
+                               .access = ACCESS_VOLATILE);
+      nir_shader_gather_info(vsb.shader, nir_shader_get_entrypoint(vsb.shader));
+      hk_lower_nir(dev, vsb.shader, &rs, false, 1, img_sets, 0);
+      struct nir_stats vsst = gather_stats(vsb.shader);
+      CHECK(vsst.native_stores == 1 && vsst.fence_image_write == 1);
+      CHECK(compile_lowered_compute(vsb.shader) == 0);
+      ralloc_free(vsb.shader);
+   }
+
+   /* Image-atomic coherency aliasing proof:
+    * 1) Two non-restrict 2D descriptors in the same set MAY alias in Vulkan
+    *    even at distinct constant offsets -> both stores MUST promote.
+    * 2) Two distinct image_deref nir_variables where one carries
+    *    ACCESS_RESTRICT are provably non-aliasing -> only the atomic's
+    *    variable promotes.
+    * 3) Incompatible Vulkan image aliasing classes (1D vs 2D) cannot alias ->
+    *    2D store stays non-coherent. */
+   {
+      nir_builder pb2 = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                       &agx_nir_options,
+                                                       "atomic_same_class_may_alias");
+      pb2.shader->info.internal = false;
+      pb2.shader->info.workgroup_size[0] = 64;
+      pb2.shader->info.workgroup_size[1] = pb2.shader->info.workgroup_size[2] = 1;
+      nir_def *gid2 = nir_load_global_invocation_id(&pb2, 32);
+      nir_def *h0 = nir_bindless_image_agx(&pb2, nir_imm_int(&pb2, 0), .desc_set = 0);
+      nir_def *h1 = nir_bindless_image_agx(&pb2, nir_imm_int(&pb2, 128), .desc_set = 0);
+      nir_def *c2 = nir_vec4(&pb2, nir_channel(&pb2, gid2, 0), nir_channel(&pb2, gid2, 1),
+                             nir_imm_int(&pb2, 0), nir_imm_int(&pb2, 0));
+      nir_def *ar = nir_bindless_image_atomic(&pb2, 32, h0, c2,
+                                              nir_imm_int(&pb2, 0),
+                                              nir_imm_int(&pb2, 1),
+                                              .image_dim = GLSL_SAMPLER_DIM_2D,
+                                              .format = PIPE_FORMAT_R32_UINT,
+                                              .atomic_op = nir_atomic_op_iadd,
+                                              .access = ACCESS_NON_READABLE);
+      nir_bindless_image_store(&pb2, h0, c2, nir_imm_int(&pb2, 0),
+                               nir_vec4(&pb2, ar, ar, ar, ar),
+                               nir_imm_int(&pb2, 0), .image_dim = GLSL_SAMPLER_DIM_2D,
+                               .format = PIPE_FORMAT_R32_UINT,
+                               .src_type = nir_type_uint32);
+      nir_bindless_image_store(&pb2, h1, c2, nir_imm_int(&pb2, 0),
+                               nir_imm_vec4(&pb2, 1.0f, 2.0f, 3.0f, 4.0f),
+                               nir_imm_int(&pb2, 0), .image_dim = GLSL_SAMPLER_DIM_2D,
+                               .format = PIPE_FORMAT_R32G32B32A32_FLOAT,
+                               .src_type = nir_type_float32);
+      nir_shader_gather_info(pb2.shader, nir_shader_get_entrypoint(pb2.shader));
+      hk_lower_nir(dev, pb2.shader, &rs, false, 1, img_sets, 0);
+      struct nir_stats pst2 = gather_stats(pb2.shader);
+      CHECK(pst2.native_stores == 2 && pst2.native_store_coherent == 2);
+      CHECK(compile_lowered_compute(pb2.shader) == 0);
+      ralloc_free(pb2.shader);
+   }
+   {
+      struct vk_descriptor_set_layout *two_sets[] = {&img_layout->vk, &img_layout->vk};
+      const struct glsl_type *img2d_type =
+         glsl_image_type(GLSL_SAMPLER_DIM_2D, false, GLSL_TYPE_UINT);
+      nir_builder db2 = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                       &agx_nir_options,
+                                                       "atomic_deref_restrict_disjoint");
+      db2.shader->info.internal = false;
+      db2.shader->info.workgroup_size[0] = 64;
+      db2.shader->info.workgroup_size[1] = db2.shader->info.workgroup_size[2] = 1;
+      nir_variable *v0 = nir_variable_create(db2.shader, nir_var_image, img2d_type, "img0");
+      v0->data.descriptor_set = 0;
+      v0->data.binding = 0;
+      v0->data.image.format = PIPE_FORMAT_R32_UINT;
+      nir_variable *v1 = nir_variable_create(db2.shader, nir_var_image, img2d_type, "img1");
+      v1->data.descriptor_set = 1;
+      v1->data.binding = 0;
+      v1->data.image.format = PIPE_FORMAT_R32_UINT;
+      v1->data.access = ACCESS_RESTRICT;
+      nir_def *gid = nir_load_global_invocation_id(&db2, 32);
+      nir_def *c = nir_vec4(&db2, nir_channel(&db2, gid, 0), nir_channel(&db2, gid, 1),
+                            nir_imm_int(&db2, 0), nir_imm_int(&db2, 0));
+      nir_def *d0 = &nir_build_deref_var(&db2, v0)->def;
+      nir_def *d1 = &nir_build_deref_var(&db2, v1)->def;
+      nir_def *ar = nir_image_deref_atomic(&db2, 32, d0, c, nir_imm_int(&db2, 0),
+                                           nir_imm_int(&db2, 1),
+                                           .image_dim = GLSL_SAMPLER_DIM_2D,
+                                           .format = PIPE_FORMAT_R32_UINT,
+                                           .atomic_op = nir_atomic_op_iadd);
+      nir_image_deref_store(&db2, d0, c, nir_imm_int(&db2, 0),
+                            nir_vec4(&db2, ar, ar, ar, ar), nir_imm_int(&db2, 0),
+                            .image_dim = GLSL_SAMPLER_DIM_2D,
+                            .format = PIPE_FORMAT_R32_UINT,
+                            .src_type = nir_type_uint32);
+      nir_image_deref_store(&db2, d1, c, nir_imm_int(&db2, 0),
+                            nir_imm_ivec4(&db2, 1, 2, 3, 4), nir_imm_int(&db2, 0),
+                            .image_dim = GLSL_SAMPLER_DIM_2D,
+                            .format = PIPE_FORMAT_R32_UINT,
+                            .src_type = nir_type_uint32);
+      nir_shader_gather_info(db2.shader, nir_shader_get_entrypoint(db2.shader));
+      hk_lower_nir(dev, db2.shader, &rs, false, 2, two_sets, 0);
+      struct nir_stats dst2 = gather_stats(db2.shader);
+      CHECK(dst2.native_stores == 2 && dst2.native_store_coherent == 1);
+      CHECK(compile_lowered_compute(db2.shader) == 0);
+      ralloc_free(db2.shader);
+   }
+   {
+      nir_builder icb = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                       &agx_nir_options,
+                                                       "atomic_1d_vs_2d_disjoint");
+      icb.shader->info.internal = false;
+      icb.shader->info.workgroup_size[0] = 64;
+      icb.shader->info.workgroup_size[1] = icb.shader->info.workgroup_size[2] = 1;
+      nir_def *gid = nir_load_global_invocation_id(&icb, 32);
+      nir_def *h0 = nir_bindless_image_agx(&icb, nir_imm_int(&icb, 0), .desc_set = 0);
+      nir_def *h1 = nir_bindless_image_agx(&icb, nir_imm_int(&icb, 128), .desc_set = 0);
+      nir_def *c = nir_vec4(&icb, nir_channel(&icb, gid, 0), nir_channel(&icb, gid, 1),
+                            nir_imm_int(&icb, 0), nir_imm_int(&icb, 0));
+      nir_def *ar = nir_bindless_image_atomic(&icb, 32, h0, c,
+                                              nir_imm_int(&icb, 0),
+                                              nir_imm_int(&icb, 1),
+                                              .image_dim = GLSL_SAMPLER_DIM_1D,
+                                              .format = PIPE_FORMAT_R32_UINT,
+                                              .atomic_op = nir_atomic_op_iadd);
+      nir_bindless_image_store(&icb, h1, c, nir_imm_int(&icb, 0),
+                               nir_vec4(&icb, ar, ar, ar, ar),
+                               nir_imm_int(&icb, 0), .image_dim = GLSL_SAMPLER_DIM_2D,
+                               .format = PIPE_FORMAT_R32_UINT,
+                               .src_type = nir_type_uint32);
+      nir_shader_gather_info(icb.shader, nir_shader_get_entrypoint(icb.shader));
+      hk_lower_nir(dev, icb.shader, &rs, false, 1, img_sets, 0);
+      struct nir_stats icst = gather_stats(icb.shader);
+      CHECK(icst.native_stores == 1 && icst.native_store_coherent == 0);
+      CHECK(compile_lowered_compute(icb.shader) == 0);
+      ralloc_free(icb.shader);
+   }
+
+   /* 4) Texel buffer (BUF) atomic MAY alias a linear 2D storage image in
+    *    GENERAL unless proven disjoint -> 2D store MUST promote.
+    * 5) MS atomic CANNOT alias single-sample 2D image -> stays non-coherent. */
+   {
+      nir_builder btb = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                       &agx_nir_options,
+                                                       "atomic_buf_may_alias_linear_2d");
+      btb.shader->info.internal = false;
+      btb.shader->info.workgroup_size[0] = 64;
+      btb.shader->info.workgroup_size[1] = btb.shader->info.workgroup_size[2] = 1;
+      nir_def *gid = nir_load_global_invocation_id(&btb, 32);
+      nir_def *h0 = nir_bindless_image_agx(&btb, nir_imm_int(&btb, 0), .desc_set = 0);
+      nir_def *h1 = nir_bindless_image_agx(&btb, nir_imm_int(&btb, 128), .desc_set = 0);
+      nir_def *c = nir_vec4(&btb, nir_channel(&btb, gid, 0), nir_channel(&btb, gid, 1),
+                            nir_imm_int(&btb, 0), nir_imm_int(&btb, 0));
+      nir_def *ar = nir_bindless_image_atomic(&btb, 32, h0, c,
+                                              nir_imm_int(&btb, 0),
+                                              nir_imm_int(&btb, 1),
+                                              .image_dim = GLSL_SAMPLER_DIM_BUF,
+                                              .format = PIPE_FORMAT_R32_UINT,
+                                              .atomic_op = nir_atomic_op_iadd);
+      nir_bindless_image_store(&btb, h1, c, nir_imm_int(&btb, 0),
+                               nir_vec4(&btb, ar, ar, ar, ar),
+                               nir_imm_int(&btb, 0), .image_dim = GLSL_SAMPLER_DIM_2D,
+                               .format = PIPE_FORMAT_R32_UINT,
+                               .src_type = nir_type_uint32);
+      nir_shader_gather_info(btb.shader, nir_shader_get_entrypoint(btb.shader));
+      hk_lower_nir(dev, btb.shader, &rs, false, 1, img_sets, 0);
+      struct nir_stats btst = gather_stats(btb.shader);
+      CHECK(btst.native_stores == 1 && btst.native_store_coherent == 1);
+      CHECK(compile_lowered_compute(btb.shader) == 0);
+      ralloc_free(btb.shader);
+   }
+   {
+      nir_builder msb = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                       &agx_nir_options,
+                                                       "atomic_ms_vs_2d_disjoint");
+      msb.shader->info.internal = false;
+      msb.shader->info.workgroup_size[0] = 64;
+      msb.shader->info.workgroup_size[1] = msb.shader->info.workgroup_size[2] = 1;
+      nir_def *gid = nir_load_global_invocation_id(&msb, 32);
+      nir_def *h0 = nir_bindless_image_agx(&msb, nir_imm_int(&msb, 0), .desc_set = 0);
+      nir_def *h1 = nir_bindless_image_agx(&msb, nir_imm_int(&msb, 128), .desc_set = 0);
+      nir_def *c = nir_vec4(&msb, nir_channel(&msb, gid, 0), nir_channel(&msb, gid, 1),
+                            nir_imm_int(&msb, 0), nir_imm_int(&msb, 0));
+      nir_def *ar = nir_bindless_image_atomic(&msb, 32, h0, c,
+                                              nir_imm_int(&msb, 0),
+                                              nir_imm_int(&msb, 1),
+                                              .image_dim = GLSL_SAMPLER_DIM_MS,
+                                              .format = PIPE_FORMAT_R32_UINT,
+                                              .atomic_op = nir_atomic_op_iadd);
+      nir_bindless_image_store(&msb, h1, c, nir_imm_int(&msb, 0),
+                               nir_vec4(&msb, ar, ar, ar, ar),
+                               nir_imm_int(&msb, 0), .image_dim = GLSL_SAMPLER_DIM_2D,
+                               .format = PIPE_FORMAT_R32_UINT,
+                               .src_type = nir_type_uint32);
+      nir_shader_gather_info(msb.shader, nir_shader_get_entrypoint(msb.shader));
+      hk_lower_nir(dev, msb.shader, &rs, false, 1, img_sets, 0);
+      struct nir_stats msst = gather_stats(msb.shader);
+      CHECK(msst.native_stores == 1 && msst.native_store_coherent == 0);
+      CHECK(compile_lowered_compute(msb.shader) == 0);
+      ralloc_free(msb.shader);
+   }
+
+   /* Coherent PBE stores MUST still drain (0x0650) BEFORE
+    * end_invocation_interlock, execution-only workgroup barriers (exercising
+    * real image_deref_store + NIR_MEMORY_MAKE_AVAILABLE -> nir_lower_memory_model),
+    * and shared-memory writes. */
+   {
+      nir_builder ib = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
+                                                      &agx_nir_options,
+                                                      "interlock_pbe_drain");
+      ib.shader->info.internal = false;
+      nir_def *h = nir_bindless_image_agx(&ib, nir_imm_int(&ib, 0), .desc_set = 0);
+      nir_def *c = nir_imm_ivec4(&ib, 1, 2, 0, 0);
+      nir_begin_invocation_interlock(&ib);
+      nir_bindless_image_store(&ib, h, c, nir_imm_int(&ib, 0),
+                               nir_imm_vec4(&ib, 1.0f, 2.0f, 3.0f, 4.0f),
+                               nir_imm_int(&ib, 0), .image_dim = GLSL_SAMPLER_DIM_2D,
+                               .format = PIPE_FORMAT_R32G32B32A32_FLOAT,
+                               .src_type = nir_type_float32,
+                               .access = ACCESS_COHERENT);
+      nir_end_invocation_interlock(&ib);
+      nir_shader_gather_info(ib.shader, nir_shader_get_entrypoint(ib.shader));
+      hk_lower_nir(dev, ib.shader, &rs, false, 1, img_sets, 0);
+      struct nir_stats ist = gather_stats(ib.shader);
+      CHECK(ist.native_stores == 1 && ist.fence_image_write == 1);
+      unsigned store_pos = 0, fence_pos = 0, end_pos = 0, seq = 0;
+      nir_foreach_block(blk, nir_shader_get_entrypoint(ib.shader)) {
+         nir_foreach_instr(ins, blk) {
+            ++seq;
+            if (ins->type != nir_instr_type_intrinsic)
+               continue;
+            switch (nir_instr_as_intrinsic(ins)->intrinsic) {
+            case nir_intrinsic_image_store_apple9_agx: store_pos = seq; break;
+            case nir_intrinsic_fence_image_write_apple9_agx: fence_pos = seq; break;
+            case nir_intrinsic_end_invocation_interlock: end_pos = seq; break;
+            default: break;
+            }
+         }
+      }
+      CHECK(store_pos > 0 && store_pos < fence_pos && fence_pos < end_pos);
+      ralloc_free(ib.shader);
+   }
+   {
+      const struct glsl_type *img2d_f_type =
+         glsl_image_type(GLSL_SAMPLER_DIM_2D, false, GLSL_TYPE_FLOAT);
+      nir_builder mb = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                      &agx_nir_options,
+                                                      "make_avail_exec_barrier_and_shared_drain");
+      mb.shader->info.internal = false;
+      mb.shader->info.workgroup_size[0] = 64;
+      mb.shader->info.workgroup_size[1] = mb.shader->info.workgroup_size[2] = 1;
+      nir_variable *img_var = nir_variable_create(mb.shader, nir_var_image,
+                                                  img2d_f_type, "img");
+      img_var->data.descriptor_set = 0;
+      img_var->data.binding = 0;
+      img_var->data.image.format = PIPE_FORMAT_R32G32B32A32_FLOAT;
+      nir_variable *sh = nir_variable_create(mb.shader, nir_var_mem_shared,
+                                             glsl_uint_type(), "flag");
+      nir_def *gid = nir_load_global_invocation_id(&mb, 32);
+      nir_def *d = &nir_build_deref_var(&mb, img_var)->def;
+      nir_def *c = nir_vec4(&mb, nir_channel(&mb, gid, 0), nir_channel(&mb, gid, 1),
+                            nir_imm_int(&mb, 0), nir_imm_int(&mb, 0));
+      /* Non-coherent deref store + MAKE_AVAILABLE barrier (removed by
+       * nir_lower_memory_model, which promotes store to ACCESS_COHERENT)
+       * followed by an execution-only workgroup barrier. */
+      nir_image_deref_store(&mb, d, c, nir_imm_int(&mb, 0),
+                            nir_imm_vec4(&mb, 1.0f, 2.0f, 3.0f, 4.0f),
+                            nir_imm_int(&mb, 0), .image_dim = GLSL_SAMPLER_DIM_2D,
+                            .format = PIPE_FORMAT_R32G32B32A32_FLOAT,
+                            .src_type = nir_type_float32);
+      nir_barrier(&mb, .execution_scope = SCOPE_NONE,
+                  .memory_scope = SCOPE_WORKGROUP,
+                  .memory_semantics = NIR_MEMORY_MAKE_AVAILABLE,
+                  .memory_modes = nir_var_image);
+      nir_barrier(&mb, .execution_scope = SCOPE_WORKGROUP,
+                  .memory_scope = SCOPE_NONE, .memory_semantics = 0,
+                  .memory_modes = 0);
+      nir_image_deref_store(&mb, d, c, nir_imm_int(&mb, 0),
+                            nir_imm_vec4(&mb, 5.0f, 6.0f, 7.0f, 8.0f),
+                            nir_imm_int(&mb, 0), .image_dim = GLSL_SAMPLER_DIM_2D,
+                            .format = PIPE_FORMAT_R32G32B32A32_FLOAT,
+                            .src_type = nir_type_float32);
+      nir_barrier(&mb, .execution_scope = SCOPE_NONE,
+                  .memory_scope = SCOPE_WORKGROUP,
+                  .memory_semantics = NIR_MEMORY_MAKE_AVAILABLE,
+                  .memory_modes = nir_var_image);
+      nir_store_var(&mb, sh, nir_imm_int(&mb, 1), 1);
+      nir_shader_gather_info(mb.shader, nir_shader_get_entrypoint(mb.shader));
+      hk_lower_nir(dev, mb.shader, &rs, false, 1, img_sets, 0);
+      struct nir_stats mst = gather_stats(mb.shader);
+      CHECK(mst.native_stores == 2 && mst.native_store_coherent == 2 &&
+            mst.fence_image_write == 2);
+      unsigned s0 = 0, f0 = 0, bar = 0, s1 = 0, f1 = 0, sh_st = 0, seq = 0;
+      nir_foreach_block(blk, nir_shader_get_entrypoint(mb.shader)) {
+         nir_foreach_instr(ins, blk) {
+            ++seq;
+            if (ins->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(ins);
+            switch (intr->intrinsic) {
+            case nir_intrinsic_image_store_apple9_agx:
+               if (!s0) s0 = seq; else s1 = seq;
+               break;
+            case nir_intrinsic_fence_image_write_apple9_agx:
+               if (!f0) f0 = seq; else f1 = seq;
+               break;
+            case nir_intrinsic_barrier:
+               if (nir_intrinsic_execution_scope(intr) == SCOPE_WORKGROUP)
+                  bar = seq;
+               break;
+            case nir_intrinsic_store_shared:
+               sh_st = seq;
+               break;
+            default:
+               break;
+            }
+         }
+      }
+      CHECK(s0 > 0 && s0 < f0 && f0 < bar && bar < s1 && s1 < f1 && f1 < sh_st);
+      CHECK(compile_lowered_compute(mb.shader) == 0);
+      ralloc_free(mb.shader);
+   }
 
    /* HIGH #5: 2D ACCESS_NON_READABLE bindless_image_atomic (lowered to global
     * by agx_nir_lower_images) + native 2D bindless_image_store + workgroup
