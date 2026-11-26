@@ -652,9 +652,6 @@ struct hk_cs {
    uint8_t end_reason;
    bool meta;
    bool feedback_decompression, feedback_color;
-   /* 1-based index into cmd->feedback_ops for conditional decompression CSs,
-    * or 0 for ordinary control streams. */
-   uint32_t feedback_decomp_op;
 
    /* Parent command buffer. Convenience. */
    struct hk_cmd_buffer *cmd;
@@ -996,7 +993,6 @@ struct hk_cmd_buffer {
    bool feedback_decompress;
    bool rendering;
    struct util_dynarray feedback_raw;
-   struct util_dynarray feedback_ops;
    struct hk_feedback_stats feedback_stats;
 
    /* Render-pass merging: the control stream of a render pass that has

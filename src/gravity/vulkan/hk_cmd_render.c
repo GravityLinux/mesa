@@ -637,10 +637,10 @@ hk_render_inherit_empty_clears(struct hk_cmd_buffer *cmd)
  */
 static uint8_t
 hk_feedback_color_mask(struct hk_cmd_buffer *cmd, const VkRenderingInfo *info,
-                       uint8_t *feedback_mask_out, uint8_t no_store_color_mask)
+                       uint8_t no_store_color_mask)
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
-   uint8_t mask = 0, fb_mask = 0;
+   uint8_t mask = 0;
    for (unsigned i = 0; i < MIN2(info->colorAttachmentCount, HK_MAX_RTS); i++) {
       const VkRenderingAttachmentInfo *a = &info->pColorAttachments[i];
       if (!a->imageView)
@@ -660,15 +660,9 @@ hk_feedback_color_mask(struct hk_cmd_buffer *cmd, const VkRenderingInfo *info,
          (cmd->vk.dynamic_graphics_state.feedback_loops &
           VK_IMAGE_ASPECT_COLOR_BIT) &&
          hk_layout_allows_sampling(a->imageLayout, VK_IMAGE_ASPECT_COLOR_BIT);
-      bool is_feedback = hk_attachment_may_be_sampled(a) || dyn_fb;
-      bool prefer_raw = !cmd->in_meta && hk_feedback_image_prefers_raw(image);
-      if (cmd->feedback_decompress || is_feedback || prefer_raw)
+      if (cmd->feedback_decompress || hk_attachment_may_be_sampled(a) || dyn_fb)
          mask |= BITFIELD_BIT(i);
-      if (is_feedback)
-         fb_mask |= BITFIELD_BIT(i);
    }
-   if (feedback_mask_out)
-      *feedback_mask_out = fb_mask;
    return mask;
 }
 
@@ -678,11 +672,9 @@ hk_feedback_color_mask(struct hk_cmd_buffer *cmd, const VkRenderingInfo *info,
  */
 static const struct hk_image_view *
 hk_feedback_zs_view(struct hk_cmd_buffer *cmd, const VkRenderingInfo *info,
-                    bool *is_feedback_out, uint8_t no_store_ds_mask)
+                    uint8_t no_store_ds_mask)
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
-   if (is_feedback_out)
-      *is_feedback_out = false;
    /* Meta renders inherit the application's dynamic feedback state. */
    if (cmd->in_meta)
       return NULL;
@@ -703,21 +695,16 @@ hk_feedback_zs_view(struct hk_cmd_buffer *cmd, const VkRenderingInfo *info,
          hk_layout_allows_sampling(ds[i]->imageLayout, aspect);
       sampled |= hk_attachment_may_be_sampled(ds[i]) || dyn_fb;
    }
-   if (!view)
+   if (!view || !sampled)
       return NULL;
    const struct hk_image *image = container_of(view->vk.image, struct hk_image, vk);
-   if (!sampled && !hk_feedback_image_prefers_raw(image))
-      return NULL;
    if (!hk_feedback_can_compress(&dev->dev, image->vk.image_type,
                                  image->vk.format, image->vk.samples))
       return NULL;
    for (unsigned p = 0; p < image->plane_count; ++p) {
       if (ail_is_level_logically_compressed(&image->planes[p].layout,
-                                            view->vk.base_mip_level)) {
-         if (is_feedback_out)
-            *is_feedback_out = sampled;
+                                            view->vk.base_mip_level))
          return view;
-      }
    }
    return NULL;
 }
@@ -821,48 +808,21 @@ hk_feedback_all_raw(struct hk_cmd_buffer *cmd, const VkRenderingInfo *info,
 }
 
 static bool
-hk_feedback_decompress_one(struct hk_cmd_buffer *cmd,
-                           const struct hk_image_view *view, unsigned layer,
-                           bool is_feedback, bool discard_contents)
-{
-   struct hk_image *image = container_of(view->vk.image, struct hk_image, vk);
-   unsigned level = view->vk.base_mip_level;
-   if (hk_feedback_is_raw(cmd, image, level, layer))
-      return hk_meta_decompress_view(cmd, view, layer, discard_contents);
-
-   uint32_t event_start =
-      util_dynarray_num_elements(&cmd->sync_events, struct hk_sync_event);
-   struct hk_cs *prev_tail =
-      list_is_empty(&cmd->control_streams)
-         ? NULL
-         : list_last_entry(&cmd->control_streams, struct hk_cs, node);
-   if (!hk_meta_decompress_view(cmd, view, layer, discard_contents))
-      return false;
-   uint32_t event_end =
-      util_dynarray_num_elements(&cmd->sync_events, struct hk_sync_event);
-   return hk_feedback_record_decompress(cmd, image, level, layer, event_start,
-                                        event_end, prev_tail, is_feedback,
-                                        discard_contents);
-}
-
-static bool
 hk_feedback_decompress_layers(struct hk_cmd_buffer *cmd,
                               const VkRenderingInfo *info,
                               const struct hk_image_view *view,
-                              bool is_feedback, bool discard_contents)
+                              bool discard_contents)
 {
    if (info->viewMask) {
       u_foreach_bit(v, info->viewMask) {
-         if (!hk_feedback_decompress_one(cmd, view,
-                                         view->vk.base_array_layer + v,
-                                         is_feedback, discard_contents))
+         if (!hk_meta_decompress_view(cmd, view, view->vk.base_array_layer + v,
+                                      discard_contents))
             return false;
       }
    } else {
       for (unsigned v = 0; v < info->layerCount; v++) {
-         if (!hk_feedback_decompress_one(cmd, view,
-                                         view->vk.base_array_layer + v,
-                                         is_feedback, discard_contents))
+         if (!hk_meta_decompress_view(cmd, view, view->vk.base_array_layer + v,
+                                      discard_contents))
             return false;
       }
    }
@@ -871,8 +831,7 @@ hk_feedback_decompress_layers(struct hk_cmd_buffer *cmd,
 
 static bool
 hk_feedback_decompress(struct hk_cmd_buffer *cmd, const VkRenderingInfo *info,
-                       uint8_t mask, uint8_t feedback_mask,
-                       const struct hk_image_view *zs, bool feedback_zs,
+                       uint8_t mask, const struct hk_image_view *zs,
                        bool allow_discard)
 {
    if (cmd->feedback_decompress)
@@ -882,14 +841,12 @@ hk_feedback_decompress(struct hk_cmd_buffer *cmd, const VkRenderingInfo *info,
       const struct hk_image_view *view =
          hk_image_view_from_handle(a->imageView);
       bool discard = hk_feedback_color_discards(info, a, view, allow_discard);
-      if (!hk_feedback_decompress_layers(cmd, info, view,
-                                         (feedback_mask & BITFIELD_BIT(i)) != 0,
-                                         discard))
+      if (!hk_feedback_decompress_layers(cmd, info, view, discard))
          return false;
    }
    if (zs) {
       bool discard = hk_feedback_zs_discards(info, zs, allow_discard);
-      return hk_feedback_decompress_layers(cmd, info, zs, feedback_zs, discard);
+      return hk_feedback_decompress_layers(cmd, info, zs, discard);
    }
    return true;
 }
@@ -1068,15 +1025,11 @@ hk_feedback_prepare_write(struct hk_cmd_buffer *cmd, uint8_t write_color_mask,
 
    const uint8_t next_no_store_c = render->no_store_color_mask & ~promote_c;
    const uint8_t next_no_store_ds = render->no_store_ds_mask & ~promote_ds;
-   uint8_t feedback_mask = 0;
-   bool feedback_zs = false;
-   uint8_t mask = hk_feedback_color_mask(cmd, &info, &feedback_mask,
-                                         next_no_store_c) &
+   uint8_t mask = hk_feedback_color_mask(cmd, &info, next_no_store_c) &
                   ~render->raw_color_mask;
    const struct hk_image_view *zs_view =
       render->raw_zs ? NULL
-                     : hk_feedback_zs_view(cmd, &info, &feedback_zs,
-                                           next_no_store_ds);
+                     : hk_feedback_zs_view(cmd, &info, next_no_store_ds);
 
    if (dyn_fb)
       render->feedback = true;
@@ -1151,12 +1104,12 @@ hk_feedback_prepare_write(struct hk_cmd_buffer *cmd, uint8_t write_color_mask,
    hk_cmd_buffer_end_graphics(cmd);
    hk_cmd_buffer_end_compute(cmd);
    struct hk_rendering_state saved = *render;
-   if (!hk_feedback_decompress(cmd, &info, mask, feedback_mask & mask, zs_view,
-                               feedback_zs, false /* allow_discard */))
+   if (!hk_feedback_decompress(cmd, &info, mask, zs_view,
+                               false /* allow_discard */))
       return false;
    *render = saved;
    cmd->rendering = true;
-   if (dyn_fb || feedback_mask || feedback_zs)
+   if (dyn_fb || mask || zs_view)
       render->feedback = true;
    render->no_store_color_mask = next_no_store_c;
    render->store_none_color_mask &= ~promote_c;
@@ -1301,13 +1254,10 @@ hk_CmdBeginRendering(VkCommandBuffer commandBuffer,
                                 &store_none_ds_mask);
    }
 
-   uint8_t feedback_color_mask = 0;
-   bool feedback_zs = false;
-   uint8_t raw_mask = hk_feedback_color_mask(cmd, pRenderingInfo,
-                                             &feedback_color_mask,
-                                             no_store_color_mask);
+   uint8_t raw_mask =
+      hk_feedback_color_mask(cmd, pRenderingInfo, no_store_color_mask);
    const struct hk_image_view *raw_zs =
-      hk_feedback_zs_view(cmd, pRenderingInfo, &feedback_zs, no_store_ds_mask);
+      hk_feedback_zs_view(cmd, pRenderingInfo, no_store_ds_mask);
    bool need_decompress =
       (raw_mask || raw_zs) &&
       !hk_feedback_all_raw(cmd, pRenderingInfo, raw_mask, raw_zs);
@@ -1317,8 +1267,7 @@ hk_CmdBeginRendering(VkCommandBuffer commandBuffer,
    }
    if ((raw_mask || raw_zs) &&
        !hk_feedback_decompress(
-          cmd, pRenderingInfo, raw_mask, feedback_color_mask, raw_zs,
-          feedback_zs,
+          cmd, pRenderingInfo, raw_mask, raw_zs,
           !(pRenderingInfo->flags & VK_RENDERING_RESUMING_BIT)))
       return;
    if (!cmd->feedback_decompress && need_decompress)

@@ -82,7 +82,7 @@ free_cmd(struct hk_cmd_buffer *cmd)
       list_del(&cs->node);
       hk_cs_destroy(cs);
    }
-   util_dynarray_fini(&cmd->feedback_ops);
+   util_dynarray_fini(&cmd->feedback_raw);
    util_dynarray_fini(&cmd->sync_events);
    util_dynarray_fini(&cmd->sync_remap);
    util_dynarray_fini(&cmd->sync_first_event);
@@ -159,7 +159,6 @@ main(void)
                                    .mip_levels = 1,
                                    .array_layers = 1,
                                    .samples = 1}};
-   list_inithead(&image.feedback_raw_link);
    image.plane_count = 1;
    image.planes[0].layout = (struct ail_layout){.compressed = true,
       .format = PIPE_FORMAT_R8G8B8A8_UNORM,
@@ -168,7 +167,6 @@ main(void)
    image.planes[0].layout.tilesize_el[0] = (struct ail_tile){16, 16};
 
    struct hk_image image2 = image;
-   list_inithead(&image2.feedback_raw_link);
 
    struct hk_image zs_image = {.vk = {.base = {.type = VK_OBJECT_TYPE_IMAGE,
                                                .device = &dev->vk},
@@ -180,7 +178,6 @@ main(void)
                                       .mip_levels = 1,
                                       .array_layers = 1,
                                       .samples = 1}};
-   list_inithead(&zs_image.feedback_raw_link);
    zs_image.plane_count = 2;
    zs_image.planes[0].layout = (struct ail_layout){.compressed = true,
       .tiling = AIL_TILING_TWIDDLED,
@@ -554,7 +551,6 @@ main(void)
    CHECK(hk_feedback_prepare_draw(cmd));
    CHECK(cmd->state.gfx.render.no_store_ds_mask == 0);
    CHECK(cmd->state.gfx.render.store_none_ds_mask == 0);
-   CHECK(util_dynarray_num_elements(&cmd->feedback_ops, struct hk_feedback_op) == 1);
    /* First stream's rebuilt zls_control must match a LOAD+store ZLS (identical
     * to partial ZLS here since partial also forces load+store), NOT DONT_CARE.
     */

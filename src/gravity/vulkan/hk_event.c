@@ -290,25 +290,6 @@ hk_CmdWaitEvents2(VkCommandBuffer commandBuffer, uint32_t eventCount,
    if (!cmd->in_meta)
       hk_feedback_invalidate(cmd);
 
-   /* A host-visible event may synchronize CPU writes to aliased memory via
-    * vkSetEvent; device-only events only require invalidating any UNDEFINED
-    * image layout transitions carried in pDependencyInfos.
-    */
-   bool any_host_event = false;
-   for (uint32_t e = 0; e < eventCount; ++e) {
-      VK_FROM_HANDLE(hk_event, event, pEvents[e]);
-      if (!event->device_only) {
-         any_host_event = true;
-         break;
-      }
-   }
-   if (any_host_event) {
-      hk_feedback_record_invalidate_all(cmd);
-   } else {
-      for (uint32_t e = 0; e < eventCount; ++e)
-         hk_event_invalidate_undefined_barriers(cmd, &pDependencyInfos[e]);
-   }
-
    hk_apple9_end_native_batch(cmd);
 
    if (HK_PERF(dev, NOBARRIER))

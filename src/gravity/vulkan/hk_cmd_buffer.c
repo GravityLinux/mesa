@@ -59,7 +59,7 @@ hk_fini_cmd_buffer_storage(struct hk_cmd_buffer *cmd)
       &cmd->large_bos, &cmd->query_adds,
       &cmd->query_writes, &cmd->occlusion_accum, &cmd->sync_events,
       &cmd->sync_remap, &cmd->sync_first_event, &cmd->empty_barriers,
-      &cmd->feedback_raw, &cmd->feedback_ops, &cmd->cdm_narrow_barriers,
+      &cmd->feedback_raw, &cmd->cdm_narrow_barriers,
    };
    for (unsigned i = 0; i < ARRAY_SIZE(arrays); ++i)
       util_dynarray_fini(arrays[i]);
@@ -119,7 +119,6 @@ hk_free_resettable_cmd_buffer(struct hk_cmd_buffer *cmd, bool release)
    util_dynarray_clear(&cmd->sync_remap);
    util_dynarray_clear(&cmd->sync_first_event);
    util_dynarray_clear(&cmd->feedback_raw);
-   util_dynarray_clear(&cmd->feedback_ops);
    util_dynarray_clear(&cmd->cdm_narrow_barriers);
    if (release)
       hk_trim_cmd_buffer(cmd);
@@ -219,7 +218,6 @@ hk_create_cmd_buffer(struct vk_command_pool *vk_pool,
    cmd->sync_remap = UTIL_DYNARRAY_INIT;
    cmd->sync_first_event = UTIL_DYNARRAY_INIT;
    cmd->feedback_raw = UTIL_DYNARRAY_INIT;
-   cmd->feedback_ops = UTIL_DYNARRAY_INIT;
    cmd->cdm_narrow_barriers = UTIL_DYNARRAY_INIT;
    for (unsigned i = 0; i < HK_TESS_BATCH_LANES; ++i)
       cmd->tess_batch.lane[i] = UTIL_DYNARRAY_INIT;
@@ -520,7 +518,6 @@ merge_control_streams(struct hk_cmd_buffer *cmd)
       if (cs->type == HK_CS_CDM && last && last->type == HK_CS_CDM &&
           !last->timestamp.end.handle &&
           last->end_reason != HK_CS_END_PASS_SPLIT &&
-          last->feedback_decomp_op == cs->feedback_decomp_op &&
           (last->sync_stages == HK_SYNC_QUERY) ==
              (cs->sync_stages == HK_SYNC_QUERY)) {
 
@@ -665,7 +662,6 @@ hk_cmd_sync_before_gfx(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
    };
    if (cmd->merge_event >= pos)
       cmd->merge_event++;
-   hk_feedback_shift_events(cmd, pos, 1);
    /* Every stream whose first event moved shifts by one; the helper's
     * stream starts at the inserted event. */
    first_event = cmd->sync_first_event.data;
@@ -774,7 +770,6 @@ hk_render_merge_place_events(struct hk_cmd_buffer *cmd, unsigned first)
    memcpy(&events[cmd->merge_event], moved, n * sizeof(*events));
    hk_sync_reindex_events(cmd->sync_first_event.data, events, cmd->merge_event,
                           count);
-   hk_feedback_shift_events(cmd, cmd->merge_event, n);
 done:
    cmd->merge_event += n;
 }
