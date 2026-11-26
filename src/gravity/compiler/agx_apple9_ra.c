@@ -1658,7 +1658,10 @@ apple9_allocate_native_driver(struct agx_apple9_vir_program *program,
 
    const bool high_pressure = peak_gprs > 104;
    const bool first_banks = high_pressure;
-   const bool first_latency = !high_pressure && long_dependencies > 1;
+   /* Per-block pressure gating in apple9_ra_pressure_schedule_opts() skips
+    * latency scheduling on spilling blocks (min_all > 80) while preserving
+    * load/texture overlap on all low-pressure blocks of the same shader. */
+   const bool first_latency = long_dependencies > 1;
    unsigned first_slack = 0;
    if (first_latency) {
       unsigned clamped_peak =
@@ -1701,9 +1704,10 @@ apple9_allocate_native_driver(struct agx_apple9_vir_program *program,
          const char *unused_reason = NULL;
          bool alt_remat = false;
          bool alt_copy = copy_register;
-         if (apple9_run_native_candidate(program, true, false, 0, true,
-                                         &alt_copy, &alternative,
-                                         &unused_reason, &alt_remat)) {
+         if (apple9_run_native_candidate(program, true, first_latency,
+                                         first_slack, true, &alt_copy,
+                                         &alternative, &unused_reason,
+                                         &alt_remat)) {
             struct agx_apple9_allocation_cost alt_cost =
                apple9_allocation_cost(&alternative);
             if (agx_apple9_allocation_cheaper(alt_cost, cost)) {
@@ -1720,9 +1724,9 @@ apple9_allocate_native_driver(struct agx_apple9_vir_program *program,
       if (cost.spills && remat_used) {
          const char *unused_reason = NULL;
          bool alt_copy = copy_register;
-         if (apple9_run_native_candidate(program, true, false, 0, false,
-                                         &alt_copy, &alternative,
-                                         &unused_reason, NULL)) {
+         if (apple9_run_native_candidate(program, true, first_latency,
+                                         first_slack, false, &alt_copy,
+                                         &alternative, &unused_reason, NULL)) {
             struct agx_apple9_allocation_cost alt_cost =
                apple9_allocation_cost(&alternative);
             if (agx_apple9_allocation_cheaper(alt_cost, cost)) {

@@ -1610,7 +1610,7 @@ TEST(Apple9RaSched, UnifiedOperandGroupsAndLatencyTable)
    struct agx_apple9_vir_instr ins = {};
    ins.encoding = AGX_APPLE9_ENC_TEXTURE_SAMPLE;
    ins.op = AGX_APPLE9_VIR_TEXTURE_SAMPLE;
-   EXPECT_EQ(apple9_ra_dependency_delay(&ins), 48u);
+   EXPECT_EQ(apple9_ra_dependency_delay(&ins), 128u);
    EXPECT_EQ(apple9_ra_exec_pipe(&ins), APPLE9_RA_PIPE_MEM);
 
    ins.encoding = AGX_APPLE9_ENC_DEVICE_LOAD;
@@ -2259,7 +2259,8 @@ TEST(Apple9RaPressureSchedule, MidTierHeavyTexBlockUnserializesWithSafeMlpHeadro
          tex_before_first_use++;
    }
    EXPECT_GE(tex_before_first_use, 3u);
-   EXPECT_LE(p.peak_live_gprs, 48u);
+   /* 38 min live GPRs + 12 tex-MLP headroom = 50 GPRs (flat 45..64 compact shelf). */
+   EXPECT_LE(p.peak_live_gprs, 52u);
 
    const char *reason = nullptr;
    ASSERT_TRUE(agx_apple9_allocate_shared(&p, nullptr, &reason))
@@ -2268,5 +2269,153 @@ TEST(Apple9RaPressureSchedule, MidTierHeavyTexBlockUnserializesWithSafeMlpHeadro
    for (unsigned i = 0; i < p.instruction_count; ++i)
       spills += (p.instructions[i]->op == AGX_APPLE9_VIR_SPILL_STORE);
    EXPECT_EQ(spills, 0u);
+   agx_apple9_vir_finish(&p);
+}
+
+TEST(Apple9RaPressureSchedule, TextureWaveDoesNotPrematurelyRetireAcrossWeightAlu)
+{
+   /* Verify that TEXTURE_SAMPLE delay=128 prevents an independent second
+    * texture from prematurely retiring after an earlier texture's consumer
+    * across a ~35-op ALU chain, and that 4..15 texture blocks on 28..44 GPR
+    * tiers get wave-batching headroom instead of dead-code safe_tier = tier-4. */
+   agx_apple9_vir_program p;
+   agx_apple9_vir_init(&p);
+   agx_apple9_block *blk = agx_apple9_block_create(&p);
+   ASSERT_NE(blk, nullptr);
+   agx_apple9_block_begin(&p, blk);
+
+   std::vector<uint32_t> live_base;
+   for (unsigned i = 0; i < 26; ++i)
+      live_base.push_back(agx_apple9_vir_input(&p, i));
+
+   uint32_t acc = live_base[0];
+   uint32_t one = emit_imm(&p, 0x3f800000);
+   std::vector<uint32_t> tex_vals;
+   for (unsigned t = 0; t < 3; ++t) {
+      uint32_t u = emit_iadd(&p, live_base[t % 12], live_base[(t + 1) % 12]);
+      uint32_t v = emit_iadd(&p, live_base[(t + 2) % 12], live_base[(t + 3) % 12]);
+      uint32_t coords[2] = {u, v};
+      uint32_t tex_d = agx_apple9_vir_emit_texture_sample(&p, coords, one, 0, 0);
+      ASSERT_NE(tex_d, AGX_APPLE9_VREG_INVALID);
+      tex_vals.push_back(tex_d);
+
+      /* 35-op ALU chain consuming tex_d (exceeds old delay=48). */
+      uint32_t w = tex_d;
+      for (unsigned a = 0; a < 35; ++a)
+         w = emit_iadd(&p, w, live_base[(a + t) % 26]);
+
+      uint32_t tex_c = agx_apple9_vir_emit_texture_sample(&p, coords, one, 1, 0);
+      ASSERT_NE(tex_c, AGX_APPLE9_VREG_INVALID);
+      tex_vals.push_back(tex_c);
+
+      uint32_t prod = emit_iadd(&p, tex_c, w);
+      acc = emit_iadd(&p, acc, prod);
+   }
+   for (unsigned i = 0; i < 26; ++i)
+      acc = emit_iadd(&p, acc, live_base[i]);
+   agx_apple9_vir_add_live_out(&p, acc);
+   ASSERT_TRUE(agx_apple9_vir_build_logical_cfg(&p));
+
+   apple9_ra_sched_options opts = {
+      .latency = true,
+      .pressure_slack = 0,
+      .auto_tier_slack = true,
+      .rejected_pressure_increase = 0,
+   };
+   ASSERT_TRUE(apple9_ra_pressure_schedule_opts(&p, &opts));
+
+   std::set<uint32_t> tex_set(tex_vals.begin(), tex_vals.end());
+   unsigned tex_before_first_use = 0;
+   for (agx_apple9_vir_instr *I = agx_apple9_block_first_instr(blk); I;
+        I = agx_apple9_instr_next(I)) {
+      bool uses_tex = false;
+      for (unsigned s = 0; s < I->nr_srcs; ++s) {
+         if (tex_set.count(agx_apple9_vir_src(I, s)))
+            uses_tex = true;
+      }
+      if (uses_tex)
+         break;
+      if (I->op == AGX_APPLE9_VIR_TEXTURE_SAMPLE)
+         tex_before_first_use++;
+   }
+   /* Both tex_d and tex_c (and subsequent taps) must batch before waiting. */
+   EXPECT_GE(tex_before_first_use, 4u);
+
+   const char *reason = nullptr;
+   ASSERT_TRUE(agx_apple9_allocate_shared(&p, nullptr, &reason))
+      << (reason ? reason : "");
+   agx_apple9_vir_finish(&p);
+}
+
+TEST(Apple9RaPressureSchedule, PerBlockSpillingLatencyUnlock)
+{
+   /* A shader with one >90-GPR spilling block must still latency-schedule
+    * independent DEVICE_LOADs in a separate low-pressure block (instead of
+    * disabling latency scheduling shader-wide on peak_gprs > 104). */
+   agx_apple9_vir_program p;
+   agx_apple9_vir_init(&p);
+
+   nir_block n_hot = {}, n_low = {};
+   n_hot.successors[0] = &n_low;
+
+   agx_apple9_block *hot = agx_apple9_block_create(&p);
+   agx_apple9_block *low = agx_apple9_block_create(&p);
+   ASSERT_NE(hot, nullptr);
+   ASSERT_NE(low, nullptr);
+   hot->nir = &n_hot;
+   low->nir = &n_low;
+
+   agx_apple9_block_begin(&p, hot);
+   uint32_t idx0 = agx_apple9_vir_input(&p, 0);
+   uint32_t idx1 = agx_apple9_vir_input(&p, 1);
+   /* Create a >96-GPR live spike in the hot block so peak_gprs > 104. */
+   std::vector<uint32_t> wide;
+   for (unsigned i = 0; i < 108; ++i)
+      wide.push_back(emit_iadd(&p, idx0, emit_imm(&p, i + 1)));
+   uint32_t hot_sum = wide[0];
+   for (unsigned i = 1; i < wide.size(); ++i)
+      hot_sum = emit_iadd(&p, hot_sum, wide[i]);
+
+   agx_apple9_block_begin(&p, low);
+   /* 4 independent DEVICE_LOADs initially serialized at dist=1 in low block. */
+   std::vector<uint32_t> loads;
+   uint32_t acc = hot_sum;
+   for (unsigned k = 0; k < 4; ++k) {
+      uint32_t off = emit_iadd(&p, idx1, emit_imm(&p, k * 4));
+      uint32_t ld = emit_dev_load(&p, 0, off, 1);
+      ASSERT_NE(ld, AGX_APPLE9_VREG_INVALID);
+      loads.push_back(ld);
+      acc = emit_iadd(&p, acc, ld);
+   }
+   agx_apple9_vir_add_live_out(&p, acc);
+   ASSERT_TRUE(agx_apple9_vir_build_logical_cfg(&p));
+
+   apple9_ra_sched_options opts = {
+      .latency = true,
+      .pressure_slack = 0,
+      .auto_tier_slack = true,
+      .rejected_pressure_increase = 0,
+   };
+   ASSERT_TRUE(apple9_ra_pressure_schedule_opts(&p, &opts));
+
+   std::set<uint32_t> load_set(loads.begin(), loads.end());
+   unsigned loads_before_first_use = 0;
+   for (agx_apple9_vir_instr *I = agx_apple9_block_first_instr(low); I;
+        I = agx_apple9_instr_next(I)) {
+      bool uses_load = false;
+      for (unsigned s = 0; s < I->nr_srcs; ++s) {
+         if (load_set.count(agx_apple9_vir_src(I, s)))
+            uses_load = true;
+      }
+      if (uses_load)
+         break;
+      if (I->op == AGX_APPLE9_VIR_DEVICE_LOAD)
+         loads_before_first_use++;
+   }
+   EXPECT_GE(loads_before_first_use, 3u);
+
+   const char *reason = nullptr;
+   ASSERT_TRUE(agx_apple9_allocate_shared(&p, nullptr, &reason))
+      << (reason ? reason : "");
    agx_apple9_vir_finish(&p);
 }

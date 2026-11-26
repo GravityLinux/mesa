@@ -1011,6 +1011,59 @@ bound_offset(nir_builder *b, nir_def *valid, nir_scalar offset,
    return nir_bcsel(b, valid, def, nir_imm_int(b, 0));
 }
 
+static uint32_t hk_apple9_offset_pow2_stride(nir_scalar s, uint32_t *const_out,
+                                             unsigned depth);
+
+/* Return true when all components of a bounded vector load are provably
+ * simultaneously in-bounds or simultaneously out-of-bounds, making per-
+ * component post-load bounds SELECTs redundant under robustness2. */
+static bool
+hk_bounded_load_all_or_nothing(nir_intrinsic_instr *intr)
+{
+   unsigned num_components = intr->def.num_components;
+   if (num_components <= 1)
+      return true;
+
+   unsigned byte_size = intr->def.bit_size / 8;
+   unsigned load_size = byte_size * num_components;
+   nir_scalar offs = nir_scalar_resolved(intr->src[1].ssa, 0);
+   nir_scalar bound = nir_scalar_resolved(intr->src[2].ssa, 0);
+
+   if (nir_scalar_is_const(bound)) {
+      uint32_t bound_imm = (uint32_t)nir_scalar_as_uint(bound);
+      if (bound_imm == 0)
+         return true;
+      if (nir_scalar_is_const(offs)) {
+         uint32_t offs_imm = (uint32_t)nir_scalar_as_uint(offs);
+         bool all_in = offs_imm <= UINT32_MAX - load_size &&
+                       offs_imm + load_size <= bound_imm;
+         bool all_out = offs_imm > UINT32_MAX - byte_size ||
+                        offs_imm + byte_size > bound_imm;
+         return all_in || all_out;
+      }
+   }
+
+   /* For power-of-two load_size dividing 2^32, if offset and bound are both
+    * provably multiples of load_size modulo 2^32, then every component c has
+    * the exact same (offset + (c + 1) * byte_size <= bound) outcome. */
+   if (util_is_power_of_two_nonzero(load_size)) {
+      uint32_t off_const = 0, bound_const = 0;
+      uint32_t off_stride = hk_apple9_offset_pow2_stride(offs, &off_const, 0);
+      uint32_t bound_stride =
+         hk_apple9_offset_pow2_stride(bound, &bound_const, 0);
+      bool off_aligned =
+         (off_stride == 0 || off_stride >= load_size) &&
+         (off_const % load_size) == 0;
+      bool bound_aligned =
+         (bound_stride == 0 || bound_stride >= load_size) &&
+         (bound_const % load_size) == 0;
+      if (off_aligned && bound_aligned)
+         return true;
+   }
+
+   return false;
+}
+
 static void
 lower_load_global_bounded(nir_builder *b, nir_intrinsic_instr *intr,
                           bool per_component_bounds)
@@ -1023,9 +1076,26 @@ lower_load_global_bounded(nir_builder *b, nir_intrinsic_instr *intr,
     * each component's own check: robustness2 returns in-bounds components
     * even when a later one is out of bounds. Address the load by its first
     * component; the vectorizer only merges naturally aligned accesses, so
-    * the read stays within one aligned block of the same page. */
+    * the read stays within one aligned block of the same page. Skip per-
+    * component checks when offset and bound alignment guarantee all components
+    * are simultaneously in-bounds or out-of-bounds. */
    unsigned byte_size = intr->def.bit_size / 8;
-   bool per_component = per_component_bounds && intr->def.num_components > 1;
+   nir_scalar offs_s = nir_scalar_resolved(offset, 0);
+   nir_scalar bound_s = nir_scalar_resolved(intr->src[2].ssa, 0);
+   if (nir_scalar_is_const(bound_s)) {
+      uint32_t bound_imm = (uint32_t)nir_scalar_as_uint(bound_s);
+      if (bound_imm == 0 ||
+          (nir_scalar_is_const(offs_s) &&
+           (nir_scalar_as_uint(offs_s) > UINT32_MAX - byte_size ||
+            nir_scalar_as_uint(offs_s) + byte_size > bound_imm))) {
+         nir_def_replace(&intr->def,
+                         nir_imm_zero(b, intr->def.num_components,
+                                      intr->def.bit_size));
+         return;
+      }
+   }
+   bool per_component =
+      per_component_bounds && !hk_bounded_load_all_or_nothing(intr);
 
    /* Bounds check compatibly with the hardware address mode */
    nir_def *valid = per_component ? check_in_bounds_size(b, intr, byte_size)
@@ -1761,7 +1831,8 @@ lower_load_global_constant_offset_instr(nir_builder *b,
                                  .align_mul = align_mul,
                                  .align_offset = align_offset, .access = access);
 
-   if (is_bounded && opts->per_component && intrin->def.num_components > 1) {
+   if (is_bounded && opts->per_component &&
+       !hk_bounded_load_all_or_nothing(intrin)) {
       /* A vector merged from separate robust fields (bounds_checked_modes)
        * returns each in-bounds component, as in lower_load_global_bounded:
        * checking only its last byte would zero the in-bounds fields too. A

@@ -1213,7 +1213,9 @@ apple9_ra_schedule_resources(const struct agx_apple9_vir_instr *ins,
  *   - 0xCF MMA (8x8x8 FP32/FP16): 18 (17..18 measured)
  *   - SHARED / PRIVATE / SPILL / TILE load: 24 (~75..88 raw cyc)
  *   - DEVICE_LOAD / DEVICE_ATOMIC: 36 (~72..152 raw cyc)
- *   - TEXTURE_SAMPLE: 48 (~166..253 raw cyc, highest priority) */
+ *   - TEXTURE_SAMPLE: 128 (~166..253 raw cyc, highest priority; stays above
+ *     typical 30-45 op weight/address ALU chains so independent texture waves
+ *     don't prematurely retire after an earlier texture's WAIT) */
 unsigned
 apple9_ra_dependency_delay(const struct agx_apple9_vir_instr *ins)
 {
@@ -1222,7 +1224,7 @@ apple9_ra_dependency_delay(const struct agx_apple9_vir_instr *ins)
 
    switch (ins->op) {
    case AGX_APPLE9_VIR_TEXTURE_SAMPLE:
-      return 48;
+      return 128;
    case AGX_APPLE9_VIR_DEVICE_LOAD:
    case AGX_APPLE9_VIR_DEVICE_ATOMIC:
       return 36;
@@ -2614,9 +2616,12 @@ is_sink_helper_alu(const struct vir_sched_node *node,
       return false;
    if (agx_apple9_vir_nr_srcs(ins) <= 1)
       return true;
-   /* Sink bounds-check SELECTs (and 2-src pure ALU) that consume a load so
-    * the load itself can sink closer to its first real consumer. */
-   if (ins->op == AGX_APPLE9_VIR_SELECT || agx_apple9_vir_nr_srcs(ins) == 2) {
+   /* Sink bounds-check SELECTs onto loads only when averting spills
+    * (allow_tex == min_all > 84) so sub-85 blocks don't pin DEVICE_LOAD ->
+    * SELECT at dist=1 and block independent load overlap; keep sinking cheap
+    * 2-src pure ALU consumers of loads as before. */
+   if ((allow_tex && ins->op == AGX_APPLE9_VIR_SELECT) ||
+       (ins->op != AGX_APPLE9_VIR_SELECT && agx_apple9_vir_nr_srcs(ins) == 2)) {
       util_dynarray_foreach(&node->dag.edges, struct dag_edge, edge) {
          if (!edge->data)
             continue;
@@ -3703,6 +3708,9 @@ apple9_ra_pressure_schedule_opts(struct agx_apple9_vir_program *p,
    }
 
    bool any_reordered = false;
+   const bool shader_has_spill_block = liveness.peak_live_gprs > 90u;
+   const int32_t spill_cap = shader_has_spill_block ? 80 : 84;
+   const int32_t flat_cap = shader_has_spill_block ? 80 : 88;
 
    for (struct agx_apple9_block *blk = p->blocks; blk; blk = blk->next) {
       if (!blk->cfg_active)
@@ -3934,6 +3942,24 @@ apple9_ra_pressure_schedule_opts(struct agx_apple9_vir_program *p,
             }
          }
 
+         /* Per-block spilling guard: if this block's minimum pressure already
+          * exceeds 80 GPRs, skip latency scheduling entirely and commit the
+          * pressure-compressed order directly rather than risking spills. Low-
+          * pressure blocks in the same shader still get full latency hiding. */
+         if (min_all > 80) {
+            if (have_pres) {
+               any_reordered |= apply_vir_schedule(p, blk, last_entry, pres.order,
+                                                   pres.count, defs, pub_defs,
+                                                   &liveness, work_live,
+                                                   live_words, sparse_clear);
+               committed = true;
+            }
+            if (pres_ctx)
+               ralloc_free(pres_ctx);
+            ralloc_free(blk_ctx);
+            continue;
+         }
+
          unsigned clamped_min =
             MIN2(MAX2((unsigned)MAX2(min_all, 6), 6u),
                  (unsigned)AGX_APPLE9_GPR_COUNT);
@@ -3941,40 +3967,49 @@ apple9_ra_pressure_schedule_opts(struct agx_apple9_vir_program *p,
             MIN2(agx_occupancy_for_register_count(2u * clamped_min)
                     .max_registers / 2u,
                  (unsigned)AGX_APPLE9_GPR_COUNT);
-         /* Leave alignment/RA headroom below each real G16G occupancy cliff
-          * (18/24/28/32/36/40/44 GPRs). Multi-texture blocks with 4-component
-          * tuples need extra fragmentation headroom (-4 instead of -3) so
-          * physical RA stays strictly within tier_gprs. For heavily unrolled
-          * texture-loop blocks (blk_tex_count >= 16) already at >= 29 GPRs
-          * where serialized texture latency completely dominates small 6-7%
-          * occupancy steps, allow up to +12 GPRs of texture-MLP headroom
-          * (capped well below the 84-GPR spill zone). Across the flat 45..96
-          * GPR shelf (832 thr/core), protect r0..r63 for pure ALU blocks while
-          * allowing up to 84..88 GPRs when high-latency loads/textures benefit
-          * from latency hiding on the identical 832 thr/core shelf. */
+         /* Leave 2 GPRs of RA headroom below each sub-45 G16G occupancy cliff
+          * (18/24/28/32/36/40/44 GPRs). Across the flat 45..96 GPR shelf
+          * (832 thr/core), protect r0..r63 for pure ALU blocks while allowing
+          * up to spill_cap/flat_cap GPRs when high-latency loads/textures
+          * benefit from latency hiding (capped at 80 GPRs when another block
+          * in the shader spills so cross-block live values leave reload room). */
          const bool has_high_lat_mem =
             blk_tex_count > 0 || blk_dev_load_count > 0;
          int32_t safe_tier;
-         if (tier_gprs <= 28u)
-            safe_tier = (int32_t)(tier_gprs - (blk_tex_count >= 4 ? 3u : 2u));
-         else if (tier_gprs <= 40u)
-            safe_tier = (int32_t)(tier_gprs - (blk_tex_count >= 4 ? 4u : 3u));
-         else if (tier_gprs <= 44u)
-            safe_tier = (int32_t)(tier_gprs - 4u);
+         if (tier_gprs <= 44u)
+            safe_tier = (int32_t)(tier_gprs - 2u);
          else
             safe_tier = (min_all <= 60 && !has_high_lat_mem)
                            ? 60
-                           : (blk_tex_count >= 4 ? 84 : 88);
+                           : (blk_tex_count >= 4 ? spill_cap : flat_cap);
          int32_t lat_limit = min_all;
          if (min_all < safe_tier) {
             int32_t max_slack =
                tier_gprs > 44u ? (min_all <= 60 ? 12 : 16) : 8;
             lat_limit = MIN2(safe_tier, min_all + max_slack);
          }
-         if (blk_tex_count >= 16u && min_all >= 29 && min_all < 84) {
-            int32_t tex_mlp_limit = MIN2(84, min_all + 12);
-            if (tex_mlp_limit > lat_limit)
+         /* Live T8132 silicon sweeps proved T_bat = 4..6 beats T_bat = 1 by
+          * -13%..-18.6% on 2D texturing (-5.8%..-6.7% DRAM-cold) even when
+          * crossing +1..+3 occupancy tiers across 28/32/36/40/44 GPRs. Grant
+          * multi-texture blocks headroom to form 4..6-wide waves instead of
+          * starving them at the 4-GPR tier boundary. */
+         bool crossed_tier_for_mlp = false;
+         if (blk_tex_count >= 4u && min_all >= 19 && min_all < spill_cap) {
+            int32_t tex_slack = min_all <= 24 ? 8 : 12;
+            int32_t tex_mlp_limit = MIN2(spill_cap, min_all + tex_slack);
+            if (tex_mlp_limit > lat_limit) {
                lat_limit = tex_mlp_limit;
+               crossed_tier_for_mlp = true;
+            }
+         }
+         /* Similarly allow +4 GPRs of DEVICE_LOAD MLP slack on 25..44 GPR
+          * blocks with >= 4 device loads so independent loads can overlap. */
+         if (blk_dev_load_count >= 4u && min_all >= 25 && min_all <= 44) {
+            int32_t load_mlp_limit = MIN2(spill_cap, min_all + 4);
+            if (load_mlp_limit > lat_limit) {
+               lat_limit = load_mlp_limit;
+               crossed_tier_for_mlp = true;
+            }
          }
 
          void *lat_ctx = ralloc_context(blk_ctx);
@@ -3986,23 +4021,28 @@ apple9_ra_pressure_schedule_opts(struct agx_apple9_vir_program *p,
             APPLE9_TEX_SAMPLE_MLP_CAP, false, last_write, lat_ctx,
             &orig_stalls, &orig_dual_issue);
 
-         /* If a wide texture/load wave slightly overshot lat_limit, retry once
-          * with a tighter pressure budget and narrower 2-wide texture wave
-          * instead of discarding latency hiding for the entire block. */
+         /* If a wide texture/load wave slightly overshot lat_limit, step down
+          * to a 4-wide texture wave first (when >= 4 textures are present) and
+          * then a 2-wide wave instead of discarding latency hiding altogether. */
          if (lat.valid && lat.max_all > lat_limit &&
              (blk_tex_count >= 2 || blk_dev_load_count >= 2)) {
-            int32_t retry_budget = MAX2(min_all, lat_limit - 4);
-            void *retry_ctx = ralloc_context(blk_ctx);
-            struct vir_sched_result retry = run_block_schedule_attempt(
-               p, defs, pub_defs, val_max_gpr, first_body, first_tail,
-               live_after_body, live_after_sparse, work_live, live_bytes,
-               base_all, base_64, base_16, true, retry_budget, 2u, false,
-               last_write, retry_ctx, NULL, NULL);
-            if (retry.valid && retry.max_all <= lat_limit) {
-               ralloc_free(lat_ctx);
-               lat_ctx = retry_ctx;
-               lat = retry;
-            } else {
+            const unsigned caps[2] = { blk_tex_count >= 4 ? 4u : 2u, 2u };
+            const unsigned num_retries = blk_tex_count >= 4 ? 2u : 1u;
+            for (unsigned r = 0; r < num_retries; ++r) {
+               int32_t retry_budget =
+                  MAX2(min_all, lat_limit - (r == 0 ? 2 : 4));
+               void *retry_ctx = ralloc_context(blk_ctx);
+               struct vir_sched_result retry = run_block_schedule_attempt(
+                  p, defs, pub_defs, val_max_gpr, first_body, first_tail,
+                  live_after_body, live_after_sparse, work_live, live_bytes,
+                  base_all, base_64, base_16, true, retry_budget, caps[r],
+                  false, last_write, retry_ctx, NULL, NULL);
+               if (retry.valid && retry.max_all <= lat_limit) {
+                  ralloc_free(lat_ctx);
+                  lat_ctx = retry_ctx;
+                  lat = retry;
+                  break;
+               }
                ralloc_free(retry_ctx);
             }
          }
@@ -4015,15 +4055,23 @@ apple9_ra_pressure_schedule_opts(struct agx_apple9_vir_program *p,
                   (unsigned)MAX2(lat.max_all - min_all, 0));
             } else if (bank_limits_respected(lat.max_64, lat.max_16, orig_64,
                                              orig_16)) {
+               const bool crossed_sub45_tier =
+                  crossed_tier_for_mlp && tier_gprs <= 44u &&
+                  lat.max_all > (int32_t)tier_gprs;
+               const unsigned min_stall_gain =
+                  crossed_sub45_tier ? (blk_tex_count >= 4u ? 32u : 24u) : 1u;
+               const bool enough_stall_gain =
+                  lat.stalls + min_stall_gain <= orig_stalls;
                if (have_pres) {
                   /* Accept latency schedule only if it stays within the
                    * compressed tier ceiling and hides stalls (or matches pres). */
-                  accept_lat = (lat.stalls < orig_stalls) ||
-                               (lat.max_all <= pres.max_all);
+                  accept_lat = enough_stall_gain ||
+                               (!crossed_sub45_tier &&
+                                lat.max_all <= pres.max_all);
                } else {
                   accept_lat =
-                     (lat.stalls < orig_stalls) ||
-                     (lat.stalls == orig_stalls &&
+                     enough_stall_gain ||
+                     (!crossed_sub45_tier && lat.stalls == orig_stalls &&
                       (pressure_strictly_better(lat.max_all, lat.max_64,
                                                 lat.max_16, orig_all, orig_64,
                                                 orig_16) ||
