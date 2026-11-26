@@ -54,10 +54,12 @@ struct hk_queue {
     * that may execute on VDM, and no later VDM has joined CDM since. */
    bool cdm_has_unjoined_wait;
    /* Latest queue->drm.syncobj point containing an external wait imported by
-    * an empty submit. While non-zero, deferred output-signal transfers from
-    * queue->drm.syncobj are disabled so unrelated GPU signals cannot inherit
-    * it. */
+    * an empty submit, and the bitmask of engines (HK_SYNC_RENDER /
+    * HK_SYNC_CDM) that have not yet inherited it. While empty_wait_timeline is
+    * non-zero, deferred output-signal transfers from queue->drm.syncobj are
+    * disabled so unrelated GPU signals cannot inherit it. */
    uint64_t empty_wait_timeline;
+   uint8_t empty_wait_engines;
 
    struct {
       /* Asahi kernel queue ID */

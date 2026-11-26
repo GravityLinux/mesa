@@ -112,6 +112,9 @@ fail_pop:
 fail_push:
    mtx_destroy(&queue->submit.mutex);
 fail_mutex:
+   list_del(&queue->link);
+   simple_mtx_destroy(&queue->lock);
+   vk_object_base_finish(&queue->base);
    return result;
 }
 
@@ -547,6 +550,15 @@ vk_queue_submits_merge(struct vk_queue *queue,
    return merged;
 }
 
+static enum vk_queue_submit_mode
+vk_queue_get_submit_mode(struct vk_queue *queue)
+{
+   mtx_lock(&queue->submit.mutex);
+   enum vk_queue_submit_mode mode = queue->submit.mode;
+   mtx_unlock(&queue->submit.mutex);
+   return mode;
+}
+
 static void
 vk_queue_push_submit(struct vk_queue *queue,
                      struct vk_queue_submit *submit)
@@ -555,6 +567,23 @@ vk_queue_push_submit(struct vk_queue *queue,
    list_addtail(&submit->link, &queue->submit.submits);
    cnd_signal(&queue->submit.push);
    mtx_unlock(&queue->submit.mutex);
+}
+
+static VkResult
+vk_queue_push_threaded_submit(struct vk_queue *queue,
+                              struct vk_queue_submit *submit)
+{
+   mtx_lock(&queue->submit.mutex);
+   if (vk_device_is_lost_no_report(queue->base.device) ||
+       queue->submit.mode != VK_QUEUE_SUBMIT_MODE_THREADED ||
+       !queue->submit.thread_run) {
+      mtx_unlock(&queue->submit.mutex);
+      return VK_ERROR_DEVICE_LOST;
+   }
+   list_addtail(&submit->link, &queue->submit.submits);
+   cnd_signal(&queue->submit.push);
+   mtx_unlock(&queue->submit.mutex);
+   return VK_SUCCESS;
 }
 
 static VkResult
@@ -827,39 +856,76 @@ vk_queue_submit_thread_func(void *_data)
 }
 
 static VkResult
-vk_queue_start_submit_thread(struct vk_queue *queue)
+vk_queue_start_submit_thread_locked(struct vk_queue *queue)
 {
-   int ret;
-
-   mtx_lock(&queue->submit.mutex);
    queue->submit.thread_run = true;
-   mtx_unlock(&queue->submit.mutex);
 
-   ret = thrd_create(&queue->submit.thread,
-                     vk_queue_submit_thread_func,
-                     queue);
-   if (ret == thrd_error)
+   int ret = thrd_create(&queue->submit.thread,
+                         vk_queue_submit_thread_func,
+                         queue);
+   if (ret != thrd_success) {
+      queue->submit.thread_run = false;
+      if (ret == thrd_nomem)
+         return vk_error(queue, VK_ERROR_OUT_OF_HOST_MEMORY);
       return vk_errorf(queue, VK_ERROR_UNKNOWN, "thrd_create failed");
+   }
 
    return VK_SUCCESS;
 }
 
+static VkResult
+vk_queue_start_submit_thread(struct vk_queue *queue)
+{
+   mtx_lock(&queue->submit.mutex);
+   VkResult result = vk_queue_start_submit_thread_locked(queue);
+   mtx_unlock(&queue->submit.mutex);
+   return result;
+}
+
+static void
+vk_queue_discard_submits_locked(struct vk_queue *queue);
+
 void
 vk_queue_stop_submit_thread(struct vk_queue *queue)
 {
+   mtx_lock(&queue->submit.mutex);
+   while (queue->submit.mode == VK_QUEUE_SUBMIT_MODE_THREADED &&
+          !queue->submit.thread_run) {
+      /* Another caller already claimed shutdown and is joining the worker. */
+      cnd_wait(&queue->submit.pop, &queue->submit.mutex);
+   }
+   if (queue->submit.mode != VK_QUEUE_SUBMIT_MODE_THREADED) {
+      mtx_unlock(&queue->submit.mutex);
+      return;
+   }
+   mtx_unlock(&queue->submit.mutex);
+
    vk_queue_drain(queue);
 
-   /* Kick the thread to disable it */
+   /* Kick the thread to disable it, claiming exclusive join ownership. */
    mtx_lock(&queue->submit.mutex);
+   while (queue->submit.mode == VK_QUEUE_SUBMIT_MODE_THREADED &&
+          !queue->submit.thread_run) {
+      cnd_wait(&queue->submit.pop, &queue->submit.mutex);
+   }
+   if (queue->submit.mode != VK_QUEUE_SUBMIT_MODE_THREADED) {
+      mtx_unlock(&queue->submit.mutex);
+      return;
+   }
    queue->submit.thread_run = false;
+   thrd_t thread = queue->submit.thread;
    cnd_signal(&queue->submit.push);
    mtx_unlock(&queue->submit.mutex);
 
-   thrd_join(queue->submit.thread, NULL);
+   thrd_join(thread, NULL);
 
-   assert(list_is_empty(&queue->submit.submits) ||
-          vk_device_is_lost_no_report(queue->base.device));
+   mtx_lock(&queue->submit.mutex);
+   if (vk_device_is_lost_no_report(queue->base.device))
+      vk_queue_discard_submits_locked(queue);
+   assert(list_is_empty(&queue->submit.submits));
    queue->submit.mode = VK_QUEUE_SUBMIT_MODE_IMMEDIATE;
+   cnd_broadcast(&queue->submit.pop);
+   mtx_unlock(&queue->submit.mutex);
 }
 
 VkResult
@@ -867,16 +933,27 @@ vk_queue_enable_submit_thread(struct vk_queue *queue)
 {
    assert(vk_device_supports_threaded_submit(queue->base.device));
 
-   if (queue->submit.mode == VK_QUEUE_SUBMIT_MODE_THREADED)
+   mtx_lock(&queue->submit.mutex);
+   while (queue->submit.mode == VK_QUEUE_SUBMIT_MODE_THREADED &&
+          !queue->submit.thread_run) {
+      /* Wait for an in-progress shutdown to finish joining the prior worker. */
+      cnd_wait(&queue->submit.pop, &queue->submit.mutex);
+   }
+   if (vk_device_is_lost_no_report(queue->base.device)) {
+      mtx_unlock(&queue->submit.mutex);
+      return VK_ERROR_DEVICE_LOST;
+   }
+   if (queue->submit.mode == VK_QUEUE_SUBMIT_MODE_THREADED) {
+      mtx_unlock(&queue->submit.mutex);
       return VK_SUCCESS;
+   }
 
-   VkResult result = vk_queue_start_submit_thread(queue);
-   if (result != VK_SUCCESS)
-      return result;
+   VkResult result = vk_queue_start_submit_thread_locked(queue);
+   if (result == VK_SUCCESS)
+      queue->submit.mode = VK_QUEUE_SUBMIT_MODE_THREADED;
+   mtx_unlock(&queue->submit.mutex);
 
-   queue->submit.mode = VK_QUEUE_SUBMIT_MODE_THREADED;
-
-   return VK_SUCCESS;
+   return result;
 }
 
 struct vulkan_submit_info {
@@ -1105,9 +1182,10 @@ vk_queue_submit(struct vk_queue *queue,
     * been submitted to the kernel yet.  Do a quick zero-timeout WAIT_PENDING
     * on all the wait semaphores to see if we need to start up our own thread.
     */
+   enum vk_queue_submit_mode mode = vk_queue_get_submit_mode(queue);
    if (device->submit_mode == VK_QUEUE_SUBMIT_MODE_THREADED_ON_DEMAND &&
-       queue->submit.mode != VK_QUEUE_SUBMIT_MODE_THREADED) {
-      assert(queue->submit.mode == VK_QUEUE_SUBMIT_MODE_IMMEDIATE);
+       mode != VK_QUEUE_SUBMIT_MODE_THREADED) {
+      assert(mode == VK_QUEUE_SUBMIT_MODE_IMMEDIATE);
 
       result = vk_sync_wait_many(queue->base.device,
                                  submit->wait_count, submit->waits,
@@ -1116,9 +1194,10 @@ vk_queue_submit(struct vk_queue *queue,
          result = vk_queue_enable_submit_thread(queue);
       if (unlikely(result != VK_SUCCESS))
          goto fail;
+      mode = vk_queue_get_submit_mode(queue);
    }
 
-   switch (queue->submit.mode) {
+   switch (mode) {
    case VK_QUEUE_SUBMIT_MODE_IMMEDIATE:
       /* If threaded submit is possible on this device, we need to ensure that
        * binary semaphore payloads get reset so that any other threads can
@@ -1187,7 +1266,9 @@ vk_queue_submit(struct vk_queue *queue,
       if (unlikely(result != VK_SUCCESS))
          goto fail;
 
-      vk_queue_push_submit(queue, submit);
+      result = vk_queue_push_threaded_submit(queue, submit);
+      if (unlikely(result != VK_SUCCESS))
+         goto fail;
 
       return VK_SUCCESS;
 
@@ -1243,7 +1324,7 @@ vk_queue_signal_sync(struct vk_queue *queue,
    vk_queue_submit_add_sync_signal(queue, submit, sync, signal_value);
 
    VkResult result;
-   switch (queue->submit.mode) {
+   switch (vk_queue_get_submit_mode(queue)) {
    case VK_QUEUE_SUBMIT_MODE_IMMEDIATE:
       result = vk_queue_submit_final(queue, submit);
       vk_queue_submit_destroy(queue, submit);
@@ -1254,8 +1335,10 @@ vk_queue_signal_sync(struct vk_queue *queue,
       return vk_device_flush(queue->base.device);
 
    case VK_QUEUE_SUBMIT_MODE_THREADED:
-      vk_queue_push_submit(queue, submit);
-      return VK_SUCCESS;
+      result = vk_queue_push_threaded_submit(queue, submit);
+      if (unlikely(result != VK_SUCCESS))
+         vk_queue_submit_destroy(queue, submit);
+      return result;
 
    case VK_QUEUE_SUBMIT_MODE_THREADED_ON_DEMAND:
       UNREACHABLE("Invalid vk_queue::submit.mode");
@@ -1266,8 +1349,7 @@ vk_queue_signal_sync(struct vk_queue *queue,
 void
 vk_queue_finish(struct vk_queue *queue)
 {
-   if (queue->submit.mode == VK_QUEUE_SUBMIT_MODE_THREADED)
-      vk_queue_stop_submit_thread(queue);
+   vk_queue_stop_submit_thread(queue);
 
    while (!list_is_empty(&queue->submit.submits)) {
       assert(vk_device_is_lost_no_report(queue->base.device));
@@ -1539,8 +1621,7 @@ vk_common_QueueWaitIdle(VkQueue _queue)
    VkResult result;
 
    if (vk_device_is_lost(queue->base.device)) {
-      if (queue->submit.mode == VK_QUEUE_SUBMIT_MODE_THREADED)
-         vk_queue_stop_submit_thread(queue);
+      vk_queue_stop_submit_thread(queue);
       mtx_lock(&queue->submit.mutex);
       vk_queue_discard_submits_locked(queue);
       mtx_unlock(&queue->submit.mutex);
@@ -1558,8 +1639,7 @@ vk_common_QueueWaitIdle(VkQueue _queue)
    result = vk_queue_signal_sync(queue, sync, 0);
    if (unlikely(result != VK_SUCCESS)) {
       if (vk_device_is_lost_no_report(queue->base.device)) {
-         if (queue->submit.mode == VK_QUEUE_SUBMIT_MODE_THREADED)
-            vk_queue_stop_submit_thread(queue);
+         vk_queue_stop_submit_thread(queue);
          mtx_lock(&queue->submit.mutex);
          vk_queue_discard_submits_locked(queue);
          mtx_unlock(&queue->submit.mutex);
@@ -1592,14 +1672,16 @@ vk_common_QueueWaitIdle(VkQueue _queue)
    }
 
    if (unlikely(result != VK_SUCCESS) &&
-       !vk_device_is_lost_no_report(queue->base.device) &&
-       queue->submit.mode == VK_QUEUE_SUBMIT_MODE_THREADED) {
-      vk_queue_drain(queue);
+       !vk_device_is_lost_no_report(queue->base.device)) {
+      mtx_lock(&queue->submit.mutex);
+      bool threaded = queue->submit.mode == VK_QUEUE_SUBMIT_MODE_THREADED;
+      mtx_unlock(&queue->submit.mutex);
+      if (threaded)
+         vk_queue_drain(queue);
    }
 
    if (vk_device_is_lost_no_report(queue->base.device)) {
-      if (queue->submit.mode == VK_QUEUE_SUBMIT_MODE_THREADED)
-         vk_queue_stop_submit_thread(queue);
+      vk_queue_stop_submit_thread(queue);
       mtx_lock(&queue->submit.mutex);
       vk_queue_discard_submits_locked(queue);
       mtx_unlock(&queue->submit.mutex);

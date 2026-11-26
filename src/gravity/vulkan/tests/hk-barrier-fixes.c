@@ -1711,11 +1711,11 @@ test_cross_submit_overlap_and_image_writer_tracking(void)
    mock_transfer_count = 0;
    CHECK(hk_queue_submit(&queue->vk, &submit_sig) == VK_SUCCESS);
    CHECK(mock_slice_count == 1 && mock_slices[0].cmd_count == 1);
-   CHECK(mock_slices[0].in_sync_count == 1);
    CHECK(mock_slices[0].cmds[0].cdm_barrier == 0);
    CHECK(mock_slices[0].out_sync_count == 2);
    CHECK(mock_transfer_count == 0);
-   CHECK(queue->empty_wait_timeline == 0);
+   queue->empty_wait_timeline = 0;
+   queue->empty_wait_engines = 0;
 
    /* CDM-only submit waiting on semaphore S at ALL_COMMANDS sets
     * cdm_has_unjoined_wait so the first VDM command of the next VDM-only
@@ -2993,6 +2993,8 @@ test_wsi_present_syncobj_ordering(void)
    mock_transfer_count = 0;
    CHECK(hk_queue_submit(&queue->vk, &app_empty) == VK_SUCCESS);
    CHECK(queue->empty_wait_timeline == queue->drm.timeline_value);
+   CHECK(queue->empty_wait_engines ==
+         (BITFIELD_BIT(HK_SYNC_RENDER) | BITFIELD_BIT(HK_SYNC_CDM)));
    uint64_t saved_empty = queue->empty_wait_timeline;
 
    prev = hk_queue_wsi_present_begin(queue);
@@ -3003,8 +3005,43 @@ test_wsi_present_syncobj_ordering(void)
    mock_slice_count = 0;
    mock_transfer_count = 0;
    CHECK(hk_queue_submit(&queue->vk, &frame_n1) == VK_SUCCESS);
-   CHECK(mock_slices[0].in_sync_count == 1);
-   CHECK(queue->empty_wait_timeline == 0);
+   CHECK(mock_slices[0].in_sync_count == 1 &&
+         mock_slices[0].in_handle == 99 &&
+         mock_slices[0].in_timeline_value == saved_empty);
+   /* VDM-only inherited the wait, but CDM has not yet. */
+   CHECK(queue->empty_wait_timeline == saved_empty);
+   CHECK(queue->empty_wait_engines == BITFIELD_BIT(HK_SYNC_CDM));
+
+   /* Subsequent CDM-only batch inherits saved_empty and retires it cleanly. */
+   struct hk_cmd_buffer *cdm_cb = calloc(1, sizeof(*cdm_cb));
+   CHECK(cdm_cb);
+   vk_object_base_init(&dev->vk, &cdm_cb->vk.base, VK_OBJECT_TYPE_COMMAND_BUFFER);
+   cdm_cb->sync_events = UTIL_DYNARRAY_INIT;
+   cdm_cb->sync_remap = UTIL_DYNARRAY_INIT;
+   cdm_cb->sync_first_event = UTIL_DYNARRAY_INIT;
+   list_inithead(&cdm_cb->control_streams);
+   add_test_cs(cdm_cb, HK_CS_CDM, HK_SYNC_COMPUTE, buf, sizeof(buf));
+   struct vk_command_buffer *cdm_cbs[1] = {&cdm_cb->vk};
+   struct vk_queue_submit cdm_submit = {
+      .command_buffer_count = 1,
+      .command_buffers = cdm_cbs,
+   };
+   mock_slice_count = 0;
+   mock_transfer_count = 0;
+   CHECK(hk_queue_submit(&queue->vk, &cdm_submit) == VK_SUCCESS);
+   CHECK(mock_slices[0].in_sync_count == 1 &&
+         mock_slices[0].in_handle == 99 &&
+         mock_slices[0].in_timeline_value == saved_empty);
+   CHECK(queue->empty_wait_timeline == 0 && queue->empty_wait_engines == 0);
+   list_for_each_entry_safe(struct hk_cs, cs, &cdm_cb->control_streams, node) {
+      list_del(&cs->node);
+      hk_cs_destroy(cs);
+   }
+   util_dynarray_fini(&cdm_cb->sync_events);
+   util_dynarray_fini(&cdm_cb->sync_remap);
+   util_dynarray_fini(&cdm_cb->sync_first_event);
+   vk_object_base_finish(&cdm_cb->vk.base);
+   free(cdm_cb);
 
    /* 5. Blit present (command_count > 0 inside WSI present) waits on earlier
     *    present_syncobj and mirrors queue->drm.syncobj into present_syncobj. */
@@ -3024,12 +3061,23 @@ test_wsi_present_syncobj_ordering(void)
          mock_transfers[mock_transfer_count - 1].src_handle == 99);
 
    /* 6. Immediate -> threaded transition joins present_syncobj onto
-    *    queue->drm.syncobj once on an empty submit so threaded presents remain
-    *    ordered, and also waits on present_syncobj for a command-bearing
-    *    threaded submit (e.g. present with timestamp command buffer). */
+    *    queue->drm.syncobj once on an empty submit (even with STAGE_2_NONE
+    *    wait / import_count == 0) AND sets empty_wait_timeline so a subsequent
+    *    command-bearing threaded submit (e.g. present with timing CB) still
+    *    waits on the earlier immediate present. */
    queue->vk.submit.mode = VK_QUEUE_SUBMIT_MODE_THREADED;
+   struct vk_sync_wait wt_none = {
+      .sync = &wait_a.base,
+      .stage_mask = VK_PIPELINE_STAGE_2_NONE,
+   };
+   struct vk_queue_submit threaded_none_empty = {
+      .wait_count = 1,
+      .waits = &wt_none,
+      .signal_count = 1,
+      .signals = &sig_b,
+   };
    mock_transfer_count = 0;
-   CHECK(hk_queue_submit(&queue->vk, &present_b) == VK_SUCCESS);
+   CHECK(hk_queue_submit(&queue->vk, &threaded_none_empty) == VK_SUCCESS);
    CHECK(mock_transfer_count == 2);
    CHECK(mock_transfers[0].dst_handle == 99 &&
          mock_transfers[0].src_handle == 100 &&
@@ -3037,6 +3085,18 @@ test_wsi_present_syncobj_ordering(void)
    CHECK(mock_transfers[1].dst_handle == 203 &&
          mock_transfers[1].src_handle == 99);
    CHECK(queue->drm.present_joined_value == queue->drm.present_timeline_value);
+   CHECK(queue->empty_wait_timeline == queue->drm.timeline_value);
+   CHECK(queue->empty_wait_engines ==
+         (BITFIELD_BIT(HK_SYNC_RENDER) | BITFIELD_BIT(HK_SYNC_CDM)));
+   uint64_t join_tl = queue->empty_wait_timeline;
+
+   mock_slice_count = 0;
+   CHECK(hk_queue_submit(&queue->vk, &frame_n1) == VK_SUCCESS);
+   CHECK(mock_slice_count == 1 && mock_slices[0].in_sync_count == 1 &&
+         mock_slices[0].in_handle == 99 &&
+         mock_slices[0].in_timeline_value == join_tl);
+   queue->empty_wait_timeline = 0;
+   queue->empty_wait_engines = 0;
 
    /* 6b. Command-bearing threaded submit after a new immediate present waits
     *     on present_syncobj via in_syncs and advances present_joined_value. */

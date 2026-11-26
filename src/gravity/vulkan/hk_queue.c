@@ -247,8 +247,11 @@ queue_submit_empty(struct hk_device *dev, struct hk_queue *queue,
       return VK_ERROR_DEVICE_LOST;
    }
 
-   if (import_count > 0 && !is_wsi_present)
+   if ((import_count > 0 || join_present_for_threaded) && !is_wsi_present) {
       queue->empty_wait_timeline = queue->drm.timeline_value;
+      queue->empty_wait_engines =
+         BITFIELD_BIT(HK_SYNC_RENDER) | BITFIELD_BIT(HK_SYNC_CDM);
+   }
 
    return VK_SUCCESS;
 }
@@ -1460,6 +1463,7 @@ queue_submit(struct hk_device *dev, struct hk_queue *queue,
       if (drmSyncobjQuery(dev->dev.fd, &queue->drm.syncobj, &completed, 1) == 0 &&
           completed >= queue->empty_wait_timeline) {
          queue->empty_wait_timeline = 0;
+         queue->empty_wait_engines = 0;
       }
    }
 
@@ -1897,8 +1901,14 @@ queue_submit(struct hk_device *dev, struct hk_queue *queue,
    if (result == VK_SUCCESS) {
       if (join_present_for_threaded)
          queue->drm.present_joined_value = queue->drm.present_timeline_value;
-      if (pending_empty_wait)
-         queue->empty_wait_timeline = 0;
+      if (pending_empty_wait) {
+         if (nr_vdm > 0 || vdm_waited_cdm != HK_SYNC_NONE)
+            queue->empty_wait_engines &= ~BITFIELD_BIT(HK_SYNC_RENDER);
+         if (nr_cdm > 0 || cdm_waited_vdm != HK_SYNC_NONE)
+            queue->empty_wait_engines &= ~BITFIELD_BIT(HK_SYNC_CDM);
+         if (queue->empty_wait_engines == 0)
+            queue->empty_wait_timeline = 0;
+      }
       if (vdm_waited_cdm != HK_SYNC_NONE) {
          queue->cdm_has_unjoined_wait = false;
       } else if (nr_cdm > 0 && nr_vdm == 0) {
@@ -2125,8 +2135,7 @@ hk_queue_init(struct hk_device *dev, const VkDeviceQueueCreateInfo *pCreateInfo,
 void
 hk_queue_finish(struct hk_device *dev, struct hk_queue *queue)
 {
-   if (queue->vk.submit.mode == VK_QUEUE_SUBMIT_MODE_THREADED)
-      vk_queue_stop_submit_thread(&queue->vk);
+   vk_queue_stop_submit_thread(&queue->vk);
 
    hk_gpu_busy_finish(queue);
    if (queue->completion_initialized)
@@ -2188,8 +2197,7 @@ hk_QueueWaitIdle(VkQueue _queue)
    }
 
 out:
-   if (result == VK_ERROR_DEVICE_LOST &&
-       queue->vk.submit.mode == VK_QUEUE_SUBMIT_MODE_THREADED)
+   if (result == VK_ERROR_DEVICE_LOST)
       vk_queue_stop_submit_thread(&queue->vk);
    return result;
 }

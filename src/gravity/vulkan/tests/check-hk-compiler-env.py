@@ -49,12 +49,11 @@ a = read(AGX_APPLE9_DEBUG='asm')[1]
 b = read(AGX_APPLE9_STATS='1')[1]
 assert read(AGX_APPLE9_DEBUG='asm', AGX_APPLE9_STATS='0') == (base, a | b)
 # Runtime-only controls and dump paths share the same compiler key.
-for name in ('HK_APPLE9_DUMP_FRAGMENT_DIR',
+for name in ('AGX_VA_QUARANTINE_STATS', 'HK_APPLE9_DUMP_FRAGMENT_DIR',
              'HK_APPLE9_MESH_ROUTE_LOG', 'HK_APPLE9_GS_ROUTE_LOG',
              'HK_APPLE9_TESS_ROUTE_LOG',
              'HK_APPLE9_NATIVE_BLOCKS', 'HK_APPLE9_NATIVE_LANES',
-             'HK_APPLE9_NATIVE_BATCH_LOG', 'HK_APPLE9_NATIVE_RENDER_PRIMITIVES',
-             'AGX_VA_QUARANTINE_STATS'):
+             'HK_APPLE9_NATIVE_BATCH_LOG', 'HK_APPLE9_NATIVE_RENDER_PRIMITIVES'):
     for value in ('0', '1', '/tmp/trace-a', '/tmp/trace-b'):
         assert read(**{name: value}) == (base, 0), (name, value)
 # Code-generation controls continue to separate cache entries.

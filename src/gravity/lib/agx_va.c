@@ -3,8 +3,6 @@
  * SPDX-License-Identifier: MIT
  */
 
-#include <inttypes.h>
-#include <stdio.h>
 #include <stdlib.h>
 
 #include "agx_bo.h"
@@ -95,24 +93,6 @@ agx_va_quarantine_init(struct agx_device *dev, uint64_t main_B,
 void
 agx_va_quarantine_finish(struct agx_device *dev)
 {
-   if (getenv("AGX_VA_QUARANTINE_STATS")) {
-      fprintf(stderr,
-              "agx: va quarantine: retired %" PRIu64 ", high water %" PRIu64
-              " B, released by cap %" PRIu64 ", exhaustion %" PRIu64
-              ", fixed %" PRIu64 "\n",
-              dev->va_quarantine.retired, dev->va_quarantine.high_water_B,
-              dev->va_quarantine.released_cap,
-              dev->va_quarantine.released_exhaustion,
-              dev->va_quarantine.released_fixed);
-      if (dev->va_quarantine.context_size_B) {
-         fprintf(stderr,
-                 "agx: context heap: high water %" PRIu64 " B of %" PRIu64
-                 " B\n",
-                 dev->va_quarantine.heap_high_water_B[2],
-                 dev->va_quarantine.context_size_B);
-      }
-   }
-
    simple_mtx_lock(&dev->vma_lock);
    list_for_each_entry_safe(struct agx_va, va, &dev->va_quarantine.list, link)
       agx_va_release_locked(dev, va);

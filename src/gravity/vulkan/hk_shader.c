@@ -117,12 +117,11 @@ static const char *const hk_codegen_env[] = {
  * compiled, or command recording/submission. They do not change shader code.
  * Keep them available for runtime investigations without splitting caches. */
 static const char *const hk_ignored_env[] = {
-   "HK_APPLE9_DUMP_FRAGMENT_DIR",
+   "AGX_VA_QUARANTINE_STATS",        "HK_APPLE9_DUMP_FRAGMENT_DIR",
    "HK_APPLE9_MESH_ROUTE_LOG",       "HK_APPLE9_GS_ROUTE_LOG",
    "HK_APPLE9_TESS_ROUTE_LOG",
    "HK_APPLE9_NATIVE_BLOCKS",        "HK_APPLE9_NATIVE_LANES",
    "HK_APPLE9_NATIVE_BATCH_LOG",     "HK_APPLE9_NATIVE_RENDER_PRIMITIVES",
-   "AGX_VA_QUARANTINE_STATS",
 };
 
 static bool
