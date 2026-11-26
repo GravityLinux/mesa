@@ -583,6 +583,7 @@ hk_render_merge_end(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
    struct hk_image_view *views[HK_MAX_RTS] = {NULL};
 
    if (!cs || cs->timestamp.end.handle || render->feedback ||
+       render->inline_resolve_2a_mask || render->inline_resolve_2b_mask ||
        !hk_render_merge_enabled(cmd) ||
        cmd->sync_fallback || cmd->current_cs.pre_gfx ||
        cmd->current_cs.post_gfx || cmd->tess_batch.draws ||
@@ -1524,6 +1525,14 @@ hk_CmdBeginRendering(VkCommandBuffer commandBuffer,
               incomplete_render_area ? " incomplete" : "",
               unaligned_render_area ? " unaligned" : "");
 
+   if (!merge && !resume) {
+      hk_apple9_prepare_inline_resolve(cmd, pRenderingInfo,
+                                       incomplete_render_area);
+      u_foreach_bit(i, render->inline_resolve_2b_mask) {
+         hk_feedback_invalidate_view(cmd, render->color_att[i].resolve_iview);
+      }
+   }
+
    render->cr.bg.main = hk_build_bg_eot(cmd, pRenderingInfo, false, false,
                                         unaligned_render_area);
    render->cr.bg.partial =
@@ -1837,6 +1846,8 @@ hk_CmdEndRendering2KHR(VkCommandBuffer commandBuffer,
       return;
 
    struct hk_rendering_state *render = &cmd->state.gfx.render;
+
+   hk_apple9_emit_inline_resolve(cmd);
 
    /* The last control stream of the render pass is special since it gets its
     * stores dropped. Swap it in.

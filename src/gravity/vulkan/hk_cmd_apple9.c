@@ -1,6 +1,7 @@
 /* Copyright 2026 Asahi Linux Contributors
  * SPDX-License-Identifier: MIT
  */
+#include "compiler/nir/nir_builder.h"
 #include "gravity/compiler/agx_apple9_encoding.h"
 #include "gravity/compiler/agx_compile_apple9.h"
 #include "gravity/compiler/agx_nir.h"
@@ -14,6 +15,7 @@
 #include "vk_util.h"
 #include "hk_cmd_buffer.h"
 #include "hk_apple9_mesh.h"
+#include "hk_descriptor_set.h"
 #include "hk_device.h"
 #include "hk_descriptor_set_layout.h"
 #include "hk_feedback.h"
@@ -159,6 +161,235 @@ hk_apple9_tile_helpers_finish(struct hk_device *dev)
    }
    _mesa_hash_table_destroy(dev->apple9_tile_helpers.ht, NULL);
    dev->apple9_tile_helpers.ht = NULL;
+}
+
+struct hk_apple9_resolve_stage {
+   struct agx_apple9_inline_resolve_key key;
+   struct agx_bo *bo;
+   struct agx_apple9_stage_launch_cache launch;
+   struct hk_descriptor_allocation coefficients;
+   struct agx_apple9_render_stage stage;
+};
+
+HK_DEFINE_KEY_HASH_EQ(hk_apple9_inline_resolve,
+                      struct agx_apple9_inline_resolve_key)
+
+static void
+hk_apple9_resolve_stage_destroy(struct hk_device *dev,
+                                struct hk_apple9_resolve_stage *s)
+{
+   if (!s)
+      return;
+   if (s->coefficients.size) {
+      simple_mtx_lock(&dev->usc_heap_lock);
+      hk_usc_heap_free(&dev->usc_heap, &s->coefficients);
+      simple_mtx_unlock(&dev->usc_heap_lock);
+   }
+   agx_apple9_stage_launch_cache_finish(&s->launch);
+   if (s->bo)
+      agx_bo_unreference(&dev->dev, s->bo);
+   free(s);
+}
+
+static struct hk_apple9_resolve_stage *
+hk_apple9_resolve_stage_create(struct hk_device *dev, bool fragment,
+                               const struct agx_apple9_inline_resolve_key *key,
+                               const struct agx_shader_part *part)
+{
+   struct hk_apple9_resolve_stage *s = calloc(1, sizeof(*s));
+   if (!s)
+      return NULL;
+   if (key)
+      s->key = *key;
+   /* Reserve a 1 KiB mapped USC instruction prefetch tail past STOP. */
+   s->bo = agx_bo_create(&dev->dev, part->info.binary_size + 1024, 0,
+                         AGX_BO_EXEC | AGX_BO_LOW_VA | AGX_BO_WRITEBACK,
+                         fragment ? "Vulkan Apple9 inline resolve FS"
+                                  : "Vulkan Apple9 inline resolve VS");
+   if (!s->bo) {
+      free(s);
+      return NULL;
+   }
+   void *map = agx_bo_map(s->bo);
+   if (!map) {
+      agx_bo_unreference(&dev->dev, s->bo);
+      free(s);
+      return NULL;
+   }
+   memcpy(map, part->binary, part->info.binary_size);
+   agx_bo_note_cpu_write(s->bo, 0, part->info.binary_size);
+   agx_apple9_stage_launch_cache_init(&s->launch);
+
+   const struct agx_shader_info *i = &part->info;
+   s->stage = (struct agx_apple9_render_stage){
+      .program_id = p_atomic_inc_return(&dev->apple9_last_program_id),
+      .bo = s->bo,
+      .binary = map,
+      .binary_size = i->binary_size,
+      .preamble_offset = i->apple9_preamble_offset,
+      .preamble_size = i->apple9_preamble_size,
+      .publication_count = i->apple9_publication_count,
+      .publication_count_valid = true,
+      .scratch_size = i->scratch_size,
+      .atomic_frame_size = i->apple9_atomic_frame_size,
+      .resource_count = i->apple9_resource_count,
+      .resource_ssbo_mask = i->apple9_resource_ssbo_mask,
+      .resource_write_mask = i->apple9_resource_write_mask,
+      .position_components = fragment ? 0 : 4,
+      .varying_components = i->apple9_varyings.count,
+      .varyings = i->apple9_varyings,
+      .writes_layer_viewport = i->writes_layer_viewport,
+      .reads_tile = i->apple9_reads_tile,
+      .render_targets = fragment && key ? key->count : 0,
+      .launch_cache = &s->launch,
+   };
+   memcpy(s->stage.resource_binding, i->apple9_resource_binding,
+          sizeof(s->stage.resource_binding));
+
+   if (fragment) {
+      simple_mtx_lock(&dev->usc_heap_lock);
+      bool ok = hk_usc_heap_alloc(&dev->usc_heap,
+                                  agx_apple9_coefficients_size(&s->stage), 64,
+                                  &s->coefficients);
+      simple_mtx_unlock(&dev->usc_heap_lock);
+      if (!ok) {
+         hk_apple9_resolve_stage_destroy(dev, s);
+         return NULL;
+      }
+      agx_apple9_init_coefficients(
+         &dev->dev, &s->stage,
+         (struct agx_ptr){.cpu = s->coefficients.map,
+                          .gpu = s->coefficients.addr});
+   }
+   return s;
+}
+
+static struct hk_apple9_resolve_stage *
+hk_apple9_inline_resolve_vs(struct hk_device *dev, bool layered)
+{
+   struct hk_apple9_resolve_stage *vs =
+      __atomic_load_n(&dev->apple9_inline_resolves.vs[layered], __ATOMIC_ACQUIRE);
+   if (vs)
+      return vs;
+
+   simple_mtx_lock(&dev->apple9_inline_resolves.lock);
+   vs = dev->apple9_inline_resolves.vs[layered];
+   if (vs) {
+      simple_mtx_unlock(&dev->apple9_inline_resolves.lock);
+      return vs;
+   }
+
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_VERTEX, &agx_nir_options,
+      layered ? "apple9 inline resolve layered vs" : "apple9 inline resolve vs");
+   nir_def *vid = nir_load_vertex_id_zero_base(&b);
+   nir_def *x = nir_bcsel(&b, nir_ieq_imm(&b, vid, 1),
+                          nir_imm_float(&b, 3.0f), nir_imm_float(&b, -1.0f));
+   nir_def *y = nir_bcsel(&b, nir_ieq_imm(&b, vid, 2),
+                          nir_imm_float(&b, 3.0f), nir_imm_float(&b, -1.0f));
+   nir_def *pos = nir_vec4(&b, x, y, nir_imm_float(&b, 0.0f),
+                           nir_imm_float(&b, 1.0f));
+   nir_store_output(&b, pos, nir_imm_int(&b, 0),
+                    .io_semantics = {.location = VARYING_SLOT_POS,
+                                     .num_slots = 1},
+                    .src_type = nir_type_float32, .write_mask = 0xf);
+   if (layered) {
+      b.shader->info.num_ubos = 1;
+      nir_def *base = nir_load_ubo(&b, 1, 32, nir_imm_int(&b, 0),
+                                   nir_imm_int(&b, 0), .align_mul = 4,
+                                   .range = 4);
+      nir_def *layer = nir_iadd(&b, nir_load_instance_id(&b), base);
+      nir_store_output(&b, layer, nir_imm_int(&b, 0),
+                       .io_semantics = {.location = VARYING_SLOT_LAYER,
+                                        .num_slots = 1},
+                       .src_type = nir_type_uint32, .write_mask = 0x1);
+   }
+   nir_shader_gather_info(b.shader, b.impl);
+
+   struct agx_shader_part part = {0};
+   const char *reason = NULL;
+   if (agx_compile_apple9_vertex(b.shader, &part, &reason)) {
+      vs = hk_apple9_resolve_stage_create(dev, false, NULL, &part);
+      if (vs) {
+         __atomic_store_n(&dev->apple9_inline_resolves.vs[layered], vs,
+                          __ATOMIC_RELEASE);
+      }
+   } else {
+      fprintf(stderr, "Apple9 inline resolve VS: %s\n",
+              reason ?: "unsupported shader");
+   }
+   free(part.binary);
+   ralloc_free(b.shader);
+   simple_mtx_unlock(&dev->apple9_inline_resolves.lock);
+   return vs;
+}
+
+/* Bound device-lifetime low-VA / USC-heap footprint of cached inline MSAA
+ * resolve fragment shaders; excess variants fall back cleanly to meta. */
+#define HK_APPLE9_MAX_INLINE_RESOLVE_SHADERS 256
+
+static struct hk_apple9_resolve_stage *
+hk_apple9_inline_resolve_fs(struct hk_device *dev,
+                            const struct agx_apple9_inline_resolve_key *key,
+                            const struct agx_apple9_blend *blend)
+{
+   struct hk_apple9_resolve_stage *fs = NULL;
+   struct agx_shader_part part = {0};
+   nir_shader *nir = NULL;
+   const char *reason = NULL;
+
+   simple_mtx_lock(&dev->apple9_inline_resolves.lock);
+   if (!dev->apple9_inline_resolves.ht) {
+      dev->apple9_inline_resolves.ht = _mesa_hash_table_create(
+         NULL, hk_apple9_inline_resolve_hash, hk_apple9_inline_resolve_equal);
+   }
+   struct hash_table *ht = dev->apple9_inline_resolves.ht;
+   struct hash_entry *entry = ht ? _mesa_hash_table_search(ht, key) : NULL;
+   if (entry) {
+      fs = entry->data;
+      goto done;
+   }
+   if (!ht || _mesa_hash_table_num_entries(ht) >= HK_APPLE9_MAX_INLINE_RESOLVE_SHADERS)
+      goto done;
+
+   nir = agx_nir_apple9_inline_resolve(&agx_nir_options, key);
+   if (!agx_compile_apple9_fragment_mrt(nir, NULL, blend, key->count, &part,
+                                        &reason)) {
+      fprintf(stderr, "Apple9 inline resolve FS: %s\n",
+              reason ?: "unsupported shader");
+      goto done;
+   }
+   struct hk_apple9_resolve_stage *created =
+      hk_apple9_resolve_stage_create(dev, true, key, &part);
+   if (!created)
+      goto done;
+   if (!_mesa_hash_table_insert(ht, &created->key, created)) {
+      hk_apple9_resolve_stage_destroy(dev, created);
+      goto done;
+   }
+   fs = created;
+
+done:
+   free(part.binary);
+   ralloc_free(nir);
+   simple_mtx_unlock(&dev->apple9_inline_resolves.lock);
+   return fs;
+}
+
+void
+hk_apple9_inline_resolves_finish(struct hk_device *dev)
+{
+   for (unsigned i = 0; i < 2; ++i) {
+      hk_apple9_resolve_stage_destroy(dev, dev->apple9_inline_resolves.vs[i]);
+      dev->apple9_inline_resolves.vs[i] = NULL;
+   }
+   if (!dev->apple9_inline_resolves.ht)
+      return;
+   hash_table_foreach(dev->apple9_inline_resolves.ht, entry) {
+      hk_apple9_resolve_stage_destroy(dev, entry->data);
+   }
+   _mesa_hash_table_destroy(dev->apple9_inline_resolves.ht, NULL);
+   dev->apple9_inline_resolves.ht = NULL;
 }
 
 struct hk_apple9_vs_prolog {
@@ -1476,11 +1707,28 @@ hk_apple9_build_bg_eot(struct hk_cmd_buffer *cmd, const VkRenderingInfo *info,
          !(render->no_store_color_mask & BITFIELD_BIT(rt)) &&
          (partial || att->storeOp == VK_ATTACHMENT_STORE_OP_STORE ||
           att->resolveMode != VK_RESOLVE_MODE_NONE);
+      bool resolve_1x = false;
+      if (store && !partial) {
+         if (render->inline_resolve_2a_mask & BITFIELD_BIT(rt)) {
+            /* 2A writes the 1x resolve target in-pass via IMAGE_WRITE; only
+             * keep the MSAA EOT store if the API also requested STORE. */
+            write = !(render->no_store_color_mask & BITFIELD_BIT(rt)) &&
+                    att->storeOp == VK_ATTACHMENT_STORE_OP_STORE;
+         } else if (render->inline_resolve_2b_mask & BITFIELD_BIT(rt)) {
+            /* 2B overwrote the tilebuffer with the resolved value and exports
+             * it directly into the 1x compressed resolve attachment. */
+            write = true;
+            resolve_1x = true;
+            key.resolve_1x_mask |= BITFIELD_BIT(rt);
+         }
+      }
       if (store ? write : (load || clear))
          key.mask |= BITFIELD_BIT(rt);
       if (clear)
          key.clear_mask |= BITFIELD_BIT(rt);
-      if (view->apple9_render[key.layered].array)
+      const struct hk_image_view *dim_view =
+         resolve_1x ? render->color_att[rt].resolve_iview : view;
+      if (dim_view && dim_view->apple9_render[key.layered].array)
          key.array_mask |= BITFIELD_BIT(rt);
    }
    blend[0].samples = key.samples;
@@ -1513,12 +1761,16 @@ hk_apple9_build_bg_eot(struct hk_cmd_buffer *cmd, const VkRenderingInfo *info,
              AGX_APPLE9_TEXTURE_TABLE_STRIDE);
    }
    u_foreach_bit(rt, part_info->apple9_image_mask) {
+      const bool resolve_1x = (key.resolve_1x_mask & BITFIELD_BIT(rt)) != 0;
       const struct hk_image_view *view =
-         rt < key.count ? render->color_att[rt].iview : NULL;
+         rt < key.count
+            ? (resolve_1x ? render->color_att[rt].resolve_iview
+                          : render->color_att[rt].iview)
+            : NULL;
       uint8_t *store = (uint8_t *)textures.cpu + slot++ * AGX_APPLE9_TEXTURE_TABLE_STRIDE;
       /* Feedback-raw attachments store uncompressed; the prepacked store is
        * the compressed one. */
-      if (view && (render->raw_color_mask & BITFIELD_BIT(rt))) {
+      if (!resolve_1x && view && (render->raw_color_mask & BITFIELD_BIT(rt))) {
          if (!hk_apple9_image_view_eot(view, key.layered, true, store)) {
             fprintf(stderr, "Apple9 tile helper: unsupported store image %u\n", rt);
             goto fail;
@@ -2220,6 +2472,384 @@ hk_apple9_emit_ordinary_draw(struct hk_cs *cs,
 
 static_assert(HK_APPLE9_NATIVE_RING_ROWS == AGX_APPLE9_MESH_RING_ROWS,
               "batch ring budget matches hardware 64 KiB mesh ring");
+
+static enum agx_apple9_resolve_op
+hk_apple9_resolve_op(VkResolveModeFlagBits mode)
+{
+   switch (mode) {
+   case VK_RESOLVE_MODE_SAMPLE_ZERO_BIT:
+      return AGX_APPLE9_RESOLVE_SAMPLE_ZERO;
+   case VK_RESOLVE_MODE_AVERAGE_BIT:
+      return AGX_APPLE9_RESOLVE_AVERAGE;
+   case VK_RESOLVE_MODE_MIN_BIT:
+      return AGX_APPLE9_RESOLVE_MIN;
+   case VK_RESOLVE_MODE_MAX_BIT:
+      return AGX_APPLE9_RESOLVE_MAX;
+   default:
+      return AGX_APPLE9_RESOLVE_NONE;
+   }
+}
+
+void
+hk_apple9_prepare_inline_resolve(struct hk_cmd_buffer *cmd,
+                                 const VkRenderingInfo *info,
+                                 bool incomplete_render_area)
+{
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   struct hk_rendering_state *render = &cmd->state.gfx.render;
+   if (cmd->in_meta ||
+       (render->flags & (VK_RENDERING_SUSPENDING_BIT | VK_RENDERING_RESUMING_BIT)) ||
+       render->tilebuffer.nr_samples <= 1 ||
+       render->color_att_count == 0 || render->color_att_count > 8 ||
+       render->feedback)
+      return;
+
+   struct agx_apple9_inline_resolve_key key;
+   memset(&key, 0, sizeof(key));
+   key.count = render->color_att_count;
+   key.samples = render->tilebuffer.nr_samples;
+   key.layered = render->cr.layers > 1;
+
+   struct agx_apple9_blend blend[8] = {0};
+   unsigned tile_bytes = 0;
+
+   for (unsigned rt = 0; rt < key.count; ++rt) {
+      struct hk_image_view *view = render->color_att[rt].iview;
+      key.formats[rt] = view ? hk_format_to_pipe_format(view->vk.format)
+                             : PIPE_FORMAT_R8G8B8A8_UNORM;
+      blend[rt].format = key.formats[rt];
+      blend[rt].samples = key.samples;
+      tile_bytes += 4 * agx_apple9_color_words(key.formats[rt]);
+      if (!view)
+         continue;
+
+      const VkRenderingAttachmentInfo *att = &info->pColorAttachments[rt];
+      enum agx_apple9_resolve_op op = hk_apple9_resolve_op(att->resolveMode);
+      struct hk_image_view *rview = render->color_att[rt].resolve_iview;
+      if (op == AGX_APPLE9_RESOLVE_NONE || !rview)
+         continue;
+      if (rview->vk.format != view->vk.format || rview->plane_count != 1 ||
+          rview->vk.image->samples != 1 ||
+          rview->vk.view_type == VK_IMAGE_VIEW_TYPE_3D ||
+          rview->vk.view_type == VK_IMAGE_VIEW_TYPE_1D ||
+          rview->vk.view_type == VK_IMAGE_VIEW_TYPE_1D_ARRAY ||
+          !rview->apple9_render[key.layered].store_valid ||
+          (key.layered && !rview->apple9_render[key.layered].array) ||
+          att->resolveImageLayout ==
+             VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT)
+         continue;
+
+      const struct hk_image *rimg =
+         container_of(rview->vk.image, struct hk_image, vk);
+      const struct ail_layout *rlayout =
+         &rimg->planes[rview->planes[0].image_plane].layout;
+      enum pipe_format tile_fmt = agx_apple9_color_tile_format(key.formats[rt]);
+      bool skip_srgb = (render->color_att[rt].flags &
+                        VK_RENDERING_ATTACHMENT_RESOLVE_SKIP_TRANSFER_FUNCTION_BIT_KHR) != 0;
+      if (!rlayout->compressed) {
+         if (!agx_apple9_color_is_packed(tile_fmt) &&
+             hk_apple9_native_store_format(util_format_linear(key.formats[rt]))) {
+            key.ops[rt] = op;
+            key.image_write_mask |= BITFIELD_BIT(rt);
+            if (skip_srgb)
+               key.srgb_skip_transfer_mask |= BITFIELD_BIT(rt);
+         }
+      } else {
+         /* Apple9 1x BLOCK_IMAGE_STORE inside an MSAA pass invokes the PBE's
+          * fixed-function resolve path, which supports normalized/FP16/packed
+          * filterable formats but not I8/I16/I32 (pure integer / 32-bit float). */
+         enum pipe_format isa_fmt =
+            ail_pixel_format[util_format_linear(key.formats[rt])].renderable;
+         bool hw_1x_store_ok =
+            isa_fmt != PIPE_FORMAT_NONE &&
+            isa_fmt != (enum pipe_format)AIL_ISA_FORMAT_I8 &&
+            isa_fmt != (enum pipe_format)AIL_ISA_FORMAT_I16 &&
+            isa_fmt != (enum pipe_format)AIL_ISA_FORMAT_I32;
+         if (hw_1x_store_ok &&
+             att->storeOp != VK_ATTACHMENT_STORE_OP_STORE &&
+             !incomplete_render_area &&
+             rview->apple9_render[key.layered].dimensions[0] == render->cr.width &&
+             rview->apple9_render[key.layered].dimensions[1] == render->cr.height &&
+             !hk_feedback_image_prefers_raw(rimg)) {
+            key.ops[rt] = op;
+            key.tile_write_mask |= BITFIELD_BIT(rt);
+            if (skip_srgb)
+               key.srgb_skip_transfer_mask |= BITFIELD_BIT(rt);
+         }
+      }
+   }
+
+   if (!(key.image_write_mask | key.tile_write_mask) || tile_bytes > 128)
+      return;
+
+   struct hk_apple9_resolve_stage *vs =
+      hk_apple9_inline_resolve_vs(dev, key.layered);
+   struct hk_apple9_resolve_stage *fs =
+      vs ? hk_apple9_inline_resolve_fs(dev, &key, blend) : NULL;
+   if (!vs || !fs)
+      return;
+
+   render->inline_resolve_2a_mask = key.image_write_mask;
+   render->inline_resolve_2b_mask = key.tile_write_mask;
+   render->inline_resolve_vs = vs;
+   render->inline_resolve_fs = fs;
+}
+
+void
+hk_apple9_emit_inline_resolve(struct hk_cmd_buffer *cmd)
+{
+   struct hk_rendering_state *render = &cmd->state.gfx.render;
+   const uint8_t mask =
+      render->inline_resolve_2a_mask | render->inline_resolve_2b_mask;
+   if (!mask)
+      return;
+
+   /* Mark inline-resolved color attachments as handled so hk_CmdEndRendering2KHR
+    * skips the post-pass meta resolve for them. */
+   u_foreach_bit(rt, mask) {
+      render->color_att[rt].resolve_mode = VK_RESOLVE_MODE_NONE;
+   }
+
+   int minx = MAX2(render->area.offset.x, 0);
+   int miny = MAX2(render->area.offset.y, 0);
+   int maxx = MIN2((int64_t)render->area.offset.x + render->area.extent.width,
+                   (int64_t)render->cr.width);
+   int maxy = MIN2((int64_t)render->area.offset.y + render->area.extent.height,
+                   (int64_t)render->cr.height);
+   if (minx >= maxx || miny >= maxy)
+      return;
+
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   struct hk_apple9_resolve_stage *vs = render->inline_resolve_vs;
+   struct hk_apple9_resolve_stage *fs = render->inline_resolve_fs;
+   assert(vs && fs);
+
+   struct hk_cs *cs = cmd->current_cs.gfx;
+   if (cs && cs->apple9_native_mesh) {
+      hk_cs_end_hint(cmd, HK_CS_END_RENDER_SPLIT);
+      hk_cmd_buffer_end_graphics(cmd);
+      cs = NULL;
+   }
+   if (!cs) {
+      cs = hk_cmd_buffer_get_cs(cmd, false);
+      if (!cs)
+         return;
+   }
+   if (cs->scissor.size / AGX_SCISSOR_LENGTH + 1 > UINT16_MAX) {
+      hk_cs_end_hint(cmd, HK_CS_END_RENDER_SPLIT);
+      hk_cmd_buffer_end_graphics(cmd);
+      cs = hk_cmd_buffer_get_cs(cmd, false);
+      if (!cs)
+         return;
+   }
+
+   const bool layered = render->cr.layers > 1;
+   uint64_t pbe_table = 0;
+   if (render->inline_resolve_2a_mask) {
+      size_t sz = render->color_att_count * AGX_APPLE9_TEXTURE_TABLE_STRIDE;
+      struct agx_ptr pbes = hk_pool_alloc(cmd, sz, 64);
+      if (!pbes.cpu) {
+         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+         return;
+      }
+      memset(pbes.cpu, 0, sz);
+      u_foreach_bit(rt, render->inline_resolve_2a_mask) {
+         const struct hk_image_view *rview = render->color_att[rt].resolve_iview;
+         memcpy((uint8_t *)pbes.cpu + rt * AGX_APPLE9_TEXTURE_TABLE_STRIDE,
+                rview->apple9_render[layered].store,
+                AGX_APPLE9_TEXTURE_TABLE_STRIDE);
+      }
+      pbe_table = pbes.gpu;
+   }
+   cs->linear_store |= render->linear_store;
+   hk_cs_merge_written_images(cs, render);
+   /* Track resolve destination writes on the stream that actually emits them,
+    * keeping per-image tiling deferral intact (linear/alias targets still
+    * mark linear_store / alias tokens; arbitrary shader writes keep
+    * cs->merge_writes). */
+   u_foreach_bit(rt, mask) {
+      const struct hk_image_view *rview = render->color_att[rt].resolve_iview;
+      const struct hk_image *rimg =
+         container_of(rview->vk.image, struct hk_image, vk);
+      const bool linear =
+         rimg->vk.tiling == VK_IMAGE_TILING_LINEAR ||
+         rimg->planes[rview->planes[0].image_plane].layout.tiling ==
+            AIL_TILING_LINEAR;
+      if (linear)
+         cs->linear_store = true;
+      const VkImageUsageFlags2KHR usage =
+         vk_image_usage(&rimg->vk, rview->vk.aspects);
+      const bool may_read =
+         (usage & (VK_IMAGE_USAGE_SAMPLED_BIT |
+                   VK_IMAGE_USAGE_STORAGE_BIT |
+                   VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT)) != 0 ||
+         rimg->has_unsafe_alias ||
+         (rimg->vk.create_flags & (VK_IMAGE_CREATE_ALIAS_BIT |
+                                   VK_IMAGE_CREATE_SPARSE_BINDING_BIT)) != 0 ||
+         rimg->vk.external_handle_types != 0 || linear;
+      if (may_read || (render->inline_resolve_2a_mask & BITFIELD_BIT(rt))) {
+         cs->image_store = true;
+         hk_add_image_sync_token(cs->written_image_ids,
+                                 &cs->written_image_count,
+                                 HK_CS_MAX_WRITTEN_IMAGES,
+                                 &cs->written_image_alias,
+                                 &cs->written_image_wildcard,
+                                 hk_image_sync_token(rimg));
+      }
+   }
+   cs->tib = render->tilebuffer;
+   if (!cs->has_sample_locations) {
+      cs->ppp_multisamplectl = hk_apple9_draw_sample_positions(
+         &cmd->vk.dynamic_graphics_state, MAX2(render->tilebuffer.nr_samples, 1));
+   }
+
+   struct agx_apple9_render_pipeline pipeline;
+   if (!agx_apple9_link_render_pipeline(&pipeline, &vs->stage, &fs->stage)) {
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
+      return;
+   }
+   pipeline.samples = MAX2(render->tilebuffer.nr_samples, 1);
+   for (unsigned rt = 0; rt < render->color_att_count; ++rt) {
+      struct hk_image_view *view = render->color_att[rt].iview;
+      pipeline.color_formats[rt] =
+         view ? hk_format_to_pipe_format(view->vk.format)
+              : PIPE_FORMAT_R8G8B8A8_UNORM;
+   }
+   pipeline.primitive = AGX_PRIMITIVE_TRIANGLES;
+   pipeline.flatshade_first = true;
+
+   struct agx_scissor_packed scissor;
+   agx_pack(&scissor, SCISSOR, cfg) {
+      cfg.min_x = minx;
+      cfg.min_y = miny;
+      cfg.max_x = maxx;
+      cfg.max_y = maxy;
+      cfg.min_z = 0.0f;
+      cfg.max_z = 1.0f;
+   }
+   unsigned scissor_count = cs->scissor.size / AGX_SCISSOR_LENGTH;
+   uint32_t scissor_index;
+   if (scissor_count &&
+       !memcmp((uint8_t *)cs->scissor.data +
+                  (scissor_count - 1) * AGX_SCISSOR_LENGTH,
+               &scissor, sizeof(scissor))) {
+      scissor_index = scissor_count - 1;
+   } else {
+      struct agx_scissor_packed *dst =
+         util_dynarray_grow(&cs->scissor, struct agx_scissor_packed, 1);
+      if (!dst) {
+         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+         return;
+      }
+      scissor_index = scissor_count;
+      *dst = scissor;
+   }
+
+   struct agx_cull_packed cull;
+   agx_pack(&cull, CULL, cfg) {
+      cfg.depth_clamp = true;
+   }
+   uint32_t raster_control;
+   memcpy(&raster_control, &cull, 4);
+
+   uint32_t stencil_word;
+   agx_pack(&stencil_word, FRAGMENT_STENCIL, cfg) {
+      cfg.compare = AGX_ZS_FUNC_ALWAYS;
+      cfg.write_mask = 0x0;
+      cfg.read_mask = 0xff;
+      cfg.depth_pass = AGX_STENCIL_OP_KEEP;
+      cfg.depth_fail = AGX_STENCIL_OP_KEEP;
+      cfg.stencil_fail = AGX_STENCIL_OP_KEEP;
+   }
+
+   uint32_t pending_views = layered ? render->view_mask : 0;
+   bool emit_single = !layered || !render->view_mask;
+
+   while (emit_single || pending_views) {
+      unsigned first = 0;
+      unsigned run_len = 1;
+      if (emit_single) {
+         run_len = layered ? render->layer_count : 1;
+         emit_single = false;
+      } else {
+         first = ffs(pending_views) - 1;
+         uint64_t shifted = (uint64_t)(pending_views >> first);
+         run_len = ffsll(~shifted) - 1;
+         pending_views &= ~((uint32_t)BITFIELD64_MASK(run_len) << first);
+      }
+
+      struct agx_apple9_uniform_draw *record =
+         &cmd->apple9_draw[cmd->apple9_draw_current];
+      agx_apple9_uniform_draw_reset(record);
+      record->viewport_count = 1;
+      record->viewport_translate[0] = 0.5f * render->cr.width;
+      record->viewport_scale[0] = 0.5f * render->cr.width;
+      record->viewport_translate[1] = 0.5f * render->cr.height;
+      record->viewport_scale[1] = 0.5f * render->cr.height;
+      record->viewport_translate[2] = 0.0f;
+      record->viewport_scale[2] = 1.0f;
+      record->scissor_min[0] = minx;
+      record->scissor_min[1] = miny;
+      record->scissor_max[0] = maxx;
+      record->scissor_max[1] = maxy;
+      record->scissor_index = scissor_index;
+      record->depth_control = 0x200 | (1u << 16);
+      record->depth_face[0] = record->depth_face[1] =
+         (agx_pack_line_width(1.0f) << 8) | (VK_COMPARE_OP_ALWAYS << 24) |
+         (1u << 21);
+      record->stencil[0] = record->stencil[1] = stencil_word;
+      record->raster_control = raster_control;
+      record->object_type = AGX_OBJECT_TYPE_TRIANGLE;
+      record->reads_tile = fs->stage.reads_tile;
+      record->flatshade_first = true;
+      record->texture_table[1] = pbe_table;
+
+      if (layered && vs->stage.resource_count) {
+         uint32_t base_layer = first;
+         uint64_t ubo0 = hk_pool_upload(cmd, &base_layer, sizeof(base_layer), 16);
+         if (!ubo0) {
+            vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+            return;
+         }
+         record->buffers[0][0] = ubo0;
+         record->vertex_table =
+            hk_pool_upload(cmd, record->buffers[0], sizeof(uint64_t), 64);
+         if (!record->vertex_table) {
+            vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+            return;
+         }
+      }
+
+      const struct agx_apple9_uniform_draw *previous =
+         cmd->apple9_prev_cs == cs
+            ? &cmd->apple9_draw[!cmd->apple9_draw_current]
+            : NULL;
+      if (!agx_apple9_prepare_draw_alloc(
+             &dev->dev, cmd, hk_apple9_usc_alloc, cmd, hk_apple9_context_alloc,
+             &pipeline, record, previous)) {
+         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+         return;
+      }
+      cmd->apple9_draw_current = !cmd->apple9_draw_current;
+      cmd->apple9_prev_cs = cs;
+
+      pipeline.ppp = record->ppp;
+      pipeline.ppp_viewport_offset = record->ppp_viewport_offset;
+      pipeline.ppp_viewport_words = record->ppp_viewport_words;
+      pipeline.vertex_launch = record->launch[0] / 0x40;
+      pipeline.pipeline_word = 0x01000000;
+      if (!hk_ensure_cs_has_space(cmd, cs, 256))
+         return;
+      hk_apple9_emit_ordinary_draw(
+         cs, &pipeline, (struct agx_draw){.b = agx_3d(3, run_len, 1)});
+      if (cs->primitive_count < AGX_PRIMITIVE_COUNT_UNKNOWN)
+         agx_add_primitive_count(&cs->primitive_count, run_len);
+      cs->stats.cmds++;
+   }
+
+   cmd->apple9_draw_state.valid = false;
+   cmd->apple9_linked_id[0] = cmd->apple9_linked_id[1] = 0;
+}
 
 /* Record the final draw packet after its resources and pipeline are prepared.
  * Keep both routes here so admission and actual packet emission use one policy. */

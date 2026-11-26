@@ -101,6 +101,13 @@ struct hk_device {
       struct hash_table *ht;
    } apple9_tile_helpers;
 
+   /* Apple9 inline MSAA resolve programs (fullscreen VS + tilebuffer resolve FS). */
+   struct {
+      simple_mtx_t lock;
+      struct hash_table *ht;
+      struct hk_apple9_resolve_stage *vs[2];
+   } apple9_inline_resolves;
+
    /* Sparse residency buffers indexed by VA for vkGetDescriptorEXT texel
     * buffer descriptors (count == 0 skips locking on the common path). */
    struct {

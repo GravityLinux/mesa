@@ -40,9 +40,10 @@
 
 #include <stdio.h>
 
-/* Max distinct attachment images tracked inline per render/CS and max distinct
- * pre-raster read images tracked inline per CS before wildcard fallback. */
-#define HK_CS_MAX_WRITTEN_IMAGES    (HK_MAX_RTS + 2)
+/* Max distinct attachment images (color + inline resolve + depth/stencil)
+ * tracked inline per render/CS and max distinct pre-raster read images
+ * tracked inline per CS before wildcard fallback. */
+#define HK_CS_MAX_WRITTEN_IMAGES    (2 * HK_MAX_RTS + 2)
 #define HK_CS_MAX_PRE_RASTER_IMAGES 64
 
 static inline void
@@ -375,6 +376,14 @@ struct hk_rendering_state {
 
    /* Partial renderArea was 32x32 tile-aligned, so BG/ZLS elided RAM loads. */
    bool elided_partial_load;
+
+   /* Color attachments resolved inline inside the MSAA render pass:
+    * 2a = uncompressed 1x resolve target via native PBE IMAGE_WRITE.
+    * 2b = compressed 1x resolve target via tile write + 1x EOT BLOCK_IMAGE_STORE. */
+   uint8_t inline_resolve_2a_mask;
+   uint8_t inline_resolve_2b_mask;
+   struct hk_apple9_resolve_stage *inline_resolve_vs;
+   struct hk_apple9_resolve_stage *inline_resolve_fs;
 };
 
 struct hk_index_buffer_state {
@@ -1794,6 +1803,11 @@ void hk_queue_write(struct hk_cmd_buffer *cmd, uint64_t address, uint32_t value,
 struct agx_robustness hk_prolog_robustness(struct hk_device *dev);
 
 void hk_apple9_tile_helpers_finish(struct hk_device *dev);
+void hk_apple9_inline_resolves_finish(struct hk_device *dev);
+void hk_apple9_prepare_inline_resolve(struct hk_cmd_buffer *cmd,
+                                      const VkRenderingInfo *info,
+                                      bool incomplete_render_area);
+void hk_apple9_emit_inline_resolve(struct hk_cmd_buffer *cmd);
 void hk_apple9_vs_prologs_finish(struct hk_device *dev);
 void hk_apple9_fs_epilogs_finish(struct hk_device *dev);
 void hk_apple9_cull_prologs_finish(struct hk_device *dev);

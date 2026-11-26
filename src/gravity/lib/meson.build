@@ -81,6 +81,7 @@ if with_tests
         'tests/test-packing.cpp',
         'tests/test-border.cpp',
         'tests/test-apple9-cdm.cpp',
+        'tests/test-apple9-inline-resolve.cpp',
         'tests/test-apple9-launch-template.cpp',
         'tests/test-primitive-count.cpp',
         'tests/test-poly-indirect-size.cpp',
