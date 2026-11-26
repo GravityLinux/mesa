@@ -3676,17 +3676,16 @@ a9_emit_phys_spill_load(struct agx_apple9_vir_program *out, unsigned dst,
       (*spill_counter)++;
    if (word >= AGX_APPLE9_FILL_WORD_COUNT) {
       /* Compact FILL aliases above 4 KiB (1024 words). Use indexed
-       * PRIVATE_LOAD via reserved COPY_REG=1, then copy to dst. */
+       * PRIVATE_LOAD via reserved zero index A9_COPY_REG directly into dst. */
       struct agx_apple9_vir_instr load = a9_make_phys_instr(
-         AGX_APPLE9_VIR_PRIVATE_LOAD, AGX_APPLE9_ENC_PRIVATE_LOAD, A9_COPY_REG);
+         AGX_APPLE9_VIR_PRIVATE_LOAD, AGX_APPLE9_ENC_PRIVATE_LOAD, dst);
       load.src[0] = A9_COPY_REG;
       load.nr_srcs = 1;
       load.immediate = word;
       load.producer_scoreboard_slot = A9_SPILL_TAG;
       load.spill_access = true;
       return a9_emit_phys_imm(out, A9_COPY_REG, 0, copy_counter, NULL) &&
-             a9_emit_phys(out, &load) &&
-             a9_emit_phys_copy(out, dst, A9_COPY_REG, copy_counter);
+             a9_emit_phys(out, &load);
    }
    struct agx_apple9_vir_instr load = a9_make_phys_instr(
       AGX_APPLE9_VIR_SPILL_LOAD, AGX_APPLE9_ENC_SPILL_LOAD, dst);
@@ -3705,31 +3704,30 @@ a9_emit_phys_spill_store(struct agx_apple9_vir_program *out, unsigned src,
       (*spill_counter)++;
    if (word >= AGX_APPLE9_SAVE_WORD_COUNT) {
       /* Compact SAVE aliases above 8 KiB (2048 words). Use indexed
-       * PRIVATE_STORE via reserved COPY_REG=1 & SPILL_INDEX_REG=2. */
+       * PRIVATE_STORE directly from src (r0..r95, retains data when !killed). */
       struct agx_apple9_vir_instr store = a9_make_phys_instr(
          AGX_APPLE9_VIR_PRIVATE_STORE, AGX_APPLE9_ENC_PRIVATE_STORE,
          AGX_APPLE9_VREG_INVALID);
-      store.src[0] = A9_COPY_REG;
+      store.src[0] = src;
       store.src[1] = A9_SPILL_INDEX_REG;
       store.nr_srcs = 2;
-      store.live_after_mask = 2;
+      store.live_after_mask = killed ? 2 : 3;
       store.immediate = word;
       store.spill_access = true;
-      return a9_emit_phys_copy(out, A9_COPY_REG, src, copy_counter) &&
-             a9_emit_phys_imm(out, A9_SPILL_INDEX_REG, 0, copy_counter, NULL) &&
+      return a9_emit_phys_imm(out, A9_SPILL_INDEX_REG, 0, copy_counter, NULL) &&
              a9_emit_phys(out, &store);
    }
-   /* Compact SAVE destroys its input: skip COPY_REG on killed last use! */
+   /* 0x0b SAVE natively retains its source via byte 2 bit 3 = 0 when !killed. */
    struct agx_apple9_vir_instr save = a9_make_phys_instr(
       AGX_APPLE9_VIR_SPILL_STORE, AGX_APPLE9_ENC_SPILL_STORE,
       AGX_APPLE9_VREG_INVALID);
-   save.src[0] = killed ? src : A9_COPY_REG;
+   save.src[0] = src;
    save.nr_srcs = 1;
+   save.live_after_mask = killed ? 0 : 1;
    save.immediate = word;
    save.producer_scoreboard_slot = A9_SPILL_TAG;
    save.spill_access = true;
-   return (killed || a9_emit_phys_copy(out, A9_COPY_REG, src, copy_counter)) &&
-          a9_emit_phys(out, &save);
+   return a9_emit_phys(out, &save);
 }
 
 struct a9_phys_pcopy_ctx {

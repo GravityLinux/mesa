@@ -322,13 +322,9 @@ apple9_can_fold_wait(const struct agx_apple9_vir_instr *ins,
       return true;
    /* Completion makes the whole producer tuple available. Keeping operands
     * live is independent of releasing its slot, but needs a source release
-    * flag the consumer can clear: EXP-M4-34/35/63 for device loads, system
-    * values and textures; CTS probes for atomic, private, shared and
-    * interpolation results, including texture results in integer consumers.
-    * Scratch fills keep their materialized form. */
-   bool tuple = producer->op != AGX_APPLE9_VIR_SPILL_LOAD;
+    * flag the consumer can clear. */
    bool can_retain =
-      tuple && agx_apple9_encoding_info(ins->encoding)->dependency_retains_sources;
+      agx_apple9_encoding_info(ins->encoding)->dependency_retains_sources;
    unsigned consumed = 0;
    for (unsigned s = 0; s < ins->nr_srcs; ++s) {
       if (!apple9_producer_result(producer, ins->src[s]))
@@ -337,8 +333,7 @@ apple9_can_fold_wait(const struct agx_apple9_vir_instr *ins,
          return false;
       consumed |= BITFIELD_BIT(ins->src[s] - producer->dest);
    }
-   return consumed == BITFIELD_MASK(producer->dest_components) ||
-          (tuple && consumed != 0);
+   return consumed != 0;
 }
 
 /* Producers merged from several paths share the slot, so one folded wait
@@ -436,9 +431,10 @@ static bool
 apple9_lane_hazard(const struct agx_apple9_vir_instr *ins,
                    const struct agx_apple9_vir_instr *producer)
 {
-   /* SAVE destroys its source just as a destination write would. In
-    * particular, wait for earlier asynchronous borrowers before consuming it. */
-   bool save = ins->op == AGX_APPLE9_VIR_SPILL_STORE;
+   /* A discarding SAVE destroys its source just as a destination write would.
+    * A retaining SAVE leaves its source intact. */
+   bool save = ins->op == AGX_APPLE9_VIR_SPILL_STORE &&
+               !(ins->live_after_mask & 1u);
    for (unsigned c = 0; c < ins->dest_components + save; ++c) {
       unsigned reg = save ? ins->src[0] : ins->dest + c;
       if (apple9_producer_result(producer, reg))
@@ -531,7 +527,13 @@ apple9_completion_class(const struct agx_apple9_vir_instr *producer)
    case AGX_APPLE9_VIR_PRIVATE_LOAD:
    case AGX_APPLE9_VIR_SHARED_LOAD:
    case AGX_APPLE9_VIR_SHARED_ATOMIC:
+   case AGX_APPLE9_VIR_SPILL_LOAD:
+   case AGX_APPLE9_VIR_SPILL_STORE:
       return AGX_APPLE9_COMPLETION_MEMORY;
+   case AGX_APPLE9_VIR_GET_SR:
+      return apple9_fixed_producer_slot(producer)
+                ? AGX_APPLE9_COMPLETION_OTHER
+                : AGX_APPLE9_COMPLETION_MEMORY;
    case AGX_APPLE9_VIR_TEXTURE_SAMPLE:
       return AGX_APPLE9_COMPLETION_TEXTURE;
    case AGX_APPLE9_VIR_IMAGE_STORE:
@@ -678,7 +680,9 @@ apple9_masked_writeback(const struct agx_apple9_vir_instr *producer)
 {
    return !apple9_fixed_producer_slot(producer) &&
           (producer->op == AGX_APPLE9_VIR_TEXTURE_SAMPLE ||
-           producer->op == AGX_APPLE9_VIR_DEVICE_LOAD);
+           producer->op == AGX_APPLE9_VIR_DEVICE_LOAD ||
+           producer->op == AGX_APPLE9_VIR_SHARED_LOAD ||
+           producer->op == AGX_APPLE9_VIR_SPILL_LOAD);
 }
 
 static bool
@@ -781,7 +785,10 @@ apple9_shares_slot(const struct agx_apple9_vir_instr *ins)
            ins->op == AGX_APPLE9_VIR_TEXTURE_SAMPLE ||
            ins->op == AGX_APPLE9_VIR_SHARED_LOAD ||
            ins->op == AGX_APPLE9_VIR_PRIVATE_LOAD ||
-           ins->op == AGX_APPLE9_VIR_SHARED_ATOMIC);
+           ins->op == AGX_APPLE9_VIR_SHARED_ATOMIC ||
+           ins->op == AGX_APPLE9_VIR_SPILL_LOAD ||
+           ins->op == AGX_APPLE9_VIR_SPILL_STORE ||
+           ins->op == AGX_APPLE9_VIR_GET_SR);
 }
 
 /* The first instruction in [start, end) that needs the producer's completion,

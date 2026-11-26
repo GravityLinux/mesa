@@ -11837,7 +11837,9 @@ TEST(Apple9Spilling, SplitOperandsAndIndependentCompletionTags)
    ASSERT_EQ(packed.length, sizeof(fill_bytes));
    EXPECT_EQ(memcmp(packed.bytes, fill_bytes, sizeof(fill_bytes)), 0);
    store.live_after_mask = 1;
-   EXPECT_FALSE(agx_apple9_pack_vir_instruction(&store, phys, &packed, &reason));
+   ASSERT_TRUE(agx_apple9_pack_vir_instruction(&store, phys, &packed, &reason));
+   ASSERT_EQ(packed.length, sizeof(save_bytes));
+   EXPECT_EQ(packed.bytes[2], 0x07u);
    load.immediate = AGX_APPLE9_FILL_WORD_COUNT - 1;
    ASSERT_TRUE(agx_apple9_pack_vir_instruction(&load, phys, &packed, &reason));
    load.immediate++;
@@ -11847,6 +11849,48 @@ TEST(Apple9Spilling, SplitOperandsAndIndependentCompletionTags)
    ASSERT_TRUE(agx_apple9_pack_vir_instruction(&store, phys, &packed, &reason));
    store.immediate++;
    EXPECT_FALSE(agx_apple9_pack_vir_instruction(&store, phys, &packed, &reason));
+
+   /* 4-byte compact SAVE (word < 64, slot == 1) with retain/discard, r64+, and wait. */
+   {
+      agx_apple9_vir_instr s4 = {};
+      s4.op = AGX_APPLE9_VIR_SPILL_STORE;
+      s4.encoding = AGX_APPLE9_ENC_SPILL_STORE;
+      s4.dest = AGX_APPLE9_VREG_INVALID;
+      s4.src[0] = 0; s4.nr_srcs = 1; s4.immediate = 19;
+      s4.producer_scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_1;
+      s4.scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_4;
+      s4.live_after_mask = 1;
+      ASSERT_TRUE(agx_apple9_pack_vir_instruction(&s4, phys, &packed, &reason));
+      ASSERT_EQ(packed.length, 4u);
+      EXPECT_EQ(packed.bytes[0], 0x0bu | ((19u & 15u) << 4));
+      EXPECT_EQ(packed.bytes[1], (82u & 63u) << 1);
+      EXPECT_EQ(packed.bytes[2], 0x01u | ((19u >> 4) << 6));
+      EXPECT_EQ(packed.bytes[3], 0x02u | ((82u >> 6) << 4) | (4u << 5));
+
+      s4.live_after_mask = 0;
+      ASSERT_TRUE(agx_apple9_pack_vir_instruction(&s4, phys, &packed, &reason));
+      ASSERT_EQ(packed.length, 4u);
+      EXPECT_EQ(packed.bytes[2], 0x09u | ((19u >> 4) << 6));
+   }
+
+   /* 4-byte compact FILL (dst < 64, word < 64, no inline wait) vs 8B with wait. */
+   {
+      agx_apple9_vir_instr f4 = {};
+      f4.op = AGX_APPLE9_VIR_SPILL_LOAD;
+      f4.encoding = AGX_APPLE9_ENC_SPILL_LOAD;
+      f4.dest = 1; f4.dest_components = 1; f4.immediate = 21;
+      f4.producer_scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_3;
+      ASSERT_TRUE(agx_apple9_pack_vir_instruction(&f4, phys, &packed, &reason));
+      ASSERT_EQ(packed.length, 4u);
+      EXPECT_EQ(packed.bytes[0], 0x0cu | ((18u & 15u) << 4));
+      EXPECT_EQ(packed.bytes[1], 0x80u | (21u << 1));
+      EXPECT_EQ(packed.bytes[2], (18u >> 4) << 6);
+      EXPECT_EQ(packed.bytes[3], 0x07u | (2u << 5));
+
+      f4.scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_2;
+      ASSERT_TRUE(agx_apple9_pack_vir_instruction(&f4, phys, &packed, &reason));
+      EXPECT_EQ(packed.length, 8u);
+   }
 }
 
 

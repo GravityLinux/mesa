@@ -606,7 +606,7 @@ ENCODINGS: tuple[Encoding, ...] = (
     enc("private_load", 12, gprs(DST, SRC0), dep=DEP_MASK_12_17, retains=True),
     enc("private_store", 10, gprs(SRC0, SRC1), dep=DEP_MASK_12_17, retains=True),
     enc("device_atomic_result", 8, [gpr(SRC0)]),
-    enc("spill_store", 10, [gpr(SRC0, flags=_ALLOC_SCAT)], dep=DEP_MASK_45_61),
+    enc("spill_store", 10, [gpr(SRC0, flags=_ALLOC_SCAT)], dep=DEP_MASK_45_61, retains=True),
     enc("spill_load", 8, [gpr(DST, flags=_ALLOC_SCAT)], dep=DEP_MASK_45_61),
     enc("device_store_indirect", 14,
         [gpr(INDEX), gpr(STORE_DATA, widths=W16_32_64, align=1), gpr(SRC1, 94), gpr(SRC2)],

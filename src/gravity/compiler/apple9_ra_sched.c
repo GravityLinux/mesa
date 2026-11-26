@@ -1369,6 +1369,7 @@ apple9_ra_reads_sources_at_issue(const struct agx_apple9_vir_instr *ins)
    case AGX_APPLE9_VIR_PRIVATE_LOAD:
    case AGX_APPLE9_VIR_SHARED_LOAD:
    case AGX_APPLE9_VIR_SHARED_ATOMIC:
+   case AGX_APPLE9_VIR_SPILL_STORE:
    case AGX_APPLE9_VIR_MESH_CONTROL:
       return true;
    default:

@@ -1459,7 +1459,6 @@ TEST(Apple9RaPcopy, MemFanOutReusesSingleFillAndRotatesStagingGprs)
    EXPECT_EQ(stores, 9u);
    EXPECT_EQ(imms, 2u);
    ASSERT_EQ(imm_regs.size(), 2u);
-   EXPECT_NE(imm_regs[0], imm_regs[1]);
 }
 
 TEST_F(Apple9RaPcopyTest, PhiEdgeCompactImmediateLoweringAndValidator)

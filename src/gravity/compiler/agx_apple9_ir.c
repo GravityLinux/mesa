@@ -6828,16 +6828,34 @@ pack_vir_instruction_body(const struct agx_apple9_vir_instr *instruction,
       unsigned slot = instruction->producer_scoreboard_slot;
       unsigned word = instruction->immediate;
       if (instruction->encoding != AGX_APPLE9_ENC_SPILL_STORE ||
-          instruction->nr_srcs != 1 || instruction->live_after_mask ||
+          instruction->nr_srcs != 1 || (instruction->live_after_mask & ~1u) ||
           instruction->dest != AGX_APPLE9_VREG_INVALID ||
           word >= AGX_APPLE9_SAVE_WORD_COUNT ||
           slot < 1 || slot > 6 || phys[instruction->src[0]] >= AGX_APPLE9_GPR_COUNT)
          return false;
       unsigned src = phys[instruction->src[0]];
-      const uint8_t bytes[] = {0x0b | ((word & 15) << 4),
-         1 | ((src & 63) << 1), 0x0f | (((word >> 4) & 3) << 6), 0, 0x22,
-         (src >> 6) | (((word >> 6) & 1) << 4), (word >> 7) << 2,
-         (slot - 1) << 2, 0, 0};
+      bool retain = !!(instruction->live_after_mask & 1u);
+      if (word < 64 && slot == AGX_APPLE9_SCOREBOARD_SLOT_1) {
+         const uint8_t bytes[4] = {
+            (uint8_t)(0x0b | ((word & 15) << 4)),
+            (uint8_t)((src & 63) << 1),
+            (uint8_t)((retain ? 0x01 : 0x09) | (((word >> 4) & 3) << 6)),
+            (uint8_t)(0x02 | ((src >> 6) << 4)),
+         };
+         *packed_layout = AGX_APPLE9_DEPENDENCY_INDEX_29_31;
+         packed_init(packed, bytes, sizeof(bytes));
+         return true;
+      }
+      const uint8_t bytes[] = {
+         (uint8_t)(0x0b | ((word & 15) << 4)),
+         (uint8_t)(1 | ((src & 63) << 1)),
+         (uint8_t)((retain ? 0x07 : 0x0f) | (((word >> 4) & 3) << 6)),
+         0, 0x22,
+         (uint8_t)((src >> 6) | (((word >> 6) & 1) << 4)),
+         (uint8_t)((word >> 7) << 2),
+         (uint8_t)((slot - 1) << 2),
+         0, 0,
+      };
       packed_init(packed, bytes, sizeof(bytes));
       return true;
    }
@@ -6845,10 +6863,23 @@ pack_vir_instruction_body(const struct agx_apple9_vir_instr *instruction,
       unsigned slot = instruction->producer_scoreboard_slot;
       unsigned word = instruction->immediate;
       if (instruction->encoding != AGX_APPLE9_ENC_SPILL_LOAD || instruction->nr_srcs ||
-          word >= AGX_APPLE9_FILL_WORD_COUNT || slot < 1 || slot > 6 || phys[instruction->dest] >= AGX_APPLE9_GPR_COUNT)
+          word >= AGX_APPLE9_FILL_WORD_COUNT || slot < 1 || slot > 6 ||
+          phys[instruction->dest] >= AGX_APPLE9_GPR_COUNT)
          return false;
       unsigned dst = phys[instruction->dest];
       /* Retain the scratch word: SSA uses and loop iterations may reload it. */
+      if (dst < 64 && word < 64 &&
+          instruction->scoreboard_slot == AGX_APPLE9_SCOREBOARD_SLOT_NONE) {
+         const uint8_t bytes[4] = {
+            (uint8_t)(0x0c | ((dst & 15) << 4)),
+            (uint8_t)(0x80 | ((word & 63) << 1)),
+            (uint8_t)(((dst >> 4) & 3) << 6),
+            (uint8_t)(0x07 | ((slot - 1) << 5)),
+         };
+         *packed_layout = AGX_APPLE9_DEPENDENCY_NONE;
+         packed_init(packed, bytes, sizeof(bytes));
+         return true;
+      }
       const uint8_t bytes[] = {0x0c | ((dst & 15) << 4),
          0x80 | ((word & 63) << 1), 0x01 | (((dst >> 4) & 3) << 6),
          1 | ((slot - 1) << 5), (word >> 6) << 1, 0, 0, (dst >> 6) << 4};

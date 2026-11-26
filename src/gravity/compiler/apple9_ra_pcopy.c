@@ -34,7 +34,6 @@ struct pcopy_state {
 
    uint8_t scratch_gpr;
    uint8_t scratch_gpr2;
-   uint8_t last_temp_gpr;
    uint8_t max_temp_gpr;
    uint8_t mov_imm_max_gpr;
    bool prefer_swap_2cycle;
@@ -119,59 +118,31 @@ gpr_usable_as_temp(const struct pcopy_state *st, unsigned r, unsigned max_gpr,
 /* Select a safe temporary GPR strictly below `max_gpr`.
  * When `persistent` is false, the temp is consumed immediately within a single
  * lowered transfer (e.g. MEM<-MEM, MEM<-IMM, GPR(>=64)<-IMM), so even an
- * unblocked pending destination GPR whose old value is dead may be borrowed.
- * Prefer rotating away from `last_temp_gpr` to avoid back-to-back WAR WAITs on
- * consecutive SPILL_STOREs. */
+ * unblocked pending destination GPR whose old value is dead may be borrowed. */
 static unsigned
 find_temp_gpr(struct pcopy_state *st, unsigned max_gpr, bool persistent)
 {
-   unsigned fallback = AGX_APPLE9_PHYS_INVALID;
-   unsigned avoid = persistent ? AGX_APPLE9_PHYS_INVALID : st->last_temp_gpr;
+   if (st->scratch_gpr != AGX_APPLE9_PHYS_INVALID &&
+       gpr_usable_as_temp(st, st->scratch_gpr, max_gpr, persistent))
+      return st->scratch_gpr;
 
-   for (unsigned pass = 0; pass < 2; ++pass) {
-      if (pass == 1) {
-         if (fallback != AGX_APPLE9_PHYS_INVALID)
-            return fallback;
-         break;
-      }
-      if (st->scratch_gpr != AGX_APPLE9_PHYS_INVALID &&
-          gpr_usable_as_temp(st, st->scratch_gpr, max_gpr, persistent)) {
-         if (st->scratch_gpr != avoid)
-            return st->scratch_gpr;
-         if (fallback == AGX_APPLE9_PHYS_INVALID)
-            fallback = st->scratch_gpr;
-      }
+   if (st->scratch_gpr2 != AGX_APPLE9_PHYS_INVALID &&
+       gpr_usable_as_temp(st, st->scratch_gpr2, max_gpr, persistent))
+      return st->scratch_gpr2;
 
-      if (st->scratch_gpr2 != AGX_APPLE9_PHYS_INVALID &&
-          gpr_usable_as_temp(st, st->scratch_gpr2, max_gpr, persistent)) {
-         if (st->scratch_gpr2 != avoid)
-            return st->scratch_gpr2;
-         if (fallback == AGX_APPLE9_PHYS_INVALID)
-            fallback = st->scratch_gpr2;
-      }
+   unsigned free_limit = MIN2(max_gpr, st->max_temp_gpr);
+   for (unsigned r = 0; r < free_limit; ++r) {
+      if (!gpr_bit_test(st->live_gprs, r) &&
+          !gpr_bit_test(st->gpr_pending_dest, r) &&
+          gpr_usable_as_temp(st, r, free_limit, persistent))
+         return r;
+   }
 
-      unsigned free_limit = MIN2(max_gpr, st->max_temp_gpr);
-      for (unsigned r = 0; r < free_limit; ++r) {
-         if (!gpr_bit_test(st->live_gprs, r) &&
-             !gpr_bit_test(st->gpr_pending_dest, r) &&
-             gpr_usable_as_temp(st, r, free_limit, persistent)) {
-            if (r != avoid)
-               return r;
-            if (fallback == AGX_APPLE9_PHYS_INVALID)
-               fallback = r;
-         }
-      }
-
-      if (!persistent) {
-         for (unsigned r = 0; r < max_gpr && r < AGX_APPLE9_GPR_COUNT; ++r) {
-            if (gpr_bit_test(st->gpr_pending_dest, r) &&
-                gpr_usable_as_temp(st, r, max_gpr, false)) {
-               if (r != avoid)
-                  return r;
-               if (fallback == AGX_APPLE9_PHYS_INVALID)
-                  fallback = r;
-            }
-         }
+   if (!persistent) {
+      for (unsigned r = 0; r < max_gpr && r < AGX_APPLE9_GPR_COUNT; ++r) {
+         if (gpr_bit_test(st->gpr_pending_dest, r) &&
+             gpr_usable_as_temp(st, r, max_gpr, false))
+            return r;
       }
    }
 
@@ -324,7 +295,6 @@ drain_acyclic(struct pcopy_state *st, bool *ok)
                *ok = false;
                return false;
             }
-            st->last_temp_gpr = (uint8_t)tmp;
 
             bool drained_any = false;
             for (unsigned j = 0; j < st->nr_pending; ) {
@@ -605,7 +575,6 @@ apple9_ra_lower_parallel_copies(const struct apple9_ra_copy *copies,
       .mem_count = mem_count,
       .scratch_gpr = opts ? opts->scratch_gpr : AGX_APPLE9_PHYS_INVALID,
       .scratch_gpr2 = opts ? opts->scratch_gpr2 : AGX_APPLE9_PHYS_INVALID,
-      .last_temp_gpr = AGX_APPLE9_PHYS_INVALID,
       .max_temp_gpr =
          (opts && opts->max_temp_gpr) ? MIN2(opts->max_temp_gpr, AGX_APPLE9_GPR_COUNT)
                                       : AGX_APPLE9_GPR_COUNT,
