@@ -35,6 +35,10 @@ struct hk_descriptor_set_binding_layout {
    /* Stride between array elements in the descriptor buffer */
    uint16_t stride;
 
+   /* Slot in hk_descriptor_set::image_sync_ids, or UINT16_MAX if not tracked
+    * (non-image binding, UAB/UPDATE_UNUSED_WHILE_PENDING, or overflow). */
+   uint16_t image_track_idx;
+
    /* Index into the dynamic buffer binding array */
    uint8_t dynamic_buffer_index;
 
@@ -58,6 +62,9 @@ struct hk_descriptor_set_layout {
 
    /* Number of bindings in this descriptor set */
    uint32_t binding_count;
+
+   /* Number of per-binding tracked image sync slots in hk_descriptor_set */
+   uint32_t image_track_count;
 
    /* Bindings in this descriptor set */
    struct hk_descriptor_set_binding_layout binding[0];

@@ -749,7 +749,7 @@ hk_deserialize_shader(struct hk_device *dev, struct blob_reader *blob,
 }
 
 /* Version the container independently of the hardware programs it owns. */
-#define HK_SHADER_CONTAINER_VERSION 0x484b0019u
+#define HK_SHADER_CONTAINER_VERSION 0x484b001au
 
 static VkResult
 hk_deserialize_api_shader_inner(struct vk_device *vk_dev, struct blob_reader *blob,
@@ -888,6 +888,9 @@ hk_deserialize_api_shader_inner(struct vk_device *vk_dev, struct blob_reader *bl
       blob_copy_bytes(blob, &obj->apple9_native_tess,
                       sizeof(obj->apple9_native_tess));
    obj->pre_raster_reads = blob_read_uint8(blob);
+   blob_copy_bytes(blob, obj->pre_raster_images.bindings,
+                   sizeof(obj->pre_raster_images.bindings));
+   obj->pre_raster_images.overflow = blob_read_uint8(blob);
    obj->reads_draw_id = blob_read_uint8(blob);
    obj->zs_self_dep = blob_read_uint8(blob);
    blob_copy_bytes(blob, &obj->push_constant_mask,
@@ -1071,6 +1074,9 @@ hk_api_shader_serialize(struct vk_device *vk_dev,
       blob_write_bytes(blob, &obj->apple9_native_tess,
                        sizeof(obj->apple9_native_tess));
    blob_write_uint8(blob, obj->pre_raster_reads);
+   blob_write_bytes(blob, obj->pre_raster_images.bindings,
+                    sizeof(obj->pre_raster_images.bindings));
+   blob_write_uint8(blob, obj->pre_raster_images.overflow);
    blob_write_uint8(blob, obj->reads_draw_id);
    blob_write_uint8(blob, obj->zs_self_dep);
    blob_write_bytes(blob, &obj->push_constant_mask,

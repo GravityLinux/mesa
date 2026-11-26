@@ -65,6 +65,66 @@ write_desc(struct hk_descriptor_set *set, uint32_t binding, uint32_t elem,
    memcpy(dst, desc_data, desc_size);
 }
 
+static bool
+hk_descriptor_type_tracks_image(VkDescriptorType type)
+{
+   switch (type) {
+   case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER:
+   case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:
+   case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:
+   case VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT:
+   case VK_DESCRIPTOR_TYPE_MUTABLE_EXT:
+      return true;
+   default:
+      return false;
+   }
+}
+
+static uint64_t
+hk_descriptor_image_token(const VkDescriptorImageInfo *info)
+{
+   const struct hk_image_view *view =
+      info ? hk_image_view_from_handle(info->imageView) : NULL;
+   if (!view || !view->vk.image)
+      return 0;
+   const struct hk_image *image =
+      container_of(view->vk.image, struct hk_image, vk);
+   return hk_image_sync_token(image);
+}
+
+static void
+hk_descriptor_set_note_image(struct hk_descriptor_set *set, uint32_t binding,
+                             uint32_t elem, uint64_t token)
+{
+   hk_advance_binding(set->layout, &binding, &elem);
+   const struct hk_descriptor_set_binding_layout *bl =
+      &set->layout->binding[binding];
+
+   uint64_t *slot = NULL;
+   if (set->push_image_sync_overflow) {
+      if (binding >= 64) {
+         if (token != 0)
+            *set->push_image_sync_overflow = true;
+         return;
+      }
+      slot = &set->image_sync_ids[binding];
+   } else {
+      if (!set->image_sync_ids || bl->image_track_idx == UINT16_MAX)
+         return;
+      slot = &set->image_sync_ids[bl->image_track_idx];
+   }
+
+   if (bl->array_size == 1) {
+      p_atomic_set(slot, token);
+   } else if (token != 0) {
+      uint64_t cur = p_atomic_read(slot);
+      if (cur == 0)
+         p_atomic_set(slot, token);
+      else if (cur != token)
+         p_atomic_set(slot, HK_IMAGE_SYNC_WILDCARD);
+   }
+}
+
 /* Compose native records from the view/sampler's immutable parts. A combined
  * descriptor repeats image then sampler for each plane, replicating the last
  * sampler plane when the image has more planes than the hardware sampler.
@@ -142,6 +202,10 @@ write_sampled_image_view_desc(struct hk_descriptor_set *set,
    uint8_t out[HK_MAX_SAMPLED_DESCRIPTOR_SIZE];
    size_t size = hk_pack_sampled_image(dev, out, descriptor_type, info, sampler);
    write_desc(set, binding, elem, out, size);
+   uint64_t token = descriptor_type == VK_DESCRIPTOR_TYPE_SAMPLER
+                       ? 0
+                       : hk_descriptor_image_token(info);
+   hk_descriptor_set_note_image(set, binding, elem, token);
 }
 
 /* Every Apple9 storage format (hk_apple9_storage_format_supported) has a PBE
@@ -191,6 +255,8 @@ write_storage_image_view_desc(struct hk_descriptor_set *set,
    struct hk_apple9_storage_descriptor out;
    write_desc(set, binding, elem, &out,
               hk_pack_storage_image(dev, &out, info));
+   hk_descriptor_set_note_image(set, binding, elem,
+                                hk_descriptor_image_token(info));
 }
 
 static struct hk_buffer_address
@@ -215,6 +281,7 @@ write_buffer_desc(struct hk_descriptor_set *set,
    const struct hk_buffer_address desc = get_buffer_address(info, read_only);
 
    write_desc(set, binding, elem, &desc, sizeof(desc));
+   hk_descriptor_set_note_image(set, binding, elem, 0);
 }
 
 static void
@@ -289,6 +356,7 @@ write_buffer_view_desc(struct hk_descriptor_set *set,
       view ? &view->apple9 : NULL, view ? view->apple9_texture : NULL,
       view ? view->apple9_pbe : NULL, view ? view->apple9_store : 0);
    write_desc(set, binding, elem, out, size);
+   hk_descriptor_set_note_image(set, binding, elem, 0);
 }
 
 static void
@@ -496,6 +564,16 @@ hk_UpdateDescriptorSets(VkDevice device, uint32_t descriptorWriteCount,
                } else {
                   memcpy(dst_map, src_map, copy_size);
                }
+               const struct hk_descriptor_set_binding_layout *src_bl =
+                  &src->layout->binding[src_b];
+               uint64_t src_token = 0;
+               if (hk_descriptor_type_tracks_image(src_bl->type)) {
+                  if (src->image_sync_ids && src_bl->image_track_idx != UINT16_MAX)
+                     src_token = p_atomic_read(&src->image_sync_ids[src_bl->image_track_idx]);
+                  else
+                     src_token = HK_IMAGE_SYNC_WILDCARD;
+               }
+               hk_descriptor_set_note_image(dst, dst_b, dst_elem, src_token);
                src_elem++;
                dst_elem++;
             }
@@ -526,6 +604,8 @@ hk_push_descriptor_set_update(struct hk_push_descriptor_set *push_set,
       .layout = layout,
       .size = push_set->size,
       .mapped_ptr = push_set->data,
+      .image_sync_ids = push_set->image_sync_ids,
+      .push_image_sync_overflow = &push_set->image_sync_overflow,
    };
 
    for (uint32_t w = 0; w < write_count; w++) {
@@ -762,14 +842,18 @@ hk_descriptor_set_create(struct hk_device *dev, struct hk_descriptor_pool *pool,
 {
    struct hk_descriptor_set *set;
 
-   uint32_t mem_size =
-      sizeof(struct hk_descriptor_set) +
+   uint32_t dyn_bytes =
       layout->vk.dynamic_descriptor_count * sizeof(struct hk_buffer_address);
+   uint32_t mem_size =
+      sizeof(struct hk_descriptor_set) + dyn_bytes +
+      layout->image_track_count * sizeof(uint64_t);
 
    set =
       vk_object_zalloc(&dev->vk, NULL, mem_size, VK_OBJECT_TYPE_DESCRIPTOR_SET);
    if (!set)
       return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+   if (layout->image_track_count > 0)
+      set->image_sync_ids = (uint64_t *)((char *)set->dynamic_buffers + dyn_bytes);
 
    set->size = layout->non_variable_descriptor_buffer_size;
 
@@ -1044,6 +1128,8 @@ hk_push_descriptor_set_update_template(
       .layout = layout,
       .size = push_set->size,
       .mapped_ptr = push_set->data,
+      .image_sync_ids = push_set->image_sync_ids,
+      .push_image_sync_overflow = &push_set->image_sync_overflow,
    };
    hk_descriptor_set_write_template(&tmp_set, template, data);
 }

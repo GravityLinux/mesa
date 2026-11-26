@@ -1044,10 +1044,14 @@ hk_image_init(struct hk_device *dev, struct hk_image *image,
    }
 
    bool any_compressed = false;
-   for (uint8_t plane = 0; plane < image->plane_count; plane++)
+   bool any_linear = pCreateInfo->tiling == VK_IMAGE_TILING_LINEAR;
+   for (uint8_t plane = 0; plane < image->plane_count; plane++) {
       any_compressed |= image->planes[plane].layout.compressed;
+      any_linear |= image->planes[plane].layout.tiling == AIL_TILING_LINEAR;
+   }
    const bool is_swapchain =
-      vk_find_struct_const(pCreateInfo->pNext, IMAGE_SWAPCHAIN_CREATE_INFO_KHR) != NULL;
+      vk_find_struct_const(pCreateInfo->pNext, IMAGE_SWAPCHAIN_CREATE_INFO_KHR) != NULL ||
+      vk_find_struct_const(pCreateInfo->pNext, WSI_IMAGE_CREATE_INFO_MESA) != NULL;
    image->feedback_track_cross_submit =
       any_compressed &&
       pCreateInfo->tiling == VK_IMAGE_TILING_OPTIMAL &&
@@ -1056,6 +1060,12 @@ hk_image_init(struct hk_device *dev, struct hk_image *image,
       !(pCreateInfo->flags & (VK_IMAGE_CREATE_SPARSE_BINDING_BIT |
                               VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT |
                               VK_IMAGE_CREATE_SPARSE_ALIASED_BIT));
+   image->has_unsafe_alias =
+      any_linear ||
+      image->vk.external_handle_types != 0 ||
+      is_swapchain ||
+      (pCreateInfo->flags & (VK_IMAGE_CREATE_ALIAS_BIT |
+                             VK_IMAGE_CREATE_SPARSE_BINDING_BIT)) != 0;
 
    return VK_SUCCESS;
 }
@@ -1184,6 +1194,7 @@ hk_CreateImage(VkDevice _device, const VkImageCreateInfo *pCreateInfo,
       vk_free2(&dev->vk.alloc, pAllocator, image);
       return result;
    }
+   image->sync_id = p_atomic_inc_return(&dev->next_image_sync_id);
 
    struct hk_image_capture_data replay_data;
    const struct hk_image_capture_data *replay = NULL;

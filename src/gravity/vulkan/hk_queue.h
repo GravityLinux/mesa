@@ -18,6 +18,13 @@ struct hk_cs;
 struct hk_device;
 struct vk_sync_wait;
 
+#define HK_QUEUE_MAX_PENDING_IMAGES 128
+
+struct hk_pending_image {
+   uint64_t sync_id;
+   uint64_t timeline;
+};
+
 struct hk_queue {
    struct vk_queue vk;
 #ifdef HK_GPU_BUSY_COUNTERS
@@ -36,6 +43,13 @@ struct hk_queue {
     * external, or linear) was submitted, and no later render's tiling has
     * waited for its completion since (hk_queue.c). */
    bool render_image_writer_pending;
+   /* Exact set of pending render-written VkImage sync IDs (when
+    * !pending_image_overflow and !render_writer_pending), plus whether any
+    * pending written image has has_unsafe_alias. */
+   bool pending_alias_image_written;
+   bool pending_image_overflow;
+   uint16_t pending_image_count;
+   struct hk_pending_image pending_images[HK_QUEUE_MAX_PENDING_IMAGES];
    /* An earlier CDM-only submit had external wait semaphores targeting stages
     * that may execute on VDM, and no later VDM has joined CDM since. */
    bool cdm_has_unjoined_wait;

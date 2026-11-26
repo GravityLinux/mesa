@@ -111,7 +111,26 @@ struct hk_image {
    uint32_t feedback_gpu_decompressions;
    uint64_t feedback_submitted_raw_mask;
    struct list_head feedback_raw_link;
+
+   /* Immutable per-device ID assigned in hk_CreateImage (0 -> conservative
+    * wildcard) and whether this image may alias another VkImage's memory
+    * (ALIAS_BIT, SPARSE_BINDING_BIT, external/swapchain, or linear). */
+   uint64_t sync_id;
+   bool has_unsafe_alias;
 };
+
+#define HK_IMAGE_SYNC_ALIAS_FLAG (1ull << 63)
+#define HK_IMAGE_SYNC_WILDCARD   UINT64_MAX
+#define HK_IMAGE_SYNC_ID_MASK    BITFIELD64_MASK(62)
+
+static inline uint64_t
+hk_image_sync_token(const struct hk_image *image)
+{
+   if (!image || !image->sync_id)
+      return HK_IMAGE_SYNC_WILDCARD;
+   return (image->sync_id & HK_IMAGE_SYNC_ID_MASK) |
+          (image->has_unsafe_alias ? HK_IMAGE_SYNC_ALIAS_FLAG : 0);
+}
 
 VK_DEFINE_NONDISP_HANDLE_CASTS(hk_image, vk.base, VkImage, VK_OBJECT_TYPE_IMAGE)
 

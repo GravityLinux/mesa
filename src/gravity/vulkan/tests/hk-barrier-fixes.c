@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 #include "../hk_buffer.h"
 #include "../hk_cmd_buffer.h"
+#include "../hk_descriptor_set_layout.h"
 #include "../hk_device.h"
 #include "../hk_event.h"
 #include "../hk_gpu_busy.h"
@@ -9,6 +10,7 @@
 #include "../hk_query_pool.h"
 #include "../hk_queue.h"
 #include "hk_entrypoints.h"
+#include "nir_builder.h"
 #include "query.h"
 #include "vk_drm_syncobj.h"
 
@@ -1822,6 +1824,7 @@ test_query_stats_overlap_and_tiling_watermark(void)
    dev->dev.ops.syncobj_transfer = mock_syncobj_transfer;
    dev->dev.params.features = DRM_ASAHI_FEATURE_FRAGMENT_BARRIER;
    dev->dev.params.max_commands_per_submission = 64;
+   vk_object_base_init(&dev->vk, &dev->vk.base, VK_OBJECT_TYPE_DEVICE);
 
    vk_object_base_init(&dev->vk, &queue->vk.base, VK_OBJECT_TYPE_QUEUE);
    hk_gpu_busy_init(queue);
@@ -2296,6 +2299,483 @@ test_query_stats_overlap_and_tiling_watermark(void)
    return 0;
 }
 
+static int
+test_per_image_tiling_deferral(void)
+{
+   struct hk_device *dev = calloc(1, sizeof(*dev));
+   struct hk_queue *queue = calloc(1, sizeof(*queue));
+   struct hk_cmd_buffer *cmd = calloc(1, sizeof(*cmd));
+   CHECK(dev && queue && cmd);
+
+   dev->dev.chip = AGX_CHIP_G16G;
+   dev->dev.fd = -1;
+   dev->dev.ops.submit = mock_submit;
+   dev->dev.ops.syncobj_transfer = mock_syncobj_transfer;
+   dev->dev.params.features = DRM_ASAHI_FEATURE_FRAGMENT_BARRIER;
+   dev->dev.params.max_commands_per_submission = 64;
+   vk_object_base_init(&dev->vk, &dev->vk.base, VK_OBJECT_TYPE_DEVICE);
+
+   vk_object_base_init(&dev->vk, &queue->vk.base, VK_OBJECT_TYPE_QUEUE);
+   hk_gpu_busy_init(queue);
+   hk_sync_init(&queue->sync);
+   queue->drm.id = 1;
+   queue->drm.syncobj = 99;
+
+   vk_object_base_init(&dev->vk, &cmd->vk.base, VK_OBJECT_TYPE_COMMAND_BUFFER);
+   cmd->sync_events = UTIL_DYNARRAY_INIT;
+   cmd->sync_remap = UTIL_DYNARRAY_INIT;
+   cmd->sync_first_event = UTIL_DYNARRAY_INIT;
+   list_inithead(&cmd->control_streams);
+
+   struct vk_command_buffer *cbs[1] = {&cmd->vk};
+   struct vk_queue_submit submit = {
+      .command_buffer_count = 1,
+      .command_buffers = cbs,
+   };
+   uint8_t buf[256] = {0};
+
+   /* Part 1: Exact VkImage sync_id matching in hk_defer_render_wait:
+    * - R1 writes RT 10 -> ALL_GRAPHICS -> R2 reads private heightmap 42:
+    *   DEFERRED (disjoint non-alias images).
+    * - R2 writes RT 20 -> ALL_GRAPHICS -> R3 reads RT 10 (still pending!):
+    *   NOT DEFERRED (true render-to-VS/TES dependency).
+    * - R3 writes swapchain/external 200 (alias=true) -> ALL_GRAPHICS ->
+    *   R4 reads private heightmap 42 (alias=false): DEFERRED!
+    * - R4 writes nothing -> ALL_GRAPHICS -> R5 reads aliased 201 (alias=true):
+    *   NOT DEFERRED (both pending writer 200 and reader 201 are alias-capable).
+    * - R5 writes RT 30 + merge_writes=true -> ALL_GRAPHICS ->
+    *   R6 reads private heightmap 42: NOT DEFERRED (FS storage write). */
+   struct hk_cs *r1 = add_test_cs(cmd, HK_CS_VDM, HK_SYNC_GRAPHICS, buf, sizeof(buf));
+   r1->image_store = true;
+   r1->written_image_ids[0] = 10;
+   r1->written_image_count = 1;
+   hk_cmd_sync_barrier(cmd, VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT,
+                       VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT,
+                       VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+                       VK_ACCESS_2_SHADER_READ_BIT);
+
+   struct hk_cs *r2 = add_test_cs(cmd, HK_CS_VDM, HK_SYNC_GRAPHICS, buf, sizeof(buf));
+   r2->pre_raster_reads = HK_READS_IMAGES;
+   r2->pre_raster_images_tracked = true;
+   r2->pre_raster_image_ids[0] = 42;
+   r2->pre_raster_image_count = 1;
+   r2->image_store = true;
+   r2->written_image_ids[0] = 20;
+   r2->written_image_count = 1;
+   hk_cmd_sync_barrier(cmd, VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT,
+                       VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT,
+                       VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+                       VK_ACCESS_2_SHADER_READ_BIT);
+
+   struct hk_cs *r3 = add_test_cs(cmd, HK_CS_VDM, HK_SYNC_GRAPHICS, buf, sizeof(buf));
+   r3->pre_raster_reads = HK_READS_IMAGES;
+   r3->pre_raster_images_tracked = true;
+   r3->pre_raster_image_ids[0] = 10;
+   r3->pre_raster_image_count = 1;
+   r3->image_store = true;
+   r3->written_image_ids[0] = 200;
+   r3->written_image_count = 1;
+   r3->written_image_alias = true;
+   hk_cmd_sync_barrier(cmd, VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT,
+                       VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT,
+                       VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+                       VK_ACCESS_2_SHADER_READ_BIT);
+
+   struct hk_cs *r4 = add_test_cs(cmd, HK_CS_VDM, HK_SYNC_GRAPHICS, buf, sizeof(buf));
+   r4->pre_raster_reads = HK_READS_IMAGES;
+   r4->pre_raster_images_tracked = true;
+   r4->pre_raster_image_ids[0] = 42;
+   r4->pre_raster_image_count = 1;
+   hk_cmd_sync_barrier(cmd, VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT,
+                       VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT,
+                       VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+                       VK_ACCESS_2_SHADER_READ_BIT);
+
+   struct hk_cs *r5 = add_test_cs(cmd, HK_CS_VDM, HK_SYNC_GRAPHICS, buf, sizeof(buf));
+   r5->pre_raster_reads = HK_READS_IMAGES;
+   r5->pre_raster_images_tracked = true;
+   r5->pre_raster_image_ids[0] = 201;
+   r5->pre_raster_image_count = 1;
+   r5->pre_raster_reads_alias_image = true;
+   r5->image_store = true;
+   r5->written_image_ids[0] = 30;
+   r5->written_image_count = 1;
+   r5->merge_writes = true;
+   hk_cmd_sync_barrier(cmd, VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT,
+                       VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT,
+                       VK_ACCESS_2_SHADER_WRITE_BIT,
+                       VK_ACCESS_2_SHADER_READ_BIT);
+
+   struct hk_cs *r6 = add_test_cs(cmd, HK_CS_VDM, HK_SYNC_GRAPHICS, buf, sizeof(buf));
+   r6->pre_raster_reads = HK_READS_IMAGES;
+   r6->pre_raster_images_tracked = true;
+   r6->pre_raster_image_ids[0] = 42;
+   r6->pre_raster_image_count = 1;
+
+   mock_slice_count = 0;
+   CHECK(hk_queue_submit(&queue->vk, &submit) == VK_SUCCESS);
+   CHECK(mock_slice_count == 1 && mock_slices[0].cmd_count == 6);
+   /* R2 defers (42 != 10). */
+   CHECK(mock_slices[0].cmds[1].render_flags &
+         DRM_ASAHI_RENDER_VDM_BARRIER_FRAGMENT);
+   /* R3 waits non-deferred (10 in {10, 20}). */
+   CHECK(!(mock_slices[0].cmds[2].render_flags &
+           DRM_ASAHI_RENDER_VDM_BARRIER_FRAGMENT));
+   /* R4 defers (42 is private, 200 is external/alias). */
+   CHECK(mock_slices[0].cmds[3].render_flags &
+         DRM_ASAHI_RENDER_VDM_BARRIER_FRAGMENT);
+   /* R5 waits non-deferred (both 200 and 201 are alias-capable). */
+   CHECK(!(mock_slices[0].cmds[4].render_flags &
+           DRM_ASAHI_RENDER_VDM_BARRIER_FRAGMENT));
+   /* R6 waits non-deferred (R5 had merge_writes=true). */
+   CHECK(!(mock_slices[0].cmds[5].render_flags &
+           DRM_ASAHI_RENDER_VDM_BARRIER_FRAGMENT));
+
+   /* Part 2: End-to-end NIR binding extraction + descriptor set & push
+    * descriptor tracking + hk_apple9_prepare_draw_ex:
+    * Shared descriptor set 0 has binding 0 (TES heightmap, id=42), binding 1
+    * (FS shadow map, id=10), binding 2 (UAB binding). */
+   struct {
+      struct hk_descriptor_set_layout base;
+      struct hk_descriptor_set_binding_layout extra[3];
+   } layout_storage = {0};
+   struct hk_descriptor_set_layout *layout = &layout_storage.base;
+   vk_object_base_init(&dev->vk, &layout->vk.base,
+                       VK_OBJECT_TYPE_DESCRIPTOR_SET_LAYOUT);
+   layout->binding_count = 3;
+   layout->image_track_count = 2;
+   layout->non_variable_descriptor_buffer_size = 3 * sizeof(struct hk_apple9_image_part);
+   layout->binding[0] = (struct hk_descriptor_set_binding_layout){
+      .type = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+      .array_size = 1,
+      .offset = 0,
+      .stride = sizeof(struct hk_apple9_image_part),
+      .image_track_idx = 0,
+   };
+   layout->binding[1] = (struct hk_descriptor_set_binding_layout){
+      .type = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+      .array_size = 1,
+      .offset = sizeof(struct hk_apple9_image_part),
+      .stride = sizeof(struct hk_apple9_image_part),
+      .image_track_idx = 1,
+   };
+   layout->binding[2] = (struct hk_descriptor_set_binding_layout){
+      .type = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+      .flags = VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT,
+      .array_size = 1,
+      .offset = 2 * sizeof(struct hk_apple9_image_part),
+      .stride = sizeof(struct hk_apple9_image_part),
+      .image_track_idx = UINT16_MAX,
+   };
+
+   /* Build a minimal NIR shader sampling ONLY binding 0 in set 0. */
+   const nir_shader_compiler_options nir_opts = {0};
+   nir_builder nb = nir_builder_init_simple_shader(MESA_SHADER_TESS_EVAL,
+                                                   &nir_opts, "tes_heightmap");
+   nir_def *handle0 =
+      nir_bindless_image_agx(&nb, nir_imm_int(&nb, 0), .desc_set = 0);
+   nir_tex_instr *tex = nir_tex_instr_create(nb.shader, 2);
+   tex->op = nir_texop_tex;
+   tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+   tex->coord_components = 2;
+   tex->dest_type = nir_type_float32;
+   tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord,
+                                     nir_imm_vec2(&nb, 0.5f, 0.5f));
+   tex->src[1] = nir_tex_src_for_ssa(nir_tex_src_texture_handle, handle0);
+   nir_def_init(&tex->instr, &tex->def, 4, 32);
+   nir_builder_instr_insert(&nb, &tex->instr);
+
+   struct vk_descriptor_set_layout *set_layouts[1] = {&layout->vk};
+   struct hk_api_shader tes_sh = {0};
+   tes_sh.pre_raster_reads = hk_nir_pre_raster_reads(nb.shader);
+   hk_nir_pre_raster_image_bindings(nb.shader, 1, set_layouts,
+                                    &tes_sh.pre_raster_images);
+   CHECK(tes_sh.pre_raster_reads == HK_READS_IMAGES);
+   CHECK(!tes_sh.pre_raster_images.overflow);
+   CHECK(tes_sh.pre_raster_images.bindings[0] == BITFIELD64_BIT(0));
+   ralloc_free(nb.shader);
+
+   struct hk_image img_rt = {.sync_id = 10, .has_unsafe_alias = false};
+   struct hk_image img_hmap = {.sync_id = 42, .has_unsafe_alias = false};
+   struct hk_image_view view_rt = {.vk = {.image = &img_rt.vk}, .plane_count = 1};
+   struct hk_image_view view_hmap = {.vk = {.image = &img_hmap.vk}, .plane_count = 1};
+   vk_object_base_init(&dev->vk, &view_rt.vk.base, VK_OBJECT_TYPE_IMAGE_VIEW);
+   vk_object_base_init(&dev->vk, &view_hmap.vk.base, VK_OBJECT_TYPE_IMAGE_VIEW);
+
+   uint8_t set_mem[3 * sizeof(struct hk_apple9_image_part)] = {0};
+   uint64_t set_track[2] = {0, 0};
+   struct hk_descriptor_set dset = {
+      .layout = layout,
+      .mapped_ptr = set_mem,
+      .size = sizeof(set_mem),
+      .image_sync_ids = set_track,
+   };
+   vk_object_base_init(&dev->vk, &dset.base, VK_OBJECT_TYPE_DESCRIPTOR_SET);
+
+   /* Write heightmap (42) to binding 0 and RT (10) to binding 1. */
+   const VkDescriptorImageInfo info_hmap = {
+      .imageView = hk_image_view_to_handle(&view_hmap),
+   };
+   const VkDescriptorImageInfo info_rt = {
+      .imageView = hk_image_view_to_handle(&view_rt),
+   };
+   const VkWriteDescriptorSet writes[2] = {
+      {
+         .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+         .dstSet = hk_descriptor_set_to_handle(&dset),
+         .dstBinding = 0,
+         .descriptorCount = 1,
+         .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+         .pImageInfo = &info_hmap,
+      },
+      {
+         .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+         .dstSet = hk_descriptor_set_to_handle(&dset),
+         .dstBinding = 1,
+         .descriptorCount = 1,
+         .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+         .pImageInfo = &info_rt,
+      },
+   };
+   hk_UpdateDescriptorSets(hk_device_to_handle(dev), 2, writes, 0, NULL);
+   CHECK(set_track[0] == 42 && set_track[1] == 10);
+
+   /* Draw using dset: only binding 0 (42) is read by TES, NOT binding 1 (10)! */
+   struct hk_cs *draw_cs = calloc(1, sizeof(*draw_cs));
+   CHECK(draw_cs);
+   draw_cs->type = HK_CS_VDM;
+   cmd->current_cs.gfx = draw_cs;
+   cmd->state.gfx.shaders[MESA_SHADER_TESS_EVAL] = &tes_sh;
+   cmd->state.gfx.descriptors.sets[0] = &dset;
+   cmd->state.gfx.descriptors.descriptor_buffer_sets = 0;
+   cmd->state.gfx.descriptors.push_bound_sets = 0;
+   CHECK(hk_apple9_prepare_draw_ex(cmd, false, true, true));
+   CHECK(draw_cs->pre_raster_images_tracked);
+   CHECK(!draw_cs->pre_raster_image_wildcard);
+   CHECK(draw_cs->pre_raster_image_count == 1 &&
+         draw_cs->pre_raster_image_ids[0] == 42);
+   hk_cs_destroy(draw_cs);
+
+   /* Overwrite binding 0 with RT (10) -> single-element overwrite updates slot! */
+   const VkWriteDescriptorSet write_rt0 = {
+      .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+      .dstSet = hk_descriptor_set_to_handle(&dset),
+      .dstBinding = 0,
+      .descriptorCount = 1,
+      .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+      .pImageInfo = &info_rt,
+   };
+   hk_UpdateDescriptorSets(hk_device_to_handle(dev), 1, &write_rt0, 0, NULL);
+   CHECK(set_track[0] == 10);
+
+   draw_cs = calloc(1, sizeof(*draw_cs));
+   CHECK(draw_cs);
+   draw_cs->type = HK_CS_VDM;
+   cmd->current_cs.gfx = draw_cs;
+   CHECK(hk_apple9_prepare_draw_ex(cmd, false, true, true));
+   CHECK(draw_cs->pre_raster_images_tracked && !draw_cs->pre_raster_image_wildcard);
+   CHECK(draw_cs->pre_raster_image_count == 1 &&
+         draw_cs->pre_raster_image_ids[0] == 10);
+   hk_cs_destroy(draw_cs);
+
+   /* Push descriptor set: heightmap (42) in binding 0, RT (10) in binding 1. */
+   struct hk_push_descriptor_set *push = calloc(1, sizeof(*push));
+   CHECK(push);
+   const VkWriteDescriptorSet push_writes[2] = {
+      {
+         .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+         .dstBinding = 0,
+         .descriptorCount = 1,
+         .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+         .pImageInfo = &info_hmap,
+      },
+      {
+         .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+         .dstBinding = 1,
+         .descriptorCount = 1,
+         .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+         .pImageInfo = &info_rt,
+      },
+   };
+   hk_push_descriptor_set_update(push, layout, 2, push_writes);
+   cmd->state.gfx.descriptors.sets[0] = NULL;
+   cmd->state.gfx.descriptors.push[0] = push;
+   cmd->state.gfx.descriptors.push_bound_sets = BITFIELD_BIT(0);
+   draw_cs = calloc(1, sizeof(*draw_cs));
+   CHECK(draw_cs);
+   draw_cs->type = HK_CS_VDM;
+   cmd->current_cs.gfx = draw_cs;
+   CHECK(hk_apple9_prepare_draw_ex(cmd, false, true, true));
+   CHECK(draw_cs->pre_raster_images_tracked && !draw_cs->pre_raster_image_wildcard);
+   CHECK(draw_cs->pre_raster_image_count == 1 &&
+         draw_cs->pre_raster_image_ids[0] == 42);
+   hk_cs_destroy(draw_cs);
+
+   /* UAB binding (binding 2) -> conservative wildcard. */
+   tes_sh.pre_raster_images.bindings[0] = BITFIELD64_BIT(2);
+   cmd->state.gfx.descriptors.sets[0] = &dset;
+   cmd->state.gfx.descriptors.push_bound_sets = 0;
+   draw_cs = calloc(1, sizeof(*draw_cs));
+   CHECK(draw_cs);
+   draw_cs->type = HK_CS_VDM;
+   cmd->current_cs.gfx = draw_cs;
+   CHECK(hk_apple9_prepare_draw_ex(cmd, false, true, true));
+   CHECK(draw_cs->pre_raster_image_wildcard);
+   hk_cs_destroy(draw_cs);
+
+   /* Descriptor buffer -> conservative wildcard. */
+   tes_sh.pre_raster_images.bindings[0] = BITFIELD64_BIT(0);
+   cmd->state.gfx.descriptors.sets[0] = NULL;
+   cmd->state.gfx.descriptors.descriptor_buffer_sets = BITFIELD_BIT(0);
+   draw_cs = calloc(1, sizeof(*draw_cs));
+   CHECK(draw_cs);
+   draw_cs->type = HK_CS_VDM;
+   cmd->current_cs.gfx = draw_cs;
+   CHECK(hk_apple9_prepare_draw_ex(cmd, false, true, true));
+   CHECK(draw_cs->pre_raster_image_wildcard);
+   hk_cs_destroy(draw_cs);
+
+   /* vkCopyDescriptorSets propagates tracked image sync tokens, and array
+    * bindings (array_size > 1) merge distinct images to wildcard. */
+   struct {
+      struct hk_descriptor_set_layout base;
+      struct hk_descriptor_set_binding_layout extra[2];
+   } arr_layout_storage = {0};
+   struct hk_descriptor_set_layout *arr_layout = &arr_layout_storage.base;
+   vk_object_base_init(&dev->vk, &arr_layout->vk.base,
+                       VK_OBJECT_TYPE_DESCRIPTOR_SET_LAYOUT);
+   arr_layout->binding_count = 2;
+   arr_layout->image_track_count = 2;
+   arr_layout->non_variable_descriptor_buffer_size =
+      3 * sizeof(struct hk_apple9_image_part);
+   arr_layout->binding[0] = (struct hk_descriptor_set_binding_layout){
+      .type = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+      .array_size = 1,
+      .offset = 0,
+      .stride = sizeof(struct hk_apple9_image_part),
+      .image_track_idx = 0,
+   };
+   arr_layout->binding[1] = (struct hk_descriptor_set_binding_layout){
+      .type = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+      .array_size = 2,
+      .offset = sizeof(struct hk_apple9_image_part),
+      .stride = sizeof(struct hk_apple9_image_part),
+      .image_track_idx = 1,
+   };
+   uint8_t arr_mem[3 * sizeof(struct hk_apple9_image_part)] = {0};
+   uint64_t arr_track[2] = {0, 0};
+   struct hk_descriptor_set arr_set = {
+      .layout = arr_layout,
+      .mapped_ptr = arr_mem,
+      .size = sizeof(arr_mem),
+      .image_sync_ids = arr_track,
+   };
+   vk_object_base_init(&dev->vk, &arr_set.base, VK_OBJECT_TYPE_DESCRIPTOR_SET);
+   const VkCopyDescriptorSet copy_desc = {
+      .sType = VK_STRUCTURE_TYPE_COPY_DESCRIPTOR_SET,
+      .srcSet = hk_descriptor_set_to_handle(&dset),
+      .srcBinding = 0,
+      .dstSet = hk_descriptor_set_to_handle(&arr_set),
+      .dstBinding = 0,
+      .descriptorCount = 1,
+   };
+   hk_UpdateDescriptorSets(hk_device_to_handle(dev), 0, NULL, 1, &copy_desc);
+   CHECK(arr_track[0] == 10);
+
+   /* Array binding: writing two distinct images merges to wildcard. */
+   const VkDescriptorImageInfo arr_infos[2] = {info_hmap, info_rt};
+   const VkWriteDescriptorSet arr_write = {
+      .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+      .dstSet = hk_descriptor_set_to_handle(&arr_set),
+      .dstBinding = 1,
+      .descriptorCount = 2,
+      .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+      .pImageInfo = arr_infos,
+   };
+   hk_UpdateDescriptorSets(hk_device_to_handle(dev), 1, &arr_write, 0, NULL);
+   CHECK(arr_track[1] == HK_IMAGE_SYNC_WILDCARD);
+   vk_object_base_finish(&arr_set.base);
+   vk_object_base_finish(&arr_layout->vk.base);
+
+   /* Part 3: Verify pending-ID saturation (> HK_QUEUE_MAX_PENDING_IMAGES) sets
+    * overflow and failed submit rolls back queue rw state. */
+   list_for_each_entry_safe(struct hk_cs, cs, &cmd->control_streams, node) {
+      list_del(&cs->node);
+      hk_cs_destroy(cs);
+   }
+   util_dynarray_clear(&cmd->sync_events);
+   util_dynarray_clear(&cmd->sync_remap);
+   util_dynarray_clear(&cmd->sync_first_event);
+   hk_sync_init(&queue->sync);
+   queue->render_writer_pending = false;
+   queue->render_image_writer_pending = false;
+   queue->pending_image_count = 0;
+   queue->pending_image_overflow = false;
+
+   /* Populate 128 distinct pending images via 16 renders x 8 images each, then
+    * add a 129th -> pending_image_overflow must become true. */
+   for (unsigned r = 0; r < 16; ++r) {
+      struct hk_cs *w = add_test_cs(cmd, HK_CS_VDM, HK_SYNC_GRAPHICS, buf, sizeof(buf));
+      w->image_store = true;
+      w->written_image_count = 8;
+      for (unsigned k = 0; k < 8; ++k)
+         w->written_image_ids[k] = 1000 + r * 8 + k;
+   }
+   mock_slice_count = 0;
+   CHECK(hk_queue_submit(&queue->vk, &submit) == VK_SUCCESS);
+   CHECK(queue->pending_image_count == HK_QUEUE_MAX_PENDING_IMAGES);
+   CHECK(!queue->pending_image_overflow);
+
+   list_for_each_entry_safe(struct hk_cs, cs, &cmd->control_streams, node) {
+      list_del(&cs->node);
+      hk_cs_destroy(cs);
+   }
+   util_dynarray_clear(&cmd->sync_events);
+   util_dynarray_clear(&cmd->sync_remap);
+   util_dynarray_clear(&cmd->sync_first_event);
+   struct hk_cs *w129 = add_test_cs(cmd, HK_CS_VDM, HK_SYNC_GRAPHICS, buf, sizeof(buf));
+   w129->image_store = true;
+   w129->written_image_count = 1;
+   w129->written_image_ids[0] = 9999;
+   mock_slice_count = 0;
+   CHECK(hk_queue_submit(&queue->vk, &submit) == VK_SUCCESS);
+   CHECK(queue->pending_image_overflow);
+
+   /* Failed submit must NOT mutate queue->pending_image_overflow or count. */
+   queue->pending_image_overflow = false;
+   queue->pending_image_count = 1;
+   queue->pending_images[0] = (struct hk_pending_image){.sync_id = 10, .timeline = 1};
+   queue->render_image_writer_pending = true;
+   dev->dev.ops.submit = mock_submit_fail;
+   mock_slice_count = 0;
+   CHECK(hk_queue_submit(&queue->vk, &submit) == VK_ERROR_DEVICE_LOST);
+   CHECK(queue->pending_image_count == 1 && queue->pending_images[0].sync_id == 10);
+   CHECK(!queue->pending_image_overflow);
+   dev->dev.ops.submit = mock_submit;
+
+   cmd->current_cs.gfx = NULL;
+   free(push);
+   vk_object_base_finish(&dset.base);
+   vk_object_base_finish(&view_hmap.vk.base);
+   vk_object_base_finish(&view_rt.vk.base);
+   vk_object_base_finish(&layout->vk.base);
+
+   list_for_each_entry_safe(struct hk_cs, cs, &cmd->control_streams, node) {
+      list_del(&cs->node);
+      hk_cs_destroy(cs);
+   }
+   util_dynarray_fini(&cmd->sync_events);
+   util_dynarray_fini(&cmd->sync_remap);
+   util_dynarray_fini(&cmd->sync_first_event);
+   vk_object_base_finish(&cmd->vk.base);
+   hk_gpu_busy_finish(queue);
+   vk_object_base_finish(&queue->vk.base);
+   free(cmd);
+   free(queue);
+   free(dev);
+   return 0;
+}
+
 int
 main(void)
 {
@@ -2320,6 +2800,8 @@ main(void)
    if (test_cross_submit_overlap_and_image_writer_tracking())
       return 1;
    if (test_query_stats_overlap_and_tiling_watermark())
+      return 1;
+   if (test_per_image_tiling_deferral())
       return 1;
    puts("PASS barrier-vk Commits 1-3: all barrier, batching, sync_fallback, scope, in-pass, event, and sync-review checks");
    return 0;

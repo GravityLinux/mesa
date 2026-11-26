@@ -574,6 +574,7 @@ hk_apple9_compile_compute(struct hk_device *dev,
       return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
    }
    obj->pre_raster_reads = HK_READS_UNKNOWN;
+   obj->pre_raster_images.overflow = true;
    obj->reads_draw_id = hk_nir_reads_draw_id(nir);
    obj->push_constant_mask = hk_nir_push_constant_mask(nir);
    struct hk_shader *shader = hk_only_variant(obj);
@@ -3086,6 +3087,11 @@ hk_apple9_compile_graphics_path(struct hk_device *dev, uint32_t count,
          nir_shader *nir = infos[i].nir;
          obj->writes_memory = nir->info.writes_memory;
          obj->pre_raster_reads = hk_nir_pre_raster_reads(nir);
+         if (stage != MESA_SHADER_FRAGMENT && stage != MESA_SHADER_COMPUTE) {
+            hk_nir_pre_raster_image_bindings(nir, infos[i].set_layout_count,
+                                             infos[i].set_layouts,
+                                             &obj->pre_raster_images);
+         }
          obj->reads_draw_id = hk_nir_reads_draw_id(nir);
          obj->push_constant_mask = hk_nir_push_constant_mask(nir);
 #ifndef NDEBUG
@@ -3308,6 +3314,10 @@ hk_apple9_compile_graphics_path(struct hk_device *dev, uint32_t count,
                                         fused_tcs_obj->reads_draw_id;
                   obj->pre_raster_reads |= fused_vs_obj->pre_raster_reads |
                                            fused_tcs_obj->pre_raster_reads;
+                  hk_pre_raster_image_bindings_merge(
+                     &obj->pre_raster_images, &fused_vs_obj->pre_raster_images);
+                  hk_pre_raster_image_bindings_merge(
+                     &obj->pre_raster_images, &fused_tcs_obj->pre_raster_images);
                   unsigned merged_sets = MAX3(
                      shader->info.set_count,
                      fused_vs_obj->variants[0].info.set_count,
@@ -3418,6 +3428,9 @@ hk_apple9_compile_graphics_path(struct hk_device *dev, uint32_t count,
                      obj->push_constant_mask |= fused_vs_obj->push_constant_mask;
                      obj->reads_draw_id |= fused_vs_obj->reads_draw_id;
                      obj->pre_raster_reads |= fused_vs_obj->pre_raster_reads;
+                     hk_pre_raster_image_bindings_merge(
+                        &obj->pre_raster_images,
+                        &fused_vs_obj->pre_raster_images);
                      hk_native_producer_main(obj)->info.set_count = MAX2(
                         shader->info.set_count,
                         fused_vs_obj->variants[0].info.set_count);
@@ -3494,6 +3507,7 @@ hk_apple9_compile_graphics_path(struct hk_device *dev, uint32_t count,
                }
                pp_obj->writes_memory = obj->writes_memory;
                pp_obj->pre_raster_reads = obj->pre_raster_reads;
+               pp_obj->pre_raster_images = obj->pre_raster_images;
                pp_obj->reads_draw_id = obj->reads_draw_id;
                pp_obj->push_constant_mask = obj->push_constant_mask;
                pp_obj->variants[0].info.set_count = shader->info.set_count;
@@ -4378,6 +4392,7 @@ hk_apple9_compile_internal_mesh_rast(struct hk_device *dev, nir_shader *nir,
 #endif
    }
    obj->pre_raster_reads = HK_READS_INTERNAL;
+   obj->pre_raster_images.overflow = true;
 
    struct hk_shader *rast = &obj->variants[HK_VS_VARIANT_HW];
    hk_apple9_lower_prerast_sysvals(nir, MESA_SHADER_VERTEX);

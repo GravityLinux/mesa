@@ -202,6 +202,10 @@ struct hk_device {
    /* Active sparse residency / RO-shadow / sparse-rebind aliases requiring a
     * full CDM flush (0x600fffff) rather than G16G's 0x60000170 drain. */
    uint32_t sparse_cdm_full_flush_count;
+
+   /* Monotonic per-device VkImage ID for render-write / pre-raster-read
+    * hazard tracking in hk_queue.c (starts at 1; 0 means untracked). */
+   uint64_t next_image_sync_id;
 };
 
 VK_DEFINE_HANDLE_CASTS(hk_device, vk.base, VkDevice, VK_OBJECT_TYPE_DEVICE)

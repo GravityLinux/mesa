@@ -29,6 +29,21 @@ binding_has_immutable_samplers(const VkDescriptorSetLayoutBinding *binding)
    }
 }
 
+static bool
+binding_tracks_image_sync(VkDescriptorType type)
+{
+   switch (type) {
+   case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER:
+   case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:
+   case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:
+   case VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT:
+   case VK_DESCRIPTOR_TYPE_MUTABLE_EXT:
+      return true;
+   default:
+      return false;
+   }
+}
+
 void
 hk_descriptor_stride_align_for_type(
    const struct hk_physical_device *pdev, VkDescriptorType type,
@@ -226,7 +241,10 @@ hk_CreateDescriptorSetLayout(VkDevice device,
 
    uint64_t buffer_size = 0;
    uint64_t dynamic_buffer_count = 0;
+   uint32_t image_track_count = 0;
    for (uint32_t b = 0; b < num_bindings; b++) {
+      layout->binding[b].image_track_idx = UINT16_MAX;
+
       /* We stashed the pCreateInfo->pBindings[] index (plus one) in the
        * immutable_samplers pointer.  Check for NULL (empty binding) and then
        * reset it and compute the index.
@@ -248,6 +266,14 @@ hk_CreateDescriptorSetLayout(VkDevice device,
       if (binding_flags_info && binding_flags_info->bindingCount > 0) {
          assert(binding_flags_info->bindingCount == pCreateInfo->bindingCount);
          layout->binding[b].flags = binding_flags_info->pBindingFlags[info_idx];
+      }
+
+      if (binding_tracks_image_sync(binding->descriptorType) &&
+          !(layout->binding[b].flags &
+            (VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT |
+             VK_DESCRIPTOR_BINDING_UPDATE_UNUSED_WHILE_PENDING_BIT)) &&
+          image_track_count < UINT16_MAX) {
+         layout->binding[b].image_track_idx = image_track_count++;
       }
 
       layout->binding[b].array_size = binding->descriptorCount;
@@ -323,6 +349,7 @@ hk_CreateDescriptorSetLayout(VkDevice device,
    layout->non_variable_descriptor_buffer_size = buffer_size;
    layout->descriptor_buffer = descriptor_buffer;
    layout->vk.dynamic_descriptor_count = dynamic_buffer_count;
+   layout->image_track_count = image_track_count;
 
    struct mesa_blake3 blake3_ctx;
    _mesa_blake3_init(&blake3_ctx);

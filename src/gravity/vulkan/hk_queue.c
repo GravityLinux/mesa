@@ -1116,8 +1116,119 @@ hk_tiling_stat(enum hk_tiling_class cls, bool meta)
               meta_kept);
 }
 
+struct hk_queue_rw_state {
+   bool render_writer_pending;
+   bool render_image_writer_pending;
+   bool pending_alias_image_written;
+   bool pending_image_overflow;
+   uint16_t pending_image_count;
+   struct hk_pending_image pending_images[HK_QUEUE_MAX_PENDING_IMAGES];
+};
+
+static void
+hk_queue_load_rw(const struct hk_queue *queue, struct hk_queue_rw_state *rw)
+{
+   rw->render_writer_pending = queue->render_writer_pending;
+   rw->render_image_writer_pending = queue->render_image_writer_pending;
+   if (!rw->render_image_writer_pending) {
+      rw->pending_alias_image_written = false;
+      rw->pending_image_overflow = false;
+      rw->pending_image_count = 0;
+      return;
+   }
+   rw->pending_alias_image_written = queue->pending_alias_image_written;
+   rw->pending_image_overflow = queue->pending_image_overflow;
+   rw->pending_image_count =
+      MIN2(queue->pending_image_count, HK_QUEUE_MAX_PENDING_IMAGES);
+   if (rw->pending_image_count) {
+      memcpy(rw->pending_images, queue->pending_images,
+             rw->pending_image_count * sizeof(*rw->pending_images));
+   }
+}
+
+static void
+hk_queue_store_rw(struct hk_queue *queue, const struct hk_queue_rw_state *rw)
+{
+   queue->render_writer_pending = rw->render_writer_pending;
+   queue->render_image_writer_pending = rw->render_image_writer_pending;
+   queue->pending_alias_image_written = rw->pending_alias_image_written;
+   queue->pending_image_overflow = rw->pending_image_overflow;
+   queue->pending_image_count = rw->pending_image_count;
+   if (rw->pending_image_count) {
+      memcpy(queue->pending_images, rw->pending_images,
+             rw->pending_image_count * sizeof(*rw->pending_images));
+   }
+}
+
+static void
+hk_queue_add_pending_image(struct hk_device *dev, struct hk_queue *queue,
+                           struct hk_queue_rw_state *rw, uint64_t sync_id,
+                           uint64_t timeline)
+{
+   if (rw->pending_image_overflow)
+      return;
+   for (unsigned i = 0; i < rw->pending_image_count; ++i) {
+      if (rw->pending_images[i].sync_id == sync_id) {
+         rw->pending_images[i].timeline = timeline;
+         return;
+      }
+   }
+   if (rw->pending_image_count == HK_QUEUE_MAX_PENDING_IMAGES &&
+       dev->dev.fd >= 0) {
+      uint64_t completed = 0;
+      if (drmSyncobjQuery(dev->dev.fd, &queue->drm.syncobj, &completed, 1) == 0 &&
+          completed > 0) {
+         uint16_t out = 0;
+         for (unsigned i = 0; i < rw->pending_image_count; ++i) {
+            if (rw->pending_images[i].timeline > completed)
+               rw->pending_images[out++] = rw->pending_images[i];
+         }
+         rw->pending_image_count = out;
+      }
+   }
+   if (rw->pending_image_count < HK_QUEUE_MAX_PENDING_IMAGES) {
+      rw->pending_images[rw->pending_image_count++] = (struct hk_pending_image){
+         .sync_id = sync_id,
+         .timeline = timeline,
+      };
+   } else {
+      rw->pending_image_overflow = true;
+   }
+}
+
 static bool
-hk_defer_render_wait(struct hk_device *dev, struct hk_queue *queue,
+hk_cs_reads_pending_render_image(const struct hk_queue_rw_state *rw,
+                                 const struct hk_cs *cs)
+{
+   if (!rw->render_image_writer_pending)
+      return false;
+   /* A pending shader memory/storage-image/linear writer can target any
+    * image, including non-attachment textures. */
+   if (rw->render_writer_pending)
+      return true;
+   /* Untracked or wildcard pre-raster reads (UAB, descriptor buffers, dynamic
+    * descriptor indexing, overflow, or synthetic unit tests) stay conservative. */
+   if (!cs->pre_raster_images_tracked || cs->pre_raster_image_wildcard)
+      return true;
+   /* Overflowed or wildcard pending render-target writers may match any read. */
+   if (rw->pending_image_overflow)
+      return true;
+   /* When both a pending writer and this reader touch alias/external/sparse/
+    * linear images, distinct VkImage handles may alias the same memory. */
+   if (cs->pre_raster_reads_alias_image && rw->pending_alias_image_written)
+      return true;
+   for (unsigned i = 0; i < cs->pre_raster_image_count; ++i) {
+      uint64_t id = cs->pre_raster_image_ids[i];
+      for (unsigned j = 0; j < rw->pending_image_count; ++j) {
+         if (rw->pending_images[j].sync_id == id)
+            return true;
+      }
+   }
+   return false;
+}
+
+static bool
+hk_defer_render_wait(struct hk_device *dev, const struct hk_queue_rw_state *rw,
                      const struct hk_cs *cs, const struct hk_sync_stream *s,
                      uint32_t vdm_tiling_waited_vdm)
 {
@@ -1137,9 +1248,9 @@ hk_defer_render_wait(struct hk_device *dev, struct hk_queue *queue,
       : (cs->pre_raster_reads & HK_READS_UNKNOWN)          ? HK_TILING_UNKNOWN
       : cs->pre_raster_writes                              ? HK_TILING_WRITER
       : ((cs->pre_raster_reads & HK_READS_IMAGES) &&
-         queue->render_image_writer_pending)               ? HK_TILING_IMAGES
+         hk_cs_reads_pending_render_image(rw, cs))         ? HK_TILING_IMAGES
       : ((cs->pre_raster_reads & HK_READS_BUFFERS) &&
-         queue->render_writer_pending)                     ? HK_TILING_WRITER
+         rw->render_writer_pending)                        ? HK_TILING_WRITER
                                                            : HK_TILING_ELIDED;
    hk_tiling_stat(cls, cs->pre_raster_reads & HK_READS_META);
    return cls == HK_TILING_FRAGMENT_ONLY || cls == HK_TILING_ELIDED;
@@ -1150,18 +1261,36 @@ hk_defer_render_wait(struct hk_device *dev, struct hk_queue *queue,
  * starts after every earlier render completed, since the render lane runs in
  * order. */
 static void
-hk_track_render_writes(struct hk_queue *queue, const struct hk_cs *cs,
-                       const struct hk_sync_stream *s, bool deferred)
+hk_track_render_writes(struct hk_device *dev, struct hk_queue *queue,
+                       struct hk_queue_rw_state *rw, const struct hk_cs *cs,
+                       const struct hk_sync_stream *s, bool deferred,
+                       uint64_t submit_timeline)
 {
    if (!deferred && s->wait.engine[HK_SYNC_RENDER] != HK_SYNC_NONE &&
        s->wait.engine[HK_SYNC_RENDER] + 1 == s->index) {
-      queue->render_writer_pending = false;
-      queue->render_image_writer_pending = false;
+      rw->render_writer_pending = false;
+      rw->render_image_writer_pending = false;
+      rw->pending_alias_image_written = false;
+      rw->pending_image_overflow = false;
+      rw->pending_image_count = 0;
    }
-   if (cs->merge_writes || cs->linear_store)
-      queue->render_writer_pending = true;
-   if (cs->merge_writes || cs->linear_store || cs->image_store)
-      queue->render_image_writer_pending = true;
+   if (cs->merge_writes || cs->linear_store) {
+      rw->render_writer_pending = true;
+      rw->render_image_writer_pending = true;
+      rw->pending_image_overflow = true;
+   }
+   if (cs->image_store) {
+      rw->render_image_writer_pending = true;
+      rw->pending_alias_image_written |= cs->written_image_alias;
+      if (cs->written_image_wildcard || cs->written_image_count == 0) {
+         rw->pending_image_overflow = true;
+      } else {
+         for (unsigned i = 0; i < cs->written_image_count; ++i) {
+            hk_queue_add_pending_image(dev, queue, rw, cs->written_image_ids[i],
+                                       submit_timeline);
+         }
+      }
+   }
 }
 
 static uint16_t
@@ -1341,6 +1470,9 @@ queue_submit(struct hk_device *dev, struct hk_queue *queue,
    uint32_t vdm_waited_cdm = HK_SYNC_NONE, cdm_waited_vdm = HK_SYNC_NONE;
    uint32_t vdm_tiling_waited_vdm = HK_SYNC_NONE;
    const unsigned slice_limit = max_commands_per_submit(dev);
+   const uint64_t submit_timeline = queue->drm.timeline_value + 1;
+   struct hk_queue_rw_state rw;
+   hk_queue_load_rw(queue, &rw);
 
    for (unsigned i = 0; i < submit->command_buffer_count; ++i) {
       struct hk_cmd_buffer *cmdbuf =
@@ -1448,7 +1580,7 @@ queue_submit(struct hk_device *dev, struct hk_queue *queue,
             struct drm_asahi_cmd_render cmd;
             hk_fill_vdm_command(dev, cs, &cmd);
             const bool deferred =
-               hk_defer_render_wait(dev, queue, cs, &streams[cs->sync_id],
+               hk_defer_render_wait(dev, &rw, cs, &streams[cs->sync_id],
                                     vdm_tiling_waited_vdm);
             if (deferred) {
                cmd.flags |= DRM_ASAHI_RENDER_VDM_BARRIER_FRAGMENT;
@@ -1457,7 +1589,8 @@ queue_submit(struct hk_device *dev, struct hk_queue *queue,
                         vdm_tiling_waited_vdm < wait_vdm)) {
                vdm_tiling_waited_vdm = wait_vdm;
             }
-            hk_track_render_writes(queue, cs, &streams[cs->sync_id], deferred);
+            hk_track_render_writes(dev, queue, &rw, cs, &streams[cs->sync_id],
+                                   deferred, submit_timeline);
             /* Render keys omit the per-frame draw count, which varies. */
             /* Diagnostic key: meta / decompression blit / feedback render. */
             unsigned pass_flags = cs->meta | (cs->feedback_decompression << 1) |
@@ -1640,6 +1773,7 @@ queue_submit(struct hk_device *dev, struct hk_queue *queue,
       }
       hk_sync_next_submit_waited(&sync, vdm_waited_cdm, cdm_waited_vdm, nr_cdm);
       queue->sync = sync;
+      hk_queue_store_rw(queue, &rw);
    } else {
       hk_feedback_queue_finish(dev, queue->drm.syncobj);
       hk_feedback_device_invalidate_all(dev);

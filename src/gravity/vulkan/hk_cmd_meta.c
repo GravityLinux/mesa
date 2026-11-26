@@ -95,6 +95,7 @@ struct hk_meta_save {
    uint64_t root_set0;
    uint32_t set0_size;
    bool descriptor_buffer0;
+   bool push_bound0;
    bool has_push_desc0;
    bool occlusion;
    struct hk_push_descriptor_set push_desc0;
@@ -134,6 +135,7 @@ hk_meta_begin(struct hk_cmd_buffer *cmd, struct hk_meta_save *save,
    save->root_set0 = desc->root.sets[0];
    save->set0_size = desc->set_sizes[0];
    save->descriptor_buffer0 = desc->descriptor_buffer_sets & BITFIELD_BIT(0);
+   save->push_bound0 = desc->push_bound_sets & BITFIELD_BIT(0);
    save->has_push_desc0 = desc->push[0];
    if (save->has_push_desc0)
       save->push_desc0 = *desc->push[0];
@@ -189,19 +191,26 @@ hk_meta_end(struct hk_cmd_buffer *cmd, struct hk_meta_save *save,
       desc->set_sizes[0] = save->set0_size;
       desc->descriptor_buffer_sets |= BITFIELD_BIT(0);
       desc->push_dirty &= ~BITFIELD_BIT(0);
+      desc->push_bound_sets &= ~BITFIELD_BIT(0);
    } else if (save->desc0) {
       desc->sets[0] = save->desc0;
       desc->root.sets[0] = hk_descriptor_set_addr(save->desc0);
       desc->push_dirty &= ~BITFIELD_BIT(0);
+      desc->push_bound_sets &= ~BITFIELD_BIT(0);
    } else if (save->has_push_desc0) {
       *desc->push[0] = save->push_desc0;
       desc->push_dirty |= BITFIELD_BIT(0);
+      if (save->push_bound0)
+         desc->push_bound_sets |= BITFIELD_BIT(0);
+      else
+         desc->push_bound_sets &= ~BITFIELD_BIT(0);
    } else {
       /* Nothing bound: restore the address meta displaced. */
       desc->sets[0] = NULL;
       desc->root.sets[0] = save->root_set0;
       desc->set_sizes[0] = save->set0_size;
       desc->push_dirty &= ~BITFIELD_BIT(0);
+      desc->push_bound_sets &= ~BITFIELD_BIT(0);
    }
 
    if (bind_point == VK_PIPELINE_BIND_POINT_GRAPHICS) {

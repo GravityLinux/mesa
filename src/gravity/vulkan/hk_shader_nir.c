@@ -4131,8 +4131,13 @@ hk_nir_pre_raster_reads(const nir_shader *nir)
       nir_foreach_block(block, impl) {
          nir_foreach_instr(instr, block) {
             if (instr->type == nir_instr_type_tex) {
-               if (!nir_tex_instr_is_query(nir_instr_as_tex(instr)))
-                  reads |= HK_READS_IMAGES;
+               nir_tex_instr *tex = nir_instr_as_tex(instr);
+               if (!nir_tex_instr_is_query(tex)) {
+                  if (tex->sampler_dim == GLSL_SAMPLER_DIM_BUF)
+                     reads |= HK_READS_BUFFERS;
+                  else
+                     reads |= HK_READS_IMAGES;
+               }
                continue;
             }
             if (instr->type != nir_instr_type_intrinsic)
@@ -4146,6 +4151,12 @@ hk_nir_pre_raster_reads(const nir_shader *nir)
             case nir_intrinsic_bindless_image_load:
             case nir_intrinsic_bindless_image_sparse_load:
             case nir_intrinsic_image_load_apple9_agx:
+               if (nir_intrinsic_has_image_dim(intr) &&
+                   nir_intrinsic_image_dim(intr) == GLSL_SAMPLER_DIM_BUF)
+                  reads |= HK_READS_BUFFERS;
+               else
+                  reads |= HK_READS_IMAGES;
+               break;
             case nir_intrinsic_load_input_attachment_coord:
                reads |= HK_READS_IMAGES;
                break;
@@ -4180,6 +4191,132 @@ hk_nir_pre_raster_reads(const nir_shader *nir)
       }
    }
    return reads;
+}
+
+static void
+hk_nir_trace_image_handle(const nir_def *def, uint32_t set_layout_count,
+                          struct vk_descriptor_set_layout *const *set_layouts,
+                          struct hk_pre_raster_image_bindings *out,
+                          unsigned depth)
+{
+   if (!def || out->overflow || depth > 4) {
+      out->overflow = true;
+      return;
+   }
+   const nir_instr *parent = nir_def_instr((nir_def *)def);
+   if (parent->type == nir_instr_type_alu) {
+      const nir_alu_instr *alu = nir_instr_as_alu(parent);
+      if (alu->op == nir_op_bcsel) {
+         hk_nir_trace_image_handle(alu->src[1].src.ssa, set_layout_count,
+                                   set_layouts, out, depth + 1);
+         hk_nir_trace_image_handle(alu->src[2].src.ssa, set_layout_count,
+                                   set_layouts, out, depth + 1);
+         return;
+      }
+      if (alu->op == nir_op_mov) {
+         hk_nir_trace_image_handle(alu->src[0].src.ssa, set_layout_count,
+                                   set_layouts, out, depth + 1);
+         return;
+      }
+      out->overflow = true;
+      return;
+   }
+   if (parent->type != nir_instr_type_intrinsic) {
+      out->overflow = true;
+      return;
+   }
+   const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(parent);
+   if (intr->intrinsic != nir_intrinsic_bindless_image_agx) {
+      out->overflow = true;
+      return;
+   }
+   uint32_t set = nir_intrinsic_desc_set(intr);
+   if (set >= HK_MAX_SETS || set >= set_layout_count || !set_layouts ||
+       !set_layouts[set] || !nir_src_is_const(intr->src[0])) {
+      out->overflow = true;
+      return;
+   }
+   const uint32_t offs = nir_src_as_uint(intr->src[0]);
+   const struct hk_descriptor_set_layout *layout =
+      vk_to_hk_descriptor_set_layout(set_layouts[set]);
+   for (uint32_t b = 0; b < layout->binding_count; ++b) {
+      const struct hk_descriptor_set_binding_layout *bl = &layout->binding[b];
+      if (!bl->stride || !bl->array_size)
+         continue;
+      if (offs >= bl->offset &&
+          (uint64_t)(offs - bl->offset) < (uint64_t)bl->array_size * bl->stride) {
+         if (b < 64)
+            out->bindings[set] |= BITFIELD64_BIT(b);
+         else
+            out->overflow = true;
+         return;
+      }
+   }
+   out->overflow = true;
+}
+
+void
+hk_nir_pre_raster_image_bindings(
+   const nir_shader *nir, uint32_t set_layout_count,
+   struct vk_descriptor_set_layout *const *set_layouts,
+   struct hk_pre_raster_image_bindings *out)
+{
+   memset(out, 0, sizeof(*out));
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (out->overflow)
+               return;
+            if (instr->type == nir_instr_type_tex) {
+               const nir_tex_instr *tex = nir_instr_as_tex(instr);
+               if (nir_tex_instr_is_query(tex) ||
+                   tex->sampler_dim == GLSL_SAMPLER_DIM_BUF)
+                  continue;
+               int idx = nir_tex_instr_src_index(tex, nir_tex_src_texture_handle);
+               if (idx < 0)
+                  out->overflow = true;
+               else
+                  hk_nir_trace_image_handle(tex->src[idx].src.ssa,
+                                            set_layout_count, set_layouts, out, 0);
+               continue;
+            }
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            switch (intr->intrinsic) {
+            case nir_intrinsic_bindless_image_load:
+            case nir_intrinsic_bindless_image_sparse_load:
+            case nir_intrinsic_image_load_apple9_agx:
+               if (nir_intrinsic_has_image_dim(intr) &&
+                   nir_intrinsic_image_dim(intr) == GLSL_SAMPLER_DIM_BUF)
+                  break;
+               hk_nir_trace_image_handle(intr->src[0].ssa, set_layout_count,
+                                         set_layouts, out, 0);
+               break;
+            case nir_intrinsic_image_load:
+            case nir_intrinsic_image_sparse_load:
+            case nir_intrinsic_image_deref_load:
+            case nir_intrinsic_image_deref_sparse_load:
+               if (nir_intrinsic_has_image_dim(intr) &&
+                   nir_intrinsic_image_dim(intr) == GLSL_SAMPLER_DIM_BUF)
+                  break;
+               out->overflow = true;
+               break;
+            case nir_intrinsic_load_input_attachment_coord:
+               out->overflow = true;
+               break;
+            case nir_intrinsic_load_deref: {
+               nir_deref_instr *deref = nir_src_as_deref(intr->src[0]);
+               if (nir_deref_mode_may_be(deref, nir_var_image | nir_var_uniform))
+                  out->overflow = true;
+               break;
+            }
+            default:
+               break;
+            }
+         }
+      }
+   }
 }
 
 bool

@@ -573,7 +573,29 @@ enum hk_pre_raster_reads {
    HK_READS_META = BITFIELD_BIT(4),
 };
 
+struct hk_pre_raster_image_bindings {
+   /* Per-set bitmask of descriptor bindings (0..63) whose images are read by
+    * this pre-rasterization stage. */
+   uint64_t bindings[HK_MAX_SETS];
+   /* True if any pre-raster image read could not be mapped to a constant
+    * (set, binding < 64) pair (e.g. dynamic indexing or high binding index). */
+   bool overflow;
+};
+
+static inline void
+hk_pre_raster_image_bindings_merge(struct hk_pre_raster_image_bindings *dst,
+                                   const struct hk_pre_raster_image_bindings *src)
+{
+   dst->overflow |= src->overflow;
+   for (unsigned s = 0; s < HK_MAX_SETS; ++s)
+      dst->bindings[s] |= src->bindings[s];
+}
+
 uint8_t hk_nir_pre_raster_reads(const nir_shader *nir);
+void hk_nir_pre_raster_image_bindings(
+   const nir_shader *nir, uint32_t set_layout_count,
+   struct vk_descriptor_set_layout *const *set_layouts,
+   struct hk_pre_raster_image_bindings *out);
 bool hk_nir_reads_draw_id(const nir_shader *nir);
 uint64_t hk_nir_push_constant_mask(const nir_shader *nir);
 #ifndef NDEBUG
@@ -593,6 +615,7 @@ struct hk_api_shader {
     * images or buffers. Decides whether its render's tiling must wait for
     * earlier renders' writes (hk_queue). */
    uint8_t pre_raster_reads;
+   struct hk_pre_raster_image_bindings pre_raster_images;
 
    /* The program reads the draw index (gl_DrawID / DrawIndex), which hk
     * passes in the root descriptor table. Draws whose bound stages do not

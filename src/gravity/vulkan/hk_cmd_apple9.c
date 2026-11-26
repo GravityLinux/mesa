@@ -15,6 +15,7 @@
 #include "hk_cmd_buffer.h"
 #include "hk_apple9_mesh.h"
 #include "hk_device.h"
+#include "hk_descriptor_set_layout.h"
 #include "hk_feedback.h"
 #include "hk_physical_device.h"
 #include "hk_image.h"
@@ -1739,6 +1740,102 @@ hk_apple9_native_can_append(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    return res == HK_APPLE9_NATIVE_ADMIT_APPEND;
 }
 
+static void
+hk_apple9_track_pre_raster_images(const struct hk_cmd_buffer *cmd,
+                                  struct hk_cs *cs)
+{
+   cs->pre_raster_images_tracked = true;
+   if (cs->pre_raster_image_wildcard)
+      return;
+
+   const struct hk_graphics_state *gfx = &cmd->state.gfx;
+   const struct hk_descriptor_state *desc = &gfx->descriptors;
+
+   uint64_t used_bindings[HK_MAX_SETS] = {0};
+   bool any_bindings = false;
+   for (unsigned st = 0; st < ARRAY_SIZE(gfx->shaders); ++st) {
+      if (st == MESA_SHADER_FRAGMENT || st == MESA_SHADER_COMPUTE ||
+          !gfx->shaders[st])
+         continue;
+      const struct hk_api_shader *sh = gfx->shaders[st];
+      if (!(sh->pre_raster_reads & HK_READS_IMAGES))
+         continue;
+      if (sh->pre_raster_images.overflow) {
+         cs->pre_raster_image_wildcard = true;
+         return;
+      }
+      for (unsigned s = 0; s < HK_MAX_SETS; ++s) {
+         used_bindings[s] |= sh->pre_raster_images.bindings[s];
+         if (sh->pre_raster_images.bindings[s])
+            any_bindings = true;
+      }
+   }
+
+   /* If a shader set HK_READS_IMAGES without populating any binding bits (for
+    * example a synthetic unit-test shader), fall back to wildcard. */
+   if (!any_bindings) {
+      cs->pre_raster_image_wildcard = true;
+      return;
+   }
+
+   for (unsigned s = 0; s < HK_MAX_SETS; ++s) {
+      uint64_t mask = used_bindings[s];
+      if (!mask)
+         continue;
+
+      /* VK_EXT_descriptor_buffer: GPU-memory descriptors are opaque to CPU. */
+      if (desc->descriptor_buffer_sets & BITFIELD_BIT(s)) {
+         cs->pre_raster_image_wildcard = true;
+         return;
+      }
+
+      const struct hk_descriptor_set *set = desc->sets[s];
+      if (set) {
+         const struct hk_descriptor_set_layout *layout = set->layout;
+         u_foreach_bit64(b, mask) {
+            if (b >= layout->binding_count) {
+               cs->pre_raster_image_wildcard = true;
+               return;
+            }
+            const struct hk_descriptor_set_binding_layout *bl =
+               &layout->binding[b];
+            if (!set->image_sync_ids || bl->image_track_idx == UINT16_MAX) {
+               cs->pre_raster_image_wildcard = true;
+               return;
+            }
+            uint64_t token =
+               p_atomic_read(&set->image_sync_ids[bl->image_track_idx]);
+            hk_add_image_sync_token(cs->pre_raster_image_ids,
+                                    &cs->pre_raster_image_count,
+                                    HK_CS_MAX_PRE_RASTER_IMAGES,
+                                    &cs->pre_raster_reads_alias_image,
+                                    &cs->pre_raster_image_wildcard, token);
+            if (cs->pre_raster_image_wildcard)
+               return;
+         }
+      } else if ((desc->push_bound_sets & BITFIELD_BIT(s)) && desc->push[s]) {
+         const struct hk_push_descriptor_set *push = desc->push[s];
+         if (push->image_sync_overflow) {
+            cs->pre_raster_image_wildcard = true;
+            return;
+         }
+         u_foreach_bit64(b, mask) {
+            hk_add_image_sync_token(cs->pre_raster_image_ids,
+                                    &cs->pre_raster_image_count,
+                                    HK_CS_MAX_PRE_RASTER_IMAGES,
+                                    &cs->pre_raster_reads_alias_image,
+                                    &cs->pre_raster_image_wildcard,
+                                    push->image_sync_ids[b]);
+            if (cs->pre_raster_image_wildcard)
+               return;
+         }
+      } else {
+         cs->pre_raster_image_wildcard = true;
+         return;
+      }
+   }
+}
+
 bool
 hk_apple9_prepare_draw_ex(struct hk_cmd_buffer *cmd, bool reads_buffers,
                           bool native_mesh, bool native_object)
@@ -1900,10 +1997,12 @@ hk_apple9_prepare_draw_ex(struct hk_cmd_buffer *cmd, bool reads_buffers,
       reads |= gfx->shaders[s]->pre_raster_reads;
    }
    cs->pre_raster_reads |= reads;
+   if (reads & HK_READS_IMAGES)
+      hk_apple9_track_pre_raster_images(cmd, cs);
    cs->pre_raster_writes |= pre_raster_writes;
    cs->pre_raster_writes_query_stats |= pre_raster_writes_query_stats;
    cs->linear_store |= gfx->render.linear_store;
-   cs->image_store |= gfx->render.image_store;
+   hk_cs_merge_written_images(cs, &gfx->render);
 
    return true;
 }

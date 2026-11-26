@@ -1351,6 +1351,7 @@ hk_bind_descriptor_sets(UNUSED struct hk_cmd_buffer *cmd,
 
          /* Binding descriptors invalidates push descriptors */
          desc->push_dirty &= ~BITFIELD_BIT(s);
+         desc->push_bound_sets &= ~BITFIELD_BIT(s);
       }
 
       desc->root.set_dynamic_buffer_start[s] = dyn_buffer_start;
@@ -1422,6 +1423,7 @@ hk_bind_descriptor_memory(struct hk_descriptor_state *desc, unsigned s,
    desc->descriptor_buffer_sets |= BITFIELD_BIT(s);
    /* Binding descriptors invalidates push descriptors */
    desc->push_dirty &= ~BITFIELD_BIT(s);
+   desc->push_bound_sets &= ~BITFIELD_BIT(s);
    desc->root_dirty = true;
 }
 
@@ -1506,6 +1508,7 @@ hk_cmd_push_descriptors(struct hk_cmd_buffer *cmd,
    desc->sets[set] = NULL;
    desc->descriptor_buffer_sets &= ~BITFIELD_BIT(set);
    desc->push_dirty |= BITFIELD_BIT(set);
+   desc->push_bound_sets |= BITFIELD_BIT(set);
 
    return desc->push[set];
 }

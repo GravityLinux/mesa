@@ -30,6 +30,7 @@
 #include "hk_cmd_pool.h"
 #include "hk_upload.h"
 #include "hk_descriptor_set.h"
+#include "hk_image.h"
 
 #include "gravity/lib/agx_nir_lower_vbo.h"
 #include "util/u_dynarray.h"
@@ -38,6 +39,34 @@
 #include "vk_command_buffer.h"
 
 #include <stdio.h>
+
+/* Max distinct attachment images tracked inline per render/CS and max distinct
+ * pre-raster read images tracked inline per CS before wildcard fallback. */
+#define HK_CS_MAX_WRITTEN_IMAGES    (HK_MAX_RTS + 2)
+#define HK_CS_MAX_PRE_RASTER_IMAGES 64
+
+static inline void
+hk_add_image_sync_token(uint64_t *ids, uint8_t *count, uint8_t cap,
+                        bool *has_alias, bool *wildcard, uint64_t token)
+{
+   if (token == 0 || *wildcard)
+      return;
+   if (token == HK_IMAGE_SYNC_WILDCARD) {
+      *wildcard = true;
+      return;
+   }
+   if (token & HK_IMAGE_SYNC_ALIAS_FLAG)
+      *has_alias = true;
+   uint64_t id = token & HK_IMAGE_SYNC_ID_MASK;
+   for (unsigned i = 0; i < *count; ++i) {
+      if (ids[i] == id)
+         return;
+   }
+   if (*count < cap)
+      ids[(*count)++] = id;
+   else
+      *wildcard = true;
+}
 
 /* Occlusion queries active at once, and segment slots per control stream. */
 #define HK_MAX_ACTIVE_OCCLUSION_QUERIES 64
@@ -209,6 +238,9 @@ struct hk_descriptor_state {
 
    struct hk_push_descriptor_set *push[HK_MAX_SETS];
    uint32_t push_dirty;
+   /* Sets currently bound via vkCmdPushDescriptorSet* (as opposed to a set
+    * object or descriptor memory). */
+   uint32_t push_bound_sets;
 };
 
 static inline size_t
@@ -301,6 +333,10 @@ struct hk_rendering_state {
     * (sampled, storage, input attachment, aliased, sparse, external, or
     * linear) by a later render's pre-rasterization shaders. */
    bool image_store;
+   uint64_t written_image_ids[HK_CS_MAX_WRITTEN_IMAGES];
+   uint8_t written_image_count;
+   bool written_image_alias;
+   bool written_image_wildcard;
    /* Feedback stores stay raw until the end of this render instance. */
    uint8_t raw_color_mask;
    /* The depth/stencil planes are raw: ZLS loads and stores uncompressed. */
@@ -561,6 +597,17 @@ struct hk_cs {
    bool linear_store;
    /* The stream's render stores an attachment that may be read as an image. */
    bool image_store;
+   uint64_t written_image_ids[HK_CS_MAX_WRITTEN_IMAGES];
+   uint8_t written_image_count;
+   bool written_image_alias;
+   bool written_image_wildcard;
+   /* Exact pre-raster image sync IDs bound to draws of this stream when
+    * pre_raster_images_tracked is true and pre_raster_image_wildcard is false. */
+   uint64_t pre_raster_image_ids[HK_CS_MAX_PRE_RASTER_IMAGES];
+   uint8_t pre_raster_image_count;
+   bool pre_raster_images_tracked;
+   bool pre_raster_reads_alias_image;
+   bool pre_raster_image_wildcard;
 
    /* The stream contains at least one native object/mesh dispatch and is
     * submitted with DRM_ASAHI_RENDER_NATIVE_MESH (opaque VDM stream; ordinary
@@ -1178,6 +1225,25 @@ hk_pool_cs_alloc(struct hk_cmd_buffer *cmd, uint32_t size, uint32_t alignment,
 {
    return !compute ? hk_pool_context_alloc(cmd, size, alignment)
                    : hk_pool_alloc(cmd, size, alignment);
+}
+
+static inline void
+hk_cs_merge_written_images(struct hk_cs *cs,
+                           const struct hk_rendering_state *render)
+{
+   cs->image_store |= render->image_store;
+   cs->written_image_alias |= render->written_image_alias;
+   if (render->written_image_wildcard) {
+      cs->written_image_wildcard = true;
+      return;
+   }
+   for (unsigned i = 0; i < render->written_image_count; ++i) {
+      hk_add_image_sync_token(cs->written_image_ids, &cs->written_image_count,
+                              HK_CS_MAX_WRITTEN_IMAGES,
+                              &cs->written_image_alias,
+                              &cs->written_image_wildcard,
+                              render->written_image_ids[i]);
+   }
 }
 
 void hk_cs_init_graphics(struct hk_cmd_buffer *cmd, struct hk_cs *cs);

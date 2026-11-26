@@ -219,6 +219,14 @@ struct hk_descriptor_set {
    uint64_t size;
    struct hk_descriptor_allocation alloc;
 
+   /* Per-binding tracked image sync tokens (0 = none/non-image,
+    * hk_image_sync_token(), or HK_IMAGE_SYNC_WILDCARD). Regular sets store
+    * layout->image_track_count trailing slots indexed by bl->image_track_idx;
+    * transient push-descriptor wrappers point at push_set->image_sync_ids[64]
+    * with push_image_sync_overflow != NULL. */
+   uint64_t *image_sync_ids;
+   bool *push_image_sync_overflow;
+
    struct hk_buffer_address dynamic_buffers[];
 };
 
@@ -235,6 +243,9 @@ struct hk_push_descriptor_set {
    uint8_t data[HK_PUSH_DESCRIPTOR_SET_SIZE];
    /* Byte extent of the current layout, including padding between bindings. */
    uint32_t size;
+   /* Per-binding image sync tokens for push descriptor sets (bindings 0..63). */
+   uint64_t image_sync_ids[64];
+   bool image_sync_overflow;
 };
 
 void hk_push_descriptor_set_update(struct hk_push_descriptor_set *push_set,
