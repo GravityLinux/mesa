@@ -77,9 +77,11 @@ hk_sync_resolve(struct hk_sync_state *state,
          struct hk_sync_stream *s = &streams[id];
          /* Unclassified helpers keep their implicit dependencies, but do not
           * force full ordering for unrelated operations in the same buffer.
+          * HK_SYNC_ALL_DOMAINS also covers private HK_SYNC_QUERY flushes (e.g.
+          * in-render ALL_COMMANDS timestamps).
           */
-         if (ev->dst == HK_SYNC_ALL)
-            hk_sync_barrier(state, HK_SYNC_ALL, HK_SYNC_ALL);
+         if (ev->dst == HK_SYNC_ALL || ev->dst == HK_SYNC_ALL_DOMAINS)
+            hk_sync_barrier(state, ev->dst, ev->dst);
          if (s->engine == HK_SYNC_RENDER) {
             hk_sync_join(&s->wait_tiling,
                          hk_sync_pending(state, ev->dst & HK_SYNC_TILING,
@@ -87,8 +89,8 @@ hk_sync_resolve(struct hk_sync_state *state,
          }
          struct hk_sync_dep dep = hk_sync_work(state, ev->dst, s->engine, s->index);
          hk_sync_join(&s->wait, dep);
-         if (ev->dst == HK_SYNC_ALL)
-            hk_sync_barrier(state, HK_SYNC_ALL, HK_SYNC_ALL);
+         if (ev->dst == HK_SYNC_ALL || ev->dst == HK_SYNC_ALL_DOMAINS)
+            hk_sync_barrier(state, ev->dst, ev->dst);
 
          for (unsigned e = 0; e < HK_SYNC_ENGINE_COUNT; ++e) {
             if (s->wait.engine[e] != HK_SYNC_NONE &&
@@ -106,9 +108,9 @@ hk_sync_resolve(struct hk_sync_state *state,
             continue;
          s->wait = (struct hk_sync_dep){{s->before[0], s->before[1]}};
          s->wait_tiling = s->wait;
-         hk_sync_work(state, HK_SYNC_ALL, s->engine, s->index);
+         hk_sync_work(state, HK_SYNC_ALL_DOMAINS, s->engine, s->index);
       }
-      hk_sync_barrier(state, HK_SYNC_ALL, HK_SYNC_ALL);
+      hk_sync_barrier(state, HK_SYNC_ALL_DOMAINS, HK_SYNC_ALL_DOMAINS);
    }
 
    return !fallback;

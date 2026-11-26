@@ -535,3 +535,70 @@ TEST_F(Sync, SatisfiedCrossEngineCdmPreservesSameEngineCdmBarrier)
    expect(r2, HK_SYNC_NONE, HK_SYNC_NONE);
    expect(c2, HK_SYNC_NONE, 0);
 }
+
+TEST_F(Sync, PrivateQueryFlushDoesNotStallNextFramePublicBarriers)
+{
+   /* Frame N: RENDER #1 -> private HK_SYNC_QUERY flush CDM #1. */
+   unsigned r1 = stream(HK_SYNC_RENDER);
+   unsigned qflush = stream(HK_SYNC_CDM);
+   work(r1, HK_SYNC_GRAPHICS);
+   barrier(HK_SYNC_GRAPHICS, HK_SYNC_QUERY);
+   work(qflush, HK_SYNC_QUERY);
+   ASSERT_TRUE(resolve());
+   expect(r1, HK_SYNC_NONE, HK_SYNC_NONE);
+   expect(qflush, 1, HK_SYNC_NONE);
+
+   hk_sync_next_submit_waited(&state, /*vdm_waited_cdm=*/HK_SYNC_NONE,
+                              /*cdm_waited_vdm=*/1, /*nr_cdm=*/1);
+   EXPECT_TRUE(state.cdm_unwaited);
+
+   /* Frame N+1: ALL_COMMANDS -> TRANSFER barrier + VDM clear + ALL_GRAPHICS ->
+    * ALL_GRAPHICS + VDM shadow render must NOT wait on Frame N's private
+    * HK_SYNC_QUERY CDM, while still keeping RENDER dependencies intact. */
+   streams.clear(), remap.clear(), events.clear(), next[0] = next[1] = 0;
+   unsigned next_clear = stream(HK_SYNC_RENDER);
+   unsigned next_shadow = stream(HK_SYNC_RENDER);
+   barrier(HK_SYNC_ALL, HK_SYNC_TRANSFER);
+   work(next_clear, HK_SYNC_TRANSFER);
+   barrier(HK_SYNC_TRANSFER, HK_SYNC_GRAPHICS);
+   work(next_shadow, HK_SYNC_GRAPHICS);
+   ASSERT_TRUE(resolve());
+   expect(next_clear, 0, HK_SYNC_NONE);
+   expect(next_shadow, 1, HK_SYNC_NONE);
+   expect_tiling(next_clear, HK_SYNC_NONE);
+}
+
+TEST_F(Sync, InRenderAllCommandsTimestampWaitsOnPrivateQueryFlush)
+{
+   /* Same-submit: RENDER #1 -> HK_SYNC_QUERY CDM #1 -> in-render timestamp
+    * (HK_SYNC_ALL_DOMAINS) on RENDER #2 MUST wait on CDM #1. */
+   unsigned r1 = stream(HK_SYNC_RENDER);
+   unsigned qflush = stream(HK_SYNC_CDM);
+   unsigned r_ts = stream(HK_SYNC_RENDER);
+   work(r1, HK_SYNC_GRAPHICS);
+   barrier(HK_SYNC_GRAPHICS, HK_SYNC_QUERY);
+   work(qflush, HK_SYNC_QUERY);
+   work(r_ts, HK_SYNC_ALL_DOMAINS);
+   ASSERT_TRUE(resolve());
+   expect(qflush, 1, HK_SYNC_NONE);
+   expect(r_ts, 1, 1);
+
+   /* Cross-submit: RENDER #1 -> HK_SYNC_QUERY CDM #1 in Submit 1; Submit 2's
+    * in-render ALL_COMMANDS timestamp MUST wait on CDM 0. */
+   hk_sync_init(&state);
+   streams.clear(), remap.clear(), events.clear(), next[0] = next[1] = 0;
+   unsigned s1_r = stream(HK_SYNC_RENDER);
+   unsigned s1_q = stream(HK_SYNC_CDM);
+   work(s1_r, HK_SYNC_GRAPHICS);
+   barrier(HK_SYNC_GRAPHICS, HK_SYNC_QUERY);
+   work(s1_q, HK_SYNC_QUERY);
+   ASSERT_TRUE(resolve());
+   hk_sync_next_submit_waited(&state, /*vdm_waited_cdm=*/HK_SYNC_NONE,
+                              /*cdm_waited_vdm=*/1, /*nr_cdm=*/1);
+
+   streams.clear(), remap.clear(), events.clear(), next[0] = next[1] = 0;
+   unsigned s2_ts = stream(HK_SYNC_RENDER);
+   work(s2_ts, HK_SYNC_ALL_DOMAINS);
+   ASSERT_TRUE(resolve());
+   expect(s2_ts, 0, 0);
+}

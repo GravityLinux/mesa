@@ -1192,6 +1192,8 @@ void hk_cmd_sync_barrier_group(struct hk_cmd_buffer *cmd,
 void hk_cmd_sync_barrier(struct hk_cmd_buffer *cmd,
                          VkPipelineStageFlags2 src, VkPipelineStageFlags2 dst,
                          VkAccessFlags2 src_access, VkAccessFlags2 dst_access);
+void hk_cmd_sync_internal_barrier(struct hk_cmd_buffer *cmd,
+                                  unsigned src_stages, unsigned dst_stages);
 void hk_cdm_cache_flush(struct hk_device *dev, struct hk_cs *cs);
 void hk_cdm_compute_barrier(struct hk_device *dev, struct hk_cs *cs);
 

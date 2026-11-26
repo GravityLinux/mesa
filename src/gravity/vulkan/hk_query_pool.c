@@ -195,22 +195,22 @@ hk_flush_query_writes(struct hk_cmd_buffer *cmd)
    if (!accums && !adds && !writes)
       return;
 
-   /* Deferred query results and availability come from graphics work. Order
-    * these transfer-scoped dispatches after prior graphics without stalling
-    * unrelated compute with HK_SYNC_ALL.
+   /* Deferred query results and availability come from graphics work and write
+    * exclusively to private hk_query_pool::bo allocations. Order them after
+    * prior graphics in the private HK_SYNC_QUERY domain so unrelated compute
+    * is not stalled and later VDM renders are not serialized behind an earlier
+    * frame's query-availability flush via public ALL_COMMANDS/TRANSFER
+    * barriers. Host waits/queries are covered by queue->drm.syncobj /
+    * cdm_unwaited, and GPU query copy/reset commands run in FIFO order on CDM.
     */
-   hk_cmd_sync_barrier(cmd, VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT,
-                       VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT,
-                       VK_ACCESS_2_MEMORY_WRITE_BIT,
-                       VK_ACCESS_2_TRANSFER_READ_BIT |
-                          VK_ACCESS_2_TRANSFER_WRITE_BIT);
+   hk_cmd_sync_internal_barrier(cmd, HK_SYNC_GRAPHICS, HK_SYNC_QUERY);
 
    unsigned saved_scope = cmd->sync_scope;
-   cmd->sync_scope = HK_SYNC_TRANSFER;
+   cmd->sync_scope = HK_SYNC_QUERY;
 
    if (accums) {
       struct hk_cs *cs = hk_cmd_buffer_get_cs_general(
-         cmd, &cmd->current_cs.cs, true, HK_SYNC_TRANSFER);
+         cmd, &cmd->current_cs.cs, true, HK_SYNC_QUERY);
       if (cs && hk_ensure_cs_has_space(cmd, cs, AGX_CDM_BARRIER_LENGTH)) {
          /* The segments were written by rendering that has to complete. */
          hk_cdm_cache_flush(hk_cmd_buffer_device(cmd), cs);
@@ -229,7 +229,7 @@ hk_flush_query_writes(struct hk_cmd_buffer *cmd)
 
    if (writes) {
       struct hk_cs *cs = hk_cmd_buffer_get_cs_general(
-         cmd, &cmd->current_cs.cs, true, HK_SYNC_TRANSFER);
+         cmd, &cmd->current_cs.cs, true, HK_SYNC_QUERY);
       if (cs && hk_ensure_cs_has_space(cmd, cs, AGX_CDM_BARRIER_LENGTH)) {
          /* Results must be visible system-wide once marked available, as in
           * hk_dispatch_imm_writes. */
@@ -511,6 +511,12 @@ hk_CmdWriteTimestamp2(VkCommandBuffer commandBuffer,
    if (after_gfx) {
       if (stage_mask && !(stage_mask & ~(HK_SYNC_GRAPHICS | HK_SYNC_DRAW_INDIRECT)))
          ts_scope = HK_SYNC_GRAPHICS;
+      else if (stage_mask == HK_SYNC_ALL || (stage_mask & HK_SYNC_TRANSFER))
+         /* An in-render ALL_COMMANDS / BOTTOM_OF_PIPE / TRANSFER timestamp
+          * executes on VDM and must also wait on private HK_SYNC_QUERY CDM
+          * flushes so it cannot become visible before earlier queries complete.
+          */
+         ts_scope = HK_SYNC_ALL_DOMAINS;
    } else {
       const unsigned compute = HK_SYNC_COMPUTE | HK_SYNC_DISPATCH_INDIRECT;
       if (stage_mask && !(stage_mask & ~compute)) {
@@ -851,6 +857,14 @@ hk_CmdCopyQueryPoolResults(VkCommandBuffer commandBuffer, VkQueryPool queryPool,
 
    hk_flush_if_timestamp(cmd, pool);
    hk_flush_query_writes(cmd);
+
+   /* Keep private HK_SYNC_QUERY flushes separate from public HK_SYNC_TRANSFER
+    * copies; CDM FIFO order serializes the copy after the flush.
+    */
+   if (cmd->current_cs.cs && (cmd->current_cs.cs->sync_stages & HK_SYNC_QUERY)) {
+      hk_cs_end_hint(cmd, HK_CS_END_QUERY);
+      hk_cmd_buffer_end_compute(cmd);
+   }
 
    /* Query copies may read timestamps or query results without an API barrier
     * (e.g. VK_QUERY_RESULT_WAIT_BIT). Wait on all prior producers before the

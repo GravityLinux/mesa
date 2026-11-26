@@ -510,7 +510,9 @@ merge_control_streams(struct hk_cmd_buffer *cmd)
       if (cs->type == HK_CS_CDM && last && last->type == HK_CS_CDM &&
           !last->timestamp.end.handle &&
           last->end_reason != HK_CS_END_PASS_SPLIT &&
-          last->feedback_decomp_op == cs->feedback_decomp_op) {
+          last->feedback_decomp_op == cs->feedback_decomp_op &&
+          (last->sync_stages == HK_SYNC_QUERY) ==
+             (cs->sync_stages == HK_SYNC_QUERY)) {
 
          hk_cs_merge_cdm(last, cs, hk_cmd_buffer_device(cmd));
          last->sync_stages |= cs->sync_stages;
@@ -1077,6 +1079,39 @@ hk_cmd_sync_barrier(struct hk_cmd_buffer *cmd,
                     VkAccessFlags2 src_access, VkAccessFlags2 dst_access)
 {
    hk_cmd_sync_barrier_group(cmd, src, dst, src_access, dst_access, 0);
+}
+
+void
+hk_cmd_sync_internal_barrier(struct hk_cmd_buffer *cmd,
+                             unsigned src_stages, unsigned dst_stages)
+{
+   hk_cmd_render_merge_flush(cmd);
+
+   unsigned ordered = src_stages | dst_stages;
+   struct hk_cs *cs = cmd->current_cs.cs;
+   bool cs_behind_other = hk_cs_is_behind_other(cmd, cs);
+   if (cmd->sync_fallback ||
+       (cs && ((cs->sync_stages & ordered) ||
+               (cs_behind_other && ordered) ||
+               (dst_stages == HK_SYNC_QUERY &&
+                cs->sync_stages != HK_SYNC_QUERY)))) {
+      hk_cs_end_hint(cmd, HK_CS_END_BARRIER);
+      hk_cmd_buffer_end_compute(cmd);
+   }
+
+   if (cmd->sync_fallback ||
+       (cmd->current_cs.gfx && (cmd->current_cs.gfx->sync_stages & ordered))) {
+      hk_cs_end_hint(cmd, HK_CS_END_BARRIER);
+      hk_cmd_buffer_end_graphics(cmd);
+   }
+
+   struct hk_sync_event event = {
+      .stream = HK_SYNC_NONE,
+      .src = src_stages,
+      .dst = dst_stages,
+      .barrier_group = 0,
+   };
+   util_dynarray_append(&cmd->sync_events, event);
 }
 
 /* Nothing between the empty pass and its successor has accessed memory. If

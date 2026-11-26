@@ -28,12 +28,24 @@ enum hk_sync_stage {
    HK_SYNC_DRAW_INDIRECT = 1 << 3,
    HK_SYNC_DISPATCH_INDIRECT = 1 << 4,
    HK_SYNC_FRAGMENT = 1 << 5,
+   /* Private driver domain for deferred query-pool updates
+    * (hk_flush_query_writes) that write exclusively to private
+    * hk_query_pool::bo allocations. Consumers are host waits/queries
+    * (covered by queue->drm.syncobj / cdm_unwaited / transfer_out_signals)
+    * and CDM query copy/reset commands (strictly FIFO-ordered on CDM).
+    * Deliberately excluded from HK_SYNC_ALL so public ALL_COMMANDS /
+    * ALL_TRANSFER barriers never stall subsequent VDM renders on an earlier
+    * frame's private query-availability CDM.
+    */
+   HK_SYNC_QUERY = 1 << 6,
    HK_SYNC_GRAPHICS = HK_SYNC_PRE_RASTER | HK_SYNC_FRAGMENT,
    HK_SYNC_INDIRECT = HK_SYNC_DRAW_INDIRECT | HK_SYNC_DISPATCH_INDIRECT,
    /* Domains a render command's tiling stage executes or reads. */
    HK_SYNC_TILING = HK_SYNC_PRE_RASTER | HK_SYNC_DRAW_INDIRECT,
+   /* All public Vulkan execution domains (excluding private HK_SYNC_QUERY). */
    HK_SYNC_ALL = (1 << 6) - 1,
-   HK_SYNC_STAGE_COUNT = 6,
+   HK_SYNC_STAGE_COUNT = 7,
+   HK_SYNC_ALL_DOMAINS = (1 << HK_SYNC_STAGE_COUNT) - 1,
 };
 
 enum hk_sync_engine {

@@ -148,6 +148,15 @@ mock_submit(struct agx_device *dev, struct drm_asahi_submit *submit)
    return 0;
 }
 
+static int
+mock_submit_fail(struct agx_device *dev, struct drm_asahi_submit *submit)
+{
+   (void)dev;
+   (void)submit;
+   errno = EIO;
+   return -1;
+}
+
 static struct hk_cs *
 add_test_cs(struct hk_cmd_buffer *cmd, enum hk_cs_type type, unsigned stages,
             uint8_t *buf, size_t size)
@@ -399,21 +408,31 @@ test_query_flush_space_check(void)
    list_inithead(&cmd->control_streams);
 
    uint8_t small_chunk[64] = {0};
-   struct hk_cs *cs = add_test_cs(cmd, HK_CS_CDM, HK_SYNC_COMPUTE,
-                                  small_chunk, sizeof(small_chunk));
-   /* Position current so only the link tag fits: without hk_ensure_cs_has_space
-    * hk_cdm_cache_flush would overflow or trip its space assertion.
-    */
-   cs->current = cs->end - AGX_CDM_STREAM_LINK_LENGTH;
-   cmd->current_cs.cs = cs;
+   struct hk_cs *pub_cs = add_test_cs(cmd, HK_CS_CDM, HK_SYNC_TRANSFER,
+                                      small_chunk, sizeof(small_chunk));
+   cmd->current_cs.cs = pub_cs;
 
    struct libagx_imm_write write = {.address = 0x1000, .value = 1};
    util_dynarray_append(&cmd->query_writes, write);
    hk_flush_query_writes(cmd);
 
-   CHECK(cs->stream_linked);
-   CHECK(cs->stats.flushes == 1);
-   CHECK(cs->current <= cs->end);
+   /* Private HK_SYNC_QUERY flush must close any open public CDM stream so it
+    * never mixes into public HK_SYNC_TRANSFER/COMPUTE work. */
+   CHECK(cmd->current_cs.cs != NULL && cmd->current_cs.cs != pub_cs);
+   CHECK(cmd->current_cs.cs->sync_stages == HK_SYNC_QUERY);
+   CHECK(cmd->current_cs.cs->stats.flushes == 1);
+
+   /* Verify hk_ensure_cs_has_space when a tight HK_SYNC_QUERY stream links
+    * before hk_cdm_cache_flush (e.g. via hk_dispatch_imm_writes). */
+   struct hk_cs *tight = add_test_cs(cmd, HK_CS_CDM, HK_SYNC_QUERY,
+                                     small_chunk, sizeof(small_chunk));
+   tight->current = tight->end - AGX_CDM_STREAM_LINK_LENGTH;
+   tight->imm_writes = UTIL_DYNARRAY_INIT;
+   util_dynarray_append(&tight->imm_writes, write);
+   hk_dispatch_imm_writes(cmd, tight);
+   CHECK(tight->stream_linked);
+   CHECK(tight->stats.flushes == 1);
+   CHECK(tight->current <= tight->end);
 
    list_for_each_entry_safe(struct hk_cs, iter, &cmd->control_streams, node) {
       list_del(&iter->node);
@@ -2092,6 +2111,168 @@ test_query_stats_overlap_and_tiling_watermark(void)
    CHECK(mock_slices[0].cmds[2].vdm_barrier == 2 &&
          (mock_slices[0].cmds[2].render_flags &
           DRM_ASAHI_RENDER_VDM_BARRIER_FRAGMENT));
+
+   /* Part 4: Private HK_SYNC_QUERY flush at Frame N end must NOT stall Frame
+    * N+1's VDM clear / shadow render with cdm_barrier=0 across ALL_COMMANDS /
+    * TRANSFER barriers, while preserving out-sync coverage (transfer_out_signals)
+    * and keeping explicit CopyQueryPoolResults (HK_SYNC_TRANSFER) -> VERTEX
+    * barriers synchronized. */
+   list_for_each_entry_safe(struct hk_cs, cs, &cmd->control_streams, node) {
+      list_del(&cs->node);
+      hk_cs_destroy(cs);
+   }
+   util_dynarray_clear(&cmd->sync_events);
+   util_dynarray_clear(&cmd->sync_remap);
+   util_dynarray_clear(&cmd->sync_first_event);
+   hk_sync_init(&queue->sync);
+   queue->render_writer_pending = false;
+   queue->render_image_writer_pending = false;
+
+   /* Submit A (Frame N): VDM render -> EndQuery -> hk_flush_query_writes CDM. */
+   hk_CmdBeginQueryIndexedEXT(hk_cmd_buffer_to_handle(cmd),
+                              hk_query_pool_to_handle(&qpool), 0, 0, 0);
+   struct hk_cs *fn_r = add_test_cs(cmd, HK_CS_VDM, HK_SYNC_GRAPHICS, buf, sizeof(buf));
+   fn_r->writes_query_stats = true;
+   hk_CmdEndQueryIndexedEXT(hk_cmd_buffer_to_handle(cmd),
+                            hk_query_pool_to_handle(&qpool), 0, 0);
+   hk_flush_query_writes(cmd);
+   hk_cmd_buffer_end_compute(cmd);
+   mock_slice_count = 0;
+   CHECK(hk_queue_submit(&queue->vk, &submit) == VK_SUCCESS);
+   CHECK(mock_slice_count == 1 && mock_slices[0].cmd_count == 2);
+   CHECK(mock_slices[0].cmds[1].cmd_type == DRM_ASAHI_CMD_COMPUTE &&
+         mock_slices[0].cmds[1].vdm_barrier == 1);
+   CHECK(queue->sync.cdm_unwaited);
+
+   /* Submit B (Present blit, VDM-only with signal): must transfer out-sync
+    * from queue->drm.syncobj without setting cdm_barrier=0. */
+   list_for_each_entry_safe(struct hk_cs, cs, &cmd->control_streams, node) {
+      list_del(&cs->node);
+      hk_cs_destroy(cs);
+   }
+   util_dynarray_clear(&cmd->sync_events);
+   util_dynarray_clear(&cmd->sync_remap);
+   util_dynarray_clear(&cmd->sync_first_event);
+   hk_cmd_sync_barrier(cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                       VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT,
+                       VK_ACCESS_2_MEMORY_WRITE_BIT,
+                       VK_ACCESS_2_SHADER_READ_BIT);
+   add_test_cs(cmd, HK_CS_VDM, HK_SYNC_GRAPHICS, buf, sizeof(buf));
+   struct vk_sync_type syncobj_type = {.finish = vk_drm_syncobj_finish};
+   struct vk_drm_syncobj out_sync = {
+      .base = {.type = &syncobj_type},
+      .syncobj = 777,
+   };
+   struct vk_sync_signal out_sig = {
+      .sync = &out_sync.base,
+      .signal_value = 0,
+   };
+   struct vk_queue_submit sig_submit = {
+      .command_buffer_count = 1,
+      .command_buffers = cbs,
+      .signal_count = 1,
+      .signals = &out_sig,
+   };
+   mock_slice_count = 0;
+   mock_transfer_count = 0;
+   CHECK(hk_queue_submit(&queue->vk, &sig_submit) == VK_SUCCESS);
+   CHECK(mock_slice_count == 1 && mock_slices[0].cmd_count == 1);
+   CHECK(mock_slices[0].cmds[0].cdm_barrier == DRM_ASAHI_BARRIER_NONE);
+   CHECK(mock_transfer_count == 1 && mock_transfers[0].dst_handle == 777 &&
+         mock_transfers[0].src_handle == queue->drm.syncobj);
+
+   /* Submit C (Frame N+1): ALL_COMMANDS -> CLEAR VDM clear + shadow VDM must
+    * both stay unblocked by Frame N's private query flush CDM. */
+   list_for_each_entry_safe(struct hk_cs, cs, &cmd->control_streams, node) {
+      list_del(&cs->node);
+      hk_cs_destroy(cs);
+   }
+   util_dynarray_clear(&cmd->sync_events);
+   util_dynarray_clear(&cmd->sync_remap);
+   util_dynarray_clear(&cmd->sync_first_event);
+   hk_cmd_sync_barrier(cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                       VK_PIPELINE_STAGE_2_CLEAR_BIT,
+                       VK_ACCESS_2_MEMORY_WRITE_BIT,
+                       VK_ACCESS_2_TRANSFER_WRITE_BIT);
+   add_test_cs(cmd, HK_CS_VDM, HK_SYNC_TRANSFER, buf, sizeof(buf));
+   hk_cmd_sync_barrier(cmd, VK_PIPELINE_STAGE_2_CLEAR_BIT,
+                       VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT,
+                       VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                       VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT);
+   add_test_cs(cmd, HK_CS_VDM, HK_SYNC_GRAPHICS, buf, sizeof(buf));
+   mock_slice_count = 0;
+   CHECK(hk_queue_submit(&queue->vk, &submit) == VK_SUCCESS);
+   CHECK(mock_slice_count == 1 && mock_slices[0].cmd_count == 2);
+   CHECK(mock_slices[0].cmds[0].cdm_barrier == DRM_ASAHI_BARRIER_NONE);
+   CHECK(mock_slices[0].cmds[1].cdm_barrier == DRM_ASAHI_BARRIER_NONE);
+
+   /* Submit C2: In-render ALL_COMMANDS timestamp MUST wait on Submit A's
+    * private HK_SYNC_QUERY flush (cdm_barrier == 0) so the timestamp cannot
+    * become visible before earlier queries complete. */
+   list_for_each_entry_safe(struct hk_cs, cs, &cmd->control_streams, node) {
+      list_del(&cs->node);
+      hk_cs_destroy(cs);
+   }
+   util_dynarray_clear(&cmd->sync_events);
+   util_dynarray_clear(&cmd->sync_remap);
+   util_dynarray_clear(&cmd->sync_first_event);
+   struct hk_query_pool ts_pool = {
+      .vk = {
+         .query_type = VK_QUERY_TYPE_TIMESTAMP,
+         .query_count = 2,
+      },
+      .bo = &pool_bo,
+      .handle = 5,
+      .query_start = 0,
+      .query_stride = 8,
+   };
+   vk_object_base_init(&dev->vk, &ts_pool.vk.base, VK_OBJECT_TYPE_QUERY_POOL);
+   struct hk_cs *ts_r = add_test_cs(cmd, HK_CS_VDM, HK_SYNC_GRAPHICS, buf, sizeof(buf));
+   cmd->current_cs.gfx = ts_r;
+   hk_CmdWriteTimestamp2(hk_cmd_buffer_to_handle(cmd),
+                         VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                         hk_query_pool_to_handle(&ts_pool), 0);
+   cmd->current_cs.gfx = NULL;
+   mock_slice_count = 0;
+   CHECK(hk_queue_submit(&queue->vk, &submit) == VK_SUCCESS);
+   CHECK(mock_slice_count == 1 && mock_slices[0].cmd_count == 1);
+   CHECK(mock_slices[0].cmds[0].cdm_barrier == 0);
+   vk_object_base_finish(&ts_pool.vk.base);
+
+   /* Submit D -> E: Explicit CopyQueryPoolResults (public HK_SYNC_TRANSFER)
+    * followed by COPY -> VERTEX_SHADER barrier MUST still wait via cdm_barrier=0. */
+   list_for_each_entry_safe(struct hk_cs, cs, &cmd->control_streams, node) {
+      list_del(&cs->node);
+      hk_cs_destroy(cs);
+   }
+   util_dynarray_clear(&cmd->sync_events);
+   util_dynarray_clear(&cmd->sync_remap);
+   util_dynarray_clear(&cmd->sync_first_event);
+   hk_CmdCopyQueryPoolResults(hk_cmd_buffer_to_handle(cmd),
+                              hk_query_pool_to_handle(&qpool), 0, 1,
+                              hk_buffer_to_handle(&dst_buf), 0, 64,
+                              VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
+   hk_cmd_buffer_end_compute(cmd);
+   mock_slice_count = 0;
+   CHECK(hk_queue_submit(&queue->vk, &submit) == VK_SUCCESS);
+   CHECK(mock_slice_count == 1 && mock_slices[0].cmd_count == 1);
+
+   list_for_each_entry_safe(struct hk_cs, cs, &cmd->control_streams, node) {
+      list_del(&cs->node);
+      hk_cs_destroy(cs);
+   }
+   util_dynarray_clear(&cmd->sync_events);
+   util_dynarray_clear(&cmd->sync_remap);
+   util_dynarray_clear(&cmd->sync_first_event);
+   hk_cmd_sync_barrier(cmd, VK_PIPELINE_STAGE_2_COPY_BIT,
+                       VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT,
+                       VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                       VK_ACCESS_2_SHADER_READ_BIT);
+   add_test_cs(cmd, HK_CS_VDM, HK_SYNC_GRAPHICS, buf, sizeof(buf));
+   mock_slice_count = 0;
+   CHECK(hk_queue_submit(&queue->vk, &submit) == VK_SUCCESS);
+   CHECK(mock_slice_count == 1 && mock_slices[0].cmd_count == 1);
+   CHECK(mock_slices[0].cmds[0].cdm_barrier == 0);
 
    list_for_each_entry_safe(struct hk_cs, cs, &cmd->control_streams, node) {
       list_del(&cs->node);
