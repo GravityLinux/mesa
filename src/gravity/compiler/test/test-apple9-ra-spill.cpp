@@ -206,7 +206,7 @@ TEST(Apple9RaSpill, TightGprSpillStraightLine)
    EXPECT_GE(apple9_ra_spill_calc_gpr_demand(&p, &state), 16u);
 
    apple9_ra_spill_options opts = apple9_ra_spill_default_options();
-   opts.max_gprs = 10; /* 10 - 5 reserved = 5 GPRs available! */
+   opts.max_gprs = 5u + APPLE9_RA_SPILL_RESERVED_GPRS; /* k = 5 GPRs available */
    ASSERT_TRUE(apple9_ra_spill(&p, &state, &opts));
    EXPECT_TRUE(state.has_spills);
 
@@ -269,7 +269,7 @@ TEST(Apple9RaSpill, MultiWordTupleSpillCollectSplit)
    apple9_ra_spill_state_init(&state);
 
    apple9_ra_spill_options opts = apple9_ra_spill_default_options();
-   opts.max_gprs = 15; /* 15 - 5 reserved = 10 GPRs available. */
+   opts.max_gprs = 10u + APPLE9_RA_SPILL_RESERVED_GPRS; /* k = 10 GPRs available */
    ASSERT_TRUE(apple9_ra_spill(&p, &state, &opts));
    EXPECT_TRUE(state.has_spills);
 
@@ -331,7 +331,7 @@ TEST(Apple9RaSpill, HardLowAndR63ConstraintsPreserved)
    apple9_ra_spill_state state;
    apple9_ra_spill_state_init(&state);
    apple9_ra_spill_options opts = apple9_ra_spill_default_options();
-   opts.max_gprs = 10; /* k = 5 */
+   opts.max_gprs = 5u + APPLE9_RA_SPILL_RESERVED_GPRS; /* k = 5 */
    ASSERT_TRUE(apple9_ra_spill(&p, &state, &opts));
    EXPECT_TRUE(state.has_spills);
 
@@ -434,7 +434,7 @@ TEST(Apple9RaSpill, MutableUniformDisablesRemat)
    apple9_ra_spill_state state;
    apple9_ra_spill_state_init(&state);
    apple9_ra_spill_options opts = apple9_ra_spill_default_options();
-   opts.max_gprs = 10; /* k = 5 */
+   opts.max_gprs = 5u + APPLE9_RA_SPILL_RESERVED_GPRS; /* k = 5 */
 
    ASSERT_TRUE(apple9_ra_spill(&p, &state, &opts));
    EXPECT_FALSE(state.uniform_remat_used);
@@ -493,7 +493,7 @@ TEST(Apple9RaSpill, DiamondSpillAndCoupling)
    apple9_ra_spill_state state;
    apple9_ra_spill_state_init(&state);
    apple9_ra_spill_options opts = apple9_ra_spill_default_options();
-   opts.max_gprs = 10; /* k = 5 */
+   opts.max_gprs = 5u + APPLE9_RA_SPILL_RESERVED_GPRS; /* k = 5 */
 
    ASSERT_TRUE(apple9_ra_spill(&p, &state, &opts));
    EXPECT_TRUE(state.has_spills);
@@ -574,7 +574,7 @@ TEST(Apple9RaSpill, LoopInvariantSpillHoisting)
       apple9_ra_spill_state state;
       apple9_ra_spill_state_init(&state);
       apple9_ra_spill_options opts = apple9_ra_spill_default_options();
-      opts.max_gprs = 10; /* k = 5 */
+      opts.max_gprs = 5u + APPLE9_RA_SPILL_RESERVED_GPRS; /* k = 5 */
       opts.hoist_loop_invariant = enable_hoist;
 
       ASSERT_TRUE(apple9_ra_spill(&p, &state, &opts));
@@ -672,7 +672,7 @@ TEST(Apple9RaSpill, WidePhiOver10PredsSpillAndRepair)
    apple9_ra_spill_state state;
    apple9_ra_spill_state_init(&state);
    apple9_ra_spill_options opts = apple9_ra_spill_default_options();
-   opts.max_gprs = 10; /* k = 5 */
+   opts.max_gprs = 5u + APPLE9_RA_SPILL_RESERVED_GPRS; /* k = 5 */
 
    ASSERT_TRUE(apple9_ra_spill(&p, &state, &opts));
    EXPECT_TRUE(state.has_spills);
@@ -1179,7 +1179,7 @@ TEST(Apple9RaSpill, DiamondAndLoopSemanticExecution)
    apple9_ra_spill_state state;
    apple9_ra_spill_state_init(&state);
    apple9_ra_spill_options opts = apple9_ra_spill_default_options();
-   opts.max_gprs = 10; /* k = 5 */
+   opts.max_gprs = 5u + APPLE9_RA_SPILL_RESERVED_GPRS; /* k = 5 */
    ASSERT_TRUE(apple9_ra_spill(&p, &state, &opts));
    verify_vir_ssa_and_classes(&p, &state);
    EXPECT_LE(apple9_ra_spill_calc_gpr_demand(&p, &state), 5u);
@@ -1264,7 +1264,7 @@ TEST(Apple9RaSpill, SpilledPhiWithRematSourcesAndReturningAtomic)
    apple9_ra_spill_state state;
    apple9_ra_spill_state_init(&state);
    apple9_ra_spill_options opts = apple9_ra_spill_default_options();
-   opts.max_gprs = 10; /* k = 5 */
+   opts.max_gprs = 5u + APPLE9_RA_SPILL_RESERVED_GPRS; /* k = 5 */
    ASSERT_TRUE(apple9_ra_spill(&p, &state, &opts));
    verify_vir_ssa_and_classes(&p, &state);
    EXPECT_LE(apple9_ra_spill_calc_gpr_demand(&p, &state), 5u);

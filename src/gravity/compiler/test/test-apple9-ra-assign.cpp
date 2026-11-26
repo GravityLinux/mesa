@@ -873,7 +873,7 @@ TEST_F(Apple9RaAssignTest, HighPressureSpillingFullAndValidated)
       << (res.error ? res.error : "");
 
    EXPECT_TRUE(res.has_spills);
-   EXPECT_EQ(res.reserved_gprs, APPLE9_RA_SPILL_RESERVED_GPRS);
+   EXPECT_EQ(res.reserved_gprs, 2u);
    EXPECT_GT(res.spill_slots, 0u);
    EXPECT_GT(res.num_spills_emitted, 0u);
    EXPECT_EQ(res.scratch_size % 16u, 0u);
@@ -936,7 +936,7 @@ TEST_F(Apple9RaAssignTest, ReturningDeviceAtomic16BFrameBaseOffsetWithSpilling)
       << (res.error ? res.error : "");
 
    EXPECT_TRUE(res.has_spills);
-   EXPECT_EQ(res.reserved_gprs, APPLE9_RA_SPILL_RESERVED_GPRS);
+   EXPECT_EQ(res.reserved_gprs, 2u);
    EXPECT_GE(res.scratch_size, 32u); /* 16B atomic base + >=16B spill region */
 
    /* Confirm EVERY spill store/load starts at word >= 4 (16B atomic base)
@@ -1215,7 +1215,7 @@ TEST_F(Apple9RaAssignTest, CrossBlockLoopSpillingWithSimulation)
    ASSERT_TRUE(apple9_ra_allocate_native(&p, &opts, &res))
       << (res.error ? res.error : "");
    EXPECT_TRUE(res.has_spills);
-   EXPECT_EQ(res.reserved_gprs, APPLE9_RA_SPILL_RESERVED_GPRS);
+   EXPECT_EQ(res.reserved_gprs, 2u);
    EXPECT_LT(res.max_phys_gpr, 16u);
 
    auto *pb_entry = p.blocks;
@@ -2694,4 +2694,158 @@ TEST_F(Apple9RaAssignTest, DeferredLoopBreakExitEdgeRestoresDivergentLanes)
       EXPECT_EQ(gpr[l][8], expected_acc + base) << "lane " << l;
       EXPECT_EQ(gpr[l][9], l) << "lane " << l;
    }
+}
+
+TEST_F(Apple9RaAssignTest, Commit4ReclaimsR0AndMultiCompReuseAndRealPcopyLiveGprs)
+{
+   /* 1. Copy-bridge only reserves 1 GPR (r0), and <2048-word spills reserve
+    * 2 GPRs (r0..r1) instead of 5 (r0..r4). */
+   EXPECT_EQ(APPLE9_RA_DEFAULT_COPY_REG, 0u);
+   EXPECT_EQ(APPLE9_RA_DEFAULT_SWAP_REG0, 1u);
+   EXPECT_EQ(APPLE9_RA_SPILL_RESERVED_GPRS, 3u);
+
+   /* 2. COLLECT swap uses a free live GPR instead of a 30B 3-IXOR swap. */
+   auto *b0 = agx_apple9_block_create(&p);
+   agx_apple9_block_begin(&p, b0);
+
+   uint32_t a = agx_apple9_vir_emit_entry_reg(&p, 1);
+   uint32_t b = agx_apple9_vir_emit_entry_reg(&p, 0);
+   uint32_t csrcs[2] = {a, b};
+   uint32_t col = agx_apple9_vir_emit_collect(&p, csrcs, 2);
+   ASSERT_NE(col, AGX_APPLE9_VREG_INVALID);
+   p.fixed_phys[col] = 0;
+   p.fixed_phys[col + 1] = 1;
+   uint32_t sp = agx_apple9_vir_emit_split(&p, col, 2);
+   ASSERT_NE(sp, AGX_APPLE9_VREG_INVALID);
+   uint32_t sum = emit_iadd(sp, sp + 1);
+   p.output = sum;
+   cfg_init(&p, {b0});
+
+   auto opts = validated_opts();
+   opts.skip_schedule = true;
+   apple9_ra_assign_result res = {};
+   ASSERT_TRUE(apple9_ra_allocate_native(&p, &opts, &res))
+      << (res.error ? res.error : "");
+   EXPECT_EQ(res.reserved_gprs, 0u);
+   unsigned ixor_count = 0;
+   for (unsigned i = 0; i < p.instruction_count; ++i) {
+      if (p.instructions[i]->op == AGX_APPLE9_VIR_IXOR)
+         ++ixor_count;
+   }
+   /* Real live_gprs finds a free temp GPR (e.g. r2) instead of 3-IXOR swap. */
+   EXPECT_EQ(ixor_count, 0u);
+}
+
+TEST_F(Apple9RaAssignTest, DeadSharedAtomicWithLiveDataKeepsAllocatedDest)
+{
+   /* Dead SHARED_ATOMIC whose data operand (src[0]) is live afterward must NOT
+    * redirect its dead dest onto src[0] (would clobber the live input). */
+   auto *b0 = agx_apple9_block_create(&p);
+   agx_apple9_block_begin(&p, b0);
+
+   uint32_t data = agx_apple9_vir_emit_entry_reg(&p, 0);
+   uint32_t addr = agx_apple9_vir_emit_entry_reg(&p, 1);
+   uint32_t srcs[2] = {data, addr};
+   uint32_t dead_ret = agx_apple9_vir_emit(
+      &p, AGX_APPLE9_VIR_SHARED_ATOMIC, AGX_APPLE9_ENC_SHARED_ATOMIC,
+      srcs, 2, 0);
+   ASSERT_NE(dead_ret, AGX_APPLE9_VREG_INVALID);
+   uint32_t out = emit_iadd(data, addr);
+   p.output = out;
+   cfg_init(&p, {b0});
+
+   auto opts = validated_opts();
+   opts.skip_schedule = true;
+   apple9_ra_assign_result res = {};
+   ASSERT_TRUE(apple9_ra_allocate_native(&p, &opts, &res))
+      << (res.error ? res.error : "");
+   bool found = false;
+   for (unsigned i = 0; i < p.instruction_count; ++i) {
+      const agx_apple9_vir_instr *ins = p.instructions[i];
+      if (ins->op == AGX_APPLE9_VIR_SHARED_ATOMIC) {
+         found = true;
+         EXPECT_NE(ins->live_after_mask & 1u, 0u);
+         EXPECT_NE(ins->dest, ins->src[0]);
+      }
+   }
+   EXPECT_TRUE(found);
+}
+
+TEST_F(Apple9RaAssignTest, SpilledPhiScratchCycleAtRegisterBound)
+{
+   /* Tight 6-GPR bound with 4 live GPRs filling every allocatable register
+    * (r2..r5 when reserved==2: r0+r1) plus spilled phi swap cycles
+    * (p_a <-> p_b, p_c <-> p_d, p_e <-> p_f) that require two staging temps
+    * (r1 and r0) on the backedge. */
+   auto *b0 = agx_apple9_block_create(&p);
+   auto *b1 = agx_apple9_block_create(&p);
+   auto *b_body = agx_apple9_block_create(&p);
+   auto *b2 = agx_apple9_block_create(&p);
+
+   agx_apple9_block_begin(&p, b0);
+   uint32_t k[6];
+   for (unsigned i = 0; i < 6; ++i)
+      k[i] = emit_imm(100u + i);
+   uint32_t cnt0 = emit_imm(4u);
+
+   agx_apple9_block_begin(&p, b1);
+   uint32_t p_cnt = agx_apple9_vir_emit_phi(&p, b1);
+   uint32_t p_a = agx_apple9_vir_emit_phi(&p, b1);
+   uint32_t p_b = agx_apple9_vir_emit_phi(&p, b1);
+   uint32_t p_c = agx_apple9_vir_emit_phi(&p, b1);
+   uint32_t p_d = agx_apple9_vir_emit_phi(&p, b1);
+   uint32_t p_e = agx_apple9_vir_emit_phi(&p, b1);
+   uint32_t p_f = agx_apple9_vir_emit_phi(&p, b1);
+   ASSERT_TRUE(agx_apple9_vir_emit_side_effect(
+      &p, AGX_APPLE9_VIR_JMP_EXEC_NONE, AGX_APPLE9_ENC_JMP_EXEC_NONE,
+      nullptr, 0, 0));
+   agx_apple9_block_last_instr(b1)->branch_target = b2;
+
+   agx_apple9_block_begin(&p, b_body);
+   uint32_t one = emit_imm(1u);
+   uint32_t cnt1 = emit_iadd(p_cnt, one);
+   ASSERT_TRUE(agx_apple9_vir_emit_side_effect(
+      &p, AGX_APPLE9_VIR_JMP_EXEC_ANY, AGX_APPLE9_ENC_JMP_EXEC_ANY,
+      nullptr, 0, 0));
+   agx_apple9_block_last_instr(b_body)->branch_target = b1;
+
+   agx_apple9_block_begin(&p, b2);
+   uint32_t s0 = emit_iadd(p_a, p_b);
+   uint32_t s1 = emit_iadd(p_c, p_d);
+   uint32_t s2 = emit_iadd(p_e, p_f);
+   uint32_t s3 = emit_iadd(s0, s1);
+   p.output = emit_iadd(s3, s2);
+
+   cfg_init(&p, {b0, b1, b_body, b2});
+   cfg_edge(b0, b1);
+   cfg_edge(b1, b_body);
+   cfg_edge(b1, b2);
+   cfg_edge(b_body, b1);
+
+   /* Wire phi sources matching predecessor order (b0, b1). */
+   agx_apple9_vir_instr *pi = agx_apple9_block_first_instr(b1);
+   auto wire = [&](uint32_t init_v, uint32_t back_v) {
+      ASSERT_NE(pi, nullptr);
+      ASSERT_EQ(pi->op, AGX_APPLE9_VIR_PHI);
+      pi->nr_srcs = 2;
+      pi->src[0] = init_v;
+      pi->src[1] = back_v;
+      pi = agx_apple9_instr_next(pi);
+   };
+   wire(cnt0, cnt1);
+   wire(k[0], p_b);
+   wire(k[1], p_a);
+   wire(k[2], p_d);
+   wire(k[3], p_c);
+   wire(k[4], p_f);
+   wire(k[5], p_e);
+
+   auto opts = validated_opts();
+   opts.max_gprs = 6;
+   opts.skip_schedule = true;
+   apple9_ra_assign_result res = {};
+   ASSERT_TRUE(apple9_ra_allocate_native(&p, &opts, &res))
+      << (res.error ? res.error : "");
+   EXPECT_TRUE(res.has_spills);
+   EXPECT_EQ(res.reserved_gprs, 2u);
 }

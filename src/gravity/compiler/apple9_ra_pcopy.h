@@ -25,9 +25,10 @@ extern "C" {
 #define APPLE9_RA_PHYS_OP_TAG 0x50485953u
 
 /* Default Apple9 spill/copy reserved scratch GPRs (32-bit GPR indices). */
-#define APPLE9_RA_DEFAULT_COPY_REG  1u
-#define APPLE9_RA_DEFAULT_SWAP_REG0 3u
-#define APPLE9_RA_DEFAULT_SWAP_REG1 4u
+#define APPLE9_RA_DEFAULT_COPY_REG        0u
+#define APPLE9_RA_DEFAULT_SWAP_REG0       1u
+#define APPLE9_RA_DEFAULT_SPILL_INDEX_REG 2u
+#define APPLE9_RA_DEFAULT_SWAP_REG1       3u
 
 enum apple9_ra_loc_kind {
    APPLE9_RA_LOC_GPR = 0,

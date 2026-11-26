@@ -19,8 +19,9 @@ extern "C" {
 /* Maximum 32-bit spill word slots in the 32 KiB Apple9 invocation frame. */
 #define APPLE9_RA_MAX_SPILL_WORDS (AGX_APPLE9_MAX_SCRATCH_BYTES / 4u)
 
-/* Default reserved 32-bit GPRs when spilling: r0..r4 (copy, index, swap). */
-#define APPLE9_RA_SPILL_RESERVED_GPRS 5u
+/* Default reserved 32-bit GPRs when spilling: r0..r2 (copy, swap, high-offset index).
+ * Shrinks to r0..r1 (2 GPRs) automatically when spill frame_words < 2048. */
+#define APPLE9_RA_SPILL_RESERVED_GPRS 3u
 
 /*
  * Sideband 2-class SSA state (RA_GPR 0..95 vs RA_MEM 0..8191) for native

@@ -25,9 +25,9 @@ struct apple9_ra_assign_options {
    /* Maximum 32-bit GPR budget (0 defaults to AGX_APPLE9_GPR_COUNT = 96). */
    unsigned max_gprs;
 
-   /* Permanently reserved 32-bit GPRs (0, or 2 for r0..r1 copy bridge).
-    * When spilling occurs, at least APPLE9_RA_SPILL_RESERVED_GPRS (5: r0..r4)
-    * are reserved automatically. */
+   /* Permanently reserved 32-bit GPRs (0, or 1 for r0 copy bridge).
+    * When spilling occurs, up to APPLE9_RA_SPILL_RESERVED_GPRS (3: r0..r2,
+    * shrinking to 2: r0..r1 when frame_words < 2048) are reserved automatically. */
    unsigned reserved_gprs;
 
    /* Enable bank-scarcity and operand-preference costing during assignment. */

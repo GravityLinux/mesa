@@ -1601,7 +1601,7 @@ apple9_run_native_candidate(struct agx_apple9_vir_program *program,
 
       struct apple9_ra_assign_options opts = apple9_ra_assign_default_options();
       opts.max_gprs = 0; /* Full Apple9 register file with occupancy-tier bounding */
-      opts.reserved_gprs = *copy_register ? 2u : 0u;
+      opts.reserved_gprs = *copy_register ? 1u : 0u;
       opts.cost_register_constraints = cost_constraints;
       opts.latency_schedule = latency;
       opts.pressure_slack = slack;

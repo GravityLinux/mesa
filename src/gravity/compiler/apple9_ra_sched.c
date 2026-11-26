@@ -1074,11 +1074,8 @@ apple9_ra_schedule_resources(const struct agx_apple9_vir_instr *ins,
 
    if (ins->encoding == AGX_APPLE9_ENC_FLOAT2_EXPORT ||
        ins->encoding == AGX_APPLE9_ENC_LOGIC_EXPORT) {
-      /* Scalar publication exports have 1-cycle latency and borrow their
-       * source GPRs until the publication consumer retires their slot; keep
-       * them ordered with surrounding ALU so RA does not clobber a borrowed
-       * source and force a standalone WAIT. */
-      *reads = *writes = APPLE9_RA_SCHED_ALL;
+      *reads |= APPLE9_RA_SCHED_PUBLICATION;
+      *writes |= APPLE9_RA_SCHED_PUBLICATION;
       return;
    }
 
@@ -1095,28 +1092,52 @@ apple9_ra_schedule_resources(const struct agx_apple9_vir_instr *ins,
       *writes |= APPLE9_RA_SCHED_MEMORY | APPLE9_RA_SCHED_MESH;
       return;
    case AGX_APPLE9_VIR_GET_SR:
-      if (ins->encoding == AGX_APPLE9_ENC_GET_DRAW_ID ||
-          ins->encoding == AGX_APPLE9_ENC_GET_COVERAGE)
-         *reads = *writes = APPLE9_RA_SCHED_ALL;
-      return;
    case AGX_APPLE9_VIR_DERIVATIVE:
    case AGX_APPLE9_VIR_MMA:
+   case AGX_APPLE9_VIR_SUBGROUP_REDUCE:
+   case AGX_APPLE9_VIR_SUBGROUP_BALLOT:
+   case AGX_APPLE9_VIR_SUBGROUP_SHUFFLE:
+   case AGX_APPLE9_VIR_SUBGROUP_ROTATE:
+   case AGX_APPLE9_VIR_INTERPOLATION_POSITION:
+   case AGX_APPLE9_VIR_ITER:
+   case AGX_APPLE9_VIR_ITER_FLAT:
+   case AGX_APPLE9_VIR_FMUL_PROJECT:
+   case AGX_APPLE9_VIR_CUBE:
+      return;
+   case AGX_APPLE9_VIR_VARY_STORE:
+   case AGX_APPLE9_VIR_OBJECT_GRID_EXPORT:
+      *reads |= APPLE9_RA_SCHED_PUBLICATION;
+      *writes |= APPLE9_RA_SCHED_PUBLICATION;
       return;
    case AGX_APPLE9_VIR_DEVICE_LOAD:
-   case AGX_APPLE9_VIR_PRIVATE_LOAD:
-   case AGX_APPLE9_VIR_SHARED_LOAD:
-   case AGX_APPLE9_VIR_SPILL_LOAD:
-      *reads |= APPLE9_RA_SCHED_MEMORY;
+      *reads |= APPLE9_RA_SCHED_MEM_DEVICE;
       if (ins->memory_volatile)
-         *writes |= APPLE9_RA_SCHED_MEMORY;
+         *writes |= APPLE9_RA_SCHED_MEM_DEVICE;
+      return;
+   case AGX_APPLE9_VIR_SHARED_LOAD:
+      *reads |= APPLE9_RA_SCHED_MEM_SHARED;
+      if (ins->memory_volatile)
+         *writes |= APPLE9_RA_SCHED_MEM_SHARED;
+      return;
+   case AGX_APPLE9_VIR_PRIVATE_LOAD:
+   case AGX_APPLE9_VIR_SPILL_LOAD:
+      *reads |= APPLE9_RA_SCHED_MEM_PRIVATE;
+      if (ins->memory_volatile)
+         *writes |= APPLE9_RA_SCHED_MEM_PRIVATE;
       return;
    case AGX_APPLE9_VIR_DEVICE_STORE:
-   case AGX_APPLE9_VIR_PRIVATE_STORE:
+      *reads |= APPLE9_RA_SCHED_MEM_DEVICE;
+      *writes |= APPLE9_RA_SCHED_MEM_DEVICE;
+      return;
    case AGX_APPLE9_VIR_SHARED_STORE:
-   case AGX_APPLE9_VIR_SPILL_STORE:
    case AGX_APPLE9_VIR_SHARED_ATOMIC:
-      *reads |= APPLE9_RA_SCHED_MEMORY;
-      *writes |= APPLE9_RA_SCHED_MEMORY;
+      *reads |= APPLE9_RA_SCHED_MEM_SHARED;
+      *writes |= APPLE9_RA_SCHED_MEM_SHARED;
+      return;
+   case AGX_APPLE9_VIR_PRIVATE_STORE:
+   case AGX_APPLE9_VIR_SPILL_STORE:
+      *reads |= APPLE9_RA_SCHED_MEM_PRIVATE;
+      *writes |= APPLE9_RA_SCHED_MEM_PRIVATE;
       return;
    case AGX_APPLE9_VIR_DEVICE_ATOMIC: {
       /* Keep returning DEVICE_ATOMIC strictly adjacent to its immediately
@@ -1125,8 +1146,8 @@ apple9_ra_schedule_resources(const struct agx_apple9_vir_instr *ins,
       if (next && next->op == AGX_APPLE9_VIR_DEVICE_ATOMIC_RESULT) {
          *reads = *writes = APPLE9_RA_SCHED_ALL;
       } else {
-         *reads |= APPLE9_RA_SCHED_MEMORY;
-         *writes |= APPLE9_RA_SCHED_MEMORY;
+         *reads |= APPLE9_RA_SCHED_MEM_DEVICE;
+         *writes |= APPLE9_RA_SCHED_MEM_DEVICE;
       }
       return;
    }
@@ -1135,25 +1156,17 @@ apple9_ra_schedule_resources(const struct agx_apple9_vir_instr *ins,
       return;
    case AGX_APPLE9_VIR_IMAGE_STORE:
    case AGX_APPLE9_VIR_BLOCK_IMAGE_STORE:
-      *reads |= APPLE9_RA_SCHED_MEMORY | APPLE9_RA_SCHED_PUBLICATION;
-      *writes |= APPLE9_RA_SCHED_MEMORY | APPLE9_RA_SCHED_PUBLICATION;
+      *reads |= APPLE9_RA_SCHED_MEM_DEVICE | APPLE9_RA_SCHED_PUBLICATION;
+      *writes |= APPLE9_RA_SCHED_MEM_DEVICE | APPLE9_RA_SCHED_PUBLICATION;
       return;
    case AGX_APPLE9_VIR_TEXTURE_SAMPLE:
       /* Independent TEXTURE_SAMPLEs are unordered with respect to each other
        * (publications are allocated post-schedule), while still observing
-       * memory writes (IMAGE_STORE, DEVICE_STORE, barriers) and explicit
+       * device memory writes (IMAGE_STORE, DEVICE_STORE, barriers) and explicit
        * publication_handoff barriers. */
-      *reads |= APPLE9_RA_SCHED_MEMORY | APPLE9_RA_SCHED_PUBLICATION;
+      *reads |= APPLE9_RA_SCHED_MEM_DEVICE | APPLE9_RA_SCHED_PUBLICATION;
       if (ins->memory_volatile)
-         *writes |= APPLE9_RA_SCHED_MEMORY;
-      return;
-   case AGX_APPLE9_VIR_INTERPOLATION_POSITION:
-   case AGX_APPLE9_VIR_ITER:
-   case AGX_APPLE9_VIR_ITER_FLAT:
-   case AGX_APPLE9_VIR_FMUL_PROJECT:
-   case AGX_APPLE9_VIR_CUBE:
-      *reads |= APPLE9_RA_SCHED_INTERPOLATION;
-      *writes |= APPLE9_RA_SCHED_INTERPOLATION;
+         *writes |= APPLE9_RA_SCHED_MEM_DEVICE;
       return;
    case AGX_APPLE9_VIR_TILE_LOAD:
       *reads |= APPLE9_RA_SCHED_TILE;
@@ -1581,10 +1594,20 @@ apple9_ra_dest_group(const struct agx_apple9_vir_instr *ins)
    g.min_gpr = (uint8_t)min_gpr;
    g.max_gpr = (uint8_t)max_gpr;
    g.align_gprs = (uint8_t)MAX2(align_gprs, 1u);
+   /* Silicon-proven multi-component killed-source reuse (T08a / T06c):
+    * DEVICE_LOAD, IMUL_WIDE, UNPACK_NORM, and CUBE. Keep unprobed multi-comp
+    * ops (e.g. MMA tuples) and bindless TEXTURE_SAMPLE GPR indices excluded. */
+   bool multi_comp_reuse =
+      comps == 1 ||
+      ins->op == AGX_APPLE9_VIR_DEVICE_LOAD ||
+      ins->op == AGX_APPLE9_VIR_IMUL_WIDE ||
+      ins->op == AGX_APPLE9_VIR_UNPACK_NORM ||
+      ins->op == AGX_APPLE9_VIR_CUBE;
    g.reuse_killed =
-      comps == 1 &&
-      (!apple9_ra_async(ins) || (apple9_ra_reads_sources_at_issue(ins) &&
-                                 ins->op != AGX_APPLE9_VIR_DEVICE_ATOMIC)) &&
+      multi_comp_reuse &&
+      (!apple9_ra_async(ins) ||
+       (apple9_ra_reads_sources_at_issue(ins) &&
+        ins->op != AGX_APPLE9_VIR_DEVICE_ATOMIC)) &&
       !apple9_ra_after_logical_end(ins) &&
       ins->op != AGX_APPLE9_VIR_DEVICE_ATOMIC &&
       !agx_apple9_encoding_info(ins->encoding)->split_result;
@@ -3844,7 +3867,7 @@ apple9_ra_pressure_schedule_opts(struct agx_apple9_vir_program *p,
           * if pressure compression only wins by severely serializing textures
           * (losing > 2 texture latencies worth of stall hiding), prefer
           * latency scheduling at orig_all's occupancy tier. */
-         if (orig_all > 24) {
+         if (orig_all > 18) {
             pres_ctx = ralloc_context(blk_ctx);
             pres = run_block_schedule_attempt(
                p, defs, pub_defs, val_max_gpr, first_body, first_tail,
@@ -3869,8 +3892,9 @@ apple9_ra_pressure_schedule_opts(struct agx_apple9_vir_program *p,
             }
             /* Order-preserving load sinking: only pursue when it can cross a
              * real sub-45 occupancy cliff or avert spilling (> 84 GPRs). Never
-             * sink TEXTURE_SAMPLEs unless averting spills (min_all > 84). */
-            if ((min_all > 24 && min_all <= 64) || min_all > 84) {
+             * sink TEXTURE_SAMPLEs unless averting spills (min_all > 84), and
+             * never sink loads just to move within the flat 45..84 GPR shelf. */
+            if ((min_all > 18 && min_all <= 64) || min_all > 84) {
                unsigned cur_occ =
                   agx_occupancy_for_register_count(
                      2u * MIN2(MAX2((unsigned)MAX2(min_all, 1), 1u),

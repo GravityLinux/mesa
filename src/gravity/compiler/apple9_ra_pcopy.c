@@ -860,12 +860,13 @@ default_phi_opts(const struct agx_apple9_vir_program *program,
       .prefer_swap_2cycle = false,
    };
 
-   /* Pick reserved scratch registers if available (prefer COPY_REG=1, 3, 4, 0). */
+   /* Pick reserved scratch registers if available (prefer SWAP0=r1, COPY=r0,
+    * SWAP1=r3; never hand out SPILL_INDEX_REG=r2 when it may hold high-offset
+    * PRIVATE_STORE zero index). */
    static const uint8_t preferred_scratch[] = {
-      APPLE9_RA_DEFAULT_COPY_REG,
       APPLE9_RA_DEFAULT_SWAP_REG0,
+      APPLE9_RA_DEFAULT_COPY_REG,
       APPLE9_RA_DEFAULT_SWAP_REG1,
-      0u,
    };
    for (unsigned i = 0; i < ARRAY_SIZE(preferred_scratch); ++i) {
       uint8_t r = preferred_scratch[i];
@@ -878,7 +879,7 @@ default_phi_opts(const struct agx_apple9_vir_program *program,
          opts.scratch_gpr2 = r;
    }
    for (unsigned r = 0; r < AGX_APPLE9_GPR_COUNT; ++r) {
-      if (!program->reserved_gprs[r])
+      if (!program->reserved_gprs[r] || r == APPLE9_RA_DEFAULT_SPILL_INDEX_REG)
          continue;
       if (opts.scratch_gpr == AGX_APPLE9_PHYS_INVALID)
          opts.scratch_gpr = r;

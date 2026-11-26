@@ -1270,9 +1270,35 @@ TEST_F(Apple9RaPcopyTest, ValidatePostRaCatchesClobberAndReuseKilledAndTuple)
       EXPECT_NE(std::string(err.message).find("contiguous"), std::string::npos)
          << err.message;
 
-      /* Multi-component dest overlapping killed index (reuse_killed forbidden) */
+      /* Multi-component DEVICE_LOAD overlapping killed index is silicon-proven legal. */
       gpr[vec] = 2;
       gpr[vec + 1] = 3;
+      EXPECT_TRUE(apple9_ra_validate_post_ra(&p, &assign, &err)) << err.message;
+   }
+
+   /* Case 4: DEVICE_ATOMIC overlapping killed source (reuse_killed forbidden) */
+   agx_apple9_vir_finish(&p);
+   agx_apple9_vir_init(&p);
+   {
+      agx_apple9_block *b0 = agx_apple9_block_create(&p);
+      agx_apple9_block_begin(&p, b0);
+
+      uint32_t idx = emit_imm(1);
+      uint32_t dat = emit_imm(2);
+      uint32_t asrcs[2] = {dat, idx};
+      uint32_t ret = agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_DEVICE_ATOMIC,
+                                         AGX_APPLE9_ENC_DEVICE_ATOMIC, asrcs, 2, 0);
+      p.output = ret;
+      cfg_set_active(&p, {b0});
+
+      std::vector<uint8_t> gpr(p.value_count, 0);
+      gpr[idx] = 2;
+      gpr[dat] = 3;
+      gpr[ret] = 2; /* overlaps killed idx on DEVICE_ATOMIC */
+
+      apple9_ra_assignment assign = {};
+      assign.gpr = gpr.data();
+      apple9_ra_validate_error err = {};
       EXPECT_FALSE(apple9_ra_validate_post_ra(&p, &assign, &err));
       EXPECT_NE(std::string(err.message).find("reuse_killed"),
                 std::string::npos)

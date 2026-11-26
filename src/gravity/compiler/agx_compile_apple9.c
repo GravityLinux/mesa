@@ -8006,7 +8006,8 @@ apple9_prepare_dag(nir_shader *nir)
     * and 32-bit scratch accesses to native vector forms. */
    const nir_load_store_vectorize_options vector_options = {
       .modes = nir_var_mem_ubo | nir_var_mem_ssbo | nir_var_mem_global |
-               nir_var_mem_constant | nir_var_mem_shared,
+               nir_var_mem_constant | nir_var_mem_shared |
+               nir_var_shader_temp,
       .callback = apple9_mem_vectorize_cb,
    };
    nir_opt_load_store_vectorize(nir, &vector_options);
