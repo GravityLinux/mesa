@@ -87,8 +87,7 @@ check_collectives(unsigned logical, unsigned v, unsigned p, unsigned physical)
 {
    nir_shader *nir = source(logical, v, p, false, false);
    struct agx_apple9_native_mesh_options options = {
-      .physical_threads = physical, .packed_index_publication = true,
-      .publication_rounds = true,
+      .physical_threads = physical,
    };
    struct agx_apple9_mesh_body_info body;
    const char *why = NULL;
@@ -165,8 +164,7 @@ check(unsigned logical, unsigned v, unsigned p, bool attributes, bool prim,
       CHECK(why && !part.binary);
       printf("L%u V%u P%u: rejected: %s\n", logical, v, p, why);
    } else {
-      CHECK(!body.primitive_broadcast && body.key.physical_threads == expected);
-      CHECK(body.publication_rounds);
+      CHECK(body.key.physical_threads == expected);
       CHECK(body.logical_size[0] == logical);
       CHECK(part.info.workgroup_size[0] == expected && !part.info.scratch_size);
       CHECK(hk_apple9_native_shader_valid(&part.info, &body, HK_APPLE9_NATIVE_MESH));
@@ -182,8 +180,6 @@ check(unsigned logical, unsigned v, unsigned p, bool attributes, bool prim,
       /* Uploads cannot reinterpret the binary under another width or size. */
       struct agx_apple9_mesh_body_info stale = body;
       stale.key.physical_threads = expected == 16 ? 32 : 16;
-      CHECK(!hk_apple9_native_shader_valid(&part.info, &stale, HK_APPLE9_NATIVE_MESH));
-      stale = body; stale.publication_rounds = false;
       CHECK(!hk_apple9_native_shader_valid(&part.info, &stale, HK_APPLE9_NATIVE_MESH));
       stale = body; stale.logical_size[0] = AGX_APPLE9_NATIVE_MAX_INVOCATIONS + 1;
       CHECK(!hk_apple9_native_shader_valid(&part.info, &stale, HK_APPLE9_NATIVE_MESH));
@@ -225,34 +221,21 @@ main(int argc, char **argv)
    };
    for (unsigned i = 0; i < ARRAY_SIZE(samples); ++i) {
       unsigned logical = samples[i][0], v = samples[i][1], p = samples[i][2];
-      /* Multi-round declarations always launch at T32. */
+      /* All native mesh declarations launch at unified T32. */
       unsigned physical = 32;
-      uint16_t size[3] = {logical, 1, 1};
-      CHECK(hk_apple9_native_mesh_round_counts_eligible(size, v, p) == research);
       check_collectives(logical, v, p, physical);
       for (unsigned attributes = 0; attributes < 2; ++attributes)
          check(logical, v, p, attributes, false, research ? physical : 0);
    }
    if (research) {
-      /* Shapes within one round keep the class path; independent primitive
-       * values need room for one private vertex per primitive. */
-      uint16_t size[3] = {32, 1, 1};
-      CHECK(!hk_apple9_native_mesh_round_counts_eligible(size, 32, 42));
-      /* Single-round non-class shapes use the model too; V3/P1 does not. */
-      CHECK(hk_apple9_native_mesh_model_counts_eligible(size, 32, 42));
-      CHECK(!hk_apple9_native_mesh_model_counts_eligible(size, 3, 1));
-      /* Within one round: all non-V3/P1 shapes (position-only and
-       * attribute-bearing alike) route through the unified T32 publication
-       * rounds model. */
+      /* All V0..256 P0..256 shapes (including V3/P1 and single-round shapes)
+       * route through the unified T32 publication model. */
+      check(32, 3, 1, false, false, 32);
       check(32, 20, 10, true, false, 32);
       check(32, 20, 10, false, false, 32);
       check(16, 16, 16, false, false, 32);
       check(32, 32, 32, false, false, 32);
       check(32, 32, 42, false, false, 32);
-      CHECK(!hk_apple9_native_mesh_round_counts_eligible(size, 257, 126));
-      CHECK(!hk_apple9_native_mesh_round_counts_eligible(size, 64, 257));
-      size[0] = AGX_APPLE9_NATIVE_MAX_INVOCATIONS + 1;
-      CHECK(!hk_apple9_native_mesh_round_counts_eligible(size, 64, 126));
       check(32, 64, 126, true, true, 32);
       /* G5: V+P > 256 per-primitive outputs now compile natively via 0xd0! */
       check(32, 128, 129, true, true, 32);
@@ -282,7 +265,7 @@ main(int argc, char **argv)
          struct agx_apple9_mesh_body_info body = {0};
          const char *why = NULL;
          CHECK(hk_apple9_compile_native_mesh_program(nir, &key, &part, &body, &why));
-         CHECK(body.empty_output && body.publication_rounds);
+         CHECK(body.empty_output);
          CHECK(body.layout.max_vertices == (mode == 1 ? 4u : 1u) &&
                body.layout.max_primitives == (mode == 0 ? 2u : 1u));
          CHECK(hk_apple9_native_shader_valid(&part.info, &body, HK_APPLE9_NATIVE_MESH));

@@ -11,15 +11,12 @@ agx_apple9_mesh_state_build(uint32_t out[AGX_APPLE9_MESH_STATE_WORDS],
    if (!out || !p || !p->layout)
       return false;
    const struct agx_apple9_mesh_layout *l = p->layout;
-   /* Hardware 0xd0 per-primitive outputs are driven via layout->primitive_components
-    * (the separate primitive_output struct remains reserved/must be zero).
+   /* Hardware 0xd0 per-primitive outputs are driven via layout->primitive_components.
     * Hardware OBJECT -> MESH payloads up to 16 KiB are encoded in words[9] as
     * ceil(payload_bytes / 1024) (1..16 KiB slots inside the 512 KiB 0x1ca48
     * payload aperture). */
    if (p->task_payload_size_B > AGX_APPLE9_MAX_TASK_PAYLOAD_BYTES ||
        (p->task_payload_size_B && !p->has_object_stage) ||
-       p->primitive_output.components ||
-       p->primitive_output.stride_B ||
        l->primitive_stride_B != l->primitive_components * 4u)
       return false;
    unsigned n = l->vertex_components + (l->primitive_components != 0);
@@ -52,8 +49,7 @@ agx_apple9_mesh_state_build(uint32_t out[AGX_APPLE9_MESH_STATE_WORDS],
       p->mesh_launch,
       payload_kib,
       (l->max_primitives - 1) |
-         ((DIV_ROUND_UP(l->max_primitives, 16) - 1) << 16) |
-         (l->culling ? BITFIELD_BIT(30) : 0),
+         ((DIV_ROUND_UP(l->max_primitives, 16) - 1) << 16),
       /* Direct count field: own-MSL DATA measures 0x400900 at 256 threads
        * (and 0x400a00 at 512). Bit 8 belongs to the count, not another field.
        * Large-output completion is independent of this encoding evidence. */

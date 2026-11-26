@@ -178,15 +178,6 @@ routes(struct hk_cmd_buffer *cmd)
    /* G12: Software culling physically compacts surviving primitives before
     * index publication, so wireframe line mode and conservative rasterization
     * now stay native (no degenerate triangles). */
-   nm->variants[HK_MESH_VARIANT_MAIN].info.apple9_native.primitive_broadcast =
-      VARYING_BIT_CULL_PRIMITIVE;
-   dyn->rs.polygon_mode = VK_POLYGON_MODE_LINE;
-   CHECK(hk_apple9_use_native_mesh(cmd, direct, 0));
-   dyn->rs.polygon_mode = VK_POLYGON_MODE_FILL;
-   dyn->rs.conservative_mode =
-      VK_CONSERVATIVE_RASTERIZATION_MODE_OVERESTIMATE_EXT;
-   CHECK(hk_apple9_use_native_mesh(cmd, direct, 0));
-   nm->variants[HK_MESH_VARIANT_MAIN].info.apple9_native.primitive_broadcast = 0;
    nm->variants[HK_MESH_VARIANT_MAIN].info.apple9_native.cull_distances = 2;
    dyn->rs.polygon_mode = VK_POLYGON_MODE_LINE;
    CHECK(hk_apple9_use_native_mesh(cmd, direct, 0));

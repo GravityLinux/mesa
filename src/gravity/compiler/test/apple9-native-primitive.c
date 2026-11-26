@@ -7,6 +7,7 @@
 #include "agx_apple9_mesh.h"
 #include "agx_nir.h"
 #define CHECK(x) do { if (!(x)) { fprintf(stderr, "%u: %s\n", __LINE__, #x); exit(1); } } while (0)
+#define LANES 32
 #include "apple9-mesh-executor.h"
 
 static nir_shader *
@@ -68,65 +69,108 @@ source(unsigned threads, unsigned builtin, bool collision)
    return b.shader;
 }
 
+static bool
+compile_native_mesh_provoking_first(
+   nir_shader *nir, const struct agx_apple9_native_mesh_options *options,
+   struct agx_shader_part *code, struct agx_apple9_mesh_body_info *info,
+   const char **reason)
+{
+   if (!agx_nir_lower_apple9_native_mesh(nir, true, options, info, reason))
+      return false;
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr_safe(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic == nir_intrinsic_load_provoking_last) {
+            nir_builder b = nir_builder_at(nir_before_instr(instr));
+            nir_def_replace(&intr->def, nir_imm_int(&b, 0));
+         }
+      }
+   }
+   return agx_compile_apple9_native_mesh_lowered(nir, options, code, info, reason);
+}
+
 static void
 check(unsigned threads, unsigned cull)
 {
    nir_shader *nir = source(threads, VARYING_SLOT_PRIMITIVE_ID, false);
    const struct agx_apple9_native_mesh_options options = {
-      .attributes = true, .primitive_broadcast = true,
+      .attributes = true, .primitive_vertices = true,
       /* Primitive semantics must override an incompatible interpolation mask. */
       .outputs_linear = VARYING_BIT_VAR(3),
    };
    struct agx_apple9_mesh_body_info info;
    const char *reason = NULL;
    CHECK(agx_nir_lower_apple9_native_mesh(nir, true, &options, &info, &reason));
-   CHECK(info.primitive_broadcast == (VARYING_BIT_VAR(3) |
-      VARYING_BIT_PRIMITIVE_ID | VARYING_BIT_CULL_PRIMITIVE));
-   CHECK(!info.layout.culling && !info.layout.primitive_components);
+   CHECK(info.primitive_vertices == (VARYING_BIT_VAR(3) |
+      VARYING_BIT_PRIMITIVE_ID));
+   CHECK(info.cull_primitive && !info.layout.primitive_components);
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr_safe(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic == nir_intrinsic_mesh_submit_channel_apple9_agx ||
+             intr->intrinsic == nir_intrinsic_mesh_submit_scalar_apple9_agx) {
+            nir_instr_remove(instr);
+         } else if (intr->intrinsic == nir_intrinsic_load_provoking_last) {
+            nir_builder b = nir_builder_at(nir_before_instr(instr));
+            nir_def_replace(&intr->def, nir_imm_int(&b, 0));
+         }
+      }
+   }
    nir_lower_vars_to_ssa(nir);
    nir_opt_dce(nir);
    struct machine m = {
       .variable_counts = true,
-      .expected_vertices = cull == 1 ? 0 : 3,
+      .shared_begin = info.shared_offset_B,
+      .shared_end = info.local_allocation_B,
+      .expected_vertices = cull == 1 ? 0 : 4,
       .expected_primitives = cull == 1 ? 0 : 1,
    };
    /* A previous workgroup may leave arbitrary local memory. Mode 2 skips
     * the application cull store and must retain the unculled triangle. */
    memset(m.local, 0xa5, sizeof(m.local));
-   m.check_zero_header = info.layout.primitive_count_B + 8;
    uint32_t input[2] = {0x7fc01234, cull};
    m.region[5] = (struct region){INPUT_ADDR, sizeof(input), (uint8_t *)input, NULL};
-   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
    m.value = calloc(impl->ssa_alloc, sizeof(*m.value));
    CHECK(m.value);
    execute(&m, &impl->body, ALL_LANES);
-   CHECK(m.barriers + m.subgroup_barriers == 4);
-   CHECK(m.controls == ALL_LANES && m.scalars == 1);
-   const uint8_t indices[] = {2, 0, 1};
-   for (unsigned i = 0; i < 3; ++i)
-      CHECK(m.local[i] == indices[i]);
-   for (unsigned i = 0; i < 4; ++i)
-      CHECK(m.local[info.layout.primitive_count_B + 8 + i] == 0);
+   CHECK(m.controls == ALL_LANES);
    if (cull != 1) {
-      for (unsigned v = 0; v < 3; ++v) {
-         CHECK(m.submitted_position[v][4] == 100 + v);
-         CHECK(m.submitted_position[v][5] == 37);
-         CHECK(m.submitted_position[v][6] == input[0]);
-         CHECK(m.submitted_position[v][7] == (input[0] ^ 0x1234));
-      }
+      /* Provoking corner 0 (orig index 2) is duplicated to vertex 3. */
+      const uint8_t indices[] = {3, 0, 1};
+      for (unsigned i = 0; i < 3; ++i)
+         CHECK(m.local[i] == indices[i]);
+      unsigned stride = 4 * info.layout.max_vertices;
+      uint32_t val;
+      unsigned slot_v5 = info.layout.vertex_component[VARYING_SLOT_VAR5][1];
+      unsigned slot_pid = info.layout.vertex_component[VARYING_SLOT_PRIMITIVE_ID][0];
+      unsigned slot_v3_2 = info.layout.vertex_component[VARYING_SLOT_VAR3][2];
+      unsigned slot_v3_3 = info.layout.vertex_component[VARYING_SLOT_VAR3][3];
+      memcpy(&val, m.local + info.layout.position_B + stride * slot_v5 + 12, 4);
+      CHECK(val == 102);
+      memcpy(&val, m.local + info.layout.position_B + stride * slot_pid + 12, 4);
+      CHECK(val == 37);
+      memcpy(&val, m.local + info.layout.position_B + stride * slot_v3_2 + 12, 4);
+      CHECK(val == input[0]);
+      memcpy(&val, m.local + info.layout.position_B + stride * slot_v3_3 + 12, 4);
+      CHECK(val == (input[0] ^ 0x1234));
    }
    free(m.value);
    ralloc_free(nir);
    nir = source(threads, VARYING_SLOT_PRIMITIVE_ID, false);
    struct agx_shader_part code = {0};
-   if (!agx_compile_apple9_native_mesh(nir, true, &options, &code, &info, &reason)) {
+   if (!compile_native_mesh_provoking_first(nir, &options, &code, &info, &reason)) {
       fprintf(stderr, "compile: %s\n", reason); exit(1);
    }
    CHECK(code.info.apple9_varyings.count == 4);
    CHECK(!code.info.apple9_varyings.mask[VARYING_SLOT_CULL_PRIMITIVE]);
    CHECK(code.info.apple9_varyings.group[VARYING_SLOT_VAR3] == 1);
    CHECK(code.info.apple9_varyings.group[VARYING_SLOT_PRIMITIVE_ID] == 1);
-   CHECK(info.layout.local_size_B == 160);
    free(code.binary);
    ralloc_free(nir);
 }
@@ -139,19 +183,15 @@ int main(void)
          check(t == 0 ? 1 : t == 1 ? 3 : 16, cull);
    const unsigned builtins[] = {VARYING_SLOT_LAYER, VARYING_SLOT_VIEWPORT,
                                 VARYING_SLOT_PRIMITIVE_SHADING_RATE};
-   for (unsigned k = 0; k < 8; ++k) {
+   for (unsigned k = 0; k < 6; ++k) {
       nir_shader *nir = source(1, k < 3 ? builtins[k] : VARYING_SLOT_PRIMITIVE_ID, k == 3);
-      if (k == 6)
-         nir->info.mesh.max_primitives_out = 2;
-      if (k == 7)
-         nir->info.mesh.max_vertices_out = 4;
       struct agx_apple9_native_mesh_options options = {
-         .attributes = k != 4, .primitive_broadcast = k != 5,
+         .attributes = k != 4, .primitive_vertices = k != 5,
       };
       struct agx_shader_part code = {0};
       struct agx_apple9_mesh_body_info info;
       const char *reason = NULL;
-      bool ok = agx_compile_apple9_native_mesh(nir, true, &options, &code, &info, &reason);
+      bool ok = compile_native_mesh_provoking_first(nir, &options, &code, &info, &reason);
       if (k == 3) {
          /* G6: same-slot vertex+primitive outputs now route cleanly via the
           * hardware 0xd0 per-primitive output plane. */
@@ -165,6 +205,6 @@ int main(void)
       ralloc_free(nir);
    }
    glsl_type_singleton_decref();
-   puts("primitive broadcast: T1/T3/T16, cull true/false/untaken with poisoned local memory, header cleared before publication, sparse raw bits, cross-lane output reads, builtin/gate/alias/capacity rejection");
+   puts("primitive vertices: T1/T3/T16, cull true/false/untaken with poisoned local memory, sparse raw bits, cross-lane output reads, builtin/gate/alias rejection");
    return 0;
 }

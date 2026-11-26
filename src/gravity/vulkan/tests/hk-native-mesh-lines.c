@@ -92,8 +92,7 @@ check(unsigned max_v, unsigned max_p, unsigned logical,
 {
    nir_shader *nir = source(max_v, max_p, logical);
    const struct agx_apple9_native_mesh_options options = {
-      .physical_threads = 32, .packed_index_publication = true,
-      .publication_rounds = true, .attributes = true,
+      .physical_threads = 32, .attributes = true,
    };
    const char *why = NULL;
    struct agx_apple9_mesh_body_info body;
@@ -165,8 +164,6 @@ check(unsigned max_v, unsigned max_p, unsigned logical,
    stale = body; stale.cull_distances = 1;
    /* G12: Line culling is now valid via compact-surviving-indices. */
    CHECK(hk_apple9_native_shader_valid(&part.info, &stale, HK_APPLE9_NATIVE_MESH));
-   stale = body; stale.publication_rounds = false;
-   CHECK(!hk_apple9_native_shader_valid(&part.info, &stale, HK_APPLE9_NATIVE_MESH));
    uint32_t state[AGX_APPLE9_MESH_STATE_WORDS];
    const struct agx_apple9_mesh_state_parameters params = {
       .layout = &body.layout, .threads = 32,

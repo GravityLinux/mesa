@@ -103,15 +103,34 @@ def check_program(rows, channels=None):
             if r["op"] == "SHARED_LOAD":
                 offset = 4 * value(r["src"][0], i)
                 return ("local", r["imm"], offset)
+            if r["op"] == "IMAD":
+                assert len(r["src"]) == 1 and len(r["code"]) == 12
+                word = int.from_bytes(r["code"], "little")
+                mul = (word >> 50) & 0xff
+                add = (word >> 59) & 0xff
+                assert mul == 3 and add == 3
+                return ("imad3_3", value(r["src"][0], i))
+            if r["op"] == "UMAX":
+                assert len(r["src"]) == 1 and len(r["code"]) == 6
+                word = int.from_bytes(r["code"], "little")
+                assert ((word >> 18) & 1) == 1 and ((word >> 31) & 1) == 1 and ((word >> 41) & 1) == 1
+                lit = (((word >> 36) & 1) | (((word >> 25) & 0x3f) << 1) |
+                       (((word >> 20) & 1) << 7))
+                assert lit == 1
+                return ("umax1", value(r["src"][0], i))
             if r["op"] == "USHR":
+                word = int.from_bytes(r["code"], "little")
+                assert len(r["code"]) == 12 and r["code"][:3] == bytes([0xa7, 0, 0x54])
+                assert len(r["src"]) == 1
+                assert (word >> 25) & 127 == int(reg[1:])
+                assert (word >> 42) & 127 == int(r["src"][0][1:])
+                if r["imm"] == 2:
+                    assert (word >> 50) & 31 == 2 and (word >> 84) & 63 == 0
+                    return ("ushr2", value(r["src"][0], i))
                 # The primitive count occupies only the low halfword of the
                 # output header. Decode the unsigned bitfield extraction;
                 # neither stale upper bytes nor another width may reach U0.
-                word = int.from_bytes(r["code"], "little")
-                assert len(r["code"]) == 12 and r["code"][:3] == bytes([0xa7, 0, 0x54])
-                assert r["imm"] == 16 << 8 and len(r["src"]) == 1
-                assert (word >> 25) & 127 == int(reg[1:])
-                assert (word >> 42) & 127 == int(r["src"][0][1:])
+                assert r["imm"] == 16 << 8
                 assert (word >> 50) & 31 == 0 and (word >> 84) & 63 == 16
                 return ("low16", value(r["src"][0], i))
             if r["op"] == "SELECT":
@@ -180,6 +199,7 @@ def check_program(rows, channels=None):
         if r["op"] == "PREDICATE_COMPARE":
             last_compare = i
         elif r["op"] == "EXEC_MASK_PUSH":
+            assert r["code"] == bytes([0x0f, 0x05, 0x54, r["imm"]])
             stack.append((last_compare, r["imm"]))
         elif r["op"] == "EXEC_MASK_POP":
             assert stack
@@ -193,17 +213,14 @@ def check_program(rows, channels=None):
         index, push = mask[0]
         compare = rows[index]
         assert push == 1
+        assert compare["imm"] == 5 and len(compare["code"]) == 6 and compare["code"][4] == 5
         if kind == "channel":
-            assert compare["imm"] == 5
             assert [value(s, index) for s in compare["src"]] == ["lane", ("local", 6, 20)]
         else:
-            assert compare["imm"] == 7 and len(compare["code"]) == 10
-            assert [value(s, index) for s in compare["src"]] == ["lane"]
-            # The extended integer compare's zero literal operand.
-            word = int.from_bytes(compare["code"], "little")
-            assert (word >> 57) & 1
-            assert ((word >> 24) & 127) == 0 and ((word >> 52) & 1) == 0
-            assert ((word >> 20) & 1) == 0
+            assert [value(s, index) for s in compare["src"]] == [
+                "lane",
+                ("umax1", ("ushr2", ("imad3_3", ("low16", ("local", 6, 16))))),
+            ]
     return [rows[i]["code"].hex() for i in units]
 
 
@@ -279,6 +296,28 @@ def mutation_checks(rows):
                 assert error.args[0][1] == reg, error
         else:
             raise AssertionError(f"scalar base+1 {mutation} mutation escaped checker")
+    # Byte-only mutations of the scalar USHR shift, compare condition, and
+    # EXEC_MASK_PUSH polarity must all be rejected.
+    scalar_idx = next(i for i, r in enumerate(rows) if r["op"] == "MESH_SUBMIT_SCALAR")
+    scalar_cmp = max(i for i in range(scalar_idx) if rows[i]["op"] == "PREDICATE_COMPARE")
+    scalar_push = max(i for i in range(scalar_idx) if rows[i]["op"] == "EXEC_MASK_PUSH")
+    scalar_ushr = max(i for i in range(scalar_cmp) if rows[i]["op"] == "USHR" and rows[i]["imm"] == 2)
+    for label, mutate in [
+        ("ushr_shift", lambda b: b[scalar_ushr].update(
+            code=(int.from_bytes(b[scalar_ushr]["code"], "little") & ~(31 << 50)).to_bytes(12, "little"))),
+        ("cmp_cond", lambda b: b[scalar_cmp].update(
+            code=b[scalar_cmp]["code"][:4] + bytes([7]) + b[scalar_cmp]["code"][5:])),
+        ("push_pol", lambda b: b[scalar_push].update(
+            code=b[scalar_push]["code"][:3] + bytes([b[scalar_push]["code"][3] ^ 0x20]))),
+    ]:
+        bad = copy.deepcopy(rows)
+        mutate(bad)
+        try:
+            check_program(bad)
+        except AssertionError:
+            pass
+        else:
+            raise AssertionError(f"scalar {label} byte mutation escaped checker")
 
 
 def main():

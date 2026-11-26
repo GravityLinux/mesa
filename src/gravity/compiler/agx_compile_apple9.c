@@ -10353,21 +10353,6 @@ agx_compile_apple9_tiny(nir_shader *nir, struct agx_shader_part *out,
 }
 
 bool
-agx_compile_apple9_mesh_body(nir_shader *nir,
-                             const struct agx_apple9_mesh_key *key,
-                             struct agx_shader_part *out,
-                             struct agx_apple9_mesh_body_info *info,
-                             const char **reason)
-{
-   if (!agx_nir_lower_apple9_mesh(nir, key, info, reason))
-      return false;
-   nir_lower_returns(nir);
-   if (!agx_nir_mask_apple9_mesh_body(nir, key, &info->layout, reason))
-      return false;
-   return agx_compile_apple9_mesh_lowered(nir, key, out, reason);
-}
-
-bool
 agx_compile_apple9_mesh_lowered(nir_shader *nir,
                                const struct agx_apple9_mesh_key *key,
                                struct agx_shader_part *out, const char **reason)
@@ -10379,31 +10364,7 @@ agx_compile_apple9_mesh_lowered(nir_shader *nir,
 }
 
 bool
-agx_compile_apple9_taskless_object(
-   bool enable_native_mesh, const struct agx_apple9_mesh_key *key,
-   struct agx_shader_part *out, const char **reason)
-{
-   if (!enable_native_mesh || !out || !key) {
-      if (reason)
-         *reason = "native object compilation needs the development gate and ABI";
-      return false;
-   }
-   nir_shader *body = agx_nir_apple9_taskless_object(key);
-   if (!body) {
-      if (reason)
-         *reason = "invalid native object grid ABI";
-      return false;
-   }
-   struct agx_apple9_mesh_body_info info;
-   /* The outer enable_native_mesh check above has already admitted this
-    * generated object. Keep that check before constructing or lowering NIR. */
-   bool ok = agx_compile_apple9_native_object(body, true, key, out, &info, reason);
-   ralloc_free(body);
-   return ok;
-}
-
-bool
-agx_compile_apple9_native_object_ex(
+agx_compile_apple9_native_object(
    nir_shader *nir, bool enable_native_mesh,
    const struct agx_apple9_mesh_key *key,
    const struct agx_apple9_native_object_options *options,
@@ -10411,18 +10372,8 @@ agx_compile_apple9_native_object_ex(
    const char **reason)
 {
    memset(out, 0, sizeof(*out));
-   if (!agx_nir_lower_apple9_native_object_ex(nir, enable_native_mesh, key,
-                                              options, info, reason))
+   if (!agx_nir_lower_apple9_native_object(nir, enable_native_mesh, key,
+                                           options, info, reason))
       return false;
    return agx_compile_apple9_mesh_lowered(nir, &info->key, out, reason);
-}
-
-bool
-agx_compile_apple9_native_object(
-   nir_shader *nir, bool enable_native_mesh,
-   const struct agx_apple9_mesh_key *key, struct agx_shader_part *out,
-   struct agx_apple9_mesh_body_info *info, const char **reason)
-{
-   return agx_compile_apple9_native_object_ex(nir, enable_native_mesh, key,
-                                              NULL, out, info, reason);
 }

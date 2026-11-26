@@ -82,22 +82,6 @@ hk_apple9_native_object_available_device(struct hk_device *dev)
           hk_apple9_native_mesh_available_device(dev);
 }
 
-bool
-hk_apple9_native_mesh_round_counts_eligible(const uint16_t size[3],
-                                             unsigned vertices,
-                                             unsigned primitives)
-{
-   /* Research only: declarations beyond one publication round of their
-    * natural T16/T32 width. Shapes that fit one round keep the class path.
-    * Rounds are qualified at T32 only (Air 2026-10-24: 16-entry rounds at T16
-    * over-count primitives), so these shapes always launch at T32 and 1..16
-    * API invocations run masked. */
-   unsigned threads = hk_apple9_native_mesh_threads(size);
-   return hk_apple9_native_mesh_enabled() && threads && vertices &&
-          vertices <= 256 && primitives && primitives <= 256 &&
-          (vertices > threads || DIV_ROUND_UP(3 * primitives, 4) > threads);
-}
-
 static bool
 model_counts_eligible(const uint16_t size[3], unsigned vertices,
                       unsigned primitives)
@@ -107,27 +91,11 @@ model_counts_eligible(const uint16_t size[3], unsigned vertices,
 }
 
 bool
-hk_apple9_native_mesh_model_counts_eligible(const uint16_t size[3],
-                                          unsigned vertices,
-                                          unsigned primitives)
-{
-   /* Research: any T16/T32 declaration the publication model covers, launched
-    * at T32. V3/P1 keeps the P1 path, which also lowers primitive outputs. */
-   return model_counts_eligible(size, vertices, primitives) &&
-          !(vertices == 3 && primitives == 1);
-}
-
-bool
-hk_apple9_native_mesh_round_shape_eligible_ex(const nir_shader *nir,
-                                              bool allow_task_payload)
+hk_apple9_native_mesh_shape_eligible(const nir_shader *nir)
 {
    bool points_or_lines = nir->info.mesh.primitive_type == MESA_PRIM_POINTS ||
                           nir->info.mesh.primitive_type == MESA_PRIM_LINES;
-   bool payload_ok = allow_task_payload
-                        ? nir->info.task_payload_size <=
-                             AGX_APPLE9_MAX_TASK_PAYLOAD_BYTES
-                        : !nir->info.task_payload_size;
-   return nir->info.stage == MESA_SHADER_MESH && payload_ok &&
+   return nir->info.stage == MESA_SHADER_MESH && !nir->info.task_payload_size &&
           (points_or_lines || nir->info.mesh.primitive_type == MESA_PRIM_TRIANGLES) &&
           !nir->info.workgroup_size_variable &&
           (!nir->info.api_subgroup_size || nir->info.api_subgroup_size == 32) &&
@@ -139,15 +107,7 @@ hk_apple9_native_mesh_round_shape_eligible_ex(const nir_shader *nir,
             nir->info.mesh.max_vertices_out + nir->info.mesh.max_primitives_out <= 256)) &&
           model_counts_eligible(
              nir->info.workgroup_size, nir->info.mesh.max_vertices_out,
-             nir->info.mesh.max_primitives_out) &&
-          (points_or_lines || nir->info.mesh.max_vertices_out != 3 ||
-           nir->info.mesh.max_primitives_out != 1);
-}
-
-bool
-hk_apple9_native_mesh_round_shape_eligible(const nir_shader *nir)
-{
-   return hk_apple9_native_mesh_round_shape_eligible_ex(nir, false);
+             nir->info.mesh.max_primitives_out);
 }
 
 bool
@@ -294,10 +254,8 @@ hk_apple9_native_shader_valid(const struct agx_shader_info *code,
       return false;
    const struct agx_apple9_mesh_layout *l = &body->layout;
    if (body->primitive_vertices) {
-      if (!body->publication_rounds ||
-          (!body->original_max_vertices && !body->empty_output) ||
+      if ((!body->original_max_vertices && !body->empty_output) ||
           body->original_max_vertices + l->max_primitives != l->max_vertices ||
-          body->primitive_broadcast ||
           (body->primitive_vertices &
            ~(VARYING_BIT_PRIMITIVE_ID | VARYING_BIT_LAYER |
              VARYING_BIT_VIEWPORT |
@@ -315,76 +273,36 @@ hk_apple9_native_shader_valid(const struct agx_shader_info *code,
       return false;
    }
    if (body->cull_primitive &&
-       (!body->publication_rounds || (body->cull_primitive_B & 3) ||
+       ((body->cull_primitive_B & 3) ||
         body->cull_primitive_B > body->shared_size_B ||
         l->max_primitives > (body->shared_size_B - body->cull_primitive_B) / 4))
       return false;
    /* Compiled layouts must always carry nonzero capacities (empty_output bodies
     * preserve nonzero declared axes and clamp only zero axes to 1). */
-   if (!l->max_vertices || !l->max_primitives)
+   if (!l->max_vertices || !l->max_primitives ||
+       !model_counts_eligible(body->logical_size, l->max_vertices,
+                              l->max_primitives))
       return false;
-   /* The lowering flag binds the binary to this path: a class binary with
-    * stale metadata cannot pass as a masked T32 round binary, or vice versa. */
-   if (body->publication_rounds
-          ? !model_counts_eligible(body->logical_size, l->max_vertices,
-                                   l->max_primitives) ||
-               (!body->empty_output && l->indices_per_primitive == 3 &&
-                l->max_vertices == 3 && l->max_primitives == 1)
-          : hk_apple9_native_mesh_round_counts_eligible(body->logical_size,
-                                                         l->max_vertices,
-                                                         l->max_primitives))
-      return false;
-   if (body->empty_output && !body->publication_rounds)
-      return false;
-   if (body->publication_rounds) {
-      unsigned count_B = ALIGN_POT(l->indices_per_primitive * l->max_primitives, 16);
-      unsigned position_B = count_B + 16;
-      unsigned pitch_B = ALIGN_POT(l->max_vertices, 4) * 4;
-      unsigned non_varying = 4 + body->writes_point_size +
-                             body->writes_layer_viewport + body->clip_distances;
-      unsigned link = l->primitive_components != 0;
-      unsigned n = l->vertex_components + link;
-      return k->physical_threads == AGX_APPLE9_NATIVE_SERIAL_THREADS &&
-             !body->primitive_broadcast &&
-             (l->indices_per_primitive >= 1 && l->indices_per_primitive <= 3) &&
-             body->writes_point_size == (l->indices_per_primitive == 1) &&
-             l->vertex_components >= non_varying &&
-             n <= 4 + AGX_APPLE9_MAX_VARYING_COMPONENTS &&
-             code->apple9_varyings.count == l->vertex_components - non_varying &&
-             l->primitive_components <= 128 &&
-             l->primitive_stride_B == l->primitive_components * 4 &&
-             code->apple9_primitive_components == l->primitive_components &&
-             !l->culling &&
-             l->primitive_count_B == count_B && l->vertex_count_B == count_B + 4 &&
-             l->cull_B == position_B && l->position_B == position_B &&
-             l->vertex_pitch_B == pitch_B &&
-             l->local_size_B == position_B + n * pitch_B;
-   }
-  unsigned logical_limit =
-      k->physical_threads == AGX_APPLE9_NATIVE_THREADS
-         ? AGX_APPLE9_NATIVE_THREADS
-         : k->physical_threads == AGX_APPLE9_NATIVE_SERIAL_THREADS
-              ? AGX_APPLE9_NATIVE_MAX_INVOCATIONS : 0;
-   if (!logical_limit || !logical_size_valid(body->logical_size, logical_limit))
-      return false;
-   if (hk_apple9_native_mesh_threads(body->logical_size) != k->physical_threads)
-      return false;
-   if (!hk_apple9_native_mesh_enabled())
-      return false;
-   unsigned non_varying = 4 + body->writes_layer_viewport + body->clip_distances;
+   unsigned count_B = ALIGN_POT(l->indices_per_primitive * l->max_primitives, 16);
+   unsigned position_B = count_B + 16;
+   unsigned pitch_B = ALIGN_POT(l->max_vertices, 4) * 4;
+   unsigned non_varying = 4 + body->writes_point_size +
+                          body->writes_layer_viewport + body->clip_distances;
    unsigned link = l->primitive_components != 0;
    unsigned n = l->vertex_components + link;
-   return l->max_vertices == 3 && l->max_primitives == 1 &&
-          l->indices_per_primitive == 3 && !body->writes_point_size &&
+   return k->physical_threads == AGX_APPLE9_NATIVE_SERIAL_THREADS &&
+          (l->indices_per_primitive >= 1 && l->indices_per_primitive <= 3) &&
+          body->writes_point_size == (l->indices_per_primitive == 1) &&
           l->vertex_components >= non_varying &&
           n <= 4 + AGX_APPLE9_MAX_VARYING_COMPONENTS &&
           code->apple9_varyings.count == l->vertex_components - non_varying &&
           l->primitive_components <= 128 &&
           l->primitive_stride_B == l->primitive_components * 4 &&
           code->apple9_primitive_components == l->primitive_components &&
-          !l->culling &&
-          l->local_size_B == 32 + 16 * n && l->position_B == 32 &&
-          l->vertex_pitch_B == 16;
+          l->primitive_count_B == count_B && l->vertex_count_B == count_B + 4 &&
+          l->cull_B == position_B && l->position_B == position_B &&
+          l->vertex_pitch_B == pitch_B &&
+          l->local_size_B == position_B + n * pitch_B;
 }
 
 bool

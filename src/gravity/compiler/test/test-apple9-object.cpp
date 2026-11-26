@@ -453,7 +453,7 @@ TEST(Apple9NativeObject, PayloadLoadStoreAndAtomics)
       };
       agx_apple9_mesh_body_info info = {};
       const char *reason = nullptr;
-      ASSERT_TRUE(agx_nir_lower_apple9_native_object_ex(
+      ASSERT_TRUE(agx_nir_lower_apple9_native_object(
          lower_probe, true, &key, &opts, &info, &reason))
          << (reason ? reason : "");
       EXPECT_EQ(info.task_payload_size_B, payload_B);
@@ -467,7 +467,7 @@ TEST(Apple9NativeObject, PayloadLoadStoreAndAtomics)
       ralloc_free(lower_probe);
 
       agx_shader_part part = {};
-      ASSERT_TRUE(agx_compile_apple9_native_object_ex(
+      ASSERT_TRUE(agx_compile_apple9_native_object(
          nir, true, &key, &opts, &part, &info, &reason))
          << (reason ? reason : "");
       EXPECT_TRUE(part.info.apple9_body_only);
@@ -485,7 +485,7 @@ TEST(Apple9NativeObject, PayloadLoadStoreAndAtomics)
    agx_apple9_native_object_options opts = {.payload_stride_B = 16400};
    agx_apple9_mesh_body_info info = {};
    const char *reason = nullptr;
-   EXPECT_FALSE(agx_nir_lower_apple9_native_object_ex(
+   EXPECT_FALSE(agx_nir_lower_apple9_native_object(
       too_big, true, &key, &opts, &info, &reason));
    EXPECT_NE(reason, nullptr);
    ralloc_free(too_big);
@@ -501,7 +501,7 @@ TEST(Apple9NativeObject, PayloadLoadStoreAndAtomics)
    nir_launch_mesh_workgroups(&b, nir_imm_ivec3(&b, 1, 1, 1));
    opts.payload_stride_B = 16384;
    reason = nullptr;
-   EXPECT_FALSE(agx_nir_lower_apple9_native_object_ex(
+   EXPECT_FALSE(agx_nir_lower_apple9_native_object(
       b.shader, true, &key, &opts, &info, &reason));
    EXPECT_NE(reason, nullptr);
    ralloc_free(b.shader);
@@ -517,7 +517,7 @@ TEST(Apple9NativeObject, SharedMemoryAndBarriers)
       agx_shader_part part = {};
       agx_apple9_mesh_body_info info = {};
       const char *reason = nullptr;
-      ASSERT_TRUE(agx_compile_apple9_native_object_ex(
+      ASSERT_TRUE(agx_compile_apple9_native_object(
          nir, true, &key, &opts, &part, &info, &reason))
          << (reason ? reason : "");
       EXPECT_GE(info.shared_size_B, shared_B);
@@ -534,7 +534,7 @@ TEST(Apple9NativeObject, SharedMemoryAndBarriers)
    agx_apple9_native_object_options opts = {};
    agx_apple9_mesh_body_info info = {};
    const char *reason = nullptr;
-   EXPECT_FALSE(agx_nir_lower_apple9_native_object_ex(
+   EXPECT_FALSE(agx_nir_lower_apple9_native_object(
       overflow, true, &key, &opts, &info, &reason));
    EXPECT_NE(reason, nullptr);
    ralloc_free(overflow);
@@ -569,7 +569,7 @@ TEST(Apple9NativeObject, WorkgroupSizes1To128AndSysvals)
       agx_shader_part part = {};
       agx_apple9_mesh_body_info info = {};
       const char *reason = nullptr;
-      ASSERT_TRUE(agx_compile_apple9_native_object_ex(
+      ASSERT_TRUE(agx_compile_apple9_native_object(
          nir, true, &key, &opts, &part, &info, &reason))
          << "shape " << s.x << "x" << s.y << "x" << s.z << ": "
          << (reason ? reason : "");
@@ -593,7 +593,7 @@ TEST(Apple9NativeObject, WorkgroupSizes1To128AndSysvals)
       agx_apple9_native_object_options opts = {};
       agx_apple9_mesh_body_info info = {};
       const char *reason = nullptr;
-      EXPECT_FALSE(agx_nir_lower_apple9_native_object_ex(
+      EXPECT_FALSE(agx_nir_lower_apple9_native_object(
          nir, true, &key, &opts, &info, &reason));
       EXPECT_NE(reason, nullptr);
       ralloc_free(nir);
@@ -636,7 +636,7 @@ TEST(Apple9NativeObject, ZeroGridConditionalAndEarlyReturn)
       agx_shader_part part = {};
       agx_apple9_mesh_body_info info = {};
       const char *reason = nullptr;
-      ASSERT_TRUE(agx_compile_apple9_native_object_ex(
+      ASSERT_TRUE(agx_compile_apple9_native_object(
          b.shader, true, &key, &opts, &part, &info, &reason))
          << "mode " << mode << ": " << (reason ? reason : "");
       EXPECT_EQ(part.info.scratch_size, 0u);
@@ -781,7 +781,7 @@ TEST(Apple9NativeObject, HardwarePerParentPayloadSR)
       };
       agx_apple9_mesh_body_info info = {};
       const char *reason = nullptr;
-      ASSERT_TRUE(agx_nir_lower_apple9_native_object_ex(
+      ASSERT_TRUE(agx_nir_lower_apple9_native_object(
          lower_probe, true, &key, &opts, &info, &reason))
          << (reason ? reason : "");
       EXPECT_TRUE(info.key.hw_payload);
@@ -795,7 +795,7 @@ TEST(Apple9NativeObject, HardwarePerParentPayloadSR)
       ralloc_free(lower_probe);
 
       agx_shader_part part = {};
-      ASSERT_TRUE(agx_compile_apple9_native_object_ex(
+      ASSERT_TRUE(agx_compile_apple9_native_object(
          nir, true, &key, &opts, &part, &info, &reason))
          << (reason ? reason : "");
       EXPECT_TRUE(info.key.hw_payload);
@@ -820,7 +820,7 @@ TEST(Apple9NativeObject, HardwarePerParentPayloadSR)
       agx_shader_part part = {};
       agx_apple9_mesh_body_info info = {};
       const char *reason = nullptr;
-      ASSERT_TRUE(agx_compile_apple9_native_object_ex(
+      ASSERT_TRUE(agx_compile_apple9_native_object(
          nir, true, &key, &opts, &part, &info, &reason))
          << (reason ? reason : "");
       EXPECT_TRUE(info.key.hw_payload);
@@ -882,7 +882,7 @@ TEST(Apple9NativeObject, HardwarePerParentPayloadSR)
       };
       agx_apple9_mesh_body_info info = {};
       const char *reason = nullptr;
-      EXPECT_FALSE(agx_nir_lower_apple9_native_object_ex(
+      EXPECT_FALSE(agx_nir_lower_apple9_native_object(
          bad_obj, true, &key, &opts, &info, &reason));
       ralloc_free(bad_obj);
 

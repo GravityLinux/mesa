@@ -110,8 +110,7 @@ check(unsigned max_v, unsigned max_p, unsigned logical,
    CHECK(supported);
    CHECK(nir->info.mesh.max_vertices_out == max_v);
    struct agx_apple9_native_mesh_options options = {
-      .physical_threads = 32, .packed_index_publication = true,
-      .publication_rounds = true, .attributes = true, .primitive_vertices = true,
+      .physical_threads = 32, .attributes = true, .primitive_vertices = true,
       .link_clip_distances = true,
       .outputs_flat = VARYING_BIT_VAR(1), .outputs_linear = VARYING_BIT_VAR(2),
    };

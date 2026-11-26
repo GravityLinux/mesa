@@ -607,17 +607,12 @@ hk_nir_gs_fused_mesh(const nir_shader *vs_source, const nir_shader *gs_source,
       pack = raw_pack >= 2 ? (1u << (util_last_bit(raw_pack) - 1)) : 1u;
       mesh_max_v = pack * v_out;
       mesh_max_p = pack * p_per_run;
-      mesh_threads = (pack == 1 && v_out == 3 && p_per_run == 1) ? 16 : 32;
+      mesh_threads = 32;
    } else {
       pack = 1;
       mesh_threads = 32;
       mesh_max_v = v_out;
       mesh_max_p = p_per_run;
-      if (cull_size && mesh_max_v == 3 && mesh_max_p == 1) {
-         /* Cull distances require packed-index publication (publication_rounds). */
-         mesh_max_v = 4;
-         mesh_max_p = 2;
-      }
    }
 
    /* Prepare VS template for inlining (only if GS reads at least one VS output). */

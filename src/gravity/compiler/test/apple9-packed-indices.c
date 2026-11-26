@@ -58,23 +58,18 @@ int main(void)
 {
    glsl_type_singleton_init_or_ref();participation();
    unsigned accepted=0,rejected=0;
-   const unsigned cases[][4]={{3,1,16,1},{3,2,16,1},{16,16,16,1},{16,21,16,1},
-      /* Beyond one 16/32-entry round: destination-addressed rounds. */
-      {32,32,32,1},{32,42,32,1},{16,22,16,1},{32,43,32,1},{17,2,16,1},{64,1,64,0}};
+   const unsigned cases[][4]={{3,1,32,1},{3,2,32,1},{16,16,32,1},{16,21,32,1},
+      /* Beyond one 32-entry round: destination-addressed rounds. */
+      {32,32,32,1},{32,42,32,1},{32,43,32,1},{17,2,32,1},{3,1,16,0},{64,1,64,0}};
    for(unsigned i=0;i<ARRAY_SIZE(cases);++i) {
       unsigned v=cases[i][0],p=cases[i][1],t=cases[i][2];
-      const struct agx_apple9_native_mesh_options opts={.physical_threads=t,.packed_index_publication=true};
+      const struct agx_apple9_native_mesh_options opts={.physical_threads=t};
       const char *why=NULL; struct agx_shader_part code={0}; struct agx_apple9_mesh_body_info info;
       nir_shader *nir=source(v,p,t);
       bool ok=agx_compile_apple9_native_mesh(nir,true,&opts,&code,&info,&why);
       if(ok!=cases[i][3])fprintf(stderr,"V%u P%u T%u: %s\n",v,p,t,why?why:"compiled");
       CHECK(ok==cases[i][3]); if(ok)++accepted;else ++rejected;
       free(code.binary);ralloc_free(nir);
-      if(v!=3 || p!=1) {
-         nir=source(v,p,t);struct agx_apple9_native_mesh_options off={.physical_threads=t};
-         CHECK(!agx_nir_lower_apple9_native_mesh(nir,true,&off,&info,&why));
-         ralloc_free(nir);
-      }
       nir=source(v,p,t);
       CHECK(!agx_nir_lower_apple9_native_mesh(nir,false,&opts,&info,&why));
       ralloc_free(nir);

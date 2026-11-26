@@ -148,19 +148,7 @@ bool hk_apple9_native_object_grid_valid(const uint32_t groups[3]);
 
 /* Zero rejects an invalid logical shape before any multiplication overflows. */
 unsigned hk_apple9_native_mesh_threads(const uint16_t local_size[3]);
-/* Research envelope beyond one publication round at physical T16/T32;
- * independent of the qualified class list. */
-bool hk_apple9_native_mesh_round_counts_eligible(const uint16_t local_size[3],
-                                                 unsigned vertices,
-                                                 unsigned primitives);
-/* Research envelope of the publication model at T32: every T16/T32
- * declaration up to V256/P256 except V3/P1. */
-bool hk_apple9_native_mesh_model_counts_eligible(const uint16_t local_size[3],
-                                                 unsigned vertices,
-                                                 unsigned primitives);
-bool hk_apple9_native_mesh_round_shape_eligible_ex(const nir_shader *nir,
-                                                   bool allow_task_payload);
-bool hk_apple9_native_mesh_round_shape_eligible(const nir_shader *nir);
+bool hk_apple9_native_mesh_shape_eligible(const nir_shader *nir);
 
 bool hk_apple9_native_shader_valid(
    const struct agx_shader_info *code,

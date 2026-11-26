@@ -93,13 +93,12 @@ check(unsigned vertices, unsigned primitives, unsigned actual, bool distance,
    /* Capability probing must not consume the source output. */
    CHECK(nir->info.outputs_written & VARYING_BIT_CULL_PRIMITIVE);
    struct agx_apple9_native_mesh_options options = {
-      .physical_threads = 32, .packed_index_publication = true,
-      .publication_rounds = true,
+      .physical_threads = 32,
    };
    struct agx_apple9_mesh_body_info body;
    CHECK(agx_nir_lower_apple9_native_mesh(nir, true, &options, &body, &why));
    CHECK(body.cull_primitive && body.cull_distances == distance);
-   CHECK(!body.layout.culling && !body.layout.primitive_components);
+   CHECK(!body.layout.primitive_components);
    CHECK(body.cull_primitive_B == 12 + (distance ? vertices * 4 : 0));
    nir_function_impl *impl = nir_shader_get_entrypoint(nir);
    nir_foreach_block(block, impl) {
@@ -178,7 +177,7 @@ check(unsigned vertices, unsigned primitives, unsigned actual, bool distance,
    stale = body;
    stale.cull_primitive_B++;
    CHECK(!hk_apple9_native_shader_valid(&code.info, &stale, HK_APPLE9_NATIVE_MESH));
-   CHECK(body.cull_primitive && !body.layout.culling);
+   CHECK(body.cull_primitive);
    CHECK(code.info.apple9_varyings.count == 0 && !code.info.scratch_size);
    printf("V%u P%u actual%u distance%u bool%u: indices exact, binary %u bytes\n",
           vertices, primitives, actual, distance, boolean, code.info.binary_size);

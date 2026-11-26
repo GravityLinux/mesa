@@ -2699,16 +2699,15 @@ TEST(Apple9MeshNativeExpand, MultiVertexMultiPrimitiveTrianglesAndWorkgroups)
       unsigned max_v, max_p;
       uint16_t wg[3];
       unsigned physical;
-      bool rounds;
       bool dynamic_counts;
       bool write_var0;
    } cases[] = {
-      {6, 2, {6, 1, 1}, 16, false, false, false},
-      {6, 2, {16, 1, 1}, 32, true, true, true},
-      {64, 64, {32, 1, 1}, 32, true, true, true},
-      {64, 64, {4, 4, 4}, 32, true, true, true},
-      {96, 32, {2, 4, 16}, 32, true, false, true},
-      {256, 256, {32, 1, 1}, 32, true, true, false},
+      {6, 2, {6, 1, 1}, 32, false, false},
+      {6, 2, {16, 1, 1}, 32, true, true},
+      {64, 64, {32, 1, 1}, 32, true, true},
+      {64, 64, {4, 4, 4}, 32, true, true},
+      {96, 32, {2, 4, 16}, 32, false, true},
+      {256, 256, {32, 1, 1}, 32, true, false},
    };
 
    for (const auto &c : cases) {
@@ -2723,8 +2722,6 @@ TEST(Apple9MeshNativeExpand, MultiVertexMultiPrimitiveTrianglesAndWorkgroups)
 
       agx_apple9_native_mesh_options opts = {};
       opts.physical_threads = c.physical;
-      opts.packed_index_publication = true;
-      opts.publication_rounds = c.rounds;
       opts.attributes = c.write_var0;
 
       nir_shader *lowered = build_native_mesh_shader(spec);
@@ -2802,8 +2799,6 @@ TEST(Apple9MeshNativeExpand, UnusedPointSizeDroppedOnTrianglesAndLines)
 
       agx_apple9_native_mesh_options opts = {};
       opts.physical_threads = 32;
-      opts.packed_index_publication = true;
-      opts.publication_rounds = true;
 
       nir_shader *nir = build_native_mesh_shader(spec);
       agx_shader_part code = {};
@@ -2852,8 +2847,6 @@ TEST(Apple9MeshNativeExpand, PointsTopologyAndPointSizeBuiltin)
 
          agx_apple9_native_mesh_options opts = {};
          opts.physical_threads = 32;
-         opts.packed_index_publication = true;
-         opts.publication_rounds = true;
          opts.attributes = true;
 
          nir_shader *lowered = build_native_mesh_shader(spec);
@@ -2927,8 +2920,8 @@ TEST(Apple9MeshNativeExpand, PointsTopologyAndPointSizeBuiltin)
    }
 
    /* G12: Points support CullPrimitive & CullDistance via compact-surviving-
-    * indices, and still require publication_rounds at T32. */
-   for (unsigned mode = 0; mode < 3; ++mode) {
+    * indices at unified T32. */
+   for (unsigned mode = 0; mode < 2; ++mode) {
       NativeMeshSpec spec;
       spec.prim = MESA_PRIM_POINTS;
       spec.max_v = 8;
@@ -2936,27 +2929,20 @@ TEST(Apple9MeshNativeExpand, PointsTopologyAndPointSizeBuiltin)
       spec.wg[0] = 32;
       if (mode == 0)
          spec.write_cull_prim = true;
-      else if (mode == 1)
+      else
          spec.cull_distances = 1;
 
       agx_apple9_native_mesh_options opts = {};
       opts.physical_threads = 32;
-      opts.packed_index_publication = true;
-      opts.publication_rounds = mode != 2;
 
       nir_shader *nir = build_native_mesh_shader(spec);
       agx_apple9_mesh_body_info info = {};
       const char *reason = nullptr;
       bool ok = agx_nir_lower_apple9_native_mesh(nir, true, &opts, &info,
                                                  &reason);
-      if (mode == 2) {
-         EXPECT_FALSE(ok);
-         EXPECT_NE(reason, nullptr);
-      } else {
-         EXPECT_TRUE(ok) << (reason ?: "");
-         EXPECT_EQ(info.cull_primitive, mode == 0);
-         EXPECT_EQ(info.cull_distances, mode == 1 ? 1u : 0u);
-      }
+      EXPECT_TRUE(ok) << (reason ?: "");
+      EXPECT_EQ(info.cull_primitive, mode == 0);
+      EXPECT_EQ(info.cull_distances, mode == 1 ? 1u : 0u);
       ralloc_free(nir);
    }
 }
@@ -2965,21 +2951,20 @@ TEST(Apple9MeshNativeExpand, LayerViewportAndPrimitiveIdBuiltins)
 {
    struct {
       unsigned max_v, max_p;
-      bool broadcast;
       bool layer, viewport, prim_id, var0;
       unsigned clips;
       bool gather_info;
    } cases[] = {
-      /* P1 broadcast: Layer only, Viewport only, and both + PrimitiveID. */
-      {3, 1, true, true, false, false, false, 0, true},
-      {3, 1, true, false, true, false, false, 0, true},
-      {3, 1, true, true, true, true, true, 2, true},
+      /* V3/P1: Layer only, Viewport only, and both + PrimitiveID. */
+      {3, 1, true, false, false, false, 0, true},
+      {3, 1, false, true, false, false, 0, true},
+      {3, 1, true, true, true, true, 2, true},
       /* Multi-primitive (V6/P2 and V64/P64) via provoking-vertex copies. */
-      {6, 2, false, true, false, false, false, 0, true},
-      {6, 2, false, false, true, false, false, 0, true},
-      {64, 64, false, true, true, true, true, 2, true},
+      {6, 2, true, false, false, false, 0, true},
+      {6, 2, false, true, false, false, 0, true},
+      {64, 64, true, true, true, true, 2, true},
       /* Works even if caller did not pre-populate nir->info.per_primitive_outputs. */
-      {6, 2, false, true, true, true, false, 0, false},
+      {6, 2, true, true, true, false, 0, false},
    };
 
    for (const auto &c : cases) {
@@ -2989,7 +2974,7 @@ TEST(Apple9MeshNativeExpand, LayerViewportAndPrimitiveIdBuiltins)
       NativeMeshSpec spec;
       spec.max_v = c.max_v;
       spec.max_p = c.max_p;
-      spec.wg[0] = c.broadcast ? 16 : 32;
+      spec.wg[0] = 32;
       spec.write_var0 = c.var0;
       spec.write_layer = c.layer;
       spec.write_viewport = c.viewport;
@@ -2998,12 +2983,9 @@ TEST(Apple9MeshNativeExpand, LayerViewportAndPrimitiveIdBuiltins)
       spec.gather_info = c.gather_info;
 
       agx_apple9_native_mesh_options opts = {};
-      opts.physical_threads = c.broadcast ? 16 : 32;
-      opts.packed_index_publication = !c.broadcast;
-      opts.publication_rounds = !c.broadcast;
+      opts.physical_threads = 32;
       opts.attributes = true;
-      opts.primitive_broadcast = c.broadcast;
-      opts.primitive_vertices = !c.broadcast;
+      opts.primitive_vertices = true;
       opts.layer_viewport = true;
 
       nir_shader *lowered = build_native_mesh_shader(spec);
@@ -3015,9 +2997,7 @@ TEST(Apple9MeshNativeExpand, LayerViewportAndPrimitiveIdBuiltins)
       EXPECT_TRUE(info.writes_layer_viewport);
       EXPECT_FALSE(info.writes_point_size);
       EXPECT_EQ(info.clip_distances, c.clips);
-      if (!c.broadcast) {
-         EXPECT_EQ(info.layout.max_vertices, c.max_v + c.max_p);
-      }
+      EXPECT_EQ(info.layout.max_vertices, c.max_v + c.max_p);
 
       unsigned expected_varyings =
          unsigned(c.var0) + unsigned(c.viewport) + unsigned(c.prim_id);
@@ -3145,8 +3125,6 @@ TEST(Apple9MeshNativeExpand, ClipDistancePreservedAcrossCullPrimitiveAndSerializ
 
       agx_apple9_native_mesh_options opts = {};
       opts.physical_threads = 32;
-      opts.packed_index_publication = true;
-      opts.publication_rounds = true;
       opts.attributes = true;
       opts.link_clip_distances = c.link_clips;
 
@@ -3191,13 +3169,12 @@ TEST(Apple9MeshNativeExpand, GlobalInvocationIdLogicalStride)
       uint16_t wg[3];
       unsigned physical;
       unsigned max_v, max_p;
-      bool rounds;
    } cases[] = {
-      {{8, 1, 1}, 32, 24, 8, true},
-      {{4, 2, 1}, 16, 3, 1, false},
-      {{8, 4, 1}, 32, 24, 8, true},
-      {{64, 1, 1}, 32, 24, 8, true},
-      {{8, 8, 1}, 32, 24, 8, true},
+      {{8, 1, 1}, 32, 24, 8},
+      {{4, 2, 1}, 32, 3, 1},
+      {{8, 4, 1}, 32, 24, 8},
+      {{64, 1, 1}, 32, 24, 8},
+      {{8, 8, 1}, 32, 24, 8},
    };
 
    for (const auto &c : cases) {
@@ -3247,8 +3224,6 @@ TEST(Apple9MeshNativeExpand, GlobalInvocationIdLogicalStride)
 
       agx_apple9_native_mesh_options opts = {};
       opts.physical_threads = c.physical;
-      opts.packed_index_publication = c.rounds;
-      opts.publication_rounds = c.rounds;
       opts.attributes = true;
 
       nir_shader *lowered = build();
@@ -3284,7 +3259,7 @@ TEST(Apple9MeshNativeExpand, GlobalInvocationIdLogicalStride)
    }
 }
 
-TEST(Apple9MeshNativeExpand, CullingRegionAlignmentIs16ByteAligned)
+TEST(Apple9MeshNativeExpand, CullPrimitiveUsesSharedCompaction)
 {
    for (unsigned max_p : {1u, 2u, 3u, 4u, 5u, 8u, 17u}) {
       NativeMeshSpec spec;
@@ -3297,12 +3272,17 @@ TEST(Apple9MeshNativeExpand, CullingRegionAlignmentIs16ByteAligned)
       agx_apple9_mesh_key key = AGX_APPLE9_MESH_KEY;
       agx_apple9_mesh_body_info info = {};
       const char *reason = nullptr;
-      ASSERT_TRUE(agx_nir_lower_apple9_mesh(nir, &key, &info, &reason))
+      EXPECT_FALSE(agx_nir_lower_apple9_mesh(nir, &key, &info, &reason));
+      ralloc_free(nir);
+
+      nir = build_native_mesh_shader(spec);
+      agx_apple9_native_mesh_options opts = {};
+      opts.physical_threads = 32;
+      ASSERT_TRUE(agx_nir_lower_apple9_native_mesh(nir, true, &opts, &info,
+                                                   &reason))
          << (reason ?: "");
-      EXPECT_TRUE(info.layout.culling);
-      EXPECT_EQ(info.layout.position_B,
-                info.layout.cull_B + ALIGN_POT(max_p * 4, 16));
-      EXPECT_EQ((info.layout.local_size_B - info.layout.cull_B) % 16, 0u);
+      EXPECT_TRUE(info.cull_primitive);
+      EXPECT_EQ(info.cull_primitive_B % 4, 0u);
       ralloc_free(nir);
    }
 }
@@ -3361,8 +3341,6 @@ TEST(Apple9MeshNativeExpand, SixteenBitOutputsRejectedAndWidenedAccepted)
 
    agx_apple9_native_mesh_options opts = {};
    opts.physical_threads = 32;
-   opts.packed_index_publication = true;
-   opts.publication_rounds = true;
    opts.attributes = true;
    opts.primitive_vertices = true;
    opts.outputs_flat = VARYING_BIT_VAR(0);
@@ -3422,8 +3400,8 @@ TEST(Apple9MeshNativeExpand, GuardEmptyGridObjectAndMeshCompile)
    agx_shader_part obj_code = {};
    agx_apple9_mesh_body_info obj_info = {};
    const char *reason = nullptr;
-   ASSERT_TRUE(agx_compile_apple9_native_object(obj, true, &key, &obj_code,
-                                                &obj_info, &reason))
+   ASSERT_TRUE(agx_compile_apple9_native_object(obj, true, &key, nullptr,
+                                                &obj_code, &obj_info, &reason))
       << (reason ?: "");
    EXPECT_TRUE(obj_code.binary && obj_code.info.binary_size > 0);
    free(obj_code.binary);
@@ -3513,8 +3491,6 @@ TEST(Apple9MeshNativeExpand, PerVertexLayerAndViewportPreserveLayerBits)
 
       agx_apple9_native_mesh_options opts = {};
       opts.physical_threads = 32;
-      opts.packed_index_publication = true;
-      opts.publication_rounds = true;
       opts.attributes = true;
       opts.layer_viewport = true;
 
@@ -3606,8 +3582,6 @@ TEST(Apple9MeshNativeExpand, SafeU0BUnlocksWgRows32AndGt40)
 
       agx_apple9_native_mesh_options opts = {};
       opts.physical_threads = 32;
-      opts.packed_index_publication = true;
-      opts.publication_rounds = true;
       opts.attributes = true;
 
       agx_shader_part code = {};
@@ -3681,8 +3655,6 @@ TEST(Apple9MeshNativeExpand, SafeU0BUnlocksWgRows32AndGt40)
 
       agx_apple9_native_mesh_options opts = {};
       opts.physical_threads = 32;
-      opts.packed_index_publication = true;
-      opts.publication_rounds = true;
       opts.attributes = true;
 
       agx_shader_part code = {};
@@ -3749,8 +3721,6 @@ TEST(Apple9MeshNativeExpand, SafeU0BUnlocksWgRows32AndGt40)
 
       agx_apple9_native_mesh_options opts = {};
       opts.physical_threads = 32;
-      opts.packed_index_publication = true;
-      opts.publication_rounds = true;
       opts.attributes = true;
 
       agx_shader_part code = {};
@@ -3850,8 +3820,6 @@ TEST(Apple9MeshNativeExpand, GcdMultiBucketSafeU0BAndHighU0B)
 
       agx_apple9_native_mesh_options opts = {};
       opts.physical_threads = 32;
-      opts.packed_index_publication = true;
-      opts.publication_rounds = true;
       opts.attributes = true;
 
       agx_shader_part code = {};
@@ -3931,8 +3899,6 @@ TEST(Apple9MeshNativeExpand, HardwarePrimitivePlane0xd0AndGetSr0xe2)
 
    agx_apple9_native_mesh_options opts = {};
    opts.physical_threads = 32;
-   opts.packed_index_publication = true;
-   opts.publication_rounds = true;
    opts.attributes = true;
    opts.hw_primitive_outputs = true;
    opts.outputs_linear = VARYING_BIT_VAR(1);
@@ -4038,7 +4004,7 @@ TEST(Apple9MeshNativeExpand, CondRenderQueriesDecoupledPayloadAndReadbacks)
       struct agx_shader_part part = {};
       struct agx_apple9_mesh_body_info info = {};
       const char *reason = nullptr;
-      ASSERT_TRUE(agx_compile_apple9_native_object_ex(
+      ASSERT_TRUE(agx_compile_apple9_native_object(
          b.shader, true, &key, &opts, &part, &info, &reason))
          << (reason ?: "");
       EXPECT_TRUE(info.cond_render_guard);
@@ -4122,8 +4088,6 @@ TEST(Apple9MeshNativeExpand, CondRenderQueriesDecoupledPayloadAndReadbacks)
 
       agx_apple9_native_mesh_options opts = {};
       opts.physical_threads = 32;
-      opts.packed_index_publication = true;
-      opts.publication_rounds = true;
       opts.attributes = true;
       opts.native_object_payload = true;
       opts.native_object_hw_payload = true;
@@ -4191,8 +4155,6 @@ TEST(Apple9Mesh, TightEmittedVertexBoundAndV128P128Hw0xd0)
 
       agx_apple9_native_mesh_options opts = {};
       opts.physical_threads = 32;
-      opts.packed_index_publication = true;
-      opts.publication_rounds = true;
       opts.attributes = true;
       opts.primitive_vertices = true;
 
@@ -4244,8 +4206,6 @@ TEST(Apple9Mesh, TightEmittedVertexBoundAndV128P128Hw0xd0)
 
       agx_apple9_native_mesh_options opts = {};
       opts.physical_threads = 32;
-      opts.packed_index_publication = true;
-      opts.publication_rounds = true;
       opts.attributes = true;
       opts.primitive_vertices = true;
 
@@ -4302,8 +4262,6 @@ TEST(Apple9Mesh, TightEmittedVertexBoundAndV128P128Hw0xd0)
 
       agx_apple9_native_mesh_options opts = {};
       opts.physical_threads = 32;
-      opts.packed_index_publication = true;
-      opts.publication_rounds = true;
       opts.attributes = true;
       opts.primitive_vertices = true;
 

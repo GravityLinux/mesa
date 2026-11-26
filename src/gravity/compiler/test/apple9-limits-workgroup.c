@@ -187,7 +187,7 @@ static void reject(void)
       else if (test == 4) nir->info.workgroup_size_variable = true;
       else if (test == 5) nir->info.api_subgroup_size = 16;
       else if (test == 6) options.physical_threads = 64;
-      else nir->info.workgroup_size[0] = 17, options.physical_threads = 0;
+      else options.physical_threads = 16;
       struct agx_apple9_mesh_body_info info;
       const char *reason = NULL;
       CHECK(!agx_nir_lower_apple9_native_mesh(nir, true, &options, &info, &reason));

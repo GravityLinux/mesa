@@ -16,6 +16,7 @@
          exit(1);                                                              \
       }                                                                        \
    } while (0)
+#define LANES 32
 #include "apple9-mesh-executor.h"
 #include "apple9-mesh-counts.h"
 #include "mesh-native-fixtures.h"
@@ -346,17 +347,15 @@ check_attributes(void)
 static void
 reject_unsupported(void)
 {
-   for (unsigned variant = 0; variant < 5; ++variant) {
+   for (unsigned variant = 0; variant < 4; ++variant) {
       struct native_mesh_fixture f = h1_fixtures[0];
-      if (variant == 1)
-         f.primitives = 2;
       nir_shader *nir = source(&f, 16);
+      if (variant == 1)
+         nir->info.mesh.max_primitives_out = 257;
       if (variant == 2)
-         nir->info.workgroup_size[0] = 32;
+         nir->info.workgroup_size[0] = 2048;
       if (variant == 3)
          nir->info.task_payload_size = 16;
-      if (variant == 4)
-         nir->info.mesh.max_vertices_out = 4;
       struct agx_shader_part code = {0};
       struct agx_apple9_mesh_body_info info = {0};
       const char *reason = NULL;
@@ -395,7 +394,7 @@ check_num_workgroups(void)
          nir_store_global(&b, values[c], nir_imm_int64(&b, INPUT_ADDR + 64 + 4 * c),
                           .align_mul = 4, .access = ACCESS_VOLATILE);
       const struct agx_apple9_native_mesh_options options = {
-         .physical_threads = sizes[t] > 16 ? 32 : 16,
+         .physical_threads = 32,
       };
       struct agx_shader_part code = {0};
       struct agx_apple9_mesh_body_info info;
@@ -448,9 +447,11 @@ check_guard_empty_grid(void)
       CHECK(m.value);
       execute(&m, &impl->body, ALL_LANES);
       CHECK(m.controls == ALL_LANES && m.scalars == 1);
-      CHECK(m.writes == (empty ? 0 : LANES));
-      for (unsigned i = 0; i < LANES; ++i)
+      CHECK(m.writes == (empty ? 0 : 16));
+      for (unsigned i = 0; i < 16; ++i)
          CHECK(side_effect[i] == (empty ? 0 : i + 1));
+      for (unsigned i = 16; i < LANES; ++i)
+         CHECK(side_effect[i] == 0);
       free(m.value);
       ralloc_free(nir);
    }

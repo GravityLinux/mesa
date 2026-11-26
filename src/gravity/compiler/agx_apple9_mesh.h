@@ -81,12 +81,6 @@ struct agx_apple9_mesh_key {
 /* Hardware task payload limit (16 KiB, matching Profile::PAYLOAD_BYTES). */
 #define AGX_APPLE9_MAX_TASK_PAYLOAD_BYTES 16384u
 
-bool agx_apple9_native_workgroup_valid(const nir_shader *nir,
-                                       unsigned max_invocations,
-                                       const char **reason);
-bool agx_apple9_native_workgroup_supported(const nir_shader *nir,
-                                          const char **reason);
-
 static inline unsigned
 agx_apple9_mesh_indices_per_primitive(enum mesa_prim prim)
 {
@@ -109,13 +103,9 @@ agx_apple9_mesh_primitive_count_offset(unsigned max_primitives,
    return ALIGN_POT(max_primitives * indices_per_primitive, 16);
 }
 
-/* Output declaration class shared by early driver IO lowering and the native
- * compiler. Other eligibility checks still depend on the body and shader key. */
-bool agx_apple9_native_mesh_shape_eligible(const nir_shader *nir);
-
 /* 32-bit component maps shared with the future launch and fragment linkers.
  * Local vertex outputs are component-major; primitive attributes are device
- * records. Indices and culling have distinct byte-addressed local regions. */
+ * records. Indices have a distinct byte-addressed local region. */
 /* Most entries a single channel or packed-index collective publishes; more
  * vertices or index words repeat it with an explicit destination. */
 #define AGX_APPLE9_PUBLICATION_ROUND 32
@@ -133,7 +123,6 @@ struct agx_apple9_mesh_layout {
    unsigned primitive_count_B, vertex_count_B, cull_B, position_B;
    unsigned vertex_pitch_B, primitive_stride_B, local_size_B;
    unsigned indices_per_primitive;
-   bool culling;
    /* True when runtime SetMeshOutputsEXT primitive counts may span multiple
     * 64-byte index-row buckets (>4 rows) within one draw, preventing a single
     * constant wrap-safe ring stride across workgroups. */
@@ -411,8 +400,6 @@ struct agx_apple9_mesh_body_info {
    bool requires_native_entry;
    bool requires_object_completion;
    bool requires_mesh_completion;
-   /* Lowered for multi-round publication at T32 (bound at upload). */
-   bool publication_rounds;
    /* Rasterizer point size (points topology) and packed layer/viewport word
     * published in VS UVS order after user varyings and before clip distances. */
    bool writes_point_size;
@@ -429,8 +416,6 @@ struct agx_apple9_mesh_body_info {
     * consumed before publication. They are not hardware cull records. */
    bool cull_primitive;
    unsigned cull_primitive_B;
-   /* V3/P1 primitive outputs lowered to flat planes or a local cull flag. */
-   uint64_t primitive_broadcast;
    /* Multi-primitive flat attributes use one private provoking vertex per
     * primitive. Body stores occupy rows starting at original_max_vertices;
     * completion compacts them after the actual application vertices. */
@@ -498,37 +483,13 @@ agx_apple9_mesh_argument_words(const struct agx_apple9_mesh_key *key)
 }
 
 /* Validate supported normal mesh/task NIR and lower only the understood IO.
- * Returns success, not progress. Rejects unsupported IO before changing NIR.
- * IO must already use per-vertex/per-primitive intrinsics and explicit payload
- * offsets; shared IO must also be explicit. Dynamic vertex/primitive indices
- * and component write masks work. Mesh shared IO is rebased after outputs;
- * task shared IO remains unsupported. */
+ * Returns success, not progress. Rejects unsupported IO before changing NIR. */
 bool agx_nir_lower_apple9_mesh(nir_shader *nir,
                                const struct agx_apple9_mesh_key *key,
                                struct agx_apple9_mesh_body_info *info,
                                const char **reason);
 
-/* Lower load_global_invocation_id to workgroup_id * workgroup_size +
- * local_invocation_id before rewriting logical workgroup dimensions to a
- * different physical launch width or 1D flattened shape. */
-bool agx_nir_lower_apple9_mesh_global_id(nir_shader *nir);
-
-/* Preserve logical workgroup system values while masking extra completion
- * invocations between converged workgroup barriers. Call after IO/return
- * lowering and before ordinary compilation. Returns success, not progress.
- * Barriers nested in application branches/loops take the flag protocol in
- * the output count header, which needs the body layout. */
-bool agx_nir_mask_apple9_mesh_body(nir_shader *nir,
-                                   const struct agx_apple9_mesh_key *key,
-                                   const struct agx_apple9_mesh_layout *layout,
-                                   const char **reason);
-
-/* Emit the understood dataflow of the generated object completion helper:
- * an output fence, then one local grid-word export per invocation 0/1/2.
- * The caller must provide a collective helper context. This is not a valid
- * inline task epilogue: call/frame/entry setup remains unresolved. */
 struct nir_builder;
-void agx_nir_apple9_mesh_workgroup_barrier(struct nir_builder *b);
 /* Expand collective grid calls after NIR optimization and validate closed
  * regions before selection. Returns success, including when no calls exist. */
 bool agx_nir_lower_apple9_object_calls(struct nir_shader *nir, const char **reason);
@@ -547,15 +508,6 @@ nir_shader *agx_nir_apple9_taskless_object(
  * the mesh shader. */
 nir_shader *agx_nir_apple9_taskless_object_guarded(
    const struct agx_apple9_mesh_key *key);
-
-/* Compile the taskless producer and a token-free collective grid call in one
- * allocation unit. The measured width-16/convention-1/POP2 contract remains
- * provisional pending portability and GPR-preservation results. body_only
- * stays set: native entry, frame backing and reservation/submission are still
- * driver promotion gates. The disabled gate neither mutates NIR nor output. */
-bool agx_compile_apple9_taskless_object(
-   bool enable_native_mesh, const struct agx_apple9_mesh_key *key,
-   struct agx_shader_part *out, const char **reason);
 
 /* Options for lowering real application MESA_SHADER_TASK shaders into native
  * Apple9 OBJECT programs with optional 16 KiB task payload and child-grid
@@ -591,37 +543,18 @@ struct agx_apple9_native_object_options {
 /* Application or taskless task NIR -> native Apple9 OBJECT program.
  * Supports 1..16 invocations at physical T16 or 1..1024 invocations at physical
  * T32 (serialized), user shared memory (<= 32 KiB minus grid header), task
- * payload (<= 16 KiB) with loads/stores/atomics via AGX_APPLE9_MESH_PAYLOAD_UNIFORM,
- * and 0/1/conditional launch_mesh_workgroups. Both entrypoints retain body_only. */
-bool agx_nir_lower_apple9_native_object_ex(
+ * payload (<= 16 KiB), and 0/1/conditional launch_mesh_workgroups. */
+bool agx_nir_lower_apple9_native_object(
    nir_shader *nir, bool enable_native_mesh,
    const struct agx_apple9_mesh_key *key,
    const struct agx_apple9_native_object_options *options,
    struct agx_apple9_mesh_body_info *info, const char **reason);
-bool agx_nir_lower_apple9_native_object(
-   nir_shader *nir, bool enable_native_mesh,
-   const struct agx_apple9_mesh_key *key,
-   struct agx_apple9_mesh_body_info *info, const char **reason);
-bool agx_compile_apple9_native_object_ex(
+bool agx_compile_apple9_native_object(
    nir_shader *nir, bool enable_native_mesh,
    const struct agx_apple9_mesh_key *key,
    const struct agx_apple9_native_object_options *options,
    struct agx_shader_part *out, struct agx_apple9_mesh_body_info *info,
    const char **reason);
-bool agx_compile_apple9_native_object(
-   nir_shader *nir, bool enable_native_mesh,
-   const struct agx_apple9_mesh_key *key, struct agx_shader_part *out,
-   struct agx_apple9_mesh_body_info *info, const char **reason);
-
-/* Compile the lowered body through ordinary instruction selection and RA.
- * The returned binary is deliberately body-only (see info), not a production
- * native launch path. Native compilation is separate from the compute-emulated
- * Vulkan backend. */
-bool agx_compile_apple9_mesh_body(nir_shader *nir,
-                                  const struct agx_apple9_mesh_key *key,
-                                  struct agx_shader_part *out,
-                                  struct agx_apple9_mesh_body_info *info,
-                                  const char **reason);
 
 /* Compile already lowered native IO plus caller-owned generated operations.
  * This retains the body-only upload gate; an executable client must supply
@@ -632,10 +565,10 @@ bool agx_compile_apple9_mesh_lowered(nir_shader *nir,
                                      const char **reason);
 
 /* Fragment interpolation uses the same grouped scalar order as VS output.
- * NULL selects the position-only, zero-to-one-depth contract. */
+ * NULL selects the position-only, zero-to-one-depth contract at T32. */
 struct agx_apple9_native_mesh_options {
-   /* Zero uses the qualified T16 launch. T32 executes up to 1024 logical
-    * invocations as serialized subgroups; the driver must qualify that launch. */
+   /* Zero or AGX_APPLE9_NATIVE_SERIAL_THREADS (T32). Executes 1..1024 logical
+    * invocations as serialized subgroups with unified T32 packed-index rounds. */
    unsigned physical_threads;
    bool clip_halfz;
    /* Dynamic depth_clip_negative_one_to_one: load float clip_z_coeff
@@ -644,18 +577,11 @@ struct agx_apple9_native_mesh_options {
    uint16_t clip_z_ubo;
    uint32_t clip_z_offset_B;
    bool attributes;
-   /* Exact single-primitive lowering; no native primitive-record ABI. */
-   bool primitive_broadcast;
    bool primitive_vertices;
    /* Hardware 0xd0 per-primitive output plane (GET_SR 0xe2/0xe3 + +1 flat
-    * linking plane). Automatically selected on V + P > 256 or vertex/primitive
+    * linking plane). Automatically selected on V + P >= 256 or vertex/primitive
     * slot collisions, or forced when set. */
    bool hw_primitive_outputs;
-   /* Provisional packed-index publication. Compiler-only opt-in until the
-    * narrow declaration class and launch path receive device qualification. */
-   bool packed_index_publication;
-   /* The driver selected multi-round publication; requires T32. */
-   bool publication_rounds;
    /* The fragment shader reads gl_ClipDistance: also link the distances as
     * varyings; the rasterizer copy then reads private mirror planes. */
    bool link_clip_distances;
@@ -686,14 +612,7 @@ struct agx_apple9_native_mesh_options {
    uint64_t outputs_flat, outputs_linear;
 };
 
-struct nir_builder;
-void agx_nir_apple9_emit_query_add(struct nir_builder *b, nir_def *params_ptr,
-                                   unsigned field_offset, nir_def *delta);
-
-/* Candidate number of publishing lanes for packed 8-bit topology indices.
- * Caller proves ceil(K * maximum_P / 4) fits the physical completion width.
- * The result is a prefix length, not a per-lane source offset. */
-struct nir_builder;
+/* Number of publishing lanes for packed 8-bit topology indices. */
 nir_def *agx_nir_apple9_index_publication_lanes(struct nir_builder *b,
                                               nir_def *primitives, unsigned k);
 

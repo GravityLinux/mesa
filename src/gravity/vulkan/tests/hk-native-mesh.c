@@ -53,7 +53,7 @@ check_contract(bool object, unsigned attributes)
    struct agx_apple9_mesh_body_info info = {0};
    const char *reason = NULL;
    const struct agx_apple9_native_mesh_options options = {.attributes = true};
-   CHECK(object ? agx_compile_apple9_native_object(nir, true, &k, &part, &info, &reason)
+   CHECK(object ? agx_compile_apple9_native_object(nir, true, &k, NULL, &part, &info, &reason)
                 : agx_compile_apple9_native_mesh(nir, true, &options, &part, &info, &reason));
    enum hk_apple9_native_stage stage = object ? HK_APPLE9_NATIVE_OBJECT
                                              : HK_APPLE9_NATIVE_MESH;
@@ -95,7 +95,7 @@ check_contract(bool object, unsigned attributes)
    bad.local_size = 128;
    CHECK(!hk_apple9_native_shader_valid(&bad, &info, stage));
    bad = part.info;
-   bad.workgroup_size[0] = 32;
+   bad.workgroup_size[0] = object ? 32 : 16;
    CHECK(!hk_apple9_native_shader_valid(&bad, &info, stage));
    struct agx_apple9_mesh_body_info wrong = info;
    wrong.shared_size_B = 4;
@@ -181,8 +181,6 @@ check_contract(bool object, unsigned attributes)
       CHECK(!agx_apple9_mesh_state_build(packet, &state));
       state.has_object_stage = true;
       state.task_payload_size_B = 0;
-      state.primitive_output.components = 1;
-      CHECK(!agx_apple9_mesh_state_build(packet, &state));
    }
    free(part.binary);
    ralloc_free(nir);
@@ -201,7 +199,7 @@ mask_fixtures(void)
       struct agx_shader_part part = {0};
       struct agx_apple9_mesh_body_info info;
       const char *reason = NULL;
-      CHECK(agx_compile_apple9_native_object(nir, true, &key, &part, &info, &reason));
+      CHECK(agx_compile_apple9_native_object(nir, true, &key, NULL, &part, &info, &reason));
       CHECK(info.logical_size[0] == sizes[i]);
       uint32_t local[3];
       for (unsigned c = 0; c < 3; ++c)
@@ -255,7 +253,7 @@ check_shared_admission(unsigned attributes, unsigned shared_bytes,
    struct agx_shader_part part = {0};
    struct agx_apple9_mesh_body_info info = {0};
    const char *reason = NULL;
-   unsigned threads = logical_threads <= 16 ? 16 : 32;
+   unsigned threads = 32;
    const struct agx_apple9_native_mesh_options options = {
       .attributes = true, .physical_threads = threads,
    };

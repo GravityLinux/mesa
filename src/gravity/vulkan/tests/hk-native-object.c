@@ -303,8 +303,8 @@ check_shader_and_vdm_contract(void)
       struct agx_shader_part part = {0};
       struct agx_apple9_mesh_body_info info = {0};
       const char *reason = NULL;
-      CHECK(agx_compile_apple9_native_object_ex(nir, true, &key, &opts, &part,
-                                                &info, &reason));
+      CHECK(agx_compile_apple9_native_object(nir, true, &key, &opts, &part,
+                                             &info, &reason));
       CHECK(hk_apple9_native_shader_valid(&part.info, &info,
                                           HK_APPLE9_NATIVE_OBJECT));
       struct agx_apple9_launch_parameters launch = {0};

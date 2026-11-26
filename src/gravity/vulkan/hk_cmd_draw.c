@@ -2898,8 +2898,6 @@ hk_apple9_native_mesh_leaves_eligible(struct hk_cmd_buffer *cmd,
    }
    return hk_apple9_native_mesh_state_eligible(
       cmd, direct, count_addr,
-      (main->info.apple9_native.primitive_broadcast &
-         VARYING_BIT_CULL_PRIMITIVE) ||
       main->info.apple9_native.cull_distances ||
       main->info.apple9_native.cull_primitive);
 }

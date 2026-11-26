@@ -956,7 +956,7 @@ test_fused_outputs_and_compile(void)
       const char *reason = NULL;
       CHECK(hk_apple9_compile_gs_fused_mesh_program(vs, gs, &key, &part, &info,
                                                     &finfo, &reason));
-      CHECK(part.binary && info.publication_rounds && finfo.pack == 1 &&
+      CHECK(part.binary && finfo.pack == 1 &&
             info.layout.max_vertices == 64 && info.layout.max_primitives == 62);
       CHECK(hk_apple9_native_shader_valid(&part.info, &info,
                                           HK_APPLE9_NATIVE_MESH));
@@ -1045,7 +1045,7 @@ test_fused_outputs_and_compile(void)
       CHECK(hk_apple9_compile_gs_fused_mesh_program(vs, gs, &key, &part, &info,
                                                     &finfo, &reason));
       CHECK(part.binary && info.clip_distances == 1 && info.cull_distances == 2 &&
-            info.publication_rounds && info.layout.max_vertices == 4);
+            info.layout.max_vertices == 3 && info.layout.max_primitives == 1);
       CHECK(hk_apple9_native_shader_valid(&part.info, &info,
                                           HK_APPLE9_NATIVE_MESH));
       free(part.binary);

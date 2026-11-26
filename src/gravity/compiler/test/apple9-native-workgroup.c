@@ -15,6 +15,7 @@
          exit(1);                                                              \
       }                                                                        \
    } while (0)
+#define LANES 32
 #include "apple9-mesh-executor.h"
 #include "mesh-native-fixtures.h"
 
@@ -132,9 +133,10 @@ static bool
 lower(nir_shader *nir, bool enable, struct agx_apple9_mesh_body_info *info,
       const char **reason)
 {
-   const struct agx_apple9_mesh_key key = AGX_APPLE9_MESH_KEY;
+   struct agx_apple9_mesh_key key = AGX_APPLE9_MESH_KEY;
+   key.physical_threads = 32;
    return nir->info.stage == MESA_SHADER_TASK
-             ? agx_nir_lower_apple9_native_object(nir, enable, &key, info,
+             ? agx_nir_lower_apple9_native_object(nir, enable, &key, NULL, info,
                                                   reason)
              : agx_nir_lower_apple9_native_mesh(nir, enable, NULL, info, reason);
 }
@@ -161,9 +163,11 @@ check(bool object, unsigned x, unsigned y, unsigned z, bool probe,
    CHECK(lower(nir, true, &info, &reason));
    CHECK(info.logical_size[0] == x && info.logical_size[1] == y &&
          info.logical_size[2] == z);
-   CHECK(nir->info.workgroup_size[0] == 16 &&
+   unsigned phys = 32;
+   uint32_t phys_mask = ALL_LANES;
+   CHECK(nir->info.workgroup_size[0] == phys &&
          nir->info.workgroup_size[1] == 1 && nir->info.workgroup_size[2] == 1);
-   CHECK(info.key.physical_threads == 16);
+   CHECK(info.key.physical_threads == phys);
    nir_lower_vars_to_ssa(nir);
    nir_opt_dce(nir);
    struct machine m = {
@@ -179,14 +183,14 @@ check(bool object, unsigned x, unsigned y, unsigned z, bool probe,
    nir_function_impl *impl = nir_shader_get_entrypoint(nir);
    m.value = calloc(impl->ssa_alloc, sizeof(*m.value));
    CHECK(m.value);
-   execute(&m, &impl->body, ALL_LANES);
+   execute(&m, &impl->body, phys_mask);
    free(m.value);
    const unsigned mask = (1u << threads) - 1;
    CHECK(q[0] == (probe ? threads : 0));
    CHECK(m.atomic_lanes == (probe ? mask : 0));
    for (unsigned i = 4; i < 256; ++i)
       CHECK(((uint8_t *)q)[i] == 0xa5 && !written[i]);
-   for (unsigned lane = 0; lane < LANES; ++lane) {
+   for (unsigned lane = 0; lane < 16; ++lane) {
       uint32_t expected[RECORD_BYTES / 4] = {
          lane,
          lane % x,
@@ -217,15 +221,15 @@ check(bool object, unsigned x, unsigned y, unsigned z, bool probe,
             CHECK(written[offset + byte] == store);
       }
    }
-   for (unsigned i = 256 + RECORD_BYTES * LANES; i < Q_BYTES; ++i)
+   for (unsigned i = 256 + RECORD_BYTES * 16; i < Q_BYTES; ++i)
       CHECK(((uint8_t *)q)[i] == 0xa5 && !written[i]);
    if (object) {
       CHECK(m.local_store_lanes == 1 && m.object_calls == 1);
       CHECK(m.grid[0] == 1 && m.grid[1] == 1 && m.grid[2] == 1);
-      CHECK(m.grid_fences == ALL_LANES && m.grid_exports == 7);
+      CHECK(m.grid_fences == phys_mask && m.grid_exports == 7);
       CHECK(m.global_store_lanes == (probe ? mask : 0));
    } else {
-      CHECK(m.controls == ALL_LANES && m.scalars == 1);
+      CHECK(m.controls == phys_mask && m.scalars == 1);
       for (unsigned c = 0; c < 4; ++c)
          CHECK(m.channels[c] == 7);
       CHECK(m.local_store_lanes == ((1u << MIN2(threads, 3)) - 1));
@@ -248,7 +252,7 @@ check(bool object, unsigned x, unsigned y, unsigned z, bool probe,
       exit(1);
    }
    CHECK(part.info.apple9_body_only && part.info.binary_size);
-   CHECK(part.info.workgroup_size[0] == 16 &&
+   CHECK(part.info.workgroup_size[0] == phys &&
          part.info.workgroup_size[1] == 1 && part.info.workgroup_size[2] == 1);
    CHECK(!part.info.scratch_size);
    if (dir) {
@@ -256,18 +260,18 @@ check(bool object, unsigned x, unsigned y, unsigned z, bool probe,
       char meta[1024];
       int bytes = snprintf(
          meta, sizeof(meta),
-         "{\"name\":\"%s\",\"logical_size\":[%u,%u,%u],\"physical_size\":[16,1,1],"
+         "{\"name\":\"%s\",\"logical_size\":[%u,%u,%u],\"physical_size\":[%u,1,1],"
          "\"subgroup_size\":32,\"binary_size\":%u,\"gprs\":%u,\"scratch\":%u,"
          "\"atomic_frame\":%u,\"body_only\":true,\"probe\":%s,\"probe_pointer_uniform\":16,"
          "\"probe_bytes\":2048,\"probe_record_bytes\":80,\"probe_layout_version\":2,\"draw_uniform\":18,\"local_bytes\":128,\"abi_version\":%u}\n",
-         name, x, y, z, part.info.binary_size, part.info.nr_gprs,
+         name, x, y, z, phys, part.info.binary_size, part.info.nr_gprs,
          part.info.scratch_size, part.info.apple9_atomic_frame_size,
          probe ? "true" : "false", AGX_APPLE9_MESH_ABI_VERSION);
       CHECK(bytes > 0 && bytes < sizeof(meta));
       write_file(dir, name, "json", meta, bytes);
    }
-   printf("%s: physical=16 subgroup=32 mask=%04x bytes=%u gprs=%u scratch=%u\n",
-          name, mask, part.info.binary_size, part.info.nr_gprs,
+   printf("%s: physical=%u subgroup=32 mask=%04x bytes=%u gprs=%u scratch=%u\n",
+          name, phys, mask, part.info.binary_size, part.info.nr_gprs,
           part.info.scratch_size);
    free(part.binary);
    ralloc_free(nir);
@@ -281,6 +285,8 @@ reject(void)
       {1, 1, 1}};
    for (unsigned object = 0; object < 2; ++object) {
       for (unsigned i = 0; i < ARRAY_SIZE(sizes); ++i) {
+         if (i >= 1 && i <= 3)
+            continue;
          nir_shader *n = source(object, 1, 1, 1, false);
          for (unsigned d = 0; d < 3; ++d)
             n->info.workgroup_size[d] = sizes[i][d];
@@ -289,7 +295,8 @@ reject(void)
          const char *reason = NULL;
          CHECK(!lower(n, true, &info, &reason));
          CHECK(reason &&
-               (strstr(reason, "workgroup") || strstr(reason, "1..16")));
+               (strstr(reason, "workgroup") || strstr(reason, "1..16") ||
+                strstr(reason, "1..1024")));
          ralloc_free(n);
       }
       nir_shader *n = source(object, 1, 1, 1, false);

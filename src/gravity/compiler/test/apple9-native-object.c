@@ -69,7 +69,7 @@ check_variant(unsigned root, unsigned offset, const uint32_t groups[3])
    CHECK(body->info.workgroup_size[0] == 1);
    struct agx_apple9_mesh_body_info info;
    const char *reason = NULL;
-   CHECK(agx_nir_lower_apple9_native_object(body, true, &key, &info, &reason));
+   CHECK(agx_nir_lower_apple9_native_object(body, true, &key, NULL, &info, &reason));
    struct machine m = {.local_root = root};
    memset(m.local, 0xcd, sizeof(m.local));
    m.region[6] = (struct region){INPUT_ADDR, 12, (uint8_t *)groups, NULL};
@@ -104,9 +104,16 @@ check_variant(unsigned root, unsigned offset, const uint32_t groups[3])
    ralloc_free(b.shader);
 
    struct agx_shader_part part = {0};
-   CHECK(!agx_compile_apple9_taskless_object(false, &key, &part, &reason));
+   struct agx_apple9_mesh_body_info obj_info = {0};
+   nir_shader *gen = agx_nir_apple9_taskless_object(&key);
+   CHECK(gen);
+   CHECK(!agx_compile_apple9_native_object(gen, false, &key, NULL, &part, &obj_info, &reason));
    CHECK(!part.binary && reason);
-   CHECK(agx_compile_apple9_taskless_object(true, &key, &part, &reason));
+   ralloc_free(gen);
+   gen = agx_nir_apple9_taskless_object(&key);
+   CHECK(gen);
+   CHECK(agx_compile_apple9_native_object(gen, true, &key, NULL, &part, &obj_info, &reason));
+   ralloc_free(gen);
    CHECK(part.info.apple9_body_only);
    CHECK(part.info.binary_size && part.info.nr_gprs);
    unsigned calls = 0, returns = 0;
@@ -265,7 +272,7 @@ check_guarded_object(const uint32_t groups[3])
    CHECK(body && body->info.workgroup_size[0] == 1);
    struct agx_apple9_mesh_body_info info;
    const char *reason = NULL;
-   CHECK(agx_nir_lower_apple9_native_object(body, true, &key, &info, &reason));
+   CHECK(agx_nir_lower_apple9_native_object(body, true, &key, NULL, &info, &reason));
    CHECK(agx_nir_lower_apple9_object_calls(body, &reason));
    nir_validate_shader(body, "guarded taskless object");
    struct machine m = {.local_root = key.grid_root};
@@ -318,7 +325,7 @@ check_app_object_execution(bool emit_nonzero)
    };
    struct agx_apple9_mesh_body_info info = {0};
    const char *reason = NULL;
-   CHECK(agx_nir_lower_apple9_native_object_ex(
+   CHECK(agx_nir_lower_apple9_native_object(
       b.shader, true, &key, &opts, &info, &reason));
    CHECK(agx_nir_lower_apple9_object_calls(b.shader, &reason));
    nir_validate_shader(b.shader, "executed app native object");

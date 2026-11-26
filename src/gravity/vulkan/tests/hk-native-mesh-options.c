@@ -16,6 +16,7 @@
 #include "compiler/nir/nir_serialize.h"
 
 #define CHECK(c) do { if (!(c)) { fprintf(stderr, "%u: %s\n", __LINE__, #c); exit(1); } } while (0)
+#define LANES 32
 #include "gravity/compiler/test/apple9-mesh-executor.h"
 
 static const unsigned slots[] = {VARYING_SLOT_VAR0, VARYING_SLOT_VAR3, VARYING_SLOT_VAR5};
@@ -165,7 +166,7 @@ check_primitive_key(void)
    struct agx_apple9_mesh_body_info info;
    const char *reason = NULL;
    CHECK(hk_apple9_compile_native_mesh_program(mesh, &key, &out, &info, &reason));
-   CHECK(info.primitive_broadcast == VARYING_BIT_PRIMITIVE_ID);
+   CHECK(info.primitive_vertices == VARYING_BIT_PRIMITIVE_ID);
    CHECK(out.info.apple9_varyings.mask[VARYING_SLOT_PRIMITIVE_ID] == 1);
    CHECK(out.info.apple9_varyings.group[VARYING_SLOT_PRIMITIVE_ID] == 1);
    free(out.binary);
@@ -192,15 +193,13 @@ check_workgroup_key(const uint16_t size[3], bool shared, unsigned expected)
          == (expected != 0));
    if (expected) {
       CHECK(!memcmp(info.logical_size, size, sizeof(info.logical_size)));
-      CHECK(info.key.physical_threads == expected);
-      CHECK(part.info.workgroup_size[0] == expected);
+      CHECK(info.key.physical_threads == AGX_APPLE9_NATIVE_SERIAL_THREADS);
+      CHECK(part.info.workgroup_size[0] == AGX_APPLE9_NATIVE_SERIAL_THREADS);
       CHECK(part.info.workgroup_size[1] == 1 && part.info.workgroup_size[2] == 1);
       CHECK(hk_apple9_native_shader_valid(&part.info, &info, HK_APPLE9_NATIVE_MESH));
-      /* A cached body cannot change its logical workgroup across the T16/T32
-       * selection boundary while retaining the original compiled width. */
+      /* A cached body cannot change its physical width from unified T32. */
       struct agx_apple9_mesh_body_info stale = info;
-      stale.logical_size[0] = expected == 16 ? 17 : 16;
-      stale.logical_size[1] = stale.logical_size[2] = 1;
+      stale.key.physical_threads = 16;
       CHECK(!hk_apple9_native_shader_valid(&part.info, &stale,
                                           HK_APPLE9_NATIVE_MESH));
       struct agx_apple9_launch_parameters launch;
@@ -291,30 +290,63 @@ check_output_array(bool primitive, bool reverse)
    for (unsigned j = 0; j < 3; ++j)
       indices[j] = reverse ? 2 - j : j;
    indices[3] = 99; /* OOB slot index */
-   struct machine m = {.num_groups = {1, 1, 1}};
-   m.region[5] = (struct region){INPUT_ADDR, sizeof(indices), (uint8_t *)indices, NULL};
    nir_function_impl *impl = nir_shader_get_entrypoint(mesh);
+   if (primitive) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr_safe(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic == nir_intrinsic_mesh_submit_channel_apple9_agx ||
+                intr->intrinsic == nir_intrinsic_mesh_submit_scalar_apple9_agx)
+               nir_instr_remove(instr);
+         }
+      }
+   }
+   uint32_t ubo[256] = {0};
+   struct machine m = {.num_groups = {1, 1, 1}, .ubo_base = 0};
+   m.region[5] = (struct region){INPUT_ADDR, sizeof(indices), (uint8_t *)indices, NULL};
+   m.region[6] = (struct region){0, sizeof(ubo), (uint8_t *)ubo, NULL};
    m.value = calloc(impl->ssa_alloc, sizeof(*m.value));
    CHECK(m.value);
    execute(&m, &impl->body, ALL_LANES);
-   for (unsigned v = 0; v < 3; ++v) {
+   unsigned stride = 4 * info.layout.max_vertices;
+   for (unsigned v = 0; v < (primitive ? 1 : 3); ++v) {
+      unsigned dst_v = primitive ? info.original_max_vertices : v;
       for (unsigned j = 0; j < 3; ++j) {
          for (unsigned c = 0; c < 4; ++c) {
             unsigned slot = VARYING_SLOT_VAR8 + indices[j];
-            unsigned channel = 4 + agx_apple9_varying_index(
-               &part.info.apple9_varyings, slot, c);
-            uint32_t expected = 0x80000 + 100 * (primitive ? 0 : v) + 10 * j + c;
-            CHECK(m.submitted_position[v][channel] == expected);
+            unsigned expected = 0x80000 + 100 * (primitive ? 0 : v) + 10 * j + c;
             CHECK(part.info.apple9_varyings.group[slot] == (primitive ? 1 : 0));
-            unsigned rb_ch = 4 + agx_apple9_varying_index(
-               &part.info.apple9_varyings, VARYING_SLOT_VAR12 + j, c);
-            CHECK(m.submitted_position[v][rb_ch] == expected);
+            if (primitive) {
+               uint32_t got, rb_got;
+               unsigned comp = info.layout.vertex_component[slot][c];
+               unsigned rb_comp = info.layout.vertex_component[VARYING_SLOT_VAR12 + j][c];
+               memcpy(&got, m.local + info.layout.position_B + stride * comp + 4 * dst_v, 4);
+               memcpy(&rb_got, m.local + info.layout.position_B + stride * rb_comp + 4 * dst_v, 4);
+               CHECK(got == expected);
+               CHECK(rb_got == expected);
+            } else {
+               unsigned channel = 4 + agx_apple9_varying_index(
+                  &part.info.apple9_varyings, slot, c);
+               CHECK(m.submitted_position[v][channel] == expected);
+               unsigned rb_ch = 4 + agx_apple9_varying_index(
+                  &part.info.apple9_varyings, VARYING_SLOT_VAR12 + j, c);
+               CHECK(m.submitted_position[v][rb_ch] == expected);
+            }
          }
       }
       for (unsigned c = 0; c < 4; ++c) {
-         unsigned oob_ch = 4 + agx_apple9_varying_index(
-            &part.info.apple9_varyings, VARYING_SLOT_VAR12 + 3, c);
-         CHECK(m.submitted_position[v][oob_ch] == 0);
+         if (primitive) {
+            uint32_t oob_got;
+            unsigned oob_comp = info.layout.vertex_component[VARYING_SLOT_VAR12 + 3][c];
+            memcpy(&oob_got, m.local + info.layout.position_B + stride * oob_comp + 4 * dst_v, 4);
+            CHECK(oob_got == 0);
+         } else {
+            unsigned oob_ch = 4 + agx_apple9_varying_index(
+               &part.info.apple9_varyings, VARYING_SLOT_VAR12 + 3, c);
+            CHECK(m.submitted_position[v][oob_ch] == 0);
+         }
       }
    }
    free(m.value);
@@ -361,9 +393,7 @@ check_capabilities(void)
       nir->info.mesh.max_primitives_out = declarations[i][1];
       /* This producer writes attributes, so every research non-P1
        * declaration compiles through the publication model at T32. */
-      check_capability(nir, hk_apple9_native_mesh_model_counts_eligible(
-                               nir->info.workgroup_size, declarations[i][0],
-                               declarations[i][1]));
+      check_capability(nir, hk_apple9_native_mesh_shape_eligible(nir));
    }
    for (unsigned prim = MESA_PRIM_POINTS; prim <= MESA_PRIM_LINES; ++prim) {
       nir_shader *nir = producer(true);

@@ -133,9 +133,7 @@ int main(int argc, char **argv)
       .dev.params.features = DRM_ASAHI_FEATURE_NATIVE_MESH,
    };
    bool enabled = hk_apple9_native_mesh_available(&pdev);
-   bool gate = enabled &&
-               (agx_apple9_native_mesh_shape_eligible(nir) ||
-                hk_apple9_native_mesh_round_shape_eligible(nir));
+   bool gate = enabled && hk_apple9_native_mesh_shape_eligible(nir);
    /* Observe the existing body-layout model independently of completion.
     * This cannot admit a shader: native entry, publication and primitive
     * linking are still required even when the body lowering succeeds. */

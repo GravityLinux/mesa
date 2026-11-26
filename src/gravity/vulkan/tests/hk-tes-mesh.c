@@ -241,7 +241,7 @@ compile_fused_tess_pair(const nir_shader *vs, const nir_shader *tcs,
    };
    struct agx_shader_part obj_part = {0};
    struct agx_apple9_mesh_body_info obj_info = {0};
-   ok = agx_compile_apple9_native_object_ex(obj, true, &obj_key, &obj_opts,
+   ok = agx_compile_apple9_native_object(obj, true, &obj_key, &obj_opts,
                                             &obj_part, &obj_info, &reason);
    if (!ok)
       fprintf(stderr, "fused tess OBJECT compile failed: %s\n", reason ?: "unknown");
@@ -446,8 +446,6 @@ fused_tess_suite(void)
          hk_apple9_lower_prerast_sysvals(mesh, MESA_SHADER_COMPUTE);
          struct agx_apple9_native_mesh_options mopts = {
             .physical_threads = AGX_APPLE9_NATIVE_SERIAL_THREADS,
-            .packed_index_publication = true,
-            .publication_rounds = true,
             .attributes = true,
             .native_object_payload = true,
             .native_object_hw_payload = true,
@@ -1519,7 +1517,7 @@ fused_tess_astra_regression_suite(void)
       };
       struct agx_apple9_mesh_body_info oinfo = {0};
       const char *r = NULL;
-      CHECK(agx_nir_lower_apple9_native_object_ex(obj, true, &ok_key, &oopts,
+      CHECK(agx_nir_lower_apple9_native_object(obj, true, &ok_key, &oopts,
                                                   &oinfo, &r));
       unsigned global_ctrl = 0, global_mem_only = 0;
       nir_foreach_block(blk, nir_shader_get_entrypoint(obj)) {
@@ -1594,8 +1592,6 @@ fused_tess_astra_regression_suite(void)
 
          struct agx_apple9_native_mesh_options mopts = {
             .physical_threads = 32,
-            .packed_index_publication = true,
-            .publication_rounds = true,
             .attributes = true,
          };
          struct agx_apple9_mesh_body_info body = {0};
@@ -4353,7 +4349,7 @@ fused_tess_hightess_chunker_suite(void)
             struct agx_shader_part opart = {0};
             struct agx_apple9_mesh_body_info oinfo = {0};
             const char *oreason = NULL;
-            CHECK(agx_compile_apple9_native_object_ex(oc, true, &okey, &oopts,
+            CHECK(agx_compile_apple9_native_object(oc, true, &okey, &oopts,
                                                       &opart, &oinfo, &oreason));
             CHECK(opart.binary && opart.info.binary_size);
             free(opart.binary);
@@ -4703,8 +4699,6 @@ fused_tess_hightess_chunker_suite(void)
          hk_apple9_lower_prerast_sysvals(mesh, MESA_SHADER_COMPUTE);
          struct agx_apple9_native_mesh_options mopts = {
             .physical_threads = AGX_APPLE9_NATIVE_SERIAL_THREADS,
-            .packed_index_publication = true,
-            .publication_rounds = true,
             .attributes = true,
             .link_clip_distances = true,
             .native_object_payload = true,

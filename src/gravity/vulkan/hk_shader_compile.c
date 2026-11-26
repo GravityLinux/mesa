@@ -1392,25 +1392,19 @@ static struct agx_apple9_native_mesh_options
 hk_apple9_native_mesh_options(nir_shader *nir,
                               const struct hk_apple9_graphics_key *key)
 {
-   bool rounds =
-      hk_apple9_native_mesh_round_shape_eligible_ex(nir, key->native_object);
    unsigned payload_B =
       key->native_object
          ? MAX2(nir->info.task_payload_size, key->native_object_payload_B)
          : 0;
    return (struct agx_apple9_native_mesh_options){
-      .physical_threads = rounds ? AGX_APPLE9_NATIVE_SERIAL_THREADS
-                                 : hk_apple9_native_mesh_threads(nir->info.workgroup_size),
+      .physical_threads = AGX_APPLE9_NATIVE_SERIAL_THREADS,
       .clip_halfz = !key->clip_negative_one_to_one_dynamic &&
                     key->clip_negative_one_to_one,
       .dynamic_clip_z = key->clip_negative_one_to_one_dynamic,
       .clip_z_ubo = 0,
       .clip_z_offset_B = hk_root_descriptor_offset(draw.clip_z_coeff),
       .attributes = true,
-      .primitive_broadcast = !rounds,
-      .primitive_vertices = rounds,
-      .packed_index_publication = rounds,
-      .publication_rounds = rounds,
+      .primitive_vertices = true,
       .link_clip_distances = key->fs_reads_clip_distance,
       .layer_viewport = true,
       .guard_empty_grid = hk_apple9_native_mesh_enabled() &&
@@ -1591,7 +1585,7 @@ hk_apple9_native_object_check(struct hk_device *dev, nir_shader *task,
       .query_offset_B = hk_root_descriptor_offset(draw.native_mesh_queries),
    };
    struct agx_apple9_mesh_body_info task_info;
-   bool task_ok = agx_nir_lower_apple9_native_object_ex(
+   bool task_ok = agx_nir_lower_apple9_native_object(
       task_probe, true, &k, &opts, &task_info, reason);
    ralloc_free(task_probe);
    if (!task_ok)
@@ -1924,7 +1918,7 @@ hk_apple9_native_tess_fused_check(struct hk_device *dev,
       .hw_payload = true,
    };
    struct agx_apple9_mesh_body_info obj_info;
-   bool obj_ok = agx_nir_lower_apple9_native_object_ex(
+   bool obj_ok = agx_nir_lower_apple9_native_object(
       obj_nir, true, &obj_k, &obj_opts, &obj_info, reason);
    ralloc_free(obj_nir);
    if (!obj_ok || hk_apple9_native_object_tg_memory_bytes(&obj_info) >
@@ -2025,7 +2019,7 @@ hk_apple9_compile_native_mesh(struct hk_device *dev, nir_shader *nir,
    hk_assert_final_push_mask(generated, object);
    compiled = agx_compile_apple9_native_object(
       generated, hk_apple9_native_mesh_available_device(dev),
-      &k, &object->b,
+      &k, NULL, &object->b,
       &object->info.apple9_native, reason);
    object->code_ptr = object->b.binary;
    object->code_size = object->b.info.binary_size;
@@ -2089,7 +2083,7 @@ hk_apple9_compile_native_object(struct hk_device *dev, nir_shader *nir,
       .query_ubo = 0,
       .query_offset_B = hk_root_descriptor_offset(draw.native_mesh_queries),
    };
-   bool compiled = agx_compile_apple9_native_object_ex(
+   bool compiled = agx_compile_apple9_native_object(
       nir, hk_apple9_native_mesh_available_device(dev),
       &k, &opts, &shader->b, &shader->info.apple9_native, reason);
    shader->code_ptr = shader->b.binary;
@@ -3548,8 +3542,6 @@ hk_apple9_identify_native_pair(uint32_t count, struct vk_shader **shaders,
           obj->vk.stage == MESA_SHADER_TESS_EVAL) {
          obj->apple9_native_candidate = true;
          obj->apple9_native_cull_primitive =
-            (hk_native_producer_main(obj)->info.apple9_native.primitive_broadcast &
-             VARYING_BIT_CULL_PRIMITIVE) ||
             hk_native_producer_main(obj)->info.apple9_native.cull_primitive ||
             hk_native_producer_main(obj)->info.apple9_native.cull_distances;
       }
