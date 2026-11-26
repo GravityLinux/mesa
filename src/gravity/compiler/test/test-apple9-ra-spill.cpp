@@ -11,6 +11,7 @@
 
 #include "compiler/nir/nir.h"
 #include "agx_apple9_ir.h"
+#include "apple9_ra_assign.h"
 #include "apple9_ra_spill.h"
 
 namespace {
@@ -1579,6 +1580,52 @@ TEST(Apple9RaSpill, SpilledPhiConstantStaysImmAndLiteralRematSurvivesStoreUnifor
       EXPECT_LE(apple9_ra_spill_calc_gpr_demand(&p, &state), 6u);
 
       apple9_ra_spill_state_finish(&state);
+      agx_apple9_vir_finish(&p);
+   }
+}
+
+TEST(Apple9RaSpill, PredefinedEntryInputsSpillCleanly)
+{
+   /* Pre-defined agx_apple9_vir_input() values are live-in at block 0 without
+    * a defining instruction. Verify Braun-Hack spilling seeds W at entry and
+    * emits entry spill stores for any inputs exceeding k, both when inputs fit
+    * in k and when they overflow k. */
+   for (unsigned nr_inputs : {5u, 16u}) {
+      agx_apple9_vir_program p;
+      agx_apple9_vir_init(&p);
+      agx_apple9_block *blk = agx_apple9_block_create(&p);
+      ASSERT_NE(blk, nullptr);
+      agx_apple9_block_begin(&p, blk);
+
+      std::vector<uint32_t> ins;
+      for (unsigned i = 0; i < nr_inputs; ++i)
+         ins.push_back(agx_apple9_vir_input(&p, i));
+
+      uint32_t one = emit_imm32(&p, 0x3f800000);
+      uint32_t coords[2] = {ins[0], ins[1]};
+      uint32_t tex = agx_apple9_vir_emit_texture_sample(&p, coords, one, 0, 0);
+      ASSERT_NE(tex, AGX_APPLE9_VREG_INVALID);
+
+      uint32_t acc = emit_iadd(&p, tex, ins[0]);
+      for (unsigned i = 1; i < nr_inputs; ++i)
+         acc = emit_iadd(&p, acc, ins[i]);
+      agx_apple9_vir_add_live_out(&p, acc);
+      ASSERT_TRUE(agx_apple9_vir_build_logical_cfg(&p));
+
+      const char *reason = nullptr;
+      ASSERT_TRUE(agx_apple9_prepare_publications(&p, &reason))
+         << (reason ? reason : "");
+
+      apple9_ra_assign_options aopts = apple9_ra_assign_default_options();
+      aopts.force_spill = true;
+      aopts.validate = true;
+      apple9_ra_assign_result res = {};
+      ASSERT_TRUE(apple9_ra_allocate_native(&p, &aopts, &res))
+         << (res.error ? res.error : "");
+      if (nr_inputs > 12u) {
+         EXPECT_TRUE(res.has_spills);
+      }
+
       agx_apple9_vir_finish(&p);
    }
 }

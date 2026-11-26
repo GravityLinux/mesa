@@ -4749,8 +4749,21 @@ apple9_ra_allocate_native(struct agx_apple9_vir_program *program,
       unsigned forced_target = MIN2(floor_gprs + opts.spill_headroom, max_gprs);
       if (forced_target < spill_target)
          spill_target = forced_target;
-      if (floor_gprs + opts.spill_headroom < max_gprs)
-         max_gprs = floor_gprs + opts.spill_headroom;
+      unsigned min_bound = floor_gprs + opts.spill_headroom;
+      if (program->fixed_phys) {
+         unsigned max_fixed_end = 0;
+         for (unsigned v = 0; v < program->value_count; ++v) {
+            if (!a9_is_pub_val(program, v) &&
+                program->fixed_phys[v] != AGX_APPLE9_PHYS_INVALID &&
+                program->fixed_phys[v] < AGX_APPLE9_GPR_COUNT)
+               max_fixed_end =
+                  MAX2(max_fixed_end, (unsigned)program->fixed_phys[v] + 1u);
+         }
+         if (max_fixed_end > 0)
+            min_bound = MAX2(min_bound, max_fixed_end + spill_res);
+      }
+      if (min_bound < max_gprs)
+         max_gprs = min_bound;
    } else if (opts.spill_headroom > 0) {
       unsigned spill_res = MAX2(reserved, APPLE9_RA_SPILL_RESERVED_GPRS);
       unsigned floor = MAX2(min_single + spill_res, 12u);

@@ -1317,6 +1317,13 @@ min_algorithm(struct spill_ctx *ctx)
       util_dynarray_num_elements(&local_next_ip, dist_t);
 
    struct agx_apple9_vir_instr *I = agx_apple9_block_first_instr(ctx->block);
+   if (ctx->block->num_cfg_preds == 0 && ctx->nW > ctx->k) {
+      limit_W(ctx, I, ctx->k);
+      if (ctx->failed) {
+         util_dynarray_fini(&local_next_ip);
+         return;
+      }
+   }
    while (I) {
       /* Save next pointer before inserting reloads/spills around I. */
       struct agx_apple9_vir_instr *next_I = agx_apple9_instr_next(I);
@@ -1674,8 +1681,19 @@ compute_w_entry(struct spill_ctx *ctx)
    struct agx_apple9_block *block = ctx->block;
    struct spill_block *sb = spill_block(ctx, block);
 
-   if (block->num_cfg_preds == 0)
+   if (block->num_cfg_preds == 0) {
+      /* Pre-defined entry inputs (e.g. agx_apple9_vir_input()) are live-in
+       * at block 0 without a defining instruction. They start resident in
+       * GPRs, not in spill memory; any excess over ctx->k is spilled at the
+       * start of min_algorithm() before the first original instruction. */
+      foreach_next_use(&sb->next_use_in, i, dist) {
+         (void)dist;
+         insert_W(ctx, i);
+         if (sb->nW_entry < ARRAY_SIZE(sb->W_entry))
+            sb->W_entry[sb->nW_entry++] = i;
+      }
       return;
+   }
 
    if (block->loop_header) {
       compute_w_entry_loop_header(ctx);
