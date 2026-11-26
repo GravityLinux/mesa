@@ -3354,31 +3354,100 @@ agx_apple9_publication_bound(const struct agx_apple9_vir_instr *instruction)
    return MIN2(AGX_APPLE9_PUBLICATION_COUNT, dest->max_index + 1);
 }
 
-/* The first instruction that completes a texture result. A phi edge copy
- * usually coalesces away in allocation, leaving the result pending into the
- * successor, so follow phis to the first real use of the merged value. */
+/* Follow coalescing pseudo instructions (VIR_PHI, VIR_PHI_SRC, VIR_SPLIT,
+ * VIR_COLLECT, pseudo VIR_MOV) to the earliest real hardware consumer after
+ * `sample`, which performs the scoreboard handoff. Loop backedges and chains
+ * deeper than 4 return UINT_MAX (conservatively keeping the borrow alive). */
+static unsigned
+apple9_first_real_consumer(const struct agx_apple9_vir_program *program,
+                           unsigned sample, uint32_t base, unsigned components,
+                           uint32_t dead_mask, unsigned depth)
+{
+   if (depth > 4 || base == AGX_APPLE9_VREG_INVALID ||
+       base >= program->value_count)
+      return UINT_MAX;
+   unsigned best = UINT_MAX;
+   const unsigned limit = MIN2(components, program->value_count - base);
+   for (unsigned c = 0; c < limit; ++c) {
+      if (c < 32 && (dead_mask & (1u << c)))
+         continue;
+      const uint32_t val = base + c;
+      /* VIR_SPLIT registers its use only on the tuple base (def->dest). When
+       * tracking a non-zero lane inside a multi-component def (e.g. COLLECT or
+       * SPLIT -> SPLIT), follow matching SPLIT outputs explicitly. */
+      const struct agx_apple9_vir_instr *vdef = agx_apple9_definition(program, val);
+      if (vdef && vdef->dest < val) {
+         unsigned lane = val - vdef->dest;
+         for (const struct agx_apple9_use *bu = agx_apple9_uses(program, vdef->dest);
+              bu; bu = bu->next) {
+            const struct agx_apple9_vir_instr *bins = bu->instruction;
+            if (bins->op != AGX_APPLE9_VIR_SPLIT ||
+                apple9_node(bins)->position <= sample)
+               continue;
+            if (lane < agx_apple9_vir_dest_components(bins) &&
+                !(lane < 32 && (bins->dead_dest_mask & (1u << lane)))) {
+               unsigned sh = apple9_first_real_consumer(
+                  program, sample, bins->dest + lane, 1, 0, depth + 1);
+               best = MIN2(best, sh);
+            }
+         }
+      }
+      for (const struct agx_apple9_use *use = agx_apple9_uses(program, val);
+           use; use = use->next) {
+         const struct agx_apple9_vir_instr *ins = use->instruction;
+         if (ins->op == AGX_APPLE9_VIR_DEVICE_ATOMIC_RESULT)
+            continue;
+         unsigned position = apple9_node(ins)->position;
+         if (position <= sample)
+            continue;
+         if (ins->op == AGX_APPLE9_VIR_PHI_SRC) {
+            unsigned h = apple9_first_real_consumer(program, sample, ins->target,
+                                                    1, 0, depth + 1);
+            best = MIN2(best, h);
+         } else if (ins->op == AGX_APPLE9_VIR_COLLECT) {
+            /* Follow only the collect destination lane fed by (base + c), never
+             * unrelated lanes whose earlier consumers do not retire this sample. */
+            if (use->source < agx_apple9_vir_dest_components(ins)) {
+               unsigned h = apple9_first_real_consumer(
+                  program, sample, ins->dest + use->source, 1, 0, depth + 1);
+               best = MIN2(best, h);
+            }
+         } else if (ins->op == AGX_APPLE9_VIR_PHI ||
+                    (ins->op == AGX_APPLE9_VIR_MOV &&
+                     ins->encoding == AGX_APPLE9_ENC_PSEUDO)) {
+            unsigned h = apple9_first_real_consumer(
+               program, sample, ins->dest,
+               MIN2(agx_apple9_vir_dest_components(ins), limit - c),
+               0, depth + 1);
+            best = MIN2(best, h);
+         } else if (ins->op == AGX_APPLE9_VIR_SPLIT) {
+            /* Only follow destination lanes backed by [base+c, base+limit), so
+             * COLLECT(tex.x, unrelated) -> SPLIT does not follow unrelated lanes. */
+            unsigned h = apple9_first_real_consumer(
+               program, sample, ins->dest,
+               MIN2(agx_apple9_vir_dest_components(ins), limit - c),
+               ins->dead_dest_mask, depth + 1);
+            best = MIN2(best, h);
+         } else {
+            best = MIN2(best, position);
+            break;
+         }
+      }
+   }
+   return best;
+}
+
+/* The first instruction that completes a texture result. A phi edge copy or
+ * tuple pseudo usually coalesces away in allocation, leaving the result pending
+ * until the first real hardware consumer. */
 static unsigned
 apple9_texture_handoff(const struct agx_apple9_vir_program *program,
                        unsigned sample)
 {
-   unsigned handoff = agx_apple9_vir_first_consumer(program, sample);
-   for (unsigned depth = 0; handoff != UINT_MAX; ++depth) {
-      const struct agx_apple9_vir_instr *edge = program->instructions[handoff];
-      if (edge->op != AGX_APPLE9_VIR_PHI_SRC)
-         return handoff;
-      /* Too deep a chain: treat the borrow as lasting to the end. */
-      if (depth == 4)
-         return UINT_MAX;
-      unsigned next = UINT_MAX;
-      for (const struct agx_apple9_use *use = agx_apple9_uses(program, edge->target);
-           use; use = use->next) {
-         unsigned position = apple9_node(use->instruction)->position;
-         if (position > handoff)
-            next = MIN2(next, position);
-      }
-      handoff = next;
-   }
-   return handoff;
+   const struct agx_apple9_vir_instr *producer = program->instructions[sample];
+   return apple9_first_real_consumer(program, sample, producer->dest,
+                                     agx_apple9_vir_dest_components(producer),
+                                     0, 0);
 }
 
 /* A texture bundle describes a pending operation. Its parameters remain live
@@ -3487,14 +3556,18 @@ agx_apple9_validate_value_files(const struct agx_apple9_vir_program *program,
            ins->dest >= program->value_count ||
            program->fixed_phys[ins->dest] != AGX_APPLE9_PHYS_INVALID))
          goto invalid;
-      for (unsigned j = 0; j < ins->nr_srcs; ++j) {
+      const unsigned nr_srcs = agx_apple9_vir_nr_srcs(ins);
+      for (unsigned j = 0; j < nr_srcs; ++j) {
+         uint32_t sv = agx_apple9_vir_src(ins, j);
+         if (sv == AGX_APPLE9_VREG_INVALID && ins->op == AGX_APPLE9_VIR_PHI)
+            continue;
          /* Table indices are ordinary GPRs. */
          bool table_index = ins->op == AGX_APPLE9_VIR_TEXTURE_SAMPLE &&
                             j + ins->texture_bindless + ins->sampler_bindless >=
-                               ins->nr_srcs;
+                               nr_srcs;
          table_index |= ins->op == AGX_APPLE9_VIR_IMAGE_STORE && j >= 8;
-         if (ins->src[j] >= program->value_count ||
-             program->publication[ins->src[j]] !=
+         if (sv >= program->value_count ||
+             program->publication[sv] !=
                 (!table_index &&
                  (ins->op == AGX_APPLE9_VIR_COVERAGE || ins->op == AGX_APPLE9_VIR_DEPTH_STORE ||
                   ins->op == AGX_APPLE9_VIR_VARY_STORE ||
@@ -3507,6 +3580,10 @@ agx_apple9_validate_value_files(const struct agx_apple9_vir_program *program,
       if (ins->op == AGX_APPLE9_VIR_PHI_SRC &&
           ins->target < program->value_count &&
           program->publication[ins->target])
+         goto invalid;
+      if (ins->op == AGX_APPLE9_VIR_PHI &&
+          ins->dest < program->value_count &&
+          program->publication[ins->dest])
          goto invalid;
    }
    if (program->output < program->value_count &&
@@ -3860,6 +3937,42 @@ invalid:
 }
 
 bool
+agx_apple9_prepare_publications(struct agx_apple9_vir_program *program,
+                                const char **reason)
+{
+   free(program->publication);
+   free(program->phys);
+   program->phys = NULL;
+   program->phys_capacity = 0;
+   program->publication_count = 0;
+   unsigned vcap = MAX2(program->value_count, 1u);
+   program->publication = calloc(vcap, sizeof(bool));
+   program->publication_capacity = vcap;
+   if (!program->publication) {
+      program->publication_capacity = 0;
+      if (reason)
+         *reason = "out of memory allocating Apple9 publications";
+      return false;
+   }
+   if (!agx_apple9_analyze_uses(program)) {
+      if (reason)
+         *reason = "out of memory analyzing Apple9 VIR uses";
+      return false;
+   }
+
+   for (unsigned i = 0; i < program->instruction_count; ++i) {
+      const struct agx_apple9_vir_instr *ins = program->instructions[i];
+      if (agx_apple9_vir_publishes(ins) && ins->dest < program->value_count) {
+         unsigned limit = MIN2(ins->dest_components, program->value_count - ins->dest);
+         for (unsigned c = 0; c < limit; ++c)
+            program->publication[ins->dest + c] = true;
+      }
+   }
+   return agx_apple9_validate_value_files(program, reason) &&
+          apple9_propagate_source_register_classes(program, reason);
+}
+
+bool
 agx_apple9_allocate_publications(struct agx_apple9_vir_program *program,
                                  const char **reason)
 {
@@ -3867,27 +3980,20 @@ agx_apple9_allocate_publications(struct agx_apple9_vir_program *program,
     * TEXTURE_SAMPLE consumes its p0..pN coordinate publication on read, so a
     * second sample reading the same published tuple observes zeroed coords. */
 retry:
-   free(program->publication);
-   free(program->phys);
-   program->publication = calloc(MAX2(program->value_count, 1), sizeof(bool));
-   program->phys = malloc(MAX2(program->value_count, 1));
-   program->publication_capacity = program->phys_capacity =
-      MAX2(program->value_count, 1);
-   if (!program->publication || !program->phys ||
-       !agx_apple9_analyze_uses(program))
+   if (!agx_apple9_prepare_publications(program, reason))
       return false;
+
+   unsigned vcap = MAX2(program->value_count, 1u);
+   program->phys = malloc(vcap);
+   program->phys_capacity = vcap;
+   if (!program->phys) {
+      program->phys_capacity = 0;
+      if (reason)
+         *reason = "out of memory allocating Apple9 publications";
+      return false;
+   }
    memset(program->phys, AGX_APPLE9_PHYS_INVALID, program->value_count);
    program->publication_count = 0;
-   for (unsigned i = 0; i < program->instruction_count; ++i) {
-      const struct agx_apple9_vir_instr *ins = program->instructions[i];
-      if (agx_apple9_vir_publishes(ins)) {
-         for (unsigned c = 0; c < ins->dest_components; ++c)
-            program->publication[ins->dest + c] = true;
-      }
-   }
-   if (!agx_apple9_validate_value_files(program, reason) ||
-       !apple9_propagate_source_register_classes(program, reason))
-      return false;
    unsigned end[AGX_APPLE9_PUBLICATION_COUNT] = {0};
    bool used[AGX_APPLE9_PUBLICATION_COUNT] = {false};
    for (unsigned i = 0; i < program->instruction_count; ++i) {
@@ -4135,14 +4241,22 @@ agx_apple9_materialize_pending_result_at(struct agx_apple9_vir_program *program,
    }
 
    agx_apple9_invalidate_uses(program);
-   for (unsigned i = insertion + components; i < program->instruction_count;
-        ++i) {
-      struct agx_apple9_vir_instr *instruction = program->instructions[i];
-      for (unsigned s = 0; s < instruction->nr_srcs; ++s) {
-         for (unsigned c = 0; c < components; ++c) {
-            if (instruction->src[s] == pending + c)
-               instruction->src[s] = materialized[c];
-         }
+   struct agx_apple9_vir_instr **insns = program->instructions;
+   const unsigned total_insns = program->instruction_count;
+   for (unsigned i = insertion + components; i < total_insns; ++i) {
+      struct agx_apple9_vir_instr *instruction = insns[i];
+      if (instruction->op == AGX_APPLE9_VIR_SPLIT &&
+          instruction->nr_srcs == 1 && instruction->src[0] == pending &&
+          components > 1)
+         continue;
+      const unsigned nr_srcs = agx_apple9_vir_nr_srcs(instruction);
+      for (unsigned s = 0; s < nr_srcs; ++s) {
+         uint32_t *slot = agx_apple9_vir_src_ptr(instruction, s);
+         if (*slot == AGX_APPLE9_VREG_INVALID)
+            continue;
+         uint32_t off = *slot - pending;
+         if (off < components)
+            *slot = materialized[off];
       }
    }
    for (unsigned c = 0; c < components; ++c) {

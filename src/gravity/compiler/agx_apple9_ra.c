@@ -460,7 +460,19 @@ apple9_lane_hazard(const struct agx_apple9_vir_instr *ins,
               producer->op == AGX_APPLE9_VIR_TEXTURE_SAMPLE) &&
              producer->src[s] < PUB_BASE)
             continue;
-         if (producer->src[s] == reg)
+         unsigned width = 1;
+         if (s == 0 && producer->src[s] >= PUB_BASE) {
+            if (producer->op == AGX_APPLE9_VIR_TEXTURE_SAMPLE &&
+                producer->encoding == AGX_APPLE9_ENC_TEXTURE_GRAD) {
+               unsigned dim = producer->texture_dimension;
+               width = (dim == 3 || dim == 1 || dim == 4) ? 16 : 8;
+            } else if (producer->op == AGX_APPLE9_VIR_IMAGE_STORE) {
+               width = 8;
+            } else if (producer->op == AGX_APPLE9_VIR_BLOCK_IMAGE_STORE) {
+               width = 4;
+            }
+         }
+         if (reg >= producer->src[s] && reg < producer->src[s] + width)
             return true;
       }
    }
@@ -1714,7 +1726,7 @@ agx_apple9_allocate_shared(struct agx_apple9_vir_program *program,
    if (!agx_apple9_validate_mesh_control(program, reason))
       return false;
 
-   if (!agx_apple9_allocate_publications(program, reason))
+   if (!agx_apple9_prepare_publications(program, reason))
       return false;
 
    return apple9_allocate_native_driver(program, reason);

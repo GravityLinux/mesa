@@ -267,7 +267,7 @@ a9_ensure_program_pub_array(struct agx_apple9_vir_program *program,
          }
       }
       if (has_pub) {
-         if (!agx_apple9_allocate_publications(program, error))
+         if (!agx_apple9_prepare_publications(program, error))
             return false;
       } else {
          unsigned cap = MAX2(program->value_count, 1u);
@@ -4523,6 +4523,38 @@ apple9_ra_allocate_native(struct agx_apple9_vir_program *program,
    } else if (!apple9_ra_liveness(program, &liveness)) {
       res->error = "liveness analysis failed";
       goto cleanup;
+   }
+
+   /* Step 3b: Allocate physical publication slots (p0..p127) in the final
+    * scheduled instruction order so independent PUBLICATION_TUPLE /
+    * TEXTURE_SAMPLE pairs scheduled as concurrent waves get disjoint p-regs. */
+   bool has_pubs = false;
+   if (program->publication) {
+      unsigned check_n = MIN2(program->value_count, program->publication_capacity);
+      for (unsigned v = 0; v < check_n; ++v) {
+         if (program->publication[v]) {
+            has_pubs = true;
+            break;
+         }
+      }
+   }
+   if (has_pubs && (!program->phys || !opts.skip_schedule)) {
+      unsigned prev_icount = program->instruction_count;
+      unsigned prev_vcount = program->value_count;
+      if (!agx_apple9_allocate_publications(program, &res->error))
+         goto cleanup;
+      if (program->instruction_count != prev_icount ||
+          program->value_count != prev_vcount) {
+         if (!apple9_ra_spill_state_ensure(&spill_state, program->value_count)) {
+            res->error = "out of memory growing RA spill state";
+            goto cleanup;
+         }
+         apple9_ra_liveness_finish(&liveness);
+         if (!apple9_ra_liveness(program, &liveness)) {
+            res->error = "out of memory refreshing liveness after publication allocation";
+            goto cleanup;
+         }
+      }
    }
 
    unsigned min_single = 0;

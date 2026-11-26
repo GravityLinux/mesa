@@ -8,6 +8,10 @@
 #include <vector>
 
 #include "compiler/nir/nir.h"
+extern "C" {
+#include "agx_apple9_ir_priv.h"
+}
+#include "apple9_ra_assign.h"
 #include "apple9_ra_pcopy.h"
 #include "apple9_ra_sched.h"
 
@@ -1818,5 +1822,451 @@ TEST(Apple9RaSched, PredicateCompareHoistsAboveIndependentAluBeforeLoopUpdate)
 
    apple9_ra_validate_error verr = {};
    EXPECT_TRUE(apple9_ra_validate_ssa(&p, &verr)) << verr.message;
+   agx_apple9_vir_finish(&p);
+}
+
+TEST(Apple9RaSched, IndependentTextureSamplesBatchWithPostSchedulePublications)
+{
+   struct agx_apple9_vir_program p;
+   agx_apple9_vir_init(&p);
+
+   struct agx_apple9_block *blk = agx_apple9_block_create(&p);
+   ASSERT_NE(blk, nullptr);
+   agx_apple9_block_begin(&p, blk);
+
+   uint32_t u = agx_apple9_vir_input(&p, 0);
+   uint32_t v = agx_apple9_vir_input(&p, 1);
+   uint32_t du = agx_apple9_vir_input(&p, 2);
+   uint32_t one = agx_apple9_vir_input(&p, 3);
+   uint32_t acc = agx_apple9_vir_input(&p, 4);
+
+   /* Emit 6 independent texture taps in serial NIR order (PUB -> TEX -> ALU). */
+   uint32_t cur_u = u;
+   for (unsigned k = 0; k < 6; ++k) {
+      cur_u = emit_iadd(&p, cur_u, du);
+      uint32_t coords[2] = {cur_u, v};
+      uint32_t tex =
+         agx_apple9_vir_emit_texture_sample(&p, coords, one, 0, 0);
+      ASSERT_NE(tex, AGX_APPLE9_VREG_INVALID);
+      acc = emit_iadd(&p, acc, tex);
+   }
+
+   ASSERT_TRUE(agx_apple9_vir_add_abi_output(&p, acc, 0));
+   ASSERT_TRUE(agx_apple9_vir_emit_abi_return(&p));
+   ASSERT_TRUE(agx_apple9_vir_build_logical_cfg(&p));
+
+   const char *reason = nullptr;
+   ASSERT_TRUE(agx_apple9_prepare_publications(&p, &reason))
+      << (reason ? reason : "");
+
+   struct apple9_ra_assign_options opts = apple9_ra_assign_default_options();
+   opts.latency_schedule = true;
+   opts.auto_tier_slack = true;
+   opts.validate = true;
+   struct apple9_ra_assign_result res = {};
+   ASSERT_TRUE(apple9_ra_allocate_native(&p, &opts, &res))
+      << (res.error ? res.error : "");
+
+   /* Count how many TEXTURE_SAMPLEs are issued before the first texture wait.
+    * Before unserializing PUBLICATION_TUPLE/TEXTURE_SAMPLE, this was 1. */
+   unsigned tex_before_first_wait = 0;
+   unsigned pending_slots = 0;
+   unsigned max_inflight = 0;
+   bool saw_tex_wait = false;
+   for (unsigned i = 0; i < p.instruction_count; ++i) {
+      const struct agx_apple9_vir_instr *ins = p.instructions[i];
+      if (ins->op == AGX_APPLE9_VIR_WAIT) {
+         if (pending_slots & ins->immediate)
+            saw_tex_wait = true;
+         pending_slots &= ~ins->immediate;
+      } else if (ins->scoreboard_slot >= 1 && ins->scoreboard_slot <= 6) {
+         unsigned bit = 1u << (ins->scoreboard_slot - 1);
+         if (pending_slots & bit)
+            saw_tex_wait = true;
+         pending_slots &= ~bit;
+      }
+      if (ins->op == AGX_APPLE9_VIR_TEXTURE_SAMPLE) {
+         if (!saw_tex_wait)
+            tex_before_first_wait++;
+         if (ins->producer_scoreboard_slot >= 1 &&
+             ins->producer_scoreboard_slot <= 6)
+            pending_slots |= 1u << (ins->producer_scoreboard_slot - 1);
+         max_inflight = MAX2(max_inflight, (unsigned)util_bitcount(pending_slots));
+      }
+   }
+   EXPECT_GE(tex_before_first_wait, 2u);
+   EXPECT_GE(max_inflight, 2u);
+
+   agx_apple9_vir_finish(&p);
+}
+
+TEST(Apple9RaSched, TextureSamplePreservesImageStoreAndHandoffOrdering)
+{
+   struct agx_apple9_vir_program p;
+   agx_apple9_vir_init(&p);
+
+   struct agx_apple9_block *blk = agx_apple9_block_create(&p);
+   ASSERT_NE(blk, nullptr);
+   agx_apple9_block_begin(&p, blk);
+
+   uint32_t u0 = agx_apple9_vir_input(&p, 0);
+   uint32_t v0 = agx_apple9_vir_input(&p, 1);
+   uint32_t one = agx_apple9_vir_input(&p, 2);
+   uint32_t coords0[2] = {u0, v0};
+
+   uint32_t t0 = agx_apple9_vir_emit_texture_sample(&p, coords0, one, 0, 0);
+   ASSERT_NE(t0, AGX_APPLE9_VREG_INVALID);
+   agx_apple9_vir_instr *tex0 = agx_apple9_block_last_instr(blk);
+
+   uint32_t rgba[4] = {t0, t0 + 1, t0 + 2, t0 + 3};
+   ASSERT_TRUE(agx_apple9_vir_emit_image_store(&p, coords0, rgba, 0, 0, false));
+   agx_apple9_vir_instr *img_store = agx_apple9_block_last_instr(blk);
+
+   uint32_t t1 = agx_apple9_vir_emit_texture_sample(&p, coords0, one, 0, 0);
+   ASSERT_NE(t1, AGX_APPLE9_VREG_INVALID);
+   agx_apple9_vir_instr *tex1 = agx_apple9_block_last_instr(blk);
+
+   uint32_t handoff_v = emit_iadd(&p, t1, t1);
+   agx_apple9_vir_instr *handoff = agx_apple9_block_last_instr(blk);
+   handoff->publication_handoff = true;
+
+   uint32_t t2 = agx_apple9_vir_emit_texture_sample(&p, coords0, one, 0, 0);
+   ASSERT_NE(t2, AGX_APPLE9_VREG_INVALID);
+   agx_apple9_vir_instr *tex2 = agx_apple9_block_last_instr(blk);
+
+   uint32_t sum = emit_iadd(&p, handoff_v, t2);
+   agx_apple9_vir_add_live_out(&p, sum);
+   ASSERT_TRUE(agx_apple9_vir_build_logical_cfg(&p));
+
+   const char *reason = nullptr;
+   ASSERT_TRUE(agx_apple9_prepare_publications(&p, &reason))
+      << (reason ? reason : "");
+
+   apple9_ra_sched_options opts = {
+      .latency = true,
+      .pressure_slack = 0,
+      .auto_tier_slack = true,
+      .rejected_pressure_increase = 0,
+   };
+   ASSERT_TRUE(apple9_ra_pressure_schedule_opts(&p, &opts));
+
+   /* Strict memory/publication barriers must remain respected:
+    * tex0 < img_store < tex1 < handoff < tex2. */
+   EXPECT_LT(instr_pos_in_block(blk, tex0), instr_pos_in_block(blk, img_store));
+   EXPECT_LT(instr_pos_in_block(blk, img_store), instr_pos_in_block(blk, tex1));
+   EXPECT_LT(instr_pos_in_block(blk, tex1), instr_pos_in_block(blk, handoff));
+   EXPECT_LT(instr_pos_in_block(blk, handoff), instr_pos_in_block(blk, tex2));
+
+   apple9_ra_validate_error verr = {};
+   EXPECT_TRUE(apple9_ra_validate_ssa(&p, &verr)) << verr.message;
+   agx_apple9_vir_finish(&p);
+}
+
+TEST(Apple9RaSched, TextureSampleMlpRespectsGprTierAndWaveCap)
+{
+   struct agx_apple9_vir_program p;
+   agx_apple9_vir_init(&p);
+
+   struct agx_apple9_block *blk = agx_apple9_block_create(&p);
+   ASSERT_NE(blk, nullptr);
+   agx_apple9_block_begin(&p, blk);
+
+   uint32_t u = agx_apple9_vir_input(&p, 0);
+   uint32_t v = agx_apple9_vir_input(&p, 1);
+   uint32_t du = agx_apple9_vir_input(&p, 2);
+   uint32_t one = agx_apple9_vir_input(&p, 3);
+   uint32_t acc = agx_apple9_vir_input(&p, 4);
+
+   /* Emit 10 independent 4-component textures (40 total result GPRs if all
+    * were opened simultaneously). With wave capping and occupancy-tier
+    * budgeting, peak live GPRs must stay strictly bounded inside the 18-GPR
+    * top occupancy tier (or 24-GPR tier) rather than opening all 10 at once. */
+   uint32_t cur_u = u;
+   for (unsigned k = 0; k < 10; ++k) {
+      cur_u = emit_iadd(&p, cur_u, du);
+      uint32_t coords[2] = {cur_u, v};
+      uint32_t tex = agx_apple9_vir_emit_texture_sample(&p, coords, one, 0, 0);
+      ASSERT_NE(tex, AGX_APPLE9_VREG_INVALID);
+      uint32_t s01 = emit_iadd(&p, tex, tex + 1);
+      uint32_t s23 = emit_iadd(&p, tex + 2, tex + 3);
+      uint32_t s = emit_iadd(&p, s01, s23);
+      acc = emit_iadd(&p, acc, s);
+   }
+
+   agx_apple9_vir_add_live_out(&p, acc);
+   ASSERT_TRUE(agx_apple9_vir_build_logical_cfg(&p));
+
+   const char *reason = nullptr;
+   ASSERT_TRUE(agx_apple9_prepare_publications(&p, &reason))
+      << (reason ? reason : "");
+
+   apple9_ra_sched_options opts = {
+      .latency = true,
+      .pressure_slack = 0,
+      .auto_tier_slack = true,
+      .rejected_pressure_increase = 0,
+   };
+   ASSERT_TRUE(apple9_ra_pressure_schedule_opts(&p, &opts));
+
+   /* Peak GPRs must remain bounded to the 18-GPR tier (safe_tier <= 16), never
+    * exploding to 40+ GPRs, while still batching >= 2 textures before the
+    * first consumer IADD of a texture result and respecting the wave cap. */
+   EXPECT_LE(p.peak_live_gprs, 18u);
+
+   unsigned tex_seen = 0;
+   unsigned tex_before_first_result_use = 0;
+   unsigned active_tex_wave = 0;
+   unsigned max_active_tex_wave = 0;
+   bool saw_result_use = false;
+   std::vector<int> tex_owner(p.value_count, -1);
+   std::vector<bool> tex_retired(10, false);
+   for (struct agx_apple9_vir_instr *I = agx_apple9_block_first_instr(blk); I;
+        I = agx_apple9_instr_next(I)) {
+      if (I->op == AGX_APPLE9_VIR_TEXTURE_SAMPLE) {
+         unsigned tid = tex_seen++;
+         active_tex_wave++;
+         max_active_tex_wave = MAX2(max_active_tex_wave, active_tex_wave);
+         if (!saw_result_use)
+            tex_before_first_result_use++;
+         for (unsigned c = 0; c < I->dest_components; ++c)
+            tex_owner[I->dest + c] = (int)tid;
+      } else {
+         unsigned ns = agx_apple9_vir_nr_srcs(I);
+         for (unsigned s = 0; s < ns; ++s) {
+            uint32_t sv = agx_apple9_vir_src(I, s);
+            if (sv < p.value_count && tex_owner[sv] >= 0) {
+               saw_result_use = true;
+               unsigned tid = (unsigned)tex_owner[sv];
+               if (!tex_retired[tid]) {
+                  tex_retired[tid] = true;
+                  active_tex_wave--;
+               }
+            }
+         }
+      }
+   }
+   EXPECT_EQ(tex_seen, 10u);
+   EXPECT_GE(tex_before_first_result_use, 2u);
+   EXPECT_LE(max_active_tex_wave, 6u);
+
+   /* Post-schedule publication allocation and full shared RA must succeed
+    * with zero slot exhaustion, zero spills, and physical GPRs <= 18. */
+   ASSERT_TRUE(agx_apple9_allocate_publications(&p, &reason))
+      << (reason ? reason : "");
+   EXPECT_LE(p.publication_count, 32u);
+
+   apple9_ra_validate_error verr = {};
+   EXPECT_TRUE(apple9_ra_validate_ssa(&p, &verr)) << verr.message;
+
+   ASSERT_TRUE(agx_apple9_allocate_shared(&p, nullptr, &reason))
+      << (reason ? reason : "");
+   EXPECT_EQ(p.spill_slots, 0u);
+   EXPECT_LE(p.max_phys_gpr, 18u);
+   agx_apple9_vir_finish(&p);
+}
+
+TEST(Apple9RaSched, CollectDoesNotRetireTexturePublicationOnUnrelatedLane)
+{
+   struct agx_apple9_vir_program p;
+   agx_apple9_vir_init(&p);
+
+   struct agx_apple9_block *blk = agx_apple9_block_create(&p);
+   ASSERT_NE(blk, nullptr);
+   agx_apple9_block_begin(&p, blk);
+
+   uint32_t u = agx_apple9_vir_input(&p, 0);
+   uint32_t v = agx_apple9_vir_input(&p, 1);
+   uint32_t du = agx_apple9_vir_input(&p, 2);
+   uint32_t dv = agx_apple9_vir_input(&p, 3);
+   uint32_t unrelated = agx_apple9_vir_input(&p, 4);
+
+   /* Emit a gradient sample (base-only 8-word publication tuple) followed by
+    * COLLECT(unrelated, tex.x), then consume lane 0 (unrelated) BEFORE lane 1
+    * (tex.x). The publication must remain live through instruction 4 (lane 1
+    * consumer), NOT retire early at instruction 3 (lane 0 consumer). */
+   uint32_t gsrc[6] = {u, v, du, dv, du, dv};
+   uint32_t tex = agx_apple9_vir_emit_texture_grad(&p, gsrc, 0, 0, 0, false, false);
+   ASSERT_NE(tex, AGX_APPLE9_VREG_INVALID);
+
+   uint32_t csrc[2] = {unrelated, tex};
+   uint32_t col = agx_apple9_vir_emit_collect(&p, csrc, 2);
+   ASSERT_NE(col, AGX_APPLE9_VREG_INVALID);
+
+   uint32_t use_unrelated = emit_iadd(&p, col, u);
+   uint32_t use_tex = emit_iadd(&p, col + 1, v);
+   uint32_t sum = emit_iadd(&p, use_unrelated, use_tex);
+   agx_apple9_vir_add_live_out(&p, sum);
+   ASSERT_TRUE(agx_apple9_vir_build_logical_cfg(&p));
+
+   const char *reason = nullptr;
+   ASSERT_TRUE(agx_apple9_prepare_publications(&p, &reason))
+      << (reason ? reason : "");
+
+   /* Instruction indices: 0=PUB_TUPLE, 1=TEXTURE_SAMPLE, 2=COLLECT,
+    * 3=IADD(col[0]), 4=IADD(col[1]), 5=IADD(sum). */
+   EXPECT_EQ(agx_apple9_publication_end(&p, 0), 4u);
+
+   ASSERT_TRUE(agx_apple9_allocate_shared(&p, nullptr, &reason))
+      << (reason ? reason : "");
+   EXPECT_EQ(p.spill_slots, 0u);
+   agx_apple9_vir_finish(&p);
+
+   /* Also verify COLLECT(tex.x, unrelated) -> SPLIT preserves lane identity:
+    * reading split[1] (unrelated) at instr 4 before split[0] (tex.x) at instr 5
+    * must yield publication end 5, NOT 4. */
+   agx_apple9_vir_init(&p);
+   blk = agx_apple9_block_create(&p);
+   ASSERT_NE(blk, nullptr);
+   agx_apple9_block_begin(&p, blk);
+
+   u = agx_apple9_vir_input(&p, 0);
+   v = agx_apple9_vir_input(&p, 1);
+   du = agx_apple9_vir_input(&p, 2);
+   dv = agx_apple9_vir_input(&p, 3);
+   unrelated = agx_apple9_vir_input(&p, 4);
+
+   uint32_t gsrc2[6] = {u, v, du, dv, du, dv};
+   tex = agx_apple9_vir_emit_texture_grad(&p, gsrc2, 0, 0, 0, false, false);
+   ASSERT_NE(tex, AGX_APPLE9_VREG_INVALID);
+
+   uint32_t csrc2[2] = {tex, unrelated};
+   col = agx_apple9_vir_emit_collect(&p, csrc2, 2);
+   ASSERT_NE(col, AGX_APPLE9_VREG_INVALID);
+
+   uint32_t spl = agx_apple9_vir_emit_split(&p, col, 2);
+   ASSERT_NE(spl, AGX_APPLE9_VREG_INVALID);
+
+   use_unrelated = emit_iadd(&p, spl + 1, u);
+   use_tex = emit_iadd(&p, spl, v);
+   sum = emit_iadd(&p, use_unrelated, use_tex);
+   agx_apple9_vir_add_live_out(&p, sum);
+   ASSERT_TRUE(agx_apple9_vir_build_logical_cfg(&p));
+
+   ASSERT_TRUE(agx_apple9_prepare_publications(&p, &reason))
+      << (reason ? reason : "");
+   /* 0=PUB_TUPLE, 1=TEXTURE_SAMPLE, 2=COLLECT, 3=SPLIT, 4=IADD(spl[1]), 5=IADD(spl[0]). */
+   EXPECT_EQ(agx_apple9_publication_end(&p, 0), 5u);
+   agx_apple9_vir_finish(&p);
+
+   /* Also verify COLLECT(unrelated, tex.x) -> SPLIT (lane 1!) preserves exact
+    * lane identity and succeeds across 5 gradient samples in shared RA. */
+   agx_apple9_vir_init(&p);
+   blk = agx_apple9_block_create(&p);
+   ASSERT_NE(blk, nullptr);
+   agx_apple9_block_begin(&p, blk);
+
+   u = agx_apple9_vir_input(&p, 0);
+   v = agx_apple9_vir_input(&p, 1);
+   du = agx_apple9_vir_input(&p, 2);
+   dv = agx_apple9_vir_input(&p, 3);
+   unrelated = agx_apple9_vir_input(&p, 4);
+
+   uint32_t gsrc3[6] = {u, v, du, dv, du, dv};
+   tex = agx_apple9_vir_emit_texture_grad(&p, gsrc3, 0, 0, 0, false, false);
+   ASSERT_NE(tex, AGX_APPLE9_VREG_INVALID);
+
+   uint32_t csrc3[2] = {unrelated, tex};
+   col = agx_apple9_vir_emit_collect(&p, csrc3, 2);
+   ASSERT_NE(col, AGX_APPLE9_VREG_INVALID);
+
+   spl = agx_apple9_vir_emit_split(&p, col, 2);
+   ASSERT_NE(spl, AGX_APPLE9_VREG_INVALID);
+
+   use_unrelated = emit_iadd(&p, spl, u);
+   use_tex = emit_iadd(&p, spl + 1, v);
+   sum = emit_iadd(&p, use_unrelated, use_tex);
+   for (unsigned k = 0; k < 4; ++k) {
+      uint32_t gk[6] = {u, v, du, dv, du, dv};
+      uint32_t tk = agx_apple9_vir_emit_texture_grad(&p, gk, 0, 0, 0, false, false);
+      ASSERT_NE(tk, AGX_APPLE9_VREG_INVALID);
+      uint32_t ck[2] = {unrelated, tk};
+      uint32_t colk = agx_apple9_vir_emit_collect(&p, ck, 2);
+      ASSERT_NE(colk, AGX_APPLE9_VREG_INVALID);
+      uint32_t splk = agx_apple9_vir_emit_split(&p, colk, 2);
+      ASSERT_NE(splk, AGX_APPLE9_VREG_INVALID);
+      uint32_t u0 = emit_iadd(&p, splk, u);
+      uint32_t u1 = emit_iadd(&p, splk + 1, v);
+      sum = emit_iadd(&p, sum, emit_iadd(&p, u0, u1));
+   }
+   agx_apple9_vir_add_live_out(&p, sum);
+   ASSERT_TRUE(agx_apple9_vir_build_logical_cfg(&p));
+
+   ASSERT_TRUE(agx_apple9_prepare_publications(&p, &reason))
+      << (reason ? reason : "");
+   /* 0=PUB_TUPLE, 1=TEXTURE_SAMPLE, 2=COLLECT, 3=SPLIT, 4=IADD(spl[0]), 5=IADD(spl[1]). */
+   EXPECT_EQ(agx_apple9_publication_end(&p, 0), 5u);
+
+   ASSERT_TRUE(agx_apple9_allocate_shared(&p, nullptr, &reason))
+      << (reason ? reason : "");
+   agx_apple9_vir_finish(&p);
+}
+
+TEST(Apple9RaPressureSchedule, MidTierHeavyTexBlockUnserializesWithSafeMlpHeadroom)
+{
+   /* Regression test for mid-tier (29..44 GPR) heavily unrolled texture-loop
+    * blocks (>= 16 TEX): previously safe_tier = tier_gprs - 4 landed on the
+    * previous 4-GPR tier, leaving 0 slack and serializing every TEXTURE_SAMPLE. */
+   agx_apple9_vir_program p;
+   agx_apple9_vir_init(&p);
+   agx_apple9_block *blk = agx_apple9_block_create(&p);
+   ASSERT_NE(blk, nullptr);
+   agx_apple9_block_begin(&p, blk);
+
+   std::vector<uint32_t> live_base;
+   for (unsigned i = 0; i < 32; ++i)
+      live_base.push_back(agx_apple9_vir_input(&p, i));
+
+   uint32_t acc = live_base[0];
+   uint32_t one = emit_imm(&p, 0x3f800000);
+   std::vector<uint32_t> tex_vals;
+   for (unsigned t = 0; t < 16; ++t) {
+      uint32_t u = emit_iadd(&p, live_base[t % 16], live_base[(t + 1) % 16]);
+      uint32_t v = emit_iadd(&p, live_base[(t + 2) % 16], live_base[(t + 3) % 16]);
+      uint32_t coords[2] = {u, v};
+      uint32_t tex = agx_apple9_vir_emit_texture_sample(&p, coords, one, 0, 0);
+      ASSERT_NE(tex, AGX_APPLE9_VREG_INVALID);
+      tex_vals.push_back(tex);
+      uint32_t t0 = emit_iadd(&p, tex, live_base[16 + (t % 16)]);
+      acc = emit_iadd(&p, acc, t0);
+   }
+   for (unsigned i = 0; i < 32; ++i)
+      acc = emit_iadd(&p, acc, live_base[i]);
+   agx_apple9_vir_add_live_out(&p, acc);
+   ASSERT_TRUE(agx_apple9_vir_build_logical_cfg(&p));
+
+   apple9_ra_sched_options opts = {
+      .latency = true,
+      .pressure_slack = 0,
+      .auto_tier_slack = true,
+      .rejected_pressure_increase = 0,
+   };
+   ASSERT_TRUE(apple9_ra_pressure_schedule_opts(&p, &opts));
+
+   /* Count how many TEXTURE_SAMPLEs issue before the first consumer of any
+    * texture result (measuring the initial in-flight texture wave width). */
+   std::set<uint32_t> tex_set(tex_vals.begin(), tex_vals.end());
+   unsigned tex_before_first_use = 0;
+   for (agx_apple9_vir_instr *I = agx_apple9_block_first_instr(blk); I;
+        I = agx_apple9_instr_next(I)) {
+      bool uses_tex = false;
+      for (unsigned s = 0; s < I->nr_srcs; ++s) {
+         if (tex_set.count(agx_apple9_vir_src(I, s)))
+            uses_tex = true;
+      }
+      if (uses_tex)
+         break;
+      if (I->op == AGX_APPLE9_VIR_TEXTURE_SAMPLE)
+         tex_before_first_use++;
+   }
+   EXPECT_GE(tex_before_first_use, 3u);
+   EXPECT_LE(p.peak_live_gprs, 48u);
+
+   const char *reason = nullptr;
+   ASSERT_TRUE(agx_apple9_allocate_shared(&p, nullptr, &reason))
+      << (reason ? reason : "");
+   unsigned spills = 0;
+   for (unsigned i = 0; i < p.instruction_count; ++i)
+      spills += (p.instructions[i]->op == AGX_APPLE9_VIR_SPILL_STORE);
+   EXPECT_EQ(spills, 0u);
    agx_apple9_vir_finish(&p);
 }

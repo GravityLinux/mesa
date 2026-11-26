@@ -1529,6 +1529,8 @@ bool agx_apple9_allocation_cheaper(struct agx_apple9_allocation_cost a,
                                    struct agx_apple9_allocation_cost b);
 bool agx_apple9_allocate_shared(struct agx_apple9_vir_program *program,
                                  struct nir_shader *nir, const char **reason);
+bool agx_apple9_prepare_publications(struct agx_apple9_vir_program *program,
+                                     const char **reason);
 bool agx_apple9_allocate_publications(struct agx_apple9_vir_program *program,
                                       const char **reason);
 
