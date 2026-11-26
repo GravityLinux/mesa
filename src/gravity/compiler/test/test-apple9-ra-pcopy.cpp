@@ -1114,11 +1114,11 @@ TEST_F(Apple9RaPcopyTest, ValidatePostRaCatchesEncodingRangeViolations)
       << err.message;
    gpr[v_mid] = 50;
 
-   /* 3. r0..r63 violation: r64 on PRIVATE_LOAD dest */
+   /* 3. PRIVATE_LOAD dest reaches r64..r95 and rejects r96. */
    gpr[v_pload] = 64;
+   EXPECT_TRUE(apple9_ra_validate_post_ra(&p, &assign, &err)) << err.message;
+   gpr[v_pload] = 96;
    EXPECT_FALSE(apple9_ra_validate_post_ra(&p, &assign, &err));
-   EXPECT_NE(std::string(err.message).find("outside allowed"), std::string::npos)
-      << err.message;
    gpr[v_pload] = 63;
 
    /* 4. r0..r95 overflow: r96 on INT_ADD_EXTENDED */

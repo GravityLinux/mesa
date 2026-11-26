@@ -263,6 +263,9 @@ apple9_memory_format(nir_intrinsic_op op, uint8_t bytes, uint8_t bit_size,
       if (dwords && alignment >= 16 && bytes >= 16)
          return (nir_mem_access_size_align){.num_components = 4, .bit_size = 32,
             .align = 16, .shift = nir_mem_access_shift_method_scalar};
+      if (dwords && alignment >= 4 && bytes >= 12)
+         return (nir_mem_access_size_align){.num_components = 3, .bit_size = 32,
+            .align = 4, .shift = nir_mem_access_shift_method_scalar};
       if (dwords && alignment >= 8 && bytes >= 8)
          return (nir_mem_access_size_align){.num_components = 2, .bit_size = 32,
             .align = 8, .shift = nir_mem_access_shift_method_scalar};
@@ -274,8 +277,7 @@ apple9_memory_format(nir_intrinsic_op op, uint8_t bytes, uint8_t bit_size,
       return (nir_mem_access_size_align){.num_components = 1, .bit_size = size * 8,
          .align = size, .shift = nir_mem_access_shift_method_scalar};
    }
-   const bool coherent = (access & (ACCESS_COHERENT | ACCESS_VOLATILE)) != 0;
-   if (dwords && alignment >= 4 && bytes >= 12 && !(coherent && bytes == 12))
+   if (dwords && alignment >= 4 && bytes >= 12)
       return (nir_mem_access_size_align){.num_components = MIN2(bytes / 4, 4),
                                          .bit_size = 32, .align = 4};
    if (dwords && alignment >= 4 && bytes >= 8)
@@ -3079,6 +3081,11 @@ apple9_lower_dag_scalar(struct apple9_dag_lower *lower, nir_scalar scalar)
                w = 4;
                /* Private uint4 uses shift=0 with a byte-scaled dynamic index. */
                idx = apple9_shared_index(lower, base, offset_B, 0);
+            } else if (bits == 32 && c + 3 <= scalar.def->num_components &&
+                       align >= 4 && (read & (0x7u << c)) == (0x7u << c)) {
+               w = 3;
+               /* Private uint3 (fmt 0x1d) uses shift=0 with a byte-scaled index. */
+               idx = apple9_shared_index(lower, base, offset_B, 0);
             } else if (bits == 32 && c + 2 <= scalar.def->num_components &&
                        align >= 8 && (read & (0x3u << c)) == (0x3u << c)) {
                w = 2;
@@ -5640,6 +5647,11 @@ apple9_emit_block(struct apple9_dag_lower *lower, struct util_dynarray *stores,
                   w = 4;
                   /* Private uint4 uses shift=0 with a byte-scaled index. */
                   idx = apple9_shared_index(lower, base, offset_B, 0);
+               } else if (bits == 32 && c + 3 <= intr->num_components &&
+                          align >= 4 && (wmask & (0x7u << c)) == (0x7u << c)) {
+                  w = 3;
+                  /* Private uint3 (fmt 0x1d) uses shift=0 with a byte-scaled index. */
+                  idx = apple9_shared_index(lower, base, offset_B, 0);
                } else if (bits == 32 && c + 2 <= intr->num_components &&
                           align >= 8 && (wmask & (0x3u << c)) == (0x3u << c)) {
                   w = 2;
@@ -5806,11 +5818,6 @@ apple9_emit_block(struct apple9_dag_lower *lower, struct util_dynarray *stores,
                 nir_src_as_uint(intr->src[1]) < 8192) {
                offset_B = nir_src_as_uint(intr->src[1]);
             } else {
-               if (bits == 16) {
-                  lower->reason =
-                     "Apple9 dynamic 16-bit local stores are not validated";
-                  return false;
-               }
                index_kind = AGX_APPLE9_LOCAL_INDEX_GPR;
                address = apple9_lower_dag_scalar(
                   lower, nir_get_scalar(intr->src[1].ssa, 0));
@@ -7419,14 +7426,11 @@ apple9_mem_vectorize_cb(unsigned align_mul, unsigned align_offset,
    } else if (low->intrinsic == nir_intrinsic_load_scratch ||
               low->intrinsic == nir_intrinsic_store_scratch) {
       unsigned align = nir_combined_align(align_mul, align_offset);
-      if (bit_size != 32 || (num_components != 2 && num_components != 4) ||
-          align < num_components * 4)
+      unsigned req_align = num_components == 3 ? 4 : num_components * 4;
+      if (bit_size != 32 || num_components < 2 || num_components > 4 ||
+          align < req_align)
          return false;
    }
-   if (bit_size == 32 && num_components == 3 &&
-       nir_intrinsic_has_access(low) &&
-       (nir_intrinsic_access(low) & (ACCESS_COHERENT | ACCESS_VOLATILE)))
-      return false;
    return agx_mem_vectorize_cb(align_mul, align_offset, bit_size,
                                num_components, hole_size, low, high, data);
 }

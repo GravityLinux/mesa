@@ -1607,7 +1607,7 @@ apple9_private_type_valid(unsigned components, unsigned bits)
    unsigned b = bits ? bits : 32;
    if ((b == 8 || b == 16) && components == 1)
       return true;
-   if (b == 32 && (components == 1 || components == 2 || components == 4))
+   if (b == 32 && components >= 1 && components <= 4)
       return true;
    return false;
 }
@@ -3817,7 +3817,7 @@ apple9_propagate_source_register_classes(struct agx_apple9_vir_program *program,
 
       if (instruction->op == AGX_APPLE9_VIR_PRIVATE_STORE) {
          const unsigned gprs = agx_apple9_mem_data_gprs(instruction);
-         if ((gprs != 1 && gprs != 2 && gprs != 4) ||
+         if (gprs < 1 || gprs > 4 ||
              instruction->nr_srcs != gprs + 1 ||
              instruction->dest != AGX_APPLE9_VREG_INVALID)
             goto invalid;
@@ -3825,7 +3825,7 @@ apple9_propagate_source_register_classes(struct agx_apple9_vir_program *program,
             const uint32_t value = instruction->src[c];
             if (value >= program->value_count)
                goto invalid;
-            const uint8_t maximum = 64 - gprs + c;
+            const uint8_t maximum = AGX_APPLE9_GPR_COUNT - gprs + c;
             if (program->max_phys[value] == AGX_APPLE9_PHYS_INVALID ||
                 maximum < program->max_phys[value])
                program->max_phys[value] = maximum;
@@ -3834,8 +3834,8 @@ apple9_propagate_source_register_classes(struct agx_apple9_vir_program *program,
          if (address >= program->value_count)
             goto invalid;
          if (program->max_phys[address] == AGX_APPLE9_PHYS_INVALID ||
-             63 < program->max_phys[address])
-            program->max_phys[address] = 63;
+             AGX_APPLE9_GPR_COUNT - 1 < program->max_phys[address])
+            program->max_phys[address] = AGX_APPLE9_GPR_COUNT - 1;
          continue;
       }
 
@@ -4314,7 +4314,8 @@ agx_apple9_pack_local_store(unsigned data, unsigned root, unsigned index,
                             bool release_index,
                             struct agx_apple9_packed_instruction *packed)
 {
-   if (!packed || data >= 64 || root >= 64 || index >= 64 ||
+   if (!packed || data >= AGX_APPLE9_GPR_COUNT || root >= 64 ||
+       index >= AGX_APPLE9_GPR_COUNT ||
        (bits != 8 && bits != 16 && bits != 32) ||
        (index_kind != AGX_APPLE9_LOCAL_INDEX_NONE &&
         index_kind != AGX_APPLE9_LOCAL_INDEX_GPR) ||
@@ -4331,17 +4332,17 @@ agx_apple9_pack_local_store(unsigned data, unsigned root, unsigned index,
       0xe7,
       0x02,
       0x54,
-      data << 1,
-      root << 2,
-      index << 2,
-      release_index ? 0x80 : 0,
+      (uint8_t)(data << 1),
+      (uint8_t)(root << 2),
+      (uint8_t)((index & 63) << 2),
+      (uint8_t)(((index >> 6) & 1) | (release_index ? 0x80 : 0)),
       0,
       bits == 8    ? 0x84
       : bits == 16 ? 0x04
                    : 0x44,
       0x02 | retain_data | ((offset_B & 31) << 3),
       offset_B >> 5,
-      bits == 32 ? 0x30 : 0x10,
+      bits == 32 ? 0x30 : bits == 16 ? 0x20 : 0x10,
       index_kind == AGX_APPLE9_LOCAL_INDEX_GPR ? 0x02 : 0,
       0,
    };
@@ -4416,18 +4417,6 @@ agx_apple9_pack_get_sr_zext16(unsigned dst, uint8_t selector,
    };
    packed_init(packed, bytes, sizeof(bytes));
    return true;
-}
-
-bool
-agx_apple9_pack_get_global_id(unsigned dst, unsigned component,
-                              struct agx_apple9_packed_instruction *packed)
-{
-   if (component >= 3)
-      return false;
-
-   /* EXP-0092 and the Apple9 SR isolation corpus independently identify
-    * thread_position_in_grid.{x,y,z} as selectors 0xa0/0xa1/0xa2. */
-   return agx_apple9_pack_get_sr(dst, 0xa0 + component, 0x10, packed);
 }
 
 static bool
@@ -4735,30 +4724,6 @@ agx_apple9_pack_mov_imm(unsigned dst, unsigned value,
    if (dst >= 16 || value > 0x7f)
       return false;
    const uint8_t bytes[2] = {(dst << 4) | 0x0c, value};
-   packed_init(packed, bytes, sizeof(bytes));
-   return true;
-}
-
-bool
-agx_apple9_pack_subgroup_reduce_umax(
-   unsigned dst_half, unsigned src_half, unsigned bit_size,
-   bool dst_cache, bool src_cache, bool src_discard,
-   struct agx_apple9_packed_instruction *packed)
-{
-   if (!packed || dst_half >= 128 || src_half >= 128 ||
-       (bit_size != 16 && bit_size != 32) ||
-       (bit_size == 32 && ((dst_half | src_half) & 1)))
-      return false;
-
-   /* T8132 authored-operation tests establish both widths, independent
-    * operands, active-mask reduction, and neighboring-half preservation.
-    * Keep the other controls in the observed normal GPR form. */
-   const uint8_t bytes[8] = {
-      0xbf, 0x03, 0x54, dst_half, 0x02 | dst_cache,
-      src_half << 1,
-      0x10 | (src_half >> 7) | (src_cache << 1) | ((bit_size == 32) << 2),
-      0x01 | (src_discard << 1),
-   };
    packed_init(packed, bytes, sizeof(bytes));
    return true;
 }
@@ -6760,7 +6725,7 @@ pack_vir_instruction_body(const struct agx_apple9_vir_instr *instruction,
              (bytes && (a == dst || b == dst)))
             return false;
          uint8_t *part = code + 10 * pair;
-         memcpy(part, (uint8_t[]){0x97, 0x04, snorm ? 0x54 : 0x56, 0, 0x02,
+         memcpy(part, (uint8_t[]){0x97, 0x04, 0x54, 0, 0x02,
                                   0, 0, 0x50, 0x44, snorm ? 0x42 : 0x82}, 10);
          set_bits(part, 25, 7, dst);
          set_bits(part, 42, 7, a);
@@ -6910,13 +6875,6 @@ pack_vir_instruction_body(const struct agx_apple9_vir_instr *instruction,
                                           instruction->immediate, packed);
       }
       break;
-   case AGX_APPLE9_VIR_GET_GLOBAL_ID:
-      if (instruction->encoding != AGX_APPLE9_ENC_GET_SR ||
-          instruction->nr_srcs != 0 ||
-          instruction->dest == AGX_APPLE9_VREG_INVALID)
-         break;
-      return agx_apple9_pack_get_global_id(phys[instruction->dest],
-                                           instruction->immediate, packed);
    case AGX_APPLE9_VIR_GET_SR:
       if (instruction->encoding == AGX_APPLE9_ENC_GET_DRAW_ID ||
           instruction->encoding == AGX_APPLE9_ENC_GET_COVERAGE) {
@@ -7003,8 +6961,6 @@ pack_vir_instruction_body(const struct agx_apple9_vir_instr *instruction,
       const unsigned mem_components =
          instruction->memory_components ? instruction->memory_components
                                         : components;
-      if (instruction->memory_coherent && memory_bits == 32 && components == 3)
-         return false;
       bool ok;
       if (memory_bits == 16 && (mem_components == 2 || mem_components == 4))
          ok = components == mem_components / 2 &&
@@ -7076,9 +7032,6 @@ pack_vir_instruction_body(const struct agx_apple9_vir_instr *instruction,
             return false;
       }
 
-      if (instruction->memory_coherent && instruction->memory_bits == 32 &&
-          components == 3)
-         return false;
       bool ok;
       if (instruction->memory_bits == 16 &&
           (components == 2 || components == 4))
@@ -7303,7 +7256,8 @@ pack_vir_instruction_body(const struct agx_apple9_vir_instr *instruction,
       unsigned data = phys[load ? instruction->dest : instruction->src[0]];
       unsigned index = phys[instruction->src[load ? 0 : components]];
       unsigned offset = instruction->immediate;
-      if (data + components > 64 || index >= 64)
+      if (data + components > AGX_APPLE9_GPR_COUNT ||
+          index >= AGX_APPLE9_GPR_COUNT)
          return false;
       if (!load && components > 1) {
          for (unsigned c = 1; c < components; ++c) {
@@ -7325,15 +7279,18 @@ pack_vir_instruction_body(const struct agx_apple9_vir_instr *instruction,
       } else if (components == 2) {
          fmt = 0x19;
          shift = 3;
+      } else if (components == 3) {
+         fmt = 0x1d;
+         shift = 0;
       } else {
-         /* Private memory has a 2-bit shift field (0..3), so uint4 uses
+         /* Private memory has a 2-bit shift field (0..3), so uint3/uint4 use
           * shift = 0 with a byte-scaled dynamic index. */
          fmt = 0x17;
          shift = 0;
       }
       /* Constant displacement always counts 32-bit words in the invocation's
-       * scratch frame. Stores consume their data, retain the index, and
-       * execute for fragment helper invocations. */
+       * scratch frame. Stores execute for fragment helper invocations and
+       * encode independent data/index retain controls. */
       if (load) {
          unsigned s = instruction->producer_scoreboard_slot - 1;
          const uint8_t bytes[] = {
@@ -7353,15 +7310,20 @@ pack_vir_instruction_body(const struct agx_apple9_vir_instr *instruction,
          packed_init(packed, bytes, sizeof(bytes));
       } else {
          bool is_u32_scalar = bits == 32 && components == 1;
+         bool retain_data =
+            !!(instruction->live_after_mask & BITFIELD_MASK(components));
+         bool retain_index =
+            !!(instruction->live_after_mask & BITFIELD_BIT(components));
          const uint8_t bytes[] = {
             0xef,
             0x00,
             0x54,
             (uint8_t)(data << 1),
             (uint8_t)(index << 1),
-            0x02,
+            (uint8_t)(retain_index ? 0x02 : 0x0a),
             fmt,
-            (uint8_t)(((offset & 3) << 6) | (is_u32_scalar ? 0x03 : 0x00)),
+            (uint8_t)(((offset & 3) << 6) |
+                      (is_u32_scalar && !retain_data ? 0x03 : 0x00)),
             (uint8_t)((offset >> 2) & 0xff),
             (uint8_t)((0x40 | (shift << 4)) | (offset >> 10)),
          };
@@ -7417,7 +7379,7 @@ pack_vir_instruction_body(const struct agx_apple9_vir_instr *instruction,
             return false;
          unsigned data = phys[instruction->src[0]];
          unsigned index = indexed ? phys[instruction->src[1]] : 0;
-         if (data >= 64 || index >= 64)
+         if (data >= AGX_APPLE9_GPR_COUNT || index >= AGX_APPLE9_GPR_COUNT)
             return false;
          return agx_apple9_pack_local_store(
             data, instruction->immediate, index, instruction->memory_bits,
@@ -7515,30 +7477,26 @@ pack_vir_instruction_body(const struct agx_apple9_vir_instr *instruction,
       packed_init(packed, bytes, sizeof(bytes));
       return true;
    }
-   case AGX_APPLE9_VIR_SUBGROUP_REDUCE_UMAX: {
-      if (instruction->encoding != AGX_APPLE9_ENC_SUBGROUP_REDUCE_UMAX ||
-          instruction->nr_srcs != 1 || instruction->immediate ||
-          instruction->dest == AGX_APPLE9_VREG_INVALID ||
-          phys[instruction->dest] >= 64 || phys[instruction->src[0]] >= 64)
-         return false;
-      /* SSA values occupy full GPRs. Narrow unsigned NIR inputs are zero
-       * extended before this operation; native half allocation is separate.
-       * Retain the input for later uses, including divergent reductions. */
-      return agx_apple9_pack_subgroup_reduce_umax(
-         2 * phys[instruction->dest], 2 * phys[instruction->src[0]], 32,
-         false, false, false, packed);
-   }
    case AGX_APPLE9_VIR_SUBGROUP_BALLOT: {
       if (instruction->encoding != AGX_APPLE9_ENC_SUBGROUP_BALLOT ||
           instruction->nr_srcs != 1 || instruction->immediate ||
           instruction->dest_components != 1 ||
           instruction->dest == AGX_APPLE9_VREG_INVALID ||
-          phys[instruction->dest] >= 64 || phys[instruction->src[0]] >= 64)
+          phys[instruction->dest] >= AGX_APPLE9_GPR_COUNT ||
+          phys[instruction->src[0]] >= AGX_APPLE9_GPR_COUNT)
          return false;
+      unsigned dst = phys[instruction->dest];
+      unsigned src = phys[instruction->src[0]];
+      bool retain = !!(instruction->live_after_mask & 1u);
       /* Ballot of a nonzero scalar, producing the active lanes' 32-bit mask. */
-      const uint8_t bytes[] = {0x17, 0x07, 0x54,
-         phys[instruction->dest] << 1, 0x03,
-         phys[instruction->src[0]] << 2, 0x00, 0x58, 0x22, 0x12};
+      const uint8_t bytes[] = {
+         0x17, 0x07, 0x54,
+         (uint8_t)(dst << 1), 0x03,
+         (uint8_t)((src & 63) << 2),
+         (uint8_t)(((src >> 6) & 1) | (retain ? 0x02 : 0x00)),
+         (uint8_t)(retain ? 0x18 : 0x58),
+         0x22, 0x12,
+      };
       packed_init(packed, bytes, sizeof(bytes));
       return true;
    }
@@ -7612,7 +7570,7 @@ pack_vir_instruction_body(const struct agx_apple9_vir_instr *instruction,
       unsigned src0 = phys[instruction->src[0]];
       unsigned lane = imm ? instruction->alu_src_value[1] : phys[instruction->src[1]];
       if (dst >= AGX_APPLE9_GPR_COUNT || src0 >= AGX_APPLE9_GPR_COUNT ||
-          (imm ? lane > 31 : lane >= 64))
+          (imm ? lane > 31 : lane >= AGX_APPLE9_GPR_COUNT))
          return false;
       const struct agx_apple9_subgroup_shuffle_desc *sdesc =
          &agx_apple9_subgroup_shuffle_table[instruction->immediate];
@@ -7625,8 +7583,8 @@ pack_vir_instruction_body(const struct agx_apple9_vir_instr *instruction,
          (uint8_t)(dst << 1),
          0x02,
          (uint8_t)((src0 & 63) << 2),
-         (uint8_t)(((src0 >> 6) & 1) | (imm ? (lane << 1) : (lane << 2))),
-         0x2c,
+         (uint8_t)(((src0 >> 6) & 1) | (imm ? (lane << 1) : ((lane & 63) << 2))),
+         (uint8_t)(0x2c | (imm ? 0 : ((lane >> 6) & 1))),
          (uint8_t)((imm ? 0x00 : 0x10) | (live0 ? 0x00 : 0x04) |
                    ((!imm && !live1) ? 0x08 : 0x00)),
          0x00,
@@ -7649,7 +7607,8 @@ pack_vir_instruction_body(const struct agx_apple9_vir_instr *instruction,
       unsigned src1 = phys[instruction->src[1]];
       unsigned delta = imm ? instruction->alu_src_value[2] : phys[instruction->src[2]];
       if (dst >= AGX_APPLE9_GPR_COUNT || src0 >= AGX_APPLE9_GPR_COUNT ||
-          src1 >= AGX_APPLE9_GPR_COUNT || (imm ? delta > 31 : delta >= 64))
+          src1 >= AGX_APPLE9_GPR_COUNT ||
+          (imm ? delta > 31 : delta >= AGX_APPLE9_GPR_COUNT))
          return false;
       bool live0 = !!(instruction->live_after_mask & BITFIELD_BIT(0));
       bool live1 = !!(instruction->live_after_mask & BITFIELD_BIT(1));
@@ -7661,8 +7620,8 @@ pack_vir_instruction_body(const struct agx_apple9_vir_instr *instruction,
          (uint8_t)(dst << 1),
          0x02,
          (uint8_t)((src0 & 63) << 2),
-         (uint8_t)(((src0 >> 6) & 1) | (imm ? (delta << 1) : (delta << 2))),
-         (uint8_t)((src1 & 31) << 3),
+         (uint8_t)(((src0 >> 6) & 1) | (imm ? (delta << 1) : ((delta & 63) << 2))),
+         (uint8_t)(((src1 & 31) << 3) | (imm ? 0 : ((delta >> 6) & 1))),
          (uint8_t)(0x14 | (src1 >> 5)),
          (uint8_t)(0x80 | (live0 ? 0x00 : 0x02) |
                    ((!imm && !live_delta) ? 0x04 : 0x00) |
@@ -7823,9 +7782,9 @@ pack_vir_instruction_body(const struct agx_apple9_vir_instr *instruction,
           phys[instruction->src[0]] >= AGX_APPLE9_PUBLICATION_COUNT)
          return false;
       /* Each of the three collective invocations publishes its grid
-       * word. This target has no UVS slot or instruction wait mask. */
+       * word; bits 12..17 carry the publication dependency mask. */
       const uint8_t bytes[] = {
-         0x57, 0x16, 0x54, phys[instruction->src[0]] << 1, 0, 0, 0x48, 0};
+         0x57, 0x06, 0x54, phys[instruction->src[0]] << 1, 0, 0, 0x48, 0};
       packed_init(packed, bytes, sizeof(bytes));
       return true;
    }
@@ -8172,8 +8131,7 @@ pack_vir_instruction_body(const struct agx_apple9_vir_instr *instruction,
          instruction->texture_dimension == 3 ||
          instruction->texture_dimension == 1 ||
          instruction->texture_dimension == 4;
-      if (dst + instruction->dest_components >
-             (has_tex_bindless ? AGX_APPLE9_GPR_COUNT : 64) ||
+      if (dst + instruction->dest_components > AGX_APPLE9_GPR_COUNT ||
           coord > (gradient   ? (grad_volume_block ? 16 : 24)
                    : extended ? 28
                               : 30) ||
@@ -8374,6 +8332,14 @@ pack_vir_instruction_body(const struct agx_apple9_vir_instr *instruction,
             wide[11] |= 0x01;
             set_bits(wide, 116, 1, (sampler_reg * 2) >> 7);
          }
+         packed_init(packed, wide, sizeof(wide));
+         return true;
+      }
+      if (dst + instruction->dest_components > 64) {
+         uint8_t wide[20] = {0};
+         memcpy(wide, bytes, 14);
+         wide[9] |= 0x02;
+         set_bits(wide, 153, 1, dst >> 6);
          packed_init(packed, wide, sizeof(wide));
          return true;
       }

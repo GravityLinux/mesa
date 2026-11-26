@@ -102,13 +102,22 @@ TEST(Apple9ObjectEncoding, GridExportPublicationField)
       ASSERT_TRUE(agx_apple9_pack_vir_instruction(&I, phys, &packed, nullptr));
       EXPECT_EQ(packed.length, 8u);
       EXPECT_EQ(packed.bytes[0], 0x57);
-      EXPECT_EQ(packed.bytes[1], 0x16);
+      EXPECT_EQ(packed.bytes[1], 0x06);
       EXPECT_EQ(packed.bytes[2], 0x54);
       EXPECT_EQ(packed.bytes[3] >> 1, publication);
       EXPECT_EQ(packed.bytes[3] & 1, 0);
       EXPECT_EQ(packed.bytes[4] | packed.bytes[5] | packed.bytes[7], 0);
       EXPECT_EQ(packed.bytes[6], 0x48);
    }
+   I.scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_1;
+   {
+      uint8_t phys[] = {7u};
+      agx_apple9_packed_instruction packed;
+      ASSERT_TRUE(agx_apple9_pack_vir_instruction(&I, phys, &packed, nullptr));
+      EXPECT_EQ(packed.bytes[1], 0x16);
+      EXPECT_EQ(packed.bytes[2], 0x54);
+   }
+   I.scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_NONE;
    uint8_t phys[] = {128};
    agx_apple9_packed_instruction packed;
    EXPECT_FALSE(agx_apple9_pack_vir_instruction(&I, phys, &packed, nullptr));

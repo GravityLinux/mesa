@@ -203,8 +203,7 @@ TEST_F(Apple9Optimization, UniformAndImmediateOperandsLeaveOnlyGprUses)
    auto zero = imm(0);
    auto uniform = agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_IOR_UNIFORM,
       AGX_APPLE9_ENC_LOGIC_UNIFORM, &zero, 1, 63);
-   auto input = agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_GET_GLOBAL_ID,
-      AGX_APPLE9_ENC_GET_SR, nullptr, 0, 0);
+   auto input = agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_GET_SR, AGX_APPLE9_ENC_GET_SR, nullptr, 0, 0x10a0);
    uint32_t add_src[] = {input, uniform};
    auto sum = agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_FADD,
       AGX_APPLE9_ENC_FLOAT2_COMPACT, add_src, 2, 0);
@@ -938,8 +937,7 @@ TEST(Apple9Compiler, IntegerPreambleStoresFuseWithoutAllocatingUniformGprs)
       agx_apple9_vir_init(&p);
       uint32_t src[3];
       for (unsigned i = 0; i < 3; ++i)
-         src[i] = agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_GET_GLOBAL_ID,
-            AGX_APPLE9_ENC_GET_SR, nullptr, 0, i);
+         src[i] = agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_GET_SR, AGX_APPLE9_ENC_GET_SR, nullptr, 0, 0x10a0 + (i));
       bool wide = op == AGX_APPLE9_VIR_IMUL_WIDE;
       auto value = wide ? agx_apple9_vir_emit_mul_wide(&p, src, true)
          : agx_apple9_vir_emit(&p, op,
@@ -1280,8 +1278,7 @@ TEST_F(Apple9Optimization, SelectXorSwapsComplementaryArmsAndKeepsOtherUses)
       for (bool uniform_compare : {false, true}) {
          agx_apple9_vir_finish(&p);
          agx_apple9_vir_init(&p);
-         auto input = agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_GET_GLOBAL_ID,
-            AGX_APPLE9_ENC_GET_SR, nullptr, 0, 0);
+         auto input = agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_GET_SR, AGX_APPLE9_ENC_GET_SR, nullptr, 0, 0x10a0);
          auto zero = imm(0), one = imm(mask);
          auto compare = uniform_compare ? agx_apple9_vir_emit(&p,
             AGX_APPLE9_VIR_IOR_UNIFORM, AGX_APPLE9_ENC_LOGIC_UNIFORM,
@@ -1331,8 +1328,7 @@ TEST_F(Apple9Optimization, MinMaxCommutesOnlyNonzeroLiteralsIntoOperandB)
    for (uint32_t literal : {0x00000000u, 0x80000000u, 0x3f800000u}) {
       agx_apple9_vir_finish(&p);
       agx_apple9_vir_init(&p);
-      auto input = agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_GET_GLOBAL_ID,
-         AGX_APPLE9_ENC_GET_SR, nullptr, 0, 0);
+      auto input = agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_GET_SR, AGX_APPLE9_ENC_GET_SR, nullptr, 0, 0x10a0);
       uint32_t sources[] = {imm(literal), input};
       p.output = agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_FMAX,
          AGX_APPLE9_ENC_MINMAX_COMPACT, sources, 2, 0);
@@ -1363,10 +1359,8 @@ TEST_F(Apple9Optimization, CompareLiteralKeepsEqualitySelectsSymmetric)
                               (uint32_t)(AGX_APPLE9_SELECT_FGT | AGX_APPLE9_SELECT_EQUALITY)}) {
       agx_apple9_vir_finish(&p);
       agx_apple9_vir_init(&p);
-      auto input = agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_GET_GLOBAL_ID,
-         AGX_APPLE9_ENC_GET_SR, nullptr, 0, 0);
-      auto other = agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_GET_GLOBAL_ID,
-         AGX_APPLE9_ENC_GET_SR, nullptr, 0, 1);
+      auto input = agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_GET_SR, AGX_APPLE9_ENC_GET_SR, nullptr, 0, 0x10a0);
+      auto other = agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_GET_SR, AGX_APPLE9_ENC_GET_SR, nullptr, 0, 0x10a0 + (1));
       uint32_t sources[] = {imm(5), input, input, other};
       p.output = agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_SELECT,
          AGX_APPLE9_ENC_SELECT_GPR_WIDE, sources, 4, condition);
@@ -1387,8 +1381,7 @@ TEST_F(Apple9Optimization, CompareLiteralKeepsEqualitySelectsSymmetric)
 
 TEST_F(Apple9Optimization, SelectXorKeepsNoncomplementaryArms)
 {
-   auto input = agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_GET_GLOBAL_ID,
-      AGX_APPLE9_ENC_GET_SR, nullptr, 0, 0);
+   auto input = agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_GET_SR, AGX_APPLE9_ENC_GET_SR, nullptr, 0, 0x10a0);
    uint32_t selected[] = {input, imm(17), imm(0), imm(3)};
    auto original = agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_SELECT,
       AGX_APPLE9_ENC_SELECT_GPR_WIDE, selected, 4, AGX_APPLE9_SELECT_ULT);

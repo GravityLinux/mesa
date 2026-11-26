@@ -35,7 +35,6 @@ extern "C" {
  */
 enum agx_apple9_vir_opcode {
    AGX_APPLE9_VIR_IMM,
-   AGX_APPLE9_VIR_GET_GLOBAL_ID,
    AGX_APPLE9_VIR_GET_SR,
    AGX_APPLE9_VIR_DEVICE_LOAD,
    AGX_APPLE9_VIR_PUBLICATION_TUPLE,
@@ -172,7 +171,6 @@ enum agx_apple9_vir_opcode {
    AGX_APPLE9_VIR_DEVICE_STORE,
    AGX_APPLE9_VIR_DEVICE_ATOMIC,
    AGX_APPLE9_VIR_DEVICE_ATOMIC_RESULT,
-   AGX_APPLE9_VIR_SUBGROUP_REDUCE_UMAX,
    AGX_APPLE9_VIR_SUBGROUP_BALLOT,
    /* Generalized 1-instruction SIMD & Quad reductions and exclusive scans.
     * immediate encodes enum agx_apple9_subgroup_reduce_op | flags. */
@@ -1568,9 +1566,6 @@ bool agx_apple9_pack_vir_instruction(
    const struct agx_apple9_vir_instr *instruction, const uint8_t *phys,
    struct agx_apple9_packed_instruction *packed, const char **reason);
 
-bool
-agx_apple9_pack_get_global_id(unsigned dst, unsigned component,
-                              struct agx_apple9_packed_instruction *packed);
 bool agx_apple9_pack_get_sr(unsigned dst, uint8_t selector, uint8_t datapath,
                             struct agx_apple9_packed_instruction *packed);
 /* Multi-slot (1..6, or NONE for slot 1) GET_SR. Set extended=true for the
@@ -1592,12 +1587,6 @@ agx_apple9_pack_get_sr_zext16(unsigned dst, uint8_t selector,
                               struct agx_apple9_packed_instruction *packed);
 bool agx_apple9_pack_mov_imm(unsigned dst, unsigned value,
                              struct agx_apple9_packed_instruction *packed);
-/* Full active-SIMD unsigned maximum. Operands are half-register indices;
- * 32-bit operands must be even. The normal GPR form preserves other halves. */
-bool agx_apple9_pack_subgroup_reduce_umax(
-   unsigned dst_half, unsigned src_half, unsigned bit_size,
-   bool dst_cache, bool src_cache, bool src_discard,
-   struct agx_apple9_packed_instruction *packed);
 bool agx_apple9_pack_mov_imm32(unsigned dst, uint32_t value,
                                struct agx_apple9_packed_instruction *packed);
 bool agx_apple9_pack_mov(unsigned dst, unsigned src,

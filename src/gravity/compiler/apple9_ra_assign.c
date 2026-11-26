@@ -4166,7 +4166,8 @@ a9_lower_to_physical_vir(struct agx_apple9_vir_program *program,
          p_ins.kill_mask = 0;
          p_ins.dead_dest_mask = 0;
 
-         if (dead_scalar_dest && p_ins.op == AGX_APPLE9_VIR_SHARED_ATOMIC)
+         if (dead_scalar_dest && p_ins.op == AGX_APPLE9_VIR_SHARED_ATOMIC &&
+             !(p_ins.live_after_mask & BITFIELD_BIT(0)))
             p_ins.dest = p_ins.src[0];
 
          /* Shader-local private arrays follow the 16B-aligned spill region. */

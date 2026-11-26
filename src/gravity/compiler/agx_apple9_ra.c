@@ -293,8 +293,7 @@ static bool
 apple9_can_fold_wait(const struct agx_apple9_vir_instr *ins,
                      const struct agx_apple9_vir_instr *producer)
 {
-   if (ins->op == AGX_APPLE9_VIR_SHARED_ATOMIC ||
-       ins->encoding == AGX_APPLE9_ENC_PSEUDO)
+   if (ins->encoding == AGX_APPLE9_ENC_PSEUDO)
       return false;
    if (agx_apple9_encoding_info(ins->encoding)->dependency_layout ==
        AGX_APPLE9_DEPENDENCY_NONE)
@@ -317,11 +316,6 @@ apple9_can_fold_wait(const struct agx_apple9_vir_instr *ins,
               ins->op == AGX_APPLE9_VIR_OBJECT_GRID_EXPORT ||
               ins->op == AGX_APPLE9_VIR_COVERAGE) &&
              ins->src[0] == producer->dest;
-   if (ins->op == AGX_APPLE9_VIR_DEVICE_ATOMIC &&
-       (ins->atomic_discard || ins->atomic_op == AGX_APPLE9_ATOMIC_CMPXCHG ||
-        producer->op != AGX_APPLE9_VIR_DEVICE_LOAD ||
-        producer->dest_components != 1 || ins->src[0] != producer->dest))
-      return false;
    /* An identity copy explicitly requests materialization, independently of
     * which tuple components or later uses need the completed value. */
    if (apple9_identity(ins) && ins->src[0] == producer->dest)

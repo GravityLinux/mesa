@@ -1768,6 +1768,9 @@ TEST_F(Apple9RaAssignTest, UniformBindlessTextureSampleUnlocksHighGprs)
    EXPECT_TRUE(apple9_ra_validate_post_ra(&p, &assign, &err)) << err.message;
 
    tex->texture_uniform_bindless = false;
+   EXPECT_TRUE(apple9_ra_validate_post_ra(&p, &assign, &err)) << err.message;
+   for (unsigned c = 0; c < 4; ++c)
+      gpr[sample + c] = 93 + c;
    EXPECT_FALSE(apple9_ra_validate_post_ra(&p, &assign, &err));
 }
 

@@ -1769,11 +1769,10 @@ TEST(Apple9Packer, GlobalInvocationIdAxesMatchNativeSelectors)
    };
    agx_apple9_packed_instruction packed;
    for (unsigned component = 0; component < 3; ++component) {
-      ASSERT_TRUE(agx_apple9_pack_get_global_id(0, component, &packed));
+      ASSERT_TRUE(agx_apple9_pack_get_sr(0, 0xa0 + component, 0x10, &packed));
       ASSERT_EQ(packed.length, sizeof(expected[component]));
       EXPECT_EQ(memcmp(packed.bytes, expected[component], packed.length), 0);
    }
-   EXPECT_FALSE(agx_apple9_pack_get_global_id(0, 3, &packed));
 }
 
 TEST(Apple9Packer, NarrowSystemValuesUseNativeZeroExtendPair)
@@ -7645,30 +7644,6 @@ TEST(Apple9Compiler, UnsignedSubgroupMaxSelectsNativeReduction)
    }
 }
 
-TEST(Apple9Vir, SubgroupMaxTypedNormalForm)
-{
-   agx_apple9_packed_instruction p = {};
-   ASSERT_TRUE(agx_apple9_pack_subgroup_reduce_umax(7, 7, 16,
-                                                   true, false, true, &p));
-   const uint8_t high[] = {0xbf, 3, 0x54, 7, 3, 14, 0x10, 3};
-   EXPECT_EQ(p.length, sizeof(high));
-   EXPECT_EQ(memcmp(p.bytes, high, sizeof(high)), 0);
-   ASSERT_TRUE(agx_apple9_pack_subgroup_reduce_umax(10, 6, 16,
-                                                   false, false, false, &p));
-   const uint8_t low[] = {0xbf, 3, 0x54, 10, 2, 12, 0x10, 1};
-   EXPECT_EQ(memcmp(p.bytes, low, sizeof(low)), 0);
-   ASSERT_TRUE(agx_apple9_pack_subgroup_reduce_umax(10, 6, 32,
-                                                   false, false, false, &p));
-   EXPECT_EQ(p.bytes[6], 0x14);
-   EXPECT_EQ(memcmp(p.bytes, low, 6), 0);
-   EXPECT_EQ(p.bytes[7], low[7]);
-   EXPECT_FALSE(agx_apple9_pack_subgroup_reduce_umax(7, 6, 32, false, false, false, &p));
-   EXPECT_FALSE(agx_apple9_pack_subgroup_reduce_umax(6, 7, 32, false, false, false, &p));
-   EXPECT_FALSE(agx_apple9_pack_subgroup_reduce_umax(6, 6, 8, false, false, false, &p));
-   EXPECT_FALSE(agx_apple9_pack_subgroup_reduce_umax(128, 6, 16, false, false, false, &p));
-   EXPECT_FALSE(agx_apple9_pack_subgroup_reduce_umax(6, 128, 16, false, false, false, &p));
-}
-
 TEST(Apple9Compiler, IntegerSubgroupScansAndUniformBroadcast)
 {
    nir_builder b = apple9_compute_builder("apple9_subgroup_scan");
@@ -13223,6 +13198,9 @@ TEST(Apple9Packer, TextureCompletionTags)
             for (unsigned c = 0; c < 4; ++c)
                phys[c] = c;
             phys[4] = 61;
+            ASSERT_TRUE(agx_apple9_pack_vir_instruction(&ins, phys, &packed, &reason));
+            EXPECT_EQ(packed.length, 20u);
+            phys[4] = 93;
             EXPECT_FALSE(agx_apple9_pack_vir_instruction(&ins, phys, &packed, &reason));
             for (unsigned c = 0; c < 4; ++c)
                phys[4 + c] = 4 + c;
@@ -15094,7 +15072,12 @@ TEST(Apple9Packer, RegisterTextureOperandsReachEntireGprFile)
          EXPECT_EQ(p[4] >> 7, 1);
          ins.texture_bindless = ins.sampler_bindless = false;
          ins.nr_srcs = 2;
-         EXPECT_EQ(agx_apple9_pack_vir_instruction(&ins, phys, &packed, &reason), r < 64);
+         ASSERT_TRUE(agx_apple9_pack_vir_instruction(&ins, phys, &packed, &reason));
+         EXPECT_EQ(packed.length, r < 64 ? 14u : 20u);
+         if (r >= 64) {
+            EXPECT_NE(packed.bytes[9] & 0x02, 0);
+            EXPECT_NE(packed.bytes[19] & 0x02, 0);
+         }
       }
    }
 }
@@ -17656,7 +17639,7 @@ TEST(Apple9Compiler, WidePrivateMemoryAndU16DeviceVectors)
       unsigned n = 0;
       for (size_t i = 0; i + len <= out.info.binary_size; i += 2) {
          if (bytes[i] == op && (bytes[i + 2] & 0xdc) == 0x54 &&
-             bytes[i + 5] == 0x02 && (bytes[i + 6] & 0x3f) == fmt) {
+             (bytes[i + 5] & ~0x08u) == 0x02 && (bytes[i + 6] & 0x3f) == fmt) {
             if (load && fmt == 0x17) {
                /* uint4 private load must encode shift=0 (byte-scaled index). */
                EXPECT_EQ(bytes[i + 9] & 0x80u, 0u);
@@ -17677,6 +17660,7 @@ TEST(Apple9Compiler, WidePrivateMemoryAndU16DeviceVectors)
       {8,  1, 1,  0x21},
       {16, 1, 2,  0x01},
       {32, 2, 8,  0x19},
+      {32, 3, 4,  0x1d},
       {32, 4, 16, 0x17},
    };
    for (const auto &c : priv_cases) {
@@ -19220,7 +19204,8 @@ TEST(Apple9Compiler, MemoryCoherentDeviceBits)
       ins.device_load_raw_token = AGX_APPLE9_DEVICE_LOAD_TOKEN_1100;
       ins.memory_coherent = true;
       agx_apple9_packed_instruction packed = {};
-      EXPECT_FALSE(agx_apple9_pack_vir_instruction(&ins, phys, &packed, &reason));
+      ASSERT_TRUE(agx_apple9_pack_vir_instruction(&ins, phys, &packed, &reason));
+      EXPECT_EQ(packed.bytes[11] & 0x40, 0);
    }
 
    /* 2. DEVICE_STORE: byte 11 bit 4 cleared (0x90->0x80, 0x10->0x00). */
@@ -19266,7 +19251,7 @@ TEST(Apple9Compiler, MemoryCoherentDeviceBits)
          }
       }
    }
-   /* Coherent u32x3 DEVICE_STORE must be rejected by packer. */
+   /* Coherent u32x3 DEVICE_STORE packs cleanly with byte 11 bit 4 cleared. */
    {
       agx_apple9_vir_instr ins = {};
       ins.op = AGX_APPLE9_VIR_DEVICE_STORE;
@@ -19277,7 +19262,8 @@ TEST(Apple9Compiler, MemoryCoherentDeviceBits)
       ins.src[0] = 0; ins.src[1] = 1; ins.src[2] = 2; ins.src[3] = 4;
       ins.memory_coherent = true;
       agx_apple9_packed_instruction packed = {};
-      EXPECT_FALSE(agx_apple9_pack_vir_instruction(&ins, phys, &packed, &reason));
+      ASSERT_TRUE(agx_apple9_pack_vir_instruction(&ins, phys, &packed, &reason));
+      EXPECT_EQ(packed.bytes[11] & 0x10, 0);
    }
 
    /* 3. IMAGE_WRITE: byte 13 bit 1 cleared (3A->38, 1A->18, 2A->28, 0A->08). */
@@ -19492,8 +19478,8 @@ TEST(Apple9Compiler, ImageLoadApple9OrderingAndCoherentU32x3)
                ++non_coh_stores;
          }
       }
-      EXPECT_GE(coh_loads, 2u);
-      EXPECT_GE(coh_stores, 2u);
+      EXPECT_EQ(coh_loads, 1u);
+      EXPECT_EQ(coh_stores, 1u);
       EXPECT_EQ(non_coh_loads, 0u);
       EXPECT_EQ(non_coh_stores, 0u);
       free(compiled.binary);
@@ -19963,8 +19949,8 @@ TEST(Apple9CompactIsa, GoldenUniformBindlessTextureImageAndInlineImmLod)
    {
       agx_apple9_vir_program p;
       agx_apple9_vir_init(&p);
-      uint32_t u_coord = agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_GET_GLOBAL_ID,
-                                             AGX_APPLE9_ENC_GET_SR, NULL, 0, 0);
+      uint32_t u_coord = agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_GET_SR,
+                                             AGX_APPLE9_ENC_GET_SR, NULL, 0, 0x10a0);
       uint32_t tex_u = agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_IOR_UNIFORM,
                                            AGX_APPLE9_ENC_UNIFORM_MOVE, NULL, 0, 14);
       uint32_t samp_u = agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_IOR_UNIFORM,
@@ -22167,4 +22153,132 @@ TEST(Apple9Compiler, IdentityPack32Split2x16FoldsAway)
       ralloc_free(b.shader);
    }
    EXPECT_EQ(sizes[1], sizes[0]);
+}
+
+TEST(Apple9Packer, Commit1BugFixesRetainsAndHighBankReach)
+{
+   const char *reason = nullptr;
+   agx_apple9_packed_instruction packed = {};
+
+   /* 1. PRIVATE_STORE: byte 7 retain (0x00 vs 0x03), byte 5 idx retain (0x02 vs 0x0a),
+    * r64..r95 reach, and u32x3 fmt 0x1d. */
+   {
+      uint8_t phys[] = {68, 71};
+      agx_apple9_vir_instr ins = {};
+      ins.op = AGX_APPLE9_VIR_PRIVATE_STORE;
+      ins.encoding = AGX_APPLE9_ENC_PRIVATE_STORE;
+      ins.dest = AGX_APPLE9_VREG_INVALID;
+      ins.memory_bits = 32;
+      ins.memory_components = 1;
+      ins.nr_srcs = 2;
+      ins.src[0] = 0;
+      ins.src[1] = 1;
+      ins.live_after_mask = 3; /* retain both data and idx */
+      ins.scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_2;
+      ASSERT_TRUE(agx_apple9_pack_vir_instruction(&ins, phys, &packed, &reason)) << reason;
+      EXPECT_EQ(packed.length, 10u);
+      EXPECT_EQ(packed.bytes[3], 68u << 1);
+      EXPECT_EQ(packed.bytes[4], 71u << 1);
+      EXPECT_EQ(packed.bytes[5], 0x02u);
+      EXPECT_EQ(packed.bytes[7] & 0x03u, 0x00u);
+      EXPECT_EQ((packed.bytes[1] >> 4) & 0xfu, 0x2u);
+
+      ins.live_after_mask = 0; /* discard both data and idx */
+      ASSERT_TRUE(agx_apple9_pack_vir_instruction(&ins, phys, &packed, &reason)) << reason;
+      EXPECT_EQ(packed.bytes[5], 0x0au);
+      EXPECT_EQ(packed.bytes[7] & 0x03u, 0x03u);
+
+      uint8_t phys3[] = {70, 71, 72, 75};
+      agx_apple9_vir_instr v3 = {};
+      v3.op = AGX_APPLE9_VIR_PRIVATE_STORE;
+      v3.encoding = AGX_APPLE9_ENC_PRIVATE_STORE;
+      v3.dest = AGX_APPLE9_VREG_INVALID;
+      v3.memory_bits = 32;
+      v3.memory_components = 3;
+      v3.nr_srcs = 4;
+      v3.src[0] = 0; v3.src[1] = 1; v3.src[2] = 2; v3.src[3] = 3;
+      ASSERT_TRUE(agx_apple9_pack_vir_instruction(&v3, phys3, &packed, &reason)) << reason;
+      EXPECT_EQ(packed.bytes[6], 0x1du);
+      EXPECT_EQ(packed.bytes[9] & 0x30u, 0x00u);
+   }
+
+   /* 2. Dynamic 16-bit local_store: byte 11 = 0x20 (2B stride) and r64..r95. */
+   {
+      ASSERT_TRUE(agx_apple9_pack_local_store(
+         68, 0, 71, 16, AGX_APPLE9_LOCAL_INDEX_GPR, 0, true, false, &packed));
+      EXPECT_EQ(packed.bytes[3], 68u << 1);
+      EXPECT_EQ(packed.bytes[5], (71u & 63u) << 2);
+      EXPECT_EQ(packed.bytes[6], 0x01u);
+      EXPECT_EQ(packed.bytes[11], 0x20u);
+   }
+
+   /* 3. pack_unorm_2x16: byte 2 = 0x54 (no baked-in slot-6 wait) + DEP_MASK_12_17. */
+   {
+      uint8_t phys[] = {10, 11, 12};
+      agx_apple9_vir_instr ins = {};
+      ins.op = AGX_APPLE9_VIR_PACK_UNORM_2X16;
+      ins.encoding = AGX_APPLE9_ENC_PACK_UNORM_2X16;
+      ins.dest = 0;
+      ins.dest_components = 1;
+      ins.nr_srcs = 2;
+      ins.src[0] = 1;
+      ins.src[1] = 2;
+      ASSERT_TRUE(agx_apple9_pack_vir_instruction(&ins, phys, &packed, &reason)) << reason;
+      EXPECT_EQ(packed.bytes[1], 0x04u);
+      EXPECT_EQ(packed.bytes[2], 0x54u);
+      ins.scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_3;
+      ASSERT_TRUE(agx_apple9_pack_vir_instruction(&ins, phys, &packed, &reason)) << reason;
+      EXPECT_EQ(packed.bytes[1], 0x44u);
+      EXPECT_EQ(packed.bytes[2], 0x54u);
+   }
+
+   /* 4. UNIFORM_MOVE inline wait_slot in bits 29..31. */
+   {
+      uint8_t phys[] = {10};
+      agx_apple9_vir_instr ins = {};
+      ins.op = AGX_APPLE9_VIR_IOR_UNIFORM;
+      ins.encoding = AGX_APPLE9_ENC_UNIFORM_MOVE;
+      ins.dest = 0;
+      ins.dest_components = 1;
+      ins.immediate = 15;
+      ins.scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_2;
+      ASSERT_TRUE(agx_apple9_pack_vir_instruction(&ins, phys, &packed, &reason)) << reason;
+      EXPECT_EQ(packed.length, 4u);
+      EXPECT_EQ(packed.bytes[3] >> 5, 2u);
+   }
+
+   /* 5. SUBGROUP_BALLOT / SHUFFLE / ROTATE r64..r95 + retain bits. */
+   {
+      uint8_t phys[] = {66, 68, 69, 71};
+      agx_apple9_vir_instr ballot = {};
+      ballot.op = AGX_APPLE9_VIR_SUBGROUP_BALLOT;
+      ballot.encoding = AGX_APPLE9_ENC_SUBGROUP_BALLOT;
+      ballot.dest = 0; ballot.dest_components = 1;
+      ballot.nr_srcs = 1; ballot.src[0] = 1;
+      ballot.live_after_mask = 1;
+      ballot.scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_1;
+      ASSERT_TRUE(agx_apple9_pack_vir_instruction(&ballot, phys, &packed, &reason)) << reason;
+      EXPECT_EQ(packed.bytes[1], 0x17u);
+      EXPECT_EQ(packed.bytes[3], 66u << 1);
+      EXPECT_EQ(packed.bytes[6], 0x03u);
+      EXPECT_EQ(packed.bytes[7], 0x18u);
+
+      agx_apple9_vir_instr shuf = {};
+      shuf.op = AGX_APPLE9_VIR_SUBGROUP_SHUFFLE;
+      shuf.encoding = AGX_APPLE9_ENC_SUBGROUP_SHUFFLE;
+      shuf.dest = 0; shuf.dest_components = 1;
+      shuf.nr_srcs = 2; shuf.src[0] = 2; shuf.src[1] = 3;
+      ASSERT_TRUE(agx_apple9_pack_vir_instruction(&shuf, phys, &packed, &reason)) << reason;
+      EXPECT_EQ(packed.bytes[6], 0x01u | ((71u & 63u) << 2));
+      EXPECT_EQ(packed.bytes[7], 0x2du);
+
+      agx_apple9_vir_instr rot = {};
+      rot.op = AGX_APPLE9_VIR_SUBGROUP_ROTATE;
+      rot.encoding = AGX_APPLE9_ENC_SUBGROUP_ROTATE;
+      rot.dest = 0; rot.dest_components = 1;
+      rot.nr_srcs = 3; rot.src[0] = 2; rot.src[1] = 1; rot.src[2] = 3;
+      ASSERT_TRUE(agx_apple9_pack_vir_instruction(&rot, phys, &packed, &reason)) << reason;
+      EXPECT_EQ(packed.bytes[6], 0x01u | ((71u & 63u) << 2));
+      EXPECT_EQ(packed.bytes[7], ((68u & 31u) << 3) | 1u);
+   }
 }

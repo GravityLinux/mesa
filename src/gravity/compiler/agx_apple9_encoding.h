@@ -123,8 +123,7 @@ agx_apple9_encode_mov4(uint8_t out[4], unsigned dst, unsigned src,
           wait_slot != 0)
          return false;
    } else if (src_is_uniform) {
-      if (src >= 256 || dst_is_uniform_or_cr || src_cache || src_discard ||
-          wait_slot != 0)
+      if (src >= 256 || dst_is_uniform_or_cr || src_cache || src_discard)
          return false;
    } else {
       if (src >= 128 || (src_cache && src_discard))

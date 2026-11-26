@@ -1699,7 +1699,7 @@ TEST(Apple9RaSched, UnifiedOperandGroupsAndLatencyTable)
    ins.sampler_bindless = false;
    struct apple9_ra_operand_group tex_dst = apple9_ra_dest_group(&ins);
    EXPECT_EQ(tex_dst.width, 4u);
-   EXPECT_EQ(tex_dst.max_gpr, 60u);
+   EXPECT_EQ(tex_dst.max_gpr, AGX_APPLE9_GPR_COUNT - 4u);
    EXPECT_FALSE(tex_dst.reuse_killed);
 
    ins.texture_bindless = true;
@@ -1740,7 +1740,7 @@ TEST(Apple9RaSched, UnifiedOperandGroupsAndLatencyTable)
    ASSERT_NE(apple9_ra_source_constraint(&ins, 4), nullptr);
    EXPECT_EQ(apple9_ra_source_constraint(&ins, 4)->role, AGX_APPLE9_OPERAND_SRC1);
 
-   /* Private store multi-word data tuple respects 64-GPR bank ceiling. */
+   /* Private store multi-word data tuple reaches the full 96-GPR bank and retains data. */
    ins = {};
    ins.op = AGX_APPLE9_VIR_PRIVATE_STORE;
    ins.encoding = AGX_APPLE9_ENC_PRIVATE_STORE;
@@ -1750,10 +1750,10 @@ TEST(Apple9RaSched, UnifiedOperandGroupsAndLatencyTable)
    struct apple9_ra_operand_group priv_data = apple9_ra_source_group(&ins, 0);
    struct apple9_ra_operand_group priv_idx = apple9_ra_source_group(&ins, 4);
    EXPECT_EQ(priv_data.width, 4u);
-   EXPECT_EQ(priv_data.max_gpr, 60u);
-   EXPECT_TRUE(priv_data.clobber);
+   EXPECT_EQ(priv_data.max_gpr, AGX_APPLE9_GPR_COUNT - 4u);
+   EXPECT_FALSE(priv_data.clobber);
    EXPECT_EQ(priv_idx.width, 1u);
-   EXPECT_EQ(priv_idx.max_gpr, 63u);
+   EXPECT_EQ(priv_idx.max_gpr, AGX_APPLE9_GPR_COUNT - 1u);
    EXPECT_FALSE(priv_idx.clobber);
 }
 

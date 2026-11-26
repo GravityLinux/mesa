@@ -1099,7 +1099,6 @@ apple9_ra_schedule_resources(const struct agx_apple9_vir_instr *ins,
           ins->encoding == AGX_APPLE9_ENC_GET_COVERAGE)
          *reads = *writes = APPLE9_RA_SCHED_ALL;
       return;
-   case AGX_APPLE9_VIR_GET_GLOBAL_ID:
    case AGX_APPLE9_VIR_DERIVATIVE:
    case AGX_APPLE9_VIR_MMA:
       return;
@@ -1244,7 +1243,6 @@ apple9_ra_dependency_delay(const struct agx_apple9_vir_instr *ins)
    case AGX_APPLE9_VIR_HLOG2:
    case AGX_APPLE9_VIR_CUBE:
    case AGX_APPLE9_VIR_SUBGROUP_REDUCE:
-   case AGX_APPLE9_VIR_SUBGROUP_REDUCE_UMAX:
    case AGX_APPLE9_VIR_SUBGROUP_SHUFFLE:
    case AGX_APPLE9_VIR_SUBGROUP_ROTATE:
    case AGX_APPLE9_VIR_SUBGROUP_BALLOT:
@@ -1370,6 +1368,7 @@ apple9_ra_reads_sources_at_issue(const struct agx_apple9_vir_instr *ins)
    case AGX_APPLE9_VIR_DEVICE_ATOMIC:
    case AGX_APPLE9_VIR_PRIVATE_LOAD:
    case AGX_APPLE9_VIR_SHARED_LOAD:
+   case AGX_APPLE9_VIR_SHARED_ATOMIC:
    case AGX_APPLE9_VIR_MESH_CONTROL:
       return true;
    default:
@@ -1522,7 +1521,7 @@ apple9_ra_source_group(const struct agx_apple9_vir_instr *ins, unsigned source)
           width > 1)
          max_gpr = AGX_APPLE9_GPR_COUNT - width;
       else if (ins->op == AGX_APPLE9_VIR_PRIVATE_STORE && width > 1)
-         max_gpr = 64u - width;
+         max_gpr = AGX_APPLE9_GPR_COUNT - width;
       else if (ins->op == AGX_APPLE9_VIR_SHARED_ATOMIC && width > 1)
          max_gpr = AGX_APPLE9_GPR_COUNT - width;
    }
@@ -1568,19 +1567,13 @@ apple9_ra_dest_group(const struct agx_apple9_vir_instr *ins)
    unsigned align_gprs = dc ? MAX2(dc->alignment_halves, 2u) / 2u : 1u;
 
    if (ins->op == AGX_APPLE9_VIR_TEXTURE_SAMPLE) {
-      unsigned limit = (ins->texture_bindless || ins->sampler_bindless ||
-                        ins->texture_uniform_bindless ||
-                        ins->sampler_uniform_bindless)
-                          ? AGX_APPLE9_GPR_COUNT
-                          : 64u;
-      max_gpr = limit - comps;
+      max_gpr = AGX_APPLE9_GPR_COUNT - comps;
    }
    if ((ins->op == AGX_APPLE9_VIR_SHARED_LOAD ||
-        ins->op == AGX_APPLE9_VIR_DEVICE_LOAD) &&
+        ins->op == AGX_APPLE9_VIR_DEVICE_LOAD ||
+        ins->op == AGX_APPLE9_VIR_PRIVATE_LOAD) &&
        comps > 1)
       max_gpr = AGX_APPLE9_GPR_COUNT - comps;
-   if (ins->op == AGX_APPLE9_VIR_PRIVATE_LOAD && comps > 1)
-      max_gpr = 64u - comps;
    if (max_gpr + comps > AGX_APPLE9_GPR_COUNT)
       max_gpr = AGX_APPLE9_GPR_COUNT - MIN2(comps, AGX_APPLE9_GPR_COUNT);
 
