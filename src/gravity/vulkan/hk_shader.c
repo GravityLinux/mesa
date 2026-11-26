@@ -477,7 +477,11 @@ hk_make_feature_key(const struct vk_features *feats)
 {
    return ((!feats || feats->customBorderColors) ? HK_FEAT_CUSTOM_BORDER : 0) |
           ((!feats || feats->minLod) ? HK_FEAT_MIN_LOD : 0) |
-          ((!feats || feats->sparseResidencyImage2D) ? HK_FEAT_SPARSE_IMAGE : 0) |
+          ((!feats || feats->sparseResidencyImage2D ||
+            feats->sparseResidencyImage3D || feats->sparseResidency2Samples ||
+            feats->sparseResidency4Samples)
+              ? HK_FEAT_SPARSE_IMAGE
+              : 0) |
           ((!feats || feats->sparseResidencyBuffer) ? HK_FEAT_STORE_BUFFER_RESIDENCY : 0) |
           ((!feats || feats->pipelineStatisticsQuery)
               ? HK_FEAT_PIPELINE_STATS : 0) |

@@ -35,7 +35,6 @@
 /* However, exposing the standard sparse block sizes requires using the standard
  * alignment 65k.
  */
-#define HK_SPARSE_ALIGN_B 65536
 
 static VkFormatFeatureFlags2
 hk_get_image_plane_format_features(struct hk_physical_device *pdev,
@@ -490,6 +489,17 @@ hk_GetPhysicalDeviceImageFormatProperties2(
                                    VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT)))
       return VK_ERROR_FORMAT_NOT_SUPPORTED;
 
+   /* Uncompressed views of block-compressed images offset directly into a
+    * single mip level (or linearize multi-slice 3D storage views), which
+    * cannot consult the per-page hardware sparse_map for sub-page mip-tail
+    * offsets or linear 2D aliases. Reject the combination so sparse residency
+    * tracking is never bypassed.
+    */
+   if ((pImageFormatInfo->flags &
+        VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT) &&
+       (pImageFormatInfo->flags & VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT))
+      return VK_ERROR_FORMAT_NOT_SUPPORTED;
+
    /* Multiplane formats are not supported with sparse residency. This has no
     * known use cases and is forbidden in other APIs.
     *
@@ -542,6 +552,12 @@ hk_GetPhysicalDeviceImageFormatProperties2(
 
       sampleCounts =
          VK_SAMPLE_COUNT_1_BIT | VK_SAMPLE_COUNT_2_BIT | VK_SAMPLE_COUNT_4_BIT;
+      if (pImageFormatInfo->flags & VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT) {
+         if (!pdev->vk.supported_features.sparseResidency2Samples)
+            sampleCounts &= ~VK_SAMPLE_COUNT_2_BIT;
+         if (!pdev->vk.supported_features.sparseResidency4Samples)
+            sampleCounts &= ~VK_SAMPLE_COUNT_4_BIT;
+      }
    }
 
    /* From the Vulkan 1.2.199 spec:
@@ -713,13 +729,13 @@ hk_GetPhysicalDeviceImageFormatProperties2(
 
 static VkSparseImageFormatProperties
 hk_fill_sparse_image_fmt_props(enum pipe_format format, unsigned samples,
-                               VkImageAspectFlags aspects)
+                               VkImageAspectFlags aspects, bool is_3d)
 {
    /* Apple tile sizes are exactly 16KiB. The Vulkan standard block sizes are
     * sized to be exactly 64KiB. Fortunately, they correspond directly to the
-    * Apple sizes (except for MSAA 2x), just doubled in each dimensions. Our
-    * sparse binding code gangs together 4 hardware tiles into an API tile. We
-    * just need to derive the correct size here.
+    * Apple sizes (except for MSAA 2x and 3D), just doubled in each dimension.
+    * Our sparse binding code gangs together 4 hardware tiles into an API tile.
+    * We just need to derive the correct size here.
     */
    unsigned blocksize_B = util_format_get_blocksize(format) * samples;
    struct ail_tile ail_size = ail_get_max_tile_size(blocksize_B);
@@ -730,9 +746,13 @@ hk_fill_sparse_image_fmt_props(enum pipe_format format, unsigned samples,
       1,
    };
 
+   VkSparseImageFormatFlags flags = VK_SPARSE_IMAGE_FORMAT_SINGLE_MIPTAIL_BIT;
+   if (is_3d)
+      flags |= VK_SPARSE_IMAGE_FORMAT_NONSTANDARD_BLOCK_SIZE_BIT;
+
    return (VkSparseImageFormatProperties){
       .aspectMask = aspects,
-      .flags = VK_SPARSE_IMAGE_FORMAT_SINGLE_MIPTAIL_BIT,
+      .flags = flags,
       .imageGranularity = granularity,
    };
 }
@@ -786,7 +806,7 @@ hk_GetPhysicalDeviceSparseImageFormatProperties2(
    {
       props->properties = hk_fill_sparse_image_fmt_props(
          vk_format_to_pipe_format(pFormatInfo->format), pFormatInfo->samples,
-         aspects);
+         aspects, pFormatInfo->type == VK_IMAGE_TYPE_3D);
    }
 }
 
@@ -1090,7 +1110,7 @@ hk_image_plane_alloc_vma(struct hk_device *dev, struct hk_image_plane *plane,
    const uint64_t replay_residency = replay ? replay->residency : 0;
 
    if (sparse_bound) {
-      size_t size = align(plane->layout.size_B, HK_SPARSE_ALIGN_B);
+      size_t size = align64(plane->layout.size_B, HK_SPARSE_ALIGN_B);
       enum agx_va_flags va_flags =
          capture_replay ? AGX_VA_REPLAY | (replay_va ? AGX_VA_FIXED : 0) : 0;
       plane->va =
@@ -1171,6 +1191,24 @@ hk_image_finish(struct hk_device *dev, struct hk_image *image,
    vk_image_finish(&image->vk);
 }
 
+static void
+hk_image_plane_add_req(struct hk_image_plane *plane, bool sparse,
+                       uint64_t *size_B, uint32_t *align_B)
+{
+   unsigned plane_align_B = sparse ? HK_SPARSE_ALIGN_B : HK_PLANE_ALIGN_B;
+   assert(util_is_power_of_two_or_zero64(*align_B));
+   assert(util_is_power_of_two_or_zero64(plane_align_B));
+
+   *align_B = MAX2(*align_B, plane_align_B);
+   if (plane->has_explicit_offset) {
+      *size_B = MAX2(*size_B, plane->explicit_offset_B + plane->layout.size_B);
+      return;
+   }
+
+   *size_B = align64(*size_B, plane_align_B);
+   *size_B += plane->layout.size_B;
+}
+
 VKAPI_ATTR VkResult VKAPI_CALL
 hk_CreateImage(VkDevice _device, const VkImageCreateInfo *pCreateInfo,
                const VkAllocationCallbacks *pAllocator, VkImage *pImage)
@@ -1195,6 +1233,38 @@ hk_CreateImage(VkDevice _device, const VkImageCreateInfo *pCreateInfo,
       return result;
    }
    image->sync_id = p_atomic_inc_return(&dev->next_image_sync_id);
+
+   /* Enforce the advertised maxResourceSize = UINT32_MAX at creation time while
+    * allowing vkGetDeviceImage[Sparse]MemoryRequirements to report exact 64-bit
+    * sizes for any valid VkImageCreateInfo. */
+   uint64_t total_req_B = 0;
+   uint32_t req_align_B = 0;
+   const bool is_sparse =
+      image->vk.create_flags & (VK_IMAGE_CREATE_SPARSE_BINDING_BIT |
+                                VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT);
+   for (uint8_t plane = 0; plane < image->plane_count; plane++) {
+      if (image->planes[plane].has_explicit_offset &&
+          image->planes[plane].explicit_offset_B > UINT32_MAX) {
+         hk_image_finish(dev, image, pAllocator);
+         vk_free2(&dev->vk.alloc, pAllocator, image);
+         return vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+      }
+      hk_image_plane_add_req(&image->planes[plane], is_sparse, &total_req_B,
+                             &req_align_B);
+   }
+   if (is_sparse) {
+      total_req_B = align64(total_req_B, req_align_B);
+      if ((image->vk.create_flags & VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT) &&
+          image->plane_count == 1 &&
+          hk_layout_has_miptail_alias(&image->planes[0].layout,
+                                      image->vk.mip_levels))
+         total_req_B += hk_layout_miptail_size_B(&image->planes[0].layout);
+   }
+   if (total_req_B > UINT32_MAX) {
+      hk_image_finish(dev, image, pAllocator);
+      vk_free2(&dev->vk.alloc, pAllocator, image);
+      return vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+   }
 
    struct hk_image_capture_data replay_data;
    const struct hk_image_capture_data *replay = NULL;
@@ -1241,24 +1311,6 @@ hk_DestroyImage(VkDevice device, VkImage _image,
 }
 
 static void
-hk_image_plane_add_req(struct hk_image_plane *plane, bool sparse,
-                       uint64_t *size_B, uint32_t *align_B)
-{
-   unsigned plane_align_B = sparse ? HK_SPARSE_ALIGN_B : HK_PLANE_ALIGN_B;
-   assert(util_is_power_of_two_or_zero64(*align_B));
-   assert(util_is_power_of_two_or_zero64(plane_align_B));
-
-   *align_B = MAX2(*align_B, plane_align_B);
-   if (plane->has_explicit_offset) {
-      *size_B = MAX2(*size_B, plane->explicit_offset_B + plane->layout.size_B);
-      return;
-   }
-
-   *size_B = align64(*size_B, plane_align_B);
-   *size_B += plane->layout.size_B;
-}
-
-static void
 hk_get_image_memory_requirements(struct hk_device *dev, struct hk_image *image,
                                  VkImageAspectFlags aspects,
                                  VkMemoryRequirements2 *pMemoryRequirements)
@@ -1281,10 +1333,18 @@ hk_get_image_memory_requirements(struct hk_device *dev, struct hk_image *image,
    }
 
    /* For sparse binding, we need to pad to the standard alignment so we don't
-    * clobber over things when we bind memory.
+    * clobber over things when we bind memory. When a sparse-resident image has
+    * a non-zero mip_tail_first_lod, append the logical miptail alias region so
+    * imageMipTailOffset + imageMipTailSize <= VkMemoryRequirements::size.
     */
    if (sparse) {
       size_B = align64(size_B, align_B);
+      if ((image->vk.create_flags & VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT) &&
+          image->plane_count == 1 &&
+          hk_layout_has_miptail_alias(&image->planes[0].layout,
+                                      image->vk.mip_levels)) {
+         size_B += hk_layout_miptail_size_B(&image->planes[0].layout);
+      }
    }
 
    pMemoryRequirements->memoryRequirements.memoryTypeBits = memory_types;
@@ -1344,17 +1404,22 @@ hk_GetDeviceImageMemoryRequirements(VkDevice device,
 
 static VkSparseImageMemoryRequirements
 hk_fill_sparse_image_memory_reqs(const struct ail_layout *layout,
+                                 uint32_t mip_levels,
                                  VkImageAspectFlags aspects)
 {
    VkSparseImageFormatProperties sparse_format_props =
       hk_fill_sparse_image_fmt_props(layout->format, layout->sample_count_sa,
-                                     aspects);
+                                     aspects, layout->mipmapped_z);
 
-   unsigned tail_level = layout->mip_tail_first_lod;
-   assert(tail_level <= layout->levels);
+   /* AIL expands layout->levels to the full hardware mip chain whenever
+    * mip_levels > 1; clamp the reported mip tail against the image's actual
+    * mipLevels so truncated chains do not report a nonexistent mip tail.
+    */
+   unsigned tail_level = MIN2(layout->mip_tail_first_lod, mip_levels);
+   assert(tail_level <= mip_levels);
    VkSparseImageMemoryRequirements sparse_memory_reqs = {
       .formatProperties = sparse_format_props,
-      .imageMipTailFirstLod = layout->mip_tail_first_lod,
+      .imageMipTailFirstLod = tail_level,
       .imageMipTailStride = 0,
    };
 
@@ -1365,18 +1430,16 @@ hk_fill_sparse_image_memory_reqs(const struct ail_layout *layout,
     */
    if (tail_level == 0) {
       sparse_memory_reqs.imageMipTailSize =
-         align(layout->size_B, HK_SPARSE_ALIGN_B);
+         align64(layout->size_B, HK_SPARSE_ALIGN_B);
 
       sparse_memory_reqs.imageMipTailOffset = 0;
-   } else if (tail_level < layout->levels) {
-      sparse_memory_reqs.imageMipTailSize =
-         align(layout->mip_tail_stride * layout->depth_px, HK_SPARSE_ALIGN_B);
-
-      /* TODO: sparse metadata */
-      sparse_memory_reqs.imageMipTailOffset = HK_MIP_TAIL_START_OFFSET;
+   } else if (tail_level < mip_levels) {
+      sparse_memory_reqs.imageMipTailSize = hk_layout_miptail_size_B(layout);
+      sparse_memory_reqs.imageMipTailOffset =
+         align64(layout->size_B, HK_SPARSE_ALIGN_B);
    } else {
       sparse_memory_reqs.imageMipTailSize = 0;
-      sparse_memory_reqs.imageMipTailOffset = HK_MIP_TAIL_START_OFFSET;
+      sparse_memory_reqs.imageMipTailOffset = 0;
    }
 
    return sparse_memory_reqs;
@@ -1407,8 +1470,8 @@ hk_get_image_sparse_memory_requirements(
 
    vk_outarray_append_typed(VkSparseImageMemoryRequirements2, &out, reqs)
    {
-      reqs->memoryRequirements =
-         hk_fill_sparse_image_memory_reqs(&image->planes[0].layout, aspects);
+      reqs->memoryRequirements = hk_fill_sparse_image_memory_reqs(
+         &image->planes[0].layout, image->vk.mip_levels, aspects);
    };
 }
 

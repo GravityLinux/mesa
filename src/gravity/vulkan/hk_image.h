@@ -16,28 +16,36 @@
 #include "vk_format.h"
 #include "vk_image.h"
 
-/* Because small images can end up with an array_stride_B that is less than
- * the sparse block size (in bytes), we have to set SINGLE_MIPTAIL_BIT when
- * advertising sparse properties to the client.  This means that we get one
- * single memory range for the miptail of the image.  For large images with
- * mipTailStartLod > 0, we have to deal with the array stride ourselves.
+/* Because small images can end up with a layer stride that is not aligned to
+ * the 64 KiB sparse block size, we advertise SINGLE_MIPTAIL_BIT so the client
+ * binds one logical miptail region and the queue fans it out across layers.
  *
- * We do this by returning HK_MIP_TAIL_START_OFFSET as the image's
- * imageMipTailOffset.  We can then detect anything with that address as
- * being part of the miptail and re-map it accordingly.  The Vulkan spec
- * explicitly allows for this.
- *
- * From the Vulkan 1.3.279 spec:
- *
- *    "When VK_SPARSE_MEMORY_BIND_METADATA_BIT is present, the resourceOffset
- *    must have been derived explicitly from the imageMipTailOffset in the
- *    sparse resource properties returned for the metadata aspect. By
- *    manipulating the value returned for imageMipTailOffset, the
- *    resourceOffset does not have to correlate directly to a device virtual
- *    address offset, and may instead be whatever value makes it easiest for
- *    the implementation to derive the correct device virtual address."
+ * When mip_tail_first_lod is strictly between 0 and the image's requested
+ * mip_levels (not AIL's expanded hardware level count), we append a logical
+ * miptail alias region of size hk_layout_miptail_size_B(layout) right after
+ * align64(layout->size_B, HK_SPARSE_ALIGN_B) in VkMemoryRequirements and set
+ * imageMipTailOffset to that aligned base size. That keeps
+ * imageMipTailOffset + imageMipTailSize <= VkMemoryRequirements::size per
+ * VUID-VkSparseMemoryBind-resourceOffset-01099 while letting opaque binds at
+ * resourceOffset >= base_size fan out cleanly into each layer's hardware
+ * miptail.
  */
-#define HK_MIP_TAIL_START_OFFSET 0x6d74000000000000UL
+#define HK_SPARSE_ALIGN_B 65536
+
+static inline bool
+hk_layout_has_miptail_alias(const struct ail_layout *layout,
+                            uint32_t mip_levels)
+{
+   return layout->mip_tail_first_lod > 0 &&
+          layout->mip_tail_first_lod < mip_levels;
+}
+
+static inline uint64_t
+hk_layout_miptail_size_B(const struct ail_layout *layout)
+{
+   return align64((uint64_t)layout->mip_tail_stride * layout->depth_px,
+                  HK_SPARSE_ALIGN_B);
+}
 
 struct hk_device_memory;
 struct hk_physical_device;

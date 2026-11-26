@@ -494,8 +494,8 @@ enum copy_type {
 struct vk_meta_push_data {
    uint64_t buffer;
 
-   uint32_t row_extent;
-   uint32_t slice_or_layer_extent;
+   uint64_t row_extent;
+   uint64_t slice_or_layer_extent;
 
    int32_t src_offset_el[4];
    int32_t dst_offset_el[4];
@@ -524,28 +524,27 @@ linearize_coords(nir_builder *b, nir_def *coord,
 
    nir_def *row_extent = get_push(b, row_extent);
    nir_def *slice_or_layer_extent = get_push(b, slice_or_layer_extent);
-   nir_def *x = nir_channel(b, coord, 0);
-   nir_def *y = nir_channel(b, coord, 1);
-   nir_def *z_or_layer = nir_channel(b, coord, 2);
+   nir_def *x = nir_u2u64(b, nir_channel(b, coord, 0));
+   nir_def *y = nir_u2u64(b, nir_channel(b, coord, 1));
+   nir_def *z_or_layer = nir_u2u64(b, nir_channel(b, coord, 2));
 
    nir_def *v = nir_imul_imm(b, x, key->block_size);
 
    v = nir_iadd(b, v, nir_imul(b, y, row_extent));
    v = nir_iadd(b, v, nir_imul(b, z_or_layer, slice_or_layer_extent));
 
-   return nir_udiv_imm(b, v, key->block_size);
+   return v;
 }
 
 static nir_def *
-load_store_formatted(nir_builder *b, nir_def *base, nir_def *index,
+load_store_formatted(nir_builder *b, nir_def *base, nir_def *byte_offset,
                      nir_def *value, enum pipe_format format)
 {
    if (util_format_is_depth_or_stencil(format))
       format = canonical_format_pipe(format);
 
    unsigned blocksize_B = util_format_get_blocksize(format);
-   nir_def *addr =
-      nir_iadd(b, base, nir_imul_imm(b, nir_u2u64(b, index), blocksize_B));
+   nir_def *addr = nir_iadd(b, base, byte_offset);
 
    if (value) {
       nir_def *raw = nir_format_pack_rgba(b, format, value);
@@ -868,17 +867,19 @@ hk_meta_copy_image_to_buffer2(struct vk_command_buffer *cmd,
 
          enum pipe_format p_format = hk_format_to_pipe_format(image->format);
 
-         unsigned row_extent = util_format_get_nblocksx(
-                                  p_format, MAX2(region->bufferRowLength,
-                                                 region->imageExtent.width)) *
-                               blocksize_B;
-         unsigned slice_extent =
-            util_format_get_nblocksy(
+         uint64_t row_extent =
+            (uint64_t)util_format_get_nblocksx(
+               p_format,
+               MAX2(region->bufferRowLength, region->imageExtent.width)) *
+            blocksize_B;
+         uint64_t slice_extent =
+            (uint64_t)util_format_get_nblocksy(
                p_format,
                MAX2(region->bufferImageHeight, region->imageExtent.height)) *
             row_extent;
-         unsigned layer_extent =
-            util_format_get_nblocksz(p_format, region->imageExtent.depth) *
+         uint64_t layer_extent =
+            (uint64_t)util_format_get_nblocksz(p_format,
+                                               region->imageExtent.depth) *
             slice_extent;
 
          bool is_3d = region->imageExtent.depth > 1;
@@ -1099,17 +1100,19 @@ hk_meta_copy_buffer_to_image2(struct vk_command_buffer *cmd,
             return;
          }
 
-         unsigned row_extent = util_format_get_nblocksx(
-                                  p_format, MAX2(region->bufferRowLength,
-                                                 region->imageExtent.width)) *
-                               blocksize_B;
-         unsigned slice_extent =
-            util_format_get_nblocksy(
+         uint64_t row_extent =
+            (uint64_t)util_format_get_nblocksx(
+               p_format,
+               MAX2(region->bufferRowLength, region->imageExtent.width)) *
+            blocksize_B;
+         uint64_t slice_extent =
+            (uint64_t)util_format_get_nblocksy(
                p_format,
                MAX2(region->bufferImageHeight, region->imageExtent.height)) *
             row_extent;
-         unsigned layer_extent =
-            util_format_get_nblocksz(p_format, region->imageExtent.depth) *
+         uint64_t layer_extent =
+            (uint64_t)util_format_get_nblocksz(p_format,
+                                               region->imageExtent.depth) *
             slice_extent;
 
          VkImageView dst_view;
@@ -1645,8 +1648,14 @@ hk_CmdCopyImageToBuffer2(VkCommandBuffer commandBuffer,
 
    struct hk_meta_save save;
    hk_meta_begin(cmd, &save, VK_PIPELINE_BIND_POINT_COMPUTE);
+   /* Block-compressed sparse images must use hk_meta_copy_image_to_buffer2(),
+    * which iterates per slice so 3D mipmapped copies address each Z slice via
+    * the full miptree layer stride instead of a single-level 3D alias view.
+    */
+   bool block_src =
+      util_format_is_compressed(src_image->planes[0].layout.format);
    if (src_image->planes[0].layout.compressed ||
-       src_image->planes[0].sparse_map != NULL) {
+       (src_image->planes[0].sparse_map != NULL && !block_src)) {
       struct vk_meta_copy_image_properties props =
          hk_meta_copy_get_image_properties(src_image);
       vk_meta_copy_image_to_buffer(&cmd->vk, &dev->meta,
@@ -1655,6 +1664,274 @@ hk_CmdCopyImageToBuffer2(VkCommandBuffer commandBuffer,
       hk_meta_copy_image_to_buffer2(&cmd->vk, &dev->meta, pCopyImageToBufferInfo);
    }
    hk_meta_end(cmd, &save, VK_PIPELINE_BIND_POINT_COMPUTE);
+}
+
+struct hk_meta_copy_3d_block_gfx_key {
+   enum vk_meta_object_key_type key_type;
+   VkFormat src_format;
+   VkFormat dst_format;
+};
+
+static nir_shader *
+build_copy_3d_block_gfx_fs(const struct hk_meta_copy_3d_block_gfx_key *key)
+{
+   nir_builder build = nir_builder_init_simple_shader(
+      MESA_SHADER_FRAGMENT, NULL, "hk-meta-copy-3d-block-gfx");
+   nir_builder *b = &build;
+
+   enum pipe_format p_src = hk_format_to_pipe_format(key->src_format);
+   enum pipe_format p_dst = hk_format_to_pipe_format(key->dst_format);
+
+   nir_variable *src_var = nir_variable_create(
+      b->shader, nir_var_image,
+      glsl_image_type(GLSL_SAMPLER_DIM_2D, true, GLSL_TYPE_UINT), "source");
+   src_var->data.descriptor_set = 0;
+   src_var->data.binding = 0;
+   src_var->data.image.format = p_src;
+   src_var->data.access = ACCESS_NON_WRITEABLE;
+
+   nir_variable *out_var = nir_variable_create(
+      b->shader, nir_var_shader_out, glsl_vector_type(GLSL_TYPE_UINT, 4),
+      "color");
+   out_var->data.location = FRAG_RESULT_DATA0;
+
+   nir_def *offset = nir_load_push_constant(b, 2, 32, nir_imm_int(b, 0));
+   nir_def *frag_xy =
+      nir_f2i32(b, nir_trim_vector(b, nir_load_frag_coord(b), 2));
+   nir_def *src_xy = nir_iadd(b, frag_xy, offset);
+   nir_def *src_coord = nir_vec4(b, nir_channel(b, src_xy, 0),
+                                 nir_channel(b, src_xy, 1), nir_imm_int(b, 0),
+                                 nir_imm_int(b, 0));
+
+   nir_deref_instr *src_deref = nir_build_deref_var(b, src_var);
+   nir_def *val = nir_image_deref_load(
+      b, 4, 32, &src_deref->def, src_coord, nir_imm_int(b, 0),
+      nir_imm_int(b, 0), .image_dim = GLSL_SAMPLER_DIM_2D, .image_array = true,
+      .format = p_src, .access = ACCESS_NON_WRITEABLE,
+      .dest_type = nir_type_uint32);
+
+   if (p_src != p_dst) {
+      nir_def *packed = nir_format_pack_rgba(b, p_src, val);
+      val = nir_format_unpack_rgba(b, packed, p_dst);
+   }
+
+   nir_store_var(b, out_var, val, 0xf);
+   return b->shader;
+}
+
+/* Copy from a 3D block-compressed image into a losslessly compressed target
+ * via per-slice 2D_ARRAY storage views so each Z slice addresses the source's
+ * full miptree layer stride instead of a single-level 3D alias view.
+ */
+static void
+hk_meta_copy_3d_block_to_gfx(struct vk_command_buffer *cmd,
+                             struct vk_meta_device *meta,
+                             const VkCopyImageInfo2 *info)
+{
+   VK_FROM_HANDLE(hk_image, src_image, info->srcImage);
+   VK_FROM_HANDLE(hk_image, dst_image, info->dstImage);
+   struct vk_device *device = cmd->base.device;
+   const struct vk_device_dispatch_table *disp = &device->dispatch_table;
+   VkCommandBuffer vk_cmd = vk_command_buffer_to_handle(cmd);
+
+   const char *pl_key = "hk-meta-copy-3d-block-gfx-pl";
+   const VkDescriptorSetLayoutBinding binding = {
+      .binding = 0,
+      .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+      .descriptorCount = 1,
+      .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT,
+   };
+   const VkDescriptorSetLayoutCreateInfo dsl_info = {
+      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+      .flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR,
+      .bindingCount = 1,
+      .pBindings = &binding,
+   };
+   const VkPushConstantRange push_range = {
+      .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT,
+      .offset = 0,
+      .size = 2 * sizeof(int32_t),
+   };
+   VkPipelineLayout pipeline_layout;
+   VkResult result = vk_meta_get_pipeline_layout(
+      device, meta, &dsl_info, &push_range, pl_key, strlen(pl_key),
+      &pipeline_layout);
+   if (unlikely(result != VK_SUCCESS)) {
+      vk_command_buffer_set_error(cmd, result);
+      return;
+   }
+
+   VkFormat src_fmt = hk_meta_copy_plane_format(src_image, 0);
+   VkFormat dst_fmt = hk_meta_copy_plane_format(dst_image, 0);
+   struct hk_meta_copy_3d_block_gfx_key key = {0};
+   key.key_type = VK_META_OBJECT_KEY_DRIVER_OFFSET + 1;
+   key.src_format = src_fmt;
+   key.dst_format = dst_fmt;
+
+   VkPipeline pipeline = vk_meta_lookup_pipeline(meta, &key, sizeof(key));
+   if (pipeline == VK_NULL_HANDLE) {
+      VkPipelineShaderStageNirCreateInfoMESA fs_nir_info = {
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_NIR_CREATE_INFO_MESA,
+         .nir = build_copy_3d_block_gfx_fs(&key),
+      };
+      const VkPipelineShaderStageCreateInfo fs_info = {
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+         .pNext = &fs_nir_info,
+         .stage = VK_SHADER_STAGE_FRAGMENT_BIT,
+         .pName = "main",
+      };
+      const VkPipelineDepthStencilStateCreateInfo ds_info = {
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO,
+      };
+      const VkPipelineDynamicStateCreateInfo dyn_info = {
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO,
+      };
+      const struct vk_meta_rendering_info render = {
+         .samples = VK_SAMPLE_COUNT_1_BIT,
+         .color_attachment_count = 1,
+         .color_attachment_formats = {dst_fmt},
+         .color_attachment_write_masks = {
+            VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
+            VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT,
+         },
+      };
+      const VkGraphicsPipelineCreateInfo pipe_info = {
+         .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
+         .stageCount = 1,
+         .pStages = &fs_info,
+         .pDepthStencilState = &ds_info,
+         .pDynamicState = &dyn_info,
+         .layout = pipeline_layout,
+      };
+      result = vk_meta_create_graphics_pipeline(
+         device, meta, &pipe_info, &render, &key, sizeof(key), &pipeline);
+      ralloc_free(fs_nir_info.nir);
+      if (unlikely(result != VK_SUCCESS)) {
+         vk_command_buffer_set_error(cmd, result);
+         return;
+      }
+   }
+
+   disp->CmdBindPipeline(vk_cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+
+   enum pipe_format p_src_img_fmt = src_image->planes[0].layout.format;
+   for (unsigned r = 0; r < info->regionCount; ++r) {
+      const VkImageCopy2 *region = &info->pRegions[r];
+      uint32_t copy_w =
+         util_format_get_nblocksx(p_src_img_fmt, region->extent.width);
+      uint32_t copy_h =
+         util_format_get_nblocksy(p_src_img_fmt, region->extent.height);
+      int32_t src_x =
+         util_format_get_nblocksx(p_src_img_fmt, region->srcOffset.x);
+      int32_t src_y =
+         util_format_get_nblocksy(p_src_img_fmt, region->srcOffset.y);
+      int32_t dst_x = region->dstOffset.x;
+      int32_t dst_y = region->dstOffset.y;
+      int32_t offset[2] = {src_x - dst_x, src_y - dst_y};
+      struct vk_meta_rect rect = {
+         .x0 = dst_x,
+         .x1 = dst_x + copy_w,
+         .y0 = dst_y,
+         .y1 = dst_y + copy_h,
+      };
+      uint32_t dst_base_z = dst_image->vk.image_type == VK_IMAGE_TYPE_3D
+                               ? region->dstOffset.z
+                               : region->dstSubresource.baseArrayLayer;
+
+      disp->CmdPushConstants(vk_cmd, pipeline_layout,
+                             VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(offset),
+                             offset);
+
+      for (uint32_t z_offs = 0; z_offs < region->extent.depth; ++z_offs) {
+         const VkImageViewUsageCreateInfo src_usage = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO,
+            .usage = VK_IMAGE_USAGE_STORAGE_BIT,
+         };
+         const VkImageViewCreateInfo src_vi = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+            .pNext = &src_usage,
+            .flags = VK_IMAGE_VIEW_CREATE_DRIVER_INTERNAL_BIT_MESA,
+            .image = info->srcImage,
+            .viewType = VK_IMAGE_VIEW_TYPE_2D_ARRAY,
+            .format = src_fmt,
+            .subresourceRange = {
+               .aspectMask = region->srcSubresource.aspectMask,
+               .baseMipLevel = region->srcSubresource.mipLevel,
+               .levelCount = 1,
+               .baseArrayLayer = region->srcOffset.z + z_offs,
+               .layerCount = 1,
+            },
+         };
+         VkImageView src_view;
+         result = vk_meta_create_image_view(cmd, meta, &src_vi, &src_view);
+         if (unlikely(result != VK_SUCCESS)) {
+            vk_command_buffer_set_error(cmd, result);
+            return;
+         }
+
+         const VkImageViewUsageCreateInfo dst_usage = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO,
+            .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+         };
+         const VkImageViewCreateInfo dst_vi = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+            .pNext = &dst_usage,
+            .flags = VK_IMAGE_VIEW_CREATE_DRIVER_INTERNAL_BIT_MESA,
+            .image = info->dstImage,
+            .viewType = VK_IMAGE_VIEW_TYPE_2D,
+            .format = dst_fmt,
+            .subresourceRange = {
+               .aspectMask = region->dstSubresource.aspectMask,
+               .baseMipLevel = region->dstSubresource.mipLevel,
+               .levelCount = 1,
+               .baseArrayLayer = dst_base_z + z_offs,
+               .layerCount = 1,
+            },
+         };
+         VkImageView dst_view;
+         result = vk_meta_create_image_view(cmd, meta, &dst_vi, &dst_view);
+         if (unlikely(result != VK_SUCCESS)) {
+            vk_command_buffer_set_error(cmd, result);
+            return;
+         }
+
+         const VkDescriptorImageInfo src_desc = {
+            .imageView = src_view,
+            .imageLayout = info->srcImageLayout,
+         };
+         const VkWriteDescriptorSet desc_write = {
+            .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+            .dstSet = 0,
+            .dstBinding = 0,
+            .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+            .descriptorCount = 1,
+            .pImageInfo = &src_desc,
+         };
+         disp->CmdPushDescriptorSetKHR(vk_cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                                       pipeline_layout, 0, 1, &desc_write);
+
+         const VkRenderingAttachmentInfo color_att = {
+            .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+            .imageView = dst_view,
+            .imageLayout = info->dstImageLayout,
+            .loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+            .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+         };
+         const VkRenderingInfo vk_render = {
+            .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+            .renderArea = {
+               .offset = {dst_x, dst_y},
+               .extent = {copy_w, copy_h},
+            },
+            .layerCount = 1,
+            .colorAttachmentCount = 1,
+            .pColorAttachments = &color_att,
+         };
+         disp->CmdBeginRendering(vk_cmd, &vk_render);
+         meta->cmd_draw_volume(cmd, meta, &rect, 1);
+         disp->CmdEndRendering(vk_cmd);
+      }
+   }
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -1666,14 +1943,20 @@ hk_CmdCopyImage2(VkCommandBuffer commandBuffer,
    VK_FROM_HANDLE(hk_image, dst_image, pCopyImageInfo->dstImage);
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    bool gfx = hk_copy_requires_gfx(dst_image);
+   bool block_copy =
+      util_format_is_compressed(src_image->planes[0].layout.format) ||
+      util_format_is_compressed(dst_image->planes[0].layout.format);
    bool sampled_copy = src_image->planes[0].layout.compressed ||
-                       src_image->planes[0].sparse_map != NULL;
+                       (src_image->planes[0].sparse_map != NULL && !block_copy);
    VkPipelineBindPoint bind_point = hk_bind_point(gfx);
 
    struct hk_meta_save save;
    hk_meta_begin(cmd, &save, bind_point);
 
-   if (gfx || sampled_copy) {
+   if (gfx && src_image->vk.image_type == VK_IMAGE_TYPE_3D &&
+       util_format_is_compressed(src_image->planes[0].layout.format)) {
+      hk_meta_copy_3d_block_to_gfx(&cmd->vk, &dev->meta, pCopyImageInfo);
+   } else if (gfx || sampled_copy) {
       struct vk_meta_copy_image_properties src_props =
          hk_meta_copy_get_image_properties(src_image);
       struct vk_meta_copy_image_properties dst_props =

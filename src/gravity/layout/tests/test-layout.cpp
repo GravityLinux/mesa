@@ -271,3 +271,71 @@ TEST(Layout, RenderViewAlignment)
       }
    }
 }
+
+TEST(Apple9Miptree, Sparse4xMsaaTileOffsets)
+{
+   ail_layout layout = {};
+   layout.width_px = 64;
+   layout.height_px = 64;
+   layout.depth_px = 2;
+   layout.sample_count_sa = 4;
+   layout.levels = 1;
+   layout.tiling = AIL_TILING_GPU;
+   layout.format = PIPE_FORMAT_R8G8B8A8_UNORM;
+   layout.writeable_image = true;
+   layout.renderable = true;
+   ail_make_miptree(&layout);
+
+   EXPECT_EQ(layout.tilesize_el[0].width_el, 32u);
+   EXPECT_EQ(layout.tilesize_el[0].height_el, 32u);
+   EXPECT_EQ(layout.mip_tail_first_lod, 1u);
+   EXPECT_EQ(layout.layer_stride_B, 4u * AIL_PAGESIZE);
+   EXPECT_EQ(ail_get_twiddled_block_B(&layout, 0, 0, 0, 0), 0u);
+   EXPECT_EQ(ail_get_twiddled_block_B(&layout, 0, 32, 0, 0), AIL_PAGESIZE);
+   EXPECT_EQ(ail_get_twiddled_block_B(&layout, 0, 0, 32, 0), 2u * AIL_PAGESIZE);
+   EXPECT_EQ(ail_get_twiddled_block_B(&layout, 0, 32, 32, 0), 3u * AIL_PAGESIZE);
+   EXPECT_EQ(ail_get_twiddled_block_B(&layout, 0, 0, 0, 1), 4u * AIL_PAGESIZE);
+   EXPECT_EQ(ail_get_twiddled_block_B(&layout, 0, 32, 32, 1), 7u * AIL_PAGESIZE);
+}
+
+TEST(Apple9Miptree, SparseCompressedAnd64BitOffsets)
+{
+   /* BC3 (4x4, 16B/block -> 32x32 blocks = 128x128 px per 16 KiB HW tile). */
+   ail_layout bc3 = {};
+   bc3.width_px = 256;
+   bc3.height_px = 256;
+   bc3.depth_px = 2;
+   bc3.sample_count_sa = 1;
+   bc3.levels = 1;
+   bc3.tiling = AIL_TILING_GPU;
+   bc3.format = PIPE_FORMAT_DXT5_RGBA;
+   bc3.mipmapped_z = true;
+   bc3.writeable_image = true;
+   ail_make_miptree(&bc3);
+
+   EXPECT_EQ(bc3.tilesize_el[0].width_el, 32u);
+   EXPECT_EQ(bc3.tilesize_el[0].height_el, 32u);
+   EXPECT_EQ(ail_get_twiddled_block_B(&bc3, 0, 0, 0, 0), 0ull);
+   EXPECT_EQ(ail_get_twiddled_block_B(&bc3, 0, 32 * 4, 0, 0),
+             (uint64_t)AIL_PAGESIZE);
+   EXPECT_EQ(ail_get_twiddled_block_B(&bc3, 0, 0, 32 * 4, 0),
+             2ull * AIL_PAGESIZE);
+   EXPECT_EQ(ail_get_twiddled_block_B(&bc3, 0, 32 * 4, 32 * 4, 1),
+             7ull * AIL_PAGESIZE);
+
+   /* 64-bit layer offset helper does not wrap at 4 GiB. */
+   ail_layout deep = {};
+   deep.width_px = 1024;
+   deep.height_px = 1024;
+   deep.depth_px = 1025;
+   deep.sample_count_sa = 1;
+   deep.levels = 1;
+   deep.tiling = AIL_TILING_GPU;
+   deep.format = PIPE_FORMAT_R8G8B8A8_UNORM;
+   deep.mipmapped_z = true;
+   deep.writeable_image = true;
+   ail_make_miptree(&deep);
+   EXPECT_EQ(ail_get_layer_offset_B(&deep, 1024), UINT64_C(0x100000000));
+   EXPECT_EQ(ail_get_twiddled_block_B(&deep, 0, 0, 0, 1024),
+             UINT64_C(0x100000000));
+}

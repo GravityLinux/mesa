@@ -326,18 +326,16 @@ hk_get_device_features(const struct hk_instance *instance,
       .shaderResourceMinLod = true,
       .sparseBinding = true,
 
-      /* We probably could advertise multisampled sparse but we don't have a use
-       * case yet and it isn't trivial.
-       */
+      /* Apple9 4x MSAA 16 KiB tiles gang 2x2 into the standard 64 KiB Vulkan
+       * multisample sparse block; 2x MSAA tiles have a mismatched aspect ratio. */
       .sparseResidency2Samples = false,
-      .sparseResidency4Samples = false,
+      .sparseResidency4Samples = true,
       .sparseResidency8Samples = false,
       .sparseResidencyAliased = true,
       .sparseResidencyImage2D = true,
       .sparseResidencyBuffer = true,
 
-      /* This needs investigation. */
-      .sparseResidencyImage3D = false,
+      .sparseResidencyImage3D = true,
       .variableMultisampleRate = false,
       .inheritedQueries = true,
 
@@ -957,10 +955,9 @@ hk_get_device_properties(const struct agx_device *dev,
       .sparseResidencyAlignedMipSize = false,
       .sparseResidencyStandard2DBlockShape = true,
 
-      /* We can implement the standard block size for MSAA 4x but maybe not MSAA
-       * 2x?
-       */
-      .sparseResidencyStandard2DMultisampleBlockShape = false,
+      /* 4x MSAA (the only advertised multisample sparse count) matches the
+       * standard 64 KiB 2D multisample sparse block shape via 2x2 tile ganging. */
+      .sparseResidencyStandard2DMultisampleBlockShape = true,
 
       /* As far as I can tell, there is no way to implement this on G13. This
        * is a shame because D3D12 requires it for FL12.2.

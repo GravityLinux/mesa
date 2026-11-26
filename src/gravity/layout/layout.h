@@ -133,10 +133,10 @@ struct ail_layout {
     * is not actually used for imageMipTailStride due to complications with
     * standard sparse block sizes.
     */
-   uint32_t mip_tail_stride;
+   uint64_t mip_tail_stride;
 
    /* Offset of the start of the compression metadata buffer */
-   uint32_t metadata_offset_B;
+   uint64_t metadata_offset_B;
 
    /* Stride between subsequent layers in the compression metadata buffer */
    uint64_t compression_layer_stride_B;
@@ -199,19 +199,19 @@ ail_get_wsi_stride_B(const struct ail_layout *layout, unsigned level)
       return util_format_get_stride(layout->format, layout->width_px);
 }
 
-static inline uint32_t
+static inline uint64_t
 ail_get_layer_offset_B(const struct ail_layout *layout, unsigned z_px)
 {
-   return z_px * layout->layer_stride_B;
+   return (uint64_t)z_px * layout->layer_stride_B;
 }
 
-static inline uint32_t
+static inline uint64_t
 ail_get_level_offset_B(const struct ail_layout *layout, unsigned level)
 {
    return layout->level_offsets_B[level];
 }
 
-static inline uint32_t
+static inline uint64_t
 ail_get_layer_level_B(const struct ail_layout *layout, unsigned z_px,
                       unsigned level)
 {
@@ -219,7 +219,7 @@ ail_get_layer_level_B(const struct ail_layout *layout, unsigned z_px,
           ail_get_level_offset_B(layout, level);
 }
 
-static inline uint32_t
+static inline uint64_t
 ail_get_level_size_B(const struct ail_layout *layout, unsigned level)
 {
    if (layout->tiling == AIL_TILING_LINEAR) {
@@ -274,7 +274,7 @@ ail_get_blocksize_B(const struct ail_layout *layout)
    return util_format_get_blocksize(layout->format);
 }
 
-static inline uint32_t
+static inline uint64_t
 ail_get_twiddled_block_B(const struct ail_layout *layout, unsigned level,
                          uint32_t x_px, uint32_t y_px, uint32_t z_px)
 {
@@ -296,8 +296,9 @@ ail_get_twiddled_block_B(const struct ail_layout *layout, unsigned level,
    unsigned y_tile = y_rowtile * tiles_per_row;
 
    unsigned tile_idx = y_tile + (x_el / tile_size.width_el);
-   unsigned tile_offset_el = tile_idx * tile_area_el;
-   unsigned tile_offset_B = tile_offset_el * ail_get_blocksize_B(layout);
+   uint64_t tile_offset_el = (uint64_t)tile_idx * tile_area_el;
+   uint64_t tile_offset_B =
+      tile_offset_el * ail_get_blocksize_B(layout) * layout->sample_count_sa;
 
    return ail_get_layer_level_B(layout, z_px, level) + tile_offset_B;
 }

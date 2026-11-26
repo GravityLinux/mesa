@@ -381,34 +381,29 @@ pack_texture(struct hk_image_view *view, unsigned view_plane,
        * to read zero and report non-resident with shader residency queries.
        * When we have a sparse map, we need to point to it here.
        *
-       * However, there's a wrinkle: when handling uncompressed views of
-       * compressed images in the above code, we need to offset the image
-       * address to point to the specific mip level rather than use the hardware
-       * "first level" field. This ensures the layouts are consistent despite us
-       * munging the image dimensions. In that case, we need to also offset the
-       * sparse page table accordingly. Of course, the sparse page table is in
-       * terms of pages, so this trick only works when the mip level is
-       * page-aligned.
+       * Non-aliased views (denom.x == 1) always start at page 0 of the target
+       * layer, so their sparse table offset is folio-aligned (2048 B) and
+       * AGX_IMAGE_MODE_SPARSE stays active even for views starting inside the
+       * mip tail.
        *
-       * However, if the mip level is NOT page-aligned, it is in the mip tail by
-       * definition. As the mip tail is always resident, there is no need for a
-       * sparse page table. So either:
-       *
-       * 1. We are in the mip tail and don't need a sparse map, or
-       * 2. We are not but the level is page-aligned in the sparse map.
-       *
-       * Either way we're okay.
+       * VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT is rejected for
+       * sparse-resident images in hk_get_image_format_properties(), so
+       * denom.x > 1 with a sparse_map only arises for driver-internal transfer
+       * views (which never query residency). Those offset directly into a
+       * single mip level where a sparse-table byte offset can be unaligned
+       * (< 16 B) or mid-folio; keep AGX_IMAGE_MODE_NORMAL and read through the
+       * RO shadow VA so bound pages read live data and unbound pages read
+       * zero_bo.
        */
-      if (plane->sparse_map && level < layout->mip_tail_first_lod) {
-         unsigned page = 0;
-         if (denom.x > 1) {
-            page = ail_bytes_to_pages(layout->level_offsets_B[level]);
+      if (plane->sparse_map) {
+         if (denom.x == 1) {
+            cfg.mode = AGX_IMAGE_MODE_SPARSE;
+            cfg.address = plane->sparse_map->va->addr +
+                          ail_page_to_sparse_index_el(layout, layer, 0) *
+                             AIL_SPARSE_ELSIZE_B;
+         } else if (hk_va_has_ro_shadow(dev, base_addr)) {
+            cfg.address = agx_rw_addr_to_ro(&dev->dev, cfg.address);
          }
-
-         cfg.mode = AGX_IMAGE_MODE_SPARSE;
-         cfg.address = plane->sparse_map->va->addr +
-                       ail_page_to_sparse_index_el(layout, layer, page) *
-                          AIL_SPARSE_ELSIZE_B;
       }
 
       cfg.srgb = (desc->colorspace == UTIL_FORMAT_COLORSPACE_SRGB);
@@ -676,16 +671,27 @@ hk_apple9_init_view_descriptors(struct hk_device *dev,
    const bool block_view = util_format_is_compressed(layout->format);
    const bool alias_3d = view->vk.view_type == VK_IMAGE_VIEW_TYPE_3D &&
                          block_view && !vk_format_is_compressed(view->vk.format);
-   const bool linear_2d_3d = alias_3d && d > 1 && layout->tiling == AIL_TILING_GPU;
+   const bool allow_sparse_alias =
+      image->planes[image_plane].sparse_map == NULL ||
+      (view->vk.create_flags & VK_IMAGE_VIEW_CREATE_DRIVER_INTERNAL_BIT_MESA);
+   const bool linear_2d_3d = alias_3d && d > 1 &&
+                             layout->tiling == AIL_TILING_GPU &&
+                             allow_sparse_alias;
    enum pipe_format pbe_fmt = format_for_plane(view, 0);
    if (pbe_fmt == PIPE_FORMAT_S8_UINT)
       pbe_fmt = PIPE_FORMAT_R8_UINT;
 
    if (linear_2d_3d) {
       unsigned bs = util_format_get_blocksize(pbe_fmt);
-      uint64_t base = hk_image_base_address(image, image_plane) +
+      uint64_t plane_base = hk_image_base_address(image, image_plane);
+      uint64_t base = plane_base +
          ail_get_layer_level_B(layout, view->vk.storage.z_slice_offset,
                                view->vk.base_mip_level);
+      uint64_t ro_base =
+         (image->planes[image_plane].sparse_map != NULL &&
+          hk_va_has_ro_shadow(dev, plane_base))
+            ? agx_rw_addr_to_ro(&dev->dev, base)
+            : base;
       uint64_t size_el = DIV_ROUND_UP(
          (uint64_t)(d - 1) * layout->layer_stride_B +
             ail_get_level_size_B(layout, view->vk.base_mip_level),
@@ -703,7 +709,7 @@ hk_apple9_init_view_descriptors(struct hk_device *dev,
       tex.unk_mipmapped = false;
       tex.extended = false;
       tex.mode = AGX_IMAGE_MODE_NORMAL;
-      tex.address = base;
+      tex.address = ro_base;
       tex.stride = (AGX_TEXTURE_BUFFER_WIDTH * bs) - 16;
       if (rows <= AGX_TEXTURE_BUFFER_MAX_HEIGHT &&
           agx_apple9_pack_texture(storage->texture, &tex)) {

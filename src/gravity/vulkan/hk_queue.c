@@ -882,30 +882,77 @@ hk_sparse_image_opaque_bind_memory(
 
       VkDeviceSize resourceOffset = bind->pBinds[i].resourceOffset;
 
-      /* Conceptually, the miptail is a single region at the end of the image,
-       * possibly layered. However, due to alignment requirements we need to
-       * use a non-layered miptail and internally fan out to each of the layers.
-       * This is facilitated by the HK_MIP_TAIL_START_OFFSET magic offset, see
-       * the comment where that is defined for more detail.
+      const struct ail_layout *layout = &image->planes[0].layout;
+      const bool has_miptail_alias =
+         (image->vk.create_flags & VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT) &&
+         image->plane_count == 1 &&
+         hk_layout_has_miptail_alias(layout, image->vk.mip_levels);
+      const uint64_t base_size = align64(layout->size_B, HK_SPARSE_ALIGN_B);
+
+      /* Conceptually, the miptail is a single region at the end of the image's
+       * VkMemoryRequirements (starting at base_size). Because layer strides may
+       * not be 64 KiB aligned, we internally fan out opaque binds spanning
+       * [base_size, base_size + tail_size) into each layer's hardware miptail.
        */
-      if (resourceOffset >= HK_MIP_TAIL_START_OFFSET) {
-         assert(resourceOffset == HK_MIP_TAIL_START_OFFSET &&
-                "must bind whole miptail... maybe...");
-
-         const struct ail_layout *layout = &image->planes[0].layout;
-         unsigned tail_offset_B =
+      if (has_miptail_alias) {
+         uint64_t tail_offset_B =
             layout->level_offsets_B[layout->mip_tail_first_lod];
+         uint64_t bind_end = resourceOffset + bind->pBinds[i].size;
+         if (resourceOffset < base_size) {
+            /* Bind only non-miptail ranges [z * layer_stride_B,
+             * z * layer_stride_B + tail_offset_B) within [0, base_size) so
+             * hardware miptail pages are owned exclusively by the logical
+             * miptail alias at [base_size, base_size + tail_size). */
+            uint64_t direct_end = MIN2(bind_end, layout->size_B);
+            uint64_t layer_stride = layout->layer_stride_B;
+            if (layer_stride > 0 && resourceOffset < direct_end) {
+               uint64_t first_z = resourceOffset / layer_stride;
+               uint64_t last_z =
+                  MIN2((direct_end - 1) / layer_stride, layout->depth_px - 1);
+               for (uint64_t z = first_z; z <= last_z; ++z) {
+                  uint64_t layer_base = z * layer_stride;
+                  uint64_t seg_start = MAX2(resourceOffset, layer_base);
+                  uint64_t seg_end =
+                     MIN2(direct_end, layer_base + tail_offset_B);
+                  if (seg_start < seg_end) {
+                     uint64_t mem_offs =
+                        bind->pBinds[i].memoryOffset +
+                        (seg_start - resourceOffset);
+                     hk_add_bind(&b, mem, seg_start, seg_end - seg_start,
+                                 mem_offs);
+                  }
+               }
+            }
+         }
+         if (bind_end > base_size) {
+            uint64_t tail_stride = layout->mip_tail_stride;
+            uint64_t alias_start = MAX2(resourceOffset, base_size);
+            uint64_t req_start = alias_start - base_size;
+            uint64_t req_end = bind_end - base_size;
+            uint64_t total_tail = tail_stride * layout->depth_px;
+            uint64_t clamped_end = MIN2(req_end, total_tail);
 
-         for (unsigned z = 0; z < layout->depth_px; ++z) {
-            uint64_t image_offs = tail_offset_B + (z * layout->layer_stride_B);
-            uint64_t mem_offs =
-               bind->pBinds[i].memoryOffset + (z * layout->mip_tail_stride);
+            if (req_start < clamped_end && tail_stride > 0) {
+               uint64_t pos = req_start;
+               while (pos < clamped_end) {
+                  uint64_t z = pos / tail_stride;
+                  uint64_t in_layer = pos % tail_stride;
+                  uint64_t chunk =
+                     MIN2(clamped_end - pos, tail_stride - in_layer);
+                  uint64_t image_offs =
+                     tail_offset_B + (z * layout->layer_stride_B) + in_layer;
+                  uint64_t mem_offs =
+                     bind->pBinds[i].memoryOffset +
+                     (alias_start - resourceOffset) + (pos - req_start);
 
-            hk_add_bind(&b, mem, image_offs, layout->mip_tail_stride, mem_offs);
+                  hk_add_bind(&b, mem, image_offs, chunk, mem_offs);
+                  pos += chunk;
+               }
+            }
          }
       } else {
-         hk_add_bind(&b, mem, bind->pBinds[i].resourceOffset,
-                     bind->pBinds[i].size, bind->pBinds[i].memoryOffset);
+         hk_add_bind(&b, mem, resourceOffset, bind->pBinds[i].size,
+                     bind->pBinds[i].memoryOffset);
       }
    }
 
@@ -918,8 +965,13 @@ bind_hw_tile(struct hk_bind_builder *b, struct hk_device_memory *mem,
              VkOffset3D offset, VkExtent3D extent, struct ail_tile std_size_el,
              uint64_t mem_offset, unsigned x, unsigned y, unsigned z)
 {
+   /* offset and (x, y) are in compressed-block units, while
+    * ail_get_twiddled_block_B() expects pixel coordinates. */
    uint64_t bo_offset_B = ail_get_twiddled_block_B(
-      layout, level, offset.x + x, offset.y + y, layer + offset.z + z);
+      layout, level,
+      (offset.x + x) * util_format_get_blockwidth(layout->format),
+      (offset.y + y) * util_format_get_blockheight(layout->format),
+      layer + offset.z + z);
 
    /* Consider the standard tiles in the bound memory to be in raster order, and
     * address accordingly in standard tiles.
@@ -977,7 +1029,7 @@ hk_sparse_image_bind_memory(struct hk_device *device,
       /* Hardware tiles are exactly one page (16K) */
       struct ail_tile tilesize_el = layout->tilesize_el[level];
       unsigned size_B = tilesize_el.width_el * tilesize_el.height_el *
-                        ail_get_blocksize_B(layout);
+                        ail_get_blocksize_B(layout) * layout->sample_count_sa;
 
       assert(size_B == AIL_PAGESIZE && "fundamental to AGX");
 
