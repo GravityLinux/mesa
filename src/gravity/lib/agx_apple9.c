@@ -1832,11 +1832,11 @@ agx_apple9_prepare_draw_alloc(
                   (apple9_get_u32(group + 4) & 0xffff) | (cf_count << 16));
    apple9_put_u32(group + 0x14, draw->launch[1] / 0x40);
    apple9_put_u32(group + 0x5c, tile_bytes ? 0x1ffff : 0);
-   /* Discards and explicit per-sample stores preserve omitted samples and
-    * require ordered tile access, just like blending. Otherwise opaque tag
-    * visibility can lose the background clear when alpha-to-coverage kills
-    * a single-sample fragment, or lose mixed stencil coverage after a flush. */
-   if (draw->reads_tile || draw->uses_discard || samples > 1)
+   /* Blending, partial masks, early-Z A2C, discards, and late-ZS preserve
+    * omitted samples and require ordered tile access. Plain opaque MSAA draws
+    * run with Pass type = Opaque (full hardware HSR) because both foreground
+    * and background tile stores mask by hardware sample coverage (SR 0xc2). */
+   if (draw->reads_tile || draw->uses_discard)
       apple9_put_u32(group + 0x50, apple9_get_u32(group + 0x50) | (1u << 29));
    /* Authored Metal discard traces: select punch-through and disable
     * triangle merging so shader coverage controls late tests. */
