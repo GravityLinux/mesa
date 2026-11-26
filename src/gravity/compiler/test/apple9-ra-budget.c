@@ -13,6 +13,18 @@
       }                                                                        \
    } while (0)
 
+static unsigned
+count_spill_ops(const struct agx_apple9_vir_program *p)
+{
+   unsigned spills = 0;
+   for (unsigned i = 0; i < p->instruction_count; ++i) {
+      const struct agx_apple9_vir_instr *I = p->instructions[i];
+      spills += (I->op == AGX_APPLE9_VIR_SPILL_STORE ||
+                 I->op == AGX_APPLE9_VIR_SPILL_LOAD || I->spill_access);
+   }
+   return spills;
+}
+
 static void
 check_pressure(unsigned count, bool banks, bool latency, bool masks)
 {
@@ -80,16 +92,15 @@ check_pressure(unsigned count, bool banks, bool latency, bool masks)
    agx_apple9_vir_init(&full);
    agx_apple9_vir_init(&second);
    bool copy_reg = true;
-   CHECK(apple9_run_native_candidate(&p, banks, latency,
-                                     true, &copy_reg, &full, &reason,
-                                     NULL));
-   uint64_t cost = apple9_allocation_cost(&full).spills;
-   CHECK(count <= 96 || cost > 0);
+   CHECK(apple9_run_native_candidate(&p, banks, latency, true, &copy_reg, &full,
+                                     &reason));
+   CHECK(agx_apple9_schedule_physical(&full, &reason));
+   CHECK(count <= 96 || count_spill_ops(&full) > 0);
    CHECK(agx_apple9_validate_vir_allocation(&full, &reason));
    copy_reg = true;
-   CHECK(apple9_run_native_candidate(&p, banks, latency,
-                                     true, &copy_reg, &second, &reason,
-                                     NULL));
+   CHECK(apple9_run_native_candidate(&p, banks, latency, true, &copy_reg,
+                                     &second, &reason));
+   CHECK(agx_apple9_schedule_physical(&second, &reason));
    CHECK(full.instruction_count == second.instruction_count);
    for (unsigned i = 0; i < full.instruction_count; ++i) {
       struct agx_apple9_packed_instruction a = {0}, b = {0};
@@ -110,7 +121,7 @@ check_indexed_spill_hazard_and_cost(void)
 {
    /* Verify words 1023, 1024, 2047, and 2048 with a killed compact SAVE source
     * (r8) followed by an indexed PRIVATE_LOAD (r1) wait on the store's slot
-    * and count in apple9_allocation_cost().spills. */
+    * and are counted as spill accesses. */
    const unsigned words[] = {1023u, 1024u, 2047u, 2048u};
    for (unsigned wi = 0; wi < ARRAY_SIZE(words); ++wi) {
       unsigned word = words[wi];
@@ -190,9 +201,8 @@ check_indexed_spill_hazard_and_cost(void)
          CHECK(store_slot != 0 && seen_load && waited);
       }
 
-      /* Both compact and indexed spill ops must contribute to spill cost. */
-      struct agx_apple9_allocation_cost cost = apple9_allocation_cost(&p);
-      CHECK(cost.spills >= 2u);
+      /* Both compact and indexed spill ops must be marked as spill ops. */
+      CHECK(count_spill_ops(&p) >= 2u);
       agx_apple9_vir_finish(&p);
    }
 }
