@@ -3803,21 +3803,75 @@ static bool
 a9_remove_empty_else(struct agx_apple9_vir_program *p)
 {
    agx_apple9_vir_ensure_indexed(p);
+   if (p->instruction_count < 2)
+      return true;
+
+   const unsigned bcount = p->last_block ? (p->last_block->index + 1u) : 0u;
+   bool *branch_targets = bcount ? calloc(bcount, sizeof(*branch_targets)) : NULL;
+   if (bcount && !branch_targets)
+      return false;
+   for (unsigned i = 0; i < p->instruction_count; ++i) {
+      struct agx_apple9_block *target = p->instructions[i]->branch_target;
+      if (target && target->index < bcount)
+         branch_targets[target->index] = true;
+   }
+
    struct agx_apple9_vir_instr **remove = NULL;
    unsigned count = 0;
    for (unsigned i = 0; i + 1 < p->instruction_count; ++i) {
-      if (p->instructions[i]->op != AGX_APPLE9_VIR_EXEC_MASK_ELSE ||
-          p->instructions[i + 1]->op != AGX_APPLE9_VIR_EXEC_MASK_POP)
+      struct agx_apple9_vir_instr *cur = p->instructions[i];
+      struct agx_apple9_vir_instr *next = p->instructions[i + 1];
+
+      /* Empty `then` arm: EXEC_MASK_PUSH immediately followed by EXEC_MASK_ELSE
+       * with no branch landing between them collapses to an inverted
+       * EXEC_MASK_PUSH. */
+      if (cur->op == AGX_APPLE9_VIR_EXEC_MASK_PUSH &&
+          cur->encoding == AGX_APPLE9_ENC_EXEC_MASK_PUSH &&
+          (cur->immediate & 0xffu) <=
+             AGX_APPLE9_EXEC_MASK_PREDICATE(AGX_APPLE9_PREDICATE_BANK_COUNT - 1u) &&
+          next->op == AGX_APPLE9_VIR_EXEC_MASK_ELSE &&
+          cur->local_control == next->local_control) {
+         bool has_branch_target = false;
+         struct agx_apple9_block *cur_block = agx_apple9_instr_block(cur);
+         struct agx_apple9_block *next_block = agx_apple9_instr_block(next);
+         if (cur_block != next_block) {
+            for (struct agx_apple9_block *b = cur_block ? cur_block->next : NULL;
+                 b && b != (next_block ? next_block->next : NULL); b = b->next) {
+               if (b->index < bcount && branch_targets[b->index]) {
+                  has_branch_target = true;
+                  break;
+               }
+            }
+         }
+         if (!has_branch_target) {
+            if (!remove &&
+                !(remove = malloc(p->instruction_count * sizeof(*remove)))) {
+               free(branch_targets);
+               return false;
+            }
+            cur->immediate ^= AGX_APPLE9_EXEC_MASK_INVERT;
+            remove[count++] = next;
+            /* Skip `next` so PUSH -> ELSE -> POP does not queue ELSE twice. */
+            ++i;
+            continue;
+         }
+      }
+
+      if (cur->op != AGX_APPLE9_VIR_EXEC_MASK_ELSE ||
+          next->op != AGX_APPLE9_VIR_EXEC_MASK_POP)
          continue;
-      if (!remove && !(remove = malloc(p->instruction_count * sizeof(*remove))))
+      if (!remove && !(remove = malloc(p->instruction_count * sizeof(*remove)))) {
+         free(branch_targets);
          return false;
-      remove[count++] = p->instructions[i];
+      }
+      remove[count++] = cur;
    }
    if (count) {
       agx_apple9_vir_remove_many(p, remove, count);
       agx_apple9_vir_ensure_indexed(p);
    }
    free(remove);
+   free(branch_targets);
    return true;
 }
 

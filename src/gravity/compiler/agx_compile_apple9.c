@@ -384,10 +384,52 @@ apple9_lower_memory_pack(nir_builder *b, nir_alu_instr *alu, void *data)
          : nir_iand_imm(b, nir_ushr(b, source, shift), BITFIELD_MASK(width));
       break;
    }
-   case nir_op_pack_32_2x16_split:
+   case nir_op_pack_32_2x16_split: {
+      /* Fold identity split repack `pack_32_2x16_split(lo16(w), hi16(w)) -> w`. */
+      if (alu->def.num_components == 1) {
+         nir_scalar lo = nir_scalar_chase_movs(
+            nir_get_scalar(alu->src[0].src.ssa, alu->src[0].swizzle[0]));
+         nir_scalar hi = nir_scalar_chase_movs(
+            nir_get_scalar(alu->src[1].src.ssa, alu->src[1].swizzle[0]));
+         nir_scalar lo_word = {0}, hi_word = {0};
+         bool lo_ok = false, hi_ok = false;
+         if (nir_scalar_is_alu(lo)) {
+            nir_op lo_op = nir_scalar_alu_op(lo);
+            if (lo_op == nir_op_unpack_32_2x16_split_x ||
+                lo_op == nir_op_u2u16 || lo_op == nir_op_i2i16) {
+               lo_word = nir_scalar_chase_movs(nir_scalar_chase_alu_src(lo, 0));
+               lo_ok = lo_word.def->bit_size == 32;
+            }
+         }
+         if (lo_ok && nir_scalar_is_alu(hi)) {
+            nir_op hi_op = nir_scalar_alu_op(hi);
+            if (hi_op == nir_op_unpack_32_2x16_split_y) {
+               hi_word = nir_scalar_chase_movs(nir_scalar_chase_alu_src(hi, 0));
+               hi_ok = hi_word.def->bit_size == 32;
+            } else if (hi_op == nir_op_u2u16 || hi_op == nir_op_i2i16) {
+               nir_scalar inner =
+                  nir_scalar_chase_movs(nir_scalar_chase_alu_src(hi, 0));
+               if (nir_scalar_is_alu(inner) &&
+                   (nir_scalar_alu_op(inner) == nir_op_ushr ||
+                    nir_scalar_alu_op(inner) == nir_op_ishr)) {
+                  nir_scalar sh = nir_scalar_chase_alu_src(inner, 1);
+                  if (nir_scalar_is_const(sh) && nir_scalar_as_uint(sh) == 16) {
+                     hi_word = nir_scalar_chase_movs(
+                        nir_scalar_chase_alu_src(inner, 0));
+                     hi_ok = hi_word.def->bit_size == 32;
+                  }
+               }
+            }
+         }
+         if (lo_ok && hi_ok && nir_scalar_equal(lo_word, hi_word)) {
+            value = nir_mov_scalar(b, lo_word);
+            break;
+         }
+      }
       value = nir_ior(b, nir_u2u32(b, nir_ssa_for_alu_src(b, alu, 0)),
                         nir_ishl_imm(b, nir_u2u32(b, nir_ssa_for_alu_src(b, alu, 1)), 16));
       break;
+   }
    case nir_op_unpack_32_2x16_split_x:
       value = nir_u2u16(b, nir_ssa_for_alu_src(b, alu, 0));
       break;
@@ -7591,6 +7633,413 @@ apple9_opt_cond_sign_flip(nir_shader *nir)
    return progress;
 }
 
+static bool
+apple9_scalar_is_f32_bits(nir_scalar s, uint32_t expected_bits)
+{
+   return nir_scalar_is_const(s) && s.def->bit_size == 32 &&
+          nir_scalar_as_uint(s) == expected_bits;
+}
+
+static bool
+apple9_match_packed_lane(nir_scalar val, bool is_signed,
+                         nir_scalar *word_out, unsigned *width_out,
+                         unsigned *lane_out)
+{
+   val = nir_scalar_chase_movs(val);
+   if (!nir_scalar_is_alu(val))
+      return false;
+
+   nir_op op = nir_scalar_alu_op(val);
+   if ((!is_signed && op == nir_op_u2u32) ||
+       (is_signed && op == nir_op_i2i32)) {
+      nir_scalar inner = nir_scalar_chase_movs(nir_scalar_chase_alu_src(val, 0));
+      if (inner.def->bit_size != 8 && inner.def->bit_size != 16)
+         return false;
+      val = inner;
+      if (!nir_scalar_is_alu(val))
+         return false;
+      op = nir_scalar_alu_op(val);
+   }
+
+   nir_scalar word = {0};
+   unsigned width = 0, lane = 0;
+
+   if (op == nir_op_unpack_32_2x16_split_x ||
+       op == nir_op_unpack_32_2x16_split_y) {
+      word = nir_scalar_chase_movs(nir_scalar_chase_alu_src(val, 0));
+      width = 16;
+      lane = op == nir_op_unpack_32_2x16_split_y ? 1 : 0;
+   } else if ((!is_signed &&
+               (op == nir_op_extract_u8 || op == nir_op_extract_u16)) ||
+              (is_signed &&
+               (op == nir_op_extract_i8 || op == nir_op_extract_i16))) {
+      if (val.def->bit_size != 32)
+         return false;
+      nir_scalar idx = nir_scalar_chase_alu_src(val, 1);
+      if (!nir_scalar_is_const(idx))
+         return false;
+      width = (op == nir_op_extract_u8 || op == nir_op_extract_i8) ? 8 : 16;
+      uint64_t c = nir_scalar_as_uint(idx);
+      if (c >= 32 / width)
+         return false;
+      word = nir_scalar_chase_movs(nir_scalar_chase_alu_src(val, 0));
+      lane = (unsigned)c;
+   } else if (op == nir_op_u2u8 || op == nir_op_i2i8 ||
+              op == nir_op_u2u16 || op == nir_op_i2i16) {
+      width = (op == nir_op_u2u8 || op == nir_op_i2i8) ? 8 : 16;
+      nir_scalar src = nir_scalar_chase_movs(nir_scalar_chase_alu_src(val, 0));
+      if (src.def->bit_size != 32)
+         return false;
+      if (nir_scalar_is_alu(src) &&
+          (nir_scalar_alu_op(src) == nir_op_ushr ||
+           nir_scalar_alu_op(src) == nir_op_ishr)) {
+         nir_scalar sh = nir_scalar_chase_alu_src(src, 1);
+         if (nir_scalar_is_const(sh)) {
+            uint64_t k = nir_scalar_as_uint(sh);
+            if (k < 32 && (k % width) == 0) {
+               word = nir_scalar_chase_movs(nir_scalar_chase_alu_src(src, 0));
+               lane = (unsigned)(k / width);
+            }
+         }
+      }
+      if (!word.def) {
+         word = src;
+         lane = 0;
+      }
+   } else if ((!is_signed && op == nir_op_ubfe) ||
+              (is_signed && op == nir_op_ibfe)) {
+      if (val.def->bit_size != 32)
+         return false;
+      nir_scalar off = nir_scalar_chase_alu_src(val, 1);
+      nir_scalar bits = nir_scalar_chase_alu_src(val, 2);
+      if (!nir_scalar_is_const(off) || !nir_scalar_is_const(bits))
+         return false;
+      uint64_t o = nir_scalar_as_uint(off);
+      uint64_t b = nir_scalar_as_uint(bits);
+      if ((b != 8 && b != 16) || o >= 32 || (o % b) != 0)
+         return false;
+      word = nir_scalar_chase_movs(nir_scalar_chase_alu_src(val, 0));
+      width = (unsigned)b;
+      lane = (unsigned)(o / b);
+   } else if (!is_signed && op == nir_op_iand) {
+      if (val.def->bit_size != 32)
+         return false;
+      nir_scalar s0 = nir_scalar_chase_movs(nir_scalar_chase_alu_src(val, 0));
+      nir_scalar s1 = nir_scalar_chase_movs(nir_scalar_chase_alu_src(val, 1));
+      nir_scalar inner = {0};
+      uint64_t mask = 0;
+      if (nir_scalar_is_const(s0)) {
+         mask = nir_scalar_as_uint(s0);
+         inner = s1;
+      } else if (nir_scalar_is_const(s1)) {
+         mask = nir_scalar_as_uint(s1);
+         inner = s0;
+      } else {
+         return false;
+      }
+      if (mask == 0xffu)
+         width = 8;
+      else if (mask == 0xffffu)
+         width = 16;
+      else
+         return false;
+
+      if (nir_scalar_is_alu(inner) &&
+          (nir_scalar_alu_op(inner) == nir_op_ushr ||
+           nir_scalar_alu_op(inner) == nir_op_ishr)) {
+         nir_scalar sh = nir_scalar_chase_alu_src(inner, 1);
+         if (nir_scalar_is_const(sh)) {
+            uint64_t k = nir_scalar_as_uint(sh);
+            if (k < 32 && (k % width) == 0) {
+               word = nir_scalar_chase_movs(nir_scalar_chase_alu_src(inner, 0));
+               lane = (unsigned)(k / width);
+            }
+         }
+      }
+      if (!word.def) {
+         word = inner;
+         lane = 0;
+      }
+   } else if (!is_signed && op == nir_op_ushr) {
+      if (val.def->bit_size != 32)
+         return false;
+      nir_scalar sh = nir_scalar_chase_alu_src(val, 1);
+      if (!nir_scalar_is_const(sh))
+         return false;
+      uint64_t k = nir_scalar_as_uint(sh);
+      nir_scalar inner = nir_scalar_chase_movs(nir_scalar_chase_alu_src(val, 0));
+      if (k == 24) {
+         width = 8;
+         lane = 3;
+         word = inner;
+         if (nir_scalar_is_alu(inner) && nir_scalar_alu_op(inner) == nir_op_ishl) {
+            nir_scalar lsh = nir_scalar_chase_alu_src(inner, 1);
+            if (nir_scalar_is_const(lsh)) {
+               uint64_t l = nir_scalar_as_uint(lsh);
+               if (l == 8 || l == 16 || l == 24) {
+                  word = nir_scalar_chase_movs(nir_scalar_chase_alu_src(inner, 0));
+                  lane = (unsigned)((24 - l) / 8);
+               }
+            }
+         } else if (nir_scalar_is_alu(inner) &&
+                    nir_scalar_alu_op(inner) == nir_op_iand) {
+            nir_scalar a0 = nir_scalar_chase_movs(nir_scalar_chase_alu_src(inner, 0));
+            nir_scalar a1 = nir_scalar_chase_movs(nir_scalar_chase_alu_src(inner, 1));
+            if (nir_scalar_is_const(a0) && nir_scalar_as_uint(a0) == 0xff000000u)
+               word = a1;
+            else if (nir_scalar_is_const(a1) && nir_scalar_as_uint(a1) == 0xff000000u)
+               word = a0;
+         }
+      } else if (k == 16) {
+         width = 16;
+         lane = 1;
+         word = inner;
+         if (nir_scalar_is_alu(inner) && nir_scalar_alu_op(inner) == nir_op_ishl) {
+            nir_scalar lsh = nir_scalar_chase_alu_src(inner, 1);
+            if (nir_scalar_is_const(lsh) && nir_scalar_as_uint(lsh) == 16) {
+               word = nir_scalar_chase_movs(nir_scalar_chase_alu_src(inner, 0));
+               lane = 0;
+            }
+         } else if (nir_scalar_is_alu(inner) &&
+                    nir_scalar_alu_op(inner) == nir_op_iand) {
+            nir_scalar a0 = nir_scalar_chase_movs(nir_scalar_chase_alu_src(inner, 0));
+            nir_scalar a1 = nir_scalar_chase_movs(nir_scalar_chase_alu_src(inner, 1));
+            uint64_t m = 0;
+            nir_scalar orig = {0};
+            if (nir_scalar_is_const(a0)) {
+               m = nir_scalar_as_uint(a0);
+               orig = a1;
+            } else if (nir_scalar_is_const(a1)) {
+               m = nir_scalar_as_uint(a1);
+               orig = a0;
+            }
+            if (m == 0x00ff0000u) {
+               width = 8;
+               lane = 2;
+               word = orig;
+            } else if (m == 0xffff0000u) {
+               width = 16;
+               lane = 1;
+               word = orig;
+            }
+         }
+      } else if (k == 8 && nir_scalar_is_alu(inner) &&
+                 nir_scalar_alu_op(inner) == nir_op_iand) {
+         nir_scalar a0 = nir_scalar_chase_movs(nir_scalar_chase_alu_src(inner, 0));
+         nir_scalar a1 = nir_scalar_chase_movs(nir_scalar_chase_alu_src(inner, 1));
+         if (nir_scalar_is_const(a0) && nir_scalar_as_uint(a0) == 0x0000ff00u) {
+            width = 8;
+            lane = 1;
+            word = a1;
+         } else if (nir_scalar_is_const(a1) && nir_scalar_as_uint(a1) == 0x0000ff00u) {
+            width = 8;
+            lane = 1;
+            word = a0;
+         } else {
+            return false;
+         }
+      } else {
+         return false;
+      }
+   } else if (is_signed && op == nir_op_ishr) {
+      if (val.def->bit_size != 32)
+         return false;
+      nir_scalar sh = nir_scalar_chase_alu_src(val, 1);
+      if (!nir_scalar_is_const(sh))
+         return false;
+      uint64_t k = nir_scalar_as_uint(sh);
+      nir_scalar inner = nir_scalar_chase_movs(nir_scalar_chase_alu_src(val, 0));
+      if (k == 24) {
+         width = 8;
+         lane = 3;
+         word = inner;
+         if (nir_scalar_is_alu(inner) && nir_scalar_alu_op(inner) == nir_op_ishl) {
+            nir_scalar lsh = nir_scalar_chase_alu_src(inner, 1);
+            if (nir_scalar_is_const(lsh)) {
+               uint64_t l = nir_scalar_as_uint(lsh);
+               if (l == 8 || l == 16 || l == 24) {
+                  word = nir_scalar_chase_movs(nir_scalar_chase_alu_src(inner, 0));
+                  lane = (unsigned)((24 - l) / 8);
+               }
+            }
+         }
+      } else if (k == 16) {
+         width = 16;
+         lane = 1;
+         word = inner;
+         if (nir_scalar_is_alu(inner) && nir_scalar_alu_op(inner) == nir_op_ishl) {
+            nir_scalar lsh = nir_scalar_chase_alu_src(inner, 1);
+            if (nir_scalar_is_const(lsh) && nir_scalar_as_uint(lsh) == 16) {
+               word = nir_scalar_chase_movs(nir_scalar_chase_alu_src(inner, 0));
+               lane = 0;
+            }
+         }
+      } else {
+         return false;
+      }
+   } else {
+      return false;
+   }
+
+   if (!word.def || word.def->bit_size != 32 || nir_scalar_is_const(word))
+      return false;
+   *word_out = word;
+   *width_out = width;
+   *lane_out = lane;
+   return true;
+}
+
+static bool
+apple9_match_conv_packed_lane(nir_scalar s, bool want_signed,
+                              unsigned expected_width, nir_scalar *word_out,
+                              unsigned *lane_out)
+{
+   s = nir_scalar_chase_movs(s);
+   if (!nir_scalar_is_alu(s))
+      return false;
+   nir_alu_instr *conv = nir_def_as_alu(s.def);
+   if (conv->def.bit_size != 32 || conv->def.num_components != 1)
+      return false;
+   if (conv->op != nir_op_i2f32 && (want_signed || conv->op != nir_op_u2f32))
+      return false;
+
+   nir_scalar src = nir_scalar_chase_movs(nir_scalar_chase_alu_src(s, 0));
+   unsigned width = 0;
+   if (want_signed) {
+      if (!apple9_match_packed_lane(src, true, word_out, &width, lane_out))
+         return false;
+   } else {
+      if (conv->op == nir_op_u2f32) {
+         if (!apple9_match_packed_lane(src, false, word_out, &width, lane_out))
+            return false;
+      } else if (src.def->bit_size == 32) {
+         /* A 32-bit unsigned 8/16-bit extraction has sign bit 0, so i2f32
+          * produces the exact same float as u2f32. */
+         if (!apple9_match_packed_lane(src, false, word_out, &width, lane_out))
+            return false;
+      } else {
+         return false;
+      }
+   }
+   return width == expected_width;
+}
+
+static bool
+apple9_opt_unpack_norm_alu(nir_builder *b, nir_alu_instr *alu, void *unused)
+{
+   if (alu->def.num_components != 1 || alu->def.bit_size != 32)
+      return false;
+
+   nir_scalar word = {0};
+   unsigned width = 0, lane = 0;
+   bool is_signed = false;
+
+   /* Only rewrite exact binary32 division forms (u8/255, u16/65535, and
+    * max(s8/127, -1), max(s16/32767, -1)), which are 0-ULP bit-for-bit
+    * identical to Apple9 hardware UNPACK_NORM under RTNE rounding. Never
+    * rewrite approximate reciprocal fmul/ffma, which differs by 1 ULP on
+    * 126/256 UNORM8 inputs and can amplify under cancellation. */
+   switch (alu->op) {
+   case nir_op_fdiv: {
+      nir_scalar denom = nir_get_scalar(alu->src[1].src.ssa, alu->src[1].swizzle[0]);
+      if (apple9_scalar_is_f32_bits(denom, 0x437f0000u)) /* 255.0f */
+         width = 8;
+      else if (apple9_scalar_is_f32_bits(denom, 0x477fff00u)) /* 65535.0f */
+         width = 16;
+      else
+         return false;
+
+      nir_scalar num = nir_get_scalar(alu->src[0].src.ssa, alu->src[0].swizzle[0]);
+      if (!apple9_match_conv_packed_lane(num, false, width, &word, &lane))
+         return false;
+      break;
+   }
+   case nir_op_fmax: {
+      nir_scalar s0 = nir_get_scalar(alu->src[0].src.ssa, alu->src[0].swizzle[0]);
+      nir_scalar s1 = nir_get_scalar(alu->src[1].src.ssa, alu->src[1].swizzle[0]);
+      nir_scalar other = {0};
+      if (apple9_scalar_is_f32_bits(s0, 0xbf800000u)) /* -1.0f */
+         other = s1;
+      else if (apple9_scalar_is_f32_bits(s1, 0xbf800000u))
+         other = s0;
+      else
+         return false;
+
+      other = nir_scalar_chase_movs(other);
+      if (!nir_scalar_is_alu(other))
+         return false;
+
+      /* Peel a redundant outer fmin(x, 1.0f) clamp since s8/127 <= 1.0f and
+       * s16/32767 <= 1.0f for every finite integer lane (never NaN or -0.0f). */
+      if (nir_scalar_alu_op(other) == nir_op_fmin) {
+         nir_alu_instr *fmin_alu = nir_def_as_alu(other.def);
+         if (!list_is_singular(&fmin_alu->def.uses))
+            return false;
+         nir_scalar m0 = nir_scalar_chase_alu_src(other, 0);
+         nir_scalar m1 = nir_scalar_chase_alu_src(other, 1);
+         if (apple9_scalar_is_f32_bits(m0, 0x3f800000u))
+            other = nir_scalar_chase_movs(m1);
+         else if (apple9_scalar_is_f32_bits(m1, 0x3f800000u))
+            other = nir_scalar_chase_movs(m0);
+         else
+            return false;
+         if (!nir_scalar_is_alu(other))
+            return false;
+      }
+
+      nir_alu_instr *inner = nir_def_as_alu(other.def);
+      if (inner->op != nir_op_fdiv || inner->def.num_components != 1 ||
+          inner->def.bit_size != 32 || !list_is_singular(&inner->def.uses))
+         return false;
+
+      nir_scalar denom =
+         nir_get_scalar(inner->src[1].src.ssa, inner->src[1].swizzle[0]);
+      if (apple9_scalar_is_f32_bits(denom, 0x42fe0000u)) /* 127.0f */
+         width = 8;
+      else if (apple9_scalar_is_f32_bits(denom, 0x46fffe00u)) /* 32767.0f */
+         width = 16;
+      else
+         return false;
+
+      nir_scalar num =
+         nir_get_scalar(inner->src[0].src.ssa, inner->src[0].swizzle[0]);
+      if (!apple9_match_conv_packed_lane(num, true, width, &word, &lane))
+         return false;
+      is_signed = true;
+      break;
+   }
+   default:
+      return false;
+   }
+
+   b->cursor = nir_before_instr(&alu->instr);
+   nir_def *word_def = nir_mov_scalar(b, word);
+   nir_def *unpacked;
+   if (is_signed) {
+      unpacked = width == 8 ? nir_unpack_snorm_4x8(b, word_def)
+                            : nir_unpack_snorm_2x16(b, word_def);
+   } else {
+      unpacked = width == 8 ? nir_unpack_unorm_4x8(b, word_def)
+                            : nir_unpack_unorm_2x16(b, word_def);
+   }
+   nir_def_replace(&alu->def, nir_channel(b, unpacked, lane));
+   return true;
+}
+
+/* Recognize manual 8-bit/16-bit UNORM and SNORM float unpacking idioms from a
+ * packed 32-bit word and lower them to native nir_op_unpack_{u,s}norm_{4x8,2x16}
+ * so the backend emits hardware UNPACK_NORM (2 channels per 8-byte instruction)
+ * after CSE merges lane extractions from the same word. */
+bool
+agx_nir_opt_apple9_unpack_norm(nir_shader *nir)
+{
+   if (nir_is_rounding_mode_rtz(nir->info.float_controls_execution_mode, 32))
+      return false;
+
+   return nir_shader_alu_pass(nir, apple9_opt_unpack_norm_alu,
+                              nir_metadata_control_flow, NULL);
+}
+
 void
 apple9_prepare_dag(nir_shader *nir)
 {
@@ -7637,16 +8086,19 @@ apple9_prepare_dag(nir_shader *nir)
    /* FMA formation and other late algebraic rules belong after lowering in
     * every shader, not only shaders which happened to contain division.
     * Re-legalize scalar packing/extraction introduced by those rules. */
-   nir_opt_algebraic_late(nir);
-   nir_shader_alu_pass(nir, apple9_lower_memory_pack,
-                      nir_metadata_control_flow, NULL);
-   apple9_opt_cond_sign_flip(nir);
-   do {
-      progress = nir_opt_constant_folding(nir);
-      progress |= nir_opt_copy_prop(nir);
-      progress |= nir_opt_cse(nir);
-      progress |= nir_opt_dce(nir);
-   } while (progress);
+   bool late_progress = nir_opt_algebraic_late(nir);
+   late_progress |= nir_shader_alu_pass(nir, apple9_lower_memory_pack,
+                                        nir_metadata_control_flow, NULL);
+   late_progress |= agx_nir_opt_apple9_unpack_norm(nir);
+   late_progress |= apple9_opt_cond_sign_flip(nir);
+   if (late_progress) {
+      do {
+         progress = nir_opt_constant_folding(nir);
+         progress |= nir_opt_copy_prop(nir);
+         progress |= nir_opt_cse(nir);
+         progress |= nir_opt_dce(nir);
+      } while (progress);
+   }
    /* Constant folding can turn zero gradients into txl after texture lowering.
     * Normalize those new LOD operands before selection/preamble extraction. */
    if (agx_nir_lower_apple9_texture_lod(nir)) {

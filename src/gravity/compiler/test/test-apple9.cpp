@@ -5913,20 +5913,24 @@ TEST(Apple9Compiler, PredicateSourcesSurviveGeneralRegisterPressure)
 TEST(Apple9Compiler, SingleRegionSupportsEntryAndMergeStoresAndEmptyArms)
 {
    const uint8_t push[] = {0x0f, 0x05, 0x54, 0x01};
+   const uint8_t push_inv[] = {0x0f, 0x05, 0x54, 0x21};
    const uint8_t else_mask[] = {0x0f, 0x04, 0x04, 0x19};
    const uint8_t pop[] = {0x0f, 0x06, 0x04, 0x01, 0x00, 0x00};
    const struct {
       enum apple9_region_shape shape;
       unsigned pushes;
+      unsigned pushes_inv;
       unsigned elses;
       unsigned stores;
    } cases[] = {
       /* Both empty arms disappear; surrounding stores must survive. An
-       * empty else arm needs no else: the pop restores the pushed mask. */
-      {APPLE9_REGION_EMPTY, 0, 0, 2},
-      {APPLE9_REGION_THEN_ONLY, 1, 0, 3},
-      {APPLE9_REGION_ELSE_ONLY, 1, 1, 3},
-      {APPLE9_REGION_BOTH, 1, 1, 4},
+       * empty else arm needs no else: the pop restores the pushed mask. An
+       * empty then arm folds EXEC_MASK_PUSH + EXEC_MASK_ELSE into an inverted
+       * EXEC_MASK_PUSH with no else. */
+      {APPLE9_REGION_EMPTY, 0, 0, 0, 2},
+      {APPLE9_REGION_THEN_ONLY, 1, 0, 0, 3},
+      {APPLE9_REGION_ELSE_ONLY, 0, 1, 0, 3},
+      {APPLE9_REGION_BOTH, 1, 0, 1, 4},
    };
 
    for (const auto &test : cases) {
@@ -5939,10 +5943,13 @@ TEST(Apple9Compiler, SingleRegionSupportsEntryAndMergeStoresAndEmptyArms)
       EXPECT_EQ(apple9_binary_count_sequence(&compiled, push, sizeof(push)),
                 test.pushes);
       EXPECT_EQ(
+         apple9_binary_count_sequence(&compiled, push_inv, sizeof(push_inv)),
+         test.pushes_inv);
+      EXPECT_EQ(
          apple9_binary_count_sequence(&compiled, else_mask, sizeof(else_mask)),
          test.elses);
       EXPECT_EQ(apple9_binary_count_sequence(&compiled, pop, sizeof(pop)),
-                test.pushes);
+                test.pushes + test.pushes_inv);
 
       unsigned stores = 0;
       const uint8_t *binary = (const uint8_t *)compiled.binary;
@@ -21930,4 +21937,234 @@ TEST(Apple9Compiler, ScaledLoadPreservesWrapping32BitOffsetsAcrossU2U64)
       free(compiled.binary);
       ralloc_free(b.shader);
    }
+}
+
+TEST(Apple9Compiler, EmptyThenArmInvertsExecMaskPushWithoutElse)
+{
+   /* When the `then` arm is empty (either in NIR or after RA coalesces all
+    * edge copies), a9_remove_empty_else() folds adjacent EXEC_MASK_PUSH +
+    * EXEC_MASK_ELSE into a single inverted EXEC_MASK_PUSH, saving 4 bytes
+    * and an exec-mask transition. */
+   uint8_t push_byte[2] = {};
+   for (unsigned arm = 0; arm < 2; ++arm) {
+      SCOPED_TRACE(arm);
+      nir_builder b = apple9_compute_builder("empty_then_arm");
+      b.shader->info.num_ssbos = 1;
+      nir_def *gid = apple9_global_id_x(&b);
+      nir_def *cond = nir_ult_imm(&b, gid, 16);
+
+      nir_push_if(&b, cond);
+      if (arm == 0) {
+         /* Non-empty then, empty else. */
+         nir_store_ssbo(&b, gid, nir_imm_int(&b, 0), nir_imul_imm(&b, gid, 4),
+                        .write_mask = 1, .align_mul = 4);
+      }
+      nir_push_else(&b, nullptr);
+      if (arm == 1) {
+         /* Empty then, non-empty else. */
+         nir_store_ssbo(&b, gid, nir_imm_int(&b, 0), nir_imul_imm(&b, gid, 4),
+                        .write_mask = 1, .align_mul = 4);
+      }
+      nir_pop_if(&b, nullptr);
+
+      agx_shader_part compiled = {};
+      agx_apple9_compute_profile profile = {};
+      const char *reason = nullptr;
+      ASSERT_TRUE(agx_compile_apple9_tiny(b.shader, &compiled, &profile, &reason))
+         << (reason ?: "");
+
+      const auto *code = static_cast<const uint8_t *>(compiled.binary);
+      unsigned push_count = 0, else_count = 0, pop_count = 0;
+      for (unsigned i = 0; i + 4 <= compiled.info.main_size; i += 2) {
+         if (code[i] == 0x0f && code[i + 1] == 0x05 && code[i + 2] == 0x54) {
+            push_count++;
+            push_byte[arm] = code[i + 3];
+         } else if (code[i] == 0x0f && code[i + 1] == 0x04 &&
+                    code[i + 2] == 0x04 && code[i + 3] == 0x19) {
+            else_count++;
+         } else if (i + 6 <= compiled.info.main_size && code[i] == 0x0f &&
+                    code[i + 1] == 0x06 && code[i + 2] == 0x04 &&
+                    code[i + 3] == 0x01) {
+            pop_count++;
+         }
+      }
+      EXPECT_EQ(push_count, 1u);
+      EXPECT_EQ(else_count, 0u) << "empty then/else must not emit EXEC_MASK_ELSE";
+      EXPECT_EQ(pop_count, 1u);
+
+      free(compiled.binary);
+      ralloc_free(b.shader);
+   }
+   /* Empty-then arm must invert bit 0x20 relative to empty-else arm. */
+   EXPECT_EQ(push_byte[0] ^ push_byte[1], 0x20u);
+}
+
+TEST(Apple9Compiler, ManualUnormAndSnormUnpacksLowerToHardwareUnpackNorm)
+{
+   enum mode_kind {
+      MODE_UNORM8_FDIV,
+      MODE_UNORM8_FDIV_EXACT,
+      MODE_UNORM16_I2F_FDIV,
+      MODE_SNORM8_FDIV_CLAMPED,
+      MODE_SNORM16_FMIN_FMAX_FDIV,
+      MODE_UNORM8_FMUL_REJECT,
+      MODE_UNORM8_FMA_2X_REJECT,
+      MODE_UNORM8_FDIV_RTZ_REJECT,
+      MODE_SNORM8_FDIV_UNCLAMPED_REJECT,
+      MODE_FDOT4_FDIV_REJECT,
+   };
+
+   const struct {
+      mode_kind mode;
+      unsigned expected_unpack_norm;
+   } cases[] = {
+      {MODE_UNORM8_FDIV, 2},
+      {MODE_UNORM8_FDIV_EXACT, 2},
+      {MODE_UNORM16_I2F_FDIV, 1},
+      {MODE_SNORM8_FDIV_CLAMPED, 2},
+      {MODE_SNORM16_FMIN_FMAX_FDIV, 1},
+      {MODE_UNORM8_FMUL_REJECT, 0},
+      {MODE_UNORM8_FMA_2X_REJECT, 0},
+      {MODE_UNORM8_FDIV_RTZ_REJECT, 0},
+      {MODE_SNORM8_FDIV_UNCLAMPED_REJECT, 0},
+      {MODE_FDOT4_FDIV_REJECT, 0},
+   };
+
+   for (const auto &tc : cases) {
+      SCOPED_TRACE(tc.mode);
+      nir_builder b = apple9_compute_builder("manual_unpack_norm");
+      b.shader->info.num_ssbos = 2;
+      if (tc.mode == MODE_UNORM8_FDIV_RTZ_REJECT) {
+         b.shader->info.float_controls_execution_mode =
+            FLOAT_CONTROLS_ROUNDING_MODE_RTZ_FP32;
+      }
+
+      nir_def *gid = apple9_global_id_x(&b);
+      nir_def *word = nir_load_ssbo(&b, 1, 32, nir_imm_int(&b, 0),
+                                    nir_imul_imm(&b, gid, 4), .align_mul = 4);
+
+      if (tc.mode == MODE_UNORM8_FDIV || tc.mode == MODE_UNORM8_FDIV_EXACT ||
+          tc.mode == MODE_UNORM8_FMUL_REJECT ||
+          tc.mode == MODE_UNORM8_FMA_2X_REJECT ||
+          tc.mode == MODE_UNORM8_FDIV_RTZ_REJECT) {
+         nir_def *ch[4];
+         for (unsigned c = 0; c < 4; ++c) {
+            nir_def *lane =
+               c == 0 ? nir_iand_imm(&b, word, 0xff)
+               : c == 3 ? nir_ushr_imm(&b, word, 24)
+                        : nir_iand_imm(&b, nir_ushr_imm(&b, word, c * 8), 0xff);
+            nir_def *flt = nir_u2f32(&b, lane);
+            if (tc.mode == MODE_UNORM8_FMA_2X_REJECT) {
+               ch[c] = nir_ffma(&b, flt, nir_imm_float(&b, 2.0f / 255.0f),
+                                nir_imm_float(&b, -1.0f));
+            } else if (tc.mode == MODE_UNORM8_FMUL_REJECT) {
+               ch[c] = nir_fmul_imm(&b, flt, 1.0f / 255.0f);
+            } else {
+               if (tc.mode == MODE_UNORM8_FDIV_EXACT)
+                  b.fp_math_ctrl = nir_fp_exact;
+               ch[c] = nir_fdiv(&b, flt, nir_imm_float(&b, 255.0f));
+               b.fp_math_ctrl = nir_fp_fast_math;
+            }
+         }
+         nir_store_ssbo(&b, nir_vec(&b, ch, 4), nir_imm_int(&b, 1),
+                        nir_imul_imm(&b, gid, 16), .write_mask = 0xf,
+                        .align_mul = 16);
+      } else if (tc.mode == MODE_UNORM16_I2F_FDIV) {
+         nir_def *lo = nir_i2f32(&b, nir_iand_imm(&b, word, 0xffff));
+         nir_def *hi = nir_i2f32(&b, nir_ushr_imm(&b, word, 16));
+         nir_def *ch[2] = {
+            nir_fdiv(&b, lo, nir_imm_float(&b, 65535.0f)),
+            nir_fdiv(&b, hi, nir_imm_float(&b, 65535.0f)),
+         };
+         nir_store_ssbo(&b, nir_vec(&b, ch, 2), nir_imm_int(&b, 1),
+                        nir_imul_imm(&b, gid, 8), .write_mask = 0x3,
+                        .align_mul = 8);
+      } else if (tc.mode == MODE_SNORM8_FDIV_CLAMPED ||
+                 tc.mode == MODE_SNORM8_FDIV_UNCLAMPED_REJECT) {
+         nir_def *ch[4];
+         for (unsigned c = 0; c < 4; ++c) {
+            nir_def *lane =
+               c == 3 ? nir_ishr_imm(&b, word, 24)
+                      : nir_ishr_imm(&b, nir_ishl_imm(&b, word, 24 - c * 8), 24);
+            nir_def *val = nir_fdiv(&b, nir_i2f32(&b, lane), nir_imm_float(&b, 127.0f));
+            ch[c] = tc.mode == MODE_SNORM8_FDIV_CLAMPED
+                       ? nir_fmax(&b, val, nir_imm_float(&b, -1.0f))
+                       : val;
+         }
+         nir_store_ssbo(&b, nir_vec(&b, ch, 4), nir_imm_int(&b, 1),
+                        nir_imul_imm(&b, gid, 16), .write_mask = 0xf,
+                        .align_mul = 16);
+      } else if (tc.mode == MODE_FDOT4_FDIV_REJECT) {
+         /* Legal vector-input dot(vec4, vec4) / 255.0f must not assert in
+          * nir_scalar_chase_alu_src() inside apple9_match_conv_packed_lane(). */
+         nir_def *a = nir_load_ssbo(&b, 4, 32, nir_imm_int(&b, 0),
+                                    nir_imul_imm(&b, gid, 16), .align_mul = 16);
+         nir_def *c = nir_imm_vec4(&b, 0.25f, 0.5f, 0.75f, 1.0f);
+         nir_def *dot = nir_fdot4(&b, a, c);
+         nir_def *res = nir_fdiv(&b, dot, nir_imm_float(&b, 255.0f));
+         nir_store_ssbo(&b, res, nir_imm_int(&b, 1), nir_imul_imm(&b, gid, 4),
+                        .write_mask = 1, .align_mul = 4);
+      } else {
+         nir_def *lo = nir_ishr_imm(&b, nir_ishl_imm(&b, word, 16), 16);
+         nir_def *hi = nir_ishr_imm(&b, word, 16);
+         nir_def *ch[2] = {
+            nir_fmax(&b, nir_fmin(&b, nir_fdiv(&b, nir_i2f32(&b, lo),
+                                               nir_imm_float(&b, 32767.0f)),
+                                  nir_imm_float(&b, 1.0f)),
+                     nir_imm_float(&b, -1.0f)),
+            nir_fmax(&b, nir_fmin(&b, nir_fdiv(&b, nir_i2f32(&b, hi),
+                                               nir_imm_float(&b, 32767.0f)),
+                                  nir_imm_float(&b, 1.0f)),
+                     nir_imm_float(&b, -1.0f)),
+         };
+         nir_store_ssbo(&b, nir_vec(&b, ch, 2), nir_imm_int(&b, 1),
+                        nir_imul_imm(&b, gid, 8), .write_mask = 0x3,
+                        .align_mul = 8);
+      }
+
+      agx_shader_part compiled = {};
+      agx_apple9_compute_profile profile = {};
+      const char *reason = nullptr;
+      ASSERT_TRUE(agx_compile_apple9_tiny(b.shader, &compiled, &profile, &reason))
+         << (reason ?: "");
+
+      const auto *code = static_cast<const uint8_t *>(compiled.binary);
+      unsigned count = 0;
+      for (unsigned i = 0; i + 8 <= compiled.info.main_size; i += 2)
+         count += (code[i] == 0x17 && (code[i + 1] & 15) == 4);
+      EXPECT_EQ(count, tc.expected_unpack_norm);
+
+      free(compiled.binary);
+      ralloc_free(b.shader);
+   }
+}
+
+TEST(Apple9Compiler, IdentityPack32Split2x16FoldsAway)
+{
+   unsigned sizes[2] = {};
+   for (unsigned mode = 0; mode < 2; ++mode) {
+      nir_builder b = apple9_compute_builder("identity_pack32_2x16");
+      b.shader->info.num_ssbos = 2;
+      nir_def *gid = apple9_global_id_x(&b);
+      nir_def *word = nir_load_ssbo(&b, 1, 32, nir_imm_int(&b, 0),
+                                    nir_imul_imm(&b, gid, 4), .align_mul = 4);
+      nir_def *out = word;
+      if (mode == 1) {
+         nir_def *lo = nir_unpack_32_2x16_split_x(&b, word);
+         nir_def *hi = nir_unpack_32_2x16_split_y(&b, word);
+         out = nir_pack_32_2x16_split(&b, lo, hi);
+      }
+      nir_store_ssbo(&b, out, nir_imm_int(&b, 1), nir_imul_imm(&b, gid, 4),
+                     .write_mask = 1, .align_mul = 4);
+
+      agx_shader_part compiled = {};
+      agx_apple9_compute_profile profile = {};
+      const char *reason = nullptr;
+      ASSERT_TRUE(agx_compile_apple9_tiny(b.shader, &compiled, &profile, &reason))
+         << (reason ?: "");
+      sizes[mode] = compiled.info.main_size;
+      free(compiled.binary);
+      ralloc_free(b.shader);
+   }
+   EXPECT_EQ(sizes[1], sizes[0]);
 }

@@ -35,6 +35,7 @@ bool agx_apple9_texture_offset_mode(uint16_t mode, uint16_t *offset_mode);
 
 bool agx_nir_hoist_apple9_uniform_reads(nir_shader *shader);
 bool agx_nir_lower_apple9_math(nir_shader *shader);
+bool agx_nir_opt_apple9_unpack_norm(nir_shader *nir);
 bool agx_nir_opt_apple9_bounds(nir_shader *shader);
 bool agx_nir_lower_apple9_compute_derivatives(nir_shader *shader);
 bool agx_nir_lower_apple9_denorms(nir_shader *shader);

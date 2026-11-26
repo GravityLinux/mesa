@@ -696,6 +696,7 @@ agx_nir_lower_apple9_math(nir_shader *shader)
    bool progress = agx_nir_lower_apple9_subgroup_denorms(shader);
    progress |= nir_shader_alu_pass(shader, fold_saturating_conversion,
                                    nir_metadata_control_flow, NULL);
+   progress |= agx_nir_opt_apple9_unpack_norm(shader);
    progress |= nir_shader_lower_instructions(shader, math_filter, lower_math, NULL);
    /* Apple9 has ordinary multiply/add/FMA, but no modeled interpolation
     * instruction. Use NIR's precision-aware lowering for FP32 mix. */

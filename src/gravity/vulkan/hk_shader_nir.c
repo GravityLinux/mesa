@@ -3657,9 +3657,19 @@ hk_lower_nir(struct hk_device *dev, nir_shader *nir,
    do {
       progress = false;
       NIR_PASS(progress, nir, nir_opt_constant_folding);
-      NIR_PASS(progress, nir, nir_opt_algebraic);
       NIR_PASS(progress, nir, nir_opt_copy_prop);
-      NIR_PASS(progress, nir, nir_opt_dce);
+      if (progress)
+         NIR_PASS(_, nir, nir_opt_dce);
+      bool alg_progress = false;
+      /* Match exact 0-ULP normalized unpack divisions (u8/255, u16/65535,
+       * max(s8/127, -1), max(s16/32767, -1)) before the first algebraic pass
+       * lowers fdiv by a constant into an approximate reciprocal multiply. */
+      NIR_PASS(alg_progress, nir, agx_nir_opt_apple9_unpack_norm);
+      NIR_PASS(alg_progress, nir, nir_opt_algebraic);
+      if (alg_progress) {
+         NIR_PASS(_, nir, nir_opt_dce);
+         progress = true;
+      }
    } while (progress);
 
    /* Apple9 vectorizes before the buffer base and offset become one 64-bit
@@ -4775,6 +4785,10 @@ hk_nir_opts(nir_shader *nir, void *data)
                });
 
       NIR_PASS(progress, nir, nir_opt_phi_precision);
+      /* Match exact 0-ULP normalized unpack divisions (u8/255, u16/65535,
+       * max(s8/127, -1), max(s16/32767, -1)) before nir_opt_algebraic lowers
+       * fdiv by a constant to approximate reciprocal fmul. */
+      NIR_PASS(progress, nir, agx_nir_opt_apple9_unpack_norm);
       NIR_PASS(progress, nir, nir_opt_algebraic);
       NIR_PASS(progress, nir, nir_opt_constant_folding);
 
