@@ -961,9 +961,10 @@ main(int argc, char **argv)
       }
 
       /* Routing for hw_payload (256 B + 16 B child grid <= 1024 B):
-       * Single-parent, multi-parent up to 2^22, AND indirect (0x72000600,
-       * count_addr == 0) route Native OBJECT (Zero-CDM) with payload_gpu=0!
-       * IndirectCountEXT (count_addr != 0) & cond_render stay off for now. */
+       * Single-parent, multi-parent up to 2^22, indirect (0x72000600), AND
+       * IndirectCountEXT (count_addr != 0 via pre_gfx clamp + 0x72000600)
+       * route Native OBJECT with payload_gpu=0! Un-guarded cond_render stays
+       * emulated when cond_render_guard is absent. */
       cmd->state.gfx.shaders[MESA_SHADER_TASK] = t_rt;
       cmd->state.gfx.shaders[MESA_SHADER_MESH] = m_rt;
       cmd->state.gfx.shaders[MESA_SHADER_FRAGMENT] = f_rt;
@@ -980,7 +981,8 @@ main(int argc, char **argv)
       CHECK(hk_apple9_select_native_mesh_route(cmd, NULL, 0) ==
             HK_APPLE9_MESH_ROUTE_NATIVE);
       CHECK(hk_apple9_select_native_mesh_route(cmd, NULL, 0x1000) ==
-            HK_APPLE9_MESH_ROUTE_EMULATED);
+            HK_APPLE9_MESH_ROUTE_NATIVE);
+      CHECK(dev->mesh_heap == NULL);
       cmd->state.cond_render.active = true;
       CHECK(hk_apple9_select_native_mesh_route(cmd, g1, 0) ==
             HK_APPLE9_MESH_ROUTE_EMULATED);
@@ -1435,12 +1437,17 @@ main(int argc, char **argv)
                 HK_APPLE9_MESH_ROUTE_NATIVE);
           CHECK(hk_apple9_select_native_mesh_route(cmd, NULL, 0) ==
                 HK_APPLE9_MESH_ROUTE_NATIVE);
-          /* G9: Conditional rendering now routes natively on guarded OBJECT. */
+          CHECK(hk_apple9_select_native_mesh_route(cmd, NULL, 0x1000) ==
+                HK_APPLE9_MESH_ROUTE_NATIVE);
+          /* G9: Conditional rendering now routes natively on guarded OBJECT
+           * for direct, indirect, AND IndirectCountEXT. */
           cmd->state.cond_render.active = true;
           cmd->state.cond_render.predicate = 0x90000;
           CHECK(hk_apple9_select_native_mesh_route(cmd, g8, 0) ==
                 HK_APPLE9_MESH_ROUTE_NATIVE);
           CHECK(hk_apple9_select_native_mesh_route(cmd, NULL, 0) ==
+                HK_APPLE9_MESH_ROUTE_NATIVE);
+          CHECK(hk_apple9_select_native_mesh_route(cmd, NULL, 0x1000) ==
                 HK_APPLE9_MESH_ROUTE_NATIVE);
           cmd->state.cond_render.active = false;
           /* G10: Mesh primitives generated + task/mesh/clip/fs stats stay native. */
@@ -1452,6 +1459,8 @@ main(int argc, char **argv)
              VK_QUERY_PIPELINE_STATISTIC_CLIPPING_PRIMITIVES_BIT |
              VK_QUERY_PIPELINE_STATISTIC_FRAGMENT_SHADER_INVOCATIONS_BIT;
           CHECK(hk_apple9_select_native_mesh_route(cmd, g8, 0) ==
+                HK_APPLE9_MESH_ROUTE_NATIVE);
+          CHECK(hk_apple9_select_native_mesh_route(cmd, NULL, 0x1000) ==
                 HK_APPLE9_MESH_ROUTE_NATIVE);
           cmd->state.gfx.descriptors.root.draw.pipeline_stats_flags =
              VK_QUERY_PIPELINE_STATISTIC_GEOMETRY_SHADER_INVOCATIONS_BIT;
@@ -1467,6 +1476,211 @@ main(int argc, char **argv)
           dev->vk.enabled_features.conditionalRendering = false;
           dev->vk.enabled_features.meshShaderQueries = false;
           dev->vk.enabled_features.pipelineStatisticsQuery = false;
+       }
+
+       /* GPL fast_lib pre-raster library (vk_pipeline_flags_init strips
+        * LIBRARY_BIT from state->pipeline_flags, leaving ds/cal/cb/ms == NULL)
+        * + standalone FS library reading perprimitiveEXT (VAR0) via flat
+        * companion leaf, plus interpolation-group mismatch fail-closed check. */
+       {
+          nir_builder mb = nir_builder_init_simple_shader(
+             MESA_SHADER_MESH, &apple9_nir_options, "gpl_prim_mesh");
+          mb.shader->info.workgroup_size[0] = 4;
+          mb.shader->info.workgroup_size[1] = 1;
+          mb.shader->info.workgroup_size[2] = 1;
+          mb.shader->info.mesh.primitive_type = MESA_PRIM_TRIANGLES;
+          mb.shader->info.mesh.max_vertices_out = 4;
+          mb.shader->info.mesh.max_primitives_out = 2;
+          nir_set_vertex_and_primitive_count(&mb, nir_imm_int(&mb, 4),
+                                             nir_imm_int(&mb, 2),
+                                             nir_imm_int(&mb, 0));
+          nir_def *lane = nir_load_local_invocation_index(&mb);
+          nir_store_per_vertex_output(
+             &mb, nir_imm_vec4(&mb, 0.0f, 0.0f, 0.0f, 1.0f), lane,
+             nir_imm_int(&mb, 0), .write_mask = 0xf,
+             .src_type = nir_type_float32,
+             .io_semantics = {.location = VARYING_SLOT_POS, .num_slots = 1});
+          nir_store_per_vertex_output(
+             &mb, nir_imm_vec4(&mb, 1.0f, 0.0f, 0.0f, 1.0f), lane,
+             nir_imm_int(&mb, 0), .write_mask = 0xf,
+             .src_type = nir_type_float32,
+             .io_semantics = {.location = VARYING_SLOT_VAR1, .num_slots = 1});
+          nir_push_if(&mb, nir_ult_imm(&mb, lane, 2));
+          nir_store_per_primitive_output(
+             &mb, nir_imm_ivec3(&mb, 0, 1, 2), lane, nir_imm_int(&mb, 0),
+             .write_mask = 0x7, .src_type = nir_type_uint32,
+             .io_semantics = {.location = VARYING_SLOT_PRIMITIVE_INDICES,
+                              .num_slots = 1});
+          nir_store_per_primitive_output(
+             &mb, nir_imm_vec4(&mb, 0.0f, 0.0f, 1.0f, 1.0f), lane,
+             nir_imm_int(&mb, 0), .write_mask = 0xf,
+             .src_type = nir_type_float32,
+             .io_semantics = {.location = VARYING_SLOT_VAR0, .num_slots = 1});
+          nir_pop_if(&mb, NULL);
+          mb.shader->info.outputs_written =
+             VARYING_BIT_POS | VARYING_BIT_VAR(0) | VARYING_BIT_VAR(1) |
+             VARYING_BIT_PRIMITIVE_INDICES;
+          mb.shader->info.per_primitive_outputs =
+             VARYING_BIT_VAR(0) | VARYING_BIT_PRIMITIVE_INDICES;
+          mb.shader->info.io_lowered = true;
+
+          nir_builder fb = nir_builder_init_simple_shader(
+             MESA_SHADER_FRAGMENT, &apple9_nir_options, "gpl_prim_fs");
+          nir_def *pcol = nir_load_per_primitive_input(
+             &fb, 4, 32, nir_imm_int(&fb, 0), .dest_type = nir_type_float32,
+             .io_semantics = {.location = VARYING_SLOT_VAR0, .num_slots = 1});
+          nir_store_output(
+             &fb, pcol, nir_imm_int(&fb, 0), .write_mask = 0xf,
+             .src_type = nir_type_float32,
+             .io_semantics = {.location = FRAG_RESULT_DATA0, .num_slots = 1});
+          fb.shader->info.inputs_read = VARYING_BIT_VAR(0);
+          fb.shader->info.outputs_written = BITFIELD64_BIT(FRAG_RESULT_DATA0);
+          fb.shader->info.io_lowered = true;
+          fb.shader->info.internal = false;
+
+          nir_builder fb_bad = nir_builder_init_simple_shader(
+             MESA_SHADER_FRAGMENT, &apple9_nir_options, "gpl_flat_mismatch_fs");
+          nir_def *flat_v1 = nir_load_input(
+             &fb_bad, 4, 32, nir_imm_int(&fb_bad, 0),
+             .dest_type = nir_type_float32,
+             .io_semantics = {.location = VARYING_SLOT_VAR1, .num_slots = 1});
+          nir_store_output(
+             &fb_bad, flat_v1, nir_imm_int(&fb_bad, 0), .write_mask = 0xf,
+             .src_type = nir_type_float32,
+             .io_semantics = {.location = FRAG_RESULT_DATA0, .num_slots = 1});
+          fb_bad.shader->info.inputs_read = VARYING_BIT_VAR(1);
+          fb_bad.shader->info.outputs_written = BITFIELD64_BIT(FRAG_RESULT_DATA0);
+          fb_bad.shader->info.io_lowered = true;
+          fb_bad.shader->info.internal = false;
+
+          const struct vk_rasterization_state rs_fill = {
+             .polygon_mode = VK_POLYGON_MODE_FILL,
+          };
+          const struct vk_render_pass_state rp = {
+             .color_attachment_count = 1,
+             .color_attachment_formats = {VK_FORMAT_R8G8B8A8_UNORM},
+          };
+          const struct vk_color_blend_state cb = {
+             .attachment_count = 1,
+             .color_write_enables = 1,
+             .attachments = {{.write_mask = 15}},
+          };
+          const struct vk_graphics_pipeline_state prerast_state = {
+             .rs = &rs_fill,
+          };
+          const struct vk_graphics_pipeline_state fs_state = {
+             .rp = &rp,
+             .cb = &cb,
+          };
+          struct vk_shader_compile_info m_info = {
+             .stage = MESA_SHADER_MESH,
+             .nir = mb.shader,
+             .robustness = &vk_robustness_disabled,
+          };
+          struct vk_shader_compile_info f_info = {
+             .stage = MESA_SHADER_FRAGMENT,
+             .nir = fb.shader,
+             .robustness = &vk_robustness_disabled,
+          };
+          struct vk_shader_compile_info f_bad_info = {
+             .stage = MESA_SHADER_FRAGMENT,
+             .nir = fb_bad.shader,
+             .robustness = &vk_robustness_disabled,
+          };
+          struct vk_shader *m_vk = NULL, *f_vk = NULL, *f_bad_vk = NULL;
+          CHECK(hk_apple9_compile_graphics(dev, 1, &m_info, &prerast_state,
+                                           NULL, NULL, NULL, &m_vk) == VK_SUCCESS);
+          CHECK(hk_apple9_compile_graphics(dev, 1, &f_info, &fs_state,
+                                           NULL, NULL, NULL, &f_vk) == VK_SUCCESS);
+          CHECK(hk_apple9_compile_graphics(dev, 1, &f_bad_info, &fs_state,
+                                           NULL, NULL, NULL, &f_bad_vk) == VK_SUCCESS);
+          struct hk_api_shader *m_gpl = container_of(m_vk, struct hk_api_shader, vk);
+          struct hk_api_shader *f_gpl = container_of(f_vk, struct hk_api_shader, vk);
+          struct hk_api_shader *f_bad = container_of(f_bad_vk, struct hk_api_shader, vk);
+          CHECK(hk_api_shader_native(m_gpl) &&
+                hk_api_shader_native(m_gpl)->apple9_native_decoupled);
+          CHECK(f_gpl->variants[0].info.fs.reads_emulated_primitive_inputs);
+          CHECK(f_gpl->apple9_fs_native_per_vertex &&
+                !f_gpl->apple9_fs_native_per_vertex->variants[0].info.fs.reads_emulated_primitive_inputs);
+          cmd->state.gfx.shaders[MESA_SHADER_TASK] = NULL;
+          cmd->state.gfx.shaders[MESA_SHADER_MESH] = m_gpl;
+          cmd->state.gfx.shaders[MESA_SHADER_FRAGMENT] = f_gpl;
+          const uint32_t g1[3] = {1, 1, 1};
+          CHECK(hk_apple9_select_native_mesh_route(cmd, g1, 0) ==
+                HK_APPLE9_MESH_ROUTE_NATIVE);
+          cmd->state.gfx.shaders[MESA_SHADER_FRAGMENT] = f_bad;
+          CHECK(hk_apple9_select_native_mesh_route(cmd, g1, 0) ==
+                HK_APPLE9_MESH_ROUTE_EMULATED);
+          hk_api_shader_destroy(&dev->vk, &f_bad->vk, NULL);
+          hk_api_shader_destroy(&dev->vk, &f_gpl->vk, NULL);
+          hk_api_shader_destroy(&dev->vk, &m_gpl->vk, NULL);
+       }
+
+       /* Monolithic taskless mesh with unreachable load_task_payload
+        * (misc.payload_not_accessed) strips payload and compiles natively. */
+       {
+          nir_builder mb = nir_builder_init_simple_shader(
+             MESA_SHADER_MESH, &apple9_nir_options, "payload_not_accessed");
+          mb.shader->info.workgroup_size[0] = 1;
+          mb.shader->info.workgroup_size[1] = 1;
+          mb.shader->info.workgroup_size[2] = 1;
+          mb.shader->info.mesh.primitive_type = MESA_PRIM_TRIANGLES;
+          mb.shader->info.mesh.max_vertices_out = 3;
+          mb.shader->info.mesh.max_primitives_out = 1;
+          mb.shader->info.task_payload_size = 4;
+          nir_def *pv = nir_load_task_payload(&mb, 1, 32, nir_imm_int(&mb, 0),
+                                              .align_mul = 4);
+          nir_set_vertex_and_primitive_count(&mb, nir_imm_int(&mb, 3),
+                                             nir_imm_int(&mb, 1),
+                                             nir_imm_int(&mb, 0));
+          for (unsigned v = 0; v < 3; ++v) {
+             nir_store_per_vertex_output(
+                &mb, nir_vec4(&mb, pv, nir_imm_float(&mb, 0.0f),
+                              nir_imm_float(&mb, 0.0f), nir_imm_float(&mb, 1.0f)),
+                nir_imm_int(&mb, v), nir_imm_int(&mb, 0), .write_mask = 0xf,
+                .src_type = nir_type_float32,
+                .io_semantics = {.location = VARYING_SLOT_POS, .num_slots = 1});
+          }
+          nir_store_per_primitive_output(
+             &mb, nir_imm_ivec3(&mb, 0, 1, 2), nir_imm_int(&mb, 0),
+             nir_imm_int(&mb, 0), .write_mask = 0x7, .src_type = nir_type_uint32,
+             .io_semantics = {.location = VARYING_SLOT_PRIMITIVE_INDICES,
+                              .num_slots = 1});
+          mb.shader->info.outputs_written =
+             VARYING_BIT_POS | VARYING_BIT_PRIMITIVE_INDICES;
+          mb.shader->info.per_primitive_outputs = VARYING_BIT_PRIMITIVE_INDICES;
+          mb.shader->info.io_lowered = true;
+
+          const struct vk_render_pass_state rp = {
+             .color_attachment_count = 1,
+             .color_attachment_formats = {VK_FORMAT_R8G8B8A8_UNORM},
+          };
+          const struct vk_color_blend_state cb = {
+             .attachment_count = 1,
+             .color_write_enables = 1,
+             .attachments = {{.write_mask = 15}},
+          };
+          const struct vk_graphics_pipeline_state st = {.rp = &rp, .cb = &cb};
+          struct vk_shader_compile_info infos[2] = {
+             {.stage = MESA_SHADER_MESH, .nir = mb.shader,
+              .robustness = &vk_robustness_disabled},
+             {.stage = MESA_SHADER_FRAGMENT, .nir = make_fs_nir(),
+              .robustness = &vk_robustness_disabled},
+          };
+          struct vk_shader *out[2] = {0};
+          CHECK(hk_apple9_compile_graphics(dev, 2, infos, &st, NULL, NULL, NULL,
+                                           out) == VK_SUCCESS);
+          struct hk_api_shader *m_pna = container_of(out[0], struct hk_api_shader, vk);
+          struct hk_api_shader *f_pna = container_of(out[1], struct hk_api_shader, vk);
+          CHECK(hk_api_shader_native(m_pna) != NULL);
+          cmd->state.gfx.shaders[MESA_SHADER_TASK] = NULL;
+          cmd->state.gfx.shaders[MESA_SHADER_MESH] = m_pna;
+          cmd->state.gfx.shaders[MESA_SHADER_FRAGMENT] = f_pna;
+          const uint32_t g1[3] = {1, 1, 1};
+          CHECK(hk_apple9_select_native_mesh_route(cmd, g1, 0) ==
+                HK_APPLE9_MESH_ROUTE_NATIVE);
+          hk_api_shader_destroy(&dev->vk, &f_pna->vk, NULL);
+          hk_api_shader_destroy(&dev->vk, &m_pna->vk, NULL);
        }
     }
 

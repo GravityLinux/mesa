@@ -1616,6 +1616,37 @@ hk_apple9_native_object_check(struct hk_device *dev, nir_shader *task,
    return VK_SUCCESS;
 }
 
+static bool
+hk_strip_unused_task_payload_intr(nir_builder *b, nir_intrinsic_instr *intr,
+                                  void *data)
+{
+   if (intr->intrinsic == nir_intrinsic_load_task_payload) {
+      b->cursor = nir_before_instr(&intr->instr);
+      nir_def_replace(&intr->def,
+                      nir_undef(b, intr->def.num_components, intr->def.bit_size));
+      return true;
+   }
+   if (intr->intrinsic == nir_intrinsic_barrier) {
+      nir_variable_mode modes = nir_intrinsic_memory_modes(intr);
+      if (modes & nir_var_mem_task_payload) {
+         nir_intrinsic_set_memory_modes(intr, modes & ~nir_var_mem_task_payload);
+         return true;
+      }
+   }
+   return false;
+}
+
+static void
+hk_strip_unused_task_payload(nir_shader *nir)
+{
+   if (nir->info.stage != MESA_SHADER_MESH || !nir->info.task_payload_size)
+      return;
+   nir_shader_intrinsics_pass(nir, hk_strip_unused_task_payload_intr,
+                              nir_metadata_control_flow, NULL);
+   nir_remove_dead_variables(nir, nir_var_mem_task_payload, NULL);
+   nir->info.task_payload_size = 0;
+}
+
 /* Native incompatibility is a capability result, not a Vulkan error. Run the
  * actual lowering on a clone: some rejection sites occur after NIR mutation.
  * This runs at pipeline/library/shader creation even when final compilation
@@ -1637,6 +1668,8 @@ hk_apple9_native_mesh_check_info(nir_shader *nir,
    nir_shader *probe = nir_shader_clone(NULL, nir);
    if (!probe)
       return VK_ERROR_OUT_OF_HOST_MEMORY;
+   if (key->native_strip_task_payload)
+      hk_strip_unused_task_payload(probe);
    if (key->is_multiview && !key->native_stage_generated &&
        !hk_apple9_lower_native_mesh_multiview(probe)) {
       if (reason)
@@ -1678,6 +1711,8 @@ hk_apple9_compile_native_mesh_program(
    struct agx_shader_part *out, struct agx_apple9_mesh_body_info *info,
    const char **reason)
 {
+   if (key->native_strip_task_payload)
+      hk_strip_unused_task_payload(nir);
    if (key->is_multiview && !key->native_stage_generated) {
       if (!hk_apple9_native_mesh_enabled() ||
           !hk_apple9_lower_native_mesh_multiview(nir)) {
@@ -2296,15 +2331,6 @@ hk_apple9_graphics_key(struct hk_apple9_graphics_key *key,
    }
 }
 
-void
-hk_apple9_graphics_key_device(struct hk_apple9_graphics_key *key,
-                              const struct vk_graphics_pipeline_state *state,
-                              const struct hk_physical_device *pdev)
-{
-   (void)pdev;
-   hk_apple9_graphics_key(key, state);
-}
-
 static bool
 hk_apple9_fs_uses_per_vertex_or_bary(const nir_shader *fs)
 {
@@ -2316,6 +2342,25 @@ hk_apple9_fs_uses_per_vertex_or_bary(const nir_shader *fs)
             nir_intrinsic_op op = nir_instr_as_intrinsic(instr)->intrinsic;
             if (op == nir_intrinsic_load_input_vertex ||
                 hk_is_barycentric_coord(op))
+               return true;
+         }
+      }
+   }
+   return false;
+}
+
+static bool
+hk_apple9_fs_uses_per_primitive_var(const nir_shader *fs)
+{
+   nir_foreach_function_impl(impl, fs) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic == nir_intrinsic_load_per_primitive_input &&
+                hk_mesh_varying_in_memory(
+                   nir_intrinsic_io_semantics(intr).location))
                return true;
          }
       }
@@ -2459,7 +2504,7 @@ hk_apple9_compile_graphics_path(struct hk_device *dev, uint32_t count,
    if (key_in)
       key = *key_in;
    else
-      hk_apple9_graphics_key_device(&key, state, hk_device_physical(dev));
+      hk_apple9_graphics_key(&key, state);
    struct agx_apple9_varying_layout varyings = {0};
    struct agx_apple9_mesh_layout native_mesh_layout = {0};
    bool have_native_mesh_layout = false;
@@ -2494,6 +2539,21 @@ hk_apple9_compile_graphics_path(struct hk_device *dev, uint32_t count,
          if (infos[i].stage == MESA_SHADER_MESH)
             has_native_mesh_stage = true;
       }
+   }
+   /* For standalone fragment libraries / shader objects reading per-vertex,
+    * barycentric, or per-primitive mesh inputs, retain a native companion leaf
+    * before lowering per-primitive inputs to emulated DRAM or per-vertex inputs
+    * to flat copies. */
+   if (count == 1 && infos[0].stage == MESA_SHADER_FRAGMENT && !native_mesh &&
+       !infos[0].nir->info.internal &&
+       (hk_apple9_fs_uses_per_vertex_or_bary(infos[0].nir) ||
+        hk_apple9_fs_uses_per_primitive_var(infos[0].nir))) {
+      native_pv_nir = nir_shader_clone(NULL, infos[0].nir);
+      if (!native_pv_nir) {
+         result = vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+         goto done;
+      }
+      hk_apple9_lower_primitive_fs(native_pv_nir, true);
    }
    bool fs_lowered_emulated_prim = false;
    for (unsigned i = 0; i < count; ++i) {
@@ -2539,21 +2599,13 @@ hk_apple9_compile_graphics_path(struct hk_device *dev, uint32_t count,
          else if (infos[i].stage == MESA_SHADER_FRAGMENT)
             fs_nir = infos[i].nir;
       }
-      if (fs_nir && !pre_nir && !stage_nir[MESA_SHADER_GEOMETRY] &&
-          !stage_nir[MESA_SHADER_TESS_EVAL] && !native_mesh &&
-          !fs_nir->info.internal &&
-          hk_apple9_fs_uses_per_vertex_or_bary(fs_nir)) {
-         native_pv_nir = nir_shader_clone(NULL, fs_nir);
-         if (!native_pv_nir) {
-            result = vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
-            goto done;
-         }
-      }
-      if (fs_nir && !stage_nir[MESA_SHADER_GEOMETRY] && !native_mesh &&
-          hk_apple9_lower_per_vertex_copies(
-             fs_nir, pre_nir ? pre_nir->info.outputs_written : 0, &per_vertex)) {
+      bool lowered_pv =
+         fs_nir && !stage_nir[MESA_SHADER_GEOMETRY] && !native_mesh &&
+         hk_apple9_lower_per_vertex_copies(
+            fs_nir, pre_nir ? pre_nir->info.outputs_written : 0, &per_vertex);
+      if (lowered_pv) {
          copies_from_gs = !pre_nir || pre_nir->info.stage != MESA_SHADER_MESH;
-      } else if (native_pv_nir) {
+      } else if (!fs_lowered_emulated_prim && native_pv_nir) {
          ralloc_free(native_pv_nir);
          native_pv_nir = NULL;
       }
@@ -3359,8 +3411,7 @@ hk_apple9_compile_graphics_path(struct hk_device *dev, uint32_t count,
                   hk_nir_push_constant_mask(native_pv_nir);
                pv_shader->info.set_count = shader->info.set_count;
                pv_shader->info.apple9_render_targets = key.targets;
-               pv_shader->info.fs.reads_emulated_primitive_inputs =
-                  fs_lowered_emulated_prim;
+               pv_shader->info.fs.reads_emulated_primitive_inputs = false;
                const uint64_t pv_flat =
                   native_pv_nir->info.inputs_read &
                   ~(native_pv_nir->info.perspective_varyings |
@@ -3535,7 +3586,7 @@ hk_apple9_compile_graphics_mode(struct hk_device *dev, uint32_t count,
    if (key_in) {
       key = *key_in;
    } else {
-      hk_apple9_graphics_key_device(&key, state, hk_device_physical(dev));
+      hk_apple9_graphics_key(&key, state);
       key.native_cond_render = dev->vk.enabled_features.conditionalRendering;
       key.native_mesh_queries =
          dev->vk.enabled_features.meshShaderQueries ||
@@ -3620,8 +3671,14 @@ hk_apple9_compile_graphics_mode(struct hk_device *dev, uint32_t count,
    bool native = false;
    bool bridge_fallback = false;
    bool native_decoupled = false;
+   /* vk_pipeline_flags_init() filters VK_PIPELINE_CREATE_2_LIBRARY_BIT_KHR out
+    * of state->pipeline_flags; detect GPL pre-raster libraries directly by the
+    * absence of fragment/output-interface state alongside !fs_nir. */
+   const bool gpl_prerast_lib =
+      state && !fs_nir && !state->ds && !state->cal && !state->cb && !state->ms;
    const bool standalone_mesh_stage =
-      key.is_library || (!state && (!task || !mesh || !fs_nir));
+      key.is_library || gpl_prerast_lib ||
+      (!state && (!task || !mesh || !fs_nir));
    if (standalone_mesh_stage && !fs_nir && mesh &&
        mesh->info.clip_distance_array_size)
       key.fs_reads_clip_distance = true;
@@ -3725,9 +3782,15 @@ hk_apple9_compile_graphics_mode(struct hk_device *dev, uint32_t count,
             }
          }
       } else {
+         if (mesh->info.task_payload_size > 0 &&
+             (!standalone ||
+              (mesh_flags & VK_SHADER_CREATE_NO_TASK_SHADER_BIT_EXT)))
+            key.native_strip_task_payload = true;
          result = hk_apple9_native_mesh_check(mesh, &key, &native, &reason);
          if (result == VK_SUCCESS && native && standalone)
             native_decoupled = true;
+         else if (!native)
+            key.native_strip_task_payload = false;
       }
    } else if (gs && vs && !mesh && !task && !tess && !per_vertex &&
             hk_apple9_native_gs_enabled() &&
@@ -4015,7 +4078,7 @@ hk_apple9_compile_internal_gs(struct hk_device *dev, nir_shader *nir,
       .robustness = &rs,
    };
    struct hk_apple9_graphics_key key;
-   hk_apple9_graphics_key_device(&key, NULL, hk_device_physical(dev));
+   hk_apple9_graphics_key(&key, NULL);
    /* The SW-VS/SW-TES feeding a passthrough GS already applied clip-space
     * depth mapping; passthrough GS forwards scalarized POS untouched. */
    key.clip_negative_one_to_one = false;

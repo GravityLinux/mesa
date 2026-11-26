@@ -491,7 +491,7 @@ hk_hash_graphics_state(struct vk_physical_device *device,
    struct hk_physical_device *pdev = container_of(device, struct hk_physical_device, vk);
    if (state) {
       struct hk_apple9_graphics_key key;
-      hk_apple9_graphics_key_device(&key, state, pdev);
+      hk_apple9_graphics_key(&key, state);
       _mesa_blake3_update(&blake3_ctx, &key, sizeof(key));
    }
 
@@ -507,6 +507,10 @@ hk_hash_graphics_state(struct vk_physical_device *device,
 
    if ((stages & (VK_SHADER_STAGE_TASK_BIT_EXT | VK_SHADER_STAGE_MESH_BIT_EXT)) &&
        hk_apple9_native_mesh_available(pdev)) {
+      const bool gpl_prerast_lib =
+         state && !state->ds && !state->cal && !state->cb && !state->ms;
+      _mesa_blake3_update(&blake3_ctx, &gpl_prerast_lib,
+                          sizeof(gpl_prerast_lib));
       hk_hash_apple9_native_mesh_abi(&blake3_ctx);
       hk_hash_apple9_native_object_cap(&blake3_ctx, pdev);
    }
@@ -763,7 +767,7 @@ hk_deserialize_shader(struct hk_device *dev, struct blob_reader *blob,
 }
 
 /* Version the container independently of the hardware programs it owns. */
-#define HK_SHADER_CONTAINER_VERSION 0x484b001au
+#define HK_SHADER_CONTAINER_VERSION 0x484b001bu
 
 static VkResult
 hk_deserialize_api_shader_inner(struct vk_device *vk_dev, struct blob_reader *blob,

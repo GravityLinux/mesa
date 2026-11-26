@@ -174,7 +174,3 @@ VkResult hk_apple9_compile_graphics(
 nir_shader *hk_apple9_null_fs_nir(bool sample_mask);
 void hk_apple9_graphics_key(struct hk_apple9_graphics_key *key,
                             const struct vk_graphics_pipeline_state *state);
-void hk_apple9_graphics_key_device(
-   struct hk_apple9_graphics_key *key,
-   const struct vk_graphics_pipeline_state *state,
-   const struct hk_physical_device *pdev);

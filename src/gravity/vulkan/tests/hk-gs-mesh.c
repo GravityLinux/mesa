@@ -1394,7 +1394,7 @@ test_fused_zero_pregfx_recording(bool expect_native)
    setup_mock_device(dev, pdev);
 
    struct hk_apple9_graphics_key base_key = {0};
-   hk_apple9_graphics_key_device(&base_key, NULL, pdev);
+   hk_apple9_graphics_key(&base_key, NULL);
    base_key.vertex.use_prolog = false;
    base_key.vertex.buffer_descriptor_ubo = HK_APPLE9_VERTEX_BUFFERS_BINDING;
    base_key.vertex.draw_params_ubo = HK_APPLE9_DRAW_PARAMS_BINDING;

@@ -883,6 +883,8 @@ struct hk_apple9_graphics_key {
    bool native_cond_render;
    /* Native OBJECT/MESH instrument guarded query counters from root.draw.native_mesh_queries. */
    bool native_mesh_queries;
+   /* Monolithic taskless mesh with unreachable taskPayloadSharedEXT loads. */
+   bool native_strip_task_payload;
    /* Generated mesh NIR from an API GS/TES stage (already guarded / own draw ABI). */
    bool native_stage_generated;
    /* Zero-PREGFX fused VS + GS -> native MESH realization. */

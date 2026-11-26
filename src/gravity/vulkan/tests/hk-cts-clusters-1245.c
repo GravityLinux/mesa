@@ -582,7 +582,7 @@ test_no_position_gs_polygon_points_rejected(struct hk_device *dev)
       .robustness = &vk_robustness_disabled,
    };
    struct hk_apple9_graphics_key key;
-   hk_apple9_graphics_key_device(&key, NULL, hk_device_physical(dev));
+   hk_apple9_graphics_key(&key, NULL);
    key.may_polygon_points = true;
    struct vk_shader *out = NULL;
    CHECK(hk_apple9_compile_graphics(dev, 1, &info, NULL, &key, NULL, NULL,

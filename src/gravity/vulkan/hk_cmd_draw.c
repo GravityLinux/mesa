@@ -2596,7 +2596,7 @@ hk_apple9_native_mesh_state_eligible(struct hk_cmd_buffer *cmd,
                                   !gfx->shaders[MESA_SHADER_TASK];
    bool allow_object_cond_render = gfx->shaders[MESA_SHADER_TASK] &&
                                    hk_apple9_native_object_available_device(dev);
-   bool allow_object_indirect = !count_addr && allow_object_cond_render;
+   bool allow_object_indirect = allow_object_cond_render;
    if (!hk_apple9_native_mesh_available_device(dev) ||
        (direct ? (count_addr ||
                   !(gfx->shaders[MESA_SHADER_TASK]
@@ -2664,6 +2664,16 @@ hk_apple9_native_mesh_fs_compatible(const struct hk_api_shader *mesh,
         f->b.info.apple9_varyings.mask[VARYING_SLOT_CLIP_DIST1]) &&
        !main->info.apple9_native.clip_linked)
       return false;
+   const uint64_t fs_flat =
+      f->info.fs.interp.flat | VARYING_BIT_PRIMITIVE_ID | VARYING_BIT_VIEWPORT;
+   const uint64_t fs_linear = f->info.fs.interp.linear & ~fs_flat;
+   for (unsigned s = 0; s < ARRAY_SIZE(main->b.info.apple9_varyings.mask); ++s) {
+      if ((main->b.info.apple9_varyings.mask[s] &
+           f->b.info.apple9_varyings.mask[s]) &&
+          main->b.info.apple9_varyings.group[s] !=
+             agx_apple9_varying_group(fs_flat, fs_linear, s))
+         return false;
+   }
    return true;
 }
 
@@ -2823,9 +2833,11 @@ hk_apple9_native_mesh_leaves_eligible(struct hk_cmd_buffer *cmd,
          }
       } else {
          /* Native 6-word VDM indirect OBJECT+MESH (0x72000600) has unknown
-          * parent group counts on the CPU: require !count_addr, wrap-safe
-          * output ring, and hardware per-parent payload when payload is used. */
-         if (count_addr || ring_max != UINT64_MAX ||
+          * parent group counts on the CPU: require a wrap-safe output ring and
+          * hardware per-parent payload when payload is used. Indirect-count
+          * draws clamp inactive/out-of-range grids to {0, 0, 0} via
+          * libagx_mesh_indirect_native in pre_gfx before 0x72000600. */
+         if (ring_max != UINT64_MAX ||
              (uses_payload &&
               (!t->info.apple9_native.key.hw_payload ||
                payload_alloc_B > AGX_NATIVE_OBJECT_MP_PAYLOAD_BYTES ||
@@ -3118,8 +3130,23 @@ hk_apple9_draw_mesh(struct hk_cmd_buffer *cmd, uint32_t draw_id,
             struct hk_shader *t = hk_only_variant(native_task_api);
             if (native_object) {
                if (!direct) {
-                  hk_apple9_draw_native_object_indirect(cmd, draw_id, grid_addr,
-                                                        0);
+                  uint64_t indirect_grid = grid_addr;
+                  if (count_addr) {
+                     indirect_grid =
+                        hk_pool_alloc(cmd, 3 * sizeof(uint32_t), 4).gpu;
+                     if (!indirect_grid)
+                        return;
+                     libagx_mesh_indirect_native(
+                        cmd, agx_1d(1), AGX_BARRIER_ALL | AGX_PREGFX,
+                        indirect_grid, grid_addr, count_addr, draw_id,
+                        AGX_NATIVE_OBJECT_MAX_GROUPS);
+                     struct hk_cs *cs = hk_cmd_buffer_get_cs(cmd, false);
+                     if (!cs)
+                        return;
+                     cs->pre_raster_reads |= HK_READS_INTERNAL;
+                  }
+                  hk_apple9_draw_native_object_indirect(cmd, draw_id,
+                                                        indirect_grid, 0);
                   continue;
                }
                uint64_t grid =
