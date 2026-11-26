@@ -175,35 +175,55 @@ routes(struct hk_cmd_buffer *cmd)
    FALLBACK(gfx->render.tilebuffer.nr_samples, 8);
    gfx->render.tilebuffer.nr_samples = 0;
    FALLBACK(gfx->xfb_enabled, true);
+   /* G12: Software culling physically compacts surviving primitives before
+    * index publication, so wireframe line mode and conservative rasterization
+    * now stay native (no degenerate triangles). */
    nm->variants[HK_MESH_VARIANT_MAIN].info.apple9_native.primitive_broadcast =
       VARYING_BIT_CULL_PRIMITIVE;
-   FALLBACK(dyn->rs.polygon_mode, VK_POLYGON_MODE_LINE);
-   FALLBACK(dyn->rs.conservative_mode,
-            VK_CONSERVATIVE_RASTERIZATION_MODE_OVERESTIMATE_EXT);
-   /* CullDistance alone also removes a whole triangle with degenerate
-    * indices. A cached native pair must fall back under conservative raster
-    * or wireframe line mode. */
+   dyn->rs.polygon_mode = VK_POLYGON_MODE_LINE;
+   CHECK(hk_apple9_use_native_mesh(cmd, direct, 0));
+   dyn->rs.polygon_mode = VK_POLYGON_MODE_FILL;
+   dyn->rs.conservative_mode =
+      VK_CONSERVATIVE_RASTERIZATION_MODE_OVERESTIMATE_EXT;
+   CHECK(hk_apple9_use_native_mesh(cmd, direct, 0));
    nm->variants[HK_MESH_VARIANT_MAIN].info.apple9_native.primitive_broadcast = 0;
    nm->variants[HK_MESH_VARIANT_MAIN].info.apple9_native.cull_distances = 2;
-   FALLBACK(dyn->rs.polygon_mode, VK_POLYGON_MODE_LINE);
-   FALLBACK(dyn->rs.conservative_mode,
-            VK_CONSERVATIVE_RASTERIZATION_MODE_OVERESTIMATE_EXT);
-   FALLBACK(dyn->rs.conservative_mode,
-            VK_CONSERVATIVE_RASTERIZATION_MODE_UNDERESTIMATE_EXT);
-   gfx->shaders[MESA_SHADER_MESH] = nm;
-   gfx->shaders[MESA_SHADER_FRAGMENT] = nf;
-   FALLBACK(dyn->rs.conservative_mode,
-            VK_CONSERVATIVE_RASTERIZATION_MODE_OVERESTIMATE_EXT);
-   gfx->shaders[MESA_SHADER_MESH] = mesh;
-   gfx->shaders[MESA_SHADER_FRAGMENT] = fs;
+   dyn->rs.polygon_mode = VK_POLYGON_MODE_LINE;
+   CHECK(hk_apple9_use_native_mesh(cmd, direct, 0));
+   dyn->rs.polygon_mode = VK_POLYGON_MODE_FILL;
+   dyn->rs.conservative_mode =
+      VK_CONSERVATIVE_RASTERIZATION_MODE_UNDERESTIMATE_EXT;
+   CHECK(hk_apple9_use_native_mesh(cmd, direct, 0));
    nm->variants[HK_MESH_VARIANT_MAIN].info.apple9_native.cull_distances = 0;
    nm->variants[HK_MESH_VARIANT_MAIN].info.apple9_native.cull_primitive = true;
-   FALLBACK(dyn->rs.polygon_mode, VK_POLYGON_MODE_LINE);
-   FALLBACK(dyn->rs.conservative_mode,
-            VK_CONSERVATIVE_RASTERIZATION_MODE_OVERESTIMATE_EXT);
-   FALLBACK(dyn->rs.conservative_mode,
-            VK_CONSERVATIVE_RASTERIZATION_MODE_UNDERESTIMATE_EXT);
+   dyn->rs.polygon_mode = VK_POLYGON_MODE_LINE;
+   CHECK(hk_apple9_use_native_mesh(cmd, direct, 0));
+   dyn->rs.polygon_mode = VK_POLYGON_MODE_FILL;
+   dyn->rs.conservative_mode =
+      VK_CONSERVATIVE_RASTERIZATION_MODE_OVERESTIMATE_EXT;
+   CHECK(hk_apple9_use_native_mesh(cmd, direct, 0));
+   dyn->rs.conservative_mode =
+      VK_CONSERVATIVE_RASTERIZATION_MODE_DISABLED_EXT;
    nm->variants[HK_MESH_VARIANT_MAIN].info.apple9_native.cull_primitive = false;
+   /* G10: Mesh primitives generated and supported pipeline statistics route
+    * natively when query_instrumented is set, and fall back when uninstrumented
+    * or when unsupported non-mesh statistics are active. */
+   gfx->mesh_pg_query = 0x50000;
+   CHECK(!hk_apple9_use_native_mesh(cmd, direct, 0));
+   nm->variants[HK_MESH_VARIANT_MAIN].info.apple9_native.query_instrumented = true;
+   CHECK(hk_apple9_use_native_mesh(cmd, direct, 0));
+   gfx->mesh_pg_query = 0;
+   gfx->descriptors.root.draw.pipeline_stats_flags =
+      VK_QUERY_PIPELINE_STATISTIC_MESH_SHADER_INVOCATIONS_BIT_EXT |
+      VK_QUERY_PIPELINE_STATISTIC_CLIPPING_INVOCATIONS_BIT |
+      VK_QUERY_PIPELINE_STATISTIC_CLIPPING_PRIMITIVES_BIT |
+      VK_QUERY_PIPELINE_STATISTIC_FRAGMENT_SHADER_INVOCATIONS_BIT;
+   CHECK(hk_apple9_use_native_mesh(cmd, direct, 0));
+   gfx->descriptors.root.draw.pipeline_stats_flags =
+      VK_QUERY_PIPELINE_STATISTIC_VERTEX_SHADER_INVOCATIONS_BIT;
+   CHECK(!hk_apple9_use_native_mesh(cmd, direct, 0));
+   gfx->descriptors.root.draw.pipeline_stats_flags = 0;
+   nm->variants[HK_MESH_VARIANT_MAIN].info.apple9_native.query_instrumented = false;
    gfx->shaders[MESA_SHADER_FRAGMENT] = NULL;
    CHECK(hk_apple9_use_native_mesh(cmd, direct, 0));
    /* Hardware 64 KiB mesh output ring gate:

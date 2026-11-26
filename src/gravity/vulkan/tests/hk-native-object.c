@@ -1369,9 +1369,107 @@ main(int argc, char **argv)
             blob_finish(&fblob);
             dev->dev.params.features = DRM_ASAHI_FEATURE_NATIVE_MESH;
          }
-         CHECK(live_bos == base_bos);
-      }
-   }
+          CHECK(live_bos == base_bos);
+       }
+
+       /* G7 + G9 + G10 end-to-end: compile 3 completely independent ESO shaders
+        * (standalone TASK with 64 B payload, standalone MESH with 32 B payload +
+        * gl_NumWorkGroups, standalone FS with state==NULL), roundtrip-serialize
+        * all 3 independently, and verify decoupled native routing + VDM recording
+        * under direct, indirect 0x72000600, conditional rendering, and mesh
+        * queries (plus fail-closed on unsupported non-mesh stats). */
+       {
+          dev->vk.enabled_features.conditionalRendering = true;
+          dev->vk.enabled_features.meshShaderQueries = true;
+          dev->vk.enabled_features.pipelineStatisticsQuery = true;
+
+          struct vk_shader_compile_info t_info = {
+             .stage = MESA_SHADER_TASK,
+             .nir = make_task_nir(32, 64, 0, 2, false),
+             .robustness = &vk_robustness_disabled,
+          };
+          struct vk_shader_compile_info m_info = {
+             .stage = MESA_SHADER_MESH,
+             .nir = make_mesh_nir(32, true),
+             .robustness = &vk_robustness_disabled,
+          };
+          struct vk_shader_compile_info f_info = {
+             .stage = MESA_SHADER_FRAGMENT,
+             .nir = make_fs_nir(),
+             .robustness = &vk_robustness_disabled,
+          };
+          struct vk_shader *t_vk = NULL, *m_vk = NULL, *f_vk = NULL;
+          CHECK(hk_apple9_compile_graphics(dev, 1, &t_info, NULL, NULL, NULL,
+                                           NULL, &t_vk) == VK_SUCCESS);
+          CHECK(hk_apple9_compile_graphics(dev, 1, &m_info, NULL, NULL, NULL,
+                                           NULL, &m_vk) == VK_SUCCESS);
+          CHECK(hk_apple9_compile_graphics(dev, 1, &f_info, NULL, NULL, NULL,
+                                           NULL, &f_vk) == VK_SUCCESS);
+          struct hk_api_shader *t_eso =
+             container_of(t_vk, struct hk_api_shader, vk);
+          struct hk_api_shader *m_eso =
+             container_of(m_vk, struct hk_api_shader, vk);
+          struct hk_api_shader *f_eso =
+             container_of(f_vk, struct hk_api_shader, vk);
+
+          struct hk_api_shader *t_rt = roundtrip_shader(dev, t_eso);
+          struct hk_api_shader *m_rt = roundtrip_shader(dev, m_eso);
+          struct hk_api_shader *f_rt = roundtrip_shader(dev, f_eso);
+
+          struct hk_api_shader *nt = hk_api_shader_native(t_rt);
+          struct hk_api_shader *nm = hk_api_shader_native(m_rt);
+          CHECK(nt && nm);
+          CHECK(nt->apple9_native_decoupled && nm->apple9_native_decoupled);
+          CHECK(memcmp(nt->apple9_native_pair_id, nm->apple9_native_pair_id,
+                       sizeof(nt->apple9_native_pair_id)) != 0);
+          CHECK(nt->variants[0].info.apple9_native.key.payload_data_offset_B == 16);
+          CHECK(nm->variants[HK_MESH_VARIANT_MAIN].info.apple9_native.key.payload_data_offset_B == 16);
+          CHECK(nt->variants[0].info.apple9_native.cond_render_guard);
+          CHECK(nt->variants[0].info.apple9_native.query_instrumented);
+          CHECK(nm->variants[HK_MESH_VARIANT_MAIN].info.apple9_native.query_instrumented);
+
+          cmd->state.gfx.shaders[MESA_SHADER_TASK] = t_rt;
+          cmd->state.gfx.shaders[MESA_SHADER_MESH] = m_rt;
+          cmd->state.gfx.shaders[MESA_SHADER_FRAGMENT] = f_rt;
+          const uint32_t g8[3] = {8, 1, 1};
+          CHECK(hk_apple9_select_native_mesh_route(cmd, g8, 0) ==
+                HK_APPLE9_MESH_ROUTE_NATIVE);
+          CHECK(hk_apple9_select_native_mesh_route(cmd, NULL, 0) ==
+                HK_APPLE9_MESH_ROUTE_NATIVE);
+          /* G9: Conditional rendering now routes natively on guarded OBJECT. */
+          cmd->state.cond_render.active = true;
+          cmd->state.cond_render.predicate = 0x90000;
+          CHECK(hk_apple9_select_native_mesh_route(cmd, g8, 0) ==
+                HK_APPLE9_MESH_ROUTE_NATIVE);
+          CHECK(hk_apple9_select_native_mesh_route(cmd, NULL, 0) ==
+                HK_APPLE9_MESH_ROUTE_NATIVE);
+          cmd->state.cond_render.active = false;
+          /* G10: Mesh primitives generated + task/mesh/clip/fs stats stay native. */
+          cmd->state.gfx.mesh_pg_query = 0xa0000;
+          cmd->state.gfx.descriptors.root.draw.pipeline_stats_flags =
+             VK_QUERY_PIPELINE_STATISTIC_TASK_SHADER_INVOCATIONS_BIT_EXT |
+             VK_QUERY_PIPELINE_STATISTIC_MESH_SHADER_INVOCATIONS_BIT_EXT |
+             VK_QUERY_PIPELINE_STATISTIC_CLIPPING_INVOCATIONS_BIT |
+             VK_QUERY_PIPELINE_STATISTIC_CLIPPING_PRIMITIVES_BIT |
+             VK_QUERY_PIPELINE_STATISTIC_FRAGMENT_SHADER_INVOCATIONS_BIT;
+          CHECK(hk_apple9_select_native_mesh_route(cmd, g8, 0) ==
+                HK_APPLE9_MESH_ROUTE_NATIVE);
+          cmd->state.gfx.descriptors.root.draw.pipeline_stats_flags =
+             VK_QUERY_PIPELINE_STATISTIC_GEOMETRY_SHADER_INVOCATIONS_BIT;
+          CHECK(hk_apple9_select_native_mesh_route(cmd, g8, 0) ==
+                HK_APPLE9_MESH_ROUTE_EMULATED);
+          cmd->state.gfx.descriptors.root.draw.pipeline_stats_flags = 0;
+          cmd->state.gfx.mesh_pg_query = 0;
+
+          check_vdm_recording(dev, t_rt, m_rt, f_rt, g8, 0, 32, 1);
+
+          destroy_pair(dev, t_rt, m_rt, f_rt);
+          destroy_pair(dev, t_eso, m_eso, f_eso);
+          dev->vk.enabled_features.conditionalRendering = false;
+          dev->vk.enabled_features.meshShaderQueries = false;
+          dev->vk.enabled_features.pipelineStatisticsQuery = false;
+       }
+    }
 
    free(cmd);
    simple_mtx_destroy(&pdev->debug_compile_lock);

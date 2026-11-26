@@ -1951,9 +1951,19 @@ hk_apple9_prepare_native_mesh_ex(
        object->b.info.apple9_sampler_mask ||
        object->b.info.apple9_image_mask) {
       uint64_t obj_tex = 0, obj_smp = 0, obj_sysvals = 0, obj_buf_table = 0;
-      if (!hk_apple9_upload_textures(cmd, object, true, false, false,
-                                     &obj_tex, &obj_smp, &obj_sysvals))
-         return false;
+      bool obj_needs_sysvals = false;
+      for (unsigned slot = 0; slot < object->apple9_stage.resource_count; ++slot) {
+         if (object->apple9_stage.resource_binding[slot] ==
+             AGX_APPLE9_GRAPHICS_SYSVAL_BINDING)
+            obj_needs_sysvals = true;
+      }
+      if (obj_needs_sysvals || object->b.info.apple9_texture_mask ||
+          object->b.info.apple9_sampler_mask ||
+          object->b.info.apple9_image_mask) {
+         if (!hk_apple9_upload_textures(cmd, object, true, false, false,
+                                        &obj_tex, &obj_smp, &obj_sysvals))
+            return false;
+      }
       if (object->apple9_stage.resource_count) {
          uint64_t obj_buffers[AGX_APPLE9_COMPUTE_MAX_RESOURCES];
          if (object->apple9_stage.resource_count > ARRAY_SIZE(obj_buffers))
@@ -2009,9 +2019,10 @@ hk_apple9_prepare_native_mesh_ex(
          return false;
    }
    const uint32_t hw_payload_B =
-      object->info.apple9_native.key.hw_payload
-         ? object->info.apple9_native.task_payload_stride_B +
-              (object->info.apple9_native.writes_child_grid ? 16u : 0u)
+      (object->info.apple9_native.key.hw_payload ||
+       mesh->info.apple9_native.key.hw_payload)
+         ? MAX2(agx_apple9_task_payload_alloc_bytes(&object->info.apple9_native),
+                agx_apple9_task_payload_alloc_bytes(&mesh->info.apple9_native))
          : 0u;
    struct agx_apple9_mesh_state_parameters params = {
       .layout = &mesh->info.apple9_native.layout,
@@ -2419,8 +2430,16 @@ hk_apple9_draw_impl(struct hk_cmd_buffer *cmd, uint32_t draw_id,
           BITFIELD_MASK(null_samples));
    struct hk_api_shader *fragment_api = gfx->shaders[MESA_SHADER_FRAGMENT];
    if (native_grid && !null_fs) {
-      fragment_api = use_bridge_leaf ? hk_api_shader_task_bridge(fragment_api)
-                                     : hk_api_shader_native(fragment_api);
+      struct hk_api_shader *paired_fs =
+         use_bridge_leaf ? hk_api_shader_task_bridge(fragment_api)
+                         : hk_api_shader_native(fragment_api);
+      if (paired_fs &&
+          !memcmp(paired_fs->apple9_native_pair_id, mesh->apple9_native_pair_id,
+                  sizeof(mesh->apple9_native_pair_id))) {
+         fragment_api = paired_fs;
+      } else if (fragment_api && fragment_api->apple9_fs_native_per_vertex) {
+         fragment_api = fragment_api->apple9_fs_native_per_vertex;
+      }
       if (!fragment_api)
          UNSUPPORTED();
    } else if (!null_fs && gs && !gs->is_passthrough &&
@@ -2437,11 +2456,15 @@ hk_apple9_draw_impl(struct hk_cmd_buffer *cmd, uint32_t draw_id,
                                            : fragment_api ?: dev->null_fs);
    bool allow_line_multiview = hk_apple9_native_mesh_enabled() &&
                                mesh && mesh->vk.stage == MESA_SHADER_MESH;
+   const bool mesh_accepts_object =
+      shaders[0]->info.mesh.native_object ||
+      (!shaders[0]->info.mesh.native_task_bridge &&
+       mesh && mesh->apple9_native_decoupled);
     if (native_grid &&
         (!mesh ||
          (gfx->shaders[MESA_SHADER_TASK] &&
           (mesh->vk.stage != MESA_SHADER_MESH ||
-           (!(shaders[0]->info.mesh.native_object &&
+           (!(mesh_accepts_object &&
               (native_object_groups || native_object_indirect) &&
               !use_bridge_leaf &&
               hk_apple9_native_object_available_device(dev)) &&
@@ -3318,6 +3341,14 @@ hk_apple9_draw_impl(struct hk_cmd_buffer *cmd, uint32_t draw_id,
       effects |= (native_object_groups || native_object_indirect) &&
                  gfx->shaders[MESA_SHADER_TASK] &&
                  gfx->shaders[MESA_SHADER_TASK]->writes_memory;
+      effects |= (native_grid || native_object_groups || native_object_indirect) &&
+                 mesh &&
+                 (gfx->mesh_pg_query ||
+                  (gfx->descriptors.root.draw.pipeline_stats_flags &
+                   (VK_QUERY_PIPELINE_STATISTIC_TASK_SHADER_INVOCATIONS_BIT_EXT |
+                    VK_QUERY_PIPELINE_STATISTIC_MESH_SHADER_INVOCATIONS_BIT_EXT |
+                    VK_QUERY_PIPELINE_STATISTIC_CLIPPING_INVOCATIONS_BIT |
+                    VK_QUERY_PIPELINE_STATISTIC_CLIPPING_PRIMITIVES_BIT)));
       effects |= native_object_groups && gfx->shaders[MESA_SHADER_TESS_EVAL] &&
                  (gfx->descriptors.root.draw.pipeline_stats_flags &
                   (VK_QUERY_PIPELINE_STATISTIC_TESSELLATION_EVALUATION_SHADER_INVOCATIONS_BIT |

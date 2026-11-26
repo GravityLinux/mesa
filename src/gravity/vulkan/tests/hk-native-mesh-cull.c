@@ -116,17 +116,27 @@ check(unsigned vertices, unsigned primitives, unsigned actual, bool distance,
    nir_lower_vars_to_ssa(nir);
    nir_opt_dce(nir);
    nir_validate_shader(nir, "executed native cull completion");
+   unsigned surviving = 0;
+   for (unsigned p = 0; p < actual; ++p) {
+      bool all_negative = true;
+      for (unsigned c = 0; c < 3; ++c)
+         all_negative &= ((3 * p + c) % vertices) < vertices / 4;
+      bool flag = p % 3 == 1 && p % 5 != 2;
+      if (!(flag || (distance && all_negative)))
+         ++surviving;
+   }
    struct machine m = {.variable_counts = true,
                        .shared_begin = body.shared_offset_B,
                        .shared_end = body.local_allocation_B,
-                       .expected_vertices = actual ? vertices : 0,
-                       .expected_primitives = actual,
+                       .expected_vertices = surviving ? vertices : 0,
+                       .expected_primitives = surviving,
                        .num_groups = {vertices, actual, 1}};
    memset(m.local, 0xa5, sizeof(m.local));
    m.value = calloc(impl->ssa_alloc, sizeof(*m.value));
    CHECK(m.value);
    execute(&m, &impl->body, ALL_LANES);
    CHECK(m.controls == ALL_LANES);
+   unsigned out_p = 0;
    for (unsigned p = 0; p < primitives; ++p) {
       unsigned v[3];
       bool all_negative = true;
@@ -139,15 +149,18 @@ check(unsigned vertices, unsigned primitives, unsigned actual, bool distance,
       memcpy(&stored_flag, m.local + body.shared_offset_B +
                           body.cull_primitive_B + 4 * p, sizeof(stored_flag));
       CHECK(stored_flag == flag);
-      bool cull = p < actual && (flag || (distance && all_negative));
-      for (unsigned c = 0; c < 3; ++c) {
-         if (m.local[3 * p + c] != (cull ? v[0] : v[c]))
-            fprintf(stderr, "V%u P%u actual%u d%u bool%u p%u c%u: %u != %u\n",
-                    vertices, primitives, actual, distance, boolean, p, c,
-                    m.local[3 * p + c], cull ? v[0] : v[c]);
-         CHECK(m.local[3 * p + c] == (cull ? v[0] : v[c]));
+      if (p < actual && !(flag || (distance && all_negative))) {
+         for (unsigned c = 0; c < 3; ++c) {
+            if (m.local[3 * out_p + c] != v[c])
+               fprintf(stderr, "V%u P%u actual%u d%u bool%u p%u->%u c%u: %u != %u\n",
+                       vertices, primitives, actual, distance, boolean, p, out_p, c,
+                       m.local[3 * out_p + c], v[c]);
+            CHECK(m.local[3 * out_p + c] == v[c]);
+         }
+         ++out_p;
       }
    }
+   CHECK(out_p == surviving);
    const uint32_t user_shared[] = {0x12345678, 0xabcdef01, 0x76543210};
    CHECK(!memcmp(m.local + body.shared_offset_B, user_shared, sizeof(user_shared)));
    for (unsigned i = body.local_allocation_B; i < sizeof(m.local); ++i)

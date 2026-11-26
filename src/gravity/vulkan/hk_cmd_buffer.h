@@ -90,6 +90,15 @@ struct hk_root_descriptor_table {
          /* struct libagx_mesh_params of a mesh shader draw */
          uint64_t mesh_params;
 
+         /* Native Apple9 mesh query pointers (struct agx_apple9_mesh_query_params),
+          * or 0 when no mesh/task/clipping queries are active. */
+         uint64_t native_mesh_queries;
+
+         /* Native Apple9 conditional rendering predicate VA (0 when unpredicated)
+          * and inverted flag (0 or 1). */
+         uint64_t cond_render_predicate;
+         uint32_t cond_render_inverted;
+
          /* Pipeline statistics queries. This is a base address with flags. */
          uint64_t pipeline_stats;
          VkQueryPipelineStatisticFlags pipeline_stats_flags;
@@ -156,7 +165,7 @@ struct hk_root_descriptor_table {
 
 /* Bumped whenever hk_root_descriptor_table offsets change: compiled shaders
  * bake them, so pipeline and disk cache keys include it. */
-#define HK_ROOT_LAYOUT_VERSION 7
+#define HK_ROOT_LAYOUT_VERSION 8
 
 /* helper macro for computing root descriptor byte offsets */
 #define hk_root_descriptor_offset(member)                                      \

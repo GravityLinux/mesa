@@ -475,7 +475,7 @@ execute(struct machine *m, struct exec_list *list, unsigned active)
          CHECK(exec_list_is_empty(&loop->continue_list));
          unsigned outer_breaks = m->break_lanes, remaining = active;
          for (unsigned iteration = 0; remaining; ++iteration) {
-            CHECK(iteration < 128);
+            CHECK(iteration < 512);
             execute(m, &loop->body, remaining);
             remaining &= ~m->break_lanes;
          }

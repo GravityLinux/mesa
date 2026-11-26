@@ -33,6 +33,13 @@ struct agx_apple9_mesh_key {
    /* Load the per-parent hardware payload VA from GET_SR 0xe0/0xe1 instead of
     * the draw-wide AGX_APPLE9_MESH_PAYLOAD_UNIFORM pointer. */
    bool hw_payload;
+   /* Byte offset of user task payload bytes inside the payload buffer:
+    * 0 for legacy paired payloads (child grid at payload_stride_B), or 16 for
+    * the decoupled ABI (child grid at offset 0, user payload at +16 B). */
+   uint16_t payload_data_offset_B;
+   /* Software culling compaction may reduce runtime primitive count across
+    * index-row buckets, forcing variable_idx_rows when max_idx_rows > 4. */
+   bool cull_compaction;
    /* When variable_idx_rows is set and planes % 8 == 0, pad vertex_components
     * by 1..4 unused varying scalars to reach planes % 8 == 4 so the GCD
     * multi-bucket U0_B(b) solver can find a power-of-2 ring alignment G | 4096
@@ -426,8 +433,33 @@ struct agx_apple9_mesh_body_info {
    /* True when a mesh shader declared max_vertices == 0 or max_primitives == 0;
     * internally clamped to a V1/P1 layout while emitting 0 vertices/primitives. */
    bool empty_output;
+   /* True when native OBJECT prologue checks root.draw.cond_render_predicate
+    * and emits a (0, 0, 0) child grid when predicated out. */
+   bool cond_render_guard;
+   /* True when native OBJECT/MESH emits guarded query counters from
+    * agx_apple9_mesh_query_params. */
+   bool query_instrumented;
    unsigned argument_uniform_words;
 };
+
+/* Per-draw GPU query counter pointer table for native OBJECT and MESH stages
+ * (pointed to by root.draw.native_mesh_queries when any query is active). */
+struct agx_apple9_mesh_query_params {
+   uint64_t task_invocations;
+   uint64_t mesh_invocations;
+   uint64_t mesh_primitives;
+   uint64_t clip_invocations;
+   uint64_t clip_primitives;
+};
+
+static inline uint32_t
+agx_apple9_task_payload_alloc_bytes(const struct agx_apple9_mesh_body_info *body)
+{
+   if (body->key.payload_data_offset_B)
+      return body->key.payload_data_offset_B + body->task_payload_stride_B;
+   return body->task_payload_stride_B +
+          ((body->writes_child_grid || body->reads_child_grid) ? 16u : 0u);
+}
 
 static inline unsigned
 agx_apple9_mesh_argument_words(const struct agx_apple9_mesh_key *key)
@@ -502,16 +534,31 @@ bool agx_compile_apple9_taskless_object(
  * Apple9 OBJECT programs with optional 16 KiB task payload and child-grid
  * handoff. NULL retains default payload stride with no child-grid write. */
 struct agx_apple9_native_object_options {
-   /* 16-byte aligned stride (bytes) for placing the optional 12-byte child-grid
-    * handoff after user payload bytes. Zero uses ALIGN_POT(task_payload_size, 16). */
+   /* 16-byte aligned stride (bytes) for user payload bytes. Zero uses
+    * ALIGN_POT(task_payload_size, 16). */
    unsigned payload_stride_B;
-   /* Store the emitted (x, y, z) child mesh grid to payload + task_payload_stride_B
+   /* Store the emitted (x, y, z) child mesh grid to payload + 0 (when
+    * payload_data_offset_B == 16) or payload + task_payload_stride_B (when 0)
     * before OBJECT_GRID_EXPORT so a paired native mesh reading gl_NumWorkGroups
     * receives the emitted child grid. */
    bool write_child_grid;
    /* Load the per-parent hardware payload VA from GET_SR 0xe0/0xe1 instead of
     * AGX_APPLE9_MESH_PAYLOAD_UNIFORM. */
    bool hw_payload;
+   /* 0 (child grid at payload_stride_B) or 16 (decoupled ABI: child grid at
+    * offset 0, user payload shifted +16 B). */
+   uint16_t payload_data_offset_B;
+   /* Workgroup-uniform conditional rendering predicate check in OBJECT prologue:
+    * skips user body and emits (0, 0, 0) child grid when predicated out. */
+   bool cond_render_guard;
+   uint16_t cond_render_ubo;
+   uint32_t cond_render_pred_offset_B;
+   uint32_t cond_render_inv_offset_B;
+   /* Emit guarded 64-bit atomic query counter updates (task_invocations) via
+    * struct agx_apple9_mesh_query_params pointer loaded from query_ubo. */
+   bool query_instrumentation;
+   uint16_t query_ubo;
+   uint32_t query_offset_B;
 };
 
 /* Application or taskless task NIR -> native Apple9 OBJECT program.
@@ -599,8 +646,21 @@ struct agx_apple9_native_mesh_options {
    bool native_object_payload;
    bool native_object_hw_payload;
    unsigned native_object_payload_stride_B;
+   /* 0 (child grid at payload_stride_B) or 16 (decoupled ABI: child grid at
+    * offset 0, user payload shifted +16 B). */
+   uint16_t native_object_payload_data_offset_B;
+   /* Emit guarded 64-bit atomic query counter updates (mesh_invocations,
+    * mesh_primitives, clip_invocations, clip_primitives) via
+    * struct agx_apple9_mesh_query_params pointer loaded from query_ubo. */
+   bool query_instrumentation;
+   uint16_t query_ubo;
+   uint32_t query_offset_B;
    uint64_t outputs_flat, outputs_linear;
 };
+
+struct nir_builder;
+void agx_nir_apple9_emit_query_add(struct nir_builder *b, nir_def *params_ptr,
+                                   unsigned field_offset, nir_def *delta);
 
 /* Candidate number of publishing lanes for packed 8-bit topology indices.
  * Caller proves ceil(K * maximum_P / 4) fits the physical completion width.

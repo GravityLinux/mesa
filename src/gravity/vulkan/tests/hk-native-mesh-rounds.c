@@ -362,7 +362,11 @@ main(int argc, char **argv)
          if (!ok) fprintf(stderr, "clip %u cull %u: %s\n", clip_distances, cull_distances, why);
          CHECK(ok && body.clip_distances == clip_distances &&
                body.cull_distances == cull_distances);
-         CHECK(body.layout.vertex_components == 4 + clip_distances);
+         unsigned raw_vc = 4 + clip_distances;
+         CHECK(body.layout.vertex_components == raw_vc ||
+               (body.layout.variable_idx_rows &&
+                (ALIGN_POT(raw_vc, 4u) & 7u) == 0u &&
+                body.layout.vertex_components == ALIGN_POT(raw_vc, 4u) + 1u));
          CHECK(part.info.apple9_clip_distance_count == clip_distances);
          CHECK(body.shared_size_B >= 64 * 4 * cull_distances);
          CHECK(hk_apple9_native_shader_valid(&part.info, &body, HK_APPLE9_NATIVE_MESH));
@@ -409,8 +413,14 @@ main(int argc, char **argv)
          if (!ok) fprintf(stderr, "linked clip %u cull %u: %s\n", clip_distances, cull_distances, why);
          CHECK(ok && body.clip_linked && body.clip_distances == clip_distances &&
                body.cull_distances == cull_distances);
-         CHECK(part.info.apple9_varyings.count == clip_distances + cull_distances);
-         CHECK(body.layout.vertex_components == 4 + 2 * clip_distances + cull_distances);
+         unsigned raw_vc = 4 + 2 * clip_distances + cull_distances;
+         unsigned pad_extra = body.layout.vertex_components - raw_vc;
+         CHECK(body.layout.vertex_components == raw_vc ||
+               (body.layout.variable_idx_rows &&
+                (ALIGN_POT(raw_vc, 4u) & 7u) == 0u &&
+                body.layout.vertex_components == ALIGN_POT(raw_vc, 4u) + 1u));
+         CHECK(part.info.apple9_varyings.count ==
+               clip_distances + cull_distances + pad_extra);
          CHECK(part.info.apple9_varyings.mask[VARYING_SLOT_CLIP_DIST0] ==
                BITFIELD_MASK(MIN2(clip_distances + cull_distances, 4u)));
          CHECK(part.info.apple9_varyings.mask[VARYING_SLOT_CLIP_DIST1] ==
@@ -421,17 +431,22 @@ main(int argc, char **argv)
          ralloc_free(nir);
       }
       cull_distances = 0;
-      /* Capability probing must reject dynamic clip slots before the mirror
-       * pass reads an immediate. The ordinary IO validator handles this
-       * unsupported shape, but runs after mirror construction. */
+      /* G19: Dynamic CLIP_DIST0..1 slot offsets (num_slots == 2) are now
+       * lowered to a binary slot tree and compile natively. */
       clip_distances = 8;
       dynamic_clip_offset = true;
       nir_shader *nir = source(32, 64, 126, false, false);
       struct hk_apple9_graphics_key key = {.fs_reads_clip_distance = true};
       const char *why = NULL;
-      bool supported = true;
+      bool supported = false;
       CHECK(hk_apple9_native_mesh_check(nir, &key, &supported, &why) == VK_SUCCESS);
-      CHECK(!supported && why && strstr(why, "constant"));
+      CHECK(supported);
+      struct agx_shader_part dpart = {0};
+      struct agx_apple9_mesh_body_info dbody;
+      CHECK(hk_apple9_compile_native_mesh_program(nir, &key, &dpart, &dbody, &why));
+      CHECK(dbody.clip_distances == 8 && dbody.clip_linked);
+      CHECK(hk_apple9_native_shader_valid(&dpart.info, &dbody, HK_APPLE9_NATIVE_MESH));
+      free(dpart.binary);
       ralloc_free(nir);
       dynamic_clip_offset = false;
       clip_distances = 0;

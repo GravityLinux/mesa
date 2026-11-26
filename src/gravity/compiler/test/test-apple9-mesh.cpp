@@ -2926,29 +2926,37 @@ TEST(Apple9MeshNativeExpand, PointsTopologyAndPointSizeBuiltin)
       }
    }
 
-   /* Points reject culling and require publication_rounds at T32. */
-   for (unsigned bad_mode = 0; bad_mode < 3; ++bad_mode) {
+   /* G12: Points support CullPrimitive & CullDistance via compact-surviving-
+    * indices, and still require publication_rounds at T32. */
+   for (unsigned mode = 0; mode < 3; ++mode) {
       NativeMeshSpec spec;
       spec.prim = MESA_PRIM_POINTS;
       spec.max_v = 8;
       spec.max_p = 8;
       spec.wg[0] = 32;
-      if (bad_mode == 0)
+      if (mode == 0)
          spec.write_cull_prim = true;
-      else if (bad_mode == 1)
+      else if (mode == 1)
          spec.cull_distances = 1;
 
       agx_apple9_native_mesh_options opts = {};
       opts.physical_threads = 32;
       opts.packed_index_publication = true;
-      opts.publication_rounds = bad_mode != 2;
+      opts.publication_rounds = mode != 2;
 
       nir_shader *nir = build_native_mesh_shader(spec);
       agx_apple9_mesh_body_info info = {};
       const char *reason = nullptr;
-      EXPECT_FALSE(agx_nir_lower_apple9_native_mesh(nir, true, &opts, &info,
-                                                    &reason));
-      EXPECT_NE(reason, nullptr);
+      bool ok = agx_nir_lower_apple9_native_mesh(nir, true, &opts, &info,
+                                                 &reason);
+      if (mode == 2) {
+         EXPECT_FALSE(ok);
+         EXPECT_NE(reason, nullptr);
+      } else {
+         EXPECT_TRUE(ok) << (reason ?: "");
+         EXPECT_EQ(info.cull_primitive, mode == 0);
+         EXPECT_EQ(info.cull_distances, mode == 1 ? 1u : 0u);
+      }
       ralloc_free(nir);
    }
 }
@@ -3155,9 +3163,16 @@ TEST(Apple9MeshNativeExpand, ClipDistancePreservedAcrossCullPrimitiveAndSerializ
       EXPECT_EQ(info.clip_linked, c.link_clips);
       EXPECT_EQ(code.info.apple9_clip_distance_count, c.clips);
       unsigned expected_varyings = c.link_clips ? (c.clips + c.culls) : 0u;
-      EXPECT_EQ(code.info.apple9_varyings.count, expected_varyings);
-      EXPECT_EQ(info.layout.vertex_components,
-                4u + c.clips + expected_varyings);
+      unsigned raw_vc = 4u + c.clips + expected_varyings;
+      unsigned padded_vc =
+         (info.layout.variable_idx_rows && (ALIGN_POT(raw_vc, 4u) & 7u) == 0u)
+            ? ALIGN_POT(raw_vc, 4u) + 1u
+            : raw_vc;
+      unsigned pad_extra = info.layout.vertex_components - raw_vc;
+      EXPECT_TRUE(info.layout.vertex_components == raw_vc ||
+                  info.layout.vertex_components == padded_vc);
+      EXPECT_EQ(code.info.apple9_varyings.count,
+                expected_varyings + pad_extra);
       if (c.link_clips) {
          unsigned total = c.clips + c.culls;
          EXPECT_EQ(code.info.apple9_varyings.mask[VARYING_SLOT_CLIP_DIST0],
@@ -3980,4 +3995,157 @@ TEST(Apple9MeshNativeExpand, HardwarePrimitivePlane0xd0AndGetSr0xe2)
    EXPECT_GE(fs_code.info.varyings.fs.nr_cf, 3u); /* 1/W + word_off + handle */
    free(fs_code.binary);
    ralloc_free(fb.shader);
+}
+
+TEST(Apple9MeshNativeExpand, CondRenderQueriesDecoupledPayloadAndReadbacks)
+{
+   /* 1. G9 + G10 + G7 on native OBJECT: cond_render_guard, query_instrumentation
+    *    (sets apple9_atomic_frame_size > 0), and decoupled payload_data_offset_B=16
+    *    (child grid at 0xe0/0xe1 + 0, user payload at +16 B). */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_TASK, &agx_nir_options, "decoupled_cond_query_task");
+      b.shader->info.io_lowered = true;
+      b.shader->info.workgroup_size[0] = 32;
+      b.shader->info.workgroup_size[1] = b.shader->info.workgroup_size[2] = 1;
+      b.shader->info.task_payload_size = 64;
+
+      nir_def *lane = nir_load_local_invocation_index(&b);
+      nir_push_if(&b, nir_ieq_imm(&b, lane, 0));
+      nir_store_task_payload(&b, nir_imm_int(&b, 0x12345678),
+                             nir_imm_int(&b, 0), .base = 0, .write_mask = 1,
+                             .align_mul = 4);
+      nir_launch_mesh_workgroups(&b, nir_imm_ivec3(&b, 4, 2, 1));
+      nir_pop_if(&b, nullptr);
+      nir_shader_gather_info(b.shader, nir_shader_get_entrypoint(b.shader));
+
+      struct agx_apple9_mesh_key key = AGX_APPLE9_MESH_KEY;
+      key.physical_threads = 32;
+      struct agx_apple9_native_object_options opts = {};
+      opts.payload_stride_B = 64;
+      opts.write_child_grid = true;
+      opts.hw_payload = true;
+      opts.payload_data_offset_B = 16;
+      opts.cond_render_guard = true;
+      opts.cond_render_ubo = 0;
+      opts.cond_render_pred_offset_B = 64;
+      opts.cond_render_inv_offset_B = 72;
+      opts.query_instrumentation = true;
+      opts.query_ubo = 0;
+      opts.query_offset_B = 56;
+
+      struct agx_shader_part part = {};
+      struct agx_apple9_mesh_body_info info = {};
+      const char *reason = nullptr;
+      ASSERT_TRUE(agx_compile_apple9_native_object_ex(
+         b.shader, true, &key, &opts, &part, &info, &reason))
+         << (reason ?: "");
+      EXPECT_TRUE(info.cond_render_guard);
+      EXPECT_TRUE(info.query_instrumented);
+      EXPECT_EQ(info.key.payload_data_offset_B, 16u);
+      EXPECT_EQ(agx_apple9_task_payload_alloc_bytes(&info), 80u);
+      EXPECT_GT(part.info.apple9_atomic_frame_size, 0u);
+      free(part.binary);
+      ralloc_free(b.shader);
+   }
+
+   /* 2. G10 + G7 + G12 + G19 on native MESH: query_instrumentation, decoupled
+    *    payload_data_offset_B=16, lines topology with CullPrimitive +
+    *    CullDistance + readbacks (gl_CullPrimitiveEXT, gl_CullDistance,
+    *    gl_PrimitiveLineIndicesEXT). */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_MESH, &agx_nir_options, "decoupled_query_cull_readback_mesh");
+      b.shader->info.io_lowered = true;
+      b.shader->info.workgroup_size[0] = 32;
+      b.shader->info.workgroup_size[1] = b.shader->info.workgroup_size[2] = 1;
+      b.shader->info.mesh.max_vertices_out = 16;
+      b.shader->info.mesh.max_primitives_out = 8;
+      b.shader->info.mesh.primitive_type = MESA_PRIM_LINES;
+      b.shader->info.task_payload_size = 32;
+
+      nir_def *lane = nir_load_local_invocation_index(&b);
+      nir_def *nwg = nir_load_num_workgroups(&b);
+      nir_def *pl = nir_load_task_payload(&b, 1, 32, nir_imm_int(&b, 0),
+                                          .base = 0, .align_mul = 4);
+      nir_push_if(&b, nir_ieq_imm(&b, lane, 0));
+      nir_set_vertex_and_primitive_count(&b, nir_imm_int(&b, 16),
+                                         nir_imm_int(&b, 8), nir_imm_int(&b, 0));
+      nir_pop_if(&b, nullptr);
+      nir_push_if(&b, nir_ult_imm(&b, lane, 16));
+      nir_store_per_vertex_output(
+         &b, nir_vec4(&b, nir_u2f32(&b, pl), nir_u2f32(&b, nir_channel(&b, nwg, 0)),
+                      nir_imm_float(&b, 0.5f), nir_imm_float(&b, 1.0f)),
+         lane, nir_imm_int(&b, 0), .write_mask = 0xf, .src_type = nir_type_float32,
+         .io_semantics = {.location = VARYING_SLOT_POS, .num_slots = 1});
+      nir_store_per_vertex_output(
+         &b, nir_imm_float(&b, -1.0f), lane, nir_imm_int(&b, 0),
+         .write_mask = 1, .src_type = nir_type_float32,
+         .io_semantics = {.location = VARYING_SLOT_CLIP_DIST0, .num_slots = 1});
+      nir_def *cd_rb = nir_load_per_vertex_output(
+         &b, 1, 32, lane, nir_imm_int(&b, 0), .dest_type = nir_type_float32,
+         .io_semantics = {.location = VARYING_SLOT_CLIP_DIST0, .num_slots = 1});
+      nir_store_per_vertex_output(
+         &b, cd_rb, lane, nir_imm_int(&b, 0), .write_mask = 1,
+         .src_type = nir_type_float32,
+         .io_semantics = {.location = VARYING_SLOT_VAR0, .num_slots = 1});
+      nir_pop_if(&b, nullptr);
+      nir_push_if(&b, nir_ult_imm(&b, lane, 8));
+      nir_store_per_primitive_output(
+         &b, nir_vec2(&b, nir_imul_imm(&b, lane, 2),
+                      nir_iadd_imm(&b, nir_imul_imm(&b, lane, 2), 1)),
+         lane, nir_imm_int(&b, 0), .write_mask = 0x3, .src_type = nir_type_uint32,
+         .io_semantics = {.location = VARYING_SLOT_PRIMITIVE_INDICES,
+                          .num_slots = 1});
+      nir_def *idx_rb = nir_load_per_primitive_output(
+         &b, 2, 32, lane, nir_imm_int(&b, 0), .dest_type = nir_type_uint32,
+         .io_semantics = {.location = VARYING_SLOT_PRIMITIVE_INDICES,
+                          .num_slots = 1});
+      nir_store_per_primitive_output(
+         &b, nir_ieq_imm(&b, nir_channel(&b, idx_rb, 0), 0), lane,
+         nir_imm_int(&b, 0), .write_mask = 1, .src_type = nir_type_bool1,
+         .io_semantics = {.location = VARYING_SLOT_CULL_PRIMITIVE,
+                          .num_slots = 1});
+      nir_def *cp_rb = nir_load_per_primitive_output(
+         &b, 1, 1, lane, nir_imm_int(&b, 0), .dest_type = nir_type_bool1,
+         .io_semantics = {.location = VARYING_SLOT_CULL_PRIMITIVE,
+                          .num_slots = 1});
+      nir_store_per_primitive_output(
+         &b, nir_inot(&b, cp_rb), lane, nir_imm_int(&b, 0), .write_mask = 1,
+         .src_type = nir_type_bool1,
+         .io_semantics = {.location = VARYING_SLOT_CULL_PRIMITIVE,
+                          .num_slots = 1});
+      nir_pop_if(&b, nullptr);
+      nir_shader_gather_info(b.shader, nir_shader_get_entrypoint(b.shader));
+      b.shader->info.cull_distance_array_size = 1;
+
+      agx_apple9_native_mesh_options opts = {};
+      opts.physical_threads = 32;
+      opts.packed_index_publication = true;
+      opts.publication_rounds = true;
+      opts.attributes = true;
+      opts.native_object_payload = true;
+      opts.native_object_hw_payload = true;
+      opts.native_object_payload_stride_B = 32;
+      opts.native_object_payload_data_offset_B = 16;
+      opts.query_instrumentation = true;
+      opts.query_ubo = 0;
+      opts.query_offset_B = 56;
+
+      agx_shader_part code = {};
+      agx_apple9_mesh_body_info info = {};
+      const char *reason = nullptr;
+      ASSERT_TRUE(agx_compile_apple9_native_mesh(b.shader, true, &opts, &code,
+                                                 &info, &reason))
+         << (reason ?: "");
+      EXPECT_TRUE(info.query_instrumented);
+      EXPECT_TRUE(info.reads_child_grid);
+      EXPECT_EQ(info.key.payload_data_offset_B, 16u);
+      EXPECT_EQ(agx_apple9_task_payload_alloc_bytes(&info), 48u);
+      EXPECT_TRUE(info.cull_primitive);
+      EXPECT_EQ(info.cull_distances, 1u);
+      EXPECT_GT(code.info.apple9_atomic_frame_size, 0u);
+      free(code.binary);
+      ralloc_free(b.shader);
+   }
 }

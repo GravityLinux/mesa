@@ -4806,14 +4806,14 @@ hk_apple9_lower_prerast_sysvals(nir_shader *nir, mesa_shader_stage sw_stage)
 }
 
 
-void
+bool
 hk_apple9_lower_primitive_fs(nir_shader *nir, bool native_mesh)
 {
    bool broadcast =
       native_mesh && hk_apple9_native_mesh_primitive_lowering_enabled();
    if (!nir_shader_intrinsics_pass(nir, hk_lower_per_primitive_input,
                                    nir_metadata_control_flow, &broadcast))
-      return;
+      return false;
 
    /* Layer reads introduced by primitive lowering use the same
     * fixed-function layer source as ordinary fragment inputs. */
@@ -4826,6 +4826,7 @@ hk_apple9_lower_primitive_fs(nir_shader *nir, bool native_mesh)
     * agx_preprocess_nir would nest the non-idempotent helper-write guards. */
    NIR_PASS(_, nir, nir_opt_dce);
    nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
+   return true;
 }
 
 struct hk_apple9_hw_prim_fs {

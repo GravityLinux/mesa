@@ -393,6 +393,9 @@ struct hk_shader_info {
           * the varying slot of the polygon's facing, or 0 when unread. */
          bool polygon_points;
          uint8_t polygon_face_slot;
+         /* True if fragment shader lowered load_per_primitive_input against
+          * the emulated mesh record buffer (incompatible with native mesh). */
+         bool reads_emulated_primitive_inputs;
       } fs;
 
       struct {
@@ -632,6 +635,10 @@ struct hk_api_shader {
     * Store the ID in cache blobs so independently reloaded stages can still
     * prove that their producer/consumer interfaces were compiled together. */
    bool apple9_native_leaf;
+   /* Standalone ESO / GPL native leaf compiled with the decoupled payload ABI
+    * (child grid at 0xe0/0xe1 + 0, user payload at +16 B); may pair at draw
+    * time without a matching apple9_native_pair_id. */
+   bool apple9_native_decoupled;
    blake3_hash apple9_native_pair_id;
 
    /* Shader capability for native routing. Draw state can still require the
@@ -920,8 +927,14 @@ struct hk_apple9_graphics_key {
    bool native_object_write_child_grid;
    /* Native OBJECT/MESH read per-parent hardware payload via GET_SR 0xe0/0xe1. */
    bool native_object_hw_payload;
+   /* Decoupled payload ABI: child grid at offset 0, user payload at +16 B. */
+   bool native_object_decoupled_payload;
    /* Maximum payload bytes across paired native OBJECT and MESH stages. */
    uint32_t native_object_payload_B;
+   /* Native OBJECT prologue checks root.draw.cond_render_predicate. */
+   bool native_cond_render;
+   /* Native OBJECT/MESH instrument guarded query counters from root.draw.native_mesh_queries. */
+   bool native_mesh_queries;
    /* Generated mesh NIR from an API GS/TES stage (already guarded / own draw ABI). */
    bool native_stage_generated;
    /* Zero-PREGFX fused VS + GS -> native MESH realization. */

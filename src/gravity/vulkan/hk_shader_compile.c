@@ -1508,6 +1508,12 @@ hk_apple9_native_mesh_options(nir_shader *nir,
          key->native_object && key->native_object_hw_payload,
       .native_object_payload_stride_B =
          key->native_object ? ALIGN_POT(payload_B, 16) : 0,
+      .native_object_payload_data_offset_B =
+         (key->native_object && key->native_object_decoupled_payload) ? 16 : 0,
+      .query_instrumentation =
+         key->native_mesh_queries && !key->native_stage_generated,
+      .query_ubo = 0,
+      .query_offset_B = hk_root_descriptor_offset(draw.native_mesh_queries),
       .outputs_flat = key->vertex.outputs_flat,
       .outputs_linear = key->vertex.outputs_linear,
    };
@@ -1623,7 +1629,7 @@ hk_apple9_native_object_check(struct hk_device *dev, nir_shader *task,
    *supported = false;
    if (reason)
       *reason = NULL;
-   if (!hk_apple9_native_object_available_device(dev) || !task || !mesh ||
+   if (!hk_apple9_native_object_available_device(dev) || !task ||
        !key->native_object || key->line_stipple)
       return VK_SUCCESS;
 
@@ -1637,7 +1643,7 @@ hk_apple9_native_object_check(struct hk_device *dev, nir_shader *task,
    }
    if (key->native_object_payload_B > AGX_NATIVE_OBJECT_MAX_PAYLOAD_BYTES ||
        task->info.task_payload_size > AGX_NATIVE_OBJECT_MAX_PAYLOAD_BYTES ||
-       mesh->info.task_payload_size > AGX_NATIVE_OBJECT_MAX_PAYLOAD_BYTES) {
+       (mesh && mesh->info.task_payload_size > AGX_NATIVE_OBJECT_MAX_PAYLOAD_BYTES)) {
       if (reason)
          *reason = "native object task payload exceeds kernel payload limit";
       return VK_SUCCESS;
@@ -1653,6 +1659,16 @@ hk_apple9_native_object_check(struct hk_device *dev, nir_shader *task,
       .payload_stride_B = ALIGN_POT(key->native_object_payload_B, 16),
       .write_child_grid = key->native_object_write_child_grid,
       .hw_payload = key->native_object_hw_payload,
+      .payload_data_offset_B = key->native_object_decoupled_payload ? 16 : 0,
+      .cond_render_guard = key->native_cond_render,
+      .cond_render_ubo = 0,
+      .cond_render_pred_offset_B =
+         hk_root_descriptor_offset(draw.cond_render_predicate),
+      .cond_render_inv_offset_B =
+         hk_root_descriptor_offset(draw.cond_render_inverted),
+      .query_instrumentation = key->native_mesh_queries,
+      .query_ubo = 0,
+      .query_offset_B = hk_root_descriptor_offset(draw.native_mesh_queries),
    };
    struct agx_apple9_mesh_body_info task_info;
    bool task_ok = agx_nir_lower_apple9_native_object_ex(
@@ -1664,6 +1680,10 @@ hk_apple9_native_object_check(struct hk_device *dev, nir_shader *task,
        AGX_NATIVE_OBJECT_MAX_SHARED_BYTES) {
       if (reason)
          *reason = "native object shared allocation exceeds kernel limit";
+      return VK_SUCCESS;
+   }
+   if (!mesh) {
+      *supported = true;
       return VK_SUCCESS;
    }
    struct agx_apple9_mesh_body_info mesh_info = {0};
@@ -2285,6 +2305,16 @@ hk_apple9_compile_native_object(struct hk_device *dev, nir_shader *nir,
          MAX2(nir->info.task_payload_size, key->native_object_payload_B), 16),
       .write_child_grid = key->native_object_write_child_grid,
       .hw_payload = key->native_object_hw_payload,
+      .payload_data_offset_B = key->native_object_decoupled_payload ? 16 : 0,
+      .cond_render_guard = key->native_cond_render,
+      .cond_render_ubo = 0,
+      .cond_render_pred_offset_B =
+         hk_root_descriptor_offset(draw.cond_render_predicate),
+      .cond_render_inv_offset_B =
+         hk_root_descriptor_offset(draw.cond_render_inverted),
+      .query_instrumentation = key->native_mesh_queries,
+      .query_ubo = 0,
+      .query_offset_B = hk_root_descriptor_offset(draw.native_mesh_queries),
    };
    bool compiled = agx_compile_apple9_native_object_ex(
       nir, hk_apple9_native_mesh_available_device(dev),
@@ -2296,8 +2326,7 @@ hk_apple9_compile_native_object(struct hk_device *dev, nir_shader *nir,
       return VK_ERROR_FEATURE_NOT_PRESENT;
    }
    uint32_t payload_alloc_B =
-      shader->info.apple9_native.task_payload_stride_B +
-      (shader->info.apple9_native.writes_child_grid ? 16 : 0);
+      agx_apple9_task_payload_alloc_bytes(&shader->info.apple9_native);
    if (!hk_apple9_native_shader_valid(&shader->b.info,
                                       &shader->info.apple9_native,
                                       HK_APPLE9_NATIVE_OBJECT) ||
@@ -2729,11 +2758,14 @@ hk_apple9_compile_graphics_path(struct hk_device *dev, uint32_t count,
             has_native_mesh_stage = true;
       }
    }
+   bool fs_lowered_emulated_prim = false;
    for (unsigned i = 0; i < count; ++i) {
       if (infos[i].stage != MESA_SHADER_FRAGMENT)
          continue;
       if (!has_native_mesh_stage)
-         hk_apple9_lower_primitive_fs(infos[i].nir, native_mesh);
+         fs_lowered_emulated_prim |=
+            hk_apple9_lower_primitive_fs(infos[i].nir, native_mesh) &&
+            !native_mesh;
    }
 
    /* Per-vertex inputs are read as flat copies, written by the passthrough
@@ -3687,6 +3719,9 @@ hk_apple9_compile_graphics_path(struct hk_device *dev, uint32_t count,
             nir->info.clip_distance_array_size;
          shader->info.cull_distance_array_size =
             nir->info.cull_distance_array_size;
+         if (stage == MESA_SHADER_FRAGMENT)
+            shader->info.fs.reads_emulated_primitive_inputs =
+               fs_lowered_emulated_prim;
          result = hk_copy_shader_constant_data(dev, shader, nir);
          if (result == VK_SUCCESS)
             result = hk_upload_shader(dev, shader);
@@ -3807,6 +3842,10 @@ hk_apple9_compile_graphics_mode(struct hk_device *dev, uint32_t count,
       key = *key_in;
    } else {
       hk_apple9_graphics_key_device(&key, state, hk_device_physical(dev));
+      key.native_cond_render = dev->vk.enabled_features.conditionalRendering;
+      key.native_mesh_queries =
+         dev->vk.enabled_features.meshShaderQueries ||
+         dev->vk.enabled_features.pipelineStatisticsQuery;
       /* VK_EXT_pipeline_robustness allows vertexInputs robustness to be
        * specified on the VERTEX_INPUT_INTERFACE library alone (which has no
        * shaders), so common vk_pipeline compilation leaves vertex_inputs as
@@ -3828,6 +3867,7 @@ hk_apple9_compile_graphics_mode(struct hk_device *dev, uint32_t count,
    nir_shader *vs = NULL, *mesh = NULL, *task_nir = NULL, *gs = NULL,
               *tcs = NULL, *tes = NULL, *fs_nir = NULL;
    uint32_t tes_next_stage_mask = 0;
+   VkShaderCreateFlagsEXT mesh_flags = 0;
    bool task = false, tess = false, per_vertex = false, fs_inputs = false;
    bool producer_effects = false;
    for (unsigned i = 0; i < count; ++i) {
@@ -3835,8 +3875,10 @@ hk_apple9_compile_graphics_mode(struct hk_device *dev, uint32_t count,
          producer_effects |= infos[i].nir->info.writes_memory || infos[i].nir->xfb_info;
       if (infos[i].stage == MESA_SHADER_VERTEX)
          vs = infos[i].nir;
-      if (infos[i].stage == MESA_SHADER_MESH)
+      if (infos[i].stage == MESA_SHADER_MESH) {
          mesh = infos[i].nir;
+         mesh_flags = infos[i].flags;
+      }
       if (infos[i].stage == MESA_SHADER_TASK)
          task_nir = infos[i].nir;
       if (infos[i].stage == MESA_SHADER_GEOMETRY)
@@ -3883,6 +3925,7 @@ hk_apple9_compile_graphics_mode(struct hk_device *dev, uint32_t count,
 
    bool native = false;
    bool bridge_fallback = false;
+   bool native_decoupled = false;
    VkResult result = VK_SUCCESS;
    const char *reason = NULL;
    if (!hk_apple9_native_mesh_available_device(dev)) {
@@ -3893,23 +3936,30 @@ hk_apple9_compile_graphics_mode(struct hk_device *dev, uint32_t count,
          uint32_t payload_B =
             MAX2(task_nir->info.task_payload_size, mesh->info.task_payload_size);
          bool write_child_grid = hk_apple9_nir_reads_num_workgroups(mesh);
+         bool decoupled_payload =
+            write_child_grid &&
+            ALIGN_POT(payload_B, 16) + 16u <= AGX_NATIVE_OBJECT_MP_PAYLOAD_BYTES;
          uint32_t payload_alloc_B =
-            ALIGN_POT(payload_B, 16) + (write_child_grid ? 16 : 0);
+            ALIGN_POT(payload_B, 16) + (write_child_grid ? 16u : 0u);
          key.native_object = true;
          key.native_object_payload_B = payload_B;
          key.native_object_write_child_grid = write_child_grid;
          key.native_object_hw_payload =
             payload_alloc_B > 0 &&
             payload_alloc_B <= AGX_NATIVE_OBJECT_MP_PAYLOAD_BYTES;
+         key.native_object_decoupled_payload =
+            key.native_object_hw_payload && decoupled_payload;
          result = hk_apple9_native_object_check(dev, task_nir, mesh, &key,
                                                 &native, &reason);
          if (result == VK_SUCCESS && native) {
             bridge_fallback = hk_apple9_native_task_bridge_enabled();
+            native_decoupled = key.native_object_decoupled_payload || !state || key.is_library;
          } else {
             key.native_object = false;
             key.native_object_payload_B = 0;
             key.native_object_write_child_grid = false;
             key.native_object_hw_payload = false;
+            key.native_object_decoupled_payload = false;
          }
       }
       if (result == VK_SUCCESS && !native &&
@@ -3919,8 +3969,65 @@ hk_apple9_compile_graphics_mode(struct hk_device *dev, uint32_t count,
          if (!native)
             key.native_task_bridge = false;
       }
+   } else if (task && !mesh && !key.polygon_points) {
+      /* G7: Standalone TASK shader object / GPL pre-raster library using the
+       * decoupled 0xe0/0xe1 payload ABI (child grid at +0, user payload +16 B). */
+      uint32_t payload_B = task_nir->info.task_payload_size;
+      if (hk_apple9_native_object_available_device(dev) &&
+          ALIGN_POT(payload_B, 16) + 16u <= AGX_NATIVE_OBJECT_MP_PAYLOAD_BYTES) {
+         key.native_object = true;
+         key.native_object_payload_B = payload_B;
+         key.native_object_write_child_grid = true;
+         key.native_object_hw_payload = true;
+         key.native_object_decoupled_payload = true;
+         result = hk_apple9_native_object_check(dev, task_nir, NULL, &key,
+                                                &native, &reason);
+         if (result == VK_SUCCESS && native) {
+            native_decoupled = true;
+         } else {
+            key.native_object = false;
+            key.native_object_payload_B = 0;
+            key.native_object_write_child_grid = false;
+            key.native_object_hw_payload = false;
+            key.native_object_decoupled_payload = false;
+         }
+      }
    } else if (mesh && !task && !key.polygon_points) {
-      result = hk_apple9_native_mesh_check(mesh, &key, &native, &reason);
+      /* G7: Standalone MESH shader object / GPL pre-raster library. If it uses
+       * task payload or is an ESO mesh reading gl_NumWorkGroups without
+       * NO_TASK_SHADER_BIT_EXT, compile against the decoupled 0xe0/0xe1 ABI;
+       * otherwise compile taskless (which also pairs decoupled with standalone
+       * TASK leaves when payload and child gl_NumWorkGroups are unused). */
+      bool standalone = !state || key.is_library;
+      bool needs_task_payload =
+         mesh->info.task_payload_size > 0 ||
+         (!state && !(mesh_flags & VK_SHADER_CREATE_NO_TASK_SHADER_BIT_EXT) &&
+          hk_apple9_nir_reads_num_workgroups(mesh));
+      if (standalone && !fs_nir && mesh->info.clip_distance_array_size)
+         key.fs_reads_clip_distance = true;
+      if (standalone && needs_task_payload) {
+         uint32_t payload_B = mesh->info.task_payload_size;
+         if (hk_apple9_native_object_available_device(dev) &&
+             ALIGN_POT(payload_B, 16) + 16u <= AGX_NATIVE_OBJECT_MP_PAYLOAD_BYTES) {
+            key.native_object = true;
+            key.native_object_payload_B = payload_B;
+            key.native_object_hw_payload = true;
+            key.native_object_decoupled_payload = true;
+            result = hk_apple9_native_mesh_check(mesh, &key, &native, &reason);
+            if (result == VK_SUCCESS && native) {
+               native_decoupled = true;
+            } else {
+               key.native_object = false;
+               key.native_object_payload_B = 0;
+               key.native_object_hw_payload = false;
+               key.native_object_decoupled_payload = false;
+            }
+         }
+      } else {
+         result = hk_apple9_native_mesh_check(mesh, &key, &native, &reason);
+         if (result == VK_SUCCESS && native && standalone)
+            native_decoupled = true;
+      }
    } else if (gs && !mesh && !task && !tess && !per_vertex &&
             (!fs_inputs || hk_apple9_native_gs_enabled()) &&
             !producer_effects &&
@@ -4023,6 +4130,7 @@ hk_apple9_compile_graphics_mode(struct hk_device *dev, uint32_t count,
       key.native_object_payload_B = 0;
       key.native_object_write_child_grid = false;
       key.native_object_hw_payload = false;
+      key.native_object_decoupled_payload = false;
       key.native_task_bridge = true;
       bool bridge_ok = false;
       nir_shader *bridge_mesh = NULL;
@@ -4055,6 +4163,7 @@ hk_apple9_compile_graphics_mode(struct hk_device *dev, uint32_t count,
       bridge_key.native_object_payload_B = 0;
       bridge_key.native_object_write_child_grid = false;
       bridge_key.native_object_hw_payload = false;
+      bridge_key.native_object_decoupled_payload = false;
       bridge_key.native_task_bridge = true;
       bool bridge_ok = false;
       nir_shader *bridge_mesh = NULL;
@@ -4113,6 +4222,13 @@ hk_apple9_compile_graphics_mode(struct hk_device *dev, uint32_t count,
    }
 
    hk_apple9_identify_native_pair(count, native_out, &key);
+   if (native_decoupled) {
+      for (unsigned i = 0; i < count; ++i) {
+         struct hk_api_shader *nobj =
+            container_of(native_out[i], struct hk_api_shader, vk);
+         nobj->apple9_native_decoupled = true;
+      }
+   }
    if (native_only) {
       memcpy(out, native_out, count * sizeof(*out));
       return VK_SUCCESS;

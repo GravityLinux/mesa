@@ -85,7 +85,11 @@ check(unsigned threads, unsigned cull)
    CHECK(!info.layout.culling && !info.layout.primitive_components);
    nir_lower_vars_to_ssa(nir);
    nir_opt_dce(nir);
-   struct machine m = {0};
+   struct machine m = {
+      .variable_counts = true,
+      .expected_vertices = cull == 1 ? 0 : 3,
+      .expected_primitives = cull == 1 ? 0 : 1,
+   };
    /* A previous workgroup may leave arbitrary local memory. Mode 2 skips
     * the application cull store and must retain the unculled triangle. */
    memset(m.local, 0xa5, sizeof(m.local));
@@ -100,14 +104,16 @@ check(unsigned threads, unsigned cull)
    CHECK(m.controls == ALL_LANES && m.scalars == 1);
    const uint8_t indices[] = {2, 0, 1};
    for (unsigned i = 0; i < 3; ++i)
-      CHECK(m.local[i] == (cull == 1 ? 0 : indices[i]));
+      CHECK(m.local[i] == indices[i]);
    for (unsigned i = 0; i < 4; ++i)
       CHECK(m.local[info.layout.primitive_count_B + 8 + i] == 0);
-   for (unsigned v = 0; v < 3; ++v) {
-      CHECK(m.submitted_position[v][4] == 100 + v);
-      CHECK(m.submitted_position[v][5] == 37);
-      CHECK(m.submitted_position[v][6] == input[0]);
-      CHECK(m.submitted_position[v][7] == (input[0] ^ 0x1234));
+   if (cull != 1) {
+      for (unsigned v = 0; v < 3; ++v) {
+         CHECK(m.submitted_position[v][4] == 100 + v);
+         CHECK(m.submitted_position[v][5] == 37);
+         CHECK(m.submitted_position[v][6] == input[0]);
+         CHECK(m.submitted_position[v][7] == (input[0] ^ 0x1234));
+      }
    }
    free(m.value);
    ralloc_free(nir);

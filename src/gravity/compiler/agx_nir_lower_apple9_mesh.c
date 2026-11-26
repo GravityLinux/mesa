@@ -296,7 +296,9 @@ validate(nir_shader *nir, const struct agx_apple9_mesh_key *key,
             bool prim = is_primitive(intr->intrinsic);
             if (slot == VARYING_SLOT_PRIMITIVE_INDICES ||
                 slot == VARYING_SLOT_CULL_PRIMITIVE) {
-               if (!prim || !is_store(intr->intrinsic))
+               if (!prim ||
+                   (slot == VARYING_SLOT_CULL_PRIMITIVE &&
+                    !is_store(intr->intrinsic)))
                   return fail(
                      reason,
                      "Apple9 native index/cull output loads are not implemented");
@@ -353,7 +355,7 @@ validate(nir_shader *nir, const struct agx_apple9_mesh_key *key,
    if (max_idx_rows <= 4u) {
       layout->variable_idx_rows = false;
       layout->fixed_idx_rows = 4u;
-   } else if (idx_variable) {
+   } else if (idx_variable || key->cull_compaction) {
       layout->variable_idx_rows = true;
       layout->fixed_idx_rows = 0;
    } else {
@@ -744,6 +746,8 @@ payload_pointer(nir_builder *b, const struct lower *s, nir_def *offset)
       s->key->hw_payload
          ? nir_load_mesh_payload_base_apple9_agx(b)
          : nir_load_native_pointer_apple9_agx(b, .base = s->key->payload_uniform);
+   if (s->key->payload_data_offset_B)
+      offset = nir_iadd_imm(b, offset, s->key->payload_data_offset_B);
    return nir_iadd(b, nir_pack_64_2x32(b, base), nir_u2u64(b, offset));
 }
 
@@ -913,6 +917,12 @@ lower_intrinsic(nir_builder *b, nir_intrinsic_instr *intr, void *data)
                nir_store_global(b, value, address, .align_mul = 4);
             else
                store_local(b, s->key->output_root, value, offset, bits);
+         } else if (slot == VARYING_SLOT_PRIMITIVE_INDICES) {
+            nir_def *word = nir_iand_imm(b, offset, ~3u);
+            nir_def *shift = nir_imul_imm(b, nir_iand_imm(b, offset, 3u), 8u);
+            nir_def *raw = nir_load_local_apple9_agx(
+               b, word, .base = s->key->output_root);
+            values[c] = nir_iand_imm(b, nir_ushr(b, raw, shift), 0xffu);
          } else {
             values[c] = address
                            ? nir_load_global(b, 1, 32, address, .align_mul = 4)
@@ -1189,6 +1199,25 @@ agx_nir_apple9_taskless_object_guarded(const struct agx_apple9_mesh_key *key)
    return apple9_taskless_object(key, true);
 }
 
+void
+agx_nir_apple9_emit_query_add(nir_builder *b, nir_def *params_ptr,
+                              unsigned field_offset, nir_def *delta)
+{
+   nir_def *addr = nir_load_global(
+      b, 1, 64, nir_iadd_imm(b, params_ptr, field_offset),
+      .align_mul = 8, .access = ACCESS_NON_WRITEABLE);
+   nir_if *active = nir_push_if(b, nir_ine_imm(b, addr, 0));
+   active->control = nir_selection_control_dont_flatten;
+   nir_def *old = nir_global_atomic(b, 32, addr, delta,
+                                    .atomic_op = nir_atomic_op_iadd);
+   nir_if *carry = nir_push_if(b, nir_ult(b, nir_iadd(b, old, delta), old));
+   carry->control = nir_selection_control_dont_flatten;
+   nir_global_atomic(b, 32, nir_iadd_imm(b, addr, 4), nir_imm_int(b, 1),
+                     .atomic_op = nir_atomic_op_iadd);
+   nir_pop_if(b, carry);
+   nir_pop_if(b, active);
+}
+
 bool
 agx_nir_lower_apple9_native_object_ex(
    nir_shader *nir, bool enable_native_mesh,
@@ -1235,9 +1264,16 @@ agx_nir_lower_apple9_native_object_ex(
       options && options->payload_stride_B ? options->payload_stride_B : min_stride;
    bool write_child_grid = options && options->write_child_grid;
    bool hw_payload = key->hw_payload || (options && options->hw_payload);
+   uint16_t payload_data_offset_B =
+      options && options->payload_data_offset_B ? options->payload_data_offset_B
+                                                : key->payload_data_offset_B;
+   if (payload_data_offset_B && payload_data_offset_B != 16)
+      return fail(reason, "native object payload data offset must be 0 or 16");
    if ((payload_stride_B & 15) || payload_stride_B < min_stride ||
        payload_stride_B > AGX_APPLE9_MAX_TASK_PAYLOAD_BYTES ||
-       (hw_payload && write_child_grid &&
+       (payload_data_offset_B &&
+        payload_stride_B > AGX_APPLE9_MAX_TASK_PAYLOAD_BYTES - payload_data_offset_B) ||
+       (hw_payload && write_child_grid && !payload_data_offset_B &&
         payload_stride_B > AGX_APPLE9_MAX_TASK_PAYLOAD_BYTES - 16))
       return fail(reason, "native object task payload stride is invalid");
 
@@ -1304,20 +1340,30 @@ agx_nir_lower_apple9_native_object_ex(
    struct agx_apple9_mesh_key physical = *key;
    physical.physical_threads = physical_threads;
    physical.hw_payload = hw_payload;
+   physical.payload_data_offset_B = payload_data_offset_B;
    if (!agx_nir_lower_apple9_mesh(nir, &physical, info, reason))
       return false;
    memcpy(info->logical_size, logical_size, sizeof(logical_size));
    info->task_payload_stride_B = payload_stride_B;
    info->writes_child_grid = write_child_grid;
    info->reads_num_workgroups = reads_num_workgroups;
+   info->cond_render_guard = options && options->cond_render_guard;
+   info->query_instrumented = options && options->query_instrumentation;
    nir_lower_returns(nir);
    if (!agx_nir_mask_apple9_mesh_body(nir, &physical, NULL, reason))
       return false;
 
-   /* Initialize the local grid record to (0, 0, 0) from physical lane 0 before
-    * the user body runs so early returns or shaders without a dynamic launch
-    * cleanly publish an empty 0-group child grid. */
+   /* Extract the lowered user body when wrapping in a conditional rendering
+    * predicate guard (G9) so skipped draws run zero user instructions, count
+    * zero task invocations, and publish the pre-initialized (0, 0, 0) grid. */
    impl = nir_shader_get_entrypoint(nir);
+   nir_cf_list user_body;
+   if (info->cond_render_guard)
+      nir_cf_extract(&user_body, nir_before_impl(impl), nir_after_impl(impl));
+
+   /* Initialize the local grid record to (0, 0, 0) from physical lane 0 before
+    * the user body runs so early returns, predicated draws, or shaders without
+    * a dynamic launch cleanly publish an empty 0-group child grid. */
    nir_builder entry = nir_builder_at(nir_before_impl(impl));
    nir_push_if(&entry,
                nir_ieq_imm(&entry, nir_load_local_invocation_index(&entry), 0));
@@ -1325,6 +1371,55 @@ agx_nir_lower_apple9_native_object_ex(
       store_local(&entry, key->grid_root, nir_imm_int(&entry, 0),
                   nir_imm_int(&entry, key->grid_offset_B + 4 * c), 32);
    nir_pop_if(&entry, NULL);
+
+   nir_if *cond_if = NULL;
+   if (info->cond_render_guard) {
+      nir_def *pred_va = nir_load_ubo(
+         &entry, 1, 64, nir_imm_int(&entry, options->cond_render_ubo),
+         nir_imm_int(&entry, options->cond_render_pred_offset_B),
+         .align_mul = 8, .range_base = options->cond_render_pred_offset_B,
+         .range = 8);
+      nir_def *inverted = nir_load_ubo(
+         &entry, 1, 32, nir_imm_int(&entry, options->cond_render_ubo),
+         nir_imm_int(&entry, options->cond_render_inv_offset_B),
+         .align_mul = 4, .range_base = options->cond_render_inv_offset_B,
+         .range = 4);
+      nir_if *has_pred = nir_push_if(&entry, nir_ine_imm(&entry, pred_va, 0));
+      has_pred->control = nir_selection_control_dont_flatten;
+      nir_def *pred_val = nir_load_global(
+         &entry, 1, 32, pred_va, .align_mul = 4,
+         .access = ACCESS_NON_WRITEABLE);
+      nir_def *pred_active = nir_ixor(&entry, nir_ine_imm(&entry, pred_val, 0),
+                                      nir_ine_imm(&entry, inverted, 0));
+      nir_push_else(&entry, has_pred);
+      nir_def *unpred_active = nir_imm_true(&entry);
+      nir_pop_if(&entry, has_pred);
+      nir_def *active = nir_if_phi(&entry, pred_active, unpred_active);
+      cond_if = nir_push_if(&entry, active);
+      cond_if->control = nir_selection_control_dont_flatten;
+   }
+
+   if (info->query_instrumented) {
+      nir_def *qptr = nir_load_ubo(
+         &entry, 1, 64, nir_imm_int(&entry, options->query_ubo),
+         nir_imm_int(&entry, options->query_offset_B),
+         .align_mul = 8, .range_base = options->query_offset_B, .range = 8);
+      nir_if *qactive = nir_push_if(&entry, nir_ine_imm(&entry, qptr, 0));
+      qactive->control = nir_selection_control_dont_flatten;
+      nir_push_if(&entry,
+                  nir_ieq_imm(&entry, nir_load_local_invocation_index(&entry), 0));
+      agx_nir_apple9_emit_query_add(
+         &entry, qptr,
+         offsetof(struct agx_apple9_mesh_query_params, task_invocations),
+         nir_imm_int(&entry, logical_threads));
+      nir_pop_if(&entry, NULL);
+      nir_pop_if(&entry, qactive);
+   }
+
+   if (info->cond_render_guard) {
+      entry.cursor = nir_cf_reinsert(&user_body, entry.cursor);
+      nir_pop_if(&entry, cond_if);
+   }
 
    nir_builder b = nir_builder_at(nir_after_impl(impl));
    /* Application stores (including payload writes and all three grid words
@@ -1354,13 +1449,15 @@ agx_nir_lower_apple9_native_object_ex(
                         : nir_load_native_pointer_apple9_agx(
                              &b, .base = key->payload_uniform))
             : NULL;
+      unsigned child_grid_off_B =
+         payload_data_offset_B ? 0u : payload_stride_B;
       for (unsigned c = 0; c < 3; ++c) {
          nir_def *word = nir_bcsel(&b, active, g[c], nir_imm_int(&b, 0));
          store_local(&b, key->grid_root, word,
                      nir_imm_int(&b, key->grid_offset_B + 4 * c), 32);
          if (write_child_grid) {
             nir_store_global(&b, word,
-                             nir_iadd_imm(&b, base, payload_stride_B + 4 * c),
+                             nir_iadd_imm(&b, base, child_grid_off_B + 4 * c),
                              .align_mul = 4);
          }
       }

@@ -163,7 +163,8 @@ check(unsigned max_v, unsigned max_p, unsigned logical,
    if (ALIGN_POT(2 * max_p, 16) != ALIGN_POT(3 * max_p, 16))
       CHECK(!hk_apple9_native_shader_valid(&part.info, &stale, HK_APPLE9_NATIVE_MESH));
    stale = body; stale.cull_distances = 1;
-   CHECK(!hk_apple9_native_shader_valid(&part.info, &stale, HK_APPLE9_NATIVE_MESH));
+   /* G12: Line culling is now valid via compact-surviving-indices. */
+   CHECK(hk_apple9_native_shader_valid(&part.info, &stale, HK_APPLE9_NATIVE_MESH));
    stale = body; stale.publication_rounds = false;
    CHECK(!hk_apple9_native_shader_valid(&part.info, &stale, HK_APPLE9_NATIVE_MESH));
    uint32_t state[AGX_APPLE9_MESH_STATE_WORDS];
@@ -195,8 +196,9 @@ main(void)
       check(v, p, l, v, 0);
       check(v, p, l, 0, 0);
    }
-   /* Both line-cull forms and a third index component must decline before
-    * any upload. Points remain outside this admission class. */
+   /* G12: Line culling (CullPrimitive and CullDistance) is now natively
+    * supported via compact-surviving-indices. A 3rd index component on lines
+    * and mismatched points/2-index topology still decline cleanly. */
    for (unsigned bad = 0; bad < 4; ++bad) {
       nir_shader *nir = source(64, 126, 1);
       nir_builder b = nir_builder_at(nir_after_impl(nir_shader_get_entrypoint(nir)));
@@ -214,10 +216,19 @@ main(void)
       if (bad == 1)
          nir->info.cull_distance_array_size = 1;
       struct hk_apple9_graphics_key key = {0};
-      bool supported = true;
+      bool supported = false;
       const char *why = NULL;
       CHECK(hk_apple9_native_mesh_check(nir, &key, &supported, &why) == VK_SUCCESS);
-      CHECK(!supported && why);
+      if (bad < 2) {
+         CHECK(supported);
+         struct agx_shader_part lpart = {0};
+         struct agx_apple9_mesh_body_info lbody;
+         CHECK(hk_apple9_compile_native_mesh_program(nir, &key, &lpart, &lbody, &why));
+         CHECK(hk_apple9_native_shader_valid(&lpart.info, &lbody, HK_APPLE9_NATIVE_MESH));
+         free(lpart.binary);
+      } else {
+         CHECK(!supported && why);
+      }
       ralloc_free(nir);
    }
    /* V=256, P=255 lines with per-primitive color (misc.max_lines shape):

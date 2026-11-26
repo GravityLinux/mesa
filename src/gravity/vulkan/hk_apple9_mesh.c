@@ -561,12 +561,16 @@ hk_apple9_native_shader_valid(const struct agx_shader_info *code,
        k->primitive_count_bits != expected.primitive_count_bits ||
        k->payload_uniform != expected.payload_uniform ||
        k->grid_root != expected.grid_root || k->grid_offset_B ||
+       (k->payload_data_offset_B && k->payload_data_offset_B != 16) ||
        code->workgroup_size[0] != k->physical_threads ||
        !local_allocation_valid(code, body, stage) ||
        body->task_payload_size_B > AGX_APPLE9_MAX_TASK_PAYLOAD_BYTES ||
        (body->task_payload_stride_B & 15) ||
        body->task_payload_stride_B < ALIGN_POT(body->task_payload_size_B, 16) ||
        body->task_payload_stride_B > AGX_APPLE9_MAX_TASK_PAYLOAD_BYTES ||
+       ((k->hw_payload || k->payload_data_offset_B) &&
+        agx_apple9_task_payload_alloc_bytes(body) >
+           AGX_APPLE9_MAX_TASK_PAYLOAD_BYTES) ||
        code->apple9_writes_point_size != body->writes_point_size ||
        code->writes_layer_viewport != body->writes_layer_viewport ||
        code->apple9_clip_distance_count != body->clip_distances ||
@@ -581,21 +585,16 @@ hk_apple9_native_shader_valid(const struct agx_shader_info *code,
       if (!logical_limit ||
           !logical_size_valid(body->logical_size, logical_limit))
          return false;
-      if (k->hw_payload &&
-          (!hk_apple9_native_mesh_enabled() ||
-           (body->writes_child_grid &&
-            body->task_payload_stride_B > AGX_APPLE9_MAX_TASK_PAYLOAD_BYTES - 16)))
+      if (k->hw_payload && !hk_apple9_native_mesh_enabled())
          return false;
       return !body->layout.local_size_B && !body->reads_native_payload &&
              !body->reads_child_grid;
    }
-   if (body->writes_child_grid ||
+   if (body->writes_child_grid || body->cond_render_guard ||
        ((body->task_payload_size_B || body->reads_native_payload ||
          body->reads_child_grid || k->hw_payload) &&
         !hk_apple9_native_mesh_enabled()) ||
-       (body->reads_child_grid && !body->reads_native_payload) ||
-       (k->hw_payload && body->reads_child_grid &&
-        body->task_payload_stride_B > AGX_APPLE9_MAX_TASK_PAYLOAD_BYTES - 16))
+       (body->reads_child_grid && !body->reads_native_payload))
       return false;
    const struct agx_apple9_mesh_layout *l = &body->layout;
    if (body->primitive_vertices) {
@@ -648,9 +647,7 @@ hk_apple9_native_shader_valid(const struct agx_shader_info *code,
       unsigned n = l->vertex_components + link;
       return k->physical_threads == AGX_APPLE9_NATIVE_SERIAL_THREADS &&
              !body->primitive_broadcast &&
-             (l->indices_per_primitive == 3 ||
-              ((l->indices_per_primitive == 2 || l->indices_per_primitive == 1) &&
-               !body->cull_primitive && !body->cull_distances)) &&
+             (l->indices_per_primitive >= 1 && l->indices_per_primitive <= 3) &&
              body->writes_point_size == (l->indices_per_primitive == 1) &&
              l->vertex_components >= non_varying &&
              n <= 4 + AGX_APPLE9_MAX_VARYING_COMPONENTS &&

@@ -192,7 +192,7 @@ hk_hash_apple9_native_mesh_abi(struct mesa_blake3 *ctx)
       hk_apple9_native_task_bridge_enabled(),
       2, /* 2D/3D-linearized compute-task records and dynamic overflow bridge. */
       hk_apple9_native_object_enabled(),
-      2, /* Phase 2B native OBJECT -> MESH with 0xe0/0xe1 per-parent payload and dual-leaf Task Bridge cascade. */
+      3, /* Native OBJECT->MESH with 0xe0/0xe1 decoupled payload, cond_render, queries, and compact culling. */
       1, /* Guarded empty-grid taskless object/mesh for indirect & cond render. */
       1, /* Multiview native mesh layer lowering from root.draw.view_index. */
       1, /* Native-only indirect output-slot lowering without fallback bloat. */
@@ -486,7 +486,11 @@ hk_make_feature_key(const struct vk_features *feats)
           ((!feats || feats->pipelineRobustness)
               ? HK_FEAT_PIPELINE_ROBUSTNESS : 0) |
           ((!feats || feats->graphicsPipelineLibrary)
-              ? HK_FEAT_GPL : 0);
+              ? HK_FEAT_GPL : 0) |
+          ((!feats || feats->conditionalRendering)
+              ? HK_FEAT_COND_RENDER : 0) |
+          ((!feats || feats->meshShaderQueries)
+              ? HK_FEAT_MESH_QUERIES : 0);
 }
 
 static void
@@ -745,7 +749,7 @@ hk_deserialize_shader(struct hk_device *dev, struct blob_reader *blob,
 }
 
 /* Version the container independently of the hardware programs it owns. */
-#define HK_SHADER_CONTAINER_VERSION 0x484b0018u
+#define HK_SHADER_CONTAINER_VERSION 0x484b0019u
 
 static VkResult
 hk_deserialize_api_shader_inner(struct vk_device *vk_dev, struct blob_reader *blob,
@@ -791,6 +795,7 @@ hk_deserialize_api_shader_inner(struct vk_device *vk_dev, struct blob_reader *bl
    }
    blob_copy_bytes(blob, obj->apple9_native_pair_id,
                    sizeof(obj->apple9_native_pair_id));
+   obj->apple9_native_decoupled = blob_read_uint8(blob);
    struct hk_physical_device *pdev = hk_device_physical(dev);
    /* Logical-off open under a physical-on device shares the physical
     * shaderBinaryUUID: structurally validate optional child native leaves from
@@ -847,8 +852,7 @@ hk_deserialize_api_shader_inner(struct vk_device *vk_dev, struct blob_reader *bl
       const struct hk_shader *t = &obj->variants[0];
       if (t->info.apple9_native_stage == HK_APPLE9_NATIVE_OBJECT) {
          uint32_t payload_alloc_B =
-            t->info.apple9_native.task_payload_stride_B +
-            (t->info.apple9_native.writes_child_grid ? 16 : 0);
+            agx_apple9_task_payload_alloc_bytes(&t->info.apple9_native);
          if (!leaf_object_ok ||
              t->info.apple9_native.key.physical_threads >
                 AGX_NATIVE_OBJECT_MAX_THREADS ||
@@ -869,8 +873,7 @@ hk_deserialize_api_shader_inner(struct vk_device *vk_dev, struct blob_reader *bl
       const struct hk_shader *m = &obj->variants[HK_MESH_VARIANT_MAIN];
       const struct hk_mesh_info *mi = &m->info.mesh;
       uint32_t mesh_payload_alloc_B =
-         m->info.apple9_native.task_payload_stride_B +
-         (m->info.apple9_native.reads_child_grid ? 16 : 0);
+         agx_apple9_task_payload_alloc_bytes(&m->info.apple9_native);
       if ((mi->native_object &&
            (!leaf_object_ok ||
             (m->info.apple9_native.key.hw_payload &&
@@ -1054,6 +1057,7 @@ hk_api_shader_serialize(struct vk_device *vk_dev,
    blob_write_uint8(blob, obj->apple9_native_stage_mask);
    blob_write_bytes(blob, obj->apple9_native_pair_id,
                     sizeof(obj->apple9_native_pair_id));
+   blob_write_uint8(blob, obj->apple9_native_decoupled);
 
    hk_foreach_variant(obj, shader) {
       hk_shader_serialize(vk_dev, shader, blob);

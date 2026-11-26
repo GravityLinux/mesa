@@ -137,24 +137,30 @@ check(unsigned max_v, unsigned max_p, unsigned logical,
    nir_lower_vars_to_ssa(nir);
    nir_opt_dce(nir);
    nir_validate_shader(nir, "primitive transport executor");
+   unsigned surviving = 0;
+   for (unsigned p = 0; p < primitives; ++p) {
+      if (!(cull && p % 3 == 1))
+         ++surviving;
+   }
    struct machine m = {.variable_counts = true,
       .shared_begin = body.shared_offset_B, .shared_end = body.local_allocation_B,
-      .expected_vertices = primitives ? vertices + primitives : 0,
-      .expected_primitives = primitives, .num_groups = {vertices, primitives, 1}};
+      .expected_vertices = surviving ? vertices + surviving : 0,
+      .expected_primitives = surviving, .num_groups = {vertices, primitives, 1}};
    memset(m.local, 0xa5, sizeof(m.local));
    m.value = calloc(impl->ssa_alloc, sizeof(*m.value));
    CHECK(m.value);
    execute(&m, &impl->body, ALL_LANES);
    CHECK(m.controls == ALL_LANES);
+   unsigned out_p = 0;
    for (unsigned p = 0; p < primitives; ++p) {
-      bool culled = cull && p % 3 == 1;
+      if (cull && p % 3 == 1)
+         continue;
       unsigned corner = last ? indices_per_primitive - 1 : 0;
-      unsigned provoking = (2 * p + (culled ? 0 : corner)) % vertices;
-      unsigned duplicate = vertices + p;
+      unsigned provoking = (2 * p + corner) % vertices;
+      unsigned duplicate = vertices + out_p;
       for (unsigned c = 0; c < indices_per_primitive; ++c) {
-         unsigned index = c == corner ? duplicate
-                          : (2 * p + (culled ? 0 : c)) % vertices;
-         CHECK(m.local[indices_per_primitive * p + c] == index);
+         unsigned index = c == corner ? duplicate : (2 * p + c) % vertices;
+         CHECK(m.local[indices_per_primitive * out_p + c] == index);
       }
       for (unsigned c = 0; c < 3; ++c) {
          CHECK(at(&m, &body, VARYING_SLOT_VAR0 + c, 2, duplicate) ==
@@ -167,7 +173,9 @@ check(unsigned max_v, unsigned max_p, unsigned logical,
       CHECK(at(&m, &body, VARYING_SLOT_VAR4, 1, duplicate) == 0x40000 + p);
       CHECK(at(&m, &body, VARYING_SLOT_VAR4, 2, duplicate) == 0x50000 + p);
       CHECK(at(&m, &body, VARYING_SLOT_PRIMITIVE_ID, 0, duplicate) == 0x60000 + p);
+      ++out_p;
    }
+   CHECK(out_p == surviving);
    for (unsigned v = 0; v < vertices; ++v)
       for (unsigned c = 0; c < 4; ++c)
          CHECK(at(&m, &body, VARYING_SLOT_POS, c, v) == 0x10000 + 256 * c + v);

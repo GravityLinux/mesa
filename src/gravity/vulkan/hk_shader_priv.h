@@ -42,6 +42,10 @@ enum hk_feature_key {
     * graphics pipeline library and not propagated onto the VS stage. */
    HK_FEAT_PIPELINE_ROBUSTNESS = BITFIELD_BIT(6),
    HK_FEAT_GPL = BITFIELD_BIT(7),
+   /* Conditional rendering instruments native OBJECT prologues. */
+   HK_FEAT_COND_RENDER = BITFIELD_BIT(8),
+   /* Mesh shader queries instrument native OBJECT/MESH shaders. */
+   HK_FEAT_MESH_QUERIES = BITFIELD_BIT(9),
 };
 
 
@@ -129,7 +133,7 @@ void hk_nir_opts(nir_shader *nir, void *data);
 void hk_apple9_lower_fs_statistics(nir_shader *nir);
 void hk_apple9_lower_prerast_sysvals(nir_shader *nir,
                                      mesa_shader_stage sw_stage);
-void hk_apple9_lower_primitive_fs(nir_shader *nir, bool native_mesh);
+bool hk_apple9_lower_primitive_fs(nir_shader *nir, bool native_mesh);
 void hk_apple9_lower_primitive_fs_hw(
    nir_shader *nir, const struct agx_apple9_mesh_layout *mesh_layout);
 
