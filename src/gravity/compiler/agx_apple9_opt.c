@@ -5,7 +5,9 @@
 
 #include "agx_apple9_ir.h"
 #include "util/bitscan.h"
+#include "util/half_float.h"
 #include "util/hash_table.h"
+#include "util/u_math.h"
 #include "util/u_memory.h"
 
 /* Selection creates address arithmetic and packing which did not exist
@@ -323,19 +325,29 @@ select_float_sources(struct agx_apple9_vir_instr *I,
     * FP32 modifier folding must not change their interpretation. */
    if (I->encoding == AGX_APPLE9_ENC_HALF_COMPARE_SELECT)
       return;
-   bool special = I->encoding == AGX_APPLE9_ENC_FLOAT_SPECIAL;
+   bool special = I->encoding == AGX_APPLE9_ENC_FLOAT_SPECIAL ||
+                  I->encoding == AGX_APPLE9_ENC_HALF_SPECIAL;
    bool select = I->op == AGX_APPLE9_VIR_SELECT;
-   bool minmax = I->op == AGX_APPLE9_VIR_FMIN || I->op == AGX_APPLE9_VIR_FMAX;
+   bool half = I->encoding == AGX_APPLE9_ENC_HALF_SPECIAL ||
+               I->op == AGX_APPLE9_VIR_HADD || I->op == AGX_APPLE9_VIR_HSUB ||
+               I->op == AGX_APPLE9_VIR_HMUL || I->op == AGX_APPLE9_VIR_HFMA ||
+               I->op == AGX_APPLE9_VIR_HMIN || I->op == AGX_APPLE9_VIR_HMAX;
+   bool minmax = I->op == AGX_APPLE9_VIR_FMIN || I->op == AGX_APPLE9_VIR_FMAX ||
+                 I->op == AGX_APPLE9_VIR_HMIN || I->op == AGX_APPLE9_VIR_HMAX;
    unsigned condition = I->immediate & 0xff;
    if (select && condition != AGX_APPLE9_SELECT_FEQ &&
        condition != AGX_APPLE9_SELECT_FGT && condition != AGX_APPLE9_SELECT_FLT)
       return;
-   if (!special && !select && !minmax && I->op != AGX_APPLE9_VIR_FADD && I->op != AGX_APPLE9_VIR_FSUB &&
+   if (!special && !select && !minmax && !half &&
+       I->op != AGX_APPLE9_VIR_FADD && I->op != AGX_APPLE9_VIR_FSUB &&
        I->op != AGX_APPLE9_VIR_FMUL && I->op != AGX_APPLE9_VIR_FMA)
       return;
 
    if (I->op == AGX_APPLE9_VIR_FSUB) {
       I->op = AGX_APPLE9_VIR_FADD;
+      I->src_neg_mask ^= 2;
+   } else if (I->op == AGX_APPLE9_VIR_HSUB) {
+      I->op = AGX_APPLE9_VIR_HADD;
       I->src_neg_mask ^= 2;
    }
 
@@ -354,7 +366,8 @@ select_float_sources(struct agx_apple9_vir_instr *I,
               producer->op != AGX_APPLE9_VIR_IAND))
             break;
          uint32_t mask = producer->op == AGX_APPLE9_VIR_IXOR
-            ? 0x80000000u : 0x7fffffffu;
+            ? (half ? 0x8000u : 0x80000000u)
+            : (half ? 0x7fffu : 0x7fffffffu);
          int source = -1;
          if (producer->nr_srcs == 2 && !producer->alu_src_uniform_mask &&
              !producer->alu_src_immediate_mask) {
@@ -400,7 +413,7 @@ select_float_sources(struct agx_apple9_vir_instr *I,
                                           : AGX_APPLE9_ENC_SELECT_GPR_WIDE;
       return;
    }
-   if (special || minmax)
+   if (special || minmax || half)
       return;
 
    /* Inline constants use an exact minifloat. Preserve unrepresentable
@@ -791,10 +804,16 @@ inline_alu_sources(struct agx_apple9_vir_instr *I,
       special || (I->encoding < AGX_APPLE9_ENC_COUNT &&
                   agx_apple9_encoding_info(I->encoding)->uniform_src_mask != 0);
    const bool shift = info->family == AGX_APPLE9_VIR_FAMILY_SHIFT;
-   const bool fma = I->op == AGX_APPLE9_VIR_FMA;
+   const bool fma = I->op == AGX_APPLE9_VIR_FMA || I->op == AGX_APPLE9_VIR_HFMA;
+   const bool fp32_fma = I->op == AGX_APPLE9_VIR_FMA;
+   const bool half_imm = I->op == AGX_APPLE9_VIR_HFMA ||
+                         I->op == AGX_APPLE9_VIR_HMIN ||
+                         I->op == AGX_APPLE9_VIR_HMAX;
    const bool minmax_float =
-      (I->op == AGX_APPLE9_VIR_FMIN || I->op == AGX_APPLE9_VIR_FMAX) &&
-      I->encoding == AGX_APPLE9_ENC_MINMAX_COMPACT;
+      ((I->op == AGX_APPLE9_VIR_FMIN || I->op == AGX_APPLE9_VIR_FMAX) &&
+       I->encoding == AGX_APPLE9_ENC_MINMAX_COMPACT) ||
+      ((I->op == AGX_APPLE9_VIR_HMIN || I->op == AGX_APPLE9_VIR_HMAX) &&
+       I->encoding == AGX_APPLE9_ENC_HALF_MINMAX);
    const bool dual_uniform =
       !!(info->props & AGX_APPLE9_VIR_PROP_INLINE_DUAL_UNIFORM);
    const unsigned arity = shift ? I->nr_srcs : info->arity;
@@ -821,16 +840,19 @@ inline_alu_sources(struct agx_apple9_vir_instr *I,
       if ((fma || minmax_float) && !filled && constant[reg[s]]) {
          /* The literal takes this slot's modifiers below. FMA operand B
           * and min/max operand A have no fourth mantissa bit. */
-         uint32_t literal = values[reg[s]];
+         uint32_t raw = half_imm
+            ? fui(_mesa_half_to_float((uint16_t)(values[reg[s]] & 0xffffu)))
+            : values[reg[s]];
+         uint32_t literal = raw;
          if (I->src_abs_mask & BITFIELD_BIT(s)) literal &= 0x7fffffffu;
          if (I->src_neg_mask & BITFIELD_BIT(s)) literal ^= 0x80000000u;
          uint8_t encoded;
          bool low;
-         bool wide = minmax_float || s == 2;
+         bool wide = minmax_float || s == 2 || (fma && half_imm);
          if (wide ? agx_apple9_encode_float_immediate_wide(literal, &encoded, &low)
                   : agx_apple9_encode_float_immediate(literal, &encoded)) {
             file[s] = AGX_APPLE9_FILE_IMMEDIATE;
-            value[s] = values[reg[s]];
+            value[s] = raw;
             continue;
          }
       }
@@ -883,7 +905,7 @@ inline_alu_sources(struct agx_apple9_vir_instr *I,
       I->nr_srcs = source;
       if (special && I->alu_src_uniform_mask)
          I->encoding = AGX_APPLE9_ENC_FLOAT_SPECIAL_UNIFORM;
-      if (fma) {
+      if (fp32_fma) {
          I->encoding = (I->src_abs_mask & 3)
             ? AGX_APPLE9_ENC_FLOAT3_MODIFIER_EXTENDED
             : AGX_APPLE9_ENC_FLOAT3_EXTENDED;
@@ -947,7 +969,7 @@ inline_alu_sources(struct agx_apple9_vir_instr *I,
    I->nr_srcs = source;
    if (special && I->alu_src_uniform_mask)
       I->encoding = AGX_APPLE9_ENC_FLOAT_SPECIAL_UNIFORM;
-   if (fma) {
+   if (fp32_fma) {
       I->encoding = (I->src_abs_mask & 3)
          ? AGX_APPLE9_ENC_FLOAT3_MODIFIER_EXTENDED
          : AGX_APPLE9_ENC_FLOAT3_EXTENDED;
@@ -1001,19 +1023,25 @@ fold_saturate(struct agx_apple9_vir_program *p, const uint32_t *replacement)
       struct agx_apple9_vir_instr *I = p->instructions[i];
       if (I->op != AGX_APPLE9_VIR_FSAT)
          continue;
+      bool half = I->encoding == AGX_APPLE9_ENC_HALF_SAT;
       unsigned source = I->src[0];
       struct agx_apple9_vir_instr *producer = definitions[source];
+      bool producer_half = producer &&
+         (producer->encoding == AGX_APPLE9_ENC_HALF2 ||
+          producer->encoding == AGX_APPLE9_ENC_HALF3 ||
+          producer->encoding == AGX_APPLE9_ENC_HALF_SPECIAL);
       /* Keep the unclamped value when it has another use. Moving a pure
        * producer into its sole clamp use preserves SSA and source lifetime;
        * an execution-mask transition would change its active lanes. */
       if (producer && producer->op != AGX_APPLE9_VIR_FSAT &&
+          producer_half == half &&
           producer->dest_components == 1 && uses[source] == 1 &&
           uses[I->dest] && scope[source] == scope[I->dest] &&
           agx_apple9_supports_saturate(producer)) {
          uint32_t dest = I->dest;
          *I = *producer;
          I->dest = dest;
-      } else {
+      } else if (!half) {
          /* Adding positive zero applies the ordinary FP32 canonicalization
           * before clamping. This also handles a load, select or rounding
           * result whose producer has no supported saturation modifier. */

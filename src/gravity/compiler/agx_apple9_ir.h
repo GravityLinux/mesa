@@ -1053,8 +1053,10 @@ agx_apple9_instr_immediate_encodable(const struct agx_apple9_vir_instr *I,
          return agx_apple9_encode_float_immediate_wide(value, &encoded, &low);
       return value <= UINT8_MAX;
    }
-   if (I->encoding == AGX_APPLE9_ENC_MINMAX_COMPACT && slot == 1) {
-      if (I->op == AGX_APPLE9_VIR_FMIN || I->op == AGX_APPLE9_VIR_FMAX)
+   if ((I->encoding == AGX_APPLE9_ENC_MINMAX_COMPACT ||
+        I->encoding == AGX_APPLE9_ENC_HALF_MINMAX) && slot == 1) {
+      if (I->op == AGX_APPLE9_VIR_FMIN || I->op == AGX_APPLE9_VIR_FMAX ||
+          I->op == AGX_APPLE9_VIR_HMIN || I->op == AGX_APPLE9_VIR_HMAX)
          return agx_apple9_encode_float_immediate_wide(value, &encoded, &low);
       return value <= UINT8_MAX;
    }

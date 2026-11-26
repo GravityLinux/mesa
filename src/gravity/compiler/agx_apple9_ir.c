@@ -3783,9 +3783,6 @@ apple9_propagate_source_register_classes(struct agx_apple9_vir_program *program,
                uint32_t address = instruction->src[gprs + 1 + c];
                if (address >= program->value_count)
                   goto invalid;
-               if (program->max_phys[address] == AGX_APPLE9_PHYS_INVALID ||
-                   program->max_phys[address] > 62 + c)
-                  program->max_phys[address] = 62 + c;
             }
          }
          continue;
@@ -5332,43 +5329,44 @@ pack_half_alu(const struct agx_apple9_vir_instr *I, const uint8_t *phys,
    bool fma = I->op == AGX_APPLE9_VIR_HFMA;
    bool mixed = I->op == AGX_APPLE9_VIR_HMUL_MIXED;
    unsigned count = fma ? 3 : 2;
+   uint32_t source[3];
+   uint8_t live;
    if (I->encoding != (fma ? AGX_APPLE9_ENC_HALF3 : AGX_APPLE9_ENC_HALF2) ||
-       I->nr_srcs != count || I->immediate || I->alu_src_uniform_mask ||
-       I->alu_src_immediate_mask || I->src_abs_mask || I->src_neg_mask ||
-       I->saturate || phys[I->dest] >= AGX_APPLE9_GPR_COUNT)
+       I->immediate || phys[I->dest] >= AGX_APPLE9_GPR_COUNT ||
+       !apple9_alu_sources(I, phys, count, source, &live) ||
+       (mixed && (I->alu_src_uniform_mask || I->alu_src_immediate_mask ||
+                  I->src_abs_mask || I->src_neg_mask)) ||
+       (!fma && I->alu_src_immediate_mask) ||
+       (I->alu_src_immediate_mask & 1) ||
+       ((I->src_abs_mask | I->src_neg_mask) & ~BITFIELD_MASK(count)))
       return false;
-   for (unsigned s = 0; s < count; ++s) {
-      if (phys[I->src[s]] >= AGX_APPLE9_GPR_COUNT)
-         return false;
-   }
 
    unsigned dst = phys[I->dest];
+   unsigned inline_mask = I->alu_src_uniform_mask | I->alu_src_immediate_mask;
    if (fma && I->scoreboard_slot == AGX_APPLE9_SCOREBOARD_SLOT_NONE &&
-       dst < 64 && phys[I->src[0]] < 64 && phys[I->src[1]] < 64 &&
-       phys[I->src[2]] < 64) {
-      unsigned s0 = phys[I->src[0]];
-      unsigned s1 = phys[I->src[1]];
-      unsigned s2 = phys[I->src[2]];
+       !inline_mask && !I->src_abs_mask && !I->src_neg_mask && !I->saturate &&
+       dst < 64 && source[0] < 64 && source[1] < 64 && source[2] < 64) {
+      unsigned s0 = source[0], s1 = source[1], s2 = source[2];
       unsigned fma_op = 0, src_a = 0, src_b = 0;
       bool live_a = false, live_b = false;
       if (dst == s2 && s0 != dst && s1 != dst) {
          fma_op = 2;
          src_a = s0;
          src_b = s1;
-         live_a = !!(I->live_after_mask & 1u);
-         live_b = !!(I->live_after_mask & 2u);
+         live_a = !!(live & 1u);
+         live_b = !!(live & 2u);
       } else if (dst == s1 && s0 != dst && s2 != dst) {
          fma_op = 3;
          src_a = s0;
          src_b = s2;
-         live_a = !!(I->live_after_mask & 1u);
-         live_b = !!(I->live_after_mask & 4u);
+         live_a = !!(live & 1u);
+         live_b = !!(live & 4u);
       } else if (dst == s0 && s1 != dst && s2 != dst) {
          fma_op = 3;
          src_a = s1;
          src_b = s2;
-         live_a = !!(I->live_after_mask & 2u);
-         live_b = !!(I->live_after_mask & 4u);
+         live_a = !!(live & 2u);
+         live_b = !!(live & 4u);
       }
       if (fma_op) {
          if (src_a == src_b)
@@ -5385,11 +5383,14 @@ pack_half_alu(const struct agx_apple9_vir_instr *I, const uint8_t *phys,
    }
 
    /* Half ALU operands name 16-bit register halves. Word allocation places
-    * each scalar in its low half; source bit zero and destination bit three
-    * select the low half. Register extension and dependency fields retain
-    * the compact floating-point layout. */
-   uint8_t bytes[8] = {0, 0, fma ? 0x1e : (I->op == AGX_APPLE9_VIR_HMUL || mixed) ? 0x1d : 0x1c,
-                       0, fma ? 0x81 : 0, 0, 0, 0};
+    * each scalar in its low half; source bit zero and destination bit zero
+    * clear for 16-bit operands. Extended modifier/saturate forms match FP32
+    * float2/float3 layouts. */
+   uint8_t bytes[12] = {
+      0, 0,
+      fma ? 0x1e : (I->op == AGX_APPLE9_VIR_HMUL || mixed) ? 0x1d : 0x1c,
+      0, fma ? 0x81 : 0, 0, 0, 0, 0, 0, 0, 0,
+   };
    if (mixed) {
       set_bits(bytes, 0, 1, 1);
       set_bits(bytes, 8, 1, 1);
@@ -5398,18 +5399,110 @@ pack_half_alu(const struct agx_apple9_vir_instr *I, const uint8_t *phys,
    set_bits(bytes, 22, 2, (dst >> 4) & 3);
    set_bits(bytes, fma ? 60 : 44, 1, dst >> 6);
    for (unsigned s = 0; s < count; ++s) {
-      unsigned source = s;
-      unsigned reg = phys[I->src[source]];
+      if (inline_mask & BITFIELD_BIT(s))
+         continue;
+      unsigned reg = source[s];
       set_bits(bytes, 9 + 16 * s, 6, reg & 63);
       set_bits(bytes, s == 2 ? 38 : (fma ? 56 : 40) + 2 * s, 1, reg >> 6);
-      if (I->live_after_mask & (1u << source)) {
+      if (live & (1u << s)) {
          set_bits(bytes, 15 + 16 * s, 1, 1);
          set_bits(bytes, s == 2 ? 39 : 19 + s, 1, 0);
       }
    }
-   if (I->op == AGX_APPLE9_VIR_HSUB)
-      set_bits(bytes, 43, 1, 1);
-   packed_init(packed, bytes, fma ? 8 : 6);
+   if (!fma) {
+      for (unsigned s = 0; s < 2; ++s) {
+         if (!(I->alu_src_uniform_mask & BITFIELD_BIT(s)))
+            continue;
+         bytes[1 + 2 * s] = (uint8_t)((source[s] & 63) << 1);
+         set_bits(bytes, s ? 41 : 39, 1, 1);
+         set_bits(bytes, s ? 20 : 19, 1, (source[s] >> 6) & 1);
+         set_bits(bytes, s ? 42 : 40, 1, source[s] >> 7);
+      }
+      if ((I->op == AGX_APPLE9_VIR_HSUB) ^ !!(I->src_neg_mask & 2))
+         set_bits(bytes, 43, 1, 1);
+      unsigned length = 6;
+      if (I->src_abs_mask) {
+         /* Unlike 12-byte FP32 FMUL.abs, half-precision HADD.abs and HMUL.abs
+          * both use the 10-byte extension form (verified against G16G Metal
+          * output: hmul.abs at +0..+9 followed directly by next insn at +10). */
+         set_bits(bytes, 32, 2, 2);
+         set_bits(bytes, 49, 1, I->src_neg_mask & 1);
+         set_bits(bytes, 57, 1, I->saturate);
+         set_bits(bytes, 64, 2, I->src_abs_mask);
+         *packed_layout = AGX_APPLE9_DEPENDENCY_MASK_45_47_61_63;
+         length = 10;
+      } else if (I->saturate || (I->src_neg_mask & 1)) {
+         set_bits(bytes, 32, 2, 1);
+         set_bits(bytes, 49, 1, I->src_neg_mask & 1);
+         set_bits(bytes, 57, 1, I->saturate);
+         *packed_layout = AGX_APPLE9_DEPENDENCY_MASK_45_47_61_63;
+         length = 8;
+      }
+      packed_init(packed, bytes, length);
+      return true;
+   }
+
+   unsigned neg_mask = I->src_neg_mask;
+   if (I->alu_src_uniform_mask & 1) {
+      bytes[1] = (uint8_t)((source[0] & 63) << 1);
+      set_bits(bytes, 55, 1, 1);
+      set_bits(bytes, 19, 1, (source[0] >> 6) & 1);
+      set_bits(bytes, 56, 1, source[0] >> 7);
+   }
+   for (unsigned s = 1; s < 3; ++s) {
+      if (!(inline_mask & BITFIELD_BIT(s)))
+         continue;
+      uint8_t encoded;
+      bool low = false;
+      bool imm = (I->alu_src_immediate_mask & BITFIELD_BIT(s)) != 0;
+      unsigned imm_sign = 0;
+      if (imm) {
+         /* Both HFMA inline immediate slots carry a wide 4-bit-mantissa
+          * minifloat with low mantissa in bit 0 of the index byte and sign in
+          * bit 20 (src1) or bit 39 (src2) (verified on G16G Metal & silicon). */
+         if (!agx_apple9_encode_float_immediate_wide(source[s], &encoded, &low))
+            return false;
+         if (!(I->src_abs_mask & BITFIELD_BIT(s)))
+            imm_sign = (source[s] >> 31) ^ ((neg_mask >> s) & 1);
+         neg_mask &= ~BITFIELD_BIT(s);
+      } else {
+         encoded = (uint8_t)((source[s] & 63) << 1);
+      }
+      if (s == 1) {
+         bytes[3] = imm ? (uint8_t)((encoded & ~1u) | low) : encoded;
+         set_bits(bytes, 57, 1, 1);
+         set_bits(bytes, 20, 1,
+                  imm ? imm_sign
+                      : ((I->alu_src_uniform_mask & 2) ? (source[s] >> 6) & 1 : 0));
+         set_bits(bytes, 58, 1,
+                  (I->alu_src_uniform_mask & 2) ? source[s] >> 7 : 0);
+      } else {
+         bytes[5] = imm ? (uint8_t)((encoded & ~1u) | low) : encoded;
+         set_bits(bytes, 37, 1, 1);
+         set_bits(bytes, 39, 1,
+                  imm ? imm_sign
+                      : ((I->alu_src_uniform_mask & 4) ? (source[s] >> 6) & 1 : 0));
+         set_bits(bytes, 38, 1,
+                  (I->alu_src_uniform_mask & 4) ? source[s] >> 7 : 0);
+      }
+   }
+   set_bits(bytes, 35, 1, !!(I->src_abs_mask & 4));
+   set_bits(bytes, 36, 1, !!(neg_mask & 4));
+   set_bits(bytes, 59, 1, !!(neg_mask & 1) ^ !!(neg_mask & 2));
+   unsigned length = 8;
+   if (I->src_abs_mask & 3) {
+      set_bits(bytes, 32, 2, 3);
+      set_bits(bytes, 73, 1, I->saturate);
+      set_bits(bytes, 80, 2, I->src_abs_mask & 3);
+      *packed_layout = AGX_APPLE9_DEPENDENCY_MASK_61_63_77_79;
+      length = 12;
+   } else if (I->saturate) {
+      set_bits(bytes, 32, 2, 2);
+      set_bits(bytes, 73, 1, 1);
+      *packed_layout = AGX_APPLE9_DEPENDENCY_MASK_61_63_77_79;
+      length = 10;
+   }
+   packed_init(packed, bytes, length);
    return true;
 }
 
@@ -6161,8 +6254,7 @@ pack_minmax(const struct agx_apple9_vir_instr *instruction, const uint8_t *phys,
    bool floating = desc->floating;
    /* FP32 min/max takes a wide minifloat operand B; integer min/max takes
     * an 8-bit unsigned immediate (0..255). */
-   if (instruction->alu_src_immediate_mask &&
-       (half || (instruction->src_neg_mask & 2)))
+   if (instruction->alu_src_immediate_mask && (instruction->src_neg_mask & 2))
       return false;
    if (instruction->encoding != info->fixed_encoding ||
        instruction->nr_srcs + util_bitcount(instruction->alu_src_uniform_mask |
@@ -6202,13 +6294,17 @@ pack_minmax(const struct agx_apple9_vir_instr *instruction, const uint8_t *phys,
       set_bits(bytes, 43, 1, 1);
    }
    if (half) {
-      if (instruction->alu_src_uniform_mask || instruction->src_neg_mask)
-         return false;
       set_bits(bytes, 8, 1, 0);
       set_bits(bytes, 17, 1, 0);
       set_bits(bytes, 24, 1, 0);
    }
    pack_binary_uniforms(bytes, instruction, source);
+   if (half) {
+      if (instruction->alu_src_uniform_mask & 1)
+         set_bits(bytes, 8, 1, 0);
+      if (instruction->alu_src_uniform_mask & 2)
+         set_bits(bytes, 24, 1, 0);
+   }
    if (instruction->alu_src_immediate_mask & 2) {
       if (floating) {
          /* The minifloat takes the uniform index byte; its exponent >= 8 sets
@@ -8447,6 +8543,30 @@ pack_vir_instruction_body(const struct agx_apple9_vir_instr *instruction,
    case AGX_APPLE9_VIR_IMAD:
       return pack_imad(instruction, phys, packed);
    case AGX_APPLE9_VIR_FSAT: {
+      if (instruction->encoding == AGX_APPLE9_ENC_HALF_SAT) {
+         if (instruction->nr_srcs != 1 || instruction->immediate ||
+             instruction->alu_src_uniform_mask ||
+             instruction->alu_src_immediate_mask ||
+             instruction->src_abs_mask || instruction->src_neg_mask ||
+             phys[instruction->dest] >= AGX_APPLE9_GPR_COUNT ||
+             phys[instruction->src[0]] >= AGX_APPLE9_GPR_COUNT)
+            return false;
+         unsigned dst = phys[instruction->dest];
+         unsigned src = phys[instruction->src[0]];
+         bool retain = !!(instruction->live_after_mask & 1u);
+         const uint8_t bytes[8] = {
+            (uint8_t)((dst & 15) << 4),
+            (uint8_t)(((src & 63) << 1) | (retain ? 0x80 : 0)),
+            (uint8_t)(0x14 | (retain ? 0 : 0x08) | (((dst >> 4) & 3) << 6)),
+            0x80,
+            0x01,
+            (uint8_t)(0x02 | (src >> 6) | ((dst >> 6) << 4)),
+            0x00,
+            0x02,
+         };
+         packed_init(packed, bytes, sizeof(bytes));
+         return true;
+      }
       struct agx_apple9_vir_instr clamp = *instruction;
       clamp.op = AGX_APPLE9_VIR_FADD_IMM;
       clamp.immediate = 0;

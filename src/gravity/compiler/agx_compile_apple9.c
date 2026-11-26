@@ -1821,23 +1821,12 @@ apple9_emit_dag_select(struct apple9_dag_lower *lower, nir_scalar predicate,
    if (cmp_a == AGX_APPLE9_VREG_INVALID || cmp_b == AGX_APPLE9_VREG_INVALID)
       return AGX_APPLE9_VREG_INVALID;
 
-   /* Flipping the sign bit maps two's-complement order to unsigned order. */
    if (compare.domain == APPLE9_COMPARE_SIGNED) {
-      uint32_t sign_a = apple9_dag_imm(lower, 0x80000000u);
-      uint32_t sign_b = apple9_dag_imm(lower, 0x80000000u);
-      uint32_t biased_a_sources[2] = {cmp_a, sign_a};
-      uint32_t biased_b_sources[2] = {cmp_b, sign_b};
-      uint32_t biased_a = apple9_dag_emit(
-         lower, AGX_APPLE9_VIR_IXOR, AGX_APPLE9_ENC_LOGIC_EXTENDED,
-         biased_a_sources, ARRAY_SIZE(biased_a_sources), 0);
-      uint32_t biased_b = apple9_dag_emit(
-         lower, AGX_APPLE9_VIR_IXOR, AGX_APPLE9_ENC_LOGIC_EXTENDED,
-         biased_b_sources, ARRAY_SIZE(biased_b_sources), 0);
-      return apple9_emit_dag_select_raw(
-         lower, biased_a, biased_b,
-         compare.relation == APPLE9_COMPARE_GREATER_EQUAL ? if_false : if_true,
-         compare.relation == APPLE9_COMPARE_GREATER_EQUAL ? if_true : if_false,
-         AGX_APPLE9_SELECT_ULT);
+      bool ge = compare.relation == APPLE9_COMPARE_GREATER_EQUAL;
+      return apple9_emit_dag_select_raw(lower, cmp_a, cmp_b,
+                                        ge ? if_false : if_true,
+                                        ge ? if_true : if_false,
+                                        AGX_APPLE9_SELECT_ILT);
    }
 
    if (compare.domain == APPLE9_COMPARE_UNSIGNED &&
@@ -1955,8 +1944,7 @@ apple9_lower_bool_scalar(struct apple9_dag_lower *lower, nir_scalar scalar)
              * materialization and the logic op: a | b = cmp ? 1 : b and
              * a & b = cmp ? b : 0. Chains of compares ORed together are common
              * in translated vertex shaders. Prefer a comparison no other user
-             * has materialized; signed comparisons need biasing, so fuse them
-             * only when this is their only use.
+             * has materialized.
              */
             int fuse = -1;
             for (unsigned s = 0; op != nir_op_ixor && s < 2; ++s) {
@@ -1964,9 +1952,7 @@ apple9_lower_bool_scalar(struct apple9_dag_lower *lower, nir_scalar scalar)
                   apple9_chase_trivial(nir_scalar_chase_alu_src(scalar, s));
                struct apple9_compare compare;
                if (nir_def_instr_type(src.def) != nir_instr_type_alu ||
-                   !apple9_normalize_compare(nir_scalar_alu_op(src), &compare) ||
-                   (compare.domain == APPLE9_COMPARE_SIGNED &&
-                    !list_is_singular(&src.def->uses)))
+                   !apple9_normalize_compare(nir_scalar_alu_op(src), &compare))
                   continue;
                const unsigned src_key = src.def->index * APPLE9_SSA_COMPONENTS + src.comp;
                if (fuse < 0 || (src_key < lower->ssa_map_count &&
@@ -4233,17 +4219,12 @@ apple9_lower_dag_scalar(struct apple9_dag_lower *lower, nir_scalar scalar)
          } else if (op == nir_op_fsat) {
             uint32_t source = apple9_lower_dag_source(lower, scalar, 0);
             if (source != AGX_APPLE9_VREG_INVALID) {
-               if (scalar.def->bit_size == 16) {
-                  uint32_t sources[] = {source, apple9_dag_zero(lower)};
-                  sources[0] = apple9_dag_emit(lower, AGX_APPLE9_VIR_HMAX,
-                     AGX_APPLE9_ENC_HALF_MINMAX, sources, 2, 0);
-                  sources[1] = apple9_dag_imm(lower, 0x3c00);
-                  value = apple9_dag_emit(lower, AGX_APPLE9_VIR_HMIN,
-                     AGX_APPLE9_ENC_HALF_MINMAX, sources, 2, 0);
-               } else {
-                  value = apple9_dag_emit(lower, AGX_APPLE9_VIR_FSAT,
-                     AGX_APPLE9_ENC_FLOAT2_IMMEDIATE_EXTENDED, &source, 1, 0);
-               }
+               value = apple9_dag_emit(
+                  lower, AGX_APPLE9_VIR_FSAT,
+                  scalar.def->bit_size == 16
+                     ? AGX_APPLE9_ENC_HALF_SAT
+                     : AGX_APPLE9_ENC_FLOAT2_IMMEDIATE_EXTENDED,
+                  &source, 1, 0);
             }
          } else if (op == nir_op_ffma || op == nir_op_ffma_weak) {
             uint32_t sources[3] = {
@@ -5275,19 +5256,9 @@ apple9_emit_graphics_output(struct apple9_dag_lower *lower,
    const unsigned location = uvs ? VARYING_SLOT_MAX
       : nir_intrinsic_io_semantics(intr).location + nir_src_as_uint(intr->src[1]);
    nir_alu_type type = uvs ? nir_type_float32 : nir_intrinsic_src_type(intr);
-   bool integer = type == nir_type_int32 || type == nir_type_uint32;
-   if (type != nir_type_float32 && !integer)
+   if (type != nir_type_float32 && type != nir_type_int32 &&
+       type != nir_type_uint32)
       return false;
-   /* Position and point size are floats even when IO lowering erased the
-    * type, as in the transform feedback passthrough geometry shader.
-    */
-   if (location == VARYING_SLOT_POS || location == VARYING_SLOT_PSIZ)
-      integer = false;
-   /* Mesa may erase user-varying types while lowering IO. Publish their
-    * bits without FP arithmetic: multiplying an integer payload by float
-    * one would quiet NaNs and flush subnormals. The UVS transport is untyped. */
-   const bool raw =
-      integer || (location != VARYING_SLOT_POS && location != VARYING_SLOT_PSIZ);
 
    unsigned count = 0;
    unsigned slots[4];
@@ -5322,9 +5293,9 @@ apple9_emit_graphics_output(struct apple9_dag_lower *lower,
 
    /* Keep pending export publications isolated from GPR-writing ALU so their
     * borrowed source registers are never clobbered before VARY_STORE retires.
-    * Flush before lowering any source or scale literal not already in a GPR. */
+    * Flush before lowering any source not already in a GPR. */
    if (lower->pending_vary_store_count > 0) {
-      bool all_ready = raw;
+      bool all_ready = true;
       for (unsigned k = 0; all_ready && k < count; ++k) {
          if (!apple9_dag_scalar_cached(lower, scalars[k]))
             all_ready = false;
@@ -5346,28 +5317,6 @@ apple9_emit_graphics_output(struct apple9_dag_lower *lower,
       lower->cache.export_memo_count = 0;
    }
 
-   /* Materialize the float 1.0 scale once before the export batch so no IMM
-    * write lands between an EXPORT and its queued VARY_STORE. */
-   uint32_t scale = AGX_APPLE9_VREG_INVALID;
-   if (!raw) {
-      bool need_scale = false;
-      for (unsigned k = 0; k < count && !need_scale; ++k) {
-         bool hit = false;
-         for (unsigned m = 0; lower->share_exports && m < lower->cache.export_memo_count; ++m) {
-            if (lower->cache.export_memo[m].value == values[k] &&
-                lower->cache.export_memo[m].raw == raw)
-               hit = true;
-         }
-         if (!hit)
-            need_scale = true;
-      }
-      if (need_scale) {
-         scale = apple9_dag_imm(lower, fui(1.0f));
-         if (scale == AGX_APPLE9_VREG_INVALID)
-            return false;
-      }
-   }
-
    for (unsigned k = 0; k < count; ++k) {
       /* Flush a full 7-deep batch BEFORE publishing the next varying so the
        * new batch starts with slot 1 free (allowing 4B MOV4 packing and a
@@ -5378,29 +5327,22 @@ apple9_emit_graphics_output(struct apple9_dag_lower *lower,
 
       /* Export publications stay live until completion, so a value stored to
        * several UVS slots (a clip distance's varying and rasterizer copies)
-       * publishes once. */
+       * publishes once. UVS transport is untyped: IOR(v, v) packs to 4B MOV4
+       * on slot 1 and still allows fold_alu_exports() to fuse preceding
+       * float/logic ALU directly into FLOAT2_EXPORT / LOGIC_EXPORT. */
       uint32_t exported = AGX_APPLE9_VREG_INVALID;
       for (unsigned m = 0; lower->share_exports && m < lower->cache.export_memo_count; ++m) {
-         if (lower->cache.export_memo[m].value == values[k] &&
-             lower->cache.export_memo[m].raw == raw)
+         if (lower->cache.export_memo[m].value == values[k])
             exported = lower->cache.export_memo[m].publication;
       }
       if (exported == AGX_APPLE9_VREG_INVALID) {
-         if (raw) {
-            /* IOR(v, v) avoids a zero-literal GPR and packs to 4B MOV cr, r
-             * when assigned scoreboard slot 1 on cr0..cr63. */
-            uint32_t sources[] = {values[k], values[k]};
-            exported = apple9_dag_emit(lower, AGX_APPLE9_VIR_IOR,
-                                       AGX_APPLE9_ENC_LOGIC_EXPORT, sources, 2, 0);
-         } else {
-            uint32_t sources[] = {values[k], scale};
-            exported = apple9_dag_emit(lower, AGX_APPLE9_VIR_FMUL,
-                                       AGX_APPLE9_ENC_FLOAT2_EXPORT, sources, 2, 0);
-         }
+         uint32_t sources[] = {values[k], values[k]};
+         exported = apple9_dag_emit(lower, AGX_APPLE9_VIR_IOR,
+                                    AGX_APPLE9_ENC_LOGIC_EXPORT, sources, 2, 0);
          if (lower->share_exports && exported != AGX_APPLE9_VREG_INVALID &&
              lower->cache.export_memo_count < AGX_APPLE9_PUBLICATION_COUNT) {
             lower->cache.export_memo[lower->cache.export_memo_count++] =
-               (struct agx_apple9_export_memo){values[k], exported, raw};
+               (struct agx_apple9_export_memo){values[k], exported, true};
          }
       }
       if (exported == AGX_APPLE9_VREG_INVALID)
@@ -5782,9 +5724,9 @@ apple9_emit_block(struct apple9_dag_lower *lower, struct util_dynarray *stores,
                return false;
             uint32_t value = apple9_lower_dag_scalar(
                lower, nir_get_scalar(intr->src[0].ssa, 0));
-            uint32_t sources[] = {value, apple9_dag_zero(lower)};
+            uint32_t sources[] = {value, value};
             uint32_t publication =
-               apple9_dag_emit(lower, AGX_APPLE9_VIR_IXOR,
+               apple9_dag_emit(lower, AGX_APPLE9_VIR_IOR,
                                AGX_APPLE9_ENC_LOGIC_EXPORT, sources, 2, 0);
             if (publication == AGX_APPLE9_VREG_INVALID ||
                 !agx_apple9_vir_emit_side_effect(

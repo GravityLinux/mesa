@@ -176,16 +176,25 @@ def callee_publication(rows, lanes=32, grid=(1, 1, 1)):
                 index = regs[r['src'][0]]
                 assert index == lane and index < 3
                 value = grid[index]
-            elif op == 'IXOR':
-                assert len(b) == 10 and b[0] & 15 == 11 and b[2] & 7 == 6
-                assert b[4] & 0x40 and b[4] & 3 == 2 and b[5] & 8
-                dst = ((w >> 4) & 15) | (((w >> 22) & 3) << 4) | (((w >> 44) & 1) << 6)
-                a = ((w >> 9) & 63) | (((w >> 40) & 1) << 6)
-                c = ((w >> 25) & 63) | (((w >> 42) & 1) << 6)
-                assert r['dst'] == f'p{dst}' and r['src'] == [f'r{a}', f'r{c}']
-                # The load's pending source is consumed with a slot-6 wait.
-                assert ((w >> 45) & 7) | (((w >> 61) & 7) << 3) == 32
-                value = regs[f'r{a}'] ^ regs[f'r{c}']
+            elif op in ('IOR', 'IXOR'):
+                if op == 'IOR' and len(b) == 4:
+                    assert b[0] & 15 == 11 and b[2] & 0x37 == 0x21
+                    dst = ((w >> 4) & 15) | (((w >> 22) & 3) << 4)
+                    a = ((w >> 9) & 63) | (((w >> 28) & 1) << 6)
+                    assert r['dst'] == f'p{dst}' and r['src'] == [f'r{a}', f'r{a}']
+                    # The load's pending source is consumed with a slot-6 wait.
+                    assert (w >> 29) & 7 == 6
+                    value = regs[f'r{a}']
+                else:
+                    assert len(b) == 10 and b[0] & 15 == 11
+                    assert b[4] & 0x40 and b[4] & 3 == 2 and b[5] & 8
+                    dst = ((w >> 4) & 15) | (((w >> 22) & 3) << 4) | (((w >> 44) & 1) << 6)
+                    a = ((w >> 9) & 63) | (((w >> 40) & 1) << 6)
+                    c = ((w >> 25) & 63) | (((w >> 42) & 1) << 6)
+                    assert r['dst'] == f'p{dst}' and r['src'] == [f'r{a}', f'r{c}']
+                    # The load's pending source is consumed with a slot-6 wait.
+                    assert ((w >> 45) & 7) | (((w >> 61) & 7) << 3) == 32
+                    value = (regs[f'r{a}'] | regs[f'r{c}']) if op == 'IOR' else (regs[f'r{a}'] ^ regs[f'r{c}'])
             elif op == 'OBJECT_GRID_EXPORT':
                 assert len(b) == 8 and b[:3] == bytes.fromhex('571654')
                 assert b[4:] == bytes.fromhex('00004800') and r['src'] == [f'p{b[3] >> 1}']
@@ -242,15 +251,15 @@ def main():
         else: raise AssertionError('missing POP mutation escaped')
         publications = [callee_publication(rows, lanes, grid)
                         for lanes in (16, 32) for grid in ((1, 1, 1), (0, 1, 1), (2, 3, 4))]
-        # The original caller-zero dependency must fail the no-input contract.
+        # Removing a callee producer must fail the no-input contract.
         bad = copy.deepcopy(rows)
         target = publications[0]['callee']
-        zero = next(r for r in bad if r['offset'] >= target and r['op'] == 'IMM' and r['imm'] == 0)
-        zero.update(op='WAIT', dst='-', code=bytes.fromhex('0600'))
+        producer = next(r for r in bad if r['offset'] >= target and r['op'] in ('IMM', 'GET_SR'))
+        producer.update(op='WAIT', dst='-', code=bytes.fromhex('0600'))
         try: callee_publication(bad)
         except AssertionError as err:
             assert err.args[0][0] == 'callee reads caller-only value', err
-        else: raise AssertionError('caller-only zero mutation escaped')
+        else: raise AssertionError('caller-only producer mutation escaped')
         results.append(dict(logical=int(f['logical']), entry=hex((1<<local)-1), call=hex(active),
                             trace=trace, publications=publications))
     print(json.dumps(dict(passed=True, hardware_execution=False, fixtures=results), indent=2))

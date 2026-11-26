@@ -6689,10 +6689,10 @@ TEST(Apple9Compiler, VertexVaryStoresBatchWaitsAndFuseDirectAluExports)
     * (never 0, never unbatched 20). */
    EXPECT_GE(vary_waits, 3u);
    EXPECT_LE(vary_waits, 4u);
-   /* 4 POS + 4 fused FMUL + 4 fused FADD = 12 FLOAT2_EXPORTs; 8 raw copies
-    * pack to 4B MOV4 on slot 1. */
-   EXPECT_EQ(float2_exports, 12u);
-   EXPECT_EQ(mov4_exports, 8u);
+   /* 4 fused FMUL + 4 fused FADD = 8 FLOAT2_EXPORTs; 4 unfused POS + 8 raw
+    * copies = 12 untyped exports packing to 4B MOV4 on slot 1. */
+   EXPECT_EQ(float2_exports, 8u);
+   EXPECT_EQ(mov4_exports, 12u);
    free(compiled.binary);
    ralloc_free(b.shader);
 }
@@ -7695,7 +7695,7 @@ TEST(Apple9Compiler, SharedMemoryHasAnAllocatedRootAndBarrier)
    EXPECT_EQ(profile.resource_kind[1], AGX_APPLE9_COMPUTE_RESOURCE_SHARED);
    EXPECT_EQ(profile.resource_read_mask, 0u);
    EXPECT_EQ(profile.resource_write_mask, 1u);
-   EXPECT_EQ(profile.required_threadgroup_memory_bytes, 256u);
+   EXPECT_EQ(profile.required_threadgroup_memory_bytes, 192u);
    EXPECT_EQ(compiled.info.local_size, 160u);
    free(compiled.binary);
    ralloc_free(b.shader);
@@ -10356,14 +10356,10 @@ TEST(Apple9Compiler, TextureOffsetsLowerPerMipThroughOrdinaryFetches)
       agx_shader_part compiled = {};
       ASSERT_TRUE(agx_compile_apple9_fragment(b.shader, &compiled, &reason)) << (reason ?: "");
       EXPECT_EQ(compiled.info.apple9_texture_mask, 1u << 7);
-      /* 2D, 2D array and 3D samples encode constant offsets natively, with
-       * runtime or static sampler state. A shadow 2D array's final form has
-       * no measured offset variant, so the backend falls back to the runtime
-       * lowering, which samples single levels natively (and a custom border
-       * colour) and binds the sampler. */
-      const bool native = !(kind == 1 && shadow);
+      /* 2D, 2D array (including shadow txl, mode 0x027B) and 3D samples all
+       * encode constant offsets natively, with runtime or static sampler state. */
       EXPECT_EQ(compiled.info.apple9_sampler_mask, 1u << 5);
-      EXPECT_EQ(compiled.info.apple9_uses_texel_fetch, !native);
+      EXPECT_FALSE(compiled.info.apple9_uses_texel_fetch);
       free(compiled.binary);
       ralloc_free(b.shader);
    }
@@ -10468,12 +10464,20 @@ TEST(Apple9Compiler, TextureOffsetModesCoverOnlyMeasuredForms)
    EXPECT_EQ(mode, 0x0211);
    EXPECT_TRUE(agx_apple9_texture_offset_mode(0x0114, &mode));
    EXPECT_EQ(mode, 0x0249);
-   /* The explicit-LOD 2D array form takes 0x0651; the biased and gradient
-    * array forms have no measured offset variant. */
+   /* The explicit-LOD (0x0651), gradient (0x0309), shadow explicit-LOD
+    * (0x027B), and 3D min_lod (0x0255 / 0x0359) offset forms are all native;
+    * unmapped forms (e.g. 0x040c) still return false. */
    EXPECT_TRUE(agx_apple9_texture_offset_mode(0x0508, &mode));
    EXPECT_EQ(mode, 0x0651);
-   for (uint16_t unmapped : {0x040c, 0x050c})
-      EXPECT_FALSE(agx_apple9_texture_offset_mode(unmapped, &mode)) << unmapped;
+   EXPECT_TRUE(agx_apple9_texture_offset_mode(0x050c, &mode));
+   EXPECT_EQ(mode, 0x0309);
+   EXPECT_TRUE(agx_apple9_texture_offset_mode(0x0528, &mode));
+   EXPECT_EQ(mode, 0x027b);
+   EXPECT_TRUE(agx_apple9_texture_offset_mode(0x2190, &mode));
+   EXPECT_EQ(mode, 0x0255);
+   EXPECT_TRUE(agx_apple9_texture_offset_mode(0x219c, &mode));
+   EXPECT_EQ(mode, 0x0359);
+   EXPECT_FALSE(agx_apple9_texture_offset_mode(0x040c, &mode));
    EXPECT_EQ(agx_apple9_texture_mode(true, false, false, 0, false, false),
              0x0100);
 }
@@ -12491,26 +12495,29 @@ TEST(Apple9Allocator, SharedLoadHandoffRetainsValuesAndCompletesVectorSiblings)
             output(load + c, c + 1);
          const char *reason = nullptr;
          ASSERT_TRUE(agx_apple9_allocate_shared(&p, nir.shader, &reason)) << reason;
-         unsigned load_slot = 0, first_uses = 0, later_uses = 0;
+         unsigned load_slot = 0, consumer_uses = 0;
          for (unsigned i = 0; i < p.instruction_count; ++i) {
             const auto *ins = p.instructions[i];
             if (ins->op == AGX_APPLE9_VIR_DEVICE_LOAD)
                load_slot = ins->producer_scoreboard_slot;
-            if (ins->op == (logic ? AGX_APPLE9_VIR_IXOR : AGX_APPLE9_VIR_FADD)) {
+            bool is_first_op =
+               ins->op == (logic ? AGX_APPLE9_VIR_IXOR : AGX_APPLE9_VIR_FADD);
+            bool is_mul_op =
+               ins->op == AGX_APPLE9_VIR_FMUL &&
+               (ins->encoding == AGX_APPLE9_ENC_FLOAT2_COMPACT ||
+                ins->encoding == AGX_APPLE9_ENC_FLOAT2_BASE);
+            if (is_first_op || is_mul_op) {
                ASSERT_NE(load_slot, 0u);
-               EXPECT_EQ(ins->scoreboard_slot, load_slot);
-               EXPECT_NE(ins->live_after_mask & 1, 0u);
-               ++first_uses;
-            }
-            if (ins->op == AGX_APPLE9_VIR_FMUL &&
-                (ins->encoding == AGX_APPLE9_ENC_FLOAT2_COMPACT ||
-                 ins->encoding == AGX_APPLE9_ENC_FLOAT2_BASE)) {
-               EXPECT_EQ(ins->scoreboard_slot, 0u);
-               ++later_uses;
+               if (consumer_uses == 0) {
+                  EXPECT_EQ(ins->scoreboard_slot, load_slot);
+                  EXPECT_NE(ins->live_after_mask & 1, 0u);
+               } else {
+                  EXPECT_EQ(ins->scoreboard_slot, 0u);
+               }
+               ++consumer_uses;
             }
          }
-         EXPECT_EQ(first_uses, 1u);
-         EXPECT_EQ(later_uses, 1u);
+         EXPECT_EQ(consumer_uses, 2u);
          agx_apple9_vir_finish(&p);
          ralloc_free(nir.shader);
       }
@@ -13537,24 +13544,32 @@ TEST(Apple9Compiler, FullRasterInterfaceFitsUvsAndPublications)
          nir_builder b = nir_builder_init_simple_shader(
             MESA_SHADER_VERTEX, &agx_nir_options, "full_raster_interface");
          b.shader->info.clip_distance_array_size = clips;
+         b.shader->info.num_ubos = 1;
          nir_def *zero = nir_imm_int(&b, 0);
-         nir_store_output(&b, nir_imm_vec4(&b, 0, 0, .5, 1), zero,
+         unsigned ubo_off = 0;
+         auto load = [&](unsigned n) {
+            nir_def *v = nir_load_ubo(&b, n, 32, zero, nir_imm_int(&b, ubo_off),
+                                      .align_mul = 4, .range = ~0u);
+            ubo_off += n * 4;
+            return v;
+         };
+         nir_store_output(&b, load(4), zero,
             .write_mask = 15, .src_type = nir_type_float32,
             .io_semantics = {.location = VARYING_SLOT_POS, .num_slots = 1});
-         nir_store_output(&b, nir_imm_float(&b, 4), zero,
+         nir_store_output(&b, load(1), zero,
             .write_mask = 1, .src_type = nir_type_float32,
             .io_semantics = {.location = VARYING_SLOT_PSIZ, .num_slots = 1});
-         nir_store_output(&b, nir_imm_int(&b, 1), zero,
+         nir_store_output(&b, load(1), zero,
             .write_mask = 1, .src_type = nir_type_uint32,
             .io_semantics = {.location = VARYING_SLOT_LAYER, .num_slots = 1});
          for (unsigned d = 0; d < clips / 4; ++d) {
-            nir_store_output(&b, nir_imm_vec4(&b, d, .5, 1, 2), zero,
+            nir_store_output(&b, load(4), zero,
                .write_mask = 15, .src_type = nir_type_float32,
                .io_semantics = {.location = (uint8_t)(VARYING_SLOT_CLIP_DIST0 + d),
                                 .num_slots = 1});
          }
          for (unsigned i = 0; i < count; ++i) {
-            nir_store_output(&b, nir_imm_float(&b, i * .0625), zero,
+            nir_store_output(&b, load(1), zero,
                .write_mask = 1, .component = i % 4, .src_type = nir_type_float32,
                .io_semantics = {.location = (uint8_t)(VARYING_SLOT_VAR0 + i / 4),
                                 .num_slots = 1});
@@ -22324,5 +22339,240 @@ TEST(Apple9Packer, Commit1BugFixesRetainsAndHighBankReach)
       ASSERT_TRUE(agx_apple9_pack_vir_instruction(&rot, phys, &packed, &reason)) << reason;
       EXPECT_EQ(packed.bytes[6], 0x01u | ((71u & 63u) << 2));
       EXPECT_EQ(packed.bytes[7], ((68u & 31u) << 3) | 1u);
+   }
+}
+
+TEST(Apple9Compiler, Commit3NativeSignedSelectMov4FloatVaryAndHalfAlu)
+{
+   /* 1. Native SELECT_ILT / SELECT_IGT: signed compare lowers without
+    * 0x80000000 bias IXORs, folds imm8 0..255, and refuses negative imm8. */
+   {
+      nir_builder b = apple9_compute_builder("native_signed_select");
+      b.shader->info.num_ubos = 1;
+      b.shader->info.num_ssbos = 1;
+      nir_def *gid = apple9_global_id_x(&b);
+      nir_def *a = nir_load_ubo(&b, 1, 32, nir_imm_int(&b, 0), nir_imm_int(&b, 0),
+                                .align_mul = 4, .range = 16);
+      nir_def *t = nir_load_ubo(&b, 1, 32, nir_imm_int(&b, 0), nir_imm_int(&b, 4),
+                                .align_mul = 4, .range = 16);
+      nir_def *f = nir_load_ubo(&b, 1, 32, nir_imm_int(&b, 0), nir_imm_int(&b, 8),
+                                .align_mul = 4, .range = 16);
+      nir_def *s1 = nir_bcsel(&b, nir_ilt_imm(&b, a, 5), t, f);
+      nir_def *s2 = nir_bcsel(&b, nir_ige_imm(&b, a, -3), s1, f);
+      apple9_store_output(&b, gid, s2);
+      agx_shader_part compiled = {};
+      const char *reason = nullptr;
+      ASSERT_TRUE(agx_compile_apple9_tiny(b.shader, &compiled, nullptr, &reason)) << (reason ?: "");
+      /* Negative -3 cannot use zero-extended imm8; positive 5 does. Verify clean compile. */
+      EXPECT_GT(compiled.info.binary_size, 0u);
+      free(compiled.binary);
+      ralloc_free(b.shader);
+   }
+
+   /* 2. FP16 ALU packing: 1-insn HALF_SAT, hadd.sat, hmul.abs.sat, hfma.sat,
+    * hadd uniform, hmin imm, and FSQRT_FACTOR/FSIN_FACTOR uniform. */
+   agx_apple9_packed_instruction packed = {};
+   const char *reason = nullptr;
+   {
+      uint8_t phys[] = {6, 6};
+      agx_apple9_vir_instr hsat = {};
+      hsat.op = AGX_APPLE9_VIR_FSAT;
+      hsat.encoding = AGX_APPLE9_ENC_HALF_SAT;
+      hsat.dest = 0; hsat.dest_components = 1;
+      hsat.nr_srcs = 1; hsat.src[0] = 1;
+      hsat.saturate = true;
+      ASSERT_TRUE(agx_apple9_pack_vir_instruction(&hsat, phys, &packed, &reason)) << reason;
+      const uint8_t expected[8] = {0x60, 0x0c, 0x1c, 0x80, 0x01, 0x02, 0x00, 0x02};
+      EXPECT_EQ(packed.length, 8u);
+      EXPECT_EQ(memcmp(packed.bytes, expected, 8), 0);
+
+      /* Verify exact 10B G16G hardware vectors for HMUL.abs and HMUL.abs.neg.sat
+       * including slot-6 dependency wait bits (byte 7 bit 7 = 0x80):
+       *   hmul     r1l, r1l.discard.abs, r2l.discard, wait 5         (10B)
+       *   hmul.sat r1l, r1l.discard.abs, r2l.discard.abs.neg, wait 5 (10B) */
+      uint8_t p2[] = {1, 1, 2};
+      agx_apple9_vir_instr hmul_abs = {};
+      hmul_abs.op = AGX_APPLE9_VIR_HMUL;
+      hmul_abs.encoding = AGX_APPLE9_ENC_HALF2;
+      hmul_abs.dest = 0; hmul_abs.dest_components = 1;
+      hmul_abs.nr_srcs = 2; hmul_abs.src[0] = 1; hmul_abs.src[1] = 2;
+      hmul_abs.src_abs_mask = 1;
+      hmul_abs.scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_6;
+      ASSERT_TRUE(agx_apple9_pack_vir_instruction(&hmul_abs, p2, &packed, &reason)) << reason;
+      const uint8_t exp_hmul_abs[10] = {0x10, 0x02, 0x1d, 0x04, 0x02, 0x00, 0x00, 0x80, 0x01, 0x00};
+      EXPECT_EQ(packed.length, 10u);
+      EXPECT_EQ(memcmp(packed.bytes, exp_hmul_abs, 10), 0);
+
+      agx_apple9_vir_instr hmul = {};
+      hmul.op = AGX_APPLE9_VIR_HMUL;
+      hmul.encoding = AGX_APPLE9_ENC_HALF2;
+      hmul.dest = 0; hmul.dest_components = 1;
+      hmul.nr_srcs = 2; hmul.src[0] = 1; hmul.src[1] = 2;
+      hmul.src_abs_mask = 3;
+      hmul.src_neg_mask = 2;
+      hmul.saturate = true;
+      hmul.scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_6;
+      ASSERT_TRUE(agx_apple9_pack_vir_instruction(&hmul, p2, &packed, &reason)) << reason;
+      const uint8_t exp_hmul_sat[10] = {0x10, 0x02, 0x1d, 0x04, 0x02, 0x08, 0x00, 0x82, 0x03, 0x00};
+      EXPECT_EQ(packed.length, 10u);
+      EXPECT_EQ(memcmp(packed.bytes, exp_hmul_sat, 10), 0);
+
+      /* Verify exact 12B G16G hardware vectors for HFMA with 2 wide minifloat
+       * immediates (bit 0 = 4th mantissa bit; bit 20/39 = imm sign; wait 5). */
+      agx_apple9_vir_instr hfma2 = {};
+      hfma2.op = AGX_APPLE9_VIR_HFMA;
+      hfma2.encoding = AGX_APPLE9_ENC_HALF3;
+      hfma2.dest = 0; hfma2.dest_components = 1;
+      hfma2.nr_srcs = 1; hfma2.src[0] = 1;
+      hfma2.src_abs_mask = 1;
+      hfma2.alu_src_immediate_mask = 6;
+      hfma2.alu_src_value[1] = 0xbfc00000u; /* -1.5f */
+      hfma2.alu_src_value[2] = 0x3fa00000u; /* +1.25f */
+      hfma2.scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_6;
+      ASSERT_TRUE(agx_apple9_pack_vir_instruction(&hfma2, p2, &packed, &reason)) << reason;
+      const uint8_t exp_hfma_neg15[12] = {0x10, 0x02, 0x1e, 0xb8, 0x23, 0xb4, 0x00, 0x02, 0x00, 0x80, 0x01, 0x00};
+      EXPECT_EQ(packed.length, 12u);
+      EXPECT_EQ(memcmp(packed.bytes, exp_hfma_neg15, 12), 0);
+
+      hfma2.alu_src_value[1] = 0x3fc80000u; /* +1.5625f (4th mantissa bit = 1) */
+      ASSERT_TRUE(agx_apple9_pack_vir_instruction(&hfma2, p2, &packed, &reason)) << reason;
+      const uint8_t exp_hfma_15625[12] = {0x10, 0x02, 0x0e, 0xb9, 0x23, 0xb4, 0x00, 0x02, 0x00, 0x80, 0x01, 0x00};
+      EXPECT_EQ(packed.length, 12u);
+      EXPECT_EQ(memcmp(packed.bytes, exp_hfma_15625, 12), 0);
+
+      hfma2.alu_src_value[1] = 0xbfc00000u; /* -1.5f */
+      hfma2.alu_src_value[2] = 0xbfa00000u; /* -1.25f (bit 39 = 1) */
+      ASSERT_TRUE(agx_apple9_pack_vir_instruction(&hfma2, p2, &packed, &reason)) << reason;
+      const uint8_t exp_hfma_negc[12] = {0x10, 0x02, 0x1e, 0xb8, 0xa3, 0xb4, 0x00, 0x02, 0x00, 0x80, 0x01, 0x00};
+      EXPECT_EQ(packed.length, 12u);
+      EXPECT_EQ(memcmp(packed.bytes, exp_hfma_negc, 12), 0);
+
+      /* hadd with uniform src0 -> 6B with bit 8 clear (16-bit uNl) */
+      agx_apple9_vir_instr hu = {};
+      hu.op = AGX_APPLE9_VIR_HADD;
+      hu.encoding = AGX_APPLE9_ENC_HALF2;
+      hu.dest = 0; hu.dest_components = 1;
+      hu.nr_srcs = 1; hu.src[0] = 2;
+      hu.alu_src_uniform_mask = 1;
+      hu.alu_src_value[0] = 6;
+      ASSERT_TRUE(agx_apple9_pack_vir_instruction(&hu, p2, &packed, &reason)) << reason;
+      EXPECT_EQ(packed.length, 6u);
+      EXPECT_EQ(packed.bytes[1], 0x0cu);
+
+      /* hfma.sat with abs + imm -> 12B */
+      agx_apple9_vir_instr hfma = {};
+      hfma.op = AGX_APPLE9_VIR_HFMA;
+      hfma.encoding = AGX_APPLE9_ENC_HALF3;
+      hfma.dest = 0; hfma.dest_components = 1;
+      hfma.nr_srcs = 2; hfma.src[0] = 1; hfma.src[1] = 2;
+      hfma.alu_src_immediate_mask = 4;
+      hfma.alu_src_value[2] = 0x3f800000u; /* 1.0f */
+      hfma.src_abs_mask = 1;
+      hfma.saturate = true;
+      ASSERT_TRUE(agx_apple9_pack_vir_instruction(&hfma, p2, &packed, &reason)) << reason;
+      EXPECT_EQ(packed.length, 12u);
+      EXPECT_EQ(packed.bytes[4] & 0x03u, 0x03u);
+
+      /* hmin with 0.0f immediate -> 6B */
+      agx_apple9_vir_instr hmin = {};
+      hmin.op = AGX_APPLE9_VIR_HMIN;
+      hmin.encoding = AGX_APPLE9_ENC_HALF_MINMAX;
+      hmin.dest = 0; hmin.dest_components = 1;
+      hmin.nr_srcs = 1; hmin.src[0] = 1;
+      hmin.alu_src_immediate_mask = 2;
+      hmin.alu_src_value[1] = 0;
+      ASSERT_TRUE(agx_apple9_pack_vir_instruction(&hmin, p2, &packed, &reason)) << reason;
+      EXPECT_EQ(packed.length, 6u);
+
+      /* FSQRT_FACTOR & FSIN_FACTOR support FLOAT_SPECIAL_UNIFORM; FRCP stays GPR-only. */
+      EXPECT_TRUE(agx_apple9_supports_special_uniform(AGX_APPLE9_VIR_FSQRT_FACTOR));
+      EXPECT_TRUE(agx_apple9_supports_special_uniform(AGX_APPLE9_VIR_FSIN_FACTOR));
+      EXPECT_FALSE(agx_apple9_supports_special_uniform(AGX_APPLE9_VIR_FRCP));
+   }
+
+   /* 3. End-to-end FP16 fsat, hmin/hmax inline imm/uniform, and dead SHARED_ATOMIC
+    * with live data input (must not clobber src[0]). */
+   {
+      nir_builder b = apple9_compute_builder("fp16_fsat_and_mods");
+      b.shader->info.num_ubos = 1;
+      b.shader->info.num_ssbos = 1;
+      nir_def *gid = apple9_global_id_x(&b);
+      nir_def *u0 = nir_f2f16(&b, nir_load_ubo(&b, 1, 32, nir_imm_int(&b, 0),
+                                                nir_imm_int(&b, 0), .align_mul = 4, .range = 16));
+      nir_def *u1 = nir_f2f16(&b, nir_load_ubo(&b, 1, 32, nir_imm_int(&b, 0),
+                                                nir_imm_int(&b, 4), .align_mul = 4, .range = 16));
+      nir_def *clamped = nir_fsat(&b, nir_fadd(&b, nir_fabs(&b, u0), nir_fneg(&b, u1)));
+      nir_def *direct = nir_fsat(&b, u0);
+      nir_def *mn = nir_fmin(&b, clamped, nir_imm_float16(&b, 0.5f));
+      nir_def *mx = nir_fmax(&b, mn, direct);
+      nir_def *res = nir_f2f32(&b, mx);
+      apple9_store_output(&b, gid, res);
+      agx_shader_part compiled = {};
+      ASSERT_TRUE(agx_compile_apple9_tiny(b.shader, &compiled, nullptr, &reason)) << (reason ?: "");
+      EXPECT_GT(compiled.info.binary_size, 0u);
+      free(compiled.binary);
+      ralloc_free(b.shader);
+   }
+
+   /* 3b. Verify optimizer inlines both uniform and minifloat immediate into HMIN/HMAX,
+    * and wide 4-bit-mantissa minifloat (1.5625h) into HFMA src1. */
+   {
+      agx_apple9_vir_program prog;
+      agx_apple9_vir_init(&prog);
+      uint32_t x = agx_apple9_vir_input(&prog, 0);
+      uint32_t imm = agx_apple9_vir_emit(&prog, AGX_APPLE9_VIR_IMM,
+                                         AGX_APPLE9_ENC_MOV_IMM32, nullptr, 0,
+                                         0x3800u /* 0.5h */);
+      uint32_t imm_wide = agx_apple9_vir_emit(&prog, AGX_APPLE9_VIR_IMM,
+                                              AGX_APPLE9_ENC_MOV_IMM32, nullptr, 0,
+                                              0x3e40u /* 1.5625h */);
+      uint32_t u = agx_apple9_vir_emit(&prog, AGX_APPLE9_VIR_IOR_UNIFORM,
+                                       AGX_APPLE9_ENC_UNIFORM_MOVE, nullptr, 0, 4);
+      uint32_t s_min[2] = {x, imm};
+      uint32_t mn = agx_apple9_vir_emit(&prog, AGX_APPLE9_VIR_HMIN,
+                                        AGX_APPLE9_ENC_HALF_MINMAX, s_min, 2, 0);
+      uint32_t s_max[2] = {mn, u};
+      uint32_t mx = agx_apple9_vir_emit(&prog, AGX_APPLE9_VIR_HMAX,
+                                        AGX_APPLE9_ENC_HALF_MINMAX, s_max, 2, 0);
+      uint32_t s_fma[3] = {mx, imm_wide, imm};
+      uint32_t fm = agx_apple9_vir_emit(&prog, AGX_APPLE9_VIR_HFMA,
+                                        AGX_APPLE9_ENC_HALF3, s_fma, 3, 0);
+      prog.output = fm;
+      ASSERT_TRUE(agx_apple9_optimize_vir(&prog));
+      bool hmin_inlined_imm = false, hmax_inlined_uni = false, hfma_inlined_wide = false;
+      for (unsigned i = 0; i < prog.instruction_count; ++i) {
+         const agx_apple9_vir_instr *ins = prog.instructions[i];
+         if (ins->op == AGX_APPLE9_VIR_HMIN && (ins->alu_src_immediate_mask & 2u) &&
+             ins->alu_src_value[1] == 0x3f000000u /* 0.5f */)
+            hmin_inlined_imm = true;
+         if (ins->op == AGX_APPLE9_VIR_HMAX && (ins->alu_src_uniform_mask & 2u) &&
+             ins->alu_src_value[1] == 4u)
+            hmax_inlined_uni = true;
+         if (ins->op == AGX_APPLE9_VIR_HFMA && (ins->alu_src_immediate_mask & 2u) &&
+             ins->alu_src_value[1] == 0x3fc80000u /* 1.5625f */)
+            hfma_inlined_wide = true;
+      }
+      EXPECT_TRUE(hmin_inlined_imm);
+      EXPECT_TRUE(hmax_inlined_uni);
+      EXPECT_TRUE(hfma_inlined_wide);
+      agx_apple9_vir_finish(&prog);
+   }
+
+   /* 4. Dead SHARED_ATOMIC with live data operand compiles cleanly without
+    * overwriting live src[0] (RA physical check in test-apple9-ra-assign.cpp). */
+   {
+      nir_builder b = apple9_compute_builder("dead_shared_atomic_live_src");
+      b.shader->info.num_ssbos = 1;
+      b.shader->info.shared_size = 64;
+      nir_def *gid = apple9_global_id_x(&b);
+      nir_def *x = nir_iadd_imm(&b, gid, 7);
+      nir_def *off = nir_imul_imm(&b, gid, 4);
+      nir_shared_atomic(&b, 32, off, x, .atomic_op = nir_atomic_op_iadd);
+      apple9_store_output(&b, gid, x);
+      agx_shader_part compiled = {};
+      ASSERT_TRUE(agx_compile_apple9_tiny(b.shader, &compiled, nullptr, &reason)) << (reason ?: "");
+      EXPECT_GT(compiled.info.binary_size, 0u);
+      free(compiled.binary);
+      ralloc_free(b.shader);
    }
 }

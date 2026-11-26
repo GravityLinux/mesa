@@ -391,9 +391,13 @@ ENCODINGS: tuple[Encoding, ...] = (
         dep=DEP_MASK_12_17, retains=True),
 
     # Half-precision float ALU and predicates.
-    enc("half2", 6, gprs(DST, SRC0, SRC1), dep=DEP_IDX_45_47, retains=True),
-    enc("half3", 8, gprs(DST, SRC0, SRC1, SRC2), dep=DEP_IDX_61_63, retains=True),
-    enc("half_minmax", 6, gprs(DST, SRC0, SRC1), dep=DEP_IDX_45_47, retains=True),
+    enc("half2", 6, [gpr(DST), reg_src(SRC0), reg_src(SRC1)],
+        dep=DEP_IDX_45_47, retains=True),
+    enc("half3", 8, [gpr(DST), reg_src(SRC0), imm_src(SRC1), imm_src(SRC2)],
+        dep=DEP_IDX_61_63, retains=True, wide_float_imm=0x6),
+    enc("half_minmax", 6, [gpr(DST), reg_src(SRC0), imm_src(SRC1)],
+        dep=DEP_IDX_45_47, retains=True, wide_float_imm=0x2),
+    enc("half_sat", 8, gprs(DST, SRC0), dep=DEP_MASK_45_61, retains=True),
     enc("half_special", 10, gprs(DST, SRC0), dep=DEP_MASK_12_17, retains=True),
     enc("half_compare_select", 10, [gpr(DST, flags=_ALLOC_COMP), *src_gprs(4, flags=_ALLOC_SCAT)],
         dep=DEP_IDX_61_63, retains=True),
@@ -1100,14 +1104,12 @@ def _fspec(name: str, *, half: bool, family: int = 0, function: int = 0,
 
 def _minmax(name: str, select: int, *, half: bool = False,
             floating: bool = False) -> VirOpcode:
-    props_list = [P_PURE]
-    if not half:
-        props_list.append(P_OPT_U)
+    props_list = [P_PURE, P_OPT_U]
     if not floating:
         props_list.append(P_COMM)
     return vir(name, K_FAMILY, fam=FAM_MINMAX,
                enc_name="half_minmax" if half else "minmax_compact", arity=2,
-               u_mask=0 if half else 0x3, i_mask=0 if half else 0x2,
+               u_mask=0x3, i_mask=0x2,
                props=tuple(props_list),
                payload=MinMaxParams(select, floating))
 
@@ -1193,24 +1195,24 @@ VIR_OPCODES: tuple[VirOpcode, ...] = (
 
     # Half-precision float ALU and SFU.
     vir("HADD", K_FAMILY, fam=FAM_HALF_ALU, enc_name="half2", arity=2,
-        props=(P_PURE, P_COMM)),
+        u_mask=0x3, props=(P_PURE, P_SAT, P_COMM, P_OPT_U, P_DUAL_U)),
     vir("HSUB", K_FAMILY, fam=FAM_HALF_ALU, enc_name="half2", arity=2,
-        props=P_PURE),
+        u_mask=0x3, props=(P_PURE, P_SAT, P_OPT_U, P_DUAL_U)),
     vir("HMUL", K_FAMILY, fam=FAM_HALF_ALU, enc_name="half2", arity=2,
-        props=(P_PURE, P_COMM)),
+        u_mask=0x3, props=(P_PURE, P_SAT, P_COMM, P_OPT_U, P_DUAL_U)),
     vir("HFMA", K_FAMILY, fam=FAM_HALF_ALU, enc_name="half3", arity=3,
-        props=(P_PURE, P_COMM)),
+        u_mask=0x7, i_mask=0x6, props=(P_PURE, P_SAT, P_COMM, P_OPT_U, P_DUAL_U)),
     _minmax("HMIN", 1, half=True, floating=True),
     _minmax("HMAX", 0, half=True, floating=True),
-    _fspec("HRCP", half=True, family=1, precision=0x48, rounding=0x20, reciprocal=True),
+    _fspec("HRCP", half=True, family=1, precision=0x48, rounding=0x20, reciprocal=True, sat=True),
     _fspec("HRCP_F32", half=True, family=1, precision=0x48, rounding=0x20,
            reciprocal=True, wide_factor=True),
-    _fspec("HRSQ", half=True, family=1, function=1),
+    _fspec("HRSQ", half=True, family=1, function=1, sat=True),
     _fspec("HSQRT_FACTOR", half=True, function=1, wide_factor=True),
     vir("HMUL_MIXED", K_FAMILY, fam=FAM_HALF_ALU, enc_name="half2", arity=2,
-        props=P_PURE),
-    _fspec("HEXP2", half=True, family=1, function=2),
-    _fspec("HLOG2", half=True, function=2),
+        props=(P_PURE, P_SAT)),
+    _fspec("HEXP2", half=True, family=1, function=2, sat=True),
+    _fspec("HLOG2", half=True, function=2, sat=True),
     _fspec("HFLOOR", half=True, rounding=2),
     _fspec("HCEIL", half=True, rounding=4),
     _fspec("HTRUNC", half=True, rounding=6),
@@ -1238,8 +1240,8 @@ VIR_OPCODES: tuple[VirOpcode, ...] = (
     _fspec("FRCP", half=False, family=1, precision=0x48, rounding=0x20,
            reciprocal=True, sat=True),
     _fspec("FRSQ", half=False, family=1, function=1, sat=True, spec_u=True),
-    _fspec("FSQRT_FACTOR", half=False, function=1, sat=True),
-    _fspec("FSIN_FACTOR", half=False, function=3, sat=True),
+    _fspec("FSQRT_FACTOR", half=False, function=1, sat=True, spec_u=True),
+    _fspec("FSIN_FACTOR", half=False, function=3, sat=True, spec_u=True),
     _fspec("FEXP2", half=False, family=1, function=2, sat=True, spec_u=True),
     _fspec("FLOG2", half=False, function=2, sat=True, spec_u=True),
     _fspec("FFLOOR", half=False, rounding=2, spec_u=True),
@@ -1416,6 +1418,8 @@ TEXTURE_OFFSET_PAIRS: tuple[tuple[int, int], ...] = (
     (0x0100, 0x0211),  # 2D explicit LOD
     (0x0408, 0x0301),  # 2D array implicit LOD / gather
     (0x0508, 0x0651),  # 2D array explicit LOD
+    (0x050C, 0x0309),  # 2D array gradient
+    (0x0528, 0x027B),  # 2D array compare explicit LOD
     (0x0104, 0x0209),  # 2D gradient
     (0x0114, 0x0249),  # 2D gradient + min_lod
     (0x0020, 0x0221),  # 2D compare implicit LOD
@@ -1427,8 +1431,10 @@ TEXTURE_OFFSET_PAIRS: tuple[tuple[int, int], ...] = (
     (0x0C20, 0x0361),  # 2D array compare + min_lod
     (0x0180, 0x0291),  # 3D implicit LOD (historical measured pair)
     (0x0190, 0x0299),  # 3D bias
+    (0x2190, 0x0255),  # 3D bias + min_lod
     (0x2188, 0x0219),  # 3D explicit LOD
     (0x019C, 0x0319),  # 3D gradient
+    (0x219C, 0x0359),  # 3D gradient + min_lod
 )
 
 # Rows: (kind, dim, shadow, min_lod, base_mode, offset_mode)
@@ -1453,7 +1459,7 @@ TEXTURE_MODES: tuple[tuple[int, int, bool, bool, int | None, int | None], ...] =
     (TEX_EXPLICIT, 1, False, True,  0x0810, None),
     (TEX_EXPLICIT, 1, True,  False, 0x0320, None),
     (TEX_EXPLICIT, 2, False, False, 0x0508, 0x0651),
-    (TEX_EXPLICIT, 2, True,  False, 0x0528, None),
+    (TEX_EXPLICIT, 2, True,  False, 0x0528, 0x027B),
     (TEX_EXPLICIT, 2, True,  True,  0x0C20, 0x0361),
     (TEX_EXPLICIT, 3, False, False, 0x2188, 0x0219),
     (TEX_EXPLICIT, 3, False, True,  0x2180, None),
@@ -1478,7 +1484,7 @@ TEXTURE_MODES: tuple[tuple[int, int, bool, bool, int | None, int | None], ...] =
     (TEX_BIAS, 2, False, True,  None,   0x03C1),  # offset-only measured form
     (TEX_BIAS, 2, True,  False, 0x042C, 0x03A1),
     (TEX_BIAS, 3, False, False, 0x0190, 0x0299),
-    (TEX_BIAS, 3, False, True,  0x2190, None),
+    (TEX_BIAS, 3, False, True,  0x2190, 0x0255),
     (TEX_BIAS, 3, True,  False, 0x01B0, None),
     (TEX_BIAS, 4, False, False, 0x001C, None),
     (TEX_BIAS, 4, True,  False, 0x0038, None),
@@ -1493,11 +1499,11 @@ TEXTURE_MODES: tuple[tuple[int, int, bool, bool, int | None, int | None], ...] =
     (TEX_GRAD, 0, True,  False, 0x0124, 0x0229),
     (TEX_GRAD, 1, False, False, 0x0304, None),
     (TEX_GRAD, 1, True,  False, 0x0324, None),
-    (TEX_GRAD, 2, False, False, 0x050C, None),
+    (TEX_GRAD, 2, False, False, 0x050C, 0x0309),
     (TEX_GRAD, 2, False, True,  0x051C, None),
     (TEX_GRAD, 2, True,  False, 0x052C, None),
     (TEX_GRAD, 3, False, False, 0x019C, 0x0319),
-    (TEX_GRAD, 3, False, True,  0x219C, None),
+    (TEX_GRAD, 3, False, True,  0x219C, 0x0359),
     (TEX_GRAD, 3, True,  False, 0x01BC, None),
     (TEX_GRAD, 4, False, False, 0x030C, None),
     (TEX_GRAD, 4, True,  False, 0x032C, None),
