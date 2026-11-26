@@ -758,10 +758,12 @@ hk_apple9_generic_components(const nir_shader *s, bool outputs)
                m = wide;
             }
             if (sem.num_slots > 1) {
-               for (unsigned i = 0; i < sem.num_slots && slot + i < 32; ++i)
-                  mask[slot + i] = 0xf;
+               unsigned count =
+                  MIN2((unsigned)sem.num_slots, (unsigned)ARRAY_SIZE(mask) - slot);
+               memset(&mask[slot], 0xf, count);
             } else {
-               for (unsigned i = 0; m && slot + i < 32; ++i, m >>= 4)
+               for (unsigned i = 0; m && i < ARRAY_SIZE(mask) - slot;
+                    ++i, m >>= 4)
                   mask[slot + i] |= m & 0xf;
             }
          }

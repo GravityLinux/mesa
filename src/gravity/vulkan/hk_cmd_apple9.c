@@ -1312,7 +1312,7 @@ hk_apple9_build_bg_eot(struct hk_cmd_buffer *cmd, const VkRenderingInfo *info,
       }
       if (store ? write : (load || clear))
          key.mask |= BITFIELD_BIT(rt);
-      if (clear)
+      if (!store && clear)
          key.clear_mask |= BITFIELD_BIT(rt);
       if (!store && view->apple9_render[key.layered].array)
          key.array_mask |= BITFIELD_BIT(rt);

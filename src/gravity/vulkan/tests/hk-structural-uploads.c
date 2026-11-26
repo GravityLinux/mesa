@@ -322,6 +322,22 @@ check_hw_eot_resolve(struct hk_device *dev, struct hk_cmd_buffer *cmd)
       CHECK(((addr1 & AGX_APPLE9_PBE_ADDR_SRGB) != 0) == (mode == 0));
       CHECK((addr2 & AGX_APPLE9_PBE_ADDR_SRGB) == 0);
    }
+   /* EOT ignores clear_mask: LOAD_OP_CLEAR and LOAD_OP_LOAD must reuse the
+    * same cached EOT helper rather than compiling duplicate BOs. */
+   {
+      VkAttachmentLoadOp orig_load = att[0].loadOp;
+      att[0].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+      struct hk_bg_eot eot_clear =
+         hk_apple9_build_bg_eot(cmd, &info, true, false, false);
+      CHECK(eot_clear.usc != 0);
+      unsigned cached_after_clear = dev->apple9_tile_helpers.ht->entries;
+      att[0].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+      struct hk_bg_eot eot_load =
+         hk_apple9_build_bg_eot(cmd, &info, true, false, false);
+      CHECK(eot_load.usc != 0);
+      CHECK(dev->apple9_tile_helpers.ht->entries == cached_after_clear);
+      att[0].loadOp = orig_load;
+   }
 
    /* Verify 8-RT dual-export packs all 16 PBE descriptors (slots 0..7 = MSAA,
     * slots 8..15 = 1x resolves) to their distinct image addresses. */

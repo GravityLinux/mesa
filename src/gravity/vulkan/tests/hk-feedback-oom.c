@@ -673,7 +673,6 @@ main(void)
    h_ms_bg_load.key.mask = 1;
    h_ms_eot_res.key.store = true;
    h_ms_eot_res.key.mask = 0;
-   h_ms_eot_res.key.clear_mask = 1;
    h_ms_eot_res.key.resolve_1x_mask = 1;
    h_ms_eot_res.info.apple9_image_mask = 1u << 8;
    h_ms_eot_partial.key.store = true;

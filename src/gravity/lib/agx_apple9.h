@@ -358,7 +358,6 @@ bool agx_apple9_update_draw_tables_alloc(
    const struct agx_apple9_render_pipeline *pipeline,
    struct agx_apple9_uniform_draw *draw, const uint64_t tables[2]);
 
-#define AGX_APPLE9_COMPUTE_RESOURCE_STRIDE 0x20u
 #define AGX_APPLE9_COMPUTE_SUPERSET_RESOURCE_STRIDE 0x100u
 #define AGX_APPLE9_COMPUTE_GEOMETRY_GROUPS_OFFSET 0xc0u
 #define AGX_APPLE9_COMPUTE_CDM_RECORD_SIZE 0x2cu
