@@ -41,6 +41,7 @@ agx_apple9_machine_table = custom_target(
     'agx_apple9_machine_table.c',
     'agx_apple9_vir_table.h',
     'agx_apple9_vir_table.c',
+    'agx_apple9_pack.h',
   ],
   command : [
     prog_python, '@INPUT0@',
@@ -50,6 +51,7 @@ agx_apple9_machine_table = custom_target(
     '--out-c', '@OUTPUT1@',
     '--out-vir-h', '@OUTPUT2@',
     '--out-vir-c', '@OUTPUT3@',
+    '--out-pack-h', '@OUTPUT4@',
   ],
 )
 

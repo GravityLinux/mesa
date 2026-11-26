@@ -3080,6 +3080,16 @@ packed_init(struct agx_apple9_packed_instruction *packed, const uint8_t *bytes,
    packed->length = length;
 }
 
+static void
+pack_scattered_dst(uint8_t *bytes, unsigned dst, unsigned hi_bit)
+{
+   set_bits(bytes, 4, 4, dst & 0xf);
+   set_bits(bytes, 22, 2, (dst >> 4) & 3);
+   set_bits(bytes, hi_bit, 1, dst >> 6);
+}
+
+#include "agx_apple9_pack.h"
+
 bool
 agx_apple9_pack_local_store(unsigned data, unsigned root, unsigned index,
                             unsigned bits,
@@ -3098,31 +3108,13 @@ agx_apple9_pack_local_store(unsigned data, unsigned root, unsigned index,
        offset_B >= 8192)
       return false;
 
-   /* Constant versus dynamic authored MSL index stores establish NONE/GPR,
-    * not a narrow/wide register selector. Displacements count bytes even for
-    * narrow data; GPR indices count elements. Byte 9 bit 1 (0x02) matches
-    * SHARED_STORE and already retains the data register; setting bit 0 (0x01)
-    * corrupts native mesh local_store execution on T8132 silicon. */
+   /* Byte 9 bit 1 (0x02) matches SHARED_STORE and already retains the data
+    * register; setting bit 0 (0x01) corrupts native mesh local_store on T8132. */
    (void)retain_data;
-   const uint8_t bytes[14] = {
-      0xe7,
-      0x02,
-      0x54,
-      (uint8_t)(data << 1),
-      (uint8_t)(root << 2),
-      (uint8_t)((index & 63) << 2),
-      (uint8_t)(((index >> 6) & 1) | (release_index ? 0x80 : 0)),
-      0,
-      bits == 8    ? 0x84
-      : bits == 16 ? 0x04
-                   : 0x44,
-      0x02 | ((offset_B & 31) << 3),
-      offset_B >> 5,
-      bits == 32 ? 0x30 : bits == 16 ? 0x20 : 0x10,
-      index_kind == AGX_APPLE9_LOCAL_INDEX_GPR ? 0x02 : 0,
-      0,
-   };
-   packed_init(packed, bytes, sizeof(bytes));
+   a9_pack_local_store(packed, data, root, index, release_index,
+                       bits == 8 ? 0x84 : bits == 16 ? 0x04 : 0x44,
+                       offset_B, bits == 32 ? 0x30 : bits == 16 ? 0x20 : 0x10,
+                       index_kind == AGX_APPLE9_LOCAL_INDEX_GPR ? 0x02 : 0);
    return true;
 }
 
@@ -3139,28 +3131,12 @@ agx_apple9_pack_get_sr_ex(unsigned dst, uint8_t selector, uint8_t datapath,
    if (!extended) {
       if (dst >= 64 || (datapath & 0xc0))
          return false;
-      const uint8_t bytes[4] = {
-         (uint8_t)(((dst & 0xf) << 4) | 0x0c),
-         selector,
-         (uint8_t)(datapath | ((dst >> 4) << 6)),
-         (uint8_t)(0x06 | ((s - 1) << 5)),
-      };
-      packed_init(packed, bytes, sizeof(bytes));
+      a9_pack_get_sr4(packed, dst, selector, datapath, s - 1);
       return true;
    }
    if (dst >= AGX_APPLE9_GPR_COUNT || (datapath & 0xc1))
       return false;
-   const uint8_t bytes[8] = {
-      (uint8_t)(((dst & 0xf) << 4) | 0x0c),
-      selector,
-      (uint8_t)(datapath | (((dst >> 4) & 3) << 6) | 0x01),
-      (uint8_t)(0x06 | ((s - 1) << 5)),
-      0x00,
-      0x00,
-      0x00,
-      (uint8_t)((dst >> 6) << 4),
-   };
-   packed_init(packed, bytes, sizeof(bytes));
+   a9_pack_get_sr8(packed, dst, selector, datapath >> 1, s - 1);
    return true;
 }
 
@@ -3170,18 +3146,7 @@ agx_apple9_pack_get_sr_zext16(unsigned dst, uint8_t selector,
 {
    if (dst >= 64)
       return false;
-
-   /*
-    * Local-position, local-index, SIMD-lane, SIMD-group and total-thread-count
-    * system registers all use this pair. The form-0 GET_SR publishes a narrow
-    * result, and the immediately following X3 companion zero-extends that
-    * result in place.
-    */
-   const uint8_t bytes[8] = {
-      ((dst & 15) << 4) | 0x04, selector, 0x10 | ((dst >> 4) << 6), 0x06,
-      ((dst & 15) << 4) | 0x03, 0x00,     (dst >> 4) << 6,          0x01,
-   };
-   packed_init(packed, bytes, sizeof(bytes));
+   a9_pack_get_sr_zext16(packed, dst, selector, dst);
    return true;
 }
 
@@ -3194,88 +3159,39 @@ pack_integer_source(uint8_t *bytes, unsigned source, bool uniform, bool live,
                     unsigned value_bit, unsigned discard_bit, unsigned file_bit);
 
 static bool
-pack_i2f32(const struct agx_apple9_vir_instr *instruction, const uint8_t *phys,
-           struct agx_apple9_packed_instruction *packed)
+pack_unary_linear_alu(const struct agx_apple9_vir_instr *I, const uint8_t *phys,
+                      struct agx_apple9_packed_instruction *packed)
 {
-   const struct agx_apple9_vir_opcode_info *info =
-      &agx_apple9_vir_opcodes[instruction->op];
-   const struct agx_apple9_i2f_desc *desc =
-      &agx_apple9_i2f_table[info->family_index];
-   const unsigned dst = phys[instruction->dest];
+   const struct agx_apple9_vir_opcode_info *info = &agx_apple9_vir_opcodes[I->op];
+   const unsigned dst = phys[I->dest];
    uint32_t source[1];
    uint8_t live;
-   if (instruction->alu_src_immediate_mask ||
-       !apple9_alu_sources(instruction, phys, 1, source, &live))
+   if (I->alu_src_immediate_mask || !apple9_alu_sources(I, phys, 1, source, &live) ||
+       dst >= AGX_APPLE9_GPR_COUNT || I->encoding != info->fixed_encoding)
       return false;
-   const unsigned src = source[0];
-   if (dst >= AGX_APPLE9_GPR_COUNT ||
-       instruction->encoding != info->fixed_encoding)
-      return false;
-   const bool retain_source = live & 1u;
-
-   /*
-    * Canonical integer-to-float form: byte 7 bit 6 selects signed vs unsigned
-    * source; byte 6 encodes source lifetime (0x80 retained, 0xa0 last use),
-    * 32-bit vs 16-bit source (0x08), and FP32 vs FP16 destination (0x04).
-    */
-   uint8_t b6 = (retain_source ? 0x80 : 0xa0) |
-                desc->b6_type_bits |
-                ((src >> 6) & 1);
-   uint8_t bytes[] = {
-      0xa7,
-      0x07,
-      0x54,
-      (uint8_t)(dst << 1),
-      0x03,
-      (uint8_t)((src & 63) << 2),
-      b6,
-      desc->b7,
-   };
-   if (instruction->alu_src_uniform_mask)
-      pack_integer_source(bytes, src, true, false, 42, 53, 61);
-   packed_init(packed, bytes, sizeof(bytes));
-   return true;
-}
-
-static bool
-pack_f2i32(const struct agx_apple9_vir_instr *instruction, const uint8_t *phys,
-           struct agx_apple9_packed_instruction *packed)
-{
-   const struct agx_apple9_vir_opcode_info *info =
-      &agx_apple9_vir_opcodes[instruction->op];
-   const struct agx_apple9_f2i_desc *desc =
-      &agx_apple9_f2i_table[info->family_index];
-   const unsigned dst = phys[instruction->dest];
-   uint32_t source[1];
-   uint8_t live;
-   if (instruction->alu_src_immediate_mask ||
-       !apple9_alu_sources(instruction, phys, 1, source, &live))
-      return false;
-   const unsigned src = source[0];
-   if (dst >= AGX_APPLE9_GPR_COUNT ||
-       instruction->encoding != info->fixed_encoding)
-      return false;
-
-   /* Float-to-integer truncation toward zero: dst=byte3>>1, src=byte5>>2.
-    * Narrow conversions clear bit 2 of byte 6 (0x92 retained, 0xb0 last use)
-    * and write the low 16-bit half of dst. */
-   uint8_t b6 = desc->wide ? ((live & 1) ? 0x96 : 0xb4)
-                           : ((live & 1) ? 0x92 : 0xb0);
-   uint8_t bytes[] = {
-      0x27,
-      0x07,
-      0x54,
-      (uint8_t)(dst << 1),
-      0x03,
-      (uint8_t)((src & 63) << 2),
-      (uint8_t)(b6 | ((src >> 6) & 1)),
-      desc->b7,
-      desc->b8,
-      0x00,
-   };
-   if (instruction->alu_src_uniform_mask)
-      pack_integer_source(bytes, src, true, false, 42, 53, 59);
-   packed_init(packed, bytes, sizeof(bytes));
+   uint8_t bytes[10];
+   unsigned len = 8, disc_bit = 53, file_bit = 61;
+   if (info->family == AGX_APPLE9_VIR_FAMILY_I2F) {
+      const struct agx_apple9_i2f_desc *d = &agx_apple9_i2f_table[info->family_index];
+      a9_encode_i2f(bytes, dst, source[0], d->b6_type_bits >> 2, !(live & 1u), d->b7);
+   } else if (info->family == AGX_APPLE9_VIR_FAMILY_F2I) {
+      const struct agx_apple9_f2i_desc *d = &agx_apple9_f2i_table[info->family_index];
+      a9_encode_f2i(bytes, dst, source[0], live & 1u, d->wide, !(live & 1u), d->b7, d->b8);
+      len = 10; file_bit = 59;
+   } else {
+      if (I->immediate)
+         return false;
+      const struct agx_apple9_bit_unary_desc *d = &agx_apple9_bit_unary_table[info->family_index];
+      a9_encode_bit_unary(bytes, d->b0, d->b1, dst, source[0], live & 1u, !(live & 1u));
+      if (I->alu_src_uniform_mask && d->uniform_alt_fmt) {
+         bytes[4] = 0x03;
+         bytes[6] = 0xcc;
+      }
+      disc_bit = 52; file_bit = 58;
+   }
+   if (I->alu_src_uniform_mask)
+      pack_integer_source(bytes, source[0], true, false, 42, disc_bit, file_bit);
+   packed_init(packed, bytes, len);
    return true;
 }
 
@@ -3289,67 +3205,38 @@ pack_fspecial(const struct agx_apple9_vir_instr *instruction, const uint8_t *phy
       &agx_apple9_fspecial_table[info->family_index];
    const unsigned dst = phys[instruction->dest];
    bool uniform_form = instruction->encoding == AGX_APPLE9_ENC_FLOAT_SPECIAL_UNIFORM;
-   if (uniform_form && !agx_apple9_supports_special_uniform(instruction->op))
-      return false;
+   bool half = instruction->encoding == AGX_APPLE9_ENC_HALF_SPECIAL;
    uint32_t source[1];
    uint8_t live;
-   if (instruction->alu_src_immediate_mask ||
-       !apple9_alu_sources(instruction, phys, 1, source, &live))
-      return false;
-   const unsigned src = source[0];
-   bool reciprocal = desc->reciprocal;
-   bool half = instruction->encoding == AGX_APPLE9_ENC_HALF_SPECIAL;
-   if (half != desc->is_half_op ||
+   if ((uniform_form && !agx_apple9_supports_special_uniform(instruction->op)) ||
+       instruction->alu_src_immediate_mask ||
+       !apple9_alu_sources(instruction, phys, 1, source, &live) ||
+       half != desc->is_half_op ||
        (!half && !uniform_form && instruction->encoding != AGX_APPLE9_ENC_FLOAT_SPECIAL) ||
        dst >= AGX_APPLE9_GPR_COUNT ||
        ((instruction->src_abs_mask | instruction->src_neg_mask) & ~1u) ||
        (instruction->immediate != 0x02 && instruction->immediate != 0x03))
       return false;
 
-   /* The function class and datapath jointly select the operation. In
-    * particular, class 0 on the ordinary SFU datapath is not reciprocal.
-    * Source lifetime and pending dependencies are independent of selection. */
-   unsigned family = desc->family, function = desc->function;
-   unsigned precision = desc->precision, rounding = desc->rounding;
-   bool wide_factor = desc->wide_factor;
-   if (half)
-      precision = reciprocal ? (wide_factor ? 0x44 : 0x46)
-                             : wide_factor ? 0x40 : 0x60;
-   if (half && reciprocal && !wide_factor)
-      rounding |= 0x10;
-
-   /* Ordinary SFU uses bit 5 for source release (0x90 -> 0xb0), whereas
-    * reciprocal's distinct datapath uses bit 4 (0x00 -> 0x10).
-    * Ordinary SFU bits [4:3] select BF16/FP16/FP32 as 0/1/2. Clearing bit 4
-    * changes FP32 to BF16, reading the low 16 bits (often zero), not retaining
-    * FP32. Reciprocal instead places source type in byte 7 bits [3:2].
-    * Both forms consume pending producers through the independent mask. */
-   uint8_t bytes[10] = {
-      0x2f | (family << 7),
-      function,
-      0x54,
-      dst << 1,
-      instruction->immediate,
-      (src & 63) << 2,
-      ((src >> 6) & 1) | (reciprocal
-                       ? ((live & 1u) ? 0x00 : 0x10)
-                       : ((live & 1u)
-                             ? (half ? (wide_factor ? 0x8a : 0x8c) : 0x90)
-                             : (half ? (wide_factor ? 0xaa : 0xac) : 0xb0))),
-      precision,
-      rounding,
-      0,
-   };
+   bool reciprocal = desc->reciprocal, wide_factor = desc->wide_factor;
+   unsigned precision = half
+      ? (reciprocal ? (wide_factor ? 0x44 : 0x46) : (wide_factor ? 0x40 : 0x60))
+      : desc->precision;
+   unsigned rounding = desc->rounding | (half && reciprocal && !wide_factor ? 0x10 : 0);
+   unsigned b6 = reciprocal ? ((live & 1u) ? 0x00 : 0x10)
+                            : ((live & 1u)
+                                  ? (half ? (wide_factor ? 0x8a : 0x8c) : 0x90)
+                                  : (half ? (wide_factor ? 0xaa : 0xac) : 0xb0));
+   uint8_t bytes[10];
+   a9_encode_fspecial(bytes, desc->family, desc->function, dst,
+                      instruction->immediate, source[0], b6 >> 1,
+                      precision, rounding);
    if (instruction->alu_src_uniform_mask)
-      pack_integer_source(bytes, src, true, false, 42, 53, 62);
+      pack_integer_source(bytes, source[0], true, false, 42, 53, 62);
    if (instruction->saturate)
       set_bits(bytes, reciprocal ? 65 : 58, 1, 1);
-   /* Reciprocal has a separate datapath. Both modifier layouts preserve
-    * source lifetime, including FP32 exceptional values and high GPRs. */
-   set_bits(bytes, reciprocal ? 70 : 63,
-            1, instruction->src_abs_mask);
-   set_bits(bytes, reciprocal ? 71 : 64,
-            1, instruction->src_neg_mask);
+   set_bits(bytes, reciprocal ? 70 : 63, 1, instruction->src_abs_mask);
+   set_bits(bytes, reciprocal ? 71 : 64, 1, instruction->src_neg_mask);
    packed_init(packed, bytes, sizeof(bytes));
    return true;
 }
@@ -3367,52 +3254,28 @@ pack_shift(const struct agx_apple9_vir_instr *I, const uint8_t *phys,
        !apple9_alu_sources(I, phys, variable ? 2 : 1, source, &live))
       return false;
    enum agx_apple9_encoding encoding = arithmetic
-      ? (variable ? AGX_APPLE9_ENC_SHIFT_ARITH_REGISTER
-                  : AGX_APPLE9_ENC_SHIFT_EXTENDED)
-      : (variable ? AGX_APPLE9_ENC_SHIFT_LOGICAL_REGISTER
-                  : AGX_APPLE9_ENC_SHIFT_LOGICAL_IMMEDIATE);
-   unsigned dst = phys[I->dest], src = source[0];
+      ? (variable ? AGX_APPLE9_ENC_SHIFT_ARITH_REGISTER : AGX_APPLE9_ENC_SHIFT_EXTENDED)
+      : (variable ? AGX_APPLE9_ENC_SHIFT_LOGICAL_REGISTER : AGX_APPLE9_ENC_SHIFT_LOGICAL_IMMEDIATE);
+   unsigned dst = phys[I->dest];
    if (I->encoding != encoding || dst >= AGX_APPLE9_GPR_COUNT ||
-       (!arithmetic && I->op != AGX_APPLE9_VIR_USHR &&
-        I->op != AGX_APPLE9_VIR_ISHL) ||
+       (!arithmetic && I->op != AGX_APPLE9_VIR_USHR && I->op != AGX_APPLE9_VIR_ISHL) ||
        (variable ? I->immediate
                  : (I->immediate & ~(31u | (63u << AGX_APPLE9_SHIFT_WIDTH_SHIFT))) ||
-                   ((I->immediate >> AGX_APPLE9_SHIFT_WIDTH_SHIFT) &&
-                    I->op != AGX_APPLE9_VIR_USHR &&
-                    I->op != AGX_APPLE9_VIR_ISHL)))
+                   ((I->immediate >> AGX_APPLE9_SHIFT_WIDTH_SHIFT) && arithmetic)))
       return false;
 
-   uint8_t bytes[12] = {0xa7, 0, 0x54, 0, 0x02, 0, 0, 0, 0xf0, 0x11, 0x01, 0};
-   if (arithmetic) {
-      bytes[1] = 1;
-      bytes[7] = variable ? 0xd8 : 0x78;
-      bytes[8] = variable ? 0xe2 : 0x62;
-      bytes[9] = 0;
-   } else {
-      if (I->op == AGX_APPLE9_VIR_ISHL)
-         bytes[0] = 0x27;
-      if (variable) {
-         bytes[9] = 0x13;
-         bytes[10] = 0x05;
-      }
-   }
-   set_bits(bytes, 25, 7, dst);
-   set_bits(bytes, 42, 7, src & 127);
+   uint8_t bytes[12];
+   if (arithmetic)
+      a9_encode_shift_arith(bytes, dst, source[0], !variable,
+                            !(live & 1u), variable && !(live & 2u), variable);
+   else
+      a9_encode_shift_log(bytes, I->op != AGX_APPLE9_VIR_ISHL, dst, source[0],
+                          !(live & 1u), variable && !(live & 2u), variable,
+                          variable ? 0 : (I->immediate >> AGX_APPLE9_SHIFT_WIDTH_SHIFT));
    if (variable)
       set_bits(bytes, 51, 7, source[1] & 127);
    else
       set_bits(bytes, 50, 5, I->immediate & 31);
-   /* Bitfield extract width (0 extends to bit 31). */
-   if (!variable && !arithmetic)
-      set_bits(bytes, 84, 6, I->immediate >> AGX_APPLE9_SHIFT_WIDTH_SHIFT);
-
-   /* These datapaths have dedicated release flags, distinct from IMAD's
-    * descriptor auxiliaries. The register amount consumes its low 16 bits;
-    * selection explicitly limits NIR's shift amounts to five bits. */
-   if (live & 1)
-      set_bits(bytes, arithmetic ? 62 : 72, 1, 0);
-   if (variable && (live & 2))
-      set_bits(bytes, arithmetic ? 63 : 73, 1, 0);
    for (unsigned s = 0; s < (variable ? 2 : 1); ++s) {
       if (I->alu_src_uniform_mask & BITFIELD_BIT(s))
          pack_integer_source(bytes, source[s], true, false, s ? 51 : 42,
@@ -3423,68 +3286,13 @@ pack_shift(const struct agx_apple9_vir_instr *I, const uint8_t *phys,
    return true;
 }
 
-static bool
-pack_extr(const struct agx_apple9_vir_instr *I, const uint8_t *phys,
-          struct agx_apple9_packed_instruction *packed)
-{
-   bool imm = !!(I->alu_src_immediate_mask & BITFIELD_BIT(2));
-   if (I->encoding != AGX_APPLE9_ENC_EXTR || I->immediate ||
-       I->alu_src_uniform_mask ||
-       (I->alu_src_immediate_mask & ~BITFIELD_BIT(2)) ||
-       I->nr_srcs != (imm ? 2 : 3))
-      return false;
-   unsigned dst = phys[I->dest];
-   unsigned hi = phys[I->src[0]];
-   unsigned lo = phys[I->src[1]];
-   unsigned shift = imm ? I->alu_src_value[2] : phys[I->src[2]];
-   if (dst >= AGX_APPLE9_GPR_COUNT || hi >= AGX_APPLE9_GPR_COUNT ||
-       lo >= AGX_APPLE9_GPR_COUNT ||
-       (imm ? shift > 31 : shift >= AGX_APPLE9_GPR_COUNT))
-      return false;
-
-   /* Funnel shift right (27 01): ((uint64_t)hi << 32 | lo) >> shift.
-    * hi at bits 42..48 (cache bit 49, discard bit 72);
-    * shift imm at bits 50..54 or reg at bits 51..57 (cache bit 58, discard bit 73);
-    * lo at bits 60..66 (cache bit 67, discard bit 74). */
-   uint8_t bytes[12] = {0x27, 0x01, 0x54, (uint8_t)(dst << 1), 0x02,
-                        0x00, 0x00, 0x00, 0xf0, 0x10,
-                        imm ? 0x09 : 0x0d, 0x00};
-   bool live_hi = !!(I->live_after_mask & BITFIELD_BIT(0));
-   bool live_lo = !!(I->live_after_mask & BITFIELD_BIT(1));
-   bool live_sh = !imm && !!(I->live_after_mask & BITFIELD_BIT(2));
-   set_bits(bytes, 42, 7, hi);
-   if (live_hi)
-      set_bits(bytes, 49, 1, 1);
-   else
-      set_bits(bytes, 72, 1, 1);
-   if (imm) {
-      set_bits(bytes, 50, 5, shift);
-   } else {
-      set_bits(bytes, 51, 7, shift);
-      if (live_sh)
-         set_bits(bytes, 58, 1, 1);
-      else
-         set_bits(bytes, 73, 1, 1);
-   }
-   set_bits(bytes, 60, 7, lo);
-   if (live_lo)
-      set_bits(bytes, 67, 1, 1);
-   else
-      set_bits(bytes, 74, 1, 1);
-   packed_init(packed, bytes, sizeof(bytes));
-   return true;
-}
-
 bool
 agx_apple9_pack_mov_imm(unsigned dst, unsigned value,
                         struct agx_apple9_packed_instruction *packed)
 {
-   /* Bit 7 is not an immediate bit: values 0x80..0xff do not write the
-    * destination. */
    if (dst >= 16 || value > 0x7f)
       return false;
-   const uint8_t bytes[2] = {(dst << 4) | 0x0c, value};
-   packed_init(packed, bytes, sizeof(bytes));
+   a9_pack_mov_imm2(packed, dst, value);
    return true;
 }
 
@@ -3554,25 +3362,14 @@ agx_apple9_pack_device_load_vector_u32_raw(
       return false;
    }
 
-   /* Input completion, linear load sequencing, and the result slot are
-    * independent. Bits 12..17 form the common six-bit input mask, for both
-    * dependent indices and pointer pairs. */
-   uint8_t bytes[14] = {
-      0x67, 0x00, 0x44, 0x00, 0x00, 0x00, 0x20,
-      0x00, 0x11, 0x00, 0x00, 0x40, 0x46, 0x00,
-   };
-   if (flags & AGX_APPLE9_DEVICE_LOAD_HAS_NEXT)
-      bytes[2] = 0x54;
-   bytes[3] = dst << 1;
-   bytes[4] = binding;
-   bytes[5] = encoded_index;
-   if (index_kind == AGX_APPLE9_DEVICE_LOAD_INDEX_NONE)
-      bytes[6] &= ~0x20;
    static const uint8_t width_token_bits[] = {0x00, 0x08, 0x0c, 0x06};
    static const uint8_t width_tail[] = {0x46, 0x48, 0x40, 0x40};
-   bytes[8] = (raw_token >> 8) | width_token_bits[components - 1];
-   bytes[9] = raw_token & 0xff;
-   bytes[12] = width_tail[components - 1];
+   uint8_t bytes[14];
+   a9_encode_device_load_raw(
+      bytes, !!(flags & AGX_APPLE9_DEVICE_LOAD_HAS_NEXT), dst, binding,
+      encoded_index, index_kind != AGX_APPLE9_DEVICE_LOAD_INDEX_NONE,
+      (raw_token >> 8) | width_token_bits[components - 1], raw_token & 0xff,
+      width_tail[components - 1]);
    if (!apple9_pack_dependency(bytes, sizeof(bytes),
                                AGX_APPLE9_DEPENDENCY_MASK_12_17, incoming_slot))
       return false;
@@ -3589,9 +3386,8 @@ agx_apple9_pack_device_load_vector_u16_raw(
 {
    if (components != 2 && components != 4)
       return false;
-   unsigned gprs = components / 2;
    if (!agx_apple9_pack_device_load_vector_u32_raw(
-          dst, index, binding, gprs, index_kind, flags, incoming_slot,
+          dst, index, binding, components / 2, index_kind, flags, incoming_slot,
           raw_token, packed))
       return false;
    packed->bytes[8] =
@@ -3636,23 +3432,10 @@ agx_apple9_pack_device_store_vector_u32(
 
    static const uint8_t width_token_bits[] = {0x00, 0x08, 0x0c, 0x06};
    static const uint8_t width_tail[] = {0x11, 0x12, 0x10, 0x10};
-
-   uint8_t bytes[14] = {
-      0xe7,
-      0x00,
-      0x54,
-      (uint8_t)(data << 1),
-      (uint8_t)binding,
-      (uint8_t)index,
-      (uint8_t)(0x20 | release_index),
-      0x00,
-      (uint8_t)(0x11 | width_token_bits[components - 1]),
-      0x00,
-      0x00,
-      0x10,
-      width_tail[components - 1],
-      0x00,
-   };
+   uint8_t bytes[14];
+   a9_encode_device_store_raw(bytes, data, binding, index, release_index,
+                              0x11 | width_token_bits[components - 1],
+                              width_tail[components - 1]);
    if (!apple9_pack_dependency(bytes, sizeof(bytes),
                                AGX_APPLE9_DEPENDENCY_MASK_12_17,
                                scoreboard_slot))
@@ -3669,9 +3452,9 @@ agx_apple9_pack_device_store_vector_u16(
 {
    if (components != 2 && components != 4)
       return false;
-   unsigned gprs = components / 2;
    if (!agx_apple9_pack_device_store_vector_u32(
-          data, index, binding, gprs, scoreboard_slot, release_index, packed))
+          data, index, binding, components / 2, scoreboard_slot, release_index,
+          packed))
       return false;
    packed->bytes[8] = components == 4 ? 0x07 : 0x09;
    packed->bytes[11] = components == 4 ? 0x10 : 0x90;
@@ -3691,8 +3474,7 @@ agx_apple9_pack_device_atomic(
       (input_dependency >= AGX_APPLE9_SCOREBOARD_SLOT_1 &&
        input_dependency <= AGX_APPLE9_SCOREBOARD_SLOT_6);
    if (index >= AGX_APPLE9_GPR_COUNT || data >= AGX_APPLE9_GPR_COUNT ||
-       binding >= 128 ||
-       !agx_apple9_atomic_op_valid(op) || !dependency_valid)
+       binding >= 128 || !agx_apple9_atomic_op_valid(op) || !dependency_valid)
       return false;
 
    const unsigned data_components =
@@ -3700,35 +3482,12 @@ agx_apple9_pack_device_atomic(
    if (data + data_components > AGX_APPLE9_GPR_COUNT)
       return false;
 
-   /* Device atomics independently encode an address index and an RMW data
-    * register. Compare-exchange reads an adjacent [desired, compare] pair.
-    * A returning atomic writes its old value to the invocation-frame word in
-    * byte 3 (always zero here), and the adjacent result record loads it into
-    * the destination; byte 9 bits 1..3 carry the tag that record repeats.
-    * Bits 12..17 are an input scoreboard dependency mask: materialized GPR
-    * inputs use the zero-mask 0x01/0x54 form, while a pending scalar load
-    * names its allocated slot in this field. */
-   uint8_t bytes[14] = {
-      0x67,
-      0x01,
-      0x54,
-      0x00,
-      0x00,
-      (uint8_t)(binding | ((data & 1) << 7)),
-      (uint8_t)(((data >> 1) & 0x3f) | ((index & 1) << 7)),
-      (uint8_t)(0x80 | ((index >> 1) & 0x3f)),
-      0x00,
-      discard_result ? 0x00 : 0x02,
-      0x00,
-      0x00,
-      (uint8_t)((op << 1) | 0x40),
-      0x02,
-   };
+   uint8_t bytes[14];
+   a9_encode_device_atomic_raw(bytes, binding, data, index, !discard_result, op);
    if (!apple9_pack_dependency(bytes, sizeof(bytes),
                                AGX_APPLE9_DEPENDENCY_MASK_12_17,
                                input_dependency))
       return false;
-
    packed_init(packed, bytes, sizeof(bytes));
    return true;
 }
@@ -3834,108 +3593,80 @@ pack_memory_address(const struct agx_apple9_vir_instr *I,
 }
 
 static bool
-pack_iadd(const struct agx_apple9_vir_instr *instruction, const uint8_t *phys,
-          struct agx_apple9_packed_instruction *packed)
+pack_linear_int_srcs(uint8_t *bytes, const struct agx_apple9_vir_instr *I,
+                     const uint32_t *source, uint8_t live, unsigned arity,
+                     unsigned disc_base, unsigned file_base,
+                     unsigned width_base, unsigned width_stride,
+                     unsigned sext_base, unsigned sext_stride,
+                     bool sext_only_s0, bool allow_half)
 {
-   uint32_t source[3];
-   uint8_t live;
-   if (instruction->encoding != AGX_APPLE9_ENC_INT_ADD_EXTENDED ||
-       phys[instruction->dest] >= AGX_APPLE9_GPR_COUNT ||
-       instruction->immediate > 4 ||
-       (instruction->immediate &&
-        (instruction->saturate || (instruction->alu_src_immediate_mask & 2) ||
-         instruction->src_half_mask)) ||
-       !apple9_alu_sources(instruction, phys, 2, source, &live))
-      return false;
-   uint8_t bytes[10] = {0x9f, 0x01, 0x54, 0x00, 0x02,
-                        0x00, 0x00, 0xa8, 0x17, 0x05};
-   if (instruction->op == AGX_APPLE9_VIR_ISUB)
-      bytes[0] = 0x1f;
-   if (instruction->saturate)
-      bytes[7] |= 0x40;
-   set_bits(bytes, 25, 7, phys[instruction->dest]);
-   if (instruction->src_half_mask & ~3u)
-      return false;
-   for (unsigned s = 0; s < 2; ++s) {
-      if (instruction->alu_src_immediate_mask & (1u << s)) {
-         pack_integer_immediate(bytes, source[s], 42 + 9 * s, 65 + s,
-                                72 + 2 * s, 61 + 2 * s);
+   for (unsigned s = 0; s < arity; ++s) {
+      unsigned bit = BITFIELD_BIT(s);
+      if (I->alu_src_immediate_mask & bit) {
+         pack_integer_immediate(bytes, source[s], 42 + 9 * s, disc_base + s,
+                                file_base + 2 * s, width_base + width_stride * s);
       } else {
-         pack_integer_source(bytes, source[s], instruction->alu_src_uniform_mask & (1u << s),
-                             live & (1u << s), 42 + 9 * s, 65 + s, 72 + 2 * s);
-         if (instruction->saturate && !(instruction->src_half_mask & (1u << s))) {
-            if (instruction->src_hi_mask & (1u << s))
+         pack_integer_source(bytes, source[s], I->alu_src_uniform_mask & bit,
+                             live & bit, 42 + 9 * s, disc_base + s,
+                             file_base + 2 * s);
+         if (!allow_half)
+            continue;
+         unsigned sext_bit = (sext_only_s0 && s > 0) ? ~0u : (sext_base + sext_stride * s);
+         if (I->saturate && !(I->src_half_mask & bit)) {
+            if (I->src_hi_mask & bit)
                return false;
-            if (instruction->src_sext_mask & (1u << s))
-               set_bits(bytes, 73 + 2 * s, 1, 1);
-         } else if (!pack_half_source(bytes, instruction, s, 41 + 9 * s, 61 + 2 * s,
-                                      73 + 2 * s))
+            if ((I->src_sext_mask & bit) && sext_bit != ~0u)
+               set_bits(bytes, sext_bit, 1, 1);
+         } else if (!pack_half_source(bytes, I, s, 41 + 9 * s,
+                                      width_base + width_stride * s, sext_bit)) {
             return false;
+         }
       }
    }
-   if (instruction->immediate) {
-      /* Inline src1 left-shift lsl k (k in 1..4): clear bit 64, encode
-       * bit 62 = k & 1 and bit 76 = (k >> 1) & 1. */
-      set_bits(bytes, 64, 1, 0);
-      set_bits(bytes, 62, 1, instruction->immediate & 1);
-      set_bits(bytes, 76, 1, (instruction->immediate >> 1) & 1);
-   }
-   packed_init(packed, bytes, sizeof(bytes));
    return true;
 }
 
 static bool
-pack_cube(const struct agx_apple9_vir_instr *instruction, const uint8_t *phys,
-           struct agx_apple9_packed_instruction *packed)
-{
-   if (instruction->encoding != AGX_APPLE9_ENC_CUBE ||
-       instruction->nr_srcs != 3 || instruction->immediate > 2 ||
-       instruction->dest_components != (instruction->immediate == 0 ? 2 : 1))
-      return false;
-   uint8_t bytes[12] = {0x17, 1, 0x54, 0, 3, 0, 0, 0, 0x50, 0x2f, 0x92, 0};
-   set_bits(bytes, 24, 7, phys[instruction->dest]);
-   set_bits(bytes, 90, 2, instruction->immediate);
-   for (unsigned i = 0; i < 3; ++i) {
-      set_bits(bytes, 41 + 9 * i, 7, phys[instruction->src[i]]);
-      if (instruction->live_after_mask & BITFIELD_BIT(i)) {
-         set_bits(bytes, 48 + 9 * i, 1, 1);
-         set_bits(bytes, 73 + i, 1, 0);
-      }
-   }
-   packed_init(packed, bytes, sizeof(bytes));
-   return true;
-}
-
-static bool
-pack_imad(const struct agx_apple9_vir_instr *instruction, const uint8_t *phys,
+pack_iadd(const struct agx_apple9_vir_instr *I, const uint8_t *phys,
           struct agx_apple9_packed_instruction *packed)
 {
    uint32_t source[3];
    uint8_t live;
-   if (instruction->encoding != AGX_APPLE9_ENC_INT_MAD_EXTENDED ||
-       instruction->immediate || (instruction->alu_src_immediate_mask & 1) ||
-       !apple9_alu_sources(instruction, phys, 3, source, &live))
+   if (I->encoding != AGX_APPLE9_ENC_INT_ADD_EXTENDED ||
+       phys[I->dest] >= AGX_APPLE9_GPR_COUNT || I->immediate > 4 ||
+       (I->src_half_mask & ~3u) ||
+       (I->immediate && (I->saturate || (I->alu_src_immediate_mask & 2) || I->src_half_mask)) ||
+       !apple9_alu_sources(I, phys, 2, source, &live))
       return false;
-   uint8_t bytes[12] = {0x9f, 0x00, 0x54, 0x00, 0x02, 0x00,
-                        0x00, 0x00, 0xd0, 0x2f, 0x2a, 0x00};
-   set_bits(bytes, 25, 7, phys[instruction->dest]);
-   /* Only operand A's sign-extension bit is observed for IMAD. */
-   if ((instruction->src_half_mask & ~7u) || (instruction->src_sext_mask & ~1u))
+   uint8_t bytes[10] = {I->op == AGX_APPLE9_VIR_ISUB ? 0x1f : 0x9f, 0x01, 0x54,
+                        0, 0x02, 0, 0, I->saturate ? 0xe8 : 0xa8, 0x17, 0x05};
+   set_bits(bytes, 25, 7, phys[I->dest]);
+   if (!pack_linear_int_srcs(bytes, I, source, live, 2, 65, 72, 61, 2, 73, 2, false, true))
       return false;
-   for (unsigned s = 0; s < 3; ++s) {
-      if (instruction->alu_src_immediate_mask & (1u << s)) {
-         pack_integer_immediate(bytes, source[s], 42 + 9 * s, 73 + s,
-                                81 + 2 * s, 70 + s);
-      } else {
-         pack_integer_source(bytes, source[s], instruction->alu_src_uniform_mask & (1u << s),
-                             live & (1u << s), 42 + 9 * s, 73 + s, 81 + 2 * s);
-         /* The one sign-extension bit belongs to operand A; B and C must
-          * not clear it. */
-         if (!pack_half_source(bytes, instruction, s, 41 + 9 * s, 70 + s,
-                               s == 0 ? 82 : ~0u))
-            return false;
-      }
+   if (I->immediate) {
+      set_bits(bytes, 64, 1, 0);
+      set_bits(bytes, 62, 1, I->immediate & 1);
+      set_bits(bytes, 76, 1, (I->immediate >> 1) & 1);
    }
+   packed_init(packed, bytes, sizeof(bytes));
+   return true;
+}
+
+static bool
+pack_imad(const struct agx_apple9_vir_instr *I, const uint8_t *phys,
+          struct agx_apple9_packed_instruction *packed)
+{
+   uint32_t source[3];
+   uint8_t live;
+   if (I->encoding != AGX_APPLE9_ENC_INT_MAD_EXTENDED || I->immediate ||
+       (I->alu_src_immediate_mask & 1) || (I->src_half_mask & ~7u) ||
+       (I->src_sext_mask & ~1u) ||
+       !apple9_alu_sources(I, phys, 3, source, &live))
+      return false;
+   uint8_t bytes[12] = {0x9f, 0, 0x54, 0, 0x02, 0, 0, 0, 0xd0, 0x2f, 0x2a, 0};
+   set_bits(bytes, 25, 7, phys[I->dest]);
+   if (!pack_linear_int_srcs(bytes, I, source, live, 3, 73, 81, 70, 1, 82, 0, true, true))
+      return false;
    packed_init(packed, bytes, sizeof(bytes));
    return true;
 }
@@ -3947,57 +3678,18 @@ pack_mul_wide(const struct agx_apple9_vir_instr *I, const uint8_t *phys,
    uint32_t source[3];
    uint8_t live;
    unsigned dst = phys[I->dest];
-   if (I->encoding != AGX_APPLE9_ENC_INT_MUL_WIDE ||
-       I->dest_components != 2 || I->immediate > 1 || (dst & 1) ||
-       dst + 1 >= AGX_APPLE9_GPR_COUNT || phys[I->dest + 1] != dst + 1 ||
-       (I->alu_src_immediate_mask & 1) ||
+   if (I->encoding != AGX_APPLE9_ENC_INT_MUL_WIDE || I->dest_components != 2 ||
+       I->immediate > 1 || (dst & 1) || dst + 1 >= AGX_APPLE9_GPR_COUNT ||
+       phys[I->dest + 1] != dst + 1 || (I->alu_src_immediate_mask & 1) ||
        (I->immediate && I->alu_src_immediate_mask) ||
        !apple9_alu_sources(I, phys, 2, source, &live))
       return false;
-
-   /* This form writes both product words, not just mul-high to dst.
-    * The two multiplicand descriptors match low IMAD (u0..u255 on src0/src1,
-    * imm8 0..255 on unsigned src1); the addend descriptor is disabled. */
-   uint8_t bytes[] = {0x9f, 0x00, 0x54, 0x00, 0x02, 0x00,
-                     0x00, 0x00, 0xe0, 0x26, 0x0a, 0x00};
-   if (I->immediate)
-      bytes[10] = 0x1e;
+   uint8_t bytes[12] = {0x9f, 0, 0x54, 0, 0x02, 0, 0, 0,
+                        0xe0, 0x26, I->immediate ? 0x1e : 0x0a, 0};
    set_bits(bytes, 25, 7, dst);
-   for (unsigned s = 0; s < 2; ++s) {
-      if (I->alu_src_immediate_mask & BITFIELD_BIT(s)) {
-         pack_integer_immediate(bytes, source[s], 42 + 9 * s, 73 + s,
-                                81 + 2 * s, 70 + s);
-      } else {
-         pack_integer_source(bytes, source[s],
-                             I->alu_src_uniform_mask & BITFIELD_BIT(s),
-                             live & BITFIELD_BIT(s), 42 + 9 * s, 73 + s,
-                             81 + 2 * s);
-      }
-   }
+   pack_linear_int_srcs(bytes, I, source, live, 2, 73, 81, 70, 1, 0, 0, false, false);
    packed_init(packed, bytes, sizeof(bytes));
    return true;
-}
-
-static void
-pack_scattered_dst(uint8_t *bytes, unsigned dst, unsigned hi_bit)
-{
-   set_bits(bytes, 4, 4, dst & 0xf);
-   set_bits(bytes, 22, 2, (dst >> 4) & 3);
-   set_bits(bytes, hi_bit, 1, dst >> 6);
-}
-
-/* Set scattered GPR cache/retain bits for up to 4 sources (src0..src3). */
-static void
-pack_scattered_live(uint8_t *bytes, uint8_t live, unsigned count)
-{
-   static const uint8_t cache[4] = {15, 31, 47, 79};
-   static const uint8_t discard[4] = {19, 20, 39, 71};
-   for (unsigned s = 0; s < count; ++s) {
-      if (live & BITFIELD_BIT(s)) {
-         set_bits(bytes, cache[s], 1, 1);
-         set_bits(bytes, discard[s], 1, 0);
-      }
-   }
 }
 
 /* Uniform index bits overlap GPR lifetime fields. Pack the selected file last. */
@@ -4008,10 +3700,8 @@ pack_binary_uniforms(uint8_t *bytes, const struct agx_apple9_vir_instr *I,
    for (unsigned s = 0; s < 2; ++s) {
       if (!(I->alu_src_uniform_mask & BITFIELD_BIT(s)))
          continue;
-      bytes[1 + 2 * s] = (uint8_t)(((source[s] & 63) << 1) | (half ? 0 : 1));
-      set_bits(bytes, s ? 41 : 39, 1, 1);
-      set_bits(bytes, s ? 20 : 19, 1, (source[s] >> 6) & 1);
-      set_bits(bytes, s ? 42 : 40, 1, source[s] >> 7);
+      set_bits(bytes, 8 + 16 * s, 1, !half);
+      a9_scat2_uniform(bytes, s, source[s]);
    }
 }
 
@@ -4047,25 +3737,6 @@ try_pack_fma4(unsigned dst, unsigned s0, unsigned s1, unsigned s2,
       return false;
    packed_init(packed, compact_bytes, sizeof(compact_bytes));
    *packed_layout = AGX_APPLE9_DEPENDENCY_NONE;
-   return true;
-}
-
-static bool
-pack_compact_binary_gprs(uint8_t *bytes, unsigned dst, unsigned a, unsigned b,
-                         unsigned destination_count)
-{
-   if (dst >= destination_count || a >= AGX_APPLE9_GPR_COUNT ||
-       b >= AGX_APPLE9_GPR_COUNT)
-      return false;
-
-   /* FALU2, integer min/max, native half ALU, and integer logic use the same
-    * scattered physical-register map.  The descriptor top bits at 15 and 31
-    * are auxiliaries; the actual source bit 6 values live at 40 and 42. */
-   pack_scattered_dst(bytes, dst, 44);
-   set_bits(bytes, 9, 6, a & 0x3f);
-   set_bits(bytes, 40, 1, a >> 6);
-   set_bits(bytes, 25, 6, b & 0x3f);
-   set_bits(bytes, 42, 1, b >> 6);
    return true;
 }
 
@@ -4108,143 +3779,159 @@ apple9_alu_sources(const struct agx_apple9_vir_instr *I, const uint8_t *phys,
 }
 
 static bool
-pack_half_alu(const struct agx_apple9_vir_instr *I, const uint8_t *phys,
-              struct agx_apple9_packed_instruction *packed,
-              enum agx_apple9_dependency_layout *packed_layout)
+pack_fma_common(const struct agx_apple9_vir_instr *I, const uint8_t *phys,
+                bool is_half, struct agx_apple9_packed_instruction *packed,
+                enum agx_apple9_dependency_layout *packed_layout)
 {
-   bool fma = I->op == AGX_APPLE9_VIR_HFMA;
-   bool mixed = I->op == AGX_APPLE9_VIR_HMUL_MIXED;
-   unsigned count = fma ? 3 : 2;
    uint32_t source[3];
    uint8_t live;
-   if (I->encoding != (fma ? AGX_APPLE9_ENC_HALF3 : AGX_APPLE9_ENC_HALF2) ||
-       I->immediate || phys[I->dest] >= AGX_APPLE9_GPR_COUNT ||
-       !apple9_alu_sources(I, phys, count, source, &live) ||
-       (mixed && (I->alu_src_uniform_mask || I->alu_src_immediate_mask ||
-                  I->src_abs_mask || I->src_neg_mask)) ||
-       (!fma && I->alu_src_immediate_mask) ||
+   bool compact = !is_half && I->encoding == AGX_APPLE9_ENC_FLOAT3_COMPACT;
+   bool extended = is_half ? !!(I->src_abs_mask & 3)
+                           : I->encoding == AGX_APPLE9_ENC_FLOAT3_MODIFIER_EXTENDED;
+   bool sat = is_half ? (!extended && I->saturate)
+                      : I->encoding == AGX_APPLE9_ENC_FLOAT3_SATURATE_EXTENDED;
+   if (is_half ? (I->encoding != AGX_APPLE9_ENC_HALF3 || I->immediate)
+               : (I->encoding != AGX_APPLE9_ENC_FLOAT3_EXTENDED && !compact &&
+                  !extended && !sat) ||
+                 (I->saturate && !extended && !sat) ||
+                 ((I->src_abs_mask & 3) && !extended))
+      return false;
+   if (!apple9_alu_sources(I, phys, 3, source, &live) ||
        (I->alu_src_immediate_mask & 1) ||
-       ((I->src_abs_mask | I->src_neg_mask) & ~BITFIELD_MASK(count)))
+       ((I->src_abs_mask | I->src_neg_mask) & ~7u))
+      return false;
+   if (compact && ((I->alu_src_uniform_mask & 1) ||
+                   ((I->alu_src_uniform_mask & 2) && source[1] >= 64) ||
+                   I->saturate || I->src_abs_mask || I->src_neg_mask ||
+                   ((I->alu_src_immediate_mask & 2) && (source[1] >> 31))))
       return false;
 
    unsigned dst = phys[I->dest];
+   if (is_half ? dst >= AGX_APPLE9_GPR_COUNT
+               : !agx_apple9_encoding_accepts_gpr(I->encoding,
+                                                  AGX_APPLE9_OPERAND_DEST, dst, 32))
+      return false;
    unsigned inline_mask = I->alu_src_uniform_mask | I->alu_src_immediate_mask;
-   if (fma && I->scoreboard_slot == AGX_APPLE9_SCOREBOARD_SLOT_NONE &&
-       !inline_mask && !I->src_abs_mask && !I->src_neg_mask && !I->saturate &&
-       try_pack_fma4(dst, source[0], source[1], source[2], live, true, packed,
-                     packed_layout))
-      return true;
-
-   /* Half ALU operands name 16-bit register halves. Word allocation places
-    * each scalar in its low half; source bit zero and destination bit zero
-    * clear for 16-bit operands. Extended modifier/saturate forms match FP32
-    * float2/float3 layouts. */
-   uint8_t bytes[12] = {
-      0, 0,
-      fma ? 0x1e : (I->op == AGX_APPLE9_VIR_HMUL || mixed) ? 0x1d : 0x1c,
-      0, fma ? 0x81 : 0, 0, 0, 0, 0, 0, 0, 0,
+   unsigned g[3] = {
+      (inline_mask & 1) ? 0 : source[0],
+      (inline_mask & 2) ? 0 : source[1],
+      (inline_mask & 4) ? 0 : source[2],
    };
-   if (mixed) {
-      set_bits(bytes, 0, 1, 1);
-      set_bits(bytes, 8, 1, 1);
-   }
-   pack_scattered_dst(bytes, dst, fma ? 60 : 44);
-   for (unsigned s = 0; s < count; ++s) {
-      if (inline_mask & BITFIELD_BIT(s))
-         continue;
-      unsigned reg = source[s];
-      set_bits(bytes, 9 + 16 * s, 6, reg & 63);
-      set_bits(bytes, s == 2 ? 38 : (fma ? 56 : 40) + 2 * s, 1, reg >> 6);
-      if (live & (1u << s)) {
-         set_bits(bytes, 15 + 16 * s, 1, 1);
-         set_bits(bytes, s == 2 ? 39 : 19 + s, 1, 0);
-      }
-   }
-   if (!fma) {
-      pack_binary_uniforms(bytes, I, source, true);
-      if ((I->op == AGX_APPLE9_VIR_HSUB) ^ !!(I->src_neg_mask & 2))
-         set_bits(bytes, 43, 1, 1);
-      unsigned length = 6;
-      if (I->src_abs_mask) {
-         /* Unlike 12-byte FP32 FMUL.abs, half-precision HADD.abs and HMUL.abs
-          * both use the 10-byte extension form (verified against G16G Metal
-          * output: hmul.abs at +0..+9 followed directly by next insn at +10). */
-         set_bits(bytes, 32, 2, 2);
-         set_bits(bytes, 49, 1, I->src_neg_mask & 1);
-         set_bits(bytes, 57, 1, I->saturate);
-         set_bits(bytes, 64, 2, I->src_abs_mask);
-         *packed_layout = AGX_APPLE9_DEPENDENCY_MASK_45_47_61_63;
-         length = 10;
-      } else if (I->saturate || (I->src_neg_mask & 1)) {
-         set_bits(bytes, 32, 2, 1);
-         set_bits(bytes, 49, 1, I->src_neg_mask & 1);
-         set_bits(bytes, 57, 1, I->saturate);
-         *packed_layout = AGX_APPLE9_DEPENDENCY_MASK_45_47_61_63;
-         length = 8;
-      }
-      packed_init(packed, bytes, length);
+   if ((is_half || I->encoding == AGX_APPLE9_ENC_FLOAT3_EXTENDED || compact) &&
+       I->scoreboard_slot == AGX_APPLE9_SCOREBOARD_SLOT_NONE &&
+       !inline_mask && !I->src_abs_mask && !I->src_neg_mask &&
+       !I->src_half_mask && !I->src_hi_mask && !I->src_sext_mask && !I->saturate &&
+       try_pack_fma4(dst, g[0], g[1], g[2], live, is_half, packed, packed_layout))
       return true;
-   }
 
-   unsigned neg_mask = I->src_neg_mask;
-   if (I->alu_src_uniform_mask & 1) {
-      bytes[1] = (uint8_t)((source[0] & 63) << 1);
-      set_bits(bytes, 55, 1, 1);
-      set_bits(bytes, 19, 1, (source[0] >> 6) & 1);
-      set_bits(bytes, 56, 1, source[0] >> 7);
-   }
-   for (unsigned s = 1; s < 3; ++s) {
+   uint8_t bytes[12] = {is_half ? 0x00 : 0x09, is_half ? 0x00 : 0x01, 0x1e,
+                        is_half ? 0x00 : 0x05, 0x81, is_half ? 0x00 : 0x08,
+                        is_half ? 0x00 : 0x02, 0};
+   if (!is_half)
+      set_bits(bytes, 21, 1, 1);
+   a9_scat4_dst(bytes, dst);
+   for (unsigned s = 0; s < 3; ++s) {
       if (!(inline_mask & BITFIELD_BIT(s)))
-         continue;
-      uint8_t encoded;
-      bool low = false;
-      bool imm = (I->alu_src_immediate_mask & BITFIELD_BIT(s)) != 0;
-      unsigned imm_sign = 0;
-      if (imm) {
-         /* Both HFMA inline immediate slots carry a wide 4-bit-mantissa
-          * minifloat with low mantissa in bit 0 of the index byte and sign in
-          * bit 20 (src1) or bit 39 (src2) (verified on G16G Metal & silicon). */
-         if (!agx_apple9_encode_float_immediate_wide(source[s], &encoded, &low))
+         a9_scat4_gpr(bytes, s, g[s], live & BITFIELD_BIT(s));
+   }
+   unsigned neg_mask = I->src_neg_mask;
+   for (unsigned s = 0; s < 3; ++s) {
+      if (I->alu_src_uniform_mask & BITFIELD_BIT(s)) {
+         a9_scat4_uniform(bytes, s, source[s]);
+      } else if (s >= 1 && (I->alu_src_immediate_mask & BITFIELD_BIT(s))) {
+         uint8_t encoded;
+         bool low = false;
+         bool wide_imm = is_half || s == 2;
+         if (wide_imm ? !agx_apple9_encode_float_immediate_wide(source[s], &encoded, &low)
+                      : !agx_apple9_encode_float_immediate(source[s], &encoded))
             return false;
-         if (!(I->src_abs_mask & BITFIELD_BIT(s)))
-            imm_sign = (source[s] >> 31) ^ ((neg_mask >> s) & 1);
-         neg_mask &= ~BITFIELD_BIT(s);
-      } else {
-         encoded = (uint8_t)((source[s] & 63) << 1);
-      }
-      if (s == 1) {
-         bytes[3] = imm ? (uint8_t)((encoded & ~1u) | low) : encoded;
-         set_bits(bytes, 57, 1, 1);
-         set_bits(bytes, 20, 1,
-                  imm ? imm_sign
-                      : ((I->alu_src_uniform_mask & 2) ? (source[s] >> 6) & 1 : 0));
-         set_bits(bytes, 58, 1,
-                  (I->alu_src_uniform_mask & 2) ? source[s] >> 7 : 0);
-      } else {
-         bytes[5] = imm ? (uint8_t)((encoded & ~1u) | low) : encoded;
-         set_bits(bytes, 37, 1, 1);
-         set_bits(bytes, 39, 1,
-                  imm ? imm_sign
-                      : ((I->alu_src_uniform_mask & 4) ? (source[s] >> 6) & 1 : 0));
-         set_bits(bytes, 38, 1,
-                  (I->alu_src_uniform_mask & 4) ? source[s] >> 7 : 0);
+         unsigned disc_val = 0;
+         if (is_half) {
+            if (!(I->src_abs_mask & BITFIELD_BIT(s)))
+               disc_val = (source[s] >> 31) ^ ((neg_mask >> s) & 1);
+            neg_mask &= ~BITFIELD_BIT(s);
+         } else if (!(I->src_abs_mask & BITFIELD_BIT(s))) {
+            neg_mask ^= (source[s] >> 31) << s;
+         }
+         a9_scat4_imm_byte(bytes, s,
+                           wide_imm ? (uint8_t)((encoded & ~1u) | low) : encoded,
+                           disc_val);
       }
    }
    set_bits(bytes, 35, 1, !!(I->src_abs_mask & 4));
    set_bits(bytes, 36, 1, !!(neg_mask & 4));
    set_bits(bytes, 59, 1, !!(neg_mask & 1) ^ !!(neg_mask & 2));
-   unsigned length = 8;
-   if (I->src_abs_mask & 3) {
+   if (!is_half && I->src_half_mask) {
+      if ((I->src_half_mask & 1) || I->src_sext_mask || (I->src_hi_mask & 2) ||
+          (I->src_half_mask & inline_mask) || compact)
+         return false;
+      if (I->src_half_mask & 2)
+         set_bits(bytes, 24, 1, 0);
+      if (I->src_half_mask & 4) {
+         set_bits(bytes, 49, 1, 0);
+         set_bits(bytes, 40, 1, !!(I->src_hi_mask & 4));
+      }
+   }
+   if (compact) {
+      set_bits(bytes, 32, 2, 0);
+      set_bits(bytes, 37, 1, !!(inline_mask & 2));
+   } else if (extended) {
       set_bits(bytes, 32, 2, 3);
-      set_bits(bytes, 73, 1, I->saturate);
       set_bits(bytes, 80, 2, I->src_abs_mask & 3);
-      *packed_layout = AGX_APPLE9_DEPENDENCY_MASK_61_63_77_79;
-      length = 12;
-   } else if (I->saturate) {
+      if (is_half)
+         *packed_layout = AGX_APPLE9_DEPENDENCY_MASK_61_63_77_79;
+   } else if (sat) {
       set_bits(bytes, 32, 2, 2);
+      if (is_half)
+         *packed_layout = AGX_APPLE9_DEPENDENCY_MASK_61_63_77_79;
+   }
+   if (I->saturate)
       set_bits(bytes, 73, 1, 1);
-      *packed_layout = AGX_APPLE9_DEPENDENCY_MASK_61_63_77_79;
-      length = 10;
+   packed_init(packed, bytes, compact ? 6 : extended ? 12 : sat ? 10 : 8);
+   return true;
+}
+
+static bool
+pack_half_alu(const struct agx_apple9_vir_instr *I, const uint8_t *phys,
+              struct agx_apple9_packed_instruction *packed,
+              enum agx_apple9_dependency_layout *packed_layout)
+{
+   if (I->op == AGX_APPLE9_VIR_HFMA)
+      return pack_fma_common(I, phys, true, packed, packed_layout);
+   bool mixed = I->op == AGX_APPLE9_VIR_HMUL_MIXED;
+   uint32_t source[3];
+   uint8_t live;
+   if (I->encoding != AGX_APPLE9_ENC_HALF2 || I->immediate ||
+       phys[I->dest] >= AGX_APPLE9_GPR_COUNT ||
+       !apple9_alu_sources(I, phys, 2, source, &live) ||
+       (mixed && (I->alu_src_uniform_mask || I->alu_src_immediate_mask ||
+                  I->src_abs_mask || I->src_neg_mask)) ||
+       I->alu_src_immediate_mask ||
+       ((I->src_abs_mask | I->src_neg_mask) & ~3u))
+      return false;
+
+   uint8_t bytes[12] = {0, 0, (I->op == AGX_APPLE9_VIR_HMUL || mixed) ? 0x1d : 0x1c, 0};
+   if (mixed) {
+      set_bits(bytes, 0, 1, 1);
+      set_bits(bytes, 8, 1, 1);
+   }
+   a9_scat2_dst(bytes, phys[I->dest]);
+   for (unsigned s = 0; s < 2; ++s) {
+      if (!(I->alu_src_uniform_mask & BITFIELD_BIT(s)))
+         a9_scat2_gpr(bytes, s, source[s], live & BITFIELD_BIT(s));
+   }
+   pack_binary_uniforms(bytes, I, source, true);
+   if ((I->op == AGX_APPLE9_VIR_HSUB) ^ !!(I->src_neg_mask & 2))
+      set_bits(bytes, 43, 1, 1);
+   unsigned length = 6;
+   if (I->src_abs_mask || I->saturate || (I->src_neg_mask & 1)) {
+      set_bits(bytes, 32, 2, I->src_abs_mask ? 2 : 1);
+      set_bits(bytes, 49, 1, I->src_neg_mask & 1);
+      set_bits(bytes, 57, 1, I->saturate);
+      if (I->src_abs_mask)
+         set_bits(bytes, 64, 2, I->src_abs_mask);
+      *packed_layout = AGX_APPLE9_DEPENDENCY_MASK_45_47_61_63;
+      length = I->src_abs_mask ? 10 : 8;
    }
    packed_init(packed, bytes, length);
    return true;
@@ -4278,19 +3965,12 @@ pack_float2(const struct agx_apple9_vir_instr *instruction, const uint8_t *phys,
        !!(instruction->src_neg_mask & 2))
       set_bits(bytes, 43, 1, 1);
 
-   /*
-    * Publish the compact-float destination state and consume direct ALU
-    * producers through consumer state 0.  The source release bits, not their
-    * adjacent descriptor auxiliaries, control whether a source remains
-    * available to a later instruction.
-    */
    set_bits(bytes, 21, 1, 1);
-   pack_scattered_live(bytes, live, 2);
-
-   if (!pack_compact_binary_gprs(bytes, phys[instruction->dest],
-                                 instruction->alu_src_uniform_mask & 1 ? 0 : src[0],
-                                 instruction->alu_src_uniform_mask & 2 ? 0 : src[1],
-                                 (instruction->encoding == AGX_APPLE9_ENC_FLOAT2_EXPORT ? AGX_APPLE9_PUBLICATION_COUNT : AGX_APPLE9_GPR_COUNT)))
+   if (!a9_scat2_regs(bytes, phys[instruction->dest],
+                      instruction->alu_src_uniform_mask & 1 ? 0 : src[0],
+                      instruction->alu_src_uniform_mask & 2 ? 0 : src[1], live,
+                      instruction->encoding == AGX_APPLE9_ENC_FLOAT2_EXPORT
+                         ? AGX_APPLE9_PUBLICATION_COUNT : AGX_APPLE9_GPR_COUNT))
       return false;
    pack_binary_uniforms(bytes, instruction, src, false);
    /* An FP16 source converted on read (Metal's encodings of our own
@@ -4459,11 +4139,6 @@ pack_float2_immediate(const struct agx_apple9_vir_instr *instruction,
                       const uint8_t *phys,
                       struct agx_apple9_packed_instruction *packed)
 {
-   /*
-    * The source-B immediate is an exact eight-bit minifloat.  Its exponent
-    * overload is deliberately guarded to 8..15: encodings below 8 select the
-    * uniform register file instead of an immediate.
-    */
    const uint32_t bits = instruction->immediate;
    bool extended = instruction->encoding == AGX_APPLE9_ENC_FLOAT2_IMMEDIATE_EXTENDED;
    uint8_t encoded;
@@ -4475,29 +4150,13 @@ pack_float2_immediate(const struct agx_apple9_vir_instr *instruction,
        instruction->src_abs_mask || (instruction->src_neg_mask & ~1))
       return false;
 
-   /*
-    * This form is the caller-compiler form measured for a converted
-    * fragment position feeding fadd-immediate.  It also matches the
-    * independently validated packed-immediate operand layout.
-    */
-   uint8_t bytes[8] = {0x09, encoded, 0x34, 0x01, 0x80, 0x00};
-   if (instruction->op == AGX_APPLE9_VIR_FMUL_IMM)
-      set_bits(bytes, 16, 3, 5);
-   set_bits(bytes, 19, 1, bits >> 31);
-   set_bits(bytes, 35, 1, low);
-   unsigned dst = phys[instruction->dest], src = phys[instruction->src[0]];
-   pack_scattered_dst(bytes, dst, 44);
-   set_bits(bytes, 25, 6, src & 63);
-   set_bits(bytes, 42, 1, src >> 6);
-   set_bits(bytes, 43, 1, instruction->src_neg_mask & 1);
-   if (instruction->live_after_mask & 1) {
-      set_bits(bytes, 31, 1, 1);
-      set_bits(bytes, 20, 1, 0);
-   }
-   if (extended) {
-      bytes[4] |= 1;
-      set_bits(bytes, 57, 1, instruction->saturate);
-   }
+   uint8_t bytes[8];
+   bool live0 = !!(instruction->live_after_mask & 1u);
+   a9_encode_float2_imm(bytes, phys[instruction->dest], encoded,
+                        instruction->op == AGX_APPLE9_VIR_FMUL_IMM, bits >> 31,
+                        extended, low, phys[instruction->src[0]],
+                        instruction->src_neg_mask & 1u, live0, !live0,
+                        extended && instruction->saturate);
    packed_init(packed, bytes, extended ? 8 : 6);
    return true;
 }
@@ -4507,245 +4166,82 @@ pack_fma(const struct agx_apple9_vir_instr *instruction, const uint8_t *phys,
          struct agx_apple9_packed_instruction *packed,
          enum agx_apple9_dependency_layout *packed_layout)
 {
-   uint32_t source[3];
-   uint8_t live;
-   bool compact = instruction->encoding == AGX_APPLE9_ENC_FLOAT3_COMPACT;
-   bool extended = instruction->encoding == AGX_APPLE9_ENC_FLOAT3_MODIFIER_EXTENDED;
-   bool sat = instruction->encoding == AGX_APPLE9_ENC_FLOAT3_SATURATE_EXTENDED;
-   if ((instruction->encoding != AGX_APPLE9_ENC_FLOAT3_EXTENDED && !compact && !extended && !sat) ||
-       (instruction->saturate && !extended && !sat) ||
-       !apple9_alu_sources(instruction, phys, 3, source, &live) ||
-       (instruction->alu_src_immediate_mask & 1) ||
-       ((instruction->src_abs_mask | instruction->src_neg_mask) & ~7) ||
-       ((instruction->src_abs_mask & 3) && !extended))
-      return false;
-   if (compact && ((instruction->alu_src_uniform_mask & 1) ||
-                   ((instruction->alu_src_uniform_mask & 2) && source[1] >= 64) ||
-                   instruction->saturate || instruction->src_abs_mask ||
-                   instruction->src_neg_mask ||
-                   ((instruction->alu_src_immediate_mask & 2) && (source[1] >> 31))))
-      return false;
-   uint8_t bytes[12] = {0x09, 0x01, 0x1e, 0x05, 0x81, 0x08, 0x02, 0x00};
-   unsigned dst = phys[instruction->dest];
-   if (!agx_apple9_encoding_accepts_gpr(instruction->encoding,
-                                        AGX_APPLE9_OPERAND_DEST, dst, 32))
-      return false;
-   unsigned inline_mask = instruction->alu_src_uniform_mask |
-                          instruction->alu_src_immediate_mask;
-   unsigned a = (inline_mask & 1) ? 0 : source[0];
-   unsigned b = (inline_mask & 2) ? 0 : source[1];
-   unsigned c = (inline_mask & 4) ? 0 : source[2];
-   if ((instruction->encoding == AGX_APPLE9_ENC_FLOAT3_EXTENDED || compact) &&
-       instruction->scoreboard_slot == AGX_APPLE9_SCOREBOARD_SLOT_NONE &&
-       !inline_mask && !instruction->src_abs_mask && !instruction->src_neg_mask &&
-       !instruction->src_half_mask && !instruction->src_hi_mask &&
-       !instruction->src_sext_mask && !instruction->saturate &&
-       try_pack_fma4(dst, a, b, c, live, false, packed, packed_layout))
-      return true;
-   unsigned neg_mask = instruction->src_neg_mask;
-
-   /* Same compiler-native producer and source-release convention as falu2. */
-   set_bits(bytes, 21, 1, 1);
-   pack_scattered_live(bytes, live, 3);
-
-   pack_scattered_dst(bytes, dst, 60);
-   set_bits(bytes, 9, 6, a & 0x3f);
-   set_bits(bytes, 56, 1, a >> 6);
-   set_bits(bytes, 25, 6, b & 0x3f);
-   set_bits(bytes, 58, 1, b >> 6);
-   set_bits(bytes, 41, 6, c & 0x3f);
-   set_bits(bytes, 38, 1, c >> 6);
-   if (instruction->alu_src_uniform_mask & 1) {
-      bytes[1] = ((source[0] & 63) << 1) | 1;
-      set_bits(bytes, 55, 1, 1);
-      set_bits(bytes, 19, 1, (source[0] >> 6) & 1);
-      set_bits(bytes, 56, 1, source[0] >> 7);
-   }
-   for (unsigned s = 1; s < 3; ++s) {
-      if (!(inline_mask & BITFIELD_BIT(s)))
-         continue;
-      uint8_t encoded;
-      bool low = false;
-      if (instruction->alu_src_immediate_mask & BITFIELD_BIT(s)) {
-         if (s == 2 ? !agx_apple9_encode_float_immediate_wide(source[s], &encoded, &low)
-                    : !agx_apple9_encode_float_immediate(source[s], &encoded))
-            return false;
-         if (!(instruction->src_abs_mask & BITFIELD_BIT(s)))
-            neg_mask ^= (source[s] >> 31) << s;
-      } else {
-         encoded = ((source[s] & 63) << 1) | 1;
-      }
-      if (s == 1) {
-         bytes[3] = encoded;
-         set_bits(bytes, 57, 1, 1);
-         set_bits(bytes, 20, 1, (instruction->alu_src_uniform_mask & 2) ? (source[s] >> 6) & 1 : 0);
-         set_bits(bytes, 58, 1, (instruction->alu_src_uniform_mask & 2) ? source[s] >> 7 : 0);
-      } else {
-         /* The addend's fourth mantissa bit replaces the byte's low bit. */
-         bytes[5] = (encoded & ~1) | low;
-         set_bits(bytes, 37, 1, 1);
-         set_bits(bytes, 39, 1, (instruction->alu_src_uniform_mask & 4) ? (source[s] >> 6) & 1 : 0);
-         set_bits(bytes, 38, 1, (instruction->alu_src_uniform_mask & 4) ? source[s] >> 7 : 0);
-      }
-   }
-   set_bits(bytes, 35, 1, !!(instruction->src_abs_mask & 4));
-   set_bits(bytes, 36, 1, !!(neg_mask & 4));
-   set_bits(bytes, 59, 1, !!(neg_mask & 1) ^ !!(neg_mask & 2));
-   /* FP16 sources converted on read: operand B's width bit 24 (low half
-    * only observed; bit 57 stays clear, it selects the uniform file) and the
-    * addend's width bit 49 with bit 40 selecting its high half (Metal's
-    * encodings of our own kernels). The six-byte form was not measured with
-    * half sources, so it takes none. */
-   if (instruction->src_half_mask) {
-      if ((instruction->src_half_mask & 1) || instruction->src_sext_mask ||
-          (instruction->src_hi_mask & 2) ||
-          (instruction->src_half_mask & inline_mask) || compact)
-         return false;
-      if (instruction->src_half_mask & 2)
-         set_bits(bytes, 24, 1, 0);
-      if (instruction->src_half_mask & 4) {
-         set_bits(bytes, 49, 1, 0);
-         set_bits(bytes, 40, 1, !!(instruction->src_hi_mask & 4));
-      }
-   }
-   if (compact) {
-      /* The six-byte form moves source B's alternative-file selector from
-       * bit 57 to bit 37. Source C and all GPRs remain six-bit operands;
-       * it cannot carry the extended modifiers or a completion wait. */
-      set_bits(bytes, 32, 2, 0);
-      set_bits(bytes, 37, 1, !!(inline_mask & 2));
-   } else if (extended) {
-      set_bits(bytes, 32, 2, 3);
-      set_bits(bytes, 80, 2, instruction->src_abs_mask & 3);
-   } else if (sat) {
-      set_bits(bytes, 32, 2, 2);
-   }
-   if (instruction->saturate)
-      set_bits(bytes, 73, 1, 1);
-   packed_init(packed, bytes, compact ? 6 : extended ? 12 : sat ? 10 : 8);
-   return true;
+   return pack_fma_common(instruction, phys, false, packed, packed_layout);
 }
 
 static bool
-pack_logic_extended(const struct agx_apple9_vir_instr *instruction,
-                    const uint8_t *phys,
+pack_logic_extended(const struct agx_apple9_vir_instr *I, const uint8_t *phys,
                     struct agx_apple9_packed_instruction *packed)
 {
    uint32_t source[3];
    uint8_t live;
-   if (!apple9_alu_sources(instruction, phys, 2, source, &live) ||
-       (instruction->alu_src_immediate_mask & 1) ||
-       (instruction->alu_src_uniform_mask | instruction->alu_src_immediate_mask) == 3)
+   unsigned inline_mask = I->alu_src_uniform_mask | I->alu_src_immediate_mask;
+   bool is_export = I->encoding == AGX_APPLE9_ENC_LOGIC_EXPORT;
+   if (!apple9_alu_sources(I, phys, 2, source, &live) ||
+       (I->alu_src_immediate_mask & 1) || inline_mask == 3 ||
+       (I->encoding != AGX_APPLE9_ENC_LOGIC_EXTENDED && !is_export) ||
+       I->nr_srcs + util_bitcount(inline_mask) != 2)
       return false;
-   if ((instruction->encoding != AGX_APPLE9_ENC_LOGIC_EXTENDED &&
-        instruction->encoding != AGX_APPLE9_ENC_LOGIC_EXPORT) ||
-       instruction->nr_srcs + util_bitcount(instruction->alu_src_uniform_mask |
-                                            instruction->alu_src_immediate_mask) != 2)
-      return false;
-
-   if (instruction->encoding == AGX_APPLE9_ENC_LOGIC_EXPORT &&
-       (phys[instruction->dest] >= AGX_APPLE9_PUBLICATION_COUNT ||
-        phys[instruction->src[0]] >= AGX_APPLE9_GPR_COUNT ||
-        phys[instruction->src[1]] >= AGX_APPLE9_GPR_COUNT))
+   if (is_export &&
+       (phys[I->dest] >= AGX_APPLE9_PUBLICATION_COUNT ||
+        phys[I->src[0]] >= AGX_APPLE9_GPR_COUNT ||
+        phys[I->src[1]] >= AGX_APPLE9_GPR_COUNT))
       return false;
 
-   /* Begin without a pending-result dependency, including when used inside
-    * a multi-instruction parameter publisher. The outer packer adds waits. */
-   uint8_t bytes[10] = {0x0b, 0x05, 0x1f, 0x01, 0x00,
-                        0x00, 0x00, 0x00, 0x00, 0x00};
-   if (instruction->op == AGX_APPLE9_VIR_IANDN) {
-      bytes[2] = 0x1e;
-      bytes[4] = 0x02;
-      bytes[5] = 0x00;
-   } else if (instruction->op == AGX_APPLE9_VIR_IOR) {
-      bytes[4] = 0x02;
-      bytes[5] = 0x08;
-   } else if (instruction->op == AGX_APPLE9_VIR_IXOR) {
-      bytes[2] = 0x1e;
-      bytes[4] = 0x02;
-      bytes[5] = 0x08;
-   }
+   static const uint8_t op_cfg[4][3] = {
+      {0x1f, 0x00, 0x00}, /* IAND */
+      {0x1e, 0x02, 0x00}, /* IANDN */
+      {0x1f, 0x02, 0x08}, /* IOR */
+      {0x1e, 0x02, 0x08}, /* IXOR */
+   };
+   unsigned idx = I->op == AGX_APPLE9_VIR_IAND ? 0
+                : I->op == AGX_APPLE9_VIR_IANDN ? 1
+                : I->op == AGX_APPLE9_VIR_IOR ? 2 : 3;
+   uint8_t bytes[10] = {0x0b, 0x05, op_cfg[idx][0], 0x01, op_cfg[idx][1],
+                        op_cfg[idx][2], 0, 0, 0, 0};
 
-   /*
-    * The extended logic form carries source lifetime state in and beside its
-    * two register descriptors:
-    *
-    *    source A live: bit 15 = 1, bit 19 = 0
-    *    source B live: bit 31 = 1, bit 20 = 0, bit 21 = 1
-    *
-    * Without these bits the instruction still computes its destination, but
-    * the hardware may discard a source whose SSA value is used later.
-    */
-   /*
-    * Unlike compact FALU's binary three-bit slot selector, integer logic uses a
-    * six-bit one-hot pending-result mask split across bits 45..47 and
-    * 61..63.
-    */
-   if (!(instruction->alu_src_uniform_mask | instruction->alu_src_immediate_mask) &&
-       source[0] == source[1] && (live & 3u))
+   if (!inline_mask && source[0] == source[1] && (live & 3u))
       live |= 3u;
-   pack_scattered_live(bytes, live, 2);
-   if (live & (1u << 1))
+   if (live & 2u)
       set_bits(bytes, 21, 1, 1);
-   if (!pack_compact_binary_gprs(bytes, phys[instruction->dest],
-                                 instruction->alu_src_uniform_mask & 1 ? 0 : source[0],
-                                 (instruction->alu_src_uniform_mask |
-                                  instruction->alu_src_immediate_mask) & 2 ? 0 : source[1],
-                                 (instruction->encoding == AGX_APPLE9_ENC_LOGIC_EXPORT ? AGX_APPLE9_PUBLICATION_COUNT : AGX_APPLE9_GPR_COUNT)))
+   if (!a9_scat2_regs(bytes, phys[I->dest],
+                      I->alu_src_uniform_mask & 1 ? 0 : source[0],
+                      inline_mask & 2 ? 0 : source[1], live,
+                      is_export ? AGX_APPLE9_PUBLICATION_COUNT : AGX_APPLE9_GPR_COUNT))
       return false;
-   if (instruction->encoding == AGX_APPLE9_ENC_LOGIC_EXPORT) {
+   if (is_export) {
       bytes[4] |= 0x40;
       set_bits(bytes, 21, 1, 1);
-      if (instruction->producer_scoreboard_slot > AGX_APPLE9_SCOREBOARD_SLOT_6)
+      if (I->producer_scoreboard_slot > AGX_APPLE9_SCOREBOARD_SLOT_6)
          return false;
-      if (instruction->producer_scoreboard_slot)
-         set_bits(bytes, 58, 3, instruction->producer_scoreboard_slot - 1);
+      if (I->producer_scoreboard_slot)
+         set_bits(bytes, 58, 3, I->producer_scoreboard_slot - 1);
    }
-   pack_binary_uniforms(bytes, instruction, source, false);
-   if (instruction->alu_src_immediate_mask & 2) {
-      /* Operand B literal: bit 0 at 36, bits 1..6 in the B register field,
-       * bit 7 at 20; the descriptor marks a non-register operand. */
-      uint32_t value = source[1];
-      assert(value <= UINT8_MAX);
-      set_bits(bytes, 24, 1, 1);
-      set_bits(bytes, 25, 6, (value >> 1) & 0x3f);
-      set_bits(bytes, 31, 1, 1);
-      set_bits(bytes, 20, 1, value >> 7);
+   pack_binary_uniforms(bytes, I, source, false);
+   if (I->alu_src_immediate_mask & 2) {
+      assert(source[1] <= UINT8_MAX);
       set_bits(bytes, 21, 1, 0);
-      set_bits(bytes, 36, 1, value & 1);
-      set_bits(bytes, 41, 1, 1);
-      set_bits(bytes, 42, 1, 0);
+      a9_scat2_imm_u8(bytes, source[1], true);
    }
    packed_init(packed, bytes, sizeof(bytes));
    return true;
 }
 
 static bool
-pack_logic(const struct agx_apple9_vir_instr *instruction, const uint8_t *phys,
+pack_logic(const struct agx_apple9_vir_instr *I, const uint8_t *phys,
            struct agx_apple9_packed_instruction *packed,
            enum agx_apple9_dependency_layout *packed_layout)
 {
    uint32_t source[3];
    uint8_t live;
-   if (!apple9_alu_sources(instruction, phys, 2, source, &live) ||
-       (instruction->alu_src_immediate_mask & 1) ||
-       (instruction->alu_src_uniform_mask | instruction->alu_src_immediate_mask) == 3)
-      return false;
-   if ((instruction->encoding != AGX_APPLE9_ENC_LOGIC_EXTENDED &&
-        instruction->encoding != AGX_APPLE9_ENC_LOGIC_EXPORT) ||
-       instruction->nr_srcs + util_bitcount(instruction->alu_src_uniform_mask |
-                                            instruction->alu_src_immediate_mask) != 2)
-      return false;
-
-   const bool is_export = instruction->encoding == AGX_APPLE9_ENC_LOGIC_EXPORT;
-   const unsigned dst = phys[instruction->dest];
-   if (!instruction->alu_src_uniform_mask && !instruction->alu_src_immediate_mask) {
-      /* Unified 4-byte MOV (0x0b, op=1): replaces 10B IOR copies and group-0
-       * publication exports, carrying inline 3-bit wait slots (bits 29..31). */
-      if (instruction->op == AGX_APPLE9_VIR_IOR && source[0] == source[1] &&
+   bool is_export = I->encoding == AGX_APPLE9_ENC_LOGIC_EXPORT;
+   if ((I->encoding == AGX_APPLE9_ENC_LOGIC_EXTENDED || is_export) &&
+       !I->alu_src_uniform_mask && !I->alu_src_immediate_mask &&
+       I->nr_srcs == 2 && apple9_alu_sources(I, phys, 2, source, &live)) {
+      const unsigned dst = phys[I->dest];
+      if (I->op == AGX_APPLE9_VIR_IOR && source[0] == source[1] &&
           dst < 64 && source[0] < AGX_APPLE9_GPR_COUNT &&
-          (!is_export ||
-           instruction->producer_scoreboard_slot <= AGX_APPLE9_SCOREBOARD_SLOT_1)) {
+          (!is_export || I->producer_scoreboard_slot <= AGX_APPLE9_SCOREBOARD_SLOT_1)) {
          const bool src_live = !!(live & 3u);
          uint8_t compact_bytes[4];
          if (agx_apple9_encode_mov4(compact_bytes, dst, source[0], false,
@@ -4756,19 +4252,12 @@ pack_logic(const struct agx_apple9_vir_instr *instruction, const uint8_t *phys,
             return true;
          }
       }
-
-      /* 4-byte bitwise AND (2) / XOR (3) / OR (4) on r0..r63 (no waits). */
-      if (!is_export &&
-          instruction->scoreboard_slot == AGX_APPLE9_SCOREBOARD_SLOT_NONE &&
+      if (!is_export && I->scoreboard_slot == AGX_APPLE9_SCOREBOARD_SLOT_NONE &&
           dst < 64 && source[0] < 64 && source[1] < 64 &&
-          (instruction->op == AGX_APPLE9_VIR_IAND ||
-           instruction->op == AGX_APPLE9_VIR_IXOR ||
-           instruction->op == AGX_APPLE9_VIR_IOR)) {
-         const unsigned bitop = instruction->op == AGX_APPLE9_VIR_IAND ? 2u
-                              : instruction->op == AGX_APPLE9_VIR_IXOR ? 3u
-                                                                       : 4u;
-         bool live0 = !!(live & 1u);
-         bool live1 = !!(live & 2u);
+          I->op != AGX_APPLE9_VIR_IANDN) {
+         const unsigned bitop = I->op == AGX_APPLE9_VIR_IAND ? 2u
+                              : I->op == AGX_APPLE9_VIR_IXOR ? 3u : 4u;
+         bool live0 = !!(live & 1u), live1 = !!(live & 2u);
          if (source[0] == source[1])
             live0 = live1 = live0 || live1;
          uint8_t compact_bytes[4];
@@ -4780,8 +4269,7 @@ pack_logic(const struct agx_apple9_vir_instr *instruction, const uint8_t *phys,
          }
       }
    }
-
-   return pack_logic_extended(instruction, phys, packed);
+   return pack_logic_extended(I, phys, packed);
 }
 
 static bool
@@ -4870,18 +4358,8 @@ pack_uniform(const struct agx_apple9_vir_instr *ins, const uint8_t *phys,
    if (ins->encoding != AGX_APPLE9_ENC_LOGIC_UNIFORM ||
        dst >= AGX_APPLE9_GPR_COUNT || src >= AGX_APPLE9_GPR_COUNT)
       return false;
-   uint8_t bytes[10] = {0x0b, 0x01, 0x37, 0x01, 0x82, 0x08};
-   set_bits(bytes, 8, 7, 2 * (ins->immediate & 63) + 1);
-   set_bits(bytes, 19, 1, (ins->immediate >> 6) & 1);
-   set_bits(bytes, 40, 1, ins->immediate >> 7);
-   pack_scattered_dst(bytes, dst, 44);
-   set_bits(bytes, 25, 6, src & 63);
-   set_bits(bytes, 42, 1, src >> 6);
-   if (ins->live_after_mask & 1) {
-      set_bits(bytes, 31, 1, 1);
-      set_bits(bytes, 20, 1, 0);
-   }
-   packed_init(packed, bytes, sizeof(bytes));
+   bool live0 = !!(ins->live_after_mask & 1u);
+   a9_pack_ior_uniform(packed, dst, ins->immediate, src, live0, !live0);
    return true;
 }
 
@@ -4915,21 +4393,12 @@ pack_minmax(const struct agx_apple9_vir_instr *instruction, const uint8_t *phys,
 
    uint8_t bytes[6] = {0x02, 0x01, 0x1e, 0x05, select, 0x00};
 
-   /*
-    * Publish the native ALU-producer destination and consumer states.  The
-    * adjacent source fields were inert in the load-fed umin probe, but native
-    * ALU-fed integer and float min/max both correlate them with source last
-    * use. Preserve that compiler-native state here; only the float form is
-    * currently described architecturally as release/retain.
-    */
    set_bits(bytes, 21, 1, 1);
-   pack_scattered_live(bytes, live, 2);
-
-   if (!pack_compact_binary_gprs(bytes, phys[instruction->dest],
-                                 instruction->alu_src_uniform_mask & 1 ? 0 : source[0],
-                                 (instruction->alu_src_uniform_mask |
-                                  instruction->alu_src_immediate_mask) & 2 ? 0 : source[1],
-                                 AGX_APPLE9_GPR_COUNT))
+   if (!a9_scat2_regs(bytes, phys[instruction->dest],
+                      instruction->alu_src_uniform_mask & 1 ? 0 : source[0],
+                      (instruction->alu_src_uniform_mask |
+                       instruction->alu_src_immediate_mask) & 2 ? 0 : source[1],
+                      live, AGX_APPLE9_GPR_COUNT))
       return false;
    if (instruction->src_neg_mask & 2) {
       set_bits(bytes, 18, 1, 0);
@@ -4961,13 +4430,7 @@ pack_minmax(const struct agx_apple9_vir_instr *instruction, const uint8_t *phys,
          if (source[1] > UINT8_MAX)
             return false;
          set_bits(bytes, 18, 1, 1);
-         set_bits(bytes, 20, 1, source[1] >> 7);
-         set_bits(bytes, 24, 1, 0);
-         set_bits(bytes, 25, 6, (source[1] >> 1) & 0x3f);
-         set_bits(bytes, 31, 1, 1);
-         set_bits(bytes, 36, 1, source[1] & 1);
-         set_bits(bytes, 41, 1, 1);
-         set_bits(bytes, 42, 1, 0);
+         a9_scat2_imm_u8(bytes, source[1], false);
       }
    }
    packed_init(packed, bytes, sizeof(bytes));
@@ -4997,8 +4460,6 @@ pack_select(const struct agx_apple9_vir_instr *instruction, const uint8_t *phys,
    if (dst >= AGX_APPLE9_GPR_COUNT ||
        !apple9_alu_sources(instruction, phys, 4, source, &live))
       return false;
-   unsigned cmp_a = source[0], cmp_b = source[1];
-   unsigned if_true = source[2], if_false = source[3];
 
    /* All register banks share the same source lifetime fields. Start with
     * last-use operands, then retain the sources whose SSA values survive. */
@@ -5030,31 +4491,14 @@ pack_select(const struct agx_apple9_vir_instr *instruction, const uint8_t *phys,
 
    /* Preserve source lifetime state pairs without setting bit 21 from
     * another ALU family (setting bit 21 breaks signed selects on hardware). */
-   pack_scattered_live(bytes, live, 4);
-   pack_scattered_dst(bytes, dst, 60);
-   set_bits(bytes, 9, 6, cmp_a & 0x3f);
-   set_bits(bytes, 56, 1, (cmp_a >> 6) & 1);
-   set_bits(bytes, 25, 6, cmp_b & 0x3f);
-   set_bits(bytes, 58, 1, (cmp_b >> 6) & 1);
-   set_bits(bytes, 41, 6, if_true & 0x3f);
-   set_bits(bytes, 38, 1, (if_true >> 6) & 1);
-   set_bits(bytes, 73, 6, if_false & 0x3f);
-   set_bits(bytes, 70, 1, (if_false >> 6) & 1);
-   /* T8132 paired probes validate all four uniform sources, including
-    * simultaneous use. In the uniform file, discard/cache state carries
-    * index bits instead of GPR lifetime. */
-   static const unsigned cache[] = {15, 31, 47, 79};
-   static const unsigned discard[] = {19, 20, 39, 71};
-   static const unsigned high[] = {56, 58, 38, 70};
-   static const unsigned file[] = {55, 57, 37, 69};
+   a9_scat4_dst(bytes, dst);
+   for (unsigned s = 0; s < 4; ++s)
+      a9_scat4_gpr(bytes, s, source[s], live & BITFIELD_BIT(s));
    for (unsigned s = 0; s < 4; ++s) {
       if (instruction->alu_src_uniform_mask & BITFIELD_BIT(s)) {
-         set_bits(bytes, cache[s], 1, 0);
-         set_bits(bytes, discard[s], 1, (source[s] >> 6) & 1);
-         set_bits(bytes, high[s], 1, source[s] >> 7);
-         set_bits(bytes, file[s], 1, 1);
+         a9_scat4_uniform(bytes, s, source[s]);
       } else if (s == 1 && (instruction->alu_src_immediate_mask & 2)) {
-         set_bits(bytes, cache[s], 1, 1);
+         set_bits(bytes, 31, 1, 1);
          if (!pack_compare_literal(bytes, instruction, source[1], 52, 57))
             return false;
       } else if (instruction->alu_src_immediate_mask & BITFIELD_BIT(s)) {
@@ -5063,21 +4507,13 @@ pack_select(const struct agx_apple9_vir_instr *instruction, const uint8_t *phys,
             bool low;
             if (!agx_apple9_encode_float_immediate_wide(source[s], &encoded, &low))
                return false;
-            bytes[s == 2 ? 5 : 9] = (encoded & ~1u) | (uint8_t)low;
-            set_bits(bytes, discard[s], 1, source[s] >> 31);
-            set_bits(bytes, high[s], 1, 0);
-            set_bits(bytes, file[s], 1, 1);
+            a9_scat4_imm_byte(bytes, s, (encoded & ~1u) | (uint8_t)low,
+                              source[s] >> 31);
          } else {
-            /* A selected-value literal keeps the cache bit set; bit 0 sits
-             * below the register field and bit 7 in the discard bit. */
-            unsigned value_bit = s == 2 ? 41 : 73;
             assert(source[s] <= UINT8_MAX);
-            set_bits(bytes, value_bit - 1, 1, source[s] & 1);
-            set_bits(bytes, value_bit, 6, (source[s] >> 1) & 0x3f);
-            set_bits(bytes, cache[s], 1, 1);
-            set_bits(bytes, discard[s], 1, source[s] >> 7);
-            set_bits(bytes, high[s], 1, 0);
-            set_bits(bytes, file[s], 1, 1);
+            a9_scat4_imm_byte(bytes, s,
+                              0x80u | (((source[s] >> 1) & 0x3fu) << 1) |
+                              (source[s] & 1u), source[s] >> 7);
          }
       }
    }
@@ -5155,41 +4591,20 @@ pack_predicate_compare(const struct agx_apple9_vir_instr *instruction,
    if (predicate_bank >= AGX_APPLE9_PREDICATE_BANK_COUNT)
       return false;
 
-   /* Byte 0 bits 5..7 select one of six predicate scratch banks; bit 4 is
-    * producer polarity.  These are independent of execution-mask-stack depth. */
-   const uint8_t opcode =
-      0x0a | (predicate_bank << 5) |
-      ((instruction->immediate & AGX_APPLE9_PREDICATE_INVERT) ? 0x10 : 0);
-   uint8_t control = 0x22 | ((extended_form || loop_form) ? 0x01 : 0);
-   /* Loop latches use control 0x23 even when the compare operands are dead at
-    * the latch; keep 0x08/0x10 source-release bits on ordinary forms only. */
-   if (!loop_form) {
-      if (!(live & BITFIELD_BIT(0)))
-         control |= 0x08;
-      if (!(live & BITFIELD_BIT(1)))
-         control |= 0x10;
-   }
-
-   uint8_t bytes[10] = {
-      opcode,    (uint8_t)(((src0 & 63) << 1) | (half ? 0 : 1)),
-      control,   (uint8_t)(((src1 & 63) << 1) | (half ? 0 : 1)),
-      short_form ? (uint8_t)condition : 0x06,
-      0x00,
-      short_form ? 0x00 : (uint8_t)condition,
-      0x00, 0x00, 0x00,
-   };
+   uint8_t bytes[10];
+   a9_encode_pred_cmp(bytes, !!(instruction->immediate & AGX_APPLE9_PREDICATE_INVERT),
+                      predicate_bank, !half, src0 & 63, extended_form || loop_form,
+                      !loop_form && !(live & 1u), !loop_form && !(live & 2u),
+                      !half, src1 & 63, short_form ? condition : 0x06,
+                      short_form ? 0x00 : condition);
    set_bits(bytes, short_form ? 40 : 56, 1, (src0 >> 6) & 1);
    set_bits(bytes, short_form ? 42 : 58, 1, (src1 >> 6) & 1);
    if (short_form) {
       pack_binary_uniforms(bytes, instruction, source, false);
    } else {
       for (unsigned s = 0; s < 2; ++s) {
-         if (instruction->alu_src_uniform_mask & BITFIELD_BIT(s)) {
-            set_bits(bytes, s ? 31 : 15, 1, 0);
-            set_bits(bytes, s ? 20 : 19, 1, (source[s] >> 6) & 1);
-            set_bits(bytes, s ? 58 : 56, 1, source[s] >> 7);
-            set_bits(bytes, s ? 57 : 55, 1, 1);
-         }
+         if (instruction->alu_src_uniform_mask & BITFIELD_BIT(s))
+            a9_scat4_uniform(bytes, s, source[s]);
       }
    }
    if ((instruction->alu_src_immediate_mask & 2) &&
@@ -5250,44 +4665,60 @@ pack_mesh(const struct agx_apple9_vir_instr *I, const uint8_t *phys,
    return true;
 }
 
-static bool
-pack_bit_unary(const struct agx_apple9_vir_instr *instruction,
-               const uint8_t *phys,
-               struct agx_apple9_packed_instruction *packed)
+static void
+apple9_mem_live_flags(uint32_t live_mask, unsigned data, unsigned data_gprs,
+                      unsigned index, bool indirect, unsigned ptr,
+                      bool *release_data, bool *release_index, bool *release_ptr)
 {
-   const struct agx_apple9_vir_opcode_info *info =
-      &agx_apple9_vir_opcodes[instruction->op];
-   const struct agx_apple9_bit_unary_desc *desc =
-      &agx_apple9_bit_unary_table[info->family_index];
-   unsigned dst = phys[instruction->dest];
-   uint32_t source[1];
-   uint8_t live;
-   if (instruction->alu_src_immediate_mask ||
-       !apple9_alu_sources(instruction, phys, 1, source, &live))
-      return false;
-   unsigned src = source[0];
-   if (instruction->encoding != AGX_APPLE9_ENC_BIT_UNARY ||
-       instruction->immediate || dst >= AGX_APPLE9_GPR_COUNT)
-      return false;
+   bool data_live = !!(live_mask & BITFIELD_MASK(data_gprs));
+   bool index_live = !!(live_mask & BITFIELD_BIT(data_gprs));
+   bool ptr_live = indirect && !!(live_mask & (3u << (data_gprs + 1)));
+   bool idx_in_data = index >= data && index < data + data_gprs;
+   bool idx_in_ptr = indirect && (index == ptr || index == ptr + 1);
+   bool data_ov_ptr = indirect && ptr < data + data_gprs && data < ptr + 2;
+   *release_index = !index_live && !(data_live && idx_in_data) && !(ptr_live && idx_in_ptr);
+   *release_data = !data_live && !(index_live && idx_in_data) && !(ptr_live && data_ov_ptr);
+   *release_ptr = indirect && !ptr_live && !(index_live && idx_in_ptr) && !(data_live && data_ov_ptr);
+}
 
-   /* T8132 integer unary probes establish the shared conversion operand
-    * layout, including zero -> -1 for UFIND_MSB, high registers, retained
-    * sources and direct pending-load consumption. Operation selection is
-    * independent of lifetime, register bits and the dependency mask. */
-   uint8_t bytes[8] = {
-      desc->b0, desc->b1, 0x54, dst << 1, 0x02, (src & 63) << 2,
-      ((live & 1) ? 0x4e : 0x5c) | ((src >> 6) & 1), 0x04,
-   };
-   if (instruction->alu_src_uniform_mask) {
-      /* The population-count uniform probe validated the alternate
-       * destination format. Keep that measured form for this opcode. */
-      if (desc->uniform_alt_fmt) {
-         bytes[4] = 0x03;
-         bytes[6] = 0xcc;
-      }
-      pack_integer_source(bytes, src, true, false, 42, 52, 58);
+static bool
+apple9_unpack_local_mem_op(const struct agx_apple9_vir_instr *I,
+                           const uint8_t *phys, bool is_private, bool load,
+                           unsigned *bits_out, unsigned *comps_out,
+                           unsigned *gprs_out, unsigned *data_out,
+                           unsigned *index_out)
+{
+   unsigned bits = I->memory_bits ? I->memory_bits : 32;
+   unsigned comps = I->memory_components ? I->memory_components
+                    : load ? I->dest_components : 1;
+   unsigned gprs = 0;
+   enum agx_apple9_encoding want_enc =
+      is_private ? (load ? AGX_APPLE9_ENC_PRIVATE_LOAD : AGX_APPLE9_ENC_PRIVATE_STORE)
+                 : (load ? AGX_APPLE9_ENC_SHARED_LOAD : AGX_APPLE9_ENC_SHARED_STORE);
+   if (I->encoding != want_enc || !apple9_local_type_valid(is_private, comps, bits, &gprs) ||
+       I->nr_srcs != (load ? 1u : gprs + 1u) ||
+       I->immediate >= (is_private ? 8192u : 64u) ||
+       (!is_private && (I->memory_offset < 0 || I->memory_offset >= 8192)) ||
+       I->dest_components != (load ? gprs : 0u) ||
+       (load ? I->dest == AGX_APPLE9_VREG_INVALID : I->dest != AGX_APPLE9_VREG_INVALID) ||
+       (load && (I->producer_scoreboard_slot < AGX_APPLE9_SCOREBOARD_SLOT_1 ||
+                 I->producer_scoreboard_slot > AGX_APPLE9_SCOREBOARD_SLOT_6)))
+      return false;
+   unsigned data = phys[load ? I->dest : I->src[0]];
+   unsigned index = phys[I->src[load ? 0 : gprs]];
+   if (data + gprs > AGX_APPLE9_GPR_COUNT || index >= AGX_APPLE9_GPR_COUNT)
+      return false;
+   for (unsigned c = 1; c < gprs; ++c) {
+      if (is_private && load)
+         break;
+      if (phys[load ? I->dest + c : I->src[c]] != data + c)
+         return false;
    }
-   packed_init(packed, bytes, sizeof(bytes));
+   *bits_out = bits;
+   *comps_out = comps;
+   *gprs_out = gprs;
+   *data_out = data;
+   *index_out = index;
    return true;
 }
 
@@ -5316,15 +4747,13 @@ pack_vir_instruction_body(const struct agx_apple9_vir_instr *instruction,
       return true;
    }
    case AGX_APPLE9_VIR_FAMILY_I2F:
-      return pack_i2f32(instruction, phys, packed);
    case AGX_APPLE9_VIR_FAMILY_F2I:
-      return pack_f2i32(instruction, phys, packed);
+   case AGX_APPLE9_VIR_FAMILY_BIT_UNARY:
+      return pack_unary_linear_alu(instruction, phys, packed);
    case AGX_APPLE9_VIR_FAMILY_FSPECIAL:
       return pack_fspecial(instruction, phys, packed);
    case AGX_APPLE9_VIR_FAMILY_MINMAX:
       return pack_minmax(instruction, phys, packed);
-   case AGX_APPLE9_VIR_FAMILY_BIT_UNARY:
-      return pack_bit_unary(instruction, phys, packed);
    case AGX_APPLE9_VIR_FAMILY_HALF_ALU:
       return pack_half_alu(instruction, phys, packed, packed_layout);
    case AGX_APPLE9_VIR_FAMILY_FLOAT2:
@@ -5349,31 +4778,16 @@ pack_vir_instruction_body(const struct agx_apple9_vir_instr *instruction,
        instruction->op != AGX_APPLE9_VIR_ENTRY_REG)
       goto fail;
 
-   switch (instruction->op) {
-   case AGX_APPLE9_VIR_UNPACK_NORM: {
-      unsigned mode = instruction->immediate & 0xff;
-      bool narrow = mode == AGX_APPLE9_UNPACK_UNORM8 || mode == AGX_APPLE9_UNPACK_SNORM8;
-      bool high = instruction->immediate & AGX_APPLE9_UNPACK_HIGH_HALF;
-      unsigned dst = phys[instruction->dest];
-      if (instruction->encoding != AGX_APPLE9_ENC_UNPACK_NORM ||
-          instruction->nr_srcs != 1 || instruction->dest_components != 2 ||
-          (instruction->immediate & ~(0xffu | AGX_APPLE9_UNPACK_HIGH_HALF)) ||
-          (!narrow && mode != AGX_APPLE9_UNPACK_UNORM16 && mode != AGX_APPLE9_UNPACK_SNORM16) ||
-          (high && !narrow) || (dst & 1) || dst + 1 >= AGX_APPLE9_GPR_COUNT ||
-          phys[instruction->dest + 1] != dst + 1 ||
-          phys[instruction->src[0]] >= AGX_APPLE9_GPR_COUNT)
-         return false;
-      uint8_t bytes[8] = {0x17, 0x04, 0x54, 0, 0, 0, 0x04, 0x8a};
-      set_bits(bytes, 25, 7, dst);
-      set_bits(bytes, 41, 1, high);
-      set_bits(bytes, 42, 7, phys[instruction->src[0]]);
-      set_bits(bytes, 49, 1, instruction->live_after_mask & 1);
-      set_bits(bytes, 51, 1, !narrow);
-      set_bits(bytes, 52, 1, !(instruction->live_after_mask & 1));
-      set_bits(bytes, 60, 3, mode);
-      packed_init(packed, bytes, sizeof(bytes));
+   bool gen_handled = false;
+   bool gen_ok = agx_apple9_pack_generated_vir(instruction, phys, packed,
+                                               packed_layout, &gen_handled);
+   if (gen_handled) {
+      if (!gen_ok)
+         goto fail;
       return true;
    }
+
+   switch (instruction->op) {
    case AGX_APPLE9_VIR_PACK_UNORM_2X16:
    case AGX_APPLE9_VIR_PACK_UNORM_4X8:
    case AGX_APPLE9_VIR_PACK_SNORM_2X16:
@@ -5393,40 +4807,20 @@ pack_vir_instruction_body(const struct agx_apple9_vir_instr *instruction,
           dst >= AGX_APPLE9_GPR_COUNT)
          return false;
 
-      /* The 8-bit form writes one destination half per pair of FP32 inputs;
-       * the 16-bit form defines the complete word. Keep all inputs until
-       * both halves are written, including repeated/swizzled components.
-       * The 8-bit form's split result keeps its destination off its sources.
-       * T8132 probes validate both halves, all seven register bits, clamping
-       * and round-to-nearest-even conversion of the exact scaled input. */
       uint8_t code[20] = {0};
+      uint8_t b9 = bytes ? (snorm ? 0x62 : 0xc2) : (snorm ? 0x42 : 0x82);
       for (unsigned pair = 0; pair < (bytes ? 2 : 1); ++pair) {
          unsigned a = phys[instruction->src[2 * pair]];
          unsigned b = phys[instruction->src[2 * pair + 1]];
          if (a >= AGX_APPLE9_GPR_COUNT || b >= AGX_APPLE9_GPR_COUNT ||
              (bytes && (a == dst || b == dst)))
             return false;
-         uint8_t *part = code + 10 * pair;
-         memcpy(part, (uint8_t[]){0x97, 0x04, 0x54, 0, 0x02,
-                                  0, 0, 0x50, 0x44, snorm ? 0x42 : 0x82}, 10);
-         set_bits(part, 25, 7, dst);
-         set_bits(part, 42, 7, a);
-         set_bits(part, 51, 7, b);
-         if (bytes) {
-            part[2] = 0x54;
-            set_bits(part, 24, 1, pair);
-            part[9] = snorm ? 0x62 : 0xc2;
-         }
+         a9_encode_pack_norm_part(code + 10 * pair, bytes ? pair : 0, dst, a, b, b9);
       }
       packed_init(packed, code, bytes ? 20 : 10);
       return true;
    }
    case AGX_APPLE9_VIR_PACK_FORMAT: {
-      /* One 14-byte instruction: destination at bit 25, channel registers
-       * at bits 42, 51, 60 and 69, each followed by a bit that keeps the
-       * register cached, and release bits 86-89 for registers that die
-       * here. Bytes 8-13 carry the format (Metal's encodings of our own
-       * render pipelines writing RG11B10Float and RGB10A2Unorm). */
       bool rgba = instruction->immediate == AGX_APPLE9_PACK_R10G10B10A2_UNORM;
       unsigned dst = phys[instruction->dest];
       uint32_t source[4];
@@ -5438,10 +4832,8 @@ pack_vir_instruction_body(const struct agx_apple9_vir_instr *instruction,
           instruction->alu_src_uniform_mask || instruction->alu_src_immediate_mask ||
           !apple9_alu_sources(instruction, phys, instruction->nr_srcs, source, &live))
          return false;
-      uint8_t bytes[14] = {0xa7, 0x06, 0x54, 0, 0x02, 0, 0, 0,
-                           rgba ? 0x00 : 0x10, 0xa0, rgba ? 0x2a : 0x0a, 0x88, 0x24,
-                           rgba ? 0x11 : 0x08};
-      set_bits(bytes, 25, 7, dst);
+      uint8_t bytes[14];
+      a9_encode_pack_format(bytes, dst, !rgba, rgba, rgba ? 0x11 : 0x08);
       for (unsigned s = 0; s < instruction->nr_srcs; ++s) {
          if (source[s] >= AGX_APPLE9_GPR_COUNT)
             return false;
@@ -5475,37 +4867,18 @@ pack_vir_instruction_body(const struct agx_apple9_vir_instr *instruction,
           instruction->immediate > (widen ? 1 : 0))
          return false;
 
-      /* Compact/extended FALU conversion shares the scattered GPR map. A
-       * narrowing write changes just one destination half. Both halves are
-       * defined here: either two conversions or the native zero-extension
-       * companion. The paired form forbids src == dst via split_result. */
       const unsigned part_len = bfloat ? 8 : 6;
       uint8_t bytes[16] = {0};
       for (unsigned s = 0; s < (pair ? 2 : 1); ++s) {
          unsigned src = phys[instruction->src[s]];
          if (src >= AGX_APPLE9_GPR_COUNT || (pair && src == dst))
             return false;
-         uint8_t *part = bytes + part_len * s;
-         memcpy(part, (uint8_t[]){0x01, 0x01, 0x1c, 0x81,
-                                  bfloat ? 0x01 : 0x00, 0x02}, 6);
-         if (bfloat) {
-            part[6] = 0x40;
-            part[7] = 0x00;
-         }
-         pack_scattered_dst(part, dst, 44);
-         set_bits(part, 9, 6, src & 63);
-         set_bits(part, 40, 1, src >> 6);
-         set_bits(part, 34, 1, s);
-         if (widen) {
-            set_bits(part, 0, 4, 9);
-            set_bits(part, 8, 1, 0);
-            set_bits(part, 35, 1, instruction->immediate);
-         }
-         if ((instruction->live_after_mask & (1u << s)) ||
-             (pair && s == 0 && instruction->src[0] == instruction->src[1])) {
-            set_bits(part, 15, 1, 1);
-            set_bits(part, 19, 1, 0);
-         }
+         bool keep = (instruction->live_after_mask & (1u << s)) ||
+                     (pair && s == 0 && instruction->src[0] == instruction->src[1]);
+         uint8_t part[8];
+         a9_encode_half_conv_part(part, widen, !widen, dst, src, keep, !keep,
+                                  bfloat, s, widen ? instruction->immediate : 0, bfloat);
+         memcpy(bytes + part_len * s, part, part_len);
       }
       if (!widen && !pair) {
          bytes[part_len] = ((dst & 15) << 4) | 3;
@@ -5518,68 +4891,6 @@ pack_vir_instruction_body(const struct agx_apple9_vir_instr *instruction,
    }
    case AGX_APPLE9_VIR_IMUL_WIDE:
       return pack_mul_wide(instruction, phys, packed);
-   case AGX_APPLE9_VIR_SPILL_STORE: {
-      unsigned slot = instruction->producer_scoreboard_slot;
-      unsigned word = instruction->immediate;
-      if (instruction->encoding != AGX_APPLE9_ENC_SPILL_STORE ||
-          instruction->nr_srcs != 1 || (instruction->live_after_mask & ~1u) ||
-          instruction->dest != AGX_APPLE9_VREG_INVALID ||
-          word >= AGX_APPLE9_SAVE_WORD_COUNT ||
-          slot < 1 || slot > 6 || phys[instruction->src[0]] >= AGX_APPLE9_GPR_COUNT)
-         return false;
-      unsigned src = phys[instruction->src[0]];
-      bool retain = !!(instruction->live_after_mask & 1u);
-      if (word < 64 && slot == AGX_APPLE9_SCOREBOARD_SLOT_1) {
-         const uint8_t bytes[4] = {
-            (uint8_t)(0x0b | ((word & 15) << 4)),
-            (uint8_t)((src & 63) << 1),
-            (uint8_t)((retain ? 0x01 : 0x09) | (((word >> 4) & 3) << 6)),
-            (uint8_t)(0x02 | ((src >> 6) << 4)),
-         };
-         *packed_layout = AGX_APPLE9_DEPENDENCY_INDEX_29_31;
-         packed_init(packed, bytes, sizeof(bytes));
-         return true;
-      }
-      const uint8_t bytes[] = {
-         (uint8_t)(0x0b | ((word & 15) << 4)),
-         (uint8_t)(1 | ((src & 63) << 1)),
-         (uint8_t)((retain ? 0x07 : 0x0f) | (((word >> 4) & 3) << 6)),
-         0, 0x22,
-         (uint8_t)((src >> 6) | (((word >> 6) & 1) << 4)),
-         (uint8_t)((word >> 7) << 2),
-         (uint8_t)((slot - 1) << 2),
-         0, 0,
-      };
-      packed_init(packed, bytes, sizeof(bytes));
-      return true;
-   }
-   case AGX_APPLE9_VIR_SPILL_LOAD: {
-      unsigned slot = instruction->producer_scoreboard_slot;
-      unsigned word = instruction->immediate;
-      if (instruction->encoding != AGX_APPLE9_ENC_SPILL_LOAD || instruction->nr_srcs ||
-          word >= AGX_APPLE9_FILL_WORD_COUNT || slot < 1 || slot > 6 ||
-          phys[instruction->dest] >= AGX_APPLE9_GPR_COUNT)
-         return false;
-      unsigned dst = phys[instruction->dest];
-      /* Retain the scratch word: SSA uses and loop iterations may reload it. */
-      if (dst < 64 && word < 64 &&
-          instruction->scoreboard_slot == AGX_APPLE9_SCOREBOARD_SLOT_NONE) {
-         const uint8_t bytes[4] = {
-            (uint8_t)(0x0c | ((dst & 15) << 4)),
-            (uint8_t)(0x80 | ((word & 63) << 1)),
-            (uint8_t)(((dst >> 4) & 3) << 6),
-            (uint8_t)(0x07 | ((slot - 1) << 5)),
-         };
-         *packed_layout = AGX_APPLE9_DEPENDENCY_NONE;
-         packed_init(packed, bytes, sizeof(bytes));
-         return true;
-      }
-      const uint8_t bytes[] = {0x0c | ((dst & 15) << 4),
-         0x80 | ((word & 63) << 1), 0x01 | (((dst >> 4) & 3) << 6),
-         1 | ((slot - 1) << 5), (word >> 6) << 1, 0, 0, (dst >> 6) << 4};
-      packed_init(packed, bytes, sizeof(bytes));
-      return true;
-   }
    case AGX_APPLE9_VIR_IMM:
       if (instruction->encoding == AGX_APPLE9_ENC_MOV_IMM_COMPACT)
          return instruction->immediate <= 0x7f &&
@@ -5611,33 +4922,22 @@ pack_vir_instruction_body(const struct agx_apple9_vir_instr *instruction,
              instruction->producer_scoreboard_slot !=
                 AGX_APPLE9_SCOREBOARD_SLOT_1)
             return false;
-         /* The physical scheduler owns the completion handoff. This SR
-          * encoding publishes to slot 1; synchronous SR forms remain distinct. */
-         const uint8_t bytes[4] = {
-            ((dst & 15) << 4) | 0x0c,
-            instruction->immediate & 0xff,
-            0x10 | ((dst >> 4) << 6),
-            0x06,
-         };
-         packed_init(packed, bytes, sizeof(bytes));
+         a9_pack_get_sr_async4(packed, dst, instruction->immediate & 0xff);
          return true;
       }
       if (instruction->encoding == AGX_APPLE9_ENC_GET_SR_ZEXT16)
          return agx_apple9_pack_get_sr_zext16(
             phys[instruction->dest], instruction->immediate & 0xff, packed);
-      if (instruction->encoding == AGX_APPLE9_ENC_GET_SR_EXTENDED)
+      if (instruction->encoding == AGX_APPLE9_ENC_GET_SR_EXTENDED ||
+          instruction->encoding == AGX_APPLE9_ENC_GET_SR)
          return !instruction->nr_srcs &&
                 agx_apple9_pack_get_sr_ex(
                    phys[instruction->dest], instruction->immediate & 0xff,
                    (instruction->immediate >> 8) & 0xff,
-                   instruction->producer_scoreboard_slot, true, packed);
-      if (instruction->encoding != AGX_APPLE9_ENC_GET_SR)
-         break;
-      return !instruction->nr_srcs &&
-             agx_apple9_pack_get_sr_ex(
-                phys[instruction->dest], instruction->immediate & 0xff,
-                (instruction->immediate >> 8) & 0xff,
-                instruction->producer_scoreboard_slot, false, packed);
+                   instruction->producer_scoreboard_slot,
+                   instruction->encoding == AGX_APPLE9_ENC_GET_SR_EXTENDED,
+                   packed);
+      break;
    case AGX_APPLE9_VIR_DEVICE_LOAD: {
       const unsigned components =
          instruction->dest_components ? instruction->dest_components : 1;
@@ -5750,29 +5050,21 @@ pack_vir_instruction_body(const struct agx_apple9_vir_instr *instruction,
 
       const unsigned data = phys[instruction->src[0]];
       const unsigned index = phys[instruction->src[gprs]];
-      bool data_live = false;
-      for (unsigned c = 0; c < gprs; ++c) {
-         if (instruction->live_after_mask & (1u << c))
-            data_live = true;
-      }
-      const bool index_live = (instruction->live_after_mask & (1u << gprs)) != 0;
       unsigned address = 0;
-      bool ptr_live = false;
       if (indirect) {
          address = phys[instruction->src[gprs + 1]];
          if (address >= AGX_APPLE9_GPR_COUNT - 1 ||
              phys[instruction->src[gprs + 2]] != address + 1)
             return false;
-         ptr_live = (instruction->live_after_mask & (3u << (gprs + 1))) != 0;
       }
-      const bool idx_aliases_live =
-         (data_live && index >= data && index < data + gprs) ||
-         (ptr_live && (index == address || index == address + 1));
-      const bool release_index = !index_live && !idx_aliases_live;
       for (unsigned c = 1; c < gprs; ++c) {
          if (phys[instruction->src[c]] != data + c)
             return false;
       }
+      bool release_data, release_index, release_ptr;
+      apple9_mem_live_flags(instruction->live_after_mask, data, gprs, index,
+                            indirect, address, &release_data, &release_index,
+                            &release_ptr);
 
       bool ok;
       if (instruction->memory_bits == 16 &&
@@ -5794,10 +5086,7 @@ pack_vir_instruction_body(const struct agx_apple9_vir_instr *instruction,
       if (indirect) {
          packed->bytes[4] = address;
          packed->bytes[12] |= 0x08;
-         const bool ptr_aliases_live =
-            (index_live && (index == address || index == address + 1)) ||
-            (data_live && address < data + gprs && data < address + 2);
-         if (!ptr_live && !ptr_aliases_live)
+         if (release_ptr)
             packed->bytes[9] |= 0x01;
       }
       if (instruction->memory_coherent)
@@ -5831,165 +5120,19 @@ pack_vir_instruction_body(const struct agx_apple9_vir_instr *instruction,
          instruction->atomic_op, instruction->atomic_discard,
          instruction->scoreboard_slot, packed))
          return false;
-      bool data_live = false;
-      for (unsigned c = 0; c < components; ++c) {
-         if (instruction->live_after_mask & (1u << c))
-            data_live = true;
-      }
-      const bool index_live =
-         (instruction->live_after_mask & (1u << components)) != 0;
-      const bool ptr_live =
-         indirect &&
-         ((instruction->live_after_mask & (3u << (components + 1))) != 0);
-      const bool idx_aliases_live =
-         (data_live && index >= data && index < data + components) ||
-         (ptr_live && (index == base || index == base + 1));
-      const bool data_aliases_live =
-         (index_live && index >= data && index < data + components) ||
-         (ptr_live && base < data + components && data < base + 2);
-      const bool ptr_aliases_live =
-         indirect &&
-         ((index_live && (index == base || index == base + 1)) ||
-          (data_live && base < data + components && data < base + 2));
-      if (!index_live && !idx_aliases_live)
+      bool release_data, release_index, release_ptr;
+      apple9_mem_live_flags(instruction->live_after_mask, data, components,
+                            index, indirect, base, &release_data,
+                            &release_index, &release_ptr);
+      if (release_index)
          packed->bytes[8] |= 0x01;
-      if (!data_live && !data_aliases_live)
+      if (release_data)
          packed->bytes[9] |= 0x40;
       if (indirect) {
-         /* The register-pointer form uses the same base selector, with an
-          * adjacent high word. Byte 9 bit 5 (0x20) is discard_ptr; keep it
-          * clear when the pointer pair remains live after the atomic. */
-         if (!ptr_live && !ptr_aliases_live)
+         if (release_ptr)
             packed->bytes[9] |= 0x20;
          packed->bytes[13] |= 0x01;
       }
-      return true;
-   }
-   case AGX_APPLE9_VIR_DEVICE_ATOMIC_RESULT: {
-      if (instruction->encoding != AGX_APPLE9_ENC_DEVICE_ATOMIC_RESULT ||
-          instruction->dest != AGX_APPLE9_VREG_INVALID ||
-          instruction->nr_srcs != 1 || instruction->immediate != 0)
-         break;
-
-      const unsigned destination = phys[instruction->src[0]];
-      const unsigned slot = instruction->producer_scoreboard_slot;
-      if (destination >= AGX_APPLE9_GPR_COUNT ||
-          slot < AGX_APPLE9_SCOREBOARD_SLOT_1 ||
-          slot > AGX_APPLE9_SCOREBOARD_SLOT_6)
-         return false;
-
-      /* The record loads the returned word from the invocation frame into
-       * its destination, like a scratch fill: bytes 1 and 4 carry the frame
-       * word (zero here, matching the atomic's byte 3) and bits 29..31 the
-       * completion slot minus one. Bits 45..47 and 61..63 carry a one-hot tag
-       * that native Metal keeps equal to the atomic's byte-9 tag; we always
-       * use tag 1. Native captures of six and seven simultaneously pending
-       * atomics place each result on exactly the slot these bits name, and
-       * hardware runs with slots 1, 5 and 6 matched it. The tag field is not
-       * a slot: varying it alone left results stale. */
-      const uint8_t bytes[] = {
-         (uint8_t)(((destination & 0x0f) << 4) | 0x0c),
-         0x80,
-         (uint8_t)(0x09 | (((destination >> 4) & 3) << 6)),
-         (uint8_t)(((slot - 1) << 5) | 0x07),
-         0x00,
-         0x20,
-         0x00,
-         (uint8_t)((destination >> 6) << 4),
-      };
-      packed_init(packed, bytes, sizeof(bytes));
-      return true;
-   }
-   case AGX_APPLE9_VIR_ITER_FLAT: {
-      if (instruction->encoding != AGX_APPLE9_ENC_ITER_FLAT ||
-          instruction->nr_srcs || instruction->dest_components != 3 ||
-          phys[instruction->dest] > AGX_APPLE9_GPR_COUNT - 3 ||
-          instruction->immediate > AGX_APPLE9_MAX_VARYING_COMPONENTS ||
-          instruction->producer_scoreboard_slot <
-             AGX_APPLE9_SCOREBOARD_SLOT_1 ||
-          instruction->producer_scoreboard_slot > AGX_APPLE9_SCOREBOARD_SLOT_6)
-         return false;
-      /* Asynchronously read the coefficient tuple, preserving integer bits.
-       * Flat modes 0/2 put the selected value in C; mode 6 uses B for
-       * the first-provoking triangle-fan vertex.
-       * Byte 5 publishes the result to a zero-based scoreboard slot; the
-       * first consumer must take the ordinary pending-result handoff. */
-      unsigned index = instruction->immediate;
-      const uint8_t bytes[] = {
-         0x1f,
-         0x03,
-         0x54,
-         phys[instruction->dest] | ((index & 1) << 7),
-         index >> 1,
-         instruction->producer_scoreboard_slot - AGX_APPLE9_SCOREBOARD_SLOT_1};
-      packed_init(packed, bytes, sizeof(bytes));
-      return true;
-   }
-   case AGX_APPLE9_VIR_WORKGROUP_BARRIER: {
-      if (instruction->encoding != AGX_APPLE9_ENC_WORKGROUP_BARRIER ||
-          instruction->nr_srcs ||
-          instruction->immediate >= AGX_APPLE9_WORKGROUP_BARRIER_COUNT ||
-          instruction->dest != AGX_APPLE9_VREG_INVALID)
-         return false;
-      const struct agx_apple9_workgroup_barrier_desc *desc =
-         &agx_apple9_workgroup_barrier_table[instruction->immediate];
-      const uint8_t bytes[] = {0x07, 0x04, 0x54, desc->b3, desc->b4, 0};
-      packed_init(packed, bytes, sizeof(bytes));
-      return true;
-   }
-   case AGX_APPLE9_VIR_WAIT: {
-      if (instruction->encoding != AGX_APPLE9_ENC_WAIT || instruction->nr_srcs ||
-          instruction->dest != AGX_APPLE9_VREG_INVALID ||
-          !instruction->immediate || instruction->immediate > BITFIELD_MASK(6))
-         return false;
-      /* Bits 10..15 are the slot mask; bit i is slot i + 1. */
-      const uint8_t bytes[] = {0x06, instruction->immediate << 2};
-      packed_init(packed, bytes, sizeof(bytes));
-      return true;
-   }
-   case AGX_APPLE9_VIR_DEVICE_FENCE: {
-      if (instruction->immediate == AGX_APPLE9_FENCE_COMPILER_BARRIER) {
-         if (instruction->encoding != AGX_APPLE9_ENC_PSEUDO ||
-             instruction->nr_srcs ||
-             instruction->fence_slot_mask != 0 ||
-             instruction->dest != AGX_APPLE9_VREG_INVALID)
-            return false;
-         packed->length = 0;
-         return true;
-      }
-      if (instruction->encoding != AGX_APPLE9_ENC_DEVICE_FENCE ||
-          instruction->nr_srcs ||
-          instruction->immediate >= AGX_APPLE9_DEVICE_FENCE_HW_COUNT ||
-          instruction->dest != AGX_APPLE9_VREG_INVALID)
-         return false;
-      const struct agx_apple9_device_fence_desc *desc =
-         &agx_apple9_device_fence_table[instruction->immediate];
-      if (desc->uses_slot_mask
-             ? (instruction->fence_slot_mask & ~BITFIELD_MASK(6)) != 0
-             : instruction->fence_slot_mask != 0)
-         return false;
-      const uint8_t mask = desc->uses_slot_mask
-                              ? ((instruction->fence_slot_mask & 0x3fu)
-                                    ? (instruction->fence_slot_mask & 0x3fu)
-                                    : 0x01u)
-                              : 0u;
-      const uint8_t bytes[] = {
-         0x07,
-         (uint8_t)(0x04u | ((mask & 0x0fu) << 4)),
-         (uint8_t)(desc->b2_base | ((mask >> 4) & 0x03u)),
-         desc->b3,
-         desc->b4,
-         0,
-      };
-      packed_init(packed, bytes, sizeof(bytes));
-      return true;
-   }
-   case AGX_APPLE9_VIR_ENTRY_REG: {
-      if (instruction->encoding != AGX_APPLE9_ENC_PSEUDO ||
-          instruction->nr_srcs || instruction->dest == AGX_APPLE9_VREG_INVALID ||
-          instruction->immediate >= AGX_APPLE9_GPR_COUNT)
-         return false;
-      packed->length = 0;
       return true;
    }
    case AGX_APPLE9_VIR_OBJECT_CALL: {
@@ -6005,134 +5148,31 @@ pack_vir_instruction_body(const struct agx_apple9_vir_instr *instruction,
    case AGX_APPLE9_VIR_PRIVATE_LOAD:
    case AGX_APPLE9_VIR_PRIVATE_STORE: {
       bool load = instruction->op == AGX_APPLE9_VIR_PRIVATE_LOAD;
-      unsigned bits = instruction->memory_bits ? instruction->memory_bits : 32;
-      unsigned components =
-         instruction->memory_components ? instruction->memory_components
-         : load ? instruction->dest_components
-                : 1;
-      unsigned gprs = 0;
-      if (instruction->encoding != (load ? AGX_APPLE9_ENC_PRIVATE_LOAD
-                                        : AGX_APPLE9_ENC_PRIVATE_STORE) ||
-          !apple9_local_type_valid(true, components, bits, &gprs) ||
-          instruction->nr_srcs != (load ? 1 : gprs + 1) ||
-          instruction->immediate >= 8192 ||
-          instruction->dest_components != (load ? gprs : 0) ||
-          (load ? instruction->dest == AGX_APPLE9_VREG_INVALID
-                : instruction->dest != AGX_APPLE9_VREG_INVALID) ||
-          (load && (instruction->producer_scoreboard_slot < AGX_APPLE9_SCOREBOARD_SLOT_1 ||
-                    instruction->producer_scoreboard_slot > AGX_APPLE9_SCOREBOARD_SLOT_6)))
+      unsigned bits, components, gprs, data, index;
+      if (!apple9_unpack_local_mem_op(instruction, phys, true, load,
+                                      &bits, &components, &gprs, &data, &index))
          return false;
-      unsigned data = phys[load ? instruction->dest : instruction->src[0]];
-      unsigned index = phys[instruction->src[load ? 0 : components]];
-      unsigned offset = instruction->immediate;
-      if (data + components > AGX_APPLE9_GPR_COUNT ||
-          index >= AGX_APPLE9_GPR_COUNT)
-         return false;
-      if (!load && components > 1) {
-         for (unsigned c = 1; c < components; ++c) {
-            if (phys[instruction->src[c]] != data + c)
-               return false;
-         }
-      }
-      /* Private memory has a 2-bit shift field (0..3), so uint3/uint4 use
-       * shift = 0 with a byte-scaled dynamic index. */
-      static const struct {
-         uint8_t fmt, shift;
-      } priv_fmt[] = {
-         {0x21, 0}, /* u8 */
-         {0x01, 1}, /* u16 */
-         {0x09, 2}, /* u32 */
-         {0x19, 3}, /* u32x2 */
-         {0x1d, 0}, /* u32x3 */
-         {0x17, 0}, /* u32x4 */
-      };
       unsigned fi = bits == 8 ? 0 : bits == 16 ? 1 : 1 + components;
-      uint8_t fmt = priv_fmt[fi].fmt;
-      unsigned shift = priv_fmt[fi].shift;
-      /* Constant displacement always counts 32-bit words in the invocation's
-       * scratch frame. Stores execute for fragment helper invocations and
-       * encode independent data/index retain controls. */
+      const struct agx_apple9_private_mem_fmt *pf = &agx_apple9_private_mem_formats[fi];
       if (load) {
-         unsigned s = instruction->producer_scoreboard_slot - 1;
-         const uint8_t bytes[] = {
-            0x6f,
-            0x00,
-            0x54,
-            (uint8_t)(data << 1),
-            (uint8_t)(index << 1),
-            0x02,
-            (uint8_t)(fmt | ((s & 3) << 6)),
-            (uint8_t)(s >> 2),
-            (uint8_t)(offset & 0xff),
-            (uint8_t)((offset >> 8) | ((shift & 1) << 7)),
-            (uint8_t)(0x02 | (shift >> 1)),
-            0x00,
-         };
-         packed_init(packed, bytes, sizeof(bytes));
+         a9_pack_private_load(packed, data, index, pf->fmt,
+                              instruction->producer_scoreboard_slot - 1,
+                              instruction->immediate, pf->shift);
       } else {
-         bool is_u32_scalar = bits == 32 && components == 1;
-         bool retain_data =
-            !!(instruction->live_after_mask & BITFIELD_MASK(components));
-         bool retain_index =
-            !!(instruction->live_after_mask & BITFIELD_BIT(components));
-         const uint8_t bytes[] = {
-            0xef,
-            0x00,
-            0x54,
-            (uint8_t)(data << 1),
-            (uint8_t)(index << 1),
-            (uint8_t)(retain_index ? 0x02 : 0x0a),
-            fmt,
-            (uint8_t)(((offset & 3) << 6) |
-                      (is_u32_scalar && !retain_data ? 0x03 : 0x00)),
-            (uint8_t)((offset >> 2) & 0xff),
-            (uint8_t)((0x40 | (shift << 4)) | (offset >> 10)),
-         };
-         packed_init(packed, bytes, sizeof(bytes));
+         bool retain_data = !!(instruction->live_after_mask & BITFIELD_MASK(components));
+         bool retain_index = !!(instruction->live_after_mask & BITFIELD_BIT(components));
+         a9_pack_private_store(packed, data, index, !retain_index, pf->fmt,
+                               (bits == 32 && components == 1 && !retain_data) ? 3u : 0u,
+                               instruction->immediate, pf->shift);
       }
-      return true;
-   }
-   case AGX_APPLE9_VIR_SHARED_ATOMIC: {
-      unsigned components = instruction->atomic_op == AGX_APPLE9_ATOMIC_CMPXCHG
-                               ? 2 : 1;
-      if (instruction->encoding != AGX_APPLE9_ENC_SHARED_ATOMIC ||
-          instruction->nr_srcs != components + 1 || instruction->immediate >= 64 ||
-          instruction->dest_components != 1 ||
-          instruction->dest == AGX_APPLE9_VREG_INVALID ||
-          instruction->memory_components != components ||
-          !agx_apple9_atomic_op_valid(instruction->atomic_op) ||
-          instruction->atomic_op == AGX_APPLE9_ATOMIC_FADD ||
-          instruction->producer_scoreboard_slot < AGX_APPLE9_SCOREBOARD_SLOT_1 ||
-          instruction->producer_scoreboard_slot > AGX_APPLE9_SCOREBOARD_SLOT_6)
-         return false;
-      unsigned dest = phys[instruction->dest];
-      unsigned data = phys[instruction->src[0]];
-      unsigned index = phys[instruction->src[components]];
-      if (dest >= AGX_APPLE9_GPR_COUNT || data + components > AGX_APPLE9_GPR_COUNT ||
-          index >= AGX_APPLE9_GPR_COUNT)
-         return false;
-      if (components == 2 && phys[instruction->src[1]] != data + 1)
-         return false;
-      /* Shared root halfword index is split above the destination. Dynamic
-       * indices count words, as for ordinary shared loads and stores.
-       */
-      unsigned root = instruction->immediate * 4;
-      unsigned operation = 0x4800 | (instruction->atomic_op << 6);
-      const uint8_t bytes[] = {0x67, 3, 0x54, dest | ((root & 1) << 7),
-         root >> 1, data, index, 0,
-         (uint8_t)(0x10 | (instruction->producer_scoreboard_slot << 1)), 0,
-         operation & 0xff, operation >> 8};
-      packed_init(packed, bytes, sizeof(bytes));
       return true;
    }
    case AGX_APPLE9_VIR_SHARED_LOAD:
    case AGX_APPLE9_VIR_SHARED_STORE: {
       bool load = instruction->op == AGX_APPLE9_VIR_SHARED_LOAD;
-      bool local = instruction->encoding == AGX_APPLE9_ENC_LOCAL_STORE ||
-                   instruction->encoding == AGX_APPLE9_ENC_LOCAL_STORE_INDEXED;
-      bool indexed =
-         !local || instruction->local_index_kind == AGX_APPLE9_LOCAL_INDEX_GPR;
-      if (local) {
+      if (instruction->encoding == AGX_APPLE9_ENC_LOCAL_STORE ||
+          instruction->encoding == AGX_APPLE9_ENC_LOCAL_STORE_INDEXED) {
+         bool indexed = instruction->local_index_kind == AGX_APPLE9_LOCAL_INDEX_GPR;
          if (load || instruction->nr_srcs != (unsigned)(1 + indexed) ||
              instruction->immediate >= 64 || instruction->dest_components != 0 ||
              instruction->dest != AGX_APPLE9_VREG_INVALID ||
@@ -6140,241 +5180,32 @@ pack_vir_instruction_body(const struct agx_apple9_vir_instr *instruction,
             return false;
          unsigned data = phys[instruction->src[0]];
          unsigned index = indexed ? phys[instruction->src[1]] : 0;
-         if (data >= AGX_APPLE9_GPR_COUNT || index >= AGX_APPLE9_GPR_COUNT)
-            return false;
          return agx_apple9_pack_local_store(
             data, instruction->immediate, index, instruction->memory_bits,
             instruction->local_index_kind, instruction->memory_offset,
             instruction->live_after_mask & 1,
             indexed && !(instruction->live_after_mask & 2), packed);
       }
-      unsigned bits = instruction->memory_bits ? instruction->memory_bits : 32;
-      unsigned components =
-         instruction->memory_components ? instruction->memory_components
-         : load ? instruction->dest_components
-                : 1;
-      unsigned gprs = 0;
-      if (instruction->encoding !=
-             (load ? AGX_APPLE9_ENC_SHARED_LOAD : AGX_APPLE9_ENC_SHARED_STORE) ||
-          !apple9_local_type_valid(false, components, bits, &gprs) ||
-          instruction->nr_srcs != (load ? 1 : gprs + 1) ||
-          instruction->immediate >= 64 ||
-          instruction->memory_offset < 0 || instruction->memory_offset >= 8192 ||
-          instruction->dest_components != (load ? gprs : 0) ||
-          (load ? instruction->dest == AGX_APPLE9_VREG_INVALID
-                : instruction->dest != AGX_APPLE9_VREG_INVALID) ||
-          (load && (instruction->producer_scoreboard_slot < AGX_APPLE9_SCOREBOARD_SLOT_1 ||
-                    instruction->producer_scoreboard_slot > AGX_APPLE9_SCOREBOARD_SLOT_6)))
+      unsigned bits, components, gprs, data, index;
+      if (!apple9_unpack_local_mem_op(instruction, phys, false, load,
+                                      &bits, &components, &gprs, &data, &index))
          return false;
-      unsigned data = phys[load ? instruction->dest : instruction->src[0]];
-      unsigned index = phys[instruction->src[load ? 0 : gprs]];
-      if (data + gprs > AGX_APPLE9_GPR_COUNT || index >= AGX_APPLE9_GPR_COUNT)
-         return false;
-      if (gprs > 1) {
-         for (unsigned c = 1; c < gprs; ++c) {
-            if (phys[load ? instruction->dest + c : instruction->src[c]] !=
-                data + c)
-               return false;
-         }
-      }
-      /* Shared roots use halfword indices; dynamic indices count elements
-       * (u8: 1B, u16: 2B, u16x2/u32: 4B, u16x4/u32x2: 8B, u32x3/u32x4: 16B).
-       * Load completion encodes slots 1..6 in byte 9 (0x08 | (slot - 1)). */
-      static const struct {
-         uint8_t width_tag, load_lo, store_lo, load_hi;
-      } sh_fmt[] = {
-         {0x84, 0x40, 0x10, 0x08}, /* u8 */
-         {0x04, 0x80, 0x20, 0x08}, /* u16 */
-         {0x24, 0xc0, 0x30, 0x08}, /* u16x2 */
-         {0x1c, 0x00, 0x40, 0x09}, /* u16x4 */
-         {0x44, 0xc0, 0x30, 0x08}, /* u32 */
-         {0x64, 0x00, 0x40, 0x09}, /* u32x2 */
-         {0x74, 0x00, 0x00, 0x08}, /* u32x3 */
-         {0x5c, 0x00, 0x00, 0x08}, /* u32x4 */
-      };
       unsigned fi = bits == 8 ? 0
                   : bits == 16 ? (components == 1 ? 1 : components == 2 ? 2 : 3)
                                : (3 + components);
-      uint8_t width_tag = sh_fmt[fi].width_tag;
-      uint8_t tail_lo = load ? sh_fmt[fi].load_lo : sh_fmt[fi].store_lo;
-      uint8_t tail_hi = load ? sh_fmt[fi].load_hi : 0x02;
-      bool retain_index =
-         instruction->live_after_mask & BITFIELD_BIT(load ? 0 : gprs);
-      uint8_t bytes[] = {
-         (uint8_t)(load ? 0x67 : 0xe7),
-         0x02,
-         0x54,
-         (uint8_t)(data << 1),
-         (uint8_t)(instruction->immediate << 2),
-         (uint8_t)((index & 63) << 2),
-         (uint8_t)(((index >> 6) & 1) | (retain_index ? 0 : 0x80)),
-         0x00,
-         width_tag,
-         load ? (uint8_t)(0x08 | (instruction->producer_scoreboard_slot - 1))
-              : 0x02,
-         0x00,
-         tail_lo,
-         tail_hi,
-         0x00,
-      };
-      if (instruction->memory_offset)
-         set_bits(bytes, load ? 77 : 75, 13, (uint32_t)instruction->memory_offset);
-      packed_init(packed, bytes, sizeof(bytes));
-      return true;
-   }
-   case AGX_APPLE9_VIR_SUBGROUP_BALLOT: {
-      if (instruction->encoding != AGX_APPLE9_ENC_SUBGROUP_BALLOT ||
-          instruction->nr_srcs != 1 || instruction->immediate ||
-          instruction->dest_components != 1 ||
-          instruction->dest == AGX_APPLE9_VREG_INVALID ||
-          phys[instruction->dest] >= AGX_APPLE9_GPR_COUNT ||
-          phys[instruction->src[0]] >= AGX_APPLE9_GPR_COUNT)
-         return false;
-      unsigned dst = phys[instruction->dest];
-      unsigned src = phys[instruction->src[0]];
-      bool retain = !!(instruction->live_after_mask & 1u);
-      /* Ballot of a nonzero scalar, producing the active lanes' 32-bit mask. */
-      const uint8_t bytes[] = {
-         0x17, 0x07, 0x54,
-         (uint8_t)(dst << 1), 0x03,
-         (uint8_t)((src & 63) << 2),
-         (uint8_t)(((src >> 6) & 1) | (retain ? 0x02 : 0x00)),
-         (uint8_t)(retain ? 0x18 : 0x58),
-         0x22, 0x12,
-      };
-      packed_init(packed, bytes, sizeof(bytes));
-      return true;
-   }
-   case AGX_APPLE9_VIR_SUBGROUP_REDUCE: {
-      enum agx_apple9_subgroup_reduce_op op =
-         (enum agx_apple9_subgroup_reduce_op)(instruction->immediate & 0xffu);
-      bool quad = !!(instruction->immediate & AGX_APPLE9_SUBGROUP_REDUCE_QUAD);
-      bool prefix = !!(instruction->immediate & AGX_APPLE9_SUBGROUP_REDUCE_PREFIX);
-      unsigned bits =
-         (instruction->immediate & AGX_APPLE9_SUBGROUP_REDUCE_16BIT) ? 16 : 32;
-      if (instruction->encoding != AGX_APPLE9_ENC_SUBGROUP_REDUCE ||
-          instruction->nr_srcs != 1 || instruction->dest_components != 1 ||
-          instruction->dest == AGX_APPLE9_VREG_INVALID ||
-          (instruction->immediate &
-           ~(0xffu | AGX_APPLE9_SUBGROUP_REDUCE_QUAD |
-             AGX_APPLE9_SUBGROUP_REDUCE_PREFIX |
-             AGX_APPLE9_SUBGROUP_REDUCE_16BIT)) ||
-          !apple9_subgroup_reduce_valid(op, bits, prefix))
-         return false;
-      unsigned dst = phys[instruction->dest];
-      unsigned src = phys[instruction->src[0]];
-      if (dst >= AGX_APPLE9_GPR_COUNT || src >= AGX_APPLE9_GPR_COUNT)
-         return false;
-      bool retain = !!(instruction->live_after_mask & 1u);
-      uint8_t src_hi = (src >> 6) & 1;
-      const struct agx_apple9_subgroup_reduce_desc *desc =
-         &agx_apple9_subgroup_reduce_table[op];
-      uint8_t b0 = desc->b0, b1 = desc->b1, b6, b7;
-      if (quad)
-         b0 &= ~0x08;
-      if (op <= AGX_APPLE9_SUBGROUP_REDUCE_UMAX) {
-         bool signed_minmax = op == AGX_APPLE9_SUBGROUP_REDUCE_IMIN ||
-                              op == AGX_APPLE9_SUBGROUP_REDUCE_IMAX;
-         b6 = 0x10 | src_hi | (retain ? 0x02 : 0x00) | (bits == 32 ? 0x04 : 0x00);
-         b7 = 0x01 | (retain ? 0x00 : 0x02) |
-              (bits == 16 && signed_minmax ? 0x04 : 0x00) |
-              (prefix ? 0x08 : 0x00);
-      } else if (op == AGX_APPLE9_SUBGROUP_REDUCE_FADD ||
-                 op == AGX_APPLE9_SUBGROUP_REDUCE_FMUL) {
-         b6 = 0x14 | src_hi | (retain ? 0x02 : 0x00);
-         b7 = 0x02 | (retain ? 0x00 : 0x10) | (prefix ? 0x20 : 0x00);
-      } else if (op == AGX_APPLE9_SUBGROUP_REDUCE_FMIN ||
-                 op == AGX_APPLE9_SUBGROUP_REDUCE_FMAX) {
-         b6 = 0x08 | src_hi | (retain ? 0x02 : 0x00);
-         b7 = 0x02 | (retain ? 0x00 : 0x10);
-      } else if (op == AGX_APPLE9_SUBGROUP_REDUCE_HADD) {
-         b6 = 0x88 | src_hi | (retain ? 0x02 : 0x00);
-         b7 = (retain ? 0x00 : 0x08) | (prefix ? 0x10 : 0x00);
+      const struct agx_apple9_shared_mem_fmt *sf = &agx_apple9_shared_mem_formats[fi];
+      bool retain_index = instruction->live_after_mask & BITFIELD_BIT(load ? 0 : gprs);
+      if (load) {
+         a9_pack_shared_load(packed, data, instruction->immediate, index,
+                             !retain_index, sf->width_tag,
+                             instruction->producer_scoreboard_slot - 1,
+                             (uint32_t)instruction->memory_offset,
+                             sf->load_lo >> 6, sf->load_hi);
       } else {
-         b6 = 0x08 | src_hi | (retain ? 0x02 : 0x00);
-         b7 = 0x03 | (retain ? 0x00 : 0x10);
+         a9_pack_shared_store(packed, data, instruction->immediate, index,
+                              !retain_index, sf->width_tag,
+                              (uint32_t)instruction->memory_offset, sf->store_lo);
       }
-      const uint8_t bytes[8] = {
-         b0, b1, 0x54, (uint8_t)(dst << 1), 0x02,
-         (uint8_t)((src & 63) << 2), b6, b7,
-      };
-      packed_init(packed, bytes, sizeof(bytes));
-      return true;
-   }
-   case AGX_APPLE9_VIR_SUBGROUP_SHUFFLE: {
-      bool imm = !!(instruction->alu_src_immediate_mask & BITFIELD_BIT(1));
-      if (instruction->encoding != AGX_APPLE9_ENC_SUBGROUP_SHUFFLE ||
-          instruction->alu_src_uniform_mask ||
-          (instruction->alu_src_immediate_mask & ~BITFIELD_BIT(1)) ||
-          instruction->nr_srcs != (imm ? 1 : 2) ||
-          instruction->dest_components != 1 ||
-          instruction->dest == AGX_APPLE9_VREG_INVALID ||
-          instruction->immediate > AGX_APPLE9_QUAD_SHUFFLE_XOR)
-         return false;
-      unsigned dst = phys[instruction->dest];
-      unsigned src0 = phys[instruction->src[0]];
-      unsigned lane = imm ? instruction->alu_src_value[1] : phys[instruction->src[1]];
-      if (dst >= AGX_APPLE9_GPR_COUNT || src0 >= AGX_APPLE9_GPR_COUNT ||
-          (imm ? lane > 31 : lane >= AGX_APPLE9_GPR_COUNT))
-         return false;
-      const struct agx_apple9_subgroup_shuffle_desc *sdesc =
-         &agx_apple9_subgroup_shuffle_table[instruction->immediate];
-      bool live0 = !!(instruction->live_after_mask & BITFIELD_BIT(0));
-      bool live1 = !imm && !!(instruction->live_after_mask & BITFIELD_BIT(1));
-      const uint8_t bytes[10] = {
-         sdesc->b0,
-         sdesc->b1,
-         0x54,
-         (uint8_t)(dst << 1),
-         0x02,
-         (uint8_t)((src0 & 63) << 2),
-         (uint8_t)(((src0 >> 6) & 1) | (imm ? (lane << 1) : ((lane & 63) << 2))),
-         (uint8_t)(0x2c | (imm ? 0 : ((lane >> 6) & 1))),
-         (uint8_t)((imm ? 0x00 : 0x10) | (live0 ? 0x00 : 0x04) |
-                   ((!imm && !live1) ? 0x08 : 0x00)),
-         0x00,
-      };
-      packed_init(packed, bytes, sizeof(bytes));
-      return true;
-   }
-   case AGX_APPLE9_VIR_SUBGROUP_ROTATE: {
-      bool imm = !!(instruction->alu_src_immediate_mask & BITFIELD_BIT(2));
-      if (instruction->encoding != AGX_APPLE9_ENC_SUBGROUP_ROTATE ||
-          instruction->alu_src_uniform_mask ||
-          (instruction->alu_src_immediate_mask & ~BITFIELD_BIT(2)) ||
-          instruction->nr_srcs != (imm ? 2 : 3) ||
-          instruction->dest_components != 1 ||
-          instruction->dest == AGX_APPLE9_VREG_INVALID ||
-          instruction->immediate)
-         return false;
-      unsigned dst = phys[instruction->dest];
-      unsigned src0 = phys[instruction->src[0]];
-      unsigned src1 = phys[instruction->src[1]];
-      unsigned delta = imm ? instruction->alu_src_value[2] : phys[instruction->src[2]];
-      if (dst >= AGX_APPLE9_GPR_COUNT || src0 >= AGX_APPLE9_GPR_COUNT ||
-          src1 >= AGX_APPLE9_GPR_COUNT ||
-          (imm ? delta > 31 : delta >= AGX_APPLE9_GPR_COUNT))
-         return false;
-      bool live0 = !!(instruction->live_after_mask & BITFIELD_BIT(0));
-      bool live1 = !!(instruction->live_after_mask & BITFIELD_BIT(1));
-      bool live_delta = !imm && !!(instruction->live_after_mask & BITFIELD_BIT(2));
-      const uint8_t bytes[12] = {
-         0xc7,
-         0x06,
-         0x54,
-         (uint8_t)(dst << 1),
-         0x02,
-         (uint8_t)((src0 & 63) << 2),
-         (uint8_t)(((src0 >> 6) & 1) | (imm ? (delta << 1) : ((delta & 63) << 2))),
-         (uint8_t)(((src1 & 31) << 3) | (imm ? 0 : ((delta >> 6) & 1))),
-         (uint8_t)(0x14 | (src1 >> 5)),
-         (uint8_t)(0x80 | (live0 ? 0x00 : 0x02) |
-                   ((!imm && !live_delta) ? 0x04 : 0x00) |
-                   (live1 ? 0x00 : 0x20)),
-         (uint8_t)(imm ? 0x02 : 0x06),
-         0x00,
-      };
-      packed_init(packed, bytes, sizeof(bytes));
       return true;
    }
    case AGX_APPLE9_VIR_MMA: {
@@ -6383,20 +5214,14 @@ pack_vir_instruction_body(const struct agx_apple9_vir_instr *instruction,
           instruction->alu_src_immediate_mask ||
           instruction->dest == AGX_APPLE9_VREG_INVALID)
          return false;
-      enum agx_apple9_mma_type ty_a =
-         agx_apple9_mma_src_type(instruction->immediate, 0);
-      enum agx_apple9_mma_type ty_b =
-         agx_apple9_mma_src_type(instruction->immediate, 1);
-      enum agx_apple9_mma_type ty_c =
-         agx_apple9_mma_src_type(instruction->immediate, 2);
-      enum agx_apple9_mma_type ty_dst =
-         agx_apple9_mma_dst_type(instruction->immediate);
+      enum agx_apple9_mma_type ty_a = agx_apple9_mma_src_type(instruction->immediate, 0);
+      enum agx_apple9_mma_type ty_b = agx_apple9_mma_src_type(instruction->immediate, 1);
+      enum agx_apple9_mma_type ty_c = agx_apple9_mma_src_type(instruction->immediate, 2);
+      enum agx_apple9_mma_type ty_dst = agx_apple9_mma_dst_type(instruction->immediate);
       bool has_c = agx_apple9_mma_has_c(instruction->immediate);
       unsigned dst_comps = agx_apple9_mma_type_gprs(ty_dst);
       unsigned off[3], w[3];
-      unsigned expected_srcs =
-         agx_apple9_mma_src_layout(instruction->immediate, off, w);
-      if (instruction->nr_srcs != expected_srcs ||
+      if (instruction->nr_srcs != agx_apple9_mma_src_layout(instruction->immediate, off, w) ||
           agx_apple9_vir_dest_components(instruction) != dst_comps)
          return false;
       unsigned dst = phys[instruction->dest];
@@ -6406,201 +5231,25 @@ pack_vir_instruction_body(const struct agx_apple9_vir_instr *instruction,
       if (dst + dst_comps > AGX_APPLE9_GPR_COUNT ||
           src_a + w[0] > AGX_APPLE9_GPR_COUNT ||
           src_b + w[1] > AGX_APPLE9_GPR_COUNT ||
-          (has_c && src_c + w[2] > AGX_APPLE9_GPR_COUNT))
-         return false;
-      if (dst_comps == 2 && phys[instruction->dest + 1] != dst + 1)
-         return false;
-      if (w[0] == 2 && phys[instruction->src[off[0] + 1]] != src_a + 1)
-         return false;
-      if (w[1] == 2 && phys[instruction->src[off[1] + 1]] != src_b + 1)
-         return false;
-      if (w[2] == 2 && phys[instruction->src[off[2] + 1]] != src_c + 1)
+          (has_c && src_c + w[2] > AGX_APPLE9_GPR_COUNT) ||
+          (dst_comps == 2 && phys[instruction->dest + 1] != dst + 1) ||
+          (w[0] == 2 && phys[instruction->src[off[0] + 1]] != src_a + 1) ||
+          (w[1] == 2 && phys[instruction->src[off[1] + 1]] != src_b + 1) ||
+          (w[2] == 2 && phys[instruction->src[off[2] + 1]] != src_c + 1))
          return false;
 
-      uint8_t bytes[12];
       if (ty_dst == AGX_APPLE9_MMA_F32) {
          if (instruction->encoding != AGX_APPLE9_ENC_MMA_F32)
             return false;
          uint8_t c_enc =
-            has_c ? (uint8_t)(((src_c & 0x55u) << 1) | ((src_c & 0xAAu) >> 1))
-                  : 0x00;
-         bytes[0]  = 0xCF;
-         bytes[1]  = 0x02;
-         bytes[2]  = 0x54;
-         bytes[3]  = (uint8_t)(dst & 0x7Fu);
-         bytes[4]  = 0x00;
-         bytes[5]  = (uint8_t)(((src_a & 0x3Fu) << 1) | ((src_a >> 6) & 1u));
-         bytes[6]  = (uint8_t)((src_b & 0x7Fu) << 1);
-         bytes[7]  = c_enc;
-         bytes[8]  = (uint8_t)(((unsigned)ty_a << 1) | ((unsigned)ty_b << 3) |
-                               ((unsigned)(has_c ? ty_c : AGX_APPLE9_MMA_F32) << 5));
-         bytes[9]  = 0x40;
-         bytes[10] = 0x24;
-         bytes[11] = has_c ? 0x01 : 0x00;
+            has_c ? (uint8_t)(((src_c & 0x55u) << 1) | ((src_c & 0xAAu) >> 1)) : 0u;
+         a9_pack_mma_f32(packed, dst, src_a, src_b, c_enc, ty_a, ty_b,
+                         has_c ? ty_c : AGX_APPLE9_MMA_F32, has_c);
       } else {
          if (instruction->encoding != AGX_APPLE9_ENC_MMA_F16)
             return false;
-         bytes[0]  = 0xCF;
-         bytes[1]  = 0x00;
-         bytes[2]  = 0x54;
-         bytes[3]  = (uint8_t)((dst & 0x7Fu) << 1);
-         bytes[4]  = 0x02;
-         bytes[5]  = (uint8_t)((src_a & 0x7Fu) << 1);
-         bytes[6]  = (uint8_t)((src_b & 0x7Fu) << 1);
-         bytes[7]  = has_c ? (uint8_t)((src_c & 0x7Fu) << 1) : 0x00;
-         bytes[8]  = 0x10;
-         bytes[9]  = 0x42;
-         bytes[10] = has_c ? 0x08 : 0x00;
-         bytes[11] = 0x00;
+         a9_pack_mma_f16(packed, dst, src_a, src_b, has_c ? src_c : 0u, has_c);
       }
-      packed_init(packed, bytes, sizeof(bytes));
-      return true;
-   }
-   case AGX_APPLE9_VIR_DERIVATIVE: {
-      if (instruction->encoding != AGX_APPLE9_ENC_DERIVATIVE ||
-          instruction->nr_srcs != 1 || instruction->immediate > 1 ||
-          phys[instruction->dest] >= AGX_APPLE9_GPR_COUNT ||
-          phys[instruction->src[0]] >= AGX_APPLE9_GPR_COUNT)
-         return false;
-      const uint8_t bytes[] = {
-         0x37,
-         0x05 | (instruction->immediate << 1),
-         0x54,
-         phys[instruction->dest] << 1,
-         0x03,
-         (phys[instruction->src[0]] & 63) << 2,
-         0x90 | ((instruction->live_after_mask & 1) ? 2 : 0) |
-            (phys[instruction->src[0]] >> 6),
-         0x40 | (instruction->saturate ? 4 : 0),
-         0,
-         0,
-      };
-      packed_init(packed, bytes, sizeof(bytes));
-      return true;
-   }
-   case AGX_APPLE9_VIR_INTERPOLATION_POSITION: {
-      if (instruction->encoding != AGX_APPLE9_ENC_INTERPOLATION_POSITION ||
-          instruction->nr_srcs != 1 || instruction->immediate > 1 ||
-          phys[instruction->dest] >= AGX_APPLE9_GPR_COUNT ||
-          phys[instruction->src[0]] >= AGX_APPLE9_GPR_COUNT)
-         return false;
-      /* Centroid consumes raster coverage; sample mode consumes a sample
-       * index. Both produce a packed position for coefficient evaluation. */
-      const uint8_t bytes[] = {0xaf,
-                               0x04,
-                               0x54,
-                               phys[instruction->dest] << 1,
-                               0x03,
-                               (phys[instruction->src[0]] & 63) << 2,
-                               0x0a | (phys[instruction->src[0]] >> 6),
-                               instruction->immediate ? 0x03 : 0x01};
-      packed_init(packed, bytes, sizeof(bytes));
-      return true;
-   }
-   case AGX_APPLE9_VIR_ITER: {
-      bool explicit_coord = instruction->encoding == AGX_APPLE9_ENC_ITER_COORD;
-      if ((!explicit_coord && instruction->encoding != AGX_APPLE9_ENC_ITER) ||
-          instruction->nr_srcs != (explicit_coord ? 1 : 0) ||
-          (explicit_coord &&
-           phys[instruction->src[0]] >= AGX_APPLE9_GPR_COUNT) ||
-          phys[instruction->dest] >= AGX_APPLE9_GPR_COUNT ||
-          instruction->immediate > AGX_APPLE9_MAX_VARYING_COMPONENTS + 3)
-         return false;
-      /* Ordinary center coefficients: 0 for 1/W, followed by user components
-       * and optional depth and point-coordinate coefficients.
-       * Keep byte1 bit3 clear: setting it on the first ITER makes implicit
-       * texture LOD fail in partially covered quads (mipmap edge probe).
-       * Its earlier interpretation as a first-iterator marker was wrong. */
-      unsigned imm = instruction->immediate;
-      const uint8_t bytes[] = {0x2f, 0x05,
-                               0x54, phys[instruction->dest] << 1,
-                               0x03, (imm & 0xff) << 1,
-                               explicit_coord ? phys[instruction->src[0]] : 0, 2,
-                               explicit_coord ? ((instruction->live_after_mask & 1) ? 0x08 : 0x20) : 0x10, 0};
-      packed_init(packed, bytes, sizeof(bytes));
-      return true;
-   }
-   case AGX_APPLE9_VIR_OBJECT_GRID_EXPORT: {
-      if (instruction->encoding != AGX_APPLE9_ENC_OBJECT_GRID_EXPORT ||
-          instruction->nr_srcs != 1 || instruction->immediate ||
-          instruction->dest != AGX_APPLE9_VREG_INVALID ||
-          phys[instruction->src[0]] >= AGX_APPLE9_PUBLICATION_COUNT)
-         return false;
-      /* Each of the three collective invocations publishes its grid
-       * word; bits 12..17 carry the publication dependency mask. */
-      const uint8_t bytes[] = {
-         0x57, 0x06, 0x54, phys[instruction->src[0]] << 1, 0, 0, 0x48, 0};
-      packed_init(packed, bytes, sizeof(bytes));
-      return true;
-   }
-   case AGX_APPLE9_VIR_VARY_STORE: {
-      if (instruction->encoding != AGX_APPLE9_ENC_VARY_STORE ||
-          instruction->nr_srcs != 1 || instruction->immediate >= AGX_APPLE9_MAX_UVS_SLOTS ||
-          phys[instruction->src[0]] >= AGX_APPLE9_PUBLICATION_COUNT)
-         return false;
-      unsigned slot = instruction->immediate;
-      const uint8_t bytes[] = {0x57,
-                               0x06,
-                               0x54,
-                               phys[instruction->src[0]] << 1,
-                               (slot & 7) << 5,
-                               0x40 | (slot >> 3),
-                               0,
-                               0};
-      packed_init(packed, bytes, sizeof(bytes));
-      return true;
-   }
-   case AGX_APPLE9_VIR_DEPTH_STORE: {
-      if (instruction->encoding != AGX_APPLE9_ENC_DEPTH_STORE ||
-          instruction->nr_srcs != 2 || phys[instruction->src[0]] >= 63 ||
-          (phys[instruction->src[0]] & 1) ||
-          phys[instruction->src[1]] != phys[instruction->src[0]] + 1 ||
-          (instruction->immediate != 1 && instruction->immediate != 3 &&
-           instruction->immediate != 7))
-         return false;
-      /* Mode 1 tests a stencil reference in the high half of a split
-       * control word, 3 a lane-major depth word, and 7 both. */
-      uint8_t bytes[] = {0xd7, 0x14, 0x54,
-                         phys[instruction->src[0]] << 1, 0,
-                         instruction->immediate};
-
-      packed_init(packed, bytes, sizeof(bytes));
-      return true;
-   }
-   case AGX_APPLE9_VIR_COVERAGE: {
-      if (instruction->encoding != AGX_APPLE9_ENC_COVERAGE ||
-          instruction->nr_srcs != 1 ||
-          phys[instruction->src[0]] >= 64)
-         return false;
-      uint8_t bytes[] = {0x57, 0x04, 0x54,
-                         phys[instruction->src[0]] << 1, 0, 1};
-      packed_init(packed, bytes, sizeof(bytes));
-      return true;
-   }
-   case AGX_APPLE9_VIR_TILE_ACCESS:
-   case AGX_APPLE9_VIR_TILE_FENCE: {
-      const bool access = instruction->op == AGX_APPLE9_VIR_TILE_ACCESS;
-      if (instruction->nr_srcs ||
-          instruction->encoding != (access ? AGX_APPLE9_ENC_TILE_ACCESS
-                                           : AGX_APPLE9_ENC_TILE_FENCE) ||
-          (access ? instruction->immediate != 0x700 &&
-                       instruction->immediate != 0xf00 &&
-                       instruction->immediate != 0x600 &&
-                       (instruction->immediate & ~0xfc) != 0x800 &&
-                       instruction->immediate != 1
-                  : instruction->immediate != 0x300 &&
-                       (instruction->immediate & ~0xfc) != 0 &&
-                       (instruction->immediate & ~0xfc) != 0x200 &&
-                       instruction->immediate != 1))
-         return false;
-      const uint8_t bytes[] = {
-         instruction->op == AGX_APPLE9_VIR_TILE_ACCESS ? 0x87 : 0x07,
-         2,
-         0x54,
-         instruction->immediate & 0xff,
-         (instruction->immediate >> 8) & 0xff,
-         0};
-      packed_init(packed, bytes, sizeof(bytes));
       return true;
    }
    case AGX_APPLE9_VIR_PUBLICATION_TUPLE: {
@@ -6711,95 +5360,6 @@ pack_vir_instruction_body(const struct agx_apple9_vir_instr *instruction,
       packed_init(packed, bytes, sizeof(bytes));
       return true;
    }
-   case AGX_APPLE9_VIR_IMAGE_STORE: {
-      bool layered = instruction->encoding == AGX_APPLE9_ENC_IMAGE_WRITE_LAYERED;
-      bool uniform_handle = instruction->texture_uniform_bindless;
-      unsigned dim = instruction->texture_dimension;
-      unsigned bits = instruction->memory_bits ? instruction->memory_bits : 32;
-      if ((!layered && instruction->encoding != AGX_APPLE9_ENC_IMAGE_WRITE) ||
-          instruction->nr_srcs != (uniform_handle ? 8u : 10u) ||
-          instruction->immediate > 1 || (bits != 16 && bits != 32) ||
-          (layered ? (dim != 0 && dim != 2) : (dim != 0 && dim != 1 && dim != 3)))
-         return false;
-      unsigned base = phys[instruction->src[0]];
-      unsigned index = uniform_handle ? instruction->texture_index
-                                      : phys[instruction->src[8]];
-      if (base > 40 || (base & 7) || (index & 1) ||
-          (uniform_handle
-              ? index >= 128
-              : (index >= AGX_APPLE9_GPR_COUNT - 1 ||
-                 phys[instruction->src[9]] != index + 1)))
-         return false;
-      for (unsigned i = 1; i < 8; ++i)
-         if (phys[instruction->src[i]] != base + i)
-            return false;
-      unsigned slot = instruction->producer_scoreboard_slot
-                         ? instruction->producer_scoreboard_slot
-                         : AGX_APPLE9_SCOREBOARD_SLOT_1;
-      if (slot > AGX_APPLE9_SCOREBOARD_SLOT_6)
-         return false;
-      /* Data type in byte 13: bit 5 = float, bit 4 = 32-bit (clear for 16-bit),
-       * low nibble 0x0a -> 0x3a f32, 0x1a i32, 0x2a f16, 0x0a i16. Byte 14/15:
-       * 0x89/0x00 for GPR-indexed, 0x09/0x01 for uniform-indexed bindless PBE.
-       * Dimension in byte 9: 0x04 (2D / 2D-array), 0x08 (3D), 0x0c (Cube).
-       * Byte 5 bit 6 (0x40) marks non-layered 2D/3D/Cube; clearing it selects
-       * layered 2D-array. Byte 1 waits on slot 1 for IMAGE_WRITE_PARAMS and
-       * byte 12 (0x88 + slot - 1) reports completion on slots 1..6. */
-      uint8_t dim_byte = layered ? 0x04
-                       : dim == 3 ? 0x08
-                       : dim == 1 ? 0x0c
-                                  : 0x04;
-      uint8_t data_type = 0x0a | (bits == 32 ? 0x10 : 0x00) |
-                          (instruction->immediate ? 0x00 : 0x20);
-      if (instruction->memory_coherent)
-         data_type &= ~0x02;
-      const uint8_t bytes[] = {
-         0xd7, 0x10, 0x54, base << 1, 0, layered ? 0x00 : 0x40, 0,
-         index << 1,
-         uniform_handle
-            ? 0x20
-            : (uint8_t)(0x20 | ((instruction->live_after_mask & (3u << 8)) ? 0 : 1)),
-         dim_byte, 0, 0, (uint8_t)(0x88 + (slot - 1)),
-         data_type, uniform_handle ? 0x09 : 0x89, uniform_handle ? 0x01 : 0x00,
-      };
-      packed_init(packed, bytes, sizeof(bytes));
-      return true;
-   }
-   case AGX_APPLE9_VIR_BLOCK_IMAGE_STORE: {
-      unsigned coord = phys[instruction->src[0]];
-      bool extended = instruction->encoding == AGX_APPLE9_ENC_BLOCK_IMAGE_STORE_EXTENDED;
-      if ((!extended && instruction->encoding != AGX_APPLE9_ENC_BLOCK_IMAGE_STORE) ||
-          instruction->nr_srcs != (extended ? 4 : 3) || coord > 12 || (coord & 3) ||
-          phys[instruction->src[1]] != coord + 1 ||
-          phys[instruction->src[2]] != coord + 2 ||
-          (extended && phys[instruction->src[3]] != coord + 3) ||
-          instruction->texture_index >= 16 || instruction->immediate > 15 ||
-          (instruction->texture_dimension != 0 && instruction->texture_dimension != 2) ||
-          (instruction->texture_multisampled && instruction->block_store_sample_zero) ||
-          extended != (instruction->texture_dimension == 2 ||
-                       instruction->texture_multisampled))
-         return false;
-      /* Publication: (X, Y, offset << 16) for 2D, and
-       * (X, Y, layer, offset << 16) for arrays or MSAA (layer zero for
-       * non-array MSAA). Multisample modes export every sample from the
-       * implicit tile. For 1x exports inside an MSAA pass, bit 6 (0x40)
-       * selects sample 0 verbatim (0x5e8/0x568) instead of hardware averaging
-       * (0x5a8/0x528). The PBE descriptor supplies layout, bounds, conversion
-       * and sample count. Release the complete tuple and synchronously join
-       * export slot 1. */
-      unsigned mode = instruction->texture_dimension == 2 ?
-         (instruction->texture_multisampled ? 0x028 : 0x528) :
-         instruction->texture_multisampled ? 0x228 : 0x5a8;
-      if (instruction->block_store_sample_zero)
-         mode |= 0x40;
-      const uint8_t bytes[] = {
-         0x57, 0x10, 0x54, coord << 1, 0, instruction->texture_index << 4,
-         0, 0x80, mode & 0xff,
-         (instruction->immediate << 4) | (mode >> 8), 1, 0,
-         0x07, 0x12, 0x54, 0, 3, 0};
-      packed_init(packed, bytes, sizeof(bytes));
-      return true;
-   }
    case AGX_APPLE9_VIR_TEXTURE_SAMPLE: {
       const bool has_tex_bindless =
          instruction->texture_bindless || instruction->texture_uniform_bindless;
@@ -6841,6 +5401,7 @@ pack_vir_instruction_body(const struct agx_apple9_vir_instr *instruction,
             (instruction->texture_dimension != 2 &&
              !(instruction->texture_dimension == 4 &&
                instruction->texture_shadow)))) ||
+          instruction->texture_dimension >= AGX_APPLE9_TEXTURE_DIM_COUNT ||
           instruction->producer_scoreboard_slot < AGX_APPLE9_SCOREBOARD_SLOT_1 ||
           instruction->producer_scoreboard_slot > AGX_APPLE9_SCOREBOARD_SLOT_6)
          return false;
@@ -6859,40 +5420,12 @@ pack_vir_instruction_body(const struct agx_apple9_vir_instr *instruction,
            (phys[instruction->src[2]] != coord + 2 ||
             phys[instruction->src[3]] != coord + 3)))
          return false;
-      /* The four-byte prefix names the result tuple and coordinate
-       * publication. The legacy database's sampler-byte 'coord' label is
-       * not this operand. Direct texture/sampler table indices are distinct
-       * fields, isolated with dependent and crossed own-source M4 samples. */
-      unsigned texture = has_tex_bindless ? 0 : instruction->texture_index;
-      unsigned sampler = has_samp_bindless ? 0 : instruction->sampler_index;
-      /* Keep helper invocations alive for subsequent samples and derivatives.
-       * Byte 8 bit 0 retires them after this sample. Our authored multi-sample
-       * shader sets it only on its last sample; like the common AGX packer,
-       * leave it clear until helper liveness is explicitly modeled.
-       */
-      /* The 8-bit texture state index is split: bit 0 at bit 71, bits 1-4
-       * at bits 11-14 and bits 5-7 at bits 68-70. */
-      const uint8_t texture_hi = ((texture & 1) << 7) | ((texture >> 5) << 4);
-      uint8_t bytes[] = {
-         5 | ((dst & 31) << 3), 0x80 | (coord & 7) | (((texture >> 1) & 0xf) << 3),
-         0x0c | (((dst >> 5) & 1) << 6), 0xb8 | (coord >> 3),
-         0xb0 | (sampler >> 1), 0, 0, 0, texture_hi,
-         sampler & 1, 0x10, 0, 1, 0};
-      if (instruction->memory_coherent)
-         bytes[3] |= 0x40;
-      /* Texture completion uses paired zero-based tag fields. Matching both
-       * fields is the native form, validated by retagging our own T8132
-       * read and filtered-sample shaders with multiple outstanding results. */
-      unsigned tag = instruction->producer_scoreboard_slot - 1;
-      bytes[5] = (tag << 2) | (tag << 5);
-      if (instruction->texture_dimension >= AGX_APPLE9_TEXTURE_DIM_COUNT)
-         return false;
+
       uint16_t mode = AGX_APPLE9_TEXTURE_MODE_INVALID;
+      uint8_t b10 = 0x10, b11 = 0;
       if (instruction->texture_imm_lod) {
-         /* Inline UQ4.2 immediate explicit LOD (mode 0x0009, 2D only):
-          * 2 coords in cr0..cr1, UQ4.2 LOD (0.00..15.75) in byte[11] bits 0..5. */
          mode = 0x0009;
-         bytes[11] = instruction->texture_imm_lod_uq4_2;
+         b11 = instruction->texture_imm_lod_uq4_2;
       } else if (instruction->texture_fetch || multisampled) {
          if (!lod || instruction->immediate || instruction->texture_shadow ||
              instruction->texture_min_lod || instruction->texture_lod_query ||
@@ -6902,7 +5435,7 @@ pack_vir_instruction_body(const struct agx_apple9_vir_instr *instruction,
          mode = instruction->texture_fetch
                    ? agx_apple9_texture_fetch_modes[instruction->texture_dimension]
                    : agx_apple9_texture_ms_modes[instruction->texture_dimension];
-         bytes[10] = 0;
+         b10 = 0;
       } else {
          if (instruction->texture_min_lod &&
              (instruction->texture_lod_query || instruction->texture_gather))
@@ -6923,115 +5456,75 @@ pack_vir_instruction_body(const struct agx_apple9_vir_instr *instruction,
       }
       if (mode == AGX_APPLE9_TEXTURE_MODE_INVALID)
          return false;
-      bytes[6] = mode & 0xff;
-      bytes[7] = mode >> 8;
       if (instruction->texture_shadow)
-         bytes[10] = 0;
+         b10 = 0;
       if (instruction->texture_lod_query) {
          if (gradient || multisampled || instruction->texture_shadow ||
              instruction->texture_fetch || instruction->texture_has_offset ||
              (mask & ~3u))
             return false;
-         bytes[10] = 0x20;
+         b10 = 0x20;
       }
-      /* Gather (bit 26) returns all four footprint texels. The result
-       * selector names the gathered channel as a single-channel mask would.
-       * The footprint comes from the view's base level. */
       if (instruction->texture_gather) {
          if (gradient || multisampled || instruction->texture_fetch ||
              instruction->texture_lod_query || mask != 0xf ||
              instruction->texture_gather_component > 3)
             return false;
          mask = 1u << instruction->texture_gather_component;
-         bytes[3] |= 4;
-         bytes[10] = 0;
+         b10 = 0;
       }
       if (instruction->texture_sparse) {
          if (instruction->texture_lod_query)
             return false;
-         bytes[10] |= 0x02;
+         b10 |= 0x02;
       }
-      /* A texel offset selects the offset form of the sample mode
-       * (bytes 6-7, already resolved from agx_apple9_texture_modes) and is
-       * encoded as signed 4-bit immediates: x in bits 75..78; y bit 0 in
-       * bit 79 and bits 1..3 in bits 105..107; z bits 0..2 in bits 108..110
-       * and bit 3 in bit 21. */
-      if (instruction->texture_has_offset) {
-         unsigned x = instruction->texture_offset & 15;
-         unsigned y = (instruction->texture_offset >> 4) & 15;
-         unsigned z = (instruction->texture_offset >> 8) & 15;
-         set_bits(bytes, 75, 4, x);
-         set_bits(bytes, 79, 1, y & 1);
-         set_bits(bytes, 105, 3, y >> 1);
-         set_bits(bytes, 108, 3, z & 7);
-         set_bits(bytes, 21, 1, z >> 3);
-      }
-      /* T8132 authored read/sample probes cover all 15 nonempty masks.
-       * This four-bit selector has a permuted encoding; it is independent
-       * of the resource, sampler, coordinate, LOD and completion fields.
-       * Results are dense and ordered R, G, B, A among the selected lanes. */
+
       static const uint8_t selectors[16] = {
          0, 0, 1, 5, 2, 8, 9, 6, 3, 4, 10, 13, 11, 12, 14, 7,
       };
-      unsigned selector = selectors[mask];
-      set_bits(bytes, 27, 2, selector & 3);
-      set_bits(bytes, 37, 1, (selector >> 2) & 1);
-      set_bits(bytes, 86, 1, selector >> 3);
+      unsigned tag = instruction->producer_scoreboard_slot - 1;
+      uint8_t bytes[14];
+      a9_encode_tex_base(bytes, dst, coord,
+                         has_tex_bindless ? 0 : instruction->texture_index,
+                         has_samp_bindless ? 0 : instruction->sampler_index,
+                         instruction->memory_coherent, instruction->texture_gather,
+                         selectors[mask], tag, tag, mode, b10, b11);
+      if (instruction->texture_has_offset) {
+         a9_patch_tex_offset(bytes, instruction->texture_offset & 15,
+                             (instruction->texture_offset >> 4) & 15,
+                             (instruction->texture_offset >> 8) & 15);
+      }
       if (has_tex_bindless) {
-         /* The 20-byte form (bit 73) reads 32-bit table indices from GPRs or
-          * uniform words (u0..u127) named in half-register units. Bit 87 and
-          * byte 15 bit 5 select a bindless texture index (bit 71 = uniform);
-          * bit 88 and byte 14 bit 7 select a bindless sampler index (bit 72 =
-          * uniform). Byte 15 bit 3 and byte 14 bit 5 discard GPR sources at
-          * their last use and stay clear for uniform sources. */
          const unsigned texture_src = instruction->nr_srcs - table_sources;
          uint8_t wide[20] = {0};
-         /* Bits 39..41 wait for the coordinate publication's completion
-          * group, independently of the descriptor source. Keep the group-0
-          * wait from the immediate form: clearing bit 39 races the packed
-          * parameter publisher and intermittently samples at (x, 0)/(0, 0).
-          */
          memcpy(wide, bytes, 14);
          wide[9] |= 0x02;
+         wide[10] |= 0x80;
          wide[15] = 0x20;
          wide[18] = 0x40;
-         /* Only the 20-byte bindless form has the measured high destination bit. */
-         set_bits(wide, 153, 1, dst >> 6);
-         unsigned texture_reg;
-         if (instruction->texture_uniform_bindless) {
-            texture_reg = instruction->texture_index;
-            wide[8] |= 0x80; /* bit 71: tex_is_uniform */
-         } else {
-            texture_reg = phys[instruction->src[texture_src]];
-            if (texture_reg >= AGX_APPLE9_GPR_COUNT)
-               return false;
-            if (!(instruction->live_after_mask & BITFIELD_BIT(texture_src)))
-               wide[15] |= 0x08;
-         }
-         set_bits(wide, 11, 4, (texture_reg * 2) & 0xf);
-         set_bits(wide, 68, 3, ((texture_reg * 2) >> 4) & 7);
-         set_bits(wide, 122, 1, (texture_reg * 2) >> 7);
-         wide[10] |= 0x80;
+         unsigned texture_reg = instruction->texture_uniform_bindless
+                                   ? instruction->texture_index
+                                   : phys[instruction->src[texture_src]];
+         if (!instruction->texture_uniform_bindless &&
+             texture_reg >= AGX_APPLE9_GPR_COUNT)
+            return false;
+         a9_patch_tex_bindless_tex(
+            wide, dst >> 6, texture_reg * 2, instruction->texture_uniform_bindless,
+            !instruction->texture_uniform_bindless &&
+               !(instruction->live_after_mask & BITFIELD_BIT(texture_src)));
          if (has_samp_bindless) {
-            unsigned sampler_reg;
-            if (instruction->sampler_uniform_bindless) {
-               sampler_reg = instruction->sampler_index;
-               wide[9] |= 0x01; /* bit 72: samp_is_uniform */
-               wide[14] = 0x80;
-            } else {
-               sampler_reg = phys[instruction->src[instruction->nr_srcs - 1]];
-               if (sampler_reg >= AGX_APPLE9_GPR_COUNT)
-                  return false;
-               wide[9] &= ~0x01;
-               wide[14] = 0x80;
-               if (!(instruction->live_after_mask &
-                     BITFIELD_BIT(instruction->nr_srcs - 1)))
-                  wide[14] |= 0x20;
-            }
-            set_bits(wide, 32, 4, (sampler_reg * 2) & 0xf);
-            set_bits(wide, 65, 3, ((sampler_reg * 2) >> 4) & 7);
+            unsigned sampler_reg = instruction->sampler_uniform_bindless
+                                      ? instruction->sampler_index
+                                      : phys[instruction->src[instruction->nr_srcs - 1]];
+            if (!instruction->sampler_uniform_bindless &&
+                sampler_reg >= AGX_APPLE9_GPR_COUNT)
+               return false;
             wide[11] |= 0x01;
-            set_bits(wide, 116, 1, (sampler_reg * 2) >> 7);
+            wide[14] = 0x80;
+            a9_patch_tex_bindless_samp(
+               wide, sampler_reg * 2, instruction->sampler_uniform_bindless,
+               !instruction->sampler_uniform_bindless &&
+                  !(instruction->live_after_mask & BITFIELD_BIT(instruction->nr_srcs - 1)));
          }
          packed_init(packed, wide, sizeof(wide));
          return true;
@@ -7047,73 +5540,6 @@ pack_vir_instruction_body(const struct agx_apple9_vir_instr *instruction,
       packed_init(packed, bytes, sizeof(bytes));
       return true;
    }
-   case AGX_APPLE9_VIR_TILE_LOAD: {
-      bool coords = instruction->encoding == AGX_APPLE9_ENC_TILE_LOAD_COORDS;
-      bool dynamic = instruction->encoding == AGX_APPLE9_ENC_TILE_LOAD_MASK;
-      if ((!coords && !dynamic &&
-           instruction->encoding != AGX_APPLE9_ENC_TILE_LOAD) ||
-          instruction->nr_srcs != (coords || dynamic ? 1 : 0) ||
-          instruction->immediate >= 32 ||
-          phys[instruction->dest] >= AGX_APPLE9_GPR_COUNT ||
-          ((coords || dynamic) &&
-           phys[instruction->src[0]] >= AGX_APPLE9_GPR_COUNT) ||
-          (coords && (!instruction->tile_sample_mask ||
-                      instruction->tile_sample_mask > 15)) ||
-          instruction->producer_scoreboard_slot <
-             AGX_APPLE9_SCOREBOARD_SLOT_1 ||
-          instruction->producer_scoreboard_slot > AGX_APPLE9_SCOREBOARD_SLOT_6)
-         return false;
-      unsigned tag = 0x4e | ((instruction->producer_scoreboard_slot - 1) << 7);
-      /* The dynamic sample mask addresses a 16-bit register half. Our
-       * word-allocated masks occupy the low half; the operand low bit selects
-       * the other half, not last use. Bit 69 independently releases the mask
-       * after this read. */
-      unsigned mask = coords    ? instruction->tile_sample_mask
-                      : dynamic ? (phys[instruction->src[0]] << 1)
-                                : 1;
-      const uint8_t bytes[] = {0x67,
-                               coords    ? 0x16
-                               : dynamic ? 0x06
-                                         : 0x0e,
-                               0x54,
-                               phys[instruction->dest] << 1,
-                               coords ? phys[instruction->src[0]] : 0,
-                               instruction->immediate << 1,
-                               mask,
-                               tag & 0xff,
-                               (tag >> 8) |
-                                  (dynamic && !(instruction->live_after_mask & 1)
-                                     ? 0x20 : 0),
-                               0,
-                               0,
-                               coords    ? 0x10
-                               : dynamic ? 0x20
-                                         : 0};
-      packed_init(packed, bytes, sizeof(bytes));
-      return true;
-   }
-   case AGX_APPLE9_VIR_TILE_STORE: {
-      bool dynamic = instruction->nr_srcs == 2;
-      if (instruction->encoding != (dynamic ? AGX_APPLE9_ENC_TILE_STORE_MASK
-                                            : AGX_APPLE9_ENC_TILE_STORE) ||
-          instruction->nr_srcs < 1 || instruction->nr_srcs > 2 ||
-          instruction->immediate >= 32 ||
-          phys[instruction->src[0]] >= AGX_APPLE9_GPR_COUNT ||
-          (dynamic && phys[instruction->src[1]] >= AGX_APPLE9_GPR_COUNT))
-         return false;
-      /* Raw tile words with an independently allocated sample-mask source. */
-      unsigned mask = dynamic ? phys[instruction->src[1]] << 1 : 1;
-      const uint8_t bytes[] = {0xe7, 0x06, 0x54,
-         phys[instruction->src[0]] << 1, 0, instruction->immediate << 1,
-         mask, 0x4e, dynamic && !(instruction->live_after_mask & 2) ? 8 : 0, 0, 0,
-         dynamic ? 8 : 0};
-      packed_init(packed, bytes, sizeof(bytes));
-      return true;
-   }
-   case AGX_APPLE9_VIR_EXTR:
-      return pack_extr(instruction, phys, packed);
-   case AGX_APPLE9_VIR_CUBE:
-      return pack_cube(instruction, phys, packed);
    case AGX_APPLE9_VIR_IMAD:
       return pack_imad(instruction, phys, packed);
    case AGX_APPLE9_VIR_FSAT: {
@@ -7125,20 +5551,9 @@ pack_vir_instruction_body(const struct agx_apple9_vir_instr *instruction,
              phys[instruction->dest] >= AGX_APPLE9_GPR_COUNT ||
              phys[instruction->src[0]] >= AGX_APPLE9_GPR_COUNT)
             return false;
-         unsigned dst = phys[instruction->dest];
-         unsigned src = phys[instruction->src[0]];
          bool retain = !!(instruction->live_after_mask & 1u);
-         const uint8_t bytes[8] = {
-            (uint8_t)((dst & 15) << 4),
-            (uint8_t)(((src & 63) << 1) | (retain ? 0x80 : 0)),
-            (uint8_t)(0x14 | (retain ? 0 : 0x08) | (((dst >> 4) & 3) << 6)),
-            0x80,
-            0x01,
-            (uint8_t)(0x02 | (src >> 6) | ((dst >> 6) << 4)),
-            0x00,
-            0x02,
-         };
-         packed_init(packed, bytes, sizeof(bytes));
+         a9_pack_half_sat(packed, phys[instruction->dest],
+                          phys[instruction->src[0]], retain, !retain);
          return true;
       }
       struct agx_apple9_vir_instr clamp = *instruction;
@@ -7153,37 +5568,6 @@ pack_vir_instruction_body(const struct agx_apple9_vir_instr *instruction,
       return pack_select(instruction, phys, packed);
    case AGX_APPLE9_VIR_PREDICATE_COMPARE:
       return pack_predicate_compare(instruction, phys, packed);
-   case AGX_APPLE9_VIR_EXEC_MASK_PUSH: {
-      const unsigned selector = instruction->immediate & 0xffu;
-      if (instruction->encoding != AGX_APPLE9_ENC_EXEC_MASK_PUSH ||
-          instruction->nr_srcs != 0 ||
-          (instruction->immediate & ~(0xffu | AGX_APPLE9_EXEC_MASK_INVERT)) !=
-             0 ||
-          selector < AGX_APPLE9_EXEC_MASK_SOURCE(0) ||
-          selector > AGX_APPLE9_EXEC_MASK_SOURCE(7) ||
-          ((selector - AGX_APPLE9_EXEC_MASK_SOURCE(0)) % 4) != 0)
-         break;
-      const uint8_t bytes[] = {
-         0x0f,
-         0x05,
-         0x54,
-         (uint8_t)(selector |
-                   ((instruction->immediate & AGX_APPLE9_EXEC_MASK_INVERT)
-                       ? 0x20
-                       : 0)),
-      };
-      packed_init(packed, bytes, sizeof(bytes));
-      return true;
-   }
-   case AGX_APPLE9_VIR_LOOP_MASK_UPDATE: {
-      if (instruction->encoding != AGX_APPLE9_ENC_LOOP_MASK_UPDATE ||
-          instruction->nr_srcs != 0 || instruction->immediate > UINT8_MAX)
-         break;
-      const uint8_t bytes[] = {0x8f, 0x04, 0x54,
-                               (uint8_t)instruction->immediate};
-      packed_init(packed, bytes, sizeof(bytes));
-      return true;
-   }
    case AGX_APPLE9_VIR_JMP_EXEC_ANY:
    case AGX_APPLE9_VIR_JMP_EXEC_NONE: {
       const bool any = instruction->op == AGX_APPLE9_VIR_JMP_EXEC_ANY;
@@ -7196,20 +5580,6 @@ pack_vir_instruction_body(const struct agx_apple9_vir_instr *instruction,
        * the architectural 48-bit start-relative displacement is explicit. */
       const int64_t displacement = (int32_t)instruction->immediate;
       return agx_apple9_pack_branch(any, displacement, packed);
-   }
-   case AGX_APPLE9_VIR_BREAK_MASK_UNWIND: {
-      const unsigned scope_tag =
-         AGX_APPLE9_BREAK_SCOPE_TAG(instruction->immediate);
-      const unsigned predicate_bank =
-         AGX_APPLE9_BREAK_PREDICATE_BANK(instruction->immediate);
-      if (instruction->encoding != AGX_APPLE9_ENC_BREAK_MASK_UNWIND ||
-          instruction->nr_srcs != 0 || scope_tag < 2 || scope_tag > UINT8_MAX ||
-          predicate_bank == 0 || predicate_bank >= AGX_APPLE9_PREDICATE_BANK_COUNT)
-         break;
-      const uint8_t bytes[] = {
-         0x8f, 0x05, 0x54, (uint8_t)scope_tag, 0x00, (uint8_t)predicate_bank};
-      packed_init(packed, bytes, sizeof(bytes));
-      return true;
    }
    default:
       break;
