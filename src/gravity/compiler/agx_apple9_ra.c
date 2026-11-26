@@ -1100,6 +1100,34 @@ agx_apple9_schedule_physical(struct agx_apple9_vir_program *program,
             else
                retire |= BITFIELD_BIT(slot - 1);
          }
+         /* Lower coalesced no-op self-copies (e.g. publication_handoff or
+          * scoreboard_materialize IOR rX, rX, rX) to a 2-byte WAIT (or nothing
+          * if already complete) instead of emitting a 4-byte ALU self-copy. */
+         if (apple9_identity(&ins) && ins.dest == ins.src[0] &&
+             ins.dest < PUB_BASE && !ins.alu_src_uniform_mask &&
+             !ins.alu_src_immediate_mask && !ins.saturate &&
+             !ins.src_abs_mask && !ins.src_neg_mask) {
+            if (fold) {
+               retire |= BITFIELD_BIT(fold - 1);
+               fold = 0;
+            }
+            unsigned active = 0;
+            u_foreach_bit(bit, retire) {
+               if (apple9_pending_active(&pending[bit + 1]))
+                  active |= BITFIELD_BIT(bit);
+            }
+            if (active) {
+               struct agx_apple9_vir_instr wait = apple9_physical_instruction(
+                  AGX_APPLE9_VIR_WAIT, AGX_APPLE9_ENC_WAIT,
+                  AGX_APPLE9_VREG_INVALID);
+               wait.immediate = active;
+               wait.publication_handoff = ins.publication_handoff;
+               if (!apple9_emit_physical(&out, &wait))
+                  goto cleanup;
+               apple9_complete(&state, active);
+            }
+            continue;
+         }
          if (!apple9_retire(&out, &state, retire))
             goto cleanup;
          /* FENCE_IMAGE_WRITE itself waits on fence_slot_mask in hardware,

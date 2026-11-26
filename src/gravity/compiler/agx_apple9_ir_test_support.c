@@ -1325,6 +1325,8 @@ static bool
 apple9_instruction_accepts_scoreboard_slot(
    const struct agx_apple9_vir_instr *instruction)
 {
+   if (instruction->op == AGX_APPLE9_VIR_WAIT)
+      return true;
    return instruction->op != AGX_APPLE9_VIR_PHI_SRC &&
           apple9_instruction_dependency_layout(instruction) !=
           AGX_APPLE9_DEPENDENCY_NONE;
@@ -1350,7 +1352,8 @@ apple9_schedule_spill_completions(struct agx_apple9_vir_program *program)
       for (unsigned j = i + 1; j < program->instruction_count; ++j) {
          struct agx_apple9_vir_instr *next = program->instructions[j];
          if (agx_apple9_instr_block(next) != agx_apple9_instr_block(store) ||
-             agx_apple9_vir_is_control_side_effect(next->op) ||
+             (agx_apple9_vir_is_control_side_effect(next->op) &&
+              !(next->op == AGX_APPLE9_VIR_WAIT && next->immediate == 0)) ||
              next->op == AGX_APPLE9_VIR_PHI_SRC)
             break;
          if (apple9_instruction_accepts_scoreboard_slot(next)) {
@@ -1693,7 +1696,10 @@ agx_apple9_assign_vir_scoreboard_slots(struct agx_apple9_vir_program *program,
    for (unsigned i = 0; i < program->instruction_count; ++i) {
       struct agx_apple9_vir_instr *ins = program->instructions[i];
       if (ins->scoreboard_assigned) {
-         ins->scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_NONE;
+         if (ins->op == AGX_APPLE9_VIR_WAIT)
+            ins->immediate = 0;
+         else
+            ins->scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_NONE;
          ins->scoreboard_assigned = false;
       }
       if (ins->producer_scoreboard_assigned) {
@@ -1730,16 +1736,21 @@ agx_apple9_assign_vir_scoreboard_slots(struct agx_apple9_vir_program *program,
       if (handoff_slot[i] != AGX_APPLE9_SCOREBOARD_SLOT_NONE) {
          struct agx_apple9_vir_instr *consumer = program->instructions[i];
          const uint8_t slot = handoff_slot[i];
-         if (consumer->scoreboard_slot != AGX_APPLE9_SCOREBOARD_SLOT_NONE &&
-             consumer->scoreboard_slot != slot) {
-            if (reason != NULL)
-               *reason =
-                  "Apple9 consumer conflicts with allocated scoreboard slot";
-            goto fail;
+         if (consumer->op == AGX_APPLE9_VIR_WAIT) {
+            consumer->immediate |= BITFIELD_BIT(slot - 1);
+            consumer->scoreboard_assigned = true;
+         } else {
+            if (consumer->scoreboard_slot != AGX_APPLE9_SCOREBOARD_SLOT_NONE &&
+                consumer->scoreboard_slot != slot) {
+               if (reason != NULL)
+                  *reason =
+                     "Apple9 consumer conflicts with allocated scoreboard slot";
+               goto fail;
+            }
+            consumer->scoreboard_slot = slot;
+            consumer->scoreboard_assigned = true;
+            apple9_normalize_logic_handoff_source(program, i);
          }
-         consumer->scoreboard_slot = slot;
-         consumer->scoreboard_assigned = true;
-         apple9_normalize_logic_handoff_source(program, i);
          occupied[slot] = false;
       }
 

@@ -4114,24 +4114,22 @@ agx_apple9_vir_is_pending_load(const struct agx_apple9_vir_instr *ins)
 
 /* A SAVE has no register result. Prefer folding its completion into the next
  * instruction that can wait, but do not carry scratch writes across a mask or
- * block boundary. A boundary with no such instruction gets an ordinary SSA
- * identity operation on zero; its register is allocated like any other temp. */
+ * block boundary. A boundary with no such instruction gets a 2-byte standalone
+ * WAIT (avoiding allocating a dummy GPR and emitting IMM+IOR). */
 bool
 agx_apple9_materialize_spill_completion(struct agx_apple9_vir_program *program,
                                    struct agx_apple9_vir_instr *store)
 {
-   uint32_t zero = agx_apple9_vir_emit(program, AGX_APPLE9_VIR_IMM,
-                                      AGX_APPLE9_ENC_MOV_IMM32, NULL, 0, 0);
-   if (zero == AGX_APPLE9_VREG_INVALID)
+   uint32_t mask = 0;
+   if (store->producer_scoreboard_slot >= AGX_APPLE9_SCOREBOARD_SLOT_1 &&
+       store->producer_scoreboard_slot <= AGX_APPLE9_SCOREBOARD_SLOT_6)
+      mask = BITFIELD_BIT(store->producer_scoreboard_slot - 1);
+   if (!agx_apple9_vir_emit_side_effect(program, AGX_APPLE9_VIR_WAIT,
+                                        AGX_APPLE9_ENC_WAIT, NULL, 0, mask))
       return false;
-   struct agx_apple9_vir_instr *constant = agx_apple9_block_last_instr(program->current_block);
-   uint32_t sources[] = {zero, zero};
-   if (agx_apple9_vir_emit(program, AGX_APPLE9_VIR_IOR,
-                           AGX_APPLE9_ENC_LOGIC_EXTENDED, sources, 2, 0) == AGX_APPLE9_VREG_INVALID)
-      return false;
-   struct agx_apple9_vir_instr *wait = agx_apple9_block_last_instr(program->current_block);
-   agx_apple9_vir_move_after(program, constant, store);
-   agx_apple9_vir_move_after(program, wait, constant);
+   struct agx_apple9_vir_instr *wait =
+      agx_apple9_block_last_instr(program->current_block);
+   agx_apple9_vir_move_after(program, wait, store);
    agx_apple9_vir_ensure_indexed(program);
    store->completion_consumer = wait;
    return true;
