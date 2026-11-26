@@ -1501,10 +1501,12 @@ DEBUG_GET_ONCE_BOOL_OPTION(native_batch_log, "HK_APPLE9_NATIVE_BATCH_LOG", false
 DEBUG_GET_ONCE_NUM_OPTION(native_render_primitives, "HK_APPLE9_NATIVE_RENDER_PRIMITIVES",
                           HK_APPLE9_NATIVE_RENDER_PRIMITIVES)
 
-/* The bound on estimated binned primitives per native render, for batching
- * and for single native draws (hk_apple9_use_native_mesh). A mesh-mode render
- * that reaches the TVB cap loses work; HK_APPLE9_NATIVE_RENDER_PRIMITIVES
- * overrides the calibrated default (research, e.g. a lowered tvb_max_blocks). */
+/* The bound on estimated binned primitives per native render for ring-limited
+ * native draws and bounded-stream batching. Wrap-safe (!ring_limited) native
+ * OBJECT (direct, indirect, indirect-count, fused tessellation) and direct
+ * taskless mesh draws recover across TVB partial renders on
+ * DRM_ASAHI_FEATURE_NATIVE_MESH and are exempt (unbounded_prims = true).
+ * HK_APPLE9_NATIVE_RENDER_PRIMITIVES overrides the default (research). */
 uint64_t
 hk_apple9_native_render_primitives(void)
 {

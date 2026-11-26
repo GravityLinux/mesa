@@ -507,10 +507,9 @@ hk_hash_graphics_state(struct vk_physical_device *device,
 
    if ((stages & (VK_SHADER_STAGE_TASK_BIT_EXT | VK_SHADER_STAGE_MESH_BIT_EXT)) &&
        hk_apple9_native_mesh_available(pdev)) {
-      const bool gpl_prerast_lib =
-         state && !state->ds && !state->cal && !state->cb && !state->ms;
-      _mesa_blake3_update(&blake3_ctx, &gpl_prerast_lib,
-                          sizeof(gpl_prerast_lib));
+      const bool mesh_without_fs = !(stages & VK_SHADER_STAGE_FRAGMENT_BIT);
+      _mesa_blake3_update(&blake3_ctx, &mesh_without_fs,
+                          sizeof(mesh_without_fs));
       hk_hash_apple9_native_mesh_abi(&blake3_ctx);
       hk_hash_apple9_native_object_cap(&blake3_ctx, pdev);
    }

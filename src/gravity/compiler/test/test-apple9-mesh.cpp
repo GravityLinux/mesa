@@ -4267,4 +4267,62 @@ TEST(Apple9Mesh, TightEmittedVertexBoundAndV128P128Hw0xd0)
       EXPECT_GE(AGX_APPLE9_MESH_RING_ROWS % plan.max_stride, plan.max_live_rows);
       ralloc_free(b.shader);
    }
+
+   /* Provoking-vertex duplication inserts umin(v, vbase) before validate():
+    * V=128/P=127 triangles emitting (16, 8) with one per-primitive vec4 must
+    * tighten max_emitted_vertices to 16 + 8 = 24 and solve wrap-safe stride 76
+    * (whereas un-tightened V=255 has no wrap-safe stride <= 256). */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_MESH, &apple9_nir_options, "v128_p127_dup_umin");
+      b.shader->info.workgroup_size[0] = 32;
+      b.shader->info.workgroup_size[1] = 1;
+      b.shader->info.workgroup_size[2] = 1;
+      b.shader->info.mesh.primitive_type = MESA_PRIM_TRIANGLES;
+      b.shader->info.mesh.max_vertices_out = 128;
+      b.shader->info.mesh.max_primitives_out = 127;
+      nir_set_vertex_and_primitive_count(&b, nir_imm_int(&b, 16),
+                                         nir_imm_int(&b, 8),
+                                         nir_imm_int(&b, 0));
+      nir_def *lane = nir_load_local_invocation_index(&b);
+      nir_store_per_vertex_output(
+         &b, nir_imm_vec4(&b, 0.0f, 0.0f, 0.0f, 1.0f), lane,
+         nir_imm_int(&b, 0), .write_mask = 0xf, .src_type = nir_type_float32,
+         .io_semantics = {.location = VARYING_SLOT_POS, .num_slots = 1});
+      nir_store_per_primitive_output(
+         &b, nir_imm_ivec3(&b, 0, 1, 2), lane, nir_imm_int(&b, 0),
+         .write_mask = 0x7, .src_type = nir_type_uint32,
+         .io_semantics = {.location = VARYING_SLOT_PRIMITIVE_INDICES,
+                          .num_slots = 1});
+      nir_store_per_primitive_output(
+         &b, nir_imm_vec4(&b, 0.0f, 1.0f, 0.0f, 1.0f), lane,
+         nir_imm_int(&b, 0), .write_mask = 0xf, .src_type = nir_type_float32,
+         .io_semantics = {.location = VARYING_SLOT_VAR0, .num_slots = 1});
+      nir_shader_gather_info(b.shader, nir_shader_get_entrypoint(b.shader));
+
+      agx_apple9_native_mesh_options opts = {};
+      opts.physical_threads = 32;
+      opts.packed_index_publication = true;
+      opts.publication_rounds = true;
+      opts.attributes = true;
+      opts.primitive_vertices = true;
+
+      agx_apple9_mesh_body_info info = {};
+      const char *reason = nullptr;
+      ASSERT_TRUE(agx_nir_lower_apple9_native_mesh(b.shader, true, &opts, &info,
+                                                   &reason))
+         << (reason ?: "");
+      EXPECT_EQ(info.layout.max_vertices, 255u);
+      EXPECT_EQ(info.layout.max_emitted_vertices, 24u);
+      EXPECT_EQ(info.layout.primitive_components, 0u);
+      EXPECT_EQ(info.layout.vertex_components, 8u);
+      EXPECT_FALSE(info.layout.variable_idx_rows);
+      EXPECT_EQ(info.layout.fixed_idx_rows, 4u);
+      agx_apple9_mesh_ring_plan plan = {};
+      EXPECT_TRUE(agx_apple9_mesh_ring_plan_solve(&info.layout, &plan));
+      EXPECT_LE(plan.const_u0_b, AGX_APPLE9_MESH_SAFE_U0_B_MAX);
+      EXPECT_EQ(plan.max_stride, 76u);
+      EXPECT_GE(AGX_APPLE9_MESH_RING_ROWS % plan.max_stride, plan.max_live_rows);
+      ralloc_free(b.shader);
+   }
 }

@@ -6,10 +6,12 @@
  * serialization roundtrip, draw-time routing/isolation, and clean fallback to
  * Phase 1 Task Bridge / Emulation.
  */
+#include "../hk_buffer.h"
 #include "../hk_cmd_apple9.c"
 #include "../hk_entrypoints.h"
 #include "../hk_shader_priv.h"
 #include "compiler/nir/nir_builder.h"
+#include "libagx_shaders.h"
 #include "util/blob.h"
 
 #define CHECK(c)                                                               \
@@ -70,6 +72,30 @@ void __wrap_agx_bo_reference(struct agx_bo *);
 void __wrap_agx_bo_unreference(struct agx_device *, struct agx_bo *);
 VkResult __wrap___vk_errorf(const void *, VkResult, const char *, int,
                             const char *, ...);
+void __wrap_hk_dispatch_precomp(struct hk_cmd_buffer *, struct agx_grid,
+                                enum agx_barrier, enum libagx_program, void *,
+                                size_t);
+
+static unsigned indirect_helper_calls;
+static struct libagx_mesh_indirect_native_args indirect_helper_args[4];
+
+void
+__wrap_hk_dispatch_precomp(struct hk_cmd_buffer *cmd, struct agx_grid grid,
+                           enum agx_barrier barrier, enum libagx_program idx,
+                           void *data, size_t size)
+{
+   if (idx == LIBAGX_MESH_INDIRECT_NATIVE) {
+      CHECK(grid.count[0] == 1 && grid.count[1] == 1 && grid.count[2] == 1);
+      CHECK(barrier == (AGX_BARRIER_ALL | AGX_PREGFX));
+      CHECK(size == sizeof(struct libagx_mesh_indirect_native_args));
+      CHECK(indirect_helper_calls < ARRAY_SIZE(indirect_helper_args));
+      indirect_helper_args[indirect_helper_calls++] =
+         *(const struct libagx_mesh_indirect_native_args *)data;
+   }
+   struct hk_cs **target =
+      (barrier & AGX_PREGFX) ? &cmd->current_cs.pre_gfx : &cmd->current_cs.cs;
+   CHECK(hk_cmd_buffer_get_cs_general(cmd, target, true, HK_SYNC_ALL) != NULL);
+}
 
 struct agx_bo *
 __wrap_agx_bo_create(struct agx_device *dev, size_t size, unsigned align,
@@ -709,6 +735,181 @@ check_bridge_prepare_and_record(struct hk_device *dev,
       mv_vs->vk.ops->destroy(&dev->vk, &mv_vs->vk, NULL);
       mv_fs->vk.ops->destroy(&dev->vk, &mv_fs->vk, NULL);
    }
+
+   hk_apple9_unpin_entries(cmd);
+   if (cmd->apple9_pinned)
+      _mesa_set_destroy(cmd->apple9_pinned, NULL);
+   list_for_each_entry_safe(struct hk_cs, cs, &cmd->control_streams, node) {
+      list_del(&cs->node);
+      hk_cs_destroy(cs);
+   }
+   util_dynarray_fini(&cmd->sync_events);
+   util_dynarray_fini(&cmd->sync_remap);
+   util_dynarray_fini(&cmd->sync_first_event);
+   hk_apple9_shader_caches_finish(dev);
+   list_for_each_entry_safe(struct agx_shader_body, body,
+                            &dev->dev.apple9_entry_lru, entry_link) {
+      body->entry_offset = 0;
+      list_del(&body->entry_link);
+   }
+   util_vma_heap_finish(&dev->dev.apple9_entry_heap);
+   dev->dev.apple9_entry_chunks[0] = NULL;
+   dev->dev.apple9_entry_va = NULL;
+   free(entry_mem);
+   free(pool);
+   free(cmd);
+   dev->apple9_fetch_sampler = NULL;
+}
+
+static uint64_t
+find_indirect_vdm_addr(const uint32_t *start, const uint32_t *end,
+                       unsigned occurrence)
+{
+   unsigned seen = 0;
+   for (const uint32_t *w = start; w + 6 <= end; ++w) {
+      if (w[0] == (0x72000000u | (AGX_PRIMITIVE_TRIANGLES << 8))) {
+         if (seen++ == occurrence)
+            return ((uint64_t)w[1] << 32) | w[2];
+      }
+   }
+   return 0;
+}
+
+static void
+check_indirect_count_recording(struct hk_device *dev,
+                               struct hk_api_shader *task,
+                               struct hk_api_shader *mesh,
+                               struct hk_api_shader *fs)
+{
+   struct agx_va fetch_va = {.addr = dev->dev.shader_base + 0x10000};
+   struct agx_bo fetch_bo = {.va = &fetch_va};
+   dev->apple9_fetch_sampler = &fetch_bo;
+   uint8_t *entry_mem = calloc(1, AGX_APPLE9_ENTRY_CHUNK_SIZE);
+   CHECK(entry_mem);
+   struct agx_va entry_va = {.addr = dev->dev.shader_base + 0x20000};
+   struct agx_bo entry_bo = {.va = &entry_va, ._map = entry_mem,
+                             .size = AGX_APPLE9_ENTRY_CHUNK_SIZE, .refcnt = 1};
+   dev->dev.apple9_entry_va = &entry_va;
+   dev->dev.apple9_entry_chunks[0] = &entry_bo;
+   list_inithead(&dev->dev.apple9_entry_lru);
+   util_vma_heap_init(&dev->dev.apple9_entry_heap, AGX_APPLE9_ENTRY_HEADER_SIZE,
+                      AGX_APPLE9_ENTRY_CHUNK_SIZE - AGX_APPLE9_ENTRY_HEADER_SIZE);
+
+   struct hk_cmd_buffer *cmd = calloc(1, sizeof(*cmd));
+   CHECK(cmd);
+   cmd->vk.base.type = VK_OBJECT_TYPE_COMMAND_BUFFER;
+   cmd->vk.base.device = &dev->vk;
+   cmd->vk.state = MESA_VK_COMMAND_BUFFER_STATE_RECORDING;
+   uint8_t *pool = calloc(3, HK_CMD_BO_SIZE);
+   CHECK(pool);
+   cmd->uploader[HK_CMD_POOL_MAIN].chunks[0].map = pool;
+   cmd->uploader[HK_CMD_POOL_MAIN].chunks[0].base =
+      dev->dev.shader_base + 0x10000000ull;
+   cmd->uploader[HK_CMD_POOL_CONTEXT].chunks[0].map = pool + HK_CMD_BO_SIZE;
+   cmd->uploader[HK_CMD_POOL_CONTEXT].chunks[0].base =
+      AGX_APPLE9_RENDER_CONTEXT_BASE + 0x1000000ull;
+   cmd->uploader[HK_CMD_POOL_USC].chunks[0].map = pool + 2 * HK_CMD_BO_SIZE;
+   cmd->uploader[HK_CMD_POOL_USC].chunks[0].base =
+      dev->dev.shader_base + 0x30000000ull;
+   cmd->sync_events = UTIL_DYNARRAY_INIT;
+   cmd->sync_remap = UTIL_DYNARRAY_INIT;
+   cmd->sync_first_event = UTIL_DYNARRAY_INIT;
+   list_inithead(&cmd->control_streams);
+
+   cmd->state.gfx.shaders[MESA_SHADER_TASK] = task;
+   cmd->state.gfx.shaders[MESA_SHADER_MESH] = mesh;
+   cmd->state.gfx.shaders[MESA_SHADER_FRAGMENT] = fs;
+   cmd->state.gfx.render.layer_count = 1;
+   cmd->state.gfx.render.color_att_count = 1;
+   cmd->state.gfx.render.area = (VkRect2D){{0, 0}, {64, 64}};
+   cmd->state.gfx.render.tilebuffer.nr_samples = 1;
+   cmd->vk.dynamic_graphics_state.ms.rasterization_samples = VK_SAMPLE_COUNT_1_BIT;
+   cmd->vk.dynamic_graphics_state.ms.sample_mask = 0x1;
+   cmd->vk.dynamic_graphics_state.rs.polygon_mode = VK_POLYGON_MODE_FILL;
+   cmd->vk.dynamic_graphics_state.rs.rasterizer_discard_enable = false;
+   cmd->vk.dynamic_graphics_state.vp.viewport_count = 1;
+   cmd->vk.dynamic_graphics_state.vp.scissor_count = 1;
+   cmd->vk.dynamic_graphics_state.vp.viewports[0] =
+      (VkViewport){0, 0, 64, 64, 0, 1};
+   cmd->vk.dynamic_graphics_state.vp.scissors[0] = (VkRect2D){{0, 0}, {64, 64}};
+
+   struct hk_buffer grid_buf = {
+      .vk = {
+         .base = {.type = VK_OBJECT_TYPE_BUFFER, .device = &dev->vk},
+         .size = 256,
+         .device_address = dev->dev.shader_base + 0x50000000ull,
+      },
+   };
+   struct hk_buffer count_buf = {
+      .vk = {
+         .base = {.type = VK_OBJECT_TYPE_BUFFER, .device = &dev->vk},
+         .size = 64,
+         .device_address = dev->dev.shader_base + 0x60000000ull,
+      },
+   };
+
+   /* 1. Plain indirect OBJECT (count_addr == 0): zero precomp helpers, raw
+    * grid_buf VA encoded directly in 0x72000600, no HK_READS_INTERNAL, and
+    * no mesh_heap allocation. */
+   indirect_helper_calls = 0;
+   hk_CmdDrawMeshTasksIndirectEXT(hk_cmd_buffer_to_handle(cmd),
+                                  hk_buffer_to_handle(&grid_buf), 16, 1, 16);
+   CHECK(cmd->vk.record_result == VK_SUCCESS);
+   CHECK(indirect_helper_calls == 0);
+   struct hk_cs *cs_ind = cmd->current_cs.gfx;
+   CHECK(cs_ind && cs_ind->apple9_native_mesh && !cmd->current_cs.pre_gfx);
+   CHECK(!(cs_ind->pre_raster_reads & HK_READS_INTERNAL));
+   CHECK(find_indirect_vdm_addr((const uint32_t *)cs_ind->start,
+                                (const uint32_t *)cs_ind->current, 0) ==
+         grid_buf.vk.device_address + 16);
+   CHECK(dev->mesh_heap == NULL);
+
+   /* 2. IndirectCountEXT (maxDrawCount = 2): dispatches two pre-gfx
+    * libagx_mesh_indirect_native helpers, routes both 0x72000600 VDM packets
+    * to each helper's pool-allocated out_grid VA (not raw grid_buf VA), marks
+    * HK_READS_INTERNAL, orders pre_gfx before gfx in control_streams &
+    * sync_events, and never allocates mesh_heap. */
+   hk_cmd_buffer_end_graphics(cmd);
+   indirect_helper_calls = 0;
+   hk_CmdDrawMeshTasksIndirectCountEXT(hk_cmd_buffer_to_handle(cmd),
+                                       hk_buffer_to_handle(&grid_buf), 32,
+                                       hk_buffer_to_handle(&count_buf), 8, 2,
+                                       16);
+   CHECK(cmd->vk.record_result == VK_SUCCESS);
+   CHECK(indirect_helper_calls == 2);
+   struct hk_cs *cs_cnt = cmd->current_cs.gfx;
+   struct hk_cs *cs_pre = cmd->current_cs.pre_gfx;
+   CHECK(cs_cnt && cs_pre && cs_cnt != cs_ind);
+   CHECK(cs_cnt->apple9_native_mesh && cs_cnt->apple9_native_dispatches == 2);
+   CHECK(cs_cnt->pre_raster_reads & HK_READS_INTERNAL);
+   CHECK(cs_pre->sync_before_gfx);
+   CHECK(cs_pre->node.next == &cs_cnt->node);
+   unsigned ev_count =
+      util_dynarray_num_elements(&cmd->sync_events, struct hk_sync_event);
+   CHECK(ev_count >= 2);
+   const struct hk_sync_event *evs = cmd->sync_events.data;
+   unsigned pre_ev = UINT32_MAX, cnt_ev = UINT32_MAX;
+   for (unsigned i = 0; i < ev_count; ++i) {
+      if (evs[i].stream == cs_pre->sync_id && evs[i].dst == HK_SYNC_ALL)
+         pre_ev = i;
+      if (evs[i].stream == cs_cnt->sync_id && cnt_ev == UINT32_MAX)
+         cnt_ev = i;
+   }
+   CHECK(pre_ev < cnt_ev && cnt_ev < ev_count);
+   for (unsigned i = 0; i < 2; ++i) {
+      const struct libagx_mesh_indirect_native_args *a =
+         &indirect_helper_args[i];
+      CHECK(a->in_grid == grid_buf.vk.device_address + 32 + i * 16);
+      CHECK(a->count == count_buf.vk.device_address + 8);
+      CHECK(a->draw == i);
+      CHECK(a->max_groups == AGX_NATIVE_OBJECT_MAX_GROUPS);
+      CHECK(a->out_grid != 0 && a->out_grid != a->in_grid);
+      CHECK(find_indirect_vdm_addr((const uint32_t *)cs_cnt->start,
+                                   (const uint32_t *)cs_cnt->current, i) ==
+            a->out_grid);
+   }
+   CHECK(indirect_helper_args[0].out_grid != indirect_helper_args[1].out_grid);
+   CHECK(dev->mesh_heap == NULL);
 
    hk_apple9_unpin_entries(cmd);
    if (cmd->apple9_pinned)
@@ -1470,6 +1671,7 @@ main(int argc, char **argv)
           cmd->state.gfx.mesh_pg_query = 0;
 
           check_vdm_recording(dev, t_rt, m_rt, f_rt, g8, 0, 32, 1);
+          check_indirect_count_recording(dev, t_rt, m_rt, f_rt);
 
           destroy_pair(dev, t_rt, m_rt, f_rt);
           destroy_pair(dev, t_eso, m_eso, f_eso);
@@ -1568,13 +1770,50 @@ main(int argc, char **argv)
           const struct vk_graphics_pipeline_state prerast_state = {
              .rs = &rs_fill,
           };
+          /* Combined PRE_RASTER | FOI library (cb/ms/cal all present, no FS)
+           * must still compile decoupled and match the pre-raster cache role. */
+          const struct vk_multisample_state ms = {
+             .rasterization_samples = VK_SAMPLE_COUNT_1_BIT,
+             .sample_mask = 0x1,
+          };
+          const struct vk_render_pass_state cal_rp = rp;
+          const struct vk_color_attachment_location_state cal = {
+             .color_map = {0},
+          };
+          const struct vk_graphics_pipeline_state prerast_foi_state = {
+             .rs = &rs_fill,
+             .rp = &cal_rp,
+             .cb = &cb,
+             .ms = &ms,
+             .cal = &cal,
+          };
           const struct vk_graphics_pipeline_state fs_state = {
              .rp = &rp,
              .cb = &cb,
           };
+          blake3_hash h_mesh_only, h_mesh_foi, h_mesh_fs;
+          hk_device_shader_ops.hash_state(
+             &pdev->vk, &prerast_state, &dev->vk.enabled_features,
+             VK_SHADER_STAGE_MESH_BIT_EXT, h_mesh_only);
+          hk_device_shader_ops.hash_state(
+             &pdev->vk, &prerast_foi_state, &dev->vk.enabled_features,
+             VK_SHADER_STAGE_MESH_BIT_EXT, h_mesh_foi);
+          hk_device_shader_ops.hash_state(
+             &pdev->vk, &prerast_foi_state, &dev->vk.enabled_features,
+             VK_SHADER_STAGE_MESH_BIT_EXT | VK_SHADER_STAGE_FRAGMENT_BIT,
+             h_mesh_fs);
+          CHECK(memcmp(h_mesh_foi, h_mesh_fs, sizeof(h_mesh_foi)) != 0);
+          (void)h_mesh_only;
+
+          nir_shader *mb_foi_nir = nir_shader_clone(NULL, mb.shader);
           struct vk_shader_compile_info m_info = {
              .stage = MESA_SHADER_MESH,
              .nir = mb.shader,
+             .robustness = &vk_robustness_disabled,
+          };
+          struct vk_shader_compile_info m_foi_info = {
+             .stage = MESA_SHADER_MESH,
+             .nir = mb_foi_nir,
              .robustness = &vk_robustness_disabled,
           };
           struct vk_shader_compile_info f_info = {
@@ -1587,18 +1826,25 @@ main(int argc, char **argv)
              .nir = fb_bad.shader,
              .robustness = &vk_robustness_disabled,
           };
-          struct vk_shader *m_vk = NULL, *f_vk = NULL, *f_bad_vk = NULL;
+          struct vk_shader *m_vk = NULL, *m_foi_vk = NULL, *f_vk = NULL,
+                           *f_bad_vk = NULL;
           CHECK(hk_apple9_compile_graphics(dev, 1, &m_info, &prerast_state,
                                            NULL, NULL, NULL, &m_vk) == VK_SUCCESS);
+          CHECK(hk_apple9_compile_graphics(dev, 1, &m_foi_info,
+                                           &prerast_foi_state, NULL, NULL, NULL,
+                                           &m_foi_vk) == VK_SUCCESS);
           CHECK(hk_apple9_compile_graphics(dev, 1, &f_info, &fs_state,
                                            NULL, NULL, NULL, &f_vk) == VK_SUCCESS);
           CHECK(hk_apple9_compile_graphics(dev, 1, &f_bad_info, &fs_state,
                                            NULL, NULL, NULL, &f_bad_vk) == VK_SUCCESS);
           struct hk_api_shader *m_gpl = container_of(m_vk, struct hk_api_shader, vk);
+          struct hk_api_shader *m_foi = container_of(m_foi_vk, struct hk_api_shader, vk);
           struct hk_api_shader *f_gpl = container_of(f_vk, struct hk_api_shader, vk);
           struct hk_api_shader *f_bad = container_of(f_bad_vk, struct hk_api_shader, vk);
           CHECK(hk_api_shader_native(m_gpl) &&
                 hk_api_shader_native(m_gpl)->apple9_native_decoupled);
+          CHECK(hk_api_shader_native(m_foi) &&
+                hk_api_shader_native(m_foi)->apple9_native_decoupled);
           CHECK(f_gpl->variants[0].info.fs.reads_emulated_primitive_inputs);
           CHECK(f_gpl->apple9_fs_native_per_vertex &&
                 !f_gpl->apple9_fs_native_per_vertex->variants[0].info.fs.reads_emulated_primitive_inputs);
@@ -1608,16 +1854,25 @@ main(int argc, char **argv)
           const uint32_t g1[3] = {1, 1, 1};
           CHECK(hk_apple9_select_native_mesh_route(cmd, g1, 0) ==
                 HK_APPLE9_MESH_ROUTE_NATIVE);
+          cmd->state.gfx.shaders[MESA_SHADER_MESH] = m_foi;
+          CHECK(hk_apple9_select_native_mesh_route(cmd, g1, 0) ==
+                HK_APPLE9_MESH_ROUTE_NATIVE);
           cmd->state.gfx.shaders[MESA_SHADER_FRAGMENT] = f_bad;
           CHECK(hk_apple9_select_native_mesh_route(cmd, g1, 0) ==
                 HK_APPLE9_MESH_ROUTE_EMULATED);
           hk_api_shader_destroy(&dev->vk, &f_bad->vk, NULL);
           hk_api_shader_destroy(&dev->vk, &f_gpl->vk, NULL);
+          hk_api_shader_destroy(&dev->vk, &m_foi->vk, NULL);
           hk_api_shader_destroy(&dev->vk, &m_gpl->vk, NULL);
        }
 
-       /* Monolithic taskless mesh with unreachable load_task_payload
-        * (misc.payload_not_accessed) strips payload and compiles natively. */
+       /* Taskless mesh with unreachable load_task_payload
+        * (misc.payload_not_accessed):
+        * 1) Monolithic pipeline strips payload and compiles taskless native.
+        * 2) Standalone ESO with NO_TASK_SHADER_BIT_EXT strips payload and
+        *    compiles taskless decoupled native (not OBJECT payload ABI).
+        * 3) Standalone ESO without NO_TASK_SHADER_BIT_EXT keeps OBJECT payload
+        *    ABI for decoupled task pairing. */
        {
           nir_builder mb = nir_builder_init_simple_shader(
              MESA_SHADER_MESH, &apple9_nir_options, "payload_not_accessed");
@@ -1628,8 +1883,16 @@ main(int argc, char **argv)
           mb.shader->info.mesh.max_vertices_out = 3;
           mb.shader->info.mesh.max_primitives_out = 1;
           mb.shader->info.task_payload_size = 4;
-          nir_def *pv = nir_load_task_payload(&mb, 1, 32, nir_imm_int(&mb, 0),
-                                              .align_mul = 4);
+          nir_def *never = nir_ieq_imm(
+             &mb, nir_channel(&mb, nir_load_workgroup_id(&mb), 0), 0xffffffffu);
+          nir_push_if(&mb, never);
+          nir_def *pv_then = nir_load_task_payload(&mb, 1, 32,
+                                                   nir_imm_int(&mb, 0),
+                                                   .align_mul = 4);
+          nir_push_else(&mb, NULL);
+          nir_def *pv_else = nir_imm_float(&mb, 0.0f);
+          nir_pop_if(&mb, NULL);
+          nir_def *pv = nir_if_phi(&mb, pv_then, pv_else);
           nir_set_vertex_and_primitive_count(&mb, nir_imm_int(&mb, 3),
                                              nir_imm_int(&mb, 1),
                                              nir_imm_int(&mb, 0));
@@ -1650,6 +1913,9 @@ main(int argc, char **argv)
              VARYING_BIT_POS | VARYING_BIT_PRIMITIVE_INDICES;
           mb.shader->info.per_primitive_outputs = VARYING_BIT_PRIMITIVE_INDICES;
           mb.shader->info.io_lowered = true;
+
+          nir_shader *eso_notask_nir = nir_shader_clone(NULL, mb.shader);
+          nir_shader *eso_task_nir = nir_shader_clone(NULL, mb.shader);
 
           const struct vk_render_pass_state rp = {
              .color_attachment_count = 1,
@@ -1673,12 +1939,52 @@ main(int argc, char **argv)
           struct hk_api_shader *m_pna = container_of(out[0], struct hk_api_shader, vk);
           struct hk_api_shader *f_pna = container_of(out[1], struct hk_api_shader, vk);
           CHECK(hk_api_shader_native(m_pna) != NULL);
+          CHECK(!hk_api_shader_native(m_pna)->variants[HK_MESH_VARIANT_MAIN].info.mesh.native_object);
           cmd->state.gfx.shaders[MESA_SHADER_TASK] = NULL;
           cmd->state.gfx.shaders[MESA_SHADER_MESH] = m_pna;
           cmd->state.gfx.shaders[MESA_SHADER_FRAGMENT] = f_pna;
           const uint32_t g1[3] = {1, 1, 1};
           CHECK(hk_apple9_select_native_mesh_route(cmd, g1, 0) ==
                 HK_APPLE9_MESH_ROUTE_NATIVE);
+
+          /* Standalone ESO with NO_TASK_SHADER_BIT_EXT -> taskless decoupled. */
+          struct vk_shader_compile_info eso_notask_info = {
+             .stage = MESA_SHADER_MESH,
+             .flags = VK_SHADER_CREATE_NO_TASK_SHADER_BIT_EXT,
+             .nir = eso_notask_nir,
+             .robustness = &vk_robustness_disabled,
+          };
+          struct vk_shader *eso_notask_vk = NULL;
+          CHECK(hk_apple9_compile_graphics(dev, 1, &eso_notask_info, NULL, NULL,
+                                           NULL, NULL, &eso_notask_vk) ==
+                VK_SUCCESS);
+          struct hk_api_shader *m_notask =
+             container_of(eso_notask_vk, struct hk_api_shader, vk);
+          struct hk_api_shader *nm_notask = hk_api_shader_native(m_notask);
+          CHECK(nm_notask && nm_notask->apple9_native_decoupled);
+          CHECK(!nm_notask->variants[HK_MESH_VARIANT_MAIN].info.mesh.native_object);
+          cmd->state.gfx.shaders[MESA_SHADER_MESH] = m_notask;
+          CHECK(hk_apple9_select_native_mesh_route(cmd, g1, 0) ==
+                HK_APPLE9_MESH_ROUTE_NATIVE);
+
+          /* Standalone ESO without NO_TASK_SHADER_BIT_EXT -> OBJECT payload ABI. */
+          struct vk_shader_compile_info eso_task_info = {
+             .stage = MESA_SHADER_MESH,
+             .nir = eso_task_nir,
+             .robustness = &vk_robustness_disabled,
+          };
+          struct vk_shader *eso_task_vk = NULL;
+          CHECK(hk_apple9_compile_graphics(dev, 1, &eso_task_info, NULL, NULL,
+                                           NULL, NULL, &eso_task_vk) ==
+                VK_SUCCESS);
+          struct hk_api_shader *m_task =
+             container_of(eso_task_vk, struct hk_api_shader, vk);
+          struct hk_api_shader *nm_task = hk_api_shader_native(m_task);
+          CHECK(nm_task && nm_task->apple9_native_decoupled);
+          CHECK(nm_task->variants[HK_MESH_VARIANT_MAIN].info.mesh.native_object);
+
+          hk_api_shader_destroy(&dev->vk, &m_task->vk, NULL);
+          hk_api_shader_destroy(&dev->vk, &m_notask->vk, NULL);
           hk_api_shader_destroy(&dev->vk, &f_pna->vk, NULL);
           hk_api_shader_destroy(&dev->vk, &m_pna->vk, NULL);
        }

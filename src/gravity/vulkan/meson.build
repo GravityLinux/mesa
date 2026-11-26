@@ -381,7 +381,8 @@ if with_tests
                            inc_src, inc_gravity],
     dependencies : [gravity_vk_deps], link_with : [libgravity_vk],
     link_args : ['-Wl,--wrap=agx_bo_create', '-Wl,--wrap=agx_bo_reference',
-                 '-Wl,--wrap=agx_bo_unreference', '-Wl,--wrap=__vk_errorf'],
+                 '-Wl,--wrap=agx_bo_unreference', '-Wl,--wrap=__vk_errorf',
+                 '-Wl,--wrap=hk_dispatch_precomp'],
   )
   test('gravity-hk-native-object', gravity_native_object_test,
     args : ['phase2'],

@@ -90,26 +90,51 @@ location(const nir_intrinsic_instr *intr)
 }
 
 static bool
-mesh_count_const_or_zero_bcsel(nir_src src, uint32_t *out_val)
+mesh_scalar_const_or_zero_bcsel(nir_scalar s, uint32_t *out_val, unsigned depth)
 {
-   nir_scalar s = nir_scalar_resolved(src.ssa, 0);
    if (nir_scalar_is_const(s)) {
-      *out_val = (uint32_t)nir_scalar_as_uint(s);
+      uint64_t v = nir_scalar_as_uint(s);
+      if (v > UINT32_MAX)
+         return false;
+      *out_val = (uint32_t)v;
       return true;
    }
-   if (nir_scalar_is_alu(s) && nir_scalar_alu_op(s) == nir_op_bcsel) {
-      nir_scalar a = nir_scalar_chase_alu_src(s, 1);
-      nir_scalar b = nir_scalar_chase_alu_src(s, 2);
-      if (nir_scalar_is_const(a) && nir_scalar_is_const(b)) {
-         uint64_t va = nir_scalar_as_uint(a);
-         uint64_t vb = nir_scalar_as_uint(b);
-         if ((va == 0 || vb == 0 || va == vb) && MAX2(va, vb) <= UINT32_MAX) {
-            *out_val = (uint32_t)MAX2(va, vb);
-            return true;
-         }
+   if (!depth || !nir_scalar_is_alu(s))
+      return false;
+   nir_op op = nir_scalar_alu_op(s);
+   if (op == nir_op_bcsel) {
+      uint32_t va = 0, vb = 0;
+      if (mesh_scalar_const_or_zero_bcsel(nir_scalar_chase_alu_src(s, 1), &va,
+                                          depth - 1) &&
+          mesh_scalar_const_or_zero_bcsel(nir_scalar_chase_alu_src(s, 2), &vb,
+                                          depth - 1) &&
+          (va == 0 || vb == 0 || va == vb)) {
+         *out_val = MAX2(va, vb);
+         return true;
+      }
+   } else if (op == nir_op_umin) {
+      nir_scalar a = nir_scalar_chase_alu_src(s, 0);
+      nir_scalar b = nir_scalar_chase_alu_src(s, 1);
+      uint32_t inner = 0;
+      if (nir_scalar_is_const(a) &&
+          mesh_scalar_const_or_zero_bcsel(b, &inner, depth - 1)) {
+         *out_val = (uint32_t)MIN2((uint64_t)inner, nir_scalar_as_uint(a));
+         return true;
+      }
+      if (nir_scalar_is_const(b) &&
+          mesh_scalar_const_or_zero_bcsel(a, &inner, depth - 1)) {
+         *out_val = (uint32_t)MIN2((uint64_t)inner, nir_scalar_as_uint(b));
+         return true;
       }
    }
    return false;
+}
+
+static bool
+mesh_count_const_or_zero_bcsel(nir_src src, uint32_t *out_val)
+{
+   return mesh_scalar_const_or_zero_bcsel(nir_scalar_resolved(src.ssa, 0),
+                                          out_val, 4);
 }
 
 static bool

@@ -3671,14 +3671,13 @@ hk_apple9_compile_graphics_mode(struct hk_device *dev, uint32_t count,
    bool native = false;
    bool bridge_fallback = false;
    bool native_decoupled = false;
-   /* vk_pipeline_flags_init() filters VK_PIPELINE_CREATE_2_LIBRARY_BIT_KHR out
-    * of state->pipeline_flags; detect GPL pre-raster libraries directly by the
-    * absence of fragment/output-interface state alongside !fs_nir. */
-   const bool gpl_prerast_lib =
-      state && !fs_nir && !state->ds && !state->cal && !state->cb && !state->ms;
+   /* Explicit compilation role (matching hk_hash_graphics_state's
+    * !(stages & VK_SHADER_STAGE_FRAGMENT_BIT)): any partition compiling
+    * pre-raster mesh/task stages without a fragment stage (GPL pre-raster
+    * library, PRE_RASTER|FOI library, fast-link partition, ESO, or no-FS
+    * pipeline) compiles decoupled so it can pair with a separate FS leaf. */
    const bool standalone_mesh_stage =
-      key.is_library || gpl_prerast_lib ||
-      (!state && (!task || !mesh || !fs_nir));
+      key.is_library || !fs_nir || (!state && (!task || !mesh));
    if (standalone_mesh_stage && !fs_nir && mesh &&
        mesh->info.clip_distance_array_size)
       key.fs_reads_clip_distance = true;
@@ -3695,7 +3694,7 @@ hk_apple9_compile_graphics_mode(struct hk_device *dev, uint32_t count,
             ALIGN_POT(payload_B, 16) + 16u <= AGX_NATIVE_OBJECT_MP_PAYLOAD_BYTES;
          bool write_child_grid =
             hk_apple9_nir_reads_num_workgroups(mesh) ||
-            (standalone_mesh_stage && fits_decoupled);
+            (!state && standalone_mesh_stage && fits_decoupled);
          bool decoupled_payload = write_child_grid && fits_decoupled;
          uint32_t payload_alloc_B =
             ALIGN_POT(payload_B, 16) + (write_child_grid ? 16u : 0u);
@@ -3713,6 +3712,7 @@ hk_apple9_compile_graphics_mode(struct hk_device *dev, uint32_t count,
             bridge_fallback = hk_apple9_native_task_bridge_enabled();
             native_decoupled =
                key.native_object_decoupled_payload ||
+               (state != NULL && standalone_mesh_stage) ||
                (!payload_B && !write_child_grid && standalone_mesh_stage);
          } else {
             key.native_object = false;
@@ -3753,15 +3753,21 @@ hk_apple9_compile_graphics_mode(struct hk_device *dev, uint32_t count,
          }
       }
    } else if (mesh && !task && !per_vertex_inputs && !key.polygon_points) {
-      /* G7: Standalone MESH shader object / GPL pre-raster library. If it uses
-       * task payload or is an ESO mesh reading gl_NumWorkGroups without
-       * NO_TASK_SHADER_BIT_EXT, compile against the decoupled 0xe0/0xe1 ABI;
-       * otherwise compile taskless (which also pairs decoupled with standalone
-       * TASK leaves when payload and child gl_NumWorkGroups are unused). */
+      /* G7: Standalone MESH shader object / GPL pre-raster library. Determine
+       * whether a task stage can be paired before choosing the payload ABI:
+       * pipeline compilations (!task with state != NULL, since GPL keeps task
+       * and mesh in the same pre-raster subset) and shaders created with
+       * VK_SHADER_CREATE_NO_TASK_SHADER_BIT_EXT run taskless and strip any
+       * unreachable taskPayloadSharedEXT declaration; ESO mesh shaders without
+       * NO_TASK_SHADER_BIT_EXT that read payload or gl_NumWorkGroups compile
+       * against the decoupled 0xe0/0xe1 OBJECT payload ABI. */
       bool standalone = standalone_mesh_stage;
+      bool no_task =
+         !standalone || state != NULL ||
+         !!(mesh_flags & VK_SHADER_CREATE_NO_TASK_SHADER_BIT_EXT);
       bool needs_task_payload =
-         mesh->info.task_payload_size > 0 ||
-         (!state && !(mesh_flags & VK_SHADER_CREATE_NO_TASK_SHADER_BIT_EXT) &&
+         !no_task &&
+         (mesh->info.task_payload_size > 0 ||
           hk_apple9_nir_reads_num_workgroups(mesh));
       if (standalone && needs_task_payload) {
          uint32_t payload_B = mesh->info.task_payload_size;
@@ -3782,9 +3788,7 @@ hk_apple9_compile_graphics_mode(struct hk_device *dev, uint32_t count,
             }
          }
       } else {
-         if (mesh->info.task_payload_size > 0 &&
-             (!standalone ||
-              (mesh_flags & VK_SHADER_CREATE_NO_TASK_SHADER_BIT_EXT)))
+         if (mesh->info.task_payload_size > 0 && no_task)
             key.native_strip_task_payload = true;
          result = hk_apple9_native_mesh_check(mesh, &key, &native, &reason);
          if (result == VK_SUCCESS && native && standalone)

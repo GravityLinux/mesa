@@ -51,7 +51,8 @@ struct hk_apple9_stream_summary {
    bool has_draws;
    /* True if any native block in the render is subject to the conservative
     * max_render_primitives TVB cap (false when all native draws so far are
-    * unbounded multi-parent fused tessellation). */
+    * wrap-safe partial-render-capable draws such as native OBJECT or direct
+    * taskless mesh). */
    bool bounded_prims;
    /* Estimated binned primitives already in the render. */
    uint64_t primitives;
@@ -71,7 +72,8 @@ struct hk_apple9_stream_summary {
 struct hk_apple9_draw_summary {
    bool native;
    /* True when this native draw is exempt from the conservative 1M TVB
-    * primitive cap (unbounded multi-parent fused tessellation). */
+    * primitive cap (wrap-safe native OBJECT, direct taskless mesh, or fused
+    * tessellation, which recover cleanly across TVB partial renders). */
    bool unbounded_prims;
    /* Estimated binned primitives of the draw (UINT64_MAX: unknown). */
    uint64_t primitives;
