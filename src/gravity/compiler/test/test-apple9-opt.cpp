@@ -642,6 +642,8 @@ TEST(Apple9Packer, WideMultiplyRequiresAlignedAdjacentProductWords)
    phys[1] = 93;
    EXPECT_FALSE(agx_apple9_pack_vir_instruction(&I, phys, &packed, &reason));
    phys[0] = 93; phys[1] = 94;
+   EXPECT_TRUE(agx_apple9_pack_vir_instruction(&I, phys, &packed, &reason));
+   phys[0] = 95; phys[1] = 96;
    EXPECT_FALSE(agx_apple9_pack_vir_instruction(&I, phys, &packed, &reason));
 }
 

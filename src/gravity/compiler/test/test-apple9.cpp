@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: MIT
  */
 
+#include "agx_apple9_encoding.h"
 #include "agx_apple9_ir.h"
 #include "agx_apple9_ir_test_support.h"
 #include "agx_apple9_builder.h"
@@ -1237,16 +1238,16 @@ TEST(Apple9Machine, EveryEncodingIsDescribed)
 
 TEST(Apple9Machine, RawLiteralUsesSixBitScatteredDestination)
 {
-   for (unsigned gpr : {0u, 15u, 16u, 31u, 32u, 47u, 48u, 63u})
+   for (unsigned gpr : {0u, 15u, 16u, 31u, 32u, 47u, 48u, 63u, 64u, 95u})
       EXPECT_TRUE(agx_apple9_encoding_accepts_gpr(
          AGX_APPLE9_ENC_MOV_IMM32, AGX_APPLE9_OPERAND_DEST, gpr, 32));
 
    EXPECT_FALSE(agx_apple9_encoding_accepts_gpr(
-      AGX_APPLE9_ENC_MOV_IMM32, AGX_APPLE9_OPERAND_DEST, 64, 32));
+      AGX_APPLE9_ENC_MOV_IMM32, AGX_APPLE9_OPERAND_DEST, 96, 32));
    const auto *dst = agx_apple9_find_operand(AGX_APPLE9_ENC_MOV_IMM32,
                                              AGX_APPLE9_OPERAND_DEST);
    ASSERT_NE(dst, nullptr);
-   EXPECT_EQ(dst->max_index, 63u);
+   EXPECT_EQ(dst->max_index, 95u);
 }
 
 TEST(Apple9Machine, CompactBinaryAluUsesScatteredFullRegisterMap)
@@ -1347,6 +1348,9 @@ TEST(Apple9Packer, PerspectiveMultiplyNamesCoefficientAndBoundsRegisters)
    EXPECT_FALSE(agx_apple9_pack_vir_instruction(&project, phys, &packed, &reason));
    project.immediate = 2;
    phys[1] = 64;
+   ASSERT_TRUE(agx_apple9_pack_vir_instruction(&project, phys, &packed, &reason));
+   EXPECT_EQ(packed.bytes[7], 0x01u);
+   phys[1] = 96;
    EXPECT_FALSE(agx_apple9_pack_vir_instruction(&project, phys, &packed, &reason));
    EXPECT_FALSE(agx_apple9_encoding_accepts_gpr(
       AGX_APPLE9_ENC_FLOAT2_PROJECT, AGX_APPLE9_OPERAND_SRC0, 63, 16));
@@ -1853,12 +1857,14 @@ TEST(Apple9Packer, NarrowSystemValuesUseNativeZeroExtendPair)
    ASSERT_TRUE(agx_apple9_pack_get_sr_zext16(1, 0xa4, &packed));
    ASSERT_EQ(packed.length, sizeof(expected));
    EXPECT_EQ(memcmp(packed.bytes, expected, sizeof(expected)), 0);
-   EXPECT_FALSE(agx_apple9_pack_get_sr_zext16(64, 0xa4, &packed));
+   ASSERT_TRUE(agx_apple9_pack_get_sr_zext16(64, 0xa4, &packed));
+   EXPECT_EQ(packed.length, 16u);
+   EXPECT_FALSE(agx_apple9_pack_get_sr_zext16(96, 0xa4, &packed));
 
    EXPECT_TRUE(agx_apple9_encoding_accepts_gpr(
-      AGX_APPLE9_ENC_GET_SR_ZEXT16, AGX_APPLE9_OPERAND_DEST, 63, 32));
+      AGX_APPLE9_ENC_GET_SR_ZEXT16, AGX_APPLE9_OPERAND_DEST, 95, 32));
    EXPECT_FALSE(agx_apple9_encoding_accepts_gpr(
-      AGX_APPLE9_ENC_GET_SR_ZEXT16, AGX_APPLE9_OPERAND_DEST, 64, 32));
+      AGX_APPLE9_ENC_GET_SR_ZEXT16, AGX_APPLE9_OPERAND_DEST, 96, 32));
 }
 
 TEST(Apple9Packer, ScalarConversionsAndArithmeticShiftMatchT8132Forms)
@@ -2414,6 +2420,9 @@ TEST(Apple9Packer, UniformMovesMatchOwnMslEncodings)
    };
    agx_apple9_packed_instruction packed = {};
    const char *reason = nullptr;
+   ASSERT_TRUE(agx_apple9_pack_vir_instruction(&move, high, &packed, &reason));
+   EXPECT_EQ(packed.length, 10u);
+   high[0] = 96;
    EXPECT_FALSE(agx_apple9_pack_vir_instruction(&move, high, &packed, &reason));
 }
 
@@ -2690,7 +2699,8 @@ TEST(Apple9Packer, RawMoveImmediatePacksSixBitDestination)
    }
 
    agx_apple9_packed_instruction packed = {};
-   EXPECT_FALSE(agx_apple9_pack_mov_imm32(64, 0x12345678, &packed));
+   EXPECT_TRUE(agx_apple9_pack_mov_imm32(64, 0x12345678, &packed));
+   EXPECT_FALSE(agx_apple9_pack_mov_imm32(96, 0x12345678, &packed));
 }
 
 TEST(Apple9Packer, ExtendedLogicCarriesSourceLiveness)
@@ -12865,7 +12875,7 @@ TEST(Apple9Allocator, SharedLoadHandoffRetainsValuesAndCompletesVectorSiblings)
          block->nir = &logical;
          agx_apple9_block_begin(&p, block);
          auto index = agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_IMM,
-            AGX_APPLE9_ENC_MOV_IMM_COMPACT, nullptr, 0, 0);
+            AGX_APPLE9_ENC_MOV_IMM32, nullptr, 0, 0);
          auto ordinary = agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_IMM,
             AGX_APPLE9_ENC_MOV_IMM32, nullptr, 0, 0x3f000000);
          agx_apple9_device_load_contract contract = {
@@ -14410,7 +14420,8 @@ TEST(Apple9Packer, SystemRegisterAndZeroExtensionShareDestinationBits)
    agx_apple9_packed_instruction invalid;
    EXPECT_FALSE(agx_apple9_pack_get_sr(64, 0xa0, 0x10, &invalid));
    EXPECT_FALSE(agx_apple9_pack_get_sr(0, 0xa0, 0x50, &invalid));
-   EXPECT_FALSE(agx_apple9_pack_get_sr_zext16(64, 0xa4, &invalid));
+   EXPECT_TRUE(agx_apple9_pack_get_sr_zext16(64, 0xa4, &invalid));
+   EXPECT_FALSE(agx_apple9_pack_get_sr_zext16(96, 0xa4, &invalid));
 }
 
 TEST(Apple9Compiler, PreambleRetainsCompleteResourceMap)
@@ -14874,8 +14885,11 @@ TEST(Apple9Packer, FmaUniformBanksAndCompactBoundary)
    const char *reason = nullptr;
    I.alu_src_value[1] = 63;
    EXPECT_TRUE(agx_apple9_pack_vir_instruction(&I, phys, &packed, &reason));
-   I.alu_src_value[1] = 64;
+   I.alu_src_value[1] = 255;
+   EXPECT_TRUE(agx_apple9_pack_vir_instruction(&I, phys, &packed, &reason));
+   I.alu_src_value[1] = 256;
    EXPECT_FALSE(agx_apple9_pack_vir_instruction(&I, phys, &packed, &reason));
+   I.alu_src_value[1] = 64;
    I.encoding = AGX_APPLE9_ENC_FLOAT3_EXTENDED;
    EXPECT_TRUE(agx_apple9_pack_vir_instruction(&I, phys, &packed, &reason));
 }
@@ -19933,16 +19947,17 @@ TEST(Apple9CompactIsa, GoldenMovZeroBitwiseAndInPlaceFma)
       EXPECT_EQ(packed.length, 10u);
    }
 
-   /* 5. 4B ZERO for MOV_IMM32(0) on r16..r63; 2B MOV_IMM_COMPACT kept on r0..r15. */
+   /* 5. Pack-time auto-compaction for MOV_IMM32: 2B on r0..r15 (0..127),
+    *    4B ZERO on r16..r63 (0), 8B mov_imm32 on r64..r95. */
    {
       uint8_t phys_lo[] = {11};
-      agx_apple9_vir_instr imm_compact = {
+      agx_apple9_vir_instr imm32_small = {
          .op = AGX_APPLE9_VIR_IMM,
-         .encoding = AGX_APPLE9_ENC_MOV_IMM_COMPACT,
+         .encoding = AGX_APPLE9_ENC_MOV_IMM32,
          .dest = 0,
-         .immediate = 0,
+         .immediate = 42,
       };
-      ASSERT_TRUE(agx_apple9_pack_vir_instruction(&imm_compact, phys_lo, &packed, &reason));
+      ASSERT_TRUE(agx_apple9_pack_vir_instruction(&imm32_small, phys_lo, &packed, &reason));
       EXPECT_EQ(packed.length, 2u);
 
       agx_apple9_vir_instr imm32_zero = {
@@ -20732,7 +20747,7 @@ TEST(Apple9CompactIsa, RegressionChecks)
       agx_apple9_vir_program p2;
       agx_apple9_vir_init(&p2);
       uint32_t one = agx_apple9_vir_emit(&p2, AGX_APPLE9_VIR_IMM,
-                                         AGX_APPLE9_ENC_MOV_IMM_COMPACT, NULL, 0, 1);
+                                         AGX_APPLE9_ENC_MOV_IMM32, NULL, 0, 1);
       ASSERT_TRUE(agx_apple9_vir_emit_side_effect(&p2, AGX_APPLE9_VIR_STORE_UNIFORM,
                                                   AGX_APPLE9_ENC_STORE_UNIFORM,
                                                   &one, 1, 9));
@@ -22755,9 +22770,9 @@ TEST(Apple9Packer, HardwareSrgbPackAndUnpackEncodingsF32AndF16)
       EXPECT_EQ(packed.bytes[6], 0x06u);
       EXPECT_EQ(packed.bytes[7], 0xdau);
 
-      /* Odd dst pair rejected for f32; mismatch with UNPACK_F16 rejected. */
+      /* Odd dst pair allowed for f32; mismatch with UNPACK_F16 rejected. */
       uint8_t odd_f32[] = {3, 4, 5};
-      EXPECT_FALSE(agx_apple9_pack_vir_instruction(&U, odd_f32, &packed, &reason));
+      EXPECT_TRUE(agx_apple9_pack_vir_instruction(&U, odd_f32, &packed, &reason));
       U.immediate |= AGX_APPLE9_UNPACK_F16;
       EXPECT_FALSE(agx_apple9_pack_vir_instruction(&U, phys_f32, &packed, &reason));
 
@@ -23849,5 +23864,268 @@ TEST(Apple9IsaUncap, WaveR2Commit1TextureImageBlockTilePubUncaps)
       EXPECT_TRUE(saw_fetch0_align2);
       agx_apple9_vir_finish(&p);
       ralloc_free(b.shader);
+   }
+}
+
+TEST(Apple9IsaUncap, WaveR2Commit2ScalarMoveSysAluMemUncaps)
+{
+   agx_apple9_packed_instruction packed = {};
+   const char *reason = nullptr;
+
+   /* 1. mov_imm32 r0..r95 (bit 19 = dst[6]) & mov_imm16 r0l..r95h. */
+   {
+      uint8_t bytes32[8] = {};
+      ASSERT_TRUE(agx_apple9_encode_literal32(bytes32, 95, 0xCAFE00FFu));
+      const uint8_t exp32[8] = {0xfc, 0xff, 0x4a, 0xca, 0x02, 0x00, 0xf0, 0x07};
+      EXPECT_EQ(memcmp(bytes32, exp32, 8), 0);
+      EXPECT_FALSE(agx_apple9_encode_literal32(bytes32, 96, 0xCAFE00FFu));
+
+      uint8_t bytes16[8] = {};
+      ASSERT_TRUE(agx_apple9_encode_literal16(bytes16, 95, true, 0xBEEFu));
+      const uint8_t exp16[8] = {0xf4, 0xef, 0x4e, 0x00, 0x1a, 0x0c, 0x05, 0x00};
+      EXPECT_EQ(memcmp(bytes16, exp16, 8), 0);
+      EXPECT_FALSE(agx_apple9_encode_literal16(bytes16, 96, true, 0));
+
+      /* Pack-time auto-compaction on AGX_APPLE9_VIR_IMM. */
+      agx_apple9_vir_instr imm = {};
+      imm.op = AGX_APPLE9_VIR_IMM;
+      imm.encoding = AGX_APPLE9_ENC_MOV_IMM32;
+      imm.dest = 0;
+      imm.dest_components = 1;
+
+      uint8_t p15[1] = {15};
+      imm.immediate = 0x7fu;
+      ASSERT_TRUE(agx_apple9_pack_vir_instruction(&imm, p15, &packed, &reason));
+      EXPECT_EQ(packed.length, 2u);
+
+      uint8_t p16[1] = {16};
+      imm.immediate = 0u;
+      ASSERT_TRUE(agx_apple9_pack_vir_instruction(&imm, p16, &packed, &reason));
+      EXPECT_EQ(packed.length, 4u);
+
+      uint8_t p95[1] = {95};
+      imm.immediate = 0xCAFE00FFu;
+      ASSERT_TRUE(agx_apple9_pack_vir_instruction(&imm, p95, &packed, &reason));
+      ASSERT_EQ(packed.length, 8u);
+      EXPECT_EQ(memcmp(packed.bytes, exp32, 8), 0);
+
+      uint8_t p96[1] = {96};
+      EXPECT_FALSE(agx_apple9_pack_vir_instruction(&imm, p96, &packed, &reason));
+   }
+
+   /* 2. uniform_move: 4B mov4 (<64) and 10B 0x0b (>=64, u0..u255 + DEP_MASK_45_61). */
+   {
+      agx_apple9_vir_instr umov = {};
+      umov.op = AGX_APPLE9_VIR_IOR_UNIFORM;
+      umov.encoding = AGX_APPLE9_ENC_UNIFORM_MOVE;
+      umov.dest = 0;
+      umov.dest_components = 1;
+
+      uint8_t p63[1] = {63};
+      umov.immediate = 255u;
+      ASSERT_TRUE(agx_apple9_pack_vir_instruction(&umov, p63, &packed, &reason))
+         << (reason ?: "");
+      EXPECT_EQ(packed.length, 4u);
+
+      uint8_t p95[1] = {95};
+      umov.immediate = 240u;
+      ASSERT_TRUE(agx_apple9_pack_vir_instruction(&umov, p95, &packed, &reason))
+         << (reason ?: "");
+      const uint8_t exp_r95_u240[10] = {0xfb, 0x61, 0x4f, 0x00, 0x82, 0x11, 0, 0, 0, 0};
+      ASSERT_EQ(packed.length, 10u);
+      EXPECT_EQ(memcmp(packed.bytes, exp_r95_u240, 10), 0);
+
+      uint8_t p64[1] = {64};
+      umov.immediate = 255u;
+      ASSERT_TRUE(agx_apple9_pack_vir_instruction(&umov, p64, &packed, &reason))
+         << (reason ?: "");
+      const uint8_t exp_r64_u255[10] = {0x0b, 0x7f, 0x0f, 0x00, 0x82, 0x11, 0, 0, 0, 0};
+      ASSERT_EQ(packed.length, 10u);
+      EXPECT_EQ(memcmp(packed.bytes, exp_r64_u255, 10), 0);
+
+      /* Scoreboard wait on 10B uniform_move encodes into bits 45..47 / 61..63. */
+      umov.scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_1;
+      ASSERT_TRUE(agx_apple9_pack_vir_instruction(&umov, p64, &packed, &reason))
+         << (reason ?: "");
+      ASSERT_EQ(packed.length, 10u);
+      EXPECT_EQ(packed.bytes[5] & 0x20u, 0x20u);
+   }
+
+   /* 3. get_draw_id, get_coverage, get_sr_zext16 promoted to 8B get_sr8 for r64..r95. */
+   {
+      uint8_t p95[1] = {95};
+      agx_apple9_vir_instr sr = {};
+      sr.op = AGX_APPLE9_VIR_GET_SR;
+      sr.dest = 0;
+      sr.dest_components = 1;
+      sr.producer_scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_1;
+
+      sr.encoding = AGX_APPLE9_ENC_GET_DRAW_ID;
+      sr.immediate = 0x10dd;
+      ASSERT_TRUE(agx_apple9_pack_vir_instruction(&sr, p95, &packed, &reason))
+         << (reason ?: "");
+      const uint8_t exp_draw[8] = {0xfc, 0xdd, 0x51, 0x06, 0x00, 0x00, 0x00, 0x10};
+      ASSERT_EQ(packed.length, 8u);
+      EXPECT_EQ(memcmp(packed.bytes, exp_draw, 8), 0);
+
+      sr.encoding = AGX_APPLE9_ENC_GET_COVERAGE;
+      sr.immediate = 0x10c2;
+      ASSERT_TRUE(agx_apple9_pack_vir_instruction(&sr, p95, &packed, &reason))
+         << (reason ?: "");
+      const uint8_t exp_cov[8] = {0xfc, 0xc2, 0x51, 0x06, 0x00, 0x00, 0x00, 0x10};
+      ASSERT_EQ(packed.length, 8u);
+      EXPECT_EQ(memcmp(packed.bytes, exp_cov, 8), 0);
+
+      uint8_t p80[1] = {80};
+      sr.encoding = AGX_APPLE9_ENC_GET_SR_ZEXT16;
+      sr.immediate = 0x98;
+      sr.producer_scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_NONE;
+      ASSERT_TRUE(agx_apple9_pack_vir_instruction(&sr, p80, &packed, &reason))
+         << (reason ?: "");
+      const uint8_t exp_zext_lo[8] = {0x04, 0x98, 0x51, 0x06, 0x00, 0x00, 0x00, 0x10};
+      const uint8_t exp_zext_hi[8] = {0x04, 0x80, 0x4e, 0x00, 0x00, 0x00, 0x00, 0x00};
+      ASSERT_EQ(packed.length, 16u);
+      EXPECT_EQ(memcmp(packed.bytes, exp_zext_lo, 8), 0);
+      EXPECT_EQ(memcmp(packed.bytes + 8, exp_zext_hi, 8), 0);
+   }
+
+   /* 4. float_to_half_zext & float_to_bfloat_zext r64..r95 via 8B mov_imm16 rNh, 0. */
+   {
+      uint8_t phys[2] = {95, 80};
+      uint8_t exp_zero_hi[8] = {};
+      ASSERT_TRUE(agx_apple9_encode_literal16(exp_zero_hi, 95, true, 0));
+
+      agx_apple9_vir_instr f2h = {};
+      f2h.op = AGX_APPLE9_VIR_F2F16;
+      f2h.encoding = AGX_APPLE9_ENC_FLOAT_TO_HALF_ZEXT;
+      f2h.dest = 0;
+      f2h.dest_components = 1;
+      f2h.nr_srcs = 1;
+      f2h.src[0] = 1;
+      ASSERT_TRUE(agx_apple9_pack_vir_instruction(&f2h, phys, &packed, &reason))
+         << (reason ?: "");
+      ASSERT_EQ(packed.length, 14u);
+      EXPECT_EQ(memcmp(packed.bytes + 6, exp_zero_hi, 8), 0);
+
+      agx_apple9_vir_instr f2bf = f2h;
+      f2bf.op = AGX_APPLE9_VIR_F2BF;
+      f2bf.encoding = AGX_APPLE9_ENC_FLOAT_TO_BFLOAT_ZEXT;
+      ASSERT_TRUE(agx_apple9_pack_vir_instruction(&f2bf, phys, &packed, &reason))
+         << (reason ?: "");
+      ASSERT_EQ(packed.length, 16u);
+      EXPECT_EQ(memcmp(packed.bytes + 8, exp_zero_hi, 8), 0);
+   }
+
+   /* 5. float2_project 8B r0..r95: b7 = s0[6] | (s1[6]<<2) | (dst[6]<<4). */
+   {
+      uint8_t phys[3] = {92, 80, 85};
+      agx_apple9_vir_instr proj = {};
+      proj.op = AGX_APPLE9_VIR_FMUL_PROJECT;
+      proj.encoding = AGX_APPLE9_ENC_FLOAT2_PROJECT;
+      proj.dest = 0;
+      proj.dest_components = 1;
+      proj.nr_srcs = 2;
+      proj.src[0] = 1;
+      proj.src[1] = 2;
+      proj.immediate = 1;
+      proj.live_after_mask = 3u;
+      ASSERT_TRUE(agx_apple9_pack_vir_instruction(&proj, phys, &packed, &reason))
+         << (reason ?: "");
+      const uint8_t exp_proj[8] = {0xc9, 0xa1, 0x67, 0xab, 0x00, 0x01, 0x00, 0x15};
+      ASSERT_EQ(packed.length, 8u);
+      EXPECT_EQ(memcmp(packed.bytes, exp_proj, 8), 0);
+   }
+
+   /* 6. float3_compact 6B ffma u0..u255 (u[6]=bit 20, u[7]=bit 38). */
+   {
+      uint8_t phys[3] = {10, 20, 30};
+      for (unsigned u : {64u, 128u, 200u, 255u}) {
+         agx_apple9_vir_instr fma = {};
+         fma.op = AGX_APPLE9_VIR_FMA;
+         fma.encoding = AGX_APPLE9_ENC_FLOAT3_COMPACT;
+         fma.dest = 0;
+         fma.dest_components = 1;
+         fma.nr_srcs = 2;
+         fma.src[0] = 1;
+         fma.src[1] = 2;
+         fma.alu_src_uniform_mask = 2u;
+         fma.alu_src_value[1] = u;
+         ASSERT_TRUE(agx_apple9_pack_vir_instruction(&fma, phys, &packed, &reason))
+            << (reason ?: "");
+         ASSERT_EQ(packed.length, 6u);
+         EXPECT_EQ((packed.bytes[2] >> 4) & 1u, (u >> 6) & 1u);
+         EXPECT_EQ((packed.bytes[4] >> 6) & 1u, (u >> 7) & 1u);
+         EXPECT_EQ((packed.bytes[3] >> 1) & 0x3fu, u & 0x3fu);
+      }
+   }
+
+   /* 7. int_mul_wide & unpack_norm odd 64-bit destination pairs. */
+   {
+      for (unsigned dst : {1u, 65u, 93u}) {
+         EXPECT_TRUE(agx_apple9_encoding_accepts_gpr(
+            AGX_APPLE9_ENC_INT_MUL_WIDE, AGX_APPLE9_OPERAND_DEST, dst, 64));
+         EXPECT_TRUE(agx_apple9_encoding_accepts_gpr(
+            AGX_APPLE9_ENC_UNPACK_NORM, AGX_APPLE9_OPERAND_DEST, dst, 64));
+
+         uint8_t phys[4] = {(uint8_t)dst, (uint8_t)(dst + 1), 10, 11};
+         agx_apple9_vir_instr mul = {};
+         mul.op = AGX_APPLE9_VIR_IMUL_WIDE;
+         mul.encoding = AGX_APPLE9_ENC_INT_MUL_WIDE;
+         mul.dest = 0;
+         mul.dest_components = 2;
+         mul.nr_srcs = 2;
+         mul.src[0] = 2;
+         mul.src[1] = 3;
+         mul.immediate = 1;
+         ASSERT_TRUE(agx_apple9_pack_vir_instruction(&mul, phys, &packed, &reason))
+            << (reason ?: "");
+         ASSERT_EQ(packed.length, 12u);
+         EXPECT_EQ(packed.bytes[3], (uint8_t)(dst << 1));
+
+         agx_apple9_vir_instr unp = {};
+         unp.op = AGX_APPLE9_VIR_UNPACK_NORM;
+         unp.encoding = AGX_APPLE9_ENC_UNPACK_NORM;
+         unp.dest = 0;
+         unp.dest_components = 2;
+         unp.nr_srcs = 1;
+         unp.src[0] = 2;
+         unp.immediate = AGX_APPLE9_UNPACK_UNORM16;
+         ASSERT_TRUE(agx_apple9_pack_vir_instruction(&unp, phys, &packed, &reason))
+            << (reason ?: "");
+         ASSERT_EQ(packed.length, 8u);
+         EXPECT_EQ(packed.bytes[3], (uint8_t)(dst << 1));
+      }
+   }
+
+   /* 8. interpolation_position odd & high-half SRC0 (bit 41 = hi). */
+   {
+      uint8_t phys[2] = {82, 65};
+      agx_apple9_vir_instr ip = {};
+      ip.op = AGX_APPLE9_VIR_INTERPOLATION_POSITION;
+      ip.encoding = AGX_APPLE9_ENC_INTERPOLATION_POSITION;
+      ip.dest = 0;
+      ip.dest_components = 1;
+      ip.nr_srcs = 1;
+      ip.src[0] = 1;
+      ip.src_half_mask = 1u;
+      ip.src_hi_mask = 1u;
+      ip.immediate = 1u;
+      ASSERT_TRUE(agx_apple9_pack_vir_instruction(&ip, phys, &packed, &reason))
+         << (reason ?: "");
+      const uint8_t exp_ip[8] = {0xaf, 0x04, 0x54, 0xa4, 0x03, 0x06, 0x0b, 0x03};
+      ASSERT_EQ(packed.length, 8u);
+      EXPECT_EQ(memcmp(packed.bytes, exp_ip, 8), 0);
+   }
+
+   /* 9. agx_apple9_encode_pointer_load r0..r95 + odd pairs. */
+   {
+      uint8_t ptr[14] = {};
+      EXPECT_TRUE(agx_apple9_encode_pointer_load(ptr, 65, 93, 4, 2));
+      EXPECT_EQ(ptr[3], (uint8_t)(65u << 1));
+      EXPECT_EQ(ptr[4], 93u);
+      EXPECT_TRUE(agx_apple9_encode_pointer_load(ptr, 92, 94, 4, 2));
+      EXPECT_FALSE(agx_apple9_encode_pointer_load(ptr, 93, 94, 4, 2));
+      EXPECT_FALSE(agx_apple9_encode_pointer_load(ptr, 64, 95, 4, 1));
+      EXPECT_FALSE(agx_apple9_encode_pointer_load(ptr, UINT_MAX, 0, 0, 1));
    }
 }

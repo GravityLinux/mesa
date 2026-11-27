@@ -109,7 +109,6 @@ class Operand:
     role: str
     files: tuple[str, ...]
     widths: tuple[str, ...]
-    min_index: int
     max_index: int
     uniform_max_index: int
     alignment_halves: int
@@ -147,28 +146,26 @@ def _operand(
     widths: str | tuple[str, ...] = W32,
     align: int = 2,
     flags: str | tuple[str, ...] = ALLOC,
-    min_idx: int = 0,
     umax: int = 0,
 ) -> Operand:
     return Operand(
         role=role, files=files, widths=_as_tuple(widths),
-        min_index=min_idx, max_index=max_idx, uniform_max_index=umax,
+        max_index=max_idx, uniform_max_index=umax,
         alignment_halves=align, flags=_as_tuple(flags),
     )
 
 
 def gpr(role: str, max_idx: int = GPR_COUNT - 1, *, widths: str | tuple[str, ...] = W32,
-        align: int = 2, flags: str | tuple[str, ...] = ALLOC, min_idx: int = 0) -> Operand:
+        align: int = 2, flags: str | tuple[str, ...] = ALLOC) -> Operand:
     """Ordinary GPR operand."""
     return _operand(role, (F_GPR,), max_idx, widths=widths, align=align,
-                    flags=flags, min_idx=min_idx)
+                    flags=flags)
 
 
 def gprs(*roles: str, max_idx: int = GPR_COUNT - 1, widths: str | tuple[str, ...] = W32,
-         align: int = 2, flags: str | tuple[str, ...] = ALLOC, min_idx: int = 0) -> tuple[Operand, ...]:
+         align: int = 2, flags: str | tuple[str, ...] = ALLOC) -> tuple[Operand, ...]:
     """Multiple identical GPR operands."""
-    return tuple(gpr(r, max_idx, widths=widths, align=align, flags=flags,
-                     min_idx=min_idx) for r in roles)
+    return tuple(gpr(r, max_idx, widths=widths, align=align, flags=flags) for r in roles)
 
 
 def src_gprs(count: int, *, start: int = 0, max_idx: int = GPR_COUNT - 1,
@@ -205,10 +202,10 @@ def gpr_imm(role: str, max_idx: int = GPR_COUNT - 1, *, widths: str | tuple[str,
 
 
 def uniform(role: str, max_idx: int = UNIFORM_COUNT - 1, *, widths: str | tuple[str, ...] = W32,
-            align: int = 2, flags: str | tuple[str, ...] = (), min_idx: int = 0) -> Operand:
+            align: int = 2, flags: str | tuple[str, ...] = ()) -> Operand:
     """Uniform-bank operand."""
     return _operand(role, (F_UNIFORM,), max_idx, widths=widths, align=align,
-                    flags=flags, min_idx=min_idx)
+                    flags=flags)
 
 
 def pub(role: str, max_idx: int = PUBLICATION_COUNT - 1, *, widths: str | tuple[str, ...] = W32,
@@ -311,14 +308,14 @@ _IMAGE_WRITE_OPS = (
 # Ordered identically to `enum agx_apple9_encoding` in agx_apple9_machine.h.
 ENCODINGS: tuple[Encoding, ...] = (
     # Moves and system registers.
-    enc("mov_imm_compact", 2, [gpr(DST, 15)]),
-    # Split 6-bit destination map (mode 2 reaches r0..r63).
-    enc("mov_imm32", 8, [gpr(DST, 63)]),
+    # Packs to 2B mov_imm2 (r0..r15, imm <= 0x7f), 4B mov4 zero (r16..r63, imm == 0),
+    # or 8B mov_imm32 (r0..r95, bit 19 = dst[6]).
+    enc("mov_imm32", 8, [gpr(DST)]),
     # Short SR forms split 6-bit dest across first nibble and bits 22..23.
     enc("get_sr", 4, [gpr(DST, 63)]),
     # Extended 8B SR form reaches r0..r95 and publishes to scoreboard slots 1..6.
     enc("get_sr_extended", 8, [gpr(DST)]),
-    enc("get_sr_zext16", 8, [gpr(DST, 63)]),
+    enc("get_sr_zext16", 8, [gpr(DST)]),
 
     # Bit unary, conversions, and format packing.
     enc("bit_unary", 8, [gpr(DST), reg_src(SRC0)], dep=DEP_MASK_12_17, retains=True),
@@ -326,10 +323,10 @@ ENCODINGS: tuple[Encoding, ...] = (
     enc("sint_to_float", 8, [gpr(DST), reg_src(SRC0)], dep=DEP_MASK_12_17, retains=True),
     enc("float_to_sint", 10, [gpr(DST), reg_src(SRC0)], dep=DEP_MASK_12_17, retains=True),
     enc("float_to_uint", 10, [gpr(DST), reg_src(SRC0)], dep=DEP_MASK_12_17, retains=True),
-    enc("float_to_half_zext", 10, [gpr(DST, 63), gpr(SRC0)], dep=DEP_IDX_45_47, retains=True),
+    enc("float_to_half_zext", 10, [gpr(DST), gpr(SRC0)], dep=DEP_IDX_45_47, retains=True),
     enc("pack_half_2x16", 12, gprs(DST, SRC0, SRC1), dep=DEP_IDX_45_47, retains=True,
         split_result=True),
-    enc("float_to_bfloat_zext", 12, [gpr(DST, 63), gpr(SRC0)], dep=DEP_MASK_45_61, retains=True),
+    enc("float_to_bfloat_zext", 12, [gpr(DST), gpr(SRC0)], dep=DEP_MASK_45_61, retains=True),
     enc("pack_bfloat_2x16", 16, gprs(DST, SRC0, SRC1), dep=DEP_MASK_45_61, retains=True,
         split_result=True),
     enc("pack_unorm_2x16", 10, gprs(DST, SRC0, SRC1), dep=DEP_MASK_12_17, retains=True,
@@ -340,7 +337,7 @@ ENCODINGS: tuple[Encoding, ...] = (
     enc("pack_format", 14, [gpr(DST), *src_gprs(4)], dep=DEP_MASK_12_17, retains=True),
     enc("pack_format_rgb", 14, [gpr(DST), *src_gprs(3)], dep=DEP_MASK_12_17, retains=True),
     enc("half_to_float", 6, gprs(DST, SRC0), dep=DEP_IDX_45_47, retains=True),
-    enc("unpack_norm", 8, [gpr(DST, 94, widths=W64, align=4), gpr(SRC0)],
+    enc("unpack_norm", 8, [gpr(DST, 94, widths=W64, align=2), gpr(SRC0)],
         dep=DEP_MASK_12_17, retains=True),
 
     # Half-precision float ALU and predicates.
@@ -368,7 +365,7 @@ ENCODINGS: tuple[Encoding, ...] = (
          reg_src(SRC1, widths=W16_32, align=1)],
         dep=DEP_IDX_45_47, retains=True, half_srcs=0x3, half_hi=0x3),
     enc("float2_base", 4, gprs(DST, SRC0, SRC1, max_idx=63), half_srcs=0x3),
-    enc("float2_project", 8, gprs(DST, SRC0, SRC1, max_idx=63, align=1)),
+    enc("float2_project", 8, gprs(DST, SRC0, SRC1, align=1)),
     enc("float2_modifier_extended", 8, _FLOAT2_EXT_OPS, dep=DEP_MASK_45_61, retains=True,
         half_srcs=0x3, half_hi=0x3),
     enc("float2_abs_extended", 10, _FLOAT2_EXT_OPS, dep=DEP_MASK_45_61, retains=True,
@@ -378,7 +375,7 @@ ENCODINGS: tuple[Encoding, ...] = (
     enc("float3_extended", 8, _FLOAT3_EXT_OPS, dep=DEP_IDX_61_63, retains=True,
         half_srcs=0x6, half_hi=0x4, wide_float_imm=0x4),
     enc("float3_compact", 6,
-        [gpr(DST, 63), gpr(SRC0, 63), imm_src(SRC1, 63, umax=63), gpr(SRC2, 63)],
+        [gpr(DST, 63), gpr(SRC0, 63), imm_src(SRC1, 63), gpr(SRC2, 63)],
         wide_float_imm=0x4),
     enc("float3_saturate_extended", 10, _FLOAT3_EXT_OPS, dep=DEP_MASK_61_77, retains=True,
         half_srcs=0x6, half_hi=0x4, wide_float_imm=0x4),
@@ -400,7 +397,7 @@ ENCODINGS: tuple[Encoding, ...] = (
         dep=DEP_MASK_12_17, retains=True, half_srcs=0x7, half_hi=0x7, half_sext=0x1,
         int_imms=True),
     enc("int_mul_wide", 12,
-        [gpr(DST, 94, widths=W64, align=4), reg_src(SRC0), imm_src(SRC1)],
+        [gpr(DST, 94, widths=W64, align=2), reg_src(SRC0), imm_src(SRC1)],
         dep=DEP_MASK_12_17, retains=True, int_imms=True),
     enc("minmax_compact", 6,
         [gpr(DST, widths=W16_32, align=1),
@@ -455,8 +452,8 @@ ENCODINGS: tuple[Encoding, ...] = (
     enc("break_mask_unwind", 6),
 
     # Fragment/graphics system values and publication exports.
-    enc("get_draw_id", 4, [gpr(DST, 63)], fixed_slot=1),
-    enc("get_coverage", 4, [gpr(DST, 63)], fixed_slot=1),
+    enc("get_draw_id", 4, [gpr(DST)], fixed_slot=1),
+    enc("get_coverage", 4, [gpr(DST)], fixed_slot=1),
     enc("float2_export", 8, [pub(DST), *gprs(SRC0, SRC1)], dep=DEP_MASK_45_61, retains=True),
 
     # Image writes and block image stores.
@@ -488,8 +485,8 @@ ENCODINGS: tuple[Encoding, ...] = (
     # Interpolation, varying/depth/coverage exports, and tilebuffer ops.
     # Sample-index input is overwritten; live values require a disposable copy.
     enc("interpolation_position", 8,
-        [gpr(DST), gpr(SRC0, align=4, flags=_ALLOC_CLOB)],
-        dep=DEP_MASK_12_17),
+        [gpr(DST), gpr(SRC0, widths=W16_32, align=1, flags=_ALLOC_CLOB)],
+        dep=DEP_MASK_12_17, half_srcs=0x1, half_hi=0x1),
     enc("iter_coord", 10, [gpr(DST), gpr(SRC0, align=1)]),
     enc("iter", 10, [gpr(DST)]),
     enc("iter_flat", 6, [gpr(DST, 93)]),
@@ -518,8 +515,8 @@ ENCODINGS: tuple[Encoding, ...] = (
     enc("device_load_pointer", 14,
         [gpr(DST, widths=W16_32_64, align=1), gpr(SRC1, 94), gpr(SRC2)],
         dep=DEP_MASK_12_17, retains=True),
-    # Four-byte uniform-to-GPR move; destination field reaches r63.
-    enc("uniform_move", 4, [gpr(DST, 63)],
+    # Uniform-to-GPR move: 4B mov4 for r0..r63, 10B 0x0b extended for r64..r95.
+    enc("uniform_move", 4, [gpr(DST)],
         dep=DEP_IDX_29_31),
     enc("device_store", 14, [gpr(INDEX), gpr(STORE_DATA, widths=W16_32_64, align=1)],
         dep=DEP_MASK_12_17, retains=True),
@@ -672,8 +669,8 @@ def validate_encodings(encodings: tuple[Encoding, ...]) -> None:
                 raise ValueError(f"{e.name}[{idx}]: invalid flags {op.flags!r}")
             if op.alignment_halves not in (1, 2, 4, 8, 16, 32):
                 raise ValueError(f"{e.name}[{idx}]: invalid alignment_halves {op.alignment_halves}")
-            if not (0 <= op.min_index <= op.max_index <= 0xFF):
-                raise ValueError(f"{e.name}[{idx}]: invalid index range [{op.min_index}, {op.max_index}]")
+            if not (0 <= op.max_index <= 0xFF):
+                raise ValueError(f"{e.name}[{idx}]: invalid max_index {op.max_index}")
             if not (0 <= op.uniform_max_index <= UNIFORM_COUNT - 1):
                 raise ValueError(f"{e.name}[{idx}]: invalid uniform_max_index {op.uniform_max_index}")
 
@@ -726,10 +723,8 @@ def _render_operand(op: Operand) -> str:
         f".role = {op.role}",
         f".files = {_or_expr(op.files, 'AGX_APPLE9_FILE_NONE')}",
         f".widths = {_or_expr(op.widths)}",
+        f".max_index = {op.max_index}",
     ]
-    if op.min_index:
-        fields.append(f".min_index = {op.min_index}")
-    fields.append(f".max_index = {op.max_index}")
     if op.uniform_max_index:
         fields.append(f".uniform_max_index = {op.uniform_max_index}")
     fields.append(f".alignment_halves = {op.alignment_halves}")
@@ -1229,7 +1224,8 @@ VIR_OPCODES: tuple[VirOpcode, ...] = (
         props=(P_OPT_BAR, P_CTRL, P_NO_DEST)),
 
     # Fragment interpolation, exports, and tilebuffer ops.
-    vir("INTERPOLATION_POSITION", K_FIXED, enc_name="interpolation_position", arity=1),
+    vir("INTERPOLATION_POSITION", K_FIXED, enc_name="interpolation_position", arity=1,
+        half=0x1, half_hi=0x1),
     vir("ITER", K_CUSTOM),
     vir("ITER_FLAT", K_FIXED, enc_name="iter_flat", arity=0),
     vir("VARY_STORE", K_FIXED, enc_name="vary_store", arity=1, props=P_NO_DEST),
@@ -2138,7 +2134,6 @@ class VirPackRule:
     check_no_dest: bool = False
     dest_comps: int | None = None
     dest_max: str | int | None = None
-    dest_even: bool = False
     dest_contig: bool = False
     src_max: str | int | tuple[str | int, ...] | None = None
     src_contig: tuple[tuple[int, int], ...] = ()
@@ -2189,6 +2184,8 @@ SCATTERED_LAYOUTS: tuple[ScatteredLayout, ...] = (
 # Standalone declarative bitfield layouts called from C packers.
 PACK_FORMATS: tuple[PackFormat, ...] = (
     _pfmt("mov_imm2", 2, {0: 0x0C}, _bf("dst", 4, 4), _bf("val", 8, 7)),
+    _pfmt("uniform_move10", 10, {0: 0x0B, 1: 0x01, 2: 0x07, 4: 0x82},
+          BF_DST_SCAT44, _sbf("uni", (9, 6), (19, 1), (40, 1))),
     _pfmt("get_sr4", 4, {0: 0x0C, 3: 0x06},
           BF_DST_SCAT_LO, _bf("selector", 8, 8), _bf("datapath", 16, 6), BF_SLOT0_29),
     _pfmt("get_sr8", 8, {0: 0x0C, 2: 0x01, 3: 0x06},
@@ -2372,7 +2369,8 @@ VIR_PACK_RULES: tuple[VirPackRule, ...] = (
                  _fb(48, 8, "s0"), _fb(64, 8, "live0 ? 0x08u : 0x20u")),
                 enc="AGX_APPLE9_ENC_ITER_COORD", nr_srcs=1, imm_max="AGX_APPLE9_MAX_VARYING_COMPONENTS + 3"),
     VirPackRule("INTERPOLATION_POSITION", 8, {0: 0xAF, 1: 0x04, 2: 0x54, 4: 0x03, 6: 0x0A, 7: 0x01},
-                (_fb(BF_DST_LIN, "dst"), _fb(BF_SRC0_LIN, "s0"), _fb(57, 1, "I->immediate")), imm_max=1),
+                (_fb(BF_DST_LIN, "dst"), _fb(41, 1, "!!(I->src_hi_mask & 1u)"),
+                 _fb(BF_SRC0_LIN, "s0"), _fb(57, 1, "I->immediate")), imm_max=1),
     VirPackRule("DERIVATIVE", 10, {0: 0x37, 1: 0x05, 2: 0x54, 4: 0x03, 6: 0x90, 7: 0x40},
                 (_fb(9, 1, "I->immediate"), _fb(BF_DST_LIN, "dst"), _fb(BF_SRC0_LIN, "s0"),
                  _fb(49, 1, "live0"), _fb(58, 1, "I->saturate")), imm_max=1),
@@ -2476,7 +2474,7 @@ VIR_PACK_RULES: tuple[VirPackRule, ...] = (
                 guard="!I->alu_src_uniform_mask && !I->alu_src_immediate_mask"),
     VirPackRule("UNPACK_NORM", 8, {0: 0x17, 1: 0x04, 2: 0x54, 6: 0x04, 7: 0x8A}, _UNPACK_FIELDS,
                 enc="AGX_APPLE9_ENC_UNPACK_NORM",
-                dest_comps=2, dest_max="AGX_APPLE9_GPR_COUNT - 1", dest_even=True, dest_contig=True,
+                dest_comps=2, dest_max="AGX_APPLE9_GPR_COUNT - 1", dest_contig=True,
                 guard=f"!(I->immediate & ~(0xffu | AGX_APPLE9_UNPACK_HIGH_HALF)) && {_UNPACK_MODE_OK}"),
     VirPackRule("UNPACK_NORM", 8, {0: 0x17, 1: 0x04, 2: 0x54, 6: 0x00, 7: 0x8A}, _UNPACK_FIELDS,
                 enc="AGX_APPLE9_ENC_UNPACK_NORM_F16", dest_comps=1,
@@ -2745,12 +2743,10 @@ def render_pack_header(opcodes: tuple[VirOpcode, ...]) -> str:
             joined = " ".join(expr for _, expr in rule.fields)
             if has_dest:
                 dmax = rule.dest_max if rule.dest_max is not None else "AGX_APPLE9_GPR_COUNT"
-                if str(dmax) != "256" or "dst" in joined or rule.dest_even or rule.dest_contig:
+                if str(dmax) != "256" or "dst" in joined or rule.dest_contig:
                     lines.append("         const unsigned dst = phys[I->dest];")
                 if str(dmax) != "256":
                     lines.append(f"         if (!(dst < ({dmax}))) break;")
-                if rule.dest_even:
-                    lines.append("         if (dst & 1u) break;")
                 if rule.dest_contig and rule.dest_comps:
                     for c in range(1, rule.dest_comps):
                         lines.append(f"         if (phys[I->dest + {c}] != dst + {c}) break;")

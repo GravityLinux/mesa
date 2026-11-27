@@ -276,17 +276,11 @@ uint32_t
 apple9_dag_imm(struct apple9_dag_lower *lower, uint32_t value)
 {
    /* Metal normally folds a scalar literal into the consuming ALU operand
-    * descriptor. For remaining materialized literals: 0 uses ENC_MOV_IMM32
-    * (r0..r63, no hard-low pressure; packs to 2B MOV_IMM_COMPACT on r0..r15
-    * and 4B ZERO on r16..r63), 1..127 uses 2B MOV_IMM_COMPACT, and >127 uses
-    * 8B MOV_IMM32. */
-   if (value == 0 || value > 0x7f)
-      return apple9_dag_emit(lower, AGX_APPLE9_VIR_IMM,
-                             AGX_APPLE9_ENC_MOV_IMM32, NULL, 0, value);
-
-   return apple9_dag_emit(lower, AGX_APPLE9_VIR_IMM,
-                                      AGX_APPLE9_ENC_MOV_IMM_COMPACT, NULL, 0,
-                                      value);
+    * descriptor. Remaining materialized literals use ENC_MOV_IMM32 (r0..r95)
+    * and auto-compact at pack time to 2B mov_imm2 (r0..r15, 0..127) or 4B
+    * mov4 zero (r16..r63, 0). */
+   return apple9_dag_emit(lower, AGX_APPLE9_VIR_IMM, AGX_APPLE9_ENC_MOV_IMM32,
+                          NULL, 0, value);
 }
 
 /* NIR caller and callee can share a VIR block but have different live lanes.

@@ -35,7 +35,6 @@ struct pcopy_state {
    uint8_t scratch_gpr;
    uint8_t scratch_gpr2;
    uint8_t max_temp_gpr;
-   uint8_t mov_imm_max_gpr;
    bool prefer_swap_2cycle;
 
    apple9_ra_pcopy_emit_fn emit;
@@ -171,7 +170,7 @@ emit_mov(struct pcopy_state *st, struct apple9_ra_loc dst,
 static bool
 emit_mov_imm(struct pcopy_state *st, unsigned dst_gpr, uint32_t imm)
 {
-   assert(dst_gpr < st->mov_imm_max_gpr);
+   assert(dst_gpr < AGX_APPLE9_GPR_COUNT);
    struct apple9_ra_pcopy_op op = {
       .kind = APPLE9_RA_PCOPY_MOV_IMM,
       .dst = apple9_ra_loc_gpr(dst_gpr),
@@ -196,10 +195,10 @@ static bool
 emit_single_copy(struct pcopy_state *st, const struct pcopy_entry *e)
 {
    if (e->src.kind == APPLE9_RA_LOC_IMM) {
-      if (e->dst.kind == APPLE9_RA_LOC_GPR && e->dst.value < st->mov_imm_max_gpr)
+      if (e->dst.kind == APPLE9_RA_LOC_GPR)
          return emit_mov_imm(st, e->dst.value, e->src.value);
 
-      unsigned tmp = find_temp_gpr(st, st->mov_imm_max_gpr, false);
+      unsigned tmp = find_temp_gpr(st, AGX_APPLE9_GPR_COUNT, false);
       if (tmp == AGX_APPLE9_PHYS_INVALID)
          return false;
       return emit_mov_imm(st, tmp, e->src.value) &&
@@ -218,12 +217,11 @@ emit_single_copy(struct pcopy_state *st, const struct pcopy_entry *e)
 }
 
 static bool
-needs_bridge_temp(const struct pcopy_state *st, const struct pcopy_entry *e)
+needs_bridge_temp(const struct pcopy_entry *e)
 {
    if (e->dst.kind == APPLE9_RA_LOC_MEM && e->src.kind == APPLE9_RA_LOC_MEM)
       return true;
-   if (e->src.kind == APPLE9_RA_LOC_IMM &&
-       (e->dst.kind == APPLE9_RA_LOC_MEM || e->dst.value >= st->mov_imm_max_gpr))
+   if (e->src.kind == APPLE9_RA_LOC_IMM && e->dst.kind == APPLE9_RA_LOC_MEM)
       return true;
    return false;
 }
@@ -272,18 +270,15 @@ drain_acyclic(struct pcopy_state *st, bool *ok)
          }
       }
 
-      /* Pass 2: unblocked bridge copies (MEM<-MEM, MEM<-IMM, GPR>=64<-IMM).
+      /* Pass 2: unblocked bridge copies (MEM<-MEM, MEM<-IMM).
        * Group all unblocked bridge copies sharing the same source (MEM slot or
        * immediate) so we load/materialize the source into `tmp` once and fan
        * out all stores without redundant SPILL_LOADs or WAR WAITs. */
       for (unsigned i = 0; i < st->nr_pending; ) {
          struct pcopy_entry *e = &st->pending[i];
-         if (needs_bridge_temp(st, e) && loc_use_count(st, e->dst) == 0) {
+         if (needs_bridge_temp(e) && loc_use_count(st, e->dst) == 0) {
             struct apple9_ra_loc src = e->src;
-            unsigned max_gpr = (src.kind == APPLE9_RA_LOC_IMM)
-                                  ? st->mov_imm_max_gpr
-                                  : AGX_APPLE9_GPR_COUNT;
-            unsigned tmp = find_temp_gpr(st, max_gpr, false);
+            unsigned tmp = find_temp_gpr(st, AGX_APPLE9_GPR_COUNT, false);
             if (tmp == AGX_APPLE9_PHYS_INVALID) {
                *ok = false;
                return false;
@@ -299,7 +294,7 @@ drain_acyclic(struct pcopy_state *st, bool *ok)
             bool drained_any = false;
             for (unsigned j = 0; j < st->nr_pending; ) {
                struct pcopy_entry *ej = &st->pending[j];
-               if (needs_bridge_temp(st, ej) && loc_equal(ej->src, src) &&
+               if (needs_bridge_temp(ej) && loc_equal(ej->src, src) &&
                    loc_use_count(st, ej->dst) == 0 &&
                    !(ej->dst.kind == APPLE9_RA_LOC_GPR && ej->dst.value == tmp)) {
                   struct pcopy_entry copy = *ej;
@@ -578,10 +573,6 @@ apple9_ra_lower_parallel_copies(const struct apple9_ra_copy *copies,
       .max_temp_gpr =
          (opts && opts->max_temp_gpr) ? MIN2(opts->max_temp_gpr, AGX_APPLE9_GPR_COUNT)
                                       : AGX_APPLE9_GPR_COUNT,
-      .mov_imm_max_gpr =
-         (opts && opts->mov_imm_max_gpr)
-            ? MIN2(opts->mov_imm_max_gpr, AGX_APPLE9_GPR_COUNT)
-            : 64u,
       .prefer_swap_2cycle = opts ? opts->prefer_swap_2cycle : false,
       .emit = emit,
       .emit_ctx = ctx,
@@ -743,11 +734,8 @@ emit_pcopy_op_to_vir(void *vctx, const struct apple9_ra_pcopy_op *op)
    case APPLE9_RA_PCOPY_MOV_IMM: {
       assert(op->dst.kind == APPLE9_RA_LOC_GPR &&
              op->src.kind == APPLE9_RA_LOC_IMM);
-      enum agx_apple9_encoding enc =
-         (op->dst.value < 16 && op->src.value < 0x80)
-            ? AGX_APPLE9_ENC_MOV_IMM_COMPACT
-            : AGX_APPLE9_ENC_MOV_IMM32;
-      ok = agx_apple9_vir_emit_side_effect(p, AGX_APPLE9_VIR_IMM, enc, NULL, 0,
+      ok = agx_apple9_vir_emit_side_effect(p, AGX_APPLE9_VIR_IMM,
+                                           AGX_APPLE9_ENC_MOV_IMM32, NULL, 0,
                                            op->src.value);
       if (ok) {
          ins = agx_apple9_block_last_instr(ctx->block);
@@ -856,7 +844,6 @@ default_phi_opts(const struct agx_apple9_vir_program *program,
       .scratch_gpr = AGX_APPLE9_PHYS_INVALID,
       .scratch_gpr2 = AGX_APPLE9_PHYS_INVALID,
       .max_temp_gpr = AGX_APPLE9_GPR_COUNT,
-      .mov_imm_max_gpr = 64u,
       .prefer_swap_2cycle = false,
    };
 
@@ -955,15 +942,15 @@ collect_phi_copies_for_succ(const struct agx_apple9_vir_program *program,
          return false;
 
       /* Lower known scalar literal phi sources directly as APPLE9_RA_LOC_IMM
-       * when compact (2B IMM for dst < 16 & imm <= 0x7f) or 4B ZERO (dst < 64
-       * & imm == 0), avoiding register-read WAR cycles and shrinking copies.
-       * Never convert dst >= 64 (would require a 2-op scratch bridge). */
+       * when compact (2B IMM for dst < 16 & imm <= 0x7f, 4B ZERO for dst < 64
+       * & imm == 0) or on r64..r95 (8B mov_imm32 vs 10B IOR copy), avoiding
+       * register-read WAR cycles and shrinking copies. */
       if (ssa_is_imm && src_v < ssa_imm_count && ssa_is_imm[src_v] &&
           cp.count == 1 && cp.dst.kind == APPLE9_RA_LOC_GPR &&
           cp.src.kind == APPLE9_RA_LOC_GPR && cp.dst.value != cp.src.value) {
          uint32_t imm = ssa_imm_val[src_v];
-         if ((cp.dst.value < 16u && imm <= 0x7fu) ||
-             (cp.dst.value < 64u && imm == 0u))
+         if (cp.dst.value >= 64u || (cp.dst.value < 16u && imm <= 0x7fu) ||
+             imm == 0u)
             cp.src = apple9_ra_loc_imm(imm);
       }
 

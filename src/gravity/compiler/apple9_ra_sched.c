@@ -498,7 +498,6 @@ static const struct agx_apple9_operand_constraint apple9_ra_table_index[2] = {
       .role = AGX_APPLE9_OPERAND_SRC4,
       .files = AGX_APPLE9_FILE_GPR,
       .widths = AGX_APPLE9_WIDTH_32,
-      .min_index = 0,
       .max_index = AGX_APPLE9_GPR_COUNT - 1,
       .alignment_halves = 2,
       .flags = AGX_APPLE9_OPERAND_ALLOCATABLE,
@@ -507,7 +506,6 @@ static const struct agx_apple9_operand_constraint apple9_ra_table_index[2] = {
       .role = AGX_APPLE9_OPERAND_SRC5,
       .files = AGX_APPLE9_FILE_GPR,
       .widths = AGX_APPLE9_WIDTH_32,
-      .min_index = 0,
       .max_index = AGX_APPLE9_GPR_COUNT - 1,
       .alignment_halves = 2,
       .flags = AGX_APPLE9_OPERAND_ALLOCATABLE,
@@ -609,7 +607,6 @@ apple9_ra_source_group(const struct agx_apple9_vir_instr *ins, unsigned source)
       apple9_ra_source_constraint(ins, source);
    g.constraint = sc;
 
-   unsigned min_gpr = sc ? sc->min_index : 0u;
    unsigned max_gpr = sc ? sc->max_index : (AGX_APPLE9_GPR_COUNT - 1u);
    unsigned align_gprs = sc ? MAX2(sc->alignment_halves, 2u) / 2u : 1u;
 
@@ -626,7 +623,6 @@ apple9_ra_source_group(const struct agx_apple9_vir_instr *ins, unsigned source)
    if (max_gpr + width > AGX_APPLE9_GPR_COUNT)
       max_gpr = AGX_APPLE9_GPR_COUNT - MIN2(width, AGX_APPLE9_GPR_COUNT);
 
-   g.min_gpr = (uint8_t)min_gpr;
    g.max_gpr = (uint8_t)max_gpr;
    g.align_gprs = (uint8_t)MAX2(align_gprs, 1u);
    g.clobber = sc && (sc->flags & AGX_APPLE9_OPERAND_CLOBBER);
@@ -660,7 +656,6 @@ apple9_ra_dest_group(const struct agx_apple9_vir_instr *ins)
          : agx_apple9_find_operand(ins->encoding, AGX_APPLE9_OPERAND_DEST);
    g.constraint = dc;
 
-   unsigned min_gpr = dc ? dc->min_index : 0u;
    unsigned max_gpr = dc ? dc->max_index : (AGX_APPLE9_GPR_COUNT - 1u);
    unsigned align_gprs = dc ? MAX2(dc->alignment_halves, 2u) / 2u : 1u;
 
@@ -675,7 +670,6 @@ apple9_ra_dest_group(const struct agx_apple9_vir_instr *ins)
    if (max_gpr + comps > AGX_APPLE9_GPR_COUNT)
       max_gpr = AGX_APPLE9_GPR_COUNT - MIN2(comps, AGX_APPLE9_GPR_COUNT);
 
-   g.min_gpr = (uint8_t)min_gpr;
    g.max_gpr = (uint8_t)max_gpr;
    g.align_gprs = (uint8_t)MAX2(align_gprs, 1u);
    /* Silicon-proven multi-component killed-source reuse (T08a / T06c):
@@ -772,7 +766,6 @@ struct vir_pressure_delta {
    int32_t all;
    int32_t peak_all;
    int32_t bank64;
-   int32_t bank16;
 };
 
 /* Optimal in-flight DEVICE_LOAD wave width measured on G16G (L1/L2/DRAM sweet
@@ -798,7 +791,6 @@ struct vir_sched_state {
    int32_t max_all_budget;
    int32_t cur_all;
    int32_t cur_64;
-   int32_t cur_16;
    enum apple9_ra_exec_pipe last_pipe;
    unsigned inflight_dev_loads;
    unsigned tex_mlp_cap;
@@ -893,7 +885,7 @@ calc_pressure_delta(const struct agx_apple9_vir_program *p,
                     const struct agx_apple9_vir_instr *ins,
                     const BITSET_WORD *live)
 {
-   struct vir_pressure_delta d = {0, 0, 0, 0};
+   struct vir_pressure_delta d = {0, 0, 0};
 
    if (ins->op == AGX_APPLE9_VIR_PHI ||
        ins->op == AGX_APPLE9_VIR_DEVICE_ATOMIC_RESULT)
@@ -909,8 +901,6 @@ calc_pressure_delta(const struct agx_apple9_vir_program *p,
             d.all -= 1;
             if (val_max_gpr[v] <= 63)
                d.bank64 -= 1;
-            if (val_max_gpr[v] <= 15)
-               d.bank16 -= 1;
          } else {
             dest_dead += 1;
          }
@@ -925,8 +915,6 @@ calc_pressure_delta(const struct agx_apple9_vir_program *p,
             d.all += 1;
             if (val_max_gpr[v] <= 63)
                d.bank64 += 1;
-            if (val_max_gpr[v] <= 15)
-               d.bank16 += 1;
          }
       }
       d.peak_all = MAX2(0, d.all);
@@ -951,8 +939,6 @@ calc_pressure_delta(const struct agx_apple9_vir_program *p,
          src_new += 1;
          if (val_max_gpr[v] <= 63)
             d.bank64 += 1;
-         if (val_max_gpr[v] <= 15)
-            d.bank16 += 1;
       }
    }
 
@@ -1173,7 +1159,7 @@ choose_vir_instr(struct vir_sched_state *s)
    unsigned best_dependency = 0;
    int32_t best_score = INT32_MAX;
    bool best_dual_issue = false;
-   struct vir_pressure_delta best_delta = {INT32_MAX, INT32_MAX, INT32_MAX, INT32_MAX};
+   struct vir_pressure_delta best_delta = {INT32_MAX, INT32_MAX, INT32_MAX};
 
    if (s->latency) {
       unsigned earliest = UINT_MAX;
@@ -1205,11 +1191,9 @@ choose_vir_instr(struct vir_sched_state *s)
       struct vir_pressure_delta delta = calc_pressure_delta(
          s->p, s->defs, s->pub_defs, s->val_max_gpr, n->instr, s->live);
 
-      /* Weight scarce r0..r15 and r0..r63 bank lifetimes when bank pressure
-       * approaches hardware limits so we close constrained ranges early. */
+      /* Weight scarce r0..r63 bank lifetimes when bank pressure approaches
+       * hardware limits so we close constrained ranges early. */
       int32_t score = delta.all;
-      if (s->cur_16 >= 12 || s->cur_16 + delta.bank16 > 16)
-         score += 4 * delta.bank16;
       if (s->cur_64 >= 56 || s->cur_64 + delta.bank64 > 64)
          score += 2 * delta.bank64;
 
@@ -1342,8 +1326,6 @@ choose_vir_instr(struct vir_sched_state *s)
             continue;
 
          int32_t score = delta.all;
-         if (s->cur_16 >= 12 || s->cur_16 + delta.bank16 > 16)
-            score += 4 * delta.bank16;
          if (s->cur_64 >= 56 || s->cur_64 + delta.bank64 > 64)
             score += 2 * delta.bank64;
 
@@ -1467,7 +1449,6 @@ struct vir_sched_result {
    unsigned count;
    int32_t max_all;
    int32_t max_64;
-   int32_t max_16;
    unsigned stalls;
    unsigned dual_issue;
    bool valid;
@@ -1483,7 +1464,7 @@ run_block_schedule_attempt(const struct agx_apple9_vir_program *p,
                            const BITSET_WORD *live_after_body,
                            struct u_sparse_bitset *live_after_sparse,
                            BITSET_WORD *work_live, size_t live_bytes,
-                           int32_t base_all, int32_t base_64, int32_t base_16,
+                           int32_t base_all, int32_t base_64,
                            bool latency, int32_t max_all_budget,
                            unsigned tex_mlp_cap, bool serialize_tex_pubs,
                            struct vir_sched_node **last_write,
@@ -1560,7 +1541,6 @@ run_block_schedule_attempt(const struct agx_apple9_vir_program *p,
       .max_all_budget = max_all_budget,
       .cur_all = base_all,
       .cur_64 = base_64,
-      .cur_16 = base_16,
       .last_pipe = APPLE9_RA_PIPE_NONE,
       .inflight_dev_loads = 0,
       .tex_mlp_cap = tex_mlp_cap ? tex_mlp_cap : APPLE9_TEX_SAMPLE_MLP_CAP,
@@ -1588,7 +1568,6 @@ run_block_schedule_attempt(const struct agx_apple9_vir_program *p,
 
    res.max_all = base_all;
    res.max_64 = base_64;
-   res.max_16 = base_16;
    unsigned nr = 0;
 
    if (latency && tail_uses_pred) {
@@ -1607,10 +1586,8 @@ run_block_schedule_attempt(const struct agx_apple9_vir_program *p,
       res.max_all = MAX2(res.max_all, s.cur_all + delta.peak_all);
       s.cur_all += delta.all;
       s.cur_64 += delta.bank64;
-      s.cur_16 += delta.bank16;
       res.max_all = MAX2(res.max_all, s.cur_all);
       res.max_64 = MAX2(res.max_64, s.cur_64);
-      res.max_16 = MAX2(res.max_16, s.cur_16);
 
       bool closed_dev_load = false;
       bool closed_tex_sample = false;
@@ -1701,24 +1678,17 @@ run_block_schedule_attempt(const struct agx_apple9_vir_program *p,
 }
 
 static bool
-pressure_strictly_better(int32_t new_all, int32_t new_64, int32_t new_16,
-                         int32_t orig_all, int32_t orig_64, int32_t orig_16)
+pressure_strictly_better(int32_t new_all, int32_t new_64,
+                         int32_t orig_all, int32_t orig_64)
 {
    if (new_all != orig_all)
       return new_all < orig_all;
-   if (new_16 != orig_16)
-      return new_16 < orig_16;
    return new_64 < orig_64;
 }
 
 static bool
-bank_limits_respected(int32_t new_64, int32_t new_16,
-                      int32_t orig_64, int32_t orig_16)
+bank_limits_respected(int32_t new_64, int32_t orig_64)
 {
-   if (orig_16 <= 16 && new_16 > 16)
-      return false;
-   if (orig_16 > 16 && new_16 > orig_16)
-      return false;
    if (orig_64 <= 64 && new_64 > 64)
       return false;
    if (orig_64 > 64 && new_64 > orig_64)
@@ -2354,7 +2324,7 @@ apple9_ra_pressure_schedule_opts(struct agx_apple9_vir_program *p,
        * backwards across the pinned tail from block live_out. */
       struct u_sparse_bitset live_after_sparse_storage;
       struct u_sparse_bitset *live_after_sparse = NULL;
-      int32_t base_all = 0, base_64 = 0, base_16 = 0;
+      int32_t base_all = 0, base_64 = 0;
       if (sparse_clear) {
          if (unlikely(!apple9_ra_sparse_bitset_init_checked(
                 &live_after_sparse_storage, p->value_count, blk_ctx))) {
@@ -2399,8 +2369,6 @@ apple9_ra_pressure_schedule_opts(struct agx_apple9_vir_program *p,
             base_all++;
             if (val_max_gpr[v] <= 63)
                base_64++;
-            if (val_max_gpr[v] <= 15)
-               base_16++;
          }
       } else {
          flat_bitset_unpack_sparse(live_after_body, live_words,
@@ -2422,16 +2390,14 @@ apple9_ra_pressure_schedule_opts(struct agx_apple9_vir_program *p,
                base_all++;
                if (val_max_gpr[v] <= 63)
                   base_64++;
-               if (val_max_gpr[v] <= 15)
-                  base_16++;
             }
          }
          memcpy(work_live, live_after_body, live_bytes);
       }
 
       /* Measure original peak pressure across the schedulable body. */
-      int32_t cur_all = base_all, cur_64 = base_64, cur_16 = base_16;
-      int32_t orig_all = base_all, orig_64 = base_64, orig_16 = base_16;
+      int32_t cur_all = base_all, cur_64 = base_64;
+      int32_t orig_all = base_all, orig_64 = base_64;
       struct agx_apple9_vir_instr *last_body =
          first_tail ? agx_apple9_instr_prev(first_tail)
                     : agx_apple9_block_last_instr(blk);
@@ -2442,10 +2408,8 @@ apple9_ra_pressure_schedule_opts(struct agx_apple9_vir_program *p,
          orig_all = MAX2(orig_all, cur_all + delta.peak_all);
          cur_all += delta.all;
          cur_64 += delta.bank64;
-         cur_16 += delta.bank16;
          orig_all = MAX2(orig_all, cur_all);
          orig_64 = MAX2(orig_64, cur_64);
-         orig_16 = MAX2(orig_16, cur_16);
          apple9_ra_liveness_step_instr(p, defs, pub_defs, work_live, B, false,
                                        NULL);
          if (B == first_body)
@@ -2487,13 +2451,12 @@ apple9_ra_pressure_schedule_opts(struct agx_apple9_vir_program *p,
             pres = run_block_schedule_attempt(
                p, defs, pub_defs, val_max_gpr, first_body, first_tail,
                live_after_body, live_after_sparse, work_live, live_bytes,
-               base_all, base_64, base_16, false, INT32_MAX, 0, orig_all <= 84,
+               base_all, base_64, false, INT32_MAX, 0, orig_all <= 84,
                last_write, pres_ctx, NULL, NULL);
             if (pres.valid &&
-                bank_limits_respected(pres.max_64, pres.max_16, orig_64,
-                                      orig_16) &&
-                pressure_strictly_better(pres.max_all, pres.max_64, pres.max_16,
-                                         orig_all, orig_64, orig_16)) {
+                bank_limits_respected(pres.max_64, orig_64) &&
+                pressure_strictly_better(pres.max_all, pres.max_64,
+                                         orig_all, orig_64)) {
                unsigned pres_occ =
                   agx_occupancy_for_register_count(
                      2u * MIN2(MAX2((unsigned)MAX2(pres.max_all, 1), 1u),
@@ -2581,7 +2544,7 @@ apple9_ra_pressure_schedule_opts(struct agx_apple9_vir_program *p,
          struct vir_sched_result lat = run_block_schedule_attempt(
             p, defs, pub_defs, val_max_gpr, first_body, first_tail,
             live_after_body, live_after_sparse, work_live, live_bytes,
-            base_all, base_64, base_16, true, lat_limit,
+            base_all, base_64, true, lat_limit,
             APPLE9_TEX_SAMPLE_MLP_CAP, false, last_write, lat_ctx,
             &orig_stalls, &orig_dual_issue);
 
@@ -2599,7 +2562,7 @@ apple9_ra_pressure_schedule_opts(struct agx_apple9_vir_program *p,
                struct vir_sched_result retry = run_block_schedule_attempt(
                   p, defs, pub_defs, val_max_gpr, first_body, first_tail,
                   live_after_body, live_after_sparse, work_live, live_bytes,
-                  base_all, base_64, base_16, true, retry_budget, caps[r],
+                  base_all, base_64, true, retry_budget, caps[r],
                   false, last_write, retry_ctx, NULL, NULL);
                if (retry.valid && retry.max_all <= lat_limit) {
                   ralloc_free(lat_ctx);
@@ -2617,8 +2580,7 @@ apple9_ra_pressure_schedule_opts(struct agx_apple9_vir_program *p,
                cfg->rejected_pressure_increase = MAX2(
                   cfg->rejected_pressure_increase,
                   (unsigned)MAX2(lat.max_all - min_all, 0));
-            } else if (bank_limits_respected(lat.max_64, lat.max_16, orig_64,
-                                             orig_16)) {
+            } else if (bank_limits_respected(lat.max_64, orig_64)) {
                const bool crossed_sub45_tier =
                   crossed_tier_for_mlp && tier_gprs <= 44u &&
                   lat.max_all > (int32_t)tier_gprs;
@@ -2637,10 +2599,8 @@ apple9_ra_pressure_schedule_opts(struct agx_apple9_vir_program *p,
                      enough_stall_gain ||
                      (!crossed_sub45_tier && lat.stalls == orig_stalls &&
                       (pressure_strictly_better(lat.max_all, lat.max_64,
-                                                lat.max_16, orig_all, orig_64,
-                                                orig_16) ||
+                                                orig_all, orig_64) ||
                        (lat.max_all <= orig_all && lat.max_64 <= orig_64 &&
-                        lat.max_16 <= orig_16 &&
                         lat.dual_issue > orig_dual_issue)));
                }
             }
@@ -2670,13 +2630,13 @@ apple9_ra_pressure_schedule_opts(struct agx_apple9_vir_program *p,
       struct vir_sched_result pres = run_block_schedule_attempt(
          p, defs, pub_defs, val_max_gpr, first_body, first_tail,
          live_after_body, live_after_sparse, work_live, live_bytes,
-         base_all, base_64, base_16, false, INT32_MAX, 0, orig_all <= 84,
+         base_all, base_64, false, INT32_MAX, 0, orig_all <= 84,
          last_write, pres_ctx, NULL, NULL);
 
       if (pres.valid &&
-          bank_limits_respected(pres.max_64, pres.max_16, orig_64, orig_16) &&
-          pressure_strictly_better(pres.max_all, pres.max_64, pres.max_16,
-                                   orig_all, orig_64, orig_16)) {
+          bank_limits_respected(pres.max_64, orig_64) &&
+          pressure_strictly_better(pres.max_all, pres.max_64,
+                                   orig_all, orig_64)) {
          any_reordered |= apply_vir_schedule(p, blk, last_entry, pres.order,
                                              pres.count, defs, pub_defs,
                                              &liveness, work_live, live_words,

@@ -47,7 +47,7 @@ static uint32_t
 emit_imm_compact(agx_apple9_vir_program *p, uint32_t val)
 {
    return agx_apple9_vir_emit(p, AGX_APPLE9_VIR_IMM,
-                              AGX_APPLE9_ENC_MOV_IMM_COMPACT, nullptr, 0, val);
+                              AGX_APPLE9_ENC_MOV_IMM32, nullptr, 0, val);
 }
 
 static uint32_t

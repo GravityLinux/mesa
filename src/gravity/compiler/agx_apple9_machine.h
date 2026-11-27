@@ -72,8 +72,7 @@ struct agx_apple9_operand_constraint {
    uint8_t files;
    uint8_t widths;
 
-   /* Inclusive index range in the selected file; 0xff when not applicable. */
-   uint8_t min_index;
+   /* Inclusive max index in the selected file; 0xff when not applicable. */
    uint8_t max_index;
    /* Independent uniform limit for operands admitting more than one file. */
    uint8_t uniform_max_index;
@@ -93,7 +92,6 @@ struct agx_apple9_operand_constraint {
  * against AGX_APPLE9_ENC_COUNT at compile time and enum order in unit tests).
  */
 enum agx_apple9_encoding {
-   AGX_APPLE9_ENC_MOV_IMM_COMPACT,
    AGX_APPLE9_ENC_MOV_IMM32,
    AGX_APPLE9_ENC_GET_SR,
    AGX_APPLE9_ENC_GET_SR_EXTENDED,

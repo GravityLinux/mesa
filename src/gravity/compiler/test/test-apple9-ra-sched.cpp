@@ -934,11 +934,11 @@ TEST(Apple9RaPressureSchedule, RespectsLowBankR0R15ConstrainedLifetimes)
 
    uint32_t idx = agx_apple9_vir_input(&p, 0);
 
-   /* Emit 18 r0..r15-constrained MOV_IMM_COMPACT values up front, exceeding the
-    * 16-register low bank if all kept live simultaneously! */
+   /* Emit 18 MOV_IMM32 values up front so pressure scheduling sinks them near
+    * their uses instead of keeping all 18 live simultaneously. */
    std::vector<uint32_t> low_vals;
    for (unsigned i = 0; i < 18; ++i) {
-      uint32_t v = emit_imm(&p, i + 1, AGX_APPLE9_ENC_MOV_IMM_COMPACT);
+      uint32_t v = emit_imm(&p, i + 1, AGX_APPLE9_ENC_MOV_IMM32);
       low_vals.push_back(v);
    }
 
@@ -1418,7 +1418,7 @@ TEST(Apple9RaPressureSchedule, CrossBlockRematPreservesPhiOperands)
       agx_apple9_last_instr(&p)->alu_src_value[1] = k + 1;
       derived.push_back(v);
    }
-   uint32_t phi_zero = emit_imm(&p, 0, AGX_APPLE9_ENC_MOV_IMM_COMPACT);
+   uint32_t phi_zero = emit_imm(&p, 0, AGX_APPLE9_ENC_MOV_IMM32);
 
    agx_apple9_block_begin(&p, b1);
    uint32_t left = base;
@@ -1426,7 +1426,7 @@ TEST(Apple9RaPressureSchedule, CrossBlockRematPreservesPhiOperands)
       left = emit_iadd(&p, left, v);
 
    agx_apple9_block_begin(&p, b2);
-   uint32_t right = emit_imm(&p, 7, AGX_APPLE9_ENC_MOV_IMM_COMPACT);
+   uint32_t right = emit_imm(&p, 7, AGX_APPLE9_ENC_MOV_IMM32);
 
    agx_apple9_block_begin(&p, b3);
    uint32_t merged = agx_apple9_vir_emit_phi_canonical(&p, b3, 2);

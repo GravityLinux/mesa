@@ -24,7 +24,6 @@ struct PcopySim {
    std::array<uint32_t, AGX_APPLE9_GPR_COUNT> gpr;
    std::vector<uint32_t> mem;
    std::vector<apple9_ra_pcopy_op> ops;
-   unsigned mov_imm_max_gpr = 64;
 
    explicit PcopySim(unsigned mem_slots = 64) : mem(mem_slots)
    {
@@ -68,7 +67,7 @@ struct PcopySim {
       case APPLE9_RA_PCOPY_MOV_IMM:
          EXPECT_EQ(op->dst.kind, APPLE9_RA_LOC_GPR);
          EXPECT_EQ(op->src.kind, APPLE9_RA_LOC_IMM);
-         EXPECT_LT(op->dst.value, self->mov_imm_max_gpr);
+         EXPECT_LT(op->dst.value, AGX_APPLE9_GPR_COUNT);
          self->gpr[op->dst.value] = op->src.value;
          return true;
 
@@ -96,7 +95,6 @@ make_opts(uint64_t live_lo = 0, uint64_t live_hi = 0,
    opts.scratch_gpr = scratch0;
    opts.scratch_gpr2 = scratch1;
    opts.max_temp_gpr = AGX_APPLE9_GPR_COUNT;
-   opts.mov_imm_max_gpr = 64;
    return opts;
 }
 
@@ -115,7 +113,6 @@ verify_parallel_copy(const std::vector<apple9_ra_copy> &copies,
                      std::vector<apple9_ra_pcopy_op> *ops_out = nullptr)
 {
    PcopySim sim(mem_slots);
-   sim.mov_imm_max_gpr = opts.mov_imm_max_gpr ? opts.mov_imm_max_gpr : 64;
 
    const auto init_gpr = sim.gpr;
    const auto init_mem = sim.mem;
@@ -1081,16 +1078,17 @@ TEST_F(Apple9RaPcopyTest, ValidatePostRaCatchesEncodingRangeViolations)
 {
    agx_apple9_block *b0 = agx_apple9_block_create(&p);
    agx_apple9_block_begin(&p, b0);
-   uint32_t v_low = emit_imm(5, AGX_APPLE9_ENC_MOV_IMM_COMPACT); /* r0..r15 */
-   uint32_t v_mid = emit_imm(0x12345, AGX_APPLE9_ENC_MOV_IMM32); /* r0..r63 */
-   /* PRIVATE_LOAD: BOTH dest and src0 restricted to r0..r63 */
+   uint32_t v_sr = agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_GET_SR,
+                                       AGX_APPLE9_ENC_GET_SR, nullptr, 0, 0x10a0);
+   uint32_t v_mid = emit_imm(0x12345, AGX_APPLE9_ENC_MOV_IMM32); /* r0..r95 */
+   /* PRIVATE_LOAD: dest and src0 reach r0..r95 */
    uint32_t v_pload = a9_emit_local_load(&p, true, v_mid, 0, 1, 32);
-   uint32_t v_hi = emit_iadd(v_low, v_pload); /* r0..r95 */
+   uint32_t v_hi = emit_iadd(v_sr, v_pload); /* r0..r95 */
    cfg_set_active(&p, {b0});
 
    std::vector<uint8_t> gpr(p.value_count, 0);
-   gpr[v_low] = 10;
-   gpr[v_mid] = 50;
+   gpr[v_sr] = 10;
+   gpr[v_mid] = 80;
    gpr[v_pload] = 63;
    gpr[v_hi] = 95;
 
@@ -1099,19 +1097,19 @@ TEST_F(Apple9RaPcopyTest, ValidatePostRaCatchesEncodingRangeViolations)
    apple9_ra_validate_error err = {};
    ASSERT_TRUE(apple9_ra_validate_post_ra(&p, &assign, &err)) << err.message;
 
-   /* 1. Hard-low r0..r15 violation: r16 on MOV_IMM_COMPACT */
-   gpr[v_low] = 16;
+   /* 1. r0..r63 violation: r64 on 4B GET_SR */
+   gpr[v_sr] = 64;
    EXPECT_FALSE(apple9_ra_validate_post_ra(&p, &assign, &err));
    EXPECT_NE(std::string(err.message).find("outside allowed"), std::string::npos)
       << err.message;
-   gpr[v_low] = 10;
+   gpr[v_sr] = 10;
 
-   /* 2. r0..r63 violation: r64 on MOV_IMM32 */
-   gpr[v_mid] = 64;
+   /* 2. MOV_IMM32 reaches r64..r95 and rejects r96 */
+   gpr[v_mid] = 95;
+   EXPECT_TRUE(apple9_ra_validate_post_ra(&p, &assign, &err)) << err.message;
+   gpr[v_mid] = 96;
    EXPECT_FALSE(apple9_ra_validate_post_ra(&p, &assign, &err));
-   EXPECT_NE(std::string(err.message).find("outside allowed"), std::string::npos)
-      << err.message;
-   gpr[v_mid] = 50;
+   gpr[v_mid] = 80;
 
    /* 3. PRIVATE_LOAD dest reaches r64..r95 and rejects r96. */
    gpr[v_pload] = 64;
@@ -1548,23 +1546,24 @@ TEST_F(Apple9RaPcopyTest, PhiEdgeCompactImmediateLoweringAndValidator)
    auto opts = make_opts(0, 0, 1, 2);
    ASSERT_TRUE(apple9_ra_lower_all_phi_edges(&p, &assign, &opts, false));
 
-   unsigned imm_compact = 0, imm_zero = 0, hi_mov = 0;
+   unsigned imm_compact = 0, imm_zero = 0, hi_imm = 0;
    for (agx_apple9_vir_instr *ins = agx_apple9_block_first_instr(b2); ins;
         ins = agx_apple9_instr_next(ins)) {
       if (ins->op == AGX_APPLE9_VIR_IMM &&
-          ins->encoding == AGX_APPLE9_ENC_MOV_IMM_COMPACT && ins->dest == 5u &&
+          ins->encoding == AGX_APPLE9_ENC_MOV_IMM32 && ins->dest == 5u &&
           ins->immediate == 7u)
          imm_compact++;
       if (ins->op == AGX_APPLE9_VIR_IMM &&
           ins->encoding == AGX_APPLE9_ENC_MOV_IMM32 && ins->dest == 20u &&
           ins->immediate == 0u)
          imm_zero++;
-      if (ins->op == AGX_APPLE9_VIR_MOV && ins->dest == 70u)
-         hi_mov++;
+      if (ins->op == AGX_APPLE9_VIR_IMM &&
+          ins->encoding == AGX_APPLE9_ENC_MOV_IMM32 && ins->dest == 70u)
+         hi_imm++;
    }
    EXPECT_EQ(imm_compact, 1u);
    EXPECT_EQ(imm_zero, 1u);
-   EXPECT_EQ(hi_mov, 1u);
+   EXPECT_EQ(hi_imm, 1u);
 
    assign.phis_lowered = true;
    apple9_ra_validate_error err = {};

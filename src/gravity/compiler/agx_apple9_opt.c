@@ -170,8 +170,7 @@ fold_integer(struct agx_apple9_vir_instr *I, const bool *constant,
    }
 
    I->op = AGX_APPLE9_VIR_IMM;
-   I->encoding = (value == 0 || value > 0x7f) ? AGX_APPLE9_ENC_MOV_IMM32
-                                              : AGX_APPLE9_ENC_MOV_IMM_COMPACT;
+   I->encoding = AGX_APPLE9_ENC_MOV_IMM32;
    I->nr_srcs = 0;
    I->immediate = value;
    return true;

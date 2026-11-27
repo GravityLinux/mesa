@@ -8,23 +8,46 @@
 #include <stdint.h>
 #include <string.h>
 
-/* Native mode 2 materializes an arbitrary 32-bit value into r0..r63.
+/* Native mode 2 materializes an arbitrary 32-bit value into r0..r95.
  * Shared by ordinary compiler lowering and stage ABI setup.
  * Destination bits 0..3 occupy byte 0's high nibble; bits 4..5 occupy
- * byte 2 bits 6..7. Byte 2 bit 5 is a separate native modifier, not a
- * destination extension; this scalar form leaves it clear. */
+ * byte 2 bits 6..7; bit 6 occupies byte 2 bit 3 (bit 19). */
 static inline bool
 agx_apple9_encode_literal32(uint8_t out[8], unsigned dst, uint32_t value)
 {
-   /* Six destination bits. Setting bit 60 as a seventh hung the GPU, and
-    * native Metal never materializes a long immediate above r63. */
-   if (dst >= 64)
+   if (dst >= 96)
       return false;
    const uint8_t bytes[8] = {
-      (uint8_t)(((dst & 0xf) << 4) | 0x0c), (uint8_t)(0x80 | (value & 0x7f)),
-      (uint8_t)(((dst >> 4) << 6) | 0x02),  (uint8_t)((value >> 24) & 0xfe),
-      (uint8_t)((value >> 6) & 0x1e),       (uint8_t)((value >> 9) & 0x0c),
-      (uint8_t)((value >> 13) & 0xff),      (uint8_t)((value >> 21) & 0x0f),
+      (uint8_t)(((dst & 0xf) << 4) | 0x0c),
+      (uint8_t)(0x80 | (value & 0x7f)),
+      (uint8_t)((((dst >> 4) & 3) << 6) | (((dst >> 6) & 1) << 3) | 0x02),
+      (uint8_t)((value >> 24) & 0xfe),
+      (uint8_t)((value >> 6) & 0x1e),
+      (uint8_t)((value >> 9) & 0x0c),
+      (uint8_t)((value >> 13) & 0xff),
+      (uint8_t)((value >> 21) & 0x0f),
+   };
+   memcpy(out, bytes, sizeof(bytes));
+   return true;
+}
+
+/* Native 8-byte 16-bit literal into r0l..r95h (preserving sibling half). */
+static inline bool
+agx_apple9_encode_literal16(uint8_t out[8], unsigned dst, bool hi_half,
+                            uint16_t value)
+{
+   if (dst >= 96)
+      return false;
+   const uint8_t bytes[8] = {
+      (uint8_t)(((dst & 0xf) << 4) | 0x04),
+      (uint8_t)(0x80 | (value & 0x7f)),
+      (uint8_t)((((dst >> 4) & 3) << 6) | (((dst >> 6) & 1) << 3) |
+                ((unsigned)hi_half << 2) | 0x02),
+      0x00,
+      (uint8_t)((value >> 6) & 0x1e),
+      (uint8_t)((value >> 9) & 0x0c),
+      (uint8_t)((value >> 13) & 0x07),
+      0x00,
    };
    memcpy(out, bytes, sizeof(bytes));
    return true;
@@ -37,8 +60,8 @@ static inline bool
 agx_apple9_encode_pointer_load(uint8_t out[14], unsigned dst,
                               unsigned base, unsigned offset, unsigned count)
 {
-   if ((count != 1 && count != 2) || dst >= 64 || dst + 2 * count > 64 ||
-       base >= 63 || offset > 255)
+   if ((count != 1 && count != 2) || dst > 96u - 2u * count ||
+       base > 94 || offset > 255)
       return false;
    const uint8_t bytes[14] = {
       0x67, 0, 0x54, (uint8_t)(dst << 1), (uint8_t)base, 0, 0, 0,

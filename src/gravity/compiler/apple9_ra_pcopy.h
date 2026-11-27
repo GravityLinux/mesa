@@ -69,7 +69,7 @@ struct apple9_ra_copy {
 
 enum apple9_ra_pcopy_op_kind {
    APPLE9_RA_PCOPY_MOV,     /* GPR<-GPR, GPR<-MEM, or MEM<-GPR (never MEM<-MEM) */
-   APPLE9_RA_PCOPY_MOV_IMM, /* GPR (< mov_imm_max_gpr) <- 32-bit immediate */
+   APPLE9_RA_PCOPY_MOV_IMM, /* GPR (r0..r95) <- 32-bit immediate */
    APPLE9_RA_PCOPY_SWAP,    /* GPR <-> GPR (zero-temp cycle resolution) */
 };
 
@@ -90,9 +90,6 @@ struct apple9_ra_pcopy_opts {
    /* Exclusive upper bound for hunting free temp GPRs (0 defaults to 96;
     * set live_gprs to all-ones to forbid free temp hunting). */
    uint8_t max_temp_gpr;
-   /* Exclusive upper bound on GPRs directly encodable by MOV_IMM
-    * (0 defaults to 64, matching Apple9 MOV_IMM32 r0..r63). */
-   uint8_t mov_imm_max_gpr;
    /* Prefer VIR_SWAP over temp-assisted MOVs for 2-element GPR cycles even
     * when a free temp GPR is available. */
    bool prefer_swap_2cycle;

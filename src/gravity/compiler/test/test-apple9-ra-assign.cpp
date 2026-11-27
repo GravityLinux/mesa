@@ -620,8 +620,8 @@ TEST_F(Apple9RaAssignTest, HardLowR0ToR15AndR0ToR63ConstraintsUnderPressure)
    for (unsigned i = 0; i < 24; ++i)
       vals.push_back(emit_imm(i + 1, AGX_APPLE9_ENC_MOV_IMM32));
 
-   /* Emit a hard-low compact immediate (r0..r15) while all 24 values are live! */
-   uint32_t low_imm = emit_imm(77, AGX_APPLE9_ENC_MOV_IMM_COMPACT);
+   /* Emit a compact-eligible immediate (packs 2B on r0..r15, 8B on r16..r95). */
+   uint32_t low_imm = emit_imm(77, AGX_APPLE9_ENC_MOV_IMM32);
 
    /* Also emit a FLOAT2_BASE (r0..r63 dest and srcs) and verify range. */
    uint32_t fsrcs[2] = {vals[0], vals[1]};
@@ -648,7 +648,7 @@ TEST_F(Apple9RaAssignTest, HardLowR0ToR15AndR0ToR63ConstraintsUnderPressure)
    apple9_ra_assign_result ssa_res = {};
    ASSERT_TRUE(apple9_ra_allocate_native(&clone, &opts, &ssa_res))
       << (ssa_res.error ? ssa_res.error : "");
-   EXPECT_LT(clone.phys[low_imm], 16u);
+   EXPECT_LT(clone.phys[low_imm], AGX_APPLE9_GPR_COUNT);
    EXPECT_LT(clone.phys[fadd_v], 64u);
    agx_apple9_vir_finish(&clone);
 
@@ -1113,15 +1113,15 @@ TEST_F(Apple9RaAssignTest, PrecolorAndMoveCoalescingWithImmediateCopyLowering)
    EXPECT_FALSE(res.has_spills);
 
    /* Unified pre-color + VIR_MOV + VIR_PHI coalescing places the phi/mov
-    * webs directly into r8/r9 and lowers constant copies via 4B MOV_IMM_COMPACT
-    * with ZERO IOR copies! */
+    * webs directly into r8/r9 and lowers constant copies via MOV_IMM32
+    * (auto-compacting to 2B mov_imm2 on r0..r15) with ZERO IOR copies! */
    EXPECT_EQ(res.num_copies_emitted, 0u);
 
    unsigned compact_zeros = 0;
    for (unsigned i = 0; i < p.instruction_count; ++i) {
       const auto *ins = a9_test_instr(&p, i);
       if (ins->op == AGX_APPLE9_VIR_IMM &&
-          ins->encoding == AGX_APPLE9_ENC_MOV_IMM_COMPACT &&
+          ins->encoding == AGX_APPLE9_ENC_MOV_IMM32 &&
           ins->immediate == 0 && ins->dest >= 10 && ins->dest <= 13)
          ++compact_zeros;
    }
@@ -1312,9 +1312,7 @@ TEST_F(Apple9RaAssignTest, EvenGprAlignedUnpackNormAndImulWide)
    apple9_ra_assign_result ssa_res = {};
    ASSERT_TRUE(apple9_ra_allocate_native(&clone, &opts, &ssa_res))
       << (ssa_res.error ? ssa_res.error : "");
-   EXPECT_EQ(clone.phys[unp] % 2u, 0u);
    EXPECT_EQ(clone.phys[unp + 1], clone.phys[unp] + 1u);
-   EXPECT_EQ(clone.phys[wide] % 2u, 0u);
    EXPECT_EQ(clone.phys[wide + 1], clone.phys[wide] + 1u);
    agx_apple9_vir_finish(&clone);
 

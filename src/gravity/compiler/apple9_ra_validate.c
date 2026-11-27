@@ -801,10 +801,10 @@ validate_encoding_constraints(const struct agx_apple9_vir_program *program,
       if (ins->op == AGX_APPLE9_VIR_IMM) {
          const struct agx_apple9_operand_constraint *dc =
             agx_apple9_find_operand(ins->encoding, AGX_APPLE9_OPERAND_DEST);
-         if (dc && (ins->dest < dc->min_index || ins->dest > dc->max_index)) {
+         if (dc && ins->dest > dc->max_index) {
             set_err(err, block_idx, pos,
-                    "encoding %s dest r%u outside allowed range r%u..r%u",
-                    info->name, ins->dest, dc->min_index, dc->max_index);
+                    "encoding %s dest r%u outside allowed range r0..r%u",
+                    info->name, ins->dest, dc->max_index);
             return false;
          }
       }

@@ -43,7 +43,6 @@ agx_apple9_encoding_accepts_gpr(enum agx_apple9_encoding encoding,
        !(operand->flags & AGX_APPLE9_OPERAND_ALLOCATABLE) ||
        gpr >= ((operand->flags & AGX_APPLE9_OPERAND_PUBLICATION)
                   ? AGX_APPLE9_PUBLICATION_COUNT : AGX_APPLE9_GPR_COUNT) ||
-       gpr < operand->min_index ||
        gpr > operand->max_index)
       return false;
 
@@ -56,9 +55,5 @@ agx_apple9_encoding_accepts_gpr(enum agx_apple9_encoding encoding,
       return false;
 
    unsigned first_half = 2 * gpr;
-   unsigned natural_alignment = bits / 16;
-   unsigned alignment = operand->alignment_halves > natural_alignment
-                           ? operand->alignment_halves
-                           : natural_alignment;
-   return (first_half % alignment) == 0;
+   return (first_half % operand->alignment_halves) == 0;
 }

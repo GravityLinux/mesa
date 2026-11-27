@@ -1829,9 +1829,6 @@ a9_placement_inv_init(const struct a9_ra_ctx *rctx, uint32_t ssa,
             inv.pref = c;
          }
       }
-      inv.is_imm = rctx->cur_instr &&
-                   rctx->cur_instr->op == AGX_APPLE9_VIR_IMM &&
-                   rctx->cur_instr->dest == ssa;
       inv.limit = MAX2(rctx->demand, rctx->reg_count);
    }
    return inv;
@@ -1880,9 +1877,6 @@ a9_placement_cost_fast(const struct a9_ra_ctx *rctx, unsigned reg,
             ? 1u : 0u;
    }
 
-   if (inv->is_imm)
-      cost.materialization = (reg + count > 64u) ? 1u : 0u;
-
    cost.growth = (reg + count > inv->limit) ? (reg + count - inv->limit) : 0u;
    if (count == 1) {
       cost.scarcity = rctx->scarcity[reg];
@@ -1918,9 +1912,6 @@ a9_placement_floor_fast(const struct a9_ra_ctx *rctx, unsigned reg,
 
    if (inv->has_pref)
       cost.preference = (reg > inv->pref.max) ? 1u : 0u;
-
-   if (inv->is_imm)
-      cost.materialization = (reg + count > 64u) ? 1u : 0u;
 
    cost.growth = (reg + count > inv->limit) ? (reg + count - inv->limit) : 0u;
    if (count >= 1 && count <= A9_SCARCITY_MAX_WIDTH && reg <= AGX_APPLE9_GPR_COUNT)
@@ -3895,20 +3886,10 @@ a9_emit_phys_imm(struct agx_apple9_vir_program *out, unsigned dst,
                  uint32_t value, unsigned *copy_counter,
                  bool *needs_copy_reg_out)
 {
-   if (dst >= 64u) {
-      if (needs_copy_reg_out)
-         *needs_copy_reg_out = true;
-      if (!out->reserved_gprs[A9_COPY_REG])
-         return false;
-      return a9_emit_phys_imm(out, A9_COPY_REG, value, copy_counter,
-                              needs_copy_reg_out) &&
-             a9_emit_phys_copy(out, dst, A9_COPY_REG, copy_counter);
-   }
+   (void)copy_counter;
+   (void)needs_copy_reg_out;
    struct agx_apple9_vir_instr ins = a9_make_phys_instr(
-      AGX_APPLE9_VIR_IMM,
-      (dst < 16u && value < 0x80u) ? AGX_APPLE9_ENC_MOV_IMM_COMPACT
-                                   : AGX_APPLE9_ENC_MOV_IMM32,
-      dst);
+      AGX_APPLE9_VIR_IMM, AGX_APPLE9_ENC_MOV_IMM32, dst);
    ins.immediate = value;
    return a9_emit_phys(out, &ins);
 }
@@ -4037,7 +4018,6 @@ a9_emit_phys_parallel_copies(struct agx_apple9_vir_program *out,
       .scratch_gpr2 = s1,
       .max_temp_gpr = (uint8_t)MIN2(max_temp_gpr ? max_temp_gpr : AGX_APPLE9_GPR_COUNT,
                                     AGX_APPLE9_GPR_COUNT),
-      .mov_imm_max_gpr = 64u,
       .prefer_swap_2cycle = false,
    };
    struct a9_phys_pcopy_ctx ctx = {
@@ -4368,8 +4348,7 @@ a9_lower_to_physical_vir(struct agx_apple9_vir_program *program,
                for (unsigned c = 0; c < w && ok; ++c) {
                   unsigned dst_r = program->phys[dv + c];
                   unsigned src_r = program->phys[sv + c];
-                  if (dst_r != src_r && sv + c < vcount && is_imm[sv + c] &&
-                      dst_r < 64u) {
+                  if (dst_r != src_r && sv + c < vcount && is_imm[sv + c]) {
                      ok = a9_emit_phys_imm(&out, dst_r, imm_val[sv + c],
                                            &num_copies, &needs_copy_reg);
                   } else {
@@ -4411,7 +4390,7 @@ a9_lower_to_physical_vir(struct agx_apple9_vir_program *program,
                unsigned dr = base + c;
                unsigned sr = program->phys[sv];
                struct apple9_ra_loc sloc =
-                  (dr != sr && sv < vcount && is_imm[sv] && dr < 64u)
+                  (dr != sr && sv < vcount && is_imm[sv])
                      ? apple9_ra_loc_imm(imm_val[sv])
                      : apple9_ra_loc_gpr(sr);
                copies[c] = (struct apple9_ra_copy){
@@ -4480,7 +4459,7 @@ a9_lower_to_physical_vir(struct agx_apple9_vir_program *program,
                unsigned dr = program->live_out_reg[k];
                unsigned sr = program->phys[sv];
                struct apple9_ra_loc sloc =
-                  (dr != sr && sv < vcount && is_imm[sv] && dr < 64u)
+                  (dr != sr && sv < vcount && is_imm[sv])
                      ? apple9_ra_loc_imm(imm_val[sv])
                      : apple9_ra_loc_gpr(sr);
                copies[nc++] = (struct apple9_ra_copy){
@@ -4797,7 +4776,6 @@ a9_instr_compact_alu_eligible(const struct agx_apple9_vir_instr *ins)
    case AGX_APPLE9_VIR_FMA:
    case AGX_APPLE9_VIR_HFMA:
       return !(inline_mask & ~2u) && !ins->src_half_mask &&
-             (!(ins->alu_src_uniform_mask & 2u) || ins->alu_src_value[1] < 64u) &&
              !((ins->alu_src_immediate_mask & 2u) && (ins->alu_src_value[1] >> 31));
    case AGX_APPLE9_VIR_FADD:
    case AGX_APPLE9_VIR_FMUL:
@@ -4807,11 +4785,19 @@ a9_instr_compact_alu_eligible(const struct agx_apple9_vir_instr *ins)
    case AGX_APPLE9_VIR_IXOR:
    case AGX_APPLE9_VIR_MOV:
       return !inline_mask;
+   case AGX_APPLE9_VIR_IOR_UNIFORM:
+      return ins->encoding == AGX_APPLE9_ENC_UNIFORM_MOVE;
    case AGX_APPLE9_VIR_IMM:
-      return ins->encoding == AGX_APPLE9_ENC_MOV_IMM_COMPACT ||
-             ins->encoding == AGX_APPLE9_ENC_MOV_IMM32;
+      return ins->encoding == AGX_APPLE9_ENC_MOV_IMM32 &&
+             ins->immediate <= 0x7fu;
    case AGX_APPLE9_VIR_GET_SR:
-      return ins->encoding == AGX_APPLE9_ENC_GET_SR_EXTENDED;
+      return ins->encoding == AGX_APPLE9_ENC_GET_SR_EXTENDED ||
+             ins->encoding == AGX_APPLE9_ENC_GET_DRAW_ID ||
+             ins->encoding == AGX_APPLE9_ENC_GET_COVERAGE ||
+             ins->encoding == AGX_APPLE9_ENC_GET_SR_ZEXT16;
+   case AGX_APPLE9_VIR_F2F16:
+   case AGX_APPLE9_VIR_F2BF:
+      return true;
    default:
       return false;
    }
@@ -5858,7 +5844,6 @@ apple9_ra_allocate_native(struct agx_apple9_vir_program *program,
          .scratch_gpr = s0,
          .scratch_gpr2 = s1,
          .max_temp_gpr = (uint8_t)rctx.bound,
-         .mov_imm_max_gpr = 64u,
          .prefer_swap_2cycle = false,
       };
       for (unsigned r = 0; r < reserved && r < AGX_APPLE9_GPR_COUNT; ++r)
