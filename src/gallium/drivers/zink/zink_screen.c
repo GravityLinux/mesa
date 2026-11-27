@@ -3689,6 +3689,14 @@ zink_internal_create_screen(const struct pipe_screen_config *config, int64_t dev
       if (biggest_vis_vram > biggest_vram * 0.9)
          screen->resizable_bar = true;
    }
+   if (screen->info.props.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU) {
+      for (unsigned i = 0; i < screen->info.mem_props.memoryTypeCount; i++) {
+         if ((screen->info.mem_props.memoryTypes[i].propertyFlags & VK_UMA_CACHED_COHERENT) == VK_UMA_CACHED_COHERENT) {
+            screen->uma_cached_coherent = true;
+            break;
+         }
+      }
+   }
 
    setup_renderdoc(screen);
    if (screen->threaded_submit && !util_queue_init(&screen->flush_queue, "zfq", 8, 1, UTIL_QUEUE_INIT_RESIZE_IF_FULL, screen)) {

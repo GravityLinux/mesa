@@ -2669,6 +2669,7 @@ zink_create_texture_handle(struct pipe_context *pctx, struct pipe_sampler_view *
    bd->ds.is_buffer = res->base.b.target == PIPE_BUFFER;
    pipe_resource_reference(&bd->pres, view->texture);
    if (res->base.b.target == PIPE_BUFFER) {
+      res->base.allow_uma_shadow = false;
       bd->ds.db.format = view->format;
       bd->ds.db.offset = view->u.buf.offset;
       bd->ds.db.size = view->u.buf.size;
@@ -2840,6 +2841,7 @@ zink_create_image_handle(struct pipe_context *pctx, const struct pipe_image_view
    bd->ds.is_buffer = res->base.b.target == PIPE_BUFFER;
    pipe_resource_reference(&bd->pres, view->resource);
    if (res->base.b.target == PIPE_BUFFER) {
+      res->base.allow_uma_shadow = false;
       bd->ds.db.format = view->format;
       bd->ds.db.offset = view->u.buf.offset;
       bd->ds.db.size = view->u.buf.size;
@@ -2958,6 +2960,7 @@ zink_set_global_binding(struct pipe_context *pctx,
       if (resources && resources[i]) {
          struct zink_resource *res = zink_resource(resources[i]);
 
+         res->base.allow_uma_shadow = false;
          util_range_add(&res->base.b, &res->valid_buffer_range, 0, res->base.b.width0);
          pipe_resource_reference(&globals[first + i], resources[i]);
 
@@ -6379,6 +6382,8 @@ zink_context_create(struct pipe_screen *pscreen, void *priv, unsigned flags)
                                                         .parse_renderpass_info = screen->driver_workarounds.track_renderpasses,
                                                         .dsa_parse = zink_tc_parse_dsa,
                                                         .fs_parse = zink_tc_parse_fs,
+                                                        .uma_shadow_max_size = screen->uma_cached_coherent ? ZINK_UMA_SHADOW_MAX_SIZE : 0,
+                                                        .uma_shadow_discard_range_max_copy = screen->uma_cached_coherent ? ZINK_UMA_SHADOW_DISCARD_RANGE_MAX_COPY : 0,
                                                      },
                                                      &ctx->tc);
 
@@ -6388,6 +6393,8 @@ zink_context_create(struct pipe_screen *pscreen, void *priv, unsigned flags)
       /* with unified memory, also keep queued uploads below the zombie memory limit */
       if (screen->zombie_bytes_limit < screen->clamp_video_mem)
          tc->bytes_mapped_limit = MIN2(tc->bytes_mapped_limit, screen->zombie_bytes_limit);
+      if (screen->uma_cached_coherent && tc->bytes_mapped_limit)
+         tc->bytes_replaced_limit = MIN2(tc->bytes_mapped_limit / 4, 256 * 1024 * 1024ULL);
       ctx->base.set_context_param = zink_set_context_param;
    }
 
