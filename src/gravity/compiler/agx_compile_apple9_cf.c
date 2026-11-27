@@ -75,8 +75,8 @@ apple9_acquire_tile_preamble(struct apple9_dag_lower *lower)
       return true;
    lower->tile_access = true;
    return agx_apple9_vir_emit_side_effect(
-      &lower->program, AGX_APPLE9_VIR_TILE_ACCESS, AGX_APPLE9_ENC_TILE_ACCESS,
-      NULL, 0, lower->tile_preamble_imm);
+      &lower->program, AGX_APPLE9_VIR_TILE_ACCESS, NULL, 0,
+      lower->tile_preamble_imm);
 }
 
 bool
@@ -96,8 +96,7 @@ apple9_acquire_tile_lock(struct apple9_dag_lower *lower)
    uint32_t imm =
       lower->tile_lock_mode == APPLE9_TILE_LOCK_EXCLUSIVE ? 0x80c : 0x808;
    return agx_apple9_vir_emit_side_effect(
-      &lower->program, AGX_APPLE9_VIR_TILE_ACCESS, AGX_APPLE9_ENC_TILE_ACCESS,
-      NULL, 0, imm);
+      &lower->program, AGX_APPLE9_VIR_TILE_ACCESS, NULL, 0, imm);
 }
 
 static bool
@@ -194,7 +193,7 @@ apple9_emit_jump(struct apple9_dag_lower *lower, nir_block *block,
 {
    if (jump->type == nir_jump_halt)
       return agx_apple9_vir_emit_side_effect(&lower->program,
-         AGX_APPLE9_VIR_HALT, AGX_APPLE9_ENC_HALT, NULL, 0, 0);
+         AGX_APPLE9_VIR_HALT, NULL, 0, 0);
    if (jump->type == nir_jump_continue) {
       lower->reason =
          "Apple9 encountered a continue after continuation lowering";
@@ -233,8 +232,7 @@ apple9_emit_jump(struct apple9_dag_lower *lower, nir_block *block,
    uint32_t sources[] = {zero, zero};
    if (zero == AGX_APPLE9_VREG_INVALID ||
        !agx_apple9_vir_emit_side_effect(
-          &lower->program, AGX_APPLE9_VIR_PREDICATE_COMPARE,
-          AGX_APPLE9_ENC_PREDICATE_COMPARE_LOOP, sources, 2,
+          &lower->program, AGX_APPLE9_VIR_PREDICATE_COMPARE, sources, 2,
           AGX_APPLE9_PREDICATE_EXT_IEQ |
              AGX_APPLE9_PREDICATE_BANK(break_bank))) {
       lower->reason = "out of memory emitting an Apple9 unconditional break predicate";
@@ -244,8 +242,7 @@ apple9_emit_jump(struct apple9_dag_lower *lower, nir_block *block,
       AGX_APPLE9_PREDICATE_FORM_LOOP;
 
    const bool ok = agx_apple9_vir_emit_side_effect(
-      &lower->program, AGX_APPLE9_VIR_BREAK_MASK_UNWIND,
-      AGX_APPLE9_ENC_BREAK_MASK_UNWIND, NULL, 0,
+      &lower->program, AGX_APPLE9_VIR_BREAK_MASK_UNWIND, NULL, 0,
       AGX_APPLE9_BREAK_IMMEDIATE(scope_tag, break_bank));
    if (ok)
       lower->cache.zero_vreg = AGX_APPLE9_VREG_INVALID;
@@ -260,7 +257,6 @@ apple9_emit_jump(struct apple9_dag_lower *lower, nir_block *block,
  * pure sample kills inside loops must leave that domain pending. */
 
 struct apple9_predicate_plan {
-   enum agx_apple9_encoding encoding;
    enum agx_apple9_predicate_form form;
    uint32_t immediate;
    bool half_op;
@@ -274,7 +270,6 @@ apple9_predicate_condition(const struct apple9_compare *compare,
    memset(plan, 0, sizeof(*plan));
    if (compare->domain == APPLE9_COMPARE_FLOAT &&
        compare->relation == APPLE9_COMPARE_LESS) {
-      plan->encoding = AGX_APPLE9_ENC_PREDICATE_COMPARE_SHORT;
       plan->form = AGX_APPLE9_PREDICATE_FORM_SHORT;
       plan->immediate = AGX_APPLE9_PREDICATE_FLT;
       return true;
@@ -282,7 +277,6 @@ apple9_predicate_condition(const struct apple9_compare *compare,
               compare->relation == APPLE9_COMPARE_GREATER_EQUAL) {
       /* Native Metal uses this double-inverted extended sequence.  Unlike
        * !(a < b), it preserves IEEE unordered/NaN behavior. */
-      plan->encoding = AGX_APPLE9_ENC_PREDICATE_COMPARE_EXTENDED;
       plan->form = AGX_APPLE9_PREDICATE_FORM_EXTENDED;
       plan->immediate = AGX_APPLE9_PREDICATE_EXT_FGE_SEQUENCE |
                         AGX_APPLE9_PREDICATE_INVERT;
@@ -290,52 +284,44 @@ apple9_predicate_condition(const struct apple9_compare *compare,
       return true;
    } else if (compare->domain == APPLE9_COMPARE_UNSIGNED &&
               compare->relation == APPLE9_COMPARE_LESS) {
-      plan->encoding = AGX_APPLE9_ENC_PREDICATE_COMPARE_SHORT;
       plan->form = AGX_APPLE9_PREDICATE_FORM_SHORT;
       plan->immediate = AGX_APPLE9_PREDICATE_ULT;
       return true;
    } else if (compare->domain == APPLE9_COMPARE_UNSIGNED &&
               compare->relation == APPLE9_COMPARE_GREATER_EQUAL) {
-      plan->encoding = AGX_APPLE9_ENC_PREDICATE_COMPARE_SHORT;
       plan->form = AGX_APPLE9_PREDICATE_FORM_SHORT;
       plan->immediate = AGX_APPLE9_PREDICATE_ULT;
       plan->invert_push = true;
       return true;
    } else if (compare->domain == APPLE9_COMPARE_SIGNED &&
               compare->relation == APPLE9_COMPARE_LESS) {
-      plan->encoding = AGX_APPLE9_ENC_PREDICATE_COMPARE_SHORT;
       plan->form = AGX_APPLE9_PREDICATE_FORM_SHORT;
       plan->immediate = AGX_APPLE9_PREDICATE_ILT;
       return true;
    } else if (compare->domain == APPLE9_COMPARE_SIGNED &&
               compare->relation == APPLE9_COMPARE_GREATER_EQUAL) {
-      plan->encoding = AGX_APPLE9_ENC_PREDICATE_COMPARE_SHORT;
       plan->form = AGX_APPLE9_PREDICATE_FORM_SHORT;
       plan->immediate = AGX_APPLE9_PREDICATE_ILT;
       plan->invert_push = true;
       return true;
    } else if (compare->domain == APPLE9_COMPARE_FLOAT &&
               compare->relation == APPLE9_COMPARE_EQUAL) {
-      plan->encoding = AGX_APPLE9_ENC_PREDICATE_COMPARE_EXTENDED;
       plan->form = AGX_APPLE9_PREDICATE_FORM_EXTENDED;
       plan->immediate = AGX_APPLE9_PREDICATE_EXT_FEQ;
       return true;
    } else if (compare->domain == APPLE9_COMPARE_FLOAT &&
               compare->relation == APPLE9_COMPARE_NOT_EQUAL) {
-      plan->encoding = AGX_APPLE9_ENC_PREDICATE_COMPARE_EXTENDED;
       plan->form = AGX_APPLE9_PREDICATE_FORM_EXTENDED;
       plan->immediate = AGX_APPLE9_PREDICATE_EXT_FEQ;
       plan->invert_push = true;
       return true;
    } else if (compare->domain == APPLE9_COMPARE_INTEGER &&
               compare->relation == APPLE9_COMPARE_EQUAL) {
-      plan->encoding = AGX_APPLE9_ENC_PREDICATE_COMPARE_EXTENDED;
       plan->form = AGX_APPLE9_PREDICATE_FORM_EXTENDED;
       plan->immediate = AGX_APPLE9_PREDICATE_EXT_IEQ;
       return true;
    } else if (compare->domain == APPLE9_COMPARE_INTEGER &&
               compare->relation == APPLE9_COMPARE_NOT_EQUAL) {
-      plan->encoding = AGX_APPLE9_ENC_PREDICATE_COMPARE_EXTENDED;
       plan->form = AGX_APPLE9_PREDICATE_FORM_EXTENDED;
       plan->immediate = AGX_APPLE9_PREDICATE_EXT_IEQ;
       plan->invert_push = true;
@@ -360,19 +346,14 @@ apple9_emit_condition_predicate(struct apple9_dag_lower *lower,
       sources[0] = apple9_lower_dag_source(lower, predicate, 0);
       sources[1] = apple9_lower_dag_source(lower, predicate, 1);
       if (compare.domain == APPLE9_COMPARE_FLOAT &&
-          nir_scalar_chase_alu_src(predicate, 0).def->bit_size == 16) {
+          nir_scalar_chase_alu_src(predicate, 0).def->bit_size == 16)
          plan.half_op = true;
-         plan.encoding = plan.form == AGX_APPLE9_PREDICATE_FORM_EXTENDED
-            ? AGX_APPLE9_ENC_HALF_PREDICATE_EXTENDED
-            : AGX_APPLE9_ENC_HALF_PREDICATE_SHORT;
-      }
    } else {
       /* Metal materializes arbitrary pure Boolean expressions to a 0/1 GPR,
        * then controls execution with an integer compare against zero. */
       sources[0] = apple9_lower_bool_scalar(lower, predicate);
       sources[1] = apple9_dag_zero(lower);
       plan = (struct apple9_predicate_plan){
-         .encoding = AGX_APPLE9_ENC_PREDICATE_COMPARE_EXTENDED,
          .form = AGX_APPLE9_PREDICATE_FORM_EXTENDED,
          .immediate = AGX_APPLE9_PREDICATE_EXT_IEQ,
          .invert_push = true,
@@ -387,8 +368,8 @@ apple9_emit_condition_predicate(struct apple9_dag_lower *lower,
     * predicate bank zero at every ordinary-if nesting depth. */
    plan.immediate |= AGX_APPLE9_PREDICATE_BANK(0);
    if (!agx_apple9_vir_emit_side_effect(
-          &lower->program, AGX_APPLE9_VIR_PREDICATE_COMPARE, plan.encoding,
-          sources, ARRAY_SIZE(sources), plan.immediate)) {
+          &lower->program, AGX_APPLE9_VIR_PREDICATE_COMPARE, sources,
+          ARRAY_SIZE(sources), plan.immediate)) {
       lower->reason = "out of memory emitting an Apple9 predicate comparison";
       return false;
    }
@@ -416,8 +397,7 @@ apple9_emit_exec_mask(struct apple9_dag_lower *lower, bool push, bool invert)
    const bool ok = agx_apple9_vir_emit_side_effect(
       &lower->program,
       push ? AGX_APPLE9_VIR_EXEC_MASK_PUSH : AGX_APPLE9_VIR_EXEC_MASK_POP,
-      push ? AGX_APPLE9_ENC_EXEC_MASK_PUSH : AGX_APPLE9_ENC_EXEC_MASK_POP, NULL,
-      0, selector | (invert ? AGX_APPLE9_EXEC_MASK_INVERT : 0));
+      NULL, 0, selector | (invert ? AGX_APPLE9_EXEC_MASK_INVERT : 0));
    if (ok)
       lower->cache.zero_vreg = AGX_APPLE9_VREG_INVALID;
    if (ok && lower->object_region)
@@ -432,8 +412,7 @@ static bool
 apple9_emit_exec_mask_else(struct apple9_dag_lower *lower)
 {
    const bool ok = agx_apple9_vir_emit_side_effect(
-      &lower->program, AGX_APPLE9_VIR_EXEC_MASK_ELSE,
-      AGX_APPLE9_ENC_EXEC_MASK_ELSE, NULL, 0, 0);
+      &lower->program, AGX_APPLE9_VIR_EXEC_MASK_ELSE, NULL, 0, 0);
    if (ok)
       lower->cache.zero_vreg = AGX_APPLE9_VREG_INVALID;
    if (ok && lower->object_region)
@@ -643,12 +622,11 @@ done:
 
 static bool
 apple9_emit_loop_mask_op(struct apple9_dag_lower *lower,
-                         enum agx_apple9_vir_opcode op,
-                         enum agx_apple9_encoding encoding, uint32_t immediate,
+                         enum agx_apple9_vir_opcode op, uint32_t immediate,
                          const char *failure)
 {
-   const bool ok = agx_apple9_vir_emit_side_effect(
-      &lower->program, op, encoding, NULL, 0, immediate);
+   const bool ok = agx_apple9_vir_emit_side_effect(&lower->program, op, NULL, 0,
+                                                   immediate);
    if (ok)
       lower->cache.zero_vreg = AGX_APPLE9_VREG_INVALID;
    if (!ok)
@@ -660,8 +638,7 @@ static bool
 apple9_emit_loop_backedge(struct apple9_dag_lower *lower,
                           struct agx_apple9_block *header)
 {
-   if (!a9_branch(&lower->program, AGX_APPLE9_VIR_JMP_EXEC_ANY,
-                  AGX_APPLE9_ENC_JMP_EXEC_ANY, header)) {
+   if (!a9_branch(&lower->program, AGX_APPLE9_VIR_JMP_EXEC_ANY, header)) {
       lower->reason = "out of memory emitting an Apple9 loop backedge";
       return false;
    }
@@ -702,8 +679,7 @@ apple9_emit_loop(struct apple9_dag_lower *lower, struct util_dynarray *stores,
     * matching native bottom-tested loops. A nested loop must save the
     * enclosing lane population in an explicit loop scope. */
    if (lower->mask_depth > 0 &&
-       !apple9_emit_loop_mask_op(lower, AGX_APPLE9_VIR_LOOP_MASK_PUSH,
-                                 AGX_APPLE9_ENC_LOOP_MASK_PUSH, 0,
+       !apple9_emit_loop_mask_op(lower, AGX_APPLE9_VIR_LOOP_MASK_PUSH, 0,
                                  "out of memory emitting an Apple9 loop-mask push"))
       return false;
    ++lower->mask_depth;
@@ -739,8 +715,7 @@ apple9_emit_loop(struct apple9_dag_lower *lower, struct util_dynarray *stores,
 
    agx_apple9_block_begin(&lower->program, exit_block);
 
-   if (!apple9_emit_loop_mask_op(lower, AGX_APPLE9_VIR_LOOP_MASK_POP,
-                                 AGX_APPLE9_ENC_LOOP_MASK_POP, 0,
+   if (!apple9_emit_loop_mask_op(lower, AGX_APPLE9_VIR_LOOP_MASK_POP, 0,
                                  "out of memory emitting an Apple9 loop-mask pop"))
       return false;
    assert(lower->mask_depth > 0);
@@ -829,8 +804,7 @@ apple9_emit_skip(struct apple9_dag_lower *lower, struct exec_list *arm,
       return true;
    *target = agx_apple9_block_create(&lower->program);
    if (!*target ||
-       !a9_branch(&lower->program, AGX_APPLE9_VIR_JMP_EXEC_NONE,
-                  AGX_APPLE9_ENC_JMP_EXEC_NONE, *target)) {
+       !a9_branch(&lower->program, AGX_APPLE9_VIR_JMP_EXEC_NONE, *target)) {
       lower->reason = "out of memory emitting an Apple9 forward branch";
       return false;
    }
@@ -916,7 +890,7 @@ apple9_try_emit_direct_loop_break(struct apple9_dag_lower *lower, nir_if *nif,
       AGX_APPLE9_LOOP_MASK_PREDICATE(0) |
       (update_invert ? AGX_APPLE9_LOOP_MASK_INVERT : 0);
    if (!apple9_emit_loop_mask_op(lower, AGX_APPLE9_VIR_LOOP_MASK_UPDATE,
-                                 AGX_APPLE9_ENC_LOOP_MASK_UPDATE, update_imm,
+                                 update_imm,
                                  "out of memory emitting an Apple9 loop-mask update"))
       return false;
 
@@ -930,7 +904,7 @@ apple9_try_emit_direct_loop_break(struct apple9_dag_lower *lower, nir_if *nif,
       remaining_cost += apple9_cf_node_cost(n);
    if (remaining_cost > APPLE9_SKIP_COST &&
        !a9_branch(&lower->program, AGX_APPLE9_VIR_JMP_EXEC_NONE,
-                  AGX_APPLE9_ENC_JMP_EXEC_NONE, lower->loop->exit_block)) {
+                  lower->loop->exit_block)) {
       lower->reason = "out of memory emitting an Apple9 loop exit skip";
       return false;
    }

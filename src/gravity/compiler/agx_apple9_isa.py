@@ -4,12 +4,13 @@
 """Declarative Apple9 ISA tables and C table generator.
 
 Generates:
-  - `agx_apple9_machine_table.{h,c}`: machine encoding descriptors and per-slot
-    operand legality for every `enum agx_apple9_encoding` form.
   - `agx_apple9_vir_table.{h,c}`: VIR opcode metadata (kind, family, arity,
-    property bitmasks, per-slot inline/half legality), parameterized family
-    tables (fixed bytes, conversions, SFU, minmax, bit-unary, subgroup,
-    barriers/fences), and the unified checked texture-mode table.
+    dependency layout, scheduling/clobber/scoreboard properties, per-slot
+    inline/half legality), parameterized family tables (fixed bytes,
+    conversions, SFU, minmax, bit-unary, subgroup, barriers/fences), and the
+    unified checked texture-mode table.
+  - `agx_apple9_pack.h`: bitfield encoders and declarative single-pass VIR
+    packing rules with compile-time bit-overlap validation.
 """
 
 from __future__ import annotations
@@ -24,52 +25,11 @@ import sys
 PUBLICATION_COUNT = 256
 GPR_COUNT = 96
 UNIFORM_COUNT = 256
-MAX_ENCODING_OPERANDS = 11
 
-# Register files (enum agx_apple9_register_file).
-F_GPR = "AGX_APPLE9_FILE_GPR"
-F_UNIFORM = "AGX_APPLE9_FILE_UNIFORM"
-F_IMM = "AGX_APPLE9_FILE_IMMEDIATE"
-VALID_FILES = {F_GPR, F_UNIFORM, F_IMM}
-VALID_FILE_COMBOS = {
-    frozenset({F_GPR}),
-    frozenset({F_UNIFORM}),
-    frozenset({F_GPR, F_UNIFORM}),
-    frozenset({F_GPR, F_IMM}),
-    frozenset({F_GPR, F_UNIFORM, F_IMM}),
-}
-
-# Operand roles (enum agx_apple9_operand_role).
-DST = "AGX_APPLE9_OPERAND_DEST"
-SRC0 = "AGX_APPLE9_OPERAND_SRC0"
-SRC1 = "AGX_APPLE9_OPERAND_SRC1"
-SRC2 = "AGX_APPLE9_OPERAND_SRC2"
-SRC3 = "AGX_APPLE9_OPERAND_SRC3"
-SRC4 = "AGX_APPLE9_OPERAND_SRC4"
-SRC5 = "AGX_APPLE9_OPERAND_SRC5"
-SRC6 = "AGX_APPLE9_OPERAND_SRC6"
-SRC7 = "AGX_APPLE9_OPERAND_SRC7"
-SRC8 = "AGX_APPLE9_OPERAND_SRC8"
-SRC9 = "AGX_APPLE9_OPERAND_SRC9"
-INDEX = "AGX_APPLE9_OPERAND_INDEX"
-STORE_DATA = "AGX_APPLE9_OPERAND_STORE_DATA"
-ATOMIC_DATA = "AGX_APPLE9_OPERAND_ATOMIC_DATA"
-SRC_ROLES = (SRC0, SRC1, SRC2, SRC3, SRC4, SRC5, SRC6, SRC7, SRC8, SRC9)
-VALID_ROLES = {DST, *SRC_ROLES, INDEX, STORE_DATA, ATOMIC_DATA}
-
-# Operand widths (enum agx_apple9_width).
+# Operand widths (enum agx_apple9_width), used by subgroup reduce table.
 W16 = "AGX_APPLE9_WIDTH_16"
 W32 = "AGX_APPLE9_WIDTH_32"
-W64 = "AGX_APPLE9_WIDTH_64"
 W16_32 = (W16, W32)
-W16_32_64 = (W16, W32, W64)
-VALID_WIDTHS = {W16, W32, W64}
-
-# Operand flags (enum agx_apple9_operand_flag).
-ALLOC = "AGX_APPLE9_OPERAND_ALLOCATABLE"
-CLOBBER = "AGX_APPLE9_OPERAND_CLOBBER"
-PUB = "AGX_APPLE9_OPERAND_PUBLICATION"
-VALID_FLAGS = {ALLOC, CLOBBER, PUB}
 
 # Dependency layouts (enum agx_apple9_dependency_layout).
 DEP_NONE = "AGX_APPLE9_DEPENDENCY_NONE"
@@ -104,765 +64,12 @@ def _as_tuple(val: str | tuple[str, ...]) -> tuple[str, ...]:
     return tuple(val)
 
 
-@dataclass(frozen=True)
-class Operand:
-    role: str
-    files: tuple[str, ...]
-    widths: tuple[str, ...]
-    max_index: int
-    uniform_max_index: int
-    alignment_halves: int
-    flags: tuple[str, ...]
-
-
-@dataclass(frozen=True)
-class Encoding:
-    name: str
-    enum_name: str
-    length: int
-    operands: tuple[Operand, ...]
-    dependency_layout: str
-    dependency_retains_sources: bool
-    fixed_producer_slot: int
-    fixed_producer_alternates: int
-    requires_prior_completion: bool
-    prior_completion_exempt: tuple[str, ...]
-    split_result: bool
-    uniform_src_mask: int
-    immediate_src_mask: int
-    half_src_mask: int
-    half_src_hi_mask: int
-    half_src_sext_mask: int
-    wide_float_imm_mask: int
-    integer_immediates: bool
-    compare_literal_src1: bool
-
-
-def _operand(
-    role: str,
-    files: tuple[str, ...],
-    max_idx: int,
-    *,
-    widths: str | tuple[str, ...] = W32,
-    align: int = 2,
-    flags: str | tuple[str, ...] = ALLOC,
-    umax: int = 0,
-) -> Operand:
-    return Operand(
-        role=role, files=files, widths=_as_tuple(widths),
-        max_index=max_idx, uniform_max_index=umax,
-        alignment_halves=align, flags=_as_tuple(flags),
-    )
-
-
-def gpr(role: str, max_idx: int = GPR_COUNT - 1, *, widths: str | tuple[str, ...] = W32,
-        align: int = 2, flags: str | tuple[str, ...] = ALLOC) -> Operand:
-    """Ordinary GPR operand."""
-    return _operand(role, (F_GPR,), max_idx, widths=widths, align=align,
-                    flags=flags)
-
-
-def gprs(*roles: str, max_idx: int = GPR_COUNT - 1, widths: str | tuple[str, ...] = W32,
-         align: int = 2, flags: str | tuple[str, ...] = ALLOC) -> tuple[Operand, ...]:
-    """Multiple identical GPR operands."""
-    return tuple(gpr(r, max_idx, widths=widths, align=align, flags=flags) for r in roles)
-
-
-def src_gprs(count: int, *, start: int = 0, max_idx: int = GPR_COUNT - 1,
-             widths: str | tuple[str, ...] = W32, align: int = 2,
-             flags: str | tuple[str, ...] = ALLOC) -> tuple[Operand, ...]:
-    """Consecutive GPR source operands SRC<start>..SRC<start+count-1>."""
-    if start < 0 or count <= 0 or start + count > len(SRC_ROLES):
-        raise ValueError(f"invalid src_gprs range: start={start}, count={count}")
-    return gprs(*SRC_ROLES[start : start + count],
-                max_idx=max_idx, widths=widths, align=align, flags=flags)
-
-
-def reg_src(role: str, max_idx: int = GPR_COUNT - 1, *, widths: str | tuple[str, ...] = W32,
-            align: int = 2, flags: str | tuple[str, ...] = ALLOC,
-            umax: int = UNIFORM_COUNT - 1) -> Operand:
-    """GPR | UNIFORM ALU source operand."""
-    return _operand(role, (F_GPR, F_UNIFORM), max_idx, widths=widths, align=align,
-                    flags=flags, umax=umax)
-
-
-def imm_src(role: str, max_idx: int = GPR_COUNT - 1, *, widths: str | tuple[str, ...] = W32,
-            align: int = 2, flags: str | tuple[str, ...] = ALLOC,
-            umax: int = UNIFORM_COUNT - 1) -> Operand:
-    """GPR | UNIFORM | IMMEDIATE ALU source operand."""
-    return _operand(role, (F_GPR, F_UNIFORM, F_IMM), max_idx, widths=widths, align=align,
-                    flags=flags, umax=umax)
-
-
-def gpr_imm(role: str, max_idx: int = GPR_COUNT - 1, *, widths: str | tuple[str, ...] = W32,
-            align: int = 2, flags: str | tuple[str, ...] = ALLOC) -> Operand:
-    """GPR | IMMEDIATE operand (no uniform file)."""
-    return _operand(role, (F_GPR, F_IMM), max_idx, widths=widths, align=align,
-                    flags=flags)
-
-
-def uniform(role: str, max_idx: int = UNIFORM_COUNT - 1, *, widths: str | tuple[str, ...] = W32,
-            align: int = 2, flags: str | tuple[str, ...] = ()) -> Operand:
-    """Uniform-bank operand."""
-    return _operand(role, (F_UNIFORM,), max_idx, widths=widths, align=align,
-                    flags=flags)
-
-
-def pub(role: str, max_idx: int = PUBLICATION_COUNT - 1, *, widths: str | tuple[str, ...] = W32,
-        align: int = 2, flags: str | tuple[str, ...] = (ALLOC, PUB)) -> Operand:
-    """Publication/export GPR operand."""
-    return _operand(role, (F_GPR,), max_idx, widths=widths, align=align,
-                    flags=flags)
-
-
-def pubs(*roles: str, max_idx: int = PUBLICATION_COUNT - 1,
-         widths: str | tuple[str, ...] = W32, align: int = 2) -> list[Operand]:
-    """Build a list of publication operands with shared defaults."""
-    return [pub(role, max_idx, widths=widths, align=align) for role in roles]
-
-
-def enc(
-    name: str,
-    length: int,
-    operands: tuple[Operand, ...] | list[Operand] = (),
-    *,
-    enum_name: str | None = None,
-    dep: str = DEP_NONE,
-    retains: bool = False,
-    fixed_slot: int = 0,
-    fixed_alt: int = 0,
-    prior: bool = False,
-    exempt: str | tuple[str, ...] = (),
-    split_result: bool = False,
-    half_srcs: int = 0,
-    half_hi: int = 0,
-    half_sext: int = 0,
-    wide_float_imm: int = 0,
-    int_imms: bool = False,
-    cmp_lit: bool = False,
-) -> Encoding:
-    """Construct an Apple9 encoding descriptor with sensible defaults."""
-    resolved_ops = tuple(operands)
-    uniform_src_mask = 0
-    immediate_src_mask = 0
-    for op in resolved_ops:
-        if op.role in SRC_ROLES[:4]:
-            slot = SRC_ROLES.index(op.role)
-            if F_UNIFORM in op.files:
-                uniform_src_mask |= 1 << slot
-            if F_IMM in op.files:
-                immediate_src_mask |= 1 << slot
-    return Encoding(
-        name=name,
-        enum_name=enum_name or f"AGX_APPLE9_ENC_{name.upper()}",
-        length=length,
-        operands=resolved_ops,
-        dependency_layout=dep,
-        dependency_retains_sources=retains,
-        fixed_producer_slot=fixed_slot,
-        fixed_producer_alternates=fixed_alt,
-        requires_prior_completion=prior,
-        prior_completion_exempt=_as_tuple(exempt),
-        split_result=split_result,
-        uniform_src_mask=uniform_src_mask,
-        immediate_src_mask=immediate_src_mask,
-        half_src_mask=half_srcs,
-        half_src_hi_mask=half_hi,
-        half_src_sext_mask=half_sext,
-        wide_float_imm_mask=wide_float_imm,
-        integer_immediates=int_imms,
-        compare_literal_src1=cmp_lit,
-    )
-
-
-# Shared operand-flag shorthands.
-_ALLOC_CLOB = (ALLOC, CLOBBER)
-
-# Shared operand lists reused across sibling forms.
-_FLOAT2_EXT_OPS = (
-    gpr(DST),
-    reg_src(SRC0),
-    reg_src(SRC1),
-)
-_FLOAT3_EXT_OPS = (
-    gpr(DST),
-    reg_src(SRC0),
-    imm_src(SRC1),
-    imm_src(SRC2),
-)
-_SELECT_WIDE_OPS = (
-    gpr(DST),
-    reg_src(SRC0),
-    imm_src(SRC1),
-    imm_src(SRC2),
-    imm_src(SRC3),
-)
-_IMAGE_WRITE_OPS = (
-    pub(SRC0, PUBLICATION_COUNT - 1, align=8),
-    *(pub(SRC_ROLES[i], PUBLICATION_COUNT - 1) for i in range(1, 8)),
-    gpr(SRC8, 94),
-    gpr(SRC9),
-)
-
-
-# Ordered identically to `enum agx_apple9_encoding` in agx_apple9_machine.h.
-ENCODINGS: tuple[Encoding, ...] = (
-    # Moves and system registers.
-    # Packs to 2B mov_imm2 (r0..r15, imm <= 0x7f), 4B mov4 zero (r16..r63, imm == 0),
-    # or 8B mov_imm32 (r0..r95, bit 19 = dst[6]).
-    enc("mov_imm32", 8, [gpr(DST)]),
-    # Short SR forms split 6-bit dest across first nibble and bits 22..23.
-    enc("get_sr", 4, [gpr(DST, 63)]),
-    # Extended 8B SR form reaches r0..r95 and publishes to scoreboard slots 1..6.
-    enc("get_sr_extended", 8, [gpr(DST)]),
-    enc("get_sr_zext16", 8, [gpr(DST)]),
-
-    # Bit unary, conversions, and format packing.
-    enc("bit_unary", 8, [gpr(DST), reg_src(SRC0)], dep=DEP_MASK_12_17, retains=True),
-    enc("uint_to_float", 8, [gpr(DST), reg_src(SRC0)], dep=DEP_MASK_12_17, retains=True),
-    enc("sint_to_float", 8, [gpr(DST), reg_src(SRC0)], dep=DEP_MASK_12_17, retains=True),
-    enc("float_to_sint", 10, [gpr(DST), reg_src(SRC0)], dep=DEP_MASK_12_17, retains=True),
-    enc("float_to_uint", 10, [gpr(DST), reg_src(SRC0)], dep=DEP_MASK_12_17, retains=True),
-    enc("float_to_half_zext", 10, [gpr(DST), gpr(SRC0)], dep=DEP_IDX_45_47, retains=True),
-    enc("pack_half_2x16", 12, gprs(DST, SRC0, SRC1), dep=DEP_IDX_45_47, retains=True,
-        split_result=True),
-    enc("float_to_bfloat_zext", 12, [gpr(DST), gpr(SRC0)], dep=DEP_MASK_45_61, retains=True),
-    enc("pack_bfloat_2x16", 16, gprs(DST, SRC0, SRC1), dep=DEP_MASK_45_61, retains=True,
-        split_result=True),
-    enc("pack_unorm_2x16", 10, gprs(DST, SRC0, SRC1), dep=DEP_MASK_12_17, retains=True,
-        half_srcs=0x3, half_hi=0x3),
-    # Two native instructions; sub-instruction 0 carries the folded wait.
-    enc("pack_unorm_4x8", 20, [gpr(DST), *src_gprs(4)], dep=DEP_MASK_12_17, retains=True,
-        split_result=True, half_srcs=0xf, half_hi=0xf),
-    enc("pack_format", 14, [gpr(DST), *src_gprs(4)], dep=DEP_MASK_12_17, retains=True),
-    enc("pack_format_rgb", 14, [gpr(DST), *src_gprs(3)], dep=DEP_MASK_12_17, retains=True),
-    enc("half_to_float", 6, gprs(DST, SRC0), dep=DEP_IDX_45_47, retains=True),
-    enc("unpack_norm", 8, [gpr(DST, 94, widths=W64, align=2), gpr(SRC0)],
-        dep=DEP_MASK_12_17, retains=True),
-
-    # Half-precision float ALU and predicates.
-    enc("half2", 6, [gpr(DST), reg_src(SRC0), reg_src(SRC1)],
-        dep=DEP_IDX_45_47, retains=True),
-    enc("half3", 8, [gpr(DST), reg_src(SRC0), imm_src(SRC1), imm_src(SRC2)],
-        dep=DEP_IDX_61_63, retains=True, wide_float_imm=0x6),
-    enc("half_minmax", 6, [gpr(DST), reg_src(SRC0), imm_src(SRC1)],
-        dep=DEP_IDX_45_47, retains=True, wide_float_imm=0x2),
-    enc("half_sat", 8, gprs(DST, SRC0), dep=DEP_MASK_45_61, retains=True),
-    enc("half_special", 10, gprs(DST, SRC0), dep=DEP_MASK_12_17, retains=True),
-    enc("half_compare_select", 10, [gpr(DST), *src_gprs(4)],
-        dep=DEP_IDX_61_63, retains=True),
-    enc("half_predicate_short", 6, gprs(SRC0, SRC1), dep=DEP_IDX_45_47, retains=True),
-    enc("half_predicate_extended", 10, gprs(SRC0, SRC1), dep=DEP_IDX_61_63, retains=True),
-
-    # Single-precision float ALU, cube, SFU, and derivatives.
-    enc("float2_immediate_compact", 6, gprs(DST, SRC0),
-        dep=DEP_IDX_45_47, retains=True),
-    enc("float2_immediate_extended", 8, gprs(DST, SRC0),
-        dep=DEP_MASK_45_61, retains=True),
-    enc("float2_compact", 6,
-        [gpr(DST, widths=W16_32, align=1),
-         reg_src(SRC0, widths=W16_32, align=1),
-         reg_src(SRC1, widths=W16_32, align=1)],
-        dep=DEP_IDX_45_47, retains=True, half_srcs=0x3, half_hi=0x3),
-    enc("float2_base", 4, gprs(DST, SRC0, SRC1, max_idx=63), half_srcs=0x3),
-    enc("float2_project", 8, gprs(DST, SRC0, SRC1, align=1)),
-    enc("float2_modifier_extended", 8, _FLOAT2_EXT_OPS, dep=DEP_MASK_45_61, retains=True,
-        half_srcs=0x3, half_hi=0x3),
-    enc("float2_abs_extended", 10, _FLOAT2_EXT_OPS, dep=DEP_MASK_45_61, retains=True,
-        half_srcs=0x3, half_hi=0x3),
-    enc("float2_mul_abs_extended", 12, _FLOAT2_EXT_OPS, dep=DEP_MASK_45_61, retains=True,
-        half_srcs=0x3, half_hi=0x3),
-    enc("float3_extended", 8, _FLOAT3_EXT_OPS, dep=DEP_IDX_61_63, retains=True,
-        half_srcs=0x6, half_hi=0x4, wide_float_imm=0x4),
-    enc("float3_compact", 6,
-        [gpr(DST, 63), gpr(SRC0, 63), imm_src(SRC1, 63), gpr(SRC2, 63)],
-        wide_float_imm=0x4),
-    enc("float3_saturate_extended", 10, _FLOAT3_EXT_OPS, dep=DEP_MASK_61_77, retains=True,
-        half_srcs=0x6, half_hi=0x4, wide_float_imm=0x4),
-    enc("float3_modifier_extended", 12, _FLOAT3_EXT_OPS, dep=DEP_MASK_61_77, retains=True,
-        half_srcs=0x6, half_hi=0x4, wide_float_imm=0x4),
-    enc("cube", 12, gprs(DST, SRC0, SRC1, SRC2), dep=DEP_MASK_12_17, retains=True),
-    enc("float_special", 10, gprs(DST, SRC0), dep=DEP_MASK_12_17, retains=True),
-    enc("derivative", 10, gprs(DST, SRC0), dep=DEP_MASK_12_17, retains=True),
-
-    # Integer ALU, compare-select, and bitwise logic.
-    enc("int_add_extended", 10,
-        [gpr(DST, widths=W16_32, align=1),
-         imm_src(SRC0, widths=W16_32, align=1),
-         imm_src(SRC1, widths=W16_32, align=1)],
-        dep=DEP_MASK_12_17, retains=True, half_srcs=0x3, half_hi=0x3, half_sext=0x3,
-        int_imms=True),
-    enc("int_mad_extended", 12,
-        [gpr(DST), reg_src(SRC0), imm_src(SRC1), imm_src(SRC2)],
-        dep=DEP_MASK_12_17, retains=True, half_srcs=0x7, half_hi=0x7, half_sext=0x1,
-        int_imms=True),
-    enc("int_mul_wide", 12,
-        [gpr(DST, 94, widths=W64, align=2), reg_src(SRC0), imm_src(SRC1)],
-        dep=DEP_MASK_12_17, retains=True, int_imms=True),
-    enc("minmax_compact", 6,
-        [gpr(DST, widths=W16_32, align=1),
-         reg_src(SRC0, widths=W16_32, align=1),
-         imm_src(SRC1, widths=W16_32, align=1)],
-        dep=DEP_IDX_45_47, retains=True, wide_float_imm=0x2),
-    enc("select_gpr_wide", 10, _SELECT_WIDE_OPS, dep=DEP_IDX_61_63, retains=True,
-        int_imms=True, cmp_lit=True),
-    enc("select_modifier_extended", 14, _SELECT_WIDE_OPS, dep=DEP_MASK_61_93,
-        retains=True, int_imms=True, cmp_lit=True),
-    enc("logic_extended", 10,
-        [gpr(DST), reg_src(SRC0), imm_src(SRC1)],
-        dep=DEP_MASK_45_61, retains=True, int_imms=True),
-    enc("logic_export", 10,
-        [pub(DST), *gprs(SRC0, SRC1)],
-        dep=DEP_MASK_45_61, retains=True),
-    enc("logic_uniform", 10, gprs(DST, SRC0), dep=DEP_MASK_45_61,
-        retains=True),
-
-    # Uniform-bank stores (independent of GPR bank).
-    enc("store_uniform", 10, [uniform(DST), gpr(SRC0)], dep=DEP_MASK_12_17, retains=True),
-    enc("store_uniform_add", 10, [uniform(DST), *gprs(SRC0, SRC1)], dep=DEP_MASK_12_17,
-        retains=True),
-    enc("store_uniform_mad", 12, [uniform(DST), *src_gprs(3)], dep=DEP_MASK_12_17,
-        retains=True),
-    enc("store_uniform_mul_wide", 12,
-        [uniform(DST, UNIFORM_COUNT - 2, widths=W64, align=4), *gprs(SRC0, SRC1)],
-        dep=DEP_MASK_12_17, retains=True),
-
-    # Bit shifts.
-    enc("shift_extended", 10, [gpr(DST), reg_src(SRC0)], dep=DEP_MASK_12_17, retains=True),
-    enc("shift_arith_register", 10, [gpr(DST), reg_src(SRC0), reg_src(SRC1)],
-        dep=DEP_MASK_12_17, retains=True),
-    enc("shift_logical_immediate", 12, [gpr(DST), reg_src(SRC0)], dep=DEP_MASK_12_17, retains=True),
-    enc("shift_logical_register", 12, [gpr(DST), reg_src(SRC0), reg_src(SRC1)],
-        dep=DEP_MASK_12_17, retains=True),
-
-    # Predicate compares and execution-mask control flow.
-    enc("predicate_compare_short", 6, [reg_src(SRC0), imm_src(SRC1)],
-        dep=DEP_IDX_45_47, retains=True, cmp_lit=True),
-    enc("predicate_compare_extended", 10, [reg_src(SRC0), imm_src(SRC1)],
-        dep=DEP_IDX_61_63, retains=True, cmp_lit=True),
-    enc("predicate_compare_loop", 10, gprs(SRC0, SRC1), dep=DEP_IDX_61_63, retains=True),
-    enc("exec_mask_push", 4, dep=DEP_MASK_12_17),
-    enc("exec_mask_else", 4),
-    enc("exec_mask_pop", 6),
-    enc("loop_mask_push", 4),
-    enc("loop_mask_update", 4),
-    enc("loop_mask_pop", 6),
-    enc("jmp_exec_any", 10),
-    enc("jmp_exec_none", 10),
-    enc("break_mask_unwind", 6),
-
-    # Fragment/graphics system values and publication exports.
-    enc("get_draw_id", 4, [gpr(DST)], fixed_slot=1),
-    enc("get_coverage", 4, [gpr(DST)], fixed_slot=1),
-    enc("float2_export", 8, [pub(DST), *gprs(SRC0, SRC1)], dep=DEP_MASK_45_61, retains=True),
-
-    # Image writes and block image stores.
-    enc("block_store_params", 12, [pub(DST, align=8), *src_gprs(3)]),
-    enc("block_store_extended_params", 16, [pub(DST, align=8), *src_gprs(4)]),
-    enc("image_write_params", 32, [pub(DST, align=16), *src_gprs(8)]),
-    enc("image_write_params_16", 16, [pub(DST, align=8), *src_gprs(4)]),
-    # Compact 2D 32-bit tuple: publishes {x, y, r, g, b, a} omitting unused cr4/cr5.
-    enc("image_write_params_2d", 24, [pub(DST, align=16), *src_gprs(6)]),
-    # Asynchronous PBE write: waits on slot 1 for params and produces completion on slot 1..6.
-    enc("image_write", 16, _IMAGE_WRITE_OPS),
-    enc("image_write_layered", 16, _IMAGE_WRITE_OPS),
-    enc("block_image_store", 12, [pub(SRC0, align=8), *pubs(SRC1, SRC2)], fixed_slot=1),
-    enc("block_image_store_extended", 12, [pub(SRC0, align=8), *pubs(SRC1, SRC2, SRC3)], fixed_slot=1),
-
-    # Texture coordinate packing and sampling.
-    enc("texture_coords", 16, [pub(DST, align=4), *src_gprs(3)]),
-    enc("texture_coords_mov", 8, [pub(DST, align=4), *src_gprs(2)]),
-    enc("texture_lod_params", 12, [pub(DST, align=8), *src_gprs(3)]),
-    enc("texture_volume_params", 16, [pub(DST, align=8), *src_gprs(4)]),
-    enc("texture_lod", 14, [gpr(DST), pub(SRC0, align=8), *pubs(SRC1, SRC2, SRC3)]),
-    enc("texture_grad_params", 24, [pub(DST, align=8), *src_gprs(6)]),
-    enc("texture_grad_array_params", 32, [pub(DST, align=8), *src_gprs(8)]),
-    enc("texture_grad_volume_params", 36, [pub(DST, align=32), *src_gprs(9)]),
-    enc("texture_grad_volume_min_lod_params", 40, [pub(DST, align=32), *src_gprs(10)]),
-    enc("texture_grad", 14, [gpr(DST), pub(SRC0, align=8)]),
-    enc("texture_sample", 14, [gpr(DST), pub(SRC0, align=2), pub(SRC1)]),
-
-    # Interpolation, varying/depth/coverage exports, and tilebuffer ops.
-    # Sample-index input is overwritten; live values require a disposable copy.
-    enc("interpolation_position", 8,
-        [gpr(DST), gpr(SRC0, widths=W16_32, align=1, flags=_ALLOC_CLOB)],
-        dep=DEP_MASK_12_17, half_srcs=0x1, half_hi=0x1),
-    enc("iter_coord", 10, [gpr(DST), gpr(SRC0, align=1)]),
-    enc("iter", 10, [gpr(DST)]),
-    enc("iter_flat", 6, [gpr(DST, 93)]),
-    enc("vary_store", 8, [pub(SRC0)], dep=DEP_MASK_12_17),
-    enc("object_grid_export", 8, [pub(SRC0)], dep=DEP_MASK_12_17),
-    # Waits via DEP_MASK_12_17 for coverage publication rather than draining before tile access.
-    enc("coverage", 6, [pub(SRC0)], dep=DEP_MASK_12_17, prior=True),
-    enc("depth_store", 6, [pub(SRC0, PUBLICATION_COUNT - 2, align=4), pub(SRC1)], prior=True),
-    enc("publication_pair", 20, [pub(DST, PUBLICATION_COUNT - 2, align=4), *gprs(SRC0, SRC1)]),
-    # Tile access opens with publications, memory loads, and texture loads in flight.
-    enc("tile_access", 6, prior=True, exempt=(EXEMPT_PUB, EXEMPT_MEM, EXEMPT_TEX)),
-    enc("tile_load", 12, [gpr(DST)]),
-    enc("tile_store", 12, [gpr(SRC0)], dep=DEP_MASK_12_17),
-    enc("tile_load_mask", 12, gprs(DST, SRC0)),
-    enc("tile_store_mask", 12, gprs(SRC0, SRC1), dep=DEP_MASK_12_17),
-    enc("tile_fence", 6, dep=DEP_MASK_12_17, prior=True),
-
-    # Device memory and uniform-to-GPR moves.
-    enc("device_load", 14, [gpr(DST, widths=W16_32_64, align=1), gpr(INDEX)],
-        dep=DEP_MASK_12_17, retains=True),
-    enc("device_load_indirect", 14,
-        [gpr(DST, widths=W16_32_64, align=1), gpr(INDEX),
-         gpr(SRC1, 94), gpr(SRC2)],
-        dep=DEP_MASK_12_17, retains=True),
-    # Pointer-pair load without an index operand (pair + byte displacement).
-    enc("device_load_pointer", 14,
-        [gpr(DST, widths=W16_32_64, align=1), gpr(SRC1, 94), gpr(SRC2)],
-        dep=DEP_MASK_12_17, retains=True),
-    # Uniform-to-GPR move: 4B mov4 for r0..r63, 10B 0x0b extended for r64..r95.
-    enc("uniform_move", 4, [gpr(DST)],
-        dep=DEP_IDX_29_31),
-    enc("device_store", 14, [gpr(INDEX), gpr(STORE_DATA, widths=W16_32_64, align=1)],
-        dep=DEP_MASK_12_17, retains=True),
-    enc("device_atomic", 14, gprs(INDEX, ATOMIC_DATA),
-        dep=DEP_MASK_12_17, retains=True),
-    enc("device_atomic_indirect", 14,
-        [*gprs(INDEX, ATOMIC_DATA),
-         gpr(SRC1, 94), gpr(SRC2)],
-        dep=DEP_MASK_12_17, retains=True),
-
-    # Subgroup ops and cooperative matrix (MMA).
-    enc("subgroup_ballot", 10, gprs(DST, SRC0),
-        dep=DEP_MASK_12_17, retains=True),
-    enc("subgroup_reduce", 8, gprs(DST, SRC0), dep=DEP_MASK_12_17, retains=True),
-    enc("subgroup_shuffle", 10, [gpr(DST), gpr(SRC0), gpr_imm(SRC1)],
-        dep=DEP_MASK_12_17, retains=True),
-    enc("subgroup_rotate", 12, [*gprs(DST, SRC0, SRC1), gpr_imm(SRC2)],
-        dep=DEP_MASK_12_17, retains=True),
-    enc("mma_f32", 12, [gpr(DST, 94), *src_gprs(3)], dep=DEP_MASK_12_17, retains=True),
-    enc("mma_f16", 12, [gpr(DST), *src_gprs(3)], dep=DEP_MASK_12_17, retains=True),
-
-    # Bit-extract, snorm packing, and narrow conversions.
-    enc("extr", 12, [*gprs(DST, SRC0, SRC1), gpr_imm(SRC2)], dep=DEP_MASK_12_17, retains=True),
-    enc("pack_snorm_2x16", 10, gprs(DST, SRC0, SRC1), dep=DEP_MASK_12_17, retains=True,
-        half_srcs=0x3, half_hi=0x3),
-    enc("pack_snorm_4x8", 20, [gpr(DST), *src_gprs(4)], dep=DEP_MASK_12_17, retains=True,
-        split_result=True, half_srcs=0xf, half_hi=0xf),
-    enc("int_to_half", 8, [gpr(DST), reg_src(SRC0)], dep=DEP_MASK_12_17, retains=True),
-    enc("float_to_narrow_int", 10, [gpr(DST), reg_src(SRC0)], dep=DEP_MASK_12_17, retains=True),
-
-    # Synchronization, threadgroup/local/private/spill memory, and waits.
-    # Barriers and device fences may issue with memory loads/atomics outstanding.
-    enc("workgroup_barrier", 6, prior=True, exempt=EXEMPT_MEM),
-    enc("device_fence", 6, prior=True, exempt=EXEMPT_MEM),
-    enc("halt", 4, prior=True),
-    enc("shared_load", 14, gprs(DST, SRC0), dep=DEP_MASK_12_17, retains=True),
-    enc("shared_atomic", 12, [gpr(DST), *gprs(ATOMIC_DATA, INDEX)],
-        dep=DEP_MASK_12_17, retains=True),
-    enc("shared_store", 14, gprs(SRC0, SRC1), dep=DEP_MASK_12_17, retains=True),
-    enc("local_store", 14, [gpr(SRC0)], dep=DEP_MASK_12_17, retains=True),
-    enc("local_store_indexed", 14, gprs(SRC0, SRC1), dep=DEP_MASK_12_17, retains=True),
-    enc("private_load", 12, gprs(DST, SRC0), dep=DEP_MASK_12_17, retains=True),
-    enc("private_store", 10, gprs(SRC0, SRC1), dep=DEP_MASK_12_17, retains=True),
-    enc("device_atomic_result", 8, [gpr(SRC0)]),
-    enc("spill_store", 10, [gpr(SRC0)], dep=DEP_MASK_45_61, retains=True),
-    enc("spill_load", 8, [gpr(DST)], dep=DEP_MASK_45_61),
-    enc("device_store_indirect", 14,
-        [gpr(INDEX), gpr(STORE_DATA, widths=W16_32_64, align=1), gpr(SRC1, 94), gpr(SRC2)],
-        dep=DEP_MASK_12_17, retains=True),
-    enc("tile_load_coords", 12, gprs(DST, SRC0)),
-    # Standalone scoreboard wait (byte 0 = 0x06, bits 10..15 = 6-slot mask).
-    enc("wait", 2),
-
-    # Uniform-capable SFU, native mesh, object calls, and ABI return.
-    enc("float_special_uniform", 10, [gpr(DST), reg_src(SRC0)], dep=DEP_MASK_12_17, retains=True),
-    # T8132 r6: implicit producer completing on slot 1 (or alternate slot 2); clobbers src0 halfword.
-    enc("mesh_control", 6,
-        [gpr(SRC0, widths=W16, flags=_ALLOC_CLOB), gpr(SRC1, widths=W16)],
-        dep=DEP_MASK_12_17, fixed_slot=1, fixed_alt=0x02,
-        half_srcs=0x3, half_hi=0x3),
-    enc("mesh_submit_scalar", 6,
-        [gpr(SRC0, 94, flags=_ALLOC_CLOB), gpr(SRC1, flags=_ALLOC_CLOB)],
-        dep=DEP_MASK_12_17, prior=True),
-    enc("mesh_submit_channel", 6,
-        [gpr(SRC0, 94, flags=_ALLOC_CLOB), gpr(SRC1, flags=_ALLOC_CLOB)],
-        dep=DEP_MASK_12_17, prior=True),
-    enc("object_call", 10, prior=True),
-    enc("object_return", 4, prior=True),
-    enc("object_resume", 6, prior=True),
-    enc("abi_return", 4, prior=True),
-    enc("pack_srgb_4x8", 20, [gpr(DST), *src_gprs(4)], dep=DEP_MASK_12_17, retains=True,
-        split_result=True, half_srcs=0xf, half_hi=0xf),
-    enc("unpack_norm_f16", 8, [gpr(DST), gpr(SRC0)], dep=DEP_MASK_12_17, retains=True),
-    enc("pack_norm_part", 10, gprs(DST, SRC0, SRC1), dep=DEP_MASK_12_17, retains=True,
-        half_srcs=0x3, half_hi=0x3),
-    enc("half_conv", 6, gprs(DST, SRC0), dep=DEP_IDX_45_47, retains=True),
-    enc("bfloat_conv", 8, gprs(DST, SRC0), dep=DEP_MASK_45_61, retains=True),
-    enc("zero_hi16", 4, [gpr(DST)]),
-    enc("get_sr16", 4, [gpr(DST)]),
-    enc("pub_mov", 4, [pub(DST), gpr(SRC0)]),
-)
-
-
-def validate_encodings(encodings: tuple[Encoding, ...]) -> None:
-    if not encodings:
-        raise ValueError("ENCODINGS must not be empty")
-
-    seen_names: set[str] = set()
-    seen_enums: set[str] = set()
-
-    for e in encodings:
-        if not re.fullmatch(r"[a-z][a-z0-9_]*", e.name):
-            raise ValueError(f"invalid encoding name: {e.name!r}")
-        if not re.fullmatch(r"AGX_APPLE9_ENC_[A-Z0-9_]+", e.enum_name):
-            raise ValueError(f"invalid enum name: {e.enum_name!r}")
-        if e.name in seen_names:
-            raise ValueError(f"duplicate encoding name: {e.name!r}")
-        if e.enum_name in seen_enums:
-            raise ValueError(f"duplicate enum name: {e.enum_name!r}")
-        seen_names.add(e.name)
-        seen_enums.add(e.enum_name)
-
-        if e.length <= 0 or e.length > 255 or (e.length % 2) != 0:
-            raise ValueError(f"{e.name}: invalid length {e.length}")
-        if len(e.operands) > MAX_ENCODING_OPERANDS:
-            raise ValueError(f"{e.name}: {len(e.operands)} operands exceeds max {MAX_ENCODING_OPERANDS}")
-        if e.dependency_layout not in VALID_DEPS:
-            raise ValueError(f"{e.name}: invalid dependency_layout {e.dependency_layout!r}")
-        if e.dependency_retains_sources and e.dependency_layout == DEP_NONE:
-            raise ValueError(f"{e.name}: dependency_retains_sources requires dependency_layout")
-        if not (0 <= e.fixed_producer_slot <= 6):
-            raise ValueError(f"{e.name}: invalid fixed_producer_slot {e.fixed_producer_slot}")
-        if e.fixed_producer_alternates:
-            if e.fixed_producer_slot == 0:
-                raise ValueError(f"{e.name}: fixed_producer_alternates requires fixed_producer_slot")
-            if e.fixed_producer_alternates < 0 or e.fixed_producer_alternates > 0x3F:
-                raise ValueError(f"{e.name}: invalid fixed_producer_alternates {e.fixed_producer_alternates:#x}")
-        if e.prior_completion_exempt:
-            if not e.requires_prior_completion:
-                raise ValueError(f"{e.name}: prior_completion_exempt requires requires_prior_completion")
-            for ex in e.prior_completion_exempt:
-                if ex not in VALID_EXEMPTIONS:
-                    raise ValueError(f"{e.name}: invalid exemption {ex!r}")
-        for field_name, mask in (
-            ("uniform_src_mask", e.uniform_src_mask),
-            ("immediate_src_mask", e.immediate_src_mask),
-            ("half_src_mask", e.half_src_mask),
-            ("half_src_hi_mask", e.half_src_hi_mask),
-            ("half_src_sext_mask", e.half_src_sext_mask),
-            ("wide_float_imm_mask", e.wide_float_imm_mask),
-        ):
-            if mask & ~0xF:
-                raise ValueError(f"{e.name}: {field_name} {mask:#x} exceeds 4-slot range")
-        if e.half_src_hi_mask & ~e.half_src_mask:
-            raise ValueError(f"{e.name}: half_src_hi_mask must be a subset of half_src_mask")
-        if e.half_src_sext_mask & ~e.half_src_mask:
-            raise ValueError(f"{e.name}: half_src_sext_mask must be a subset of half_src_mask")
-        if e.compare_literal_src1 and not (e.immediate_src_mask & 0x2):
-            raise ValueError(f"{e.name}: compare_literal_src1 requires SRC1 immediate support")
-
-        seen_roles: set[str] = set()
-        for idx, op in enumerate(e.operands):
-            if op.role not in VALID_ROLES:
-                raise ValueError(f"{e.name}[{idx}]: invalid role {op.role!r}")
-            if op.role in seen_roles:
-                raise ValueError(f"{e.name}[{idx}]: duplicate operand role {op.role!r}")
-            seen_roles.add(op.role)
-
-            if not op.files or len(op.files) != len(set(op.files)) or any(f not in VALID_FILES for f in op.files):
-                raise ValueError(f"{e.name}[{idx}]: invalid files {op.files!r}")
-            file_set = frozenset(op.files)
-            if file_set not in VALID_FILE_COMBOS:
-                raise ValueError(f"{e.name}[{idx}]: unsupported file combination {op.files!r}")
-            if not op.widths or len(op.widths) != len(set(op.widths)) or any(w not in VALID_WIDTHS for w in op.widths):
-                raise ValueError(f"{e.name}[{idx}]: invalid widths {op.widths!r}")
-            if len(op.flags) != len(set(op.flags)) or any(fl not in VALID_FLAGS for fl in op.flags):
-                raise ValueError(f"{e.name}[{idx}]: invalid flags {op.flags!r}")
-            if op.alignment_halves not in (1, 2, 4, 8, 16, 32):
-                raise ValueError(f"{e.name}[{idx}]: invalid alignment_halves {op.alignment_halves}")
-            if not (0 <= op.max_index <= 0xFF):
-                raise ValueError(f"{e.name}[{idx}]: invalid max_index {op.max_index}")
-            if not (0 <= op.uniform_max_index <= UNIFORM_COUNT - 1):
-                raise ValueError(f"{e.name}[{idx}]: invalid uniform_max_index {op.uniform_max_index}")
-
-            if file_set == frozenset({F_UNIFORM}):
-                if op.max_index >= UNIFORM_COUNT:
-                    raise ValueError(f"{e.name}[{idx}]: uniform max_index {op.max_index} >= {UNIFORM_COUNT}")
-                if PUB in op.flags:
-                    raise ValueError(f"{e.name}[{idx}]: uniform operand has invalid flags {op.flags!r}")
-                if op.uniform_max_index != 0:
-                    raise ValueError(f"{e.name}[{idx}]: uniform-only operand should not set uniform_max_index")
-            else:
-                if PUB in op.flags and file_set != frozenset({F_GPR}):
-                    raise ValueError(f"{e.name}[{idx}]: publication operand must use GPR file only")
-                limit = PUBLICATION_COUNT if PUB in op.flags else GPR_COUNT
-                if op.max_index >= limit:
-                    raise ValueError(f"{e.name}[{idx}]: GPR max_index {op.max_index} >= {limit}")
-                if F_UNIFORM not in file_set and op.uniform_max_index != 0:
-                    raise ValueError(f"{e.name}[{idx}]: non-uniform operand must not set uniform_max_index")
-
-
 def _or_expr(items: tuple[str, ...], zero: str = "0") -> str:
     return " | ".join(items) if items else zero
 
 
-def render_header(encodings: tuple[Encoding, ...]) -> str:
-    return (
-        "/*\n"
-        " * Copyright 2026 The Asahi Linux Contributors\n"
-        " * SPDX-License-Identifier: MIT\n"
-        " *\n"
-        " * Generated by agx_apple9_isa.py -- DO NOT EDIT.\n"
-        " */\n"
-        "\n"
-        "#ifndef AGX_APPLE9_MACHINE_TABLE_H\n"
-        "#define AGX_APPLE9_MACHINE_TABLE_H\n"
-        "\n"
-        "#include \"agx_apple9_machine.h\"\n"
-        "\n"
-        f"#define AGX_APPLE9_ISA_TABLE_COUNT {len(encodings)}u\n"
-        "\n"
-        "extern const struct agx_apple9_encoding_info\n"
-        "   agx_apple9_encodings[AGX_APPLE9_ENC_COUNT];\n"
-        "\n"
-        "#endif\n"
-    )
-
-
-def _render_operand(op: Operand) -> str:
-    fields = [
-        f".role = {op.role}",
-        f".files = {_or_expr(op.files, 'AGX_APPLE9_FILE_NONE')}",
-        f".widths = {_or_expr(op.widths)}",
-        f".max_index = {op.max_index}",
-    ]
-    if op.uniform_max_index:
-        fields.append(f".uniform_max_index = {op.uniform_max_index}")
-    fields.append(f".alignment_halves = {op.alignment_halves}")
-    if op.flags:
-        fields.append(f".flags = {_or_expr(op.flags)}")
-    return "{ " + ", ".join(fields) + " }"
-
-
-def render_source(encodings: tuple[Encoding, ...]) -> str:
-    lines = [
-        "/*",
-        " * Copyright 2026 The Asahi Linux Contributors",
-        " * SPDX-License-Identifier: MIT",
-        " *",
-        " * Generated by agx_apple9_isa.py -- DO NOT EDIT.",
-        " */",
-        "",
-        '#include "agx_apple9_machine_table.h"',
-        "",
-        "#include <assert.h>",
-        "",
-        "static_assert(AGX_APPLE9_ISA_TABLE_COUNT == AGX_APPLE9_ENC_COUNT,",
-        '              "agx_apple9_isa.py and enum agx_apple9_encoding count mismatch");',
-        f"static_assert(AGX_APPLE9_GPR_COUNT == {GPR_COUNT},",
-        '              "agx_apple9_isa.py GPR_COUNT mismatch");',
-        f"static_assert(AGX_APPLE9_UNIFORM_COUNT == {UNIFORM_COUNT},",
-        '              "agx_apple9_isa.py UNIFORM_COUNT mismatch");',
-        f"static_assert(AGX_APPLE9_PUBLICATION_COUNT == {PUBLICATION_COUNT},",
-        '              "agx_apple9_isa.py PUBLICATION_COUNT mismatch");',
-        f"static_assert(AGX_APPLE9_MAX_ENCODING_OPERANDS == {MAX_ENCODING_OPERANDS},",
-        '              "agx_apple9_isa.py MAX_ENCODING_OPERANDS mismatch");',
-        "",
-        *[
-            f'static_assert({e.enum_name} == {idx}u, "{e.enum_name} enum index mismatch");'
-            for idx, e in enumerate(encodings)
-        ],
-        "",
-        "const struct agx_apple9_encoding_info agx_apple9_encodings[AGX_APPLE9_ENC_COUNT] = {",
-    ]
-
-    for e in encodings:
-        lines.append(f"   [{e.enum_name}] = {{")
-        lines.append(f'      .name = "{e.name}",')
-        lines.append(f"      .length = {e.length},")
-        if e.operands:
-            lines.append(f"      .operand_count = {len(e.operands)},")
-        if e.dependency_layout != DEP_NONE:
-            lines.append(f"      .dependency_layout = {e.dependency_layout},")
-        if e.dependency_retains_sources:
-            lines.append("      .dependency_retains_sources = true,")
-        if e.fixed_producer_slot:
-            lines.append(f"      .fixed_producer_slot = {e.fixed_producer_slot},")
-        if e.fixed_producer_alternates:
-            lines.append(f"      .fixed_producer_alternates = {e.fixed_producer_alternates:#x},")
-        if e.requires_prior_completion:
-            lines.append("      .requires_prior_completion = true,")
-        if e.prior_completion_exempt:
-            lines.append(f"      .prior_completion_exempt = {_or_expr(e.prior_completion_exempt)},")
-        if e.split_result:
-            lines.append("      .split_result = true,")
-        if e.uniform_src_mask:
-            lines.append(f"      .uniform_src_mask = {e.uniform_src_mask:#x},")
-        if e.immediate_src_mask:
-            lines.append(f"      .immediate_src_mask = {e.immediate_src_mask:#x},")
-        if e.half_src_mask:
-            lines.append(f"      .half_src_mask = {e.half_src_mask:#x},")
-        if e.half_src_hi_mask:
-            lines.append(f"      .half_src_hi_mask = {e.half_src_hi_mask:#x},")
-        if e.half_src_sext_mask:
-            lines.append(f"      .half_src_sext_mask = {e.half_src_sext_mask:#x},")
-        if e.wide_float_imm_mask:
-            lines.append(f"      .wide_float_imm_mask = {e.wide_float_imm_mask:#x},")
-        if e.integer_immediates:
-            lines.append("      .integer_immediates = true,")
-        if e.compare_literal_src1:
-            lines.append("      .compare_literal_src1 = true,")
-        if e.operands:
-            lines.append("      .operands = {")
-            for op in e.operands:
-                lines.append(f"         {_render_operand(op)},")
-            lines.append("      },")
-        lines.append("   },")
-
-    lines.extend([
-        "};",
-        "",
-        "static_assert((sizeof(agx_apple9_encodings) / sizeof(agx_apple9_encodings[0])) ==",
-        "                 AGX_APPLE9_ENC_COUNT,",
-        '              "every Apple9 encoding needs a machine-model entry");',
-        "",
-    ])
-    return "\n".join(lines)
-
-
-def check_against_header(encodings: tuple[Encoding, ...], header_path: Path) -> None:
-    text = header_path.read_text(encoding="utf-8")
-    m = re.search(r"enum\s+agx_apple9_encoding\s*\{(.*?)\};", text, flags=re.S)
-    if not m:
-        raise ValueError(f"could not find enum agx_apple9_encoding in {header_path}")
-    body = re.sub(r"/\*.*?\*/", "", m.group(1), flags=re.S)
-    body = re.sub(r"//[^\n]*", "", body)
-    header_enums: list[str] = []
-    for raw in body.split(","):
-        tok = raw.strip()
-        if not tok:
-            continue
-        has_assign = "=" in tok
-        ident = tok.split("=", 1)[0].strip()
-        if ident == "AGX_APPLE9_ENC_PSEUDO":
-            continue
-        if has_assign:
-            raise ValueError(
-                f"unexpected explicit enum value in {header_path}: {tok!r}"
-            )
-        if ident == "AGX_APPLE9_ENC_COUNT":
-            continue
-        header_enums.append(ident)
-
-    table_enums = [e.enum_name for e in encodings]
-    if header_enums != table_enums:
-        missing = sorted(set(header_enums) - set(table_enums))
-        extra = sorted(set(table_enums) - set(header_enums))
-        raise ValueError(
-            f"enum agx_apple9_encoding mismatch vs {header_path}: "
-            f"header={len(header_enums)}, table={len(table_enums)}, "
-            f"missing={missing}, extra={extra}"
-        )
-
-
 # ---------------------------------------------------------------------------
-# Phase 2 & 3: VIR opcode table, parameterized families & texture-mode map
+# VIR opcode table, parameterized families & texture-mode map
 # ---------------------------------------------------------------------------
 
 K_PSEUDO = "AGX_APPLE9_VIR_KIND_PSEUDO"
@@ -904,9 +111,14 @@ P_FP16_HALF = "AGX_APPLE9_VIR_PROP_FP16_HALF_SRC"
 P_INT_HALF = "AGX_APPLE9_VIR_PROP_INT_HALF_SRC"
 P_NO_DEST = "AGX_APPLE9_VIR_PROP_NO_DEST"
 P_HALF = "AGX_APPLE9_VIR_PROP_HALF_OP"
+P_RETAINS = "AGX_APPLE9_VIR_PROP_DEPENDENCY_RETAINS_SRCS"
+P_PRIOR = "AGX_APPLE9_VIR_PROP_REQUIRES_PRIOR_COMPLETION"
+P_SPLIT = "AGX_APPLE9_VIR_PROP_SPLIT_RESULT"
+P_INT_IMM = "AGX_APPLE9_VIR_PROP_INT_IMMEDIATE"
 VALID_PROPS = {
     P_PURE, P_PURE_MULTI, P_SAT, P_SPEC_U, P_OPT_BAR, P_CTRL, P_COMM,
     P_IADD_SAT, P_OPT_U, P_DUAL_U, P_FP16_HALF, P_INT_HALF, P_NO_DEST, P_HALF,
+    P_RETAINS, P_PRIOR, P_SPLIT, P_INT_IMM,
 }
 
 ARITY_VAR = 0xFF
@@ -962,13 +174,18 @@ class VirOpcode:
     enum_name: str
     kind: str
     family: str
-    fixed_encoding: str | None
+    dependency_layout: str
     arity: int
     inline_uniform_mask: int
     inline_immediate_mask: int
     half_src_mask: int
     half_src_hi_mask: int
     half_src_sext_mask: int
+    wide_float_imm_mask: int
+    clobber_src_mask: int
+    fixed_producer_slot: int
+    fixed_producer_alternates: int
+    prior_completion_exempt: tuple[str, ...]
     props: tuple[str, ...]
     payload: FixedBytes | I2FParams | F2IParams | FSpecialParams | MinMaxParams | BitUnaryParams | None = None
 
@@ -978,13 +195,18 @@ def vir(
     kind: str,
     *,
     fam: str = FAM_NONE,
-    enc_name: str | None = None,
+    dep: str = DEP_NONE,
     arity: int = ARITY_VAR,
     u_mask: int = 0,
     i_mask: int = 0,
     half: int = 0,
     half_hi: int = 0,
     half_sext: int = 0,
+    wfimm: int = 0,
+    clob: int = 0,
+    fslot: int = 0,
+    falt: int = 0,
+    exempt: str | tuple[str, ...] = (),
     props: str | tuple[str, ...] = (),
     payload: FixedBytes | I2FParams | F2IParams | FSpecialParams | MinMaxParams | BitUnaryParams | None = None,
 ) -> VirOpcode:
@@ -993,37 +215,42 @@ def vir(
         enum_name=f"AGX_APPLE9_VIR_{name}",
         kind=kind,
         family=fam,
-        fixed_encoding=f"AGX_APPLE9_ENC_{enc_name.upper()}" if enc_name else None,
+        dependency_layout=dep,
         arity=arity,
         inline_uniform_mask=u_mask,
         inline_immediate_mask=i_mask,
         half_src_mask=half,
         half_src_hi_mask=half_hi,
         half_src_sext_mask=half_sext,
+        wide_float_imm_mask=wfimm,
+        clobber_src_mask=clob,
+        fixed_producer_slot=fslot,
+        fixed_producer_alternates=falt,
+        prior_completion_exempt=_as_tuple(exempt),
         props=_as_tuple(props),
         payload=payload,
     )
 
 
-def _fixed_bytes(name: str, enc_name: str, data: tuple[int, ...], *,
+def _fixed_bytes(name: str, data: tuple[int, ...], *,
                  props: tuple[str, ...] = (P_CTRL, P_NO_DEST)) -> VirOpcode:
-    return vir(name, K_FIXED, fam=FAM_FIXED_BYTES, enc_name=enc_name, arity=0,
+    return vir(name, K_FIXED, fam=FAM_FIXED_BYTES, arity=0,
                props=props, payload=FixedBytes(data))
 
 
-def _i2f(name: str, enc_name: str, is_f32_dst: bool, is_32bit_src: bool,
+def _i2f(name: str, is_f32_dst: bool, is_32bit_src: bool,
          is_signed: bool, *, opt_u: bool = False) -> VirOpcode:
-    props = (P_PURE, P_OPT_U) if opt_u else (P_PURE,)
+    props = (P_PURE, P_OPT_U, P_RETAINS) if opt_u else (P_PURE, P_RETAINS)
     b6_type = (0x08 if is_32bit_src else 0x00) | (0x04 if is_f32_dst else 0x00)
-    return vir(name, K_FAMILY, fam=FAM_I2F, enc_name=enc_name, arity=1,
+    return vir(name, K_FAMILY, fam=FAM_I2F, dep=DEP_MASK_12_17, arity=1,
                u_mask=0x1, props=props,
                payload=I2FParams(b6_type, 0x60 if is_signed else 0x20))
 
 
-def _f2i(name: str, enc_name: str, wide: bool, b7: int, b8: int, *,
+def _f2i(name: str, wide: bool, b7: int, b8: int, *,
          opt_u: bool = False) -> VirOpcode:
-    props = (P_PURE, P_OPT_U) if opt_u else (P_PURE,)
-    return vir(name, K_FAMILY, fam=FAM_F2I, enc_name=enc_name, arity=1,
+    props = (P_PURE, P_OPT_U, P_RETAINS) if opt_u else (P_PURE, P_RETAINS)
+    return vir(name, K_FAMILY, fam=FAM_F2I, dep=DEP_MASK_12_17, arity=1,
                u_mask=0x1, props=props, payload=F2IParams(wide, b7, b8))
 
 
@@ -1031,15 +258,14 @@ def _fspec(name: str, *, half: bool, family: int = 0, function: int = 0,
            precision: int = 0x40, rounding: int = 0, reciprocal: bool = False,
            wide_factor: bool = False, sat: bool = False,
            spec_u: bool = False) -> VirOpcode:
-    props_list = [P_PURE]
+    props_list = [P_PURE, P_RETAINS]
     if half:
         props_list.append(P_HALF)
     if sat:
         props_list.append(P_SAT)
     if spec_u:
         props_list.extend((P_SPEC_U, P_OPT_U))
-    enc_name = "half_special" if half else (None if spec_u else "float_special")
-    return vir(name, K_FAMILY, fam=FAM_FSPECIAL, enc_name=enc_name, arity=1,
+    return vir(name, K_FAMILY, fam=FAM_FSPECIAL, dep=DEP_MASK_12_17, arity=1,
                u_mask=0x1 if spec_u else 0, props=tuple(props_list),
                payload=FSpecialParams(family, function, precision, rounding,
                                       reciprocal, half, wide_factor))
@@ -1047,14 +273,13 @@ def _fspec(name: str, *, half: bool, family: int = 0, function: int = 0,
 
 def _minmax(name: str, select: int, *, half: bool = False,
             floating: bool = False) -> VirOpcode:
-    props_list = [P_PURE, P_OPT_U]
+    props_list = [P_PURE, P_OPT_U, P_RETAINS]
     if half:
         props_list.append(P_HALF)
     if not floating:
-        props_list.append(P_COMM)
-    return vir(name, K_FAMILY, fam=FAM_MINMAX,
-               enc_name="half_minmax" if half else "minmax_compact", arity=2,
-               u_mask=0x3, i_mask=0x2,
+        props_list.extend((P_COMM, P_INT_IMM))
+    return vir(name, K_FAMILY, fam=FAM_MINMAX, dep=DEP_IDX_45_47, arity=2,
+               u_mask=0x3, i_mask=0x2, wfimm=0x2 if floating else 0,
                props=tuple(props_list),
                payload=MinMaxParams(select, floating))
 
@@ -1063,97 +288,101 @@ def _minmax(name: str, select: int, *, half: bool = False,
 VIR_OPCODES: tuple[VirOpcode, ...] = (
     vir("IMM", K_CUSTOM, arity=0, props=P_PURE),
     vir("GET_SR", K_CUSTOM, arity=0),
-    vir("DEVICE_LOAD", K_CUSTOM),
+    vir("DEVICE_LOAD", K_CUSTOM, dep=DEP_MASK_12_17, props=P_RETAINS),
     vir("PUBLICATION_TUPLE", K_CUSTOM),
     vir("TEXTURE_SAMPLE", K_CUSTOM),
     vir("IMAGE_STORE", K_CUSTOM, props=P_NO_DEST),
-    vir("BLOCK_IMAGE_STORE", K_CUSTOM, props=P_NO_DEST),
+    vir("BLOCK_IMAGE_STORE", K_CUSTOM, fslot=1, props=P_NO_DEST),
 
     # Bit-unary family.
-    vir("BIT_COUNT", K_FAMILY, fam=FAM_BIT_UNARY, enc_name="bit_unary", arity=1,
-        u_mask=0x1, props=(P_PURE, P_OPT_U), payload=BitUnaryParams(0x27, 0x05, True)),
-    vir("UFIND_MSB", K_FAMILY, fam=FAM_BIT_UNARY, enc_name="bit_unary", arity=1,
-        u_mask=0x1, props=(P_PURE, P_OPT_U), payload=BitUnaryParams(0xA7, 0x05, False)),
-    vir("BIT_REVERSE", K_FAMILY, fam=FAM_BIT_UNARY, enc_name="bit_unary", arity=1,
-        u_mask=0x1, props=(P_PURE, P_OPT_U), payload=BitUnaryParams(0xA7, 0x04, False)),
+    vir("BIT_COUNT", K_FAMILY, fam=FAM_BIT_UNARY, dep=DEP_MASK_12_17, arity=1,
+        u_mask=0x1, props=(P_PURE, P_OPT_U, P_RETAINS), payload=BitUnaryParams(0x27, 0x05, True)),
+    vir("UFIND_MSB", K_FAMILY, fam=FAM_BIT_UNARY, dep=DEP_MASK_12_17, arity=1,
+        u_mask=0x1, props=(P_PURE, P_OPT_U, P_RETAINS), payload=BitUnaryParams(0xA7, 0x05, False)),
+    vir("BIT_REVERSE", K_FAMILY, fam=FAM_BIT_UNARY, dep=DEP_MASK_12_17, arity=1,
+        u_mask=0x1, props=(P_PURE, P_OPT_U, P_RETAINS), payload=BitUnaryParams(0xA7, 0x04, False)),
 
     # Integer/float conversions.
-    _i2f("U2F32", "uint_to_float", True, True, False, opt_u=True),
-    _i2f("I2F32", "sint_to_float", True, True, True, opt_u=True),
-    _f2i("F2I32", "float_to_sint", True, 0x48, 0x03, opt_u=True),
-    _f2i("F2U32", "float_to_uint", True, 0x08, 0x02, opt_u=True),
-    _i2f("U2F16", "int_to_half", False, True, False),
-    _i2f("I2F16", "int_to_half", False, True, True),
-    _i2f("U16_2F16", "int_to_half", False, False, False),
-    _i2f("I16_2F16", "int_to_half", False, False, True),
-    _f2i("F2I16", "float_to_narrow_int", False, 0xC8, 0x02),
-    _f2i("F2U16", "float_to_narrow_int", False, 0x08, 0x03),
-    _f2i("F2I8", "float_to_narrow_int", False, 0x48, 0x02),
-    _f2i("F2U8", "float_to_narrow_int", False, 0x88, 0x02),
+    _i2f("U2F32", True, True, False, opt_u=True),
+    _i2f("I2F32", True, True, True, opt_u=True),
+    _f2i("F2I32", True, 0x48, 0x03, opt_u=True),
+    _f2i("F2U32", True, 0x08, 0x02, opt_u=True),
+    _i2f("U2F16", False, True, False),
+    _i2f("I2F16", False, True, True),
+    _i2f("U16_2F16", False, False, False),
+    _i2f("I16_2F16", False, False, True),
+    _f2i("F2I16", False, 0xC8, 0x02),
+    _f2i("F2U16", False, 0x08, 0x03),
+    _f2i("F2I8", False, 0x48, 0x02),
+    _f2i("F2U8", False, 0x88, 0x02),
 
     # Half/bfloat/norm/format pack & unpack.
-    vir("F2F16", K_CUSTOM, enc_name="float_to_half_zext", arity=1, props=P_PURE),
-    vir("PACK_HALF_2X16", K_CUSTOM, enc_name="pack_half_2x16", arity=2, props=P_PURE),
-    vir("F2BF", K_CUSTOM, enc_name="float_to_bfloat_zext", arity=1, props=P_PURE),
-    vir("PACK_BFLOAT_2X16", K_CUSTOM, enc_name="pack_bfloat_2x16", arity=2, props=P_PURE),
-    vir("PACK_UNORM_2X16", K_CUSTOM, enc_name="pack_unorm_2x16", arity=2,
-        half=0x3, half_hi=0x3, props=(P_PURE, P_FP16_HALF)),
-    vir("PACK_UNORM_4X8", K_CUSTOM, enc_name="pack_unorm_4x8", arity=4,
-        half=0xf, half_hi=0xf, props=(P_PURE, P_FP16_HALF)),
-    vir("PACK_SNORM_2X16", K_CUSTOM, enc_name="pack_snorm_2x16", arity=2,
-        half=0x3, half_hi=0x3, props=(P_PURE, P_FP16_HALF)),
-    vir("PACK_SNORM_4X8", K_CUSTOM, enc_name="pack_snorm_4x8", arity=4,
-        half=0xf, half_hi=0xf, props=(P_PURE, P_FP16_HALF)),
-    vir("PACK_SRGB_4X8", K_CUSTOM, enc_name="pack_srgb_4x8", arity=4,
-        half=0xf, half_hi=0xf, props=(P_PURE, P_FP16_HALF)),
-    vir("PACK_FORMAT", K_CUSTOM, props=P_PURE),
-    vir("UNPACK_HALF", K_CUSTOM, enc_name="half_to_float", arity=1, props=P_PURE),
-    vir("UNPACK_NORM", K_CUSTOM, arity=1, props=(P_PURE, P_PURE_MULTI)),
+    vir("F2F16", K_CUSTOM, dep=DEP_IDX_45_47, arity=1, props=(P_PURE, P_RETAINS)),
+    vir("PACK_HALF_2X16", K_CUSTOM, dep=DEP_IDX_45_47, arity=2,
+        props=(P_PURE, P_RETAINS, P_SPLIT)),
+    vir("F2BF", K_CUSTOM, dep=DEP_MASK_45_61, arity=1, props=(P_PURE, P_RETAINS)),
+    vir("PACK_BFLOAT_2X16", K_CUSTOM, dep=DEP_MASK_45_61, arity=2,
+        props=(P_PURE, P_RETAINS, P_SPLIT)),
+    vir("PACK_UNORM_2X16", K_CUSTOM, dep=DEP_MASK_12_17, arity=2,
+        half=0x3, half_hi=0x3, props=(P_PURE, P_FP16_HALF, P_RETAINS)),
+    vir("PACK_UNORM_4X8", K_CUSTOM, dep=DEP_MASK_12_17, arity=4,
+        half=0xf, half_hi=0xf, props=(P_PURE, P_FP16_HALF, P_RETAINS, P_SPLIT)),
+    vir("PACK_SNORM_2X16", K_CUSTOM, dep=DEP_MASK_12_17, arity=2,
+        half=0x3, half_hi=0x3, props=(P_PURE, P_FP16_HALF, P_RETAINS)),
+    vir("PACK_SNORM_4X8", K_CUSTOM, dep=DEP_MASK_12_17, arity=4,
+        half=0xf, half_hi=0xf, props=(P_PURE, P_FP16_HALF, P_RETAINS, P_SPLIT)),
+    vir("PACK_SRGB_4X8", K_CUSTOM, dep=DEP_MASK_12_17, arity=4,
+        half=0xf, half_hi=0xf, props=(P_PURE, P_FP16_HALF, P_RETAINS, P_SPLIT)),
+    vir("PACK_FORMAT", K_CUSTOM, dep=DEP_MASK_12_17, props=(P_PURE, P_RETAINS)),
+    vir("UNPACK_HALF", K_CUSTOM, dep=DEP_IDX_45_47, arity=1, props=(P_PURE, P_RETAINS)),
+    vir("UNPACK_NORM", K_CUSTOM, dep=DEP_MASK_12_17, arity=1,
+        props=(P_PURE, P_PURE_MULTI, P_RETAINS)),
 
     # Integer ALU, logic, uniforms, shifts, extr, minmax.
-    vir("IADD", K_FAMILY, fam=FAM_IADD, enc_name="int_add_extended", arity=2,
+    vir("IADD", K_FAMILY, fam=FAM_IADD, dep=DEP_MASK_12_17, arity=2,
         u_mask=0x3, i_mask=0x3, half=0x3, half_hi=0x3, half_sext=0x3,
-        props=(P_PURE, P_COMM, P_IADD_SAT, P_OPT_U, P_DUAL_U, P_INT_HALF)),
-    vir("ISUB", K_FAMILY, fam=FAM_IADD, enc_name="int_add_extended", arity=2,
+        props=(P_PURE, P_COMM, P_IADD_SAT, P_OPT_U, P_DUAL_U, P_INT_HALF, P_RETAINS, P_INT_IMM)),
+    vir("ISUB", K_FAMILY, fam=FAM_IADD, dep=DEP_MASK_12_17, arity=2,
         u_mask=0x3, i_mask=0x3, half=0x3, half_hi=0x3, half_sext=0x3,
-        props=(P_PURE, P_IADD_SAT, P_OPT_U, P_DUAL_U, P_INT_HALF)),
-    vir("IMAD", K_CUSTOM, enc_name="int_mad_extended", arity=3,
+        props=(P_PURE, P_IADD_SAT, P_OPT_U, P_DUAL_U, P_INT_HALF, P_RETAINS, P_INT_IMM)),
+    vir("IMAD", K_CUSTOM, dep=DEP_MASK_12_17, arity=3,
         u_mask=0x7, i_mask=0x6, half=0x7, half_hi=0x7, half_sext=0x1,
-        props=(P_PURE, P_COMM, P_OPT_U, P_DUAL_U, P_INT_HALF)),
-    vir("IMUL_WIDE", K_CUSTOM, enc_name="int_mul_wide", arity=2,
+        props=(P_PURE, P_COMM, P_OPT_U, P_DUAL_U, P_INT_HALF, P_RETAINS, P_INT_IMM)),
+    vir("IMUL_WIDE", K_CUSTOM, dep=DEP_MASK_12_17, arity=2,
         u_mask=0x3, i_mask=0x2,
-        props=(P_PURE, P_PURE_MULTI, P_COMM, P_OPT_U, P_DUAL_U)),
-    vir("IAND", K_FAMILY, fam=FAM_LOGIC, arity=2, u_mask=0x3, i_mask=0x2,
-        props=(P_PURE, P_COMM, P_OPT_U)),
-    vir("IANDN", K_FAMILY, fam=FAM_LOGIC, arity=2, u_mask=0x3, i_mask=0x2,
-        props=P_PURE),
-    vir("IOR", K_FAMILY, fam=FAM_LOGIC, arity=2, u_mask=0x3, i_mask=0x2,
-        props=(P_PURE, P_COMM, P_OPT_U)),
-    vir("IXOR", K_FAMILY, fam=FAM_LOGIC, arity=2, u_mask=0x3, i_mask=0x2,
-        props=(P_PURE, P_COMM, P_OPT_U)),
-    vir("IOR_UNIFORM", K_CUSTOM, props=P_PURE),
-    vir("STORE_UNIFORM", K_CUSTOM, props=P_NO_DEST),
-    vir("ISHR", K_FAMILY, fam=FAM_SHIFT, u_mask=0x3,
-        props=(P_PURE, P_OPT_U, P_DUAL_U)),
-    vir("USHR", K_FAMILY, fam=FAM_SHIFT, u_mask=0x3,
-        props=(P_PURE, P_OPT_U, P_DUAL_U)),
-    vir("ISHL", K_FAMILY, fam=FAM_SHIFT, u_mask=0x3,
-        props=(P_PURE, P_OPT_U, P_DUAL_U)),
-    vir("EXTR", K_CUSTOM, enc_name="extr", arity=3, i_mask=0x4, props=P_PURE),
+        props=(P_PURE, P_PURE_MULTI, P_COMM, P_OPT_U, P_DUAL_U, P_RETAINS, P_INT_IMM)),
+    vir("IAND", K_FAMILY, fam=FAM_LOGIC, dep=DEP_MASK_45_61, arity=2, u_mask=0x3, i_mask=0x2,
+        props=(P_PURE, P_COMM, P_OPT_U, P_RETAINS, P_INT_IMM)),
+    vir("IANDN", K_FAMILY, fam=FAM_LOGIC, dep=DEP_MASK_45_61, arity=2, u_mask=0x3, i_mask=0x2,
+        props=(P_PURE, P_RETAINS, P_INT_IMM)),
+    vir("IOR", K_FAMILY, fam=FAM_LOGIC, dep=DEP_MASK_45_61, arity=2, u_mask=0x3, i_mask=0x2,
+        props=(P_PURE, P_COMM, P_OPT_U, P_RETAINS, P_INT_IMM)),
+    vir("IXOR", K_FAMILY, fam=FAM_LOGIC, dep=DEP_MASK_45_61, arity=2, u_mask=0x3, i_mask=0x2,
+        props=(P_PURE, P_COMM, P_OPT_U, P_RETAINS, P_INT_IMM)),
+    vir("IOR_UNIFORM", K_CUSTOM, dep=DEP_MASK_45_61, props=(P_PURE, P_RETAINS)),
+    vir("STORE_UNIFORM", K_CUSTOM, dep=DEP_MASK_12_17, props=(P_NO_DEST, P_RETAINS)),
+    vir("ISHR", K_FAMILY, fam=FAM_SHIFT, dep=DEP_MASK_12_17, u_mask=0x3,
+        props=(P_PURE, P_OPT_U, P_DUAL_U, P_RETAINS)),
+    vir("USHR", K_FAMILY, fam=FAM_SHIFT, dep=DEP_MASK_12_17, u_mask=0x3,
+        props=(P_PURE, P_OPT_U, P_DUAL_U, P_RETAINS)),
+    vir("ISHL", K_FAMILY, fam=FAM_SHIFT, dep=DEP_MASK_12_17, u_mask=0x3,
+        props=(P_PURE, P_OPT_U, P_DUAL_U, P_RETAINS)),
+    vir("EXTR", K_CUSTOM, dep=DEP_MASK_12_17, arity=3, i_mask=0x4, props=(P_PURE, P_RETAINS)),
     _minmax("IMIN", 7),
     _minmax("IMAX", 6),
     _minmax("UMIN", 5),
     _minmax("UMAX", 4),
 
     # Half-precision float ALU and SFU.
-    vir("HADD", K_FAMILY, fam=FAM_HALF_ALU, enc_name="half2", arity=2,
-        u_mask=0x3, props=(P_PURE, P_SAT, P_COMM, P_OPT_U, P_DUAL_U, P_HALF)),
-    vir("HSUB", K_FAMILY, fam=FAM_HALF_ALU, enc_name="half2", arity=2,
-        u_mask=0x3, props=(P_PURE, P_SAT, P_OPT_U, P_DUAL_U, P_HALF)),
-    vir("HMUL", K_FAMILY, fam=FAM_HALF_ALU, enc_name="half2", arity=2,
-        u_mask=0x3, props=(P_PURE, P_SAT, P_COMM, P_OPT_U, P_DUAL_U, P_HALF)),
-    vir("HFMA", K_FAMILY, fam=FAM_HALF_ALU, enc_name="half3", arity=3,
-        u_mask=0x7, i_mask=0x6, props=(P_PURE, P_SAT, P_COMM, P_OPT_U, P_DUAL_U, P_HALF)),
+    vir("HADD", K_FAMILY, fam=FAM_HALF_ALU, dep=DEP_IDX_45_47, arity=2,
+        u_mask=0x3, props=(P_PURE, P_SAT, P_COMM, P_OPT_U, P_DUAL_U, P_HALF, P_RETAINS)),
+    vir("HSUB", K_FAMILY, fam=FAM_HALF_ALU, dep=DEP_IDX_45_47, arity=2,
+        u_mask=0x3, props=(P_PURE, P_SAT, P_OPT_U, P_DUAL_U, P_HALF, P_RETAINS)),
+    vir("HMUL", K_FAMILY, fam=FAM_HALF_ALU, dep=DEP_IDX_45_47, arity=2,
+        u_mask=0x3, props=(P_PURE, P_SAT, P_COMM, P_OPT_U, P_DUAL_U, P_HALF, P_RETAINS)),
+    vir("HFMA", K_FAMILY, fam=FAM_HALF_ALU, dep=DEP_IDX_61_63, arity=3,
+        u_mask=0x7, i_mask=0x6, wfimm=0x6,
+        props=(P_PURE, P_SAT, P_COMM, P_OPT_U, P_DUAL_U, P_HALF, P_RETAINS)),
     _minmax("HMIN", 1, half=True, floating=True),
     _minmax("HMAX", 0, half=True, floating=True),
     _fspec("HRCP", half=True, family=1, precision=0x48, rounding=0x20, reciprocal=True, sat=True),
@@ -1161,8 +390,8 @@ VIR_OPCODES: tuple[VirOpcode, ...] = (
            reciprocal=True, wide_factor=True),
     _fspec("HRSQ", half=True, family=1, function=1, sat=True),
     _fspec("HSQRT_FACTOR", half=True, function=1, wide_factor=True),
-    vir("HMUL_MIXED", K_FAMILY, fam=FAM_HALF_ALU, enc_name="half2", arity=2,
-        props=(P_PURE, P_SAT, P_HALF)),
+    vir("HMUL_MIXED", K_FAMILY, fam=FAM_HALF_ALU, dep=DEP_IDX_45_47, arity=2,
+        props=(P_PURE, P_SAT, P_HALF, P_RETAINS)),
     _fspec("HEXP2", half=True, family=1, function=2, sat=True),
     _fspec("HLOG2", half=True, function=2, sat=True),
     _fspec("HFLOOR", half=True, rounding=2),
@@ -1171,24 +400,27 @@ VIR_OPCODES: tuple[VirOpcode, ...] = (
     _fspec("HROUND_EVEN", half=True),
 
     # Single-precision float ALU, cube, SFU, derivatives, select.
-    vir("FADD", K_FAMILY, fam=FAM_FLOAT2, arity=2, u_mask=0x3,
+    vir("FADD", K_FAMILY, fam=FAM_FLOAT2, dep=DEP_IDX_45_47, arity=2, u_mask=0x3,
         half=0x3, half_hi=0x3,
-        props=(P_PURE, P_SAT, P_COMM, P_OPT_U, P_DUAL_U, P_FP16_HALF)),
-    vir("FSUB", K_FAMILY, fam=FAM_FLOAT2, arity=2, u_mask=0x3,
+        props=(P_PURE, P_SAT, P_COMM, P_OPT_U, P_DUAL_U, P_FP16_HALF, P_RETAINS)),
+    vir("FSUB", K_FAMILY, fam=FAM_FLOAT2, dep=DEP_IDX_45_47, arity=2, u_mask=0x3,
         half=0x3, half_hi=0x3,
-        props=(P_PURE, P_SAT, P_OPT_U, P_DUAL_U, P_FP16_HALF)),
-    vir("FMUL", K_FAMILY, fam=FAM_FLOAT2, arity=2, u_mask=0x3,
+        props=(P_PURE, P_SAT, P_OPT_U, P_DUAL_U, P_FP16_HALF, P_RETAINS)),
+    vir("FMUL", K_FAMILY, fam=FAM_FLOAT2, dep=DEP_IDX_45_47, arity=2, u_mask=0x3,
         half=0x3, half_hi=0x3,
-        props=(P_PURE, P_SAT, P_COMM, P_OPT_U, P_DUAL_U, P_FP16_HALF)),
-    vir("FMUL_PROJECT", K_FAMILY, fam=FAM_FLOAT2, enc_name="float2_project", arity=2),
-    vir("FADD_IMM", K_FAMILY, fam=FAM_FLOAT2_IMM, arity=1, props=(P_PURE, P_SAT)),
-    vir("FMUL_IMM", K_FAMILY, fam=FAM_FLOAT2_IMM, arity=1, props=(P_PURE, P_SAT)),
-    vir("FSAT", K_CUSTOM, arity=1, props=(P_PURE, P_SAT)),
+        props=(P_PURE, P_SAT, P_COMM, P_OPT_U, P_DUAL_U, P_FP16_HALF, P_RETAINS)),
+    vir("FMUL_PROJECT", K_FAMILY, fam=FAM_FLOAT2, arity=2),
+    vir("FADD_IMM", K_FAMILY, fam=FAM_FLOAT2_IMM, dep=DEP_IDX_45_47, arity=1,
+        props=(P_PURE, P_SAT, P_RETAINS)),
+    vir("FMUL_IMM", K_FAMILY, fam=FAM_FLOAT2_IMM, dep=DEP_IDX_45_47, arity=1,
+        props=(P_PURE, P_SAT, P_RETAINS)),
+    vir("FSAT", K_CUSTOM, dep=DEP_MASK_45_61, arity=1, props=(P_PURE, P_SAT, P_RETAINS)),
     _minmax("FMIN", 1, floating=True),
     _minmax("FMAX", 0, floating=True),
-    vir("FMA", K_CUSTOM, arity=3, u_mask=0x7, i_mask=0x6, half=0x6, half_hi=0x4,
-        props=(P_PURE, P_SAT, P_COMM, P_OPT_U, P_DUAL_U, P_FP16_HALF)),
-    vir("CUBE", K_CUSTOM, enc_name="cube", arity=3),
+    vir("FMA", K_CUSTOM, dep=DEP_IDX_61_63, arity=3, u_mask=0x7, i_mask=0x6,
+        half=0x6, half_hi=0x4, wfimm=0x4,
+        props=(P_PURE, P_SAT, P_COMM, P_OPT_U, P_DUAL_U, P_FP16_HALF, P_RETAINS)),
+    vir("CUBE", K_CUSTOM, dep=DEP_MASK_12_17, arity=3, props=P_RETAINS),
     _fspec("FRCP", half=False, family=1, precision=0x48, rounding=0x20,
            reciprocal=True, sat=True),
     _fspec("FRSQ", half=False, family=1, function=1, sat=True, spec_u=True),
@@ -1200,9 +432,9 @@ VIR_OPCODES: tuple[VirOpcode, ...] = (
     _fspec("FCEIL", half=False, rounding=4, spec_u=True),
     _fspec("FTRUNC", half=False, rounding=6, spec_u=True),
     _fspec("FROUND_EVEN", half=False, spec_u=True),
-    vir("DERIVATIVE", K_FIXED, enc_name="derivative", arity=1, props=P_SAT),
-    vir("SELECT", K_CUSTOM, arity=4, u_mask=0xF, i_mask=0xE,
-        props=(P_PURE, P_OPT_U, P_DUAL_U)),
+    vir("DERIVATIVE", K_FIXED, dep=DEP_MASK_12_17, arity=1, props=(P_SAT, P_RETAINS)),
+    vir("SELECT", K_CUSTOM, dep=DEP_IDX_61_63, arity=4, u_mask=0xF, i_mask=0xE,
+        props=(P_PURE, P_OPT_U, P_DUAL_U, P_RETAINS, P_INT_IMM)),
 
     # Pre-physical SSA RA pseudos.
     vir("COLLECT", K_PSEUDO),
@@ -1212,92 +444,90 @@ VIR_OPCODES: tuple[VirOpcode, ...] = (
     vir("PHI", K_PSEUDO),
 
     # Predicates and execution-mask control flow.
-    vir("PREDICATE_COMPARE", K_CUSTOM, arity=2, u_mask=0x3, i_mask=0x2,
-        props=(P_CTRL, P_OPT_U, P_DUAL_U, P_NO_DEST)),
-    vir("EXEC_MASK_PUSH", K_FIXED, enc_name="exec_mask_push", arity=0,
+    vir("PREDICATE_COMPARE", K_CUSTOM, dep=DEP_IDX_45_47, arity=2, u_mask=0x3, i_mask=0x2,
+        props=(P_CTRL, P_OPT_U, P_DUAL_U, P_NO_DEST, P_RETAINS)),
+    vir("EXEC_MASK_PUSH", K_FIXED, dep=DEP_MASK_12_17, arity=0,
         props=(P_OPT_BAR, P_CTRL, P_NO_DEST)),
-    _fixed_bytes("EXEC_MASK_ELSE", "exec_mask_else", (0x0F, 0x04, 0x04, 0x19),
+    _fixed_bytes("EXEC_MASK_ELSE", (0x0F, 0x04, 0x04, 0x19),
                  props=(P_OPT_BAR, P_CTRL, P_NO_DEST)),
-    _fixed_bytes("EXEC_MASK_POP", "exec_mask_pop", (0x0F, 0x06, 0x04, 0x01, 0x00, 0x00),
+    _fixed_bytes("EXEC_MASK_POP", (0x0F, 0x06, 0x04, 0x01, 0x00, 0x00),
                  props=(P_OPT_BAR, P_CTRL, P_NO_DEST)),
-    _fixed_bytes("LOOP_MASK_PUSH", "loop_mask_push", (0x0F, 0x05, 0x54, 0x1A),
+    _fixed_bytes("LOOP_MASK_PUSH", (0x0F, 0x05, 0x54, 0x1A),
                  props=(P_OPT_BAR, P_CTRL, P_NO_DEST)),
-    vir("LOOP_MASK_UPDATE", K_FIXED, enc_name="loop_mask_update", arity=0,
+    vir("LOOP_MASK_UPDATE", K_FIXED, arity=0,
         props=(P_OPT_BAR, P_CTRL, P_NO_DEST)),
-    _fixed_bytes("LOOP_MASK_POP", "loop_mask_pop", (0x0F, 0x06, 0x04, 0x02, 0x00, 0x00),
+    _fixed_bytes("LOOP_MASK_POP", (0x0F, 0x06, 0x04, 0x02, 0x00, 0x00),
                  props=(P_OPT_BAR, P_CTRL, P_NO_DEST)),
-    vir("JMP_EXEC_ANY", K_FIXED, enc_name="jmp_exec_any", arity=0,
-        props=(P_CTRL, P_NO_DEST)),
-    vir("JMP_EXEC_NONE", K_FIXED, enc_name="jmp_exec_none", arity=0,
-        props=(P_CTRL, P_NO_DEST)),
-    vir("BREAK_MASK_UNWIND", K_FIXED, enc_name="break_mask_unwind", arity=0,
+    vir("JMP_EXEC_ANY", K_FIXED, arity=0, props=(P_CTRL, P_NO_DEST)),
+    vir("JMP_EXEC_NONE", K_FIXED, arity=0, props=(P_CTRL, P_NO_DEST)),
+    vir("BREAK_MASK_UNWIND", K_FIXED, arity=0,
         props=(P_OPT_BAR, P_CTRL, P_NO_DEST)),
 
     # Fragment interpolation, exports, and tilebuffer ops.
-    vir("INTERPOLATION_POSITION", K_FIXED, enc_name="interpolation_position", arity=1,
-        half=0x1, half_hi=0x1),
+    vir("INTERPOLATION_POSITION", K_FIXED, dep=DEP_MASK_12_17, arity=1,
+        half=0x1, half_hi=0x1, clob=0x1),
     vir("ITER", K_CUSTOM),
-    vir("ITER_FLAT", K_FIXED, enc_name="iter_flat", arity=0),
-    vir("VARY_STORE", K_FIXED, enc_name="vary_store", arity=1, props=P_NO_DEST),
-    vir("COVERAGE", K_FIXED, enc_name="coverage", arity=1, props=P_NO_DEST),
-    vir("DEPTH_STORE", K_FIXED, enc_name="depth_store", arity=2, props=P_NO_DEST),
-    vir("TILE_ACCESS", K_FIXED, enc_name="tile_access", arity=0, props=P_NO_DEST),
+    vir("ITER_FLAT", K_FIXED, arity=0),
+    vir("VARY_STORE", K_FIXED, dep=DEP_MASK_12_17, arity=1, props=P_NO_DEST),
+    vir("COVERAGE", K_FIXED, dep=DEP_MASK_12_17, arity=1, props=(P_NO_DEST, P_PRIOR)),
+    vir("DEPTH_STORE", K_FIXED, arity=2, props=(P_NO_DEST, P_PRIOR)),
+    vir("TILE_ACCESS", K_FIXED, arity=0,
+        exempt=(EXEMPT_PUB, EXEMPT_MEM, EXEMPT_TEX), props=(P_NO_DEST, P_PRIOR)),
     vir("TILE_LOAD", K_CUSTOM),
-    vir("TILE_STORE", K_CUSTOM, props=P_NO_DEST),
-    vir("TILE_FENCE", K_FIXED, enc_name="tile_fence", arity=0, props=P_NO_DEST),
+    vir("TILE_STORE", K_CUSTOM, dep=DEP_MASK_12_17, props=P_NO_DEST),
+    vir("TILE_FENCE", K_FIXED, dep=DEP_MASK_12_17, arity=0, props=(P_NO_DEST, P_PRIOR)),
 
     # Device stores & atomics.
-    vir("DEVICE_STORE", K_CUSTOM, props=P_NO_DEST),
-    vir("DEVICE_ATOMIC", K_CUSTOM),
-    vir("DEVICE_ATOMIC_RESULT", K_FIXED, enc_name="device_atomic_result", arity=1,
-        props=P_NO_DEST),
+    vir("DEVICE_STORE", K_CUSTOM, dep=DEP_MASK_12_17, props=(P_NO_DEST, P_RETAINS)),
+    vir("DEVICE_ATOMIC", K_CUSTOM, dep=DEP_MASK_12_17, props=P_RETAINS),
+    vir("DEVICE_ATOMIC_RESULT", K_FIXED, arity=1, props=P_NO_DEST),
 
     # Subgroup ops & MMA.
-    vir("SUBGROUP_BALLOT", K_FIXED, enc_name="subgroup_ballot", arity=1),
-    vir("SUBGROUP_REDUCE", K_CUSTOM, enc_name="subgroup_reduce", arity=1),
-    vir("SUBGROUP_SHUFFLE", K_CUSTOM, enc_name="subgroup_shuffle", arity=2, i_mask=0x2),
-    vir("SUBGROUP_ROTATE", K_CUSTOM, enc_name="subgroup_rotate", arity=3, i_mask=0x4),
-    vir("MMA", K_CUSTOM),
+    vir("SUBGROUP_BALLOT", K_FIXED, dep=DEP_MASK_12_17, arity=1, props=P_RETAINS),
+    vir("SUBGROUP_REDUCE", K_CUSTOM, dep=DEP_MASK_12_17, arity=1, props=P_RETAINS),
+    vir("SUBGROUP_SHUFFLE", K_CUSTOM, dep=DEP_MASK_12_17, arity=2, i_mask=0x2, props=P_RETAINS),
+    vir("SUBGROUP_ROTATE", K_CUSTOM, dep=DEP_MASK_12_17, arity=3, i_mask=0x4, props=P_RETAINS),
+    vir("MMA", K_CUSTOM, dep=DEP_MASK_12_17, props=P_RETAINS),
 
     # Barriers, fences, halt, shared/private/spill memory, wait.
-    vir("WORKGROUP_BARRIER", K_FIXED, enc_name="workgroup_barrier", arity=0,
-        props=(P_CTRL, P_NO_DEST)),
-    vir("DEVICE_FENCE", K_CUSTOM, arity=0, props=(P_CTRL, P_NO_DEST)),
-    _fixed_bytes("HALT", "halt", (0x0E, 0x00, 0x00, 0x00),
-                 props=(P_CTRL, P_NO_DEST)),
-    vir("SHARED_LOAD", K_CUSTOM, enc_name="shared_load", arity=1),
-    vir("SHARED_ATOMIC", K_CUSTOM, enc_name="shared_atomic"),
-    vir("SHARED_STORE", K_CUSTOM, enc_name="shared_store", props=P_NO_DEST),
-    vir("LOCAL_STORE", K_CUSTOM, props=P_NO_DEST),
-    vir("PRIVATE_LOAD", K_CUSTOM, enc_name="private_load", arity=1),
-    vir("PRIVATE_STORE", K_CUSTOM, enc_name="private_store", props=P_NO_DEST),
-    vir("SPILL_STORE", K_FIXED, enc_name="spill_store", arity=1, props=P_NO_DEST),
-    vir("SPILL_LOAD", K_FIXED, enc_name="spill_load", arity=0),
-    vir("WAIT", K_FIXED, enc_name="wait", arity=0, props=(P_CTRL, P_NO_DEST)),
+    vir("WORKGROUP_BARRIER", K_FIXED, arity=0,
+        exempt=EXEMPT_MEM, props=(P_CTRL, P_NO_DEST, P_PRIOR)),
+    vir("DEVICE_FENCE", K_CUSTOM, arity=0,
+        exempt=EXEMPT_MEM, props=(P_CTRL, P_NO_DEST, P_PRIOR)),
+    _fixed_bytes("HALT", (0x0E, 0x00, 0x00, 0x00),
+                 props=(P_CTRL, P_NO_DEST, P_PRIOR)),
+    vir("SHARED_LOAD", K_CUSTOM, dep=DEP_MASK_12_17, arity=1, props=P_RETAINS),
+    vir("SHARED_ATOMIC", K_CUSTOM, dep=DEP_MASK_12_17, props=P_RETAINS),
+    vir("SHARED_STORE", K_CUSTOM, dep=DEP_MASK_12_17, props=(P_NO_DEST, P_RETAINS)),
+    vir("LOCAL_STORE", K_CUSTOM, dep=DEP_MASK_12_17, props=(P_NO_DEST, P_RETAINS)),
+    vir("PRIVATE_LOAD", K_CUSTOM, dep=DEP_MASK_12_17, arity=1, props=P_RETAINS),
+    vir("PRIVATE_STORE", K_CUSTOM, dep=DEP_MASK_12_17, props=(P_NO_DEST, P_RETAINS)),
+    vir("SPILL_STORE", K_FIXED, dep=DEP_MASK_45_61, arity=1, props=(P_NO_DEST, P_RETAINS)),
+    vir("SPILL_LOAD", K_FIXED, dep=DEP_MASK_45_61, arity=0),
+    vir("WAIT", K_FIXED, arity=0, props=(P_CTRL, P_NO_DEST)),
 
     # Native mesh, object calls, linked stage ABI.
-    vir("MESH_CONTROL", K_FIXED, enc_name="mesh_control", arity=2,
-        half=0x3, half_hi=0x3, props=(P_CTRL, P_NO_DEST)),
-    vir("MESH_SUBMIT_SCALAR", K_FIXED, enc_name="mesh_submit_scalar",
-        arity=2, props=(P_CTRL, P_NO_DEST)),
-    vir("MESH_SUBMIT_CHANNEL", K_FIXED, enc_name="mesh_submit_channel",
-        arity=2, props=(P_CTRL, P_NO_DEST)),
-    vir("OBJECT_CALL", K_FIXED, enc_name="object_call", arity=0,
-        props=(P_OPT_BAR, P_CTRL, P_NO_DEST)),
-    _fixed_bytes("OBJECT_RETURN", "object_return", (0x8F, 0x12, 0x54, 0x00),
-                 props=(P_OPT_BAR, P_CTRL, P_NO_DEST)),
-    _fixed_bytes("OBJECT_RESUME", "object_resume", (0x0F, 0x06, 0x04, 0x02, 0x00, 0x00),
-                 props=(P_OPT_BAR, P_CTRL, P_NO_DEST)),
-    vir("OBJECT_GRID_EXPORT", K_FIXED, enc_name="object_grid_export", arity=1,
-        props=P_NO_DEST),
+    vir("MESH_CONTROL", K_FIXED, dep=DEP_MASK_12_17, arity=2,
+        half=0x3, half_hi=0x3, clob=0x1, fslot=1, falt=2, props=(P_CTRL, P_NO_DEST)),
+    vir("MESH_SUBMIT_SCALAR", K_FIXED, dep=DEP_MASK_12_17, arity=2,
+        clob=0x3, props=(P_CTRL, P_NO_DEST, P_PRIOR)),
+    vir("MESH_SUBMIT_CHANNEL", K_FIXED, dep=DEP_MASK_12_17, arity=2,
+        clob=0x3, props=(P_CTRL, P_NO_DEST, P_PRIOR)),
+    vir("OBJECT_CALL", K_FIXED, arity=0,
+        props=(P_OPT_BAR, P_CTRL, P_NO_DEST, P_PRIOR)),
+    _fixed_bytes("OBJECT_RETURN", (0x8F, 0x12, 0x54, 0x00),
+                 props=(P_OPT_BAR, P_CTRL, P_NO_DEST, P_PRIOR)),
+    _fixed_bytes("OBJECT_RESUME", (0x0F, 0x06, 0x04, 0x02, 0x00, 0x00),
+                 props=(P_OPT_BAR, P_CTRL, P_NO_DEST, P_PRIOR)),
+    vir("OBJECT_GRID_EXPORT", K_FIXED, dep=DEP_MASK_12_17, arity=1, props=P_NO_DEST),
     vir("ENTRY_REG", K_PSEUDO, arity=0),
-    _fixed_bytes("ABI_RETURN", "abi_return", (0x8F, 0x02, 0x54, 0x00),
-                 props=(P_OPT_BAR, P_CTRL, P_NO_DEST)),
-    vir("PACK_NORM_PART", K_CUSTOM, enc_name="pack_norm_part", arity=2,
-        half=0x3, half_hi=0x3, props=(P_PURE, P_FP16_HALF)),
-    vir("HALF_CONV", K_CUSTOM, arity=1, props=P_PURE),
-    vir("ZERO_HI16", K_CUSTOM, enc_name="zero_hi16", arity=0, props=P_PURE),
-    vir("PUB_MOV", K_CUSTOM, enc_name="pub_mov", arity=1),
+    _fixed_bytes("ABI_RETURN", (0x8F, 0x02, 0x54, 0x00),
+                 props=(P_OPT_BAR, P_CTRL, P_NO_DEST, P_PRIOR)),
+    vir("PACK_NORM_PART", K_CUSTOM, dep=DEP_MASK_12_17, arity=2,
+        half=0x3, half_hi=0x3, props=(P_PURE, P_FP16_HALF, P_RETAINS)),
+    vir("HALF_CONV", K_CUSTOM, dep=DEP_IDX_45_47, arity=1, props=(P_PURE, P_RETAINS)),
+    vir("ZERO_HI16", K_CUSTOM, arity=0, props=P_PURE),
+    vir("PUB_MOV", K_CUSTOM, arity=1),
 )
 
 
@@ -1571,11 +801,7 @@ def _build_family_tables(
     return family_indices, fixed_bytes, i2f, f2i, fspec, minmax, bit_unary
 
 
-def validate_vir_tables(
-    encodings: tuple[Encoding, ...],
-    opcodes: tuple[VirOpcode, ...],
-) -> None:
-    enc_by_enum = {e.enum_name: e for e in encodings}
+def validate_vir_tables(opcodes: tuple[VirOpcode, ...]) -> None:
     seen_names: set[str] = set()
 
     payload_for_family = {
@@ -1598,8 +824,18 @@ def validate_vir_tables(
             raise ValueError(f"{op.name}: invalid kind {op.kind!r}")
         if op.family not in VALID_FAMILIES:
             raise ValueError(f"{op.name}: invalid family {op.family!r}")
+        if op.dependency_layout not in VALID_DEPS:
+            raise ValueError(f"{op.name}: invalid dependency_layout {op.dependency_layout!r}")
         if len(op.props) != len(set(op.props)) or any(p not in VALID_PROPS for p in op.props):
             raise ValueError(f"{op.name}: invalid props {op.props!r}")
+        if P_RETAINS in op.props and op.dependency_layout == DEP_NONE:
+            raise ValueError(f"{op.name}: P_RETAINS requires a non-NONE dependency_layout")
+        if not (0 <= op.fixed_producer_slot <= 6):
+            raise ValueError(f"{op.name}: invalid fixed_producer_slot {op.fixed_producer_slot}")
+        if op.fixed_producer_alternates & ~0x3F:
+            raise ValueError(f"{op.name}: invalid fixed_producer_alternates {op.fixed_producer_alternates:#x}")
+        if any(e not in VALID_EXEMPTIONS for e in op.prior_completion_exempt):
+            raise ValueError(f"{op.name}: invalid prior_completion_exempt {op.prior_completion_exempt!r}")
         if op.arity != ARITY_VAR and not (0 <= op.arity <= 10):
             raise ValueError(f"{op.name}: invalid arity {op.arity}")
 
@@ -1609,6 +845,8 @@ def validate_vir_tables(
             ("half_src_mask", op.half_src_mask),
             ("half_src_hi_mask", op.half_src_hi_mask),
             ("half_src_sext_mask", op.half_src_sext_mask),
+            ("wide_float_imm_mask", op.wide_float_imm_mask),
+            ("clobber_src_mask", op.clobber_src_mask),
         ):
             if mask & ~0xF:
                 raise ValueError(f"{op.name}: {fname} {mask:#x} exceeds 4-slot range")
@@ -1624,30 +862,8 @@ def validate_vir_tables(
         else:
             if not isinstance(op.payload, expected_payload):
                 raise ValueError(f"{op.name}: family {op.family} requires {expected_payload.__name__}")
-
-        if op.fixed_encoding is not None:
-            if op.fixed_encoding not in enc_by_enum:
-                raise ValueError(f"{op.name}: unknown fixed_encoding {op.fixed_encoding!r}")
-            e = enc_by_enum[op.fixed_encoding]
-            if isinstance(op.payload, FixedBytes):
-                if len(op.payload.bytes) != e.length or len(op.payload.bytes) > 6:
-                    raise ValueError(f"{op.name}: fixed bytes length {len(op.payload.bytes)} != encoding length {e.length}")
-            if op.inline_uniform_mask & ~e.uniform_src_mask:
-                raise ValueError(
-                    f"{op.name}: inline_uniform_mask {op.inline_uniform_mask:#x} "
-                    f"exceeds {e.name} uniform_src_mask {e.uniform_src_mask:#x}"
-                )
-            if op.inline_immediate_mask & ~e.immediate_src_mask:
-                raise ValueError(
-                    f"{op.name}: inline_immediate_mask {op.inline_immediate_mask:#x} "
-                    f"exceeds {e.name} immediate_src_mask {e.immediate_src_mask:#x}"
-                )
-            if op.half_src_mask & ~e.half_src_mask:
-                raise ValueError(f"{op.name}: half_src_mask exceeds {e.name} half_src_mask")
-            if op.half_src_hi_mask & ~e.half_src_hi_mask:
-                raise ValueError(f"{op.name}: half_src_hi_mask exceeds {e.name} half_src_hi_mask")
-            if op.half_src_sext_mask & ~e.half_src_sext_mask:
-                raise ValueError(f"{op.name}: half_src_sext_mask exceeds {e.name} half_src_sext_mask")
+            if isinstance(op.payload, FixedBytes) and not (1 <= len(op.payload.bytes) <= 6):
+                raise ValueError(f"{op.name}: invalid fixed bytes length {len(op.payload.bytes)}")
 
     # Validate texture mode table consistency against TEXTURE_OFFSET_PAIRS.
     offset_map = dict(TEXTURE_OFFSET_PAIRS)
@@ -1931,8 +1147,9 @@ def render_vir_source(opcodes: tuple[VirOpcode, ...]) -> str:
             f'.name = "{op.name}"',
             f".kind = {op.kind}",
             f".family = {op.family}",
-            f".fixed_encoding = {op.fixed_encoding or 'AGX_APPLE9_ENC_PSEUDO'}",
         ]
+        if op.dependency_layout != DEP_NONE:
+            fields.append(f".dependency_layout = {op.dependency_layout}")
         fidx = family_indices[op.enum_name]
         if fidx:
             fields.append(f".family_index = {fidx}")
@@ -1950,6 +1167,16 @@ def render_vir_source(opcodes: tuple[VirOpcode, ...]) -> str:
             fields.append(f".half_src_hi_mask = {op.half_src_hi_mask:#x}")
         if op.half_src_sext_mask:
             fields.append(f".half_src_sext_mask = {op.half_src_sext_mask:#x}")
+        if op.wide_float_imm_mask:
+            fields.append(f".wide_float_imm_mask = {op.wide_float_imm_mask:#x}")
+        if op.clobber_src_mask:
+            fields.append(f".clobber_src_mask = {op.clobber_src_mask:#x}")
+        if op.fixed_producer_slot:
+            fields.append(f".fixed_producer_slot = {op.fixed_producer_slot}")
+        if op.fixed_producer_alternates:
+            fields.append(f".fixed_producer_alternates = {op.fixed_producer_alternates:#x}")
+        if op.prior_completion_exempt:
+            fields.append(f".prior_completion_exempt = {_or_expr(op.prior_completion_exempt)}")
         if op.props:
             fields.append(f".props = {_or_expr(op.props)}")
         lines.append(f"   [{op.enum_name}] = {{ " + ", ".join(fields) + " },")
@@ -2144,7 +1371,6 @@ class VirPackRule:
     length: int
     fixed: dict[int, int]
     fields: tuple[tuple[BitField, str], ...]
-    enc: str | None = None
     nr_srcs: int | str | None = None
     has_dest: bool | None = None
     check_no_dest: bool = False
@@ -2290,15 +1516,14 @@ _UNPACK_FIELDS = (
 )
 
 VIR_PACK_RULES: tuple[VirPackRule, ...] = (
-    VirPackRule("ENTRY_REG", 0, {}, (), enc="AGX_APPLE9_ENC_PSEUDO", nr_srcs=0, has_dest=True,
+    VirPackRule("ENTRY_REG", 0, {}, (), nr_srcs=0, has_dest=True,
                 dest_max=256, imm_max="AGX_APPLE9_GPR_COUNT - 1"),
-    VirPackRule("DEVICE_FENCE", 0, {}, (), enc="AGX_APPLE9_ENC_PSEUDO", nr_srcs=0, check_no_dest=True,
+    VirPackRule("DEVICE_FENCE", 0, {}, (), nr_srcs=0, check_no_dest=True,
                 guard="I->immediate == AGX_APPLE9_FENCE_COMPILER_BARRIER && I->fence_slot_mask == 0"),
     VirPackRule("DEVICE_FENCE", 6, {0: 0x07, 1: 0x04},
                 (_fb(_sbf("m", (12, 4), (16, 2)), _FENCE_MASK),
                  _fb(18, 6, f"{_FENCE_D}.b2_base >> 2"),
-                 _fb(24, 8, f"{_FENCE_D}.b3"), _fb(32, 8, f"{_FENCE_D}.b4")),
-                enc="AGX_APPLE9_ENC_DEVICE_FENCE", nr_srcs=0, check_no_dest=True,
+                 _fb(24, 8, f"{_FENCE_D}.b3"), _fb(32, 8, f"{_FENCE_D}.b4")), nr_srcs=0, check_no_dest=True,
                 imm_max="AGX_APPLE9_DEVICE_FENCE_HW_COUNT - 1",
                 guard=f"{_FENCE_D}.uses_slot_mask ? !(I->fence_slot_mask & ~BITFIELD_MASK(6)) : !I->fence_slot_mask"),
     VirPackRule("WAIT", 2, {0: 0x06}, (_fb(10, 6, "I->immediate"),), check_no_dest=True,
@@ -2326,12 +1551,10 @@ VIR_PACK_RULES: tuple[VirPackRule, ...] = (
                 dest_comps=3, dest_max="AGX_APPLE9_GPR_COUNT - 2",
                 imm_max="AGX_APPLE9_MAX_VARYING_COMPONENTS", prod_slot=True),
     VirPackRule("ITER", 10, {0: 0x2F, 1: 0x05, 2: 0x54, 4: 0x03, 7: 0x02, 8: 0x10},
-                (_fb(BF_DST_LIN, "dst"), _fb(41, 7, "I->immediate")),
-                enc="AGX_APPLE9_ENC_ITER", nr_srcs=0, imm_max="AGX_APPLE9_MAX_VARYING_COMPONENTS + 3"),
+                (_fb(BF_DST_LIN, "dst"), _fb(41, 7, "I->immediate")), nr_srcs=0, imm_max="AGX_APPLE9_MAX_VARYING_COMPONENTS + 3"),
     VirPackRule("ITER", 10, {0: 0x2F, 1: 0x05, 2: 0x54, 4: 0x03, 7: 0x02},
                 (_fb(BF_DST_LIN, "dst"), _fb(41, 7, "I->immediate"),
-                 _fb(48, 8, "s0"), _fb(64, 8, "live0 ? 0x08u : 0x20u")),
-                enc="AGX_APPLE9_ENC_ITER_COORD", nr_srcs=1, imm_max="AGX_APPLE9_MAX_VARYING_COMPONENTS + 3"),
+                 _fb(48, 8, "s0"), _fb(64, 8, "live0 ? 0x08u : 0x20u")), nr_srcs=1, imm_max="AGX_APPLE9_MAX_VARYING_COMPONENTS + 3"),
     VirPackRule("INTERPOLATION_POSITION", 8, {0: 0xAF, 1: 0x04, 2: 0x54, 4: 0x03, 6: 0x0A, 7: 0x01},
                 (_fb(BF_DST_LIN, "dst"), _fb(41, 1, "!!(I->src_hi_mask & 1u)"),
                  _fb(BF_SRC0_LIN, "s0"), _fb(57, 1, "I->immediate")), imm_max=1),
@@ -2359,24 +1582,19 @@ VIR_PACK_RULES: tuple[VirPackRule, ...] = (
                       "(I->block_store_fence && I->immediate == 0x300 && "
                       "I->scoreboard_slot == AGX_APPLE9_SCOREBOARD_SLOT_1))"),
     VirPackRule("TILE_LOAD", 12, {0: 0x67, 1: 0x0E, 2: 0x54, 6: 0x01, 7: 0x4E},
-                (_fb(BF_DST_LIN, "dst"), _fb(41, 6, "I->immediate"), _fb(63, 3, "slot0")),
-                enc="AGX_APPLE9_ENC_TILE_LOAD", nr_srcs=0, imm_max=63, prod_slot=True),
+                (_fb(BF_DST_LIN, "dst"), _fb(41, 6, "I->immediate"), _fb(63, 3, "slot0")), nr_srcs=0, imm_max=63, prod_slot=True),
     VirPackRule("TILE_LOAD", 12, {0: 0x67, 1: 0x16, 2: 0x54, 7: 0x4E, 11: 0x10},
                 (_fb(BF_DST_LIN, "dst"), _fb(32, 8, "s0"), _fb(41, 6, "I->immediate"),
-                 _fb(48, 8, "I->tile_sample_mask"), _fb(63, 3, "slot0")),
-                enc="AGX_APPLE9_ENC_TILE_LOAD_COORDS", nr_srcs=1, imm_max=63, prod_slot=True,
+                 _fb(48, 8, "I->tile_sample_mask"), _fb(63, 3, "slot0")), nr_srcs=1, imm_max=63, prod_slot=True,
                 guard="I->tile_sample_mask >= 1 && I->tile_sample_mask <= 15"),
     VirPackRule("TILE_LOAD", 12, {0: 0x67, 1: 0x06, 2: 0x54, 7: 0x4E, 11: 0x20},
                 (_fb(BF_DST_LIN, "dst"), _fb(41, 6, "I->immediate"), _fb(48, 8, "s0 << 1"),
-                 _fb(63, 3, "slot0"), _fb(69, 1, "!live0")),
-                enc="AGX_APPLE9_ENC_TILE_LOAD_MASK", nr_srcs=1, imm_max=63, prod_slot=True,
+                 _fb(63, 3, "slot0"), _fb(69, 1, "!live0")), nr_srcs=1, imm_max=63, prod_slot=True,
                 guard="I->tile_sample_mask == 0"),
     VirPackRule("TILE_STORE", 12, {0: 0xE7, 1: 0x06, 2: 0x54, 6: 0x01, 7: 0x4E},
-                (_fb(25, 7, "s0"), _fb(41, 6, "I->immediate")),
-                enc="AGX_APPLE9_ENC_TILE_STORE", nr_srcs=1, imm_max=63),
+                (_fb(25, 7, "s0"), _fb(41, 6, "I->immediate")), nr_srcs=1, imm_max=63),
     VirPackRule("TILE_STORE", 12, {0: 0xE7, 1: 0x06, 2: 0x54, 7: 0x4E, 11: 0x08},
-                (_fb(25, 7, "s0"), _fb(41, 6, "I->immediate"), _fb(48, 8, "s1 << 1"), _fb(67, 1, "!live1")),
-                enc="AGX_APPLE9_ENC_TILE_STORE_MASK", nr_srcs=2, imm_max=63),
+                (_fb(25, 7, "s0"), _fb(41, 6, "I->immediate"), _fb(48, 8, "s1 << 1"), _fb(67, 1, "!live1")), nr_srcs=2, imm_max=63),
     VirPackRule("DEVICE_ATOMIC_RESULT", 8, {0: 0x0C, 1: 0x80, 2: 0x09, 3: 0x07, 5: 0x20},
                 (_fb(BF_DST_SCAT60, "s0"), _fb(BF_SLOT0_29, "slot0")),
                 check_no_dest=True, imm_max=0, prod_slot=True),
@@ -2441,11 +1659,9 @@ VIR_PACK_RULES: tuple[VirPackRule, ...] = (
                 nr_srcs=3, dest_comps=1, imm_max=0,
                 guard="!I->alu_src_uniform_mask && !I->alu_src_immediate_mask"),
     VirPackRule("UNPACK_NORM", 8, {0: 0x17, 1: 0x04, 2: 0x54, 6: 0x04, 7: 0x8A}, _UNPACK_FIELDS,
-                enc="AGX_APPLE9_ENC_UNPACK_NORM",
                 dest_comps=2, dest_max="AGX_APPLE9_GPR_COUNT - 1", dest_contig=True,
                 guard=f"!(I->immediate & ~(0xffu | AGX_APPLE9_UNPACK_HIGH_HALF)) && {_UNPACK_MODE_OK}"),
-    VirPackRule("UNPACK_NORM", 8, {0: 0x17, 1: 0x04, 2: 0x54, 6: 0x00, 7: 0x8A}, _UNPACK_FIELDS,
-                enc="AGX_APPLE9_ENC_UNPACK_NORM_F16", dest_comps=1,
+    VirPackRule("UNPACK_NORM", 8, {0: 0x17, 1: 0x04, 2: 0x54, 6: 0x00, 7: 0x8A}, _UNPACK_FIELDS, dest_comps=1,
                 guard=f"!(I->immediate & ~(0xffu | AGX_APPLE9_UNPACK_HIGH_HALF | AGX_APPLE9_UNPACK_F16)) && "
                       f"(I->immediate & AGX_APPLE9_UNPACK_F16) && {_UNPACK_MODE_OK}"),
     VirPackRule("CUBE", 12, {0: 0x17, 1: 0x01, 2: 0x54, 4: 0x03, 8: 0x50, 9: 0x21, 10: 0x92},
@@ -2466,38 +1682,32 @@ VIR_PACK_RULES: tuple[VirPackRule, ...] = (
                 nr_srcs=3, imm_max=0,
                 guard="!I->alu_src_uniform_mask && !I->alu_src_immediate_mask"),
     VirPackRule("IMAGE_STORE", 16, {**_IMG_FIXED, 15: 0x01},
-                _IMG_BASE_FIELDS + (_fb(57, 8, "I->texture_index"),),
-                enc="*", nr_srcs=8, src_max=(249,) + (256,) * 7, src_contig=((0, 8),),
+                _IMG_BASE_FIELDS + (_fb(57, 8, "I->texture_index"),), nr_srcs=8, src_max=(249,) + (256,) * 7, src_contig=((0, 8),),
                 src_align=((0, 7),),
                 guard=f"I->texture_uniform_bindless && !(I->texture_index & 1) && "
                       f"agx_apple9_image_store_pub_count(I) == 8u && {_IMG_COMMON_GUARD}"),
     VirPackRule("IMAGE_STORE", 16, {**_IMG_FIXED, 15: 0x01},
-                _IMG_BASE_FIELDS + (_fb(57, 8, "I->texture_index"),),
-                enc="*", nr_srcs=4, src_max=(253,) + (256,) * 3, src_contig=((0, 4),),
+                _IMG_BASE_FIELDS + (_fb(57, 8, "I->texture_index"),), nr_srcs=4, src_max=(253,) + (256,) * 3, src_contig=((0, 4),),
                 src_align=((0, 3),),
                 guard=f"I->texture_uniform_bindless && !(I->texture_index & 1) && "
                       f"agx_apple9_image_store_pub_count(I) == 4u && {_IMG_COMMON_GUARD}"),
     VirPackRule("IMAGE_STORE", 16, {**_IMG_FIXED, 14: 0x89},
-                _IMG_BASE_FIELDS + (_fb(57, 7, "s8"), _fb(64, 1, "!(I->live_after_mask & (3u << 8))")),
-                enc="*", nr_srcs=10, src_max=(249,) + (256,) * 7 + ("AGX_APPLE9_GPR_COUNT - 1", "AGX_APPLE9_GPR_COUNT"),
+                _IMG_BASE_FIELDS + (_fb(57, 7, "s8"), _fb(64, 1, "!(I->live_after_mask & (3u << 8))")), nr_srcs=10, src_max=(249,) + (256,) * 7 + ("AGX_APPLE9_GPR_COUNT - 1", "AGX_APPLE9_GPR_COUNT"),
                 src_contig=((0, 8), (8, 2)), src_align=((0, 7),),
                 guard=f"!I->texture_uniform_bindless && agx_apple9_image_store_pub_count(I) == 8u && {_IMG_COMMON_GUARD}"),
     VirPackRule("IMAGE_STORE", 16, {**_IMG_FIXED, 14: 0x89},
-                _IMG_BASE_FIELDS + (_fb(57, 7, "s4"), _fb(64, 1, "!(I->live_after_mask & (3u << 4))")),
-                enc="*", nr_srcs=6, src_max=(253,) + (256,) * 3 + ("AGX_APPLE9_GPR_COUNT - 1", "AGX_APPLE9_GPR_COUNT"),
+                _IMG_BASE_FIELDS + (_fb(57, 7, "s4"), _fb(64, 1, "!(I->live_after_mask & (3u << 4))")), nr_srcs=6, src_max=(253,) + (256,) * 3 + ("AGX_APPLE9_GPR_COUNT - 1", "AGX_APPLE9_GPR_COUNT"),
                 src_contig=((0, 4), (4, 2)), src_align=((0, 3),),
                 guard=f"!I->texture_uniform_bindless && agx_apple9_image_store_pub_count(I) == 4u && {_IMG_COMMON_GUARD}"),
     VirPackRule("BLOCK_IMAGE_STORE", 12,
                 {0: 0x57, 1: 0x10, 2: 0x54, 7: 0x80, 10: 0x01},
-                (_fb(25, 8, "s0"), _fb(44, 8, "I->texture_index"), _fb(64, 12, _BLK_MODE), _fb(76, 4, "I->immediate")),
-                enc="AGX_APPLE9_ENC_BLOCK_IMAGE_STORE", nr_srcs=3,
+                (_fb(25, 8, "s0"), _fb(44, 8, "I->texture_index"), _fb(64, 12, _BLK_MODE), _fb(76, 4, "I->immediate")), nr_srcs=3,
                 src_max=(253, "AGX_APPLE9_PUBLICATION_COUNT", "AGX_APPLE9_PUBLICATION_COUNT"), src_contig=((0, 3),),
                 src_align=((0, 3),), imm_max=15,
                 guard="I->texture_dimension == 0 && !I->texture_multisampled"),
     VirPackRule("BLOCK_IMAGE_STORE", 12,
                 {0: 0x57, 1: 0x10, 2: 0x54, 7: 0x80, 10: 0x01},
-                (_fb(25, 8, "s0"), _fb(44, 8, "I->texture_index"), _fb(64, 12, _BLK_MODE), _fb(76, 4, "I->immediate")),
-                enc="AGX_APPLE9_ENC_BLOCK_IMAGE_STORE_EXTENDED", nr_srcs=4,
+                (_fb(25, 8, "s0"), _fb(44, 8, "I->texture_index"), _fb(64, 12, _BLK_MODE), _fb(76, 4, "I->immediate")), nr_srcs=4,
                 src_max=(253, "AGX_APPLE9_PUBLICATION_COUNT", "AGX_APPLE9_PUBLICATION_COUNT", "AGX_APPLE9_PUBLICATION_COUNT"),
                 src_contig=((0, 4),), src_align=((0, 3),), imm_max=15,
                 guard="(I->texture_dimension == 0 || I->texture_dimension == 2) && "
@@ -2549,8 +1759,7 @@ VIR_PACK_RULES: tuple[VirPackRule, ...] = (
                 (_fb(BF_DST_LIN, "dst"),
                  _fb(42, 7, "s0"), _fb(49, 1, "live0"), _fb(86, 1, "!live0"),
                  _fb(51, 7, "s1"), _fb(58, 1, "live1"), _fb(87, 1, "!live1"),
-                 _fb(60, 7, "s2"), _fb(67, 1, "live2"), _fb(88, 1, "!live2")),
-                enc="AGX_APPLE9_ENC_PACK_FORMAT_RGB", nr_srcs=3, imm_max=0,
+                 _fb(60, 7, "s2"), _fb(67, 1, "live2"), _fb(88, 1, "!live2")), nr_srcs=3, imm_max=0,
                 guard="!I->alu_src_uniform_mask && !I->alu_src_immediate_mask"),
     VirPackRule("PACK_FORMAT", 14,
                 {0: 0xA7, 1: 0x06, 2: 0x54, 4: 0x02, 9: 0xA0, 10: 0x2A, 11: 0x88, 12: 0x24, 13: 0x11},
@@ -2558,49 +1767,40 @@ VIR_PACK_RULES: tuple[VirPackRule, ...] = (
                  _fb(42, 7, "s0"), _fb(49, 1, "live0"), _fb(86, 1, "!live0"),
                  _fb(51, 7, "s1"), _fb(58, 1, "live1"), _fb(87, 1, "!live1"),
                  _fb(60, 7, "s2"), _fb(67, 1, "live2"), _fb(88, 1, "!live2"),
-                 _fb(69, 7, "s3"), _fb(76, 1, "live3"), _fb(89, 1, "!live3")),
-                enc="AGX_APPLE9_ENC_PACK_FORMAT", nr_srcs=4,
+                 _fb(69, 7, "s3"), _fb(76, 1, "live3"), _fb(89, 1, "!live3")), nr_srcs=4,
                 guard="I->immediate == AGX_APPLE9_PACK_R10G10B10A2_UNORM && "
                       "!I->alu_src_uniform_mask && !I->alu_src_immediate_mask"),
     VirPackRule("UNPACK_HALF", 6, {0: 0x09, 2: 0x14, 3: 0x81, 5: 0x02},
                 (_fb(BF_DST_SCAT44, "dst"), _fb(_sbf("src", (9, 6), (40, 1)), "s0"),
                  _fb(15, 1, "live0"), _fb(19, 1, "!live0"), _fb(35, 1, "I->immediate")),
                 imm_max=1),
-    VirPackRule("IMM", 2, {0: 0x0C}, (_fb(4, 4, "dst"), _fb(8, 7, "I->immediate")),
-                enc="AGX_APPLE9_ENC_MOV_IMM32", dest_max=16, imm_max=0x7f),
-    VirPackRule("IMM", 4, {0: 0x0B}, (_fb(BF_DST_SCAT_LO, "dst"),),
-                enc="AGX_APPLE9_ENC_MOV_IMM32", dest_max=64, imm_max=0),
+    VirPackRule("IMM", 2, {0: 0x0C}, (_fb(4, 4, "dst"), _fb(8, 7, "I->immediate")), dest_max=16, imm_max=0x7f),
+    VirPackRule("IMM", 4, {0: 0x0B}, (_fb(BF_DST_SCAT_LO, "dst"),), dest_max=64, imm_max=0),
     VirPackRule("IMM", 8, {0: 0x0C, 1: 0x80, 2: 0x02},
                 (_fb(_sbf("dst", (4, 4), (22, 2), (19, 1)), "dst"),
-                 _fb(_sbf("val", (8, 7), (33, 4), (42, 2), (48, 8), (56, 4), (25, 7)), "I->immediate")),
-                enc="AGX_APPLE9_ENC_MOV_IMM32"),
+                 _fb(_sbf("val", (8, 7), (33, 4), (42, 2), (48, 8), (56, 4), (25, 7)), "I->immediate"))),
     VirPackRule("GET_SR", 4, {0: 0x0C, 2: 0x10, 3: 0x06},
-                (_fb(BF_DST_SCAT_LO, "dst"), _fb(8, 8, "I->immediate & 0xffu")),
-                enc="*", dest_max=64,
+                (_fb(BF_DST_SCAT_LO, "dst"), _fb(8, 8, "I->immediate & 0xffu")), dest_max=64,
                 guard="I->get_sr_kind == AGX_APPLE9_GET_SR_FIXED_SLOT1 && "
                       "(I->immediate == 0x10c2u || I->immediate == 0x10ddu || I->immediate == 0x10d8u) && "
                       "I->producer_scoreboard_slot == AGX_APPLE9_SCOREBOARD_SLOT_1"),
     VirPackRule("GET_SR", 8, {0: 0x0C, 2: 0x11, 3: 0x06},
                 (_fb(BF_DST_SCAT60, "dst"), _fb(8, 8, "I->immediate & 0xffu")),
-                enc="*",
                 guard="I->get_sr_kind == AGX_APPLE9_GET_SR_FIXED_SLOT1 && "
                       "(I->immediate == 0x10c2u || I->immediate == 0x10ddu || I->immediate == 0x10d8u) && "
                       "I->producer_scoreboard_slot == AGX_APPLE9_SCOREBOARD_SLOT_1"),
     VirPackRule("GET_SR", 4, {0: 0x04, 2: 0x10, 3: 0x06},
-                (_fb(BF_DST_SCAT_LO, "dst"), _fb(8, 8, "I->immediate & 0xffu")),
-                enc="AGX_APPLE9_ENC_GET_SR16", dest_max=64,
+                (_fb(BF_DST_SCAT_LO, "dst"), _fb(8, 8, "I->immediate & 0xffu")), dest_max=64,
                 guard="I->get_sr_kind == AGX_APPLE9_GET_SR_16 && "
                       "I->producer_scoreboard_slot == AGX_APPLE9_SCOREBOARD_SLOT_NONE"),
     VirPackRule("GET_SR", 8, {0: 0x04, 2: 0x11, 3: 0x06},
                 (_fb(BF_DST_SCAT60, "dst"), _fb(8, 8, "I->immediate & 0xffu")),
-                enc="AGX_APPLE9_ENC_GET_SR16",
                 guard="I->get_sr_kind == AGX_APPLE9_GET_SR_16 && "
                       "I->producer_scoreboard_slot == AGX_APPLE9_SCOREBOARD_SLOT_NONE"),
     VirPackRule("GET_SR", 4, {0: 0x0C, 3: 0x06},
                 (_fb(BF_DST_SCAT_LO, "dst"), _fb(8, 8, "I->immediate & 0xffu"),
                  _fb(16, 6, "(I->immediate >> 8) & 0x3fu"),
-                 _fb(BF_SLOT0_29, "I->producer_scoreboard_slot ? I->producer_scoreboard_slot - 1u : 0u")),
-                enc="AGX_APPLE9_ENC_GET_SR", dest_max=64,
+                 _fb(BF_SLOT0_29, "I->producer_scoreboard_slot ? I->producer_scoreboard_slot - 1u : 0u")), dest_max=64,
                 guard="(I->get_sr_kind == AGX_APPLE9_GET_SR_SYNC || "
                       "I->get_sr_kind == AGX_APPLE9_GET_SR_ASYNC) && "
                       "!((I->immediate >> 8) & 0xc0u) && "
@@ -2609,41 +1809,35 @@ VIR_PACK_RULES: tuple[VirPackRule, ...] = (
                 (_fb(BF_DST_SCAT60, "dst"), _fb(8, 8, "I->immediate & 0xffu"),
                  _fb(17, 5, "(I->immediate >> 9) & 0x1fu"),
                  _fb(BF_SLOT0_29, "I->producer_scoreboard_slot ? I->producer_scoreboard_slot - 1u : 0u")),
-                enc="AGX_APPLE9_ENC_GET_SR_EXTENDED",
                 guard="(I->get_sr_kind == AGX_APPLE9_GET_SR_SYNC || "
                       "I->get_sr_kind == AGX_APPLE9_GET_SR_ASYNC) && "
                       "!((I->immediate >> 8) & 0xc1u) && "
                       "I->producer_scoreboard_slot <= AGX_APPLE9_SCOREBOARD_SLOT_6"),
     VirPackRule("IOR_UNIFORM", 4, {0: 0x0B, 2: 0x01, 3: 0x08},
                 (_fb(BF_DST_SCAT_LO, "dst"),
-                 _fb(_sbf("uni", (9, 6), (19, 1), (28, 1)), "I->immediate")),
-                enc="AGX_APPLE9_ENC_UNIFORM_MOVE", nr_srcs=0, dest_max=64,
+                 _fb(_sbf("uni", (9, 6), (19, 1), (28, 1)), "I->immediate")), nr_srcs=0, dest_max=64,
                 imm_max="AGX_APPLE9_UNIFORM_COUNT - 1",
                 dep_layout="AGX_APPLE9_DEPENDENCY_INDEX_29_31"),
     VirPackRule("IOR_UNIFORM", 10, {0: 0x0B, 1: 0x01, 2: 0x07, 4: 0x82},
                 (_fb(BF_DST_SCAT44, "dst"),
-                 _fb(_sbf("uni", (9, 6), (19, 1), (40, 1)), "I->immediate")),
-                enc="AGX_APPLE9_ENC_UNIFORM_MOVE", nr_srcs=0,
+                 _fb(_sbf("uni", (9, 6), (19, 1), (40, 1)), "I->immediate")), nr_srcs=0,
                 imm_max="AGX_APPLE9_UNIFORM_COUNT - 1",
                 dep_layout="AGX_APPLE9_DEPENDENCY_MASK_45_47_61_63"),
     VirPackRule("IOR_UNIFORM", 10, {0: 0x0B, 1: 0x01, 2: 0x27, 3: 0x01, 4: 0x82, 5: 0x08},
                 (_fb(BF_DST_SCAT44, "dst"),
                  _fb(_sbf("uni", (9, 6), (19, 1), (40, 1)), "I->immediate"),
                  _fb(_sbf("src", (25, 6), (42, 1)), "s0"),
-                 _fb(31, 1, "live0"), _fb(20, 1, "!live0")),
-                enc="AGX_APPLE9_ENC_LOGIC_UNIFORM", nr_srcs=1,
+                 _fb(31, 1, "live0"), _fb(20, 1, "!live0")), nr_srcs=1,
                 imm_max="AGX_APPLE9_UNIFORM_COUNT - 1",
                 dep_layout="AGX_APPLE9_DEPENDENCY_MASK_45_47_61_63"),
     VirPackRule("FSAT", 8, {2: 0x14, 3: 0x80, 4: 0x01, 5: 0x02, 7: 0x02},
                 (_fb(BF_DST_SCAT44, "dst"), _fb(_sbf("src", (9, 6), (40, 1)), "s0"),
-                 _fb(15, 1, "live0"), _fb(19, 1, "!live0")),
-                enc="AGX_APPLE9_ENC_HALF_SAT", imm_max=0,
+                 _fb(15, 1, "live0"), _fb(19, 1, "!live0")), imm_max=0,
                 guard="I->half_op && !I->alu_src_uniform_mask && !I->alu_src_immediate_mask && "
                       "!I->src_abs_mask && !I->src_neg_mask"),
     VirPackRule("FSAT", 8, {0: 0x09, 1: 0x81, 2: 0x24, 3: 0x01, 4: 0x81, 7: 0x02},
                 (_fb(BF_DST_SCAT44, "dst"), _fb(_sbf("src", (25, 6), (42, 1)), "s0"),
                  _fb(43, 1, "I->src_neg_mask & 1u"), _fb(31, 1, "live0"), _fb(20, 1, "!live0")),
-                enc="AGX_APPLE9_ENC_FLOAT2_IMMEDIATE_EXTENDED",
                 guard="!I->half_op && !I->src_abs_mask && !(I->src_neg_mask & ~1u)"),
     VirPackRule("OBJECT_CALL", 10, {0: 0x8F, 1: 0x10, 2: 0x54},
                 (_fb(24, 32, "I->immediate"),
@@ -2713,8 +1907,7 @@ VIR_PACK_RULES: tuple[VirPackRule, ...] = (
                 (_fb(25, 7, "s0"), _fb(34, 6, "I->immediate"),
                  _fb(64, 8, "I->memory_bits == 8 ? 0x84u : I->memory_bits == 16 ? 0x04u : 0x44u"),
                  _fb(75, 13, "(uint32_t)I->memory_offset"),
-                 _fb(88, 8, "I->memory_bits == 32 ? 0x30u : I->memory_bits == 16 ? 0x20u : 0x10u")),
-                enc="AGX_APPLE9_ENC_LOCAL_STORE", nr_srcs=1, check_no_dest=True, imm_max=63,
+                 _fb(88, 8, "I->memory_bits == 32 ? 0x30u : I->memory_bits == 16 ? 0x20u : 0x10u")), nr_srcs=1, check_no_dest=True, imm_max=63,
                 guard="I->local_index_kind == AGX_APPLE9_LOCAL_INDEX_NONE && "
                       "I->dest_components == 0 && "
                       "(I->memory_bits == 8 || I->memory_bits == 16 || I->memory_bits == 32) && "
@@ -2724,8 +1917,7 @@ VIR_PACK_RULES: tuple[VirPackRule, ...] = (
                  _fb(55, 1, "!live1"),
                  _fb(64, 8, "I->memory_bits == 8 ? 0x84u : I->memory_bits == 16 ? 0x04u : 0x44u"),
                  _fb(75, 13, "(uint32_t)I->memory_offset"),
-                 _fb(88, 8, "I->memory_bits == 32 ? 0x30u : I->memory_bits == 16 ? 0x20u : 0x10u")),
-                enc="AGX_APPLE9_ENC_LOCAL_STORE_INDEXED", nr_srcs=2, check_no_dest=True, imm_max=63,
+                 _fb(88, 8, "I->memory_bits == 32 ? 0x30u : I->memory_bits == 16 ? 0x20u : 0x10u")), nr_srcs=2, check_no_dest=True, imm_max=63,
                 guard="I->local_index_kind == AGX_APPLE9_LOCAL_INDEX_GPR && "
                       "I->dest_components == 0 && "
                       "(I->memory_bits == 8 || I->memory_bits == 16 || I->memory_bits == 32) && "
@@ -2736,8 +1928,7 @@ VIR_PACK_RULES: tuple[VirPackRule, ...] = (
                  _fb(55, 1, "!(I->live_after_mask & BITFIELD_BIT(I->nr_srcs - 1))"),
                  _fb(64, 8, "apple9_shared_fmt(I)->width_tag"),
                  _fb(75, 13, "(uint32_t)I->memory_offset"),
-                 _fb(88, 8, "apple9_shared_fmt(I)->store_lo")),
-                enc="AGX_APPLE9_ENC_SHARED_STORE", nr_srcs="*", check_no_dest=True,
+                 _fb(88, 8, "apple9_shared_fmt(I)->store_lo")), nr_srcs="*", check_no_dest=True,
                 guard="apple9_local_mem_valid(I, phys, false, false)"),
     VirPackRule("MMA", 12, {0: 0xCF, 1: 0x02, 2: 0x54, 9: 0x40, 10: 0x24},
                 (_fb(24, 7, "dst"),
@@ -2747,16 +1938,14 @@ VIR_PACK_RULES: tuple[VirPackRule, ...] = (
                  _fb(65, 2, "agx_apple9_mma_src_type(I->immediate, 0)"),
                  _fb(67, 2, "agx_apple9_mma_src_type(I->immediate, 1)"),
                  _fb(69, 2, "agx_apple9_mma_has_c(I->immediate) ? agx_apple9_mma_src_type(I->immediate, 2) : AGX_APPLE9_MMA_F32"),
-                 _fb(88, 1, "agx_apple9_mma_has_c(I->immediate)")),
-                enc="AGX_APPLE9_ENC_MMA_F32", nr_srcs="*", has_dest=True, dest_max=256,
+                 _fb(88, 1, "agx_apple9_mma_has_c(I->immediate)")), nr_srcs="*", has_dest=True, dest_max=256,
                 guard="apple9_mma_valid(I, phys, AGX_APPLE9_MMA_F32)"),
     VirPackRule("MMA", 12, {0: 0xCF, 2: 0x54, 4: 0x02, 8: 0x10, 9: 0x42},
                 (_fb(BF_DST_LIN, "dst"),
                  _fb(41, 7, "apple9_mma_src_reg(I, phys, 0)"),
                  _fb(49, 7, "apple9_mma_src_reg(I, phys, 1)"),
                  _fb(57, 7, "apple9_mma_src_reg(I, phys, 2)"),
-                 _fb(83, 1, "agx_apple9_mma_has_c(I->immediate)")),
-                enc="AGX_APPLE9_ENC_MMA_F16", nr_srcs="*", has_dest=True, dest_max=256,
+                 _fb(83, 1, "agx_apple9_mma_has_c(I->immediate)")), nr_srcs="*", has_dest=True, dest_max=256,
                 guard="apple9_mma_valid(I, phys, AGX_APPLE9_MMA_F16)"),
     VirPackRule("HALF_CONV", 6, {0: 0x01, 1: 0x01, 2: 0x1C, 3: 0x81, 5: 0x02},
                 (_fb(3, 1, "!!(I->immediate & AGX_APPLE9_HALF_CONV_WIDEN)"),
@@ -2765,7 +1954,6 @@ VIR_PACK_RULES: tuple[VirPackRule, ...] = (
                  _fb(15, 1, "live0"), _fb(_bf("disc", 19, 1, overlay=True), "!live0"),
                  _fb(34, 1, "!!(I->immediate & AGX_APPLE9_HALF_CONV_DST_HI)"),
                  _fb(35, 1, "!!(I->immediate & AGX_APPLE9_HALF_CONV_SRC_HI)")),
-                enc="AGX_APPLE9_ENC_HALF_CONV",
                 dep_layout="AGX_APPLE9_DEPENDENCY_INDEX_45_47",
                 guard="!(I->immediate & ~(AGX_APPLE9_HALF_CONV_WIDEN | "
                       "AGX_APPLE9_HALF_CONV_DST_HI | AGX_APPLE9_HALF_CONV_SRC_HI))"),
@@ -2773,7 +1961,6 @@ VIR_PACK_RULES: tuple[VirPackRule, ...] = (
                 (_fb(BF_DST_SCAT44, "dst"), _fb(_sbf("src", (9, 6), (40, 1)), "s0"),
                  _fb(15, 1, "live0"), _fb(_bf("disc", 19, 1, overlay=True), "!live0"),
                  _fb(34, 1, "!!(I->immediate & AGX_APPLE9_HALF_CONV_DST_HI)")),
-                enc="AGX_APPLE9_ENC_BFLOAT_CONV",
                 dep_layout="AGX_APPLE9_DEPENDENCY_MASK_45_47_61_63",
                 guard="(I->immediate & AGX_APPLE9_HALF_CONV_BFLOAT) && "
                       "!(I->immediate & ~(AGX_APPLE9_HALF_CONV_BFLOAT | AGX_APPLE9_HALF_CONV_DST_HI))"),
@@ -2851,8 +2038,7 @@ def _validate_bit_layout(name: str, length: int, fixed: dict[int, int],
         used_bits |= fmask
 
 
-def validate_pack_specs(encodings: tuple[Encoding, ...], opcodes: tuple[VirOpcode, ...]) -> None:
-    enc_by_enum = {e.enum_name: e for e in encodings}
+def validate_pack_specs(opcodes: tuple[VirOpcode, ...]) -> None:
     op_by_name = {o.name: o for o in opcodes}
     seen_fmts: set[str] = set()
     for pf in PACK_FORMATS + PACK_PATCHES:
@@ -2866,14 +2052,8 @@ def validate_pack_specs(encodings: tuple[Encoding, ...], opcodes: tuple[VirOpcod
     for idx, rule in enumerate(VIR_PACK_RULES):
         if rule.op not in op_by_name:
             raise ValueError(f"VirPackRule: unknown opcode {rule.op!r}")
-        op_info = op_by_name[rule.op]
-        if op_info.fixed_encoding is not None and rule.enc is not None and rule.enc != op_info.fixed_encoding:
-            raise ValueError(
-                f"VirPackRule {rule.op}: enc {rule.enc!r} conflicts with fixed_encoding {op_info.fixed_encoding!r}"
-            )
-        enc = rule.enc or op_info.fixed_encoding
-        if enc not in ("*", "AGX_APPLE9_ENC_PSEUDO") and (enc is None or enc not in enc_by_enum):
-            raise ValueError(f"VirPackRule {rule.op}: missing/unknown encoding {enc!r}")
+        if rule.dep_layout is not None and rule.dep_layout not in VALID_DEPS:
+            raise ValueError(f"VirPackRule {rule.op}: unknown dep_layout {rule.dep_layout!r}")
         _validate_bit_layout(f"{rule.op}#{idx}", rule.length, rule.fixed,
                              tuple(f for f, _ in rule.fields))
 
@@ -3046,17 +2226,9 @@ def render_pack_header(opcodes: tuple[VirOpcode, ...]) -> str:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--out-h", type=Path, help="Output generated machine table header path")
-    parser.add_argument("--out-c", type=Path, help="Output generated machine table source path")
     parser.add_argument("--out-vir-h", type=Path, help="Output generated VIR table header path")
     parser.add_argument("--out-vir-c", type=Path, help="Output generated VIR table source path")
     parser.add_argument("--out-pack-h", type=Path, help="Output generated bitfield packer header path")
-    parser.add_argument(
-        "--check",
-        type=Path,
-        metavar="MACHINE_H",
-        help="Validate schema and check enum sync against agx_apple9_machine.h",
-    )
     parser.add_argument(
         "--check-ir",
         type=Path,
@@ -3065,23 +2237,11 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
 
-    validate_encodings(ENCODINGS)
-    validate_vir_tables(ENCODINGS, VIR_OPCODES)
-    validate_pack_specs(ENCODINGS, VIR_OPCODES)
-
-    if args.check is not None:
-        check_against_header(ENCODINGS, args.check)
+    validate_vir_tables(VIR_OPCODES)
+    validate_pack_specs(VIR_OPCODES)
 
     if args.check_ir is not None:
         check_against_ir_header(VIR_OPCODES, args.check_ir)
-
-    if args.out_h is not None:
-        args.out_h.parent.mkdir(parents=True, exist_ok=True)
-        args.out_h.write_text(render_header(ENCODINGS), encoding="utf-8", newline="\n")
-
-    if args.out_c is not None:
-        args.out_c.parent.mkdir(parents=True, exist_ok=True)
-        args.out_c.write_text(render_source(ENCODINGS), encoding="utf-8", newline="\n")
 
     if args.out_vir_h is not None:
         args.out_vir_h.parent.mkdir(parents=True, exist_ok=True)
@@ -3095,8 +2255,7 @@ def main(argv: list[str] | None = None) -> int:
         args.out_pack_h.parent.mkdir(parents=True, exist_ok=True)
         args.out_pack_h.write_text(render_pack_header(VIR_OPCODES), encoding="utf-8", newline="\n")
 
-    if (args.check is None and args.check_ir is None and
-            args.out_h is None and args.out_c is None and
+    if (args.check_ir is None and
             args.out_vir_h is None and args.out_vir_c is None and
             args.out_pack_h is None):
         parser.error("specify at least one output or check option")

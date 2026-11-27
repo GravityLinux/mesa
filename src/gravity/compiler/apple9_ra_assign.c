@@ -133,8 +133,7 @@ a9_dest_constraint(const struct agx_apple9_vir_program *program,
       .reuse_killed = g.reuse_killed,
    };
 
-   if (ins->encoding != AGX_APPLE9_ENC_PSEUDO &&
-       ins->encoding < AGX_APPLE9_ENC_COUNT &&
+   if (!agx_apple9_vir_is_pseudo(ins) &&
        ins->dest < program->value_count && program->fixed_phys &&
        program->fixed_phys[ins->dest] != AGX_APPLE9_PHYS_INVALID &&
        !a9_is_pub_val(program, ins->dest)) {
@@ -156,8 +155,7 @@ a9_src_constraint(const struct agx_apple9_vir_program *program,
       .reuse_killed = false,
    };
 
-   if (ins->encoding != AGX_APPLE9_ENC_PSEUDO &&
-       ins->encoding < AGX_APPLE9_ENC_COUNT &&
+   if (!agx_apple9_vir_is_pseudo(ins) &&
        source < ins->nr_srcs && ins->src[source] < program->value_count &&
        program->fixed_phys &&
        program->fixed_phys[ins->src[source]] != AGX_APPLE9_PHYS_INVALID &&
@@ -197,7 +195,7 @@ a9_validate_constraint_windows(const struct agx_apple9_vir_program *program,
          continue;
       for (struct agx_apple9_vir_instr *ins = agx_apple9_block_first_instr(b);
            ins; ins = agx_apple9_instr_next(ins)) {
-         if (ins->encoding == AGX_APPLE9_ENC_PSEUDO ||
+         if (agx_apple9_vir_is_pseudo(ins) ||
              ins->op == AGX_APPLE9_VIR_ENTRY_REG)
             continue;
 
@@ -486,7 +484,7 @@ a9_prepare_tuples_and_clobbers(struct agx_apple9_vir_program *program,
       if (!blk || !blk->cfg_active)
          continue;
       if (ins->op == AGX_APPLE9_VIR_PHI ||
-          ins->encoding == AGX_APPLE9_ENC_PSEUDO)
+          agx_apple9_vir_is_pseudo(ins))
          continue;
 
       if (blk != tuple_block) {
@@ -508,10 +506,7 @@ a9_prepare_tuples_and_clobbers(struct agx_apple9_vir_program *program,
             continue;
          }
 
-         const struct agx_apple9_operand_constraint *op_c =
-            apple9_ra_source_constraint(ins, s);
-         const bool is_clobber =
-            op_c && (op_c->flags & AGX_APPLE9_OPERAND_CLOBBER);
+         const bool is_clobber = agx_apple9_instr_clobbers_src(ins, s);
 
          if (width == 1) {
             if (do_clobbers && is_clobber) {
@@ -525,8 +520,7 @@ a9_prepare_tuples_and_clobbers(struct agx_apple9_vir_program *program,
                program->current_block = blk;
                uint32_t mov_src[1] = {s0};
                bool emitted = agx_apple9_vir_emit_side_effect(
-                  program, AGX_APPLE9_VIR_MOV, AGX_APPLE9_ENC_PSEUDO, mov_src,
-                  1, 0);
+                  program, AGX_APPLE9_VIR_MOV, mov_src, 1, 0);
                program->current_block = saved;
                if (!emitted) {
                   *error = "out of memory emitting clobber VIR_MOV";
@@ -641,8 +635,7 @@ a9_prepare_tuples_and_clobbers(struct agx_apple9_vir_program *program,
             struct agx_apple9_block *saved = program->current_block;
             program->current_block = blk;
             bool emitted = agx_apple9_vir_emit_side_effect(
-               program, AGX_APPLE9_VIR_COLLECT, AGX_APPLE9_ENC_PSEUDO, csrcs,
-               width, 0);
+               program, AGX_APPLE9_VIR_COLLECT, csrcs, width, 0);
             program->current_block = saved;
             if (!emitted) {
                *error = "out of memory emitting VIR_COLLECT";
@@ -763,7 +756,7 @@ a9_calc_gpr_demand(const struct agx_apple9_vir_program *program,
             }
          }
 
-         if (ins->encoding != AGX_APPLE9_ENC_PSEUDO &&
+         if (!agx_apple9_vir_is_pseudo(ins) &&
              ins->op != AGX_APPLE9_VIR_ENTRY_REG) {
             if (ins->dest != AGX_APPLE9_VREG_INVALID &&
                 ins->dest_components > 0 &&
@@ -1763,7 +1756,7 @@ a9_evict_register(struct a9_ra_ctx *rctx, unsigned r_victim,
    rctx->program->current_block = rctx->cur_block;
    uint32_t msrc[1] = {u};
    bool emitted = agx_apple9_vir_emit_side_effect(
-      rctx->program, AGX_APPLE9_VIR_MOV, AGX_APPLE9_ENC_PSEUDO, msrc, 1, 0);
+      rctx->program, AGX_APPLE9_VIR_MOV, msrc, 1, 0);
    rctx->program->current_block = saved;
    if (!emitted) {
       rctx->error = "out of memory emitting eviction VIR_MOV";
@@ -2218,18 +2211,15 @@ a9_assign_constrained_sources(struct a9_ra_ctx *rctx,
                rctx->program->current_block = rctx->cur_block;
                uint32_t s1[1] = {victim}, s2[1] = {s0}, s3[1] = {tmp_v};
                bool e1 = agx_apple9_vir_emit_side_effect(
-                  rctx->program, AGX_APPLE9_VIR_MOV, AGX_APPLE9_ENC_PSEUDO, s1,
-                  1, 0);
+                  rctx->program, AGX_APPLE9_VIR_MOV, s1, 1, 0);
                struct agx_apple9_vir_instr *m1 =
                   e1 ? agx_apple9_block_last_instr(rctx->cur_block) : NULL;
                bool e2 = e1 && agx_apple9_vir_emit_side_effect(
-                  rctx->program, AGX_APPLE9_VIR_MOV, AGX_APPLE9_ENC_PSEUDO, s2,
-                  1, 0);
+                  rctx->program, AGX_APPLE9_VIR_MOV, s2, 1, 0);
                struct agx_apple9_vir_instr *m2 =
                   e2 ? agx_apple9_block_last_instr(rctx->cur_block) : NULL;
                bool e3 = e2 && agx_apple9_vir_emit_side_effect(
-                  rctx->program, AGX_APPLE9_VIR_MOV, AGX_APPLE9_ENC_PSEUDO, s3,
-                  1, 0);
+                  rctx->program, AGX_APPLE9_VIR_MOV, s3, 1, 0);
                struct agx_apple9_vir_instr *m3 =
                   e3 ? agx_apple9_block_last_instr(rctx->cur_block) : NULL;
                rctx->program->current_block = saved;
@@ -2288,8 +2278,7 @@ a9_assign_constrained_sources(struct a9_ra_ctx *rctx,
          rctx->program->current_block = rctx->cur_block;
          uint32_t msrc[1] = {s0};
          bool emitted = agx_apple9_vir_emit_side_effect(
-            rctx->program, AGX_APPLE9_VIR_MOV, AGX_APPLE9_ENC_PSEUDO, msrc, 1,
-            0);
+            rctx->program, AGX_APPLE9_VIR_MOV, msrc, 1, 0);
          rctx->program->current_block = saved;
          if (!emitted) {
             rctx->error = "out of memory emitting source relocation VIR_MOV";
@@ -2393,8 +2382,7 @@ a9_assign_constrained_sources(struct a9_ra_ctx *rctx,
       struct agx_apple9_block *saved = rctx->program->current_block;
       rctx->program->current_block = rctx->cur_block;
       bool emitted = agx_apple9_vir_emit_side_effect(
-         rctx->program, AGX_APPLE9_VIR_COLLECT, AGX_APPLE9_ENC_PSEUDO, csrcs, w,
-         0);
+         rctx->program, AGX_APPLE9_VIR_COLLECT, csrcs, w, 0);
       rctx->program->current_block = saved;
       if (!emitted) {
          rctx->error = "out of memory emitting tuple relocation VIR_COLLECT";
@@ -2525,9 +2513,7 @@ a9_assign_dest(struct a9_ra_ctx *rctx, struct agx_apple9_vir_instr *ins,
             continue;
          if ((ins->retain_mask >> s) & 1u)
             continue;
-         const struct agx_apple9_operand_constraint *sc =
-            apple9_ra_source_constraint(ins, s);
-         if (sc && (sc->flags & AGX_APPLE9_OPERAND_CLOBBER))
+         if (agx_apple9_instr_clobbers_src(ins, s))
             continue;
          unsigned sr = rctx->phys[sv];
          if (w == 1) {
@@ -3456,9 +3442,7 @@ a9_assign_block(struct a9_ra_ctx *rctx, struct agx_apple9_block *block)
                   unsigned uns = agx_apple9_vir_nr_srcs(u);
                   for (unsigned s = 0; s < uns && can_bypass; ) {
                      unsigned sw = apple9_ra_source_width(u, s);
-                     const struct agx_apple9_operand_constraint *op_c =
-                        apple9_ra_source_constraint(u, s);
-                     if (op_c && (op_c->flags & AGX_APPLE9_OPERAND_CLOBBER)) {
+                     if (agx_apple9_instr_clobbers_src(u, s)) {
                         for (unsigned c = 0; c < sw && s + c < uns; ++c) {
                            uint32_t usv = agx_apple9_vir_src(u, s + c);
                            if (usv >= ins->dest && usv < ins->dest + w) {
@@ -3605,7 +3589,7 @@ a9_assign_block(struct a9_ra_ctx *rctx, struct agx_apple9_block *block)
       a9_retire_async_for_instr(rctx, ins);
 
       /* Place constrained machine sources first (relocating if needed). */
-      if (ins->encoding != AGX_APPLE9_ENC_PSEUDO) {
+      if (!agx_apple9_vir_is_pseudo(ins)) {
          if (!a9_assign_constrained_sources(rctx, ins)) {
             step2_ok = false;
             break;
@@ -3814,7 +3798,7 @@ static bool
 a9_emit_phys(struct agx_apple9_vir_program *out,
              const struct agx_apple9_vir_instr *ins)
 {
-   if (!agx_apple9_vir_emit_side_effect(out, ins->op, ins->encoding, NULL, 0, 0))
+   if (!agx_apple9_vir_emit_side_effect(out, ins->op, NULL, 0, 0))
       return false;
    *agx_apple9_block_last_instr(out->current_block) = *ins;
    for (unsigned c = 0; c < ins->dest_components; ++c) {
@@ -3829,12 +3813,10 @@ a9_emit_phys(struct agx_apple9_vir_program *out,
 }
 
 static struct agx_apple9_vir_instr
-a9_make_phys_instr(enum agx_apple9_vir_opcode op,
-                   enum agx_apple9_encoding encoding, uint32_t dest)
+a9_make_phys_instr(enum agx_apple9_vir_opcode op, uint32_t dest)
 {
    return (struct agx_apple9_vir_instr){
       .op = op,
-      .encoding = encoding,
       .dest = dest,
       .dest_components = (dest != AGX_APPLE9_VREG_INVALID) ? 1u : 0u,
       .producer_scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_NONE,
@@ -3848,8 +3830,7 @@ a9_emit_phys_copy(struct agx_apple9_vir_program *out, unsigned dst,
 {
    if (dst == src)
       return true;
-   struct agx_apple9_vir_instr ins = a9_make_phys_instr(
-      AGX_APPLE9_VIR_IOR, AGX_APPLE9_ENC_LOGIC_EXTENDED, dst);
+   struct agx_apple9_vir_instr ins = a9_make_phys_instr(AGX_APPLE9_VIR_IOR, dst);
    ins.src[0] = ins.src[1] = src;
    ins.nr_srcs = 2;
    ins.live_after_mask = 3;
@@ -3862,8 +3843,7 @@ static bool
 a9_emit_phys_xor(struct agx_apple9_vir_program *out, unsigned dst, unsigned a,
                  unsigned b)
 {
-   struct agx_apple9_vir_instr ins = a9_make_phys_instr(
-      AGX_APPLE9_VIR_IXOR, AGX_APPLE9_ENC_LOGIC_EXTENDED, dst);
+   struct agx_apple9_vir_instr ins = a9_make_phys_instr(AGX_APPLE9_VIR_IXOR, dst);
    ins.src[0] = a;
    ins.src[1] = b;
    ins.nr_srcs = 2;
@@ -3888,8 +3868,7 @@ a9_emit_phys_imm(struct agx_apple9_vir_program *out, unsigned dst,
 {
    (void)copy_counter;
    (void)needs_copy_reg_out;
-   struct agx_apple9_vir_instr ins = a9_make_phys_instr(
-      AGX_APPLE9_VIR_IMM, AGX_APPLE9_ENC_MOV_IMM32, dst);
+   struct agx_apple9_vir_instr ins = a9_make_phys_instr(AGX_APPLE9_VIR_IMM, dst);
    ins.immediate = value;
    return a9_emit_phys(out, &ins);
 }
@@ -3905,8 +3884,8 @@ a9_emit_phys_spill_load(struct agx_apple9_vir_program *out, unsigned dst,
       /* Compact FILL aliases above 4 KiB (1024 words). Use indexed
        * PRIVATE_LOAD via reserved zero index A9_SPILL_INDEX_REG directly into
        * dst so A9_COPY_REG remains safe as a pcopy staging register. */
-      struct agx_apple9_vir_instr load = a9_make_phys_instr(
-         AGX_APPLE9_VIR_PRIVATE_LOAD, AGX_APPLE9_ENC_PRIVATE_LOAD, dst);
+      struct agx_apple9_vir_instr load =
+         a9_make_phys_instr(AGX_APPLE9_VIR_PRIVATE_LOAD, dst);
       load.src[0] = A9_SPILL_INDEX_REG;
       load.nr_srcs = 1;
       load.immediate = word;
@@ -3915,8 +3894,8 @@ a9_emit_phys_spill_load(struct agx_apple9_vir_program *out, unsigned dst,
       return a9_emit_phys_imm(out, A9_SPILL_INDEX_REG, 0, copy_counter, NULL) &&
              a9_emit_phys(out, &load);
    }
-   struct agx_apple9_vir_instr load = a9_make_phys_instr(
-      AGX_APPLE9_VIR_SPILL_LOAD, AGX_APPLE9_ENC_SPILL_LOAD, dst);
+   struct agx_apple9_vir_instr load =
+      a9_make_phys_instr(AGX_APPLE9_VIR_SPILL_LOAD, dst);
    load.immediate = word;
    load.producer_scoreboard_slot = A9_SPILL_TAG;
    load.spill_access = true;
@@ -3934,8 +3913,7 @@ a9_emit_phys_spill_store(struct agx_apple9_vir_program *out, unsigned src,
       /* Compact SAVE aliases above 8 KiB (2048 words). Use indexed
        * PRIVATE_STORE directly from src (r0..r95, retains data when !killed). */
       struct agx_apple9_vir_instr store = a9_make_phys_instr(
-         AGX_APPLE9_VIR_PRIVATE_STORE, AGX_APPLE9_ENC_PRIVATE_STORE,
-         AGX_APPLE9_VREG_INVALID);
+         AGX_APPLE9_VIR_PRIVATE_STORE, AGX_APPLE9_VREG_INVALID);
       store.src[0] = src;
       store.src[1] = A9_SPILL_INDEX_REG;
       store.nr_srcs = 2;
@@ -3947,8 +3925,7 @@ a9_emit_phys_spill_store(struct agx_apple9_vir_program *out, unsigned src,
    }
    /* 0x0b SAVE natively retains its source via byte 2 bit 3 = 0 when !killed. */
    struct agx_apple9_vir_instr save = a9_make_phys_instr(
-      AGX_APPLE9_VIR_SPILL_STORE, AGX_APPLE9_ENC_SPILL_STORE,
-      AGX_APPLE9_VREG_INVALID);
+      AGX_APPLE9_VIR_SPILL_STORE, AGX_APPLE9_VREG_INVALID);
    save.src[0] = src;
    save.nr_srcs = 1;
    save.live_after_mask = killed ? 0 : 1;
@@ -4537,8 +4514,7 @@ a9_lower_to_physical_vir(struct agx_apple9_vir_program *program,
          if (ok && p_ins.op == AGX_APPLE9_VIR_DEVICE_ATOMIC &&
              !p_ins.atomic_discard) {
             struct agx_apple9_vir_instr res = a9_make_phys_instr(
-               AGX_APPLE9_VIR_DEVICE_ATOMIC_RESULT,
-               AGX_APPLE9_ENC_DEVICE_ATOMIC_RESULT, AGX_APPLE9_VREG_INVALID);
+               AGX_APPLE9_VIR_DEVICE_ATOMIC_RESULT, AGX_APPLE9_VREG_INVALID);
             res.src[0] = p_ins.dest;
             res.nr_srcs = 1;
             res.live_after_mask = 1;
@@ -5301,7 +5277,7 @@ apple9_ra_allocate_native(struct agx_apple9_vir_program *program,
          if (ins->op == AGX_APPLE9_VIR_ENTRY_REG && ins->dest < orig_vcount &&
              ins->immediate < max_gprs) {
             rctx.precolor_hint[ins->dest] = (uint8_t)ins->immediate;
-         } else if (ins->encoding != AGX_APPLE9_ENC_PSEUDO) {
+         } else if (!agx_apple9_vir_is_pseudo(ins)) {
             for (unsigned s = 0; s < ins->nr_srcs; ) {
                unsigned w = apple9_ra_source_width(ins, s);
                uint32_t sv = ins->src[s];
@@ -5652,7 +5628,7 @@ apple9_ra_allocate_native(struct agx_apple9_vir_program *program,
          for (struct agx_apple9_vir_instr *ins =
                  agx_apple9_block_first_instr(rctx.cfg_blocks[bi]);
               ins; ins = agx_apple9_instr_next(ins)) {
-            if (ins->encoding == AGX_APPLE9_ENC_PSEUDO ||
+            if (agx_apple9_vir_is_pseudo(ins) ||
                 ins->op == AGX_APPLE9_VIR_ENTRY_REG)
                continue;
 

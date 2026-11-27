@@ -74,7 +74,6 @@ struct apple9_ra_operand_group {
    uint8_t align_gprs; /* Power-of-two base GPR alignment (>= 1). */
    bool clobber;       /* Hardware overwrites this source group at issue. */
    bool reuse_killed;  /* Destination may reuse a killed non-clobber source GPR. */
-   const struct agx_apple9_operand_constraint *constraint;
 };
 
 /* Five independently schedulable Apple9 (G16G) execution pipelines measured on
@@ -97,9 +96,6 @@ bool apple9_ra_async(const struct agx_apple9_vir_instr *ins);
 bool apple9_ra_reads_sources_at_issue(const struct agx_apple9_vir_instr *ins);
 unsigned apple9_ra_source_width(const struct agx_apple9_vir_instr *ins,
                                 unsigned source);
-const struct agx_apple9_operand_constraint *
-apple9_ra_source_constraint(const struct agx_apple9_vir_instr *ins,
-                            unsigned source);
 struct apple9_ra_operand_group
 apple9_ra_source_group(const struct agx_apple9_vir_instr *ins,
                        unsigned source);

@@ -148,7 +148,6 @@ fold_integer(struct agx_apple9_vir_instr *I, const bool *constant,
    }
 
    I->op = AGX_APPLE9_VIR_IMM;
-   I->encoding = AGX_APPLE9_ENC_MOV_IMM32;
    I->nr_srcs = 0;
    I->immediate = value;
    return true;
@@ -166,7 +165,6 @@ fold_iadd_shift(struct agx_apple9_vir_instr *I,
        (I->immediate >> AGX_APPLE9_SHIFT_WIDTH_SHIFT) == 0 &&
        I->immediate >= 1 && I->immediate <= 4) {
       I->op = AGX_APPLE9_VIR_IADD;
-      I->encoding = AGX_APPLE9_ENC_INT_ADD_EXTENDED;
       I->alu_src_immediate_mask = 1;
       I->alu_src_value[0] = 0;
       return;
@@ -260,7 +258,6 @@ fold_select_xor(struct agx_apple9_vir_instr *I,
       /* Copy the expression into this definition, keeping the original for
        * any other users and preserving this instruction's destination. */
       I->op = S->op;
-      I->encoding = S->encoding;
       I->nr_srcs = S->nr_srcs;
       I->immediate = S->immediate;
       I->src_abs_mask = S->src_abs_mask;
@@ -295,9 +292,10 @@ select_float_sources(struct agx_apple9_vir_instr *I,
 {
    if (I->alu_src_uniform_mask || I->alu_src_immediate_mask || I->dest_is_pub)
       return;
-   /* The half comparison form keeps narrow operands in word containers.
-    * FP32 modifier folding must not change their interpretation. */
-   if (I->op == AGX_APPLE9_VIR_SELECT && I->half_op)
+   /* The half comparison form keeps narrow operands in word containers, and
+    * HMUL_MIXED has no source abs/negate modifier encoding. */
+   if ((I->op == AGX_APPLE9_VIR_SELECT && I->half_op) ||
+       I->op == AGX_APPLE9_VIR_HMUL_MIXED)
       return;
    const struct agx_apple9_vir_opcode_info *info =
       agx_apple9_vir_opcode_info(I->op);
@@ -405,7 +403,6 @@ select_float_sources(struct agx_apple9_vir_instr *I,
             continue;
          I->op = I->op == AGX_APPLE9_VIR_FMUL ? AGX_APPLE9_VIR_FMUL_IMM
                                              : AGX_APPLE9_VIR_FADD_IMM;
-         I->encoding = AGX_APPLE9_ENC_FLOAT2_IMMEDIATE_COMPACT;
          I->immediate = value;
          I->src[0] = I->src[other];
          I->src_neg_mask = (I->src_neg_mask >> other) & 1;
@@ -630,7 +627,6 @@ drop_zero_load_index(struct agx_apple9_vir_instr *I, const bool *constant,
        I->device_load_index_kind == AGX_APPLE9_DEVICE_LOAD_INDEX_NONE ||
        !constant[I->src[0]] || values[I->src[0]] != 0)
       return;
-   I->encoding = AGX_APPLE9_ENC_DEVICE_LOAD_POINTER;
    I->src[0] = I->src[1];
    I->src[1] = I->src[2];
    I->nr_srcs = 2;
@@ -968,7 +964,6 @@ fold_saturate(struct agx_apple9_vir_program *p, const uint32_t *replacement)
           * before clamping. This also handles a load, select or rounding
           * result whose producer has no supported saturation modifier. */
          I->op = AGX_APPLE9_VIR_FADD_IMM;
-         I->encoding = AGX_APPLE9_ENC_FLOAT2_IMMEDIATE_COMPACT;
          I->immediate = 0;
       }
       I->saturate = true;

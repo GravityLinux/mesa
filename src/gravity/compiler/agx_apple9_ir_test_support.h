@@ -15,13 +15,6 @@
 extern "C" {
 #endif
 
-/* Test-only helper (defined in agx_apple9_ir_test_support.c): validate all
- * GPR operands in descriptor order. */
-bool agx_apple9_encoding_accepts_gpr_tuple(enum agx_apple9_encoding encoding,
-                                           const unsigned *gprs,
-                                           unsigned operand_count,
-                                           unsigned bits);
-
 /* Test-only helper: lower one physical VIR instruction (including multi-insn
  * pseudos) through agx_apple9_expand_pseudos() and pack each resulting <=20B
  * hardware instruction sequentially into out_bytes. */

@@ -39,29 +39,27 @@ make_cfg_block(agx_apple9_vir_program *p, nir_block *nb)
 static uint32_t
 emit_imm32(agx_apple9_vir_program *p, uint32_t val)
 {
-   return agx_apple9_vir_emit(p, AGX_APPLE9_VIR_IMM, AGX_APPLE9_ENC_MOV_IMM32,
+   return agx_apple9_vir_emit(p, AGX_APPLE9_VIR_IMM,
                               nullptr, 0, val);
 }
 
 static uint32_t
 emit_imm_compact(agx_apple9_vir_program *p, uint32_t val)
 {
-   return agx_apple9_vir_emit(p, AGX_APPLE9_VIR_IMM,
-                              AGX_APPLE9_ENC_MOV_IMM32, nullptr, 0, val);
+   return agx_apple9_vir_emit(p, AGX_APPLE9_VIR_IMM, nullptr, 0, val);
 }
 
 static uint32_t
 emit_get_sr(agx_apple9_vir_program *p, uint32_t sel)
 {
-   return agx_apple9_vir_emit(p, AGX_APPLE9_VIR_GET_SR, AGX_APPLE9_ENC_GET_SR,
+   return agx_apple9_vir_emit(p, AGX_APPLE9_VIR_GET_SR,
                               nullptr, 0, sel);
 }
 
 static uint32_t
 emit_ior_uniform(agx_apple9_vir_program *p, uint32_t uniform_word)
 {
-   return agx_apple9_vir_emit(p, AGX_APPLE9_VIR_IOR_UNIFORM,
-                              AGX_APPLE9_ENC_LOGIC_UNIFORM, nullptr, 0,
+   return agx_apple9_vir_emit(p, AGX_APPLE9_VIR_IOR_UNIFORM, nullptr, 0,
                               uniform_word);
 }
 
@@ -69,16 +67,14 @@ static uint32_t
 emit_iadd(agx_apple9_vir_program *p, uint32_t a, uint32_t b)
 {
    uint32_t srcs[2] = {a, b};
-   return agx_apple9_vir_emit(p, AGX_APPLE9_VIR_IADD,
-                              AGX_APPLE9_ENC_INT_ADD_EXTENDED, srcs, 2, 0);
+   return agx_apple9_vir_emit(p, AGX_APPLE9_VIR_IADD, srcs, 2, 0);
 }
 
 static uint32_t
 emit_ixor(agx_apple9_vir_program *p, uint32_t a, uint32_t b)
 {
    uint32_t srcs[2] = {a, b};
-   return agx_apple9_vir_emit(p, AGX_APPLE9_VIR_IXOR,
-                              AGX_APPLE9_ENC_LOGIC_EXTENDED, srcs, 2, 0);
+   return agx_apple9_vir_emit(p, AGX_APPLE9_VIR_IXOR, srcs, 2, 0);
 }
 
 static void
@@ -430,7 +426,6 @@ TEST(Apple9RaSpill, MutableUniformDisablesRemat)
    /* Emit a STORE_UNIFORM (preamble shader -> mutable uniforms). */
    uint32_t w = emit_imm32(&p, 7);
    ASSERT_TRUE(agx_apple9_vir_emit_side_effect(&p, AGX_APPLE9_VIR_STORE_UNIFORM,
-                                               AGX_APPLE9_ENC_STORE_UNIFORM,
                                                &w, 1, 0));
 
    uint32_t exprs[10];
@@ -735,7 +730,7 @@ TEST(Apple9RaRepairSsa, LocalDiamondLoopAndSidebandPhi)
       agx_apple9_block_begin(&p, B);
       /* Intentionally break SSA by redefining x in B. */
       ASSERT_TRUE(agx_apple9_vir_emit_side_effect(
-         &p, AGX_APPLE9_VIR_IMM, AGX_APPLE9_ENC_MOV_IMM32, nullptr, 0, 99));
+         &p, AGX_APPLE9_VIR_IMM, nullptr, 0, 99));
       agx_apple9_last_instr(&p)->dest = x;
       agx_apple9_last_instr(&p)->dest_components = 1;
 
@@ -781,7 +776,7 @@ TEST(Apple9RaRepairSsa, LocalDiamondLoopAndSidebandPhi)
       /* Redefine x on backedge. */
       uint32_t srcs[2] = {use_in_hdr, y};
       ASSERT_TRUE(agx_apple9_vir_emit_side_effect(
-         &p, AGX_APPLE9_VIR_IADD, AGX_APPLE9_ENC_INT_ADD_EXTENDED, srcs, 2, 0));
+         &p, AGX_APPLE9_VIR_IADD, srcs, 2, 0));
       agx_apple9_last_instr(&p)->dest = x;
       agx_apple9_last_instr(&p)->dest_components = 1;
 
@@ -831,7 +826,7 @@ TEST(Apple9RaRepairSsa, LocalDiamondLoopAndSidebandPhi)
          /* Redefine x in leaf 0 and leaf 13; leave others inheriting root x. */
          if (k == 0 || k == 13) {
             ASSERT_TRUE(agx_apple9_vir_emit_side_effect(
-               &p, AGX_APPLE9_VIR_IMM, AGX_APPLE9_ENC_MOV_IMM32, nullptr, 0,
+               &p, AGX_APPLE9_VIR_IMM, nullptr, 0,
                100 + k));
             agx_apple9_last_instr(&p)->dest = x;
             agx_apple9_last_instr(&p)->dest_components = 1;
@@ -1441,7 +1436,7 @@ TEST(Apple9RaSpill, SpilledPhiConstantStaysImmAndLiteralRematSurvivesStoreUnifor
       /* Emit a STORE_UNIFORM (preamble shader -> mutable uniforms). */
       uint32_t w = emit_imm32(&p, 7);
       ASSERT_TRUE(agx_apple9_vir_emit_side_effect(
-         &p, AGX_APPLE9_VIR_STORE_UNIFORM, AGX_APPLE9_ENC_STORE_UNIFORM,
+         &p, AGX_APPLE9_VIR_STORE_UNIFORM,
          &w, 1, 0));
 
       uint32_t lits[12];

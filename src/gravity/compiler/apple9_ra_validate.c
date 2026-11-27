@@ -658,9 +658,9 @@ fail:
 static bool
 val_allows_reuse_killed(const struct agx_apple9_vir_instr *ins)
 {
-   if (ins->encoding == AGX_APPLE9_ENC_PSEUDO)
+   if (agx_apple9_vir_is_pseudo(ins))
       return true;
-   if (ins->encoding >= AGX_APPLE9_ENC_COUNT)
+   if (!agx_apple9_vir_opcode_info(ins->op))
       return false;
    return apple9_ra_dest_group(ins).reuse_killed;
 }
@@ -755,7 +755,7 @@ validate_encoding_constraints(const struct agx_apple9_vir_program *program,
                               unsigned block_idx, unsigned pos,
                               struct apple9_ra_validate_error *err)
 {
-   if (ins->encoding == AGX_APPLE9_ENC_PSEUDO) {
+   if (agx_apple9_vir_is_pseudo(ins)) {
       /* Verify contiguous GPR tuple for VIR_COLLECT and valid GPRs for SPLIT. */
       if (ins->op == AGX_APPLE9_VIR_COLLECT && !is_publication_val(program, ins->dest)) {
          unsigned comps = vir_dest_components(ins);
@@ -788,25 +788,20 @@ validate_encoding_constraints(const struct agx_apple9_vir_program *program,
       return true;
    }
 
-   if (ins->encoding >= AGX_APPLE9_ENC_COUNT) {
-      set_err(err, block_idx, pos, "invalid machine encoding %u", ins->encoding);
+   const struct agx_apple9_vir_opcode_info *info =
+      agx_apple9_vir_opcode_info(ins->op);
+   if (!info) {
+      set_err(err, block_idx, pos, "invalid VIR opcode %u", ins->op);
       return false;
    }
 
-   const struct agx_apple9_encoding_info *info =
-      agx_apple9_encoding_info(ins->encoding);
-
    /* Physical VIR_IMM / SPILL_LOAD / SPILL_STORE encoding checks. */
    if (is_phys_op(program, ins)) {
-      if (ins->op == AGX_APPLE9_VIR_IMM) {
-         const struct agx_apple9_operand_constraint *dc =
-            agx_apple9_find_operand(ins->encoding, AGX_APPLE9_OPERAND_DEST);
-         if (dc && ins->dest > dc->max_index) {
-            set_err(err, block_idx, pos,
-                    "encoding %s dest r%u outside allowed range r0..r%u",
-                    info->name, ins->dest, dc->max_index);
-            return false;
-         }
+      if (ins->op == AGX_APPLE9_VIR_IMM && ins->dest >= AGX_APPLE9_GPR_COUNT) {
+         set_err(err, block_idx, pos,
+                 "opcode %s dest r%u outside allowed range r0..r%u",
+                 info->name, ins->dest, AGX_APPLE9_GPR_COUNT - 1u);
+         return false;
       }
       return true;
    }
@@ -1319,7 +1314,7 @@ step_block_regfile(const struct agx_apple9_vir_program *program,
       /* Check reuse_killed legality when destination GPR overlaps a source GPR. */
       unsigned comps = vir_dest_components(ins);
       if (check_errors && comps > 0 &&
-          ins->encoding != AGX_APPLE9_ENC_PSEUDO &&
+          !agx_apple9_vir_is_pseudo(ins) &&
           !is_publication_val(program, ins->dest)) {
          struct apple9_ra_loc dloc;
          if (get_val_loc(program, assign, mem_slots, ins->dest, &dloc) &&

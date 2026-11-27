@@ -212,17 +212,15 @@ class Apple9RaPcopyTest : public ::testing::Test {
    void SetUp() override { agx_apple9_vir_init(&p); }
    void TearDown() override { agx_apple9_vir_finish(&p); }
 
-   uint32_t emit_imm(uint32_t val,
-                     agx_apple9_encoding enc = AGX_APPLE9_ENC_MOV_IMM32)
+   uint32_t emit_imm(uint32_t val)
    {
-      return agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_IMM, enc, nullptr, 0, val);
+      return agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_IMM, nullptr, 0, val);
    }
 
    uint32_t emit_iadd(uint32_t a, uint32_t b)
    {
       uint32_t s[2] = {a, b};
-      return agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_IADD,
-                                 AGX_APPLE9_ENC_INT_ADD_EXTENDED, s, 2, 0);
+      return agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_IADD, s, 2, 0);
    }
 };
 
@@ -582,7 +580,7 @@ TEST_F(Apple9RaPcopyTest, LowerPhiEdgeDiamondBeforeLogicalEnd)
    uint32_t v0 = emit_imm(10);
    uint32_t v1 = emit_imm(20);
    ASSERT_TRUE(agx_apple9_vir_emit_side_effect(
-      &p, AGX_APPLE9_VIR_EXEC_MASK_PUSH, AGX_APPLE9_ENC_EXEC_MASK_PUSH, nullptr,
+      &p, AGX_APPLE9_VIR_EXEC_MASK_PUSH, nullptr,
       0, AGX_APPLE9_EXEC_MASK_TRUE));
 
    /* b1 (then): compute v2, v3, end with trailing JMP_EXEC_NONE */
@@ -590,17 +588,17 @@ TEST_F(Apple9RaPcopyTest, LowerPhiEdgeDiamondBeforeLogicalEnd)
    uint32_t v2 = emit_iadd(v0, v1);
    uint32_t v3 = emit_iadd(v1, v2);
    ASSERT_TRUE(a9_branch(
-      &p, AGX_APPLE9_VIR_JMP_EXEC_NONE, AGX_APPLE9_ENC_JMP_EXEC_NONE, b2));
+      &p, AGX_APPLE9_VIR_JMP_EXEC_NONE, b2));
 
    /* b2 (else): opens with EXEC_MASK_ELSE, defines v4, v5, ends with EXEC_MASK_POP */
    agx_apple9_block_begin(&p, b2);
    ASSERT_TRUE(agx_apple9_vir_emit_side_effect(
-      &p, AGX_APPLE9_VIR_EXEC_MASK_ELSE, AGX_APPLE9_ENC_EXEC_MASK_ELSE, nullptr,
+      &p, AGX_APPLE9_VIR_EXEC_MASK_ELSE, nullptr,
       0, 0));
    uint32_t v4 = emit_imm(1000);
    uint32_t v5 = emit_imm(2000);
    ASSERT_TRUE(agx_apple9_vir_emit_side_effect(
-      &p, AGX_APPLE9_VIR_EXEC_MASK_POP, AGX_APPLE9_ENC_EXEC_MASK_POP, nullptr,
+      &p, AGX_APPLE9_VIR_EXEC_MASK_POP, nullptr,
       0, 0));
 
    /* b3 (merge): 2 phis creating a 2-cycle on edge b2->b3 */
@@ -683,7 +681,7 @@ TEST_F(Apple9RaPcopyTest, LowerPhiEdgeMixedGprMemLoop)
    uint32_t reload = agx_apple9_vir_emit_mov(&p, phi_mem);
    uint32_t sum = emit_iadd(phi_gpr, reload);
    ASSERT_TRUE(a9_branch(
-      &p, AGX_APPLE9_VIR_JMP_EXEC_ANY, AGX_APPLE9_ENC_JMP_EXEC_ANY, b1));
+      &p, AGX_APPLE9_VIR_JMP_EXEC_ANY, b1));
 
    /* b2 (exit): use sum */
    agx_apple9_block_begin(&p, b2);
@@ -1078,9 +1076,8 @@ TEST_F(Apple9RaPcopyTest, ValidatePostRaCatchesEncodingRangeViolations)
 {
    agx_apple9_block *b0 = agx_apple9_block_create(&p);
    agx_apple9_block_begin(&p, b0);
-   uint32_t v_sr = agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_GET_SR,
-                                       AGX_APPLE9_ENC_GET_SR, nullptr, 0, 0x10a0);
-   uint32_t v_mid = emit_imm(0x12345, AGX_APPLE9_ENC_MOV_IMM32); /* r0..r95 */
+   uint32_t v_sr = agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_GET_SR, nullptr, 0, 0x10a0);
+   uint32_t v_mid = emit_imm(0x12345); /* r0..r95 */
    /* PRIVATE_LOAD: dest and src0 reach r0..r95 */
    uint32_t v_pload = a9_emit_local_load(&p, true, v_mid, 0, 1, 32);
    uint32_t v_hi = emit_iadd(v_sr, v_pload); /* r0..r95 */
@@ -1283,8 +1280,7 @@ TEST_F(Apple9RaPcopyTest, ValidatePostRaCatchesClobberAndReuseKilledAndTuple)
       uint32_t idx = emit_imm(1);
       uint32_t dat = emit_imm(2);
       uint32_t asrcs[2] = {dat, idx};
-      uint32_t ret = agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_DEVICE_ATOMIC,
-                                         AGX_APPLE9_ENC_DEVICE_ATOMIC, asrcs, 2, 0);
+      uint32_t ret = agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_DEVICE_ATOMIC, asrcs, 2, 0);
       p.output = ret;
       cfg_set_active(&p, {b0});
 
@@ -1318,24 +1314,24 @@ TEST_F(Apple9RaPcopyTest, ThenArmTrailingExecMaskElsePlacesPhiCopiesBeforeElse)
    agx_apple9_block_begin(&p, b0);
    uint32_t v0 = emit_imm(7);
    ASSERT_TRUE(agx_apple9_vir_emit_side_effect(
-      &p, AGX_APPLE9_VIR_EXEC_MASK_PUSH, AGX_APPLE9_ENC_EXEC_MASK_PUSH, nullptr,
+      &p, AGX_APPLE9_VIR_EXEC_MASK_PUSH, nullptr,
       0, AGX_APPLE9_EXEC_MASK_TRUE));
 
    /* Non-empty then-arm ending with EXEC_MASK_ELSE + JMP_EXEC_NONE b_pop */
    agx_apple9_block_begin(&p, b_then);
    uint32_t v_then = emit_imm(1042);
    ASSERT_TRUE(agx_apple9_vir_emit_side_effect(
-      &p, AGX_APPLE9_VIR_EXEC_MASK_ELSE, AGX_APPLE9_ENC_EXEC_MASK_ELSE, nullptr,
+      &p, AGX_APPLE9_VIR_EXEC_MASK_ELSE, nullptr,
       0, 0));
    ASSERT_TRUE(a9_branch(
-      &p, AGX_APPLE9_VIR_JMP_EXEC_NONE, AGX_APPLE9_ENC_JMP_EXEC_NONE, b_pop));
+      &p, AGX_APPLE9_VIR_JMP_EXEC_NONE, b_pop));
 
    agx_apple9_block_begin(&p, b_else);
    uint32_t v_else = emit_iadd(v0, v0);
 
    agx_apple9_block_begin(&p, b_pop);
    ASSERT_TRUE(agx_apple9_vir_emit_side_effect(
-      &p, AGX_APPLE9_VIR_EXEC_MASK_POP, AGX_APPLE9_ENC_EXEC_MASK_POP, nullptr,
+      &p, AGX_APPLE9_VIR_EXEC_MASK_POP, nullptr,
       0, 0));
 
    agx_apple9_block_begin(&p, b_merge);
@@ -1549,16 +1545,13 @@ TEST_F(Apple9RaPcopyTest, PhiEdgeCompactImmediateLoweringAndValidator)
    unsigned imm_compact = 0, imm_zero = 0, hi_imm = 0;
    for (agx_apple9_vir_instr *ins = agx_apple9_block_first_instr(b2); ins;
         ins = agx_apple9_instr_next(ins)) {
-      if (ins->op == AGX_APPLE9_VIR_IMM &&
-          ins->encoding == AGX_APPLE9_ENC_MOV_IMM32 && ins->dest == 5u &&
+      if (ins->op == AGX_APPLE9_VIR_IMM && ins->dest == 5u &&
           ins->immediate == 7u)
          imm_compact++;
-      if (ins->op == AGX_APPLE9_VIR_IMM &&
-          ins->encoding == AGX_APPLE9_ENC_MOV_IMM32 && ins->dest == 20u &&
+      if (ins->op == AGX_APPLE9_VIR_IMM && ins->dest == 20u &&
           ins->immediate == 0u)
          imm_zero++;
-      if (ins->op == AGX_APPLE9_VIR_IMM &&
-          ins->encoding == AGX_APPLE9_ENC_MOV_IMM32 && ins->dest == 70u)
+      if (ins->op == AGX_APPLE9_VIR_IMM && ins->dest == 70u)
          hi_imm++;
    }
    EXPECT_EQ(imm_compact, 1u);

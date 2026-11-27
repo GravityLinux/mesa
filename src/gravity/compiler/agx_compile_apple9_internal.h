@@ -210,8 +210,7 @@ bool
 apple9_system_source(nir_scalar scalar, struct apple9_system_source *source);
 uint32_t
 apple9_dag_emit(struct apple9_dag_lower *lower, enum agx_apple9_vir_opcode op,
-                enum agx_apple9_encoding encoding, const uint32_t *src,
-                unsigned nr_srcs, uint32_t immediate);
+                const uint32_t *src, unsigned nr_srcs, uint32_t immediate);
 uint32_t
 apple9_dag_imm(struct apple9_dag_lower *lower, uint32_t value);
 uint32_t

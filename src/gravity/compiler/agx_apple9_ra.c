@@ -54,7 +54,7 @@ apple9_emit_physical(struct agx_apple9_vir_program *out,
                      const struct agx_apple9_vir_instr *ins)
 {
    struct agx_apple9_vir_instr *dst_ins =
-      a9_emit_raw(out, ins->op, ins->encoding, 0, NULL, 0, 0);
+      a9_emit_raw(out, ins->op, 0, NULL, 0, 0);
    if (!dst_ins)
       return false;
    *dst_ins = *ins;
@@ -70,12 +70,10 @@ apple9_emit_physical(struct agx_apple9_vir_program *out,
 }
 
 static struct agx_apple9_vir_instr
-apple9_physical_instruction(enum agx_apple9_vir_opcode op,
-                            enum agx_apple9_encoding encoding, unsigned dest)
+apple9_physical_instruction(enum agx_apple9_vir_opcode op, unsigned dest)
 {
    return (struct agx_apple9_vir_instr){
       .op = op,
-      .encoding = encoding,
       .dest = dest,
       .dest_components = dest != AGX_APPLE9_VREG_INVALID,
       .producer_scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_NONE,
@@ -153,15 +151,7 @@ apple9_scalar_publication(const struct agx_apple9_vir_instr *ins)
 static unsigned
 apple9_fixed_producer_slot(const struct agx_apple9_vir_instr *ins)
 {
-   if (agx_apple9_vir_is_pseudo(ins))
-      return AGX_APPLE9_SCOREBOARD_SLOT_NONE;
-   if (ins->op == AGX_APPLE9_VIR_GET_SR)
-      return ins->get_sr_kind == AGX_APPLE9_GET_SR_FIXED_SLOT1
-                ? AGX_APPLE9_SCOREBOARD_SLOT_1
-                : AGX_APPLE9_SCOREBOARD_SLOT_NONE;
-
-   unsigned slot =
-      agx_apple9_encoding_info(ins->encoding)->fixed_producer_slot;
+   unsigned slot = agx_apple9_instr_fixed_producer_slot(ins);
    assert(slot <= AGX_APPLE9_SCOREBOARD_SLOT_6);
    return slot;
 }
@@ -207,7 +197,7 @@ apple9_producer_slots(const struct agx_apple9_vir_instr *producer)
    unsigned slots = BITFIELD_BIT(producer->producer_scoreboard_slot - 1);
    if (apple9_fixed_producer_slot(producer))
       slots |=
-         agx_apple9_encoding_info(producer->encoding)->fixed_producer_alternates;
+         agx_apple9_vir_opcode_info(producer->op)->fixed_producer_alternates;
    return slots;
 }
 
@@ -285,8 +275,8 @@ apple9_retire(struct agx_apple9_vir_program *out,
    }
    if (!active)
       return true;
-   struct agx_apple9_vir_instr wait = apple9_physical_instruction(
-      AGX_APPLE9_VIR_WAIT, AGX_APPLE9_ENC_WAIT, AGX_APPLE9_VREG_INVALID);
+   struct agx_apple9_vir_instr wait =
+      apple9_physical_instruction(AGX_APPLE9_VIR_WAIT, AGX_APPLE9_VREG_INVALID);
    wait.immediate = active;
    if (!apple9_emit_physical(out, &wait))
       return false;
@@ -298,12 +288,11 @@ static bool
 apple9_can_fold_wait(const struct agx_apple9_vir_instr *ins,
                      const struct agx_apple9_vir_instr *producer)
 {
-   if (ins->encoding == AGX_APPLE9_ENC_PSEUDO)
+   if (agx_apple9_vir_is_pseudo(ins))
       return false;
    if (ins->op == AGX_APPLE9_VIR_PUBLICATION_TUPLE ||
        ins->param_export ||
-       agx_apple9_encoding_info(ins->encoding)->dependency_layout ==
-       AGX_APPLE9_DEPENDENCY_NONE)
+       agx_apple9_instr_dependency_layout(ins) == AGX_APPLE9_DEPENDENCY_NONE)
       return false;
    if (ins->op == AGX_APPLE9_VIR_TILE_FENCE)
       return ins->block_store_fence && ins->immediate == 0x300 &&
@@ -333,8 +322,7 @@ apple9_can_fold_wait(const struct agx_apple9_vir_instr *ins,
    /* Completion makes the whole producer tuple available. Keeping operands
     * live is independent of releasing its slot, but needs a source release
     * flag the consumer can clear. */
-   bool can_retain =
-      agx_apple9_encoding_info(ins->encoding)->dependency_retains_sources;
+   bool can_retain = agx_apple9_instr_dependency_retains_sources(ins);
    unsigned consumed = 0;
    for (unsigned s = 0; s < ins->nr_srcs; ++s) {
       if (!apple9_producer_result(producer, ins->src[s]))
@@ -411,8 +399,7 @@ apple9_completion_barrier(const struct agx_apple9_vir_instr *ins, bool drain)
       return false;
    if (apple9_after_logical_end(ins))
       return drain || apple9_loop_control(ins);
-   return ins->encoding != AGX_APPLE9_ENC_PSEUDO &&
-          agx_apple9_encoding_info(ins->encoding)->requires_prior_completion;
+   return agx_apple9_instr_requires_prior_completion(ins);
 }
 
 /* Hazards on shared execution resources rather than on a lane's registers or
@@ -567,7 +554,7 @@ apple9_completion_class(const struct agx_apple9_vir_instr *producer)
 static unsigned
 apple9_completion_exempt(const struct agx_apple9_vir_instr *ins)
 {
-   if (apple9_after_logical_end(ins) || ins->encoding == AGX_APPLE9_ENC_PSEUDO)
+   if (apple9_after_logical_end(ins) || agx_apple9_vir_is_pseudo(ins))
       return 0;
    if (ins->op == AGX_APPLE9_VIR_WORKGROUP_BARRIER &&
        ins->immediate == AGX_APPLE9_WORKGROUP_BARRIER_DEVICE) {
@@ -597,7 +584,7 @@ apple9_completion_exempt(const struct agx_apple9_vir_instr *ins)
          return 0;
       }
    }
-   return agx_apple9_encoding_info(ins->encoding)->prior_completion_exempt;
+   return agx_apple9_vir_opcode_info(ins->op)->prior_completion_exempt;
 }
 
 /* Acquire ordering: a device read (plain load or returning atomic) still
@@ -854,7 +841,7 @@ apple9_fixed_slots_ahead(const struct agx_apple9_vir_instr *after,
       unsigned slot = apple9_fixed_producer_slot(ins);
       if (slot) {
          slots |= BITFIELD_BIT(slot - 1) |
-                  agx_apple9_encoding_info(ins->encoding)->fixed_producer_alternates;
+                  agx_apple9_vir_opcode_info(ins->op)->fixed_producer_alternates;
       }
    }
    return slots;
@@ -1115,8 +1102,7 @@ agx_apple9_schedule_physical(struct agx_apple9_vir_program *program,
             }
             if (active) {
                struct agx_apple9_vir_instr wait = apple9_physical_instruction(
-                  AGX_APPLE9_VIR_WAIT, AGX_APPLE9_ENC_WAIT,
-                  AGX_APPLE9_VREG_INVALID);
+                  AGX_APPLE9_VIR_WAIT, AGX_APPLE9_VREG_INVALID);
                wait.immediate = active;
                wait.publication_handoff = ins.publication_handoff;
                if (!apple9_emit_physical(&out, &wait))
@@ -1238,7 +1224,7 @@ agx_apple9_schedule_physical(struct agx_apple9_vir_program *program,
             unsigned reservations = BITFIELD_BIT(slot - 1);
             if (apple9_fixed_producer_slot(&ins))
                reservations |=
-                  agx_apple9_encoding_info(ins.encoding)->fixed_producer_alternates;
+                  agx_apple9_vir_opcode_info(ins.op)->fixed_producer_alternates;
             /* In particular, never issue another U0 while one is pending.
              * The fully waited double-U0 r6 control timed out, so this is a
              * compiler scheduling invariant, not a claim that replay is safe. */

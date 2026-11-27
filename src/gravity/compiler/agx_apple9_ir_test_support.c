@@ -220,172 +220,30 @@ agx_apple9_vir_key(const struct agx_apple9_vir_program *program,
    return true;
 }
 
-static bool
-encoding_tuple(const struct agx_apple9_vir_instr *instruction,
-               const uint8_t *phys, unsigned *gprs, unsigned *count)
-{
-   const struct agx_apple9_encoding_info *info =
-      agx_apple9_encoding_info(instruction->encoding);
-
-   if (instruction->op == AGX_APPLE9_VIR_SHARED_ATOMIC) {
-      unsigned components = instruction->memory_components;
-      if (components < 1 || components > 2 ||
-          instruction->nr_srcs != components + 1)
-         return false;
-      gprs[0] = phys[instruction->dest];
-      gprs[1] = phys[instruction->src[0]];
-      gprs[2] = phys[instruction->src[components]];
-      *count = 3;
-      return true;
-   }
-
-   if (instruction->op == AGX_APPLE9_VIR_SHARED_STORE) {
-      unsigned gprs_n = agx_apple9_mem_data_gprs(instruction);
-      if (gprs_n < 1 || gprs_n > 4 ||
-          instruction->nr_srcs != gprs_n + 1)
-         return false;
-      gprs[0] = phys[instruction->src[0]];
-      gprs[1] = phys[instruction->src[gprs_n]];
-      *count = 2;
-      return true;
-   }
-
-   if (instruction->op == AGX_APPLE9_VIR_PRIVATE_STORE) {
-      unsigned gprs_n = agx_apple9_mem_data_gprs(instruction);
-      if ((gprs_n != 1 && gprs_n != 2 && gprs_n != 4) ||
-          instruction->nr_srcs != gprs_n + 1)
-         return false;
-      gprs[0] = phys[instruction->src[0]];
-      gprs[1] = phys[instruction->src[gprs_n]];
-      *count = 2;
-      return true;
-   }
-
-   if (instruction->op == AGX_APPLE9_VIR_DEVICE_STORE) {
-      const unsigned gprs_n = agx_apple9_mem_data_gprs(instruction);
-      const bool indirect = agx_apple9_device_store_is_indirect(instruction);
-      if (gprs_n < 1 || gprs_n > 4 ||
-          instruction->nr_srcs != gprs_n + (indirect ? 3 : 1))
-         return false;
-
-      /* Machine-table order is address then data base.  COLLECT has already
-       * made the remaining vector lanes adjacent before allocation. */
-      gprs[0] = phys[instruction->src[gprs_n]];
-      gprs[1] = phys[instruction->src[0]];
-      *count = indirect ? 4 : 2;
-      if (indirect) {
-         gprs[2] = phys[instruction->src[gprs_n + 1]];
-         gprs[3] = phys[instruction->src[gprs_n + 2]];
-      }
-      return true;
-   }
-
-   if (instruction->op == AGX_APPLE9_VIR_DEVICE_ATOMIC) {
-      const unsigned components = instruction->memory_components;
-      const bool indirect = agx_apple9_device_atomic_is_indirect(instruction);
-      if (components < 1 || components > 2 ||
-          instruction->nr_srcs != components + (indirect ? 3 : 1))
-         return false;
-
-      /* The packet names only the address index and RMW data tuple. A
-       * returning atomic's adjacent publication record names its result;
-       * a discarded atomic has no destination at all. */
-      gprs[0] = phys[instruction->src[components]];
-      gprs[1] = phys[instruction->src[0]];
-      *count = indirect ? 4 : 2;
-      if (indirect) {
-         gprs[2] = phys[instruction->src[components + 1]];
-         gprs[3] = phys[instruction->src[components + 2]];
-      }
-      return true;
-   }
-
-   if (instruction->op == AGX_APPLE9_VIR_IMAGE_STORE) {
-      const unsigned pub_count = agx_apple9_image_store_pub_count(instruction);
-      const unsigned expected =
-         pub_count + (instruction->texture_uniform_bindless ? 0u : 2u);
-      if (instruction->nr_srcs != expected)
-         return false;
-      for (unsigned i = 0; i < pub_count; ++i)
-         gprs[i] = phys[instruction->src[i]];
-      for (unsigned i = pub_count; i < 8; ++i)
-         gprs[i] = 0;
-      gprs[8] = instruction->texture_uniform_bindless
-                   ? 0 : phys[instruction->src[pub_count]];
-      gprs[9] = instruction->texture_uniform_bindless
-                   ? 1 : phys[instruction->src[pub_count + 1]];
-      *count = 10;
-      return true;
-   }
-
-   if (instruction->op == AGX_APPLE9_VIR_MMA) {
-      if (!agx_apple9_mma_flags_valid(instruction->immediate) ||
-          instruction->dest == AGX_APPLE9_VREG_INVALID)
-         return false;
-      unsigned off[3], w[3];
-      unsigned expected = agx_apple9_mma_src_layout(instruction->immediate, off, w);
-      if (instruction->nr_srcs != expected)
-         return false;
-      gprs[0] = phys[instruction->dest];
-      gprs[1] = phys[instruction->src[off[0]]];
-      gprs[2] = phys[instruction->src[off[1]]];
-      gprs[3] = w[2] ? phys[instruction->src[off[2]]] : 0;
-      *count = 4;
-      return true;
-   }
-
-   if (instruction->op == AGX_APPLE9_VIR_PUBLICATION_TUPLE &&
-       instruction->pub_layout == AGX_APPLE9_PUB_LAYOUT_SINGLE &&
-       instruction->nr_srcs == 1u &&
-       instruction->dest != AGX_APPLE9_VREG_INVALID) {
-      gprs[0] = phys[instruction->dest];
-      gprs[1] = phys[instruction->src[0]];
-      gprs[2] = phys[instruction->src[0]];
-      *count = 3;
-      return true;
-   }
-
-   unsigned gpr_operand_count = 0;
-   for (unsigned i = 0; i < info->operand_count; ++i)
-      gpr_operand_count += !!(info->operands[i].files & AGX_APPLE9_FILE_GPR);
-
-   const bool has_destination = instruction->dest != AGX_APPLE9_VREG_INVALID;
-   if (gpr_operand_count != instruction->nr_srcs + has_destination)
-      return false;
-
-   unsigned base = 0;
-   if (has_destination)
-      gprs[base++] = phys[instruction->dest];
-   for (unsigned i = 0; i < instruction->nr_srcs; ++i)
-      gprs[base + i] = phys[instruction->src[i]];
-   *count = gpr_operand_count;
-   return true;
-}
-
 static uint32_t
 apple9_publication_write_mask(const struct agx_apple9_vir_instr *ins)
 {
    if (ins->op == AGX_APPLE9_VIR_PUBLICATION_TUPLE) {
-      switch (ins->encoding) {
-      case AGX_APPLE9_ENC_TEXTURE_LOD_PARAMS:
+      switch (ins->pub_layout) {
+      case AGX_APPLE9_PUB_LAYOUT_TEXTURE_LOD:
          /* Writes offsets 0, 1, 3 (offset 2 is reserved). */
          return 0x0bu;
-      case AGX_APPLE9_ENC_TEXTURE_GRAD_PARAMS:
+      case AGX_APPLE9_PUB_LAYOUT_TEXTURE_GRAD:
          /* Writes offsets 0, 1, 4..7 (offsets 2, 3 are reserved). */
          return 0xf3u;
-      case AGX_APPLE9_ENC_TEXTURE_GRAD_VOLUME_PARAMS:
+      case AGX_APPLE9_PUB_LAYOUT_TEXTURE_GRAD_VOLUME:
          /* Writes offsets 0..2, 4..9 (offset 3 and 10..15 are reserved). */
          return 0x3f7u;
-      case AGX_APPLE9_ENC_TEXTURE_GRAD_VOLUME_MIN_LOD_PARAMS:
+      case AGX_APPLE9_PUB_LAYOUT_TEXTURE_GRAD_VOLUME_MIN_LOD:
          /* Writes offsets 0..9 (offsets 10..15 are reserved). */
          return 0x3ffu;
-      case AGX_APPLE9_ENC_IMAGE_WRITE_PARAMS_2D:
+      case AGX_APPLE9_PUB_LAYOUT_IMAGE_WRITE_2D:
          /* Writes offsets 0..3, 6, 7 (offsets 4, 5 are reserved). */
          return 0xcfu;
-      case AGX_APPLE9_ENC_IMAGE_WRITE_PARAMS_16:
+      case AGX_APPLE9_PUB_LAYOUT_IMAGE_WRITE_16:
          /* Writes offsets 0..3 (offsets 4..7 are reserved). */
          return 0x0fu;
-      case AGX_APPLE9_ENC_BLOCK_STORE_PARAMS:
+      case AGX_APPLE9_PUB_LAYOUT_BLOCK_STORE:
          /* Writes offsets 0..2 (offset 3 is reserved). */
          return 0x07u;
       default:
@@ -399,7 +257,7 @@ apple9_publication_write_mask(const struct agx_apple9_vir_instr *ins)
 static uint32_t
 apple9_texture_sample_read_mask(const struct agx_apple9_vir_instr *sample)
 {
-   if (sample->encoding == AGX_APPLE9_ENC_TEXTURE_GRAD) {
+   if (sample->texture_form == AGX_APPLE9_TEX_FORM_GRAD) {
       const bool volume_block = sample->texture_dimension == 3 ||
                                 sample->texture_dimension == 1 ||
                                 sample->texture_dimension == 4;
@@ -410,7 +268,7 @@ apple9_texture_sample_read_mask(const struct agx_apple9_vir_instr *sample)
          return sample->texture_min_lod ? 0x3ffu : 0x3f7u;
       return extended ? 0x0ffu : 0x0f3u;
    }
-   if (sample->encoding == AGX_APPLE9_ENC_TEXTURE_LOD) {
+   if (sample->texture_form == AGX_APPLE9_TEX_FORM_LOD) {
       if (sample->texture_multisampled || sample->texture_dimension ||
           sample->texture_shadow || sample->texture_min_lod)
          return 0x0fu;
@@ -418,7 +276,7 @@ apple9_texture_sample_read_mask(const struct agx_apple9_vir_instr *sample)
    }
    const unsigned table_srcs =
       sample->texture_bindless + sample->sampler_bindless;
-   if (sample->encoding == AGX_APPLE9_ENC_TEXTURE_SAMPLE &&
+   if (sample->texture_form == AGX_APPLE9_TEX_FORM_SAMPLE &&
        sample->texture_dimension == 5 && !sample->texture_shadow &&
        sample->nr_srcs == 1u + table_srcs)
       return 0x01u;
@@ -469,7 +327,7 @@ agx_apple9_validate_vir_allocation(const struct agx_apple9_vir_program *program,
       if (!agx_apple9_vir_publishes(ins))
          continue;
       if ((ins->op == AGX_APPLE9_VIR_PUBLICATION_TUPLE &&
-           ins->encoding != AGX_APPLE9_ENC_PUBLICATION_PAIR) ||
+           ins->pub_layout != AGX_APPLE9_PUB_LAYOUT_PAIR) ||
           ins->param_export ||
           (ins->op == AGX_APPLE9_VIR_PUB_MOV &&
            (ins->immediate & AGX_APPLE9_PUB_MOV_MODE_MASK) ==
@@ -592,16 +450,13 @@ agx_apple9_validate_vir_allocation(const struct agx_apple9_vir_program *program,
    unsigned instr_idx = 0;
    agx_apple9_foreach_instr_global(program, _vb, instruction) {
       const unsigned i = instr_idx++;
-      if (instruction->encoding != AGX_APPLE9_ENC_PSEUDO &&
-          instruction->encoding >= AGX_APPLE9_ENC_COUNT) {
+      if (!agx_apple9_vir_opcode_info(instruction->op)) {
          if (reason != NULL)
-            *reason = "Apple9 instruction has an out-of-range encoding";
+            *reason = "Apple9 instruction has an out-of-range opcode";
          return false;
       }
       const enum agx_apple9_dependency_layout dependency_layout =
-         instruction->encoding == AGX_APPLE9_ENC_PSEUDO
-            ? AGX_APPLE9_DEPENDENCY_NONE
-            : agx_apple9_encoding_info(instruction->encoding)->dependency_layout;
+         agx_apple9_instr_dependency_layout(instruction);
       if (!agx_apple9_dependency_slot_valid(dependency_layout,
                                         instruction->scoreboard_slot)) {
          if (reason != NULL)
@@ -654,26 +509,12 @@ agx_apple9_validate_vir_allocation(const struct agx_apple9_vir_program *program,
             return false;
          }
 
-         if ((instruction->encoding != AGX_APPLE9_ENC_DEVICE_STORE &&
-              !indirect)) {
-            if (reason != NULL)
-               *reason =
-                  "Apple9 device store form disagrees with its machine encoding";
-            return false;
-         }
-
-         const unsigned allocation_bits =
-            bits == 8 ? 16 : (bits == 16 && components > 1) ? 32 : bits;
          const unsigned data = program->phys[instruction->src[0]];
          const unsigned index = program->phys[instruction->src[gprs]];
          bool adjacent = data + gprs <= AGX_APPLE9_GPR_COUNT;
          for (unsigned c = 1; c < gprs; ++c)
             adjacent &= program->phys[instruction->src[c]] == data + c;
-         if (!agx_apple9_encoding_accepts_gpr(
-                instruction->encoding, AGX_APPLE9_OPERAND_INDEX, index, 32) ||
-             !agx_apple9_encoding_accepts_gpr(instruction->encoding,
-                                              AGX_APPLE9_OPERAND_STORE_DATA,
-                                              data, allocation_bits) ||
+         if (index >= AGX_APPLE9_GPR_COUNT || data >= AGX_APPLE9_GPR_COUNT ||
              !adjacent) {
             if (reason != NULL)
                *reason =
@@ -686,11 +527,8 @@ agx_apple9_validate_vir_allocation(const struct agx_apple9_vir_program *program,
          if (indirect) {
             unsigned address = program->phys[instruction->src[gprs + 1]];
             unsigned high = program->phys[instruction->src[gprs + 2]];
-            if (!agx_apple9_encoding_accepts_gpr(instruction->encoding,
-                                                 AGX_APPLE9_OPERAND_SRC1,
-                                                 address, 32) ||
-                !agx_apple9_encoding_accepts_gpr(
-                   instruction->encoding, AGX_APPLE9_OPERAND_SRC2, high, 32) ||
+            if (address >= AGX_APPLE9_GPR_COUNT - 1u ||
+                high >= AGX_APPLE9_GPR_COUNT ||
                 high != address + 1) {
                if (reason)
                   *reason =
@@ -707,8 +545,7 @@ agx_apple9_validate_vir_allocation(const struct agx_apple9_vir_program *program,
          const bool indirect = agx_apple9_device_atomic_is_indirect(instruction);
          const bool compare_exchange =
             instruction->atomic_op == AGX_APPLE9_ATOMIC_CMPXCHG;
-         if ((instruction->encoding != AGX_APPLE9_ENC_DEVICE_ATOMIC && !indirect) ||
-             components != (compare_exchange ? 2u : 1u) ||
+         if (components != (compare_exchange ? 2u : 1u) ||
              instruction->nr_srcs != components + (indirect ? 3u : 1u)) {
             if (reason != NULL)
                *reason = "Apple9 device atomic has an invalid VIR contract";
@@ -734,11 +571,8 @@ agx_apple9_validate_vir_allocation(const struct agx_apple9_vir_program *program,
                 : instruction->dest < program->value_count) &&
             instruction->immediate <= UINT8_MAX &&
             agx_apple9_atomic_op_valid(instruction->atomic_op) && adjacent &&
-            agx_apple9_encoding_accepts_gpr(
-               instruction->encoding, AGX_APPLE9_OPERAND_INDEX, index, 32) &&
-            agx_apple9_encoding_accepts_gpr(
-               instruction->encoding, AGX_APPLE9_OPERAND_ATOMIC_DATA, data,
-               32) && scoreboard_valid;
+            index < AGX_APPLE9_GPR_COUNT &&
+            data + components <= AGX_APPLE9_GPR_COUNT && scoreboard_valid;
          if (!valid) {
             if (reason != NULL)
                *reason = "Apple9 device atomic has an invalid VIR contract";
@@ -747,12 +581,8 @@ agx_apple9_validate_vir_allocation(const struct agx_apple9_vir_program *program,
          if (indirect) {
             unsigned address = program->phys[instruction->src[components + 1]];
             unsigned high = program->phys[instruction->src[components + 2]];
-            if (!agx_apple9_encoding_accepts_gpr(instruction->encoding,
-                                                AGX_APPLE9_OPERAND_SRC1,
-                                                address, 32) ||
-                !agx_apple9_encoding_accepts_gpr(instruction->encoding,
-                                                AGX_APPLE9_OPERAND_SRC2,
-                                                high, 32) ||
+            if (address >= AGX_APPLE9_GPR_COUNT - 1u ||
+                high >= AGX_APPLE9_GPR_COUNT ||
                 high != address + 1) {
                if (reason)
                   *reason = "Apple9 indirect atomic requires an adjacent address pair";
@@ -766,7 +596,6 @@ agx_apple9_validate_vir_allocation(const struct agx_apple9_vir_program *program,
          const struct agx_apple9_vir_instr *prev =
             agx_apple9_instr_prev_global(instruction);
          const bool valid =
-            instruction->encoding == AGX_APPLE9_ENC_DEVICE_ATOMIC_RESULT &&
             instruction->dest == AGX_APPLE9_VREG_INVALID &&
             instruction->nr_srcs == 1 && instruction->immediate == 0 &&
             instruction->src[0] < program->value_count && prev &&
@@ -789,7 +618,6 @@ agx_apple9_validate_vir_allocation(const struct agx_apple9_vir_program *program,
 
       if (instruction->op == AGX_APPLE9_VIR_PHI) {
          const bool valid =
-            instruction->encoding == AGX_APPLE9_ENC_PSEUDO &&
             instruction->dest != AGX_APPLE9_VREG_INVALID &&
             instruction->dest_components == 1 &&
             !instruction->phys_op &&
@@ -811,8 +639,7 @@ agx_apple9_validate_vir_allocation(const struct agx_apple9_vir_program *program,
       if (agx_apple9_vir_is_control_side_effect(instruction->op)) {
          if (instruction->op == AGX_APPLE9_VIR_DEVICE_FENCE &&
              instruction->immediate == AGX_APPLE9_FENCE_COMPILER_BARRIER) {
-            if (instruction->encoding != AGX_APPLE9_ENC_PSEUDO ||
-                instruction->nr_srcs != 0 ||
+            if (instruction->nr_srcs != 0 ||
                 instruction->dest != AGX_APPLE9_VREG_INVALID ||
                 instruction->memory_bits != 0 ||
                 instruction->memory_components != 0 ||
@@ -856,44 +683,16 @@ agx_apple9_validate_vir_allocation(const struct agx_apple9_vir_program *program,
             break;
          }
          case AGX_APPLE9_VIR_PREDICATE_COMPARE: {
-            const unsigned condition = instruction->immediate & 0xff;
-            const unsigned predicate_bank =
-               (instruction->immediate & AGX_APPLE9_PREDICATE_BANK_MASK) >>
-               AGX_APPLE9_PREDICATE_BANK_SHIFT;
-            const bool extended_form =
-               instruction->predicate_form == AGX_APPLE9_PREDICATE_FORM_EXTENDED;
-            const bool loop_form =
-               instruction->predicate_form == AGX_APPLE9_PREDICATE_FORM_LOOP;
-            const bool short_form =
-               instruction->predicate_form == AGX_APPLE9_PREDICATE_FORM_SHORT;
-            const bool valid_condition =
-               short_form
-                  ? (condition == AGX_APPLE9_PREDICATE_FGT ||
-                     condition == AGX_APPLE9_PREDICATE_FLT ||
-                     condition == AGX_APPLE9_PREDICATE_UGT ||
-                     condition == AGX_APPLE9_PREDICATE_ULT ||
-                     condition == AGX_APPLE9_PREDICATE_IGT ||
-                     condition == AGX_APPLE9_PREDICATE_ILT)
-                  : (extended_form || loop_form) &&
-                       (condition == AGX_APPLE9_PREDICATE_EXT_FEQ ||
-                        condition == AGX_APPLE9_PREDICATE_EXT_FGE_SEQUENCE ||
-                        condition == AGX_APPLE9_PREDICATE_EXT_FLE_SEQUENCE ||
-                        condition == AGX_APPLE9_PREDICATE_EXT_IEQ);
-            valid &= (short_form || extended_form || loop_form) &&
-                     instruction->nr_srcs +
-                        util_bitcount(instruction->alu_src_uniform_mask |
-                                      instruction->alu_src_immediate_mask) == 2 &&
-                     (instruction->immediate &
-                      ~(0xffu | AGX_APPLE9_PREDICATE_INVERT |
-                        AGX_APPLE9_PREDICATE_BANK_MASK)) == 0 &&
-                     predicate_bank < AGX_APPLE9_PREDICATE_BANK_COUNT &&
-                     valid_condition;
+            for (unsigned s = 0; s < instruction->nr_srcs; ++s)
+               valid &= instruction->src[s] < program->value_count;
+            struct agx_apple9_packed_instruction packed;
+            valid = valid && agx_apple9_pack_vir_instruction(
+               instruction, program->phys, &packed, NULL);
             break;
          }
          case AGX_APPLE9_VIR_EXEC_MASK_PUSH: {
             const unsigned selector = instruction->immediate & 0xffu;
-            valid &= instruction->encoding == AGX_APPLE9_ENC_EXEC_MASK_PUSH &&
-                     instruction->nr_srcs == 0 &&
+            valid &= instruction->nr_srcs == 0 &&
                      (instruction->immediate &
                       ~(0xffu | AGX_APPLE9_EXEC_MASK_INVERT)) == 0 &&
                      selector >= AGX_APPLE9_EXEC_MASK_SOURCE(0) &&
@@ -904,27 +703,23 @@ agx_apple9_validate_vir_allocation(const struct agx_apple9_vir_program *program,
             break;
          }
          case AGX_APPLE9_VIR_EXEC_MASK_ELSE:
-            valid &= instruction->encoding == AGX_APPLE9_ENC_EXEC_MASK_ELSE &&
-                     instruction->nr_srcs == 0 && instruction->immediate == 0 &&
+            valid &= instruction->nr_srcs == 0 && instruction->immediate == 0 &&
                      execution_mask_depth > 0;
             break;
          case AGX_APPLE9_VIR_EXEC_MASK_POP:
-            valid &= instruction->encoding == AGX_APPLE9_ENC_EXEC_MASK_POP &&
-                     instruction->nr_srcs == 0 && instruction->immediate == 0 &&
+            valid &= instruction->nr_srcs == 0 && instruction->immediate == 0 &&
                      execution_mask_depth > 0;
             if (valid)
                --execution_mask_depth;
             break;
          case AGX_APPLE9_VIR_LOOP_MASK_PUSH:
-            valid &= instruction->encoding == AGX_APPLE9_ENC_LOOP_MASK_PUSH &&
-                     instruction->nr_srcs == 0 && instruction->immediate == 0;
+            valid &= instruction->nr_srcs == 0 && instruction->immediate == 0;
             break;
          case AGX_APPLE9_VIR_LOOP_MASK_UPDATE: {
             const unsigned selector = instruction->immediate;
             const unsigned bank_selector =
                selector & ~AGX_APPLE9_LOOP_MASK_INVERT;
             valid &=
-               instruction->encoding == AGX_APPLE9_ENC_LOOP_MASK_UPDATE &&
                instruction->nr_srcs == 0 &&
                (selector & ~(0x1fu | AGX_APPLE9_LOOP_MASK_INVERT)) == 0 &&
                bank_selector >= AGX_APPLE9_LOOP_MASK_PREDICATE(0) &&
@@ -934,8 +729,7 @@ agx_apple9_validate_vir_allocation(const struct agx_apple9_vir_program *program,
             break;
          }
          case AGX_APPLE9_VIR_WORKGROUP_BARRIER:
-            valid &= instruction->encoding == AGX_APPLE9_ENC_WORKGROUP_BARRIER &&
-                     instruction->nr_srcs == 0 &&
+            valid &= instruction->nr_srcs == 0 &&
                      instruction->immediate <= AGX_APPLE9_WORKGROUP_BARRIER_DEVICE;
             break;
          case AGX_APPLE9_VIR_DEVICE_FENCE: {
@@ -944,8 +738,7 @@ agx_apple9_validate_vir_allocation(const struct agx_apple9_vir_program *program,
                instruction->immediate == AGX_APPLE9_FENCE_IMAGE_WRITE_FS ||
                instruction->immediate == AGX_APPLE9_FENCE_IMAGE_WRITE_WORKGROUP ||
                instruction->immediate == AGX_APPLE9_FENCE_IMAGE_WRITE_WORKGROUP_MEM;
-            valid &= instruction->encoding == AGX_APPLE9_ENC_DEVICE_FENCE &&
-                     instruction->nr_srcs == 0 &&
+            valid &= instruction->nr_srcs == 0 &&
                      instruction->immediate <=
                         AGX_APPLE9_FENCE_TEX_INVALIDATE_WORKGROUP_MEM &&
                      (uses_slot_mask
@@ -954,39 +747,20 @@ agx_apple9_validate_vir_allocation(const struct agx_apple9_vir_program *program,
             break;
          }
          case AGX_APPLE9_VIR_WAIT:
-            valid &= instruction->encoding == AGX_APPLE9_ENC_WAIT &&
-                     instruction->nr_srcs == 0 && instruction->immediate != 0 &&
+            valid &= instruction->nr_srcs == 0 && instruction->immediate != 0 &&
                      instruction->immediate <= BITFIELD_MASK(6);
             break;
          case AGX_APPLE9_VIR_HALT:
-            valid &= instruction->encoding == AGX_APPLE9_ENC_HALT &&
-                     instruction->nr_srcs == 0 && instruction->immediate == 0;
-            break;
          case AGX_APPLE9_VIR_ABI_RETURN:
-            valid &= instruction->encoding == AGX_APPLE9_ENC_ABI_RETURN &&
-                     instruction->nr_srcs == 0 && instruction->immediate == 0;
-            break;
          case AGX_APPLE9_VIR_OBJECT_CALL:
          case AGX_APPLE9_VIR_OBJECT_RETURN:
          case AGX_APPLE9_VIR_OBJECT_RESUME:
-            valid &= instruction->encoding ==
-               (instruction->op == AGX_APPLE9_VIR_OBJECT_CALL
-                  ? AGX_APPLE9_ENC_OBJECT_CALL
-                : instruction->op == AGX_APPLE9_VIR_OBJECT_RETURN
-                  ? AGX_APPLE9_ENC_OBJECT_RETURN : AGX_APPLE9_ENC_OBJECT_RESUME) &&
-               instruction->nr_srcs == 0 && instruction->immediate == 0;
-            break;
          case AGX_APPLE9_VIR_LOOP_MASK_POP:
-            valid &= instruction->encoding == AGX_APPLE9_ENC_LOOP_MASK_POP &&
-                     instruction->nr_srcs == 0 && instruction->immediate == 0;
+            valid &= instruction->nr_srcs == 0 && instruction->immediate == 0;
             break;
          case AGX_APPLE9_VIR_JMP_EXEC_ANY:
          case AGX_APPLE9_VIR_JMP_EXEC_NONE:
-            valid &= instruction->encoding ==
-                        (instruction->op == AGX_APPLE9_VIR_JMP_EXEC_ANY
-                            ? AGX_APPLE9_ENC_JMP_EXEC_ANY
-                            : AGX_APPLE9_ENC_JMP_EXEC_NONE) &&
-                     instruction->nr_srcs == 0 && instruction->immediate == 0 &&
+            valid &= instruction->nr_srcs == 0 && instruction->immediate == 0 &&
                      instruction->branch_target && instruction->branch_target->placed;
             break;
          case AGX_APPLE9_VIR_BREAK_MASK_UNWIND: {
@@ -995,7 +769,6 @@ agx_apple9_validate_vir_allocation(const struct agx_apple9_vir_program *program,
             const unsigned predicate_bank =
                AGX_APPLE9_BREAK_PREDICATE_BANK(instruction->immediate);
             valid &=
-               instruction->encoding == AGX_APPLE9_ENC_BREAK_MASK_UNWIND &&
                instruction->nr_srcs == 0 && scope_tag >= 2 && predicate_bank >= 1 &&
                predicate_bank < AGX_APPLE9_PREDICATE_BANK_COUNT;
             break;
@@ -1006,14 +779,8 @@ agx_apple9_validate_vir_allocation(const struct agx_apple9_vir_program *program,
          }
 
          if (valid) {
-            unsigned tuple[AGX_APPLE9_MAX_ENCODING_OPERANDS] = {0};
-            unsigned tuple_count = 0;
-            const unsigned bits =
-               instruction->op == AGX_APPLE9_VIR_MESH_CONTROL ? 16 : 32;
-            valid &=
-               encoding_tuple(instruction, program->phys, tuple, &tuple_count) &&
-               agx_apple9_encoding_accepts_gpr_tuple(instruction->encoding, tuple,
-                                                     tuple_count, bits);
+            for (unsigned s = 0; s < instruction->nr_srcs; ++s)
+               valid &= program->phys[instruction->src[s]] < AGX_APPLE9_GPR_COUNT;
          }
          if (!valid) {
             if (reason != NULL)
@@ -1025,8 +792,7 @@ agx_apple9_validate_vir_allocation(const struct agx_apple9_vir_program *program,
       }
 
       if (instruction->op == AGX_APPLE9_VIR_ENTRY_REG) {
-         if (instruction->encoding != AGX_APPLE9_ENC_PSEUDO ||
-             instruction->nr_srcs != 0 ||
+         if (instruction->nr_srcs != 0 ||
              instruction->dest == AGX_APPLE9_VREG_INVALID ||
              instruction->dest_components != 1 ||
              instruction->immediate >= AGX_APPLE9_GPR_COUNT) {
@@ -1045,12 +811,8 @@ agx_apple9_validate_vir_allocation(const struct agx_apple9_vir_program *program,
           instruction->op == AGX_APPLE9_VIR_TILE_FENCE ||
           instruction->op == AGX_APPLE9_VIR_BLOCK_IMAGE_STORE ||
           instruction->op == AGX_APPLE9_VIR_IMAGE_STORE) {
-         unsigned gprs[AGX_APPLE9_MAX_ENCODING_OPERANDS], count;
          struct agx_apple9_packed_instruction packed;
          if (instruction->dest != AGX_APPLE9_VREG_INVALID ||
-             !encoding_tuple(instruction, program->phys, gprs, &count) ||
-             !agx_apple9_encoding_accepts_gpr_tuple(instruction->encoding, gprs,
-                                                    count, 32) ||
              !agx_apple9_pack_vir_instruction(instruction, program->phys,
                                               &packed, reason)) {
             if (reason)
@@ -1095,14 +857,10 @@ agx_apple9_validate_vir_allocation(const struct agx_apple9_vir_program *program,
          enum agx_apple9_mma_type ty_dst =
             agx_apple9_mma_dst_type(instruction->immediate);
          unsigned dst_comps = agx_apple9_mma_type_gprs(ty_dst);
-         enum agx_apple9_encoding expected_enc =
-            ty_dst == AGX_APPLE9_MMA_F32 ? AGX_APPLE9_ENC_MMA_F32
-                                         : AGX_APPLE9_ENC_MMA_F16;
          unsigned off[3], w[3];
          unsigned expected_srcs =
             agx_apple9_mma_src_layout(instruction->immediate, off, w);
-         if (instruction->encoding != expected_enc ||
-             agx_apple9_vir_dest_components(instruction) != dst_comps ||
+         if (agx_apple9_vir_dest_components(instruction) != dst_comps ||
              instruction->nr_srcs != expected_srcs ||
              dst_comps > program->value_count ||
              instruction->dest > program->value_count - dst_comps) {
@@ -1139,13 +897,8 @@ agx_apple9_validate_vir_allocation(const struct agx_apple9_vir_program *program,
                return false;
             }
          }
-         unsigned tuple[AGX_APPLE9_MAX_ENCODING_OPERANDS] = {0};
-         unsigned tuple_count = 0;
          struct agx_apple9_packed_instruction packed;
-         if (!encoding_tuple(instruction, program->phys, tuple, &tuple_count) ||
-             !agx_apple9_encoding_accepts_gpr_tuple(instruction->encoding, tuple,
-                                                    tuple_count, 32) ||
-             !agx_apple9_pack_vir_instruction(instruction, program->phys,
+         if (!agx_apple9_pack_vir_instruction(instruction, program->phys,
                                               &packed, reason)) {
             if (reason != NULL && *reason == NULL)
                *reason = "Apple9 MMA violates an encoding constraint";
@@ -1198,7 +951,6 @@ agx_apple9_validate_vir_allocation(const struct agx_apple9_vir_program *program,
 
       if (instruction->op == AGX_APPLE9_VIR_COLLECT) {
          if (components < 2 || instruction->nr_srcs != components ||
-             instruction->encoding != AGX_APPLE9_ENC_PSEUDO ||
              instruction->memory_bits != 0 ||
              instruction->memory_components != 0 ||
              instruction->producer_scoreboard_slot !=
@@ -1228,34 +980,97 @@ agx_apple9_validate_vir_allocation(const struct agx_apple9_vir_program *program,
          continue;
       }
 
-      /* Inline uniform/immediate operands and texture samples have their own
-       * file/range rules; validate them directly through the packer. */
-      if (instruction->alu_src_uniform_mask || instruction->alu_src_immediate_mask ||
-          instruction->op == AGX_APPLE9_VIR_TEXTURE_SAMPLE) {
-         struct agx_apple9_packed_instruction packed;
-         if (!agx_apple9_pack_vir_instruction(instruction, program->phys,
-                                             &packed, reason))
+      if (instruction->op == AGX_APPLE9_VIR_PUBLICATION_TUPLE) {
+         const struct agx_apple9_pub_layout_info *linfo =
+            agx_apple9_pub_layout_info(instruction->pub_layout);
+         bool ok = linfo != NULL &&
+                   program->publication[instruction->dest] &&
+                   instruction->nr_srcs == linfo->count &&
+                   components == linfo->comps &&
+                   program->phys[instruction->dest] <= linfo->max_base &&
+                   !(program->phys[instruction->dest] & (linfo->align - 1u));
+         for (unsigned s = 0; ok && s < instruction->nr_srcs; ++s) {
+            const uint32_t sv = instruction->src[s];
+            ok &= !program->publication[sv] &&
+                  program->phys[sv] < AGX_APPLE9_GPR_COUNT;
+         }
+         if (!ok) {
+            if (reason != NULL)
+               *reason = "Apple9 allocation violates a publication layout constraint";
             return false;
+         }
          continue;
       }
-      unsigned tuple[AGX_APPLE9_MAX_ENCODING_OPERANDS] = {0};
-      unsigned tuple_count = 0;
-      if (!encoding_tuple(instruction, program->phys, tuple, &tuple_count) ||
-          !agx_apple9_encoding_accepts_gpr_tuple(instruction->encoding, tuple,
-                                                 tuple_count, 32)) {
-         if (agx_apple9_trace_enabled()) {
-            fprintf(stderr,
-                    "APPLE9_VALIDATE_FAIL i=%u op=%u enc=%u dst=r%u src=", i,
-                    instruction->op, instruction->encoding,
-                    program->phys[instruction->dest]);
-            for (unsigned s = 0; s < instruction->nr_srcs; ++s)
-               fprintf(stderr, "%sr%u", s ? "," : "",
-                       program->phys[instruction->src[s]]);
-            fputc('\n', stderr);
+
+      if (instruction->op == AGX_APPLE9_VIR_PACK_UNORM_4X8 ||
+          instruction->op == AGX_APPLE9_VIR_PACK_SNORM_4X8 ||
+          instruction->op == AGX_APPLE9_VIR_PACK_SRGB_4X8 ||
+          instruction->op == AGX_APPLE9_VIR_PACK_HALF_2X16 ||
+          instruction->op == AGX_APPLE9_VIR_PACK_BFLOAT_2X16 ||
+          instruction->op == AGX_APPLE9_VIR_F2F16 ||
+          instruction->op == AGX_APPLE9_VIR_F2BF ||
+          (instruction->op == AGX_APPLE9_VIR_GET_SR &&
+           instruction->get_sr_kind == AGX_APPLE9_GET_SR_ZEXT16)) {
+         const unsigned expected_srcs =
+            (instruction->op == AGX_APPLE9_VIR_PACK_UNORM_4X8 ||
+             instruction->op == AGX_APPLE9_VIR_PACK_SNORM_4X8 ||
+             instruction->op == AGX_APPLE9_VIR_PACK_SRGB_4X8)
+               ? 4u
+               : (instruction->op == AGX_APPLE9_VIR_PACK_HALF_2X16 ||
+                  instruction->op == AGX_APPLE9_VIR_PACK_BFLOAT_2X16)
+                    ? 2u
+                    : instruction->op == AGX_APPLE9_VIR_GET_SR ? 0u : 1u;
+         const bool split_result = agx_apple9_vir_opcode_has_prop(
+            instruction->op, AGX_APPLE9_VIR_PROP_SPLIT_RESULT);
+         const unsigned dst = program->phys[instruction->dest];
+         bool ok = instruction->nr_srcs == expected_srcs && components == 1 &&
+                   !program->publication[instruction->dest] &&
+                   dst < AGX_APPLE9_GPR_COUNT;
+         for (unsigned s = 0; ok && s < instruction->nr_srcs; ++s) {
+            const uint32_t sv = instruction->src[s];
+            ok &= !program->publication[sv] &&
+                  program->phys[sv] < AGX_APPLE9_GPR_COUNT &&
+                  (!split_result || program->phys[sv] != dst);
          }
-         if (reason != NULL)
-            *reason = "Apple9 allocation violates an encoding constraint";
-         return false;
+         if (!ok) {
+            if (reason != NULL)
+               *reason = "Apple9 expanded pseudo violates an operand constraint";
+            return false;
+         }
+         continue;
+      }
+
+      /* Validate operand counts, register bounds, alignment, and inline/pack
+       * legality directly through the packer. For pre-finalization programs,
+       * supply a dummy scoreboard slot on pending producers so allocation
+       * validation can run before dependency assignment. */
+      {
+         struct agx_apple9_vir_instr probe = *instruction;
+         if (!program->dependencies_finalized &&
+             probe.producer_scoreboard_slot == AGX_APPLE9_SCOREBOARD_SLOT_NONE &&
+             (agx_apple9_vir_is_pending_load(&probe) ||
+              probe.op == AGX_APPLE9_VIR_SPILL_STORE ||
+              (probe.op == AGX_APPLE9_VIR_DEVICE_ATOMIC && !probe.atomic_discard)))
+            probe.producer_scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_1;
+         struct agx_apple9_packed_instruction packed;
+         if (!agx_apple9_pack_vir_instruction(&probe, program->phys,
+                                              &packed, reason)) {
+            if (agx_apple9_trace_enabled()) {
+               fprintf(stderr,
+                       "APPLE9_VALIDATE_FAIL i=%u op=%u dst=r%u src=", i,
+                       instruction->op,
+                       instruction->dest != AGX_APPLE9_VREG_INVALID
+                          ? program->phys[instruction->dest]
+                          : 0xffu);
+               for (unsigned s = 0; s < instruction->nr_srcs; ++s)
+                  fprintf(stderr, "%sr%u", s ? "," : "",
+                          program->phys[instruction->src[s]]);
+               fputc('\n', stderr);
+            }
+            if (reason != NULL && *reason == NULL)
+               *reason = "Apple9 allocation violates an encoding constraint";
+            return false;
+         }
       }
 
       if (agx_apple9_device_load_is_pointer(instruction)) {
@@ -1319,10 +1134,7 @@ static enum agx_apple9_dependency_layout
 apple9_instruction_dependency_layout(
    const struct agx_apple9_vir_instr *instruction)
 {
-   if (instruction->encoding == AGX_APPLE9_ENC_PSEUDO)
-      return AGX_APPLE9_DEPENDENCY_NONE;
-
-   return agx_apple9_encoding_info(instruction->encoding)->dependency_layout;
+   return agx_apple9_instr_dependency_layout(instruction);
 }
 
 static bool
@@ -1882,42 +1694,7 @@ agx_apple9_optimize_vir(struct agx_apple9_vir_program *p)
    return agx_apple9_optimize_vir_with_constants(p, NULL);
 }
 
-bool
-agx_apple9_encoding_accepts_gpr_tuple(enum agx_apple9_encoding encoding,
-                                      const unsigned *gprs,
-                                      unsigned operand_count, unsigned bits)
-{
-   const struct agx_apple9_encoding_info *info =
-      agx_apple9_encoding_info(encoding);
-
-   unsigned gpr_operand_count = 0;
-   for (unsigned i = 0; i < info->operand_count; ++i)
-      gpr_operand_count += !!(info->operands[i].files & AGX_APPLE9_FILE_GPR);
-
-   if (operand_count != gpr_operand_count)
-      return false;
-
-   unsigned gpr_index = 0;
-   for (unsigned i = 0; i < info->operand_count; ++i) {
-      const struct agx_apple9_operand_constraint *operand = &info->operands[i];
-      if (!(operand->files & AGX_APPLE9_FILE_GPR))
-         continue;
-      if (!agx_apple9_encoding_accepts_gpr(encoding, operand->role,
-                                           gprs[gpr_index], bits))
-         return false;
-      ++gpr_index;
-   }
-
-   return true;
-}
-
 /* Test-only VIR builders, queries, and packers moved from agx_apple9_ir.c. */
-
-unsigned
-agx_apple9_vir_opcode_count(void)
-{
-   return AGX_APPLE9_VIR_OPCODE_COUNT;
-}
 
 bool
 agx_apple9_vir_emit_image_store(struct agx_apple9_vir_program *program,
@@ -2015,7 +1792,6 @@ agx_apple9_vir_emit_split(struct agx_apple9_vir_program *program,
 
    *instruction = (struct agx_apple9_vir_instr){
       .op = AGX_APPLE9_VIR_SPLIT,
-      .encoding = AGX_APPLE9_ENC_PSEUDO,
       .dest = dest,
       .dest_components = components,
       .nr_srcs = 1,
@@ -2029,8 +1805,7 @@ agx_apple9_vir_emit_mov(struct agx_apple9_vir_program *program, uint32_t src)
 {
    if (program == NULL || src >= program->value_count)
       return AGX_APPLE9_VREG_INVALID;
-   return agx_apple9_vir_emit(program, AGX_APPLE9_VIR_MOV,
-                              AGX_APPLE9_ENC_PSEUDO, &src, 1, 0);
+   return agx_apple9_vir_emit(program, AGX_APPLE9_VIR_MOV, &src, 1, 0);
 }
 
 bool
@@ -2041,8 +1816,8 @@ agx_apple9_vir_emit_swap(struct agx_apple9_vir_program *program,
        b == AGX_APPLE9_VREG_INVALID)
       return false;
    const uint32_t srcs[2] = {a, b};
-   return agx_apple9_vir_emit_side_effect(program, AGX_APPLE9_VIR_SWAP,
-                                          AGX_APPLE9_ENC_PSEUDO, srcs, 2, 0);
+   return agx_apple9_vir_emit_side_effect(program, AGX_APPLE9_VIR_SWAP, srcs, 2,
+                                          0);
 }
 
 bool
@@ -2446,8 +2221,6 @@ agx_apple9_pack_get_sr_ex(unsigned dst, uint8_t selector, uint8_t datapath,
       return false;
    struct agx_apple9_vir_instr ins = {
       .op = AGX_APPLE9_VIR_GET_SR,
-      .encoding = extended ? AGX_APPLE9_ENC_GET_SR_EXTENDED
-                           : AGX_APPLE9_ENC_GET_SR,
       .get_sr_kind = extended ? AGX_APPLE9_GET_SR_ASYNC
                               : AGX_APPLE9_GET_SR_SYNC,
       .dest = 0,
@@ -2476,8 +2249,6 @@ agx_apple9_pack_local_store(unsigned data, unsigned root, unsigned index,
    const bool indexed = index_kind == AGX_APPLE9_LOCAL_INDEX_GPR;
    struct agx_apple9_vir_instr ins = {
       .op = AGX_APPLE9_VIR_LOCAL_STORE,
-      .encoding = indexed ? AGX_APPLE9_ENC_LOCAL_STORE_INDEXED
-                          : AGX_APPLE9_ENC_LOCAL_STORE,
       .dest = AGX_APPLE9_VREG_INVALID,
       .nr_srcs = indexed ? 2u : 1u,
       .src = {0, 1},
@@ -2500,7 +2271,6 @@ agx_apple9_pack_mov_imm(unsigned dst, unsigned value,
       return false;
    struct agx_apple9_vir_instr ins = {
       .op = AGX_APPLE9_VIR_IMM,
-      .encoding = AGX_APPLE9_ENC_MOV_IMM32,
       .dest = 0,
       .dest_components = 1,
       .immediate = value,
@@ -2567,7 +2337,6 @@ a9_test_pack_device_load(unsigned dst, unsigned index, unsigned binding,
       return false;
    struct agx_apple9_vir_instr ins = {
       .op = AGX_APPLE9_VIR_DEVICE_LOAD,
-      .encoding = AGX_APPLE9_ENC_DEVICE_LOAD,
       .dest = 0,
       .dest_components = gprs,
       .nr_srcs = 1,
@@ -2673,7 +2442,6 @@ a9_test_pack_device_store(unsigned data, unsigned index, unsigned binding,
       return false;
    struct agx_apple9_vir_instr ins = {
       .op = AGX_APPLE9_VIR_DEVICE_STORE,
-      .encoding = AGX_APPLE9_ENC_DEVICE_STORE,
       .dest = AGX_APPLE9_VREG_INVALID,
       .nr_srcs = gprs + 1,
       .immediate = binding,
@@ -2748,7 +2516,6 @@ agx_apple9_pack_device_atomic(
       return false;
    struct agx_apple9_vir_instr ins = {
       .op = AGX_APPLE9_VIR_DEVICE_ATOMIC,
-      .encoding = AGX_APPLE9_ENC_DEVICE_ATOMIC,
       .dest = discard_result ? AGX_APPLE9_VREG_INVALID : 3u,
       .dest_components = discard_result ? 0u : 1u,
       .nr_srcs = comps + 1,

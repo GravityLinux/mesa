@@ -4,7 +4,6 @@
 
 libgravity_compiler_files = files(
   'agx_compile.c',
-  'agx_apple9_machine.c',
   'agx_apple9_ir.c',
   'agx_apple9_opt.c',
   'agx_apple9_ra.c',
@@ -35,25 +34,20 @@ libgravity_compiler_files = files(
   'agx_nir_lower_texture.c',
 )
 
-agx_apple9_machine_table = custom_target(
-  'agx_apple9_machine_table',
-  input : ['agx_apple9_isa.py', 'agx_apple9_machine.h', 'agx_apple9_ir.h'],
+agx_apple9_isa_tables = custom_target(
+  'agx_apple9_isa_tables',
+  input : ['agx_apple9_isa.py', 'agx_apple9_ir.h'],
   output : [
-    'agx_apple9_machine_table.h',
-    'agx_apple9_machine_table.c',
     'agx_apple9_vir_table.h',
     'agx_apple9_vir_table.c',
     'agx_apple9_pack.h',
   ],
   command : [
     prog_python, '@INPUT0@',
-    '--check', '@INPUT1@',
-    '--check-ir', '@INPUT2@',
-    '--out-h', '@OUTPUT0@',
-    '--out-c', '@OUTPUT1@',
-    '--out-vir-h', '@OUTPUT2@',
-    '--out-vir-c', '@OUTPUT3@',
-    '--out-pack-h', '@OUTPUT4@',
+    '--check-ir', '@INPUT1@',
+    '--out-vir-h', '@OUTPUT0@',
+    '--out-vir-c', '@OUTPUT1@',
+    '--out-pack-h', '@OUTPUT2@',
   ],
 )
 
@@ -66,7 +60,7 @@ endif
 
 libgravity_compiler = static_library(
   'gravity_compiler',
-  [libgravity_compiler_files, agx_apple9_machine_table],
+  [libgravity_compiler_files, agx_apple9_isa_tables],
   dependencies: [idep_gravity_debug, idep_nir, idep_mesautil, idep_gravity_cl, idep_libpoly],
   c_args : gravity_compiler_c_args,
   gnu_symbol_visibility : 'hidden',
@@ -95,7 +89,7 @@ endif
 if with_tests
   libgravity_compiler_test_support = static_library(
     'gravity_compiler_test_support',
-    [files('agx_apple9_ir_test_support.c'), agx_apple9_machine_table[2]],
+    [files('agx_apple9_ir_test_support.c'), agx_apple9_isa_tables[0]],
     dependencies: [idep_gravity_debug, idep_nir, idep_mesautil],
     c_args : [no_override_init_args, '-Wno-c2x-extensions', '-DAPPLE9_RA_VALIDATE=1'],
     gnu_symbol_visibility : 'hidden',

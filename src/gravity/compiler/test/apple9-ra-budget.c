@@ -50,7 +50,7 @@ check_pressure(unsigned count, bool banks, bool latency, bool masks)
    struct agx_apple9_vir_instr *phi_ins[128];
    for (unsigned i = 0; i < count; ++i) {
       uint32_t initial =
-         agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_IMM, AGX_APPLE9_ENC_MOV_IMM32,
+         agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_IMM,
                              NULL, 0, (i * 0x9e3779b9u) ^ 0xa511e9b3u);
       phi_ins[i] = agx_apple9_vir_emit_phi_instr(&p, blocks[1], 2);
       CHECK(phi_ins[i] != NULL);
@@ -60,7 +60,7 @@ check_pressure(unsigned count, bool banks, bool latency, bool masks)
    if (masks) {
       agx_apple9_block_begin(&p, agx_apple9_block_create(&p));
       CHECK(agx_apple9_vir_emit_side_effect(
-         &p, AGX_APPLE9_VIR_LOOP_MASK_PUSH, AGX_APPLE9_ENC_LOOP_MASK_PUSH,
+         &p, AGX_APPLE9_VIR_LOOP_MASK_PUSH,
          NULL, 0, 0));
    }
    agx_apple9_block_begin(&p, blocks[1]);
@@ -68,24 +68,22 @@ check_pressure(unsigned count, bool banks, bool latency, bool masks)
    for (unsigned i = 0; i < count; ++i) {
       uint32_t src[] = {phi[i], phi[(i + 1) % count]};
       uint32_t next = agx_apple9_vir_emit(
-         &p, AGX_APPLE9_VIR_IADD, AGX_APPLE9_ENC_INT_ADD_EXTENDED, src, 2, 0);
+         &p, AGX_APPLE9_VIR_IADD, src, 2, 0);
       *agx_apple9_vir_src_ptr(phi_ins[i], 1) = next;
    }
    if (masks) {
       agx_apple9_block_begin(&p, agx_apple9_block_create(&p));
       CHECK(agx_apple9_vir_emit_side_effect(
-         &p, AGX_APPLE9_VIR_LOOP_MASK_POP, AGX_APPLE9_ENC_LOOP_MASK_POP,
+         &p, AGX_APPLE9_VIR_LOOP_MASK_POP,
          NULL, 0, 0));
    }
    agx_apple9_block_begin(&p, blocks[3]);
    uint32_t hash = phi[0];
    for (unsigned i = 1; i < count; ++i) {
       uint32_t src[] = {hash, phi[i]};
-      hash = agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_IADD,
-                                 AGX_APPLE9_ENC_INT_ADD_EXTENDED, src, 2, 0);
+      hash = agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_IADD, src, 2, 0);
    }
-   uint32_t index = agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_IMM,
-                                        AGX_APPLE9_ENC_MOV_IMM32, NULL, 0, 0);
+   uint32_t index = agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_IMM, NULL, 0, 0);
    CHECK(agx_apple9_vir_emit_device_store(&p, 0, index, &hash, 1, 32));
    const char *reason = NULL;
    CHECK(agx_apple9_assign_vir_scoreboard_slots(&p, &reason));
@@ -136,7 +134,6 @@ check_indexed_spill_hazard_and_cost(void)
       struct agx_apple9_vir_instr store;
       if (word >= AGX_APPLE9_SAVE_WORD_COUNT) {
          store = apple9_physical_instruction(AGX_APPLE9_VIR_PRIVATE_STORE,
-                                             AGX_APPLE9_ENC_PRIVATE_STORE,
                                              AGX_APPLE9_VREG_INVALID);
          store.src[0] = 1;
          store.src[1] = 2;
@@ -146,7 +143,6 @@ check_indexed_spill_hazard_and_cost(void)
          store.spill_access = true;
       } else {
          store = apple9_physical_instruction(AGX_APPLE9_VIR_SPILL_STORE,
-                                             AGX_APPLE9_ENC_SPILL_STORE,
                                              AGX_APPLE9_VREG_INVALID);
          store.src[0] = 8; /* killed ordinary GPR, disjoint from r1 */
          store.nr_srcs = 1;
@@ -158,16 +154,14 @@ check_indexed_spill_hazard_and_cost(void)
 
       struct agx_apple9_vir_instr load;
       if (word >= AGX_APPLE9_FILL_WORD_COUNT) {
-         load = apple9_physical_instruction(AGX_APPLE9_VIR_PRIVATE_LOAD,
-                                            AGX_APPLE9_ENC_PRIVATE_LOAD, 1);
+         load = apple9_physical_instruction(AGX_APPLE9_VIR_PRIVATE_LOAD, 1);
          load.src[0] = 1;
          load.nr_srcs = 1;
          load.immediate = word;
          load.producer_scoreboard_slot = 6;
          load.spill_access = true;
       } else {
-         load = apple9_physical_instruction(AGX_APPLE9_VIR_SPILL_LOAD,
-                                            AGX_APPLE9_ENC_SPILL_LOAD, 9);
+         load = apple9_physical_instruction(AGX_APPLE9_VIR_SPILL_LOAD, 9);
          load.immediate = word;
          load.producer_scoreboard_slot = 6;
          load.spill_access = true;

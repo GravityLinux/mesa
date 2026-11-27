@@ -375,8 +375,8 @@ vir_emit_mov_at(struct agx_apple9_vir_program *program,
 {
    struct agx_apple9_block *saved = program->current_block;
    program->current_block = block;
-   bool ok = agx_apple9_vir_emit_side_effect(program, AGX_APPLE9_VIR_MOV,
-                                             AGX_APPLE9_ENC_PSEUDO, &src, 1, 0);
+   bool ok =
+      agx_apple9_vir_emit_side_effect(program, AGX_APPLE9_VIR_MOV, &src, 1, 0);
    program->current_block = saved;
    if (!ok)
       return NULL;
@@ -911,9 +911,8 @@ remat_to_at(struct spill_ctx *ctx, struct agx_apple9_block *block,
 
    struct agx_apple9_block *saved = ctx->program->current_block;
    ctx->program->current_block = block;
-   bool ok = agx_apple9_vir_emit_side_effect(ctx->program, orig->op,
-                                             orig->encoding, new_srcs, nr_srcs,
-                                             orig->immediate);
+   bool ok = agx_apple9_vir_emit_side_effect(ctx->program, orig->op, new_srcs,
+                                             nr_srcs, orig->immediate);
    ctx->program->current_block = saved;
    if (!ok) {
       ctx->state->oom = true;

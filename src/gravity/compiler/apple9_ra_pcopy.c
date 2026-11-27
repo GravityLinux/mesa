@@ -699,8 +699,8 @@ emit_pcopy_op_to_vir(void *vctx, const struct apple9_ra_pcopy_op *op)
       if (op->dst.kind == APPLE9_RA_LOC_GPR &&
           op->src.kind == APPLE9_RA_LOC_GPR) {
          const uint32_t srcs[1] = {op->src.value};
-         ok = agx_apple9_vir_emit_side_effect(
-            p, AGX_APPLE9_VIR_MOV, AGX_APPLE9_ENC_PSEUDO, srcs, 1, 0);
+         ok = agx_apple9_vir_emit_side_effect(p, AGX_APPLE9_VIR_MOV, srcs, 1,
+                                              0);
          if (ok) {
             ins = agx_apple9_block_last_instr(ctx->block);
             ins->dest = op->dst.value;
@@ -709,9 +709,8 @@ emit_pcopy_op_to_vir(void *vctx, const struct apple9_ra_pcopy_op *op)
          }
       } else if (op->dst.kind == APPLE9_RA_LOC_GPR &&
                  op->src.kind == APPLE9_RA_LOC_MEM) {
-         ok = agx_apple9_vir_emit_side_effect(
-            p, AGX_APPLE9_VIR_SPILL_LOAD, AGX_APPLE9_ENC_SPILL_LOAD, NULL, 0,
-            op->src.value);
+         ok = agx_apple9_vir_emit_side_effect(p, AGX_APPLE9_VIR_SPILL_LOAD,
+                                              NULL, 0, op->src.value);
          if (ok) {
             ins = agx_apple9_block_last_instr(ctx->block);
             ins->dest = op->dst.value;
@@ -721,9 +720,8 @@ emit_pcopy_op_to_vir(void *vctx, const struct apple9_ra_pcopy_op *op)
       } else if (op->dst.kind == APPLE9_RA_LOC_MEM &&
                  op->src.kind == APPLE9_RA_LOC_GPR) {
          const uint32_t srcs[1] = {op->src.value};
-         ok = agx_apple9_vir_emit_side_effect(
-            p, AGX_APPLE9_VIR_SPILL_STORE, AGX_APPLE9_ENC_SPILL_STORE, srcs, 1,
-            op->dst.value);
+         ok = agx_apple9_vir_emit_side_effect(p, AGX_APPLE9_VIR_SPILL_STORE,
+                                              srcs, 1, op->dst.value);
          if (ok) {
             ins = agx_apple9_block_last_instr(ctx->block);
             ins->phys_op = true;
@@ -734,8 +732,7 @@ emit_pcopy_op_to_vir(void *vctx, const struct apple9_ra_pcopy_op *op)
    case APPLE9_RA_PCOPY_MOV_IMM: {
       assert(op->dst.kind == APPLE9_RA_LOC_GPR &&
              op->src.kind == APPLE9_RA_LOC_IMM);
-      ok = agx_apple9_vir_emit_side_effect(p, AGX_APPLE9_VIR_IMM,
-                                           AGX_APPLE9_ENC_MOV_IMM32, NULL, 0,
+      ok = agx_apple9_vir_emit_side_effect(p, AGX_APPLE9_VIR_IMM, NULL, 0,
                                            op->src.value);
       if (ok) {
          ins = agx_apple9_block_last_instr(ctx->block);
@@ -750,8 +747,7 @@ emit_pcopy_op_to_vir(void *vctx, const struct apple9_ra_pcopy_op *op)
       assert(op->dst.kind == APPLE9_RA_LOC_GPR &&
              op->src.kind == APPLE9_RA_LOC_GPR);
       const uint32_t srcs[2] = {op->dst.value, op->src.value};
-      ok = agx_apple9_vir_emit_side_effect(
-         p, AGX_APPLE9_VIR_SWAP, AGX_APPLE9_ENC_PSEUDO, srcs, 2, 0);
+      ok = agx_apple9_vir_emit_side_effect(p, AGX_APPLE9_VIR_SWAP, srcs, 2, 0);
       if (ok) {
          ins = agx_apple9_block_last_instr(ctx->block);
          ins->phys_op = true;

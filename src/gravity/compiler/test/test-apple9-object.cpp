@@ -94,7 +94,6 @@ TEST(Apple9ObjectEncoding, GridExportPublicationField)
 {
    agx_apple9_vir_instr I = {};
    I.op = AGX_APPLE9_VIR_OBJECT_GRID_EXPORT;
-   I.encoding = AGX_APPLE9_ENC_OBJECT_GRID_EXPORT;
    I.dest = AGX_APPLE9_VREG_INVALID;
    I.nr_srcs = 1;
    for (unsigned publication : {0u, 1u, 31u, 63u, 64u, 127u}) {
@@ -131,26 +130,19 @@ TEST(Apple9ObjectEncoding, GridExportPublicationField)
 static bool
 emit_test_leaf(agx_apple9_vir_program *p, unsigned tag)
 {
-   if (!agx_apple9_vir_emit_side_effect(p, AGX_APPLE9_VIR_OBJECT_CALL,
-          AGX_APPLE9_ENC_OBJECT_CALL, nullptr, 0, 0))
+   if (!agx_apple9_vir_emit_side_effect(p, AGX_APPLE9_VIR_OBJECT_CALL, nullptr, 0, 0))
       return false;
-   uint32_t lane = agx_apple9_vir_emit(p, AGX_APPLE9_VIR_GET_SR,
-      AGX_APPLE9_ENC_GET_SR_ZEXT16, nullptr, 0, 0xa7);
+   uint32_t lane = agx_apple9_vir_emit(p, AGX_APPLE9_VIR_GET_SR, nullptr, 0, 0xa7);
    if (lane != AGX_APPLE9_VREG_INVALID)
       agx_apple9_block_last_instr(p->current_block)->get_sr_kind =
          AGX_APPLE9_GET_SR_ZEXT16;
-   uint32_t value = agx_apple9_vir_emit(p, AGX_APPLE9_VIR_IMM,
-      AGX_APPLE9_ENC_MOV_IMM32, nullptr, 0, 0x9000 + tag);
+   uint32_t value = agx_apple9_vir_emit(p, AGX_APPLE9_VIR_IMM, nullptr, 0, 0x9000 + tag);
    uint32_t sources[] = {lane, value};
-   uint32_t sum = agx_apple9_vir_emit(p, AGX_APPLE9_VIR_IADD,
-      AGX_APPLE9_ENC_INT_ADD_EXTENDED, sources, 2, 0);
+   uint32_t sum = agx_apple9_vir_emit(p, AGX_APPLE9_VIR_IADD, sources, 2, 0);
    return sum != AGX_APPLE9_VREG_INVALID &&
-      agx_apple9_vir_emit_side_effect(p, AGX_APPLE9_VIR_STORE_UNIFORM,
-         AGX_APPLE9_ENC_STORE_UNIFORM, &sum, 1, 160 + tag) &&
-      agx_apple9_vir_emit_side_effect(p, AGX_APPLE9_VIR_OBJECT_RETURN,
-         AGX_APPLE9_ENC_OBJECT_RETURN, nullptr, 0, 0) &&
-      agx_apple9_vir_emit_side_effect(p, AGX_APPLE9_VIR_OBJECT_RESUME,
-         AGX_APPLE9_ENC_OBJECT_RESUME, nullptr, 0, 0);
+      agx_apple9_vir_emit_side_effect(p, AGX_APPLE9_VIR_STORE_UNIFORM, &sum, 1, 160 + tag) &&
+      agx_apple9_vir_emit_side_effect(p, AGX_APPLE9_VIR_OBJECT_RETURN, nullptr, 0, 0) &&
+      agx_apple9_vir_emit_side_effect(p, AGX_APPLE9_VIR_OBJECT_RESUME, nullptr, 0, 0);
 }
 
 /* Execute allocated instructions through the actual out-of-line call edges.
@@ -167,8 +159,7 @@ check_live_values(unsigned pressure, unsigned calls, std::set<unsigned> &lanes)
    auto block = agx_apple9_block_create(&p);
    block->nir = &logical;
    agx_apple9_block_begin(&p, block);
-   auto zero = agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_IMM,
-      AGX_APPLE9_ENC_MOV_IMM32, nullptr, 0, 0);
+   auto zero = agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_IMM, nullptr, 0, 0);
    agx_apple9_device_load_contract load = {
       .index_kind = AGX_APPLE9_DEVICE_LOAD_INDEX_RETAINED_GPR,
       .flags = 0, .scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_6,
@@ -180,10 +171,9 @@ check_live_values(unsigned pressure, unsigned calls, std::set<unsigned> &lanes)
       ASSERT_TRUE(emit_test_leaf(&p, i));
    for (unsigned i = 0; i < pressure; ++i)
       ASSERT_TRUE(agx_apple9_vir_emit_side_effect(&p,
-         AGX_APPLE9_VIR_STORE_UNIFORM, AGX_APPLE9_ENC_STORE_UNIFORM,
+         AGX_APPLE9_VIR_STORE_UNIFORM,
          &values[i], 1, 32 + i));
-   ASSERT_TRUE(agx_apple9_vir_emit_side_effect(&p, AGX_APPLE9_VIR_HALT,
-      AGX_APPLE9_ENC_HALT, nullptr, 0, 0));
+   ASSERT_TRUE(agx_apple9_vir_emit_side_effect(&p, AGX_APPLE9_VIR_HALT, nullptr, 0, 0));
    const char *reason = nullptr;
    ASSERT_TRUE(agx_apple9_optimize_vir(&p));
    ASSERT_TRUE(agx_apple9_allocate_shared(&p, b.shader, &reason)) << reason;
@@ -267,7 +257,7 @@ check_live_values(unsigned pressure, unsigned calls, std::set<unsigned> &lanes)
          case AGX_APPLE9_VIR_DEVICE_LOAD: regs[I->dest] = input(I->immediate); break;
          case AGX_APPLE9_VIR_GET_SR:
             EXPECT_EQ(I->immediate, 0xa7u);
-            EXPECT_EQ(I->encoding, AGX_APPLE9_ENC_GET_SR16);
+            EXPECT_EQ(I->get_sr_kind, AGX_APPLE9_GET_SR_16);
             lanes.insert(I->dest);
             /* Low 16-bit write leaves upper half undefined until ZERO_HI16. */
             regs[I->dest] = 0xdead0000 | lane;
@@ -333,8 +323,7 @@ TEST(Apple9ObjectIR, RejectsUnclosedRegionsAndScratchFrames)
 {
    agx_apple9_vir_program p;
    agx_apple9_vir_init(&p);
-   ASSERT_TRUE(agx_apple9_vir_emit_side_effect(&p, AGX_APPLE9_VIR_OBJECT_RETURN,
-      AGX_APPLE9_ENC_OBJECT_RETURN, nullptr, 0, 0));
+   ASSERT_TRUE(agx_apple9_vir_emit_side_effect(&p, AGX_APPLE9_VIR_OBJECT_RETURN, nullptr, 0, 0));
    const char *reason = nullptr;
    EXPECT_FALSE(agx_apple9_layout_object_calls(&p, &reason));
    agx_apple9_vir_finish(&p);

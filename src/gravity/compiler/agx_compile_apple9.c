@@ -860,18 +860,18 @@ apple9_compile_dag_once(nir_shader *nir, struct agx_shader_part *out,
                                     BITFIELD64_BIT(FRAG_RESULT_STENCIL)));
    if (nir->info.stage == MESA_SHADER_FRAGMENT &&
        (nir->info.fs.uses_discard || zs_export)) {
-      uint32_t coverage = apple9_dag_emit(&lower,
-         AGX_APPLE9_VIR_GET_SR, AGX_APPLE9_ENC_GET_COVERAGE, NULL, 0, 0x10c2);
+      uint32_t coverage =
+         apple9_dag_emit(&lower, AGX_APPLE9_VIR_GET_SR, NULL, 0, 0x10c2);
       if (coverage != AGX_APPLE9_VREG_INVALID)
          agx_apple9_block_last_instr(lower.program.current_block)->get_sr_kind =
             AGX_APPLE9_GET_SR_FIXED_SLOT1;
       uint32_t low[] = {coverage, apple9_dag_imm(&lower, 15)};
       uint32_t high[] = {coverage, apple9_dag_imm(&lower, 240)};
-      uint32_t affected = apple9_dag_emit(&lower, AGX_APPLE9_VIR_IAND,
-         AGX_APPLE9_ENC_LOGIC_EXTENDED, low, 2, 0);
+      uint32_t affected =
+         apple9_dag_emit(&lower, AGX_APPLE9_VIR_IAND, low, 2, 0);
       lower.coverage_mask = affected;
-      uint32_t middle = apple9_dag_emit(&lower, AGX_APPLE9_VIR_IAND,
-         AGX_APPLE9_ENC_LOGIC_EXTENDED, high, 2, 0);
+      uint32_t middle =
+         apple9_dag_emit(&lower, AGX_APPLE9_VIR_IAND, high, 2, 0);
       lower.coverage_control = middle;
       if (middle == AGX_APPLE9_VREG_INVALID)
          goto fail;
@@ -990,8 +990,8 @@ apple9_compile_dag_once(nir_shader *nir, struct agx_shader_part *out,
        (lower.tile_coords ? lower.tile_read : any_tile_lock));
    if (nir->info.stage == MESA_SHADER_FRAGMENT && need_tile_fence &&
        !agx_apple9_vir_emit_side_effect(
-          &lower.program, AGX_APPLE9_VIR_TILE_FENCE, AGX_APPLE9_ENC_TILE_FENCE,
-          NULL, 0, lower.tile_coords ? 0x0300 : 0x020c))
+          &lower.program, AGX_APPLE9_VIR_TILE_FENCE, NULL, 0,
+          lower.tile_coords ? 0x0300 : 0x020c))
       goto fail;
 
    if (lower.emitted_load_count != lower.load_instruction_count) {
@@ -1007,7 +1007,7 @@ apple9_compile_dag_once(nir_shader *nir, struct agx_shader_part *out,
          goto fail;
    } else if (lower.object_calls &&
               !agx_apple9_vir_emit_side_effect(&lower.program, AGX_APPLE9_VIR_HALT,
-                 AGX_APPLE9_ENC_HALT, NULL, 0, 0))
+                 NULL, 0, 0))
       goto fail;
 
    if (!apple9_finalize_phis(&lower)) {
@@ -1035,8 +1035,8 @@ apple9_compile_dag_once(nir_shader *nir, struct agx_shader_part *out,
               lower.program.spill_slots);
       unsigned i = 0;
       agx_apple9_foreach_instr_global(&lower.program, _b, instruction) {
-         fprintf(apple9_log(), "APPLE9_ALLOC i=%u op=%u enc=%u dst=", i++,
-                 instruction->op, instruction->encoding);
+         fprintf(apple9_log(), "APPLE9_ALLOC i=%u op=%u dst=", i++,
+                 instruction->op);
          if (instruction->dest == AGX_APPLE9_VREG_INVALID)
             fputs("-", apple9_log());
          else
@@ -1076,8 +1076,8 @@ apple9_compile_dag_once(nir_shader *nir, struct agx_shader_part *out,
               !(instruction->op == AGX_APPLE9_VIR_DEVICE_FENCE &&
                 instruction->immediate == AGX_APPLE9_FENCE_COMPILER_BARRIER))) {
             if (agx_apple9_trace_enabled()) {
-               fprintf(apple9_log(), "APPLE9_PACK_FAIL i=%u op=%u enc=%u dst=", i,
-                       instruction->op, instruction->encoding);
+               fprintf(apple9_log(), "APPLE9_PACK_FAIL i=%u op=%u dst=", i,
+                       instruction->op);
                if (instruction->dest == AGX_APPLE9_VREG_INVALID)
                   fputs("-", apple9_log());
                else
@@ -1112,8 +1112,8 @@ apple9_compile_dag_once(nir_shader *nir, struct agx_shader_part *out,
             goto fail;
          }
          if (agx_apple9_trace_enabled()) {
-            fprintf(apple9_log(), "APPLE9_VIR i=%u op=%u enc=%u dst=", i,
-                    instruction->op, instruction->encoding);
+            fprintf(apple9_log(), "APPLE9_VIR i=%u op=%u dst=", i,
+                    instruction->op);
             if (instruction->dest == AGX_APPLE9_VREG_INVALID)
                fputs("-", apple9_log());
             else
@@ -1164,8 +1164,7 @@ apple9_compile_dag_once(nir_shader *nir, struct agx_shader_part *out,
       resolved.immediate = (uint32_t)(int32_t)displacement;
       if (!agx_apple9_pack_vir_instruction(&resolved, lower.program.phys,
                                            &packed, reason) ||
-          packed.length !=
-             agx_apple9_encoding_info(instruction->encoding)->length) {
+          packed.length != 10u) {
          if (*reason == NULL)
             *reason = "could not resolve an Apple9 branch displacement";
          util_dynarray_fini(&emitter.bytes);
@@ -1185,8 +1184,8 @@ apple9_compile_dag_once(nir_shader *nir, struct agx_shader_part *out,
               agx_apple9_first_instr(&lower.program);
            ins; ins = agx_apple9_instr_next_global(ins)) {
          const unsigned i = instr_idx++;
-         fprintf(apple9_log(), "APPLE9_ASM offset=%u op=%u enc=%u dst=",
-                 vir_offsets[i], ins->op, ins->encoding);
+         fprintf(apple9_log(), "APPLE9_ASM offset=%u op=%u dst=",
+                 vir_offsets[i], ins->op);
          if (ins->dest == AGX_APPLE9_VREG_INVALID)
             fputs("-", apple9_log());
          else
