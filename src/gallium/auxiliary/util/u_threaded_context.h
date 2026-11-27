@@ -378,6 +378,7 @@ struct threaded_resource {
    bool is_shared;
    bool is_user_ptr;
    bool allow_cpu_storage;
+   bool allow_uma_shadow;
 
    /* internal tag for tc indicating which batch last touched this resource */
    int8_t last_batch_usage;
@@ -640,6 +641,25 @@ struct threaded_context_options {
     */
    void (*dsa_parse)(void *state, struct tc_renderpass_info *info);
    void (*fs_parse)(void *state, struct tc_renderpass_info *info);
+
+   /**
+    * Maximum buffer size for UMA CPU-copy shadowing on busy WRITE_ONLY /
+    * DISCARD_RANGE buffer maps (0 disables). Drivers opting in must guarantee
+    * that buffers with allow_uma_shadow live in fast CPU-readable and
+    * CPU-writable coherent unified memory (e.g. DEVICE_LOCAL | HOST_VISIBLE |
+    * HOST_COHERENT | HOST_CACHED), and that pipe->buffer_map/buffer_unmap
+    * support temporary app-thread copies using PIPE_MAP_UNSYNCHRONIZED |
+    * PIPE_MAP_THREAD_SAFE | PIPE_MAP_ONCE with either PIPE_MAP_READ or
+    * PIPE_MAP_WRITE (plus TC_TRANSFER_MAP_THREADED_UNSYNC) without driver-
+    * thread synchronization.
+    */
+   unsigned uma_shadow_max_size;
+   /**
+    * Maximum untouched byte count to CPU-copy when shadowing a busy
+    * PIPE_MAP_DISCARD_RANGE transfer. Larger untouched ranges fall back to
+    * staging uploads.
+    */
+   unsigned uma_shadow_discard_range_max_copy;
 };
 
 struct tc_vertex_buffers {
@@ -922,6 +942,7 @@ tc_buffer_disable_cpu_storage(struct pipe_resource *buf)
       tres->cpu_storage = NULL;
    }
    tres->allow_cpu_storage = false;
+   tres->allow_uma_shadow = false;
 }
 
 static inline void

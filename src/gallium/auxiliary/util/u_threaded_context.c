@@ -1180,6 +1180,7 @@ threaded_resource_init(struct pipe_resource *res, bool allow_cpu_storage)
    util_range_init(&tres->valid_buffer_range);
    tres->is_shared = false;
    tres->is_user_ptr = false;
+   tres->allow_uma_shadow = false;
    tres->buffer_id_unique = 0;
    tres->pending_staging_uploads = 0;
    tres->last_batch_usage = -1;
@@ -2570,6 +2571,9 @@ tc_create_texture_handle(struct pipe_context *_pipe,
    struct threaded_context *tc = threaded_context(_pipe);
    struct pipe_context *pipe = tc->pipe;
 
+   if (view && view->texture && view->texture->target == PIPE_BUFFER)
+      threaded_resource(view->texture)->allow_uma_shadow = false;
+
    tc_sync(tc);
    return pipe->create_texture_handle(pipe, view, state);
 }
@@ -2611,16 +2615,18 @@ tc_create_image_handle(struct pipe_context *_pipe,
    struct pipe_context *pipe = tc->pipe;
    struct pipe_resource *resource = image->resource;
 
-   if (image->access & PIPE_IMAGE_ACCESS_WRITE &&
-       resource && resource->target == PIPE_BUFFER) {
+   if (resource && resource->target == PIPE_BUFFER) {
       struct threaded_resource *tres = threaded_resource(resource);
 
-      /* The CPU storage doesn't support writable buffer. */
-      tc_buffer_disable_cpu_storage(resource);
+      tres->allow_uma_shadow = false;
+      if (image->access & PIPE_IMAGE_ACCESS_WRITE) {
+         /* The CPU storage doesn't support writable buffer. */
+         tc_buffer_disable_cpu_storage(resource);
 
-      util_range_add(&tres->b, &tres->valid_buffer_range,
-                     image->u.buf.offset,
-                     image->u.buf.offset + image->u.buf.size);
+         util_range_add(&tres->b, &tres->valid_buffer_range,
+                        image->u.buf.offset,
+                        image->u.buf.offset + image->u.buf.size);
+      }
    }
 
    tc_sync(tc);
@@ -2689,6 +2695,52 @@ tc_call_replace_buffer_storage(struct pipe_context *pipe, void *call, struct tc_
    return call_size(tc_replace_buffer_storage);
 }
 
+static void
+tc_replace_buffer_with_new(struct threaded_context *tc,
+                           struct threaded_resource *tbuf,
+                           struct pipe_resource *new_buf,
+                           bool preserve_valid_range)
+{
+   assert(tbuf->b.target == PIPE_BUFFER);
+   tc->bytes_replaced_estimate += tbuf->b.width0;
+
+   if (tc->bytes_replaced_limit && (tc->bytes_replaced_estimate > tc->bytes_replaced_limit)) {
+      tc_flush(&tc->base, NULL, PIPE_FLUSH_ASYNC);
+   }
+
+   /* Replace the "latest" pointer. */
+   if (tbuf->latest != &tbuf->b)
+      pipe_resource_reference(&tbuf->latest, NULL);
+
+   tbuf->latest = new_buf;
+
+   uint32_t delete_buffer_id = tbuf->buffer_id_unique;
+
+   /* Enqueue storage replacement of the original buffer. */
+   struct tc_replace_buffer_storage *p =
+      tc_add_call(tc, TC_CALL_replace_buffer_storage,
+                  tc_replace_buffer_storage);
+
+   p->func = tc->replace_buffer_storage;
+   tc_set_resource_reference(&p->dst, &tbuf->b);
+   tc_set_resource_reference(&p->src, new_buf);
+   p->delete_buffer_id = delete_buffer_id;
+   p->rebind_mask = 0;
+
+   /* Treat the current buffer as the new buffer. */
+   bool bound_for_write = tc_is_buffer_bound_for_write(tc, tbuf->buffer_id_unique);
+   p->num_rebinds = tc_rebind_buffer(tc, tbuf->buffer_id_unique,
+                                     threaded_resource(new_buf)->buffer_id_unique,
+                                     &p->rebind_mask);
+
+   /* If the buffer is not bound for write and contents are discarded, clear the valid range. */
+   if (!preserve_valid_range && !bound_for_write)
+      util_range_set_empty(&tbuf->valid_buffer_range);
+
+   tbuf->buffer_id_unique = threaded_resource(new_buf)->buffer_id_unique;
+   threaded_resource(new_buf)->buffer_id_unique = 0;
+}
+
 /* Return true if the buffer has been invalidated or is idle. */
 static bool
 tc_invalidate_buffer(struct threaded_context *tc,
@@ -2716,50 +2768,186 @@ tc_invalidate_buffer(struct threaded_context *tc,
       return false;
 
    assert(tbuf->b.target == PIPE_BUFFER);
-   tc->bytes_replaced_estimate += tbuf->b.width0;
-
-   if (tc->bytes_replaced_limit && (tc->bytes_replaced_estimate > tc->bytes_replaced_limit)) {
-      tc_flush(&tc->base, NULL, PIPE_FLUSH_ASYNC);
-   }
 
    /* Allocate a new one. */
    new_buf = screen->resource_create(screen, &tbuf->b);
    if (!new_buf)
       return false;
 
-   /* Replace the "latest" pointer. */
-   if (tbuf->latest != &tbuf->b)
-      pipe_resource_reference(&tbuf->latest, NULL);
-
-   tbuf->latest = new_buf;
-
-   uint32_t delete_buffer_id = tbuf->buffer_id_unique;
-
-   /* Enqueue storage replacement of the original buffer. */
-   struct tc_replace_buffer_storage *p =
-      tc_add_call(tc, TC_CALL_replace_buffer_storage,
-                  tc_replace_buffer_storage);
-
-   p->func = tc->replace_buffer_storage;
-   tc_set_resource_reference(&p->dst, &tbuf->b);
-   tc_set_resource_reference(&p->src, new_buf);
-   p->delete_buffer_id = delete_buffer_id;
-   p->rebind_mask = 0;
-
-   /* Treat the current buffer as the new buffer. */
-   bool bound_for_write = tc_is_buffer_bound_for_write(tc, tbuf->buffer_id_unique);
-   p->num_rebinds = tc_rebind_buffer(tc, tbuf->buffer_id_unique,
-                                     threaded_resource(new_buf)->buffer_id_unique,
-                                     &p->rebind_mask);
-
-   /* If the buffer is not bound for write, clear the valid range. */
-   if (!bound_for_write)
-      util_range_set_empty(&tbuf->valid_buffer_range);
-
-   tbuf->buffer_id_unique = threaded_resource(new_buf)->buffer_id_unique;
-   threaded_resource(new_buf)->buffer_id_unique = 0;
-
+   tc_replace_buffer_with_new(tc, tbuf, new_buf, false);
    return true;
+}
+
+/* Shadow a busy read-only-in-flight UMA buffer by allocating a fresh backing
+ * buffer, CPU-copying the untouched valid bytes from the coherent UMA buffer,
+ * and mapping the new buffer unsynchronized without a GPU wait or copy_buffer
+ * render-pass break.
+ */
+static void *
+tc_try_uma_shadow_buffer(struct threaded_context *tc,
+                         struct threaded_resource *tres,
+                         unsigned usage,
+                         const struct pipe_box *box,
+                         struct pipe_transfer **transfer)
+{
+   if (!tc->options.uma_shadow_max_size ||
+       !tc->options.is_resource_busy ||
+       !tres->allow_uma_shadow ||
+       tres->is_shared ||
+       tres->is_user_ptr ||
+       tres->b.clientptr_heap ||
+       tres->b.width0 > tc->options.uma_shadow_max_size ||
+       (tres->b.flags & (PIPE_RESOURCE_FLAG_SPARSE |
+                         PIPE_RESOURCE_FLAG_UNMAPPABLE |
+                         PIPE_RESOURCE_FLAG_MAP_PERSISTENT |
+                         PIPE_RESOURCE_FLAG_MAP_COHERENT |
+                         PIPE_RESOURCE_FLAG_FIXED_ADDRESS |
+                         PIPE_RESOURCE_FLAG_DONT_MAP_DIRECTLY |
+                         PIPE_RESOURCE_FLAG_ENCRYPTED)) ||
+       (tres->b.bind & (PIPE_BIND_SHARED | PIPE_BIND_VERTEX_STATE | PIPE_BIND_GLOBAL)))
+      return NULL;
+
+   if (!(usage & PIPE_MAP_WRITE) ||
+       (usage & (PIPE_MAP_READ |
+                 PIPE_MAP_UNSYNCHRONIZED |
+                 PIPE_MAP_PERSISTENT |
+                 PIPE_MAP_COHERENT |
+                 PIPE_MAP_DONTBLOCK |
+                 PIPE_MAP_DIRECTLY |
+                 PIPE_MAP_THREAD_SAFE |
+                 PIPE_MAP_CLIENT_POINTER)))
+      return NULL;
+
+   if (p_atomic_read(&tres->pending_staging_uploads))
+      return NULL;
+
+   if (tc_is_buffer_bound_for_write(tc, tres->buffer_id_unique))
+      return NULL;
+
+   struct pipe_resource *old_buf = tres->latest;
+   if (!old_buf || !threaded_resource(old_buf)->allow_uma_shadow)
+      return NULL;
+
+   /* Never shadow if any context has pending (unflushed or in-flight) GPU writes. */
+   struct pipe_screen *screen = tc->base.screen;
+   if (tc->options.is_resource_busy(screen, old_buf, PIPE_MAP_READ))
+      return NULL;
+
+   unsigned width0 = tres->b.width0;
+   if (box->x < 0 || box->width < 0 ||
+       (uint64_t)box->x + (uint64_t)box->width > width0)
+      return NULL;
+
+   unsigned valid_start = MIN2(tres->valid_buffer_range.start, width0);
+   unsigned valid_end = MIN2(tres->valid_buffer_range.end, width0);
+   unsigned prefix_start = 0, prefix_len = 0;
+   unsigned suffix_start = 0, suffix_len = 0;
+   unsigned copy_bytes = 0;
+   unsigned span_start = 0, span_end = 0;
+
+   if (valid_start < valid_end) {
+      if (usage & PIPE_MAP_DISCARD_RANGE) {
+         unsigned map_start = (unsigned)box->x;
+         unsigned map_end = map_start + (unsigned)box->width;
+
+         if (map_start > valid_start) {
+            prefix_start = valid_start;
+            prefix_len = MIN2(valid_end, map_start) - valid_start;
+         }
+         if (valid_end > map_end) {
+            suffix_start = MAX2(valid_start, map_end);
+            suffix_len = valid_end - suffix_start;
+         }
+         copy_bytes = prefix_len + suffix_len;
+         if (prefix_len && suffix_len) {
+            span_start = prefix_start;
+            span_end = suffix_start + suffix_len;
+         } else if (prefix_len) {
+            span_start = prefix_start;
+            span_end = prefix_start + prefix_len;
+         } else if (suffix_len) {
+            span_start = suffix_start;
+            span_end = suffix_start + suffix_len;
+         }
+      } else {
+         prefix_start = valid_start;
+         prefix_len = valid_end - valid_start;
+         copy_bytes = prefix_len;
+         span_start = valid_start;
+         span_end = valid_end;
+      }
+   }
+
+   if ((usage & PIPE_MAP_DISCARD_RANGE) &&
+       copy_bytes > tc->options.uma_shadow_discard_range_max_copy)
+      return NULL;
+
+   struct pipe_resource *new_buf = screen->resource_create(screen, &tres->b);
+   if (!new_buf)
+      return NULL;
+   if (!threaded_resource(new_buf)->allow_uma_shadow) {
+      pipe_resource_reference(&new_buf, NULL);
+      return NULL;
+   }
+
+   struct pipe_context *pipe = tc->pipe;
+   if (copy_bytes > 0) {
+      struct pipe_box copy_box;
+      u_box_1d(span_start, span_end - span_start, &copy_box);
+
+      unsigned read_usage = PIPE_MAP_READ | PIPE_MAP_UNSYNCHRONIZED |
+                            PIPE_MAP_THREAD_SAFE | PIPE_MAP_ONCE |
+                            TC_TRANSFER_MAP_THREADED_UNSYNC |
+                            TC_TRANSFER_MAP_NO_INVALIDATE |
+                            TC_TRANSFER_MAP_NO_INFER_UNSYNCHRONIZED;
+      unsigned write_usage = PIPE_MAP_WRITE | PIPE_MAP_UNSYNCHRONIZED |
+                             PIPE_MAP_THREAD_SAFE | PIPE_MAP_ONCE |
+                             TC_TRANSFER_MAP_THREADED_UNSYNC |
+                             TC_TRANSFER_MAP_NO_INVALIDATE |
+                             TC_TRANSFER_MAP_NO_INFER_UNSYNCHRONIZED;
+
+      struct pipe_transfer *old_trans = NULL, *new_trans = NULL;
+      const uint8_t *old_ptr = pipe->buffer_map(pipe, old_buf, 0, read_usage,
+                                                &copy_box, &old_trans);
+      uint8_t *new_ptr = old_ptr ? pipe->buffer_map(pipe, new_buf, 0, write_usage,
+                                                    &copy_box, &new_trans) : NULL;
+      if (!old_ptr || !new_ptr) {
+         if (new_ptr)
+            pipe->buffer_unmap(pipe, new_trans);
+         if (old_ptr)
+            pipe->buffer_unmap(pipe, old_trans);
+         pipe_resource_reference(&new_buf, NULL);
+         return NULL;
+      }
+
+      if (prefix_len)
+         memcpy(new_ptr + (prefix_start - span_start),
+                old_ptr + (prefix_start - span_start), prefix_len);
+      if (suffix_len)
+         memcpy(new_ptr + (suffix_start - span_start),
+                old_ptr + (suffix_start - span_start), suffix_len);
+
+      pipe->buffer_unmap(pipe, new_trans);
+      pipe->buffer_unmap(pipe, old_trans);
+   }
+
+   unsigned map_usage = (usage & ~PIPE_MAP_DISCARD_RANGE) |
+                        PIPE_MAP_UNSYNCHRONIZED |
+                        TC_TRANSFER_MAP_THREADED_UNSYNC |
+                        TC_TRANSFER_MAP_NO_INVALIDATE |
+                        TC_TRANSFER_MAP_NO_INFER_UNSYNCHRONIZED;
+   void *ret = pipe->buffer_map(pipe, new_buf, 0, map_usage, box, transfer);
+   if (!ret) {
+      pipe_resource_reference(&new_buf, NULL);
+      return NULL;
+   }
+
+   tc_replace_buffer_with_new(tc, tres, new_buf, true);
+
+   tc->bytes_mapped_estimate += box->width;
+   threaded_transfer(*transfer)->valid_buffer_range = &tres->valid_buffer_range;
+   threaded_transfer(*transfer)->cpu_storage_mapped = false;
+   return ret;
 }
 
 static unsigned
@@ -2963,6 +3151,19 @@ tc_buffer_map(struct pipe_context *_pipe,
       }
    }
 
+   /* On coherent cached UMA, shadow busy read-only-in-flight buffers via a
+    * direct CPU copy into a fresh backing buffer instead of staging a GPU
+    * copy_buffer (render-pass break) or blocking on the GPU.
+    */
+   if (!(usage & PIPE_MAP_UNSYNCHRONIZED) &&
+       (usage & PIPE_MAP_WRITE) &&
+       tres->allow_uma_shadow &&
+       tc->options.uma_shadow_max_size) {
+      void *ret = tc_try_uma_shadow_buffer(tc, tres, usage, box, transfer);
+      if (ret)
+         return ret;
+   }
+
    /* Do a staging transfer within the threaded context. The driver should
     * only get resource_copy_region.
     */
@@ -3032,6 +3233,8 @@ tc_buffer_map(struct pipe_context *_pipe,
 
    /* Unsychronized buffer mappings don't have to synchronize the thread. */
    if (!(usage & TC_TRANSFER_MAP_THREADED_UNSYNC)) {
+      if ((usage & PIPE_MAP_WRITE) && !(usage & PIPE_MAP_READ))
+         tres->allow_uma_shadow = false;
       tc_sync_msg(tc, usage & PIPE_MAP_DISCARD_RANGE ? "  discard_range" :
                       usage & PIPE_MAP_READ ? "  read" : "  staging conflict");
       tc_set_driver_thread(tc);
@@ -3637,7 +3840,10 @@ tc_buffer_subdata(struct pipe_context *_pipe,
    if (usage & (PIPE_MAP_UNSYNCHRONIZED |
                 PIPE_MAP_DISCARD_WHOLE_RESOURCE) ||
        size > TC_MAX_SUBDATA_BYTES ||
-       tres->cpu_storage) {
+       tres->cpu_storage ||
+       (!tres->allow_cpu_storage && tres->allow_uma_shadow &&
+        tc->options.uma_shadow_max_size &&
+        resource->width0 <= tc->options.uma_shadow_max_size)) {
       struct pipe_transfer *transfer;
       struct pipe_box box;
       uint8_t *map = NULL;
@@ -3657,6 +3863,11 @@ tc_buffer_subdata(struct pipe_context *_pipe,
       }
       return;
    }
+
+   /* Queued buffer_subdata runs asynchronously in the driver thread, so
+    * disallow app-thread UMA shadowing from reading stale old_buf contents.
+    */
+   tres->allow_uma_shadow = false;
 
    util_range_add(&tres->b, &tres->valid_buffer_range, offset, offset + size);
 
@@ -5118,6 +5329,8 @@ tc_blit_enqueue(struct threaded_context *tc, const struct pipe_blit_info *info)
 {
    struct tc_blit_call *blit = tc_add_call(tc, TC_CALL_blit, tc_blit_call);
 
+   if (info->dst.resource && info->dst.resource->target == PIPE_BUFFER)
+      tc_buffer_disable_cpu_storage(info->dst.resource);
    tc_set_resource_batch_usage(tc, info->dst.resource);
    tc_set_resource_reference(&blit->info.dst.resource, info->dst.resource);
    tc_set_resource_batch_usage(tc, info->src.resource);
