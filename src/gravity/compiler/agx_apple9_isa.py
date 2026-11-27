@@ -30,12 +30,6 @@ GPR_COUNT = 96
 UNIFORM_COUNT = 256
 MAX_ENCODING_OPERANDS = 11
 
-# Evidence levels (enum agx_apple9_evidence).
-UNRESOLVED = "AGX_APPLE9_EVIDENCE_UNRESOLVED"
-BYTE_DIFF = "AGX_APPLE9_EVIDENCE_BYTE_DIFF"
-HW = "AGX_APPLE9_EVIDENCE_HARDWARE"
-VALID_EVIDENCE = {UNRESOLVED, BYTE_DIFF, HW}
-
 # Register files (enum agx_apple9_register_file).
 F_GPR = "AGX_APPLE9_FILE_GPR"
 F_UNIFORM = "AGX_APPLE9_FILE_UNIFORM"
@@ -134,7 +128,6 @@ class Operand:
     uniform_max_index: int
     alignment_halves: int
     flags: tuple[str, ...]
-    evidence: str | None = None
 
 
 @dataclass(frozen=True)
@@ -144,7 +137,6 @@ class Encoding:
     length: int
     operands: tuple[Operand, ...]
     allocator_safe: bool
-    evidence: str
     dependency_layout: str
     dependency_retains_sources: bool
     fixed_producer_slot: int
@@ -172,86 +164,79 @@ def _operand(
     flags: str | tuple[str, ...] = ALLOC,
     min_idx: int = 0,
     umax: int = 0,
-    ev: str | None = None,
 ) -> Operand:
     return Operand(
         role=role, files=files, widths=_as_tuple(widths),
         min_index=min_idx, max_index=max_idx, uniform_max_index=umax,
-        alignment_halves=align, flags=_as_tuple(flags), evidence=ev,
+        alignment_halves=align, flags=_as_tuple(flags),
     )
 
 
 def gpr(role: str, max_idx: int = GPR_COUNT - 1, *, widths: str | tuple[str, ...] = W32,
-        align: int = 2, flags: str | tuple[str, ...] = ALLOC, min_idx: int = 0,
-        ev: str | None = None) -> Operand:
+        align: int = 2, flags: str | tuple[str, ...] = ALLOC, min_idx: int = 0) -> Operand:
     """Ordinary GPR operand."""
     return _operand(role, (F_GPR,), max_idx, widths=widths, align=align,
-                    flags=flags, min_idx=min_idx, ev=ev)
+                    flags=flags, min_idx=min_idx)
 
 
 def gprs(*roles: str, max_idx: int = GPR_COUNT - 1, widths: str | tuple[str, ...] = W32,
-         align: int = 2, flags: str | tuple[str, ...] = ALLOC, min_idx: int = 0,
-         ev: str | None = None) -> tuple[Operand, ...]:
+         align: int = 2, flags: str | tuple[str, ...] = ALLOC, min_idx: int = 0) -> tuple[Operand, ...]:
     """Multiple identical GPR operands."""
     return tuple(gpr(r, max_idx, widths=widths, align=align, flags=flags,
-                     min_idx=min_idx, ev=ev) for r in roles)
+                     min_idx=min_idx) for r in roles)
 
 
 def src_gprs(count: int, *, start: int = 0, max_idx: int = GPR_COUNT - 1,
              widths: str | tuple[str, ...] = W32, align: int = 2,
-             flags: str | tuple[str, ...] = ALLOC, ev: str | None = None) -> tuple[Operand, ...]:
+             flags: str | tuple[str, ...] = ALLOC) -> tuple[Operand, ...]:
     """Consecutive GPR source operands SRC<start>..SRC<start+count-1>."""
     if start < 0 or count <= 0 or start + count > len(SRC_ROLES):
         raise ValueError(f"invalid src_gprs range: start={start}, count={count}")
     return gprs(*SRC_ROLES[start : start + count],
-                max_idx=max_idx, widths=widths, align=align, flags=flags, ev=ev)
+                max_idx=max_idx, widths=widths, align=align, flags=flags)
 
 
 def reg_src(role: str, max_idx: int = GPR_COUNT - 1, *, widths: str | tuple[str, ...] = W32,
             align: int = 2, flags: str | tuple[str, ...] = ALLOC,
-            umax: int = UNIFORM_COUNT - 1, ev: str | None = None) -> Operand:
+            umax: int = UNIFORM_COUNT - 1) -> Operand:
     """GPR | UNIFORM ALU source operand."""
     return _operand(role, (F_GPR, F_UNIFORM), max_idx, widths=widths, align=align,
-                    flags=flags, umax=umax, ev=ev)
+                    flags=flags, umax=umax)
 
 
 def imm_src(role: str, max_idx: int = GPR_COUNT - 1, *, widths: str | tuple[str, ...] = W32,
             align: int = 2, flags: str | tuple[str, ...] = ALLOC,
-            umax: int = UNIFORM_COUNT - 1, ev: str | None = None) -> Operand:
+            umax: int = UNIFORM_COUNT - 1) -> Operand:
     """GPR | UNIFORM | IMMEDIATE ALU source operand."""
     return _operand(role, (F_GPR, F_UNIFORM, F_IMM), max_idx, widths=widths, align=align,
-                    flags=flags, umax=umax, ev=ev)
+                    flags=flags, umax=umax)
 
 
 def gpr_imm(role: str, max_idx: int = GPR_COUNT - 1, *, widths: str | tuple[str, ...] = W32,
-            align: int = 2, flags: str | tuple[str, ...] = ALLOC,
-            ev: str | None = None) -> Operand:
+            align: int = 2, flags: str | tuple[str, ...] = ALLOC) -> Operand:
     """GPR | IMMEDIATE operand (no uniform file)."""
     return _operand(role, (F_GPR, F_IMM), max_idx, widths=widths, align=align,
-                    flags=flags, ev=ev)
+                    flags=flags)
 
 
 def uniform(role: str, max_idx: int = UNIFORM_COUNT - 1, *, widths: str | tuple[str, ...] = W32,
-            align: int = 2, flags: str | tuple[str, ...] = (), min_idx: int = 0,
-            ev: str | None = None) -> Operand:
+            align: int = 2, flags: str | tuple[str, ...] = (), min_idx: int = 0) -> Operand:
     """Uniform-bank operand."""
     return _operand(role, (F_UNIFORM,), max_idx, widths=widths, align=align,
-                    flags=flags, min_idx=min_idx, ev=ev)
+                    flags=flags, min_idx=min_idx)
 
 
 def pub(role: str, max_idx: int = PUBLICATION_COUNT - 1, *, widths: str | tuple[str, ...] = W32,
-        align: int = 2, flags: str | tuple[str, ...] = (ALLOC, PUB),
-        ev: str | None = None) -> Operand:
+        align: int = 2, flags: str | tuple[str, ...] = (ALLOC, PUB)) -> Operand:
     """Publication/export GPR operand."""
     return _operand(role, (F_GPR,), max_idx, widths=widths, align=align,
-                    flags=flags, ev=ev)
+                    flags=flags)
 
 
-def implicit(role: str, *, widths: str | tuple[str, ...] = W32,
-             ev: str | None = None) -> Operand:
+def implicit(role: str, *, widths: str | tuple[str, ...] = W32) -> Operand:
     """Implicit operand supplied by the immediately preceding instruction."""
     return _operand(role, (F_IMPLICIT,), 0xFF, widths=widths, align=1,
-                    flags=(IMPLICIT_FLAG,), min_idx=0xFF, ev=ev)
+                    flags=(IMPLICIT_FLAG,), min_idx=0xFF)
 
 
 def enc(
@@ -261,7 +246,6 @@ def enc(
     *,
     enum_name: str | None = None,
     allocator_safe: bool = True,
-    ev: str = HW,
     dep: str = DEP_NONE,
     retains: bool = False,
     fixed_slot: int = 0,
@@ -277,20 +261,7 @@ def enc(
     cmp_lit: bool = False,
 ) -> Encoding:
     """Construct an Apple9 encoding descriptor with sensible defaults."""
-    resolved_ops = tuple(
-        Operand(
-            role=op.role,
-            files=op.files,
-            widths=op.widths,
-            min_index=op.min_index,
-            max_index=op.max_index,
-            uniform_max_index=op.uniform_max_index,
-            alignment_halves=op.alignment_halves,
-            flags=op.flags,
-            evidence=ev if op.evidence is None else op.evidence,
-        )
-        for op in operands
-    )
+    resolved_ops = tuple(operands)
     uniform_src_mask = 0
     immediate_src_mask = 0
     for op in resolved_ops:
@@ -306,7 +277,6 @@ def enc(
         length=length,
         operands=resolved_ops,
         allocator_safe=allocator_safe,
-        evidence=ev,
         dependency_layout=dep,
         dependency_retains_sources=retains,
         fixed_producer_slot=fixed_slot,
@@ -530,18 +500,18 @@ ENCODINGS: tuple[Encoding, ...] = (
     enc("texture_volume_params", 16, [gpr(DST, 31, align=8), *src_gprs(4)]),
     enc("texture_lod", 14, [gpr(DST), gpr(SRC0, 31, align=8), *gprs(SRC1, SRC2, SRC3, max_idx=31)]),
     enc("texture_grad_params", 24, [gpr(DST, 31, align=8), *src_gprs(6)]),
-    enc("texture_grad_array_params", 32, [gpr(DST, 31, align=8), *src_gprs(8)], ev=BYTE_DIFF),
-    enc("texture_grad_volume_params", 36, [gpr(DST, 31, align=8), *src_gprs(9)], ev=BYTE_DIFF),
-    enc("texture_grad_volume_min_lod_params", 40, [gpr(DST, 31, align=8), *src_gprs(10)], ev=BYTE_DIFF),
+    enc("texture_grad_array_params", 32, [gpr(DST, 31, align=8), *src_gprs(8)]),
+    enc("texture_grad_volume_params", 36, [gpr(DST, 31, align=8), *src_gprs(9)]),
+    enc("texture_grad_volume_min_lod_params", 40, [gpr(DST, 31, align=8), *src_gprs(10)]),
     enc("texture_grad", 14, [gpr(DST), gpr(SRC0, 31, align=8)]),
     enc("texture_sample", 14, [gpr(DST), gpr(SRC0, 31, align=4), gpr(SRC1, 31)]),
 
     # Interpolation, varying/depth/coverage exports, and tilebuffer ops.
     # Sample-index input is overwritten; live values require a disposable copy.
     enc("interpolation_position", 8,
-        [gpr(DST), gpr(SRC0, align=4, flags=_ALLOC_CLOB, ev=HW)],
-        ev=BYTE_DIFF, dep=DEP_MASK_12_17),
-    enc("iter_coord", 10, [gpr(DST), gpr(SRC0, align=1)], ev=BYTE_DIFF),
+        [gpr(DST), gpr(SRC0, align=4, flags=_ALLOC_CLOB)],
+        dep=DEP_MASK_12_17),
+    enc("iter_coord", 10, [gpr(DST), gpr(SRC0, align=1)]),
     enc("iter", 10, [gpr(DST)]),
     enc("iter_flat", 6, [gpr(DST, 93)]),
     enc("vary_store", 8, [pub(SRC0)], dep=DEP_MASK_12_17),
@@ -554,8 +524,8 @@ ENCODINGS: tuple[Encoding, ...] = (
     enc("tile_access", 6, prior=True, exempt=(EXEMPT_PUB, EXEMPT_MEM, EXEMPT_TEX)),
     enc("tile_load", 12, [gpr(DST)]),
     enc("tile_store", 12, [gpr(SRC0)], dep=DEP_MASK_12_17),
-    enc("tile_load_mask", 12, gprs(DST, SRC0), ev=BYTE_DIFF),
-    enc("tile_store_mask", 12, gprs(SRC0, SRC1), ev=BYTE_DIFF, dep=DEP_MASK_12_17),
+    enc("tile_load_mask", 12, gprs(DST, SRC0)),
+    enc("tile_store_mask", 12, gprs(SRC0, SRC1), dep=DEP_MASK_12_17),
     enc("tile_fence", 6, prior=True),
 
     # Device memory and uniform-to-GPR moves.
@@ -563,14 +533,14 @@ ENCODINGS: tuple[Encoding, ...] = (
         dep=DEP_MASK_12_17, retains=True),
     enc("device_load_indirect", 14,
         [gpr(DST, widths=W16_32_64, align=1), gpr(INDEX),
-         gpr(SRC1, 94, ev=BYTE_DIFF), gpr(SRC2, ev=BYTE_DIFF)],
+         gpr(SRC1, 94), gpr(SRC2)],
         dep=DEP_MASK_12_17, retains=True),
     # Pointer-pair load without an index operand (pair + byte displacement).
     enc("device_load_pointer", 14,
-        [gpr(DST, widths=W16_32_64, align=1, ev=HW), gpr(SRC1, 94), gpr(SRC2)],
-        ev=BYTE_DIFF, dep=DEP_MASK_12_17, retains=True),
+        [gpr(DST, widths=W16_32_64, align=1), gpr(SRC1, 94), gpr(SRC2)],
+        dep=DEP_MASK_12_17, retains=True),
     # Four-byte uniform-to-GPR move; destination field reaches r63.
-    enc("uniform_move", 4, [gpr(DST, 63, flags=_ALLOC_SCAT)], ev=BYTE_DIFF,
+    enc("uniform_move", 4, [gpr(DST, 63, flags=_ALLOC_SCAT)],
         dep=DEP_IDX_29_31),
     enc("device_store", 14, [gpr(INDEX), gpr(STORE_DATA, widths=W16_32_64, align=1)],
         dep=DEP_MASK_12_17, retains=True),
@@ -582,7 +552,7 @@ ENCODINGS: tuple[Encoding, ...] = (
         dep=DEP_MASK_12_17, retains=True),
 
     # Subgroup ops and cooperative matrix (MMA).
-    enc("subgroup_ballot", 10, gprs(DST, SRC0), ev=BYTE_DIFF,
+    enc("subgroup_ballot", 10, gprs(DST, SRC0),
         dep=DEP_MASK_12_17, retains=True),
     enc("subgroup_reduce", 8, gprs(DST, SRC0), dep=DEP_MASK_12_17, retains=True),
     enc("subgroup_shuffle", 10, [gpr(DST), gpr(SRC0), gpr_imm(SRC1)],
@@ -604,7 +574,7 @@ ENCODINGS: tuple[Encoding, ...] = (
     # Synchronization, threadgroup/local/private/spill memory, and waits.
     # Barriers and device fences may issue with memory loads/atomics outstanding.
     enc("workgroup_barrier", 6, prior=True, exempt=EXEMPT_MEM),
-    enc("device_fence", 6, ev=BYTE_DIFF, prior=True, exempt=EXEMPT_MEM),
+    enc("device_fence", 6, prior=True, exempt=EXEMPT_MEM),
     enc("halt", 4, prior=True),
     enc("shared_load", 14, gprs(DST, SRC0), dep=DEP_MASK_12_17, retains=True),
     enc("shared_atomic", 12, [gpr(DST), *gprs(ATOMIC_DATA, INDEX)],
@@ -628,15 +598,15 @@ ENCODINGS: tuple[Encoding, ...] = (
     enc("float_special_uniform", 10, [gpr(DST), reg_src(SRC0)], dep=DEP_MASK_12_17, retains=True),
     # T8132 r6: implicit producer completing on slot 1 (or alternate slot 2); clobbers src0 halfword.
     enc("mesh_control", 6,
-        [gpr(SRC0, widths=W16, flags=_ALLOC_CLOB, ev=HW), gpr(SRC1, widths=W16, ev=HW)],
-        ev=BYTE_DIFF, dep=DEP_MASK_12_17, fixed_slot=1, fixed_alt=0x02,
+        [gpr(SRC0, widths=W16, flags=_ALLOC_CLOB), gpr(SRC1, widths=W16)],
+        dep=DEP_MASK_12_17, fixed_slot=1, fixed_alt=0x02,
         half_srcs=0x3, half_hi=0x3),
     enc("mesh_submit_scalar", 6,
-        [gpr(SRC0, 94, flags=_ALLOC_CLOB), gpr(SRC1, flags=_ALLOC_CLOB, ev=HW)],
-        ev=BYTE_DIFF, dep=DEP_MASK_12_17, prior=True),
+        [gpr(SRC0, 94, flags=_ALLOC_CLOB), gpr(SRC1, flags=_ALLOC_CLOB)],
+        dep=DEP_MASK_12_17, prior=True),
     enc("mesh_submit_channel", 6,
         [gpr(SRC0, 94, flags=_ALLOC_CLOB), gpr(SRC1, flags=_ALLOC_CLOB)],
-        ev=BYTE_DIFF, dep=DEP_MASK_12_17, prior=True),
+        dep=DEP_MASK_12_17, prior=True),
     enc("object_call", 10, prior=True),
     enc("object_return", 4, prior=True),
     enc("object_resume", 6, prior=True),
@@ -670,8 +640,6 @@ def validate_encodings(encodings: tuple[Encoding, ...]) -> None:
             raise ValueError(f"{e.name}: invalid length {e.length}")
         if len(e.operands) > MAX_ENCODING_OPERANDS:
             raise ValueError(f"{e.name}: {len(e.operands)} operands exceeds max {MAX_ENCODING_OPERANDS}")
-        if e.evidence not in VALID_EVIDENCE:
-            raise ValueError(f"{e.name}: invalid evidence {e.evidence!r}")
         if e.dependency_layout not in VALID_DEPS:
             raise ValueError(f"{e.name}: invalid dependency_layout {e.dependency_layout!r}")
         if e.dependency_retains_sources and e.dependency_layout == DEP_NONE:
@@ -723,8 +691,6 @@ def validate_encodings(encodings: tuple[Encoding, ...]) -> None:
                 raise ValueError(f"{e.name}[{idx}]: invalid widths {op.widths!r}")
             if len(op.flags) != len(set(op.flags)) or any(fl not in VALID_FLAGS for fl in op.flags):
                 raise ValueError(f"{e.name}[{idx}]: invalid flags {op.flags!r}")
-            if op.evidence not in VALID_EVIDENCE:
-                raise ValueError(f"{e.name}[{idx}]: invalid evidence {op.evidence!r}")
             if op.alignment_halves not in (1, 2, 4, 8, 16):
                 raise ValueError(f"{e.name}[{idx}]: invalid alignment_halves {op.alignment_halves}")
             if not (0 <= op.min_index <= op.max_index <= 0xFF):
@@ -799,7 +765,6 @@ def _render_operand(op: Operand) -> str:
     fields.append(f".alignment_halves = {op.alignment_halves}")
     if op.flags:
         fields.append(f".flags = {_or_expr(op.flags)}")
-    fields.append(f".evidence = {op.evidence}")
     return "{ " + ", ".join(fields) + " }"
 
 
@@ -843,7 +808,6 @@ def render_source(encodings: tuple[Encoding, ...]) -> str:
             lines.append(f"      .operand_count = {len(e.operands)},")
         if e.allocator_safe:
             lines.append("      .allocator_safe = true,")
-        lines.append(f"      .evidence = {e.evidence},")
         if e.dependency_layout != DEP_NONE:
             lines.append(f"      .dependency_layout = {e.dependency_layout},")
         if e.dependency_retains_sources:

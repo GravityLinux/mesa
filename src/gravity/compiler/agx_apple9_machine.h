@@ -23,12 +23,6 @@ extern "C" {
 #define AGX_APPLE9_FILL_WORD_COUNT 1024
 #define AGX_APPLE9_SAVE_WORD_COUNT 2048
 
-enum agx_apple9_evidence {
-   AGX_APPLE9_EVIDENCE_UNRESOLVED = 0,
-   AGX_APPLE9_EVIDENCE_BYTE_DIFF,
-   AGX_APPLE9_EVIDENCE_HARDWARE,
-};
-
 enum agx_apple9_register_file {
    AGX_APPLE9_FILE_NONE = 0,
    AGX_APPLE9_FILE_GPR = 1 << 0,
@@ -100,7 +94,6 @@ struct agx_apple9_operand_constraint {
    /* Alignment in 16-bit allocation units. */
    uint8_t alignment_halves;
    uint8_t flags;
-   enum agx_apple9_evidence evidence;
 };
 
 /*
@@ -314,7 +307,6 @@ struct agx_apple9_encoding_info {
    uint8_t length;
    uint8_t operand_count;
    bool allocator_safe;
-   enum agx_apple9_evidence evidence;
    enum agx_apple9_dependency_layout dependency_layout;
 
    /* A consumer that waits through its dependency field may keep the
