@@ -6,7 +6,7 @@ libgravity_compiler_files = files(
   'agx_compile.c',
   'agx_apple9_ir.c',
   'agx_apple9_opt.c',
-  'agx_apple9_ra.c',
+  'apple9_ra_scoreboard.c',
   'apple9_ra_liveness.c',
   'apple9_ra_sched.c',
   'apple9_ra_pcopy.c',

@@ -226,7 +226,7 @@ TEST_F(Apple9Optimization, UniformAndImmediateOperandsLeaveOnlyGprUses)
    nir_builder nir = nir_builder_init_simple_shader(
       MESA_SHADER_COMPUTE, &apple9_nir_options, "inline_sources");
    ASSERT_TRUE(agx_apple9_allocate_publications(&p, &reason)) << reason;
-   ASSERT_TRUE(agx_apple9_allocate_shared(&p, nir.shader, &reason)) << reason;
+   ASSERT_TRUE(agx_apple9_allocate_shared(&p, &reason)) << reason;
    ASSERT_TRUE(agx_apple9_validate_vir_allocation(&p, &reason)) << reason;
    ralloc_free(nir.shader);
 }
@@ -279,7 +279,7 @@ TEST_F(Apple9Optimization, SelectUniformOperandsDoNotOccupyGprs)
    const char *reason = nullptr;
    nir_builder nir = nir_builder_init_simple_shader(
       MESA_SHADER_COMPUTE, &apple9_nir_options, "select_uniform_sources");
-   ASSERT_TRUE(agx_apple9_allocate_shared(&p, nir.shader, &reason)) << reason;
+   ASSERT_TRUE(agx_apple9_allocate_shared(&p, &reason)) << reason;
    ASSERT_TRUE(agx_apple9_validate_vir_allocation(&p, &reason)) << reason;
    ralloc_free(nir.shader);
 }
@@ -1038,7 +1038,7 @@ TEST(Apple9Compiler, IntegerPreambleStoresFuseWithoutAllocatingUniformGprs)
       auto b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
          &apple9_nir_options, "uniform_destination");
       const char *reason = nullptr;
-      ASSERT_TRUE(agx_apple9_allocate_shared(&p, b.shader, &reason)) << (reason ?: "");
+      ASSERT_TRUE(agx_apple9_allocate_shared(&p, &reason)) << (reason ?: "");
       for (unsigned i = 0; i < p.instruction_count; ++i) {
          auto *I = a9_test_instr(&p, i);
          if (I->op != AGX_APPLE9_VIR_STORE_UNIFORM) continue;

@@ -176,7 +176,7 @@ check_live_values(unsigned pressure, unsigned calls, std::set<unsigned> &lanes)
    ASSERT_TRUE(agx_apple9_vir_emit_side_effect(&p, AGX_APPLE9_VIR_HALT, nullptr, 0, 0));
    const char *reason = nullptr;
    ASSERT_TRUE(agx_apple9_optimize_vir(&p));
-   ASSERT_TRUE(agx_apple9_allocate_shared(&p, b.shader, &reason)) << reason;
+   ASSERT_TRUE(agx_apple9_allocate_shared(&p, &reason)) << reason;
    ASSERT_EQ(p.scratch_size, 0u);
    ASSERT_TRUE(agx_apple9_layout_object_calls(&p, &reason)) << reason;
 

@@ -308,7 +308,7 @@ TEST(Apple9MeshIR, AllocationPreservesReadClearAndTupleInputsUsedLater)
                ASSERT_TRUE(agx_apple9_vir_emit_side_effect(
                   &p, AGX_APPLE9_VIR_STORE_UNIFORM, &values[i], 1, i));
             const char *reason = nullptr;
-            ASSERT_TRUE(agx_apple9_allocate_shared(&p, b.shader, &reason))
+            ASSERT_TRUE(agx_apple9_allocate_shared(&p, &reason))
                << reason;
 
             auto input = [&](unsigned i) -> uint32_t {
@@ -428,7 +428,7 @@ TEST(Apple9MeshIR, CountOnlyProducerSurvivesAndDrainsInputs)
    auto auxiliary = agx_apple9_vir_emit_device_load(&p, 1, zero, &load);
    ASSERT_TRUE(a9_mesh_control(&p, count, auxiliary, true));
    const char *reason = nullptr;
-   ASSERT_TRUE(agx_apple9_allocate_shared(&p, b.shader, &reason)) << reason;
+   ASSERT_TRUE(agx_apple9_allocate_shared(&p, &reason)) << reason;
    unsigned controls = 0, pending = 0;
    for (unsigned i = 0; i < p.instruction_count; ++i) {
       const auto *I = a9_test_instr(&p, i);
@@ -488,7 +488,7 @@ TEST(Apple9MeshIR, SubmitsDrainIndependentProducers)
                &p, AGX_APPLE9_VIR_STORE_UNIFORM,
                &values[i], 1, i));
          const char *reason = nullptr;
-         ASSERT_TRUE(agx_apple9_allocate_shared(&p, b.shader, &reason)) << reason;
+         ASSERT_TRUE(agx_apple9_allocate_shared(&p, &reason)) << reason;
          unsigned pending = 0, issued = 0, waited = 0, submits = 0;
          for (unsigned i = 0; i < p.instruction_count; ++i) {
             const auto *I = a9_test_instr(&p, i);
@@ -566,7 +566,7 @@ TEST(Apple9MeshIR, ConsumedLoadDoesNotCreateASubmitWait)
          &p, AGX_APPLE9_VIR_STORE_UNIFORM,
          &loaded, 1, 0));
       const char *reason = nullptr;
-      ASSERT_TRUE(agx_apple9_allocate_shared(&p, b.shader, &reason)) << reason;
+      ASSERT_TRUE(agx_apple9_allocate_shared(&p, &reason)) << reason;
       unsigned slot = 0, handoffs = 0, submits = 0;
       for (unsigned i = 0; i < p.instruction_count; ++i) {
          const auto *I = a9_test_instr(&p, i);
@@ -732,7 +732,7 @@ protected:
    void allocate(const std::vector<unsigned> &expected_waits)
    {
       const char *reason = nullptr;
-      ASSERT_TRUE(agx_apple9_allocate_shared(&p, b.shader, &reason)) << reason;
+      ASSERT_TRUE(agx_apple9_allocate_shared(&p, &reason)) << reason;
       unsigned waits = 0;
       for (unsigned i = 0; i < p.instruction_count; ++i) {
          const auto *I = a9_test_instr(&p, i);
@@ -783,7 +783,7 @@ protected:
       const char *reason = nullptr;
       EXPECT_FALSE(agx_apple9_validate_vir_allocation(&p, &reason));
       EXPECT_STREQ(reason, expected);
-      EXPECT_FALSE(agx_apple9_allocate_shared(&p, b.shader, &reason));
+      EXPECT_FALSE(agx_apple9_allocate_shared(&p, &reason));
       EXPECT_STREQ(reason, expected);
       EXPECT_FALSE(p.dependencies_finalized);
    }
@@ -1246,7 +1246,7 @@ TEST(Apple9MeshIR, AuxiliaryClassRetainsLiveValueAndDetectsClobberMutation)
    ASSERT_TRUE(agx_apple9_vir_emit_side_effect(
       &p, AGX_APPLE9_VIR_STORE_UNIFORM, &v, 1, 0));
    const char *reason = nullptr;
-   ASSERT_TRUE(agx_apple9_allocate_shared(&p, b.shader, &reason)) << reason;
+   ASSERT_TRUE(agx_apple9_allocate_shared(&p, &reason)) << reason;
    ASSERT_TRUE(agx_apple9_validate_vir_allocation(&p, &reason)) << reason;
 
    /* Evaluate the actual allocated instructions twice. Only the second run

@@ -9920,13 +9920,13 @@ TEST(Apple9Packer, ImageWriteDataTypeSelectsFloatOrInteger)
 
 TEST(Apple9Allocator, PublicationsDoNotOccupyGprs)
 {
-   for (unsigned count : {1u, 36u, 64u, 65u, 96u, 128u, 129u, 255u, 256u}) {
+   for (unsigned count : {1u, 36u, 64u, 65u, 96u, 128u, 129u, 255u, 256u, 257u}) {
       agx_apple9_vir_program program;
       agx_apple9_vir_init(&program);
-      uint32_t publications[256];
-      uint32_t ordinary[256];
-      agx_apple9_vir_instr *pub_ins[256];
-      agx_apple9_vir_instr *ord_ins[256];
+      uint32_t publications[257];
+      uint32_t ordinary[257];
+      agx_apple9_vir_instr *pub_ins[257];
+      agx_apple9_vir_instr *ord_ins[257];
       for (unsigned i = 0; i < count; ++i) {
          ordinary[i] = agx_apple9_vir_emit(
             &program, AGX_APPLE9_VIR_IMM,
@@ -11711,7 +11711,7 @@ TEST(Apple9Allocator, VaryingStoresWaitForPublicationCompletion)
             &publication, 1, i));
       }
       const char *reason = nullptr;
-      ASSERT_TRUE(agx_apple9_allocate_shared(&p, nir.shader, &reason)) << reason;
+      ASSERT_TRUE(agx_apple9_allocate_shared(&p, &reason)) << reason;
       unsigned producer_slot = 0, stores = 0;
       for (unsigned i = 0; i < p.instruction_count; ++i) {
          const auto *ins = a9_test_instr(&p, i);
@@ -12246,7 +12246,7 @@ TEST(Apple9Spilling, VectorSpillsPreserveEveryComponent)
                &p, 1, imm(i), data, components, 32));
          }
          const char *reason = nullptr;
-         ASSERT_TRUE(agx_apple9_allocate_shared(&p, b.shader, &reason)) << reason;
+         ASSERT_TRUE(agx_apple9_allocate_shared(&p, &reason)) << reason;
          if (words > 32 || forced)
             ASSERT_GT(p.scratch_size, words > 1024 ? 4096u : 0u);
          else
@@ -12367,7 +12367,7 @@ TEST(Apple9Spilling, ReturningAtomicKeepsFrameHeadAndPublishesItsSlot)
                                                       1, 32));
       }
       const char *reason = nullptr;
-      ASSERT_TRUE(agx_apple9_allocate_shared(&p, b.shader, &reason)) << reason;
+      ASSERT_TRUE(agx_apple9_allocate_shared(&p, &reason)) << reason;
       unsigned atomics = 0, frame_accesses = 0, atomic_slot = 0;
       for (unsigned i = 0; i < p.instruction_count; ++i) {
          const auto *ins = a9_test_instr(&p, i);
@@ -12506,7 +12506,7 @@ TEST(Apple9Allocator, SharedPublicationsCoverFullNamespace)
       ASSERT_TRUE(agx_apple9_vir_emit_side_effect(&p,
          AGX_APPLE9_VIR_VARY_STORE, &value, 1, 0));
    const char *reason = nullptr;
-   ASSERT_TRUE(agx_apple9_allocate_shared(&p, nir.shader, &reason)) << reason;
+   ASSERT_TRUE(agx_apple9_allocate_shared(&p, &reason)) << reason;
    EXPECT_EQ(p.publication_count, AGX_APPLE9_ALLOCATABLE_PUBLICATION_COUNT);
    bool seen[AGX_APPLE9_ALLOCATABLE_PUBLICATION_COUNT] = {};
    for (unsigned i = 0; i < p.instruction_count; ++i) {
@@ -12792,7 +12792,7 @@ TEST(Apple9Allocator, SharedLoadHandoffRetainsValuesAndCompletesVectorSiblings)
          for (unsigned c = 1; c < components; ++c)
             output(load + c, c + 1);
          const char *reason = nullptr;
-         ASSERT_TRUE(agx_apple9_allocate_shared(&p, nir.shader, &reason)) << reason;
+         ASSERT_TRUE(agx_apple9_allocate_shared(&p, &reason)) << reason;
          unsigned load_slot = 0, consumer_uses = 0;
          for (unsigned i = 0; i < p.instruction_count; ++i) {
             const auto *ins = a9_test_instr(&p, i);
@@ -12897,7 +12897,7 @@ TEST_F(Apple9Completion, FullScoreboardJoinsTheLastNeededSlot)
    for (unsigned i = 0; i < ARRAY_SIZE(values); ++i)
       output(values[i], i);
    const char *reason = nullptr;
-   ASSERT_TRUE(agx_apple9_allocate_shared(&p, b.shader, &reason)) << reason;
+   ASSERT_TRUE(agx_apple9_allocate_shared(&p, &reason)) << reason;
 
    unsigned loads = 0;
    unsigned first_slots[6] = {};
@@ -12929,7 +12929,7 @@ TEST_F(Apple9Completion, LoadsWithOneConsumerShareASlot)
    output(ab, 0);
    output(c, 1);
    const char *reason = nullptr;
-   ASSERT_TRUE(agx_apple9_allocate_shared(&p, b.shader, &reason)) << reason;
+   ASSERT_TRUE(agx_apple9_allocate_shared(&p, &reason)) << reason;
    unsigned slots[3] = {}, loads = 0;
    for (unsigned i = 0; i < p.instruction_count; ++i) {
       const auto *ins = a9_test_instr(&p, i);
@@ -12969,7 +12969,7 @@ TEST_F(Apple9Completion, FencesAndBarriersLeaveLoadsPending)
                                                  nullptr, 0, c.immediate));
       output(value, 0);
       const char *reason = nullptr;
-      ASSERT_TRUE(agx_apple9_allocate_shared(&p, b.shader, &reason)) << reason;
+      ASSERT_TRUE(agx_apple9_allocate_shared(&p, &reason)) << reason;
       unsigned waits = 0, slot = 0;
       bool seen = false, folded = false;
       for (unsigned i = 0; i < p.instruction_count; ++i) {
@@ -13001,7 +13001,7 @@ TEST_F(Apple9Completion, BarriersRetirePendingTextureReads)
    ASSERT_TRUE(agx_apple9_vir_emit_side_effect(&p, AGX_APPLE9_VIR_WORKGROUP_BARRIER, nullptr, 0, 0));
    output(texel, 0);
    const char *reason = nullptr;
-   ASSERT_TRUE(agx_apple9_allocate_shared(&p, b.shader, &reason)) << reason;
+   ASSERT_TRUE(agx_apple9_allocate_shared(&p, &reason)) << reason;
    bool waited = false;
    for (unsigned i = 0; i < p.instruction_count; ++i) {
       waited |= a9_test_instr(&p, i)->op == AGX_APPLE9_VIR_WAIT;
@@ -13028,7 +13028,7 @@ TEST_F(Apple9Completion, LoadsAfterAFenceWaitForEarlierLoads)
       output(payload, 0);
       output(guard, 1);
       const char *reason = nullptr;
-      ASSERT_TRUE(agx_apple9_allocate_shared(&p, b.shader, &reason)) << reason;
+      ASSERT_TRUE(agx_apple9_allocate_shared(&p, &reason)) << reason;
       unsigned loads = 0, guard_slot = 0;
       bool ordered = false;
       for (unsigned i = 0; i < p.instruction_count; ++i) {
@@ -13071,7 +13071,7 @@ TEST_F(Apple9Completion, BarriersRetireFixedProducers)
    ASSERT_TRUE(agx_apple9_vir_emit_side_effect(&p, AGX_APPLE9_VIR_WORKGROUP_BARRIER, nullptr, 0, 0));
    output(value, 0);
    const char *reason = nullptr;
-   ASSERT_TRUE(agx_apple9_allocate_shared(&p, b.shader, &reason)) << reason;
+   ASSERT_TRUE(agx_apple9_allocate_shared(&p, &reason)) << reason;
    bool waited = false;
    for (unsigned i = 0; i < p.instruction_count; ++i) {
       waited |= a9_test_instr(&p, i)->op == AGX_APPLE9_VIR_WAIT;
@@ -13103,7 +13103,7 @@ TEST_F(Apple9Completion, MinMaxFoldsAndRetainsAPendingLoad)
    auto y = agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_IADD, sum, 2, 0);
    output(y, 0);
    const char *reason = nullptr;
-   ASSERT_TRUE(agx_apple9_allocate_shared(&p, b.shader, &reason)) << reason;
+   ASSERT_TRUE(agx_apple9_allocate_shared(&p, &reason)) << reason;
    unsigned slot = 0;
    bool folded = false;
    for (unsigned i = 0; i < p.instruction_count; ++i) {
@@ -13161,7 +13161,7 @@ TEST(Apple9CompletionArms, IfElseAlternativesShareASlot)
    auto s = agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_IADD, sum, 2, 0);
    ASSERT_TRUE(agx_apple9_vir_emit_side_effect(&p, AGX_APPLE9_VIR_STORE_UNIFORM, &s, 1, 0));
    const char *reason = nullptr;
-   ASSERT_TRUE(agx_apple9_allocate_shared(&p, b.shader, &reason)) << reason;
+   ASSERT_TRUE(agx_apple9_allocate_shared(&p, &reason)) << reason;
    unsigned slots[2] = {}, loads = 0, waits = 0, folded = 0;
    for (unsigned i = 0; i < p.instruction_count; ++i) {
       const auto *ins = a9_test_instr(&p, i);
@@ -13219,7 +13219,7 @@ TEST(Apple9CompletionArms, ElseAluWriteOverPendingThenLoadWaits)
    agx_apple9_block_begin(&p, blocks[3]);
    ASSERT_TRUE(agx_apple9_vir_emit_side_effect(&p, AGX_APPLE9_VIR_STORE_UNIFORM, &merged, 1, 0));
    const char *reason = nullptr;
-   ASSERT_TRUE(agx_apple9_allocate_shared(&p, b.shader, &reason)) << reason;
+   ASSERT_TRUE(agx_apple9_allocate_shared(&p, &reason)) << reason;
    unsigned load_reg = ~0u, slot = 0;
    bool in_else = false, wrote_same = false, waited = false;
    for (unsigned i = 0; i < p.instruction_count; ++i) {
@@ -13268,7 +13268,7 @@ TEST_F(Apple9Completion, PointerTupleRetiresAtRetainedAddressUse)
    output(first, 0);
    output(second, 1);
    const char *reason = nullptr;
-   ASSERT_TRUE(agx_apple9_allocate_shared(&p, b.shader, &reason)) << reason;
+   ASSERT_TRUE(agx_apple9_allocate_shared(&p, &reason)) << reason;
    unsigned pointers = 0, slot = 0;
    for (unsigned i = 0; i < p.instruction_count; ++i) {
       const auto *ins = a9_test_instr(&p, i);
@@ -13305,7 +13305,7 @@ TEST_F(Apple9Completion, IndexCompletionDoesNotPreventLaterOrdinaryUse)
    output(value, 0);
    output(index, 1);
    const char *reason = nullptr;
-   ASSERT_TRUE(agx_apple9_allocate_shared(&p, b.shader, &reason)) << reason;
+   ASSERT_TRUE(agx_apple9_allocate_shared(&p, &reason)) << reason;
    unsigned slot = 0, loads = 0;
    for (unsigned i = 0; i < p.instruction_count; ++i) {
       const auto *ins = a9_test_instr(&p, i);
@@ -13344,7 +13344,7 @@ TEST_F(Apple9Completion, AsyncSystemReadsAvoidSlotConflictsAndFoldRealUses)
    output(a, 2);
    output(occupied, 3);
    const char *reason = nullptr;
-   ASSERT_TRUE(agx_apple9_allocate_shared(&p, b.shader, &reason)) << reason;
+   ASSERT_TRUE(agx_apple9_allocate_shared(&p, &reason)) << reason;
    unsigned reads = 0, consumers = 0;
    for (unsigned i = 0; i < p.instruction_count; ++i) {
       const auto *ins = a9_test_instr(&p, i);
@@ -13388,7 +13388,7 @@ TEST_F(Apple9Completion, TextureNonleadingHandoffRetainsTupleForLaterReads)
    output(sample + 1, 3);
    output(sample + 3, 4);
    const char *reason = nullptr;
-   ASSERT_TRUE(agx_apple9_allocate_shared(&p, b.shader, &reason)) << reason;
+   ASSERT_TRUE(agx_apple9_allocate_shared(&p, &reason)) << reason;
    unsigned samples = 0, first_uses = 0, later_uses = 0;
    for (unsigned i = 0; i < p.instruction_count; ++i) {
       const auto *ins = a9_test_instr(&p, i);
@@ -13552,7 +13552,7 @@ TEST_F(Apple9Completion, IndependentTexturesWaitAtUse)
       output(samples[i] + 3, i + 4);
    }
    const char *reason = nullptr;
-   ASSERT_TRUE(agx_apple9_allocate_shared(&p, b.shader, &reason)) << reason;
+   ASSERT_TRUE(agx_apple9_allocate_shared(&p, &reason)) << reason;
    unsigned issued = 0, waited = 0, active = 0;
    for (unsigned i = 0; i < p.instruction_count; ++i) {
       const auto *ins = a9_test_instr(&p, i);
@@ -13584,7 +13584,7 @@ TEST_F(Apple9Completion, DependentTextureWaitsBeforeCoordinatePublication)
    output(second, 0);
    output(first + 3, 1);
    const char *reason = nullptr;
-   ASSERT_TRUE(agx_apple9_allocate_shared(&p, b.shader, &reason)) << reason;
+   ASSERT_TRUE(agx_apple9_allocate_shared(&p, &reason)) << reason;
    unsigned samples = 0, waits = 0;
    for (unsigned i = 0; i < p.instruction_count; ++i) {
       const auto *ins = a9_test_instr(&p, i);
@@ -13614,7 +13614,7 @@ TEST_F(Apple9Completion, ImageStoresConsumeTheirCoordinateAndDataPublications)
       x = agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_IADD, src, 2, 0);
    }
    const char *reason = nullptr;
-   ASSERT_TRUE(agx_apple9_allocate_shared(&p, b.shader, &reason)) << reason;
+   ASSERT_TRUE(agx_apple9_allocate_shared(&p, &reason)) << reason;
 
    /* Publications are not GPR SSA operands in the shared scheduler. Check
     * the actual allocated instruction order, including slot reuse. */
@@ -13661,7 +13661,7 @@ TEST_F(Apple9Completion, BlockImageStoresConsumeTheirCoordinatePublications)
       x = agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_IADD, add, 2, 0);
    }
    const char *reason = nullptr;
-   ASSERT_TRUE(agx_apple9_allocate_shared(&p, b.shader, &reason)) << reason;
+   ASSERT_TRUE(agx_apple9_allocate_shared(&p, &reason)) << reason;
 
    bool published[AGX_APPLE9_PUBLICATION_COUNT] = {};
    unsigned stores = 0, fences = 0;
@@ -13709,7 +13709,7 @@ TEST_F(Apple9Completion, TexturesShareTagsWithMemoryAndJoinOnExhaustion)
    for (unsigned i = 0; i < 5; ++i)
       output(values[i], i + 2);
    const char *reason = nullptr;
-   ASSERT_TRUE(agx_apple9_allocate_shared(&p, b.shader, &reason)) << reason;
+   ASSERT_TRUE(agx_apple9_allocate_shared(&p, &reason)) << reason;
    /* Samples and loads count on shared slots; an export never joins one. */
    unsigned count[7] = {}, samples = 0, waits = 0;
    bool exported[7] = {};
@@ -14670,7 +14670,7 @@ TEST_F(Apple9Completion, UniformWritePreservesSourcesUsedLater)
    output(input, 0);
    output(input + 3, 1);
    const char *reason = nullptr;
-   ASSERT_TRUE(agx_apple9_allocate_shared(&p, b.shader, &reason)) << reason;
+   ASSERT_TRUE(agx_apple9_allocate_shared(&p, &reason)) << reason;
    unsigned writes = 0;
    bool had_load = false, completed = false;
    for (unsigned i = 0; i < p.instruction_count; ++i) {
@@ -19205,7 +19205,7 @@ TEST(Apple9Vir, MmaSharedRaAllocation)
    ASSERT_TRUE(agx_apple9_vir_emit_device_store(&program, 0, idx, &out_v, 1, 32));
 
    const char *reason = nullptr;
-   ASSERT_TRUE(agx_apple9_allocate_shared(&program, nir.shader, &reason))
+   ASSERT_TRUE(agx_apple9_allocate_shared(&program, &reason))
       << (reason ? reason : "");
 
    unsigned mma_count = 0;
@@ -19286,7 +19286,7 @@ TEST(Apple9Vir, MmaSharedRaForcedSpill)
    ASSERT_TRUE(agx_apple9_vir_emit_device_store(&program, 0, out_idx, &acc, 1, 32));
 
    const char *reason = nullptr;
-   ASSERT_TRUE(agx_apple9_allocate_shared(&program, nir.shader, &reason))
+   ASSERT_TRUE(agx_apple9_allocate_shared(&program, &reason))
       << (reason ? reason : "");
    EXPECT_GT(program.scratch_size, 0u);
 
@@ -23513,7 +23513,7 @@ TEST(Apple9IsaUncap, WaveR2Commit1TextureImageBlockTilePubUncaps)
       ASSERT_NE(out, AGX_APPLE9_VREG_INVALID);
       ASSERT_TRUE(agx_apple9_vir_emit_device_store(&p, 0, u, &out, 1, 32));
 
-      ASSERT_TRUE(agx_apple9_allocate_shared(&p, b.shader, &reason)) << (reason ?: "");
+      ASSERT_TRUE(agx_apple9_allocate_shared(&p, &reason)) << (reason ?: "");
       ASSERT_TRUE(agx_apple9_validate_vir_allocation(&p, &reason)) << (reason ?: "");
       bool saw_odd_1d = false, saw_fetch0_align2 = false;
       unsigned pub_mov_count = 0;
@@ -23626,7 +23626,7 @@ TEST(Apple9IsaUncap, WaveR2Commit1TextureImageBlockTilePubUncaps)
          ASSERT_NE(t64, AGX_APPLE9_VREG_INVALID);
          ASSERT_TRUE(agx_apple9_vir_emit_device_store(&p1, 1, idx, &t64, 1, 32));
 
-         ASSERT_TRUE(agx_apple9_allocate_shared(&p1, b1.shader, &reason)) << (reason ?: "");
+         ASSERT_TRUE(agx_apple9_allocate_shared(&p1, &reason)) << (reason ?: "");
          ASSERT_TRUE(agx_apple9_validate_vir_allocation(&p1, &reason)) << (reason ?: "");
          bool saw_wait = false, saw_10b_pub = false;
          agx_apple9_foreach_instr_global(&p1, _b, ins) {
@@ -23752,7 +23752,7 @@ TEST(Apple9Packer, WaveR3aFenceParamExportAndGuards)
       uint32_t idx = agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_IMM, NULL, 0, 0);
       ASSERT_TRUE(agx_apple9_vir_emit_device_store(&p, 0, idx, &loaded, 1, 32));
 
-      ASSERT_TRUE(agx_apple9_allocate_shared(&p, b.shader, &reason)) << (reason ?: "");
+      ASSERT_TRUE(agx_apple9_allocate_shared(&p, &reason)) << (reason ?: "");
       ASSERT_TRUE(agx_apple9_validate_vir_allocation(&p, &reason)) << (reason ?: "");
       int wait_pos = -1, fence_pos = -1, idx_pos = 0;
       agx_apple9_foreach_instr_global(&p, _b, ins) {
@@ -23804,7 +23804,7 @@ TEST(Apple9Packer, WaveR3aFenceParamExportAndGuards)
          acc = agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_FADD, add_s, 2, 0);
       }
       ASSERT_TRUE(agx_apple9_vir_emit_device_store(&p, 0, u, &acc, 1, 32));
-      ASSERT_TRUE(agx_apple9_allocate_shared(&p, b.shader, &reason)) << (reason ?: "");
+      ASSERT_TRUE(agx_apple9_allocate_shared(&p, &reason)) << (reason ?: "");
       ASSERT_TRUE(agx_apple9_validate_vir_allocation(&p, &reason)) << (reason ?: "");
       agx_apple9_vir_finish(&p);
       ralloc_free(b.shader);
@@ -23888,7 +23888,7 @@ TEST(Apple9Packer, WaveR3aFenceParamExportAndGuards)
       uint32_t tex = a9_emit_tex_grad(&p, gsrcs, 0, 0, 0, false, false);
       ASSERT_NE(tex, AGX_APPLE9_VREG_INVALID);
       ASSERT_TRUE(agx_apple9_vir_emit_device_store(&p, 0, g, &tex, 1, 32));
-      ASSERT_TRUE(agx_apple9_allocate_shared(&p, b.shader, &reason)) << (reason ?: "");
+      ASSERT_TRUE(agx_apple9_allocate_shared(&p, &reason)) << (reason ?: "");
       ASSERT_TRUE(agx_apple9_validate_vir_allocation(&p, &reason)) << (reason ?: "");
 
       /* Insert an illegal PUB_MOV clobbering cr(base + 4) right after TEXTURE_GRAD,
@@ -23934,7 +23934,7 @@ TEST(Apple9Packer, WaveR3aFenceParamExportAndGuards)
       uint32_t coords[3] = {c, c, c};
       ASSERT_TRUE(agx_apple9_vir_emit_block_image_store(
          &p, coords, 0, 0, false, false, false));
-      ASSERT_TRUE(agx_apple9_allocate_shared(&p, b.shader, &reason)) << (reason ?: "");
+      ASSERT_TRUE(agx_apple9_allocate_shared(&p, &reason)) << (reason ?: "");
       ASSERT_TRUE(agx_apple9_validate_vir_allocation(&p, &reason)) << (reason ?: "");
       agx_apple9_foreach_instr_global(&p, _b, ins) {
          if (ins->op == AGX_APPLE9_VIR_BLOCK_IMAGE_STORE)

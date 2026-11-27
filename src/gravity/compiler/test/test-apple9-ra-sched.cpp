@@ -1875,7 +1875,7 @@ TEST(Apple9RaSched, TextureSampleMlpRespectsGprTierAndWaveCap)
    apple9_ra_validate_error verr = {};
    EXPECT_TRUE(apple9_ra_validate_ssa(&p, &verr)) << verr.message;
 
-   ASSERT_TRUE(agx_apple9_allocate_shared(&p, nullptr, &reason))
+   ASSERT_TRUE(agx_apple9_allocate_shared(&p, &reason))
       << (reason ? reason : "");
    EXPECT_EQ(p.spill_slots, 0u);
    EXPECT_LE(p.max_phys_gpr, 18u);
@@ -1923,7 +1923,7 @@ TEST(Apple9RaSched, CollectDoesNotRetireTexturePublicationOnUnrelatedLane)
     * 7=COLLECT, 8=IADD(col[0]), 9=IADD(col[1]), 10=IADD(sum). */
    EXPECT_EQ(agx_apple9_publication_end(&p, 5), 9u);
 
-   ASSERT_TRUE(agx_apple9_allocate_shared(&p, nullptr, &reason))
+   ASSERT_TRUE(agx_apple9_allocate_shared(&p, &reason))
       << (reason ? reason : "");
    EXPECT_EQ(p.spill_slots, 0u);
    agx_apple9_vir_finish(&p);
@@ -2015,7 +2015,7 @@ TEST(Apple9RaSched, CollectDoesNotRetireTexturePublicationOnUnrelatedLane)
     * 9=IADD(spl[0]), 10=IADD(spl[1]). */
    EXPECT_EQ(agx_apple9_publication_end(&p, 5), 10u);
 
-   ASSERT_TRUE(agx_apple9_allocate_shared(&p, nullptr, &reason))
+   ASSERT_TRUE(agx_apple9_allocate_shared(&p, &reason))
       << (reason ? reason : "");
    agx_apple9_vir_finish(&p);
 }
@@ -2080,7 +2080,7 @@ TEST(Apple9RaPressureSchedule, MidTierHeavyTexBlockUnserializesWithSafeMlpHeadro
    EXPECT_LE(p.peak_live_gprs, 52u);
 
    const char *reason = nullptr;
-   ASSERT_TRUE(agx_apple9_allocate_shared(&p, nullptr, &reason))
+   ASSERT_TRUE(agx_apple9_allocate_shared(&p, &reason))
       << (reason ? reason : "");
    unsigned spills = 0;
    for (unsigned i = 0; i < p.instruction_count; ++i)
@@ -2157,7 +2157,7 @@ TEST(Apple9RaPressureSchedule, TextureWaveDoesNotPrematurelyRetireAcrossWeightAl
    EXPECT_GE(tex_before_first_use, 4u);
 
    const char *reason = nullptr;
-   ASSERT_TRUE(agx_apple9_allocate_shared(&p, nullptr, &reason))
+   ASSERT_TRUE(agx_apple9_allocate_shared(&p, &reason))
       << (reason ? reason : "");
    agx_apple9_vir_finish(&p);
 }
@@ -2228,7 +2228,7 @@ TEST(Apple9RaPressureSchedule, PerBlockSpillingLatencyUnlock)
    EXPECT_GE(loads_before_first_use, 3u);
 
    const char *reason = nullptr;
-   ASSERT_TRUE(agx_apple9_allocate_shared(&p, nullptr, &reason))
+   ASSERT_TRUE(agx_apple9_allocate_shared(&p, &reason))
       << (reason ? reason : "");
    agx_apple9_vir_finish(&p);
 }

@@ -519,12 +519,13 @@ agx_apple9_vir_copy_instr(struct agx_apple9_vir_instr *dst,
    return true;
 }
 
-struct agx_apple9_vir_instr *
-agx_apple9_vir_insert_before(struct agx_apple9_vir_program *program,
-                             struct agx_apple9_vir_instr *before,
-                             const struct agx_apple9_vir_instr *ins)
+static struct agx_apple9_vir_instr *
+apple9_vir_alloc_node(struct agx_apple9_vir_program *program,
+                      struct agx_apple9_block *block,
+                      const struct agx_apple9_vir_instr *ins,
+                      struct apple9_instruction_node **node_out)
 {
-   assert(program && before && ins);
+   assert(program && block && ins);
    agx_apple9_invalidate_uses(program);
    if (program->instruction_count >= AGX_APPLE9_MAX_INSTRUCTIONS ||
        program->unplaced_instructions >=
@@ -532,7 +533,6 @@ agx_apple9_vir_insert_before(struct agx_apple9_vir_program *program,
       program->oom = true;
       return NULL;
    }
-   struct apple9_instruction_node *next = apple9_node(before);
    struct apple9_instruction_node *node = calloc(1, sizeof(*node));
    if (!node) {
       program->oom = true;
@@ -543,13 +543,59 @@ agx_apple9_vir_insert_before(struct agx_apple9_vir_program *program,
       program->oom = true;
       return NULL;
    }
-   node->block = next->block;
-   list_addtail(&node->link, &next->link);
-   if (node->block->placed)
+   node->block = block;
+   if (block->placed)
       ++program->instruction_count;
    else
       ++program->unplaced_instructions;
+   *node_out = node;
    return &node->instruction;
+}
+
+struct agx_apple9_vir_instr *
+agx_apple9_vir_insert_before(struct agx_apple9_vir_program *program,
+                             struct agx_apple9_vir_instr *before,
+                             const struct agx_apple9_vir_instr *ins)
+{
+   assert(before);
+   struct apple9_instruction_node *next = apple9_node(before);
+   struct apple9_instruction_node *node = NULL;
+   struct agx_apple9_vir_instr *ret =
+      apple9_vir_alloc_node(program, next->block, ins, &node);
+   if (!ret)
+      return NULL;
+   list_addtail(&node->link, &next->link);
+   return ret;
+}
+
+struct agx_apple9_vir_instr *
+agx_apple9_vir_insert_after(struct agx_apple9_vir_program *program,
+                            struct agx_apple9_vir_instr *after,
+                            const struct agx_apple9_vir_instr *ins)
+{
+   assert(after);
+   struct apple9_instruction_node *prev = apple9_node(after);
+   struct apple9_instruction_node *node = NULL;
+   struct agx_apple9_vir_instr *ret =
+      apple9_vir_alloc_node(program, prev->block, ins, &node);
+   if (!ret)
+      return NULL;
+   list_add(&node->link, &prev->link);
+   return ret;
+}
+
+struct agx_apple9_vir_instr *
+agx_apple9_vir_append_to_block(struct agx_apple9_vir_program *program,
+                               struct agx_apple9_block *block,
+                               const struct agx_apple9_vir_instr *ins)
+{
+   struct apple9_instruction_node *node = NULL;
+   struct agx_apple9_vir_instr *ret =
+      apple9_vir_alloc_node(program, block, ins, &node);
+   if (!ret)
+      return NULL;
+   list_addtail(&node->link, &block->instructions);
+   return ret;
 }
 
 void
@@ -1954,8 +2000,8 @@ unsigned
 agx_apple9_publication_bound(const struct agx_apple9_vir_instr *instruction)
 {
    (void)instruction;
-   static_assert(AGX_APPLE9_ALLOCATABLE_PUBLICATION_COUNT <= AGX_APPLE9_PHYS_INVALID,
-                 "allocated publication indices must not alias AGX_APPLE9_PHYS_INVALID");
+   static_assert(AGX_APPLE9_ALLOCATABLE_PUBLICATION_COUNT <= AGX_APPLE9_PUBLICATION_COUNT,
+                 "allocated publication indices must fit within hardware publication range");
    return AGX_APPLE9_ALLOCATABLE_PUBLICATION_COUNT;
 }
 

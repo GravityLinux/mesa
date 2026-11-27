@@ -2,9 +2,26 @@
  * Compare a bounded allocation with the same completed allocation. The loop
  * keeps independently evolving phi values live, forcing real spill/repair.
  */
-#include "../agx_apple9_ra.c"
+#include "agx_apple9_ir.h"
 #include "agx_apple9_ir_test_support.h"
+#include "agx_compile_apple9.h"
+#include "apple9_ra_assign.h"
 #include "compiler/nir/nir_builder.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static struct agx_apple9_vir_instr
+test_phys_instr(enum agx_apple9_vir_opcode op, unsigned dest)
+{
+   return (struct agx_apple9_vir_instr){
+      .op = op,
+      .dst = dest != AGX_APPLE9_VREG_INVALID ? a9_dst_gpr(dest, 1) : a9_dst_none(),
+      .producer_scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_NONE,
+      .scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_NONE,
+   };
+}
 
 #define CHECK(c)                                                               \
    do {                                                                        \
@@ -91,16 +108,19 @@ check_pressure(unsigned count, bool banks, bool latency, bool masks)
    struct agx_apple9_vir_program full, second;
    agx_apple9_vir_init(&full);
    agx_apple9_vir_init(&second);
-   bool copy_reg = true;
-   CHECK(apple9_run_native_candidate(&p, banks, latency, true, &copy_reg, &full,
-                                     &reason));
-   CHECK(agx_apple9_schedule_physical(&full, &reason));
+   CHECK(agx_apple9_vir_clone(&full, &p));
+   CHECK(agx_apple9_vir_clone(&second, &p));
+   struct apple9_ra_assign_options opts = apple9_ra_assign_default_options();
+   opts.max_gprs = 0;
+   opts.reserved_gprs = 1;
+   opts.cost_register_constraints = banks;
+   opts.latency_schedule = latency;
+   opts.validate = true;
+   struct apple9_ra_assign_result res;
+   CHECK(apple9_ra_allocate_native(&full, &opts, &res));
    CHECK(count <= 96 || count_spill_ops(&full) > 0);
    CHECK(agx_apple9_validate_vir_allocation(&full, &reason));
-   copy_reg = true;
-   CHECK(apple9_run_native_candidate(&p, banks, latency, true, &copy_reg,
-                                     &second, &reason));
-   CHECK(agx_apple9_schedule_physical(&second, &reason));
+   CHECK(apple9_ra_allocate_native(&second, &opts, &res));
    CHECK(full.instruction_count == second.instruction_count);
    for (unsigned i = 0; i < full.instruction_count; ++i) {
       struct agx_apple9_packed_instruction a = {0}, b = {0};
@@ -133,39 +153,39 @@ check_indexed_spill_hazard_and_cost(void)
 
       struct agx_apple9_vir_instr store;
       if (word >= AGX_APPLE9_SAVE_WORD_COUNT) {
-         store = apple9_physical_instruction(AGX_APPLE9_VIR_PRIVATE_STORE,
-                                             AGX_APPLE9_VREG_INVALID);
+         store = test_phys_instr(AGX_APPLE9_VIR_PRIVATE_STORE,
+                                 AGX_APPLE9_VREG_INVALID);
          store.srcs[0] = a9_kill(a9_gpr(1));
          store.srcs[1] = a9_gpr(2);
          store.nr_srcs = 2;
          store.immediate = word;
          store.spill_access = true;
       } else {
-         store = apple9_physical_instruction(AGX_APPLE9_VIR_SPILL_STORE,
-                                             AGX_APPLE9_VREG_INVALID);
+         store = test_phys_instr(AGX_APPLE9_VIR_SPILL_STORE,
+                                 AGX_APPLE9_VREG_INVALID);
          store.srcs[0] = a9_kill(a9_gpr(8)); /* killed ordinary GPR, disjoint from r1 */
          store.nr_srcs = 1;
          store.immediate = word;
          store.producer_scoreboard_slot = 6;
          store.spill_access = true;
       }
-      CHECK(apple9_emit_physical(&p, &store));
+      CHECK(agx_apple9_vir_append_to_block(&p, blk, &store));
 
       struct agx_apple9_vir_instr load;
       if (word >= AGX_APPLE9_FILL_WORD_COUNT) {
-         load = apple9_physical_instruction(AGX_APPLE9_VIR_PRIVATE_LOAD, 1);
+         load = test_phys_instr(AGX_APPLE9_VIR_PRIVATE_LOAD, 1);
          load.srcs[0] = a9_kill(a9_gpr(1));
          load.nr_srcs = 1;
          load.immediate = word;
          load.producer_scoreboard_slot = 6;
          load.spill_access = true;
       } else {
-         load = apple9_physical_instruction(AGX_APPLE9_VIR_SPILL_LOAD, 9);
+         load = test_phys_instr(AGX_APPLE9_VIR_SPILL_LOAD, 9);
          load.immediate = word;
          load.producer_scoreboard_slot = 6;
          load.spill_access = true;
       }
-      CHECK(apple9_emit_physical(&p, &load));
+      CHECK(agx_apple9_vir_append_to_block(&p, blk, &load));
 
       const char *reason = NULL;
       CHECK(agx_apple9_schedule_physical(&p, &reason));

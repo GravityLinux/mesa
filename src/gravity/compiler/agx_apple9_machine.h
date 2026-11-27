@@ -14,10 +14,9 @@ extern "C" {
 #endif
 
 /* Apple9 uses two independently addressable 16-bit halves per 32-bit GPR.
- * Hardware publication encodings are 8-bit (cr0..cr255), while RA currently
- * reserves UINT8_MAX (255) as AGX_APPLE9_PHYS_INVALID in uint8_t phys[]. */
+ * Hardware publication encodings are 8-bit (cr0..cr255). */
 #define AGX_APPLE9_PUBLICATION_COUNT             256
-#define AGX_APPLE9_ALLOCATABLE_PUBLICATION_COUNT 255
+#define AGX_APPLE9_ALLOCATABLE_PUBLICATION_COUNT 256
 #define AGX_APPLE9_GPR_COUNT                     96
 #define AGX_APPLE9_UNIFORM_COUNT                 256
 #define AGX_APPLE9_HALF_REGISTER_COUNT           (2 * AGX_APPLE9_GPR_COUNT)

@@ -1575,6 +1575,14 @@ struct agx_apple9_vir_instr *
 agx_apple9_vir_insert_before(struct agx_apple9_vir_program *program,
                              struct agx_apple9_vir_instr *before,
                              const struct agx_apple9_vir_instr *ins);
+struct agx_apple9_vir_instr *
+agx_apple9_vir_insert_after(struct agx_apple9_vir_program *program,
+                            struct agx_apple9_vir_instr *after,
+                            const struct agx_apple9_vir_instr *ins);
+struct agx_apple9_vir_instr *
+agx_apple9_vir_append_to_block(struct agx_apple9_vir_program *program,
+                               struct agx_apple9_block *block,
+                               const struct agx_apple9_vir_instr *ins);
 void agx_apple9_vir_move_before(struct agx_apple9_vir_program *program,
                               struct agx_apple9_vir_instr *instr,
                               struct agx_apple9_vir_instr *before);
@@ -1927,9 +1935,8 @@ uint32_t agx_apple9_vir_emit_entry_reg(struct agx_apple9_vir_program *program,
                                        unsigned phys_gpr);
 bool agx_apple9_vir_emit_abi_return(struct agx_apple9_vir_program *program);
 
-struct nir_shader;
 bool agx_apple9_allocate_shared(struct agx_apple9_vir_program *program,
-                                 struct nir_shader *nir, const char **reason);
+                                 const char **reason);
 bool agx_apple9_prepare_publications(struct agx_apple9_vir_program *program,
                                      const char **reason);
 bool agx_apple9_allocate_publications(struct agx_apple9_vir_program *program,

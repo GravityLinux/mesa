@@ -1021,7 +1021,7 @@ apple9_compile_dag_once(nir_shader *nir, struct agx_shader_part *out,
       *reason = "out of memory optimizing Apple9 virtual IR";
       goto fail;
    }
-   if (!agx_apple9_allocate_shared(&lower.program, nir, reason))
+   if (!agx_apple9_allocate_shared(&lower.program, reason))
       goto fail;
 
    if (lower.object_calls &&
