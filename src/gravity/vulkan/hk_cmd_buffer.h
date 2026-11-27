@@ -1612,6 +1612,27 @@ bool hk_cond_render_applies(struct hk_cmd_buffer *cmd);
 uint64_t hk_predicate_indirect(struct hk_cmd_buffer *cmd, uint64_t in,
                                unsigned words, bool graphics);
 
+static inline bool
+hk_render_has_clear(const struct hk_rendering_state *render)
+{
+   for (unsigned i = 0; i < render->color_att_count; ++i) {
+      if (render->color_att[i].clear)
+         return true;
+   }
+   return render->depth_att.clear || render->stencil_att.clear;
+}
+
+static inline bool
+hk_render_has_raw_clear(const struct hk_rendering_state *render)
+{
+   u_foreach_bit(i, render->raw_color_mask) {
+      if (render->color_att[i].clear)
+         return true;
+   }
+   return ((render->raw_ds_mask & BITFIELD_BIT(0)) && render->depth_att.clear) ||
+          ((render->raw_ds_mask & BITFIELD_BIT(1)) && render->stencil_att.clear);
+}
+
 static void
 hk_cmd_buffer_end_graphics(struct hk_cmd_buffer *cmd)
 {
@@ -1623,6 +1644,7 @@ hk_cmd_buffer_end_graphics(struct hk_cmd_buffer *cmd)
    /* An empty render kept open for merging ends after its render pass: the
     * empty-render optimization needs that pass's render state back. */
    const bool restore = cs && cs == cmd->merge_cs && cmd->merge_empty;
+   const bool closing_first = cs && cs == cmd->state.gfx.render.first_cs;
    const bool attachment_barrier = cs && cs->merge_attachment_barrier;
    const unsigned hoisted_dst = cs ? cs->merge_hoisted_dst : 0;
    cmd->merge_cs = NULL;
@@ -1639,6 +1661,26 @@ hk_cmd_buffer_end_graphics(struct hk_cmd_buffer *cmd)
 
    const struct hk_rendering_state *empty_render =
       restore ? cmd->merge_empty_render : &cmd->state.gfx.render;
+   /* A mid-pass split (e.g. feedback promotion, native-mesh routing split, or
+    * an in-render barrier) must materialize pending LOAD_OP_CLEAR attachments
+    * before the continuation stream loads them from memory, even when their
+    * final storeOp is DONT_CARE:
+    * - If the stream has already emitted draws, force process_empty_tiles so
+    *   untouched tiles still receive their fast clear and writeback.
+    * - If the stream is still drawless and clears a raw attachment, force
+    *   process_empty_tiles so it stays on VDM in raw representation instead
+    *   of lowering to a compressed CDM fast clear.
+    */
+   const bool mid_pass_split =
+      cs && cmd->rendering && !restore &&
+      cs->end_reason != HK_CS_END_RENDER_PASS &&
+      cs->end_reason != HK_CS_END_CMDBUF;
+   const bool empty_stream = cs && cs->stats.cmds == 0;
+   if (mid_pass_split &&
+       (empty_stream ? hk_render_has_raw_clear(empty_render)
+                     : hk_render_has_clear(empty_render)))
+      cs->cr.process_empty_tiles = true;
+
    /* Keep drawless full-tile clears on VDM only when VDM semantics are
     * required (raw storage for feedback loops or hardware EOT MSAA resolves).
     * Otherwise lower them to CDM via hk_optimize_empty_vdm() so consecutive
@@ -1649,7 +1691,7 @@ hk_cmd_buffer_end_graphics(struct hk_cmd_buffer *cmd)
       cs && cs->cr.process_empty_tiles &&
       (empty_render->raw_color_mask || empty_render->raw_ds_mask ||
        empty_render->hw_resolve_mask);
-   if (cs && cs->stats.cmds == 0 && !keep_vdm_clear) {
+   if (empty_stream && !keep_vdm_clear) {
       if (restore) {
          struct hk_rendering_state *render = &cmd->state.gfx.render;
          memcpy(render, cmd->merge_empty_render, sizeof(*render));
@@ -1699,6 +1741,16 @@ hk_cmd_buffer_end_graphics(struct hk_cmd_buffer *cmd)
       };
       util_dynarray_append(&cmd->sync_events, event);
    }
+
+   if (mid_pass_split) {
+      struct hk_rendering_state *render = &cmd->state.gfx.render;
+      for (unsigned i = 0; i < render->color_att_count; ++i)
+         render->color_att[i].clear = false;
+      render->depth_att.clear = false;
+      render->stencil_att.clear = false;
+   }
+   if (closing_first)
+      cmd->state.gfx.render.first_cs = NULL;
 
    cmd->current_cs.gfx = NULL;
 

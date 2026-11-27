@@ -333,10 +333,26 @@ agx_api_map_wait_unmapping(void)
    pthread_mutex_unlock(&agx_api_map_lock);
 }
 
+static void
+agx_bo_api_map_clear_forked_locked(struct agx_bo *bo)
+{
+   /* Inherited BO mappings were excluded by MADV_DONTFORK; never reuse,
+    * unmap, or enqueue parent addresses on the child's LRU. */
+   p_atomic_set(&bo->api_map, NULL);
+   bo->api_map_size = 0;
+   bo->api_map_in_lru = false;
+}
+
 void *
 agx_bo_api_map_acquire(struct agx_bo *bo, size_t map_size)
 {
    assert(map_size > 0 && map_size <= bo->size);
+   if (unlikely(bo->dev->bo_cache.forked)) {
+      pthread_mutex_lock(&agx_api_map_lock);
+      agx_bo_api_map_clear_forked_locked(bo);
+      pthread_mutex_unlock(&agx_api_map_lock);
+      return NULL;
+   }
    void *stale_map = NULL;
    size_t stale_size = 0;
 
@@ -405,6 +421,11 @@ agx_bo_api_map_release(struct agx_bo *bo)
    size_t unmap_size = 0;
 
    pthread_mutex_lock(&agx_api_map_lock);
+   if (unlikely(bo->dev->bo_cache.forked)) {
+      agx_bo_api_map_clear_forked_locked(bo);
+      pthread_mutex_unlock(&agx_api_map_lock);
+      return;
+   }
    assert(!bo->api_map_in_lru);
    if (bo->api_map) {
       if (bo->api_map_size > AGX_API_MAP_CACHE_MAX_BYTES) {
@@ -435,9 +456,13 @@ void
 agx_bo_api_map_detach(struct agx_bo *bo)
 {
    pthread_mutex_lock(&agx_api_map_lock);
-   assert(!bo->api_map_in_lru);
-   p_atomic_set(&bo->api_map, NULL);
-   bo->api_map_size = 0;
+   if (unlikely(bo->dev->bo_cache.forked)) {
+      agx_bo_api_map_clear_forked_locked(bo);
+   } else {
+      assert(!bo->api_map_in_lru);
+      p_atomic_set(&bo->api_map, NULL);
+      bo->api_map_size = 0;
+   }
    pthread_mutex_unlock(&agx_api_map_lock);
 }
 

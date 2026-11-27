@@ -525,7 +525,10 @@ if with_tests
                              inc_src, inc_gravity],
       dependencies : [gravity_vk_deps],
       link_with : [libgravity_vk],
-      link_args : ['-Wl,--wrap=hk_dispatch_precomp'],
+      link_args : [
+        '-Wl,--wrap=hk_dispatch_precomp',
+        '-Wl,--wrap=hk_CmdClearAttachments',
+      ],
     ),
     suite : ['gravity'],
   )

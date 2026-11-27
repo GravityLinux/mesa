@@ -1045,9 +1045,12 @@ main(void)
    free_cmd(cmd);
    image.feedback_prefer_raw[0] = false;
 
-   /* 13b. Rejected merge with a mixed raw attachment (depth prefer_raw) still
-    * recomputes deferral for the GENERAL + LOAD + STORE color attachment.
+   /* 13b. Rejected merge with a mixed raw attachment (both depth and color
+    * prefer_raw) recomputes standalone deferral BEFORE dispatching
+    * decompression, so only depth is decompressed and the deferred GENERAL +
+    * LOAD + STORE color attachment skips decompression.
     */
+   image.feedback_prefer_raw[0] = true;
    zs_image.feedback_prefer_raw[0] = true;
    cmd = new_cmd(dev, pool, usc_pool);
    attempts = call_count = 0;
@@ -1075,10 +1078,13 @@ main(void)
       .pDepthAttachment = &depth_store,
    };
    hk_CmdBeginRendering(hk_cmd_buffer_to_handle(cmd), &mixed_raw_info);
+   CHECK(call_count == 1 && calls[0].view == &zs_view);
    CHECK(cmd->state.gfx.render.raw_ds_mask == 1);
+   CHECK(cmd->state.gfx.render.raw_color_mask == 0);
    CHECK(cmd->state.gfx.render.no_store_color_mask == 1);
    CHECK(cmd->state.gfx.render.store_none_color_mask == 1);
    free_cmd(cmd);
+   image.feedback_prefer_raw[0] = false;
    zs_image.feedback_prefer_raw[0] = false;
    puts("failed feedback BeginRendering, discard safety, and deferred store-none promotion: PASS");
    _mesa_hash_table_destroy(dev->apple9_tile_helpers.ht, NULL);

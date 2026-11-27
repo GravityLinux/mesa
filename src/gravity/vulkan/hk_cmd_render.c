@@ -1209,11 +1209,11 @@ hk_feedback_prepare_write(struct hk_cmd_buffer *cmd, uint8_t write_color_mask,
       return !vk_command_buffer_has_error(&cmd->vk);
    }
 
-   const bool need_decompress =
-      !hk_feedback_all_raw(cmd, &info, mask, ds_mask);
    hk_cs_end_hint(cmd, HK_CS_END_RENDER_SPLIT);
    hk_cmd_buffer_end_graphics(cmd);
    hk_cmd_buffer_end_compute(cmd);
+   const bool need_decompress =
+      !hk_feedback_all_raw(cmd, &info, mask, ds_mask);
    struct hk_rendering_state saved = *render;
    if (!hk_feedback_decompress(cmd, &info, mask, ds_mask,
                                false /* allow_discard */))
@@ -1402,7 +1402,22 @@ hk_CmdBeginRendering(VkCommandBuffer commandBuffer,
       !hk_feedback_all_raw(cmd, pRenderingInfo, raw_mask, raw_ds_mask);
    if (need_decompress) {
       hk_cmd_render_merge_flush(cmd);
-      hk_cmd_buffer_end_compute(cmd);
+      /* Flushing an open merge makes this a standalone render pass: recompute
+       * deferred no-store masks before dispatching decompression so a deferred
+       * prefer_raw attachment is not unnecessarily decompressed.
+       */
+      if (!cmd->in_meta && had_merge) {
+         hk_compute_no_store_masks(cmd, pRenderingInfo, &no_store_color_mask,
+                                   &store_none_color_mask, &no_store_ds_mask,
+                                   &store_none_ds_mask);
+         raw_mask &= ~no_store_color_mask;
+         raw_ds_mask &= ~no_store_ds_mask;
+         need_decompress =
+            (raw_mask || raw_ds_mask) &&
+            !hk_feedback_all_raw(cmd, pRenderingInfo, raw_mask, raw_ds_mask);
+      }
+      if (need_decompress)
+         hk_cmd_buffer_end_compute(cmd);
    }
    if ((raw_mask || raw_ds_mask) &&
        !hk_feedback_decompress(
@@ -1868,7 +1883,7 @@ hk_CmdBeginRendering(VkCommandBuffer commandBuffer,
          .clearValue = att_info->clearValue,
       };
 
-      render->color_att[i].clear = true;
+      render->color_att[i].clear = !incomplete_render_area;
 
       static_assert(sizeof(render->color_att[i].clear_colour) ==
                     sizeof(att_info->clearValue));
@@ -1888,7 +1903,7 @@ hk_CmdBeginRendering(VkCommandBuffer commandBuffer,
       clear_att[clear_count].clearValue.depthStencil.depth =
          attach_z->clearValue.depthStencil.depth;
 
-      render->depth_att.clear = true;
+      render->depth_att.clear = !incomplete_render_area;
       render->depth_att.clear_colour[0] =
          fui(attach_z->clearValue.depthStencil.depth);
 
@@ -1901,7 +1916,7 @@ hk_CmdBeginRendering(VkCommandBuffer commandBuffer,
       clear_att[clear_count].clearValue.depthStencil.stencil =
          attach_s->clearValue.depthStencil.stencil;
 
-      render->stencil_att.clear = true;
+      render->stencil_att.clear = !incomplete_render_area;
       render->stencil_att.clear_colour[1] =
          attach_s->clearValue.depthStencil.stencil;
 

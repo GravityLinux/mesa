@@ -564,6 +564,12 @@ test_fork_during_close(void)
    struct agx_bo *cached = new_bo(11, 16384, 0, 0, 0);
    struct agx_bo *shared = new_bo(12, 16384, AGX_BO_SHARED, 0, 0);
    struct agx_bo *ordinary = new_bo(13, 32768, 0, 0, 0);
+   void *ordinary_map = mmap(NULL, ordinary->size, PROT_READ | PROT_WRITE,
+                             MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+   CHECK(ordinary_map != MAP_FAILED);
+   CHECK(madvise(ordinary_map, ordinary->size, MADV_DONTFORK) == 0);
+   ordinary->api_map = ordinary_map;
+   ordinary->api_map_size = ordinary->size;
    uint64_t cached_addr = cached->va->addr, shared_addr = shared->va->addr;
    agx_bo_unreference(dev, cached);
 
@@ -576,9 +582,17 @@ test_fork_during_close(void)
       CHECK(!pthread_mutex_trylock(&dev->bo_cache.lock));
       pthread_mutex_unlock(&dev->bo_cache.lock);
       CHECK(!agx_bo_cache_fetch(dev, 16384, 16384, 0));
+      /* Freeing an inherited actively-mapped BO must not enqueue it into the
+       * process-wide API-map LRU before agx_bo_unreference() zeroes the BO. */
+      CHECK(agx_bo_api_map_acquire(ordinary, ordinary->size) == NULL);
+      ordinary->api_map = ordinary_map;
+      ordinary->api_map_size = ordinary->size;
+      agx_bo_api_map_release(ordinary);
+      CHECK(!ordinary->api_map && !ordinary->api_map_in_lru);
       agx_bo_unreference(dev, shared);
       agx_bo_unreference(dev, ordinary);
       CHECK(!shared->size && !ordinary->size);
+      CHECK(!agx_bo_api_map_evict_range(ordinary_map, 32768));
       agx_bo_cache_wait(dev);
       agx_bo_cache_finish(dev);
       agx_bo_cache_wait(&idle);
@@ -594,6 +608,7 @@ test_fork_during_close(void)
    CHECK(shared->refcnt == 1 && ordinary->refcnt == 1);
    CHECK(!agx_va_alloc(dev, 16384, 16384, AGX_VA_FIXED, cached_addr));
    CHECK(!agx_va_alloc(dev, 16384, 16384, AGX_VA_FIXED, shared_addr));
+   agx_bo_api_map_release(ordinary);
    agx_bo_unreference(dev, shared);
    agx_bo_unreference(dev, ordinary);
    agx_bo_cache_evict_all(dev);
