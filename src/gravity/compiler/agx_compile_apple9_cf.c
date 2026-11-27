@@ -401,7 +401,7 @@ apple9_emit_exec_mask(struct apple9_dag_lower *lower, bool push, bool invert)
    if (ok)
       lower->cache.zero_vreg = AGX_APPLE9_VREG_INVALID;
    if (ok && lower->object_region)
-      lower->program.instructions[lower->program.instruction_count - 1]
+      agx_apple9_block_last_instr(lower->program.current_block)
          ->local_control = true;
    if (!ok)
       lower->reason = "out of memory emitting an Apple9 execution-mask operation";
@@ -417,7 +417,7 @@ apple9_emit_exec_mask_else(struct apple9_dag_lower *lower)
    if (ok)
       lower->cache.zero_vreg = AGX_APPLE9_VREG_INVALID;
    if (ok && lower->object_region)
-      lower->program.instructions[lower->program.instruction_count - 1]
+      agx_apple9_block_last_instr(lower->program.current_block)
          ->local_control = true;
    if (!ok)
       lower->reason = "out of memory emitting an Apple9 execution-mask else";
@@ -539,7 +539,6 @@ apple9_finalize_phis(struct apple9_dag_lower *lower)
       lower->reason = "out of memory building Apple9 logical CFG";
       return false;
    }
-   agx_apple9_vir_ensure_indexed(program);
    if (!lower->has_phis)
       return true;
 
@@ -552,23 +551,23 @@ apple9_finalize_phis(struct apple9_dag_lower *lower)
    }
 
    bool ok = true;
-   for (unsigned i = 0; i < program->instruction_count; ++i) {
-      struct agx_apple9_vir_instr *ins = program->instructions[i];
-      if (ins->op != AGX_APPLE9_VIR_PHI)
-         continue;
-      if (ins->dest >= program->value_count) {
-         lower->reason = "Apple9 phi has an invalid SSA destination";
-         ok = false;
-         goto done;
-      }
-      phi_by_value[ins->dest] = ins;
-      struct agx_apple9_block *blk = agx_apple9_instr_block(ins);
-      unsigned num_preds = (blk && blk->cfg_active) ? blk->num_cfg_preds : 0;
-      if (!agx_apple9_vir_phi_alloc_srcs(ins, num_preds)) {
-         program->oom = true;
-         lower->reason = "out of memory allocating Apple9 phi operands";
-         ok = false;
-         goto done;
+   agx_apple9_foreach_block(program, blk) {
+      agx_apple9_foreach_instr_in_block(blk, ins) {
+         if (ins->op != AGX_APPLE9_VIR_PHI)
+            continue;
+         if (ins->dest >= program->value_count) {
+            lower->reason = "Apple9 phi has an invalid SSA destination";
+            ok = false;
+            goto done;
+         }
+         phi_by_value[ins->dest] = ins;
+         unsigned num_preds = blk->cfg_active ? blk->num_cfg_preds : 0;
+         if (!agx_apple9_vir_phi_alloc_srcs(ins, num_preds)) {
+            program->oom = true;
+            lower->reason = "out of memory allocating Apple9 phi operands";
+            ok = false;
+            goto done;
+         }
       }
    }
 
@@ -597,19 +596,19 @@ apple9_finalize_phis(struct apple9_dag_lower *lower)
       *agx_apple9_vir_src_ptr(phi, pred_idx) = edge->value;
    }
 
-   for (unsigned i = 0; i < program->instruction_count; ++i) {
-      const struct agx_apple9_vir_instr *ins = program->instructions[i];
-      if (ins->op != AGX_APPLE9_VIR_PHI)
+   agx_apple9_foreach_block(program, blk) {
+      if (!blk->cfg_active)
          continue;
-      const struct agx_apple9_block *blk = agx_apple9_instr_block(ins);
-      if (!blk || !blk->cfg_active)
-         continue;
-      const unsigned nr_srcs = agx_apple9_vir_nr_srcs(ins);
-      for (unsigned s = 0; s < nr_srcs; ++s) {
-         if (agx_apple9_vir_src(ins, s) == AGX_APPLE9_VREG_INVALID) {
-            lower->reason = "Apple9 phi is missing an incoming predecessor value";
-            ok = false;
-            goto done;
+      agx_apple9_foreach_instr_in_block(blk, ins) {
+         if (ins->op != AGX_APPLE9_VIR_PHI)
+            continue;
+         const unsigned nr_srcs = agx_apple9_vir_nr_srcs(ins);
+         for (unsigned s = 0; s < nr_srcs; ++s) {
+            if (agx_apple9_vir_src(ins, s) == AGX_APPLE9_VREG_INVALID) {
+               lower->reason = "Apple9 phi is missing an incoming predecessor value";
+               ok = false;
+               goto done;
+            }
          }
       }
    }

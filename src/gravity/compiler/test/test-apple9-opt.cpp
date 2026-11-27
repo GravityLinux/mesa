@@ -2,6 +2,7 @@
  * SPDX-License-Identifier: MIT
  */
 #include "agx_apple9_ir.h"
+#include "agx_apple9_ir_test_support.h"
 #include "agx_apple9_builder.h"
 #include "agx_compile_apple9.h"
 #include "compiler/nir/nir_builder.h"
@@ -129,8 +130,7 @@ TEST_F(Apple9Optimization, CloneKeepsKeyAndOwnsPointers)
    agx_apple9_block_begin(&p, second);
    auto y = add(x, a);
    p.output = y;
-   agx_apple9_vir_reindex(&p);
-   p.instructions[2]->completion_consumer = p.instructions[3];
+   a9_test_instr(&p, 2)->completion_consumer = a9_test_instr(&p, 3);
 
    agx_apple9_vir_program c;
    ASSERT_TRUE(agx_apple9_vir_clone(&c, &p));
@@ -144,14 +144,14 @@ TEST_F(Apple9Optimization, CloneKeepsKeyAndOwnsPointers)
 
    ASSERT_EQ(c.instruction_count, p.instruction_count);
    for (unsigned i = 0; i < p.instruction_count; ++i) {
-      EXPECT_NE(c.instructions[i], p.instructions[i]);
-      EXPECT_EQ(agx_apple9_instr_block(c.instructions[i])->program, &c);
+      EXPECT_NE(a9_test_instr(&c, i), a9_test_instr(&p, i));
+      EXPECT_EQ(agx_apple9_instr_block(a9_test_instr(&c, i))->program, &c);
    }
-   EXPECT_EQ(c.instructions[2]->completion_consumer, c.instructions[3]);
+   EXPECT_EQ(a9_test_instr(&c, 2)->completion_consumer, a9_test_instr(&c, 3));
    EXPECT_EQ(c.blocks->next, c.last_block);
-   EXPECT_EQ(agx_apple9_instr_block(c.instructions[3]), c.last_block);
+   EXPECT_EQ(agx_apple9_instr_block(a9_test_instr(&c, 3)), c.last_block);
 
-   c.instructions[3]->immediate ^= 1;
+   a9_test_instr(&c, 3)->immediate ^= 1;
    util_dynarray_clear(&kc);
    ASSERT_TRUE(agx_apple9_vir_key(&c, &kc));
    EXPECT_TRUE(kp.size != kc.size || memcmp(kp.data, kc.data, kp.size));
@@ -475,7 +475,7 @@ TEST_F(Apple9Optimization, SaturationIsPartOfTheExpressionIdentity)
       AGX_APPLE9_ENC_FLOAT_SPECIAL, &input, 1, 3);
    uint32_t clamped = agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_FRCP,
       AGX_APPLE9_ENC_FLOAT_SPECIAL, &input, 1, 3);
-   p.instructions[p.instruction_count - 1]->saturate = true;
+   agx_apple9_last_instr(&p)->saturate = true;
    p.output = add(plain, clamped);
    ASSERT_TRUE(agx_apple9_optimize_vir(&p));
    ASSERT_TRUE(agx_apple9_analyze_uses(&p));
@@ -1028,7 +1028,7 @@ TEST(Apple9Compiler, IntegerPreambleStoresFuseWithoutAllocatingUniformGprs)
       ASSERT_TRUE(agx_apple9_optimize_vir(&p));
       unsigned stores = 0;
       for (unsigned i = 0; i < p.instruction_count; ++i) {
-         auto *I = p.instructions[i];
+         auto *I = a9_test_instr(&p, i);
          if (I->op != AGX_APPLE9_VIR_STORE_UNIFORM) continue;
          ++stores;
          EXPECT_EQ(I->uniform_op, op);
@@ -1043,7 +1043,7 @@ TEST(Apple9Compiler, IntegerPreambleStoresFuseWithoutAllocatingUniformGprs)
       const char *reason = nullptr;
       ASSERT_TRUE(agx_apple9_allocate_shared(&p, b.shader, &reason)) << (reason ?: "");
       for (unsigned i = 0; i < p.instruction_count; ++i) {
-         auto *I = p.instructions[i];
+         auto *I = a9_test_instr(&p, i);
          if (I->op != AGX_APPLE9_VIR_STORE_UNIFORM) continue;
          agx_apple9_packed_instruction packed;
          ASSERT_TRUE(agx_apple9_pack_vir_instruction(I, p.phys, &packed, &reason)) << (reason ?: "");
@@ -1089,7 +1089,7 @@ TEST_F(Apple9Optimization, PredicateUniformSourcesFoldWithoutAResult)
    uint32_t src[] = {input, u};
    ASSERT_TRUE(agx_apple9_vir_emit_side_effect(&p, AGX_APPLE9_VIR_PREDICATE_COMPARE,
       AGX_APPLE9_ENC_PREDICATE_COMPARE_SHORT, src, 2, AGX_APPLE9_PREDICATE_ULT));
-   auto *predicate = p.instructions[p.instruction_count - 1];
+   auto *predicate = agx_apple9_last_instr(&p);
    p.output = zero;
    ASSERT_TRUE(agx_apple9_optimize_vir(&p));
    EXPECT_EQ(predicate->nr_srcs, 1u);
@@ -1631,13 +1631,13 @@ TEST_F(Apple9Optimization, FoldUniformStoresRejectsHalfAndHiMasks)
    uint32_t srcs[] = {a, b};
    auto sum = agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_IADD,
                                   AGX_APPLE9_ENC_INT_ADD_EXTENDED, srcs, 2, 0);
-   auto *add = p.instructions[p.instruction_count - 1];
+   auto *add = agx_apple9_last_instr(&p);
    add->src_half_mask = 1;
    add->src_hi_mask = 1;
    ASSERT_TRUE(agx_apple9_vir_emit_side_effect(
       &p, AGX_APPLE9_VIR_STORE_UNIFORM, AGX_APPLE9_ENC_STORE_UNIFORM, &sum, 1,
       4));
-   auto *store = p.instructions[p.instruction_count - 1];
+   auto *store = agx_apple9_last_instr(&p);
 
    ASSERT_TRUE(agx_apple9_optimize_vir(&p));
    EXPECT_EQ(store->encoding, AGX_APPLE9_ENC_STORE_UNIFORM);

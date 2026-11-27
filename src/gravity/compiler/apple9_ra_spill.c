@@ -2490,8 +2490,6 @@ apple9_ra_spill(struct agx_apple9_vir_program *program,
       return false;
    }
 
-   agx_apple9_vir_ensure_indexed(program);
-
    unsigned num_blocks = program->num_cfg_blocks;
    if (num_blocks == 0)
       return true;
@@ -2770,7 +2768,6 @@ apple9_ra_spill(struct agx_apple9_vir_program *program,
    /* Step 6: Prune dead pure ALU / constants left behind by remat. */
    if (!vir_post_spill_dce(program, state))
       return false;
-   agx_apple9_vir_ensure_indexed(program);
 
    return true;
 }

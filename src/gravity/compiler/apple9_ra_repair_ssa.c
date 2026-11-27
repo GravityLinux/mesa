@@ -487,10 +487,8 @@ apple9_reindex_ssa(struct agx_apple9_vir_program *program,
                    const uint32_t *homes, unsigned homes_cap)
 {
    unsigned old_count = program->value_count;
-   if (!old_count) {
-      agx_apple9_vir_ensure_indexed(program);
+   if (!old_count)
       return true;
-   }
 
    uint32_t *remap = malloc(old_count * sizeof(uint32_t));
    BITSET_WORD *has_def = BITSET_CALLOC(old_count);
@@ -716,7 +714,6 @@ apple9_reindex_ssa(struct agx_apple9_vir_program *program,
    free(has_def);
    free(referenced);
    agx_apple9_invalidate_uses(program);
-   agx_apple9_vir_ensure_indexed(program);
    return true;
 }
 
@@ -731,19 +728,15 @@ apple9_ra_repair_ssa(struct agx_apple9_vir_program *program,
 {
    if (!program)
       return false;
-   if (!program->blocks || program->value_count == 0) {
-      agx_apple9_vir_ensure_indexed(program);
+   if (!program->blocks || program->value_count == 0)
       return true;
-   }
 
    if (program->num_cfg_blocks == 0 && !agx_apple9_vir_build_logical_cfg(program))
       return false;
 
    unsigned num_blocks = program->num_cfg_blocks;
-   if (num_blocks == 0) {
-      agx_apple9_vir_ensure_indexed(program);
+   if (num_blocks == 0)
       return true;
-   }
 
    unsigned n = program->value_count;
    if (state && !apple9_ra_spill_state_ensure(state, n))

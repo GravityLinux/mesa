@@ -1024,30 +1024,17 @@ apple9_ra_lower_phi_edge_internal(struct agx_apple9_vir_program *program,
 }
 
 bool
-apple9_ra_lower_phi_edge_no_reindex(struct agx_apple9_vir_program *program,
-                                    struct agx_apple9_block *pred,
-                                    struct agx_apple9_block *succ,
-                                    const struct apple9_ra_assignment *assign,
-                                    const struct apple9_ra_pcopy_opts *opts)
-{
-   return apple9_ra_lower_phi_edge_internal(program, pred, succ, assign, opts,
-                                            NULL, NULL, 0);
-}
-
-#ifdef APPLE9_RA_VALIDATE
-bool
 apple9_ra_lower_phi_edge(struct agx_apple9_vir_program *program,
                          struct agx_apple9_block *pred,
                          struct agx_apple9_block *succ,
                          const struct apple9_ra_assignment *assign,
                          const struct apple9_ra_pcopy_opts *opts)
 {
-   bool ok = apple9_ra_lower_phi_edge_no_reindex(program, pred, succ, assign, opts);
-   if (ok && program)
-      agx_apple9_vir_ensure_indexed(program);
-   return ok;
+   return apple9_ra_lower_phi_edge_internal(program, pred, succ, assign, opts,
+                                            NULL, NULL, 0);
 }
 
+#ifdef APPLE9_RA_VALIDATE
 bool
 apple9_ra_lower_all_phi_edges(struct agx_apple9_vir_program *program,
                               const struct apple9_ra_assignment *assign,
@@ -1057,16 +1044,13 @@ apple9_ra_lower_all_phi_edges(struct agx_apple9_vir_program *program,
    if (!program)
       return false;
 
-   agx_apple9_vir_ensure_indexed(program);
-
    /* Snapshot scalar VIR_IMM SSA definitions once before emitting any physical
     * edge copies (which set ins->phys_op). */
    unsigned vcount = program->value_count;
    bool *ssa_is_imm = vcount ? calloc(vcount, sizeof(bool)) : NULL;
    uint32_t *ssa_imm_val = vcount ? calloc(vcount, sizeof(uint32_t)) : NULL;
    if (ssa_is_imm && ssa_imm_val) {
-      for (unsigned i = 0; i < program->instruction_count; ++i) {
-         const struct agx_apple9_vir_instr *ins = program->instructions[i];
+      agx_apple9_foreach_instr_global(program, _b, ins) {
          if (ins->op == AGX_APPLE9_VIR_IMM &&
              !ins->phys_op &&
              ins->dest < vcount && ins->dest_components == 1) {
@@ -1113,7 +1097,6 @@ apple9_ra_lower_all_phi_edges(struct agx_apple9_vir_program *program,
       util_dynarray_fini(&to_remove);
    }
 
-   agx_apple9_vir_ensure_indexed(program);
    return true;
 }
 #endif

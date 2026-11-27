@@ -4,6 +4,7 @@
  */
 
 #include "agx_apple9_builder.h"
+#include "agx_apple9_ir_test_support.h"
 #include "apple9_ra_assign.h"
 #include "apple9_ra_pcopy.h"
 #include "apple9_ra_sched.h"
@@ -137,7 +138,7 @@ verify_binary_emission(const agx_apple9_vir_program *p)
 
    unsigned total_bytes = 0;
    for (unsigned i = 0; i < p->instruction_count; ++i) {
-      const agx_apple9_vir_instr *ins = p->instructions[i];
+      const agx_apple9_vir_instr *ins = a9_test_instr(p, i);
       if (ins->op == AGX_APPLE9_VIR_DEVICE_STORE) {
          /* Device stores use the scalar/vector helper packers directly. */
          agx_apple9_packed_instruction packed = {};
@@ -373,7 +374,6 @@ TEST_F(Apple9RaAssignTest, NestedLoopsPhiWebCoalescing)
    emit_halt();
 
    /* Wire canonical phi operands: pred 0 = entry/outer, pred 1 = latch/body. */
-   agx_apple9_vir_reindex(&p);
    auto *phi_outer = agx_apple9_block_first_instr(outer_hdr);
    auto *phi_inner = agx_apple9_block_first_instr(inner_hdr);
    *agx_apple9_vir_src_ptr(phi_outer, 0) = zero;
@@ -481,7 +481,6 @@ TEST_F(Apple9RaAssignTest, WidePhiOverTenPredecessors)
    agx_apple9_block_begin(&p, merge);
    uint32_t phi_v = agx_apple9_vir_emit_phi_canonical(&p, merge, kNumArms);
    ASSERT_NE(phi_v, AGX_APPLE9_VREG_INVALID);
-   agx_apple9_vir_reindex(&p);
    auto *phi = agx_apple9_block_first_instr(merge);
    ASSERT_NE(phi->phi_srcs, nullptr); /* Confirm sideband array is used! */
    for (unsigned i = 0; i < kNumArms; ++i)
@@ -545,7 +544,6 @@ TEST_F(Apple9RaAssignTest, PhiSwapCyclesRotationInLoop)
    uint32_t px = agx_apple9_vir_emit_phi_canonical(&p, header, 2);
    uint32_t py = agx_apple9_vir_emit_phi_canonical(&p, header, 2);
 
-   agx_apple9_vir_reindex(&p);
    auto *ins = agx_apple9_block_first_instr(header);
    /* 3-cycle: a <- b <- c <- a */
    *agx_apple9_vir_src_ptr(ins, 0) = init_a;
@@ -705,24 +703,24 @@ TEST_F(Apple9RaAssignTest, AlignedTuplesCollectSplitReuseCacheAndRetainMask)
       &p, AGX_APPLE9_VIR_DEVICE_LOAD, AGX_APPLE9_ENC_DEVICE_LOAD_INDIRECT,
       ind_srcs, 3, 0);
    ASSERT_NE(ind_load1, AGX_APPLE9_VREG_INVALID);
-   p.instructions[p.instruction_count - 1]->memory_bits = 32;
-   p.instructions[p.instruction_count - 1]->memory_components = 1;
-   p.instructions[p.instruction_count - 1]->memory_global = true;
-   p.instructions[p.instruction_count - 1]->producer_scoreboard_slot =
+   agx_apple9_last_instr(&p)->memory_bits = 32;
+   agx_apple9_last_instr(&p)->memory_components = 1;
+   agx_apple9_last_instr(&p)->memory_global = true;
+   agx_apple9_last_instr(&p)->producer_scoreboard_slot =
       AGX_APPLE9_SCOREBOARD_SLOT_AUTO;
-   p.instructions[p.instruction_count - 1]->device_load_index_kind =
+   agx_apple9_last_instr(&p)->device_load_index_kind =
       AGX_APPLE9_DEVICE_LOAD_INDEX_RETAINED_GPR;
 
    uint32_t ind_load2 = agx_apple9_vir_emit(
       &p, AGX_APPLE9_VIR_DEVICE_LOAD, AGX_APPLE9_ENC_DEVICE_LOAD_INDIRECT,
       ind_srcs, 3, 0);
    ASSERT_NE(ind_load2, AGX_APPLE9_VREG_INVALID);
-   p.instructions[p.instruction_count - 1]->memory_bits = 32;
-   p.instructions[p.instruction_count - 1]->memory_components = 1;
-   p.instructions[p.instruction_count - 1]->memory_global = true;
-   p.instructions[p.instruction_count - 1]->producer_scoreboard_slot =
+   agx_apple9_last_instr(&p)->memory_bits = 32;
+   agx_apple9_last_instr(&p)->memory_components = 1;
+   agx_apple9_last_instr(&p)->memory_global = true;
+   agx_apple9_last_instr(&p)->producer_scoreboard_slot =
       AGX_APPLE9_SCOREBOARD_SLOT_AUTO;
-   p.instructions[p.instruction_count - 1]->device_load_index_kind =
+   agx_apple9_last_instr(&p)->device_load_index_kind =
       AGX_APPLE9_DEVICE_LOAD_INDEX_RETAINED_GPR;
 
    /* Consume split_wide+1, ind_load1, ind_load2, v4+2, v4+3 in a vec3 store. */
@@ -754,10 +752,10 @@ TEST_F(Apple9RaAssignTest, AlignedTuplesCollectSplitReuseCacheAndRetainMask)
    unsigned collects = 0;
    bool saw_retain = false;
    for (unsigned i = 0; i < clone.instruction_count; ++i) {
-      if (clone.instructions[i]->op == AGX_APPLE9_VIR_COLLECT)
+      if (a9_test_instr(&clone, i)->op == AGX_APPLE9_VIR_COLLECT)
          ++collects;
-      if (clone.instructions[i]->encoding == AGX_APPLE9_ENC_DEVICE_LOAD_INDIRECT &&
-          (clone.instructions[i]->retain_mask & 0x6u) == 0x6u)
+      if (a9_test_instr(&clone, i)->encoding == AGX_APPLE9_ENC_DEVICE_LOAD_INDIRECT &&
+          (a9_test_instr(&clone, i)->retain_mask & 0x6u) == 0x6u)
          saw_retain = true;
    }
    EXPECT_LE(collects, 2u);
@@ -809,7 +807,7 @@ TEST_F(Apple9RaAssignTest, ClobberOperandKilledElidedVsLivePreserved)
       unsigned mesh_src0 = AGX_APPLE9_PHYS_INVALID;
       unsigned add_src0 = AGX_APPLE9_PHYS_INVALID;
       for (unsigned i = 0; i < prog.instruction_count; ++i) {
-         const auto *ins = prog.instructions[i];
+         const auto *ins = a9_test_instr(&prog, i);
          if (ins->op == AGX_APPLE9_VIR_MESH_CONTROL)
             mesh_src0 = ins->src[0];
          if (ins->op == AGX_APPLE9_VIR_IADD)
@@ -943,7 +941,7 @@ TEST_F(Apple9RaAssignTest, ReturningDeviceAtomic16BFrameBaseOffsetWithSpilling)
    bool saw_spill = false;
    bool saw_atomic_pair = false;
    for (unsigned i = 0; i < p.instruction_count; ++i) {
-      const auto *ins = p.instructions[i];
+      const auto *ins = a9_test_instr(&p, i);
       if (ins->op == AGX_APPLE9_VIR_SPILL_STORE ||
           ins->op == AGX_APPLE9_VIR_SPILL_LOAD) {
          saw_spill = true;
@@ -952,7 +950,7 @@ TEST_F(Apple9RaAssignTest, ReturningDeviceAtomic16BFrameBaseOffsetWithSpilling)
       }
       if (ins->op == AGX_APPLE9_VIR_DEVICE_ATOMIC) {
          ASSERT_LT(i + 1, p.instruction_count);
-         const auto *next = p.instructions[i + 1];
+         const auto *next = a9_test_instr(&p, i + 1);
          EXPECT_EQ(next->op, AGX_APPLE9_VIR_DEVICE_ATOMIC_RESULT);
          EXPECT_EQ(next->src[0], ins->dest);
          EXPECT_EQ(next->producer_scoreboard_slot,
@@ -1040,7 +1038,7 @@ TEST_F(Apple9RaAssignTest, KilledSpillSaveElidesCopyReg)
     * (src[0] != COPY_REG=1) when the source died at SAVE! */
    bool saw_direct_save = false;
    for (unsigned i = 0; i < p.instruction_count; ++i) {
-      const auto *ins = p.instructions[i];
+      const auto *ins = a9_test_instr(&p, i);
       if (ins->op == AGX_APPLE9_VIR_SPILL_STORE && ins->src[0] != 1u)
          saw_direct_save = true;
    }
@@ -1121,7 +1119,7 @@ TEST_F(Apple9RaAssignTest, PrecolorAndMoveCoalescingWithImmediateCopyLowering)
 
    unsigned compact_zeros = 0;
    for (unsigned i = 0; i < p.instruction_count; ++i) {
-      const auto *ins = p.instructions[i];
+      const auto *ins = a9_test_instr(&p, i);
       if (ins->op == AGX_APPLE9_VIR_IMM &&
           ins->encoding == AGX_APPLE9_ENC_MOV_IMM_COMPACT &&
           ins->immediate == 0 && ins->dest >= 10 && ins->dest <= 13)
@@ -1200,7 +1198,6 @@ TEST_F(Apple9RaAssignTest, CrossBlockLoopSpillingWithSimulation)
    ASSERT_TRUE(agx_apple9_vir_add_abi_output(&p, final_sum, 8));
    ASSERT_TRUE(agx_apple9_vir_emit_abi_return(&p));
 
-   agx_apple9_vir_reindex(&p);
    auto *phi = agx_apple9_block_first_instr(header);
    *agx_apple9_vir_src_ptr(phi, 0) = seed;
    *agx_apple9_vir_src_ptr(phi, 1) = next_acc;
@@ -1330,7 +1327,7 @@ TEST_F(Apple9RaAssignTest, EvenGprAlignedUnpackNormAndImulWide)
    for (unsigned i = 0; i < p.instruction_count; ++i) {
       agx_apple9_packed_instruction packed = {};
       const char *reason = nullptr;
-      EXPECT_TRUE(agx_apple9_pack_vir_instruction(p.instructions[i], p.phys,
+      EXPECT_TRUE(agx_apple9_pack_vir_instruction(a9_test_instr(&p, i), p.phys,
                                                   &packed, &reason))
          << "pack failed at insn " << i << ": " << (reason ? reason : "");
       EXPECT_GT(packed.length, 0u);
@@ -1463,7 +1460,7 @@ TEST_F(Apple9RaAssignTest, ReservedScratchPrefixVacatesLiveEntryRegsAcrossPhiCyc
    agx_apple9_vir_instr *phi_ins[kCount];
    for (unsigned i = 0; i < kCount; ++i) {
       phi[i] = agx_apple9_vir_emit_phi_canonical(&p, b_hdr, 2);
-      phi_ins[i] = p.instructions[p.instruction_count - 1];
+      phi_ins[i] = agx_apple9_last_instr(&p);
    }
 
    /* Rotating phi cycle (phi[i] <- phi[(i+1) % kCount] + 1) under tight budget
@@ -1491,7 +1488,6 @@ TEST_F(Apple9RaAssignTest, ReservedScratchPrefixVacatesLiveEntryRegsAcrossPhiCyc
       *agx_apple9_vir_src_ptr(phi_ins[i], 0) = init[i];
       *agx_apple9_vir_src_ptr(phi_ins[i], 1) = next_v[i];
    }
-   agx_apple9_vir_reindex(&p);
 
    auto opts = validated_opts();
    opts.max_gprs = 16;
@@ -1564,13 +1560,13 @@ TEST_F(Apple9RaAssignTest, MultiwordSpilledTupleAcrossDiamondValidatesAllLanes)
 
    agx_apple9_block_begin(&p, b3);
    uint32_t p0 = agx_apple9_vir_emit_phi_canonical(&p, b3, 2);
-   auto *p0_ins = p.instructions[p.instruction_count - 1];
+   auto *p0_ins = agx_apple9_last_instr(&p);
    uint32_t p1 = agx_apple9_vir_emit_phi_canonical(&p, b3, 2);
-   auto *p1_ins = p.instructions[p.instruction_count - 1];
+   auto *p1_ins = agx_apple9_last_instr(&p);
    uint32_t p2 = agx_apple9_vir_emit_phi_canonical(&p, b3, 2);
-   auto *p2_ins = p.instructions[p.instruction_count - 1];
+   auto *p2_ins = agx_apple9_last_instr(&p);
    uint32_t p3 = agx_apple9_vir_emit_phi_canonical(&p, b3, 2);
-   auto *p3_ins = p.instructions[p.instruction_count - 1];
+   auto *p3_ins = agx_apple9_last_instr(&p);
 
    uint32_t s0 = emit_iadd(p0, v0 + 0);
    uint32_t s1 = emit_iadd(p1, v0 + 1);
@@ -1590,7 +1586,6 @@ TEST_F(Apple9RaAssignTest, MultiwordSpilledTupleAcrossDiamondValidatesAllLanes)
    *agx_apple9_vir_src_ptr(p1_ins, 0) = t1; *agx_apple9_vir_src_ptr(p1_ins, 1) = e1;
    *agx_apple9_vir_src_ptr(p2_ins, 0) = t2; *agx_apple9_vir_src_ptr(p2_ins, 1) = e2;
    *agx_apple9_vir_src_ptr(p3_ins, 0) = t3; *agx_apple9_vir_src_ptr(p3_ins, 1) = e3;
-   agx_apple9_vir_reindex(&p);
 
    auto opts = validated_opts();
    opts.force_spill = true;
@@ -1626,7 +1621,6 @@ TEST_F(Apple9RaAssignTest, IandnPendingSrc1NeverCommutesInPhysicalScoreboard)
    p.output = c;
 
    cfg_init(&p, {b0});
-   agx_apple9_vir_reindex(&p);
 
    auto opts = validated_opts();
    apple9_ra_assign_result res = {};
@@ -1641,7 +1635,7 @@ TEST_F(Apple9RaAssignTest, IandnPendingSrc1NeverCommutesInPhysicalScoreboard)
    bool saw_wait = false;
    bool saw_iandn = false;
    for (unsigned i = 0; i < p.instruction_count; ++i) {
-      const auto *ins = p.instructions[i];
+      const auto *ins = a9_test_instr(&p, i);
       if (ins->op == AGX_APPLE9_VIR_DEVICE_LOAD) {
          load_reg = ins->dest;
          load_slot = ins->producer_scoreboard_slot;
@@ -1686,7 +1680,7 @@ TEST_F(Apple9RaAssignTest, PrefixEntryPhiLivenessPreservesPhiSource)
       &p, AGX_APPLE9_VIR_EXEC_MASK_ELSE, AGX_APPLE9_ENC_EXEC_MASK_ELSE,
       nullptr, 0, 0));
    uint32_t phi = agx_apple9_vir_emit_phi_canonical(&p, b3, 2);
-   auto *phi_ins = p.instructions[p.instruction_count - 1];
+   auto *phi_ins = agx_apple9_last_instr(&p);
    uint32_t sum = emit_iadd(phi, v0);
    p.output = sum;
 
@@ -1698,7 +1692,6 @@ TEST_F(Apple9RaAssignTest, PrefixEntryPhiLivenessPreservesPhiSource)
 
    *agx_apple9_vir_src_ptr(phi_ins, 0) = v_then;
    *agx_apple9_vir_src_ptr(phi_ins, 1) = v_else;
-   agx_apple9_vir_reindex(&p);
 
    apple9_ra_liveness_info live = {};
    ASSERT_TRUE(apple9_ra_liveness(&p, &live));
@@ -1729,14 +1722,13 @@ TEST_F(Apple9RaAssignTest, UniformBindlessTextureSampleUnlocksHighGprs)
    uint32_t coords[2] = {x, y};
    uint32_t sample = agx_apple9_vir_emit_texture_sample(&p, coords, one, 0, 0);
    ASSERT_NE(sample, AGX_APPLE9_VREG_INVALID);
-   auto *tex = p.instructions[p.instruction_count - 1];
+   auto *tex = agx_apple9_last_instr(&p);
    ASSERT_EQ(tex->op, AGX_APPLE9_VIR_TEXTURE_SAMPLE);
    tex->texture_uniform_bindless = true;
    tex->texture_index = 4;
    p.output = sample;
 
    cfg_init(&p, {b0});
-   agx_apple9_vir_reindex(&p);
 
    /* Assign destination tuple to r72..r75 (above r63): valid when
     * texture_uniform_bindless is true, rejected when false. */
@@ -1746,7 +1738,7 @@ TEST_F(Apple9RaAssignTest, UniformBindlessTextureSampleUnlocksHighGprs)
    gpr[one] = 4;
    unsigned next_pub = 0;
    for (unsigned i = 0; i < p.instruction_count; ++i) {
-      auto *ins = p.instructions[i];
+      auto *ins = a9_test_instr(&p, i);
       if (ins == tex || ins->dest == AGX_APPLE9_VREG_INVALID)
          continue;
       if (ins->dest == x || ins->dest == y || ins->dest == one)
@@ -1796,11 +1788,11 @@ TEST_F(Apple9RaAssignTest, CollectCacheLruZeroCopyBypassAndCompactR64Steering)
       uint32_t ld = agx_apple9_vir_emit(
          &p, AGX_APPLE9_VIR_DEVICE_LOAD, AGX_APPLE9_ENC_DEVICE_LOAD_INDIRECT,
          srcs, 3, 0);
-      p.instructions[p.instruction_count - 1]->memory_components = 1;
-      p.instructions[p.instruction_count - 1]->memory_bits = 32;
-      p.instructions[p.instruction_count - 1]->scoreboard_slot =
+      agx_apple9_last_instr(&p)->memory_components = 1;
+      agx_apple9_last_instr(&p)->memory_bits = 32;
+      agx_apple9_last_instr(&p)->scoreboard_slot =
          AGX_APPLE9_SCOREBOARD_SLOT_AUTO;
-      p.instructions[p.instruction_count - 1]->device_load_index_kind =
+      agx_apple9_last_instr(&p)->device_load_index_kind =
          AGX_APPLE9_DEVICE_LOAD_INDEX_RETAINED_GPR;
       acc = emit_iadd(acc, ld);
 
@@ -1809,11 +1801,11 @@ TEST_F(Apple9RaAssignTest, CollectCacheLruZeroCopyBypassAndCompactR64Steering)
          uint32_t hld = agx_apple9_vir_emit(
             &p, AGX_APPLE9_VIR_DEVICE_LOAD, AGX_APPLE9_ENC_DEVICE_LOAD_INDIRECT,
             hot, 3, 0);
-         p.instructions[p.instruction_count - 1]->memory_components = 1;
-         p.instructions[p.instruction_count - 1]->memory_bits = 32;
-         p.instructions[p.instruction_count - 1]->scoreboard_slot =
+         agx_apple9_last_instr(&p)->memory_components = 1;
+         agx_apple9_last_instr(&p)->memory_bits = 32;
+         agx_apple9_last_instr(&p)->scoreboard_slot =
             AGX_APPLE9_SCOREBOARD_SLOT_AUTO;
-         p.instructions[p.instruction_count - 1]->device_load_index_kind =
+         agx_apple9_last_instr(&p)->device_load_index_kind =
             AGX_APPLE9_DEVICE_LOAD_INDEX_RETAINED_GPR;
          acc = emit_iadd(acc, hld);
       }
@@ -1928,7 +1920,7 @@ TEST_F(Apple9RaAssignTest, SoftFmaBankColoringAvoidsMod3Collisions)
     * its three distinct GPR sources. */
    bool found_fma = false;
    for (unsigned i = 0; i < p.instruction_count; ++i) {
-      const auto *ins = p.instructions[i];
+      const auto *ins = a9_test_instr(&p, i);
       if (ins->op != AGX_APPLE9_VIR_FMA)
          continue;
       found_fma = true;
@@ -1992,7 +1984,7 @@ TEST_F(Apple9RaAssignTest, FmaBankColoringPrioritizesSrc1Src2Mod3Separation)
 
       bool found = false;
       for (unsigned i = 0; i < p.instruction_count; ++i) {
-         const auto *ins = p.instructions[i];
+         const auto *ins = a9_test_instr(&p, i);
          if (ins->op != (half ? AGX_APPLE9_VIR_HFMA : AGX_APPLE9_VIR_FMA))
             continue;
          found = true;
@@ -2079,7 +2071,7 @@ TEST_F(Apple9RaAssignTest, FmaBankColoringPrefersLivePhiWebMemberOverDeadHistory
 
    bool found = false;
    for (unsigned i = 0; i < p.instruction_count; ++i) {
-      const auto *ins = p.instructions[i];
+      const auto *ins = a9_test_instr(&p, i);
       if (ins->op != AGX_APPLE9_VIR_FMA)
          continue;
       found = true;
@@ -2140,7 +2132,7 @@ TEST_F(Apple9RaAssignTest, CompactAluPreferenceKeepsHotFmaInR0ToR63Above64Gprs)
 
    bool found_fma = false;
    for (unsigned i = 0; i < p.instruction_count; ++i) {
-      const auto *ins = p.instructions[i];
+      const auto *ins = a9_test_instr(&p, i);
       if (ins->op != AGX_APPLE9_VIR_FMA)
          continue;
       found_fma = true;
@@ -2186,7 +2178,7 @@ TEST_F(Apple9RaAssignTest, CompactFmaCollectAffinityRefreshesAfterReleasingReusa
 
    bool found_4b_fma = false;
    for (unsigned i = 0; i < p.instruction_count; ++i) {
-      const auto *ins = p.instructions[i];
+      const auto *ins = a9_test_instr(&p, i);
       if (ins->op != AGX_APPLE9_VIR_FMA)
          continue;
       agx_apple9_packed_instruction packed = {};
@@ -2726,7 +2718,7 @@ TEST_F(Apple9RaAssignTest, Commit4ReclaimsR0AndMultiCompReuseAndRealPcopyLiveGpr
    EXPECT_EQ(res.reserved_gprs, 0u);
    unsigned ixor_count = 0;
    for (unsigned i = 0; i < p.instruction_count; ++i) {
-      if (p.instructions[i]->op == AGX_APPLE9_VIR_IXOR)
+      if (a9_test_instr(&p, i)->op == AGX_APPLE9_VIR_IXOR)
          ++ixor_count;
    }
    /* Real live_gprs finds a free temp GPR (e.g. r2) instead of 3-IXOR swap. */
@@ -2758,7 +2750,7 @@ TEST_F(Apple9RaAssignTest, DeadSharedAtomicWithLiveDataKeepsAllocatedDest)
       << (res.error ? res.error : "");
    bool found = false;
    for (unsigned i = 0; i < p.instruction_count; ++i) {
-      const agx_apple9_vir_instr *ins = p.instructions[i];
+      const agx_apple9_vir_instr *ins = a9_test_instr(&p, i);
       if (ins->op == AGX_APPLE9_VIR_SHARED_ATOMIC) {
          found = true;
          EXPECT_NE(ins->live_after_mask & 1u, 0u);

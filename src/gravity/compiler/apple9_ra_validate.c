@@ -121,11 +121,12 @@ validate_logical_cfg(const struct agx_apple9_vir_program *program,
             return false;
          }
          if (!b->nir) {
+            unsigned idx = 0;
             for (struct agx_apple9_vir_instr *ins = agx_apple9_block_first_instr(b);
-                 ins; ins = agx_apple9_instr_next(ins)) {
+                 ins; ins = agx_apple9_instr_next(ins), ++idx) {
                if (ins->dest != AGX_APPLE9_VREG_INVALID ||
                    agx_apple9_vir_nr_srcs(ins) > 0) {
-                  set_err(err, b->index, agx_apple9_instr_position(ins),
+                  set_err(err, b->index, idx,
                           "inactive synthetic block %u has SSA dataflow", b->index);
                   return false;
                }
@@ -1389,8 +1390,6 @@ apple9_ra_validate_post_ra(const struct agx_apple9_vir_program *program,
                            struct apple9_ra_validate_error *err)
 {
    clear_err(err);
-   if (program)
-      assert(!program->index_dirty);
 
    struct agx_apple9_block **blocks = NULL;
    unsigned num_blocks = 0;
@@ -1443,13 +1442,14 @@ apple9_ra_validate_post_ra(const struct agx_apple9_vir_program *program,
    }
 
    for (unsigned bi = 0; bi < num_blocks; ++bi) {
+      unsigned idx = 0;
       for (struct agx_apple9_vir_instr *ins =
               agx_apple9_block_first_instr(blocks[bi]);
-           ins; ins = agx_apple9_instr_next(ins)) {
+           ins; ins = agx_apple9_instr_next(ins), ++idx) {
          if (ins->op == AGX_APPLE9_VIR_SPILL_LOAD ||
              ins->op == AGX_APPLE9_VIR_SPILL_STORE) {
             if (ins->immediate >= APPLE9_RA_MAX_SPILL_SLOTS) {
-               set_err(err, blocks[bi]->index, agx_apple9_instr_position(ins),
+               set_err(err, blocks[bi]->index, idx,
                        "spill instruction slot m%u >= max %u", ins->immediate,
                        APPLE9_RA_MAX_SPILL_SLOTS);
                free(blocks);
@@ -1457,7 +1457,7 @@ apple9_ra_validate_post_ra(const struct agx_apple9_vir_program *program,
             }
             if (assign && assign->max_mem_slots &&
                 ins->immediate >= assign->max_mem_slots) {
-               set_err(err, blocks[bi]->index, agx_apple9_instr_position(ins),
+               set_err(err, blocks[bi]->index, idx,
                        "spill instruction slot m%u >= max_mem_slots %u",
                        ins->immediate, assign->max_mem_slots);
                free(blocks);
@@ -1715,9 +1715,9 @@ apple9_ra_validate_post_ra(const struct agx_apple9_vir_program *program,
                       actual.value == assign->imm_val[expect_val]) {
                      ok_slot = true;
                   } else {
-                     for (unsigned ii = 0; ii < program->instruction_count; ++ii) {
-                        const struct agx_apple9_vir_instr *def =
-                           program->instructions[ii];
+                     for (const struct agx_apple9_vir_instr *def =
+                             agx_apple9_first_instr(program);
+                          def; def = agx_apple9_instr_next_global(def)) {
                         if (def->op == AGX_APPLE9_VIR_IMM &&
                             !def->phys_op &&
                             def->dest == expect_val &&

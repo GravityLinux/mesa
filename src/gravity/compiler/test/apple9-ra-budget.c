@@ -3,6 +3,7 @@
  * keeps independently evolving phi values live, forcing real spill/repair.
  */
 #include "../agx_apple9_ra.c"
+#include "agx_apple9_ir_test_support.h"
 #include "compiler/nir/nir_builder.h"
 
 #define CHECK(c)                                                               \
@@ -18,7 +19,7 @@ count_spill_ops(const struct agx_apple9_vir_program *p)
 {
    unsigned spills = 0;
    for (unsigned i = 0; i < p->instruction_count; ++i) {
-      const struct agx_apple9_vir_instr *I = p->instructions[i];
+      const struct agx_apple9_vir_instr *I = a9_test_instr(p, i);
       spills += (I->op == AGX_APPLE9_VIR_SPILL_STORE ||
                  I->op == AGX_APPLE9_VIR_SPILL_LOAD || I->spill_access);
    }
@@ -88,7 +89,6 @@ check_pressure(unsigned count, bool banks, bool latency, bool masks)
    CHECK(agx_apple9_vir_emit_device_store(&p, 0, index, &hash, 1, 32));
    const char *reason = NULL;
    CHECK(agx_apple9_assign_vir_scoreboard_slots(&p, &reason));
-   agx_apple9_vir_reindex(&p);
    CHECK(agx_apple9_allocate_publications(&p, &reason));
    struct agx_apple9_vir_program full, second;
    agx_apple9_vir_init(&full);
@@ -106,9 +106,9 @@ check_pressure(unsigned count, bool banks, bool latency, bool masks)
    CHECK(full.instruction_count == second.instruction_count);
    for (unsigned i = 0; i < full.instruction_count; ++i) {
       struct agx_apple9_packed_instruction a = {0}, b = {0};
-      CHECK(agx_apple9_pack_vir_instruction(full.instructions[i], full.phys, &a,
+      CHECK(agx_apple9_pack_vir_instruction(a9_test_instr(&full, i), full.phys, &a,
                                             &reason));
-      CHECK(agx_apple9_pack_vir_instruction(second.instructions[i], second.phys,
+      CHECK(agx_apple9_pack_vir_instruction(a9_test_instr(&second, i), second.phys,
                                             &b, &reason));
       CHECK(a.length == b.length && !memcmp(a.bytes, b.bytes, a.length));
    }
@@ -185,7 +185,7 @@ check_indexed_spill_hazard_and_cost(void)
          unsigned store_slot = 0;
          bool waited = false, seen_load = false;
          for (unsigned i = 0; i < p.instruction_count; ++i) {
-            const struct agx_apple9_vir_instr *I = p.instructions[i];
+            const struct agx_apple9_vir_instr *I = a9_test_instr(&p, i);
             if (I->op == AGX_APPLE9_VIR_SPILL_STORE && !store_slot)
                store_slot = I->producer_scoreboard_slot;
             if (store_slot && !seen_load) {

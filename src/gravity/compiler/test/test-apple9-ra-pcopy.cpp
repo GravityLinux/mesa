@@ -4,6 +4,7 @@
  */
 
 #include "agx_apple9_builder.h"
+#include "agx_apple9_ir_test_support.h"
 #include "apple9_ra_pcopy.h"
 
 #include <gtest/gtest.h>
@@ -627,7 +628,6 @@ TEST_F(Apple9RaPcopyTest, LowerPhiEdgeDiamondBeforeLogicalEnd)
    *agx_apple9_vir_src_ptr(phi_a_ins, 1) = v4;
    *agx_apple9_vir_src_ptr(phi_b_ins, 0) = v3;
    *agx_apple9_vir_src_ptr(phi_b_ins, 1) = v5;
-   agx_apple9_vir_reindex(&p);
 
    apple9_ra_validate_error err = {};
    ASSERT_TRUE(apple9_ra_validate_ssa(&p, &err)) << err.message;
@@ -707,7 +707,6 @@ TEST_F(Apple9RaPcopyTest, LowerPhiEdgeMixedGprMemLoop)
    *agx_apple9_vir_src_ptr(p_gpr_ins, 1) = phi_mem;
    *agx_apple9_vir_src_ptr(p_mem_ins, 0) = v1;
    *agx_apple9_vir_src_ptr(p_mem_ins, 1) = sum;
-   agx_apple9_vir_reindex(&p);
 
    apple9_ra_validate_error err = {};
    ASSERT_TRUE(apple9_ra_validate_ssa(&p, &err)) << err.message;
@@ -808,7 +807,6 @@ TEST_F(Apple9RaPcopyTest, WideSidebandPhiOver10Preds)
    ASSERT_EQ(agx_apple9_vir_nr_srcs(phi_ins), N);
    for (unsigned i = 0; i < N; ++i)
       *agx_apple9_vir_src_ptr(phi_ins, i) = leaf_vals[i];
-   agx_apple9_vir_reindex(&p);
 
    apple9_ra_validate_error err = {};
    ASSERT_TRUE(apple9_ra_validate_ssa(&p, &err)) << err.message;
@@ -877,7 +875,7 @@ TEST_F(Apple9RaPcopyTest, ValidateSsaCatchesDominanceViolations)
       uint32_t b = emit_imm(2);
       uint32_t c = emit_iadd(a, b);
       /* Move c BEFORE b */
-      agx_apple9_vir_move_before(&p, p.instructions[2], p.instructions[1]);
+      agx_apple9_vir_move_before(&p, a9_test_instr(&p, 2), a9_test_instr(&p, 1));
       cfg_set_active(&p, {b0});
 
       apple9_ra_validate_error err = {};
@@ -1159,22 +1157,22 @@ TEST_F(Apple9RaPcopyTest, ValidatePostRaCatchesBadKillMask)
    assign.gpr = gpr.data();
 
    /* Valid kill_mask: v1 dies at ins[2], v0 and v2 die at ins[3] */
-   agx_apple9_vir_set_src_killed(p.instructions[2], 1, true);
-   agx_apple9_vir_set_src_killed(p.instructions[3], 0, true);
-   agx_apple9_vir_set_src_killed(p.instructions[3], 1, true);
+   agx_apple9_vir_set_src_killed(a9_test_instr(&p, 2), 1, true);
+   agx_apple9_vir_set_src_killed(a9_test_instr(&p, 3), 0, true);
+   agx_apple9_vir_set_src_killed(a9_test_instr(&p, 3), 1, true);
 
    apple9_ra_validate_error err = {};
    ASSERT_TRUE(apple9_ra_validate_post_ra(&p, &assign, &err)) << err.message;
 
    /* False kill: mark v0 killed at ins[2] even though ins[3] still uses v0! */
-   agx_apple9_vir_set_src_killed(p.instructions[2], 0, true);
+   agx_apple9_vir_set_src_killed(a9_test_instr(&p, 2), 0, true);
    EXPECT_FALSE(apple9_ra_validate_post_ra(&p, &assign, &err));
    EXPECT_NE(std::string(err.message).find("kill_mask"), std::string::npos)
       << err.message;
 
    /* Clear false kill, set out-of-range bit 5 on 2-src ins[2] */
-   agx_apple9_vir_set_src_killed(p.instructions[2], 0, false);
-   agx_apple9_vir_set_src_killed(p.instructions[2], 5, true);
+   agx_apple9_vir_set_src_killed(a9_test_instr(&p, 2), 0, false);
+   agx_apple9_vir_set_src_killed(a9_test_instr(&p, 2), 5, true);
    EXPECT_FALSE(apple9_ra_validate_post_ra(&p, &assign, &err));
    EXPECT_NE(std::string(err.message).find("kill_mask"), std::string::npos)
       << err.message;
@@ -1202,7 +1200,7 @@ TEST_F(Apple9RaPcopyTest, ValidatePostRaCatchesClobberAndReuseKilledAndTuple)
       ASSERT_TRUE(apple9_ra_validate_post_ra(&p, &assign, &err)) << err.message;
 
       /* Marking retain_mask bit 0 forbids reusing r2 */
-      p.instructions[2]->retain_mask = 1u;
+      a9_test_instr(&p, 2)->retain_mask = 1u;
       EXPECT_FALSE(apple9_ra_validate_post_ra(&p, &assign, &err));
       EXPECT_NE(std::string(err.message).find("retained"), std::string::npos)
          << err.message;
@@ -1356,7 +1354,6 @@ TEST_F(Apple9RaPcopyTest, ThenArmTrailingExecMaskElsePlacesPhiCopiesBeforeElse)
    agx_apple9_vir_instr *phi_ins = agx_apple9_block_first_instr(b_merge);
    *agx_apple9_vir_src_ptr(phi_ins, 0) = v_then;
    *agx_apple9_vir_src_ptr(phi_ins, 1) = v_else;
-   agx_apple9_vir_reindex(&p);
 
    /* Anchor for b_then must be EXEC_MASK_ELSE, not JMP_EXEC_NONE. */
    agx_apple9_vir_instr *anchor = apple9_ra_block_logical_end_anchor(b_then);
@@ -1427,7 +1424,6 @@ TEST_F(Apple9RaPcopyTest, ValidatePostRaRejectsClobberedProgramOutput)
    p.output = out_v;
 
    cfg_set_active(&p, {b0});
-   agx_apple9_vir_reindex(&p);
 
    std::vector<uint8_t> gpr(p.value_count, 0);
    gpr[out_v] = 4;
@@ -1531,7 +1527,6 @@ TEST_F(Apple9RaPcopyTest, PhiEdgeCompactImmediateLoweringAndValidator)
    *agx_apple9_vir_src_ptr(i_mid, 1) = c_zero;
    *agx_apple9_vir_src_ptr(i_hi, 0) = v1;
    *agx_apple9_vir_src_ptr(i_hi, 1) = c_big;
-   agx_apple9_vir_reindex(&p);
 
    std::vector<uint8_t> gpr(p.value_count, 0);
    gpr[c_zero] = 10;
@@ -1543,9 +1538,9 @@ TEST_F(Apple9RaPcopyTest, PhiEdgeCompactImmediateLoweringAndValidator)
    gpr[p_hi] = 70;  /* >= 64: c_big (0) -> keep GPR MOV (no 2-op bridge) */
    gpr[sum] = 6;
    for (unsigned i = 0; i < p.instruction_count; ++i) {
-      if (p.instructions[i]->op == AGX_APPLE9_VIR_IADD &&
-          p.instructions[i]->dest != sum)
-         gpr[p.instructions[i]->dest] = 7;
+      if (a9_test_instr(&p, i)->op == AGX_APPLE9_VIR_IADD &&
+          a9_test_instr(&p, i)->dest != sum)
+         gpr[a9_test_instr(&p, i)->dest] = 7;
    }
 
    apple9_ra_assignment assign = {};

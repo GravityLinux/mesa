@@ -700,8 +700,7 @@ compute_value_max_gprs(const struct agx_apple9_vir_program *p, void *mem_ctx)
       max_gpr[v] = bound;
    }
 
-   for (unsigned i = 0; i < p->instruction_count; ++i) {
-      const struct agx_apple9_vir_instr *ins = p->instructions[i];
+   agx_apple9_foreach_instr_global(p, _b, ins) {
       if (ins->encoding == AGX_APPLE9_ENC_PSEUDO)
          continue;
 
@@ -2257,8 +2256,6 @@ apple9_ra_pressure_schedule_opts(struct agx_apple9_vir_program *p,
       return false;
    }
 
-   agx_apple9_vir_ensure_indexed(p);
-
    const size_t live_words = BITSET_WORDS(MAX2(p->value_count, 1u));
    const size_t live_bytes = live_words * sizeof(BITSET_WORD);
    const size_t sched_sparse_word_limit = 2u * 1024u * 1024u;
@@ -2678,7 +2675,6 @@ apple9_ra_pressure_schedule_opts(struct agx_apple9_vir_program *p,
    ralloc_free(mem_ctx);
 
    if (any_reordered) {
-      agx_apple9_vir_ensure_indexed(p);
       unsigned global_peak = 0;
       for (unsigned b = 0; b < liveness.num_cfg_blocks; ++b)
          global_peak = MAX2(global_peak, liveness.block_peak_gprs[b]);

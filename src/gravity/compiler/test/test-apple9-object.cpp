@@ -3,6 +3,7 @@
  */
 #include "agx_apple9_encoding.h"
 #include "agx_apple9_ir.h"
+#include "agx_apple9_ir_test_support.h"
 #include "agx_apple9_mesh.h"
 #include "agx_apple9_dag_cache.h"
 extern "C" {
@@ -187,25 +188,26 @@ check_live_values(unsigned pressure, unsigned calls, std::set<unsigned> &lanes)
    std::vector<unsigned> offsets(p.instruction_count + 1);
    for (unsigned i = 0; i < p.instruction_count; ++i) {
       agx_apple9_packed_instruction packed;
-      ASSERT_TRUE(agx_apple9_pack_vir_instruction(p.instructions[i], p.phys,
+      ASSERT_TRUE(agx_apple9_pack_vir_instruction(a9_test_instr(&p, i), p.phys,
                                                 &packed, &reason)) << reason;
       offsets[i + 1] = offsets[i] + packed.length;
    }
    unsigned call_count = 0;
    for (unsigned i = 0; i < p.instruction_count; ++i) {
-      const auto *I = p.instructions[i];
+      const auto *I = a9_test_instr(&p, i);
       if (I->op != AGX_APPLE9_VIR_OBJECT_CALL)
          continue;
       ++call_count;
       ASSERT_TRUE(I->branch_target);
-      EXPECT_GT(I->branch_target->start_index, i);
-      ASSERT_EQ(p.instructions[i + 1]->op, AGX_APPLE9_VIR_OBJECT_RESUME);
+      const unsigned target_idx = a9_test_block_start(&p, I->branch_target);
+      EXPECT_GT(target_idx, i);
+      ASSERT_EQ(a9_test_instr(&p, i + 1)->op, AGX_APPLE9_VIR_OBJECT_RESUME);
       agx_apple9_vir_instr resolved = *I;
-      resolved.immediate = offsets[I->branch_target->start_index] - offsets[i];
+      resolved.immediate = offsets[target_idx] - offsets[i];
       agx_apple9_packed_instruction packed;
       ASSERT_TRUE(agx_apple9_pack_vir_instruction(&resolved, p.phys, &packed, &reason));
       EXPECT_EQ(offsets[i] + call_displacement(packed.bytes),
-                offsets[I->branch_target->start_index]);
+                offsets[target_idx]);
    }
    EXPECT_EQ(call_count, calls);
 
@@ -216,10 +218,11 @@ check_live_values(unsigned pressure, unsigned calls, std::set<unsigned> &lanes)
       std::vector<unsigned> callees;
       const agx_apple9_vir_instr *first_call = nullptr;
       for (unsigned i = 0; i < p.instruction_count; ++i) {
-         if (p.instructions[i]->op != AGX_APPLE9_VIR_OBJECT_CALL)
+         const auto *I = a9_test_instr(&p, i);
+         if (I->op != AGX_APPLE9_VIR_OBJECT_CALL)
             continue;
-         first_call = first_call ?: p.instructions[i];
-         callees.push_back(p.instructions[i]->branch_target->start_index);
+         first_call = first_call ?: I;
+         callees.push_back(a9_test_block_start(&p, I->branch_target));
       }
       ASSERT_GE(callees.size(), 2u);
       ASSERT_LT(offsets[callees[0]], offsets[callees[1]]);
@@ -241,7 +244,7 @@ check_live_values(unsigned pressure, unsigned calls, std::set<unsigned> &lanes)
       unsigned pc = 0, return_pc = 0, returns = 0, resumes = 0;
       unsigned pending = 0, steps = 0;
       while (pc < p.instruction_count && steps++ < 1000) {
-         const auto *I = p.instructions[pc++];
+         const auto *I = a9_test_instr(&p, pc++);
          auto read = [&](unsigned s) {
             if (I->alu_src_immediate_mask & (1u << s))
                return I->alu_src_value[s];
@@ -270,7 +273,7 @@ check_live_values(unsigned pressure, unsigned calls, std::set<unsigned> &lanes)
             EXPECT_EQ(pending, 0u);
             EXPECT_EQ(return_pc, 0u);
             return_pc = pc;
-            pc = I->branch_target->start_index;
+            pc = a9_test_block_start(&p, I->branch_target);
             break;
          case AGX_APPLE9_VIR_OBJECT_RETURN:
             EXPECT_EQ(pending, 0u);

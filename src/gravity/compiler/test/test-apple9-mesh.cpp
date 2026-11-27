@@ -2,6 +2,7 @@
  * SPDX-License-Identifier: MIT
  */
 #include "agx_apple9_ir.h"
+#include "agx_apple9_ir_test_support.h"
 #include "agx_apple9_builder.h"
 #include "agx_apple9_mesh.h"
 #include "agx_apple9_mesh_encoding.h"
@@ -286,8 +287,8 @@ TEST(Apple9MeshIR, AllocationPreservesReadClearAndTupleInputsUsedLater)
                AGX_APPLE9_ENC_WORKGROUP_BARRIER, nullptr, 0, 0));
             ASSERT_TRUE(a9_mesh_control(&p, values[0],
                                                          values[1], true));
-            p.instructions[p.instruction_count - 1]->src_hi_mask = high;
-            const auto *control = p.instructions[p.instruction_count - 1];
+            agx_apple9_last_instr(&p)->src_hi_mask = high;
+            const auto *control = agx_apple9_last_instr(&p);
             EXPECT_FALSE(agx_apple9_instr_is_pure_alu(control));
             EXPECT_EQ(agx_apple9_find_operand(control->encoding,
                                               AGX_APPLE9_OPERAND_SRC0)
@@ -336,7 +337,7 @@ TEST(Apple9MeshIR, AllocationPreservesReadClearAndTupleInputsUsedLater)
             uint32_t scratch[AGX_APPLE9_SAVE_WORD_COUNT] = {};
             unsigned controls = 0, channels = 0, scalars = 0;
             for (unsigned i = 0; i < p.instruction_count; ++i) {
-               const auto *I = p.instructions[i];
+               const auto *I = a9_test_instr(&p, i);
                agx_apple9_packed_instruction packed = {};
                ASSERT_TRUE(
                   agx_apple9_pack_vir_instruction(I, p.phys, &packed, &reason))
@@ -437,7 +438,7 @@ TEST(Apple9MeshIR, CountOnlyProducerSurvivesAndDrainsInputs)
    ASSERT_TRUE(agx_apple9_allocate_shared(&p, b.shader, &reason)) << reason;
    unsigned controls = 0, pending = 0;
    for (unsigned i = 0; i < p.instruction_count; ++i) {
-      const auto *I = p.instructions[i];
+      const auto *I = a9_test_instr(&p, i);
       agx_apple9_packed_instruction packed = {};
       ASSERT_TRUE(agx_apple9_pack_vir_instruction(I, p.phys, &packed, &reason));
       if (I->scoreboard_slot)
@@ -497,7 +498,7 @@ TEST(Apple9MeshIR, SubmitsDrainIndependentProducers)
          ASSERT_TRUE(agx_apple9_allocate_shared(&p, b.shader, &reason)) << reason;
          unsigned pending = 0, issued = 0, waited = 0, submits = 0;
          for (unsigned i = 0; i < p.instruction_count; ++i) {
-            const auto *I = p.instructions[i];
+            const auto *I = a9_test_instr(&p, i);
             agx_apple9_packed_instruction packed = {};
             ASSERT_TRUE(agx_apple9_pack_vir_instruction(I, p.phys, &packed,
                                                       &reason)) << reason;
@@ -530,7 +531,7 @@ TEST(Apple9MeshIR, SubmitsDrainIndependentProducers)
                EXPECT_EQ(I->scoreboard_slot != 0, count != 0);
                EXPECT_EQ(I->producer_scoreboard_slot, 0u);
                if (i) {
-                  EXPECT_NE(p.instructions[i - 1]->op, AGX_APPLE9_VIR_WAIT);
+                  EXPECT_NE(a9_test_instr(&p, i - 1)->op, AGX_APPLE9_VIR_WAIT);
                }
             }
          }
@@ -575,7 +576,7 @@ TEST(Apple9MeshIR, ConsumedLoadDoesNotCreateASubmitWait)
       ASSERT_TRUE(agx_apple9_allocate_shared(&p, b.shader, &reason)) << reason;
       unsigned slot = 0, handoffs = 0, submits = 0;
       for (unsigned i = 0; i < p.instruction_count; ++i) {
-         const auto *I = p.instructions[i];
+         const auto *I = a9_test_instr(&p, i);
          agx_apple9_packed_instruction packed = {};
          ASSERT_TRUE(agx_apple9_pack_vir_instruction(I, p.phys, &packed,
                                                    &reason)) << reason;
@@ -751,7 +752,7 @@ protected:
       ASSERT_TRUE(agx_apple9_allocate_shared(&p, b.shader, &reason)) << reason;
       unsigned waits = 0;
       for (unsigned i = 0; i < p.instruction_count; ++i) {
-         const auto *I = p.instructions[i];
+         const auto *I = a9_test_instr(&p, i);
          agx_apple9_packed_instruction packed = {};
          ASSERT_TRUE(agx_apple9_pack_vir_instruction(I, p.phys, &packed,
                                                    &reason)) << reason;
@@ -772,7 +773,7 @@ protected:
                     unsigned slot = 1)
    {
       for (unsigned i = 0; i < p.instruction_count; ++i) {
-         const auto *I = p.instructions[i];
+         const auto *I = a9_test_instr(&p, i);
          if (I->op != op || occurrence--)
             continue;
          EXPECT_EQ(I->scoreboard_slot, slot);
@@ -784,11 +785,11 @@ protected:
    void wait_before(enum agx_apple9_vir_opcode op, unsigned occurrence = 0)
    {
       for (unsigned i = 0; i < p.instruction_count; ++i) {
-         if (p.instructions[i]->op != op || occurrence--)
+         if (a9_test_instr(&p, i)->op != op || occurrence--)
             continue;
          ASSERT_GT(i, 0u);
-         EXPECT_EQ(p.instructions[i - 1]->op, AGX_APPLE9_VIR_WAIT);
-         EXPECT_EQ(p.instructions[i - 1]->immediate, 0x01u);
+         EXPECT_EQ(a9_test_instr(&p, i - 1)->op, AGX_APPLE9_VIR_WAIT);
+         EXPECT_EQ(a9_test_instr(&p, i - 1)->immediate, 0x01u);
          return;
       }
       FAIL() << "missing consumer " << op;
@@ -936,7 +937,7 @@ TEST_F(Apple9MeshCompletion, ControlInBackedgeIsACompileError)
    ASSERT_TRUE(agx_apple9_vir_emit_side_effect(
       &p, AGX_APPLE9_VIR_JMP_EXEC_ANY, AGX_APPLE9_ENC_JMP_EXEC_ANY,
       nullptr, 0, 0));
-   p.instructions[p.instruction_count - 1]->branch_target = blocks[1];
+   agx_apple9_last_instr(&p)->branch_target = blocks[1];
    begin(2);
    submit(false);
    rejected("Apple9 MESH_CONTROL inside a loop is unsafe");
@@ -963,7 +964,7 @@ TEST_F(Apple9MeshCompletion, ControlBeforeLoopRemainsValid)
    ASSERT_TRUE(agx_apple9_vir_emit_side_effect(
       &p, AGX_APPLE9_VIR_JMP_EXEC_ANY, AGX_APPLE9_ENC_JMP_EXEC_ANY,
       nullptr, 0, 0));
-   p.instructions[p.instruction_count - 1]->branch_target = blocks[1];
+   agx_apple9_last_instr(&p)->branch_target = blocks[1];
    begin(2);
    submit(true);
    allocate(1);
@@ -1003,7 +1004,7 @@ TEST_F(Apple9MeshCompletion, PendingControlExcludesSlotsOneAndTwo)
    unsigned slots = 0, loads = 0;
    bool retired = false;
    for (unsigned i = 0; i < p.instruction_count; ++i) {
-      const auto *I = p.instructions[i];
+      const auto *I = a9_test_instr(&p, i);
       retired |= I->op == AGX_APPLE9_VIR_WAIT;
       if (I->op != AGX_APPLE9_VIR_DEVICE_LOAD)
          continue;
@@ -1041,7 +1042,7 @@ TEST_F(Apple9MeshCompletion, ExhaustionJoinsLoadsWithoutReusingControlSlots)
    allocate(1);
    unsigned slots = 0, loads = 0, waits = 0;
    for (unsigned i = 0; i < p.instruction_count; ++i) {
-      const auto *I = p.instructions[i];
+      const auto *I = a9_test_instr(&p, i);
       waits += I->op == AGX_APPLE9_VIR_WAIT;
       if (I->op != AGX_APPLE9_VIR_DEVICE_LOAD)
          continue;
@@ -1091,7 +1092,7 @@ TEST_F(Apple9MeshCompletion, JoinedSlotOneResultAndControlFoldTogether)
    allocate({0x01});
    unsigned loads = 0, consumers = 0;
    for (unsigned i = 0; i < p.instruction_count; ++i) {
-      const auto *I = p.instructions[i];
+      const auto *I = a9_test_instr(&p, i);
       if (I->op == AGX_APPLE9_VIR_DEVICE_LOAD) {
          EXPECT_EQ(I->producer_scoreboard_slot, loads++ ? 1u : 6u);
       }
@@ -1110,7 +1111,7 @@ TEST_F(Apple9MeshCompletion, EndOfProgramDrainsControl)
    control();
    allocate(1);
    ASSERT_GT(p.instruction_count, 0u);
-   EXPECT_EQ(p.instructions[p.instruction_count - 1]->op, AGX_APPLE9_VIR_WAIT);
+   EXPECT_EQ(agx_apple9_last_instr(&p)->op, AGX_APPLE9_VIR_WAIT);
 }
 
 TEST_F(Apple9MeshCompletion, StoreAndForwardExecScopeLeaveControlPending)
@@ -1271,7 +1272,7 @@ TEST(Apple9MeshIR, AuxiliaryClassRetainsLiveValueAndDetectsClobberMutation)
    uint32_t outputs[2] = {};
    unsigned controls = 0;
    for (unsigned i = 0; i < p.instruction_count; ++i) {
-      auto *I = p.instructions[i];
+      auto *I = a9_test_instr(&p, i);
       for (unsigned m = 0; m < 2; ++m) {
          switch (I->op) {
          case AGX_APPLE9_VIR_IMM:
@@ -1695,7 +1696,7 @@ TEST(Apple9MemEncoding, NativeImageWrite3DCube16BitFragmentAndFences)
       ASSERT_TRUE(agx_apple9_vir_emit_side_effect(
          &vp, AGX_APPLE9_VIR_EXEC_MASK_PUSH, AGX_APPLE9_ENC_EXEC_MASK_PUSH,
          nullptr, 0, AGX_APPLE9_EXEC_MASK_SOURCE(0)));
-      vp.instructions[vp.instruction_count - 1]->scoreboard_slot =
+      agx_apple9_last_instr(&vp)->scoreboard_slot =
          AGX_APPLE9_SCOREBOARD_SLOT_1;
       ASSERT_TRUE(agx_apple9_vir_emit_side_effect(
          &vp, AGX_APPLE9_VIR_EXEC_MASK_POP, AGX_APPLE9_ENC_EXEC_MASK_POP,
@@ -1714,27 +1715,27 @@ TEST(Apple9MemEncoding, NativeImageWrite3DCube16BitFragmentAndFences)
       /* Negative contract checks (MEDIUM #7): out-of-range fence_slot_mask and
        * malformed ENC_PSEUDO on non-compiler-barrier DEVICE_FENCE must fail
        * cleanly without aborting. */
-      vp.instructions[2]->fence_slot_mask = 0x40;
+      a9_test_instr(&vp, 2)->fence_slot_mask = 0x40;
       EXPECT_FALSE(agx_apple9_validate_vir_allocation(&vp, &reason));
-      EXPECT_FALSE(agx_apple9_pack_vir_instruction(vp.instructions[2], zero_phys,
+      EXPECT_FALSE(agx_apple9_pack_vir_instruction(a9_test_instr(&vp, 2), zero_phys,
                                                    &packed, &reason));
-      vp.instructions[2]->fence_slot_mask = 0;
+      a9_test_instr(&vp, 2)->fence_slot_mask = 0;
 
-      vp.instructions[3]->fence_slot_mask = 0x01;
+      a9_test_instr(&vp, 3)->fence_slot_mask = 0x01;
       EXPECT_FALSE(agx_apple9_validate_vir_allocation(&vp, &reason));
-      EXPECT_FALSE(agx_apple9_pack_vir_instruction(vp.instructions[3], zero_phys,
+      EXPECT_FALSE(agx_apple9_pack_vir_instruction(a9_test_instr(&vp, 3), zero_phys,
                                                    &packed, &reason));
-      vp.instructions[3]->fence_slot_mask = 0;
+      a9_test_instr(&vp, 3)->fence_slot_mask = 0;
 
-      vp.instructions[4]->fence_slot_mask = 0x01;
+      a9_test_instr(&vp, 4)->fence_slot_mask = 0x01;
       EXPECT_FALSE(agx_apple9_validate_vir_allocation(&vp, &reason));
-      EXPECT_FALSE(agx_apple9_pack_vir_instruction(vp.instructions[4], zero_phys,
+      EXPECT_FALSE(agx_apple9_pack_vir_instruction(a9_test_instr(&vp, 4), zero_phys,
                                                    &packed, &reason));
-      vp.instructions[4]->fence_slot_mask = 0;
+      a9_test_instr(&vp, 4)->fence_slot_mask = 0;
 
-      vp.instructions[2]->encoding = AGX_APPLE9_ENC_PSEUDO;
+      a9_test_instr(&vp, 2)->encoding = AGX_APPLE9_ENC_PSEUDO;
       EXPECT_FALSE(agx_apple9_validate_vir_allocation(&vp, &reason));
-      EXPECT_FALSE(agx_apple9_pack_vir_instruction(vp.instructions[2], zero_phys,
+      EXPECT_FALSE(agx_apple9_pack_vir_instruction(a9_test_instr(&vp, 2), zero_phys,
                                                    &packed, &reason));
       agx_apple9_vir_finish(&vp);
    }
@@ -1822,7 +1823,7 @@ TEST(Apple9MemEncoding, FullDimensionMinLodClampModes)
    uint32_t res = a9_emit_tex_grad(&p, grad_srcs, 0, 0, 3,
                                                    false, true);
    ASSERT_NE(res, AGX_APPLE9_VREG_INVALID);
-   const agx_apple9_vir_instr *params = p.instructions[p.instruction_count - 2];
+   const agx_apple9_vir_instr *params = a9_test_instr(&p, p.instruction_count - 2);
    EXPECT_EQ(params->encoding, AGX_APPLE9_ENC_TEXTURE_GRAD_VOLUME_MIN_LOD_PARAMS);
    EXPECT_EQ(params->nr_srcs, 10u);
    EXPECT_EQ(params->dest_components, 16u);

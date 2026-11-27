@@ -153,22 +153,14 @@ bool apple9_ra_emit_parallel_copies_vir(struct agx_apple9_vir_program *program,
 
 /* Lower canonical VIR_PHI edge copies for predecessor `pred` -> successor `succ`
  * right before `apple9_ra_block_logical_end_anchor(pred)`.
- * If `succ == NULL`, lowers all outgoing CFG edges of `pred`. Callers looping
- * over multiple blocks must call agx_apple9_vir_ensure_indexed() once after all
- * edges are lowered. */
-bool apple9_ra_lower_phi_edge_no_reindex(struct agx_apple9_vir_program *program,
-                                         struct agx_apple9_block *pred,
-                                         struct agx_apple9_block *succ,
-                                         const struct apple9_ra_assignment *assign,
-                                         const struct apple9_ra_pcopy_opts *opts);
-
-#ifdef APPLE9_RA_VALIDATE
+ * If `succ == NULL`, lowers all outgoing CFG edges of `pred`. */
 bool apple9_ra_lower_phi_edge(struct agx_apple9_vir_program *program,
                               struct agx_apple9_block *pred,
                               struct agx_apple9_block *succ,
                               const struct apple9_ra_assignment *assign,
                               const struct apple9_ra_pcopy_opts *opts);
 
+#ifdef APPLE9_RA_VALIDATE
 bool apple9_ra_lower_all_phi_edges(struct agx_apple9_vir_program *program,
                                    const struct apple9_ra_assignment *assign,
                                    const struct apple9_ra_pcopy_opts *opts,

@@ -258,10 +258,11 @@ a9_ensure_program_pub_array(struct agx_apple9_vir_program *program,
                             const char **error)
 {
    if (!program->publication) {
-      agx_apple9_vir_ensure_indexed(program);
       bool has_pub = false;
-      for (unsigned i = 0; i < program->instruction_count; ++i) {
-         if (apple9_ra_is_publication_instr(program->instructions[i])) {
+      for (const struct agx_apple9_vir_instr *ins =
+              agx_apple9_first_instr(program);
+           ins; ins = agx_apple9_instr_next_global(ins)) {
+         if (apple9_ra_is_publication_instr(ins)) {
             has_pub = true;
             break;
          }
@@ -296,12 +297,10 @@ a9_ensure_program_pub_array(struct agx_apple9_vir_program *program,
 static bool
 a9_strip_atomic_results(struct agx_apple9_vir_program *program)
 {
-   agx_apple9_vir_ensure_indexed(program);
    struct util_dynarray to_remove;
    util_dynarray_init(&to_remove, NULL);
 
-   for (unsigned i = 0; i < program->instruction_count; ++i) {
-      struct agx_apple9_vir_instr *ins = program->instructions[i];
+   agx_apple9_foreach_instr_global(program, _b, ins) {
       if (ins->op == AGX_APPLE9_VIR_DEVICE_ATOMIC_RESULT) {
          struct agx_apple9_vir_instr **slot =
             util_dynarray_grow(&to_remove, struct agx_apple9_vir_instr *, 1);
@@ -349,7 +348,6 @@ a9_is_identity_ior(const struct agx_apple9_vir_program *program,
 static bool
 a9_eliminate_identity_copies(struct agx_apple9_vir_program *program)
 {
-   agx_apple9_vir_ensure_indexed(program);
    unsigned vcount = program->value_count;
    if (!vcount || !program->instruction_count)
       return true;
@@ -358,8 +356,7 @@ a9_eliminate_identity_copies(struct agx_apple9_vir_program *program)
    struct util_dynarray to_remove;
    util_dynarray_init(&to_remove, NULL);
 
-   for (unsigned i = 0; i < program->instruction_count; ++i) {
-      struct agx_apple9_vir_instr *ins = program->instructions[i];
+   agx_apple9_foreach_instr_global(program, _b, ins) {
       if (!a9_is_identity_ior(program, ins))
          continue;
       if (!canon) {
@@ -402,8 +399,7 @@ a9_eliminate_identity_copies(struct agx_apple9_vir_program *program)
             r = canon[r];
          canon[v] = r;
       }
-      for (unsigned i = 0; i < program->instruction_count; ++i) {
-         struct agx_apple9_vir_instr *ins = program->instructions[i];
+      agx_apple9_foreach_instr_global(program, _b, ins) {
          unsigned ns = agx_apple9_vir_nr_srcs(ins);
          for (unsigned s = 0; s < ns; ++s) {
             uint32_t *sp = agx_apple9_vir_src_ptr(ins, s);
@@ -442,7 +438,6 @@ a9_prepare_tuples_and_clobbers(struct agx_apple9_vir_program *program,
                                struct apple9_ra_spill_state *spill,
                                bool do_clobbers, const char **error)
 {
-   agx_apple9_vir_ensure_indexed(program);
    unsigned n_orig = program->instruction_count;
    if (n_orig == 0)
       return true;
@@ -459,7 +454,10 @@ a9_prepare_tuples_and_clobbers(struct agx_apple9_vir_program *program,
       *error = "out of memory preparing VIR tuples";
       return false;
    }
-   memcpy(snap, program->instructions, n_orig * sizeof(*snap));
+   unsigned snap_idx = 0;
+   agx_apple9_foreach_instr_global(program, _b, ins)
+      snap[snap_idx++] = ins;
+   assert(snap_idx == n_orig);
 
    for (unsigned i = 0; i < n_orig; ++i) {
       struct agx_apple9_vir_instr *ins = snap[i];
@@ -686,10 +684,8 @@ a9_prepare_tuples_and_clobbers(struct agx_apple9_vir_program *program,
 
    free(snap);
    free(defs);
-   if (ok) {
-      agx_apple9_vir_ensure_indexed(program);
+   if (ok)
       ok = a9_ensure_program_pub_array(program, error);
-   }
    return ok;
 }
 
@@ -3829,7 +3825,7 @@ a9_emit_phys(struct agx_apple9_vir_program *out,
 {
    if (!agx_apple9_vir_emit_side_effect(out, ins->op, ins->encoding, NULL, 0, 0))
       return false;
-   *out->instructions[out->instruction_count - 1] = *ins;
+   *agx_apple9_block_last_instr(out->current_block) = *ins;
    for (unsigned c = 0; c < ins->dest_components; ++c) {
       if (ins->dest < A9_PUB_BASE)
          out->max_phys_gpr = MAX2(out->max_phys_gpr, ins->dest + c);
@@ -4057,7 +4053,6 @@ a9_emit_phys_parallel_copies(struct agx_apple9_vir_program *out,
 static bool
 a9_remove_empty_else(struct agx_apple9_vir_program *p)
 {
-   agx_apple9_vir_ensure_indexed(p);
    if (p->instruction_count < 2)
       return true;
 
@@ -4065,17 +4060,19 @@ a9_remove_empty_else(struct agx_apple9_vir_program *p)
    bool *branch_targets = bcount ? calloc(bcount, sizeof(*branch_targets)) : NULL;
    if (bcount && !branch_targets)
       return false;
-   for (unsigned i = 0; i < p->instruction_count; ++i) {
-      struct agx_apple9_block *target = p->instructions[i]->branch_target;
+   agx_apple9_foreach_instr_global(p, _b, ins) {
+      struct agx_apple9_block *target = ins->branch_target;
       if (target && target->index < bcount)
          branch_targets[target->index] = true;
    }
 
    struct agx_apple9_vir_instr **remove = NULL;
    unsigned count = 0;
-   for (unsigned i = 0; i + 1 < p->instruction_count; ++i) {
-      struct agx_apple9_vir_instr *cur = p->instructions[i];
-      struct agx_apple9_vir_instr *next = p->instructions[i + 1];
+   for (struct agx_apple9_vir_instr *cur = agx_apple9_first_instr(p);
+        cur; cur = agx_apple9_instr_next_global(cur)) {
+      struct agx_apple9_vir_instr *next = agx_apple9_instr_next_global(cur);
+      if (!next)
+         break;
 
       /* Empty `then` arm: EXEC_MASK_PUSH immediately followed by EXEC_MASK_ELSE
        * with no branch landing between them collapses to an inverted
@@ -4107,7 +4104,7 @@ a9_remove_empty_else(struct agx_apple9_vir_program *p)
             cur->immediate ^= AGX_APPLE9_EXEC_MASK_INVERT;
             remove[count++] = next;
             /* Skip `next` so PUSH -> ELSE -> POP does not queue ELSE twice. */
-            ++i;
+            cur = next;
             continue;
          }
       }
@@ -4121,10 +4118,8 @@ a9_remove_empty_else(struct agx_apple9_vir_program *p)
       }
       remove[count++] = cur;
    }
-   if (count) {
+   if (count)
       agx_apple9_vir_remove_many(p, remove, count);
-      agx_apple9_vir_ensure_indexed(p);
-   }
    free(remove);
    free(branch_targets);
    return true;
@@ -4591,7 +4586,6 @@ a9_lower_to_physical_vir(struct agx_apple9_vir_program *program,
       return false;
    }
 
-   agx_apple9_vir_reindex(&out);
    if (!a9_remove_empty_else(&out)) {
       agx_apple9_vir_finish(&out);
       *error = "out of memory removing empty else arms";
@@ -4847,7 +4841,6 @@ apple9_ra_prepare_scheduled_internal(
       opts_in ? *opts_in : apple9_ra_assign_default_options();
 
    if (!already_validated) {
-      agx_apple9_vir_ensure_indexed(program);
       if (!agx_apple9_validate_mesh_control(program, &res->error))
          return false;
 
@@ -4872,7 +4865,6 @@ apple9_ra_prepare_scheduled_internal(
       res->error = "out of memory eliminating identity copies";
       return false;
    }
-   agx_apple9_vir_ensure_indexed(program);
 
    /* Step 2: Pre-RA tuple canonicalization (with 16-entry reuse cache +
     * retain_mask) and AGX_APPLE9_OPERAND_CLOBBER copy insertion. */
@@ -4967,7 +4959,6 @@ apple9_ra_allocate_native(struct agx_apple9_vir_program *program,
    unsigned reserved = opts.reserved_gprs;
 
    if (!opts.pre_scheduled) {
-      agx_apple9_vir_ensure_indexed(program);
       if (!agx_apple9_validate_mesh_control(program, &res->error))
          return false;
 
@@ -5755,8 +5746,7 @@ apple9_ra_allocate_native(struct agx_apple9_vir_program *program,
       }
    }
 
-   /* Reindex & refresh liveness/kill_mask if any live-range split occurred. */
-   agx_apple9_vir_ensure_indexed(program);
+   /* Refresh liveness/kill_mask if any live-range split occurred. */
    if (rctx.any_split) {
       apple9_ra_liveness_finish(&liveness);
       if (!apple9_ra_liveness(program, &liveness)) {
@@ -5873,13 +5863,12 @@ apple9_ra_allocate_native(struct agx_apple9_vir_program *program,
       };
       for (unsigned r = 0; r < reserved && r < AGX_APPLE9_GPR_COUNT; ++r)
          gpr_set(edge_opts.live_gprs, r);
-      if (!apple9_ra_lower_phi_edge_no_reindex(program, pred, NULL, &assign,
-                                               &edge_opts)) {
+      if (!apple9_ra_lower_phi_edge(program, pred, NULL, &assign,
+                                    &edge_opts)) {
          res->error = "parallel-copy phi-edge lowering failed";
          goto cleanup;
       }
    }
-   agx_apple9_vir_ensure_indexed(program);
    assign.phis_lowered = true;
 
    /* Optional Post-RA register-file validation (compact GPR[96]+MEM[n]). */

@@ -666,6 +666,10 @@ struct agx_apple9_vir_instr {
    bool scoreboard_materialize;
    /* Preserve a result handoff that releases scarce texture publications. */
    bool publication_handoff;
+
+   /* Transient pass-local instruction index (assigned on demand by passes that
+    * need dense per-instruction integer IDs; never maintained across edits). */
+   unsigned index;
 };
 
 static inline unsigned
@@ -750,7 +754,6 @@ struct agx_apple9_block {
    unsigned index;
    BITSET_WORD *live_in, *live_out;
    unsigned live_words; /* Allocated size of live_in and live_out. */
-   unsigned start_index; /* Derived analysis position, never a branch identity. */
    unsigned offset;
 };
 
@@ -782,19 +785,12 @@ struct agx_apple9_use {
 };
 
 struct agx_apple9_vir_program {
-   /* Indexed analysis view of stable, block-owned instructions. */
-   struct agx_apple9_vir_instr **instructions;
    struct agx_apple9_block *blocks, *last_block, *current_block;
    struct agx_apple9_block *allocated_blocks;
    struct agx_apple9_use_analysis *use_analysis;
    bool dependencies_finalized;
-   /* Set when block instruction lists have been mutated (move/remove/non-tail
-    * emit) so program->instructions[], node->position, and block->start_index
-    * must be refreshed via agx_apple9_vir_ensure_indexed() before indexed use. */
-   bool index_dirty;
    unsigned instruction_count;
-   unsigned unplaced_instruction_count;
-   unsigned instruction_capacity;
+   unsigned unplaced_instructions;
    unsigned num_cfg_blocks;
    unsigned value_count;
    unsigned value_capacity;
@@ -870,8 +866,6 @@ void agx_apple9_block_begin(struct agx_apple9_vir_program *program,
  * cfg_active, loop_header) from NIR block links, pruning unreachable
  * post-infinite-loop edges while keeping physical next/prev layout intact. */
 bool agx_apple9_vir_build_logical_cfg(struct agx_apple9_vir_program *program);
-/* Layout position, as of the last reindex. */
-unsigned agx_apple9_instr_position(const struct agx_apple9_vir_instr *instr);
 struct agx_apple9_block *agx_apple9_instr_block(const struct agx_apple9_vir_instr *instr);
 struct agx_apple9_vir_instr *
 agx_apple9_block_first_instr(const struct agx_apple9_block *block);
@@ -881,6 +875,95 @@ struct agx_apple9_vir_instr *
 agx_apple9_instr_next(const struct agx_apple9_vir_instr *instr);
 struct agx_apple9_vir_instr *
 agx_apple9_instr_prev(const struct agx_apple9_vir_instr *instr);
+
+static inline struct agx_apple9_vir_instr *
+agx_apple9_first_instr(const struct agx_apple9_vir_program *program)
+{
+   for (struct agx_apple9_block *b = program->blocks; b; b = b->next) {
+      struct agx_apple9_vir_instr *ins = agx_apple9_block_first_instr(b);
+      if (ins)
+         return ins;
+   }
+   return NULL;
+}
+
+static inline struct agx_apple9_vir_instr *
+agx_apple9_last_instr(const struct agx_apple9_vir_program *program)
+{
+   for (struct agx_apple9_block *b = program->last_block; b; b = b->prev) {
+      struct agx_apple9_vir_instr *ins = agx_apple9_block_last_instr(b);
+      if (ins)
+         return ins;
+   }
+   return NULL;
+}
+
+static inline struct agx_apple9_vir_instr *
+agx_apple9_instr_next_global(const struct agx_apple9_vir_instr *instr)
+{
+   struct agx_apple9_vir_instr *next = agx_apple9_instr_next(instr);
+   if (next)
+      return next;
+   for (struct agx_apple9_block *b = agx_apple9_instr_block(instr)->next;
+        b; b = b->next) {
+      next = agx_apple9_block_first_instr(b);
+      if (next)
+         return next;
+   }
+   return NULL;
+}
+
+static inline struct agx_apple9_vir_instr *
+agx_apple9_instr_prev_global(const struct agx_apple9_vir_instr *instr)
+{
+   struct agx_apple9_vir_instr *prev = agx_apple9_instr_prev(instr);
+   if (prev)
+      return prev;
+   for (struct agx_apple9_block *b = agx_apple9_instr_block(instr)->prev;
+        b; b = b->prev) {
+      prev = agx_apple9_block_last_instr(b);
+      if (prev)
+         return prev;
+   }
+   return NULL;
+}
+
+#define agx_apple9_foreach_block(program, block)                               \
+   for (struct agx_apple9_block *block = (program)->blocks; block;             \
+        block = block->next)
+
+#define agx_apple9_foreach_instr_in_block(block, instr)                        \
+   for (struct agx_apple9_vir_instr *instr =                                   \
+           agx_apple9_block_first_instr(block);                                \
+        instr; instr = agx_apple9_instr_next(instr))
+
+#define agx_apple9_foreach_instr_in_block_safe(block, instr)                   \
+   for (struct agx_apple9_vir_instr *instr =                                   \
+           agx_apple9_block_first_instr(block),                                \
+        *_next_##instr = instr ? agx_apple9_instr_next(instr) : NULL;          \
+        instr; instr = _next_##instr,                                          \
+        _next_##instr = instr ? agx_apple9_instr_next(instr) : NULL)
+
+#define agx_apple9_foreach_instr_in_block_rev(block, instr)                    \
+   for (struct agx_apple9_vir_instr *instr =                                   \
+           agx_apple9_block_last_instr(block);                                 \
+        instr; instr = agx_apple9_instr_prev(instr))
+
+/* Note: expands to nested block/instruction loops; use
+ * agx_apple9_first_instr() / agx_apple9_instr_next_global() if an early
+ * `break` is needed. */
+#define agx_apple9_foreach_instr_global(program, block, instr)                 \
+   agx_apple9_foreach_block(program, block)                                    \
+      agx_apple9_foreach_instr_in_block(block, instr)
+
+static inline unsigned
+agx_apple9_vir_number_instructions(const struct agx_apple9_vir_program *program)
+{
+   unsigned idx = 0;
+   agx_apple9_foreach_instr_global(program, _b, _ins)
+      _ins->index = idx++;
+   return idx;
+}
 
 static inline bool
 agx_apple9_is_block_entry_prefix(const struct agx_apple9_vir_instr *ins)
@@ -935,13 +1018,6 @@ void agx_apple9_vir_remove(struct agx_apple9_vir_program *program,
 void agx_apple9_vir_remove_many(struct agx_apple9_vir_program *program,
                                 struct agx_apple9_vir_instr *const *instrs,
                                 unsigned count);
-void agx_apple9_vir_reindex(struct agx_apple9_vir_program *program);
-static inline void
-agx_apple9_vir_ensure_indexed(struct agx_apple9_vir_program *program)
-{
-   if (unlikely(program->index_dirty))
-      agx_apple9_vir_reindex(program);
-}
 bool agx_apple9_instr_is_pure_alu(const struct agx_apple9_vir_instr *instruction);
 bool agx_apple9_supports_special_uniform(enum agx_apple9_vir_opcode op);
 

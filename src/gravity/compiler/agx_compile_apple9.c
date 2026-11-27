@@ -1030,10 +1030,9 @@ apple9_compile_dag_once(nir_shader *nir, struct agx_shader_part *out,
               nir->info.stage, lower.program.peak_live_gprs,
               lower.program.publication_count, lower.program.scratch_size,
               lower.program.spill_slots);
-      for (unsigned i = 0; i < lower.program.instruction_count; ++i) {
-         const struct agx_apple9_vir_instr *instruction =
-            lower.program.instructions[i];
-         fprintf(apple9_log(), "APPLE9_ALLOC i=%u op=%u enc=%u dst=", i,
+      unsigned i = 0;
+      agx_apple9_foreach_instr_global(&lower.program, _b, instruction) {
+         fprintf(apple9_log(), "APPLE9_ALLOC i=%u op=%u enc=%u dst=", i++,
                  instruction->op, instruction->encoding);
          if (instruction->dest == AGX_APPLE9_VREG_INVALID)
             fputs("-", apple9_log());
@@ -1056,23 +1055,61 @@ apple9_compile_dag_once(nir_shader *nir, struct agx_shader_part *out,
    struct apple9_emitter emitter = {.bytes = UTIL_DYNARRAY_INIT};
    struct agx_apple9_packed_instruction packed;
    unsigned *vir_offsets =
-      malloc((lower.program.instruction_count + 1) * sizeof(*vir_offsets));
+      malloc(((size_t)lower.program.instruction_count + 1) * sizeof(*vir_offsets));
    if (vir_offsets == NULL) {
       *reason = "out of memory recording Apple9 branch boundaries";
       goto fail;
    }
 
-   for (unsigned i = 0; i < lower.program.instruction_count; ++i) {
-      vir_offsets[i] = emitter.bytes.size;
-      const struct agx_apple9_vir_instr *instruction =
-         lower.program.instructions[i];
-      if (!agx_apple9_pack_vir_instruction(instruction, lower.program.phys,
-                                           &packed, reason) ||
-          (packed.length == 0 &&
-           !(instruction->op == AGX_APPLE9_VIR_DEVICE_FENCE &&
-             instruction->immediate == AGX_APPLE9_FENCE_COMPILER_BARRIER))) {
+   unsigned instr_idx = 0;
+   agx_apple9_foreach_block(&lower.program, block) {
+      block->offset = emitter.bytes.size;
+      agx_apple9_foreach_instr_in_block(block, instruction) {
+         const unsigned i = instr_idx++;
+         vir_offsets[i] = emitter.bytes.size;
+         if (!agx_apple9_pack_vir_instruction(instruction, lower.program.phys,
+                                              &packed, reason) ||
+             (packed.length == 0 &&
+              !(instruction->op == AGX_APPLE9_VIR_DEVICE_FENCE &&
+                instruction->immediate == AGX_APPLE9_FENCE_COMPILER_BARRIER))) {
+            if (agx_apple9_trace_enabled()) {
+               fprintf(apple9_log(), "APPLE9_PACK_FAIL i=%u op=%u enc=%u dst=", i,
+                       instruction->op, instruction->encoding);
+               if (instruction->dest == AGX_APPLE9_VREG_INVALID)
+                  fputs("-", apple9_log());
+               else
+                  fprintf(apple9_log(), "%c%u",
+                          lower.program.publication[instruction->dest] ? 'p' : 'r',
+                          lower.program.phys[instruction->dest]);
+               fputs(" src=", apple9_log());
+               for (unsigned s = 0; s < instruction->nr_srcs; ++s)
+                  fprintf(apple9_log(), "%s%c%u", s ? "," : "",
+                          lower.program.publication[instruction->src[s]] ? 'p' : 'r',
+                          lower.program.phys[instruction->src[s]]);
+               fprintf(apple9_log(), " tex=%u samp=%u dim=%u fetch=%u ms=%u shadow=%u "
+                       "imm=%u comps=%u mask=%x slot=%u\n",
+                       instruction->texture_index, instruction->sampler_index,
+                       instruction->texture_dimension, instruction->texture_fetch,
+                       instruction->texture_multisampled,
+                       instruction->texture_shadow, instruction->immediate,
+                       instruction->dest_components,
+                       instruction->texture_result_mask,
+                       instruction->producer_scoreboard_slot);
+            }
+            if (*reason == NULL)
+               *reason = "Apple9 DAG instruction pack failed";
+            util_dynarray_fini(&emitter.bytes);
+            free(vir_offsets);
+            goto fail;
+         }
+         if (packed.length > 0 && !apple9_emit_packed(&emitter, &packed)) {
+            *reason = "out of memory emitting Apple9 machine code";
+            util_dynarray_fini(&emitter.bytes);
+            free(vir_offsets);
+            goto fail;
+         }
          if (agx_apple9_trace_enabled()) {
-            fprintf(apple9_log(), "APPLE9_PACK_FAIL i=%u op=%u enc=%u dst=", i,
+            fprintf(apple9_log(), "APPLE9_VIR i=%u op=%u enc=%u dst=", i,
                     instruction->op, instruction->encoding);
             if (instruction->dest == AGX_APPLE9_VREG_INVALID)
                fputs("-", apple9_log());
@@ -1085,58 +1122,21 @@ apple9_compile_dag_once(nir_shader *nir, struct agx_shader_part *out,
                fprintf(apple9_log(), "%s%c%u", s ? "," : "",
                        lower.program.publication[instruction->src[s]] ? 'p' : 'r',
                        lower.program.phys[instruction->src[s]]);
-            fprintf(apple9_log(), " tex=%u samp=%u dim=%u fetch=%u ms=%u shadow=%u "
-                    "imm=%u comps=%u mask=%x slot=%u\n",
-                    instruction->texture_index, instruction->sampler_index,
-                    instruction->texture_dimension, instruction->texture_fetch,
-                    instruction->texture_multisampled,
-                    instruction->texture_shadow, instruction->immediate,
-                    instruction->dest_components,
-                    instruction->texture_result_mask,
+            fprintf(apple9_log(), " live=%#x slot=%u producer_slot=%u\n",
+                    instruction->live_after_mask, instruction->scoreboard_slot,
                     instruction->producer_scoreboard_slot);
          }
-         if (*reason == NULL)
-            *reason = "Apple9 DAG instruction pack failed";
-         util_dynarray_fini(&emitter.bytes);
-         free(vir_offsets);
-         goto fail;
-      }
-      if (packed.length > 0 && !apple9_emit_packed(&emitter, &packed)) {
-         *reason = "out of memory emitting Apple9 machine code";
-         util_dynarray_fini(&emitter.bytes);
-         free(vir_offsets);
-         goto fail;
-      }
-      if (agx_apple9_trace_enabled()) {
-         fprintf(apple9_log(), "APPLE9_VIR i=%u op=%u enc=%u dst=", i,
-                 instruction->op, instruction->encoding);
-         if (instruction->dest == AGX_APPLE9_VREG_INVALID)
-            fputs("-", apple9_log());
-         else
-            fprintf(apple9_log(), "%c%u",
-                    lower.program.publication[instruction->dest] ? 'p' : 'r',
-                    lower.program.phys[instruction->dest]);
-         fputs(" src=", apple9_log());
-         for (unsigned s = 0; s < instruction->nr_srcs; ++s)
-            fprintf(apple9_log(), "%s%c%u", s ? "," : "",
-                    lower.program.publication[instruction->src[s]] ? 'p' : 'r',
-                    lower.program.phys[instruction->src[s]]);
-         fprintf(apple9_log(), " live=%#x slot=%u producer_slot=%u\n",
-                 instruction->live_after_mask, instruction->scoreboard_slot,
-                 instruction->producer_scoreboard_slot);
       }
    }
-   vir_offsets[lower.program.instruction_count] = emitter.bytes.size;
-   agx_apple9_vir_ensure_indexed(&lower.program);
-   for (struct agx_apple9_block *block = lower.program.blocks; block; block = block->next)
-      block->offset = vir_offsets[block->start_index];
+   assert(instr_idx == lower.program.instruction_count);
+   vir_offsets[instr_idx] = emitter.bytes.size;
 
    /* Branch displacements are relative to the start of the branch, not its
     * end. Resolve them only now: COLLECT and physical phi-edge copies can emit a
     * variable number of physical instructions after allocation. */
-   for (unsigned i = 0; i < lower.program.instruction_count; ++i) {
-      const struct agx_apple9_vir_instr *instruction =
-         lower.program.instructions[i];
+   instr_idx = 0;
+   agx_apple9_foreach_instr_global(&lower.program, _b, instruction) {
+      const unsigned i = instr_idx++;
       if (instruction->op != AGX_APPLE9_VIR_JMP_EXEC_ANY &&
           instruction->op != AGX_APPLE9_VIR_JMP_EXEC_NONE &&
           instruction->op != AGX_APPLE9_VIR_OBJECT_CALL)
@@ -1177,8 +1177,11 @@ apple9_compile_dag_once(nir_shader *nir, struct agx_shader_part *out,
    if (agx_apple9_debug_enabled(AGX_A9_DBG_ASM)) {
       fprintf(apple9_log(), "%s_ASM_BEGIN stage=%u\n",
               preamble ? "APPLE9_PREAMBLE" : "APPLE9", nir->info.stage);
-      for (unsigned i = 0; i < lower.program.instruction_count; ++i) {
-         const struct agx_apple9_vir_instr *ins = lower.program.instructions[i];
+      instr_idx = 0;
+      for (const struct agx_apple9_vir_instr *ins =
+              agx_apple9_first_instr(&lower.program);
+           ins; ins = agx_apple9_instr_next_global(ins)) {
+         const unsigned i = instr_idx++;
          fprintf(apple9_log(), "APPLE9_ASM offset=%u op=%u enc=%u dst=",
                  vir_offsets[i], ins->op, ins->encoding);
          if (ins->dest == AGX_APPLE9_VREG_INVALID)
@@ -1202,8 +1205,11 @@ apple9_compile_dag_once(nir_shader *nir, struct agx_shader_part *out,
    if (!preamble && nir->info.stage == MESA_SHADER_VERTEX && varyings) {
       out->info.apple9_vary_relocs_valid = true;
       out->info.apple9_vary_reloc_count = 0;
-      for (unsigned i = 0; i < lower.program.instruction_count; ++i) {
-         const struct agx_apple9_vir_instr *ins = lower.program.instructions[i];
+      instr_idx = 0;
+      for (const struct agx_apple9_vir_instr *ins =
+              agx_apple9_first_instr(&lower.program);
+           ins; ins = agx_apple9_instr_next_global(ins)) {
+         const unsigned i = instr_idx++;
          if (ins->op != AGX_APPLE9_VIR_VARY_STORE ||
              ins->immediate < 4 || ins->immediate >= 4 + varyings->count)
             continue;
@@ -1236,27 +1242,25 @@ apple9_compile_dag_once(nir_shader *nir, struct agx_shader_part *out,
          .instructions = lower.program.instruction_count,
          .gprs = lower.program.peak_live_gprs,
       };
-      for (unsigned i = 0; i < lower.program.instruction_count; ++i) {
-         enum agx_apple9_vir_opcode op = lower.program.instructions[i]->op;
-         if (op == AGX_APPLE9_VIR_SPILL_STORE ||
-             op == AGX_APPLE9_VIR_SPILL_LOAD) {
-            const struct agx_apple9_block *block =
-               agx_apple9_instr_block(lower.program.instructions[i]);
-            unsigned depth = 0;
-            for (nir_cf_node *node = block && block->nir
-                                       ? block->nir->cf_node.parent : NULL;
-                 node; node = node->parent)
-               depth += node->type == nir_cf_node_loop;
-            /* A loop-depth heuristic, not measured invocation counts. */
-            cost->weighted_spills += 1u << (3 * MIN2(depth, 6));
-            ++cost->spills;
+      agx_apple9_foreach_block(&lower.program, block) {
+         agx_apple9_foreach_instr_in_block(block, ins) {
+            if (ins->op == AGX_APPLE9_VIR_SPILL_STORE ||
+                ins->op == AGX_APPLE9_VIR_SPILL_LOAD) {
+               unsigned depth = 0;
+               for (nir_cf_node *node = block->nir
+                                           ? block->nir->cf_node.parent : NULL;
+                    node; node = node->parent)
+                  depth += node->type == nir_cf_node_loop;
+               /* A loop-depth heuristic, not measured invocation counts. */
+               cost->weighted_spills += 1u << (3 * MIN2(depth, 6));
+               ++cost->spills;
+            }
          }
       }
    }
    if (agx_apple9_debug_enabled(AGX_A9_DBG_STATS)) {
       unsigned copies = 0, waits = 0, saves = 0, fills = 0;
-      for (unsigned i = 0; i < lower.program.instruction_count; ++i) {
-         const struct agx_apple9_vir_instr *ins = lower.program.instructions[i];
+      agx_apple9_foreach_instr_global(&lower.program, _b, ins) {
          copies += ins->op == AGX_APPLE9_VIR_IOR &&
                    ins->encoding == AGX_APPLE9_ENC_LOGIC_EXTENDED &&
                    ins->nr_srcs == 2 && ins->src[0] == ins->src[1];
@@ -1353,8 +1357,7 @@ apple9_compile_dag_once(nir_shader *nir, struct agx_shader_part *out,
    out->info.scratch_size = lower.program.scratch_size;
    out->info.local_size = nir->info.shared_size;
    out->info.apple9_publication_count = lower.program.publication_count;
-   for (unsigned i = 0; i < lower.program.instruction_count; ++i) {
-      const struct agx_apple9_vir_instr *ins = lower.program.instructions[i];
+   agx_apple9_foreach_instr_global(&lower.program, _b, ins) {
       if (ins->op == AGX_APPLE9_VIR_DEVICE_ATOMIC && !ins->atomic_discard)
          out->info.apple9_atomic_frame_size = 4;
    }

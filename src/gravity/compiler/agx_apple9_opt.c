@@ -989,29 +989,26 @@ fold_saturate(struct agx_apple9_vir_program *p, const uint32_t *replacement)
       return false;
    }
    unsigned epoch = 0;
-   struct agx_apple9_block *block = NULL;
-   for (unsigned i = 0; i < p->instruction_count; ++i) {
-      struct agx_apple9_vir_instr *I = p->instructions[i];
-      if (block != agx_apple9_instr_block(I)) {
-         block = agx_apple9_instr_block(I);
-         ++epoch;
-      }
-      if (I->op == AGX_APPLE9_VIR_STORE_UNIFORM ||
-          agx_apple9_vir_opcode_has_prop(I->op, AGX_APPLE9_VIR_PROP_OPT_BARRIER))
-         ++epoch;
-      bool eliminated = I->dest != AGX_APPLE9_VREG_INVALID &&
-                        replacement[I->dest] != I->dest;
-      if (!eliminated) {
-         unsigned nr_srcs = agx_apple9_vir_nr_srcs(I);
-         for (unsigned s = 0; s < nr_srcs; ++s) {
-            uint32_t v = agx_apple9_vir_src(I, s);
-            if (v < p->value_count)
-               ++uses[v];
+   agx_apple9_foreach_block(p, block) {
+      ++epoch;
+      agx_apple9_foreach_instr_in_block(block, I) {
+         if (I->op == AGX_APPLE9_VIR_STORE_UNIFORM ||
+             agx_apple9_vir_opcode_has_prop(I->op, AGX_APPLE9_VIR_PROP_OPT_BARRIER))
+            ++epoch;
+         bool eliminated = I->dest != AGX_APPLE9_VREG_INVALID &&
+                           replacement[I->dest] != I->dest;
+         if (!eliminated) {
+            unsigned nr_srcs = agx_apple9_vir_nr_srcs(I);
+            for (unsigned s = 0; s < nr_srcs; ++s) {
+               uint32_t v = agx_apple9_vir_src(I, s);
+               if (v < p->value_count)
+                  ++uses[v];
+            }
          }
-      }
-      for (unsigned c = 0; c < I->dest_components; ++c) {
-         definitions[I->dest + c] = I;
-         scope[I->dest + c] = epoch;
+         for (unsigned c = 0; c < I->dest_components; ++c) {
+            definitions[I->dest + c] = I;
+            scope[I->dest + c] = epoch;
+         }
       }
    }
    for (unsigned i = 0; i < p->live_out_count; ++i)
@@ -1019,8 +1016,7 @@ fold_saturate(struct agx_apple9_vir_program *p, const uint32_t *replacement)
    if (p->output != AGX_APPLE9_VREG_INVALID)
       ++uses[p->output];
 
-   for (unsigned i = 0; i < p->instruction_count; ++i) {
-      struct agx_apple9_vir_instr *I = p->instructions[i];
+   agx_apple9_foreach_instr_global(p, _b, I) {
       if (I->op != AGX_APPLE9_VIR_FSAT)
          continue;
       bool half = I->encoding == AGX_APPLE9_ENC_HALF_SAT;
@@ -1070,69 +1066,67 @@ fold_uniform_stores(struct agx_apple9_vir_program *p)
    if (!remove)
       return false;
    unsigned nr_remove = 0;
-   for (unsigned i = 1; i < p->instruction_count; ++i) {
-      struct agx_apple9_vir_instr *store = p->instructions[i];
-      struct agx_apple9_vir_instr *alu = p->instructions[i - 1];
-      if (store->op != AGX_APPLE9_VIR_STORE_UNIFORM ||
-          store->encoding != AGX_APPLE9_ENC_STORE_UNIFORM || store->nr_srcs != 1 ||
-          store->immediate >= AGX_APPLE9_UNIFORM_COUNT ||
-          alu->dest != store->src[0] ||
-          alu->saturate || alu->src_sext_mask ||
-          alu->src_half_mask || alu->src_hi_mask ||
-          agx_apple9_instr_block(alu) != agx_apple9_instr_block(store) ||
-          alu->alu_src_uniform_mask || alu->alu_src_immediate_mask)
-         continue;
-      enum agx_apple9_encoding encoding;
-      switch (alu->op) {
-      case AGX_APPLE9_VIR_IADD:
-      case AGX_APPLE9_VIR_ISUB:
-         if (alu->immediate)
+   agx_apple9_foreach_block(p, blk) {
+      agx_apple9_foreach_instr_in_block(blk, store) {
+         struct agx_apple9_vir_instr *alu = agx_apple9_instr_prev(store);
+         if (!alu ||
+             store->op != AGX_APPLE9_VIR_STORE_UNIFORM ||
+             store->encoding != AGX_APPLE9_ENC_STORE_UNIFORM || store->nr_srcs != 1 ||
+             store->immediate >= AGX_APPLE9_UNIFORM_COUNT ||
+             alu->dest != store->src[0] ||
+             alu->saturate || alu->src_sext_mask ||
+             alu->src_half_mask || alu->src_hi_mask ||
+             alu->alu_src_uniform_mask || alu->alu_src_immediate_mask)
             continue;
-         encoding = AGX_APPLE9_ENC_STORE_UNIFORM_ADD;
-         break;
-      case AGX_APPLE9_VIR_IMAD:
-         encoding = AGX_APPLE9_ENC_STORE_UNIFORM_MAD;
-         break;
-      case AGX_APPLE9_VIR_IMUL_WIDE:
-         encoding = AGX_APPLE9_ENC_STORE_UNIFORM_MUL_WIDE;
-         break;
-      default:
-         continue;
-      }
-      bool wide = alu->op == AGX_APPLE9_VIR_IMUL_WIDE;
-      struct agx_apple9_vir_instr *high = i + 1 < p->instruction_count ? p->instructions[i + 1] : NULL;
-      if (wide && ((store->immediate & 1) || store->immediate + 1 >= AGX_APPLE9_UNIFORM_COUNT ||
-                   !high || high->op != AGX_APPLE9_VIR_STORE_UNIFORM ||
-                   high->encoding != AGX_APPLE9_ENC_STORE_UNIFORM || high->nr_srcs != 1 ||
-                   high->src[0] != alu->dest + 1 || high->immediate != store->immediate + 1 ||
-                   agx_apple9_instr_block(high) != agx_apple9_instr_block(store)))
-         continue;
-      bool sole = alu->dest_components == (wide ? 2 : 1);
-      for (unsigned c = 0; c < alu->dest_components; ++c) {
-         unsigned v = alu->dest + c;
-         const struct agx_apple9_use *use = agx_apple9_uses(p, v);
-         sole &= use && !use->next && use->instruction == (c ? high : store) &&
-                 p->output != v && p->fixed_phys[v] == AGX_APPLE9_PHYS_INVALID &&
-                 p->max_phys[v] == AGX_APPLE9_PHYS_INVALID;
-         for (unsigned l = 0; l < p->live_out_count; ++l)
-            sole &= p->live_out[l] != v;
-      }
-      if (!sole)
-         continue;
-      store->encoding = encoding;
-      store->uniform_op = alu->op;
-      store->uniform_signed = wide && alu->immediate;
-      store->nr_srcs = alu->nr_srcs;
-      memcpy(store->src, alu->src, alu->nr_srcs * sizeof(alu->src[0]));
-      if (wide) {
-         remove[nr_remove++] = high;
-         ++i;
+         enum agx_apple9_encoding encoding;
+         switch (alu->op) {
+         case AGX_APPLE9_VIR_IADD:
+         case AGX_APPLE9_VIR_ISUB:
+            if (alu->immediate)
+               continue;
+            encoding = AGX_APPLE9_ENC_STORE_UNIFORM_ADD;
+            break;
+         case AGX_APPLE9_VIR_IMAD:
+            encoding = AGX_APPLE9_ENC_STORE_UNIFORM_MAD;
+            break;
+         case AGX_APPLE9_VIR_IMUL_WIDE:
+            encoding = AGX_APPLE9_ENC_STORE_UNIFORM_MUL_WIDE;
+            break;
+         default:
+            continue;
+         }
+         bool wide = alu->op == AGX_APPLE9_VIR_IMUL_WIDE;
+         struct agx_apple9_vir_instr *high = agx_apple9_instr_next(store);
+         if (wide && ((store->immediate & 1) || store->immediate + 1 >= AGX_APPLE9_UNIFORM_COUNT ||
+                      !high || high->op != AGX_APPLE9_VIR_STORE_UNIFORM ||
+                      high->encoding != AGX_APPLE9_ENC_STORE_UNIFORM || high->nr_srcs != 1 ||
+                      high->src[0] != alu->dest + 1 || high->immediate != store->immediate + 1))
+            continue;
+         bool sole = alu->dest_components == (wide ? 2 : 1);
+         for (unsigned c = 0; c < alu->dest_components; ++c) {
+            unsigned v = alu->dest + c;
+            const struct agx_apple9_use *use = agx_apple9_uses(p, v);
+            sole &= use && !use->next && use->instruction == (c ? high : store) &&
+                    p->output != v && p->fixed_phys[v] == AGX_APPLE9_PHYS_INVALID &&
+                    p->max_phys[v] == AGX_APPLE9_PHYS_INVALID;
+            for (unsigned l = 0; l < p->live_out_count; ++l)
+               sole &= p->live_out[l] != v;
+         }
+         if (!sole)
+            continue;
+         store->encoding = encoding;
+         store->uniform_op = alu->op;
+         store->uniform_signed = wide && alu->immediate;
+         store->nr_srcs = alu->nr_srcs;
+         memcpy(store->src, alu->src, alu->nr_srcs * sizeof(alu->src[0]));
+         if (wide) {
+            remove[nr_remove++] = high;
+            store = high;
+         }
       }
    }
-   if (nr_remove) {
+   if (nr_remove)
       agx_apple9_vir_remove_many(p, remove, nr_remove);
-      agx_apple9_vir_ensure_indexed(p);
-   }
    free(remove);
    agx_apple9_invalidate_uses(p);
    return true;
@@ -1263,8 +1257,7 @@ fold_half_sources(struct agx_apple9_vir_program *p,
 {
    bool has_candidate = false;
    unsigned total_uses = 0;
-   for (unsigned i = 0; i < p->instruction_count; ++i) {
-      const struct agx_apple9_vir_instr *I = p->instructions[i];
+   agx_apple9_foreach_instr_global(p, _b, I) {
       total_uses += agx_apple9_vir_nr_srcs(I);
       if (I->op == AGX_APPLE9_VIR_UNPACK_HALF ||
           I->op == AGX_APPLE9_VIR_IAND ||
@@ -1295,8 +1288,7 @@ fold_half_sources(struct agx_apple9_vir_program *p,
    }
 
    unsigned next_node = 0;
-   for (unsigned i = 0; i < p->instruction_count; ++i) {
-      struct agx_apple9_vir_instr *I = p->instructions[i];
+   agx_apple9_foreach_instr_global(p, _b, I) {
       if (I->dest != AGX_APPLE9_VREG_INVALID) {
          for (unsigned c = 0; c < I->dest_components; ++c) {
             if (I->dest + c < vcount)
@@ -1323,8 +1315,7 @@ fold_half_sources(struct agx_apple9_vir_program *p,
    }
 
    bool modified = false;
-   for (unsigned i = 0; i < p->instruction_count; ++i) {
-      struct agx_apple9_vir_instr *D = p->instructions[i];
+   agx_apple9_foreach_instr_global(p, _b, D) {
       uint32_t x;
       bool hi, sext;
       if (D->dest == AGX_APPLE9_VREG_INVALID || D->dest >= vcount ||
@@ -1430,7 +1421,6 @@ agx_apple9_optimize_vir_with_constants(
    const struct agx_apple9_uniform_constants *constants)
 {
    assert(!p->physical && !p->dependencies_finalized);
-   agx_apple9_vir_ensure_indexed(p);
    if (!p->value_count)
       return true;
 
@@ -1461,8 +1451,8 @@ agx_apple9_optimize_vir_with_constants(
     * the same word across control-flow and active-lane boundaries. Setup
     * programs that write the window retain the local tracking rules. */
    bool uniform_writes = false;
-   for (unsigned i = 0; i < p->instruction_count; ++i)
-      uniform_writes |= p->instructions[i]->op == AGX_APPLE9_VIR_STORE_UNIFORM;
+   agx_apple9_foreach_instr_global(p, _b, I)
+      uniform_writes |= I->op == AGX_APPLE9_VIR_STORE_UNIFORM;
 
    if (constants && !uniform_writes) {
       constant_words = _mesa_hash_table_u64_create(NULL);
@@ -1475,15 +1465,11 @@ agx_apple9_optimize_vir_with_constants(
          _mesa_hash_table_u64_insert(constant_words, constants->values[i],
             (void *)(uintptr_t)(constants->base + i + 1));
    }
-   struct agx_apple9_block *block = NULL;
-   for (unsigned i = 0; i < p->instruction_count; ++i) {
-      struct agx_apple9_vir_instr *I = p->instructions[i];
-      if (block != agx_apple9_instr_block(I)) {
-         block = agx_apple9_instr_block(I);
-         _mesa_hash_table_clear(expressions, NULL);
-         if (uniform_writes)
-            uniform_facts_clear(&uf);
-      }
+   agx_apple9_foreach_block(p, block) {
+      _mesa_hash_table_clear(expressions, NULL);
+      if (uniform_writes)
+         uniform_facts_clear(&uf);
+      agx_apple9_foreach_instr_in_block(block, I) {
       unsigned nr_srcs = agx_apple9_vir_nr_srcs(I);
       for (unsigned s = 0; s < nr_srcs; ++s) {
          uint32_t *sp = agx_apple9_vir_src_ptr(I, s);
@@ -1582,13 +1568,13 @@ agx_apple9_optimize_vir_with_constants(
          success = false;
          goto cleanup;
       }
+      }
    }
 
    /* Backedge phi uses can precede their definition in layout order.
     * Rewrite the complete use set once after collecting all replacements.
     * Shared DCE removes the now-unused definitions before allocation. */
-   for (unsigned i = 0; i < p->instruction_count; ++i) {
-      struct agx_apple9_vir_instr *I = p->instructions[i];
+   agx_apple9_foreach_instr_global(p, _b, I) {
       unsigned nr_srcs = agx_apple9_vir_nr_srcs(I);
       for (unsigned s = 0; s < nr_srcs; ++s) {
          uint32_t *sp = agx_apple9_vir_src_ptr(I, s);

@@ -43,6 +43,9 @@ bool agx_apple9_vir_publishes(const struct agx_apple9_vir_instr *instruction);
 unsigned agx_apple9_publication_bound(
    const struct agx_apple9_vir_instr *instruction);
 
+unsigned agx_apple9_publication_end_instr(
+   const struct agx_apple9_vir_program *program,
+   const struct agx_apple9_vir_instr *pub);
 unsigned agx_apple9_publication_end(
    const struct agx_apple9_vir_program *program, unsigned producer);
 
@@ -57,12 +60,15 @@ bool agx_apple9_vir_is_pending_load(const struct agx_apple9_vir_instr *ins);
 bool agx_apple9_materialize_spill_completion(
    struct agx_apple9_vir_program *program, struct agx_apple9_vir_instr *store);
 
-bool agx_apple9_materialize_pending_result_at(
-   struct agx_apple9_vir_program *program, unsigned producer_index,
-   unsigned insertion, const char **reason);
+struct agx_apple9_vir_instr *
+agx_apple9_materialize_pending_result_before(
+   struct agx_apple9_vir_program *program,
+   struct agx_apple9_vir_instr *producer,
+   struct agx_apple9_vir_instr *insert_before, const char **reason);
 
-unsigned agx_apple9_vir_first_consumer(
-   const struct agx_apple9_vir_program *program, unsigned producer_index);
+struct agx_apple9_vir_instr *agx_apple9_vir_first_consumer(
+   const struct agx_apple9_vir_program *program,
+   const struct agx_apple9_vir_instr *producer);
 
 bool agx_apple9_vir_append_values(struct agx_apple9_vir_program *program,
                                   unsigned count);

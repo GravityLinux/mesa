@@ -188,8 +188,9 @@ can_eliminate_instr(const struct agx_apple9_vir_program *p,
 
 static void
 mark_val_live_dce(const struct agx_apple9_vir_program *p, uint32_t v,
-                  const uint32_t *def_idx, BITSET_WORD *val_live,
-                  bool *ins_live, uint32_t *work, unsigned *work_top)
+                  const struct agx_apple9_vir_instr *const *def_ins,
+                  BITSET_WORD *val_live, bool *ins_live,
+                  const struct agx_apple9_vir_instr **work, unsigned *work_top)
 {
    if (v == AGX_APPLE9_VREG_INVALID || v >= p->value_count)
       return;
@@ -197,9 +198,9 @@ mark_val_live_dce(const struct agx_apple9_vir_program *p, uint32_t v,
       return;
    BITSET_SET(val_live, v);
 
-   uint32_t d = def_idx[v];
-   if (d != UINT32_MAX && !ins_live[d]) {
-      ins_live[d] = true;
+   const struct agx_apple9_vir_instr *d = def_ins[v];
+   if (d && !ins_live[d->index]) {
+      ins_live[d->index] = true;
       work[(*work_top)++] = d;
    }
 }
@@ -216,34 +217,33 @@ apple9_ra_dce_ex(struct agx_apple9_vir_program *p, bool post_spill_only)
    const unsigned vcount = p->value_count;
    const unsigned valloc = MAX2(vcount, 1u);
 
-   uint32_t *def_idx = malloc(valloc * sizeof(*def_idx));
+   const struct agx_apple9_vir_instr **def_ins =
+      calloc(valloc, sizeof(*def_ins));
    BITSET_WORD *pub_defs = BITSET_CALLOC(valloc);
    BITSET_WORD *val_live = BITSET_CALLOC(valloc);
    bool *ins_live = calloc(n, sizeof(*ins_live));
-   uint32_t *work = malloc(n * sizeof(*work));
+   const struct agx_apple9_vir_instr **work = malloc(n * sizeof(*work));
    struct agx_apple9_vir_instr **to_remove = NULL;
-   bool ok = def_idx && pub_defs && val_live && ins_live && work;
+   bool ok = def_ins && pub_defs && val_live && ins_live && work;
    if (!ok)
       goto cleanup;
 
-   for (unsigned v = 0; v < valloc; ++v)
-      def_idx[v] = UINT32_MAX;
-
-   agx_apple9_vir_ensure_indexed(p);
-   for (unsigned i = 0; i < n; ++i) {
-      const struct agx_apple9_vir_instr *ins = p->instructions[i];
-      if (ins->dest != AGX_APPLE9_VREG_INVALID && ins->dest_components > 0) {
-         bool pub = apple9_ra_is_publication_instr(ins);
-         for (unsigned c = 0; c < ins->dest_components; ++c) {
-            if (post_spill_only && ins->op == AGX_APPLE9_VIR_SPLIT &&
-                c < 8 && (ins->dead_dest_mask & (1u << c)))
-               continue;
-            uint32_t d = ins->dest + c;
-            if (d < vcount) {
-               if (!post_spill_only || agx_apple9_instr_block(ins)->cfg_active)
-                  def_idx[d] = i;
-               if (pub)
-                  BITSET_SET(pub_defs, d);
+   agx_apple9_vir_number_instructions(p);
+   agx_apple9_foreach_block(p, blk) {
+      agx_apple9_foreach_instr_in_block(blk, ins) {
+         if (ins->dest != AGX_APPLE9_VREG_INVALID && ins->dest_components > 0) {
+            bool pub = apple9_ra_is_publication_instr(ins);
+            for (unsigned c = 0; c < ins->dest_components; ++c) {
+               if (post_spill_only && ins->op == AGX_APPLE9_VIR_SPLIT &&
+                   c < 8 && (ins->dead_dest_mask & (1u << c)))
+                  continue;
+               uint32_t d = ins->dest + c;
+               if (d < vcount) {
+                  if (!post_spill_only || blk->cfg_active)
+                     def_ins[d] = ins;
+                  if (pub)
+                     BITSET_SET(pub_defs, d);
+               }
             }
          }
       }
@@ -253,34 +253,32 @@ apple9_ra_dce_ex(struct agx_apple9_vir_program *p, bool post_spill_only)
 
    /* Seed program outputs and ABI live-outs. */
    if (p->output != AGX_APPLE9_VREG_INVALID) {
-      mark_val_live_dce(p, p->output, def_idx, val_live, ins_live, work,
+      mark_val_live_dce(p, p->output, def_ins, val_live, ins_live, work,
                         &work_top);
    }
    for (unsigned k = 0; k < p->live_out_count; ++k) {
-      mark_val_live_dce(p, p->live_out[k], def_idx, val_live, ins_live, work,
+      mark_val_live_dce(p, p->live_out[k], def_ins, val_live, ins_live, work,
                         &work_top);
    }
 
    /* Seed all non-eliminable instructions. */
-   for (unsigned i = 0; i < n; ++i) {
-      const struct agx_apple9_vir_instr *ins = p->instructions[i];
-      if (post_spill_only) {
-         const struct agx_apple9_block *blk = agx_apple9_instr_block(ins);
-         if (!blk || !blk->cfg_active)
-            continue;
-      }
-      if (!can_eliminate_instr(p, pub_defs, ins, post_spill_only)) {
-         if (!ins_live[i]) {
-            ins_live[i] = true;
-            work[work_top++] = i;
-         }
-         /* Handoffs and publication producers must retain their destinations. */
-         if (!post_spill_only &&
-             (ins->publication_handoff || apple9_ra_is_publication_instr(ins)) &&
-             ins->dest != AGX_APPLE9_VREG_INVALID) {
-            for (unsigned c = 0; c < ins->dest_components; ++c) {
-               if (ins->dest + c < vcount)
-                  BITSET_SET(val_live, ins->dest + c);
+   agx_apple9_foreach_block(p, blk) {
+      if (post_spill_only && !blk->cfg_active)
+         continue;
+      agx_apple9_foreach_instr_in_block(blk, ins) {
+         if (!can_eliminate_instr(p, pub_defs, ins, post_spill_only)) {
+            if (!ins_live[ins->index]) {
+               ins_live[ins->index] = true;
+               work[work_top++] = ins;
+            }
+            /* Handoffs and publication producers must retain their destinations. */
+            if (!post_spill_only &&
+                (ins->publication_handoff || apple9_ra_is_publication_instr(ins)) &&
+                ins->dest != AGX_APPLE9_VREG_INVALID) {
+               for (unsigned c = 0; c < ins->dest_components; ++c) {
+                  if (ins->dest + c < vcount)
+                     BITSET_SET(val_live, ins->dest + c);
+               }
             }
          }
       }
@@ -288,8 +286,7 @@ apple9_ra_dce_ex(struct agx_apple9_vir_program *p, bool post_spill_only)
 
    /* Propagate liveness backwards through SSA def-use edges. */
    while (work_top > 0) {
-      uint32_t idx = work[--work_top];
-      const struct agx_apple9_vir_instr *ins = p->instructions[idx];
+      const struct agx_apple9_vir_instr *ins = work[--work_top];
 
       if (!post_spill_only && ins->op == AGX_APPLE9_VIR_DEVICE_ATOMIC_RESULT)
          continue;
@@ -299,22 +296,21 @@ apple9_ra_dce_ex(struct agx_apple9_vir_program *p, bool post_spill_only)
          if (ins->dest_components > 1 &&
              agx_apple9_vir_nr_srcs(ins) >= ins->dest_components) {
             for (unsigned c = 0; c < ins->dest_components; ++c) {
-               mark_val_live_dce(p, agx_apple9_vir_src(ins, c), def_idx,
+               mark_val_live_dce(p, agx_apple9_vir_src(ins, c), def_ins,
                                  val_live, ins_live, work, &work_top);
             }
             continue;
          }
          uint32_t src0 = agx_apple9_vir_src(ins, 0);
          unsigned w = 1;
-         if (src0 < vcount && def_idx[src0] != UINT32_MAX) {
-            const struct agx_apple9_vir_instr *def =
-               p->instructions[def_idx[src0]];
+         if (src0 < vcount && def_ins[src0]) {
+            const struct agx_apple9_vir_instr *def = def_ins[src0];
             if (def->dest == src0 && def->dest_components > 1)
                w = MIN2((unsigned)ins->dest_components,
                         (unsigned)def->dest_components);
          }
          for (unsigned c = 0; c < w; ++c) {
-            mark_val_live_dce(p, src0 + c, def_idx, val_live, ins_live, work,
+            mark_val_live_dce(p, src0 + c, def_ins, val_live, ins_live, work,
                               &work_top);
          }
          continue;
@@ -323,53 +319,48 @@ apple9_ra_dce_ex(struct agx_apple9_vir_program *p, bool post_spill_only)
       const unsigned nr_srcs = agx_apple9_vir_nr_srcs(ins);
       for (unsigned s = 0; s < nr_srcs; ++s) {
          uint32_t v = agx_apple9_vir_src(ins, s);
-         mark_val_live_dce(p, v, def_idx, val_live, ins_live, work, &work_top);
+         mark_val_live_dce(p, v, def_ins, val_live, ins_live, work, &work_top);
       }
    }
 
    /* Sweep dead instructions and (in full mode) mark dead dest lanes. */
    unsigned remove_count = 0;
-   for (unsigned i = 0; i < n; ++i) {
-      struct agx_apple9_vir_instr *ins = p->instructions[i];
-      if (post_spill_only) {
-         const struct agx_apple9_block *blk = agx_apple9_instr_block(ins);
-         if (!blk || !blk->cfg_active)
-            continue;
-      }
-      if (!ins_live[i]) {
-         if (!to_remove) {
-            to_remove = malloc(n * sizeof(*to_remove));
-            if (!to_remove) {
-               ok = false;
-               goto cleanup;
-            }
-         }
-         to_remove[remove_count++] = ins;
+   agx_apple9_foreach_block(p, blk) {
+      if (post_spill_only && !blk->cfg_active)
          continue;
-      }
-
-      if (!post_spill_only && ins->dest != AGX_APPLE9_VREG_INVALID &&
-          ins->dest_components > 0) {
-         if (ins->publication_handoff || apple9_ra_is_publication_instr(ins) ||
-             is_pub_val(p, pub_defs, ins->dest)) {
-            ins->dead_dest_mask = 0;
-         } else {
-            uint8_t dead_mask = 0;
-            for (unsigned c = 0; c < ins->dest_components && c < 8; ++c) {
-               uint32_t d = ins->dest + c;
-               if (d < vcount && !BITSET_TEST(val_live, d))
-                  dead_mask |= (uint8_t)(1u << c);
+      agx_apple9_foreach_instr_in_block(blk, ins) {
+         if (!ins_live[ins->index]) {
+            if (!to_remove) {
+               to_remove = malloc(n * sizeof(*to_remove));
+               if (!to_remove) {
+                  ok = false;
+                  goto cleanup;
+               }
             }
-            ins->dead_dest_mask = dead_mask;
+            to_remove[remove_count++] = ins;
+            continue;
+         }
+
+         if (!post_spill_only && ins->dest != AGX_APPLE9_VREG_INVALID &&
+             ins->dest_components > 0) {
+            if (ins->publication_handoff || apple9_ra_is_publication_instr(ins) ||
+                is_pub_val(p, pub_defs, ins->dest)) {
+               ins->dead_dest_mask = 0;
+            } else {
+               uint8_t dead_mask = 0;
+               for (unsigned c = 0; c < ins->dest_components && c < 8; ++c) {
+                  uint32_t d = ins->dest + c;
+                  if (d < vcount && !BITSET_TEST(val_live, d))
+                     dead_mask |= (uint8_t)(1u << c);
+               }
+               ins->dead_dest_mask = dead_mask;
+            }
          }
       }
    }
 
-   if (remove_count > 0) {
+   if (remove_count > 0)
       agx_apple9_vir_remove_many(p, to_remove, remove_count);
-      if (!post_spill_only)
-         agx_apple9_vir_ensure_indexed(p);
-   }
 
 cleanup:
    free(to_remove);
@@ -377,7 +368,7 @@ cleanup:
    free(ins_live);
    free(val_live);
    free(pub_defs);
-   free(def_idx);
+   free(def_ins);
    return ok;
 }
 
@@ -717,7 +708,6 @@ apple9_ra_build_defs_and_pub_mask(const struct agx_apple9_vir_program *p,
                                   struct agx_apple9_vir_instr ***defs_out,
                                   BITSET_WORD **pub_defs_out)
 {
-   assert(!p->index_dirty);
    const unsigned valloc = MAX2(p->value_count, 1u);
    struct agx_apple9_vir_instr **defs =
       rzalloc_array(mem_ctx, struct agx_apple9_vir_instr *, valloc);
@@ -725,8 +715,7 @@ apple9_ra_build_defs_and_pub_mask(const struct agx_apple9_vir_program *p,
    if (!defs || !pub_defs)
       return false;
 
-   for (unsigned i = 0; i < p->instruction_count; ++i) {
-      struct agx_apple9_vir_instr *ins = p->instructions[i];
+   agx_apple9_foreach_instr_global(p, _b, ins) {
       if (ins->dest == AGX_APPLE9_VREG_INVALID || ins->dest_components == 0)
          continue;
       bool pub = apple9_ra_is_publication_instr(ins);
@@ -898,9 +887,6 @@ apple9_ra_liveness_run(struct agx_apple9_vir_program *p,
          p->peak_live_gprs = 0;
       return true;
    }
-
-   if (mode == APPLE9_RA_LIVENESS_GPR)
-      agx_apple9_vir_ensure_indexed(p);
 
    const unsigned vcount = p->value_count;
    const size_t live_words =

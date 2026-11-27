@@ -10,6 +10,7 @@
 #include "compiler/nir/nir.h"
 extern "C" {
 #include "agx_apple9_ir_priv.h"
+#include "agx_apple9_ir_test_support.h"
 }
 #include "agx_apple9_builder.h"
 #include "apple9_ra_assign.h"
@@ -144,10 +145,10 @@ TEST(Apple9RaDce, EliminatesDeadPureAluChain)
    ASSERT_TRUE(apple9_ra_dce(&p));
    /* Only live_a, live_b, live_sum, and store remain. */
    EXPECT_EQ(p.instruction_count, 4u);
-   EXPECT_EQ(p.instructions[0]->dest, live_a);
-   EXPECT_EQ(p.instructions[1]->dest, live_b);
-   EXPECT_EQ(p.instructions[2]->dest, live_sum);
-   EXPECT_EQ(p.instructions[3]->op, AGX_APPLE9_VIR_DEVICE_STORE);
+   EXPECT_EQ(a9_test_instr(&p, 0)->dest, live_a);
+   EXPECT_EQ(a9_test_instr(&p, 1)->dest, live_b);
+   EXPECT_EQ(a9_test_instr(&p, 2)->dest, live_sum);
+   EXPECT_EQ(a9_test_instr(&p, 3)->op, AGX_APPLE9_VIR_DEVICE_STORE);
 
    agx_apple9_vir_finish(&p);
 }
@@ -163,7 +164,7 @@ TEST(Apple9RaDce, PreservesPublicationHandoffAndDest)
 
    uint32_t src = emit_imm(&p, 42);
    uint32_t handoff_val = emit_iadd(&p, src, src);
-   agx_apple9_vir_instr *handoff = p.instructions[p.instruction_count - 1];
+   agx_apple9_vir_instr *handoff = agx_apple9_last_instr(&p);
    handoff->publication_handoff = true;
 
    /* Dead ordinary ALU beside it must still be removed. */
@@ -176,8 +177,8 @@ TEST(Apple9RaDce, PreservesPublicationHandoffAndDest)
    EXPECT_EQ(p.instruction_count, 2u);
    EXPECT_TRUE(block_contains(b0, handoff));
    EXPECT_EQ(handoff->dead_dest_mask, 0u);
-   EXPECT_EQ(p.instructions[0]->dest, src);
-   EXPECT_EQ(p.instructions[1]->dest, handoff_val);
+   EXPECT_EQ(a9_test_instr(&p, 0)->dest, src);
+   EXPECT_EQ(a9_test_instr(&p, 1)->dest, handoff_val);
 
    agx_apple9_vir_finish(&p);
 }
@@ -200,16 +201,16 @@ TEST(Apple9RaDce, MarksPartialMultiDestDeadDestMask)
    uint32_t c3 = emit_imm(&p, 4);
    const uint32_t elems[4] = {c0, c1, c2, c3};
    uint32_t tup = agx_apple9_vir_emit_collect(&p, elems, 4);
-   agx_apple9_vir_instr *collect_ins = p.instructions[p.instruction_count - 1];
+   agx_apple9_vir_instr *collect_ins = agx_apple9_last_instr(&p);
    uint32_t split = agx_apple9_vir_emit_split(&p, tup, 4);
-   agx_apple9_vir_instr *split_ins = p.instructions[p.instruction_count - 1];
+   agx_apple9_vir_instr *split_ins = agx_apple9_last_instr(&p);
 
    uint32_t sum_split = emit_iadd(&p, split + 0, split + 2);
    ASSERT_TRUE(emit_dev_store(&p, 0, idx, sum_split));
 
    /* Case B: Vector DEVICE_LOAD where only lane 1 is read directly. */
    uint32_t vload = emit_dev_load(&p, 1, idx, 4);
-   agx_apple9_vir_instr *vload_ins = p.instructions[p.instruction_count - 1];
+   agx_apple9_vir_instr *vload_ins = agx_apple9_last_instr(&p);
    ASSERT_TRUE(emit_dev_store(&p, 2, idx, vload + 1));
 
    /* Case C: Completely dead COLLECT + SPLIT (must both be eliminated). */
@@ -217,9 +218,9 @@ TEST(Apple9RaDce, MarksPartialMultiDestDeadDestMask)
    uint32_t d1 = emit_imm(&p, 8);
    const uint32_t delems[2] = {d0, d1};
    uint32_t dtup = agx_apple9_vir_emit_collect(&p, delems, 2);
-   agx_apple9_vir_instr *dcollect_ins = p.instructions[p.instruction_count - 1];
+   agx_apple9_vir_instr *dcollect_ins = agx_apple9_last_instr(&p);
    uint32_t dsplit = agx_apple9_vir_emit_split(&p, dtup, 2);
-   agx_apple9_vir_instr *dsplit_ins = p.instructions[p.instruction_count - 1];
+   agx_apple9_vir_instr *dsplit_ins = agx_apple9_last_instr(&p);
    (void)dsplit;
 
    ASSERT_TRUE(apple9_ra_dce(&p));
@@ -253,7 +254,7 @@ TEST(Apple9RaDce, PreservesSideEffectsAtomicsVolatileAndControlFlow)
 
    /* Volatile load with unused result must stay live and mark dest dead. */
    uint32_t vload = emit_dev_load(&p, 0, idx, 1);
-   agx_apple9_vir_instr *vload_ins = p.instructions[p.instruction_count - 1];
+   agx_apple9_vir_instr *vload_ins = agx_apple9_last_instr(&p);
    vload_ins->memory_volatile = true;
    (void)vload;
 
@@ -261,8 +262,8 @@ TEST(Apple9RaDce, PreservesSideEffectsAtomicsVolatileAndControlFlow)
    uint32_t atom_res = AGX_APPLE9_VREG_INVALID;
    ASSERT_TRUE(agx_apple9_vir_emit_device_atomic(
       &p, 0, idx, &data, 1, AGX_APPLE9_ATOMIC_ADD, false, &atom_res));
-   agx_apple9_vir_instr *atom_ins = p.instructions[p.instruction_count - 2];
-   agx_apple9_vir_instr *atom_rec = p.instructions[p.instruction_count - 1];
+   agx_apple9_vir_instr *atom_ins = a9_test_instr(&p, p.instruction_count - 2);
+   agx_apple9_vir_instr *atom_rec = agx_apple9_last_instr(&p);
    ASSERT_EQ(atom_ins->op, AGX_APPLE9_VIR_DEVICE_ATOMIC);
    ASSERT_EQ(atom_rec->op, AGX_APPLE9_VIR_DEVICE_ATOMIC_RESULT);
 
@@ -270,7 +271,7 @@ TEST(Apple9RaDce, PreservesSideEffectsAtomicsVolatileAndControlFlow)
    ASSERT_TRUE(agx_apple9_vir_emit_side_effect(
       &p, AGX_APPLE9_VIR_WORKGROUP_BARRIER, AGX_APPLE9_ENC_WORKGROUP_BARRIER,
       nullptr, 0, 0));
-   agx_apple9_vir_instr *barrier = p.instructions[p.instruction_count - 1];
+   agx_apple9_vir_instr *barrier = agx_apple9_last_instr(&p);
 
    /* Live-out value must survive DCE. */
    uint32_t out_val = emit_imm(&p, 123);
@@ -282,7 +283,7 @@ TEST(Apple9RaDce, PreservesSideEffectsAtomicsVolatileAndControlFlow)
 
    ASSERT_TRUE(agx_apple9_vir_emit_side_effect(
       &p, AGX_APPLE9_VIR_HALT, AGX_APPLE9_ENC_HALT, nullptr, 0, 0));
-   agx_apple9_vir_instr *halt = p.instructions[p.instruction_count - 1];
+   agx_apple9_vir_instr *halt = agx_apple9_last_instr(&p);
 
    ASSERT_TRUE(apple9_ra_dce(&p));
 
@@ -323,12 +324,12 @@ TEST(Apple9RaDce, EliminatesDeadLoopPhiCycleAndKeepsLivePhi)
 
    agx_apple9_block_begin(&p, b1);
    uint32_t live_phi = agx_apple9_vir_emit_phi_canonical(&p, b1, 2);
-   agx_apple9_vir_instr *live_phi_ins = p.instructions[p.instruction_count - 1];
+   agx_apple9_vir_instr *live_phi_ins = agx_apple9_last_instr(&p);
    uint32_t dead_phi = agx_apple9_vir_emit_phi_canonical(&p, b1, 2);
-   agx_apple9_vir_instr *dead_phi_ins = p.instructions[p.instruction_count - 1];
+   agx_apple9_vir_instr *dead_phi_ins = agx_apple9_last_instr(&p);
    uint32_t live_next = emit_iadd(&p, live_phi, live_init);
    uint32_t dead_next = emit_iadd(&p, dead_phi, dead_init);
-   agx_apple9_vir_instr *dead_next_ins = p.instructions[p.instruction_count - 1];
+   agx_apple9_vir_instr *dead_next_ins = agx_apple9_last_instr(&p);
 
    ASSERT_TRUE(agx_apple9_vir_build_logical_cfg(&p));
    unsigned p0 = agx_apple9_block_pred_index(b1, b0);
@@ -385,17 +386,17 @@ TEST(Apple9RaLiveness, DiamondCfgCanonicalPhiKillMaskAnd32BitUnits)
    agx_apple9_block_begin(&p, b1);
    /* Duplicate operand IADD(v0, v0): both src bits must be killed. */
    uint32_t left_val = emit_iadd(&p, v0, v0);
-   agx_apple9_vir_instr *left_add = p.instructions[p.instruction_count - 1];
+   agx_apple9_vir_instr *left_add = agx_apple9_last_instr(&p);
 
    agx_apple9_block_begin(&p, b2);
    uint32_t right_val = emit_iadd(&p, v1, v1);
-   agx_apple9_vir_instr *right_add = p.instructions[p.instruction_count - 1];
+   agx_apple9_vir_instr *right_add = agx_apple9_last_instr(&p);
 
    agx_apple9_block_begin(&p, b3);
    uint32_t merged = agx_apple9_vir_emit_phi_canonical(&p, b3, 2);
-   agx_apple9_vir_instr *phi = p.instructions[p.instruction_count - 1];
+   agx_apple9_vir_instr *phi = agx_apple9_last_instr(&p);
    ASSERT_TRUE(emit_dev_store(&p, 0, idx, merged));
-   agx_apple9_vir_instr *store = p.instructions[p.instruction_count - 1];
+   agx_apple9_vir_instr *store = agx_apple9_last_instr(&p);
 
    ASSERT_TRUE(agx_apple9_vir_build_logical_cfg(&p));
    unsigned p_left = agx_apple9_block_pred_index(b3, b1);
@@ -476,12 +477,12 @@ TEST(Apple9RaLiveness, LoopBackedgeKillMaskAndParallelPhiSwap)
 
    agx_apple9_block_begin(&p, hdr);
    uint32_t phi_a = agx_apple9_vir_emit_phi_canonical(&p, hdr, 2);
-   agx_apple9_vir_instr *phi_a_ins = p.instructions[p.instruction_count - 1];
+   agx_apple9_vir_instr *phi_a_ins = agx_apple9_last_instr(&p);
    uint32_t phi_b = agx_apple9_vir_emit_phi_canonical(&p, hdr, 2);
-   agx_apple9_vir_instr *phi_b_ins = p.instructions[p.instruction_count - 1];
+   agx_apple9_vir_instr *phi_b_ins = agx_apple9_last_instr(&p);
    /* Uses phi_a (dies if not swapped) and inv (loop-invariant -> NOT killed!). */
    uint32_t step = emit_iadd(&p, phi_a, inv);
-   agx_apple9_vir_instr *step_ins = p.instructions[p.instruction_count - 1];
+   agx_apple9_vir_instr *step_ins = agx_apple9_last_instr(&p);
 
    agx_apple9_block_begin(&p, latch);
    /* Parallel swap across backedge: phi_a <= phi_b, phi_b <= step. */
@@ -565,7 +566,7 @@ TEST(Apple9RaLiveness, SidebandCanonicalPhiMoreThanTenPreds)
    agx_apple9_block_begin(&p, merge);
 
    uint32_t merged = agx_apple9_vir_emit_phi_canonical(&p, merge, kPreds);
-   agx_apple9_vir_instr *phi = p.instructions[p.instruction_count - 1];
+   agx_apple9_vir_instr *phi = agx_apple9_last_instr(&p);
    ASSERT_NE(phi->phi_srcs, nullptr);
    ASSERT_EQ(agx_apple9_vir_nr_srcs(phi), kPreds);
    ASSERT_TRUE(emit_dev_store(&p, 0, idx, merged));
@@ -627,7 +628,7 @@ TEST(Apple9RaLiveness, SkipsPublicationsInlineUniformsAndUnreachableBlocks)
    uint32_t add_u = agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_IADD,
                                         AGX_APPLE9_ENC_INT_ADD_EXTENDED,
                                         &gpr_x, 1, 0);
-   agx_apple9_vir_instr *add_u_ins = p.instructions[p.instruction_count - 1];
+   agx_apple9_vir_instr *add_u_ins = agx_apple9_last_instr(&p);
    add_u_ins->alu_src_uniform_mask = 1u << 1;
    add_u_ins->alu_src_value[1] = 4;
 
@@ -636,7 +637,7 @@ TEST(Apple9RaLiveness, SkipsPublicationsInlineUniformsAndUnreachableBlocks)
    ASSERT_TRUE(agx_apple9_vir_emit_side_effect(
       &p, AGX_APPLE9_VIR_DEVICE_STORE, AGX_APPLE9_ENC_DEVICE_STORE,
       pair_srcs, 2, 0));
-   agx_apple9_vir_instr *use_ins = p.instructions[p.instruction_count - 1];
+   agx_apple9_vir_instr *use_ins = agx_apple9_last_instr(&p);
 
    agx_apple9_block_begin(&p, inf);
    ASSERT_TRUE(a9_branch(&p, AGX_APPLE9_VIR_JMP_EXEC_ANY,
@@ -650,7 +651,7 @@ TEST(Apple9RaLiveness, SkipsPublicationsInlineUniformsAndUnreachableBlocks)
    agx_apple9_block_begin(&p, dead);
    /* Uses gpr_x in an unreachable block; must NOT keep gpr_x live past entry. */
    uint32_t dead_use = emit_iadd(&p, gpr_x, gpr_x);
-   agx_apple9_vir_instr *dead_ins = p.instructions[p.instruction_count - 1];
+   agx_apple9_vir_instr *dead_ins = agx_apple9_last_instr(&p);
    dead_ins->kill_mask = 0x3u; /* Stale kill_mask must be cleared. */
    (void)dead_use;
 
@@ -697,7 +698,7 @@ TEST(Apple9RaLiveness, SplitTupleAccountsFullWidthAndKillMask)
    const uint32_t elems[3] = {a, b, c};
    uint32_t tup = agx_apple9_vir_emit_collect(&p, elems, 3);
    uint32_t sp = agx_apple9_vir_emit_split(&p, tup, 3);
-   agx_apple9_vir_instr *split_ins = p.instructions[p.instruction_count - 1];
+   agx_apple9_vir_instr *split_ins = agx_apple9_last_instr(&p);
    uint32_t sum = emit_iadd(&p, sp + 0, sp + 2);
    ASSERT_TRUE(emit_dev_store(&p, 0, idx, sum));
 
@@ -812,53 +813,53 @@ TEST(Apple9RaPressureSchedule, PreservesMemoryBarrierTileAtomicAndCfOrder)
    agx_apple9_block_begin(&p, b0);
    /* Pinned entry register must remain at position 0. */
    uint32_t entry_v = agx_apple9_vir_emit_entry_reg(&p, 8);
-   agx_apple9_vir_instr *entry_ins = p.instructions[p.instruction_count - 1];
+   agx_apple9_vir_instr *entry_ins = agx_apple9_last_instr(&p);
 
    uint32_t ld1 = emit_dev_load(&p, 0, entry_v, 1);
-   agx_apple9_vir_instr *ld1_ins = p.instructions[p.instruction_count - 1];
+   agx_apple9_vir_instr *ld1_ins = agx_apple9_last_instr(&p);
    uint32_t u1 = emit_iadd(&p, ld1, entry_v);
 
    ASSERT_TRUE(emit_dev_store(&p, 0, entry_v, u1));
-   agx_apple9_vir_instr *st1_ins = p.instructions[p.instruction_count - 1];
+   agx_apple9_vir_instr *st1_ins = agx_apple9_last_instr(&p);
 
    uint32_t ld2 = emit_dev_load(&p, 0, entry_v, 1);
-   agx_apple9_vir_instr *ld2_ins = p.instructions[p.instruction_count - 1];
+   agx_apple9_vir_instr *ld2_ins = agx_apple9_last_instr(&p);
 
    ASSERT_TRUE(agx_apple9_vir_emit_side_effect(
       &p, AGX_APPLE9_VIR_WORKGROUP_BARRIER, AGX_APPLE9_ENC_WORKGROUP_BARRIER,
       nullptr, 0, 0));
-   agx_apple9_vir_instr *barrier = p.instructions[p.instruction_count - 1];
+   agx_apple9_vir_instr *barrier = agx_apple9_last_instr(&p);
 
    uint32_t ld3 = emit_dev_load(&p, 0, entry_v, 1);
-   agx_apple9_vir_instr *ld3_ins = p.instructions[p.instruction_count - 1];
+   agx_apple9_vir_instr *ld3_ins = agx_apple9_last_instr(&p);
 
    /* Tile access -> tile load -> tile store must remain strictly ordered. */
    ASSERT_TRUE(agx_apple9_vir_emit_side_effect(
       &p, AGX_APPLE9_VIR_TILE_ACCESS, AGX_APPLE9_ENC_TILE_ACCESS, nullptr, 0,
       0));
-   agx_apple9_vir_instr *tile_acc = p.instructions[p.instruction_count - 1];
+   agx_apple9_vir_instr *tile_acc = agx_apple9_last_instr(&p);
    uint32_t tld = agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_TILE_LOAD,
                                       AGX_APPLE9_ENC_TILE_LOAD, nullptr, 0, 0);
-   agx_apple9_vir_instr *tile_ld = p.instructions[p.instruction_count - 1];
+   agx_apple9_vir_instr *tile_ld = agx_apple9_last_instr(&p);
    ASSERT_TRUE(agx_apple9_vir_emit_side_effect(
       &p, AGX_APPLE9_VIR_TILE_STORE, AGX_APPLE9_ENC_TILE_STORE, &tld, 1, 0));
-   agx_apple9_vir_instr *tile_st = p.instructions[p.instruction_count - 1];
+   agx_apple9_vir_instr *tile_st = agx_apple9_last_instr(&p);
 
    /* Returning DEVICE_ATOMIC + DEVICE_ATOMIC_RESULT must remain adjacent. */
    uint32_t atom_res = AGX_APPLE9_VREG_INVALID;
    ASSERT_TRUE(agx_apple9_vir_emit_device_atomic(
       &p, 1, entry_v, &ld2, 1, AGX_APPLE9_ATOMIC_ADD, false, &atom_res));
-   agx_apple9_vir_instr *atom_ins = p.instructions[p.instruction_count - 2];
-   agx_apple9_vir_instr *atom_rec = p.instructions[p.instruction_count - 1];
+   agx_apple9_vir_instr *atom_ins = a9_test_instr(&p, p.instruction_count - 2);
+   agx_apple9_vir_instr *atom_rec = agx_apple9_last_instr(&p);
 
    uint32_t final_sum = emit_iadd(&p, ld3, atom_res);
    ASSERT_TRUE(emit_dev_store(&p, 2, entry_v, final_sum));
-   agx_apple9_vir_instr *final_st = p.instructions[p.instruction_count - 1];
+   agx_apple9_vir_instr *final_st = agx_apple9_last_instr(&p);
 
    /* Pinned CF instruction at tail must stay last. */
    ASSERT_TRUE(a9_branch(&p, AGX_APPLE9_VIR_JMP_EXEC_NONE,
                                           AGX_APPLE9_ENC_JMP_EXEC_NONE, b1));
-   agx_apple9_vir_instr *jmp = p.instructions[p.instruction_count - 1];
+   agx_apple9_vir_instr *jmp = agx_apple9_last_instr(&p);
 
    agx_apple9_block_begin(&p, b1);
    ASSERT_TRUE(agx_apple9_vir_emit_side_effect(
@@ -900,9 +901,9 @@ TEST(Apple9RaPressureSchedule, LatencyHidingRespectsPressureSlack)
 
       uint32_t idx = agx_apple9_vir_input(&p, 0);
       uint32_t ld = emit_dev_load(&p, 0, idx, 1);
-      agx_apple9_vir_instr *ld_ins = p.instructions[p.instruction_count - 1];
+      agx_apple9_vir_instr *ld_ins = agx_apple9_last_instr(&p);
       uint32_t use = emit_iadd(&p, ld, idx);
-      agx_apple9_vir_instr *use_ins = p.instructions[p.instruction_count - 1];
+      agx_apple9_vir_instr *use_ins = agx_apple9_last_instr(&p);
 
       /* Independent pure chain that can fill the load latency window. */
       uint32_t x = idx;
@@ -1015,17 +1016,17 @@ TEST(Apple9RaPressureSchedule, LatencySlackDoesNotExceedR0R15BankCeiling)
 
    uint32_t l0 = emit_dev_load(&p, 0, idx, 1);
    p.max_phys[l0] = 15;
-   agx_apple9_vir_instr *l0_ins = p.instructions[p.instruction_count - 1];
+   agx_apple9_vir_instr *l0_ins = agx_apple9_last_instr(&p);
    ASSERT_TRUE(agx_apple9_vir_emit_side_effect(
       &p, AGX_APPLE9_VIR_TILE_STORE, AGX_APPLE9_ENC_TILE_STORE, &l0, 1, 0));
-   agx_apple9_vir_instr *u0_ins = p.instructions[p.instruction_count - 1];
+   agx_apple9_vir_instr *u0_ins = agx_apple9_last_instr(&p);
 
    uint32_t l1 = emit_dev_load(&p, 1, idx, 1);
    p.max_phys[l1] = 15;
-   agx_apple9_vir_instr *l1_ins = p.instructions[p.instruction_count - 1];
+   agx_apple9_vir_instr *l1_ins = agx_apple9_last_instr(&p);
    ASSERT_TRUE(agx_apple9_vir_emit_side_effect(
       &p, AGX_APPLE9_VIR_TILE_STORE, AGX_APPLE9_ENC_TILE_STORE, &l1, 1, 0));
-   agx_apple9_vir_instr *u1_ins = p.instructions[p.instruction_count - 1];
+   agx_apple9_vir_instr *u1_ins = agx_apple9_last_instr(&p);
 
    apple9_ra_sched_options opts = {
       .latency = true,
@@ -1061,14 +1062,14 @@ TEST(Apple9RaPressureSchedule, AutoTierSlackOverlapsLoadsWithoutDroppingTier)
    uint32_t c0 = agx_apple9_vir_input(&p, 1);
 
    uint32_t l0 = emit_dev_load(&p, 0, idx, 1);
-   agx_apple9_vir_instr *l0_ins = p.instructions[p.instruction_count - 1];
+   agx_apple9_vir_instr *l0_ins = agx_apple9_last_instr(&p);
    uint32_t u0 = emit_iadd(&p, l0, c0);
-   agx_apple9_vir_instr *u0_ins = p.instructions[p.instruction_count - 1];
+   agx_apple9_vir_instr *u0_ins = agx_apple9_last_instr(&p);
 
    uint32_t l1 = emit_dev_load(&p, 1, idx, 1);
-   agx_apple9_vir_instr *l1_ins = p.instructions[p.instruction_count - 1];
+   agx_apple9_vir_instr *l1_ins = agx_apple9_last_instr(&p);
    uint32_t u1 = emit_iadd(&p, l1, c0);
-   agx_apple9_vir_instr *u1_ins = p.instructions[p.instruction_count - 1];
+   agx_apple9_vir_instr *u1_ins = agx_apple9_last_instr(&p);
 
    uint32_t sum = emit_iadd(&p, u0, u1);
    ASSERT_TRUE(emit_dev_store(&p, 2, idx, sum));
@@ -1162,9 +1163,9 @@ TEST(Apple9RaPressureSchedule, AutoTierSlackPreservesOverlapInFlat45To96Band)
    uint32_t acc = keep[0];
    for (unsigned i = 0; i < 4; ++i) {
       uint32_t ld = emit_dev_load(&p, i, base, 1);
-      ld_ins[i] = p.instructions[p.instruction_count - 1];
+      ld_ins[i] = agx_apple9_last_instr(&p);
       acc = emit_iadd(&p, acc, ld);
-      use_ins[i] = p.instructions[p.instruction_count - 1];
+      use_ins[i] = agx_apple9_last_instr(&p);
    }
    ASSERT_TRUE(emit_dev_store(&p, 0, base, acc));
 
@@ -1413,8 +1414,8 @@ TEST(Apple9RaPressureSchedule, CrossBlockRematPreservesPhiOperands)
       uint32_t v = agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_IADD,
                                        AGX_APPLE9_ENC_INT_ADD_EXTENDED, &base,
                                        1, k + 1);
-      p.instructions[p.instruction_count - 1]->alu_src_immediate_mask = 1u << 1;
-      p.instructions[p.instruction_count - 1]->alu_src_value[1] = k + 1;
+      agx_apple9_last_instr(&p)->alu_src_immediate_mask = 1u << 1;
+      agx_apple9_last_instr(&p)->alu_src_value[1] = k + 1;
       derived.push_back(v);
    }
    uint32_t phi_zero = emit_imm(&p, 0, AGX_APPLE9_ENC_MOV_IMM_COMPACT);
@@ -1429,7 +1430,7 @@ TEST(Apple9RaPressureSchedule, CrossBlockRematPreservesPhiOperands)
 
    agx_apple9_block_begin(&p, b3);
    uint32_t merged = agx_apple9_vir_emit_phi_canonical(&p, b3, 2);
-   agx_apple9_vir_instr *phi = p.instructions[p.instruction_count - 1];
+   agx_apple9_vir_instr *phi = agx_apple9_last_instr(&p);
    uint32_t sum = emit_iadd(&p, merged, right);
    for (uint32_t v : carry)
       sum = emit_iadd(&p, sum, v);
@@ -1732,7 +1733,7 @@ TEST(Apple9RaSched, IndependentTextureSamplesBatchWithPostSchedulePublications)
    unsigned max_inflight = 0;
    bool saw_tex_wait = false;
    for (unsigned i = 0; i < p.instruction_count; ++i) {
-      const struct agx_apple9_vir_instr *ins = p.instructions[i];
+      const struct agx_apple9_vir_instr *ins = a9_test_instr(&p, i);
       if (ins->op == AGX_APPLE9_VIR_WAIT) {
          if (pending_slots & ins->immediate)
             saw_tex_wait = true;
@@ -2119,7 +2120,7 @@ TEST(Apple9RaPressureSchedule, MidTierHeavyTexBlockUnserializesWithSafeMlpHeadro
       << (reason ? reason : "");
    unsigned spills = 0;
    for (unsigned i = 0; i < p.instruction_count; ++i)
-      spills += (p.instructions[i]->op == AGX_APPLE9_VIR_SPILL_STORE);
+      spills += (a9_test_instr(&p, i)->op == AGX_APPLE9_VIR_SPILL_STORE);
    EXPECT_EQ(spills, 0u);
    agx_apple9_vir_finish(&p);
 }
