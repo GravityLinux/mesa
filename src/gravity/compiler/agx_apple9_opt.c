@@ -892,7 +892,7 @@ fold_saturate(struct agx_apple9_vir_program *p, const uint32_t *replacement)
          if (I->op == AGX_APPLE9_VIR_STORE_UNIFORM ||
              agx_apple9_vir_opcode_has_prop(I->op, AGX_APPLE9_VIR_PROP_OPT_BARRIER))
             ++epoch;
-         bool eliminated = a9_dst_valid(I->dst) &&
+         bool eliminated = a9_dst_is_ssa(I->dst) &&
                            replacement[I->dst.value] != I->dst.value;
          if (!eliminated) {
             for (unsigned s = 0; s < I->nr_srcs; ++s) {
@@ -901,7 +901,7 @@ fold_saturate(struct agx_apple9_vir_program *p, const uint32_t *replacement)
                   ++uses[src.value];
             }
          }
-         if (a9_dst_valid(I->dst)) {
+         if (a9_dst_is_ssa(I->dst)) {
             for (unsigned c = 0; c < I->dst.comps; ++c) {
                definitions[I->dst.value + c] = I;
                scope[I->dst.value + c] = epoch;
@@ -1008,8 +1008,7 @@ fold_uniform_stores(struct agx_apple9_vir_program *p)
          for (unsigned c = 0; c < alu->dst.comps; ++c) {
             unsigned v = alu->dst.value + c;
             const struct agx_apple9_use *use = agx_apple9_uses(p, v);
-            sole &= use && !use->next && use->instruction == (c ? high : store) &&
-                    p->max_phys[v] == AGX_APPLE9_PHYS_INVALID;
+            sole &= use && !use->next && use->instruction == (c ? high : store);
             for (unsigned l = 0; l < p->live_out_count; ++l)
                sole &= p->live_out[l] != v;
          }
@@ -1179,7 +1178,7 @@ fold_half_sources(struct agx_apple9_vir_program *p,
 
    unsigned next_node = 0;
    agx_apple9_foreach_instr_global(p, _b, I) {
-      if (a9_dst_valid(I->dst)) {
+      if (a9_dst_is_ssa(I->dst)) {
          for (unsigned c = 0; c < I->dst.comps; ++c) {
             if (I->dst.value + c < vcount)
                defs[I->dst.value + c] = I;
@@ -1208,7 +1207,7 @@ fold_half_sources(struct agx_apple9_vir_program *p,
    agx_apple9_foreach_instr_global(p, _b, D) {
       uint32_t x;
       bool hi, sext;
-      if (!a9_dst_valid(D->dst) || D->dst.value >= vcount ||
+      if (!a9_dst_is_ssa(D->dst) || D->dst.value >= vcount ||
           !half_extract(defs, vcount, constants, D, &x, &hi, &sext))
          continue;
       if (is_live_out[D->dst.value] || use_head[D->dst.value] == UINT32_MAX)
@@ -1308,7 +1307,7 @@ agx_apple9_optimize_vir_with_constants(
    struct agx_apple9_vir_program *p,
    const struct agx_apple9_uniform_constants *constants)
 {
-   assert(!p->physical && !p->dependencies_finalized);
+   assert(!p->dependencies_finalized);
    if (!p->value_count)
       return true;
 
@@ -1393,13 +1392,6 @@ agx_apple9_optimize_vir_with_constants(
          drop_zero_load_index(I, constant, values);
          continue;
       }
-      /* Constrained values are not interchangeable with ordinary SSA. */
-      bool constrained = false;
-      for (unsigned c = 0; c < I->dst.comps; ++c)
-         constrained |= p->max_phys[I->dst.value + c] != AGX_APPLE9_PHYS_INVALID;
-      if (constrained)
-         continue;
-
       if (pure_alu) {
          fold_integer(I, constant, values);
          fold_iadd_shift(I, definitions);

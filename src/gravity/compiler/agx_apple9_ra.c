@@ -51,8 +51,6 @@ apple9_after_logical_end(const struct agx_apple9_vir_instr *ins)
    }
 }
 
-#define PUB_BASE AGX_APPLE9_GPR_COUNT
-
 static bool
 apple9_emit_physical(struct agx_apple9_vir_program *out,
                      const struct agx_apple9_vir_instr *ins)
@@ -65,15 +63,13 @@ apple9_emit_physical(struct agx_apple9_vir_program *out,
       agx_apple9_vir_remove(out, dst_ins);
       return false;
    }
-   if (a9_dst_valid(ins->dst)) {
-      for (unsigned c = 0; c < ins->dst.comps; ++c) {
-         if (ins->dst.value < PUB_BASE)
-            out->max_phys_gpr = MAX2(out->max_phys_gpr, ins->dst.value + c);
-      }
+   if (a9_dst_is_gpr(ins->dst)) {
+      for (unsigned c = 0; c < ins->dst.comps; ++c)
+         out->max_phys_gpr = MAX2(out->max_phys_gpr, ins->dst.value + c);
    }
    for (unsigned s = 0; s < ins->nr_srcs; ++s) {
       struct a9_src src = a9_src_at(ins, s);
-      if (a9_src_is_reg(src) && src.value < PUB_BASE)
+      if (a9_src_is_gpr(src))
          out->max_phys_gpr = MAX2(out->max_phys_gpr, src.value);
    }
    return true;
@@ -84,29 +80,10 @@ apple9_physical_instruction(enum agx_apple9_vir_opcode op, unsigned dest)
 {
    return (struct agx_apple9_vir_instr){
       .op = op,
-      .dst = dest != AGX_APPLE9_VREG_INVALID ? a9_dst_ssa(dest, 1) : a9_dst_none(),
+      .dst = dest != AGX_APPLE9_VREG_INVALID ? a9_dst_gpr(dest, 1) : a9_dst_none(),
       .producer_scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_NONE,
       .scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_NONE,
    };
-}
-
-
-static bool
-apple9_init_physical(struct agx_apple9_vir_program *out)
-{
-   agx_apple9_vir_init(out);
-   if (!agx_apple9_vir_append_values(out, PUB_BASE + AGX_APPLE9_PUBLICATION_COUNT))
-      return false;
-   out->phys = malloc(out->value_count);
-   out->publication = calloc(out->value_count, sizeof(bool));
-   out->phys_capacity = out->publication_capacity = out->value_count;
-   if (!out->phys || !out->publication)
-      return false;
-   for (unsigned r = 0; r < out->value_count; ++r) {
-      out->phys[r] = r < PUB_BASE ? r : r - PUB_BASE;
-      out->publication[r] = r >= PUB_BASE;
-   }
-   return true;
 }
 
 /* A slot may be pending on more than one producer when control-flow paths
@@ -147,7 +124,7 @@ struct apple9_completion {
 static bool
 apple9_scalar_publication(const struct agx_apple9_vir_instr *ins)
 {
-   return a9_dst_is_pub(ins->dst) && !ins->param_export;
+   return agx_apple9_vir_is_scalar_pub(ins) && !ins->param_export;
 }
 
 static unsigned
@@ -248,9 +225,11 @@ apple9_complete(struct apple9_completion *state, unsigned mask)
 }
 
 static bool
-apple9_producer_result(const struct agx_apple9_vir_instr *producer, unsigned reg)
+apple9_producer_result(const struct agx_apple9_vir_instr *producer,
+                       enum a9_loc_kind kind, unsigned reg)
 {
    return a9_dst_valid(producer->dst) &&
+          producer->dst.kind == kind &&
           reg >= producer->dst.value &&
           reg - producer->dst.value < producer->dst.comps;
 }
@@ -259,14 +238,16 @@ static bool
 apple9_producer_matches_src(const struct agx_apple9_vir_instr *producer,
                             struct a9_src src)
 {
-   return a9_src_is_reg(src) && apple9_producer_result(producer, src.value);
+   return a9_src_is_reg(src) &&
+          apple9_producer_result(producer, (enum a9_loc_kind)src.kind, src.value);
 }
 
 static bool
-apple9_pending_result(const struct apple9_pending *p, unsigned reg)
+apple9_pending_result(const struct apple9_pending *p, enum a9_loc_kind kind,
+                      unsigned reg)
 {
    for (unsigned i = 0; i < p->count; ++i) {
-      if (apple9_producer_result(&p->producer[i], reg))
+      if (apple9_producer_result(&p->producer[i], kind, reg))
          return true;
    }
    return false;
@@ -275,7 +256,8 @@ apple9_pending_result(const struct apple9_pending *p, unsigned reg)
 static bool
 apple9_pending_matches_src(const struct apple9_pending *p, struct a9_src src)
 {
-   return a9_src_is_reg(src) && apple9_pending_result(p, src.value);
+   return a9_src_is_reg(src) &&
+          apple9_pending_result(p, (enum a9_loc_kind)src.kind, src.value);
 }
 
 /* Wait for every slot in the mask with one standalone WAIT. Its operand is
@@ -331,11 +313,12 @@ apple9_can_fold_wait(const struct agx_apple9_vir_instr *ins,
       return (ins->op == AGX_APPLE9_VIR_VARY_STORE ||
               ins->op == AGX_APPLE9_VIR_OBJECT_GRID_EXPORT ||
               ins->op == AGX_APPLE9_VIR_COVERAGE) &&
-             ins->nr_srcs >= 1 && a9_src_is_reg(a9_src_at(ins, 0)) &&
-             a9_src_at(ins, 0).value == producer->dst.value;
+             ins->nr_srcs >= 1 &&
+             apple9_producer_matches_src(producer, a9_src_at(ins, 0));
    /* An identity copy explicitly requests materialization, independently of
     * which tuple components or later uses need the completed value. */
-   if (apple9_identity(ins) && a9_src_at(ins, 0).value == producer->dst.value)
+   if (apple9_identity(ins) &&
+       apple9_producer_matches_src(producer, a9_src_at(ins, 0)))
       return true;
    /* Completion makes the whole producer tuple available. Keeping operands
     * live is independent of releasing its slot, but needs a source release
@@ -458,12 +441,14 @@ apple9_lane_hazard(const struct agx_apple9_vir_instr *ins,
    bool save = ins->op == AGX_APPLE9_VIR_SPILL_STORE &&
                ins->nr_srcs >= 1 && a9_src_at(ins, 0).kill;
    for (unsigned c = 0; c < ins->dst.comps + save; ++c) {
+      enum a9_loc_kind wkind =
+         (enum a9_loc_kind)(save ? a9_src_at(ins, 0).kind : ins->dst.kind);
       unsigned reg = save ? a9_src_at(ins, 0).value : ins->dst.value + c;
-      if (apple9_producer_result(producer, reg))
+      if (apple9_producer_result(producer, wkind, reg))
          return true;
       /* Includes texture and image-store parameter publications, which remain
        * borrowed until completion, and scratch SAVE's destructive input.
-       * Bindless index GPRs (< PUB_BASE) for image stores and texture samples
+       * Bindless index GPRs (A9_LOC_GPR) for image stores and texture samples
        * are read at issue, like device-load address/index GPRs. */
       for (unsigned s = 0;
            !apple9_ra_reads_sources_at_issue(producer) && s < producer->nr_srcs;
@@ -473,10 +458,10 @@ apple9_lane_hazard(const struct agx_apple9_vir_instr *ins,
             continue;
          if ((producer->op == AGX_APPLE9_VIR_IMAGE_STORE ||
               producer->op == AGX_APPLE9_VIR_TEXTURE_SAMPLE) &&
-             psrc.value < PUB_BASE)
+             psrc.kind == A9_LOC_GPR)
             continue;
          unsigned width = 1;
-         if (s == 0 && psrc.value >= PUB_BASE) {
+         if (s == 0 && psrc.kind == A9_LOC_PUB) {
             if (producer->op == AGX_APPLE9_VIR_TEXTURE_SAMPLE &&
                 producer->u.tex.form == AGX_APPLE9_TEX_FORM_GRAD) {
                unsigned dim = producer->u.tex.dimension;
@@ -487,7 +472,8 @@ apple9_lane_hazard(const struct agx_apple9_vir_instr *ins,
                width = 4;
             }
          }
-         if (reg >= psrc.value && reg < psrc.value + width)
+         if (wkind == (enum a9_loc_kind)psrc.kind &&
+             reg >= psrc.value && reg < psrc.value + width)
             return true;
       }
    }
@@ -969,18 +955,12 @@ agx_apple9_schedule_physical(struct agx_apple9_vir_program *program,
       *reason = NULL;
    if (!program->blocks || !program->last_block ||
        program->instruction_count == 0) {
-      program->physical = true;
       program->dependencies_finalized = true;
       return true;
    }
    agx_apple9_vir_number_instructions(program);
    struct agx_apple9_vir_program out;
-   if (!apple9_init_physical(&out)) {
-      if (reason)
-         *reason = "out of memory scheduling Apple9 physical completions";
-      agx_apple9_vir_finish(&out);
-      return false;
-   }
+   agx_apple9_vir_init(&out);
    memcpy(out.reserved_gprs, program->reserved_gprs, sizeof(out.reserved_gprs));
    unsigned count = program->last_block->index + 1;
    struct agx_apple9_block **blocks = calloc(count, sizeof(*blocks));
@@ -1107,9 +1087,10 @@ agx_apple9_schedule_physical(struct agx_apple9_vir_program *program,
          /* Lower coalesced no-op self-copies (e.g. publication_handoff or
           * materialized-wait IOR rX, rX, rX) to a 2-byte WAIT (or nothing
           * if already complete) instead of emitting a 4-byte ALU self-copy. */
-         if (apple9_identity(&ins) && a9_dst_valid(ins.dst) &&
+         if (apple9_identity(&ins) && a9_dst_is_gpr(ins.dst) &&
+             ins.srcs[0].kind == A9_LOC_GPR &&
              ins.dst.value == ins.srcs[0].value &&
-             ins.dst.value < PUB_BASE && !a9_instr_has_inline_srcs(&ins) &&
+             !a9_instr_has_inline_srcs(&ins) &&
              !ins.saturate && !a9_instr_has_src_mods(&ins)) {
             if (fold) {
                retire |= BITFIELD_BIT(fold - 1);
@@ -1362,7 +1343,6 @@ agx_apple9_schedule_physical(struct agx_apple9_vir_program *program,
                                           program->live_out_reg[k], false))
          goto cleanup;
    }
-   out.physical = program->physical;
    if (!agx_apple9_expand_pseudos(&out, reason))
       goto cleanup;
    out.dependencies_finalized = true;
@@ -1406,13 +1386,16 @@ apple9_estimate_vir_pressure(const struct agx_apple9_vir_program *program)
    unsigned *def_pos = malloc(vcount * sizeof(*def_pos));
    unsigned *last_use = calloc(vcount, sizeof(*last_use));
    int32_t *delta = calloc(n + 2, sizeof(*delta));
-   if (!canon || !def_pos || !last_use || !delta) {
+   BITSET_WORD *pub_ssa = calloc(BITSET_WORDS(vcount), sizeof(BITSET_WORD));
+   if (!canon || !def_pos || !last_use || !delta || !pub_ssa) {
       free(canon);
       free(def_pos);
       free(last_use);
       free(delta);
+      free(pub_ssa);
       return 0;
    }
+   agx_apple9_collect_pub_ssa(program, pub_ssa);
    for (unsigned v = 0; v < vcount; ++v) {
       canon[v] = v;
       def_pos[v] = UINT_MAX;
@@ -1429,8 +1412,8 @@ apple9_estimate_vir_pressure(const struct agx_apple9_vir_program *program)
 
    agx_apple9_foreach_instr_global(program, _b, ins) {
       if (apple9_identity(ins) && !ins->publication_handoff &&
-          a9_dst_valid(ins->dst) && ins->dst.value < vcount &&
-          ins->srcs[0].value < vcount)
+          a9_dst_is_ssa(ins->dst) && ins->dst.value < vcount &&
+          a9_src_is_ssa(ins->srcs[0]) && ins->srcs[0].value < vcount)
          canon[ins->dst.value] = canon[ins->srcs[0].value];
    }
 
@@ -1448,17 +1431,17 @@ apple9_estimate_vir_pressure(const struct agx_apple9_vir_program *program)
       }
 
       if (apple9_identity(ins) && !ins->publication_handoff &&
-          a9_dst_valid(ins->dst) && ins->dst.value < vcount &&
-          ins->srcs[0].value < vcount)
+          a9_dst_is_ssa(ins->dst) && ins->dst.value < vcount &&
+          a9_src_is_ssa(ins->srcs[0]) && ins->srcs[0].value < vcount)
          continue;
 
       const unsigned nr_srcs = agx_apple9_vir_nr_srcs(ins);
       const struct agx_apple9_block *phi_blk =
          ins->op == AGX_APPLE9_VIR_PHI ? agx_apple9_instr_block(ins) : NULL;
       uint32_t phi_dest = AGX_APPLE9_VREG_INVALID;
-      if (phi_blk && a9_dst_valid(ins->dst) && ins->dst.value < vcount) {
+      if (phi_blk && a9_dst_is_ssa(ins->dst) && ins->dst.value < vcount) {
          uint32_t t = canon[ins->dst.value];
-         if (!program->publication[t])
+         if (!BITSET_TEST(pub_ssa, t))
             phi_dest = t;
       }
       for (unsigned s = 0; s < nr_srcs; ++s) {
@@ -1477,7 +1460,7 @@ apple9_estimate_vir_pressure(const struct agx_apple9_vir_program *program)
          uint32_t v = agx_apple9_vir_src(ins, s);
          if (v < vcount) {
             v = canon[v];
-            if (!program->publication[v])
+            if (!BITSET_TEST(pub_ssa, v))
                last_use[v] = MAX2(last_use[v], use_pos);
             if (phi_dest != AGX_APPLE9_VREG_INVALID) {
                def_pos[phi_dest] = MIN2(def_pos[phi_dest], use_pos);
@@ -1485,10 +1468,10 @@ apple9_estimate_vir_pressure(const struct agx_apple9_vir_program *program)
             }
          }
       }
-      if (a9_dst_valid(ins->dst)) {
+      if (a9_dst_is_ssa(ins->dst)) {
          for (unsigned c = 0; c < ins->dst.comps; ++c) {
             uint32_t d = ins->dst.value + c;
-            if (d < vcount && !program->publication[d]) {
+            if (d < vcount && !BITSET_TEST(pub_ssa, d)) {
                def_pos[d] = MIN2(def_pos[d], i);
                last_use[d] = MAX2(last_use[d], i);
             }
@@ -1500,13 +1483,13 @@ apple9_estimate_vir_pressure(const struct agx_apple9_vir_program *program)
       uint32_t v = program->live_out[i];
       if (v < vcount) {
          v = canon[v];
-         if (!program->publication[v])
+         if (!BITSET_TEST(pub_ssa, v))
             last_use[v] = n;
       }
    }
 
    for (unsigned v = 0; v < vcount; ++v) {
-      if (canon[v] != v || program->publication[v] || def_pos[v] >= n)
+      if (canon[v] != v || BITSET_TEST(pub_ssa, v) || def_pos[v] >= n)
          continue;
       unsigned d = def_pos[v];
       unsigned u = last_use[v];
@@ -1529,6 +1512,7 @@ apple9_estimate_vir_pressure(const struct agx_apple9_vir_program *program)
    free(def_pos);
    free(last_use);
    free(delta);
+   free(pub_ssa);
    return (unsigned)peak;
 }
 

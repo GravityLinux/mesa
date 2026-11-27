@@ -1039,10 +1039,6 @@ apple9_compile_dag_once(nir_shader *nir, struct agx_shader_part *out,
                  instruction->op);
          if (!a9_dst_valid(instruction->dst))
             fputs("-", apple9_log());
-         else if (instruction->dst.kind == A9_LOC_SSA)
-            fprintf(apple9_log(), "%c%u",
-                    lower.program.publication[instruction->dst.value] ? 'p' : 'r',
-                    lower.program.phys[instruction->dst.value]);
          else
             fprintf(apple9_log(), "%c%u",
                     instruction->dst.kind == A9_LOC_PUB ? 'p' : 'r',
@@ -1056,13 +1052,8 @@ apple9_compile_dag_once(nir_shader *nir, struct agx_shader_part *out,
                continue;
             if (!src.kill && s < 16)
                live_mask |= BITFIELD_BIT(s);
-            if (src.kind == A9_LOC_SSA)
-               fprintf(apple9_log(), "%s%c%u", first ? "" : ",",
-                       lower.program.publication[src.value] ? 'p' : 'r',
-                       lower.program.phys[src.value]);
-            else
-               fprintf(apple9_log(), "%s%c%u", first ? "" : ",",
-                       src.kind == A9_LOC_PUB ? 'p' : 'r', src.value);
+            fprintf(apple9_log(), "%s%c%u", first ? "" : ",",
+                    src.kind == A9_LOC_PUB ? 'p' : 'r', src.value);
             first = false;
          }
          fprintf(apple9_log(), " imm=%#x live=%#x slot=%u producer_slot=%u\n",
@@ -1087,8 +1078,7 @@ apple9_compile_dag_once(nir_shader *nir, struct agx_shader_part *out,
       agx_apple9_foreach_instr_in_block(block, instruction) {
          const unsigned i = instr_idx++;
          vir_offsets[i] = emitter.bytes.size;
-         if (!agx_apple9_pack_vir_instruction(instruction, lower.program.phys,
-                                              &packed, reason) ||
+         if (!agx_apple9_pack_vir_instruction(instruction, &packed, reason) ||
              (packed.length == 0 &&
               !(instruction->op == AGX_APPLE9_VIR_DEVICE_FENCE &&
                 instruction->immediate == AGX_APPLE9_FENCE_COMPILER_BARRIER))) {
@@ -1097,10 +1087,6 @@ apple9_compile_dag_once(nir_shader *nir, struct agx_shader_part *out,
                        instruction->op);
                if (!a9_dst_valid(instruction->dst))
                   fputs("-", apple9_log());
-               else if (instruction->dst.kind == A9_LOC_SSA)
-                  fprintf(apple9_log(), "%c%u",
-                          lower.program.publication[instruction->dst.value] ? 'p' : 'r',
-                          lower.program.phys[instruction->dst.value]);
                else
                   fprintf(apple9_log(), "%c%u",
                           instruction->dst.kind == A9_LOC_PUB ? 'p' : 'r',
@@ -1111,13 +1097,8 @@ apple9_compile_dag_once(nir_shader *nir, struct agx_shader_part *out,
                   struct a9_src src = a9_src_at(instruction, s);
                   if (!a9_src_is_reg(src))
                      continue;
-                  if (src.kind == A9_LOC_SSA)
-                     fprintf(apple9_log(), "%s%c%u", first ? "" : ",",
-                             lower.program.publication[src.value] ? 'p' : 'r',
-                             lower.program.phys[src.value]);
-                  else
-                     fprintf(apple9_log(), "%s%c%u", first ? "" : ",",
-                             src.kind == A9_LOC_PUB ? 'p' : 'r', src.value);
+                  fprintf(apple9_log(), "%s%c%u", first ? "" : ",",
+                          src.kind == A9_LOC_PUB ? 'p' : 'r', src.value);
                   first = false;
                }
                if (agx_apple9_vir_extra_kind(instruction->op) ==
@@ -1154,10 +1135,6 @@ apple9_compile_dag_once(nir_shader *nir, struct agx_shader_part *out,
                     instruction->op);
             if (!a9_dst_valid(instruction->dst))
                fputs("-", apple9_log());
-            else if (instruction->dst.kind == A9_LOC_SSA)
-               fprintf(apple9_log(), "%c%u",
-                       lower.program.publication[instruction->dst.value] ? 'p' : 'r',
-                       lower.program.phys[instruction->dst.value]);
             else
                fprintf(apple9_log(), "%c%u",
                        instruction->dst.kind == A9_LOC_PUB ? 'p' : 'r',
@@ -1171,13 +1148,8 @@ apple9_compile_dag_once(nir_shader *nir, struct agx_shader_part *out,
                   continue;
                if (!src.kill && s < 16)
                   live_mask |= BITFIELD_BIT(s);
-               if (src.kind == A9_LOC_SSA)
-                  fprintf(apple9_log(), "%s%c%u", first ? "" : ",",
-                          lower.program.publication[src.value] ? 'p' : 'r',
-                          lower.program.phys[src.value]);
-               else
-                  fprintf(apple9_log(), "%s%c%u", first ? "" : ",",
-                          src.kind == A9_LOC_PUB ? 'p' : 'r', src.value);
+               fprintf(apple9_log(), "%s%c%u", first ? "" : ",",
+                       src.kind == A9_LOC_PUB ? 'p' : 'r', src.value);
                first = false;
             }
             fprintf(apple9_log(), " live=%#x slot=%u producer_slot=%u\n",
@@ -1217,8 +1189,7 @@ apple9_compile_dag_once(nir_shader *nir, struct agx_shader_part *out,
 
       struct agx_apple9_vir_instr resolved = *instruction;
       resolved.immediate = (uint32_t)(int32_t)displacement;
-      if (!agx_apple9_pack_vir_instruction(&resolved, lower.program.phys,
-                                           &packed, reason) ||
+      if (!agx_apple9_pack_vir_instruction(&resolved, &packed, reason) ||
           packed.length != 10u) {
          if (*reason == NULL)
             *reason = "could not resolve an Apple9 branch displacement";
@@ -1243,9 +1214,6 @@ apple9_compile_dag_once(nir_shader *nir, struct agx_shader_part *out,
                  vir_offsets[i], ins->op);
          if (!a9_dst_valid(ins->dst))
             fputs("-", apple9_log());
-         else if (ins->dst.kind == A9_LOC_SSA)
-            fprintf(apple9_log(), "%c%u", lower.program.publication[ins->dst.value] ? 'p' : 'r',
-                    lower.program.phys[ins->dst.value]);
          else
             fprintf(apple9_log(), "%c%u", ins->dst.kind == A9_LOC_PUB ? 'p' : 'r',
                     ins->dst.value);
@@ -1255,13 +1223,8 @@ apple9_compile_dag_once(nir_shader *nir, struct agx_shader_part *out,
             struct a9_src src = a9_src_at(ins, j);
             if (!a9_src_is_reg(src))
                continue;
-            if (src.kind == A9_LOC_SSA)
-               fprintf(apple9_log(), "%s%c%u", first ? "" : ",",
-                       lower.program.publication[src.value] ? 'p' : 'r',
-                       lower.program.phys[src.value]);
-            else
-               fprintf(apple9_log(), "%s%c%u", first ? "" : ",",
-                       src.kind == A9_LOC_PUB ? 'p' : 'r', src.value);
+            fprintf(apple9_log(), "%s%c%u", first ? "" : ",",
+                    src.kind == A9_LOC_PUB ? 'p' : 'r', src.value);
             first = false;
          }
          fprintf(apple9_log(), " imm=%#x wait=%u producer=%u bytes=", ins->immediate,

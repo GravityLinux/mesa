@@ -95,12 +95,11 @@ TEST(Apple9ObjectEncoding, GridExportPublicationField)
    agx_apple9_vir_instr I = {};
    I.op = AGX_APPLE9_VIR_OBJECT_GRID_EXPORT;
    I.dst = a9_dst_none();
-   I.srcs[0] = a9_ssa(0);
    I.nr_srcs = 1;
    for (unsigned publication : {0u, 1u, 31u, 63u, 64u, 127u}) {
-      uint8_t phys[] = {uint8_t(publication)};
+      I.srcs[0] = a9_pub(publication);
       agx_apple9_packed_instruction packed;
-      ASSERT_TRUE(agx_apple9_pack_vir_instruction(&I, phys, &packed, nullptr));
+      ASSERT_TRUE(agx_apple9_pack_vir_instruction(&I, &packed, nullptr));
       EXPECT_EQ(packed.length, 8u);
       EXPECT_EQ(packed.bytes[0], 0x57);
       EXPECT_EQ(packed.bytes[1], 0x06);
@@ -112,16 +111,16 @@ TEST(Apple9ObjectEncoding, GridExportPublicationField)
    }
    I.scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_1;
    {
-      uint8_t phys[] = {7u};
+      I.srcs[0] = a9_pub(7u);
       agx_apple9_packed_instruction packed;
-      ASSERT_TRUE(agx_apple9_pack_vir_instruction(&I, phys, &packed, nullptr));
+      ASSERT_TRUE(agx_apple9_pack_vir_instruction(&I, &packed, nullptr));
       EXPECT_EQ(packed.bytes[1], 0x16);
       EXPECT_EQ(packed.bytes[2], 0x54);
    }
    I.scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_NONE;
-   uint8_t phys[] = {128};
+   I.srcs[0] = a9_pub(128u);
    agx_apple9_packed_instruction packed;
-   ASSERT_TRUE(agx_apple9_pack_vir_instruction(&I, phys, &packed, nullptr));
+   ASSERT_TRUE(agx_apple9_pack_vir_instruction(&I, &packed, nullptr));
    EXPECT_EQ(packed.bytes[3], 0x00u);
    EXPECT_EQ(packed.bytes[4], 0x01u);
 }
@@ -184,7 +183,7 @@ check_live_values(unsigned pressure, unsigned calls, std::set<unsigned> &lanes)
    std::vector<unsigned> offsets(p.instruction_count + 1);
    for (unsigned i = 0; i < p.instruction_count; ++i) {
       agx_apple9_packed_instruction packed;
-      ASSERT_TRUE(agx_apple9_pack_vir_instruction(a9_test_instr(&p, i), p.phys,
+      ASSERT_TRUE(agx_apple9_pack_vir_instruction(a9_test_instr(&p, i),
                                                 &packed, &reason)) << reason;
       offsets[i + 1] = offsets[i] + packed.length;
    }
@@ -201,7 +200,7 @@ check_live_values(unsigned pressure, unsigned calls, std::set<unsigned> &lanes)
       agx_apple9_vir_instr resolved = *I;
       resolved.immediate = offsets[target_idx] - offsets[i];
       agx_apple9_packed_instruction packed;
-      ASSERT_TRUE(agx_apple9_pack_vir_instruction(&resolved, p.phys, &packed, &reason));
+      ASSERT_TRUE(agx_apple9_pack_vir_instruction(&resolved, &packed, &reason));
       EXPECT_EQ(offsets[i] + call_displacement(packed.bytes),
                 offsets[target_idx]);
    }
@@ -227,7 +226,7 @@ check_live_values(unsigned pressure, unsigned calls, std::set<unsigned> &lanes)
       agx_apple9_vir_instr resolved = *first_call;
       resolved.immediate = (uint32_t)(int32_t)displacement;
       agx_apple9_packed_instruction packed;
-      ASSERT_TRUE(agx_apple9_pack_vir_instruction(&resolved, p.phys, &packed, &reason));
+      ASSERT_TRUE(agx_apple9_pack_vir_instruction(&resolved, &packed, &reason));
       EXPECT_LT(call_displacement(packed.bytes), 0);
       EXPECT_EQ(offsets[callees[1]] + call_displacement(packed.bytes),
                 offsets[callees[0]]);
@@ -330,7 +329,7 @@ TEST(Apple9ObjectIR, RejectsUnclosedRegionsAndScratchFrames)
    EXPECT_FALSE(agx_apple9_layout_object_calls(&p, &reason));
    agx_apple9_vir_finish(&p);
    ASSERT_TRUE(emit_test_leaf(&p, 0));
-   p.physical = p.dependencies_finalized = true;
+   p.dependencies_finalized = true;
    p.scratch_size = 16;
    EXPECT_FALSE(agx_apple9_layout_object_calls(&p, &reason));
    EXPECT_STREQ(reason, "object calls require scheduled allocation without scratch");

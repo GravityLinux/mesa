@@ -58,49 +58,21 @@ apple9_ra_after_logical_end(const struct agx_apple9_vir_instr *ins)
    }
 }
 
-bool
-apple9_ra_is_publication_instr(const struct agx_apple9_vir_instr *ins)
-{
-   return a9_dst_is_pub(ins->dst) || ins->op == AGX_APPLE9_VIR_PUBLICATION_TUPLE;
-}
-
-bool
-apple9_ra_is_publication_val(const struct agx_apple9_vir_program *p,
-                             uint32_t value)
-{
-   return p && p->publication && value < p->publication_capacity &&
-          p->publication[value];
-}
-
-static inline bool
-is_pub_val(const struct agx_apple9_vir_program *p,
-           const BITSET_WORD *pub_defs, uint32_t v)
-{
-   if (apple9_ra_is_publication_val(p, v))
-      return true;
-   return pub_defs && v < p->value_count && BITSET_TEST(pub_defs, v);
-}
-
 static inline bool
 is_valid_gpr(const struct agx_apple9_vir_program *p,
              const BITSET_WORD *pub_defs, uint32_t v)
 {
    return v != AGX_APPLE9_VREG_INVALID && v < p->value_count &&
-          !is_pub_val(p, pub_defs, v);
+          !(pub_defs && BITSET_TEST(pub_defs, v));
 }
 
 static inline bool
-is_validate_phys_op(const struct agx_apple9_vir_program *p,
-                    const struct agx_apple9_vir_instr *ins)
+is_validate_phys_op(const struct agx_apple9_vir_instr *ins)
 {
-   if (ins->op == AGX_APPLE9_VIR_SWAP ||
-       ins->op == AGX_APPLE9_VIR_SPILL_LOAD ||
-       ins->op == AGX_APPLE9_VIR_SPILL_STORE)
-      return true;
-   if ((ins->op == AGX_APPLE9_VIR_MOV || ins->op == AGX_APPLE9_VIR_IMM) &&
-       (ins->phys_op || p->physical))
-      return true;
-   return false;
+   return a9_instr_is_phys_op(ins) ||
+          ins->op == AGX_APPLE9_VIR_SWAP ||
+          ins->op == AGX_APPLE9_VIR_SPILL_LOAD ||
+          ins->op == AGX_APPLE9_VIR_SPILL_STORE;
 }
 
 static inline void
@@ -164,8 +136,9 @@ can_eliminate_instr(const struct agx_apple9_vir_program *p,
       const struct agx_apple9_block *blk = agx_apple9_instr_block(ins);
       if (!blk || !blk->cfg_active)
          return false;
-      if (!a9_dst_valid(ins->dst) || ins->dst.value >= p->value_count ||
-          is_pub_val(p, pub_defs, ins->dst.value) || ins->publication_handoff)
+      if (!a9_dst_is_ssa(ins->dst) || ins->dst.value >= p->value_count ||
+          (pub_defs && BITSET_TEST(pub_defs, ins->dst.value)) ||
+          ins->publication_handoff)
          return false;
       if (ins->op == AGX_APPLE9_VIR_MOV || ins->op == AGX_APPLE9_VIR_PHI ||
           ins->op == AGX_APPLE9_VIR_COLLECT || ins->op == AGX_APPLE9_VIR_SPLIT)
@@ -173,11 +146,12 @@ can_eliminate_instr(const struct agx_apple9_vir_program *p,
       return agx_apple9_instr_is_pure_alu(ins);
    }
 
-   if (!a9_dst_valid(ins->dst))
+   if (!a9_dst_is_ssa(ins->dst))
       return false;
-   if (ins->publication_handoff || apple9_ra_is_publication_instr(ins))
+   if (ins->publication_handoff || agx_apple9_vir_publishes(ins))
       return false;
-   if (is_pub_val(p, pub_defs, ins->dst.value))
+   if (ins->dst.value < p->value_count && pub_defs &&
+       BITSET_TEST(pub_defs, ins->dst.value))
       return false;
    if (ins->memory_volatile)
       return false;
@@ -234,8 +208,8 @@ apple9_ra_dce_ex(struct agx_apple9_vir_program *p, bool post_spill_only)
    agx_apple9_vir_number_instructions(p);
    agx_apple9_foreach_block(p, blk) {
       agx_apple9_foreach_instr_in_block(blk, ins) {
-         if (a9_dst_valid(ins->dst)) {
-            bool pub = apple9_ra_is_publication_instr(ins);
+         if (a9_dst_is_ssa(ins->dst)) {
+            bool pub = agx_apple9_vir_publishes(ins);
             for (unsigned c = 0; c < ins->dst.comps; ++c) {
                if (post_spill_only && ins->op == AGX_APPLE9_VIR_SPLIT &&
                    c < 8 && (ins->dst.dead_mask & (1u << c)))
@@ -272,8 +246,8 @@ apple9_ra_dce_ex(struct agx_apple9_vir_program *p, bool post_spill_only)
             }
             /* Handoffs and publication producers must retain their destinations. */
             if (!post_spill_only &&
-                (ins->publication_handoff || apple9_ra_is_publication_instr(ins)) &&
-                a9_dst_valid(ins->dst)) {
+                (ins->publication_handoff || agx_apple9_vir_publishes(ins)) &&
+                a9_dst_is_ssa(ins->dst)) {
                for (unsigned c = 0; c < ins->dst.comps; ++c) {
                   if (ins->dst.value + c < vcount)
                      BITSET_SET(val_live, ins->dst.value + c);
@@ -340,9 +314,10 @@ apple9_ra_dce_ex(struct agx_apple9_vir_program *p, bool post_spill_only)
             continue;
          }
 
-         if (!post_spill_only && a9_dst_valid(ins->dst)) {
-            if (ins->publication_handoff || apple9_ra_is_publication_instr(ins) ||
-                is_pub_val(p, pub_defs, ins->dst.value)) {
+         if (!post_spill_only && a9_dst_is_ssa(ins->dst)) {
+            if (ins->publication_handoff || agx_apple9_vir_publishes(ins) ||
+                (ins->dst.value < vcount && pub_defs &&
+                 BITSET_TEST(pub_defs, ins->dst.value))) {
                ins->dst.dead_mask = 0;
             } else {
                uint8_t dead_mask = 0;
@@ -517,7 +492,7 @@ apple9_ra_flat_bitset_clear_instr_vals(const struct agx_apple9_vir_program *p,
                                        BITSET_WORD *bits,
                                        const struct agx_apple9_vir_instr *ins)
 {
-   if (a9_dst_valid(ins->dst)) {
+   if (a9_dst_is_ssa(ins->dst)) {
       for (unsigned c = 0; c < ins->dst.comps; ++c) {
          uint32_t d = ins->dst.value + c;
          if (d < p->value_count)
@@ -616,7 +591,7 @@ apple9_ra_liveness_step_instr(const struct agx_apple9_vir_program *p,
    }
 
    unsigned unlive_defs = 0;
-   if (a9_dst_valid(ins->dst)) {
+   if (a9_dst_is_ssa(ins->dst)) {
       for (unsigned c = 0; c < ins->dst.comps; ++c) {
          uint32_t d = ins->dst.value + c;
          if (!is_valid_gpr(p, pub_defs, d))
@@ -715,9 +690,9 @@ apple9_ra_build_defs_and_pub_mask(const struct agx_apple9_vir_program *p,
       return false;
 
    agx_apple9_foreach_instr_global(p, _b, ins) {
-      if (!a9_dst_valid(ins->dst))
+      if (!a9_dst_is_ssa(ins->dst))
          continue;
-      bool pub = apple9_ra_is_publication_instr(ins);
+      bool pub = agx_apple9_vir_publishes(ins);
       for (unsigned c = 0; c < ins->dst.comps; ++c) {
          uint32_t d = ins->dst.value + c;
          if (d < p->value_count) {
@@ -768,7 +743,7 @@ liveness_instr_defs(const struct agx_apple9_vir_program *p,
                     const BITSET_WORD *pub_defs,
                     const struct agx_apple9_vir_instr *ins, uint32_t out[8])
 {
-   if (ins->dst.kind == A9_LOC_NONE)
+   if (!a9_dst_is_ssa(ins->dst))
       return 0;
 
    if (cfg->mode == APPLE9_RA_LIVENESS_MEM) {
@@ -787,8 +762,7 @@ liveness_instr_defs(const struct agx_apple9_vir_program *p,
    if (comps == 0)
       return 0;
    if (cfg->mode == APPLE9_RA_LIVENESS_SPILL) {
-      if (ins->dst.value >= p->value_count ||
-          is_pub_val(p, pub_defs, ins->dst.value))
+      if (!is_valid_gpr(p, pub_defs, ins->dst.value))
          return 0;
       if (ins->op != AGX_APPLE9_VIR_SPLIT &&
           (comps <= 1 || !BITSET_TEST(cfg->direct_lanes, ins->dst.value))) {
@@ -1033,7 +1007,7 @@ apple9_ra_liveness_run(struct agx_apple9_vir_program *p,
          if (I->op == AGX_APPLE9_VIR_PHI)
             continue;
          if (mode == APPLE9_RA_LIVENESS_VALIDATE) {
-            if (is_validate_phys_op(p, I))
+            if (is_validate_phys_op(I))
                continue;
          } else if (mode != APPLE9_RA_LIVENESS_MEM &&
                     I->op == AGX_APPLE9_VIR_DEVICE_ATOMIC_RESULT) {

@@ -87,9 +87,6 @@ enum apple9_ra_exec_pipe {
 
 /* Shared VIR RA classification, operand-group, and latency helpers. */
 bool apple9_ra_after_logical_end(const struct agx_apple9_vir_instr *ins);
-bool apple9_ra_is_publication_instr(const struct agx_apple9_vir_instr *ins);
-bool apple9_ra_is_publication_val(const struct agx_apple9_vir_program *p,
-                                  uint32_t value);
 bool apple9_ra_async(const struct agx_apple9_vir_instr *ins);
 bool apple9_ra_reads_sources_at_issue(const struct agx_apple9_vir_instr *ins);
 unsigned apple9_ra_source_width(const struct agx_apple9_vir_instr *ins,

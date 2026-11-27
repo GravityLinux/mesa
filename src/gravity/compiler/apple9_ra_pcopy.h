@@ -101,7 +101,7 @@ typedef bool (*apple9_ra_pcopy_emit_fn)(void *ctx,
 /* Per-SSA-value register/spill assignment view shared by phi-edge lowering
  * and post-RA validation. */
 struct apple9_ra_assignment {
-   /* Per-value physical GPR [0..95]; if NULL, falls back to program->phys. */
+   /* Per-value physical GPR [0..95] (or AGX_APPLE9_PHYS_INVALID). */
    const uint8_t *gpr;
    /* Optional bitset [BITSET_WORDS(program->value_count)] marking RA_MEM. */
    const BITSET_WORD *is_mem;
@@ -139,7 +139,7 @@ bool apple9_ra_lower_parallel_copies(const struct apple9_ra_copy *copies,
                                      void *ctx);
 
 /* Lower a parallel copy and emit native VIR instructions (VIR_MOV, VIR_SWAP,
- * VIR_IMM, VIR_SPILL_LOAD, VIR_SPILL_STORE, marked with ins->phys_op)
+ * VIR_IMM, VIR_SPILL_LOAD, VIR_SPILL_STORE, with A9_LOC_GPR operands)
  * into `block` right before `before` (or at block end if `before == NULL`). */
 bool apple9_ra_emit_parallel_copies_vir(struct agx_apple9_vir_program *program,
                                         struct agx_apple9_block *block,

@@ -144,7 +144,7 @@ apple9_ra_spill_coalesce_prepare_ex(const struct agx_apple9_vir_program *program
    for (unsigned bi = 0; bi < num_blocks; ++bi) {
       for (struct agx_apple9_vir_instr *I = agx_apple9_block_first_instr(cfg_blocks[bi]);
            I; I = agx_apple9_instr_next(I)) {
-         if (a9_dst_valid(I->dst) && I->dst.value < alloc &&
+         if (a9_dst_is_ssa(I->dst) && I->dst.value < alloc &&
              apple9_ra_value_is_mem(state, I->dst.value))
             ++n;
       }
@@ -187,7 +187,7 @@ apple9_ra_spill_coalesce_prepare_ex(const struct agx_apple9_vir_program *program
    for (unsigned bi = 0; bi < num_blocks; ++bi) {
       for (struct agx_apple9_vir_instr *I = agx_apple9_block_first_instr(cfg_blocks[bi]);
            I; I = agx_apple9_instr_next(I)) {
-         if (a9_dst_valid(I->dst) && I->dst.value < alloc &&
+         if (a9_dst_is_ssa(I->dst) && I->dst.value < alloc &&
              apple9_ra_value_is_mem(state, I->dst.value)) {
             uint32_t v = I->dst.value;
             assert(g->node[v] == UINT32_MAX && "broken SSA for RA_MEM value");
@@ -247,7 +247,7 @@ apple9_ra_spill_coalesce_prepare_ex(const struct agx_apple9_vir_program *program
           * already participate in predecessors' live_out. */
          if (I->op == AGX_APPLE9_VIR_PHI)
             continue;
-         if (a9_dst_valid(I->dst) && I->dst.value < alloc &&
+         if (a9_dst_is_ssa(I->dst) && I->dst.value < alloc &&
              g->node[I->dst.value] != UINT32_MAX) {
             unsigned dst = g->node[I->dst.value];
             unsigned v;
@@ -266,7 +266,7 @@ apple9_ra_spill_coalesce_prepare_ex(const struct agx_apple9_vir_program *program
       /* Even a dead phi writes its destination and must not clobber another
        * RA_MEM value live at block entry. All phi dests are simultaneous. */
       agx_apple9_foreach_phi(block, phi) {
-         if (a9_dst_valid(phi->dst) && phi->dst.value < alloc &&
+         if (a9_dst_is_ssa(phi->dst) && phi->dst.value < alloc &&
              g->node[phi->dst.value] != UINT32_MAX)
             BITSET_SET(live, g->node[phi->dst.value]);
       }
@@ -484,7 +484,7 @@ apple9_ra_spill_coalesce_color_ex(const struct agx_apple9_vir_program *program,
             continue;
          for (struct agx_apple9_vir_instr *I = agx_apple9_block_first_instr(b);
               I; I = agx_apple9_instr_next(I)) {
-            if (!a9_dst_valid(I->dst))
+            if (!a9_dst_is_ssa(I->dst))
                continue;
             uint32_t v = I->dst.value;
             if (v >= program->value_count ||

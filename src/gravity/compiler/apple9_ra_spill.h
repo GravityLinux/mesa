@@ -207,7 +207,6 @@ bool apple9_ra_spill_coalesce_color_ex(
    uint32_t *mem_slot, unsigned *frame_words, bool *oom_out);
 
 /* Internal shared helpers for the Phase 1B spill/repair/coalesce modules. */
-bool apple9_ra_vir_is_publication_instr(const struct agx_apple9_vir_instr *ins);
 bool apple9_ra_vir_after_logical_end(const struct agx_apple9_vir_instr *ins);
 bool apple9_ra_vir_grow_values(struct agx_apple9_vir_program *program,
                                struct apple9_ra_spill_state *state,

@@ -47,9 +47,11 @@ struct apple9_ra_assign_options {
    bool validate;
 
    /* Stop after SSA assignment, phi-edge lowering, and optional post-RA
-    * validation without rewriting to canonical physical VIR (program->physical
-    * remains false and program->phys[] holds the per-SSA-value GPR map). */
+    * validation without rewriting to canonical physical VIR. If phys_out is
+    * non-NULL, copies up to phys_out_capacity per-SSA-value GPR assignments. */
    bool keep_ssa_ir;
+   uint8_t *phys_out;
+   unsigned phys_out_capacity;
 
    /* Skip pre-RA DCE or intra-block pressure/latency scheduling. */
    bool skip_dce;
@@ -107,6 +109,8 @@ apple9_ra_assign_default_options(void)
    opts.disable_uniform_remat = false;
    opts.validate = false;
    opts.keep_ssa_ir = false;
+   opts.phys_out = NULL;
+   opts.phys_out_capacity = 0;
    opts.skip_dce = false;
    opts.skip_schedule = false;
    opts.skip_physical_schedule = false;

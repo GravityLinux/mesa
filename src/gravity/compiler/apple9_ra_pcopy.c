@@ -4,6 +4,7 @@
  */
 
 #include "apple9_ra_pcopy.h"
+#include "agx_apple9_builder.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -698,57 +699,43 @@ emit_pcopy_op_to_vir(void *vctx, const struct apple9_ra_pcopy_op *op)
    case APPLE9_RA_PCOPY_MOV:
       if (op->dst.kind == APPLE9_RA_LOC_GPR &&
           op->src.kind == APPLE9_RA_LOC_GPR) {
-         const uint32_t srcs[1] = {op->src.value};
-         ok = agx_apple9_vir_emit_side_effect(p, AGX_APPLE9_VIR_MOV, srcs, 1,
-                                              0);
-         if (ok) {
-            ins = agx_apple9_block_last_instr(ctx->block);
-            ins->dst = a9_dst_ssa(op->dst.value, 1);
-            ins->phys_op = true;
-         }
+         const struct a9_src srcs[1] = {a9_gpr(op->src.value)};
+         ins = a9_emit_srcs(p, AGX_APPLE9_VIR_MOV, 0, srcs, 1, 0);
+         ok = ins != NULL;
+         if (ok)
+            ins->dst = a9_dst_gpr(op->dst.value, 1);
       } else if (op->dst.kind == APPLE9_RA_LOC_GPR &&
                  op->src.kind == APPLE9_RA_LOC_MEM) {
-         ok = agx_apple9_vir_emit_side_effect(p, AGX_APPLE9_VIR_SPILL_LOAD,
-                                              NULL, 0, op->src.value);
-         if (ok) {
-            ins = agx_apple9_block_last_instr(ctx->block);
-            ins->dst = a9_dst_ssa(op->dst.value, 1);
-            ins->phys_op = true;
-         }
+         ins = a9_emit_srcs(p, AGX_APPLE9_VIR_SPILL_LOAD, 0, NULL, 0,
+                            op->src.value);
+         ok = ins != NULL;
+         if (ok)
+            ins->dst = a9_dst_gpr(op->dst.value, 1);
       } else if (op->dst.kind == APPLE9_RA_LOC_MEM &&
                  op->src.kind == APPLE9_RA_LOC_GPR) {
-         const uint32_t srcs[1] = {op->src.value};
-         ok = agx_apple9_vir_emit_side_effect(p, AGX_APPLE9_VIR_SPILL_STORE,
-                                              srcs, 1, op->dst.value);
-         if (ok) {
-            ins = agx_apple9_block_last_instr(ctx->block);
-            ins->phys_op = true;
-         }
+         const struct a9_src srcs[1] = {a9_gpr(op->src.value)};
+         ins = a9_emit_srcs(p, AGX_APPLE9_VIR_SPILL_STORE, 0, srcs, 1,
+                            op->dst.value);
+         ok = ins != NULL;
       }
       break;
 
    case APPLE9_RA_PCOPY_MOV_IMM: {
       assert(op->dst.kind == APPLE9_RA_LOC_GPR &&
              op->src.kind == APPLE9_RA_LOC_IMM);
-      ok = agx_apple9_vir_emit_side_effect(p, AGX_APPLE9_VIR_IMM, NULL, 0,
-                                           op->src.value);
-      if (ok) {
-         ins = agx_apple9_block_last_instr(ctx->block);
-         ins->dst = a9_dst_ssa(op->dst.value, 1);
-         ins->phys_op = true;
-      }
+      ins = a9_emit_srcs(p, AGX_APPLE9_VIR_IMM, 0, NULL, 0, op->src.value);
+      ok = ins != NULL;
+      if (ok)
+         ins->dst = a9_dst_gpr(op->dst.value, 1);
       break;
    }
 
    case APPLE9_RA_PCOPY_SWAP: {
       assert(op->dst.kind == APPLE9_RA_LOC_GPR &&
              op->src.kind == APPLE9_RA_LOC_GPR);
-      const uint32_t srcs[2] = {op->dst.value, op->src.value};
-      ok = agx_apple9_vir_emit_side_effect(p, AGX_APPLE9_VIR_SWAP, srcs, 2, 0);
-      if (ok) {
-         ins = agx_apple9_block_last_instr(ctx->block);
-         ins->phys_op = true;
-      }
+      const struct a9_src srcs[2] = {a9_gpr(op->dst.value), a9_gpr(op->src.value)};
+      ins = a9_emit_srcs(p, AGX_APPLE9_VIR_SWAP, 0, srcs, 2, 0);
+      ok = ins != NULL;
       break;
    }
    }
@@ -817,7 +804,7 @@ value_to_loc(const struct agx_apple9_vir_program *program,
       return true;
    }
 
-   const uint8_t *gpr_map = (assign && assign->gpr) ? assign->gpr : program->phys;
+   const uint8_t *gpr_map = assign ? assign->gpr : NULL;
    if (!gpr_map)
       return false;
    unsigned gpr = gpr_map[val];
@@ -873,9 +860,6 @@ default_phi_opts(const struct agx_apple9_vir_program *program,
                                pred->live_words * BITSET_WORDBITS);
       for (unsigned v = 0; v < max_vals; ++v) {
          if (!BITSET_TEST(pred->live_out, v))
-            continue;
-         if (program->publication && v < program->publication_capacity &&
-             program->publication[v])
             continue;
          struct apple9_ra_loc loc;
          if (value_to_loc(program, assign, v, &loc) &&
@@ -1026,14 +1010,14 @@ apple9_ra_lower_all_phi_edges(struct agx_apple9_vir_program *program,
       return false;
 
    /* Snapshot scalar VIR_IMM SSA definitions once before emitting any physical
-    * edge copies (which set ins->phys_op). */
+    * edge copies (which use A9_LOC_GPR operands). */
    unsigned vcount = program->value_count;
    bool *ssa_is_imm = vcount ? calloc(vcount, sizeof(bool)) : NULL;
    uint32_t *ssa_imm_val = vcount ? calloc(vcount, sizeof(uint32_t)) : NULL;
    if (ssa_is_imm && ssa_imm_val) {
       agx_apple9_foreach_instr_global(program, _b, ins) {
          if (ins->op == AGX_APPLE9_VIR_IMM &&
-             !ins->phys_op && a9_dst_valid(ins->dst) &&
+             a9_dst_is_ssa(ins->dst) &&
              ins->dst.value < vcount && ins->dst.comps == 1) {
             ssa_is_imm[ins->dst.value] = true;
             ssa_imm_val[ins->dst.value] = ins->immediate;

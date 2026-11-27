@@ -38,8 +38,6 @@ unsigned agx_apple9_vir_dest_components(
 
 bool agx_apple9_vir_is_control_side_effect(enum agx_apple9_vir_opcode op);
 
-bool agx_apple9_vir_publishes(const struct agx_apple9_vir_instr *instruction);
-
 unsigned agx_apple9_publication_bound(
    const struct agx_apple9_vir_instr *instruction);
 

@@ -159,15 +159,15 @@ verify_binary_emission(const agx_apple9_vir_program *p)
          bool ok = false;
          if (ins->u.mem.components == 1) {
             ok = agx_apple9_pack_device_store_scalar(
-               p->phys[a9_src_at(ins, 0).value],
-               p->phys[a9_src_at(ins, 1).value], ins->immediate,
+               a9_src_at(ins, 0).value,
+               a9_src_at(ins, 1).value, ins->immediate,
                ins->u.mem.bits,
                static_cast<agx_apple9_scoreboard_slot>(ins->scoreboard_slot),
                !a9_src_live(ins, 1), &packed);
          } else {
             ok = agx_apple9_pack_device_store_vector_u32(
-               p->phys[a9_src_at(ins, 0).value],
-               p->phys[a9_src_at(ins, gprs).value], ins->immediate,
+               a9_src_at(ins, 0).value,
+               a9_src_at(ins, gprs).value, ins->immediate,
                ins->u.mem.components,
                static_cast<agx_apple9_scoreboard_slot>(ins->scoreboard_slot),
                !a9_src_live(ins, gprs), &packed);
@@ -178,7 +178,7 @@ verify_binary_emission(const agx_apple9_vir_program *p)
       }
       agx_apple9_packed_instruction packed = {};
       reason = nullptr;
-      EXPECT_TRUE(agx_apple9_pack_vir_instruction(ins, p->phys, &packed, &reason))
+      EXPECT_TRUE(agx_apple9_pack_vir_instruction(ins, &packed, &reason))
          << "agx_apple9_pack_vir_instruction failed at insn " << i
          << " (op=" << ins->op << "): "
          << (reason ? reason : "(null)");
@@ -258,7 +258,6 @@ TEST_F(Apple9RaAssignTest, StraightLineReuseKilledAndEmit)
    ASSERT_TRUE(apple9_ra_allocate_native(&p, &opts, &res))
       << (res.error ? res.error : "");
 
-   EXPECT_TRUE(p.physical);
    EXPECT_TRUE(p.dependencies_finalized);
    EXPECT_FALSE(res.has_spills);
    EXPECT_EQ(res.reserved_gprs, 0u);
@@ -652,18 +651,23 @@ TEST_F(Apple9RaAssignTest, HardLowR0ToR15AndR0ToR63ConstraintsUnderPressure)
    ASSERT_TRUE(agx_apple9_vir_clone(&clone, &p));
 
    auto opts = validated_opts();
+   std::vector<uint8_t> phys(clone.value_count, AGX_APPLE9_PHYS_INVALID);
    opts.cost_register_constraints = true;
    opts.keep_ssa_ir = true;
+   opts.phys_out = phys.data();
+   opts.phys_out_capacity = phys.size();
    opts.skip_schedule = true;
    apple9_ra_assign_result ssa_res = {};
    ASSERT_TRUE(apple9_ra_allocate_native(&clone, &opts, &ssa_res))
       << (ssa_res.error ? ssa_res.error : "");
-   EXPECT_LT(clone.phys[low_imm], AGX_APPLE9_GPR_COUNT);
-   EXPECT_LT(clone.phys[fadd_v], 64u);
+   EXPECT_LT(phys[low_imm], AGX_APPLE9_GPR_COUNT);
+   EXPECT_LT(phys[fadd_v], 64u);
    agx_apple9_vir_finish(&clone);
 
    /* Full physical allocation + binary packing check. */
    opts.keep_ssa_ir = false;
+   opts.phys_out = nullptr;
+   opts.phys_out_capacity = 0;
    apple9_ra_assign_result phys_res = {};
    ASSERT_TRUE(apple9_ra_allocate_native(&p, &opts, &phys_res))
       << (phys_res.error ? phys_res.error : "");
@@ -753,16 +757,19 @@ TEST_F(Apple9RaAssignTest, AlignedTuplesCollectSplitReuseCacheAndRetainMask)
    agx_apple9_vir_program clone;
    ASSERT_TRUE(agx_apple9_vir_clone(&clone, &p));
    auto opts = validated_opts();
+   std::vector<uint8_t> phys(clone.value_count, AGX_APPLE9_PHYS_INVALID);
    opts.keep_ssa_ir = true;
+   opts.phys_out = phys.data();
+   opts.phys_out_capacity = phys.size();
    apple9_ra_assign_result ssa_res = {};
    ASSERT_TRUE(apple9_ra_allocate_native(&clone, &opts, &ssa_res))
       << (ssa_res.error ? ssa_res.error : "");
-   EXPECT_EQ(clone.phys[wide + 1], clone.phys[wide] + 1u);
-   EXPECT_EQ(clone.phys[split_wide], clone.phys[wide]);
-   EXPECT_EQ(clone.phys[split_wide + 1], clone.phys[wide + 1]);
-   EXPECT_EQ(clone.phys[v4 + 1], clone.phys[v4] + 1u);
-   EXPECT_EQ(clone.phys[v4 + 2], clone.phys[v4] + 2u);
-   EXPECT_EQ(clone.phys[v4 + 3], clone.phys[v4] + 3u);
+   EXPECT_EQ(phys[wide + 1], phys[wide] + 1u);
+   EXPECT_EQ(phys[split_wide], phys[wide]);
+   EXPECT_EQ(phys[split_wide + 1], phys[wide + 1]);
+   EXPECT_EQ(phys[v4 + 1], phys[v4] + 1u);
+   EXPECT_EQ(phys[v4 + 2], phys[v4] + 2u);
+   EXPECT_EQ(phys[v4 + 3], phys[v4] + 3u);
 
    /* Confirm at most 2 VIR_COLLECTs (and 1 when consecutive sources bypass
     * zero-copy!) instead of 3, and retain_mask set on ptr_load! */
@@ -782,6 +789,8 @@ TEST_F(Apple9RaAssignTest, AlignedTuplesCollectSplitReuseCacheAndRetainMask)
 
    /* Full physical allocation + validation + binary packing. */
    opts.keep_ssa_ir = false;
+   opts.phys_out = nullptr;
+   opts.phys_out_capacity = 0;
    apple9_ra_assign_result phys_res = {};
    ASSERT_TRUE(apple9_ra_allocate_native(&p, &opts, &phys_res))
       << (phys_res.error ? phys_res.error : "");
@@ -1323,15 +1332,20 @@ TEST_F(Apple9RaAssignTest, EvenGprAlignedUnpackNormAndImulWide)
    agx_apple9_vir_program clone;
    ASSERT_TRUE(agx_apple9_vir_clone(&clone, &p));
    auto opts = validated_opts();
+   std::vector<uint8_t> phys(clone.value_count, AGX_APPLE9_PHYS_INVALID);
    opts.keep_ssa_ir = true;
+   opts.phys_out = phys.data();
+   opts.phys_out_capacity = phys.size();
    apple9_ra_assign_result ssa_res = {};
    ASSERT_TRUE(apple9_ra_allocate_native(&clone, &opts, &ssa_res))
       << (ssa_res.error ? ssa_res.error : "");
-   EXPECT_EQ(clone.phys[unp + 1], clone.phys[unp] + 1u);
-   EXPECT_EQ(clone.phys[wide + 1], clone.phys[wide] + 1u);
+   EXPECT_EQ(phys[unp + 1], phys[unp] + 1u);
+   EXPECT_EQ(phys[wide + 1], phys[wide] + 1u);
    agx_apple9_vir_finish(&clone);
 
    opts.keep_ssa_ir = false;
+   opts.phys_out = nullptr;
+   opts.phys_out_capacity = 0;
    apple9_ra_assign_result phys_res = {};
    ASSERT_TRUE(apple9_ra_allocate_native(&p, &opts, &phys_res))
       << (phys_res.error ? phys_res.error : "");
@@ -1340,7 +1354,7 @@ TEST_F(Apple9RaAssignTest, EvenGprAlignedUnpackNormAndImulWide)
    for (unsigned i = 0; i < p.instruction_count; ++i) {
       agx_apple9_packed_instruction packed = {};
       const char *reason = nullptr;
-      EXPECT_TRUE(agx_apple9_pack_vir_instruction(a9_test_instr(&p, i), p.phys,
+      EXPECT_TRUE(agx_apple9_pack_vir_instruction(a9_test_instr(&p, i),
                                                   &packed, &reason))
          << "pack failed at insn " << i << ": " << (reason ? reason : "");
       EXPECT_GT(packed.length, 0u);
@@ -2189,7 +2203,7 @@ TEST_F(Apple9RaAssignTest, CompactFmaCollectAffinityRefreshesAfterReleasingReusa
          continue;
       agx_apple9_packed_instruction packed = {};
       const char *reason = nullptr;
-      ASSERT_TRUE(agx_apple9_pack_vir_instruction(ins, p.phys, &packed, &reason))
+      ASSERT_TRUE(agx_apple9_pack_vir_instruction(ins, &packed, &reason))
          << (reason ?: "");
       EXPECT_EQ(packed.length, 4u);
       found_4b_fma = (packed.length == 4u);
@@ -2489,13 +2503,13 @@ TEST_F(Apple9RaAssignTest, VirSplitReadsEvictedLaneBeforeSplit)
 
 TEST_F(Apple9RaAssignTest, VirSplitCrossBlockEvictedLanePreservedAcrossPhiCycle)
 {
-   /* Regression test for post-assignment liveness refresh across a block edge
-    * when a non-base tuple lane (tup+1) was evicted before a block boundary
-    * and VIR_SPLIT executes in a single-predecessor successor block alongside
+   /* Regression test for post-assignment liveness refresh across a diamond CFG
+    * when a non-base tuple lane (tup+1) was evicted before the diamond
+    * and VIR_SPLIT executes in the join block alongside
     * a 2-way phi-copy swap cycle (no join phi for tup+1): apple9_ra_liveness()
     * must recognize explicit per-lane VIR_SPLIT sources as the sole use of the
-    * evicted lane so its new GPR (r4) stays in live_out[pred] and phi-edge
-    * lowering cannot clobber r4 as the cycle-break temporary. */
+    * evicted lane so its new GPR (r6) stays in live_out[pred] and phi-edge
+    * lowering cannot clobber r6 as the cycle-break temporary. */
    auto *b0 = agx_apple9_block_create(&p);
    auto *b_left = agx_apple9_block_create(&p);
    auto *b_right = agx_apple9_block_create(&p);

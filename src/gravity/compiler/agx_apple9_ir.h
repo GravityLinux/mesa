@@ -158,6 +158,24 @@ a9_src_is_ssa(struct a9_src s)
 }
 
 static inline bool
+a9_src_is_gpr(struct a9_src s)
+{
+   return s.kind == A9_LOC_GPR;
+}
+
+static inline bool
+a9_src_is_pub(struct a9_src s)
+{
+   return s.kind == A9_LOC_PUB;
+}
+
+static inline bool
+a9_src_is_phys(struct a9_src s)
+{
+   return s.kind == A9_LOC_GPR || s.kind == A9_LOC_PUB;
+}
+
+static inline bool
 a9_src_is_reg(struct a9_src s)
 {
    return s.kind == A9_LOC_SSA || s.kind == A9_LOC_GPR || s.kind == A9_LOC_PUB;
@@ -173,6 +191,24 @@ static inline bool
 a9_dst_valid(struct a9_dst d)
 {
    return d.kind != A9_LOC_NONE;
+}
+
+static inline bool
+a9_dst_is_ssa(struct a9_dst d)
+{
+   return d.kind == A9_LOC_SSA;
+}
+
+static inline bool
+a9_dst_is_gpr(struct a9_dst d)
+{
+   return d.kind == A9_LOC_GPR;
+}
+
+static inline bool
+a9_dst_is_phys(struct a9_dst d)
+{
+   return d.kind == A9_LOC_GPR || d.kind == A9_LOC_PUB;
 }
 
 static inline bool
@@ -868,8 +904,6 @@ struct agx_apple9_vir_instr {
    uint16_t local_control : 1;
    /* Physical spill/fill traffic lowered from RA_MEM. */
    uint16_t spill_access : 1;
-   /* Physical-operand parallel-copy/spill instruction emitted before program->physical. */
-   uint16_t phys_op : 1;
    /* Preserve a result handoff that releases scarce texture publications. */
    uint16_t publication_handoff : 1;
    /* Parameter publication export (synchronous, no scoreboard slot or wait fold). */
@@ -886,7 +920,7 @@ struct agx_apple9_vir_instr {
    uint16_t select_float_immediates : 1;
    /* Half-precision semantic variant for SELECT, PREDICATE_COMPARE, FSAT. */
    uint16_t half_op : 1;
-   uint16_t _flags_pad : 4;
+   uint16_t _flags_pad : 5;
    /* Scoreboard slot published by an asynchronous producer (NONE or 1..6/AUTO). */
    uint8_t producer_scoreboard_slot;
    /* The one pending-result slot consumed by this instruction, or NONE. */
@@ -953,7 +987,7 @@ static inline uint32_t
 agx_apple9_vir_src(const struct agx_apple9_vir_instr *I, unsigned s)
 {
    const struct a9_src *src = a9_src_cptr(I, s);
-   return a9_src_is_reg(*src) ? src->value : AGX_APPLE9_VREG_INVALID;
+   return a9_src_is_ssa(*src) ? src->value : AGX_APPLE9_VREG_INVALID;
 }
 
 static inline void
@@ -1004,6 +1038,34 @@ a9_instr_has_src_mods(const struct agx_apple9_vir_instr *I)
          return true;
    }
    return false;
+}
+
+static inline bool
+a9_instr_is_phys_op(const struct agx_apple9_vir_instr *I)
+{
+   if (I->dst.kind == A9_LOC_GPR)
+      return true;
+   for (unsigned s = 0; s < I->nr_srcs; ++s) {
+      if (a9_src_cptr(I, s)->kind == A9_LOC_GPR)
+         return true;
+   }
+   return false;
+}
+
+static inline bool
+agx_apple9_vir_is_scalar_pub(const struct agx_apple9_vir_instr *I)
+{
+   return I->op != AGX_APPLE9_VIR_PUBLICATION_TUPLE &&
+          I->op != AGX_APPLE9_VIR_PUB_MOV &&
+          a9_dst_is_pub(I->dst);
+}
+
+static inline bool
+agx_apple9_vir_publishes(const struct agx_apple9_vir_instr *I)
+{
+   return a9_dst_is_pub(I->dst) ||
+          I->op == AGX_APPLE9_VIR_PUBLICATION_TUPLE ||
+          I->op == AGX_APPLE9_VIR_PUB_MOV;
 }
 
 static inline enum agx_apple9_vir_extra_kind
@@ -1302,31 +1364,18 @@ struct agx_apple9_vir_program {
    unsigned unplaced_instructions;
    unsigned num_cfg_blocks;
    unsigned value_count;
-   unsigned value_capacity;
    /* Fragment execution can update depth/stencil without explicit stores. */
    bool fragment_shader;
-   bool physical;
    /* Set whenever a VIR instruction, block, or value-table allocation fails. */
    bool oom;
 
-   /* Optional per-value upper bound used to propagate a constrained
-    * consumer's compact-register requirement back to its producer. */
-   uint8_t *max_phys;
    uint32_t *live_out;
    uint8_t *live_out_reg;
    unsigned live_out_count;
    unsigned live_out_capacity;
    bool reserved_gprs[AGX_APPLE9_GPR_COUNT];
 
-   /* Physical GPR or publication index assigned to each SSA value. */
-   uint8_t *phys;
-   /* Export publications have their own index namespace. Slots remain distinct
-    * through completion; ordinary GPRs with the same index are independent. */
-   bool *publication;
    unsigned publication_count;
-   /* Allocated entries of phys and publication. Values created after their
-    * allocation have no entry. */
-   unsigned phys_capacity, publication_capacity;
    unsigned peak_live_gprs;
    unsigned max_phys_gpr;
    unsigned private_size; /* NIR private arrays, placed after register spills. */
@@ -1348,8 +1397,6 @@ void agx_apple9_vir_set_source(struct agx_apple9_vir_program *program,
 
 void agx_apple9_vir_init(struct agx_apple9_vir_program *program);
 void agx_apple9_vir_finish(struct agx_apple9_vir_program *program);
-bool agx_apple9_vir_ensure_value_capacity(
-   struct agx_apple9_vir_program *program, unsigned needed);
 /* Deep copy. Logical NIR block pointers are copied as they are. */
 bool agx_apple9_vir_clone(struct agx_apple9_vir_program *dst,
                           const struct agx_apple9_vir_program *src);
@@ -1465,6 +1512,27 @@ agx_apple9_vir_number_instructions(const struct agx_apple9_vir_program *program)
    agx_apple9_foreach_instr_global(program, _b, _ins)
       _ins->index = idx++;
    return idx;
+}
+
+/* Mark every SSA value defined by a publication producer in `pub_ssa` (which
+ * must be zero-initialized and hold at least `program->value_count` bits).
+ * Once agx_apple9_allocate_publications() lowers publications to A9_LOC_PUB,
+ * no SSA values are publications and `pub_ssa` stays empty. */
+static inline void
+agx_apple9_collect_pub_ssa(const struct agx_apple9_vir_program *program,
+                           BITSET_WORD *pub_ssa)
+{
+   if (!program || !pub_ssa || !program->value_count)
+      return;
+   agx_apple9_foreach_instr_global(program, _b, _ins) {
+      if (!agx_apple9_vir_publishes(_ins) || !a9_dst_is_ssa(_ins->dst) ||
+          _ins->dst.value >= program->value_count)
+         continue;
+      unsigned limit =
+         MIN2((unsigned)_ins->dst.comps, program->value_count - _ins->dst.value);
+      for (unsigned c = 0; c < limit; ++c)
+         BITSET_SET(pub_ssa, _ins->dst.value + c);
+   }
 }
 
 static inline bool
@@ -1899,7 +1967,7 @@ static_assert(sizeof(((struct agx_apple9_packed_instruction *)0)->bytes) == 20,
               "single Apple9 hardware instruction cannot exceed 20 bytes");
 
 bool agx_apple9_pack_vir_instruction(
-   const struct agx_apple9_vir_instr *instruction, const uint8_t *phys,
+   const struct agx_apple9_vir_instr *instruction,
    struct agx_apple9_packed_instruction *packed, const char **reason);
 
 #ifdef APPLE9_RA_VALIDATE

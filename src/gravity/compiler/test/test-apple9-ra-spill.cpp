@@ -13,6 +13,7 @@
 #include "agx_apple9_ir.h"
 #include "agx_apple9_ir_test_support.h"
 #include "apple9_ra_assign.h"
+#include "apple9_ra_sched.h"
 #include "apple9_ra_spill.h"
 
 static bool
@@ -317,18 +318,15 @@ TEST(Apple9RaSpill, HardLowAndR63ConstraintsPreserved)
    agx_apple9_block *b0 = make_cfg_block(&p, &nb);
    agx_apple9_block_begin(&p, b0);
 
-   /* Entry input pinned to r0 via ENTRY_REG (hard-low), plus constrained values
-    * with max_phys = 15 (hard-low) and compact r0..r63 MOV_IMM_COMPACT. */
+   /* Entry input pinned to r0 via ENTRY_REG, plus GET_SR_SYNC values
+    * (r0..r63 dest class) and compact MOV_IMM_COMPACT. */
    uint32_t in0 = agx_apple9_vir_emit_entry_reg(&p, 0);
    ASSERT_NE(in0, AGX_APPLE9_VREG_INVALID);
 
    uint32_t low_vals[8];
-   for (unsigned i = 0; i < 8; ++i) {
+   for (unsigned i = 0; i < 8; ++i)
       low_vals[i] = emit_get_sr(&p, i);
-      p.max_phys[low_vals[i]] = 15; /* Hard-low r0..r15 bound */
-   }
    uint32_t c_compact = emit_imm_compact(&p, 42);
-   p.max_phys[c_compact] = 63;
 
    uint32_t acc = emit_iadd(&p, in0, c_compact);
    for (int i = 7; i >= 0; --i)
@@ -348,16 +346,17 @@ TEST(Apple9RaSpill, HardLowAndR63ConstraintsPreserved)
    verify_vir_ssa_and_classes(&p, &state);
    EXPECT_LE(apple9_ra_spill_calc_gpr_demand(&p, &state), 5u);
 
-   /* Entry input must still be VIR_ENTRY_REG r0, and reloaded GPR defs of
-    * constrained values must preserve max_phys <= 15. */
+   /* Entry input must still be VIR_ENTRY_REG r0, and all GET_SR_SYNC defs must
+    * retain their r0..r63 opcode register-class constraint. */
    EXPECT_EQ(a9_test_instr(&p, 0)->op, AGX_APPLE9_VIR_ENTRY_REG);
    EXPECT_EQ(a9_test_instr(&p, 0)->immediate, 0u);
-   unsigned preserved_hard_low = 0;
-   for (unsigned v = 0; v < p.value_count; ++v) {
-      if (!apple9_ra_value_is_mem(&state, v) && p.max_phys[v] == 15)
-         ++preserved_hard_low;
+   unsigned preserved_r63 = 0;
+   agx_apple9_foreach_instr_global(&p, _b, ins) {
+      if (ins->op == AGX_APPLE9_VIR_GET_SR &&
+          apple9_ra_dest_group(ins).max_gpr == 63u)
+         ++preserved_r63;
    }
-   EXPECT_GE(preserved_hard_low, 8u);
+   EXPECT_GE(preserved_r63, 8u);
 
    apple9_ra_spill_state_finish(&state);
    agx_apple9_vir_finish(&p);

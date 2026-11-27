@@ -1376,7 +1376,6 @@ class VirPackRule:
     check_no_dest: bool = False
     dest_comps: int | None = None
     dest_max: str | int | None = None
-    dest_contig: bool = False
     src_max: str | int | tuple[str | int, ...] | None = None
     src_contig: tuple[tuple[int, int], ...] = ()
     src_align: tuple[tuple[int, int], ...] = ()
@@ -1657,7 +1656,7 @@ VIR_PACK_RULES: tuple[VirPackRule, ...] = (
                  _fb(73, 1, "!live0"), _fb(74, 1, "!live2"), _fb(77, 1, "!live1")),
                 nr_srcs=3, dest_comps=1, imm_max=0),
     VirPackRule("UNPACK_NORM", 8, {0: 0x17, 1: 0x04, 2: 0x54, 6: 0x04, 7: 0x8A}, _UNPACK_FIELDS,
-                dest_comps=2, dest_max="AGX_APPLE9_GPR_COUNT - 1", dest_contig=True,
+                dest_comps=2, dest_max="AGX_APPLE9_GPR_COUNT - 1",
                 guard=f"!(I->immediate & ~(0xffu | AGX_APPLE9_UNPACK_HIGH_HALF)) && {_UNPACK_MODE_OK}"),
     VirPackRule("UNPACK_NORM", 8, {0: 0x17, 1: 0x04, 2: 0x54, 6: 0x00, 7: 0x8A}, _UNPACK_FIELDS, dest_comps=1,
                 guard=f"!(I->immediate & ~(0xffu | AGX_APPLE9_UNPACK_HIGH_HALF | AGX_APPLE9_UNPACK_F16)) && "
@@ -1885,16 +1884,16 @@ VIR_PACK_RULES: tuple[VirPackRule, ...] = (
                  _fb(64, 13, "I->immediate"),
                  _fb(_sbf("sh", (79, 1), (80, 1)), "apple9_private_fmt(I)->shift")),
                 nr_srcs=1, prod_slot=True,
-                guard="apple9_local_mem_valid(I, phys, true, true)"),
+                guard="apple9_local_mem_valid(I, true, true)"),
     VirPackRule("PRIVATE_STORE", 10, {0: 0xEF, 2: 0x54, 5: 0x02, 9: 0x40},
-                (_fb(25, 7, "a9_phys_src(I, phys, 0)"), _fb(33, 7, "a9_phys_src(I, phys, I->nr_srcs - 1)"),
+                (_fb(25, 7, "a9_src_at(I, 0).value"), _fb(33, 7, "a9_src_at(I, I->nr_srcs - 1).value"),
                  _fb(43, 1, "!a9_src_live(I, I->nr_srcs - 1)"),
                  _fb(48, 8, "apple9_private_fmt(I)->fmt"),
                  _fb(56, 2, "((!I->u.mem.bits || I->u.mem.bits == 32) && I->nr_srcs == 2u && "
                             "!a9_src_live(I, 0)) ? 3u : 0u"),
                  _fb(62, 13, "I->immediate"), _fb(76, 2, "apple9_private_fmt(I)->shift")),
                 nr_srcs="*", check_no_dest=True,
-                guard="apple9_local_mem_valid(I, phys, true, false)"),
+                guard="apple9_local_mem_valid(I, true, false)"),
     VirPackRule("SHARED_LOAD", 14, {0: 0x67, 1: 0x02, 2: 0x54, 9: 0x08},
                 (_fb(25, 7, "dst"), _fb(34, 6, "I->immediate"), _fb(42, 7, "s0"),
                  _fb(55, 1, "!live0"), _fb(64, 8, "apple9_shared_fmt(I)->width_tag"),
@@ -1902,7 +1901,7 @@ VIR_PACK_RULES: tuple[VirPackRule, ...] = (
                  _fb(94, 2, "apple9_shared_fmt(I)->load_lo >> 6"),
                  _fb(96, 8, "apple9_shared_fmt(I)->load_hi")),
                 nr_srcs=1, prod_slot=True,
-                guard="apple9_local_mem_valid(I, phys, false, true)"),
+                guard="apple9_local_mem_valid(I, false, true)"),
     VirPackRule("LOCAL_STORE", 14, {0: 0xE7, 1: 0x02, 2: 0x54, 9: 0x02},
                 (_fb(25, 7, "s0"), _fb(34, 6, "I->immediate"),
                  _fb(64, 8, "I->u.mem.bits == 8 ? 0x84u : I->u.mem.bits == 16 ? 0x04u : 0x44u"),
@@ -1923,30 +1922,30 @@ VIR_PACK_RULES: tuple[VirPackRule, ...] = (
                       "(I->u.mem.bits == 8 || I->u.mem.bits == 16 || I->u.mem.bits == 32) && "
                       "I->u.mem.offset >= 0 && I->u.mem.offset < 8192"),
     VirPackRule("SHARED_STORE", 14, {0: 0xE7, 1: 0x02, 2: 0x54, 9: 0x02, 12: 0x02},
-                (_fb(25, 7, "a9_phys_src(I, phys, 0)"), _fb(34, 6, "I->immediate"),
-                 _fb(42, 7, "a9_phys_src(I, phys, I->nr_srcs - 1)"),
+                (_fb(25, 7, "a9_src_at(I, 0).value"), _fb(34, 6, "I->immediate"),
+                 _fb(42, 7, "a9_src_at(I, I->nr_srcs - 1).value"),
                  _fb(55, 1, "!a9_src_live(I, I->nr_srcs - 1)"),
                  _fb(64, 8, "apple9_shared_fmt(I)->width_tag"),
                  _fb(75, 13, "(uint32_t)I->u.mem.offset"),
                  _fb(88, 8, "apple9_shared_fmt(I)->store_lo")), nr_srcs="*", check_no_dest=True,
-                guard="apple9_local_mem_valid(I, phys, false, false)"),
+                guard="apple9_local_mem_valid(I, false, false)"),
     VirPackRule("MMA", 12, {0: 0xCF, 1: 0x02, 2: 0x54, 9: 0x40, 10: 0x24},
                 (_fb(24, 7, "dst"),
-                 _fb(_sbf("src_a", (41, 6), (40, 1)), "apple9_mma_src_reg(I, phys, 0)"),
-                 _fb(49, 7, "apple9_mma_src_reg(I, phys, 1)"),
-                 _fb(56, 8, "apple9_mma_c_enc(I, phys)"),
+                 _fb(_sbf("src_a", (41, 6), (40, 1)), "apple9_mma_src_reg(I, 0)"),
+                 _fb(49, 7, "apple9_mma_src_reg(I, 1)"),
+                 _fb(56, 8, "apple9_mma_c_enc(I)"),
                  _fb(65, 2, "agx_apple9_mma_src_type(I->immediate, 0)"),
                  _fb(67, 2, "agx_apple9_mma_src_type(I->immediate, 1)"),
                  _fb(69, 2, "agx_apple9_mma_has_c(I->immediate) ? agx_apple9_mma_src_type(I->immediate, 2) : AGX_APPLE9_MMA_F32"),
                  _fb(88, 1, "agx_apple9_mma_has_c(I->immediate)")), nr_srcs="*", has_dest=True, dest_max=256,
-                guard="apple9_mma_valid(I, phys, AGX_APPLE9_MMA_F32)"),
+                guard="apple9_mma_valid(I, AGX_APPLE9_MMA_F32)"),
     VirPackRule("MMA", 12, {0: 0xCF, 2: 0x54, 4: 0x02, 8: 0x10, 9: 0x42},
                 (_fb(BF_DST_LIN, "dst"),
-                 _fb(41, 7, "apple9_mma_src_reg(I, phys, 0)"),
-                 _fb(49, 7, "apple9_mma_src_reg(I, phys, 1)"),
-                 _fb(57, 7, "apple9_mma_src_reg(I, phys, 2)"),
+                 _fb(41, 7, "apple9_mma_src_reg(I, 0)"),
+                 _fb(49, 7, "apple9_mma_src_reg(I, 1)"),
+                 _fb(57, 7, "apple9_mma_src_reg(I, 2)"),
                  _fb(83, 1, "agx_apple9_mma_has_c(I->immediate)")), nr_srcs="*", has_dest=True, dest_max=256,
-                guard="apple9_mma_valid(I, phys, AGX_APPLE9_MMA_F16)"),
+                guard="apple9_mma_valid(I, AGX_APPLE9_MMA_F16)"),
     VirPackRule("HALF_CONV", 6, {0: 0x01, 1: 0x01, 2: 0x1C, 3: 0x81, 5: 0x02},
                 (_fb(3, 1, "!!(I->immediate & AGX_APPLE9_HALF_CONV_WIDEN)"),
                  _fb(_bf("widen_w", 8, 1, overlay=True), "!(I->immediate & AGX_APPLE9_HALF_CONV_WIDEN)"),
@@ -1987,7 +1986,7 @@ VIR_PACK_RULES: tuple[VirPackRule, ...] = (
                       "(I->immediate & AGX_APPLE9_PUB_MOV_MODE_MASK) <= AGX_APPLE9_PUB_MOV_PAIR_SPLIT && "
                       "I->producer_scoreboard_slot == AGX_APPLE9_SCOREBOARD_SLOT_NONE && "
                       "((I->immediate & AGX_APPLE9_PUB_MOV_MODE_MASK) == AGX_APPLE9_PUB_MOV_PAIR_SPLIT "
-                      "? (agx_apple9_vir_dest_components(I) == 2 && a9_phys_dst(I, phys) <= AGX_APPLE9_PUBLICATION_COUNT - 2 && !(a9_phys_dst(I, phys) & 1u)) "
+                      "? (agx_apple9_vir_dest_components(I) == 2 && I->dst.value <= AGX_APPLE9_PUBLICATION_COUNT - 2 && !(I->dst.value & 1u)) "
                       ": agx_apple9_vir_dest_components(I) == 1)"),
 )
 
@@ -2142,7 +2141,7 @@ def render_pack_header(opcodes: tuple[VirOpcode, ...]) -> str:
 
     lines += [
         "static bool agx_apple9_pack_generated_vir(const struct agx_apple9_vir_instr *I,",
-        "   const uint8_t *phys, struct agx_apple9_packed_instruction *packed,",
+        "   struct agx_apple9_packed_instruction *packed,",
         "   enum agx_apple9_dependency_layout *packed_layout, bool *handled) {",
         "   *handled = true;",
         "   switch (I->op) {",
@@ -2157,7 +2156,7 @@ def render_pack_header(opcodes: tuple[VirOpcode, ...]) -> str:
             if nr_srcs != "*":
                 conds.append(f"I->nr_srcs == {nr_srcs}u")
             if has_dest:
-                conds.append("a9_dst_valid(I->dst)")
+                conds.append("a9_dst_is_phys(I->dst)")
             elif rule.check_no_dest:
                 conds.append("!a9_dst_valid(I->dst)")
             if rule.dest_comps is not None:
@@ -2178,13 +2177,10 @@ def render_pack_header(opcodes: tuple[VirOpcode, ...]) -> str:
             joined = " ".join(expr for _, expr in rule.fields)
             if has_dest:
                 dmax = rule.dest_max if rule.dest_max is not None else "AGX_APPLE9_GPR_COUNT"
-                if str(dmax) != "256" or "dst" in joined or rule.dest_contig:
-                    lines.append("         const unsigned dst = a9_phys_dst(I, phys);")
+                if str(dmax) != "256" or "dst" in joined:
+                    lines.append("         const unsigned dst = I->dst.value;")
                 if str(dmax) != "256":
                     lines.append(f"         if (!(dst < ({dmax}))) break;")
-                if rule.dest_contig and rule.dest_comps:
-                    for c in range(1, rule.dest_comps):
-                        lines.append(f"         if (I->dst.kind == A9_LOC_SSA && phys[I->dst.value + {c}] != dst + {c}) break;")
             contig_of = {}
             for start, count in rule.src_contig:
                 for c in range(1, count):
@@ -2196,8 +2192,8 @@ def render_pack_header(opcodes: tuple[VirOpcode, ...]) -> str:
                         lines.append(f"         const uint32_t imm{s} = a9_src_at(I, {s}).value;")
                         continue
                     lines.append(f"         const struct a9_src _src{s} = a9_src_at(I, {s});")
-                    lines.append(f"         if (!a9_src_is_reg(_src{s})) break;")
-                    lines.append(f"         const unsigned s{s} = _src{s}.kind == A9_LOC_SSA ? phys[_src{s}.value] : _src{s}.value;")
+                    lines.append(f"         if (!a9_src_is_phys(_src{s})) break;")
+                    lines.append(f"         const unsigned s{s} = _src{s}.value;")
                     smax = (rule.src_max[s] if isinstance(rule.src_max, tuple)
                             else (rule.src_max if rule.src_max is not None else "AGX_APPLE9_GPR_COUNT"))
                     if str(smax) != "256":

@@ -113,12 +113,6 @@ apple9_ra_spill_state_ensure(struct apple9_ra_spill_state *state,
 }
 
 bool
-apple9_ra_vir_is_publication_instr(const struct agx_apple9_vir_instr *ins)
-{
-   return a9_dst_is_pub(ins->dst) || ins->op == AGX_APPLE9_VIR_PUBLICATION_TUPLE;
-}
-
-bool
 apple9_ra_vir_after_logical_end(const struct agx_apple9_vir_instr *ins)
 {
    if (ins->local_control)
@@ -157,11 +151,6 @@ apple9_ra_vir_grow_values(struct agx_apple9_vir_program *program,
 
    unsigned old_count = program->value_count;
    unsigned new_count = old_count + extra_count;
-
-   if (!agx_apple9_vir_ensure_value_capacity(program, new_count))
-      return false;
-
-   memset(&program->max_phys[old_count], AGX_APPLE9_PHYS_INVALID, extra_count);
    program->value_count = new_count;
 
    if (state && !apple9_ra_spill_state_ensure(state, new_count))
@@ -211,25 +200,7 @@ build_pub_bitset(const struct agx_apple9_vir_program *program, void *memctx,
    if (!is_pub)
       return NULL;
 
-   if (program->publication) {
-      unsigned cap = MIN2(program->publication_capacity, n);
-      for (unsigned v = 0; v < cap; ++v) {
-         if (program->publication[v])
-            BITSET_SET(is_pub, v);
-      }
-   }
-
-   for (struct agx_apple9_block *b = program->blocks; b; b = b->next) {
-      for (struct agx_apple9_vir_instr *I = agx_apple9_block_first_instr(b); I;
-           I = agx_apple9_instr_next(I)) {
-         if (!apple9_ra_vir_is_publication_instr(I) || !a9_dst_valid(I->dst))
-            continue;
-         for (unsigned c = 0; c < I->dst.comps; ++c) {
-            if (I->dst.value + c < n)
-               BITSET_SET(is_pub, I->dst.value + c);
-         }
-      }
-   }
+   agx_apple9_collect_pub_ssa(program, is_pub);
    return is_pub;
 }
 
@@ -253,7 +224,7 @@ build_direct_lanes_bitset(const struct agx_apple9_vir_program *program,
          continue;
       for (struct agx_apple9_vir_instr *I = agx_apple9_block_first_instr(b); I;
            I = agx_apple9_instr_next(I)) {
-         if (I->op == AGX_APPLE9_VIR_SPLIT || !a9_dst_valid(I->dst) ||
+         if (I->op == AGX_APPLE9_VIR_SPLIT || !a9_dst_is_ssa(I->dst) ||
              I->dst.comps <= 1 || I->dst.value >= n ||
              BITSET_TEST(is_pub, I->dst.value))
             continue;
@@ -290,7 +261,7 @@ static unsigned
 vir_instr_dests(const struct agx_apple9_vir_instr *I, const BITSET_WORD *is_pub,
                 const BITSET_WORD *direct_lanes, unsigned n, uint32_t dests[8])
 {
-   if (!a9_dst_valid(I->dst) || I->dst.value >= n ||
+   if (!a9_dst_is_ssa(I->dst) || I->dst.value >= n ||
        BITSET_TEST(is_pub, I->dst.value))
       return 0;
 
@@ -481,7 +452,7 @@ apple9_ra_spill_calc_gpr_demand(const struct agx_apple9_vir_program *program,
       struct agx_apple9_block *b = cfg_blocks[bi];
       for (struct agx_apple9_vir_instr *I = agx_apple9_block_first_instr(b); I;
            I = agx_apple9_instr_next(I)) {
-         if (a9_dst_valid(I->dst) && I->dst.value < n && I->dst.comps > 1 &&
+         if (a9_dst_is_ssa(I->dst) && I->dst.value < n && I->dst.comps > 1 &&
              I->op != AGX_APPLE9_VIR_SPLIT && !BITSET_TEST(direct_lanes, I->dst.value))
             widths[I->dst.value] = I->dst.comps;
       }
@@ -746,7 +717,7 @@ static bool
 can_remat_leaf(const struct agx_apple9_vir_instr *I, const BITSET_WORD *is_pub,
                unsigned n)
 {
-   return I->op == AGX_APPLE9_VIR_IMM && a9_dst_valid(I->dst) &&
+   return I->op == AGX_APPLE9_VIR_IMM && a9_dst_is_ssa(I->dst) &&
           I->dst.comps == 1 && I->dst.value < n &&
           !BITSET_TEST(is_pub, I->dst.value);
 }
@@ -755,7 +726,7 @@ static bool
 apple9_vir_remat_alu(const struct agx_apple9_vir_instr *I,
                      const BITSET_WORD *is_pub, unsigned n)
 {
-   if (!a9_dst_valid(I->dst) || I->dst.comps != 1 ||
+   if (!a9_dst_is_ssa(I->dst) || I->dst.comps != 1 ||
        I->dst.value >= n || BITSET_TEST(is_pub, I->dst.value) ||
        !agx_apple9_instr_is_pure_alu(I))
       return false;
@@ -1256,7 +1227,7 @@ min_algorithm(struct spill_ctx *ctx)
       assert(ctx->nW <= ctx->k);
 
       if (I->op == AGX_APPLE9_VIR_PHI) {
-         if (a9_dst_valid(I->dst) && I->dst.value < ctx->n &&
+         if (a9_dst_is_ssa(I->dst) && I->dst.value < ctx->n &&
              !BITSET_TEST(ctx->is_pub, I->dst.value) &&
              !BITSET_TEST(ctx->W, I->dst.value)) {
             uint32_t mem_v = ctx->spill_base + I->dst.value;
@@ -1482,7 +1453,7 @@ in_preheader_w_exit(struct spill_ctx *ctx, struct agx_apple9_block *header,
                     unsigned node)
 {
    agx_apple9_foreach_phi(header, phi) {
-      if (a9_dst_valid(phi->dst) && phi->dst.value == node)
+      if (a9_dst_is_ssa(phi->dst) && phi->dst.value == node)
          return true;
    }
 
@@ -1656,7 +1627,7 @@ compute_w_entry(struct spill_ctx *ctx)
 
    bool loaded_nu = false;
    agx_apple9_foreach_phi(block, phi) {
-      if (!a9_dst_valid(phi->dst) || phi->dst.value >= ctx->n ||
+      if (!a9_dst_is_ssa(phi->dst) || phi->dst.value >= ctx->n ||
           BITSET_TEST(ctx->is_pub, phi->dst.value))
          continue;
 
@@ -1779,7 +1750,7 @@ insert_coupling_code(struct spill_ctx *ctx, struct agx_apple9_block *pred,
 
    /* Pass 1: Spilled phis (phi->dst in RA_MEM). */
    agx_apple9_foreach_phi(succ, phi) {
-      if (!a9_dst_valid(phi->dst) ||
+      if (!a9_dst_is_ssa(phi->dst) ||
           !apple9_ra_value_is_mem(ctx->state, phi->dst.value))
          continue;
       if (pred_idx >= agx_apple9_vir_nr_srcs(phi))
@@ -1848,7 +1819,7 @@ insert_coupling_code(struct spill_ctx *ctx, struct agx_apple9_block *pred,
 
    /* Pass 2: Values in S_entry of succ must be spilled along the edge. */
    agx_apple9_foreach_phi(succ, phi) {
-      if (!a9_dst_valid(phi->dst))
+      if (!a9_dst_is_ssa(phi->dst))
          continue;
       unsigned orig = chase_mem_index(phi->dst.value, ctx->spill_base);
       if (orig < ctx->n)
@@ -1869,14 +1840,14 @@ insert_coupling_code(struct spill_ctx *ctx, struct agx_apple9_block *pred,
    for (unsigned i = 0; i < sp->nS_exit; ++i)
       BITSET_CLEAR(ctx->S, sp->S_exit[i]);
    agx_apple9_foreach_phi(succ, phi) {
-      if (!a9_dst_valid(phi->dst))
+      if (!a9_dst_is_ssa(phi->dst))
          continue;
       unsigned orig = chase_mem_index(phi->dst.value, ctx->spill_base);
       if (orig < ctx->n)
          BITSET_CLEAR(ctx->S, orig);
    }
    agx_apple9_foreach_phi(succ, phi) {
-      if (a9_dst_valid(phi->dst) &&
+      if (a9_dst_is_ssa(phi->dst) &&
           !apple9_ra_value_is_mem(ctx->state, phi->dst.value) &&
           phi->dst.value < ctx->n)
          BITSET_SET(ctx->S, phi->dst.value);
@@ -1895,7 +1866,7 @@ insert_coupling_code(struct spill_ctx *ctx, struct agx_apple9_block *pred,
 
    /* Pass 4: GPR phis must have their incoming source in GPR on the edge. */
    agx_apple9_foreach_phi(succ, phi) {
-      if (!a9_dst_valid(phi->dst) ||
+      if (!a9_dst_is_ssa(phi->dst) ||
           apple9_ra_value_is_mem(ctx->state, phi->dst.value))
          continue;
       if (pred_idx >= agx_apple9_vir_nr_srcs(phi))
@@ -1914,7 +1885,7 @@ insert_coupling_code(struct spill_ctx *ctx, struct agx_apple9_block *pred,
 
 cleanup:
    agx_apple9_foreach_phi(succ, phi) {
-      if (!a9_dst_valid(phi->dst))
+      if (!a9_dst_is_ssa(phi->dst))
          continue;
       unsigned orig = chase_mem_index(phi->dst.value, ctx->spill_base);
       if (orig < ctx->n)
@@ -2225,7 +2196,7 @@ global_next_use_distances(struct agx_apple9_vir_program *program,
          }
 
          agx_apple9_foreach_phi(blk, phi) {
-            if (a9_dst_valid(phi->dst) && phi->dst.value < n)
+            if (a9_dst_is_ssa(phi->dst) && phi->dst.value < n)
                tmp_dist[phi->dst.value] = DIST_INFINITY;
          }
 
@@ -2374,7 +2345,7 @@ hoist_loop_invariant_spills(struct agx_apple9_vir_program *program,
       for (unsigned i = 0; i < sb->nS_exit; ++i)
          BITSET_SET(stored, sb->S_exit[i]);
       agx_apple9_foreach_phi(header, phi) {
-         if (!a9_dst_valid(phi->dst))
+         if (!a9_dst_is_ssa(phi->dst))
             continue;
          unsigned orig = chase_mem_index(phi->dst.value, n);
          if (orig < n)
@@ -2386,7 +2357,7 @@ hoist_loop_invariant_spills(struct agx_apple9_vir_program *program,
          struct agx_apple9_block *block = cfg_blocks[bi];
          for (struct agx_apple9_vir_instr *I = agx_apple9_block_first_instr(block);
               I; I = agx_apple9_instr_next(I)) {
-            if (I->op != AGX_APPLE9_VIR_MOV || !a9_dst_valid(I->dst) ||
+            if (I->op != AGX_APPLE9_VIR_MOV || !a9_dst_is_ssa(I->dst) ||
                 !apple9_ra_value_is_mem(state, I->dst.value) ||
                 I->nr_srcs < 1 || !a9_src_is_ssa(I->srcs[0]) ||
                 apple9_ra_value_is_mem(state, I->srcs[0].value))
@@ -2451,7 +2422,7 @@ vir_post_spill_dce(struct agx_apple9_vir_program *program,
             continue;
          for (struct agx_apple9_vir_instr *I = agx_apple9_block_first_instr(b);
               I && !any_mem; I = agx_apple9_instr_next(I)) {
-            if (a9_dst_valid(I->dst) && I->dst.value < program->value_count &&
+            if (a9_dst_is_ssa(I->dst) && I->dst.value < program->value_count &&
                 apple9_ra_value_is_mem(state, I->dst.value))
                any_mem = true;
          }
@@ -2552,7 +2523,7 @@ apple9_ra_spill(struct agx_apple9_vir_program *program,
          if (can_remat_leaf(I, is_pub, n))
             remat[I->dst.value] = I;
 
-         if (a9_dst_valid(I->dst) && I->dst.value < n && I->dst.comps > 1 &&
+         if (a9_dst_is_ssa(I->dst) && I->dst.value < n && I->dst.comps > 1 &&
              !BITSET_TEST(is_pub, I->dst.value) &&
              I->op != AGX_APPLE9_VIR_SPLIT &&
              !BITSET_TEST(direct_lanes, I->dst.value)) {

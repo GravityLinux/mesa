@@ -625,8 +625,9 @@ TEST(Apple9RaLiveness, SkipsPublicationsInlineUniformsAndUnreachableBlocks)
 
    agx_apple9_block_begin(&p, entry);
    uint32_t gpr_x = emit_imm(&p, 1);
-   /* Publication value marked via program.publication[]. */
+   /* Publication value tagged directly with A9_LOC_PUB. */
    uint32_t pub_val = emit_imm(&p, 2);
+   agx_apple9_last_instr(&p)->dst = a9_dst_pub(0, 1);
    /* ALU instruction with inline uniform in slot 1 (gpr_x in srcs[0]). */
    uint32_t add_u = agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_IADD,
                                         &gpr_x, 1, 0);
@@ -634,12 +635,13 @@ TEST(Apple9RaLiveness, SkipsPublicationsInlineUniformsAndUnreachableBlocks)
    add_u_ins->srcs[1] = a9_uni(4);
    add_u_ins->nr_srcs = 2;
 
-   /* Side-effect consuming both add_u (GPR) and pub_val (publication). */
+   /* Side-effect consuming both add_u (GPR) and a publication slot. */
    const uint32_t pair_srcs[2] = {add_u, pub_val};
    ASSERT_TRUE(agx_apple9_vir_emit_side_effect(
       &p, AGX_APPLE9_VIR_DEVICE_STORE,
       pair_srcs, 2, 0));
    agx_apple9_vir_instr *use_ins = agx_apple9_last_instr(&p);
+   use_ins->srcs[1] = a9_pub(0);
 
    agx_apple9_block_begin(&p, inf);
    ASSERT_TRUE(a9_branch(&p, AGX_APPLE9_VIR_JMP_EXEC_ANY, inf));
@@ -656,11 +658,6 @@ TEST(Apple9RaLiveness, SkipsPublicationsInlineUniformsAndUnreachableBlocks)
    agx_apple9_vir_set_src_killed(dead_ins, 0, true); /* Stale kills must be cleared. */
    agx_apple9_vir_set_src_killed(dead_ins, 1, true);
    (void)dead_use;
-
-   p.publication = (bool *)calloc(p.value_count, sizeof(bool));
-   ASSERT_NE(p.publication, nullptr);
-   p.publication_capacity = p.value_count;
-   p.publication[pub_val] = true;
 
    ASSERT_TRUE(agx_apple9_vir_build_logical_cfg(&p));
    EXPECT_TRUE(entry->cfg_active);
@@ -1001,29 +998,24 @@ TEST(Apple9RaPressureSchedule, LatencySlackDoesNotExceedR0R15BankCeiling)
    ASSERT_NE(b0, nullptr);
    agx_apple9_block_begin(&p, b0);
 
-   /* 15 live-out r0..r15 values (max_phys = 15) stay live across two
-    * sequential r0..r15-constrained load+tile_store pairs. Sequential order
-    * peaks at 16 r0..r15 values (legal); overlapping both loads would require
-    * 17 r0..r15 values (overflowing r0..r15!). Even with pressure_slack = 4,
-    * the scheduler must NOT overlap them past the 16-register r0..r15 ceiling. */
+   /* 15 live-out GPRs stay live across two sequential load+tile_store pairs.
+    * Sequential order peaks at 16 GPRs (the safe headroom ceiling for the
+    * 18-GPR occupancy tier); overlapping both loads would require 17 GPRs.
+    * The scheduler must NOT overlap them past the 16-GPR tier ceiling. */
    uint32_t idx = agx_apple9_vir_emit_entry_reg(&p, 0);
    ASSERT_TRUE(agx_apple9_vir_add_live_out(&p, idx));
-   p.max_phys[idx] = 15;
    for (unsigned i = 0; i < 14; ++i) {
       uint32_t v = agx_apple9_vir_emit_entry_reg(&p, i + 1);
-      p.max_phys[v] = 15;
       ASSERT_TRUE(agx_apple9_vir_add_live_out(&p, v));
    }
 
    uint32_t l0 = emit_dev_load(&p, 0, idx, 1);
-   p.max_phys[l0] = 15;
    agx_apple9_vir_instr *l0_ins = agx_apple9_last_instr(&p);
    ASSERT_TRUE(agx_apple9_vir_emit_side_effect(
       &p, AGX_APPLE9_VIR_TILE_STORE, &l0, 1, 0));
    agx_apple9_vir_instr *u0_ins = agx_apple9_last_instr(&p);
 
    uint32_t l1 = emit_dev_load(&p, 1, idx, 1);
-   p.max_phys[l1] = 15;
    agx_apple9_vir_instr *l1_ins = agx_apple9_last_instr(&p);
    ASSERT_TRUE(agx_apple9_vir_emit_side_effect(
       &p, AGX_APPLE9_VIR_TILE_STORE, &l1, 1, 0));

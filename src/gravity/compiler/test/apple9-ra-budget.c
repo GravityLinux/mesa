@@ -104,9 +104,9 @@ check_pressure(unsigned count, bool banks, bool latency, bool masks)
    CHECK(full.instruction_count == second.instruction_count);
    for (unsigned i = 0; i < full.instruction_count; ++i) {
       struct agx_apple9_packed_instruction a = {0}, b = {0};
-      CHECK(agx_apple9_pack_vir_instruction(a9_test_instr(&full, i), full.phys, &a,
+      CHECK(agx_apple9_pack_vir_instruction(a9_test_instr(&full, i), &a,
                                             &reason));
-      CHECK(agx_apple9_pack_vir_instruction(a9_test_instr(&second, i), second.phys,
+      CHECK(agx_apple9_pack_vir_instruction(a9_test_instr(&second, i),
                                             &b, &reason));
       CHECK(a.length == b.length && !memcmp(a.bytes, b.bytes, a.length));
    }
@@ -126,7 +126,7 @@ check_indexed_spill_hazard_and_cost(void)
    for (unsigned wi = 0; wi < ARRAY_SIZE(words); ++wi) {
       unsigned word = words[wi];
       struct agx_apple9_vir_program p;
-      CHECK(apple9_init_physical(&p));
+      agx_apple9_vir_init(&p);
       struct agx_apple9_block *blk = agx_apple9_block_create(&p);
       CHECK(blk);
       agx_apple9_block_begin(&p, blk);
@@ -135,15 +135,15 @@ check_indexed_spill_hazard_and_cost(void)
       if (word >= AGX_APPLE9_SAVE_WORD_COUNT) {
          store = apple9_physical_instruction(AGX_APPLE9_VIR_PRIVATE_STORE,
                                              AGX_APPLE9_VREG_INVALID);
-         store.srcs[0] = a9_kill(a9_ssa(1));
-         store.srcs[1] = a9_ssa(2);
+         store.srcs[0] = a9_kill(a9_gpr(1));
+         store.srcs[1] = a9_gpr(2);
          store.nr_srcs = 2;
          store.immediate = word;
          store.spill_access = true;
       } else {
          store = apple9_physical_instruction(AGX_APPLE9_VIR_SPILL_STORE,
                                              AGX_APPLE9_VREG_INVALID);
-         store.srcs[0] = a9_kill(a9_ssa(8)); /* killed ordinary GPR, disjoint from r1 */
+         store.srcs[0] = a9_kill(a9_gpr(8)); /* killed ordinary GPR, disjoint from r1 */
          store.nr_srcs = 1;
          store.immediate = word;
          store.producer_scoreboard_slot = 6;
@@ -154,7 +154,7 @@ check_indexed_spill_hazard_and_cost(void)
       struct agx_apple9_vir_instr load;
       if (word >= AGX_APPLE9_FILL_WORD_COUNT) {
          load = apple9_physical_instruction(AGX_APPLE9_VIR_PRIVATE_LOAD, 1);
-         load.srcs[0] = a9_kill(a9_ssa(1));
+         load.srcs[0] = a9_kill(a9_gpr(1));
          load.nr_srcs = 1;
          load.immediate = word;
          load.producer_scoreboard_slot = 6;
@@ -166,7 +166,6 @@ check_indexed_spill_hazard_and_cost(void)
          load.spill_access = true;
       }
       CHECK(apple9_emit_physical(&p, &load));
-      p.physical = true;
 
       const char *reason = NULL;
       CHECK(agx_apple9_schedule_physical(&p, &reason));
