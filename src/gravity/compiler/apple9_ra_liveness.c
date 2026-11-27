@@ -1573,3 +1573,177 @@ apple9_ra_liveness(struct agx_apple9_vir_program *p,
    };
    return apple9_ra_liveness_run(p, &cfg);
 }
+
+unsigned
+apple9_ra_calc_gpr_demand(const struct agx_apple9_vir_program *program,
+                          const struct apple9_ra_liveness_info *liveness,
+                          const struct apple9_ra_spill_state *spill,
+                          unsigned reserved, unsigned *min_single_insn_out)
+{
+   unsigned max_demand = reserved;
+   unsigned min_single = reserved;
+
+   unsigned vcount = program->value_count;
+   uint8_t *def_w = NULL;
+   if (min_single_insn_out && vcount > 0) {
+      def_w = malloc(vcount * sizeof(*def_w));
+      if (def_w) {
+         memset(def_w, 1, vcount * sizeof(*def_w));
+         for (struct agx_apple9_block *b = program->blocks; b; b = b->next) {
+            if (!b->cfg_active)
+               continue;
+            for (struct agx_apple9_vir_instr *ins = agx_apple9_block_first_instr(b);
+                 ins; ins = agx_apple9_instr_next(ins)) {
+               if (a9_dst_is_ssa(ins->dst) &&
+                   ins->dst.value < vcount && ins->dst.comps > 1)
+                  def_w[ins->dst.value] = ins->dst.comps;
+            }
+         }
+      }
+   }
+
+   for (struct agx_apple9_block *b = program->blocks; b; b = b->next) {
+      if (!b->cfg_active)
+         continue;
+
+      unsigned bi = b->cfg_index;
+      unsigned demand = reserved;
+
+      U_SPARSE_BITSET_FOREACH_SET(&liveness->live_in[bi], v) {
+         if (!apple9_ra_value_is_mem(spill, v))
+            demand += 1;
+      }
+      max_demand = MAX2(max_demand, demand);
+
+      unsigned late_kill = 0;
+      for (struct agx_apple9_vir_instr *ins = agx_apple9_block_first_instr(b);
+           ins; ins = agx_apple9_instr_next(ins)) {
+         if (ins->op == AGX_APPLE9_VIR_PHI)
+            continue;
+
+         if (ins->op == AGX_APPLE9_VIR_ENTRY_REG) {
+            max_demand = MAX2(max_demand, ins->immediate + 1u);
+            min_single = MAX2(min_single, ins->immediate + 1u);
+         } else if (ins->op == AGX_APPLE9_VIR_ABI_RETURN) {
+            for (unsigned k = 0; k < program->live_out_count; ++k) {
+               if (program->live_out_reg[k] != AGX_APPLE9_PHYS_INVALID) {
+                  max_demand = MAX2(max_demand, program->live_out_reg[k] + 1u);
+                  min_single = MAX2(min_single, program->live_out_reg[k] + 1u);
+               }
+            }
+         }
+
+         if (!agx_apple9_vir_is_pseudo(ins) &&
+             ins->op != AGX_APPLE9_VIR_ENTRY_REG) {
+            if (a9_dst_is_ssa(ins->dst) &&
+                !apple9_ra_value_is_mem(spill, ins->dst.value)) {
+               max_demand = MAX2(max_demand, reserved + ins->dst.comps);
+            }
+            for (unsigned s = 0; s < ins->nr_srcs; ) {
+               unsigned w = apple9_ra_source_width(ins, s);
+               struct a9_src src = a9_src_at(ins, s);
+               if (a9_src_is_ssa(src) &&
+                   !apple9_ra_value_is_mem(spill, src.value)) {
+                  max_demand = MAX2(max_demand, reserved + w);
+               }
+               s += w;
+            }
+         }
+
+         if (demand > reserved + late_kill)
+            demand -= late_kill;
+         else
+            demand = reserved;
+         late_kill = 0;
+
+         /* Count single-instruction footprint (for force_spill floor). */
+         unsigned insn_need = reserved;
+         if (a9_dst_is_ssa(ins->dst) &&
+             !apple9_ra_value_is_mem(spill, ins->dst.value)) {
+            insn_need += ins->dst.comps;
+         }
+
+         if (ins->op == AGX_APPLE9_VIR_SPLIT) {
+            unsigned comps = ins->dst.comps;
+            const bool zero_copy = ins->nr_srcs >= 1 && a9_src_at(ins, 0).kill;
+            if (zero_copy) {
+               /* Zero-copy coalesced VIR_SPLIT reuses the killed source tuple
+                * GPRs directly without needing simultaneous extra registers. */
+               uint32_t s0 = agx_apple9_vir_src(ins, 0);
+               for (unsigned c = 0; c < comps; ++c) {
+                  if (s0 != AGX_APPLE9_VREG_INVALID &&
+                      !apple9_ra_value_is_mem(spill, s0 + c) &&
+                      demand > reserved)
+                     demand -= 1;
+               }
+            }
+            for (unsigned c = 0; c < comps; ++c) {
+               if (ins->dst.dead_mask & (1u << c))
+                  continue;
+               uint32_t dv = ins->dst.value + c;
+               if (a9_dst_is_ssa(ins->dst) &&
+                   !apple9_ra_value_is_mem(spill, dv))
+                  demand += 1;
+            }
+            max_demand = MAX2(max_demand, demand);
+            min_single = MAX2(min_single, zero_copy ? insn_need : insn_need + comps);
+            continue;
+         }
+
+         unsigned nr_srcs = agx_apple9_vir_nr_srcs(ins);
+         for (unsigned s = 0; s < nr_srcs; ++s) {
+            struct a9_src src = a9_src_at(ins, s);
+            if (!a9_src_is_ssa(src) ||
+                apple9_ra_value_is_mem(spill, src.value))
+               continue;
+            uint32_t sv = src.value;
+            bool dup = false;
+            for (unsigned p = 0; p < s; ++p)
+               dup |= (agx_apple9_vir_src(ins, p) == sv);
+            if (dup)
+               continue;
+            unsigned sw = (def_w && sv < vcount) ? def_w[sv] : 1u;
+            insn_need += sw;
+            if (src.kill) {
+               unsigned kw =
+                  (ins->op == AGX_APPLE9_VIR_MOV && ins->dst.comps > 1 &&
+                   nr_srcs == 1)
+                     ? ins->dst.comps
+                     : 1u;
+               late_kill += kw;
+            }
+         }
+         if (ins->op == AGX_APPLE9_VIR_ABI_RETURN) {
+            for (unsigned k = 0; k < program->live_out_count; ++k) {
+               uint32_t sv = program->live_out[k];
+               if (apple9_ra_value_is_mem(spill, sv))
+                  continue;
+               bool dup = false;
+               for (unsigned p = 0; p < k; ++p)
+                  dup |= (program->live_out[p] == sv);
+               if (!dup) {
+                  unsigned sw = (def_w && sv < vcount) ? def_w[sv] : 1u;
+                  insn_need += sw;
+               }
+            }
+         }
+
+         if (a9_dst_is_ssa(ins->dst) &&
+             !apple9_ra_value_is_mem(spill, ins->dst.value)) {
+            for (unsigned c = 0; c < ins->dst.comps; ++c) {
+               demand += 1;
+               if (c < 8 && (ins->dst.dead_mask & (1u << c)))
+                  late_kill += 1;
+            }
+         }
+
+         max_demand = MAX2(max_demand, demand);
+         min_single = MAX2(min_single, insn_need);
+      }
+   }
+
+   free(def_w);
+   if (min_single_insn_out)
+      *min_single_insn_out = min_single;
+   return max_demand;
+}

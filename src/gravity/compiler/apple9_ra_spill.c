@@ -397,128 +397,21 @@ apple9_ra_spill_calc_gpr_demand(const struct agx_apple9_vir_program *program,
    if (!program || !program->blocks || program->value_count == 0)
       return 0;
 
-   void *memctx = ralloc_context(NULL);
-   if (!memctx)
-      return 0;
-   unsigned n = program->value_count;
-
-   /* Collect active CFG blocks (fall back to layout blocks if CFG unbuilt). */
-   unsigned num_blocks = program->num_cfg_blocks;
    struct agx_apple9_vir_program *mut = (struct agx_apple9_vir_program *)program;
-   if (num_blocks == 0) {
-      if (!agx_apple9_vir_build_logical_cfg(mut)) {
-         ralloc_free(memctx);
-         return 0;
-      }
-      num_blocks = mut->num_cfg_blocks;
-   }
-   if (!num_blocks) {
-      ralloc_free(memctx);
+   if (mut->num_cfg_blocks == 0 && !agx_apple9_vir_build_logical_cfg(mut))
+      return 0;
+   if (!mut->num_cfg_blocks)
+      return 0;
+
+   struct apple9_ra_liveness_info liveness;
+   apple9_ra_liveness_init(&liveness);
+   if (!apple9_ra_liveness(mut, &liveness)) {
+      apple9_ra_liveness_finish(&liveness);
       return 0;
    }
 
-   struct agx_apple9_block **cfg_blocks =
-      rzalloc_array(memctx, struct agx_apple9_block *, num_blocks);
-   if (!cfg_blocks) {
-      ralloc_free(memctx);
-      return 0;
-   }
-   for (struct agx_apple9_block *b = mut->blocks; b; b = b->next) {
-      if (b->cfg_active && b->cfg_index < num_blocks)
-         cfg_blocks[b->cfg_index] = b;
-   }
-
-   BITSET_WORD *is_pub = build_pub_bitset(program, memctx, n);
-   if (!is_pub) {
-      ralloc_free(memctx);
-      return 0;
-   }
-   BITSET_WORD *direct_lanes = build_direct_lanes_bitset(program, is_pub, memctx, n);
-   if (!direct_lanes ||
-       !vir_compute_liveness(mut, cfg_blocks, is_pub, direct_lanes, state,
-                             true, false)) {
-      ralloc_free(memctx);
-      return 0;
-   }
-
-   uint8_t *widths = rzalloc_array(memctx, uint8_t, n);
-   if (!widths) {
-      ralloc_free(memctx);
-      return 0;
-   }
-   for (unsigned v = 0; v < n; ++v)
-      widths[v] = apple9_ra_value_width(state, v);
-   for (unsigned bi = 0; bi < num_blocks; ++bi) {
-      struct agx_apple9_block *b = cfg_blocks[bi];
-      for (struct agx_apple9_vir_instr *I = agx_apple9_block_first_instr(b); I;
-           I = agx_apple9_instr_next(I)) {
-         if (a9_dst_is_ssa(I->dst) && I->dst.value < n && I->dst.comps > 1 &&
-             I->op != AGX_APPLE9_VIR_SPLIT && !BITSET_TEST(direct_lanes, I->dst.value))
-            widths[I->dst.value] = I->dst.comps;
-      }
-   }
-
-   unsigned words = BITSET_WORDS(MAX2(n, 1u));
-   BITSET_WORD *live = rzalloc_array(memctx, BITSET_WORD, words);
-   unsigned peak = 0;
-
-   for (unsigned bi = 0; bi < num_blocks; ++bi) {
-      struct agx_apple9_block *b = cfg_blocks[bi];
-      memcpy(live, b->live_out, words * sizeof(BITSET_WORD));
-      unsigned pressure = 0;
-      unsigned v;
-      BITSET_FOREACH_SET(v, live, n)
-         pressure += widths[v];
-      peak = MAX2(peak, pressure);
-
-      for (struct agx_apple9_vir_instr *I = agx_apple9_block_last_instr(b); I;
-           I = agx_apple9_instr_prev(I)) {
-         if (I->op == AGX_APPLE9_VIR_PHI ||
-             I->op == AGX_APPLE9_VIR_DEVICE_ATOMIC_RESULT)
-            continue;
-
-         unsigned defs = 0;
-         uint32_t dests[8];
-         unsigned nd = vir_instr_dests(I, is_pub, direct_lanes, n, dests);
-         for (unsigned d = 0; d < nd; ++d) {
-            uint32_t dv = dests[d];
-            if (apple9_ra_value_is_mem(state, dv))
-               continue;
-            unsigned sz = widths[dv];
-            defs += sz;
-            if (BITSET_TEST(live, dv)) {
-               BITSET_CLEAR(live, dv);
-               pressure -= sz;
-            }
-         }
-
-         if (I->op == AGX_APPLE9_VIR_ABI_RETURN) {
-            for (unsigned k = 0; k < program->live_out_count; ++k) {
-               uint32_t sv = program->live_out[k];
-               if (sv < n && !BITSET_TEST(is_pub, sv) &&
-                   !apple9_ra_value_is_mem(state, sv) && !BITSET_TEST(live, sv)) {
-                  BITSET_SET(live, sv);
-                  pressure += widths[sv];
-               }
-            }
-         } else {
-            unsigned nr_srcs = agx_apple9_vir_nr_srcs(I);
-            for (unsigned s = 0; s < nr_srcs; ++s) {
-               uint32_t sv = agx_apple9_vir_src(I, s);
-               if (sv < n && !BITSET_TEST(is_pub, sv) &&
-                   !apple9_ra_value_is_mem(state, sv) && !BITSET_TEST(live, sv)) {
-                  BITSET_SET(live, sv);
-                  pressure += widths[sv];
-               }
-            }
-         }
-
-         /* Late-kill: sources and destinations overlap simultaneously. */
-         peak = MAX2(peak, pressure + defs);
-      }
-   }
-
-   ralloc_free(memctx);
+   unsigned peak = apple9_ra_calc_gpr_demand(mut, &liveness, state, 0, NULL);
+   apple9_ra_liveness_finish(&liveness);
    return peak;
 }
 #endif

@@ -32,9 +32,6 @@ struct apple9_ra_assign_options {
     * shrinking to 2: r0..r1 when frame_words < 2048) are reserved automatically. */
    unsigned reserved_gprs;
 
-   /* Enable bank-scarcity and operand-preference costing during assignment. */
-   bool cost_register_constraints;
-
    /* Enable tier-aware latency-hiding scheduling in
     * apple9_ra_pressure_schedule_opts(). */
    bool latency_schedule;
@@ -83,7 +80,6 @@ struct apple9_ra_assign_result {
    unsigned num_copies_emitted;  /* Physical GPR moves + swaps emitted */
    unsigned num_spills_emitted;  /* Physical spill stores + loads emitted */
    bool has_spills;              /* True if any RA_MEM spill occurred */
-   bool needs_copy_register;     /* True if a high-bank immediate needed COPY_REG */
    bool needs_spill_headroom;    /* True if eviction ran out of free GPRs */
 };
 
@@ -93,7 +89,6 @@ apple9_ra_assign_default_options(void)
    struct apple9_ra_assign_options opts;
    opts.max_gprs = AGX_APPLE9_GPR_COUNT;
    opts.reserved_gprs = 0;
-   opts.cost_register_constraints = false;
    opts.latency_schedule = false;
    opts.disable_uniform_remat = false;
    opts.validate = false;
@@ -117,8 +112,8 @@ apple9_ra_assign_default_options(void)
  *      coloring (respecting 16 B returning-device-atomic frame reservation)
  *   5. Liveness (live_in / live_out / kill_mask)
  *   6. Dominance-order 32-bit GPR SSA register assignment (phi_web coalescing,
- *      on-demand encoding constraints, scarcity_floor, reuse_killed, aligned
- *      tuples, acyclic SSA live-range splitting / constrained relocation)
+ *      on-demand encoding constraints, compact_alu preference, reuse_killed,
+ *      aligned tuples, acyclic SSA live-range splitting / relocation)
  *   7. Parallel-copy phi-edge lowering + optional post-RA register-file check
  *   8. Physical VIR lowering (IOR copies, 3-IXOR swaps, SPILL_LOAD/SPILL_STORE
  *      and high-offset PRIVATE_LOAD/PRIVATE_STORE using COPY_REG=1 and

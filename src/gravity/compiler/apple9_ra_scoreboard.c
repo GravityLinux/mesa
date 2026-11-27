@@ -12,17 +12,6 @@
 #include "util/macros.h"
 
 static bool
-apple9_identity(const struct agx_apple9_vir_instr *ins)
-{
-   return ins->op == AGX_APPLE9_VIR_IOR &&
-          !a9_dst_is_pub(ins->dst) &&
-          ins->nr_srcs == 2 &&
-          a9_src_is_reg(ins->srcs[0]) && a9_src_is_reg(ins->srcs[1]) &&
-          ins->srcs[0].kind == ins->srcs[1].kind &&
-          ins->srcs[0].value == ins->srcs[1].value;
-}
-
-static bool
 apple9_after_logical_end(const struct agx_apple9_vir_instr *ins)
 {
    if (ins->local_control)
@@ -315,7 +304,7 @@ apple9_can_fold_wait(const struct agx_apple9_vir_instr *ins,
              apple9_producer_matches_src(producer, a9_src_at(ins, 0));
    /* An identity copy explicitly requests materialization, independently of
     * which tuple components or later uses need the completed value. */
-   if (apple9_identity(ins) &&
+   if (agx_apple9_vir_is_identity_ior(ins) &&
        apple9_producer_matches_src(producer, a9_src_at(ins, 0)))
       return true;
    /* Completion makes the whole producer tuple available. Keeping operands
@@ -1094,7 +1083,7 @@ agx_apple9_schedule_physical(struct agx_apple9_vir_program *program,
          /* Lower coalesced no-op self-copies (e.g. publication_handoff or
           * materialized-wait IOR rX, rX, rX) to a 2-byte WAIT (or nothing
           * if already complete) instead of emitting a 4-byte ALU self-copy. */
-         if (apple9_identity(ins) && a9_dst_is_gpr(ins->dst) &&
+         if (agx_apple9_vir_is_identity_ior(ins) && a9_dst_is_gpr(ins->dst) &&
              ins->srcs[0].kind == A9_LOC_GPR &&
              ins->dst.value == ins->srcs[0].value &&
              !a9_instr_has_inline_srcs(ins) &&

@@ -392,7 +392,6 @@ TEST_F(Apple9RaAssignTest, NestedLoopsPhiWebCoalescing)
    *a9_src_ptr(phi_inner, 1) = a9_ssa(next_inner);
 
    auto opts = validated_opts();
-   opts.cost_register_constraints = true;
    apple9_ra_assign_result res = {};
    ASSERT_TRUE(apple9_ra_allocate_native(&p, &opts, &res))
       << (res.error ? res.error : "");
@@ -652,7 +651,6 @@ TEST_F(Apple9RaAssignTest, HardLowR0ToR15AndR0ToR63ConstraintsUnderPressure)
 
    auto opts = validated_opts();
    std::vector<uint8_t> phys(clone.value_count, AGX_APPLE9_PHYS_INVALID);
-   opts.cost_register_constraints = true;
    opts.keep_ssa_ir = true;
    opts.phys_out = phys.data();
    opts.phys_out_capacity = phys.size();
@@ -887,7 +885,6 @@ TEST_F(Apple9RaAssignTest, HighPressureSpillingFullAndValidated)
    cfg_init(&p, {b0});
 
    auto opts = validated_opts();
-   opts.cost_register_constraints = true;
    opts.disable_uniform_remat = true;
    opts.skip_schedule = true; /* Keep all 108 values simultaneously live! */
    apple9_ra_assign_result res = {};
@@ -1131,7 +1128,6 @@ TEST_F(Apple9RaAssignTest, PrecolorAndMoveCoalescingWithImmediateCopyLowering)
    cfg_edge(right, merge);
 
    auto opts = validated_opts();
-   opts.cost_register_constraints = true;
    apple9_ra_assign_result res = {};
    ASSERT_TRUE(apple9_ra_allocate_native(&p, &opts, &res))
       << (res.error ? res.error : "");
@@ -1296,7 +1292,6 @@ TEST_F(Apple9RaAssignTest, ForceSpillWithLatencyScheduleAndCosting)
 
    auto opts = validated_opts();
    opts.force_spill = true;
-   opts.cost_register_constraints = true;
    opts.latency_schedule = true;
    apple9_ra_assign_result res = {};
    ASSERT_TRUE(apple9_ra_allocate_native(&p, &opts, &res))
@@ -1841,7 +1836,6 @@ TEST_F(Apple9RaAssignTest, CollectCacheLruZeroCopyBypassAndCompactR64Steering)
    cfg_init(&p, {b0});
 
    auto opts = validated_opts();
-   opts.cost_register_constraints = true;
    apple9_ra_assign_result res = {};
    ASSERT_TRUE(apple9_ra_allocate_native(&p, &opts, &res))
       << (res.error ? res.error : "");
@@ -1999,7 +1993,6 @@ TEST_F(Apple9RaAssignTest, FmaBankColoringPrioritizesSrc1Src2Mod3Separation)
 
       auto opts = validated_opts();
       opts.max_gprs = 7;
-      opts.cost_register_constraints = true;
       apple9_ra_assign_result res = {};
       ASSERT_TRUE(apple9_ra_allocate_native(&p, &opts, &res))
          << (res.error ? res.error : "");
@@ -2086,7 +2079,6 @@ TEST_F(Apple9RaAssignTest, FmaBankColoringPrefersLivePhiWebMemberOverDeadHistory
 
    auto opts = validated_opts();
    opts.max_gprs = 7;
-   opts.cost_register_constraints = true;
    apple9_ra_assign_result res = {};
    ASSERT_TRUE(apple9_ra_allocate_native(&p, &opts, &res))
       << (res.error ? res.error : "");

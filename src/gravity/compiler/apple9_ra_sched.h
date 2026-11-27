@@ -173,6 +173,13 @@ bool apple9_ra_liveness_collect_instr_live(
    struct agx_apple9_vir_instr *const *defs, const BITSET_WORD *bits,
    const struct agx_apple9_vir_instr *ins, struct u_sparse_bitset *out);
 
+/* Exact 32-bit GPR demand calculation (for spilling & budget decisions). */
+unsigned apple9_ra_calc_gpr_demand(const struct agx_apple9_vir_program *program,
+                                   const struct apple9_ra_liveness_info *liveness,
+                                   const struct apple9_ra_spill_state *spill,
+                                   unsigned reserved,
+                                   unsigned *min_single_insn_out);
+
 /* Native VIR intra-block pressure / latency / resource DAG scheduler. */
 bool apple9_ra_pressure_schedule_opts(struct agx_apple9_vir_program *p,
                                       struct apple9_ra_sched_options *opts);

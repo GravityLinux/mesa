@@ -44,7 +44,7 @@ count_spill_ops(const struct agx_apple9_vir_program *p)
 }
 
 static void
-check_pressure(unsigned count, bool banks, bool latency, bool masks)
+check_pressure(unsigned count, bool latency, bool masks)
 {
    nir_builder nir = nir_builder_init_simple_shader(
       MESA_SHADER_COMPUTE, &apple9_nir_options, "spill budget");
@@ -113,7 +113,6 @@ check_pressure(unsigned count, bool banks, bool latency, bool masks)
    struct apple9_ra_assign_options opts = apple9_ra_assign_default_options();
    opts.max_gprs = 0;
    opts.reserved_gprs = 1;
-   opts.cost_register_constraints = banks;
    opts.latency_schedule = latency;
    opts.validate = true;
    struct apple9_ra_assign_result res;
@@ -228,11 +227,10 @@ main(void)
    check_indexed_spill_hazard_and_cost();
    const unsigned pressure[] = {8, 96, 128};
    for (unsigned i = 0; i < ARRAY_SIZE(pressure); ++i)
-      for (unsigned banks = 0; banks < 2; ++banks)
-         for (unsigned latency = 0; latency < 2; ++latency)
-            for (unsigned masks = 0; masks < 2; ++masks)
-               check_pressure(pressure[i], banks, latency, masks);
+      for (unsigned latency = 0; latency < 2; ++latency)
+         for (unsigned masks = 0; masks < 2; ++masks)
+            check_pressure(pressure[i], latency, masks);
    glsl_type_singleton_decref();
-   puts("native Apple9 RA preserves deterministic allocations across pressure, bank-cost, latency, and loop-mask policies");
+   puts("native Apple9 RA preserves deterministic allocations across pressure, latency, and loop-mask policies");
    return 0;
 }

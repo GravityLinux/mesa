@@ -1536,6 +1536,17 @@ agx_apple9_collect_pub_ssa(const struct agx_apple9_vir_program *program,
 }
 
 static inline bool
+agx_apple9_vir_is_identity_ior(const struct agx_apple9_vir_instr *ins)
+{
+   return ins->op == AGX_APPLE9_VIR_IOR &&
+          !a9_dst_is_pub(ins->dst) &&
+          ins->nr_srcs == 2 &&
+          a9_src_is_reg(ins->srcs[0]) && a9_src_is_reg(ins->srcs[1]) &&
+          ins->srcs[0].kind == ins->srcs[1].kind &&
+          ins->srcs[0].value == ins->srcs[1].value;
+}
+
+static inline bool
 agx_apple9_is_block_entry_prefix(const struct agx_apple9_vir_instr *ins)
 {
    return ins->op == AGX_APPLE9_VIR_ENTRY_REG ||

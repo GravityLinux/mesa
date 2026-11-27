@@ -64,16 +64,6 @@ is_phys_op(const struct agx_apple9_vir_instr *ins)
           ins->op == AGX_APPLE9_VIR_SPILL_STORE;
 }
 
-static inline bool
-is_block_entry_prefix_op(const struct agx_apple9_vir_instr *ins)
-{
-   if (ins->op == AGX_APPLE9_VIR_ENTRY_REG)
-      return true;
-   if (ins->op == AGX_APPLE9_VIR_EXEC_MASK_ELSE && !ins->local_control)
-      return true;
-   return false;
-}
-
 /* Validate logical CFG symmetry, numbering, inactive blocks, loop_header flags,
  * and reachability from entry. Outputs dense array cfg_blocks[0..num_out-1]. */
 static bool
@@ -463,7 +453,7 @@ apple9_ra_validate_ssa(const struct agx_apple9_vir_program *program,
                        b->index);
                goto fail;
             }
-         } else if (!is_block_entry_prefix_op(ins)) {
+         } else if (!agx_apple9_is_block_entry_prefix(ins)) {
             seen_non_phi = true;
          }
 
@@ -1573,7 +1563,7 @@ apple9_ra_validate_post_ra(const struct agx_apple9_vir_program *program,
          for (struct agx_apple9_vir_instr *phi =
                  agx_apple9_block_first_instr(succ);
               phi; phi = agx_apple9_instr_next(phi), ++phi_pos) {
-            if (is_block_entry_prefix_op(phi))
+            if (agx_apple9_is_block_entry_prefix(phi))
                continue;
             if (phi->op != AGX_APPLE9_VIR_PHI)
                break;
