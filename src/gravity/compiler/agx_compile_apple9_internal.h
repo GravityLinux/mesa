@@ -70,6 +70,12 @@ enum apple9_tile_lock {
    APPLE9_TILE_LOCK_EXCLUSIVE,
 };
 
+struct apple9_phi_edge {
+   uint32_t phi_vreg;
+   struct agx_apple9_block *pred;
+   uint32_t value;
+};
+
 struct apple9_dag_lower {
    struct agx_apple9_vir_program program;
    /* Set when one export per varying store would exceed the bank. */
@@ -79,6 +85,8 @@ struct apple9_dag_lower {
    uint32_t *ssa_to_vreg;
    struct agx_apple9_block **nir_blocks;
    unsigned ssa_map_count;
+   struct util_dynarray phi_edges;
+   bool has_phis;
    struct agx_apple9_interp_mask linear_mask, flat_mask;
    bool reads_z;
    bool writes_z;
@@ -249,6 +257,8 @@ apple9_is_trivial_loop_break_if(nir_if *nif, bool *then_breaks);
 bool
 apple9_emit_cf_list(struct apple9_dag_lower *lower,
                     struct util_dynarray *stores, struct exec_list *list);
+bool
+apple9_finalize_phis(struct apple9_dag_lower *lower);
 
 /* Buffer resource/atomic classification (agx_compile_apple9.c) */
 bool

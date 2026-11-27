@@ -1430,6 +1430,13 @@ apple9_estimate_vir_pressure(const struct agx_apple9_vir_program *program)
 
    for (unsigned i = 0; i < n; ++i) {
       const struct agx_apple9_vir_instr *ins = program->instructions[i];
+      if (apple9_identity(ins) && !ins->publication_handoff &&
+          ins->dest < vcount && ins->src[0] < vcount)
+         canon[ins->dest] = canon[ins->src[0]];
+   }
+
+   for (unsigned i = 0; i < n; ++i) {
+      const struct agx_apple9_vir_instr *ins = program->instructions[i];
       if (ins->op == AGX_APPLE9_VIR_LOOP_MASK_PUSH && depth < ARRAY_SIZE(loop_stack))
          loop_stack[depth++] = i;
       else if (ins->op == AGX_APPLE9_VIR_LOOP_MASK_POP && depth) {
@@ -1442,24 +1449,35 @@ apple9_estimate_vir_pressure(const struct agx_apple9_vir_program *program)
       }
 
       if (apple9_identity(ins) && !ins->publication_handoff &&
-          ins->dest < vcount && ins->src[0] < vcount) {
-         canon[ins->dest] = canon[ins->src[0]];
+          ins->dest < vcount && ins->src[0] < vcount)
          continue;
-      }
 
-      for (unsigned s = 0; s < ins->nr_srcs; ++s) {
-         uint32_t v = ins->src[s];
+      const unsigned nr_srcs = agx_apple9_vir_nr_srcs(ins);
+      const struct agx_apple9_block *phi_blk =
+         ins->op == AGX_APPLE9_VIR_PHI ? agx_apple9_instr_block(ins) : NULL;
+      uint32_t phi_dest = AGX_APPLE9_VREG_INVALID;
+      if (phi_blk && ins->dest < vcount) {
+         uint32_t t = canon[ins->dest];
+         if (!program->publication[t])
+            phi_dest = t;
+      }
+      for (unsigned s = 0; s < nr_srcs; ++s) {
+         unsigned use_pos = i;
+         if (phi_blk && phi_blk->cfg_active && s < phi_blk->num_cfg_preds) {
+            const struct agx_apple9_block *pred = phi_blk->cfg_preds[s];
+            unsigned pred_end = pred->next ? pred->next->start_index : n;
+            if (pred_end > 0)
+               use_pos = pred_end - 1;
+         }
+         uint32_t v = agx_apple9_vir_src(ins, s);
          if (v < vcount) {
             v = canon[v];
             if (!program->publication[v])
-               last_use[v] = MAX2(last_use[v], i);
-         }
-      }
-      if (ins->op == AGX_APPLE9_VIR_PHI_SRC && ins->target < vcount) {
-         uint32_t t = canon[ins->target];
-         if (!program->publication[t]) {
-            def_pos[t] = MIN2(def_pos[t], i);
-            last_use[t] = MAX2(last_use[t], i);
+               last_use[v] = MAX2(last_use[v], use_pos);
+            if (phi_dest != AGX_APPLE9_VREG_INVALID) {
+               def_pos[phi_dest] = MIN2(def_pos[phi_dest], use_pos);
+               last_use[phi_dest] = MAX2(last_use[phi_dest], use_pos);
+            }
          }
       }
       if (ins->dest != AGX_APPLE9_VREG_INVALID) {

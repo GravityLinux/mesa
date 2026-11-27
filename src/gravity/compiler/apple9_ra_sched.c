@@ -869,8 +869,7 @@ is_pinned_entry(const struct agx_apple9_vir_instr *ins)
 static inline bool
 is_pinned_tail(const struct agx_apple9_vir_instr *ins)
 {
-   return apple9_ra_after_logical_end(ins) ||
-          ins->op == AGX_APPLE9_VIR_PHI_SRC;
+   return apple9_ra_after_logical_end(ins);
 }
 
 static struct vir_pressure_delta
@@ -1959,7 +1958,6 @@ apple9_ra_remat_cross_block(struct agx_apple9_vir_program *p,
          }
          bool bad_user = (!active ||
                           I->op == AGX_APPLE9_VIR_SPLIT ||
-                          I->op == AGX_APPLE9_VIR_PHI_SRC ||
                           I->op == AGX_APPLE9_VIR_ABI_RETURN ||
                           is_pinned_entry(I));
          const unsigned nr_srcs = agx_apple9_vir_nr_srcs(I);
@@ -2134,8 +2132,6 @@ apple9_ra_remat_cross_block(struct agx_apple9_vir_program *p,
                *imm_copy = *s0_imm;
                imm_copy->dest = new_imm_v;
                imm_copy->dest_components = 1;
-               imm_copy->phi_block = NULL;
-               imm_copy->phi_edge = NULL;
                imm_copy->phi_srcs = NULL;
                imm_copy->phi_src_count = 0;
                imm_copy->completion_consumer = NULL;
@@ -2171,8 +2167,6 @@ apple9_ra_remat_cross_block(struct agx_apple9_vir_program *p,
             *copy = *orig;
             copy->dest = new_v;
             copy->dest_components = 1;
-            copy->phi_block = NULL;
-            copy->phi_edge = NULL;
             copy->phi_srcs = NULL;
             copy->phi_src_count = 0;
             copy->completion_consumer = NULL;
@@ -2298,7 +2292,7 @@ apple9_ra_pressure_schedule_opts(struct agx_apple9_vir_program *p,
       /* Partition block into:
        *   [entry: leading VIR_PHI / VIR_ENTRY_REG / opening mask-restore ops]
        *   [body:  schedulable instructions]
-       *   [tail:  trailing after_logical_end / VIR_PHI_SRC ops]
+       *   [tail:  trailing after_logical_end ops]
        * Scan the tail backwards from block end so opening EXEC_MASK_ELSE /
        * EXEC_MASK_POP / LOOP_MASK_POP or mid-block control barriers never
        * truncate the schedulable body. */

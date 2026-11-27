@@ -3448,76 +3448,6 @@ TEST(Apple9Vir, AllLogicDirectlyConsumePendingLoadGroups)
    }
 }
 
-TEST(Apple9Vir, ParallelPhiAssignmentsPreserveAllSourcesAfterAllocation)
-{
-   /* Every four-source assignment: chains, fanout, self copies, swaps,
-    * disjoint cycles, and three/four-way rotations. Check allocated register
-    * execution against simultaneous assignment, including arbitrary bit patterns. */
-   const uint32_t initial[] = {0xdeadbeef, 0xbf800000, 0x7fc12345, 0x80000000};
-   for (unsigned pattern = 0; pattern < 256; ++pattern) {
-      SCOPED_TRACE(pattern);
-      agx_apple9_vir_program program;
-      agx_apple9_vir_init(&program);
-      uint32_t values[4];
-      for (unsigned i = 0; i < 4; ++i)
-         values[i] = agx_apple9_vir_emit_phi(&program, nullptr);
-      agx_apple9_vir_copy copies[4];
-      for (unsigned i = 0; i < 4; ++i)
-         copies[i] = {values[i], values[(pattern >> (2 * i)) & 3]};
-      ASSERT_TRUE(agx_apple9_vir_emit_phi_edge(&program, copies, 4));
-      program.output = agx_apple9_vir_emit_collect(&program, values, 4);
-      const char *reason = nullptr;
-      ASSERT_TRUE(agx_apple9_assign_vir_scoreboard_slots(&program, &reason))
-         << (reason ? reason : "");
-      program.phys = static_cast<uint8_t *>(malloc(program.value_count));
-      ASSERT_NE(program.phys, nullptr);
-      program.phys_capacity = program.value_count;
-      for (unsigned v = 0; v < program.value_count; ++v)
-         program.phys[v] = 16 + v;
-
-      uint32_t registers[64] = {};
-      for (unsigned i = 0; i < 4; ++i)
-         registers[program.phys[values[i]]] = initial[i];
-      bool checked = false;
-      for (unsigned i = 0; i < program.instruction_count; ++i) {
-         const auto &ins = *program.instructions[i];
-         switch (ins.op) {
-         case AGX_APPLE9_VIR_PHI:
-            break;
-         case AGX_APPLE9_VIR_IOR:
-            registers[program.phys[ins.dest]] =
-               registers[program.phys[ins.src[0]]] |
-               registers[program.phys[ins.src[1]]];
-            break;
-         case AGX_APPLE9_VIR_PHI_SRC:
-            ASSERT_TRUE(agx_apple9_resolve_phi_edge(&program, &ins,
-               [](void *data, bool swap, unsigned dest, unsigned source) {
-                  auto *registers = static_cast<uint32_t *>(data);
-                  if (swap) {
-                     uint32_t old = registers[dest];
-                     registers[dest] = registers[source];
-                     registers[source] = old;
-                  } else {
-                     registers[dest] = registers[source];
-                  }
-                  return true;
-               }, registers));
-            break;
-         case AGX_APPLE9_VIR_COLLECT:
-            for (unsigned c = 0; c < 4; ++c)
-               EXPECT_EQ(registers[program.phys[values[c]]],
-                         initial[(pattern >> (2 * c)) & 3]);
-            checked = true;
-            break;
-         default:
-            FAIL() << "Unexpected opcode " << unsigned(ins.op);
-         }
-      }
-      EXPECT_TRUE(checked);
-      agx_apple9_vir_finish(&program);
-   }
-}
-
 TEST(Apple9Vir, LogicNormalizesSinglePendingSourceIntoSourceA)
 {
    for (auto op :
@@ -13376,17 +13306,19 @@ TEST(Apple9CompletionArms, IfElseAlternativesShareASlot)
    agx_apple9_block_begin(&p, blocks[0]);
    auto zero = agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_IMM,
       AGX_APPLE9_ENC_MOV_IMM32, nullptr, 0, 0);
-   auto merged = agx_apple9_vir_emit_phi(&p, blocks[3]);
+   auto *merged_phi = agx_apple9_vir_emit_phi_instr(&p, blocks[3], 2);
+   ASSERT_NE(merged_phi, nullptr);
+   auto merged = merged_phi->dest;
    ASSERT_TRUE(agx_apple9_vir_emit_side_effect(&p, AGX_APPLE9_VIR_EXEC_MASK_PUSH,
       AGX_APPLE9_ENC_EXEC_MASK_PUSH, nullptr, 0, AGX_APPLE9_EXEC_MASK_PREDICATE(0)));
    agx_apple9_block_begin(&p, blocks[1]);
    auto a = agx_apple9_vir_emit_device_load(&p, 0, zero, &contract);
-   ASSERT_TRUE(agx_apple9_vir_emit_phi_source(&p, merged, a));
+   *agx_apple9_vir_src_ptr(merged_phi, 0) = a;
    ASSERT_TRUE(agx_apple9_vir_emit_side_effect(&p, AGX_APPLE9_VIR_EXEC_MASK_ELSE,
       AGX_APPLE9_ENC_EXEC_MASK_ELSE, nullptr, 0, 0));
    agx_apple9_block_begin(&p, blocks[2]);
    auto c = agx_apple9_vir_emit_device_load(&p, 1, zero, &contract);
-   ASSERT_TRUE(agx_apple9_vir_emit_phi_source(&p, merged, c));
+   *agx_apple9_vir_src_ptr(merged_phi, 1) = c;
    ASSERT_TRUE(agx_apple9_vir_emit_side_effect(&p, AGX_APPLE9_VIR_EXEC_MASK_POP,
       AGX_APPLE9_ENC_EXEC_MASK_POP, nullptr, 0, 0));
    agx_apple9_block_begin(&p, blocks[3]);
@@ -13395,7 +13327,6 @@ TEST(Apple9CompletionArms, IfElseAlternativesShareASlot)
       AGX_APPLE9_ENC_INT_ADD_EXTENDED, sum, 2, 0);
    ASSERT_TRUE(agx_apple9_vir_emit_side_effect(&p, AGX_APPLE9_VIR_STORE_UNIFORM,
       AGX_APPLE9_ENC_STORE_UNIFORM, &s, 1, 0));
-   agx_apple9_place_phis(&p);
    const char *reason = nullptr;
    ASSERT_TRUE(agx_apple9_allocate_shared(&p, b.shader, &reason)) << reason;
    unsigned slots[2] = {}, loads = 0, waits = 0, folded = 0;
@@ -13441,24 +13372,25 @@ TEST(Apple9CompletionArms, ElseAluWriteOverPendingThenLoadWaits)
    agx_apple9_block_begin(&p, blocks[0]);
    auto zero = agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_IMM,
       AGX_APPLE9_ENC_MOV_IMM32, nullptr, 0, 0);
-   auto merged = agx_apple9_vir_emit_phi(&p, blocks[3]);
+   auto *merged_phi = agx_apple9_vir_emit_phi_instr(&p, blocks[3], 2);
+   ASSERT_NE(merged_phi, nullptr);
+   auto merged = merged_phi->dest;
    ASSERT_TRUE(agx_apple9_vir_emit_side_effect(&p, AGX_APPLE9_VIR_EXEC_MASK_PUSH,
       AGX_APPLE9_ENC_EXEC_MASK_PUSH, nullptr, 0, AGX_APPLE9_EXEC_MASK_PREDICATE(0)));
    agx_apple9_block_begin(&p, blocks[1]);
    auto a = agx_apple9_vir_emit_device_load(&p, 0, zero, &contract);
-   ASSERT_TRUE(agx_apple9_vir_emit_phi_source(&p, merged, a));
+   *agx_apple9_vir_src_ptr(merged_phi, 0) = a;
    ASSERT_TRUE(agx_apple9_vir_emit_side_effect(&p, AGX_APPLE9_VIR_EXEC_MASK_ELSE,
       AGX_APPLE9_ENC_EXEC_MASK_ELSE, nullptr, 0, 0));
    agx_apple9_block_begin(&p, blocks[2]);
    auto c = agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_IMM,
       AGX_APPLE9_ENC_MOV_IMM32, nullptr, 0, 0x1234);
-   ASSERT_TRUE(agx_apple9_vir_emit_phi_source(&p, merged, c));
+   *agx_apple9_vir_src_ptr(merged_phi, 1) = c;
    ASSERT_TRUE(agx_apple9_vir_emit_side_effect(&p, AGX_APPLE9_VIR_EXEC_MASK_POP,
       AGX_APPLE9_ENC_EXEC_MASK_POP, nullptr, 0, 0));
    agx_apple9_block_begin(&p, blocks[3]);
    ASSERT_TRUE(agx_apple9_vir_emit_side_effect(&p, AGX_APPLE9_VIR_STORE_UNIFORM,
       AGX_APPLE9_ENC_STORE_UNIFORM, &merged, 1, 0));
-   agx_apple9_place_phis(&p);
    const char *reason = nullptr;
    ASSERT_TRUE(agx_apple9_allocate_shared(&p, b.shader, &reason)) << reason;
    unsigned load_reg = ~0u, slot = 0;
@@ -19031,9 +18963,6 @@ TEST(Apple9Vir, CanonicalVariableArityPhiInlineAndSideband)
    b_dead->nir = &n_dead;
    n_dead.successors[0] = &n_merge;
 
-   uint32_t phi_v = agx_apple9_vir_emit_phi(&program, b_merge);
-   ASSERT_NE(phi_v, AGX_APPLE9_VREG_INVALID);
-
    uint32_t leaf_val[16] = {};
    for (unsigned i = 1; i < 15; ++i)
       agx_apple9_block_begin(&program, b_tree[i]);
@@ -19043,33 +18972,31 @@ TEST(Apple9Vir, CanonicalVariableArityPhiInlineAndSideband)
                                         AGX_APPLE9_ENC_MOV_IMM32, nullptr, 0,
                                         100u + k);
       ASSERT_NE(leaf_val[k], AGX_APPLE9_VREG_INVALID);
-      /* Intentionally leave leaf 15 without a PHI_SRC to exercise undef. */
-      if (k < 15) {
-         ASSERT_TRUE(agx_apple9_vir_emit_phi_source(&program, phi_v, leaf_val[k]));
-      }
    }
 
-   /* Unreachable block with a PHI_SRC targeting phi_v must be dropped cleanly. */
+   /* Unreachable block must be pruned by logical CFG construction. */
    agx_apple9_block_begin(&program, b_dead);
    uint32_t dead_v = agx_apple9_vir_emit(&program, AGX_APPLE9_VIR_IMM,
                                          AGX_APPLE9_ENC_MOV_IMM32, nullptr, 0,
                                          999u);
-   ASSERT_TRUE(agx_apple9_vir_emit_phi_source(&program, phi_v, dead_v));
+   ASSERT_NE(dead_v, AGX_APPLE9_VREG_INVALID);
 
    agx_apple9_block_begin(&program, b_merge);
-   ASSERT_TRUE(agx_apple9_vir_canonicalize_phis(&program));
+   ASSERT_TRUE(agx_apple9_vir_build_logical_cfg(&program));
 
    EXPECT_EQ(b_merge->num_cfg_preds, 16u);
    EXPECT_FALSE(b_dead->cfg_active);
 
-   /* Zero VIR_PHI_SRC instructions remain. */
-   agx_apple9_vir_instr *phi = nullptr;
-   for (unsigned i = 0; i < program.instruction_count; ++i) {
-      EXPECT_NE(program.instructions[i]->op, AGX_APPLE9_VIR_PHI_SRC);
-      if (program.instructions[i]->op == AGX_APPLE9_VIR_PHI)
-         phi = program.instructions[i];
-   }
+   agx_apple9_vir_instr *phi =
+      agx_apple9_vir_emit_phi_instr(&program, b_merge, b_merge->num_cfg_preds);
    ASSERT_NE(phi, nullptr);
+   /* Intentionally leave leaf 15 unset (AGX_APPLE9_VREG_INVALID) to exercise undef. */
+   for (unsigned k = 0; k < 15; ++k) {
+      unsigned pred_idx = agx_apple9_block_pred_index(b_merge, b_tree[15 + k]);
+      ASSERT_NE(pred_idx, UINT_MAX);
+      *agx_apple9_vir_src_ptr(phi, pred_idx) = leaf_val[k];
+   }
+   agx_apple9_vir_ensure_indexed(&program);
    EXPECT_EQ(agx_apple9_instr_block(phi), b_merge);
    EXPECT_NE(phi->phi_srcs, nullptr);
    EXPECT_EQ(phi->phi_src_count, 16u);
@@ -19120,11 +19047,6 @@ TEST(Apple9Vir, CanonicalVariableArityPhiInlineAndSideband)
    EXPECT_EQ(u0_new->instruction, phi);
    EXPECT_EQ(u0_new->source, undef_slot);
 
-   /* Canonicalizing a second time must preserve existing canonical phi srcs. */
-   ASSERT_TRUE(agx_apple9_vir_canonicalize_phis(&program));
-   EXPECT_EQ(agx_apple9_vir_nr_srcs(phi), 16u);
-   EXPECT_EQ(agx_apple9_vir_src(phi, undef_slot), leaf_val[0]);
-
    /* Clone and key must deep-copy and hash sideband phi_srcs. */
    agx_apple9_vir_program copy;
    ASSERT_TRUE(agx_apple9_vir_clone(&copy, &program));
@@ -19170,83 +19092,6 @@ TEST(Apple9Vir, CanonicalVariableArityPhiInlineAndSideband)
    util_dynarray_fini(&key_b);
    util_dynarray_fini(&key_c);
    agx_apple9_vir_finish(&copy);
-   agx_apple9_vir_finish(&program);
-}
-
-TEST(Apple9Vir, ResolvePhiEdgeNativeCycleTreeAndErrors)
-{
-   agx_apple9_vir_program program;
-   agx_apple9_vir_init(&program);
-
-   /* 5-register cycle (r0<-r1, r1<-r2, r2<-r3, r3<-r4, r4<-r0),
-    * hanging tree (r5<-r0, r6<-r5), and self-copy (r7<-r7). */
-   uint32_t src_v[8], dst_v[8];
-   for (unsigned i = 0; i < 8; ++i) {
-      src_v[i] = agx_apple9_vir_input(&program, i);
-      dst_v[i] = agx_apple9_vir_emit_phi(&program, nullptr);
-   }
-   const unsigned map[8] = {1, 2, 3, 4, 0, 0, 5, 7};
-   agx_apple9_vir_copy copies[8];
-   for (unsigned i = 0; i < 8; ++i)
-      copies[i] = {dst_v[i], src_v[map[i]]};
-   ASSERT_TRUE(agx_apple9_vir_emit_phi_edge(&program, copies, 8));
-   agx_apple9_vir_instr *edge = program.instructions[program.instruction_count - 1];
-
-   program.phys = static_cast<uint8_t *>(calloc(program.value_count, 1));
-   program.phys_capacity = program.value_count;
-   for (unsigned i = 0; i < 8; ++i) {
-      program.phys[src_v[i]] = i;
-      program.phys[dst_v[i]] = i;
-   }
-
-   struct {
-      uint32_t regs[AGX_APPLE9_GPR_COUNT];
-      unsigned movs;
-      unsigned swaps;
-   } state = {};
-   for (unsigned i = 0; i < 8; ++i)
-      state.regs[i] = 0x100u + i;
-
-   ASSERT_TRUE(agx_apple9_resolve_phi_edge(
-      &program, edge,
-      [](void *data, bool swap, unsigned dest, unsigned source) {
-         auto *s = static_cast<decltype(state) *>(data);
-         if (swap) {
-            uint32_t tmp = s->regs[dest];
-            s->regs[dest] = s->regs[source];
-            s->regs[source] = tmp;
-            ++s->swaps;
-         } else {
-            s->regs[dest] = s->regs[source];
-            ++s->movs;
-         }
-         return true;
-      },
-      &state));
-
-   for (unsigned i = 0; i < 8; ++i)
-      EXPECT_EQ(state.regs[i], 0x100u + map[i]);
-   /* 2 tree moves + 4 swaps for 5-cycle; 0 ops for r7<-r7 self-copy. */
-   EXPECT_EQ(state.movs, 2u);
-   EXPECT_EQ(state.swaps, 4u);
-
-   /* Emit callback failure propagates false. */
-   EXPECT_FALSE(agx_apple9_resolve_phi_edge(
-      &program, edge, [](void *, bool, unsigned, unsigned) { return false; },
-      nullptr));
-
-   /* Duplicate physical destination must fail cleanly. */
-   program.phys[dst_v[1]] = 0;
-   EXPECT_FALSE(agx_apple9_resolve_phi_edge(
-      &program, edge, [](void *, bool, unsigned, unsigned) { return true; },
-      nullptr));
-
-   /* Out-of-range physical GPR must fail cleanly. */
-   program.phys[dst_v[1]] = AGX_APPLE9_GPR_COUNT;
-   EXPECT_FALSE(agx_apple9_resolve_phi_edge(
-      &program, edge, [](void *, bool, unsigned, unsigned) { return true; },
-      nullptr));
-
    agx_apple9_vir_finish(&program);
 }
 
@@ -23539,4 +23384,84 @@ TEST(Apple9Compiler, BcselIandCompareChainAvoidsBoolMaterialization)
    EXPECT_LE(compiled.info.main_size, 84u);
    free(compiled.binary);
    ralloc_free(b.shader);
+}
+
+TEST(Apple9Compiler, UnplacedBlockPhiReindexSafe)
+{
+   /* Emitting canonical VIR_PHIs into an unplaced merge block must keep
+    * program->instruction_count and flat-index rebuilds consistent both before
+    * and after the block is placed with agx_apple9_block_begin(). */
+   struct agx_apple9_vir_program p;
+   agx_apple9_vir_init(&p);
+   struct agx_apple9_block *entry = agx_apple9_block_create(&p);
+   struct agx_apple9_block *merge = agx_apple9_block_create(&p);
+   ASSERT_NE(entry, nullptr);
+   ASSERT_NE(merge, nullptr);
+
+   agx_apple9_block_begin(&p, entry);
+   uint32_t v0 = agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_IMM,
+                                     AGX_APPLE9_ENC_MOV_IMM32, NULL, 0, 1u);
+   ASSERT_NE(v0, AGX_APPLE9_VREG_INVALID);
+
+   struct agx_apple9_vir_instr *phi0 =
+      agx_apple9_vir_emit_phi_instr(&p, merge, 1);
+   struct agx_apple9_vir_instr *phi1 =
+      agx_apple9_vir_emit_phi_instr(&p, merge, 1);
+   ASSERT_NE(phi0, nullptr);
+   ASSERT_NE(phi1, nullptr);
+   EXPECT_EQ(p.instruction_count, 1u);
+   EXPECT_EQ(p.unplaced_instruction_count, 2u);
+
+   /* Removing an instruction from an unplaced block must adjust only
+    * unplaced_instruction_count and keep flat indexing valid. */
+   agx_apple9_vir_remove(&p, phi1);
+   EXPECT_EQ(p.instruction_count, 1u);
+   EXPECT_EQ(p.unplaced_instruction_count, 1u);
+
+   agx_apple9_vir_reindex(&p);
+   EXPECT_EQ(p.instruction_count, 1u);
+   EXPECT_EQ(p.instructions[0]->dest, v0);
+
+   /* Cloning while an unplaced block holds instructions must reserve capacity
+    * for placed + unplaced instructions so subsequent appends and placement
+    * stay in-bounds. */
+   struct agx_apple9_vir_program cloned;
+   agx_apple9_vir_init(&cloned);
+   ASSERT_TRUE(agx_apple9_vir_clone(&cloned, &p));
+   EXPECT_EQ(cloned.instruction_count, 1u);
+   EXPECT_EQ(cloned.unplaced_instruction_count, 1u);
+   EXPECT_GE(cloned.instruction_capacity, 2u);
+   struct agx_apple9_block *cloned_merge = nullptr;
+   for (struct agx_apple9_block *b = cloned.allocated_blocks; b;
+        b = b->allocated_next) {
+      if (!b->placed)
+         cloned_merge = b;
+   }
+   ASSERT_NE(cloned_merge, nullptr);
+   uint32_t v1 = agx_apple9_vir_emit(&cloned, AGX_APPLE9_VIR_IMM,
+                                     AGX_APPLE9_ENC_MOV_IMM32, NULL, 0, 2u);
+   ASSERT_NE(v1, AGX_APPLE9_VREG_INVALID);
+   agx_apple9_block_begin(&cloned, cloned_merge);
+   EXPECT_EQ(cloned.instruction_count, 3u);
+   EXPECT_EQ(cloned.unplaced_instruction_count, 0u);
+   agx_apple9_vir_ensure_indexed(&cloned);
+   EXPECT_EQ(cloned.instructions[0]->dest, v0);
+   EXPECT_EQ(cloned.instructions[1]->dest, v1);
+   EXPECT_EQ(cloned.instructions[2]->op, AGX_APPLE9_VIR_PHI);
+   agx_apple9_vir_finish(&cloned);
+
+   /* Placing a pre-populated block must invalidate cached use analysis so
+    * queries see the newly placed phi definition without a manual reindex. */
+   EXPECT_EQ(agx_apple9_definition(&p, v0), p.instructions[0]);
+   EXPECT_EQ(agx_apple9_definition(&p, phi0->dest), nullptr);
+
+   agx_apple9_block_begin(&p, merge);
+   EXPECT_EQ(p.instruction_count, 2u);
+   EXPECT_EQ(p.unplaced_instruction_count, 0u);
+   EXPECT_EQ(agx_apple9_definition(&p, phi0->dest), phi0);
+   agx_apple9_vir_ensure_indexed(&p);
+   EXPECT_EQ(p.instructions[0]->dest, v0);
+   EXPECT_EQ(p.instructions[1], phi0);
+
+   agx_apple9_vir_finish(&p);
 }

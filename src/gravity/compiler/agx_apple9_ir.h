@@ -150,7 +150,6 @@ enum agx_apple9_vir_opcode {
    AGX_APPLE9_VIR_MOV,
    AGX_APPLE9_VIR_SWAP,
    AGX_APPLE9_VIR_PHI,
-   AGX_APPLE9_VIR_PHI_SRC,
    AGX_APPLE9_VIR_PREDICATE_COMPARE,
    AGX_APPLE9_VIR_EXEC_MASK_PUSH,
    AGX_APPLE9_VIR_EXEC_MASK_ELSE,
@@ -591,9 +590,6 @@ struct agx_apple9_vir_instr {
     * SPILL_LOAD/SPILL_STORE and indexed PRIVATE_LOAD/PRIVATE_STORE >= 1024/2048
     * words, where `immediate` is the exact scratch word). */
    bool spill_access;
-   /* Phi declaration and incoming edge uses remain SSA until packing. */
-   struct agx_apple9_block *phi_block;
-   struct agx_apple9_vir_instr *phi_edge;
    /* Sideband source array for canonical variable-arity VIR_PHI with more than
     * AGX_APPLE9_MAX_VIR_SRCS predecessors. When non-NULL, holds `phi_src_count`
     * SSA values indexed by logical predecessor index; otherwise inline
@@ -804,6 +800,7 @@ struct agx_apple9_vir_program {
     * must be refreshed via agx_apple9_vir_ensure_indexed() before indexed use. */
    bool index_dirty;
    unsigned instruction_count;
+   unsigned unplaced_instruction_count;
    unsigned instruction_capacity;
    unsigned num_cfg_blocks;
    unsigned value_count;
@@ -1279,39 +1276,21 @@ uint32_t agx_apple9_vir_emit_mov(struct agx_apple9_vir_program *program,
 bool agx_apple9_vir_emit_swap(struct agx_apple9_vir_program *program,
                               uint32_t a, uint32_t b);
 #endif
-void agx_apple9_place_phis(struct agx_apple9_vir_program *program);
-#ifdef APPLE9_RA_VALIDATE
-/* Native 32-bit GPR parallel-copy scheduler (decoupled from agx_context). */
-bool agx_apple9_resolve_phi_edge(const struct agx_apple9_vir_program *program,
-   const struct agx_apple9_vir_instr *edge,
-   bool (*emit)(void *data, bool swap, unsigned dest, unsigned source), void *data);
-#endif
 
-uint32_t agx_apple9_vir_emit_phi(struct agx_apple9_vir_program *program,
-                                  struct agx_apple9_block *block);
 /* Allocate or resize a canonical VIR_PHI's predecessor operand array. Uses
  * inline src[] for <= AGX_APPLE9_MAX_VIR_SRCS preds and sideband phi_srcs[]
  * above that; initializes all entries to AGX_APPLE9_VREG_INVALID. */
 bool agx_apple9_vir_phi_alloc_srcs(struct agx_apple9_vir_instr *phi,
                                    unsigned num_preds);
+/* Emit a canonical variable-arity VIR_PHI directly into `block` (or
+ * program->current_block when NULL) with `num_preds` source slots. */
+struct agx_apple9_vir_instr *
+agx_apple9_vir_emit_phi_instr(struct agx_apple9_vir_program *program,
+                              struct agx_apple9_block *block,
+                              unsigned num_preds);
 uint32_t agx_apple9_vir_emit_phi_canonical(struct agx_apple9_vir_program *program,
                                            struct agx_apple9_block *block,
                                            unsigned num_preds);
-/* Convert VIR_PHI + VIR_PHI_SRC records into canonical variable-arity VIR_PHI
- * nodes placed at logical block entry, indexed by block->cfg_preds[]. */
-bool agx_apple9_vir_canonicalize_phis_ex(struct agx_apple9_vir_program *program,
-                                         bool *oom_out);
-#ifdef APPLE9_RA_VALIDATE
-bool agx_apple9_vir_canonicalize_phis(struct agx_apple9_vir_program *program);
-bool agx_apple9_vir_emit_phi_source(struct agx_apple9_vir_program *program,
-                                     uint32_t target, uint32_t source);
-#endif
-struct agx_apple9_vir_copy {
-   uint32_t target, source;
-};
-bool agx_apple9_vir_emit_phi_edge(
-   struct agx_apple9_vir_program *program,
-   const struct agx_apple9_vir_copy *copies, unsigned count);
 
 bool
 agx_apple9_vir_set_device_store_address(struct agx_apple9_vir_program *program,

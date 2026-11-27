@@ -1007,7 +1007,11 @@ apple9_compile_dag_once(nir_shader *nir, struct agx_shader_part *out,
                  AGX_APPLE9_ENC_HALT, NULL, 0, 0))
       goto fail;
 
-   agx_apple9_place_phis(&lower.program);
+   if (!apple9_finalize_phis(&lower)) {
+      *reason = lower.reason ? lower.reason
+                             : "failed to finalize Apple9 phis";
+      goto fail;
+   }
    lower.program.fragment_shader = nir->info.stage == MESA_SHADER_FRAGMENT;
 
    if (!agx_apple9_optimize_vir_with_constants(&lower.program, constants)) {
@@ -1037,9 +1041,6 @@ apple9_compile_dag_once(nir_shader *nir, struct agx_shader_part *out,
             fprintf(apple9_log(), "%c%u",
                     lower.program.publication[instruction->dest] ? 'p' : 'r',
                     lower.program.phys[instruction->dest]);
-         if (instruction->op == AGX_APPLE9_VIR_PHI_SRC)
-            fprintf(apple9_log(), " target=r%u",
-                    lower.program.phys[instruction->target]);
          fputs(" src=", apple9_log());
          for (unsigned s = 0; s < instruction->nr_srcs; ++s)
             fprintf(apple9_log(), "%s%c%u", s ? "," : "",
@@ -1388,6 +1389,7 @@ apple9_compile_dag_once(nir_shader *nir, struct agx_shader_part *out,
    free(lower.block_load_count);
    free(lower.nir_blocks);
    free(lower.ssa_to_vreg);
+   util_dynarray_fini(&lower.phi_edges);
    agx_apple9_vir_finish(&lower.program);
    util_dynarray_fini(&loads);
    util_dynarray_fini(&stores);
@@ -1402,6 +1404,7 @@ fail:
    free(lower.block_load_count);
    free(lower.nir_blocks);
    free(lower.ssa_to_vreg);
+   util_dynarray_fini(&lower.phi_edges);
    agx_apple9_vir_finish(&lower.program);
    util_dynarray_fini(&loads);
    util_dynarray_fini(&stores);

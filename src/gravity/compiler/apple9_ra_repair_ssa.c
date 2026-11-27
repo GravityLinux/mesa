@@ -145,17 +145,13 @@ emit_repair_phi(struct repair_ctx *ctx, struct agx_apple9_block *block,
                 uint32_t orig_var, uint32_t *val_out)
 {
    unsigned width = apple9_ra_value_width(ctx->state, orig_var);
-   struct agx_apple9_block *saved = ctx->program->current_block;
-   ctx->program->current_block = block;
-   uint32_t val = agx_apple9_vir_emit_phi_canonical(ctx->program, block,
-                                                    block->num_cfg_preds);
-   ctx->program->current_block = saved;
-   if (val == AGX_APPLE9_VREG_INVALID) {
+   struct agx_apple9_vir_instr *phi =
+      agx_apple9_vir_emit_phi_instr(ctx->program, block, block->num_cfg_preds);
+   if (!phi) {
       ctx->failed = true;
       return NULL;
    }
-
-   struct agx_apple9_vir_instr *phi = agx_apple9_block_last_instr(block);
+   uint32_t val = phi->dest;
 
    if (width > 1) {
       if (!apple9_ra_vir_grow_values(ctx->program, ctx->state, width - 1, NULL)) {

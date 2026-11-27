@@ -261,7 +261,7 @@ TEST_F(Apple9RaAssignTest, StraightLineReuseKilledAndEmit)
 }
 
 /* =========================================================================
- * 2. Diamond CFG with VIR_PHI + VIR_PHI_SRC Canonicalization
+ * 2. Diamond CFG with Canonical VIR_PHI
  * ========================================================================= */
 
 TEST_F(Apple9RaAssignTest, DiamondCfgPhiCanonicalizeAndSimulate)
@@ -283,16 +283,14 @@ TEST_F(Apple9RaAssignTest, DiamondCfgPhiCanonicalizeAndSimulate)
    uint32_t v_right = emit_iadd(base, c2);
 
    agx_apple9_block_begin(&p, merge);
-   uint32_t phi_v = agx_apple9_vir_emit_phi(&p, merge);
+   auto *phi = agx_apple9_vir_emit_phi_instr(&p, merge, 2);
+   ASSERT_NE(phi, nullptr);
+   *agx_apple9_vir_src_ptr(phi, 0) = v_left;
+   *agx_apple9_vir_src_ptr(phi, 1) = v_right;
+   uint32_t phi_v = phi->dest;
    uint32_t out_v = emit_iadd(phi_v, base);
    p.output = out_v;
    emit_halt();
-
-   /* Add legacy VIR_PHI_SRC edges to verify canonicalization. */
-   p.current_block = left;
-   ASSERT_TRUE(agx_apple9_vir_emit_phi_source(&p, phi_v, v_left));
-   p.current_block = right;
-   ASSERT_TRUE(agx_apple9_vir_emit_phi_source(&p, phi_v, v_right));
 
    cfg_init(&p, {entry, left, right, merge});
    cfg_edge(entry, left);
@@ -1083,7 +1081,11 @@ TEST_F(Apple9RaAssignTest, PrecolorAndMoveCoalescingWithImmediateCopyLowering)
    uint32_t r_val = emit_iadd(in0, c20);
 
    agx_apple9_block_begin(&p, merge);
-   uint32_t phi_v = agx_apple9_vir_emit_phi(&p, merge);
+   auto *phi = agx_apple9_vir_emit_phi_instr(&p, merge, 2);
+   ASSERT_NE(phi, nullptr);
+   *agx_apple9_vir_src_ptr(phi, 0) = l_val;
+   *agx_apple9_vir_src_ptr(phi, 1) = r_val;
+   uint32_t phi_v = phi->dest;
    /* Exercise general VIR_MOV coalescing alongside VIR_PHI coalescing. */
    uint32_t phi_mov = agx_apple9_vir_emit_mov(&p, phi_v);
    uint32_t col1 = emit_iadd(phi_mov, c10);
@@ -1098,11 +1100,6 @@ TEST_F(Apple9RaAssignTest, PrecolorAndMoveCoalescingWithImmediateCopyLowering)
    ASSERT_TRUE(agx_apple9_vir_add_abi_output(&p, zero, 12));
    ASSERT_TRUE(agx_apple9_vir_add_abi_output(&p, zero, 13));
    ASSERT_TRUE(agx_apple9_vir_emit_abi_return(&p));
-
-   p.current_block = left;
-   ASSERT_TRUE(agx_apple9_vir_emit_phi_source(&p, phi_v, l_val));
-   p.current_block = right;
-   ASSERT_TRUE(agx_apple9_vir_emit_phi_source(&p, phi_v, r_val));
 
    cfg_init(&p, {entry, left, right, merge});
    cfg_edge(entry, left);
@@ -2045,8 +2042,15 @@ TEST_F(Apple9RaAssignTest, FmaBankColoringPrefersLivePhiWebMemberOverDeadHistory
     * live-owner lookup must skip dead m0_copy/m0 (r0), find live phi_k1 (r1),
     * and place k2 in r6 (bank 0 != bank 1). */
    agx_apple9_block_begin(&p, b2);
-   uint32_t phi_other = agx_apple9_vir_emit_phi(&p, b2);
-   uint32_t phi_k1 = agx_apple9_vir_emit_phi(&p, b2);
+   auto *phi_other_ins = agx_apple9_vir_emit_phi_instr(&p, b2, 2);
+   auto *phi_k1_ins = agx_apple9_vir_emit_phi_instr(&p, b2, 2);
+   ASSERT_TRUE(phi_other_ins && phi_k1_ins);
+   *agx_apple9_vir_src_ptr(phi_other_ins, 0) = live5;
+   *agx_apple9_vir_src_ptr(phi_other_ins, 1) = hold0;
+   *agx_apple9_vir_src_ptr(phi_k1_ins, 0) = m0_copy;
+   *agx_apple9_vir_src_ptr(phi_k1_ins, 1) = m1;
+   uint32_t phi_other = phi_other_ins->dest;
+   uint32_t phi_k1 = phi_k1_ins->dest;
    uint32_t k2 = emit_iadd(s0, live2);
    uint32_t fma_srcs[3] = {s0, phi_k1, k2};
    uint32_t fma = agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_FMA,
@@ -2057,13 +2061,6 @@ TEST_F(Apple9RaAssignTest, FmaBankColoringPrefersLivePhiWebMemberOverDeadHistory
    sum = emit_iadd(sum, live5);
    p.output = sum;
    emit_halt();
-
-   p.current_block = b0;
-   ASSERT_TRUE(agx_apple9_vir_emit_phi_source(&p, phi_other, live5));
-   ASSERT_TRUE(agx_apple9_vir_emit_phi_source(&p, phi_k1, m0_copy));
-   p.current_block = b1;
-   ASSERT_TRUE(agx_apple9_vir_emit_phi_source(&p, phi_other, hold0));
-   ASSERT_TRUE(agx_apple9_vir_emit_phi_source(&p, phi_k1, m1));
 
    cfg_init(&p, {b0, b1, b2});
    b1->loop_header = true;
@@ -2434,8 +2431,8 @@ TEST_F(Apple9RaAssignTest, VirSplitCrossBlockEvictedLanePreservedAcrossPhiCycle)
     * y0@r3, py@r3 <- x_adj@r2) and VIR_SPLIT(tup) as the ONLY use of evicted
     * tup+1 (no synthetic join phi is emitted for tup+1!). */
    agx_apple9_block_begin(&p, b1);
-   uint32_t px = agx_apple9_vir_emit_phi(&p, b1);
-   uint32_t py = agx_apple9_vir_emit_phi(&p, b1);
+   uint32_t px = agx_apple9_vir_emit_phi_canonical(&p, b1, 1);
+   uint32_t py = agx_apple9_vir_emit_phi_canonical(&p, b1, 1);
    uint32_t split = agx_apple9_vir_emit_split(&p, tup, 2);
    ASSERT_NE(split, AGX_APPLE9_VREG_INVALID);
    uint32_t s_sum = emit_iadd(split, split + 1);
@@ -2511,8 +2508,8 @@ TEST_F(Apple9RaAssignTest, DeferredLoopBreakExitEdgeRestoresDivergentLanes)
 
    /* Header: phi idx, phi acc; exit if idx == limit via LOOP_MASK_UPDATE. */
    agx_apple9_block_begin(&p, b_header);
-   uint32_t idx_phi = agx_apple9_vir_emit_phi(&p, b_header);
-   uint32_t acc_phi = agx_apple9_vir_emit_phi(&p, b_header);
+   uint32_t idx_phi = agx_apple9_vir_emit_phi_canonical(&p, b_header, 2);
+   uint32_t acc_phi = agx_apple9_vir_emit_phi_canonical(&p, b_header, 2);
    uint32_t rem = emit_isub(limit, idx_phi);
    /* LOOP_MASK_UPDATE keeps lanes with rem != 0 (exits lanes with idx == limit). */
    uint32_t lmu_srcs[1] = {rem};
@@ -2547,8 +2544,8 @@ TEST_F(Apple9RaAssignTest, DeferredLoopBreakExitEdgeRestoresDivergentLanes)
    /* Post-loop block: exit-edge VIR_PHIs pinned to distinct GPRs so
     * apple9_ra_lower_phi_edge emits explicit exit-edge copies in b_break. */
    agx_apple9_block_begin(&p, b_after);
-   uint32_t exit_acc = agx_apple9_vir_emit_phi(&p, b_after);
-   uint32_t exit_idx = agx_apple9_vir_emit_phi(&p, b_after);
+   uint32_t exit_acc = agx_apple9_vir_emit_phi_canonical(&p, b_after, 1);
+   uint32_t exit_idx = agx_apple9_vir_emit_phi_canonical(&p, b_after, 1);
    p.fixed_phys[exit_acc] = 6;
    p.fixed_phys[exit_idx] = 7;
    uint32_t final_out = emit_iadd(exit_acc, base_val);
@@ -2789,13 +2786,13 @@ TEST_F(Apple9RaAssignTest, SpilledPhiScratchCycleAtRegisterBound)
    uint32_t cnt0 = emit_imm(4u);
 
    agx_apple9_block_begin(&p, b1);
-   uint32_t p_cnt = agx_apple9_vir_emit_phi(&p, b1);
-   uint32_t p_a = agx_apple9_vir_emit_phi(&p, b1);
-   uint32_t p_b = agx_apple9_vir_emit_phi(&p, b1);
-   uint32_t p_c = agx_apple9_vir_emit_phi(&p, b1);
-   uint32_t p_d = agx_apple9_vir_emit_phi(&p, b1);
-   uint32_t p_e = agx_apple9_vir_emit_phi(&p, b1);
-   uint32_t p_f = agx_apple9_vir_emit_phi(&p, b1);
+   uint32_t p_cnt = agx_apple9_vir_emit_phi_canonical(&p, b1, 2);
+   uint32_t p_a = agx_apple9_vir_emit_phi_canonical(&p, b1, 2);
+   uint32_t p_b = agx_apple9_vir_emit_phi_canonical(&p, b1, 2);
+   uint32_t p_c = agx_apple9_vir_emit_phi_canonical(&p, b1, 2);
+   uint32_t p_d = agx_apple9_vir_emit_phi_canonical(&p, b1, 2);
+   uint32_t p_e = agx_apple9_vir_emit_phi_canonical(&p, b1, 2);
+   uint32_t p_f = agx_apple9_vir_emit_phi_canonical(&p, b1, 2);
    ASSERT_TRUE(agx_apple9_vir_emit_side_effect(
       &p, AGX_APPLE9_VIR_JMP_EXEC_NONE, AGX_APPLE9_ENC_JMP_EXEC_NONE,
       nullptr, 0, 0));

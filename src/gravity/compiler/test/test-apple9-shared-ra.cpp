@@ -163,13 +163,16 @@ check_loop_register_pressure()
    }
    agx_apple9_block_begin(&p, blocks[0]);
    uint32_t initial[count], phi[count], expected[count];
+   agx_apple9_vir_instr *phi_ins[count];
    for (unsigned i = 0; i < count; ++i) {
       expected[i] = (i * 0x9e3779b9u) ^ 0xa511e9b3u;
       initial[i] =
          agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_IMM, AGX_APPLE9_ENC_MOV_IMM32,
                              nullptr, 0, expected[i]);
-      phi[i] = agx_apple9_vir_emit_phi(&p, blocks[1]);
-      ASSERT_TRUE(agx_apple9_vir_emit_phi_source(&p, phi[i], initial[i]));
+      phi_ins[i] = agx_apple9_vir_emit_phi_instr(&p, blocks[1], 2);
+      ASSERT_NE(phi_ins[i], nullptr);
+      phi[i] = phi_ins[i]->dest;
+      *agx_apple9_vir_src_ptr(phi_ins[i], 0) = initial[i];
    }
    agx_apple9_block_begin(&p, blocks[1]);
    agx_apple9_block_begin(&p, blocks[2]);
@@ -177,7 +180,7 @@ check_loop_register_pressure()
       uint32_t src[] = {phi[i], phi[(i + 1) % count]};
       uint32_t next = agx_apple9_vir_emit(
          &p, AGX_APPLE9_VIR_IADD, AGX_APPLE9_ENC_INT_ADD_EXTENDED, src, 2, 0);
-      ASSERT_TRUE(agx_apple9_vir_emit_phi_source(&p, phi[i], next));
+      *agx_apple9_vir_src_ptr(phi_ins[i], 1) = next;
    }
    agx_apple9_block_begin(&p, blocks[3]);
    uint32_t hash = phi[0];
@@ -191,7 +194,6 @@ check_loop_register_pressure()
    uint32_t index = agx_apple9_vir_emit(
       &p, AGX_APPLE9_VIR_IMM, AGX_APPLE9_ENC_MOV_IMM32, nullptr, 0, 0);
    ASSERT_TRUE(agx_apple9_vir_emit_device_store(&p, 0, index, &hash, 1, 32));
-   agx_apple9_place_phis(&p);
    const char *reason = nullptr;
    ASSERT_TRUE(agx_apple9_assign_vir_scoreboard_slots(&p, &reason)) << reason;
    if (force_spill) {

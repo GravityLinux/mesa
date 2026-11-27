@@ -192,6 +192,17 @@ agx_apple9_block_begin(struct agx_apple9_vir_program *program,
    assert(block && block->program == program && !block->placed);
    block->placed = true;
    block->prev = program->last_block;
+   unsigned pre_count = 0;
+   list_for_each_entry(struct apple9_instruction_node, node,
+                       &block->instructions, link)
+      ++pre_count;
+   if (pre_count) {
+      assert(program->unplaced_instruction_count >= pre_count);
+      program->unplaced_instruction_count -= pre_count;
+      program->instruction_count += pre_count;
+      agx_apple9_invalidate_uses(program);
+      program->index_dirty = true;
+   }
    if (!program->index_dirty) {
       block->index = program->last_block ? program->last_block->index + 1 : 0;
       block->start_index = program->instruction_count;
@@ -431,6 +442,27 @@ agx_apple9_vir_reindex(struct agx_apple9_vir_program *program)
    apple9_vir_refresh_index(program);
 }
 
+static void
+apple9_vir_rebind_block(struct agx_apple9_vir_program *program,
+                        struct apple9_instruction_node *node,
+                        struct agx_apple9_block *dest)
+{
+   assert(dest && dest->program == program && node->block &&
+          node->block->program == program);
+   if (node->block->placed != dest->placed) {
+      if (dest->placed) {
+         assert(program->unplaced_instruction_count > 0);
+         --program->unplaced_instruction_count;
+         ++program->instruction_count;
+      } else {
+         assert(program->instruction_count > 0);
+         --program->instruction_count;
+         ++program->unplaced_instruction_count;
+      }
+   }
+   node->block = dest;
+}
+
 void
 agx_apple9_vir_move_before(struct agx_apple9_vir_program *program,
                    struct agx_apple9_vir_instr *instr,
@@ -438,10 +470,9 @@ agx_apple9_vir_move_before(struct agx_apple9_vir_program *program,
 {
    struct apple9_instruction_node *node = apple9_node(instr);
    struct apple9_instruction_node *next = apple9_node(before);
+   apple9_vir_rebind_block(program, node, next->block);
    list_del(&node->link);
    list_addtail(&node->link, &next->link);
-   assert(next->block->program == program && node->block->program == program);
-   node->block = next->block;
    agx_apple9_invalidate_uses(program);
    program->index_dirty = true;
 }
@@ -453,10 +484,9 @@ agx_apple9_vir_move_after(struct agx_apple9_vir_program *program,
 {
    struct apple9_instruction_node *node = apple9_node(instr);
    struct apple9_instruction_node *previous = apple9_node(after);
+   apple9_vir_rebind_block(program, node, previous->block);
    list_del(&node->link);
    list_add(&node->link, &previous->link);
-   assert(previous->block->program == program && node->block->program == program);
-   node->block = previous->block;
    agx_apple9_invalidate_uses(program);
    program->index_dirty = true;
 }
@@ -467,10 +497,9 @@ agx_apple9_vir_move_to_block_start(struct agx_apple9_vir_program *program,
                                    struct agx_apple9_block *block)
 {
    struct apple9_instruction_node *node = apple9_node(instr);
-   assert(block && block->program == program && node->block->program == program);
+   apple9_vir_rebind_block(program, node, block);
    list_del(&node->link);
    list_add(&node->link, &block->instructions);
-   node->block = block;
    agx_apple9_invalidate_uses(program);
    program->index_dirty = true;
 }
@@ -481,10 +510,9 @@ agx_apple9_vir_move_to_block_end(struct agx_apple9_vir_program *program,
                                  struct agx_apple9_block *block)
 {
    struct apple9_instruction_node *node = apple9_node(instr);
-   assert(block && block->program == program && node->block->program == program);
+   apple9_vir_rebind_block(program, node, block);
    list_del(&node->link);
    list_addtail(&node->link, &block->instructions);
-   node->block = block;
    agx_apple9_invalidate_uses(program);
    program->index_dirty = true;
 }
@@ -504,15 +532,25 @@ agx_apple9_vir_remove_many(struct agx_apple9_vir_program *program,
 {
    if (!count)
       return;
+   unsigned placed_removed = 0, unplaced_removed = 0;
    for (unsigned i = 0; i < count; ++i) {
       struct apple9_instruction_node *node = apple9_node(instrs[i]);
+      if (node->block && node->block->placed)
+         ++placed_removed;
+      else
+         ++unplaced_removed;
       list_del(&node->link);
       free(node->instruction.phi_srcs);
       free(node);
    }
-   program->instruction_count -= count;
-   agx_apple9_invalidate_uses(program);
-   program->index_dirty = true;
+   assert(program->instruction_count >= placed_removed);
+   assert(program->unplaced_instruction_count >= unplaced_removed);
+   program->instruction_count -= placed_removed;
+   program->unplaced_instruction_count -= unplaced_removed;
+   if (placed_removed) {
+      agx_apple9_invalidate_uses(program);
+      program->index_dirty = true;
+   }
 }
 
 void
@@ -675,19 +713,20 @@ agx_apple9_vir_clone(struct agx_apple9_vir_program *dst,
    if (!ok)
       goto done;
 
-   dst->instructions = malloc(MAX2(src->instruction_count, 1) * sizeof(*dst->instructions));
+   const unsigned total_instrs =
+      src->instruction_count + src->unplaced_instruction_count;
+   const unsigned instr_cap = MAX2(total_instrs, 1u);
+   dst->instructions = malloc(instr_cap * sizeof(*dst->instructions));
    if (!dst->instructions) {
       ok = false;
       goto done;
    }
-   dst->instruction_capacity = MAX2(src->instruction_count, 1);
+   dst->instruction_capacity = instr_cap;
    for (unsigned i = 0; i < nr_blocks; ++i) {
       list_for_each_entry(struct apple9_instruction_node, node,
                           &((struct agx_apple9_block *)MAP(order[i]))->instructions, link) {
          struct agx_apple9_vir_instr *I = &node->instruction;
          I->branch_target = MAP(I->branch_target);
-         I->phi_block = MAP(I->phi_block);
-         I->phi_edge = MAP(I->phi_edge);
          I->completion_consumer = MAP(I->completion_consumer);
       }
    }
@@ -775,13 +814,22 @@ struct agx_apple9_vir_instr *
 agx_apple9_vir_append_instruction(struct agx_apple9_vir_program *program)
 {
    agx_apple9_invalidate_uses(program);
-   if (program->instruction_count == program->instruction_capacity) {
+   const unsigned total_instructions =
+      program->instruction_count + program->unplaced_instruction_count;
+   if (total_instructions >= program->instruction_capacity) {
       if (program->instruction_capacity > UINT32_MAX / 2) {
          program->oom = true;
          return NULL;
       }
       unsigned capacity =
          program->instruction_capacity ? program->instruction_capacity * 2 : 16;
+      while (capacity <= total_instructions) {
+         if (capacity > UINT32_MAX / 2) {
+            program->oom = true;
+            return NULL;
+         }
+         capacity *= 2;
+      }
       void *resized = realloc(program->instructions,
                               capacity * sizeof(*program->instructions));
       if (resized == NULL) {
@@ -807,6 +855,10 @@ agx_apple9_vir_append_instruction(struct agx_apple9_vir_program *program)
    }
    node->block = program->current_block;
    list_addtail(&node->link, &node->block->instructions);
+   if (!node->block->placed) {
+      ++program->unplaced_instruction_count;
+      return &node->instruction;
+   }
    if (node->block != program->last_block || program->index_dirty) {
       program->index_dirty = true;
    } else {
@@ -914,8 +966,7 @@ agx_apple9_layout_object_calls(struct agx_apple9_vir_program *p,
          break;
       default:
          if (call && (I->branch_target || I->op == AGX_APPLE9_VIR_HALT ||
-                      I->op == AGX_APPLE9_VIR_PHI ||
-                      I->op == AGX_APPLE9_VIR_PHI_SRC))
+                      I->op == AGX_APPLE9_VIR_PHI))
             goto invalid;
          break;
       }
@@ -1408,20 +1459,6 @@ agx_apple9_vir_emit_collect(struct agx_apple9_vir_program *program,
                    components, src, components, 0);
 }
 
-uint32_t
-agx_apple9_vir_emit_phi(struct agx_apple9_vir_program *program,
-                        struct agx_apple9_block *block)
-{
-   if (!program || (block && block->program != program))
-      return AGX_APPLE9_VREG_INVALID;
-   struct agx_apple9_vir_instr *ins = a9_emit_raw(
-      program, AGX_APPLE9_VIR_PHI, AGX_APPLE9_ENC_PSEUDO, 1, NULL, 0, 0);
-   if (!ins)
-      return AGX_APPLE9_VREG_INVALID;
-   ins->phi_block = block ? block : program->current_block;
-   return ins->dest;
-}
-
 bool
 agx_apple9_vir_phi_alloc_srcs(struct agx_apple9_vir_instr *phi,
                               unsigned num_preds)
@@ -1450,176 +1487,40 @@ agx_apple9_vir_phi_alloc_srcs(struct agx_apple9_vir_instr *phi,
    return true;
 }
 
+struct agx_apple9_vir_instr *
+agx_apple9_vir_emit_phi_instr(struct agx_apple9_vir_program *program,
+                              struct agx_apple9_block *block,
+                              unsigned num_preds)
+{
+   if (!program || (block && block->program != program))
+      return NULL;
+
+   struct agx_apple9_block *saved = program->current_block;
+   if (block)
+      program->current_block = block;
+   struct agx_apple9_vir_instr *phi = a9_emit_raw(
+      program, AGX_APPLE9_VIR_PHI, AGX_APPLE9_ENC_PSEUDO, 1, NULL, 0, 0);
+   if (block)
+      program->current_block = saved;
+   if (!phi)
+      return NULL;
+
+   if (!agx_apple9_vir_phi_alloc_srcs(phi, num_preds)) {
+      agx_apple9_vir_remove(program, phi);
+      program->oom = true;
+      return NULL;
+   }
+   return phi;
+}
+
 uint32_t
 agx_apple9_vir_emit_phi_canonical(struct agx_apple9_vir_program *program,
                                   struct agx_apple9_block *block,
                                   unsigned num_preds)
 {
-   uint32_t value = agx_apple9_vir_emit_phi(program, block);
-   if (value == AGX_APPLE9_VREG_INVALID)
-      return AGX_APPLE9_VREG_INVALID;
    struct agx_apple9_vir_instr *phi =
-      agx_apple9_block_last_instr(program->current_block);
-   if (!agx_apple9_vir_phi_alloc_srcs(phi, num_preds)) {
-      agx_apple9_vir_remove(program, phi);
-      program->oom = true;
-      return AGX_APPLE9_VREG_INVALID;
-   }
-   return value;
-}
-
-bool
-agx_apple9_vir_canonicalize_phis_ex(struct agx_apple9_vir_program *program,
-                                    bool *oom_out)
-{
-   if (oom_out)
-      *oom_out = false;
-   if (!program)
-      return false;
-
-   if (program->num_cfg_blocks == 0 && !agx_apple9_vir_build_logical_cfg(program)) {
-      if (oom_out)
-         *oom_out = true;
-      return false;
-   }
-
-   agx_apple9_place_phis(program);
-   agx_apple9_vir_ensure_indexed(program);
-
-   struct agx_apple9_vir_instr **phi_by_value =
-      calloc(MAX2(program->value_count, 1), sizeof(*phi_by_value));
-   bool *has_phi_srcs = calloc(MAX2(program->value_count, 1), sizeof(bool));
-   struct agx_apple9_vir_instr **to_remove =
-      calloc(MAX2(program->instruction_count, 1), sizeof(*to_remove));
-   if (!phi_by_value || !has_phi_srcs || !to_remove) {
-      free(phi_by_value);
-      free(has_phi_srcs);
-      free(to_remove);
-      program->oom = true;
-      if (oom_out)
-         *oom_out = true;
-      return false;
-   }
-
-   bool ok = true;
-   unsigned remove_count = 0;
-   for (unsigned i = 0; i < program->instruction_count; ++i) {
-      struct agx_apple9_vir_instr *ins = program->instructions[i];
-      if (ins->op == AGX_APPLE9_VIR_PHI) {
-         if (ins->dest >= program->value_count) {
-            ok = false;
-            goto done;
-         }
-         phi_by_value[ins->dest] = ins;
-      } else if (ins->op == AGX_APPLE9_VIR_PHI_SRC) {
-         if (ins->target >= program->value_count) {
-            ok = false;
-            goto done;
-         }
-         has_phi_srcs[ins->target] = true;
-         to_remove[remove_count++] = ins;
-      }
-   }
-
-   for (unsigned i = 0; i < program->instruction_count; ++i) {
-      struct agx_apple9_vir_instr *ins = program->instructions[i];
-      if (ins->op != AGX_APPLE9_VIR_PHI)
-         continue;
-      struct agx_apple9_block *blk = agx_apple9_instr_block(ins);
-      unsigned num_preds = (blk && blk->cfg_active) ? blk->num_cfg_preds : 0;
-      if (has_phi_srcs[ins->dest] || agx_apple9_vir_nr_srcs(ins) != num_preds) {
-         if (!agx_apple9_vir_phi_alloc_srcs(ins, num_preds)) {
-            program->oom = true;
-            if (oom_out)
-               *oom_out = true;
-            ok = false;
-            goto done;
-         }
-      }
-   }
-
-   for (unsigned i = 0; i < remove_count; ++i) {
-      struct agx_apple9_vir_instr *ins = to_remove[i];
-      struct agx_apple9_vir_instr *phi = phi_by_value[ins->target];
-      if (!phi) {
-         ok = false;
-         goto done;
-      }
-      struct agx_apple9_block *pred_blk = agx_apple9_instr_block(ins);
-      struct agx_apple9_block *phi_blk = agx_apple9_instr_block(phi);
-      if (!pred_blk || !phi_blk || !phi_blk->cfg_active || !pred_blk->cfg_active)
-         continue;
-      unsigned pred_idx = agx_apple9_block_pred_index(phi_blk, pred_blk);
-      if (pred_idx == UINT_MAX) {
-         ok = false;
-         goto done;
-      }
-      *agx_apple9_vir_src_ptr(phi, pred_idx) = ins->src[0];
-   }
-
-   if (remove_count) {
-      agx_apple9_vir_remove_many(program, to_remove, remove_count);
-      agx_apple9_vir_ensure_indexed(program);
-   }
-   agx_apple9_invalidate_uses(program);
-
-done:
-   free(phi_by_value);
-   free(has_phi_srcs);
-   free(to_remove);
-   return ok;
-}
-
-bool
-agx_apple9_vir_emit_phi_edge(struct agx_apple9_vir_program *program,
-   const struct agx_apple9_vir_copy *copies, unsigned count)
-{
-   if (!program)
-      return false;
-   unsigned first = program->instruction_count;
-   for (unsigned i = 0; i < count; ++i) {
-      if (copies[i].source >= program->value_count || copies[i].target >= program->value_count)
-         return false;
-      for (unsigned j = 0; j < i; ++j) {
-         if (copies[i].target == copies[j].target)
-            return false;
-      }
-   }
-   for (unsigned i = 0; i < count; ++i) {
-      struct agx_apple9_vir_instr *ins = a9_emit_raw(
-         program, AGX_APPLE9_VIR_PHI_SRC, AGX_APPLE9_ENC_LOGIC_EXTENDED, 0,
-         &copies[i].source, 1, 0);
-      if (!ins)
-         return false;
-      ins->target = copies[i].target;
-      ins->phi_edge = ins;
-   }
-   if (count) {
-      struct agx_apple9_vir_instr *edge = program->instructions[program->instruction_count - 1];
-      for (unsigned i = first; i < program->instruction_count; ++i)
-         program->instructions[i]->phi_edge = edge;
-   }
-   return true;
-}
-
-void
-agx_apple9_place_phis(struct agx_apple9_vir_program *program)
-{
-   agx_apple9_vir_ensure_indexed(program);
-   /* Selection may encounter an incoming edge before the successor. The
-    * declaration is created early for SSA lookup, then attached to its block
-    * once structured selection has placed every block in layout order. */
-   for (unsigned i = 0; i < program->instruction_count; ++i) {
-      struct agx_apple9_vir_instr *ins = program->instructions[i];
-      if (ins->op != AGX_APPLE9_VIR_PHI || !ins->phi_block)
-         continue;
-      assert(ins->phi_block->placed);
-      struct apple9_instruction_node *node = apple9_node(ins);
-      list_del(&node->link);
-      list_add(&node->link, &ins->phi_block->instructions);
-      node->block = ins->phi_block;
-   }
-   agx_apple9_vir_reindex(program);
+      agx_apple9_vir_emit_phi_instr(program, block, num_preds);
+   return phi ? phi->dest : AGX_APPLE9_VREG_INVALID;
 }
 
 bool
@@ -2110,10 +2011,10 @@ agx_apple9_publication_bound(const struct agx_apple9_vir_instr *instruction)
    return MIN2(AGX_APPLE9_PUBLICATION_COUNT, dest->max_index + 1);
 }
 
-/* Follow coalescing pseudo instructions (VIR_PHI, VIR_PHI_SRC, VIR_SPLIT,
- * VIR_COLLECT, pseudo VIR_MOV) to the earliest real hardware consumer after
- * `sample`, which performs the scoreboard handoff. Loop backedges and chains
- * deeper than 4 return UINT_MAX (conservatively keeping the borrow alive). */
+/* Follow coalescing pseudo instructions (VIR_PHI, VIR_SPLIT, VIR_COLLECT,
+ * pseudo VIR_MOV) to the earliest real hardware consumer after `sample`,
+ * which performs the scoreboard handoff. Loop backedges and chains deeper
+ * than 4 return UINT_MAX (conservatively keeping the borrow alive). */
 static unsigned
 apple9_first_real_consumer(const struct agx_apple9_vir_program *program,
                            unsigned sample, uint32_t base, unsigned components,
@@ -2156,11 +2057,7 @@ apple9_first_real_consumer(const struct agx_apple9_vir_program *program,
          unsigned position = apple9_node(ins)->position;
          if (position <= sample)
             continue;
-         if (ins->op == AGX_APPLE9_VIR_PHI_SRC) {
-            unsigned h = apple9_first_real_consumer(program, sample, ins->target,
-                                                    1, 0, depth + 1);
-            best = MIN2(best, h);
-         } else if (ins->op == AGX_APPLE9_VIR_COLLECT) {
+         if (ins->op == AGX_APPLE9_VIR_COLLECT) {
             /* Follow only the collect destination lane fed by (base + c), never
              * unrelated lanes whose earlier consumers do not retire this sample. */
             if (use->source < agx_apple9_vir_dest_components(ins)) {
@@ -2333,10 +2230,6 @@ agx_apple9_validate_value_files(const struct agx_apple9_vir_program *program,
                   ins->op == AGX_APPLE9_VIR_IMAGE_STORE)))
             goto invalid;
       }
-      if (ins->op == AGX_APPLE9_VIR_PHI_SRC &&
-          ins->target < program->value_count &&
-          program->publication[ins->target])
-         goto invalid;
       if (ins->op == AGX_APPLE9_VIR_PHI &&
           ins->dest < program->value_count &&
           program->publication[ins->dest])
@@ -2435,35 +2328,6 @@ apple9_propagate_source_register_classes(struct agx_apple9_vir_program *program,
    for (unsigned i = 0; i < program->instruction_count; ++i) {
       const struct agx_apple9_vir_instr *instruction =
          program->instructions[i];
-      if (instruction->op == AGX_APPLE9_VIR_PHI_SRC) {
-         if (instruction->target >= program->value_count ||
-             instruction->nr_srcs != 1 ||
-             instruction->src[0] >= program->value_count)
-            goto invalid;
-
-         const struct agx_apple9_operand_constraint *dest =
-            agx_apple9_find_operand(instruction->encoding,
-                                    AGX_APPLE9_OPERAND_DEST);
-         const struct agx_apple9_operand_constraint *src0 =
-            agx_apple9_find_operand(instruction->encoding,
-                                    AGX_APPLE9_OPERAND_SRC0);
-         const struct agx_apple9_operand_constraint *src1 =
-            agx_apple9_find_operand(instruction->encoding,
-                                    AGX_APPLE9_OPERAND_SRC1);
-         if (dest == NULL || src0 == NULL || src1 == NULL)
-            goto invalid;
-
-         uint32_t target = instruction->target;
-         uint32_t source = instruction->src[0];
-         if (program->max_phys[target] == AGX_APPLE9_PHYS_INVALID ||
-             dest->max_index < program->max_phys[target])
-            program->max_phys[target] = dest->max_index;
-         const uint8_t source_max = MIN2(src0->max_index, src1->max_index);
-         if (program->max_phys[source] == AGX_APPLE9_PHYS_INVALID ||
-             source_max < program->max_phys[source])
-            program->max_phys[source] = source_max;
-         continue;
-      }
       if (instruction->encoding == AGX_APPLE9_ENC_PSEUDO)
          continue;
 
@@ -3041,7 +2905,6 @@ retry:
                const struct agx_apple9_vir_instr *k_ins =
                   program->instructions[insert_pos];
                if (agx_apple9_instr_block(k_ins) != victim_blk ||
-                   k_ins->op == AGX_APPLE9_VIR_PHI_SRC ||
                    k_ins->op == AGX_APPLE9_VIR_COVERAGE ||
                    agx_apple9_vir_is_control_side_effect(k_ins->op))
                   break;
@@ -3230,8 +3093,7 @@ agx_apple9_materialize_pending_result_at(struct agx_apple9_vir_program *program,
        agx_apple9_instr_block(program->instructions[insertion - 1]) ==
           agx_apple9_instr_block(program->instructions[producer_index]) &&
        !agx_apple9_vir_is_control_side_effect(
-          program->instructions[insertion - 1]->op) &&
-       program->instructions[insertion - 1]->op != AGX_APPLE9_VIR_PHI_SRC);
+          program->instructions[insertion - 1]->op));
    if (attach_to_prev_block) {
       /* A return handoff belongs to its producer's block, even when the next
        * instruction starts a successor or loop header. Backedges and other

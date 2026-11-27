@@ -927,8 +927,6 @@ remat_to_at(struct spill_ctx *ctx, struct agx_apple9_block *block,
    *copy = *orig;
    copy->dest = dst;
    copy->dest_components = 1;
-   copy->phi_block = NULL;
-   copy->phi_edge = NULL;
    copy->phi_srcs = NULL;
    copy->phi_src_count = 0;
    copy->completion_consumer = NULL;
@@ -2486,22 +2484,13 @@ apple9_ra_spill(struct agx_apple9_vir_program *program,
    if (!program->blocks || program->value_count == 0)
       return true;
 
-   /* Ensure logical CFG exists and phis are canonicalized. */
+   /* Ensure logical CFG exists (phis are already canonical). */
    if (program->num_cfg_blocks == 0 && !agx_apple9_vir_build_logical_cfg(program)) {
       state->oom = true;
       return false;
    }
 
    agx_apple9_vir_ensure_indexed(program);
-   bool has_phi_src = false;
-   for (unsigned i = 0; i < program->instruction_count; ++i) {
-      if (program->instructions[i]->op == AGX_APPLE9_VIR_PHI_SRC) {
-         has_phi_src = true;
-         break;
-      }
-   }
-   if (has_phi_src && !agx_apple9_vir_canonicalize_phis_ex(program, &state->oom))
-      return false;
 
    unsigned num_blocks = program->num_cfg_blocks;
    if (num_blocks == 0)

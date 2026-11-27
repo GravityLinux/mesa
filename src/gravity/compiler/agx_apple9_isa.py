@@ -1237,7 +1237,6 @@ VIR_OPCODES: tuple[VirOpcode, ...] = (
     vir("MOV", K_PSEUDO, arity=1),
     vir("SWAP", K_PSEUDO, arity=2, props=P_NO_DEST),
     vir("PHI", K_PSEUDO),
-    vir("PHI_SRC", K_PSEUDO, props=P_NO_DEST),
 
     # Predicates and execution-mask control flow.
     vir("PREDICATE_COMPARE", K_CUSTOM, arity=2, u_mask=0x3, i_mask=0x2,

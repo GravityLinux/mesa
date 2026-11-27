@@ -211,10 +211,6 @@ agx_apple9_vir_key(const struct agx_apple9_vir_program *program,
          struct agx_apple9_vir_instr copy = *I;
          copy.branch_target =
             (void *)(uintptr_t)apple9_block_ref_map(I->branch_target, block_ids);
-         copy.phi_block =
-            (void *)(uintptr_t)apple9_block_ref_map(I->phi_block, block_ids);
-         copy.phi_edge =
-            (void *)(uintptr_t)apple9_instr_ref_map(I->phi_edge, instr_pos);
          copy.phi_srcs = NULL;
          copy.completion_consumer =
             (void *)(uintptr_t)apple9_instr_ref_map(I->completion_consumer, instr_pos);
@@ -787,7 +783,7 @@ agx_apple9_validate_vir_allocation(const struct agx_apple9_vir_program *program,
          const bool valid =
             instruction->encoding == AGX_APPLE9_ENC_PSEUDO &&
             instruction->dest != AGX_APPLE9_VREG_INVALID &&
-            instruction->dest_components == 1 && instruction->nr_srcs == 0 &&
+            instruction->dest_components == 1 &&
             instruction->target == AGX_APPLE9_VREG_INVALID &&
             instruction->immediate == 0 && instruction->memory_bits == 0 &&
             instruction->memory_components == 0 &&
@@ -799,44 +795,6 @@ agx_apple9_validate_vir_allocation(const struct agx_apple9_vir_program *program,
          if (!valid) {
             if (reason != NULL)
                *reason = "Apple9 PHI has an invalid VIR contract";
-            return false;
-         }
-         continue;
-      }
-
-      if (instruction->op == AGX_APPLE9_VIR_PHI_SRC) {
-         const struct agx_apple9_vir_instr *target_producer =
-            agx_apple9_definition(program, instruction->target);
-         const unsigned target = instruction->target < program->value_count
-                                    ? program->phys[instruction->target]
-                                    : AGX_APPLE9_PHYS_INVALID;
-         const unsigned source =
-            instruction->nr_srcs == 1 &&
-                  instruction->src[0] < program->value_count
-               ? program->phys[instruction->src[0]]
-               : AGX_APPLE9_PHYS_INVALID;
-         const unsigned tuple[] = {target, source, source};
-         const bool valid =
-            instruction->encoding == AGX_APPLE9_ENC_LOGIC_EXTENDED &&
-            instruction->dest == AGX_APPLE9_VREG_INVALID &&
-            instruction->nr_srcs == 1 &&
-            instruction->target < program->value_count &&
-            instruction->src[0] < program->value_count &&
-            target_producer != NULL &&
-            target_producer->op == AGX_APPLE9_VIR_PHI &&
-            instruction->phi_edge != NULL &&
-            instruction->phi_edge->op == AGX_APPLE9_VIR_PHI_SRC &&
-            agx_apple9_instr_block(instruction) ==
-               agx_apple9_instr_block(instruction->phi_edge) &&
-            instruction->immediate == 0 && instruction->memory_bits == 0 &&
-            instruction->memory_components == 0 &&
-            instruction->producer_scoreboard_slot ==
-               AGX_APPLE9_SCOREBOARD_SLOT_NONE &&
-            agx_apple9_encoding_accepts_gpr_tuple(instruction->encoding, tuple,
-                                                  ARRAY_SIZE(tuple), 32);
-         if (!valid) {
-            if (reason != NULL)
-               *reason = "Apple9 phi incoming edge has an invalid VIR contract";
             return false;
          }
          continue;
@@ -1348,8 +1306,7 @@ apple9_instruction_accepts_scoreboard_slot(
 {
    if (instruction->op == AGX_APPLE9_VIR_WAIT)
       return true;
-   return instruction->op != AGX_APPLE9_VIR_PHI_SRC &&
-          apple9_instruction_dependency_layout(instruction) !=
+   return apple9_instruction_dependency_layout(instruction) !=
           AGX_APPLE9_DEPENDENCY_NONE;
 }
 
@@ -1374,8 +1331,7 @@ apple9_schedule_spill_completions(struct agx_apple9_vir_program *program)
          struct agx_apple9_vir_instr *next = program->instructions[j];
          if (agx_apple9_instr_block(next) != agx_apple9_instr_block(store) ||
              (agx_apple9_vir_is_control_side_effect(next->op) &&
-              !(next->op == AGX_APPLE9_VIR_WAIT && next->immediate == 0)) ||
-             next->op == AGX_APPLE9_VIR_PHI_SRC)
+              !(next->op == AGX_APPLE9_VIR_WAIT && next->immediate == 0)))
             break;
          if (apple9_instruction_accepts_scoreboard_slot(next)) {
             store->completion_consumer = next;
@@ -2032,23 +1988,6 @@ agx_apple9_vir_emit_texture_lod(struct agx_apple9_vir_program *program,
    return a9_tex_lod(program, coords, packed_lod, texture, sampler, bias);
 }
 
-bool
-agx_apple9_vir_emit_phi_source(struct agx_apple9_vir_program *program,
-                               uint32_t target, uint32_t source)
-{
-   if (!program || target >= program->value_count ||
-       source >= program->value_count)
-      return false;
-   struct agx_apple9_vir_instr *ins = a9_emit_raw(
-      program, AGX_APPLE9_VIR_PHI_SRC, AGX_APPLE9_ENC_LOGIC_EXTENDED, 0,
-      &source, 1, 0);
-   if (!ins)
-      return false;
-   ins->target = target;
-   ins->phi_edge = ins;
-   return true;
-}
-
 uint32_t
 agx_apple9_vir_emit_split(struct agx_apple9_vir_program *program,
                           uint32_t src, unsigned components)
@@ -2099,102 +2038,6 @@ agx_apple9_vir_emit_swap(struct agx_apple9_vir_program *program,
    const uint32_t srcs[2] = {a, b};
    return agx_apple9_vir_emit_side_effect(program, AGX_APPLE9_VIR_SWAP,
                                           AGX_APPLE9_ENC_PSEUDO, srcs, 2, 0);
-}
-
-bool
-agx_apple9_vir_canonicalize_phis(struct agx_apple9_vir_program *program)
-{
-   return agx_apple9_vir_canonicalize_phis_ex(program, NULL);
-}
-
-bool
-agx_apple9_resolve_phi_edge(const struct agx_apple9_vir_program *program,
-   const struct agx_apple9_vir_instr *edge,
-   bool (*emit)(void *data, bool swap, unsigned dest, unsigned source), void *data)
-{
-   if (!program || !edge || !emit)
-      return false;
-   if (edge->phi_edge != edge)
-      return true;
-   if (!program->phys)
-      return false;
-
-   struct {
-      unsigned dest, src;
-   } pending[AGX_APPLE9_GPR_COUNT];
-   unsigned nr_pending = 0;
-   unsigned uses[AGX_APPLE9_GPR_COUNT] = {0};
-   bool written[AGX_APPLE9_GPR_COUNT] = {false};
-
-   for (unsigned i = 0; i < program->instruction_count; ++i) {
-      const struct agx_apple9_vir_instr *ins = program->instructions[i];
-      if (ins->op != AGX_APPLE9_VIR_PHI_SRC || ins->phi_edge != edge)
-         continue;
-      if (ins->target >= program->value_count ||
-          ins->src[0] >= program->value_count)
-         return false;
-      unsigned dest = program->phys[ins->target];
-      unsigned src = program->phys[ins->src[0]];
-      if (dest >= AGX_APPLE9_GPR_COUNT || src >= AGX_APPLE9_GPR_COUNT)
-         return false;
-      if (written[dest])
-         return false;
-      written[dest] = true;
-      if (dest == src)
-         continue;
-      pending[nr_pending].dest = dest;
-      pending[nr_pending].src = src;
-      ++nr_pending;
-      ++uses[src];
-   }
-
-   while (nr_pending > 0) {
-      bool progress = false;
-      for (unsigned i = 0; i < nr_pending; ) {
-         if (uses[pending[i].dest] == 0) {
-            unsigned dest = pending[i].dest;
-            unsigned src = pending[i].src;
-            if (!emit(data, false, dest, src))
-               return false;
-            assert(uses[src] > 0);
-            --uses[src];
-            pending[i] = pending[--nr_pending];
-            progress = true;
-         } else {
-            ++i;
-         }
-      }
-      if (progress)
-         continue;
-
-      /* Every remaining pending copy writes a distinct register that is still
-       * read by another pending copy, so the remaining graph is a union of
-       * disjoint permutation cycles. Swap one pair (d, s) to complete d <- s
-       * and retarget the cycle predecessor reading d to read s. */
-      unsigned d = pending[0].dest;
-      unsigned s = pending[0].src;
-      if (!emit(data, true, d, s))
-         return false;
-      assert(uses[s] > 0);
-      --uses[s];
-      pending[0] = pending[--nr_pending];
-
-      for (unsigned i = 0; i < nr_pending; ) {
-         if (pending[i].src == d) {
-            assert(uses[d] > 0);
-            --uses[d];
-            if (pending[i].dest == s) {
-               pending[i] = pending[--nr_pending];
-               continue;
-            }
-            pending[i].src = s;
-            ++uses[s];
-         }
-         ++i;
-      }
-   }
-
-   return true;
 }
 
 bool

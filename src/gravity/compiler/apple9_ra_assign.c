@@ -2666,19 +2666,18 @@ a9_splice_loop_header_phi(struct a9_ra_ctx *rctx,
          return true;
    }
 
-   uint32_t phi_v = agx_apple9_vir_emit_phi_canonical(
+   struct agx_apple9_vir_instr *phi = agx_apple9_vir_emit_phi_instr(
       rctx->program, header, header->num_cfg_preds);
-   if (phi_v == AGX_APPLE9_VREG_INVALID) {
+   if (!phi) {
       rctx->error = "out of memory emitting loop-header split VIR_PHI";
       return false;
    }
+   uint32_t phi_v = phi->dest;
    if (!apple9_ra_spill_state_ensure(rctx->spill, rctx->program->value_count) ||
        !a9_ra_ensure_val_cap(rctx, rctx->program->value_count) ||
        !a9_ensure_program_pub_array(rctx->program, &rctx->error))
       return false;
 
-   struct agx_apple9_vir_instr *phi =
-      agx_apple9_block_last_instr(rctx->program->current_block);
    /* Place phi at logical block entry (right after any ENTRY_REG / ELSE). */
    struct agx_apple9_vir_instr *first_non_prefix = NULL;
    for (struct agx_apple9_vir_instr *I = agx_apple9_block_first_instr(header);
@@ -3131,17 +3130,17 @@ a9_assign_block(struct a9_ra_ctx *rctx, struct agx_apple9_block *block)
                           (disagree && (first_v != v || !block->loop_header))) {
                   /* Emit a synthetic join phi at block entry to unify split
                    * predecessors cleanly in SSA. */
-                  uint32_t phi_v = agx_apple9_vir_emit_phi_canonical(
-                     rctx->program, block, block->num_cfg_preds);
-                  if (phi_v == AGX_APPLE9_VREG_INVALID ||
+                  struct agx_apple9_vir_instr *phi =
+                     agx_apple9_vir_emit_phi_instr(rctx->program, block,
+                                                   block->num_cfg_preds);
+                  if (!phi ||
                       !apple9_ra_spill_state_ensure(rctx->spill,
                                                     rctx->program->value_count) ||
                       !a9_ra_ensure_val_cap(rctx, rctx->program->value_count) ||
                       !a9_ensure_program_pub_array(rctx->program, &rctx->error))
                      return false;
+                  uint32_t phi_v = phi->dest;
 
-                  struct agx_apple9_vir_instr *phi =
-                     agx_apple9_block_last_instr(rctx->program->current_block);
                   struct agx_apple9_vir_instr *anchor = NULL;
                   for (struct agx_apple9_vir_instr *I =
                           agx_apple9_block_first_instr(block);
@@ -4550,8 +4549,7 @@ a9_lower_to_physical_vir(struct agx_apple9_vir_program *program,
 
          if (p_ins.branch_target)
             p_ins.branch_target = blocks[p_ins.branch_target->index];
-         p_ins.phi_block = NULL;
-         p_ins.phi_edge = p_ins.completion_consumer = NULL;
+         p_ins.completion_consumer = NULL;
          p_ins.phi_srcs = NULL;
          p_ins.phi_src_count = 0;
          p_ins.scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_NONE;
@@ -4860,32 +4858,9 @@ apple9_ra_prepare_scheduled_internal(
    if (!program->blocks || program->instruction_count == 0)
       return true;
 
-   /* Step 1: Logical CFG + canonical variable-arity VIR_PHI. */
+   /* Step 1: Logical CFG (canonical VIR_PHI is emitted directly by lowering). */
    if (program->num_cfg_blocks == 0 && !agx_apple9_vir_build_logical_cfg(program)) {
       res->error = "out of memory building logical CFG";
-      return false;
-   }
-
-   bool need_canon_phi = false;
-   for (unsigned i = 0; i < program->instruction_count; ++i) {
-      const struct agx_apple9_vir_instr *ins = program->instructions[i];
-      if (ins->op == AGX_APPLE9_VIR_PHI_SRC) {
-         need_canon_phi = true;
-         break;
-      }
-      if (ins->op == AGX_APPLE9_VIR_PHI) {
-         struct agx_apple9_block *blk = agx_apple9_instr_block(ins);
-         if (blk && blk->cfg_active &&
-             agx_apple9_vir_nr_srcs(ins) != blk->num_cfg_preds) {
-            need_canon_phi = true;
-            break;
-         }
-      }
-   }
-   bool canon_oom = false;
-   if (need_canon_phi && !agx_apple9_vir_canonicalize_phis_ex(program, &canon_oom)) {
-      res->error = canon_oom ? "out of memory canonicalizing VIR_PHI nodes"
-                             : "failed to canonicalize VIR_PHI nodes";
       return false;
    }
 

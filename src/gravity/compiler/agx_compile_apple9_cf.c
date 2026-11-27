@@ -424,8 +424,9 @@ apple9_emit_exec_mask_else(struct apple9_dag_lower *lower)
    return ok;
 }
 
-/* Declare phi SSA identities before selecting incoming edges. Their owning
- * blocks are already known; declarations are placed there after selection. */
+/* Declare canonical phi SSA identities directly in their owning merge block
+ * before selecting incoming edges. Predecessor operand slots are wired once
+ * structured lowering finishes and the logical CFG is built. */
 static bool
 apple9_prepare_phis(struct apple9_dag_lower *lower, nir_block *merge)
 {
@@ -460,27 +461,29 @@ apple9_prepare_phis(struct apple9_dag_lower *lower, nir_block *merge)
          }
          if (lower->ssa_to_vreg[key] != AGX_APPLE9_VREG_INVALID)
             continue;
-         uint32_t merge_vreg = agx_apple9_vir_emit_phi(&lower->program, lower->nir_blocks[merge->index]);
+         uint32_t merge_vreg = agx_apple9_vir_emit_phi_canonical(
+            &lower->program, lower->nir_blocks[merge->index], 0);
          if (merge_vreg == AGX_APPLE9_VREG_INVALID) {
             lower->reason = "out of memory allocating an Apple9 phi value";
             return false;
          }
          lower->ssa_to_vreg[key] = merge_vreg;
+         lower->has_phis = true;
       }
    }
 
    return true;
 }
 
-/* Resolve each phi exactly where its NIR predecessor executes.  The source
- * computation and the copy both run under that predecessor's lane mask, so
- * arbitrary non-speculatable arm expressions can feed the merge without an
- * eager select or a capture-assigned physical register. */
+/* Resolve each phi source exactly where its NIR predecessor executes, so
+ * arbitrary non-speculatable arm expressions run under that predecessor's lane
+ * mask, and record the (phi, pred_block, value) edge for direct wiring into
+ * the canonical VIR_PHI after logical CFG construction. */
 static bool
 apple9_emit_phi_copies_for_edge(struct apple9_dag_lower *lower,
                                 nir_block *merge, nir_block *predecessor)
 {
-   struct util_dynarray copies = {0};
+   struct agx_apple9_block *pred_blk = lower->program.current_block;
    nir_foreach_phi(phi, merge) {
       nir_def *source = NULL;
       nir_foreach_phi_src(src, phi) {
@@ -492,7 +495,7 @@ apple9_emit_phi_copies_for_edge(struct apple9_dag_lower *lower,
 
       if (source == NULL) {
          lower->reason = "Apple9 phi edge is incomplete";
-         goto fail;
+         return false;
       }
 
       for (unsigned c = 0; c < phi->def.num_components; ++c) {
@@ -500,7 +503,7 @@ apple9_emit_phi_copies_for_edge(struct apple9_dag_lower *lower,
          if (key >= lower->ssa_map_count ||
              lower->ssa_to_vreg[key] == AGX_APPLE9_VREG_INVALID) {
             lower->reason = "Apple9 phi edge is incomplete";
-            goto fail;
+            return false;
          }
 
          nir_scalar source_scalar = nir_get_scalar(source, c);
@@ -508,31 +511,114 @@ apple9_emit_phi_copies_for_edge(struct apple9_dag_lower *lower,
                              ? apple9_lower_bool_scalar(lower, source_scalar)
                              : apple9_lower_dag_scalar(lower, source_scalar);
          if (value == AGX_APPLE9_VREG_INVALID)
-            goto fail;
-         struct agx_apple9_vir_copy *copy_slot =
-            util_dynarray_grow(&copies, struct agx_apple9_vir_copy, 1);
-         if (unlikely(!copy_slot)) {
+            return false;
+         struct apple9_phi_edge *edge =
+            util_dynarray_grow(&lower->phi_edges, struct apple9_phi_edge, 1);
+         if (unlikely(!edge)) {
             lower->reason = "out of memory recording Apple9 phi incoming edge";
-            goto fail;
+            return false;
          }
-         *copy_slot = (struct agx_apple9_vir_copy){
-            lower->ssa_to_vreg[key], value};
+         *edge = (struct apple9_phi_edge){
+            .phi_vreg = lower->ssa_to_vreg[key],
+            .pred = pred_blk,
+            .value = value,
+         };
       }
    }
 
-   /* All sources are selected before recording this parallel edge. */
-   if (!agx_apple9_vir_emit_phi_edge(
-          &lower->program, util_dynarray_begin(&copies),
-          util_dynarray_num_elements(&copies, struct agx_apple9_vir_copy))) {
-      lower->reason = "out of memory recording Apple9 phi incoming edge";
-      goto fail;
-   }
-   util_dynarray_fini(&copies);
    return true;
+}
 
-fail:
-   util_dynarray_fini(&copies);
-   return false;
+/* Build the logical CFG and populate every canonical VIR_PHI's predecessor
+ * operand slots directly in block->cfg_preds[] order. */
+bool
+apple9_finalize_phis(struct apple9_dag_lower *lower)
+{
+   struct agx_apple9_vir_program *program = &lower->program;
+   if (!agx_apple9_vir_build_logical_cfg(program)) {
+      lower->reason = "out of memory building Apple9 logical CFG";
+      return false;
+   }
+   agx_apple9_vir_ensure_indexed(program);
+   if (!lower->has_phis)
+      return true;
+
+   struct agx_apple9_vir_instr **phi_by_value =
+      calloc(MAX2(program->value_count, 1), sizeof(*phi_by_value));
+   if (!phi_by_value) {
+      program->oom = true;
+      lower->reason = "out of memory wiring Apple9 phi operands";
+      return false;
+   }
+
+   bool ok = true;
+   for (unsigned i = 0; i < program->instruction_count; ++i) {
+      struct agx_apple9_vir_instr *ins = program->instructions[i];
+      if (ins->op != AGX_APPLE9_VIR_PHI)
+         continue;
+      if (ins->dest >= program->value_count) {
+         lower->reason = "Apple9 phi has an invalid SSA destination";
+         ok = false;
+         goto done;
+      }
+      phi_by_value[ins->dest] = ins;
+      struct agx_apple9_block *blk = agx_apple9_instr_block(ins);
+      unsigned num_preds = (blk && blk->cfg_active) ? blk->num_cfg_preds : 0;
+      if (!agx_apple9_vir_phi_alloc_srcs(ins, num_preds)) {
+         program->oom = true;
+         lower->reason = "out of memory allocating Apple9 phi operands";
+         ok = false;
+         goto done;
+      }
+   }
+
+   util_dynarray_foreach(&lower->phi_edges, struct apple9_phi_edge, edge) {
+      if (edge->phi_vreg >= program->value_count) {
+         lower->reason = "Apple9 phi edge references an invalid phi";
+         ok = false;
+         goto done;
+      }
+      struct agx_apple9_vir_instr *phi = phi_by_value[edge->phi_vreg];
+      if (!phi) {
+         lower->reason = "Apple9 phi edge references a missing phi";
+         ok = false;
+         goto done;
+      }
+      struct agx_apple9_block *phi_blk = agx_apple9_instr_block(phi);
+      if (!edge->pred || !phi_blk || !phi_blk->cfg_active ||
+          !edge->pred->cfg_active)
+         continue;
+      unsigned pred_idx = agx_apple9_block_pred_index(phi_blk, edge->pred);
+      if (pred_idx == UINT_MAX) {
+         lower->reason = "Apple9 phi incoming block is not a CFG predecessor";
+         ok = false;
+         goto done;
+      }
+      *agx_apple9_vir_src_ptr(phi, pred_idx) = edge->value;
+   }
+
+   for (unsigned i = 0; i < program->instruction_count; ++i) {
+      const struct agx_apple9_vir_instr *ins = program->instructions[i];
+      if (ins->op != AGX_APPLE9_VIR_PHI)
+         continue;
+      const struct agx_apple9_block *blk = agx_apple9_instr_block(ins);
+      if (!blk || !blk->cfg_active)
+         continue;
+      const unsigned nr_srcs = agx_apple9_vir_nr_srcs(ins);
+      for (unsigned s = 0; s < nr_srcs; ++s) {
+         if (agx_apple9_vir_src(ins, s) == AGX_APPLE9_VREG_INVALID) {
+            lower->reason = "Apple9 phi is missing an incoming predecessor value";
+            ok = false;
+            goto done;
+         }
+      }
+   }
+
+   agx_apple9_invalidate_uses(program);
+
+done:
+   free(phi_by_value);
+   return ok;
 }
 
 
