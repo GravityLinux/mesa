@@ -291,8 +291,8 @@ a9_is_identity_ior(const struct agx_apple9_vir_program *program,
        ins->dest_is_pub ||
        ins->nr_srcs != 2 || ins->src[0] != ins->src[1] ||
        ins->dest == AGX_APPLE9_VREG_INVALID || ins->dest_components != 1 ||
-       ins->publication_handoff || ins->alu_src_uniform_mask ||
-       ins->alu_src_immediate_mask || ins->src_neg_mask || ins->src_abs_mask)
+       ins->publication_handoff || ins->u.alu.src_uniform_mask ||
+       ins->u.alu.src_immediate_mask || ins->u.alu.src_neg_mask || ins->u.alu.src_abs_mask)
       return false;
    uint32_t d = ins->dest;
    uint32_t s = ins->src[0];
@@ -2463,9 +2463,9 @@ a9_assign_dest(struct a9_ra_ctx *rctx, struct agx_apple9_vir_instr *ins,
     * hint the lowest-bank-conflict killed source. */
    if (dc.reuse_killed && w == 1 && ins->op == AGX_APPLE9_VIR_FMA &&
        ins->nr_srcs == 3 &&
-       !ins->alu_src_uniform_mask && !ins->alu_src_immediate_mask &&
-       !ins->saturate && !ins->src_abs_mask && !ins->src_neg_mask &&
-       !ins->src_half_mask && !ins->src_hi_mask && !ins->src_sext_mask) {
+       !ins->u.alu.src_uniform_mask && !ins->u.alu.src_immediate_mask &&
+       !ins->saturate && !ins->u.alu.src_abs_mask && !ins->u.alu.src_neg_mask &&
+       !ins->u.alu.src_half_mask && !ins->u.alu.src_hi_mask && !ins->u.alu.src_sext_mask) {
       rctx->affinity_ssa = UINT32_MAX;
       a9_cache_phi_prefs(rctx, ins->dest);
       if (rctx->affinity_reg == UINT_MAX) {
@@ -3929,7 +3929,9 @@ a9_remove_empty_else(struct agx_apple9_vir_program *p)
    if (bcount && !branch_targets)
       return false;
    agx_apple9_foreach_instr_global(p, _b, ins) {
-      struct agx_apple9_block *target = ins->branch_target;
+      if (!agx_apple9_vir_has_branch_target(ins->op))
+         continue;
+      struct agx_apple9_block *target = ins->u.cf.branch_target;
       if (target && target->index < bcount)
          branch_targets[target->index] = true;
    }
@@ -4082,8 +4084,9 @@ a9_lower_to_physical_vir(struct agx_apple9_vir_program *program,
                            agx_apple9_vir_nr_srcs(ins) > 0))
                continue;
             struct agx_apple9_vir_instr p_ins = *ins;
-            if (p_ins.branch_target)
-               p_ins.branch_target = blocks[p_ins.branch_target->index];
+            if (agx_apple9_vir_has_branch_target(p_ins.op) &&
+                p_ins.u.cf.branch_target)
+               p_ins.u.cf.branch_target = blocks[p_ins.u.cf.branch_target->index];
             ok = a9_emit_phys(&out, &p_ins);
          }
          continue;
@@ -4376,7 +4379,7 @@ a9_lower_to_physical_vir(struct agx_apple9_vir_program *program,
 
          if (ins->dest != AGX_APPLE9_VREG_INVALID && ins->dest_components > 0) {
             if (dead_scalar_dest && ins->op == AGX_APPLE9_VIR_DEVICE_ATOMIC) {
-               p_ins.atomic_discard = true;
+               p_ins.u.mem.atomic_discard = true;
                p_ins.dest_components = 0;
                p_ins.dest = AGX_APPLE9_VREG_INVALID;
                p_ins.producer_scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_NONE;
@@ -4410,21 +4413,22 @@ a9_lower_to_physical_vir(struct agx_apple9_vir_program *program,
              p_ins.op == AGX_APPLE9_VIR_PRIVATE_STORE)
             p_ins.immediate += private_base_words;
 
-         if (p_ins.branch_target)
-            p_ins.branch_target = blocks[p_ins.branch_target->index];
-         p_ins.phi_srcs = NULL;
-         p_ins.phi_src_count = 0;
+         if (agx_apple9_vir_has_branch_target(p_ins.op) &&
+             p_ins.u.cf.branch_target)
+            p_ins.u.cf.branch_target = blocks[p_ins.u.cf.branch_target->index];
          p_ins.scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_NONE;
-         p_ins.device_load_index_kind =
-            agx_apple9_device_load_is_pointer(&p_ins)
-               ? AGX_APPLE9_DEVICE_LOAD_INDEX_NONE
-            : (p_ins.live_after_mask & 1u)
-               ? AGX_APPLE9_DEVICE_LOAD_INDEX_RETAINED_GPR
-               : AGX_APPLE9_DEVICE_LOAD_INDEX_LAST_USE_GPR;
+         if (p_ins.op == AGX_APPLE9_VIR_DEVICE_LOAD) {
+            p_ins.u.mem.device_load_index_kind =
+               agx_apple9_device_load_is_pointer(&p_ins)
+                  ? AGX_APPLE9_DEVICE_LOAD_INDEX_NONE
+               : (p_ins.live_after_mask & 1u)
+                  ? AGX_APPLE9_DEVICE_LOAD_INDEX_RETAINED_GPR
+                  : AGX_APPLE9_DEVICE_LOAD_INDEX_LAST_USE_GPR;
+         }
 
          ok = a9_emit_phys(&out, &p_ins);
          if (ok && p_ins.op == AGX_APPLE9_VIR_DEVICE_ATOMIC &&
-             !p_ins.atomic_discard) {
+             !p_ins.u.mem.atomic_discard) {
             struct agx_apple9_vir_instr res = a9_make_phys_instr(
                AGX_APPLE9_VIR_DEVICE_ATOMIC_RESULT, AGX_APPLE9_VREG_INVALID);
             res.src[0] = p_ins.dest;
@@ -4666,28 +4670,37 @@ a9_add_fma_peer_dir(struct a9_fma_peers *peers, uint32_t a, uint32_t b,
 static bool
 a9_instr_compact_alu_eligible(const struct agx_apple9_vir_instr *ins)
 {
-   if (ins->saturate || ins->src_abs_mask || ins->src_neg_mask)
+   if (ins->saturate)
       return false;
-   unsigned inline_mask = ins->alu_src_uniform_mask | ins->alu_src_immediate_mask;
    switch (ins->op) {
    case AGX_APPLE9_VIR_FMA:
-   case AGX_APPLE9_VIR_HFMA:
-      return !(inline_mask & ~2u) && !ins->src_half_mask &&
-             !((ins->alu_src_immediate_mask & 2u) && (ins->alu_src_value[1] >> 31));
+   case AGX_APPLE9_VIR_HFMA: {
+      if (ins->u.alu.src_abs_mask || ins->u.alu.src_neg_mask)
+         return false;
+      unsigned inline_mask =
+         ins->u.alu.src_uniform_mask | ins->u.alu.src_immediate_mask;
+      return !(inline_mask & ~2u) && !ins->u.alu.src_half_mask &&
+             !((ins->u.alu.src_immediate_mask & 2u) &&
+               (ins->u.alu.src_value[1] >> 31));
+   }
    case AGX_APPLE9_VIR_FADD:
    case AGX_APPLE9_VIR_FMUL:
-      return !inline_mask && !ins->src_hi_mask;
+      return !ins->u.alu.src_abs_mask && !ins->u.alu.src_neg_mask &&
+             !(ins->u.alu.src_uniform_mask | ins->u.alu.src_immediate_mask) &&
+             !ins->u.alu.src_hi_mask;
    case AGX_APPLE9_VIR_IAND:
    case AGX_APPLE9_VIR_IOR:
    case AGX_APPLE9_VIR_IXOR:
+      return !ins->u.alu.src_abs_mask && !ins->u.alu.src_neg_mask &&
+             !(ins->u.alu.src_uniform_mask | ins->u.alu.src_immediate_mask);
    case AGX_APPLE9_VIR_MOV:
-      return !inline_mask;
+      return true;
    case AGX_APPLE9_VIR_IOR_UNIFORM:
       return ins->nr_srcs == 0;
    case AGX_APPLE9_VIR_IMM:
       return ins->immediate <= 0x7fu;
    case AGX_APPLE9_VIR_GET_SR:
-      return ins->get_sr_kind != AGX_APPLE9_GET_SR_SYNC;
+      return ins->u.sr.kind != AGX_APPLE9_GET_SR_SYNC;
    case AGX_APPLE9_VIR_F2F16:
    case AGX_APPLE9_VIR_F2BF:
       return true;
@@ -5431,7 +5444,7 @@ apple9_ra_allocate_native(struct agx_apple9_vir_program *program,
                  ins->op == AGX_APPLE9_VIR_HFMA) &&
                 ins->nr_srcs >= 2) {
                unsigned inline_mask =
-                  ins->alu_src_uniform_mask | ins->alu_src_immediate_mask;
+                  ins->u.alu.src_uniform_mask | ins->u.alu.src_immediate_mask;
                uint32_t g[3] = {
                   AGX_APPLE9_VREG_INVALID,
                   AGX_APPLE9_VREG_INVALID,

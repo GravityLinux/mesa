@@ -863,7 +863,7 @@ apple9_compile_dag_once(nir_shader *nir, struct agx_shader_part *out,
       uint32_t coverage =
          apple9_dag_emit(&lower, AGX_APPLE9_VIR_GET_SR, NULL, 0, 0x10c2);
       if (coverage != AGX_APPLE9_VREG_INVALID)
-         agx_apple9_block_last_instr(lower.program.current_block)->get_sr_kind =
+         agx_apple9_block_last_instr(lower.program.current_block)->u.sr.kind =
             AGX_APPLE9_GET_SR_FIXED_SLOT1;
       uint32_t low[] = {coverage, apple9_dag_imm(&lower, 15)};
       uint32_t high[] = {coverage, apple9_dag_imm(&lower, 240)};
@@ -1089,15 +1089,22 @@ apple9_compile_dag_once(nir_shader *nir, struct agx_shader_part *out,
                   fprintf(apple9_log(), "%s%c%u", s ? "," : "",
                           lower.program.publication[instruction->src[s]] ? 'p' : 'r',
                           lower.program.phys[instruction->src[s]]);
-               fprintf(apple9_log(), " tex=%u samp=%u dim=%u fetch=%u ms=%u shadow=%u "
-                       "imm=%u comps=%u mask=%x slot=%u\n",
-                       instruction->texture_index, instruction->sampler_index,
-                       instruction->texture_dimension, instruction->texture_fetch,
-                       instruction->texture_multisampled,
-                       instruction->texture_shadow, instruction->immediate,
-                       instruction->dest_components,
-                       instruction->texture_result_mask,
-                       instruction->producer_scoreboard_slot);
+               if (agx_apple9_vir_extra_kind(instruction->op) ==
+                   AGX_APPLE9_VIR_EXTRA_TEX) {
+                  fprintf(apple9_log(), " tex=%u samp=%u dim=%u fetch=%u ms=%u shadow=%u "
+                          "imm=%u comps=%u mask=%x slot=%u\n",
+                          instruction->u.tex.texture_index, instruction->u.tex.sampler_index,
+                          instruction->u.tex.dimension, instruction->u.tex.fetch,
+                          instruction->u.tex.multisampled,
+                          instruction->u.tex.shadow, instruction->immediate,
+                          instruction->dest_components,
+                          instruction->u.tex.result_mask,
+                          instruction->producer_scoreboard_slot);
+               } else {
+                  fprintf(apple9_log(), " imm=%u comps=%u slot=%u\n",
+                          instruction->immediate, instruction->dest_components,
+                          instruction->producer_scoreboard_slot);
+               }
             }
             if (*reason == NULL)
                *reason = "Apple9 DAG instruction pack failed";
@@ -1145,14 +1152,14 @@ apple9_compile_dag_once(nir_shader *nir, struct agx_shader_part *out,
           instruction->op != AGX_APPLE9_VIR_OBJECT_CALL)
          continue;
 
-      if (!instruction->branch_target || !instruction->branch_target->placed) {
+      if (!instruction->u.cf.branch_target || !instruction->u.cf.branch_target->placed) {
          *reason = "Apple9 branch targets an unplaced block";
          util_dynarray_fini(&emitter.bytes);
          free(vir_offsets);
          goto fail;
       }
       const int64_t displacement =
-         (int64_t)instruction->branch_target->offset - vir_offsets[i];
+         (int64_t)instruction->u.cf.branch_target->offset - vir_offsets[i];
       if (displacement < INT32_MIN || displacement > INT32_MAX) {
          *reason = "Apple9 branch displacement exceeds the compiler range";
          util_dynarray_fini(&emitter.bytes);
@@ -1360,7 +1367,7 @@ apple9_compile_dag_once(nir_shader *nir, struct agx_shader_part *out,
    out->info.local_size = nir->info.shared_size;
    out->info.apple9_publication_count = lower.program.publication_count;
    agx_apple9_foreach_instr_global(&lower.program, _b, ins) {
-      if (ins->op == AGX_APPLE9_VIR_DEVICE_ATOMIC && !ins->atomic_discard)
+      if (ins->op == AGX_APPLE9_VIR_DEVICE_ATOMIC && !ins->u.mem.atomic_discard)
          out->info.apple9_atomic_frame_size = 4;
    }
    out->info.stats.instrs = emitter.instructions;

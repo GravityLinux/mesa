@@ -355,14 +355,14 @@ apple9_dag_system(struct apple9_dag_lower *lower,
             lower, AGX_APPLE9_VIR_GET_SR, NULL, 0,
             system.selector | (0x10u << 8));
          if (lower->cache.system_vreg[system.selector] != AGX_APPLE9_VREG_INVALID)
-            agx_apple9_block_last_instr(lower->program.current_block)->get_sr_kind =
+            agx_apple9_block_last_instr(lower->program.current_block)->u.sr.kind =
                AGX_APPLE9_GET_SR_FIXED_SLOT1;
       } else if (system.zext16) {
          lower->cache.system_vreg[system.selector] = apple9_dag_emit(
             lower, AGX_APPLE9_VIR_GET_SR, NULL, 0,
             system.selector);
          if (lower->cache.system_vreg[system.selector] != AGX_APPLE9_VREG_INVALID)
-            agx_apple9_block_last_instr(lower->program.current_block)->get_sr_kind =
+            agx_apple9_block_last_instr(lower->program.current_block)->u.sr.kind =
                AGX_APPLE9_GET_SR_ZEXT16;
       } else {
          /* Multi-slot async GET_SR reaches r0..r95 and auto-compacts to the
@@ -454,7 +454,7 @@ apple9_attach_indirect_address(struct agx_apple9_vir_program *program,
                                uint32_t address)
 {
    if (!ins || address >= program->value_count ||
-       address + 1 >= program->value_count || ins->memory_global)
+       address + 1 >= program->value_count || ins->u.mem.global)
       return false;
    if (ins->op == AGX_APPLE9_VIR_DEVICE_LOAD && ins->nr_srcs == 1) {
       ins->immediate = 0;
@@ -462,7 +462,7 @@ apple9_attach_indirect_address(struct agx_apple9_vir_program *program,
               ins->op != AGX_APPLE9_VIR_DEVICE_ATOMIC) {
       return false;
    }
-   ins->memory_global = true;
+   ins->u.mem.global = true;
    ins->src[ins->nr_srcs++] = address;
    ins->src[ins->nr_srcs++] = address + 1;
    agx_apple9_invalidate_uses(program);
@@ -1153,7 +1153,7 @@ apple9_interpolation_position(struct apple9_dag_lower *lower,
    } else {
       coverage = apple9_dag_emit(lower, AGX_APPLE9_VIR_GET_SR, NULL, 0, 0x10c2);
       if (coverage != AGX_APPLE9_VREG_INVALID)
-         agx_apple9_block_last_instr(lower->program.current_block)->get_sr_kind =
+         agx_apple9_block_last_instr(lower->program.current_block)->u.sr.kind =
             AGX_APPLE9_GET_SR_FIXED_SLOT1;
    }
    return apple9_dag_emit(lower, AGX_APPLE9_VIR_INTERPOLATION_POSITION, &coverage, 1,
@@ -1840,7 +1840,7 @@ apple9_lower_dag_scalar(struct apple9_dag_lower *lower, nir_scalar scalar)
             }
          }
          if (fetch && result != AGX_APPLE9_VREG_INVALID)
-            agx_apple9_block_last_instr(lower->program.current_block)->texture_fetch = true;
+            agx_apple9_block_last_instr(lower->program.current_block)->u.tex.fetch = true;
       } else {
          result = a9_tex_2d(
             &lower->program, coords, false, 0, texture,
@@ -1863,11 +1863,11 @@ apple9_lower_dag_scalar(struct apple9_dag_lower *lower, nir_scalar scalar)
       struct agx_apple9_vir_instr *sample =
          agx_apple9_block_last_instr(lower->program.current_block);
       if (handle_count) {
-         sample->texture_bindless =
+         sample->u.tex.texture_bindless =
             nir_tex_instr_src_index(tex, nir_tex_src_texture_handle) >= 0;
-         sample->sampler_bindless =
+         sample->u.tex.sampler_bindless =
             nir_tex_instr_src_index(tex, nir_tex_src_sampler_handle) >= 0;
-         if (!sample->texture_bindless) {
+         if (!sample->u.tex.texture_bindless) {
             lower->reason = "Apple9 register sampler index needs a register texture index";
             return AGX_APPLE9_VREG_INVALID;
          }
@@ -1875,14 +1875,14 @@ apple9_lower_dag_scalar(struct apple9_dag_lower *lower, nir_scalar scalar)
             sample->src[sample->nr_srcs++] = handles[h];
          agx_apple9_invalidate_uses(&lower->program);
       }
-      sample->texture_lod_query = tex->backend_flags & AGX_APPLE9_TEXTURE_LOD_QUERY;
-      sample->texture_has_offset =
-         agx_apple9_texture_native_offset(tex, &sample->texture_offset);
+      sample->u.tex.lod_query = tex->backend_flags & AGX_APPLE9_TEXTURE_LOD_QUERY;
+      sample->u.tex.has_offset =
+         agx_apple9_texture_native_offset(tex, &sample->u.tex.offset);
       if (tex->op == nir_texop_tg4) {
          /* A gather always returns its four footprint texels. */
          mask = 0xf;
-         sample->texture_gather = true;
-         sample->texture_gather_component = tex->is_shadow ? 0 : tex->component;
+         sample->u.tex.gather = true;
+         sample->u.tex.gather_component = tex->is_shadow ? 0 : tex->component;
       }
       if (tex->is_sparse) {
          if (!agx_apple9_vir_set_texture_sparse(&lower->program, sample, mask)) {
@@ -1890,7 +1890,7 @@ apple9_lower_dag_scalar(struct apple9_dag_lower *lower, nir_scalar scalar)
             return AGX_APPLE9_VREG_INVALID;
          }
       } else {
-         sample->texture_result_mask = mask;
+         sample->u.tex.result_mask = mask;
          sample->dest_components = util_bitcount(mask);
       }
       unsigned packed = 0;
@@ -2047,7 +2047,7 @@ apple9_lower_dag_scalar(struct apple9_dag_lower *lower, nir_scalar scalar)
             if (loaded == AGX_APPLE9_VREG_INVALID)
                return AGX_APPLE9_VREG_INVALID;
             agx_apple9_block_last_instr(lower->program.current_block)
-               ->memory_offset = imm_offset;
+               ->u.mem.offset = imm_offset;
             if (bits == 16 && (w == 2 || w == 4)) {
                for (unsigned p = 0; p < w / 2; ++p) {
                   lower->ssa_to_vreg[scalar.def->index * APPLE9_SSA_COMPONENTS + c + 2 * p] =
@@ -2418,7 +2418,7 @@ apple9_lower_dag_scalar(struct apple9_dag_lower *lower, nir_scalar scalar)
                agx_apple9_block_last_instr(lower->program.current_block);
             load->producer_scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_AUTO;
             if (coords)
-               load->tile_sample_mask = nir_src_as_uint(intr->src[0]);
+               load->u.mem.tile_sample_mask = nir_src_as_uint(intr->src[0]);
          }
       } else if (nir_def_instr_type(scalar.def) == nir_instr_type_intrinsic &&
                  (nir_def_as_intrinsic(scalar.def)->intrinsic ==
@@ -2438,7 +2438,7 @@ apple9_lower_dag_scalar(struct apple9_dag_lower *lower, nir_scalar scalar)
                      nir_intrinsic_load_sample_mask)) {
          value = apple9_dag_emit(lower, AGX_APPLE9_VIR_GET_SR, NULL, 0, 0x10c2);
          if (value != AGX_APPLE9_VREG_INVALID)
-            agx_apple9_block_last_instr(lower->program.current_block)->get_sr_kind =
+            agx_apple9_block_last_instr(lower->program.current_block)->u.sr.kind =
                AGX_APPLE9_GET_SR_FIXED_SLOT1;
       } else if (nir_def_instr_type(scalar.def) == nir_instr_type_intrinsic &&
                  nir_def_as_intrinsic(scalar.def)->intrinsic ==
@@ -2534,9 +2534,9 @@ apple9_lower_dag_scalar(struct apple9_dag_lower *lower, nir_scalar scalar)
 
             struct agx_apple9_vir_instr *memory =
                agx_apple9_block_last_instr(lower->program.current_block);
-            memory->memory_index_shift = load->index_shift;
-            memory->memory_offset = load->byte_offset;
-            memory->memory_global = uniform_base;
+            memory->u.mem.index_shift = load->index_shift;
+            memory->u.mem.offset = load->byte_offset;
+            memory->u.mem.global = uniform_base;
             memory->memory_coherent =
                nir_intrinsic_has_access(load->intr) &&
                (nir_intrinsic_access(load->intr) &
@@ -2586,15 +2586,15 @@ apple9_lower_dag_scalar(struct apple9_dag_lower *lower, nir_scalar scalar)
          }
          struct agx_apple9_vir_instr *memory =
             agx_apple9_block_last_instr(lower->program.current_block);
-         memory->memory_global = uniform_base;
-         memory->memory_bits = load->bit_size;
-         memory->memory_index_shift = load->index_shift;
-         memory->memory_offset = load->byte_offset + scalar.comp * (load->bit_size / 8);
+         memory->u.mem.global = uniform_base;
+         memory->u.mem.bits = load->bit_size;
+         memory->u.mem.index_shift = load->index_shift;
+         memory->u.mem.offset = load->byte_offset + scalar.comp * (load->bit_size / 8);
          memory->memory_coherent =
             nir_intrinsic_has_access(load->intr) &&
             (nir_intrinsic_access(load->intr) &
              (ACCESS_COHERENT | ACCESS_VOLATILE)) != 0;
-         memory->device_load_flags = apple9_current_load_flags(lower);
+         memory->u.mem.device_load_flags = apple9_current_load_flags(lower);
          memory->producer_scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_AUTO;
          if (address != AGX_APPLE9_VREG_INVALID &&
              !apple9_attach_indirect_address(&lower->program, memory, address))
@@ -3334,9 +3334,9 @@ apple9_emit_buffer_store(struct apple9_dag_lower *lower,
       return false;
    struct agx_apple9_vir_instr *memory =
       agx_apple9_block_last_instr(lower->program.current_block);
-   memory->memory_global = uniform_base;
-   memory->memory_index_shift = store->index_shift;
-   memory->memory_offset = store->byte_offset;
+   memory->u.mem.global = uniform_base;
+   memory->u.mem.index_shift = store->index_shift;
+   memory->u.mem.offset = store->byte_offset;
    memory->memory_coherent =
       nir_intrinsic_has_access(store->intr) &&
       (nir_intrinsic_access(store->intr) &
@@ -3426,7 +3426,7 @@ apple9_emit_buffer_atomic(struct apple9_dag_lower *lower,
    if (memory && memory->op == AGX_APPLE9_VIR_DEVICE_ATOMIC_RESULT)
       memory = agx_apple9_instr_prev(memory);
    if (uniform_base && memory && memory->op == AGX_APPLE9_VIR_DEVICE_ATOMIC)
-      memory->memory_global = true;
+      memory->u.mem.global = true;
 
    if (address != AGX_APPLE9_VREG_INVALID &&
        !apple9_attach_indirect_address(&lower->program, memory, address))
@@ -4141,9 +4141,9 @@ apple9_emit_block(struct apple9_dag_lower *lower, struct util_dynarray *stores,
                return false;
             struct agx_apple9_vir_instr *store_ins =
                agx_apple9_block_last_instr(lower->program.current_block);
-            store_ins->memory_bits = bits;
-            store_ins->memory_offset = offset_B;
-            store_ins->local_index_kind = index_kind;
+            store_ins->u.mem.bits = bits;
+            store_ins->u.mem.offset = offset_B;
+            store_ins->u.mem.local_index_kind = index_kind;
             continue;
          }
          if (intr->intrinsic == nir_intrinsic_store_shared) {
@@ -4217,7 +4217,7 @@ apple9_emit_block(struct apple9_dag_lower *lower, struct util_dynarray *stores,
                                         idx, lower->shared_root))
                   return false;
                agx_apple9_block_last_instr(lower->program.current_block)
-                  ->memory_offset = imm_offset;
+                  ->u.mem.offset = imm_offset;
                c += w;
             }
             continue;
@@ -4256,8 +4256,8 @@ apple9_emit_block(struct apple9_dag_lower *lower, struct util_dynarray *stores,
                return false;
             struct agx_apple9_vir_instr *atomic =
                agx_apple9_block_last_instr(lower->program.current_block);
-            atomic->atomic_op = operation;
-            atomic->memory_components = components;
+            atomic->u.mem.atomic_op = operation;
+            atomic->u.mem.components = components;
             atomic->producer_scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_1;
             lower->ssa_to_vreg[intr->def.index * APPLE9_SSA_COMPONENTS] = result;
             continue;
@@ -4293,7 +4293,7 @@ apple9_emit_block(struct apple9_dag_lower *lower, struct util_dynarray *stores,
                                       AGX_APPLE9_VIR_PUBLICATION_TUPLE, 2,
                                       fields, 2, split);
             if (value != AGX_APPLE9_VREG_INVALID)
-               agx_apple9_block_last_instr(lower->program.current_block)->pub_layout =
+               agx_apple9_block_last_instr(lower->program.current_block)->u.pub.layout =
                   AGX_APPLE9_PUB_LAYOUT_PAIR;
             uint32_t pair[] = {value, value + 1};
             if (value == AGX_APPLE9_VREG_INVALID ||
@@ -4556,7 +4556,7 @@ apple9_emit_block(struct apple9_dag_lower *lower, struct util_dynarray *stores,
                                       sampler, false);
                }
                if (result != AGX_APPLE9_VREG_INVALID)
-                  agx_apple9_block_last_instr(lower->program.current_block)->texture_fetch = true;
+                  agx_apple9_block_last_instr(lower->program.current_block)->u.tex.fetch = true;
             }
             if (result == AGX_APPLE9_VREG_INVALID) {
                lower->reason = "could not emit Apple9 native image load";
@@ -4564,10 +4564,10 @@ apple9_emit_block(struct apple9_dag_lower *lower, struct util_dynarray *stores,
             }
             struct agx_apple9_vir_instr *sample =
                agx_apple9_block_last_instr(lower->program.current_block);
-            sample->texture_bindless = true;
+            sample->u.tex.texture_bindless = true;
             sample->src[sample->nr_srcs++] = tex_handle;
             if (bindless_sampler) {
-               sample->sampler_bindless = true;
+               sample->u.tex.sampler_bindless = true;
                sample->src[sample->nr_srcs++] = sampler_handle;
             }
             sample->memory_coherent = coherent;
@@ -4581,7 +4581,7 @@ apple9_emit_block(struct apple9_dag_lower *lower, struct util_dynarray *stores,
                   return false;
                }
             } else {
-               sample->texture_result_mask = mask;
+               sample->u.tex.result_mask = mask;
                sample->dest_components = util_bitcount(mask);
             }
             unsigned packed = 0;

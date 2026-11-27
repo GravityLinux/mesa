@@ -151,16 +151,16 @@ verify_binary_emission(const agx_apple9_vir_program *p)
          agx_apple9_packed_instruction packed = {};
          unsigned gprs = agx_apple9_mem_data_gprs(ins);
          bool ok = false;
-         if (ins->memory_components == 1) {
+         if (ins->u.mem.components == 1) {
             ok = agx_apple9_pack_device_store_scalar(
                p->phys[ins->src[0]], p->phys[ins->src[1]], ins->immediate,
-               ins->memory_bits,
+               ins->u.mem.bits,
                static_cast<agx_apple9_scoreboard_slot>(ins->scoreboard_slot),
                !(ins->live_after_mask & BITFIELD_BIT(1)), &packed);
          } else {
             ok = agx_apple9_pack_device_store_vector_u32(
                p->phys[ins->src[0]], p->phys[ins->src[gprs]], ins->immediate,
-               ins->memory_components,
+               ins->u.mem.components,
                static_cast<agx_apple9_scoreboard_slot>(ins->scoreboard_slot),
                !(ins->live_after_mask & BITFIELD_BIT(gprs)), &packed);
          }
@@ -485,7 +485,7 @@ TEST_F(Apple9RaAssignTest, WidePhiOverTenPredecessors)
    uint32_t phi_v = agx_apple9_vir_emit_phi_canonical(&p, merge, kNumArms);
    ASSERT_NE(phi_v, AGX_APPLE9_VREG_INVALID);
    auto *phi = agx_apple9_block_first_instr(merge);
-   ASSERT_NE(phi->phi_srcs, nullptr); /* Confirm sideband array is used! */
+   ASSERT_NE(phi->u.phi.srcs, nullptr); /* Confirm sideband array is used! */
    for (unsigned i = 0; i < kNumArms; ++i)
       *agx_apple9_vir_src_ptr(phi, i) = arm_vals[i];
 
@@ -698,7 +698,7 @@ TEST_F(Apple9RaAssignTest, AlignedTuplesCollectSplitReuseCacheAndRetainMask)
    {
       auto *pl = agx_apple9_last_instr(&p);
       pl->immediate = 0;
-      pl->memory_global = true;
+      pl->u.mem.global = true;
       pl->src[pl->nr_srcs++] = v4;
       pl->src[pl->nr_srcs++] = v4 + 1;
       agx_apple9_invalidate_uses(&p);
@@ -712,24 +712,24 @@ TEST_F(Apple9RaAssignTest, AlignedTuplesCollectSplitReuseCacheAndRetainMask)
       &p, AGX_APPLE9_VIR_DEVICE_LOAD,
       ind_srcs, 3, 0);
    ASSERT_NE(ind_load1, AGX_APPLE9_VREG_INVALID);
-   agx_apple9_last_instr(&p)->memory_bits = 32;
-   agx_apple9_last_instr(&p)->memory_components = 1;
-   agx_apple9_last_instr(&p)->memory_global = true;
+   agx_apple9_last_instr(&p)->u.mem.bits = 32;
+   agx_apple9_last_instr(&p)->u.mem.components = 1;
+   agx_apple9_last_instr(&p)->u.mem.global = true;
    agx_apple9_last_instr(&p)->producer_scoreboard_slot =
       AGX_APPLE9_SCOREBOARD_SLOT_AUTO;
-   agx_apple9_last_instr(&p)->device_load_index_kind =
+   agx_apple9_last_instr(&p)->u.mem.device_load_index_kind =
       AGX_APPLE9_DEVICE_LOAD_INDEX_RETAINED_GPR;
 
    uint32_t ind_load2 = agx_apple9_vir_emit(
       &p, AGX_APPLE9_VIR_DEVICE_LOAD,
       ind_srcs, 3, 0);
    ASSERT_NE(ind_load2, AGX_APPLE9_VREG_INVALID);
-   agx_apple9_last_instr(&p)->memory_bits = 32;
-   agx_apple9_last_instr(&p)->memory_components = 1;
-   agx_apple9_last_instr(&p)->memory_global = true;
+   agx_apple9_last_instr(&p)->u.mem.bits = 32;
+   agx_apple9_last_instr(&p)->u.mem.components = 1;
+   agx_apple9_last_instr(&p)->u.mem.global = true;
    agx_apple9_last_instr(&p)->producer_scoreboard_slot =
       AGX_APPLE9_SCOREBOARD_SLOT_AUTO;
-   agx_apple9_last_instr(&p)->device_load_index_kind =
+   agx_apple9_last_instr(&p)->u.mem.device_load_index_kind =
       AGX_APPLE9_DEVICE_LOAD_INDEX_RETAINED_GPR;
 
    /* Consume split_wide+1, ind_load1, ind_load2, v4+2, v4+3 in a vec3 store. */
@@ -1727,8 +1727,8 @@ TEST_F(Apple9RaAssignTest, UniformBindlessTextureSampleUnlocksHighGprs)
    ASSERT_NE(sample, AGX_APPLE9_VREG_INVALID);
    auto *tex = agx_apple9_last_instr(&p);
    ASSERT_EQ(tex->op, AGX_APPLE9_VIR_TEXTURE_SAMPLE);
-   tex->texture_uniform_bindless = true;
-   tex->texture_index = 4;
+   tex->u.tex.texture_uniform_bindless = true;
+   tex->u.tex.texture_index = 4;
    a9_test_set_output(&p, sample);
 
    cfg_init(&p, {b0});
@@ -1759,7 +1759,7 @@ TEST_F(Apple9RaAssignTest, UniformBindlessTextureSampleUnlocksHighGprs)
    apple9_ra_validate_error err = {};
    EXPECT_TRUE(apple9_ra_validate_post_ra(&p, &assign, &err)) << err.message;
 
-   tex->texture_uniform_bindless = false;
+   tex->u.tex.texture_uniform_bindless = false;
    EXPECT_TRUE(apple9_ra_validate_post_ra(&p, &assign, &err)) << err.message;
    for (unsigned c = 0; c < 4; ++c)
       gpr[sample + c] = 93 + c;
@@ -1791,11 +1791,11 @@ TEST_F(Apple9RaAssignTest, CollectCacheLruZeroCopyBypassAndCompactR64Steering)
       uint32_t ld = agx_apple9_vir_emit(
          &p, AGX_APPLE9_VIR_DEVICE_LOAD,
          srcs, 3, 0);
-      agx_apple9_last_instr(&p)->memory_components = 1;
-      agx_apple9_last_instr(&p)->memory_bits = 32;
+      agx_apple9_last_instr(&p)->u.mem.components = 1;
+      agx_apple9_last_instr(&p)->u.mem.bits = 32;
       agx_apple9_last_instr(&p)->scoreboard_slot =
          AGX_APPLE9_SCOREBOARD_SLOT_AUTO;
-      agx_apple9_last_instr(&p)->device_load_index_kind =
+      agx_apple9_last_instr(&p)->u.mem.device_load_index_kind =
          AGX_APPLE9_DEVICE_LOAD_INDEX_RETAINED_GPR;
       acc = emit_iadd(acc, ld);
 
@@ -1804,11 +1804,11 @@ TEST_F(Apple9RaAssignTest, CollectCacheLruZeroCopyBypassAndCompactR64Steering)
          uint32_t hld = agx_apple9_vir_emit(
             &p, AGX_APPLE9_VIR_DEVICE_LOAD,
             hot, 3, 0);
-         agx_apple9_last_instr(&p)->memory_components = 1;
-         agx_apple9_last_instr(&p)->memory_bits = 32;
+         agx_apple9_last_instr(&p)->u.mem.components = 1;
+         agx_apple9_last_instr(&p)->u.mem.bits = 32;
          agx_apple9_last_instr(&p)->scoreboard_slot =
             AGX_APPLE9_SCOREBOARD_SLOT_AUTO;
-         agx_apple9_last_instr(&p)->device_load_index_kind =
+         agx_apple9_last_instr(&p)->u.mem.device_load_index_kind =
             AGX_APPLE9_DEVICE_LOAD_INDEX_RETAINED_GPR;
          acc = emit_iadd(acc, hld);
       }
@@ -2661,7 +2661,7 @@ TEST_F(Apple9RaAssignTest, DeferredLoopBreakExitEdgeRestoresDivergentLanes)
    ASSERT_TRUE(agx_apple9_vir_emit_side_effect(
       &p, AGX_APPLE9_VIR_JMP_EXEC_NONE,
       nullptr, 0, 0));
-   agx_apple9_block_last_instr(b_header)->branch_target = b_pop;
+   agx_apple9_block_last_instr(b_header)->u.cf.branch_target = b_pop;
 
    /* Body: acc_next = acc_phi + base_val + idx_phi; idx_next = idx_phi + 1. */
    agx_apple9_block_begin(&p, b_body);
@@ -2670,7 +2670,7 @@ TEST_F(Apple9RaAssignTest, DeferredLoopBreakExitEdgeRestoresDivergentLanes)
    ASSERT_TRUE(agx_apple9_vir_emit_side_effect(
       &p, AGX_APPLE9_VIR_JMP_EXEC_ANY,
       nullptr, 0, 0));
-   agx_apple9_block_last_instr(b_body)->branch_target = b_header;
+   agx_apple9_block_last_instr(b_body)->u.cf.branch_target = b_header;
 
    /* Pop block: LOOP_MASK_POP restores all exiting lanes before b_break runs. */
    agx_apple9_block_begin(&p, b_pop);
@@ -2778,13 +2778,13 @@ TEST_F(Apple9RaAssignTest, DeferredLoopBreakExitEdgeRestoresDivergentLanes)
             continue;
          } else if (ins->op == AGX_APPLE9_VIR_JMP_EXEC_NONE) {
             if (active_mask == 0u) {
-               next = ins->branch_target;
+               next = ins->u.cf.branch_target;
                break;
             }
             continue;
          } else if (ins->op == AGX_APPLE9_VIR_JMP_EXEC_ANY) {
             if (active_mask != 0u) {
-               next = ins->branch_target;
+               next = ins->u.cf.branch_target;
                break;
             }
             continue;
@@ -2950,7 +2950,7 @@ TEST_F(Apple9RaAssignTest, SpilledPhiScratchCycleAtRegisterBound)
    ASSERT_TRUE(agx_apple9_vir_emit_side_effect(
       &p, AGX_APPLE9_VIR_JMP_EXEC_NONE,
       nullptr, 0, 0));
-   agx_apple9_block_last_instr(b1)->branch_target = b2;
+   agx_apple9_block_last_instr(b1)->u.cf.branch_target = b2;
 
    agx_apple9_block_begin(&p, b_body);
    uint32_t one = emit_imm(1u);
@@ -2958,7 +2958,7 @@ TEST_F(Apple9RaAssignTest, SpilledPhiScratchCycleAtRegisterBound)
    ASSERT_TRUE(agx_apple9_vir_emit_side_effect(
       &p, AGX_APPLE9_VIR_JMP_EXEC_ANY,
       nullptr, 0, 0));
-   agx_apple9_block_last_instr(b_body)->branch_target = b1;
+   agx_apple9_block_last_instr(b_body)->u.cf.branch_target = b1;
 
    agx_apple9_block_begin(&p, b2);
    uint32_t s0 = emit_iadd(p_a, p_b);

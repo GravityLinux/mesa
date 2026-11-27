@@ -509,8 +509,8 @@ TEST(Apple9SharedRa, MultiSlotSharedPrivateAndSharedAtomicOverlapWithoutWaits)
             uint32_t srcs[] = {one, idx[i]};
             vals[i] = agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_SHARED_ATOMIC, srcs, 2, 0);
             auto *ins = agx_apple9_last_instr(&p);
-            ins->atomic_op = AGX_APPLE9_ATOMIC_ADD;
-            ins->memory_components = 1;
+            ins->u.mem.atomic_op = AGX_APPLE9_ATOMIC_ADD;
+            ins->u.mem.components = 1;
             ins->producer_scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_AUTO;
          }
          ASSERT_NE(vals[i], AGX_APPLE9_VREG_INVALID);
@@ -592,7 +592,7 @@ TEST(Apple9SharedRa, AsyncImageStoresOverlapSixTuplesZeroJoinsAndDrainAtFence)
          if (I->op == AGX_APPLE9_VIR_DEVICE_FENCE &&
              I->immediate == AGX_APPLE9_FENCE_IMAGE_WRITE) {
             saw_fence = true;
-            fence_mask = I->fence_slot_mask;
+            fence_mask = I->u.fence.slot_mask;
          }
          if (I->op == AGX_APPLE9_VIR_WAIT) {
             if (!saw_fence && stores < count)
@@ -671,7 +671,7 @@ TEST(Apple9SharedRa, VectorSharedLoadStoreAllocatesAndPacksUint2Uint4)
             EXPECT_LE(p.phys[I->dest] + comps, 64u);
             ++loads;
          } else if (I->op == AGX_APPLE9_VIR_SHARED_STORE) {
-            EXPECT_EQ(I->memory_components, comps);
+            EXPECT_EQ(I->u.mem.components, comps);
             EXPECT_LE(p.phys[I->src[0]] + comps, 64u);
             for (unsigned c = 1; c < comps; ++c)
                EXPECT_EQ(p.phys[I->src[c]], p.phys[I->src[0]] + c);
@@ -839,7 +839,7 @@ TEST(Apple9SharedRa, ImageFenceSlotMaskPropagatesAcrossReadFreeLoop)
       else if (I->op == AGX_APPLE9_VIR_DEVICE_FENCE &&
                I->immediate == AGX_APPLE9_FENCE_IMAGE_WRITE) {
          fences++;
-         fence_mask = I->fence_slot_mask;
+         fence_mask = I->u.fence.slot_mask;
       }
    }
    EXPECT_EQ(fences, 1u);
@@ -1071,8 +1071,8 @@ TEST(Apple9SharedRa, TexturePublicationRotationAndBindlessHandleWarExemption)
       ASSERT_NE(results[i], AGX_APPLE9_VREG_INVALID);
       auto *sample = agx_apple9_last_instr(&p);
       ASSERT_EQ(sample->op, AGX_APPLE9_VIR_TEXTURE_SAMPLE);
-      sample->texture_bindless = true;
-      sample->sampler_bindless = true;
+      sample->u.tex.texture_bindless = true;
+      sample->u.tex.sampler_bindless = true;
       sample->src[sample->nr_srcs++] = tex_h;
       sample->src[sample->nr_srcs++] = smp_h;
    }
@@ -1199,7 +1199,7 @@ TEST(Apple9SharedRa, ImageFenceCfgFixpointAndReusedDeviceLoadWait)
           I->immediate == AGX_APPLE9_FENCE_IMAGE_WRITE) {
          ++fences;
          ASSERT_NE(img_slot, 0u);
-         EXPECT_NE(I->fence_slot_mask & BITFIELD_BIT(img_slot - 1), 0u)
+         EXPECT_NE(I->u.fence.slot_mask & BITFIELD_BIT(img_slot - 1), 0u)
             << "fence #" << fences << " missed reaching IMAGE_STORE slot " << img_slot;
          if (fences == 2)
             fence2_idx = i;
@@ -1605,7 +1605,7 @@ TEST(Apple9SharedRa, PublicationTupleSingleConsumerAndLateHandoffPlacement)
       uint32_t pair = a9_tuple(&p, AGX_APPLE9_VIR_PUBLICATION_TUPLE, 2, pair_src, 2,
                                false);
       ASSERT_NE(pair, AGX_APPLE9_VREG_INVALID);
-      agx_apple9_last_instr(&p)->pub_layout = AGX_APPLE9_PUB_LAYOUT_PAIR;
+      agx_apple9_last_instr(&p)->u.pub.layout = AGX_APPLE9_PUB_LAYOUT_PAIR;
 
       uint32_t s1 = a9_emit_tex_grad(&p, gsrc, 1, 0, 0, false, false);
       struct agx_apple9_vir_instr *pub0 = nullptr, *pair_ins = nullptr,
@@ -1613,7 +1613,7 @@ TEST(Apple9SharedRa, PublicationTupleSingleConsumerAndLateHandoffPlacement)
       for (unsigned i = 0; i < p.instruction_count; ++i) {
          auto *ins = a9_test_instr(&p, i);
          if (ins->op == AGX_APPLE9_VIR_PUBLICATION_TUPLE) {
-            if (ins->pub_layout == AGX_APPLE9_PUB_LAYOUT_PAIR)
+            if (ins->u.pub.layout == AGX_APPLE9_PUB_LAYOUT_PAIR)
                pair_ins = ins;
             else if (!pub0)
                pub0 = ins;

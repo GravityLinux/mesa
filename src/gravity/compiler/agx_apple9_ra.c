@@ -168,10 +168,10 @@ apple9_async(const struct agx_apple9_vir_instr *ins)
    case AGX_APPLE9_VIR_IMAGE_STORE:
       return true;
    case AGX_APPLE9_VIR_GET_SR:
-      return ins->get_sr_kind == AGX_APPLE9_GET_SR_ASYNC ||
+      return ins->u.sr.kind == AGX_APPLE9_GET_SR_ASYNC ||
              ins->producer_scoreboard_slot != AGX_APPLE9_SCOREBOARD_SLOT_NONE;
    case AGX_APPLE9_VIR_DEVICE_ATOMIC:
-      return !ins->atomic_discard;
+      return !ins->u.mem.atomic_discard;
    default:
       return false;
    }
@@ -289,7 +289,7 @@ apple9_can_fold_wait(const struct agx_apple9_vir_instr *ins,
        agx_apple9_instr_dependency_layout(ins) == AGX_APPLE9_DEPENDENCY_NONE)
       return false;
    if (ins->op == AGX_APPLE9_VIR_TILE_FENCE)
-      return ins->block_store_fence && ins->immediate == 0x300 &&
+      return ins->u.fence.block_store && ins->immediate == 0x300 &&
              producer->op == AGX_APPLE9_VIR_BLOCK_IMAGE_STORE;
    if (producer->op == AGX_APPLE9_VIR_SPILL_STORE)
       return true;
@@ -355,7 +355,7 @@ apple9_can_fold_pending(const struct agx_apple9_vir_instr *ins,
          if (any_only_b && (!commutative || any_only_a))
             return false;
       }
-      if ((ins->alu_src_uniform_mask & 1u) && ins->nr_srcs == 1 &&
+      if ((ins->u.alu.src_uniform_mask & 1u) && ins->nr_srcs == 1 &&
           apple9_pending_result(p, ins->src[0]))
          return false;
    }
@@ -388,7 +388,7 @@ apple9_completion_barrier(const struct agx_apple9_vir_instr *ins, bool drain)
 {
    if (ins->op == AGX_APPLE9_VIR_ABI_RETURN)
       return true;
-   if (ins->op == AGX_APPLE9_VIR_TILE_FENCE && ins->block_store_fence &&
+   if (ins->op == AGX_APPLE9_VIR_TILE_FENCE && ins->u.fence.block_store &&
        ins->immediate == 0x300)
       return false;
    if (apple9_after_logical_end(ins))
@@ -408,14 +408,14 @@ apple9_resource_hazard(const struct agx_apple9_vir_instr *ins,
    if (producer->op == AGX_APPLE9_VIR_MESH_CONTROL &&
        ins->op == AGX_APPLE9_VIR_MESH_SUBMIT_CHANNEL)
       return true;
-   if (ins->op == AGX_APPLE9_VIR_TILE_FENCE && ins->block_store_fence &&
+   if (ins->op == AGX_APPLE9_VIR_TILE_FENCE && ins->u.fence.block_store &&
        ins->immediate == 0x300)
       return producer->op == AGX_APPLE9_VIR_BLOCK_IMAGE_STORE;
    /* Block-image stores and image-write parameter tuples publish on slot 1,
     * and image writes wait on slot 1 for their parameters. */
    const struct agx_apple9_pub_layout_info *linfo =
       ins->op == AGX_APPLE9_VIR_PUBLICATION_TUPLE
-         ? agx_apple9_pub_layout_info(ins->pub_layout)
+         ? agx_apple9_pub_layout_info(ins->u.pub.layout)
          : NULL;
    return (ins->op == AGX_APPLE9_VIR_BLOCK_IMAGE_STORE ||
            (linfo && linfo->slot1_hazard) ||
@@ -452,8 +452,8 @@ apple9_lane_hazard(const struct agx_apple9_vir_instr *ins,
          unsigned width = 1;
          if (s == 0 && producer->src[s] >= PUB_BASE) {
             if (producer->op == AGX_APPLE9_VIR_TEXTURE_SAMPLE &&
-                producer->texture_form == AGX_APPLE9_TEX_FORM_GRAD) {
-               unsigned dim = producer->texture_dimension;
+                producer->u.tex.form == AGX_APPLE9_TEX_FORM_GRAD) {
+               unsigned dim = producer->u.tex.dimension;
                width = (dim == 3 || dim == 1 || dim == 4) ? 16 : 8;
             } else if (producer->op == AGX_APPLE9_VIR_IMAGE_STORE) {
                width = agx_apple9_image_store_pub_count(producer);
@@ -487,8 +487,8 @@ apple9_lane_hazard(const struct agx_apple9_vir_instr *ins,
         ins->op == AGX_APPLE9_VIR_DEVICE_ATOMIC) &&
        (producer->op == AGX_APPLE9_VIR_DEVICE_LOAD ||
         producer->op == AGX_APPLE9_VIR_DEVICE_ATOMIC) &&
-       ins->memory_global == producer->memory_global &&
-       (ins->memory_global || ins->immediate == producer->immediate))
+       ins->u.mem.global == producer->u.mem.global &&
+       (ins->u.mem.global || ins->immediate == producer->immediate))
       return true;
    if (ins->op == AGX_APPLE9_VIR_PRIVATE_STORE &&
        producer->op == AGX_APPLE9_VIR_PRIVATE_LOAD)
@@ -600,7 +600,7 @@ apple9_acquire_hazard(const struct agx_apple9_vir_instr *ins,
    const bool is_acquire_read =
       producer->op == AGX_APPLE9_VIR_DEVICE_LOAD ||
       (producer->op == AGX_APPLE9_VIR_DEVICE_ATOMIC &&
-       !producer->atomic_discard) ||
+       !producer->u.mem.atomic_discard) ||
       producer->op == AGX_APPLE9_VIR_SHARED_LOAD ||
       producer->op == AGX_APPLE9_VIR_SHARED_ATOMIC;
    if (!is_acquire_read)
@@ -996,7 +996,7 @@ agx_apple9_schedule_physical(struct agx_apple9_vir_program *program,
       const struct agx_apple9_vir_instr *last = agx_apple9_block_last_instr(block);
       if (last && (last->op == AGX_APPLE9_VIR_JMP_EXEC_ANY ||
                    last->op == AGX_APPLE9_VIR_JMP_EXEC_NONE))
-         succ[1] = last->branch_target;
+         succ[1] = last->u.cf.branch_target;
       nir_block *exit = block->nir_exit ?: block->nir;
       for (unsigned s = 0; exit && s < 2; ++s) {
          if (!exit->successors[s])
@@ -1036,8 +1036,8 @@ agx_apple9_schedule_physical(struct agx_apple9_vir_program *program,
       agx_apple9_foreach_instr_in_block(block, orig_ins) {
          const unsigned i = orig_ins->index;
          struct agx_apple9_vir_instr ins = *orig_ins;
-         if (ins.branch_target)
-            ins.branch_target = blocks[ins.branch_target->index];
+         if (agx_apple9_vir_has_branch_target(ins.op) && ins.u.cf.branch_target)
+            ins.u.cf.branch_target = blocks[ins.u.cf.branch_target->index];
          if (ins.op == AGX_APPLE9_VIR_DEVICE_ATOMIC_RESULT) {
             struct agx_apple9_vir_instr *prev = agx_apple9_last_instr(&out);
             assert(prev && prev->op == AGX_APPLE9_VIR_DEVICE_ATOMIC);
@@ -1082,9 +1082,9 @@ agx_apple9_schedule_physical(struct agx_apple9_vir_program *program,
           * materialized-wait IOR rX, rX, rX) to a 2-byte WAIT (or nothing
           * if already complete) instead of emitting a 4-byte ALU self-copy. */
          if (apple9_identity(&ins) && ins.dest == ins.src[0] &&
-             ins.dest < PUB_BASE && !ins.alu_src_uniform_mask &&
-             !ins.alu_src_immediate_mask && !ins.saturate &&
-             !ins.src_abs_mask && !ins.src_neg_mask) {
+             ins.dest < PUB_BASE && !ins.u.alu.src_uniform_mask &&
+             !ins.u.alu.src_immediate_mask && !ins.saturate &&
+             !ins.u.alu.src_abs_mask && !ins.u.alu.src_neg_mask) {
             if (fold) {
                retire |= BITFIELD_BIT(fold - 1);
                fold = 0;
@@ -1126,7 +1126,7 @@ agx_apple9_schedule_physical(struct agx_apple9_vir_program *program,
                if (all_img_store)
                   active_img_slots |= (uint8_t)BITFIELD_BIT(slot - 1);
             }
-            ins.fence_slot_mask = active_img_slots;
+            ins.u.fence.slot_mask = active_img_slots;
             if (active_img_slots)
                apple9_complete(&state, active_img_slots);
          }
@@ -1287,7 +1287,7 @@ agx_apple9_schedule_physical(struct agx_apple9_vir_program *program,
                         ins->immediate == AGX_APPLE9_FENCE_IMAGE_WRITE_FS ||
                         ins->immediate == AGX_APPLE9_FENCE_IMAGE_WRITE_WORKGROUP ||
                         ins->immediate == AGX_APPLE9_FENCE_IMAGE_WRITE_WORKGROUP_MEM)) {
-               ins->fence_slot_mask |= m;
+               ins->u.fence.slot_mask |= m;
                m = 0;
             }
          }
@@ -1317,12 +1317,12 @@ agx_apple9_schedule_physical(struct agx_apple9_vir_program *program,
    if (all_img_store_slots) {
       agx_apple9_foreach_instr_global(&out, _b, ins) {
          if (ins->op == AGX_APPLE9_VIR_DEVICE_FENCE &&
-             !ins->fence_slot_mask &&
+             !ins->u.fence.slot_mask &&
              (ins->immediate == AGX_APPLE9_FENCE_IMAGE_WRITE ||
               ins->immediate == AGX_APPLE9_FENCE_IMAGE_WRITE_FS ||
               ins->immediate == AGX_APPLE9_FENCE_IMAGE_WRITE_WORKGROUP ||
               ins->immediate == AGX_APPLE9_FENCE_IMAGE_WRITE_WORKGROUP_MEM))
-            ins->fence_slot_mask = (uint8_t)all_img_store_slots;
+            ins->u.fence.slot_mask = (uint8_t)all_img_store_slots;
       }
    }
    out.private_size = program->private_size;

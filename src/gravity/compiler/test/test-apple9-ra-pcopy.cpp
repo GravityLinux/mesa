@@ -798,7 +798,7 @@ TEST_F(Apple9RaPcopyTest, WideSidebandPhiOver10Preds)
       cfg_add_edge(leaves[i], merge);
 
    agx_apple9_vir_instr *phi_ins = agx_apple9_block_first_instr(merge);
-   ASSERT_NE(phi_ins->phi_srcs, nullptr);
+   ASSERT_NE(phi_ins->u.phi.srcs, nullptr);
    ASSERT_EQ(agx_apple9_vir_nr_srcs(phi_ins), N);
    for (unsigned i = 0; i < N; ++i)
       *agx_apple9_vir_src_ptr(phi_ins, i) = leaf_vals[i];

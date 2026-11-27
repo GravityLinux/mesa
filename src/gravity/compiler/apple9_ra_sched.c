@@ -94,7 +94,7 @@ is_tex_publication_tuple(const struct agx_apple9_vir_instr *ins)
    if (ins->op != AGX_APPLE9_VIR_PUBLICATION_TUPLE)
       return false;
    const struct agx_apple9_pub_layout_info *linfo =
-      agx_apple9_pub_layout_info(ins->pub_layout);
+      agx_apple9_pub_layout_info(ins->u.pub.layout);
    return linfo && linfo->is_tex;
 }
 
@@ -247,7 +247,7 @@ apple9_ra_schedule_resources(const struct agx_apple9_vir_instr *ins,
        * publication order so store tuples never pile up past the hardware bank. */
       *reads |= APPLE9_RA_SCHED_PUBLICATION;
       if (!is_tex_publication_tuple(ins) ||
-          ins->pub_layout == AGX_APPLE9_PUB_LAYOUT_SINGLE)
+          ins->u.pub.layout == AGX_APPLE9_PUB_LAYOUT_SINGLE)
          *writes |= APPLE9_RA_SCHED_PUBLICATION;
       return;
    default:
@@ -322,7 +322,7 @@ apple9_ra_dependency_delay(const struct agx_apple9_vir_instr *ins)
    case AGX_APPLE9_VIR_PREDICATE_COMPARE:
       return 5;
    case AGX_APPLE9_VIR_GET_SR:
-      return ins->get_sr_kind == AGX_APPLE9_GET_SR_ZEXT16 ? 2 : 5;
+      return ins->u.sr.kind == AGX_APPLE9_GET_SR_ZEXT16 ? 2 : 5;
    case AGX_APPLE9_VIR_SELECT:
       return 3;
    default:
@@ -414,11 +414,11 @@ apple9_ra_async(const struct agx_apple9_vir_instr *ins)
    case AGX_APPLE9_VIR_IMAGE_STORE:
       return true;
    case AGX_APPLE9_VIR_GET_SR:
-      return ins->get_sr_kind == AGX_APPLE9_GET_SR_ASYNC ||
-             ins->get_sr_kind == AGX_APPLE9_GET_SR_FIXED_SLOT1 ||
+      return ins->u.sr.kind == AGX_APPLE9_GET_SR_ASYNC ||
+             ins->u.sr.kind == AGX_APPLE9_GET_SR_FIXED_SLOT1 ||
              ins->producer_scoreboard_slot != AGX_APPLE9_SCOREBOARD_SLOT_NONE;
    case AGX_APPLE9_VIR_DEVICE_ATOMIC:
-      return !ins->atomic_discard;
+      return !ins->u.mem.atomic_discard;
    default:
       return false;
    }
@@ -461,12 +461,12 @@ apple9_ra_source_width(const struct agx_apple9_vir_instr *ins, unsigned source)
    if ((ins->op == AGX_APPLE9_VIR_DEVICE_ATOMIC ||
         ins->op == AGX_APPLE9_VIR_SHARED_ATOMIC) &&
        source == 0)
-      return MAX2((unsigned)ins->memory_components, 1u);
+      return MAX2((unsigned)ins->u.mem.components, 1u);
    if (agx_apple9_device_store_is_indirect(ins) &&
        source == agx_apple9_mem_data_gprs(ins) + 1)
       return 2;
    if (agx_apple9_device_atomic_is_indirect(ins) &&
-       source == MAX2((unsigned)ins->memory_components, 1u) + 1)
+       source == MAX2((unsigned)ins->u.mem.components, 1u) + 1)
       return 2;
    if ((agx_apple9_device_load_is_indirect(ins) && source == 1) ||
        (agx_apple9_device_load_is_pointer(ins) && source == 0))
@@ -508,7 +508,7 @@ apple9_ra_dest_group(const struct agx_apple9_vir_instr *ins)
    }
 
    if (ins->op == AGX_APPLE9_VIR_GET_SR &&
-       ins->get_sr_kind == AGX_APPLE9_GET_SR_SYNC)
+       ins->u.sr.kind == AGX_APPLE9_GET_SR_SYNC)
       g.max_gpr = 63;
 
    /* Silicon-proven multi-component killed-source reuse (T08a / T06c):
@@ -955,7 +955,7 @@ tex_sample_pub_words(const struct agx_apple9_vir_program *p,
        defs[pub_v]->op == AGX_APPLE9_VIR_PUBLICATION_TUPLE) {
       const struct agx_apple9_vir_instr *pub = defs[pub_v];
       const struct agx_apple9_pub_layout_info *linfo =
-         agx_apple9_pub_layout_info(pub->pub_layout);
+         agx_apple9_pub_layout_info(pub->u.pub.layout);
       unsigned align = linfo ? linfo->align : 1u;
       return ALIGN_NPOT(MAX2((unsigned)pub->dest_components, 1u), align);
    }
@@ -1014,7 +1014,7 @@ choose_vir_instr(struct vir_sched_state *s)
       if (is_tex_publication_tuple(n->instr) &&
           (!s->latency || n->ready <= s->position)) {
          const struct agx_apple9_pub_layout_info *linfo =
-            agx_apple9_pub_layout_info(n->instr->pub_layout);
+            agx_apple9_pub_layout_info(n->instr->u.pub.layout);
          unsigned align = linfo ? linfo->align : 1u;
          ready_tex_pub_words +=
             ALIGN_NPOT(MAX2((unsigned)n->instr->dest_components, 1u), align);
@@ -1860,14 +1860,14 @@ apple9_ra_remat_cross_block(struct agx_apple9_vir_program *p,
          if (BITSET_TEST(disqualify, v) || ext_use_blks[v] == 0 ||
              !u_sparse_bitset_test(&liveness->live_out[b], v))
             continue;
-         if (I->alu_src_uniform_mask && has_store_uniform)
-            continue;
          bool is_imm = (I->op == AGX_APPLE9_VIR_IMM && !I->local_control &&
                         agx_apple9_vir_nr_srcs(I) == 0);
          bool small_imm = is_imm && I->immediate <= 0x7fu;
          if (!high_blk && !small_imm)
             continue;
          if (!is_imm && !is_remat_long_span_alu(p, pub_defs, I))
+            continue;
+         if (!is_imm && I->u.alu.src_uniform_mask && has_store_uniform)
             continue;
          cands[cand_count++] = I;
       }
@@ -1949,8 +1949,6 @@ apple9_ra_remat_cross_block(struct agx_apple9_vir_program *p,
                *imm_copy = *s0_imm;
                imm_copy->dest = new_imm_v;
                imm_copy->dest_components = 1;
-               imm_copy->phi_srcs = NULL;
-               imm_copy->phi_src_count = 0;
                imm_copy->kill_mask = 0;
                imm_copy->retain_mask = 0;
                imm_copy->live_after_mask = 0;
@@ -1983,8 +1981,6 @@ apple9_ra_remat_cross_block(struct agx_apple9_vir_program *p,
             *copy = *orig;
             copy->dest = new_v;
             copy->dest_components = 1;
-            copy->phi_srcs = NULL;
-            copy->phi_src_count = 0;
             copy->kill_mask = 0;
             copy->retain_mask = 0;
             copy->live_after_mask = 0;

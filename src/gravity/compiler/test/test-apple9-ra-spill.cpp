@@ -663,7 +663,7 @@ TEST(Apple9RaSpill, WidePhiOver10PredsSpillAndRepair)
    uint32_t phi_v = agx_apple9_vir_emit_phi_canonical(&p, b_merge, 16);
    ASSERT_NE(phi_v, AGX_APPLE9_VREG_INVALID);
    agx_apple9_vir_instr *phi = agx_apple9_last_instr(&p);
-   ASSERT_NE(phi->phi_srcs, nullptr);
+   ASSERT_NE(phi->u.phi.srcs, nullptr);
    for (unsigned k = 0; k < 16; ++k) {
       unsigned pred_idx = agx_apple9_block_pred_index(b_merge, b_tree[15 + k]);
       ASSERT_NE(pred_idx, UINT_MAX);
@@ -692,7 +692,7 @@ TEST(Apple9RaSpill, WidePhiOver10PredsSpillAndRepair)
    for (agx_apple9_vir_instr *I = agx_apple9_block_first_instr(b_merge);
         I && I->op == AGX_APPLE9_VIR_PHI; I = agx_apple9_instr_next(I)) {
       EXPECT_EQ(agx_apple9_vir_nr_srcs(I), 16u);
-      EXPECT_NE(I->phi_srcs, nullptr);
+      EXPECT_NE(I->u.phi.srcs, nullptr);
       ++merge_phis;
    }
    EXPECT_GE(merge_phis, 1u);
@@ -845,7 +845,7 @@ TEST(Apple9RaRepairSsa, LocalDiamondLoopAndSidebandPhi)
       ASSERT_NE(phi, nullptr);
       ASSERT_EQ(phi->op, AGX_APPLE9_VIR_PHI);
       EXPECT_EQ(agx_apple9_vir_nr_srcs(phi), 16u);
-      EXPECT_NE(phi->phi_srcs, nullptr);
+      EXPECT_NE(phi->u.phi.srcs, nullptr);
       agx_apple9_vir_finish(&p);
    }
 }

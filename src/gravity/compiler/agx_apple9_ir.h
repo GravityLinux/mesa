@@ -578,143 +578,166 @@ enum agx_apple9_local_index_kind {
    AGX_APPLE9_LOCAL_INDEX_GPR,
 };
 
+enum agx_apple9_vir_extra_kind {
+   AGX_APPLE9_VIR_EXTRA_NONE = 0,
+   AGX_APPLE9_VIR_EXTRA_ALU,
+   AGX_APPLE9_VIR_EXTRA_MEM,
+   AGX_APPLE9_VIR_EXTRA_TEX,
+   AGX_APPLE9_VIR_EXTRA_PHI,
+   AGX_APPLE9_VIR_EXTRA_CF,
+   AGX_APPLE9_VIR_EXTRA_UNI,
+   AGX_APPLE9_VIR_EXTRA_PUB,
+   AGX_APPLE9_VIR_EXTRA_SR,
+   AGX_APPLE9_VIR_EXTRA_FENCE,
+};
+
+/* Op-family-specific payload for struct agx_apple9_vir_instr. Only the union
+ * arm selected by agx_apple9_vir_extra_kind(I->op) is active; opcodes with
+ * AGX_APPLE9_VIR_EXTRA_NONE leave the union zeroed. */
+union agx_apple9_vir_extra {
+   /* AGX_APPLE9_VIR_EXTRA_ALU (24 bytes): ALU, SELECT, PREDICATE_COMPARE,
+    * FSAT, PACK ops, SUBGROUP_{SHUFFLE,ROTATE}, INTERPOLATION_POSITION,
+    * MESH_CONTROL. */
+   struct {
+      /* Validated ALU operand slots can name uniform words; floating operands
+       * may also name exact constants. src[] holds only GPR inputs in operand
+       * order; these masks/modifiers refer to hardware operand slots. */
+      uint32_t src_value[4];
+      /* Floating source modifiers apply absolute value before negation. */
+      uint8_t src_abs_mask;
+      uint8_t src_neg_mask;
+      /* Disjoint masks for inline uniform words and inline immediates. */
+      uint8_t src_uniform_mask;
+      uint8_t src_immediate_mask;
+      /* Register operand slots read as 16-bit halves: high half when set in
+       * src_hi_mask, sign- rather than zero-extended in src_sext_mask. */
+      uint8_t src_half_mask;
+      uint8_t src_hi_mask;
+      uint8_t src_sext_mask;
+      /* Predicate compare form (enum agx_apple9_predicate_form) for
+       * AGX_APPLE9_VIR_PREDICATE_COMPARE (full uint8_t so out-of-range
+       * values fail validation cleanly). */
+      uint8_t predicate_form;
+   } alu;
+
+   /* AGX_APPLE9_VIR_EXTRA_MEM (12 bytes): DEVICE_{LOAD,STORE,ATOMIC},
+    * SHARED_{LOAD,STORE,ATOMIC}, LOCAL_STORE, PRIVATE_{LOAD,STORE}, TILE_LOAD. */
+   struct {
+      int16_t offset;
+      /* Element width in bits (0 defaults to u32; narrow ops use 8 or 16). */
+      uint8_t bits;
+      /* Number of scalar lanes read or written by a memory instruction. */
+      uint8_t components;
+      /* Address = base64 + (zero_extend(index32) << index_shift) + offset. */
+      uint8_t index_shift;
+      /* enum agx_apple9_atomic_op for DEVICE_ATOMIC / SHARED_ATOMIC. */
+      uint8_t atomic_op;
+      uint8_t tile_sample_mask;
+      /* Device-load sequence and index lifetime, independent of completion. */
+      uint8_t device_load_flags;
+      /* enum agx_apple9_device_load_index_kind for DEVICE_LOAD. */
+      uint8_t device_load_index_kind;
+      /* enum agx_apple9_local_index_kind for LOCAL_STORE. */
+      uint8_t local_index_kind;
+      /* Access uses a global 64-bit address rather than a binding. */
+      bool global : 1;
+      bool atomic_discard : 1;
+      uint8_t _pad : 6;
+   } mem;
+
+   /* AGX_APPLE9_VIR_EXTRA_TEX (12 bytes): TEXTURE_SAMPLE, IMAGE_STORE,
+    * BLOCK_IMAGE_STORE. */
+   struct {
+      /* Immediate texel offset: signed 4-bit x | y << 4 | z << 8. */
+      uint16_t offset;
+      uint8_t texture_index;
+      uint8_t sampler_index;
+      uint8_t dimension;
+      /* Texture instruction form (enum agx_apple9_texture_form). */
+      uint8_t form;
+      /* Logical RGBA channels returned in ascending order (0 = RGBA). */
+      uint8_t result_mask;
+      /* Element width for IMAGE_STORE (0 defaults to 32; 16 selects 4-word pub). */
+      uint8_t image_bits;
+      /* Inline UQ4.2 immediate explicit LOD (0..63; full byte for validation). */
+      uint8_t imm_lod_uq4_2;
+      /* Gather channel index (0..3; full byte for validation). */
+      uint8_t gather_component;
+      bool shadow : 1;
+      bool min_lod : 1;
+      bool fetch : 1;
+      bool lod_query : 1;
+      bool multisampled : 1;
+      /* 1x BLOCK_IMAGE_STORE inside MSAA pass: select sample 0 (mode |= 0x40). */
+      bool sample_zero : 1;
+      bool gather : 1;
+      /* Hardware sparse residency return (byte 10 bit 1). */
+      bool sparse : 1;
+      bool has_offset : 1;
+      /* Register-supplied bindless table indices appended as last sources. */
+      bool texture_bindless : 1;
+      bool sampler_bindless : 1;
+      /* Uniform-supplied bindless handles in texture_index / sampler_index. */
+      bool texture_uniform_bindless : 1;
+      bool sampler_uniform_bindless : 1;
+      bool imm_lod : 1;
+      uint8_t _pad : 2;
+   } tex;
+
+   /* AGX_APPLE9_VIR_EXTRA_PHI (16 bytes): sideband source array for canonical
+    * variable-arity VIR_PHI with more than AGX_APPLE9_MAX_VIR_SRCS preds. */
+   struct {
+      uint32_t *srcs;
+      uint32_t src_count;
+   } phi;
+
+   /* AGX_APPLE9_VIR_EXTRA_CF (8 bytes): JMP_EXEC_ANY, JMP_EXEC_NONE, OBJECT_CALL. */
+   struct {
+      /* Stable destination identity; byte displacement is computed at packing. */
+      struct agx_apple9_block *branch_target;
+   } cf;
+
+   /* AGX_APPLE9_VIR_EXTRA_UNI (4 bytes): STORE_UNIFORM fused integer ALU. */
+   struct {
+      /* enum agx_apple9_vir_opcode (0 = copy, IADD/ISUB/IMAD/IMUL_WIDE). */
+      uint16_t op;
+      bool is_signed : 1;
+      uint8_t _pad : 7;
+   } uni;
+
+   /* AGX_APPLE9_VIR_EXTRA_PUB (1 byte): AGX_APPLE9_VIR_PUBLICATION_TUPLE. */
+   struct {
+      /* enum agx_apple9_pub_layout. */
+      uint8_t layout;
+   } pub;
+
+   /* AGX_APPLE9_VIR_EXTRA_SR (1 byte): AGX_APPLE9_VIR_GET_SR. */
+   struct {
+      /* enum agx_apple9_get_sr_kind. */
+      uint8_t kind;
+   } sr;
+
+   /* AGX_APPLE9_VIR_EXTRA_FENCE (2 bytes): DEVICE_FENCE, TILE_FENCE. */
+   struct {
+      /* 6-bit scoreboard slot drain mask for FENCE_IMAGE_WRITE (bits 12..17);
+       * stored as full uint8_t so out-of-range masks fail validation cleanly. */
+      uint8_t slot_mask;
+      /* Companion TILE_FENCE(0x300) emitted by BLOCK_IMAGE_STORE. */
+      bool block_store : 1;
+      uint8_t _pad : 7;
+   } fence;
+};
+
 struct agx_apple9_vir_instr {
    enum agx_apple9_vir_opcode op;
    uint32_t dest;
-   /* Number of adjacent SSA values and physical GPRs defined at dest.
-    * Scalar instructions define one value. Native vector memory loads and
-    * COLLECT define one two-, three-, or four-register tuple. A native load
-    * uses one scoreboard allocation for the complete tuple. */
-   uint8_t dest_components;
-   /* Scalar device-memory element width.  Zero is the established u32
-    * default; compiler-authored narrow operations use 8 or 16 explicitly. */
-   uint8_t memory_bits;
-   /* Local-output store index source, independent of data width. */
-   enum agx_apple9_local_index_kind local_index_kind;
-   /* Number of scalar lanes read or written by a memory instruction.  Loads
-    * also define an adjacent dest_components tuple; stores have no SSA
-    * destination and carry their ordered data values in src[0..N-1]. */
-   uint8_t memory_components;
-   /* Address = base64 + (zero_extend(index32) << shift) + signed byte offset.
-    * Shift 0..4 is independent of element width and component count. */
-   uint8_t memory_index_shift;
-   int16_t memory_offset;
-   uint8_t tile_sample_mask;
-   enum agx_apple9_atomic_op atomic_op;
-   bool atomic_discard;
-   /* Preserve required memory reads even when their SSA results are dead. */
-   bool memory_volatile;
-   /* Device-coherent / L1-bypass access (memory_coherence_device). */
-   bool memory_coherent;
-   /* The access uses a global address rather than a binding, through a GPR
-    * pair or a uniform pair, and may alias any other global access. */
-   bool memory_global;
-   uint8_t texture_index, sampler_index;
-   uint32_t src[AGX_APPLE9_MAX_VIR_SRCS];
-   uint8_t texture_dimension;
-   bool texture_shadow;
-   /* Gradient samples clamp the selected LOD from below by the signed Q6
-    * value in bits 16..27 of coordinate word 3; biased 2D samples by the
-    * one in its low 12 bits. Biased array samples carry theirs in word 2
-    * without this flag. */
-   bool texture_min_lod;
-   bool texture_fetch;
-   bool texture_lod_query;
-   bool texture_multisampled;
-   /* For 1x BLOCK_IMAGE_STORE inside an MSAA pass: select sample 0 (mode |= 0x40)
-    * instead of hardware MSAA averaging. */
-   bool block_store_sample_zero;
-   /* Gather one channel (texture_gather_component) of the 2x2 footprint at
-    * the view's base level, returned as a dense RGBA tuple. */
-   bool texture_gather;
-   /* Hardware sparse residency return: appends the residency code word after
-    * the packed color channels (byte 10 bit 1). */
-   bool texture_sparse;
-   /* Immediate texel offset: signed 4-bit x | y << 4 | z << 8. */
-   bool texture_has_offset;
-   uint16_t texture_offset;
-   /* Register-supplied table indices, appended as the last sources in this
-    * order, replace the immediate texture and sampler indices. */
-   bool texture_bindless;
-   bool sampler_bindless;
-   /* Uniform-supplied bindless handles (u0..u127 for TEXTURE_SAMPLE; even
-    * u0..u126 pair with zero upper word for IMAGE_STORE) stored in
-    * texture_index / sampler_index without consuming GPR sources. */
-   bool texture_uniform_bindless;
-   bool sampler_uniform_bindless;
-   /* Inline UQ4.2 immediate explicit LOD (mode 0x0009, 2D only, byte[11] =
-    * texture_imm_lod_uq4_2 in 0..63; restricted to 0 in 20B bindless mode). */
-   bool texture_imm_lod;
-   uint8_t texture_imm_lod_uq4_2;
-   /* For SELECT: when true, src2/src3 immediates use wide 9-bit signed
-    * minifloat encoding (bit 18 = 0) instead of 8-bit integer immediates
-    * (bit 18 = 1). */
-   bool select_float_immediates;
-   uint8_t texture_gather_component;
-   /* Logical RGBA channels returned in ascending channel order, packed at
-    * dest. Zero retains the default RGBA selection for VIR callers. */
-   uint8_t texture_result_mask;
    uint32_t immediate;
-   /* STORE_UNIFORM may compute its value directly into the uniform file.
-    * immediate is the uniform word; these describe the fused integer ALU. */
-   enum agx_apple9_vir_opcode uniform_op;
-   bool uniform_signed;
-   /* Stable destination identity; byte displacement is computed at packing. */
-   struct agx_apple9_block *branch_target;
-   /* A mask transition within a straight-line leaf region, rather than a
-    * NIR CFG edge. It remains an ordered effect inside the allocation block. */
-   bool local_control;
-   /* Physical spill/fill traffic lowered from RA_MEM (covers both compact
-    * SPILL_LOAD/SPILL_STORE and indexed PRIVATE_LOAD/PRIVATE_STORE >= 1024/2048
-    * words, where `immediate` is the exact scratch word). */
-   bool spill_access;
-   /* Marks physical-operand parallel-copy/spill instructions (VIR_MOV,
-    * VIR_SWAP, VIR_IMM, VIR_SPILL_LOAD, VIR_SPILL_STORE) emitted by
-    * apple9_ra_pcopy before program->physical is set. */
-   bool phys_op;
-   /* Sideband source array for canonical variable-arity VIR_PHI with more than
-    * AGX_APPLE9_MAX_VIR_SRCS predecessors. When non-NULL, holds `phi_src_count`
-    * SSA values indexed by logical predecessor index; otherwise inline
-    * `src[0..nr_srcs-1]` is used. Access via agx_apple9_vir_nr_srcs() /
-    * agx_apple9_vir_src() / agx_apple9_vir_src_ptr(). */
-   uint32_t *phi_srcs;
-   uint32_t phi_src_count;
-   uint8_t nr_srcs;
+   /* Transient pass-local instruction index (assigned on demand by passes that
+    * need dense per-instruction integer IDs; never maintained across edits). */
+   unsigned index;
+   uint32_t src[AGX_APPLE9_MAX_VIR_SRCS];
 
-   /* Floating source modifiers apply absolute value before negation. */
-   uint8_t src_abs_mask, src_neg_mask;
-   /* Validated ALU operand slots can name uniform words; floating operands
-    * may also name exact constants.
-    * src[] contains only their GPR inputs, in operand order. Liveness and SSA
-    * use lists refer to that compact GPR list; these masks and modifiers refer
-    * to the hardware operand slots. Uniform and immediate masks are disjoint. */
-   uint8_t alu_src_uniform_mask, alu_src_immediate_mask;
-   uint32_t alu_src_value[4];
-   /* Register operand slots read as 16-bit halves of their 32-bit source
-    * register: the high half when set in src_hi_mask, sign- rather than
-    * zero-extended when set in src_sext_mask. */
-   uint8_t src_half_mask, src_hi_mask, src_sext_mask;
-   /* Explicit fields of the bounded mesh register forms. control42's
-    * semantics and SUBMIT's release policy are not configuration formulas.
-    * A releasing submission clobbers its source tuple; RA must preserve
-    * still-live values, independently of this encoding flag. */
-   bool mesh_control42, mesh_release;
-   /* Clamp the floating result to [0, 1], mapping NaN to positive zero. */
-   bool saturate;
-
-   /* Scoreboard slot published by an asynchronous producer, including scalar
-    * ALU exports to publication storage. Ordinary GPR ALU instructions leave
-    * this at NONE. AUTO is resolved by the scheduled
-    * scoreboard pass and is never serialized. */
-   uint8_t producer_scoreboard_slot;
-   /* 6-bit scoreboard slot drain mask for FENCE_IMAGE_WRITE (bits 12..17);
-    * zero defaults to slot 1 (0x01). */
-   uint8_t fence_slot_mask;
-
-   /* Device-load sequence and index lifetime, independent of completion
-    * tags. */
-   uint8_t device_load_flags;
-   enum agx_apple9_device_load_index_kind device_load_index_kind;
+   union agx_apple9_vir_extra u;
 
    /* Bit s is set when src[s] has another consumer after this instruction. */
    uint16_t live_after_mask;
@@ -724,48 +747,108 @@ struct agx_apple9_vir_instr {
    /* Sources whose registers other live values share (a reused tuple's
     * components); allocation never releases them at this use. */
    uint16_t retain_mask;
+
+   /* Orthogonal per-instruction flags (may combine across op families). */
+   /* Clamp the floating result to [0, 1], mapping NaN to positive zero. */
+   bool saturate : 1;
+   /* Mask transition within a straight-line leaf region rather than a CFG edge. */
+   bool local_control : 1;
+   /* Physical spill/fill traffic lowered from RA_MEM. */
+   bool spill_access : 1;
+   /* Physical-operand parallel-copy/spill instruction emitted before program->physical. */
+   bool phys_op : 1;
+   /* Preserve a result handoff that releases scarce texture publications. */
+   bool publication_handoff : 1;
+   /* Parameter publication export (synchronous, no scoreboard slot or wait fold). */
+   bool param_export : 1;
+   /* Scalar ALU destination lives in the publication bank (cr0..cr255). */
+   bool dest_is_pub : 1;
+   /* Preserve required memory/texture reads even when their SSA results are dead. */
+   bool memory_volatile : 1;
+   /* Device-coherent / L1-bypass access (memory, image store, texture sample). */
+   bool memory_coherent : 1;
+   /* Explicit fields of the bounded mesh register forms (MESH_CONTROL / MESH_SUBMIT). */
+   bool mesh_control42 : 1;
+   bool mesh_release : 1;
+   /* For SELECT: true = 9-bit signed minifloat immediates (bit 18 = 0),
+    * false = 8-bit integer immediates (bit 18 = 1). */
+   bool select_float_immediates : 1;
+   /* Half-precision semantic variant for SELECT, PREDICATE_COMPARE, FSAT. */
+   bool half_op : 1;
+   uint8_t _flags_pad : 3;
+
+   /* Number of adjacent SSA values and physical GPRs defined at dest. */
+   uint8_t dest_components;
+   uint8_t nr_srcs;
    /* Bit c is set when component c of a multi-dest pseudo (VIR_SPLIT) is dead. */
    uint8_t dead_dest_mask;
-
-   /*
-    * The one pending-result slot consumed by this instruction, or NONE.
-    * Metal has not been observed making one instruction consume multiple
-    * slots. The selected encoding translates this logical slot into either
-    * a binary index or a one-hot physical field. This is independent of
-    * per-source release bits.
-    */
+   /* Scoreboard slot published by an asynchronous producer (NONE or 1..6/AUTO). */
+   uint8_t producer_scoreboard_slot;
+   /* The one pending-result slot consumed by this instruction, or NONE. */
    uint8_t scoreboard_slot;
-
-   /* Preserve a result handoff that releases scarce texture publications. */
-   bool publication_handoff;
-   /* Parameter publication export (expanded from TEXTURE_COORDS): synchronous
-    * and never allocates a dynamic scoreboard slot or folds waits. */
-   bool param_export;
-   /* Companion TILE_FENCE(0x300) emitted by BLOCK_IMAGE_STORE; folds slot 1
-    * from the store without weakening ordinary fragment tile-release fences. */
-   bool block_store_fence;
-   /* Scalar ALU destination lives in the publication bank (cr0..cr255). */
-   bool dest_is_pub;
-   /* Half-precision semantic variant for SELECT (FP16 compare inputs),
-    * PREDICATE_COMPARE (FP16 compare inputs), and FSAT (FP16 clamp). */
-   bool half_op;
-   /* Publication tuple layout (enum agx_apple9_pub_layout) for
-    * AGX_APPLE9_VIR_PUBLICATION_TUPLE. */
-   uint8_t pub_layout;
-   /* Texture instruction form (enum agx_apple9_texture_form) for
-    * AGX_APPLE9_VIR_TEXTURE_SAMPLE. */
-   uint8_t texture_form;
-   /* System-register read kind (enum agx_apple9_get_sr_kind) for
-    * AGX_APPLE9_VIR_GET_SR. */
-   uint8_t get_sr_kind;
-   /* Predicate compare form (enum agx_apple9_predicate_form) for
-    * AGX_APPLE9_VIR_PREDICATE_COMPARE. */
-   uint8_t predicate_form;
-
-   /* Transient pass-local instruction index (assigned on demand by passes that
-    * need dense per-instruction integer IDs; never maintained across edits). */
-   unsigned index;
+   uint8_t _pad[3];
 };
+
+static_assert(sizeof(union agx_apple9_vir_extra) == 24,
+              "agx_apple9_vir_extra must stay 24 bytes");
+static_assert(sizeof(struct agx_apple9_vir_instr) == 96,
+              "agx_apple9_vir_instr must stay 96 bytes");
+
+static inline enum agx_apple9_vir_extra_kind
+agx_apple9_vir_extra_kind(enum agx_apple9_vir_opcode op)
+{
+   switch (op) {
+   case AGX_APPLE9_VIR_PHI:
+      return AGX_APPLE9_VIR_EXTRA_PHI;
+   case AGX_APPLE9_VIR_JMP_EXEC_ANY:
+   case AGX_APPLE9_VIR_JMP_EXEC_NONE:
+   case AGX_APPLE9_VIR_OBJECT_CALL:
+      return AGX_APPLE9_VIR_EXTRA_CF;
+   case AGX_APPLE9_VIR_STORE_UNIFORM:
+      return AGX_APPLE9_VIR_EXTRA_UNI;
+   case AGX_APPLE9_VIR_PUBLICATION_TUPLE:
+      return AGX_APPLE9_VIR_EXTRA_PUB;
+   case AGX_APPLE9_VIR_GET_SR:
+      return AGX_APPLE9_VIR_EXTRA_SR;
+   case AGX_APPLE9_VIR_DEVICE_FENCE:
+   case AGX_APPLE9_VIR_TILE_FENCE:
+      return AGX_APPLE9_VIR_EXTRA_FENCE;
+   case AGX_APPLE9_VIR_TEXTURE_SAMPLE:
+   case AGX_APPLE9_VIR_IMAGE_STORE:
+   case AGX_APPLE9_VIR_BLOCK_IMAGE_STORE:
+      return AGX_APPLE9_VIR_EXTRA_TEX;
+   case AGX_APPLE9_VIR_DEVICE_LOAD:
+   case AGX_APPLE9_VIR_DEVICE_STORE:
+   case AGX_APPLE9_VIR_DEVICE_ATOMIC:
+   case AGX_APPLE9_VIR_SHARED_LOAD:
+   case AGX_APPLE9_VIR_SHARED_STORE:
+   case AGX_APPLE9_VIR_SHARED_ATOMIC:
+   case AGX_APPLE9_VIR_LOCAL_STORE:
+   case AGX_APPLE9_VIR_PRIVATE_LOAD:
+   case AGX_APPLE9_VIR_PRIVATE_STORE:
+   case AGX_APPLE9_VIR_TILE_LOAD:
+      return AGX_APPLE9_VIR_EXTRA_MEM;
+   case AGX_APPLE9_VIR_FSAT:
+      return AGX_APPLE9_VIR_EXTRA_ALU;
+   default: {
+      const struct agx_apple9_vir_opcode_info *info =
+         agx_apple9_vir_opcode_info(op);
+      if (info &&
+          ((info->kind == AGX_APPLE9_VIR_KIND_FAMILY &&
+            info->family != AGX_APPLE9_VIR_FAMILY_FIXED_BYTES) ||
+           info->inline_uniform_mask || info->inline_immediate_mask ||
+           info->half_src_mask))
+         return AGX_APPLE9_VIR_EXTRA_ALU;
+      return AGX_APPLE9_VIR_EXTRA_NONE;
+   }
+   }
+}
+
+static inline bool
+agx_apple9_vir_has_branch_target(enum agx_apple9_vir_opcode op)
+{
+   return agx_apple9_vir_extra_kind(op) == AGX_APPLE9_VIR_EXTRA_CF;
+}
 
 static inline bool
 agx_apple9_vir_is_pseudo(const struct agx_apple9_vir_instr *ins)
@@ -790,7 +873,7 @@ agx_apple9_instr_dependency_layout(const struct agx_apple9_vir_instr *ins)
       return AGX_APPLE9_DEPENDENCY_NONE;
    switch (ins->op) {
    case AGX_APPLE9_VIR_PREDICATE_COMPARE:
-      return ins->predicate_form == AGX_APPLE9_PREDICATE_FORM_SHORT
+      return ins->u.alu.predicate_form == AGX_APPLE9_PREDICATE_FORM_SHORT
                 ? AGX_APPLE9_DEPENDENCY_INDEX_45_47
                 : AGX_APPLE9_DEPENDENCY_INDEX_61_63;
    case AGX_APPLE9_VIR_IOR_UNIFORM:
@@ -800,8 +883,8 @@ agx_apple9_instr_dependency_layout(const struct agx_apple9_vir_instr *ins)
    case AGX_APPLE9_VIR_FADD:
    case AGX_APPLE9_VIR_FSUB:
    case AGX_APPLE9_VIR_FMUL:
-      if (ins->dest_is_pub || ins->saturate || ins->src_abs_mask ||
-          (ins->src_neg_mask & 1u))
+      if (ins->dest_is_pub || ins->saturate || ins->u.alu.src_abs_mask ||
+          (ins->u.alu.src_neg_mask & 1u))
          return AGX_APPLE9_DEPENDENCY_MASK_45_47_61_63;
       break;
    case AGX_APPLE9_VIR_FADD_IMM:
@@ -811,18 +894,19 @@ agx_apple9_instr_dependency_layout(const struct agx_apple9_vir_instr *ins)
       break;
    case AGX_APPLE9_VIR_FMA:
    case AGX_APPLE9_VIR_HFMA:
-      if (ins->saturate || (ins->src_abs_mask & 3u))
+      if (ins->saturate || (ins->u.alu.src_abs_mask & 3u))
          return AGX_APPLE9_DEPENDENCY_MASK_61_63_77_79;
       break;
    case AGX_APPLE9_VIR_SELECT:
-      if (!ins->half_op && (ins->src_abs_mask & 3u))
+      if (!ins->half_op && (ins->u.alu.src_abs_mask & 3u))
          return AGX_APPLE9_DEPENDENCY_MASK_61_63_93_95;
       break;
    case AGX_APPLE9_VIR_HADD:
    case AGX_APPLE9_VIR_HSUB:
    case AGX_APPLE9_VIR_HMUL:
    case AGX_APPLE9_VIR_HMUL_MIXED:
-      if (ins->saturate || ins->src_abs_mask || (ins->src_neg_mask & 1u))
+      if (ins->saturate || ins->u.alu.src_abs_mask ||
+          (ins->u.alu.src_neg_mask & 1u))
          return AGX_APPLE9_DEPENDENCY_MASK_45_47_61_63;
       break;
    case AGX_APPLE9_VIR_HALF_CONV:
@@ -862,7 +946,7 @@ agx_apple9_instr_fixed_producer_slot(const struct agx_apple9_vir_instr *ins)
    if (agx_apple9_vir_is_pseudo(ins))
       return 0;
    if (ins->op == AGX_APPLE9_VIR_GET_SR &&
-       ins->get_sr_kind == AGX_APPLE9_GET_SR_FIXED_SLOT1)
+       ins->u.sr.kind == AGX_APPLE9_GET_SR_FIXED_SLOT1)
       return AGX_APPLE9_SCOREBOARD_SLOT_1;
    const struct agx_apple9_vir_opcode_info *info =
       agx_apple9_vir_opcode_info(ins->op);
@@ -883,10 +967,11 @@ agx_apple9_instr_clobbers_src(const struct agx_apple9_vir_instr *ins,
 static inline bool
 agx_apple9_instr_admits_inline_alu(const struct agx_apple9_vir_instr *ins)
 {
-   if (ins->dest_is_pub || ins->half_op)
+   if (agx_apple9_vir_extra_kind(ins->op) != AGX_APPLE9_VIR_EXTRA_ALU ||
+       ins->dest_is_pub || ins->half_op)
       return false;
    if (ins->op == AGX_APPLE9_VIR_PREDICATE_COMPARE &&
-       ins->predicate_form == AGX_APPLE9_PREDICATE_FORM_LOOP)
+       ins->u.alu.predicate_form == AGX_APPLE9_PREDICATE_FORM_LOOP)
       return false;
    return true;
 }
@@ -896,27 +981,31 @@ agx_apple9_instr_admits_inline_alu(const struct agx_apple9_vir_instr *ins)
 static inline unsigned
 agx_apple9_image_store_pub_count(const struct agx_apple9_vir_instr *ins)
 {
-   return (ins->texture_dimension == 0 && ins->memory_bits == 16) ? 4u : 8u;
+   assert(ins->op == AGX_APPLE9_VIR_IMAGE_STORE);
+   return (ins->u.tex.dimension == 0 && ins->u.tex.image_bits == 16) ? 4u : 8u;
 }
 
 static inline unsigned
 agx_apple9_vir_nr_srcs(const struct agx_apple9_vir_instr *I)
 {
-   return I->phi_srcs ? I->phi_src_count : I->nr_srcs;
+   return (I->op == AGX_APPLE9_VIR_PHI && I->u.phi.srcs) ? I->u.phi.src_count
+                                                         : I->nr_srcs;
 }
 
 static inline uint32_t
 agx_apple9_vir_src(const struct agx_apple9_vir_instr *I, unsigned s)
 {
    assert(s < agx_apple9_vir_nr_srcs(I));
-   return I->phi_srcs ? I->phi_srcs[s] : I->src[s];
+   return (I->op == AGX_APPLE9_VIR_PHI && I->u.phi.srcs) ? I->u.phi.srcs[s]
+                                                         : I->src[s];
 }
 
 static inline uint32_t *
 agx_apple9_vir_src_ptr(struct agx_apple9_vir_instr *I, unsigned s)
 {
    assert(s < agx_apple9_vir_nr_srcs(I));
-   return I->phi_srcs ? &I->phi_srcs[s] : &I->src[s];
+   return (I->op == AGX_APPLE9_VIR_PHI && I->u.phi.srcs) ? &I->u.phi.srcs[s]
+                                                         : &I->src[s];
 }
 
 static inline bool
@@ -941,8 +1030,9 @@ agx_apple9_vir_set_src_killed(struct agx_apple9_vir_instr *I, unsigned s,
 static inline unsigned
 agx_apple9_mem_data_gprs(const struct agx_apple9_vir_instr *I)
 {
-   unsigned components = I->memory_components ? I->memory_components : 1;
-   if (I->memory_bits == 16 && (components == 2 || components == 4))
+   assert(agx_apple9_vir_extra_kind(I->op) == AGX_APPLE9_VIR_EXTRA_MEM);
+   unsigned components = I->u.mem.components ? I->u.mem.components : 1;
+   if (I->u.mem.bits == 16 && (components == 2 || components == 4))
       return components / 2;
    return components;
 }
@@ -951,14 +1041,14 @@ static inline bool
 agx_apple9_device_load_is_pointer(const struct agx_apple9_vir_instr *I)
 {
    return I->op == AGX_APPLE9_VIR_DEVICE_LOAD &&
-          I->device_load_index_kind == AGX_APPLE9_DEVICE_LOAD_INDEX_NONE;
+          I->u.mem.device_load_index_kind == AGX_APPLE9_DEVICE_LOAD_INDEX_NONE;
 }
 
 static inline bool
 agx_apple9_device_load_is_indirect(const struct agx_apple9_vir_instr *I)
 {
    return I->op == AGX_APPLE9_VIR_DEVICE_LOAD &&
-          I->device_load_index_kind != AGX_APPLE9_DEVICE_LOAD_INDEX_NONE &&
+          I->u.mem.device_load_index_kind != AGX_APPLE9_DEVICE_LOAD_INDEX_NONE &&
           I->nr_srcs == 3u;
 }
 
@@ -972,8 +1062,10 @@ agx_apple9_device_store_is_indirect(const struct agx_apple9_vir_instr *I)
 static inline bool
 agx_apple9_device_atomic_is_indirect(const struct agx_apple9_vir_instr *I)
 {
-   unsigned comps = I->memory_components ? I->memory_components : 1u;
-   return I->op == AGX_APPLE9_VIR_DEVICE_ATOMIC && I->nr_srcs == comps + 3u;
+   if (I->op != AGX_APPLE9_VIR_DEVICE_ATOMIC)
+      return false;
+   unsigned comps = I->u.mem.components ? I->u.mem.components : 1u;
+   return I->nr_srcs == comps + 3u;
 }
 
 /* Instruction storage and block identity survive every insertion/removal.
@@ -1309,12 +1401,13 @@ static inline bool
 agx_apple9_compare_literal_slot(const struct agx_apple9_vir_instr *I,
                                 unsigned slot)
 {
-   if (slot != 1 || I->half_op)
+   if (slot != 1)
       return false;
    if (I->op == AGX_APPLE9_VIR_SELECT)
-      return true;
+      return !I->half_op;
    return I->op == AGX_APPLE9_VIR_PREDICATE_COMPARE &&
-          I->predicate_form != AGX_APPLE9_PREDICATE_FORM_LOOP;
+          !I->half_op &&
+          I->u.alu.predicate_form != AGX_APPLE9_PREDICATE_FORM_LOOP;
 }
 
 static inline bool
@@ -1322,7 +1415,7 @@ agx_apple9_compare_is_float(const struct agx_apple9_vir_instr *I)
 {
    const unsigned condition = I->immediate & 0xff;
    if (I->op == AGX_APPLE9_VIR_PREDICATE_COMPARE &&
-       I->predicate_form != AGX_APPLE9_PREDICATE_FORM_SHORT)
+       I->u.alu.predicate_form != AGX_APPLE9_PREDICATE_FORM_SHORT)
       return condition != AGX_APPLE9_PREDICATE_EXT_IEQ;
    return condition == AGX_APPLE9_SELECT_FEQ ||
           condition == AGX_APPLE9_SELECT_FGT ||

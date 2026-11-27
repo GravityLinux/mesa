@@ -129,8 +129,8 @@ a9_alu2_imm(struct agx_apple9_vir_program *p, enum agx_apple9_vir_opcode op,
       a9_emit_checked(p, op, 1, &s0, 1, immediate);
    if (!ins)
       return AGX_APPLE9_VREG_INVALID;
-   ins->alu_src_immediate_mask = BITFIELD_BIT(1);
-   ins->alu_src_value[1] = imm_val;
+   ins->u.alu.src_immediate_mask = BITFIELD_BIT(1);
+   ins->u.alu.src_value[1] = imm_val;
    return ins->dest;
 }
 
@@ -143,8 +143,8 @@ a9_alu3_imm(struct agx_apple9_vir_program *p, enum agx_apple9_vir_opcode op,
       a9_emit_checked(p, op, 1, srcs, 2, immediate);
    if (!ins)
       return AGX_APPLE9_VREG_INVALID;
-   ins->alu_src_immediate_mask = BITFIELD_BIT(2);
-   ins->alu_src_value[2] = imm_val;
+   ins->u.alu.src_immediate_mask = BITFIELD_BIT(2);
+   ins->u.alu.src_value[2] = imm_val;
    return ins->dest;
 }
 
@@ -159,7 +159,7 @@ a9_iadd_sat(struct agx_apple9_vir_program *p, uint32_t a, uint32_t b,
       return AGX_APPLE9_VREG_INVALID;
    ins->saturate = true;
    if (is_signed)
-      ins->src_sext_mask = 3;
+      ins->u.alu.src_sext_mask = 3;
    return ins->dest;
 }
 
@@ -236,7 +236,7 @@ a9_get_sr_async(struct agx_apple9_vir_program *p, uint8_t selector,
                   ((uint32_t)datapath << 8) | selector);
    if (!ins)
       return AGX_APPLE9_VREG_INVALID;
-   ins->get_sr_kind = AGX_APPLE9_GET_SR_ASYNC;
+   ins->u.sr.kind = AGX_APPLE9_GET_SR_ASYNC;
    ins->producer_scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_AUTO;
    return ins->dest;
 }
@@ -250,7 +250,7 @@ a9_branch(struct agx_apple9_vir_program *p, enum agx_apple9_vir_opcode op,
    struct agx_apple9_vir_instr *ins = a9_emit_raw(p, op, 0, NULL, 0, 0);
    if (!ins)
       return false;
-   ins->branch_target = target;
+   ins->u.cf.branch_target = target;
    return true;
 }
 
@@ -263,7 +263,7 @@ a9_mesh_control(struct agx_apple9_vir_program *p, uint32_t primitives,
       a9_emit_checked(p, AGX_APPLE9_VIR_MESH_CONTROL, 0, src, 2, 0);
    if (!ins)
       return false;
-   ins->src_half_mask = 3;
+   ins->u.alu.src_half_mask = 3;
    ins->mesh_control42 = control42;
    return true;
 }

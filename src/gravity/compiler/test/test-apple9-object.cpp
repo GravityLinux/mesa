@@ -134,7 +134,7 @@ emit_test_leaf(agx_apple9_vir_program *p, unsigned tag)
       return false;
    uint32_t lane = agx_apple9_vir_emit(p, AGX_APPLE9_VIR_GET_SR, nullptr, 0, 0xa7);
    if (lane != AGX_APPLE9_VREG_INVALID)
-      agx_apple9_block_last_instr(p->current_block)->get_sr_kind =
+      agx_apple9_block_last_instr(p->current_block)->u.sr.kind =
          AGX_APPLE9_GET_SR_ZEXT16;
    uint32_t value = agx_apple9_vir_emit(p, AGX_APPLE9_VIR_IMM, nullptr, 0, 0x9000 + tag);
    uint32_t sources[] = {lane, value};
@@ -193,8 +193,8 @@ check_live_values(unsigned pressure, unsigned calls, std::set<unsigned> &lanes)
       if (I->op != AGX_APPLE9_VIR_OBJECT_CALL)
          continue;
       ++call_count;
-      ASSERT_TRUE(I->branch_target);
-      const unsigned target_idx = a9_test_block_start(&p, I->branch_target);
+      ASSERT_TRUE(I->u.cf.branch_target);
+      const unsigned target_idx = a9_test_block_start(&p, I->u.cf.branch_target);
       EXPECT_GT(target_idx, i);
       ASSERT_EQ(a9_test_instr(&p, i + 1)->op, AGX_APPLE9_VIR_OBJECT_RESUME);
       agx_apple9_vir_instr resolved = *I;
@@ -217,7 +217,7 @@ check_live_values(unsigned pressure, unsigned calls, std::set<unsigned> &lanes)
          if (I->op != AGX_APPLE9_VIR_OBJECT_CALL)
             continue;
          first_call = first_call ?: I;
-         callees.push_back(a9_test_block_start(&p, I->branch_target));
+         callees.push_back(a9_test_block_start(&p, I->u.cf.branch_target));
       }
       ASSERT_GE(callees.size(), 2u);
       ASSERT_LT(offsets[callees[0]], offsets[callees[1]]);
@@ -241,8 +241,8 @@ check_live_values(unsigned pressure, unsigned calls, std::set<unsigned> &lanes)
       while (pc < p.instruction_count && steps++ < 1000) {
          const auto *I = a9_test_instr(&p, pc++);
          auto read = [&](unsigned s) {
-            if (I->alu_src_immediate_mask & (1u << s))
-               return I->alu_src_value[s];
+            if (I->u.alu.src_immediate_mask & (1u << s))
+               return I->u.alu.src_value[s];
             return regs[I->src[s]];
          };
          if (I->scoreboard_slot)
@@ -257,7 +257,7 @@ check_live_values(unsigned pressure, unsigned calls, std::set<unsigned> &lanes)
          case AGX_APPLE9_VIR_DEVICE_LOAD: regs[I->dest] = input(I->immediate); break;
          case AGX_APPLE9_VIR_GET_SR:
             EXPECT_EQ(I->immediate, 0xa7u);
-            EXPECT_EQ(I->get_sr_kind, AGX_APPLE9_GET_SR_16);
+            EXPECT_EQ(I->u.sr.kind, AGX_APPLE9_GET_SR_16);
             lanes.insert(I->dest);
             /* Low 16-bit write leaves upper half undefined until ZERO_HI16. */
             regs[I->dest] = 0xdead0000 | lane;
@@ -271,7 +271,7 @@ check_live_values(unsigned pressure, unsigned calls, std::set<unsigned> &lanes)
             EXPECT_EQ(pending, 0u);
             EXPECT_EQ(return_pc, 0u);
             return_pc = pc;
-            pc = a9_test_block_start(&p, I->branch_target);
+            pc = a9_test_block_start(&p, I->u.cf.branch_target);
             break;
          case AGX_APPLE9_VIR_OBJECT_RETURN:
             EXPECT_EQ(pending, 0u);
@@ -288,7 +288,7 @@ check_live_values(unsigned pressure, unsigned calls, std::set<unsigned> &lanes)
             break;
          case AGX_APPLE9_VIR_STORE_UNIFORM:
             uniform[I->immediate] = read(0) +
-               (I->uniform_op == AGX_APPLE9_VIR_IADD ? read(1) : 0);
+               (I->u.uni.op == AGX_APPLE9_VIR_IADD ? read(1) : 0);
             break;
          case AGX_APPLE9_VIR_DEVICE_FENCE:
             EXPECT_EQ(pending, 0u);

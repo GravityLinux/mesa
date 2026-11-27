@@ -473,11 +473,6 @@ apple9_ra_validate_ssa(const struct agx_apple9_vir_program *program,
          }
 
          if (ins->op != AGX_APPLE9_VIR_PHI) {
-            if (ins->phi_srcs != NULL) {
-               set_err(err, b->index, pos,
-                       "non-PHI instruction has sideband phi_srcs array");
-               goto fail;
-            }
             if (ins->nr_srcs > AGX_APPLE9_MAX_VIR_SRCS) {
                set_err(err, b->index, pos,
                        "instruction has nr_srcs=%u > max %u", ins->nr_srcs,

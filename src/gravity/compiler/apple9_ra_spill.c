@@ -839,7 +839,7 @@ find_apple9_remat(struct agx_apple9_vir_program *program,
 
             bool reads_uniform =
                (I->op == AGX_APPLE9_VIR_IOR_UNIFORM) ||
-               (I->alu_src_uniform_mask != 0);
+               (I->u.alu.src_uniform_mask != 0);
             if (reads_uniform && !allow_uniform_remat)
                continue;
 
@@ -919,8 +919,6 @@ remat_to_at(struct spill_ctx *ctx, struct agx_apple9_block *block,
    *copy = *orig;
    copy->dest = dst;
    copy->dest_components = 1;
-   copy->phi_srcs = NULL;
-   copy->phi_src_count = 0;
    copy->kill_mask = 0;
    copy->live_after_mask = 0;
    copy->nr_srcs = nr_srcs;

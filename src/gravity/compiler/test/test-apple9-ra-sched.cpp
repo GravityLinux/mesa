@@ -566,7 +566,7 @@ TEST(Apple9RaLiveness, SidebandCanonicalPhiMoreThanTenPreds)
 
    uint32_t merged = agx_apple9_vir_emit_phi_canonical(&p, merge, kPreds);
    agx_apple9_vir_instr *phi = agx_apple9_last_instr(&p);
-   ASSERT_NE(phi->phi_srcs, nullptr);
+   ASSERT_NE(phi->u.phi.srcs, nullptr);
    ASSERT_EQ(agx_apple9_vir_nr_srcs(phi), kPreds);
    ASSERT_TRUE(emit_dev_store(&p, 0, idx, merged));
 
@@ -627,8 +627,8 @@ TEST(Apple9RaLiveness, SkipsPublicationsInlineUniformsAndUnreachableBlocks)
    uint32_t add_u = agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_IADD,
                                         &gpr_x, 1, 0);
    agx_apple9_vir_instr *add_u_ins = agx_apple9_last_instr(&p);
-   add_u_ins->alu_src_uniform_mask = 1u << 1;
-   add_u_ins->alu_src_value[1] = 4;
+   add_u_ins->u.alu.src_uniform_mask = 1u << 1;
+   add_u_ins->u.alu.src_value[1] = 4;
 
    /* Side-effect consuming both add_u (GPR) and pub_val (publication). */
    const uint32_t pair_srcs[2] = {add_u, pub_val};
@@ -1403,8 +1403,8 @@ TEST(Apple9RaPressureSchedule, CrossBlockRematPreservesPhiOperands)
    for (unsigned k = 0; k < 10; ++k) {
       uint32_t v = agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_IADD, &base,
                                        1, k + 1);
-      agx_apple9_last_instr(&p)->alu_src_immediate_mask = 1u << 1;
-      agx_apple9_last_instr(&p)->alu_src_value[1] = k + 1;
+      agx_apple9_last_instr(&p)->u.alu.src_immediate_mask = 1u << 1;
+      agx_apple9_last_instr(&p)->u.alu.src_value[1] = k + 1;
       derived.push_back(v);
    }
    uint32_t phi_zero = emit_imm(&p, 0);
@@ -1498,10 +1498,10 @@ TEST(Apple9RaSched, UnifiedOperandGroupsAndLatencyTable)
    EXPECT_EQ(apple9_ra_dependency_delay(&ins), 5u);
    EXPECT_EQ(apple9_ra_exec_pipe(&ins), APPLE9_RA_PIPE_SHIFT);
 
-   ins.get_sr_kind = AGX_APPLE9_GET_SR_ASYNC;
+   ins.u.sr.kind = AGX_APPLE9_GET_SR_ASYNC;
    ins.op = AGX_APPLE9_VIR_GET_SR;
    EXPECT_EQ(apple9_ra_dependency_delay(&ins), 5u);
-   ins.get_sr_kind = AGX_APPLE9_GET_SR_ZEXT16;
+   ins.u.sr.kind = AGX_APPLE9_GET_SR_ZEXT16;
    EXPECT_EQ(apple9_ra_dependency_delay(&ins), 2u);
 
    ins.op = AGX_APPLE9_VIR_PREDICATE_COMPARE;
@@ -1531,15 +1531,15 @@ TEST(Apple9RaSched, UnifiedOperandGroupsAndLatencyTable)
    ins.op = AGX_APPLE9_VIR_TEXTURE_SAMPLE;
    ins.dest_components = 4;
    ins.nr_srcs = 3;
-   ins.texture_bindless = false;
-   ins.sampler_bindless = false;
+   ins.u.tex.texture_bindless = false;
+   ins.u.tex.sampler_bindless = false;
    struct apple9_ra_operand_group tex_dst = apple9_ra_dest_group(&ins);
    EXPECT_EQ(tex_dst.width, 4u);
    EXPECT_EQ(tex_dst.max_gpr, AGX_APPLE9_GPR_COUNT - 4u);
    EXPECT_FALSE(tex_dst.reuse_killed);
 
-   ins.texture_bindless = true;
-   ins.sampler_bindless = true;
+   ins.u.tex.texture_bindless = true;
+   ins.u.tex.sampler_bindless = true;
    ins.nr_srcs = 4;
    tex_dst = apple9_ra_dest_group(&ins);
    EXPECT_EQ(tex_dst.max_gpr, AGX_APPLE9_GPR_COUNT - 4u);
@@ -1553,8 +1553,8 @@ TEST(Apple9RaSched, UnifiedOperandGroupsAndLatencyTable)
    /* Indirect device store: data tuple (w=2), index (w=1), pointer pair (w=2). */
    ins = {};
    ins.op = AGX_APPLE9_VIR_DEVICE_STORE;
-   ins.memory_components = 2;
-   ins.memory_bits = 32;
+   ins.u.mem.components = 2;
+   ins.u.mem.bits = 32;
    ins.nr_srcs = 5;
    struct apple9_ra_operand_group data_g = apple9_ra_source_group(&ins, 0);
    struct apple9_ra_operand_group idx_g = apple9_ra_source_group(&ins, 2);
@@ -1568,8 +1568,8 @@ TEST(Apple9RaSched, UnifiedOperandGroupsAndLatencyTable)
    /* Private store multi-word data tuple reaches the full 96-GPR bank and retains data. */
    ins = {};
    ins.op = AGX_APPLE9_VIR_PRIVATE_STORE;
-   ins.memory_components = 4;
-   ins.memory_bits = 32;
+   ins.u.mem.components = 4;
+   ins.u.mem.bits = 32;
    ins.nr_srcs = 5;
    struct apple9_ra_operand_group priv_data = apple9_ra_source_group(&ins, 0);
    struct apple9_ra_operand_group priv_idx = apple9_ra_source_group(&ins, 4);
@@ -2236,18 +2236,18 @@ TEST(Apple9RaSched, PublicationTupleInvalidAndSingleLayoutResources)
 {
    struct agx_apple9_vir_instr ins = {};
    ins.op = AGX_APPLE9_VIR_PUBLICATION_TUPLE;
-   ins.pub_layout = AGX_APPLE9_PUB_LAYOUT_NONE;
+   ins.u.pub.layout = AGX_APPLE9_PUB_LAYOUT_NONE;
    uint32_t reads = 0, writes = 0;
    apple9_ra_schedule_resources(&ins, &reads, &writes);
    EXPECT_NE(reads & APPLE9_RA_SCHED_PUBLICATION, 0u);
    EXPECT_NE(writes & APPLE9_RA_SCHED_PUBLICATION, 0u);
 
-   ins.pub_layout = AGX_APPLE9_PUB_LAYOUT_SINGLE;
+   ins.u.pub.layout = AGX_APPLE9_PUB_LAYOUT_SINGLE;
    apple9_ra_schedule_resources(&ins, &reads, &writes);
    EXPECT_NE(reads & APPLE9_RA_SCHED_PUBLICATION, 0u);
    EXPECT_NE(writes & APPLE9_RA_SCHED_PUBLICATION, 0u);
 
-   ins.pub_layout = AGX_APPLE9_PUB_LAYOUT_TEXTURE_COORDS;
+   ins.u.pub.layout = AGX_APPLE9_PUB_LAYOUT_TEXTURE_COORDS;
    apple9_ra_schedule_resources(&ins, &reads, &writes);
    EXPECT_NE(reads & APPLE9_RA_SCHED_PUBLICATION, 0u);
    EXPECT_EQ(writes & APPLE9_RA_SCHED_PUBLICATION, 0u);

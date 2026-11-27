@@ -238,7 +238,7 @@ apple9_emit_jump(struct apple9_dag_lower *lower, nir_block *block,
       lower->reason = "out of memory emitting an Apple9 unconditional break predicate";
       return false;
    }
-   agx_apple9_block_last_instr(lower->program.current_block)->predicate_form =
+   agx_apple9_block_last_instr(lower->program.current_block)->u.alu.predicate_form =
       AGX_APPLE9_PREDICATE_FORM_LOOP;
 
    const bool ok = agx_apple9_vir_emit_side_effect(
@@ -375,7 +375,7 @@ apple9_emit_condition_predicate(struct apple9_dag_lower *lower,
    }
    struct agx_apple9_vir_instr *pred_ins =
       agx_apple9_block_last_instr(lower->program.current_block);
-   pred_ins->predicate_form = plan.form;
+   pred_ins->u.alu.predicate_form = plan.form;
    pred_ins->half_op = plan.half_op;
    *invert_push = plan.invert_push;
    return true;

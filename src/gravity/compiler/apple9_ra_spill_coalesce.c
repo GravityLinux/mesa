@@ -68,7 +68,7 @@ apple9_ra_returns_device_atomic(const struct agx_apple9_vir_program *program)
    for (struct agx_apple9_block *b = program->blocks; b; b = b->next) {
       for (struct agx_apple9_vir_instr *I = agx_apple9_block_first_instr(b); I;
            I = agx_apple9_instr_next(I)) {
-         if (I->op == AGX_APPLE9_VIR_DEVICE_ATOMIC && !I->atomic_discard)
+         if (I->op == AGX_APPLE9_VIR_DEVICE_ATOMIC && !I->u.mem.atomic_discard)
             return true;
       }
    }
