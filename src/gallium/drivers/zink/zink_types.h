@@ -606,6 +606,7 @@ struct zink_batch_usage {
    struct u_cnd_monotonic flush;
    mtx_t mtx;
    bool unflushed;
+   bool queued;
 };
 
 struct zink_bo_usage {

@@ -2935,6 +2935,117 @@ destroy_transfer(struct zink_context *ctx, struct zink_transfer *trans)
    }
 }
 
+static struct zink_resource *
+zink_buffer_map_discard_staging(struct zink_context *ctx,
+                                struct zink_screen *screen,
+                                struct zink_resource *res,
+                                struct zink_transfer *trans,
+                                struct zink_clientptr_heap *clientptr_heap,
+                                unsigned usage,
+                                const struct pipe_box *box,
+                                void **out_ptr)
+{
+   /* Do a wait-free write-only transfer using a temporary buffer. */
+   const unsigned staging_align = zink_staging_alignment(screen);
+
+   if (usage & PIPE_MAP_UNSYNCHRONIZED) {
+      trans->offset = box->x % staging_align;
+      trans->staging_res = pipe_buffer_create_clientptr(&screen->base, PIPE_BIND_LINEAR, PIPE_USAGE_STAGING, box->width + trans->offset,
+                                                        (usage & PIPE_MAP_CLIENT_POINTER) ? &clientptr_heap->b.b : NULL);
+      if (!trans->staging_res)
+         return NULL;
+      trans->unsync_upload = true;
+   } else {
+      /* If we are not called from the driver thread, we have
+       * to use the uploader from u_threaded_context, which is
+       * local to the calling thread.
+       */
+      struct pipe_context *upload_ctx = (usage & TC_TRANSFER_MAP_THREADED_UNSYNC) ? &ctx->tc->base : &ctx->base;
+      unsigned offset;
+      unsigned align_offset = box->x % staging_align;
+
+      if (usage & PIPE_MAP_CLIENT_POINTER) {
+         assert(!!res->base.b.clientptr_heap);
+
+         if (!upload_ctx->clientptr_uploader) {
+            upload_ctx->clientptr_uploader =
+               u_upload_clone_clientptr(upload_ctx,
+                                        upload_ctx->stream_uploader,
+                                        &clientptr_heap->b.b);
+         }
+
+         u_upload_alloc_clientptr_ref(upload_ctx->clientptr_uploader,
+                                      box->width + align_offset,
+                                      staging_align, &offset,
+                                      (struct pipe_resource **)&trans->staging_res, &trans->clientptr_upload);
+         if (!trans->staging_res)
+            return NULL;
+
+         *out_ptr = PIPE_TRANSFER_CLIENT_POINTER;
+      } else {
+         void *ptr = NULL;
+         u_upload_alloc_ref(upload_ctx->stream_uploader, 0,
+                            box->width + align_offset,
+                            staging_align, &offset,
+                            (struct pipe_resource **)&trans->staging_res, &ptr);
+         if (!trans->staging_res || !ptr) {
+            pipe_resource_reference(&trans->staging_res, NULL);
+            return NULL;
+         }
+         *out_ptr = (uint8_t *)ptr + align_offset;
+      }
+      trans->offset = offset + align_offset;
+   }
+   return zink_resource(trans->staging_res);
+}
+
+static struct zink_resource *
+zink_buffer_map_staging(struct zink_context **pctx,
+                        struct zink_screen *screen,
+                        struct zink_resource *res,
+                        struct zink_transfer *trans,
+                        struct zink_clientptr_heap *clientptr_heap,
+                        unsigned *usage,
+                        const struct pipe_box *box)
+{
+   trans->offset = box->x % zink_staging_alignment(screen);
+   trans->staging_res = pipe_buffer_create_clientptr(&screen->base, PIPE_BIND_LINEAR, PIPE_USAGE_STAGING, box->width + trans->offset,
+                                                     (*usage & PIPE_MAP_CLIENT_POINTER) ? &clientptr_heap->b.b : NULL);
+   if (!trans->staging_res)
+      return NULL;
+
+   struct zink_resource *staging_res = zink_resource(trans->staging_res);
+   /* Preserve existing bytes on non-discarding writes so unmap copies do not
+    * clobber untouched regions of the mapped range with zeroed staging memory.
+    */
+   bool preserve_write = (*usage & PIPE_MAP_WRITE) &&
+                         !(*usage & (PIPE_MAP_DISCARD_RANGE | PIPE_MAP_DISCARD_WHOLE_RESOURCE)) &&
+                         (res->base.is_shared ||
+                          res->base.is_user_ptr ||
+                          res->obj->immutable_handle ||
+                          util_ranges_intersect(&res->valid_buffer_range, box->x, box->x + box->width) ||
+                          util_ranges_intersect(&res->base.valid_buffer_range, box->x, box->x + box->width) ||
+                          zink_resource_copy_box_intersects(res, 0, box));
+   bool needs_copy = ((*usage & PIPE_MAP_READ) || preserve_write) && box->width > 0;
+
+   if (needs_copy) {
+      if (*usage & (PIPE_MAP_THREAD_SAFE | PIPE_MAP_UNSYNCHRONIZED | TC_TRANSFER_MAP_THREADED_UNSYNC)) {
+         assert(*pctx != screen->copy_context);
+         /* this map can't access the passed context: use the copy context */
+         zink_screen_lock_context(screen);
+         *pctx = screen->copy_context;
+      } else if (res->obj->bo->writes.u && res->obj->bo->writes.u != &(*pctx)->bs->usage) {
+         /* Order the preservation/readback copy strictly after any foreign
+          * context's unflushed or submitted writes to the source buffer.
+          */
+         zink_resource_usage_wait(*pctx, res, ZINK_RESOURCE_ACCESS_WRITE);
+      }
+      zink_copy_buffer(*pctx, staging_res, res, trans->offset, box->x, box->width, false);
+   }
+   *usage &= ~PIPE_MAP_UNSYNCHRONIZED;
+   return staging_res;
+}
+
 static void *
 zink_buffer_map(struct pipe_context *pctx,
                     struct pipe_resource *pres,
@@ -3014,7 +3125,12 @@ zink_buffer_map(struct pipe_context *pctx,
    trans->offset = box->x;
    if (usage & PIPE_MAP_DISCARD_RANGE &&
         (!res->obj->host_visible ||
-        !(usage & (PIPE_MAP_UNSYNCHRONIZED | PIPE_MAP_PERSISTENT)))) {
+        !(usage & (PIPE_MAP_UNSYNCHRONIZED | PIPE_MAP_PERSISTENT | PIPE_MAP_COHERENT)))) {
+      /* Persistent and coherent maps require direct access to the backing
+       * storage; discard-staging copies cannot provide live coherent access.
+       */
+      if (usage & (PIPE_MAP_PERSISTENT | PIPE_MAP_COHERENT))
+         goto fail;
       /* Check if mapping this buffer would cause waiting for the GPU.
        */
 
@@ -3028,64 +3144,10 @@ zink_buffer_map(struct pipe_context *pctx,
              zink_shadow_buffer(ctx, res, usage, box, &ptr)) {
             usage = (usage & ~PIPE_MAP_DISCARD_RANGE) | PIPE_MAP_UNSYNCHRONIZED;
          } else {
-            /* Do a wait-free write-only transfer using a temporary buffer. */
-            unsigned offset;
-
-            const unsigned staging_align = zink_staging_alignment(screen);
-
-            if (usage & PIPE_MAP_UNSYNCHRONIZED) {
-               trans->offset = box->x % staging_align;
-               trans->staging_res = pipe_buffer_create_clientptr(&screen->base, PIPE_BIND_LINEAR, PIPE_USAGE_STAGING, box->width + trans->offset,
-                                                                 (usage & PIPE_MAP_CLIENT_POINTER) ? &clientptr_heap->b.b : NULL);
-               if (!trans->staging_res)
-                  goto fail;
-               trans->unsync_upload = true;
-            } else {
-               /* If we are not called from the driver thread, we have
-               * to use the uploader from u_threaded_context, which is
-               * local to the calling thread.
-               */
-               struct pipe_context *upload_ctx;
-               if (usage & TC_TRANSFER_MAP_THREADED_UNSYNC)
-                  upload_ctx = &ctx->tc->base;
-               else
-                  upload_ctx = &ctx->base;
-
-               unsigned align_offset = box->x % staging_align;
-               if ((usage & PIPE_MAP_CLIENT_POINTER)) {
-                  assert(!!res->base.b.clientptr_heap);
-
-                  if (!upload_ctx->clientptr_uploader) {
-                     upload_ctx->clientptr_uploader =
-                        u_upload_clone_clientptr(upload_ctx,
-                                                 upload_ctx->stream_uploader,
-                                                 &clientptr_heap->b.b);
-                  }
-
-                  u_upload_alloc_clientptr_ref(upload_ctx->clientptr_uploader,
-                              box->width + align_offset,
-                              staging_align, &offset,
-                              (struct pipe_resource **)&trans->staging_res, &trans->clientptr_upload);
-                  if (!trans->staging_res)
-                     goto fail;
-
-                  ptr = PIPE_TRANSFER_CLIENT_POINTER;
-               } else {
-                  u_upload_alloc_ref(upload_ctx->stream_uploader, 0,
-                              box->width + align_offset,
-                              staging_align, &offset,
-                              (struct pipe_resource **)&trans->staging_res, (void **)&ptr);
-                  if (!trans->staging_res || !ptr) {
-                     pipe_resource_reference(&trans->staging_res, NULL);
-                     goto fail;
-                  }
-                  ptr = (uint8_t *)ptr + align_offset;
-               }
-               trans->offset = offset + align_offset;
-            }
-            res = zink_resource(trans->staging_res);
+            res = zink_buffer_map_discard_staging(ctx, screen, res, trans, clientptr_heap, usage, box, &ptr);
+            if (!res)
+               goto fail;
             usage |= PIPE_MAP_UNSYNCHRONIZED;
-            ptr = ((uint8_t *)ptr);
          }
       } else {
          /* At this point, the buffer is always idle (we checked it above). */
@@ -3100,29 +3162,18 @@ zink_buffer_map(struct pipe_context *pctx,
       if (!zink_resource_usage_check_completion(screen, res, ZINK_RESOURCE_ACCESS_WRITE))
          goto success;
       usage |= PIPE_MAP_UNSYNCHRONIZED;
-   } else if (((usage & PIPE_MAP_READ) && !(usage & PIPE_MAP_PERSISTENT) &&
+   } else if (((usage & PIPE_MAP_READ) && !(usage & (PIPE_MAP_PERSISTENT | PIPE_MAP_COHERENT)) &&
                ((screen->info.mem_props.memoryTypes[res->obj->bo->base.placement].propertyFlags & VK_STAGING_RAM) != VK_STAGING_RAM)) ||
               !res->obj->host_visible || force_staging) {
+      /* Persistent and coherent maps require direct access to the backing
+       * storage; staging copies cannot provide live coherent access.
+       */
+      if (usage & (PIPE_MAP_PERSISTENT | PIPE_MAP_COHERENT))
+         goto fail;
       /* any read, non-HV write, or unmappable that reaches this point needs staging */
-      if ((usage & PIPE_MAP_READ) || !res->obj->host_visible || res->base.b.flags & PIPE_RESOURCE_FLAG_DONT_MAP_DIRECTLY || force_staging) {
-overwrite:
-         trans->offset = box->x % zink_staging_alignment(screen);
-         trans->staging_res = pipe_buffer_create_clientptr(&screen->base, PIPE_BIND_LINEAR, PIPE_USAGE_STAGING, box->width + trans->offset,
-            (usage & PIPE_MAP_CLIENT_POINTER) ? &clientptr_heap->b.b : NULL);
-         if (!trans->staging_res)
-            goto fail;
-         struct zink_resource *staging_res = zink_resource(trans->staging_res);
-         if (usage & (PIPE_MAP_THREAD_SAFE | PIPE_MAP_UNSYNCHRONIZED | TC_TRANSFER_MAP_THREADED_UNSYNC)) {
-            assert(ctx != screen->copy_context);
-            /* this map can't access the passed context: use the copy context */
-            zink_screen_lock_context(screen);
-            ctx = screen->copy_context;
-         }
-         if (usage & PIPE_MAP_READ)
-            zink_copy_buffer(ctx, staging_res, res, trans->offset, box->x, box->width, false);
-         res = staging_res;
-         usage &= ~PIPE_MAP_UNSYNCHRONIZED;
-      }
+      res = zink_buffer_map_staging(&ctx, screen, res, trans, clientptr_heap, &usage, box);
+      if (!res)
+         goto fail;
    }
 
    if (!(usage & PIPE_MAP_UNSYNCHRONIZED)) {
@@ -3141,10 +3192,19 @@ overwrite:
 
    if (!(usage & PIPE_MAP_UNSYNCHRONIZED)) {
       if (usage & PIPE_MAP_WRITE) {
-         if (!(usage & PIPE_MAP_READ)) {
+         if (!trans->staging_res &&
+             !(usage & (PIPE_MAP_READ | PIPE_MAP_PERSISTENT | PIPE_MAP_COHERENT))) {
             zink_resource_usage_try_wait(ctx, res, ZINK_RESOURCE_ACCESS_RW);
-            if (zink_resource_has_unflushed_usage(res))
-               goto overwrite;
+            if (zink_resource_has_unflushed_usage(res) &&
+                !zink_resource_usage_is_unflushed_write(res)) {
+               /* Only bypass a foreign context's unflushed read; ensure any
+                * submitted writes have finished before copying into staging.
+                */
+               zink_resource_usage_wait(ctx, res, ZINK_RESOURCE_ACCESS_WRITE);
+               res = zink_buffer_map_staging(&ctx, screen, res, trans, clientptr_heap, &usage, box);
+               if (!res)
+                  goto fail;
+            }
          }
          zink_resource_usage_wait(ctx, res, ZINK_RESOURCE_ACCESS_RW);
       } else
@@ -3230,7 +3290,7 @@ fail:
       zink_screen_unlock_context(screen);
    pipe_resource_reference(&trans->staging_res, NULL);
    pipe_resource_reference(&trans->base.b.resource, NULL);
-   destroy_transfer(ctx, trans);
+   destroy_transfer(zink_context(pctx), trans);
    return NULL;
 }
 

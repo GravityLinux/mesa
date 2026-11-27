@@ -148,17 +148,18 @@ reset_batch_state_internal(struct zink_screen *screen, struct zink_batch_state *
    mtx_lock(&bs->usage.mtx);
    /* only increment batch generation if previously in-use to avoid false detection of batch completion */
    if (bs->fence.submitted)
-      bs->usage.submit_count++;
+      p_atomic_inc(&bs->usage.submit_count);
    /* only reset submitted here so that tc fence desync can pick up the 'completed' flag
     * before the state is reused
     */
    bs->fence.submitted = false;
+   bs->usage.queued = false;
    const uint64_t reset_batch_id = bs->fence.batch_id;
    bs->fence.batch_id = 0;
+   bs->usage.usage = 0;
    mtx_unlock(&bs->usage.mtx);
    if (reset_batch_id)
       zink_screen_update_last_finished(screen, reset_batch_id);
-   bs->usage.usage = 0;
    bs->next = NULL;
    bs->last_added_obj = NULL;
 
@@ -863,7 +864,7 @@ end:
     */
    mtx_lock(&bs->usage.mtx);
    if (count_submit)
-      bs->usage.submit_count++;
+      p_atomic_inc(&bs->usage.submit_count);
    p_atomic_set(&bs->fence.submitted, true);
    u_cnd_monotonic_broadcast(&bs->usage.flush);
    mtx_unlock(&bs->usage.mtx);
@@ -995,6 +996,9 @@ zink_end_batch(struct zink_context *ctx)
       (*mfence)->deferred_ctx = NULL;
 
    ctx->queued_batches++;
+   mtx_lock(&bs->usage.mtx);
+   bs->usage.queued = true;
+   mtx_unlock(&bs->usage.mtx);
    if (screen->threaded_submit) {
       util_queue_add_job(&screen->flush_queue, bs, &bs->flush_completed,
                          submit_queue, NULL, 0);
@@ -1252,29 +1256,35 @@ zink_batch_usage_unflushed_wait(struct zink_context *ctx, struct zink_batch_usag
    if (!zink_batch_usage_exists(u))
       return true;
    /* this batch state was already completed and reset */
-   if (zink_batch_submit_count_diff(u->submit_count, submit_count) > 1)
+   if (zink_batch_submit_count_diff(p_atomic_read(&u->submit_count), submit_count) > 1)
       return true;
    if (zink_batch_usage_is_unflushed(u)) {
       if (likely(u == &ctx->bs->usage)) {
          ctx->base.flush(&ctx->base, NULL, PIPE_FLUSH_HINT_FINISH);
          return true;
-      } else { //multi-context
+      } else { //multi-context or already queued for async submit
          mtx_lock(&u->mtx);
-         if (trywait) {
+         if (trywait && !u->queued) {
             struct timespec ts;
             timespec_from_nsec(&ts, os_time_get_nano() + 10000);
-            while (u->unflushed) {
+            while (p_atomic_read(&u->unflushed) && !u->queued &&
+                   zink_batch_submit_count_diff(u->submit_count, submit_count) == 0) {
                if (u_cnd_monotonic_timedwait(&u->flush, &u->mtx, &ts) != thrd_success)
                   break;
             }
-         } else {
-            while (u->unflushed)
+         }
+         if (!trywait || u->queued) {
+            while (p_atomic_read(&u->unflushed) &&
+                   zink_batch_submit_count_diff(u->submit_count, submit_count) == 0)
                u_cnd_monotonic_wait(&u->flush, &u->mtx);
          }
+         bool flushed = !p_atomic_read(&u->unflushed) ||
+                        zink_batch_submit_count_diff(u->submit_count, submit_count) != 0;
          mtx_unlock(&u->mtx);
+         return flushed;
       }
    }
-   return !u->unflushed;
+   return true;
 }
 
 static void
@@ -1284,10 +1294,17 @@ batch_usage_wait(struct zink_context *ctx, struct zink_batch_usage *u, unsigned 
    if (!zink_batch_usage_exists(u))
       return;
    /* this batch state was already completed and reset */
-   if (zink_batch_submit_count_diff(u->submit_count, submit_count) > 1)
+   if (zink_batch_submit_count_diff(p_atomic_read(&u->submit_count), submit_count) > 1)
       return;
-   if (zink_batch_usage_unflushed_wait(ctx, u, submit_count, trywait))
-      zink_wait_on_batch(ctx, u->usage);
+   if (zink_batch_usage_unflushed_wait(ctx, u, submit_count, trywait)) {
+      mtx_lock(&u->mtx);
+      uint32_t batch_id = p_atomic_read(&u->usage);
+      bool reset = zink_batch_submit_count_diff(u->submit_count, submit_count) > 1;
+      mtx_unlock(&u->mtx);
+      if (reset)
+         return;
+      zink_wait_on_batch(ctx, batch_id);
+   }
 }
 
 void
