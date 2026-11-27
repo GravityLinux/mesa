@@ -61,7 +61,7 @@ bool agx_apple9_validate_value_files(
 
 bool agx_apple9_vir_is_pending_load(const struct agx_apple9_vir_instr *ins);
 
-bool agx_apple9_materialize_spill_completion(
+struct agx_apple9_vir_instr *agx_apple9_materialize_spill_completion(
    struct agx_apple9_vir_program *program, struct agx_apple9_vir_instr *store);
 
 struct agx_apple9_vir_instr *

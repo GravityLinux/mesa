@@ -69,9 +69,7 @@ void apple9_ra_liveness_finish(struct apple9_ra_liveness_info *info);
  * `source`). Shared across RA scheduling, assignment, and validation. */
 struct apple9_ra_operand_group {
    uint8_t width;      /* Contiguous 32-bit GPR count (1 for scalar). */
-   uint8_t min_gpr;    /* Inclusive minimum base 32-bit GPR. */
    uint8_t max_gpr;    /* Inclusive maximum base 32-bit GPR (<= 96 - width). */
-   uint8_t align_gprs; /* Power-of-two base GPR alignment (>= 1). */
    bool clobber;       /* Hardware overwrites this source group at issue. */
    bool reuse_killed;  /* Destination may reuse a killed non-clobber source GPR. */
 };

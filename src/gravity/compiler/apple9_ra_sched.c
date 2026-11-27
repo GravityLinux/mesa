@@ -485,9 +485,7 @@ apple9_ra_source_group(const struct agx_apple9_vir_instr *ins, unsigned source)
    unsigned width = apple9_ra_source_width(ins, source);
    return (struct apple9_ra_operand_group){
       .width = (uint8_t)width,
-      .min_gpr = 0,
       .max_gpr = (uint8_t)(AGX_APPLE9_GPR_COUNT - MIN2(width, AGX_APPLE9_GPR_COUNT)),
-      .align_gprs = 1,
       .clobber = agx_apple9_instr_clobbers_src(ins, source),
       .reuse_killed = false,
    };
@@ -499,9 +497,7 @@ apple9_ra_dest_group(const struct agx_apple9_vir_instr *ins)
    unsigned comps = ins->dest_components ? ins->dest_components : 1u;
    struct apple9_ra_operand_group g = {
       .width = (uint8_t)comps,
-      .min_gpr = 0,
       .max_gpr = (uint8_t)(AGX_APPLE9_GPR_COUNT - MIN2(comps, AGX_APPLE9_GPR_COUNT)),
-      .align_gprs = 1,
       .clobber = false,
       .reuse_killed = false,
    };
@@ -545,8 +541,6 @@ compute_value_max_gprs(const struct agx_apple9_vir_program *p, void *mem_ctx)
 
    for (unsigned v = 0; v < vcount; ++v) {
       uint8_t bound = AGX_APPLE9_GPR_COUNT - 1;
-      if (p->fixed_phys && p->fixed_phys[v] < AGX_APPLE9_GPR_COUNT)
-         bound = MIN2(bound, p->fixed_phys[v]);
       if (p->max_phys && p->max_phys[v] < AGX_APPLE9_GPR_COUNT)
          bound = MIN2(bound, p->max_phys[v]);
       max_gpr[v] = bound;
@@ -1647,8 +1641,6 @@ is_remat_long_span_alu(const struct agx_apple9_vir_program *p,
    uint32_t v = ins->dest;
    if (!is_valid_gpr(p, pub_defs, v))
       return false;
-   if (p->fixed_phys && p->fixed_phys[v] != AGX_APPLE9_PHYS_INVALID)
-      return false;
 
    switch (ins->op) {
    case AGX_APPLE9_VIR_IADD:
@@ -1733,8 +1725,6 @@ apple9_ra_remat_cross_block(struct agx_apple9_vir_program *p,
    memset(use_head, 0xff, vcount * sizeof(uint32_t));
    memset(use_tail, 0xff, vcount * sizeof(uint32_t));
 
-   if (p->output < vcount)
-      BITSET_SET(disqualify, p->output);
    for (unsigned k = 0; k < p->live_out_count; ++k) {
       if (p->live_out[k] < vcount)
          BITSET_SET(disqualify, p->live_out[k]);
@@ -1961,7 +1951,6 @@ apple9_ra_remat_cross_block(struct agx_apple9_vir_program *p,
                imm_copy->dest_components = 1;
                imm_copy->phi_srcs = NULL;
                imm_copy->phi_src_count = 0;
-               imm_copy->completion_consumer = NULL;
                imm_copy->kill_mask = 0;
                imm_copy->retain_mask = 0;
                imm_copy->live_after_mask = 0;
@@ -1996,7 +1985,6 @@ apple9_ra_remat_cross_block(struct agx_apple9_vir_program *p,
             copy->dest_components = 1;
             copy->phi_srcs = NULL;
             copy->phi_src_count = 0;
-            copy->completion_consumer = NULL;
             copy->kill_mask = 0;
             copy->retain_mask = 0;
             copy->live_after_mask = 0;

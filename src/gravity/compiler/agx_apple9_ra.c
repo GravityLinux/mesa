@@ -8,6 +8,7 @@
 #include "agx_compile_apple9.h"
 #include "compiler/nir/nir.h"
 #include "agx_apple9_ir.h"
+#include "agx_apple9_ir_priv.h"
 #include "agx_apple9_builder.h"
 #include "agx_apple9_profile.h"
 #include "apple9_ra_assign.h"
@@ -86,15 +87,8 @@ static bool
 apple9_init_physical(struct agx_apple9_vir_program *out)
 {
    agx_apple9_vir_init(out);
-   for (unsigned r = 0; r < PUB_BASE + AGX_APPLE9_PUBLICATION_COUNT; ++r) {
-      /* Reserve every canonical ID without asking the ordinary-input API to
-       * validate a publication index as a GPR. The maps below supply its
-       * namespace and physical index. */
-      if (agx_apple9_vir_input(out, r < PUB_BASE ? r : 0) != r)
-         return false;
-      if (r >= PUB_BASE)
-         out->fixed_phys[r] = AGX_APPLE9_PHYS_INVALID;
-   }
+   if (!agx_apple9_vir_append_values(out, PUB_BASE + AGX_APPLE9_PUBLICATION_COUNT))
+      return false;
    out->phys = malloc(out->value_count);
    out->publication = calloc(out->value_count, sizeof(bool));
    out->phys_capacity = out->publication_capacity = out->value_count;
@@ -1085,7 +1079,7 @@ agx_apple9_schedule_physical(struct agx_apple9_vir_program *program,
                retire |= BITFIELD_BIT(slot - 1);
          }
          /* Lower coalesced no-op self-copies (e.g. publication_handoff or
-          * scoreboard_materialize IOR rX, rX, rX) to a 2-byte WAIT (or nothing
+          * materialized-wait IOR rX, rX, rX) to a 2-byte WAIT (or nothing
           * if already complete) instead of emitting a 4-byte ALU self-copy. */
          if (apple9_identity(&ins) && ins.dest == ins.src[0] &&
              ins.dest < PUB_BASE && !ins.alu_src_uniform_mask &&
@@ -1338,7 +1332,11 @@ agx_apple9_schedule_physical(struct agx_apple9_vir_program *program,
    out.max_phys_gpr = MAX2(out.max_phys_gpr, program->max_phys_gpr);
    out.publication_count = program->publication_count;
    out.fragment_shader = program->fragment_shader;
-   out.output = program->output;
+   for (unsigned k = 0; k < program->live_out_count; ++k) {
+      if (!agx_apple9_vir_append_live_out(&out, program->live_out[k],
+                                          program->live_out_reg[k], false))
+         goto cleanup;
+   }
    out.physical = program->physical;
    if (!agx_apple9_expand_pseudos(&out, reason))
       goto cleanup;
@@ -1471,11 +1469,6 @@ apple9_estimate_vir_pressure(const struct agx_apple9_vir_program *program)
       }
    }
 
-   if (program->output != AGX_APPLE9_VREG_INVALID && program->output < vcount) {
-      uint32_t v = canon[program->output];
-      if (!program->publication[v])
-         last_use[v] = n;
-   }
    for (unsigned i = 0; i < program->live_out_count; ++i) {
       uint32_t v = program->live_out[i];
       if (v < vcount) {

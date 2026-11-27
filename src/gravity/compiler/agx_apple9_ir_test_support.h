@@ -63,6 +63,20 @@ a9_test_block_start(const struct agx_apple9_vir_program *program,
    return UINT_MAX;
 }
 
+static inline void
+a9_test_set_output(struct agx_apple9_vir_program *program, uint32_t value)
+{
+   agx_apple9_vir_add_live_out(program, value);
+}
+
+static inline uint32_t
+a9_test_output(const struct agx_apple9_vir_program *program)
+{
+   return program->live_out_count > 0
+             ? program->live_out[program->live_out_count - 1]
+             : AGX_APPLE9_VREG_INVALID;
+}
+
 #ifdef __cplusplus
 }
 #endif

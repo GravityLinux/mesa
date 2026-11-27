@@ -1281,7 +1281,7 @@ TEST_F(Apple9RaPcopyTest, ValidatePostRaCatchesClobberAndReuseKilledAndTuple)
       uint32_t dat = emit_imm(2);
       uint32_t asrcs[2] = {dat, idx};
       uint32_t ret = agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_DEVICE_ATOMIC, asrcs, 2, 0);
-      p.output = ret;
+      ASSERT_TRUE(agx_apple9_vir_add_live_out(&p, ret));
       cfg_set_active(&p, {b0});
 
       std::vector<uint8_t> gpr(p.value_count, 0);
@@ -1410,18 +1410,18 @@ TEST(Apple9RaPcopy, IdentityDestinationNotClobberedAsCycleScratch)
 TEST_F(Apple9RaPcopyTest, ValidatePostRaRejectsClobberedProgramOutput)
 {
    /* P0-C10: Post-RA validator must reject an allocation where a later
-    * instruction overwrites program.output's physical register before exit. */
+    * instruction overwrites live_out's physical register before exit. */
    agx_apple9_block *b0 = agx_apple9_block_create(&p);
    agx_apple9_block_begin(&p, b0);
    uint32_t out_v = emit_imm(42);
    uint32_t clobber_v = emit_imm(99);
-   p.output = out_v;
+   ASSERT_TRUE(agx_apple9_vir_add_live_out(&p, out_v));
 
    cfg_set_active(&p, {b0});
 
    std::vector<uint8_t> gpr(p.value_count, 0);
    gpr[out_v] = 4;
-   gpr[clobber_v] = 4; /* Overwrites program.output in r4! */
+   gpr[clobber_v] = 4; /* Overwrites live_out in r4! */
 
    apple9_ra_assignment assign = {};
    assign.gpr = gpr.data();
@@ -1504,7 +1504,7 @@ TEST_F(Apple9RaPcopyTest, PhiEdgeCompactImmediateLoweringAndValidator)
    uint32_t p_mid = agx_apple9_vir_emit_phi_canonical(&p, b3, 2);
    uint32_t p_hi = agx_apple9_vir_emit_phi_canonical(&p, b3, 2);
    uint32_t sum = emit_iadd(emit_iadd(p_lo, p_mid), p_hi);
-   p.output = sum;
+   ASSERT_TRUE(agx_apple9_vir_add_live_out(&p, sum));
 
    cfg_set_active(&p, {b0, b1, b2, b3});
    cfg_add_edge(b0, b1);

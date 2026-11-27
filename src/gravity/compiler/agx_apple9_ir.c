@@ -571,7 +571,6 @@ void
 agx_apple9_vir_init(struct agx_apple9_vir_program *program)
 {
    memset(program, 0, sizeof(*program));
-   program->output = AGX_APPLE9_VREG_INVALID;
 }
 
 void
@@ -592,7 +591,6 @@ agx_apple9_vir_finish(struct agx_apple9_vir_program *program)
    apple9_free_use_analysis(program->use_analysis);
    free(program->publication);
    free(program->phys);
-   free(program->fixed_phys);
    free(program->max_phys);
    free(program->live_out);
    free(program->live_out_reg);
@@ -630,9 +628,8 @@ agx_apple9_vir_clone(struct agx_apple9_vir_program *dst,
    dst->blocks = dst->last_block = dst->current_block = NULL;
    dst->allocated_blocks = NULL;
    dst->use_analysis = NULL;
-   dst->fixed_phys = apple9_dup(src->fixed_phys, src->value_count);
    dst->max_phys = apple9_dup(src->max_phys, src->value_count);
-   dst->value_capacity = (dst->fixed_phys && dst->max_phys) ? src->value_count : 0;
+   dst->value_capacity = dst->max_phys ? src->value_count : 0;
    dst->live_out = apple9_dup(src->live_out, src->live_out_count * sizeof(*src->live_out));
    dst->live_out_reg = apple9_dup(src->live_out_reg, src->live_out_count);
    dst->live_out_capacity = src->live_out ? src->live_out_count : 0;
@@ -650,7 +647,7 @@ agx_apple9_vir_clone(struct agx_apple9_vir_program *dst,
       ++nr_blocks;
    struct agx_apple9_block **order = malloc(MAX2(nr_blocks, 1) * sizeof(*order));
    bool ok = map && order &&
-             (!src->value_count || (dst->fixed_phys && dst->max_phys)) &&
+             (!src->value_count || dst->max_phys) &&
              (!src->live_out || (dst->live_out && dst->live_out_reg)) &&
              (!src->phys || dst->phys) && (!src->publication || dst->publication);
    if (!ok)
@@ -728,7 +725,6 @@ agx_apple9_vir_clone(struct agx_apple9_vir_program *dst,
                           &((struct agx_apple9_block *)MAP(order[i]))->instructions, link) {
          struct agx_apple9_vir_instr *I = &node->instruction;
          I->branch_target = MAP(I->branch_target);
-         I->completion_consumer = MAP(I->completion_consumer);
       }
    }
 #undef MAP
@@ -757,12 +753,6 @@ agx_apple9_vir_ensure_value_capacity(struct agx_apple9_vir_program *program,
       }
       capacity *= 2;
    }
-   uint8_t *fixed = realloc(program->fixed_phys, capacity);
-   if (fixed == NULL) {
-      program->oom = true;
-      return false;
-   }
-   program->fixed_phys = fixed;
    uint8_t *maximum = realloc(program->max_phys, capacity);
    if (maximum == NULL) {
       program->oom = true;
@@ -771,22 +761,6 @@ agx_apple9_vir_ensure_value_capacity(struct agx_apple9_vir_program *program,
    program->max_phys = maximum;
    program->value_capacity = capacity;
    return true;
-}
-
-static uint32_t
-apple9_vir_new_value(struct agx_apple9_vir_program *program,
-                     unsigned fixed_phys)
-{
-   agx_apple9_invalidate_uses(program);
-   if (program->value_count == UINT32_MAX)
-      return AGX_APPLE9_VREG_INVALID;
-   const unsigned new_count = program->value_count + 1;
-   if (!agx_apple9_vir_ensure_value_capacity(program, new_count))
-      return AGX_APPLE9_VREG_INVALID;
-   uint32_t value = program->value_count++;
-   program->fixed_phys[value] = fixed_phys;
-   program->max_phys[value] = AGX_APPLE9_PHYS_INVALID;
-   return value;
 }
 
 bool
@@ -803,7 +777,6 @@ agx_apple9_vir_append_values(struct agx_apple9_vir_program *program, unsigned co
    const unsigned new_count = program->value_count + count;
    if (!agx_apple9_vir_ensure_value_capacity(program, new_count))
       return false;
-   memset(&program->fixed_phys[old_count], AGX_APPLE9_PHYS_INVALID, count);
    memset(&program->max_phys[old_count], AGX_APPLE9_PHYS_INVALID, count);
    program->value_count += count;
    return true;
@@ -990,15 +963,6 @@ invalid:
    if (reason)
       *reason = "invalid closed object call region";
    return false;
-}
-
-uint32_t
-agx_apple9_vir_input(struct agx_apple9_vir_program *program, unsigned phys)
-{
-   if (phys >= AGX_APPLE9_GPR_COUNT)
-      return AGX_APPLE9_VREG_INVALID;
-
-   return apple9_vir_new_value(program, phys);
 }
 
 static bool
@@ -1223,7 +1187,7 @@ bool
 agx_apple9_vir_emit_image_store_ex(struct agx_apple9_vir_program *program,
                                    const uint32_t *coords, const uint32_t *data,
                                    uint32_t index, unsigned dimension,
-                                   unsigned bits, bool integer, bool fragment)
+                                   unsigned bits, bool integer)
 {
    unsigned coord_count = dimension == 0 ? 2 : 3;
    unsigned data_count = bits == 16 ? 2 : 4;
@@ -1287,7 +1251,6 @@ agx_apple9_vir_emit_image_store_ex(struct agx_apple9_vir_program *program,
       return false;
    store->texture_dimension = dimension;
    store->memory_bits = bits == 16 ? 16 : 0;
-   store->image_fragment = fragment;
    return true;
 }
 
@@ -2058,8 +2021,7 @@ agx_apple9_validate_value_files(const struct agx_apple9_vir_program *program,
           ((agx_apple9_vir_dest_components(ins) != 1 &&
              ins->op != AGX_APPLE9_VIR_PUBLICATION_TUPLE &&
              ins->op != AGX_APPLE9_VIR_PUB_MOV) ||
-           ins->dest >= program->value_count ||
-           program->fixed_phys[ins->dest] != AGX_APPLE9_PHYS_INVALID))
+           ins->dest >= program->value_count))
          goto invalid;
       const unsigned nr_srcs = agx_apple9_vir_nr_srcs(ins);
       for (unsigned j = 0; j < nr_srcs; ++j) {
@@ -2088,9 +2050,11 @@ agx_apple9_validate_value_files(const struct agx_apple9_vir_program *program,
           program->publication[ins->dest])
          goto invalid;
    }
-   if (program->output < program->value_count &&
-       program->publication[program->output])
-      goto invalid;
+   for (unsigned k = 0; k < program->live_out_count; ++k) {
+      if (program->live_out[k] < program->value_count &&
+          program->publication[program->live_out[k]])
+         goto invalid;
+   }
    return true;
 invalid:
    if (reason)
@@ -2792,9 +2756,9 @@ agx_apple9_vir_is_pending_load(const struct agx_apple9_vir_instr *ins)
  * instruction that can wait, but do not carry scratch writes across a mask or
  * block boundary. A boundary with no such instruction gets a 2-byte standalone
  * WAIT (avoiding allocating a dummy GPR and emitting IMM+IOR). */
-bool
+struct agx_apple9_vir_instr *
 agx_apple9_materialize_spill_completion(struct agx_apple9_vir_program *program,
-                                   struct agx_apple9_vir_instr *store)
+                                        struct agx_apple9_vir_instr *store)
 {
    uint32_t mask = 0;
    if (store->producer_scoreboard_slot >= AGX_APPLE9_SCOREBOARD_SLOT_1 &&
@@ -2803,10 +2767,9 @@ agx_apple9_materialize_spill_completion(struct agx_apple9_vir_program *program,
    struct agx_apple9_vir_instr *wait =
       a9_emit_raw(program, AGX_APPLE9_VIR_WAIT, 0, NULL, 0, mask);
    if (!wait)
-      return false;
+      return NULL;
    agx_apple9_vir_move_after(program, wait, store);
-   store->completion_consumer = wait;
-   return true;
+   return wait;
 }
 
 struct agx_apple9_vir_instr *
@@ -2815,11 +2778,8 @@ agx_apple9_materialize_pending_result_before(
    struct agx_apple9_vir_instr *producer,
    struct agx_apple9_vir_instr *insert_before, const char **reason)
 {
-   if (producer->op == AGX_APPLE9_VIR_SPILL_STORE) {
-      if (!agx_apple9_materialize_spill_completion(program, producer))
-         return NULL;
-      return producer->completion_consumer;
-   }
+   if (producer->op == AGX_APPLE9_VIR_SPILL_STORE)
+      return agx_apple9_materialize_spill_completion(program, producer);
    const bool atomic = producer->op == AGX_APPLE9_VIR_DEVICE_ATOMIC;
    if (!agx_apple9_vir_is_pending_load(producer) &&
        !(atomic && !producer->atomic_discard)) {
@@ -2910,8 +2870,6 @@ agx_apple9_materialize_pending_result_before(
        * recreate the same pending reload and handoff indefinitely. */
    }
 
-   materialize_instructions[0]->scoreboard_materialize = true;
-
    if (attach_after) {
       /* A return handoff belongs to its producer's block, even when the next
        * instruction starts a successor or loop header. Backedges and other
@@ -2948,10 +2906,6 @@ agx_apple9_materialize_pending_result_before(
          if (off < components)
             *slot = materialized[off];
       }
-   }
-   for (unsigned c = 0; c < components; ++c) {
-      if (program->output == pending + c)
-         program->output = materialized[c];
    }
    for (unsigned i = 0; i < program->live_out_count; ++i) {
       for (unsigned c = 0; c < components; ++c) {

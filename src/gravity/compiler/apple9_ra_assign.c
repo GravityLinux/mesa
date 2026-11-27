@@ -24,6 +24,7 @@
  */
 
 #include "apple9_ra_assign.h"
+#include "agx_apple9_ir_priv.h"
 #include "apple9_ra_pcopy.h"
 #include "apple9_ra_sched.h"
 #include "apple9_ra_spill.h"
@@ -100,9 +101,7 @@ gpr_test_range(const uint64_t m[2], unsigned r, unsigned count)
  * ========================================================================= */
 
 struct a9_gpr_constraint {
-   uint8_t min;
    uint8_t max;
-   uint8_t align;
    bool clobber;
    bool reuse_killed;
 };
@@ -124,45 +123,26 @@ static struct a9_gpr_constraint
 a9_dest_constraint(const struct agx_apple9_vir_program *program,
                    const struct agx_apple9_vir_instr *ins)
 {
+   (void)program;
    struct apple9_ra_operand_group g = apple9_ra_dest_group(ins);
-   struct a9_gpr_constraint c = {
-      .min = g.min_gpr,
+   return (struct a9_gpr_constraint){
       .max = g.max_gpr,
-      .align = g.align_gprs,
       .clobber = false,
       .reuse_killed = g.reuse_killed,
    };
-
-   if (!agx_apple9_vir_is_pseudo(ins) &&
-       ins->dest < program->value_count && program->fixed_phys &&
-       program->fixed_phys[ins->dest] != AGX_APPLE9_PHYS_INVALID &&
-       !a9_is_pub_val(program, ins->dest)) {
-      c.min = c.max = program->fixed_phys[ins->dest];
-   }
-   return c;
 }
 
 static struct a9_gpr_constraint
 a9_src_constraint(const struct agx_apple9_vir_program *program,
                   const struct agx_apple9_vir_instr *ins, unsigned source)
 {
+   (void)program;
    struct apple9_ra_operand_group g = apple9_ra_source_group(ins, source);
-   struct a9_gpr_constraint c = {
-      .min = g.min_gpr,
+   return (struct a9_gpr_constraint){
       .max = g.max_gpr,
-      .align = g.align_gprs,
       .clobber = g.clobber,
       .reuse_killed = false,
    };
-
-   if (!agx_apple9_vir_is_pseudo(ins) &&
-       source < ins->nr_srcs && ins->src[source] < program->value_count &&
-       program->fixed_phys &&
-       program->fixed_phys[ins->src[source]] != AGX_APPLE9_PHYS_INVALID &&
-       !a9_is_pub_val(program, ins->src[source])) {
-      c.min = c.max = program->fixed_phys[ins->src[source]];
-   }
-   return c;
 }
 
 static bool
@@ -170,14 +150,10 @@ a9_constraint_window(struct a9_gpr_constraint c, unsigned width,
                      unsigned reserved, unsigned bound,
                      unsigned *first, unsigned *last)
 {
-   if (width == 0 || !util_is_power_of_two_nonzero(c.align) ||
-       c.min > c.max || width > bound)
+   if (width == 0 || width > bound)
       return false;
 
-   /* Fixed register inside reserved prefix is allowed only for pre-existing
-    * fixed inputs; ordinary allocatable windows start at reserved. */
-   unsigned lo = MAX2((unsigned)c.min, reserved);
-   unsigned f = ALIGN_POT(lo, (unsigned)c.align);
+   unsigned f = reserved;
    unsigned l = MIN2((unsigned)c.max, bound - width);
    *first = f;
    *last = l;
@@ -204,14 +180,8 @@ a9_validate_constraint_windows(const struct agx_apple9_vir_program *program,
              !apple9_ra_value_is_mem(spill, ins->dest)) {
             struct a9_gpr_constraint dc = a9_dest_constraint(program, ins);
             unsigned first, last;
-            if (dc.min == dc.max && dc.max < reserved) {
-               if (dc.max + ins->dest_components > bound ||
-                   (dc.min % dc.align) != 0) {
-                  *error = "Fixed destination register violates alignment/bounds";
-                  return false;
-               }
-            } else if (!a9_constraint_window(dc, ins->dest_components, reserved,
-                                             bound, &first, &last)) {
+            if (!a9_constraint_window(dc, ins->dest_components, reserved,
+                                      bound, &first, &last)) {
                *error = "Destination operand has no aligned allocatable GPR window";
                return false;
             }
@@ -229,13 +199,8 @@ a9_validate_constraint_windows(const struct agx_apple9_vir_program *program,
                struct a9_gpr_constraint sc =
                   a9_src_constraint(program, ins, s);
                unsigned first, last;
-               if (sc.min == sc.max && sc.max < reserved) {
-                  if (sc.max + w > bound || (sc.min % sc.align) != 0) {
-                     *error = "Fixed source register violates alignment/bounds";
-                     return false;
-                  }
-               } else if (!a9_constraint_window(sc, w, reserved, bound, &first,
-                                                &last)) {
+               if (!a9_constraint_window(sc, w, reserved, bound, &first,
+                                         &last)) {
                   *error = "Source operand has no aligned allocatable GPR window";
                   return false;
                }
@@ -335,9 +300,6 @@ a9_is_identity_ior(const struct agx_apple9_vir_program *program,
       return false;
    if (a9_is_pub_val(program, d) || a9_is_pub_val(program, s))
       return false;
-   if (program->fixed_phys &&
-       program->fixed_phys[d] != AGX_APPLE9_PHYS_INVALID)
-      return false;
    return true;
 }
 
@@ -405,8 +367,6 @@ a9_eliminate_identity_copies(struct agx_apple9_vir_program *program)
                *sp = canon[*sp];
          }
       }
-      if (program->output < vcount)
-         program->output = canon[program->output];
       for (unsigned k = 0; k < program->live_out_count; ++k) {
          if (program->live_out[k] < vcount)
             program->live_out[k] = canon[program->live_out[k]];
@@ -715,16 +675,6 @@ a9_calc_gpr_demand(const struct agx_apple9_vir_program *program,
       }
    }
 
-   /* Ensure pre-defined fixed VIR inputs are never excluded by assign_bound. */
-   if (program->fixed_phys) {
-      for (unsigned v = 0; v < vcount; ++v) {
-         if (!a9_is_pub_val(program, v) &&
-             program->fixed_phys[v] != AGX_APPLE9_PHYS_INVALID &&
-             program->fixed_phys[v] < AGX_APPLE9_GPR_COUNT)
-            max_demand = MAX2(max_demand, (unsigned)program->fixed_phys[v] + 1u);
-      }
-   }
-
    for (struct agx_apple9_block *b = program->blocks; b; b = b->next) {
       if (!b->cfg_active)
          continue;
@@ -762,21 +712,14 @@ a9_calc_gpr_demand(const struct agx_apple9_vir_program *program,
                 ins->dest_components > 0 &&
                 !a9_is_pub_val(program, ins->dest) &&
                 !apple9_ra_value_is_mem(spill, ins->dest)) {
-               struct a9_gpr_constraint dc = a9_dest_constraint(program, ins);
-               unsigned first = ALIGN_POT(MAX2((unsigned)dc.min, reserved),
-                                          (unsigned)dc.align);
-               max_demand = MAX2(max_demand, first + ins->dest_components);
+               max_demand = MAX2(max_demand, reserved + ins->dest_components);
             }
             for (unsigned s = 0; s < ins->nr_srcs; ) {
                unsigned w = apple9_ra_source_width(ins, s);
                uint32_t sv = ins->src[s];
                if (!a9_is_pub_val(program, sv) &&
                    !apple9_ra_value_is_mem(spill, sv)) {
-                  struct a9_gpr_constraint sc =
-                     a9_src_constraint(program, ins, s);
-                  unsigned first = ALIGN_POT(MAX2((unsigned)sc.min, reserved),
-                                             (unsigned)sc.align);
-                  max_demand = MAX2(max_demand, first + w);
+                  max_demand = MAX2(max_demand, reserved + w);
                }
                s += w;
             }
@@ -1816,11 +1759,8 @@ a9_placement_inv_init(const struct a9_ra_ctx *rctx, uint32_t ssa,
                      BITSET_TEST(rctx->compact_alu, orig);
    if (rctx->cost_constraints) {
       if (rctx->preferred && orig < rctx->orig_vcount) {
-         struct a9_gpr_constraint c = rctx->preferred[orig];
-         if (c.min <= c.max) {
-            inv.has_pref = true;
-            inv.pref = c;
-         }
+         inv.has_pref = true;
+         inv.pref = rctx->preferred[orig];
       }
       inv.limit = MAX2(rctx->demand, rctx->reg_count);
    }
@@ -1865,9 +1805,7 @@ a9_placement_cost_fast(const struct a9_ra_ctx *rctx, unsigned reg,
       return cost;
 
    if (inv->has_pref) {
-      cost.preference =
-         (reg < inv->pref.min || reg > inv->pref.max || (reg % inv->pref.align))
-            ? 1u : 0u;
+      cost.preference = (reg > inv->pref.max) ? 1u : 0u;
    }
 
    cost.growth = (reg + count > inv->limit) ? (reg + count - inv->limit) : 0u;
@@ -2135,9 +2073,7 @@ a9_assign_constrained_sources(struct a9_ra_ctx *rctx,
                   seen_earlier = true;
                struct a9_gpr_constraint other =
                   a9_src_constraint(rctx->program, ins, t);
-               c.min = MAX2(c.min, other.min);
                c.max = MIN2(c.max, other.max);
-               c.align = MAX2(c.align, other.align);
             }
             t += tw;
          }
@@ -2149,12 +2085,11 @@ a9_assign_constrained_sources(struct a9_ra_ctx *rctx,
          unsigned cur_r = rctx->phys[s0];
          assert(cur_r < AGX_APPLE9_GPR_COUNT);
 
-         /* Check if already inside legal window (or fixed in reserved). */
-         if (cur_r >= c.min && cur_r <= c.max && (cur_r % c.align) == 0) {
+         /* Check if already inside legal window. */
+         if (cur_r <= c.max) {
             /* Pin if this operand has a nontrivial constraint so later
              * operands cannot evict it out of its legal bank. */
-            if (c.min > rctx->reserved || c.max + 1u < rctx->bound ||
-                c.align > 1)
+            if (c.max + 1u < rctx->bound)
                gpr_set(rctx->pinned, cur_r);
             s += 1;
             continue;
@@ -2176,7 +2111,7 @@ a9_assign_constrained_sources(struct a9_ra_ctx *rctx,
 
          unsigned moves = 0;
          unsigned r_dst =
-            a9_choose_window(rctx, s0, 1, first, last, c.align, UINT_MAX, &moves);
+            a9_choose_window(rctx, s0, 1, first, last, 1, UINT_MAX, &moves);
          if (r_dst == UINT_MAX) {
             rctx->needs_spill_headroom = true;
             rctx->error = "instruction source constraints are unsatisfiable";
@@ -2319,8 +2254,8 @@ a9_assign_constrained_sources(struct a9_ra_ctx *rctx,
       /* Multi-word source tuple (width 2..4): verify contiguous & in-window. */
       unsigned base_r = rctx->phys[s0];
       bool ok_tuple =
-         base_r < AGX_APPLE9_GPR_COUNT && base_r >= c.min && base_r <= c.max &&
-         (base_r % c.align) == 0 && base_r + w <= rctx->bound;
+         base_r < AGX_APPLE9_GPR_COUNT && base_r <= c.max &&
+         base_r + w <= rctx->bound;
       for (unsigned k = 1; ok_tuple && k < w; ++k)
          ok_tuple &= (rctx->phys[ins->src[s + k]] == base_r + k);
 
@@ -2346,12 +2281,12 @@ a9_assign_constrained_sources(struct a9_ra_ctx *rctx,
 
       unsigned moves = 0;
       unsigned r_dst =
-         a9_choose_window(rctx, s0, w, first, last, c.align, UINT_MAX, &moves);
+         a9_choose_window(rctx, s0, w, first, last, 1, UINT_MAX, &moves);
       if (r_dst == UINT_MAX) {
          /* Allow overlapping killed source lanes if no disjoint window fit. */
          rctx->pinned[0] = saved_pin[0];
          rctx->pinned[1] = saved_pin[1];
-         r_dst = a9_choose_window(rctx, s0, w, first, last, c.align, UINT_MAX,
+         r_dst = a9_choose_window(rctx, s0, w, first, last, 1, UINT_MAX,
                                   &moves);
       }
       if (r_dst == UINT_MAX) {
@@ -2446,16 +2381,6 @@ a9_assign_dest(struct a9_ra_ctx *rctx, struct agx_apple9_vir_instr *ins,
    unsigned w = ins->dest_components;
    struct a9_gpr_constraint dc = a9_dest_constraint(rctx->program, ins);
 
-   /* Fixed physical destination (e.g. ENTRY_REG or pre-constrained dest). */
-   if (dc.min == dc.max && dc.max < rctx->reserved) {
-      for (unsigned c = 0; c < w; ++c) {
-         gpr_set(rctx->used_gprs, dc.min + c);
-         rctx->reg_to_ssa[dc.min + c] = ins->dest + c;
-         a9_assign_gpr_val(rctx, ins->dest + c, dc.min + c);
-      }
-      return true;
-   }
-
    unsigned first, last;
    if (!a9_constraint_window(dc, w, rctx->reserved, rctx->bound, &first, &last)) {
       rctx->error = "destination operand has no aligned allocatable GPR window";
@@ -2470,8 +2395,7 @@ a9_assign_dest(struct a9_ra_ctx *rctx, struct agx_apple9_vir_instr *ins,
        !a9_is_pub_val(rctx->program, ins->src[0]) &&
        !apple9_ra_value_is_mem(rctx->spill, ins->src[0])) {
       unsigned sr = rctx->phys[ins->src[0]];
-      if (agx_apple9_vir_src_killed(ins, 0) && sr >= first && sr <= last &&
-          (sr % dc.align) == 0) {
+      if (agx_apple9_vir_src_killed(ins, 0) && sr >= first && sr <= last) {
          gpr_set(reusable, sr);
          extra_hint = sr;
       }
@@ -2493,7 +2417,7 @@ a9_assign_dest(struct a9_ra_ctx *rctx, struct agx_apple9_vir_instr *ins,
          if (sr < s)
             continue;
          unsigned cand_base = sr - s;
-         if (cand_base < first || cand_base > last || (cand_base % dc.align) != 0)
+         if (cand_base < first || cand_base > last)
             continue;
          unsigned matches = 0;
          for (unsigned k = 0; k < w; ++k)
@@ -2517,7 +2441,7 @@ a9_assign_dest(struct a9_ra_ctx *rctx, struct agx_apple9_vir_instr *ins,
             continue;
          unsigned sr = rctx->phys[sv];
          if (w == 1) {
-            if (sr >= first && sr <= last && (sr % dc.align) == 0)
+            if (sr >= first && sr <= last)
                gpr_set(reusable, sr);
          } else if (sr < AGX_APPLE9_GPR_COUNT) {
             gpr_set(reusable, sr);
@@ -2572,7 +2496,7 @@ a9_assign_dest(struct a9_ra_ctx *rctx, struct agx_apple9_vir_instr *ins,
    }
 
    unsigned moves = 0;
-   unsigned chosen = a9_choose_window(rctx, ins->dest, w, first, last, dc.align,
+   unsigned chosen = a9_choose_window(rctx, ins->dest, w, first, last, 1,
                                       extra_hint, &moves);
 
    /* Restore reusable bits before eviction so non-reused killed sources stay
@@ -3040,22 +2964,7 @@ a9_assign_block(struct a9_ra_ctx *rctx, struct agx_apple9_block *block)
       rctx->cur_ssa[*orig_vp] = *orig_vp;
    }
    util_dynarray_clear(&rctx->active_splits);
-
-   /* Entry block: mark pre-defined fixed_phys inputs (those with no defining
-    * instruction) live in their fixed GPRs. */
-   if (bi == 0 && rctx->program->fixed_phys) {
-      for (unsigned v = 0; v < rctx->orig_vcount; ++v) {
-         if (BITSET_TEST(rctx->visited, v) &&
-             rctx->program->fixed_phys[v] != AGX_APPLE9_PHYS_INVALID &&
-             !a9_is_pub_val(rctx->program, v)) {
-            unsigned r = rctx->phys[v];
-            if (r < AGX_APPLE9_GPR_COUNT) {
-               gpr_set(rctx->used_gprs, r);
-               rctx->reg_to_ssa[r] = v;
-            }
-         }
-      }
-   }
+   bool saw_abi_return = false;
 
    /* Reserve live-in GPRs from predecessors (reconciling any split live ranges
     * with a synthetic canonical VIR_PHI when predecessors disagree). */
@@ -3284,6 +3193,8 @@ a9_assign_block(struct a9_ra_ctx *rctx, struct agx_apple9_block *block)
       /* Rewrite source references through active split mapping.
        * VIR_SPLIT resolves each lane (orig_base + c) explicitly below so an
        * eviction of lane 0 or any non-base lane never aliases a stale GPR. */
+      if (ins->op == AGX_APPLE9_VIR_ABI_RETURN)
+         saw_abi_return = true;
       if (ins->op != AGX_APPLE9_VIR_SPLIT &&
           util_dynarray_num_elements(&rctx->active_splits, uint32_t) > 0) {
          unsigned ns = agx_apple9_vir_nr_srcs(ins);
@@ -3392,7 +3303,6 @@ a9_assign_block(struct a9_ra_ctx *rctx, struct agx_apple9_block *block)
                 apple9_ra_value_is_mem(rctx->spill, sv) ||
                 rctx->phys[sv] >= AGX_APPLE9_GPR_COUNT ||
                 rctx->reg_to_ssa[rctx->phys[sv]] != sv ||
-                rctx->program->output == dv ||
                 u_sparse_bitset_test(&rctx->liveness->live_out[bi], dv)) {
                can_bypass = false;
                break;
@@ -3693,10 +3603,15 @@ a9_assign_block(struct a9_ra_ctx *rctx, struct agx_apple9_block *block)
       }
    }
 
-   /* Rewrite program->output if this is an exit block and output was split. */
-   if (!block->cfg_succs[0] && !block->cfg_succs[1] &&
-       rctx->program->output != AGX_APPLE9_VREG_INVALID) {
-      rctx->program->output = a9_resolve_cur(rctx, rctx->program->output);
+   /* Rewrite non-ABI live_out[] if this is an exit block and a live-out value
+    * was split. */
+   if (!saw_abi_return && !block->cfg_succs[0] && !block->cfg_succs[1]) {
+      for (unsigned k = 0; k < rctx->program->live_out_count; ++k) {
+         if (rctx->program->live_out_reg[k] == AGX_APPLE9_PHYS_INVALID &&
+             rctx->program->live_out[k] < rctx->program->value_count)
+            rctx->program->live_out[k] =
+               a9_resolve_cur(rctx, rctx->program->live_out[k]);
+      }
    }
 
    /* Save live-out splits for successors. */
@@ -3776,12 +3691,8 @@ static bool
 a9_init_physical_program(struct agx_apple9_vir_program *out)
 {
    agx_apple9_vir_init(out);
-   for (unsigned r = 0; r < A9_PUB_BASE + AGX_APPLE9_PUBLICATION_COUNT; ++r) {
-      if (agx_apple9_vir_input(out, r < A9_PUB_BASE ? r : 0) != r)
-         return false;
-      if (r >= A9_PUB_BASE)
-         out->fixed_phys[r] = AGX_APPLE9_PHYS_INVALID;
-   }
+   if (!agx_apple9_vir_append_values(out, A9_PUB_BASE + AGX_APPLE9_PUBLICATION_COUNT))
+      return false;
    out->phys = malloc(out->value_count);
    out->publication = calloc(out->value_count, sizeof(bool));
    out->phys_capacity = out->publication_capacity = out->value_count;
@@ -4157,6 +4068,7 @@ a9_lower_to_physical_vir(struct agx_apple9_vir_program *program,
    unsigned num_copies = 0, num_spills = 0;
    bool needs_copy_reg = false;
    bool ok = true;
+   bool lowered_abi_return = false;
 
    for (struct agx_apple9_block *b = program->blocks; b && ok; b = b->next) {
       agx_apple9_block_begin(&out, blocks[b->index]);
@@ -4417,6 +4329,7 @@ a9_lower_to_physical_vir(struct agx_apple9_vir_program *program,
          /* SSA VIR_ABI_RETURN -> lower live_out exports before returning. */
          if (ins->op == AGX_APPLE9_VIR_ABI_RETURN &&
              program->live_out_count > 0) {
+            lowered_abi_return = true;
             struct apple9_ra_copy *copies =
                calloc(program->live_out_count, sizeof(*copies));
             if (!copies) {
@@ -4499,7 +4412,6 @@ a9_lower_to_physical_vir(struct agx_apple9_vir_program *program,
 
          if (p_ins.branch_target)
             p_ins.branch_target = blocks[p_ins.branch_target->index];
-         p_ins.completion_consumer = NULL;
          p_ins.phi_srcs = NULL;
          p_ins.phi_src_count = 0;
          p_ins.scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_NONE;
@@ -4557,11 +4469,23 @@ a9_lower_to_physical_vir(struct agx_apple9_vir_program *program,
    out.peak_live_gprs = MAX2(out.max_phys_gpr + 1u, peak_gprs);
    out.publication_count = program->publication_count;
    out.fragment_shader = program->fragment_shader;
-   if (program->output != AGX_APPLE9_VREG_INVALID &&
-       program->output < program->value_count) {
-      out.output = a9_is_pub_val(program, program->output)
-                      ? (A9_PUB_BASE + program->phys[program->output])
-                      : program->phys[program->output];
+   for (unsigned k = 0; k < program->live_out_count; ++k) {
+      uint32_t lv = program->live_out[k];
+      if (lv < program->value_count) {
+         uint32_t mapped =
+            (lowered_abi_return &&
+             program->live_out_reg[k] != AGX_APPLE9_PHYS_INVALID)
+               ? (uint32_t)program->live_out_reg[k]
+               : (a9_is_pub_val(program, lv)
+                     ? (A9_PUB_BASE + program->phys[lv])
+                     : program->phys[lv]);
+         if (!agx_apple9_vir_append_live_out(&out, mapped,
+                                             program->live_out_reg[k], false)) {
+            agx_apple9_vir_finish(&out);
+            *error = "out of memory copying live-out values";
+            return false;
+         }
+      }
    }
    out.physical = true;
    out.dependencies_finalized = false;
@@ -4610,8 +4534,6 @@ a9_calc_async_dead_gprs(const struct agx_apple9_vir_program *program,
    if (!used)
       return 0;
 
-   if (program->output < vcount)
-      BITSET_SET(used, program->output);
    for (unsigned i = 0; i < program->live_out_count; ++i) {
       if (program->live_out[i] < vcount)
          BITSET_SET(used, program->live_out[i]);
@@ -4987,18 +4909,6 @@ apple9_ra_allocate_native(struct agx_apple9_vir_program *program,
       if (forced_target < spill_target)
          spill_target = forced_target;
       unsigned min_bound = floor_gprs + opts.spill_headroom;
-      if (program->fixed_phys) {
-         unsigned max_fixed_end = 0;
-         for (unsigned v = 0; v < program->value_count; ++v) {
-            if (!a9_is_pub_val(program, v) &&
-                program->fixed_phys[v] != AGX_APPLE9_PHYS_INVALID &&
-                program->fixed_phys[v] < AGX_APPLE9_GPR_COUNT)
-               max_fixed_end =
-                  MAX2(max_fixed_end, (unsigned)program->fixed_phys[v] + 1u);
-         }
-         if (max_fixed_end > 0)
-            min_bound = MAX2(min_bound, max_fixed_end + spill_res);
-      }
       if (min_bound < max_gprs)
          max_gprs = min_bound;
    } else if (opts.spill_headroom > 0) {
@@ -5172,11 +5082,9 @@ apple9_ra_allocate_native(struct agx_apple9_vir_program *program,
          rctx.cfg_blocks[b->cfg_index] = b;
    }
 
-   /* Preserve publication physical indices and mark pre-defined fixed inputs
-    * (values with fixed_phys and no defining instruction). */
-   BITSET_WORD *has_def = BITSET_RZALLOC(memctx, valloc);
+   /* Track constant IMM values for coalescing web sizing. */
    BITSET_WORD *constants = BITSET_RZALLOC(memctx, valloc);
-   if (!has_def || !constants) {
+   if (!constants) {
       res->error = "out of memory allocating RA bitsets";
       goto cleanup;
    }
@@ -5199,12 +5107,6 @@ apple9_ra_allocate_native(struct agx_apple9_vir_program *program,
          if (ins->op == AGX_APPLE9_VIR_IMM && ins->dest < orig_vcount &&
              ins->dest_components == 1)
             BITSET_SET(constants, ins->dest);
-         if (ins->dest != AGX_APPLE9_VREG_INVALID && ins->dest_components > 0) {
-            for (unsigned c = 0; c < ins->dest_components; ++c) {
-               if (ins->dest + c < orig_vcount)
-                  BITSET_SET(has_def, ins->dest + c);
-            }
-         }
       }
    }
 
@@ -5267,31 +5169,15 @@ apple9_ra_allocate_native(struct agx_apple9_vir_program *program,
       }
    }
 
-   /* Collect general pre-color affinity hints from ALL fixed-register operands
-    * (ENTRY_REG preloads, fixed_phys values, single-GPR constrained operands,
-    * and fixed-register live_out sinks). */
+   /* Collect general pre-color affinity hints from ENTRY_REG preloads and
+    * fixed-register live_out sinks. */
    for (unsigned bi = 0; bi < num_blocks; ++bi) {
       for (struct agx_apple9_vir_instr *ins =
               agx_apple9_block_first_instr(rctx.cfg_blocks[bi]);
            ins; ins = agx_apple9_instr_next(ins)) {
          if (ins->op == AGX_APPLE9_VIR_ENTRY_REG && ins->dest < orig_vcount &&
-             ins->immediate < max_gprs) {
+             ins->immediate < max_gprs)
             rctx.precolor_hint[ins->dest] = (uint8_t)ins->immediate;
-         } else if (!agx_apple9_vir_is_pseudo(ins)) {
-            for (unsigned s = 0; s < ins->nr_srcs; ) {
-               unsigned w = apple9_ra_source_width(ins, s);
-               uint32_t sv = ins->src[s];
-               if (w == 1 && sv < orig_vcount && !a9_is_pub_val(program, sv) &&
-                   !apple9_ra_value_is_mem(&spill_state, sv)) {
-                  struct a9_gpr_constraint sc =
-                     a9_src_constraint(program, ins, s);
-                  if (sc.min == sc.max && sc.min < max_gprs &&
-                      rctx.precolor_hint[sv] == AGX_APPLE9_PHYS_INVALID)
-                     rctx.precolor_hint[sv] = sc.min;
-               }
-               s += w;
-            }
-         }
       }
    }
    for (unsigned k = 0; k < program->live_out_count; ++k) {
@@ -5301,12 +5187,6 @@ apple9_ra_allocate_native(struct agx_apple9_vir_program *program,
           rctx.precolor_hint[v] == AGX_APPLE9_PHYS_INVALID)
          rctx.precolor_hint[v] = program->live_out_reg[k];
    }
-   for (unsigned v = 0; v < orig_vcount; ++v) {
-      if (program->fixed_phys &&
-          program->fixed_phys[v] != AGX_APPLE9_PHYS_INVALID &&
-          !a9_is_pub_val(program, v))
-         rctx.precolor_hint[v] = program->fixed_phys[v];
-   }
 
    for (unsigned v = 0; v < orig_vcount; ++v) {
       if (a9_is_pub_val(program, v)) {
@@ -5314,9 +5194,6 @@ apple9_ra_allocate_native(struct agx_apple9_vir_program *program,
                 program->phys[v] < AGX_APPLE9_ALLOCATABLE_PUBLICATION_COUNT);
          rctx.phys[v] = program->phys[v];
          BITSET_SET(rctx.visited, v);
-      } else if (!BITSET_TEST(has_def, v) && program->fixed_phys &&
-                 program->fixed_phys[v] != AGX_APPLE9_PHYS_INVALID) {
-         a9_assign_gpr_val(&rctx, v, program->fixed_phys[v]);
       }
    }
 
@@ -5621,7 +5498,7 @@ apple9_ra_allocate_native(struct agx_apple9_vir_program *program,
       }
       for (unsigned v = 0; v < valloc; ++v) {
          rctx.preferred[v] = (struct a9_gpr_constraint){
-            .min = 0, .max = (uint8_t)(max_gprs - 1u), .align = 1};
+            .max = (uint8_t)(max_gprs - 1u)};
       }
 
       for (unsigned bi = 0; bi < num_blocks; ++bi) {
@@ -5641,9 +5518,9 @@ apple9_ra_allocate_native(struct agx_apple9_vir_program *program,
                /* Only protect genuinely tight windows (r0..r15 / r0..r31);
                 * inflating scarcity across r0..r63 steers unconstrained defs
                 * into r64..r95, breaking 4B MOV (dst < 64) and compact ALU. */
-               if (end > dc.min && end - dc.min <= 32u) {
-                  unsigned weight = DIV_ROUND_UP(max_gprs, end - dc.min);
-                  for (unsigned r = dc.min; r < end; ++r)
+               if (end > 0 && end <= 32u) {
+                  unsigned weight = DIV_ROUND_UP(max_gprs, end);
+                  for (unsigned r = 0; r < end; ++r)
                      rctx.scarcity[r] += weight;
                }
             }
@@ -5655,16 +5532,11 @@ apple9_ra_allocate_native(struct agx_apple9_vir_program *program,
                    !apple9_ra_value_is_mem(&spill_state, sv)) {
                   struct a9_gpr_constraint sc =
                      a9_src_constraint(program, ins, s);
-                  if (!(sc.min == sc.max && sc.max < reserved)) {
-                     struct a9_gpr_constraint *p = &rctx.preferred[sv];
-                     p->min = MAX2(p->min, sc.min);
-                     p->max = MIN2(p->max, sc.max);
-                     p->align = MAX2(p->align, sc.align);
-                  }
+                  rctx.preferred[sv].max = MIN2(rctx.preferred[sv].max, sc.max);
                   unsigned end = MIN2((unsigned)sc.max + w, max_gprs);
-                  if (end > sc.min && end - sc.min <= 32u) {
-                     unsigned weight = DIV_ROUND_UP(max_gprs, end - sc.min);
-                     for (unsigned r = sc.min; r < end; ++r)
+                  if (end > 0 && end <= 32u) {
+                     unsigned weight = DIV_ROUND_UP(max_gprs, end);
+                     for (unsigned r = 0; r < end; ++r)
                         rctx.scarcity[r] += weight;
                   }
                }

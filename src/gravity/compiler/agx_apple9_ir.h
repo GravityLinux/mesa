@@ -650,9 +650,6 @@ struct agx_apple9_vir_instr {
     * minifloat encoding (bit 18 = 0) instead of 8-bit integer immediates
     * (bit 18 = 1). */
    bool select_float_immediates;
-   /* Set when emitted from a fragment shader; GPR bindless PBE writes share
-    * the same byte 13/14 encoding as compute/vertex stages. */
-   bool image_fragment;
    uint8_t texture_gather_component;
    /* Logical RGBA channels returned in ascending channel order, packed at
     * dest. Zero retains the default RGBA selection for VIR callers. */
@@ -713,11 +710,6 @@ struct agx_apple9_vir_instr {
    /* 6-bit scoreboard slot drain mask for FENCE_IMAGE_WRITE (bits 12..17);
     * zero defaults to slot 1 (0x01). */
    uint8_t fence_slot_mask;
-   bool producer_scoreboard_assigned, scoreboard_assigned;
-
-   /* A scratch store has no register result. Its completion is consumed by
-    * a scheduled instruction in the same block, independently of SSA uses. */
-   struct agx_apple9_vir_instr *completion_consumer;
 
    /* Device-load sequence and index lifetime, independent of completion
     * tags. */
@@ -744,10 +736,6 @@ struct agx_apple9_vir_instr {
     */
    uint8_t scoreboard_slot;
 
-   /* Conservative identity bridge inserted when an asynchronous load's first
-    * user has no proven slot-bearing form.  It consumes the assigned slot
-    * immediately and leaves an ordinary GPR value for the original users. */
-   bool scoreboard_materialize;
    /* Preserve a result handoff that releases scarce texture publications. */
    bool publication_handoff;
    /* Parameter publication export (expanded from TEXTURE_COORDS): synchronous
@@ -1051,19 +1039,12 @@ struct agx_apple9_vir_program {
    unsigned num_cfg_blocks;
    unsigned value_count;
    unsigned value_capacity;
-   uint32_t output;
    /* Fragment execution can update depth/stencil without explicit stores. */
    bool fragment_shader;
    bool physical;
    /* Set whenever a VIR instruction, block, or value-table allocation fails. */
    bool oom;
 
-   /*
-    * Values may enter or leave the bounded program in fixed physical GPRs.
-    * This is used by fragment interpolation/color packing, whose surrounding
-    * stage instructions have an independently validated register contract.
-    */
-   uint8_t *fixed_phys;
    /* Optional per-value upper bound used to propagate a constrained
     * consumer's compact-register requirement back to its producer. */
    uint8_t *max_phys;
@@ -1394,9 +1375,6 @@ bool agx_apple9_vir_emit_side_effect(struct agx_apple9_vir_program *program,
 bool agx_apple9_layout_object_calls(struct agx_apple9_vir_program *program,
                                    const char **reason);
 
-uint32_t agx_apple9_vir_input(struct agx_apple9_vir_program *program,
-                              unsigned phys);
-
 #ifdef APPLE9_RA_VALIDATE
 uint32_t agx_apple9_vir_emit_device_load(
    struct agx_apple9_vir_program *program, unsigned binding, uint32_t index,
@@ -1420,13 +1398,12 @@ bool agx_apple9_vir_emit_image_store(struct agx_apple9_vir_program *program,
  * - bits: 32 (4 RGBA data words) or 16 (2 packed RG/BA data words)
  * - coords: {x, y} for 2D; {x, y, z/layer/face} for 3D / 2D-array / Cube
  * - data: 4 words for 32-bit, 2 packed words for 16-bit
- * - integer: false = float (f32/f16), true = integer (i32/u32/i16/u16)
- * - fragment: true for fragment stage (fa/da/ea/ca + 0x08), false for CS/VS */
+ * - integer: false = float (f32/f16), true = integer (i32/u32/i16/u16) */
 bool agx_apple9_vir_emit_image_store_ex(struct agx_apple9_vir_program *program,
                                       const uint32_t *coords,
                                       const uint32_t *data, uint32_t index,
                                       unsigned dimension, unsigned bits,
-                                      bool integer, bool fragment);
+                                      bool integer);
 
 #ifdef APPLE9_RA_VALIDATE
 uint32_t agx_apple9_vir_emit_shared_load(struct agx_apple9_vir_program *program,
@@ -1633,10 +1610,12 @@ bool
 agx_apple9_validate_vir_allocation(const struct agx_apple9_vir_program *program,
                                    const char **reason);
 
-/* Test-only VIR scoreboard assigner (defined in agx_apple9_ir_test_support.c):
- * allocate pending asynchronous producers to scoreboard slots from final VIR
- * order.  The first capable consumer performs the handoff; later reads use
- * slot 0. */
+/* Test-only single-shot VIR scoreboard assigner (defined in
+ * agx_apple9_ir_test_support.c): allocate pending asynchronous producers to
+ * scoreboard slots from final VIR order.  The first capable consumer performs
+ * the handoff; later reads use slot 0.  Callers that edit an already-assigned
+ * program must reset auto producer slots back to AUTO and clear consumer
+ * scoreboard_slot / WAIT masks before calling again. */
 bool
 agx_apple9_assign_vir_scoreboard_slots(struct agx_apple9_vir_program *program,
                                        const char **reason);

@@ -161,7 +161,6 @@ apple9_ra_vir_grow_values(struct agx_apple9_vir_program *program,
    if (!agx_apple9_vir_ensure_value_capacity(program, new_count))
       return false;
 
-   memset(&program->fixed_phys[old_count], AGX_APPLE9_PHYS_INVALID, extra_count);
    memset(&program->max_phys[old_count], AGX_APPLE9_PHYS_INVALID, extra_count);
    program->value_count = new_count;
 
@@ -281,10 +280,6 @@ build_direct_lanes_bitset(const struct agx_apple9_vir_program *program,
       if (v < n && base[v] != AGX_APPLE9_VREG_INVALID && v != base[v])
          BITSET_SET(direct, base[v]);
    }
-   if (program->output < n && base[program->output] != AGX_APPLE9_VREG_INVALID &&
-       program->output != base[program->output])
-      BITSET_SET(direct, base[program->output]);
-
    free(base);
    return direct;
 }
@@ -926,7 +921,6 @@ remat_to_at(struct spill_ctx *ctx, struct agx_apple9_block *block,
    copy->dest_components = 1;
    copy->phi_srcs = NULL;
    copy->phi_src_count = 0;
-   copy->completion_consumer = NULL;
    copy->kill_mask = 0;
    copy->live_after_mask = 0;
    copy->nr_srcs = nr_srcs;
@@ -1373,28 +1367,19 @@ min_algorithm(struct spill_ctx *ctx)
       I = next_I;
    }
 
-   /* If this is an exit block with program->output (or live_out[] without
-    * ABI_RETURN), reload any exit value that is currently spilled so it is
-    * materialized in a GPR at program exit. */
-   if (vir_block_is_exit(ctx->block)) {
+   /* If this is an exit block with live_out[] without ABI_RETURN, reload any
+    * exit value that is currently spilled so it is materialized in a GPR at
+    * program exit. */
+   if (vir_block_is_exit(ctx->block) && !ctx->has_abi_ret) {
       struct agx_apple9_vir_instr *end_anchor =
          vir_block_logical_end_anchor(ctx->block);
-      if (ctx->program->output < ctx->n &&
-          !BITSET_TEST(ctx->is_pub, ctx->program->output) &&
-          !BITSET_TEST(ctx->W, ctx->program->output)) {
-         insert_W(ctx, ctx->program->output);
-         limit_W(ctx, end_anchor, ctx->k);
-         insert_reload_at(ctx, ctx->block, end_anchor, ctx->program->output);
-      }
-      if (!ctx->has_abi_ret) {
-         for (unsigned k = 0; k < ctx->program->live_out_count; ++k) {
-            uint32_t v = ctx->program->live_out[k];
-            if (v < ctx->n && !BITSET_TEST(ctx->is_pub, v) &&
-                !BITSET_TEST(ctx->W, v)) {
-               insert_W(ctx, v);
-               limit_W(ctx, end_anchor, ctx->k);
-               insert_reload_at(ctx, ctx->block, end_anchor, v);
-            }
+      for (unsigned k = 0; k < ctx->program->live_out_count; ++k) {
+         uint32_t v = ctx->program->live_out[k];
+         if (v < ctx->n && !BITSET_TEST(ctx->is_pub, v) &&
+             !BITSET_TEST(ctx->W, v)) {
+            insert_W(ctx, v);
+            limit_W(ctx, end_anchor, ctx->k);
+            insert_reload_at(ctx, ctx->block, end_anchor, v);
          }
       }
    }
@@ -1606,8 +1591,7 @@ compute_w_entry(struct spill_ctx *ctx)
    struct spill_block *sb = spill_block(ctx, block);
 
    if (block->num_cfg_preds == 0) {
-      /* Pre-defined entry inputs (e.g. agx_apple9_vir_input()) are live-in
-       * at block 0 without a defining instruction. They start resident in
+      /* Any values live-in at a predecessor-less entry block start resident in
        * GPRs, not in spill memory; any excess over ctx->k is spilled at the
        * start of min_algorithm() before the first original instruction. */
       foreach_next_use(&sb->next_use_in, i, dist) {
@@ -2000,10 +1984,6 @@ global_next_use_distances(struct agx_apple9_vir_program *program,
 
       /* Seed exit blocks identically to vir_compute_liveness(). */
       if (vir_block_is_exit(b)) {
-         if (program->output < n && !BITSET_TEST(is_pub, program->output)) {
-            out_idx[program->output] = sb->next_use_out.count;
-            ok &= next_uses_push(&sb->next_use_out, memctx, program->output, 0);
-         }
          if (!has_abi_ret) {
             for (unsigned k = 0; k < program->live_out_count && ok; ++k) {
                uint32_t v = program->live_out[k];

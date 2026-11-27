@@ -417,9 +417,7 @@ apple9_opt_trivial_phi(struct agx_apple9_vir_program *program,
       if (same == AGX_APPLE9_VREG_INVALID)
          continue;
 
-      /* Forward program->output and program->live_out[] if they name dest. */
-      if (program->output == dest)
-         program->output = same;
+      /* Forward program->live_out[] if it names dest. */
       for (unsigned k = 0; k < program->live_out_count; ++k) {
          if (program->live_out[k] == dest)
             program->live_out[k] = same;
@@ -518,8 +516,6 @@ apple9_reindex_ssa(struct agx_apple9_vir_program *program,
          }
       }
    }
-   if (program->output < old_count)
-      BITSET_SET(referenced, program->output);
    for (unsigned k = 0; k < program->live_out_count; ++k) {
       if (program->live_out[k] < old_count)
          BITSET_SET(referenced, program->live_out[k]);
@@ -527,14 +523,11 @@ apple9_reindex_ssa(struct agx_apple9_vir_program *program,
 
    unsigned new_count = 0;
 
-   /* Preserve undefined entry inputs (vir_input / fixed_phys) and any undef
-    * values still referenced by sources. */
+   /* Preserve any undef values still referenced by sources. */
    for (unsigned v = 0; v < old_count; ++v) {
       if (BITSET_TEST(has_def, v))
          continue;
-      bool is_fixed = program->fixed_phys &&
-                      program->fixed_phys[v] != AGX_APPLE9_PHYS_INVALID;
-      if (is_fixed || BITSET_TEST(referenced, v))
+      if (BITSET_TEST(referenced, v))
          remap[v] = new_count++;
    }
 
@@ -555,24 +548,19 @@ apple9_reindex_ssa(struct agx_apple9_vir_program *program,
    /* Allocate replacement metadata before mutating any IR IDs so OOM leaves
     * the program untouched. */
    unsigned alloc_count = MAX2(new_count, 1u);
-   uint8_t *new_fixed = malloc(alloc_count);
    uint8_t *new_max = malloc(alloc_count);
-   if (!new_fixed || !new_max) {
-      free(new_fixed);
-      free(new_max);
+   if (!new_max) {
       free(remap);
       free(has_def);
       free(referenced);
       return false;
    }
-   memset(new_fixed, AGX_APPLE9_PHYS_INVALID, alloc_count);
    memset(new_max, AGX_APPLE9_PHYS_INVALID, alloc_count);
 
    bool *new_pub = NULL;
    if (program->publication) {
       new_pub = calloc(alloc_count, sizeof(bool));
       if (!new_pub) {
-         free(new_fixed);
          free(new_max);
          free(remap);
          free(has_def);
@@ -586,7 +574,6 @@ apple9_reindex_ssa(struct agx_apple9_vir_program *program,
       new_phys = malloc(alloc_count);
       if (!new_phys) {
          free(new_pub);
-         free(new_fixed);
          free(new_max);
          free(remap);
          free(has_def);
@@ -617,7 +604,6 @@ apple9_reindex_ssa(struct agx_apple9_vir_program *program,
          free(new_homes);
          free(new_phys);
          free(new_pub);
-         free(new_fixed);
          free(new_max);
          free(remap);
          free(has_def);
@@ -644,8 +630,6 @@ apple9_reindex_ssa(struct agx_apple9_vir_program *program,
       }
    }
 
-   if (program->output < old_count && remap[program->output] != AGX_APPLE9_VREG_INVALID)
-      program->output = remap[program->output];
    for (unsigned k = 0; k < program->live_out_count; ++k) {
       if (program->live_out[k] < old_count &&
           remap[program->live_out[k]] != AGX_APPLE9_VREG_INVALID)
@@ -656,8 +640,6 @@ apple9_reindex_ssa(struct agx_apple9_vir_program *program,
       uint32_t nv = remap[v];
       if (nv == AGX_APPLE9_VREG_INVALID)
          continue;
-      if (program->fixed_phys)
-         new_fixed[nv] = program->fixed_phys[v];
       if (program->max_phys)
          new_max[nv] = program->max_phys[v];
       if (new_pub && v < program->publication_capacity)
@@ -678,9 +660,7 @@ apple9_reindex_ssa(struct agx_apple9_vir_program *program,
       }
    }
 
-   free(program->fixed_phys);
    free(program->max_phys);
-   program->fixed_phys = new_fixed;
    program->max_phys = new_max;
    program->value_capacity = alloc_count;
    if (new_pub) {
@@ -810,46 +790,14 @@ apple9_ra_repair_ssa(struct agx_apple9_vir_program *program,
       if (v < n && def_base[v] != AGX_APPLE9_VREG_INVALID && v != def_base[v])
          BITSET_SET(direct_lanes, def_base[v]);
    }
-   if (program->output < n && def_base[program->output] != AGX_APPLE9_VREG_INVALID &&
-       program->output != def_base[program->output])
-      BITSET_SET(direct_lanes, def_base[program->output]);
    free(def_base);
 
-   /* Identify variables defined more than once (and entry vir_inputs that get
-    * reloaded later). */
+   /* Identify variables defined more than once. */
    BITSET_WORD *defined = rzalloc_array(memctx, BITSET_WORD, BITSET_WORDS(MAX2(n, 1u)));
    BITSET_WORD *redefined = rzalloc_array(memctx, BITSET_WORD, BITSET_WORDS(MAX2(n, 1u)));
-   BITSET_WORD *predef_inputs =
-      rzalloc_array(memctx, BITSET_WORD, BITSET_WORDS(MAX2(n, 1u)));
-   if (!defined || !redefined || !predef_inputs) {
+   if (!defined || !redefined) {
       ralloc_free(memctx);
       return false;
-   }
-
-   /* Entry vir_inputs have fixed_phys != INVALID and are not defined by
-    * VIR_ENTRY_REG. Mark them pre-defined so any subsequent reload is detected
-    * as a redefinition. */
-   if (program->fixed_phys) {
-      BITSET_WORD *entry_reg_defs =
-         rzalloc_array(memctx, BITSET_WORD, BITSET_WORDS(MAX2(n, 1u)));
-      if (!entry_reg_defs) {
-         ralloc_free(memctx);
-         return false;
-      }
-      for (unsigned bi = 0; bi < num_blocks; ++bi) {
-         for (struct agx_apple9_vir_instr *I = agx_apple9_block_first_instr(cfg_blocks[bi]);
-              I; I = agx_apple9_instr_next(I)) {
-            if (I->op == AGX_APPLE9_VIR_ENTRY_REG && I->dest < n)
-               BITSET_SET(entry_reg_defs, I->dest);
-         }
-      }
-      for (unsigned v = 0; v < n; ++v) {
-         if (program->fixed_phys[v] != AGX_APPLE9_PHYS_INVALID &&
-             !BITSET_TEST(entry_reg_defs, v)) {
-            BITSET_SET(predef_inputs, v);
-            BITSET_SET(defined, v);
-         }
-      }
    }
 
    for (unsigned bi = 0; bi < num_blocks; ++bi) {
@@ -985,15 +933,6 @@ apple9_ra_repair_ssa(struct agx_apple9_vir_program *program,
       .failed = false,
    };
 
-   /* Seed entry block with any redefined entry vir_inputs. */
-   {
-      unsigned v;
-      BITSET_FOREACH_SET(v, predef_inputs, n) {
-         if (BITSET_TEST(redefined, v))
-            record_write(&rctx, cfg_blocks[0], v, v);
-      }
-   }
-
    /* Forward pass over logical CFG blocks (source/dominance order). */
    for (unsigned bi = 0; bi < num_blocks && !rctx.failed; ++bi) {
       struct agx_apple9_block *block = cfg_blocks[bi];
@@ -1114,7 +1053,7 @@ apple9_ra_repair_ssa(struct agx_apple9_vir_program *program,
       }
    }
 
-   /* Update program->output (and live_out[] if no VIR_ABI_RETURN) at exit block. */
+   /* Update live_out[] if no VIR_ABI_RETURN at exit block. */
    if (!rctx.failed) {
       struct agx_apple9_block *exit_blk = NULL;
       for (int bi = (int)num_blocks - 1; bi >= 0; --bi) {
@@ -1125,9 +1064,6 @@ apple9_ra_repair_ssa(struct agx_apple9_vir_program *program,
       }
       if (!exit_blk)
          exit_blk = cfg_blocks[num_blocks - 1];
-
-      if (program->output < n && BITSET_TEST(redefined, program->output))
-         program->output = resolve_read(&rctx, exit_blk, program->output);
 
       bool has_abi_ret = false;
       for (unsigned bi = 0; bi < num_blocks && !has_abi_ret; ++bi) {

@@ -125,7 +125,7 @@ TEST(Apple9RaDce, EliminatesDeadPureAluChain)
    ASSERT_NE(b0, nullptr);
    agx_apple9_block_begin(&p, b0);
 
-   uint32_t idx = agx_apple9_vir_input(&p, 0);
+   uint32_t idx = agx_apple9_vir_emit_entry_reg(&p, 0);
    uint32_t live_a = emit_imm(&p, 10);
    uint32_t live_b = emit_imm(&p, 20);
    uint32_t live_sum = emit_iadd(&p, live_a, live_b);
@@ -138,15 +138,16 @@ TEST(Apple9RaDce, EliminatesDeadPureAluChain)
    (void)dead_sum2;
 
    ASSERT_TRUE(emit_dev_store(&p, 0, idx, live_sum));
-   ASSERT_EQ(p.instruction_count, 8u);
+   ASSERT_EQ(p.instruction_count, 9u);
 
    ASSERT_TRUE(apple9_ra_dce(&p));
-   /* Only live_a, live_b, live_sum, and store remain. */
-   EXPECT_EQ(p.instruction_count, 4u);
-   EXPECT_EQ(a9_test_instr(&p, 0)->dest, live_a);
-   EXPECT_EQ(a9_test_instr(&p, 1)->dest, live_b);
-   EXPECT_EQ(a9_test_instr(&p, 2)->dest, live_sum);
-   EXPECT_EQ(a9_test_instr(&p, 3)->op, AGX_APPLE9_VIR_DEVICE_STORE);
+   /* Only idx, live_a, live_b, live_sum, and store remain. */
+   EXPECT_EQ(p.instruction_count, 5u);
+   EXPECT_EQ(a9_test_instr(&p, 0)->dest, idx);
+   EXPECT_EQ(a9_test_instr(&p, 1)->dest, live_a);
+   EXPECT_EQ(a9_test_instr(&p, 2)->dest, live_b);
+   EXPECT_EQ(a9_test_instr(&p, 3)->dest, live_sum);
+   EXPECT_EQ(a9_test_instr(&p, 4)->op, AGX_APPLE9_VIR_DEVICE_STORE);
 
    agx_apple9_vir_finish(&p);
 }
@@ -190,7 +191,7 @@ TEST(Apple9RaDce, MarksPartialMultiDestDeadDestMask)
    ASSERT_NE(b0, nullptr);
    agx_apple9_block_begin(&p, b0);
 
-   uint32_t idx = agx_apple9_vir_input(&p, 0);
+   uint32_t idx = agx_apple9_vir_emit_entry_reg(&p, 0);
 
    /* Case A: COLLECT + SPLIT where only lanes 0 and 2 of SPLIT are live. */
    uint32_t c0 = emit_imm(&p, 1);
@@ -247,7 +248,7 @@ TEST(Apple9RaDce, PreservesSideEffectsAtomicsVolatileAndControlFlow)
    ASSERT_NE(b0, nullptr);
    agx_apple9_block_begin(&p, b0);
 
-   uint32_t idx = agx_apple9_vir_input(&p, 0);
+   uint32_t idx = agx_apple9_vir_emit_entry_reg(&p, 0);
    uint32_t data = emit_imm(&p, 5);
 
    /* Volatile load with unused result must stay live and mark dest dead. */
@@ -292,7 +293,7 @@ TEST(Apple9RaDce, PreservesSideEffectsAtomicsVolatileAndControlFlow)
    EXPECT_TRUE(block_contains(b0, atom_rec));
    EXPECT_TRUE(block_contains(b0, barrier));
    EXPECT_TRUE(block_contains(b0, halt));
-   EXPECT_EQ(p.instruction_count, 7u); /* data, vload, atom, atom_rec, barrier, out_val, halt */
+   EXPECT_EQ(p.instruction_count, 8u); /* idx, data, vload, atom, atom_rec, barrier, out_val, halt */
 
    agx_apple9_vir_finish(&p);
 }
@@ -316,7 +317,7 @@ TEST(Apple9RaDce, EliminatesDeadLoopPhiCycleAndKeepsLivePhi)
    b2->nir = &n2;
 
    agx_apple9_block_begin(&p, b0);
-   uint32_t idx = agx_apple9_vir_input(&p, 0);
+   uint32_t idx = agx_apple9_vir_emit_entry_reg(&p, 0);
    uint32_t live_init = emit_imm(&p, 1);
    uint32_t dead_init = emit_imm(&p, 2);
 
@@ -377,7 +378,7 @@ TEST(Apple9RaLiveness, DiamondCfgCanonicalPhiKillMaskAnd32BitUnits)
    b3->nir = &n3;
 
    agx_apple9_block_begin(&p, b0);
-   uint32_t idx = agx_apple9_vir_input(&p, 0);
+   uint32_t idx = agx_apple9_vir_emit_entry_reg(&p, 0);
    uint32_t v0 = emit_imm(&p, 11);
    uint32_t v1 = emit_imm(&p, 22);
 
@@ -468,7 +469,7 @@ TEST(Apple9RaLiveness, LoopBackedgeKillMaskAndParallelPhiSwap)
    exit_b->nir = &n_exit;
 
    agx_apple9_block_begin(&p, entry);
-   uint32_t idx = agx_apple9_vir_input(&p, 0);
+   uint32_t idx = agx_apple9_vir_emit_entry_reg(&p, 0);
    uint32_t inv = emit_imm(&p, 7);
    uint32_t a0 = emit_imm(&p, 1);
    uint32_t b0 = emit_imm(&p, 2);
@@ -547,7 +548,7 @@ TEST(Apple9RaLiveness, SidebandCanonicalPhiMoreThanTenPreds)
       dispatch[i]->nir = &n_dispatch[i];
       agx_apple9_block_begin(&p, dispatch[i]);
    }
-   uint32_t idx = agx_apple9_vir_input(&p, 0);
+   uint32_t idx = agx_apple9_vir_emit_entry_reg(&p, 0);
 
    std::vector<uint32_t> arm_vals(kPreds);
    for (unsigned i = 0; i < kPreds; ++i) {
@@ -687,7 +688,7 @@ TEST(Apple9RaLiveness, SplitTupleAccountsFullWidthAndKillMask)
    ASSERT_NE(b0, nullptr);
    agx_apple9_block_begin(&p, b0);
 
-   uint32_t idx = agx_apple9_vir_input(&p, 0);
+   uint32_t idx = agx_apple9_vir_emit_entry_reg(&p, 0);
    uint32_t a = emit_imm(&p, 1);
    uint32_t b = emit_imm(&p, 2);
    uint32_t c = emit_imm(&p, 3);
@@ -722,7 +723,7 @@ TEST(Apple9RaPressureSchedule, ReducesPeakGprsOnHighPressureBinaryTree)
    ASSERT_NE(b0, nullptr);
    agx_apple9_block_begin(&p, b0);
 
-   uint32_t idx = agx_apple9_vir_input(&p, 0);
+   uint32_t idx = agx_apple9_vir_emit_entry_reg(&p, 0);
 
    /* Emit all 32 leaves first (breadth-first), creating peak pressure >= 32. */
    std::vector<uint32_t> level;
@@ -763,7 +764,7 @@ TEST(Apple9RaPressureSchedule, ReducesPeakGprsOnBatchedLoadsAndConsumers)
    ASSERT_NE(b0, nullptr);
    agx_apple9_block_begin(&p, b0);
 
-   uint32_t idx = agx_apple9_vir_input(&p, 0);
+   uint32_t idx = agx_apple9_vir_emit_entry_reg(&p, 0);
    uint32_t k = emit_imm(&p, 3);
    std::vector<uint32_t> loads;
    for (unsigned i = 0; i < 16; ++i)
@@ -893,7 +894,7 @@ TEST(Apple9RaPressureSchedule, LatencyHidingRespectsPressureSlack)
       ASSERT_NE(b0, nullptr);
       agx_apple9_block_begin(&p, b0);
 
-      uint32_t idx = agx_apple9_vir_input(&p, 0);
+      uint32_t idx = agx_apple9_vir_emit_entry_reg(&p, 0);
       uint32_t ld = emit_dev_load(&p, 0, idx, 1);
       agx_apple9_vir_instr *ld_ins = agx_apple9_last_instr(&p);
       uint32_t use = emit_iadd(&p, ld, idx);
@@ -926,7 +927,7 @@ TEST(Apple9RaPressureSchedule, RespectsLowBankR0R15ConstrainedLifetimes)
    ASSERT_NE(b0, nullptr);
    agx_apple9_block_begin(&p, b0);
 
-   uint32_t idx = agx_apple9_vir_input(&p, 0);
+   uint32_t idx = agx_apple9_vir_emit_entry_reg(&p, 0);
 
    /* Emit 18 MOV_IMM32 values up front so pressure scheduling sinks them near
     * their uses instead of keeping all 18 live simultaneously. */
@@ -999,11 +1000,11 @@ TEST(Apple9RaPressureSchedule, LatencySlackDoesNotExceedR0R15BankCeiling)
     * peaks at 16 r0..r15 values (legal); overlapping both loads would require
     * 17 r0..r15 values (overflowing r0..r15!). Even with pressure_slack = 4,
     * the scheduler must NOT overlap them past the 16-register r0..r15 ceiling. */
-   uint32_t idx = agx_apple9_vir_input(&p, 0);
+   uint32_t idx = agx_apple9_vir_emit_entry_reg(&p, 0);
    ASSERT_TRUE(agx_apple9_vir_add_live_out(&p, idx));
    p.max_phys[idx] = 15;
    for (unsigned i = 0; i < 14; ++i) {
-      uint32_t v = agx_apple9_vir_input(&p, i + 1);
+      uint32_t v = agx_apple9_vir_emit_entry_reg(&p, i + 1);
       p.max_phys[v] = 15;
       ASSERT_TRUE(agx_apple9_vir_add_live_out(&p, v));
    }
@@ -1052,8 +1053,8 @@ TEST(Apple9RaPressureSchedule, AutoTierSlackOverlapsLoadsWithoutDroppingTier)
     * inside a low-pressure block (well below the 52-GPR 1024-thread tier) must
     * overlap their loads instead of snapping each consumer to dist=1 behind
     * its load for a 1-GPR intra-tier pressure savings. */
-   uint32_t idx = agx_apple9_vir_input(&p, 0);
-   uint32_t c0 = agx_apple9_vir_input(&p, 1);
+   uint32_t idx = agx_apple9_vir_emit_entry_reg(&p, 0);
+   uint32_t c0 = agx_apple9_vir_emit_entry_reg(&p, 1);
 
    uint32_t l0 = emit_dev_load(&p, 0, idx, 1);
    agx_apple9_vir_instr *l0_ins = agx_apple9_last_instr(&p);
@@ -1099,10 +1100,10 @@ TEST(Apple9RaPressureSchedule, AutoTierSlackCompressesSub45TierEvenWithCallerSla
     * though sinking/serializing the loads keeps the entire block at <= 40 GPRs
     * (960-thread G16G tier). Even if the caller passes a nonzero pressure_slack,
     * auto_tier_slack must compress the block into the higher real G16G tier. */
-   uint32_t base = agx_apple9_vir_input(&p, 0);
+   uint32_t base = agx_apple9_vir_emit_entry_reg(&p, 0);
    std::vector<uint32_t> keep;
    for (unsigned i = 0; i < 36; ++i) {
-      uint32_t v = agx_apple9_vir_input(&p, i + 1);
+      uint32_t v = agx_apple9_vir_emit_entry_reg(&p, i + 1);
       keep.push_back(v);
       ASSERT_TRUE(agx_apple9_vir_add_live_out(&p, v));
    }
@@ -1144,10 +1145,10 @@ TEST(Apple9RaPressureSchedule, AutoTierSlackPreservesOverlapInFlat45To96Band)
    /* 50 live values + 4 independent DEVICE_LOADs: both 52 and 56 GPRs sit on
     * G16G's flat 45..96 GPR shelf (832 thr/core), so auto_tier_slack must NOT
     * sink loads to chase the obsolete G13 52-GPR cliff. */
-   uint32_t base = agx_apple9_vir_input(&p, 0);
+   uint32_t base = agx_apple9_vir_emit_entry_reg(&p, 0);
    std::vector<uint32_t> keep;
    for (unsigned i = 0; i < 49; ++i) {
-      uint32_t v = agx_apple9_vir_input(&p, i + 1);
+      uint32_t v = agx_apple9_vir_emit_entry_reg(&p, i + 1);
       keep.push_back(v);
       ASSERT_TRUE(agx_apple9_vir_add_live_out(&p, v));
    }
@@ -1190,9 +1191,9 @@ TEST(Apple9RaPressureSchedule, FivePipeDualIssueInterleavesAluImadSfu)
    ASSERT_NE(b0, nullptr);
    agx_apple9_block_begin(&p, b0);
 
-   uint32_t a = agx_apple9_vir_input(&p, 0);
-   uint32_t b = agx_apple9_vir_input(&p, 1);
-   uint32_t c = agx_apple9_vir_input(&p, 2);
+   uint32_t a = agx_apple9_vir_emit_entry_reg(&p, 0);
+   uint32_t b = agx_apple9_vir_emit_entry_reg(&p, 1);
+   uint32_t c = agx_apple9_vir_emit_entry_reg(&p, 2);
 
    /* Emit clustered independent MAIN (FMA), IMUL (IMAD), and SFU (FRSQ) ops
     * that all feed independent live outputs. 5-pipe dual-issue scheduling must
@@ -1249,8 +1250,8 @@ TEST(Apple9RaPressureSchedule, CapsInFlightDeviceLoadsAtFourWave)
    ASSERT_NE(b0, nullptr);
    agx_apple9_block_begin(&p, b0);
 
-   uint32_t base = agx_apple9_vir_input(&p, 0);
-   uint32_t acc = agx_apple9_vir_input(&p, 1);
+   uint32_t base = agx_apple9_vir_emit_entry_reg(&p, 0);
+   uint32_t acc = agx_apple9_vir_emit_entry_reg(&p, 1);
 
    /* 8 independent DEVICE_LOAD + consumer pairs in a low-pressure block:
     * scheduler should overlap loads into N=4 waves rather than bursting all 8
@@ -1305,8 +1306,8 @@ TEST(Apple9RaPressureSchedule, CapsMultiLoadConsumerAtFourInFlightLoads)
    ASSERT_NE(b0, nullptr);
    agx_apple9_block_begin(&p, b0);
 
-   uint32_t base = agx_apple9_vir_input(&p, 0);
-   uint32_t seed = agx_apple9_vir_input(&p, 1);
+   uint32_t base = agx_apple9_vir_emit_entry_reg(&p, 0);
+   uint32_t seed = agx_apple9_vir_emit_entry_reg(&p, 1);
 
    /* Two independent 3-load FMA groups (6 DEVICE_LOADs total) emitted
     * back-to-back with their consumers, followed by independent ALU work so
@@ -1390,10 +1391,10 @@ TEST(Apple9RaPressureSchedule, CrossBlockRematPreservesPhiOperands)
    b3->nir = &n3;
 
    agx_apple9_block_begin(&p, b0);
-   uint32_t base = agx_apple9_vir_input(&p, 0);
+   uint32_t base = agx_apple9_vir_emit_entry_reg(&p, 0);
    std::vector<uint32_t> carry;
    for (unsigned i = 0; i < 42; ++i)
-      carry.push_back(agx_apple9_vir_input(&p, i + 1));
+      carry.push_back(agx_apple9_vir_emit_entry_reg(&p, i + 1));
 
    /* Emit 10 derived 1-source integer offsets in b0 used only in b1, plus a
     * small compact immediate used as a VIR_PHI operand in b3 (which MUST NOT
@@ -1588,12 +1589,12 @@ TEST(Apple9RaSched, PredicateCompareHoistsAboveIndependentAluBeforeLoopUpdate)
    struct agx_apple9_block *blk = agx_apple9_block_create(&p);
    agx_apple9_block_begin(&p, blk);
 
-   uint32_t lim = agx_apple9_vir_input(&p, 0);
-   uint32_t i0 = agx_apple9_vir_input(&p, 1);
-   uint32_t a0 = agx_apple9_vir_input(&p, 2);
-   uint32_t b0 = agx_apple9_vir_input(&p, 3);
-   uint32_t c0 = agx_apple9_vir_input(&p, 4);
-   uint32_t k1 = agx_apple9_vir_input(&p, 5);
+   uint32_t lim = agx_apple9_vir_emit_entry_reg(&p, 0);
+   uint32_t i0 = agx_apple9_vir_emit_entry_reg(&p, 1);
+   uint32_t a0 = agx_apple9_vir_emit_entry_reg(&p, 2);
+   uint32_t b0 = agx_apple9_vir_emit_entry_reg(&p, 3);
+   uint32_t c0 = agx_apple9_vir_emit_entry_reg(&p, 4);
+   uint32_t k1 = agx_apple9_vir_emit_entry_reg(&p, 5);
 
    uint32_t next_i = emit_iadd(&p, i0, k1);
    uint32_t next_a = emit_iadd(&p, a0, k1);
@@ -1654,11 +1655,11 @@ TEST(Apple9RaSched, IndependentTextureSamplesBatchWithPostSchedulePublications)
    ASSERT_NE(blk, nullptr);
    agx_apple9_block_begin(&p, blk);
 
-   uint32_t u = agx_apple9_vir_input(&p, 0);
-   uint32_t v = agx_apple9_vir_input(&p, 1);
-   uint32_t du = agx_apple9_vir_input(&p, 2);
-   uint32_t one = agx_apple9_vir_input(&p, 3);
-   uint32_t acc = agx_apple9_vir_input(&p, 4);
+   uint32_t u = agx_apple9_vir_emit_entry_reg(&p, 0);
+   uint32_t v = agx_apple9_vir_emit_entry_reg(&p, 1);
+   uint32_t du = agx_apple9_vir_emit_entry_reg(&p, 2);
+   uint32_t one = agx_apple9_vir_emit_entry_reg(&p, 3);
+   uint32_t acc = agx_apple9_vir_emit_entry_reg(&p, 4);
 
    /* Emit 6 independent texture taps in serial NIR order (PUB -> TEX -> ALU). */
    uint32_t cur_u = u;
@@ -1728,9 +1729,9 @@ TEST(Apple9RaSched, TextureSamplePreservesImageStoreAndHandoffOrdering)
    ASSERT_NE(blk, nullptr);
    agx_apple9_block_begin(&p, blk);
 
-   uint32_t u0 = agx_apple9_vir_input(&p, 0);
-   uint32_t v0 = agx_apple9_vir_input(&p, 1);
-   uint32_t one = agx_apple9_vir_input(&p, 2);
+   uint32_t u0 = agx_apple9_vir_emit_entry_reg(&p, 0);
+   uint32_t v0 = agx_apple9_vir_emit_entry_reg(&p, 1);
+   uint32_t one = agx_apple9_vir_emit_entry_reg(&p, 2);
    uint32_t coords0[2] = {u0, v0};
 
    uint32_t t0 = agx_apple9_vir_emit_texture_sample(&p, coords0, one, 0, 0);
@@ -1788,11 +1789,11 @@ TEST(Apple9RaSched, TextureSampleMlpRespectsGprTierAndWaveCap)
    ASSERT_NE(blk, nullptr);
    agx_apple9_block_begin(&p, blk);
 
-   uint32_t u = agx_apple9_vir_input(&p, 0);
-   uint32_t v = agx_apple9_vir_input(&p, 1);
-   uint32_t du = agx_apple9_vir_input(&p, 2);
-   uint32_t one = agx_apple9_vir_input(&p, 3);
-   uint32_t acc = agx_apple9_vir_input(&p, 4);
+   uint32_t u = agx_apple9_vir_emit_entry_reg(&p, 0);
+   uint32_t v = agx_apple9_vir_emit_entry_reg(&p, 1);
+   uint32_t du = agx_apple9_vir_emit_entry_reg(&p, 2);
+   uint32_t one = agx_apple9_vir_emit_entry_reg(&p, 3);
+   uint32_t acc = agx_apple9_vir_emit_entry_reg(&p, 4);
 
    /* Emit 10 independent 4-component textures (40 total result GPRs if all
     * were opened simultaneously). With wave capping and occupancy-tier
@@ -1889,11 +1890,11 @@ TEST(Apple9RaSched, CollectDoesNotRetireTexturePublicationOnUnrelatedLane)
    ASSERT_NE(blk, nullptr);
    agx_apple9_block_begin(&p, blk);
 
-   uint32_t u = agx_apple9_vir_input(&p, 0);
-   uint32_t v = agx_apple9_vir_input(&p, 1);
-   uint32_t du = agx_apple9_vir_input(&p, 2);
-   uint32_t dv = agx_apple9_vir_input(&p, 3);
-   uint32_t unrelated = agx_apple9_vir_input(&p, 4);
+   uint32_t u = agx_apple9_vir_emit_entry_reg(&p, 0);
+   uint32_t v = agx_apple9_vir_emit_entry_reg(&p, 1);
+   uint32_t du = agx_apple9_vir_emit_entry_reg(&p, 2);
+   uint32_t dv = agx_apple9_vir_emit_entry_reg(&p, 3);
+   uint32_t unrelated = agx_apple9_vir_emit_entry_reg(&p, 4);
 
    /* Emit a gradient sample (base-only 8-word publication tuple) followed by
     * COLLECT(unrelated, tex.x), then consume lane 0 (unrelated) BEFORE lane 1
@@ -1917,9 +1918,9 @@ TEST(Apple9RaSched, CollectDoesNotRetireTexturePublicationOnUnrelatedLane)
    ASSERT_TRUE(agx_apple9_prepare_publications(&p, &reason))
       << (reason ? reason : "");
 
-   /* Instruction indices: 0=PUB_TUPLE, 1=TEXTURE_SAMPLE, 2=COLLECT,
-    * 3=IADD(col[0]), 4=IADD(col[1]), 5=IADD(sum). */
-   EXPECT_EQ(agx_apple9_publication_end(&p, 0), 4u);
+   /* Instruction indices: 0..4=ENTRY_REG, 5=PUB_TUPLE, 6=TEXTURE_SAMPLE,
+    * 7=COLLECT, 8=IADD(col[0]), 9=IADD(col[1]), 10=IADD(sum). */
+   EXPECT_EQ(agx_apple9_publication_end(&p, 5), 9u);
 
    ASSERT_TRUE(agx_apple9_allocate_shared(&p, nullptr, &reason))
       << (reason ? reason : "");
@@ -1934,11 +1935,11 @@ TEST(Apple9RaSched, CollectDoesNotRetireTexturePublicationOnUnrelatedLane)
    ASSERT_NE(blk, nullptr);
    agx_apple9_block_begin(&p, blk);
 
-   u = agx_apple9_vir_input(&p, 0);
-   v = agx_apple9_vir_input(&p, 1);
-   du = agx_apple9_vir_input(&p, 2);
-   dv = agx_apple9_vir_input(&p, 3);
-   unrelated = agx_apple9_vir_input(&p, 4);
+   u = agx_apple9_vir_emit_entry_reg(&p, 0);
+   v = agx_apple9_vir_emit_entry_reg(&p, 1);
+   du = agx_apple9_vir_emit_entry_reg(&p, 2);
+   dv = agx_apple9_vir_emit_entry_reg(&p, 3);
+   unrelated = agx_apple9_vir_emit_entry_reg(&p, 4);
 
    uint32_t gsrc2[6] = {u, v, du, dv, du, dv};
    tex = a9_emit_tex_grad(&p, gsrc2, 0, 0, 0, false, false);
@@ -1959,8 +1960,9 @@ TEST(Apple9RaSched, CollectDoesNotRetireTexturePublicationOnUnrelatedLane)
 
    ASSERT_TRUE(agx_apple9_prepare_publications(&p, &reason))
       << (reason ? reason : "");
-   /* 0=PUB_TUPLE, 1=TEXTURE_SAMPLE, 2=COLLECT, 3=SPLIT, 4=IADD(spl[1]), 5=IADD(spl[0]). */
-   EXPECT_EQ(agx_apple9_publication_end(&p, 0), 5u);
+   /* 0..4=ENTRY_REG, 5=PUB_TUPLE, 6=TEXTURE_SAMPLE, 7=COLLECT, 8=SPLIT,
+    * 9=IADD(spl[1]), 10=IADD(spl[0]). */
+   EXPECT_EQ(agx_apple9_publication_end(&p, 5), 10u);
    agx_apple9_vir_finish(&p);
 
    /* Also verify COLLECT(unrelated, tex.x) -> SPLIT (lane 1!) preserves exact
@@ -1970,11 +1972,11 @@ TEST(Apple9RaSched, CollectDoesNotRetireTexturePublicationOnUnrelatedLane)
    ASSERT_NE(blk, nullptr);
    agx_apple9_block_begin(&p, blk);
 
-   u = agx_apple9_vir_input(&p, 0);
-   v = agx_apple9_vir_input(&p, 1);
-   du = agx_apple9_vir_input(&p, 2);
-   dv = agx_apple9_vir_input(&p, 3);
-   unrelated = agx_apple9_vir_input(&p, 4);
+   u = agx_apple9_vir_emit_entry_reg(&p, 0);
+   v = agx_apple9_vir_emit_entry_reg(&p, 1);
+   du = agx_apple9_vir_emit_entry_reg(&p, 2);
+   dv = agx_apple9_vir_emit_entry_reg(&p, 3);
+   unrelated = agx_apple9_vir_emit_entry_reg(&p, 4);
 
    uint32_t gsrc3[6] = {u, v, du, dv, du, dv};
    tex = a9_emit_tex_grad(&p, gsrc3, 0, 0, 0, false, false);
@@ -2008,8 +2010,9 @@ TEST(Apple9RaSched, CollectDoesNotRetireTexturePublicationOnUnrelatedLane)
 
    ASSERT_TRUE(agx_apple9_prepare_publications(&p, &reason))
       << (reason ? reason : "");
-   /* 0=PUB_TUPLE, 1=TEXTURE_SAMPLE, 2=COLLECT, 3=SPLIT, 4=IADD(spl[0]), 5=IADD(spl[1]). */
-   EXPECT_EQ(agx_apple9_publication_end(&p, 0), 5u);
+   /* 0..4=ENTRY_REG, 5=PUB_TUPLE, 6=TEXTURE_SAMPLE, 7=COLLECT, 8=SPLIT,
+    * 9=IADD(spl[0]), 10=IADD(spl[1]). */
+   EXPECT_EQ(agx_apple9_publication_end(&p, 5), 10u);
 
    ASSERT_TRUE(agx_apple9_allocate_shared(&p, nullptr, &reason))
       << (reason ? reason : "");
@@ -2029,7 +2032,7 @@ TEST(Apple9RaPressureSchedule, MidTierHeavyTexBlockUnserializesWithSafeMlpHeadro
 
    std::vector<uint32_t> live_base;
    for (unsigned i = 0; i < 32; ++i)
-      live_base.push_back(agx_apple9_vir_input(&p, i));
+      live_base.push_back(agx_apple9_vir_emit_entry_reg(&p, i));
 
    uint32_t acc = live_base[0];
    uint32_t one = emit_imm(&p, 0x3f800000);
@@ -2099,7 +2102,7 @@ TEST(Apple9RaPressureSchedule, TextureWaveDoesNotPrematurelyRetireAcrossWeightAl
 
    std::vector<uint32_t> live_base;
    for (unsigned i = 0; i < 26; ++i)
-      live_base.push_back(agx_apple9_vir_input(&p, i));
+      live_base.push_back(agx_apple9_vir_emit_entry_reg(&p, i));
 
    uint32_t acc = live_base[0];
    uint32_t one = emit_imm(&p, 0x3f800000);
@@ -2177,8 +2180,8 @@ TEST(Apple9RaPressureSchedule, PerBlockSpillingLatencyUnlock)
    low->nir = &n_low;
 
    agx_apple9_block_begin(&p, hot);
-   uint32_t idx0 = agx_apple9_vir_input(&p, 0);
-   uint32_t idx1 = agx_apple9_vir_input(&p, 1);
+   uint32_t idx0 = agx_apple9_vir_emit_entry_reg(&p, 0);
+   uint32_t idx1 = agx_apple9_vir_emit_entry_reg(&p, 1);
    /* Create a >96-GPR live spike in the hot block so peak_gprs > 104. */
    std::vector<uint32_t> wide;
    for (unsigned i = 0; i < 108; ++i)

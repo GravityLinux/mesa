@@ -7,6 +7,7 @@
 #include "compiler/nir/nir_builder.h"
 #include <gtest/gtest.h>
 #include "agx_apple9_ir.h"
+#include "agx_apple9_ir_priv.h"
 #include "agx_apple9_ir_test_support.h"
 #include "agx_apple9_builder.h"
 extern "C" {
@@ -414,7 +415,7 @@ TEST(Apple9SharedRa, PublicationHandoffStaysInProducerBlock)
       uint32_t lod_t = agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_IMM, nullptr, 0, t << 16);
       agx_apple9_vir_emit_texture_lod(&p, coords, lod_t, t & 15u, 0, true);
    }
-   p.output = first;
+   ASSERT_TRUE(agx_apple9_vir_add_live_out(&p, first));
    const char *reason = nullptr;
    ASSERT_TRUE(agx_apple9_allocate_publications(&p, &reason)) << reason;
    unsigned copies = 0;
@@ -427,7 +428,7 @@ TEST(Apple9SharedRa, PublicationHandoffStaysInProducerBlock)
       }
    }
    EXPECT_EQ(copies, 1u);
-   EXPECT_NE(p.output, first);
+   EXPECT_NE(p.live_out[0], first);
    agx_apple9_vir_finish(&p);
 }
 
@@ -736,11 +737,11 @@ TEST(Apple9SharedRa, NativeImageStoreExAndVolumeMinLodAllocateAndPack)
 
    /* 3D f32 fragment, Cube u32 compute, 2D f16 fragment, plus FS fence pair. */
    ASSERT_TRUE(agx_apple9_vir_emit_image_store_ex(
-      &p, coords3, rgba, zero, 3, 32, false, true));
+      &p, coords3, rgba, zero, 3, 32, false));
    ASSERT_TRUE(agx_apple9_vir_emit_image_store_ex(
-      &p, coords3, rgba, zero, 1, 32, true, false));
+      &p, coords3, rgba, zero, 1, 32, true));
    ASSERT_TRUE(agx_apple9_vir_emit_image_store_ex(
-      &p, coords3, packed16, zero, 0, 16, false, true));
+      &p, coords3, packed16, zero, 0, 16, false));
    ASSERT_TRUE(agx_apple9_vir_emit_side_effect(&p, AGX_APPLE9_VIR_DEVICE_FENCE, nullptr, 0, AGX_APPLE9_FENCE_IMAGE_WRITE_FS));
    ASSERT_TRUE(agx_apple9_vir_emit_side_effect(&p, AGX_APPLE9_VIR_DEVICE_FENCE, nullptr, 0, AGX_APPLE9_FENCE_TEX_INVALIDATE));
 
@@ -802,9 +803,9 @@ TEST(Apple9SharedRa, ImageFenceSlotMaskPropagatesAcrossReadFreeLoop)
     * (a distinct subset from {2, 3}), proving slot 3 was NOT dropped across the
     * loop header! */
    ASSERT_TRUE(agx_apple9_vir_emit_image_store_ex(
-      &p, coords3, rgba, zero, 0, 32, false, false));
+      &p, coords3, rgba, zero, 0, 32, false));
    ASSERT_TRUE(agx_apple9_vir_emit_image_store_ex(
-      &p, coords3, rgba, zero, 0, 32, false, false));
+      &p, coords3, rgba, zero, 0, 32, false));
 
    agx_apple9_block_begin(&p, blk1);
    ASSERT_TRUE(agx_apple9_vir_emit_side_effect(
@@ -818,7 +819,7 @@ TEST(Apple9SharedRa, ImageFenceSlotMaskPropagatesAcrossReadFreeLoop)
 
    agx_apple9_block_begin(&p, blk2);
    ASSERT_TRUE(agx_apple9_vir_emit_image_store_ex(
-      &p, coords3, rgba, zero, 0, 32, false, false));
+      &p, coords3, rgba, zero, 0, 32, false));
    ASSERT_TRUE(agx_apple9_vir_emit_side_effect(
       &p, AGX_APPLE9_VIR_DEVICE_FENCE,
       nullptr, 0, AGX_APPLE9_FENCE_IMAGE_WRITE));
@@ -1383,7 +1384,7 @@ TEST(Apple9SharedRa, PublicationTupleSingleConsumerAndLateHandoffPlacement)
       tex1->src[1] = pub0->dest + 1;
       uint32_t sum_src[2] = {s0, s1};
       uint32_t sum = agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_IOR, sum_src, 2, 0);
-      p.output = sum;
+      ASSERT_TRUE(agx_apple9_vir_add_live_out(&p, sum));
 
       const char *reason = nullptr;
       ASSERT_TRUE(agx_apple9_allocate_publications(&p, &reason)) << (reason ?: "");
@@ -1466,7 +1467,7 @@ TEST(Apple9SharedRa, PublicationTupleSingleConsumerAndLateHandoffPlacement)
                                               t << 16);
          agx_apple9_vir_emit_texture_lod(&p, coords, lod_t, t & 15u, 0, true);
       }
-      p.output = first;
+      ASSERT_TRUE(agx_apple9_vir_add_live_out(&p, first));
 
       const char *reason = nullptr;
       ASSERT_TRUE(agx_apple9_allocate_publications(&p, &reason)) << (reason ?: "");
@@ -1479,7 +1480,7 @@ TEST(Apple9SharedRa, PublicationTupleSingleConsumerAndLateHandoffPlacement)
          }
       }
       EXPECT_EQ(handoffs, 1u);
-      EXPECT_NE(p.output, first);
+      EXPECT_NE(p.live_out[0], first);
       agx_apple9_vir_finish(&p);
    }
 
@@ -1545,7 +1546,8 @@ TEST(Apple9SharedRa, PublicationTupleSingleConsumerAndLateHandoffPlacement)
          agx_apple9_last_instr(&p)->scoreboard_slot =
             AGX_APPLE9_SCOREBOARD_SLOT_1;
          uint32_t out_src[2] = {h2, h1};
-         p.output = agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_IOR, out_src, 2, 0);
+         EXPECT_TRUE(agx_apple9_vir_add_live_out(
+            &p, agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_IOR, out_src, 2, 0)));
 
          const char *reason = nullptr;
          EXPECT_TRUE(agx_apple9_allocate_publications(&p, &reason)) << (reason ?: "");
@@ -1630,7 +1632,8 @@ TEST(Apple9SharedRa, PublicationTupleSingleConsumerAndLateHandoffPlacement)
       agx_apple9_vir_remove_many(&p, rem, 1);
 
       uint32_t h1_src[2] = {s1, h0};
-      p.output = agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_IOR, h1_src, 2, 0);
+      ASSERT_TRUE(agx_apple9_vir_add_live_out(
+         &p, agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_IOR, h1_src, 2, 0)));
       agx_apple9_last_instr(&p)->scoreboard_slot =
          AGX_APPLE9_SCOREBOARD_SLOT_1;
 
@@ -1703,7 +1706,8 @@ TEST(Apple9SharedRa, PublicationTupleSingleConsumerAndLateHandoffPlacement)
             final_res = s2;
          }
          uint32_t h1_src[2] = {final_res, h0};
-         p.output = agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_IOR, h1_src, 2, 0);
+         EXPECT_TRUE(agx_apple9_vir_add_live_out(
+            &p, agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_IOR, h1_src, 2, 0)));
          agx_apple9_last_instr(&p)->scoreboard_slot =
             AGX_APPLE9_SCOREBOARD_SLOT_1;
 
@@ -1772,7 +1776,7 @@ TEST(Apple9SharedRa, PublicationTupleSingleConsumerAndLateHandoffPlacement)
             &p, AGX_APPLE9_VIR_LOOP_MASK_POP,
             nullptr, 0, 0));
       }
-      p.output = h;
+      ASSERT_TRUE(agx_apple9_vir_add_live_out(&p, h));
 
       const char *reason = nullptr;
       ASSERT_TRUE(agx_apple9_allocate_publications(&p, &reason)) << (reason ?: "");
@@ -1809,7 +1813,7 @@ TEST(Apple9SharedRa, PublicationTupleSingleConsumerAndLateHandoffPlacement)
                                               t << 16);
          agx_apple9_vir_emit_texture_lod(&p, coords, lod_t, t & 15u, 0, true);
       }
-      p.output = first;
+      ASSERT_TRUE(agx_apple9_vir_add_live_out(&p, first));
 
       const char *reason = nullptr;
       ASSERT_TRUE(agx_apple9_allocate_publications(&p, &reason)) << (reason ?: "");
@@ -1837,10 +1841,10 @@ TEST(Apple9SharedRa, MaterializeSpillCompletionAndCoalescedSelfCopyUseCompactWai
       agx_apple9_vir_init(&p);
       auto *blk = agx_apple9_block_create(&p);
       agx_apple9_block_begin(&p, blk);
-      uint32_t v = agx_apple9_vir_input(&p, 0);
+      uint32_t v = agx_apple9_vir_emit_entry_reg(&p, 0);
       ASSERT_TRUE(agx_apple9_vir_emit_side_effect(
          &p, AGX_APPLE9_VIR_SPILL_STORE, &v, 1, 0));
-      a9_test_instr(&p, 0)->producer_scoreboard_slot =
+      a9_test_instr(&p, 1)->producer_scoreboard_slot =
          AGX_APPLE9_SCOREBOARD_SLOT_AUTO;
       p.scratch_size = 16;
       const unsigned values_before = p.value_count;
@@ -1855,13 +1859,13 @@ TEST(Apple9SharedRa, MaterializeSpillCompletionAndCoalescedSelfCopyUseCompactWai
          ASSERT_TRUE(agx_apple9_assign_vir_scoreboard_slots(&p, &reason))
             << (reason ?: "");
          EXPECT_EQ(p.value_count, values_before);
-         ASSERT_EQ(p.instruction_count, 2u);
-         EXPECT_EQ(a9_test_instr(&p, 1)->op, AGX_APPLE9_VIR_WAIT);
-         EXPECT_EQ(a9_test_instr(&p, 1)->immediate,
-                   1u << (a9_test_instr(&p, 0)->producer_scoreboard_slot - 1));
+         ASSERT_EQ(p.instruction_count, 3u);
+         EXPECT_EQ(a9_test_instr(&p, 2)->op, AGX_APPLE9_VIR_WAIT);
+         EXPECT_EQ(a9_test_instr(&p, 2)->immediate,
+                   1u << (a9_test_instr(&p, 1)->producer_scoreboard_slot - 1));
 
          agx_apple9_packed_instruction packed = {};
-         ASSERT_TRUE(agx_apple9_pack_vir_instruction(a9_test_instr(&p, 1), p.phys,
+         ASSERT_TRUE(agx_apple9_pack_vir_instruction(a9_test_instr(&p, 2), p.phys,
                                                      &packed, &reason))
             << (reason ?: "");
          EXPECT_EQ(packed.length, 2u);
@@ -1876,10 +1880,10 @@ TEST(Apple9SharedRa, MaterializeSpillCompletionAndCoalescedSelfCopyUseCompactWai
       agx_apple9_vir_init(&p);
       auto *blk = agx_apple9_block_create(&p);
       agx_apple9_block_begin(&p, blk);
-      uint32_t v = agx_apple9_vir_input(&p, 0);
+      uint32_t v = agx_apple9_vir_emit_entry_reg(&p, 0);
       ASSERT_TRUE(agx_apple9_vir_emit_side_effect(
          &p, AGX_APPLE9_VIR_SPILL_STORE, &v, 1, 0));
-      a9_test_instr(&p, 0)->producer_scoreboard_slot =
+      a9_test_instr(&p, 1)->producer_scoreboard_slot =
          AGX_APPLE9_SCOREBOARD_SLOT_AUTO;
       ASSERT_TRUE(agx_apple9_vir_emit_side_effect(
          &p, AGX_APPLE9_VIR_WAIT, nullptr, 0, 0x4u));
@@ -1890,12 +1894,12 @@ TEST(Apple9SharedRa, MaterializeSpillCompletionAndCoalescedSelfCopyUseCompactWai
          SCOPED_TRACE(pass);
          ASSERT_TRUE(agx_apple9_assign_vir_scoreboard_slots(&p, &reason))
             << (reason ?: "");
-         ASSERT_EQ(p.instruction_count, 3u);
-         EXPECT_EQ(a9_test_instr(&p, 1)->op, AGX_APPLE9_VIR_WAIT);
-         EXPECT_EQ(a9_test_instr(&p, 1)->immediate,
-                   1u << (a9_test_instr(&p, 0)->producer_scoreboard_slot - 1));
+         ASSERT_EQ(p.instruction_count, 4u);
          EXPECT_EQ(a9_test_instr(&p, 2)->op, AGX_APPLE9_VIR_WAIT);
-         EXPECT_EQ(a9_test_instr(&p, 2)->immediate, 0x4u);
+         EXPECT_EQ(a9_test_instr(&p, 2)->immediate,
+                   1u << (a9_test_instr(&p, 1)->producer_scoreboard_slot - 1));
+         EXPECT_EQ(a9_test_instr(&p, 3)->op, AGX_APPLE9_VIR_WAIT);
+         EXPECT_EQ(a9_test_instr(&p, 3)->immediate, 0x4u);
       }
       agx_apple9_vir_finish(&p);
    }
@@ -1904,8 +1908,7 @@ TEST(Apple9SharedRa, MaterializeSpillCompletionAndCoalescedSelfCopyUseCompactWai
    {
       agx_apple9_vir_program p;
       agx_apple9_vir_init(&p);
-      for (unsigned r = 0; r < AGX_APPLE9_GPR_COUNT; ++r)
-         ASSERT_EQ(agx_apple9_vir_input(&p, r), r);
+      ASSERT_TRUE(agx_apple9_vir_append_values(&p, AGX_APPLE9_GPR_COUNT));
       p.phys = (uint8_t *)malloc(p.value_count);
       p.publication = (bool *)calloc(p.value_count, sizeof(bool));
       p.phys_capacity = p.publication_capacity = p.value_count;
@@ -1932,7 +1935,6 @@ TEST(Apple9SharedRa, MaterializeSpillCompletionAndCoalescedSelfCopyUseCompactWai
       sc1->nr_srcs = 2;
       sc1->src[0] = 8;
       sc1->src[1] = 8;
-      sc1->scoreboard_materialize = true;
       sc1->publication_handoff = true;
 
       /* Already-completed self-copy -> elided completely (0 instructions). */

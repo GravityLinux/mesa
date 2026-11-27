@@ -537,19 +537,6 @@ apple9_ra_validate_ssa(const struct agx_apple9_vir_program *program,
       }
    }
 
-   /* Fixed program inputs created by agx_apple9_vir_input() have no defining
-    * instruction and dominate the entire CFG from entry (pos = -1). */
-   if (program->fixed_phys) {
-      for (unsigned v = 0; v < program->value_count; ++v) {
-         if (def_state[v] == 0 &&
-             program->fixed_phys[v] != AGX_APPLE9_PHYS_INVALID) {
-            def_state[v] = 2;
-            def_block[v] = 0;
-            def_pos[v] = -1;
-         }
-      }
-   }
-
    if (!compute_dominators(blocks, num_blocks, idom)) {
       set_err(err, UINT_MAX, UINT_MAX, "OOM computing dominators");
       goto fail;
@@ -824,20 +811,12 @@ validate_encoding_constraints(const struct agx_apple9_vir_program *program,
          }
       } else {
          struct apple9_ra_operand_group dg = apple9_ra_dest_group(ins);
-         unsigned min_gpr = dg.min_gpr;
          unsigned max_gpr = dg.max_gpr;
-         unsigned align_gprs = dg.align_gprs;
 
-         if (dloc.value < min_gpr || dloc.value > max_gpr) {
+         if (dloc.value > max_gpr) {
             set_err(err, block_idx, pos,
-                    "encoding %s dest v%u assigned r%u outside allowed r%u..r%u",
-                    info->name, ins->dest, dloc.value, min_gpr, max_gpr);
-            return false;
-         }
-         if (align_gprs > 1 && (dloc.value % align_gprs) != 0) {
-            set_err(err, block_idx, pos,
-                    "encoding %s dest v%u assigned r%u violates %u-GPR alignment",
-                    info->name, ins->dest, dloc.value, align_gprs);
+                    "encoding %s dest v%u assigned r%u outside allowed r0..r%u",
+                    info->name, ins->dest, dloc.value, max_gpr);
             return false;
          }
          if (dloc.value + comps > AGX_APPLE9_GPR_COUNT) {
@@ -895,32 +874,12 @@ validate_encoding_constraints(const struct agx_apple9_vir_program *program,
          continue;
       }
 
-      unsigned min_gpr = sg.min_gpr;
       unsigned max_gpr = sg.max_gpr;
-      unsigned align_gprs = sg.align_gprs;
 
-      if (program->fixed_phys && ins->src[s] < program->value_count &&
-          program->fixed_phys[ins->src[s]] != AGX_APPLE9_PHYS_INVALID &&
-          !is_publication_val(program, ins->src[s])) {
-         unsigned fixed = program->fixed_phys[ins->src[s]];
-         if (sloc.value != fixed) {
-            set_err(err, block_idx, pos,
-                    "encoding %s src[%u] v%u assigned r%u, violates fixed r%u",
-                    info->name, s, ins->src[s], sloc.value, fixed);
-            return false;
-         }
-      }
-
-      if (sloc.value < min_gpr || sloc.value > max_gpr) {
+      if (sloc.value > max_gpr) {
          set_err(err, block_idx, pos,
-                 "encoding %s src[%u] v%u assigned r%u outside allowed r%u..r%u",
-                 info->name, s, ins->src[s], sloc.value, min_gpr, max_gpr);
-         return false;
-      }
-      if (align_gprs > 1 && (sloc.value % align_gprs) != 0) {
-         set_err(err, block_idx, pos,
-                 "encoding %s src[%u] v%u assigned r%u violates %u-GPR alignment",
-                 info->name, s, ins->src[s], sloc.value, align_gprs);
+                 "encoding %s src[%u] v%u assigned r%u outside allowed r0..r%u",
+                 info->name, s, ins->src[s], sloc.value, max_gpr);
          return false;
       }
       if (sloc.value + width > AGX_APPLE9_GPR_COUNT) {
@@ -1463,10 +1422,7 @@ apple9_ra_validate_post_ra(const struct agx_apple9_vir_program *program,
       }
    }
 
-   /* Identify pre-defined fixed inputs (values with fixed_phys and no defining
-    * instruction) so entry block regfile starts populated with them. */
    unsigned vcount = MAX2(program->value_count, 1u);
-   bool *has_def = calloc(vcount, sizeof(bool));
    unsigned live_words = BITSET_WORDS(vcount);
    BITSET_WORD *live_in =
       calloc((size_t)num_blocks * live_words, sizeof(BITSET_WORD));
@@ -1482,57 +1438,16 @@ apple9_ra_validate_post_ra(const struct agx_apple9_vir_program *program,
    struct reg_slot *cur = calloc(total_slots, sizeof(struct reg_slot));
    bool *visited = calloc(num_blocks, sizeof(bool));
 
-   if (!has_def || !live_in || !live_out || !live_scratch || !entry_files ||
+   if (!live_in || !live_out || !live_scratch || !entry_files ||
        !exit_files || !cur || !visited) {
       set_err(err, UINT_MAX, UINT_MAX, "OOM in post-RA validator");
       goto fail;
-   }
-
-   for (unsigned bi = 0; bi < num_blocks; ++bi) {
-      for (struct agx_apple9_vir_instr *ins =
-              agx_apple9_block_first_instr(blocks[bi]);
-           ins; ins = agx_apple9_instr_next(ins)) {
-         if (is_phys_op(program, ins))
-            continue;
-         unsigned comps = vir_dest_components(ins);
-         for (unsigned c = 0; c < comps; ++c) {
-            if (ins->op == AGX_APPLE9_VIR_SPLIT &&
-                (ins->dead_dest_mask & (1u << c)))
-               continue;
-            if (ins->dest + c < program->value_count)
-               has_def[ins->dest + c] = true;
-         }
-      }
    }
 
    if (!compute_liveness(program, blocks, num_blocks, live_in, live_out,
                          live_words)) {
       set_err(err, UINT_MAX, UINT_MAX, "OOM computing liveness");
       goto fail;
-   }
-
-   /* Populate entry block initial register file with pre-defined inputs. */
-   if (program->fixed_phys) {
-      for (unsigned v = 0; v < program->value_count; ++v) {
-         if (has_def[v] || is_publication_val(program, v))
-            continue;
-         if (program->fixed_phys[v] == AGX_APPLE9_PHYS_INVALID)
-            continue;
-         struct apple9_ra_loc loc;
-         if (!get_val_loc(program, assign, mem_slots, v, &loc)) {
-            set_err(err, blocks[0]->index, UINT_MAX,
-                    "input v%u has invalid assignment", v);
-            goto fail;
-         }
-         if (loc.kind == APPLE9_RA_LOC_GPR &&
-             loc.value != program->fixed_phys[v]) {
-            set_err(err, blocks[0]->index, UINT_MAX,
-                    "input v%u assigned r%u, violates fixed_phys r%u", v,
-                    loc.value, program->fixed_phys[v]);
-            goto fail;
-         }
-         *file_slot(&entry_files[0], loc) = slot_ssa(v);
-      }
    }
 
    /* Phase 1: Iterative greatest-fixed-point meet of compact GPR[96]+MEM[n]
@@ -1604,8 +1519,8 @@ apple9_ra_validate_post_ra(const struct agx_apple9_vir_program *program,
                               live_scratch, err))
          goto fail;
 
-      /* Verify shader exit outputs (program->output and non-ABI-return
-       * live_out[]) are intact in their assigned slots at logical exits. */
+      /* Verify non-ABI-return live_out[] values are intact in their assigned
+       * slots at logical exits. */
       if (!b->cfg_succs[0] && !b->cfg_succs[1]) {
          bool has_abi_ret = false;
          for (struct agx_apple9_vir_instr *ins = agx_apple9_block_first_instr(b);
@@ -1613,29 +1528,6 @@ apple9_ra_validate_post_ra(const struct agx_apple9_vir_program *program,
             if (ins->op == AGX_APPLE9_VIR_ABI_RETURN) {
                has_abi_ret = true;
                break;
-            }
-         }
-         if (program->output < program->value_count &&
-             !is_publication_val(program, program->output)) {
-            struct apple9_ra_loc loc;
-            if (!get_val_loc(program, assign, mem_slots, program->output,
-                             &loc)) {
-               set_err(err, b->index, UINT_MAX,
-                       "program.output v%u has invalid assignment",
-                       program->output);
-               goto fail;
-            }
-            struct reg_slot actual = *file_slot(cur, loc);
-            if (actual.state != SLOT_SSA || actual.value != program->output) {
-               set_err(err, b->index, UINT_MAX,
-                       "clobbered program.output v%u in %c%u (found %s v%u)",
-                       program->output,
-                       loc.kind == APPLE9_RA_LOC_MEM ? 'm' : 'r', loc.value,
-                       actual.state == SLOT_SSA     ? "other SSA"
-                       : actual.state == SLOT_CONST ? "const"
-                                                    : "undef",
-                       actual.value);
-               goto fail;
             }
          }
          for (unsigned k = 0; k < program->live_out_count; ++k) {
@@ -1742,7 +1634,6 @@ apple9_ra_validate_post_ra(const struct agx_apple9_vir_program *program,
    }
 
    free(blocks);
-   free(has_def);
    free(live_in);
    free(live_out);
    free(live_scratch);
@@ -1754,7 +1645,6 @@ apple9_ra_validate_post_ra(const struct agx_apple9_vir_program *program,
 
 fail:
    free(blocks);
-   free(has_def);
    free(live_in);
    free(live_out);
    free(live_scratch);

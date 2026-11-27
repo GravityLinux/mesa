@@ -4407,7 +4407,7 @@ apple9_emit_block(struct apple9_dag_lower *lower, struct util_dynarray *stores,
                 (fragment && !apple9_acquire_tile_preamble(lower)) ||
                 !agx_apple9_vir_emit_image_store_ex(
                    &lower->program, coords, data, index,
-                   store_dim, data_bits, integer, fragment))
+                   store_dim, data_bits, integer))
                return false;
             agx_apple9_block_last_instr(lower->program.current_block)->memory_coherent =
                coherent;

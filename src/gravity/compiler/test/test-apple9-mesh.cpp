@@ -1507,7 +1507,6 @@ TEST(Apple9MemEncoding, NativeImageWrite3DCube16BitFragmentAndFences)
       I.texture_dimension = c.dim;
       I.memory_bits = c.bits;
       I.immediate = c.integer;
-      I.image_fragment = c.fragment;
       I.producer_scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_2;
       uint8_t phys[10];
       for (unsigned i = 0; i < pub_count; ++i) {

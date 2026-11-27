@@ -249,11 +249,7 @@ apple9_ra_dce_ex(struct agx_apple9_vir_program *p, bool post_spill_only)
 
    unsigned work_top = 0;
 
-   /* Seed program outputs and ABI live-outs. */
-   if (p->output != AGX_APPLE9_VREG_INVALID) {
-      mark_val_live_dce(p, p->output, def_ins, val_live, ins_live, work,
-                        &work_top);
-   }
+   /* Seed ABI and program live-outs. */
    for (unsigned k = 0; k < p->live_out_count; ++k) {
       mark_val_live_dce(p, p->live_out[k], def_ins, val_live, ins_live, work,
                         &work_top);
@@ -1131,8 +1127,6 @@ apple9_ra_liveness_run(struct agx_apple9_vir_program *p,
          blk_is_exit[b] = true;
          blk_has_abi_ret[b] =
             (mode == APPLE9_RA_LIVENESS_SPILL) ? prog_has_abi_ret : has_abi_ret;
-         if (liveness_val_tracked(p, cfg, pub_defs, p->output))
-            BITSET_SET(cross_mask, p->output);
          for (unsigned k = 0; k < p->live_out_count; ++k) {
             if (blk_has_abi_ret[b] &&
                 (mode == APPLE9_RA_LIVENESS_SPILL ||
@@ -1269,17 +1263,6 @@ apple9_ra_liveness_run(struct agx_apple9_vir_program *p,
                                                    cfg->flat_live_out,
                                                    live_words);
 
-         if (liveness_val_tracked(p, cfg, pub_defs, p->output)) {
-            if (use_sparse_cfg) {
-               if (unlikely(!apple9_ra_sparse_bitset_set_checked(&sparse_out[b],
-                                                                 p->output))) {
-                  u_worklist_fini(&worklist);
-                  goto fail;
-               }
-            } else {
-               BITSET_SET(lo, use_compact ? vreg_to_compact[p->output] : p->output);
-            }
-         }
          for (unsigned k = 0; k < p->live_out_count; ++k) {
             if (blk_has_abi_ret[b] &&
                 (mode == APPLE9_RA_LIVENESS_SPILL ||

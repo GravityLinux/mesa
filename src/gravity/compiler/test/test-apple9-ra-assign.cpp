@@ -92,6 +92,13 @@ struct PhysVirSim {
             ASSERT_LT(ins->dest, AGX_APPLE9_GPR_COUNT);
             gpr[ins->dest] = gpr[ins->src[0]] & gpr[ins->src[1]];
             break;
+         case AGX_APPLE9_VIR_IMUL_WIDE: {
+            ASSERT_LT(ins->dest + 1u, AGX_APPLE9_GPR_COUNT);
+            uint64_t prod = (uint64_t)gpr[ins->src[0]] * (uint64_t)gpr[ins->src[1]];
+            gpr[ins->dest] = (uint32_t)prod;
+            gpr[ins->dest + 1] = (uint32_t)(prod >> 32);
+            break;
+         }
          case AGX_APPLE9_VIR_SPILL_STORE:
             ASSERT_LT(ins->immediate, scratch.size());
             ASSERT_LT(ins->src[0], AGX_APPLE9_GPR_COUNT);
@@ -233,7 +240,7 @@ TEST_F(Apple9RaAssignTest, StraightLineReuseKilledAndEmit)
    uint32_t c = emit_iadd(a, b);
    uint32_t d = emit_imm(7);
    uint32_t e = emit_iadd(c, d);
-   p.output = e;
+   a9_test_set_output(&p, e);
    emit_halt();
 
    cfg_init(&p, {b0});
@@ -252,7 +259,7 @@ TEST_F(Apple9RaAssignTest, StraightLineReuseKilledAndEmit)
 
    PhysVirSim sim;
    sim.exec_block(p.blocks);
-   EXPECT_EQ(sim.gpr[p.output], 42u);
+   EXPECT_EQ(sim.gpr[a9_test_output(&p)], 42u);
 
    EXPECT_GT(verify_binary_emission(&p), 0u);
 }
@@ -286,7 +293,7 @@ TEST_F(Apple9RaAssignTest, DiamondCfgPhiCanonicalizeAndSimulate)
    *agx_apple9_vir_src_ptr(phi, 1) = v_right;
    uint32_t phi_v = phi->dest;
    uint32_t out_v = emit_iadd(phi_v, base);
-   p.output = out_v;
+   a9_test_set_output(&p, out_v);
    emit_halt();
 
    cfg_init(&p, {entry, left, right, merge});
@@ -312,14 +319,14 @@ TEST_F(Apple9RaAssignTest, DiamondCfgPhiCanonicalizeAndSimulate)
       sim.exec_block(pb_entry);
       sim.exec_block(pb_left);
       sim.exec_block(pb_merge);
-      EXPECT_EQ(sim.gpr[p.output], 211u);
+      EXPECT_EQ(sim.gpr[a9_test_output(&p)], 211u);
    }
    {
       PhysVirSim sim;
       sim.exec_block(pb_entry);
       sim.exec_block(pb_right);
       sim.exec_block(pb_merge);
-      EXPECT_EQ(sim.gpr[p.output], 222u);
+      EXPECT_EQ(sim.gpr[a9_test_output(&p)], 222u);
    }
 
    EXPECT_GT(verify_binary_emission(&p), 0u);
@@ -366,7 +373,7 @@ TEST_F(Apple9RaAssignTest, NestedLoopsPhiWebCoalescing)
    uint32_t combined = emit_iadd(next_outer, acc_inner);
 
    agx_apple9_block_begin(&p, exit_blk);
-   p.output = acc_outer;
+   a9_test_set_output(&p, acc_outer);
    emit_halt();
 
    /* Wire canonical phi operands: pred 0 = entry/outer, pred 1 = latch/body. */
@@ -409,7 +416,7 @@ TEST_F(Apple9RaAssignTest, NestedLoopsPhiWebCoalescing)
    }
    sim.exec_block(pb_ohdr);
    sim.exec_block(pb_exit);
-   EXPECT_EQ(sim.gpr[p.output], ref_outer);
+   EXPECT_EQ(sim.gpr[a9_test_output(&p)], ref_outer);
 
    EXPECT_GT(verify_binary_emission(&p), 0u);
 }
@@ -482,7 +489,7 @@ TEST_F(Apple9RaAssignTest, WidePhiOverTenPredecessors)
    for (unsigned i = 0; i < kNumArms; ++i)
       *agx_apple9_vir_src_ptr(phi, i) = arm_vals[i];
 
-   p.output = emit_iadd(phi_v, seed);
+   a9_test_set_output(&p, emit_iadd(phi_v, seed));
    emit_halt();
 
    auto opts = validated_opts();
@@ -503,7 +510,7 @@ TEST_F(Apple9RaAssignTest, WidePhiOverTenPredecessors)
       sim.exec_block(pblocks[0]);
       sim.exec_block(pblocks[first_arm_idx + arm]);
       sim.exec_block(pblocks.back());
-      EXPECT_EQ(sim.gpr[p.output], 2000u + arm + 1u);
+      EXPECT_EQ(sim.gpr[a9_test_output(&p)], 2000u + arm + 1u);
    }
 
    EXPECT_GT(verify_binary_emission(&p), 0u);
@@ -562,7 +569,7 @@ TEST_F(Apple9RaAssignTest, PhiSwapCyclesRotationInLoop)
    agx_apple9_block_begin(&p, exit_blk);
    uint32_t t1 = emit_iadd(pa, px);
    uint32_t t2 = emit_isub(pb, pc);
-   p.output = emit_iadd(t1, t2);
+   a9_test_set_output(&p, emit_iadd(t1, t2));
    emit_halt();
 
    /* Constrain to exactly 5 GPRs so 0 free temp GPRs exist during the cycles,
@@ -597,7 +604,7 @@ TEST_F(Apple9RaAssignTest, PhiSwapCyclesRotationInLoop)
    sim.exec_block(pb_body);
    sim.exec_block(pb_hdr);
    sim.exec_block(pb_exit);
-   EXPECT_EQ(sim.gpr[p.output], 240u);
+   EXPECT_EQ(sim.gpr[a9_test_output(&p)], 240u);
 
    EXPECT_GT(verify_binary_emission(&p), 0u);
 }
@@ -627,7 +634,7 @@ TEST_F(Apple9RaAssignTest, HardLowR0ToR15AndR0ToR63ConstraintsUnderPressure)
    for (uint32_t v : vals)
       acc = emit_iadd(acc, v);
 
-   p.output = acc;
+   a9_test_set_output(&p, acc);
    emit_halt();
 
    cfg_init(&p, {b0});
@@ -792,8 +799,8 @@ TEST_F(Apple9RaAssignTest, ClobberOperandKilledElidedVsLivePreserved)
 
       if (keep_live) {
          uint32_t s[2] = {prim, aux};
-         prog.output = agx_apple9_vir_emit(&prog, AGX_APPLE9_VIR_IADD, s,
-                                           2, 0);
+         a9_test_set_output(&prog, agx_apple9_vir_emit(&prog, AGX_APPLE9_VIR_IADD, s,
+                                           2, 0));
       }
       ASSERT_TRUE(agx_apple9_vir_emit_side_effect(
          &prog, AGX_APPLE9_VIR_HALT, nullptr, 0, 0));
@@ -1300,7 +1307,7 @@ TEST_F(Apple9RaAssignTest, EvenGprAlignedUnpackNormAndImulWide)
 
    uint32_t s1 = emit_iadd(unp + 0, unp + 1);
    uint32_t s2 = emit_iadd(wide + 0, wide + 1);
-   p.output = emit_iadd(s1, s2);
+   a9_test_set_output(&p, emit_iadd(s1, s2));
    emit_halt();
    cfg_init(&p, {b0});
 
@@ -1369,7 +1376,7 @@ TEST_F(Apple9RaAssignTest, MmaTupleAllocationAndPacking)
    ASSERT_NE(d_f16, AGX_APPLE9_VREG_INVALID);
 
    uint32_t s1 = emit_iadd(d_mix, d_mix + 1);
-   p.output = emit_iadd(s1, d_f16);
+   a9_test_set_output(&p, emit_iadd(s1, d_f16));
    emit_halt();
    cfg_init(&p, {b0});
 
@@ -1417,7 +1424,7 @@ TEST_F(Apple9RaAssignTest, MmaForcedSpillAndPacking)
    acc = emit_iadd(acc, d_f16);
    for (unsigned i = 0; i < ARRAY_SIZE(live); ++i)
       acc = emit_iadd(acc, live[i]);
-   p.output = acc;
+   a9_test_set_output(&p, acc);
    emit_halt();
    cfg_init(&p, {b0});
 
@@ -1614,7 +1621,7 @@ TEST_F(Apple9RaAssignTest, IandnPendingSrc1NeverCommutesInPhysicalScoreboard)
    uint32_t srcs[2] = {a, b};
    uint32_t c = agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_IANDN, srcs, 2, 0);
    ASSERT_NE(c, AGX_APPLE9_VREG_INVALID);
-   p.output = c;
+   a9_test_set_output(&p, c);
 
    cfg_init(&p, {b0});
 
@@ -1678,7 +1685,7 @@ TEST_F(Apple9RaAssignTest, PrefixEntryPhiLivenessPreservesPhiSource)
    uint32_t phi = agx_apple9_vir_emit_phi_canonical(&p, b3, 2);
    auto *phi_ins = agx_apple9_last_instr(&p);
    uint32_t sum = emit_iadd(phi, v0);
-   p.output = sum;
+   a9_test_set_output(&p, sum);
 
    cfg_init(&p, {b0, b1, b2, b3});
    cfg_edge(b0, b1);
@@ -1722,7 +1729,7 @@ TEST_F(Apple9RaAssignTest, UniformBindlessTextureSampleUnlocksHighGprs)
    ASSERT_EQ(tex->op, AGX_APPLE9_VIR_TEXTURE_SAMPLE);
    tex->texture_uniform_bindless = true;
    tex->texture_index = 4;
-   p.output = sample;
+   a9_test_set_output(&p, sample);
 
    cfg_init(&p, {b0});
 
@@ -1770,7 +1777,7 @@ TEST_F(Apple9RaAssignTest, CollectCacheLruZeroCopyBypassAndCompactR64Steering)
    agx_apple9_block *b0 = agx_apple9_block_create(&p);
    agx_apple9_block_begin(&p, b0);
 
-   uint32_t idx = agx_apple9_vir_input(&p, 0);
+   uint32_t idx = agx_apple9_vir_emit_entry_reg(&p, 0);
    uint32_t lo = emit_imm(0x1000);
    uint32_t hi = emit_imm(0x2000);
 
@@ -1806,7 +1813,7 @@ TEST_F(Apple9RaAssignTest, CollectCacheLruZeroCopyBypassAndCompactR64Steering)
          acc = emit_iadd(acc, hld);
       }
    }
-   p.output = acc;
+   a9_test_set_output(&p, acc);
    emit_halt();
    cfg_init(&p, {b0});
 
@@ -1858,7 +1865,7 @@ TEST_F(Apple9RaAssignTest, SplitVec4LoadDoesNotInflateAsyncDeadLaneBoundPast18)
    acc = emit_iadd(acc, sp2 + 3);
    for (uint32_t v : hold)
       acc = emit_iadd(acc, v);
-   p.output = acc;
+   a9_test_set_output(&p, acc);
    emit_halt();
    cfg_init(&p, {b0});
 
@@ -1900,7 +1907,7 @@ TEST_F(Apple9RaAssignTest, SoftFmaBankColoringAvoidsMod3Collisions)
                                       fma_srcs, 3, 0);
    uint32_t sum = emit_iadd(fma, pad0);
    sum = emit_iadd(sum, pad1);
-   p.output = sum;
+   a9_test_set_output(&p, sum);
    emit_halt();
    cfg_init(&p, {b0});
 
@@ -1963,7 +1970,7 @@ TEST_F(Apple9RaAssignTest, FmaBankColoringPrioritizesSrc1Src2Mod3Separation)
       uint32_t sum = emit_iadd(fma, live2);
       sum = emit_iadd(sum, live3);
       sum = emit_iadd(sum, live5);
-      p.output = sum;
+      a9_test_set_output(&p, sum);
       emit_halt();
       cfg_init(&p, {b0});
 
@@ -2044,7 +2051,7 @@ TEST_F(Apple9RaAssignTest, FmaBankColoringPrefersLivePhiWebMemberOverDeadHistory
    uint32_t sum = emit_iadd(fma, phi_other);
    sum = emit_iadd(sum, live2);
    sum = emit_iadd(sum, live5);
-   p.output = sum;
+   a9_test_set_output(&p, sum);
    emit_halt();
 
    cfg_init(&p, {b0, b1, b2});
@@ -2111,7 +2118,7 @@ TEST_F(Apple9RaAssignTest, CompactAluPreferenceKeepsHotFmaInR0ToR63Above64Gprs)
    uint32_t acc = fma;
    for (unsigned i = 3; i < hold.size(); ++i)
       acc = emit_iadd(acc, hold[i]);
-   p.output = acc;
+   a9_test_set_output(&p, acc);
    emit_halt();
    cfg_init(&p, {b0});
 
@@ -2156,7 +2163,7 @@ TEST_F(Apple9RaAssignTest, CompactFmaCollectAffinityRefreshesAfterReleasingReusa
    uint32_t col = agx_apple9_vir_emit_collect(&p, col_srcs, 2);
    ASSERT_NE(col, AGX_APPLE9_VREG_INVALID);
    uint32_t out = emit_iadd(col, col + 1);
-   p.output = out;
+   a9_test_set_output(&p, out);
    emit_halt();
    cfg_init(&p, {b0});
 
@@ -2195,62 +2202,107 @@ TEST_F(Apple9RaAssignTest, CollectBypassAfterEvictionPreservesLiveSource)
    auto *b0 = agx_apple9_block_create(&p);
    agx_apple9_block_begin(&p, b0);
 
-   /* Preload v_ptr in r0 and occupants in r1..r3 so evicting r0 moves v_ptr
-    * to r4 (creating a split SSA copy cur_ssa[v_ptr] != v_ptr). */
+   /* Checkerboard occupancy in r0..r7 (opts.max_gprs=8): r0=v_ptr and
+    * r2,r4,r6 occupied -> free={r1,r3,r5,r7} has ZERO 2-wide holes while peak
+    * live stays <= 6 (zero spills).
+    * 1) IMUL_WIDE #1 evicts v_ptr out of r0 -> r3 and writes (r0, r1).
+    * 2) Killing k2 frees r2 right next to v_ptr@r3, so non-imm v_sib lands at
+    *    r2 and COLLECT(v_sib@r2, v_ptr@r3) takes the zero-copy bypass path.
+    * 3) Killing v_ptr (last original use) + v_evict1+1 writes r1; v_pad5
+    *    occupies r5; killing k4 frees r4 right next to col+1(v_ptr)@r3 so
+    *    free={r4, r7} has ZERO 2-wide holes and (r3, r4) is the LOWEST
+    *    1-occupant window in r0..r7.
+    * 4) IMUL_WIDE #2 MUST evict col+1(v_ptr) out of r3 -> r7 before col_sum! */
    uint32_t v_ptr = agx_apple9_vir_emit_entry_reg(&p, 0);
-   uint32_t v_k1 = agx_apple9_vir_emit_entry_reg(&p, 1);
    uint32_t v_k2 = agx_apple9_vir_emit_entry_reg(&p, 2);
-   uint32_t v_k3 = agx_apple9_vir_emit_entry_reg(&p, 3);
+   uint32_t v_k4 = agx_apple9_vir_emit_entry_reg(&p, 4);
+   uint32_t v_k6 = agx_apple9_vir_emit_entry_reg(&p, 6);
 
-   /* Force eviction of v_ptr from r0 -> r4. */
-   uint32_t v_evict1 = emit_imm(111);
-   p.fixed_phys[v_evict1] = 0;
+   uint32_t mul1_srcs[2] = {v_k2, v_k4};
+   uint32_t v_evict1 = a9_tuple(&p, AGX_APPLE9_VIR_IMUL_WIDE, 2, mul1_srcs, 2, 0);
+   ASSERT_NE(v_evict1, AGX_APPLE9_VREG_INVALID);
+   uint32_t t_k2 = emit_iadd(v_k2, v_evict1);
+   uint32_t v_sib = emit_iadd(v_k4, v_k6);
 
-   /* Place sibling at r5, immediately contiguous with evicted v_ptr in r4. */
-   uint32_t v_sib = emit_imm(222);
-   p.fixed_phys[v_sib] = 5;
-
-   /* Zero-copy bypass: (v_ptr@r4, v_sib@r5) are contiguous. */
-   uint32_t col_srcs[2] = {v_ptr, v_sib};
+   /* Zero-copy bypass collect over (v_sib@r2, v_ptr@r3). */
+   uint32_t col_srcs[2] = {v_sib, v_ptr};
    uint32_t col = agx_apple9_vir_emit_collect(&p, col_srcs, 2);
    ASSERT_NE(col, AGX_APPLE9_VREG_INVALID);
 
-   /* Last original use of v_ptr (kills v_ptr BEFORE col is consumed!). */
-   uint32_t use_orig = emit_iadd(v_ptr, v_k1);
+   /* Kill original v_ptr BEFORE col is consumed; fill r5 then free r4 beside
+    * col+1(v_ptr)@r3 so (r3, r4) is the lowest 1-occupant window in r0..r7. */
+   uint32_t use_orig = emit_iadd(v_ptr, v_evict1 + 1);
+   uint32_t v_pad5 = emit_imm(55);
+   uint32_t t_k4 = emit_iadd(v_k4, t_k2);
 
-   /* Force a second eviction of v_ptr from r4 -> another GPR, AND allocate
-    * intervening values that would steal r4 if use_orig prematurely freed it. */
-   uint32_t v_evict2 = emit_imm(333);
-   p.fixed_phys[v_evict2] = 4;
-   uint32_t clob1 = emit_iadd(v_evict1, v_k2);
-   uint32_t clob2 = emit_iadd(v_evict2, v_k3);
+   /* Force second eviction (col+1(v_ptr) out of r3 -> r7, 0 spills!) before col_sum. */
+   uint32_t mul2_srcs[2] = {use_orig, v_k6};
+   uint32_t v_evict2 = a9_tuple(&p, AGX_APPLE9_VIR_IMUL_WIDE, 2, mul2_srcs, 2, 0);
+   ASSERT_NE(v_evict2, AGX_APPLE9_VREG_INVALID);
 
-   /* Consume bypassed tuple lanes after both the original kill and re-eviction. */
+   /* Keep use_orig, v_k6, t_k4, v_pad5 live past IMUL_WIDE #2. */
+   uint32_t keep = emit_iadd(use_orig, v_k6);
+   keep = emit_iadd(keep, emit_iadd(t_k4, v_pad5));
+   keep = emit_iadd(keep, v_evict2);
+
+   /* Consume tuple lanes after both the original kill and re-eviction. */
    uint32_t col_sum = emit_iadd(col, col + 1);
-   uint32_t total = emit_iadd(emit_iadd(use_orig, col_sum), emit_iadd(clob1, clob2));
+   uint32_t total = emit_iadd(keep, col_sum);
 
-   ASSERT_TRUE(agx_apple9_vir_add_abi_output(&p, col_sum, 8));
-   ASSERT_TRUE(agx_apple9_vir_add_abi_output(&p, total, 9));
+   ASSERT_TRUE(agx_apple9_vir_add_abi_output(&p, col_sum, 0));
+   ASSERT_TRUE(agx_apple9_vir_add_abi_output(&p, total, 1));
    ASSERT_TRUE(agx_apple9_vir_emit_abi_return(&p));
    cfg_init(&p, {b0});
 
    auto opts = validated_opts();
    opts.skip_schedule = true;
+   opts.max_gprs = 8;
+   opts.reserved_gprs = 0;
    apple9_ra_assign_result res = {};
    ASSERT_TRUE(apple9_ra_allocate_native(&p, &opts, &res))
       << (res.error ? res.error : "");
    EXPECT_FALSE(res.has_spills);
 
+   /* Confirm BOTH genuine evictions occurred in order:
+    * 1) v_ptr evicted out of r0 -> r3 before IMUL_WIDE #1 writes (r0, r1)
+    * 2) col+1 (v_ptr) evicted out of r3 -> r7 before IMUL_WIDE #2 overwrites it. */
+   unsigned imul1_pos = UINT_MAX, imul2_pos = UINT_MAX;
+   unsigned evict1_pos = UINT_MAX, evict2_pos = UINT_MAX;
+   unsigned evicted_ptr_reg = UINT_MAX;
+   for (unsigned i = 0; i < p.instruction_count; ++i) {
+      const auto *ins = a9_test_instr(&p, i);
+      if (ins->op == AGX_APPLE9_VIR_IMUL_WIDE) {
+         if (imul1_pos == UINT_MAX)
+            imul1_pos = i;
+         else if (imul2_pos == UINT_MAX)
+            imul2_pos = i;
+      } else if (ins->op == AGX_APPLE9_VIR_IOR && ins->nr_srcs == 2 &&
+                 ins->src[0] == ins->src[1] && ins->dest != ins->src[0]) {
+         if (imul1_pos == UINT_MAX && ins->src[0] == 0u) {
+            evict1_pos = i;
+            evicted_ptr_reg = ins->dest;
+         } else if (imul1_pos != UINT_MAX && imul2_pos == UINT_MAX &&
+                    ins->src[0] == evicted_ptr_reg) {
+            evict2_pos = i;
+         }
+      }
+   }
+   ASSERT_LT(evict1_pos, imul1_pos);
+   ASSERT_LT(imul1_pos, evict2_pos);
+   ASSERT_LT(evict2_pos, imul2_pos);
+
    PhysVirSim sim;
    sim.gpr[0] = 1000u; /* v_ptr */
-   sim.gpr[1] = 10u;   /* v_k1 */
-   sim.gpr[2] = 20u;   /* v_k2 */
-   sim.gpr[3] = 30u;   /* v_k3 */
+   sim.gpr[2] = 2u;    /* v_k2 */
+   sim.gpr[4] = 4u;    /* v_k4 */
+   sim.gpr[6] = 6u;    /* v_k6 */
    sim.exec_block(p.blocks);
-   /* col_sum = v_ptr(1000) + v_sib(222) = 1222 */
-   EXPECT_EQ(sim.gpr[8], 1222u);
-   /* total = (1000+10) + 1222 + (111+20) + (333+30) = 2726 */
-   EXPECT_EQ(sim.gpr[9], 2726u);
+   /* v_sib = 4 + 6 = 10; col_sum = v_sib(10) + v_ptr(1000) = 1010 */
+   EXPECT_EQ(sim.gpr[0], 1010u);
+   /* v_evict1 = (2*4)=8, hi=0; t_k2 = 2+8 = 10; use_orig = 1000+0 = 1000
+    * t_k4 = 4+10 = 14; v_evict2 = 1000*6 = 6000
+    * keep = (1000+6) + (14+55) + 6000 = 7075; total = 7075 + 1010 = 8085 */
+   EXPECT_EQ(sim.gpr[1], 8085u);
 
    EXPECT_GT(verify_binary_emission(&p), 0u);
 }
@@ -2280,13 +2332,12 @@ TEST_F(Apple9RaAssignTest, CollectBypassVetoedWhenLaterSplitKillsSourceTuple)
    ASSERT_NE(alias, AGX_APPLE9_VREG_INVALID);
 
    /* Split tup (killing tup at VIR_SPLIT!) and overwrite sp + 1's GPR (r1)
-    * via killed reuse + fixed_phys before alias is consumed. */
+    * via killed reuse before alias is consumed. */
    uint32_t sp = agx_apple9_vir_emit_split(&p, tup, 2);
    ASSERT_NE(sp, AGX_APPLE9_VREG_INVALID);
    uint32_t s0_use = emit_iadd(sp, c);
    uint32_t s1_use = emit_iadd(sp + 1, c);
    uint32_t clob_r1 = emit_imm(777);
-   p.fixed_phys[clob_r1] = 1;
 
    /* Consume alias after tup was killed by VIR_SPLIT and r1 was overwritten. */
    uint32_t alias_sum = emit_iadd(alias, alias + 1);
@@ -2328,52 +2379,99 @@ TEST_F(Apple9RaAssignTest, VirSplitReadsEvictedLaneBeforeSplit)
       auto *b0 = agx_apple9_block_create(&p);
       agx_apple9_block_begin(&p, b0);
 
-      uint32_t a = agx_apple9_vir_emit_entry_reg(&p, 0);
-      uint32_t b = agx_apple9_vir_emit_entry_reg(&p, 1);
-      uint32_t c = agx_apple9_vir_emit_entry_reg(&p, 2);
+      uint32_t a, b, c, k_mid, k_hi, k_top = AGX_APPLE9_VREG_INVALID;
+      if (mode == 2) {
+         /* Checkerboard in r0..r8 (max_gprs = 9): tup=(r0,r1), c@r2 (killed),
+          * k_mid@r3, k_hi@r5, k_top@r7 (all live). clob gets r4 (killed).
+          * Occupied={r0,r1,r3,r5,r7}: ZERO 2-wide free holes in r0..r8, so
+          * IMUL_WIDE picks [r1, r2] (cost 1, lowest idx) and evicts tup+1@r1! */
+         a = agx_apple9_vir_emit_entry_reg(&p, 0);
+         b = agx_apple9_vir_emit_entry_reg(&p, 1);
+         c = agx_apple9_vir_emit_entry_reg(&p, 2);
+         k_mid = agx_apple9_vir_emit_entry_reg(&p, 3);
+         k_hi = agx_apple9_vir_emit_entry_reg(&p, 5);
+         k_top = agx_apple9_vir_emit_entry_reg(&p, 7);
+      } else {
+         /* Checkerboard in r0..r7 (max_gprs = 8): c@r0 (killed), tup=(r1,r2),
+          * k_mid@r4, k_hi@r6 (all live). clob gets r3 (killed).
+          * Occupied={r1,r2,r4,r6}: ZERO 2-wide free holes in r0..r7, so
+          * IMUL_WIDE picks [r0, r1] (cost 1, lowest idx) and evicts tup+0@r1! */
+         c = agx_apple9_vir_emit_entry_reg(&p, 0);
+         a = agx_apple9_vir_emit_entry_reg(&p, 1);
+         b = agx_apple9_vir_emit_entry_reg(&p, 2);
+         k_mid = agx_apple9_vir_emit_entry_reg(&p, 4);
+         k_hi = agx_apple9_vir_emit_entry_reg(&p, 6);
+      }
 
       uint32_t t_srcs[2] = {a, b};
       uint32_t tup = agx_apple9_vir_emit_collect(&p, t_srcs, 2);
       ASSERT_NE(tup, AGX_APPLE9_VREG_INVALID);
 
-      /* Force a fixed-register write BEFORE VIR_SPLIT that evicts a tuple lane:
-       * mode 0: evict non-base lane tup+1 (r1), killed VIR_SPLIT
-       * mode 1: evict non-base lane tup+1 (r1), non-killed VIR_SPLIT
-       * mode 2: evict base lane tup+0 (r0), killed VIR_SPLIT */
+      /* 2-wide IMUL_WIDE under checkerboard occupancy forces eviction of
+       * tup+0 (mode 0/1) or tup+1 (mode 2) out of r1 BEFORE VIR_SPLIT. */
       uint32_t clob = emit_imm(777u);
       ASSERT_NE(clob, AGX_APPLE9_VREG_INVALID);
-      p.fixed_phys[clob] = (mode == 2) ? 0u : 1u;
+      uint32_t msrcs[2] = {c, clob};
+      uint32_t wide = a9_tuple(&p, AGX_APPLE9_VIR_IMUL_WIDE, 2, msrcs, 2, 0);
+      ASSERT_NE(wide, AGX_APPLE9_VREG_INVALID);
 
       uint32_t sp = agx_apple9_vir_emit_split(&p, tup, 2);
       ASSERT_NE(sp, AGX_APPLE9_VREG_INVALID);
 
-      uint32_t out0 = emit_iadd(sp, c);
-      uint32_t out1 = emit_iadd(sp + 1, clob);
+      uint32_t k_sum = emit_iadd(k_mid, k_hi);
+      if (mode == 2)
+         k_sum = emit_iadd(k_sum, k_top);
+      uint32_t out0 = emit_iadd(sp, wide);
+      uint32_t out1 = emit_iadd(sp + 1, k_sum);
       if (mode == 1) {
          /* Keep tup+0 and tup+1 live past VIR_SPLIT so it takes the non-killed path. */
          uint32_t keep_sum = emit_iadd(tup, tup + 1);
          out0 = emit_iadd(out0, keep_sum);
       }
 
-      ASSERT_TRUE(agx_apple9_vir_add_abi_output(&p, out0, 8));
-      ASSERT_TRUE(agx_apple9_vir_add_abi_output(&p, out1, 9));
+      ASSERT_TRUE(agx_apple9_vir_add_abi_output(&p, out0, 0));
+      ASSERT_TRUE(agx_apple9_vir_add_abi_output(&p, out1, 1));
       ASSERT_TRUE(agx_apple9_vir_emit_abi_return(&p));
       cfg_init(&p, {b0});
 
       auto opts = validated_opts();
       opts.skip_schedule = true;
+      opts.max_gprs = (mode == 2) ? 9 : 8;
       apple9_ra_assign_result res = {};
       ASSERT_TRUE(apple9_ra_allocate_native(&p, &opts, &res))
          << (res.error ? res.error : "");
       EXPECT_FALSE(res.has_spills);
 
+      /* Confirm an eviction copy out of r1 (tup+0 in mode 0/1, tup+1 in mode 2) ran. */
+      bool saw_lane_eviction = false;
+      for (unsigned i = 0; i < p.instruction_count; ++i) {
+         const auto *ins = a9_test_instr(&p, i);
+         if (ins->op == AGX_APPLE9_VIR_IOR && ins->nr_srcs == 2 &&
+             ins->src[0] == ins->src[1] && ins->src[0] == 1u &&
+             ins->dest != 1u)
+            saw_lane_eviction = true;
+      }
+      EXPECT_TRUE(saw_lane_eviction);
+
       PhysVirSim sim;
-      sim.gpr[0] = 100u; /* a (tup+0) */
-      sim.gpr[1] = 200u; /* b (tup+1) */
-      sim.gpr[2] = 5u;   /* c */
+      if (mode == 2) {
+         sim.gpr[0] = 100u; /* a (tup+0) */
+         sim.gpr[1] = 200u; /* b (tup+1) */
+         sim.gpr[2] = 5u;   /* c */
+         sim.gpr[3] = 10u;  /* k_mid */
+         sim.gpr[5] = 20u;  /* k_hi */
+         sim.gpr[7] = 12u;  /* k_top */
+      } else {
+         sim.gpr[0] = 5u;   /* c */
+         sim.gpr[1] = 100u; /* a (tup+0) */
+         sim.gpr[2] = 200u; /* b (tup+1) */
+         sim.gpr[4] = 10u;  /* k_mid */
+         sim.gpr[6] = 32u;  /* k_hi */
+      }
       sim.exec_block(p.blocks);
-      EXPECT_EQ(sim.gpr[8], mode == 1 ? (105u + 300u) : 105u);
-      EXPECT_EQ(sim.gpr[9], 200u + 777u);
+      EXPECT_EQ(sim.gpr[0], mode == 1 ? (100u + 5u * 777u + 300u)
+                                      : (100u + 5u * 777u));
+      EXPECT_EQ(sim.gpr[1], 200u + 42u);
 
       EXPECT_GT(verify_binary_emission(&p), 0u);
    }
@@ -2389,32 +2487,43 @@ TEST_F(Apple9RaAssignTest, VirSplitCrossBlockEvictedLanePreservedAcrossPhiCycle)
     * evicted lane so its new GPR (r4) stays in live_out[pred] and phi-edge
     * lowering cannot clobber r4 as the cycle-break temporary. */
    auto *b0 = agx_apple9_block_create(&p);
+   auto *b_left = agx_apple9_block_create(&p);
+   auto *b_right = agx_apple9_block_create(&p);
    auto *b1 = agx_apple9_block_create(&p);
 
-   /* Block b0: create 2-component tuple (tup, tup+1) in (r0, r1) plus x0@r2,
-    * y0@r3, then evict tup+1 out of r1 into r4 and keep evict_v@r1 live across
-    * b0->b1 so r0..r3 are busy and r4 (evicted tup+1) is the lowest GPR that
-    * would look free if post-assignment liveness missed VIR_SPLIT's src[1]. */
+   /* Block b0: checkerboard in r0..r8 (max_gprs = 9): tup=(r0,r1), x0@r2
+    * (killed), y0@r3 (live), k5@r5 (live), k7@r7 (live). mul_c gets r4 (killed)
+    * at IMUL_WIDE(x0@r2, mul_c@r4): occupied={r0,r1,r3,r5,r7} has ZERO 2-wide
+    * free holes in r0..r8, so IMUL_WIDE picks [r1, r2] (cost 1) and evicts
+    * tup+1 out of r1 into r6 before the diamond! */
    agx_apple9_block_begin(&p, b0);
    uint32_t a = agx_apple9_vir_emit_entry_reg(&p, 0);
    uint32_t b = agx_apple9_vir_emit_entry_reg(&p, 1);
    uint32_t x0 = agx_apple9_vir_emit_entry_reg(&p, 2);
    uint32_t y0 = agx_apple9_vir_emit_entry_reg(&p, 3);
+   uint32_t k5 = agx_apple9_vir_emit_entry_reg(&p, 5);
+   uint32_t k7 = agx_apple9_vir_emit_entry_reg(&p, 7);
    uint32_t csrcs[2] = {a, b};
    uint32_t tup = agx_apple9_vir_emit_collect(&p, csrcs, 2);
    ASSERT_NE(tup, AGX_APPLE9_VREG_INVALID);
 
+   uint32_t mul_c = emit_imm(7u);
+   uint32_t msrcs[2] = {x0, mul_c};
+   uint32_t x_wide = a9_tuple(&p, AGX_APPLE9_VIR_IMUL_WIDE, 2, msrcs, 2, 0);
+   ASSERT_NE(x_wide, AGX_APPLE9_VREG_INVALID);
    uint32_t evict_v = emit_imm(555u);
-   p.fixed_phys[evict_v] = 1;
-   uint32_t x_adj = emit_iadd(x0, evict_v);
-   p.fixed_phys[x_adj] = 2;
+   uint32_t x_adj = emit_iadd(x_wide, emit_iadd(k5, k7));
 
-   /* Single-predecessor successor b1: 1-pred 2-way phi swap cycle (px@r2 <-
-    * y0@r3, py@r3 <- x_adj@r2) and VIR_SPLIT(tup) as the ONLY use of evicted
-    * tup+1 (no synthetic join phi is emitted for tup+1!). */
+   /* Two empty diamond arms b_left and b_right feed (x_adj, y0) in opposite
+    * order into b1's two PHIs (px, py).  Whatever registers (px, py) receive,
+    * at least one predecessor edge MUST break a real 2-way PHI swap cycle
+    * while tup+1 is live ONLY via b1's VIR_SPLIT(tup) (no join phi for tup+1). */
+   agx_apple9_block_begin(&p, b_left);
+   agx_apple9_block_begin(&p, b_right);
+
    agx_apple9_block_begin(&p, b1);
-   uint32_t px = agx_apple9_vir_emit_phi_canonical(&p, b1, 1);
-   uint32_t py = agx_apple9_vir_emit_phi_canonical(&p, b1, 1);
+   uint32_t px = agx_apple9_vir_emit_phi_canonical(&p, b1, 2);
+   uint32_t py = agx_apple9_vir_emit_phi_canonical(&p, b1, 2);
    uint32_t split = agx_apple9_vir_emit_split(&p, tup, 2);
    ASSERT_NE(split, AGX_APPLE9_VREG_INVALID);
    uint32_t s_sum = emit_iadd(split, split + 1);
@@ -2424,24 +2533,28 @@ TEST_F(Apple9RaAssignTest, VirSplitCrossBlockEvictedLanePreservedAcrossPhiCycle)
 
    ASSERT_TRUE(agx_apple9_vir_add_abi_output(&p, out0, 0));
    ASSERT_TRUE(agx_apple9_vir_add_abi_output(&p, out1, 1));
+   ASSERT_TRUE(agx_apple9_vir_add_abi_output(&p, px, 2));
+   ASSERT_TRUE(agx_apple9_vir_add_abi_output(&p, py, 3));
    ASSERT_TRUE(agx_apple9_vir_emit_abi_return(&p));
 
-   cfg_init(&p, {b0, b1});
-   cfg_edge(b0, b1);
+   cfg_init(&p, {b0, b_left, b_right, b1});
+   cfg_edge(b0, b_left);
+   cfg_edge(b0, b_right);
+   cfg_edge(b_left, b1);
+   cfg_edge(b_right, b1);
 
    agx_apple9_vir_instr *phi_x = agx_apple9_block_first_instr(b1);
    agx_apple9_vir_instr *phi_y = agx_apple9_instr_next(phi_x);
-   phi_x->nr_srcs = 1;
-   phi_x->src[0] = y0;
-   phi_y->nr_srcs = 1;
-   phi_y->src[0] = x_adj;
-
-   p.fixed_phys[px] = 2;
-   p.fixed_phys[py] = 3;
+   phi_x->nr_srcs = 2;
+   phi_x->src[0] = x_adj;
+   phi_x->src[1] = y0;
+   phi_y->nr_srcs = 2;
+   phi_y->src[0] = y0;
+   phi_y->src[1] = x_adj;
 
    auto opts = validated_opts();
    opts.skip_schedule = true;
-   opts.max_gprs = 6;
+   opts.max_gprs = 9;
    opts.reserved_gprs = 0;
    apple9_ra_assign_result res = {};
    ASSERT_TRUE(apple9_ra_allocate_native(&p, &opts, &res))
@@ -2449,20 +2562,67 @@ TEST_F(Apple9RaAssignTest, VirSplitCrossBlockEvictedLanePreservedAcrossPhiCycle)
    EXPECT_FALSE(res.has_spills);
 
    const agx_apple9_block *pb0 = p.blocks;
-   const agx_apple9_block *pb1 = pb0->next;
+   const agx_apple9_block *pb_left = pb0->next;
+   const agx_apple9_block *pb_right = pb_left->next;
+   const agx_apple9_block *pb1 = pb_right->next;
    ASSERT_NE(pb1, nullptr);
 
-   PhysVirSim sim;
-   sim.gpr[0] = 100u; /* tup+0 */
-   sim.gpr[1] = 200u; /* tup+1 (evicted to r4 in b0) */
-   sim.gpr[2] = 10u;  /* x0 -> x_adj = 565 -> py */
-   sim.gpr[3] = 30u;  /* y0 -> px = 30 */
-   sim.exec_block(pb0);
-   sim.exec_block(pb1);
-   /* s_sum = 300; p_sum = 595; evict_v = 555 -> 1450 */
-   EXPECT_EQ(sim.gpr[0], 1450u);
-   /* out1 = tup+1(200) - px(30) = 170 */
-   EXPECT_EQ(sim.gpr[1], 170u);
+   /* 1) Confirm tup+1 was genuinely evicted out of r1 in pb0. */
+   bool saw_r1_eviction = false;
+   unsigned evicted_reg = UINT_MAX;
+   for (const auto *ins = agx_apple9_block_first_instr(pb0);
+        ins; ins = agx_apple9_instr_next(ins)) {
+      if (ins->op == AGX_APPLE9_VIR_IOR && ins->nr_srcs == 2 &&
+          ins->src[0] == ins->src[1] && ins->src[0] == 1u && ins->dest >= 4u) {
+         saw_r1_eviction = true;
+         evicted_reg = ins->dest;
+      }
+   }
+   ASSERT_TRUE(saw_r1_eviction);
+
+   /* 2) Confirm a genuine PHI-edge swap cycle (3+ moves or 3+ IXORs) was
+    * emitted on at least one predecessor edge (pb_left or pb_right) BEFORE pb1,
+    * and did NOT clobber evicted_reg! */
+   auto count_swap_ops = [&](const agx_apple9_block *blk, bool &clobbered) {
+      unsigned moves = 0, ixors = 0;
+      for (const auto *ins = agx_apple9_block_first_instr(blk);
+           ins; ins = agx_apple9_instr_next(ins)) {
+         if (ins->dest == evicted_reg)
+            clobbered = true;
+         if (ins->op == AGX_APPLE9_VIR_IXOR)
+            ++ixors;
+         else if (ins->op == AGX_APPLE9_VIR_IOR && ins->nr_srcs == 2 &&
+                  ins->src[0] == ins->src[1] && ins->dest != ins->src[0])
+            ++moves;
+      }
+      return moves >= 3u || ixors >= 3u;
+   };
+   bool clobbered_left = false, clobbered_right = false;
+   bool swap_left = count_swap_ops(pb_left, clobbered_left);
+   bool swap_right = count_swap_ops(pb_right, clobbered_right);
+   EXPECT_TRUE(swap_left || swap_right);
+   EXPECT_FALSE(clobbered_left);
+   EXPECT_FALSE(clobbered_right);
+
+   /* 3) Simulate BOTH diamond paths (left: px=83, py=30; right: px=30, py=83). */
+   for (unsigned arm = 0; arm < 2; ++arm) {
+      PhysVirSim sim;
+      sim.gpr[0] = 100u; /* tup+0 */
+      sim.gpr[1] = 200u; /* tup+1 (evicted out of r1 in b0) */
+      sim.gpr[2] = 10u;  /* x0 -> x_wide = 70, x_adj = 83 */
+      sim.gpr[3] = 30u;  /* y0 = 30 */
+      sim.gpr[5] = 6u;   /* k5 */
+      sim.gpr[7] = 7u;   /* k7 */
+      sim.exec_block(pb0);
+      sim.exec_block(arm == 0 ? pb_left : pb_right);
+      sim.exec_block(pb1);
+      /* s_sum = 300; p_sum = 83 + 30 = 113; evict_v = 555 -> 968 */
+      EXPECT_EQ(sim.gpr[0], 968u) << "arm=" << arm;
+      /* left: out1 = 200 - 83 = 117; right: out1 = 200 - 30 = 170 */
+      EXPECT_EQ(sim.gpr[1], arm == 0 ? 117u : 170u) << "arm=" << arm;
+      EXPECT_EQ(sim.gpr[2], arm == 0 ? 83u : 30u) << "arm=" << arm;
+      EXPECT_EQ(sim.gpr[3], arm == 0 ? 30u : 83u) << "arm=" << arm;
+   }
 
    EXPECT_GT(verify_binary_emission(&p), 0u);
 }
@@ -2523,14 +2683,15 @@ TEST_F(Apple9RaAssignTest, DeferredLoopBreakExitEdgeRestoresDivergentLanes)
     * exiting lanes restored. */
    agx_apple9_block_begin(&p, b_break);
 
-   /* Post-loop block: exit-edge VIR_PHIs pinned to distinct GPRs so
+   /* Post-loop block: exit-edge VIR_PHIs precolored via ABI outputs to r6/r7
+    * (distinct from acc_phi/idx_phi, which also remain live) so
     * apple9_ra_lower_phi_edge emits explicit exit-edge copies in b_break. */
    agx_apple9_block_begin(&p, b_after);
    uint32_t exit_acc = agx_apple9_vir_emit_phi_canonical(&p, b_after, 1);
    uint32_t exit_idx = agx_apple9_vir_emit_phi_canonical(&p, b_after, 1);
-   p.fixed_phys[exit_acc] = 6;
-   p.fixed_phys[exit_idx] = 7;
    uint32_t final_out = emit_iadd(exit_acc, base_val);
+   ASSERT_TRUE(agx_apple9_vir_add_abi_output(&p, exit_acc, 6));
+   ASSERT_TRUE(agx_apple9_vir_add_abi_output(&p, exit_idx, 7));
    ASSERT_TRUE(agx_apple9_vir_add_abi_output(&p, final_out, 8));
    ASSERT_TRUE(agx_apple9_vir_add_abi_output(&p, exit_idx, 9));
    ASSERT_TRUE(agx_apple9_vir_emit_abi_return(&p));
@@ -2683,21 +2844,16 @@ TEST_F(Apple9RaAssignTest, Commit4ReclaimsR0AndMultiCompReuseAndRealPcopyLiveGpr
    EXPECT_EQ(APPLE9_RA_DEFAULT_SWAP_REG0, 1u);
    EXPECT_EQ(APPLE9_RA_SPILL_RESERVED_GPRS, 3u);
 
-   /* 2. COLLECT swap uses a free live GPR instead of a 30B 3-IXOR swap. */
+   /* 2. Parallel-copy swap cycle (r1 -> r0, r0 -> r1) uses a free live GPR
+    *    (3 moves) instead of a 30B 3-IXOR swap. */
    auto *b0 = agx_apple9_block_create(&p);
    agx_apple9_block_begin(&p, b0);
 
    uint32_t a = agx_apple9_vir_emit_entry_reg(&p, 1);
    uint32_t b = agx_apple9_vir_emit_entry_reg(&p, 0);
-   uint32_t csrcs[2] = {a, b};
-   uint32_t col = agx_apple9_vir_emit_collect(&p, csrcs, 2);
-   ASSERT_NE(col, AGX_APPLE9_VREG_INVALID);
-   p.fixed_phys[col] = 0;
-   p.fixed_phys[col + 1] = 1;
-   uint32_t sp = agx_apple9_vir_emit_split(&p, col, 2);
-   ASSERT_NE(sp, AGX_APPLE9_VREG_INVALID);
-   uint32_t sum = emit_iadd(sp, sp + 1);
-   p.output = sum;
+   ASSERT_TRUE(agx_apple9_vir_add_abi_output(&p, a, 0));
+   ASSERT_TRUE(agx_apple9_vir_add_abi_output(&p, b, 1));
+   ASSERT_TRUE(agx_apple9_vir_emit_abi_return(&p));
    cfg_init(&p, {b0});
 
    auto opts = validated_opts();
@@ -2706,13 +2862,29 @@ TEST_F(Apple9RaAssignTest, Commit4ReclaimsR0AndMultiCompReuseAndRealPcopyLiveGpr
    ASSERT_TRUE(apple9_ra_allocate_native(&p, &opts, &res))
       << (res.error ? res.error : "");
    EXPECT_EQ(res.reserved_gprs, 0u);
-   unsigned ixor_count = 0;
+   unsigned ixor_count = 0, mov_count = 0;
    for (unsigned i = 0; i < p.instruction_count; ++i) {
-      if (a9_test_instr(&p, i)->op == AGX_APPLE9_VIR_IXOR)
+      const auto *ins = a9_test_instr(&p, i);
+      if (ins->op == AGX_APPLE9_VIR_IXOR)
          ++ixor_count;
+      if (ins->op == AGX_APPLE9_VIR_IOR && ins->nr_srcs == 2 &&
+          ins->src[0] == ins->src[1])
+         ++mov_count;
    }
-   /* Real live_gprs finds a free temp GPR (e.g. r2) instead of 3-IXOR swap. */
+   /* Real live_gprs finds a free temp GPR (e.g. r2) -> 3-move cycle break, 0 IXORs. */
+   EXPECT_GE(mov_count, 3u);
    EXPECT_EQ(ixor_count, 0u);
+   ASSERT_EQ(p.live_out_count, 2u);
+   EXPECT_EQ(p.live_out[0], 0u);
+   EXPECT_EQ(p.live_out[1], 1u);
+   EXPECT_EQ(p.live_out_reg[0], 0u);
+   EXPECT_EQ(p.live_out_reg[1], 1u);
+   PhysVirSim sim;
+   sim.gpr[0] = 200u;
+   sim.gpr[1] = 100u;
+   sim.exec_block(p.blocks);
+   EXPECT_EQ(sim.gpr[0], 100u);
+   EXPECT_EQ(sim.gpr[1], 200u);
 }
 
 TEST_F(Apple9RaAssignTest, DeadSharedAtomicWithLiveDataKeepsAllocatedDest)
@@ -2730,7 +2902,7 @@ TEST_F(Apple9RaAssignTest, DeadSharedAtomicWithLiveDataKeepsAllocatedDest)
       srcs, 2, 0);
    ASSERT_NE(dead_ret, AGX_APPLE9_VREG_INVALID);
    uint32_t out = emit_iadd(data, addr);
-   p.output = out;
+   a9_test_set_output(&p, out);
    cfg_init(&p, {b0});
 
    auto opts = validated_opts();
@@ -2793,7 +2965,7 @@ TEST_F(Apple9RaAssignTest, SpilledPhiScratchCycleAtRegisterBound)
    uint32_t s1 = emit_iadd(p_c, p_d);
    uint32_t s2 = emit_iadd(p_e, p_f);
    uint32_t s3 = emit_iadd(s0, s1);
-   p.output = emit_iadd(s3, s2);
+   a9_test_set_output(&p, emit_iadd(s3, s2));
 
    cfg_init(&p, {b0, b1, b_body, b2});
    cfg_edge(b0, b1);

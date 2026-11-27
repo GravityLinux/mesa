@@ -937,8 +937,6 @@ fold_saturate(struct agx_apple9_vir_program *p, const uint32_t *replacement)
    }
    for (unsigned i = 0; i < p->live_out_count; ++i)
       ++uses[p->live_out[i]];
-   if (p->output != AGX_APPLE9_VREG_INVALID)
-      ++uses[p->output];
 
    agx_apple9_foreach_instr_global(p, _b, I) {
       if (I->op != AGX_APPLE9_VIR_FSAT)
@@ -1022,7 +1020,6 @@ fold_uniform_stores(struct agx_apple9_vir_program *p)
             unsigned v = alu->dest + c;
             const struct agx_apple9_use *use = agx_apple9_uses(p, v);
             sole &= use && !use->next && use->instruction == (c ? high : store) &&
-                    p->output != v && p->fixed_phys[v] == AGX_APPLE9_PHYS_INVALID &&
                     p->max_phys[v] == AGX_APPLE9_PHYS_INVALID;
             for (unsigned l = 0; l < p->live_out_count; ++l)
                sole &= p->live_out[l] != v;
@@ -1193,8 +1190,6 @@ fold_half_sources(struct agx_apple9_vir_program *p,
 
    memset(use_head, 0xff, vcount * sizeof(*use_head));
    memset(use_tail, 0xff, vcount * sizeof(*use_tail));
-   if (p->output < vcount)
-      is_live_out[p->output] = true;
    for (unsigned l = 0; l < p->live_out_count; ++l) {
       if (p->live_out[l] < vcount)
          is_live_out[p->live_out[l]] = true;
@@ -1416,11 +1411,10 @@ agx_apple9_optimize_vir_with_constants(
          drop_zero_load_index(I, constant, values);
          continue;
       }
-      /* Fixed interface values are not interchangeable with ordinary SSA. */
+      /* Constrained values are not interchangeable with ordinary SSA. */
       bool constrained = false;
       for (unsigned c = 0; c < I->dest_components; ++c)
-         constrained |= p->fixed_phys[I->dest + c] != AGX_APPLE9_PHYS_INVALID ||
-                        p->max_phys[I->dest + c] != AGX_APPLE9_PHYS_INVALID;
+         constrained |= p->max_phys[I->dest + c] != AGX_APPLE9_PHYS_INVALID;
       if (constrained)
          continue;
 
@@ -1495,8 +1489,6 @@ agx_apple9_optimize_vir_with_constants(
    }
    for (unsigned i = 0; i < p->live_out_count; ++i)
       p->live_out[i] = resolve(replacement, p->live_out[i]);
-   if (p->output != AGX_APPLE9_VREG_INVALID)
-      p->output = resolve(replacement, p->output);
    success = fold_saturate(p, replacement) &&
              (!uniform_writes || fold_uniform_stores(p)) &&
              fold_half_sources(p, constants);
