@@ -67,6 +67,7 @@ enum agx_apple9_vir_opcode {
    AGX_APPLE9_VIR_PACK_UNORM_4X8,
    AGX_APPLE9_VIR_PACK_SNORM_2X16,
    AGX_APPLE9_VIR_PACK_SNORM_4X8,
+   AGX_APPLE9_VIR_PACK_SRGB_4X8,
    /* Three or four FP32 channels to one packed word; immediate is an
     * enum agx_apple9_pack_format. */
    AGX_APPLE9_VIR_PACK_FORMAT,
@@ -347,12 +348,15 @@ enum agx_apple9_fence_mode {
 };
 
 enum agx_apple9_unpack_norm_mode {
+   AGX_APPLE9_UNPACK_SRGB8 = 1,
    AGX_APPLE9_UNPACK_SNORM16 = 2,
    AGX_APPLE9_UNPACK_SNORM8 = 3,
    AGX_APPLE9_UNPACK_UNORM16 = 4,
+   AGX_APPLE9_UNPACK_SRGB8_LINEAR = 5,
    AGX_APPLE9_UNPACK_UNORM8 = 6,
 };
 #define AGX_APPLE9_UNPACK_HIGH_HALF (1u << 8)
+#define AGX_APPLE9_UNPACK_F16       (1u << 9)
 
 /* Shared native five-bit operation selector used by the device and
  * threadgroup atomic families.  The current compiler emits the independently

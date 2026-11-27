@@ -200,3 +200,60 @@ TEST(Apple9Tilebuffer, MsaaBackgroundMasksBySampleMaskIn)
       ralloc_free(bg);
    }
 }
+
+TEST(Apple9Tilebuffer, SrgbClearUsesHardwarePackWithoutLogExp)
+{
+   for (enum pipe_format fmt :
+        {PIPE_FORMAT_R8G8B8A8_SRGB, PIPE_FORMAT_B8G8R8A8_SRGB,
+         PIPE_FORMAT_R8G8B8X8_SRGB, PIPE_FORMAT_B8G8R8X8_SRGB,
+         PIPE_FORMAT_R8_SRGB, PIPE_FORMAT_R8G8_SRGB}) {
+      struct agx_apple9_tilebuffer_key bg_key;
+      memset(&bg_key, 0, sizeof(bg_key));
+      bg_key.count = 1;
+      bg_key.samples = 1;
+      bg_key.store = false;
+      bg_key.mask = 0x1;
+      bg_key.clear_mask = 0x1;
+      bg_key.formats[0] = fmt;
+
+      nir_shader *bg = agx_nir_apple9_tilebuffer(&apple9_nir_options, &bg_key);
+      ASSERT_NE(bg, nullptr);
+      nir_validate_shader(bg, "srgb hw clear");
+      EXPECT_TRUE(nir_has_intrinsic(bg, nir_intrinsic_pack_format_agx));
+
+      struct agx_apple9_blend blend[1] = {{.format = fmt, .samples = 1}};
+      struct agx_shader_part part = {};
+      const char *reason = NULL;
+      ASSERT_TRUE(agx_compile_apple9_fragment_mrt(bg, NULL, blend, 1, &part,
+                                                  &reason))
+         << (reason ?: "failed");
+      ASSERT_GT(part.info.apple9_preamble_size, 0u);
+      const auto *code = static_cast<const uint8_t *>(part.binary);
+      const auto *pre = code + part.info.apple9_preamble_offset;
+      unsigned main_pack = 0, pre_pack_22 = 0, pre_pack_a2 = 0, log_exp = 0;
+      for (unsigned i = 0; i + 10 <= part.info.main_size; i += 2) {
+         if (code[i] == 0x97 && (code[i + 1] & 0x0fu) == 0x04u &&
+             (code[i + 2] & 0xfcu) == 0x54u)
+            ++main_pack;
+      }
+      for (unsigned i = 0; i + 10 <= part.info.apple9_preamble_size; i += 2) {
+         if (pre[i] == 0x97 && (pre[i + 1] & 0x0fu) == 0x04u &&
+             (pre[i + 2] & 0xfcu) == 0x54u && pre[i + 8] == 0x44u) {
+            pre_pack_22 += (pre[i + 9] == 0x22u);
+            pre_pack_a2 += (pre[i + 9] == 0xa2u);
+         }
+      }
+      for (unsigned i = 0; i + 10 <= part.info.binary_size; i += 2) {
+         if ((code[i] == 0x2fu || code[i] == 0xafu) &&
+             (code[i + 1] & 0x0fu) == 0x02u &&
+             (code[i + 2] & 0xfcu) == 0x54u)
+            ++log_exp;
+      }
+      EXPECT_EQ(main_pack, 0u);
+      EXPECT_EQ(pre_pack_22, 1u);
+      EXPECT_EQ(pre_pack_a2, 1u);
+      EXPECT_EQ(log_exp, 0u);
+      free(part.binary);
+      ralloc_free(bg);
+   }
+}

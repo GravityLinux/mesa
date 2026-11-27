@@ -4791,31 +4791,50 @@ pack_vir_instruction_body(const struct agx_apple9_vir_instr *instruction,
    case AGX_APPLE9_VIR_PACK_UNORM_2X16:
    case AGX_APPLE9_VIR_PACK_UNORM_4X8:
    case AGX_APPLE9_VIR_PACK_SNORM_2X16:
-   case AGX_APPLE9_VIR_PACK_SNORM_4X8: {
-      bool bytes = instruction->op == AGX_APPLE9_VIR_PACK_UNORM_4X8 ||
+   case AGX_APPLE9_VIR_PACK_SNORM_4X8:
+   case AGX_APPLE9_VIR_PACK_SRGB_4X8: {
+      bool srgb = instruction->op == AGX_APPLE9_VIR_PACK_SRGB_4X8;
+      bool bytes = srgb || instruction->op == AGX_APPLE9_VIR_PACK_UNORM_4X8 ||
                    instruction->op == AGX_APPLE9_VIR_PACK_SNORM_4X8;
       bool snorm = instruction->op == AGX_APPLE9_VIR_PACK_SNORM_2X16 ||
                    instruction->op == AGX_APPLE9_VIR_PACK_SNORM_4X8;
       enum agx_apple9_encoding encoding =
-         snorm ? (bytes ? AGX_APPLE9_ENC_PACK_SNORM_4X8
-                        : AGX_APPLE9_ENC_PACK_SNORM_2X16)
-               : (bytes ? AGX_APPLE9_ENC_PACK_UNORM_4X8
-                        : AGX_APPLE9_ENC_PACK_UNORM_2X16);
-      unsigned dst = phys[instruction->dest];
+         srgb ? AGX_APPLE9_ENC_PACK_SRGB_4X8
+              : snorm ? (bytes ? AGX_APPLE9_ENC_PACK_SNORM_4X8
+                               : AGX_APPLE9_ENC_PACK_SNORM_2X16)
+                      : (bytes ? AGX_APPLE9_ENC_PACK_UNORM_4X8
+                               : AGX_APPLE9_ENC_PACK_UNORM_2X16);
       if (instruction->encoding != encoding || instruction->immediate ||
+          instruction->dest == AGX_APPLE9_VREG_INVALID ||
+          agx_apple9_vir_dest_components(instruction) != 1 ||
           instruction->nr_srcs != (bytes ? 4 : 2) ||
-          dst >= AGX_APPLE9_GPR_COUNT)
+          (instruction->src_hi_mask & ~instruction->src_half_mask))
+         return false;
+      unsigned dst = phys[instruction->dest];
+      if (dst >= AGX_APPLE9_GPR_COUNT)
          return false;
 
       uint8_t code[20] = {0};
-      uint8_t b9 = bytes ? (snorm ? 0x62 : 0xc2) : (snorm ? 0x42 : 0x82);
       for (unsigned pair = 0; pair < (bytes ? 2 : 1); ++pair) {
-         unsigned a = phys[instruction->src[2 * pair]];
-         unsigned b = phys[instruction->src[2 * pair + 1]];
+         unsigned s0 = 2 * pair, s1 = 2 * pair + 1;
+         if (instruction->src[s0] == AGX_APPLE9_VREG_INVALID ||
+             instruction->src[s1] == AGX_APPLE9_VREG_INVALID)
+            return false;
+         unsigned a = phys[instruction->src[s0]];
+         unsigned b = phys[instruction->src[s1]];
          if (a >= AGX_APPLE9_GPR_COUNT || b >= AGX_APPLE9_GPR_COUNT ||
              (bytes && (a == dst || b == dst)))
             return false;
-         a9_encode_pack_norm_part(code + 10 * pair, bytes ? pair : 0, dst, a, b, b9);
+         bool a_half = !!(instruction->src_half_mask & BITFIELD_BIT(s0));
+         bool b_half = !!(instruction->src_half_mask & BITFIELD_BIT(s1));
+         bool a_hi = !!(instruction->src_hi_mask & BITFIELD_BIT(s0));
+         bool b_hi = !!(instruction->src_hi_mask & BITFIELD_BIT(s1));
+         uint8_t b9 = srgb ? (pair ? 0xa2 : 0x22)
+                           : bytes ? (snorm ? 0x62 : 0xc2)
+                                   : (snorm ? 0x42 : 0x82);
+         a9_encode_pack_norm_part(code + 10 * pair, bytes ? pair : 0, dst,
+                                  a_hi, a, b_hi, b,
+                                  a_half ? 1u : 2u, b_half ? 1u : 2u, b9);
       }
       packed_init(packed, code, bytes ? 20 : 10);
       return true;

@@ -1198,6 +1198,7 @@ apple9_lower_color(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    bool packed_format = agx_apple9_color_is_packed(tile_format);
    bool normalized = !raw && !fp16 && !packed_format;
    bool snorm = normalized && channel->type == UTIL_FORMAT_TYPE_SIGNED;
+   bool hw_srgb = normalized && agx_apple9_tile_is_srgb8(tile_format);
    assert(!normalized || bits == 8);
    unsigned components = agx_apple9_color_components(format);
    unsigned words = agx_apple9_color_words(format), offset = 0;
@@ -1310,16 +1311,20 @@ apple9_lower_color(nir_builder *b, nir_intrinsic_instr *intr, void *data)
             ? nir_load_local_pixel_agx(b, words, 32, sample_mask,
                  .base = 4 * offset, .format = raw_format)
             : nir_undef(b, words, 32);
+         unsigned colormask = util_format_colormask(util_format_description(format));
          nir_def *channels[4];
          for (unsigned c = 0; c < (packed_format ? 0 : 4); ++c) {
-            if (c >= components) {
+            if (c >= components || !(colormask & BITFIELD_BIT(c))) {
                channels[c] = integer ? nir_imm_int(b, c == 3) : nir_imm_float(b, c == 3);
                continue;
             }
             nir_def *value = nir_channel(b, packed_dst, (bits * c) / 32);
             if (normalized) {
-               nir_def *unpacked = snorm ? nir_unpack_snorm_4x8(b, value)
-                                          : nir_unpack_unorm_4x8(b, value);
+               nir_def *unpacked =
+                  snorm     ? nir_unpack_snorm_4x8(b, value)
+                  : hw_srgb ? nir_unpack_format_agx(b, value,
+                                                    .format = PIPE_FORMAT_R8G8B8A8_SRGB)
+                            : nir_unpack_unorm_4x8(b, value);
                channels[c] = nir_channel(b, unpacked, c);
                continue;
             }
@@ -1347,7 +1352,7 @@ apple9_lower_color(nir_builder *b, nir_intrinsic_instr *intr, void *data)
                dst = nir_fclamp(b, dst, nir_imm_float(b, -1),
                                 nir_imm_float(b, 1));
          }
-         if (util_format_is_srgb(format))
+         if (!hw_srgb && util_format_is_srgb(format))
             dst = nir_vector_insert_imm(b, nir_format_srgb_to_linear(b, dst),
                                        nir_channel(b, dst, 3), 3);
          const nir_lower_blend_rt rt = {
@@ -1373,12 +1378,12 @@ apple9_lower_color(nir_builder *b, nir_intrinsic_instr *intr, void *data)
          }
          color = nir_color_mask(b, color, dst, blend->colormask);
       }
-      if (util_format_is_srgb(format))
+      if (!hw_srgb && util_format_is_srgb(format))
          color = nir_vector_insert_imm(b, nir_format_linear_to_srgb(b, color),
                                       nir_channel(b, color, 3), 3);
-      if (tile_format != format && util_format_is_unorm(format))
+      if (util_format_is_float(tile_format) && util_format_is_unorm(format))
          color = nir_fsat(b, color);
-      else if (tile_format != format && util_format_is_snorm(format))
+      else if (util_format_is_float(tile_format) && util_format_is_snorm(format))
          color = nir_fclamp(b, color, nir_imm_float(b, -1), nir_imm_float(b, 1));
       nir_def *packed[4] = {nir_imm_int(b, 0), nir_imm_int(b, 0),
                             nir_imm_int(b, 0), nir_imm_int(b, 0)};
@@ -1388,8 +1393,10 @@ apple9_lower_color(nir_builder *b, nir_intrinsic_instr *intr, void *data)
             channels[c] = c < components ? nir_channel(b, color, c)
                                           : nir_imm_float(b, 0);
          nir_def *rgba = nir_vec(b, channels, 4);
-         packed[0] = snorm ? nir_pack_snorm_4x8(b, rgba)
-                           : nir_pack_unorm_4x8(b, rgba);
+         packed[0] = snorm     ? nir_pack_snorm_4x8(b, rgba)
+                     : hw_srgb ? nir_pack_format_agx(b, rgba,
+                                                     .format = PIPE_FORMAT_R8G8B8A8_SRGB)
+                               : nir_pack_unorm_4x8(b, rgba);
       }
       for (unsigned c = 0; c < (packed_format || normalized ? 0 : components); ++c) {
          nir_def *v = nir_channel(b, color, c);

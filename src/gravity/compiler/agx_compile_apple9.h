@@ -266,6 +266,15 @@ agx_apple9_color_is_half(enum pipe_format format)
           format == PIPE_FORMAT_R16G16B16A16_FLOAT;
 }
 
+static inline bool
+agx_apple9_tile_is_srgb8(enum pipe_format tile_format)
+{
+   return tile_format == PIPE_FORMAT_R8_SRGB ||
+          tile_format == PIPE_FORMAT_R8G8_SRGB ||
+          tile_format == PIPE_FORMAT_R8G8B8A8_SRGB ||
+          tile_format == PIPE_FORMAT_R8G8B8X8_SRGB;
+}
+
 /* A render target's tile representation need not match its memory packing.
  * The PBE converts unpacked floating-point components to normalized memory
  * formats. Use FP32 for normalized 16-bit colors to preserve their precision. */

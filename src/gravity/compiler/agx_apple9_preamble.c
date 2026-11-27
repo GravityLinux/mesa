@@ -116,7 +116,9 @@ apple9_preamble_instruction(const nir_instr *instr, const void *data)
                    !(nir_intrinsic_access(intr) & ACCESS_VOLATILE)) ||
                   (intr->intrinsic == nir_intrinsic_load_global_2x32 &&
                    (nir_intrinsic_access(intr) & ACCESS_CAN_REORDER) &&
-                   !(nir_intrinsic_access(intr) & ACCESS_VOLATILE))) &&
+                   !(nir_intrinsic_access(intr) & ACCESS_VOLATILE)) ||
+                  intr->intrinsic == nir_intrinsic_pack_format_agx ||
+                  intr->intrinsic == nir_intrinsic_unpack_format_agx) &&
                  nir_foreach_src((nir_instr *)instr, apple9_preamble_source, (void *)data);
       break;
    }

@@ -639,6 +639,9 @@ ENCODINGS: tuple[Encoding, ...] = (
     enc("object_return", 4, prior=True),
     enc("object_resume", 6, prior=True),
     enc("abi_return", 4, prior=True),
+    enc("pack_srgb_4x8", 20, [gpr(DST), *src_gprs(4)], dep=DEP_MASK_12_17, retains=True,
+        split_result=True, half_srcs=0xf, half_hi=0xf),
+    enc("unpack_norm_f16", 8, [gpr(DST), gpr(SRC0)], dep=DEP_MASK_12_17, retains=True),
 )
 
 
@@ -1158,10 +1161,11 @@ VIR_OPCODES: tuple[VirOpcode, ...] = (
     vir("PACK_UNORM_4X8", K_CUSTOM, enc_name="pack_unorm_4x8", arity=4, props=P_PURE),
     vir("PACK_SNORM_2X16", K_CUSTOM, enc_name="pack_snorm_2x16", arity=2, props=P_PURE),
     vir("PACK_SNORM_4X8", K_CUSTOM, enc_name="pack_snorm_4x8", arity=4, props=P_PURE),
+    vir("PACK_SRGB_4X8", K_CUSTOM, enc_name="pack_srgb_4x8", arity=4,
+        half=0xf, half_hi=0xf, props=(P_PURE, P_FP16_HALF)),
     vir("PACK_FORMAT", K_CUSTOM, props=P_PURE),
     vir("UNPACK_HALF", K_CUSTOM, enc_name="half_to_float", arity=1, props=P_PURE),
-    vir("UNPACK_NORM", K_CUSTOM, enc_name="unpack_norm", arity=1,
-        props=(P_PURE, P_PURE_MULTI)),
+    vir("UNPACK_NORM", K_CUSTOM, arity=1, props=(P_PURE, P_PURE_MULTI)),
 
     # Integer ALU, logic, uniforms, shifts, extr, minmax.
     vir("IADD", K_FAMILY, fam=FAM_IADD, enc_name="int_add_extended", arity=2,
@@ -2285,8 +2289,11 @@ PACK_FORMATS: tuple[PackFormat, ...] = (
           _bf("ty_a", 65, 2), _bf("ty_b", 67, 2), _bf("ty_c", 69, 2), _bf("has_c", 88, 1)),
     _pfmt("mma_f16", 12, {0: 0xCF, 2: 0x54, 4: 0x02, 8: 0x10, 9: 0x42},
           BF_DST_LIN, _bf("src_a", 41, 7), _bf("src_b", 49, 7), _bf("src_c", 57, 7), _bf("has_c", 83, 1)),
-    _pfmt("pack_norm_part", 10, {0: 0x97, 1: 0x04, 2: 0x54, 4: 0x02, 7: 0x50, 8: 0x44},
-          _bf("hi_half", 24, 1), BF_DST_LIN, _bf("a", 42, 7), _bf("b", 51, 7), _bf("b9", 72, 8)),
+    _pfmt("pack_norm_part", 10, {0: 0x97, 1: 0x04, 2: 0x54, 4: 0x02, 8: 0x44},
+          _bf("hi_half", 24, 1), BF_DST_LIN,
+          _bf("a_hi", 41, 1), _bf("a", 42, 7),
+          _bf("b_hi", 50, 1), _bf("b", 51, 7),
+          _bf("a_type", 59, 2), _bf("b_type", 61, 2), _bf("b9", 72, 8)),
     _pfmt("pack_format", 14, {0: 0xA7, 1: 0x06, 2: 0x54, 4: 0x02, 9: 0xA0, 10: 0x0A, 11: 0x88, 12: 0x24},
           BF_DST_LIN, _bf("rgb_flag", 68, 1), _bf("rgba_flag", 85, 1), _bf("b13", 104, 8)),
     _pfmt("i2f", 8, {0: 0xA7, 1: 0x07, 2: 0x54, 4: 0x03, 6: 0x80},
@@ -2371,6 +2378,15 @@ _IMG_BASE_FIELDS = (
 )
 _FENCE_D = "agx_apple9_device_fence_table[I->immediate]"
 _FENCE_MASK = f"({_FENCE_D}.uses_slot_mask ? ((I->fence_slot_mask & 0x3fu) ? (I->fence_slot_mask & 0x3fu) : 0x01u) : 0u)"
+_UNPACK_16 = "((I->immediate & 0xffu) == AGX_APPLE9_UNPACK_UNORM16 || (I->immediate & 0xffu) == AGX_APPLE9_UNPACK_SNORM16)"
+_UNPACK_8 = ("((I->immediate & 0xffu) == AGX_APPLE9_UNPACK_SRGB8 || (I->immediate & 0xffu) == AGX_APPLE9_UNPACK_SRGB8_LINEAR || "
+             "(I->immediate & 0xffu) == AGX_APPLE9_UNPACK_UNORM8 || (I->immediate & 0xffu) == AGX_APPLE9_UNPACK_SNORM8)")
+_UNPACK_MODE_OK = f"({_UNPACK_8} || (!(I->immediate & AGX_APPLE9_UNPACK_HIGH_HALF) && {_UNPACK_16}))"
+_UNPACK_FIELDS = (
+    _fb(BF_DST_LIN, "dst"), _fb(41, 1, "!!(I->immediate & AGX_APPLE9_UNPACK_HIGH_HALF)"),
+    _fb(BF_SRC0_LIN, "s0"), _fb(49, 1, "live0"), _fb(51, 1, _UNPACK_16),
+    _fb(52, 1, "!live0"), _fb(60, 3, "I->immediate & 0xffu"),
+)
 
 VIR_PACK_RULES: tuple[VirPackRule, ...] = (
     VirPackRule("ENTRY_REG", 0, {}, (), enc="AGX_APPLE9_ENC_PSEUDO", nr_srcs=0, has_dest=True,
@@ -2517,16 +2533,14 @@ VIR_PACK_RULES: tuple[VirPackRule, ...] = (
                  _fb(73, 1, "!live0"), _fb(74, 1, "!live2"), _fb(77, 1, "!live1")),
                 nr_srcs=3, dest_comps=1, imm_max=0,
                 guard="!I->alu_src_uniform_mask && !I->alu_src_immediate_mask"),
-    VirPackRule("UNPACK_NORM", 8, {0: 0x17, 1: 0x04, 2: 0x54, 6: 0x04, 7: 0x8A},
-                (_fb(BF_DST_LIN, "dst"), _fb(41, 1, "!!(I->immediate & AGX_APPLE9_UNPACK_HIGH_HALF)"),
-                 _fb(BF_SRC0_LIN, "s0"), _fb(49, 1, "live0"),
-                 _fb(51, 1, "((I->immediate & 0xffu) == AGX_APPLE9_UNPACK_UNORM16 || (I->immediate & 0xffu) == AGX_APPLE9_UNPACK_SNORM16)"),
-                 _fb(52, 1, "!live0"), _fb(60, 3, "I->immediate & 0xffu")),
+    VirPackRule("UNPACK_NORM", 8, {0: 0x17, 1: 0x04, 2: 0x54, 6: 0x04, 7: 0x8A}, _UNPACK_FIELDS,
+                enc="AGX_APPLE9_ENC_UNPACK_NORM",
                 dest_comps=2, dest_max="AGX_APPLE9_GPR_COUNT - 1", dest_even=True, dest_contig=True,
-                guard="!(I->immediate & ~(0xffu | AGX_APPLE9_UNPACK_HIGH_HALF)) && "
-                      "(((I->immediate & 0xffu) == AGX_APPLE9_UNPACK_UNORM8 || (I->immediate & 0xffu) == AGX_APPLE9_UNPACK_SNORM8) || "
-                      "(!(I->immediate & AGX_APPLE9_UNPACK_HIGH_HALF) && "
-                      "((I->immediate & 0xffu) == AGX_APPLE9_UNPACK_UNORM16 || (I->immediate & 0xffu) == AGX_APPLE9_UNPACK_SNORM16)))"),
+                guard=f"!(I->immediate & ~(0xffu | AGX_APPLE9_UNPACK_HIGH_HALF)) && {_UNPACK_MODE_OK}"),
+    VirPackRule("UNPACK_NORM", 8, {0: 0x17, 1: 0x04, 2: 0x54, 6: 0x00, 7: 0x8A}, _UNPACK_FIELDS,
+                enc="AGX_APPLE9_ENC_UNPACK_NORM_F16", dest_comps=1,
+                guard=f"!(I->immediate & ~(0xffu | AGX_APPLE9_UNPACK_HIGH_HALF | AGX_APPLE9_UNPACK_F16)) && "
+                      f"(I->immediate & AGX_APPLE9_UNPACK_F16) && {_UNPACK_MODE_OK}"),
     VirPackRule("CUBE", 12, {0: 0x17, 1: 0x01, 2: 0x54, 4: 0x03, 8: 0x50, 9: 0x21, 10: 0x92},
                 (_fb(24, 7, "dst"), _fb(41, 7, "s0"), _fb(48, 1, "live0"),
                  _fb(50, 7, "s1"), _fb(57, 1, "live1"), _fb(59, 7, "s2"), _fb(66, 1, "live2"),

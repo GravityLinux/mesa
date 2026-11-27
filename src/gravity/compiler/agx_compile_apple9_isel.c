@@ -2093,8 +2093,12 @@ apple9_lower_dag_scalar(struct apple9_dag_lower *lower, nir_scalar scalar)
                &lower->program, scan_op, source, bits, false);
          }
       } else if (intr && intr->intrinsic == nir_intrinsic_pack_format_agx) {
-         const bool rgba = nir_intrinsic_format(intr) == PIPE_FORMAT_R10G10B10A2_UNORM;
-         if (nir_intrinsic_format(intr) != PIPE_FORMAT_R11G11B10_FLOAT && !rgba)
+         enum pipe_format fmt = nir_intrinsic_format(intr);
+         const bool srgb = fmt == PIPE_FORMAT_R8G8B8A8_SRGB;
+         const bool rgba = srgb || fmt == PIPE_FORMAT_R10G10B10A2_UNORM;
+         if ((fmt != PIPE_FORMAT_R11G11B10_FLOAT && !rgba) ||
+             intr->src[0].ssa->bit_size != 32 ||
+             intr->src[0].ssa->num_components < (rgba ? 4 : 3))
             return AGX_APPLE9_VREG_INVALID;
          uint32_t sources[4];
          for (unsigned c = 0; c < (rgba ? 4 : 3); ++c) {
@@ -2103,10 +2107,35 @@ apple9_lower_dag_scalar(struct apple9_dag_lower *lower, nir_scalar scalar)
             if (sources[c] == AGX_APPLE9_VREG_INVALID)
                return AGX_APPLE9_VREG_INVALID;
          }
-         value = apple9_dag_emit(lower, AGX_APPLE9_VIR_PACK_FORMAT,
-            rgba ? AGX_APPLE9_ENC_PACK_FORMAT : AGX_APPLE9_ENC_PACK_FORMAT_RGB,
-            sources, rgba ? 4 : 3,
-            rgba ? AGX_APPLE9_PACK_R10G10B10A2_UNORM : AGX_APPLE9_PACK_R11G11B10_FLOAT);
+         value = srgb
+            ? apple9_dag_emit(lower, AGX_APPLE9_VIR_PACK_SRGB_4X8,
+                              AGX_APPLE9_ENC_PACK_SRGB_4X8, sources, 4, 0)
+            : apple9_dag_emit(lower, AGX_APPLE9_VIR_PACK_FORMAT,
+                              rgba ? AGX_APPLE9_ENC_PACK_FORMAT
+                                   : AGX_APPLE9_ENC_PACK_FORMAT_RGB,
+                              sources, rgba ? 4 : 3,
+                              rgba ? AGX_APPLE9_PACK_R10G10B10A2_UNORM
+                                   : AGX_APPLE9_PACK_R11G11B10_FLOAT);
+      } else if (intr && intr->intrinsic == nir_intrinsic_unpack_format_agx) {
+         if (nir_intrinsic_format(intr) != PIPE_FORMAT_R8G8B8A8_SRGB ||
+             scalar.def->bit_size != 32 || scalar.comp >= 4)
+            return AGX_APPLE9_VREG_INVALID;
+         unsigned mode = scalar.comp >= 2
+            ? (AGX_APPLE9_UNPACK_SRGB8_LINEAR | AGX_APPLE9_UNPACK_HIGH_HALF)
+            : AGX_APPLE9_UNPACK_SRGB8;
+         uint32_t source = apple9_lower_dag_scalar(
+            lower, nir_get_scalar(intr->src[0].ssa, 0));
+         if (source == AGX_APPLE9_VREG_INVALID)
+            return source;
+         uint32_t pair = a9_tuple(&lower->program, AGX_APPLE9_VIR_UNPACK_NORM,
+                                  AGX_APPLE9_ENC_UNPACK_NORM, 2, &source, 1,
+                                  mode);
+         if (pair == AGX_APPLE9_VREG_INVALID)
+            return pair;
+         unsigned first = scalar.comp & ~1u;
+         lower->ssa_to_vreg[scalar.def->index * APPLE9_SSA_COMPONENTS + first] = pair;
+         lower->ssa_to_vreg[scalar.def->index * APPLE9_SSA_COMPONENTS + first + 1] = pair + 1;
+         return pair + (scalar.comp & 1);
       } else if (intr && (intr->intrinsic == nir_intrinsic_read_invocation ||
                           intr->intrinsic == nir_intrinsic_shuffle ||
                           intr->intrinsic == nir_intrinsic_shuffle_xor ||

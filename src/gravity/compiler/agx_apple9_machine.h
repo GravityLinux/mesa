@@ -265,6 +265,8 @@ enum agx_apple9_encoding {
    AGX_APPLE9_ENC_OBJECT_RETURN,
    AGX_APPLE9_ENC_OBJECT_RESUME,
    AGX_APPLE9_ENC_ABI_RETURN,
+   AGX_APPLE9_ENC_PACK_SRGB_4X8,
+   AGX_APPLE9_ENC_UNPACK_NORM_F16,
    AGX_APPLE9_ENC_COUNT,
 
    /* Semantic IR pseudos have no machine encoding.  Keep them out of the

@@ -22841,3 +22841,335 @@ TEST(Apple9Compiler, Commit3NativeSignedSelectMov4FloatVaryAndHalfAlu)
       ralloc_free(b.shader);
    }
 }
+
+TEST(Apple9Packer, HardwareSrgbPackAndUnpackEncodingsF32AndF16)
+{
+   agx_apple9_packed_instruction packed;
+   const char *reason = nullptr;
+
+   /* 1. PACK_SRGB_4X8: f32, f16 (lo/hi), mixed (f16, f32) / (f32, f16), wait. */
+   {
+      uint8_t phys[] = {4, 1, 2, 3, 5};
+      agx_apple9_vir_instr I = {};
+      I.op = AGX_APPLE9_VIR_PACK_SRGB_4X8;
+      I.encoding = AGX_APPLE9_ENC_PACK_SRGB_4X8;
+      I.dest = 0;
+      I.dest_components = 1;
+      I.nr_srcs = 4;
+      for (unsigned s = 0; s < 4; ++s)
+         I.src[s] = s + 1;
+
+      ASSERT_TRUE(agx_apple9_pack_vir_instruction(&I, phys, &packed, &reason))
+         << (reason ?: "");
+      const uint8_t expect_f32[] = {
+         0x97, 0x04, 0x54, 0x08, 0x02, 0x04, 0x10, 0x50, 0x44, 0x22,
+         0x97, 0x04, 0x54, 0x09, 0x02, 0x0c, 0x28, 0x50, 0x44, 0xa2,
+      };
+      ASSERT_EQ(packed.length, sizeof(expect_f32));
+      EXPECT_EQ(memcmp(packed.bytes, expect_f32, sizeof(expect_f32)), 0);
+
+      /* All four sources f16 with src0/src2 in high half + folded wait slot 6. */
+      I.src_half_mask = 0xf;
+      I.src_hi_mask = 0x5;
+      I.scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_6;
+      ASSERT_TRUE(agx_apple9_pack_vir_instruction(&I, phys, &packed, &reason))
+         << (reason ?: "");
+      const uint8_t expect_f16[] = {
+         0x97, 0x04, 0x56, 0x08, 0x02, 0x06, 0x10, 0x28, 0x44, 0x22,
+         0x97, 0x04, 0x54, 0x09, 0x02, 0x0e, 0x28, 0x28, 0x44, 0xa2,
+      };
+      ASSERT_EQ(packed.length, sizeof(expect_f16));
+      EXPECT_EQ(memcmp(packed.bytes, expect_f16, sizeof(expect_f16)), 0);
+
+      /* Mixed (f16, f32) in pair 0 and (f32, f16.hi) in pair 1. */
+      I.src_half_mask = 0x9;
+      I.src_hi_mask = 0x8;
+      I.scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_NONE;
+      ASSERT_TRUE(agx_apple9_pack_vir_instruction(&I, phys, &packed, &reason))
+         << (reason ?: "");
+      const uint8_t expect_mixed[] = {
+         0x97, 0x04, 0x54, 0x08, 0x02, 0x04, 0x10, 0x48, 0x44, 0x22,
+         0x97, 0x04, 0x54, 0x09, 0x02, 0x0c, 0x2c, 0x30, 0x44, 0xa2,
+      };
+      ASSERT_EQ(packed.length, sizeof(expect_mixed));
+      EXPECT_EQ(memcmp(packed.bytes, expect_mixed, sizeof(expect_mixed)), 0);
+
+      /* Negative checks: hi without half, dst aliasing src, non-zero immediate,
+       * invalid dest/src vregs, and multi-component dest. */
+      I.src_half_mask = 0;
+      I.src_hi_mask = 1;
+      EXPECT_FALSE(agx_apple9_pack_vir_instruction(&I, phys, &packed, &reason));
+      I.src_hi_mask = 0;
+      I.immediate = 1;
+      EXPECT_FALSE(agx_apple9_pack_vir_instruction(&I, phys, &packed, &reason));
+      I.immediate = 0;
+      I.dest = AGX_APPLE9_VREG_INVALID;
+      EXPECT_FALSE(agx_apple9_pack_vir_instruction(&I, phys, &packed, &reason));
+      I.dest = 0;
+      I.dest_components = 2;
+      EXPECT_FALSE(agx_apple9_pack_vir_instruction(&I, phys, &packed, &reason));
+      I.dest_components = 1;
+      I.src[2] = AGX_APPLE9_VREG_INVALID;
+      EXPECT_FALSE(agx_apple9_pack_vir_instruction(&I, phys, &packed, &reason));
+      I.src[2] = 3;
+      phys[3] = 4;
+      EXPECT_FALSE(agx_apple9_pack_vir_instruction(&I, phys, &packed, &reason));
+   }
+
+   /* 2. UNPACK_NORM: mode=1 (SRGB8) and mode=5 (SRGB8_LINEAR), f32 & f16. */
+   {
+      uint8_t phys_f32[] = {2, 3, 5};
+      agx_apple9_vir_instr U = {};
+      U.op = AGX_APPLE9_VIR_UNPACK_NORM;
+      U.encoding = AGX_APPLE9_ENC_UNPACK_NORM;
+      U.dest = 0;
+      U.dest_components = 2;
+      U.src[0] = 2;
+      U.nr_srcs = 1;
+
+      U.immediate = AGX_APPLE9_UNPACK_SRGB8;
+      ASSERT_TRUE(agx_apple9_pack_vir_instruction(&U, phys_f32, &packed, &reason))
+         << (reason ?: "");
+      const uint8_t expect_lo_f32[] = {0x17, 0x04, 0x54, 0x04, 0x00, 0x14, 0x14, 0x9a};
+      ASSERT_EQ(packed.length, sizeof(expect_lo_f32));
+      EXPECT_EQ(memcmp(packed.bytes, expect_lo_f32, sizeof(expect_lo_f32)), 0);
+
+      U.immediate = AGX_APPLE9_UNPACK_SRGB8_LINEAR | AGX_APPLE9_UNPACK_HIGH_HALF;
+      ASSERT_TRUE(agx_apple9_pack_vir_instruction(&U, phys_f32, &packed, &reason))
+         << (reason ?: "");
+      const uint8_t expect_hi_f32[] = {0x17, 0x04, 0x54, 0x04, 0x00, 0x16, 0x14, 0xda};
+      ASSERT_EQ(packed.length, sizeof(expect_hi_f32));
+      EXPECT_EQ(memcmp(packed.bytes, expect_hi_f32, sizeof(expect_hi_f32)), 0);
+
+      U.live_after_mask = 1;
+      ASSERT_TRUE(agx_apple9_pack_vir_instruction(&U, phys_f32, &packed, &reason))
+         << (reason ?: "");
+      EXPECT_EQ(packed.bytes[6], 0x06u);
+      EXPECT_EQ(packed.bytes[7], 0xdau);
+
+      /* Odd dst pair rejected for f32; mismatch with UNPACK_F16 rejected. */
+      uint8_t odd_f32[] = {3, 4, 5};
+      EXPECT_FALSE(agx_apple9_pack_vir_instruction(&U, odd_f32, &packed, &reason));
+      U.immediate |= AGX_APPLE9_UNPACK_F16;
+      EXPECT_FALSE(agx_apple9_pack_vir_instruction(&U, phys_f32, &packed, &reason));
+
+      /* f16 destination packs two f16s into one 32-bit GPR (odd GPR allowed). */
+      uint8_t phys_f16[] = {3, 5};
+      agx_apple9_vir_instr U16 = {};
+      U16.op = AGX_APPLE9_VIR_UNPACK_NORM;
+      U16.encoding = AGX_APPLE9_ENC_UNPACK_NORM_F16;
+      U16.dest = 0;
+      U16.dest_components = 1;
+      U16.src[0] = 1;
+      U16.nr_srcs = 1;
+      U16.immediate = AGX_APPLE9_UNPACK_SRGB8 | AGX_APPLE9_UNPACK_F16;
+      ASSERT_TRUE(agx_apple9_pack_vir_instruction(&U16, phys_f16, &packed, &reason))
+         << (reason ?: "");
+      const uint8_t expect_lo_f16[] = {0x17, 0x04, 0x54, 0x06, 0x00, 0x14, 0x10, 0x9a};
+      ASSERT_EQ(packed.length, sizeof(expect_lo_f16));
+      EXPECT_EQ(memcmp(packed.bytes, expect_lo_f16, sizeof(expect_lo_f16)), 0);
+
+      U16.immediate = AGX_APPLE9_UNPACK_SRGB8_LINEAR |
+                      AGX_APPLE9_UNPACK_HIGH_HALF | AGX_APPLE9_UNPACK_F16;
+      U16.live_after_mask = 1;
+      ASSERT_TRUE(agx_apple9_pack_vir_instruction(&U16, phys_f16, &packed, &reason))
+         << (reason ?: "");
+      const uint8_t expect_hi_f16[] = {0x17, 0x04, 0x54, 0x06, 0x00, 0x16, 0x02, 0xda};
+      ASSERT_EQ(packed.length, sizeof(expect_hi_f16));
+      EXPECT_EQ(memcmp(packed.bytes, expect_hi_f16, sizeof(expect_hi_f16)), 0);
+
+      /* HIGH_HALF remains forbidden on 16-bit modes even with UNPACK_F16. */
+      U16.immediate = AGX_APPLE9_UNPACK_UNORM16 |
+                      AGX_APPLE9_UNPACK_HIGH_HALF | AGX_APPLE9_UNPACK_F16;
+      EXPECT_FALSE(agx_apple9_pack_vir_instruction(&U16, phys_f16, &packed, &reason));
+   }
+}
+
+TEST(Apple9Compiler, HardwareSrgbColorOutputAndBlendEmitZeroLogExp)
+{
+   struct srgb_case {
+      enum pipe_format format;
+      bool blend;
+      bool f16_output;
+      unsigned expect_pack_22;
+      unsigned expect_pack_a2;
+      unsigned expect_unpack_9a;
+      unsigned expect_unpack_da;
+      bool expect_f16_pack;
+   };
+   const srgb_case cases[] = {
+      {PIPE_FORMAT_R8G8B8A8_SRGB, false, false, 1, 1, 0, 0, false},
+      {PIPE_FORMAT_B8G8R8A8_SRGB, false, false, 1, 1, 0, 0, false},
+      {PIPE_FORMAT_R8G8B8A8_SRGB, false, true,  1, 1, 0, 0, true},
+      {PIPE_FORMAT_B8G8R8A8_SRGB, false, true,  1, 1, 0, 0, true},
+      {PIPE_FORMAT_R8G8B8A8_SRGB, true,  false, 1, 1, 1, 1, false},
+      {PIPE_FORMAT_B8G8R8A8_SRGB, true,  false, 1, 1, 1, 1, false},
+      {PIPE_FORMAT_R8G8B8A8_SRGB, true,  true,  1, 1, 1, 1, false},
+      {PIPE_FORMAT_R8_SRGB,       false, false, 1, 1, 0, 0, false},
+      {PIPE_FORMAT_R8_SRGB,       true,  false, 1, 1, 1, 0, false},
+      {PIPE_FORMAT_R8G8_SRGB,     false, false, 1, 1, 0, 0, false},
+      {PIPE_FORMAT_R8G8_SRGB,     true,  false, 1, 1, 1, 0, false},
+      {PIPE_FORMAT_R8G8B8X8_SRGB, true,  false, 1, 1, 1, 1, false},
+      {PIPE_FORMAT_B8G8R8X8_SRGB, true,  false, 1, 1, 1, 1, false},
+      /* Non-sRGB controls must NOT emit sRGB pack/unpack opcodes. */
+      {PIPE_FORMAT_R8G8B8A8_UNORM, true, false, 0, 0, 0, 0, false},
+      {PIPE_FORMAT_B8G8R8A8_UNORM, true, false, 0, 0, 0, 0, false},
+   };
+
+   for (const auto &c : cases) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &apple9_nir_options, "hw_srgb_color");
+      nir_def *src = nir_load_frag_coord(&b);
+      if (c.f16_output) {
+         /* Simulate 16-bit fragment output widened via f2f32(unpack_half_2x16). */
+         nir_def *lo = nir_unpack_half_2x16(&b, nir_channel(&b, src, 0));
+         nir_def *hi = nir_unpack_half_2x16(&b, nir_channel(&b, src, 1));
+         src = nir_vec4(&b, nir_channel(&b, lo, 0), nir_channel(&b, lo, 1),
+                        nir_channel(&b, hi, 0), nir_channel(&b, hi, 1));
+      }
+      nir_store_output(&b, src, nir_imm_int(&b, 0),
+         .write_mask = 15, .src_type = nir_type_float32,
+         .io_semantics = {.location = FRAG_RESULT_DATA0, .num_slots = 1});
+      b.shader->info.io_lowered = true;
+
+      agx_apple9_blend blend = {};
+      blend.format = c.format;
+      blend.samples = 1;
+      blend.colormask = 15;
+      if (c.blend) {
+         blend.rgb_func = blend.alpha_func = PIPE_BLEND_ADD;
+         blend.rgb_src = blend.alpha_src = PIPE_BLENDFACTOR_SRC_ALPHA;
+         blend.rgb_dst = blend.alpha_dst = PIPE_BLENDFACTOR_INV_SRC_ALPHA;
+      } else {
+         blend.rgb_func = blend.alpha_func = PIPE_BLEND_ADD;
+         blend.rgb_src = blend.alpha_src = PIPE_BLENDFACTOR_ONE;
+         blend.rgb_dst = blend.alpha_dst = PIPE_BLENDFACTOR_ZERO;
+      }
+
+      agx_apple9_varying_layout varyings = {};
+      agx_shader_part compiled = {};
+      const char *reason = nullptr;
+      ASSERT_TRUE(agx_compile_apple9_fragment_mrt(
+         b.shader, &varyings, &blend, 1, &compiled, &reason))
+         << util_format_name(c.format) << ": " << (reason ?: "");
+
+      const auto *code = static_cast<const uint8_t *>(compiled.binary);
+      unsigned pack_22 = 0, pack_a2 = 0, pack_f16 = 0;
+      unsigned unpack_9a = 0, unpack_da = 0, log_exp = 0;
+      for (unsigned i = 0; i + 10 <= compiled.info.main_size; i += 2) {
+         if (code[i] == 0x97 && (code[i + 1] & 0x0fu) == 0x04u &&
+             (code[i + 2] & 0xfcu) == 0x54u && code[i + 8] == 0x44u) {
+            if (code[i + 9] == 0x22u) {
+               ++pack_22;
+               pack_f16 += ((code[i + 7] & 0x78u) == 0x28u);
+            } else if (code[i + 9] == 0xa2u) {
+               ++pack_a2;
+               pack_f16 += ((code[i + 7] & 0x78u) == 0x28u);
+            }
+         }
+         if ((code[i] == 0x2fu || code[i] == 0xafu) &&
+             (code[i + 1] & 0x0fu) == 0x02u &&
+             (code[i + 2] & 0xfcu) == 0x54u)
+            ++log_exp;
+      }
+      for (unsigned i = 0; i + 8 <= compiled.info.main_size; i += 2) {
+         if (code[i] == 0x17 && (code[i + 1] & 0x0fu) == 0x04u &&
+             (code[i + 2] & 0xfcu) == 0x54u) {
+            unpack_9a += (code[i + 7] == 0x9au);
+            unpack_da += (code[i + 7] == 0xdau);
+         }
+      }
+
+      EXPECT_EQ(pack_22, c.expect_pack_22) << util_format_name(c.format);
+      EXPECT_EQ(pack_a2, c.expect_pack_a2) << util_format_name(c.format);
+      EXPECT_EQ(unpack_9a, c.expect_unpack_9a) << util_format_name(c.format);
+      EXPECT_EQ(unpack_da, c.expect_unpack_da) << util_format_name(c.format);
+      EXPECT_EQ(log_exp, 0u) << util_format_name(c.format);
+      if (c.expect_f16_pack)
+         EXPECT_EQ(pack_f16, 2u) << util_format_name(c.format);
+
+      free(compiled.binary);
+      ralloc_free(b.shader);
+   }
+
+   /* Verify X8 advanced blend supplies 1.0f for missing destination alpha
+    * (does not read X lane). */
+   for (enum pipe_format xfmt : {PIPE_FORMAT_R8G8B8X8_SRGB, PIPE_FORMAT_B8G8R8X8_SRGB}) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &apple9_nir_options, "hw_srgb_x8_adv");
+      nir_store_output(&b, nir_load_frag_coord(&b), nir_imm_int(&b, 0),
+         .write_mask = 15, .src_type = nir_type_float32,
+         .io_semantics = {.location = FRAG_RESULT_DATA0, .num_slots = 1});
+      b.shader->info.io_lowered = true;
+      agx_apple9_blend blend = {};
+      blend.format = xfmt;
+      blend.samples = 1;
+      blend.colormask = 15;
+      blend.advanced_mode = PIPE_ADVANCED_BLEND_SRC_IN;
+      blend.src_premultiplied = blend.dst_premultiplied = true;
+      agx_apple9_varying_layout varyings = {};
+      agx_shader_part compiled = {};
+      const char *reason = nullptr;
+      ASSERT_TRUE(agx_compile_apple9_fragment_mrt(
+         b.shader, &varyings, &blend, 1, &compiled, &reason))
+         << util_format_name(xfmt) << ": " << (reason ?: "");
+      const auto *code = static_cast<const uint8_t *>(compiled.binary);
+      unsigned unpacks = 0;
+      for (unsigned i = 0; i + 8 <= compiled.info.main_size; i += 2) {
+         if (code[i] == 0x17 && (code[i + 1] & 0x0fu) == 0x04u &&
+             (code[i + 2] & 0xfcu) == 0x54u)
+            ++unpacks;
+      }
+      EXPECT_EQ(unpacks, 0u) << util_format_name(xfmt);
+      free(compiled.binary);
+      ralloc_free(b.shader);
+   }
+
+   /* Verify uniform pack_format_agx / unpack_format_agx hoist to preamble. */
+   {
+      nir_builder b = apple9_compute_builder("hw_srgb_preamble_hoist");
+      b.shader->info.num_ubos = 1;
+      b.shader->info.num_ssbos = 1;
+      nir_def *u = nir_load_ubo(&b, 4, 32, nir_imm_int(&b, 0), nir_imm_int(&b, 0),
+                                .align_mul = 16, .range = 16);
+      nir_def *pk = nir_pack_format_agx(&b, u, .format = PIPE_FORMAT_R8G8B8A8_SRGB);
+      nir_def *up = nir_unpack_format_agx(&b, pk, .format = PIPE_FORMAT_R8G8B8A8_SRGB);
+      nir_def *out = nir_fadd(&b, nir_channel(&b, up, 0), nir_channel(&b, up, 3));
+      apple9_store_output(&b, apple9_global_id_x(&b), out);
+      agx_shader_part compiled = {};
+      const char *reason = nullptr;
+      ASSERT_TRUE(agx_compile_apple9_tiny(b.shader, &compiled, nullptr, &reason))
+         << (reason ?: "");
+      ASSERT_GT(compiled.info.apple9_preamble_size, 0u);
+      const auto *code = static_cast<const uint8_t *>(compiled.binary);
+      const auto *pre = code + compiled.info.apple9_preamble_offset;
+      unsigned main_ops = 0, pre_pack = 0, pre_unpack = 0;
+      for (unsigned i = 0; i + 10 <= compiled.info.main_size; i += 2) {
+         if (code[i] == 0x97 && (code[i + 1] & 0x0fu) == 0x04u &&
+             (code[i + 2] & 0xfcu) == 0x54u)
+            ++main_ops;
+      }
+      for (unsigned i = 0; i + 8 <= compiled.info.main_size; i += 2) {
+         if (code[i] == 0x17 && (code[i + 1] & 0x0fu) == 0x04u &&
+             (code[i + 2] & 0xfcu) == 0x54u)
+            ++main_ops;
+      }
+      for (unsigned i = 0; i + 10 <= compiled.info.apple9_preamble_size; i += 2) {
+         if (pre[i] == 0x97 && (pre[i + 1] & 0x0fu) == 0x04u &&
+             (pre[i + 2] & 0xfcu) == 0x54u && pre[i + 8] == 0x44u &&
+             (pre[i + 9] == 0x22u || pre[i + 9] == 0xa2u))
+            ++pre_pack;
+      }
+      for (unsigned i = 0; i + 8 <= compiled.info.apple9_preamble_size; i += 2) {
+         if (pre[i] == 0x17 && (pre[i + 1] & 0x0fu) == 0x04u &&
+             (pre[i + 2] & 0xfcu) == 0x54u &&
+             (pre[i + 7] == 0x9au || pre[i + 7] == 0xdau))
+            ++pre_unpack;
+      }
+      EXPECT_EQ(main_ops, 0u);
+      EXPECT_EQ(pre_pack, 2u);
+      EXPECT_EQ(pre_unpack, 2u);
+      free(compiled.binary);
+      ralloc_free(b.shader);
+   }
+}

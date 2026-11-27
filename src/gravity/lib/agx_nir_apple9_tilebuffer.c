@@ -82,8 +82,8 @@ agx_nir_apple9_tilebuffer(const nir_shader_compiler_options *options,
                util_format_is_pure_uint(format)   ? nir_type_uint32
                : util_format_is_pure_sint(format) ? nir_type_int32
                                                   : nir_type_float32;
-            enum pipe_format tile_format =
-               util_format_linear(agx_apple9_color_tile_format(format));
+            enum pipe_format raw_tile = agx_apple9_color_tile_format(format);
+            enum pipe_format tile_format = util_format_linear(raw_tile);
             nir_def *coverage =
                key->samples > 1 ? nir_u2u16(&b, nir_load_sample_mask_in(&b))
                                 : nir_imm_intN_t(&b, 1, 16);
@@ -92,21 +92,33 @@ agx_nir_apple9_tilebuffer(const nir_shader_compiler_options *options,
                                              nir_imm_int(&b, 64 + rt * 16),
                                              .align_mul = 16, .range_base = 64,
                                              .range = 128);
-               if (util_format_is_srgb(format)) {
-                  nir_def *alpha = nir_channel(&b, color, 3);
-                  color = nir_vector_insert_imm(
-                     &b, nir_format_linear_to_srgb(&b, color), alpha, 3);
+               nir_def *packed;
+               if (agx_apple9_tile_is_srgb8(raw_tile)) {
+                  unsigned mask =
+                     util_format_colormask(util_format_description(raw_tile));
+                  nir_def *ch[4];
+                  for (unsigned c = 0; c < 4; ++c)
+                     ch[c] = (mask & BITFIELD_BIT(c)) ? nir_channel(&b, color, c)
+                                                      : nir_imm_float(&b, 0);
+                  packed = nir_pack_format_agx(&b, nir_vec(&b, ch, 4),
+                                               .format = PIPE_FORMAT_R8G8B8A8_SRGB);
+               } else {
+                  if (util_format_is_srgb(format)) {
+                     nir_def *alpha = nir_channel(&b, color, 3);
+                     color = nir_vector_insert_imm(
+                        &b, nir_format_linear_to_srgb(&b, color), alpha, 3);
+                  }
+                  if (util_format_is_float(tile_format)) {
+                     if (util_format_is_unorm(format))
+                        color = nir_fsat(&b, color);
+                     else if (util_format_is_snorm(format))
+                        color = nir_fclamp(&b, color, nir_imm_float(&b, -1),
+                                           nir_imm_float(&b, 1));
+                  }
+                  packed = nir_format_pack_rgba(&b, tile_format, color);
+                  /* Narrow tile formats occupy a padded 32-bit word. */
+                  packed = nir_u2u32(&b, packed);
                }
-               if (util_format_is_float(tile_format)) {
-                  if (util_format_is_unorm(format))
-                     color = nir_fsat(&b, color);
-                  else if (util_format_is_snorm(format))
-                     color = nir_fclamp(&b, color, nir_imm_float(&b, -1),
-                                        nir_imm_float(&b, 1));
-               }
-               nir_def *packed = nir_format_pack_rgba(&b, tile_format, color);
-               /* Narrow tile formats occupy a padded 32-bit word. */
-               packed = nir_u2u32(&b, packed);
                nir_store_local_pixel_agx(
                   &b, nir_trim_vector(&b, packed, words), coverage,
                   nir_undef(&b, 2, 16), .base = offset,
