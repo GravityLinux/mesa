@@ -2351,7 +2351,9 @@ VIR_PACK_RULES: tuple[VirPackRule, ...] = (
     VirPackRule("TILE_FENCE", 6, {0: 0x07, 1: 0x02, 2: 0x54}, (_fb(24, 16, "I->immediate"),),
                 guard="(I->immediate == 0x300 || (I->immediate & ~0xfcu) == 0 || "
                       "(I->immediate & ~0xfcu) == 0x200 || I->immediate == 1) && "
-                      "(I->scoreboard_slot == AGX_APPLE9_SCOREBOARD_SLOT_NONE || I->immediate == 0x300)"),
+                      "(I->scoreboard_slot == AGX_APPLE9_SCOREBOARD_SLOT_NONE || "
+                      "(I->block_store_fence && I->immediate == 0x300 && "
+                      "I->scoreboard_slot == AGX_APPLE9_SCOREBOARD_SLOT_1))"),
     VirPackRule("TILE_LOAD", 12, {0: 0x67, 1: 0x0E, 2: 0x54, 6: 0x01, 7: 0x4E},
                 (_fb(BF_DST_LIN, "dst"), _fb(41, 6, "I->immediate"), _fb(63, 3, "slot0")),
                 enc="AGX_APPLE9_ENC_TILE_LOAD", nr_srcs=0, imm_max=63, prod_slot=True),

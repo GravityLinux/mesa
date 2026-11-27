@@ -12847,6 +12847,7 @@ TEST(Apple9Encoding, BlockExportUsesAllocatedTupleAndImageSlot)
    fence.encoding = AGX_APPLE9_ENC_TILE_FENCE;
    fence.dest = AGX_APPLE9_VREG_INVALID;
    fence.immediate = 0x300;
+   fence.block_store_fence = true;
    fence.scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_1;
    ASSERT_TRUE(agx_apple9_pack_vir_instruction(&fence, phys, &packed, &reason));
    const uint8_t exp_fence[6] = {0x07, 0x12, 0x54, 0x00, 0x03, 0x00};
@@ -24122,6 +24123,244 @@ TEST(Apple9Packer, FloatImmediateO1MatchesExactReference)
                             0x3f800000u, 0x41f80000u, 0x42000000u, 0x7f7fffffu,
                             0x7f800000u, 0x7fc00000u, 0x7fffffffu})
          check_bits(sgn | edge);
+   }
+}
+
+TEST(Apple9Packer, WaveR3aFenceParamExportAndGuards)
+{
+   const char *reason = nullptr;
+   agx_apple9_packed_instruction packed = {};
+
+   /* 1. Ordinary fragment TILE_FENCE(0x300) (block_store_fence == false) keeps
+    *    prior completion: pending TILE_LOAD waits BEFORE the fence issues. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, NULL, "r3a_frag_tile_fence");
+      agx_apple9_vir_program p;
+      agx_apple9_vir_init(&p);
+      uint32_t loaded = agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_TILE_LOAD,
+                                            AGX_APPLE9_ENC_TILE_LOAD, NULL, 0, 0);
+      ASSERT_NE(loaded, AGX_APPLE9_VREG_INVALID);
+      agx_apple9_block_last_instr(p.current_block)->producer_scoreboard_slot =
+         AGX_APPLE9_SCOREBOARD_SLOT_AUTO;
+      ASSERT_TRUE(agx_apple9_vir_emit_side_effect(
+         &p, AGX_APPLE9_VIR_TILE_FENCE, AGX_APPLE9_ENC_TILE_FENCE, NULL, 0, 0x300));
+      uint32_t idx = agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_IMM,
+                                         AGX_APPLE9_ENC_MOV_IMM32, NULL, 0, 0);
+      ASSERT_TRUE(agx_apple9_vir_emit_device_store(&p, 0, idx, &loaded, 1, 32));
+
+      ASSERT_TRUE(agx_apple9_allocate_shared(&p, b.shader, &reason)) << (reason ?: "");
+      ASSERT_TRUE(agx_apple9_validate_vir_allocation(&p, &reason)) << (reason ?: "");
+      int wait_pos = -1, fence_pos = -1, idx_pos = 0;
+      agx_apple9_foreach_instr_global(&p, _b, ins) {
+         if (ins->op == AGX_APPLE9_VIR_WAIT && wait_pos < 0)
+            wait_pos = idx_pos;
+         if (ins->op == AGX_APPLE9_VIR_TILE_FENCE && ins->immediate == 0x300) {
+            fence_pos = idx_pos;
+            EXPECT_FALSE(ins->block_store_fence);
+            EXPECT_EQ(ins->scoreboard_slot, AGX_APPLE9_SCOREBOARD_SLOT_NONE);
+         }
+         ++idx_pos;
+      }
+      EXPECT_GE(wait_pos, 0);
+      EXPECT_GT(fence_pos, wait_pos);
+      agx_apple9_vir_finish(&p);
+      ralloc_free(b.shader);
+   }
+
+   /* 2. TILE_FENCE(0x300) rejects folded waits unless block_store_fence && slot 1. */
+   {
+      agx_apple9_vir_instr f = {};
+      f.op = AGX_APPLE9_VIR_TILE_FENCE;
+      f.encoding = AGX_APPLE9_ENC_TILE_FENCE;
+      f.dest = AGX_APPLE9_VREG_INVALID;
+      f.immediate = 0x300;
+      f.scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_1;
+      EXPECT_FALSE(agx_apple9_pack_vir_instruction(&f, NULL, &packed, &reason));
+      f.block_store_fence = true;
+      f.scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_6;
+      EXPECT_FALSE(agx_apple9_pack_vir_instruction(&f, NULL, &packed, &reason));
+      f.scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_1;
+      EXPECT_TRUE(agx_apple9_pack_vir_instruction(&f, NULL, &packed, &reason));
+   }
+
+   /* 3. Expanded TEXTURE_COORDS (param_export) recycles publication slots across
+    *    18 sequential 1D-array samples and passes physical validation. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, NULL, "r3a_tex_coords_recycle");
+      agx_apple9_vir_program p;
+      agx_apple9_vir_init(&p);
+      uint32_t u = agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_IMM,
+                                       AGX_APPLE9_ENC_MOV_IMM32, NULL, 0, 0x3f000000);
+      uint32_t lay = agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_IMM,
+                                         AGX_APPLE9_ENC_MOV_IMM32, NULL, 0, 0x3f800000);
+      uint32_t scale = agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_IMM,
+                                           AGX_APPLE9_ENC_MOV_IMM32, NULL, 0, 0x3f800000);
+      uint32_t acc = u;
+      for (unsigned i = 0; i < 18; ++i) {
+         uint32_t tex = a9_tex_1d(&p, u, lay, scale, 0, 0, false);
+         ASSERT_NE(tex, AGX_APPLE9_VREG_INVALID);
+         uint32_t add_s[2] = {acc, tex};
+         acc = agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_FADD,
+                                   AGX_APPLE9_ENC_FLOAT2_COMPACT, add_s, 2, 0);
+      }
+      ASSERT_TRUE(agx_apple9_vir_emit_device_store(&p, 0, u, &acc, 1, 32));
+      ASSERT_TRUE(agx_apple9_allocate_shared(&p, b.shader, &reason)) << (reason ?: "");
+      ASSERT_TRUE(agx_apple9_validate_vir_allocation(&p, &reason)) << (reason ?: "");
+      agx_apple9_vir_finish(&p);
+      ralloc_free(b.shader);
+   }
+
+   /* 4. TEXTURE_COORDS with duplicate {r11, r11, r12} retains r11 on first FMUL. */
+   {
+      uint8_t phys[3] = {0, 11, 12};
+      agx_apple9_vir_instr tc = {};
+      tc.op = AGX_APPLE9_VIR_PUBLICATION_TUPLE;
+      tc.encoding = AGX_APPLE9_ENC_TEXTURE_COORDS;
+      tc.dest = 0;
+      tc.dest_components = 2;
+      tc.nr_srcs = 3;
+      tc.src[0] = 1;
+      tc.src[1] = 1;
+      tc.src[2] = 2;
+      tc.live_after_mask = 0;
+      uint8_t bytes[32] = {};
+      unsigned len = 0, ninstrs = 0;
+      ASSERT_TRUE(a9_test_expand_and_pack(&tc, phys, ARRAY_SIZE(phys),
+                                          bytes, sizeof(bytes), &len, &ninstrs, &reason))
+         << (reason ?: "");
+      ASSERT_EQ(ninstrs, 2u);
+      ASSERT_EQ(len, 16u);
+      /* First FMUL must retain src0 (cache bit 15 = 1, discard bit 19 = 0). */
+      EXPECT_NE(bytes[1] & 0x80u, 0u);
+      EXPECT_EQ(bytes[2] & 0x08u, 0u);
+      /* Second FMUL discards src0 (cache bit 15 = 0, discard bit 19 = 1). */
+      EXPECT_EQ(bytes[8 + 1] & 0x80u, 0u);
+      EXPECT_NE(bytes[8 + 2] & 0x08u, 0u);
+   }
+
+   /* 5. Direct helper contracts, null phys guard, and HALF_COMPARE_SELECT bit 17. */
+   {
+      EXPECT_FALSE(agx_apple9_pack_local_store(
+         0, 0, 0, 32, AGX_APPLE9_LOCAL_INDEX_NONE, 65536u, false, false, &packed));
+      ASSERT_TRUE(agx_apple9_pack_device_store_vector_u32(
+         0, 1, 0, 1, AGX_APPLE9_SCOREBOARD_SLOT_NONE, true, &packed));
+      EXPECT_EQ(packed.bytes[11], 0x10u);
+      ASSERT_TRUE(agx_apple9_pack_device_load_scalar(
+         0, 0, 0, 32, AGX_APPLE9_DEVICE_LOAD_INDEX_NONE, 0,
+         AGX_APPLE9_SCOREBOARD_SLOT_NONE, AGX_APPLE9_SCOREBOARD_SLOT_1, &packed));
+      EXPECT_EQ(packed.bytes[6] & 0x20u, 0u);
+
+      agx_apple9_vir_instr mesh = {};
+      mesh.op = AGX_APPLE9_VIR_MESH_CONTROL;
+      mesh.encoding = AGX_APPLE9_ENC_MESH_CONTROL;
+      mesh.dest = AGX_APPLE9_VREG_INVALID;
+      mesh.nr_srcs = 2;
+      mesh.src[0] = 0;
+      mesh.src[1] = 1;
+      mesh.src_half_mask = 3;
+      EXPECT_FALSE(agx_apple9_pack_vir_instruction(&mesh, NULL, &packed, &reason));
+
+      uint8_t phys[5] = {4, 1, 2, 3, 5};
+      agx_apple9_vir_instr hsel = {};
+      hsel.op = AGX_APPLE9_VIR_SELECT;
+      hsel.encoding = AGX_APPLE9_ENC_HALF_COMPARE_SELECT;
+      hsel.dest = 0;
+      hsel.dest_components = 1;
+      hsel.nr_srcs = 4;
+      hsel.src[0] = 1; hsel.src[1] = 2; hsel.src[2] = 3; hsel.src[3] = 4;
+      hsel.immediate = AGX_APPLE9_SELECT_FLT;
+      ASSERT_TRUE(agx_apple9_pack_vir_instruction(&hsel, phys, &packed, &reason))
+         << (reason ?: "");
+      ASSERT_EQ(packed.length, 10u);
+      EXPECT_EQ(packed.bytes[1] & 0x01u, 0u); /* bit 8: FP16 compare src0 */
+      EXPECT_EQ(packed.bytes[3] & 0x01u, 0u); /* bit 24: FP16 compare src1 */
+      EXPECT_NE(packed.bytes[2] & 0x02u, 0u); /* bit 17: 32-bit select dst/arms */
+   }
+
+   /* 6. Physical validator rejects overwriting an implicit TEXTURE_GRAD word
+    *    (cr4) between sample issue and its completion WAIT. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, NULL, "r3a_grad_implicit_clobber");
+      agx_apple9_vir_program p;
+      agx_apple9_vir_init(&p);
+      uint32_t g = agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_IMM,
+                                       AGX_APPLE9_ENC_MOV_IMM32, NULL, 0, 0x3f000000);
+      uint32_t gsrcs[6] = {g, g, g, g, g, g};
+      uint32_t tex = a9_emit_tex_grad(&p, gsrcs, 0, 0, 0, false, false);
+      ASSERT_NE(tex, AGX_APPLE9_VREG_INVALID);
+      ASSERT_TRUE(agx_apple9_vir_emit_device_store(&p, 0, g, &tex, 1, 32));
+      ASSERT_TRUE(agx_apple9_allocate_shared(&p, b.shader, &reason)) << (reason ?: "");
+      ASSERT_TRUE(agx_apple9_validate_vir_allocation(&p, &reason)) << (reason ?: "");
+
+      /* Insert an illegal PUB_MOV clobbering cr(base + 4) right after TEXTURE_GRAD,
+       * before its completion WAIT / consumer. */
+      agx_apple9_vir_instr *sample = nullptr;
+      agx_apple9_vir_instr *src_def = nullptr;
+      agx_apple9_foreach_instr_global(&p, _b, ins) {
+         if (ins->op == AGX_APPLE9_VIR_PUB_MOV && !src_def)
+            src_def = ins;
+         if (ins->op == AGX_APPLE9_VIR_TEXTURE_SAMPLE) {
+            sample = ins;
+            break;
+         }
+      }
+      ASSERT_NE(sample, nullptr);
+      ASSERT_NE(src_def, nullptr);
+      unsigned clobber_cr = p.phys[sample->src[0]] + 4u;
+      uint32_t clobber_vreg = AGX_APPLE9_VREG_INVALID;
+      agx_apple9_foreach_instr_global(&p, _b, ins) {
+         if (ins->op == AGX_APPLE9_VIR_PUB_MOV && p.phys[ins->dest] == clobber_cr) {
+            clobber_vreg = ins->dest;
+            break;
+         }
+      }
+      ASSERT_NE(clobber_vreg, AGX_APPLE9_VREG_INVALID);
+      agx_apple9_vir_instr clobber = {};
+      clobber.op = AGX_APPLE9_VIR_PUB_MOV;
+      clobber.encoding = AGX_APPLE9_ENC_PUB_MOV;
+      clobber.dest = clobber_vreg;
+      clobber.dest_components = 1;
+      clobber.nr_srcs = 1;
+      clobber.src[0] = src_def->src[0];
+      clobber.live_after_mask = 1u;
+      ASSERT_NE(agx_apple9_vir_insert_before(&p, agx_apple9_instr_next(sample), &clobber),
+                nullptr);
+      p.dependencies_finalized = true;
+      reason = nullptr;
+      EXPECT_FALSE(agx_apple9_validate_vir_allocation(&p, &reason));
+      EXPECT_STREQ(reason ? reason : "",
+                   "Apple9 publication slots overlap or exceed the encoding");
+      agx_apple9_vir_finish(&p);
+      ralloc_free(b.shader);
+   }
+
+   /* 7. Companion TILE_FENCE validator rejects a preceding BLOCK_IMAGE_STORE
+    *    whose producer_scoreboard_slot is not SLOT_1. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, NULL, "r3a_bad_block_store_slot");
+      agx_apple9_vir_program p;
+      agx_apple9_vir_init(&p);
+      uint32_t c = agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_IMM,
+                                       AGX_APPLE9_ENC_MOV_IMM32, NULL, 0, 0);
+      uint32_t coords[3] = {c, c, c};
+      ASSERT_TRUE(agx_apple9_vir_emit_block_image_store(
+         &p, coords, 0, 0, false, false, false));
+      ASSERT_TRUE(agx_apple9_allocate_shared(&p, b.shader, &reason)) << (reason ?: "");
+      ASSERT_TRUE(agx_apple9_validate_vir_allocation(&p, &reason)) << (reason ?: "");
+      agx_apple9_foreach_instr_global(&p, _b, ins) {
+         if (ins->op == AGX_APPLE9_VIR_BLOCK_IMAGE_STORE)
+            ins->producer_scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_NONE;
+      }
+      reason = nullptr;
+      EXPECT_FALSE(agx_apple9_validate_vir_allocation(&p, &reason));
+      EXPECT_STREQ(reason ? reason : "",
+                   "Apple9 tile fence wait requires a preceding block image store on slot 1");
+      agx_apple9_vir_finish(&p);
+      ralloc_free(b.shader);
    }
 }
 

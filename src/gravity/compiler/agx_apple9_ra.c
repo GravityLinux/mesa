@@ -305,7 +305,7 @@ apple9_can_fold_wait(const struct agx_apple9_vir_instr *ins,
        AGX_APPLE9_DEPENDENCY_NONE)
       return false;
    if (ins->op == AGX_APPLE9_VIR_TILE_FENCE)
-      return ins->immediate == 0x300 &&
+      return ins->block_store_fence && ins->immediate == 0x300 &&
              producer->op == AGX_APPLE9_VIR_BLOCK_IMAGE_STORE;
    if (producer->op == AGX_APPLE9_VIR_SPILL_STORE)
       return true;
@@ -406,7 +406,8 @@ apple9_completion_barrier(const struct agx_apple9_vir_instr *ins, bool drain)
 {
    if (ins->op == AGX_APPLE9_VIR_ABI_RETURN)
       return true;
-   if (ins->op == AGX_APPLE9_VIR_TILE_FENCE && ins->immediate == 0x300)
+   if (ins->op == AGX_APPLE9_VIR_TILE_FENCE && ins->block_store_fence &&
+       ins->immediate == 0x300)
       return false;
    if (apple9_after_logical_end(ins))
       return drain || apple9_loop_control(ins);
@@ -426,7 +427,8 @@ apple9_resource_hazard(const struct agx_apple9_vir_instr *ins,
    if (producer->op == AGX_APPLE9_VIR_MESH_CONTROL &&
        ins->op == AGX_APPLE9_VIR_MESH_SUBMIT_CHANNEL)
       return true;
-   if (ins->op == AGX_APPLE9_VIR_TILE_FENCE && ins->immediate == 0x300)
+   if (ins->op == AGX_APPLE9_VIR_TILE_FENCE && ins->block_store_fence &&
+       ins->immediate == 0x300)
       return producer->op == AGX_APPLE9_VIR_BLOCK_IMAGE_STORE;
    /* Block-image stores and image-write parameter tuples publish on slot 1,
     * and image writes wait on slot 1 for their parameters. */
@@ -979,6 +981,8 @@ bool
 agx_apple9_schedule_physical(struct agx_apple9_vir_program *program,
                              const char **reason)
 {
+   if (reason)
+      *reason = NULL;
    if (!program->blocks || !program->last_block ||
        program->instruction_count == 0) {
       program->physical = true;

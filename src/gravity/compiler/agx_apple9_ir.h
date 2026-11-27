@@ -689,6 +689,9 @@ struct agx_apple9_vir_instr {
    /* Parameter publication export (expanded from TEXTURE_COORDS): synchronous
     * and never allocates a dynamic scoreboard slot or folds waits. */
    bool param_export;
+   /* Companion TILE_FENCE(0x300) emitted by BLOCK_IMAGE_STORE; folds slot 1
+    * from the store without weakening ordinary fragment tile-release fences. */
+   bool block_store_fence;
 
    /* Transient pass-local instruction index (assigned on demand by passes that
     * need dense per-instruction integer IDs; never maintained across edits). */

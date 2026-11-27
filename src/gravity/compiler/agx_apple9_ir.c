@@ -1394,9 +1394,12 @@ agx_apple9_vir_emit_block_image_store(
    store->texture_dimension = array ? 2 : 0;
    store->texture_multisampled = multisampled;
    store->block_store_sample_zero = sample_zero;
-   if (!a9_emit_raw(program, AGX_APPLE9_VIR_TILE_FENCE,
-                    AGX_APPLE9_ENC_TILE_FENCE, 0, NULL, 0, 0x300))
+   struct agx_apple9_vir_instr *fence =
+      a9_emit_raw(program, AGX_APPLE9_VIR_TILE_FENCE, AGX_APPLE9_ENC_TILE_FENCE,
+                  0, NULL, 0, 0x300);
+   if (!fence)
       return false;
+   fence->block_store_fence = true;
    return true;
 }
 
@@ -4275,6 +4278,9 @@ pack_select(const struct agx_apple9_vir_instr *instruction, const uint8_t *phys,
    if (half) {
       if (instruction->src_abs_mask || instruction->src_neg_mask)
          return false;
+      /* HALF_COMPARE_SELECT narrows only the FP16 compare inputs (bits 8 & 24);
+       * bit 17 stays 1 because isel emits it for 32-bit bcsel arms and 32-bit
+       * 0/1 Boolean materializations from FP16 comparisons. */
       set_bits(bytes, 8, 1, 0);
       set_bits(bytes, 24, 1, 0);
    }
@@ -5157,7 +5163,26 @@ agx_apple9_expand_pseudos(struct agx_apple9_vir_program *program,
                      *reason = "Apple9 texture coords tuple has an invalid contract";
                   return false;
                }
+               for (unsigned s = 0; s < 3; ++s) {
+                  if (ins->src[s] == AGX_APPLE9_VREG_INVALID ||
+                      ins->src[s] >= program->value_count ||
+                      phys[ins->src[s]] >= AGX_APPLE9_GPR_COUNT) {
+                     if (reason)
+                        *reason = "Apple9 texture coords source is invalid";
+                     return false;
+                  }
+               }
                for (unsigned c = 0; c < 2; ++c) {
+                  bool dup_coord = c == 0 &&
+                     (ins->src[0] == ins->src[1] ||
+                      phys[ins->src[0]] == phys[ins->src[1]]);
+                  bool dup_scale = ins->src[c] == ins->src[2] ||
+                     phys[ins->src[c]] == phys[ins->src[2]];
+                  bool keep_c = ((ins->live_after_mask >> c) & 1u) ||
+                     dup_coord || (c == 0 && dup_scale) ||
+                     (c == 1 && dup_scale && (ins->live_after_mask & 4u));
+                  bool keep_scale = (c == 0) || (ins->live_after_mask & 4u) ||
+                     (dup_scale && ((ins->live_after_mask >> c) & 1u));
                   struct agx_apple9_vir_instr mul = {
                      .op = AGX_APPLE9_VIR_FMUL,
                      .encoding = AGX_APPLE9_ENC_FLOAT2_EXPORT,
@@ -5165,9 +5190,8 @@ agx_apple9_expand_pseudos(struct agx_apple9_vir_program *program,
                      .dest_components = 1,
                      .nr_srcs = 2,
                      .src = {ins->src[c], ins->src[2]},
-                     .live_after_mask =
-                        ((ins->live_after_mask >> c) & 1u) |
-                        ((c == 0 || (ins->live_after_mask & 4u)) ? 2u : 0u),
+                     .live_after_mask = (uint16_t)((keep_c ? 1u : 0u) |
+                                                   (keep_scale ? 2u : 0u)),
                      .param_export = true,
                      .scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_NONE,
                      .producer_scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_NONE,
@@ -5282,6 +5306,9 @@ agx_apple9_pack_vir_instruction(const struct agx_apple9_vir_instr *instruction,
       *reason = NULL;
 
    if (!instruction || !packed)
+      return false;
+   if (!phys && (instruction->dest != AGX_APPLE9_VREG_INVALID ||
+                 instruction->nr_srcs))
       return false;
 
    const struct agx_apple9_vir_opcode_info *info =
