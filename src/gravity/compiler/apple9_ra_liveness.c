@@ -61,9 +61,7 @@ apple9_ra_after_logical_end(const struct agx_apple9_vir_instr *ins)
 bool
 apple9_ra_is_publication_instr(const struct agx_apple9_vir_instr *ins)
 {
-   return ins->encoding == AGX_APPLE9_ENC_FLOAT2_EXPORT ||
-          ins->encoding == AGX_APPLE9_ENC_LOGIC_EXPORT ||
-          ins->op == AGX_APPLE9_VIR_PUBLICATION_TUPLE;
+   return ins->dest_is_pub || ins->op == AGX_APPLE9_VIR_PUBLICATION_TUPLE;
 }
 
 bool

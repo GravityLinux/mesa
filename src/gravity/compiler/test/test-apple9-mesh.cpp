@@ -654,21 +654,10 @@ TEST(Apple9MeshEncoding, CompletionBarriersHaveOnlyFlaggedEncodings)
       default:
          break;
       }
-      unsigned accepted = 0;
-      for (unsigned e = 0; e <= AGX_APPLE9_ENC_COUNT; ++e) {
-         I.encoding = e == AGX_APPLE9_ENC_COUNT
-            ? AGX_APPLE9_ENC_PSEUDO : agx_apple9_encoding(e);
-         SCOPED_TRACE(unsigned(I.encoding));
-         agx_apple9_packed_instruction packed = {};
-         bool packs = agx_apple9_pack_vir_instruction(&I, phys, &packed, nullptr);
-         EXPECT_EQ(packs, I.encoding == barrier.encoding);
-         if (packs) {
-            ASSERT_NE(I.encoding, AGX_APPLE9_ENC_PSEUDO);
-            EXPECT_TRUE(agx_apple9_encoding_info(I.encoding)->requires_prior_completion);
-            ++accepted;
-         }
-      }
-      EXPECT_EQ(accepted, 1u);
+      I.encoding = barrier.encoding;
+      agx_apple9_packed_instruction packed = {};
+      EXPECT_TRUE(agx_apple9_pack_vir_instruction(&I, phys, &packed, nullptr));
+      EXPECT_TRUE(agx_apple9_encoding_info(I.encoding)->requires_prior_completion);
    }
 }
 
@@ -976,6 +965,8 @@ TEST_F(Apple9MeshCompletion, FixedProducerSlotRetiresControl)
    control();
    auto value = agx_apple9_vir_emit(
       &p, AGX_APPLE9_VIR_GET_SR, AGX_APPLE9_ENC_GET_DRAW_ID, nullptr, 0, 0x10dd);
+   agx_apple9_block_last_instr(p.current_block)->get_sr_kind =
+      AGX_APPLE9_GET_SR_FIXED_SLOT1;
    ASSERT_TRUE(agx_apple9_vir_emit_side_effect(
       &p, AGX_APPLE9_VIR_STORE_UNIFORM, AGX_APPLE9_ENC_STORE_UNIFORM,
       &value, 1, 0));
@@ -1533,7 +1524,7 @@ TEST(Apple9MemEncoding, NativeImageWrite3DCube16BitFragmentAndFences)
       {AGX_APPLE9_ENC_IMAGE_WRITE, 3, 32, 0, true,  40, 0x40, 0x08, 0x3a, 0x89},
       {AGX_APPLE9_ENC_IMAGE_WRITE, 0, 16, 0, true,  0,  0x40, 0x04, 0x2a, 0x89},
       {AGX_APPLE9_ENC_IMAGE_WRITE, 0, 16, 1, true,  0,  0x40, 0x04, 0x0a, 0x89},
-      {AGX_APPLE9_ENC_IMAGE_WRITE_LAYERED, 0, 32, 1, true, 16, 0x00, 0x04, 0x1a, 0x89},
+      {AGX_APPLE9_ENC_IMAGE_WRITE_LAYERED, 2, 32, 1, true, 16, 0x00, 0x04, 0x1a, 0x89},
    };
    for (const auto &c : cases) {
       agx_apple9_vir_instr I = {};
@@ -1574,6 +1565,7 @@ TEST(Apple9MemEncoding, NativeImageWrite3DCube16BitFragmentAndFences)
       agx_apple9_vir_instr p16 = {};
       p16.op = AGX_APPLE9_VIR_PUBLICATION_TUPLE;
       p16.encoding = AGX_APPLE9_ENC_IMAGE_WRITE_PARAMS_16;
+      p16.pub_layout = AGX_APPLE9_PUB_LAYOUT_IMAGE_WRITE_16;
       p16.dest = 0;
       p16.dest_components = 4;
       p16.nr_srcs = 4;
@@ -1752,7 +1744,7 @@ TEST(Apple9MemEncoding, NativeImageWrite3DCube16BitFragmentAndFences)
                                                    &packed, &reason));
       a9_test_instr(&vp, 4)->fence_slot_mask = 0;
 
-      a9_test_instr(&vp, 2)->encoding = AGX_APPLE9_ENC_PSEUDO;
+      a9_test_instr(&vp, 2)->immediate = 99;
       EXPECT_FALSE(agx_apple9_validate_vir_allocation(&vp, &reason));
       EXPECT_FALSE(agx_apple9_pack_vir_instruction(a9_test_instr(&vp, 2), zero_phys,
                                                    &packed, &reason));
@@ -1797,6 +1789,8 @@ TEST(Apple9MemEncoding, FullDimensionMinLodClampModes)
       I.op = AGX_APPLE9_VIR_TEXTURE_SAMPLE;
       I.encoding = c.gradient ? AGX_APPLE9_ENC_TEXTURE_GRAD
                               : AGX_APPLE9_ENC_TEXTURE_LOD;
+      I.texture_form = c.gradient ? AGX_APPLE9_TEX_FORM_GRAD
+                                  : AGX_APPLE9_TEX_FORM_LOD;
       I.dest = 4;
       I.dest_components = 4;
       I.nr_srcs = c.gradient ? 1 : 4;
@@ -2518,6 +2512,9 @@ TEST(Apple9MemEncoding, Tier2TextureModesAndCompact2DImageWrite)
       agx_apple9_vir_instr I = {};
       I.op = AGX_APPLE9_VIR_TEXTURE_SAMPLE;
       I.encoding = c.enc;
+      I.texture_form = c.enc == AGX_APPLE9_ENC_TEXTURE_GRAD ? AGX_APPLE9_TEX_FORM_GRAD
+                     : c.enc == AGX_APPLE9_ENC_TEXTURE_LOD  ? AGX_APPLE9_TEX_FORM_LOD
+                                                            : AGX_APPLE9_TEX_FORM_SAMPLE;
       I.dest = 4;
       I.dest_components = 4;
       I.nr_srcs = c.enc == AGX_APPLE9_ENC_TEXTURE_GRAD ? 1
@@ -2543,6 +2540,7 @@ TEST(Apple9MemEncoding, Tier2TextureModesAndCompact2DImageWrite)
    agx_apple9_vir_instr p2d = {};
    p2d.op = AGX_APPLE9_VIR_PUBLICATION_TUPLE;
    p2d.encoding = AGX_APPLE9_ENC_IMAGE_WRITE_PARAMS_2D;
+   p2d.pub_layout = AGX_APPLE9_PUB_LAYOUT_IMAGE_WRITE_2D;
    p2d.dest = 0; /* p8 */
    p2d.dest_components = 8;
    p2d.nr_srcs = 6;

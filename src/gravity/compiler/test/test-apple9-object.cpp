@@ -136,6 +136,9 @@ emit_test_leaf(agx_apple9_vir_program *p, unsigned tag)
       return false;
    uint32_t lane = agx_apple9_vir_emit(p, AGX_APPLE9_VIR_GET_SR,
       AGX_APPLE9_ENC_GET_SR_ZEXT16, nullptr, 0, 0xa7);
+   if (lane != AGX_APPLE9_VREG_INVALID)
+      agx_apple9_block_last_instr(p->current_block)->get_sr_kind =
+         AGX_APPLE9_GET_SR_ZEXT16;
    uint32_t value = agx_apple9_vir_emit(p, AGX_APPLE9_VIR_IMM,
       AGX_APPLE9_ENC_MOV_IMM32, nullptr, 0, 0x9000 + tag);
    uint32_t sources[] = {lane, value};

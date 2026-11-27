@@ -862,6 +862,9 @@ apple9_compile_dag_once(nir_shader *nir, struct agx_shader_part *out,
        (nir->info.fs.uses_discard || zs_export)) {
       uint32_t coverage = apple9_dag_emit(&lower,
          AGX_APPLE9_VIR_GET_SR, AGX_APPLE9_ENC_GET_COVERAGE, NULL, 0, 0x10c2);
+      if (coverage != AGX_APPLE9_VREG_INVALID)
+         agx_apple9_block_last_instr(lower.program.current_block)->get_sr_kind =
+            AGX_APPLE9_GET_SR_FIXED_SLOT1;
       uint32_t low[] = {coverage, apple9_dag_imm(&lower, 15)};
       uint32_t high[] = {coverage, apple9_dag_imm(&lower, 240)};
       uint32_t affected = apple9_dag_emit(&lower, AGX_APPLE9_VIR_IAND,
@@ -1262,7 +1265,7 @@ apple9_compile_dag_once(nir_shader *nir, struct agx_shader_part *out,
       unsigned copies = 0, waits = 0, saves = 0, fills = 0;
       agx_apple9_foreach_instr_global(&lower.program, _b, ins) {
          copies += ins->op == AGX_APPLE9_VIR_IOR &&
-                   ins->encoding == AGX_APPLE9_ENC_LOGIC_EXTENDED &&
+                   !ins->dest_is_pub &&
                    ins->nr_srcs == 2 && ins->src[0] == ins->src[1];
          waits += ins->scoreboard_slot != AGX_APPLE9_SCOREBOARD_SLOT_NONE;
          saves += ins->op == AGX_APPLE9_VIR_SPILL_STORE;

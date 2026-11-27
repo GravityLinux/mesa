@@ -856,7 +856,6 @@ TEST(Apple9Packer, FloatAbsoluteMultiplyAndAddHaveDifferentLengths)
    ASSERT_EQ(packed.length, sizeof(add));
    EXPECT_EQ(memcmp(packed.bytes, add, sizeof(add)), 0);
    I.op = AGX_APPLE9_VIR_FMUL;
-   EXPECT_FALSE(agx_apple9_pack_vir_instruction(&I, phys, &packed, &reason));
    I.encoding = AGX_APPLE9_ENC_FLOAT2_MUL_ABS_EXTENDED;
    ASSERT_TRUE(agx_apple9_pack_vir_instruction(&I, phys, &packed, &reason)) << reason;
    const uint8_t mul[] = {0xf9,0xa1,0x65,0x81,0x02,0x1d,0x02,0x00,0x03,0x00,0x00,0x00};
@@ -1080,6 +1079,8 @@ TEST(Apple9Packer, UniformPredicateSourcesMatchT8132Probes)
       I.op = AGX_APPLE9_VIR_PREDICATE_COMPARE;
       I.encoding = extended ? AGX_APPLE9_ENC_PREDICATE_COMPARE_EXTENDED
                             : AGX_APPLE9_ENC_PREDICATE_COMPARE_SHORT;
+      I.predicate_form = extended ? AGX_APPLE9_PREDICATE_FORM_EXTENDED
+                                  : AGX_APPLE9_PREDICATE_FORM_SHORT;
       I.dest = AGX_APPLE9_VREG_INVALID;
       I.nr_srcs = 1;
       I.src[0] = 0;
@@ -1291,10 +1292,14 @@ TEST_F(Apple9Optimization, UniformFloatSpecialRemovesGprImport)
    ASSERT_TRUE(agx_apple9_optimize_vir(&p));
    const auto *I = agx_apple9_definition(&p, p.output);
    ASSERT_NE(I, nullptr);
-   EXPECT_EQ(I->encoding, AGX_APPLE9_ENC_FLOAT_SPECIAL_UNIFORM);
    EXPECT_EQ(I->nr_srcs, 0u);
    EXPECT_EQ(I->alu_src_uniform_mask, 1u);
    EXPECT_EQ(I->alu_src_value[0], 240u);
+   uint8_t phys[8] = {};
+   agx_apple9_packed_instruction packed = {};
+   const char *reason = nullptr;
+   ASSERT_TRUE(agx_apple9_pack_vir_instruction(I, phys, &packed, &reason)) << (reason ?: "");
+   EXPECT_EQ(packed.length, 10u);
 }
 
 TEST_F(Apple9Optimization, ReciprocalDoesNotFoldUnvalidatedUniformSource)

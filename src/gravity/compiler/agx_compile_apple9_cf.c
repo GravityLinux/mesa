@@ -240,6 +240,8 @@ apple9_emit_jump(struct apple9_dag_lower *lower, nir_block *block,
       lower->reason = "out of memory emitting an Apple9 unconditional break predicate";
       return false;
    }
+   agx_apple9_block_last_instr(lower->program.current_block)->predicate_form =
+      AGX_APPLE9_PREDICATE_FORM_LOOP;
 
    const bool ok = agx_apple9_vir_emit_side_effect(
       &lower->program, AGX_APPLE9_VIR_BREAK_MASK_UNWIND,
@@ -259,7 +261,9 @@ apple9_emit_jump(struct apple9_dag_lower *lower, nir_block *block,
 
 struct apple9_predicate_plan {
    enum agx_apple9_encoding encoding;
+   enum agx_apple9_predicate_form form;
    uint32_t immediate;
+   bool half_op;
    bool invert_push;
 };
 
@@ -271,6 +275,7 @@ apple9_predicate_condition(const struct apple9_compare *compare,
    if (compare->domain == APPLE9_COMPARE_FLOAT &&
        compare->relation == APPLE9_COMPARE_LESS) {
       plan->encoding = AGX_APPLE9_ENC_PREDICATE_COMPARE_SHORT;
+      plan->form = AGX_APPLE9_PREDICATE_FORM_SHORT;
       plan->immediate = AGX_APPLE9_PREDICATE_FLT;
       return true;
    } else if (compare->domain == APPLE9_COMPARE_FLOAT &&
@@ -278,51 +283,60 @@ apple9_predicate_condition(const struct apple9_compare *compare,
       /* Native Metal uses this double-inverted extended sequence.  Unlike
        * !(a < b), it preserves IEEE unordered/NaN behavior. */
       plan->encoding = AGX_APPLE9_ENC_PREDICATE_COMPARE_EXTENDED;
-      plan->immediate =
-         AGX_APPLE9_PREDICATE_EXT_FGE_SEQUENCE | AGX_APPLE9_PREDICATE_INVERT;
+      plan->form = AGX_APPLE9_PREDICATE_FORM_EXTENDED;
+      plan->immediate = AGX_APPLE9_PREDICATE_EXT_FGE_SEQUENCE |
+                        AGX_APPLE9_PREDICATE_INVERT;
       plan->invert_push = true;
       return true;
    } else if (compare->domain == APPLE9_COMPARE_UNSIGNED &&
               compare->relation == APPLE9_COMPARE_LESS) {
       plan->encoding = AGX_APPLE9_ENC_PREDICATE_COMPARE_SHORT;
+      plan->form = AGX_APPLE9_PREDICATE_FORM_SHORT;
       plan->immediate = AGX_APPLE9_PREDICATE_ULT;
       return true;
    } else if (compare->domain == APPLE9_COMPARE_UNSIGNED &&
               compare->relation == APPLE9_COMPARE_GREATER_EQUAL) {
       plan->encoding = AGX_APPLE9_ENC_PREDICATE_COMPARE_SHORT;
+      plan->form = AGX_APPLE9_PREDICATE_FORM_SHORT;
       plan->immediate = AGX_APPLE9_PREDICATE_ULT;
       plan->invert_push = true;
       return true;
    } else if (compare->domain == APPLE9_COMPARE_SIGNED &&
               compare->relation == APPLE9_COMPARE_LESS) {
       plan->encoding = AGX_APPLE9_ENC_PREDICATE_COMPARE_SHORT;
+      plan->form = AGX_APPLE9_PREDICATE_FORM_SHORT;
       plan->immediate = AGX_APPLE9_PREDICATE_ILT;
       return true;
    } else if (compare->domain == APPLE9_COMPARE_SIGNED &&
               compare->relation == APPLE9_COMPARE_GREATER_EQUAL) {
       plan->encoding = AGX_APPLE9_ENC_PREDICATE_COMPARE_SHORT;
+      plan->form = AGX_APPLE9_PREDICATE_FORM_SHORT;
       plan->immediate = AGX_APPLE9_PREDICATE_ILT;
       plan->invert_push = true;
       return true;
    } else if (compare->domain == APPLE9_COMPARE_FLOAT &&
               compare->relation == APPLE9_COMPARE_EQUAL) {
       plan->encoding = AGX_APPLE9_ENC_PREDICATE_COMPARE_EXTENDED;
+      plan->form = AGX_APPLE9_PREDICATE_FORM_EXTENDED;
       plan->immediate = AGX_APPLE9_PREDICATE_EXT_FEQ;
       return true;
    } else if (compare->domain == APPLE9_COMPARE_FLOAT &&
               compare->relation == APPLE9_COMPARE_NOT_EQUAL) {
       plan->encoding = AGX_APPLE9_ENC_PREDICATE_COMPARE_EXTENDED;
+      plan->form = AGX_APPLE9_PREDICATE_FORM_EXTENDED;
       plan->immediate = AGX_APPLE9_PREDICATE_EXT_FEQ;
       plan->invert_push = true;
       return true;
    } else if (compare->domain == APPLE9_COMPARE_INTEGER &&
               compare->relation == APPLE9_COMPARE_EQUAL) {
       plan->encoding = AGX_APPLE9_ENC_PREDICATE_COMPARE_EXTENDED;
+      plan->form = AGX_APPLE9_PREDICATE_FORM_EXTENDED;
       plan->immediate = AGX_APPLE9_PREDICATE_EXT_IEQ;
       return true;
    } else if (compare->domain == APPLE9_COMPARE_INTEGER &&
               compare->relation == APPLE9_COMPARE_NOT_EQUAL) {
       plan->encoding = AGX_APPLE9_ENC_PREDICATE_COMPARE_EXTENDED;
+      plan->form = AGX_APPLE9_PREDICATE_FORM_EXTENDED;
       plan->immediate = AGX_APPLE9_PREDICATE_EXT_IEQ;
       plan->invert_push = true;
       return true;
@@ -347,9 +361,10 @@ apple9_emit_condition_predicate(struct apple9_dag_lower *lower,
       sources[1] = apple9_lower_dag_source(lower, predicate, 1);
       if (compare.domain == APPLE9_COMPARE_FLOAT &&
           nir_scalar_chase_alu_src(predicate, 0).def->bit_size == 16) {
-         plan.encoding = plan.encoding == AGX_APPLE9_ENC_PREDICATE_COMPARE_SHORT
-            ? AGX_APPLE9_ENC_HALF_PREDICATE_SHORT
-            : AGX_APPLE9_ENC_HALF_PREDICATE_EXTENDED;
+         plan.half_op = true;
+         plan.encoding = plan.form == AGX_APPLE9_PREDICATE_FORM_EXTENDED
+            ? AGX_APPLE9_ENC_HALF_PREDICATE_EXTENDED
+            : AGX_APPLE9_ENC_HALF_PREDICATE_SHORT;
       }
    } else {
       /* Metal materializes arbitrary pure Boolean expressions to a 0/1 GPR,
@@ -358,6 +373,7 @@ apple9_emit_condition_predicate(struct apple9_dag_lower *lower,
       sources[1] = apple9_dag_zero(lower);
       plan = (struct apple9_predicate_plan){
          .encoding = AGX_APPLE9_ENC_PREDICATE_COMPARE_EXTENDED,
+         .form = AGX_APPLE9_PREDICATE_FORM_EXTENDED,
          .immediate = AGX_APPLE9_PREDICATE_EXT_IEQ,
          .invert_push = true,
       };
@@ -376,6 +392,10 @@ apple9_emit_condition_predicate(struct apple9_dag_lower *lower,
       lower->reason = "out of memory emitting an Apple9 predicate comparison";
       return false;
    }
+   struct agx_apple9_vir_instr *pred_ins =
+      agx_apple9_block_last_instr(lower->program.current_block);
+   pred_ins->predicate_form = plan.form;
+   pred_ins->half_op = plan.half_op;
    *invert_push = plan.invert_push;
    return true;
 }

@@ -963,16 +963,16 @@ TEST(Apple9SharedRa, TypedSharedPrivateDeviceU16AndAsyncGetSrAllocateAndPack)
    unsigned get_sr_slots = 0, get_sr_count = 0, get_sr_compact = 0;
    for (unsigned i = 0; i < p.instruction_count; ++i) {
       const auto *I = a9_test_instr(&p, i);
+      agx_apple9_packed_instruction packed;
+      ASSERT_TRUE(agx_apple9_pack_vir_instruction(I, p.phys, &packed, &reason))
+         << (reason ?: "");
       if (I->op == AGX_APPLE9_VIR_GET_SR) {
          ASSERT_GE(I->producer_scoreboard_slot, 1u);
          ASSERT_LE(I->producer_scoreboard_slot, 6u);
          get_sr_slots |= BITFIELD_BIT(I->producer_scoreboard_slot - 1);
-         get_sr_compact += I->encoding == AGX_APPLE9_ENC_GET_SR;
+         get_sr_compact += packed.length == 4u;
          ++get_sr_count;
       }
-      agx_apple9_packed_instruction packed;
-      ASSERT_TRUE(agx_apple9_pack_vir_instruction(I, p.phys, &packed, &reason))
-         << (reason ?: "");
    }
    EXPECT_EQ(get_sr_count, 6u);
    EXPECT_EQ(get_sr_compact, 6u);
@@ -1885,6 +1885,7 @@ TEST(Apple9SharedRa, PublicationTupleSingleConsumerAndLateHandoffPlacement)
                                              AGX_APPLE9_ENC_LOGIC_EXPORT,
                                              publish, 2, 0);
       ASSERT_NE(cov_ctl, AGX_APPLE9_VREG_INVALID);
+      agx_apple9_block_last_instr(p.current_block)->dest_is_pub = true;
       ASSERT_TRUE(agx_apple9_vir_emit_side_effect(
          &p, AGX_APPLE9_VIR_COVERAGE, AGX_APPLE9_ENC_COVERAGE, &cov_ctl, 1, 0));
       for (unsigned t = 1; t <= 63; ++t) {

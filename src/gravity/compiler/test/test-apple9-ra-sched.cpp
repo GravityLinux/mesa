@@ -1519,9 +1519,11 @@ TEST(Apple9RaSched, UnifiedOperandGroupsAndLatencyTable)
    EXPECT_EQ(apple9_ra_exec_pipe(&ins), APPLE9_RA_PIPE_SHIFT);
 
    ins.encoding = AGX_APPLE9_ENC_GET_SR_EXTENDED;
+   ins.get_sr_kind = AGX_APPLE9_GET_SR_ASYNC;
    ins.op = AGX_APPLE9_VIR_GET_SR;
    EXPECT_EQ(apple9_ra_dependency_delay(&ins), 5u);
    ins.encoding = AGX_APPLE9_ENC_GET_SR_ZEXT16;
+   ins.get_sr_kind = AGX_APPLE9_GET_SR_ZEXT16;
    EXPECT_EQ(apple9_ra_dependency_delay(&ins), 2u);
 
    ins.encoding = AGX_APPLE9_ENC_PREDICATE_COMPARE_SHORT;

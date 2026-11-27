@@ -193,6 +193,7 @@ enum agx_apple9_vir_opcode {
    AGX_APPLE9_VIR_SHARED_LOAD,
    AGX_APPLE9_VIR_SHARED_ATOMIC,
    AGX_APPLE9_VIR_SHARED_STORE,
+   AGX_APPLE9_VIR_LOCAL_STORE,
    AGX_APPLE9_VIR_PRIVATE_LOAD,
    AGX_APPLE9_VIR_PRIVATE_STORE,
    AGX_APPLE9_VIR_SPILL_STORE,
@@ -241,6 +242,56 @@ enum agx_apple9_half_conv_flags {
    AGX_APPLE9_HALF_CONV_SRC_HI = 1u << 3,
 };
 
+enum agx_apple9_pub_layout {
+   AGX_APPLE9_PUB_LAYOUT_NONE = 0,
+   AGX_APPLE9_PUB_LAYOUT_SINGLE,
+   AGX_APPLE9_PUB_LAYOUT_PAIR,
+   AGX_APPLE9_PUB_LAYOUT_BLOCK_STORE,
+   AGX_APPLE9_PUB_LAYOUT_BLOCK_STORE_EXTENDED,
+   AGX_APPLE9_PUB_LAYOUT_IMAGE_WRITE,
+   AGX_APPLE9_PUB_LAYOUT_IMAGE_WRITE_16,
+   AGX_APPLE9_PUB_LAYOUT_IMAGE_WRITE_2D,
+   AGX_APPLE9_PUB_LAYOUT_TEXTURE_COORDS,
+   AGX_APPLE9_PUB_LAYOUT_TEXTURE_COORDS_MOV,
+   AGX_APPLE9_PUB_LAYOUT_TEXTURE_LOD,
+   AGX_APPLE9_PUB_LAYOUT_TEXTURE_VOLUME,
+   AGX_APPLE9_PUB_LAYOUT_TEXTURE_GRAD,
+   AGX_APPLE9_PUB_LAYOUT_TEXTURE_GRAD_ARRAY,
+   AGX_APPLE9_PUB_LAYOUT_TEXTURE_GRAD_VOLUME,
+   AGX_APPLE9_PUB_LAYOUT_TEXTURE_GRAD_VOLUME_MIN_LOD,
+   AGX_APPLE9_PUB_LAYOUT_COUNT,
+};
+
+struct agx_apple9_pub_layout_info {
+   uint8_t count;
+   uint8_t comps;
+   uint8_t max_base;
+   uint8_t align;
+   uint8_t skip_at;
+   uint8_t skip_len;
+   uint8_t compact_bound;
+   bool slot1_hazard;
+   bool is_tex;
+   bool rotate;
+};
+
+const struct agx_apple9_pub_layout_info *
+agx_apple9_pub_layout_info(enum agx_apple9_pub_layout layout);
+
+enum agx_apple9_texture_form {
+   AGX_APPLE9_TEX_FORM_SAMPLE = 0,
+   AGX_APPLE9_TEX_FORM_LOD = 1,
+   AGX_APPLE9_TEX_FORM_GRAD = 2,
+};
+
+enum agx_apple9_get_sr_kind {
+   AGX_APPLE9_GET_SR_SYNC = 0,
+   AGX_APPLE9_GET_SR_ASYNC = 1,
+   AGX_APPLE9_GET_SR_FIXED_SLOT1 = 2,
+   AGX_APPLE9_GET_SR_ZEXT16 = 3,
+   AGX_APPLE9_GET_SR_16 = 4,
+};
+
 enum agx_apple9_pub_mov_flags {
    AGX_APPLE9_PUB_MOV_NORMAL          = 0u,
    AGX_APPLE9_PUB_MOV_PAIR_LANE_MAJOR = 1u,
@@ -287,6 +338,7 @@ enum agx_apple9_vir_prop {
    AGX_APPLE9_VIR_PROP_FP16_HALF_SRC        = 1u << 10,
    AGX_APPLE9_VIR_PROP_INT_HALF_SRC         = 1u << 11,
    AGX_APPLE9_VIR_PROP_NO_DEST              = 1u << 12,
+   AGX_APPLE9_VIR_PROP_HALF_OP              = 1u << 13,
 };
 
 #define AGX_APPLE9_VIR_ARITY_VARIABLE 0xffu
@@ -418,6 +470,12 @@ enum agx_apple9_predicate_extended_condition {
 #define AGX_APPLE9_PREDICATE_BANK_COUNT 6u
 #define AGX_APPLE9_PREDICATE_INVERT     (1u << 8)
 #define AGX_APPLE9_PREDICATE_BANK_SHIFT 16
+
+enum agx_apple9_predicate_form {
+   AGX_APPLE9_PREDICATE_FORM_SHORT = 0,
+   AGX_APPLE9_PREDICATE_FORM_EXTENDED,
+   AGX_APPLE9_PREDICATE_FORM_LOOP,
+};
 #define AGX_APPLE9_PREDICATE_BANK_MASK                                        \
    (0x07u << AGX_APPLE9_PREDICATE_BANK_SHIFT)
 #define AGX_APPLE9_PREDICATE_BANK(index)                                      \
@@ -692,19 +750,56 @@ struct agx_apple9_vir_instr {
    /* Companion TILE_FENCE(0x300) emitted by BLOCK_IMAGE_STORE; folds slot 1
     * from the store without weakening ordinary fragment tile-release fences. */
    bool block_store_fence;
+   /* Scalar ALU destination lives in the publication bank (cr0..cr255). */
+   bool dest_is_pub;
+   /* Half-precision semantic variant for SELECT (FP16 compare inputs),
+    * PREDICATE_COMPARE (FP16 compare inputs), and FSAT (FP16 clamp). */
+   bool half_op;
+   /* Publication tuple layout (enum agx_apple9_pub_layout) for
+    * AGX_APPLE9_VIR_PUBLICATION_TUPLE. */
+   uint8_t pub_layout;
+   /* Texture instruction form (enum agx_apple9_texture_form) for
+    * AGX_APPLE9_VIR_TEXTURE_SAMPLE. */
+   uint8_t texture_form;
+   /* System-register read kind (enum agx_apple9_get_sr_kind) for
+    * AGX_APPLE9_VIR_GET_SR. */
+   uint8_t get_sr_kind;
+   /* Predicate compare form (enum agx_apple9_predicate_form) for
+    * AGX_APPLE9_VIR_PREDICATE_COMPARE. */
+   uint8_t predicate_form;
 
    /* Transient pass-local instruction index (assigned on demand by passes that
     * need dense per-instruction integer IDs; never maintained across edits). */
    unsigned index;
 };
 
+static inline bool
+agx_apple9_vir_is_pseudo(const struct agx_apple9_vir_instr *ins)
+{
+   const struct agx_apple9_vir_opcode_info *info =
+      agx_apple9_vir_opcode_info(ins->op);
+   return (info && info->kind == AGX_APPLE9_VIR_KIND_PSEUDO) ||
+          (ins->op == AGX_APPLE9_VIR_DEVICE_FENCE &&
+           ins->immediate == AGX_APPLE9_FENCE_COMPILER_BARRIER);
+}
+
+static inline bool
+agx_apple9_instr_admits_inline_alu(const struct agx_apple9_vir_instr *ins)
+{
+   if (ins->dest_is_pub || ins->half_op)
+      return false;
+   if (ins->op == AGX_APPLE9_VIR_PREDICATE_COMPARE &&
+       ins->predicate_form == AGX_APPLE9_PREDICATE_FORM_LOOP)
+      return false;
+   return true;
+}
+
 /* 2D 16-bit image writes pack a 4-word (4-aligned) publication window
  * {x, y, rg, ba}; all other image writes use an 8-word (8-aligned) window. */
 static inline unsigned
 agx_apple9_image_store_pub_count(const struct agx_apple9_vir_instr *ins)
 {
-   return (ins->encoding == AGX_APPLE9_ENC_IMAGE_WRITE &&
-           ins->texture_dimension == 0 && ins->memory_bits == 16) ? 4u : 8u;
+   return (ins->texture_dimension == 0 && ins->memory_bits == 16) ? 4u : 8u;
 }
 
 static inline unsigned
@@ -764,6 +859,35 @@ agx_apple9_mem_data_gprs(const struct agx_apple9_vir_instr *I)
    if (I->memory_bits == 16 && (components == 2 || components == 4))
       return components / 2;
    return components;
+}
+
+static inline bool
+agx_apple9_device_load_is_pointer(const struct agx_apple9_vir_instr *I)
+{
+   return I->op == AGX_APPLE9_VIR_DEVICE_LOAD &&
+          I->device_load_index_kind == AGX_APPLE9_DEVICE_LOAD_INDEX_NONE;
+}
+
+static inline bool
+agx_apple9_device_load_is_indirect(const struct agx_apple9_vir_instr *I)
+{
+   return I->op == AGX_APPLE9_VIR_DEVICE_LOAD &&
+          I->device_load_index_kind != AGX_APPLE9_DEVICE_LOAD_INDEX_NONE &&
+          I->nr_srcs == 3u;
+}
+
+static inline bool
+agx_apple9_device_store_is_indirect(const struct agx_apple9_vir_instr *I)
+{
+   return I->op == AGX_APPLE9_VIR_DEVICE_STORE &&
+          I->nr_srcs == agx_apple9_mem_data_gprs(I) + 3u;
+}
+
+static inline bool
+agx_apple9_device_atomic_is_indirect(const struct agx_apple9_vir_instr *I)
+{
+   unsigned comps = I->memory_components ? I->memory_components : 1u;
+   return I->op == AGX_APPLE9_VIR_DEVICE_ATOMIC && I->nr_srcs == comps + 3u;
 }
 
 /* Instruction storage and block identity survive every insertion/removal.
@@ -1104,17 +1228,20 @@ static inline bool
 agx_apple9_compare_literal_slot(const struct agx_apple9_vir_instr *I,
                                 unsigned slot)
 {
-   return slot == 1 && I->encoding < AGX_APPLE9_ENC_COUNT &&
-          agx_apple9_encoding_info(I->encoding)->compare_literal_src1 &&
-          (I->op == AGX_APPLE9_VIR_SELECT ||
-           I->op == AGX_APPLE9_VIR_PREDICATE_COMPARE);
+   if (slot != 1 || I->half_op)
+      return false;
+   if (I->op == AGX_APPLE9_VIR_SELECT)
+      return true;
+   return I->op == AGX_APPLE9_VIR_PREDICATE_COMPARE &&
+          I->predicate_form != AGX_APPLE9_PREDICATE_FORM_LOOP;
 }
 
 static inline bool
 agx_apple9_compare_is_float(const struct agx_apple9_vir_instr *I)
 {
    const unsigned condition = I->immediate & 0xff;
-   if (I->encoding == AGX_APPLE9_ENC_PREDICATE_COMPARE_EXTENDED)
+   if (I->op == AGX_APPLE9_VIR_PREDICATE_COMPARE &&
+       I->predicate_form != AGX_APPLE9_PREDICATE_FORM_SHORT)
       return condition != AGX_APPLE9_PREDICATE_EXT_IEQ;
    return condition == AGX_APPLE9_SELECT_FEQ ||
           condition == AGX_APPLE9_SELECT_FGT ||
@@ -1158,8 +1285,9 @@ agx_apple9_instr_immediate_encodable(const struct agx_apple9_vir_instr *I,
          return agx_apple9_encode_float_immediate_wide(value, &encoded, &low);
       return value <= UINT8_MAX;
    }
-   if ((I->encoding == AGX_APPLE9_ENC_MINMAX_COMPACT ||
-        I->encoding == AGX_APPLE9_ENC_HALF_MINMAX) && slot == 1) {
+   const struct agx_apple9_vir_opcode_info *info =
+      agx_apple9_vir_opcode_info(I->op);
+   if (info && info->family == AGX_APPLE9_VIR_FAMILY_MINMAX && slot == 1) {
       if (I->op == AGX_APPLE9_VIR_FMIN || I->op == AGX_APPLE9_VIR_FMAX ||
           I->op == AGX_APPLE9_VIR_HMIN || I->op == AGX_APPLE9_VIR_HMAX)
          return agx_apple9_encode_float_immediate_wide(value, &encoded, &low);

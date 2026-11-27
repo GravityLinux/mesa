@@ -1856,6 +1856,7 @@ TEST(Apple9Packer, NarrowSystemValuesUseNativeZeroExtendPair)
    agx_apple9_vir_instr sr = {};
    sr.op = AGX_APPLE9_VIR_GET_SR;
    sr.encoding = AGX_APPLE9_ENC_GET_SR_ZEXT16;
+   sr.get_sr_kind = AGX_APPLE9_GET_SR_ZEXT16;
    sr.dest = 0;
    sr.dest_components = 1;
    sr.immediate = 0xa4;
@@ -2380,6 +2381,9 @@ TEST(Apple9Packer, CompareLiteralsMatchOwnMslEncodings)
          .immediate = test.condition,
          .nr_srcs = (uint8_t)(select ? 3 : 1),
          .alu_src_immediate_mask = 2,
+         .predicate_form = test.encoding == AGX_APPLE9_ENC_PREDICATE_COMPARE_EXTENDED
+                              ? (uint8_t)AGX_APPLE9_PREDICATE_FORM_EXTENDED
+                              : (uint8_t)AGX_APPLE9_PREDICATE_FORM_SHORT,
       };
       I.alu_src_value[1] = test.literal;
       agx_apple9_packed_instruction packed = {};
@@ -2533,7 +2537,10 @@ TEST(Apple9Packer, HalfSourceSignAndCompactFma)
    };
    fma.src_half_mask = 2;
    packed = {};
-   EXPECT_FALSE(agx_apple9_pack_vir_instruction(&fma, phys, &packed, &reason));
+   /* Half-source FMA cannot use 6B compact encoding and widens to 8B. */
+   ASSERT_TRUE(agx_apple9_pack_vir_instruction(&fma, phys, &packed, &reason))
+      << (reason ? reason : "");
+   EXPECT_EQ(packed.length, 8u);
 }
 
 /* The single-instruction colour pack, from Metal's encodings of our own render
@@ -2585,7 +2592,7 @@ TEST(Apple9Packer, Fp16SourcesMatchOwnMslEncodings)
       uint8_t phys[4];
       std::vector<uint8_t> metal, mask;
    } cases[] = {
-      /* fx + float(h.x): A = r0, B = r2 low half */
+      /* fx + float(h.x): A = r0, B = r2 low half (6B form via scoreboard wait) */
       {"fadd_fh", AGX_APPLE9_VIR_FADD, AGX_APPLE9_ENC_FLOAT2_COMPACT, 2, 2, 0,
        {0, 0, 2}, {0x09, 0x01, 0x1c, 0x04, 0x00, 0xc0}, {0, 0, 0x20, 0, 0, 0xe0}},
       /* float(h.y) + fx: A = r2 high half, B = r0 */
@@ -2618,6 +2625,8 @@ TEST(Apple9Packer, Fp16SourcesMatchOwnMslEncodings)
       };
       I.src_half_mask = test.half;
       I.src_hi_mask = test.hi;
+      if (test.encoding == AGX_APPLE9_ENC_FLOAT2_COMPACT && !test.hi)
+         I.scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_6;
       agx_apple9_packed_instruction packed = {};
       const char *reason = nullptr;
       ASSERT_TRUE(agx_apple9_pack_vir_instruction(&I, test.phys, &packed, &reason))
@@ -2950,8 +2959,12 @@ TEST(Apple9Packer, CompactFloatCarriesNativeStateAndRelease)
       agx_apple9_packed_instruction packed = {};
       ASSERT_TRUE(agx_apple9_pack_vir_instruction(&add, phys, &packed, &reason))
          << reason;
-      ASSERT_EQ(packed.length, sizeof(test.add));
-      EXPECT_EQ(memcmp(packed.bytes, test.add, sizeof(test.add)), 0)
+      /* Without a scoreboard dependency and with r0..r63, FADD auto-compacts to 4B. */
+      ASSERT_EQ(packed.length, 4u);
+      uint8_t add4[4];
+      memcpy(add4, test.add, 4);
+      add4[2] &= ~0x04u;
+      EXPECT_EQ(memcmp(packed.bytes, add4, 4), 0)
          << "fadd live_after_mask=" << unsigned(test.mask);
 
       ASSERT_TRUE(
@@ -3042,8 +3055,12 @@ TEST(Apple9Packer, FmaCarriesNativeStateAndRelease)
       agx_apple9_packed_instruction packed = {};
       ASSERT_TRUE(agx_apple9_pack_vir_instruction(&fma, phys, &packed, &reason))
          << reason;
-      ASSERT_EQ(packed.length, sizeof(test.bytes));
-      EXPECT_EQ(memcmp(packed.bytes, test.bytes, sizeof(test.bytes)), 0)
+      /* Without a scoreboard dependency and with r0..r63, FMA auto-compacts to 6B. */
+      ASSERT_EQ(packed.length, 6u);
+      uint8_t fma6[6];
+      memcpy(fma6, test.bytes, 6);
+      fma6[4] &= ~0x03u;
+      EXPECT_EQ(memcmp(packed.bytes, fma6, 6), 0)
          << "live_after_mask=" << unsigned(test.mask);
    }
 
@@ -4023,6 +4040,7 @@ TEST(Apple9Packer, PredicateFormsEncodePolarityAndSourceLifetime)
    EXPECT_EQ(memcmp(packed.bytes, high, sizeof(high)), 0);
 
    predicate.encoding = AGX_APPLE9_ENC_PREDICATE_COMPARE_EXTENDED;
+   predicate.predicate_form = AGX_APPLE9_PREDICATE_FORM_EXTENDED;
    predicate.immediate = AGX_APPLE9_PREDICATE_EXT_IEQ;
    ASSERT_TRUE(
       agx_apple9_pack_vir_instruction(&predicate, phys, &packed, &reason))
@@ -4053,6 +4071,7 @@ TEST(Apple9Packer, PredicateFormsEncodePolarityAndSourceLifetime)
     * independent of how many conditional scopes are unwound. */
    predicate.scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_NONE;
    predicate.encoding = AGX_APPLE9_ENC_PREDICATE_COMPARE_LOOP;
+   predicate.predicate_form = AGX_APPLE9_PREDICATE_FORM_LOOP;
    predicate.immediate =
       AGX_APPLE9_PREDICATE_EXT_IEQ | AGX_APPLE9_PREDICATE_BANK(1);
    predicate.live_after_mask = 0;
@@ -8025,6 +8044,7 @@ TEST(Apple9Machine, RenderPublicationOperands)
    agx_apple9_vir_instr mul = {};
    mul.op = AGX_APPLE9_VIR_FMUL;
    mul.encoding = AGX_APPLE9_ENC_FLOAT2_EXPORT;
+   mul.dest_is_pub = true;
    mul.dest = 0;
    mul.src[0] = 1;
    mul.src[1] = 2;
@@ -10081,6 +10101,7 @@ TEST(Apple9Packer, IntegerPublicationBoundsAllRegisterOperands)
    agx_apple9_vir_instr instruction = {};
    instruction.op = AGX_APPLE9_VIR_IXOR;
    instruction.encoding = AGX_APPLE9_ENC_LOGIC_EXPORT;
+   instruction.dest_is_pub = true;
    instruction.dest = 0;
    instruction.src[0] = 1;
    instruction.src[1] = 2;
@@ -10149,6 +10170,7 @@ TEST(Apple9Allocator, PublicationsDoNotOccupyGprs)
             &program, i % 2 ? AGX_APPLE9_VIR_IXOR : AGX_APPLE9_VIR_FMUL,
             i % 2 ? AGX_APPLE9_ENC_LOGIC_EXPORT : AGX_APPLE9_ENC_FLOAT2_EXPORT,
             sources, 2, 0);
+         agx_apple9_block_last_instr(program.current_block)->dest_is_pub = true;
       }
       /* Keep every publication pending while reusing ordinary storage. */
       for (unsigned i = 0; i < count; ++i)
@@ -11086,6 +11108,7 @@ TEST(Apple9Encoding, LodPublicationsDoNotIntroduceUnrequestedWaits)
    agx_apple9_vir_instr ins = {};
    ins.op = AGX_APPLE9_VIR_PUBLICATION_TUPLE;
    ins.encoding = AGX_APPLE9_ENC_TEXTURE_LOD_PARAMS;
+   ins.pub_layout = AGX_APPLE9_PUB_LAYOUT_TEXTURE_LOD;
    ins.dest = 0;
    ins.dest_components = 4;
    ins.nr_srcs = 3;
@@ -11861,6 +11884,7 @@ TEST(Apple9Allocator, VaryingStoresWaitForPublicationCompletion)
             logic ? AGX_APPLE9_VIR_IOR : AGX_APPLE9_VIR_FMUL,
             logic ? AGX_APPLE9_ENC_LOGIC_EXPORT : AGX_APPLE9_ENC_FLOAT2_EXPORT,
             sources, 2, 0);
+         agx_apple9_block_last_instr(p.current_block)->dest_is_pub = true;
          ASSERT_TRUE(agx_apple9_vir_emit_side_effect(&p,
             AGX_APPLE9_VIR_VARY_STORE, AGX_APPLE9_ENC_VARY_STORE,
             &publication, 1, i));
@@ -12662,6 +12686,7 @@ TEST(Apple9Allocator, SharedPublicationsCoverFullNamespace)
       uint32_t sources[] = {value, value};
       publications[i] = agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_FMUL,
          AGX_APPLE9_ENC_FLOAT2_EXPORT, sources, 2, 0);
+      agx_apple9_block_last_instr(p.current_block)->dest_is_pub = true;
    }
    for (auto value : publications)
       ASSERT_TRUE(agx_apple9_vir_emit_side_effect(&p,
@@ -12715,8 +12740,10 @@ TEST(Apple9Encoding, ExplicitTileReadUsesCoordinatesAndImmediateSamples)
       EXPECT_EQ(packed.bytes[11], 0x10);
       EXPECT_EQ(packed.bytes[8], 0); /* Dead coordinates are not a dead mask. */
    }
+   /* tile_sample_mask == 0 selects the dynamic-mask TILE_LOAD form (byte 11 = 0x20). */
    load.tile_sample_mask = 0;
-   EXPECT_FALSE(agx_apple9_pack_vir_instruction(&load, phys, &packed, &reason));
+   ASSERT_TRUE(agx_apple9_pack_vir_instruction(&load, phys, &packed, &reason));
+   EXPECT_EQ(packed.bytes[11], 0x20);
    load.tile_sample_mask = 16;
    EXPECT_FALSE(agx_apple9_pack_vir_instruction(&load, phys, &packed, &reason));
    load.tile_sample_mask = 1;
@@ -12932,6 +12959,7 @@ TEST(Apple9Allocator, SharedLoadHandoffRetainsValuesAndCompletesVectorSiblings)
             uint32_t src[] = {value, value};
             auto pub = agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_IOR,
                AGX_APPLE9_ENC_LOGIC_EXPORT, src, 2, 0);
+            agx_apple9_block_last_instr(p.current_block)->dest_is_pub = true;
             EXPECT_TRUE(agx_apple9_vir_emit_side_effect(&p,
                AGX_APPLE9_VIR_VARY_STORE, AGX_APPLE9_ENC_VARY_STORE, &pub, 1, slot));
          };
@@ -12976,6 +13004,7 @@ TEST(Apple9Packing, FloatExportInputMaskIsIndependentOfOutputCompletion)
       agx_apple9_vir_instr ins = {};
       ins.op = AGX_APPLE9_VIR_FMUL;
       ins.encoding = AGX_APPLE9_ENC_FLOAT2_EXPORT;
+      ins.dest_is_pub = true;
       ins.dest = 0; ins.dest_components = 1;
       ins.src[0] = 1; ins.src[1] = 2; ins.nr_srcs = 2;
       ins.scoreboard_slot = input;
@@ -13035,6 +13064,7 @@ protected:
       uint32_t src[] = {x, x};
       auto pub = agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_IOR,
          AGX_APPLE9_ENC_LOGIC_EXPORT, src, 2, 0);
+      agx_apple9_block_last_instr(p.current_block)->dest_is_pub = true;
       ASSERT_TRUE(agx_apple9_vir_emit_side_effect(&p, AGX_APPLE9_VIR_VARY_STORE,
          AGX_APPLE9_ENC_VARY_STORE, &pub, 1, slot));
    }
@@ -13231,6 +13261,8 @@ TEST_F(Apple9Completion, BarriersRetireFixedProducers)
 {
    auto value = agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_GET_SR,
       AGX_APPLE9_ENC_GET_DRAW_ID, nullptr, 0, 0x10dd);
+   agx_apple9_block_last_instr(p.current_block)->get_sr_kind =
+      AGX_APPLE9_GET_SR_FIXED_SLOT1;
    ASSERT_TRUE(agx_apple9_vir_emit_side_effect(&p, AGX_APPLE9_VIR_WORKGROUP_BARRIER,
       AGX_APPLE9_ENC_WORKGROUP_BARRIER, nullptr, 0, 0));
    output(value, 0);
@@ -13507,11 +13539,15 @@ TEST_F(Apple9Completion, AsyncSystemReadsAvoidSlotConflictsAndFoldRealUses)
    auto occupied = load(zero, 1);
    auto id = agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_GET_SR,
       AGX_APPLE9_ENC_GET_DRAW_ID, nullptr, 0, 0x10dd);
+   agx_apple9_block_last_instr(p.current_block)->get_sr_kind =
+      AGX_APPLE9_GET_SR_FIXED_SLOT1;
    uint32_t src[] = {id, zero};
    auto first = agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_IXOR,
       AGX_APPLE9_ENC_LOGIC_EXTENDED, src, 2, 0);
    auto coverage = agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_GET_SR,
       AGX_APPLE9_ENC_GET_COVERAGE, nullptr, 0, 0x10c2);
+   agx_apple9_block_last_instr(p.current_block)->get_sr_kind =
+      AGX_APPLE9_GET_SR_FIXED_SLOT1;
    src[0] = coverage;
    auto second = agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_IXOR,
       AGX_APPLE9_ENC_LOGIC_EXTENDED, src, 2, 0);
@@ -13635,6 +13671,9 @@ TEST(Apple9Packer, RegisterIndexedTexturesWaitForCoordinates)
             agx_apple9_vir_instr ins = {};
             ins.op = AGX_APPLE9_VIR_TEXTURE_SAMPLE;
             ins.encoding = encoding;
+            ins.texture_form = encoding == AGX_APPLE9_ENC_TEXTURE_GRAD ? AGX_APPLE9_TEX_FORM_GRAD
+                             : encoding == AGX_APPLE9_ENC_TEXTURE_LOD  ? AGX_APPLE9_TEX_FORM_LOD
+                                                                       : AGX_APPLE9_TEX_FORM_SAMPLE;
             unsigned coords = encoding == AGX_APPLE9_ENC_TEXTURE_GRAD ? 1 :
                               encoding == AGX_APPLE9_ENC_TEXTURE_LOD ? 4 : 2;
             ins.nr_srcs = coords + tables;
@@ -13673,6 +13712,9 @@ TEST(Apple9Packer, TextureCompletionTags)
       agx_apple9_vir_instr ins = {};
       ins.op = AGX_APPLE9_VIR_TEXTURE_SAMPLE;
       ins.encoding = encoding;
+      ins.texture_form = encoding == AGX_APPLE9_ENC_TEXTURE_GRAD ? AGX_APPLE9_TEX_FORM_GRAD
+                       : encoding == AGX_APPLE9_ENC_TEXTURE_LOD  ? AGX_APPLE9_TEX_FORM_LOD
+                                                                 : AGX_APPLE9_TEX_FORM_SAMPLE;
       ins.nr_srcs = encoding == AGX_APPLE9_ENC_TEXTURE_GRAD ? 1 :
                     encoding == AGX_APPLE9_ENC_TEXTURE_LOD ? 4 : 2;
       ins.dest = 4;
@@ -14464,6 +14506,7 @@ TEST(Apple9Packer, SystemRegisterAndZeroExtensionShareDestinationBits)
       agx_apple9_vir_instr sr = {};
       sr.op = AGX_APPLE9_VIR_GET_SR;
       sr.encoding = AGX_APPLE9_ENC_GET_SR_ZEXT16;
+      sr.get_sr_kind = AGX_APPLE9_GET_SR_ZEXT16;
       sr.dest = 0;
       sr.dest_components = 1;
       sr.immediate = 0xa4;
@@ -14485,6 +14528,7 @@ TEST(Apple9Packer, SystemRegisterAndZeroExtensionShareDestinationBits)
    agx_apple9_vir_instr sr = {};
    sr.op = AGX_APPLE9_VIR_GET_SR;
    sr.encoding = AGX_APPLE9_ENC_GET_SR_ZEXT16;
+   sr.get_sr_kind = AGX_APPLE9_GET_SR_ZEXT16;
    sr.dest = 0;
    sr.dest_components = 1;
    sr.immediate = 0xa4;
@@ -15036,8 +15080,10 @@ TEST(Apple9Packer, FmaFirstUniformSupportsEveryBankAndExtendedModifierForm)
                    apple9_test_bits(packed.bytes, 19, 1) << 6 |
                    apple9_test_bits(packed.bytes, 56, 1) << 7, u);
          EXPECT_EQ(apple9_test_bits(packed.bytes, 38, 1), 1u); // r64 addend.
-         I.encoding = AGX_APPLE9_ENC_FLOAT3_COMPACT;
-         EXPECT_FALSE(agx_apple9_pack_vir_instruction(&I, phys, &packed, &reason));
+         EXPECT_EQ(packed.length,
+                   encoding == AGX_APPLE9_ENC_FLOAT3_MODIFIER_EXTENDED ? 12u
+                   : encoding == AGX_APPLE9_ENC_FLOAT3_SATURATE_EXTENDED ? 10u
+                                                                         : 8u);
       }
    }
 }
@@ -15782,6 +15828,7 @@ TEST(Apple9Packer, LayeredImageWriteClearsByte5Bit6)
    agx_apple9_vir_instr I = {};
    I.op = AGX_APPLE9_VIR_IMAGE_STORE;
    I.encoding = AGX_APPLE9_ENC_IMAGE_WRITE_LAYERED;
+   I.texture_dimension = 2;
    I.dest = AGX_APPLE9_VREG_INVALID;
    I.nr_srcs = 10;
    uint8_t phys[10] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9};
@@ -19711,6 +19758,7 @@ TEST(Apple9Compiler, MemoryCoherentDeviceBits)
          agx_apple9_vir_instr ins = {};
          ins.op = AGX_APPLE9_VIR_TEXTURE_SAMPLE;
          ins.encoding = AGX_APPLE9_ENC_TEXTURE_LOD;
+         ins.texture_form = AGX_APPLE9_TEX_FORM_LOD;
          ins.dest = 0;
          ins.dest_components = 4;
          ins.texture_result_mask = 0xf;
@@ -19997,6 +20045,7 @@ TEST(Apple9CompactIsa, GoldenMovZeroBitwiseAndInPlaceFma)
             .producer_scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_1,
             .live_after_mask = tc.live,
             .scoreboard_slot = tc.wait_slot,
+            .dest_is_pub = true,
          };
          ASSERT_TRUE(agx_apple9_pack_vir_instruction(&ins, phys, &packed, &reason));
          ASSERT_EQ(packed.length, 4u);
@@ -20010,6 +20059,7 @@ TEST(Apple9CompactIsa, GoldenMovZeroBitwiseAndInPlaceFma)
          .src = {1, 1},
          .nr_srcs = 2,
          .producer_scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_2,
+         .dest_is_pub = true,
       };
       ASSERT_TRUE(agx_apple9_pack_vir_instruction(&ins_g1, phys_g1, &packed, &reason));
       EXPECT_EQ(packed.length, 10u);
@@ -21831,6 +21881,7 @@ TEST(Apple9Vir, LogicExportLiveMaskNormalization)
       .nr_srcs = 2,
       .producer_scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_2,
       .live_after_mask = 1u,
+      .dest_is_pub = true,
    };
    agx_apple9_vir_instr ins_both = ins_bit0;
    ins_both.live_after_mask = 3u;
@@ -22056,29 +22107,37 @@ TEST(Apple9IsaTable, PackerEnforcesOpcodeBoundsAndPerSlotLegality)
    bad_overlap.src_half_mask = 0x1;
    EXPECT_FALSE(agx_apple9_pack_vir_instruction(&bad_overlap, phys, &packed, &reason));
 
-   /* Compact FMA rejects uniform in slot 0. */
-   struct agx_apple9_vir_instr bad_fma_compact = {};
-   bad_fma_compact.op = AGX_APPLE9_VIR_FMA;
-   bad_fma_compact.encoding = AGX_APPLE9_ENC_FLOAT3_COMPACT;
-   bad_fma_compact.dest = 0;
-   bad_fma_compact.dest_components = 1;
-   bad_fma_compact.src[0] = 1;
-   bad_fma_compact.src[1] = 2;
-   bad_fma_compact.nr_srcs = 2;
-   bad_fma_compact.alu_src_uniform_mask = 0x1;
-   bad_fma_compact.alu_src_value[0] = 4;
-   EXPECT_FALSE(agx_apple9_pack_vir_instruction(&bad_fma_compact, phys, &packed, &reason));
+   /* FMA with uniform in slot 0 cannot use 6B compact form and widens to 8B. */
+   struct agx_apple9_vir_instr fma_u0 = {};
+   fma_u0.op = AGX_APPLE9_VIR_FMA;
+   fma_u0.encoding = AGX_APPLE9_ENC_FLOAT3_EXTENDED;
+   fma_u0.dest = 0;
+   fma_u0.dest_components = 1;
+   fma_u0.src[0] = 1;
+   fma_u0.src[1] = 2;
+   fma_u0.nr_srcs = 2;
+   fma_u0.alu_src_uniform_mask = 0x1;
+   fma_u0.alu_src_value[0] = 4;
+   ASSERT_TRUE(agx_apple9_pack_vir_instruction(&fma_u0, phys, &packed, &reason))
+      << (reason ?: "");
+   EXPECT_EQ(packed.length, 8u);
 
-   /* FP32 SFU op rejects half-special encoding. */
-   struct agx_apple9_vir_instr bad_sfu = {};
-   bad_sfu.op = AGX_APPLE9_VIR_FRSQ;
-   bad_sfu.encoding = AGX_APPLE9_ENC_HALF_SPECIAL;
-   bad_sfu.dest = 0;
-   bad_sfu.dest_components = 1;
-   bad_sfu.src[0] = 1;
-   bad_sfu.nr_srcs = 1;
-   bad_sfu.immediate = 0x03;
-   EXPECT_FALSE(agx_apple9_pack_vir_instruction(&bad_sfu, phys, &packed, &reason));
+   /* FP32 SFU op packs FP32 precision/b6; FP16 SFU packs FP16 precision/b6. */
+   struct agx_apple9_vir_instr sfu = {};
+   sfu.op = AGX_APPLE9_VIR_FRSQ;
+   sfu.encoding = AGX_APPLE9_ENC_FLOAT_SPECIAL;
+   sfu.dest = 0;
+   sfu.dest_components = 1;
+   sfu.src[0] = 1;
+   sfu.nr_srcs = 1;
+   sfu.immediate = 0x03;
+   ASSERT_TRUE(agx_apple9_pack_vir_instruction(&sfu, phys, &packed, &reason))
+      << (reason ?: "");
+   EXPECT_EQ(packed.bytes[6], 0xb0u);
+   sfu.op = AGX_APPLE9_VIR_HRSQ;
+   ASSERT_TRUE(agx_apple9_pack_vir_instruction(&sfu, phys, &packed, &reason))
+      << (reason ?: "");
+   EXPECT_EQ(packed.bytes[6], 0xacu);
 }
 
 TEST(Apple9IsaTable, CheckedTextureModeTableRejectsUnmeasuredForms)
@@ -22091,6 +22150,7 @@ TEST(Apple9IsaTable, CheckedTextureModeTableRejectsUnmeasuredForms)
    struct agx_apple9_vir_instr tex = {};
    tex.op = AGX_APPLE9_VIR_TEXTURE_SAMPLE;
    tex.encoding = AGX_APPLE9_ENC_TEXTURE_LOD;
+   tex.texture_form = AGX_APPLE9_TEX_FORM_LOD;
    tex.dest = 4;
    tex.dest_components = 4;
    tex.nr_srcs = 4;
@@ -22538,6 +22598,7 @@ TEST(Apple9Compiler, Commit3NativeSignedSelectMov4FloatVaryAndHalfAlu)
       agx_apple9_vir_instr hsat = {};
       hsat.op = AGX_APPLE9_VIR_FSAT;
       hsat.encoding = AGX_APPLE9_ENC_HALF_SAT;
+      hsat.half_op = true;
       hsat.dest = 0; hsat.dest_components = 1;
       hsat.nr_srcs = 1; hsat.src[0] = 1;
       hsat.saturate = true;
@@ -23596,6 +23657,7 @@ TEST(Apple9IsaUncap, WaveR2Commit1TextureImageBlockTilePubUncaps)
          agx_apple9_vir_instr grad2d = {};
          grad2d.op = AGX_APPLE9_VIR_TEXTURE_SAMPLE;
          grad2d.encoding = AGX_APPLE9_ENC_TEXTURE_GRAD;
+         grad2d.texture_form = AGX_APPLE9_TEX_FORM_GRAD;
          grad2d.texture_dimension = 0;
          grad2d.dest = 0;
          grad2d.dest_components = 4;
@@ -23614,6 +23676,7 @@ TEST(Apple9IsaUncap, WaveR2Commit1TextureImageBlockTilePubUncaps)
          agx_apple9_vir_instr grad3d = {};
          grad3d.op = AGX_APPLE9_VIR_TEXTURE_SAMPLE;
          grad3d.encoding = AGX_APPLE9_ENC_TEXTURE_GRAD;
+         grad3d.texture_form = AGX_APPLE9_TEX_FORM_GRAD;
          grad3d.texture_dimension = 3;
          grad3d.dest = 0;
          grad3d.dest_components = 4;
@@ -23717,6 +23780,7 @@ TEST(Apple9IsaUncap, WaveR2Commit1TextureImageBlockTilePubUncaps)
       agx_apple9_vir_instr pub = {};
       pub.op = AGX_APPLE9_VIR_PUBLICATION_TUPLE;
       pub.encoding = AGX_APPLE9_ENC_BLOCK_STORE_PARAMS;
+      pub.pub_layout = AGX_APPLE9_PUB_LAYOUT_BLOCK_STORE;
       pub.dest = 0;
       pub.dest_components = 4;
       pub.nr_srcs = 3;
@@ -23773,6 +23837,7 @@ TEST(Apple9IsaUncap, WaveR2Commit1TextureImageBlockTilePubUncaps)
       agx_apple9_vir_instr pp = {};
       pp.op = AGX_APPLE9_VIR_PUBLICATION_TUPLE;
       pp.encoding = AGX_APPLE9_ENC_PUBLICATION_PAIR;
+      pp.pub_layout = AGX_APPLE9_PUB_LAYOUT_PAIR;
       pp.dest = 0;
       pp.dest_components = 2;
       pp.nr_srcs = 2;
@@ -24008,6 +24073,7 @@ TEST(Apple9IsaUncap, WaveR2Commit1TextureImageBlockTilePubUncaps)
             uint32_t pub = agx_apple9_vir_emit(&p1, AGX_APPLE9_VIR_IOR,
                                                AGX_APPLE9_ENC_LOGIC_EXPORT, pair, 2, 0);
             ASSERT_NE(pub, AGX_APPLE9_VREG_INVALID);
+            agx_apple9_block_last_instr(p1.current_block)->dest_is_pub = true;
             ASSERT_TRUE(agx_apple9_vir_emit_side_effect(
                &p1, AGX_APPLE9_VIR_VARY_STORE, AGX_APPLE9_ENC_VARY_STORE, &pub, 1, e));
          }
@@ -24218,6 +24284,7 @@ TEST(Apple9Packer, WaveR3aFenceParamExportAndGuards)
       agx_apple9_vir_instr tc = {};
       tc.op = AGX_APPLE9_VIR_PUBLICATION_TUPLE;
       tc.encoding = AGX_APPLE9_ENC_TEXTURE_COORDS;
+      tc.pub_layout = AGX_APPLE9_PUB_LAYOUT_TEXTURE_COORDS;
       tc.dest = 0;
       tc.dest_components = 2;
       tc.nr_srcs = 3;
@@ -24266,6 +24333,7 @@ TEST(Apple9Packer, WaveR3aFenceParamExportAndGuards)
       agx_apple9_vir_instr hsel = {};
       hsel.op = AGX_APPLE9_VIR_SELECT;
       hsel.encoding = AGX_APPLE9_ENC_HALF_COMPARE_SELECT;
+      hsel.half_op = true;
       hsel.dest = 0;
       hsel.dest_components = 1;
       hsel.nr_srcs = 4;
@@ -24458,6 +24526,7 @@ TEST(Apple9IsaUncap, WaveR2Commit2ScalarMoveSysAluMemUncaps)
       sr.producer_scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_1;
 
       sr.encoding = AGX_APPLE9_ENC_GET_DRAW_ID;
+      sr.get_sr_kind = AGX_APPLE9_GET_SR_FIXED_SLOT1;
       sr.immediate = 0x10dd;
       ASSERT_TRUE(agx_apple9_pack_vir_instruction(&sr, p95, &packed, &reason))
          << (reason ?: "");
@@ -24466,6 +24535,7 @@ TEST(Apple9IsaUncap, WaveR2Commit2ScalarMoveSysAluMemUncaps)
       EXPECT_EQ(memcmp(packed.bytes, exp_draw, 8), 0);
 
       sr.encoding = AGX_APPLE9_ENC_GET_COVERAGE;
+      sr.get_sr_kind = AGX_APPLE9_GET_SR_FIXED_SLOT1;
       sr.immediate = 0x10c2;
       ASSERT_TRUE(agx_apple9_pack_vir_instruction(&sr, p95, &packed, &reason))
          << (reason ?: "");
@@ -24475,6 +24545,7 @@ TEST(Apple9IsaUncap, WaveR2Commit2ScalarMoveSysAluMemUncaps)
 
       uint8_t p80[1] = {80};
       sr.encoding = AGX_APPLE9_ENC_GET_SR_ZEXT16;
+      sr.get_sr_kind = AGX_APPLE9_GET_SR_ZEXT16;
       sr.immediate = 0x98;
       sr.producer_scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_NONE;
       uint8_t zbytes[32];

@@ -105,7 +105,7 @@ def caller_mask(rows, entry_lanes):
             trace.append(dict(offset=r['offset'], op=op, active=hex(active)))
             return active, trace
         else:
-            assert op in ('IOR_UNIFORM', 'DEVICE_LOAD', 'SHARED_STORE', 'WAIT'), op
+            assert op in ('IOR_UNIFORM', 'DEVICE_LOAD', 'SHARED_STORE', 'LOCAL_STORE', 'WAIT'), op
         if write is not None:
             dst = int(r['dst'][1:])
             for lane in range(16):

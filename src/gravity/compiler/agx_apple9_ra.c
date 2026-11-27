@@ -20,7 +20,7 @@ static bool
 apple9_identity(const struct agx_apple9_vir_instr *ins)
 {
    return ins->op == AGX_APPLE9_VIR_IOR &&
-          ins->encoding == AGX_APPLE9_ENC_LOGIC_EXTENDED &&
+          !ins->dest_is_pub &&
           ins->nr_srcs == 2 && ins->src[0] == ins->src[1];
 }
 
@@ -147,17 +147,18 @@ struct apple9_completion {
 static bool
 apple9_scalar_publication(const struct agx_apple9_vir_instr *ins)
 {
-   return ins->op != AGX_APPLE9_VIR_PUBLICATION_TUPLE &&
-          !ins->param_export &&
-          (ins->encoding == AGX_APPLE9_ENC_FLOAT2_EXPORT ||
-           ins->encoding == AGX_APPLE9_ENC_LOGIC_EXPORT);
+   return ins->dest_is_pub && !ins->param_export;
 }
 
 static unsigned
 apple9_fixed_producer_slot(const struct agx_apple9_vir_instr *ins)
 {
-   if (ins->encoding == AGX_APPLE9_ENC_PSEUDO)
+   if (agx_apple9_vir_is_pseudo(ins))
       return AGX_APPLE9_SCOREBOARD_SLOT_NONE;
+   if (ins->op == AGX_APPLE9_VIR_GET_SR)
+      return ins->get_sr_kind == AGX_APPLE9_GET_SR_FIXED_SLOT1
+                ? AGX_APPLE9_SCOREBOARD_SLOT_1
+                : AGX_APPLE9_SCOREBOARD_SLOT_NONE;
 
    unsigned slot =
       agx_apple9_encoding_info(ins->encoding)->fixed_producer_slot;
@@ -183,7 +184,7 @@ apple9_async(const struct agx_apple9_vir_instr *ins)
    case AGX_APPLE9_VIR_IMAGE_STORE:
       return true;
    case AGX_APPLE9_VIR_GET_SR:
-      return ins->encoding == AGX_APPLE9_ENC_GET_SR_EXTENDED ||
+      return ins->get_sr_kind == AGX_APPLE9_GET_SR_ASYNC ||
              ins->producer_scoreboard_slot != AGX_APPLE9_SCOREBOARD_SLOT_NONE;
    case AGX_APPLE9_VIR_DEVICE_ATOMIC:
       return !ins->atomic_discard;
@@ -357,8 +358,7 @@ apple9_can_fold_pending(const struct agx_apple9_vir_instr *ins,
     * producers on this slot, non-commutative IANDN cannot swap src[1] into A,
     * commutative ops cannot satisfy both an A-only producer and a B-only
     * producer in the same slot, and an inline-uniform A cannot swap. */
-   if (ins->encoding == AGX_APPLE9_ENC_LOGIC_EXTENDED ||
-       ins->encoding == AGX_APPLE9_ENC_LOGIC_EXPORT) {
+   if (agx_apple9_vir_opcode_info(ins->op)->family == AGX_APPLE9_VIR_FAMILY_LOGIC) {
       if (ins->nr_srcs == 2) {
          const bool commutative = agx_apple9_vir_is_commutative(ins->op);
          bool any_only_a = false, any_only_b = false;
@@ -432,11 +432,12 @@ apple9_resource_hazard(const struct agx_apple9_vir_instr *ins,
       return producer->op == AGX_APPLE9_VIR_BLOCK_IMAGE_STORE;
    /* Block-image stores and image-write parameter tuples publish on slot 1,
     * and image writes wait on slot 1 for their parameters. */
-   return (ins->encoding == AGX_APPLE9_ENC_BLOCK_IMAGE_STORE ||
-           ins->encoding == AGX_APPLE9_ENC_BLOCK_IMAGE_STORE_EXTENDED ||
-           ins->encoding == AGX_APPLE9_ENC_IMAGE_WRITE_PARAMS ||
-           ins->encoding == AGX_APPLE9_ENC_IMAGE_WRITE_PARAMS_16 ||
-           ins->encoding == AGX_APPLE9_ENC_IMAGE_WRITE_PARAMS_2D ||
+   const struct agx_apple9_pub_layout_info *linfo =
+      ins->op == AGX_APPLE9_VIR_PUBLICATION_TUPLE
+         ? agx_apple9_pub_layout_info(ins->pub_layout)
+         : NULL;
+   return (ins->op == AGX_APPLE9_VIR_BLOCK_IMAGE_STORE ||
+           (linfo && linfo->slot1_hazard) ||
            (ins->op == AGX_APPLE9_VIR_PUB_MOV &&
             (ins->immediate & AGX_APPLE9_PUB_MOV_SLOT1_HAZARD)) ||
            ins->op == AGX_APPLE9_VIR_IMAGE_STORE) &&
@@ -470,7 +471,7 @@ apple9_lane_hazard(const struct agx_apple9_vir_instr *ins,
          unsigned width = 1;
          if (s == 0 && producer->src[s] >= PUB_BASE) {
             if (producer->op == AGX_APPLE9_VIR_TEXTURE_SAMPLE &&
-                producer->encoding == AGX_APPLE9_ENC_TEXTURE_GRAD) {
+                producer->texture_form == AGX_APPLE9_TEX_FORM_GRAD) {
                unsigned dim = producer->texture_dimension;
                width = (dim == 3 || dim == 1 || dim == 4) ? 16 : 8;
             } else if (producer->op == AGX_APPLE9_VIR_IMAGE_STORE) {
@@ -512,6 +513,7 @@ apple9_lane_hazard(const struct agx_apple9_vir_instr *ins,
        producer->op == AGX_APPLE9_VIR_PRIVATE_LOAD)
       return true;
    if ((ins->op == AGX_APPLE9_VIR_SHARED_STORE ||
+        ins->op == AGX_APPLE9_VIR_LOCAL_STORE ||
         ins->op == AGX_APPLE9_VIR_SHARED_ATOMIC) &&
        (producer->op == AGX_APPLE9_VIR_SHARED_LOAD ||
         producer->op == AGX_APPLE9_VIR_SHARED_ATOMIC))
@@ -629,6 +631,7 @@ apple9_acquire_hazard(const struct agx_apple9_vir_instr *ins,
           ins->op == AGX_APPLE9_VIR_IMAGE_STORE ||
           ins->op == AGX_APPLE9_VIR_SHARED_LOAD ||
           ins->op == AGX_APPLE9_VIR_SHARED_STORE ||
+          ins->op == AGX_APPLE9_VIR_LOCAL_STORE ||
           ins->op == AGX_APPLE9_VIR_SHARED_ATOMIC;
 }
 
@@ -945,32 +948,6 @@ apple9_join_slot(const struct apple9_completion *state,
    return best;
 }
 
-static void
-apple9_select_compact_alu(struct agx_apple9_vir_instr *I)
-{
-   if (I->scoreboard_slot || I->saturate || I->src_abs_mask || I->src_neg_mask ||
-       I->dest >= 64)
-      return;
-   for (unsigned s = 0; s < I->nr_srcs; ++s) {
-      if (I->src[s] >= 64)
-         return;
-   }
-   if (I->encoding == AGX_APPLE9_ENC_GET_SR_EXTENDED) {
-      I->encoding = AGX_APPLE9_ENC_GET_SR;
-      return;
-   }
-   unsigned inline_mask = I->alu_src_uniform_mask | I->alu_src_immediate_mask;
-   if (I->encoding == AGX_APPLE9_ENC_FLOAT2_COMPACT && !inline_mask &&
-       !I->src_hi_mask &&
-       (I->op == AGX_APPLE9_VIR_FADD || I->op == AGX_APPLE9_VIR_FMUL)) {
-      I->encoding = AGX_APPLE9_ENC_FLOAT2_BASE;
-   } else if (I->encoding == AGX_APPLE9_ENC_FLOAT3_EXTENDED &&
-              !(inline_mask & ~2) && !I->src_half_mask &&
-              !((I->alu_src_immediate_mask & 2) && (I->alu_src_value[1] >> 31))) {
-      I->encoding = AGX_APPLE9_ENC_FLOAT3_COMPACT;
-   }
-}
-
 /* Schedule the final physical stream: allocation can introduce earlier uses,
  * register reuse and scratch traffic that do not exist in the original SSA.
  * Pending producers flow forward across execution-mask changes and forward
@@ -1182,8 +1159,9 @@ agx_apple9_schedule_physical(struct agx_apple9_vir_program *program,
              * when a producer on the folded slot targets src[1] alone
              * (apple9_can_fold_pending already ensured no producer targets
              * src[0] alone in that case). */
-            if ((ins.encoding == AGX_APPLE9_ENC_LOGIC_EXTENDED ||
-                 ins.encoding == AGX_APPLE9_ENC_LOGIC_EXPORT) && ins.nr_srcs == 2 &&
+            if (agx_apple9_vir_opcode_info(ins.op)->family ==
+                   AGX_APPLE9_VIR_FAMILY_LOGIC &&
+                ins.nr_srcs == 2 &&
                 (ins.op == AGX_APPLE9_VIR_IAND ||
                  ins.op == AGX_APPLE9_VIR_IOR ||
                  ins.op == AGX_APPLE9_VIR_IXOR)) {
@@ -1285,7 +1263,6 @@ agx_apple9_schedule_physical(struct agx_apple9_vir_program *program,
                   .arm = {arms.of[i]}};
             }
          }
-         apple9_select_compact_alu(&ins);
          if (!apple9_emit_physical(&out, &ins))
             goto cleanup;
          if (ins.op == AGX_APPLE9_VIR_DEVICE_FENCE ||

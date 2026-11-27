@@ -356,10 +356,16 @@ apple9_dag_system(struct apple9_dag_lower *lower,
          lower->cache.system_vreg[system.selector] = apple9_dag_emit(
             lower, AGX_APPLE9_VIR_GET_SR, AGX_APPLE9_ENC_GET_DRAW_ID, NULL, 0,
             system.selector | (0x10u << 8));
+         if (lower->cache.system_vreg[system.selector] != AGX_APPLE9_VREG_INVALID)
+            agx_apple9_block_last_instr(lower->program.current_block)->get_sr_kind =
+               AGX_APPLE9_GET_SR_FIXED_SLOT1;
       } else if (system.zext16) {
          lower->cache.system_vreg[system.selector] = apple9_dag_emit(
             lower, AGX_APPLE9_VIR_GET_SR, AGX_APPLE9_ENC_GET_SR_ZEXT16, NULL, 0,
             system.selector);
+         if (lower->cache.system_vreg[system.selector] != AGX_APPLE9_VREG_INVALID)
+            agx_apple9_block_last_instr(lower->program.current_block)->get_sr_kind =
+               AGX_APPLE9_GET_SR_ZEXT16;
       } else {
          /* Multi-slot async GET_SR reaches r0..r95 and auto-compacts to the
           * 4-byte form when allocated below r64. */
@@ -688,8 +694,10 @@ apple9_emit_dag_select(struct apple9_dag_lower *lower, nir_scalar predicate,
    if (result != AGX_APPLE9_VREG_INVALID &&
        compare.domain == APPLE9_COMPARE_FLOAT &&
        nir_scalar_chase_alu_src(predicate, 0).def->bit_size == 16) {
-      agx_apple9_block_last_instr(lower->program.current_block)->encoding =
-         AGX_APPLE9_ENC_HALF_COMPARE_SELECT;
+      struct agx_apple9_vir_instr *sel =
+         agx_apple9_block_last_instr(lower->program.current_block);
+      sel->encoding = AGX_APPLE9_ENC_HALF_COMPARE_SELECT;
+      sel->half_op = true;
    }
    return result;
 }
@@ -1175,6 +1183,9 @@ apple9_interpolation_position(struct apple9_dag_lower *lower,
    } else {
       coverage = apple9_dag_emit(lower, AGX_APPLE9_VIR_GET_SR,
                                  AGX_APPLE9_ENC_GET_COVERAGE, NULL, 0, 0x10c2);
+      if (coverage != AGX_APPLE9_VREG_INVALID)
+         agx_apple9_block_last_instr(lower->program.current_block)->get_sr_kind =
+            AGX_APPLE9_GET_SR_FIXED_SLOT1;
    }
    return apple9_dag_emit(lower, AGX_APPLE9_VIR_INTERPOLATION_POSITION,
                           AGX_APPLE9_ENC_INTERPOLATION_POSITION, &coverage, 1,
@@ -2499,6 +2510,9 @@ apple9_lower_dag_scalar(struct apple9_dag_lower *lower, nir_scalar scalar)
                      nir_intrinsic_load_sample_mask)) {
          value = apple9_dag_emit(lower, AGX_APPLE9_VIR_GET_SR,
             AGX_APPLE9_ENC_GET_COVERAGE, NULL, 0, 0x10c2);
+         if (value != AGX_APPLE9_VREG_INVALID)
+            agx_apple9_block_last_instr(lower->program.current_block)->get_sr_kind =
+               AGX_APPLE9_GET_SR_FIXED_SLOT1;
       } else if (nir_def_instr_type(scalar.def) == nir_instr_type_intrinsic &&
                  nir_def_as_intrinsic(scalar.def)->intrinsic ==
                     nir_intrinsic_load_exported_agx) {
@@ -3176,12 +3190,14 @@ apple9_lower_dag_scalar(struct apple9_dag_lower *lower, nir_scalar scalar)
          } else if (op == nir_op_fsat) {
             uint32_t source = apple9_lower_dag_source(lower, scalar, 0);
             if (source != AGX_APPLE9_VREG_INVALID) {
+               const bool is_half = scalar.def->bit_size == 16;
                value = apple9_dag_emit(
                   lower, AGX_APPLE9_VIR_FSAT,
-                  scalar.def->bit_size == 16
-                     ? AGX_APPLE9_ENC_HALF_SAT
-                     : AGX_APPLE9_ENC_FLOAT2_IMMEDIATE_EXTENDED,
+                  is_half ? AGX_APPLE9_ENC_HALF_SAT
+                          : AGX_APPLE9_ENC_FLOAT2_IMMEDIATE_EXTENDED,
                   &source, 1, 0);
+               if (value != AGX_APPLE9_VREG_INVALID && is_half)
+                  agx_apple9_block_last_instr(lower->program.current_block)->half_op = true;
             }
          } else if (op == nir_op_ffma || op == nir_op_ffma_weak) {
             uint32_t sources[3] = {
@@ -3631,6 +3647,8 @@ apple9_emit_coverage(struct apple9_dag_lower *lower, uint32_t affected,
    uint32_t publish[] = {control, control};
    control = apple9_dag_emit(lower, AGX_APPLE9_VIR_IOR,
       AGX_APPLE9_ENC_LOGIC_EXPORT, publish, 2, 0);
+   if (control != AGX_APPLE9_VREG_INVALID)
+      agx_apple9_block_last_instr(lower->program.current_block)->dest_is_pub = true;
    return control != AGX_APPLE9_VREG_INVALID &&
       (!tests || apple9_acquire_tile_preamble(lower)) &&
       (!tests || agx_apple9_vir_emit_side_effect(&lower->program,
@@ -3820,6 +3838,8 @@ apple9_emit_graphics_output(struct apple9_dag_lower *lower,
          uint32_t sources[] = {values[k], values[k]};
          exported = apple9_dag_emit(lower, AGX_APPLE9_VIR_IOR,
                                     AGX_APPLE9_ENC_LOGIC_EXPORT, sources, 2, 0);
+         if (exported != AGX_APPLE9_VREG_INVALID)
+            agx_apple9_block_last_instr(lower->program.current_block)->dest_is_pub = true;
          if (lower->share_exports && exported != AGX_APPLE9_VREG_INVALID &&
              lower->cache.export_memo_count < AGX_APPLE9_PUBLICATION_COUNT) {
             lower->cache.export_memo[lower->cache.export_memo_count++] =
@@ -4209,6 +4229,8 @@ apple9_emit_block(struct apple9_dag_lower *lower, struct util_dynarray *stores,
             uint32_t publication =
                apple9_dag_emit(lower, AGX_APPLE9_VIR_IOR,
                                AGX_APPLE9_ENC_LOGIC_EXPORT, sources, 2, 0);
+            if (publication != AGX_APPLE9_VREG_INVALID)
+               agx_apple9_block_last_instr(lower->program.current_block)->dest_is_pub = true;
             if (publication == AGX_APPLE9_VREG_INVALID ||
                 !agx_apple9_vir_emit_side_effect(
                    &lower->program, AGX_APPLE9_VIR_OBJECT_GRID_EXPORT,
@@ -4259,7 +4281,7 @@ apple9_emit_block(struct apple9_dag_lower *lower, struct util_dynarray *stores,
                   AGX_APPLE9_ENC_LOGIC_EXTENDED, extend, ARRAY_SIZE(extend), 0);
             }
             if (!agx_apple9_vir_emit_side_effect(
-                   &lower->program, AGX_APPLE9_VIR_SHARED_STORE,
+                   &lower->program, AGX_APPLE9_VIR_LOCAL_STORE,
                    index_kind == AGX_APPLE9_LOCAL_INDEX_GPR
                       ? AGX_APPLE9_ENC_LOCAL_STORE_INDEXED
                       : AGX_APPLE9_ENC_LOCAL_STORE,
@@ -4422,6 +4444,9 @@ apple9_emit_block(struct apple9_dag_lower *lower, struct util_dynarray *stores,
                                       AGX_APPLE9_VIR_PUBLICATION_TUPLE,
                                       AGX_APPLE9_ENC_PUBLICATION_PAIR, 2,
                                       fields, 2, split);
+            if (value != AGX_APPLE9_VREG_INVALID)
+               agx_apple9_block_last_instr(lower->program.current_block)->pub_layout =
+                  AGX_APPLE9_PUB_LAYOUT_PAIR;
             uint32_t pair[] = {value, value + 1};
             if (value == AGX_APPLE9_VREG_INVALID ||
                 !apple9_acquire_tile_preamble(lower) ||

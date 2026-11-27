@@ -23,8 +23,8 @@ a9_emit_raw(struct agx_apple9_vir_program *p, enum agx_apple9_vir_opcode op,
 
 /* Unified texture parameter-publication + TEXTURE_SAMPLE descriptor. */
 struct a9_tex_desc {
-   enum agx_apple9_encoding pub_enc;
-   enum agx_apple9_encoding sample_enc;
+   enum agx_apple9_pub_layout pub_layout;
+   enum agx_apple9_texture_form texture_form;
    uint8_t pub_comps;
    uint8_t nr_pub_srcs;
    uint8_t sample_nr_srcs; /* 0 defaults to pub_comps */
@@ -247,6 +247,7 @@ a9_get_sr_async(struct agx_apple9_vir_program *p, uint8_t selector,
                   NULL, 0, ((uint32_t)datapath << 8) | selector);
    if (!ins)
       return AGX_APPLE9_VREG_INVALID;
+   ins->get_sr_kind = AGX_APPLE9_GET_SR_ASYNC;
    ins->producer_scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_AUTO;
    return ins->dest;
 }
@@ -306,8 +307,8 @@ a9_tex_2d(struct agx_apple9_vir_program *p, const uint32_t coords[2],
    if (!coords || (imm_lod && lod_uq4_2 > 63))
       return AGX_APPLE9_VREG_INVALID;
    const struct a9_tex_desc d = {
-      .pub_enc = AGX_APPLE9_ENC_TEXTURE_COORDS_MOV,
-      .sample_enc = AGX_APPLE9_ENC_TEXTURE_SAMPLE,
+      .pub_layout = AGX_APPLE9_PUB_LAYOUT_TEXTURE_COORDS_MOV,
+      .texture_form = AGX_APPLE9_TEX_FORM_SAMPLE,
       .pub_comps = 2,
       .nr_pub_srcs = 2,
       .texture = texture,
@@ -326,8 +327,8 @@ a9_tex_lod(struct agx_apple9_vir_program *p, const uint32_t coords[2],
    if (!coords)
       return AGX_APPLE9_VREG_INVALID;
    const struct a9_tex_desc d = {
-      .pub_enc = AGX_APPLE9_ENC_TEXTURE_LOD_PARAMS,
-      .sample_enc = AGX_APPLE9_ENC_TEXTURE_LOD,
+      .pub_layout = AGX_APPLE9_PUB_LAYOUT_TEXTURE_LOD,
+      .texture_form = AGX_APPLE9_TEX_FORM_LOD,
       .pub_comps = 4,
       .nr_pub_srcs = 3,
       .texture = texture,
@@ -365,8 +366,8 @@ a9_tex_volume(struct agx_apple9_vir_program *p, const uint32_t coords[3],
       }
    }
    const struct a9_tex_desc d = {
-      .pub_enc = AGX_APPLE9_ENC_TEXTURE_VOLUME_PARAMS,
-      .sample_enc = AGX_APPLE9_ENC_TEXTURE_LOD,
+      .pub_layout = AGX_APPLE9_PUB_LAYOUT_TEXTURE_VOLUME,
+      .texture_form = AGX_APPLE9_TEX_FORM_LOD,
       .pub_comps = 4,
       .nr_pub_srcs = 4,
       .texture = texture,
@@ -389,8 +390,8 @@ a9_tex_1d(struct agx_apple9_vir_program *p, uint32_t coord,
    const bool array = layer_or_invalid != AGX_APPLE9_VREG_INVALID;
    if (!array && !fetch) {
       const struct a9_tex_desc d = {
-         .pub_enc = AGX_APPLE9_ENC_LOGIC_EXPORT,
-         .sample_enc = AGX_APPLE9_ENC_TEXTURE_SAMPLE,
+         .pub_layout = AGX_APPLE9_PUB_LAYOUT_SINGLE,
+         .texture_form = AGX_APPLE9_TEX_FORM_SAMPLE,
          .pub_comps = 1,
          .nr_pub_srcs = 1,
          .texture = texture,
@@ -402,10 +403,10 @@ a9_tex_1d(struct agx_apple9_vir_program *p, uint32_t coord,
    }
    const uint32_t s1 = array ? layer_or_invalid : coord;
    const struct a9_tex_desc d = {
-      .pub_enc = fetch ? AGX_APPLE9_ENC_TEXTURE_LOD_PARAMS
-                       : AGX_APPLE9_ENC_TEXTURE_COORDS,
-      .sample_enc = fetch ? AGX_APPLE9_ENC_TEXTURE_LOD
-                          : AGX_APPLE9_ENC_TEXTURE_SAMPLE,
+      .pub_layout = fetch ? AGX_APPLE9_PUB_LAYOUT_TEXTURE_LOD
+                          : AGX_APPLE9_PUB_LAYOUT_TEXTURE_COORDS,
+      .texture_form = fetch ? AGX_APPLE9_TEX_FORM_LOD
+                            : AGX_APPLE9_TEX_FORM_SAMPLE,
       .pub_comps = (uint8_t)(fetch ? 4u : 2u),
       .nr_pub_srcs = 3,
       .texture = texture,

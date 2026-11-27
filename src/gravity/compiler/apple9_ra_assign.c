@@ -325,7 +325,7 @@ a9_is_identity_ior(const struct agx_apple9_vir_program *program,
                    const struct agx_apple9_vir_instr *ins)
 {
    if (ins->op != AGX_APPLE9_VIR_IOR ||
-       ins->encoding != AGX_APPLE9_ENC_LOGIC_EXTENDED ||
+       ins->dest_is_pub ||
        ins->nr_srcs != 2 || ins->src[0] != ins->src[1] ||
        ins->dest == AGX_APPLE9_VREG_INVALID || ins->dest_components != 1 ||
        ins->publication_handoff || ins->alu_src_uniform_mask ||
@@ -545,8 +545,8 @@ a9_prepare_tuples_and_clobbers(struct agx_apple9_vir_program *program,
 
          /* Multi-word source tuple (width 2..4). */
          const bool is_load =
-            ins->encoding == AGX_APPLE9_ENC_DEVICE_LOAD_INDIRECT ||
-            ins->encoding == AGX_APPLE9_ENC_DEVICE_LOAD_POINTER;
+            agx_apple9_device_load_is_indirect(ins) ||
+            agx_apple9_device_load_is_pointer(ins);
 
          const struct agx_apple9_vir_instr *def =
             (s0 < def_cap) ? defs[s0] : NULL;
@@ -3557,8 +3557,8 @@ a9_assign_block(struct a9_ra_ctx *rctx, struct agx_apple9_block *block)
                      struct agx_apple9_vir_instr *u = cidx.use_nodes[id].ins;
                      unsigned uns = agx_apple9_vir_nr_srcs(u);
                      bool u_is_load =
-                        u->encoding == AGX_APPLE9_ENC_DEVICE_LOAD_INDIRECT ||
-                        u->encoding == AGX_APPLE9_ENC_DEVICE_LOAD_POINTER;
+                        agx_apple9_device_load_is_indirect(u) ||
+                        agx_apple9_device_load_is_pointer(u);
                      for (unsigned s = 0; s < uns && s < AGX_APPLE9_MAX_VIR_SRCS; ++s) {
                         if (agx_apple9_vir_src(u, s) == dv) {
                            *agx_apple9_vir_src_ptr(u, s) = repl_sv;
@@ -4058,7 +4058,6 @@ a9_remove_empty_else(struct agx_apple9_vir_program *p)
        * with no branch landing between them collapses to an inverted
        * EXEC_MASK_PUSH. */
       if (cur->op == AGX_APPLE9_VIR_EXEC_MASK_PUSH &&
-          cur->encoding == AGX_APPLE9_ENC_EXEC_MASK_PUSH &&
           (cur->immediate & 0xffu) <=
              AGX_APPLE9_EXEC_MASK_PREDICATE(AGX_APPLE9_PREDICATE_BANK_COUNT - 1u) &&
           next->op == AGX_APPLE9_VIR_EXEC_MASK_ELSE &&
@@ -4528,7 +4527,7 @@ a9_lower_to_physical_vir(struct agx_apple9_vir_program *program,
          p_ins.phi_src_count = 0;
          p_ins.scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_NONE;
          p_ins.device_load_index_kind =
-            p_ins.encoding == AGX_APPLE9_ENC_DEVICE_LOAD_POINTER
+            agx_apple9_device_load_is_pointer(&p_ins)
                ? AGX_APPLE9_DEVICE_LOAD_INDEX_NONE
             : (p_ins.live_after_mask & 1u)
                ? AGX_APPLE9_DEVICE_LOAD_INDEX_RETAINED_GPR
@@ -4786,15 +4785,11 @@ a9_instr_compact_alu_eligible(const struct agx_apple9_vir_instr *ins)
    case AGX_APPLE9_VIR_MOV:
       return !inline_mask;
    case AGX_APPLE9_VIR_IOR_UNIFORM:
-      return ins->encoding == AGX_APPLE9_ENC_UNIFORM_MOVE;
+      return ins->nr_srcs == 0;
    case AGX_APPLE9_VIR_IMM:
-      return ins->encoding == AGX_APPLE9_ENC_MOV_IMM32 &&
-             ins->immediate <= 0x7fu;
+      return ins->immediate <= 0x7fu;
    case AGX_APPLE9_VIR_GET_SR:
-      return ins->encoding == AGX_APPLE9_ENC_GET_SR_EXTENDED ||
-             ins->encoding == AGX_APPLE9_ENC_GET_DRAW_ID ||
-             ins->encoding == AGX_APPLE9_ENC_GET_COVERAGE ||
-             ins->encoding == AGX_APPLE9_ENC_GET_SR_ZEXT16;
+      return ins->get_sr_kind != AGX_APPLE9_GET_SR_SYNC;
    case AGX_APPLE9_VIR_F2F16:
    case AGX_APPLE9_VIR_F2BF:
       return true;
