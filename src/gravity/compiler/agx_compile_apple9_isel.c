@@ -463,8 +463,11 @@ apple9_attach_indirect_address(struct agx_apple9_vir_program *program,
       return false;
    }
    ins->u.mem.global = true;
-   ins->src[ins->nr_srcs++] = address;
-   ins->src[ins->nr_srcs++] = address + 1;
+   if (!agx_apple9_vir_push_src(ins, a9_ssa(address)) ||
+       !agx_apple9_vir_push_src(ins, a9_ssa(address + 1))) {
+      program->oom = true;
+      return false;
+   }
    agx_apple9_invalidate_uses(program);
    return true;
 }
@@ -1871,8 +1874,12 @@ apple9_lower_dag_scalar(struct apple9_dag_lower *lower, nir_scalar scalar)
             lower->reason = "Apple9 register sampler index needs a register texture index";
             return AGX_APPLE9_VREG_INVALID;
          }
-         for (unsigned h = 0; h < handle_count; ++h)
-            sample->src[sample->nr_srcs++] = handles[h];
+         for (unsigned h = 0; h < handle_count; ++h) {
+            if (!agx_apple9_vir_push_src(sample, a9_ssa(handles[h]))) {
+               lower->program.oom = true;
+               return AGX_APPLE9_VREG_INVALID;
+            }
+         }
          agx_apple9_invalidate_uses(&lower->program);
       }
       sample->u.tex.lod_query = tex->backend_flags & AGX_APPLE9_TEXTURE_LOD_QUERY;
@@ -1891,7 +1898,7 @@ apple9_lower_dag_scalar(struct apple9_dag_lower *lower, nir_scalar scalar)
          }
       } else {
          sample->u.tex.result_mask = mask;
-         sample->dest_components = util_bitcount(mask);
+         sample->dst.comps = util_bitcount(mask);
       }
       unsigned packed = 0;
       for (unsigned c = 0; c < color_comps; ++c) {
@@ -3519,7 +3526,7 @@ apple9_emit_coverage(struct apple9_dag_lower *lower, uint32_t affected,
    uint32_t publish[] = {control, control};
    control = apple9_dag_emit(lower, AGX_APPLE9_VIR_IOR, publish, 2, 0);
    if (control != AGX_APPLE9_VREG_INVALID)
-      agx_apple9_block_last_instr(lower->program.current_block)->dest_is_pub = true;
+      agx_apple9_block_last_instr(lower->program.current_block)->dst.is_pub = true;
    return control != AGX_APPLE9_VREG_INVALID &&
       (!tests || apple9_acquire_tile_preamble(lower)) &&
       (!tests || agx_apple9_vir_emit_side_effect(&lower->program,
@@ -3707,7 +3714,7 @@ apple9_emit_graphics_output(struct apple9_dag_lower *lower,
          uint32_t sources[] = {values[k], values[k]};
          exported = apple9_dag_emit(lower, AGX_APPLE9_VIR_IOR, sources, 2, 0);
          if (exported != AGX_APPLE9_VREG_INVALID)
-            agx_apple9_block_last_instr(lower->program.current_block)->dest_is_pub = true;
+            agx_apple9_block_last_instr(lower->program.current_block)->dst.is_pub = true;
          if (lower->share_exports && exported != AGX_APPLE9_VREG_INVALID &&
              lower->cache.export_memo_count < AGX_APPLE9_PUBLICATION_COUNT) {
             lower->cache.export_memo[lower->cache.export_memo_count++] =
@@ -4086,7 +4093,7 @@ apple9_emit_block(struct apple9_dag_lower *lower, struct util_dynarray *stores,
             uint32_t publication =
                apple9_dag_emit(lower, AGX_APPLE9_VIR_IOR, sources, 2, 0);
             if (publication != AGX_APPLE9_VREG_INVALID)
-               agx_apple9_block_last_instr(lower->program.current_block)->dest_is_pub = true;
+               agx_apple9_block_last_instr(lower->program.current_block)->dst.is_pub = true;
             if (publication == AGX_APPLE9_VREG_INVALID ||
                 !agx_apple9_vir_emit_side_effect(
                    &lower->program, AGX_APPLE9_VIR_OBJECT_GRID_EXPORT, &publication, 1, 0))
@@ -4565,10 +4572,16 @@ apple9_emit_block(struct apple9_dag_lower *lower, struct util_dynarray *stores,
             struct agx_apple9_vir_instr *sample =
                agx_apple9_block_last_instr(lower->program.current_block);
             sample->u.tex.texture_bindless = true;
-            sample->src[sample->nr_srcs++] = tex_handle;
+            if (!agx_apple9_vir_push_src(sample, a9_ssa(tex_handle))) {
+               lower->program.oom = true;
+               return false;
+            }
             if (bindless_sampler) {
                sample->u.tex.sampler_bindless = true;
-               sample->src[sample->nr_srcs++] = sampler_handle;
+               if (!agx_apple9_vir_push_src(sample, a9_ssa(sampler_handle))) {
+                  lower->program.oom = true;
+                  return false;
+               }
             }
             sample->memory_coherent = coherent;
             sample->memory_volatile = is_volatile;
@@ -4582,7 +4595,7 @@ apple9_emit_block(struct apple9_dag_lower *lower, struct util_dynarray *stores,
                }
             } else {
                sample->u.tex.result_mask = mask;
-               sample->dest_components = util_bitcount(mask);
+               sample->dst.comps = util_bitcount(mask);
             }
             unsigned packed = 0;
             for (unsigned c = 0; c < color_comps; ++c) {

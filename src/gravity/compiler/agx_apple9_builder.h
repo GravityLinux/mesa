@@ -13,9 +13,14 @@
 extern "C" {
 #endif
 
-/* Generic VIR instruction emitter. Allocates dest_components SSA values when
- * dest_components > 0 (rolling back on OOM), or emits a side-effect instruction
- * when dest_components == 0. Returns NULL on failure. */
+/* Generic VIR instruction emitters. Allocate dest_components SSA values when
+ * dest_components > 0 (rolling back on OOM), or emit a side-effect instruction
+ * when dest_components == 0. Return NULL on failure. */
+struct agx_apple9_vir_instr *
+a9_emit_srcs(struct agx_apple9_vir_program *p, enum agx_apple9_vir_opcode op,
+             unsigned dest_components, const struct a9_src *srcs,
+             unsigned nr_srcs, uint32_t immediate);
+
 struct agx_apple9_vir_instr *
 a9_emit_raw(struct agx_apple9_vir_program *p, enum agx_apple9_vir_opcode op,
             unsigned dest_components, const uint32_t *srcs, unsigned nr_srcs,
@@ -78,6 +83,30 @@ a9_srcs_valid(const struct agx_apple9_vir_program *p, const uint32_t *srcs,
    return true;
 }
 
+static inline bool
+a9_src_list_valid(const struct agx_apple9_vir_program *p,
+                  const struct a9_src *srcs, unsigned nr_srcs)
+{
+   if (!p || nr_srcs > AGX_APPLE9_MAX_VIR_SRCS || (nr_srcs && !srcs))
+      return false;
+   for (unsigned i = 0; i < nr_srcs; ++i) {
+      if (srcs[i].kind == A9_LOC_SSA && srcs[i].value >= p->value_count)
+         return false;
+   }
+   return true;
+}
+
+static inline struct agx_apple9_vir_instr *
+a9_emit_srcs_checked(struct agx_apple9_vir_program *p,
+                     enum agx_apple9_vir_opcode op, unsigned dest_components,
+                     const struct a9_src *srcs, unsigned nr_srcs,
+                     uint32_t immediate)
+{
+   if (!a9_src_list_valid(p, srcs, nr_srcs))
+      return NULL;
+   return a9_emit_srcs(p, op, dest_components, srcs, nr_srcs, immediate);
+}
+
 static inline struct agx_apple9_vir_instr *
 a9_emit_checked(struct agx_apple9_vir_program *p, enum agx_apple9_vir_opcode op,
                 unsigned dest_components, const uint32_t *srcs,
@@ -95,7 +124,7 @@ a9_tuple(struct agx_apple9_vir_program *p, enum agx_apple9_vir_opcode op,
 {
    struct agx_apple9_vir_instr *ins =
       a9_emit_checked(p, op, dest_components, srcs, nr_srcs, immediate);
-   return ins ? ins->dest : AGX_APPLE9_VREG_INVALID;
+   return ins ? ins->dst.value : AGX_APPLE9_VREG_INVALID;
 }
 
 static inline uint32_t
@@ -125,27 +154,20 @@ static inline uint32_t
 a9_alu2_imm(struct agx_apple9_vir_program *p, enum agx_apple9_vir_opcode op,
             uint32_t s0, uint32_t imm_val, uint32_t immediate)
 {
+   const struct a9_src srcs[2] = {a9_ssa(s0), a9_imm(imm_val)};
    struct agx_apple9_vir_instr *ins =
-      a9_emit_checked(p, op, 1, &s0, 1, immediate);
-   if (!ins)
-      return AGX_APPLE9_VREG_INVALID;
-   ins->u.alu.src_immediate_mask = BITFIELD_BIT(1);
-   ins->u.alu.src_value[1] = imm_val;
-   return ins->dest;
+      a9_emit_srcs_checked(p, op, 1, srcs, 2, immediate);
+   return ins ? ins->dst.value : AGX_APPLE9_VREG_INVALID;
 }
 
 static inline uint32_t
 a9_alu3_imm(struct agx_apple9_vir_program *p, enum agx_apple9_vir_opcode op,
             uint32_t s0, uint32_t s1, uint32_t imm_val, uint32_t immediate)
 {
-   const uint32_t srcs[2] = {s0, s1};
+   const struct a9_src srcs[3] = {a9_ssa(s0), a9_ssa(s1), a9_imm(imm_val)};
    struct agx_apple9_vir_instr *ins =
-      a9_emit_checked(p, op, 1, srcs, 2, immediate);
-   if (!ins)
-      return AGX_APPLE9_VREG_INVALID;
-   ins->u.alu.src_immediate_mask = BITFIELD_BIT(2);
-   ins->u.alu.src_value[2] = imm_val;
-   return ins->dest;
+      a9_emit_srcs_checked(p, op, 1, srcs, 3, immediate);
+   return ins ? ins->dst.value : AGX_APPLE9_VREG_INVALID;
 }
 
 static inline uint32_t
@@ -158,9 +180,11 @@ a9_iadd_sat(struct agx_apple9_vir_program *p, uint32_t a, uint32_t b,
    if (!ins)
       return AGX_APPLE9_VREG_INVALID;
    ins->saturate = true;
-   if (is_signed)
-      ins->u.alu.src_sext_mask = 3;
-   return ins->dest;
+   if (is_signed) {
+      ins->srcs[0].sext = 1u;
+      ins->srcs[1].sext = 1u;
+   }
+   return ins->dst.value;
 }
 
 uint32_t a9_subgroup_reduce(struct agx_apple9_vir_program *p,
@@ -215,7 +239,7 @@ a9_coefficients(struct agx_apple9_vir_program *p, unsigned coefficient)
    if (!ins)
       return AGX_APPLE9_VREG_INVALID;
    ins->producer_scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_AUTO;
-   return ins->dest;
+   return ins->dst.value;
 }
 
 static inline uint32_t
@@ -238,7 +262,7 @@ a9_get_sr_async(struct agx_apple9_vir_program *p, uint8_t selector,
       return AGX_APPLE9_VREG_INVALID;
    ins->u.sr.kind = AGX_APPLE9_GET_SR_ASYNC;
    ins->producer_scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_AUTO;
-   return ins->dest;
+   return ins->dst.value;
 }
 
 static inline bool
@@ -263,7 +287,8 @@ a9_mesh_control(struct agx_apple9_vir_program *p, uint32_t primitives,
       a9_emit_checked(p, AGX_APPLE9_VIR_MESH_CONTROL, 0, src, 2, 0);
    if (!ins)
       return false;
-   ins->u.alu.src_half_mask = 3;
+   ins->srcs[0].half = 1u;
+   ins->srcs[1].half = 1u;
    ins->mesh_control42 = control42;
    return true;
 }

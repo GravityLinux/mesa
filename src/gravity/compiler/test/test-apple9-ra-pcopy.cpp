@@ -619,10 +619,10 @@ TEST_F(Apple9RaPcopyTest, LowerPhiEdgeDiamondBeforeLogicalEnd)
     * v5 (r4), creating a genuine GPR 2-cycle (r4 <-> r5)! */
    agx_apple9_vir_instr *phi_a_ins = agx_apple9_block_first_instr(b3);
    agx_apple9_vir_instr *phi_b_ins = agx_apple9_instr_next(phi_a_ins);
-   *agx_apple9_vir_src_ptr(phi_a_ins, 0) = v2;
-   *agx_apple9_vir_src_ptr(phi_a_ins, 1) = v4;
-   *agx_apple9_vir_src_ptr(phi_b_ins, 0) = v3;
-   *agx_apple9_vir_src_ptr(phi_b_ins, 1) = v5;
+   *a9_src_ptr(phi_a_ins, 0) = a9_ssa(v2);
+   *a9_src_ptr(phi_a_ins, 1) = a9_ssa(v4);
+   *a9_src_ptr(phi_b_ins, 0) = a9_ssa(v3);
+   *a9_src_ptr(phi_b_ins, 1) = a9_ssa(v5);
 
    apple9_ra_validate_error err = {};
    ASSERT_TRUE(apple9_ra_validate_ssa(&p, &err)) << err.message;
@@ -698,10 +698,10 @@ TEST_F(Apple9RaPcopyTest, LowerPhiEdgeMixedGprMemLoop)
     *               phi_mem gets sum (r5) on backedge -> mixed r5 <-> m0 cycle! */
    agx_apple9_vir_instr *p_gpr_ins = agx_apple9_block_first_instr(b1);
    agx_apple9_vir_instr *p_mem_ins = agx_apple9_instr_next(p_gpr_ins);
-   *agx_apple9_vir_src_ptr(p_gpr_ins, 0) = v0;
-   *agx_apple9_vir_src_ptr(p_gpr_ins, 1) = phi_mem;
-   *agx_apple9_vir_src_ptr(p_mem_ins, 0) = v1;
-   *agx_apple9_vir_src_ptr(p_mem_ins, 1) = sum;
+   *a9_src_ptr(p_gpr_ins, 0) = a9_ssa(v0);
+   *a9_src_ptr(p_gpr_ins, 1) = a9_ssa(phi_mem);
+   *a9_src_ptr(p_mem_ins, 0) = a9_ssa(v1);
+   *a9_src_ptr(p_mem_ins, 1) = a9_ssa(sum);
 
    apple9_ra_validate_error err = {};
    ASSERT_TRUE(apple9_ra_validate_ssa(&p, &err)) << err.message;
@@ -798,10 +798,10 @@ TEST_F(Apple9RaPcopyTest, WideSidebandPhiOver10Preds)
       cfg_add_edge(leaves[i], merge);
 
    agx_apple9_vir_instr *phi_ins = agx_apple9_block_first_instr(merge);
-   ASSERT_NE(phi_ins->u.phi.srcs, nullptr);
+   ASSERT_NE(phi_ins->ext_srcs, nullptr);
    ASSERT_EQ(agx_apple9_vir_nr_srcs(phi_ins), N);
    for (unsigned i = 0; i < N; ++i)
-      *agx_apple9_vir_src_ptr(phi_ins, i) = leaf_vals[i];
+      *a9_src_ptr(phi_ins, i) = a9_ssa(leaf_vals[i]);
 
    apple9_ra_validate_error err = {};
    ASSERT_TRUE(apple9_ra_validate_ssa(&p, &err)) << err.message;
@@ -935,7 +935,7 @@ TEST_F(Apple9RaPcopyTest, ValidateSsaCatchesBadPhiArityAndPlacement)
    cfg_add_edge(b2, b3);
 
    agx_apple9_vir_instr *phi = agx_apple9_block_first_instr(b3);
-   *agx_apple9_vir_src_ptr(phi, 0) = v1;
+   *a9_src_ptr(phi, 0) = a9_ssa(v1);
 
    apple9_ra_validate_error err = {};
    EXPECT_FALSE(apple9_ra_validate_ssa(&p, &err));
@@ -944,8 +944,8 @@ TEST_F(Apple9RaPcopyTest, ValidateSsaCatchesBadPhiArityAndPlacement)
 
    /* Fix arity to 2, then place a body instruction BEFORE the PHI */
    ASSERT_TRUE(agx_apple9_vir_phi_alloc_srcs(phi, 2));
-   *agx_apple9_vir_src_ptr(phi, 0) = v1;
-   *agx_apple9_vir_src_ptr(phi, 1) = v2;
+   *a9_src_ptr(phi, 0) = a9_ssa(v1);
+   *a9_src_ptr(phi, 1) = a9_ssa(v2);
    ASSERT_TRUE(apple9_ra_validate_ssa(&p, &err)) << err.message;
 
    emit_imm(99);
@@ -971,15 +971,15 @@ TEST_F(Apple9RaPcopyTest, ValidateSsaCatchesCollectSplitArity)
    apple9_ra_validate_error err = {};
    ASSERT_TRUE(apple9_ra_validate_ssa(&p, &err)) << err.message;
 
-   /* Corrupt SPLIT dest_components from 2 to 1 (mismatch vs 2-comp COLLECT) */
+   /* Corrupt SPLIT dst.comps from 2 to 1 (mismatch vs 2-comp COLLECT) */
    agx_apple9_vir_instr *split_ins = agx_apple9_block_last_instr(b0);
-   split_ins->dest_components = 1;
+   split_ins->dst.comps = 1;
    EXPECT_FALSE(apple9_ra_validate_ssa(&p, &err));
    EXPECT_NE(std::string(err.message).find("VIR_SPLIT"), std::string::npos)
       << err.message;
 
    /* Restore SPLIT, corrupt COLLECT nr_srcs */
-   split_ins->dest_components = 2;
+   split_ins->dst.comps = 2;
    agx_apple9_vir_instr *collect_ins = agx_apple9_instr_prev(split_ins);
    collect_ins->nr_srcs = 1;
    EXPECT_FALSE(apple9_ra_validate_ssa(&p, &err));
@@ -1047,8 +1047,8 @@ TEST_F(Apple9RaPcopyTest, ValidatePostRaCatchesClobberedLiveGprAndLoopClobber)
       cfg_add_edge(b1, b2);
 
       auto *phi = agx_apple9_block_first_instr(b1);
-      *agx_apple9_vir_src_ptr(phi, 0) = v_init;
-      *agx_apple9_vir_src_ptr(phi, 1) = v_next;
+      *a9_src_ptr(phi, 0) = a9_ssa(v_init);
+      *a9_src_ptr(phi, 1) = a9_ssa(v_next);
 
       std::vector<uint8_t> gpr(p.value_count, 0);
       gpr[v_inv] = 5;
@@ -1164,13 +1164,6 @@ TEST_F(Apple9RaPcopyTest, ValidatePostRaCatchesBadKillMask)
    EXPECT_FALSE(apple9_ra_validate_post_ra(&p, &assign, &err));
    EXPECT_NE(std::string(err.message).find("kill_mask"), std::string::npos)
       << err.message;
-
-   /* Clear false kill, set out-of-range bit 5 on 2-src ins[2] */
-   agx_apple9_vir_set_src_killed(a9_test_instr(&p, 2), 0, false);
-   agx_apple9_vir_set_src_killed(a9_test_instr(&p, 2), 5, true);
-   EXPECT_FALSE(apple9_ra_validate_post_ra(&p, &assign, &err));
-   EXPECT_NE(std::string(err.message).find("kill_mask"), std::string::npos)
-      << err.message;
 }
 
 TEST_F(Apple9RaPcopyTest, ValidatePostRaCatchesClobberAndReuseKilledAndTuple)
@@ -1194,8 +1187,8 @@ TEST_F(Apple9RaPcopyTest, ValidatePostRaCatchesClobberAndReuseKilledAndTuple)
       apple9_ra_validate_error err = {};
       ASSERT_TRUE(apple9_ra_validate_post_ra(&p, &assign, &err)) << err.message;
 
-      /* Marking retain_mask bit 0 forbids reusing r2 */
-      a9_test_instr(&p, 2)->retain_mask = 1u;
+      /* Marking src 0 retained forbids reusing r2 */
+      a9_src_ptr(a9_test_instr(&p, 2), 0)->retain = 1u;
       EXPECT_FALSE(apple9_ra_validate_post_ra(&p, &assign, &err));
       EXPECT_NE(std::string(err.message).find("retained"), std::string::npos)
          << err.message;
@@ -1346,8 +1339,8 @@ TEST_F(Apple9RaPcopyTest, ThenArmTrailingExecMaskElsePlacesPhiCopiesBeforeElse)
    cfg_add_edge(b_else, b_merge);
 
    agx_apple9_vir_instr *phi_ins = agx_apple9_block_first_instr(b_merge);
-   *agx_apple9_vir_src_ptr(phi_ins, 0) = v_then;
-   *agx_apple9_vir_src_ptr(phi_ins, 1) = v_else;
+   *a9_src_ptr(phi_ins, 0) = a9_ssa(v_then);
+   *a9_src_ptr(phi_ins, 1) = a9_ssa(v_else);
 
    /* Anchor for b_then must be EXEC_MASK_ELSE, not JMP_EXEC_NONE. */
    agx_apple9_vir_instr *anchor = apple9_ra_block_logical_end_anchor(b_then);
@@ -1373,7 +1366,7 @@ TEST_F(Apple9RaPcopyTest, ThenArmTrailingExecMaskElsePlacesPhiCopiesBeforeElse)
    agx_apple9_vir_instr *i1 = agx_apple9_instr_next(i0);
    ASSERT_NE(i1, nullptr);
    EXPECT_EQ(i1->op, AGX_APPLE9_VIR_MOV);
-   EXPECT_EQ(i1->dest, 4u);
+   EXPECT_EQ(i1->dst.value, 4u);
    agx_apple9_vir_instr *i2 = agx_apple9_instr_next(i1);
    ASSERT_NE(i2, nullptr);
    EXPECT_EQ(i2->op, AGX_APPLE9_VIR_EXEC_MASK_ELSE);
@@ -1515,12 +1508,12 @@ TEST_F(Apple9RaPcopyTest, PhiEdgeCompactImmediateLoweringAndValidator)
    agx_apple9_vir_instr *i_lo = agx_apple9_block_first_instr(b3);
    agx_apple9_vir_instr *i_mid = agx_apple9_instr_next(i_lo);
    agx_apple9_vir_instr *i_hi = agx_apple9_instr_next(i_mid);
-   *agx_apple9_vir_src_ptr(i_lo, 0) = v1;
-   *agx_apple9_vir_src_ptr(i_lo, 1) = c_small;
-   *agx_apple9_vir_src_ptr(i_mid, 0) = v1;
-   *agx_apple9_vir_src_ptr(i_mid, 1) = c_zero;
-   *agx_apple9_vir_src_ptr(i_hi, 0) = v1;
-   *agx_apple9_vir_src_ptr(i_hi, 1) = c_big;
+   *a9_src_ptr(i_lo, 0) = a9_ssa(v1);
+   *a9_src_ptr(i_lo, 1) = a9_ssa(c_small);
+   *a9_src_ptr(i_mid, 0) = a9_ssa(v1);
+   *a9_src_ptr(i_mid, 1) = a9_ssa(c_zero);
+   *a9_src_ptr(i_hi, 0) = a9_ssa(v1);
+   *a9_src_ptr(i_hi, 1) = a9_ssa(c_big);
 
    std::vector<uint8_t> gpr(p.value_count, 0);
    gpr[c_zero] = 10;
@@ -1533,8 +1526,8 @@ TEST_F(Apple9RaPcopyTest, PhiEdgeCompactImmediateLoweringAndValidator)
    gpr[sum] = 6;
    for (unsigned i = 0; i < p.instruction_count; ++i) {
       if (a9_test_instr(&p, i)->op == AGX_APPLE9_VIR_IADD &&
-          a9_test_instr(&p, i)->dest != sum)
-         gpr[a9_test_instr(&p, i)->dest] = 7;
+          a9_test_instr(&p, i)->dst.value != sum)
+         gpr[a9_test_instr(&p, i)->dst.value] = 7;
    }
 
    apple9_ra_assignment assign = {};
@@ -1545,13 +1538,13 @@ TEST_F(Apple9RaPcopyTest, PhiEdgeCompactImmediateLoweringAndValidator)
    unsigned imm_compact = 0, imm_zero = 0, hi_imm = 0;
    for (agx_apple9_vir_instr *ins = agx_apple9_block_first_instr(b2); ins;
         ins = agx_apple9_instr_next(ins)) {
-      if (ins->op == AGX_APPLE9_VIR_IMM && ins->dest == 5u &&
+      if (ins->op == AGX_APPLE9_VIR_IMM && ins->dst.value == 5u &&
           ins->immediate == 7u)
          imm_compact++;
-      if (ins->op == AGX_APPLE9_VIR_IMM && ins->dest == 20u &&
+      if (ins->op == AGX_APPLE9_VIR_IMM && ins->dst.value == 20u &&
           ins->immediate == 0u)
          imm_zero++;
-      if (ins->op == AGX_APPLE9_VIR_IMM && ins->dest == 70u)
+      if (ins->op == AGX_APPLE9_VIR_IMM && ins->dst.value == 70u)
          hi_imm++;
    }
    EXPECT_EQ(imm_compact, 1u);

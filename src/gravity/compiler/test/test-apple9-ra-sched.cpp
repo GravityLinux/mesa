@@ -87,10 +87,10 @@ verify_ssa_def_before_use_in_block(const agx_apple9_vir_program *p,
    unsigned pos = 0;
    for (agx_apple9_vir_instr *I = agx_apple9_block_first_instr(blk); I;
         I = agx_apple9_instr_next(I), ++pos) {
-      if (I->dest != AGX_APPLE9_VREG_INVALID) {
-         for (unsigned c = 0; c < I->dest_components; ++c) {
-            if (I->dest + c < p->value_count)
-               def_pos[I->dest + c] = pos;
+      if (a9_dst_valid(I->dst)) {
+         for (unsigned c = 0; c < I->dst.comps; ++c) {
+            if (I->dst.value + c < p->value_count)
+               def_pos[I->dst.value + c] = pos;
          }
       }
    }
@@ -143,10 +143,10 @@ TEST(Apple9RaDce, EliminatesDeadPureAluChain)
    ASSERT_TRUE(apple9_ra_dce(&p));
    /* Only idx, live_a, live_b, live_sum, and store remain. */
    EXPECT_EQ(p.instruction_count, 5u);
-   EXPECT_EQ(a9_test_instr(&p, 0)->dest, idx);
-   EXPECT_EQ(a9_test_instr(&p, 1)->dest, live_a);
-   EXPECT_EQ(a9_test_instr(&p, 2)->dest, live_b);
-   EXPECT_EQ(a9_test_instr(&p, 3)->dest, live_sum);
+   EXPECT_EQ(a9_test_instr(&p, 0)->dst.value, idx);
+   EXPECT_EQ(a9_test_instr(&p, 1)->dst.value, live_a);
+   EXPECT_EQ(a9_test_instr(&p, 2)->dst.value, live_b);
+   EXPECT_EQ(a9_test_instr(&p, 3)->dst.value, live_sum);
    EXPECT_EQ(a9_test_instr(&p, 4)->op, AGX_APPLE9_VIR_DEVICE_STORE);
 
    agx_apple9_vir_finish(&p);
@@ -175,9 +175,9 @@ TEST(Apple9RaDce, PreservesPublicationHandoffAndDest)
 
    EXPECT_EQ(p.instruction_count, 2u);
    EXPECT_TRUE(block_contains(b0, handoff));
-   EXPECT_EQ(handoff->dead_dest_mask, 0u);
-   EXPECT_EQ(a9_test_instr(&p, 0)->dest, src);
-   EXPECT_EQ(a9_test_instr(&p, 1)->dest, handoff_val);
+   EXPECT_EQ(handoff->dst.dead_mask, 0u);
+   EXPECT_EQ(a9_test_instr(&p, 0)->dst.value, src);
+   EXPECT_EQ(a9_test_instr(&p, 1)->dst.value, handoff_val);
 
    agx_apple9_vir_finish(&p);
 }
@@ -225,12 +225,12 @@ TEST(Apple9RaDce, MarksPartialMultiDestDeadDestMask)
    ASSERT_TRUE(apple9_ra_dce(&p));
 
    EXPECT_TRUE(block_contains(b0, collect_ins));
-   EXPECT_EQ(collect_ins->dead_dest_mask, 0u);
+   EXPECT_EQ(collect_ins->dst.dead_mask, 0u);
    EXPECT_TRUE(block_contains(b0, split_ins));
-   EXPECT_EQ(split_ins->dead_dest_mask, (uint8_t)((1u << 1) | (1u << 3)));
+   EXPECT_EQ(split_ins->dst.dead_mask, (uint8_t)((1u << 1) | (1u << 3)));
 
    EXPECT_TRUE(block_contains(b0, vload_ins));
-   EXPECT_EQ(vload_ins->dead_dest_mask,
+   EXPECT_EQ(vload_ins->dst.dead_mask,
              (uint8_t)((1u << 0) | (1u << 2) | (1u << 3)));
 
    EXPECT_FALSE(block_contains(b0, dcollect_ins));
@@ -287,9 +287,9 @@ TEST(Apple9RaDce, PreservesSideEffectsAtomicsVolatileAndControlFlow)
    ASSERT_TRUE(apple9_ra_dce(&p));
 
    EXPECT_TRUE(block_contains(b0, vload_ins));
-   EXPECT_EQ(vload_ins->dead_dest_mask, 1u);
+   EXPECT_EQ(vload_ins->dst.dead_mask, 1u);
    EXPECT_TRUE(block_contains(b0, atom_ins));
-   EXPECT_EQ(atom_ins->dead_dest_mask, 1u);
+   EXPECT_EQ(atom_ins->dst.dead_mask, 1u);
    EXPECT_TRUE(block_contains(b0, atom_rec));
    EXPECT_TRUE(block_contains(b0, barrier));
    EXPECT_TRUE(block_contains(b0, halt));
@@ -335,10 +335,10 @@ TEST(Apple9RaDce, EliminatesDeadLoopPhiCycleAndKeepsLivePhi)
    unsigned p1 = agx_apple9_block_pred_index(b1, b1);
    ASSERT_NE(p0, UINT_MAX);
    ASSERT_NE(p1, UINT_MAX);
-   *agx_apple9_vir_src_ptr(live_phi_ins, p0) = live_init;
-   *agx_apple9_vir_src_ptr(live_phi_ins, p1) = live_next;
-   *agx_apple9_vir_src_ptr(dead_phi_ins, p0) = dead_init;
-   *agx_apple9_vir_src_ptr(dead_phi_ins, p1) = dead_next;
+   *a9_src_ptr(live_phi_ins, p0) = a9_ssa(live_init);
+   *a9_src_ptr(live_phi_ins, p1) = a9_ssa(live_next);
+   *a9_src_ptr(dead_phi_ins, p0) = a9_ssa(dead_init);
+   *a9_src_ptr(dead_phi_ins, p1) = a9_ssa(dead_next);
 
    agx_apple9_block_begin(&p, b2);
    ASSERT_TRUE(emit_dev_store(&p, 0, idx, live_next));
@@ -402,8 +402,8 @@ TEST(Apple9RaLiveness, DiamondCfgCanonicalPhiKillMaskAnd32BitUnits)
    unsigned p_right = agx_apple9_block_pred_index(b3, b2);
    ASSERT_NE(p_left, UINT_MAX);
    ASSERT_NE(p_right, UINT_MAX);
-   *agx_apple9_vir_src_ptr(phi, p_left) = left_val;
-   *agx_apple9_vir_src_ptr(phi, p_right) = right_val;
+   *a9_src_ptr(phi, p_left) = a9_ssa(left_val);
+   *a9_src_ptr(phi, p_right) = a9_ssa(right_val);
 
    apple9_ra_liveness_info live;
    ASSERT_TRUE(apple9_ra_liveness(&p, &live));
@@ -432,11 +432,15 @@ TEST(Apple9RaLiveness, DiamondCfgCanonicalPhiKillMaskAnd32BitUnits)
    EXPECT_TRUE(u_sparse_bitset_test(&live.live_in[b3->cfg_index], idx));
    EXPECT_EQ(u_sparse_bitset_count(&live.live_out[b3->cfg_index]), 0u);
 
-   /* Kill masks: duplicate operand v0 kills both bits (0x3). */
-   EXPECT_EQ(left_add->kill_mask, 0x3u);
-   EXPECT_EQ(right_add->kill_mask, 0x3u);
-   EXPECT_EQ(phi->kill_mask, 0u);
-   EXPECT_EQ(store->kill_mask, 0x3u);
+   /* Kill flags: duplicate operand v0 kills both sources. */
+   EXPECT_TRUE(agx_apple9_vir_src_killed(left_add, 0));
+   EXPECT_TRUE(agx_apple9_vir_src_killed(left_add, 1));
+   EXPECT_TRUE(agx_apple9_vir_src_killed(right_add, 0));
+   EXPECT_TRUE(agx_apple9_vir_src_killed(right_add, 1));
+   EXPECT_FALSE(agx_apple9_vir_src_killed(phi, 0));
+   EXPECT_FALSE(agx_apple9_vir_src_killed(phi, 1));
+   EXPECT_TRUE(agx_apple9_vir_src_killed(store, 0));
+   EXPECT_TRUE(agx_apple9_vir_src_killed(store, 1));
 
    /* Global peak GPRs = 3 (idx, v0, v1 at b0 exit). */
    EXPECT_EQ(live.block_peak_gprs[b0->cfg_index], 3u);
@@ -496,10 +500,10 @@ TEST(Apple9RaLiveness, LoopBackedgeKillMaskAndParallelPhiSwap)
    unsigned pl = agx_apple9_block_pred_index(hdr, latch);
    ASSERT_NE(pe, UINT_MAX);
    ASSERT_NE(pl, UINT_MAX);
-   *agx_apple9_vir_src_ptr(phi_a_ins, pe) = a0;
-   *agx_apple9_vir_src_ptr(phi_a_ins, pl) = phi_b;
-   *agx_apple9_vir_src_ptr(phi_b_ins, pe) = b0;
-   *agx_apple9_vir_src_ptr(phi_b_ins, pl) = step;
+   *a9_src_ptr(phi_a_ins, pe) = a9_ssa(a0);
+   *a9_src_ptr(phi_a_ins, pl) = a9_ssa(phi_b);
+   *a9_src_ptr(phi_b_ins, pe) = a9_ssa(b0);
+   *a9_src_ptr(phi_b_ins, pl) = a9_ssa(step);
 
    apple9_ra_liveness_info live;
    ASSERT_TRUE(apple9_ra_liveness(&p, &live));
@@ -566,7 +570,7 @@ TEST(Apple9RaLiveness, SidebandCanonicalPhiMoreThanTenPreds)
 
    uint32_t merged = agx_apple9_vir_emit_phi_canonical(&p, merge, kPreds);
    agx_apple9_vir_instr *phi = agx_apple9_last_instr(&p);
-   ASSERT_NE(phi->u.phi.srcs, nullptr);
+   ASSERT_NE(phi->ext_srcs, nullptr);
    ASSERT_EQ(agx_apple9_vir_nr_srcs(phi), kPreds);
    ASSERT_TRUE(emit_dev_store(&p, 0, idx, merged));
 
@@ -575,7 +579,7 @@ TEST(Apple9RaLiveness, SidebandCanonicalPhiMoreThanTenPreds)
    for (unsigned i = 0; i < kPreds; ++i) {
       unsigned pidx = agx_apple9_block_pred_index(merge, arms[i]);
       ASSERT_NE(pidx, UINT_MAX);
-      *agx_apple9_vir_src_ptr(phi, pidx) = arm_vals[i];
+      *a9_src_ptr(phi, pidx) = a9_ssa(arm_vals[i]);
    }
 
    apple9_ra_liveness_info live;
@@ -623,12 +627,12 @@ TEST(Apple9RaLiveness, SkipsPublicationsInlineUniformsAndUnreachableBlocks)
    uint32_t gpr_x = emit_imm(&p, 1);
    /* Publication value marked via program.publication[]. */
    uint32_t pub_val = emit_imm(&p, 2);
-   /* ALU instruction with inline uniform in slot 1 (only gpr_x in src[0]). */
+   /* ALU instruction with inline uniform in slot 1 (gpr_x in srcs[0]). */
    uint32_t add_u = agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_IADD,
                                         &gpr_x, 1, 0);
    agx_apple9_vir_instr *add_u_ins = agx_apple9_last_instr(&p);
-   add_u_ins->u.alu.src_uniform_mask = 1u << 1;
-   add_u_ins->u.alu.src_value[1] = 4;
+   add_u_ins->srcs[1] = a9_uni(4);
+   add_u_ins->nr_srcs = 2;
 
    /* Side-effect consuming both add_u (GPR) and pub_val (publication). */
    const uint32_t pair_srcs[2] = {add_u, pub_val};
@@ -649,7 +653,8 @@ TEST(Apple9RaLiveness, SkipsPublicationsInlineUniformsAndUnreachableBlocks)
    /* Uses gpr_x in an unreachable block; must NOT keep gpr_x live past entry. */
    uint32_t dead_use = emit_iadd(&p, gpr_x, gpr_x);
    agx_apple9_vir_instr *dead_ins = agx_apple9_last_instr(&p);
-   dead_ins->kill_mask = 0x3u; /* Stale kill_mask must be cleared. */
+   agx_apple9_vir_set_src_killed(dead_ins, 0, true); /* Stale kills must be cleared. */
+   agx_apple9_vir_set_src_killed(dead_ins, 1, true);
    (void)dead_use;
 
    p.publication = (bool *)calloc(p.value_count, sizeof(bool));
@@ -673,7 +678,8 @@ TEST(Apple9RaLiveness, SkipsPublicationsInlineUniformsAndUnreachableBlocks)
    EXPECT_FALSE(u_sparse_bitset_test(&live.live_out[entry->cfg_index], gpr_x));
    EXPECT_FALSE(u_sparse_bitset_test(&live.live_in[entry->cfg_index], pub_val));
    EXPECT_EQ(live.peak_live_gprs, 1u);
-   EXPECT_EQ(dead_ins->kill_mask, 0u);
+   EXPECT_FALSE(agx_apple9_vir_src_killed(dead_ins, 0));
+   EXPECT_FALSE(agx_apple9_vir_src_killed(dead_ins, 1));
 
    apple9_ra_liveness_finish(&live);
    agx_apple9_vir_finish(&p);
@@ -959,9 +965,9 @@ TEST(Apple9RaPressureSchedule, RespectsLowBankR0R15ConstrainedLifetimes)
    unsigned cur_low = 0, peak_low = 0;
    for (agx_apple9_vir_instr *I = agx_apple9_block_last_instr(b0); I;
         I = agx_apple9_instr_prev(I)) {
-      if (I->dest != AGX_APPLE9_VREG_INVALID) {
-         for (unsigned c = 0; c < I->dest_components; ++c) {
-            uint32_t d = I->dest + c;
+      if (a9_dst_valid(I->dst)) {
+         for (unsigned c = 0; c < I->dst.comps; ++c) {
+            uint32_t d = I->dst.value + c;
             if (d < p.value_count && live[d]) {
                live[d] = false;
                if (is_low[d])
@@ -1275,15 +1281,16 @@ TEST(Apple9RaPressureSchedule, CapsInFlightDeviceLoadsAtFourWave)
    for (struct agx_apple9_vir_instr *I = agx_apple9_block_first_instr(b0); I;
         I = agx_apple9_instr_next(I)) {
       for (unsigned i = 0; i < 8; ++i) {
-         if (I->dest == load_vals[i]) {
+         if (a9_dst_valid(I->dst) && I->dst.value == load_vals[i]) {
             pending[i] = true;
             inflight++;
             max_inflight = std::max(max_inflight, inflight);
          }
       }
       for (unsigned s = 0; s < I->nr_srcs; ++s) {
+         uint32_t sv = agx_apple9_vir_src(I, s);
          for (unsigned i = 0; i < 8; ++i) {
-            if (pending[i] && I->src[s] == load_vals[i]) {
+            if (pending[i] && sv == load_vals[i]) {
                pending[i] = false;
                inflight--;
             }
@@ -1346,15 +1353,16 @@ TEST(Apple9RaPressureSchedule, CapsMultiLoadConsumerAtFourInFlightLoads)
    for (struct agx_apple9_vir_instr *I = agx_apple9_block_first_instr(b0); I;
         I = agx_apple9_instr_next(I)) {
       for (unsigned i = 0; i < 6; ++i) {
-         if (I->dest == v[i]) {
+         if (a9_dst_valid(I->dst) && I->dst.value == v[i]) {
             pending[i] = true;
             inflight++;
             max_inflight = std::max(max_inflight, inflight);
          }
       }
       for (unsigned s = 0; s < I->nr_srcs; ++s) {
+         uint32_t sv = agx_apple9_vir_src(I, s);
          for (unsigned i = 0; i < 6; ++i) {
-            if (pending[i] && I->src[s] == v[i]) {
+            if (pending[i] && sv == v[i]) {
                pending[i] = false;
                inflight--;
             }
@@ -1403,8 +1411,9 @@ TEST(Apple9RaPressureSchedule, CrossBlockRematPreservesPhiOperands)
    for (unsigned k = 0; k < 10; ++k) {
       uint32_t v = agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_IADD, &base,
                                        1, k + 1);
-      agx_apple9_last_instr(&p)->u.alu.src_immediate_mask = 1u << 1;
-      agx_apple9_last_instr(&p)->u.alu.src_value[1] = k + 1;
+      agx_apple9_vir_instr *add = agx_apple9_last_instr(&p);
+      add->srcs[1] = a9_imm(k + 1);
+      add->nr_srcs = 2;
       derived.push_back(v);
    }
    uint32_t phi_zero = emit_imm(&p, 0);
@@ -1430,8 +1439,8 @@ TEST(Apple9RaPressureSchedule, CrossBlockRematPreservesPhiOperands)
    unsigned p2 = agx_apple9_block_pred_index(b3, b2);
    ASSERT_NE(p1, UINT_MAX);
    ASSERT_NE(p2, UINT_MAX);
-   *agx_apple9_vir_src_ptr(phi, p1) = left;
-   *agx_apple9_vir_src_ptr(phi, p2) = phi_zero;
+   *a9_src_ptr(phi, p1) = a9_ssa(left);
+   *a9_src_ptr(phi, p2) = a9_ssa(phi_zero);
 
    apple9_ra_liveness_info before;
    ASSERT_TRUE(apple9_ra_liveness(&p, &before));
@@ -1522,14 +1531,14 @@ TEST(Apple9RaSched, UnifiedOperandGroupsAndLatencyTable)
    /* Async & reads-sources-at-issue classification. */
    ins = {};
    ins.op = AGX_APPLE9_VIR_DEVICE_LOAD;
-   ins.dest_components = 1;
+   ins.dst = a9_dst_ssa(0, 1);
    EXPECT_TRUE(apple9_ra_async(&ins));
    EXPECT_TRUE(apple9_ra_reads_sources_at_issue(&ins));
    EXPECT_TRUE(apple9_ra_dest_group(&ins).reuse_killed);
 
    ins = {};
    ins.op = AGX_APPLE9_VIR_TEXTURE_SAMPLE;
-   ins.dest_components = 4;
+   ins.dst = a9_dst_ssa(0, 4);
    ins.nr_srcs = 3;
    ins.u.tex.texture_bindless = false;
    ins.u.tex.sampler_bindless = false;
@@ -1844,8 +1853,8 @@ TEST(Apple9RaSched, TextureSampleMlpRespectsGprTierAndWaveCap)
          max_active_tex_wave = MAX2(max_active_tex_wave, active_tex_wave);
          if (!saw_result_use)
             tex_before_first_result_use++;
-         for (unsigned c = 0; c < I->dest_components; ++c)
-            tex_owner[I->dest + c] = (int)tid;
+         for (unsigned c = 0; c < I->dst.comps; ++c)
+            tex_owner[I->dst.value + c] = (int)tid;
       } else {
          unsigned ns = agx_apple9_vir_nr_srcs(I);
          for (unsigned s = 0; s < ns; ++s) {

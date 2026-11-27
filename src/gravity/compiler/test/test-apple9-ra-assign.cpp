@@ -69,58 +69,64 @@ struct PhysVirSim {
            ins; ins = agx_apple9_instr_next(ins)) {
          switch (ins->op) {
          case AGX_APPLE9_VIR_IMM:
-            ASSERT_LT(ins->dest, AGX_APPLE9_GPR_COUNT);
-            gpr[ins->dest] = ins->immediate;
+            ASSERT_LT(ins->dst.value, AGX_APPLE9_GPR_COUNT);
+            gpr[ins->dst.value] = ins->immediate;
             break;
          case AGX_APPLE9_VIR_IADD:
-            ASSERT_LT(ins->dest, AGX_APPLE9_GPR_COUNT);
-            gpr[ins->dest] = gpr[ins->src[0]] + gpr[ins->src[1]];
+            ASSERT_LT(ins->dst.value, AGX_APPLE9_GPR_COUNT);
+            gpr[ins->dst.value] =
+               gpr[ins->srcs[0].value] + gpr[ins->srcs[1].value];
             break;
          case AGX_APPLE9_VIR_ISUB:
-            ASSERT_LT(ins->dest, AGX_APPLE9_GPR_COUNT);
-            gpr[ins->dest] = gpr[ins->src[0]] - gpr[ins->src[1]];
+            ASSERT_LT(ins->dst.value, AGX_APPLE9_GPR_COUNT);
+            gpr[ins->dst.value] =
+               gpr[ins->srcs[0].value] - gpr[ins->srcs[1].value];
             break;
          case AGX_APPLE9_VIR_IOR:
-            ASSERT_LT(ins->dest, AGX_APPLE9_GPR_COUNT);
-            gpr[ins->dest] = gpr[ins->src[0]] | gpr[ins->src[1]];
+            ASSERT_LT(ins->dst.value, AGX_APPLE9_GPR_COUNT);
+            gpr[ins->dst.value] =
+               gpr[ins->srcs[0].value] | gpr[ins->srcs[1].value];
             break;
          case AGX_APPLE9_VIR_IXOR:
-            ASSERT_LT(ins->dest, AGX_APPLE9_GPR_COUNT);
-            gpr[ins->dest] = gpr[ins->src[0]] ^ gpr[ins->src[1]];
+            ASSERT_LT(ins->dst.value, AGX_APPLE9_GPR_COUNT);
+            gpr[ins->dst.value] =
+               gpr[ins->srcs[0].value] ^ gpr[ins->srcs[1].value];
             break;
          case AGX_APPLE9_VIR_IAND:
-            ASSERT_LT(ins->dest, AGX_APPLE9_GPR_COUNT);
-            gpr[ins->dest] = gpr[ins->src[0]] & gpr[ins->src[1]];
+            ASSERT_LT(ins->dst.value, AGX_APPLE9_GPR_COUNT);
+            gpr[ins->dst.value] =
+               gpr[ins->srcs[0].value] & gpr[ins->srcs[1].value];
             break;
          case AGX_APPLE9_VIR_IMUL_WIDE: {
-            ASSERT_LT(ins->dest + 1u, AGX_APPLE9_GPR_COUNT);
-            uint64_t prod = (uint64_t)gpr[ins->src[0]] * (uint64_t)gpr[ins->src[1]];
-            gpr[ins->dest] = (uint32_t)prod;
-            gpr[ins->dest + 1] = (uint32_t)(prod >> 32);
+            ASSERT_LT(ins->dst.value + 1u, AGX_APPLE9_GPR_COUNT);
+            uint64_t prod = (uint64_t)gpr[ins->srcs[0].value] *
+                            (uint64_t)gpr[ins->srcs[1].value];
+            gpr[ins->dst.value] = (uint32_t)prod;
+            gpr[ins->dst.value + 1] = (uint32_t)(prod >> 32);
             break;
          }
          case AGX_APPLE9_VIR_SPILL_STORE:
             ASSERT_LT(ins->immediate, scratch.size());
-            ASSERT_LT(ins->src[0], AGX_APPLE9_GPR_COUNT);
-            scratch[ins->immediate] = gpr[ins->src[0]];
+            ASSERT_LT(ins->srcs[0].value, AGX_APPLE9_GPR_COUNT);
+            scratch[ins->immediate] = gpr[ins->srcs[0].value];
             /* Hardware SAVE destroys its input GPR: poison it to catch bugs! */
-            gpr[ins->src[0]] = 0xDEADBEEFu;
+            gpr[ins->srcs[0].value] = 0xDEADBEEFu;
             break;
          case AGX_APPLE9_VIR_SPILL_LOAD:
             ASSERT_LT(ins->immediate, scratch.size());
-            ASSERT_LT(ins->dest, AGX_APPLE9_GPR_COUNT);
-            gpr[ins->dest] = scratch[ins->immediate];
+            ASSERT_LT(ins->dst.value, AGX_APPLE9_GPR_COUNT);
+            gpr[ins->dst.value] = scratch[ins->immediate];
             break;
          case AGX_APPLE9_VIR_PRIVATE_STORE: {
-            unsigned word = ins->immediate + gpr[ins->src[1]];
+            unsigned word = ins->immediate + gpr[ins->srcs[1].value];
             ASSERT_LT(word, scratch.size());
-            scratch[word] = gpr[ins->src[0]];
+            scratch[word] = gpr[ins->srcs[0].value];
             break;
          }
          case AGX_APPLE9_VIR_PRIVATE_LOAD: {
-            unsigned word = ins->immediate + gpr[ins->src[0]];
+            unsigned word = ins->immediate + gpr[ins->srcs[0].value];
             ASSERT_LT(word, scratch.size());
-            gpr[ins->dest] = scratch[word];
+            gpr[ins->dst.value] = scratch[word];
             break;
          }
          case AGX_APPLE9_VIR_WAIT:
@@ -153,16 +159,18 @@ verify_binary_emission(const agx_apple9_vir_program *p)
          bool ok = false;
          if (ins->u.mem.components == 1) {
             ok = agx_apple9_pack_device_store_scalar(
-               p->phys[ins->src[0]], p->phys[ins->src[1]], ins->immediate,
+               p->phys[a9_src_at(ins, 0).value],
+               p->phys[a9_src_at(ins, 1).value], ins->immediate,
                ins->u.mem.bits,
                static_cast<agx_apple9_scoreboard_slot>(ins->scoreboard_slot),
-               !(ins->live_after_mask & BITFIELD_BIT(1)), &packed);
+               !a9_src_live(ins, 1), &packed);
          } else {
             ok = agx_apple9_pack_device_store_vector_u32(
-               p->phys[ins->src[0]], p->phys[ins->src[gprs]], ins->immediate,
+               p->phys[a9_src_at(ins, 0).value],
+               p->phys[a9_src_at(ins, gprs).value], ins->immediate,
                ins->u.mem.components,
                static_cast<agx_apple9_scoreboard_slot>(ins->scoreboard_slot),
-               !(ins->live_after_mask & BITFIELD_BIT(gprs)), &packed);
+               !a9_src_live(ins, gprs), &packed);
          }
          EXPECT_TRUE(ok) << "pack device store failed at insn " << i;
          total_bytes += packed.length;
@@ -289,9 +297,9 @@ TEST_F(Apple9RaAssignTest, DiamondCfgPhiCanonicalizeAndSimulate)
    agx_apple9_block_begin(&p, merge);
    auto *phi = agx_apple9_vir_emit_phi_instr(&p, merge, 2);
    ASSERT_NE(phi, nullptr);
-   *agx_apple9_vir_src_ptr(phi, 0) = v_left;
-   *agx_apple9_vir_src_ptr(phi, 1) = v_right;
-   uint32_t phi_v = phi->dest;
+   *a9_src_ptr(phi, 0) = a9_ssa(v_left);
+   *a9_src_ptr(phi, 1) = a9_ssa(v_right);
+   uint32_t phi_v = phi->dst.value;
    uint32_t out_v = emit_iadd(phi_v, base);
    a9_test_set_output(&p, out_v);
    emit_halt();
@@ -379,10 +387,10 @@ TEST_F(Apple9RaAssignTest, NestedLoopsPhiWebCoalescing)
    /* Wire canonical phi operands: pred 0 = entry/outer, pred 1 = latch/body. */
    auto *phi_outer = agx_apple9_block_first_instr(outer_hdr);
    auto *phi_inner = agx_apple9_block_first_instr(inner_hdr);
-   *agx_apple9_vir_src_ptr(phi_outer, 0) = zero;
-   *agx_apple9_vir_src_ptr(phi_outer, 1) = combined;
-   *agx_apple9_vir_src_ptr(phi_inner, 0) = acc_outer;
-   *agx_apple9_vir_src_ptr(phi_inner, 1) = next_inner;
+   *a9_src_ptr(phi_outer, 0) = a9_ssa(zero);
+   *a9_src_ptr(phi_outer, 1) = a9_ssa(combined);
+   *a9_src_ptr(phi_inner, 0) = a9_ssa(acc_outer);
+   *a9_src_ptr(phi_inner, 1) = a9_ssa(next_inner);
 
    auto opts = validated_opts();
    opts.cost_register_constraints = true;
@@ -485,9 +493,9 @@ TEST_F(Apple9RaAssignTest, WidePhiOverTenPredecessors)
    uint32_t phi_v = agx_apple9_vir_emit_phi_canonical(&p, merge, kNumArms);
    ASSERT_NE(phi_v, AGX_APPLE9_VREG_INVALID);
    auto *phi = agx_apple9_block_first_instr(merge);
-   ASSERT_NE(phi->u.phi.srcs, nullptr); /* Confirm sideband array is used! */
+   ASSERT_NE(phi->ext_srcs, nullptr); /* Confirm overflow array is used! */
    for (unsigned i = 0; i < kNumArms; ++i)
-      *agx_apple9_vir_src_ptr(phi, i) = arm_vals[i];
+      *a9_src_ptr(phi, i) = a9_ssa(arm_vals[i]);
 
    a9_test_set_output(&p, emit_iadd(phi_v, seed));
    emit_halt();
@@ -549,21 +557,21 @@ TEST_F(Apple9RaAssignTest, PhiSwapCyclesRotationInLoop)
 
    auto *ins = agx_apple9_block_first_instr(header);
    /* 3-cycle: a <- b <- c <- a */
-   *agx_apple9_vir_src_ptr(ins, 0) = init_a;
-   *agx_apple9_vir_src_ptr(ins, 1) = pb;
+   *a9_src_ptr(ins, 0) = a9_ssa(init_a);
+   *a9_src_ptr(ins, 1) = a9_ssa(pb);
    ins = agx_apple9_instr_next(ins);
-   *agx_apple9_vir_src_ptr(ins, 0) = init_b;
-   *agx_apple9_vir_src_ptr(ins, 1) = pc;
+   *a9_src_ptr(ins, 0) = a9_ssa(init_b);
+   *a9_src_ptr(ins, 1) = a9_ssa(pc);
    ins = agx_apple9_instr_next(ins);
-   *agx_apple9_vir_src_ptr(ins, 0) = init_c;
-   *agx_apple9_vir_src_ptr(ins, 1) = pa;
+   *a9_src_ptr(ins, 0) = a9_ssa(init_c);
+   *a9_src_ptr(ins, 1) = a9_ssa(pa);
    ins = agx_apple9_instr_next(ins);
    /* 2-cycle: x <-> y */
-   *agx_apple9_vir_src_ptr(ins, 0) = init_x;
-   *agx_apple9_vir_src_ptr(ins, 1) = py;
+   *a9_src_ptr(ins, 0) = a9_ssa(init_x);
+   *a9_src_ptr(ins, 1) = a9_ssa(py);
    ins = agx_apple9_instr_next(ins);
-   *agx_apple9_vir_src_ptr(ins, 0) = init_y;
-   *agx_apple9_vir_src_ptr(ins, 1) = px;
+   *a9_src_ptr(ins, 0) = a9_ssa(init_y);
+   *a9_src_ptr(ins, 1) = a9_ssa(px);
 
    agx_apple9_block_begin(&p, body);
    agx_apple9_block_begin(&p, exit_blk);
@@ -699,8 +707,8 @@ TEST_F(Apple9RaAssignTest, AlignedTuplesCollectSplitReuseCacheAndRetainMask)
       auto *pl = agx_apple9_last_instr(&p);
       pl->immediate = 0;
       pl->u.mem.global = true;
-      pl->src[pl->nr_srcs++] = v4;
-      pl->src[pl->nr_srcs++] = v4 + 1;
+      ASSERT_TRUE(agx_apple9_vir_push_src(pl, a9_ssa(v4)));
+      ASSERT_TRUE(agx_apple9_vir_push_src(pl, a9_ssa(v4 + 1)));
       agx_apple9_invalidate_uses(&p);
    }
 
@@ -761,10 +769,11 @@ TEST_F(Apple9RaAssignTest, AlignedTuplesCollectSplitReuseCacheAndRetainMask)
    unsigned collects = 0;
    bool saw_retain = false;
    for (unsigned i = 0; i < clone.instruction_count; ++i) {
-      if (a9_test_instr(&clone, i)->op == AGX_APPLE9_VIR_COLLECT)
+      const auto *ins = a9_test_instr(&clone, i);
+      if (ins->op == AGX_APPLE9_VIR_COLLECT)
          ++collects;
-      if (agx_apple9_device_load_is_indirect(a9_test_instr(&clone, i)) &&
-          (a9_test_instr(&clone, i)->retain_mask & 0x6u) == 0x6u)
+      if (agx_apple9_device_load_is_indirect(ins) &&
+          a9_src_at(ins, 1).retain && a9_src_at(ins, 2).retain)
          saw_retain = true;
    }
    EXPECT_LE(collects, 2u);
@@ -816,9 +825,9 @@ TEST_F(Apple9RaAssignTest, ClobberOperandKilledElidedVsLivePreserved)
       for (unsigned i = 0; i < prog.instruction_count; ++i) {
          const auto *ins = a9_test_instr(&prog, i);
          if (ins->op == AGX_APPLE9_VIR_MESH_CONTROL)
-            mesh_src0 = ins->src[0];
+            mesh_src0 = ins->srcs[0].value;
          if (ins->op == AGX_APPLE9_VIR_IADD)
-            add_src0 = ins->src[0];
+            add_src0 = ins->srcs[0].value;
       }
       ASSERT_NE(mesh_src0, AGX_APPLE9_PHYS_INVALID);
 
@@ -959,7 +968,7 @@ TEST_F(Apple9RaAssignTest, ReturningDeviceAtomic16BFrameBaseOffsetWithSpilling)
          ASSERT_LT(i + 1, p.instruction_count);
          const auto *next = a9_test_instr(&p, i + 1);
          EXPECT_EQ(next->op, AGX_APPLE9_VIR_DEVICE_ATOMIC_RESULT);
-         EXPECT_EQ(next->src[0], ins->dest);
+         EXPECT_EQ(next->srcs[0].value, ins->dst.value);
          EXPECT_EQ(next->producer_scoreboard_slot,
                    ins->producer_scoreboard_slot);
          EXPECT_GE(ins->producer_scoreboard_slot, AGX_APPLE9_SCOREBOARD_SLOT_1);
@@ -1046,7 +1055,7 @@ TEST_F(Apple9RaAssignTest, KilledSpillSaveElidesCopyReg)
    bool saw_direct_save = false;
    for (unsigned i = 0; i < p.instruction_count; ++i) {
       const auto *ins = a9_test_instr(&p, i);
-      if (ins->op == AGX_APPLE9_VIR_SPILL_STORE && ins->src[0] != 1u)
+      if (ins->op == AGX_APPLE9_VIR_SPILL_STORE && ins->srcs[0].value != 1u)
          saw_direct_save = true;
    }
    EXPECT_TRUE(saw_direct_save);
@@ -1088,9 +1097,9 @@ TEST_F(Apple9RaAssignTest, PrecolorAndMoveCoalescingWithImmediateCopyLowering)
    agx_apple9_block_begin(&p, merge);
    auto *phi = agx_apple9_vir_emit_phi_instr(&p, merge, 2);
    ASSERT_NE(phi, nullptr);
-   *agx_apple9_vir_src_ptr(phi, 0) = l_val;
-   *agx_apple9_vir_src_ptr(phi, 1) = r_val;
-   uint32_t phi_v = phi->dest;
+   *a9_src_ptr(phi, 0) = a9_ssa(l_val);
+   *a9_src_ptr(phi, 1) = a9_ssa(r_val);
+   uint32_t phi_v = phi->dst.value;
    /* Exercise general VIR_MOV coalescing alongside VIR_PHI coalescing. */
    uint32_t phi_mov = agx_apple9_vir_emit_mov(&p, phi_v);
    uint32_t col1 = emit_iadd(phi_mov, c10);
@@ -1128,7 +1137,7 @@ TEST_F(Apple9RaAssignTest, PrecolorAndMoveCoalescingWithImmediateCopyLowering)
    for (unsigned i = 0; i < p.instruction_count; ++i) {
       const auto *ins = a9_test_instr(&p, i);
       if (ins->op == AGX_APPLE9_VIR_IMM &&
-          ins->immediate == 0 && ins->dest >= 10 && ins->dest <= 13)
+          ins->immediate == 0 && ins->dst.value >= 10 && ins->dst.value <= 13)
          ++compact_zeros;
    }
    EXPECT_EQ(compact_zeros, 4u);
@@ -1205,8 +1214,8 @@ TEST_F(Apple9RaAssignTest, CrossBlockLoopSpillingWithSimulation)
    ASSERT_TRUE(agx_apple9_vir_emit_abi_return(&p));
 
    auto *phi = agx_apple9_block_first_instr(header);
-   *agx_apple9_vir_src_ptr(phi, 0) = seed;
-   *agx_apple9_vir_src_ptr(phi, 1) = next_acc;
+   *a9_src_ptr(phi, 0) = a9_ssa(seed);
+   *a9_src_ptr(phi, 1) = a9_ssa(next_acc);
 
    auto opts = validated_opts();
    opts.max_gprs = 16;
@@ -1489,8 +1498,8 @@ TEST_F(Apple9RaAssignTest, ReservedScratchPrefixVacatesLiveEntryRegsAcrossPhiCyc
    cfg_edge(b_body, b_hdr);
 
    for (unsigned i = 0; i < kCount; ++i) {
-      *agx_apple9_vir_src_ptr(phi_ins[i], 0) = init[i];
-      *agx_apple9_vir_src_ptr(phi_ins[i], 1) = next_v[i];
+      *a9_src_ptr(phi_ins[i], 0) = a9_ssa(init[i]);
+      *a9_src_ptr(phi_ins[i], 1) = a9_ssa(next_v[i]);
    }
 
    auto opts = validated_opts();
@@ -1586,10 +1595,10 @@ TEST_F(Apple9RaAssignTest, MultiwordSpilledTupleAcrossDiamondValidatesAllLanes)
    cfg_edge(b1, b3);
    cfg_edge(b2, b3);
 
-   *agx_apple9_vir_src_ptr(p0_ins, 0) = t0; *agx_apple9_vir_src_ptr(p0_ins, 1) = e0;
-   *agx_apple9_vir_src_ptr(p1_ins, 0) = t1; *agx_apple9_vir_src_ptr(p1_ins, 1) = e1;
-   *agx_apple9_vir_src_ptr(p2_ins, 0) = t2; *agx_apple9_vir_src_ptr(p2_ins, 1) = e2;
-   *agx_apple9_vir_src_ptr(p3_ins, 0) = t3; *agx_apple9_vir_src_ptr(p3_ins, 1) = e3;
+   *a9_src_ptr(p0_ins, 0) = a9_ssa(t0); *a9_src_ptr(p0_ins, 1) = a9_ssa(e0);
+   *a9_src_ptr(p1_ins, 0) = a9_ssa(t1); *a9_src_ptr(p1_ins, 1) = a9_ssa(e1);
+   *a9_src_ptr(p2_ins, 0) = a9_ssa(t2); *a9_src_ptr(p2_ins, 1) = a9_ssa(e2);
+   *a9_src_ptr(p3_ins, 0) = a9_ssa(t3); *a9_src_ptr(p3_ins, 1) = a9_ssa(e3);
 
    auto opts = validated_opts();
    opts.force_spill = true;
@@ -1640,15 +1649,15 @@ TEST_F(Apple9RaAssignTest, IandnPendingSrc1NeverCommutesInPhysicalScoreboard)
    for (unsigned i = 0; i < p.instruction_count; ++i) {
       const auto *ins = a9_test_instr(&p, i);
       if (ins->op == AGX_APPLE9_VIR_DEVICE_LOAD) {
-         load_reg = ins->dest;
+         load_reg = ins->dst.value;
          load_slot = ins->producer_scoreboard_slot;
       } else if (ins->op == AGX_APPLE9_VIR_WAIT && load_slot &&
                  (ins->immediate & BITFIELD_BIT(load_slot - 1))) {
          saw_wait = true;
       } else if (ins->op == AGX_APPLE9_VIR_IANDN) {
          saw_iandn = true;
-         EXPECT_NE(ins->src[0], load_reg);
-         EXPECT_EQ(ins->src[1], load_reg);
+         EXPECT_NE(ins->srcs[0].value, load_reg);
+         EXPECT_EQ(ins->srcs[1].value, load_reg);
          EXPECT_EQ(ins->scoreboard_slot, AGX_APPLE9_SCOREBOARD_SLOT_NONE);
          EXPECT_TRUE(saw_wait);
       }
@@ -1693,8 +1702,8 @@ TEST_F(Apple9RaAssignTest, PrefixEntryPhiLivenessPreservesPhiSource)
    cfg_edge(b1, b3);
    cfg_edge(b2, b3);
 
-   *agx_apple9_vir_src_ptr(phi_ins, 0) = v_then;
-   *agx_apple9_vir_src_ptr(phi_ins, 1) = v_else;
+   *a9_src_ptr(phi_ins, 0) = a9_ssa(v_then);
+   *a9_src_ptr(phi_ins, 1) = a9_ssa(v_else);
 
    apple9_ra_liveness_info live = {};
    ASSERT_TRUE(apple9_ra_liveness(&p, &live));
@@ -1742,13 +1751,13 @@ TEST_F(Apple9RaAssignTest, UniformBindlessTextureSampleUnlocksHighGprs)
    unsigned next_pub = 0;
    for (unsigned i = 0; i < p.instruction_count; ++i) {
       auto *ins = a9_test_instr(&p, i);
-      if (ins == tex || ins->dest == AGX_APPLE9_VREG_INVALID)
+      if (ins == tex || !a9_dst_valid(ins->dst))
          continue;
-      if (ins->dest == x || ins->dest == y || ins->dest == one)
+      if (ins->dst.value == x || ins->dst.value == y || ins->dst.value == one)
          continue;
-      unsigned comps = ins->dest_components ? ins->dest_components : 1;
+      unsigned comps = ins->dst.comps ? ins->dst.comps : 1;
       for (unsigned c = 0; c < comps; ++c)
-         gpr[ins->dest + c] = next_pub + c;
+         gpr[ins->dst.value + c] = next_pub + c;
       next_pub += comps;
    }
    for (unsigned c = 0; c < 4; ++c)
@@ -1927,9 +1936,9 @@ TEST_F(Apple9RaAssignTest, SoftFmaBankColoringAvoidsMod3Collisions)
          continue;
       found_fma = true;
       ASSERT_EQ(ins->nr_srcs, 3u);
-      unsigned r0 = ins->src[0];
-      unsigned r1 = ins->src[1];
-      unsigned r2 = ins->src[2];
+      unsigned r0 = ins->srcs[0].value;
+      unsigned r1 = ins->srcs[1].value;
+      unsigned r2 = ins->srcs[2].value;
       EXPECT_NE(r0 % 3u, r1 % 3u) << "src0=r" << r0 << " src1=r" << r1;
       EXPECT_NE(r0 % 3u, r2 % 3u) << "src0=r" << r0 << " src2=r" << r2;
       EXPECT_NE(r1 % 3u, r2 % 3u) << "src1=r" << r1 << " src2=r" << r2;
@@ -1990,12 +1999,12 @@ TEST_F(Apple9RaAssignTest, FmaBankColoringPrioritizesSrc1Src2Mod3Separation)
             continue;
          found = true;
          ASSERT_EQ(ins->nr_srcs, 3u);
-         EXPECT_EQ(ins->src[0], 0u);
-         EXPECT_EQ(ins->src[1], 1u);
-         EXPECT_EQ(ins->src[2], 6u);
-         EXPECT_NE(ins->src[1] % 3u, ins->src[2] % 3u)
-            << (half ? "HFMA" : "FMA") << " src0=r" << ins->src[0]
-            << " src1=r" << ins->src[1] << " src2=r" << ins->src[2];
+         EXPECT_EQ(ins->srcs[0].value, 0u);
+         EXPECT_EQ(ins->srcs[1].value, 1u);
+         EXPECT_EQ(ins->srcs[2].value, 6u);
+         EXPECT_NE(ins->srcs[1].value % 3u, ins->srcs[2].value % 3u)
+            << (half ? "HFMA" : "FMA") << " src0=r" << ins->srcs[0].value
+            << " src1=r" << ins->srcs[1].value << " src2=r" << ins->srcs[2].value;
       }
       EXPECT_TRUE(found);
       EXPECT_GT(verify_binary_emission(&p), 0u);
@@ -2038,12 +2047,12 @@ TEST_F(Apple9RaAssignTest, FmaBankColoringPrefersLivePhiWebMemberOverDeadHistory
    auto *phi_other_ins = agx_apple9_vir_emit_phi_instr(&p, b2, 2);
    auto *phi_k1_ins = agx_apple9_vir_emit_phi_instr(&p, b2, 2);
    ASSERT_TRUE(phi_other_ins && phi_k1_ins);
-   *agx_apple9_vir_src_ptr(phi_other_ins, 0) = live5;
-   *agx_apple9_vir_src_ptr(phi_other_ins, 1) = hold0;
-   *agx_apple9_vir_src_ptr(phi_k1_ins, 0) = m0_copy;
-   *agx_apple9_vir_src_ptr(phi_k1_ins, 1) = m1;
-   uint32_t phi_other = phi_other_ins->dest;
-   uint32_t phi_k1 = phi_k1_ins->dest;
+   *a9_src_ptr(phi_other_ins, 0) = a9_ssa(live5);
+   *a9_src_ptr(phi_other_ins, 1) = a9_ssa(hold0);
+   *a9_src_ptr(phi_k1_ins, 0) = a9_ssa(m0_copy);
+   *a9_src_ptr(phi_k1_ins, 1) = a9_ssa(m1);
+   uint32_t phi_other = phi_other_ins->dst.value;
+   uint32_t phi_k1 = phi_k1_ins->dst.value;
    uint32_t k2 = emit_iadd(s0, live2);
    uint32_t fma_srcs[3] = {s0, phi_k1, k2};
    uint32_t fma = agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_FMA,
@@ -2076,12 +2085,12 @@ TEST_F(Apple9RaAssignTest, FmaBankColoringPrefersLivePhiWebMemberOverDeadHistory
          continue;
       found = true;
       ASSERT_EQ(ins->nr_srcs, 3u);
-      EXPECT_EQ(ins->src[0], 3u);
-      EXPECT_EQ(ins->src[1], 1u);
-      EXPECT_EQ(ins->src[2], 6u);
-      EXPECT_NE(ins->src[1] % 3u, ins->src[2] % 3u)
-         << "src0=r" << ins->src[0] << " src1=r" << ins->src[1]
-         << " src2=r" << ins->src[2];
+      EXPECT_EQ(ins->srcs[0].value, 3u);
+      EXPECT_EQ(ins->srcs[1].value, 1u);
+      EXPECT_EQ(ins->srcs[2].value, 6u);
+      EXPECT_NE(ins->srcs[1].value % 3u, ins->srcs[2].value % 3u)
+         << "src0=r" << ins->srcs[0].value << " src1=r" << ins->srcs[1].value
+         << " src2=r" << ins->srcs[2].value;
    }
    EXPECT_TRUE(found);
    EXPECT_GT(verify_binary_emission(&p), 0u);
@@ -2134,9 +2143,9 @@ TEST_F(Apple9RaAssignTest, CompactAluPreferenceKeepsHotFmaInR0ToR63Above64Gprs)
       if (ins->op != AGX_APPLE9_VIR_FMA)
          continue;
       found_fma = true;
-      EXPECT_LT(ins->dest, 64u);
+      EXPECT_LT(ins->dst.value, 64u);
       for (unsigned s = 0; s < ins->nr_srcs; ++s)
-         EXPECT_LT(ins->src[s], 64u);
+         EXPECT_LT(a9_src_at(ins, s).value, 64u);
    }
    EXPECT_TRUE(found_fma);
    EXPECT_GT(verify_binary_emission(&p), 0u);
@@ -2277,12 +2286,13 @@ TEST_F(Apple9RaAssignTest, CollectBypassAfterEvictionPreservesLiveSource)
          else if (imul2_pos == UINT_MAX)
             imul2_pos = i;
       } else if (ins->op == AGX_APPLE9_VIR_IOR && ins->nr_srcs == 2 &&
-                 ins->src[0] == ins->src[1] && ins->dest != ins->src[0]) {
-         if (imul1_pos == UINT_MAX && ins->src[0] == 0u) {
+                 ins->srcs[0].value == ins->srcs[1].value &&
+                 ins->dst.value != ins->srcs[0].value) {
+         if (imul1_pos == UINT_MAX && ins->srcs[0].value == 0u) {
             evict1_pos = i;
-            evicted_ptr_reg = ins->dest;
+            evicted_ptr_reg = ins->dst.value;
          } else if (imul1_pos != UINT_MAX && imul2_pos == UINT_MAX &&
-                    ins->src[0] == evicted_ptr_reg) {
+                    ins->srcs[0].value == evicted_ptr_reg) {
             evict2_pos = i;
          }
       }
@@ -2447,8 +2457,8 @@ TEST_F(Apple9RaAssignTest, VirSplitReadsEvictedLaneBeforeSplit)
       for (unsigned i = 0; i < p.instruction_count; ++i) {
          const auto *ins = a9_test_instr(&p, i);
          if (ins->op == AGX_APPLE9_VIR_IOR && ins->nr_srcs == 2 &&
-             ins->src[0] == ins->src[1] && ins->src[0] == 1u &&
-             ins->dest != 1u)
+             ins->srcs[0].value == ins->srcs[1].value &&
+             ins->srcs[0].value == 1u && ins->dst.value != 1u)
             saw_lane_eviction = true;
       }
       EXPECT_TRUE(saw_lane_eviction);
@@ -2546,11 +2556,11 @@ TEST_F(Apple9RaAssignTest, VirSplitCrossBlockEvictedLanePreservedAcrossPhiCycle)
    agx_apple9_vir_instr *phi_x = agx_apple9_block_first_instr(b1);
    agx_apple9_vir_instr *phi_y = agx_apple9_instr_next(phi_x);
    phi_x->nr_srcs = 2;
-   phi_x->src[0] = x_adj;
-   phi_x->src[1] = y0;
+   phi_x->srcs[0] = a9_ssa(x_adj);
+   phi_x->srcs[1] = a9_ssa(y0);
    phi_y->nr_srcs = 2;
-   phi_y->src[0] = y0;
-   phi_y->src[1] = x_adj;
+   phi_y->srcs[0] = a9_ssa(y0);
+   phi_y->srcs[1] = a9_ssa(x_adj);
 
    auto opts = validated_opts();
    opts.skip_schedule = true;
@@ -2573,9 +2583,10 @@ TEST_F(Apple9RaAssignTest, VirSplitCrossBlockEvictedLanePreservedAcrossPhiCycle)
    for (const auto *ins = agx_apple9_block_first_instr(pb0);
         ins; ins = agx_apple9_instr_next(ins)) {
       if (ins->op == AGX_APPLE9_VIR_IOR && ins->nr_srcs == 2 &&
-          ins->src[0] == ins->src[1] && ins->src[0] == 1u && ins->dest >= 4u) {
+          ins->srcs[0].value == ins->srcs[1].value &&
+          ins->srcs[0].value == 1u && ins->dst.value >= 4u) {
          saw_r1_eviction = true;
-         evicted_reg = ins->dest;
+         evicted_reg = ins->dst.value;
       }
    }
    ASSERT_TRUE(saw_r1_eviction);
@@ -2587,12 +2598,13 @@ TEST_F(Apple9RaAssignTest, VirSplitCrossBlockEvictedLanePreservedAcrossPhiCycle)
       unsigned moves = 0, ixors = 0;
       for (const auto *ins = agx_apple9_block_first_instr(blk);
            ins; ins = agx_apple9_instr_next(ins)) {
-         if (ins->dest == evicted_reg)
+         if (a9_dst_valid(ins->dst) && ins->dst.value == evicted_reg)
             clobbered = true;
          if (ins->op == AGX_APPLE9_VIR_IXOR)
             ++ixors;
          else if (ins->op == AGX_APPLE9_VIR_IOR && ins->nr_srcs == 2 &&
-                  ins->src[0] == ins->src[1] && ins->dest != ins->src[0])
+                  ins->srcs[0].value == ins->srcs[1].value &&
+                  ins->dst.value != ins->srcs[0].value)
             ++moves;
       }
       return moves >= 3u || ixors >= 3u;
@@ -2708,17 +2720,17 @@ TEST_F(Apple9RaAssignTest, DeferredLoopBreakExitEdgeRestoresDivergentLanes)
    agx_apple9_vir_instr *p_idx = agx_apple9_block_first_instr(b_header);
    agx_apple9_vir_instr *p_acc = agx_apple9_instr_next(p_idx);
    p_idx->nr_srcs = 2;
-   p_idx->src[0] = zero;
-   p_idx->src[1] = idx_next;
+   p_idx->srcs[0] = a9_ssa(zero);
+   p_idx->srcs[1] = a9_ssa(idx_next);
    p_acc->nr_srcs = 2;
-   p_acc->src[0] = base_val;
-   p_acc->src[1] = acc_next;
+   p_acc->srcs[0] = a9_ssa(base_val);
+   p_acc->srcs[1] = a9_ssa(acc_next);
    agx_apple9_vir_instr *p_exit_acc = agx_apple9_block_first_instr(b_after);
    agx_apple9_vir_instr *p_exit_idx = agx_apple9_instr_next(p_exit_acc);
    p_exit_acc->nr_srcs = 1;
-   p_exit_acc->src[0] = acc_phi;
+   p_exit_acc->srcs[0] = a9_ssa(acc_phi);
    p_exit_idx->nr_srcs = 1;
-   p_exit_idx->src[0] = idx_phi;
+   p_exit_idx->srcs[0] = a9_ssa(idx_phi);
 
    auto opts = validated_opts();
    opts.skip_schedule = true;
@@ -2745,7 +2757,7 @@ TEST_F(Apple9RaAssignTest, DeferredLoopBreakExitEdgeRestoresDivergentLanes)
    bool saw_exit_copy_after_pop = false;
    for (const agx_apple9_vir_instr *ins = agx_apple9_block_first_instr(pb_break);
         ins; ins = agx_apple9_instr_next(ins)) {
-      if (ins->dest == 6u || ins->dest == 7u)
+      if (a9_dst_valid(ins->dst) && (ins->dst.value == 6u || ins->dst.value == 7u))
          saw_exit_copy_after_pop = true;
    }
    EXPECT_TRUE(saw_exit_copy_after_pop);
@@ -2770,7 +2782,7 @@ TEST_F(Apple9RaAssignTest, DeferredLoopBreakExitEdgeRestoresDivergentLanes)
          if (ins->op == AGX_APPLE9_VIR_LOOP_MASK_UPDATE) {
             uint32_t keep = 0u;
             for (unsigned l = 0; l < LANES; ++l) {
-               if (((active_mask >> l) & 1u) && gpr[l][ins->src[0]] != 0u)
+               if (((active_mask >> l) & 1u) && gpr[l][ins->srcs[0].value] != 0u)
                   keep |= (1u << l);
             }
             saved_mask |= active_mask & ~keep;
@@ -2802,19 +2814,23 @@ TEST_F(Apple9RaAssignTest, DeferredLoopBreakExitEdgeRestoresDivergentLanes)
                continue;
             switch (ins->op) {
             case AGX_APPLE9_VIR_IMM:
-               gpr[l][ins->dest] = ins->immediate;
+               gpr[l][ins->dst.value] = ins->immediate;
                break;
             case AGX_APPLE9_VIR_IADD:
-               gpr[l][ins->dest] = gpr[l][ins->src[0]] + gpr[l][ins->src[1]];
+               gpr[l][ins->dst.value] =
+                  gpr[l][ins->srcs[0].value] + gpr[l][ins->srcs[1].value];
                break;
             case AGX_APPLE9_VIR_ISUB:
-               gpr[l][ins->dest] = gpr[l][ins->src[0]] - gpr[l][ins->src[1]];
+               gpr[l][ins->dst.value] =
+                  gpr[l][ins->srcs[0].value] - gpr[l][ins->srcs[1].value];
                break;
             case AGX_APPLE9_VIR_IOR:
-               gpr[l][ins->dest] = gpr[l][ins->src[0]] | gpr[l][ins->src[1]];
+               gpr[l][ins->dst.value] =
+                  gpr[l][ins->srcs[0].value] | gpr[l][ins->srcs[1].value];
                break;
             case AGX_APPLE9_VIR_IXOR:
-               gpr[l][ins->dest] = gpr[l][ins->src[0]] ^ gpr[l][ins->src[1]];
+               gpr[l][ins->dst.value] =
+                  gpr[l][ins->srcs[0].value] ^ gpr[l][ins->srcs[1].value];
                break;
             default:
                FAIL() << "Unexpected op in divergent loop sim: " << ins->op;
@@ -2868,7 +2884,7 @@ TEST_F(Apple9RaAssignTest, Commit4ReclaimsR0AndMultiCompReuseAndRealPcopyLiveGpr
       if (ins->op == AGX_APPLE9_VIR_IXOR)
          ++ixor_count;
       if (ins->op == AGX_APPLE9_VIR_IOR && ins->nr_srcs == 2 &&
-          ins->src[0] == ins->src[1])
+          ins->srcs[0].value == ins->srcs[1].value)
          ++mov_count;
    }
    /* Real live_gprs finds a free temp GPR (e.g. r2) -> 3-move cycle break, 0 IXORs. */
@@ -2915,8 +2931,8 @@ TEST_F(Apple9RaAssignTest, DeadSharedAtomicWithLiveDataKeepsAllocatedDest)
       const agx_apple9_vir_instr *ins = a9_test_instr(&p, i);
       if (ins->op == AGX_APPLE9_VIR_SHARED_ATOMIC) {
          found = true;
-         EXPECT_NE(ins->live_after_mask & 1u, 0u);
-         EXPECT_NE(ins->dest, ins->src[0]);
+         EXPECT_TRUE(a9_src_live(ins, 0));
+         EXPECT_NE(ins->dst.value, ins->srcs[0].value);
       }
    }
    EXPECT_TRUE(found);
@@ -2979,8 +2995,8 @@ TEST_F(Apple9RaAssignTest, SpilledPhiScratchCycleAtRegisterBound)
       ASSERT_NE(pi, nullptr);
       ASSERT_EQ(pi->op, AGX_APPLE9_VIR_PHI);
       pi->nr_srcs = 2;
-      pi->src[0] = init_v;
-      pi->src[1] = back_v;
+      pi->srcs[0] = a9_ssa(init_v);
+      pi->srcs[1] = a9_ssa(back_v);
       pi = agx_apple9_instr_next(pi);
    };
    wire(cnt0, cnt1);

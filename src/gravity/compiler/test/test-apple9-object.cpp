@@ -94,7 +94,8 @@ TEST(Apple9ObjectEncoding, GridExportPublicationField)
 {
    agx_apple9_vir_instr I = {};
    I.op = AGX_APPLE9_VIR_OBJECT_GRID_EXPORT;
-   I.dest = AGX_APPLE9_VREG_INVALID;
+   I.dst = a9_dst_none();
+   I.srcs[0] = a9_ssa(0);
    I.nr_srcs = 1;
    for (unsigned publication : {0u, 1u, 31u, 63u, 64u, 127u}) {
       uint8_t phys[] = {uint8_t(publication)};
@@ -241,9 +242,10 @@ check_live_values(unsigned pressure, unsigned calls, std::set<unsigned> &lanes)
       while (pc < p.instruction_count && steps++ < 1000) {
          const auto *I = a9_test_instr(&p, pc++);
          auto read = [&](unsigned s) {
-            if (I->u.alu.src_immediate_mask & (1u << s))
-               return I->u.alu.src_value[s];
-            return regs[I->src[s]];
+            struct a9_src src = a9_src_at(I, s);
+            if (src.kind == A9_LOC_IMM)
+               return src.value;
+            return regs[src.value];
          };
          if (I->scoreboard_slot)
             pending &= ~(1u << (I->scoreboard_slot - 1));
@@ -253,20 +255,20 @@ check_live_values(unsigned pressure, unsigned calls, std::set<unsigned> &lanes)
          if (I->producer_scoreboard_slot)
             pending |= 1u << (I->producer_scoreboard_slot - 1);
          switch (I->op) {
-         case AGX_APPLE9_VIR_IMM: regs[I->dest] = I->immediate; break;
-         case AGX_APPLE9_VIR_DEVICE_LOAD: regs[I->dest] = input(I->immediate); break;
+         case AGX_APPLE9_VIR_IMM: regs[I->dst.value] = I->immediate; break;
+         case AGX_APPLE9_VIR_DEVICE_LOAD: regs[I->dst.value] = input(I->immediate); break;
          case AGX_APPLE9_VIR_GET_SR:
             EXPECT_EQ(I->immediate, 0xa7u);
             EXPECT_EQ(I->u.sr.kind, AGX_APPLE9_GET_SR_16);
-            lanes.insert(I->dest);
+            lanes.insert(I->dst.value);
             /* Low 16-bit write leaves upper half undefined until ZERO_HI16. */
-            regs[I->dest] = 0xdead0000 | lane;
+            regs[I->dst.value] = 0xdead0000 | lane;
             break;
          case AGX_APPLE9_VIR_ZERO_HI16:
-            regs[I->dest] &= 0xffffu;
+            regs[I->dst.value] &= 0xffffu;
             break;
-         case AGX_APPLE9_VIR_IADD: regs[I->dest] = read(0) + read(1); break;
-         case AGX_APPLE9_VIR_IOR: regs[I->dest] = read(0) | read(1); break;
+         case AGX_APPLE9_VIR_IADD: regs[I->dst.value] = read(0) + read(1); break;
+         case AGX_APPLE9_VIR_IOR: regs[I->dst.value] = read(0) | read(1); break;
          case AGX_APPLE9_VIR_OBJECT_CALL:
             EXPECT_EQ(pending, 0u);
             EXPECT_EQ(return_pc, 0u);

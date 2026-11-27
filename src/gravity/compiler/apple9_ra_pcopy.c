@@ -703,8 +703,7 @@ emit_pcopy_op_to_vir(void *vctx, const struct apple9_ra_pcopy_op *op)
                                               0);
          if (ok) {
             ins = agx_apple9_block_last_instr(ctx->block);
-            ins->dest = op->dst.value;
-            ins->dest_components = 1;
+            ins->dst = a9_dst_ssa(op->dst.value, 1);
             ins->phys_op = true;
          }
       } else if (op->dst.kind == APPLE9_RA_LOC_GPR &&
@@ -713,8 +712,7 @@ emit_pcopy_op_to_vir(void *vctx, const struct apple9_ra_pcopy_op *op)
                                               NULL, 0, op->src.value);
          if (ok) {
             ins = agx_apple9_block_last_instr(ctx->block);
-            ins->dest = op->dst.value;
-            ins->dest_components = 1;
+            ins->dst = a9_dst_ssa(op->dst.value, 1);
             ins->phys_op = true;
          }
       } else if (op->dst.kind == APPLE9_RA_LOC_MEM &&
@@ -736,8 +734,7 @@ emit_pcopy_op_to_vir(void *vctx, const struct apple9_ra_pcopy_op *op)
                                            op->src.value);
       if (ok) {
          ins = agx_apple9_block_last_instr(ctx->block);
-         ins->dest = op->dst.value;
-         ins->dest_components = 1;
+         ins->dst = a9_dst_ssa(op->dst.value, 1);
          ins->phys_op = true;
       }
       break;
@@ -928,9 +925,10 @@ collect_phi_copies_for_succ(const struct agx_apple9_vir_program *program,
 
       uint32_t src_v = agx_apple9_vir_src(ins, pred_idx);
       struct apple9_ra_copy cp = {
-         .count = MAX2((unsigned)ins->dest_components, 1u),
+         .count = MAX2((unsigned)ins->dst.comps, 1u),
       };
-      if (!value_to_loc(program, assign, ins->dest, &cp.dst) ||
+      if (!a9_dst_valid(ins->dst) ||
+          !value_to_loc(program, assign, ins->dst.value, &cp.dst) ||
           !value_to_loc(program, assign, src_v, &cp.src))
          return false;
 
@@ -1035,10 +1033,10 @@ apple9_ra_lower_all_phi_edges(struct agx_apple9_vir_program *program,
    if (ssa_is_imm && ssa_imm_val) {
       agx_apple9_foreach_instr_global(program, _b, ins) {
          if (ins->op == AGX_APPLE9_VIR_IMM &&
-             !ins->phys_op &&
-             ins->dest < vcount && ins->dest_components == 1) {
-            ssa_is_imm[ins->dest] = true;
-            ssa_imm_val[ins->dest] = ins->immediate;
+             !ins->phys_op && a9_dst_valid(ins->dst) &&
+             ins->dst.value < vcount && ins->dst.comps == 1) {
+            ssa_is_imm[ins->dst.value] = true;
+            ssa_imm_val[ins->dst.value] = ins->immediate;
          }
       }
    }

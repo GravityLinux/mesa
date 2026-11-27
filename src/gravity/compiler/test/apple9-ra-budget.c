@@ -54,8 +54,8 @@ check_pressure(unsigned count, bool banks, bool latency, bool masks)
                              NULL, 0, (i * 0x9e3779b9u) ^ 0xa511e9b3u);
       phi_ins[i] = agx_apple9_vir_emit_phi_instr(&p, blocks[1], 2);
       CHECK(phi_ins[i] != NULL);
-      phi[i] = phi_ins[i]->dest;
-      *agx_apple9_vir_src_ptr(phi_ins[i], 0) = initial;
+      phi[i] = phi_ins[i]->dst.value;
+      *a9_src_ptr(phi_ins[i], 0) = a9_ssa(initial);
    }
    if (masks) {
       agx_apple9_block_begin(&p, agx_apple9_block_create(&p));
@@ -69,7 +69,7 @@ check_pressure(unsigned count, bool banks, bool latency, bool masks)
       uint32_t src[] = {phi[i], phi[(i + 1) % count]};
       uint32_t next = agx_apple9_vir_emit(
          &p, AGX_APPLE9_VIR_IADD, src, 2, 0);
-      *agx_apple9_vir_src_ptr(phi_ins[i], 1) = next;
+      *a9_src_ptr(phi_ins[i], 1) = a9_ssa(next);
    }
    if (masks) {
       agx_apple9_block_begin(&p, agx_apple9_block_create(&p));
@@ -135,16 +135,15 @@ check_indexed_spill_hazard_and_cost(void)
       if (word >= AGX_APPLE9_SAVE_WORD_COUNT) {
          store = apple9_physical_instruction(AGX_APPLE9_VIR_PRIVATE_STORE,
                                              AGX_APPLE9_VREG_INVALID);
-         store.src[0] = 1;
-         store.src[1] = 2;
+         store.srcs[0] = a9_kill(a9_ssa(1));
+         store.srcs[1] = a9_ssa(2);
          store.nr_srcs = 2;
-         store.live_after_mask = 2;
          store.immediate = word;
          store.spill_access = true;
       } else {
          store = apple9_physical_instruction(AGX_APPLE9_VIR_SPILL_STORE,
                                              AGX_APPLE9_VREG_INVALID);
-         store.src[0] = 8; /* killed ordinary GPR, disjoint from r1 */
+         store.srcs[0] = a9_kill(a9_ssa(8)); /* killed ordinary GPR, disjoint from r1 */
          store.nr_srcs = 1;
          store.immediate = word;
          store.producer_scoreboard_slot = 6;
@@ -155,7 +154,7 @@ check_indexed_spill_hazard_and_cost(void)
       struct agx_apple9_vir_instr load;
       if (word >= AGX_APPLE9_FILL_WORD_COUNT) {
          load = apple9_physical_instruction(AGX_APPLE9_VIR_PRIVATE_LOAD, 1);
-         load.src[0] = 1;
+         load.srcs[0] = a9_kill(a9_ssa(1));
          load.nr_srcs = 1;
          load.immediate = word;
          load.producer_scoreboard_slot = 6;

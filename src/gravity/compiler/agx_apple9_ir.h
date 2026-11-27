@@ -24,6 +24,162 @@ extern "C" {
 #define AGX_APPLE9_VREG_INVALID UINT32_MAX
 #define AGX_APPLE9_PHYS_INVALID UINT8_MAX
 #define AGX_APPLE9_MAX_VIR_SRCS 10
+#define A9_INLINE_SRCS 4u
+
+enum a9_loc_kind {
+   A9_LOC_NONE    = 0, /* unused / no destination / unset phi pred */
+   A9_LOC_SSA     = 1, /* pre-RA SSA virtual register ID (0..value_count-1) */
+   A9_LOC_GPR     = 2, /* physical 32-bit GPR 0..95 (half-reg 0..191 ready) */
+   A9_LOC_PUB     = 3, /* physical publication/coord register cr0..cr255 */
+   A9_LOC_UNIFORM = 4, /* uniform register word u0..u255 */
+   A9_LOC_IMM     = 5, /* inline 32-bit immediate (minifloat / u8 / u5) */
+};
+
+/* Compact 8-byte tagged source operand (zero implicit padding). */
+struct a9_src {
+   uint32_t value;      /* SSA ID, 32-bit imm, or GPR/PUB/UNIFORM index */
+   uint8_t  kind;       /* enum a9_loc_kind */
+   uint8_t  abs    : 1; /* floating |x| (applied before neg) */
+   uint8_t  neg    : 1; /* floating -x */
+   uint8_t  half   : 1; /* 16-bit half read */
+   uint8_t  hi     : 1; /* high 16-bit half (rNh / uMh) */
+   uint8_t  sext   : 1; /* sign-extend 16-bit int / signed saturating add */
+   uint8_t  kill   : 1; /* last use / hardware discard */
+   uint8_t  retain : 1; /* shared tuple lane; never discard at this use */
+   uint8_t  _pad0  : 1;
+   uint16_t _pad1;
+};
+static_assert(sizeof(struct a9_src) == 8, "a9_src must stay 8 bytes");
+
+/* Compact 8-byte tagged destination operand (zero implicit padding). */
+struct a9_dst {
+   uint32_t value;      /* SSA base ID, or physical GPR/PUB/UNIFORM base */
+   uint8_t  kind;       /* enum a9_loc_kind: NONE, SSA, GPR, PUB, UNIFORM */
+   uint8_t  comps;      /* 0..16 contiguous components */
+   uint8_t  dead_mask;  /* bit c = component c is dead */
+   uint8_t  half   : 1; /* 16-bit half destination */
+   uint8_t  hi     : 1; /* high 16-bit half destination */
+   uint8_t  is_pub : 1; /* pre-RA: SSA dest lives in publication bank */
+   uint8_t  _pad   : 5;
+};
+static_assert(sizeof(struct a9_dst) == 8, "a9_dst must stay 8 bytes");
+
+static inline struct a9_src
+a9_src_none(void)
+{
+   return (struct a9_src){ .kind = A9_LOC_NONE };
+}
+
+static inline struct a9_src
+a9_ssa(uint32_t v)
+{
+   return (struct a9_src){ .value = v, .kind = A9_LOC_SSA };
+}
+
+static inline struct a9_src
+a9_gpr(unsigned r)
+{
+   return (struct a9_src){ .value = r, .kind = A9_LOC_GPR };
+}
+
+static inline struct a9_src
+a9_pub(unsigned p)
+{
+   return (struct a9_src){ .value = p, .kind = A9_LOC_PUB };
+}
+
+static inline struct a9_src
+a9_uni(unsigned u)
+{
+   return (struct a9_src){ .value = u, .kind = A9_LOC_UNIFORM };
+}
+
+static inline struct a9_src
+a9_imm(uint32_t v)
+{
+   return (struct a9_src){ .value = v, .kind = A9_LOC_IMM };
+}
+
+static inline struct a9_src
+a9_neg(struct a9_src s)
+{
+   s.neg ^= 1u;
+   return s;
+}
+
+static inline struct a9_src
+a9_abs(struct a9_src s)
+{
+   s.abs = 1u;
+   s.neg = 0u;
+   return s;
+}
+
+static inline struct a9_src
+a9_kill(struct a9_src s)
+{
+   s.kill = 1u;
+   return s;
+}
+
+static inline struct a9_dst
+a9_dst_none(void)
+{
+   return (struct a9_dst){ .kind = A9_LOC_NONE };
+}
+
+static inline struct a9_dst
+a9_dst_ssa(uint32_t v, uint8_t comps)
+{
+   return (struct a9_dst){ .value = v, .kind = A9_LOC_SSA, .comps = comps };
+}
+
+static inline struct a9_dst
+a9_dst_gpr(unsigned r, uint8_t comps)
+{
+   return (struct a9_dst){ .value = r, .kind = A9_LOC_GPR, .comps = comps };
+}
+
+static inline struct a9_dst
+a9_dst_pub(unsigned p, uint8_t comps)
+{
+   return (struct a9_dst){
+      .value = p,
+      .kind = A9_LOC_PUB,
+      .comps = comps,
+      .is_pub = 1u,
+   };
+}
+
+static inline bool
+a9_src_is_ssa(struct a9_src s)
+{
+   return s.kind == A9_LOC_SSA;
+}
+
+static inline bool
+a9_src_is_reg(struct a9_src s)
+{
+   return s.kind == A9_LOC_SSA || s.kind == A9_LOC_GPR || s.kind == A9_LOC_PUB;
+}
+
+static inline bool
+a9_src_is_inline(struct a9_src s)
+{
+   return s.kind == A9_LOC_UNIFORM || s.kind == A9_LOC_IMM;
+}
+
+static inline bool
+a9_dst_valid(struct a9_dst d)
+{
+   return d.kind != A9_LOC_NONE;
+}
+
+static inline bool
+a9_dst_is_pub(struct a9_dst d)
+{
+   return d.kind == A9_LOC_PUB || (d.kind == A9_LOC_SSA && d.is_pub);
+}
 /*
  * A deliberately small semantic IR for the first real Apple9 compiler.
  *
@@ -580,10 +736,9 @@ enum agx_apple9_local_index_kind {
 
 enum agx_apple9_vir_extra_kind {
    AGX_APPLE9_VIR_EXTRA_NONE = 0,
-   AGX_APPLE9_VIR_EXTRA_ALU,
+   AGX_APPLE9_VIR_EXTRA_PRED,
    AGX_APPLE9_VIR_EXTRA_MEM,
    AGX_APPLE9_VIR_EXTRA_TEX,
-   AGX_APPLE9_VIR_EXTRA_PHI,
    AGX_APPLE9_VIR_EXTRA_CF,
    AGX_APPLE9_VIR_EXTRA_UNI,
    AGX_APPLE9_VIR_EXTRA_PUB,
@@ -595,30 +750,12 @@ enum agx_apple9_vir_extra_kind {
  * arm selected by agx_apple9_vir_extra_kind(I->op) is active; opcodes with
  * AGX_APPLE9_VIR_EXTRA_NONE leave the union zeroed. */
 union agx_apple9_vir_extra {
-   /* AGX_APPLE9_VIR_EXTRA_ALU (24 bytes): ALU, SELECT, PREDICATE_COMPARE,
-    * FSAT, PACK ops, SUBGROUP_{SHUFFLE,ROTATE}, INTERPOLATION_POSITION,
-    * MESH_CONTROL. */
+   /* AGX_APPLE9_VIR_EXTRA_PRED (1 byte): AGX_APPLE9_VIR_PREDICATE_COMPARE. */
    struct {
-      /* Validated ALU operand slots can name uniform words; floating operands
-       * may also name exact constants. src[] holds only GPR inputs in operand
-       * order; these masks/modifiers refer to hardware operand slots. */
-      uint32_t src_value[4];
-      /* Floating source modifiers apply absolute value before negation. */
-      uint8_t src_abs_mask;
-      uint8_t src_neg_mask;
-      /* Disjoint masks for inline uniform words and inline immediates. */
-      uint8_t src_uniform_mask;
-      uint8_t src_immediate_mask;
-      /* Register operand slots read as 16-bit halves: high half when set in
-       * src_hi_mask, sign- rather than zero-extended in src_sext_mask. */
-      uint8_t src_half_mask;
-      uint8_t src_hi_mask;
-      uint8_t src_sext_mask;
-      /* Predicate compare form (enum agx_apple9_predicate_form) for
-       * AGX_APPLE9_VIR_PREDICATE_COMPARE (full uint8_t so out-of-range
-       * values fail validation cleanly). */
-      uint8_t predicate_form;
-   } alu;
+      /* Predicate compare form (enum agx_apple9_predicate_form); stored as
+       * full uint8_t so out-of-range values fail validation cleanly. */
+      uint8_t form;
+   } pred;
 
    /* AGX_APPLE9_VIR_EXTRA_MEM (12 bytes): DEVICE_{LOAD,STORE,ATOMIC},
     * SHARED_{LOAD,STORE,ATOMIC}, LOCAL_STORE, PRIVATE_{LOAD,STORE}, TILE_LOAD. */
@@ -684,13 +821,6 @@ union agx_apple9_vir_extra {
       uint8_t _pad : 2;
    } tex;
 
-   /* AGX_APPLE9_VIR_EXTRA_PHI (16 bytes): sideband source array for canonical
-    * variable-arity VIR_PHI with more than AGX_APPLE9_MAX_VIR_SRCS preds. */
-   struct {
-      uint32_t *srcs;
-      uint32_t src_count;
-   } phi;
-
    /* AGX_APPLE9_VIR_EXTRA_CF (8 bytes): JMP_EXEC_ANY, JMP_EXEC_NONE, OBJECT_CALL. */
    struct {
       /* Stable destination identity; byte displacement is computed at packing. */
@@ -729,77 +859,159 @@ union agx_apple9_vir_extra {
 };
 
 struct agx_apple9_vir_instr {
-   enum agx_apple9_vir_opcode op;
-   uint32_t dest;
-   uint32_t immediate;
-   /* Transient pass-local instruction index (assigned on demand by passes that
-    * need dense per-instruction integer IDs; never maintained across edits). */
-   unsigned index;
-   uint32_t src[AGX_APPLE9_MAX_VIR_SRCS];
-
-   union agx_apple9_vir_extra u;
-
-   /* Bit s is set when src[s] has another consumer after this instruction. */
-   uint16_t live_after_mask;
-   /* Bit s is set when src[s] is killed (last use) at this instruction.
-    * Populated by native VIR liveness for pre-physical SSA RA. */
-   uint16_t kill_mask;
-   /* Sources whose registers other live values share (a reused tuple's
-    * components); allocation never releases them at this use. */
-   uint16_t retain_mask;
-
+   uint16_t op;                       /* enum agx_apple9_vir_opcode */
+   uint16_t nr_srcs;                  /* logical source arity (incl. variable PHI) */
    /* Orthogonal per-instruction flags (may combine across op families). */
    /* Clamp the floating result to [0, 1], mapping NaN to positive zero. */
-   bool saturate : 1;
+   uint16_t saturate : 1;
    /* Mask transition within a straight-line leaf region rather than a CFG edge. */
-   bool local_control : 1;
+   uint16_t local_control : 1;
    /* Physical spill/fill traffic lowered from RA_MEM. */
-   bool spill_access : 1;
+   uint16_t spill_access : 1;
    /* Physical-operand parallel-copy/spill instruction emitted before program->physical. */
-   bool phys_op : 1;
+   uint16_t phys_op : 1;
    /* Preserve a result handoff that releases scarce texture publications. */
-   bool publication_handoff : 1;
+   uint16_t publication_handoff : 1;
    /* Parameter publication export (synchronous, no scoreboard slot or wait fold). */
-   bool param_export : 1;
-   /* Scalar ALU destination lives in the publication bank (cr0..cr255). */
-   bool dest_is_pub : 1;
+   uint16_t param_export : 1;
    /* Preserve required memory/texture reads even when their SSA results are dead. */
-   bool memory_volatile : 1;
+   uint16_t memory_volatile : 1;
    /* Device-coherent / L1-bypass access (memory, image store, texture sample). */
-   bool memory_coherent : 1;
+   uint16_t memory_coherent : 1;
    /* Explicit fields of the bounded mesh register forms (MESH_CONTROL / MESH_SUBMIT). */
-   bool mesh_control42 : 1;
-   bool mesh_release : 1;
+   uint16_t mesh_control42 : 1;
+   uint16_t mesh_release : 1;
    /* For SELECT: true = 9-bit signed minifloat immediates (bit 18 = 0),
     * false = 8-bit integer immediates (bit 18 = 1). */
-   bool select_float_immediates : 1;
+   uint16_t select_float_immediates : 1;
    /* Half-precision semantic variant for SELECT, PREDICATE_COMPARE, FSAT. */
-   bool half_op : 1;
-   uint8_t _flags_pad : 3;
-
-   /* Number of adjacent SSA values and physical GPRs defined at dest. */
-   uint8_t dest_components;
-   uint8_t nr_srcs;
-   /* Bit c is set when component c of a multi-dest pseudo (VIR_SPLIT) is dead. */
-   uint8_t dead_dest_mask;
+   uint16_t half_op : 1;
+   uint16_t _flags_pad : 4;
    /* Scoreboard slot published by an asynchronous producer (NONE or 1..6/AUTO). */
    uint8_t producer_scoreboard_slot;
    /* The one pending-result slot consumed by this instruction, or NONE. */
    uint8_t scoreboard_slot;
-   uint8_t _pad[3];
+
+   struct a9_dst dst;
+   struct a9_src srcs[A9_INLINE_SRCS];
+   /* Out-of-line source array when nr_srcs > A9_INLINE_SRCS (owns all nr_srcs
+    * entries; srcs[] is unused while ext_srcs != NULL). */
+   struct a9_src *ext_srcs;
+
+   union agx_apple9_vir_extra u;
+
+   uint32_t immediate;
+   /* Transient pass-local instruction index (assigned on demand by passes that
+    * need dense per-instruction integer IDs; never maintained across edits). */
+   unsigned index;
 };
 
-static_assert(sizeof(union agx_apple9_vir_extra) == 24,
-              "agx_apple9_vir_extra must stay 24 bytes");
-static_assert(sizeof(struct agx_apple9_vir_instr) == 96,
-              "agx_apple9_vir_instr must stay 96 bytes");
+static_assert(sizeof(union agx_apple9_vir_extra) == 16,
+              "agx_apple9_vir_extra must stay 16 bytes");
+static_assert(sizeof(struct agx_apple9_vir_instr) == 80,
+              "agx_apple9_vir_instr must stay 80 bytes");
+
+static inline unsigned
+agx_apple9_vir_nr_srcs(const struct agx_apple9_vir_instr *I)
+{
+   return I->nr_srcs;
+}
+
+static inline struct a9_src *
+a9_src_ptr(struct agx_apple9_vir_instr *I, unsigned s)
+{
+   assert(s < I->nr_srcs);
+   if (I->ext_srcs)
+      return &I->ext_srcs[s];
+   assert(s < A9_INLINE_SRCS);
+   return &I->srcs[s < A9_INLINE_SRCS ? s : 0];
+}
+
+static inline const struct a9_src *
+a9_src_cptr(const struct agx_apple9_vir_instr *I, unsigned s)
+{
+   assert(s < I->nr_srcs);
+   if (I->ext_srcs)
+      return &I->ext_srcs[s];
+   assert(s < A9_INLINE_SRCS);
+   return &I->srcs[s < A9_INLINE_SRCS ? s : 0];
+}
+
+static inline struct a9_src
+a9_src_at(const struct agx_apple9_vir_instr *I, unsigned s)
+{
+   return *a9_src_cptr(I, s);
+}
+
+static inline bool
+a9_src_live(const struct agx_apple9_vir_instr *I, unsigned s)
+{
+   return !a9_src_cptr(I, s)->kill;
+}
+
+static inline uint32_t
+agx_apple9_vir_src(const struct agx_apple9_vir_instr *I, unsigned s)
+{
+   const struct a9_src *src = a9_src_cptr(I, s);
+   return a9_src_is_reg(*src) ? src->value : AGX_APPLE9_VREG_INVALID;
+}
+
+static inline void
+agx_apple9_vir_shrink_srcs(struct agx_apple9_vir_instr *I, uint16_t new_nr_srcs)
+{
+   assert(new_nr_srcs <= I->nr_srcs);
+   if (I->ext_srcs && new_nr_srcs <= A9_INLINE_SRCS) {
+      for (unsigned i = 0; i < new_nr_srcs; ++i)
+         I->srcs[i] = I->ext_srcs[i];
+      for (unsigned i = new_nr_srcs; i < A9_INLINE_SRCS; ++i)
+         I->srcs[i] = a9_src_none();
+      free(I->ext_srcs);
+      I->ext_srcs = NULL;
+   }
+   I->nr_srcs = new_nr_srcs;
+}
+
+static inline bool
+agx_apple9_vir_src_killed(const struct agx_apple9_vir_instr *I, unsigned s)
+{
+   return s < I->nr_srcs && a9_src_cptr(I, s)->kill;
+}
+
+static inline void
+agx_apple9_vir_set_src_killed(struct agx_apple9_vir_instr *I, unsigned s,
+                              bool killed)
+{
+   assert(s < I->nr_srcs);
+   a9_src_ptr(I, s)->kill = killed ? 1u : 0u;
+}
+
+static inline bool
+a9_instr_has_inline_srcs(const struct agx_apple9_vir_instr *I)
+{
+   for (unsigned s = 0; s < I->nr_srcs; ++s) {
+      if (a9_src_is_inline(*a9_src_cptr(I, s)))
+         return true;
+   }
+   return false;
+}
+
+static inline bool
+a9_instr_has_src_mods(const struct agx_apple9_vir_instr *I)
+{
+   for (unsigned s = 0; s < I->nr_srcs; ++s) {
+      const struct a9_src *src = a9_src_cptr(I, s);
+      if (src->abs || src->neg || src->half || src->hi || src->sext)
+         return true;
+   }
+   return false;
+}
 
 static inline enum agx_apple9_vir_extra_kind
 agx_apple9_vir_extra_kind(enum agx_apple9_vir_opcode op)
 {
    switch (op) {
-   case AGX_APPLE9_VIR_PHI:
-      return AGX_APPLE9_VIR_EXTRA_PHI;
+   case AGX_APPLE9_VIR_PREDICATE_COMPARE:
+      return AGX_APPLE9_VIR_EXTRA_PRED;
    case AGX_APPLE9_VIR_JMP_EXEC_ANY:
    case AGX_APPLE9_VIR_JMP_EXEC_NONE:
    case AGX_APPLE9_VIR_OBJECT_CALL:
@@ -828,19 +1040,8 @@ agx_apple9_vir_extra_kind(enum agx_apple9_vir_opcode op)
    case AGX_APPLE9_VIR_PRIVATE_STORE:
    case AGX_APPLE9_VIR_TILE_LOAD:
       return AGX_APPLE9_VIR_EXTRA_MEM;
-   case AGX_APPLE9_VIR_FSAT:
-      return AGX_APPLE9_VIR_EXTRA_ALU;
-   default: {
-      const struct agx_apple9_vir_opcode_info *info =
-         agx_apple9_vir_opcode_info(op);
-      if (info &&
-          ((info->kind == AGX_APPLE9_VIR_KIND_FAMILY &&
-            info->family != AGX_APPLE9_VIR_FAMILY_FIXED_BYTES) ||
-           info->inline_uniform_mask || info->inline_immediate_mask ||
-           info->half_src_mask))
-         return AGX_APPLE9_VIR_EXTRA_ALU;
+   default:
       return AGX_APPLE9_VIR_EXTRA_NONE;
-   }
    }
 }
 
@@ -854,7 +1055,7 @@ static inline bool
 agx_apple9_vir_is_pseudo(const struct agx_apple9_vir_instr *ins)
 {
    const struct agx_apple9_vir_opcode_info *info =
-      agx_apple9_vir_opcode_info(ins->op);
+      agx_apple9_vir_opcode_info((enum agx_apple9_vir_opcode)ins->op);
    return (info && info->kind == AGX_APPLE9_VIR_KIND_PSEUDO) ||
           (ins->op == AGX_APPLE9_VIR_DEVICE_FENCE &&
            ins->immediate == AGX_APPLE9_FENCE_COMPILER_BARRIER);
@@ -871,9 +1072,12 @@ agx_apple9_instr_dependency_layout(const struct agx_apple9_vir_instr *ins)
 {
    if (agx_apple9_vir_is_pseudo(ins))
       return AGX_APPLE9_DEPENDENCY_NONE;
+   const bool abs0 = ins->nr_srcs > 0 && a9_src_cptr(ins, 0)->abs;
+   const bool abs1 = ins->nr_srcs > 1 && a9_src_cptr(ins, 1)->abs;
+   const bool neg0 = ins->nr_srcs > 0 && a9_src_cptr(ins, 0)->neg;
    switch (ins->op) {
    case AGX_APPLE9_VIR_PREDICATE_COMPARE:
-      return ins->u.alu.predicate_form == AGX_APPLE9_PREDICATE_FORM_SHORT
+      return ins->u.pred.form == AGX_APPLE9_PREDICATE_FORM_SHORT
                 ? AGX_APPLE9_DEPENDENCY_INDEX_45_47
                 : AGX_APPLE9_DEPENDENCY_INDEX_61_63;
    case AGX_APPLE9_VIR_IOR_UNIFORM:
@@ -883,8 +1087,7 @@ agx_apple9_instr_dependency_layout(const struct agx_apple9_vir_instr *ins)
    case AGX_APPLE9_VIR_FADD:
    case AGX_APPLE9_VIR_FSUB:
    case AGX_APPLE9_VIR_FMUL:
-      if (ins->dest_is_pub || ins->saturate || ins->u.alu.src_abs_mask ||
-          (ins->u.alu.src_neg_mask & 1u))
+      if (a9_dst_is_pub(ins->dst) || ins->saturate || abs0 || abs1 || neg0)
          return AGX_APPLE9_DEPENDENCY_MASK_45_47_61_63;
       break;
    case AGX_APPLE9_VIR_FADD_IMM:
@@ -894,19 +1097,18 @@ agx_apple9_instr_dependency_layout(const struct agx_apple9_vir_instr *ins)
       break;
    case AGX_APPLE9_VIR_FMA:
    case AGX_APPLE9_VIR_HFMA:
-      if (ins->saturate || (ins->u.alu.src_abs_mask & 3u))
+      if (ins->saturate || abs0 || abs1)
          return AGX_APPLE9_DEPENDENCY_MASK_61_63_77_79;
       break;
    case AGX_APPLE9_VIR_SELECT:
-      if (!ins->half_op && (ins->u.alu.src_abs_mask & 3u))
+      if (!ins->half_op && (abs0 || abs1))
          return AGX_APPLE9_DEPENDENCY_MASK_61_63_93_95;
       break;
    case AGX_APPLE9_VIR_HADD:
    case AGX_APPLE9_VIR_HSUB:
    case AGX_APPLE9_VIR_HMUL:
    case AGX_APPLE9_VIR_HMUL_MIXED:
-      if (ins->saturate || ins->u.alu.src_abs_mask ||
-          (ins->u.alu.src_neg_mask & 1u))
+      if (ins->saturate || abs0 || abs1 || neg0)
          return AGX_APPLE9_DEPENDENCY_MASK_45_47_61_63;
       break;
    case AGX_APPLE9_VIR_HALF_CONV:
@@ -917,7 +1119,7 @@ agx_apple9_instr_dependency_layout(const struct agx_apple9_vir_instr *ins)
       break;
    }
    const struct agx_apple9_vir_opcode_info *info =
-      agx_apple9_vir_opcode_info(ins->op);
+      agx_apple9_vir_opcode_info((enum agx_apple9_vir_opcode)ins->op);
    return info ? info->dependency_layout : AGX_APPLE9_DEPENDENCY_NONE;
 }
 
@@ -928,7 +1130,8 @@ agx_apple9_instr_dependency_retains_sources(
    if (agx_apple9_vir_is_pseudo(ins) || agx_apple9_instr_is_uniform_move(ins))
       return false;
    return agx_apple9_vir_opcode_has_prop(
-      ins->op, AGX_APPLE9_VIR_PROP_DEPENDENCY_RETAINS_SRCS);
+      (enum agx_apple9_vir_opcode)ins->op,
+      AGX_APPLE9_VIR_PROP_DEPENDENCY_RETAINS_SRCS);
 }
 
 static inline bool
@@ -937,7 +1140,8 @@ agx_apple9_instr_requires_prior_completion(
 {
    return !agx_apple9_vir_is_pseudo(ins) &&
           agx_apple9_vir_opcode_has_prop(
-             ins->op, AGX_APPLE9_VIR_PROP_REQUIRES_PRIOR_COMPLETION);
+             (enum agx_apple9_vir_opcode)ins->op,
+             AGX_APPLE9_VIR_PROP_REQUIRES_PRIOR_COMPLETION);
 }
 
 static inline uint8_t
@@ -949,7 +1153,7 @@ agx_apple9_instr_fixed_producer_slot(const struct agx_apple9_vir_instr *ins)
        ins->u.sr.kind == AGX_APPLE9_GET_SR_FIXED_SLOT1)
       return AGX_APPLE9_SCOREBOARD_SLOT_1;
    const struct agx_apple9_vir_opcode_info *info =
-      agx_apple9_vir_opcode_info(ins->op);
+      agx_apple9_vir_opcode_info((enum agx_apple9_vir_opcode)ins->op);
    return info ? info->fixed_producer_slot : 0;
 }
 
@@ -960,18 +1164,20 @@ agx_apple9_instr_clobbers_src(const struct agx_apple9_vir_instr *ins,
    if (agx_apple9_vir_is_pseudo(ins) || src >= 8u)
       return false;
    const struct agx_apple9_vir_opcode_info *info =
-      agx_apple9_vir_opcode_info(ins->op);
+      agx_apple9_vir_opcode_info((enum agx_apple9_vir_opcode)ins->op);
    return info && !!(info->clobber_src_mask & (1u << src));
 }
 
 static inline bool
 agx_apple9_instr_admits_inline_alu(const struct agx_apple9_vir_instr *ins)
 {
-   if (agx_apple9_vir_extra_kind(ins->op) != AGX_APPLE9_VIR_EXTRA_ALU ||
-       ins->dest_is_pub || ins->half_op)
+   const struct agx_apple9_vir_opcode_info *info =
+      agx_apple9_vir_opcode_info((enum agx_apple9_vir_opcode)ins->op);
+   if (!info || (!info->inline_uniform_mask && !info->inline_immediate_mask) ||
+       a9_dst_is_pub(ins->dst) || ins->half_op)
       return false;
    if (ins->op == AGX_APPLE9_VIR_PREDICATE_COMPARE &&
-       ins->u.alu.predicate_form == AGX_APPLE9_PREDICATE_FORM_LOOP)
+       ins->u.pred.form == AGX_APPLE9_PREDICATE_FORM_LOOP)
       return false;
    return true;
 }
@@ -985,52 +1191,18 @@ agx_apple9_image_store_pub_count(const struct agx_apple9_vir_instr *ins)
    return (ins->u.tex.dimension == 0 && ins->u.tex.image_bits == 16) ? 4u : 8u;
 }
 
-static inline unsigned
-agx_apple9_vir_nr_srcs(const struct agx_apple9_vir_instr *I)
-{
-   return (I->op == AGX_APPLE9_VIR_PHI && I->u.phi.srcs) ? I->u.phi.src_count
-                                                         : I->nr_srcs;
-}
-
-static inline uint32_t
-agx_apple9_vir_src(const struct agx_apple9_vir_instr *I, unsigned s)
-{
-   assert(s < agx_apple9_vir_nr_srcs(I));
-   return (I->op == AGX_APPLE9_VIR_PHI && I->u.phi.srcs) ? I->u.phi.srcs[s]
-                                                         : I->src[s];
-}
-
-static inline uint32_t *
-agx_apple9_vir_src_ptr(struct agx_apple9_vir_instr *I, unsigned s)
-{
-   assert(s < agx_apple9_vir_nr_srcs(I));
-   return (I->op == AGX_APPLE9_VIR_PHI && I->u.phi.srcs) ? &I->u.phi.srcs[s]
-                                                         : &I->src[s];
-}
-
-static inline bool
-agx_apple9_vir_src_killed(const struct agx_apple9_vir_instr *I, unsigned s)
-{
-   return s < AGX_APPLE9_MAX_VIR_SRCS && ((I->kill_mask >> s) & 1u);
-}
-
-static inline void
-agx_apple9_vir_set_src_killed(struct agx_apple9_vir_instr *I, unsigned s,
-                              bool killed)
-{
-   assert(s < AGX_APPLE9_MAX_VIR_SRCS);
-   if (killed)
-      I->kill_mask |= (uint16_t)(1u << s);
-   else
-      I->kill_mask &= (uint16_t)~(1u << s);
-}
+bool agx_apple9_vir_alloc_srcs(struct agx_apple9_vir_instr *I, unsigned nr_srcs);
+bool agx_apple9_vir_push_src(struct agx_apple9_vir_instr *I, struct a9_src src);
+bool agx_apple9_vir_copy_instr(struct agx_apple9_vir_instr *dst,
+                               const struct agx_apple9_vir_instr *src);
 
 /* Number of 32-bit GPRs occupied by a memory load/store's data tuple.
  * Packed 16-bit vectors pack two lanes per 32-bit GPR (i16x2 -> 1, i16x4 -> 2). */
 static inline unsigned
 agx_apple9_mem_data_gprs(const struct agx_apple9_vir_instr *I)
 {
-   assert(agx_apple9_vir_extra_kind(I->op) == AGX_APPLE9_VIR_EXTRA_MEM);
+   assert(agx_apple9_vir_extra_kind((enum agx_apple9_vir_opcode)I->op) ==
+          AGX_APPLE9_VIR_EXTRA_MEM);
    unsigned components = I->u.mem.components ? I->u.mem.components : 1;
    if (I->u.mem.bits == 16 && (components == 2 || components == 4))
       return components / 2;
@@ -1377,10 +1549,11 @@ bool agx_apple9_encode_float_immediate_wide(uint32_t value, uint8_t *encoded,
 static inline bool
 agx_apple9_instr_integer_immediates(const struct agx_apple9_vir_instr *I)
 {
-   if (I->dest_is_pub || agx_apple9_instr_is_uniform_move(I) ||
+   if (a9_dst_is_pub(I->dst) || agx_apple9_instr_is_uniform_move(I) ||
        (I->op == AGX_APPLE9_VIR_SELECT && I->half_op))
       return false;
-   return agx_apple9_vir_opcode_has_prop(I->op, AGX_APPLE9_VIR_PROP_INT_IMMEDIATE);
+   return agx_apple9_vir_opcode_has_prop((enum agx_apple9_vir_opcode)I->op,
+                                         AGX_APPLE9_VIR_PROP_INT_IMMEDIATE);
 }
 
 /* Floating min/max operand B and the FMA addend have a fourth mantissa
@@ -1390,7 +1563,7 @@ agx_apple9_instr_wide_float_imm_slot(const struct agx_apple9_vir_instr *I,
                                      unsigned slot)
 {
    const struct agx_apple9_vir_opcode_info *info =
-      agx_apple9_vir_opcode_info(I->op);
+      agx_apple9_vir_opcode_info((enum agx_apple9_vir_opcode)I->op);
    return info && slot < 4 && !!(info->wide_float_imm_mask & (1u << slot));
 }
 
@@ -1407,7 +1580,7 @@ agx_apple9_compare_literal_slot(const struct agx_apple9_vir_instr *I,
       return !I->half_op;
    return I->op == AGX_APPLE9_VIR_PREDICATE_COMPARE &&
           !I->half_op &&
-          I->u.alu.predicate_form != AGX_APPLE9_PREDICATE_FORM_LOOP;
+          I->u.pred.form != AGX_APPLE9_PREDICATE_FORM_LOOP;
 }
 
 static inline bool
@@ -1415,7 +1588,7 @@ agx_apple9_compare_is_float(const struct agx_apple9_vir_instr *I)
 {
    const unsigned condition = I->immediate & 0xff;
    if (I->op == AGX_APPLE9_VIR_PREDICATE_COMPARE &&
-       I->u.alu.predicate_form != AGX_APPLE9_PREDICATE_FORM_SHORT)
+       I->u.pred.form != AGX_APPLE9_PREDICATE_FORM_SHORT)
       return condition != AGX_APPLE9_PREDICATE_EXT_IEQ;
    return condition == AGX_APPLE9_SELECT_FEQ ||
           condition == AGX_APPLE9_SELECT_FGT ||

@@ -21,9 +21,9 @@ agx_apple9_instr_is_pure_alu(const struct agx_apple9_vir_instr *I)
    if (!info || !(info->props & AGX_APPLE9_VIR_PROP_PURE_ALU))
       return false;
 
-   if ((I->dest_components != 1 &&
+   if ((I->dst.comps != 1 &&
         !(info->props & AGX_APPLE9_VIR_PROP_PURE_ALU_MULTI_DEST)) ||
-       I->publication_handoff || I->dest_is_pub)
+       I->publication_handoff || a9_dst_is_pub(I->dst))
       return false;
 
    return true;
@@ -36,24 +36,22 @@ apple9_instr_is_cse_eligible(const struct agx_apple9_vir_instr *I)
       return true;
    if (I->publication_handoff)
       return false;
-   return (I->op == AGX_APPLE9_VIR_ITER && I->dest_components == 1) ||
+   return (I->op == AGX_APPLE9_VIR_ITER && I->dst.comps == 1) ||
           (I->op == AGX_APPLE9_VIR_CUBE &&
-           (I->dest_components == 1 || I->dest_components == 2));
+           (I->dst.comps == 1 || I->dst.comps == 2));
 }
 
 struct expression {
    uint32_t op, immediate, nr_srcs, components;
-   uint32_t src_abs, src_neg, saturate, select_float_immediates;
-   uint32_t half_op, dest_is_pub;
-   uint32_t src_uniform, src_immediate, src_value[4];
-   uint32_t src_half, src_hi, src_sext;
-   uint32_t src[AGX_APPLE9_MAX_VIR_SRCS];
+   uint32_t saturate, select_float_immediates;
+   uint32_t half_op, dst_half, dest_is_pub;
+   struct a9_src srcs[AGX_APPLE9_MAX_VIR_SRCS];
 };
 
 bool
 agx_apple9_supports_saturate(const struct agx_apple9_vir_instr *I)
 {
-   if (I->publication_handoff || I->dest_is_pub ||
+   if (I->publication_handoff || a9_dst_is_pub(I->dst) ||
        I->op == AGX_APPLE9_VIR_FMUL_PROJECT)
       return false;
    /* The ordinary SFU saturation bit is ineffective on direct rounding.
@@ -93,15 +91,14 @@ fold_integer(struct agx_apple9_vir_instr *I, const bool *constant,
 {
    /* Register sources are only the operands still in the register file;
     * a uniform or immediate operand is not a known constant here. */
-   if (agx_apple9_vir_extra_kind(I->op) != AGX_APPLE9_VIR_EXTRA_ALU ||
-       !I->nr_srcs || I->nr_srcs > 3 || I->u.alu.src_uniform_mask ||
-       I->u.alu.src_immediate_mask || I->u.alu.src_half_mask)
+   if (!I->nr_srcs || I->nr_srcs > 3)
       return false;
    uint32_t c[3] = {0};
    for (unsigned s = 0; s < I->nr_srcs; ++s) {
-      if (!constant[I->src[s]])
+      struct a9_src src = a9_src_at(I, s);
+      if (!a9_src_is_ssa(src) || src.half || !constant[src.value])
          return false;
-      c[s] = values[I->src[s]];
+      c[s] = values[src.value];
    }
 
    if (I->saturate)
@@ -149,11 +146,11 @@ fold_integer(struct agx_apple9_vir_instr *I, const bool *constant,
    }
 
    I->op = AGX_APPLE9_VIR_IMM;
-   I->nr_srcs = 0;
+   agx_apple9_vir_shrink_srcs(I, 0);
    I->immediate = value;
    I->select_float_immediates = false;
    I->half_op = false;
-   I->u = (union agx_apple9_vir_extra){0};
+   memset(&I->u, 0, sizeof(I->u));
    return true;
 }
 
@@ -164,46 +161,47 @@ fold_iadd_shift(struct agx_apple9_vir_instr *I,
                 struct agx_apple9_vir_instr **definitions)
 {
    if (I->op == AGX_APPLE9_VIR_ISHL &&
-       I->nr_srcs == 1 && !I->u.alu.src_uniform_mask &&
-       !I->u.alu.src_immediate_mask &&
+       I->nr_srcs == 1 && a9_src_is_ssa(I->srcs[0]) &&
        (I->immediate >> AGX_APPLE9_SHIFT_WIDTH_SHIFT) == 0 &&
        I->immediate >= 1 && I->immediate <= 4) {
       I->op = AGX_APPLE9_VIR_IADD;
-      I->u.alu.src_immediate_mask = 1;
-      I->u.alu.src_value[0] = 0;
+      I->srcs[1] = I->srcs[0];
+      I->srcs[0] = a9_imm(0);
+      I->nr_srcs = 2;
       return;
    }
 
    if ((I->op != AGX_APPLE9_VIR_IADD && I->op != AGX_APPLE9_VIR_ISUB) ||
-       I->immediate ||
-       I->saturate || I->u.alu.src_half_mask || I->u.alu.src_uniform_mask ||
-       I->u.alu.src_immediate_mask || I->nr_srcs != 2)
+       I->immediate || I->saturate || I->nr_srcs != 2 ||
+       !a9_src_is_ssa(I->srcs[0]) || !a9_src_is_ssa(I->srcs[1]) ||
+       I->srcs[0].half || I->srcs[1].half)
       return;
 
    /* Prefer src1 (no swap needed); for commutative IADD, also check src0. */
    for (int s = 1; s >= (I->op == AGX_APPLE9_VIR_IADD ? 0 : 1); --s) {
-      const struct agx_apple9_vir_instr *D = definitions[I->src[s]];
+      const struct agx_apple9_vir_instr *D = definitions[I->srcs[s].value];
       if (!D || (D->op != AGX_APPLE9_VIR_ISHL && D->op != AGX_APPLE9_VIR_IADD) ||
           !agx_apple9_instr_is_pure_alu(D) ||
-          agx_apple9_instr_block(D) != agx_apple9_instr_block(I) ||
-          D->nr_srcs != 1 || D->u.alu.src_uniform_mask || D->u.alu.src_half_mask)
+          agx_apple9_instr_block(D) != agx_apple9_instr_block(I))
          continue;
       bool is_shl = D->op == AGX_APPLE9_VIR_ISHL &&
-                    !D->u.alu.src_immediate_mask &&
+                    D->nr_srcs == 1 && a9_src_is_ssa(D->srcs[0]) && !D->srcs[0].half &&
                     (D->immediate >> AGX_APPLE9_SHIFT_WIDTH_SHIFT) == 0 &&
                     D->immediate >= 1 && D->immediate <= 4;
       bool is_iadd_shl = D->op == AGX_APPLE9_VIR_IADD &&
-                         !D->saturate && D->u.alu.src_immediate_mask == 1 &&
-                         D->u.alu.src_value[0] == 0 &&
+                         !D->saturate && D->nr_srcs == 2 &&
+                         D->srcs[0].kind == A9_LOC_IMM && D->srcs[0].value == 0 &&
+                         a9_src_is_ssa(D->srcs[1]) && !D->srcs[1].half &&
                          D->immediate >= 1 && D->immediate <= 4;
       if (!is_shl && !is_iadd_shl)
          continue;
+      struct a9_src shifted = is_iadd_shl ? D->srcs[1] : D->srcs[0];
       if (s == 0) {
-         uint32_t other = I->src[1];
-         I->src[0] = other;
-         I->src[1] = D->src[0];
+         struct a9_src other = I->srcs[1];
+         I->srcs[0] = other;
+         I->srcs[1] = shifted;
       } else {
-         I->src[1] = D->src[0];
+         I->srcs[1] = shifted;
       }
       I->immediate = D->immediate;
       return;
@@ -224,67 +222,54 @@ fold_select_xor(struct agx_apple9_vir_instr *I,
                 bool uniform_writes)
 {
    if (I->op != AGX_APPLE9_VIR_IXOR || I->nr_srcs != 2 ||
-       I->u.alu.src_uniform_mask || I->u.alu.src_immediate_mask)
+       !a9_src_is_ssa(I->srcs[0]) || !a9_src_is_ssa(I->srcs[1]))
       return;
 
    for (unsigned c = 0; c < 2; ++c) {
-      if (!constant[I->src[c]])
+      if (!constant[I->srcs[c].value])
          continue;
-      const struct agx_apple9_vir_instr *S = definitions[I->src[1 - c]];
+      const struct agx_apple9_vir_instr *S = definitions[I->srcs[1 - c].value];
       if (!S || S->op != AGX_APPLE9_VIR_SELECT ||
-          S->half_op ||
+          S->half_op || S->nr_srcs != 4 ||
           !agx_apple9_instr_is_pure_alu(S) ||
-          agx_apple9_instr_block(S) != agx_apple9_instr_block(I) ||
-          ((S->u.alu.src_uniform_mask | S->u.alu.src_abs_mask | S->u.alu.src_neg_mask) & 0xc) ||
-          (uniform_writes && S->u.alu.src_uniform_mask))
+          agx_apple9_instr_block(S) != agx_apple9_instr_block(I))
+         continue;
+      if (S->srcs[2].kind == A9_LOC_UNIFORM || S->srcs[3].kind == A9_LOC_UNIFORM ||
+          S->srcs[2].abs || S->srcs[2].neg || S->srcs[3].abs || S->srcs[3].neg)
+         continue;
+      if (uniform_writes &&
+          (S->srcs[0].kind == A9_LOC_UNIFORM || S->srcs[1].kind == A9_LOC_UNIFORM))
          continue;
 
-      /* The selected arms are the last two operand slots, each a literal
-       * or one of the final compact GPR sources. Swapping them implements
-       * XOR only when they are complements under this mask; an arbitrary
-       * Boolean-valued select need not have opposite arms. */
-      unsigned literals = S->u.alu.src_immediate_mask & 0xc;
-      unsigned registers = 2 - util_bitcount(literals);
-      if (S->nr_srcs < registers)
-         continue;
-      uint32_t arm[2];
+      /* The selected arms are slots 2 and 3, each an immediate or an SSA value.
+       * Swapping them implements XOR only when they are complements under this
+       * mask; an arbitrary Boolean-valued select need not have opposite arms. */
+      uint32_t arm[2] = {0};
       bool known = true;
-      for (unsigned k = 0, r = S->nr_srcs - registers; k < 2; ++k) {
-         if (literals & BITFIELD_BIT(2 + k)) {
-            arm[k] = S->u.alu.src_value[2 + k];
+      for (unsigned k = 0; k < 2; ++k) {
+         struct a9_src src = S->srcs[2 + k];
+         if (src.kind == A9_LOC_IMM) {
+            arm[k] = src.value;
+         } else if (a9_src_is_ssa(src)) {
+            known &= constant[src.value];
+            arm[k] = values[src.value];
          } else {
-            known &= constant[S->src[r]];
-            arm[k] = values[S->src[r++]];
+            known = false;
          }
       }
-      if (!known || (arm[0] ^ arm[1]) != values[I->src[c]])
+      if (!known || (arm[0] ^ arm[1]) != values[I->srcs[c].value])
          continue;
 
       /* Copy the expression into this definition, keeping the original for
        * any other users and preserving this instruction's destination. */
       I->op = S->op;
-      I->nr_srcs = S->nr_srcs;
+      I->nr_srcs = 4;
       I->immediate = S->immediate;
-      I->u.alu.src_abs_mask = S->u.alu.src_abs_mask;
-      I->u.alu.src_neg_mask = S->u.alu.src_neg_mask;
       I->select_float_immediates = S->select_float_immediates;
-      I->u.alu.src_uniform_mask = S->u.alu.src_uniform_mask;
-      I->u.alu.src_immediate_mask = S->u.alu.src_immediate_mask;
-      memcpy(I->u.alu.src_value, S->u.alu.src_value, sizeof(I->u.alu.src_value));
-      memcpy(I->src, S->src, S->nr_srcs * sizeof(I->src[0]));
-      if (literals == 0xc) {
-         I->u.alu.src_value[2] = S->u.alu.src_value[3];
-         I->u.alu.src_value[3] = S->u.alu.src_value[2];
-      } else if (literals) {
-         /* One literal arm: its slot changes, the register stays last. */
-         I->u.alu.src_immediate_mask ^= 0xc;
-         I->u.alu.src_value[literals == 4 ? 3 : 2] =
-            S->u.alu.src_value[literals == 4 ? 2 : 3];
-      } else {
-         unsigned a = S->nr_srcs - 2, b = S->nr_srcs - 1;
-         I->src[a] = S->src[b];
-         I->src[b] = S->src[a];
-      }
+      I->srcs[0] = S->srcs[0];
+      I->srcs[1] = S->srcs[1];
+      I->srcs[2] = S->srcs[3];
+      I->srcs[3] = S->srcs[2];
       return;
    }
 }
@@ -295,8 +280,8 @@ select_float_sources(struct agx_apple9_vir_instr *I,
                      const bool *constant, const uint32_t *values,
                      const struct agx_apple9_uniform_constants *constants)
 {
-   if (agx_apple9_vir_extra_kind(I->op) != AGX_APPLE9_VIR_EXTRA_ALU ||
-       I->u.alu.src_uniform_mask || I->u.alu.src_immediate_mask || I->dest_is_pub)
+   if (I->nr_srcs > A9_INLINE_SRCS || a9_instr_has_inline_srcs(I) ||
+       a9_dst_is_pub(I->dst))
       return;
    /* The half comparison form keeps narrow operands in word containers, and
     * HMUL_MIXED has no source abs/negate modifier encoding. */
@@ -321,45 +306,45 @@ select_float_sources(struct agx_apple9_vir_instr *I,
 
    if (I->op == AGX_APPLE9_VIR_FSUB) {
       I->op = AGX_APPLE9_VIR_FADD;
-      I->u.alu.src_neg_mask ^= 2;
+      I->srcs[1].neg ^= 1;
    } else if (I->op == AGX_APPLE9_VIR_HSUB) {
       I->op = AGX_APPLE9_VIR_HADD;
-      I->u.alu.src_neg_mask ^= 2;
+      I->srcs[1].neg ^= 1;
    }
 
    for (unsigned s = 0; s < I->nr_srcs; ++s) {
       if (minmax && s == 0)
          continue;
-      unsigned bit = 1u << s;
       /* Do not fold FP32 sign/abs bit-masks onto a packed FP16 half source:
        * bit 31 is not the sign bit of the low FP16 lane (bit 15). */
-      if (I->u.alu.src_half_mask & bit)
+      if (!a9_src_is_ssa(I->srcs[s]) || I->srcs[s].half)
          continue;
       while (true) {
-         const struct agx_apple9_vir_instr *producer = definitions[I->src[s]];
+         const struct agx_apple9_vir_instr *producer =
+            definitions[I->srcs[s].value];
          if (!producer || !agx_apple9_instr_is_pure_alu(producer) ||
              (producer->op != AGX_APPLE9_VIR_IXOR &&
-              producer->op != AGX_APPLE9_VIR_IAND))
+              producer->op != AGX_APPLE9_VIR_IAND) ||
+             producer->nr_srcs != 2)
             break;
          uint32_t mask = producer->op == AGX_APPLE9_VIR_IXOR
             ? (half ? 0x8000u : 0x80000000u)
             : (half ? 0x7fffu : 0x7fffffffu);
          int source = -1;
-         if (producer->nr_srcs == 2 && !producer->u.alu.src_uniform_mask &&
-             !producer->u.alu.src_immediate_mask) {
-            for (unsigned c = 0; c < 2; ++c) {
-               if (constant[producer->src[c]] && values[producer->src[c]] == mask)
-                  source = 1 - c;
+         for (unsigned c = 0; c < 2; ++c) {
+            struct a9_src pc = producer->srcs[c];
+            struct a9_src po = producer->srcs[1 - c];
+            if (!a9_src_is_ssa(po))
+               continue;
+            if (a9_src_is_ssa(pc) && constant[pc.value] &&
+                values[pc.value] == mask) {
+               source = 1 - c;
+            } else if (pc.kind == A9_LOC_UNIFORM && constants &&
+                       pc.value >= constants->base &&
+                       pc.value < constants->base + constants->count &&
+                       constants->values[pc.value - constants->base] == mask) {
+               source = 1 - c;
             }
-         } else if (producer->nr_srcs == 1 && !producer->u.alu.src_immediate_mask &&
-                    util_bitcount(producer->u.alu.src_uniform_mask) == 1 &&
-                    constants) {
-            unsigned slot = ffs(producer->u.alu.src_uniform_mask) - 1;
-            unsigned word = producer->u.alu.src_value[slot];
-            if (word >= constants->base &&
-                word < constants->base + constants->count &&
-                constants->values[word - constants->base] == mask)
-               source = 0;
          }
          if (source < 0)
             break;
@@ -368,10 +353,10 @@ select_float_sources(struct agx_apple9_vir_instr *I,
          /* Compose modifiers from the outside in. Absolute value discards
           * any negation inside it, but keeps an outer negation. */
          if (producer->op == AGX_APPLE9_VIR_IAND)
-            I->u.alu.src_abs_mask |= bit;
-         else if (!(I->u.alu.src_abs_mask & bit))
-            I->u.alu.src_neg_mask ^= bit;
-         I->src[s] = producer->src[source];
+            I->srcs[s].abs = true;
+         else if (!I->srcs[s].abs)
+            I->srcs[s].neg ^= 1;
+         I->srcs[s].value = producer->srcs[source].value;
       }
    }
 
@@ -379,10 +364,11 @@ select_float_sources(struct agx_apple9_vir_instr *I,
       /* When both compare inputs are negated, reversing the relation removes
        * both negations while preserving equality and unordered NaNs. A lone
        * src0.neg stays in src0 (bit 65) so src1 remains free for a literal. */
-      if ((I->u.alu.src_neg_mask & 3) == 3) {
+      if (I->srcs[0].neg && I->srcs[1].neg) {
          if (condition == AGX_APPLE9_SELECT_FGT) condition = AGX_APPLE9_SELECT_FLT;
          else if (condition == AGX_APPLE9_SELECT_FLT) condition = AGX_APPLE9_SELECT_FGT;
-         I->u.alu.src_neg_mask &= ~3u;
+         I->srcs[0].neg = false;
+         I->srcs[1].neg = false;
          I->immediate = (I->immediate & ~0xffu) | condition;
       }
       return;
@@ -393,15 +379,15 @@ select_float_sources(struct agx_apple9_vir_instr *I,
    /* Inline constants use an exact minifloat. Preserve unrepresentable
     * constants, half-selected sources, and modifiers which this six-byte form
     * cannot express. */
-   if (I->nr_srcs == 2 && !I->u.alu.src_half_mask) {
+   if (I->nr_srcs == 2 && !I->srcs[0].half && !I->srcs[1].half) {
       for (int c = 1; c >= 0; --c) {
          unsigned other = 1 - c;
-         if (!constant[I->src[c]] || (I->u.alu.src_abs_mask & (1u << other)))
+         if (!constant[I->srcs[c].value] || I->srcs[other].abs)
             continue;
-         uint32_t value = values[I->src[c]];
-         if (I->u.alu.src_abs_mask & (1u << c))
+         uint32_t value = values[I->srcs[c].value];
+         if (I->srcs[c].abs)
             value &= 0x7fffffffu;
-         if (I->u.alu.src_neg_mask & (1u << c))
+         if (I->srcs[c].neg)
             value ^= 0x80000000u;
          uint8_t encoded;
          bool low;
@@ -410,9 +396,8 @@ select_float_sources(struct agx_apple9_vir_instr *I,
          I->op = I->op == AGX_APPLE9_VIR_FMUL ? AGX_APPLE9_VIR_FMUL_IMM
                                              : AGX_APPLE9_VIR_FADD_IMM;
          I->immediate = value;
-         I->src[0] = I->src[other];
-         I->u.alu.src_neg_mask = (I->u.alu.src_neg_mask >> other) & 1;
-         I->u.alu.src_abs_mask = 0;
+         I->srcs[0] = I->srcs[other];
+         I->srcs[0].abs = false;
          I->nr_srcs = 1;
          return;
       }
@@ -428,24 +413,24 @@ inline_compare_literal(struct agx_apple9_vir_instr *I, const bool *constant,
                        const uint32_t *values)
 {
    if (!agx_apple9_compare_literal_slot(I, 1) || I->nr_srcs < 2 ||
-       ((I->u.alu.src_uniform_mask | I->u.alu.src_immediate_mask) & 3))
+       !a9_src_is_ssa(I->srcs[0]) || !a9_src_is_ssa(I->srcs[1]))
       return;
    const bool is_float = agx_apple9_compare_is_float(I);
    const bool predicate = I->op == AGX_APPLE9_VIR_PREDICATE_COMPARE;
    const bool extended =
-      predicate && I->u.alu.predicate_form == AGX_APPLE9_PREDICATE_FORM_EXTENDED;
-   const unsigned modifiers = I->u.alu.src_abs_mask | I->u.alu.src_neg_mask;
+      predicate && I->u.pred.form == AGX_APPLE9_PREDICATE_FORM_EXTENDED;
 
    uint32_t literal[2];
    bool can[2];
    for (unsigned s = 0; s < 2; ++s) {
-      literal[s] = values[I->src[s]];
+      literal[s] = values[I->srcs[s].value];
       if (is_float) {
-         if (I->u.alu.src_abs_mask & BITFIELD_BIT(s)) literal[s] &= 0x7fffffffu;
-         if (I->u.alu.src_neg_mask & BITFIELD_BIT(s)) literal[s] ^= 0x80000000u;
+         if (I->srcs[s].abs) literal[s] &= 0x7fffffffu;
+         if (I->srcs[s].neg) literal[s] ^= 0x80000000u;
       }
-      can[s] = constant[I->src[s]] &&
-               (is_float || !(modifiers & BITFIELD_BIT(s))) &&
+      bool has_mod = I->srcs[s].abs || I->srcs[s].neg;
+      can[s] = constant[I->srcs[s].value] &&
+               (is_float || !has_mod) &&
                agx_apple9_compare_literal_encodable(I, literal[s]);
    }
 
@@ -472,23 +457,15 @@ inline_compare_literal(struct agx_apple9_vir_instr *I, const bool *constant,
          reversed = condition ^ 1;
       else
          reversed = ~0u;
-      if (!can[0] || reversed == ~0u || (predicate && (modifiers & 2)))
+      if (!can[0] || reversed == ~0u ||
+          (predicate && (I->srcs[1].abs || I->srcs[1].neg)))
          return;
-      uint32_t src = I->src[0];
-      I->src[0] = I->src[1]; I->src[1] = src;
-      I->u.alu.src_abs_mask = (I->u.alu.src_abs_mask & ~3u) | ((I->u.alu.src_abs_mask & 2) >> 1);
-      I->u.alu.src_neg_mask = (I->u.alu.src_neg_mask & ~3u) | ((I->u.alu.src_neg_mask & 2) >> 1);
+      I->srcs[0] = I->srcs[1];
       I->immediate = (I->immediate & ~0xffu) | reversed;
       literal[1] = literal[0];
    }
 
-   I->u.alu.src_immediate_mask |= 2;
-   I->u.alu.src_value[1] = literal[1];
-   I->u.alu.src_abs_mask &= ~2u;
-   I->u.alu.src_neg_mask &= ~2u;
-   for (unsigned s = 1; s + 1 < I->nr_srcs; ++s)
-      I->src[s] = I->src[s + 1];
-   --I->nr_srcs;
+   I->srcs[1] = a9_imm(literal[1]);
 }
 
 /* Integer add/subtract, multiply-add, logic and select operand descriptors
@@ -505,14 +482,16 @@ inline_integer_immediates(struct agx_apple9_vir_instr *I, const bool *constant,
    bool iminmax = I->op == AGX_APPLE9_VIR_IMIN || I->op == AGX_APPLE9_VIR_IMAX ||
                   I->op == AGX_APPLE9_VIR_UMIN || I->op == AGX_APPLE9_VIR_UMAX;
    bool logic = (I->op == AGX_APPLE9_VIR_IAND || I->op == AGX_APPLE9_VIR_IOR ||
-                 I->op == AGX_APPLE9_VIR_IXOR) && !I->dest_is_pub;
+                 I->op == AGX_APPLE9_VIR_IXOR) && !a9_dst_is_pub(I->dst);
    bool select = I->op == AGX_APPLE9_VIR_SELECT && !I->half_op;
    unsigned arity = select ? 4 : mad ? 3 : 2;
    if (!(add || mad || mul_wide || iminmax || logic || select) ||
-       I->saturate || I->u.alu.src_sext_mask ||
-       I->u.alu.src_uniform_mask || I->u.alu.src_immediate_mask ||
-       I->nr_srcs != arity || I->dest_components != (mul_wide ? 2 : 1))
+       I->saturate || I->nr_srcs != arity || I->dst.comps != (mul_wide ? 2 : 1))
       return;
+   for (unsigned s = 0; s < arity; ++s) {
+      if (!a9_src_is_ssa(I->srcs[s]) || I->srcs[s].sext)
+         return;
+   }
 
    /* Operand values, with the literal each would take inline. Every source
     * of these encodings is one 32-bit register; there is no pair form, and
@@ -521,8 +500,8 @@ inline_integer_immediates(struct agx_apple9_vir_instr *I, const bool *constant,
    uint32_t literal[4];
    bool fits[4];
    for (unsigned s = 0; s < arity; ++s) {
-      literal[s] = values[I->src[s]];
-      fits[s] = constant[I->src[s]] && literal[s] <= UINT8_MAX;
+      literal[s] = values[I->srcs[s].value];
+      fits[s] = constant[I->srcs[s].value] && literal[s] <= UINT8_MAX;
    }
 
    if (add) {
@@ -535,31 +514,31 @@ inline_integer_immediates(struct agx_apple9_vir_instr *I, const bool *constant,
           * subtrahend: x + (-c) is x - c, and x - (-c) is x + c. */
          bool sub = I->op == AGX_APPLE9_VIR_ISUB;
          if (!sub && !fits[1] && fits[0]) {
-            uint32_t src = I->src[0];
-            I->src[0] = I->src[1]; I->src[1] = src;
+            struct a9_src src = I->srcs[0];
+            I->srcs[0] = I->srcs[1]; I->srcs[1] = src;
             literal[1] = literal[0]; fits[1] = true;
-            fits[0] = constant[I->src[0]] && values[I->src[0]] <= UINT8_MAX;
-            literal[0] = values[I->src[0]];
+            fits[0] = constant[I->srcs[0].value] && values[I->srcs[0].value] <= UINT8_MAX;
+            literal[0] = values[I->srcs[0].value];
          }
-         if (!fits[1] && constant[I->src[1]] && -literal[1] <= UINT8_MAX &&
+         if (!fits[1] && constant[I->srcs[1].value] && -literal[1] <= UINT8_MAX &&
              (sub || !fits[0])) {
             I->op = sub ? AGX_APPLE9_VIR_IADD : AGX_APPLE9_VIR_ISUB;
             literal[1] = -literal[1];
             fits[1] = true;
-         } else if (!fits[1] && !sub && constant[I->src[0]] &&
-                    -values[I->src[0]] <= UINT8_MAX) {
-            uint32_t src = I->src[0];
-            I->src[0] = I->src[1]; I->src[1] = src;
+         } else if (!fits[1] && !sub && constant[I->srcs[0].value] &&
+                    -values[I->srcs[0].value] <= UINT8_MAX) {
+            struct a9_src src = I->srcs[0];
+            I->srcs[0] = I->srcs[1]; I->srcs[1] = src;
             I->op = AGX_APPLE9_VIR_ISUB;
-            literal[1] = -values[src];
+            literal[1] = -values[src.value];
             fits[1] = true;
          }
       }
    } else if (mad || mul_wide || iminmax || logic) {
       /* Commutative binary/multiplicand slots: A has no literal form. */
       if (fits[0] && !fits[1]) {
-         uint32_t src = I->src[0];
-         I->src[0] = I->src[1]; I->src[1] = src;
+         struct a9_src src = I->srcs[0];
+         I->srcs[0] = I->srcs[1]; I->srcs[1] = src;
          fits[1] = true; fits[0] = false;
          literal[1] = literal[0];
       }
@@ -570,17 +549,18 @@ inline_integer_immediates(struct agx_apple9_vir_instr *I, const bool *constant,
        * 0 = wide 9-bit signed minifloat immediates (compatible with arm
        * abs/neg modifiers). Pick the mode that inlines more arms. */
       fits[0] = fits[1] = false;
-      bool has_arm_mods = ((I->u.alu.src_abs_mask | I->u.alu.src_neg_mask) & 0xc) != 0;
+      bool has_arm_mods = I->srcs[2].abs || I->srcs[2].neg ||
+                          I->srcs[3].abs || I->srcs[3].neg;
       bool int_ok[4] = {false};
       bool flt_ok[4] = {false};
       uint32_t flt_lit[4] = {0};
       for (unsigned s = 2; s < 4; ++s) {
-         if (!constant[I->src[s]])
+         if (!constant[I->srcs[s].value])
             continue;
          int_ok[s] = !has_arm_mods && literal[s] <= UINT8_MAX;
          uint32_t fval = literal[s];
-         if (I->u.alu.src_abs_mask & BITFIELD_BIT(s)) fval &= 0x7fffffffu;
-         if (I->u.alu.src_neg_mask & BITFIELD_BIT(s)) fval ^= 0x80000000u;
+         if (I->srcs[s].abs) fval &= 0x7fffffffu;
+         if (I->srcs[s].neg) fval ^= 0x80000000u;
          uint8_t encoded;
          bool low;
          if (agx_apple9_encode_float_immediate_wide(fval, &encoded, &low)) {
@@ -594,11 +574,8 @@ inline_integer_immediates(struct agx_apple9_vir_instr *I, const bool *constant,
          I->select_float_immediates = true;
          for (unsigned s = 2; s < 4; ++s) {
             fits[s] = flt_ok[s];
-            if (fits[s]) {
+            if (fits[s])
                literal[s] = flt_lit[s];
-               I->u.alu.src_abs_mask &= ~BITFIELD_BIT(s);
-               I->u.alu.src_neg_mask &= ~BITFIELD_BIT(s);
-            }
          }
       } else {
          I->select_float_immediates = false;
@@ -610,16 +587,10 @@ inline_integer_immediates(struct agx_apple9_vir_instr *I, const bool *constant,
    if (add && fits[0] && fits[1])
       fits[0] = false;
 
-   unsigned source = 0;
    for (unsigned s = 0; s < arity; ++s) {
-      if (fits[s]) {
-         I->u.alu.src_immediate_mask |= BITFIELD_BIT(s);
-         I->u.alu.src_value[s] = literal[s];
-      } else {
-         I->src[source++] = I->src[s];
-      }
+      if (fits[s])
+         I->srcs[s] = a9_imm(literal[s]);
    }
-   I->nr_srcs = source;
 }
 
 /* A pointer-pair load whose element index is zero has an index-free form:
@@ -631,10 +602,11 @@ drop_zero_load_index(struct agx_apple9_vir_instr *I, const bool *constant,
    if (I->op != AGX_APPLE9_VIR_DEVICE_LOAD ||
        I->nr_srcs != 3 ||
        I->u.mem.device_load_index_kind == AGX_APPLE9_DEVICE_LOAD_INDEX_NONE ||
-       !constant[I->src[0]] || values[I->src[0]] != 0)
+       !a9_src_is_ssa(I->srcs[0]) ||
+       !constant[I->srcs[0].value] || values[I->srcs[0].value] != 0)
       return;
-   I->src[0] = I->src[1];
-   I->src[1] = I->src[2];
+   I->srcs[0] = I->srcs[1];
+   I->srcs[1] = I->srcs[2];
    I->nr_srcs = 2;
    I->u.mem.index_shift = 0;
    I->u.mem.device_load_index_kind = AGX_APPLE9_DEVICE_LOAD_INDEX_NONE;
@@ -684,26 +656,26 @@ inline_texture_image_uniforms(struct agx_apple9_vir_instr *I,
       if (!I->u.tex.texture_bindless && !I->u.tex.sampler_bindless)
          return;
       if (I->u.tex.sampler_bindless && I->nr_srcs >= 1) {
-         uint32_t s_vreg = I->src[I->nr_srcs - 1];
-         uint16_t s_u = uniform_facts_get(uf, s_vreg);
+         struct a9_src s_src = a9_src_at(I, I->nr_srcs - 1);
+         uint16_t s_u = a9_src_is_ssa(s_src) ? uniform_facts_get(uf, s_src.value) : 0;
          if (s_u && (s_u - 1u) < AGX_APPLE9_UNIFORM_COUNT) {
             I->u.tex.sampler_index = (uint8_t)(s_u - 1u);
             I->u.tex.sampler_bindless = false;
             I->u.tex.sampler_uniform_bindless = true;
-            --I->nr_srcs;
+            agx_apple9_vir_shrink_srcs(I, I->nr_srcs - 1);
          }
       }
       if (I->u.tex.texture_bindless && I->nr_srcs >= 1u + I->u.tex.sampler_bindless) {
          unsigned tex_pos = I->nr_srcs - 1u - I->u.tex.sampler_bindless;
-         uint32_t t_vreg = I->src[tex_pos];
-         uint16_t t_u = uniform_facts_get(uf, t_vreg);
+         struct a9_src t_src = a9_src_at(I, tex_pos);
+         uint16_t t_u = a9_src_is_ssa(t_src) ? uniform_facts_get(uf, t_src.value) : 0;
          if (t_u && (t_u - 1u) < AGX_APPLE9_UNIFORM_COUNT) {
             I->u.tex.texture_index = (uint8_t)(t_u - 1u);
             I->u.tex.texture_bindless = false;
             I->u.tex.texture_uniform_bindless = true;
             if (I->u.tex.sampler_bindless)
-               I->src[tex_pos] = I->src[tex_pos + 1];
-            --I->nr_srcs;
+               *a9_src_ptr(I, tex_pos) = a9_src_at(I, tex_pos + 1);
+            agx_apple9_vir_shrink_srcs(I, I->nr_srcs - 1);
          }
       }
       return;
@@ -713,14 +685,21 @@ inline_texture_image_uniforms(struct agx_apple9_vir_instr *I,
       const unsigned pub_count = agx_apple9_image_store_pub_count(I);
       if (I->nr_srcs != pub_count + 2u)
          return;
-      struct agx_apple9_vir_instr *cdef = definitions[I->src[pub_count]];
+      struct a9_src lo_s = a9_src_at(I, pub_count);
+      struct a9_src hi_s = a9_src_at(I, pub_count + 1);
+      if (!a9_src_is_ssa(lo_s) || !a9_src_is_ssa(hi_s))
+         return;
+      struct agx_apple9_vir_instr *cdef = definitions[lo_s.value];
       const bool from_collect = cdef && cdef->op == AGX_APPLE9_VIR_COLLECT &&
-                                cdef->dest == I->src[pub_count] &&
-                                cdef->dest_components == 2 &&
+                                a9_dst_valid(cdef->dst) &&
+                                cdef->dst.value == lo_s.value &&
+                                cdef->dst.comps == 2 &&
                                 cdef->nr_srcs == 2 &&
-                                I->src[pub_count + 1] == I->src[pub_count] + 1;
-      uint32_t lo_v = from_collect ? cdef->src[0] : I->src[pub_count];
-      uint32_t hi_v = from_collect ? cdef->src[1] : I->src[pub_count + 1];
+                                a9_src_is_ssa(cdef->srcs[0]) &&
+                                a9_src_is_ssa(cdef->srcs[1]) &&
+                                hi_s.value == lo_s.value + 1;
+      uint32_t lo_v = from_collect ? cdef->srcs[0].value : lo_s.value;
+      uint32_t hi_v = from_collect ? cdef->srcs[1].value : hi_s.value;
       uint16_t lo_u = uniform_facts_get(uf, lo_v);
       if (!lo_u)
          return;
@@ -737,7 +716,7 @@ inline_texture_image_uniforms(struct agx_apple9_vir_instr *I,
          return;
       I->u.tex.texture_index = (uint8_t)u;
       I->u.tex.texture_uniform_bindless = true;
-      I->nr_srcs = pub_count;
+      agx_apple9_vir_shrink_srcs(I, pub_count);
    }
 }
 
@@ -763,35 +742,39 @@ inline_alu_sources(struct agx_apple9_vir_instr *I,
    const bool dual_uniform =
       !!(info->props & AGX_APPLE9_VIR_PROP_INLINE_DUAL_UNIFORM);
    const unsigned arity = shift ? I->nr_srcs : info->arity;
+   if (!enc_admits_uniform || arity == AGX_APPLE9_VIR_ARITY_VARIABLE ||
+       I->nr_srcs != arity || arity > A9_INLINE_SRCS)
+      return;
+
    /* A later pass may fill logical slots left as registers by an earlier
     * one, for example after literal folding selected some operands. */
-   const unsigned filled = I->u.alu.src_uniform_mask | I->u.alu.src_immediate_mask;
-   if (!enc_admits_uniform || arity == AGX_APPLE9_VIR_ARITY_VARIABLE ||
-       I->nr_srcs + util_bitcount(filled) != arity)
-      return;
+   unsigned filled = 0;
+   for (unsigned s = 0; s < arity; ++s) {
+      if (!a9_src_is_ssa(I->srcs[s]))
+         filled |= BITFIELD_BIT(s);
+   }
 
    uint8_t file[4] = {0};
    uint32_t value[4] = {0};
-   uint32_t reg[4] = {0};
-   for (unsigned s = 0, k = 0; s < arity; ++s) {
+   for (unsigned s = 0; s < arity; ++s) {
       if (filled & BITFIELD_BIT(s))
          continue;
-      reg[s] = I->src[k++];
-      /* Packed half-register sources must remain in GPRs (uniform_mask &
-       * half_mask is illegal in Apple9 encodings). */
-      if (I->u.alu.src_half_mask & BITFIELD_BIT(s))
+      /* Packed half-register sources must remain in GPRs (uniform + half
+       * is illegal in Apple9 encodings). */
+      if (I->srcs[s].half)
          continue;
+      uint32_t vreg = I->srcs[s].value;
       /* Prefer encodable minifloat literals over constant-table uniforms on
        * FMA and floating min/max so a single pass matches literal selection. */
-      if ((fma || minmax_float) && !filled && constant[reg[s]]) {
+      if ((fma || minmax_float) && !filled && constant[vreg]) {
          /* The literal takes this slot's modifiers below. FMA operand B
           * and min/max operand A have no fourth mantissa bit. */
          uint32_t raw = half_imm
-            ? fui(_mesa_half_to_float((uint16_t)(values[reg[s]] & 0xffffu)))
-            : values[reg[s]];
+            ? fui(_mesa_half_to_float((uint16_t)(values[vreg] & 0xffffu)))
+            : values[vreg];
          uint32_t literal = raw;
-         if (I->u.alu.src_abs_mask & BITFIELD_BIT(s)) literal &= 0x7fffffffu;
-         if (I->u.alu.src_neg_mask & BITFIELD_BIT(s)) literal ^= 0x80000000u;
+         if (I->srcs[s].abs) literal &= 0x7fffffffu;
+         if (I->srcs[s].neg) literal ^= 0x80000000u;
          uint8_t encoded;
          bool low;
          bool wide = minmax_float || s == 2 || (fma && half_imm);
@@ -802,7 +785,7 @@ inline_alu_sources(struct agx_apple9_vir_instr *I,
             continue;
          }
       }
-      uint16_t uword = uniform_facts_get(uf, reg[s]);
+      uint16_t uword = uniform_facts_get(uf, vreg);
       if (uword) {
          file[s] = AGX_APPLE9_FILE_UNIFORM;
          value[s] = uword - 1;
@@ -814,17 +797,15 @@ inline_alu_sources(struct agx_apple9_vir_instr *I,
     * literal therefore stays in operand A's register (or a uniform if none is
     * used in operand B). */
    if (minmax_float && file[0] == AGX_APPLE9_FILE_IMMEDIATE &&
-       file[1] != AGX_APPLE9_FILE_IMMEDIATE && !(I->u.alu.src_neg_mask & 2) &&
+       file[1] != AGX_APPLE9_FILE_IMMEDIATE && !I->srcs[1].neg &&
        (value[0] & 0x7fffffffu) != 0) {
-      uint32_t src = I->src[0];
-      I->src[0] = I->src[1]; I->src[1] = src;
+      struct a9_src src = I->srcs[0];
+      I->srcs[0] = I->srcs[1]; I->srcs[1] = src;
       uint8_t f = file[0]; file[0] = file[1]; file[1] = f;
       uint32_t v = value[0]; value[0] = value[1]; value[1] = v;
-      reg[0] = I->src[0]; reg[1] = I->src[1];
-      I->u.alu.src_neg_mask = ((I->u.alu.src_neg_mask & 1) << 1) | ((I->u.alu.src_neg_mask & 2) >> 1);
    }
    if (minmax_float && file[0] == AGX_APPLE9_FILE_IMMEDIATE) {
-      uint16_t u0 = uniform_facts_get(uf, reg[0]);
+      uint16_t u0 = uniform_facts_get(uf, I->srcs[0].value);
       if (!file[1] && u0) {
          file[0] = AGX_APPLE9_FILE_UNIFORM;
          value[0] = u0 - 1;
@@ -837,18 +818,14 @@ inline_alu_sources(struct agx_apple9_vir_instr *I,
        * leave the register file; keep whichever was already selected. */
       if (!dual_uniform && (filled & 3) && (file[0] || file[1]))
          file[0] = file[1] = 0;
-      unsigned source = 0;
       for (unsigned s = 0; s < arity; ++s) {
-         if (filled & BITFIELD_BIT(s))
+         if ((filled & BITFIELD_BIT(s)) || file[s] != AGX_APPLE9_FILE_UNIFORM)
             continue;
-         if (file[s] == AGX_APPLE9_FILE_UNIFORM) {
-            I->u.alu.src_uniform_mask |= BITFIELD_BIT(s);
-            I->u.alu.src_value[s] = value[s];
-         } else {
-            I->src[source++] = reg[s];
-         }
+         struct a9_src u = a9_uni(value[s]);
+         u.abs = I->srcs[s].abs;
+         u.neg = I->srcs[s].neg;
+         I->srcs[s] = u;
       }
-      I->nr_srcs = source;
       return;
    }
    /* FMA's second multiplicand has a native alternative file selector.
@@ -861,23 +838,18 @@ inline_alu_sources(struct agx_apple9_vir_instr *I,
        (!file[1] ||
         (file[0] == AGX_APPLE9_FILE_IMMEDIATE &&
          file[1] == AGX_APPLE9_FILE_UNIFORM)) &&
-       !(I->u.alu.src_half_mask & 3)) {
-      uint32_t src = I->src[0];
-      I->src[0] = I->src[1]; I->src[1] = src;
+       !I->srcs[0].half && !I->srcs[1].half) {
+      struct a9_src src = I->srcs[0];
+      I->srcs[0] = I->srcs[1]; I->srcs[1] = src;
       uint8_t f = file[0]; file[0] = file[1]; file[1] = f;
       uint32_t v = value[0]; value[0] = value[1]; value[1] = v;
-      reg[0] = I->src[0]; reg[1] = I->src[1];
-      I->u.alu.src_abs_mask = (I->u.alu.src_abs_mask & 4) |
-         ((I->u.alu.src_abs_mask & 1) << 1) | ((I->u.alu.src_abs_mask & 2) >> 1);
-      I->u.alu.src_neg_mask = (I->u.alu.src_neg_mask & 4) |
-         ((I->u.alu.src_neg_mask & 1) << 1) | ((I->u.alu.src_neg_mask & 2) >> 1);
    }
    /* Extended FMA has a uniform selector for A as well. Preserve the
     * compact form when commuting a lone uniform to B; A immediates still
     * fall back to a constant-table uniform if available, otherwise
     * materialization. Fixed integer operands are independent. */
    if (fma && file[0] == AGX_APPLE9_FILE_IMMEDIATE) {
-      uint16_t u0 = uniform_facts_get(uf, reg[0]);
+      uint16_t u0 = uniform_facts_get(uf, I->srcs[0].value);
       if (u0) {
          file[0] = AGX_APPLE9_FILE_UNIFORM;
          value[0] = u0 - 1;
@@ -888,23 +860,18 @@ inline_alu_sources(struct agx_apple9_vir_instr *I,
       file[0] = 0;
    }
 
-   unsigned source = 0;
    for (unsigned s = 0; s < arity; ++s) {
       if (file[s] == AGX_APPLE9_FILE_UNIFORM) {
-         I->u.alu.src_uniform_mask |= BITFIELD_BIT(s);
-         I->u.alu.src_value[s] = value[s];
+         struct a9_src u = a9_uni(value[s]);
+         u.abs = I->srcs[s].abs;
+         u.neg = I->srcs[s].neg;
+         I->srcs[s] = u;
       } else if (file[s] == AGX_APPLE9_FILE_IMMEDIATE) {
-         if (I->u.alu.src_abs_mask & BITFIELD_BIT(s)) value[s] &= 0x7fffffffu;
-         if (I->u.alu.src_neg_mask & BITFIELD_BIT(s)) value[s] ^= 0x80000000u;
-         I->u.alu.src_abs_mask &= ~BITFIELD_BIT(s);
-         I->u.alu.src_neg_mask &= ~BITFIELD_BIT(s);
-         I->u.alu.src_immediate_mask |= BITFIELD_BIT(s);
-         I->u.alu.src_value[s] = value[s];
-      } else {
-         I->src[source++] = I->src[s];
+         if (I->srcs[s].abs) value[s] &= 0x7fffffffu;
+         if (I->srcs[s].neg) value[s] ^= 0x80000000u;
+         I->srcs[s] = a9_imm(value[s]);
       }
    }
-   I->nr_srcs = source;
 }
 
 static bool
@@ -925,31 +892,34 @@ fold_saturate(struct agx_apple9_vir_program *p, const uint32_t *replacement)
          if (I->op == AGX_APPLE9_VIR_STORE_UNIFORM ||
              agx_apple9_vir_opcode_has_prop(I->op, AGX_APPLE9_VIR_PROP_OPT_BARRIER))
             ++epoch;
-         bool eliminated = I->dest != AGX_APPLE9_VREG_INVALID &&
-                           replacement[I->dest] != I->dest;
+         bool eliminated = a9_dst_valid(I->dst) &&
+                           replacement[I->dst.value] != I->dst.value;
          if (!eliminated) {
-            unsigned nr_srcs = agx_apple9_vir_nr_srcs(I);
-            for (unsigned s = 0; s < nr_srcs; ++s) {
-               uint32_t v = agx_apple9_vir_src(I, s);
-               if (v < p->value_count)
-                  ++uses[v];
+            for (unsigned s = 0; s < I->nr_srcs; ++s) {
+               struct a9_src src = a9_src_at(I, s);
+               if (a9_src_is_ssa(src) && src.value < p->value_count)
+                  ++uses[src.value];
             }
          }
-         for (unsigned c = 0; c < I->dest_components; ++c) {
-            definitions[I->dest + c] = I;
-            scope[I->dest + c] = epoch;
+         if (a9_dst_valid(I->dst)) {
+            for (unsigned c = 0; c < I->dst.comps; ++c) {
+               definitions[I->dst.value + c] = I;
+               scope[I->dst.value + c] = epoch;
+            }
          }
       }
    }
    for (unsigned i = 0; i < p->live_out_count; ++i)
       ++uses[p->live_out[i]];
 
+   bool ok = true;
    agx_apple9_foreach_instr_global(p, _b, I) {
       if (I->op != AGX_APPLE9_VIR_FSAT)
          continue;
       bool half = I->half_op;
-      unsigned source = I->src[0];
-      struct agx_apple9_vir_instr *producer = definitions[source];
+      struct a9_src s0 = a9_src_at(I, 0);
+      struct agx_apple9_vir_instr *producer =
+         a9_src_is_ssa(s0) ? definitions[s0.value] : NULL;
       bool producer_half = producer &&
          agx_apple9_vir_opcode_has_prop(producer->op, AGX_APPLE9_VIR_PROP_HALF_OP);
       /* Keep the unclamped value when it has another use. Moving a pure
@@ -957,12 +927,15 @@ fold_saturate(struct agx_apple9_vir_program *p, const uint32_t *replacement)
        * an execution-mask transition would change its active lanes. */
       if (producer && producer->op != AGX_APPLE9_VIR_FSAT &&
           producer_half == half &&
-          producer->dest_components == 1 && uses[source] == 1 &&
-          uses[I->dest] && scope[source] == scope[I->dest] &&
+          producer->dst.comps == 1 && uses[s0.value] == 1 &&
+          uses[I->dst.value] && scope[s0.value] == scope[I->dst.value] &&
           agx_apple9_supports_saturate(producer)) {
-         uint32_t dest = I->dest;
-         *I = *producer;
-         I->dest = dest;
+         struct a9_dst dest = I->dst;
+         if (!agx_apple9_vir_copy_instr(I, producer)) {
+            ok = false;
+            break;
+         }
+         I->dst = dest;
       } else if (!half) {
          /* Adding positive zero applies the ordinary FP32 canonicalization
           * before clamping. This also handles a load, select or rounding
@@ -973,7 +946,7 @@ fold_saturate(struct agx_apple9_vir_program *p, const uint32_t *replacement)
       I->saturate = true;
    }
    free(definitions); free(uses); free(scope);
-   return true;
+   return ok;
 }
 
 /* Fuse a sole, adjacent integer producer into publication. Keeping the
@@ -997,7 +970,8 @@ fold_uniform_stores(struct agx_apple9_vir_program *p)
              store->op != AGX_APPLE9_VIR_STORE_UNIFORM ||
              store->u.uni.op != 0 || store->nr_srcs != 1 ||
              store->immediate >= AGX_APPLE9_UNIFORM_COUNT ||
-             alu->dest != store->src[0])
+             !a9_dst_valid(alu->dst) || !a9_src_is_ssa(store->srcs[0]) ||
+             alu->dst.value != store->srcs[0].value)
             continue;
          switch (alu->op) {
          case AGX_APPLE9_VIR_IADD:
@@ -1011,20 +985,28 @@ fold_uniform_stores(struct agx_apple9_vir_program *p)
          default:
             continue;
          }
-         if (alu->saturate || alu->u.alu.src_sext_mask ||
-             alu->u.alu.src_half_mask || alu->u.alu.src_hi_mask ||
-             alu->u.alu.src_uniform_mask || alu->u.alu.src_immediate_mask)
+         if (alu->saturate || alu->nr_srcs > A9_INLINE_SRCS)
+            continue;
+         bool alu_plain = true;
+         for (unsigned s = 0; s < alu->nr_srcs; ++s) {
+            struct a9_src src = alu->srcs[s];
+            if (!a9_src_is_ssa(src) || src.sext || src.half || src.hi)
+               alu_plain = false;
+         }
+         if (!alu_plain)
             continue;
          bool wide = alu->op == AGX_APPLE9_VIR_IMUL_WIDE;
          struct agx_apple9_vir_instr *high = agx_apple9_instr_next(store);
          if (wide && ((store->immediate & 1) || store->immediate + 1 >= AGX_APPLE9_UNIFORM_COUNT ||
                       !high || high->op != AGX_APPLE9_VIR_STORE_UNIFORM ||
                       high->u.uni.op != 0 || high->nr_srcs != 1 ||
-                      high->src[0] != alu->dest + 1 || high->immediate != store->immediate + 1))
+                      !a9_src_is_ssa(high->srcs[0]) ||
+                      high->srcs[0].value != alu->dst.value + 1 ||
+                      high->immediate != store->immediate + 1))
             continue;
-         bool sole = alu->dest_components == (wide ? 2 : 1);
-         for (unsigned c = 0; c < alu->dest_components; ++c) {
-            unsigned v = alu->dest + c;
+         bool sole = alu->dst.comps == (wide ? 2 : 1);
+         for (unsigned c = 0; c < alu->dst.comps; ++c) {
+            unsigned v = alu->dst.value + c;
             const struct agx_apple9_use *use = agx_apple9_uses(p, v);
             sole &= use && !use->next && use->instruction == (c ? high : store) &&
                     p->max_phys[v] == AGX_APPLE9_PHYS_INVALID;
@@ -1036,7 +1018,7 @@ fold_uniform_stores(struct agx_apple9_vir_program *p)
          store->u.uni.op = alu->op;
          store->u.uni.is_signed = wide && alu->immediate;
          store->nr_srcs = alu->nr_srcs;
-         memcpy(store->src, alu->src, alu->nr_srcs * sizeof(alu->src[0]));
+         memcpy(store->srcs, alu->srcs, alu->nr_srcs * sizeof(alu->srcs[0]));
          if (wide) {
             remove[nr_remove++] = high;
             store = high;
@@ -1050,25 +1032,8 @@ fold_uniform_stores(struct agx_apple9_vir_program *p)
    return true;
 }
 
-/* The logical operand slot of register source `source`, skipping slots
- * filled by uniform words or literals. */
-static int
-register_slot(const struct agx_apple9_vir_instr *I, unsigned source)
-{
-   if (agx_apple9_vir_extra_kind(I->op) != AGX_APPLE9_VIR_EXTRA_ALU)
-      return source < 4 ? (int)source : -1;
-   const unsigned filled = I->u.alu.src_uniform_mask | I->u.alu.src_immediate_mask;
-   for (unsigned s = 0, k = 0; s < 4; ++s) {
-      if (filled & BITFIELD_BIT(s))
-         continue;
-      if (k++ == source)
-         return s;
-   }
-   return -1;
-}
-
-/* Whether register source `source` of I is the constant `value`: a literal
- * move, or a uniform word the constant table names. */
+/* Whether operand `slot` of I is the constant `value`: an inline immediate,
+ * a uniform word the constant table names, or an SSA IMM definition. */
 static bool
 source_is_constant(struct agx_apple9_vir_instr *const *defs,
                    unsigned value_count,
@@ -1076,21 +1041,21 @@ source_is_constant(struct agx_apple9_vir_instr *const *defs,
                    const struct agx_apple9_vir_instr *I, unsigned slot,
                    uint32_t value)
 {
-   assert(agx_apple9_vir_extra_kind(I->op) == AGX_APPLE9_VIR_EXTRA_ALU);
-   if (I->u.alu.src_immediate_mask & BITFIELD_BIT(slot))
-      return I->u.alu.src_value[slot] == value;
-   if (I->u.alu.src_uniform_mask & BITFIELD_BIT(slot)) {
-      unsigned word = I->u.alu.src_value[slot];
-      return constants && word >= constants->base &&
-             word < constants->base + constants->count &&
-             constants->values[word - constants->base] == value;
+   if (slot >= I->nr_srcs)
+      return false;
+   struct a9_src s = a9_src_at(I, slot);
+   if (s.kind == A9_LOC_IMM)
+      return s.value == value;
+   if (s.kind == A9_LOC_UNIFORM) {
+      return constants && s.value >= constants->base &&
+             s.value < constants->base + constants->count &&
+             constants->values[s.value - constants->base] == value;
    }
-   int source = 0;
-   for (unsigned s = 0; s < slot; ++s)
-      source += !((I->u.alu.src_uniform_mask | I->u.alu.src_immediate_mask) & BITFIELD_BIT(s));
-   uint32_t v = I->src[source];
-   const struct agx_apple9_vir_instr *D = v < value_count ? defs[v] : NULL;
-   return D && D->op == AGX_APPLE9_VIR_IMM && D->immediate == value;
+   if (a9_src_is_ssa(s) && s.value < value_count) {
+      const struct agx_apple9_vir_instr *D = defs[s.value];
+      return D && D->op == AGX_APPLE9_VIR_IMM && D->immediate == value;
+   }
+   return false;
 }
 
 /* Recognize a 16-bit extract or extension of a 32-bit register x: x & 0xffff,
@@ -1102,60 +1067,65 @@ half_extract(struct agx_apple9_vir_instr *const *defs, unsigned value_count,
              const struct agx_apple9_vir_instr *D, uint32_t *x, bool *hi,
              bool *sext)
 {
-   if (!D || D->dest_components != 1 || D->saturate)
+   if (!D || D->dst.comps != 1 || D->saturate)
       return false;
    if (D->op == AGX_APPLE9_VIR_UNPACK_HALF && D->nr_srcs == 1 &&
-       D->immediate <= 1) {
-      *x = D->src[0];
+       a9_src_is_ssa(D->srcs[0]) && D->immediate <= 1) {
+      *x = D->srcs[0].value;
       *hi = D->immediate;
       *sext = false;
       return true;
    }
-   if (D->op == AGX_APPLE9_VIR_IAND && !D->dest_is_pub && !D->u.alu.src_half_mask) {
+   if (D->op == AGX_APPLE9_VIR_IAND && !a9_dst_is_pub(D->dst) &&
+       D->nr_srcs == 2 && !D->srcs[0].half && !D->srcs[1].half) {
       for (unsigned s = 0; s < 2; ++s) {
          if (!source_is_constant(defs, value_count, constants, D, s, 0xffff))
             continue;
-         for (unsigned k = 0; k < D->nr_srcs; ++k) {
-            if (register_slot(D, k) != (int)(1 - s))
-               continue;
-            *x = D->src[k];
-            *hi = false;
-            *sext = false;
-            return true;
-         }
+         if (!a9_src_is_ssa(D->srcs[1 - s]))
+            continue;
+         *x = D->srcs[1 - s].value;
+         *hi = false;
+         *sext = false;
+         return true;
       }
       return false;
    }
    const bool shift = D->op == AGX_APPLE9_VIR_USHR || D->op == AGX_APPLE9_VIR_ISHR;
-   if (!shift || D->nr_srcs != 1 || D->u.alu.src_half_mask ||
-       D->u.alu.src_uniform_mask || D->immediate != 16)
+   if (!shift || D->nr_srcs != 1 || !a9_src_is_ssa(D->srcs[0]) ||
+       D->srcs[0].half || D->immediate != 16)
       return false;
    const struct agx_apple9_vir_instr *Y =
-      D->src[0] < value_count ? defs[D->src[0]] : NULL;
-   if (D->op == AGX_APPLE9_VIR_ISHR && Y && Y->dest_components == 1 &&
+      D->srcs[0].value < value_count ? defs[D->srcs[0].value] : NULL;
+   if (D->op == AGX_APPLE9_VIR_ISHR && Y && Y->dst.comps == 1 &&
        (Y->op == AGX_APPLE9_VIR_ISHL || Y->op == AGX_APPLE9_VIR_IMAD) &&
-       !Y->u.alu.src_half_mask && !Y->u.alu.src_uniform_mask) {
-      if (Y->op == AGX_APPLE9_VIR_ISHL && Y->nr_srcs == 1 && Y->immediate == 16) {
-         *x = Y->src[0];
+       Y->nr_srcs <= A9_INLINE_SRCS) {
+      bool y_ok = true;
+      for (unsigned s = 0; s < Y->nr_srcs; ++s) {
+         if (Y->srcs[s].half || Y->srcs[s].kind == A9_LOC_UNIFORM)
+            y_ok = false;
+      }
+      if (y_ok && Y->op == AGX_APPLE9_VIR_ISHL && Y->nr_srcs == 1 &&
+          a9_src_is_ssa(Y->srcs[0]) && Y->immediate == 16) {
+         *x = Y->srcs[0].value;
          *hi = false;
          *sext = true;
          return true;
       }
-      if (Y->op == AGX_APPLE9_VIR_IMAD && !Y->immediate &&
+      if (y_ok && Y->op == AGX_APPLE9_VIR_IMAD && !Y->immediate &&
+          Y->nr_srcs == 3 &&
           source_is_constant(defs, value_count, constants, Y, 2, 0)) {
          for (unsigned s = 0; s < 2; ++s) {
-            int reg = register_slot(Y, 0) == (int)(1 - s) ? 0
-                    : register_slot(Y, 1) == (int)(1 - s) ? 1 : -1;
-            if (reg < 0 || !source_is_constant(defs, value_count, constants, Y, s, 0x10000))
+            if (!a9_src_is_ssa(Y->srcs[1 - s]) ||
+                !source_is_constant(defs, value_count, constants, Y, s, 0x10000))
                continue;
-            *x = Y->src[reg];
+            *x = Y->srcs[1 - s].value;
             *hi = false;
             *sext = true;
             return true;
          }
       }
    }
-   *x = D->src[0];
+   *x = D->srcs[0].value;
    *hi = true;
    *sext = D->op == AGX_APPLE9_VIR_ISHR;
    return true;
@@ -1180,7 +1150,7 @@ fold_half_sources(struct agx_apple9_vir_program *p,
    bool has_candidate = false;
    unsigned total_uses = 0;
    agx_apple9_foreach_instr_global(p, _b, I) {
-      total_uses += agx_apple9_vir_nr_srcs(I);
+      total_uses += I->nr_srcs;
       if (I->op == AGX_APPLE9_VIR_UNPACK_HALF ||
           I->op == AGX_APPLE9_VIR_IAND ||
           I->op == AGX_APPLE9_VIR_USHR ||
@@ -1209,17 +1179,17 @@ fold_half_sources(struct agx_apple9_vir_program *p,
 
    unsigned next_node = 0;
    agx_apple9_foreach_instr_global(p, _b, I) {
-      if (I->dest != AGX_APPLE9_VREG_INVALID) {
-         for (unsigned c = 0; c < I->dest_components; ++c) {
-            if (I->dest + c < vcount)
-               defs[I->dest + c] = I;
+      if (a9_dst_valid(I->dst)) {
+         for (unsigned c = 0; c < I->dst.comps; ++c) {
+            if (I->dst.value + c < vcount)
+               defs[I->dst.value + c] = I;
          }
       }
-      unsigned nr_srcs = agx_apple9_vir_nr_srcs(I);
-      for (unsigned s = 0; s < nr_srcs; ++s) {
-         uint32_t v = agx_apple9_vir_src(I, s);
-         if (v >= vcount)
+      for (unsigned s = 0; s < I->nr_srcs; ++s) {
+         struct a9_src src = a9_src_at(I, s);
+         if (!a9_src_is_ssa(src) || src.value >= vcount)
             continue;
+         uint32_t v = src.value;
          uint32_t idx = next_node++;
          nodes[idx] = (struct half_use_node){
             .instruction = I,
@@ -1238,31 +1208,34 @@ fold_half_sources(struct agx_apple9_vir_program *p,
    agx_apple9_foreach_instr_global(p, _b, D) {
       uint32_t x;
       bool hi, sext;
-      if (D->dest == AGX_APPLE9_VREG_INVALID || D->dest >= vcount ||
+      if (!a9_dst_valid(D->dst) || D->dst.value >= vcount ||
           !half_extract(defs, vcount, constants, D, &x, &hi, &sext))
          continue;
-      if (is_live_out[D->dest] || use_head[D->dest] == UINT32_MAX)
+      if (is_live_out[D->dst.value] || use_head[D->dst.value] == UINT32_MAX)
          continue;
       const bool fp16 = D->op == AGX_APPLE9_VIR_UNPACK_HALF;
       bool all = true;
-      for (uint32_t u = use_head[D->dest]; u != UINT32_MAX && all;
+      for (uint32_t u = use_head[D->dst.value]; u != UINT32_MAX && all;
            u = nodes[u].next) {
          struct agx_apple9_vir_instr *R = nodes[u].instruction;
          /* An earlier FMA multiplicand swap can relocate src[1] to src[0]. */
          if (R->op == AGX_APPLE9_VIR_FMA && nodes[u].source == 1 &&
-             R->nr_srcs >= 2 && R->src[1] != D->dest && R->src[0] == D->dest)
+             R->nr_srcs >= 2 &&
+             (!a9_src_is_ssa(R->srcs[1]) || R->srcs[1].value != D->dst.value) &&
+             a9_src_is_ssa(R->srcs[0]) && R->srcs[0].value == D->dst.value)
             nodes[u].source = 0;
-         const int slot = register_slot(R, nodes[u].source);
+         const unsigned slot = nodes[u].source;
          const struct agx_apple9_vir_opcode_info *r_info =
             agx_apple9_vir_opcode_info(R->op);
          const bool fma = R->op == AGX_APPLE9_VIR_FMA;
          /* FMA's multiplicands commute: a half in A moves to B, which takes
           * a low half, when B is an ordinary register. */
          const bool fma_swap = fma && slot == 0 && !hi && R->nr_srcs >= 2 &&
-            !((R->u.alu.src_uniform_mask | R->u.alu.src_immediate_mask | R->u.alu.src_half_mask) & 3) &&
-            R->src[1] != D->dest;
+            a9_src_is_ssa(R->srcs[0]) && a9_src_is_ssa(R->srcs[1]) &&
+            !R->srcs[0].half && !R->srcs[1].half &&
+            R->srcs[1].value != D->dst.value;
          bool reader_ok = false;
-         if (slot >= 0 && r_info && !R->dest_is_pub) {
+         if (slot < 4 && r_info && !a9_dst_is_pub(R->dst)) {
             const uint8_t bit = BITFIELD_BIT(slot);
             if (fp16) {
                const bool direct_ok =
@@ -1280,33 +1253,31 @@ fold_half_sources(struct agx_apple9_vir_program *p,
                   (!sext || (r_info->half_src_sext_mask & bit));
             }
          }
-         all = slot >= 0 && reader_ok && !(R->u.alu.src_half_mask & BITFIELD_BIT(slot)) &&
+         all = slot < 4 && reader_ok && !a9_src_at(R, slot).half &&
                agx_apple9_instr_block(R) == agx_apple9_instr_block(D);
       }
       if (!all)
          continue;
 
       modified = true;
-      uint32_t cur = use_head[D->dest];
-      use_head[D->dest] = UINT32_MAX;
-      use_tail[D->dest] = UINT32_MAX;
+      uint32_t cur = use_head[D->dst.value];
+      use_head[D->dst.value] = UINT32_MAX;
+      use_tail[D->dst.value] = UINT32_MAX;
       while (cur != UINT32_MAX) {
          uint32_t next = nodes[cur].next;
          struct agx_apple9_vir_instr *R = nodes[cur].instruction;
          unsigned source = nodes[cur].source;
-         if (fp16 && R->op == AGX_APPLE9_VIR_FMA && register_slot(R, source) == 0) {
-            R->src[0] = R->src[1];
-            R->u.alu.src_abs_mask = (R->u.alu.src_abs_mask & ~3u) |
-               ((R->u.alu.src_abs_mask & 1) << 1) | ((R->u.alu.src_abs_mask & 2) >> 1);
-            R->u.alu.src_neg_mask = (R->u.alu.src_neg_mask & ~3u) |
-               ((R->u.alu.src_neg_mask & 1) << 1) | ((R->u.alu.src_neg_mask & 2) >> 1);
+         if (fp16 && R->op == AGX_APPLE9_VIR_FMA && source == 0) {
+            struct a9_src tmp = R->srcs[0];
+            R->srcs[0] = R->srcs[1];
+            R->srcs[1] = tmp;
             source = 1;
          }
-         const unsigned bit = BITFIELD_BIT(register_slot(R, source));
-         R->src[source] = x;
-         R->u.alu.src_half_mask |= bit;
-         if (hi) R->u.alu.src_hi_mask |= bit;
-         if (sext) R->u.alu.src_sext_mask |= bit;
+         struct a9_src *rs = a9_src_ptr(R, source);
+         rs->value = x;
+         rs->half = true;
+         if (hi) rs->hi = true;
+         if (sext) rs->sext = true;
          if (x < vcount) {
             nodes[cur].source = source;
             nodes[cur].next = UINT32_MAX;
@@ -1387,11 +1358,10 @@ agx_apple9_optimize_vir_with_constants(
       if (uniform_writes)
          uniform_facts_clear(&uf);
       agx_apple9_foreach_instr_in_block(block, I) {
-      unsigned nr_srcs = agx_apple9_vir_nr_srcs(I);
-      for (unsigned s = 0; s < nr_srcs; ++s) {
-         uint32_t *sp = agx_apple9_vir_src_ptr(I, s);
-         if (*sp < p->value_count)
-            *sp = resolve(replacement, *sp);
+      for (unsigned s = 0; s < I->nr_srcs; ++s) {
+         struct a9_src *sp = a9_src_ptr(I, s);
+         if (a9_src_is_ssa(*sp) && sp->value < p->value_count)
+            sp->value = resolve(replacement, sp->value);
       }
       if (I->op == AGX_APPLE9_VIR_STORE_UNIFORM) {
          /* Uniform reads are reusable only while their argument window is
@@ -1408,9 +1378,9 @@ agx_apple9_optimize_vir_with_constants(
       }
       const bool pure_alu = agx_apple9_instr_is_pure_alu(I);
       if (!pure_alu && !apple9_instr_is_cse_eligible(I)) {
-         if (I->op == AGX_APPLE9_VIR_COLLECT) {
-            for (unsigned c = 0; c < I->dest_components; ++c)
-               definitions[I->dest + c] = I;
+         if (I->op == AGX_APPLE9_VIR_COLLECT && a9_dst_valid(I->dst)) {
+            for (unsigned c = 0; c < I->dst.comps; ++c)
+               definitions[I->dst.value + c] = I;
          }
          /* A predicate has no SSA destination and cannot be CSE'd as an ALU
           * value, but its explicit operands may still read uniforms. */
@@ -1425,8 +1395,8 @@ agx_apple9_optimize_vir_with_constants(
       }
       /* Constrained values are not interchangeable with ordinary SSA. */
       bool constrained = false;
-      for (unsigned c = 0; c < I->dest_components; ++c)
-         constrained |= p->max_phys[I->dest + c] != AGX_APPLE9_PHYS_INVALID;
+      for (unsigned c = 0; c < I->dst.comps; ++c)
+         constrained |= p->max_phys[I->dst.value + c] != AGX_APPLE9_PHYS_INVALID;
       if (constrained)
          continue;
 
@@ -1440,52 +1410,49 @@ agx_apple9_optimize_vir_with_constants(
          inline_compare_literal(I, constant, values);
          inline_alu_sources(I, &uf, constant, values);
       }
-      for (unsigned c = 0; c < I->dest_components; ++c)
-         definitions[I->dest + c] = I;
+      for (unsigned c = 0; c < I->dst.comps; ++c)
+         definitions[I->dst.value + c] = I;
       if (I->op == AGX_APPLE9_VIR_IMM) {
-         constant[I->dest] = true;
-         values[I->dest] = I->immediate;
+         constant[I->dst.value] = true;
+         values[I->dst.value] = I->immediate;
          if (constant_words) {
             uint16_t cw = (uintptr_t)_mesa_hash_table_u64_search(
                constant_words, I->immediate);
             if (cw)
-               uniform_facts_set(&uf, I->dest, cw);
+               uniform_facts_set(&uf, I->dst.value, cw);
          }
       }
       if (I->op == AGX_APPLE9_VIR_IOR_UNIFORM &&
           I->immediate < AGX_APPLE9_UNIFORM_COUNT &&
           (I->nr_srcs == 0 ||
-           (I->nr_srcs == 1 && constant[I->src[0]] && !values[I->src[0]])))
-         uniform_facts_set(&uf, I->dest, I->immediate + 1);
-      struct expression *key = &keys[I->dest];
+           (I->nr_srcs == 1 && a9_src_is_ssa(I->srcs[0]) &&
+            constant[I->srcs[0].value] && !values[I->srcs[0].value])))
+         uniform_facts_set(&uf, I->dst.value, I->immediate + 1);
+      struct expression *key = &keys[I->dst.value];
       *key = (struct expression){
          .op = I->op,
          .immediate = I->immediate, .nr_srcs = I->nr_srcs,
-         .components = I->dest_components,
+         .components = I->dst.comps,
          .saturate = I->saturate,
-         .dest_is_pub = I->dest_is_pub,
+         .select_float_immediates = I->select_float_immediates,
+         .half_op = I->half_op,
+         .dst_half = I->dst.half,
+         .dest_is_pub = a9_dst_is_pub(I->dst),
       };
-      if (agx_apple9_vir_extra_kind(I->op) == AGX_APPLE9_VIR_EXTRA_ALU) {
-         key->src_abs = I->u.alu.src_abs_mask;
-         key->src_neg = I->u.alu.src_neg_mask;
-         key->select_float_immediates = I->select_float_immediates;
-         key->half_op = I->half_op;
-         key->src_uniform = I->u.alu.src_uniform_mask;
-         key->src_immediate = I->u.alu.src_immediate_mask;
-         key->src_half = I->u.alu.src_half_mask;
-         key->src_hi = I->u.alu.src_hi_mask;
-         key->src_sext = I->u.alu.src_sext_mask;
-         for (unsigned s = 0; s < ARRAY_SIZE(key->src_value); ++s) {
-            if ((key->src_uniform | key->src_immediate) & BITFIELD_BIT(s))
-               key->src_value[s] = I->u.alu.src_value[s];
-         }
+      assert(I->nr_srcs <= AGX_APPLE9_MAX_VIR_SRCS);
+      for (unsigned s = 0; s < I->nr_srcs; ++s) {
+         struct a9_src src = a9_src_at(I, s);
+         src.kill = 0;
+         src.retain = 0;
+         src._pad0 = 0;
+         src._pad1 = 0;
+         key->srcs[s] = src;
       }
-      memcpy(key->src, I->src, I->nr_srcs * sizeof(I->src[0]));
       struct hash_entry *entry = _mesa_hash_table_search(expressions, key);
       if (entry) {
          struct agx_apple9_vir_instr *previous = entry->data;
-         for (unsigned c = 0; c < I->dest_components; ++c)
-            replacement[I->dest + c] = previous->dest + c;
+         for (unsigned c = 0; c < I->dst.comps; ++c)
+            replacement[I->dst.value + c] = previous->dst.value + c;
       } else if (!_mesa_hash_table_insert(expressions, key, I)) {
          success = false;
          goto cleanup;
@@ -1497,11 +1464,10 @@ agx_apple9_optimize_vir_with_constants(
     * Rewrite the complete use set once after collecting all replacements.
     * Shared DCE removes the now-unused definitions before allocation. */
    agx_apple9_foreach_instr_global(p, _b, I) {
-      unsigned nr_srcs = agx_apple9_vir_nr_srcs(I);
-      for (unsigned s = 0; s < nr_srcs; ++s) {
-         uint32_t *sp = agx_apple9_vir_src_ptr(I, s);
-         if (*sp < p->value_count)
-            *sp = resolve(replacement, *sp);
+      for (unsigned s = 0; s < I->nr_srcs; ++s) {
+         struct a9_src *sp = a9_src_ptr(I, s);
+         if (a9_src_is_ssa(*sp) && sp->value < p->value_count)
+            sp->value = resolve(replacement, sp->value);
       }
    }
    for (unsigned i = 0; i < p->live_out_count; ++i)

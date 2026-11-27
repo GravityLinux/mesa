@@ -144,8 +144,8 @@ apple9_ra_spill_coalesce_prepare_ex(const struct agx_apple9_vir_program *program
    for (unsigned bi = 0; bi < num_blocks; ++bi) {
       for (struct agx_apple9_vir_instr *I = agx_apple9_block_first_instr(cfg_blocks[bi]);
            I; I = agx_apple9_instr_next(I)) {
-         if (I->dest < alloc && I->dest_components > 0 &&
-             apple9_ra_value_is_mem(state, I->dest))
+         if (a9_dst_valid(I->dst) && I->dst.value < alloc &&
+             apple9_ra_value_is_mem(state, I->dst.value))
             ++n;
       }
    }
@@ -187,9 +187,9 @@ apple9_ra_spill_coalesce_prepare_ex(const struct agx_apple9_vir_program *program
    for (unsigned bi = 0; bi < num_blocks; ++bi) {
       for (struct agx_apple9_vir_instr *I = agx_apple9_block_first_instr(cfg_blocks[bi]);
            I; I = agx_apple9_instr_next(I)) {
-         if (I->dest < alloc && I->dest_components > 0 &&
-             apple9_ra_value_is_mem(state, I->dest)) {
-            uint32_t v = I->dest;
+         if (a9_dst_valid(I->dst) && I->dst.value < alloc &&
+             apple9_ra_value_is_mem(state, I->dst.value)) {
+            uint32_t v = I->dst.value;
             assert(g->node[v] == UINT32_MAX && "broken SSA for RA_MEM value");
             g->node[v] = idx;
             g->home[idx] =
@@ -197,7 +197,7 @@ apple9_ra_spill_coalesce_prepare_ex(const struct agx_apple9_vir_program *program
                   ? state->spill_home[v]
                   : 0u;
             unsigned w = MAX2(apple9_ra_value_width(state, v),
-                              (unsigned)I->dest_components);
+                              (unsigned)I->dst.comps);
             g->width[idx] = (uint8_t)w;
             ++idx;
          }
@@ -247,8 +247,9 @@ apple9_ra_spill_coalesce_prepare_ex(const struct agx_apple9_vir_program *program
           * already participate in predecessors' live_out. */
          if (I->op == AGX_APPLE9_VIR_PHI)
             continue;
-         if (I->dest < alloc && g->node[I->dest] != UINT32_MAX) {
-            unsigned dst = g->node[I->dest];
+         if (a9_dst_valid(I->dst) && I->dst.value < alloc &&
+             g->node[I->dst.value] != UINT32_MAX) {
+            unsigned dst = g->node[I->dst.value];
             unsigned v;
             BITSET_FOREACH_SET(v, live, g->n)
                interfere(g, dst, v);
@@ -265,8 +266,9 @@ apple9_ra_spill_coalesce_prepare_ex(const struct agx_apple9_vir_program *program
       /* Even a dead phi writes its destination and must not clobber another
        * RA_MEM value live at block entry. All phi dests are simultaneous. */
       agx_apple9_foreach_phi(block, phi) {
-         if (phi->dest < alloc && g->node[phi->dest] != UINT32_MAX)
-            BITSET_SET(live, g->node[phi->dest]);
+         if (a9_dst_valid(phi->dst) && phi->dst.value < alloc &&
+             g->node[phi->dst.value] != UINT32_MAX)
+            BITSET_SET(live, g->node[phi->dst.value]);
       }
       clique(g, live);
    }
@@ -482,15 +484,16 @@ apple9_ra_spill_coalesce_color_ex(const struct agx_apple9_vir_program *program,
             continue;
          for (struct agx_apple9_vir_instr *I = agx_apple9_block_first_instr(b);
               I; I = agx_apple9_instr_next(I)) {
-            uint32_t v = I->dest;
-            if (v == AGX_APPLE9_VREG_INVALID || I->dest_components == 0 ||
-                v >= program->value_count ||
+            if (!a9_dst_valid(I->dst))
+               continue;
+            uint32_t v = I->dst.value;
+            if (v >= program->value_count ||
                 !apple9_ra_value_is_mem(state, v) ||
                 apple9_ra_value_is_imm(state, v) ||
                 mem_slot[v] != UINT32_MAX)
                continue;
             any_mem = true;
-            unsigned raw_w = MAX2((unsigned)I->dest_components,
+            unsigned raw_w = MAX2((unsigned)I->dst.comps,
                                   apple9_ra_value_width(state, v));
             if (cursor + raw_w > max_words)
                return false;

@@ -238,7 +238,7 @@ apple9_emit_jump(struct apple9_dag_lower *lower, nir_block *block,
       lower->reason = "out of memory emitting an Apple9 unconditional break predicate";
       return false;
    }
-   agx_apple9_block_last_instr(lower->program.current_block)->u.alu.predicate_form =
+   agx_apple9_block_last_instr(lower->program.current_block)->u.pred.form =
       AGX_APPLE9_PREDICATE_FORM_LOOP;
 
    const bool ok = agx_apple9_vir_emit_side_effect(
@@ -375,7 +375,7 @@ apple9_emit_condition_predicate(struct apple9_dag_lower *lower,
    }
    struct agx_apple9_vir_instr *pred_ins =
       agx_apple9_block_last_instr(lower->program.current_block);
-   pred_ins->u.alu.predicate_form = plan.form;
+   pred_ins->u.pred.form = plan.form;
    pred_ins->half_op = plan.half_op;
    *invert_push = plan.invert_push;
    return true;
@@ -554,12 +554,12 @@ apple9_finalize_phis(struct apple9_dag_lower *lower)
       agx_apple9_foreach_instr_in_block(blk, ins) {
          if (ins->op != AGX_APPLE9_VIR_PHI)
             continue;
-         if (ins->dest >= program->value_count) {
+         if (!a9_dst_valid(ins->dst) || ins->dst.value >= program->value_count) {
             lower->reason = "Apple9 phi has an invalid SSA destination";
             ok = false;
             goto done;
          }
-         phi_by_value[ins->dest] = ins;
+         phi_by_value[ins->dst.value] = ins;
          unsigned num_preds = blk->cfg_active ? blk->num_cfg_preds : 0;
          if (!agx_apple9_vir_phi_alloc_srcs(ins, num_preds)) {
             program->oom = true;
@@ -592,7 +592,7 @@ apple9_finalize_phis(struct apple9_dag_lower *lower)
          ok = false;
          goto done;
       }
-      *agx_apple9_vir_src_ptr(phi, pred_idx) = edge->value;
+      *a9_src_ptr(phi, pred_idx) = a9_ssa(edge->value);
    }
 
    agx_apple9_foreach_block(program, blk) {

@@ -50,24 +50,25 @@ TEST(Apple9SharedRa, ShiftRetainsLiveInputWithoutCopies)
          auto I = a9_test_instr(&p, i);
          switch (I->op) {
          case AGX_APPLE9_VIR_IMM:
-            regs[I->dest] = I->immediate;
+            regs[I->dst.value] = I->immediate;
             break;
          case AGX_APPLE9_VIR_IOR:
-            regs[I->dest] = regs[I->src[0]] | regs[I->src[1]];
+            regs[I->dst.value] = regs[I->srcs[0].value] | regs[I->srcs[1].value];
             ++copies;
             break;
          case AGX_APPLE9_VIR_ISHR: {
-            auto shifted_value = uint32_t(int32_t(regs[I->src[0]]) >> I->immediate);
-            if (!(I->live_after_mask & 1))
-               regs[I->src[0]] = 0xdeadbeef;
-            regs[I->dest] = shifted_value;
+            auto shifted_value =
+               uint32_t(int32_t(regs[I->srcs[0].value]) >> I->immediate);
+            if (!a9_src_live(I, 0))
+               regs[I->srcs[0].value] = 0xdeadbeef;
+            regs[I->dst.value] = shifted_value;
             break;
          }
          case AGX_APPLE9_VIR_IADD:
-            regs[I->dest] = regs[I->src[0]] + regs[I->src[1]];
+            regs[I->dst.value] = regs[I->srcs[0].value] + regs[I->srcs[1].value];
             break;
          case AGX_APPLE9_VIR_DEVICE_STORE:
-            output = regs[I->src[0]];
+            output = regs[I->srcs[0].value];
             break;
          default:
             FAIL() << "unexpected opcode " << I->op;
@@ -116,14 +117,14 @@ TEST(Apple9SharedRa, LoadWaitFoldsIntoConsumerAfterIndependentArithmetic)
       if (I->op == AGX_APPLE9_VIR_DEVICE_LOAD) {
          load_position = i;
          slot = I->producer_scoreboard_slot;
-         landing = I->dest;
+         landing = I->dst.value;
       } else if (I->op == AGX_APPLE9_VIR_IADD) {
          arithmetic_position = i;
          EXPECT_EQ(I->scoreboard_slot, 0u);
       } else if (I->op == AGX_APPLE9_VIR_IXOR) {
          wait_position = i;
          EXPECT_EQ(I->scoreboard_slot, slot);
-         EXPECT_EQ(I->src[0], landing); /* Pending logic operand normalized to A. */
+         EXPECT_EQ(I->srcs[0].value, landing); /* Pending logic operand normalized to A. */
       }
       agx_apple9_packed_instruction packed;
       ASSERT_TRUE(agx_apple9_pack_vir_instruction(I, p.phys, &packed, &reason)) << reason;
@@ -165,8 +166,8 @@ check_loop_register_pressure()
                              nullptr, 0, expected[i]);
       phi_ins[i] = agx_apple9_vir_emit_phi_instr(&p, blocks[1], 2);
       ASSERT_NE(phi_ins[i], nullptr);
-      phi[i] = phi_ins[i]->dest;
-      *agx_apple9_vir_src_ptr(phi_ins[i], 0) = initial[i];
+      phi[i] = phi_ins[i]->dst.value;
+      *a9_src_ptr(phi_ins[i], 0) = a9_ssa(initial[i]);
    }
    agx_apple9_block_begin(&p, blocks[1]);
    agx_apple9_block_begin(&p, blocks[2]);
@@ -174,7 +175,7 @@ check_loop_register_pressure()
       uint32_t src[] = {phi[i], phi[(i + 1) % count]};
       uint32_t next = agx_apple9_vir_emit(
          &p, AGX_APPLE9_VIR_IADD, src, 2, 0);
-      *agx_apple9_vir_src_ptr(phi_ins[i], 1) = next;
+      *a9_src_ptr(phi_ins[i], 1) = a9_ssa(next);
    }
    agx_apple9_block_begin(&p, blocks[3]);
    uint32_t hash = phi[0];
@@ -233,35 +234,35 @@ check_loop_register_pressure()
             }
             ASSERT_LT(slot_count, 7u);
          }
-         uint32_t a = I->nr_srcs ? regs[I->src[0]] : 0;
-         uint32_t b = I->nr_srcs > 1 ? regs[I->src[1]] : 0;
+         uint32_t a = I->nr_srcs ? regs[a9_src_at(I, 0).value] : 0;
+         uint32_t b = I->nr_srcs > 1 ? regs[a9_src_at(I, 1).value] : 0;
          switch (I->op) {
          case AGX_APPLE9_VIR_IMM:
-            regs[I->dest] = I->immediate;
+            regs[I->dst.value] = I->immediate;
             break;
          case AGX_APPLE9_VIR_IADD:
-            regs[I->dest] = a + b;
+            regs[I->dst.value] = a + b;
             break;
          case AGX_APPLE9_VIR_IMAD:
-            regs[I->dest] = a * b + regs[I->src[2]];
+            regs[I->dst.value] = a * b + regs[a9_src_at(I, 2).value];
             break;
          case AGX_APPLE9_VIR_IOR:
-            regs[I->dest] = a | b;
+            regs[I->dst.value] = a | b;
             break;
          case AGX_APPLE9_VIR_IXOR:
-            regs[I->dest] = a ^ b;
+            regs[I->dst.value] = a ^ b;
             break;
          case AGX_APPLE9_VIR_SPILL_LOAD:
             ASSERT_LT(I->immediate, 1024u);
-            pending.push_back({false, I->dest, memory[I->immediate],
+            pending.push_back({false, I->dst.value, memory[I->immediate],
                                I->producer_scoreboard_slot});
             ++fills;
             break;
          case AGX_APPLE9_VIR_SPILL_STORE:
             ASSERT_LT(I->immediate, 1024u);
             /* SAVE reads its source at issue and clobbers it only when discard=1. */
-            if (!(I->live_after_mask & 1u))
-               regs[I->src[0]] = 0xdeadbeef;
+            if (!a9_src_live(I, 0))
+               regs[I->srcs[0].value] = 0xdeadbeef;
             pending.push_back(
                {true, I->immediate, a, I->producer_scoreboard_slot});
             ++saves;
@@ -389,7 +390,7 @@ TEST(Apple9SharedRa, GradientPublicationFitsItsWholeEncodingWindow)
          for (unsigned i = 0; i < p.instruction_count; ++i) {
             auto I = a9_test_instr(&p, i);
             if (I->op != AGX_APPLE9_VIR_PUBLICATION_TUPLE) continue;
-            EXPECT_LE(p.phys[I->dest] + I->dest_components, AGX_APPLE9_PUBLICATION_COUNT);
+            EXPECT_LE(p.phys[I->dst.value] + I->dst.comps, AGX_APPLE9_PUBLICATION_COUNT);
             agx_apple9_packed_instruction packed;
             EXPECT_TRUE(agx_apple9_pack_vir_instruction(I, p.phys, &packed, &reason))
                << (reason ?: "");
@@ -423,7 +424,7 @@ TEST(Apple9SharedRa, PublicationHandoffStaysInProducerBlock)
       auto ins = a9_test_instr(&p, i);
       if (ins->publication_handoff) {
          EXPECT_EQ(agx_apple9_instr_block(ins), entry);
-         EXPECT_EQ(ins->src[0], first + copies);
+         EXPECT_EQ(ins->srcs[0].value, first + copies);
          ++copies;
       }
    }
@@ -468,7 +469,7 @@ TEST(Apple9SharedRa, SubgroupMaxWaitsForInputAndPreservesSource)
       if (I->op == AGX_APPLE9_VIR_SUBGROUP_REDUCE) {
          max_at = i;
          max_wait = I->scoreboard_slot;
-         EXPECT_NE(p.phys[I->dest], p.phys[I->src[0]]);
+         EXPECT_NE(p.phys[I->dst.value], p.phys[I->srcs[0].value]);
       }
       agx_apple9_packed_instruction packed;
       ASSERT_TRUE(agx_apple9_pack_vir_instruction(I, p.phys, &packed, &reason)) << reason;
@@ -601,7 +602,7 @@ TEST(Apple9SharedRa, AsyncImageStoresOverlapSixTuplesZeroJoinsAndDrainAtFence)
                ++waits_at_fence;
          }
          if (I->op == AGX_APPLE9_VIR_IMAGE_STORE) {
-            unsigned base = p.phys[I->src[0]];
+            unsigned base = p.phys[a9_src_at(I, 0).value];
             ASSERT_EQ(base % 8, 0u);
             ASSERT_LE(base, 56u);
             tuple_mask |= BITFIELD_BIT(base / 8);
@@ -667,14 +668,15 @@ TEST(Apple9SharedRa, VectorSharedLoadStoreAllocatesAndPacksUint2Uint4)
       for (unsigned i = 0; i < p.instruction_count; ++i) {
          const auto *I = a9_test_instr(&p, i);
          if (I->op == AGX_APPLE9_VIR_SHARED_LOAD) {
-            EXPECT_EQ(I->dest_components, comps);
-            EXPECT_LE(p.phys[I->dest] + comps, 64u);
+            EXPECT_EQ(I->dst.comps, comps);
+            EXPECT_LE(p.phys[I->dst.value] + comps, 64u);
             ++loads;
          } else if (I->op == AGX_APPLE9_VIR_SHARED_STORE) {
             EXPECT_EQ(I->u.mem.components, comps);
-            EXPECT_LE(p.phys[I->src[0]] + comps, 64u);
+            EXPECT_LE(p.phys[a9_src_at(I, 0).value] + comps, 64u);
             for (unsigned c = 1; c < comps; ++c)
-               EXPECT_EQ(p.phys[I->src[c]], p.phys[I->src[0]] + c);
+               EXPECT_EQ(p.phys[a9_src_at(I, c).value],
+                         p.phys[a9_src_at(I, 0).value] + c);
             ++stores;
          }
          agx_apple9_packed_instruction packed;
@@ -1073,8 +1075,8 @@ TEST(Apple9SharedRa, TexturePublicationRotationAndBindlessHandleWarExemption)
       ASSERT_EQ(sample->op, AGX_APPLE9_VIR_TEXTURE_SAMPLE);
       sample->u.tex.texture_bindless = true;
       sample->u.tex.sampler_bindless = true;
-      sample->src[sample->nr_srcs++] = tex_h;
-      sample->src[sample->nr_srcs++] = smp_h;
+      ASSERT_TRUE(agx_apple9_vir_push_src(sample, a9_ssa(tex_h)));
+      ASSERT_TRUE(agx_apple9_vir_push_src(sample, a9_ssa(smp_h)));
    }
    uint32_t acc = results[0];
    for (unsigned i = 1; i < 6; ++i) {
@@ -1093,7 +1095,7 @@ TEST(Apple9SharedRa, TexturePublicationRotationAndBindlessHandleWarExemption)
       if (I->op == AGX_APPLE9_VIR_WAIT && samples < 6)
          ++waits_during_issue;
       if (I->op == AGX_APPLE9_VIR_TEXTURE_SAMPLE) {
-         unsigned base = p.phys[I->src[0]];
+         unsigned base = p.phys[a9_src_at(I, 0).value];
          ASSERT_LT(base, 32u);
          pub_bases |= BITFIELD_BIT(base / 4);
          ++samples;
@@ -1380,8 +1382,8 @@ TEST(Apple9SharedRa, PublicationTupleSingleConsumerAndLateHandoffPlacement)
       }
       ASSERT_NE(pub0, nullptr);
       ASSERT_NE(tex1, nullptr);
-      tex1->src[0] = pub0->dest;
-      tex1->src[1] = pub0->dest + 1;
+      *a9_src_ptr(tex1, 0) = a9_ssa(pub0->dst.value);
+      *a9_src_ptr(tex1, 1) = a9_ssa(pub0->dst.value + 1);
       uint32_t sum_src[2] = {s0, s1};
       uint32_t sum = agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_IOR, sum_src, 2, 0);
       ASSERT_TRUE(agx_apple9_vir_add_live_out(&p, sum));
@@ -1535,8 +1537,8 @@ TEST(Apple9SharedRa, PublicationTupleSingleConsumerAndLateHandoffPlacement)
          EXPECT_NE(pub2, nullptr);
          EXPECT_NE(tex2, nullptr);
          if (!full_overwrite) {
-            tex2->src[0] = pub0->dest;
-            tex2->src[1] = pub0->dest + 1;
+            *a9_src_ptr(tex2, 0) = a9_ssa(pub0->dst.value);
+            *a9_src_ptr(tex2, 1) = a9_ssa(pub0->dst.value + 1);
             struct agx_apple9_vir_instr *rem[1] = {pub2};
             agx_apple9_vir_remove_many(&p, rem, 1);
          }
@@ -1553,13 +1555,13 @@ TEST(Apple9SharedRa, PublicationTupleSingleConsumerAndLateHandoffPlacement)
          EXPECT_TRUE(agx_apple9_allocate_publications(&p, &reason)) << (reason ?: "");
          p.physical = true;
          /* Force physical slots: pub0=p0..p3, pub1=p2..p3 (partial) or p0..p3 (full). */
-         for (unsigned c = 0; c < pub0->dest_components; ++c)
-            p.phys[pub0->dest + c] = c;
-         for (unsigned c = 0; c < pub1->dest_components; ++c)
-            p.phys[pub1->dest + c] = full_overwrite ? c : (2 + c);
+         for (unsigned c = 0; c < pub0->dst.comps; ++c)
+            p.phys[pub0->dst.value + c] = c;
+         for (unsigned c = 0; c < pub1->dst.comps; ++c)
+            p.phys[pub1->dst.value + c] = full_overwrite ? c : (2 + c);
          if (full_overwrite) {
-            for (unsigned c = 0; c < pub2->dest_components; ++c)
-               p.phys[pub2->dest + c] = c;
+            for (unsigned c = 0; c < pub2->dst.comps; ++c)
+               p.phys[pub2->dst.value + c] = c;
          }
          unsigned gpr = 0;
          for (unsigned val = 0; val < p.value_count; ++val) {
@@ -1627,7 +1629,7 @@ TEST(Apple9SharedRa, PublicationTupleSingleConsumerAndLateHandoffPlacement)
       ASSERT_NE(pair_ins, nullptr);
       ASSERT_NE(pub1, nullptr);
       ASSERT_NE(tex1, nullptr);
-      tex1->src[0] = pub0->dest;
+      *a9_src_ptr(tex1, 0) = a9_ssa(pub0->dst.value);
       struct agx_apple9_vir_instr *rem[1] = {pub1};
       agx_apple9_vir_remove_many(&p, rem, 1);
 
@@ -1640,10 +1642,10 @@ TEST(Apple9SharedRa, PublicationTupleSingleConsumerAndLateHandoffPlacement)
       const char *reason = nullptr;
       ASSERT_TRUE(agx_apple9_allocate_publications(&p, &reason)) << (reason ?: "");
       p.physical = true;
-      for (unsigned c = 0; c < pub0->dest_components; ++c)
-         p.phys[pub0->dest + c] = c;
-      for (unsigned c = 0; c < pair_ins->dest_components; ++c)
-         p.phys[pair_ins->dest + c] = c;
+      for (unsigned c = 0; c < pub0->dst.comps; ++c)
+         p.phys[pub0->dst.value + c] = c;
+      for (unsigned c = 0; c < pair_ins->dst.comps; ++c)
+         p.phys[pair_ins->dst.value + c] = c;
       unsigned gpr = 0;
       for (unsigned val = 0; val < p.value_count; ++val) {
          if (!p.publication[val])
@@ -1700,7 +1702,7 @@ TEST(Apple9SharedRa, PublicationTupleSingleConsumerAndLateHandoffPlacement)
             struct agx_apple9_vir_instr *pub2 = a9_test_instr(&p, p.instruction_count - 2);
             struct agx_apple9_vir_instr *tex2 = agx_apple9_last_instr(&p);
             for (unsigned c = 0; c < 4; ++c)
-               tex2->src[c] = pub_lod->dest + c;
+               *a9_src_ptr(tex2, c) = a9_ssa(pub_lod->dst.value + c);
             struct agx_apple9_vir_instr *rem2[1] = {pub2};
             agx_apple9_vir_remove_many(&p, rem2, 1);
             final_res = s2;
@@ -1714,10 +1716,10 @@ TEST(Apple9SharedRa, PublicationTupleSingleConsumerAndLateHandoffPlacement)
          const char *reason = nullptr;
          EXPECT_TRUE(agx_apple9_allocate_publications(&p, &reason)) << (reason ?: "");
          p.physical = true;
-         for (unsigned c = 0; c < pub_lod->dest_components; ++c)
-            p.phys[pub_lod->dest + c] = c;
-         for (unsigned c = 0; c < pub_grad->dest_components; ++c)
-            p.phys[pub_grad->dest + c] = c;
+         for (unsigned c = 0; c < pub_lod->dst.comps; ++c)
+            p.phys[pub_lod->dst.value + c] = c;
+         for (unsigned c = 0; c < pub_grad->dst.comps; ++c)
+            p.phys[pub_grad->dst.value + c] = c;
          unsigned gpr = 0;
          for (unsigned val = 0; val < p.value_count; ++val) {
             if (!p.publication[val])
@@ -1805,7 +1807,7 @@ TEST(Apple9SharedRa, PublicationTupleSingleConsumerAndLateHandoffPlacement)
       uint32_t cov_ctl = agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_IOR,
                                              publish, 2, 0);
       ASSERT_NE(cov_ctl, AGX_APPLE9_VREG_INVALID);
-      agx_apple9_block_last_instr(p.current_block)->dest_is_pub = true;
+      agx_apple9_block_last_instr(p.current_block)->dst.is_pub = true;
       ASSERT_TRUE(agx_apple9_vir_emit_side_effect(
          &p, AGX_APPLE9_VIR_COVERAGE, &cov_ctl, 1, 0));
       for (unsigned t = 1; t <= 63; ++t) {
@@ -1921,8 +1923,7 @@ TEST(Apple9SharedRa, MaterializeSpillCompletionAndCoalescedSelfCopyUseCompactWai
       ASSERT_TRUE(agx_apple9_vir_emit_side_effect(
          &p, AGX_APPLE9_VIR_GET_SR, nullptr, 0, 0));
       auto *sr = agx_apple9_last_instr(&p);
-      sr->dest = 8;
-      sr->dest_components = 1;
+      sr->dst = a9_dst_ssa(8, 1);
       sr->immediate = 0x109c;
       sr->producer_scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_AUTO;
 
@@ -1930,22 +1931,20 @@ TEST(Apple9SharedRa, MaterializeSpillCompletionAndCoalescedSelfCopyUseCompactWai
       ASSERT_TRUE(agx_apple9_vir_emit_side_effect(
          &p, AGX_APPLE9_VIR_IOR, nullptr, 0, 0));
       auto *sc1 = agx_apple9_last_instr(&p);
-      sc1->dest = 8;
-      sc1->dest_components = 1;
+      sc1->dst = a9_dst_ssa(8, 1);
       sc1->nr_srcs = 2;
-      sc1->src[0] = 8;
-      sc1->src[1] = 8;
+      sc1->srcs[0] = a9_ssa(8);
+      sc1->srcs[1] = a9_ssa(8);
       sc1->publication_handoff = true;
 
       /* Already-completed self-copy -> elided completely (0 instructions). */
       ASSERT_TRUE(agx_apple9_vir_emit_side_effect(
          &p, AGX_APPLE9_VIR_IOR, nullptr, 0, 0));
       auto *sc2 = agx_apple9_last_instr(&p);
-      sc2->dest = 8;
-      sc2->dest_components = 1;
+      sc2->dst = a9_dst_ssa(8, 1);
       sc2->nr_srcs = 2;
-      sc2->src[0] = 8;
-      sc2->src[1] = 8;
+      sc2->srcs[0] = a9_ssa(8);
+      sc2->srcs[1] = a9_ssa(8);
 
       const char *reason = nullptr;
       ASSERT_TRUE(agx_apple9_schedule_physical(&p, &reason)) << (reason ?: "");
