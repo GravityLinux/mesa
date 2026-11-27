@@ -33,6 +33,7 @@
 #include "zink_bo.h"
 #include "zink_resource.h"
 #include "zink_screen.h"
+#include "util/os_misc.h"
 #include "util/u_hash_table.h"
 
 #ifdef HAVE_LIBDRM
@@ -586,10 +587,11 @@ zink_bo_create(struct zink_screen *screen, uint64_t size, unsigned alignment, en
 
       unsigned alloc_size = size;
 
-      /* Always use slabs for sizes less than 4 KB because the kernel aligns
-       * everything to 4 KB.
+      /* Always use slabs for sizes less than the page size because the kernel
+       * aligns everything to a page anyway.
        */
-      if (size < alignment && alignment <= 4 * 1024)
+      unsigned page_size = MIN2(screen->pb.page_size, max_slab_entry_size);
+      if (size < alignment && alignment <= page_size)
          alloc_size = alignment;
 
       if (alignment > get_slab_entry_alignment(screen, alloc_size)) {
@@ -598,7 +600,7 @@ zink_bo_create(struct zink_screen *screen, uint64_t size, unsigned alignment, en
           */
          unsigned pot_size = get_slab_pot_entry_size(screen, alloc_size);
 
-         if (alignment <= pot_size) {
+         if (alignment <= pot_size && pot_size <= max_slab_entry_size) {
             /* This size works but wastes some memory to fulfil the alignment. */
             alloc_size = pot_size;
          } else {
@@ -1419,6 +1421,11 @@ zink_bo_init(struct zink_screen *screen)
                  500000, 1.5f, 0,
                  total_mem / 8, offsetof(struct zink_bo, cache_entry), screen,
                  (void*)bo_destroy, (void*)bo_can_reclaim);
+
+   uint64_t os_page_size = 4 * 1024;
+   os_get_page_size(&os_page_size);
+   uint64_t slab_page_size = MAX2(os_page_size, screen->info.props.limits.minMemoryMapAlignment);
+   screen->pb.page_size = MIN2(slab_page_size, 1u << 20);
 
    if (!pb_slabs_init(&screen->pb.bo_slabs,
                         MIN_SLAB_ORDER, 20,

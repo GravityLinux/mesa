@@ -1077,6 +1077,14 @@ enum resource_object_create_result {
    roc_fail_and_cleanup_all
 };
 
+static inline unsigned
+zink_staging_alignment(const struct zink_screen *screen)
+{
+   return MAX2(1u << MIN_SLAB_ORDER,
+               (unsigned)MIN2(screen->info.props.limits.nonCoherentAtomSize,
+                              (VkDeviceSize)UINT32_MAX));
+}
+
 static inline enum resource_object_create_result
 allocate_bo(struct zink_screen *screen, const struct pipe_resource *templ,
             VkMemoryRequirements *reqs, struct zink_resource_object *obj,
@@ -1175,8 +1183,15 @@ allocate_bo(struct zink_screen *screen, const struct pipe_resource *templ,
    }
 
    unsigned alignment = MAX2(reqs->alignment, 256);
-   if (templ->usage == PIPE_USAGE_STAGING && obj->is_buffer)
-      alignment = MAX2(alignment, screen->info.props.limits.minMemoryMapAlignment);
+   if (templ->usage == PIPE_USAGE_STAGING && obj->is_buffer) {
+      alignment = MAX2(alignment, zink_staging_alignment(screen));
+      /* Keep linear staging buffers separated from optimal images sharing the
+       * same slab memory type by at least bufferImageGranularity.
+       */
+      alignment = MAX2(alignment,
+                       (unsigned)MIN2(screen->info.props.limits.bufferImageGranularity,
+                                      (VkDeviceSize)UINT32_MAX));
+   }
    obj->alignment = alignment;
 
    if (zink_mem_type_idx_from_types(screen, heap, reqs->memoryTypeBits) == UINT32_MAX) {
@@ -2850,10 +2865,14 @@ zink_buffer_map(struct pipe_context *pctx,
          /* Do a wait-free write-only transfer using a temporary buffer. */
          unsigned offset;
 
+         const unsigned staging_align = zink_staging_alignment(screen);
+
          if (usage & PIPE_MAP_UNSYNCHRONIZED) {
-            trans->offset = box->x % MAX2(screen->info.props.limits.minMemoryMapAlignment, 1 << MIN_SLAB_ORDER);
+            trans->offset = box->x % staging_align;
             trans->staging_res = pipe_buffer_create_clientptr(&screen->base, PIPE_BIND_LINEAR, PIPE_USAGE_STAGING, box->width + trans->offset,
                                                               (usage & PIPE_MAP_CLIENT_POINTER) ? &clientptr_heap->b.b : NULL);
+            if (!trans->staging_res)
+               goto fail;
             trans->unsync_upload = true;
          } else {
             /* If we are not called from the driver thread, we have
@@ -2866,6 +2885,7 @@ zink_buffer_map(struct pipe_context *pctx,
             else
                upload_ctx = &ctx->base;
 
+            unsigned align_offset = box->x % staging_align;
             if ((usage & PIPE_MAP_CLIENT_POINTER)) {
                assert(!!res->base.b.clientptr_heap);
 
@@ -2876,17 +2896,26 @@ zink_buffer_map(struct pipe_context *pctx,
                                               &clientptr_heap->b.b);
                }
 
-               u_upload_alloc_clientptr_ref(upload_ctx->clientptr_uploader, box->width,
-                           screen->info.props.limits.minMemoryMapAlignment, &offset,
+               u_upload_alloc_clientptr_ref(upload_ctx->clientptr_uploader,
+                           box->width + align_offset,
+                           staging_align, &offset,
                            (struct pipe_resource **)&trans->staging_res, &trans->clientptr_upload);
+               if (!trans->staging_res)
+                  goto fail;
 
                ptr = PIPE_TRANSFER_CLIENT_POINTER;
             } else {
-               u_upload_alloc_ref(upload_ctx->stream_uploader, 0, box->width,
-                           screen->info.props.limits.minMemoryMapAlignment, &offset,
+               u_upload_alloc_ref(upload_ctx->stream_uploader, 0,
+                           box->width + align_offset,
+                           staging_align, &offset,
                            (struct pipe_resource **)&trans->staging_res, (void **)&ptr);
+               if (!trans->staging_res || !ptr) {
+                  pipe_resource_reference(&trans->staging_res, NULL);
+                  goto fail;
+               }
+               ptr = (uint8_t *)ptr + align_offset;
             }
-            trans->offset = offset;
+            trans->offset = offset + align_offset;
          }
          res = zink_resource(trans->staging_res);
          usage |= PIPE_MAP_UNSYNCHRONIZED;
@@ -2910,7 +2939,7 @@ zink_buffer_map(struct pipe_context *pctx,
       /* any read, non-HV write, or unmappable that reaches this point needs staging */
       if ((usage & PIPE_MAP_READ) || !res->obj->host_visible || res->base.b.flags & PIPE_RESOURCE_FLAG_DONT_MAP_DIRECTLY || force_staging) {
 overwrite:
-         trans->offset = box->x % MAX2(screen->info.props.limits.minMemoryMapAlignment, 1 << MIN_SLAB_ORDER);
+         trans->offset = box->x % zink_staging_alignment(screen);
          trans->staging_res = pipe_buffer_create_clientptr(&screen->base, PIPE_BIND_LINEAR, PIPE_USAGE_STAGING, box->width + trans->offset,
             (usage & PIPE_MAP_CLIENT_POINTER) ? &clientptr_heap->b.b : NULL);
          if (!trans->staging_res)
@@ -3018,6 +3047,8 @@ fail:
       u_rwlock_rdunlock(&clientptr_heap->short_lived_lock);
    if (ctx == screen->copy_context)
       zink_screen_unlock_context(screen);
+   pipe_resource_reference(&trans->staging_res, NULL);
+   pipe_resource_reference(&trans->base.b.resource, NULL);
    destroy_transfer(ctx, trans);
    return NULL;
 }
