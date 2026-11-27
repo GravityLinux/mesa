@@ -338,14 +338,11 @@ apple9_buffer_address(struct apple9_dag_lower *lower, unsigned argument)
    const struct agx_apple9_device_load_contract contract = {
       .index_kind = AGX_APPLE9_DEVICE_LOAD_INDEX_RETAINED_GPR,
       .flags = AGX_APPLE9_DEVICE_LOAD_HAS_NEXT,
-      .raw_token = AGX_APPLE9_DEVICE_LOAD_TOKEN_5101,
+      .scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_AUTO,
    };
    uint32_t address = a9_emit_device_load(
       &lower->program, lower->argument_base, index, 2, 32, &contract);
-   if (address == AGX_APPLE9_VREG_INVALID ||
-       !agx_apple9_vir_set_device_load_contract(
-          &lower->program, address, AGX_APPLE9_DEVICE_LOAD_HAS_NEXT,
-          AGX_APPLE9_SCOREBOARD_SLOT_AUTO))
+   if (address == AGX_APPLE9_VREG_INVALID)
       return AGX_APPLE9_VREG_INVALID;
    lower->cache.binding_pointer[argument] = address;
    return address;
@@ -477,13 +474,11 @@ apple9_dag_hidden_load(struct apple9_dag_lower *lower, unsigned binding,
 
    const struct agx_apple9_device_load_contract contract = {
       .index_kind = AGX_APPLE9_DEVICE_LOAD_INDEX_RETAINED_GPR,
-      .raw_token = AGX_APPLE9_DEVICE_LOAD_TOKEN_5101,
+      .scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_AUTO,
    };
    uint32_t value = a9_emit_device_load(&lower->program, binding, index, 1, 32,
                                         &contract);
-   if (value == AGX_APPLE9_VREG_INVALID ||
-       !agx_apple9_vir_set_device_load_contract(
-          &lower->program, value, 0, AGX_APPLE9_SCOREBOARD_SLOT_AUTO)) {
+   if (value == AGX_APPLE9_VREG_INVALID) {
       lower->reason = "could not emit an Apple9 hidden-resource load";
       return AGX_APPLE9_VREG_INVALID;
    }
@@ -2558,15 +2553,12 @@ apple9_lower_dag_scalar(struct apple9_dag_lower *lower, nir_scalar scalar)
             const struct agx_apple9_device_load_contract contract = {
                .index_kind = AGX_APPLE9_DEVICE_LOAD_INDEX_RETAINED_GPR,
                .flags = flags,
-               .raw_token = AGX_APPLE9_DEVICE_LOAD_TOKEN_5101,
+               .scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_AUTO,
             };
             const uint32_t base = a9_emit_device_load(
                &lower->program, binding, index, components, u16_vec ? 16 : 32,
                &contract);
-            if (base == AGX_APPLE9_VREG_INVALID ||
-                !agx_apple9_vir_set_device_load_contract(
-                   &lower->program, base, flags,
-                   AGX_APPLE9_SCOREBOARD_SLOT_AUTO)) {
+            if (base == AGX_APPLE9_VREG_INVALID) {
                lower->reason =
                   "could not describe an Apple9 native vector load";
                return AGX_APPLE9_VREG_INVALID;

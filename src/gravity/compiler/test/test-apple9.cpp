@@ -1410,26 +1410,26 @@ TEST(Apple9Packer, ReciprocalPacksHandoffLifetimeAndNativeResultHint)
    }
 }
 
-TEST(Apple9Packer, RawLoadTokensPackIndependentlyOfIndexAndSequenceFlags)
+TEST(Apple9Packer, LoadProducerSlotsPackIndependentlyOfIndexAndSequenceFlags)
 {
    static const struct {
-      uint16_t token;
+      agx_apple9_scoreboard_slot slot;
       uint8_t byte8;
       uint8_t byte9;
    } cases[] = {
-      {AGX_APPLE9_DEVICE_LOAD_TOKEN_5101, 0x51, 0x01},
-      {AGX_APPLE9_DEVICE_LOAD_TOKEN_1100, 0x11, 0x00},
-      {AGX_APPLE9_DEVICE_LOAD_TOKEN_5100, 0x51, 0x00},
-      {AGX_APPLE9_DEVICE_LOAD_TOKEN_9100, 0x91, 0x00},
-      {AGX_APPLE9_DEVICE_LOAD_TOKEN_D100, 0xd1, 0x00},
-      {AGX_APPLE9_DEVICE_LOAD_TOKEN_1101, 0x11, 0x01},
+      {AGX_APPLE9_SCOREBOARD_SLOT_6, 0x51, 0x01},
+      {AGX_APPLE9_SCOREBOARD_SLOT_1, 0x11, 0x00},
+      {AGX_APPLE9_SCOREBOARD_SLOT_2, 0x51, 0x00},
+      {AGX_APPLE9_SCOREBOARD_SLOT_3, 0x91, 0x00},
+      {AGX_APPLE9_SCOREBOARD_SLOT_4, 0xd1, 0x00},
+      {AGX_APPLE9_SCOREBOARD_SLOT_5, 0x11, 0x01},
    };
 
    for (const auto &test : cases) {
       agx_apple9_packed_instruction packed = {};
-      ASSERT_TRUE(agx_apple9_pack_device_load_u32_raw(
+      ASSERT_TRUE(agx_apple9_pack_device_load_u32(
          2, 1, 3, AGX_APPLE9_DEVICE_LOAD_INDEX_RETAINED_GPR,
-         AGX_APPLE9_DEVICE_LOAD_HAS_NEXT, AGX_APPLE9_SCOREBOARD_SLOT_NONE, test.token, &packed));
+         AGX_APPLE9_DEVICE_LOAD_HAS_NEXT, AGX_APPLE9_SCOREBOARD_SLOT_NONE, test.slot, &packed));
       static const uint8_t fixed[] = {
          0x67, 0x00, 0x54, 0x04, 0x03, 0x01, 0x20,
          0x00, 0x00, 0x00, 0x00, 0x40, 0x46, 0x00,
@@ -1442,10 +1442,13 @@ TEST(Apple9Packer, RawLoadTokensPackIndependentlyOfIndexAndSequenceFlags)
    }
 
    agx_apple9_packed_instruction packed = {};
-   EXPECT_FALSE(agx_apple9_pack_device_load_u32_raw(
-      2, AGX_APPLE9_GPR_COUNT, 0, AGX_APPLE9_DEVICE_LOAD_INDEX_RETAINED_GPR, 0, AGX_APPLE9_SCOREBOARD_SLOT_NONE, AGX_APPLE9_DEVICE_LOAD_TOKEN_5101, &packed));
-   EXPECT_FALSE(agx_apple9_pack_device_load_u32_raw(
-      2, 1, 0, AGX_APPLE9_DEVICE_LOAD_INDEX_RETAINED_GPR, 0, AGX_APPLE9_SCOREBOARD_SLOT_NONE, 0x7100,
+   EXPECT_FALSE(agx_apple9_pack_device_load_u32(
+      2, AGX_APPLE9_GPR_COUNT, 0, AGX_APPLE9_DEVICE_LOAD_INDEX_RETAINED_GPR, 0, AGX_APPLE9_SCOREBOARD_SLOT_NONE, AGX_APPLE9_SCOREBOARD_SLOT_6, &packed));
+   EXPECT_FALSE(agx_apple9_pack_device_load_u32(
+      2, 1, 0, AGX_APPLE9_DEVICE_LOAD_INDEX_RETAINED_GPR, 0, AGX_APPLE9_SCOREBOARD_SLOT_NONE, AGX_APPLE9_SCOREBOARD_SLOT_NONE,
+      &packed));
+   EXPECT_FALSE(agx_apple9_pack_device_load_u32(
+      2, 1, 0, AGX_APPLE9_DEVICE_LOAD_INDEX_RETAINED_GPR, 0, AGX_APPLE9_SCOREBOARD_SLOT_NONE, AGX_APPLE9_SCOREBOARD_SLOT_AUTO,
       &packed));
 }
 
@@ -1457,7 +1460,7 @@ TEST(Apple9Vir, DeviceLoadDirectIndexIsAnSsaSource)
    const agx_apple9_device_load_contract contract = {
       .index_kind = AGX_APPLE9_DEVICE_LOAD_INDEX_RETAINED_GPR,
       .flags = 0,
-      .raw_token = AGX_APPLE9_DEVICE_LOAD_TOKEN_5101,
+      .scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_6,
    };
    uint32_t load =
       agx_apple9_vir_emit_device_load(&program, 0, index, &contract);
@@ -1466,8 +1469,8 @@ TEST(Apple9Vir, DeviceLoadDirectIndexIsAnSsaSource)
    EXPECT_EQ(program.instructions[0]->encoding, AGX_APPLE9_ENC_DEVICE_LOAD);
    ASSERT_EQ(program.instructions[0]->nr_srcs, 1u);
    EXPECT_EQ(program.instructions[0]->src[0], index);
-   EXPECT_EQ(program.instructions[0]->device_load_raw_token,
-             AGX_APPLE9_DEVICE_LOAD_TOKEN_5101);
+   EXPECT_EQ(program.instructions[0]->producer_scoreboard_slot,
+             AGX_APPLE9_SCOREBOARD_SLOT_6);
 
    program.instructions[0]->live_after_mask = 1u;
    uint8_t phys[] = {1, 0};
@@ -1497,7 +1500,7 @@ TEST(Apple9Vir, DeviceLoadComputedIndexIsIndependentOfDestination)
    const agx_apple9_device_load_contract contract = {
       .index_kind = AGX_APPLE9_DEVICE_LOAD_INDEX_LAST_USE_GPR,
       .flags = 0,
-      .raw_token = AGX_APPLE9_DEVICE_LOAD_TOKEN_5101,
+      .scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_6,
    };
    uint32_t load =
       agx_apple9_vir_emit_device_load(&program, 0, index, &contract);
@@ -1525,27 +1528,28 @@ TEST(Apple9Vir, DeviceLoadComputedIndexIsIndependentOfDestination)
 
 TEST(Apple9Packer, DeviceLoadInputCompletionIsIndependentOfOutputAndSequence)
 {
-   const uint16_t tokens[] = {0x1100, 0x5100, 0x9100, 0xd100, 0x1101, 0x5101};
+   const uint16_t expected_bytes[] = {0x1100, 0x5100, 0x9100, 0xd100, 0x1101, 0x5101};
    for (unsigned input = 0; input <= 6; ++input) {
       for (unsigned output = 1; output <= 6; ++output) {
          for (bool next : {false, true}) {
             agx_apple9_packed_instruction packed = {};
-            ASSERT_TRUE(agx_apple9_pack_device_load_u32_raw(
+            ASSERT_TRUE(agx_apple9_pack_device_load_u32(
                2, 1, 3, AGX_APPLE9_DEVICE_LOAD_INDEX_RETAINED_GPR,
                next ? AGX_APPLE9_DEVICE_LOAD_HAS_NEXT : 0,
-               (agx_apple9_scoreboard_slot)input, tokens[output - 1], &packed));
+               (agx_apple9_scoreboard_slot)input,
+               (agx_apple9_scoreboard_slot)output, &packed));
             EXPECT_EQ((packed.bytes[1] >> 4) | ((packed.bytes[2] & 3) << 4),
                       input ? 1u << (input - 1) : 0);
             EXPECT_EQ(packed.bytes[2] & 0xfc, next ? 0x54 : 0x44);
-            EXPECT_EQ(packed.bytes[8], tokens[output - 1] >> 8);
-            EXPECT_EQ(packed.bytes[9], tokens[output - 1] & 0xff);
+            EXPECT_EQ(packed.bytes[8], expected_bytes[output - 1] >> 8);
+            EXPECT_EQ(packed.bytes[9], expected_bytes[output - 1] & 0xff);
          }
       }
    }
    agx_apple9_packed_instruction packed = {};
-   EXPECT_FALSE(agx_apple9_pack_device_load_u32_raw(
+   EXPECT_FALSE(agx_apple9_pack_device_load_u32(
       2, 1, 3, AGX_APPLE9_DEVICE_LOAD_INDEX_RETAINED_GPR, 0,
-      AGX_APPLE9_SCOREBOARD_SLOT_AUTO, tokens[0], &packed));
+      AGX_APPLE9_SCOREBOARD_SLOT_AUTO, AGX_APPLE9_SCOREBOARD_SLOT_1, &packed));
 }
 
 TEST(Apple9Packer, NativeVectorMemoryWidthsMatchValidatedEncodings)
@@ -1596,10 +1600,10 @@ TEST(Apple9Packer, NativeVectorMemoryWidthsMatchValidatedEncodings)
    agx_apple9_packed_instruction packed = {};
    for (const auto &test : cases) {
       SCOPED_TRACE(test.components);
-      ASSERT_TRUE(agx_apple9_pack_device_load_vector_u32_raw(
+      ASSERT_TRUE(agx_apple9_pack_device_load_vector_u32(
          test.dst, test.index, 0, test.components,
          AGX_APPLE9_DEVICE_LOAD_INDEX_RETAINED_GPR, test.flags, test.incoming_slot,
-         AGX_APPLE9_DEVICE_LOAD_TOKEN_5101, &packed));
+         AGX_APPLE9_SCOREBOARD_SLOT_6, &packed));
       EXPECT_EQ(memcmp(packed.bytes, test.load, sizeof(test.load)), 0);
 
       ASSERT_TRUE(agx_apple9_pack_device_store_vector_u32(
@@ -1620,10 +1624,10 @@ TEST(Apple9Packer, NarrowScalarMemoryMatchesOwnMslCorpus)
 {
    agx_apple9_packed_instruction packed = {};
 
-   ASSERT_TRUE(agx_apple9_pack_device_load_scalar_raw(
+   ASSERT_TRUE(agx_apple9_pack_device_load_scalar(
       1, 0, 1, 8, AGX_APPLE9_DEVICE_LOAD_INDEX_RETAINED_GPR,
       0, AGX_APPLE9_SCOREBOARD_SLOT_1,
-      AGX_APPLE9_DEVICE_LOAD_TOKEN_5101, &packed));
+      AGX_APPLE9_SCOREBOARD_SLOT_6, &packed));
    static const uint8_t load_u8[] = {
       0x67, 0x10, 0x44, 0x02, 0x01, 0x00, 0x20,
       0x00, 0x61, 0x01, 0x00, 0x40, 0x42, 0x00,
@@ -1631,9 +1635,9 @@ TEST(Apple9Packer, NarrowScalarMemoryMatchesOwnMslCorpus)
    EXPECT_EQ(packed.length, sizeof(load_u8));
    EXPECT_EQ(memcmp(packed.bytes, load_u8, sizeof(load_u8)), 0);
 
-   ASSERT_TRUE(agx_apple9_pack_device_load_scalar_raw(
+   ASSERT_TRUE(agx_apple9_pack_device_load_scalar(
       1, 0, 2, 16, AGX_APPLE9_DEVICE_LOAD_INDEX_RETAINED_GPR,
-      AGX_APPLE9_DEVICE_LOAD_HAS_NEXT, AGX_APPLE9_SCOREBOARD_SLOT_1, AGX_APPLE9_DEVICE_LOAD_TOKEN_5101, &packed));
+      AGX_APPLE9_DEVICE_LOAD_HAS_NEXT, AGX_APPLE9_SCOREBOARD_SLOT_1, AGX_APPLE9_SCOREBOARD_SLOT_6, &packed));
    static const uint8_t load_u16[] = {
       0x67, 0x10, 0x54, 0x02, 0x02, 0x00, 0x20,
       0x00, 0x41, 0x01, 0x00, 0x40, 0x44, 0x00,
@@ -2202,7 +2206,6 @@ TEST(Apple9Packer, PointerLoadsMatchOwnMslEncodings)
          .nr_srcs = 2,
       };
       load.device_load_index_kind = AGX_APPLE9_DEVICE_LOAD_INDEX_NONE;
-      load.device_load_raw_token = AGX_APPLE9_DEVICE_LOAD_TOKEN_5101;
       load.producer_scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_6;
       load.memory_bits = test.bits;
       load.memory_global = true;
@@ -3115,8 +3118,6 @@ TEST(Apple9Vir, ScalarLoadAutoStartsAtSlot6)
       << (reason ? reason : "");
    EXPECT_EQ(program.instructions[0]->producer_scoreboard_slot,
              AGX_APPLE9_SCOREBOARD_SLOT_6);
-   EXPECT_EQ(program.instructions[0]->device_load_raw_token,
-             AGX_APPLE9_DEVICE_LOAD_TOKEN_5101);
    EXPECT_EQ(program.instructions[1]->scoreboard_slot,
              AGX_APPLE9_SCOREBOARD_SLOT_6);
    agx_apple9_vir_finish(&program);
@@ -3327,10 +3328,6 @@ TEST(Apple9Vir, MultiSourcePendingLoadsShareOneSlot)
       << (reason ? reason : "");
    EXPECT_EQ(program.instructions[0]->producer_scoreboard_slot, 6u);
    EXPECT_EQ(program.instructions[1]->producer_scoreboard_slot, 6u);
-   EXPECT_EQ(program.instructions[0]->device_load_raw_token,
-             AGX_APPLE9_DEVICE_LOAD_TOKEN_5101);
-   EXPECT_EQ(program.instructions[1]->device_load_raw_token,
-             AGX_APPLE9_DEVICE_LOAD_TOKEN_5101);
    EXPECT_EQ(program.instructions[2]->scoreboard_slot, 6u);
    agx_apple9_vir_finish(&program);
 }
@@ -3363,7 +3360,7 @@ TEST(Apple9Vir, FirstHandoffRetainsGprForLaterReads)
    agx_apple9_vir_finish(&program);
 }
 
-TEST(Apple9Vir, RawLoadTokenDefinesProducerScoreboardSlot)
+TEST(Apple9Vir, LoadContractDefinesProducerScoreboardSlot)
 {
    agx_apple9_vir_program program;
    agx_apple9_vir_init(&program);
@@ -3372,7 +3369,7 @@ TEST(Apple9Vir, RawLoadTokenDefinesProducerScoreboardSlot)
    const agx_apple9_device_load_contract contract = {
       .index_kind = AGX_APPLE9_DEVICE_LOAD_INDEX_RETAINED_GPR,
       .flags = 0,
-      .raw_token = AGX_APPLE9_DEVICE_LOAD_TOKEN_9100,
+      .scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_3,
    };
    uint32_t load =
       agx_apple9_vir_emit_device_load(&program, 0, index, &contract);
@@ -3384,8 +3381,6 @@ TEST(Apple9Vir, RawLoadTokenDefinesProducerScoreboardSlot)
    const char *reason = nullptr;
    ASSERT_TRUE(agx_apple9_assign_vir_scoreboard_slots(&program, &reason))
       << (reason ? reason : "");
-   EXPECT_EQ(program.instructions[0]->device_load_raw_token,
-             AGX_APPLE9_DEVICE_LOAD_TOKEN_9100);
    EXPECT_EQ(program.instructions[0]->producer_scoreboard_slot,
              AGX_APPLE9_SCOREBOARD_SLOT_3);
    EXPECT_EQ(program.instructions[1]->scoreboard_slot,
@@ -3590,11 +3585,11 @@ TEST(Apple9Vir, VectorStoreDirectlyConsumesItsLoadTuple)
    uint32_t index = agx_apple9_vir_input(&program, 4);
    const agx_apple9_device_load_contract retained = {
       .index_kind = AGX_APPLE9_DEVICE_LOAD_INDEX_RETAINED_GPR,
-      .raw_token = AGX_APPLE9_DEVICE_LOAD_TOKEN_5101,
+      .scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_6,
    };
    const agx_apple9_device_load_contract second = {
       .index_kind = AGX_APPLE9_DEVICE_LOAD_INDEX_RETAINED_GPR,
-      .raw_token = AGX_APPLE9_DEVICE_LOAD_TOKEN_5101,
+      .scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_6,
    };
 
    uint32_t earlier =
@@ -3698,7 +3693,7 @@ TEST(Apple9Vir, ReturningAtomicReusesConsumedPendingInputSlot)
    uint32_t index = agx_apple9_vir_input(&program, 2);
    agx_apple9_device_load_contract contract = {
       .index_kind = AGX_APPLE9_DEVICE_LOAD_INDEX_RETAINED_GPR,
-      .raw_token = AGX_APPLE9_DEVICE_LOAD_TOKEN_5101,
+      .scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_6,
    };
    uint32_t data =
       agx_apple9_vir_emit_device_load(&program, 7, index, &contract);
@@ -3756,7 +3751,7 @@ TEST(Apple9Vir, SixPendingLoadsFeedReturningAtomicsAtFullSlotPressure)
 
    agx_apple9_device_load_contract contract = {
       .index_kind = AGX_APPLE9_DEVICE_LOAD_INDEX_RETAINED_GPR,
-      .raw_token = AGX_APPLE9_DEVICE_LOAD_TOKEN_5101,
+      .scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_6,
    };
    for (unsigned i = 0; i < ARRAY_SIZE(data); ++i) {
       load_instruction[i] = program.instruction_count;
@@ -4300,7 +4295,7 @@ TEST(Apple9Allocator, NativeVectorLoadUsesOneAdjacentTupleAndOneSlot)
    const agx_apple9_device_load_contract contract = {
       .index_kind = AGX_APPLE9_DEVICE_LOAD_INDEX_LAST_USE_GPR,
       .flags = 0,
-      .raw_token = AGX_APPLE9_DEVICE_LOAD_TOKEN_5101,
+      .scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_6,
    };
    uint32_t vector =
       agx_apple9_vir_emit_device_load_vector(&program, 0, index, 4, &contract);
@@ -12484,7 +12479,7 @@ TEST(Apple9Spilling, VectorSpillsPreserveEveryComponent)
          };
          agx_apple9_device_load_contract contract = {
             .index_kind = AGX_APPLE9_DEVICE_LOAD_INDEX_LAST_USE_GPR,
-            .flags = 0, .raw_token = AGX_APPLE9_DEVICE_LOAD_TOKEN_5101,
+            .flags = 0, .scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_6,
          };
          for (unsigned i = 0; i < count; ++i) {
             values[i] = agx_apple9_vir_emit_device_load_vector(
@@ -12599,7 +12594,7 @@ TEST(Apple9Spilling, ReturningAtomicKeepsFrameHeadAndPublishesItsSlot)
       };
       agx_apple9_device_load_contract contract = {
          .index_kind = AGX_APPLE9_DEVICE_LOAD_INDEX_LAST_USE_GPR,
-         .flags = 0, .raw_token = AGX_APPLE9_DEVICE_LOAD_TOKEN_5101,
+         .flags = 0, .scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_6,
       };
       std::vector<uint32_t> values(count);
       for (unsigned i = 0; i < count; ++i) {
@@ -12986,7 +12981,7 @@ TEST(Apple9Allocator, SharedLoadHandoffRetainsValuesAndCompletesVectorSiblings)
             AGX_APPLE9_ENC_MOV_IMM32, nullptr, 0, 0x3f000000);
          agx_apple9_device_load_contract contract = {
             .index_kind = AGX_APPLE9_DEVICE_LOAD_INDEX_LAST_USE_GPR,
-            .flags = 0, .raw_token = AGX_APPLE9_DEVICE_LOAD_TOKEN_5101,
+            .flags = 0, .scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_6,
          };
          auto load = components == 1
             ? agx_apple9_vir_emit_device_load(&p, 0, index, &contract)
@@ -13094,7 +13089,7 @@ protected:
    {
       agx_apple9_device_load_contract c = {
          .index_kind = AGX_APPLE9_DEVICE_LOAD_INDEX_LAST_USE_GPR,
-         .flags = 0, .raw_token = AGX_APPLE9_DEVICE_LOAD_TOKEN_5101,
+         .flags = 0, .scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_6,
       };
       return components == 1
          ? agx_apple9_vir_emit_device_load(&p, binding, index, &c)
@@ -13376,7 +13371,7 @@ TEST(Apple9CompletionArms, IfElseAlternativesShareASlot)
    }
    agx_apple9_device_load_contract contract = {
       .index_kind = AGX_APPLE9_DEVICE_LOAD_INDEX_RETAINED_GPR,
-      .raw_token = AGX_APPLE9_DEVICE_LOAD_TOKEN_5101,
+      .scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_6,
    };
    agx_apple9_block_begin(&p, blocks[0]);
    auto zero = agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_IMM,
@@ -13441,7 +13436,7 @@ TEST(Apple9CompletionArms, ElseAluWriteOverPendingThenLoadWaits)
    }
    agx_apple9_device_load_contract contract = {
       .index_kind = AGX_APPLE9_DEVICE_LOAD_INDEX_RETAINED_GPR,
-      .raw_token = AGX_APPLE9_DEVICE_LOAD_TOKEN_5101,
+      .scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_6,
    };
    agx_apple9_block_begin(&p, blocks[0]);
    auto zero = agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_IMM,
@@ -15136,7 +15131,6 @@ TEST(Apple9Packer, MemoryScaleAndSignedOffsetAreIndependentOfVectorWidth)
          if (store) for (unsigned s = 0; s <= components; ++s) I.src[s] = s;
          else I.src[0] = 4;
          I.producer_scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_6;
-         I.device_load_raw_token = AGX_APPLE9_DEVICE_LOAD_TOKEN_5101;
          I.device_load_index_kind = AGX_APPLE9_DEVICE_LOAD_INDEX_RETAINED_GPR;
          const uint8_t phys[] = {60, 61, 62, 63, 64};
          agx_apple9_packed_instruction packed; const char *reason = nullptr;
@@ -19574,7 +19568,7 @@ TEST(Apple9Vir, MmaSharedRaForcedSpill)
    agx_apple9_device_load_contract contract = {
       .index_kind = AGX_APPLE9_DEVICE_LOAD_INDEX_RETAINED_GPR,
       .flags = 0,
-      .raw_token = AGX_APPLE9_DEVICE_LOAD_TOKEN_1100,
+      .scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_1,
    };
    uint32_t live[100];
    for (unsigned i = 0; i < ARRAY_SIZE(live); ++i) {
@@ -19677,7 +19671,6 @@ TEST(Apple9Compiler, MemoryCoherentDeviceBits)
             ? AGX_APPLE9_DEVICE_LOAD_INDEX_NONE
             : AGX_APPLE9_DEVICE_LOAD_INDEX_RETAINED_GPR;
          ins.producer_scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_1;
-         ins.device_load_raw_token = AGX_APPLE9_DEVICE_LOAD_TOKEN_1100;
 
          agx_apple9_packed_instruction norm = {}, coh = {};
          ASSERT_TRUE(agx_apple9_pack_vir_instruction(&ins, phys, &norm, &reason))
@@ -19709,7 +19702,6 @@ TEST(Apple9Compiler, MemoryCoherentDeviceBits)
       ins.src[0] = 4;
       ins.device_load_index_kind = AGX_APPLE9_DEVICE_LOAD_INDEX_RETAINED_GPR;
       ins.producer_scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_1;
-      ins.device_load_raw_token = AGX_APPLE9_DEVICE_LOAD_TOKEN_1100;
       ins.memory_coherent = true;
       agx_apple9_packed_instruction packed = {};
       ASSERT_TRUE(agx_apple9_pack_vir_instruction(&ins, phys, &packed, &reason));

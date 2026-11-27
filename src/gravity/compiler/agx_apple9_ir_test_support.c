@@ -1837,7 +1837,8 @@ agx_apple9_assign_vir_scoreboard_slots(struct agx_apple9_vir_program *program,
             }
 
             producer->producer_scoreboard_assigned = automatic;
-            if (automatic && (producer->op == AGX_APPLE9_VIR_TILE_LOAD ||
+            if (automatic && (is_load ||
+                              producer->op == AGX_APPLE9_VIR_TILE_LOAD ||
                               producer->op == AGX_APPLE9_VIR_ITER_FLAT ||
                               producer->op == AGX_APPLE9_VIR_SPILL_LOAD ||
                               producer->op == AGX_APPLE9_VIR_SPILL_STORE ||
@@ -1846,15 +1847,6 @@ agx_apple9_assign_vir_scoreboard_slots(struct agx_apple9_vir_program *program,
                               producer->op == AGX_APPLE9_VIR_SHARED_ATOMIC ||
                               producer->op == AGX_APPLE9_VIR_GET_SR)) {
                producer->producer_scoreboard_slot = slot;
-            } else if (automatic && is_load) {
-               uint16_t token;
-               if (!agx_apple9_scalar_load_token_for_slot(slot, &token)) {
-                  if (reason != NULL)
-                     *reason = "Apple9 scalar-load slot has no producer tag";
-                  goto fail;
-               }
-               producer->producer_scoreboard_slot = slot;
-               producer->device_load_raw_token = token;
             } else if (automatic) {
                producer->producer_scoreboard_slot = slot;
                assert(i + 1 < program->instruction_count);
@@ -2431,13 +2423,14 @@ agx_apple9_pack_mov(unsigned dst, unsigned src,
 }
 
 bool
-agx_apple9_pack_device_load_u32_raw(
+agx_apple9_pack_device_load_u32(
    unsigned dst, unsigned index, unsigned binding,
    enum agx_apple9_device_load_index_kind index_kind, uint8_t flags,
-   enum agx_apple9_scoreboard_slot incoming_slot, uint16_t raw_token,
+   enum agx_apple9_scoreboard_slot incoming_slot,
+   enum agx_apple9_scoreboard_slot producer_slot,
    struct agx_apple9_packed_instruction *packed)
 {
-   return agx_apple9_pack_device_load_scalar_raw(
+   return agx_apple9_pack_device_load_scalar(
       dst, index, binding, 32, index_kind, flags, incoming_slot,
-      raw_token, packed);
+      producer_slot, packed);
 }

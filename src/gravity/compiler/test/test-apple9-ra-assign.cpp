@@ -680,7 +680,7 @@ TEST_F(Apple9RaAssignTest, AlignedTuplesCollectSplitReuseCacheAndRetainMask)
    agx_apple9_device_load_contract contract = {
       .index_kind = AGX_APPLE9_DEVICE_LOAD_INDEX_RETAINED_GPR,
       .flags = 0,
-      .raw_token = AGX_APPLE9_DEVICE_LOAD_TOKEN_1100,
+      .scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_1,
    };
    uint32_t v4 = agx_apple9_vir_emit_device_load_vector(&p, 0, idx, 4, &contract);
    ASSERT_NE(v4, AGX_APPLE9_VREG_INVALID);
@@ -1258,7 +1258,7 @@ TEST_F(Apple9RaAssignTest, ForceSpillWithLatencyScheduleAndCosting)
    agx_apple9_device_load_contract contract = {
       .index_kind = AGX_APPLE9_DEVICE_LOAD_INDEX_RETAINED_GPR,
       .flags = 0,
-      .raw_token = AGX_APPLE9_DEVICE_LOAD_TOKEN_1100,
+      .scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_1,
    };
 
    std::vector<uint32_t> loads;
@@ -1398,7 +1398,7 @@ TEST_F(Apple9RaAssignTest, MmaForcedSpillAndPacking)
    agx_apple9_device_load_contract contract = {
       .index_kind = AGX_APPLE9_DEVICE_LOAD_INDEX_RETAINED_GPR,
       .flags = 0,
-      .raw_token = AGX_APPLE9_DEVICE_LOAD_TOKEN_1100,
+      .scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_1,
    };
    uint32_t live[94];
    for (unsigned i = 0; i < ARRAY_SIZE(live); ++i) {
@@ -1541,7 +1541,7 @@ TEST_F(Apple9RaAssignTest, MultiwordSpilledTupleAcrossDiamondValidatesAllLanes)
    agx_apple9_device_load_contract contract = {
       .index_kind = AGX_APPLE9_DEVICE_LOAD_INDEX_RETAINED_GPR,
       .flags = 0,
-      .raw_token = AGX_APPLE9_DEVICE_LOAD_TOKEN_1100,
+      .scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_1,
    };
 
    agx_apple9_block_begin(&p, b0);
@@ -1616,7 +1616,7 @@ TEST_F(Apple9RaAssignTest, IandnPendingSrc1NeverCommutesInPhysicalScoreboard)
    agx_apple9_device_load_contract contract = {
       .index_kind = AGX_APPLE9_DEVICE_LOAD_INDEX_RETAINED_GPR,
       .flags = 0,
-      .raw_token = AGX_APPLE9_DEVICE_LOAD_TOKEN_1100,
+      .scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_1,
    };
    uint32_t a = emit_imm(0x0f0f);
    uint32_t idx = emit_imm(0);
@@ -1849,7 +1849,7 @@ TEST_F(Apple9RaAssignTest, SplitVec4LoadDoesNotInflateAsyncDeadLaneBoundPast18)
       hold.push_back(agx_apple9_vir_emit_entry_reg(&p, i + 1));
 
    agx_apple9_device_load_contract contract = {
-      .raw_token = AGX_APPLE9_DEVICE_LOAD_TOKEN_1100,
+      .scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_1,
    };
    uint32_t ld1 = agx_apple9_vir_emit_device_load_vector(&p, 0, idx, 4, &contract);
    ASSERT_NE(ld1, AGX_APPLE9_VREG_INVALID);

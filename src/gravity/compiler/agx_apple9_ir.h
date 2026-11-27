@@ -481,21 +481,10 @@ enum agx_apple9_device_load_index_kind {
    AGX_APPLE9_DEVICE_LOAD_INDEX_NONE,
 };
 
-/* Human-order names for the two raw bytes at instruction offsets 8 and 9.
- * For example, 0x5101 is serialized as 51:01, independent of host endian. */
-enum agx_apple9_device_load_raw_token {
-   AGX_APPLE9_DEVICE_LOAD_TOKEN_1100 = 0x1100,
-   AGX_APPLE9_DEVICE_LOAD_TOKEN_5100 = 0x5100,
-   AGX_APPLE9_DEVICE_LOAD_TOKEN_9100 = 0x9100,
-   AGX_APPLE9_DEVICE_LOAD_TOKEN_D100 = 0xd100,
-   AGX_APPLE9_DEVICE_LOAD_TOKEN_1101 = 0x1101,
-   AGX_APPLE9_DEVICE_LOAD_TOKEN_5101 = 0x5101,
-};
-
 struct agx_apple9_device_load_contract {
    enum agx_apple9_device_load_index_kind index_kind;
    uint8_t flags;
-   uint16_t raw_token;
+   enum agx_apple9_scoreboard_slot scoreboard_slot;
 };
 
 struct agx_apple9_block;
@@ -653,10 +642,6 @@ struct agx_apple9_vir_instr {
     * tags. */
    uint8_t device_load_flags;
    enum agx_apple9_device_load_index_kind device_load_index_kind;
-
-   /* Raw scalar-load instruction bytes 8:9.  These encode the producer's
-    * scoreboard slot. */
-   uint16_t device_load_raw_token;
 
    /* Bit s is set when src[s] has another consumer after this instruction. */
    uint16_t live_after_mask;
@@ -1345,9 +1330,6 @@ bool agx_apple9_vir_set_device_atomic_address(
 bool agx_apple9_vir_set_device_load_contract(
    struct agx_apple9_vir_program *program, uint32_t value, uint8_t flags,
    enum agx_apple9_scoreboard_slot scoreboard_slot);
-bool agx_apple9_vir_set_device_load_raw_contract(
-   struct agx_apple9_vir_program *program, uint32_t value, uint8_t flags,
-   uint16_t raw_token);
 #ifdef APPLE9_RA_VALIDATE
 bool agx_apple9_vir_set_device_load_index_kind(
    struct agx_apple9_vir_program *program, uint32_t value,
@@ -1431,10 +1413,11 @@ bool agx_apple9_pack_mov_imm32(unsigned dst, uint32_t value,
 #ifdef APPLE9_RA_VALIDATE
 bool agx_apple9_pack_mov(unsigned dst, unsigned src,
                          struct agx_apple9_packed_instruction *packed);
-bool agx_apple9_pack_device_load_u32_raw(
+bool agx_apple9_pack_device_load_u32(
    unsigned dst, unsigned index, unsigned binding,
    enum agx_apple9_device_load_index_kind index_kind, uint8_t flags,
-   enum agx_apple9_scoreboard_slot incoming_slot, uint16_t raw_token,
+   enum agx_apple9_scoreboard_slot incoming_slot,
+   enum agx_apple9_scoreboard_slot producer_slot,
    struct agx_apple9_packed_instruction *packed);
 #endif
 
@@ -1444,20 +1427,23 @@ bool agx_apple9_pack_device_load_u32_raw(
  * at data and allocates no scoreboard slot of its own.  Device-store
  * access_desc bit 0 is the index last-use control: clear retains the index
  * GPR and set releases it after the address read. */
-bool agx_apple9_pack_device_load_vector_u32_raw(
+bool agx_apple9_pack_device_load_vector_u32(
    unsigned dst, unsigned index, unsigned binding, unsigned components,
    enum agx_apple9_device_load_index_kind index_kind, uint8_t flags,
-   enum agx_apple9_scoreboard_slot incoming_slot, uint16_t raw_token,
+   enum agx_apple9_scoreboard_slot incoming_slot,
+   enum agx_apple9_scoreboard_slot producer_slot,
    struct agx_apple9_packed_instruction *packed);
-bool agx_apple9_pack_device_load_vector_u16_raw(
+bool agx_apple9_pack_device_load_vector_u16(
    unsigned dst, unsigned index, unsigned binding, unsigned components,
    enum agx_apple9_device_load_index_kind index_kind, uint8_t flags,
-   enum agx_apple9_scoreboard_slot incoming_slot, uint16_t raw_token,
+   enum agx_apple9_scoreboard_slot incoming_slot,
+   enum agx_apple9_scoreboard_slot producer_slot,
    struct agx_apple9_packed_instruction *packed);
-bool agx_apple9_pack_device_load_scalar_raw(
+bool agx_apple9_pack_device_load_scalar(
    unsigned dst, unsigned index, unsigned binding, unsigned bits,
    enum agx_apple9_device_load_index_kind index_kind, uint8_t flags,
-   enum agx_apple9_scoreboard_slot incoming_slot, uint16_t raw_token,
+   enum agx_apple9_scoreboard_slot incoming_slot,
+   enum agx_apple9_scoreboard_slot producer_slot,
    struct agx_apple9_packed_instruction *packed);
 bool agx_apple9_pack_device_store_scalar(
    unsigned data, unsigned index, unsigned binding, unsigned bits,

@@ -100,7 +100,7 @@ TEST(Apple9SharedRa, LoadWaitFoldsIntoConsumerAfterIndependentArithmetic)
    const agx_apple9_device_load_contract contract = {
       .index_kind = AGX_APPLE9_DEVICE_LOAD_INDEX_RETAINED_GPR,
       .flags = 0,
-      .raw_token = AGX_APPLE9_DEVICE_LOAD_TOKEN_5101,
+      .scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_6,
    };
    auto loaded = agx_apple9_vir_emit_device_load(&p, 1, index, &contract);
    auto constant = agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_IMM,
@@ -459,7 +459,7 @@ TEST(Apple9SharedRa, SubgroupMaxWaitsForInputAndPreservesSource)
    const agx_apple9_device_load_contract contract = {
       .index_kind = AGX_APPLE9_DEVICE_LOAD_INDEX_RETAINED_GPR,
       .flags = 0,
-      .raw_token = AGX_APPLE9_DEVICE_LOAD_TOKEN_5101,
+      .scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_6,
    };
    auto loaded = agx_apple9_vir_emit_device_load(&p, 1, index, &contract);
    auto maximum = agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_SUBGROUP_REDUCE,
@@ -945,7 +945,7 @@ TEST(Apple9SharedRa, TypedSharedPrivateDeviceU16AndAsyncGetSrAllocateAndPack)
    agx_apple9_device_load_contract contract = {
       .index_kind = AGX_APPLE9_DEVICE_LOAD_INDEX_RETAINED_GPR,
       .flags = AGX_APPLE9_DEVICE_LOAD_HAS_NEXT,
-      .raw_token = AGX_APPLE9_DEVICE_LOAD_TOKEN_1100,
+      .scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_1,
    };
    uint32_t d16x2 = a9_emit_device_load(&p, 1, idx, 2, 16, &contract);
    uint32_t d16x4 = a9_emit_device_load(&p, 1, idx, 4, 16, &contract);
@@ -998,7 +998,7 @@ TEST(Apple9SharedRa, SubgroupAluUnlocksAndCompactImageStoreAllocateAndPack)
    agx_apple9_device_load_contract contract = {
       .index_kind = AGX_APPLE9_DEVICE_LOAD_INDEX_RETAINED_GPR,
       .flags = AGX_APPLE9_DEVICE_LOAD_HAS_NEXT,
-      .raw_token = AGX_APPLE9_DEVICE_LOAD_TOKEN_1100,
+      .scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_1,
    };
    uint32_t a = agx_apple9_vir_emit_device_load(&p, 1, zero, &contract);
    uint32_t b = agx_apple9_vir_emit_device_load(&p, 2, zero, &contract);
@@ -1211,7 +1211,7 @@ TEST(Apple9SharedRa, ImageFenceCfgFixpointAndReusedDeviceLoadWait)
    agx_apple9_device_load_contract contract = {
       .index_kind = AGX_APPLE9_DEVICE_LOAD_INDEX_RETAINED_GPR,
       .flags = AGX_APPLE9_DEVICE_LOAD_HAS_NEXT,
-      .raw_token = AGX_APPLE9_DEVICE_LOAD_TOKEN_1100,
+      .scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_1,
    };
    /* Fill the 5 non-img_slot scoreboard slots with non-sharing device atomics,
     * then issue a DEVICE_LOAD which must evict IMAGE_STORE's slot (slot 2). */
@@ -1293,7 +1293,7 @@ TEST(Apple9SharedRa, CrossDomainAcquireBarrierDeviceAndShared)
       agx_apple9_device_load_contract contract = {
          .index_kind = AGX_APPLE9_DEVICE_LOAD_INDEX_RETAINED_GPR,
          .flags = AGX_APPLE9_DEVICE_LOAD_HAS_NEXT,
-         .raw_token = AGX_APPLE9_DEVICE_LOAD_TOKEN_1100,
+         .scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_1,
       };
       uint32_t first, second;
       if (dir == 0) {

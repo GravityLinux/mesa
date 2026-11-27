@@ -985,63 +985,10 @@ agx_apple9_vir_input(struct agx_apple9_vir_program *program, unsigned phys)
 }
 
 static bool
-apple9_device_load_raw_token_valid(uint16_t raw_token)
+apple9_device_load_slot_valid(enum agx_apple9_scoreboard_slot slot)
 {
-   switch (raw_token) {
-   case AGX_APPLE9_DEVICE_LOAD_TOKEN_1100:
-   case AGX_APPLE9_DEVICE_LOAD_TOKEN_5100:
-   case AGX_APPLE9_DEVICE_LOAD_TOKEN_9100:
-   case AGX_APPLE9_DEVICE_LOAD_TOKEN_D100:
-   case AGX_APPLE9_DEVICE_LOAD_TOKEN_1101:
-   case AGX_APPLE9_DEVICE_LOAD_TOKEN_5101:
-      return true;
-   default:
-      return false;
-   }
-}
-
-bool
-agx_apple9_scalar_load_token_for_slot(enum agx_apple9_scoreboard_slot slot,
-                                  uint16_t *raw_token)
-{
-   switch (slot) {
-   case AGX_APPLE9_SCOREBOARD_SLOT_1:
-      *raw_token = AGX_APPLE9_DEVICE_LOAD_TOKEN_1100;
-      return true;
-   case AGX_APPLE9_SCOREBOARD_SLOT_2:
-      *raw_token = AGX_APPLE9_DEVICE_LOAD_TOKEN_5100;
-      return true;
-   case AGX_APPLE9_SCOREBOARD_SLOT_3:
-      *raw_token = AGX_APPLE9_DEVICE_LOAD_TOKEN_9100;
-      return true;
-   case AGX_APPLE9_SCOREBOARD_SLOT_4:
-      *raw_token = AGX_APPLE9_DEVICE_LOAD_TOKEN_D100;
-      return true;
-   case AGX_APPLE9_SCOREBOARD_SLOT_5:
-      *raw_token = AGX_APPLE9_DEVICE_LOAD_TOKEN_1101;
-      return true;
-   case AGX_APPLE9_SCOREBOARD_SLOT_6:
-      *raw_token = AGX_APPLE9_DEVICE_LOAD_TOKEN_5101;
-      return true;
-   default:
-      return false;
-   }
-}
-
-static bool
-apple9_scalar_load_slot_for_token(uint16_t raw_token, uint8_t *slot)
-{
-   for (unsigned candidate = AGX_APPLE9_SCOREBOARD_SLOT_1;
-        candidate <= AGX_APPLE9_SCOREBOARD_SLOT_6; ++candidate) {
-      uint16_t token;
-      if (agx_apple9_scalar_load_token_for_slot(candidate, &token) &&
-          token == raw_token) {
-         *slot = candidate;
-         return true;
-      }
-   }
-
-   return false;
+   return slot >= AGX_APPLE9_SCOREBOARD_SLOT_1 &&
+          slot <= AGX_APPLE9_SCOREBOARD_SLOT_6;
 }
 
 uint32_t
@@ -1052,7 +999,8 @@ a9_emit_device_load(struct agx_apple9_vir_program *program, unsigned binding,
    if (program == NULL || contract == NULL || binding > UINT8_MAX ||
        index >= program->value_count ||
        (contract->flags & ~AGX_APPLE9_DEVICE_LOAD_HAS_NEXT) ||
-       !apple9_device_load_raw_token_valid(contract->raw_token))
+       (!apple9_device_load_slot_valid(contract->scoreboard_slot) &&
+        contract->scoreboard_slot != AGX_APPLE9_SCOREBOARD_SLOT_AUTO))
       return AGX_APPLE9_VREG_INVALID;
 
    if (contract->index_kind != AGX_APPLE9_DEVICE_LOAD_INDEX_RETAINED_GPR &&
@@ -1061,10 +1009,6 @@ a9_emit_device_load(struct agx_apple9_vir_program *program, unsigned binding,
 
    if (!((bits == 32 && components >= 1 && components <= 4) ||
          (bits == 16 && (components == 2 || components == 4))))
-      return AGX_APPLE9_VREG_INVALID;
-
-   uint8_t slot = 0;
-   if (!apple9_scalar_load_slot_for_token(contract->raw_token, &slot))
       return AGX_APPLE9_VREG_INVALID;
 
    const unsigned gprs = bits == 16 ? components / 2 : components;
@@ -1076,8 +1020,7 @@ a9_emit_device_load(struct agx_apple9_vir_program *program, unsigned binding,
 
    ins->device_load_flags = contract->flags;
    ins->device_load_index_kind = contract->index_kind;
-   ins->device_load_raw_token = contract->raw_token;
-   ins->producer_scoreboard_slot = slot;
+   ins->producer_scoreboard_slot = contract->scoreboard_slot;
    if (bits == 16) {
       ins->memory_bits = 16;
       ins->memory_components = components;
@@ -1927,46 +1870,9 @@ agx_apple9_vir_set_device_load_contract(
    struct agx_apple9_vir_program *program, uint32_t value, uint8_t flags,
    enum agx_apple9_scoreboard_slot scoreboard_slot)
 {
-   if (scoreboard_slot == AGX_APPLE9_SCOREBOARD_SLOT_AUTO) {
-      if (flags & ~AGX_APPLE9_DEVICE_LOAD_HAS_NEXT)
-         return false;
-
-      for (struct agx_apple9_block *blk = program->last_block; blk; blk = blk->prev) {
-         for (struct agx_apple9_vir_instr *instruction =
-                 agx_apple9_block_last_instr(blk);
-              instruction; instruction = agx_apple9_instr_prev(instruction)) {
-            if (instruction->dest != value)
-               continue;
-            if (instruction->op != AGX_APPLE9_VIR_DEVICE_LOAD)
-               return false;
-
-            instruction->device_load_flags = flags;
-            instruction->device_load_raw_token = 0;
-            instruction->producer_scoreboard_slot =
-               AGX_APPLE9_SCOREBOARD_SLOT_AUTO;
-            return true;
-         }
-      }
-
-      return false;
-   }
-
-   uint16_t raw_token;
-   if (!agx_apple9_scalar_load_token_for_slot(scoreboard_slot, &raw_token))
-      return false;
-
-   return agx_apple9_vir_set_device_load_raw_contract(program, value, flags,
-                                                      raw_token);
-}
-
-bool
-agx_apple9_vir_set_device_load_raw_contract(
-   struct agx_apple9_vir_program *program, uint32_t value, uint8_t flags,
-   uint16_t raw_token)
-{
-   uint8_t scoreboard_slot;
    if ((flags & ~AGX_APPLE9_DEVICE_LOAD_HAS_NEXT) ||
-       !apple9_scalar_load_slot_for_token(raw_token, &scoreboard_slot))
+       (!apple9_device_load_slot_valid(scoreboard_slot) &&
+        scoreboard_slot != AGX_APPLE9_SCOREBOARD_SLOT_AUTO))
       return false;
 
    for (struct agx_apple9_block *blk = program->last_block; blk; blk = blk->prev) {
@@ -1979,7 +1885,6 @@ agx_apple9_vir_set_device_load_raw_contract(
             return false;
 
          instruction->device_load_flags = flags;
-         instruction->device_load_raw_token = raw_token;
          instruction->producer_scoreboard_slot = scoreboard_slot;
          return true;
       }
@@ -3618,40 +3523,19 @@ agx_apple9_pack_mov_imm32(unsigned dst, uint32_t value,
    return true;
 }
 
-bool
-agx_apple9_pack_device_load_scalar_raw(
-   unsigned dst, unsigned index, unsigned binding, unsigned bits,
+static bool
+apple9_pack_device_load_encoded(
+   unsigned dst, unsigned index, unsigned binding, unsigned gprs,
    enum agx_apple9_device_load_index_kind index_kind, uint8_t flags,
-   enum agx_apple9_scoreboard_slot incoming_slot, uint16_t raw_token,
+   enum agx_apple9_scoreboard_slot incoming_slot,
+   enum agx_apple9_scoreboard_slot producer_slot, uint8_t fmt, uint8_t tail,
    struct agx_apple9_packed_instruction *packed)
 {
-   if (bits != 8 && bits != 16 && bits != 32)
-      return false;
-   if (!agx_apple9_pack_device_load_vector_u32_raw(
-          dst, index, binding, 1, index_kind, flags, incoming_slot,
-          raw_token, packed))
-      return false;
-
-   static const uint8_t format[] = {0x21, 0x01, 0x11};
-   static const uint8_t tail[] = {0x42, 0x44, 0x46};
-   const unsigned size = bits == 8 ? 0 : bits == 16 ? 1 : 2;
-   packed->bytes[8] = (packed->bytes[8] & 0xc0) | format[size];
-   packed->bytes[12] = tail[size];
-   return true;
-}
-
-bool
-agx_apple9_pack_device_load_vector_u32_raw(
-   unsigned dst, unsigned index, unsigned binding, unsigned components,
-   enum agx_apple9_device_load_index_kind index_kind, uint8_t flags,
-   enum agx_apple9_scoreboard_slot incoming_slot, uint16_t raw_token,
-   struct agx_apple9_packed_instruction *packed)
-{
-   if (components < 1 || components > 4 ||
-       dst >= AGX_APPLE9_GPR_COUNT || dst > AGX_APPLE9_GPR_COUNT - components ||
+   if (gprs < 1 || gprs > 4 ||
+       dst >= AGX_APPLE9_GPR_COUNT || dst > AGX_APPLE9_GPR_COUNT - gprs ||
        binding > UINT8_MAX ||
        (flags & ~AGX_APPLE9_DEVICE_LOAD_HAS_NEXT) ||
-       !apple9_device_load_raw_token_valid(raw_token))
+       !apple9_device_load_slot_valid(producer_slot))
       return false;
 
    uint8_t encoded_index;
@@ -3673,14 +3557,11 @@ agx_apple9_pack_device_load_vector_u32_raw(
       return false;
    }
 
-   static const uint8_t width_token_bits[] = {0x00, 0x08, 0x0c, 0x06};
-   static const uint8_t width_tail[] = {0x46, 0x48, 0x40, 0x40};
    uint8_t bytes[14];
-   a9_encode_device_load_raw(
+   a9_encode_device_load(
       bytes, !!(flags & AGX_APPLE9_DEVICE_LOAD_HAS_NEXT), dst, binding,
       encoded_index, index_kind != AGX_APPLE9_DEVICE_LOAD_INDEX_NONE,
-      (raw_token >> 8) | width_token_bits[components - 1], raw_token & 0xff,
-      width_tail[components - 1]);
+      fmt, producer_slot - AGX_APPLE9_SCOREBOARD_SLOT_1, tail);
    if (!apple9_pack_dependency(bytes, sizeof(bytes),
                                AGX_APPLE9_DEPENDENCY_MASK_12_17, incoming_slot))
       return false;
@@ -3689,22 +3570,58 @@ agx_apple9_pack_device_load_vector_u32_raw(
 }
 
 bool
-agx_apple9_pack_device_load_vector_u16_raw(
+agx_apple9_pack_device_load_scalar(
+   unsigned dst, unsigned index, unsigned binding, unsigned bits,
+   enum agx_apple9_device_load_index_kind index_kind, uint8_t flags,
+   enum agx_apple9_scoreboard_slot incoming_slot,
+   enum agx_apple9_scoreboard_slot producer_slot,
+   struct agx_apple9_packed_instruction *packed)
+{
+   if (bits != 8 && bits != 16 && bits != 32)
+      return false;
+
+   static const uint8_t format[] = {0x21, 0x01, 0x11};
+   static const uint8_t tail[] = {0x42, 0x44, 0x46};
+   const unsigned size = bits == 8 ? 0 : bits == 16 ? 1 : 2;
+   return apple9_pack_device_load_encoded(
+      dst, index, binding, 1, index_kind, flags, incoming_slot, producer_slot,
+      format[size], tail[size], packed);
+}
+
+bool
+agx_apple9_pack_device_load_vector_u32(
    unsigned dst, unsigned index, unsigned binding, unsigned components,
    enum agx_apple9_device_load_index_kind index_kind, uint8_t flags,
-   enum agx_apple9_scoreboard_slot incoming_slot, uint16_t raw_token,
+   enum agx_apple9_scoreboard_slot incoming_slot,
+   enum agx_apple9_scoreboard_slot producer_slot,
+   struct agx_apple9_packed_instruction *packed)
+{
+   if (components < 1 || components > 4)
+      return false;
+
+   static const uint8_t width_fmt[] = {0x11, 0x19, 0x1d, 0x17};
+   static const uint8_t width_tail[] = {0x46, 0x48, 0x40, 0x40};
+   return apple9_pack_device_load_encoded(
+      dst, index, binding, components, index_kind, flags, incoming_slot,
+      producer_slot, width_fmt[components - 1], width_tail[components - 1],
+      packed);
+}
+
+bool
+agx_apple9_pack_device_load_vector_u16(
+   unsigned dst, unsigned index, unsigned binding, unsigned components,
+   enum agx_apple9_device_load_index_kind index_kind, uint8_t flags,
+   enum agx_apple9_scoreboard_slot incoming_slot,
+   enum agx_apple9_scoreboard_slot producer_slot,
    struct agx_apple9_packed_instruction *packed)
 {
    if (components != 2 && components != 4)
       return false;
-   if (!agx_apple9_pack_device_load_vector_u32_raw(
-          dst, index, binding, components / 2, index_kind, flags, incoming_slot,
-          raw_token, packed))
-      return false;
-   packed->bytes[8] =
-      (packed->bytes[8] & 0xc0) | (components == 4 ? 0x07 : 0x09);
-   packed->bytes[12] = components == 4 ? 0x48 : 0x46;
-   return true;
+
+   return apple9_pack_device_load_encoded(
+      dst, index, binding, components / 2, index_kind, flags, incoming_slot,
+      producer_slot, components == 4 ? 0x07 : 0x09,
+      components == 4 ? 0x48 : 0x46, packed);
 }
 
 bool
@@ -5271,17 +5188,8 @@ pack_vir_instruction_body(const struct agx_apple9_vir_instr *instruction,
    case AGX_APPLE9_VIR_DEVICE_LOAD: {
       const unsigned components =
          instruction->dest_components ? instruction->dest_components : 1;
-      uint16_t expected_token;
       if (instruction->immediate > UINT8_MAX ||
-          !apple9_device_load_raw_token_valid(
-             instruction->device_load_raw_token) ||
-          instruction->producer_scoreboard_slot <
-             AGX_APPLE9_SCOREBOARD_SLOT_1 ||
-          instruction->producer_scoreboard_slot >
-             AGX_APPLE9_SCOREBOARD_SLOT_6 ||
-          !agx_apple9_scalar_load_token_for_slot(
-             instruction->producer_scoreboard_slot, &expected_token) ||
-          instruction->device_load_raw_token != expected_token)
+          !apple9_device_load_slot_valid(instruction->producer_scoreboard_slot))
          break;
 
       const bool pointer =
@@ -5303,7 +5211,7 @@ pack_vir_instruction_body(const struct agx_apple9_vir_instr *instruction,
          break;
       unsigned index = pointer ? 0 : phys[instruction->src[0]];
 
-      /* The raw packer takes an explicit lifetime assertion for byte-oracle
+      /* The direct packer takes an explicit lifetime assertion for byte-oracle
        * tests. VIR code derives it from SSA liveness. */
       enum agx_apple9_device_load_index_kind index_lifetime =
          pointer ? AGX_APPLE9_DEVICE_LOAD_INDEX_NONE
@@ -5319,24 +5227,24 @@ pack_vir_instruction_body(const struct agx_apple9_vir_instr *instruction,
       bool ok;
       if (memory_bits == 16 && (mem_components == 2 || mem_components == 4))
          ok = components == mem_components / 2 &&
-              agx_apple9_pack_device_load_vector_u16_raw(
+              agx_apple9_pack_device_load_vector_u16(
                  phys[instruction->dest], index, instruction->immediate,
                  mem_components, index_lifetime, instruction->device_load_flags,
                  AGX_APPLE9_SCOREBOARD_SLOT_NONE,
-                 instruction->device_load_raw_token, packed);
+                 instruction->producer_scoreboard_slot, packed);
       else if (components == 1)
-         ok = agx_apple9_pack_device_load_scalar_raw(
+         ok = agx_apple9_pack_device_load_scalar(
             phys[instruction->dest], index, instruction->immediate, memory_bits,
             index_lifetime, instruction->device_load_flags,
             AGX_APPLE9_SCOREBOARD_SLOT_NONE,
-            instruction->device_load_raw_token, packed);
+            instruction->producer_scoreboard_slot, packed);
       else
          ok = memory_bits == 32 &&
-              agx_apple9_pack_device_load_vector_u32_raw(
+              agx_apple9_pack_device_load_vector_u32(
                  phys[instruction->dest], index, instruction->immediate,
                  components, index_lifetime, instruction->device_load_flags,
                  AGX_APPLE9_SCOREBOARD_SLOT_NONE,
-                 instruction->device_load_raw_token, packed);
+                 instruction->producer_scoreboard_slot, packed);
       if (!ok)
          return false;
       if (pointer) {

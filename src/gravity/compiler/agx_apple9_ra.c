@@ -1254,14 +1254,6 @@ agx_apple9_schedule_physical(struct agx_apple9_vir_program *program,
                                apple9_conflicting_slots(&state, reservations)))
                goto cleanup;
             ins.producer_scoreboard_slot = slot;
-            if (ins.op == AGX_APPLE9_VIR_DEVICE_LOAD) {
-               const uint16_t tokens[] = {
-                  AGX_APPLE9_DEVICE_LOAD_TOKEN_1100, AGX_APPLE9_DEVICE_LOAD_TOKEN_5100,
-                  AGX_APPLE9_DEVICE_LOAD_TOKEN_9100, AGX_APPLE9_DEVICE_LOAD_TOKEN_D100,
-                  AGX_APPLE9_DEVICE_LOAD_TOKEN_1101, AGX_APPLE9_DEVICE_LOAD_TOKEN_5101,
-               };
-               ins.device_load_raw_token = tokens[slot - 1];
-            }
             if (joined) {
                struct apple9_pending *p = &pending[slot];
                p->issue_id[p->count] = i;

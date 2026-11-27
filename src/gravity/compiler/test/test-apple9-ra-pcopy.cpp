@@ -1246,7 +1246,7 @@ TEST_F(Apple9RaPcopyTest, ValidatePostRaCatchesClobberAndReuseKilledAndTuple)
       agx_apple9_device_load_contract contract = {
          .index_kind = AGX_APPLE9_DEVICE_LOAD_INDEX_LAST_USE_GPR,
          .flags = 0,
-         .raw_token = AGX_APPLE9_DEVICE_LOAD_TOKEN_1100,
+         .scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_1,
       };
       uint32_t vec = agx_apple9_vir_emit_device_load_vector(&p, 0, idx, 2,
                                                             &contract);

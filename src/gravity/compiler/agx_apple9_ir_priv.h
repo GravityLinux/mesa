@@ -25,9 +25,6 @@ struct agx_apple9_use_analysis {
 bool agx_apple9_dependency_slot_valid(enum agx_apple9_dependency_layout layout,
                                       uint8_t slot);
 
-bool agx_apple9_scalar_load_token_for_slot(enum agx_apple9_scoreboard_slot slot,
-                                           uint16_t *token);
-
 bool agx_apple9_mma_flags_valid(uint32_t flags);
 
 bool agx_apple9_vir_values_form_tuple(

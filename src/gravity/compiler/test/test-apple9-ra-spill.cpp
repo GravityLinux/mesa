@@ -1524,7 +1524,7 @@ TEST(Apple9RaSpill, Vec3TuplesPackWithoutPowerOfTwoInflation)
    const agx_apple9_device_load_contract contract = {
       .index_kind = AGX_APPLE9_DEVICE_LOAD_INDEX_RETAINED_GPR,
       .flags = 0,
-      .raw_token = AGX_APPLE9_DEVICE_LOAD_TOKEN_1100,
+      .scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_1,
    };
 
    for (unsigned avail_k : {13u, 10u}) {

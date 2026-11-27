@@ -165,7 +165,7 @@ check_live_values(unsigned pressure, unsigned calls, std::set<unsigned> &lanes)
       AGX_APPLE9_ENC_MOV_IMM32, nullptr, 0, 0);
    agx_apple9_device_load_contract load = {
       .index_kind = AGX_APPLE9_DEVICE_LOAD_INDEX_RETAINED_GPR,
-      .flags = 0, .raw_token = AGX_APPLE9_DEVICE_LOAD_TOKEN_5101,
+      .flags = 0, .scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_6,
    };
    std::vector<uint32_t> values;
    for (unsigned i = 0; i < pressure; ++i)
