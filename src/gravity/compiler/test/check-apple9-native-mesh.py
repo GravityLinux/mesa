@@ -93,6 +93,10 @@ def check_program(rows, channels=None):
                                ((code[7] & 15) << 21) | ((code[3] & 254) << 24))
                     assert literal == r["imm"]
                 return r["imm"]
+            if r["op"] == "ZERO_HI16":
+                dst = int(reg[1:])
+                assert r["code"] == bytes([((dst & 15) << 4) | 3, 0, (dst >> 4) << 6, 1])
+                return value(reg, i)
             if r["op"] == "GET_SR":
                 assert r["imm"] == 0xA7
                 return "lane"

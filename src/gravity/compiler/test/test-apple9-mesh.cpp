@@ -1569,7 +1569,7 @@ TEST(Apple9MemEncoding, NativeImageWrite3DCube16BitFragmentAndFences)
       EXPECT_EQ(packed.bytes[14], c.exp_b14);
    }
 
-   /* 16-bit 2D parameter tuple packs 4 moves (4-aligned) across cr0..cr252. */
+   /* 16-bit 2D parameter tuple expands to 4 VIR_PUB_MOVs (4-aligned) across cr0..cr252. */
    {
       agx_apple9_vir_instr p16 = {};
       p16.op = AGX_APPLE9_VIR_PUBLICATION_TUPLE;
@@ -1580,19 +1580,28 @@ TEST(Apple9MemEncoding, NativeImageWrite3DCube16BitFragmentAndFences)
       for (unsigned i = 0; i < 4; ++i)
          p16.src[i] = i + 1;
       uint8_t phys[] = {4, 2, 3, 4, 5};
-      ASSERT_TRUE(agx_apple9_pack_vir_instruction(&p16, phys, &packed, &reason))
+      uint8_t bytes[64];
+      unsigned len = 0, ninstrs = 0;
+      ASSERT_TRUE(a9_test_expand_and_pack(&p16, phys, ARRAY_SIZE(phys),
+                                          bytes, sizeof(bytes), &len, &ninstrs, &reason))
          << (reason ?: "");
-      EXPECT_EQ(packed.length, 16u);
+      EXPECT_EQ(ninstrs, 4u);
+      EXPECT_EQ(len, 16u);
       phys[0] = 68;
-      ASSERT_TRUE(agx_apple9_pack_vir_instruction(&p16, phys, &packed, &reason))
+      ASSERT_TRUE(a9_test_expand_and_pack(&p16, phys, ARRAY_SIZE(phys),
+                                          bytes, sizeof(bytes), &len, &ninstrs, &reason))
          << (reason ?: "");
-      EXPECT_EQ(packed.length, 40u);
+      EXPECT_EQ(ninstrs, 4u);
+      EXPECT_EQ(len, 40u);
       phys[0] = 252;
-      ASSERT_TRUE(agx_apple9_pack_vir_instruction(&p16, phys, &packed, &reason))
+      ASSERT_TRUE(a9_test_expand_and_pack(&p16, phys, ARRAY_SIZE(phys),
+                                          bytes, sizeof(bytes), &len, &ninstrs, &reason))
          << (reason ?: "");
-      EXPECT_EQ(packed.length, 40u);
+      EXPECT_EQ(ninstrs, 4u);
+      EXPECT_EQ(len, 40u);
       phys[0] = 6; /* Misaligned (must be 4-aligned). */
-      EXPECT_FALSE(agx_apple9_pack_vir_instruction(&p16, phys, &packed, &reason));
+      EXPECT_FALSE(a9_test_expand_and_pack(&p16, phys, ARRAY_SIZE(phys),
+                                           bytes, sizeof(bytes), &len, &ninstrs, &reason));
    }
 
    /* Fragment, workgroup, and multi-slot texture fences (bits 12..17). */
@@ -1841,9 +1850,13 @@ TEST(Apple9MemEncoding, FullDimensionMinLodClampModes)
    pphys[zero] = 2;
    for (unsigned i = 0; i < 16; ++i)
       pphys[params->dest + i] = i;
-   ASSERT_TRUE(agx_apple9_pack_vir_instruction(params, pphys, &packed, &reason))
+   uint8_t pbytes[128];
+   unsigned plen = 0, pninstrs = 0;
+   ASSERT_TRUE(a9_test_expand_and_pack(params, pphys, ARRAY_SIZE(pphys),
+                                       pbytes, sizeof(pbytes), &plen, &pninstrs, &reason))
       << (reason ?: "");
-   EXPECT_EQ(packed.length, 40u);
+   EXPECT_EQ(pninstrs, 10u);
+   EXPECT_EQ(plen, 40u);
    agx_apple9_vir_finish(&p);
 }
 
@@ -2399,13 +2412,18 @@ TEST(Apple9AluUnlockEncoding, SatAddAndnExtrBfiPackSnormAndNarrowConvs)
       p4.nr_srcs = 4;
       for (unsigned i = 0; i < 4; ++i)
          p4.src[i] = i + 1;
-      ASSERT_TRUE(agx_apple9_pack_vir_instruction(&p4, phys, &packed, &reason))
+      uint8_t p4_bytes[32];
+      unsigned p4_len = 0, p4_ninstrs = 0;
+      ASSERT_TRUE(a9_test_expand_and_pack(&p4, phys, ARRAY_SIZE(phys),
+                                          p4_bytes, sizeof(p4_bytes),
+                                          &p4_len, &p4_ninstrs, &reason))
          << (reason ?: "");
-      ASSERT_EQ(packed.length, 20u);
-      EXPECT_EQ(packed.bytes[3], 8u);
-      EXPECT_EQ(packed.bytes[9], 0x62u);
-      EXPECT_EQ(packed.bytes[13], 9u);
-      EXPECT_EQ(packed.bytes[19], 0x62u);
+      ASSERT_EQ(p4_ninstrs, 2u);
+      ASSERT_EQ(p4_len, 20u);
+      EXPECT_EQ(p4_bytes[3], 8u);
+      EXPECT_EQ(p4_bytes[9], 0x62u);
+      EXPECT_EQ(p4_bytes[13], 9u);
+      EXPECT_EQ(p4_bytes[19], 0x62u);
    }
 
    /* Narrow integer/float conversions vs verify_bits.out:849-856 */
@@ -2521,7 +2539,7 @@ TEST(Apple9MemEncoding, Tier2TextureModesAndCompact2DImageWrite)
       EXPECT_EQ(got, c.expected_mode);
    }
 
-   /* Compact 2D 32-bit IMAGE_WRITE_PARAMS_2D packs 6 moves (60B, -20B/store). */
+   /* Compact 2D 32-bit IMAGE_WRITE_PARAMS_2D expands to 6 VIR_PUB_MOVs (24B compact). */
    agx_apple9_vir_instr p2d = {};
    p2d.op = AGX_APPLE9_VIR_PUBLICATION_TUPLE;
    p2d.encoding = AGX_APPLE9_ENC_IMAGE_WRITE_PARAMS_2D;
@@ -2531,14 +2549,19 @@ TEST(Apple9MemEncoding, Tier2TextureModesAndCompact2DImageWrite)
    for (unsigned i = 0; i < 6; ++i)
       p2d.src[i] = i + 1;
    const uint8_t p2d_phys[] = {8, 10, 11, 12, 13, 14, 15};
-   ASSERT_TRUE(agx_apple9_pack_vir_instruction(&p2d, p2d_phys, &packed, &reason))
+   uint8_t p2d_bytes[64];
+   unsigned p2d_len = 0, p2d_ninstrs = 0;
+   ASSERT_TRUE(a9_test_expand_and_pack(&p2d, p2d_phys, ARRAY_SIZE(p2d_phys),
+                                       p2d_bytes, sizeof(p2d_bytes),
+                                       &p2d_len, &p2d_ninstrs, &reason))
       << (reason ?: "");
-   ASSERT_EQ(packed.length, 24u);
+   ASSERT_EQ(p2d_ninstrs, 6u);
+   ASSERT_EQ(p2d_len, 24u);
    /* Verify destinations are cr8, cr9, cr10, cr11, cr14, cr15 (skipping cr12/13). */
    const unsigned exp_pub[6] = {8, 9, 10, 11, 14, 15};
    for (unsigned c = 0; c < 6; ++c) {
-      unsigned dst_pub = ((packed.bytes[4 * c + 0] >> 4) & 0xf) |
-                         (((packed.bytes[4 * c + 2] >> 6) & 0x3) << 4);
+      unsigned dst_pub = ((p2d_bytes[4 * c + 0] >> 4) & 0xf) |
+                         (((p2d_bytes[4 * c + 2] >> 6) & 0x3) << 4);
       EXPECT_EQ(dst_pub, exp_pub[c]);
    }
 }

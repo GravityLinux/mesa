@@ -453,8 +453,11 @@ agx_apple9_validate_vir_allocation(const struct agx_apple9_vir_program *program,
       const unsigned i = ins->index;
       if (!agx_apple9_vir_publishes(ins))
          continue;
-      if (ins->op == AGX_APPLE9_VIR_PUBLICATION_TUPLE &&
-          ins->encoding != AGX_APPLE9_ENC_PUBLICATION_PAIR) {
+      if ((ins->op == AGX_APPLE9_VIR_PUBLICATION_TUPLE &&
+           ins->encoding != AGX_APPLE9_ENC_PUBLICATION_PAIR) ||
+          (ins->op == AGX_APPLE9_VIR_PUB_MOV &&
+           (ins->immediate & AGX_APPLE9_PUB_MOV_MODE_MASK) ==
+              AGX_APPLE9_PUB_MOV_NORMAL)) {
          /* Apple9 TEXTURE_SAMPLE consumes its parameter publication tuple on
           * read; sharing one published tuple across multiple samples or across
           * loop iterations leaves zeroed coordinates for subsequent reads on
@@ -1126,6 +1129,7 @@ agx_apple9_validate_vir_allocation(const struct agx_apple9_vir_program *program,
            instruction->op != AGX_APPLE9_VIR_ITER_FLAT &&
            instruction->op != AGX_APPLE9_VIR_COLLECT &&
            instruction->op != AGX_APPLE9_VIR_PUBLICATION_TUPLE &&
+           instruction->op != AGX_APPLE9_VIR_PUB_MOV &&
            instruction->op != AGX_APPLE9_VIR_TEXTURE_SAMPLE)) {
          if (reason != NULL)
             *reason = "Apple9 instruction has an invalid destination tuple";
@@ -2113,6 +2117,7 @@ agx_apple9_compute_physical_publication_ends(
          unsigned base = program->phys[ins->dest];
          unsigned width = agx_apple9_vir_dest_components(ins);
          if (ins->op != AGX_APPLE9_VIR_PUBLICATION_TUPLE &&
+             ins->op != AGX_APPLE9_VIR_PUB_MOV &&
              ins->encoding != AGX_APPLE9_ENC_LOGIC_EXPORT) {
             ends_out[pos] = n;
          } else {
@@ -2242,4 +2247,109 @@ agx_apple9_pack_device_load_u32(
    return agx_apple9_pack_device_load_scalar(
       dst, index, binding, 32, index_kind, flags, incoming_slot,
       producer_slot, packed);
+}
+
+bool
+a9_test_expand_and_pack(const struct agx_apple9_vir_instr *ins,
+                        const uint8_t *phys, unsigned phys_count,
+                        uint8_t *out_bytes, unsigned max_bytes,
+                        unsigned *out_len, unsigned *out_instrs,
+                        const char **reason)
+{
+   if (reason)
+      *reason = NULL;
+   if (!ins || !phys || !out_bytes || !out_len)
+      return false;
+
+   struct agx_apple9_vir_program p;
+   agx_apple9_vir_init(&p);
+   const unsigned base_count = AGX_APPLE9_GPR_COUNT + AGX_APPLE9_PUBLICATION_COUNT;
+   const unsigned extra_max = 1 + AGX_APPLE9_MAX_VIR_SRCS;
+   if (!agx_apple9_vir_append_values(&p, base_count + extra_max)) {
+      agx_apple9_vir_finish(&p);
+      return false;
+   }
+   p.phys = calloc(p.value_count, 1);
+   p.publication = calloc(p.value_count, sizeof(bool));
+   p.phys_capacity = p.publication_capacity = p.value_count;
+   if (!p.phys || !p.publication) {
+      agx_apple9_vir_finish(&p);
+      return false;
+   }
+   for (unsigned r = 0; r < AGX_APPLE9_GPR_COUNT; ++r) {
+      p.phys[r] = r;
+      p.publication[r] = false;
+   }
+   for (unsigned c = 0; c < AGX_APPLE9_PUBLICATION_COUNT; ++c) {
+      p.phys[AGX_APPLE9_GPR_COUNT + c] = c;
+      p.publication[AGX_APPLE9_GPR_COUNT + c] = true;
+   }
+
+   unsigned next_extra = base_count;
+   struct agx_apple9_vir_instr copy = *ins;
+   bool pub_dest = agx_apple9_vir_publishes(ins);
+   if (copy.dest != AGX_APPLE9_VREG_INVALID) {
+      if (copy.dest >= phys_count) {
+         agx_apple9_vir_finish(&p);
+         return false;
+      }
+      unsigned reg = phys[copy.dest];
+      if (pub_dest) {
+         copy.dest = AGX_APPLE9_GPR_COUNT + reg;
+      } else if (reg < AGX_APPLE9_GPR_COUNT) {
+         copy.dest = reg;
+      } else {
+         p.phys[next_extra] = reg;
+         copy.dest = next_extra++;
+      }
+   }
+   for (unsigned s = 0; s < copy.nr_srcs; ++s) {
+      if (copy.src[s] == AGX_APPLE9_VREG_INVALID)
+         continue;
+      if (copy.src[s] >= phys_count) {
+         agx_apple9_vir_finish(&p);
+         return false;
+      }
+      unsigned reg = phys[copy.src[s]];
+      if (reg < AGX_APPLE9_GPR_COUNT) {
+         copy.src[s] = reg;
+      } else {
+         p.phys[next_extra] = reg;
+         copy.src[s] = next_extra++;
+      }
+   }
+
+   struct agx_apple9_vir_instr *slot = agx_apple9_vir_append_instruction(&p);
+   if (!slot) {
+      agx_apple9_vir_finish(&p);
+      return false;
+   }
+   *slot = copy;
+   p.physical = true;
+
+   bool ok = agx_apple9_expand_pseudos(&p, reason);
+   unsigned total = 0, count = 0;
+   if (ok) {
+      agx_apple9_foreach_instr_global(&p, _b, emitted) {
+         struct agx_apple9_packed_instruction packed = {0};
+         if (!agx_apple9_pack_vir_instruction(emitted, p.phys, &packed, reason)) {
+            ok = false;
+            break;
+         }
+         if (packed.length > sizeof(packed.bytes) || total + packed.length > max_bytes) {
+            ok = false;
+            break;
+         }
+         memcpy(out_bytes + total, packed.bytes, packed.length);
+         total += packed.length;
+         ++count;
+      }
+   }
+   if (ok) {
+      *out_len = total;
+      if (out_instrs)
+         *out_instrs = count;
+   }
+   agx_apple9_vir_finish(&p);
+   return ok;
 }

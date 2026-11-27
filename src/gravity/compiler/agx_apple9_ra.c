@@ -148,6 +148,7 @@ static bool
 apple9_scalar_publication(const struct agx_apple9_vir_instr *ins)
 {
    return ins->op != AGX_APPLE9_VIR_PUBLICATION_TUPLE &&
+          !ins->param_export &&
           (ins->encoding == AGX_APPLE9_ENC_FLOAT2_EXPORT ||
            ins->encoding == AGX_APPLE9_ENC_LOGIC_EXPORT);
 }
@@ -299,9 +300,13 @@ apple9_can_fold_wait(const struct agx_apple9_vir_instr *ins,
    if (ins->encoding == AGX_APPLE9_ENC_PSEUDO)
       return false;
    if (ins->op == AGX_APPLE9_VIR_PUBLICATION_TUPLE ||
+       ins->param_export ||
        agx_apple9_encoding_info(ins->encoding)->dependency_layout ==
        AGX_APPLE9_DEPENDENCY_NONE)
       return false;
+   if (ins->op == AGX_APPLE9_VIR_TILE_FENCE)
+      return ins->immediate == 0x300 &&
+             producer->op == AGX_APPLE9_VIR_BLOCK_IMAGE_STORE;
    if (producer->op == AGX_APPLE9_VIR_SPILL_STORE)
       return true;
    bool reads = false;
@@ -401,6 +406,8 @@ apple9_completion_barrier(const struct agx_apple9_vir_instr *ins, bool drain)
 {
    if (ins->op == AGX_APPLE9_VIR_ABI_RETURN)
       return true;
+   if (ins->op == AGX_APPLE9_VIR_TILE_FENCE && ins->immediate == 0x300)
+      return false;
    if (apple9_after_logical_end(ins))
       return drain || apple9_loop_control(ins);
    return ins->encoding != AGX_APPLE9_ENC_PSEUDO &&
@@ -419,6 +426,8 @@ apple9_resource_hazard(const struct agx_apple9_vir_instr *ins,
    if (producer->op == AGX_APPLE9_VIR_MESH_CONTROL &&
        ins->op == AGX_APPLE9_VIR_MESH_SUBMIT_CHANNEL)
       return true;
+   if (ins->op == AGX_APPLE9_VIR_TILE_FENCE && ins->immediate == 0x300)
+      return producer->op == AGX_APPLE9_VIR_BLOCK_IMAGE_STORE;
    /* Block-image stores and image-write parameter tuples publish on slot 1,
     * and image writes wait on slot 1 for their parameters. */
    return (ins->encoding == AGX_APPLE9_ENC_BLOCK_IMAGE_STORE ||
@@ -426,6 +435,8 @@ apple9_resource_hazard(const struct agx_apple9_vir_instr *ins,
            ins->encoding == AGX_APPLE9_ENC_IMAGE_WRITE_PARAMS ||
            ins->encoding == AGX_APPLE9_ENC_IMAGE_WRITE_PARAMS_16 ||
            ins->encoding == AGX_APPLE9_ENC_IMAGE_WRITE_PARAMS_2D ||
+           (ins->op == AGX_APPLE9_VIR_PUB_MOV &&
+            (ins->immediate & AGX_APPLE9_PUB_MOV_SLOT1_HAZARD)) ||
            ins->op == AGX_APPLE9_VIR_IMAGE_STORE) &&
           producer->producer_scoreboard_slot == AGX_APPLE9_SCOREBOARD_SLOT_1;
 }
@@ -1362,6 +1373,8 @@ agx_apple9_schedule_physical(struct agx_apple9_vir_program *program,
    out.fragment_shader = program->fragment_shader;
    out.output = program->output;
    out.physical = program->physical;
+   if (!agx_apple9_expand_pseudos(&out, reason))
+      goto cleanup;
    out.dependencies_finalized = true;
    agx_apple9_vir_finish(program);
    *program = out;
@@ -1371,8 +1384,8 @@ agx_apple9_schedule_physical(struct agx_apple9_vir_program *program,
    memset(&out, 0, sizeof(out));
    success = true;
 cleanup:
-   /* Every failure path above is a host allocation failure. */
-   if (!success && reason)
+   /* Every failure path above is a host allocation failure unless expansion set a reason. */
+   if (!success && reason && !*reason)
       *reason = "out of memory scheduling Apple9 physical completions";
    free(blocks);
    free(successors);

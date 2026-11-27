@@ -22,6 +22,15 @@ bool agx_apple9_encoding_accepts_gpr_tuple(enum agx_apple9_encoding encoding,
                                            unsigned operand_count,
                                            unsigned bits);
 
+/* Test-only helper: lower one physical VIR instruction (including multi-insn
+ * pseudos) through agx_apple9_expand_pseudos() and pack each resulting <=20B
+ * hardware instruction sequentially into out_bytes. */
+bool a9_test_expand_and_pack(const struct agx_apple9_vir_instr *ins,
+                             const uint8_t *phys, unsigned phys_count,
+                             uint8_t *out_bytes, unsigned max_bytes,
+                             unsigned *out_len, unsigned *out_instrs,
+                             const char **reason);
+
 /* Test-only indexed accessors over the canonical block->instructions list. */
 static inline struct agx_apple9_vir_instr *
 a9_test_instr(const struct agx_apple9_vir_program *program, unsigned idx)

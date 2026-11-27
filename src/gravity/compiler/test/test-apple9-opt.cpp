@@ -541,21 +541,26 @@ TEST(Apple9Packer, NativeHalfPairDefinesBothHalvesAndRetainsRepeatedInput)
    I.op = AGX_APPLE9_VIR_PACK_HALF_2X16;
    I.encoding = AGX_APPLE9_ENC_PACK_HALF_2X16;
    I.dest = 0; I.src[0] = I.src[1] = 1; I.nr_srcs = 2;
-   agx_apple9_packed_instruction packed;
+   uint8_t bytes[32];
+   unsigned len = 0, ninstrs = 0;
    const char *reason = nullptr;
-   ASSERT_TRUE(agx_apple9_pack_vir_instruction(&I, phys, &packed, &reason)) << reason;
+   ASSERT_TRUE(a9_test_expand_and_pack(&I, phys, ARRAY_SIZE(phys),
+                                       bytes, sizeof(bytes), &len, &ninstrs, &reason)) << reason;
    const uint8_t expected[] = {0xf1,0x81,0x54,0x81,0x00,0x13,
                                0xf1,0x01,0x5c,0x81,0x04,0x13};
-   ASSERT_EQ(packed.length, sizeof(expected));
-   EXPECT_EQ(memcmp(packed.bytes, expected, sizeof(expected)), 0);
+   ASSERT_EQ(ninstrs, 2u);
+   ASSERT_EQ(len, sizeof(expected));
+   EXPECT_EQ(memcmp(bytes, expected, sizeof(expected)), 0);
    phys[1] = 95;
-   EXPECT_FALSE(agx_apple9_pack_vir_instruction(&I, phys, &packed, &reason));
+   EXPECT_FALSE(a9_test_expand_and_pack(&I, phys, ARRAY_SIZE(phys),
+                                        bytes, sizeof(bytes), &len, &ninstrs, &reason));
 }
 
 TEST(Apple9Packer, NativeBFloatConversionAndPairEncoding)
 {
    const char *reason = nullptr;
-   agx_apple9_packed_instruction packed;
+   uint8_t bytes[32];
+   unsigned len = 0, ninstrs = 0;
 
    /* Single f2bf zext: r2l.bfloat = fadd(r0, -0.0), wait slot 6, then mov r2h, 0. */
    {
@@ -565,11 +570,13 @@ TEST(Apple9Packer, NativeBFloatConversionAndPairEncoding)
       I.encoding = AGX_APPLE9_ENC_FLOAT_TO_BFLOAT_ZEXT;
       I.dest = 0; I.src[0] = 1; I.nr_srcs = 1;
       I.scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_6;
-      ASSERT_TRUE(agx_apple9_pack_vir_instruction(&I, phys, &packed, &reason)) << reason;
+      ASSERT_TRUE(a9_test_expand_and_pack(&I, phys, ARRAY_SIZE(phys),
+                                          bytes, sizeof(bytes), &len, &ninstrs, &reason)) << reason;
       const uint8_t expected[] = {0x21, 0x01, 0x1c, 0x81, 0x01, 0x02, 0x40, 0x80,
                                   0x23, 0x00, 0x00, 0x01};
-      ASSERT_EQ(packed.length, sizeof(expected));
-      EXPECT_EQ(memcmp(packed.bytes, expected, sizeof(expected)), 0);
+      ASSERT_EQ(ninstrs, 2u);
+      ASSERT_EQ(len, sizeof(expected));
+      EXPECT_EQ(memcmp(bytes, expected, sizeof(expected)), 0);
    }
 
    /* Paired pack_bfloat_2x16: r2l = f2bf(r0), r2h = f2bf(r1). */
@@ -579,13 +586,16 @@ TEST(Apple9Packer, NativeBFloatConversionAndPairEncoding)
       I.op = AGX_APPLE9_VIR_PACK_BFLOAT_2X16;
       I.encoding = AGX_APPLE9_ENC_PACK_BFLOAT_2X16;
       I.dest = 0; I.src[0] = 1; I.src[1] = 2; I.nr_srcs = 2;
-      ASSERT_TRUE(agx_apple9_pack_vir_instruction(&I, phys, &packed, &reason)) << reason;
+      ASSERT_TRUE(a9_test_expand_and_pack(&I, phys, ARRAY_SIZE(phys),
+                                          bytes, sizeof(bytes), &len, &ninstrs, &reason)) << reason;
       const uint8_t expected[] = {0x21, 0x01, 0x1c, 0x81, 0x01, 0x02, 0x40, 0x00,
                                   0x21, 0x03, 0x1c, 0x81, 0x05, 0x02, 0x40, 0x00};
-      ASSERT_EQ(packed.length, sizeof(expected));
-      EXPECT_EQ(memcmp(packed.bytes, expected, sizeof(expected)), 0);
+      ASSERT_EQ(ninstrs, 2u);
+      ASSERT_EQ(len, sizeof(expected));
+      EXPECT_EQ(memcmp(bytes, expected, sizeof(expected)), 0);
       phys[1] = 2;
-      EXPECT_FALSE(agx_apple9_pack_vir_instruction(&I, phys, &packed, &reason));
+      EXPECT_FALSE(a9_test_expand_and_pack(&I, phys, ARRAY_SIZE(phys),
+                                           bytes, sizeof(bytes), &len, &ninstrs, &reason));
    }
 }
 
@@ -657,19 +667,24 @@ TEST(Apple9Packer, UnormPackingDefinesBothHalvesWithIndependentSources)
    I.nr_srcs = 4;
    for (unsigned s = 0; s < 4; ++s)
       I.src[s] = s + 1;
-   agx_apple9_packed_instruction packed;
+   uint8_t bytes[32];
+   unsigned len = 0, ninstrs = 0;
    const char *reason = nullptr;
-   ASSERT_TRUE(agx_apple9_pack_vir_instruction(&I, phys, &packed, &reason)) << reason;
+   ASSERT_TRUE(a9_test_expand_and_pack(&I, phys, ARRAY_SIZE(phys),
+                                       bytes, sizeof(bytes), &len, &ninstrs, &reason)) << reason;
    const uint8_t expected[] = {
       0x97,0x04,0x54,0xbe,0x02,0x00,0xf9,0x50,0x44,0xc2,
       0x97,0x04,0x54,0xbf,0x02,0x40,0x01,0x50,0x44,0xc2};
-   ASSERT_EQ(packed.length, sizeof(expected));
-   EXPECT_EQ(memcmp(packed.bytes, expected, sizeof(expected)), 0);
+   ASSERT_EQ(ninstrs, 2u);
+   ASSERT_EQ(len, sizeof(expected));
+   EXPECT_EQ(memcmp(bytes, expected, sizeof(expected)), 0);
    /* The second pair must not read a value overwritten by the first. */
    phys[3] = 95;
-   EXPECT_FALSE(agx_apple9_pack_vir_instruction(&I, phys, &packed, &reason));
+   EXPECT_FALSE(a9_test_expand_and_pack(&I, phys, ARRAY_SIZE(phys),
+                                        bytes, sizeof(bytes), &len, &ninstrs, &reason));
    phys[3] = 96;
-   EXPECT_FALSE(agx_apple9_pack_vir_instruction(&I, phys, &packed, &reason));
+   EXPECT_FALSE(a9_test_expand_and_pack(&I, phys, ARRAY_SIZE(phys),
+                                        bytes, sizeof(bytes), &len, &ninstrs, &reason));
 }
 
 TEST(Apple9Compiler, NativeUnormPackingSurvivesOrdinaryNirLowering)

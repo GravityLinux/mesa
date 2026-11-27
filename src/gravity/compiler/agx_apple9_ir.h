@@ -226,6 +226,28 @@ enum agx_apple9_vir_opcode {
     * exports `live_out[]` into `live_out_reg[]` and returns (convention 0). */
    AGX_APPLE9_VIR_ENTRY_REG,
    AGX_APPLE9_VIR_ABI_RETURN,
+   /* Post-RA single-instruction hardware ops lowered from multi-instruction
+    * pseudos by agx_apple9_expand_pseudos(). */
+   AGX_APPLE9_VIR_PACK_NORM_PART,
+   AGX_APPLE9_VIR_HALF_CONV,
+   AGX_APPLE9_VIR_ZERO_HI16,
+   AGX_APPLE9_VIR_PUB_MOV,
+};
+
+enum agx_apple9_half_conv_flags {
+   AGX_APPLE9_HALF_CONV_WIDEN  = 1u << 0,
+   AGX_APPLE9_HALF_CONV_BFLOAT = 1u << 1,
+   AGX_APPLE9_HALF_CONV_DST_HI = 1u << 2,
+   AGX_APPLE9_HALF_CONV_SRC_HI = 1u << 3,
+};
+
+enum agx_apple9_pub_mov_flags {
+   AGX_APPLE9_PUB_MOV_NORMAL          = 0u,
+   AGX_APPLE9_PUB_MOV_PAIR_LANE_MAJOR = 1u,
+   AGX_APPLE9_PUB_MOV_PAIR_SPLIT      = 2u,
+   AGX_APPLE9_PUB_MOV_MODE_MASK       = 3u,
+   /* Preserves the slot-1 resource hazard of IMAGE_WRITE_PARAMS*. */
+   AGX_APPLE9_PUB_MOV_SLOT1_HAZARD    = 1u << 2,
 };
 
 enum agx_apple9_vir_kind {
@@ -666,6 +688,9 @@ struct agx_apple9_vir_instr {
    bool scoreboard_materialize;
    /* Preserve a result handoff that releases scarce texture publications. */
    bool publication_handoff;
+   /* Parameter publication export (expanded from TEXTURE_COORDS): synchronous
+    * and never allocates a dynamic scoreboard slot or folds waits. */
+   bool param_export;
 
    /* Transient pass-local instruction index (assigned on demand by passes that
     * need dense per-instruction integer IDs; never maintained across edits). */
@@ -1010,6 +1035,10 @@ agx_apple9_phi_next(const struct agx_apple9_vir_instr *phi)
 #define agx_apple9_foreach_phi(blk, phi)                                      \
    for (struct agx_apple9_vir_instr *phi = agx_apple9_block_first_phi(blk);   \
         phi; phi = agx_apple9_phi_next(phi))
+struct agx_apple9_vir_instr *
+agx_apple9_vir_insert_before(struct agx_apple9_vir_program *program,
+                             struct agx_apple9_vir_instr *before,
+                             const struct agx_apple9_vir_instr *ins);
 void agx_apple9_vir_move_before(struct agx_apple9_vir_program *program,
                               struct agx_apple9_vir_instr *instr,
                               struct agx_apple9_vir_instr *before);
@@ -1422,12 +1451,17 @@ bool
 agx_apple9_assign_vir_scoreboard_slots(struct agx_apple9_vir_program *program,
                                        const char **reason);
 
+bool agx_apple9_expand_pseudos(struct agx_apple9_vir_program *program,
+                               const char **reason);
+
 /* One physical Apple9 instruction, used by the compiler and packer tests. */
 struct agx_apple9_packed_instruction {
-   /* Includes bounded multi-instruction parameter-publication pseudos. */
-   uint8_t bytes[128];
+   /* Maximum single Apple9 hardware instruction size is 20 bytes (wide tex). */
+   uint8_t bytes[20];
    uint8_t length;
 };
+static_assert(sizeof(((struct agx_apple9_packed_instruction *)0)->bytes) == 20,
+              "single Apple9 hardware instruction cannot exceed 20 bytes");
 
 /* Start-relative byte displacement, encoded in the branch's signed 48-bit
  * field. Unlike local CFG offsets, entry transfers may cross the signed-32-bit
@@ -1457,9 +1491,6 @@ bool agx_apple9_pack_local_store(unsigned data, unsigned root, unsigned index,
                                  unsigned offset_B, bool retain_data,
                                  bool release_index,
                                  struct agx_apple9_packed_instruction *packed);
-bool
-agx_apple9_pack_get_sr_zext16(unsigned dst, uint8_t selector,
-                              struct agx_apple9_packed_instruction *packed);
 bool agx_apple9_pack_mov_imm(unsigned dst, unsigned value,
                              struct agx_apple9_packed_instruction *packed);
 bool agx_apple9_pack_mov_imm32(unsigned dst, uint32_t value,

@@ -48,9 +48,12 @@ def caller_mask(rows, entry_lanes):
             write = [value] * 16
         elif op == 'GET_SR':
             dst = int(r['dst'][1:])
-            assert b == bytes([((dst & 15) << 4) | 4, 0xa7, 0x10 | ((dst >> 4) << 6), 6,
-                               ((dst & 15) << 4) | 3, 0, (dst >> 4) << 6, 1])
-            write = list(range(16))
+            assert b == bytes([((dst & 15) << 4) | 4, 0xa7, 0x10 | ((dst >> 4) << 6), 6])
+            write = [0xdead0000 | lane for lane in range(16)]
+        elif op == 'ZERO_HI16':
+            dst = int(r['dst'][1:])
+            assert b == bytes([((dst & 15) << 4) | 3, 0, (dst >> 4) << 6, 1])
+            write = [None if v is None else (v & 0xffff) for v in regs[dst]]
         elif op == 'IOR':
             assert r['src'][0] == r['src'][1]
             write = list(regs[int(r['src'][0][1:])])
@@ -151,9 +154,13 @@ def callee_publication(rows, lanes=32, grid=(1, 1, 1)):
                 value = r['imm']
             elif op == 'GET_SR':
                 dst = int(r['dst'][1:])
-                assert b == bytes([((dst & 15) << 4) | 4, 0xa7, 0x10 | ((dst >> 4) << 6), 6,
-                                   ((dst & 15) << 4) | 3, 0, (dst >> 4) << 6, 1])
-                value = lane
+                assert b == bytes([((dst & 15) << 4) | 4, 0xa7, 0x10 | ((dst >> 4) << 6), 6])
+                value = 0xdead0000 | lane
+            elif op == 'ZERO_HI16':
+                dst = int(r['dst'][1:])
+                assert b == bytes([((dst & 15) << 4) | 3, 0, (dst >> 4) << 6, 1])
+                assert r['dst'] in regs, ('callee reads caller-only value', r['dst'])
+                value = regs[r['dst']] & 0xffff
             elif op == 'PREDICATE_COMPARE':
                 assert len(b) == 6 and b[0] == 10 and b[4] & 7 == 5
                 a = ((w >> 9) & 63) | (((w >> 40) & 1) << 6)

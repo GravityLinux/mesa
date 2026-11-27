@@ -1069,11 +1069,12 @@ TEST(Apple9SharedRa, SubgroupAluUnlocksAndCompactImageStoreAllocateAndPack)
    const char *reason = nullptr;
    ASSERT_TRUE(agx_apple9_allocate_shared(&p, nir.shader, &reason)) << reason;
 
-   unsigned compact_2d_params = 0, rotates = 0, extrs = 0, sat_adds = 0;
+   unsigned img_write_pub_movs = 0, img_write_pub_bytes = 0, rotates = 0, extrs = 0, sat_adds = 0;
    for (unsigned i = 0; i < p.instruction_count; ++i) {
       const auto *I = a9_test_instr(&p, i);
-      if (I->encoding == AGX_APPLE9_ENC_IMAGE_WRITE_PARAMS_2D)
-         ++compact_2d_params;
+      if (I->op == AGX_APPLE9_VIR_PUB_MOV &&
+          (I->immediate & AGX_APPLE9_PUB_MOV_SLOT1_HAZARD))
+         ++img_write_pub_movs;
       if (I->op == AGX_APPLE9_VIR_SUBGROUP_ROTATE)
          ++rotates;
       if (I->op == AGX_APPLE9_VIR_EXTR)
@@ -1084,11 +1085,12 @@ TEST(Apple9SharedRa, SubgroupAluUnlocksAndCompactImageStoreAllocateAndPack)
       agx_apple9_packed_instruction packed;
       ASSERT_TRUE(agx_apple9_pack_vir_instruction(I, p.phys, &packed, &reason))
          << "instr " << i << " op=" << I->op << ": " << (reason ?: "");
-      if (I->encoding == AGX_APPLE9_ENC_IMAGE_WRITE_PARAMS_2D) {
-         EXPECT_EQ(packed.length, 24u);
-      }
+      if (I->op == AGX_APPLE9_VIR_PUB_MOV &&
+          (I->immediate & AGX_APPLE9_PUB_MOV_SLOT1_HAZARD))
+         img_write_pub_bytes += packed.length;
    }
-   EXPECT_EQ(compact_2d_params, 1u);
+   EXPECT_EQ(img_write_pub_movs, 6u);
+   EXPECT_EQ(img_write_pub_bytes, 24u);
    EXPECT_EQ(rotates, 2u);
    EXPECT_EQ(extrs, 2u);
    EXPECT_EQ(sat_adds, 2u);

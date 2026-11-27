@@ -466,8 +466,8 @@ ENCODINGS: tuple[Encoding, ...] = (
     # Asynchronous PBE write: waits on slot 1 for params and produces completion on slot 1..6.
     enc("image_write", 16, _IMAGE_WRITE_OPS),
     enc("image_write_layered", 16, _IMAGE_WRITE_OPS),
-    enc("block_image_store", 18, [pub(SRC0, align=8), *pubs(SRC1, SRC2)]),
-    enc("block_image_store_extended", 18, [pub(SRC0, align=8), *pubs(SRC1, SRC2, SRC3)]),
+    enc("block_image_store", 12, [pub(SRC0, align=8), *pubs(SRC1, SRC2)], fixed_slot=1),
+    enc("block_image_store_extended", 12, [pub(SRC0, align=8), *pubs(SRC1, SRC2, SRC3)], fixed_slot=1),
 
     # Texture coordinate packing and sampling.
     enc("texture_coords", 16, [pub(DST, align=4), *src_gprs(3)]),
@@ -502,7 +502,7 @@ ENCODINGS: tuple[Encoding, ...] = (
     enc("tile_store", 12, [gpr(SRC0)], dep=DEP_MASK_12_17),
     enc("tile_load_mask", 12, gprs(DST, SRC0)),
     enc("tile_store_mask", 12, gprs(SRC0, SRC1), dep=DEP_MASK_12_17),
-    enc("tile_fence", 6, prior=True),
+    enc("tile_fence", 6, dep=DEP_MASK_12_17, prior=True),
 
     # Device memory and uniform-to-GPR moves.
     enc("device_load", 14, [gpr(DST, widths=W16_32_64, align=1), gpr(INDEX)],
@@ -590,6 +590,13 @@ ENCODINGS: tuple[Encoding, ...] = (
     enc("pack_srgb_4x8", 20, [gpr(DST), *src_gprs(4)], dep=DEP_MASK_12_17, retains=True,
         split_result=True, half_srcs=0xf, half_hi=0xf),
     enc("unpack_norm_f16", 8, [gpr(DST), gpr(SRC0)], dep=DEP_MASK_12_17, retains=True),
+    enc("pack_norm_part", 10, gprs(DST, SRC0, SRC1), dep=DEP_MASK_12_17, retains=True,
+        half_srcs=0x3, half_hi=0x3),
+    enc("half_conv", 6, gprs(DST, SRC0), dep=DEP_IDX_45_47, retains=True),
+    enc("bfloat_conv", 8, gprs(DST, SRC0), dep=DEP_MASK_45_61, retains=True),
+    enc("zero_hi16", 4, [gpr(DST)]),
+    enc("get_sr16", 4, [gpr(DST)]),
+    enc("pub_mov", 4, [pub(DST), gpr(SRC0)]),
 )
 
 
@@ -1282,6 +1289,11 @@ VIR_OPCODES: tuple[VirOpcode, ...] = (
     vir("ENTRY_REG", K_PSEUDO, arity=0),
     _fixed_bytes("ABI_RETURN", "abi_return", (0x8F, 0x02, 0x54, 0x00),
                  props=(P_OPT_BAR, P_CTRL, P_NO_DEST)),
+    vir("PACK_NORM_PART", K_CUSTOM, enc_name="pack_norm_part", arity=2,
+        half=0x3, half_hi=0x3, props=(P_PURE, P_FP16_HALF)),
+    vir("HALF_CONV", K_CUSTOM, arity=1, props=P_PURE),
+    vir("ZERO_HI16", K_CUSTOM, enc_name="zero_hi16", arity=0, props=P_PURE),
+    vir("PUB_MOV", K_CUSTOM, enc_name="pub_mov", arity=1),
 )
 
 
@@ -2190,8 +2202,10 @@ PACK_FORMATS: tuple[PackFormat, ...] = (
           BF_DST_SCAT_LO, _bf("selector", 8, 8), _bf("datapath", 16, 6), BF_SLOT0_29),
     _pfmt("get_sr8", 8, {0: 0x0C, 2: 0x01, 3: 0x06},
           BF_DST_SCAT60, _bf("selector", 8, 8), _bf("datapath_hi", 17, 5), BF_SLOT0_29),
-    _pfmt("get_sr_zext16", 8, {0: 0x04, 2: 0x10, 3: 0x06, 4: 0x03, 7: 0x01},
-          _sbf("dst0", (4, 4), (22, 2)), _bf("selector", 8, 8), _sbf("dst1", (36, 4), (54, 2))),
+    _pfmt("get_sr16_4", 4, {0: 0x04, 2: 0x10, 3: 0x06},
+          BF_DST_SCAT_LO, _bf("selector", 8, 8)),
+    _pfmt("get_sr16_8", 8, {0: 0x04, 2: 0x11, 3: 0x06},
+          BF_DST_SCAT60, _bf("selector", 8, 8)),
     _pfmt("get_sr_async4", 4, {0: 0x0C, 2: 0x10, 3: 0x06}, BF_DST_SCAT_LO, _bf("selector", 8, 8)),
     _pfmt("device_load", 14, {0: 0x67, 2: 0x44, 11: 0x40},
           _bf("has_next", 20, 1), BF_DST_LIN, _bf("binding", 32, 8), _bf("enc_idx", 40, 8),
@@ -2251,9 +2265,6 @@ PACK_FORMATS: tuple[PackFormat, ...] = (
     _pfmt("ior_uniform", 10, {0: 0x0B, 1: 0x01, 2: 0x37, 3: 0x01, 4: 0x82, 5: 0x08},
           BF_DST_SCAT44, _sbf("uni", (9, 6), (19, 1), (40, 1)),
           _sbf("src", (25, 6), (42, 1)), _bf("live", 31, 1), _bf("live_clr", 20, 1, overlay=True)),
-    _pfmt("pub_mov10", 10, {0: 0x0B, 1: 0x01, 2: 0x27, 4: 0x42},
-          _sbf("dst", (4, 4), (22, 2), (44, 1), (50, 1)),
-          _sbf("src", (9, 6), (40, 1)), _bf("live", 15, 1), _bf("disc", 19, 1)),
     _pfmt("float2_imm", 8, {0: 0x09, 2: 0x34, 3: 0x01, 4: 0x80},
           BF_DST_SCAT44, _bf("enc", 8, 8), _bf("op_mul", 16, 1), _bf("sign", 19, 1),
           _bf("ext", 32, 1), _bf("low", 35, 1), _sbf("src", (25, 6), (42, 1)),
@@ -2389,8 +2400,9 @@ VIR_PACK_RULES: tuple[VirPackRule, ...] = (
                 guard="I->immediate == 0x700 || I->immediate == 0xf00 || I->immediate == 0x600 || "
                       "(I->immediate & ~0xfcu) == 0x800 || I->immediate == 1"),
     VirPackRule("TILE_FENCE", 6, {0: 0x07, 1: 0x02, 2: 0x54}, (_fb(24, 16, "I->immediate"),),
-                guard="I->immediate == 0x300 || (I->immediate & ~0xfcu) == 0 || "
-                      "(I->immediate & ~0xfcu) == 0x200 || I->immediate == 1"),
+                guard="(I->immediate == 0x300 || (I->immediate & ~0xfcu) == 0 || "
+                      "(I->immediate & ~0xfcu) == 0x200 || I->immediate == 1) && "
+                      "(I->scoreboard_slot == AGX_APPLE9_SCOREBOARD_SLOT_NONE || I->immediate == 0x300)"),
     VirPackRule("TILE_LOAD", 12, {0: 0x67, 1: 0x0E, 2: 0x54, 6: 0x01, 7: 0x4E},
                 (_fb(BF_DST_LIN, "dst"), _fb(41, 6, "I->immediate"), _fb(63, 3, "slot0")),
                 enc="AGX_APPLE9_ENC_TILE_LOAD", nr_srcs=0, imm_max=63, prod_slot=True),
@@ -2519,15 +2531,15 @@ VIR_PACK_RULES: tuple[VirPackRule, ...] = (
                 enc="*", nr_srcs=6, src_max=(253,) + (256,) * 3 + ("AGX_APPLE9_GPR_COUNT - 1", "AGX_APPLE9_GPR_COUNT"),
                 src_contig=((0, 4), (4, 2)), src_align=((0, 3),),
                 guard=f"!I->texture_uniform_bindless && agx_apple9_image_store_pub_count(I) == 4u && {_IMG_COMMON_GUARD}"),
-    VirPackRule("BLOCK_IMAGE_STORE", 18,
-                {0: 0x57, 1: 0x10, 2: 0x54, 7: 0x80, 10: 0x01, 12: 0x07, 13: 0x12, 14: 0x54, 16: 0x03},
+    VirPackRule("BLOCK_IMAGE_STORE", 12,
+                {0: 0x57, 1: 0x10, 2: 0x54, 7: 0x80, 10: 0x01},
                 (_fb(25, 8, "s0"), _fb(44, 8, "I->texture_index"), _fb(64, 12, _BLK_MODE), _fb(76, 4, "I->immediate")),
                 enc="AGX_APPLE9_ENC_BLOCK_IMAGE_STORE", nr_srcs=3,
                 src_max=(253, "AGX_APPLE9_PUBLICATION_COUNT", "AGX_APPLE9_PUBLICATION_COUNT"), src_contig=((0, 3),),
                 src_align=((0, 3),), imm_max=15,
                 guard="I->texture_dimension == 0 && !I->texture_multisampled"),
-    VirPackRule("BLOCK_IMAGE_STORE", 18,
-                {0: 0x57, 1: 0x10, 2: 0x54, 7: 0x80, 10: 0x01, 12: 0x07, 13: 0x12, 14: 0x54, 16: 0x03},
+    VirPackRule("BLOCK_IMAGE_STORE", 12,
+                {0: 0x57, 1: 0x10, 2: 0x54, 7: 0x80, 10: 0x01},
                 (_fb(25, 8, "s0"), _fb(44, 8, "I->texture_index"), _fb(64, 12, _BLK_MODE), _fb(76, 4, "I->immediate")),
                 enc="AGX_APPLE9_ENC_BLOCK_IMAGE_STORE_EXTENDED", nr_srcs=4,
                 src_max=(253, "AGX_APPLE9_PUBLICATION_COUNT", "AGX_APPLE9_PUBLICATION_COUNT", "AGX_APPLE9_PUBLICATION_COUNT"),
@@ -2548,6 +2560,60 @@ VIR_PACK_RULES: tuple[VirPackRule, ...] = (
                 src_max=("AGX_APPLE9_GPR_COUNT - 1", "AGX_APPLE9_GPR_COUNT", "AGX_APPLE9_GPR_COUNT"),
                 src_contig=((0, 2),),
                 guard="I->memory_components == 2 && I->atomic_op == AGX_APPLE9_ATOMIC_CMPXCHG"),
+    VirPackRule("PACK_NORM_PART", 10, {0: 0x97, 1: 0x04, 2: 0x54, 4: 0x02, 8: 0x44},
+                (_fb(24, 1, "(I->immediate >> 8) & 1u"), _fb(BF_DST_LIN, "dst"),
+                 _fb(41, 1, "!!(I->src_hi_mask & 1u)"), _fb(42, 7, "s0"),
+                 _fb(50, 1, "!!(I->src_hi_mask & 2u)"), _fb(51, 7, "s1"),
+                 _fb(59, 2, "(I->src_half_mask & 1u) ? 1u : 2u"),
+                 _fb(61, 2, "(I->src_half_mask & 2u) ? 1u : 2u"),
+                 _fb(72, 8, "I->immediate & 0xffu")),
+                guard="agx_apple9_vir_dest_components(I) == 1 && "
+                      "!(I->src_hi_mask & ~I->src_half_mask) && !(I->immediate & ~0x1ffu) && "
+                      "((I->immediate & 0xffu) == 0x82u || (I->immediate & 0xffu) == 0x42u || "
+                      "(I->immediate & 0xffu) == 0xc2u || (I->immediate & 0xffu) == 0x62u || "
+                      "(I->immediate & 0xffu) == 0x22u || (I->immediate & 0xffu) == 0xa2u)"),
+    VirPackRule("HALF_CONV", 6, {0: 0x01, 1: 0x01, 2: 0x1C, 3: 0x81, 5: 0x02},
+                (_fb(3, 1, "!!(I->immediate & AGX_APPLE9_HALF_CONV_WIDEN)"),
+                 _fb(_bf("widen_w", 8, 1, overlay=True), "!(I->immediate & AGX_APPLE9_HALF_CONV_WIDEN)"),
+                 _fb(BF_DST_SCAT44, "dst"), _fb(_sbf("src", (9, 6), (40, 1)), "s0"),
+                 _fb(15, 1, "live0"), _fb(_bf("disc", 19, 1, overlay=True), "!live0"),
+                 _fb(34, 1, "!!(I->immediate & AGX_APPLE9_HALF_CONV_DST_HI)"),
+                 _fb(35, 1, "!!(I->immediate & AGX_APPLE9_HALF_CONV_SRC_HI)")),
+                enc="AGX_APPLE9_ENC_HALF_CONV",
+                guard="!(I->immediate & ~(AGX_APPLE9_HALF_CONV_WIDEN | "
+                      "AGX_APPLE9_HALF_CONV_DST_HI | AGX_APPLE9_HALF_CONV_SRC_HI))"),
+    VirPackRule("HALF_CONV", 8, {0: 0x01, 1: 0x01, 2: 0x1C, 3: 0x81, 4: 0x01, 5: 0x02, 6: 0x40},
+                (_fb(BF_DST_SCAT44, "dst"), _fb(_sbf("src", (9, 6), (40, 1)), "s0"),
+                 _fb(15, 1, "live0"), _fb(_bf("disc", 19, 1, overlay=True), "!live0"),
+                 _fb(34, 1, "!!(I->immediate & AGX_APPLE9_HALF_CONV_DST_HI)")),
+                enc="AGX_APPLE9_ENC_BFLOAT_CONV",
+                guard="(I->immediate & AGX_APPLE9_HALF_CONV_BFLOAT) && "
+                      "!(I->immediate & ~(AGX_APPLE9_HALF_CONV_BFLOAT | AGX_APPLE9_HALF_CONV_DST_HI))"),
+    VirPackRule("ZERO_HI16", 4, {0: 0x03, 3: 0x01}, (_fb(BF_DST_SCAT_LO, "dst"),),
+                dest_max=64, imm_max=0),
+    VirPackRule("ZERO_HI16", 8, {0: 0x04, 1: 0x80, 2: 0x06},
+                (_fb(_sbf("dst", (4, 4), (22, 2), (19, 1)), "dst"),),
+                imm_max=0),
+    VirPackRule("PUB_MOV", 4, {0: 0x0B, 2: 0x21, 3: 0x04},
+                (_fb(BF_DST_SCAT_LO, "dst"), _fb(_sbf("src", (9, 6), (28, 1)), "s0"),
+                 _fb(15, 1, "live0"), _fb(19, 1, "!live0")),
+                dest_max=64,
+                guard="!(I->immediate & ~(AGX_APPLE9_PUB_MOV_MODE_MASK | AGX_APPLE9_PUB_MOV_SLOT1_HAZARD)) && "
+                      "(I->immediate & AGX_APPLE9_PUB_MOV_MODE_MASK) == AGX_APPLE9_PUB_MOV_NORMAL && "
+                      "agx_apple9_vir_dest_components(I) == 1 && "
+                      "I->producer_scoreboard_slot == AGX_APPLE9_SCOREBOARD_SLOT_NONE"),
+    VirPackRule("PUB_MOV", 10, {0: 0x0B, 1: 0x01, 2: 0x27, 4: 0x42},
+                (_fb(_sbf("dst", (4, 4), (22, 2), (44, 1), (50, 1)), "dst"),
+                 _fb(_sbf("src", (9, 6), (40, 1)), "s0"),
+                 _fb(15, 1, "live0"), _fb(19, 1, "!live0"),
+                 _fb(68, 1, "(I->immediate & AGX_APPLE9_PUB_MOV_MODE_MASK) == AGX_APPLE9_PUB_MOV_PAIR_LANE_MAJOR")),
+                dest_max="AGX_APPLE9_PUBLICATION_COUNT",
+                guard="!(I->immediate & ~(AGX_APPLE9_PUB_MOV_MODE_MASK | AGX_APPLE9_PUB_MOV_SLOT1_HAZARD)) && "
+                      "(I->immediate & AGX_APPLE9_PUB_MOV_MODE_MASK) <= AGX_APPLE9_PUB_MOV_PAIR_SPLIT && "
+                      "I->producer_scoreboard_slot == AGX_APPLE9_SCOREBOARD_SLOT_NONE && "
+                      "((I->immediate & AGX_APPLE9_PUB_MOV_MODE_MASK) == AGX_APPLE9_PUB_MOV_PAIR_SPLIT "
+                      "? (agx_apple9_vir_dest_components(I) == 2 && phys[I->dest] <= AGX_APPLE9_PUBLICATION_COUNT - 2 && !(phys[I->dest] & 1u)) "
+                      ": agx_apple9_vir_dest_components(I) == 1)"),
 )
 
 
