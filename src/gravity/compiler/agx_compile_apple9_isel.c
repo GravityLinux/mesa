@@ -1679,8 +1679,9 @@ apple9_lower_dag_scalar(struct apple9_dag_lower *lower, nir_scalar scalar)
          bool fetch = tex->op == nir_texop_txf;
          unsigned sampler =
             util_bitcount(lower->sampler_mask & BITFIELD_MASK(tex->sampler_index));
-         uint32_t one = fetch ? AGX_APPLE9_VREG_INVALID
-                              : apple9_dag_imm(lower, 0x3f800000);
+         uint32_t one = (fetch || !tex->is_array)
+                           ? AGX_APPLE9_VREG_INVALID
+                           : apple9_dag_imm(lower, 0x3f800000);
          result = a9_tex_1d(&lower->program, coords[0],
                             tex->is_array ? coords[1] : AGX_APPLE9_VREG_INVALID,
                             one, texture, sampler, fetch);
@@ -1820,8 +1821,10 @@ apple9_lower_dag_scalar(struct apple9_dag_lower *lower, nir_scalar scalar)
             uint32_t packed_const = 0;
             bool use_imm_lod = false;
             bool use_zero_bias = false;
+            bool use_fetch0 = false;
             uint8_t uq4_2 = 0;
-            if ((tex->op == nir_texop_txl || tex->op == nir_texop_txb) &&
+            if ((tex->op == nir_texop_txl || tex->op == nir_texop_txb ||
+                 tex->op == nir_texop_txf) &&
                 dimension == 0 && !tex->is_array && !tex->is_shadow &&
                 !tex->is_sparse &&
                 !(tex->backend_flags & AGX_APPLE9_TEXTURE_LOD_QUERY) &&
@@ -1837,10 +1840,13 @@ apple9_lower_dag_scalar(struct apple9_dag_lower *lower, nir_scalar scalar)
                      use_imm_lod = !handle_count || uq4_2 == 0;
                   }
                } else if (packed_const == 0) {
-                  use_zero_bias = true;
+                  if (tex->op == nir_texop_txf)
+                     use_fetch0 = true;
+                  else
+                     use_zero_bias = true;
                }
             }
-            if (use_imm_lod || use_zero_bias) {
+            if (use_imm_lod || use_zero_bias || use_fetch0) {
                result = a9_tex_2d(&lower->program, coords, use_imm_lod, uq4_2,
                                   texture, sampler);
             } else {
@@ -3725,13 +3731,35 @@ apple9_emit_graphics_output(struct apple9_dag_lower *lower,
    if (!count)
       return true;
 
+   if (lower->share_exports &&
+       lower->cache.export_memo_block != lower->active_nir_block) {
+      lower->cache.export_memo_block = lower->active_nir_block;
+      lower->cache.export_memo_count = 0;
+   }
+
+   nir_scalar chased[4];
+   uint32_t memo_pub[4];
+   for (unsigned k = 0; k < count; ++k) {
+      chased[k] = apple9_chase_trivial(scalars[k]);
+      memo_pub[k] = AGX_APPLE9_VREG_INVALID;
+      for (unsigned m = 0;
+           lower->share_exports && m < lower->cache.export_memo_count; ++m) {
+         if (lower->cache.export_memo[m].scalar.def == chased[k].def &&
+             lower->cache.export_memo[m].scalar.comp == chased[k].comp) {
+            memo_pub[k] = lower->cache.export_memo[m].publication;
+            break;
+         }
+      }
+   }
+
    /* Keep pending export publications isolated from GPR-writing ALU so their
     * borrowed source registers are never clobbered before VARY_STORE retires.
-    * Flush before lowering any source not already in a GPR. */
+    * Flush before lowering any source not already in a GPR or memoized. */
    if (lower->pending_vary_store_count > 0) {
       bool all_ready = true;
       for (unsigned k = 0; all_ready && k < count; ++k) {
-         if (!apple9_dag_scalar_cached(lower, scalars[k]))
+         if (memo_pub[k] == AGX_APPLE9_VREG_INVALID &&
+             !apple9_dag_scalar_cached(lower, scalars[k]))
             all_ready = false;
       }
       if (!all_ready && !apple9_flush_vary_stores(lower))
@@ -3740,15 +3768,13 @@ apple9_emit_graphics_output(struct apple9_dag_lower *lower,
 
    uint32_t values[4];
    for (unsigned k = 0; k < count; ++k) {
+      if (memo_pub[k] != AGX_APPLE9_VREG_INVALID) {
+         values[k] = AGX_APPLE9_VREG_INVALID;
+         continue;
+      }
       values[k] = apple9_lower_dag_scalar(lower, scalars[k]);
       if (values[k] == AGX_APPLE9_VREG_INVALID)
          return false;
-   }
-
-   if (lower->share_exports &&
-       lower->cache.export_memo_block != lower->active_nir_block) {
-      lower->cache.export_memo_block = lower->active_nir_block;
-      lower->cache.export_memo_count = 0;
    }
 
    for (unsigned k = 0; k < count; ++k) {
@@ -3763,8 +3789,10 @@ apple9_emit_graphics_output(struct apple9_dag_lower *lower,
        * several UVS slots (a clip distance's varying and rasterizer copies)
        * publishes once. UVS transport is untyped: IOR(v, v) packs to 4B MOV4
        * on slot 1. */
-      uint32_t exported = AGX_APPLE9_VREG_INVALID;
-      for (unsigned m = 0; lower->share_exports && m < lower->cache.export_memo_count; ++m) {
+      uint32_t exported = memo_pub[k];
+      for (unsigned m = 0; lower->share_exports &&
+                           exported == AGX_APPLE9_VREG_INVALID &&
+                           m < lower->cache.export_memo_count; ++m) {
          if (lower->cache.export_memo[m].value == values[k])
             exported = lower->cache.export_memo[m].publication;
       }
@@ -3775,7 +3803,7 @@ apple9_emit_graphics_output(struct apple9_dag_lower *lower,
          if (lower->share_exports && exported != AGX_APPLE9_VREG_INVALID &&
              lower->cache.export_memo_count < AGX_APPLE9_PUBLICATION_COUNT) {
             lower->cache.export_memo[lower->cache.export_memo_count++] =
-               (struct agx_apple9_export_memo){values[k], exported, true};
+               (struct agx_apple9_export_memo){chased[k], values[k], exported, true};
          }
       }
       if (exported == AGX_APPLE9_VREG_INVALID)
@@ -4631,6 +4659,9 @@ apple9_emit_block(struct apple9_dag_lower *lower, struct util_dynarray *stores,
                   result = a9_tex_volume(&lower->program, coords, word3, 0,
                                          sampler, vir_dim, 0, false, false,
                                          false);
+               } else if (lod_zero && !emit_sparse) {
+                  result = a9_tex_2d(&lower->program, coords, false, 0, 0,
+                                     sampler);
                } else {
                   result = a9_tex_lod(&lower->program, coords, packed_lod, 0,
                                       sampler, false);

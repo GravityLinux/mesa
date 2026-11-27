@@ -121,7 +121,9 @@ TEST(Apple9ObjectEncoding, GridExportPublicationField)
    I.scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_NONE;
    uint8_t phys[] = {128};
    agx_apple9_packed_instruction packed;
-   EXPECT_FALSE(agx_apple9_pack_vir_instruction(&I, phys, &packed, nullptr));
+   ASSERT_TRUE(agx_apple9_pack_vir_instruction(&I, phys, &packed, nullptr));
+   EXPECT_EQ(packed.bytes[3], 0x00u);
+   EXPECT_EQ(packed.bytes[4], 0x01u);
 }
 
 /* Abstract clobbering leaf for the allocator/layout oracle. Grid semantics

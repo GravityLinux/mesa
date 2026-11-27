@@ -8,6 +8,7 @@
 #include "agx_compile.h"
 
 struct agx_apple9_export_memo {
+   nir_scalar scalar;
    uint32_t value, publication;
    bool raw;
 };

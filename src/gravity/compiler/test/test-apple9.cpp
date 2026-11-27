@@ -8012,9 +8012,10 @@ TEST(Apple9Machine, RenderPublicationOperands)
    const uint8_t expected[] = {0x79, 0x21, 0x3d, 0x23, 0x41, 0, 0, 0};
    ASSERT_EQ(packed.length, sizeof(expected));
    EXPECT_EQ(memcmp(packed.bytes, expected, sizeof(expected)), 0);
-   const uint8_t bad_dest[] = {128, 16, 17};
-   EXPECT_FALSE(
-      agx_apple9_pack_vir_instruction(&mul, bad_dest, &packed, &reason));
+   const uint8_t hi_dest[] = {128, 16, 17};
+   ASSERT_TRUE(
+      agx_apple9_pack_vir_instruction(&mul, hi_dest, &packed, &reason));
+   EXPECT_EQ(packed.bytes[6] & 0x04, 0x04);
    const uint8_t bad_source[] = {7, 96, 17};
    EXPECT_FALSE(
       agx_apple9_pack_vir_instruction(&mul, bad_source, &packed, &reason));
@@ -10065,11 +10066,16 @@ TEST(Apple9Packer, IntegerPublicationBoundsAllRegisterOperands)
    const char *reason = nullptr;
    for (unsigned operand = 0; operand < 3; ++operand) {
       uint8_t phys[] = {16, 20, 21};
-      phys[operand] = operand == 0 ? 127 : 95;
+      phys[operand] = operand == 0 ? 255 : 95;
       ASSERT_TRUE(agx_apple9_pack_vir_instruction(&instruction, phys, &packed, &reason));
       EXPECT_EQ(packed.bytes[4] & 0x40, 0x40);
-      phys[operand] = operand == 0 ? 128 : 96;
-      EXPECT_FALSE(agx_apple9_pack_vir_instruction(&instruction, phys, &packed, &reason));
+      if (operand == 0) {
+         EXPECT_EQ(packed.bytes[5] & 0x10, 0x10);
+         EXPECT_EQ(packed.bytes[6] & 0x04, 0x04);
+      } else {
+         phys[operand] = 96;
+         EXPECT_FALSE(agx_apple9_pack_vir_instruction(&instruction, phys, &packed, &reason));
+      }
    }
 }
 
@@ -10106,11 +10112,11 @@ TEST(Apple9Packer, ImageWriteDataTypeSelectsFloatOrInteger)
 
 TEST(Apple9Allocator, PublicationsDoNotOccupyGprs)
 {
-   for (unsigned count : {1u, 36u, 64u, 65u, 96u, 128u, 129u}) {
+   for (unsigned count : {1u, 36u, 64u, 65u, 96u, 128u, 129u, 255u, 256u}) {
       agx_apple9_vir_program program;
       agx_apple9_vir_init(&program);
-      uint32_t publications[129];
-      uint32_t ordinary[129];
+      uint32_t publications[256];
+      uint32_t ordinary[256];
       for (unsigned i = 0; i < count; ++i) {
          ordinary[i] = agx_apple9_vir_emit(
             &program, AGX_APPLE9_VIR_IMM, AGX_APPLE9_ENC_MOV_IMM32,
@@ -10127,24 +10133,24 @@ TEST(Apple9Allocator, PublicationsDoNotOccupyGprs)
             &program, AGX_APPLE9_VIR_VARY_STORE, AGX_APPLE9_ENC_VARY_STORE,
             &publications[i], 1, 0));
       const char *reason = nullptr;
-      if (count > AGX_APPLE9_PUBLICATION_COUNT) {
+      if (count > AGX_APPLE9_ALLOCATABLE_PUBLICATION_COUNT) {
          EXPECT_FALSE(agx_apple9_allocate_publications(&program, &reason));
          ASSERT_NE(reason, nullptr);
          EXPECT_NE(strstr(reason, "publication slots"), nullptr);
       } else {
          ASSERT_TRUE(agx_apple9_allocate_publications(&program, &reason)) << reason;
          EXPECT_EQ(program.publication_count, count);
-         bool seen[AGX_APPLE9_PUBLICATION_COUNT] = {};
+         bool seen[AGX_APPLE9_ALLOCATABLE_PUBLICATION_COUNT] = {};
          for (unsigned i = 0; i < count; ++i) {
             EXPECT_TRUE(program.publication[publications[i]]);
             EXPECT_FALSE(program.publication[ordinary[i]]);
             program.phys[ordinary[i]] = 16;
-            ASSERT_LT(program.phys[publications[i]], AGX_APPLE9_PUBLICATION_COUNT);
+            ASSERT_LT(program.phys[publications[i]], AGX_APPLE9_ALLOCATABLE_PUBLICATION_COUNT);
             unsigned index = program.phys[publications[i]];
             EXPECT_FALSE(seen[index]);
             seen[index] = true;
          }
-         if (count == AGX_APPLE9_PUBLICATION_COUNT) {
+         if (count == AGX_APPLE9_ALLOCATABLE_PUBLICATION_COUNT) {
             program.dependencies_finalized = true;
             EXPECT_TRUE(seen[program.phys[ordinary[0]]]);
             program.phys[publications[1]] = program.phys[publications[0]];
@@ -12623,8 +12629,8 @@ TEST(Apple9Allocator, SharedPublicationsCoverFullNamespace)
    auto block = agx_apple9_block_create(&p);
    block->nir = &logical;
    agx_apple9_block_begin(&p, block);
-   uint32_t publications[AGX_APPLE9_PUBLICATION_COUNT];
-   for (unsigned i = 0; i < AGX_APPLE9_PUBLICATION_COUNT; ++i) {
+   uint32_t publications[AGX_APPLE9_ALLOCATABLE_PUBLICATION_COUNT];
+   for (unsigned i = 0; i < AGX_APPLE9_ALLOCATABLE_PUBLICATION_COUNT; ++i) {
       auto value = agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_IMM,
          AGX_APPLE9_ENC_MOV_IMM32, nullptr, 0, 0x3f000000 + i);
       uint32_t sources[] = {value, value};
@@ -12636,8 +12642,8 @@ TEST(Apple9Allocator, SharedPublicationsCoverFullNamespace)
          AGX_APPLE9_VIR_VARY_STORE, AGX_APPLE9_ENC_VARY_STORE, &value, 1, 0));
    const char *reason = nullptr;
    ASSERT_TRUE(agx_apple9_allocate_shared(&p, nir.shader, &reason)) << reason;
-   EXPECT_EQ(p.publication_count, AGX_APPLE9_PUBLICATION_COUNT);
-   bool seen[AGX_APPLE9_PUBLICATION_COUNT] = {};
+   EXPECT_EQ(p.publication_count, AGX_APPLE9_ALLOCATABLE_PUBLICATION_COUNT);
+   bool seen[AGX_APPLE9_ALLOCATABLE_PUBLICATION_COUNT] = {};
    for (unsigned i = 0; i < p.instruction_count; ++i) {
       const auto *ins = a9_test_instr(&p, i);
       if (ins->encoding != AGX_APPLE9_ENC_VARY_STORE)
@@ -12645,12 +12651,13 @@ TEST(Apple9Allocator, SharedPublicationsCoverFullNamespace)
       ASSERT_LT(ins->src[0], p.value_count);
       ASSERT_TRUE(p.publication[ins->src[0]]);
       unsigned index = p.phys[ins->src[0]];
-      ASSERT_LT(index, AGX_APPLE9_PUBLICATION_COUNT);
+      ASSERT_LT(index, AGX_APPLE9_ALLOCATABLE_PUBLICATION_COUNT);
       EXPECT_FALSE(seen[index]);
       seen[index] = true;
       agx_apple9_packed_instruction packed = {};
       ASSERT_TRUE(agx_apple9_pack_vir_instruction(ins, p.phys, &packed, &reason));
-      EXPECT_EQ(packed.bytes[3], index << 1);
+      EXPECT_EQ(packed.bytes[3], (uint8_t)((index & 0x7fu) << 1));
+      EXPECT_EQ(packed.bytes[4] & 0x01u, index >> 7);
    }
    for (bool present : seen)
       EXPECT_TRUE(present);
@@ -12840,7 +12847,9 @@ TEST(Apple9Encoding, BlockExportUsesAllocatedTupleAndImageSlot)
    EXPECT_EQ(packed.bytes[9], 0x15);
    phys[1] = 9;
    store.texture_index = 16;
-   EXPECT_FALSE(agx_apple9_pack_vir_instruction(&store, phys, &packed, &reason));
+   ASSERT_TRUE(agx_apple9_pack_vir_instruction(&store, phys, &packed, &reason));
+   EXPECT_EQ(packed.bytes[5] & 0xf0u, 0x00u);
+   EXPECT_EQ(packed.bytes[6] & 0x0fu, 0x01u);
 }
 
 TEST(Apple9Allocator, SharedLoadHandoffRetainsValuesAndCompletesVectorSiblings)
@@ -13981,7 +13990,7 @@ TEST(Apple9Compiler, FullRasterInterfaceFitsUvsAndPublications)
          ASSERT_TRUE(ok) << count << ": " << (reason ?: "");
          EXPECT_EQ(out.info.apple9_varyings.count, count + clips);
          EXPECT_EQ(out.info.apple9_clip_distance_count, clips);
-         EXPECT_LE(out.info.apple9_publication_count, 128u);
+         EXPECT_LE(out.info.apple9_publication_count, AGX_APPLE9_PUBLICATION_COUNT);
          free(out.binary);
          ralloc_free(b.shader);
       }
@@ -19583,11 +19592,13 @@ TEST(Apple9Compiler, MemoryCoherentDeviceBits)
       ins.texture_dimension = c.dim;
       ins.memory_bits = c.bits;
       ins.immediate = c.integer;
-      ins.nr_srcs = 10;
-      for (unsigned i = 0; i < 8; ++i)
+      const unsigned pub_count =
+         (!c.layered && c.dim == 0 && c.bits == 16) ? 4u : 8u;
+      ins.nr_srcs = pub_count + 2u;
+      for (unsigned i = 0; i < pub_count; ++i)
          ins.src[i] = i;
-      ins.src[8] = 8;
-      ins.src[9] = 9;
+      ins.src[pub_count] = 8;
+      ins.src[pub_count + 1] = 9;
       ins.producer_scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_1;
 
       agx_apple9_packed_instruction norm = {}, coh = {};
@@ -20188,7 +20199,7 @@ TEST(Apple9CompactIsa, GoldenUniformBindlessTextureImageAndInlineImmLod)
          EXPECT_EQ(packed.bytes[14], tc.exp_b14);
          EXPECT_EQ(packed.bytes[15], tc.exp_b15);
       }
-      /* Reject u128+ and reject non-zero imm LOD in 20B bindless mode. */
+      /* Accept u128+ (bit 123 = u[7]) and reject non-zero imm LOD in 20B bindless mode. */
       uint8_t phys[6] = {0, 1, 2, 3, 0, 1};
       agx_apple9_vir_instr bad = {
          .op = AGX_APPLE9_VIR_TEXTURE_SAMPLE,
@@ -20196,15 +20207,18 @@ TEST(Apple9CompactIsa, GoldenUniformBindlessTextureImageAndInlineImmLod)
          .dest = 0,
          .dest_components = 4,
          .texture_index = 128,
-         .sampler_index = 10,
+         .sampler_index = 130,
          .src = {4, 5},
          .texture_uniform_bindless = true,
          .sampler_uniform_bindless = true,
          .nr_srcs = 2,
          .producer_scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_1,
       };
-      EXPECT_FALSE(agx_apple9_pack_vir_instruction(&bad, phys, &packed, &reason));
+      ASSERT_TRUE(agx_apple9_pack_vir_instruction(&bad, phys, &packed, &reason));
+      EXPECT_EQ(packed.bytes[15] & 0x08u, 0x08u);
+      EXPECT_EQ(packed.bytes[14] & 0x20u, 0x20u);
       bad.texture_index = 10;
+      bad.sampler_index = 10;
       bad.texture_imm_lod = true;
       bad.texture_imm_lod_uq4_2 = 2;
       EXPECT_FALSE(agx_apple9_pack_vir_instruction(&bad, phys, &packed, &reason));
@@ -20230,11 +20244,13 @@ TEST(Apple9CompactIsa, GoldenUniformBindlessTextureImageAndInlineImmLod)
       ASSERT_EQ(packed.length, 16u);
       EXPECT_EQ(memcmp(packed.bytes, exp_u8, 16), 0);
 
-      /* Odd uniform index or u128+ must be rejected. */
+      /* Odd uniform index must be rejected; even u128..u254 sets bit 64 (b8[0]). */
       ins.texture_index = 9;
       EXPECT_FALSE(agx_apple9_pack_vir_instruction(&ins, phys, &packed, &reason));
       ins.texture_index = 128;
-      EXPECT_FALSE(agx_apple9_pack_vir_instruction(&ins, phys, &packed, &reason));
+      ASSERT_TRUE(agx_apple9_pack_vir_instruction(&ins, phys, &packed, &reason));
+      EXPECT_EQ(packed.bytes[7], 0x00u);
+      EXPECT_EQ(packed.bytes[8], 0x21u);
    }
 
    /* 4. Optimizer folds uniform bindless handles in VIR_TEXTURE_SAMPLE & VIR_IMAGE_STORE. */
@@ -23404,4 +23420,434 @@ TEST(Apple9Compiler, UnplacedBlockPhiReindexSafe)
    EXPECT_EQ(a9_test_instr(&p, 1), phi0);
 
    agx_apple9_vir_finish(&p);
+}
+
+TEST(Apple9IsaUncap, WaveR2Commit1TextureImageBlockTilePubUncaps)
+{
+   struct agx_apple9_packed_instruction packed = {};
+   const char *reason = nullptr;
+
+   /* 1. Non-bindless texture_* dst>=64 and straddling r62..r65 promote to 20B
+    *    (b9|=0x02, b19[1]=dst[6]), and coord cr>=32 sets b16[2:0]=coord[7:5]. */
+   {
+      for (unsigned dst : {62u, 64u, 65u, 80u, 92u}) {
+         uint8_t phys[6] = {(uint8_t)dst, (uint8_t)(dst + 1), (uint8_t)(dst + 2),
+                            (uint8_t)(dst + 3), 0, 1};
+         agx_apple9_vir_instr tex = {};
+         tex.op = AGX_APPLE9_VIR_TEXTURE_SAMPLE;
+         tex.encoding = AGX_APPLE9_ENC_TEXTURE_SAMPLE;
+         tex.dest = 0;
+         tex.dest_components = 4;
+         tex.nr_srcs = 2;
+         tex.src[0] = 4;
+         tex.src[1] = 5;
+         tex.producer_scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_1;
+         ASSERT_TRUE(agx_apple9_pack_vir_instruction(&tex, phys, &packed, &reason))
+            << (reason ?: "");
+         ASSERT_EQ(packed.length, 20u);
+         EXPECT_EQ(packed.bytes[9] & 0x02u, 0x02u);
+         EXPECT_EQ(packed.bytes[16] & 0x07u, 0u);
+         EXPECT_EQ((packed.bytes[19] >> 1) & 1u, dst >> 6);
+      }
+
+      for (unsigned coord : {32u, 64u, 128u, 254u}) {
+         uint8_t phys[6] = {0, 1, 2, 3, (uint8_t)coord, (uint8_t)(coord + 1)};
+         agx_apple9_vir_instr tex = {};
+         tex.op = AGX_APPLE9_VIR_TEXTURE_SAMPLE;
+         tex.encoding = AGX_APPLE9_ENC_TEXTURE_SAMPLE;
+         tex.dest = 0;
+         tex.dest_components = 4;
+         tex.nr_srcs = 2;
+         tex.src[0] = 4;
+         tex.src[1] = 5;
+         tex.producer_scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_1;
+         ASSERT_TRUE(agx_apple9_pack_vir_instruction(&tex, phys, &packed, &reason))
+            << (reason ?: "");
+         ASSERT_EQ(packed.length, 20u);
+         EXPECT_EQ(packed.bytes[9] & 0x02u, 0x02u);
+         EXPECT_EQ(packed.bytes[16] & 0x07u, coord >> 5);
+         EXPECT_EQ((packed.bytes[1] & 7u) | ((packed.bytes[3] & 3u) << 3), coord & 31u);
+      }
+      for (unsigned coord : {1u, 33u, 129u, 255u}) {
+         uint8_t phys[5] = {0, 1, 2, 3, (uint8_t)coord};
+         agx_apple9_vir_instr tex1d = {};
+         tex1d.op = AGX_APPLE9_VIR_TEXTURE_SAMPLE;
+         tex1d.encoding = AGX_APPLE9_ENC_TEXTURE_SAMPLE;
+         tex1d.texture_dimension = 5;
+         tex1d.dest = 0;
+         tex1d.dest_components = 4;
+         tex1d.nr_srcs = 1;
+         tex1d.src[0] = 4;
+         tex1d.producer_scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_1;
+         ASSERT_TRUE(agx_apple9_pack_vir_instruction(&tex1d, phys, &packed, &reason))
+            << (reason ?: "");
+         ASSERT_EQ(packed.length, coord >= 32u ? 20u : 14u);
+         if (coord >= 32u) {
+            EXPECT_EQ(packed.bytes[16] & 0x07u, coord >> 5);
+         }
+      }
+
+      for (unsigned coord : {4u, 36u, 248u}) {
+         uint8_t phys[5] = {0, 1, 2, 3, (uint8_t)coord};
+         agx_apple9_vir_instr grad2d = {};
+         grad2d.op = AGX_APPLE9_VIR_TEXTURE_SAMPLE;
+         grad2d.encoding = AGX_APPLE9_ENC_TEXTURE_GRAD;
+         grad2d.texture_dimension = 0;
+         grad2d.dest = 0;
+         grad2d.dest_components = 4;
+         grad2d.nr_srcs = 1;
+         grad2d.src[0] = 4;
+         grad2d.producer_scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_1;
+         ASSERT_TRUE(agx_apple9_pack_vir_instruction(&grad2d, phys, &packed, &reason))
+            << (reason ?: "");
+         EXPECT_EQ(packed.length, coord >= 32u ? 20u : 14u);
+         if (coord >= 32u) {
+            EXPECT_EQ(packed.bytes[16] & 0x07u, coord >> 5);
+         }
+      }
+      {
+         uint8_t phys[5] = {0, 1, 2, 3, 240};
+         agx_apple9_vir_instr grad3d = {};
+         grad3d.op = AGX_APPLE9_VIR_TEXTURE_SAMPLE;
+         grad3d.encoding = AGX_APPLE9_ENC_TEXTURE_GRAD;
+         grad3d.texture_dimension = 3;
+         grad3d.dest = 0;
+         grad3d.dest_components = 4;
+         grad3d.nr_srcs = 1;
+         grad3d.src[0] = 4;
+         grad3d.producer_scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_1;
+         ASSERT_TRUE(agx_apple9_pack_vir_instruction(&grad3d, phys, &packed, &reason))
+            << (reason ?: "");
+         ASSERT_EQ(packed.length, 20u);
+         EXPECT_EQ(packed.bytes[16] & 0x07u, 240u >> 5);
+         phys[4] = 8;
+         EXPECT_FALSE(agx_apple9_pack_vir_instruction(&grad3d, phys, &packed, &reason));
+      }
+   }
+
+   /* 2. Bindless uniform texture/sampler u128..u255 (bit 123 / bit 117 = u[7]). */
+   {
+      uint8_t phys[6] = {64, 65, 66, 67, 130, 131};
+      agx_apple9_vir_instr tex = {};
+      tex.op = AGX_APPLE9_VIR_TEXTURE_SAMPLE;
+      tex.encoding = AGX_APPLE9_ENC_TEXTURE_SAMPLE;
+      tex.dest = 0;
+      tex.dest_components = 4;
+      tex.nr_srcs = 2;
+      tex.src[0] = 4;
+      tex.src[1] = 5;
+      tex.texture_uniform_bindless = true;
+      tex.sampler_uniform_bindless = true;
+      tex.texture_index = 254;
+      tex.sampler_index = 252;
+      tex.producer_scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_1;
+      ASSERT_TRUE(agx_apple9_pack_vir_instruction(&tex, phys, &packed, &reason))
+         << (reason ?: "");
+      ASSERT_EQ(packed.length, 20u);
+      EXPECT_EQ(packed.bytes[15] & 0x08u, 0x08u);
+      EXPECT_EQ(packed.bytes[14] & 0x20u, 0x20u);
+      EXPECT_EQ(packed.bytes[16] & 0x07u, 130u >> 5);
+      EXPECT_EQ(packed.bytes[19] & 0x02u, 0x02u);
+   }
+
+   /* 3. image_write*: cr0..cr248 (f32 align=8), cr0..cr252 (f16 align=4),
+    *    odd GPR bindless pair (r65_r66), uniform bindless u0..u254 (bit 64). */
+   {
+      uint8_t phys[10] = {248, 249, 250, 251, 252, 253, 254, 255, 65, 66};
+      agx_apple9_vir_instr iw = {};
+      iw.op = AGX_APPLE9_VIR_IMAGE_STORE;
+      iw.encoding = AGX_APPLE9_ENC_IMAGE_WRITE;
+      iw.dest = AGX_APPLE9_VREG_INVALID;
+      iw.nr_srcs = 10;
+      for (unsigned i = 0; i < 10; ++i)
+         iw.src[i] = i;
+      iw.producer_scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_1;
+      ASSERT_TRUE(agx_apple9_pack_vir_instruction(&iw, phys, &packed, &reason))
+         << (reason ?: "");
+      ASSERT_EQ(packed.length, 16u);
+      EXPECT_EQ(packed.bytes[3], (uint8_t)((248u & 0x7fu) << 1));
+      EXPECT_EQ(packed.bytes[4] & 0x01u, 1u);
+      EXPECT_EQ(packed.bytes[7], (uint8_t)(65u << 1));
+
+      uint8_t phys16[4] = {132, 133, 134, 135};
+      agx_apple9_vir_instr iw16 = {};
+      iw16.op = AGX_APPLE9_VIR_IMAGE_STORE;
+      iw16.encoding = AGX_APPLE9_ENC_IMAGE_WRITE;
+      iw16.dest = AGX_APPLE9_VREG_INVALID;
+      iw16.memory_bits = 16;
+      iw16.texture_uniform_bindless = true;
+      iw16.texture_index = 254;
+      iw16.nr_srcs = 4;
+      for (unsigned i = 0; i < 4; ++i)
+         iw16.src[i] = i;
+      iw16.producer_scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_1;
+      ASSERT_TRUE(agx_apple9_pack_vir_instruction(&iw16, phys16, &packed, &reason))
+         << (reason ?: "");
+      ASSERT_EQ(packed.length, 16u);
+      EXPECT_EQ(packed.bytes[3], (uint8_t)((132u & 0x7fu) << 1));
+      EXPECT_EQ(packed.bytes[4] & 0x01u, 1u);
+      EXPECT_EQ(packed.bytes[7], (uint8_t)((254u & 0x7fu) << 1));
+      EXPECT_EQ(packed.bytes[8], 0x21u);
+   }
+
+   /* 4. block_image_store*: cr252 (bit 32) & tidx=20 (bits 51:48),
+    *    plus silicon-certified 10B pub_mov10 golden bytes for cr252 <- r1. */
+   {
+      uint8_t phys[3] = {252, 253, 254};
+      agx_apple9_vir_instr bis = {};
+      bis.op = AGX_APPLE9_VIR_BLOCK_IMAGE_STORE;
+      bis.encoding = AGX_APPLE9_ENC_BLOCK_IMAGE_STORE;
+      bis.dest = AGX_APPLE9_VREG_INVALID;
+      bis.nr_srcs = 3;
+      bis.src[0] = 0; bis.src[1] = 1; bis.src[2] = 2;
+      bis.texture_index = 20;
+      bis.immediate = 7;
+      ASSERT_TRUE(agx_apple9_pack_vir_instruction(&bis, phys, &packed, &reason))
+         << (reason ?: "");
+      ASSERT_EQ(packed.length, 18u);
+      EXPECT_EQ(packed.bytes[3], 0xf8u);
+      EXPECT_EQ(packed.bytes[4], 0x01u);
+      EXPECT_EQ(packed.bytes[5], 0x40u);
+      EXPECT_EQ(packed.bytes[6], 0x01u);
+
+      agx_apple9_vir_instr pub = {};
+      pub.op = AGX_APPLE9_VIR_PUBLICATION_TUPLE;
+      pub.encoding = AGX_APPLE9_ENC_BLOCK_STORE_PARAMS;
+      pub.dest = 0;
+      pub.dest_components = 4;
+      pub.nr_srcs = 3;
+      pub.src[0] = 1; pub.src[1] = 2; pub.src[2] = 3;
+      pub.live_after_mask = 0x7;
+      uint8_t pphys[4] = {252, 1, 2, 3};
+      ASSERT_TRUE(agx_apple9_pack_vir_instruction(&pub, pphys, &packed, &reason))
+         << (reason ?: "");
+      ASSERT_EQ(packed.length, 30u);
+      const uint8_t exp_cr252_r1[10] = {0xcb, 0x83, 0xe7, 0x00, 0x42, 0x10, 0x04, 0x00, 0x00, 0x00};
+      EXPECT_EQ(memcmp(packed.bytes, exp_cr252_r1, 10), 0);
+   }
+
+   /* 5. coverage (PUB cr0..cr255 align=1, bit 32) & depth_store / publication_pair (cr0..cr254). */
+   {
+      EXPECT_TRUE(agx_apple9_encoding_accepts_gpr(
+         AGX_APPLE9_ENC_COVERAGE, AGX_APPLE9_OPERAND_SRC0, 146, 32));
+      EXPECT_TRUE(agx_apple9_encoding_accepts_gpr(
+         AGX_APPLE9_ENC_COVERAGE, AGX_APPLE9_OPERAND_SRC0, 255, 32));
+
+      uint8_t phys_cov[1] = {146};
+      agx_apple9_vir_instr cov = {};
+      cov.op = AGX_APPLE9_VIR_COVERAGE;
+      cov.encoding = AGX_APPLE9_ENC_COVERAGE;
+      cov.dest = AGX_APPLE9_VREG_INVALID;
+      cov.nr_srcs = 1;
+      cov.src[0] = 0;
+      cov.scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_1;
+      ASSERT_TRUE(agx_apple9_pack_vir_instruction(&cov, phys_cov, &packed, &reason))
+         << (reason ?: "");
+      const uint8_t exp_cov146[6] = {0x57, 0x14, 0x54, 0x24, 0x01, 0x01};
+      ASSERT_EQ(packed.length, 6u);
+      EXPECT_EQ(memcmp(packed.bytes, exp_cov146, 6), 0);
+
+      uint8_t phys_zs[2] = {144, 145};
+      agx_apple9_vir_instr zs = {};
+      zs.op = AGX_APPLE9_VIR_DEPTH_STORE;
+      zs.encoding = AGX_APPLE9_ENC_DEPTH_STORE;
+      zs.dest = AGX_APPLE9_VREG_INVALID;
+      zs.nr_srcs = 2;
+      zs.src[0] = 0; zs.src[1] = 1;
+      zs.immediate = 3;
+      ASSERT_TRUE(agx_apple9_pack_vir_instruction(&zs, phys_zs, &packed, &reason))
+         << (reason ?: "");
+      const uint8_t exp_zs144[6] = {0xd7, 0x14, 0x54, 0x20, 0x01, 0x03};
+      ASSERT_EQ(packed.length, 6u);
+      EXPECT_EQ(memcmp(packed.bytes, exp_zs144, 6), 0);
+
+      uint8_t phys_pp[3] = {254, 10, 11};
+      agx_apple9_vir_instr pp = {};
+      pp.op = AGX_APPLE9_VIR_PUBLICATION_TUPLE;
+      pp.encoding = AGX_APPLE9_ENC_PUBLICATION_PAIR;
+      pp.dest = 0;
+      pp.dest_components = 2;
+      pp.nr_srcs = 2;
+      pp.src[0] = 1; pp.src[1] = 2;
+      ASSERT_TRUE(agx_apple9_pack_vir_instruction(&pp, phys_pp, &packed, &reason))
+         << (reason ?: "");
+      ASSERT_EQ(packed.length, 20u);
+      EXPECT_EQ(packed.bytes[5] & 0x10u, 0x10u);
+      EXPECT_EQ(packed.bytes[6] & 0x04u, 0x04u);
+      EXPECT_EQ(packed.bytes[15] & 0x10u, 0x10u);
+      EXPECT_EQ(packed.bytes[16] & 0x04u, 0x04u);
+   }
+
+   /* 6. tile_load* / tile_store* offset: strictly 6-bit (0..63), 64 rejected. */
+   {
+      uint8_t phys[2] = {10, 11};
+      agx_apple9_vir_instr ts = {};
+      ts.op = AGX_APPLE9_VIR_TILE_STORE;
+      ts.encoding = AGX_APPLE9_ENC_TILE_STORE;
+      ts.dest = AGX_APPLE9_VREG_INVALID;
+      ts.nr_srcs = 1;
+      ts.src[0] = 0;
+      for (unsigned ofs : {32u, 48u, 63u}) {
+         ts.immediate = ofs;
+         ASSERT_TRUE(agx_apple9_pack_vir_instruction(&ts, phys, &packed, &reason))
+            << (reason ?: "");
+         ASSERT_EQ(packed.length, 12u);
+         EXPECT_EQ(packed.bytes[5], (uint8_t)(ofs << 1));
+      }
+      ts.immediate = 64u;
+      EXPECT_FALSE(agx_apple9_pack_vir_instruction(&ts, phys, &packed, &reason));
+
+      agx_apple9_vir_instr tl = {};
+      tl.op = AGX_APPLE9_VIR_TILE_LOAD;
+      tl.encoding = AGX_APPLE9_ENC_TILE_LOAD;
+      tl.dest = 0;
+      tl.dest_components = 1;
+      tl.producer_scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_1;
+      tl.immediate = 63u;
+      ASSERT_TRUE(agx_apple9_pack_vir_instruction(&tl, phys, &packed, &reason))
+         << (reason ?: "");
+      EXPECT_EQ(packed.bytes[5], (uint8_t)(63u << 1));
+      tl.immediate = 64u;
+      EXPECT_FALSE(agx_apple9_pack_vir_instruction(&tl, phys, &packed, &reason));
+   }
+
+   /* 7. VS varying relocation preserves VARY_STORE byte 4 bit 0 (cr[7]) for cr >= 128. */
+   {
+      uint8_t phys[1] = {128};
+      agx_apple9_vir_instr vs = {};
+      vs.op = AGX_APPLE9_VIR_VARY_STORE;
+      vs.encoding = AGX_APPLE9_ENC_VARY_STORE;
+      vs.dest = AGX_APPLE9_VREG_INVALID;
+      vs.nr_srcs = 1;
+      vs.src[0] = 0;
+      vs.immediate = 4; /* slot 4 = first varying (index 0) */
+      ASSERT_TRUE(agx_apple9_pack_vir_instruction(&vs, phys, &packed, &reason))
+         << (reason ?: "");
+      ASSERT_EQ(packed.length, 8u);
+      ASSERT_EQ(packed.bytes[4] & 0x01u, 1u);
+
+      agx_shader_info info = {};
+      info.main_size = 8;
+      info.apple9_vary_relocs_valid = true;
+      info.apple9_vary_reloc_count = 1;
+      info.apple9_vary_relocs[0] = 0;
+      info.apple9_varyings.count = 2;
+      info.apple9_varyings.mask[VARYING_SLOT_VAR0] = 1;
+      info.apple9_varyings.mask[VARYING_SLOT_VAR1] = 1;
+
+      uint8_t patched[8] = {};
+      agx_apple9_varying_layout new_layout = {};
+      /* Make VAR0 flat so VAR0 moves from slot 4 -> slot 5 while cr128 bit 32 stays set. */
+      ASSERT_TRUE(agx_apple9_patch_vs_varyings(
+         packed.bytes, 8, &info, BITFIELD64_BIT(VARYING_SLOT_VAR0), 0,
+         patched, &new_layout));
+      EXPECT_EQ(patched[4] & 0x01u, 1u);
+      unsigned patched_slot = ((patched[4] >> 5) & 7u) | ((patched[5] & 0x3fu) << 3);
+      EXPECT_EQ(patched_slot, 5u);
+   }
+
+   /* 8. 2D LOD-0 fetch packs 2-word mode 0x0117 at align=2 (cr58 silicon vector)
+    *    and rejects odd cr59; 1D non-array a9_tex_1d emits 1-word align=1 pub
+    *    through full RA (odd cr slot allocated when consecutive 1D samples are live). */
+   {
+      uint8_t phys[6] = {0, 0, 0, 0, 58, 59};
+      agx_apple9_vir_instr f0 = {};
+      f0.op = AGX_APPLE9_VIR_TEXTURE_SAMPLE;
+      f0.encoding = AGX_APPLE9_ENC_TEXTURE_SAMPLE;
+      f0.dest = 0;
+      f0.dest_components = 4;
+      f0.nr_srcs = 2;
+      f0.src[0] = 4;
+      f0.src[1] = 5;
+      f0.texture_dimension = 0;
+      f0.texture_fetch = true;
+      f0.producer_scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_1;
+      ASSERT_TRUE(agx_apple9_pack_vir_instruction(&f0, phys, &packed, &reason))
+         << (reason ?: "");
+      EXPECT_EQ(packed.length, 20u);
+      EXPECT_EQ(packed.bytes[6], 0x17u);
+      EXPECT_EQ(packed.bytes[7], 0x01u);
+      EXPECT_EQ(packed.bytes[10], 0x00u);
+      EXPECT_EQ(packed.bytes[16] & 0x07u, 1u); /* cr58 >> 5 == 1 */
+
+      phys[4] = 59;
+      phys[5] = 60;
+      EXPECT_FALSE(agx_apple9_pack_vir_instruction(&f0, phys, &packed, &reason));
+
+      /* End-to-end RA with slot 1 occupied before 1D samples:
+       * - First 2D LOD-0 fetch occupies scoreboard slot 1 (cr0..cr1) while live.
+       * - Two overlapping 1D non-array samples allocate cr2 and odd cr3;
+       *   their 1-word ENC_LOGIC_EXPORT tuples must stay synchronous (no
+       *   producer_scoreboard_slot / scoreboard_slot) and pack cleanly as 4B
+       *   pub_mov4.
+       * - Second 2D LOD-0 fetch allocates cr4..cr5 (align=2), and a third
+       *   allocates cr6..cr7 (cr % 4 == 2). */
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, NULL, "r2_1d_fetch0");
+      agx_apple9_vir_program p;
+      agx_apple9_vir_init(&p);
+      uint32_t u = agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_IMM,
+                                       AGX_APPLE9_ENC_MOV_IMM32, NULL, 0, 0x3f000000);
+      uint32_t v = agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_IMM,
+                                       AGX_APPLE9_ENC_MOV_IMM32, NULL, 0, 0x3e800000);
+      uint32_t uv[2] = {u, v};
+      uint32_t f2d0 = a9_tex_2d(&p, uv, false, 0, 1, 0);
+      ASSERT_NE(f2d0, AGX_APPLE9_VREG_INVALID);
+      agx_apple9_block_last_instr(p.current_block)->texture_fetch = true;
+      uint32_t t0 = a9_tex_1d(&p, u, AGX_APPLE9_VREG_INVALID,
+                              AGX_APPLE9_VREG_INVALID, 0, 0, false);
+      uint32_t t1 = a9_tex_1d(&p, v, AGX_APPLE9_VREG_INVALID,
+                              AGX_APPLE9_VREG_INVALID, 0, 0, false);
+      uint32_t f2d1 = a9_tex_2d(&p, uv, false, 0, 1, 0);
+      ASSERT_NE(f2d1, AGX_APPLE9_VREG_INVALID);
+      agx_apple9_block_last_instr(p.current_block)->texture_fetch = true;
+      uint32_t f2d2 = a9_tex_2d(&p, uv, false, 0, 1, 0);
+      ASSERT_NE(f2d2, AGX_APPLE9_VREG_INVALID);
+      agx_apple9_block_last_instr(p.current_block)->texture_fetch = true;
+      uint32_t s0[2] = {t0, t1};
+      uint32_t sum0 = agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_FADD,
+                                          AGX_APPLE9_ENC_FLOAT2_COMPACT, s0, 2, 0);
+      uint32_t s1[2] = {f2d0, f2d1};
+      uint32_t sum1 = agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_FADD,
+                                          AGX_APPLE9_ENC_FLOAT2_COMPACT, s1, 2, 0);
+      uint32_t s2[2] = {sum0, sum1};
+      uint32_t sum2 = agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_FADD,
+                                          AGX_APPLE9_ENC_FLOAT2_COMPACT, s2, 2, 0);
+      uint32_t s3[2] = {sum2, f2d2};
+      uint32_t out = agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_FADD,
+                                         AGX_APPLE9_ENC_FLOAT2_COMPACT, s3, 2, 0);
+      ASSERT_NE(out, AGX_APPLE9_VREG_INVALID);
+      ASSERT_TRUE(agx_apple9_vir_emit_device_store(&p, 0, u, &out, 1, 32));
+
+      ASSERT_TRUE(agx_apple9_allocate_shared(&p, b.shader, &reason)) << (reason ?: "");
+      bool saw_odd_1d = false, saw_fetch0_align2 = false;
+      unsigned pub_1d_count = 0;
+      agx_apple9_foreach_instr_global(&p, _b, ins) {
+         if (ins->op == AGX_APPLE9_VIR_PUBLICATION_TUPLE &&
+             ins->encoding == AGX_APPLE9_ENC_LOGIC_EXPORT) {
+            ++pub_1d_count;
+            EXPECT_EQ(ins->producer_scoreboard_slot, AGX_APPLE9_SCOREBOARD_SLOT_NONE);
+            EXPECT_EQ(ins->scoreboard_slot, AGX_APPLE9_SCOREBOARD_SLOT_NONE);
+            ASSERT_TRUE(agx_apple9_pack_vir_instruction(ins, p.phys, &packed, &reason))
+               << (reason ?: "");
+            unsigned cr = p.phys[ins->dest];
+            EXPECT_EQ(packed.length, cr < 64u ? 4u : 10u);
+         }
+         if (ins->op != AGX_APPLE9_VIR_TEXTURE_SAMPLE)
+            continue;
+         unsigned cr = p.phys[ins->src[0]];
+         if (ins->texture_dimension == 5 && ins->nr_srcs == 1u && (cr & 1u))
+            saw_odd_1d = true;
+         if (ins->texture_fetch && ins->encoding == AGX_APPLE9_ENC_TEXTURE_SAMPLE &&
+             (cr % 4u) == 2u)
+            saw_fetch0_align2 = true;
+         ASSERT_TRUE(agx_apple9_pack_vir_instruction(ins, p.phys, &packed, &reason))
+            << (reason ?: "");
+      }
+      EXPECT_EQ(pub_1d_count, 2u);
+      EXPECT_TRUE(saw_odd_1d);
+      EXPECT_TRUE(saw_fetch0_align2);
+      agx_apple9_vir_finish(&p);
+      ralloc_free(b.shader);
+   }
 }

@@ -302,14 +302,20 @@ encoding_tuple(const struct agx_apple9_vir_instr *instruction,
       return true;
    }
 
-   if (instruction->op == AGX_APPLE9_VIR_IMAGE_STORE &&
-       instruction->texture_uniform_bindless) {
-      if (instruction->nr_srcs != 8)
+   if (instruction->op == AGX_APPLE9_VIR_IMAGE_STORE) {
+      const unsigned pub_count = agx_apple9_image_store_pub_count(instruction);
+      const unsigned expected =
+         pub_count + (instruction->texture_uniform_bindless ? 0u : 2u);
+      if (instruction->nr_srcs != expected)
          return false;
-      for (unsigned i = 0; i < 8; ++i)
+      for (unsigned i = 0; i < pub_count; ++i)
          gprs[i] = phys[instruction->src[i]];
-      gprs[8] = 0;
-      gprs[9] = 1;
+      for (unsigned i = pub_count; i < 8; ++i)
+         gprs[i] = 0;
+      gprs[8] = instruction->texture_uniform_bindless
+                   ? 0 : phys[instruction->src[pub_count]];
+      gprs[9] = instruction->texture_uniform_bindless
+                   ? 1 : phys[instruction->src[pub_count + 1]];
       *count = 10;
       return true;
    }
@@ -1426,11 +1432,12 @@ apple9_collect_memory_source_tuples(struct agx_apple9_vir_program *program,
                                !store->texture_uniform_bindless;
             const bool indirect = load_indirect || tuple_index == 1 || image;
             const unsigned data_gprs = agx_apple9_mem_data_gprs(store);
-            const unsigned first = image ? 8 : load_pointer ? 0
-                                   : load_indirect ? 1
-                                   : tuple_index == 1
-                                      ? data_gprs + 1
-                                      : 0;
+            const unsigned first =
+               image ? agx_apple9_image_store_pub_count(store)
+               : load_pointer ? 0
+               : load_indirect ? 1
+               : tuple_index == 1 ? data_gprs + 1
+                                  : 0;
             const unsigned components = indirect ? 2 : data_gprs;
             if ((!indirect && store->op != AGX_APPLE9_VIR_DEVICE_STORE &&
                  store->encoding != AGX_APPLE9_ENC_SHARED_STORE &&

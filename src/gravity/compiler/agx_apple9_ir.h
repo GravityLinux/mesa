@@ -672,6 +672,15 @@ struct agx_apple9_vir_instr {
    unsigned index;
 };
 
+/* 2D 16-bit image writes pack a 4-word (4-aligned) publication window
+ * {x, y, rg, ba}; all other image writes use an 8-word (8-aligned) window. */
+static inline unsigned
+agx_apple9_image_store_pub_count(const struct agx_apple9_vir_instr *ins)
+{
+   return (ins->encoding == AGX_APPLE9_ENC_IMAGE_WRITE &&
+           ins->texture_dimension == 0 && ins->memory_bits == 16) ? 4u : 8u;
+}
+
 static inline unsigned
 agx_apple9_vir_nr_srcs(const struct agx_apple9_vir_instr *I)
 {

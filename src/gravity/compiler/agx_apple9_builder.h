@@ -387,6 +387,19 @@ a9_tex_1d(struct agx_apple9_vir_program *p, uint32_t coord,
           unsigned sampler, bool fetch)
 {
    const bool array = layer_or_invalid != AGX_APPLE9_VREG_INVALID;
+   if (!array && !fetch) {
+      const struct a9_tex_desc d = {
+         .pub_enc = AGX_APPLE9_ENC_LOGIC_EXPORT,
+         .sample_enc = AGX_APPLE9_ENC_TEXTURE_SAMPLE,
+         .pub_comps = 1,
+         .nr_pub_srcs = 1,
+         .texture = texture,
+         .sampler = sampler,
+         .dimension = 5u,
+         .pub_srcs = {coord},
+      };
+      return a9_emit_tex(p, &d);
+   }
    const uint32_t s1 = array ? layer_or_invalid : coord;
    const struct a9_tex_desc d = {
       .pub_enc = fetch ? AGX_APPLE9_ENC_TEXTURE_LOD_PARAMS

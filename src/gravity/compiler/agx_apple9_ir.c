@@ -1151,21 +1151,24 @@ agx_apple9_vir_emit_image_store_ex(struct agx_apple9_vir_program *program,
       pub_srcs[4] = data[2];   pub_srcs[5] = data[3];
    }
 
+   const unsigned pub_comps =
+      pub_enc == AGX_APPLE9_ENC_IMAGE_WRITE_PARAMS_16 ? 4u : 8u;
    struct agx_apple9_vir_instr *pub = a9_emit_raw(
-      program, AGX_APPLE9_VIR_PUBLICATION_TUPLE, pub_enc, 8, pub_srcs, nr_pub, 0);
+      program, AGX_APPLE9_VIR_PUBLICATION_TUPLE, pub_enc, pub_comps, pub_srcs,
+      nr_pub, 0);
    if (!pub)
       return false;
 
    uint32_t sources[10];
-   for (unsigned i = 0; i < 8; ++i)
+   for (unsigned i = 0; i < pub_comps; ++i)
       sources[i] = pub->dest + i;
-   sources[8] = pair;
-   sources[9] = pair + 1;
+   sources[pub_comps] = pair;
+   sources[pub_comps + 1] = pair + 1;
    struct agx_apple9_vir_instr *store = a9_emit_raw(
       program, AGX_APPLE9_VIR_IMAGE_STORE,
       dimension == 2 ? AGX_APPLE9_ENC_IMAGE_WRITE_LAYERED
                      : AGX_APPLE9_ENC_IMAGE_WRITE,
-      0, sources, 10, integer);
+      0, sources, pub_comps + 2u, integer);
    if (!store)
       return false;
    store->texture_dimension = dimension == 2 ? 0 : dimension;
@@ -1330,7 +1333,7 @@ agx_apple9_vir_emit_block_image_store(
    unsigned image, unsigned format, bool multisampled, bool array,
    bool sample_zero)
 {
-   if (image >= 16 || format > 15 || (multisampled && sample_zero) ||
+   if (image >= 256 || format > 15 || (multisampled && sample_zero) ||
        !a9_srcs_valid(program, src, array ? 4 : 3))
       return false;
    uint32_t fields[] = {src[0], src[1], src[2], src[2]};
@@ -1911,7 +1914,9 @@ agx_apple9_publication_bound(const struct agx_apple9_vir_instr *instruction)
    assert(dest);
    /* Every word of a publication tuple must fit the producer's encoding,
     * even when only its base is constrained by the consumer. */
-   return MIN2(AGX_APPLE9_PUBLICATION_COUNT, dest->max_index + 1);
+   static_assert(AGX_APPLE9_ALLOCATABLE_PUBLICATION_COUNT <= AGX_APPLE9_PHYS_INVALID,
+                 "allocated publication indices must not alias AGX_APPLE9_PHYS_INVALID");
+   return MIN2(AGX_APPLE9_ALLOCATABLE_PUBLICATION_COUNT, dest->max_index + 1);
 }
 
 /* Follow coalescing pseudo instructions (VIR_PHI, VIR_SPLIT, VIR_COLLECT,
@@ -2141,7 +2146,8 @@ agx_apple9_validate_value_files(const struct agx_apple9_vir_program *program,
          bool table_index = ins->op == AGX_APPLE9_VIR_TEXTURE_SAMPLE &&
                             j + ins->texture_bindless + ins->sampler_bindless >=
                                nr_srcs;
-         table_index |= ins->op == AGX_APPLE9_VIR_IMAGE_STORE && j >= 8;
+         table_index |= ins->op == AGX_APPLE9_VIR_IMAGE_STORE &&
+                        j >= agx_apple9_image_store_pub_count(ins);
          if (sv >= program->value_count ||
              program->publication[sv] !=
                 (!table_index &&
@@ -2427,6 +2433,30 @@ apple9_propagate_source_register_classes(struct agx_apple9_vir_program *program,
          continue;
       }
 
+      if (instruction->op == AGX_APPLE9_VIR_IMAGE_STORE) {
+         const unsigned pub_count = agx_apple9_image_store_pub_count(instruction);
+         const unsigned expected =
+            pub_count + (instruction->texture_uniform_bindless ? 0u : 2u);
+         if (instruction->nr_srcs != expected)
+            goto invalid;
+         for (unsigned s = 0; s < pub_count; ++s) {
+            if (instruction->src[s] >= program->value_count)
+               goto invalid;
+         }
+         if (!instruction->texture_uniform_bindless) {
+            for (unsigned c = 0; c < 2; ++c) {
+               const uint32_t value = instruction->src[pub_count + c];
+               if (value >= program->value_count)
+                  goto invalid;
+               const uint8_t maximum = 94u + c;
+               if (program->max_phys[value] == AGX_APPLE9_PHYS_INVALID ||
+                   maximum < program->max_phys[value])
+                  program->max_phys[value] = maximum;
+            }
+         }
+         continue;
+      }
+
       const struct agx_apple9_encoding_info *info =
          agx_apple9_encoding_info(instruction->encoding);
       unsigned source = 0;
@@ -2435,11 +2465,21 @@ apple9_propagate_source_register_classes(struct agx_apple9_vir_program *program,
             &info->operands[operand];
          if (!(constraint->files & AGX_APPLE9_FILE_GPR) ||
              agx_apple9_inline_source_file(instruction, constraint->role) ||
-             constraint->role == AGX_APPLE9_OPERAND_DEST ||
-             (instruction->op == AGX_APPLE9_VIR_IMAGE_STORE &&
-              instruction->texture_uniform_bindless &&
-              (constraint->role == AGX_APPLE9_OPERAND_SRC8 ||
-               constraint->role == AGX_APPLE9_OPERAND_SRC9)))
+             constraint->role == AGX_APPLE9_OPERAND_DEST)
+            continue;
+         /* 1D non-array samples and their single-word publication carry one
+          * source instead of the encoding's optional second source. */
+         if (instruction->op == AGX_APPLE9_VIR_PUBLICATION_TUPLE &&
+             instruction->encoding == AGX_APPLE9_ENC_LOGIC_EXPORT &&
+             constraint->role == AGX_APPLE9_OPERAND_SRC1 &&
+             instruction->nr_srcs == 1u)
+            continue;
+         if (instruction->op == AGX_APPLE9_VIR_TEXTURE_SAMPLE &&
+             instruction->encoding == AGX_APPLE9_ENC_TEXTURE_SAMPLE &&
+             instruction->texture_dimension == 5 &&
+             constraint->role == AGX_APPLE9_OPERAND_SRC1 &&
+             instruction->nr_srcs ==
+                1u + instruction->texture_bindless + instruction->sampler_bindless)
             continue;
          if (source >= instruction->nr_srcs ||
              instruction->src[source] >= program->value_count)
@@ -2758,34 +2798,60 @@ retry:
       unsigned align = MAX2(agx_apple9_encoding_info(ins->encoding)
                               ->operands[0].alignment_halves / 2, 1);
       /* Rotate texture and image-write publication tuples LRU across the
-       * publication bank so back-to-back async samples and stores overlap
-       * without colliding on p0..p3. */
+       * compact tier first (cr0..cr31 for texture coords so non-bindless
+       * samples stay 14B; cr0..cr63 for mov4 tuples) before spilling into
+       * cr32..cr63 (20B tex) or cr64..cr255 (10B LOGIC_EXPORT). */
       bool rotate = ins->op == AGX_APPLE9_VIR_PUBLICATION_TUPLE &&
                     ins->encoding != AGX_APPLE9_ENC_PUBLICATION_PAIR;
-      unsigned slot = bound;
-      unsigned best_end = UINT_MAX;
-      for (unsigned cand = 0; cand + width <= bound; cand += align) {
-         bool available = true;
-         bool cand_used = false;
-         unsigned cand_end = 0;
-         for (unsigned c = 0; c < width; ++c) {
-            unsigned max = program->max_phys[ins->dest + c];
-            available &= (!used[cand + c] || end[cand + c] < i) &&
-               (max == AGX_APPLE9_PHYS_INVALID || cand + c <= max);
-            if (used[cand + c]) {
-               cand_used = true;
-               cand_end = MAX2(cand_end, end[cand + c]);
-            }
-         }
-         if (!available)
-            continue;
-         if (!rotate || !cand_used) {
-            slot = cand;
+      unsigned compact_bound = bound;
+      if (rotate) {
+         switch (ins->encoding) {
+         case AGX_APPLE9_ENC_LOGIC_EXPORT:
+         case AGX_APPLE9_ENC_TEXTURE_COORDS:
+         case AGX_APPLE9_ENC_TEXTURE_COORDS_MOV:
+         case AGX_APPLE9_ENC_TEXTURE_LOD_PARAMS:
+         case AGX_APPLE9_ENC_TEXTURE_VOLUME_PARAMS:
+         case AGX_APPLE9_ENC_TEXTURE_GRAD_PARAMS:
+         case AGX_APPLE9_ENC_TEXTURE_GRAD_ARRAY_PARAMS:
+         case AGX_APPLE9_ENC_TEXTURE_GRAD_VOLUME_PARAMS:
+         case AGX_APPLE9_ENC_TEXTURE_GRAD_VOLUME_MIN_LOD_PARAMS:
+            compact_bound = MIN2(bound, 32u);
+            break;
+         default:
+            compact_bound = MIN2(bound, 64u);
             break;
          }
-         if (cand_end < best_end) {
-            slot = cand;
-            best_end = cand_end;
+      }
+      const unsigned tiers[3] = { compact_bound, MIN2(bound, 64u), bound };
+      unsigned slot = bound;
+      for (unsigned t = 0; t < 3 && slot + width > bound; ++t) {
+         unsigned tbound = tiers[t];
+         if (t > 0 && tbound <= tiers[t - 1])
+            continue;
+         unsigned best_end = UINT_MAX;
+         for (unsigned cand = 0; cand + width <= tbound; cand += align) {
+            bool available = true;
+            bool cand_used = false;
+            unsigned cand_end = 0;
+            for (unsigned c = 0; c < width; ++c) {
+               unsigned max = program->max_phys[ins->dest + c];
+               available &= (!used[cand + c] || end[cand + c] < i) &&
+                  (max == AGX_APPLE9_PHYS_INVALID || cand + c <= max);
+               if (used[cand + c]) {
+                  cand_used = true;
+                  cand_end = MAX2(cand_end, end[cand + c]);
+               }
+            }
+            if (!available)
+               continue;
+            if (!rotate || !cand_used) {
+               slot = cand;
+               break;
+            }
+            if (cand_end < best_end) {
+               slot = cand;
+               best_end = cand_end;
+            }
          }
       }
       if (slot + width > bound) {
@@ -3091,7 +3157,7 @@ pack_scattered_dst(uint8_t *bytes, unsigned dst, unsigned hi_bit)
 {
    set_bits(bytes, 4, 4, dst & 0xf);
    set_bits(bytes, 22, 2, (dst >> 4) & 3);
-   set_bits(bytes, hi_bit, 1, dst >> 6);
+   set_bits(bytes, hi_bit, 1, (dst >> 6) & 1);
 }
 
 #include "agx_apple9_pack.h"
@@ -4031,6 +4097,8 @@ pack_float2(const struct agx_apple9_vir_instr *instruction, const uint8_t *phys,
           phys[instruction->src[1]] >= AGX_APPLE9_GPR_COUNT)
          return false;
       bytes[4] |= 0x41;
+      if (phys[instruction->dest] >= 128)
+         set_bits(bytes, 50, 1, (phys[instruction->dest] >> 7) & 1);
       if (instruction->producer_scoreboard_slot > AGX_APPLE9_SCOREBOARD_SLOT_6)
          return false;
       if (instruction->producer_scoreboard_slot)
@@ -4229,6 +4297,8 @@ pack_logic_extended(const struct agx_apple9_vir_instr *I, const uint8_t *phys,
       return false;
    if (is_export) {
       bytes[4] |= 0x40;
+      if (phys[I->dest] >= 128)
+         set_bits(bytes, 50, 1, (phys[I->dest] >> 7) & 1);
       set_bits(bytes, 21, 1, 1);
       if (I->producer_scoreboard_slot > AGX_APPLE9_SCOREBOARD_SLOT_6)
          return false;
@@ -5286,7 +5356,7 @@ pack_vir_instruction_body(const struct agx_apple9_vir_instr *instruction,
          const bool split = instruction->immediate;
          const unsigned moves = split ? 1 : 2;
          if (instruction->nr_srcs != 2 || instruction->dest_components != 2 ||
-             base > 62 || (base & 1) ||
+             base > AGX_APPLE9_PUBLICATION_COUNT - 2 || (base & 1) ||
              (split && instruction->src[0] != instruction->src[1]))
             return false;
          uint8_t bytes[20];
@@ -5325,18 +5395,19 @@ pack_vir_instruction_body(const struct agx_apple9_vir_instr *instruction,
          enum agx_apple9_encoding enc;
          uint8_t count, comps, max_base, align_mask, skip_at, skip_len;
       } pub_layouts[] = {
-         {AGX_APPLE9_ENC_BLOCK_STORE_PARAMS,                  3,  4, 12, 3, 255, 0},
-         {AGX_APPLE9_ENC_BLOCK_STORE_EXTENDED_PARAMS,         4,  4, 12, 3, 255, 0},
-         {AGX_APPLE9_ENC_TEXTURE_LOD_PARAMS,                  3,  4, 28, 3,   2, 1},
-         {AGX_APPLE9_ENC_TEXTURE_VOLUME_PARAMS,               4,  4, 28, 3, 255, 0},
-         {AGX_APPLE9_ENC_TEXTURE_GRAD_PARAMS,                 6,  8, 24, 3,   2, 2},
-         {AGX_APPLE9_ENC_TEXTURE_GRAD_ARRAY_PARAMS,           8,  8, 24, 3, 255, 0},
-         {AGX_APPLE9_ENC_TEXTURE_GRAD_VOLUME_PARAMS,          9, 16, 16, 3,   3, 1},
-         {AGX_APPLE9_ENC_TEXTURE_GRAD_VOLUME_MIN_LOD_PARAMS, 10, 16, 16, 3, 255, 0},
-         {AGX_APPLE9_ENC_IMAGE_WRITE_PARAMS,                  8,  8, 40, 7, 255, 0},
-         {AGX_APPLE9_ENC_IMAGE_WRITE_PARAMS_16,               4,  8, 40, 7, 255, 0},
-         {AGX_APPLE9_ENC_IMAGE_WRITE_PARAMS_2D,               6,  8, 40, 7,   4, 2},
-         {AGX_APPLE9_ENC_TEXTURE_COORDS_MOV,                  2,  2, 30, 1, 255, 0},
+         {AGX_APPLE9_ENC_BLOCK_STORE_PARAMS,                  3,  4, 252,  3, 255, 0},
+         {AGX_APPLE9_ENC_BLOCK_STORE_EXTENDED_PARAMS,         4,  4, 252,  3, 255, 0},
+         {AGX_APPLE9_ENC_TEXTURE_LOD_PARAMS,                  3,  4, 252,  3,   2, 1},
+         {AGX_APPLE9_ENC_TEXTURE_VOLUME_PARAMS,               4,  4, 252,  3, 255, 0},
+         {AGX_APPLE9_ENC_TEXTURE_GRAD_PARAMS,                 6,  8, 248,  3,   2, 2},
+         {AGX_APPLE9_ENC_TEXTURE_GRAD_ARRAY_PARAMS,           8,  8, 248,  3, 255, 0},
+         {AGX_APPLE9_ENC_TEXTURE_GRAD_VOLUME_PARAMS,          9, 16, 240, 15,   3, 1},
+         {AGX_APPLE9_ENC_TEXTURE_GRAD_VOLUME_MIN_LOD_PARAMS, 10, 16, 240, 15, 255, 0},
+         {AGX_APPLE9_ENC_IMAGE_WRITE_PARAMS,                  8,  8, 248,  7, 255, 0},
+         {AGX_APPLE9_ENC_IMAGE_WRITE_PARAMS_16,               4,  4, 252,  3, 255, 0},
+         {AGX_APPLE9_ENC_IMAGE_WRITE_PARAMS_2D,               6,  8, 248,  7,   4, 2},
+         {AGX_APPLE9_ENC_TEXTURE_COORDS_MOV,                  2,  2, 254,  1, 255, 0},
+         {AGX_APPLE9_ENC_LOGIC_EXPORT,                        1,  1, 255,  0, 255, 0},
       };
       for (unsigned li = 0; li < ARRAY_SIZE(pub_layouts); ++li) {
          if (pub_layouts[li].enc != instruction->encoding)
@@ -5344,10 +5415,14 @@ pack_vir_instruction_body(const struct agx_apple9_vir_instr *instruction,
          unsigned base = phys[instruction->dest];
          if (instruction->nr_srcs != pub_layouts[li].count ||
              instruction->dest_components != pub_layouts[li].comps ||
+             instruction->producer_scoreboard_slot !=
+                AGX_APPLE9_SCOREBOARD_SLOT_NONE ||
+             instruction->scoreboard_slot != AGX_APPLE9_SCOREBOARD_SLOT_NONE ||
              base > pub_layouts[li].max_base ||
              (base & pub_layouts[li].align_mask))
             return false;
-         uint8_t bytes[40];
+         uint8_t bytes[100];
+         unsigned len = 0;
          for (unsigned c = 0; c < pub_layouts[li].count; ++c) {
             unsigned source = instruction->src[c];
             bool keep = instruction->live_after_mask & (1u << c);
@@ -5355,19 +5430,29 @@ pack_vir_instruction_body(const struct agx_apple9_vir_instr *instruction,
                keep |= instruction->src[j] == source;
             unsigned component =
                c >= pub_layouts[li].skip_at ? c + pub_layouts[li].skip_len : c;
-            if (phys[source] >= AGX_APPLE9_GPR_COUNT)
+            unsigned pub_reg = base + component;
+            if (phys[source] >= AGX_APPLE9_GPR_COUNT ||
+                pub_reg >= AGX_APPLE9_PUBLICATION_COUNT)
                return false;
-            if (!agx_apple9_encode_mov4(bytes + 4 * c, base + component,
-                                        phys[source], false, true, false, true,
-                                        keep, !keep, 0))
-               return false;
+            if (pub_reg < 64) {
+               if (!agx_apple9_encode_mov4(bytes + len, pub_reg,
+                                           phys[source], false, true, false, true,
+                                           keep, !keep, 0))
+                  return false;
+               len += 4;
+            } else {
+               a9_encode_pub_mov10(bytes + len, pub_reg, phys[source], keep, !keep);
+               len += 10;
+            }
          }
-         packed_init(packed, bytes, pub_layouts[li].count * 4);
+         *packed_layout = AGX_APPLE9_DEPENDENCY_NONE;
+         packed_init(packed, bytes, len);
          return true;
       }
       if (instruction->encoding != AGX_APPLE9_ENC_TEXTURE_COORDS ||
           instruction->nr_srcs != 3 || instruction->dest_components != 2 ||
-          phys[instruction->dest] > 30 || (phys[instruction->dest] & 1))
+          phys[instruction->dest] > AGX_APPLE9_PUBLICATION_COUNT - 2 ||
+          (phys[instruction->dest] & 1))
          return false;
       uint8_t bytes[16];
       for (unsigned c = 0; c < 2; ++c) {
@@ -5399,21 +5484,32 @@ pack_vir_instruction_body(const struct agx_apple9_vir_instr *instruction,
       bool multisampled = instruction->texture_multisampled;
       bool gradient = instruction->encoding == AGX_APPLE9_ENC_TEXTURE_GRAD;
       bool extended = lod || gradient;
+      const bool is_1d_single =
+         !extended && instruction->texture_dimension == 5 &&
+         !instruction->texture_shadow;
+      const unsigned coord_srcs =
+         instruction->nr_srcs >= table_sources
+            ? instruction->nr_srcs - table_sources
+            : 0u;
+      const bool nr_srcs_ok =
+         instruction->nr_srcs >= table_sources &&
+         (gradient ? coord_srcs == 1u
+          : extended ? coord_srcs == 4u
+          : is_1d_single ? (coord_srcs == 1u || coord_srcs == 2u)
+                         : coord_srcs == 2u);
       unsigned mask = instruction->texture_result_mask ?
          instruction->texture_result_mask : 0xf;
       if ((!extended && instruction->encoding != AGX_APPLE9_ENC_TEXTURE_SAMPLE) ||
           (instruction->texture_bindless && instruction->texture_uniform_bindless) ||
           (instruction->sampler_bindless && instruction->sampler_uniform_bindless) ||
           (has_samp_bindless && !has_tex_bindless) ||
-          instruction->nr_srcs != (gradient ? 1 : extended ? 4 : 2) + table_sources ||
+          !nr_srcs_ok ||
           mask > 0xf ||
           instruction->dest_components != util_bitcount(mask) + instruction->texture_sparse ||
-          (instruction->texture_uniform_bindless
-              ? instruction->texture_index >= 128
-              : instruction->texture_index >= AGX_APPLE9_GRAPHICS_MAX_TEXTURES) ||
-          (instruction->sampler_uniform_bindless
-              ? instruction->sampler_index >= 128
-              : instruction->sampler_index >= AGX_APPLE9_GRAPHICS_MAX_SAMPLERS) ||
+          (!instruction->texture_uniform_bindless &&
+           instruction->texture_index >= AGX_APPLE9_GRAPHICS_MAX_TEXTURES) ||
+          (!instruction->sampler_uniform_bindless &&
+           instruction->sampler_index >= AGX_APPLE9_GRAPHICS_MAX_SAMPLERS) ||
           instruction->immediate > (lod ? 2u : 0u) ||
           (instruction->texture_imm_lod &&
            (extended || multisampled || instruction->texture_shadow ||
@@ -5438,12 +5534,19 @@ pack_vir_instruction_body(const struct agx_apple9_vir_instr *instruction,
          instruction->texture_dimension == 3 ||
          instruction->texture_dimension == 1 ||
          instruction->texture_dimension == 4;
+      const unsigned coord_align_mask =
+         gradient ? (grad_volume_block ? 15u : 3u)
+         : extended ? 3u
+         : is_1d_single ? 0u
+                        : 1u;
+      const unsigned coord_max =
+         gradient ? (grad_volume_block ? 240u : 248u)
+         : extended ? 252u
+                    : (coord_srcs == 1u ? 255u : 254u);
       if (dst + instruction->dest_components > AGX_APPLE9_GPR_COUNT ||
-          coord > (gradient   ? (grad_volume_block ? 16 : 24)
-                   : extended ? 28
-                              : 30) ||
-          (coord & (extended ? 3 : 1)) ||
-          (!gradient && phys[instruction->src[1]] != coord + 1) ||
+          coord > coord_max ||
+          (coord & coord_align_mask) ||
+          (!gradient && coord_srcs >= 2u && phys[instruction->src[1]] != coord + 1) ||
           (!gradient && extended &&
            (phys[instruction->src[2]] != coord + 2 ||
             phys[instruction->src[3]] != coord + 3)))
@@ -5455,14 +5558,20 @@ pack_vir_instruction_body(const struct agx_apple9_vir_instr *instruction,
          mode = 0x0009;
          b11 = instruction->texture_imm_lod_uq4_2;
       } else if (instruction->texture_fetch || multisampled) {
-         if (!lod || instruction->immediate || instruction->texture_shadow ||
+         if (instruction->immediate || instruction->texture_shadow ||
              instruction->texture_min_lod || instruction->texture_lod_query ||
              instruction->texture_gather || instruction->texture_has_offset ||
              (instruction->texture_fetch && multisampled))
             return false;
-         mode = instruction->texture_fetch
-                   ? agx_apple9_texture_fetch_modes[instruction->texture_dimension]
-                   : agx_apple9_texture_ms_modes[instruction->texture_dimension];
+         if (!lod) {
+            if (!instruction->texture_fetch || instruction->texture_dimension != 0)
+               return false;
+            mode = 0x0117;
+         } else {
+            mode = instruction->texture_fetch
+                      ? agx_apple9_texture_fetch_modes[instruction->texture_dimension]
+                      : agx_apple9_texture_ms_modes[instruction->texture_dimension];
+         }
          b10 = 0;
       } else {
          if (instruction->texture_min_lod &&
@@ -5522,46 +5631,45 @@ pack_vir_instruction_body(const struct agx_apple9_vir_instr *instruction,
                              (instruction->texture_offset >> 4) & 15,
                              (instruction->texture_offset >> 8) & 15);
       }
-      if (has_tex_bindless) {
-         const unsigned texture_src = instruction->nr_srcs - table_sources;
+      if (has_tex_bindless || dst + instruction->dest_components > 64 ||
+          coord >= 32) {
          uint8_t wide[20] = {0};
          memcpy(wide, bytes, 14);
          wide[9] |= 0x02;
-         wide[10] |= 0x80;
-         wide[15] = 0x20;
-         wide[18] = 0x40;
-         unsigned texture_reg = instruction->texture_uniform_bindless
-                                   ? instruction->texture_index
-                                   : phys[instruction->src[texture_src]];
-         if (!instruction->texture_uniform_bindless &&
-             texture_reg >= AGX_APPLE9_GPR_COUNT)
-            return false;
-         a9_patch_tex_bindless_tex(
-            wide, dst >> 6, texture_reg * 2, instruction->texture_uniform_bindless,
-            !instruction->texture_uniform_bindless &&
-               !(instruction->live_after_mask & BITFIELD_BIT(texture_src)));
-         if (has_samp_bindless) {
-            unsigned sampler_reg = instruction->sampler_uniform_bindless
-                                      ? instruction->sampler_index
-                                      : phys[instruction->src[instruction->nr_srcs - 1]];
-            if (!instruction->sampler_uniform_bindless &&
-                sampler_reg >= AGX_APPLE9_GPR_COUNT)
-               return false;
-            wide[11] |= 0x01;
-            wide[14] = 0x80;
-            a9_patch_tex_bindless_samp(
-               wide, sampler_reg * 2, instruction->sampler_uniform_bindless,
-               !instruction->sampler_uniform_bindless &&
-                  !(instruction->live_after_mask & BITFIELD_BIT(instruction->nr_srcs - 1)));
-         }
-         packed_init(packed, wide, sizeof(wide));
-         return true;
-      }
-      if (dst + instruction->dest_components > 64) {
-         uint8_t wide[20] = {0};
-         memcpy(wide, bytes, 14);
-         wide[9] |= 0x02;
+         set_bits(wide, 128, 3, coord >> 5);
          set_bits(wide, 153, 1, dst >> 6);
+         if (has_tex_bindless) {
+            const unsigned texture_src = instruction->nr_srcs - table_sources;
+            wide[10] |= 0x80;
+            wide[15] = 0x20;
+            wide[18] = 0x40;
+            unsigned texture_reg = instruction->texture_uniform_bindless
+                                      ? instruction->texture_index
+                                      : phys[instruction->src[texture_src]];
+            if (!instruction->texture_uniform_bindless &&
+                texture_reg >= AGX_APPLE9_GPR_COUNT)
+               return false;
+            a9_patch_tex_bindless_tex(
+               wide, dst >> 6, texture_reg * 2, instruction->texture_uniform_bindless,
+               instruction->texture_uniform_bindless
+                  ? (texture_reg >> 7)
+                  : !(instruction->live_after_mask & BITFIELD_BIT(texture_src)));
+            if (has_samp_bindless) {
+               unsigned sampler_reg = instruction->sampler_uniform_bindless
+                                         ? instruction->sampler_index
+                                         : phys[instruction->src[instruction->nr_srcs - 1]];
+               if (!instruction->sampler_uniform_bindless &&
+                   sampler_reg >= AGX_APPLE9_GPR_COUNT)
+                  return false;
+               wide[11] |= 0x01;
+               wide[14] = 0x80;
+               a9_patch_tex_bindless_samp(
+                  wide, sampler_reg * 2, instruction->sampler_uniform_bindless,
+                  instruction->sampler_uniform_bindless
+                     ? (sampler_reg >> 7)
+                     : !(instruction->live_after_mask & BITFIELD_BIT(instruction->nr_srcs - 1)));
+            }
+         }
          packed_init(packed, wide, sizeof(wide));
          return true;
       }

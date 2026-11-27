@@ -21,7 +21,7 @@ import re
 import sys
 
 
-PUBLICATION_COUNT = 128
+PUBLICATION_COUNT = 256
 GPR_COUNT = 96
 UNIFORM_COUNT = 256
 MAX_ENCODING_OPERANDS = 11
@@ -218,6 +218,12 @@ def pub(role: str, max_idx: int = PUBLICATION_COUNT - 1, *, widths: str | tuple[
                     flags=flags)
 
 
+def pubs(*roles: str, max_idx: int = PUBLICATION_COUNT - 1,
+         widths: str | tuple[str, ...] = W32, align: int = 2) -> list[Operand]:
+    """Build a list of publication operands with shared defaults."""
+    return [pub(role, max_idx, widths=widths, align=align) for role in roles]
+
+
 def enc(
     name: str,
     length: int,
@@ -295,9 +301,9 @@ _SELECT_WIDE_OPS = (
     imm_src(SRC3),
 )
 _IMAGE_WRITE_OPS = (
-    gpr(SRC0, 40, align=16),
-    *(gpr(SRC_ROLES[i], 40 + i) for i in range(1, 8)),
-    gpr(SRC8, 94, align=4),
+    pub(SRC0, PUBLICATION_COUNT - 1, align=8),
+    *(pub(SRC_ROLES[i], PUBLICATION_COUNT - 1) for i in range(1, 8)),
+    gpr(SRC8, 94),
     gpr(SRC9),
 )
 
@@ -454,30 +460,30 @@ ENCODINGS: tuple[Encoding, ...] = (
     enc("float2_export", 8, [pub(DST), *gprs(SRC0, SRC1)], dep=DEP_MASK_45_61, retains=True),
 
     # Image writes and block image stores.
-    enc("block_store_params", 12, [gpr(DST, 15, align=8), *src_gprs(3)]),
-    enc("block_store_extended_params", 16, [gpr(DST, 15, align=8), *src_gprs(4)]),
-    enc("image_write_params", 32, [gpr(DST, 47, align=16), *src_gprs(8)]),
-    enc("image_write_params_16", 16, [gpr(DST, 47, align=16), *src_gprs(4)]),
+    enc("block_store_params", 12, [pub(DST, align=8), *src_gprs(3)]),
+    enc("block_store_extended_params", 16, [pub(DST, align=8), *src_gprs(4)]),
+    enc("image_write_params", 32, [pub(DST, align=16), *src_gprs(8)]),
+    enc("image_write_params_16", 16, [pub(DST, align=8), *src_gprs(4)]),
     # Compact 2D 32-bit tuple: publishes {x, y, r, g, b, a} omitting unused cr4/cr5.
-    enc("image_write_params_2d", 24, [gpr(DST, 47, align=16), *src_gprs(6)]),
+    enc("image_write_params_2d", 24, [pub(DST, align=16), *src_gprs(6)]),
     # Asynchronous PBE write: waits on slot 1 for params and produces completion on slot 1..6.
     enc("image_write", 16, _IMAGE_WRITE_OPS),
     enc("image_write_layered", 16, _IMAGE_WRITE_OPS),
-    enc("block_image_store", 18, [gpr(SRC0, 15, align=8), *gprs(SRC1, SRC2, max_idx=15)]),
-    enc("block_image_store_extended", 18, [gpr(SRC0, 15, align=8), *gprs(SRC1, SRC2, SRC3, max_idx=15)]),
+    enc("block_image_store", 18, [pub(SRC0, align=8), *pubs(SRC1, SRC2)]),
+    enc("block_image_store_extended", 18, [pub(SRC0, align=8), *pubs(SRC1, SRC2, SRC3)]),
 
     # Texture coordinate packing and sampling.
-    enc("texture_coords", 16, [gpr(DST, 31, align=4), *src_gprs(3)]),
-    enc("texture_coords_mov", 8, [gpr(DST, 31, align=4), *src_gprs(2)]),
-    enc("texture_lod_params", 12, [gpr(DST, 31, align=8), *src_gprs(3)]),
-    enc("texture_volume_params", 16, [gpr(DST, 31, align=8), *src_gprs(4)]),
-    enc("texture_lod", 14, [gpr(DST), gpr(SRC0, 31, align=8), *gprs(SRC1, SRC2, SRC3, max_idx=31)]),
-    enc("texture_grad_params", 24, [gpr(DST, 31, align=8), *src_gprs(6)]),
-    enc("texture_grad_array_params", 32, [gpr(DST, 31, align=8), *src_gprs(8)]),
-    enc("texture_grad_volume_params", 36, [gpr(DST, 31, align=8), *src_gprs(9)]),
-    enc("texture_grad_volume_min_lod_params", 40, [gpr(DST, 31, align=8), *src_gprs(10)]),
-    enc("texture_grad", 14, [gpr(DST), gpr(SRC0, 31, align=8)]),
-    enc("texture_sample", 14, [gpr(DST), gpr(SRC0, 31, align=4), gpr(SRC1, 31)]),
+    enc("texture_coords", 16, [pub(DST, align=4), *src_gprs(3)]),
+    enc("texture_coords_mov", 8, [pub(DST, align=4), *src_gprs(2)]),
+    enc("texture_lod_params", 12, [pub(DST, align=8), *src_gprs(3)]),
+    enc("texture_volume_params", 16, [pub(DST, align=8), *src_gprs(4)]),
+    enc("texture_lod", 14, [gpr(DST), pub(SRC0, align=8), *pubs(SRC1, SRC2, SRC3)]),
+    enc("texture_grad_params", 24, [pub(DST, align=8), *src_gprs(6)]),
+    enc("texture_grad_array_params", 32, [pub(DST, align=8), *src_gprs(8)]),
+    enc("texture_grad_volume_params", 36, [pub(DST, align=32), *src_gprs(9)]),
+    enc("texture_grad_volume_min_lod_params", 40, [pub(DST, align=32), *src_gprs(10)]),
+    enc("texture_grad", 14, [gpr(DST), pub(SRC0, align=8)]),
+    enc("texture_sample", 14, [gpr(DST), pub(SRC0, align=2), pub(SRC1)]),
 
     # Interpolation, varying/depth/coverage exports, and tilebuffer ops.
     # Sample-index input is overwritten; live values require a disposable copy.
@@ -490,9 +496,9 @@ ENCODINGS: tuple[Encoding, ...] = (
     enc("vary_store", 8, [pub(SRC0)], dep=DEP_MASK_12_17),
     enc("object_grid_export", 8, [pub(SRC0)], dep=DEP_MASK_12_17),
     # Waits via DEP_MASK_12_17 for coverage publication rather than draining before tile access.
-    enc("coverage", 6, [gpr(SRC0, 63)], dep=DEP_MASK_12_17, prior=True),
-    enc("depth_store", 6, [pub(SRC0, 62, align=4), pub(SRC1, 63)], prior=True),
-    enc("publication_pair", 20, [pub(DST, 62, align=4), *gprs(SRC0, SRC1)]),
+    enc("coverage", 6, [pub(SRC0)], dep=DEP_MASK_12_17, prior=True),
+    enc("depth_store", 6, [pub(SRC0, PUBLICATION_COUNT - 2, align=4), pub(SRC1)], prior=True),
+    enc("publication_pair", 20, [pub(DST, PUBLICATION_COUNT - 2, align=4), *gprs(SRC0, SRC1)]),
     # Tile access opens with publications, memory loads, and texture loads in flight.
     enc("tile_access", 6, prior=True, exempt=(EXEMPT_PUB, EXEMPT_MEM, EXEMPT_TEX)),
     enc("tile_load", 12, [gpr(DST)]),
@@ -664,7 +670,7 @@ def validate_encodings(encodings: tuple[Encoding, ...]) -> None:
                 raise ValueError(f"{e.name}[{idx}]: invalid widths {op.widths!r}")
             if len(op.flags) != len(set(op.flags)) or any(fl not in VALID_FLAGS for fl in op.flags):
                 raise ValueError(f"{e.name}[{idx}]: invalid flags {op.flags!r}")
-            if op.alignment_halves not in (1, 2, 4, 8, 16):
+            if op.alignment_halves not in (1, 2, 4, 8, 16, 32):
                 raise ValueError(f"{e.name}[{idx}]: invalid alignment_halves {op.alignment_halves}")
             if not (0 <= op.min_index <= op.max_index <= 0xFF):
                 raise ValueError(f"{e.name}[{idx}]: invalid index range [{op.min_index}, {op.max_index}]")
@@ -2248,6 +2254,9 @@ PACK_FORMATS: tuple[PackFormat, ...] = (
     _pfmt("ior_uniform", 10, {0: 0x0B, 1: 0x01, 2: 0x37, 3: 0x01, 4: 0x82, 5: 0x08},
           BF_DST_SCAT44, _sbf("uni", (9, 6), (19, 1), (40, 1)),
           _sbf("src", (25, 6), (42, 1)), _bf("live", 31, 1), _bf("live_clr", 20, 1, overlay=True)),
+    _pfmt("pub_mov10", 10, {0: 0x0B, 1: 0x01, 2: 0x27, 4: 0x42},
+          _sbf("dst", (4, 4), (22, 2), (44, 1), (50, 1)),
+          _sbf("src", (9, 6), (40, 1)), _bf("live", 15, 1), _bf("disc", 19, 1)),
     _pfmt("float2_imm", 8, {0: 0x09, 2: 0x34, 3: 0x01, 4: 0x80},
           BF_DST_SCAT44, _bf("enc", 8, 8), _bf("op_mul", 16, 1), _bf("sign", 19, 1),
           _bf("ext", 32, 1), _bf("low", 35, 1), _sbf("src", (25, 6), (42, 1)),
@@ -2300,7 +2309,7 @@ _IMG_COMMON_GUARD = (
 )
 _IMG_FIXED = {0: 0xD7, 1: 0x10, 2: 0x54, 8: 0x20, 12: 0x88, 13: 0x08, 14: 0x09}
 _IMG_BASE_FIELDS = (
-    _fb(25, 7, "s0"),
+    _fb(25, 8, "s0"),
     _fb(46, 1, "I->encoding != AGX_APPLE9_ENC_IMAGE_WRITE_LAYERED"),
     _fb(72, 8, _IMG_DIM), _fb(96, 3, _IMG_SLOT),
     _fb(105, 1, "!I->memory_coherent"),
@@ -2368,15 +2377,16 @@ VIR_PACK_RULES: tuple[VirPackRule, ...] = (
                 (_fb(9, 1, "I->immediate"), _fb(BF_DST_LIN, "dst"), _fb(BF_SRC0_LIN, "s0"),
                  _fb(49, 1, "live0"), _fb(58, 1, "I->saturate")), imm_max=1),
     VirPackRule("OBJECT_GRID_EXPORT", 8, {0: 0x57, 1: 0x06, 2: 0x54, 6: 0x48},
-                (_fb(25, 7, "s0"),), check_no_dest=True, imm_max=0, src_max="AGX_APPLE9_PUBLICATION_COUNT"),
+                (_fb(25, 8, "s0"),), check_no_dest=True, imm_max=0, src_max="AGX_APPLE9_PUBLICATION_COUNT"),
     VirPackRule("VARY_STORE", 8, {0: 0x57, 1: 0x06, 2: 0x54, 5: 0x40},
-                (_fb(25, 7, "s0"), _fb(37, 9, "I->immediate")),
+                (_fb(25, 8, "s0"), _fb(37, 9, "I->immediate")),
                 imm_max="AGX_APPLE9_MAX_UVS_SLOTS - 1", src_max="AGX_APPLE9_PUBLICATION_COUNT"),
     VirPackRule("DEPTH_STORE", 6, {0: 0xD7, 1: 0x14, 2: 0x54},
-                (_fb(25, 7, "s0"), _fb(40, 8, "I->immediate")),
-                src_max=(63, "AGX_APPLE9_GPR_COUNT"), src_contig=((0, 2),),
-                src_align=((0, 1),), imm_in=(1, 3, 7)),
-    VirPackRule("COVERAGE", 6, {0: 0x57, 1: 0x04, 2: 0x54, 5: 0x01}, (_fb(25, 7, "s0"),), src_max=64),
+                (_fb(25, 8, "s0"), _fb(40, 8, "I->immediate")),
+                src_max=("AGX_APPLE9_PUBLICATION_COUNT - 1", "AGX_APPLE9_PUBLICATION_COUNT"),
+                src_contig=((0, 2),), src_align=((0, 1),), imm_in=(1, 3, 7)),
+    VirPackRule("COVERAGE", 6, {0: 0x57, 1: 0x04, 2: 0x54, 5: 0x01}, (_fb(25, 8, "s0"),),
+                src_max="AGX_APPLE9_PUBLICATION_COUNT"),
     VirPackRule("TILE_ACCESS", 6, {0: 0x87, 1: 0x02, 2: 0x54}, (_fb(24, 16, "I->immediate"),),
                 guard="I->immediate == 0x700 || I->immediate == 0xf00 || I->immediate == 0x600 || "
                       "(I->immediate & ~0xfcu) == 0x800 || I->immediate == 1"),
@@ -2384,23 +2394,23 @@ VIR_PACK_RULES: tuple[VirPackRule, ...] = (
                 guard="I->immediate == 0x300 || (I->immediate & ~0xfcu) == 0 || "
                       "(I->immediate & ~0xfcu) == 0x200 || I->immediate == 1"),
     VirPackRule("TILE_LOAD", 12, {0: 0x67, 1: 0x0E, 2: 0x54, 6: 0x01, 7: 0x4E},
-                (_fb(BF_DST_LIN, "dst"), _fb(41, 5, "I->immediate"), _fb(63, 3, "slot0")),
-                enc="AGX_APPLE9_ENC_TILE_LOAD", nr_srcs=0, imm_max=31, prod_slot=True),
+                (_fb(BF_DST_LIN, "dst"), _fb(41, 6, "I->immediate"), _fb(63, 3, "slot0")),
+                enc="AGX_APPLE9_ENC_TILE_LOAD", nr_srcs=0, imm_max=63, prod_slot=True),
     VirPackRule("TILE_LOAD", 12, {0: 0x67, 1: 0x16, 2: 0x54, 7: 0x4E, 11: 0x10},
-                (_fb(BF_DST_LIN, "dst"), _fb(32, 8, "s0"), _fb(41, 5, "I->immediate"),
+                (_fb(BF_DST_LIN, "dst"), _fb(32, 8, "s0"), _fb(41, 6, "I->immediate"),
                  _fb(48, 8, "I->tile_sample_mask"), _fb(63, 3, "slot0")),
-                enc="AGX_APPLE9_ENC_TILE_LOAD_COORDS", nr_srcs=1, imm_max=31, prod_slot=True,
+                enc="AGX_APPLE9_ENC_TILE_LOAD_COORDS", nr_srcs=1, imm_max=63, prod_slot=True,
                 guard="I->tile_sample_mask >= 1 && I->tile_sample_mask <= 15"),
     VirPackRule("TILE_LOAD", 12, {0: 0x67, 1: 0x06, 2: 0x54, 7: 0x4E, 11: 0x20},
-                (_fb(BF_DST_LIN, "dst"), _fb(41, 5, "I->immediate"), _fb(48, 8, "s0 << 1"),
+                (_fb(BF_DST_LIN, "dst"), _fb(41, 6, "I->immediate"), _fb(48, 8, "s0 << 1"),
                  _fb(63, 3, "slot0"), _fb(69, 1, "!live0")),
-                enc="AGX_APPLE9_ENC_TILE_LOAD_MASK", nr_srcs=1, imm_max=31, prod_slot=True),
+                enc="AGX_APPLE9_ENC_TILE_LOAD_MASK", nr_srcs=1, imm_max=63, prod_slot=True),
     VirPackRule("TILE_STORE", 12, {0: 0xE7, 1: 0x06, 2: 0x54, 6: 0x01, 7: 0x4E},
-                (_fb(25, 7, "s0"), _fb(41, 5, "I->immediate")),
-                enc="AGX_APPLE9_ENC_TILE_STORE", nr_srcs=1, imm_max=31),
+                (_fb(25, 7, "s0"), _fb(41, 6, "I->immediate")),
+                enc="AGX_APPLE9_ENC_TILE_STORE", nr_srcs=1, imm_max=63),
     VirPackRule("TILE_STORE", 12, {0: 0xE7, 1: 0x06, 2: 0x54, 7: 0x4E, 11: 0x08},
-                (_fb(25, 7, "s0"), _fb(41, 5, "I->immediate"), _fb(48, 8, "s1 << 1"), _fb(67, 1, "!live1")),
-                enc="AGX_APPLE9_ENC_TILE_STORE_MASK", nr_srcs=2, imm_max=31),
+                (_fb(25, 7, "s0"), _fb(41, 6, "I->immediate"), _fb(48, 8, "s1 << 1"), _fb(67, 1, "!live1")),
+                enc="AGX_APPLE9_ENC_TILE_STORE_MASK", nr_srcs=2, imm_max=63),
     VirPackRule("DEVICE_ATOMIC_RESULT", 8, {0: 0x0C, 1: 0x80, 2: 0x09, 3: 0x07, 5: 0x20},
                 (_fb(BF_DST_SCAT60, "s0"), _fb(BF_SLOT0_29, "slot0")),
                 check_no_dest=True, imm_max=0, prod_slot=True),
@@ -2490,29 +2500,41 @@ VIR_PACK_RULES: tuple[VirPackRule, ...] = (
                 nr_srcs=3, imm_max=0,
                 guard="!I->alu_src_uniform_mask && !I->alu_src_immediate_mask"),
     VirPackRule("IMAGE_STORE", 16, {**_IMG_FIXED, 15: 0x01},
-                _IMG_BASE_FIELDS + (_fb(57, 7, "I->texture_index"),),
-                enc="*", nr_srcs=8, src_max=(41,) + (256,) * 7, src_contig=((0, 8),),
+                _IMG_BASE_FIELDS + (_fb(57, 8, "I->texture_index"),),
+                enc="*", nr_srcs=8, src_max=(249,) + (256,) * 7, src_contig=((0, 8),),
                 src_align=((0, 7),),
-                guard=f"I->texture_uniform_bindless && I->texture_index < 128 && !(I->texture_index & 1) && {_IMG_COMMON_GUARD}"),
+                guard=f"I->texture_uniform_bindless && !(I->texture_index & 1) && "
+                      f"agx_apple9_image_store_pub_count(I) == 8u && {_IMG_COMMON_GUARD}"),
+    VirPackRule("IMAGE_STORE", 16, {**_IMG_FIXED, 15: 0x01},
+                _IMG_BASE_FIELDS + (_fb(57, 8, "I->texture_index"),),
+                enc="*", nr_srcs=4, src_max=(253,) + (256,) * 3, src_contig=((0, 4),),
+                src_align=((0, 3),),
+                guard=f"I->texture_uniform_bindless && !(I->texture_index & 1) && "
+                      f"agx_apple9_image_store_pub_count(I) == 4u && {_IMG_COMMON_GUARD}"),
     VirPackRule("IMAGE_STORE", 16, {**_IMG_FIXED, 14: 0x89},
                 _IMG_BASE_FIELDS + (_fb(57, 7, "s8"), _fb(64, 1, "!(I->live_after_mask & (3u << 8))")),
-                enc="*", nr_srcs=10, src_max=(41,) + (256,) * 7 + ("AGX_APPLE9_GPR_COUNT - 1", 256),
-                src_contig=((0, 8), (8, 2)), src_align=((0, 7), (8, 1)),
-                guard=f"!I->texture_uniform_bindless && {_IMG_COMMON_GUARD}"),
+                enc="*", nr_srcs=10, src_max=(249,) + (256,) * 7 + ("AGX_APPLE9_GPR_COUNT - 1", "AGX_APPLE9_GPR_COUNT"),
+                src_contig=((0, 8), (8, 2)), src_align=((0, 7),),
+                guard=f"!I->texture_uniform_bindless && agx_apple9_image_store_pub_count(I) == 8u && {_IMG_COMMON_GUARD}"),
+    VirPackRule("IMAGE_STORE", 16, {**_IMG_FIXED, 14: 0x89},
+                _IMG_BASE_FIELDS + (_fb(57, 7, "s4"), _fb(64, 1, "!(I->live_after_mask & (3u << 4))")),
+                enc="*", nr_srcs=6, src_max=(253,) + (256,) * 3 + ("AGX_APPLE9_GPR_COUNT - 1", "AGX_APPLE9_GPR_COUNT"),
+                src_contig=((0, 4), (4, 2)), src_align=((0, 3),),
+                guard=f"!I->texture_uniform_bindless && agx_apple9_image_store_pub_count(I) == 4u && {_IMG_COMMON_GUARD}"),
     VirPackRule("BLOCK_IMAGE_STORE", 18,
                 {0: 0x57, 1: 0x10, 2: 0x54, 7: 0x80, 10: 0x01, 12: 0x07, 13: 0x12, 14: 0x54, 16: 0x03},
-                (_fb(25, 7, "s0"), _fb(44, 4, "I->texture_index"), _fb(64, 12, _BLK_MODE), _fb(76, 4, "I->immediate")),
+                (_fb(25, 8, "s0"), _fb(44, 8, "I->texture_index"), _fb(64, 12, _BLK_MODE), _fb(76, 4, "I->immediate")),
                 enc="AGX_APPLE9_ENC_BLOCK_IMAGE_STORE", nr_srcs=3,
-                src_max=(13, "AGX_APPLE9_GPR_COUNT", "AGX_APPLE9_GPR_COUNT"), src_contig=((0, 3),),
+                src_max=(253, "AGX_APPLE9_PUBLICATION_COUNT", "AGX_APPLE9_PUBLICATION_COUNT"), src_contig=((0, 3),),
                 src_align=((0, 3),), imm_max=15,
-                guard="I->texture_index < 16 && I->texture_dimension == 0 && !I->texture_multisampled"),
+                guard="I->texture_dimension == 0 && !I->texture_multisampled"),
     VirPackRule("BLOCK_IMAGE_STORE", 18,
                 {0: 0x57, 1: 0x10, 2: 0x54, 7: 0x80, 10: 0x01, 12: 0x07, 13: 0x12, 14: 0x54, 16: 0x03},
-                (_fb(25, 7, "s0"), _fb(44, 4, "I->texture_index"), _fb(64, 12, _BLK_MODE), _fb(76, 4, "I->immediate")),
+                (_fb(25, 8, "s0"), _fb(44, 8, "I->texture_index"), _fb(64, 12, _BLK_MODE), _fb(76, 4, "I->immediate")),
                 enc="AGX_APPLE9_ENC_BLOCK_IMAGE_STORE_EXTENDED", nr_srcs=4,
-                src_max=(13, "AGX_APPLE9_GPR_COUNT", "AGX_APPLE9_GPR_COUNT", "AGX_APPLE9_GPR_COUNT"),
+                src_max=(253, "AGX_APPLE9_PUBLICATION_COUNT", "AGX_APPLE9_PUBLICATION_COUNT", "AGX_APPLE9_PUBLICATION_COUNT"),
                 src_contig=((0, 4),), src_align=((0, 3),), imm_max=15,
-                guard="I->texture_index < 16 && (I->texture_dimension == 0 || I->texture_dimension == 2) && "
+                guard="(I->texture_dimension == 0 || I->texture_dimension == 2) && "
                       "(I->texture_dimension == 2 || I->texture_multisampled) && "
                       "!(I->texture_multisampled && I->block_store_sample_zero)"),
     VirPackRule("SHARED_ATOMIC", 12, {0: 0x67, 1: 0x03, 2: 0x54, 8: 0x10, 11: 0x48},

@@ -94,6 +94,7 @@ is_tex_publication_tuple(const struct agx_apple9_vir_instr *ins)
    if (ins->op != AGX_APPLE9_VIR_PUBLICATION_TUPLE)
       return false;
    switch (ins->encoding) {
+   case AGX_APPLE9_ENC_LOGIC_EXPORT:
    case AGX_APPLE9_ENC_TEXTURE_COORDS:
    case AGX_APPLE9_ENC_TEXTURE_COORDS_MOV:
    case AGX_APPLE9_ENC_TEXTURE_LOD_PARAMS:
@@ -486,7 +487,8 @@ apple9_ra_source_width(const struct agx_apple9_vir_instr *ins, unsigned source)
       return 2;
    if (ins->op == AGX_APPLE9_VIR_MMA)
       return agx_apple9_mma_source_width(ins, source);
-   if (ins->op == AGX_APPLE9_VIR_IMAGE_STORE && source == 8)
+   if (ins->op == AGX_APPLE9_VIR_IMAGE_STORE &&
+       source == agx_apple9_image_store_pub_count(ins))
       return 2;
    return 1;
 }
@@ -557,6 +559,19 @@ apple9_ra_source_constraint(const struct agx_apple9_vir_instr *ins,
    if (ins->op == AGX_APPLE9_VIR_MMA)
       return agx_apple9_find_operand(ins->encoding,
                                      agx_apple9_mma_source_role(ins, source));
+
+   if (ins->op == AGX_APPLE9_VIR_IMAGE_STORE) {
+      const unsigned pub_count = agx_apple9_image_store_pub_count(ins);
+      if (source >= pub_count) {
+         if (ins->texture_uniform_bindless || source >= pub_count + 2u)
+            return NULL;
+         return agx_apple9_find_operand(
+            ins->encoding,
+            source == pub_count ? AGX_APPLE9_OPERAND_SRC8 : AGX_APPLE9_OPERAND_SRC9);
+      }
+      return agx_apple9_find_operand(ins->encoding,
+                                     AGX_APPLE9_OPERAND_SRC0 + source);
+   }
 
    const struct agx_apple9_encoding_info *info =
       agx_apple9_encoding_info(ins->encoding);

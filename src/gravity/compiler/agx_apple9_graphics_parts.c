@@ -1750,7 +1750,8 @@ agx_apple9_patch_vs_varyings(
       if (old_slot < 4 || old_slot >= 4 + count)
          return false;
       unsigned new_slot = 4 + remap[old_slot - 4];
-      dst_bin[off + 4] = (uint8_t)((new_slot & 7u) << 5);
+      dst_bin[off + 4] =
+         (uint8_t)((src_bin[off + 4] & 0x1fu) | ((new_slot & 7u) << 5));
       dst_bin[off + 5] = (uint8_t)(0x40u | (new_slot >> 3));
    }
 

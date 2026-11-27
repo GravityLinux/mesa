@@ -649,7 +649,7 @@ apple9_compile_dag_once(nir_shader *nir, struct agx_shader_part *out,
       }
    }
    struct apple9_dag_lower lower = {
-      .share_exports = varying_exports > AGX_APPLE9_PUBLICATION_COUNT,
+      .share_exports = varying_exports > 128,
       .nir = nir,
       .perspective_root_reciprocal = AGX_APPLE9_VREG_INVALID,
       .has_abi_return = !preamble && resources->force_abi_return,

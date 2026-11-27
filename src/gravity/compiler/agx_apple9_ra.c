@@ -147,8 +147,9 @@ struct apple9_completion {
 static bool
 apple9_scalar_publication(const struct agx_apple9_vir_instr *ins)
 {
-   return ins->encoding == AGX_APPLE9_ENC_FLOAT2_EXPORT ||
-          ins->encoding == AGX_APPLE9_ENC_LOGIC_EXPORT;
+   return ins->op != AGX_APPLE9_VIR_PUBLICATION_TUPLE &&
+          (ins->encoding == AGX_APPLE9_ENC_FLOAT2_EXPORT ||
+           ins->encoding == AGX_APPLE9_ENC_LOGIC_EXPORT);
 }
 
 static unsigned
@@ -297,7 +298,8 @@ apple9_can_fold_wait(const struct agx_apple9_vir_instr *ins,
 {
    if (ins->encoding == AGX_APPLE9_ENC_PSEUDO)
       return false;
-   if (agx_apple9_encoding_info(ins->encoding)->dependency_layout ==
+   if (ins->op == AGX_APPLE9_VIR_PUBLICATION_TUPLE ||
+       agx_apple9_encoding_info(ins->encoding)->dependency_layout ==
        AGX_APPLE9_DEPENDENCY_NONE)
       return false;
    if (producer->op == AGX_APPLE9_VIR_SPILL_STORE)
@@ -459,7 +461,7 @@ apple9_lane_hazard(const struct agx_apple9_vir_instr *ins,
                unsigned dim = producer->texture_dimension;
                width = (dim == 3 || dim == 1 || dim == 4) ? 16 : 8;
             } else if (producer->op == AGX_APPLE9_VIR_IMAGE_STORE) {
-               width = 8;
+               width = agx_apple9_image_store_pub_count(producer);
             } else if (producer->op == AGX_APPLE9_VIR_BLOCK_IMAGE_STORE) {
                width = 4;
             }

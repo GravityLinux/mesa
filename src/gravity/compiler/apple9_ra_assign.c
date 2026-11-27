@@ -5354,7 +5354,7 @@ apple9_ra_allocate_native(struct agx_apple9_vir_program *program,
    for (unsigned v = 0; v < orig_vcount; ++v) {
       if (a9_is_pub_val(program, v)) {
          assert(program->phys && v < program->phys_capacity &&
-                program->phys[v] < AGX_APPLE9_PUBLICATION_COUNT);
+                program->phys[v] < AGX_APPLE9_ALLOCATABLE_PUBLICATION_COUNT);
          rctx.phys[v] = program->phys[v];
          BITSET_SET(rctx.visited, v);
       } else if (!BITSET_TEST(has_def, v) && program->fixed_phys &&

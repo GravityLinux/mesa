@@ -1540,21 +1540,23 @@ TEST(Apple9MemEncoding, NativeImageWrite3DCube16BitFragmentAndFences)
       I.op = AGX_APPLE9_VIR_IMAGE_STORE;
       I.encoding = c.enc;
       I.dest = AGX_APPLE9_VREG_INVALID;
-      I.nr_srcs = 10;
+      const unsigned pub_count =
+         (c.enc == AGX_APPLE9_ENC_IMAGE_WRITE && c.dim == 0 && c.bits == 16) ? 4u : 8u;
+      I.nr_srcs = pub_count + 2u;
       I.texture_dimension = c.dim;
       I.memory_bits = c.bits;
       I.immediate = c.integer;
       I.image_fragment = c.fragment;
       I.producer_scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_2;
       uint8_t phys[10];
-      for (unsigned i = 0; i < 8; ++i) {
+      for (unsigned i = 0; i < pub_count; ++i) {
          I.src[i] = i;
          phys[i] = c.base + i;
       }
-      I.src[8] = 8;
-      I.src[9] = 9;
-      phys[8] = 10;
-      phys[9] = 11;
+      I.src[pub_count] = pub_count;
+      I.src[pub_count + 1] = pub_count + 1;
+      phys[pub_count] = 10;
+      phys[pub_count + 1] = 11;
       ASSERT_TRUE(agx_apple9_pack_vir_instruction(&I, phys, &packed, &reason))
          << (reason ?: "");
       ASSERT_EQ(packed.length, 16u);
@@ -1567,21 +1569,29 @@ TEST(Apple9MemEncoding, NativeImageWrite3DCube16BitFragmentAndFences)
       EXPECT_EQ(packed.bytes[14], c.exp_b14);
    }
 
-   /* 16-bit 2D parameter tuple packs 4 moves (40 bytes) up to base p40. */
+   /* 16-bit 2D parameter tuple packs 4 moves (4-aligned) across cr0..cr252. */
    {
       agx_apple9_vir_instr p16 = {};
       p16.op = AGX_APPLE9_VIR_PUBLICATION_TUPLE;
       p16.encoding = AGX_APPLE9_ENC_IMAGE_WRITE_PARAMS_16;
       p16.dest = 0;
-      p16.dest_components = 8;
+      p16.dest_components = 4;
       p16.nr_srcs = 4;
       for (unsigned i = 0; i < 4; ++i)
          p16.src[i] = i + 1;
-      uint8_t phys[] = {40, 2, 3, 4, 5};
+      uint8_t phys[] = {4, 2, 3, 4, 5};
       ASSERT_TRUE(agx_apple9_pack_vir_instruction(&p16, phys, &packed, &reason))
          << (reason ?: "");
       EXPECT_EQ(packed.length, 16u);
-      phys[0] = 48;
+      phys[0] = 68;
+      ASSERT_TRUE(agx_apple9_pack_vir_instruction(&p16, phys, &packed, &reason))
+         << (reason ?: "");
+      EXPECT_EQ(packed.length, 40u);
+      phys[0] = 252;
+      ASSERT_TRUE(agx_apple9_pack_vir_instruction(&p16, phys, &packed, &reason))
+         << (reason ?: "");
+      EXPECT_EQ(packed.length, 40u);
+      phys[0] = 6; /* Misaligned (must be 4-aligned). */
       EXPECT_FALSE(agx_apple9_pack_vir_instruction(&p16, phys, &packed, &reason));
    }
 

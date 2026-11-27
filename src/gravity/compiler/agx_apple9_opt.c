@@ -736,7 +736,7 @@ inline_texture_image_uniforms(struct agx_apple9_vir_instr *I,
       if (I->sampler_bindless && I->nr_srcs >= 1) {
          uint32_t s_vreg = I->src[I->nr_srcs - 1];
          uint16_t s_u = uniform_facts_get(uf, s_vreg);
-         if (s_u && (s_u - 1u) < 128u) {
+         if (s_u && (s_u - 1u) < AGX_APPLE9_UNIFORM_COUNT) {
             I->sampler_index = (uint8_t)(s_u - 1u);
             I->sampler_bindless = false;
             I->sampler_uniform_bindless = true;
@@ -747,7 +747,7 @@ inline_texture_image_uniforms(struct agx_apple9_vir_instr *I,
          unsigned tex_pos = I->nr_srcs - 1u - I->sampler_bindless;
          uint32_t t_vreg = I->src[tex_pos];
          uint16_t t_u = uniform_facts_get(uf, t_vreg);
-         if (t_u && (t_u - 1u) < 128u) {
+         if (t_u && (t_u - 1u) < AGX_APPLE9_UNIFORM_COUNT) {
             I->texture_index = (uint8_t)(t_u - 1u);
             I->texture_bindless = false;
             I->texture_uniform_bindless = true;
@@ -759,21 +759,23 @@ inline_texture_image_uniforms(struct agx_apple9_vir_instr *I,
       return;
    }
 
-   if (I->op == AGX_APPLE9_VIR_IMAGE_STORE && !I->texture_uniform_bindless &&
-       I->nr_srcs == 10) {
-      struct agx_apple9_vir_instr *cdef = definitions[I->src[8]];
+   if (I->op == AGX_APPLE9_VIR_IMAGE_STORE && !I->texture_uniform_bindless) {
+      const unsigned pub_count = agx_apple9_image_store_pub_count(I);
+      if (I->nr_srcs != pub_count + 2u)
+         return;
+      struct agx_apple9_vir_instr *cdef = definitions[I->src[pub_count]];
       const bool from_collect = cdef && cdef->op == AGX_APPLE9_VIR_COLLECT &&
-                                cdef->dest == I->src[8] &&
+                                cdef->dest == I->src[pub_count] &&
                                 cdef->dest_components == 2 &&
                                 cdef->nr_srcs == 2 &&
-                                I->src[9] == I->src[8] + 1;
-      uint32_t lo_v = from_collect ? cdef->src[0] : I->src[8];
-      uint32_t hi_v = from_collect ? cdef->src[1] : I->src[9];
+                                I->src[pub_count + 1] == I->src[pub_count] + 1;
+      uint32_t lo_v = from_collect ? cdef->src[0] : I->src[pub_count];
+      uint32_t hi_v = from_collect ? cdef->src[1] : I->src[pub_count + 1];
       uint16_t lo_u = uniform_facts_get(uf, lo_v);
       if (!lo_u)
          return;
       unsigned u = lo_u - 1u;
-      if ((u & 1u) || u >= 128u)
+      if ((u & 1u) || u >= AGX_APPLE9_UNIFORM_COUNT)
          return;
       bool hi_ok = uniform_facts_get(uf, hi_v) == u + 2u;
       if (!hi_ok && constant[hi_v] && values[hi_v] == 0 && constants &&
@@ -785,7 +787,7 @@ inline_texture_image_uniforms(struct agx_apple9_vir_instr *I,
          return;
       I->texture_index = (uint8_t)u;
       I->texture_uniform_bindless = true;
-      I->nr_srcs = 8;
+      I->nr_srcs = pub_count;
    }
 }
 

@@ -276,7 +276,7 @@ int main(void)
       printf("TES API components=%u native components=%u compile=%s reason=%s\n",
              4 + users, 4 + users + 1, ok ? "yes" : "no", reason ?: "none");
       CHECK(ok == (4 + users + 1 <= AGX_APPLE9_PUBLICATION_COUNT));
-      if (ok) CHECK(out.info.apple9_publication_count <= 128);
+      if (ok) CHECK(out.info.apple9_publication_count <= AGX_APPLE9_PUBLICATION_COUNT);
       free(out.binary);
       ralloc_free(b.shader);
    }
