@@ -18,6 +18,7 @@
 #include "hk_image_view.h"
 #include "hk_feedback.h"
 #include "agx_helpers.h"
+#include "gravity/lib/agx_apple9.h"
 #include "hk_physical_device.h"
 
 #include "layout.h"
@@ -143,8 +144,10 @@ hk_meta_begin(struct hk_cmd_buffer *cmd, struct hk_meta_save *save,
    static_assert(sizeof(save->push) == sizeof(desc->root.push));
    memcpy(save->push, desc->root.push, sizeof(save->push));
 
-   if (!cmd->feedback_decompress)
-      hk_feedback_invalidate(cmd);
+   /* Meta operations write attachments with compressed stores and clear
+    * metadata; invalidate the per-CB raw cache.
+    */
+   hk_feedback_invalidate(cmd);
    cmd->in_meta = true;
    cmd->sync_scope = HK_SYNC_TRANSFER;
    /* Its compute work may run ahead of a render kept open for merging. */
@@ -267,108 +270,117 @@ hk_meta_decompress_hit(struct hk_cmd_buffer *cmd, const struct hk_image *image,
    return hit;
 }
 
-/* Render tiles contain whole compression blocks. Every source texel in this
- * self-copy is read before its tile stores, and no tile reads a different
- * tile. Integer channel aliases avoid sRGB, SNORM or floating-point
- * conversion; depth and stencil planes are copied through their R32/R16/R8
- * colour aliases, so all their stores go through the raw PBE path too.
- *
- * When discard_contents is true (complete-area LOAD_OP_CLEAR / DONT_CARE on
- * the target compressed plane), previous pixel values are discarded, so skip
- * the graphics self-blit and only reset compression metadata to raw.
+/* Decompress a single-sample 2D compressed plane in place with a single CDM
+ * dispatch. When discard_contents is true (complete-area LOAD_OP_CLEAR or
+ * DONT_CARE), skip pixel traffic and reset only the compression metadata.
+ * Otherwise dispatch libagx_decompress, which loads the 8-byte tile metadata
+ * word first and early-exits on already-uncompressed tiles with zero pixel
+ * reads or writes. Integer channel aliases avoid sRGB/SNORM/float conversion
+ * and cover depth (R32_UINT) and stencil (R8_UINT) planes uniformly.
  */
 static bool
 hk_meta_decompress(struct hk_cmd_buffer *cmd, struct hk_image *image,
-                   VkImageAspectFlagBits aspect, unsigned plane,
-                   unsigned level, unsigned layer, bool discard_contents)
+                   unsigned plane, unsigned level, unsigned layer,
+                   bool discard_contents)
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
-   const VkExtent3D extent = {u_minify(image->vk.extent.width, level),
-                              u_minify(image->vk.extent.height, level), 1};
-   hk_cmd_render_merge_flush(cmd);
-   if (!discard_contents) {
-      hk_cmd_sync_barrier(cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
-         VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_WRITE_BIT,
-         VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT);
-      struct hk_meta_save save;
-      cmd->feedback_decompress = true;
-      hk_meta_begin(cmd, &save, VK_PIPELINE_BIND_POINT_GRAPHICS);
-      if (aspect == VK_IMAGE_ASPECT_COLOR_BIT) {
-         VkFormat raw = hk_feedback_raw_format(image->vk.format);
-         assert(raw != VK_FORMAT_UNDEFINED);
-         const VkImageBlit2 region = {
-            .sType = VK_STRUCTURE_TYPE_IMAGE_BLIT_2,
-            .srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, level, layer, 1},
-            .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, level, layer, 1},
-            .srcOffsets[1] = {extent.width, extent.height, 1},
-            .dstOffsets[1] = {extent.width, extent.height, 1},
-         };
-         vk_meta_blit_image(&cmd->vk, &dev->meta,
-            &image->vk, raw, VK_IMAGE_LAYOUT_GENERAL,
-            &image->vk, raw, VK_IMAGE_LAYOUT_GENERAL, 1, &region, VK_FILTER_NEAREST);
-      } else {
-         const VkImageCopy2 region = {
-            .sType = VK_STRUCTURE_TYPE_IMAGE_COPY_2,
-            .srcSubresource = {aspect, level, layer, 1},
-            .dstSubresource = {aspect, level, layer, 1},
-            .extent = extent,
-         };
-         const VkCopyImageInfo2 info = {
-            .sType = VK_STRUCTURE_TYPE_COPY_IMAGE_INFO_2,
-            .srcImage = hk_image_to_handle(image),
-            .srcImageLayout = VK_IMAGE_LAYOUT_GENERAL,
-            .dstImage = hk_image_to_handle(image),
-            .dstImageLayout = VK_IMAGE_LAYOUT_GENERAL,
-            .regionCount = 1,
-            .pRegions = &region,
-         };
-         struct vk_meta_copy_image_properties props =
-            hk_meta_copy_get_image_properties(image);
-         vk_meta_copy_image(&cmd->vk, &dev->meta, &info, &props, &props,
-                            VK_PIPELINE_BIND_POINT_GRAPHICS);
-      }
-      hk_meta_end(cmd, &save, VK_PIPELINE_BIND_POINT_GRAPHICS);
-      cmd->feedback_decompress = false;
-      hk_cmd_buffer_end_graphics(cmd);
-      if (vk_command_buffer_has_error(&cmd->vk))
-         return false;
-   } else {
-      hk_cmd_buffer_end_compute(cmd);
-      hk_cmd_sync_barrier(cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
-         VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_MEMORY_WRITE_BIT,
-         VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
-   }
-
-   /* A raw PBE store leaves compression metadata untouched. Publish its new
-    * interpretation only once the copy completed, before any feedback read.
-    */
    struct ail_layout *layout = &image->planes[plane].layout;
-   if (ail_is_level_logically_compressed(layout, level)) {
-      uint64_t start = layout->level_offsets_compressed_B[level];
+   if (!ail_is_level_logically_compressed(layout, level))
+      return hk_feedback_mark_raw(cmd, image, plane, level, layer);
+
+   hk_cmd_render_merge_flush(cmd);
+   hk_cmd_buffer_end_compute(cmd);
+   hk_cmd_sync_barrier(
+      cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+      VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_MEMORY_WRITE_BIT,
+      discard_contents
+         ? VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT
+         : (VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT));
+
+   uint64_t base_addr = hk_image_base_address(image, plane);
+   uint64_t start = layout->level_offsets_compressed_B[level];
+   uint64_t mode = ail_tile_mode_uncompressed(layout->format);
+   uint64_t meta_addr = base_addr + layout->metadata_offset_B +
+                        layer * layout->compression_layer_stride_B + start;
+
+   if (discard_contents) {
       uint64_t end = level + 1 < layout->levels &&
                        ail_is_level_allocated_compressed(layout, level + 1)
                         ? layout->level_offsets_compressed_B[level + 1]
                         : layout->compression_layer_stride_B;
-      uint64_t mode = ail_tile_mode_uncompressed(layout->format);
-      uint64_t address = hk_image_base_address(image, plane) +
-                         layout->metadata_offset_B +
-                         layer * layout->compression_layer_stride_B + start;
       assert(end >= start && (end - start) % 16 == 0);
-      assert(address % 16 == 0);
+      assert(meta_addr % 16 == 0);
       libagx_fill_uint4(cmd, agx_1d((end - start) / 16), AGX_BARRIER_ALL,
-                        address, 0, mode, mode >> 32, mode, mode >> 32);
+                        meta_addr, 0, mode, mode >> 32, mode, mode >> 32);
+   } else {
+      enum pipe_format raw_pf = hk_feedback_plane_raw_format(image, plane);
+      assert(raw_pf != PIPE_FORMAT_NONE);
+      struct agx_ptr descs =
+         hk_pool_usc_alloc(cmd, 2 * AGX_APPLE9_TEXTURE_TABLE_STRIDE, 64);
+      if (!descs.cpu)
+         return false;
+
+      uint64_t layer_base = base_addr + ail_get_layer_offset_B(layout, layer);
+      const struct util_format_description *fdesc =
+         util_format_description(raw_pf);
+      struct agx_apple9_texture_desc tdesc = {
+         .dimension = AGX_TEXTURE_DIMENSION_2D,
+         .layout = agx_translate_layout(layout->tiling),
+         .channels = ail_pixel_format[raw_pf].channels,
+         .type = ail_pixel_format[raw_pf].type,
+         .address = layer_base,
+         .width = layout->width_px,
+         .height = layout->height_px,
+         .depth = 1,
+         .samples = 1,
+         .first_level = level,
+         .last_level = layout->levels - 1,
+         .unk_mipmapped = layout->levels > 1,
+         .compressed = true,
+         .acceleration_buffer = base_addr + layout->metadata_offset_B +
+                                layer * layout->compression_layer_stride_B,
+         .page_aligned_layers = layout->page_aligned_layers,
+      };
+      for (unsigned c = 0; c < 4; ++c)
+         tdesc.swizzle[c] = agx_channel_from_pipe(fdesc->swizzle[c]);
+
+      struct ail_layout store_layout = *layout;
+      store_layout.compressed = false;
+      if (!agx_apple9_pack_texture(descs.cpu, &tdesc) ||
+          !agx_apple9_pack_pbe((uint8_t *)descs.cpu +
+                                  AGX_APPLE9_TEXTURE_TABLE_STRIDE,
+                               raw_pf, &store_layout, layer_base, 0, level, 1,
+                               false, AGX_TEXTURE_DIMENSION_2D)) {
+         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
+         return false;
+      }
+
+      uint32_t tex_index =
+         (uint32_t)((descs.gpu - dev->dev.shader_base) /
+                    AGX_APPLE9_TEXTURE_TABLE_STRIDE);
+      uint32_t pbe_index = tex_index + 1;
+      uint16_t width_tl = ail_metadata_width_tl(layout, level);
+      uint16_t height_tl = ail_metadata_height_tl(layout, level);
+      uint16_t width_px = u_minify(layout->width_px, level);
+      uint16_t height_px = u_minify(layout->height_px, level);
+      uint32_t meta_layer_stride_tl = layout->compression_layer_stride_B / 8;
+
+      libagx_decompress(cmd, agx_3d(width_tl * 32, height_tl, 1),
+                        AGX_BARRIER_ALL, meta_addr, mode, tex_index, pbe_index,
+                        meta_layer_stride_tl, width_tl, height_tl, width_px,
+                        height_px);
    }
+   if (cmd->current_cs.cs)
+      cmd->current_cs.cs->feedback_decompression = true;
    hk_cmd_buffer_end_compute(cmd);
    hk_cmd_sync_barrier(
-      cmd,
-      discard_contents ? VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT
-                       : VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
-      VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT,
-      discard_contents ? VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT
-                       : VK_ACCESS_2_MEMORY_WRITE_BIT,
+      cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+      VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT, VK_ACCESS_2_SHADER_WRITE_BIT,
       VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT);
-   return !vk_command_buffer_has_error(&cmd->vk) &&
-          hk_feedback_mark_raw(cmd, image, plane, level, layer);
+   if (vk_command_buffer_has_error(&cmd->vk))
+      return false;
+   hk_feedback_note_decompress(image, plane);
+   return hk_feedback_mark_raw(cmd, image, plane, level, layer);
 }
 
 bool
@@ -384,8 +396,7 @@ hk_meta_decompress_view(struct hk_cmd_buffer *cmd,
    unsigned level = view->vk.base_mip_level;
    if (hk_meta_decompress_hit(cmd, image, plane, level, layer, discard_contents))
       return true;
-   return hk_meta_decompress(cmd, image, aspect, plane, level, layer,
-                             discard_contents);
+   return hk_meta_decompress(cmd, image, plane, level, layer, discard_contents);
 }
 
 #define BINDING_OUTPUT 0

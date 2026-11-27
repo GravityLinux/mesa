@@ -347,12 +347,21 @@ hk_apple9_dispatch(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
     * block, which extends the compute one: the vertex-stage line stipple
     * start reads the viewport table. */
    uint64_t textures = 0, samplers = 0, sysvals = 0;
-   if (shader &&
-       !hk_apple9_upload_textures(cmd, shader, prerast != NULL, false, false,
-                                  &textures, &samplers, &sysvals)) {
-      fprintf(stderr, "Apple9 dispatch failed (2)\n");
-      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
-      return;
+   if (shader) {
+      if (!hk_apple9_upload_textures(cmd, shader, prerast != NULL, false, false,
+                                     &textures, &samplers, &sysvals)) {
+         fprintf(stderr, "Apple9 dispatch failed (2)\n");
+         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
+         return;
+      }
+   } else if (p->abi == AGX_APPLE9_COMPUTE_ABI_DESCRIPTOR_TABLES) {
+      if (!dev->apple9_fetch_sampler) {
+         fprintf(stderr, "Apple9 dispatch failed (2)\n");
+         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
+         return;
+      }
+      textures = dev->dev.shader_base;
+      samplers = dev->apple9_fetch_sampler->va->addr;
    }
 
    uint64_t resources[AGX_APPLE9_COMPUTE_MAX_RESOURCES] = {0};

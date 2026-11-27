@@ -1002,6 +1002,84 @@ main(void)
    CHECK(cmd->state.gfx.render.no_store_color_mask == 1);
    CHECK(cmd->state.gfx.render.store_none_color_mask == 1);
    free_cmd(cmd);
+
+   /* 12c. Internal meta BeginRendering (cmd->in_meta = true) to a compressed
+    * GENERAL + LOAD + STORE destination must NEVER defer stores, even when no
+    * merge was pending.
+    */
+   cmd = new_cmd(dev, pool, usc_pool);
+   attempts = call_count = 0;
+   cmd->in_meta = true;
+   hk_CmdBeginRendering(hk_cmd_buffer_to_handle(cmd), &nonfb_gen_info);
+   CHECK(call_count == 0);
+   CHECK(cmd->state.gfx.render.no_store_color_mask == 0);
+   CHECK(cmd->state.gfx.render.store_none_color_mask == 0);
+   CHECK(cmd->state.gfx.render.store_mask == 1);
+   free_cmd(cmd);
+
+   /* 13. Once image->feedback_prefer_raw[0] latches, a normal non-feedback
+    * COLOR_ATTACHMENT_OPTIMAL pass stores raw (raw_color_mask == 1) while
+    * keeping render->feedback == false so render-pass merging stays enabled.
+    */
+   image.feedback_prefer_raw[0] = true;
+   cmd = new_cmd(dev, pool, usc_pool);
+   attempts = call_count = 0;
+   const VkRenderingAttachmentInfo opt_color = {
+      .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+      .imageView = hk_image_view_to_handle(&view),
+      .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+      .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD,
+      .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+   };
+   const VkRenderingInfo opt_info = {
+      .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+      .renderArea = {{0, 0}, {64, 64}},
+      .layerCount = 1,
+      .colorAttachmentCount = 1,
+      .pColorAttachments = &opt_color,
+   };
+   hk_CmdBeginRendering(hk_cmd_buffer_to_handle(cmd), &opt_info);
+   CHECK(call_count == 1 && calls[0].view == &view && !calls[0].discard_contents);
+   CHECK(cmd->state.gfx.render.raw_color_mask == 1);
+   CHECK(!cmd->state.gfx.render.feedback);
+   free_cmd(cmd);
+   image.feedback_prefer_raw[0] = false;
+
+   /* 13b. Rejected merge with a mixed raw attachment (depth prefer_raw) still
+    * recomputes deferral for the GENERAL + LOAD + STORE color attachment.
+    */
+   zs_image.feedback_prefer_raw[0] = true;
+   cmd = new_cmd(dev, pool, usc_pool);
+   attempts = call_count = 0;
+   pending_cs = hk_cmd_buffer_get_cs(cmd, false);
+   CHECK(pending_cs != NULL);
+   cmd->merge_cs = pending_cs;
+   cmd->merge_store_mask = 1;
+   cmd->merge_ds_store_mask = 1;
+   CHECK(hk_render_merge_key_init(&cmd->merge_key, 0, 1, 0, 1, key_views,
+                                  &zs_view, NULL, 0,
+                                  (VkRect2D){{0, 0}, {64, 64}}));
+   const VkRenderingAttachmentInfo depth_store = {
+      .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+      .imageView = hk_image_view_to_handle(&zs_view),
+      .imageLayout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
+      .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD,
+      .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+   };
+   const VkRenderingInfo mixed_raw_info = {
+      .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+      .renderArea = {{0, 0}, {64, 64}},
+      .layerCount = 1,
+      .colorAttachmentCount = 1,
+      .pColorAttachments = &gen_store_color,
+      .pDepthAttachment = &depth_store,
+   };
+   hk_CmdBeginRendering(hk_cmd_buffer_to_handle(cmd), &mixed_raw_info);
+   CHECK(cmd->state.gfx.render.raw_ds_mask == 1);
+   CHECK(cmd->state.gfx.render.no_store_color_mask == 1);
+   CHECK(cmd->state.gfx.render.store_none_color_mask == 1);
+   free_cmd(cmd);
+   zs_image.feedback_prefer_raw[0] = false;
    puts("failed feedback BeginRendering, discard safety, and deferred store-none promotion: PASS");
    _mesa_hash_table_destroy(dev->apple9_tile_helpers.ht, NULL);
    free(usc_pool);

@@ -282,7 +282,6 @@ hk_reset_cmd_buffer(struct vk_command_buffer *vk_cmd_buffer,
    cmd->sync_render_stages = 0;
    cmd->sync_render_continuation = false;
    cmd->api_dispatch = false;
-   cmd->feedback_decompress = false;
    memset(&cmd->feedback_stats, 0, sizeof(cmd->feedback_stats));
    cmd->rendering = false;
 

@@ -1004,7 +1004,6 @@ struct hk_cmd_buffer {
    bool sync_render_continuation;
    bool sync_fallback;
    bool api_dispatch;
-   bool feedback_decompress;
    bool rendering;
    struct util_dynarray feedback_raw;
    struct hk_feedback_stats feedback_stats;
@@ -1431,7 +1430,7 @@ hk_cmd_buffer_get_cs_general(struct hk_cmd_buffer *cmd, struct hk_cs **ptr,
          .sync_id = util_dynarray_num_elements(&cmd->sync_remap, uint32_t),
          .render_sync_scope = cmd->sync_scope,
          .meta = cmd->in_meta,
-         .feedback_decompression = cmd->feedback_decompress,
+         .feedback_decompression = false,
       };
 
       util_dynarray_append(&cmd->sync_remap, cs->sync_id);

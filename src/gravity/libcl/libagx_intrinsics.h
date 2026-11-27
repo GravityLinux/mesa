@@ -19,6 +19,15 @@ void nir_bindless_image_store(uint handle, int4 coord, uint sample, uint4 datum,
 
 uint nir_bindless_image_agx(uint offset_B, uint uniform);
 
+uint4 nir_image_load_apple9_agx(uint index, int3 coord, uint lod,
+                                uint sampler, uint base, uint access,
+                                uint dest_type, uint image_dim,
+                                uint image_array, uint flags);
+
+void nir_image_store_apple9_agx(uint index, int3 coord, uint4 data,
+                                uint access, uint src_type, uint image_dim,
+                                uint image_array);
+
 uint32_t libagx_twiddle_coordinates(ushort2 coord, uint16_t tile_w_px,
                                     uint16_t tile_h_px,
                                     uint32_t aligned_width_px);

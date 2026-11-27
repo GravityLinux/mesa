@@ -739,18 +739,17 @@ hk_feedback_color_mask(struct hk_cmd_buffer *cmd, const VkRenderingInfo *info,
                        uint8_t no_store_color_mask)
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   if (cmd->in_meta)
+      return 0;
    uint8_t mask = 0;
    for (unsigned i = 0; i < MIN2(info->colorAttachmentCount, HK_MAX_RTS); i++) {
       const VkRenderingAttachmentInfo *a = &info->pColorAttachments[i];
-      if (!a->imageView)
-         continue;
-      if (!cmd->feedback_decompress && (no_store_color_mask & BITFIELD_BIT(i)))
+      if (!a->imageView || (no_store_color_mask & BITFIELD_BIT(i)))
          continue;
       const struct hk_image_view *view = hk_image_view_from_handle(a->imageView);
       const struct hk_image *image = container_of(view->vk.image, struct hk_image, vk);
-      /* Decompression copies view depth/stencil planes as colour. */
-      const struct ail_layout *layout =
-         &image->planes[view->planes[0].image_plane].layout;
+      unsigned plane = view->planes[0].image_plane;
+      const struct ail_layout *layout = &image->planes[plane].layout;
       if (!hk_feedback_can_compress(&dev->dev, image->vk.image_type,
                                     image->vk.format, image->vk.samples) ||
           !ail_is_level_logically_compressed(layout, view->vk.base_mip_level))
@@ -761,7 +760,8 @@ hk_feedback_color_mask(struct hk_cmd_buffer *cmd, const VkRenderingInfo *info,
       bool dyn_fb =
          (fb_loops & VK_IMAGE_ASPECT_COLOR_BIT) &&
          hk_layout_allows_sampling(a->imageLayout, VK_IMAGE_ASPECT_COLOR_BIT);
-      if (cmd->feedback_decompress || hk_attachment_may_be_sampled(a) || dyn_fb)
+      if (hk_attachment_may_be_sampled(a) || dyn_fb ||
+          hk_feedback_image_prefers_raw(image, plane))
          mask |= BITFIELD_BIT(i);
    }
    return mask;
@@ -790,13 +790,19 @@ hk_feedback_ds_mask(struct hk_cmd_buffer *cmd, const VkRenderingInfo *info,
          i ? VK_IMAGE_ASPECT_STENCIL_BIT : VK_IMAGE_ASPECT_DEPTH_BIT;
       if (!hk_attachment_is_compressed_feedback(&dev->dev, ds[i], aspect))
          continue;
+      const struct hk_image_view *view =
+         hk_image_view_from_handle(ds[i]->imageView);
+      const struct hk_image *image =
+         container_of(view->vk.image, struct hk_image, vk);
+      unsigned plane = hk_image_aspects_to_plane(image, aspect);
       const VkImageAspectFlags fb_loops =
          cmd->vk.dynamic_graphics_state.feedback_loops |
          (cmd->rendering ? cmd->state.gfx.render.feedback_read_aspects : 0);
       bool dyn_fb =
          (fb_loops & aspect) &&
          hk_layout_allows_sampling(ds[i]->imageLayout, aspect);
-      if (hk_attachment_may_be_sampled(ds[i]) || dyn_fb)
+      if (hk_attachment_may_be_sampled(ds[i]) || dyn_fb ||
+          hk_feedback_image_prefers_raw(image, plane))
          mask |= BITFIELD_BIT(i);
    }
    return mask;
@@ -880,8 +886,6 @@ static bool
 hk_feedback_all_raw(struct hk_cmd_buffer *cmd, const VkRenderingInfo *info,
                     uint8_t mask, uint8_t ds_mask)
 {
-   if (cmd->feedback_decompress)
-      return true;
    u_foreach_bit(i, mask) {
       const struct hk_image_view *view =
          hk_image_view_from_handle(info->pColorAttachments[i].imageView);
@@ -930,8 +934,6 @@ static bool
 hk_feedback_decompress(struct hk_cmd_buffer *cmd, const VkRenderingInfo *info,
                        uint8_t mask, uint8_t ds_mask, bool allow_discard)
 {
-   if (cmd->feedback_decompress)
-      return true;
    u_foreach_bit(i, mask) {
       const VkRenderingAttachmentInfo *a = &info->pColorAttachments[i];
       const struct hk_image_view *view =
@@ -1216,7 +1218,7 @@ hk_feedback_prepare_write(struct hk_cmd_buffer *cmd, uint8_t write_color_mask,
       return false;
    *render = saved;
    cmd->rendering = true;
-   if (dyn_fb || mask || ds_mask)
+   if (dyn_fb)
       render->feedback = true;
    render->feedback_read_aspects =
       cmd->vk.dynamic_graphics_state.feedback_loops;
@@ -1398,7 +1400,7 @@ hk_CmdBeginRendering(VkCommandBuffer commandBuffer,
           cmd, pRenderingInfo, raw_mask, raw_ds_mask,
           !(pRenderingInfo->flags & VK_RENDERING_RESUMING_BIT)))
       return;
-   if (!cmd->feedback_decompress && need_decompress)
+   if (need_decompress)
       cmd->sync_render_continuation = false;
    bool merge = false;
    /* The resuming render pass of a suspended one continues its render. */
@@ -1569,15 +1571,6 @@ hk_CmdBeginRendering(VkCommandBuffer commandBuffer,
 
    render->tilebuffer = agx_build_tilebuffer_layout(
       formats, render->color_att_count, render->tilebuffer.nr_samples);
-
-   if (cmd->feedback_decompress) {
-      /* A self-blit must retire each whole compression block before another
-       * tile reads it. The metadata covers 16x16 texels for every colour bpp. */
-      struct drm_asahi_cmd_render raw = {0};
-      agx_tilebuffer_set_drm_cmd(&raw, &render->tilebuffer);
-      assert(raw.utile_width_px % 16 == 0);
-      assert(raw.utile_height_px % 16 == 0);
-   }
 
    const VkRenderingAttachmentLocationInfoKHR ral_info = {
       .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_LOCATION_INFO_KHR,

@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 #include "hk_feedback.h"
 #include "gravity/lib/agx_apple9.h"
+#include "util/u_atomic.h"
 #include "util/format/u_format.h"
 #include "hk_cmd_buffer.h"
 #include "hk_image.h"
@@ -73,6 +74,51 @@ hk_feedback_can_compress(const struct agx_device *dev, VkImageType type,
    return type == VK_IMAGE_TYPE_2D && samples == 1 &&
           (hk_feedback_is_zs_format(format) ||
            hk_feedback_raw_format(format) != VK_FORMAT_UNDEFINED);
+}
+
+enum pipe_format
+hk_feedback_plane_raw_format(const struct hk_image *image, unsigned plane)
+{
+   if (plane >= image->plane_count)
+      return PIPE_FORMAT_NONE;
+   if (image->vk.aspects & VK_IMAGE_ASPECT_COLOR_BIT) {
+      VkFormat raw = hk_feedback_raw_format(image->vk.format);
+      return raw != VK_FORMAT_UNDEFINED ? hk_format_to_pipe_format(raw)
+                                        : PIPE_FORMAT_NONE;
+   }
+   switch (image->planes[plane].layout.format) {
+   case PIPE_FORMAT_Z32_FLOAT:
+      return PIPE_FORMAT_R32_UINT;
+   case PIPE_FORMAT_S8_UINT:
+      return PIPE_FORMAT_R8_UINT;
+   default:
+      return PIPE_FORMAT_NONE;
+   }
+}
+
+bool
+hk_feedback_image_prefers_raw(const struct hk_image *image, unsigned plane)
+{
+   if (plane >= ARRAY_SIZE(image->feedback_prefer_raw))
+      return false;
+   return p_atomic_read(&image->feedback_prefer_raw[plane]);
+}
+
+void
+hk_feedback_note_decompress(struct hk_image *image, unsigned plane)
+{
+   if (plane >= ARRAY_SIZE(image->feedback_decompress_count))
+      return;
+   if (image->vk.external_handle_types != 0 ||
+       (image->vk.create_flags & (VK_IMAGE_CREATE_SPARSE_BINDING_BIT |
+                                  VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT |
+                                  VK_IMAGE_CREATE_SPARSE_ALIASED_BIT)))
+      return;
+   if (hk_feedback_image_prefers_raw(image, plane))
+      return;
+   if (p_atomic_inc_return(&image->feedback_decompress_count[plane]) >=
+       HK_FEEDBACK_PREFER_RAW_THRESHOLD)
+      p_atomic_set(&image->feedback_prefer_raw[plane], true);
 }
 
 /* True if two distinct images overlap in backing BO memory. Disjoint

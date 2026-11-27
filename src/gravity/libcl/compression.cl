@@ -3,7 +3,6 @@
  * SPDX-License-Identifier: MIT
  */
 #include "compiler/libcl/libcl.h"
-#include "compiler/libcl/libcl.h"
 #include "util/bitpack_helpers.h"
 #include "compiler/nir/nir_defines.h"
 #include "compiler/shader_enums.h"
@@ -28,6 +27,65 @@ index_metadata(uint3 c, uint width, uint height, uint layer_stride)
 
    return nir_interleave(intl_coords.x, intl_coords.y) +
           ((major_coord & ~intl_mask) << intl_bits) + (layer_stride * c.z);
+}
+
+/*
+ * Decompress a single-sample 2D plane in place. Each 32x1 workgroup (one warp)
+ * processes one 16x16 compression tile, avoiding cross-tile races. Already
+ * uncompressed tiles early-exit after one 8-byte metadata load with zero pixel
+ * reads or writes.
+ */
+KERNEL(32)
+libagx_decompress(global uint64_t *metadata, uint64_t tile_uncompressed,
+                  uint32_t tex_index, uint32_t pbe_index,
+                  uint32_t metadata_layer_stride_tl, uint16_t metadata_width_tl,
+                  uint16_t metadata_height_tl, uint16_t width_px,
+                  uint16_t height_px)
+{
+   uint index_tl = index_metadata(cl_group_id, metadata_width_tl,
+                                  metadata_height_tl, metadata_layer_stride_tl);
+
+   if (metadata[index_tl] == tile_uncompressed)
+      return;
+
+   /* Tiles are 16x16. Each lane handles half a row (8 texels). */
+   uint2 coord = cl_group_id.xy * 16;
+   uint y = coord.y + (cl_local_id.x >> 1);
+   uint x = coord.x + ((cl_local_id.x & 1) ? 8 : 0);
+
+   uint4 texels[8];
+   if (y < height_px) {
+      for (uint i = 0; i < 8; ++i) {
+         if (x + i < width_px) {
+            int3 c = (int3)(x + i, y, 0);
+            texels[i] = nir_image_load_apple9_agx(
+               tex_index, c, 0, 0, 0 /* base */, ACCESS_IN_BOUNDS,
+               nir_type_uint32, GLSL_SAMPLER_DIM_2D, 0 /* array */,
+               0 /* flags */);
+         }
+      }
+   }
+
+   /* Retire all compressed texture loads in the workgroup and order image
+    * memory before any lane overwrites the shared 16x16 compression block.
+    * All 32 lanes reach this barrier unconditionally.
+    */
+   work_group_barrier(CLK_IMAGE_MEM_FENCE, memory_scope_work_group);
+
+   if (y < height_px) {
+      for (uint i = 0; i < 8; ++i) {
+         if (x + i < width_px) {
+            int3 c = (int3)(x + i, y, 0);
+            nir_image_store_apple9_agx(
+               pbe_index, c, texels[i], ACCESS_NON_READABLE, nir_type_uint32,
+               GLSL_SAMPLER_DIM_2D, 0 /* array */);
+         }
+      }
+   }
+
+   if (cl_local_id.x == 0) {
+      metadata[index_tl] = tile_uncompressed;
+   }
 }
 
 static ushort2

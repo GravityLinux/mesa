@@ -106,6 +106,14 @@ struct hk_image {
     * (ALIAS_BIT, SPARSE_BINDING_BIT, external/swapchain, or linear). */
    uint64_t sync_id;
    bool has_unsafe_alias;
+
+   /* Sticky per-plane feedback raw preference (0 = color/depth, 1 = D32S8
+    * stencil). Latched lock-free after repeated feedback decompresses so
+    * normal render passes store raw and libagx_decompress early-exits on the
+    * metadata word without compressed <-> raw thrashing across CBs.
+    */
+   uint32_t feedback_decompress_count[2];
+   bool feedback_prefer_raw[2];
 };
 
 #define HK_IMAGE_SYNC_ALIAS_FLAG (1ull << 63)
