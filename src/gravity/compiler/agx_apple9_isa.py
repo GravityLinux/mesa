@@ -10,10 +10,6 @@ Generates:
     property bitmasks, per-slot inline/half legality), parameterized family
     tables (fixed bytes, conversions, SFU, minmax, bit-unary, subgroup,
     barriers/fences), and the unified checked texture-mode table.
-
-This table is deliberately conservative: `allocator_safe` means every
-register-bearing field required by the form is understood well enough for a
-packer, not merely that the compiler has emitted examples of the form.
 """
 
 from __future__ import annotations
@@ -34,12 +30,10 @@ MAX_ENCODING_OPERANDS = 11
 F_GPR = "AGX_APPLE9_FILE_GPR"
 F_UNIFORM = "AGX_APPLE9_FILE_UNIFORM"
 F_IMM = "AGX_APPLE9_FILE_IMMEDIATE"
-F_IMPLICIT = "AGX_APPLE9_FILE_IMPLICIT"
-VALID_FILES = {F_GPR, F_UNIFORM, F_IMM, F_IMPLICIT}
+VALID_FILES = {F_GPR, F_UNIFORM, F_IMM}
 VALID_FILE_COMBOS = {
     frozenset({F_GPR}),
     frozenset({F_UNIFORM}),
-    frozenset({F_IMPLICIT}),
     frozenset({F_GPR, F_UNIFORM}),
     frozenset({F_GPR, F_IMM}),
     frozenset({F_GPR, F_UNIFORM, F_IMM}),
@@ -73,17 +67,9 @@ VALID_WIDTHS = {W16, W32, W64}
 
 # Operand flags (enum agx_apple9_operand_flag).
 ALLOC = "AGX_APPLE9_OPERAND_ALLOCATABLE"
-HARD_LOW = "AGX_APPLE9_OPERAND_HARD_LOW"
-COMPACT = "AGX_APPLE9_OPERAND_COMPACT_PREFERRED"
-SCATTERED = "AGX_APPLE9_OPERAND_SCATTERED"
-IMPLICIT_FLAG = "AGX_APPLE9_OPERAND_IMPLICIT"
-UNIFORM_ALT = "AGX_APPLE9_OPERAND_UNIFORM_ALTERNATIVE"
 CLOBBER = "AGX_APPLE9_OPERAND_CLOBBER"
 PUB = "AGX_APPLE9_OPERAND_PUBLICATION"
-VALID_FLAGS = {
-    ALLOC, HARD_LOW, COMPACT, SCATTERED, IMPLICIT_FLAG,
-    UNIFORM_ALT, CLOBBER, PUB,
-}
+VALID_FLAGS = {ALLOC, CLOBBER, PUB}
 
 # Dependency layouts (enum agx_apple9_dependency_layout).
 DEP_NONE = "AGX_APPLE9_DEPENDENCY_NONE"
@@ -136,7 +122,6 @@ class Encoding:
     enum_name: str
     length: int
     operands: tuple[Operand, ...]
-    allocator_safe: bool
     dependency_layout: str
     dependency_retains_sources: bool
     fixed_producer_slot: int
@@ -233,19 +218,12 @@ def pub(role: str, max_idx: int = PUBLICATION_COUNT - 1, *, widths: str | tuple[
                     flags=flags)
 
 
-def implicit(role: str, *, widths: str | tuple[str, ...] = W32) -> Operand:
-    """Implicit operand supplied by the immediately preceding instruction."""
-    return _operand(role, (F_IMPLICIT,), 0xFF, widths=widths, align=1,
-                    flags=(IMPLICIT_FLAG,), min_idx=0xFF)
-
-
 def enc(
     name: str,
     length: int,
     operands: tuple[Operand, ...] | list[Operand] = (),
     *,
     enum_name: str | None = None,
-    allocator_safe: bool = True,
     dep: str = DEP_NONE,
     retains: bool = False,
     fixed_slot: int = 0,
@@ -276,7 +254,6 @@ def enc(
         enum_name=enum_name or f"AGX_APPLE9_ENC_{name.upper()}",
         length=length,
         operands=resolved_ops,
-        allocator_safe=allocator_safe,
         dependency_layout=dep,
         dependency_retains_sources=retains,
         fixed_producer_slot=fixed_slot,
@@ -296,30 +273,26 @@ def enc(
 
 
 # Shared operand-flag shorthands.
-_ALLOC_SCAT = (ALLOC, SCATTERED)
-_ALLOC_COMP = (ALLOC, COMPACT)
-_ALLOC_SCAT_COMP = (ALLOC, SCATTERED, COMPACT)
 _ALLOC_CLOB = (ALLOC, CLOBBER)
-_ALLOC_SCAT_CLOB = (ALLOC, SCATTERED, CLOBBER)
 
 # Shared operand lists reused across sibling forms.
 _FLOAT2_EXT_OPS = (
-    gpr(DST, flags=_ALLOC_SCAT),
-    reg_src(SRC0, flags=_ALLOC_SCAT),
-    reg_src(SRC1, flags=_ALLOC_SCAT),
+    gpr(DST),
+    reg_src(SRC0),
+    reg_src(SRC1),
 )
 _FLOAT3_EXT_OPS = (
-    gpr(DST, flags=_ALLOC_SCAT),
-    reg_src(SRC0, flags=_ALLOC_SCAT),
-    imm_src(SRC1, flags=_ALLOC_SCAT),
-    imm_src(SRC2, flags=_ALLOC_SCAT),
+    gpr(DST),
+    reg_src(SRC0),
+    imm_src(SRC1),
+    imm_src(SRC2),
 )
 _SELECT_WIDE_OPS = (
-    gpr(DST, flags=_ALLOC_COMP),
-    reg_src(SRC0, flags=_ALLOC_SCAT),
-    imm_src(SRC1, flags=_ALLOC_SCAT),
-    imm_src(SRC2, flags=_ALLOC_SCAT),
-    imm_src(SRC3, flags=_ALLOC_SCAT),
+    gpr(DST),
+    reg_src(SRC0),
+    imm_src(SRC1),
+    imm_src(SRC2),
+    imm_src(SRC3),
 )
 _IMAGE_WRITE_OPS = (
     gpr(SRC0, 40, align=16),
@@ -332,14 +305,14 @@ _IMAGE_WRITE_OPS = (
 # Ordered identically to `enum agx_apple9_encoding` in agx_apple9_machine.h.
 ENCODINGS: tuple[Encoding, ...] = (
     # Moves and system registers.
-    enc("mov_imm_compact", 2, [gpr(DST, 15, flags=(ALLOC, HARD_LOW, COMPACT))]),
+    enc("mov_imm_compact", 2, [gpr(DST, 15)]),
     # Split 6-bit destination map (mode 2 reaches r0..r63).
-    enc("mov_imm32", 8, [gpr(DST, 63, flags=_ALLOC_SCAT)]),
+    enc("mov_imm32", 8, [gpr(DST, 63)]),
     # Short SR forms split 6-bit dest across first nibble and bits 22..23.
-    enc("get_sr", 4, [gpr(DST, 63, flags=_ALLOC_COMP)]),
+    enc("get_sr", 4, [gpr(DST, 63)]),
     # Extended 8B SR form reaches r0..r95 and publishes to scoreboard slots 1..6.
-    enc("get_sr_extended", 8, [gpr(DST, flags=_ALLOC_SCAT)]),
-    enc("get_sr_zext16", 8, [gpr(DST, 63, flags=_ALLOC_COMP)]),
+    enc("get_sr_extended", 8, [gpr(DST)]),
+    enc("get_sr_zext16", 8, [gpr(DST, 63)]),
 
     # Bit unary, conversions, and format packing.
     enc("bit_unary", 8, [gpr(DST), reg_src(SRC0)], dep=DEP_MASK_12_17, retains=True),
@@ -373,23 +346,23 @@ ENCODINGS: tuple[Encoding, ...] = (
         dep=DEP_IDX_45_47, retains=True, wide_float_imm=0x2),
     enc("half_sat", 8, gprs(DST, SRC0), dep=DEP_MASK_45_61, retains=True),
     enc("half_special", 10, gprs(DST, SRC0), dep=DEP_MASK_12_17, retains=True),
-    enc("half_compare_select", 10, [gpr(DST, flags=_ALLOC_COMP), *src_gprs(4, flags=_ALLOC_SCAT)],
+    enc("half_compare_select", 10, [gpr(DST), *src_gprs(4)],
         dep=DEP_IDX_61_63, retains=True),
     enc("half_predicate_short", 6, gprs(SRC0, SRC1), dep=DEP_IDX_45_47, retains=True),
     enc("half_predicate_extended", 10, gprs(SRC0, SRC1), dep=DEP_IDX_61_63, retains=True),
 
     # Single-precision float ALU, cube, SFU, and derivatives.
-    enc("float2_immediate_compact", 6, gprs(DST, SRC0, flags=_ALLOC_COMP),
+    enc("float2_immediate_compact", 6, gprs(DST, SRC0),
         dep=DEP_IDX_45_47, retains=True),
-    enc("float2_immediate_extended", 8, gprs(DST, SRC0, flags=_ALLOC_SCAT),
+    enc("float2_immediate_extended", 8, gprs(DST, SRC0),
         dep=DEP_MASK_45_61, retains=True),
     enc("float2_compact", 6,
-        [gpr(DST, widths=W16_32, align=1, flags=_ALLOC_SCAT_COMP),
-         reg_src(SRC0, widths=W16_32, align=1, flags=_ALLOC_SCAT_COMP),
-         reg_src(SRC1, widths=W16_32, align=1, flags=(*_ALLOC_SCAT_COMP, UNIFORM_ALT))],
+        [gpr(DST, widths=W16_32, align=1),
+         reg_src(SRC0, widths=W16_32, align=1),
+         reg_src(SRC1, widths=W16_32, align=1)],
         dep=DEP_IDX_45_47, retains=True, half_srcs=0x3, half_hi=0x3),
     enc("float2_base", 4, gprs(DST, SRC0, SRC1, max_idx=63), half_srcs=0x3),
-    enc("float2_project", 8, gprs(DST, SRC0, SRC1, max_idx=63, align=1, flags=_ALLOC_SCAT_COMP)),
+    enc("float2_project", 8, gprs(DST, SRC0, SRC1, max_idx=63, align=1)),
     enc("float2_modifier_extended", 8, _FLOAT2_EXT_OPS, dep=DEP_MASK_45_61, retains=True,
         half_srcs=0x3, half_hi=0x3),
     enc("float2_abs_extended", 10, _FLOAT2_EXT_OPS, dep=DEP_MASK_45_61, retains=True,
@@ -413,7 +386,7 @@ ENCODINGS: tuple[Encoding, ...] = (
     enc("int_add_extended", 10,
         [gpr(DST, widths=W16_32, align=1),
          imm_src(SRC0, widths=W16_32, align=1),
-         imm_src(SRC1, widths=W16_32, align=1, flags=(ALLOC, UNIFORM_ALT))],
+         imm_src(SRC1, widths=W16_32, align=1)],
         dep=DEP_MASK_12_17, retains=True, half_srcs=0x3, half_hi=0x3, half_sext=0x3,
         int_imms=True),
     enc("int_mad_extended", 12,
@@ -424,21 +397,21 @@ ENCODINGS: tuple[Encoding, ...] = (
         [gpr(DST, 94, widths=W64, align=4), reg_src(SRC0), imm_src(SRC1)],
         dep=DEP_MASK_12_17, retains=True, int_imms=True),
     enc("minmax_compact", 6,
-        [gpr(DST, widths=W16_32, align=1, flags=_ALLOC_SCAT_COMP),
-         reg_src(SRC0, widths=W16_32, align=1, flags=_ALLOC_SCAT_COMP),
-         imm_src(SRC1, widths=W16_32, align=1, flags=_ALLOC_SCAT_COMP)],
+        [gpr(DST, widths=W16_32, align=1),
+         reg_src(SRC0, widths=W16_32, align=1),
+         imm_src(SRC1, widths=W16_32, align=1)],
         dep=DEP_IDX_45_47, retains=True, wide_float_imm=0x2),
     enc("select_gpr_wide", 10, _SELECT_WIDE_OPS, dep=DEP_IDX_61_63, retains=True,
         int_imms=True, cmp_lit=True),
     enc("select_modifier_extended", 14, _SELECT_WIDE_OPS, dep=DEP_MASK_61_93,
         retains=True, int_imms=True, cmp_lit=True),
     enc("logic_extended", 10,
-        [gpr(DST, flags=_ALLOC_SCAT), reg_src(SRC0, flags=_ALLOC_SCAT), imm_src(SRC1, flags=_ALLOC_SCAT)],
+        [gpr(DST), reg_src(SRC0), imm_src(SRC1)],
         dep=DEP_MASK_45_61, retains=True, int_imms=True),
     enc("logic_export", 10,
-        [pub(DST, flags=(ALLOC, PUB, SCATTERED)), *gprs(SRC0, SRC1, flags=_ALLOC_SCAT)],
+        [pub(DST), *gprs(SRC0, SRC1)],
         dep=DEP_MASK_45_61, retains=True),
-    enc("logic_uniform", 10, gprs(DST, SRC0, flags=_ALLOC_SCAT), dep=DEP_MASK_45_61,
+    enc("logic_uniform", 10, gprs(DST, SRC0), dep=DEP_MASK_45_61,
         retains=True),
 
     # Uniform-bank stores (independent of GPR bank).
@@ -476,8 +449,8 @@ ENCODINGS: tuple[Encoding, ...] = (
     enc("break_mask_unwind", 6),
 
     # Fragment/graphics system values and publication exports.
-    enc("get_draw_id", 4, [gpr(DST, 63, flags=(ALLOC, HARD_LOW))], fixed_slot=1),
-    enc("get_coverage", 4, [gpr(DST, 63, flags=(ALLOC, HARD_LOW))], fixed_slot=1),
+    enc("get_draw_id", 4, [gpr(DST, 63)], fixed_slot=1),
+    enc("get_coverage", 4, [gpr(DST, 63)], fixed_slot=1),
     enc("float2_export", 8, [pub(DST), *gprs(SRC0, SRC1)], dep=DEP_MASK_45_61, retains=True),
 
     # Image writes and block image stores.
@@ -540,14 +513,14 @@ ENCODINGS: tuple[Encoding, ...] = (
         [gpr(DST, widths=W16_32_64, align=1), gpr(SRC1, 94), gpr(SRC2)],
         dep=DEP_MASK_12_17, retains=True),
     # Four-byte uniform-to-GPR move; destination field reaches r63.
-    enc("uniform_move", 4, [gpr(DST, 63, flags=_ALLOC_SCAT)],
+    enc("uniform_move", 4, [gpr(DST, 63)],
         dep=DEP_IDX_29_31),
     enc("device_store", 14, [gpr(INDEX), gpr(STORE_DATA, widths=W16_32_64, align=1)],
         dep=DEP_MASK_12_17, retains=True),
-    enc("device_atomic", 14, gprs(INDEX, ATOMIC_DATA, flags=_ALLOC_SCAT),
+    enc("device_atomic", 14, gprs(INDEX, ATOMIC_DATA),
         dep=DEP_MASK_12_17, retains=True),
     enc("device_atomic_indirect", 14,
-        [*gprs(INDEX, ATOMIC_DATA, flags=_ALLOC_SCAT),
+        [*gprs(INDEX, ATOMIC_DATA),
          gpr(SRC1, 94), gpr(SRC2)],
         dep=DEP_MASK_12_17, retains=True),
 
@@ -585,8 +558,8 @@ ENCODINGS: tuple[Encoding, ...] = (
     enc("private_load", 12, gprs(DST, SRC0), dep=DEP_MASK_12_17, retains=True),
     enc("private_store", 10, gprs(SRC0, SRC1), dep=DEP_MASK_12_17, retains=True),
     enc("device_atomic_result", 8, [gpr(SRC0)]),
-    enc("spill_store", 10, [gpr(SRC0, flags=_ALLOC_SCAT)], dep=DEP_MASK_45_61, retains=True),
-    enc("spill_load", 8, [gpr(DST, flags=_ALLOC_SCAT)], dep=DEP_MASK_45_61),
+    enc("spill_store", 10, [gpr(SRC0)], dep=DEP_MASK_45_61, retains=True),
+    enc("spill_load", 8, [gpr(DST)], dep=DEP_MASK_45_61),
     enc("device_store_indirect", 14,
         [gpr(INDEX), gpr(STORE_DATA, widths=W16_32_64, align=1), gpr(SRC1, 94), gpr(SRC2)],
         dep=DEP_MASK_12_17, retains=True),
@@ -698,23 +671,14 @@ def validate_encodings(encodings: tuple[Encoding, ...]) -> None:
             if not (0 <= op.uniform_max_index <= UNIFORM_COUNT - 1):
                 raise ValueError(f"{e.name}[{idx}]: invalid uniform_max_index {op.uniform_max_index}")
 
-            if file_set == frozenset({F_IMPLICIT}):
-                if op.min_index != 0xFF or op.max_index != 0xFF:
-                    raise ValueError(f"{e.name}[{idx}]: implicit operand must use 0xff bounds")
-                if IMPLICIT_FLAG not in op.flags or PUB in op.flags:
-                    raise ValueError(f"{e.name}[{idx}]: implicit operand has invalid flags {op.flags!r}")
-                if op.uniform_max_index != 0:
-                    raise ValueError(f"{e.name}[{idx}]: implicit operand must not set uniform_max_index")
-            elif file_set == frozenset({F_UNIFORM}):
+            if file_set == frozenset({F_UNIFORM}):
                 if op.max_index >= UNIFORM_COUNT:
                     raise ValueError(f"{e.name}[{idx}]: uniform max_index {op.max_index} >= {UNIFORM_COUNT}")
-                if IMPLICIT_FLAG in op.flags or PUB in op.flags:
+                if PUB in op.flags:
                     raise ValueError(f"{e.name}[{idx}]: uniform operand has invalid flags {op.flags!r}")
                 if op.uniform_max_index != 0:
                     raise ValueError(f"{e.name}[{idx}]: uniform-only operand should not set uniform_max_index")
             else:
-                if IMPLICIT_FLAG in op.flags:
-                    raise ValueError(f"{e.name}[{idx}]: non-implicit operand must not set IMPLICIT flag")
                 if PUB in op.flags and file_set != frozenset({F_GPR}):
                     raise ValueError(f"{e.name}[{idx}]: publication operand must use GPR file only")
                 limit = PUBLICATION_COUNT if PUB in op.flags else GPR_COUNT
@@ -806,8 +770,6 @@ def render_source(encodings: tuple[Encoding, ...]) -> str:
         lines.append(f"      .length = {e.length},")
         if e.operands:
             lines.append(f"      .operand_count = {len(e.operands)},")
-        if e.allocator_safe:
-            lines.append("      .allocator_safe = true,")
         if e.dependency_layout != DEP_NONE:
             lines.append(f"      .dependency_layout = {e.dependency_layout},")
         if e.dependency_retains_sources:

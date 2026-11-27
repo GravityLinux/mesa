@@ -64,7 +64,7 @@ is_phys_op(const struct agx_apple9_vir_program *program,
        ins->op == AGX_APPLE9_VIR_SPILL_STORE)
       return true;
    if ((ins->op == AGX_APPLE9_VIR_MOV || ins->op == AGX_APPLE9_VIR_IMM) &&
-       (ins->target == APPLE9_RA_PHYS_OP_TAG || program->physical))
+       (ins->phys_op || program->physical))
       return true;
    return false;
 }
@@ -1719,7 +1719,7 @@ apple9_ra_validate_post_ra(const struct agx_apple9_vir_program *program,
                         const struct agx_apple9_vir_instr *def =
                            program->instructions[ii];
                         if (def->op == AGX_APPLE9_VIR_IMM &&
-                            def->target != APPLE9_RA_PHYS_OP_TAG &&
+                            !def->phys_op &&
                             def->dest == expect_val &&
                             def->dest_components == 1) {
                            if (def->immediate == actual.value)

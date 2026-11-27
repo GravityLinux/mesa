@@ -4194,7 +4194,7 @@ a9_lower_to_physical_vir(struct agx_apple9_vir_program *program,
          continue;
       for (struct agx_apple9_vir_instr *ins = agx_apple9_block_first_instr(b);
            ins; ins = agx_apple9_instr_next(ins)) {
-         if (ins->target != APPLE9_RA_PHYS_OP_TAG &&
+         if (!ins->phys_op &&
              ins->op == AGX_APPLE9_VIR_IMM && ins->dest_components == 1 &&
              ins->dest < vcount) {
             is_imm[ins->dest] = true;
@@ -4232,7 +4232,7 @@ a9_lower_to_physical_vir(struct agx_apple9_vir_program *program,
       bool blk_has_pcopy = false;
       for (struct agx_apple9_vir_instr *ins = agx_apple9_block_first_instr(b);
            ins; ins = agx_apple9_instr_next(ins)) {
-         if (ins->target != APPLE9_RA_PHYS_OP_TAG &&
+         if (!ins->phys_op &&
              (ins->op == AGX_APPLE9_VIR_COLLECT ||
               ins->op == AGX_APPLE9_VIR_SPLIT))
             blk_has_pcopy = true;
@@ -4265,7 +4265,7 @@ a9_lower_to_physical_vir(struct agx_apple9_vir_program *program,
             if (ins->op == AGX_APPLE9_VIR_PHI ||
                 ins->op == AGX_APPLE9_VIR_ENTRY_REG)
                continue;
-            if (ins->target == APPLE9_RA_PHYS_OP_TAG) {
+            if (ins->phys_op) {
                if ((ins->op == AGX_APPLE9_VIR_MOV ||
                     ins->op == AGX_APPLE9_VIR_IMM ||
                     ins->op == AGX_APPLE9_VIR_SPILL_LOAD) &&
@@ -4341,8 +4341,8 @@ a9_lower_to_physical_vir(struct agx_apple9_vir_program *program,
              ins->op == AGX_APPLE9_VIR_ENTRY_REG)
             continue;
 
-         /* Tagged physical ops emitted by apple9_ra_pcopy.c. */
-         if (ins->target == APPLE9_RA_PHYS_OP_TAG) {
+         /* Physical ops emitted by apple9_ra_pcopy.c. */
+         if (ins->phys_op) {
             if (ins->op == AGX_APPLE9_VIR_MOV) {
                ok = a9_emit_phys_copy(&out, ins->dest, ins->src[0], &num_copies);
             } else if (ins->op == AGX_APPLE9_VIR_SWAP) {

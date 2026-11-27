@@ -9,15 +9,6 @@
 #include <assert.h>
 #include <stddef.h>
 
-const struct agx_apple9_machine agx_apple9_machine = {
-   .gpr_count = AGX_APPLE9_GPR_COUNT,
-   .half_register_count = AGX_APPLE9_HALF_REGISTER_COUNT,
-   .hardware_register_interlocks = true,
-   .software_waits = false,
-   .spilling_supported = true,
-   .occupancy_model = AGX_APPLE9_OCCUPANCY_UNMEASURED,
-};
-
 const struct agx_apple9_encoding_info *
 agx_apple9_encoding_info(enum agx_apple9_encoding encoding)
 {

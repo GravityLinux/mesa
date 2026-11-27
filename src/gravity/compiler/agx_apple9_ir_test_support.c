@@ -10,6 +10,7 @@
  */
 
 #include "agx_apple9_ir_priv.h"
+#include "agx_apple9_ir_test_support.h"
 #include "agx_apple9_builder.h"
 #include "agx_apple9_vir_table.h"
 #include "agx_apple9_encoding.h"
@@ -234,8 +235,6 @@ encoding_tuple(const struct agx_apple9_vir_instr *instruction,
 {
    const struct agx_apple9_encoding_info *info =
       agx_apple9_encoding_info(instruction->encoding);
-   if (!info->allocator_safe)
-      return false;
 
    if (instruction->op == AGX_APPLE9_VIR_SHARED_ATOMIC) {
       unsigned components = instruction->memory_components;
@@ -784,7 +783,7 @@ agx_apple9_validate_vir_allocation(const struct agx_apple9_vir_program *program,
             instruction->encoding == AGX_APPLE9_ENC_PSEUDO &&
             instruction->dest != AGX_APPLE9_VREG_INVALID &&
             instruction->dest_components == 1 &&
-            instruction->target == AGX_APPLE9_VREG_INVALID &&
+            !instruction->phys_op &&
             instruction->immediate == 0 && instruction->memory_bits == 0 &&
             instruction->memory_components == 0 &&
             instruction->producer_scoreboard_slot ==
@@ -2012,7 +2011,6 @@ agx_apple9_vir_emit_split(struct agx_apple9_vir_program *program,
       .encoding = AGX_APPLE9_ENC_PSEUDO,
       .dest = dest,
       .dest_components = components,
-      .target = AGX_APPLE9_VREG_INVALID,
       .nr_srcs = 1,
       .src = {src},
    };

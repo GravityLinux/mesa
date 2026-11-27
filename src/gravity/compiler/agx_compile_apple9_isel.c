@@ -2610,28 +2610,24 @@ apple9_lower_dag_scalar(struct apple9_dag_lower *lower, nir_scalar scalar)
          value = apple9_dag_emit(
             lower, AGX_APPLE9_VIR_DEVICE_LOAD, AGX_APPLE9_ENC_DEVICE_LOAD,
             source, 1, binding);
-         if (value != AGX_APPLE9_VREG_INVALID) {
-            struct agx_apple9_vir_instr *memory =
-               lower->program.instructions[lower->program.instruction_count - 1];
-            memory->memory_global = uniform_base;
-            memory->memory_bits = load->bit_size;
-            memory->memory_index_shift = load->index_shift;
-            memory->memory_offset = load->byte_offset + scalar.comp * (load->bit_size / 8);
-            memory->memory_coherent =
-               nir_intrinsic_has_access(load->intr) &&
-               (nir_intrinsic_access(load->intr) &
-                (ACCESS_COHERENT | ACCESS_VOLATILE)) != 0;
-         }
-         uint8_t flags = apple9_current_load_flags(lower);
-         if (value == AGX_APPLE9_VREG_INVALID ||
-             !agx_apple9_vir_set_device_load_contract(
-                &lower->program, value, flags,
-                AGX_APPLE9_SCOREBOARD_SLOT_AUTO)) {
+         if (value == AGX_APPLE9_VREG_INVALID) {
             lower->reason = lower->reason != NULL
                                ? lower->reason
                                : "could not describe an Apple9 device load";
             return AGX_APPLE9_VREG_INVALID;
          }
+         struct agx_apple9_vir_instr *memory =
+            agx_apple9_block_last_instr(lower->program.current_block);
+         memory->memory_global = uniform_base;
+         memory->memory_bits = load->bit_size;
+         memory->memory_index_shift = load->index_shift;
+         memory->memory_offset = load->byte_offset + scalar.comp * (load->bit_size / 8);
+         memory->memory_coherent =
+            nir_intrinsic_has_access(load->intr) &&
+            (nir_intrinsic_access(load->intr) &
+             (ACCESS_COHERENT | ACCESS_VOLATILE)) != 0;
+         memory->device_load_flags = apple9_current_load_flags(lower);
+         memory->producer_scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_AUTO;
          if (address != AGX_APPLE9_VREG_INVALID &&
              !agx_apple9_vir_set_load_address(&lower->program, value, address))
             return AGX_APPLE9_VREG_INVALID;

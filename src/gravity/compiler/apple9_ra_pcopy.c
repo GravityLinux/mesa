@@ -714,7 +714,7 @@ emit_pcopy_op_to_vir(void *vctx, const struct apple9_ra_pcopy_op *op)
             ins = agx_apple9_block_last_instr(ctx->block);
             ins->dest = op->dst.value;
             ins->dest_components = 1;
-            ins->target = APPLE9_RA_PHYS_OP_TAG;
+            ins->phys_op = true;
          }
       } else if (op->dst.kind == APPLE9_RA_LOC_GPR &&
                  op->src.kind == APPLE9_RA_LOC_MEM) {
@@ -725,7 +725,7 @@ emit_pcopy_op_to_vir(void *vctx, const struct apple9_ra_pcopy_op *op)
             ins = agx_apple9_block_last_instr(ctx->block);
             ins->dest = op->dst.value;
             ins->dest_components = 1;
-            ins->target = APPLE9_RA_PHYS_OP_TAG;
+            ins->phys_op = true;
          }
       } else if (op->dst.kind == APPLE9_RA_LOC_MEM &&
                  op->src.kind == APPLE9_RA_LOC_GPR) {
@@ -735,7 +735,7 @@ emit_pcopy_op_to_vir(void *vctx, const struct apple9_ra_pcopy_op *op)
             op->dst.value);
          if (ok) {
             ins = agx_apple9_block_last_instr(ctx->block);
-            ins->target = APPLE9_RA_PHYS_OP_TAG;
+            ins->phys_op = true;
          }
       }
       break;
@@ -753,7 +753,7 @@ emit_pcopy_op_to_vir(void *vctx, const struct apple9_ra_pcopy_op *op)
          ins = agx_apple9_block_last_instr(ctx->block);
          ins->dest = op->dst.value;
          ins->dest_components = 1;
-         ins->target = APPLE9_RA_PHYS_OP_TAG;
+         ins->phys_op = true;
       }
       break;
    }
@@ -766,7 +766,7 @@ emit_pcopy_op_to_vir(void *vctx, const struct apple9_ra_pcopy_op *op)
          p, AGX_APPLE9_VIR_SWAP, AGX_APPLE9_ENC_PSEUDO, srcs, 2, 0);
       if (ok) {
          ins = agx_apple9_block_last_instr(ctx->block);
-         ins->target = APPLE9_RA_PHYS_OP_TAG;
+         ins->phys_op = true;
       }
       break;
    }
@@ -1060,7 +1060,7 @@ apple9_ra_lower_all_phi_edges(struct agx_apple9_vir_program *program,
    agx_apple9_vir_ensure_indexed(program);
 
    /* Snapshot scalar VIR_IMM SSA definitions once before emitting any physical
-    * edge copies (which tag physical GPRs with APPLE9_RA_PHYS_OP_TAG). */
+    * edge copies (which set ins->phys_op). */
    unsigned vcount = program->value_count;
    bool *ssa_is_imm = vcount ? calloc(vcount, sizeof(bool)) : NULL;
    uint32_t *ssa_imm_val = vcount ? calloc(vcount, sizeof(uint32_t)) : NULL;
@@ -1068,7 +1068,7 @@ apple9_ra_lower_all_phi_edges(struct agx_apple9_vir_program *program,
       for (unsigned i = 0; i < program->instruction_count; ++i) {
          const struct agx_apple9_vir_instr *ins = program->instructions[i];
          if (ins->op == AGX_APPLE9_VIR_IMM &&
-             ins->target != APPLE9_RA_PHYS_OP_TAG &&
+             !ins->phys_op &&
              ins->dest < vcount && ins->dest_components == 1) {
             ssa_is_imm[ins->dest] = true;
             ssa_imm_val[ins->dest] = ins->immediate;

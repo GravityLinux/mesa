@@ -573,9 +573,6 @@ struct agx_apple9_vir_instr {
    /* Logical RGBA channels returned in ascending channel order, packed at
     * dest. Zero retains the default RGBA selection for VIR callers. */
    uint8_t texture_result_mask;
-   /* An incoming phi use names its successor's SSA definition. This is
-    * edge metadata, not a mutable register assignment before allocation. */
-   uint32_t target;
    uint32_t immediate;
    /* STORE_UNIFORM may compute its value directly into the uniform file.
     * immediate is the uniform word; these describe the fused integer ALU. */
@@ -590,6 +587,10 @@ struct agx_apple9_vir_instr {
     * SPILL_LOAD/SPILL_STORE and indexed PRIVATE_LOAD/PRIVATE_STORE >= 1024/2048
     * words, where `immediate` is the exact scratch word). */
    bool spill_access;
+   /* Marks physical-operand parallel-copy/spill instructions (VIR_MOV,
+    * VIR_SWAP, VIR_IMM, VIR_SPILL_LOAD, VIR_SPILL_STORE) emitted by
+    * apple9_ra_pcopy before program->physical is set. */
+   bool phys_op;
    /* Sideband source array for canonical variable-arity VIR_PHI with more than
     * AGX_APPLE9_MAX_VIR_SRCS predecessors. When non-NULL, holds `phi_src_count`
     * SSA values indexed by logical predecessor index; otherwise inline
@@ -665,14 +666,6 @@ struct agx_apple9_vir_instr {
    bool scoreboard_materialize;
    /* Preserve a result handoff that releases scarce texture publications. */
    bool publication_handoff;
-
-   /*
-    * Fragment iterator/perspective producers are addressed by compact ALU
-    * through operand tokens, not by their architectural GPR numbers.  A value
-    * of 0xff means that this source uses the ordinary GPR encoding.  These
-    * per-source tokens are distinct from the instruction-wide scoreboard
-    * slot and are kept on the use until the graphics compiler is generalized.
-    */
 };
 
 static inline unsigned
@@ -1306,9 +1299,6 @@ bool agx_apple9_vir_emit_device_atomic(
 
 bool agx_apple9_vir_set_device_atomic_address(
    struct agx_apple9_vir_program *program, uint32_t address);
-bool agx_apple9_vir_set_device_load_contract(
-   struct agx_apple9_vir_program *program, uint32_t value, uint8_t flags,
-   enum agx_apple9_scoreboard_slot scoreboard_slot);
 #ifdef APPLE9_RA_VALIDATE
 bool agx_apple9_vir_set_device_load_index_kind(
    struct agx_apple9_vir_program *program, uint32_t value,

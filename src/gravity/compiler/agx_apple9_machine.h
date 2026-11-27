@@ -28,7 +28,6 @@ enum agx_apple9_register_file {
    AGX_APPLE9_FILE_GPR = 1 << 0,
    AGX_APPLE9_FILE_UNIFORM = 1 << 1,
    AGX_APPLE9_FILE_IMMEDIATE = 1 << 2,
-   AGX_APPLE9_FILE_IMPLICIT = 1 << 3,
 };
 
 enum agx_apple9_operand_role {
@@ -58,26 +57,11 @@ enum agx_apple9_operand_flag {
    /* The bit packing is sufficiently understood for physical allocation. */
    AGX_APPLE9_OPERAND_ALLOCATABLE = 1 << 0,
 
-   /* This is a hard encoding restriction, not merely a size preference. */
-   AGX_APPLE9_OPERAND_HARD_LOW = 1 << 1,
-
-   /* Prefer this range for code size, but another encoding may exist. */
-   AGX_APPLE9_OPERAND_COMPACT_PREFERRED = 1 << 2,
-
-   /* Register bits are distributed among source/liveness/cache fields. */
-   AGX_APPLE9_OPERAND_SCATTERED = 1 << 3,
-
-   /* The consumer obtains this value from the immediately preceding op. */
-   AGX_APPLE9_OPERAND_IMPLICIT = 1 << 4,
-
-   /* A separate encoding can select the uniform file in this operand slot. */
-   AGX_APPLE9_OPERAND_UNIFORM_ALTERNATIVE = 1 << 5,
-
    /* The instruction destroys this input even when its value has later uses. */
-   AGX_APPLE9_OPERAND_CLOBBER = 1 << 6,
+   AGX_APPLE9_OPERAND_CLOBBER = 1 << 1,
 
    /* Scalar index addresses export storage rather than the ordinary GPR bank. */
-   AGX_APPLE9_OPERAND_PUBLICATION = 1 << 7,
+   AGX_APPLE9_OPERAND_PUBLICATION = 1 << 2,
 };
 
 struct agx_apple9_operand_constraint {
@@ -306,7 +290,6 @@ struct agx_apple9_encoding_info {
    const char *name;
    uint8_t length;
    uint8_t operand_count;
-   bool allocator_safe;
    enum agx_apple9_dependency_layout dependency_layout;
 
    /* A consumer that waits through its dependency field may keep the
@@ -354,22 +337,6 @@ struct agx_apple9_encoding_info {
       operands[AGX_APPLE9_MAX_ENCODING_OPERANDS];
 };
 
-enum agx_apple9_occupancy_model {
-   AGX_APPLE9_OCCUPANCY_UNMEASURED,
-};
-
-struct agx_apple9_machine {
-   uint16_t gpr_count;
-   uint16_t half_register_count;
-
-   bool hardware_register_interlocks;
-   bool software_waits;
-   bool spilling_supported;
-   enum agx_apple9_occupancy_model occupancy_model;
-};
-
-extern const struct agx_apple9_machine agx_apple9_machine;
-
 const struct agx_apple9_encoding_info *
 agx_apple9_encoding_info(enum agx_apple9_encoding encoding);
 
@@ -380,12 +347,6 @@ agx_apple9_find_operand(enum agx_apple9_encoding encoding,
 bool agx_apple9_encoding_accepts_gpr(enum agx_apple9_encoding encoding,
                                      enum agx_apple9_operand_role role,
                                      unsigned gpr, unsigned bits);
-
-/* Validate all GPR operands in descriptor order, including coupled limits. */
-bool agx_apple9_encoding_accepts_gpr_tuple(enum agx_apple9_encoding encoding,
-                                           const unsigned *gprs,
-                                           unsigned operand_count,
-                                           unsigned bits);
 
 #ifdef __cplusplus
 }

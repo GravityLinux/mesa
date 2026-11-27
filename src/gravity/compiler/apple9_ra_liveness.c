@@ -100,7 +100,7 @@ is_validate_phys_op(const struct agx_apple9_vir_program *p,
        ins->op == AGX_APPLE9_VIR_SPILL_STORE)
       return true;
    if ((ins->op == AGX_APPLE9_VIR_MOV || ins->op == AGX_APPLE9_VIR_IMM) &&
-       (ins->target == APPLE9_RA_PHYS_OP_TAG || p->physical))
+       (ins->phys_op || p->physical))
       return true;
    return false;
 }

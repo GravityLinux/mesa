@@ -897,7 +897,6 @@ a9_emit_raw(struct agx_apple9_vir_program *program,
       .encoding = encoding,
       .dest = dest,
       .dest_components = dest_components,
-      .target = AGX_APPLE9_VREG_INVALID,
       .immediate = immediate,
       .branch_target = NULL,
       .memory_index_shift =
@@ -1764,36 +1763,8 @@ agx_apple9_vir_emit_device_atomic(
    return true;
 }
 
-/* The load setters below find a value's single definition, normally the
- * instruction just selected, so they search backwards across blocks. */
-bool
-agx_apple9_vir_set_device_load_contract(
-   struct agx_apple9_vir_program *program, uint32_t value, uint8_t flags,
-   enum agx_apple9_scoreboard_slot scoreboard_slot)
-{
-   if ((flags & ~AGX_APPLE9_DEVICE_LOAD_HAS_NEXT) ||
-       (!apple9_device_load_slot_valid(scoreboard_slot) &&
-        scoreboard_slot != AGX_APPLE9_SCOREBOARD_SLOT_AUTO))
-      return false;
-
-   for (struct agx_apple9_block *blk = program->last_block; blk; blk = blk->prev) {
-      for (struct agx_apple9_vir_instr *instruction =
-              agx_apple9_block_last_instr(blk);
-           instruction; instruction = agx_apple9_instr_prev(instruction)) {
-         if (instruction->dest != value)
-            continue;
-         if (instruction->op != AGX_APPLE9_VIR_DEVICE_LOAD)
-            return false;
-
-         instruction->device_load_flags = flags;
-         instruction->producer_scoreboard_slot = scoreboard_slot;
-         return true;
-      }
-   }
-
-   return false;
-}
-
+/* Find a value's single definition, normally the instruction just selected,
+ * by searching backwards across blocks. */
 bool
 agx_apple9_vir_set_load_address(struct agx_apple9_vir_program *program,
                                 uint32_t value, uint32_t address)

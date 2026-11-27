@@ -19,11 +19,6 @@ extern "C" {
 /* Maximum 32-bit spill word slots per invocation (32 KiB). */
 #define APPLE9_RA_MAX_SPILL_SLOTS 8192u
 
-/* Tag placed in ins->target to mark physical-operand parallel-copy/spill
- * instructions (VIR_MOV, VIR_SWAP, VIR_IMM, VIR_SPILL_LOAD, VIR_SPILL_STORE)
- * before program->physical is set. */
-#define APPLE9_RA_PHYS_OP_TAG 0x50485953u
-
 /* Default Apple9 spill/copy reserved scratch GPRs (32-bit GPR indices). */
 #define APPLE9_RA_DEFAULT_COPY_REG        0u
 #define APPLE9_RA_DEFAULT_SWAP_REG0       1u
@@ -147,7 +142,7 @@ bool apple9_ra_lower_parallel_copies(const struct apple9_ra_copy *copies,
                                      void *ctx);
 
 /* Lower a parallel copy and emit native VIR instructions (VIR_MOV, VIR_SWAP,
- * VIR_IMM, VIR_SPILL_LOAD, VIR_SPILL_STORE, tagged with APPLE9_RA_PHYS_OP_TAG)
+ * VIR_IMM, VIR_SPILL_LOAD, VIR_SPILL_STORE, marked with ins->phys_op)
  * into `block` right before `before` (or at block end if `before == NULL`). */
 bool apple9_ra_emit_parallel_copies_vir(struct agx_apple9_vir_program *program,
                                         struct agx_apple9_block *block,
