@@ -905,43 +905,71 @@ hk_feedback_all_raw(struct hk_cmd_buffer *cmd, const VkRenderingInfo *info,
    return true;
 }
 
-static bool
+static void
+hk_recompute_standalone_masks(const struct hk_cmd_buffer *cmd,
+                              const VkRenderingInfo *info,
+                              uint8_t *no_store_color_mask,
+                              uint8_t *store_none_color_mask,
+                              uint8_t *no_store_ds_mask,
+                              uint8_t *store_none_ds_mask, uint8_t *raw_mask,
+                              uint8_t *raw_ds_mask)
+{
+   if (cmd->in_meta)
+      return;
+   assert(!cmd->merge_cs);
+   hk_compute_no_store_masks(cmd, info, no_store_color_mask,
+                             store_none_color_mask, no_store_ds_mask,
+                             store_none_ds_mask);
+   *raw_mask &= ~*no_store_color_mask;
+   *raw_ds_mask &= ~*no_store_ds_mask;
+}
+
+static enum hk_feedback_decompress_result
 hk_feedback_decompress_layers(struct hk_cmd_buffer *cmd,
                               const VkRenderingInfo *info,
                               const struct hk_image_view *view,
                               VkImageAspectFlagBits aspect,
                               bool discard_contents)
 {
+   enum hk_feedback_decompress_result res = HK_FEEDBACK_HIT;
    if (info->viewMask) {
       u_foreach_bit(v, info->viewMask) {
-         if (!hk_meta_decompress_view(cmd, view, aspect,
-                                      view->vk.base_array_layer + v,
-                                      discard_contents))
-            return false;
+         enum hk_feedback_decompress_result r = hk_meta_decompress_view(
+            cmd, view, aspect, view->vk.base_array_layer + v, discard_contents);
+         if (r == HK_FEEDBACK_ERR)
+            return HK_FEEDBACK_ERR;
+         if (r == HK_FEEDBACK_DECOMPRESSED)
+            res = HK_FEEDBACK_DECOMPRESSED;
       }
    } else {
       for (unsigned v = 0; v < info->layerCount; v++) {
-         if (!hk_meta_decompress_view(cmd, view, aspect,
-                                      view->vk.base_array_layer + v,
-                                      discard_contents))
-            return false;
+         enum hk_feedback_decompress_result r = hk_meta_decompress_view(
+            cmd, view, aspect, view->vk.base_array_layer + v, discard_contents);
+         if (r == HK_FEEDBACK_ERR)
+            return HK_FEEDBACK_ERR;
+         if (r == HK_FEEDBACK_DECOMPRESSED)
+            res = HK_FEEDBACK_DECOMPRESSED;
       }
    }
-   return true;
+   return res;
 }
 
-static bool
+static enum hk_feedback_decompress_result
 hk_feedback_decompress(struct hk_cmd_buffer *cmd, const VkRenderingInfo *info,
                        uint8_t mask, uint8_t ds_mask, bool allow_discard)
 {
+   enum hk_feedback_decompress_result res = HK_FEEDBACK_HIT;
    u_foreach_bit(i, mask) {
       const VkRenderingAttachmentInfo *a = &info->pColorAttachments[i];
       const struct hk_image_view *view =
          hk_image_view_from_handle(a->imageView);
       bool discard = hk_feedback_color_discards(info, a, view, allow_discard);
-      if (!hk_feedback_decompress_layers(cmd, info, view,
-                                         VK_IMAGE_ASPECT_COLOR_BIT, discard))
-         return false;
+      enum hk_feedback_decompress_result r = hk_feedback_decompress_layers(
+         cmd, info, view, VK_IMAGE_ASPECT_COLOR_BIT, discard);
+      if (r == HK_FEEDBACK_ERR)
+         return HK_FEEDBACK_ERR;
+      if (r == HK_FEEDBACK_DECOMPRESSED)
+         res = HK_FEEDBACK_DECOMPRESSED;
    }
    const VkRenderingAttachmentInfo *ds[2] = {info->pDepthAttachment,
                                              info->pStencilAttachment};
@@ -951,10 +979,14 @@ hk_feedback_decompress(struct hk_cmd_buffer *cmd, const VkRenderingInfo *info,
       VkImageAspectFlagBits aspect =
          i ? VK_IMAGE_ASPECT_STENCIL_BIT : VK_IMAGE_ASPECT_DEPTH_BIT;
       bool discard = hk_feedback_ds_discards(info, ds[i], view, allow_discard);
-      if (!hk_feedback_decompress_layers(cmd, info, view, aspect, discard))
-         return false;
+      enum hk_feedback_decompress_result r =
+         hk_feedback_decompress_layers(cmd, info, view, aspect, discard);
+      if (r == HK_FEEDBACK_ERR)
+         return HK_FEEDBACK_ERR;
+      if (r == HK_FEEDBACK_DECOMPRESSED)
+         res = HK_FEEDBACK_DECOMPRESSED;
    }
-   return true;
+   return res;
 }
 
 static void
@@ -1201,7 +1233,7 @@ hk_feedback_prepare_write(struct hk_cmd_buffer *cmd, uint8_t write_color_mask,
             hk_feedback_make_zs_raw(render, render->raw_ds_mask);
          if (cs) {
             cs->cr.zls_control_partial = render->cr.zls_control_partial;
-            cs->cr.zls_control = cs == render->first_cs
+            cs->cr.zls_control = cs->is_first_cs
                                     ? render->cr.zls_control
                                     : render->cr.zls_control_partial;
          }
@@ -1212,11 +1244,11 @@ hk_feedback_prepare_write(struct hk_cmd_buffer *cmd, uint8_t write_color_mask,
    hk_cs_end_hint(cmd, HK_CS_END_RENDER_SPLIT);
    hk_cmd_buffer_end_graphics(cmd);
    hk_cmd_buffer_end_compute(cmd);
-   const bool need_decompress =
-      !hk_feedback_all_raw(cmd, &info, mask, ds_mask);
+   assert(!hk_render_has_clear(render));
    struct hk_rendering_state saved = *render;
-   if (!hk_feedback_decompress(cmd, &info, mask, ds_mask,
-                               false /* allow_discard */))
+   enum hk_feedback_decompress_result decomp = hk_feedback_decompress(
+      cmd, &info, mask, ds_mask, false /* allow_discard */);
+   if (decomp == HK_FEEDBACK_ERR)
       return false;
    *render = saved;
    cmd->rendering = true;
@@ -1267,10 +1299,6 @@ hk_feedback_prepare_write(struct hk_cmd_buffer *cmd, uint8_t write_color_mask,
    if (render->raw_ds_mask)
       hk_feedback_make_zs_raw(render, render->raw_ds_mask);
    render->cr.bg.main = render->cr.bg.partial;
-   for (unsigned i = 0; i < render->color_att_count; i++)
-      render->color_att[i].clear = false;
-   render->depth_att.clear = false;
-   render->stencil_att.clear = false;
    render->cr.eot.main =
       hk_build_bg_eot(cmd, &info, true, false, unaligned_render_area);
    render->cr.eot.partial =
@@ -1281,7 +1309,7 @@ hk_feedback_prepare_write(struct hk_cmd_buffer *cmd, uint8_t write_color_mask,
     * still needs the continuation wait on the preceding render or lowered CDM
     * load-op clear.
     */
-   if (need_decompress)
+   if (decomp == HK_FEEDBACK_DECOMPRESSED)
       cmd->sync_render_continuation = false;
    cmd->state.gfx.render_gen++;
    hk_cmd_buffer_dirty_all(cmd);
@@ -1384,7 +1412,6 @@ hk_CmdBeginRendering(VkCommandBuffer commandBuffer,
    if (vk_command_buffer_has_error(&cmd->vk))
       return;
 
-   const bool had_merge = cmd->merge_cs != NULL;
    uint8_t no_store_color_mask = 0, store_none_color_mask = 0;
    uint8_t no_store_ds_mask = 0, store_none_ds_mask = 0;
    if (!cmd->in_meta) {
@@ -1397,75 +1424,75 @@ hk_CmdBeginRendering(VkCommandBuffer commandBuffer,
       hk_feedback_color_mask(cmd, pRenderingInfo, no_store_color_mask);
    uint8_t raw_ds_mask =
       hk_feedback_ds_mask(cmd, pRenderingInfo, no_store_ds_mask);
-   bool need_decompress =
-      (raw_mask || raw_ds_mask) &&
-      !hk_feedback_all_raw(cmd, pRenderingInfo, raw_mask, raw_ds_mask);
-   if (need_decompress) {
-      hk_cmd_render_merge_flush(cmd);
-      /* Flushing an open merge makes this a standalone render pass: recompute
-       * deferred no-store masks before dispatching decompression so a deferred
-       * prefer_raw attachment is not unnecessarily decompressed.
-       */
-      if (!cmd->in_meta && had_merge) {
-         hk_compute_no_store_masks(cmd, pRenderingInfo, &no_store_color_mask,
-                                   &store_none_color_mask, &no_store_ds_mask,
-                                   &store_none_ds_mask);
-         raw_mask &= ~no_store_color_mask;
-         raw_ds_mask &= ~no_store_ds_mask;
-         need_decompress =
-            (raw_mask || raw_ds_mask) &&
-            !hk_feedback_all_raw(cmd, pRenderingInfo, raw_mask, raw_ds_mask);
-      }
-      if (need_decompress)
-         hk_cmd_buffer_end_compute(cmd);
-   }
-   if ((raw_mask || raw_ds_mask) &&
-       !hk_feedback_decompress(
-          cmd, pRenderingInfo, raw_mask, raw_ds_mask,
-          !(pRenderingInfo->flags & VK_RENDERING_RESUMING_BIT)))
-      return;
-   if (need_decompress)
-      cmd->sync_render_continuation = false;
+
    bool merge = false;
    /* The resuming render pass of a suspended one continues its render. */
    bool resume = false;
-   if (cmd->merge_cs && cmd->merge_suspended) {
-      resume = (pRenderingInfo->flags & VK_RENDERING_RESUMING_BIT) &&
-               !cmd->in_meta && raw_mask == cmd->merge_raw_color_mask &&
-               raw_ds_mask == cmd->merge_raw_ds_mask &&
-               no_store_color_mask == cmd->merge_no_store_color_mask &&
-               store_none_color_mask == cmd->merge_store_none_color_mask &&
-               no_store_ds_mask == cmd->merge_no_store_ds_mask &&
-               store_none_ds_mask == cmd->merge_store_none_ds_mask;
-      if (!resume)
+   if (cmd->merge_cs) {
+      if (cmd->merge_suspended) {
+         resume = (pRenderingInfo->flags & VK_RENDERING_RESUMING_BIT) &&
+                  !cmd->in_meta && raw_mask == cmd->merge_raw_color_mask &&
+                  raw_ds_mask == cmd->merge_raw_ds_mask &&
+                  no_store_color_mask == cmd->merge_no_store_color_mask &&
+                  store_none_color_mask == cmd->merge_store_none_color_mask &&
+                  no_store_ds_mask == cmd->merge_no_store_ds_mask &&
+                  store_none_ds_mask == cmd->merge_store_none_ds_mask;
+         if (!resume)
+            hk_cmd_render_merge_flush(cmd);
+      } else {
+         merge = hk_render_merge_begin(cmd, pRenderingInfo, raw_mask,
+                                       raw_ds_mask, no_store_color_mask,
+                                       store_none_color_mask, no_store_ds_mask,
+                                       store_none_ds_mask);
+         if (!merge) {
+            hk_render_merge_trace(
+               cmd->in_meta ? "begin: meta" : "begin: mismatch",
+               pRenderingInfo->colorAttachmentCount,
+               pRenderingInfo->colorAttachmentCount
+                  ? pRenderingInfo->pColorAttachments[0].loadOp
+                  : ~0ull);
+            hk_cmd_render_merge_flush_why(cmd, NULL);
+         }
+      }
+      /* If a surviving merge/resume still needs any decompression miss, flush
+       * it BEFORE walking attachments so empty-VDM lowering invalidations take
+       * effect before any hit is consumed and standalone deferred no-store
+       * masks can skip unnecessary decompression.
+       */
+      if ((merge || resume) && (raw_mask || raw_ds_mask) &&
+          !hk_feedback_all_raw(cmd, pRenderingInfo, raw_mask, raw_ds_mask)) {
          hk_cmd_render_merge_flush(cmd);
-   }
-   if (cmd->merge_cs && !resume) {
-      merge = hk_render_merge_begin(cmd, pRenderingInfo, raw_mask, raw_ds_mask,
-                                    no_store_color_mask, store_none_color_mask,
-                                    no_store_ds_mask, store_none_ds_mask);
-      if (merge)
-         hk_cmd_empty_barriers_flush(cmd, true);
-      if (!merge) {
-         hk_render_merge_trace(cmd->in_meta ? "begin: meta" : "begin: mismatch",
-                               pRenderingInfo->colorAttachmentCount,
-                               pRenderingInfo->colorAttachmentCount ?
-                                  pRenderingInfo->pColorAttachments[0].loadOp : ~0ull);
-         hk_cmd_render_merge_flush_why(cmd, NULL);
+         merge = false;
+         resume = false;
+      }
+      if (!merge && !resume) {
+         /* Flushing an open merge makes this a standalone render pass:
+          * recompute deferred no-store masks before decompression so deferred
+          * prefer_raw attachments skip unnecessary decompression.
+          */
+         hk_recompute_standalone_masks(
+            cmd, pRenderingInfo, &no_store_color_mask, &store_none_color_mask,
+            &no_store_ds_mask, &store_none_ds_mask, &raw_mask, &raw_ds_mask);
       }
    }
-   if (!cmd->in_meta && had_merge && !merge && !resume) {
-      hk_compute_no_store_masks(cmd, pRenderingInfo, &no_store_color_mask,
-                                &store_none_color_mask, &no_store_ds_mask,
-                                &store_none_ds_mask);
-      raw_mask &= ~no_store_color_mask;
-      raw_ds_mask &= ~no_store_ds_mask;
-   }
 
-   /* A continued render needs no dependency on itself. */
+   enum hk_feedback_decompress_result decomp = HK_FEEDBACK_HIT;
+   if (raw_mask || raw_ds_mask) {
+      decomp = hk_feedback_decompress(
+         cmd, pRenderingInfo, raw_mask, raw_ds_mask,
+         !(pRenderingInfo->flags & VK_RENDERING_RESUMING_BIT));
+      if (decomp == HK_FEEDBACK_ERR)
+         return;
+   }
+   if (merge)
+      hk_cmd_empty_barriers_flush(cmd, true);
+
+   /* A continued render needs no dependency on itself, and a decompression
+    * dispatch already emitted ALL_COMMANDS -> COMPUTE -> ALL_GRAPHICS.
+    */
    cmd->sync_render_continuation =
       (pRenderingInfo->flags & VK_RENDERING_RESUMING_BIT) != 0 && !resume &&
-      !need_decompress;
+      decomp != HK_FEEDBACK_DECOMPRESSED;
    cmd->sync_render_stages = cmd->sync_scope ?: HK_SYNC_GRAPHICS;
    cmd->state.gfx.render_gen++;
    struct hk_rendering_state *render = &cmd->state.gfx.render;
@@ -1801,7 +1828,6 @@ hk_CmdBeginRendering(VkCommandBuffer commandBuffer,
       /* Same render pass instance: keep the open render's background and
        * load configuration; this pass's store operations apply at its end. */
       perf_debug(cmd, "Resuming the suspended render pass in its render");
-      render->first_cs = cmd->merge_first_cs ? cmd->merge_cs : NULL;
       render->feedback |= cmd->merge_feedback;
       render->feedback_read_aspects |= cmd->merge_feedback_read_aspects;
       render->resumed = true;
@@ -1822,7 +1848,6 @@ hk_CmdBeginRendering(VkCommandBuffer commandBuffer,
       /* Continue the open render. Its background program, made for the
        * first pass, loads or clears every tile it processes. */
       perf_debug(cmd, "Merging render pass into the previous render");
-      render->first_cs = cmd->merge_first_cs ? cmd->merge_cs : NULL;
       /* The render's earlier passes may have read their attachments too. */
       render->feedback |= cmd->merge_feedback;
       render->merge_reach = cmd->merge_reach;
@@ -1847,7 +1872,7 @@ hk_CmdBeginRendering(VkCommandBuffer commandBuffer,
    cs->cr.zls_control = render->cr.zls_control;
    cs->linear_store = render->linear_store;
    hk_cs_merge_written_images(cs, render);
-   render->first_cs = cs;
+   cs->is_first_cs = true;
 
    /* Reordering barrier for post-gfx, in case we had any. */
    hk_cmd_buffer_end_compute_internal(cmd, &cmd->current_cs.post_gfx);
@@ -1978,8 +2003,8 @@ hk_CmdEndRendering2KHR(VkCommandBuffer commandBuffer,
                            ? render->cr.eot.partial : render->cr.eot.main;
       /* zls_last already preserves suspended stores. Its first-stream
        * loads must retain CLEAR; the partial control would force a load. */
-      cs->cr.zls_control = cs == render->first_cs ? render->zls_last
-                                                  : render->zls_partial_last;
+      cs->cr.zls_control = cs->is_first_cs ? render->zls_last
+                                           : render->zls_partial_last;
    }
 
    perf_debug(cmd, "End rendering");
@@ -2005,7 +2030,6 @@ hk_CmdEndRendering2KHR(VkCommandBuffer commandBuffer,
       cmd->merge_area = render->area;
       cmd->merge_reach = hk_merge_graphics_stages() | render->merge_reach;
       cmd->merge_cs = cs;
-      cmd->merge_first_cs = cs == render->first_cs;
       /* A render without draws yet: keep its state for the empty-render
        * optimization in case nothing continues it. */
       cmd->merge_empty = !cs->stats.cmds;

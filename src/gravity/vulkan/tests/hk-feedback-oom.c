@@ -4,17 +4,12 @@
 #include "../hk_cmd_draw.c"
 #include "../hk_feedback.h"
 #include "gravity/lib/agx_apple9.h"
-#include "gravity/lib/agx_nir_apple9_tilebuffer.h"
-
-struct test_apple9_tile_helper {
-   struct agx_apple9_tilebuffer_key key;
-   struct agx_bo *bo;
-   struct agx_shader_info info;
-};
+#include "hk-test-tile-helpers.h"
 
 #define CHECK(c) do { if (!(c)) { fprintf(stderr, "%u: %s\n", __LINE__, #c); abort(); } } while (0)
 static unsigned attempts;
 static bool fail_decompress = true;
+static bool wrap_hit;
 static unsigned fail_after_calls;
 static bool clear_rendering_on_preserve;
 struct decomp_call {
@@ -26,10 +21,10 @@ struct decomp_call {
 static struct decomp_call calls[8];
 static unsigned call_count;
 
-bool __wrap_hk_meta_decompress_view(struct hk_cmd_buffer *,
-                                    const struct hk_image_view *,
-                                    VkImageAspectFlagBits, unsigned, bool);
-bool
+enum hk_feedback_decompress_result __wrap_hk_meta_decompress_view(
+   struct hk_cmd_buffer *, const struct hk_image_view *,
+   VkImageAspectFlagBits, unsigned, bool);
+enum hk_feedback_decompress_result
 __wrap_hk_meta_decompress_view(struct hk_cmd_buffer *cmd,
                                const struct hk_image_view *view,
                                VkImageAspectFlagBits aspect, unsigned layer,
@@ -42,9 +37,9 @@ __wrap_hk_meta_decompress_view(struct hk_cmd_buffer *cmd,
       cmd->rendering = false;
    if (fail_decompress || (fail_after_calls && attempts >= fail_after_calls)) {
       vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
-      return false;
+      return HK_FEEDBACK_ERR;
    }
-   return true;
+   return wrap_hit ? HK_FEEDBACK_HIT : HK_FEEDBACK_DECOMPRESSED;
 }
 
 VkResult __wrap___vk_errorf(const void *, VkResult, const char *, int, const char *, ...);
@@ -91,18 +86,6 @@ free_cmd(struct hk_cmd_buffer *cmd)
    free(cmd);
 }
 
-static uint32_t
-tile_helper_key_hash(const void *key)
-{
-   return _mesa_hash_data(key, sizeof(struct agx_apple9_tilebuffer_key));
-}
-
-static bool
-tile_helper_key_equal(const void *a, const void *b)
-{
-   return memcmp(a, b, sizeof(struct agx_apple9_tilebuffer_key)) == 0;
-}
-
 int
 main(void)
 {
@@ -112,12 +95,7 @@ main(void)
    CHECK(dev && pool && usc_pool);
    dev->dev.chip = AGX_CHIP_G16G;
    dev->vk.base.type = VK_OBJECT_TYPE_DEVICE;
-   simple_mtx_init(&dev->dev.apple9_entry_lock, mtx_plain);
-   list_inithead(&dev->dev.apple9_entry_lru);
-   simple_mtx_init(&dev->apple9_tile_helpers.lock, mtx_plain);
-   dev->apple9_tile_helpers.ht = _mesa_hash_table_create(
-      NULL, tile_helper_key_hash, tile_helper_key_equal);
-   CHECK(dev->apple9_tile_helpers.ht);
+   CHECK(hk_test_tile_helpers_init(dev));
 
    /* Seed two dummy tile helpers (mask=0 no-store vs mask=1 store) so we can
     * verify hk_apple9_build_bg_eot honors no_store_color_mask even when
@@ -130,34 +108,16 @@ main(void)
    store_bo.apple9_body.entry_offset = 0x2200;
    list_addtail(&dummy_bo.apple9_body.entry_link, &dev->dev.apple9_entry_lru);
    list_addtail(&store_bo.apple9_body.entry_link, &dev->dev.apple9_entry_lru);
-   struct test_apple9_tile_helper h_nostore = {0}, h_store = {0},
-                                  h_bg_load = {0},
-                                  h_empty_bg = {0}, h_empty_eot = {0};
-   h_nostore.key.count = h_store.key.count = h_bg_load.key.count = 1;
-   h_nostore.key.samples = h_store.key.samples = h_bg_load.key.samples = 1;
-   h_nostore.key.store = h_store.key.store = true;
-   h_bg_load.key.store = false;
-   h_nostore.key.formats[0] = h_store.key.formats[0] = h_bg_load.key.formats[0] =
-      PIPE_FORMAT_R8G8B8A8_UNORM;
-   h_nostore.key.mask = 0;
-   h_store.key.mask = 1;
-   h_bg_load.key.mask = 1;
-   h_empty_bg.key.samples = h_empty_eot.key.samples = 1;
-   h_empty_bg.key.store = false;
-   h_empty_eot.key.store = true;
-   h_nostore.bo = h_bg_load.bo = h_empty_bg.bo = h_empty_eot.bo = &dummy_bo;
-   h_store.bo = &store_bo;
-   h_nostore.info.binary_size = h_store.info.binary_size =
-      h_bg_load.info.binary_size = 16;
-   h_empty_bg.info.binary_size = h_empty_eot.info.binary_size = 16;
-   h_nostore.info.apple9_image_mask = 0;
-   h_store.info.apple9_image_mask = 1;
-   h_bg_load.info.apple9_texture_mask = 1;
-   _mesa_hash_table_insert(dev->apple9_tile_helpers.ht, &h_nostore.key, &h_nostore);
-   _mesa_hash_table_insert(dev->apple9_tile_helpers.ht, &h_store.key, &h_store);
-   _mesa_hash_table_insert(dev->apple9_tile_helpers.ht, &h_bg_load.key, &h_bg_load);
-   _mesa_hash_table_insert(dev->apple9_tile_helpers.ht, &h_empty_bg.key, &h_empty_bg);
-   _mesa_hash_table_insert(dev->apple9_tile_helpers.ht, &h_empty_eot.key, &h_empty_eot);
+   struct hk_test_tile_helper helpers[5];
+   const struct hk_test_tile_helper_spec specs[5] = {
+      {.count = 1, .store = true,  .mask = 0},
+      {.count = 1, .store = true,  .mask = 1, .bo = &store_bo, .image_mask = 1},
+      {.count = 1, .store = false, .mask = 1, .texture_mask = 1},
+      {.count = 0, .store = false},
+      {.count = 0, .store = true},
+   };
+   CHECK(hk_test_tile_helpers_seed(dev, helpers, specs, ARRAY_SIZE(specs),
+                                   &dummy_bo));
 
    struct hk_image image = {.vk = {.base = {.type = VK_OBJECT_TYPE_IMAGE,
                                             .device = &dev->vk},
@@ -582,7 +542,7 @@ main(void)
       .pDepthAttachment = &ds_dontcare_none,
    };
    hk_CmdBeginRendering(hk_cmd_buffer_to_handle(cmd), &dc_info);
-   CHECK(cmd->current_cs.gfx && cmd->current_cs.gfx == cmd->state.gfx.render.first_cs);
+   CHECK(cmd->current_cs.gfx && cmd->current_cs.gfx->is_first_cs);
    /* Simulate a merged pass whose first pass loaded depth (chain_load[0]=true). */
    cmd->state.gfx.render.merge_reach = 1;
    cmd->state.gfx.render.chain_load[0] = true;
@@ -690,33 +650,17 @@ main(void)
       .plane_count = 1,
       .apple9_render = {{.dimensions = {64, 64, 1, 1}, .store_valid = true}},
    };
-   struct test_apple9_tile_helper h_ms_bg_clear = {0}, h_ms_bg_load = {0},
-                                  h_ms_eot_res = {0}, h_ms_eot_partial = {0};
-   struct test_apple9_tile_helper *ms_helpers[] = {
-      &h_ms_bg_clear, &h_ms_bg_load, &h_ms_eot_res, &h_ms_eot_partial,
+   struct hk_test_tile_helper ms_helpers[4];
+   const struct hk_test_tile_helper_spec ms_specs[4] = {
+      {.count = 1, .samples = 4, .store = false, .mask = 1, .clear_mask = 1},
+      {.count = 1, .samples = 4, .store = false, .mask = 1},
+      {.count = 1, .samples = 4, .store = true,  .mask = 0,
+       .resolve_1x_mask = 1, .image_mask = 1u << 8},
+      {.count = 1, .samples = 4, .store = true,  .mask = 1,
+       .image_mask = 1u << 0},
    };
-   for (unsigned i = 0; i < ARRAY_SIZE(ms_helpers); ++i) {
-      ms_helpers[i]->key.count = 1;
-      ms_helpers[i]->key.samples = 4;
-      ms_helpers[i]->key.formats[0] = PIPE_FORMAT_R8G8B8A8_UNORM;
-      ms_helpers[i]->bo = &dummy_bo;
-      ms_helpers[i]->info.binary_size = 16;
-   }
-   h_ms_bg_clear.key.store = false;
-   h_ms_bg_clear.key.mask = 1;
-   h_ms_bg_clear.key.clear_mask = 1;
-   h_ms_bg_load.key.store = false;
-   h_ms_bg_load.key.mask = 1;
-   h_ms_eot_res.key.store = true;
-   h_ms_eot_res.key.mask = 0;
-   h_ms_eot_res.key.resolve_1x_mask = 1;
-   h_ms_eot_res.info.apple9_image_mask = 1u << 8;
-   h_ms_eot_partial.key.store = true;
-   h_ms_eot_partial.key.mask = 1;
-   h_ms_eot_partial.info.apple9_image_mask = 1u << 0;
-   for (unsigned i = 0; i < ARRAY_SIZE(ms_helpers); ++i)
-      _mesa_hash_table_insert(dev->apple9_tile_helpers.ht, &ms_helpers[i]->key,
-                              ms_helpers[i]);
+   CHECK(hk_test_tile_helpers_seed(dev, ms_helpers, ms_specs,
+                                   ARRAY_SIZE(ms_specs), &dummy_bo));
    cmd = new_cmd(dev, pool, usc_pool);
    fail_decompress = false;
    VkRenderingAttachmentInfo hw_res_att = {
@@ -1084,10 +1028,57 @@ main(void)
    CHECK(cmd->state.gfx.render.no_store_color_mask == 1);
    CHECK(cmd->state.gfx.render.store_none_color_mask == 1);
    free_cmd(cmd);
+   /* 14. Open merge matching a prefer_raw GENERAL + LOAD + STORE attachment
+    * whose raw-cache entry was invalidated before BeginRendering: the miss
+    * flushes the open merge and recomputes standalone masks BEFORE
+    * decompression, so the now-deferred attachment dispatches zero
+    * decompressions and starts a fresh first stream.
+    */
+   image.feedback_prefer_raw[0] = true;
+   cmd = new_cmd(dev, pool, usc_pool);
+   attempts = call_count = 0;
+   pending_cs = hk_cmd_buffer_get_cs(cmd, false);
+   CHECK(pending_cs != NULL);
+   pending_cs->stats.cmds = 1;
+   cmd->merge_cs = pending_cs;
+   cmd->merge_store_mask = 1;
+   cmd->merge_raw_color_mask = 1;
+   CHECK(hk_render_merge_key_init(&cmd->merge_key, 0, 1, 0, 1, key_views, NULL,
+                                  NULL, 0, (VkRect2D){{0, 0}, {64, 64}}));
+   hk_CmdBeginRendering(hk_cmd_buffer_to_handle(cmd), &nonfb_gen_info);
+   CHECK(call_count == 0);
+   CHECK(cmd->merge_cs == NULL);
+   CHECK(cmd->current_cs.gfx != NULL && cmd->current_cs.gfx != pending_cs);
+   CHECK(cmd->current_cs.gfx->is_first_cs);
+   CHECK(cmd->state.gfx.render.no_store_color_mask == 1);
+   CHECK(cmd->state.gfx.render.raw_color_mask == 0);
+   free_cmd(cmd);
+
+   /* 15. VK_RENDERING_RESUMING_BIT with a raw attachment preserves
+    * sync_render_continuation on HK_FEEDBACK_HIT and clears it on
+    * HK_FEEDBACK_DECOMPRESSED (which emits ALL_COMMANDS -> COMPUTE ->
+    * ALL_GRAPHICS barriers).
+    */
+   VkRenderingInfo opt_resume_info = opt_info;
+   opt_resume_info.flags = VK_RENDERING_RESUMING_BIT;
+   cmd = new_cmd(dev, pool, usc_pool);
+   attempts = call_count = 0;
+   wrap_hit = true;
+   hk_CmdBeginRendering(hk_cmd_buffer_to_handle(cmd), &opt_resume_info);
+   CHECK(call_count == 1 && cmd->sync_render_continuation);
+   free_cmd(cmd);
+
+   cmd = new_cmd(dev, pool, usc_pool);
+   attempts = call_count = 0;
+   wrap_hit = false;
+   hk_CmdBeginRendering(hk_cmd_buffer_to_handle(cmd), &opt_resume_info);
+   CHECK(call_count == 1 && !cmd->sync_render_continuation);
+   free_cmd(cmd);
+
    image.feedback_prefer_raw[0] = false;
    zs_image.feedback_prefer_raw[0] = false;
    puts("failed feedback BeginRendering, discard safety, and deferred store-none promotion: PASS");
-   _mesa_hash_table_destroy(dev->apple9_tile_helpers.ht, NULL);
+   hk_test_tile_helpers_finish(dev);
    free(usc_pool);
    free(pool);
    free(dev);

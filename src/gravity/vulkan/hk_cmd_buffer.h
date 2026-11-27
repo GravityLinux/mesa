@@ -375,8 +375,8 @@ struct hk_rendering_state {
 
    /* Control streams other than the last store depth/stencil for the next
     * one to load. The last control stream honours the store operations:
-    * zls_last if it is also the first, zls_partial_last otherwise. */
-   struct hk_cs *first_cs;
+    * zls_last if it is also the first (cs->is_first_cs), zls_partial_last
+    * otherwise. */
    struct agx_zls_control_packed zls_last, zls_partial_last;
 
    /* Partial renderArea was 32x32 tile-aligned, so BG/ZLS elided RAM loads. */
@@ -745,6 +745,9 @@ struct hk_cs {
    } timestamp;
 
    /* Remaining state is for graphics only, ignored for compute */
+   /* First graphics control stream of its render pass (or merged/resumed
+    * chain); retains initial clears/loads instead of partial reload. */
+   bool is_first_cs;
    uint8_t primitive_count; /* Saturated at AGX_PRIMITIVE_COUNT_UNKNOWN. */
    struct agx_tilebuffer_layout tib;
 
@@ -1018,7 +1021,6 @@ struct hk_cmd_buffer {
    /* sync_events index of merge_cs's first event, where barriers recorded
     * between the merged passes go. */
    unsigned merge_event;
-   bool merge_first_cs;
    /* Colour attachments the open render's passes stored: a continuing pass
     * must store them too, or the merged render would drop those stores. */
    uint32_t merge_store_mask;
@@ -1644,7 +1646,6 @@ hk_cmd_buffer_end_graphics(struct hk_cmd_buffer *cmd)
    /* An empty render kept open for merging ends after its render pass: the
     * empty-render optimization needs that pass's render state back. */
    const bool restore = cs && cs == cmd->merge_cs && cmd->merge_empty;
-   const bool closing_first = cs && cs == cmd->state.gfx.render.first_cs;
    const bool attachment_barrier = cs && cs->merge_attachment_barrier;
    const unsigned hoisted_dst = cs ? cs->merge_hoisted_dst : 0;
    cmd->merge_cs = NULL;
@@ -1749,8 +1750,6 @@ hk_cmd_buffer_end_graphics(struct hk_cmd_buffer *cmd)
       render->depth_att.clear = false;
       render->stencil_att.clear = false;
    }
-   if (closing_first)
-      cmd->state.gfx.render.first_cs = NULL;
 
    cmd->current_cs.gfx = NULL;
 

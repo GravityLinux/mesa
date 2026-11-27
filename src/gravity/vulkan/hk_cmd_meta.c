@@ -278,7 +278,7 @@ hk_meta_decompress_hit(struct hk_cmd_buffer *cmd, const struct hk_image *image,
  * reads or writes. Integer channel aliases avoid sRGB/SNORM/float conversion
  * and cover depth (R32_UINT) and stencil (R8_UINT) planes uniformly.
  */
-static bool
+static enum hk_feedback_decompress_result
 hk_meta_decompress(struct hk_cmd_buffer *cmd, struct hk_image *image,
                    unsigned plane, unsigned level, unsigned layer,
                    bool discard_contents)
@@ -286,7 +286,9 @@ hk_meta_decompress(struct hk_cmd_buffer *cmd, struct hk_image *image,
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    struct ail_layout *layout = &image->planes[plane].layout;
    if (!ail_is_level_logically_compressed(layout, level))
-      return hk_feedback_mark_raw(cmd, image, plane, level, layer);
+      return hk_feedback_mark_raw(cmd, image, plane, level, layer)
+                ? HK_FEEDBACK_HIT
+                : HK_FEEDBACK_ERR;
 
    hk_cmd_render_merge_flush(cmd);
    hk_cmd_buffer_end_compute(cmd);
@@ -318,7 +320,7 @@ hk_meta_decompress(struct hk_cmd_buffer *cmd, struct hk_image *image,
       struct agx_ptr descs =
          hk_pool_usc_alloc(cmd, 2 * AGX_APPLE9_TEXTURE_TABLE_STRIDE, 64);
       if (!descs.cpu)
-         return false;
+         return HK_FEEDBACK_ERR;
 
       uint64_t layer_base = base_addr + ail_get_layer_offset_B(layout, layer);
       const struct util_format_description *fdesc =
@@ -352,7 +354,7 @@ hk_meta_decompress(struct hk_cmd_buffer *cmd, struct hk_image *image,
                                raw_pf, &store_layout, layer_base, 0, level, 1,
                                false, AGX_TEXTURE_DIMENSION_2D)) {
          vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
-         return false;
+         return HK_FEEDBACK_ERR;
       }
 
       uint32_t tex_index =
@@ -378,12 +380,14 @@ hk_meta_decompress(struct hk_cmd_buffer *cmd, struct hk_image *image,
       VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT, VK_ACCESS_2_SHADER_WRITE_BIT,
       VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT);
    if (vk_command_buffer_has_error(&cmd->vk))
-      return false;
+      return HK_FEEDBACK_ERR;
    hk_feedback_note_decompress(image, plane);
-   return hk_feedback_mark_raw(cmd, image, plane, level, layer);
+   return hk_feedback_mark_raw(cmd, image, plane, level, layer)
+             ? HK_FEEDBACK_DECOMPRESSED
+             : HK_FEEDBACK_ERR;
 }
 
-bool
+enum hk_feedback_decompress_result
 hk_meta_decompress_view(struct hk_cmd_buffer *cmd,
                         const struct hk_image_view *view,
                         VkImageAspectFlagBits aspect, unsigned layer,
@@ -395,7 +399,7 @@ hk_meta_decompress_view(struct hk_cmd_buffer *cmd,
                        : hk_image_aspects_to_plane(image, aspect);
    unsigned level = view->vk.base_mip_level;
    if (hk_meta_decompress_hit(cmd, image, plane, level, layer, discard_contents))
-      return true;
+      return HK_FEEDBACK_HIT;
    return hk_meta_decompress(cmd, image, plane, level, layer, discard_contents);
 }
 

@@ -208,14 +208,16 @@ main(void)
    cb_meta.uploader[HK_CMD_POOL_USC].chunks[0].map = usc_pool;
    cb_meta.uploader[HK_CMD_POOL_USC].chunks[0].base = dev_a.dev.shader_base + 0x1000;
    unsigned precomp_before = precomp_dispatches;
-   CHECK(hk_meta_decompress_view(&cb_meta, &iv_img, VK_IMAGE_ASPECT_COLOR_BIT, 0, true));
+   CHECK(hk_meta_decompress_view(&cb_meta, &iv_img, VK_IMAGE_ASPECT_COLOR_BIT, 0,
+                                 true) == HK_FEEDBACK_DECOMPRESSED);
    CHECK(precomp_dispatches == precomp_before + 1);
    CHECK(last_precomp_idx == LIBAGX_FILL_UINT4);
    CHECK(hk_feedback_is_raw(&cb_meta, &img_meta, 0, 0, 0));
    CHECK(!hk_feedback_image_prefers_raw(&img_meta, 0));
    /* Second decompress of same subresource in same CB is a cache hit and does
     * NOT bump the sticky prefer_raw counter. */
-   CHECK(hk_meta_decompress_view(&cb_meta, &iv_img, VK_IMAGE_ASPECT_COLOR_BIT, 0, true));
+   CHECK(hk_meta_decompress_view(&cb_meta, &iv_img, VK_IMAGE_ASPECT_COLOR_BIT, 0,
+                                 true) == HK_FEEDBACK_HIT);
    CHECK(precomp_dispatches == precomp_before + 1);
    CHECK(!hk_feedback_image_prefers_raw(&img_meta, 0));
 
@@ -232,7 +234,8 @@ main(void)
    cb_decomp.uploader[HK_CMD_POOL_USC].chunks[0].map = usc_pool;
    cb_decomp.uploader[HK_CMD_POOL_USC].chunks[0].base = dev_a.dev.shader_base + 0x2000;
    precomp_before = precomp_dispatches;
-   CHECK(hk_meta_decompress_view(&cb_decomp, &iv_img, VK_IMAGE_ASPECT_COLOR_BIT, 0, false));
+   CHECK(hk_meta_decompress_view(&cb_decomp, &iv_img, VK_IMAGE_ASPECT_COLOR_BIT,
+                                 0, false) == HK_FEEDBACK_DECOMPRESSED);
    CHECK(precomp_dispatches == precomp_before + 1);
    CHECK(last_precomp_idx == LIBAGX_DECOMPRESS);
    CHECK(last_precomp_grid.count[0] == 4 * 32 &&
@@ -301,7 +304,8 @@ main(void)
    cb_odd.uploader[HK_CMD_POOL_USC].chunks[0].map = usc_pool;
    cb_odd.uploader[HK_CMD_POOL_USC].chunks[0].base = dev_a.dev.shader_base + 0x4000;
    precomp_before = precomp_dispatches;
-   CHECK(hk_meta_decompress_view(&cb_odd, &iv_odd, VK_IMAGE_ASPECT_COLOR_BIT, 2, false));
+   CHECK(hk_meta_decompress_view(&cb_odd, &iv_odd, VK_IMAGE_ASPECT_COLOR_BIT, 2,
+                                 false) == HK_FEEDBACK_DECOMPRESSED);
    CHECK(precomp_dispatches == precomp_before + 1);
    CHECK(last_precomp_idx == LIBAGX_DECOMPRESS);
    /* 32x18 -> 2x2 tiles (16x16), so grid is (2 * 32, 2, 1). */
@@ -330,7 +334,8 @@ main(void)
    cb_reuse.uploader[HK_CMD_POOL_USC].chunks[0].map = usc_pool;
    cb_reuse.uploader[HK_CMD_POOL_USC].chunks[0].base = dev_a.dev.shader_base + 0x3000;
    precomp_before = precomp_dispatches;
-   CHECK(hk_meta_decompress_view(&cb_reuse, &iv_img, VK_IMAGE_ASPECT_COLOR_BIT, 0, false));
+   CHECK(hk_meta_decompress_view(&cb_reuse, &iv_img, VK_IMAGE_ASPECT_COLOR_BIT,
+                                 0, false) == HK_FEEDBACK_DECOMPRESSED);
    CHECK(precomp_dispatches == precomp_before + 1);
    CHECK(last_precomp_idx == LIBAGX_DECOMPRESS);
 

@@ -38,10 +38,17 @@ void hk_feedback_invalidate_range(struct hk_cmd_buffer *cmd,
 void hk_feedback_invalidate_view(struct hk_cmd_buffer *cmd,
                                  const struct hk_image_view *view,
                                  VkImageAspectFlags aspects);
-bool hk_meta_decompress_view(struct hk_cmd_buffer *cmd,
-                             const struct hk_image_view *view,
-                             VkImageAspectFlagBits aspect, unsigned layer,
-                             bool discard_contents);
+enum hk_feedback_decompress_result {
+   HK_FEEDBACK_ERR = 0,
+   HK_FEEDBACK_HIT = 1,
+   HK_FEEDBACK_DECOMPRESSED = 2,
+};
+
+enum hk_feedback_decompress_result
+hk_meta_decompress_view(struct hk_cmd_buffer *cmd,
+                        const struct hk_image_view *view,
+                        VkImageAspectFlagBits aspect, unsigned layer,
+                        bool discard_contents);
 bool hk_feedback_prepare_clear_attachments(struct hk_cmd_buffer *cmd,
                                            uint32_t attachment_count,
                                            const VkClearAttachment *attachments);

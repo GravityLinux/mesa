@@ -11,7 +11,7 @@
 #include "../hk_image_view.h"
 #include "../hk_query_pool.h"
 #include "../hk_queue.h"
-#include "gravity/lib/agx_nir_apple9_tilebuffer.h"
+#include "hk-test-tile-helpers.h"
 #include "hk_entrypoints.h"
 #include "libagx_shaders.h"
 #include "nir_builder.h"
@@ -3185,18 +3185,6 @@ test_wsi_present_syncobj_ordering(void)
    return 0;
 }
 
-static uint32_t
-fb_tile_helper_hash(const void *key)
-{
-   return _mesa_hash_data(key, sizeof(struct agx_apple9_tilebuffer_key));
-}
-
-static bool
-fb_tile_helper_equal(const void *a, const void *b)
-{
-   return memcmp(a, b, sizeof(struct agx_apple9_tilebuffer_key)) == 0;
-}
-
 static int
 test_drawless_clears_lower_to_cdm_with_fragment_barrier(void)
 {
@@ -3790,11 +3778,6 @@ test_drawless_clears_lower_to_cdm_with_fragment_barrier(void)
     * set so the resumed VDM stream waits on the lowered CDM clear.
     */
    {
-      struct test_tile_helper {
-         struct agx_apple9_tilebuffer_key key;
-         struct agx_bo *bo;
-         struct agx_shader_info info;
-      };
       struct hk_device *fb_dev = calloc(1, sizeof(*fb_dev));
       struct hk_queue *fb_queue = calloc(1, sizeof(*fb_queue));
       struct hk_cmd_buffer *fb_cmd = calloc(1, sizeof(*fb_cmd));
@@ -3808,40 +3791,26 @@ test_drawless_clears_lower_to_cdm_with_fragment_barrier(void)
       fb_dev->dev.params.features = DRM_ASAHI_FEATURE_FRAGMENT_BARRIER;
       fb_dev->dev.params.max_commands_per_submission = 64;
       vk_object_base_init(&fb_dev->vk, &fb_dev->vk.base, VK_OBJECT_TYPE_DEVICE);
-      simple_mtx_init(&fb_dev->dev.apple9_entry_lock, mtx_plain);
-      list_inithead(&fb_dev->dev.apple9_entry_lru);
-      simple_mtx_init(&fb_dev->apple9_tile_helpers.lock, mtx_plain);
-      fb_dev->apple9_tile_helpers.ht = _mesa_hash_table_create(
-         NULL, fb_tile_helper_hash, fb_tile_helper_equal);
-      CHECK(fb_dev->apple9_tile_helpers.ht);
+      CHECK(hk_test_tile_helpers_init(fb_dev));
 
       struct agx_va dummy_va = {.addr = 0x80000000, .size_B = 4096};
       struct agx_bo dummy_bo = {.va = &dummy_va, .size = 4096};
       dummy_bo.apple9_body.entry_offset = 0x2000;
       list_addtail(&dummy_bo.apple9_body.entry_link, &fb_dev->dev.apple9_entry_lru);
-      struct test_tile_helper helpers[7] = {0};
-      const struct { uint8_t count; bool store; uint8_t mask; uint8_t clear_mask; } specs[7] = {
-         {2, false, 3, 2}, {2, false, 3, 0}, {2, true, 2, 0}, {2, true, 3, 0},
-         {1, false, 1, 0}, {1, true, 0, 0}, {1, true, 1, 0},
+      struct hk_test_tile_helper helpers[9];
+      const struct hk_test_tile_helper_spec specs[9] = {
+         {.count = 2, .store = false, .mask = 3, .clear_mask = 2, .texture_mask = 1},
+         {.count = 2, .store = false, .mask = 3, .clear_mask = 1, .texture_mask = 2},
+         {.count = 2, .store = false, .mask = 3, .texture_mask = 3},
+         {.count = 2, .store = true,  .mask = 0},
+         {.count = 2, .store = true,  .mask = 2, .image_mask = 2},
+         {.count = 2, .store = true,  .mask = 3, .image_mask = 3},
+         {.count = 1, .store = false, .mask = 1, .texture_mask = 1},
+         {.count = 1, .store = true,  .mask = 0},
+         {.count = 1, .store = true,  .mask = 1, .image_mask = 1},
       };
-      for (unsigned i = 0; i < 7; ++i) {
-         helpers[i].key.count = specs[i].count;
-         helpers[i].key.samples = 1;
-         helpers[i].key.store = specs[i].store;
-         helpers[i].key.mask = specs[i].mask;
-         helpers[i].key.clear_mask = specs[i].clear_mask;
-         helpers[i].key.formats[0] = PIPE_FORMAT_R8G8B8A8_UNORM;
-         if (specs[i].count > 1)
-            helpers[i].key.formats[1] = PIPE_FORMAT_R8G8B8A8_UNORM;
-         helpers[i].bo = &dummy_bo;
-         helpers[i].info.binary_size = 16;
-         if (specs[i].store)
-            helpers[i].info.apple9_image_mask = specs[i].mask;
-         else
-            helpers[i].info.apple9_texture_mask = specs[i].mask & ~specs[i].clear_mask;
-         _mesa_hash_table_insert(fb_dev->apple9_tile_helpers.ht,
-                                 &helpers[i].key, &helpers[i]);
-      }
+      CHECK(hk_test_tile_helpers_seed(fb_dev, helpers, specs, ARRAY_SIZE(specs),
+                                      &dummy_bo));
 
       vk_object_base_init(&fb_dev->vk, &fb_queue->vk.base, VK_OBJECT_TYPE_QUEUE);
       hk_gpu_busy_init(fb_queue);
@@ -3969,14 +3938,14 @@ test_drawless_clears_lower_to_cdm_with_fragment_barrier(void)
       CHECK(hk_feedback_prepare_draw(fb_cmd));
       CHECK(precomp_calls == 1 && precomp_last_scope == HK_SYNC_FRAGMENT);
       CHECK(fb_cmd->state.gfx.render.raw_color_mask == 1);
-      CHECK(fb_cmd->state.gfx.render.first_cs == NULL);
+      CHECK(fb_cmd->current_cs.gfx == NULL);
       CHECK(fb_cmd->sync_render_continuation);
 
       /* Emit the resumed draw's VDM stream and submit: the VDM stream MUST
        * wait on the lowered CDM clear (cdm_barrier == 1).
        */
       struct hk_cs *resumed = hk_cmd_buffer_get_cs(fb_cmd, false);
-      CHECK(resumed != NULL);
+      CHECK(resumed != NULL && !resumed->is_first_cs);
       resumed->stats.cmds = 1;
       hk_cmd_buffer_end_graphics(fb_cmd);
       hk_cmd_buffer_end_compute(fb_cmd);
@@ -3998,8 +3967,9 @@ test_drawless_clears_lower_to_cdm_with_fragment_barrier(void)
        * alongside a deferred color feedback attachment. A feedback split
        * before the first draw MUST keep the raw depth clear on VDM with
        * process_empty_tiles=true (never lowering it to a compressed CDM fast
-       * clear), clear render.first_cs so EndRendering selects zls_partial_last
-       * even if malloc reuses the freed hk_cs address, and clear depth.clear.
+       * clear), leave resumed->is_first_cs false so EndRendering selects
+       * zls_partial_last even if malloc reuses the freed hk_cs address, and
+       * clear depth.clear.
        */
       list_for_each_entry_safe(struct hk_cs, cs, &fb_cmd->control_streams, node) {
          list_del(&cs->node);
@@ -4088,12 +4058,13 @@ test_drawless_clears_lower_to_cdm_with_fragment_barrier(void)
       struct hk_cs *raw_clear_cs =
          list_first_entry(&fb_cmd->control_streams, struct hk_cs, node);
       CHECK(raw_clear_cs->type == HK_CS_VDM);
+      CHECK(raw_clear_cs->is_first_cs);
       CHECK(raw_clear_cs->cr.process_empty_tiles);
-      CHECK(fb_cmd->state.gfx.render.first_cs == NULL);
+      CHECK(fb_cmd->current_cs.gfx == NULL);
       CHECK(!fb_cmd->state.gfx.render.depth_att.clear);
 
       struct hk_cs *raw_resumed = hk_cmd_buffer_get_cs(fb_cmd, false);
-      CHECK(raw_resumed != NULL);
+      CHECK(raw_resumed != NULL && !raw_resumed->is_first_cs);
       raw_resumed->stats.cmds = 1;
       struct agx_zls_control_packed expected_zls_partial_last =
          fb_cmd->state.gfx.render.zls_partial_last;
@@ -4137,12 +4108,14 @@ test_drawless_clears_lower_to_cdm_with_fragment_barrier(void)
       fb_cmd->vk.dynamic_graphics_state.cb.color_write_enables = 1;
       fb_cmd->vk.dynamic_graphics_state.cb.attachments[0].write_mask = 0xf;
       CHECK(hk_feedback_prepare_draw(fb_cmd));
+      CHECK(first_drawn->is_first_cs);
       CHECK(first_drawn->cr.process_empty_tiles);
-      CHECK(fb_cmd->state.gfx.render.first_cs == NULL);
+      CHECK(fb_cmd->current_cs.gfx == NULL);
       CHECK(!fb_cmd->state.gfx.render.depth_att.clear);
 
       struct hk_cs *second_drawn = hk_cmd_buffer_get_cs(fb_cmd, false);
-      CHECK(second_drawn != NULL && !second_drawn->cr.process_empty_tiles);
+      CHECK(second_drawn != NULL && !second_drawn->is_first_cs &&
+            !second_drawn->cr.process_empty_tiles);
       second_drawn->stats.cmds = 1;
       hk_cs_end_hint(fb_cmd, HK_CS_END_RENDER_SPLIT);
       hk_cmd_buffer_end_graphics(fb_cmd);
@@ -4192,13 +4165,123 @@ test_drawless_clears_lower_to_cdm_with_fragment_barrier(void)
       fb_cmd->vk.dynamic_graphics_state.cb.color_write_enables = 1;
       fb_cmd->vk.dynamic_graphics_state.cb.attachments[0].write_mask = 0xf;
       CHECK(hk_feedback_prepare_draw(fb_cmd));
+      CHECK(subrect_cs->is_first_cs);
       CHECK(!subrect_cs->cr.process_empty_tiles);
-      CHECK(fb_cmd->state.gfx.render.first_cs == NULL);
+      CHECK(fb_cmd->current_cs.gfx == NULL);
 
       struct hk_cs *subrect_resumed = hk_cmd_buffer_get_cs(fb_cmd, false);
-      CHECK(subrect_resumed != NULL && !subrect_resumed->cr.process_empty_tiles);
+      CHECK(subrect_resumed != NULL && !subrect_resumed->is_first_cs &&
+            !subrect_resumed->cr.process_empty_tiles);
       subrect_resumed->stats.cmds = 1;
       hk_CmdEndRendering2KHR(hk_cmd_buffer_to_handle(fb_cmd), NULL);
+
+      /* Regression (P1): open drawless merge with two prefer_raw attachments
+       * where att0 has CLEAR + DONT_CARE (process_empty_tiles=false, raw hit)
+       * and att1 was invalidated before the next compatible BeginRendering
+       * (raw miss). BeginRendering MUST flush the open merge BEFORE consuming
+       * att0's raw hit so empty-VDM lowering of att0's clear invalidates att0
+       * first and both att0 and att1 are decompressed before the new pass.
+       */
+      list_for_each_entry_safe(struct hk_cs, cs, &fb_cmd->control_streams, node) {
+         list_del(&cs->node);
+         hk_cs_destroy(cs);
+      }
+      util_dynarray_clear(&fb_cmd->feedback_raw);
+      util_dynarray_clear(&fb_cmd->sync_events);
+      util_dynarray_clear(&fb_cmd->sync_remap);
+      util_dynarray_clear(&fb_cmd->sync_first_event);
+      util_dynarray_clear(&fb_cmd->empty_barriers);
+      fb_cmd->current_cs.gfx = NULL;
+      fb_cmd->current_cs.cs = NULL;
+      fb_cmd->merge_cs = NULL;
+      fb_cmd->merge_empty = false;
+      fb_cmd->sync_render_continuation = false;
+      fb_cmd->rendering = false;
+      fb_cmd->vk.dynamic_graphics_state.feedback_loops = 0;
+
+      clr_img.planes[0].layout.compressed = true;
+      fb_img.feedback_prefer_raw[0] = true;
+      clr_img.feedback_prefer_raw[0] = true;
+      CHECK(hk_feedback_mark_raw(fb_cmd, &fb_img, 0, 0, 0));
+      CHECK(hk_feedback_mark_raw(fb_cmd, &clr_img, 0, 0, 0));
+
+      const VkRenderingAttachmentInfo p1_atts[2] = {
+         [0] = {
+            .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+            .imageView = hk_image_view_to_handle(&fb_view),
+            .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+            .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+            .storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
+         },
+         [1] = {
+            .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+            .imageView = hk_image_view_to_handle(&clr_view),
+            .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+            .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD,
+            .storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
+         },
+      };
+      const VkRenderingInfo p1_info = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+         .renderArea = {{0, 0}, {64, 64}},
+         .layerCount = 1,
+         .colorAttachmentCount = 2,
+         .pColorAttachments = p1_atts,
+      };
+      hk_CmdBeginRendering(hk_cmd_buffer_to_handle(fb_cmd), &p1_info);
+      CHECK(fb_cmd->state.gfx.render.raw_color_mask == 3);
+      CHECK(fb_cmd->current_cs.gfx != NULL &&
+            !fb_cmd->current_cs.gfx->cr.process_empty_tiles);
+      hk_CmdEndRendering2KHR(hk_cmd_buffer_to_handle(fb_cmd), NULL);
+      CHECK(fb_cmd->merge_cs != NULL && fb_cmd->merge_empty &&
+            fb_cmd->merge_raw_color_mask == 3);
+
+      /* Simulate an image barrier transitioning only att1 from UNDEFINED. */
+      hk_feedback_invalidate_view(fb_cmd, &clr_view, VK_IMAGE_ASPECT_COLOR_BIT);
+      CHECK(hk_feedback_is_raw(fb_cmd, &fb_img, 0, 0, 0));
+      CHECK(!hk_feedback_is_raw(fb_cmd, &clr_img, 0, 0, 0));
+
+      const VkRenderingAttachmentInfo p2_atts[2] = {
+         [0] = {
+            .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+            .imageView = hk_image_view_to_handle(&fb_view),
+            .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+            .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD,
+            .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+         },
+         [1] = {
+            .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+            .imageView = hk_image_view_to_handle(&clr_view),
+            .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+            .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD,
+            .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+         },
+      };
+      const VkRenderingInfo p2_info = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+         .renderArea = {{0, 0}, {64, 64}},
+         .layerCount = 1,
+         .colorAttachmentCount = 2,
+         .pColorAttachments = p2_atts,
+      };
+      precomp_calls = 0;
+      hk_CmdBeginRendering(hk_cmd_buffer_to_handle(fb_cmd), &p2_info);
+      /* 1 CDM clear from flushing pass 1 + 2 LIBAGX_DECOMPRESS (att0 + att1). */
+      CHECK(precomp_calls == 3);
+      CHECK(precomp_last_idx == LIBAGX_DECOMPRESS);
+      CHECK(fb_cmd->merge_cs == NULL);
+      CHECK(fb_cmd->current_cs.gfx != NULL &&
+            fb_cmd->current_cs.gfx->is_first_cs);
+      CHECK(fb_cmd->state.gfx.render.raw_color_mask == 3);
+      CHECK(hk_feedback_is_raw(fb_cmd, &fb_img, 0, 0, 0));
+      CHECK(hk_feedback_is_raw(fb_cmd, &clr_img, 0, 0, 0));
+      hk_CmdEndRendering2KHR(hk_cmd_buffer_to_handle(fb_cmd), NULL);
+
+      fb_img.feedback_prefer_raw[0] = false;
+      clr_img.feedback_prefer_raw[0] = false;
+      clr_img.planes[0].layout.compressed = false;
+      free(fb_cmd->merge_empty_render);
+      fb_cmd->merge_empty_render = NULL;
 
       vk_object_base_finish(&raw_z_view.vk.base);
       vk_object_base_finish(&raw_z_img.vk.base);
@@ -4222,7 +4305,7 @@ test_drawless_clears_lower_to_cdm_with_fragment_barrier(void)
       vk_object_base_finish(&fb_cmd->vk.base);
       hk_gpu_busy_finish(fb_queue);
       vk_object_base_finish(&fb_queue->vk.base);
-      _mesa_hash_table_destroy(fb_dev->apple9_tile_helpers.ht, NULL);
+      hk_test_tile_helpers_finish(fb_dev);
       vk_object_base_finish(&fb_dev->vk.base);
       free(fb_usc);
       free(fb_ctx);
