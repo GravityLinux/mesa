@@ -84,9 +84,10 @@ hk_clear_image(struct hk_cmd_buffer *cmd, struct hk_image *image,
             masked_val[1] = masked_val[2] = masked_val[3] = 0;
             pack_src = masked_val;
          } else if (util_format_is_pure_integer(format)) {
-            /* Vulkan narrows integer clear values to each channel's low bits
-             * rather than saturating to the destination range as
-             * util_format_pack_rgba() does. */
+            /* Vulkan mandates low-bit truncation for UINT clears and leaves
+             * out-of-range SINT values unspecified; narrow both rather than
+             * letting util_format_pack_rgba() saturate (preserving all
+             * representable SINT values and wrapping overflow consistently). */
             const struct util_format_description *desc =
                util_format_description(format);
             assert(desc->layout == UTIL_FORMAT_LAYOUT_PLAIN);
