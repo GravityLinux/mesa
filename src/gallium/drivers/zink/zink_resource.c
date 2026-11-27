@@ -2077,7 +2077,7 @@ resource_create(struct pipe_screen *pscreen,
    }
    if (screen->uma_cached_coherent &&
        res->obj->is_buffer &&
-       !res->base.allow_cpu_storage &&
+       res->base.b.width0 <= ZINK_UMA_SHADOW_MAX_SIZE &&
        !whandle && !user_mem &&
        !res->obj->exportable && !res->obj->immutable_handle &&
        !res->base.is_shared && !res->base.is_user_ptr &&
@@ -2091,6 +2091,11 @@ resource_create(struct pipe_screen *pscreen,
                               PIPE_RESOURCE_FLAG_DONT_MAP_DIRECTLY |
                               PIPE_RESOURCE_FLAG_ENCRYPTED)) &&
        zink_resource_is_uma_cached_coherent(screen, res)) {
+      /* Cached-coherent UMA buffers are already directly CPU-mapped in WB RAM
+       * and handled by allow_uma_shadow on busy writes; skip TC's redundant
+       * <4 KiB align_malloc cpu_storage shadow copy.
+       */
+      res->base.allow_cpu_storage = false;
       res->base.allow_uma_shadow = true;
    }
    simple_mtx_init(&res->obj->surface_mtx, mtx_plain);
