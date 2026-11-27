@@ -23085,8 +23085,9 @@ TEST(Apple9Compiler, HardwareSrgbColorOutputAndBlendEmitZeroLogExp)
       EXPECT_EQ(unpack_9a, c.expect_unpack_9a) << util_format_name(c.format);
       EXPECT_EQ(unpack_da, c.expect_unpack_da) << util_format_name(c.format);
       EXPECT_EQ(log_exp, 0u) << util_format_name(c.format);
-      if (c.expect_f16_pack)
+      if (c.expect_f16_pack) {
          EXPECT_EQ(pack_f16, 2u) << util_format_name(c.format);
+      }
 
       free(compiled.binary);
       ralloc_free(b.shader);
@@ -23169,6 +23170,133 @@ TEST(Apple9Compiler, HardwareSrgbColorOutputAndBlendEmitZeroLogExp)
       EXPECT_EQ(main_ops, 0u);
       EXPECT_EQ(pre_pack, 2u);
       EXPECT_EQ(pre_unpack, 2u);
+      free(compiled.binary);
+      ralloc_free(b.shader);
+   }
+}
+
+TEST(Apple9Packer, PackUnormSnormFp16HalfSrcAndFold)
+{
+   /* Verify packer encodings for FP16 lo/hi/mixed half sources on all four
+    * UNORM/SNORM pack opcodes. */
+   struct {
+      agx_apple9_vir_opcode op;
+      agx_apple9_encoding enc;
+      unsigned nr_srcs;
+      uint8_t b9;
+   } cases[] = {
+      {AGX_APPLE9_VIR_PACK_UNORM_2X16, AGX_APPLE9_ENC_PACK_UNORM_2X16, 2, 0x82},
+      {AGX_APPLE9_VIR_PACK_SNORM_2X16, AGX_APPLE9_ENC_PACK_SNORM_2X16, 2, 0x42},
+      {AGX_APPLE9_VIR_PACK_UNORM_4X8, AGX_APPLE9_ENC_PACK_UNORM_4X8, 4, 0xc2},
+      {AGX_APPLE9_VIR_PACK_SNORM_4X8, AGX_APPLE9_ENC_PACK_SNORM_4X8, 4, 0x62},
+   };
+   const uint8_t phys[] = {4, 1, 2, 3, 5};
+   for (const auto &tc : cases) {
+      agx_apple9_vir_instr I = {};
+      I.op = tc.op;
+      I.encoding = tc.enc;
+      I.dest = 0;
+      I.dest_components = 1;
+      I.nr_srcs = tc.nr_srcs;
+      for (unsigned s = 0; s < tc.nr_srcs; ++s)
+         I.src[s] = s + 1;
+      /* Pair 0: (f16 lo, f16 hi); Pair 1 (if 4x8): (f16 hi, f32). */
+      I.src_half_mask = tc.nr_srcs == 4 ? 0x7u : 0x3u;
+      I.src_hi_mask = tc.nr_srcs == 4 ? 0x6u : 0x2u;
+
+      const char *reason = nullptr;
+      agx_apple9_packed_instruction packed = {};
+      ASSERT_TRUE(agx_apple9_pack_vir_instruction(&I, phys, &packed, &reason))
+         << (reason ?: "");
+      ASSERT_EQ(packed.length, tc.nr_srcs == 4 ? 20u : 10u);
+      /* Pair 0: a_type=1 (f16), b_type=1 (f16) -> byte 7 = 0x28, byte 9 = b9,
+       * a_hi=0 (bit 41), b_hi=1 (bit 50 -> byte 6 bit 2). */
+      EXPECT_EQ(packed.bytes[7], 0x28u);
+      EXPECT_EQ(packed.bytes[9], tc.b9);
+      EXPECT_EQ((packed.bytes[5] >> 1) & 1u, 0u);
+      EXPECT_EQ((packed.bytes[6] >> 2) & 1u, 1u);
+      if (tc.nr_srcs == 4) {
+         /* Pair 1: a_type=1 (f16 hi), b_type=2 (f32) -> byte 7 = 0x48. */
+         EXPECT_EQ(packed.bytes[17], 0x48u);
+         EXPECT_EQ(packed.bytes[19], tc.b9);
+         EXPECT_EQ((packed.bytes[15] >> 1) & 1u, 1u);
+         EXPECT_EQ((packed.bytes[16] >> 2) & 1u, 0u);
+      }
+   }
+
+   /* End-to-end: f16 fragment outputs to 8-bit UNORM/SNORM targets must fold
+    * UNPACK_HALF directly into PACK_UNORM_4X8/PACK_SNORM_4X8 (byte 7 = 0x28). */
+   const enum pipe_format fmts[] = {
+      PIPE_FORMAT_R8G8B8A8_UNORM,
+      PIPE_FORMAT_R8G8B8A8_SNORM,
+   };
+   const uint8_t expected_b9[] = {0xc2, 0x62};
+   for (unsigned fi = 0; fi < ARRAY_SIZE(fmts); ++fi) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &apple9_nir_options, "fp16_pack_unorm_snorm_fold");
+      nir_def *fc = nir_load_frag_coord(&b);
+      nir_def *lo = nir_unpack_half_2x16(&b, nir_channel(&b, fc, 0));
+      nir_def *hi = nir_unpack_half_2x16(&b, nir_channel(&b, fc, 1));
+      nir_def *out = nir_vec4(&b, nir_channel(&b, lo, 0), nir_channel(&b, lo, 1),
+                              nir_channel(&b, hi, 0), nir_channel(&b, hi, 1));
+      nir_store_output(&b, out, nir_imm_int(&b, 0),
+         .write_mask = 15, .src_type = nir_type_float32,
+         .io_semantics = {.location = FRAG_RESULT_DATA0, .num_slots = 1});
+      b.shader->info.io_lowered = true;
+
+      agx_apple9_blend blend = {};
+      blend.format = fmts[fi];
+      blend.samples = 1;
+      blend.colormask = 15;
+      blend.rgb_func = blend.alpha_func = PIPE_BLEND_ADD;
+      blend.rgb_src = blend.alpha_src = PIPE_BLENDFACTOR_ONE;
+      blend.rgb_dst = blend.alpha_dst = PIPE_BLENDFACTOR_ZERO;
+
+      agx_apple9_varying_layout varyings = {};
+      agx_shader_part compiled = {};
+      const char *reason = nullptr;
+      ASSERT_TRUE(agx_compile_apple9_fragment_mrt(
+         b.shader, &varyings, &blend, 1, &compiled, &reason))
+         << util_format_name(fmts[fi]) << ": " << (reason ?: "");
+      const auto *code = static_cast<const uint8_t *>(compiled.binary);
+      unsigned fp16_packs = 0;
+      for (unsigned i = 0; i + 10 <= compiled.info.main_size; i += 2) {
+         if (code[i] == 0x97 && (code[i + 1] & 0x0fu) == 0x04u &&
+             (code[i + 2] & 0xfcu) == 0x54u &&
+             (code[i + 7] & 0x78u) == 0x28u && code[i + 9] == expected_b9[fi])
+            ++fp16_packs;
+      }
+      EXPECT_EQ(fp16_packs, 2u) << util_format_name(fmts[fi]);
+      free(compiled.binary);
+      ralloc_free(b.shader);
+   }
+
+   /* End-to-end: compute pack_unorm_2x16 / pack_snorm_2x16 fed by
+    * unpack_half_2x16 must fold UNPACK_HALF directly into PACK_*_2X16. */
+   for (bool is_snorm : {false, true}) {
+      nir_builder b = apple9_compute_builder("fp16_pack_2x16_fold");
+      b.shader->info.num_ssbos = 2;
+      nir_def *gid = apple9_global_id_x(&b);
+      nir_def *in = nir_load_ssbo(&b, 1, 32, nir_imm_int(&b, 1),
+                                  nir_ishl_imm(&b, gid, 2), .align_mul = 4);
+      nir_def *h = nir_unpack_half_2x16(&b, in);
+      nir_def *pk = is_snorm ? nir_pack_snorm_2x16(&b, h)
+                             : nir_pack_unorm_2x16(&b, h);
+      apple9_store_output(&b, gid, pk);
+      agx_shader_part compiled = {};
+      const char *reason = nullptr;
+      ASSERT_TRUE(agx_compile_apple9_tiny(b.shader, &compiled, nullptr, &reason))
+         << (reason ?: "");
+      const auto *code = static_cast<const uint8_t *>(compiled.binary);
+      const uint8_t b9 = is_snorm ? 0x42u : 0x82u;
+      unsigned fp16_packs = 0;
+      for (unsigned i = 0; i + 10 <= compiled.info.main_size; i += 2) {
+         if (code[i] == 0x97 && (code[i + 1] & 0x0fu) == 0x04u &&
+             (code[i + 2] & 0xfcu) == 0x54u &&
+             (code[i + 7] & 0x78u) == 0x28u && code[i + 9] == b9)
+            ++fp16_packs;
+      }
+      EXPECT_EQ(fp16_packs, 1u) << (is_snorm ? "snorm_2x16" : "unorm_2x16");
       free(compiled.binary);
       ralloc_free(b.shader);
    }

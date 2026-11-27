@@ -2377,7 +2377,7 @@ test_l1i_loop_unroll_cap(void)
    }
 
    /* Case 2: Heavy storage-image loop whose unrolling would cross the ~15 KiB
-    * L1I budget stays rolled and preserves its original loop->control. */
+    * L1I budget stays rolled and is marked nir_loop_control_dont_unroll. */
    {
       nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
                                                      &apple9_nir_options,

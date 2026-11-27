@@ -3288,6 +3288,47 @@ test_drawless_clears_lower_to_cdm_with_fragment_barrier(void)
          stencil_args.c == 0xa5a5a5a5u && stencil_args.d == 0xa5a5a5a5u);
    CHECK(cmd->merge_cs == gfx);
 
+   /* 1b. Integer color clears narrow out-of-range clear channels to their
+    * destination bit width (low bits) rather than clamping to the format max. */
+   {
+      struct {
+         VkFormat vk_fmt;
+         enum pipe_format pipe_fmt;
+         uint32_t clear[4];
+         uint32_t expected_word;
+      } int_cases[] = {
+         {VK_FORMAT_R8_UINT, PIPE_FORMAT_R8_UINT, {256u, 0, 0, 0}, 0x00000000u},
+         {VK_FORMAT_R8_UINT, PIPE_FORMAT_R8_UINT, {0x1a5u, 0, 0, 0}, 0xa5a5a5a5u},
+         {VK_FORMAT_R16_UINT, PIPE_FORMAT_R16_UINT, {0x12345u, 0, 0, 0}, 0x23452345u},
+         {VK_FORMAT_A2B10G10R10_UINT_PACK32, PIPE_FORMAT_R10G10B10A2_UINT,
+          {0x405u, 0x7ffu, 0x801u, 0x6u},
+          (0x5u << 0) | (0x3ffu << 10) | (0x1u << 20) | (0x2u << 30)},
+         {VK_FORMAT_R8_SINT, PIPE_FORMAT_R8_SINT, {0x180u, 0, 0, 0}, 0x80808080u},
+         {VK_FORMAT_R8_SINT, PIPE_FORMAT_R8_SINT, {(uint32_t)(int32_t)-129, 0, 0, 0},
+          0x7f7f7f7fu},
+         {VK_FORMAT_R8_SINT, PIPE_FORMAT_R8_SINT, {(uint32_t)(int32_t)-5, 0, 0, 0},
+          0xfbfbfbfbu},
+      };
+      for (unsigned ci = 0; ci < ARRAY_SIZE(int_cases); ++ci) {
+         struct hk_image i_img = c_img;
+         i_img.vk.format = int_cases[ci].vk_fmt;
+         i_img.planes[0].layout.format = int_cases[ci].pipe_fmt;
+         VkClearColorValue cv;
+         memcpy(cv.uint32, int_cases[ci].clear, sizeof(cv.uint32));
+         precomp_calls = 0;
+         hk_CmdClearColorImage(hk_cmd_buffer_to_handle(cmd),
+                               hk_image_to_handle(&i_img),
+                               VK_IMAGE_LAYOUT_GENERAL, &cv, 1, &c_range);
+         CHECK(precomp_calls == 1 && precomp_last_idx == LIBAGX_FILL_UINT4);
+         CHECK(precomp_last_data_size == sizeof(struct libagx_fill_uint4_args));
+         struct libagx_fill_uint4_args i_args;
+         memcpy(&i_args, precomp_last_data, sizeof(i_args));
+         uint32_t exp = int_cases[ci].expected_word;
+         CHECK(i_args.a == exp && i_args.b == exp &&
+               i_args.c == exp && i_args.d == exp);
+      }
+   }
+
    /* Flush gfx before testing drawless empty render pass lowering. */
    hk_cmd_render_merge_flush(cmd);
    CHECK(cmd->merge_cs == NULL);

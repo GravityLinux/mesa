@@ -76,8 +76,37 @@ hk_clear_image(struct hk_cmd_buffer *cmd, struct hk_image *image,
          }
 
          uint32_t c[4];
-         uint32_t stencil_val[4] = {clear_value[1] & 0xff, 0, 0, 0};
-         util_format_pack_rgba(format, c, stencil ? stencil_val : clear_value, 1);
+         uint32_t masked_val[4];
+         const uint32_t *pack_src = clear_value;
+         if (stencil) {
+            masked_val[0] = clear_value[1] & 0xff;
+            masked_val[1] = masked_val[2] = masked_val[3] = 0;
+            pack_src = masked_val;
+         } else if (util_format_is_pure_integer(format)) {
+            /* Vulkan narrows integer clear values to each channel's low bits
+             * rather than saturating to the destination range as
+             * util_format_pack_rgba() does. */
+            const struct util_format_description *desc =
+               util_format_description(format);
+            assert(desc->layout == UTIL_FORMAT_LAYOUT_PLAIN);
+            for (unsigned i = 0; i < 4; ++i) {
+               unsigned swz = desc->swizzle[i];
+               uint32_t val = clear_value[i];
+               if (swz < desc->nr_channels) {
+                  const struct util_format_channel_description *ch =
+                     &desc->channel[swz];
+                  if (ch->size > 0 && ch->size < 32) {
+                     if (ch->type == UTIL_FORMAT_TYPE_SIGNED)
+                        val = (uint32_t)(int32_t)util_mask_sign_extend(val, ch->size);
+                     else if (ch->type == UTIL_FORMAT_TYPE_UNSIGNED)
+                        val &= BITFIELD_MASK(ch->size);
+                  }
+               }
+               masked_val[i] = val;
+            }
+            pack_src = masked_val;
+         }
+         util_format_pack_rgba(format, c, pack_src, 1);
 
          unsigned blocksize_B = util_format_get_blocksize(format);
          assert(util_is_power_of_two_nonzero(blocksize_B) && blocksize_B <= 16);
