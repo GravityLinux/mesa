@@ -1927,8 +1927,11 @@ resource_create(struct pipe_screen *pscreen,
 
    bool allow_cpu_storage = (templ->target == PIPE_BUFFER) &&
                             (templ->usage != PIPE_USAGE_STREAM) &&
-                            (templ->width0 < 0x1000);
+                            (templ->width0 < 0x1000) &&
+                            !whandle && !user_mem;
    threaded_resource_init(&res->base.b, allow_cpu_storage);
+   res->base.is_user_ptr = !!user_mem;
+   res->base.is_shared = !!whandle || !!(templ->bind & (PIPE_BIND_SHARED | ZINK_BIND_DMABUF));
    pipe_reference_init(&res->base.b.reference, 1);
    res->base.b.screen = pscreen;
 
@@ -1979,8 +1982,10 @@ resource_create(struct pipe_screen *pscreen,
    if (!res->obj)
       goto fail;
 #ifdef HAVE_LIBDRM
-   if (res->ro_scanout)
+   if (res->ro_scanout) {
       res->obj->immutable_handle = true;
+      res->base.is_shared = true;
+   }
 #endif
 
    res->queue = VK_QUEUE_FAMILY_IGNORED;
@@ -2096,8 +2101,10 @@ resource_create(struct pipe_screen *pscreen,
       if (res->obj->image && res->queue != VK_QUEUE_FAMILY_FOREIGN_EXT && screen->driver_workarounds.general_layout)
          zink_resource_image_hic_transition(screen, res, VK_IMAGE_LAYOUT_GENERAL);
    }
-   if (res->obj->exportable)
+   if (res->obj->exportable) {
       res->base.b.bind |= ZINK_BIND_DMABUF;
+      res->base.is_shared = true;
+   }
    if (templ->clientptr_heap) {
       assert(res->base.b.clientptr_heap == templ->clientptr_heap);
       res->base.b.clientptr_heap = NULL;
@@ -2634,12 +2641,38 @@ zink_resource_from_memobj(struct pipe_screen *pscreen,
 
    struct pipe_resource *pres = resource_create(pscreen, templ, &memobj->whandle, 0, NULL, 0, NULL, NULL);
    if (pres) {
+      struct zink_resource *res = zink_resource(pres);
       if (pres->target != PIPE_BUFFER)
-         zink_resource(pres)->valid = true;
+         res->valid = true;
       else
          tc_buffer_disable_cpu_storage(pres);
+      res->obj->immutable_handle = true;
    }
    return pres;
+}
+
+static void
+zink_resource_replace_obj(struct zink_context *ctx,
+                          struct zink_resource *res,
+                          struct zink_resource_object *new_obj)
+{
+   struct zink_screen *screen = zink_screen(ctx->base.screen);
+   struct zink_resource_object *old_obj = res->obj;
+   bool needs_bda = !!old_obj->bda;
+   /* Transfer res's reference to the current batch, or drop it if the batch
+    * already holds a reference to old_obj.
+    */
+   if (zink_batch_reference_resource_move(ctx, res))
+      zink_resource_object_reference(screen, &old_obj, NULL);
+   res->obj = new_obj;
+   res->queue = VK_QUEUE_FAMILY_IGNORED;
+   res->rebind_count++;
+   if (needs_bda)
+      zink_resource_get_address(screen, res);
+   if (ctx->index_buffer == &res->base.b)
+      ctx->index_buffer = NULL;
+   if (!zink_resource_rebind(ctx, res))
+      ctx->buffer_rebind_counter = p_atomic_inc_return(&screen->buffer_rebind_counter);
 }
 
 static bool
@@ -2649,11 +2682,16 @@ invalidate_buffer(struct zink_context *ctx, struct zink_resource *res)
 
    assert(res->base.b.target == PIPE_BUFFER);
 
-   if (res->base.b.flags & PIPE_RESOURCE_FLAG_SPARSE)
-      return false;
-
-   /* never invalidate a resource with a fixed address */
-   if (res->base.b.flags & PIPE_RESOURCE_FLAG_FIXED_ADDRESS)
+   /* Never detach sparse, fixed-address, pinned user-memory, imported, shared,
+    * or exported backing storage.
+    */
+   if ((res->base.b.flags & (PIPE_RESOURCE_FLAG_SPARSE | PIPE_RESOURCE_FLAG_FIXED_ADDRESS)) ||
+       res->base.is_shared ||
+       res->base.is_user_ptr ||
+       res->obj->exportable ||
+       res->obj->immutable_handle ||
+       res->base.b.clientptr_heap ||
+       (res->base.b.bind & (PIPE_BIND_SHARED | ZINK_BIND_DMABUF | PIPE_BIND_GLOBAL)))
       return false;
 
    struct pipe_box box;
@@ -2676,15 +2714,7 @@ invalidate_buffer(struct zink_context *ctx, struct zink_resource *res)
       debug_printf("new backing resource alloc failed!\n");
       return false;
    }
-   bool needs_bda = !!res->obj->bda;
-   /* this ref must be transferred before rebind or else BOOM */
-   zink_batch_reference_resource_move(ctx, res);
-   res->obj = new_obj;
-   res->queue = VK_QUEUE_FAMILY_IGNORED;
-   if (needs_bda)
-      zink_resource_get_address(screen, res);
-   if (!zink_resource_rebind(ctx, res))
-      ctx->buffer_rebind_counter = p_atomic_inc_return(&screen->buffer_rebind_counter);
+   zink_resource_replace_obj(ctx, res, new_obj);
    return true;
 }
 
@@ -2796,22 +2826,7 @@ zink_shadow_buffer(struct zink_context *ctx, struct zink_resource *res,
       zink_bo_unmap(screen, res->obj->bo);
    }
 
-   struct zink_resource_object *old_obj = res->obj;
-   bool needs_bda = !!old_obj->bda;
-   /* Transfer res's reference to the current batch, or drop it if the batch
-    * already holds a reference to old_obj.
-    */
-   if (zink_batch_reference_resource_move(ctx, res))
-      zink_resource_object_reference(screen, &old_obj, NULL);
-   res->obj = new_obj;
-   res->queue = VK_QUEUE_FAMILY_IGNORED;
-   res->rebind_count++;
-   if (needs_bda)
-      zink_resource_get_address(screen, res);
-   if (ctx->index_buffer == &res->base.b)
-      ctx->index_buffer = NULL;
-   if (!zink_resource_rebind(ctx, res))
-      ctx->buffer_rebind_counter = p_atomic_inc_return(&screen->buffer_rebind_counter);
+   zink_resource_replace_obj(ctx, res, new_obj);
 
    *out_ptr = new_ptr + box->x;
    return true;
