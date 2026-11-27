@@ -72,9 +72,15 @@ a9_test_set_output(struct agx_apple9_vir_program *program, uint32_t value)
 static inline uint32_t
 a9_test_output(const struct agx_apple9_vir_program *program)
 {
-   return program->live_out_count > 0
-             ? program->live_out[program->live_out_count - 1]
-             : AGX_APPLE9_VREG_INVALID;
+   const struct agx_apple9_vir_instr *ret = NULL;
+   agx_apple9_foreach_instr_global(program, _b, _ins) {
+      if (_ins->op == AGX_APPLE9_VIR_ABI_RETURN && _ins->nr_srcs > 0)
+         ret = _ins;
+   }
+   if (!ret)
+      return AGX_APPLE9_VREG_INVALID;
+   struct a9_src s = a9_src_at(ret, ret->nr_srcs - 1u);
+   return a9_src_is_reg(s) ? s.value : AGX_APPLE9_VREG_INVALID;
 }
 
 #ifdef __cplusplus

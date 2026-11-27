@@ -430,7 +430,7 @@ TEST(Apple9SharedRa, PublicationHandoffStaysInProducerBlock)
       }
    }
    EXPECT_EQ(copies, 1u);
-   EXPECT_NE(p.live_out[0], first);
+   EXPECT_NE(a9_test_output(&p), first);
    agx_apple9_vir_finish(&p);
 }
 
@@ -1533,7 +1533,7 @@ TEST(Apple9SharedRa, PublicationTupleSingleConsumerAndLateHandoffPlacement)
          }
       }
       EXPECT_EQ(handoffs, 1u);
-      EXPECT_NE(p.live_out[0], first);
+      EXPECT_NE(a9_test_output(&p), first);
       agx_apple9_vir_finish(&p);
    }
 
@@ -1687,10 +1687,10 @@ TEST(Apple9SharedRa, PublicationTupleSingleConsumerAndLateHandoffPlacement)
       agx_apple9_vir_remove_many(&p, rem, 1);
 
       uint32_t h1_src[2] = {s1, h0};
-      ASSERT_TRUE(agx_apple9_vir_add_live_out(
-         &p, agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_IOR, h1_src, 2, 0)));
+      uint32_t h1 = agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_IOR, h1_src, 2, 0);
       agx_apple9_last_instr(&p)->scoreboard_slot =
          AGX_APPLE9_SCOREBOARD_SLOT_1;
+      ASSERT_TRUE(agx_apple9_vir_add_live_out(&p, h1));
 
       const char *reason = nullptr;
       ASSERT_TRUE(agx_apple9_allocate_publications(&p, &reason)) << (reason ?: "");
@@ -1758,10 +1758,10 @@ TEST(Apple9SharedRa, PublicationTupleSingleConsumerAndLateHandoffPlacement)
             final_res = s2;
          }
          uint32_t h1_src[2] = {final_res, h0};
-         EXPECT_TRUE(agx_apple9_vir_add_live_out(
-            &p, agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_IOR, h1_src, 2, 0)));
+         uint32_t h1 = agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_IOR, h1_src, 2, 0);
          agx_apple9_last_instr(&p)->scoreboard_slot =
             AGX_APPLE9_SCOREBOARD_SLOT_1;
+         EXPECT_TRUE(agx_apple9_vir_add_live_out(&p, h1));
 
          const char *reason = nullptr;
          EXPECT_TRUE(agx_apple9_allocate_publications(&p, &reason)) << (reason ?: "");

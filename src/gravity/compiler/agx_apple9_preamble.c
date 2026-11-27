@@ -1003,7 +1003,7 @@ apple9_preamble_is_oom_reason(const char *reason)
 static bool
 apple9_try_preamble(nir_shader *nir, struct agx_shader_part *out,
                    struct agx_apple9_compute_profile *profile,
-                   const struct agx_apple9_varying_layout *varyings,
+                   const struct apple9_stage_contract *contract,
                    const struct apple9_buffer_map *resources,
                    unsigned uniform_budget, bool promote_constants,
                    bool hoist_addresses, struct apple9_dag_cost *cost,
@@ -1079,11 +1079,7 @@ apple9_try_preamble(nir_shader *nir, struct agx_shader_part *out,
                                      &sizes[nir_preamble_class_general],
                                      options.preamble_storage_size[nir_preamble_class_general],
                                      &constants);
-         constants.base +=
-            resources->descriptor_tables
-               ? MAX2(AGX_APPLE9_GRAPHICS_ROOT_WORDS,
-                      resources->native_root_words)
-               : agx_apple9_compute_preamble_base(resources->count);
+         constants.base += apple9_preamble_base(resources);
          preamble = nir_shader_create(NULL, nir->info.stage, nir->options);
          preamble->info.stage = nir->info.stage;
          preamble->info.float_controls_execution_mode = nir->info.float_controls_execution_mode;
@@ -1095,16 +1091,17 @@ apple9_try_preamble(nir_shader *nir, struct agx_shader_part *out,
          fn->impl->function = fn;
          nir_opt_dce(main);
          nir_opt_dce(preamble);
-         if (apple9_compile_dag_body(preamble, &setup, NULL, NULL, resources,
-                                    NULL, true, NULL, &candidate_reason) &&
+         if (apple9_compile_dag_body(preamble, &setup, NULL, contract,
+                                     resources, NULL, true, NULL,
+                                     &candidate_reason) &&
              !setup.info.scratch_size &&
              setup.info.main_size > 4 &&
              setup.info.main_size <=
                 agx_apple9_max_preamble_bytes(nir->info.stage == MESA_SHADER_COMPUTE) &&
              apple9_compile_dag_body(main, &candidate,
-                                    profile ? &candidate_profile : NULL,
-                                    varyings, resources, &constants, false,
-                                    cost, &candidate_reason)) {
+                                     profile ? &candidate_profile : NULL,
+                                     contract, resources, &constants, false,
+                                     cost, &candidate_reason)) {
             unsigned size = setup.info.main_size;
             uint8_t *binary = realloc(candidate.binary, candidate.info.binary_size + size);
             if (binary) {
@@ -1151,7 +1148,7 @@ apple9_try_preamble(nir_shader *nir, struct agx_shader_part *out,
 static bool
 apple9_preamble_trial(nir_shader *nir, struct agx_shader_part *out,
                      struct agx_apple9_compute_profile *profile,
-                     const struct agx_apple9_varying_layout *varyings,
+                     const struct apple9_stage_contract *contract,
                      const struct apple9_buffer_map *resources,
                      bool hoist_addresses, bool abort_on_setup_spill,
                      struct apple9_dag_cost *cost,
@@ -1173,10 +1170,7 @@ apple9_preamble_trial(nir_shader *nir, struct agx_shader_part *out,
    if (oom_reason)
       *oom_reason = NULL;
    unsigned budget =
-      AGX_APPLE9_UNIFORM_COUNT -
-      (resources->descriptor_tables
-          ? MAX2(AGX_APPLE9_GRAPHICS_ROOT_WORDS, resources->native_root_words)
-          : agx_apple9_compute_preamble_base(resources->count));
+      AGX_APPLE9_UNIFORM_COUNT - apple9_preamble_base(resources);
    bool promote_constants = true;
    /* Constant stores must not discard an otherwise useful preamble when
     * they cross the code-size policy bound. Retry without them first.
@@ -1198,7 +1192,7 @@ apple9_preamble_trial(nir_shader *nir, struct agx_shader_part *out,
          *setup_retried = true;
       unsigned bytes = 0, words = 0;
       bool setup_spilled = false;
-      if (apple9_try_preamble(nir, out, profile, varyings, resources, budget,
+      if (apple9_try_preamble(nir, out, profile, contract, resources, budget,
                              promote_constants, hoist_addresses,
                              cost, &bytes, &words,
                              &setup_spilled, address_hoists, oom_reason)) {
@@ -1291,19 +1285,16 @@ apple9_opt_reassociate(nir_shader *nir)
 static bool
 apple9_compile_dag_tail(nir_shader *nir, struct agx_shader_part *out,
                         struct agx_apple9_compute_profile *profile,
-                        const struct agx_apple9_varying_layout *varyings,
-                        const struct agx_apple9_mesh_key *native_key,
-                        const struct apple9_buffer_map *reserved_resources,
+                        const struct apple9_stage_contract *contract,
                         bool allow_preamble, const char **reason);
 
 bool
 apple9_compile_dag(nir_shader *nir, struct agx_shader_part *out,
                    struct agx_apple9_compute_profile *profile,
-                   const struct agx_apple9_varying_layout *varyings,
-                   const struct agx_apple9_mesh_key *native_key,
-                   const struct apple9_buffer_map *reserved_resources,
-                   bool allow_preamble, const char **reason)
+                   const struct apple9_stage_contract *contract,
+                   const char **reason)
 {
+   bool allow_preamble = contract ? contract->allow_preamble : false;
    bool has_tile_coords = false;
    if (nir->info.stage == MESA_SHADER_FRAGMENT) {
       bool tile_writes = false;
@@ -1361,43 +1352,38 @@ apple9_compile_dag(nir_shader *nir, struct agx_shader_part *out,
       nir->options = saved;
    }
    apple9_prepare_dag(nir, reassociated);
-   return apple9_compile_dag_tail(nir, out, profile, varyings,
-                                  native_key, reserved_resources,
-                                  allow_preamble, reason);
+   return apple9_compile_dag_tail(nir, out, profile, contract, allow_preamble,
+                                  reason);
 }
 
 static bool
 apple9_compile_dag_tail(nir_shader *nir, struct agx_shader_part *out,
                         struct agx_apple9_compute_profile *profile,
-                        const struct agx_apple9_varying_layout *varyings,
-                        const struct agx_apple9_mesh_key *native_key,
-                        const struct apple9_buffer_map *reserved_resources,
+                        const struct apple9_stage_contract *contract,
                         bool allow_preamble, const char **reason)
 {
    struct apple9_buffer_map resources = {
-      .native_root_words = native_key
-                             ? agx_apple9_mesh_argument_words(native_key) : 0,
-      .native_key = native_key,
+      .native_root_words = (contract && contract->mesh_key)
+                              ? agx_apple9_mesh_argument_words(contract->mesh_key)
+                              : 0,
    };
-   if (reserved_resources) {
-      assert(reserved_resources->count <= ARRAY_SIZE(resources.resource));
-      resources.count = reserved_resources->count;
-      resources.reserved_count = reserved_resources->count;
-      resources.force_descriptor_tables =
-         reserved_resources->force_descriptor_tables;
-      resources.tile_mode = reserved_resources->tile_mode;
-      resources.force_abi_return = reserved_resources->force_abi_return;
-      resources.defer_zs_release = reserved_resources->defer_zs_release;
-      resources.cf_base = reserved_resources->cf_base;
-      resources.z_cf_index = reserved_resources->z_cf_index;
-      memcpy(resources.resource, reserved_resources->resource,
-             reserved_resources->count * sizeof(resources.resource[0]));
+   const struct apple9_buffer_map *reserved =
+      contract ? contract->reserved_buffers : NULL;
+   if (reserved) {
+      assert(reserved->count <= ARRAY_SIZE(resources.resource));
+      resources.count = reserved->count;
+      resources.reserved_count = reserved->count;
+      resources.force_descriptor_tables = reserved->force_descriptor_tables;
+      memcpy(resources.resource, reserved->resource,
+             reserved->count * sizeof(resources.resource[0]));
    }
-   if (!apple9_collect_buffer_map(nir, &resources, reason))
+   if (!apple9_collect_buffer_map(nir, &resources,
+                                  contract && contract->force_abi_return,
+                                  reason))
       return false;
 
    if (!allow_preamble) {
-      return apple9_compile_dag_body(nir, out, profile, varyings, &resources,
+      return apple9_compile_dag_body(nir, out, profile, contract, &resources,
                                      NULL, false, NULL, reason);
    }
 
@@ -1419,7 +1405,7 @@ apple9_compile_dag_tail(nir_shader *nir, struct agx_shader_part *out,
    bool address_retried = false;
    bool address_aborted_spill = false;
    const char *oom_reason = NULL;
-   bool ok = apple9_preamble_trial(nir, out, profile, varyings, &resources,
+   bool ok = apple9_preamble_trial(nir, out, profile, contract, &resources,
                                    true, true, &address_cost,
                                    &address_log, &address_size,
                                    &address_hoists, &address_retried,
@@ -1429,7 +1415,7 @@ apple9_compile_dag_tail(nir_shader *nir, struct agx_shader_part *out,
       /* Hoisted setup spilled before main was compiled; try unhoisted first. */
       bool original_retried = false;
       bool original_ok = apple9_preamble_trial(
-         nir, &original, profile ? &original_profile : NULL, varyings,
+         nir, &original, profile ? &original_profile : NULL, contract,
          &resources, false, false, &original_cost, &original_log,
          &original_size, NULL, &original_retried, NULL, &oom_reason);
       if (oom_reason) {
@@ -1443,7 +1429,7 @@ apple9_compile_dag_tail(nir_shader *nir, struct agx_shader_part *out,
          address_log = NULL;
          address_size = 0;
          address_hoists = 0;
-         ok = apple9_preamble_trial(nir, out, profile, varyings, &resources,
+         ok = apple9_preamble_trial(nir, out, profile, contract, &resources,
                                     true, false, &address_cost,
                                     &address_log, &address_size,
                                     &address_hoists, &address_retried, NULL,
@@ -1458,7 +1444,7 @@ apple9_compile_dag_tail(nir_shader *nir, struct agx_shader_part *out,
               (!ok || (address_cost.spills && address_hoists) ||
                address_retried)) {
       bool original_ok = apple9_preamble_trial(
-         nir, &original, profile ? &original_profile : NULL, varyings,
+         nir, &original, profile ? &original_profile : NULL, contract,
          &resources, false, false, &original_cost, &original_log,
          &original_size, NULL, NULL, NULL, &oom_reason);
       if (!oom_reason) {
@@ -1502,6 +1488,6 @@ apple9_compile_dag_tail(nir_shader *nir, struct agx_shader_part *out,
    if (ok)
       return true;
 
-   return apple9_compile_dag_body(nir, out, profile, varyings, &resources,
-                                 NULL, false, NULL, reason);
+   return apple9_compile_dag_body(nir, out, profile, contract, &resources,
+                                  NULL, false, NULL, reason);
 }

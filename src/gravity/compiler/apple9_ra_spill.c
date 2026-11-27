@@ -165,27 +165,6 @@ apple9_ra_vir_grow_values(struct agx_apple9_vir_program *program,
  * VIR instruction traversal, placement, and operand classification helpers
  * ------------------------------------------------------------------------- */
 
-static bool
-vir_has_abi_return(const struct agx_apple9_vir_program *program)
-{
-   for (struct agx_apple9_block *b = program->blocks; b; b = b->next) {
-      if (!b->cfg_active)
-         continue;
-      for (struct agx_apple9_vir_instr *I = agx_apple9_block_first_instr(b); I;
-           I = agx_apple9_instr_next(I)) {
-         if (I->op == AGX_APPLE9_VIR_ABI_RETURN)
-            return true;
-      }
-   }
-   return false;
-}
-
-static bool
-vir_block_is_exit(const struct agx_apple9_block *b)
-{
-   return b->cfg_active && !b->cfg_succs[0] && !b->cfg_succs[1];
-}
-
 static unsigned
 vir_num_succs(const struct agx_apple9_block *b)
 {
@@ -245,11 +224,6 @@ build_direct_lanes_bitset(const struct agx_apple9_vir_program *program,
                BITSET_SET(direct, base[v]);
          }
       }
-   }
-   for (unsigned k = 0; k < program->live_out_count; ++k) {
-      uint32_t v = program->live_out[k];
-      if (v < n && base[v] != AGX_APPLE9_VREG_INVALID && v != base[v])
-         BITSET_SET(direct, base[v]);
    }
    free(base);
    return direct;
@@ -555,7 +529,6 @@ struct spill_ctx {
 
    const BITSET_WORD *is_pub;
    const BITSET_WORD *direct_lanes;
-   bool has_abi_ret;
 
    BITSET_WORD *W;
    unsigned nW;
@@ -1039,20 +1012,6 @@ calculate_local_next_use(struct spill_ctx *ctx, struct util_dynarray *out)
           I->op == AGX_APPLE9_VIR_DEVICE_ATOMIC_RESULT)
          continue;
 
-      if (I->op == AGX_APPLE9_VIR_ABI_RETURN) {
-         for (unsigned k = 0; k < ctx->program->live_out_count; ++k) {
-            uint32_t v = ctx->program->live_out[k];
-            if (v < ctx->n && !BITSET_TEST(ctx->is_pub, v)) {
-               if (unlikely(!a9_spill_push_dist(out, nu[v]))) {
-                  ok = false;
-                  break;
-               }
-               LOCAL_NU_SET(v, ip);
-            }
-         }
-         continue;
-      }
-
       unsigned nr_srcs = agx_apple9_vir_nr_srcs(I);
       for (unsigned s = 0; s < nr_srcs; ++s) {
          uint32_t v = agx_apple9_vir_src(I, s);
@@ -1140,47 +1099,17 @@ min_algorithm(struct spill_ctx *ctx)
          continue;
       }
 
-      if (I->op == AGX_APPLE9_VIR_ABI_RETURN) {
-         uint32_t R[AGX_APPLE9_MAX_ABI_REGS];
-         unsigned nR = 0;
-
-         for (unsigned k = 0; k < ctx->program->live_out_count; ++k) {
-            uint32_t v = ctx->program->live_out[k];
-            if (v >= ctx->n || BITSET_TEST(ctx->is_pub, v))
-               continue;
-            if (BITSET_TEST(ctx->W, v))
-               continue;
-            assert(BITSET_TEST(ctx->S, v));
-            assert(nR < ARRAY_SIZE(R));
-            R[nR++] = v;
-            insert_W(ctx, v);
-         }
-
-         limit_W(ctx, I, ctx->k);
-
-         for (int k = (int)ctx->program->live_out_count - 1; k >= 0; --k) {
-            uint32_t v = ctx->program->live_out[k];
-            if (v >= ctx->n || BITSET_TEST(ctx->is_pub, v))
-               continue;
-            assert(next_use_cursor >= 1);
-            dist_t next_ip = next_ips[--next_use_cursor];
-            if (next_ip == DIST_INFINITY)
-               remove_W_if_present(ctx, v);
-            else
-               ctx->next_uses[v] = next_ip;
-         }
-
-         for (unsigned r = 0; r < nR; ++r)
-            insert_reload_at(ctx, ctx->block, I, R[r]);
-
-         ctx->ip += 1u;
-         I = next_I;
-         continue;
-      }
-
-      uint32_t R[AGX_APPLE9_MAX_VIR_SRCS];
-      unsigned nR = 0;
+      uint32_t R_inline[MAX2(AGX_APPLE9_MAX_VIR_SRCS, AGX_APPLE9_MAX_ABI_REGS)];
       unsigned nr_srcs = agx_apple9_vir_nr_srcs(I);
+      uint32_t *R = R_inline;
+      if (unlikely(nr_srcs > ARRAY_SIZE(R_inline))) {
+         R = malloc(nr_srcs * sizeof(*R));
+         if (!R) {
+            ctx->failed = true;
+            break;
+         }
+      }
+      unsigned nR = 0;
 
       for (unsigned s = 0; s < nr_srcs; ++s) {
          uint32_t node = agx_apple9_vir_src(I, s);
@@ -1189,7 +1118,6 @@ min_algorithm(struct spill_ctx *ctx)
          if (BITSET_TEST(ctx->W, node))
             continue;
          assert(BITSET_TEST(ctx->S, node));
-         assert(nR < ARRAY_SIZE(R));
          R[nR++] = node;
          insert_W(ctx, node);
       }
@@ -1236,29 +1164,14 @@ min_algorithm(struct spill_ctx *ctx)
       /* Emit reloads before I. */
       for (unsigned r = 0; r < nR; ++r)
          insert_reload_at(ctx, ctx->block, I, R[r]);
+      if (R != R_inline)
+         free(R);
 
       ctx->ip += 1u;
       I = next_I;
    }
 
-   /* If this is an exit block with live_out[] without ABI_RETURN, reload any
-    * exit value that is currently spilled so it is materialized in a GPR at
-    * program exit. */
-   if (vir_block_is_exit(ctx->block) && !ctx->has_abi_ret) {
-      struct agx_apple9_vir_instr *end_anchor =
-         vir_block_logical_end_anchor(ctx->block);
-      for (unsigned k = 0; k < ctx->program->live_out_count; ++k) {
-         uint32_t v = ctx->program->live_out[k];
-         if (v < ctx->n && !BITSET_TEST(ctx->is_pub, v) &&
-             !BITSET_TEST(ctx->W, v)) {
-            insert_W(ctx, v);
-            limit_W(ctx, end_anchor, ctx->k);
-            insert_reload_at(ctx, ctx->block, end_anchor, v);
-         }
-      }
-   }
-
-   assert(next_use_cursor == 0);
+   assert(ctx->failed || next_use_cursor == 0);
 
    unsigned v;
    BITSET_FOREACH_SET(v, ctx->W, ctx->n)
@@ -1307,32 +1220,17 @@ block_max_pressure(struct spill_ctx *ctx, struct agx_apple9_block *block,
       }
 
       unsigned remat_srcs = 0;
-      if (I->op == AGX_APPLE9_VIR_ABI_RETURN) {
-         for (unsigned k = 0; k < ctx->program->live_out_count; ++k) {
-            uint32_t v = ctx->program->live_out[k];
-            if (v >= ctx->n || BITSET_TEST(ctx->is_pub, v))
-               continue;
-            BITSET_SET(used, v);
-            if (ctx->remat[v]) {
-               remat_srcs += node_size(ctx, v);
-            } else if (!BITSET_TEST(live, v)) {
-               BITSET_SET(live, v);
-               pressure += node_size(ctx, v);
-            }
-         }
-      } else {
-         unsigned nr_srcs = agx_apple9_vir_nr_srcs(I);
-         for (unsigned s = 0; s < nr_srcs; ++s) {
-            uint32_t v = agx_apple9_vir_src(I, s);
-            if (v >= ctx->n || BITSET_TEST(ctx->is_pub, v))
-               continue;
-            BITSET_SET(used, v);
-            if (ctx->remat[v]) {
-               remat_srcs += node_size(ctx, v);
-            } else if (!BITSET_TEST(live, v)) {
-               BITSET_SET(live, v);
-               pressure += node_size(ctx, v);
-            }
+      unsigned nr_srcs = agx_apple9_vir_nr_srcs(I);
+      for (unsigned s = 0; s < nr_srcs; ++s) {
+         uint32_t v = agx_apple9_vir_src(I, s);
+         if (v >= ctx->n || BITSET_TEST(ctx->is_pub, v))
+            continue;
+         BITSET_SET(used, v);
+         if (ctx->remat[v]) {
+            remat_srcs += node_size(ctx, v);
+         } else if (!BITSET_TEST(live, v)) {
+            BITSET_SET(live, v);
+            pressure += node_size(ctx, v);
          }
       }
 
@@ -1800,7 +1698,6 @@ global_next_use_distances(struct agx_apple9_vir_program *program,
                           unsigned num_blocks,
                           const BITSET_WORD *is_pub,
                           const BITSET_WORD *direct_lanes,
-                          bool has_abi_ret,
                           void *memctx,
                           struct spill_block *blocks,
                           const unsigned *loop_end)
@@ -1867,22 +1764,6 @@ global_next_use_distances(struct agx_apple9_vir_program *program,
            I = agx_apple9_instr_next(I))
          sb->cycles += 1u;
 
-      /* Seed exit blocks identically to vir_compute_liveness(). */
-      if (vir_block_is_exit(b)) {
-         if (!has_abi_ret) {
-            for (unsigned k = 0; k < program->live_out_count && ok; ++k) {
-               uint32_t v = program->live_out[k];
-               if (v < n && !BITSET_TEST(is_pub, v) &&
-                   out_idx[v] == UINT32_MAX) {
-                  out_idx[v] = sb->next_use_out.count;
-                  ok &= next_uses_push(&sb->next_use_out, memctx, v, 0);
-               }
-            }
-         }
-         for (uint32_t i = 0; i < sb->next_use_out.count; ++i)
-            out_idx[sb->next_use_out.entries[i].node] = UINT32_MAX;
-      }
-
       u_worklist_push_head(&worklist, b, cfg_index);
    }
 
@@ -1930,25 +1811,6 @@ global_next_use_distances(struct agx_apple9_vir_program *program,
            I = agx_apple9_instr_next(I)) {
          if (I->op == AGX_APPLE9_VIR_PHI ||
              I->op == AGX_APPLE9_VIR_DEVICE_ATOMIC_RESULT) {
-            cycle += 1u;
-            continue;
-         }
-
-         if (I->op == AGX_APPLE9_VIR_ABI_RETURN) {
-            for (unsigned k = 0; k < program->live_out_count; ++k) {
-               uint32_t v = program->live_out[k];
-               if (v >= n || BITSET_TEST(is_pub, v) ||
-                   BITSET_TEST(defined, v) || BITSET_TEST(used, v))
-                  continue;
-               BITSET_SET(used, v);
-               if (unlikely(!a9_spill_push_u32(&gen_node, v) ||
-                            !a9_spill_push_u32(&gen_dist, cycle))) {
-                  ok = false;
-                  break;
-               }
-            }
-            if (!ok)
-               break;
             cycle += 1u;
             continue;
          }
@@ -2444,29 +2306,16 @@ apple9_ra_spill(struct agx_apple9_vir_program *program,
          for (unsigned d = 0; d < nd; ++d)
             needed += widths[dests[d]];
 
-         if (I->op == AGX_APPLE9_VIR_ABI_RETURN) {
-            for (unsigned j = 0; j < program->live_out_count; ++j) {
-               uint32_t sv = program->live_out[j];
-               if (sv >= n || BITSET_TEST(is_pub, sv))
-                  continue;
-               bool dup = false;
-               for (unsigned prev = 0; prev < j; ++prev)
-                  dup |= (program->live_out[prev] == sv);
-               if (!dup)
-                  needed += widths[sv];
-            }
-         } else {
-            unsigned nr_srcs = agx_apple9_vir_nr_srcs(I);
-            for (unsigned s = 0; s < nr_srcs; ++s) {
-               uint32_t sv = agx_apple9_vir_src(I, s);
-               if (sv >= n || BITSET_TEST(is_pub, sv))
-                  continue;
-               bool dup = false;
-               for (unsigned prev = 0; prev < s; ++prev)
-                  dup |= (agx_apple9_vir_src(I, prev) == sv);
-               if (!dup)
-                  needed += widths[sv];
-            }
+         unsigned nr_srcs = agx_apple9_vir_nr_srcs(I);
+         for (unsigned s = 0; s < nr_srcs; ++s) {
+            uint32_t sv = agx_apple9_vir_src(I, s);
+            if (sv >= n || BITSET_TEST(is_pub, sv))
+               continue;
+            bool dup = false;
+            for (unsigned prev = 0; prev < s; ++prev)
+               dup |= (agx_apple9_vir_src(I, prev) == sv);
+            if (!dup)
+               needed += widths[sv];
          }
          minimum = MAX2(minimum, needed);
       }
@@ -2483,7 +2332,6 @@ apple9_ra_spill(struct agx_apple9_vir_program *program,
    k -= extra_remat;
 
    /* Step 1: Fresh liveness + global next-use distances. */
-   bool has_abi_ret = vir_has_abi_return(program);
    if (!vir_compute_liveness(program, cfg_blocks, is_pub, direct_lanes, state,
                              false, true)) {
       ralloc_free(memctx);
@@ -2500,7 +2348,7 @@ apple9_ra_spill(struct agx_apple9_vir_program *program,
       return false;
    }
    if (!global_next_use_distances(program, cfg_blocks, num_blocks, is_pub,
-                                  direct_lanes, has_abi_ret, memctx, blocks,
+                                  direct_lanes, memctx, blocks,
                                   loop_end)) {
       ralloc_free(memctx);
       state->oom = true;
@@ -2548,7 +2396,6 @@ apple9_ra_spill(struct agx_apple9_vir_program *program,
          .block = block,
          .is_pub = is_pub,
          .direct_lanes = direct_lanes,
-         .has_abi_ret = has_abi_ret,
          .W = W,
          .S = S,
          .next_uses = next_uses,
@@ -2593,7 +2440,6 @@ apple9_ra_spill(struct agx_apple9_vir_program *program,
          .block = block,
          .is_pub = is_pub,
          .direct_lanes = direct_lanes,
-         .has_abi_ret = has_abi_ret,
          .W = W,
          .S = S,
          .widths = widths,

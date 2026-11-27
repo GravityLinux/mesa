@@ -153,9 +153,7 @@ apple9_seed_vs_prolog_resources(struct apple9_buffer_map *reserved,
 }
 
 static void
-apple9_seed_fs_epilog_resources(struct apple9_buffer_map *reserved,
-                                enum apple9_tile_mode tile_mode,
-                                bool force_abi_return)
+apple9_seed_fs_epilog_resources(struct apple9_buffer_map *reserved)
 {
    memset(reserved, 0, sizeof(*reserved));
    reserved->resource[reserved->count++] = (struct apple9_buffer_resource){
@@ -164,8 +162,37 @@ apple9_seed_fs_epilog_resources(struct apple9_buffer_map *reserved,
       .read = true,
    };
    reserved->reserved_count = reserved->count;
-   reserved->tile_mode = tile_mode;
-   reserved->force_abi_return = force_abi_return;
+}
+
+static void
+apple9_gather_fs_info(nir_shader *nir)
+{
+   nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
+   nir_foreach_block(block, nir_shader_get_entrypoint(nir)) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type == nir_instr_type_intrinsic &&
+             nir_instr_as_intrinsic(instr)->intrinsic ==
+                nir_intrinsic_sample_mask_agx)
+            nir->info.fs.uses_discard = true;
+      }
+   }
+}
+
+static void
+apple9_emit_prolog_discard(nir_builder *b, nir_def *culled, bool standalone)
+{
+   if (standalone) {
+      nir_def *live = nir_bcsel(b, culled, nir_imm_intN_t(b, 0, 16),
+                                nir_imm_intN_t(b, 0xff, 16));
+      nir_sample_mask_agx(b, nir_imm_intN_t(b, 0xff, 16), live);
+   } else {
+      nir_push_if(b, culled);
+      nir_sample_mask_agx(b, nir_imm_intN_t(b, 0xff, 16),
+                          nir_imm_intN_t(b, 0, 16));
+      nir_jump(b, nir_jump_halt);
+      nir_pop_if(b, NULL);
+   }
+   b->shader->info.fs.uses_discard = true;
 }
 
 struct apple9_fs_epilog_lower {
@@ -588,20 +615,12 @@ apple9_compile_graphics(nir_shader *nir, struct agx_shader_part *out,
    }
    if (nir->info.stage != MESA_SHADER_FRAGMENT || pre_progress ||
        !nir->info.io_lowered || nir->options != &apple9_nir_options) {
-      bool progress;
-      do {
-         progress = apple9_opt_algebraic(nir);
-         progress |= nir_opt_constant_folding(nir);
-         progress |= nir_opt_copy_prop(nir);
-         progress |= nir_opt_remove_phis(nir);
-         progress |= nir_opt_undef(nir);
-         progress |= nir_opt_loop_unroll(nir);
-         progress |= nir_opt_dead_cf(nir);
-         progress |= nir_opt_dce(nir);
-         progress |= nir_opt_cse(nir);
-      } while (progress);
+      apple9_nir_opt_loop(nir, true);
    }
 
+   struct apple9_stage_contract contract = {
+      .allow_preamble = true,
+   };
    if (nir->info.stage == MESA_SHADER_FRAGMENT) {
       unsigned samples = blend ? MAX2(blend[0].samples, 1) : 1;
       bool dynamic_samples = blend && blend[0].dynamic_samples;
@@ -717,12 +736,11 @@ apple9_compile_graphics(nir_shader *nir, struct agx_shader_part *out,
          nir_lower_all_phis_to_scalar(nir);
          nir_shader_intrinsics_pass(nir, apple9_lower_coverage_sysval,
                                     nir_metadata_control_flow, NULL);
-         apple9_seed_fs_epilog_resources(
-            &reserved_resources,
-            epilog_per_sample ? APPLE9_TILE_EPILOG_PER_SAMPLE
-                              : APPLE9_TILE_EPILOG_MAIN,
-            true);
-         reserved_resources.defer_zs_release = epilog_per_sample;
+         apple9_seed_fs_epilog_resources(&reserved_resources);
+         contract.tile_mode = epilog_per_sample ? APPLE9_TILE_EPILOG_PER_SAMPLE
+                                                : APPLE9_TILE_EPILOG_MAIN;
+         contract.force_abi_return = true;
+         contract.defer_zs_release = epilog_per_sample;
       } else {
          struct apple9_color_lower color = {
             .blend = blend, .nr_targets = nr_targets, .valid = true};
@@ -758,15 +776,8 @@ apple9_compile_graphics(nir_shader *nir, struct agx_shader_part *out,
                               nir_metadata_control_flow, NULL);
    nir_opt_dce(nir);
    apple9_lower_textures(nir);
-   apple9_lower_idiv(nir);
    /* Format lowering can introduce powers and other high-level ALU ops. */
-   apple9_opt_algebraic(nir);
-   agx_nir_opt_apple9_bounds(nir);
-   agx_nir_lower_apple9_math(nir);
-   nir_lower_alu_to_scalar(nir, NULL, NULL);
-   nir_opt_constant_folding(nir);
-   nir_opt_copy_prop(nir);
-   nir_opt_dce(nir);
+   apple9_nir_lower_math_tail(nir);
    if (nir->info.stage == MESA_SHADER_FRAGMENT) {
       bool valid = true;
       nir_shader_intrinsics_pass(nir, apple9_lower_window_position,
@@ -825,16 +836,10 @@ apple9_compile_graphics(nir_shader *nir, struct agx_shader_part *out,
       nir_opt_cse(nir);
       nir_opt_dce(nir);
    }
-   nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
-   nir_foreach_block(block, nir_shader_get_entrypoint(nir)) {
-      nir_foreach_instr(instr, block) {
-         if (instr->type == nir_instr_type_intrinsic &&
-             nir_instr_as_intrinsic(instr)->intrinsic == nir_intrinsic_sample_mask_agx)
-            nir->info.fs.uses_discard = true;
-      }
-   }
+   apple9_gather_fs_info(nir);
    struct apple9_buffer_map buffers = reserved_resources;
-   if (!apple9_collect_buffer_map(nir, &buffers, reason))
+   if (!apple9_collect_buffer_map(nir, &buffers, contract.force_abi_return,
+                                  reason))
       return false;
    bool valid_buffers = buffers.count <= AGX_APPLE9_MAX_GRAPHICS_BUFFERS;
    for (unsigned i = 0; i < buffers.count; ++i)
@@ -884,12 +889,10 @@ apple9_compile_graphics(nir_shader *nir, struct agx_shader_part *out,
       nir_shader_intrinsics_pass(nir, apple9_lower_clip_distance,
                                  nir_metadata_control_flow, (void *)&state);
    }
-   const bool has_reserved =
-      reserved_resources.count || reserved_resources.tile_mode ||
-      reserved_resources.force_abi_return;
-   if (!apple9_compile_dag(nir, out, NULL, &varyings, NULL,
-                           has_reserved ? &reserved_resources : NULL,
-                           true, reason))
+   contract.varyings = &varyings;
+   contract.reserved_buffers =
+      reserved_resources.count ? &reserved_resources : NULL;
+   if (!apple9_compile_dag(nir, out, NULL, &contract, reason))
       return false;
    fs_epilog.has_tile_lock = out->info.apple9_fs_epilog.has_tile_lock;
    fs_epilog.has_tile_preamble = out->info.apple9_fs_epilog.has_tile_preamble;
@@ -1129,48 +1132,26 @@ agx_compile_apple9_fragment_epilog_key(
    nir_shader_intrinsics_pass(nir, apple9_lower_fragment_uniform,
                               nir_metadata_control_flow, NULL);
    nir_lower_alu_to_scalar(nir, NULL, NULL);
-   bool progress;
-   do {
-      progress = apple9_opt_algebraic(nir);
-      progress |= nir_opt_constant_folding(nir);
-      progress |= nir_opt_copy_prop(nir);
-      progress |= nir_opt_remove_phis(nir);
-      progress |= nir_opt_undef(nir);
-      progress |= nir_opt_dead_cf(nir);
-      progress |= nir_opt_dce(nir);
-      progress |= nir_opt_cse(nir);
-   } while (progress);
-   apple9_lower_idiv(nir);
-   apple9_opt_algebraic(nir);
-   agx_nir_opt_apple9_bounds(nir);
-   agx_nir_lower_apple9_math(nir);
-   nir_lower_alu_to_scalar(nir, NULL, NULL);
-   nir_opt_constant_folding(nir);
-   nir_opt_copy_prop(nir);
-   nir_opt_dce(nir);
+   apple9_nir_opt_loop(nir, false);
+   apple9_nir_lower_math_tail(nir);
 
-   nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
-   nir_foreach_block(block, nir_shader_get_entrypoint(nir)) {
-      nir_foreach_instr(instr, block) {
-         if (instr->type == nir_instr_type_intrinsic &&
-             nir_instr_as_intrinsic(instr)->intrinsic == nir_intrinsic_sample_mask_agx)
-            nir->info.fs.uses_discard = true;
-      }
-   }
+   apple9_gather_fs_info(nir);
 
    struct apple9_buffer_map reserved = {0};
-   enum apple9_tile_mode tile_mode =
-      key->per_sample ? APPLE9_TILE_EPILOG_PER_SAMPLE
-      : key->iface.has_tile_lock ? APPLE9_TILE_EPILOG_TAIL_LOCKED
-      : key->iface.has_tile_preamble ? APPLE9_TILE_EPILOG_TAIL_PREAMBLE
-                                     : APPLE9_TILE_EPILOG_TAIL;
-   apple9_seed_fs_epilog_resources(&reserved, tile_mode, key->per_sample);
-   reserved.defer_zs_release = key->per_sample;
-   if (key->late_zs && !key->iface.writes_depth && !early_z)
-      reserved.z_cf_index = key->z_cf_index;
+   apple9_seed_fs_epilog_resources(&reserved);
+   const struct apple9_stage_contract contract = {
+      .reserved_buffers = &reserved,
+      .tile_mode = key->per_sample ? APPLE9_TILE_EPILOG_PER_SAMPLE
+                   : key->iface.has_tile_lock ? APPLE9_TILE_EPILOG_TAIL_LOCKED
+                   : key->iface.has_tile_preamble ? APPLE9_TILE_EPILOG_TAIL_PREAMBLE
+                                                  : APPLE9_TILE_EPILOG_TAIL,
+      .force_abi_return = key->per_sample,
+      .defer_zs_release = key->per_sample,
+      .z_cf_index =
+         (key->late_zs && !key->iface.writes_depth && !early_z) ? key->z_cf_index : 0,
+   };
 
-   bool ok = apple9_compile_dag(
-      nir, out, NULL, NULL, NULL, &reserved, false /* allow_preamble */, reason);
+   bool ok = apple9_compile_dag(nir, out, NULL, &contract, reason);
    if (ok)
       out->info.apple9_reads_tile |= preserves_color;
    ralloc_free(nir);
@@ -1233,37 +1214,18 @@ agx_compile_apple9_cull_prolog(
       }
    }
 
-   if (key->standalone) {
-      nir_def *live = nir_bcsel(&b, culled, nir_imm_intN_t(&b, 0, 16),
-                                nir_imm_intN_t(&b, 0xff, 16));
-      nir_sample_mask_agx(&b, nir_imm_intN_t(&b, 0xff, 16), live);
-   } else {
-      nir_push_if(&b, culled);
-      nir_sample_mask_agx(&b, nir_imm_intN_t(&b, 0xff, 16),
-                          nir_imm_intN_t(&b, 0, 16));
-      nir_jump(&b, nir_jump_halt);
-      nir_pop_if(&b, NULL);
-   }
-   nir->info.fs.uses_discard = true;
+   apple9_emit_prolog_discard(&b, culled, key->standalone);
 
    nir_lower_alu_to_scalar(nir, NULL, NULL);
-   bool progress;
-   do {
-      progress = apple9_opt_algebraic(nir);
-      progress |= nir_opt_constant_folding(nir);
-      progress |= nir_opt_copy_prop(nir);
-      progress |= nir_opt_dead_cf(nir);
-      progress |= nir_opt_dce(nir);
-      progress |= nir_opt_cse(nir);
-   } while (progress);
+   apple9_nir_opt_loop(nir, false);
 
-   struct apple9_buffer_map reserved = {
+   const struct apple9_stage_contract contract = {
+      .varyings = &varyings,
       .tile_mode = APPLE9_TILE_PROLOG,
       .force_abi_return = !key->standalone,
       .cf_base = key->cf_base,
    };
-   bool ok = apple9_compile_dag(nir, out, NULL, &varyings, NULL, &reserved,
-                                false /* allow_preamble */, reason);
+   bool ok = apple9_compile_dag(nir, out, NULL, &contract, reason);
    ralloc_free(nir);
    return ok;
 }
@@ -1321,46 +1283,24 @@ agx_compile_apple9_stipple_prolog(
    nir_def *bit = nir_ubitfield_extract(&b, word, index, nir_imm_int(&b, 1));
    nir_def *culled = nir_ieq_imm(&b, bit, 0);
 
-   if (key->standalone) {
-      nir_def *live = nir_bcsel(&b, culled, nir_imm_intN_t(&b, 0, 16),
-                                nir_imm_intN_t(&b, 0xff, 16));
-      nir_sample_mask_agx(&b, nir_imm_intN_t(&b, 0xff, 16), live);
-   } else {
-      nir_push_if(&b, culled);
-      nir_sample_mask_agx(&b, nir_imm_intN_t(&b, 0xff, 16),
-                          nir_imm_intN_t(&b, 0, 16));
-      nir_jump(&b, nir_jump_halt);
-      nir_pop_if(&b, NULL);
-   }
-   nir->info.fs.uses_discard = true;
+   apple9_emit_prolog_discard(&b, culled, key->standalone);
 
    nir_shader_intrinsics_pass(nir, apple9_lower_fragment_uniform,
                               nir_metadata_control_flow, NULL);
    nir_lower_alu_to_scalar(nir, NULL, NULL);
-   bool progress;
-   do {
-      progress = apple9_opt_algebraic(nir);
-      progress |= nir_opt_constant_folding(nir);
-      progress |= nir_opt_copy_prop(nir);
-      progress |= nir_opt_dead_cf(nir);
-      progress |= nir_opt_dce(nir);
-      progress |= nir_opt_cse(nir);
-   } while (progress);
-   apple9_lower_idiv(nir);
-   apple9_opt_algebraic(nir);
-   agx_nir_opt_apple9_bounds(nir);
-   agx_nir_lower_apple9_math(nir);
-   nir_lower_alu_to_scalar(nir, NULL, NULL);
-   nir_opt_constant_folding(nir);
-   nir_opt_copy_prop(nir);
-   nir_opt_dce(nir);
+   apple9_nir_opt_loop(nir, false);
+   apple9_nir_lower_math_tail(nir);
 
    struct apple9_buffer_map reserved = {0};
-   apple9_seed_fs_epilog_resources(&reserved, APPLE9_TILE_PROLOG,
-                                   !key->standalone);
-   reserved.cf_base = key->cf_base;
-   bool ok = apple9_compile_dag(nir, out, NULL, &varyings, NULL, &reserved,
-                                false /* allow_preamble */, reason);
+   apple9_seed_fs_epilog_resources(&reserved);
+   const struct apple9_stage_contract contract = {
+      .reserved_buffers = &reserved,
+      .varyings = &varyings,
+      .tile_mode = APPLE9_TILE_PROLOG,
+      .force_abi_return = !key->standalone,
+      .cf_base = key->cf_base,
+   };
+   bool ok = apple9_compile_dag(nir, out, NULL, &contract, reason);
    ralloc_free(nir);
    return ok;
 }
@@ -1447,32 +1387,17 @@ agx_compile_apple9_vertex_prolog_key(
    }
 
    nir_lower_alu_to_scalar(nir, NULL, NULL);
-   bool progress;
-   do {
-      progress = apple9_opt_algebraic(nir);
-      progress |= nir_opt_constant_folding(nir);
-      progress |= nir_opt_copy_prop(nir);
-      progress |= nir_opt_undef(nir);
-      progress |= nir_opt_dce(nir);
-      progress |= nir_opt_cse(nir);
-   } while (progress);
-
-   apple9_lower_idiv(nir);
-   apple9_opt_algebraic(nir);
-   agx_nir_opt_apple9_bounds(nir);
-   agx_nir_lower_apple9_math(nir);
-   nir_lower_alu_to_scalar(nir, NULL, NULL);
-   nir_opt_constant_folding(nir);
-   nir_opt_copy_prop(nir);
-   nir_opt_dce(nir);
+   apple9_nir_opt_loop(nir, false);
+   apple9_nir_lower_math_tail(nir);
 
    struct apple9_buffer_map reserved = {0};
    apple9_seed_vs_prolog_resources(&reserved, key->buffer_descriptor_ubo,
                                    key->draw_params_ubo);
+   const struct apple9_stage_contract contract = {
+      .reserved_buffers = reserved.count ? &reserved : NULL,
+   };
 
-   bool ok = apple9_compile_dag(
-      nir, out, NULL, NULL, NULL,
-      reserved.count ? &reserved : NULL, false /* allow_preamble */, reason);
+   bool ok = apple9_compile_dag(nir, out, NULL, &contract, reason);
    ralloc_free(nir);
    return ok;
 }
@@ -1482,8 +1407,7 @@ apple9_seed_sw_vs_prolog_resources(struct apple9_buffer_map *reserved,
                                    uint16_t buffer_descriptor_ubo,
                                    uint16_t draw_params_ubo,
                                    uint16_t vertex_params_ubo,
-                                   bool force_descriptor_tables,
-                                   bool force_abi_return)
+                                   bool force_descriptor_tables)
 {
    memset(reserved, 0, sizeof(*reserved));
    uint16_t bindings[3] = {
@@ -1514,7 +1438,6 @@ apple9_seed_sw_vs_prolog_resources(struct apple9_buffer_map *reserved,
    }
    reserved->reserved_count = reserved->count;
    reserved->force_descriptor_tables = force_descriptor_tables;
-   reserved->force_abi_return = force_abi_return;
 }
 
 bool
@@ -1534,9 +1457,12 @@ agx_compile_apple9_sw_vs_body(
    struct apple9_buffer_map reserved = {0};
    apple9_seed_sw_vs_prolog_resources(&reserved, buffer_descriptor_ubo,
                                       draw_params_ubo, vertex_params_ubo,
-                                      false, false);
-   return apple9_compile_workgroup_body_ex(nir, out, profile, NULL, &reserved,
-                                           true, reason);
+                                      false);
+   const struct apple9_stage_contract contract = {
+      .reserved_buffers = &reserved,
+      .allow_preamble = true,
+   };
+   return apple9_compile_workgroup_body_ex(nir, out, profile, &contract, reason);
 }
 
 struct apple9_sw_vs_prolog_sysvals {
@@ -1654,10 +1580,14 @@ agx_compile_apple9_sw_vs_prolog_key(
    struct apple9_buffer_map reserved = {0};
    apple9_seed_sw_vs_prolog_resources(
       &reserved, key->base.buffer_descriptor_ubo, key->base.draw_params_ubo,
-      key->vertex_params_ubo, key->descriptor_tables, true);
+      key->vertex_params_ubo, key->descriptor_tables);
+   const struct apple9_stage_contract contract = {
+      .reserved_buffers = &reserved,
+      .force_abi_return = true,
+   };
 
-   bool ok = apple9_compile_workgroup_body_ex(
-      nir, out, profile, NULL, &reserved, false /* allow_preamble */, reason);
+   bool ok = apple9_compile_workgroup_body_ex(nir, out, profile, &contract,
+                                              reason);
    ralloc_free(nir);
    return ok;
 }

@@ -47,7 +47,8 @@ struct a9_src {
    uint8_t  kill   : 1; /* last use / hardware discard */
    uint8_t  retain : 1; /* shared tuple lane; never discard at this use */
    uint8_t  _pad0  : 1;
-   uint16_t _pad1;
+   uint8_t  abi_reg;    /* VIR_ABI_RETURN: 0 = unpinned live-out, reg+1 = fixed physical GPR */
+   uint8_t  _pad1;
 };
 static_assert(sizeof(struct a9_src) == 8, "a9_src must stay 8 bytes");
 
@@ -74,6 +75,17 @@ static inline struct a9_src
 a9_ssa(uint32_t v)
 {
    return (struct a9_src){ .value = v, .kind = A9_LOC_SSA };
+}
+
+static inline struct a9_src
+a9_abi_src(uint32_t v, unsigned phys_gpr)
+{
+   assert(phys_gpr < AGX_APPLE9_GPR_COUNT);
+   return (struct a9_src){
+      .value = v,
+      .kind = A9_LOC_SSA,
+      .abi_reg = (uint8_t)(phys_gpr + 1u),
+   };
 }
 
 static inline struct a9_src
@@ -582,6 +594,9 @@ agx_apple9_vir_is_commutative(enum agx_apple9_vir_opcode op)
  * collides with preloaded entry registers or exported return registers. */
 #define AGX_APPLE9_ABI_REG_BASE 8
 #define AGX_APPLE9_MAX_ABI_REGS 64
+/* VIR_ABI_RETURN immediate flag for synthetic live-out sinks (removed during
+ * physical lowering without emitting a hardware RETURN). */
+#define AGX_APPLE9_ABI_RETURN_KEEP_LIVE 1u
 
 /* Workgroup execution barrier forms (VIR_WORKGROUP_BARRIER immediate). */
 enum agx_apple9_workgroup_barrier_mode {
@@ -1369,10 +1384,6 @@ struct agx_apple9_vir_program {
    /* Set whenever a VIR instruction, block, or value-table allocation fails. */
    bool oom;
 
-   uint32_t *live_out;
-   uint8_t *live_out_reg;
-   unsigned live_out_count;
-   unsigned live_out_capacity;
    bool reserved_gprs[AGX_APPLE9_GPR_COUNT];
 
    unsigned publication_count;
@@ -1944,6 +1955,9 @@ bool agx_apple9_vir_add_abi_output(struct agx_apple9_vir_program *program,
                                    uint32_t value, unsigned phys_gpr);
 uint32_t agx_apple9_vir_emit_entry_reg(struct agx_apple9_vir_program *program,
                                        unsigned phys_gpr);
+bool agx_apple9_vir_emit_abi_return_srcs(struct agx_apple9_vir_program *program,
+                                         const struct a9_src *srcs,
+                                         unsigned count);
 bool agx_apple9_vir_emit_abi_return(struct agx_apple9_vir_program *program);
 
 bool agx_apple9_allocate_shared(struct agx_apple9_vir_program *program,

@@ -61,15 +61,32 @@ struct apple9_buffer_map {
    bool writes_global;
    bool descriptor_tables;
    bool force_descriptor_tables;
+   unsigned native_root_words;
+   struct apple9_buffer_resource resource[AGX_APPLE9_MAX_GRAPHICS_BUFFERS];
+};
+
+/* Explicit per-stage ABI & lowering contract passed into DAG compilation
+ * (replaces the old habit of smuggling graphics/mesh flags inside
+ * struct apple9_buffer_map). */
+struct apple9_stage_contract {
+   const struct apple9_buffer_map *reserved_buffers;
+   const struct agx_apple9_varying_layout *varyings;
+   const struct agx_apple9_mesh_key *mesh_key;
    enum apple9_tile_mode tile_mode;
    bool force_abi_return;
    bool defer_zs_release;
+   bool allow_preamble;
    uint8_t cf_base;
    uint8_t z_cf_index;
-   unsigned native_root_words;
-   const struct agx_apple9_mesh_key *native_key;
-   struct apple9_buffer_resource resource[AGX_APPLE9_MAX_GRAPHICS_BUFFERS];
 };
+
+static inline unsigned
+apple9_preamble_base(const struct apple9_buffer_map *resources)
+{
+   return resources->descriptor_tables
+             ? MAX2(AGX_APPLE9_GRAPHICS_ROOT_WORDS, resources->native_root_words)
+             : agx_apple9_compute_preamble_base(resources->count);
+}
 
 struct apple9_dag_cost {
    uint64_t weighted_spills;
@@ -99,14 +116,14 @@ void apple9_texture_table_masks(const nir_tex_instr *tex, uint32_t *textures,
                                 uint32_t *samplers, bool *fetch);
 bool apple9_texture_supported(const nir_tex_instr *tex);
 bool apple9_collect_buffer_map(nir_shader *nir, struct apple9_buffer_map *map,
-                               const char **reason);
+                               bool allow_abi_return, const char **reason);
 void apple9_legalize_buffer_accesses(nir_shader *nir);
 void apple9_relegalize_shrunk_buffer_accesses(nir_shader *nir);
 void apple9_prepare_dag(nir_shader *nir, bool already_cleaned);
 bool apple9_compile_dag_body(
    nir_shader *nir, struct agx_shader_part *out,
    struct agx_apple9_compute_profile *profile,
-   const struct agx_apple9_varying_layout *varyings,
+   const struct apple9_stage_contract *contract,
    const struct apple9_buffer_map *resources,
    const struct agx_apple9_uniform_constants *constants, bool preamble,
    struct apple9_dag_cost *cost, const char **reason);
@@ -114,21 +131,18 @@ bool apple9_opt_exact_int_float_roundtrip_nir(nir_shader *nir);
 bool apple9_opt_algebraic(nir_shader *nir);
 void apple9_lower_idiv(nir_shader *nir);
 void apple9_lower_subgroups(nir_shader *nir);
+void apple9_nir_opt_loop(nir_shader *nir, bool unroll);
+void apple9_nir_lower_math_tail(nir_shader *nir);
 bool apple9_compile_workgroup_body_ex(
    nir_shader *nir, struct agx_shader_part *out,
    struct agx_apple9_compute_profile *profile,
-   const struct agx_apple9_mesh_key *native_key,
-   const struct apple9_buffer_map *reserved_resources, bool allow_preamble,
-   const char **reason_out);
+   const struct apple9_stage_contract *contract, const char **reason_out);
 
 /* Preamble extraction, uniform hoisting & DAG orchestration (agx_apple9_preamble.c) */
 bool apple9_compile_dag(
    nir_shader *nir, struct agx_shader_part *out,
    struct agx_apple9_compute_profile *profile,
-   const struct agx_apple9_varying_layout *varyings,
-   const struct agx_apple9_mesh_key *native_key,
-   const struct apple9_buffer_map *reserved_resources, bool allow_preamble,
-   const char **reason);
+   const struct apple9_stage_contract *contract, const char **reason);
 
 /* Graphics NIR lowering passes (agx_nir_lower_apple9_graphics.c) */
 bool apple9_lower_sample_state(nir_builder *b, nir_intrinsic_instr *intr,

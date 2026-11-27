@@ -4650,9 +4650,15 @@ apple9_emit_block(struct apple9_dag_lower *lower, struct util_dynarray *stores,
                return false;
             for (unsigned c = 0; c < def->num_components; ++c) {
                uint32_t value = apple9_lower_dag_scalar(lower, nir_get_scalar(def, c));
-               if (value == AGX_APPLE9_VREG_INVALID ||
-                   !agx_apple9_vir_add_abi_output(&lower->program, value, base + c))
+               if (value == AGX_APPLE9_VREG_INVALID)
                   return false;
+               struct a9_src *slot =
+                  util_dynarray_grow(&lower->abi_outputs, struct a9_src, 1);
+               if (!slot) {
+                  lower->program.oom = true;
+                  return false;
+               }
+               *slot = a9_abi_src(value, base + c);
             }
             lower->has_abi_return = true;
             continue;

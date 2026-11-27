@@ -713,8 +713,6 @@ agx_apple9_vir_finish(struct agx_apple9_vir_program *program)
       free(b);
    }
    apple9_free_use_analysis(program->use_analysis);
-   free(program->live_out);
-   free(program->live_out_reg);
    agx_apple9_vir_init(program);
 }
 
@@ -749,17 +747,13 @@ agx_apple9_vir_clone(struct agx_apple9_vir_program *dst,
    dst->blocks = dst->last_block = dst->current_block = NULL;
    dst->allocated_blocks = NULL;
    dst->use_analysis = NULL;
-   dst->live_out = apple9_dup(src->live_out, src->live_out_count * sizeof(*src->live_out));
-   dst->live_out_reg = apple9_dup(src->live_out_reg, src->live_out_count);
-   dst->live_out_capacity = src->live_out ? src->live_out_count : 0;
 
    struct hash_table *map = _mesa_pointer_hash_table_create(NULL);
    unsigned nr_blocks = 0;
    for (struct agx_apple9_block *b = src->allocated_blocks; b; b = b->allocated_next)
       ++nr_blocks;
    struct agx_apple9_block **order = malloc(MAX2(nr_blocks, 1) * sizeof(*order));
-   bool ok = map && order &&
-             (!src->live_out || (dst->live_out && dst->live_out_reg));
+   bool ok = map && order;
    if (!ok)
       goto done;
 
@@ -1820,47 +1814,18 @@ agx_apple9_vir_emit_device_atomic(
    return true;
 }
 
-bool
-agx_apple9_vir_append_live_out(struct agx_apple9_vir_program *program,
-                               uint32_t value, uint8_t reg, bool dedup)
+struct agx_apple9_vir_instr *
+agx_apple9_vir_find_or_emit_abi_sink(struct agx_apple9_vir_program *program)
 {
-   if (program->value_count ? value >= program->value_count
-                            : value >= AGX_APPLE9_GPR_COUNT)
-      return false;
-
-   if (dedup) {
-      for (unsigned i = 0; i < program->live_out_count; ++i) {
-         if (program->live_out[i] == value && program->live_out_reg[i] == reg)
-            return true;
-      }
+   struct agx_apple9_block *blk =
+      program->current_block ? program->current_block : program->last_block;
+   if (blk) {
+      struct agx_apple9_vir_instr *last = agx_apple9_block_last_instr(blk);
+      if (last && last->op == AGX_APPLE9_VIR_ABI_RETURN)
+         return last;
    }
-
-   if (program->live_out_count == program->live_out_capacity) {
-      if (program->live_out_capacity > UINT32_MAX / 2) {
-         program->oom = true;
-         return false;
-      }
-      unsigned capacity = MAX2(program->live_out_capacity * 2, 8);
-      uint32_t *resized =
-         realloc(program->live_out, capacity * sizeof(*program->live_out));
-      if (resized == NULL) {
-         program->oom = true;
-         return false;
-      }
-      program->live_out = resized;
-      uint8_t *resized_reg = realloc(program->live_out_reg, capacity);
-      if (resized_reg == NULL) {
-         program->oom = true;
-         return false;
-      }
-      program->live_out_reg = resized_reg;
-      program->live_out_capacity = capacity;
-   }
-
-   program->live_out[program->live_out_count] = value;
-   program->live_out_reg[program->live_out_count] = reg;
-   program->live_out_count++;
-   return true;
+   return a9_emit_raw(program, AGX_APPLE9_VIR_ABI_RETURN, 0, NULL, 0,
+                      AGX_APPLE9_ABI_RETURN_KEEP_LIVE);
 }
 
 bool
@@ -1870,7 +1835,16 @@ agx_apple9_vir_add_abi_output(struct agx_apple9_vir_program *program,
    if (!program || value >= program->value_count ||
        phys_gpr >= AGX_APPLE9_GPR_COUNT)
       return false;
-   return agx_apple9_vir_append_live_out(program, value, phys_gpr, false);
+   struct agx_apple9_vir_instr *ret =
+      agx_apple9_vir_find_or_emit_abi_sink(program);
+   if (!ret)
+      return false;
+   if (!agx_apple9_vir_push_src(ret, a9_abi_src(value, phys_gpr))) {
+      program->oom = true;
+      return false;
+   }
+   agx_apple9_invalidate_uses(program);
+   return true;
 }
 
 uint32_t
@@ -1884,10 +1858,48 @@ agx_apple9_vir_emit_entry_reg(struct agx_apple9_vir_program *program,
 }
 
 bool
+agx_apple9_vir_emit_abi_return_srcs(struct agx_apple9_vir_program *program,
+                                    const struct a9_src *srcs, unsigned count)
+{
+   if (!program || count > UINT16_MAX || (count && !srcs))
+      return false;
+   struct agx_apple9_block *blk =
+      program->current_block ? program->current_block : program->last_block;
+   struct agx_apple9_vir_instr *ret =
+      blk ? agx_apple9_block_last_instr(blk) : NULL;
+   if (ret && ret->op == AGX_APPLE9_VIR_ABI_RETURN &&
+       ret->immediate == AGX_APPLE9_ABI_RETURN_KEEP_LIVE) {
+      ret->immediate = 0;
+   } else {
+      ret = a9_emit_raw(program, AGX_APPLE9_VIR_ABI_RETURN, 0, NULL, 0, 0);
+      if (!ret)
+         return false;
+   }
+   if (count > 0) {
+      if (ret->nr_srcs == 0) {
+         if (!agx_apple9_vir_alloc_srcs(ret, count)) {
+            program->oom = true;
+            return false;
+         }
+         for (unsigned i = 0; i < count; ++i)
+            *a9_src_ptr(ret, i) = srcs[i];
+      } else {
+         for (unsigned i = 0; i < count; ++i) {
+            if (!agx_apple9_vir_push_src(ret, srcs[i])) {
+               program->oom = true;
+               return false;
+            }
+         }
+      }
+      agx_apple9_invalidate_uses(program);
+   }
+   return true;
+}
+
+bool
 agx_apple9_vir_emit_abi_return(struct agx_apple9_vir_program *program)
 {
-   return agx_apple9_vir_emit_side_effect(program, AGX_APPLE9_VIR_ABI_RETURN,
-                                          NULL, 0, 0);
+   return agx_apple9_vir_emit_abi_return_srcs(program, NULL, 0);
 }
 
 unsigned
@@ -2171,11 +2183,6 @@ agx_apple9_validate_value_files(const struct agx_apple9_vir_program *program,
           (ins->dst.kind == A9_LOC_PUB ||
            (ins->dst.kind == A9_LOC_SSA && ins->dst.value < program->value_count &&
             BITSET_TEST(pub_ssa, ins->dst.value))))
-         goto invalid;
-   }
-   for (unsigned k = 0; k < program->live_out_count; ++k) {
-      if (program->live_out[k] < program->value_count &&
-          pub_ssa && BITSET_TEST(pub_ssa, program->live_out[k]))
          goto invalid;
    }
    free(pub_ssa);
@@ -2975,12 +2982,6 @@ agx_apple9_materialize_pending_result_before(
          uint32_t off = slot->value - pending;
          if (off < components)
             slot->value = materialized[off];
-      }
-   }
-   for (unsigned i = 0; i < program->live_out_count; ++i) {
-      for (unsigned c = 0; c < components; ++c) {
-         if (program->live_out[i] == pending + c)
-            program->live_out[i] = materialized[c];
       }
    }
 

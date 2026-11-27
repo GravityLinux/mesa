@@ -3119,11 +3119,11 @@ TEST(Apple9Vir, FirstHandoffRetainsGprForLaterReads)
    uint32_t ordinary = agx_apple9_vir_emit_entry_reg(&program, 2);
    uint32_t load = emit_auto_device_load(&program, 0, index);
    ASSERT_NE(load, AGX_APPLE9_VREG_INVALID);
-   ASSERT_TRUE(agx_apple9_vir_add_live_out(&program, index));
    uint32_t sources[] = {load, ordinary};
    agx_apple9_vir_emit(&program, AGX_APPLE9_VIR_FADD, sources, 2, 0);
    uint32_t result =
       agx_apple9_vir_emit(&program, AGX_APPLE9_VIR_FMUL, sources, 2, 0);
+   ASSERT_TRUE(agx_apple9_vir_add_live_out(&program, index));
    a9_test_set_output(&program, result);
 
    const char *reason = nullptr;
@@ -3178,7 +3178,7 @@ TEST(Apple9Vir, IntegerAddDirectlyConsumesSlot6)
    const char *reason = nullptr;
    ASSERT_TRUE(agx_apple9_assign_vir_scoreboard_slots(&program, &reason))
       << (reason ? reason : "");
-   ASSERT_EQ(program.instruction_count, 4u);
+   ASSERT_EQ(program.instruction_count, 5u);
    EXPECT_EQ(a9_test_instr(&program, 2)->producer_scoreboard_slot, 6u);
    EXPECT_EQ(a9_test_instr(&program, 3)->scoreboard_slot, 6u);
    EXPECT_EQ(a9_test_instr(&program, 3)->op, AGX_APPLE9_VIR_IADD);
@@ -3334,7 +3334,7 @@ TEST(Apple9Vir, ReturningAtomicUsesAdjacentNativeResultMaterializer)
    const char *reason = nullptr;
    ASSERT_TRUE(agx_apple9_assign_vir_scoreboard_slots(&program, &reason))
       << (reason ? reason : "");
-   ASSERT_EQ(program.instruction_count, 5u);
+   ASSERT_EQ(program.instruction_count, 6u);
    EXPECT_EQ(a9_test_instr(&program, 2)->producer_scoreboard_slot,
              AGX_APPLE9_SCOREBOARD_SLOT_6);
    EXPECT_EQ(a9_test_instr(&program, 3)->op,
@@ -3408,7 +3408,7 @@ TEST(Apple9Vir, ReturningAtomicReusesConsumedPendingInputSlot)
    const char *reason = nullptr;
    ASSERT_TRUE(agx_apple9_assign_vir_scoreboard_slots(&program, &reason))
       << (reason ? reason : "");
-   ASSERT_EQ(program.instruction_count, 5u);
+   ASSERT_EQ(program.instruction_count, 6u);
    EXPECT_EQ(a9_test_instr(&program, 1)->producer_scoreboard_slot,
              AGX_APPLE9_SCOREBOARD_SLOT_6);
    EXPECT_EQ(a9_test_instr(&program, 2)->scoreboard_slot,
@@ -10121,15 +10121,17 @@ TEST(Apple9Allocator, TexturePublicationsHaveIndependentStorageAndPendingLifetim
       agx_apple9_vir_program p;
       agx_apple9_vir_init(&p);
       uint32_t inputs[8];
-      for (unsigned i = 0; i < 8; ++i) {
+      for (unsigned i = 0; i < 8; ++i)
          inputs[i] = agx_apple9_vir_emit_entry_reg(&p, i);
-         ASSERT_TRUE(agx_apple9_vir_add_live_out(&p, inputs[i]));
-      }
       uint32_t coords0[] = {inputs[0], inputs[1]};
       uint32_t coords1[] = {inputs[3], inputs[4]};
       ASSERT_NE(agx_apple9_vir_emit_texture_sample(&p, coords0, inputs[2], 0, 0),
                 AGX_APPLE9_VREG_INVALID);
-      a9_test_set_output(&p, agx_apple9_vir_emit_texture_sample(&p, coords1, inputs[5], 1, 0));
+      uint32_t sample1 = agx_apple9_vir_emit_texture_sample(&p, coords1, inputs[5], 1, 0);
+      ASSERT_NE(sample1, AGX_APPLE9_VREG_INVALID);
+      for (unsigned i = 0; i < 8; ++i)
+         ASSERT_TRUE(agx_apple9_vir_add_live_out(&p, inputs[i]));
+      a9_test_set_output(&p, sample1);
       ASSERT_NE(a9_test_output(&p), AGX_APPLE9_VREG_INVALID);
       /* Move the second parameter definition ahead of the first sample.
        * Both publications must coexist until the first result handoff. */
@@ -11491,7 +11493,7 @@ TEST(Apple9Vir, EditingAllocatedIrInvalidatesDependencyFinalization)
 {
    agx_apple9_vir_program p;
    agx_apple9_vir_init(&p);
-   a9_test_set_output(&p, agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_IMM, nullptr, 0, 3));
+   agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_IMM, nullptr, 0, 3);
    auto *first = a9_test_instr(&p, 0);
    agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_IMM, nullptr, 0, 4);
    auto *second = a9_test_instr(&p, 1);

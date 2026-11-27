@@ -78,8 +78,8 @@ bool agx_apple9_vir_append_values(struct agx_apple9_vir_program *program,
 struct agx_apple9_vir_instr *
 agx_apple9_vir_append_instruction(struct agx_apple9_vir_program *program);
 
-bool agx_apple9_vir_append_live_out(struct agx_apple9_vir_program *program,
-                                    uint32_t value, uint8_t reg, bool dedup);
+struct agx_apple9_vir_instr *
+agx_apple9_vir_find_or_emit_abi_sink(struct agx_apple9_vir_program *program);
 
 #ifdef __cplusplus
 }

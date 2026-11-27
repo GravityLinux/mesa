@@ -107,7 +107,7 @@ apple9_is_buffer_atomic(nir_intrinsic_op op)
  * host-side scheduling state, not a distinct pointer encoding. */
 bool
 apple9_collect_buffer_map(nir_shader *nir, struct apple9_buffer_map *map,
-                          const char **reason)
+                          bool allow_abi_return, const char **reason)
 {
    nir_function_impl *impl = nir_shader_get_entrypoint(nir);
 
@@ -171,7 +171,7 @@ apple9_collect_buffer_map(nir_shader *nir, struct apple9_buffer_map *map,
    bool has_store = map->writes_global;
    for (unsigned i = 0; i < map->count; ++i)
       has_store |= map->resource[i].write;
-   if (!has_store && !map->force_abi_return && nir->info.stage == MESA_SHADER_COMPUTE) {
+   if (!has_store && !allow_abi_return && nir->info.stage == MESA_SHADER_COMPUTE) {
       *reason = agx_apple9_compute_without_effects;
       return false;
    }
@@ -259,7 +259,7 @@ apple9_atomic_op(nir_atomic_op op, enum agx_apple9_atomic_op *out)
 /* Resource count selects package layout, never shader semantics. */
 static bool
 apple9_find_buffer_dag(nir_shader *nir, const struct apple9_buffer_map *map,
-                       struct util_dynarray *loads,
+                       bool allow_abi_return, struct util_dynarray *loads,
                        struct util_dynarray *stores,
                        struct util_dynarray *atomics, const char **reason)
 {
@@ -460,7 +460,7 @@ apple9_find_buffer_dag(nir_shader *nir, const struct apple9_buffer_map *map,
       }
    }
 
-   if (!uniform_stores && !map->writes_global && !map->force_abi_return &&
+   if (!uniform_stores && !map->writes_global && !allow_abi_return &&
        stores->size == 0 && atomics->size == 0 &&
        nir->info.stage == MESA_SHADER_COMPUTE) {
       *reason = "Apple9 requires at least one SSBO side effect";
@@ -539,7 +539,7 @@ agx_apple9_dump_info(const struct agx_shader_info *info)
 static bool
 apple9_compile_dag_once(nir_shader *nir, struct agx_shader_part *out,
                         struct agx_apple9_compute_profile *profile,
-                        const struct agx_apple9_varying_layout *varyings,
+                        const struct apple9_stage_contract *contract,
                         const struct apple9_buffer_map *resources,
                         const struct agx_apple9_uniform_constants *constants,
                         bool preamble, bool hoist,
@@ -591,8 +591,9 @@ apple9_compile_dag_once(nir_shader *nir, struct agx_shader_part *out,
    struct util_dynarray atomics = UTIL_DYNARRAY_INIT;
    struct apple9_buffer_map resource_map = *resources;
 
-   if (!apple9_find_buffer_dag(nir, &resource_map, &loads, &stores, &atomics,
-                               reason)) {
+   if (!apple9_find_buffer_dag(nir, &resource_map,
+                               !preamble && contract && contract->force_abi_return,
+                               &loads, &stores, &atomics, reason)) {
       util_dynarray_fini(&loads);
       util_dynarray_fini(&stores);
       util_dynarray_fini(&atomics);
@@ -648,14 +649,18 @@ apple9_compile_dag_once(nir_shader *nir, struct agx_shader_part *out,
          }
       }
    }
+   const struct agx_apple9_varying_layout *varyings =
+      (!preamble && contract) ? contract->varyings : NULL;
+   const struct agx_apple9_mesh_key *mesh_key =
+      contract ? contract->mesh_key : NULL;
    struct apple9_dag_lower lower = {
       .share_exports = varying_exports > 128,
       .nir = nir,
       .perspective_root_reciprocal = AGX_APPLE9_VREG_INVALID,
-      .has_abi_return = !preamble && resources->force_abi_return,
-      .defer_zs_release = !preamble && resources->defer_zs_release,
-      .cf_base = preamble ? 0 : resources->cf_base,
-      .z_cf_index = preamble ? 0 : resources->z_cf_index,
+      .has_abi_return = !preamble && contract && contract->force_abi_return,
+      .defer_zs_release = !preamble && contract && contract->defer_zs_release,
+      .cf_base = (!preamble && contract) ? contract->cf_base : 0,
+      .z_cf_index = (!preamble && contract) ? contract->z_cf_index : 0,
       .texture_mask = texture_mask,
       .image_mask = image_mask,
       .sampler_mask = sampler_mask,
@@ -675,26 +680,23 @@ apple9_compile_dag_once(nir_shader *nir, struct agx_shader_part *out,
        * Native API task shaders are currently rejected. If accepted later,
        * mesh NumWorkGroups must read the task-launch counts here instead
        * of the direct draw grid. */
-      .groups_argument = resources->native_key &&
+      .groups_argument = mesh_key &&
                                (nir->info.stage == MESA_SHADER_MESH ||
                                 nir->info.stage == MESA_SHADER_TASK)
                             ? AGX_APPLE9_MESH_DRAW_UNIFORM / 2
                             : resources->descriptor_tables
                                  ? AGX_APPLE9_COMPUTE_GROUPS_ROOT : 0,
       .shared_root = UINT_MAX,
-      .preamble_base =
-         resources->descriptor_tables
-            ? MAX2(AGX_APPLE9_GRAPHICS_ROOT_WORDS, resources->native_root_words)
-            : agx_apple9_compute_preamble_base(resources->count),
+      .preamble_base = apple9_preamble_base(resources),
       .structured_cf = apple9_cf_list_has_control_flow(&impl->body),
    };
    if (nir->info.shared_size) {
       /* Native mesh shared offsets were rebased after the output planes;
        * native object shared offsets were rebased after the grid record. */
-      lower.shared_root = resources->native_key
+      lower.shared_root = mesh_key
          ? (nir->info.stage == MESA_SHADER_TASK
-               ? resources->native_key->grid_root
-               : resources->native_key->output_root)
+               ? mesh_key->grid_root
+               : mesh_key->output_root)
          : resources->descriptor_tables
               ? AGX_APPLE9_COMPUTE_SHARED_ARGUMENT
               : lower.argument_base + apple9_buffer_argument(
@@ -883,7 +885,7 @@ apple9_compile_dag_once(nir_shader *nir, struct agx_shader_part *out,
     * enclosing control flow). Releasing individual stores lets later
     * fragments overtake this one. */
    const enum apple9_tile_mode tile_mode =
-      preamble ? APPLE9_TILE_NORMAL : resources->tile_mode;
+      (!preamble && contract) ? contract->tile_mode : APPLE9_TILE_NORMAL;
    if (nir->info.stage == MESA_SHADER_FRAGMENT) {
       bool reads = false, writes = false, has_store_zs = false,
            has_image_write = false, has_test_coverage = false;
@@ -1003,7 +1005,9 @@ apple9_compile_dag_once(nir_shader *nir, struct agx_shader_part *out,
     * Include it in scheduling so every completion edge is visible pre-RA. */
    if (lower.has_abi_return) {
       lower.program.current_block = lower.program.last_block;
-      if (!agx_apple9_vir_emit_abi_return(&lower.program))
+      if (!agx_apple9_vir_emit_abi_return_srcs(
+             &lower.program, lower.abi_outputs.data,
+             util_dynarray_num_elements(&lower.abi_outputs, struct a9_src)))
          goto fail;
    } else if (lower.object_calls &&
               !agx_apple9_vir_emit_side_effect(&lower.program, AGX_APPLE9_VIR_HALT,
@@ -1429,6 +1433,7 @@ apple9_compile_dag_once(nir_shader *nir, struct agx_shader_part *out,
    free(lower.nir_blocks);
    free(lower.ssa_to_vreg);
    util_dynarray_fini(&lower.phi_edges);
+   util_dynarray_fini(&lower.abi_outputs);
    agx_apple9_vir_finish(&lower.program);
    util_dynarray_fini(&loads);
    util_dynarray_fini(&stores);
@@ -1444,6 +1449,7 @@ fail:
    free(lower.nir_blocks);
    free(lower.ssa_to_vreg);
    util_dynarray_fini(&lower.phi_edges);
+   util_dynarray_fini(&lower.abi_outputs);
    agx_apple9_vir_finish(&lower.program);
    util_dynarray_fini(&loads);
    util_dynarray_fini(&stores);
@@ -1454,15 +1460,16 @@ fail:
 
 bool
 apple9_compile_dag_body(nir_shader *nir, struct agx_shader_part *out,
-                       struct agx_apple9_compute_profile *profile,
-                       const struct agx_apple9_varying_layout *varyings,
-                       const struct apple9_buffer_map *resources,
-                       const struct agx_apple9_uniform_constants *constants,
-                       bool preamble, struct apple9_dag_cost *cost,
-                       const char **reason)
+                        struct agx_apple9_compute_profile *profile,
+                        const struct apple9_stage_contract *contract,
+                        const struct apple9_buffer_map *resources,
+                        const struct agx_apple9_uniform_constants *constants,
+                        bool preamble, struct apple9_dag_cost *cost,
+                        const char **reason)
 {
-   return apple9_compile_dag_once(nir, out, profile, varyings, resources,
-                                  constants, preamble, true, cost, reason);
+   return apple9_compile_dag_once(nir, out, profile, contract, resources,
+                                  constants, preamble, true,
+                                  cost, reason);
 }
 
 
@@ -1470,9 +1477,7 @@ bool
 apple9_compile_workgroup_body_ex(
    nir_shader *nir, struct agx_shader_part *out,
    struct agx_apple9_compute_profile *profile,
-   const struct agx_apple9_mesh_key *native_key,
-   const struct apple9_buffer_map *reserved_resources, bool allow_preamble,
-   const char **reason_out)
+   const struct apple9_stage_contract *contract, const char **reason_out)
 {
    /* Make every source-level continue an ordinary structured masked region
     * ending at the loop latch. This upstream NIR pass preserves SSA and leaves
@@ -1526,6 +1531,8 @@ apple9_compile_workgroup_body_ex(
    if (reason_out != NULL)
       *reason_out = NULL;
 
+   const struct agx_apple9_mesh_key *native_key =
+      contract ? contract->mesh_key : NULL;
    if (nir->info.stage != MESA_SHADER_COMPUTE &&
        !(native_key && (nir->info.stage == MESA_SHADER_TASK ||
                         nir->info.stage == MESA_SHADER_MESH))) {
@@ -1545,9 +1552,7 @@ apple9_compile_workgroup_body_ex(
       }
    }
 
-   if (apple9_compile_dag(
-          nir, out, profile, NULL,
-          native_key, reserved_resources, allow_preamble, &reason))
+   if (apple9_compile_dag(nir, out, profile, contract, &reason))
       return true;
 
 unsupported:
@@ -1565,8 +1570,12 @@ apple9_compile_workgroup_body(nir_shader *nir, struct agx_shader_part *out,
                               const struct agx_apple9_mesh_key *native_key,
                               const char **reason_out)
 {
-   return apple9_compile_workgroup_body_ex(nir, out, profile, native_key, NULL,
-                                           true, reason_out);
+   const struct apple9_stage_contract contract = {
+      .mesh_key = native_key,
+      .allow_preamble = true,
+   };
+   return apple9_compile_workgroup_body_ex(nir, out, profile, &contract,
+                                           reason_out);
 }
 
 bool

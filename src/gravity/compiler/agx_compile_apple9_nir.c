@@ -2755,3 +2755,34 @@ apple9_lower_subgroups(nir_shader *nir)
    nir_shader_intrinsics_pass(nir, apple9_lower_compute_subgroups,
                               nir_metadata_control_flow, NULL);
 }
+
+void
+apple9_nir_opt_loop(nir_shader *nir, bool unroll)
+{
+   bool progress;
+   do {
+      progress = apple9_opt_algebraic(nir);
+      progress |= nir_opt_constant_folding(nir);
+      progress |= nir_opt_copy_prop(nir);
+      progress |= nir_opt_remove_phis(nir);
+      progress |= nir_opt_undef(nir);
+      if (unroll)
+         progress |= nir_opt_loop_unroll(nir);
+      progress |= nir_opt_dead_cf(nir);
+      progress |= nir_opt_dce(nir);
+      progress |= nir_opt_cse(nir);
+   } while (progress);
+}
+
+void
+apple9_nir_lower_math_tail(nir_shader *nir)
+{
+   apple9_lower_idiv(nir);
+   apple9_opt_algebraic(nir);
+   agx_nir_opt_apple9_bounds(nir);
+   agx_nir_lower_apple9_math(nir);
+   nir_lower_alu_to_scalar(nir, NULL, NULL);
+   nir_opt_constant_folding(nir);
+   nir_opt_copy_prop(nir);
+   nir_opt_dce(nir);
+}

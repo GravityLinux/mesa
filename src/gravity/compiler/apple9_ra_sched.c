@@ -1634,11 +1634,6 @@ apple9_ra_remat_cross_block(struct agx_apple9_vir_program *p,
    memset(use_head, 0xff, vcount * sizeof(uint32_t));
    memset(use_tail, 0xff, vcount * sizeof(uint32_t));
 
-   for (unsigned k = 0; k < p->live_out_count; ++k) {
-      if (p->live_out[k] < vcount)
-         BITSET_SET(disqualify, p->live_out[k]);
-   }
-
    bool has_store_uniform = false;
    for (struct agx_apple9_block *blk = p->blocks; blk; blk = blk->next) {
       if (!blk->cfg_active)

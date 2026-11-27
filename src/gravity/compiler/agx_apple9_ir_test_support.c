@@ -79,7 +79,7 @@ agx_apple9_vir_key(const struct agx_apple9_vir_program *program,
    const uint32_t header[] = {
       program->instruction_count, program->num_cfg_blocks, program->value_count,
       program->fragment_shader,
-      program->dependencies_finalized, program->live_out_count,
+      program->dependencies_finalized,
       program->publication_count, program->peak_live_gprs,
       program->max_phys_gpr, program->private_size, program->scratch_size,
       program->spill_slots,
@@ -87,12 +87,6 @@ agx_apple9_vir_key(const struct agx_apple9_vir_program *program,
    util_dynarray_append_array(key, uint8_t, header, sizeof(header));
    util_dynarray_append_array(key, uint8_t, program->reserved_gprs,
                               sizeof(program->reserved_gprs));
-   if (program->live_out_count) {
-      util_dynarray_append_array(key, uint8_t, program->live_out,
-                                 program->live_out_count * sizeof(*program->live_out));
-      util_dynarray_append_array(key, uint8_t, program->live_out_reg,
-                                 program->live_out_count);
-   }
 
    struct hash_table *block_ids = _mesa_pointer_hash_table_create(NULL);
    struct hash_table *block_starts = _mesa_pointer_hash_table_create(NULL);
@@ -735,8 +729,11 @@ agx_apple9_validate_vir_allocation(const struct agx_apple9_vir_program *program,
             valid &= instruction->nr_srcs == 0 && instruction->immediate != 0 &&
                      instruction->immediate <= BITFIELD_MASK(6);
             break;
-         case AGX_APPLE9_VIR_HALT:
          case AGX_APPLE9_VIR_ABI_RETURN:
+            valid &= instruction->immediate == 0 ||
+                     instruction->immediate == AGX_APPLE9_ABI_RETURN_KEEP_LIVE;
+            break;
+         case AGX_APPLE9_VIR_HALT:
          case AGX_APPLE9_VIR_OBJECT_CALL:
          case AGX_APPLE9_VIR_OBJECT_RETURN:
          case AGX_APPLE9_VIR_OBJECT_RESUME:
@@ -1153,11 +1150,6 @@ apple9_producer_is_materialized(const struct agx_apple9_vir_program *program,
    if (!a9_dst_valid(producer->dst) || components == 0 || components > 5)
       return false;
    const uint32_t base = producer->dst.value;
-   for (unsigned l = 0; l < program->live_out_count; ++l) {
-      if (program->live_out[l] >= base &&
-          program->live_out[l] - base < components)
-         return false;
-   }
    const struct agx_apple9_vir_instr *first = NULL;
    for (const struct agx_apple9_vir_instr *ins =
            agx_apple9_instr_next_global(producer);
@@ -1236,14 +1228,7 @@ apple9_materialize_unsupported_loads(struct agx_apple9_vir_program *program,
             continue;
          }
 
-         const unsigned components = agx_apple9_vir_dest_components(producer);
-         bool live_out = false;
-         for (unsigned l = 0; l < program->live_out_count; ++l)
-            live_out |= a9_dst_valid(producer->dst) &&
-                        program->live_out[l] >= producer->dst.value &&
-                        program->live_out[l] - producer->dst.value < components;
-
-         if (!handoff && !live_out) {
+         if (!handoff) {
             agx_apple9_vir_remove(program, producer);
             continue;
          }
@@ -1870,7 +1855,21 @@ agx_apple9_vir_add_live_out(struct agx_apple9_vir_program *program,
 {
    if (!program || value >= program->value_count)
       return false;
-   return agx_apple9_vir_append_live_out(program, value, AGX_APPLE9_PHYS_INVALID, true);
+   struct agx_apple9_vir_instr *ret =
+      agx_apple9_vir_find_or_emit_abi_sink(program);
+   if (!ret)
+      return false;
+   for (unsigned s = 0; s < ret->nr_srcs; ++s) {
+      struct a9_src src = a9_src_at(ret, s);
+      if (a9_src_is_ssa(src) && src.value == value && src.abi_reg == 0)
+         return true;
+   }
+   if (!agx_apple9_vir_push_src(ret, a9_ssa(value))) {
+      program->oom = true;
+      return false;
+   }
+   agx_apple9_invalidate_uses(program);
+   return true;
 }
 
 void

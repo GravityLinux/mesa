@@ -909,8 +909,6 @@ fold_saturate(struct agx_apple9_vir_program *p, const uint32_t *replacement)
          }
       }
    }
-   for (unsigned i = 0; i < p->live_out_count; ++i)
-      ++uses[p->live_out[i]];
 
    bool ok = true;
    agx_apple9_foreach_instr_global(p, _b, I) {
@@ -1009,8 +1007,6 @@ fold_uniform_stores(struct agx_apple9_vir_program *p)
             unsigned v = alu->dst.value + c;
             const struct agx_apple9_use *use = agx_apple9_uses(p, v);
             sole &= use && !use->next && use->instruction == (c ? high : store);
-            for (unsigned l = 0; l < p->live_out_count; ++l)
-               sole &= p->live_out[l] != v;
          }
          if (!sole)
             continue;
@@ -1164,17 +1160,12 @@ fold_half_sources(struct agx_apple9_vir_program *p,
    uint32_t *use_head = malloc(vcount * sizeof(*use_head));
    uint32_t *use_tail = malloc(vcount * sizeof(*use_tail));
    struct half_use_node *nodes = malloc(total_uses * sizeof(*nodes));
-   bool *is_live_out = calloc(vcount, sizeof(*is_live_out));
-   bool ok = defs && use_head && use_tail && nodes && is_live_out;
+   bool ok = defs && use_head && use_tail && nodes;
    if (!ok)
       goto cleanup;
 
    memset(use_head, 0xff, vcount * sizeof(*use_head));
    memset(use_tail, 0xff, vcount * sizeof(*use_tail));
-   for (unsigned l = 0; l < p->live_out_count; ++l) {
-      if (p->live_out[l] < vcount)
-         is_live_out[p->live_out[l]] = true;
-   }
 
    unsigned next_node = 0;
    agx_apple9_foreach_instr_global(p, _b, I) {
@@ -1210,7 +1201,7 @@ fold_half_sources(struct agx_apple9_vir_program *p,
       if (!a9_dst_is_ssa(D->dst) || D->dst.value >= vcount ||
           !half_extract(defs, vcount, constants, D, &x, &hi, &sext))
          continue;
-      if (is_live_out[D->dst.value] || use_head[D->dst.value] == UINT32_MAX)
+      if (use_head[D->dst.value] == UINT32_MAX)
          continue;
       const bool fp16 = D->op == AGX_APPLE9_VIR_UNPACK_HALF;
       bool all = true;
@@ -1294,7 +1285,6 @@ fold_half_sources(struct agx_apple9_vir_program *p,
       agx_apple9_invalidate_uses(p);
 
 cleanup:
-   free(is_live_out);
    free(nodes);
    free(use_tail);
    free(use_head);
@@ -1437,6 +1427,7 @@ agx_apple9_optimize_vir_with_constants(
          src.kill = 0;
          src.retain = 0;
          src._pad0 = 0;
+         src.abi_reg = 0;
          src._pad1 = 0;
          key->srcs[s] = src;
       }
@@ -1462,8 +1453,6 @@ agx_apple9_optimize_vir_with_constants(
             sp->value = resolve(replacement, sp->value);
       }
    }
-   for (unsigned i = 0; i < p->live_out_count; ++i)
-      p->live_out[i] = resolve(replacement, p->live_out[i]);
    success = fold_saturate(p, replacement) &&
              (!uniform_writes || fold_uniform_stores(p)) &&
              fold_half_sources(p, constants);

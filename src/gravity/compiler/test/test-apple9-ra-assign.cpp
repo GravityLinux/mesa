@@ -248,8 +248,8 @@ TEST_F(Apple9RaAssignTest, StraightLineReuseKilledAndEmit)
    uint32_t c = emit_iadd(a, b);
    uint32_t d = emit_imm(7);
    uint32_t e = emit_iadd(c, d);
-   a9_test_set_output(&p, e);
-   emit_halt();
+   ASSERT_TRUE(agx_apple9_vir_add_abi_output(&p, e, 0));
+   ASSERT_TRUE(agx_apple9_vir_emit_abi_return(&p));
 
    cfg_init(&p, {b0});
 
@@ -266,7 +266,7 @@ TEST_F(Apple9RaAssignTest, StraightLineReuseKilledAndEmit)
 
    PhysVirSim sim;
    sim.exec_block(p.blocks);
-   EXPECT_EQ(sim.gpr[a9_test_output(&p)], 42u);
+   EXPECT_EQ(sim.gpr[0], 42u);
 
    EXPECT_GT(verify_binary_emission(&p), 0u);
 }
@@ -300,8 +300,8 @@ TEST_F(Apple9RaAssignTest, DiamondCfgPhiCanonicalizeAndSimulate)
    *a9_src_ptr(phi, 1) = a9_ssa(v_right);
    uint32_t phi_v = phi->dst.value;
    uint32_t out_v = emit_iadd(phi_v, base);
-   a9_test_set_output(&p, out_v);
-   emit_halt();
+   ASSERT_TRUE(agx_apple9_vir_add_abi_output(&p, out_v, 0));
+   ASSERT_TRUE(agx_apple9_vir_emit_abi_return(&p));
 
    cfg_init(&p, {entry, left, right, merge});
    cfg_edge(entry, left);
@@ -326,14 +326,14 @@ TEST_F(Apple9RaAssignTest, DiamondCfgPhiCanonicalizeAndSimulate)
       sim.exec_block(pb_entry);
       sim.exec_block(pb_left);
       sim.exec_block(pb_merge);
-      EXPECT_EQ(sim.gpr[a9_test_output(&p)], 211u);
+      EXPECT_EQ(sim.gpr[0], 211u);
    }
    {
       PhysVirSim sim;
       sim.exec_block(pb_entry);
       sim.exec_block(pb_right);
       sim.exec_block(pb_merge);
-      EXPECT_EQ(sim.gpr[a9_test_output(&p)], 222u);
+      EXPECT_EQ(sim.gpr[0], 222u);
    }
 
    EXPECT_GT(verify_binary_emission(&p), 0u);
@@ -380,8 +380,8 @@ TEST_F(Apple9RaAssignTest, NestedLoopsPhiWebCoalescing)
    uint32_t combined = emit_iadd(next_outer, acc_inner);
 
    agx_apple9_block_begin(&p, exit_blk);
-   a9_test_set_output(&p, acc_outer);
-   emit_halt();
+   ASSERT_TRUE(agx_apple9_vir_add_abi_output(&p, acc_outer, 0));
+   ASSERT_TRUE(agx_apple9_vir_emit_abi_return(&p));
 
    /* Wire canonical phi operands: pred 0 = entry/outer, pred 1 = latch/body. */
    auto *phi_outer = agx_apple9_block_first_instr(outer_hdr);
@@ -422,7 +422,7 @@ TEST_F(Apple9RaAssignTest, NestedLoopsPhiWebCoalescing)
    }
    sim.exec_block(pb_ohdr);
    sim.exec_block(pb_exit);
-   EXPECT_EQ(sim.gpr[a9_test_output(&p)], ref_outer);
+   EXPECT_EQ(sim.gpr[0], ref_outer);
 
    EXPECT_GT(verify_binary_emission(&p), 0u);
 }
@@ -495,8 +495,8 @@ TEST_F(Apple9RaAssignTest, WidePhiOverTenPredecessors)
    for (unsigned i = 0; i < kNumArms; ++i)
       *a9_src_ptr(phi, i) = a9_ssa(arm_vals[i]);
 
-   a9_test_set_output(&p, emit_iadd(phi_v, seed));
-   emit_halt();
+   ASSERT_TRUE(agx_apple9_vir_add_abi_output(&p, emit_iadd(phi_v, seed), 0));
+   ASSERT_TRUE(agx_apple9_vir_emit_abi_return(&p));
 
    auto opts = validated_opts();
    apple9_ra_assign_result res = {};
@@ -516,7 +516,7 @@ TEST_F(Apple9RaAssignTest, WidePhiOverTenPredecessors)
       sim.exec_block(pblocks[0]);
       sim.exec_block(pblocks[first_arm_idx + arm]);
       sim.exec_block(pblocks.back());
-      EXPECT_EQ(sim.gpr[a9_test_output(&p)], 2000u + arm + 1u);
+      EXPECT_EQ(sim.gpr[0], 2000u + arm + 1u);
    }
 
    EXPECT_GT(verify_binary_emission(&p), 0u);
@@ -575,8 +575,8 @@ TEST_F(Apple9RaAssignTest, PhiSwapCyclesRotationInLoop)
    agx_apple9_block_begin(&p, exit_blk);
    uint32_t t1 = emit_iadd(pa, px);
    uint32_t t2 = emit_isub(pb, pc);
-   a9_test_set_output(&p, emit_iadd(t1, t2));
-   emit_halt();
+   ASSERT_TRUE(agx_apple9_vir_add_abi_output(&p, emit_iadd(t1, t2), 0));
+   ASSERT_TRUE(agx_apple9_vir_emit_abi_return(&p));
 
    /* Constrain to exactly 5 GPRs so 0 free temp GPRs exist during the cycles,
     * forcing VIR_SWAP -> 3x IXOR lowering! */
@@ -610,7 +610,7 @@ TEST_F(Apple9RaAssignTest, PhiSwapCyclesRotationInLoop)
    sim.exec_block(pb_body);
    sim.exec_block(pb_hdr);
    sim.exec_block(pb_exit);
-   EXPECT_EQ(sim.gpr[a9_test_output(&p)], 240u);
+   EXPECT_EQ(sim.gpr[0], 240u);
 
    EXPECT_GT(verify_binary_emission(&p), 0u);
 }
@@ -2896,11 +2896,6 @@ TEST_F(Apple9RaAssignTest, Commit4ReclaimsR0AndMultiCompReuseAndRealPcopyLiveGpr
    /* Real live_gprs finds a free temp GPR (e.g. r2) -> 3-move cycle break, 0 IXORs. */
    EXPECT_GE(mov_count, 3u);
    EXPECT_EQ(ixor_count, 0u);
-   ASSERT_EQ(p.live_out_count, 2u);
-   EXPECT_EQ(p.live_out[0], 0u);
-   EXPECT_EQ(p.live_out[1], 1u);
-   EXPECT_EQ(p.live_out_reg[0], 0u);
-   EXPECT_EQ(p.live_out_reg[1], 1u);
    PhysVirSim sim;
    sim.gpr[0] = 200u;
    sim.gpr[1] = 100u;
@@ -3021,4 +3016,150 @@ TEST_F(Apple9RaAssignTest, SpilledPhiScratchCycleAtRegisterBound)
       << (res.error ? res.error : "");
    EXPECT_TRUE(res.has_spills);
    EXPECT_EQ(res.reserved_gprs, 2u);
+}
+
+TEST_F(Apple9RaAssignTest, ScoreboardAtomicResultAcrossBlockBoundary)
+{
+   /* A returning DEVICE_ATOMIC at the end of a fall-through block followed by
+    * its DEVICE_ATOMIC_RESULT at the start of the next block must inherit the
+    * atomic's scoreboard slot rather than seeing a reset last_emitted. */
+   auto *b0 = agx_apple9_block_create(&p);
+   auto *b1 = agx_apple9_block_create(&p);
+   agx_apple9_block_begin(&p, b0);
+
+   struct agx_apple9_vir_instr atomic = {};
+   atomic.op = AGX_APPLE9_VIR_DEVICE_ATOMIC;
+   atomic.dst = a9_dst_gpr(2, 1);
+   atomic.srcs[0] = a9_gpr(0);
+   atomic.srcs[1] = a9_gpr(1);
+   atomic.nr_srcs = 2;
+   atomic.immediate = 0;
+   atomic.u.mem.components = 1;
+   atomic.u.mem.atomic_op = AGX_APPLE9_ATOMIC_ADD;
+   atomic.producer_scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_AUTO;
+   ASSERT_NE(agx_apple9_vir_append_to_block(&p, b0, &atomic), nullptr);
+
+   agx_apple9_block_begin(&p, b1);
+   struct agx_apple9_vir_instr result = {};
+   result.op = AGX_APPLE9_VIR_DEVICE_ATOMIC_RESULT;
+   result.dst = a9_dst_none();
+   result.srcs[0] = a9_gpr(2);
+   result.nr_srcs = 1;
+   result.producer_scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_AUTO;
+   ASSERT_NE(agx_apple9_vir_append_to_block(&p, b1, &result), nullptr);
+
+   struct agx_apple9_vir_instr use = {};
+   use.op = AGX_APPLE9_VIR_IADD;
+   use.dst = a9_dst_gpr(3, 1);
+   use.srcs[0] = a9_gpr(2);
+   use.srcs[1] = a9_gpr(1);
+   use.nr_srcs = 2;
+   ASSERT_NE(agx_apple9_vir_append_to_block(&p, b1, &use), nullptr);
+
+   const char *reason = nullptr;
+   ASSERT_TRUE(agx_apple9_schedule_physical(&p, &reason)) << (reason ?: "");
+   auto *a_ins = agx_apple9_block_last_instr(b0);
+   auto *r_ins = agx_apple9_block_first_instr(b1);
+   ASSERT_NE(a_ins, nullptr);
+   ASSERT_NE(r_ins, nullptr);
+   EXPECT_EQ(a_ins->op, AGX_APPLE9_VIR_DEVICE_ATOMIC);
+   EXPECT_EQ(r_ins->op, AGX_APPLE9_VIR_DEVICE_ATOMIC_RESULT);
+   EXPECT_NE(a_ins->producer_scoreboard_slot, AGX_APPLE9_SCOREBOARD_SLOT_NONE);
+   EXPECT_EQ(r_ins->producer_scoreboard_slot, a_ins->producer_scoreboard_slot);
+}
+
+TEST_F(Apple9RaAssignTest, AbiReturnAttachesToCurrentNonTailBlock)
+{
+   /* Emitting VIR_ABI_RETURN / ABI outputs while current_block is an earlier
+    * non-tail block must attach sources to the return in current_block, never
+    * to the trailing instruction of program->last_block. */
+   auto *b0 = agx_apple9_block_create(&p);
+   auto *b1 = agx_apple9_block_create(&p);
+
+   agx_apple9_block_begin(&p, b0);
+   uint32_t v0 = emit_imm(77u);
+
+   agx_apple9_block_begin(&p, b1);
+   uint32_t v1 = emit_imm(88u);
+   ASSERT_TRUE(agx_apple9_vir_add_abi_output(&p, v1, 9));
+   ASSERT_TRUE(agx_apple9_vir_emit_abi_return(&p));
+   auto *b1_ret = agx_apple9_block_last_instr(b1);
+   ASSERT_NE(b1_ret, nullptr);
+   ASSERT_EQ(b1_ret->nr_srcs, 1u);
+
+   /* Select the earlier block b0 and emit a return with an export to r8. */
+   p.current_block = b0;
+   struct a9_src s0 = a9_abi_src(v0, 8);
+   ASSERT_TRUE(agx_apple9_vir_emit_abi_return_srcs(&p, &s0, 1));
+   auto *b0_ret = agx_apple9_block_last_instr(b0);
+   ASSERT_NE(b0_ret, nullptr);
+   EXPECT_EQ(b0_ret->op, AGX_APPLE9_VIR_ABI_RETURN);
+   EXPECT_EQ(b0_ret->immediate, 0u);
+   ASSERT_EQ(b0_ret->nr_srcs, 1u);
+   EXPECT_EQ(a9_src_at(b0_ret, 0).value, v0);
+   EXPECT_EQ(a9_src_at(b0_ret, 0).abi_reg, 9u);
+
+   /* b1's return must remain completely untouched. */
+   ASSERT_EQ(b1_ret->nr_srcs, 1u);
+   EXPECT_EQ(a9_src_at(b1_ret, 0).value, v1);
+   EXPECT_EQ(a9_src_at(b1_ret, 0).abi_reg, 10u);
+
+   /* Also verify add_abi_output on a non-tail block attaches to b0, not b1. */
+   ASSERT_TRUE(agx_apple9_vir_add_abi_output(&p, v0, 10));
+   EXPECT_EQ(b0_ret->nr_srcs, 2u);
+   EXPECT_EQ(b1_ret->nr_srcs, 1u);
+}
+
+TEST_F(Apple9RaAssignTest, Wide64AbiReturnDuplicateSourcesAndForcedSpill)
+{
+   /* Exercise variable-arity VIR_ABI_RETURN with 64 ABI outputs (> 4 inline
+    * and > 10 AGX_APPLE9_MAX_VIR_SRCS), including duplicate SSA values
+    * exported to multiple ABI registers, a copy cycle, and forced spilling. */
+   auto *b0 = agx_apple9_block_create(&p);
+   agx_apple9_block_begin(&p, b0);
+
+   uint32_t vals[32];
+   for (unsigned i = 0; i < 32; ++i)
+      vals[i] = agx_apple9_vir_emit_entry_reg(&p, AGX_APPLE9_ABI_REG_BASE + i);
+
+   /* Export 64 ABI outputs (r8..r71): first 32 rotated by +1 (cycle), next 32
+    * duplicate the same SSA values into r40..r71. */
+   for (unsigned i = 0; i < 32; ++i) {
+      ASSERT_TRUE(agx_apple9_vir_add_abi_output(
+         &p, vals[(i + 1) % 32], AGX_APPLE9_ABI_REG_BASE + i));
+   }
+   for (unsigned i = 0; i < 32; ++i) {
+      ASSERT_TRUE(agx_apple9_vir_add_abi_output(
+         &p, vals[i], AGX_APPLE9_ABI_REG_BASE + 32 + i));
+   }
+   ASSERT_TRUE(agx_apple9_vir_emit_abi_return(&p));
+   cfg_init(&p, {b0});
+
+   auto opts = validated_opts();
+   opts.force_spill = true;
+   opts.skip_schedule = true;
+   apple9_ra_assign_result res = {};
+   ASSERT_TRUE(apple9_ra_allocate_native(&p, &opts, &res))
+      << (res.error ? res.error : "");
+
+   /* Exactly one physical VIR_ABI_RETURN must remain with 0 sources. */
+   unsigned ret_count = 0;
+   agx_apple9_foreach_instr_global(&p, _b, ins) {
+      if (ins->op == AGX_APPLE9_VIR_ABI_RETURN) {
+         ret_count++;
+         EXPECT_EQ(ins->nr_srcs, 0u);
+         EXPECT_EQ(ins->immediate, 0u);
+      }
+   }
+   EXPECT_EQ(ret_count, 1u);
+
+   PhysVirSim sim;
+   for (unsigned i = 0; i < 32; ++i)
+      sim.gpr[AGX_APPLE9_ABI_REG_BASE + i] = 1000u + i;
+   sim.exec_block(p.blocks);
+   for (unsigned i = 0; i < 32; ++i) {
+      EXPECT_EQ(sim.gpr[AGX_APPLE9_ABI_REG_BASE + i], 1000u + ((i + 1) % 32));
+      EXPECT_EQ(sim.gpr[AGX_APPLE9_ABI_REG_BASE + 32 + i], 1000u + i);
+   }
+   EXPECT_GT(verify_binary_emission(&p), 0u);
 }

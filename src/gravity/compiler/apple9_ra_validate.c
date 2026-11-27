@@ -457,7 +457,8 @@ apple9_ra_validate_ssa(const struct agx_apple9_vir_program *program,
             seen_non_phi = true;
          }
 
-         if (ins->op != AGX_APPLE9_VIR_PHI) {
+         if (ins->op != AGX_APPLE9_VIR_PHI &&
+             ins->op != AGX_APPLE9_VIR_ABI_RETURN) {
             if (ins->nr_srcs > AGX_APPLE9_MAX_VIR_SRCS) {
                set_err(err, b->index, pos,
                        "instruction has nr_srcs=%u > max %u", ins->nr_srcs,
@@ -990,14 +991,6 @@ step_block_regfile(const struct agx_apple9_vir_program *program,
                BITSET_CLEAR(live_scratch, v);
          }
 
-         if (ins->op == AGX_APPLE9_VIR_ABI_RETURN) {
-            for (unsigned k = 0; k < program->live_out_count; ++k) {
-               uint32_t v = program->live_out[k];
-               if (v < program->value_count && !is_pub_ssa(program, pub_ssa, v))
-                  BITSET_SET(live_scratch, v);
-            }
-         }
-
          if (ins->op == AGX_APPLE9_VIR_SPLIT) {
             for (unsigned c = 0; c < comps; ++c) {
                if (ins->dst.dead_mask & (1u << c))
@@ -1212,28 +1205,6 @@ step_block_regfile(const struct agx_apple9_vir_program *program,
                           : actual.state == SLOT_CONST ? "const"
                                                        : "undef",
                           actual.value);
-                  goto out;
-               }
-            }
-         }
-
-         if (ins->op == AGX_APPLE9_VIR_ABI_RETURN) {
-            for (unsigned k = 0; k < program->live_out_count; ++k) {
-               uint32_t v = program->live_out[k];
-               if (is_pub_ssa(program, pub_ssa, v))
-                  continue;
-               struct apple9_ra_loc loc;
-               if (!get_val_loc(program, assign, mem_slots, v, &loc)) {
-                  set_err(err, b->index, pos,
-                          "ABI_RETURN live_out[%u] v%u has invalid assignment",
-                          k, v);
-                  goto out;
-               }
-               struct reg_slot actual = *file_slot(cur, loc);
-               if (actual.state != SLOT_SSA || actual.value != v) {
-                  set_err(err, b->index, pos,
-                          "clobbered ABI_RETURN live_out[%u] v%u in %c%u", k, v,
-                          loc.kind == APPLE9_RA_LOC_MEM ? 'm' : 'r', loc.value);
                   goto out;
                }
             }
@@ -1516,40 +1487,6 @@ apple9_ra_validate_post_ra(const struct agx_apple9_vir_program *program,
                               &live_out[(size_t)bi * live_words], live_words,
                               live_scratch, err))
          goto fail;
-
-      /* Verify non-ABI-return live_out[] values are intact in their assigned
-       * slots at logical exits. */
-      if (!b->cfg_succs[0] && !b->cfg_succs[1]) {
-         bool has_abi_ret = false;
-         for (struct agx_apple9_vir_instr *ins = agx_apple9_block_first_instr(b);
-              ins; ins = agx_apple9_instr_next(ins)) {
-            if (ins->op == AGX_APPLE9_VIR_ABI_RETURN) {
-               has_abi_ret = true;
-               break;
-            }
-         }
-         for (unsigned k = 0; k < program->live_out_count; ++k) {
-            if (has_abi_ret &&
-                program->live_out_reg[k] != AGX_APPLE9_PHYS_INVALID)
-               continue;
-            uint32_t v = program->live_out[k];
-            if (v >= program->value_count || is_pub_ssa(program, pub_ssa, v))
-               continue;
-            struct apple9_ra_loc loc;
-            if (!get_val_loc(program, assign, mem_slots, v, &loc)) {
-               set_err(err, b->index, UINT_MAX,
-                       "exit live_out[%u] v%u has invalid assignment", k, v);
-               goto fail;
-            }
-            struct reg_slot actual = *file_slot(cur, loc);
-            if (actual.state != SLOT_SSA || actual.value != v) {
-               set_err(err, b->index, UINT_MAX,
-                       "clobbered exit live_out[%u] v%u in %c%u", k, v,
-                       loc.kind == APPLE9_RA_LOC_MEM ? 'm' : 'r', loc.value);
-               goto fail;
-            }
-         }
-      }
 
       /* Validate outgoing CFG edges against successors' VIR_PHI sources. */
       for (unsigned s = 0; s < 2; ++s) {

@@ -174,6 +174,7 @@ eval_straight_line(const agx_apple9_vir_program *p,
             write_val(I->dst.value, read_val(I->srcs[0].value));
             break;
          case AGX_APPLE9_VIR_HALT:
+         case AGX_APPLE9_VIR_ABI_RETURN:
             break;
          default:
             ADD_FAILURE() << "Unhandled op in evaluator: " << I->op;
@@ -995,6 +996,8 @@ TEST(Apple9RaSpill, DiamondAndLoopSemanticExecution)
             break;
          case AGX_APPLE9_VIR_MOV:
             write_val(I->dst.value, read_val(I->srcs[0].value));
+            break;
+         case AGX_APPLE9_VIR_ABI_RETURN:
             break;
          default:
             ADD_FAILURE() << "Unexpected op " << I->op;

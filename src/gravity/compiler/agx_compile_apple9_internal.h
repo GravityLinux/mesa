@@ -114,6 +114,7 @@ struct apple9_dag_lower {
    bool object_calls;
    bool object_region;
    bool has_abi_return;
+   struct util_dynarray abi_outputs;
    uint32_t entry_vreg[AGX_APPLE9_GPR_COUNT];
    /* Top-level perspective 1/w reciprocal, reusable across all dominated blocks. */
    uint32_t perspective_root_reciprocal;

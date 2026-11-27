@@ -293,7 +293,7 @@ TEST(Apple9RaDce, PreservesSideEffectsAtomicsVolatileAndControlFlow)
    EXPECT_TRUE(block_contains(b0, atom_rec));
    EXPECT_TRUE(block_contains(b0, barrier));
    EXPECT_TRUE(block_contains(b0, halt));
-   EXPECT_EQ(p.instruction_count, 8u); /* idx, data, vload, atom, atom_rec, barrier, out_val, halt */
+   EXPECT_EQ(p.instruction_count, 9u); /* idx, data, vload, atom, atom_rec, barrier, out_val, abi_sink, halt */
 
    agx_apple9_vir_finish(&p);
 }
@@ -1003,11 +1003,9 @@ TEST(Apple9RaPressureSchedule, LatencySlackDoesNotExceedR0R15BankCeiling)
     * 18-GPR occupancy tier); overlapping both loads would require 17 GPRs.
     * The scheduler must NOT overlap them past the 16-GPR tier ceiling. */
    uint32_t idx = agx_apple9_vir_emit_entry_reg(&p, 0);
-   ASSERT_TRUE(agx_apple9_vir_add_live_out(&p, idx));
-   for (unsigned i = 0; i < 14; ++i) {
-      uint32_t v = agx_apple9_vir_emit_entry_reg(&p, i + 1);
-      ASSERT_TRUE(agx_apple9_vir_add_live_out(&p, v));
-   }
+   std::vector<uint32_t> keep = {idx};
+   for (unsigned i = 0; i < 14; ++i)
+      keep.push_back(agx_apple9_vir_emit_entry_reg(&p, i + 1));
 
    uint32_t l0 = emit_dev_load(&p, 0, idx, 1);
    agx_apple9_vir_instr *l0_ins = agx_apple9_last_instr(&p);
@@ -1020,6 +1018,8 @@ TEST(Apple9RaPressureSchedule, LatencySlackDoesNotExceedR0R15BankCeiling)
    ASSERT_TRUE(agx_apple9_vir_emit_side_effect(
       &p, AGX_APPLE9_VIR_TILE_STORE, &l1, 1, 0));
    agx_apple9_vir_instr *u1_ins = agx_apple9_last_instr(&p);
+   for (uint32_t v : keep)
+      ASSERT_TRUE(agx_apple9_vir_add_live_out(&p, v));
 
    apple9_ra_sched_options opts = {
       .latency = true,
@@ -1100,11 +1100,8 @@ TEST(Apple9RaPressureSchedule, AutoTierSlackCompressesSub45TierEvenWithCallerSla
     * auto_tier_slack must compress the block into the higher real G16G tier. */
    uint32_t base = agx_apple9_vir_emit_entry_reg(&p, 0);
    std::vector<uint32_t> keep;
-   for (unsigned i = 0; i < 36; ++i) {
-      uint32_t v = agx_apple9_vir_emit_entry_reg(&p, i + 1);
-      keep.push_back(v);
-      ASSERT_TRUE(agx_apple9_vir_add_live_out(&p, v));
-   }
+   for (unsigned i = 0; i < 36; ++i)
+      keep.push_back(agx_apple9_vir_emit_entry_reg(&p, i + 1));
 
    std::vector<uint32_t> loads;
    for (unsigned i = 0; i < 12; ++i)
@@ -1114,6 +1111,8 @@ TEST(Apple9RaPressureSchedule, AutoTierSlackCompressesSub45TierEvenWithCallerSla
    for (unsigned i = 1; i < 12; ++i)
       acc = emit_iadd(&p, acc, loads[i]);
    ASSERT_TRUE(emit_dev_store(&p, 0, base, acc));
+   for (uint32_t v : keep)
+      ASSERT_TRUE(agx_apple9_vir_add_live_out(&p, v));
 
    apple9_ra_liveness_info before;
    ASSERT_TRUE(apple9_ra_liveness(&p, &before));
@@ -1145,11 +1144,8 @@ TEST(Apple9RaPressureSchedule, AutoTierSlackPreservesOverlapInFlat45To96Band)
     * sink loads to chase the obsolete G13 52-GPR cliff. */
    uint32_t base = agx_apple9_vir_emit_entry_reg(&p, 0);
    std::vector<uint32_t> keep;
-   for (unsigned i = 0; i < 49; ++i) {
-      uint32_t v = agx_apple9_vir_emit_entry_reg(&p, i + 1);
-      keep.push_back(v);
-      ASSERT_TRUE(agx_apple9_vir_add_live_out(&p, v));
-   }
+   for (unsigned i = 0; i < 49; ++i)
+      keep.push_back(agx_apple9_vir_emit_entry_reg(&p, i + 1));
 
    agx_apple9_vir_instr *ld_ins[4];
    agx_apple9_vir_instr *use_ins[4];
@@ -1161,6 +1157,8 @@ TEST(Apple9RaPressureSchedule, AutoTierSlackPreservesOverlapInFlat45To96Band)
       use_ins[i] = agx_apple9_last_instr(&p);
    }
    ASSERT_TRUE(emit_dev_store(&p, 0, base, acc));
+   for (uint32_t v : keep)
+      ASSERT_TRUE(agx_apple9_vir_add_live_out(&p, v));
 
    apple9_ra_sched_options opts = {
       .latency = true,

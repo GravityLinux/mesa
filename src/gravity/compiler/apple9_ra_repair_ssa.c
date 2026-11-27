@@ -411,12 +411,6 @@ apple9_opt_trivial_phi(struct agx_apple9_vir_program *program,
       if (same == AGX_APPLE9_VREG_INVALID)
          continue;
 
-      /* Forward program->live_out[] if it names dest. */
-      for (unsigned k = 0; k < program->live_out_count; ++k) {
-         if (program->live_out[k] == dest)
-            program->live_out[k] = same;
-      }
-
       struct trivial_phi_use *last = NULL;
       for (struct trivial_phi_use *u = uses[dest]; u; u = u->next) {
          if (u->I->op == AGX_APPLE9_VIR_PHI && a9_dst_is_ssa(u->I->dst) &&
@@ -512,10 +506,6 @@ apple9_reindex_ssa(struct agx_apple9_vir_program *program,
          }
       }
    }
-   for (unsigned k = 0; k < program->live_out_count; ++k) {
-      if (program->live_out[k] < old_count)
-         BITSET_SET(referenced, program->live_out[k]);
-   }
 
    unsigned new_count = 0;
 
@@ -585,12 +575,6 @@ apple9_reindex_ssa(struct agx_apple9_vir_program *program,
             }
          }
       }
-   }
-
-   for (unsigned k = 0; k < program->live_out_count; ++k) {
-      if (program->live_out[k] < old_count &&
-          remap[program->live_out[k]] != AGX_APPLE9_VREG_INVALID)
-         program->live_out[k] = remap[program->live_out[k]];
    }
 
    for (unsigned v = 0; v < old_count; ++v) {
@@ -722,11 +706,6 @@ apple9_ra_repair_ssa(struct agx_apple9_vir_program *program,
                BITSET_SET(direct_lanes, def_base[v]);
          }
       }
-   }
-   for (unsigned k = 0; k < program->live_out_count; ++k) {
-      uint32_t v = program->live_out[k];
-      if (v < n && def_base[v] != AGX_APPLE9_VREG_INVALID && v != def_base[v])
-         BITSET_SET(direct_lanes, def_base[v]);
    }
    free(def_base);
 
@@ -884,16 +863,6 @@ apple9_ra_repair_ssa(struct agx_apple9_vir_program *program,
             continue;
          }
 
-         if (I->op == AGX_APPLE9_VIR_ABI_RETURN) {
-            for (unsigned k = 0; k < program->live_out_count; ++k) {
-               uint32_t v = program->live_out[k];
-               if (v < n && BITSET_TEST(redefined, v))
-                  program->live_out[k] = resolve_read(&rctx, block, v);
-            }
-            prev_ins = I;
-            continue;
-         }
-
          if (I->op != AGX_APPLE9_VIR_PHI) {
             unsigned ns = agx_apple9_vir_nr_srcs(I);
             for (unsigned s = 0; s < ns; ++s) {
@@ -988,37 +957,6 @@ apple9_ra_repair_ssa(struct agx_apple9_vir_program *program,
             if (!BITSET_TEST(redefined, sp->value))
                continue;
             sp->value = resolve_read(&rctx, block->cfg_preds[s], sp->value);
-         }
-      }
-   }
-
-   /* Update live_out[] if no VIR_ABI_RETURN at exit block. */
-   if (!rctx.failed) {
-      struct agx_apple9_block *exit_blk = NULL;
-      for (int bi = (int)num_blocks - 1; bi >= 0; --bi) {
-         if (!cfg_blocks[bi]->cfg_succs[0] && !cfg_blocks[bi]->cfg_succs[1]) {
-            exit_blk = cfg_blocks[bi];
-            break;
-         }
-      }
-      if (!exit_blk)
-         exit_blk = cfg_blocks[num_blocks - 1];
-
-      bool has_abi_ret = false;
-      for (unsigned bi = 0; bi < num_blocks && !has_abi_ret; ++bi) {
-         for (struct agx_apple9_vir_instr *I = agx_apple9_block_first_instr(cfg_blocks[bi]);
-              I; I = agx_apple9_instr_next(I)) {
-            if (I->op == AGX_APPLE9_VIR_ABI_RETURN) {
-               has_abi_ret = true;
-               break;
-            }
-         }
-      }
-      if (!has_abi_ret) {
-         for (unsigned k = 0; k < program->live_out_count; ++k) {
-            uint32_t v = program->live_out[k];
-            if (v < n && BITSET_TEST(redefined, v))
-               program->live_out[k] = resolve_read(&rctx, exit_blk, v);
          }
       }
    }
