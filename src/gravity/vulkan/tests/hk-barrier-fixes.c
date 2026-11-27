@@ -10,6 +10,7 @@
 #include "../hk_query_pool.h"
 #include "../hk_queue.h"
 #include "hk_entrypoints.h"
+#include "libagx_shaders.h"
 #include "nir_builder.h"
 #include "query.h"
 #include "vk_drm_syncobj.h"
@@ -26,7 +27,10 @@ static unsigned precomp_calls;
 static enum libagx_program precomp_last_idx;
 static enum agx_barrier precomp_last_barrier;
 static unsigned precomp_last_scope;
+static unsigned precomp_scopes[8];
 static VkPipelineStageFlags2 precomp_last_move_stage;
+static uint8_t precomp_last_data[128];
+static size_t precomp_last_data_size;
 
 void __wrap_hk_dispatch_precomp(struct hk_cmd_buffer *cmd, struct agx_grid grid,
                                 enum agx_barrier barrier,
@@ -37,11 +41,16 @@ __wrap_hk_dispatch_precomp(struct hk_cmd_buffer *cmd, struct agx_grid grid,
                            enum agx_barrier barrier, enum libagx_program idx,
                            void *data, size_t data_size)
 {
-   precomp_calls++;
+   unsigned call_idx = precomp_calls++;
    precomp_last_idx = idx;
    precomp_last_barrier = barrier;
    precomp_last_scope = cmd->sync_scope ?: HK_SYNC_ALL;
+   if (call_idx < ARRAY_SIZE(precomp_scopes))
+      precomp_scopes[call_idx] = precomp_last_scope;
    precomp_last_move_stage = cmd->merge_move_stage;
+   precomp_last_data_size = MIN2(data_size, sizeof(precomp_last_data));
+   if (data && precomp_last_data_size)
+      memcpy(precomp_last_data, data, precomp_last_data_size);
 
    struct hk_cs **target = (barrier & AGX_POSTGFX)  ? &cmd->current_cs.post_gfx
                            : (barrier & AGX_PREGFX) ? &cmd->current_cs.pre_gfx
@@ -3150,6 +3159,571 @@ test_wsi_present_syncobj_ordering(void)
    return 0;
 }
 
+static int
+test_drawless_clears_lower_to_cdm_with_fragment_barrier(void)
+{
+   struct hk_device *dev = calloc(1, sizeof(*dev));
+   struct hk_cmd_buffer *cmd = calloc(1, sizeof(*cmd));
+   uint8_t *pool = calloc(1, HK_CMD_BO_SIZE);
+   CHECK(dev && cmd && pool);
+
+   dev->dev.chip = AGX_CHIP_G16G;
+   dev->dev.ops.submit = mock_submit;
+   dev->dev.params.features = DRM_ASAHI_FEATURE_FRAGMENT_BARRIER;
+   dev->dev.params.max_commands_per_submission = 64;
+   vk_object_base_init(&dev->vk, &cmd->vk.base, VK_OBJECT_TYPE_COMMAND_BUFFER);
+   cmd->vk.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+   cmd->sync_events = UTIL_DYNARRAY_INIT;
+   cmd->sync_remap = UTIL_DYNARRAY_INIT;
+   cmd->sync_first_event = UTIL_DYNARRAY_INIT;
+   cmd->empty_barriers = UTIL_DYNARRAY_INIT;
+   cmd->occlusion_accum = UTIL_DYNARRAY_INIT;
+   cmd->query_adds = UTIL_DYNARRAY_INIT;
+   cmd->query_writes = UTIL_DYNARRAY_INIT;
+   cmd->uploader[HK_CMD_POOL_MAIN].chunks[0].map = pool;
+   cmd->uploader[HK_CMD_POOL_MAIN].chunks[0].base = 0x2000000000ull;
+   list_inithead(&cmd->control_streams);
+
+   /* 1. Renderable twiddled 2D single-mip single-layer color & depth-stencil
+    * clears stay on CDM (HK_SYNC_TRANSFER) and preserve an open merge_cs even
+    * when DRM_ASAHI_FEATURE_FRAGMENT_BARRIER is supported. Verify nonzero
+    * stencil clear packing as well.
+    */
+   uint8_t gfx_buf[256] = {0};
+   struct hk_cs *gfx = add_test_cs(cmd, HK_CS_VDM, HK_SYNC_GRAPHICS, gfx_buf, sizeof(gfx_buf));
+   gfx->stats.cmds = 1;
+   cmd->current_cs.gfx = cmd->merge_cs = gfx;
+   cmd->merge_event = 0;
+   cmd->merge_reach = hk_merge_graphics_stages();
+
+   struct hk_image c_img = {0};
+   vk_object_base_init(&dev->vk, &c_img.vk.base, VK_OBJECT_TYPE_IMAGE);
+   c_img.vk.image_type = VK_IMAGE_TYPE_2D;
+   c_img.vk.format = VK_FORMAT_R8G8B8A8_UNORM;
+   c_img.vk.aspects = VK_IMAGE_ASPECT_COLOR_BIT;
+   c_img.vk.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+   c_img.vk.extent = (VkExtent3D){64, 64, 1};
+   c_img.vk.mip_levels = 1;
+   c_img.vk.array_layers = 1;
+   c_img.vk.samples = VK_SAMPLE_COUNT_1_BIT;
+   c_img.plane_count = 1;
+   c_img.planes[0].addr = 0x4000000;
+   c_img.planes[0].layout.width_px = 64;
+   c_img.planes[0].layout.height_px = 64;
+   c_img.planes[0].layout.depth_px = 1;
+   c_img.planes[0].layout.sample_count_sa = 1;
+   c_img.planes[0].layout.levels = 1;
+   c_img.planes[0].layout.tiling = AIL_TILING_TWIDDLED;
+   c_img.planes[0].layout.format = PIPE_FORMAT_R8G8B8A8_UNORM;
+   c_img.planes[0].layout.layer_stride_B = 16384;
+   c_img.planes[0].layout.size_B = 16384;
+   c_img.planes[0].layout.level_offsets_B[0] = 0;
+   c_img.planes[0].layout.level_offsets_B[1] = 16384;
+
+   VkClearColorValue clear_c = {.float32 = {0.25f, 0.5f, 0.75f, 1.0f}};
+   VkImageSubresourceRange c_range = {
+      .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+      .levelCount = 1,
+      .layerCount = 1,
+   };
+   precomp_calls = 0;
+   hk_CmdClearColorImage(hk_cmd_buffer_to_handle(cmd), hk_image_to_handle(&c_img),
+                         VK_IMAGE_LAYOUT_GENERAL, &clear_c, 1, &c_range);
+   CHECK(precomp_calls == 1 && precomp_last_scope == HK_SYNC_TRANSFER);
+   CHECK(precomp_last_idx == LIBAGX_FILL_UINT4);
+   CHECK(cmd->merge_cs == gfx);
+
+   struct hk_image d_img = {0};
+   vk_object_base_init(&dev->vk, &d_img.vk.base, VK_OBJECT_TYPE_IMAGE);
+   d_img.vk.image_type = VK_IMAGE_TYPE_2D;
+   d_img.vk.format = VK_FORMAT_D32_SFLOAT_S8_UINT;
+   d_img.vk.aspects = VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
+   d_img.vk.usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+   d_img.vk.extent = (VkExtent3D){64, 64, 1};
+   d_img.vk.mip_levels = 1;
+   d_img.vk.array_layers = 1;
+   d_img.vk.samples = VK_SAMPLE_COUNT_1_BIT;
+   d_img.plane_count = 2;
+   d_img.planes[0].addr = 0x5000000;
+   d_img.planes[0].layout.width_px = 64;
+   d_img.planes[0].layout.height_px = 64;
+   d_img.planes[0].layout.depth_px = 1;
+   d_img.planes[0].layout.sample_count_sa = 1;
+   d_img.planes[0].layout.levels = 1;
+   d_img.planes[0].layout.tiling = AIL_TILING_TWIDDLED;
+   d_img.planes[0].layout.format = PIPE_FORMAT_Z32_FLOAT;
+   d_img.planes[0].layout.layer_stride_B = 16384;
+   d_img.planes[0].layout.size_B = 16384;
+   d_img.planes[0].layout.level_offsets_B[0] = 0;
+   d_img.planes[0].layout.level_offsets_B[1] = 16384;
+   d_img.planes[1].addr = 0x5100000;
+   d_img.planes[1].layout.width_px = 64;
+   d_img.planes[1].layout.height_px = 64;
+   d_img.planes[1].layout.depth_px = 1;
+   d_img.planes[1].layout.sample_count_sa = 1;
+   d_img.planes[1].layout.levels = 1;
+   d_img.planes[1].layout.tiling = AIL_TILING_TWIDDLED;
+   d_img.planes[1].layout.format = PIPE_FORMAT_S8_UINT;
+   d_img.planes[1].layout.layer_stride_B = 4096;
+   d_img.planes[1].layout.size_B = 4096;
+   d_img.planes[1].layout.level_offsets_B[0] = 0;
+   d_img.planes[1].layout.level_offsets_B[1] = 4096;
+
+   VkClearDepthStencilValue clear_d = {.depth = 1.0f, .stencil = 0x1a5};
+   VkImageSubresourceRange d_range = {
+      .aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT,
+      .levelCount = 1,
+      .layerCount = 1,
+   };
+   precomp_calls = 0;
+   hk_CmdClearDepthStencilImage(hk_cmd_buffer_to_handle(cmd), hk_image_to_handle(&d_img),
+                                VK_IMAGE_LAYOUT_GENERAL, &clear_d, 1, &d_range);
+   CHECK(precomp_calls == 2 && precomp_last_scope == HK_SYNC_TRANSFER);
+   CHECK(precomp_last_idx == LIBAGX_FILL_UINT4);
+   CHECK(precomp_last_data_size == sizeof(struct libagx_fill_uint4_args));
+   struct libagx_fill_uint4_args stencil_args;
+   memcpy(&stencil_args, precomp_last_data, sizeof(stencil_args));
+   CHECK(stencil_args.address == d_img.planes[1].addr);
+   CHECK(stencil_args.a == 0xa5a5a5a5u && stencil_args.b == 0xa5a5a5a5u &&
+         stencil_args.c == 0xa5a5a5a5u && stencil_args.d == 0xa5a5a5a5u);
+   CHECK(cmd->merge_cs == gfx);
+
+   /* Flush gfx before testing drawless empty render pass lowering. */
+   hk_cmd_render_merge_flush(cmd);
+   CHECK(cmd->merge_cs == NULL);
+
+   /* 2. A drawless full-tile LOAD_OP_CLEAR render pass without raw/resolve
+    * requirements lowers to CDM via hk_optimize_empty_vdm() even when
+    * DRM_ASAHI_FEATURE_FRAGMENT_BARRIER is supported.
+    */
+   struct hk_image_view c_view = {0};
+   vk_object_base_init(&dev->vk, &c_view.vk.base, VK_OBJECT_TYPE_IMAGE_VIEW);
+   c_view.vk.image = &c_img.vk;
+   c_view.vk.format = VK_FORMAT_R8G8B8A8_UNORM;
+   c_view.vk.aspects = VK_IMAGE_ASPECT_COLOR_BIT;
+   c_view.vk.base_mip_level = 0;
+   c_view.vk.level_count = 1;
+   c_view.vk.base_array_layer = 0;
+   c_view.vk.layer_count = 1;
+
+   uint8_t empty_buf[256] = {0};
+   struct hk_cs *empty_cs =
+      add_test_cs(cmd, HK_CS_VDM, HK_SYNC_GRAPHICS, empty_buf, sizeof(empty_buf));
+   empty_cs->stats.cmds = 0;
+   empty_cs->cr.process_empty_tiles = true;
+   cmd->current_cs.gfx = empty_cs;
+   cmd->state.gfx.render = (struct hk_rendering_state){
+      .color_att_count = 1,
+      .layer_count = 1,
+      .color_att = {
+         [0] = {
+            .iview = &c_view,
+            .clear = true,
+            .clear_colour = {0, 0, 0, 0x3f800000},
+         },
+      },
+   };
+   precomp_calls = 0;
+   hk_cmd_buffer_end_graphics(cmd);
+   CHECK(cmd->current_cs.gfx == NULL);
+   CHECK(precomp_calls == 1 && precomp_last_scope == HK_SYNC_FRAGMENT);
+   unsigned vdm_count = 0;
+   list_for_each_entry(struct hk_cs, cs, &cmd->control_streams, node) {
+      if (cs->type == HK_CS_VDM)
+         vdm_count++;
+   }
+   /* Only the original non-empty gfx stream remains; empty_cs was lowered. */
+   CHECK(vdm_count == 1);
+
+   /* 3. A drawless pass requiring raw storage (feedback loop) MUST remain on
+    * VDM so raw PBE stores execute as expected.
+    */
+   uint8_t raw_buf[256] = {0};
+   struct hk_cs *raw_cs =
+      add_test_cs(cmd, HK_CS_VDM, HK_SYNC_GRAPHICS, raw_buf, sizeof(raw_buf));
+   raw_cs->stats.cmds = 0;
+   raw_cs->cr.process_empty_tiles = true;
+   cmd->current_cs.gfx = raw_cs;
+   cmd->state.gfx.render.raw_color_mask = 1;
+   precomp_calls = 0;
+   hk_cmd_buffer_end_graphics(cmd);
+   CHECK(cmd->current_cs.gfx == NULL);
+   CHECK(precomp_calls == 0);
+   vdm_count = 0;
+   list_for_each_entry(struct hk_cs, cs, &cmd->control_streams, node) {
+      if (cs->type == HK_CS_VDM)
+         vdm_count++;
+   }
+   CHECK(vdm_count == 2);
+
+   /* 4. Regression test for image-barrier hoisting WAR hazard:
+    * Draw into attachment B while sampling non-attachment A, end rendering
+    * (leaving merge_cs open), emit a COLOR_ATTACHMENT_OUTPUT -> CLEAR image
+    * barrier on A (both with TRANSFER_WRITE and execution-only dstAccess=0),
+    * then vkCmdClearColorImage(A). Because COLOR_ATTACHMENT_OUTPUT logically
+    * includes earlier fragment-shader reads, the barrier MUST close merge_cs
+    * rather than hoist ahead of the render, and hk_queue_submit() MUST emit
+    * an explicit VDM-to-CDM wait before the CDM clear.
+    */
+   struct hk_image b_img = c_img;
+   b_img.planes[0].addr = 0x3000000;
+   for (unsigned pass = 0; pass < 2; ++pass) {
+      struct hk_queue *queue = calloc(1, sizeof(*queue));
+      struct hk_cmd_buffer *war_cmd = calloc(1, sizeof(*war_cmd));
+      CHECK(queue && war_cmd);
+      vk_object_base_init(&dev->vk, &queue->vk.base, VK_OBJECT_TYPE_QUEUE);
+      hk_gpu_busy_init(queue);
+      hk_sync_init(&queue->sync);
+      queue->drm.id = 1;
+      queue->drm.syncobj = 99;
+      vk_object_base_init(&dev->vk, &war_cmd->vk.base, VK_OBJECT_TYPE_COMMAND_BUFFER);
+      war_cmd->vk.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+      war_cmd->sync_events = UTIL_DYNARRAY_INIT;
+      war_cmd->sync_remap = UTIL_DYNARRAY_INIT;
+      war_cmd->sync_first_event = UTIL_DYNARRAY_INIT;
+      war_cmd->empty_barriers = UTIL_DYNARRAY_INIT;
+      war_cmd->occlusion_accum = UTIL_DYNARRAY_INIT;
+      war_cmd->query_adds = UTIL_DYNARRAY_INIT;
+      war_cmd->query_writes = UTIL_DYNARRAY_INIT;
+      war_cmd->uploader[HK_CMD_POOL_MAIN].chunks[0].map = pool;
+      war_cmd->uploader[HK_CMD_POOL_MAIN].chunks[0].base = 0x2000000000ull;
+      list_inithead(&war_cmd->control_streams);
+
+      uint8_t war_gfx_buf[256] = {0};
+      struct hk_cs *war_gfx =
+         add_test_cs(war_cmd, HK_CS_VDM, HK_SYNC_GRAPHICS, war_gfx_buf, sizeof(war_gfx_buf));
+      war_gfx->stats.cmds = 1;
+      war_cmd->current_cs.gfx = war_cmd->merge_cs = war_gfx;
+      war_cmd->merge_event = 0;
+      war_cmd->merge_reach = hk_merge_graphics_stages();
+      war_cmd->merge_key.image[0] = &b_img.vk;
+
+      war_cmd->barrier_image = &c_img;
+      hk_cmd_sync_barrier(war_cmd,
+                          VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                          VK_PIPELINE_STAGE_2_CLEAR_BIT,
+                          0,
+                          pass == 0 ? VK_ACCESS_2_TRANSFER_WRITE_BIT : 0);
+      war_cmd->barrier_image = NULL;
+      CHECK(war_cmd->merge_cs == NULL && war_cmd->current_cs.gfx == NULL);
+
+      precomp_calls = 0;
+      hk_CmdClearColorImage(hk_cmd_buffer_to_handle(war_cmd),
+                            hk_image_to_handle(&c_img),
+                            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                            &clear_c, 1, &c_range);
+      CHECK(precomp_calls == 1 && precomp_last_scope == HK_SYNC_TRANSFER);
+      hk_cmd_buffer_end_compute(war_cmd);
+
+      struct vk_command_buffer *cbs[] = {&war_cmd->vk};
+      struct vk_queue_submit submit = {
+         .command_buffer_count = 1,
+         .command_buffers = cbs,
+      };
+      mock_slice_count = 0;
+      CHECK(hk_queue_submit(&queue->vk, &submit) == VK_SUCCESS);
+      CHECK(mock_slice_count == 1);
+      CHECK(mock_slices[0].cmd_count == 2);
+      const struct recorded_cmd *seq = mock_slices[0].cmds;
+      CHECK(seq[0].cmd_type == DRM_ASAHI_CMD_RENDER);
+      CHECK(seq[0].vdm_barrier == DRM_ASAHI_BARRIER_NONE);
+      CHECK(seq[1].cmd_type == DRM_ASAHI_CMD_COMPUTE);
+      /* CDM clear MUST wait for VDM command #1 in this slice (vdm_barrier == 1,
+       * not DRM_ASAHI_BARRIER_NONE). */
+      CHECK(seq[1].vdm_barrier == 1);
+
+      list_for_each_entry_safe(struct hk_cs, cs, &war_cmd->control_streams, node) {
+         list_del(&cs->node);
+         hk_cs_destroy(cs);
+      }
+      util_dynarray_fini(&war_cmd->sync_events);
+      util_dynarray_fini(&war_cmd->sync_remap);
+      util_dynarray_fini(&war_cmd->sync_first_event);
+      util_dynarray_fini(&war_cmd->empty_barriers);
+      util_dynarray_fini(&war_cmd->occlusion_accum);
+      util_dynarray_fini(&war_cmd->query_adds);
+      util_dynarray_fini(&war_cmd->query_writes);
+      vk_object_base_finish(&war_cmd->vk.base);
+      hk_gpu_busy_finish(queue);
+      vk_object_base_finish(&queue->vk.base);
+      free(war_cmd);
+      free(queue);
+   }
+
+   /* 5. Positive check: a read-only COLOR_ATTACHMENT_OUTPUT -> FRAGMENT_SHADER
+    * or VERTEX_SHADER image barrier on a distinct image still hoists to keep
+    * merge_cs open, and preserves its trailing dependency when the render ends.
+    */
+   for (unsigned pass = 0; pass < 2; ++pass) {
+      uint8_t hoist_buf[256] = {0};
+      struct hk_cs *hoist_gfx =
+         add_test_cs(cmd, HK_CS_VDM, HK_SYNC_GRAPHICS, hoist_buf, sizeof(hoist_buf));
+      hoist_gfx->stats.cmds = 1;
+      cmd->current_cs.gfx = cmd->merge_cs = hoist_gfx;
+      cmd->merge_event =
+         util_dynarray_num_elements(&cmd->sync_events, struct hk_sync_event) - 1;
+      cmd->merge_reach = hk_merge_graphics_stages();
+      memset(&cmd->merge_key, 0, sizeof(cmd->merge_key));
+      cmd->merge_key.image[0] = &b_img.vk;
+      cmd->barrier_image = &c_img;
+      const VkPipelineStageFlags2 dst_stage =
+         pass == 0 ? VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT
+                   : VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT;
+      hk_cmd_sync_barrier(cmd,
+                          VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                          dst_stage,
+                          VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+                          VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+      cmd->barrier_image = NULL;
+      CHECK(cmd->merge_cs == hoist_gfx);
+      hk_cmd_buffer_end_graphics(cmd);
+      const struct hk_sync_event *last =
+         util_dynarray_top_ptr(&cmd->sync_events, struct hk_sync_event);
+      CHECK(last->stream == HK_SYNC_NONE);
+      CHECK(last->src == hk_sync_stage_mask(
+               VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, true));
+      CHECK(last->dst == hk_sync_stage_mask(dst_stage, false));
+   }
+
+   /* 6. Regression test: when a deferred merge_cs flush lowers an open
+    * drawless LOAD_OP_CLEAR render while an explicit vkCmdClearColorImage(B)
+    * has cmd->sync_scope == HK_SYNC_TRANSFER (e.g. after consuming a deferred
+    * empty-clear barrier that set merge_reach = ~0), the lowered clear for A
+    * MUST keep exact HK_SYNC_FRAGMENT scope (not HK_SYNC_TRANSFER and not
+    * HK_SYNC_GRAPHICS | HK_SYNC_DRAW_INDIRECT). Verify both:
+    *   pass 0: COLOR_ATTACHMENT_OUTPUT -> FRAGMENT_SHADER orders the fresh
+    *           consumer render after the CDM clear (cdm_barrier == 1).
+    *   pass 1: VERTEX_SHADER -> FRAGMENT_SHADER does NOT falsely stall the
+    *           fresh consumer render on the lowered fragment-scoped clear
+    *           (cdm_barrier == DRM_ASAHI_BARRIER_NONE).
+    */
+   for (unsigned pass = 0; pass < 2; ++pass) {
+      struct hk_queue *queue = calloc(1, sizeof(*queue));
+      struct hk_cmd_buffer *m_cmd = calloc(1, sizeof(*m_cmd));
+      CHECK(queue && m_cmd);
+      vk_object_base_init(&dev->vk, &queue->vk.base, VK_OBJECT_TYPE_QUEUE);
+      hk_gpu_busy_init(queue);
+      hk_sync_init(&queue->sync);
+      queue->drm.id = 1;
+      queue->drm.syncobj = 99;
+      vk_object_base_init(&dev->vk, &m_cmd->vk.base, VK_OBJECT_TYPE_COMMAND_BUFFER);
+      m_cmd->vk.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+      m_cmd->sync_events = UTIL_DYNARRAY_INIT;
+      m_cmd->sync_remap = UTIL_DYNARRAY_INIT;
+      m_cmd->sync_first_event = UTIL_DYNARRAY_INIT;
+      m_cmd->empty_barriers = UTIL_DYNARRAY_INIT;
+      m_cmd->occlusion_accum = UTIL_DYNARRAY_INIT;
+      m_cmd->query_adds = UTIL_DYNARRAY_INIT;
+      m_cmd->query_writes = UTIL_DYNARRAY_INIT;
+      m_cmd->uploader[HK_CMD_POOL_MAIN].chunks[0].map = pool;
+      m_cmd->uploader[HK_CMD_POOL_MAIN].chunks[0].base = 0x2000000000ull;
+      list_inithead(&m_cmd->control_streams);
+
+      /* Production ordinary VDM streams carry HK_SYNC_GRAPHICS | HK_SYNC_DRAW_INDIRECT
+       * with render_sync_scope == 0. */
+      uint8_t empty_m_buf[256] = {0};
+      struct hk_cs *empty_m = add_test_cs(
+         m_cmd, HK_CS_VDM, HK_SYNC_GRAPHICS | HK_SYNC_DRAW_INDIRECT,
+         empty_m_buf, sizeof(empty_m_buf));
+      empty_m->stats.cmds = 0;
+      empty_m->cr.process_empty_tiles = true;
+      m_cmd->current_cs.gfx = m_cmd->merge_cs = empty_m;
+      m_cmd->merge_event = 0;
+      m_cmd->merge_empty = true;
+      m_cmd->merge_reach = ~(VkPipelineStageFlags2)0;
+      m_cmd->merge_empty_render = calloc(1, sizeof(*m_cmd->merge_empty_render));
+      CHECK(m_cmd->merge_empty_render);
+      *m_cmd->merge_empty_render = (struct hk_rendering_state){
+         .color_att_count = 1,
+         .layer_count = 1,
+         .color_att = {
+            [0] = {
+               .iview = &c_view,
+               .clear = true,
+               .clear_colour = {0, 0, 0, 0x3f800000},
+            },
+         },
+      };
+
+      /* Explicit clear of unrelated B enters hk_dispatch_precomp first under
+       * HK_SYNC_TRANSFER, then hk_cmd_buffer_get_cs_general() flushes merge_cs
+       * and lowers A's empty render inside hk_optimize_empty_vdm() under exact
+       * HK_SYNC_FRAGMENT scope. */
+      precomp_calls = 0;
+      hk_CmdClearColorImage(hk_cmd_buffer_to_handle(m_cmd),
+                            hk_image_to_handle(&b_img),
+                            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                            &clear_c, 1, &c_range);
+      CHECK(m_cmd->merge_cs == NULL);
+      CHECK(precomp_calls == 2);
+      CHECK(precomp_scopes[0] == HK_SYNC_TRANSFER);
+      CHECK(precomp_scopes[1] == HK_SYNC_FRAGMENT);
+      CHECK(m_cmd->current_cs.cs != NULL);
+      CHECK(m_cmd->current_cs.cs->sync_stages ==
+            (HK_SYNC_FRAGMENT | HK_SYNC_TRANSFER));
+
+      hk_cmd_sync_barrier(
+         m_cmd,
+         pass == 0 ? VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT
+                   : VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT,
+         VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+         pass == 0 ? VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT : 0,
+         VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+
+      /* Fresh vkCmdBeginRendering clears sync_render_continuation so any wait
+       * on the lowered CDM clear must come solely from the explicit barrier. */
+      m_cmd->sync_render_continuation = false;
+      uint8_t sample_buf[256] = {0};
+      struct hk_cs *sample_cs = add_test_cs(
+         m_cmd, HK_CS_VDM, HK_SYNC_GRAPHICS | HK_SYNC_DRAW_INDIRECT,
+         sample_buf, sizeof(sample_buf));
+      sample_cs->stats.cmds = 1;
+      hk_cmd_buffer_end_compute(m_cmd);
+
+      struct vk_command_buffer *cbs[] = {&m_cmd->vk};
+      struct vk_queue_submit submit = {
+         .command_buffer_count = 1,
+         .command_buffers = cbs,
+      };
+      mock_slice_count = 0;
+      CHECK(hk_queue_submit(&queue->vk, &submit) == VK_SUCCESS);
+      CHECK(mock_slice_count == 1);
+      CHECK(mock_slices[0].cmd_count == 2);
+      CHECK(mock_slices[0].cmds[0].cmd_type == DRM_ASAHI_CMD_COMPUTE);
+      CHECK(mock_slices[0].cmds[1].cmd_type == DRM_ASAHI_CMD_RENDER);
+      CHECK(mock_slices[0].cmds[1].cdm_barrier ==
+            (pass == 0 ? 1 : DRM_ASAHI_BARRIER_NONE));
+
+      list_for_each_entry_safe(struct hk_cs, cs, &m_cmd->control_streams, node) {
+         list_del(&cs->node);
+         hk_cs_destroy(cs);
+      }
+      free(m_cmd->merge_empty_render);
+      util_dynarray_fini(&m_cmd->sync_events);
+      util_dynarray_fini(&m_cmd->sync_remap);
+      util_dynarray_fini(&m_cmd->sync_first_event);
+      util_dynarray_fini(&m_cmd->empty_barriers);
+      util_dynarray_fini(&m_cmd->occlusion_accum);
+      util_dynarray_fini(&m_cmd->query_adds);
+      util_dynarray_fini(&m_cmd->query_writes);
+      vk_object_base_finish(&m_cmd->vk.base);
+      hk_gpu_busy_finish(queue);
+      vk_object_base_finish(&queue->vk.base);
+      free(m_cmd);
+      free(queue);
+   }
+
+   /* 7. Multi-planar drawless color attachment clear (e.g. PLANE_1_BIT view of
+    * a 3-plane YCbCr image) MUST clear plane 1's address rather than plane 0.
+    */
+   {
+      struct hk_image ycbcr = c_img;
+      ycbcr.vk.format = VK_FORMAT_G8_B8_R8_3PLANE_444_UNORM;
+      ycbcr.vk.aspects = VK_IMAGE_ASPECT_PLANE_0_BIT |
+                         VK_IMAGE_ASPECT_PLANE_1_BIT |
+                         VK_IMAGE_ASPECT_PLANE_2_BIT;
+      ycbcr.plane_count = 3;
+      for (unsigned p = 0; p < 3; ++p) {
+         ycbcr.planes[p] = c_img.planes[0];
+         ycbcr.planes[p].addr = 0x6000000 + p * 0x100000;
+         ycbcr.planes[p].layout.format = PIPE_FORMAT_R8_UNORM;
+         ycbcr.planes[p].layout.layer_stride_B = 4096;
+         ycbcr.planes[p].layout.size_B = 4096;
+         ycbcr.planes[p].layout.level_offsets_B[1] = 4096;
+      }
+      struct hk_image_view p1_view = {0};
+      vk_object_base_init(&dev->vk, &p1_view.vk.base, VK_OBJECT_TYPE_IMAGE_VIEW);
+      p1_view.vk.image = &ycbcr.vk;
+      p1_view.vk.format = VK_FORMAT_R8_UNORM;
+      p1_view.vk.aspects = VK_IMAGE_ASPECT_PLANE_1_BIT;
+      p1_view.vk.level_count = 1;
+      p1_view.vk.layer_count = 1;
+
+      uint8_t p1_buf[256] = {0};
+      struct hk_cs *p1_cs = add_test_cs(
+         cmd, HK_CS_VDM, HK_SYNC_GRAPHICS | HK_SYNC_DRAW_INDIRECT,
+         p1_buf, sizeof(p1_buf));
+      p1_cs->stats.cmds = 0;
+      p1_cs->cr.process_empty_tiles = true;
+      cmd->current_cs.gfx = p1_cs;
+      cmd->state.gfx.render = (struct hk_rendering_state){
+         .color_att_count = 1,
+         .layer_count = 1,
+         .color_att = {
+            [0] = {
+               .iview = &p1_view,
+               .vk_format = VK_FORMAT_R8_UNORM,
+               .clear = true,
+               .clear_colour = {0x3f000000, 0, 0, 0},
+            },
+         },
+      };
+      precomp_calls = 0;
+      hk_cmd_buffer_end_graphics(cmd);
+      CHECK(precomp_calls == 1 && precomp_last_scope == HK_SYNC_FRAGMENT);
+      CHECK(precomp_last_idx == LIBAGX_FILL_UINT4);
+      struct libagx_fill_uint4_args p1_args;
+      memcpy(&p1_args, precomp_last_data, sizeof(p1_args));
+      CHECK(p1_args.address == ycbcr.planes[1].addr);
+   }
+
+   /* 8. Production stream creation via hk_cmd_buffer_get_cs() captures an
+    * active meta cmd->sync_scope into cs->render_sync_scope so lowering an
+    * empty meta render preserves that exact meta scope.
+    */
+   {
+      uint8_t *ctx_pool = calloc(1, HK_CMD_BO_SIZE);
+      CHECK(ctx_pool);
+      cmd->uploader[HK_CMD_POOL_CONTEXT].chunks[0].map = ctx_pool;
+      cmd->uploader[HK_CMD_POOL_CONTEXT].chunks[0].base = 0x2100000000ull;
+
+      cmd->sync_scope = HK_SYNC_TRANSFER;
+      struct hk_cs *meta_cs = hk_cmd_buffer_get_cs(cmd, false);
+      CHECK(meta_cs != NULL);
+      CHECK(meta_cs->render_sync_scope == HK_SYNC_TRANSFER);
+      meta_cs->stats.cmds = 0;
+      meta_cs->cr.process_empty_tiles = true;
+      cmd->sync_scope = 0;
+      cmd->state.gfx.render = (struct hk_rendering_state){
+         .color_att_count = 1,
+         .layer_count = 1,
+         .color_att = {
+            [0] = {
+               .iview = &c_view,
+               .vk_format = VK_FORMAT_R8G8B8A8_UNORM,
+               .clear = true,
+               .clear_colour = {0, 0, 0, 0x3f800000},
+            },
+         },
+      };
+      precomp_calls = 0;
+      hk_cmd_buffer_end_graphics(cmd);
+      CHECK(precomp_calls == 1 && precomp_last_scope == HK_SYNC_TRANSFER);
+      free(ctx_pool);
+   }
+
+   list_for_each_entry_safe(struct hk_cs, cs, &cmd->control_streams, node) {
+      list_del(&cs->node);
+      hk_cs_destroy(cs);
+   }
+   util_dynarray_fini(&cmd->sync_events);
+   util_dynarray_fini(&cmd->sync_remap);
+   util_dynarray_fini(&cmd->sync_first_event);
+   util_dynarray_fini(&cmd->empty_barriers);
+   util_dynarray_fini(&cmd->occlusion_accum);
+   util_dynarray_fini(&cmd->query_adds);
+   util_dynarray_fini(&cmd->query_writes);
+   vk_object_base_finish(&c_view.vk.base);
+   vk_object_base_finish(&d_img.vk.base);
+   vk_object_base_finish(&c_img.vk.base);
+   vk_object_base_finish(&cmd->vk.base);
+   vk_object_base_finish(&dev->vk.base);
+   free(pool);
+   free(cmd);
+   free(dev);
+   return 0;
+}
+
 int
 main(void)
 {
@@ -3178,6 +3752,8 @@ main(void)
    if (test_per_image_tiling_deferral())
       return 1;
    if (test_wsi_present_syncobj_ordering())
+      return 1;
+   if (test_drawless_clears_lower_to_cdm_with_fragment_barrier())
       return 1;
    puts("PASS barrier-vk Commits 1-3: all barrier, batching, sync_fallback, scope, in-pass, event, and sync-review checks");
    return 0;

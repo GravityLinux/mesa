@@ -578,6 +578,11 @@ struct hk_cs {
    uint32_t pass_grid[3];
    uint32_t pass_count;
 
+   /* Explicit cmd->sync_scope active when this stream was created (0 for normal
+    * graphics/compute streams), so hk_optimize_empty_vdm() preserves meta
+    * scopes while lowering ordinary drawless renders in HK_SYNC_FRAGMENT.
+    */
+   unsigned render_sync_scope;
    /* Render merging: a draw of this stream writes application memory, and an
     * image barrier was hoisted ahead of this stream (hk_cmd_sync_barrier). */
    bool merge_writes, merge_hoisted;
@@ -585,6 +590,10 @@ struct hk_cs {
     * Its fragment dependency must also follow the render when it closes.
     */
    bool merge_attachment_barrier;
+   /* Destination sync domains of any hoisted image barrier whose source scope
+    * intersects this render; preserved after the render when it closes.
+    */
+   unsigned merge_hoisted_dst;
 
    /* enum hk_pre_raster_reads of the stream's draws: what their
     * pre-rasterization stages read (hk_queue's tiling-wait elision). */
@@ -1414,6 +1423,7 @@ hk_cmd_buffer_get_cs_general(struct hk_cmd_buffer *cmd, struct hk_cs **ptr,
          .current = root.cpu,
          .end = root.cpu + initial_size,
          .sync_id = util_dynarray_num_elements(&cmd->sync_remap, uint32_t),
+         .render_sync_scope = cmd->sync_scope,
          .meta = cmd->in_meta,
          .feedback_decompression = cmd->feedback_decompress,
       };
@@ -1609,6 +1619,7 @@ hk_cmd_buffer_end_graphics(struct hk_cmd_buffer *cmd)
     * empty-render optimization needs that pass's render state back. */
    const bool restore = cs && cs == cmd->merge_cs && cmd->merge_empty;
    const bool attachment_barrier = cs && cs->merge_attachment_barrier;
+   const unsigned hoisted_dst = cs ? cs->merge_hoisted_dst : 0;
    cmd->merge_cs = NULL;
    cmd->merge_empty = false;
    cmd->merge_suspended = false;
@@ -1621,17 +1632,18 @@ hk_cmd_buffer_end_graphics(struct hk_cmd_buffer *cmd)
       cmd->sync_render_continuation = true;
    }
 
-   struct hk_device *dev = hk_cmd_buffer_device(cmd);
    const struct hk_rendering_state *empty_render =
       restore ? cmd->merge_empty_render : &cmd->state.gfx.render;
-   /* Keep drawless full-tile clears on VDM when raw storage is required or
-    * fragment-barrier deferral is supported: converting them to a CDM fast
-    * clear inserts a VDM -> CDM -> VDM fence that blocks pre-raster overlap. */
+   /* Keep drawless full-tile clears on VDM only when VDM semantics are
+    * required (raw storage for feedback loops or hardware EOT MSAA resolves).
+    * Otherwise lower them to CDM via hk_optimize_empty_vdm() so consecutive
+    * clears merge into a single lightweight CDM stream instead of emitting
+    * standalone VDM render passes.
+    */
    const bool keep_vdm_clear =
       cs && cs->cr.process_empty_tiles &&
       (empty_render->raw_color_mask || empty_render->raw_zs ||
-       empty_render->hw_resolve_mask ||
-       (dev->dev.params.features & DRM_ASAHI_FEATURE_FRAGMENT_BARRIER));
+       empty_render->hw_resolve_mask);
    if (cs && cs->stats.cmds == 0 && !keep_vdm_clear) {
       if (restore) {
          struct hk_rendering_state *render = &cmd->state.gfx.render;
@@ -1645,7 +1657,7 @@ hk_cmd_buffer_end_graphics(struct hk_cmd_buffer *cmd)
       /* Scissor and depth bias arrays are staged to dynamic arrays on the
        * CPU. When we end the control stream, they're done growing and are
        * ready for upload. The kernel always requires a mapped 8-byte scissor
-       * table, including for drawless keep_raw_clear passes.
+       * table, including for drawless keep_vdm_clear passes.
        */
       if (cs->scissor.size) {
          cs->uploaded_scissor =
@@ -1665,17 +1677,20 @@ hk_cmd_buffer_end_graphics(struct hk_cmd_buffer *cmd)
       cs->current = agx_vdm_terminate(cs->current);
    }
 
-   /* Within one hardware render, tile order satisfies attachment barriers.
-    * Once it ends, later fragment work still needs those dependencies, even
-    * if a later pass could not merge. The copy ahead of the render only
-    * orders work that preceded it; it cannot order the render's own writes.
+   /* Within one hardware render, tile order satisfies attachment barriers, and
+    * hoisted image barriers may order this render's earlier shader reads before
+    * later stages. Once the render ends, later work still needs those
+    * dependencies, even if a later pass could not merge. The copy ahead of the
+    * render only orders work that preceded it; it cannot order this render.
     */
-   if (attachment_barrier) {
+   const unsigned trailing_dst =
+      (attachment_barrier ? HK_SYNC_FRAGMENT : 0) | hoisted_dst;
+   if (trailing_dst) {
       struct hk_sync_event event = {
          .stream = HK_SYNC_NONE,
          .src = hk_sync_stage_mask(VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
                                    true),
-         .dst = HK_SYNC_FRAGMENT,
+         .dst = trailing_dst,
       };
       util_dynarray_append(&cmd->sync_events, event);
    }

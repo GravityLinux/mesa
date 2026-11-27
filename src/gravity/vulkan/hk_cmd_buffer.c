@@ -835,12 +835,15 @@ hk_image_overlaps(const struct hk_image *a, const struct hk_image *b)
  * instead. */
 static bool
 hk_render_merge_image_barrier(struct hk_cmd_buffer *cmd, VkPipelineStageFlags2 src,
+                              VkPipelineStageFlags2 dst,
                               VkAccessFlags2 dst_access)
 {
    const struct hk_image *image = cmd->barrier_image;
    if (!image || cmd->barrier_qfot || cmd->in_meta ||
        cmd->merge_cs->merge_writes || image->planes[0].sparse_map)
       return false;
+   const VkPipelineStageFlags2 xsrc = hk_merge_expand_stages(src, true);
+   const VkPipelineStageFlags2 xdst = hk_merge_expand_stages(dst, false);
    /* Read-only depth/stencil is immutable for this render, whether it is
     * read through tests or texture instructions. Its final stores are omitted
     * on G16. Keep both directions of a read-only test/texture transition ahead
@@ -862,7 +865,8 @@ hk_render_merge_image_barrier(struct hk_cmd_buffer *cmd, VkPipelineStageFlags2 s
          read_only_ds = true;
       }
    }
-   if (read_only_ds && src && !(src & ~ds_read_stages) && dst_access &&
+   if (read_only_ds && src && !(src & ~ds_read_stages) &&
+       xdst && !(xdst & ~ds_read_stages) && dst_access &&
        !(dst_access & ~ds_read_access) &&
        !(cmd->merge_feedback && (src & VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT)))
       return true;
@@ -893,7 +897,21 @@ hk_render_merge_image_barrier(struct hk_cmd_buffer *cmd, VkPipelineStageFlags2 s
         VK_PIPELINE_STAGE_2_INDEX_INPUT_BIT |
         VK_PIPELINE_STAGE_2_VERTEX_ATTRIBUTE_INPUT_BIT |
         VK_PIPELINE_STAGE_2_CONDITIONAL_RENDERING_BIT_EXT);
-   if (hk_merge_expand_stages(src, true) & shaders)
+   if (xsrc & shaders)
+      return false;
+   /* Attachment-output and test source scopes logically include earlier
+    * graphics shader stages under Vulkan execution-dependency rules. When
+    * the source scope intersects merge_reach, hoisting is safe only for
+    * read-only graphics shader destinations (never clears, transfers, compute,
+    * or writes), and the render preserves the trailing dependency on close. */
+   const VkAccessFlags2 shader_read_access =
+      VK_ACCESS_2_SHADER_READ_BIT |
+      VK_ACCESS_2_SHADER_SAMPLED_READ_BIT |
+      VK_ACCESS_2_SHADER_STORAGE_READ_BIT |
+      VK_ACCESS_2_UNIFORM_READ_BIT;
+   if ((xsrc & cmd->merge_reach) &&
+       (!xdst || (xdst & ~shaders) || !dst_access ||
+        (dst_access & ~shader_read_access)))
       return false;
    for (unsigned i = 0; i < HK_MAX_RTS + 2; ++i) {
       const struct vk_image *target = cmd->merge_key.image[i];
@@ -927,7 +945,7 @@ hk_cmd_sync_barrier_group(struct hk_cmd_buffer *cmd,
       bool input_read = hk_reads_input_attachments(dst, dst_access);
       if (!input_read && ((!cmd->in_meta &&
            hk_render_merge_barrier(src, dst, src_access, dst_access)) ||
-          (image_barrier = hk_render_merge_image_barrier(cmd, src, dst_access)) ||
+          (image_barrier = hk_render_merge_image_barrier(cmd, src, dst, dst_access)) ||
           (unrelated = !cmd->in_meta && !(xsrc & cmd->merge_reach)))) {
          cmd->merge_cs->merge_hoisted |= image_barrier;
          if (!image_barrier && !unrelated) {
@@ -936,13 +954,15 @@ hk_cmd_sync_barrier_group(struct hk_cmd_buffer *cmd,
             assert(hk_sync_stage_mask(dst, false) == HK_SYNC_FRAGMENT);
             cmd->merge_cs->merge_attachment_barrier = true;
          }
-         if (image_barrier)
+         if (image_barrier) {
             perf_debug(cmd, "Hoisting an image barrier ahead of the open render");
-         /* The execution scope of a barrier with colour-output or test
-          * sources covers the render's own passes; only when they cannot
-          * read their attachments as textures does it order nothing of
-          * theirs that later work could depend on. */
-         if (!unrelated && (!image_barrier || cmd->merge_feedback))
+            if (xsrc & cmd->merge_reach)
+               cmd->merge_cs->merge_hoisted_dst |= hk_sync_stage_mask(dst, false);
+         }
+         /* Whenever a kept barrier's source scope intersects merge_reach,
+          * propagate its destination scope so subsequent commands/barriers
+          * that depend on it cannot move ahead of the open render. */
+         if (!unrelated && (!image_barrier || (xsrc & cmd->merge_reach)))
             cmd->merge_reach |= xdst;
          /* Work moved ahead of the render after this barrier must follow it
           * in its own stream. */
@@ -1895,11 +1915,14 @@ hk_optimize_empty_vdm(struct hk_cmd_buffer *cmd)
    struct hk_cs *cs = cmd->current_cs.gfx;
    struct hk_rendering_state *render = &cmd->state.gfx.render;
 
-   /* Empty-render loadOp clears execute in the attachment/fragment scope (or
-    * the enclosing meta scope), not HK_SYNC_ALL.
+   /* Empty-render loadOp clears execute in the closing render's own
+    * attachment/fragment scope (or the enclosing meta scope), never a later
+    * command's cmd->sync_scope that forced a deferred merge_cs flush.
     */
    unsigned saved_scope = cmd->sync_scope;
-   cmd->sync_scope = saved_scope ?: HK_SYNC_FRAGMENT;
+   VkPipelineStageFlags2 saved_move = cmd->merge_move_stage;
+   cmd->sync_scope = cs->render_sync_scope ?: HK_SYNC_FRAGMENT;
+   cmd->merge_move_stage = 0;
 
    for (unsigned i = 0; i < render->color_att_count; ++i) {
       clear_attachment_as_image(cmd, render, &render->color_att[i], ~0);
@@ -1911,6 +1934,7 @@ hk_optimize_empty_vdm(struct hk_cmd_buffer *cmd)
    clear_attachment_as_image(cmd, render, &render->stencil_att,
                              VK_IMAGE_ASPECT_STENCIL_BIT);
 
+   cmd->merge_move_stage = saved_move;
    cmd->sync_scope = saved_scope;
 
    /* If the drawless render pass had an end timestamp, transfer it to a
