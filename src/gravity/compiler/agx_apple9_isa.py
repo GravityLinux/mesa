@@ -884,12 +884,10 @@ FAM_FLOAT2_IMM = "AGX_APPLE9_VIR_FAMILY_FLOAT2_IMM"
 FAM_IADD = "AGX_APPLE9_VIR_FAMILY_IADD"
 FAM_LOGIC = "AGX_APPLE9_VIR_FAMILY_LOGIC"
 FAM_SHIFT = "AGX_APPLE9_VIR_FAMILY_SHIFT"
-FAM_UNIFORM = "AGX_APPLE9_VIR_FAMILY_UNIFORM"
-FAM_MESH = "AGX_APPLE9_VIR_FAMILY_MESH"
 VALID_FAMILIES = {
     FAM_NONE, FAM_FIXED_BYTES, FAM_I2F, FAM_F2I, FAM_FSPECIAL, FAM_MINMAX,
     FAM_BIT_UNARY, FAM_HALF_ALU, FAM_FLOAT2, FAM_FLOAT2_IMM, FAM_IADD,
-    FAM_LOGIC, FAM_SHIFT, FAM_UNIFORM, FAM_MESH,
+    FAM_LOGIC, FAM_SHIFT,
 }
 
 P_PURE = "AGX_APPLE9_VIR_PROP_PURE_ALU"
@@ -1128,8 +1126,8 @@ VIR_OPCODES: tuple[VirOpcode, ...] = (
         props=(P_PURE, P_COMM, P_OPT_U)),
     vir("IXOR", K_FAMILY, fam=FAM_LOGIC, arity=2, u_mask=0x3, i_mask=0x2,
         props=(P_PURE, P_COMM, P_OPT_U)),
-    vir("IOR_UNIFORM", K_FAMILY, fam=FAM_UNIFORM, props=P_PURE),
-    vir("STORE_UNIFORM", K_FAMILY, fam=FAM_UNIFORM, props=P_NO_DEST),
+    vir("IOR_UNIFORM", K_CUSTOM, props=P_PURE),
+    vir("STORE_UNIFORM", K_CUSTOM, props=P_NO_DEST),
     vir("ISHR", K_FAMILY, fam=FAM_SHIFT, u_mask=0x3,
         props=(P_PURE, P_OPT_U, P_DUAL_U)),
     vir("USHR", K_FAMILY, fam=FAM_SHIFT, u_mask=0x3,
@@ -1272,11 +1270,11 @@ VIR_OPCODES: tuple[VirOpcode, ...] = (
     vir("WAIT", K_FIXED, enc_name="wait", arity=0, props=(P_CTRL, P_NO_DEST)),
 
     # Native mesh, object calls, linked stage ABI.
-    vir("MESH_CONTROL", K_FAMILY, fam=FAM_MESH, enc_name="mesh_control", arity=2,
+    vir("MESH_CONTROL", K_FIXED, enc_name="mesh_control", arity=2,
         half=0x3, half_hi=0x3, props=(P_CTRL, P_NO_DEST)),
-    vir("MESH_SUBMIT_SCALAR", K_FAMILY, fam=FAM_MESH, enc_name="mesh_submit_scalar",
+    vir("MESH_SUBMIT_SCALAR", K_FIXED, enc_name="mesh_submit_scalar",
         arity=2, props=(P_CTRL, P_NO_DEST)),
-    vir("MESH_SUBMIT_CHANNEL", K_FAMILY, fam=FAM_MESH, enc_name="mesh_submit_channel",
+    vir("MESH_SUBMIT_CHANNEL", K_FIXED, enc_name="mesh_submit_channel",
         arity=2, props=(P_CTRL, P_NO_DEST)),
     vir("OBJECT_CALL", K_FIXED, enc_name="object_call", arity=0,
         props=(P_OPT_BAR, P_CTRL, P_NO_DEST)),
@@ -2141,7 +2139,7 @@ class VirPackRule:
     fixed: dict[int, int]
     fields: tuple[tuple[BitField, str], ...]
     enc: str | None = None
-    nr_srcs: int | None = None
+    nr_srcs: int | str | None = None
     has_dest: bool | None = None
     check_no_dest: bool = False
     dest_comps: int | None = None
@@ -2195,55 +2193,15 @@ SCATTERED_LAYOUTS: tuple[ScatteredLayout, ...] = (
 
 # Standalone declarative bitfield layouts called from C packers.
 PACK_FORMATS: tuple[PackFormat, ...] = (
-    _pfmt("mov_imm2", 2, {0: 0x0C}, _bf("dst", 4, 4), _bf("val", 8, 7)),
-    _pfmt("uniform_move10", 10, {0: 0x0B, 1: 0x01, 2: 0x07, 4: 0x82},
-          BF_DST_SCAT44, _sbf("uni", (9, 6), (19, 1), (40, 1))),
-    _pfmt("get_sr4", 4, {0: 0x0C, 3: 0x06},
-          BF_DST_SCAT_LO, _bf("selector", 8, 8), _bf("datapath", 16, 6), BF_SLOT0_29),
-    _pfmt("get_sr8", 8, {0: 0x0C, 2: 0x01, 3: 0x06},
-          BF_DST_SCAT60, _bf("selector", 8, 8), _bf("datapath_hi", 17, 5), BF_SLOT0_29),
-    _pfmt("get_sr16_4", 4, {0: 0x04, 2: 0x10, 3: 0x06},
-          BF_DST_SCAT_LO, _bf("selector", 8, 8)),
-    _pfmt("get_sr16_8", 8, {0: 0x04, 2: 0x11, 3: 0x06},
-          BF_DST_SCAT60, _bf("selector", 8, 8)),
-    _pfmt("get_sr_async4", 4, {0: 0x0C, 2: 0x10, 3: 0x06}, BF_DST_SCAT_LO, _bf("selector", 8, 8)),
     _pfmt("device_load", 14, {0: 0x67, 2: 0x44, 11: 0x40},
           _bf("has_next", 20, 1), BF_DST_LIN, _bf("binding", 32, 8), _bf("enc_idx", 40, 8),
           _bf("has_idx", 53, 1), _bf("fmt", 64, 6), _bf("slot0", 70, 3), _bf("tail", 96, 8)),
-    _pfmt("device_store_raw", 14, {0: 0xE7, 2: 0x54, 6: 0x20, 11: 0x10},
+    _pfmt("device_store_raw", 14, {0: 0xE7, 2: 0x54, 6: 0x20},
           _bf("data", 25, 7), _bf("binding", 32, 8), _bf("index", 40, 8),
-          _bf("release_idx", 48, 1), _bf("b8", 64, 8), _bf("tail", 96, 8)),
+          _bf("release_idx", 48, 1), _bf("b8", 64, 8), _bf("b11", 88, 8), _bf("tail", 96, 8)),
     _pfmt("device_atomic_raw", 14, {0: 0x67, 1: 0x01, 2: 0x54, 7: 0x80, 12: 0x40, 13: 0x02},
           _bf("binding", 40, 7), _bf("data", 47, 7), _bf("index", 55, 7),
           _bf("ret_tag", 73, 1), _bf("op", 97, 5)),
-    _pfmt("local_store", 14, {0: 0xE7, 1: 0x02, 2: 0x54, 9: 0x02},
-          _bf("data", 25, 7), _bf("root", 34, 6), _bf("index", 42, 7), _bf("release_idx", 55, 1),
-          _bf("fmt", 64, 8), _bf("offset", 75, 13), _bf("tail_lo", 88, 8), _bf("tail_hi", 96, 8)),
-    _pfmt("private_load", 12, {0: 0x6F, 2: 0x54, 5: 0x02, 10: 0x02},
-          _bf("data", 25, 7), _bf("index", 33, 7), _bf("fmt", 48, 6), _bf("slot0", 54, 3),
-          _bf("offset", 64, 13), _sbf("shift", (79, 1), (80, 1))),
-    _pfmt("private_store", 10, {0: 0xEF, 2: 0x54, 5: 0x02, 9: 0x40},
-          _bf("data", 25, 7), _bf("index", 33, 7), _bf("disc_idx", 43, 1), _bf("fmt", 48, 8),
-          _bf("disc_data", 56, 2), _bf("offset", 62, 13), _bf("shift", 76, 2)),
-    _pfmt("shared_load", 14, {0: 0x67, 1: 0x02, 2: 0x54, 9: 0x08},
-          _bf("data", 25, 7), _bf("root", 34, 6), _bf("index", 42, 7), _bf("disc_idx", 55, 1),
-          _bf("width_tag", 64, 8), _bf("slot0", 72, 3), _bf("offset", 77, 13),
-          _bf("tail_lo", 94, 2), _bf("tail_hi", 96, 8)),
-    _pfmt("shared_store", 14, {0: 0xE7, 1: 0x02, 2: 0x54, 9: 0x02, 12: 0x02},
-          _bf("data", 25, 7), _bf("root", 34, 6), _bf("index", 42, 7), _bf("disc_idx", 55, 1),
-          _bf("width_tag", 64, 8), _bf("offset", 75, 13), _bf("tail_lo", 88, 8)),
-    _pfmt("mma_f32", 12, {0: 0xCF, 1: 0x02, 2: 0x54, 9: 0x40, 10: 0x24},
-          _bf("dst", 24, 7), _sbf("src_a", (41, 6), (40, 1)), _bf("src_b", 49, 7), _bf("c_enc", 56, 8),
-          _bf("ty_a", 65, 2), _bf("ty_b", 67, 2), _bf("ty_c", 69, 2), _bf("has_c", 88, 1)),
-    _pfmt("mma_f16", 12, {0: 0xCF, 2: 0x54, 4: 0x02, 8: 0x10, 9: 0x42},
-          BF_DST_LIN, _bf("src_a", 41, 7), _bf("src_b", 49, 7), _bf("src_c", 57, 7), _bf("has_c", 83, 1)),
-    _pfmt("pack_norm_part", 10, {0: 0x97, 1: 0x04, 2: 0x54, 4: 0x02, 8: 0x44},
-          _bf("hi_half", 24, 1), BF_DST_LIN,
-          _bf("a_hi", 41, 1), _bf("a", 42, 7),
-          _bf("b_hi", 50, 1), _bf("b", 51, 7),
-          _bf("a_type", 59, 2), _bf("b_type", 61, 2), _bf("b9", 72, 8)),
-    _pfmt("pack_format", 14, {0: 0xA7, 1: 0x06, 2: 0x54, 4: 0x02, 9: 0xA0, 10: 0x0A, 11: 0x88, 12: 0x24},
-          BF_DST_LIN, _bf("rgb_flag", 68, 1), _bf("rgba_flag", 85, 1), _bf("b13", 104, 8)),
     _pfmt("i2f", 8, {0: 0xA7, 1: 0x07, 2: 0x54, 4: 0x03, 6: 0x80},
           BF_DST_LIN, BF_SRC0_LIN, _bf("b6_type", 50, 2), _bf("disc", 53, 1), _bf("b7", 56, 8)),
     _pfmt("f2i", 10, {0: 0x27, 1: 0x07, 2: 0x54, 4: 0x03, 6: 0x90},
@@ -2260,19 +2218,10 @@ PACK_FORMATS: tuple[PackFormat, ...] = (
     _pfmt("shift_log", 12, {0: 0x27, 2: 0x54, 4: 0x02, 8: 0xF0, 9: 0x10, 10: 0x01},
           _bf("is_ushr", 7, 1), BF_DST_LIN, BF_SRC0_LIN, _bf("disc0", 72, 1),
           _bf("disc1", 73, 1), _bf("is_var", 82, 1), _bf("width", 84, 6)),
-    _pfmt("half_sat", 8, {2: 0x14, 3: 0x80, 4: 0x01, 5: 0x02, 7: 0x02},
-          BF_DST_SCAT44, _sbf("src", (9, 6), (40, 1)), _bf("retain", 15, 1), _bf("disc", 19, 1)),
-    _pfmt("ior_uniform", 10, {0: 0x0B, 1: 0x01, 2: 0x37, 3: 0x01, 4: 0x82, 5: 0x08},
-          BF_DST_SCAT44, _sbf("uni", (9, 6), (19, 1), (40, 1)),
-          _sbf("src", (25, 6), (42, 1)), _bf("live", 31, 1), _bf("live_clr", 20, 1, overlay=True)),
     _pfmt("float2_imm", 8, {0: 0x09, 2: 0x34, 3: 0x01, 4: 0x80},
           BF_DST_SCAT44, _bf("enc", 8, 8), _bf("op_mul", 16, 1), _bf("sign", 19, 1),
           _bf("ext", 32, 1), _bf("low", 35, 1), _sbf("src", (25, 6), (42, 1)),
           _bf("neg0", 43, 1), _bf("live", 31, 1), _bf("disc", 20, 1, overlay=True), _bf("sat", 57, 1)),
-    _pfmt("half_conv_part", 8, {0: 0x01, 1: 0x01, 2: 0x1C, 3: 0x81, 5: 0x02},
-          _bf("widen_op", 3, 1), _bf("widen_w", 8, 1, overlay=True), BF_DST_SCAT44,
-          _sbf("src", (9, 6), (40, 1)), _bf("live", 15, 1), _bf("disc", 19, 1, overlay=True),
-          _bf("bfloat", 32, 1), _bf("dst_hi", 34, 1), _bf("src_hi", 35, 1), _bf("bf_b6", 54, 1)),
     _pfmt("pred_cmp", 10, {0: 0x0A, 2: 0x22},
           _bf("inv", 4, 1), _bf("bank", 5, 3), _bf("w0", 8, 1), _bf("s0_lo", 9, 6),
           _bf("ext", 16, 1), _bf("d0", 19, 1), _bf("d1", 20, 1), _bf("w1", 24, 1),
@@ -2572,6 +2521,230 @@ VIR_PACK_RULES: tuple[VirPackRule, ...] = (
                       "((I->immediate & 0xffu) == 0x82u || (I->immediate & 0xffu) == 0x42u || "
                       "(I->immediate & 0xffu) == 0xc2u || (I->immediate & 0xffu) == 0x62u || "
                       "(I->immediate & 0xffu) == 0x22u || (I->immediate & 0xffu) == 0xa2u)"),
+    VirPackRule("PACK_UNORM_2X16", 10, {0: 0x97, 1: 0x04, 2: 0x54, 4: 0x02, 8: 0x44, 9: 0x82},
+                (_fb(BF_DST_LIN, "dst"),
+                 _fb(41, 1, "!!(I->src_hi_mask & 1u)"), _fb(42, 7, "s0"),
+                 _fb(50, 1, "!!(I->src_hi_mask & 2u)"), _fb(51, 7, "s1"),
+                 _fb(59, 2, "(I->src_half_mask & 1u) ? 1u : 2u"),
+                 _fb(61, 2, "(I->src_half_mask & 2u) ? 1u : 2u")),
+                imm_max=0,
+                guard="agx_apple9_vir_dest_components(I) == 1 && !(I->src_hi_mask & ~I->src_half_mask)"),
+    VirPackRule("PACK_SNORM_2X16", 10, {0: 0x97, 1: 0x04, 2: 0x54, 4: 0x02, 8: 0x44, 9: 0x42},
+                (_fb(BF_DST_LIN, "dst"),
+                 _fb(41, 1, "!!(I->src_hi_mask & 1u)"), _fb(42, 7, "s0"),
+                 _fb(50, 1, "!!(I->src_hi_mask & 2u)"), _fb(51, 7, "s1"),
+                 _fb(59, 2, "(I->src_half_mask & 1u) ? 1u : 2u"),
+                 _fb(61, 2, "(I->src_half_mask & 2u) ? 1u : 2u")),
+                imm_max=0,
+                guard="agx_apple9_vir_dest_components(I) == 1 && !(I->src_hi_mask & ~I->src_half_mask)"),
+    VirPackRule("PACK_FORMAT", 14,
+                {0: 0xA7, 1: 0x06, 2: 0x54, 4: 0x02, 8: 0x10, 9: 0xA0, 10: 0x0A, 11: 0x88, 12: 0x24, 13: 0x08},
+                (_fb(BF_DST_LIN, "dst"),
+                 _fb(42, 7, "s0"), _fb(49, 1, "live0"), _fb(86, 1, "!live0"),
+                 _fb(51, 7, "s1"), _fb(58, 1, "live1"), _fb(87, 1, "!live1"),
+                 _fb(60, 7, "s2"), _fb(67, 1, "live2"), _fb(88, 1, "!live2")),
+                enc="AGX_APPLE9_ENC_PACK_FORMAT_RGB", nr_srcs=3, imm_max=0,
+                guard="!I->alu_src_uniform_mask && !I->alu_src_immediate_mask"),
+    VirPackRule("PACK_FORMAT", 14,
+                {0: 0xA7, 1: 0x06, 2: 0x54, 4: 0x02, 9: 0xA0, 10: 0x2A, 11: 0x88, 12: 0x24, 13: 0x11},
+                (_fb(BF_DST_LIN, "dst"),
+                 _fb(42, 7, "s0"), _fb(49, 1, "live0"), _fb(86, 1, "!live0"),
+                 _fb(51, 7, "s1"), _fb(58, 1, "live1"), _fb(87, 1, "!live1"),
+                 _fb(60, 7, "s2"), _fb(67, 1, "live2"), _fb(88, 1, "!live2"),
+                 _fb(69, 7, "s3"), _fb(76, 1, "live3"), _fb(89, 1, "!live3")),
+                enc="AGX_APPLE9_ENC_PACK_FORMAT", nr_srcs=4,
+                guard="I->immediate == AGX_APPLE9_PACK_R10G10B10A2_UNORM && "
+                      "!I->alu_src_uniform_mask && !I->alu_src_immediate_mask"),
+    VirPackRule("UNPACK_HALF", 6, {0: 0x09, 2: 0x14, 3: 0x81, 5: 0x02},
+                (_fb(BF_DST_SCAT44, "dst"), _fb(_sbf("src", (9, 6), (40, 1)), "s0"),
+                 _fb(15, 1, "live0"), _fb(19, 1, "!live0"), _fb(35, 1, "I->immediate")),
+                imm_max=1),
+    VirPackRule("IMM", 2, {0: 0x0C}, (_fb(4, 4, "dst"), _fb(8, 7, "I->immediate")),
+                enc="AGX_APPLE9_ENC_MOV_IMM32", dest_max=16, imm_max=0x7f),
+    VirPackRule("IMM", 4, {0: 0x0B}, (_fb(BF_DST_SCAT_LO, "dst"),),
+                enc="AGX_APPLE9_ENC_MOV_IMM32", dest_max=64, imm_max=0),
+    VirPackRule("IMM", 8, {0: 0x0C, 1: 0x80, 2: 0x02},
+                (_fb(_sbf("dst", (4, 4), (22, 2), (19, 1)), "dst"),
+                 _fb(_sbf("val", (8, 7), (33, 4), (42, 2), (48, 8), (56, 4), (25, 7)), "I->immediate")),
+                enc="AGX_APPLE9_ENC_MOV_IMM32"),
+    VirPackRule("GET_SR", 4, {0: 0x0C, 2: 0x10, 3: 0x06},
+                (_fb(BF_DST_SCAT_LO, "dst"), _fb(8, 8, "I->immediate & 0xffu")),
+                enc="*", dest_max=64,
+                guard="(I->encoding == AGX_APPLE9_ENC_GET_COVERAGE ? I->immediate == 0x10c2u "
+                      ": (I->encoding == AGX_APPLE9_ENC_GET_DRAW_ID && "
+                      "(I->immediate == 0x10ddu || I->immediate == 0x10d8u))) && "
+                      "I->producer_scoreboard_slot == AGX_APPLE9_SCOREBOARD_SLOT_1"),
+    VirPackRule("GET_SR", 8, {0: 0x0C, 2: 0x11, 3: 0x06},
+                (_fb(BF_DST_SCAT60, "dst"), _fb(8, 8, "I->immediate & 0xffu")),
+                enc="*",
+                guard="(I->encoding == AGX_APPLE9_ENC_GET_COVERAGE ? I->immediate == 0x10c2u "
+                      ": (I->encoding == AGX_APPLE9_ENC_GET_DRAW_ID && "
+                      "(I->immediate == 0x10ddu || I->immediate == 0x10d8u))) && "
+                      "I->producer_scoreboard_slot == AGX_APPLE9_SCOREBOARD_SLOT_1"),
+    VirPackRule("GET_SR", 4, {0: 0x04, 2: 0x10, 3: 0x06},
+                (_fb(BF_DST_SCAT_LO, "dst"), _fb(8, 8, "I->immediate & 0xffu")),
+                enc="AGX_APPLE9_ENC_GET_SR16", dest_max=64,
+                guard="I->producer_scoreboard_slot == AGX_APPLE9_SCOREBOARD_SLOT_NONE"),
+    VirPackRule("GET_SR", 8, {0: 0x04, 2: 0x11, 3: 0x06},
+                (_fb(BF_DST_SCAT60, "dst"), _fb(8, 8, "I->immediate & 0xffu")),
+                enc="AGX_APPLE9_ENC_GET_SR16",
+                guard="I->producer_scoreboard_slot == AGX_APPLE9_SCOREBOARD_SLOT_NONE"),
+    VirPackRule("GET_SR", 4, {0: 0x0C, 3: 0x06},
+                (_fb(BF_DST_SCAT_LO, "dst"), _fb(8, 8, "I->immediate & 0xffu"),
+                 _fb(16, 6, "(I->immediate >> 8) & 0x3fu"),
+                 _fb(BF_SLOT0_29, "I->producer_scoreboard_slot ? I->producer_scoreboard_slot - 1u : 0u")),
+                enc="AGX_APPLE9_ENC_GET_SR", dest_max=64,
+                guard="!((I->immediate >> 8) & 0xc0u) && "
+                      "I->producer_scoreboard_slot <= AGX_APPLE9_SCOREBOARD_SLOT_6"),
+    VirPackRule("GET_SR", 8, {0: 0x0C, 2: 0x01, 3: 0x06},
+                (_fb(BF_DST_SCAT60, "dst"), _fb(8, 8, "I->immediate & 0xffu"),
+                 _fb(17, 5, "(I->immediate >> 9) & 0x1fu"),
+                 _fb(BF_SLOT0_29, "I->producer_scoreboard_slot ? I->producer_scoreboard_slot - 1u : 0u")),
+                enc="AGX_APPLE9_ENC_GET_SR_EXTENDED",
+                guard="!((I->immediate >> 8) & 0xc1u) && "
+                      "I->producer_scoreboard_slot <= AGX_APPLE9_SCOREBOARD_SLOT_6"),
+    VirPackRule("IOR_UNIFORM", 4, {0: 0x0B, 2: 0x01, 3: 0x08},
+                (_fb(BF_DST_SCAT_LO, "dst"),
+                 _fb(_sbf("uni", (9, 6), (19, 1), (28, 1)), "I->immediate")),
+                enc="AGX_APPLE9_ENC_UNIFORM_MOVE", nr_srcs=0, dest_max=64,
+                imm_max="AGX_APPLE9_UNIFORM_COUNT - 1"),
+    VirPackRule("IOR_UNIFORM", 10, {0: 0x0B, 1: 0x01, 2: 0x07, 4: 0x82},
+                (_fb(BF_DST_SCAT44, "dst"),
+                 _fb(_sbf("uni", (9, 6), (19, 1), (40, 1)), "I->immediate")),
+                enc="AGX_APPLE9_ENC_UNIFORM_MOVE", nr_srcs=0,
+                imm_max="AGX_APPLE9_UNIFORM_COUNT - 1",
+                dep_layout="AGX_APPLE9_DEPENDENCY_MASK_45_47_61_63"),
+    VirPackRule("IOR_UNIFORM", 10, {0: 0x0B, 1: 0x01, 2: 0x27, 3: 0x01, 4: 0x82, 5: 0x08},
+                (_fb(BF_DST_SCAT44, "dst"),
+                 _fb(_sbf("uni", (9, 6), (19, 1), (40, 1)), "I->immediate"),
+                 _fb(_sbf("src", (25, 6), (42, 1)), "s0"),
+                 _fb(31, 1, "live0"), _fb(20, 1, "!live0")),
+                enc="AGX_APPLE9_ENC_LOGIC_UNIFORM", nr_srcs=1,
+                imm_max="AGX_APPLE9_UNIFORM_COUNT - 1"),
+    VirPackRule("FSAT", 8, {2: 0x14, 3: 0x80, 4: 0x01, 5: 0x02, 7: 0x02},
+                (_fb(BF_DST_SCAT44, "dst"), _fb(_sbf("src", (9, 6), (40, 1)), "s0"),
+                 _fb(15, 1, "live0"), _fb(19, 1, "!live0")),
+                enc="AGX_APPLE9_ENC_HALF_SAT", imm_max=0,
+                guard="!I->alu_src_uniform_mask && !I->alu_src_immediate_mask && "
+                      "!I->src_abs_mask && !I->src_neg_mask"),
+    VirPackRule("FSAT", 8, {0: 0x09, 1: 0x81, 2: 0x24, 3: 0x01, 4: 0x81, 7: 0x02},
+                (_fb(BF_DST_SCAT44, "dst"), _fb(_sbf("src", (25, 6), (42, 1)), "s0"),
+                 _fb(43, 1, "I->src_neg_mask & 1u"), _fb(31, 1, "live0"), _fb(20, 1, "!live0")),
+                enc="AGX_APPLE9_ENC_FLOAT2_IMMEDIATE_EXTENDED",
+                guard="!I->src_abs_mask && !(I->src_neg_mask & ~1u)"),
+    VirPackRule("OBJECT_CALL", 10, {0: 0x8F, 1: 0x10, 2: 0x54},
+                (_fb(24, 32, "I->immediate"),
+                 _fb(56, 16, "((int32_t)I->immediate < 0) ? 0xffffu : 0u")),
+                check_no_dest=True, guard="!(I->immediate & 1u)"),
+    VirPackRule("JMP_EXEC_ANY", 10, {0: 0x0F, 1: 0x00, 2: 0x54},
+                (_fb(24, 32, "I->immediate"),
+                 _fb(56, 16, "((int32_t)I->immediate < 0) ? 0xffffu : 0u")),
+                guard="!(I->immediate & 1u)"),
+    VirPackRule("JMP_EXEC_NONE", 10, {0: 0x0F, 1: 0x01, 2: 0x54},
+                (_fb(24, 32, "I->immediate"),
+                 _fb(56, 16, "((int32_t)I->immediate < 0) ? 0xffffu : 0u")),
+                guard="!(I->immediate & 1u)"),
+    VirPackRule("MESH_CONTROL", 6, {0: 0x57, 1: 0x03, 2: 0x54, 5: 0x30},
+                (_fb(24, 1, "I->src_hi_mask & 1u"), _fb(25, 7, "s0"),
+                 _fb(33, 1, "(I->src_hi_mask >> 1) & 1u"), _fb(34, 7, "s1"),
+                 _fb(42, 1, "I->mesh_control42")),
+                check_no_dest=True, imm_max=0,
+                guard="!I->dest_components && !I->memory_bits && !I->memory_components && "
+                      "!I->src_sext_mask && !I->src_abs_mask && !I->src_neg_mask && "
+                      "(!I->producer_scoreboard_slot || I->producer_scoreboard_slot == AGX_APPLE9_SCOREBOARD_SLOT_1) && "
+                      "I->src_half_mask == 3u && !(I->src_hi_mask & ~3u) && "
+                      "!(I->live_after_mask & ~2u) && !I->mesh_release"),
+    VirPackRule("MESH_SUBMIT_SCALAR", 6, {0: 0xD7, 1: 0x06, 2: 0x54, 4: 0x06},
+                (_fb(24, 7, "s0"), _fb(31, 1, "I->mesh_release")),
+                check_no_dest=True, imm_max=0,
+                src_max=("AGX_APPLE9_GPR_COUNT - 1", "AGX_APPLE9_GPR_COUNT"),
+                src_contig=((0, 2),),
+                guard="!I->dest_components && !I->memory_bits && !I->memory_components && "
+                      "!I->src_sext_mask && !I->src_abs_mask && !I->src_neg_mask && "
+                      "!I->producer_scoreboard_slot && !I->src_half_mask && "
+                      "!I->src_hi_mask && !I->mesh_control42 && !I->live_after_mask"),
+    VirPackRule("MESH_SUBMIT_CHANNEL", 6, {0: 0xD7, 1: 0x06, 2: 0x54, 4: 0x16},
+                (_fb(24, 7, "s0"), _fb(31, 1, "I->mesh_release")),
+                check_no_dest=True, imm_max=0,
+                src_max=("AGX_APPLE9_GPR_COUNT - 1", "AGX_APPLE9_GPR_COUNT"),
+                src_contig=((0, 2),),
+                guard="!I->dest_components && !I->memory_bits && !I->memory_components && "
+                      "!I->src_sext_mask && !I->src_abs_mask && !I->src_neg_mask && "
+                      "!I->producer_scoreboard_slot && !I->src_half_mask && "
+                      "!I->src_hi_mask && !I->mesh_control42 && !I->live_after_mask"),
+    VirPackRule("PRIVATE_LOAD", 12, {0: 0x6F, 2: 0x54, 5: 0x02, 10: 0x02},
+                (_fb(25, 7, "dst"), _fb(33, 7, "s0"),
+                 _fb(48, 6, "apple9_private_fmt(I)->fmt"), _fb(54, 3, "slot0"),
+                 _fb(64, 13, "I->immediate"),
+                 _fb(_sbf("sh", (79, 1), (80, 1)), "apple9_private_fmt(I)->shift")),
+                nr_srcs=1, prod_slot=True,
+                guard="apple9_local_mem_valid(I, phys, true, true)"),
+    VirPackRule("PRIVATE_STORE", 10, {0: 0xEF, 2: 0x54, 5: 0x02, 9: 0x40},
+                (_fb(25, 7, "phys[I->src[0]]"), _fb(33, 7, "phys[I->src[I->nr_srcs - 1]]"),
+                 _fb(43, 1, "!(I->live_after_mask & BITFIELD_BIT(I->nr_srcs - 1))"),
+                 _fb(48, 8, "apple9_private_fmt(I)->fmt"),
+                 _fb(56, 2, "((!I->memory_bits || I->memory_bits == 32) && I->nr_srcs == 2u && "
+                            "!(I->live_after_mask & 1u)) ? 3u : 0u"),
+                 _fb(62, 13, "I->immediate"), _fb(76, 2, "apple9_private_fmt(I)->shift")),
+                nr_srcs="*", check_no_dest=True,
+                guard="apple9_local_mem_valid(I, phys, true, false)"),
+    VirPackRule("SHARED_LOAD", 14, {0: 0x67, 1: 0x02, 2: 0x54, 9: 0x08},
+                (_fb(25, 7, "dst"), _fb(34, 6, "I->immediate"), _fb(42, 7, "s0"),
+                 _fb(55, 1, "!live0"), _fb(64, 8, "apple9_shared_fmt(I)->width_tag"),
+                 _fb(72, 3, "slot0"), _fb(77, 13, "(uint32_t)I->memory_offset"),
+                 _fb(94, 2, "apple9_shared_fmt(I)->load_lo >> 6"),
+                 _fb(96, 8, "apple9_shared_fmt(I)->load_hi")),
+                nr_srcs=1, prod_slot=True,
+                guard="apple9_local_mem_valid(I, phys, false, true)"),
+    VirPackRule("SHARED_STORE", 14, {0: 0xE7, 1: 0x02, 2: 0x54, 9: 0x02},
+                (_fb(25, 7, "s0"), _fb(34, 6, "I->immediate"),
+                 _fb(64, 8, "I->memory_bits == 8 ? 0x84u : I->memory_bits == 16 ? 0x04u : 0x44u"),
+                 _fb(75, 13, "(uint32_t)I->memory_offset"),
+                 _fb(88, 8, "I->memory_bits == 32 ? 0x30u : I->memory_bits == 16 ? 0x20u : 0x10u")),
+                enc="AGX_APPLE9_ENC_LOCAL_STORE", nr_srcs=1, check_no_dest=True, imm_max=63,
+                guard="I->local_index_kind == AGX_APPLE9_LOCAL_INDEX_NONE && "
+                      "I->dest_components == 0 && "
+                      "(I->memory_bits == 8 || I->memory_bits == 16 || I->memory_bits == 32) && "
+                      "I->memory_offset >= 0 && I->memory_offset < 8192"),
+    VirPackRule("SHARED_STORE", 14, {0: 0xE7, 1: 0x02, 2: 0x54, 9: 0x02, 12: 0x02},
+                (_fb(25, 7, "s0"), _fb(34, 6, "I->immediate"), _fb(42, 7, "s1"),
+                 _fb(55, 1, "!live1"),
+                 _fb(64, 8, "I->memory_bits == 8 ? 0x84u : I->memory_bits == 16 ? 0x04u : 0x44u"),
+                 _fb(75, 13, "(uint32_t)I->memory_offset"),
+                 _fb(88, 8, "I->memory_bits == 32 ? 0x30u : I->memory_bits == 16 ? 0x20u : 0x10u")),
+                enc="AGX_APPLE9_ENC_LOCAL_STORE_INDEXED", nr_srcs=2, check_no_dest=True, imm_max=63,
+                guard="I->local_index_kind == AGX_APPLE9_LOCAL_INDEX_GPR && "
+                      "I->dest_components == 0 && "
+                      "(I->memory_bits == 8 || I->memory_bits == 16 || I->memory_bits == 32) && "
+                      "I->memory_offset >= 0 && I->memory_offset < 8192"),
+    VirPackRule("SHARED_STORE", 14, {0: 0xE7, 1: 0x02, 2: 0x54, 9: 0x02, 12: 0x02},
+                (_fb(25, 7, "phys[I->src[0]]"), _fb(34, 6, "I->immediate"),
+                 _fb(42, 7, "phys[I->src[I->nr_srcs - 1]]"),
+                 _fb(55, 1, "!(I->live_after_mask & BITFIELD_BIT(I->nr_srcs - 1))"),
+                 _fb(64, 8, "apple9_shared_fmt(I)->width_tag"),
+                 _fb(75, 13, "(uint32_t)I->memory_offset"),
+                 _fb(88, 8, "apple9_shared_fmt(I)->store_lo")),
+                enc="AGX_APPLE9_ENC_SHARED_STORE", nr_srcs="*", check_no_dest=True,
+                guard="apple9_local_mem_valid(I, phys, false, false)"),
+    VirPackRule("MMA", 12, {0: 0xCF, 1: 0x02, 2: 0x54, 9: 0x40, 10: 0x24},
+                (_fb(24, 7, "dst"),
+                 _fb(_sbf("src_a", (41, 6), (40, 1)), "apple9_mma_src_reg(I, phys, 0)"),
+                 _fb(49, 7, "apple9_mma_src_reg(I, phys, 1)"),
+                 _fb(56, 8, "apple9_mma_c_enc(I, phys)"),
+                 _fb(65, 2, "agx_apple9_mma_src_type(I->immediate, 0)"),
+                 _fb(67, 2, "agx_apple9_mma_src_type(I->immediate, 1)"),
+                 _fb(69, 2, "agx_apple9_mma_has_c(I->immediate) ? agx_apple9_mma_src_type(I->immediate, 2) : AGX_APPLE9_MMA_F32"),
+                 _fb(88, 1, "agx_apple9_mma_has_c(I->immediate)")),
+                enc="AGX_APPLE9_ENC_MMA_F32", nr_srcs="*", has_dest=True, dest_max=256,
+                guard="apple9_mma_valid(I, phys, AGX_APPLE9_MMA_F32)"),
+    VirPackRule("MMA", 12, {0: 0xCF, 2: 0x54, 4: 0x02, 8: 0x10, 9: 0x42},
+                (_fb(BF_DST_LIN, "dst"),
+                 _fb(41, 7, "apple9_mma_src_reg(I, phys, 0)"),
+                 _fb(49, 7, "apple9_mma_src_reg(I, phys, 1)"),
+                 _fb(57, 7, "apple9_mma_src_reg(I, phys, 2)"),
+                 _fb(83, 1, "agx_apple9_mma_has_c(I->immediate)")),
+                enc="AGX_APPLE9_ENC_MMA_F16", nr_srcs="*", has_dest=True, dest_max=256,
+                guard="apple9_mma_valid(I, phys, AGX_APPLE9_MMA_F16)"),
     VirPackRule("HALF_CONV", 6, {0: 0x01, 1: 0x01, 2: 0x1C, 3: 0x81, 5: 0x02},
                 (_fb(3, 1, "!!(I->immediate & AGX_APPLE9_HALF_CONV_WIDEN)"),
                  _fb(_bf("widen_w", 8, 1, overlay=True), "!(I->immediate & AGX_APPLE9_HALF_CONV_WIDEN)"),
@@ -2786,9 +2959,11 @@ def render_pack_header(opcodes: tuple[VirOpcode, ...]) -> str:
             enc = rule.enc or op_info.fixed_encoding
             nr_srcs = rule.nr_srcs if rule.nr_srcs is not None else op_info.arity
             has_dest = rule.has_dest if rule.has_dest is not None else (P_NO_DEST not in op_info.props)
-            conds = [f"I->nr_srcs == {nr_srcs}u"]
+            conds = []
             if enc != "*":
-                conds.insert(0, f"I->encoding == {enc}")
+                conds.append(f"I->encoding == {enc}")
+            if nr_srcs != "*":
+                conds.append(f"I->nr_srcs == {nr_srcs}u")
             if has_dest:
                 conds.append("I->dest != AGX_APPLE9_VREG_INVALID")
             elif rule.check_no_dest:
@@ -2821,21 +2996,22 @@ def render_pack_header(opcodes: tuple[VirOpcode, ...]) -> str:
                 for c in range(1, count):
                     contig_of[start + c] = (start, c)
             align_of = dict(rule.src_align)
-            for s in range(nr_srcs):
-                lines.append(f"         if (I->src[{s}] == AGX_APPLE9_VREG_INVALID) break;")
-                lines.append(f"         const unsigned s{s} = phys[I->src[{s}]];")
-                smax = (rule.src_max[s] if isinstance(rule.src_max, tuple)
-                        else (rule.src_max if rule.src_max is not None else "AGX_APPLE9_GPR_COUNT"))
-                if str(smax) != "256":
-                    lines.append(f"         if (!(s{s} < ({smax}))) break;")
-                if s in align_of:
-                    lines.append(f"         if (s{s} & {align_of[s]}u) break;")
-                if s in contig_of:
-                    base_s, off_s = contig_of[s]
-                    lines.append(f"         if (s{s} != s{base_s} + {off_s}) break;")
-            for s in range(nr_srcs):
-                if f"live{s}" in joined:
-                    lines.append(f"         const bool live{s} = !!(I->live_after_mask & BITFIELD_BIT({s}));")
+            if isinstance(nr_srcs, int):
+                for s in range(nr_srcs):
+                    lines.append(f"         if (I->src[{s}] == AGX_APPLE9_VREG_INVALID) break;")
+                    lines.append(f"         const unsigned s{s} = phys[I->src[{s}]];")
+                    smax = (rule.src_max[s] if isinstance(rule.src_max, tuple)
+                            else (rule.src_max if rule.src_max is not None else "AGX_APPLE9_GPR_COUNT"))
+                    if str(smax) != "256":
+                        lines.append(f"         if (!(s{s} < ({smax}))) break;")
+                    if s in align_of:
+                        lines.append(f"         if (s{s} & {align_of[s]}u) break;")
+                    if s in contig_of:
+                        base_s, off_s = contig_of[s]
+                        lines.append(f"         if (s{s} != s{base_s} + {off_s}) break;")
+                for s in range(nr_srcs):
+                    if f"live{s}" in joined:
+                        lines.append(f"         const bool live{s} = !!(I->live_after_mask & BITFIELD_BIT({s}));")
             if rule.prod_slot and "slot0" in joined:
                 lines.append("         const unsigned slot0 = I->producer_scoreboard_slot - 1u;")
 

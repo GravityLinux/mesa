@@ -12736,7 +12736,14 @@ TEST(Apple9Allocator, IndirectStoreRejectsBrokenAddressTuple)
    uint32_t index = agx_apple9_vir_input(&p, 12);
    uint32_t value = agx_apple9_vir_input(&p, 14);
    ASSERT_TRUE(agx_apple9_vir_emit_device_store(&p, 0, index, &value, 1, 32));
-   ASSERT_TRUE(agx_apple9_vir_set_device_store_address(&p, address));
+   {
+      auto *st = agx_apple9_last_instr(&p);
+      st->encoding = AGX_APPLE9_ENC_DEVICE_STORE_INDIRECT;
+      st->memory_global = true;
+      st->src[st->nr_srcs++] = address;
+      st->src[st->nr_srcs++] = address + 1;
+      agx_apple9_invalidate_uses(&p);
+   }
    const char *reason = nullptr;
    ASSERT_TRUE(agx_apple9_assign_vir_scoreboard_slots(&p, &reason)) << reason;
    ASSERT_TRUE(agx_apple9_allocate_publications(&p, &reason)) << reason;
@@ -13421,10 +13428,19 @@ TEST_F(Apple9Completion, PointerTupleRetiresAtRetainedAddressUse)
 {
    auto zero = imm(0);
    auto address = load(zero, 0, 2);
+   auto attach_load_addr = [&](uint32_t addr) {
+      auto *ld = agx_apple9_last_instr(&p);
+      ld->encoding = AGX_APPLE9_ENC_DEVICE_LOAD_INDIRECT;
+      ld->immediate = 0;
+      ld->memory_global = true;
+      ld->src[ld->nr_srcs++] = addr;
+      ld->src[ld->nr_srcs++] = addr + 1;
+      agx_apple9_invalidate_uses(&p);
+   };
    auto first = load(zero, 1);
-   ASSERT_TRUE(agx_apple9_vir_set_load_address(&p, first, address));
+   attach_load_addr(address);
    auto second = load(zero, 2);
-   ASSERT_TRUE(agx_apple9_vir_set_load_address(&p, second, address));
+   attach_load_addr(address);
    output(first, 0);
    output(second, 1);
    const char *reason = nullptr;
@@ -23916,6 +23932,7 @@ TEST(Apple9IsaUncap, WaveR2Commit1TextureImageBlockTilePubUncaps)
       ASSERT_TRUE(agx_apple9_vir_emit_device_store(&p, 0, u, &out, 1, 32));
 
       ASSERT_TRUE(agx_apple9_allocate_shared(&p, b.shader, &reason)) << (reason ?: "");
+      ASSERT_TRUE(agx_apple9_validate_vir_allocation(&p, &reason)) << (reason ?: "");
       bool saw_odd_1d = false, saw_fetch0_align2 = false;
       unsigned pub_mov_count = 0;
       agx_apple9_foreach_instr_global(&p, _b, ins) {
@@ -23945,6 +23962,166 @@ TEST(Apple9IsaUncap, WaveR2Commit1TextureImageBlockTilePubUncaps)
       EXPECT_TRUE(saw_fetch0_align2);
       agx_apple9_vir_finish(&p);
       ralloc_free(b.shader);
+
+      /* 8b. Pre-expansion validator accepts adjacent 1D cr0/cr1 single-word
+       *     PUBLICATION_TUPLE(ENC_LOGIC_EXPORT) + 1D TEXTURE_SAMPLE (1-word
+       *     read mask 0x01, not 0x03). */
+      {
+         agx_apple9_vir_program vp;
+         agx_apple9_vir_init(&vp);
+         uint32_t c0 = agx_apple9_vir_input(&vp, 0);
+         uint32_t c1 = agx_apple9_vir_input(&vp, 1);
+         uint32_t s0 = a9_tex_1d(&vp, c0, AGX_APPLE9_VREG_INVALID,
+                                 AGX_APPLE9_VREG_INVALID, 0, 0, false);
+         uint32_t s1 = a9_tex_1d(&vp, c1, AGX_APPLE9_VREG_INVALID,
+                                 AGX_APPLE9_VREG_INVALID, 0, 0, false);
+         ASSERT_NE(s0, AGX_APPLE9_VREG_INVALID);
+         ASSERT_NE(s1, AGX_APPLE9_VREG_INVALID);
+         ASSERT_TRUE(agx_apple9_assign_vir_scoreboard_slots(&vp, &reason)) << (reason ?: "");
+         ASSERT_TRUE(agx_apple9_allocate_publications(&vp, &reason)) << (reason ?: "");
+         unsigned next_gpr = 4;
+         for (unsigned v = 0; v < vp.value_count; ++v) {
+            if (vp.publication[v])
+               continue;
+            vp.phys[v] = vp.fixed_phys[v] != AGX_APPLE9_PHYS_INVALID ? vp.fixed_phys[v] : next_gpr++;
+         }
+         vp.dependencies_finalized = true;
+         ASSERT_TRUE(agx_apple9_validate_vir_allocation(&vp, &reason)) << (reason ?: "");
+         agx_apple9_vir_finish(&vp);
+      }
+
+      /* 8c. 1D non-array publisher at cr >= 64 (10B pub_mov10) reading a
+       *     pending async load coord emits a standalone WAIT before the
+       *     synchronous 10B PUB_MOV and validates cleanly. */
+      {
+         nir_builder b1 = nir_builder_init_simple_shader(
+            MESA_SHADER_FRAGMENT, NULL, "r2_1d_cr64_async");
+         agx_apple9_vir_program p1;
+         agx_apple9_vir_init(&p1);
+         uint32_t idx = agx_apple9_vir_emit(&p1, AGX_APPLE9_VIR_IMM,
+                                            AGX_APPLE9_ENC_MOV_IMM32, NULL, 0, 0);
+         /* Occupy cr0..cr63 with 64 live varying exports so the 1D sample pub
+          * lands at cr64 (forcing the 10B pub_mov10 encoding). */
+         for (unsigned e = 0; e < 64; ++e) {
+            uint32_t pair[2] = {idx, idx};
+            uint32_t pub = agx_apple9_vir_emit(&p1, AGX_APPLE9_VIR_IOR,
+                                               AGX_APPLE9_ENC_LOGIC_EXPORT, pair, 2, 0);
+            ASSERT_NE(pub, AGX_APPLE9_VREG_INVALID);
+            ASSERT_TRUE(agx_apple9_vir_emit_side_effect(
+               &p1, AGX_APPLE9_VIR_VARY_STORE, AGX_APPLE9_ENC_VARY_STORE, &pub, 1, e));
+         }
+         agx_apple9_device_load_contract lc = {
+            .index_kind = AGX_APPLE9_DEVICE_LOAD_INDEX_RETAINED_GPR,
+            .flags = 0,
+            .scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_AUTO,
+         };
+         uint32_t async_u = agx_apple9_vir_emit_device_load(&p1, 0, idx, &lc);
+         ASSERT_NE(async_u, AGX_APPLE9_VREG_INVALID);
+         uint32_t t64 = a9_tex_1d(&p1, async_u, AGX_APPLE9_VREG_INVALID,
+                                  AGX_APPLE9_VREG_INVALID, 0, 0, false);
+         ASSERT_NE(t64, AGX_APPLE9_VREG_INVALID);
+         ASSERT_TRUE(agx_apple9_vir_emit_device_store(&p1, 1, idx, &t64, 1, 32));
+
+         ASSERT_TRUE(agx_apple9_allocate_shared(&p1, b1.shader, &reason)) << (reason ?: "");
+         ASSERT_TRUE(agx_apple9_validate_vir_allocation(&p1, &reason)) << (reason ?: "");
+         bool saw_wait = false, saw_10b_pub = false;
+         agx_apple9_foreach_instr_global(&p1, _b, ins) {
+            if (ins->op == AGX_APPLE9_VIR_WAIT)
+               saw_wait = true;
+            if (ins->op == AGX_APPLE9_VIR_PUB_MOV) {
+               unsigned cr = p1.phys[ins->dest];
+               EXPECT_GE(cr, 64u);
+               EXPECT_EQ(ins->scoreboard_slot, AGX_APPLE9_SCOREBOARD_SLOT_NONE);
+               ASSERT_TRUE(agx_apple9_pack_vir_instruction(ins, p1.phys, &packed, &reason))
+                  << (reason ?: "");
+               EXPECT_EQ(packed.length, 10u);
+               saw_10b_pub = true;
+            }
+            if (ins->op == AGX_APPLE9_VIR_TEXTURE_SAMPLE) {
+               EXPECT_GE(p1.phys[ins->src[0]], 64u);
+               ASSERT_TRUE(agx_apple9_pack_vir_instruction(ins, p1.phys, &packed, &reason))
+                  << (reason ?: "");
+               EXPECT_EQ(packed.length, 20u);
+            }
+         }
+         EXPECT_TRUE(saw_wait);
+         EXPECT_TRUE(saw_10b_pub);
+         agx_apple9_vir_finish(&p1);
+         ralloc_free(b1.shader);
+      }
+   }
+}
+
+TEST(Apple9Packer, FloatImmediateO1MatchesExactReference)
+{
+   auto ref_narrow = [](uint32_t bits, uint8_t *enc) -> bool {
+      const uint32_t mag = bits & 0x7fffffffu;
+      *enc = 0;
+      for (unsigned e = 8; e < 16; ++e) {
+         for (unsigned m = 0; m < 8; ++m) {
+            float v = e == 8 ? (m / 8.0f) * 0.25f
+                             : (1.0f + m / 8.0f) * (1u << (e - 8)) * 0.125f;
+            uint32_t c;
+            memcpy(&c, &v, sizeof(c));
+            if (c == mag) {
+               *enc = (uint8_t)((e << 4) | (m << 1) | 1u);
+               return true;
+            }
+         }
+      }
+      return false;
+   };
+   auto ref_wide = [&](uint32_t bits, uint8_t *enc, bool *low) -> bool {
+      *low = false;
+      if (ref_narrow(bits, enc))
+         return true;
+      const uint32_t mag = bits & 0x7fffffffu;
+      for (unsigned e = 9; e < 16; ++e) {
+         for (unsigned m = 0; m < 16; m += 2) {
+            float v = (1.0f + (m + 1) / 16.0f) * (1u << (e - 8)) * 0.125f;
+            uint32_t c;
+            memcpy(&c, &v, sizeof(c));
+            if (c == mag) {
+               *enc = (uint8_t)((e << 4) | m | 1u);
+               *low = true;
+               return true;
+            }
+         }
+      }
+      return false;
+   };
+
+   auto check_bits = [&](uint32_t bits) {
+      uint8_t got_n = 0, exp_n = 0, got_w = 0, exp_w = 0;
+      bool got_l = false, exp_l = false;
+      bool ok_n = agx_apple9_encode_float_immediate(bits, &got_n);
+      bool ref_ok_n = ref_narrow(bits, &exp_n);
+      EXPECT_EQ(ok_n, ref_ok_n) << "bits=0x" << std::hex << bits;
+      EXPECT_EQ(got_n, exp_n) << "bits=0x" << std::hex << bits;
+
+      bool ok_w = agx_apple9_encode_float_immediate_wide(bits, &got_w, &got_l);
+      bool ref_ok_w = ref_wide(bits, &exp_w, &exp_l);
+      EXPECT_EQ(ok_w, ref_ok_w) << "bits=0x" << std::hex << bits;
+      EXPECT_EQ(got_w, exp_w) << "bits=0x" << std::hex << bits;
+      EXPECT_EQ(got_l, exp_l) << "bits=0x" << std::hex << bits;
+   };
+
+   /* Exhaustively test every encodable narrow & wide value, its +/-1 ULP
+    * neighbors, both signs, and IEEE-754 corner values. */
+   for (unsigned sgn : {0u, 0x80000000u}) {
+      for (unsigned e = 121; e <= 133; ++e) {
+         for (unsigned m = 0; m < 32; ++m) {
+            uint32_t base = sgn | (e << 23) | (m << 18);
+            check_bits(base);
+            if (base > sgn)
+               check_bits(base - 1);
+            check_bits(base + 1);
+         }
+      }
+      for (uint32_t edge : {0x00000000u, 0x00000001u, 0x007fffffu, 0x00800000u,
+                            0x3f800000u, 0x41f80000u, 0x42000000u, 0x7f7fffffu,
+                            0x7f800000u, 0x7fc00000u, 0x7fffffffu})
+         check_bits(sgn | edge);
    }
 }
 

@@ -43,6 +43,10 @@ bool agx_apple9_vir_publishes(const struct agx_apple9_vir_instr *instruction);
 unsigned agx_apple9_publication_bound(
    const struct agx_apple9_vir_instr *instruction);
 
+struct agx_apple9_vir_instr *agx_apple9_texture_handoff(
+   const struct agx_apple9_vir_program *program,
+   const struct agx_apple9_vir_instr *producer);
+
 unsigned agx_apple9_publication_end_instr(
    const struct agx_apple9_vir_program *program,
    const struct agx_apple9_vir_instr *pub);

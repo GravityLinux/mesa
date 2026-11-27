@@ -271,8 +271,6 @@ enum agx_apple9_vir_family {
    AGX_APPLE9_VIR_FAMILY_IADD,
    AGX_APPLE9_VIR_FAMILY_LOGIC,
    AGX_APPLE9_VIR_FAMILY_SHIFT,
-   AGX_APPLE9_VIR_FAMILY_UNIFORM,
-   AGX_APPLE9_VIR_FAMILY_MESH,
 };
 
 enum agx_apple9_vir_prop {
@@ -1186,8 +1184,6 @@ bool agx_apple9_layout_object_calls(struct agx_apple9_vir_program *program,
 
 uint32_t agx_apple9_vir_input(struct agx_apple9_vir_program *program,
                               unsigned phys);
-bool agx_apple9_vir_set_load_address(struct agx_apple9_vir_program *program,
-                                     uint32_t value, uint32_t address);
 
 #ifdef APPLE9_RA_VALIDATE
 uint32_t agx_apple9_vir_emit_device_load(
@@ -1399,9 +1395,6 @@ uint32_t agx_apple9_vir_emit_phi_canonical(struct agx_apple9_vir_program *progra
                                            struct agx_apple9_block *block,
                                            unsigned num_preds);
 
-bool
-agx_apple9_vir_set_device_store_address(struct agx_apple9_vir_program *program,
-                                        uint32_t address);
 bool agx_apple9_vir_emit_device_store(struct agx_apple9_vir_program *program,
                                       unsigned binding, uint32_t index,
                                       const uint32_t *data, unsigned components,
@@ -1411,8 +1404,6 @@ bool agx_apple9_vir_emit_device_atomic(
    const uint32_t *data, unsigned data_components,
    enum agx_apple9_atomic_op op, bool discard_result, uint32_t *result_out);
 
-bool agx_apple9_vir_set_device_atomic_address(
-   struct agx_apple9_vir_program *program, uint32_t address);
 #ifdef APPLE9_RA_VALIDATE
 bool agx_apple9_vir_set_device_load_index_kind(
    struct agx_apple9_vir_program *program, uint32_t value,
@@ -1463,28 +1454,19 @@ struct agx_apple9_packed_instruction {
 static_assert(sizeof(((struct agx_apple9_packed_instruction *)0)->bytes) == 20,
               "single Apple9 hardware instruction cannot exceed 20 bytes");
 
-/* Start-relative byte displacement, encoded in the branch's signed 48-bit
- * field. Unlike local CFG offsets, entry transfers may cross the signed-32-bit
- * range. */
-bool agx_apple9_pack_branch(bool any, int64_t displacement,
-                            struct agx_apple9_packed_instruction *packed);
-
 bool agx_apple9_pack_vir_instruction(
    const struct agx_apple9_vir_instr *instruction, const uint8_t *phys,
    struct agx_apple9_packed_instruction *packed, const char **reason);
 
 #ifdef APPLE9_RA_VALIDATE
+bool agx_apple9_pack_branch(bool any, int64_t displacement,
+                            struct agx_apple9_packed_instruction *packed);
 bool agx_apple9_pack_get_sr(unsigned dst, uint8_t selector, uint8_t datapath,
                             struct agx_apple9_packed_instruction *packed);
-#endif
-/* Multi-slot (1..6, or NONE for slot 1) GET_SR. Set extended=true for the
- * 8-byte r0..r95 form; extended=false emits the 4-byte r0..r63 form. */
 bool agx_apple9_pack_get_sr_ex(unsigned dst, uint8_t selector, uint8_t datapath,
                                enum agx_apple9_scoreboard_slot slot,
                                bool extended,
                                struct agx_apple9_packed_instruction *packed);
-/* Local-output stores use byte displacements and optional element indices.
- * Narrow data occupies the low half of a word-allocated SSA value. */
 bool agx_apple9_pack_local_store(unsigned data, unsigned root, unsigned index,
                                  unsigned bits,
                                  enum agx_apple9_local_index_kind index_kind,
@@ -1495,7 +1477,6 @@ bool agx_apple9_pack_mov_imm(unsigned dst, unsigned value,
                              struct agx_apple9_packed_instruction *packed);
 bool agx_apple9_pack_mov_imm32(unsigned dst, uint32_t value,
                                struct agx_apple9_packed_instruction *packed);
-#ifdef APPLE9_RA_VALIDATE
 bool agx_apple9_pack_mov(unsigned dst, unsigned src,
                          struct agx_apple9_packed_instruction *packed);
 bool agx_apple9_pack_device_load_u32(
@@ -1504,14 +1485,6 @@ bool agx_apple9_pack_device_load_u32(
    enum agx_apple9_scoreboard_slot incoming_slot,
    enum agx_apple9_scoreboard_slot producer_slot,
    struct agx_apple9_packed_instruction *packed);
-#endif
-
-/* Aligned native vector memory forms.  A load defines components consecutive
- * 32-bit GPRs beginning at dst and publishes the complete tuple through one
- * scoreboard slot.  A store consumes components consecutive GPRs beginning
- * at data and allocates no scoreboard slot of its own.  Device-store
- * access_desc bit 0 is the index last-use control: clear retains the index
- * GPR and set releases it after the address read. */
 bool agx_apple9_pack_device_load_vector_u32(
    unsigned dst, unsigned index, unsigned binding, unsigned components,
    enum agx_apple9_device_load_index_kind index_kind, uint8_t flags,
@@ -1547,6 +1520,7 @@ bool agx_apple9_pack_device_atomic(
    bool discard_result,
    enum agx_apple9_scoreboard_slot input_dependency,
    struct agx_apple9_packed_instruction *packed);
+#endif
 
 #ifdef __cplusplus
 }

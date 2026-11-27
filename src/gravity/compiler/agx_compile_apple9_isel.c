@@ -451,6 +451,34 @@ apple9_lower_global_address(struct apple9_dag_lower *lower, nir_def *address)
    return agx_apple9_vir_emit_collect(&lower->program, pair, 2);
 }
 
+static bool
+apple9_attach_indirect_address(struct agx_apple9_vir_program *program,
+                               struct agx_apple9_vir_instr *ins,
+                               uint32_t address)
+{
+   if (!ins || address >= program->value_count ||
+       address + 1 >= program->value_count)
+      return false;
+   if (ins->op == AGX_APPLE9_VIR_DEVICE_LOAD &&
+       ins->encoding == AGX_APPLE9_ENC_DEVICE_LOAD && ins->nr_srcs == 1) {
+      ins->encoding = AGX_APPLE9_ENC_DEVICE_LOAD_INDIRECT;
+      ins->immediate = 0;
+   } else if (ins->op == AGX_APPLE9_VIR_DEVICE_STORE &&
+              ins->encoding == AGX_APPLE9_ENC_DEVICE_STORE) {
+      ins->encoding = AGX_APPLE9_ENC_DEVICE_STORE_INDIRECT;
+   } else if (ins->op == AGX_APPLE9_VIR_DEVICE_ATOMIC &&
+              ins->encoding == AGX_APPLE9_ENC_DEVICE_ATOMIC) {
+      ins->encoding = AGX_APPLE9_ENC_DEVICE_ATOMIC_INDIRECT;
+   } else {
+      return false;
+   }
+   ins->memory_global = true;
+   ins->src[ins->nr_srcs++] = address;
+   ins->src[ins->nr_srcs++] = address + 1;
+   agx_apple9_invalidate_uses(program);
+   return true;
+}
+
 static uint32_t apple9_emit_dag_select_raw(struct apple9_dag_lower *lower,
                                            uint32_t cmp_a, uint32_t cmp_b,
                                            uint32_t if_true, uint32_t if_false,
@@ -2574,8 +2602,8 @@ apple9_lower_dag_scalar(struct apple9_dag_lower *lower, nir_scalar scalar)
                (nir_intrinsic_access(load->intr) &
                 (ACCESS_COHERENT | ACCESS_VOLATILE)) != 0;
             if (address != AGX_APPLE9_VREG_INVALID &&
-                !agx_apple9_vir_set_load_address(&lower->program, base,
-                                                 address))
+                !apple9_attach_indirect_address(&lower->program, memory,
+                                                address))
                return AGX_APPLE9_VREG_INVALID;
 
             if (u16_vec) {
@@ -2629,7 +2657,7 @@ apple9_lower_dag_scalar(struct apple9_dag_lower *lower, nir_scalar scalar)
          memory->device_load_flags = apple9_current_load_flags(lower);
          memory->producer_scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_AUTO;
          if (address != AGX_APPLE9_VREG_INVALID &&
-             !agx_apple9_vir_set_load_address(&lower->program, value, address))
+             !apple9_attach_indirect_address(&lower->program, memory, address))
             return AGX_APPLE9_VREG_INVALID;
          ++lower->active_emitted_load_count;
          ++lower->emitted_load_count;
@@ -3419,7 +3447,7 @@ apple9_emit_buffer_store(struct apple9_dag_lower *lower,
       (nir_intrinsic_access(store->intr) &
        (ACCESS_COHERENT | ACCESS_VOLATILE)) != 0;
    return address == AGX_APPLE9_VREG_INVALID ||
-          agx_apple9_vir_set_device_store_address(&lower->program, address);
+          apple9_attach_indirect_address(&lower->program, memory, address);
 }
 
 static bool
@@ -3500,17 +3528,15 @@ apple9_emit_buffer_atomic(struct apple9_dag_lower *lower,
       lower->reason = "could not emit an Apple9 VIR device atomic";
       return false;
    }
-   if (uniform_base) {
-      struct agx_apple9_vir_instr *ins =
-         agx_apple9_block_last_instr(lower->program.current_block);
-      if (ins && ins->op == AGX_APPLE9_VIR_DEVICE_ATOMIC_RESULT)
-         ins = agx_apple9_instr_prev(ins);
-      if (ins && ins->op == AGX_APPLE9_VIR_DEVICE_ATOMIC)
-         ins->memory_global = true;
-   }
+   struct agx_apple9_vir_instr *memory =
+      agx_apple9_block_last_instr(lower->program.current_block);
+   if (memory && memory->op == AGX_APPLE9_VIR_DEVICE_ATOMIC_RESULT)
+      memory = agx_apple9_instr_prev(memory);
+   if (uniform_base && memory && memory->op == AGX_APPLE9_VIR_DEVICE_ATOMIC)
+      memory->memory_global = true;
 
    if (address != AGX_APPLE9_VREG_INVALID &&
-       !agx_apple9_vir_set_device_atomic_address(&lower->program, address))
+       !apple9_attach_indirect_address(&lower->program, memory, address))
       return false;
 
    if (!discard) {

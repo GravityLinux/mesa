@@ -693,7 +693,15 @@ TEST_F(Apple9RaAssignTest, AlignedTuplesCollectSplitReuseCacheAndRetainMask)
     * should reuse tuple directly AND set retain_mask on those lanes! */
    uint32_t ptr_load = agx_apple9_vir_emit_device_load(&p, 0, idx, &contract);
    ASSERT_NE(ptr_load, AGX_APPLE9_VREG_INVALID);
-   ASSERT_TRUE(agx_apple9_vir_set_load_address(&p, ptr_load, v4));
+   {
+      auto *pl = agx_apple9_last_instr(&p);
+      pl->encoding = AGX_APPLE9_ENC_DEVICE_LOAD_INDIRECT;
+      pl->immediate = 0;
+      pl->memory_global = true;
+      pl->src[pl->nr_srcs++] = v4;
+      pl->src[pl->nr_srcs++] = v4 + 1;
+      agx_apple9_invalidate_uses(&p);
+   }
 
    /* Two consecutive indirect loads sharing the same non-contiguous scalar
     * address pair (split_wide+0, ptr_load) -> exercises 16-entry intra-block
