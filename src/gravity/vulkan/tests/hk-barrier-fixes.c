@@ -1,14 +1,17 @@
 /* SPDX-License-Identifier: MIT */
 #include "../hk_buffer.h"
 #include "../hk_cmd_buffer.h"
+#include "../hk_cmd_draw_priv.h"
 #include "../hk_descriptor_set_layout.h"
 #include "../hk_device.h"
 #include "../hk_event.h"
+#include "../hk_feedback.h"
 #include "../hk_gpu_busy.h"
 #include "../hk_image.h"
 #include "../hk_image_view.h"
 #include "../hk_query_pool.h"
 #include "../hk_queue.h"
+#include "gravity/lib/agx_nir_apple9_tilebuffer.h"
 #include "hk_entrypoints.h"
 #include "libagx_shaders.h"
 #include "nir_builder.h"
@@ -3159,6 +3162,18 @@ test_wsi_present_syncobj_ordering(void)
    return 0;
 }
 
+static uint32_t
+fb_tile_helper_hash(const void *key)
+{
+   return _mesa_hash_data(key, sizeof(struct agx_apple9_tilebuffer_key));
+}
+
+static bool
+fb_tile_helper_equal(const void *a, const void *b)
+{
+   return memcmp(a, b, sizeof(struct agx_apple9_tilebuffer_key)) == 0;
+}
+
 static int
 test_drawless_clears_lower_to_cdm_with_fragment_barrier(void)
 {
@@ -3741,6 +3756,245 @@ test_drawless_clears_lower_to_cdm_with_fragment_barrier(void)
       hk_cmd_buffer_end_graphics(cmd);
       CHECK(precomp_calls == 1 && precomp_last_scope == HK_SYNC_TRANSFER);
       free(ctx_pool);
+   }
+
+   /* 9. Regression test for feedback raw-cache hit racing a lowered CDM clear:
+    * Attachment 0 is a compressed feedback attachment already in the raw cache
+    * (GENERAL + LOAD/STORE, initially deferred no-store) and Attachment 1 uses
+    * CLEAR/STORE. The first write to Attachment 0 splits the drawless render
+    * pass, lowering Attachment 1's clear to CDM, then hits the raw cache with
+    * no decompression dispatch or barrier. sync_render_continuation MUST stay
+    * set so the resumed VDM stream waits on the lowered CDM clear.
+    */
+   {
+      struct test_tile_helper {
+         struct agx_apple9_tilebuffer_key key;
+         struct agx_bo *bo;
+         struct agx_shader_info info;
+      };
+      struct hk_device *fb_dev = calloc(1, sizeof(*fb_dev));
+      struct hk_queue *fb_queue = calloc(1, sizeof(*fb_queue));
+      struct hk_cmd_buffer *fb_cmd = calloc(1, sizeof(*fb_cmd));
+      uint8_t *fb_pool = calloc(1, HK_CMD_BO_SIZE);
+      uint8_t *fb_ctx = calloc(1, HK_CMD_BO_SIZE);
+      uint8_t *fb_usc = calloc(1, HK_CMD_BO_SIZE);
+      CHECK(fb_dev && fb_queue && fb_cmd && fb_pool && fb_ctx && fb_usc);
+
+      fb_dev->dev.chip = AGX_CHIP_G16G;
+      fb_dev->dev.ops.submit = mock_submit;
+      fb_dev->dev.params.features = DRM_ASAHI_FEATURE_FRAGMENT_BARRIER;
+      fb_dev->dev.params.max_commands_per_submission = 64;
+      vk_object_base_init(&fb_dev->vk, &fb_dev->vk.base, VK_OBJECT_TYPE_DEVICE);
+      simple_mtx_init(&fb_dev->dev.apple9_entry_lock, mtx_plain);
+      list_inithead(&fb_dev->dev.apple9_entry_lru);
+      simple_mtx_init(&fb_dev->apple9_tile_helpers.lock, mtx_plain);
+      fb_dev->apple9_tile_helpers.ht = _mesa_hash_table_create(
+         NULL, fb_tile_helper_hash, fb_tile_helper_equal);
+      CHECK(fb_dev->apple9_tile_helpers.ht);
+
+      struct agx_va dummy_va = {.addr = 0x80000000, .size_B = 4096};
+      struct agx_bo dummy_bo = {.va = &dummy_va, .size = 4096};
+      dummy_bo.apple9_body.entry_offset = 0x2000;
+      list_addtail(&dummy_bo.apple9_body.entry_link, &fb_dev->dev.apple9_entry_lru);
+      struct test_tile_helper helpers[4] = {0};
+      const struct { bool store; uint8_t mask; uint8_t clear_mask; } specs[4] = {
+         {false, 3, 2}, {false, 3, 0}, {true, 2, 0}, {true, 3, 0},
+      };
+      for (unsigned i = 0; i < 4; ++i) {
+         helpers[i].key.count = 2;
+         helpers[i].key.samples = 1;
+         helpers[i].key.store = specs[i].store;
+         helpers[i].key.mask = specs[i].mask;
+         helpers[i].key.clear_mask = specs[i].clear_mask;
+         helpers[i].key.formats[0] = PIPE_FORMAT_R8G8B8A8_UNORM;
+         helpers[i].key.formats[1] = PIPE_FORMAT_R8G8B8A8_UNORM;
+         helpers[i].bo = &dummy_bo;
+         helpers[i].info.binary_size = 16;
+         if (specs[i].store)
+            helpers[i].info.apple9_image_mask = specs[i].mask;
+         else
+            helpers[i].info.apple9_texture_mask = specs[i].mask & ~specs[i].clear_mask;
+         _mesa_hash_table_insert(fb_dev->apple9_tile_helpers.ht,
+                                 &helpers[i].key, &helpers[i]);
+      }
+
+      vk_object_base_init(&fb_dev->vk, &fb_queue->vk.base, VK_OBJECT_TYPE_QUEUE);
+      hk_gpu_busy_init(fb_queue);
+      hk_sync_init(&fb_queue->sync);
+      fb_queue->drm.id = 1;
+      fb_queue->drm.syncobj = 99;
+
+      vk_object_base_init(&fb_dev->vk, &fb_cmd->vk.base,
+                          VK_OBJECT_TYPE_COMMAND_BUFFER);
+      fb_cmd->vk.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+      fb_cmd->vk.state = MESA_VK_COMMAND_BUFFER_STATE_RECORDING;
+      fb_cmd->sync_events = UTIL_DYNARRAY_INIT;
+      fb_cmd->sync_remap = UTIL_DYNARRAY_INIT;
+      fb_cmd->sync_first_event = UTIL_DYNARRAY_INIT;
+      fb_cmd->empty_barriers = UTIL_DYNARRAY_INIT;
+      fb_cmd->occlusion_accum = UTIL_DYNARRAY_INIT;
+      fb_cmd->query_adds = UTIL_DYNARRAY_INIT;
+      fb_cmd->query_writes = UTIL_DYNARRAY_INIT;
+      fb_cmd->feedback_raw = UTIL_DYNARRAY_INIT;
+      fb_cmd->uploader[HK_CMD_POOL_MAIN].chunks[0].map = fb_pool;
+      fb_cmd->uploader[HK_CMD_POOL_MAIN].chunks[0].base = 0x2000000000ull;
+      fb_cmd->uploader[HK_CMD_POOL_CONTEXT].chunks[0].map = fb_ctx;
+      fb_cmd->uploader[HK_CMD_POOL_CONTEXT].chunks[0].base = 0x2100000000ull;
+      fb_cmd->uploader[HK_CMD_POOL_USC].chunks[0].map = fb_usc;
+      fb_cmd->uploader[HK_CMD_POOL_USC].chunks[0].base = 0x1000;
+      list_inithead(&fb_cmd->control_streams);
+
+      struct hk_image fb_img = {0};
+      vk_object_base_init(&fb_dev->vk, &fb_img.vk.base, VK_OBJECT_TYPE_IMAGE);
+      fb_img.vk.image_type = VK_IMAGE_TYPE_2D;
+      fb_img.vk.format = VK_FORMAT_R8G8B8A8_UNORM;
+      fb_img.vk.aspects = VK_IMAGE_ASPECT_COLOR_BIT;
+      fb_img.vk.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                        VK_IMAGE_USAGE_SAMPLED_BIT;
+      fb_img.vk.extent = (VkExtent3D){64, 64, 1};
+      fb_img.vk.mip_levels = 1;
+      fb_img.vk.array_layers = 1;
+      fb_img.vk.samples = VK_SAMPLE_COUNT_1_BIT;
+      fb_img.plane_count = 1;
+      fb_img.planes[0].addr = 0x7000000;
+      fb_img.planes[0].layout = (struct ail_layout){
+         .compressed = true,
+         .tiling = AIL_TILING_GPU,
+         .format = PIPE_FORMAT_R8G8B8A8_UNORM,
+         .width_px = 64, .height_px = 64, .depth_px = 1, .levels = 1,
+         .sample_count_sa = 1,
+         .layer_stride_B = 16384, .size_B = 16384,
+         .compression_layer_stride_B = 256,
+         .level_offsets_B = {0, 16384},
+      };
+      fb_img.planes[0].layout.tilesize_el[0] = (struct ail_tile){16, 16};
+
+      struct hk_image clr_img = fb_img;
+      clr_img.planes[0].addr = 0x8000000;
+      clr_img.planes[0].layout.compressed = false;
+
+      struct hk_image_view fb_view = {0}, clr_view = {0};
+      vk_object_base_init(&fb_dev->vk, &fb_view.vk.base, VK_OBJECT_TYPE_IMAGE_VIEW);
+      fb_view.vk.image = &fb_img.vk;
+      fb_view.vk.view_type = VK_IMAGE_VIEW_TYPE_2D;
+      fb_view.vk.format = VK_FORMAT_R8G8B8A8_UNORM;
+      fb_view.vk.aspects = VK_IMAGE_ASPECT_COLOR_BIT;
+      fb_view.vk.level_count = 1;
+      fb_view.vk.layer_count = 1;
+      fb_view.plane_count = 1;
+      fb_view.planes[0].image_plane = 0;
+      fb_view.apple9_render[0].store_valid = true;
+      fb_view.apple9_render[0].texture_valid = true;
+
+      vk_object_base_init(&fb_dev->vk, &clr_view.vk.base, VK_OBJECT_TYPE_IMAGE_VIEW);
+      clr_view.vk.image = &clr_img.vk;
+      clr_view.vk.view_type = VK_IMAGE_VIEW_TYPE_2D;
+      clr_view.vk.format = VK_FORMAT_R8G8B8A8_UNORM;
+      clr_view.vk.aspects = VK_IMAGE_ASPECT_COLOR_BIT;
+      clr_view.vk.level_count = 1;
+      clr_view.vk.layer_count = 1;
+      clr_view.plane_count = 1;
+      clr_view.planes[0].image_plane = 0;
+      clr_view.apple9_render[0].store_valid = true;
+      clr_view.apple9_render[0].texture_valid = true;
+
+      /* Seed Attachment 0 as already raw in the command-buffer feedback cache. */
+      CHECK(hk_feedback_mark_raw(fb_cmd, &fb_img, 0, 0, 0));
+
+      const VkRenderingAttachmentInfo atts[2] = {
+         [0] = {
+            .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+            .imageView = hk_image_view_to_handle(&fb_view),
+            .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
+            .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD,
+            .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+         },
+         [1] = {
+            .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+            .imageView = hk_image_view_to_handle(&clr_view),
+            .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+            .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+            .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+            .clearValue = {.color = {.float32 = {0.f, 0.f, 0.f, 1.f}}},
+         },
+      };
+      const VkRenderingInfo rinfo = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+         .renderArea = {{0, 0}, {64, 64}},
+         .layerCount = 1,
+         .colorAttachmentCount = 2,
+         .pColorAttachments = atts,
+      };
+      fb_cmd->vk.dynamic_graphics_state.feedback_loops = VK_IMAGE_ASPECT_COLOR_BIT;
+      hk_CmdBeginRendering(hk_cmd_buffer_to_handle(fb_cmd), &rinfo);
+      CHECK(fb_cmd->state.gfx.render.no_store_color_mask == 1);
+      CHECK(fb_cmd->state.gfx.render.raw_color_mask == 0);
+      CHECK(fb_cmd->current_cs.gfx != NULL &&
+            fb_cmd->current_cs.gfx->stats.cmds == 0 &&
+            fb_cmd->current_cs.gfx->cr.process_empty_tiles);
+
+      /* First draw writes to Attachment 0: splits the drawless pass (lowering
+       * Attachment 1's CLEAR to CDM) and hits the raw cache with zero
+       * decompression dispatch or barrier.
+       */
+      precomp_calls = 0;
+      fb_cmd->vk.dynamic_graphics_state.cb.color_write_enables = 3;
+      fb_cmd->vk.dynamic_graphics_state.cb.attachments[0].write_mask = 0xf;
+      fb_cmd->vk.dynamic_graphics_state.cb.attachments[1].write_mask = 0xf;
+      CHECK(hk_feedback_prepare_draw(fb_cmd));
+      CHECK(precomp_calls == 1 && precomp_last_scope == HK_SYNC_FRAGMENT);
+      CHECK(fb_cmd->state.gfx.render.raw_color_mask == 1);
+      CHECK(fb_cmd->sync_render_continuation);
+
+      /* Emit the resumed draw's VDM stream and submit: the VDM stream MUST
+       * wait on the lowered CDM clear (cdm_barrier == 1).
+       */
+      struct hk_cs *resumed = hk_cmd_buffer_get_cs(fb_cmd, false);
+      CHECK(resumed != NULL);
+      resumed->stats.cmds = 1;
+      hk_cmd_buffer_end_graphics(fb_cmd);
+      hk_cmd_buffer_end_compute(fb_cmd);
+
+      struct vk_command_buffer *cbs[] = {&fb_cmd->vk};
+      struct vk_queue_submit submit = {
+         .command_buffer_count = 1,
+         .command_buffers = cbs,
+      };
+      mock_slice_count = 0;
+      CHECK(hk_queue_submit(&fb_queue->vk, &submit) == VK_SUCCESS);
+      CHECK(mock_slice_count == 1);
+      CHECK(mock_slices[0].cmd_count == 2);
+      CHECK(mock_slices[0].cmds[0].cmd_type == DRM_ASAHI_CMD_COMPUTE);
+      CHECK(mock_slices[0].cmds[1].cmd_type == DRM_ASAHI_CMD_RENDER);
+      CHECK(mock_slices[0].cmds[1].cdm_barrier == 1);
+
+      list_for_each_entry_safe(struct hk_cs, cs, &fb_cmd->control_streams, node) {
+         list_del(&cs->node);
+         hk_cs_destroy(cs);
+      }
+      util_dynarray_fini(&fb_cmd->feedback_raw);
+      util_dynarray_fini(&fb_cmd->sync_events);
+      util_dynarray_fini(&fb_cmd->sync_remap);
+      util_dynarray_fini(&fb_cmd->sync_first_event);
+      util_dynarray_fini(&fb_cmd->empty_barriers);
+      util_dynarray_fini(&fb_cmd->occlusion_accum);
+      util_dynarray_fini(&fb_cmd->query_adds);
+      util_dynarray_fini(&fb_cmd->query_writes);
+      vk_object_base_finish(&clr_view.vk.base);
+      vk_object_base_finish(&fb_view.vk.base);
+      vk_object_base_finish(&clr_img.vk.base);
+      vk_object_base_finish(&fb_img.vk.base);
+      vk_object_base_finish(&fb_cmd->vk.base);
+      hk_gpu_busy_finish(fb_queue);
+      vk_object_base_finish(&fb_queue->vk.base);
+      _mesa_hash_table_destroy(fb_dev->apple9_tile_helpers.ht, NULL);
+      vk_object_base_finish(&fb_dev->vk.base);
+      free(fb_usc);
+      free(fb_ctx);
+      free(fb_pool);
+      free(fb_cmd);
+      free(fb_queue);
+      free(fb_dev);
    }
 
    list_for_each_entry_safe(struct hk_cs, cs, &cmd->control_streams, node) {

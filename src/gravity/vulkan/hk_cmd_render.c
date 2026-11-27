@@ -1209,6 +1209,8 @@ hk_feedback_prepare_write(struct hk_cmd_buffer *cmd, uint8_t write_color_mask,
       return !vk_command_buffer_has_error(&cmd->vk);
    }
 
+   const bool need_decompress =
+      !hk_feedback_all_raw(cmd, &info, mask, ds_mask);
    hk_cs_end_hint(cmd, HK_CS_END_RENDER_SPLIT);
    hk_cmd_buffer_end_graphics(cmd);
    hk_cmd_buffer_end_compute(cmd);
@@ -1273,7 +1275,14 @@ hk_feedback_prepare_write(struct hk_cmd_buffer *cmd, uint8_t write_color_mask,
       hk_build_bg_eot(cmd, &info, true, false, unaligned_render_area);
    render->cr.eot.partial =
       hk_build_bg_eot(cmd, &info, true, true, unaligned_render_area);
-   cmd->sync_render_continuation = false;
+   /* Only clear sync_render_continuation when decompression actually ran and
+    * emitted its ALL_COMMANDS -> COMPUTE -> ALL_GRAPHICS barriers. On an
+    * all-cache-hit split no barrier was emitted, so the resumed VDM stream
+    * still needs the continuation wait on the preceding render or lowered CDM
+    * load-op clear.
+    */
+   if (need_decompress)
+      cmd->sync_render_continuation = false;
    cmd->state.gfx.render_gen++;
    hk_cmd_buffer_dirty_all(cmd);
    return !vk_command_buffer_has_error(&cmd->vk);

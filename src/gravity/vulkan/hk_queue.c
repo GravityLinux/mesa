@@ -1580,7 +1580,9 @@ queue_submit(struct hk_device *dev, struct hk_queue *queue,
 
             struct drm_asahi_cmd_compute cmd;
             asahi_fill_cdm_command(dev, cs, &cmd);
-            hk_gpu_busy_set_pass(queue, cs->pass_code, cs->pass_grid, cs->pass_count, 0);
+            hk_gpu_busy_set_pass(queue, cs->pass_code, cs->pass_grid,
+                                 cs->pass_count,
+                                 cs->meta | (cs->feedback_decompression << 1));
             hk_gpu_busy_compute(queue, &cmd);
             struct drm_asahi_cmd_compute *cmd_slot =
                util_dynarray_grow(&payload, struct drm_asahi_cmd_compute, 1);
