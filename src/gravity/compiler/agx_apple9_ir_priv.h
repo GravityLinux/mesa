@@ -12,7 +12,7 @@
 extern "C" {
 #endif
 
-/* Internal VIR helpers shared between agx_apple9_ir.c and
+/* Internal VIR helpers shared between agx_apple9_ir.c, agx_apple9_pack.c, and
  * agx_apple9_ir_test_support.c (test-only support TU). */
 
 struct agx_apple9_use_analysis {
@@ -21,6 +21,19 @@ struct agx_apple9_use_analysis {
    struct agx_apple9_use **first, **last;
    struct agx_apple9_use *uses;
 };
+
+static inline bool
+agx_apple9_device_load_slot_valid(enum agx_apple9_scoreboard_slot slot)
+{
+   return slot >= AGX_APPLE9_SCOREBOARD_SLOT_1 &&
+          slot <= AGX_APPLE9_SCOREBOARD_SLOT_6;
+}
+
+bool agx_apple9_local_type_valid(bool is_private, unsigned components,
+                                 unsigned bits, unsigned *gprs_out);
+
+bool agx_apple9_subgroup_reduce_valid(enum agx_apple9_subgroup_reduce_op op,
+                                      unsigned bits, bool prefix_exclusive);
 
 bool agx_apple9_dependency_slot_valid(enum agx_apple9_dependency_layout layout,
                                       uint8_t slot);

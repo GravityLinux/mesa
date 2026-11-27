@@ -14915,7 +14915,8 @@ TEST(Apple9Packer, MemoryScaleAndSignedOffsetAreIndependentOfVectorWidth)
             I.ext_srcs = ext;
          if (store) for (unsigned s = 0; s <= components; ++s) *a9_src_ptr(&I, s) = a9_gpr(60 + s);
          else I.srcs[0] = a9_gpr(64);
-         I.producer_scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_6;
+         I.producer_scoreboard_slot =
+            store ? AGX_APPLE9_SCOREBOARD_SLOT_NONE : AGX_APPLE9_SCOREBOARD_SLOT_6;
          I.u.mem.device_load_index_kind = AGX_APPLE9_DEVICE_LOAD_INDEX_RETAINED_GPR;
          agx_apple9_packed_instruction packed; const char *reason = nullptr;
          ASSERT_TRUE(agx_apple9_pack_vir_instruction(&I, &packed, &reason)) << reason;

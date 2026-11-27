@@ -182,12 +182,6 @@ a9_src_is_pub(struct a9_src s)
 }
 
 static inline bool
-a9_src_is_phys(struct a9_src s)
-{
-   return s.kind == A9_LOC_GPR || s.kind == A9_LOC_PUB;
-}
-
-static inline bool
 a9_src_is_reg(struct a9_src s)
 {
    return s.kind == A9_LOC_SSA || s.kind == A9_LOC_GPR || s.kind == A9_LOC_PUB;
@@ -522,7 +516,6 @@ enum agx_apple9_vir_family {
    AGX_APPLE9_VIR_FAMILY_BIT_UNARY,
    AGX_APPLE9_VIR_FAMILY_HALF_ALU,
    AGX_APPLE9_VIR_FAMILY_FLOAT2,
-   AGX_APPLE9_VIR_FAMILY_FLOAT2_IMM,
    AGX_APPLE9_VIR_FAMILY_IADD,
    AGX_APPLE9_VIR_FAMILY_LOGIC,
    AGX_APPLE9_VIR_FAMILY_SHIFT,
