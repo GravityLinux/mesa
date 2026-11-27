@@ -107,19 +107,31 @@ hk_feedback_images_alias(const struct hk_image *a, const struct hk_image *b)
    return false;
 }
 
+static uint8_t
+hk_feedback_plane_mask(const struct hk_image *image, VkImageAspectFlags aspects)
+{
+   if (!aspects)
+      return BITFIELD_MASK(MAX2(image->plane_count, 1u));
+   if (image->vk.format == VK_FORMAT_D32_SFLOAT_S8_UINT) {
+      return ((aspects & VK_IMAGE_ASPECT_DEPTH_BIT) ? BITFIELD_BIT(0) : 0) |
+             ((aspects & VK_IMAGE_ASPECT_STENCIL_BIT) ? BITFIELD_BIT(1) : 0);
+   }
+   return BITFIELD_BIT(0);
+}
+
 struct hk_feedback_raw {
    const struct hk_image *image;
-   unsigned level, layer;
+   unsigned plane, level, layer;
    bool raw;
 };
 
 bool
 hk_feedback_is_raw(struct hk_cmd_buffer *cmd, const struct hk_image *image,
-                   unsigned level, unsigned layer)
+                   unsigned plane, unsigned level, unsigned layer)
 {
    util_dynarray_foreach(&cmd->feedback_raw, struct hk_feedback_raw, entry) {
-      if (entry->image == image && entry->level == level &&
-          entry->layer == layer)
+      if (entry->image == image && entry->plane == plane &&
+          entry->level == level && entry->layer == layer)
          return entry->raw;
    }
    return false;
@@ -127,7 +139,7 @@ hk_feedback_is_raw(struct hk_cmd_buffer *cmd, const struct hk_image *image,
 
 bool
 hk_feedback_mark_raw(struct hk_cmd_buffer *cmd, const struct hk_image *image,
-                     unsigned level, unsigned layer)
+                     unsigned plane, unsigned level, unsigned layer)
 {
    /* A raw store through another image alias can overwrite this image's
     * differently partitioned compression metadata. Do not reuse its state.
@@ -137,8 +149,8 @@ hk_feedback_mark_raw(struct hk_cmd_buffer *cmd, const struct hk_image *image,
          entry->raw = false;
    }
    util_dynarray_foreach(&cmd->feedback_raw, struct hk_feedback_raw, entry) {
-      if (entry->image == image && entry->level == level &&
-          entry->layer == layer) {
+      if (entry->image == image && entry->plane == plane &&
+          entry->level == level && entry->layer == layer) {
          entry->raw = true;
          return true;
       }
@@ -149,34 +161,30 @@ hk_feedback_mark_raw(struct hk_cmd_buffer *cmd, const struct hk_image *image,
       vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
       return false;
    }
-   *entry = (struct hk_feedback_raw){image, level, layer, true};
+   *entry = (struct hk_feedback_raw){image, plane, level, layer, true};
    return true;
 }
 
 uint64_t
-hk_feedback_decompress_bytes(const struct hk_image *image, unsigned level,
-                             bool discard_contents)
+hk_feedback_decompress_bytes(const struct hk_image *image, unsigned plane,
+                             unsigned level, bool discard_contents)
 {
-   uint64_t bytes = 0;
-   for (unsigned p = 0; p < image->plane_count; ++p) {
-      const struct ail_layout *layout = &image->planes[p].layout;
-      if (discard_contents) {
-         if (!ail_is_level_logically_compressed(layout, level))
-            continue;
-         uint64_t start = layout->level_offsets_compressed_B[level];
-         uint64_t end = level + 1 < layout->levels &&
-                          ail_is_level_allocated_compressed(layout, level + 1)
-                           ? layout->level_offsets_compressed_B[level + 1]
-                           : layout->compression_layer_stride_B;
-         if (end > start)
-            bytes += end - start;
-      } else {
-         bytes += (uint64_t)u_minify(image->vk.extent.width, level) *
-                  u_minify(image->vk.extent.height, level) *
-                  util_format_get_blocksize(layout->format);
-      }
+   if (plane >= image->plane_count)
+      return 0;
+   const struct ail_layout *layout = &image->planes[plane].layout;
+   if (discard_contents) {
+      if (!ail_is_level_logically_compressed(layout, level))
+         return 0;
+      uint64_t start = layout->level_offsets_compressed_B[level];
+      uint64_t end = level + 1 < layout->levels &&
+                       ail_is_level_allocated_compressed(layout, level + 1)
+                        ? layout->level_offsets_compressed_B[level + 1]
+                        : layout->compression_layer_stride_B;
+      return end > start ? end - start : 0;
    }
-   return bytes;
+   return (uint64_t)u_minify(image->vk.extent.width, level) *
+          u_minify(image->vk.extent.height, level) *
+          util_format_get_blocksize(layout->format);
 }
 
 /* Cache only commands before the current recording point, never global image
@@ -190,13 +198,16 @@ hk_feedback_invalidate(struct hk_cmd_buffer *cmd)
 
 void
 hk_feedback_invalidate_range(struct hk_cmd_buffer *cmd,
-                             const struct hk_image *image, unsigned first_level,
+                             const struct hk_image *image,
+                             VkImageAspectFlags aspects, unsigned first_level,
                              unsigned levels, unsigned first_layer,
                              unsigned layers)
 {
+   const uint8_t plane_mask = hk_feedback_plane_mask(image, aspects);
    util_dynarray_foreach(&cmd->feedback_raw, struct hk_feedback_raw, entry) {
       if (entry->image == image) {
-         if (entry->level >= first_level &&
+         if ((plane_mask & BITFIELD_BIT(entry->plane)) &&
+             entry->level >= first_level &&
              entry->level - first_level < levels &&
              entry->layer >= first_layer && entry->layer - first_layer < layers)
             entry->raw = false;
@@ -209,13 +220,14 @@ hk_feedback_invalidate_range(struct hk_cmd_buffer *cmd,
 
 void
 hk_feedback_invalidate_view(struct hk_cmd_buffer *cmd,
-                            const struct hk_image_view *view)
+                            const struct hk_image_view *view,
+                            VkImageAspectFlags aspects)
 {
    if (!view)
       return;
    const struct hk_image *image =
       container_of(view->vk.image, struct hk_image, vk);
-   hk_feedback_invalidate_range(cmd, image, view->vk.base_mip_level, 1,
+   hk_feedback_invalidate_range(cmd, image, aspects, view->vk.base_mip_level, 1,
                                 view->vk.base_array_layer,
                                 view->vk.layer_count);
 }

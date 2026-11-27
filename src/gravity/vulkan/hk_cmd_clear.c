@@ -30,8 +30,9 @@ hk_clear_image(struct hk_cmd_buffer *cmd, struct hk_image *image,
    /* Empty-render optimization also calls here directly, without meta_begin.
     * A fast clear writes solid compression metadata, so it ends raw storage.
     */
-   hk_feedback_invalidate_range(cmd, image, range->baseMipLevel, level_count,
-      range->baseArrayLayer, vk_image_subresource_layer_count(&image->vk, range));
+   hk_feedback_invalidate_range(cmd, image, range->aspectMask,
+      range->baseMipLevel, level_count, range->baseArrayLayer,
+      vk_image_subresource_layer_count(&image->vk, range));
 
    unsigned first_plane, last_plane;
    if (range->aspectMask ==

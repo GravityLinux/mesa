@@ -328,8 +328,12 @@ struct agx_zls_control_packed {
    uint32_t opaque[2];
 };
 
+#define AGX_ZLS_CONTROL_Z_COMPRESS_MASK \
+   ((UINT64_C(1) << 2) | (UINT64_C(1) << 6))
+#define AGX_ZLS_CONTROL_S_COMPRESS_MASK \
+   ((UINT64_C(1) << 4) | (UINT64_C(1) << 8))
 #define AGX_ZLS_CONTROL_COMPRESS_MASK \
-   ((UINT64_C(1) << 2) | (UINT64_C(1) << 4) | (UINT64_C(1) << 6) | (UINT64_C(1) << 8))
+   (AGX_ZLS_CONTROL_Z_COMPRESS_MASK | AGX_ZLS_CONTROL_S_COMPRESS_MASK)
 
 /* 4:6 unsigned fixed-point LOD clamp [0.0, 14.0] (truncating to 1/64 steps). */
 static inline uint32_t

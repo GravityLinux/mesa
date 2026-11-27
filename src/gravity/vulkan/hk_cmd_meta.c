@@ -250,9 +250,10 @@ hk_meta_copy_get_image_properties(struct hk_image *img);
 
 static bool
 hk_meta_decompress_hit(struct hk_cmd_buffer *cmd, const struct hk_image *image,
-                       unsigned level, unsigned layer, bool discard_contents)
+                       unsigned plane, unsigned level, unsigned layer,
+                       UNUSED bool discard_contents)
 {
-   bool hit = hk_feedback_is_raw(cmd, image, level, layer);
+   bool hit = hk_feedback_is_raw(cmd, image, plane, level, layer);
    if (unlikely(hk_cpu_level)) {
       cmd->feedback_stats.calls++;
       if (hit) {
@@ -260,7 +261,7 @@ hk_meta_decompress_hit(struct hk_cmd_buffer *cmd, const struct hk_image *image,
       } else {
          cmd->feedback_stats.misses++;
          cmd->feedback_stats.bytes +=
-            hk_feedback_decompress_bytes(image, level, discard_contents);
+            hk_feedback_decompress_bytes(image, plane, level, discard_contents);
       }
    }
    return hit;
@@ -273,11 +274,12 @@ hk_meta_decompress_hit(struct hk_cmd_buffer *cmd, const struct hk_image *image,
  * colour aliases, so all their stores go through the raw PBE path too.
  *
  * When discard_contents is true (complete-area LOAD_OP_CLEAR / DONT_CARE on
- * all compressed planes of the image), previous pixel values are discarded,
- * so skip the graphics self-blit and only reset compression metadata to raw.
+ * the target compressed plane), previous pixel values are discarded, so skip
+ * the graphics self-blit and only reset compression metadata to raw.
  */
 static bool
 hk_meta_decompress(struct hk_cmd_buffer *cmd, struct hk_image *image,
+                   VkImageAspectFlagBits aspect, unsigned plane,
                    unsigned level, unsigned layer, bool discard_contents)
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
@@ -291,7 +293,7 @@ hk_meta_decompress(struct hk_cmd_buffer *cmd, struct hk_image *image,
       struct hk_meta_save save;
       cmd->feedback_decompress = true;
       hk_meta_begin(cmd, &save, VK_PIPELINE_BIND_POINT_GRAPHICS);
-      if (image->vk.aspects & VK_IMAGE_ASPECT_COLOR_BIT) {
+      if (aspect == VK_IMAGE_ASPECT_COLOR_BIT) {
          VkFormat raw = hk_feedback_raw_format(image->vk.format);
          assert(raw != VK_FORMAT_UNDEFINED);
          const VkImageBlit2 region = {
@@ -307,8 +309,8 @@ hk_meta_decompress(struct hk_cmd_buffer *cmd, struct hk_image *image,
       } else {
          const VkImageCopy2 region = {
             .sType = VK_STRUCTURE_TYPE_IMAGE_COPY_2,
-            .srcSubresource = {image->vk.aspects, level, layer, 1},
-            .dstSubresource = {image->vk.aspects, level, layer, 1},
+            .srcSubresource = {aspect, level, layer, 1},
+            .dstSubresource = {aspect, level, layer, 1},
             .extent = extent,
          };
          const VkCopyImageInfo2 info = {
@@ -340,17 +342,15 @@ hk_meta_decompress(struct hk_cmd_buffer *cmd, struct hk_image *image,
    /* A raw PBE store leaves compression metadata untouched. Publish its new
     * interpretation only once the copy completed, before any feedback read.
     */
-   for (unsigned p = 0; p < image->plane_count; ++p) {
-      struct ail_layout *layout = &image->planes[p].layout;
-      if (!ail_is_level_logically_compressed(layout, level))
-         continue;
+   struct ail_layout *layout = &image->planes[plane].layout;
+   if (ail_is_level_logically_compressed(layout, level)) {
       uint64_t start = layout->level_offsets_compressed_B[level];
       uint64_t end = level + 1 < layout->levels &&
                        ail_is_level_allocated_compressed(layout, level + 1)
                         ? layout->level_offsets_compressed_B[level + 1]
                         : layout->compression_layer_stride_B;
       uint64_t mode = ail_tile_mode_uncompressed(layout->format);
-      uint64_t address = hk_image_base_address(image, p) +
+      uint64_t address = hk_image_base_address(image, plane) +
                          layout->metadata_offset_B +
                          layer * layout->compression_layer_stride_B + start;
       assert(end >= start && (end - start) % 16 == 0);
@@ -368,22 +368,24 @@ hk_meta_decompress(struct hk_cmd_buffer *cmd, struct hk_image *image,
                        : VK_ACCESS_2_MEMORY_WRITE_BIT,
       VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT);
    return !vk_command_buffer_has_error(&cmd->vk) &&
-          hk_feedback_mark_raw(cmd, image, level, layer);
+          hk_feedback_mark_raw(cmd, image, plane, level, layer);
 }
 
-/* Depth/stencil images decompress every compressed plane, so one raw entry
- * covers both aspects whichever one the feedback render samples.
- */
 bool
 hk_meta_decompress_view(struct hk_cmd_buffer *cmd,
-                        const struct hk_image_view *view, unsigned layer,
+                        const struct hk_image_view *view,
+                        VkImageAspectFlagBits aspect, unsigned layer,
                         bool discard_contents)
 {
    struct hk_image *image = container_of(view->vk.image, struct hk_image, vk);
+   unsigned plane = aspect == VK_IMAGE_ASPECT_COLOR_BIT
+                       ? view->planes[0].image_plane
+                       : hk_image_aspects_to_plane(image, aspect);
    unsigned level = view->vk.base_mip_level;
-   if (hk_meta_decompress_hit(cmd, image, level, layer, discard_contents))
+   if (hk_meta_decompress_hit(cmd, image, plane, level, layer, discard_contents))
       return true;
-   return hk_meta_decompress(cmd, image, level, layer, discard_contents);
+   return hk_meta_decompress(cmd, image, aspect, plane, level, layer,
+                             discard_contents);
 }
 
 #define BINDING_OUTPUT 0

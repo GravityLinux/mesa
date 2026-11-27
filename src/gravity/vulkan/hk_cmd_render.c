@@ -265,11 +265,16 @@ hk_pack_zls_control(struct agx_zls_control_packed *packed,
  * them while the render may sample them.
  */
 static void
-hk_zls_control_make_raw(struct agx_zls_control_packed *packed)
+hk_zls_control_make_raw(struct agx_zls_control_packed *packed,
+                        uint8_t raw_ds_mask)
 {
-   uint64_t val;
+   uint64_t val, mask = 0;
+   if (raw_ds_mask & BITFIELD_BIT(0))
+      mask |= AGX_ZLS_CONTROL_Z_COMPRESS_MASK;
+   if (raw_ds_mask & BITFIELD_BIT(1))
+      mask |= AGX_ZLS_CONTROL_S_COMPRESS_MASK;
    memcpy(&val, packed, sizeof(val));
-   val &= ~AGX_ZLS_CONTROL_COMPRESS_MASK;
+   val &= ~mask;
    memcpy(packed, &val, sizeof(val));
 }
 
@@ -358,50 +363,6 @@ hk_attachment_is_deferred_store_none(const VkRenderingInfo *info,
            (info->flags & VK_RENDERING_SUSPENDING_BIT));
 }
 
-static void
-hk_compute_no_store_masks(const VkRenderingInfo *info,
-                          uint8_t *no_store_color_out,
-                          uint8_t *store_none_color_out,
-                          uint8_t *no_store_ds_out,
-                          uint8_t *store_none_ds_out)
-{
-   uint8_t no_store_c = 0, store_none_c = 0;
-   uint8_t no_store_ds = 0, store_none_ds = 0;
-
-   for (unsigned i = 0; i < MIN2(info->colorAttachmentCount, HK_MAX_RTS); ++i) {
-      const VkRenderingAttachmentInfo *a = &info->pColorAttachments[i];
-      if (!a->imageView)
-         continue;
-      if (hk_attachment_is_read_only_layout(info, a,
-                                            VK_IMAGE_ASPECT_COLOR_BIT)) {
-         no_store_c |= BITFIELD_BIT(i);
-      } else if (hk_attachment_is_deferred_store_none(info, a)) {
-         no_store_c |= BITFIELD_BIT(i);
-         store_none_c |= BITFIELD_BIT(i);
-      }
-   }
-
-   const VkRenderingAttachmentInfo *ds[2] = {info->pDepthAttachment,
-                                             info->pStencilAttachment};
-   for (unsigned i = 0; i < 2; ++i) {
-      if (!ds[i] || !ds[i]->imageView)
-         continue;
-      VkImageAspectFlagBits aspect =
-         i ? VK_IMAGE_ASPECT_STENCIL_BIT : VK_IMAGE_ASPECT_DEPTH_BIT;
-      if (hk_attachment_is_read_only_layout(info, ds[i], aspect)) {
-         no_store_ds |= BITFIELD_BIT(i);
-      } else if (hk_attachment_is_deferred_store_none(info, ds[i])) {
-         no_store_ds |= BITFIELD_BIT(i);
-         store_none_ds |= BITFIELD_BIT(i);
-      }
-   }
-
-   *no_store_color_out = no_store_c;
-   *store_none_color_out = store_none_c;
-   *no_store_ds_out = no_store_ds;
-   *store_none_ds_out = store_none_ds;
-}
-
 static bool
 hk_attachment_may_be_sampled(const VkRenderingAttachmentInfo *att)
 {
@@ -418,7 +379,42 @@ hk_attachment_may_be_sampled(const VkRenderingAttachmentInfo *att)
 }
 
 static bool
-hk_render_merge_enabled(struct hk_cmd_buffer *cmd)
+hk_attachment_is_compressed_feedback(const struct agx_device *dev,
+                                     const VkRenderingAttachmentInfo *att,
+                                     VkImageAspectFlagBits aspect)
+{
+   if (!att || !att->imageView)
+      return false;
+   const struct hk_image_view *view = hk_image_view_from_handle(att->imageView);
+   const struct hk_image *image = container_of(view->vk.image, struct hk_image, vk);
+   if (!hk_feedback_can_compress(dev, image->vk.image_type, image->vk.format,
+                                 image->vk.samples))
+      return false;
+   unsigned plane = aspect == VK_IMAGE_ASPECT_COLOR_BIT
+                       ? view->planes[0].image_plane
+                       : hk_image_aspects_to_plane(image, aspect);
+   return ail_is_level_logically_compressed(&image->planes[plane].layout,
+                                            view->vk.base_mip_level);
+}
+
+static bool
+hk_attachment_is_deferred_feedback(const struct hk_cmd_buffer *cmd,
+                                   const VkRenderingInfo *info,
+                                   const VkRenderingAttachmentInfo *att,
+                                   VkImageAspectFlagBits aspect,
+                                   bool merged_stored)
+{
+   if (merged_stored || !att || !att->imageView ||
+       hk_attachment_is_clear(info, att) ||
+       att->resolveMode != VK_RESOLVE_MODE_NONE ||
+       !hk_layout_allows_sampling(att->imageLayout, aspect))
+      return false;
+   const struct hk_device *dev = hk_cmd_buffer_device((struct hk_cmd_buffer *)cmd);
+   return hk_attachment_is_compressed_feedback(&dev->dev, att, aspect);
+}
+
+static bool
+hk_render_merge_enabled(const struct hk_cmd_buffer *cmd)
 {
    return cmd->vk.level == VK_COMMAND_BUFFER_LEVEL_PRIMARY && !cmd->in_meta;
 }
@@ -470,11 +466,11 @@ hk_render_merge_key_init(struct hk_render_merge_key *key, VkRenderingFlags flags
 }
 
 static bool
-hk_render_merge_begin(struct hk_cmd_buffer *cmd, const VkRenderingInfo *info,
-                      uint8_t raw_mask, bool raw_zs,
-                      uint8_t no_store_color_mask, uint8_t store_none_color_mask,
-                      uint8_t no_store_ds_mask, uint8_t store_none_ds_mask)
+hk_render_merge_compatible(const struct hk_cmd_buffer *cmd,
+                           const VkRenderingInfo *info)
 {
+   if (cmd->merge_feedback || !hk_render_merge_enabled(cmd))
+      return false;
    struct hk_image_view *views[HK_MAX_RTS] = {NULL};
    struct hk_render_merge_key key;
    bool empty = cmd->empty_barriers.size != 0;
@@ -487,15 +483,16 @@ hk_render_merge_begin(struct hk_cmd_buffer *cmd, const VkRenderingInfo *info,
    const VkRenderingAttachmentInfo *ds[2] = {
       info->pDepthAttachment, info->pStencilAttachment};
    struct hk_image_view *ds_views[2] = {NULL};
-   uint8_t ds_store_mask = 0, ds_read_only = 0;
+   uint8_t ds_read_only = 0, ds_store_mask = 0;
    for (unsigned i = 0; i < 2; ++i) {
       if (!ds[i] || !ds[i]->imageView)
          continue;
+      VkImageAspectFlagBits aspect =
+         i ? VK_IMAGE_ASPECT_STENCIL_BIT : VK_IMAGE_ASPECT_DEPTH_BIT;
       if (ds[i]->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR ||
           ds[i]->resolveMode != VK_RESOLVE_MODE_NONE ||
           hk_attachment_may_be_sampled(ds[i]) ||
-          (cmd->vk.dynamic_graphics_state.feedback_loops &
-             (i ? VK_IMAGE_ASPECT_STENCIL_BIT : VK_IMAGE_ASPECT_DEPTH_BIT)))
+          (cmd->vk.dynamic_graphics_state.feedback_loops & aspect))
          return false;
       if (empty && (ds[i]->loadOp != VK_ATTACHMENT_LOAD_OP_LOAD ||
                     (ds[i]->imageLayout != VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL &&
@@ -505,10 +502,10 @@ hk_render_merge_begin(struct hk_cmd_buffer *cmd, const VkRenderingInfo *info,
                     hk_attachment_may_be_sampled(ds[i])))
          return false;
       ds_views[i] = hk_image_view_from_handle(ds[i]->imageView);
-      if (vk_image_layout_is_read_only(ds[i]->imageLayout,
-            i ? VK_IMAGE_ASPECT_STENCIL_BIT : VK_IMAGE_ASPECT_DEPTH_BIT))
+      if (vk_image_layout_is_read_only(ds[i]->imageLayout, aspect))
          ds_read_only |= BITFIELD_BIT(i);
-      if (!(no_store_ds_mask & BITFIELD_BIT(i)) && is_attachment_stored(ds[i]))
+      if (!hk_attachment_is_read_only_layout(info, ds[i], aspect) &&
+          is_attachment_stored(ds[i]))
          ds_store_mask |= BITFIELD_BIT(i);
    }
    if (cmd->merge_ds_store_mask & ~ds_store_mask)
@@ -530,6 +527,115 @@ hk_render_merge_begin(struct hk_cmd_buffer *cmd, const VkRenderingInfo *info,
            hk_attachment_may_be_sampled(att) ||
            (cmd->vk.dynamic_graphics_state.feedback_loops & VK_IMAGE_ASPECT_COLOR_BIT)))
          return false;
+      if (att->imageView &&
+          !hk_attachment_is_read_only_layout(info, att,
+                                             VK_IMAGE_ASPECT_COLOR_BIT) &&
+          is_attachment_stored(att))
+         store_mask |= BITFIELD_BIT(i);
+   }
+   if (cmd->merge_store_mask & ~store_mask)
+      return false;
+
+   return hk_render_merge_key_init(
+             &key, info->flags & ~(empty ? VK_RENDERING_SUSPENDING_BIT : 0),
+             info->layerCount, info->viewMask, info->colorAttachmentCount,
+             views, ds_views[0], ds_views[1], ds_read_only, info->renderArea) &&
+          !memcmp(&key, &cmd->merge_key, sizeof(key));
+}
+
+static void
+hk_compute_no_store_masks(const struct hk_cmd_buffer *cmd,
+                          const VkRenderingInfo *info,
+                          uint8_t *no_store_color_out,
+                          uint8_t *store_none_color_out,
+                          uint8_t *no_store_ds_out,
+                          uint8_t *store_none_ds_out)
+{
+   uint8_t no_store_c = 0, store_none_c = 0;
+   uint8_t no_store_ds = 0, store_none_ds = 0;
+   const VkImageAspectFlags fb_loops =
+      cmd->vk.dynamic_graphics_state.feedback_loops;
+   const bool merge_compatible =
+      cmd->merge_cs && !cmd->in_meta &&
+      (cmd->merge_suspended
+          ? (info->flags & VK_RENDERING_RESUMING_BIT) != 0
+          : hk_render_merge_compatible(cmd, info));
+
+   for (unsigned i = 0; i < MIN2(info->colorAttachmentCount, HK_MAX_RTS); ++i) {
+      const VkRenderingAttachmentInfo *a = &info->pColorAttachments[i];
+      if (!a->imageView)
+         continue;
+      bool merged_stored =
+         merge_compatible && !hk_attachment_may_be_sampled(a) &&
+         !(fb_loops & VK_IMAGE_ASPECT_COLOR_BIT) &&
+         (cmd->merge_suspended
+             ? !(cmd->merge_no_store_color_mask & BITFIELD_BIT(i)) &&
+                  a->storeOp == VK_ATTACHMENT_STORE_OP_STORE
+             : (cmd->merge_store_mask & BITFIELD_BIT(i)) != 0);
+      if (hk_attachment_is_read_only_layout(info, a,
+                                            VK_IMAGE_ASPECT_COLOR_BIT)) {
+         no_store_c |= BITFIELD_BIT(i);
+      } else if (hk_attachment_is_deferred_store_none(info, a) ||
+                 hk_attachment_is_deferred_feedback(
+                    cmd, info, a, VK_IMAGE_ASPECT_COLOR_BIT, merged_stored)) {
+         no_store_c |= BITFIELD_BIT(i);
+         store_none_c |= BITFIELD_BIT(i);
+      }
+   }
+
+   const VkRenderingAttachmentInfo *ds[2] = {info->pDepthAttachment,
+                                             info->pStencilAttachment};
+   for (unsigned i = 0; i < 2; ++i) {
+      if (!ds[i] || !ds[i]->imageView)
+         continue;
+      VkImageAspectFlagBits aspect =
+         i ? VK_IMAGE_ASPECT_STENCIL_BIT : VK_IMAGE_ASPECT_DEPTH_BIT;
+      bool merged_stored =
+         merge_compatible && !hk_attachment_may_be_sampled(ds[i]) &&
+         !(fb_loops & aspect) &&
+         (cmd->merge_suspended
+             ? !(cmd->merge_no_store_ds_mask & BITFIELD_BIT(i)) &&
+                  ds[i]->storeOp == VK_ATTACHMENT_STORE_OP_STORE
+             : (cmd->merge_ds_store_mask & BITFIELD_BIT(i)) != 0);
+      if (hk_attachment_is_read_only_layout(info, ds[i], aspect)) {
+         no_store_ds |= BITFIELD_BIT(i);
+      } else if (hk_attachment_is_deferred_store_none(info, ds[i]) ||
+                 hk_attachment_is_deferred_feedback(
+                    cmd, info, ds[i], aspect, merged_stored)) {
+         no_store_ds |= BITFIELD_BIT(i);
+         store_none_ds |= BITFIELD_BIT(i);
+      }
+   }
+
+   *no_store_color_out = no_store_c;
+   *store_none_color_out = store_none_c;
+   *no_store_ds_out = no_store_ds;
+   *store_none_ds_out = store_none_ds;
+}
+
+static bool
+hk_render_merge_begin(struct hk_cmd_buffer *cmd, const VkRenderingInfo *info,
+                      uint8_t raw_mask, uint8_t raw_ds_mask,
+                      uint8_t no_store_color_mask, uint8_t store_none_color_mask,
+                      uint8_t no_store_ds_mask, uint8_t store_none_ds_mask)
+{
+   if (!hk_render_merge_compatible(cmd, info))
+      return false;
+
+   const VkRenderingAttachmentInfo *ds[2] = {
+      info->pDepthAttachment, info->pStencilAttachment};
+   uint8_t ds_store_mask = 0;
+   for (unsigned i = 0; i < 2; ++i) {
+      if (ds[i] && ds[i]->imageView &&
+          !(no_store_ds_mask & BITFIELD_BIT(i)) && is_attachment_stored(ds[i]))
+         ds_store_mask |= BITFIELD_BIT(i);
+   }
+   if (cmd->merge_ds_store_mask & ~ds_store_mask)
+      return false;
+
+   uint32_t store_mask = 0;
+   for (unsigned i = 0; i < MIN2(info->colorAttachmentCount, HK_MAX_RTS); ++i) {
+      const VkRenderingAttachmentInfo *att = &info->pColorAttachments[i];
       if (att->imageView && !(no_store_color_mask & BITFIELD_BIT(i)) &&
           is_attachment_stored(att))
          store_mask |= BITFIELD_BIT(i);
@@ -542,19 +648,12 @@ hk_render_merge_begin(struct hk_cmd_buffer *cmd, const VkRenderingInfo *info,
       return false;
    }
 
-   return !cmd->merge_feedback && hk_render_merge_enabled(cmd) &&
-          raw_mask == cmd->merge_raw_color_mask &&
-          raw_zs == cmd->merge_raw_zs &&
+   return raw_mask == cmd->merge_raw_color_mask &&
+          raw_ds_mask == cmd->merge_raw_ds_mask &&
           no_store_color_mask == cmd->merge_no_store_color_mask &&
           store_none_color_mask == cmd->merge_store_none_color_mask &&
           no_store_ds_mask == cmd->merge_no_store_ds_mask &&
-          store_none_ds_mask == cmd->merge_store_none_ds_mask &&
-          hk_render_merge_key_init(&key,
-                              info->flags & ~(empty ? VK_RENDERING_SUSPENDING_BIT : 0),
-                              info->layerCount,
-                              info->viewMask, info->colorAttachmentCount, views,
-                              ds_views[0], ds_views[1], ds_read_only, info->renderArea) &&
-          !memcmp(&key, &cmd->merge_key, sizeof(key));
+          store_none_ds_mask == cmd->merge_store_none_ds_mask;
 }
 
 /* A suspended render pass keeps its render open for the resuming one. Only
@@ -656,9 +755,11 @@ hk_feedback_color_mask(struct hk_cmd_buffer *cmd, const VkRenderingInfo *info,
                                     image->vk.format, image->vk.samples) ||
           !ail_is_level_logically_compressed(layout, view->vk.base_mip_level))
          continue;
+      const VkImageAspectFlags fb_loops =
+         cmd->vk.dynamic_graphics_state.feedback_loops |
+         (cmd->rendering ? cmd->state.gfx.render.feedback_read_aspects : 0);
       bool dyn_fb =
-         (cmd->vk.dynamic_graphics_state.feedback_loops &
-          VK_IMAGE_ASPECT_COLOR_BIT) &&
+         (fb_loops & VK_IMAGE_ASPECT_COLOR_BIT) &&
          hk_layout_allows_sampling(a->imageLayout, VK_IMAGE_ASPECT_COLOR_BIT);
       if (cmd->feedback_decompress || hk_attachment_may_be_sampled(a) || dyn_fb)
          mask |= BITFIELD_BIT(i);
@@ -666,47 +767,39 @@ hk_feedback_color_mask(struct hk_cmd_buffer *cmd, const VkRenderingInfo *info,
    return mask;
 }
 
-/* The depth/stencil view whose compressed planes must be raw in this render,
- * if any. Read-only / unwritten STORE_OP_NONE aspects (no_store_ds_mask) emit
- * neither main nor partial ZLS stores and cannot race compressed writeback.
+/* Depth (bit 0) / stencil (bit 1) aspects whose compressed plane must be raw
+ * in this render. Read-only / unwritten deferred aspects (no_store_ds_mask)
+ * emit neither main nor partial ZLS stores and cannot race compressed
+ * writeback. Each aspect of D32S8 is tracked independently.
  */
-static const struct hk_image_view *
-hk_feedback_zs_view(struct hk_cmd_buffer *cmd, const VkRenderingInfo *info,
+static uint8_t
+hk_feedback_ds_mask(struct hk_cmd_buffer *cmd, const VkRenderingInfo *info,
                     uint8_t no_store_ds_mask)
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    /* Meta renders inherit the application's dynamic feedback state. */
    if (cmd->in_meta)
-      return NULL;
+      return 0;
    const VkRenderingAttachmentInfo *ds[2] = {info->pDepthAttachment,
                                              info->pStencilAttachment};
-   const struct hk_image_view *view = NULL;
-   bool sampled = false;
+   uint8_t mask = 0;
    for (unsigned i = 0; i < ARRAY_SIZE(ds); ++i) {
-      if (!ds[i] || !ds[i]->imageView)
-         continue;
-      if (no_store_ds_mask & BITFIELD_BIT(i))
+      if (!ds[i] || !ds[i]->imageView || (no_store_ds_mask & BITFIELD_BIT(i)))
          continue;
       VkImageAspectFlagBits aspect =
          i ? VK_IMAGE_ASPECT_STENCIL_BIT : VK_IMAGE_ASPECT_DEPTH_BIT;
-      view = hk_image_view_from_handle(ds[i]->imageView);
+      if (!hk_attachment_is_compressed_feedback(&dev->dev, ds[i], aspect))
+         continue;
+      const VkImageAspectFlags fb_loops =
+         cmd->vk.dynamic_graphics_state.feedback_loops |
+         (cmd->rendering ? cmd->state.gfx.render.feedback_read_aspects : 0);
       bool dyn_fb =
-         (cmd->vk.dynamic_graphics_state.feedback_loops & aspect) &&
+         (fb_loops & aspect) &&
          hk_layout_allows_sampling(ds[i]->imageLayout, aspect);
-      sampled |= hk_attachment_may_be_sampled(ds[i]) || dyn_fb;
+      if (hk_attachment_may_be_sampled(ds[i]) || dyn_fb)
+         mask |= BITFIELD_BIT(i);
    }
-   if (!view || !sampled)
-      return NULL;
-   const struct hk_image *image = container_of(view->vk.image, struct hk_image, vk);
-   if (!hk_feedback_can_compress(&dev->dev, image->vk.image_type,
-                                 image->vk.format, image->vk.samples))
-      return NULL;
-   for (unsigned p = 0; p < image->plane_count; ++p) {
-      if (ail_is_level_logically_compressed(&image->planes[p].layout,
-                                            view->vk.base_mip_level))
-         return view;
-   }
-   return NULL;
+   return mask;
 }
 
 static bool
@@ -743,49 +836,40 @@ hk_feedback_color_discards(const VkRenderingInfo *info,
 }
 
 static bool
-hk_feedback_zs_discards(const VkRenderingInfo *info,
+hk_feedback_ds_discards(const VkRenderingInfo *info,
+                        const VkRenderingAttachmentInfo *a,
                         const struct hk_image_view *view,
                         bool allow_discard)
 {
    if (!allow_discard || (info->flags & VK_RENDERING_RESUMING_BIT))
       return false;
+   if (!a || !a->imageView || !hk_feedback_load_discards(a->loadOp))
+      return false;
    const struct hk_image *image =
       container_of(view->vk.image, struct hk_image, vk);
-   unsigned level = view->vk.base_mip_level;
-   if (!hk_feedback_area_covers_level(info, image, level))
-      return false;
-   if (image->vk.aspects & VK_IMAGE_ASPECT_DEPTH_BIT) {
-      if (ail_is_level_logically_compressed(&image->planes[0].layout, level)) {
-         if (!info->pDepthAttachment || !info->pDepthAttachment->imageView ||
-             !hk_feedback_load_discards(info->pDepthAttachment->loadOp))
-            return false;
-      }
-   }
-   if (image->vk.aspects & VK_IMAGE_ASPECT_STENCIL_BIT) {
-      unsigned sp = image->plane_count - 1;
-      if (ail_is_level_logically_compressed(&image->planes[sp].layout, level)) {
-         if (!info->pStencilAttachment || !info->pStencilAttachment->imageView ||
-             !hk_feedback_load_discards(info->pStencilAttachment->loadOp))
-            return false;
-      }
-   }
-   return true;
+   return hk_feedback_area_covers_level(info, image, view->vk.base_mip_level);
 }
 
 static bool
 hk_feedback_view_all_raw(struct hk_cmd_buffer *cmd, const VkRenderingInfo *info,
-                         const struct hk_image_view *view)
+                         const struct hk_image_view *view,
+                         VkImageAspectFlagBits aspect)
 {
    const struct hk_image *image = container_of(view->vk.image, struct hk_image, vk);
+   unsigned plane = aspect == VK_IMAGE_ASPECT_COLOR_BIT
+                       ? view->planes[0].image_plane
+                       : hk_image_aspects_to_plane(image, aspect);
    unsigned level = view->vk.base_mip_level;
    if (info->viewMask) {
       u_foreach_bit(v, info->viewMask) {
-         if (!hk_feedback_is_raw(cmd, image, level, view->vk.base_array_layer + v))
+         if (!hk_feedback_is_raw(cmd, image, plane, level,
+                                 view->vk.base_array_layer + v))
             return false;
       }
    } else {
       for (unsigned v = 0; v < info->layerCount; v++) {
-         if (!hk_feedback_is_raw(cmd, image, level, view->vk.base_array_layer + v))
+         if (!hk_feedback_is_raw(cmd, image, plane, level,
+                                 view->vk.base_array_layer + v))
             return false;
       }
    }
@@ -794,34 +878,47 @@ hk_feedback_view_all_raw(struct hk_cmd_buffer *cmd, const VkRenderingInfo *info,
 
 static bool
 hk_feedback_all_raw(struct hk_cmd_buffer *cmd, const VkRenderingInfo *info,
-                    uint8_t mask, const struct hk_image_view *zs)
+                    uint8_t mask, uint8_t ds_mask)
 {
    if (cmd->feedback_decompress)
       return true;
    u_foreach_bit(i, mask) {
       const struct hk_image_view *view =
          hk_image_view_from_handle(info->pColorAttachments[i].imageView);
-      if (!hk_feedback_view_all_raw(cmd, info, view))
+      if (!hk_feedback_view_all_raw(cmd, info, view, VK_IMAGE_ASPECT_COLOR_BIT))
          return false;
    }
-   return !zs || hk_feedback_view_all_raw(cmd, info, zs);
+   const VkRenderingAttachmentInfo *ds[2] = {info->pDepthAttachment,
+                                             info->pStencilAttachment};
+   u_foreach_bit(i, ds_mask) {
+      const struct hk_image_view *view =
+         hk_image_view_from_handle(ds[i]->imageView);
+      VkImageAspectFlagBits aspect =
+         i ? VK_IMAGE_ASPECT_STENCIL_BIT : VK_IMAGE_ASPECT_DEPTH_BIT;
+      if (!hk_feedback_view_all_raw(cmd, info, view, aspect))
+         return false;
+   }
+   return true;
 }
 
 static bool
 hk_feedback_decompress_layers(struct hk_cmd_buffer *cmd,
                               const VkRenderingInfo *info,
                               const struct hk_image_view *view,
+                              VkImageAspectFlagBits aspect,
                               bool discard_contents)
 {
    if (info->viewMask) {
       u_foreach_bit(v, info->viewMask) {
-         if (!hk_meta_decompress_view(cmd, view, view->vk.base_array_layer + v,
+         if (!hk_meta_decompress_view(cmd, view, aspect,
+                                      view->vk.base_array_layer + v,
                                       discard_contents))
             return false;
       }
    } else {
       for (unsigned v = 0; v < info->layerCount; v++) {
-         if (!hk_meta_decompress_view(cmd, view, view->vk.base_array_layer + v,
+         if (!hk_meta_decompress_view(cmd, view, aspect,
+                                      view->vk.base_array_layer + v,
                                       discard_contents))
             return false;
       }
@@ -831,8 +928,7 @@ hk_feedback_decompress_layers(struct hk_cmd_buffer *cmd,
 
 static bool
 hk_feedback_decompress(struct hk_cmd_buffer *cmd, const VkRenderingInfo *info,
-                       uint8_t mask, const struct hk_image_view *zs,
-                       bool allow_discard)
+                       uint8_t mask, uint8_t ds_mask, bool allow_discard)
 {
    if (cmd->feedback_decompress)
       return true;
@@ -841,24 +937,32 @@ hk_feedback_decompress(struct hk_cmd_buffer *cmd, const VkRenderingInfo *info,
       const struct hk_image_view *view =
          hk_image_view_from_handle(a->imageView);
       bool discard = hk_feedback_color_discards(info, a, view, allow_discard);
-      if (!hk_feedback_decompress_layers(cmd, info, view, discard))
+      if (!hk_feedback_decompress_layers(cmd, info, view,
+                                         VK_IMAGE_ASPECT_COLOR_BIT, discard))
          return false;
    }
-   if (zs) {
-      bool discard = hk_feedback_zs_discards(info, zs, allow_discard);
-      return hk_feedback_decompress_layers(cmd, info, zs, discard);
+   const VkRenderingAttachmentInfo *ds[2] = {info->pDepthAttachment,
+                                             info->pStencilAttachment};
+   u_foreach_bit(i, ds_mask) {
+      const struct hk_image_view *view =
+         hk_image_view_from_handle(ds[i]->imageView);
+      VkImageAspectFlagBits aspect =
+         i ? VK_IMAGE_ASPECT_STENCIL_BIT : VK_IMAGE_ASPECT_DEPTH_BIT;
+      bool discard = hk_feedback_ds_discards(info, ds[i], view, allow_discard);
+      if (!hk_feedback_decompress_layers(cmd, info, view, aspect, discard))
+         return false;
    }
    return true;
 }
 
 static void
-hk_feedback_make_zs_raw(struct hk_rendering_state *render)
+hk_feedback_make_zs_raw(struct hk_rendering_state *render, uint8_t raw_ds_mask)
 {
-   render->raw_zs = true;
-   hk_zls_control_make_raw(&render->cr.zls_control);
-   hk_zls_control_make_raw(&render->cr.zls_control_partial);
-   hk_zls_control_make_raw(&render->zls_last);
-   hk_zls_control_make_raw(&render->zls_partial_last);
+   render->raw_ds_mask |= raw_ds_mask;
+   hk_zls_control_make_raw(&render->cr.zls_control, render->raw_ds_mask);
+   hk_zls_control_make_raw(&render->cr.zls_control_partial, render->raw_ds_mask);
+   hk_zls_control_make_raw(&render->zls_last, render->raw_ds_mask);
+   hk_zls_control_make_raw(&render->zls_partial_last, render->raw_ds_mask);
 }
 
 static void
@@ -1027,16 +1131,15 @@ hk_feedback_prepare_write(struct hk_cmd_buffer *cmd, uint8_t write_color_mask,
    const uint8_t next_no_store_ds = render->no_store_ds_mask & ~promote_ds;
    uint8_t mask = hk_feedback_color_mask(cmd, &info, next_no_store_c) &
                   ~render->raw_color_mask;
-   const struct hk_image_view *zs_view =
-      render->raw_zs ? NULL
-                     : hk_feedback_zs_view(cmd, &info, next_no_store_ds);
+   uint8_t ds_mask = hk_feedback_ds_mask(cmd, &info, next_no_store_ds) &
+                     ~render->raw_ds_mask;
 
    if (dyn_fb)
       render->feedback = true;
 
    const bool unaligned_render_area = hk_render_area_unaligned(render);
 
-   if (!mask && !zs_view) {
+   if (!mask && !ds_mask) {
       if (!promote_c && !promote_ds)
          return true;
       render->no_store_color_mask = next_no_store_c;
@@ -1045,9 +1148,12 @@ hk_feedback_prepare_write(struct hk_cmd_buffer *cmd, uint8_t write_color_mask,
       render->store_none_ds_mask &= ~promote_ds;
 
       struct hk_cs *cs = cmd->current_cs.gfx;
+      bool rebuild_eot_main = false;
       u_foreach_bit(i, promote_c) {
-         if (is_attachment_stored(&attachments[i]))
+         if (is_attachment_stored(&attachments[i])) {
             render->store_mask |= BITFIELD_BIT(i);
+            rebuild_eot_main = true;
+         }
          struct hk_image_view *view = render->color_att[i].iview;
          if (view) {
             struct hk_image *image =
@@ -1062,23 +1168,24 @@ hk_feedback_prepare_write(struct hk_cmd_buffer *cmd, uint8_t write_color_mask,
                hk_render_note_image_store(render, cs, view);
          }
          if (!(render->raw_color_mask & BITFIELD_BIT(i)))
-            hk_feedback_invalidate_view(cmd, view);
+            hk_feedback_invalidate_view(cmd, view, VK_IMAGE_ASPECT_COLOR_BIT);
       }
       u_foreach_bit(i, promote_ds) {
          if (is_attachment_stored(&zs[i]))
             render->ds_store_mask |= BITFIELD_BIT(i);
          struct hk_image_view *view =
             i == 0 ? render->depth_att.iview : render->stencil_att.iview;
-         if (hk_image_view_may_be_read_as_image(
-                view, i == 0 ? VK_IMAGE_ASPECT_DEPTH_BIT
-                             : VK_IMAGE_ASPECT_STENCIL_BIT))
+         VkImageAspectFlagBits aspect =
+            i == 0 ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_STENCIL_BIT;
+         if (hk_image_view_may_be_read_as_image(view, aspect))
             hk_render_note_image_store(render, cs, view);
-      }
-      if (promote_ds && !render->raw_zs) {
-         hk_feedback_invalidate_view(
-            cmd, render->depth_att.iview ?: render->stencil_att.iview);
+         if (!(render->raw_ds_mask & BITFIELD_BIT(i)))
+            hk_feedback_invalidate_view(cmd, view, aspect);
       }
       if (promote_c) {
+         if (rebuild_eot_main)
+            render->cr.eot.main =
+               hk_build_bg_eot(cmd, &info, true, false, unaligned_render_area);
          render->cr.eot.partial =
             hk_build_bg_eot(cmd, &info, true, true, unaligned_render_area);
          if (cs) {
@@ -1088,8 +1195,8 @@ hk_feedback_prepare_write(struct hk_cmd_buffer *cmd, uint8_t write_color_mask,
       }
       if (promote_ds) {
          hk_feedback_rebuild_zls(render, &info, unaligned_render_area);
-         if (render->raw_zs)
-            hk_feedback_make_zs_raw(render);
+         if (render->raw_ds_mask)
+            hk_feedback_make_zs_raw(render, render->raw_ds_mask);
          if (cs) {
             cs->cr.zls_control_partial = render->cr.zls_control_partial;
             cs->cr.zls_control = cs == render->first_cs
@@ -1104,18 +1211,21 @@ hk_feedback_prepare_write(struct hk_cmd_buffer *cmd, uint8_t write_color_mask,
    hk_cmd_buffer_end_graphics(cmd);
    hk_cmd_buffer_end_compute(cmd);
    struct hk_rendering_state saved = *render;
-   if (!hk_feedback_decompress(cmd, &info, mask, zs_view,
+   if (!hk_feedback_decompress(cmd, &info, mask, ds_mask,
                                false /* allow_discard */))
       return false;
    *render = saved;
    cmd->rendering = true;
-   if (dyn_fb || mask || zs_view)
+   if (dyn_fb || mask || ds_mask)
       render->feedback = true;
+   render->feedback_read_aspects =
+      cmd->vk.dynamic_graphics_state.feedback_loops;
    render->no_store_color_mask = next_no_store_c;
    render->store_none_color_mask &= ~promote_c;
    render->no_store_ds_mask = next_no_store_ds;
    render->store_none_ds_mask &= ~promote_ds;
    render->raw_color_mask |= mask;
+   render->raw_ds_mask |= ds_mask;
    u_foreach_bit(i, promote_c) {
       if (is_attachment_stored(&attachments[i]))
          render->store_mask |= BITFIELD_BIT(i);
@@ -1141,15 +1251,17 @@ hk_feedback_prepare_write(struct hk_cmd_buffer *cmd, uint8_t write_color_mask,
          hk_render_note_image_store(render, NULL, view);
    }
    u_foreach_bit(i, promote_c & ~render->raw_color_mask)
-      hk_feedback_invalidate_view(cmd, render->color_att[i].iview);
+      hk_feedback_invalidate_view(cmd, render->color_att[i].iview,
+                                  VK_IMAGE_ASPECT_COLOR_BIT);
+   u_foreach_bit(i, promote_ds & ~render->raw_ds_mask) {
+      hk_feedback_invalidate_view(
+         cmd, i == 0 ? render->depth_att.iview : render->stencil_att.iview,
+         i == 0 ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_STENCIL_BIT);
+   }
    if (promote_ds)
       hk_feedback_rebuild_zls(render, &info, unaligned_render_area);
-   if (zs_view || render->raw_zs) {
-      hk_feedback_make_zs_raw(render);
-   } else if (promote_ds) {
-      hk_feedback_invalidate_view(
-         cmd, render->depth_att.iview ?: render->stencil_att.iview);
-   }
+   if (render->raw_ds_mask)
+      hk_feedback_make_zs_raw(render, render->raw_ds_mask);
    render->cr.bg.main = render->cr.bg.partial;
    for (unsigned i = 0; i < render->color_att_count; i++)
       render->color_att[i].clear = false;
@@ -1165,6 +1277,22 @@ hk_feedback_prepare_write(struct hk_cmd_buffer *cmd, uint8_t write_color_mask,
    return !vk_command_buffer_has_error(&cmd->vk);
 }
 
+static uint8_t
+hk_feedback_draw_ds_writes(const struct hk_rendering_state *render,
+                           const struct vk_depth_stencil_state *ds)
+{
+   VkImageAspectFlags present =
+      (render->depth_att.iview ? VK_IMAGE_ASPECT_DEPTH_BIT : 0) |
+      (render->stencil_att.iview ? VK_IMAGE_ASPECT_STENCIL_BIT : 0);
+   if (!present)
+      return 0;
+   struct vk_depth_stencil_state opt = *ds;
+   opt.stencil.write_enable = true;
+   vk_optimize_depth_stencil_state(&opt, present, true);
+   return (opt.depth.write_enable ? BITFIELD_BIT(0) : 0) |
+          (opt.stencil.write_enable ? BITFIELD_BIT(1) : 0);
+}
+
 bool
 hk_feedback_prepare_draw(struct hk_cmd_buffer *cmd)
 {
@@ -1174,6 +1302,8 @@ hk_feedback_prepare_draw(struct hk_cmd_buffer *cmd)
 
    const struct vk_dynamic_graphics_state *dyn =
       &cmd->vk.dynamic_graphics_state;
+   if (dyn->feedback_loops)
+      render->feedback_read_aspects |= dyn->feedback_loops;
    if (!dyn->feedback_loops && !render->store_none_color_mask &&
        !render->store_none_ds_mask)
       return true;
@@ -1185,12 +1315,9 @@ hk_feedback_prepare_draw(struct hk_cmd_buffer *cmd)
              dyn->cb.attachments[i].write_mask != 0)
             write_c |= BITFIELD_BIT(i);
       }
-      if ((render->store_none_ds_mask & BITFIELD_BIT(0)) &&
-          hk_apple9_zs_writes(&dyn->ds, VK_IMAGE_ASPECT_DEPTH_BIT))
-         write_ds |= BITFIELD_BIT(0);
-      if ((render->store_none_ds_mask & BITFIELD_BIT(1)) &&
-          hk_apple9_zs_writes(&dyn->ds, VK_IMAGE_ASPECT_STENCIL_BIT))
-         write_ds |= BITFIELD_BIT(1);
+      if (render->store_none_ds_mask)
+         write_ds = render->store_none_ds_mask &
+                    hk_feedback_draw_ds_writes(render, &dyn->ds);
    }
    return hk_feedback_prepare_write(cmd, write_c, write_ds);
 }
@@ -1246,28 +1373,29 @@ hk_CmdBeginRendering(VkCommandBuffer commandBuffer,
    if (vk_command_buffer_has_error(&cmd->vk))
       return;
 
+   const bool had_merge = cmd->merge_cs != NULL;
    uint8_t no_store_color_mask = 0, store_none_color_mask = 0;
    uint8_t no_store_ds_mask = 0, store_none_ds_mask = 0;
    if (!cmd->in_meta) {
-      hk_compute_no_store_masks(pRenderingInfo, &no_store_color_mask,
+      hk_compute_no_store_masks(cmd, pRenderingInfo, &no_store_color_mask,
                                 &store_none_color_mask, &no_store_ds_mask,
                                 &store_none_ds_mask);
    }
 
    uint8_t raw_mask =
       hk_feedback_color_mask(cmd, pRenderingInfo, no_store_color_mask);
-   const struct hk_image_view *raw_zs =
-      hk_feedback_zs_view(cmd, pRenderingInfo, no_store_ds_mask);
+   uint8_t raw_ds_mask =
+      hk_feedback_ds_mask(cmd, pRenderingInfo, no_store_ds_mask);
    bool need_decompress =
-      (raw_mask || raw_zs) &&
-      !hk_feedback_all_raw(cmd, pRenderingInfo, raw_mask, raw_zs);
+      (raw_mask || raw_ds_mask) &&
+      !hk_feedback_all_raw(cmd, pRenderingInfo, raw_mask, raw_ds_mask);
    if (need_decompress) {
       hk_cmd_render_merge_flush(cmd);
       hk_cmd_buffer_end_compute(cmd);
    }
-   if ((raw_mask || raw_zs) &&
+   if ((raw_mask || raw_ds_mask) &&
        !hk_feedback_decompress(
-          cmd, pRenderingInfo, raw_mask, raw_zs,
+          cmd, pRenderingInfo, raw_mask, raw_ds_mask,
           !(pRenderingInfo->flags & VK_RENDERING_RESUMING_BIT)))
       return;
    if (!cmd->feedback_decompress && need_decompress)
@@ -1278,7 +1406,7 @@ hk_CmdBeginRendering(VkCommandBuffer commandBuffer,
    if (cmd->merge_cs && cmd->merge_suspended) {
       resume = (pRenderingInfo->flags & VK_RENDERING_RESUMING_BIT) &&
                !cmd->in_meta && raw_mask == cmd->merge_raw_color_mask &&
-               (raw_zs != NULL) == cmd->merge_raw_zs &&
+               raw_ds_mask == cmd->merge_raw_ds_mask &&
                no_store_color_mask == cmd->merge_no_store_color_mask &&
                store_none_color_mask == cmd->merge_store_none_color_mask &&
                no_store_ds_mask == cmd->merge_no_store_ds_mask &&
@@ -1287,10 +1415,9 @@ hk_CmdBeginRendering(VkCommandBuffer commandBuffer,
          hk_cmd_render_merge_flush(cmd);
    }
    if (cmd->merge_cs && !resume) {
-      merge = hk_render_merge_begin(cmd, pRenderingInfo, raw_mask,
-                                    raw_zs != NULL, no_store_color_mask,
-                                    store_none_color_mask, no_store_ds_mask,
-                                    store_none_ds_mask);
+      merge = hk_render_merge_begin(cmd, pRenderingInfo, raw_mask, raw_ds_mask,
+                                    no_store_color_mask, store_none_color_mask,
+                                    no_store_ds_mask, store_none_ds_mask);
       if (merge)
          hk_cmd_empty_barriers_flush(cmd, true);
       if (!merge) {
@@ -1300,6 +1427,13 @@ hk_CmdBeginRendering(VkCommandBuffer commandBuffer,
                                   pRenderingInfo->pColorAttachments[0].loadOp : ~0ull);
          hk_cmd_render_merge_flush_why(cmd, NULL);
       }
+   }
+   if (!cmd->in_meta && had_merge && !merge && !resume) {
+      hk_compute_no_store_masks(cmd, pRenderingInfo, &no_store_color_mask,
+                                &store_none_color_mask, &no_store_ds_mask,
+                                &store_none_ds_mask);
+      raw_mask &= ~no_store_color_mask;
+      raw_ds_mask &= ~no_store_ds_mask;
    }
 
    /* A continued render needs no dependency on itself. */
@@ -1350,14 +1484,19 @@ hk_CmdBeginRendering(VkCommandBuffer commandBuffer,
    for (unsigned i = 0; i < pRenderingInfo->colorAttachmentCount; i++) {
       if (!(raw_mask & BITFIELD_BIT(i)) &&
           !(no_store_color_mask & BITFIELD_BIT(i)))
-         hk_feedback_invalidate_view(cmd,
-            hk_image_view_from_handle(pRenderingInfo->pColorAttachments[i].imageView));
+         hk_feedback_invalidate_view(
+            cmd,
+            hk_image_view_from_handle(pRenderingInfo->pColorAttachments[i].imageView),
+            VK_IMAGE_ASPECT_COLOR_BIT);
    }
-   /* Compressed ZLS stores re-encode the planes' tiles. */
-   for (unsigned i = 0; i < 2 && !raw_zs; i++) {
+   /* Compressed ZLS stores re-encode that aspect's tiles. */
+   for (unsigned i = 0; i < 2; i++) {
       if (ds[i] && ds[i]->imageView &&
+          !(raw_ds_mask & BITFIELD_BIT(i)) &&
           !(no_store_ds_mask & BITFIELD_BIT(i)))
-         hk_feedback_invalidate_view(cmd, hk_image_view_from_handle(ds[i]->imageView));
+         hk_feedback_invalidate_view(
+            cmd, hk_image_view_from_handle(ds[i]->imageView),
+            i ? VK_IMAGE_ASPECT_STENCIL_BIT : VK_IMAGE_ASPECT_DEPTH_BIT);
    }
    render->view_mask = pRenderingInfo->viewMask;
    render->layer_count = pRenderingInfo->layerCount;
@@ -1482,7 +1621,7 @@ hk_CmdBeginRendering(VkCommandBuffer commandBuffer,
             render->linear_store = true;
          if (hk_image_view_may_be_read_as_image(rview, rview->vk.aspects))
             hk_render_note_image_store(render, NULL, rview);
-         hk_feedback_invalidate_view(cmd, rview);
+         hk_feedback_invalidate_view(cmd, rview, VK_IMAGE_ASPECT_COLOR_BIT);
       }
    }
 
@@ -1632,8 +1771,8 @@ hk_CmdBeginRendering(VkCommandBuffer commandBuffer,
                        attach_s, unaligned_render_area, true, drop_stores,
                        (resume || merge) ? render->chain_load : NULL,
                        no_store_ds_mask);
-   if (raw_zs)
-      hk_feedback_make_zs_raw(render);
+   if (raw_ds_mask)
+      hk_feedback_make_zs_raw(render, raw_ds_mask);
 
    /* If multiview is disabled, always read 0. If multiview is enabled,
     * hk_set_view_index will dirty the root each draw.
@@ -1647,6 +1786,7 @@ hk_CmdBeginRendering(VkCommandBuffer commandBuffer,
       perf_debug(cmd, "Resuming the suspended render pass in its render");
       render->first_cs = cmd->merge_first_cs ? cmd->merge_cs : NULL;
       render->feedback |= cmd->merge_feedback;
+      render->feedback_read_aspects |= cmd->merge_feedback_read_aspects;
       render->resumed = true;
       cmd->merge_cs->linear_store |= render->linear_store;
       hk_cs_merge_written_images(cmd->merge_cs, render);
@@ -1837,12 +1977,13 @@ hk_CmdEndRendering2KHR(VkCommandBuffer commandBuffer,
       cmd->merge_store_mask = render->store_mask;
       cmd->merge_ds_store_mask = render->ds_store_mask;
       cmd->merge_raw_color_mask = render->raw_color_mask;
-      cmd->merge_raw_zs = render->raw_zs;
+      cmd->merge_raw_ds_mask = render->raw_ds_mask;
       cmd->merge_no_store_color_mask = render->no_store_color_mask;
       cmd->merge_store_none_color_mask = render->store_none_color_mask;
       cmd->merge_no_store_ds_mask = render->no_store_ds_mask;
       cmd->merge_store_none_ds_mask = render->store_none_ds_mask;
       cmd->merge_feedback = render->feedback;
+      cmd->merge_feedback_read_aspects = render->feedback_read_aspects;
       cmd->merge_elided_partial_load = render->elided_partial_load;
       cmd->merge_area = render->area;
       cmd->merge_reach = hk_merge_graphics_stages() | render->merge_reach;

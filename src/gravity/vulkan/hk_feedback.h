@@ -15,21 +15,25 @@ bool hk_feedback_images_alias(const struct hk_image *a,
                               const struct hk_image *b);
 
 bool hk_feedback_is_raw(struct hk_cmd_buffer *cmd, const struct hk_image *image,
-                        unsigned level, unsigned layer);
+                        unsigned plane, unsigned level, unsigned layer);
 bool hk_feedback_mark_raw(struct hk_cmd_buffer *cmd,
-                          const struct hk_image *image, unsigned level,
-                          unsigned layer);
+                          const struct hk_image *image, unsigned plane,
+                          unsigned level, unsigned layer);
 uint64_t hk_feedback_decompress_bytes(const struct hk_image *image,
-                                      unsigned level, bool discard_contents);
+                                      unsigned plane, unsigned level,
+                                      bool discard_contents);
 void hk_feedback_invalidate(struct hk_cmd_buffer *cmd);
 void hk_feedback_invalidate_range(struct hk_cmd_buffer *cmd,
                                   const struct hk_image *image,
+                                  VkImageAspectFlags aspects,
                                   unsigned first_level, unsigned levels,
                                   unsigned first_layer, unsigned layers);
 void hk_feedback_invalidate_view(struct hk_cmd_buffer *cmd,
-                                 const struct hk_image_view *view);
+                                 const struct hk_image_view *view,
+                                 VkImageAspectFlags aspects);
 bool hk_meta_decompress_view(struct hk_cmd_buffer *cmd,
-                             const struct hk_image_view *view, unsigned layer,
+                             const struct hk_image_view *view,
+                             VkImageAspectFlagBits aspect, unsigned layer,
                              bool discard_contents);
 bool hk_feedback_prepare_clear_attachments(struct hk_cmd_buffer *cmd,
                                            uint32_t attachment_count,

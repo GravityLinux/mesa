@@ -210,7 +210,7 @@ hk_event_invalidate_undefined_barriers(struct hk_cmd_buffer *cmd,
          VK_FROM_HANDLE(hk_image, image, b->image);
          const VkImageSubresourceRange *r = &b->subresourceRange;
          hk_feedback_invalidate_range(
-            cmd, image, r->baseMipLevel,
+            cmd, image, r->aspectMask, r->baseMipLevel,
             vk_image_subresource_level_count(&image->vk, r),
             r->baseArrayLayer,
             vk_image_subresource_layer_count(&image->vk, r));

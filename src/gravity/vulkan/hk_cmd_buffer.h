@@ -321,6 +321,10 @@ struct hk_rendering_state {
    /* An attachment is in a layout that also allows shader access (GENERAL
     * or a feedback loop): passes may read it as a texture. */
    bool feedback;
+   /* Aspects for which an earlier draw in the current render ran with dynamic
+    * or pipeline feedback loops enabled; prevents a later write after feedback
+    * is disabled from installing compressed stores in the same render. */
+   VkImageAspectFlags feedback_read_aspects;
 
    /* Depth and stencil loads of a merged or suspend/resume chain in one
     * hardware render: those of its first render pass. */
@@ -340,11 +344,12 @@ struct hk_rendering_state {
    bool written_image_wildcard;
    /* Feedback stores stay raw until the end of this render instance. */
    uint8_t raw_color_mask;
-   /* The depth/stencil planes are raw: ZLS loads and stores uncompressed. */
-   bool raw_zs;
+   /* Depth (bit 0) / stencil (bit 1) planes kept raw in ZLS. */
+   uint8_t raw_ds_mask;
    /* Attachments that currently emit neither main nor partial stores (read-only
-    * layout without clear, or unwritten STORE_OP_NONE). store_none_* tracks the
-    * subset that must be promoted if a draw or CmdClearAttachments writes them.
+    * layout without clear, or unwritten deferred STORE_OP_NONE / sampleable
+    * compressed feedback candidates). store_none_* tracks the subset that must
+    * be promoted if a draw or CmdClearAttachments writes them.
     */
    uint8_t no_store_color_mask;
    uint8_t store_none_color_mask;
@@ -1020,12 +1025,13 @@ struct hk_cmd_buffer {
    uint32_t merge_store_mask;
    uint8_t merge_ds_store_mask;
    uint8_t merge_raw_color_mask;
-   bool merge_raw_zs;
+   uint8_t merge_raw_ds_mask;
    uint8_t merge_no_store_color_mask;
    uint8_t merge_store_none_color_mask;
    uint8_t merge_no_store_ds_mask;
    uint8_t merge_store_none_ds_mask;
    bool merge_feedback;
+   VkImageAspectFlags merge_feedback_read_aspects;
    bool merge_elided_partial_load;
    VkRect2D merge_area;
    /* The open render is a suspended render pass, which only its resuming
@@ -1642,7 +1648,7 @@ hk_cmd_buffer_end_graphics(struct hk_cmd_buffer *cmd)
     */
    const bool keep_vdm_clear =
       cs && cs->cr.process_empty_tiles &&
-      (empty_render->raw_color_mask || empty_render->raw_zs ||
+      (empty_render->raw_color_mask || empty_render->raw_ds_mask ||
        empty_render->hw_resolve_mask);
    if (cs && cs->stats.cmds == 0 && !keep_vdm_clear) {
       if (restore) {

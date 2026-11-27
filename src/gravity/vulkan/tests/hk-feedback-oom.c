@@ -19,6 +19,7 @@ static unsigned fail_after_calls;
 static bool clear_rendering_on_preserve;
 struct decomp_call {
    const struct hk_image_view *view;
+   VkImageAspectFlagBits aspect;
    unsigned layer;
    bool discard_contents;
 };
@@ -26,16 +27,17 @@ static struct decomp_call calls[8];
 static unsigned call_count;
 
 bool __wrap_hk_meta_decompress_view(struct hk_cmd_buffer *,
-                                    const struct hk_image_view *, unsigned,
-                                    bool);
+                                    const struct hk_image_view *,
+                                    VkImageAspectFlagBits, unsigned, bool);
 bool
 __wrap_hk_meta_decompress_view(struct hk_cmd_buffer *cmd,
-                               const struct hk_image_view *view, unsigned layer,
+                               const struct hk_image_view *view,
+                               VkImageAspectFlagBits aspect, unsigned layer,
                                bool discard_contents)
 {
    attempts++;
    if (call_count < ARRAY_SIZE(calls))
-      calls[call_count++] = (struct decomp_call){view, layer, discard_contents};
+      calls[call_count++] = (struct decomp_call){view, aspect, layer, discard_contents};
    if (clear_rendering_on_preserve && !discard_contents)
       cmd->rendering = false;
    if (fail_decompress || (fail_after_calls && attempts >= fail_after_calls)) {
@@ -129,24 +131,31 @@ main(void)
    list_addtail(&dummy_bo.apple9_body.entry_link, &dev->dev.apple9_entry_lru);
    list_addtail(&store_bo.apple9_body.entry_link, &dev->dev.apple9_entry_lru);
    struct test_apple9_tile_helper h_nostore = {0}, h_store = {0},
+                                  h_bg_load = {0},
                                   h_empty_bg = {0}, h_empty_eot = {0};
-   h_nostore.key.count = h_store.key.count = 1;
-   h_nostore.key.samples = h_store.key.samples = 1;
+   h_nostore.key.count = h_store.key.count = h_bg_load.key.count = 1;
+   h_nostore.key.samples = h_store.key.samples = h_bg_load.key.samples = 1;
    h_nostore.key.store = h_store.key.store = true;
-   h_nostore.key.formats[0] = h_store.key.formats[0] = PIPE_FORMAT_R8G8B8A8_UNORM;
+   h_bg_load.key.store = false;
+   h_nostore.key.formats[0] = h_store.key.formats[0] = h_bg_load.key.formats[0] =
+      PIPE_FORMAT_R8G8B8A8_UNORM;
    h_nostore.key.mask = 0;
    h_store.key.mask = 1;
+   h_bg_load.key.mask = 1;
    h_empty_bg.key.samples = h_empty_eot.key.samples = 1;
    h_empty_bg.key.store = false;
    h_empty_eot.key.store = true;
-   h_nostore.bo = h_empty_bg.bo = h_empty_eot.bo = &dummy_bo;
+   h_nostore.bo = h_bg_load.bo = h_empty_bg.bo = h_empty_eot.bo = &dummy_bo;
    h_store.bo = &store_bo;
-   h_nostore.info.binary_size = h_store.info.binary_size = 16;
+   h_nostore.info.binary_size = h_store.info.binary_size =
+      h_bg_load.info.binary_size = 16;
    h_empty_bg.info.binary_size = h_empty_eot.info.binary_size = 16;
    h_nostore.info.apple9_image_mask = 0;
    h_store.info.apple9_image_mask = 1;
+   h_bg_load.info.apple9_texture_mask = 1;
    _mesa_hash_table_insert(dev->apple9_tile_helpers.ht, &h_nostore.key, &h_nostore);
    _mesa_hash_table_insert(dev->apple9_tile_helpers.ht, &h_store.key, &h_store);
+   _mesa_hash_table_insert(dev->apple9_tile_helpers.ht, &h_bg_load.key, &h_bg_load);
    _mesa_hash_table_insert(dev->apple9_tile_helpers.ht, &h_empty_bg.key, &h_empty_bg);
    _mesa_hash_table_insert(dev->apple9_tile_helpers.ht, &h_empty_eot.key, &h_empty_eot);
 
@@ -161,6 +170,7 @@ main(void)
                                    .samples = 1}};
    image.plane_count = 1;
    image.planes[0].layout = (struct ail_layout){.compressed = true,
+      .tiling = AIL_TILING_GPU,
       .format = PIPE_FORMAT_R8G8B8A8_UNORM,
       .width_px = 64, .height_px = 64, .depth_px = 1, .levels = 1,
       .sample_count_sa = 1, .compression_layer_stride_B = 256};
@@ -197,8 +207,10 @@ main(void)
    struct hk_image_view view = {.vk = {.base = {.type = VK_OBJECT_TYPE_IMAGE_VIEW,
                                                 .device = &dev->vk},
                                        .image = &image.vk,
+                                       .view_type = VK_IMAGE_VIEW_TYPE_2D,
                                        .format = VK_FORMAT_R8G8B8A8_UNORM,
-                                       .layer_count = 1}};
+                                       .layer_count = 1},
+                                .plane_count = 1};
    view.apple9_render[0].store_valid = true;
    view.apple9_render[0].texture_valid = true;
    struct hk_image_view view2 = {.vk = {.base = {.type = VK_OBJECT_TYPE_IMAGE_VIEW,
@@ -212,21 +224,25 @@ main(void)
                                           .format = VK_FORMAT_D32_SFLOAT_S8_UINT,
                                           .layer_count = 1}};
 
-   /* 1. OOM on preserving (discard_contents=false) path. */
+   /* 1. OOM on preserving (discard_contents=false) path at BeginRendering
+    * (partial-area CLEAR cannot be deferred and cannot discard outside area).
+    */
    struct hk_cmd_buffer *cmd = new_cmd(dev, NULL, NULL);
    const VkRenderingAttachmentInfo att = {
       .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
       .imageView = hk_image_view_to_handle(&view),
       .imageLayout = VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT,
-      .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD,
+      .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
       .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
    };
    const VkRenderingInfo info = {.sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
-      .renderArea = {{0, 0}, {64, 64}}, .layerCount = 1,
+      .renderArea = {{0, 0}, {32, 64}}, .layerCount = 1,
       .colorAttachmentCount = 1, .pColorAttachments = &att};
    VkCommandBuffer handle = hk_cmd_buffer_to_handle(cmd);
    hk_CmdBeginRendering(handle, &info);
-   CHECK(attempts == 1 && call_count == 1 && !calls[0].discard_contents);
+   CHECK(attempts == 1 && call_count == 1 &&
+         calls[0].aspect == VK_IMAGE_ASPECT_COLOR_BIT &&
+         !calls[0].discard_contents);
    CHECK(vk_command_buffer_has_error(&cmd->vk));
    CHECK(!cmd->rendering && !cmd->current_cs.gfx);
 
@@ -315,11 +331,15 @@ main(void)
    fail_decompress = true;
    free_cmd(cmd);
 
-   /* 4. D32S8 discard eligibility via hk_CmdBeginRendering:
-    * - Single-aspect CLEAR (depth=CLEAR, stencil=LOAD) -> discard_contents=false
-    * - Both-aspect CLEAR, full area -> discard_contents=true
-    * - Both-aspect CLEAR, partial area -> discard_contents=false
-    * - Both-aspect CLEAR, RESUMING -> discard_contents=false
+   /* 4. D32S8 decoupled aspect discard & deferral via hk_CmdBeginRendering:
+    * - Single-aspect CLEAR (depth=CLEAR, stencil=LOAD) -> only depth
+    *   decompresses at BeginRendering with discard_contents=true; stencil
+    *   is deferred until written!
+    * - Both-aspect CLEAR, full area -> both aspects decompress with
+    *   discard_contents=true
+    * - Both-aspect CLEAR, partial area -> both decompress with
+    *   discard_contents=false
+    * - Both-aspect CLEAR, RESUMING -> loadOp ignored so both are deferred!
     */
    const VkRenderingAttachmentInfo ds_clear = {
       .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
@@ -342,32 +362,52 @@ main(void)
       .pDepthAttachment = &ds_clear,
       .pStencilAttachment = &ds_load,
    };
-   cmd = new_cmd(dev, NULL, NULL);
+   cmd = new_cmd(dev, pool, usc_pool);
+   fail_decompress = false;
    attempts = call_count = 0;
    hk_CmdBeginRendering(hk_cmd_buffer_to_handle(cmd), &ds_info);
-   CHECK(call_count == 1 && !calls[0].discard_contents);
+   CHECK(call_count == 1 && calls[0].aspect == VK_IMAGE_ASPECT_DEPTH_BIT &&
+         calls[0].discard_contents);
+   CHECK(cmd->state.gfx.render.raw_ds_mask == 1);
+   CHECK(cmd->state.gfx.render.no_store_ds_mask == 2);
+   CHECK(cmd->state.gfx.render.store_none_ds_mask == 2);
+   /* Depth compress bits cleared, stencil compress bits still intact! */
+   uint64_t zls_val = 0;
+   memcpy(&zls_val, &cmd->state.gfx.render.cr.zls_control, sizeof(zls_val));
+   CHECK((zls_val & AGX_ZLS_CONTROL_Z_COMPRESS_MASK) == 0);
+   CHECK((zls_val & AGX_ZLS_CONTROL_S_COMPRESS_MASK) ==
+         AGX_ZLS_CONTROL_S_COMPRESS_MASK);
    free_cmd(cmd);
 
    ds_info.pStencilAttachment = &ds_clear;
-   cmd = new_cmd(dev, NULL, NULL);
+   cmd = new_cmd(dev, pool, usc_pool);
    attempts = call_count = 0;
    hk_CmdBeginRendering(hk_cmd_buffer_to_handle(cmd), &ds_info);
-   CHECK(call_count == 1 && calls[0].discard_contents);
+   CHECK(call_count == 2 && calls[0].aspect == VK_IMAGE_ASPECT_DEPTH_BIT &&
+         calls[0].discard_contents &&
+         calls[1].aspect == VK_IMAGE_ASPECT_STENCIL_BIT &&
+         calls[1].discard_contents);
    free_cmd(cmd);
 
    ds_info.renderArea.extent.width = 32;
-   cmd = new_cmd(dev, NULL, NULL);
+   cmd = new_cmd(dev, pool, usc_pool);
+   fail_after_calls = 2; /* stop before incomplete-area vk_meta_clear_attachments */
    attempts = call_count = 0;
    hk_CmdBeginRendering(hk_cmd_buffer_to_handle(cmd), &ds_info);
-   CHECK(call_count == 1 && !calls[0].discard_contents);
+   CHECK(call_count == 2 && !calls[0].discard_contents &&
+         !calls[1].discard_contents);
+   fail_after_calls = 0;
    free_cmd(cmd);
 
    ds_info.renderArea.extent.width = 64;
    ds_info.flags = VK_RENDERING_RESUMING_BIT;
-   cmd = new_cmd(dev, NULL, NULL);
+   cmd = new_cmd(dev, pool, usc_pool);
    attempts = call_count = 0;
    hk_CmdBeginRendering(hk_cmd_buffer_to_handle(cmd), &ds_info);
-   CHECK(call_count == 1 && !calls[0].discard_contents);
+   CHECK(call_count == 0);
+   CHECK(cmd->state.gfx.render.no_store_ds_mask == 3);
+   CHECK(cmd->state.gfx.render.store_none_ds_mask == 3);
+   fail_decompress = true;
    free_cmd(cmd);
 
    /* 5. READ_ONLY_OPTIMAL + STORE_OP_STORE: hk_apple9_build_bg_eot MUST select
@@ -721,6 +761,247 @@ main(void)
    CHECK(saw_res_sync);
    free_cmd(cmd);
 
+   /* 9. Read-only GENERAL + STORE_OP_STORE draws defer decompression until a
+    * draw actually enables writes (dynamic colorWriteMask, depthWriteEnable,
+    * stencilWriteMask, or vkCmdClearAttachments). Also verify D32S8 stencil
+    * write while sampling read-only depth never decompresses depth, and
+    * non-split promotion of deferred GENERAL + STORE color updates eot.main.
+    */
+   cmd = new_cmd(dev, pool, usc_pool);
+   fail_decompress = false;
+   attempts = call_count = 0;
+   const VkRenderingAttachmentInfo gen_store_color = {
+      .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+      .imageView = hk_image_view_to_handle(&view),
+      .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
+      .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD,
+      .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+   };
+   const VkRenderingAttachmentInfo gen_store_ds = {
+      .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+      .imageView = hk_image_view_to_handle(&zs_view),
+      .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
+      .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD,
+      .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+   };
+   const VkRenderingInfo ro_gen_info = {
+      .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+      .renderArea = {{0, 0}, {64, 64}},
+      .layerCount = 1,
+      .colorAttachmentCount = 1,
+      .pColorAttachments = &gen_store_color,
+      .pDepthAttachment = &gen_store_ds,
+      .pStencilAttachment = &gen_store_ds,
+   };
+   cmd->vk.dynamic_graphics_state.feedback_loops =
+      VK_IMAGE_ASPECT_COLOR_BIT | VK_IMAGE_ASPECT_DEPTH_BIT;
+   hk_CmdBeginRendering(hk_cmd_buffer_to_handle(cmd), &ro_gen_info);
+   CHECK(call_count == 0);
+   CHECK(cmd->state.gfx.render.no_store_color_mask == 1);
+   CHECK(cmd->state.gfx.render.store_none_color_mask == 1);
+   CHECK(cmd->state.gfx.render.no_store_ds_mask == 3);
+   CHECK(cmd->state.gfx.render.store_none_ds_mask == 3);
+
+   /* Read-only draw (colorWriteMask=0, depthWriteEnable=false, stencil off):
+    * zero decompresses, masks stay deferred.
+    */
+   cmd->vk.dynamic_graphics_state.cb.color_write_enables = 1;
+   cmd->vk.dynamic_graphics_state.cb.attachments[0].write_mask = 0;
+   cmd->vk.dynamic_graphics_state.ds.depth.test_enable = true;
+   cmd->vk.dynamic_graphics_state.ds.depth.write_enable = false;
+   cmd->vk.dynamic_graphics_state.ds.stencil.test_enable = false;
+   CHECK(hk_feedback_prepare_draw(cmd));
+   CHECK(call_count == 0);
+   CHECK(cmd->state.gfx.render.no_store_color_mask == 1);
+   CHECK(cmd->state.gfx.render.no_store_ds_mask == 3);
+
+   /* Dynamic stencil write enabled while sampling depth (feedback_loops has
+    * DEPTH_BIT, NOT STENCIL_BIT): first with depth.compare_op=NEVER and
+    * stencil.depth_fail=REPLACE (proving depth_fail isn't dropped when depth
+    * attachment is present!) -> promotes ONLY stencil (bit 1), keeps depth
+    * deferred, emits ZERO decompressions!
+    */
+   cmd->vk.dynamic_graphics_state.ds.depth.compare_op = VK_COMPARE_OP_NEVER;
+   cmd->vk.dynamic_graphics_state.ds.stencil.test_enable = true;
+   cmd->vk.dynamic_graphics_state.ds.stencil.front.write_mask = 0xff;
+   cmd->vk.dynamic_graphics_state.ds.stencil.front.op.compare = VK_COMPARE_OP_ALWAYS;
+   cmd->vk.dynamic_graphics_state.ds.stencil.front.op.pass = VK_STENCIL_OP_KEEP;
+   cmd->vk.dynamic_graphics_state.ds.stencil.front.op.fail = VK_STENCIL_OP_KEEP;
+   cmd->vk.dynamic_graphics_state.ds.stencil.front.op.depth_fail = VK_STENCIL_OP_REPLACE;
+   CHECK(hk_feedback_prepare_draw(cmd));
+   CHECK(call_count == 0);
+   CHECK(cmd->state.gfx.render.no_store_ds_mask == 1);
+   CHECK(cmd->state.gfx.render.store_none_ds_mask == 1);
+   CHECK(cmd->state.gfx.render.ds_store_mask == 2);
+   CHECK(cmd->state.gfx.render.raw_ds_mask == 0);
+   cmd->vk.dynamic_graphics_state.ds.depth.compare_op = VK_COMPARE_OP_LESS;
+
+   /* Now enable dynamic colorWriteMask on color 0 -> promotes & decompresses
+    * ONLY color 0, depth still deferred and uncompressed!
+    */
+   cmd->vk.dynamic_graphics_state.cb.attachments[0].write_mask = 0xf;
+   CHECK(hk_feedback_prepare_draw(cmd));
+   CHECK(call_count == 1 && calls[0].view == &view &&
+         calls[0].aspect == VK_IMAGE_ASPECT_COLOR_BIT &&
+         !calls[0].discard_contents);
+   CHECK(cmd->state.gfx.render.raw_color_mask == 1);
+   CHECK(cmd->state.gfx.render.no_store_color_mask == 0);
+   CHECK(cmd->state.gfx.render.no_store_ds_mask == 1);
+   CHECK(cmd->state.gfx.render.raw_ds_mask == 0);
+
+   /* Now enable dynamic depthWriteEnable -> decompresses ONLY depth (bit 0);
+    * stencil ZLS compress bits stay intact while depth ZLS compress bits clear!
+    */
+   cmd->vk.dynamic_graphics_state.ds.depth.write_enable = true;
+   CHECK(hk_feedback_prepare_draw(cmd));
+   CHECK(call_count == 2 && calls[1].view == &zs_view &&
+         calls[1].aspect == VK_IMAGE_ASPECT_DEPTH_BIT &&
+         !calls[1].discard_contents);
+   CHECK(cmd->state.gfx.render.raw_ds_mask == 1);
+   CHECK(cmd->state.gfx.render.no_store_ds_mask == 0);
+   memcpy(&zls_val, &cmd->state.gfx.render.zls_last, sizeof(zls_val));
+   CHECK((zls_val & AGX_ZLS_CONTROL_Z_COMPRESS_MASK) == 0);
+   CHECK((zls_val & AGX_ZLS_CONTROL_S_COMPRESS_MASK) ==
+         AGX_ZLS_CONTROL_S_COMPRESS_MASK);
+   free_cmd(cmd);
+
+   /* 10. Non-split promotion of deferred GENERAL + STORE color attachment
+    * (feedback_loops=0) MUST rebuild render->cr.eot.main to the storing helper
+    * (store_bo), not leave it at the no-store helper (dummy_bo)!
+    */
+   cmd = new_cmd(dev, pool, usc_pool);
+   attempts = call_count = 0;
+   const VkRenderingInfo nonfb_gen_info = {
+      .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+      .renderArea = {{0, 0}, {64, 64}},
+      .layerCount = 1,
+      .colorAttachmentCount = 1,
+      .pColorAttachments = &gen_store_color,
+   };
+   hk_CmdBeginRendering(hk_cmd_buffer_to_handle(cmd), &nonfb_gen_info);
+   CHECK(call_count == 0);
+   CHECK(cmd->state.gfx.render.no_store_color_mask == 1);
+   uint64_t eot_main_before = cmd->state.gfx.render.cr.eot.main.usc;
+   cmd->vk.dynamic_graphics_state.cb.color_write_enables = 1;
+   cmd->vk.dynamic_graphics_state.cb.attachments[0].write_mask = 0xf;
+   CHECK(hk_feedback_prepare_draw(cmd));
+   CHECK(call_count == 0);
+   CHECK(cmd->state.gfx.render.no_store_color_mask == 0);
+   CHECK(cmd->state.gfx.render.store_mask == 1);
+   CHECK(cmd->state.gfx.render.cr.eot.main.usc != eot_main_before);
+   free_cmd(cmd);
+
+   /* 11. vkCmdClearAttachments on deferred GENERAL + STORE depth promotes and
+    * decompresses ONLY depth (leaving stencil deferred & compressed).
+    */
+   cmd = new_cmd(dev, pool, usc_pool);
+   attempts = call_count = 0;
+   cmd->vk.dynamic_graphics_state.feedback_loops =
+      VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
+   hk_CmdBeginRendering(hk_cmd_buffer_to_handle(cmd), &ro_gen_info);
+   CHECK(call_count == 0);
+   const VkClearAttachment clear_depth = {.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT};
+   CHECK(hk_feedback_prepare_clear_attachments(cmd, 1, &clear_depth));
+   CHECK(call_count == 1 && calls[0].view == &zs_view &&
+         calls[0].aspect == VK_IMAGE_ASPECT_DEPTH_BIT &&
+         !calls[0].discard_contents);
+   CHECK(cmd->state.gfx.render.raw_ds_mask == 1);
+   CHECK(cmd->state.gfx.render.no_store_ds_mask == 2);
+   free_cmd(cmd);
+
+   /* 12. Pending open render that stored slot 0 on image A must NOT suppress
+    * deferred feedback on an unrelated compressed image B in slot 0 of the
+    * next GENERAL + LOAD + STORE pass.
+    */
+   struct hk_image other_image = image;
+   struct hk_image_view other_view = view;
+   other_view.vk.image = &other_image.vk;
+   cmd = new_cmd(dev, pool, usc_pool);
+   attempts = call_count = 0;
+   struct hk_cs *pending_cs = hk_cmd_buffer_get_cs(cmd, false);
+   CHECK(pending_cs != NULL);
+   cmd->merge_cs = pending_cs;
+   cmd->merge_store_mask = 1;
+   struct hk_image_view *key_views[1] = {&view};
+   CHECK(hk_render_merge_key_init(&cmd->merge_key, 0, 1, 0, 1, key_views, NULL,
+                                  NULL, 0, (VkRect2D){{0, 0}, {64, 64}}));
+   const VkRenderingAttachmentInfo other_gen_store = {
+      .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+      .imageView = hk_image_view_to_handle(&other_view),
+      .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
+      .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD,
+      .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+   };
+   const VkRenderingInfo other_gen_info = {
+      .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+      .renderArea = {{0, 0}, {64, 64}},
+      .layerCount = 1,
+      .colorAttachmentCount = 1,
+      .pColorAttachments = &other_gen_store,
+   };
+   hk_CmdBeginRendering(hk_cmd_buffer_to_handle(cmd), &other_gen_info);
+   CHECK(call_count == 0);
+   CHECK(cmd->state.gfx.render.no_store_color_mask == 1);
+   CHECK(cmd->state.gfx.render.store_none_color_mask == 1);
+   /* Enabling dynamic feedback + read-only draw (write_mask=0) must NOT
+    * decompress the unrelated image.
+    */
+   cmd->vk.dynamic_graphics_state.feedback_loops = VK_IMAGE_ASPECT_COLOR_BIT;
+   cmd->vk.dynamic_graphics_state.cb.color_write_enables = 1;
+   cmd->vk.dynamic_graphics_state.cb.attachments[0].write_mask = 0;
+   CHECK(hk_feedback_prepare_draw(cmd));
+   CHECK(call_count == 0);
+   CHECK(cmd->state.gfx.render.no_store_color_mask == 1);
+   /* Now disable dynamic feedback and enable color writes on the same pass:
+    * because the earlier draw ran with color feedback enabled, promotion MUST
+    * split and decompress rather than installing compressed stores in the same
+    * render.
+    */
+   cmd->vk.dynamic_graphics_state.feedback_loops = 0;
+   cmd->vk.dynamic_graphics_state.cb.attachments[0].write_mask = 0xf;
+   CHECK(hk_feedback_prepare_draw(cmd));
+   CHECK(call_count == 1 && calls[0].view == &other_view &&
+         calls[0].aspect == VK_IMAGE_ASPECT_COLOR_BIT &&
+         !calls[0].discard_contents);
+   CHECK(cmd->state.gfx.render.raw_color_mask == 1);
+   CHECK(cmd->state.gfx.render.no_store_color_mask == 0);
+   free_cmd(cmd);
+
+   /* 12b. Matching merge key where a previously stored attachment (depth) drops
+    * to STORE_OP_NONE rejects the merge; color slot 0 in GENERAL + LOAD + STORE
+    * must STILL defer instead of inheriting merged_stored from the rejected
+    * merge chain.
+    */
+   cmd = new_cmd(dev, pool, usc_pool);
+   attempts = call_count = 0;
+   pending_cs = hk_cmd_buffer_get_cs(cmd, false);
+   CHECK(pending_cs != NULL);
+   cmd->merge_cs = pending_cs;
+   cmd->merge_store_mask = 1;
+   cmd->merge_ds_store_mask = 1;
+   CHECK(hk_render_merge_key_init(&cmd->merge_key, 0, 1, 0, 1, key_views,
+                                  &zs_view, NULL, 0,
+                                  (VkRect2D){{0, 0}, {64, 64}}));
+   const VkRenderingAttachmentInfo depth_none = {
+      .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+      .imageView = hk_image_view_to_handle(&zs_view),
+      .imageLayout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
+      .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD,
+      .storeOp = VK_ATTACHMENT_STORE_OP_NONE,
+   };
+   const VkRenderingInfo partial_store_info = {
+      .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+      .renderArea = {{0, 0}, {64, 64}},
+      .layerCount = 1,
+      .colorAttachmentCount = 1,
+      .pColorAttachments = &gen_store_color,
+      .pDepthAttachment = &depth_none,
+   };
+   hk_CmdBeginRendering(hk_cmd_buffer_to_handle(cmd), &partial_store_info);
+   CHECK(call_count == 0);
+   CHECK(cmd->state.gfx.render.no_store_color_mask == 1);
+   CHECK(cmd->state.gfx.render.store_none_color_mask == 1);
+   free_cmd(cmd);
    puts("failed feedback BeginRendering, discard safety, and deferred store-none promotion: PASS");
    _mesa_hash_table_destroy(dev->apple9_tile_helpers.ht, NULL);
    free(usc_pool);

@@ -85,30 +85,43 @@ main(void)
                                        .base_mip_level = 2,
                                        .base_array_layer = 3,
                                        .layer_count = 1}};
-   CHECK(hk_feedback_mark_raw(&cmd, &a, 2, 3));
-   CHECK(hk_feedback_mark_raw(&cmd, &a, 2, 4));
-   CHECK(hk_feedback_mark_raw(&cmd, &a, 1, 3));
-   CHECK(hk_feedback_mark_raw(&cmd, &b, 2, 3));
-   CHECK(!hk_feedback_is_raw(&cmd, &a, 2, 3));
-   CHECK(hk_feedback_mark_raw(&cmd, &a, 2, 3));
-   CHECK(!hk_feedback_is_raw(&cmd, &b, 2, 3));
-   CHECK(hk_feedback_mark_raw(&cmd, &a, 2, 4));
-   CHECK(hk_feedback_mark_raw(&cmd, &a, 1, 3));
-   CHECK(hk_feedback_is_raw(&cmd, &a, 2, 3));
-   CHECK(!hk_feedback_is_raw(&other, &a, 2, 3));
-   hk_feedback_invalidate_view(&cmd, &view);
-   CHECK(!hk_feedback_is_raw(&cmd, &a, 2, 3));
-   CHECK(hk_feedback_is_raw(&cmd, &a, 2, 4));
-   CHECK(hk_feedback_is_raw(&cmd, &a, 1, 3));
-   CHECK(!hk_feedback_is_raw(&cmd, &b, 2, 3));
-   CHECK(hk_feedback_mark_raw(&cmd, &a, 2, 3));
-   hk_feedback_invalidate_range(&cmd, &a, 2, 1, 3, 1);
-   CHECK(!hk_feedback_is_raw(&cmd, &a, 2, 3));
-   CHECK(hk_feedback_is_raw(&cmd, &a, 2, 4));
-   CHECK(hk_feedback_is_raw(&cmd, &a, 1, 3));
-   CHECK(hk_feedback_mark_raw(&cmd, &a, 2, 3));
+   CHECK(hk_feedback_mark_raw(&cmd, &a, 0, 2, 3));
+   CHECK(hk_feedback_mark_raw(&cmd, &a, 0, 2, 4));
+   CHECK(hk_feedback_mark_raw(&cmd, &a, 0, 1, 3));
+   CHECK(hk_feedback_mark_raw(&cmd, &b, 0, 2, 3));
+   CHECK(!hk_feedback_is_raw(&cmd, &a, 0, 2, 3));
+   CHECK(hk_feedback_mark_raw(&cmd, &a, 0, 2, 3));
+   CHECK(!hk_feedback_is_raw(&cmd, &b, 0, 2, 3));
+   CHECK(hk_feedback_mark_raw(&cmd, &a, 0, 2, 4));
+   CHECK(hk_feedback_mark_raw(&cmd, &a, 0, 1, 3));
+   CHECK(hk_feedback_is_raw(&cmd, &a, 0, 2, 3));
+   CHECK(!hk_feedback_is_raw(&other, &a, 0, 2, 3));
+   hk_feedback_invalidate_view(&cmd, &view, VK_IMAGE_ASPECT_COLOR_BIT);
+   CHECK(!hk_feedback_is_raw(&cmd, &a, 0, 2, 3));
+   CHECK(hk_feedback_is_raw(&cmd, &a, 0, 2, 4));
+   CHECK(hk_feedback_is_raw(&cmd, &a, 0, 1, 3));
+   CHECK(!hk_feedback_is_raw(&cmd, &b, 0, 2, 3));
+   CHECK(hk_feedback_mark_raw(&cmd, &a, 0, 2, 3));
+   hk_feedback_invalidate_range(&cmd, &a, VK_IMAGE_ASPECT_COLOR_BIT, 2, 1, 3, 1);
+   CHECK(!hk_feedback_is_raw(&cmd, &a, 0, 2, 3));
+   CHECK(hk_feedback_is_raw(&cmd, &a, 0, 2, 4));
+   CHECK(hk_feedback_is_raw(&cmd, &a, 0, 1, 3));
+   CHECK(hk_feedback_mark_raw(&cmd, &a, 0, 2, 3));
    hk_feedback_invalidate(&cmd);
-   CHECK(!hk_feedback_is_raw(&cmd, &a, 2, 3));
+   CHECK(!hk_feedback_is_raw(&cmd, &a, 0, 2, 3));
+
+   /* D32S8 depth (plane 0) and stencil (plane 1) raw tracking are independent. */
+   struct hk_image d32s8 = {.vk = {.format = VK_FORMAT_D32_SFLOAT_S8_UINT},
+                            .plane_count = 2};
+   CHECK(hk_feedback_mark_raw(&cmd, &d32s8, 0, 0, 0));
+   CHECK(hk_feedback_mark_raw(&cmd, &d32s8, 1, 0, 0));
+   hk_feedback_invalidate_range(&cmd, &d32s8, VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1);
+   CHECK(!hk_feedback_is_raw(&cmd, &d32s8, 0, 0, 0));
+   CHECK(hk_feedback_is_raw(&cmd, &d32s8, 1, 0, 0));
+   CHECK(hk_feedback_mark_raw(&cmd, &d32s8, 0, 0, 0));
+   hk_feedback_invalidate_range(&cmd, &d32s8, VK_IMAGE_ASPECT_STENCIL_BIT, 0, 1, 0, 1);
+   CHECK(hk_feedback_is_raw(&cmd, &d32s8, 0, 0, 0));
+   CHECK(!hk_feedback_is_raw(&cmd, &d32s8, 1, 0, 0));
    util_dynarray_fini(&cmd.feedback_raw);
 
    /* Disjoint suballocations inside a shared BO pool must not alias, while
@@ -161,8 +174,8 @@ main(void)
    img_meta.planes[0].layout.height_px = 64;
    img_meta.planes[0].layout.depth_px = 1;
    img_meta.planes[0].layout.tilesize_el[0] = (struct ail_tile){16, 16};
-   CHECK(hk_feedback_decompress_bytes(&img_meta, 0, false) == 64 * 64 * 4);
-   CHECK(hk_feedback_decompress_bytes(&img_meta, 0, true) == 256);
+   CHECK(hk_feedback_decompress_bytes(&img_meta, 0, 0, false) == 64 * 64 * 4);
+   CHECK(hk_feedback_decompress_bytes(&img_meta, 0, 0, true) == 256);
 
    struct hk_image_view iv_img = {
       .vk = {.base = {.type = VK_OBJECT_TYPE_IMAGE_VIEW, .device = &dev_a.vk},
@@ -181,12 +194,12 @@ main(void)
    cb_meta.uploader[HK_CMD_POOL_MAIN].chunks[0].map = meta_pool;
    cb_meta.uploader[HK_CMD_POOL_MAIN].chunks[0].base = (uintptr_t)meta_pool;
    unsigned precomp_before = precomp_dispatches;
-   CHECK(hk_meta_decompress_view(&cb_meta, &iv_img, 0, true));
+   CHECK(hk_meta_decompress_view(&cb_meta, &iv_img, VK_IMAGE_ASPECT_COLOR_BIT, 0, true));
    CHECK(precomp_dispatches == precomp_before + 1);
    CHECK(last_precomp_idx == LIBAGX_FILL_UINT4);
-   CHECK(hk_feedback_is_raw(&cb_meta, &img_meta, 0, 0));
+   CHECK(hk_feedback_is_raw(&cb_meta, &img_meta, 0, 0, 0));
    /* Second decompress of same subresource in same CB is a cache hit. */
-   CHECK(hk_meta_decompress_view(&cb_meta, &iv_img, 0, true));
+   CHECK(hk_meta_decompress_view(&cb_meta, &iv_img, VK_IMAGE_ASPECT_COLOR_BIT, 0, true));
    CHECK(precomp_dispatches == precomp_before + 1);
 
    /* Non-writing draw on a STORE_OP_NONE attachment with feedback_loops set
