@@ -338,6 +338,12 @@ if with_tests
     dependencies : [gravity_vk_deps], link_with : [libgravity_vk],
     link_args : ['-Wl,--wrap=agx_bo_create', '-Wl,--wrap=agx_bo_unreference',
                  '-Wl,--wrap=agx_bo_cache_evict_all']), suite : ['gravity'])
+  test('gravity-hk-device-memory-map', executable('gravity-hk-device-memory-map',
+    'tests/hk-device-memory-map.c',
+    include_directories : [inc_include,
+                           inc_src, inc_gravity],
+    dependencies : [gravity_vk_deps], link_with : [libgravity_vk]),
+    suite : ['gravity'])
   test(
     'gravity-hk-fragment-tri-merging',
     executable(

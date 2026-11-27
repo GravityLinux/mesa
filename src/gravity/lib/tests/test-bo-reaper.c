@@ -256,6 +256,13 @@ test_blocked_close(void)
    init(true);
    struct agx_device *dev = &test.dev;
    struct agx_bo *old = new_bo(10, 16384, 0, 0, 0);
+   void *api_map = mmap(NULL, old->size, PROT_READ | PROT_WRITE,
+                        MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+   CHECK(api_map != MAP_FAILED);
+   old->api_map = api_map;
+   old->api_map_size = old->size;
+   agx_bo_api_map_release(old);
+   CHECK(old->api_map_in_lru);
    uint64_t addr = old->va->addr;
    block_close(10);
    agx_bo_unreference(dev, old);
@@ -279,6 +286,8 @@ test_blocked_close(void)
    struct agx_bo *reused = new_bo(10, 65536, 0, 0, 0);
    release_close();
    agx_bo_cache_wait(dev);
+   errno = 0;
+   CHECK(msync(api_map, 16384, MS_ASYNC) == -1 && errno == ENOMEM);
    CHECK(reused->refcnt == 1 && reused->size == 65536);
    CHECK(test.closed[10] == 1 && test.closed[11] == 1);
    struct agx_va *va = agx_va_alloc(dev, 16384, 16384, AGX_VA_FIXED, addr);

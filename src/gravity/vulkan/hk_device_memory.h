@@ -61,9 +61,12 @@ struct hk_device_memory {
    /* Per-BO GPU VA aliasing tracker (owned ref until hk_FreeMemory). */
    struct hk_va_bo *va_bo;
 
-   /* The API mapping, which the memory object owns. */
+   /* The API mapping, which the memory object owns unless map_cached is set
+    * (in which case it borrows mem->bo->api_map).
+    */
    void *map;
    size_t map_size;
+   bool map_cached;
 };
 
 VK_DEFINE_NONDISP_HANDLE_CASTS(hk_device_memory, vk.base, VkDeviceMemory,

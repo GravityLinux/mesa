@@ -129,6 +129,8 @@ hk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
    simple_mtx_init(&mem->index_va_lock, mtx_plain);
    mem->index_va = NULL;
    mem->map = NULL;
+   mem->map_size = 0;
+   mem->map_cached = false;
    if (fd_info && fd_info->handleType) {
       assert(
          fd_info->handleType == VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT ||
@@ -271,9 +273,16 @@ hk_FreeMemory(VkDevice device, VkDeviceMemory _mem,
    p_atomic_add(&hk_process_heap_used[type->heapIndex],
                 -((int64_t)mem->bo->size));
 
-   /* Freeing mapped memory implicitly unmaps it. */
-   if (mem->map)
-      munmap(mem->map, mem->map_size);
+   /* Freeing mapped memory implicitly unmaps it. Cached API mappings are
+    * returned to the bounded API-map LRU for BO cache reuse and unmapped on
+    * eviction or in agx_bo_close().
+    */
+   if (mem->map) {
+      if (mem->map_cached)
+         agx_bo_api_map_release(mem->bo);
+      else
+         munmap(mem->map, mem->map_size);
+   }
 
    hk_memory_finish_va_tracking(dev, mem);
    hk_memory_free_index_va(dev, mem);
@@ -663,19 +672,39 @@ hk_MapMemory2KHR(VkDevice device, const VkMemoryMapInfoKHR *pMemoryMapInfo,
 
    /* Map the allocation, not the BO, which is larger when it came from the BO
     * cache: a placed mapping must leave the pages after the allocation alone.
+    * Non-placed mappings of private BOs on 64-bit reuse a bounded cached
+    * mapping of exact map_size via agx_bo_api_map_acquire() to avoid repeated
+    * mmap/munmap + page-fault churn on recycled BOs.
     */
    struct hk_physical_device *pdev = hk_device_physical(dev);
    size_t map_size =
       align64(mem->vk.size, pdev->vk.properties.minMemoryMapAlignment);
    assert(map_size <= mem->bo->size);
 
-   mem->map = agx_bo_map_range(mem->bo, fixed_addr, map_size);
-   if (mem->map == NULL)
+   const bool use_cached =
+      fixed_addr == NULL && sizeof(void *) > 4 &&
+      !(mem->bo->flags & (AGX_BO_SHARED | AGX_BO_SHAREABLE));
+   void *map;
+   if (use_cached) {
+      map = agx_bo_api_map_acquire(mem->bo, map_size);
+   } else {
+      bool evicted = fixed_addr ? agx_bo_api_map_evict_range(fixed_addr, map_size)
+                                : false;
+      map = agx_bo_map_range(mem->bo, fixed_addr, map_size);
+      if (map == NULL && evicted) {
+         /* Release detached GEM VMA without punching a hole in fixed_addr. */
+         (void)mmap(fixed_addr, map_size, PROT_NONE,
+                    MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+      }
+   }
+   if (map == NULL)
       return vk_error(dev, VK_ERROR_MEMORY_MAP_FAILED);
 
-   assert(!fixed_addr || mem->map == fixed_addr);
+   assert(!fixed_addr || map == fixed_addr);
+   mem->map = map;
    mem->map_size = map_size;
-   *ppData = mem->map + offset;
+   mem->map_cached = use_cached;
+   *ppData = (uint8_t *)mem->map + offset;
 
    return VK_SUCCESS;
 }
@@ -701,11 +730,17 @@ hk_UnmapMemory2KHR(VkDevice device,
          return vk_errorf(dev, VK_ERROR_MEMORY_MAP_FAILED,
                           "Failed to map over original mapping");
       }
+      if (mem->map_cached)
+         agx_bo_api_map_detach(mem->bo);
+   } else if (mem->map_cached) {
+      agx_bo_api_map_release(mem->bo);
    } else {
       munmap(mem->map, mem->map_size);
    }
 
    mem->map = NULL;
+   mem->map_size = 0;
+   mem->map_cached = false;
 
    return VK_SUCCESS;
 }

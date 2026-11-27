@@ -104,6 +104,17 @@ struct agx_bo {
    /* Suffixed to force agx_bo_map access */
    void *_map;
 
+   /* Cached non-placed Vulkan API mapping for private BOs, kept separate from
+    * driver-internal _map so VK_MEMORY_UNMAP_RESERVE_BIT_EXT cannot disturb
+    * driver mappings. While unmapped, the BO lives on the bounded process-wide
+    * API-map LRU (api_map_link) and may be evicted under pressure, on
+    * overlapping VK_MEMORY_MAP_PLACED_BIT_EXT, or in agx_bo_close().
+    */
+   void *api_map;
+   size_t api_map_size;
+   struct list_head api_map_link;
+   bool api_map_in_lru;
+
    /* Process-local index */
    uint32_t handle;
 
@@ -155,3 +166,8 @@ void agx_bo_reclaim(struct agx_device *dev, struct agx_bo *bo);
 struct agx_bo *agx_bo_cache_fetch(struct agx_device *dev, size_t size,
                                   size_t align, uint32_t flags);
 void agx_bo_cache_evict_all(struct agx_device *dev);
+
+void *agx_bo_api_map_acquire(struct agx_bo *bo, size_t map_size);
+void agx_bo_api_map_release(struct agx_bo *bo);
+void agx_bo_api_map_detach(struct agx_bo *bo);
+bool agx_bo_api_map_evict_range(void *addr, size_t size);

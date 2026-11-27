@@ -24,6 +24,23 @@ static struct list_head agx_reaper_devices = {
 static pthread_once_t agx_reaper_atfork_once = PTHREAD_ONCE_INIT;
 static int agx_reaper_atfork_error;
 
+/* Bounded process-wide LRU of idle cached Vulkan API mappings.
+ * Lock order: agx_reaper_devices_lock -> dev->bo_map_lock ->
+ *             dev->bo_cache.lock -> agx_api_map_lock.
+ * Never issue mmap/munmap while holding agx_api_map_lock.
+ */
+#define AGX_API_MAP_CACHE_MAX_COUNT 256u
+#define AGX_API_MAP_CACHE_MAX_BYTES (256ull * 1024 * 1024)
+
+static pthread_mutex_t agx_api_map_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t agx_api_map_cond = PTHREAD_COND_INITIALIZER;
+static struct list_head agx_api_map_lru = {
+   &agx_api_map_lru, &agx_api_map_lru,
+};
+static unsigned agx_api_map_count;
+static uint64_t agx_api_map_bytes;
+static unsigned agx_api_map_unmapping;
+
 static void
 agx_reaper_fork_prepare(void)
 {
@@ -33,11 +50,13 @@ agx_reaper_fork_prepare(void)
       pthread_mutex_lock(&dev->bo_map_lock);
       pthread_mutex_lock(&dev->bo_cache.lock);
    }
+   pthread_mutex_lock(&agx_api_map_lock);
 }
 
 static void
 agx_reaper_fork_parent(void)
 {
+   pthread_mutex_unlock(&agx_api_map_lock);
    list_for_each_entry_rev(struct agx_device, dev, &agx_reaper_devices,
                            bo_cache.device_link) {
       pthread_mutex_unlock(&dev->bo_cache.lock);
@@ -49,6 +68,12 @@ agx_reaper_fork_parent(void)
 static void
 agx_reaper_fork_child(void)
 {
+   /* BO mappings carry MADV_DONTFORK and are excluded from the child. */
+   list_inithead(&agx_api_map_lru);
+   agx_api_map_count = 0;
+   agx_api_map_bytes = 0;
+   agx_api_map_unmapping = 0;
+
    list_for_each_entry(struct agx_device, dev, &agx_reaper_devices,
                        bo_cache.device_link) {
       /* GEM handles and GPU mappings still belong to the shared drm_file.
@@ -258,10 +283,231 @@ agx_bo_cache_stale_locked(struct agx_device *dev)
 }
 
 static void
+agx_api_map_finish_unmap(void)
+{
+   pthread_mutex_lock(&agx_api_map_lock);
+   assert(agx_api_map_unmapping > 0);
+   if (--agx_api_map_unmapping == 0)
+      pthread_cond_broadcast(&agx_api_map_cond);
+   pthread_mutex_unlock(&agx_api_map_lock);
+}
+
+static void
+agx_api_map_trim(unsigned max_count, uint64_t max_bytes)
+{
+   for (;;) {
+      void *old_map = NULL;
+      size_t old_size = 0;
+
+      pthread_mutex_lock(&agx_api_map_lock);
+      if ((agx_api_map_count <= max_count && agx_api_map_bytes <= max_bytes) ||
+          list_is_empty(&agx_api_map_lru)) {
+         pthread_mutex_unlock(&agx_api_map_lock);
+         return;
+      }
+
+      struct agx_bo *v =
+         list_first_entry(&agx_api_map_lru, struct agx_bo, api_map_link);
+      list_del(&v->api_map_link);
+      v->api_map_in_lru = false;
+      agx_api_map_count--;
+      agx_api_map_bytes -= v->api_map_size;
+      old_map = v->api_map;
+      old_size = v->api_map_size;
+      p_atomic_set(&v->api_map, NULL);
+      v->api_map_size = 0;
+      agx_api_map_unmapping++;
+      pthread_mutex_unlock(&agx_api_map_lock);
+
+      munmap(old_map, old_size);
+      agx_api_map_finish_unmap();
+   }
+}
+
+static void
+agx_api_map_wait_unmapping(void)
+{
+   pthread_mutex_lock(&agx_api_map_lock);
+   while (agx_api_map_unmapping > 0)
+      pthread_cond_wait(&agx_api_map_cond, &agx_api_map_lock);
+   pthread_mutex_unlock(&agx_api_map_lock);
+}
+
+void *
+agx_bo_api_map_acquire(struct agx_bo *bo, size_t map_size)
+{
+   assert(map_size > 0 && map_size <= bo->size);
+   void *stale_map = NULL;
+   size_t stale_size = 0;
+
+   pthread_mutex_lock(&agx_api_map_lock);
+   if (bo->api_map_in_lru) {
+      list_del(&bo->api_map_link);
+      bo->api_map_in_lru = false;
+      agx_api_map_count--;
+      agx_api_map_bytes -= bo->api_map_size;
+   }
+   if (bo->api_map) {
+      if (bo->api_map_size == map_size) {
+         void *hit = bo->api_map;
+         pthread_mutex_unlock(&agx_api_map_lock);
+         return hit;
+      }
+      if (bo->api_map_size > map_size) {
+         /* Trim trailing pages so active api_map_size always equals map_size. */
+         void *hit = bo->api_map;
+         void *tail = (uint8_t *)hit + map_size;
+         size_t tail_size = bo->api_map_size - map_size;
+         bo->api_map_size = map_size;
+         agx_api_map_unmapping++;
+         pthread_mutex_unlock(&agx_api_map_lock);
+
+         munmap(tail, tail_size);
+         agx_api_map_finish_unmap();
+         return hit;
+      }
+      stale_map = bo->api_map;
+      stale_size = bo->api_map_size;
+      p_atomic_set(&bo->api_map, NULL);
+      bo->api_map_size = 0;
+      agx_api_map_unmapping++;
+   }
+   pthread_mutex_unlock(&agx_api_map_lock);
+
+   if (stale_map) {
+      munmap(stale_map, stale_size);
+      agx_api_map_finish_unmap();
+   }
+
+   void *map = agx_bo_map_range(bo, NULL, map_size);
+   if (!map) {
+      /* Under VMA or address-space pressure, evict idle cached maps and wait
+       * for any in-flight cached unmaps to complete before retrying.
+       */
+      agx_api_map_trim(0, 0);
+      agx_api_map_wait_unmapping();
+      map = agx_bo_map_range(bo, NULL, map_size);
+   }
+   if (!map)
+      return NULL;
+
+   pthread_mutex_lock(&agx_api_map_lock);
+   p_atomic_set(&bo->api_map, map);
+   bo->api_map_size = map_size;
+   pthread_mutex_unlock(&agx_api_map_lock);
+   return map;
+}
+
+void
+agx_bo_api_map_release(struct agx_bo *bo)
+{
+   void *unmap_ptr = NULL;
+   size_t unmap_size = 0;
+
+   pthread_mutex_lock(&agx_api_map_lock);
+   assert(!bo->api_map_in_lru);
+   if (bo->api_map) {
+      if (bo->api_map_size > AGX_API_MAP_CACHE_MAX_BYTES) {
+         unmap_ptr = bo->api_map;
+         unmap_size = bo->api_map_size;
+         p_atomic_set(&bo->api_map, NULL);
+         bo->api_map_size = 0;
+         agx_api_map_unmapping++;
+      } else {
+         list_addtail(&bo->api_map_link, &agx_api_map_lru);
+         bo->api_map_in_lru = true;
+         agx_api_map_count++;
+         agx_api_map_bytes += bo->api_map_size;
+      }
+   }
+   pthread_mutex_unlock(&agx_api_map_lock);
+
+   if (unmap_ptr) {
+      munmap(unmap_ptr, unmap_size);
+      agx_api_map_finish_unmap();
+      return;
+   }
+
+   agx_api_map_trim(AGX_API_MAP_CACHE_MAX_COUNT, AGX_API_MAP_CACHE_MAX_BYTES);
+}
+
+void
+agx_bo_api_map_detach(struct agx_bo *bo)
+{
+   pthread_mutex_lock(&agx_api_map_lock);
+   assert(!bo->api_map_in_lru);
+   p_atomic_set(&bo->api_map, NULL);
+   bo->api_map_size = 0;
+   pthread_mutex_unlock(&agx_api_map_lock);
+}
+
+bool
+agx_bo_api_map_evict_range(void *addr, size_t size)
+{
+   if (!size)
+      return false;
+
+   uintptr_t start = (uintptr_t)addr;
+   uintptr_t end = start + size;
+   if (end < start)
+      end = UINTPTR_MAX;
+
+   bool evicted = false;
+   for (;;) {
+      void *old_map = NULL;
+      size_t old_size = 0;
+
+      pthread_mutex_lock(&agx_api_map_lock);
+      while (agx_api_map_unmapping > 0)
+         pthread_cond_wait(&agx_api_map_cond, &agx_api_map_lock);
+
+      list_for_each_entry(struct agx_bo, bo, &agx_api_map_lru, api_map_link) {
+         uintptr_t bo_start = (uintptr_t)bo->api_map;
+         uintptr_t bo_end = bo_start + bo->api_map_size;
+         if (bo_start < end && start < bo_end) {
+            list_del(&bo->api_map_link);
+            bo->api_map_in_lru = false;
+            agx_api_map_count--;
+            agx_api_map_bytes -= bo->api_map_size;
+            old_map = bo->api_map;
+            old_size = bo->api_map_size;
+            p_atomic_set(&bo->api_map, NULL);
+            bo->api_map_size = 0;
+            agx_api_map_unmapping++;
+            evicted = true;
+            break;
+         }
+      }
+      pthread_mutex_unlock(&agx_api_map_lock);
+
+      if (!old_map)
+         return evicted;
+
+      /* Never punch a hole in [start, end): leave the overlapping subrange
+       * intact for the caller's MAP_FIXED (or caller's existing reservation),
+       * and only unmap non-overlapping prefix/suffix pages outside [start, end).
+       */
+      uintptr_t bo_start = (uintptr_t)old_map;
+      uintptr_t bo_end = bo_start + old_size;
+      uintptr_t ov_start = MAX2(bo_start, start);
+      uintptr_t ov_end = MIN2(bo_end, end);
+      if (bo_start < ov_start)
+         munmap((void *)bo_start, ov_start - bo_start);
+      if (ov_end < bo_end)
+         munmap((void *)ov_end, bo_end - ov_end);
+      agx_api_map_finish_unmap();
+   }
+}
+
+static void
 agx_bo_close(struct agx_device *dev, const struct agx_bo *bo)
 {
    if (bo->_map)
       munmap(bo->_map, bo->size);
+   if (bo->api_map) {
+      munmap(bo->api_map, bo->api_map_size);
+      agx_api_map_finish_unmap();
+   }
    if (bo->prime_fd != -1)
       close(bo->prime_fd);
 
@@ -313,8 +559,18 @@ agx_bo_reap_one(struct agx_device *dev)
     * table entry first, then operate solely on this private snapshot. Never
     * clear the slot after the ioctl: it may already belong to a new BO.
     */
+   pthread_mutex_lock(&agx_api_map_lock);
+   if (bo->api_map_in_lru) {
+      list_del(&bo->api_map_link);
+      bo->api_map_in_lru = false;
+      agx_api_map_count--;
+      agx_api_map_bytes -= bo->api_map_size;
+   }
+   if (bo->api_map)
+      agx_api_map_unmapping++;
    struct agx_bo dead = *bo;
    memset(bo, 0, sizeof(*bo));
+   pthread_mutex_unlock(&agx_api_map_lock);
    pthread_mutex_unlock(&dev->bo_cache.lock);
    pthread_mutex_unlock(&dev->bo_map_lock);
 
@@ -468,7 +724,7 @@ account_bo(struct label_stat *stat, struct agx_bo *bo)
    stat->count++;
    stat->alloc_B += bo->size;
 
-   if (bo->_map != NULL)
+   if (bo->_map != NULL || p_atomic_read(&bo->api_map) != NULL)
       stat->mapped_B += bo->size;
 }
 
