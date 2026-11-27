@@ -10494,9 +10494,13 @@ TEST(Apple9Allocator, TexturePublicationsHaveIndependentStorageAndPendingLifetim
  * check, without introducing the latter. Normal image reads still need it. */
 TEST(Apple9Compiler, BufferFetchDoesNotReadImageLevelMetadata)
 {
-   for (bool buffer : {true, false}) {
+   for (bool buffer : {true, false})
+   for (unsigned lod : {0u, 1u}) {
+      if (buffer && lod != 0u)
+         continue;
       nir_builder b = nir_builder_init_simple_shader(
          MESA_SHADER_FRAGMENT, &apple9_nir_options, "buffer_fetch_bounds");
+      b.shader->info.internal = false;
       b.shader->info.num_ubos = 1;
       nir_def *index = nir_load_ubo(&b, 1, 32, nir_imm_int(&b, 0),
          nir_imm_int(&b, 0), .align_mul = 4, .range = 4);
@@ -10510,7 +10514,7 @@ TEST(Apple9Compiler, BufferFetchDoesNotReadImageLevelMetadata)
          nir_vec2(&b, index, nir_imm_int(&b, 0)));
       if (!buffer) {
          tex->src[1].src_type = nir_tex_src_lod;
-         tex->src[1].src = nir_src_for_ssa(nir_imm_int(&b, 0));
+         tex->src[1].src = nir_src_for_ssa(nir_imm_int(&b, lod));
       }
       nir_def_init(&tex->instr, &tex->def, 4, 32);
       nir_builder_instr_insert(&b, &tex->instr);
@@ -10546,6 +10550,10 @@ TEST(Apple9Compiler, BufferFetchDoesNotReadImageLevelMetadata)
       }
       if (buffer) {
          EXPECT_GT(size_reads, 0u);
+         EXPECT_EQ(level_reads, 0u);
+      } else if (lod == 0u) {
+         /* Constant-0 LOD skips tautological 0 < levels check (null descriptors
+          * use zero page + 0000 swizzle). */
          EXPECT_EQ(level_reads, 0u);
       } else {
          EXPECT_GT(level_reads, 0u);
@@ -23300,4 +23308,243 @@ TEST(Apple9Packer, PackUnormSnormFp16HalfSrcAndFold)
       free(compiled.binary);
       ralloc_free(b.shader);
    }
+}
+
+TEST(Apple9Compiler, InternalMetaResolveAndTexelFetchBoundsCleanup)
+{
+   /* Build a 4x MSAA 2D-array resolve fragment shader matching
+    * vk_meta_resolve_image2 (4 txf_ms with ms=0..3 and dynamic layer). */
+   auto build_resolve = [](bool internal) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &apple9_nir_options, "vk_meta_resolve_test");
+      b.shader->info.internal = internal;
+      b.shader->info.num_ubos = 1;
+      nir_def *fc = nir_load_frag_coord(&b);
+      nir_def *x = nir_f2i32(&b, nir_channel(&b, fc, 0));
+      nir_def *y = nir_f2i32(&b, nir_channel(&b, fc, 1));
+      nir_def *layer = nir_load_ubo(&b, 1, 32, nir_imm_int(&b, 0),
+                                    nir_imm_int(&b, 0), .align_mul = 4,
+                                    .range = 4);
+      nir_def *coord = nir_vec3(&b, x, y, layer);
+      nir_def *acc = nir_imm_vec4(&b, 0.0f, 0.0f, 0.0f, 0.0f);
+      for (unsigned s = 0; s < 4; ++s) {
+         nir_tex_instr *tex = nir_tex_instr_create(b.shader, 2);
+         tex->op = nir_texop_txf_ms;
+         tex->sampler_dim = GLSL_SAMPLER_DIM_MS;
+         tex->is_array = true;
+         tex->dest_type = nir_type_float32;
+         tex->coord_components = 3;
+         tex->texture_index = 0;
+         tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord, coord);
+         tex->src[1] = nir_tex_src_for_ssa(nir_tex_src_ms_index,
+                                           nir_imm_int(&b, s));
+         nir_def_init(&tex->instr, &tex->def, 4, 32);
+         nir_builder_instr_insert(&b, &tex->instr);
+         acc = nir_fadd(&b, acc, &tex->def);
+      }
+      nir_store_output(&b, nir_fmul_imm(&b, acc, 0.25f), nir_imm_int(&b, 0),
+                       .write_mask = 15, .src_type = nir_type_float32,
+                       .io_semantics = {.location = FRAG_RESULT_DATA0,
+                                        .num_slots = 1});
+      b.shader->info.io_lowered = true;
+      return b.shader;
+   };
+
+   /* Internal meta resolve: 0 bounds bcsels and 0 texture_info reads. */
+   nir_shader *meta = build_resolve(true);
+   agx_shader_part meta_out = {};
+   const char *reason = nullptr;
+   ASSERT_TRUE(agx_compile_apple9_fragment(meta, &meta_out, &reason))
+      << (reason ?: "");
+   unsigned meta_bcsels = 0, meta_info_reads = 0;
+   nir_foreach_block(block, nir_shader_get_entrypoint(meta)) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type == nir_instr_type_alu &&
+             nir_instr_as_alu(instr)->op == nir_op_bcsel)
+            meta_bcsels++;
+         if (instr->type == nir_instr_type_intrinsic) {
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic == nir_intrinsic_load_ubo &&
+                nir_src_is_const(intr->src[0]) &&
+                nir_src_as_uint(intr->src[0]) == AGX_APPLE9_GRAPHICS_SYSVAL_BINDING)
+               meta_info_reads++;
+         }
+      }
+   }
+   EXPECT_EQ(meta_bcsels, 0u);
+   EXPECT_EQ(meta_info_reads, 0u);
+   free(meta_out.binary);
+   ralloc_free(meta);
+
+   /* Non-internal user resolve: const-0 sample check skipped, layer check
+    * chained without iand+bcsel doubling, and const ms=1..3 use uniform mask
+    * IOR (total main binary smaller than naive 9-SELECT form). */
+   nir_shader *user = build_resolve(false);
+   agx_shader_part user_out = {};
+   ASSERT_TRUE(agx_compile_apple9_fragment(user, &user_out, &reason))
+      << (reason ?: "");
+   EXPECT_GT(user_out.info.binary_size, 0u);
+   /* Confirm meta is strictly smaller than user robust version. */
+   EXPECT_LT(meta_out.info.main_size, user_out.info.main_size);
+   free(user_out.binary);
+   ralloc_free(user);
+}
+
+TEST(Apple9Compiler, RuntimeCoordNormalizationSafetyAndHoisting)
+{
+   auto run_case = [](nir_texop op, bool internal, uint32_t flags,
+                      unsigned *frcp_count, unsigned *bcsel_count,
+                      unsigned *pixel_loads) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &apple9_nir_options, "norm_safety");
+      b.shader->info.internal = internal;
+      nir_def *fc = nir_load_frag_coord(&b);
+      nir_def *coord = nir_trim_vector(&b, fc, 2);
+      unsigned nsrcs = op == nir_texop_txl ? 2 : 1;
+      nir_tex_instr *tex = nir_tex_instr_create(b.shader, nsrcs);
+      tex->op = op;
+      tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+      tex->dest_type = nir_type_float32;
+      tex->coord_components = 2;
+      tex->texture_index = 0;
+      tex->sampler_index = 0;
+      tex->backend_flags = flags;
+      tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord, coord);
+      if (op == nir_texop_txl)
+         tex->src[1] = nir_tex_src_for_ssa(nir_tex_src_lod,
+                                           nir_imm_float(&b, 0.0f));
+      nir_def_init(&tex->instr, &tex->def, 4, 32);
+      nir_builder_instr_insert(&b, &tex->instr);
+      nir_store_output(&b, &tex->def, nir_imm_int(&b, 0),
+                       .write_mask = 15, .src_type = nir_type_float32,
+                       .io_semantics = {.location = FRAG_RESULT_DATA0,
+                                        .num_slots = 1});
+      b.shader->info.io_lowered = true;
+
+      const char *reason = nullptr;
+      ASSERT_TRUE(agx_nir_lower_apple9_runtime_sampler_state(b.shader, &reason))
+         << (reason ?: "");
+      *frcp_count = *bcsel_count = *pixel_loads = 0;
+      nir_foreach_block(block, nir_shader_get_entrypoint(b.shader)) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type == nir_instr_type_alu) {
+               nir_op aop = nir_instr_as_alu(instr)->op;
+               *frcp_count += (aop == nir_op_frcp);
+               *bcsel_count += (aop == nir_op_bcsel);
+            } else if (instr->type == nir_instr_type_intrinsic) {
+               nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+               if (intr->intrinsic == nir_intrinsic_load_ubo &&
+                   nir_src_is_const(intr->src[1]) &&
+                   nir_src_as_uint(intr->src[1]) ==
+                      AGX_APPLE9_RUNTIME_SAMPLER_OFFSET +
+                         4 * AGX_APPLE9_SAMP_PIXEL_COORDS)
+                  (*pixel_loads)++;
+            }
+         }
+      }
+      agx_shader_part compiled = {};
+      ASSERT_TRUE(agx_compile_apple9_fragment(b.shader, &compiled, &reason))
+         << (reason ?: "");
+      free(compiled.binary);
+      ralloc_free(b.shader);
+   };
+
+   unsigned frcps = 0, bcsels = 0, pixels = 0;
+   /* Offset-free gather (tg4) IS valid with unnormalizedCoordinates in Vulkan
+    * (VUID-vkCmdDraw-None-08610), so a dynamic sampler must keep the runtime
+    * PIXEL_COORDS scale check, while a proven normalized sampler skips it. */
+   run_case(nir_texop_tg4, false, 0, &frcps, &bcsels, &pixels);
+   EXPECT_EQ(frcps, 2u);
+   EXPECT_EQ(bcsels, 2u);
+   EXPECT_EQ(pixels, 1u);
+
+   run_case(nir_texop_tg4, false, AGX_APPLE9_TEXTURE_NORMALIZED_SAMPLER,
+            &frcps, &bcsels, &pixels);
+   EXPECT_EQ(frcps, 0u);
+   EXPECT_EQ(bcsels, 0u);
+   EXPECT_EQ(pixels, 0u);
+
+   /* Proven normalized immutable sampler skips normalization completely. */
+   run_case(nir_texop_txl, false, AGX_APPLE9_TEXTURE_NORMALIZED_SAMPLER,
+            &frcps, &bcsels, &pixels);
+   EXPECT_EQ(frcps, 0u);
+   EXPECT_EQ(bcsels, 0u);
+   EXPECT_EQ(pixels, 0u);
+
+   /* Internal meta shaders skip normalization completely. */
+   run_case(nir_texop_txl, true, 0, &frcps, &bcsels, &pixels);
+   EXPECT_EQ(frcps, 0u);
+   EXPECT_EQ(bcsels, 0u);
+   EXPECT_EQ(pixels, 0u);
+
+   /* Proven unnormalized immutable sampler normalizes directly with no SELECT. */
+   run_case(nir_texop_txl, false, AGX_APPLE9_TEXTURE_UNNORMALIZED_SAMPLER,
+            &frcps, &bcsels, &pixels);
+   EXPECT_EQ(frcps, 2u);
+   EXPECT_EQ(bcsels, 0u);
+   EXPECT_EQ(pixels, 0u);
+
+   /* Dynamic sampler keeps runtime PIXEL_COORDS check via uniform scale factor
+    * (bcsel on inv vs 1.0f, hoistable to preamble) for 100% Vulkan safety. */
+   run_case(nir_texop_txl, false, 0, &frcps, &bcsels, &pixels);
+   EXPECT_EQ(frcps, 2u);
+   EXPECT_EQ(bcsels, 2u);
+   EXPECT_EQ(pixels, 1u);
+}
+
+TEST(Apple9Compiler, PreambleHoistsScalarUniformBoolCompare)
+{
+   nir_builder b = apple9_compute_builder("preamble_bool_compare");
+   b.shader->info.num_ubos = 1;
+   b.shader->info.num_ssbos = 1;
+   nir_def *gid = apple9_global_id_x(&b);
+   nir_def *u0 = nir_load_ubo(&b, 1, 32, nir_imm_int(&b, 0), nir_imm_int(&b, 0),
+                              .align_mul = 4, .range = 4);
+   nir_def *u1 = nir_load_ubo(&b, 1, 32, nir_imm_int(&b, 0), nir_imm_int(&b, 4),
+                              .align_mul = 4, .range = 4);
+   nir_def *cond = nir_ult(&b, u0, u1);
+   nir_def *v = nir_bcsel(&b, cond, nir_iadd_imm(&b, gid, 1),
+                          nir_iadd_imm(&b, gid, 2));
+   nir_push_if(&b, cond);
+   nir_def *v2 = nir_iadd_imm(&b, v, 10);
+   nir_pop_if(&b, NULL);
+   nir_def *res = nir_if_phi(&b, v2, v);
+   apple9_store_output(&b, gid, res);
+   agx_shader_part compiled = {};
+   const char *reason = nullptr;
+   ASSERT_TRUE(agx_compile_apple9_tiny(b.shader, &compiled, nullptr, &reason))
+      << (reason ?: "");
+   EXPECT_GT(compiled.info.binary_size, 0u);
+   EXPECT_GT(compiled.info.apple9_preamble_size, 0u);
+   free(compiled.binary);
+   ralloc_free(b.shader);
+}
+
+TEST(Apple9Compiler, BcselIandCompareChainAvoidsBoolMaterialization)
+{
+   /* bcsel((x < w) & (y < h) & (z < d), x, 0xffff) must lower directly to 3
+    * chained SELECTs (not 4 with intermediate 0/1 bool materialization). */
+   nir_builder b = apple9_compute_builder("bcsel_iand_chain");
+   b.shader->info.num_ubos = 1;
+   b.shader->info.num_ssbos = 1;
+   nir_def *gid = nir_load_global_invocation_id(&b, 32);
+   nir_def *ext = nir_load_ubo(&b, 3, 32, nir_imm_int(&b, 0), nir_imm_int(&b, 0),
+                               .align_mul = 16, .range = 12);
+   nir_def *c0 = nir_ult(&b, nir_channel(&b, gid, 0), nir_channel(&b, ext, 0));
+   nir_def *c1 = nir_ult(&b, nir_channel(&b, gid, 1), nir_channel(&b, ext, 1));
+   nir_def *c2 = nir_ult(&b, nir_channel(&b, gid, 2), nir_channel(&b, ext, 2));
+   nir_def *ib = nir_iand(&b, nir_iand(&b, c0, c1), c2);
+   nir_def *sel = nir_bcsel(&b, ib, nir_channel(&b, gid, 0),
+                            nir_imm_int(&b, 0xffff));
+   apple9_store_output(&b, nir_channel(&b, gid, 0), sel);
+
+   agx_shader_part compiled = {};
+   const char *reason = nullptr;
+   ASSERT_TRUE(agx_compile_apple9_tiny(b.shader, &compiled, nullptr, &reason))
+      << (reason ?: "");
+   /* Before chaining: 4 SELECTs (~90+ B) + extra bool GPR.
+    * After chaining: 3 SELECTs (80 B main). */
+   EXPECT_LE(compiled.info.main_size, 84u);
+   free(compiled.binary);
+   ralloc_free(b.shader);
 }

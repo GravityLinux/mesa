@@ -8,7 +8,9 @@
 #include "hk_descriptor_set.h"
 #include "hk_descriptor_set_layout.h"
 #include "hk_device.h"
+#include "hk_entrypoints.h"
 #include "hk_physical_device.h"
+#include "hk_sampler.h"
 #include "hk_shader.h"
 #include "hk_shader_priv.h"
 #include "compiler/nir/nir_builder.h"
@@ -2660,6 +2662,285 @@ test_l1i_loop_unroll_cap(void)
    return 0;
 }
 
+/* Verify hk_apple9_native_store / hk_apple9_texture_load clip only x via
+ * chained bcsels (leaving y/z un-bcsel'd) and immutable sampler lowering tags
+ * AGX_APPLE9_TEXTURE_(UN)NORMALIZED_SAMPLER cleanly. */
+static int
+test_single_coord_clip_and_immutable_sampler_flags(void)
+{
+   struct hk_device dev = {0};
+   struct hk_physical_device pdev = {0};
+   dev.vk.physical = &pdev.vk;
+   dev.vk.enabled_features.robustImageAccess2 = true;
+   dev.vk.enabled_features.nullDescriptor = true;
+
+   const struct vk_pipeline_robustness_state rs = {
+      .storage_buffers =
+         VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_2_EXT,
+      .uniform_buffers =
+         VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_2_EXT,
+      .images = VK_PIPELINE_ROBUSTNESS_IMAGE_BEHAVIOR_ROBUST_IMAGE_ACCESS_2_EXT,
+   };
+
+   struct hk_descriptor_set_layout *st_layout =
+      make_set_layout(&dev, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
+   CHECK(st_layout != NULL);
+   struct vk_descriptor_set_layout *st_layouts[1] = { &st_layout->vk };
+
+   const struct {
+      enum glsl_sampler_dim dim;
+      bool array;
+      unsigned expected_bcsels;
+   } cases[] = {
+      { GLSL_SAMPLER_DIM_1D,   false, 1 },
+      { GLSL_SAMPLER_DIM_2D,   false, 2 },
+      { GLSL_SAMPLER_DIM_2D,   true,  3 },
+      { GLSL_SAMPLER_DIM_CUBE, false, 3 },
+   };
+
+   for (unsigned i = 0; i < ARRAY_SIZE(cases); ++i) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE,
+         hk_get_nir_options(&pdev.vk, MESA_SHADER_COMPUTE, NULL),
+         "single_coord_clip");
+      const struct glsl_type *img_type =
+         glsl_image_type(cases[i].dim, cases[i].array, GLSL_TYPE_FLOAT);
+      nir_variable *var =
+         nir_variable_create(b.shader, nir_var_image, img_type, "img");
+      var->data.descriptor_set = 0;
+      var->data.binding = 0;
+      var->data.image.format = PIPE_FORMAT_R8G8B8A8_UNORM;
+      nir_deref_instr *deref = nir_build_deref_var(&b, var);
+      nir_def *gid = nir_load_global_invocation_id(&b, 32);
+      nir_def *coord = nir_pad_vector_imm_int(&b, gid, 0, 4);
+      nir_def *val = nir_imm_vec4(&b, 1.0f, 2.0f, 3.0f, 4.0f);
+      nir_image_deref_store(&b, &deref->def, coord, nir_imm_int(&b, 0), val,
+                            nir_imm_int(&b, 0), .image_dim = cases[i].dim,
+                            .image_array = cases[i].array,
+                            .format = PIPE_FORMAT_R8G8B8A8_UNORM,
+                            .src_type = nir_type_float32);
+
+      hk_lower_nir(&dev, b.shader, &rs, false, 1, st_layouts, 0);
+      unsigned bcsels = 0, stores = 0;
+      nir_foreach_block(block, nir_shader_get_entrypoint(b.shader)) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type == nir_instr_type_alu &&
+                nir_instr_as_alu(instr)->op == nir_op_bcsel)
+               bcsels++;
+            if (instr->type == nir_instr_type_intrinsic &&
+                nir_instr_as_intrinsic(instr)->intrinsic ==
+                   nir_intrinsic_image_store_apple9_agx) {
+               stores++;
+               nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+               /* y (and z) must NOT be produced by bcsel; only x is clipped. */
+               nir_scalar sy = nir_scalar_resolved(intr->src[1].ssa, 1);
+               CHECK(!nir_scalar_is_alu(sy) ||
+                     nir_scalar_alu_op(sy) != nir_op_bcsel);
+               if (cases[i].array || cases[i].dim == GLSL_SAMPLER_DIM_CUBE) {
+                  nir_scalar sz = nir_scalar_resolved(intr->src[1].ssa, 2);
+                  CHECK(!nir_scalar_is_alu(sz) ||
+                        nir_scalar_alu_op(sz) != nir_op_bcsel);
+               }
+            }
+         }
+      }
+      CHECK(stores == 1);
+      /* nir_opt_algebraic may fold chained x-only bcsels into a single
+       * bcsel(in_bounds, raw_x, 0xffff), which apple9_emit_dag_bcsel_pred
+       * lowers directly into expected_bcsels hardware SELECTs with zero
+       * y/z selects. */
+      CHECK(bcsels >= 1 && bcsels <= cases[i].expected_bcsels);
+      CHECK(compile_lowered_compute(b.shader) == 0);
+      ralloc_free(b.shader);
+   }
+   /* Verify native MSAA array imageLoad sanitizes BOTH sample and z (layer)
+    * so packing (layer | (sample << 12)) cannot be corrupted by an OOB layer. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE,
+         hk_get_nir_options(&pdev.vk, MESA_SHADER_COMPUTE, NULL),
+         "ms_array_load_sanitize");
+      const struct glsl_type *img_type =
+         glsl_image_type(GLSL_SAMPLER_DIM_MS, true, GLSL_TYPE_FLOAT);
+      nir_variable *var =
+         nir_variable_create(b.shader, nir_var_image, img_type, "img_ms");
+      var->data.descriptor_set = 0;
+      var->data.binding = 0;
+      var->data.image.format = PIPE_FORMAT_R8G8B8A8_UNORM;
+      nir_deref_instr *deref = nir_build_deref_var(&b, var);
+      nir_def *gid = nir_load_global_invocation_id(&b, 32);
+      nir_def *coord = nir_pad_vector_imm_int(&b, gid, 0, 4);
+      nir_def *sample = nir_channel(&b, gid, 2);
+      nir_def *loaded = nir_image_deref_load(
+         &b, 4, 32, &deref->def, coord, sample, nir_imm_int(&b, 0),
+         .image_dim = GLSL_SAMPLER_DIM_MS, .image_array = true,
+         .format = PIPE_FORMAT_R8G8B8A8_UNORM, .dest_type = nir_type_float32);
+      nir_store_global(&b, loaded, nir_imm_int64(&b, 0x10000),
+                       .write_mask = 0xf, .align_mul = 4);
+
+      hk_lower_nir(&dev, b.shader, &rs, false, 1, st_layouts, 0);
+      unsigned loads = 0;
+      nir_foreach_block(block, nir_shader_get_entrypoint(b.shader)) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type == nir_instr_type_intrinsic &&
+                nir_instr_as_intrinsic(instr)->intrinsic ==
+                   nir_intrinsic_image_load_apple9_agx) {
+               loads++;
+               nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+               nir_scalar sz = nir_scalar_resolved(intr->src[1].ssa, 2);
+               nir_scalar ss = nir_scalar_resolved(intr->src[2].ssa, 0);
+               CHECK(nir_scalar_is_alu(sz) &&
+                     nir_scalar_alu_op(sz) == nir_op_bcsel);
+               CHECK(nir_scalar_is_alu(ss) &&
+                     nir_scalar_alu_op(ss) == nir_op_bcsel);
+            }
+         }
+      }
+      CHECK(loads == 1);
+      CHECK(compile_lowered_compute(b.shader) == 0);
+      ralloc_free(b.shader);
+   }
+   destroy_set_layout(st_layout);
+
+   /* Verify descriptor-set layout hash distinguishes immutable samplers that
+    * differ ONLY in unnormalizedCoordinates (PIXEL_COORDS), so pipeline shader
+    * caches cannot cross-reuse specialized normalized/unnormalized shaders. */
+   {
+      dev.vk.base.type = VK_OBJECT_TYPE_DEVICE;
+      dev.vk.alloc = *vk_default_allocator();
+      pdev.dev.chip = AGX_CHIP_G16G;
+      struct hk_sampler s_norm = { .vk.base.type = VK_OBJECT_TYPE_SAMPLER };
+      struct hk_sampler s_unnorm = { .vk.base.type = VK_OBJECT_TYPE_SAMPLER };
+      s_norm.planes[0].apple9.runtime_sampler[AGX_APPLE9_SAMP_PIXEL_COORDS] = 0;
+      s_unnorm.planes[0].apple9.runtime_sampler[AGX_APPLE9_SAMP_PIXEL_COORDS] = 1;
+
+      VkSampler h_norm = hk_sampler_to_handle(&s_norm);
+      VkSampler h_unnorm = hk_sampler_to_handle(&s_unnorm);
+      VkDescriptorSetLayoutBinding b_norm = {
+         .binding = 0,
+         .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+         .descriptorCount = 1,
+         .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
+         .pImmutableSamplers = &h_norm,
+      };
+      VkDescriptorSetLayoutBinding b_unnorm = b_norm;
+      b_unnorm.pImmutableSamplers = &h_unnorm;
+      VkDescriptorSetLayoutCreateInfo ci_norm = {
+         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+         .bindingCount = 1,
+         .pBindings = &b_norm,
+      };
+      VkDescriptorSetLayoutCreateInfo ci_unnorm = {
+         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+         .bindingCount = 1,
+         .pBindings = &b_unnorm,
+      };
+      VkDescriptorSetLayout l_norm = VK_NULL_HANDLE;
+      VkDescriptorSetLayout l_norm2 = VK_NULL_HANDLE;
+      VkDescriptorSetLayout l_unnorm = VK_NULL_HANDLE;
+      CHECK(hk_CreateDescriptorSetLayout(hk_device_to_handle(&dev), &ci_norm,
+                                         NULL, &l_norm) == VK_SUCCESS);
+      CHECK(hk_CreateDescriptorSetLayout(hk_device_to_handle(&dev), &ci_norm,
+                                         NULL, &l_norm2) == VK_SUCCESS);
+      CHECK(hk_CreateDescriptorSetLayout(hk_device_to_handle(&dev), &ci_unnorm,
+                                         NULL, &l_unnorm) == VK_SUCCESS);
+      struct hk_descriptor_set_layout *dl_norm =
+         hk_descriptor_set_layout_from_handle(l_norm);
+      struct hk_descriptor_set_layout *dl_norm2 =
+         hk_descriptor_set_layout_from_handle(l_norm2);
+      struct hk_descriptor_set_layout *dl_unnorm =
+         hk_descriptor_set_layout_from_handle(l_unnorm);
+      CHECK(memcmp(dl_norm->vk.blake3, dl_norm2->vk.blake3,
+                   sizeof(blake3_hash)) == 0);
+      CHECK(memcmp(dl_norm->vk.blake3, dl_unnorm->vk.blake3,
+                   sizeof(blake3_hash)) != 0);
+      vk_descriptor_set_layout_unref(&dev.vk, &dl_norm->vk);
+      vk_descriptor_set_layout_unref(&dev.vk, &dl_norm2->vk);
+      vk_descriptor_set_layout_unref(&dev.vk, &dl_unnorm->vk);
+   }
+
+   /* Verify immutable sampler lowering tags NORMALIZED / UNNORMALIZED flags
+    * and leaves mutable samplers untagged. */
+   for (int mode = 0; mode < 3; ++mode) {
+      struct hk_descriptor_set_layout *layout =
+         calloc(1, sizeof(*layout) + sizeof(layout->binding[0]));
+      CHECK(layout != NULL);
+      vk_object_base_init(&dev.vk, &layout->vk.base,
+                          VK_OBJECT_TYPE_DESCRIPTOR_SET_LAYOUT);
+      layout->binding_count = 1;
+      layout->binding[0] = (struct hk_descriptor_set_binding_layout){
+         .type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+         .array_size = 1,
+         .stride = HK_APPLE9_COMBINED_DESCRIPTOR_SIZE,
+         .offset = 0,
+      };
+      struct hk_sampler imm = {0};
+      struct hk_sampler *imm_ptr = &imm;
+      if (mode > 0) {
+         imm.planes[0].apple9.runtime_sampler[AGX_APPLE9_SAMP_PIXEL_COORDS] =
+            mode == 2 ? 1u : 0u;
+         layout->binding[0].immutable_samplers = &imm_ptr;
+      }
+      struct vk_descriptor_set_layout *layouts[1] = { &layout->vk };
+
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE,
+         hk_get_nir_options(&pdev.vk, MESA_SHADER_COMPUTE, NULL),
+         "imm_sampler_flags");
+      const struct glsl_type *type =
+         glsl_sampler_type(GLSL_SAMPLER_DIM_2D, false, false, GLSL_TYPE_FLOAT);
+      nir_variable *var =
+         nir_variable_create(b.shader, nir_var_uniform, type, "tex");
+      var->data.descriptor_set = 0;
+      var->data.binding = 0;
+      nir_deref_instr *deref = nir_build_deref_var(&b, var);
+      nir_def *gid = nir_u2f32(&b, nir_trim_vector(&b, nir_load_global_invocation_id(&b, 32), 2));
+      nir_tex_instr *tex = nir_tex_instr_create(b.shader, 4);
+      tex->op = nir_texop_txl;
+      tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+      tex->dest_type = nir_type_float32;
+      tex->coord_components = 2;
+      tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_texture_deref, &deref->def);
+      tex->src[1] = nir_tex_src_for_ssa(nir_tex_src_sampler_deref, &deref->def);
+      tex->src[2] = nir_tex_src_for_ssa(nir_tex_src_coord, gid);
+      tex->src[3] = nir_tex_src_for_ssa(nir_tex_src_lod, nir_imm_float(&b, 0.0f));
+      nir_def_init(&tex->instr, &tex->def, 4, 32);
+      nir_builder_instr_insert(&b, &tex->instr);
+      nir_store_global(&b, &tex->def, nir_imm_int64(&b, 0x10000),
+                       .write_mask = 0xf, .align_mul = 4);
+
+      hk_lower_nir(&dev, b.shader, &rs, false, 1, layouts, 0);
+      unsigned found = 0;
+      uint32_t flags = 0;
+      nir_foreach_block(block, nir_shader_get_entrypoint(b.shader)) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type == nir_instr_type_tex &&
+                nir_instr_as_tex(instr)->op == nir_texop_txl) {
+               flags = nir_instr_as_tex(instr)->backend_flags;
+               found++;
+            }
+         }
+      }
+      CHECK(found == 1);
+      if (mode == 0) {
+         CHECK(!(flags & AGX_APPLE9_TEXTURE_NORMALIZED_SAMPLER));
+         CHECK(!(flags & AGX_APPLE9_TEXTURE_UNNORMALIZED_SAMPLER));
+      } else if (mode == 1) {
+         CHECK(flags & AGX_APPLE9_TEXTURE_NORMALIZED_SAMPLER);
+         CHECK(!(flags & AGX_APPLE9_TEXTURE_UNNORMALIZED_SAMPLER));
+      } else {
+         CHECK(!(flags & AGX_APPLE9_TEXTURE_NORMALIZED_SAMPLER));
+         CHECK(flags & AGX_APPLE9_TEXTURE_UNNORMALIZED_SAMPLER);
+      }
+      CHECK(compile_lowered_compute(b.shader) == 0);
+      ralloc_free(b.shader);
+      destroy_set_layout(layout);
+   }
+
+   puts("Single-coord clip and immutable sampler flags: pass");
+   return 0;
+}
+
 int
 main(void)
 {
@@ -2670,6 +2951,7 @@ main(void)
    CHECK(test_coalesced_lazy_image_fences() == 0);
    CHECK(test_vectorize_preamble_liveness_policy() == 0);
    CHECK(test_l1i_loop_unroll_cap() == 0);
+   CHECK(test_single_coord_clip_and_immutable_sampler_flags() == 0);
 
    glsl_type_singleton_decref();
    return 0;

@@ -800,6 +800,39 @@ lower_tex(nir_builder *b, nir_tex_instr *tex,
                                  &set, &binding, &idx);
       const struct hk_descriptor_set_binding_layout *binding_layout =
          get_binding_layout(set, binding, ctx);
+      if (binding_layout->immutable_samplers != NULL &&
+          binding_layout->array_size > 0) {
+         bool known = false;
+         bool unnorm = false;
+         if (nir_src_is_const(nir_src_for_ssa(idx))) {
+            uint32_t i = MIN2(nir_src_as_uint(nir_src_for_ssa(idx)),
+                              binding_layout->array_size - 1);
+            const struct hk_sampler *imm_s =
+               binding_layout->immutable_samplers[i];
+            if (imm_s) {
+               unnorm = imm_s->planes[0].apple9.runtime_sampler[AGX_APPLE9_SAMP_PIXEL_COORDS] != 0;
+               known = true;
+            }
+         } else if (binding_layout->immutable_samplers[0]) {
+            unnorm =
+               binding_layout->immutable_samplers[0]->planes[0].apple9.runtime_sampler[AGX_APPLE9_SAMP_PIXEL_COORDS] != 0;
+            known = true;
+            for (uint32_t i = 1; i < binding_layout->array_size; ++i) {
+               const struct hk_sampler *imm_s =
+                  binding_layout->immutable_samplers[i];
+               if (!imm_s ||
+                   (imm_s->planes[0].apple9.runtime_sampler[AGX_APPLE9_SAMP_PIXEL_COORDS] != 0) != unnorm) {
+                  known = false;
+                  break;
+               }
+            }
+         }
+         if (known) {
+            tex->backend_flags |= unnorm
+               ? AGX_APPLE9_TEXTURE_UNNORMALIZED_SAMPLER
+               : AGX_APPLE9_TEXTURE_NORMALIZED_SAMPLER;
+         }
+      }
       if (ctx->clamp_desc_array_bounds)
          idx = nir_umin(b, idx, nir_imm_int(b, binding_layout->array_size - 1));
       nir_def *desc_offs_B = nir_iadd_imm(

@@ -1961,6 +1961,42 @@ hk_apple9_pack_load_result(nir_builder *b, nir_def *color, nir_def *code,
    return nir_vec_scalars(b, comps, num_components);
 }
 
+/* Chain logical bounds clipping onto the x coordinate only: hardware
+ * TEXTURE_LOAD (-1 / 0xffff) and PBE IMAGE_WRITE (0xffff) discard OOB lanes
+ * on x alone regardless of raw y/z, halving SELECT count and avoiding a live
+ * in_bounds boolean GPR. */
+static nir_def *
+hk_apple9_clip_x(nir_builder *b, nir_def *raw_x, nir_def *raw_y,
+                 nir_def *raw_z, nir_def *raw_sample, nir_def *ext,
+                 enum glsl_sampler_dim dim, bool check_z, bool ms,
+                 nir_def *oob_x)
+{
+   nir_def *x = nir_bcsel(b, nir_ult(b, raw_x, nir_channel(b, ext, 0)),
+                          raw_x, oob_x);
+   if (dim != GLSL_SAMPLER_DIM_1D)
+      x = nir_bcsel(b, nir_ult(b, raw_y, nir_channel(b, ext, 1)), x, oob_x);
+   if (check_z)
+      x = nir_bcsel(b, nir_ult(b, raw_z, nir_channel(b, ext, 2)), x, oob_x);
+   if (ms)
+      x = nir_bcsel(b, nir_ult(b, raw_sample, nir_channel(b, ext, 3)), x, oob_x);
+   return x;
+}
+
+static nir_def *
+hk_apple9_in_bounds(nir_builder *b, nir_def *raw_x, nir_def *raw_y,
+                    nir_def *raw_z, nir_def *raw_sample, nir_def *ext,
+                    enum glsl_sampler_dim dim, bool check_z, bool ms)
+{
+   nir_def *ib = nir_ult(b, raw_x, nir_channel(b, ext, 0));
+   if (dim != GLSL_SAMPLER_DIM_1D)
+      ib = nir_iand(b, ib, nir_ult(b, raw_y, nir_channel(b, ext, 1)));
+   if (check_z)
+      ib = nir_iand(b, ib, nir_ult(b, raw_z, nir_channel(b, ext, 2)));
+   if (ms)
+      ib = nir_iand(b, ib, nir_ult(b, raw_sample, nir_channel(b, ext, 3)));
+   return ib;
+}
+
 /* Fetch a storage texel through the inline native texture descriptor at
  * offset 96 of hk_apple9_storage_descriptor using the non-reorderable
  * image_load_apple9_agx intrinsic (propagating coherent/volatile directly
@@ -2012,7 +2048,8 @@ hk_apple9_texture_load(nir_builder *b, nir_intrinsic_instr *intr,
          .base = 0, .access = access, .dest_type = dest_type,
          .image_dim = GLSL_SAMPLER_DIM_2D, .image_array = false, .flags = 0);
    } else {
-      unsigned ext_comps = ms ? 4 : (array || dim == GLSL_SAMPLER_DIM_3D) ? 3 :
+      bool check_z = array || dim == GLSL_SAMPLER_DIM_3D;
+      unsigned ext_comps = ms ? 4 : check_z ? 3 :
                            dim == GLSL_SAMPLER_DIM_1D ? 1 : 2;
       nir_def *ext = nir_load_global_constant(b, ext_comps, 32,
          nir_iadd_imm(b, desc,
@@ -2020,21 +2057,9 @@ hk_apple9_texture_load(nir_builder *b, nir_intrinsic_instr *intr,
          .align_mul = 16, .access = ACCESS_UNIFORM_SAFE_AGX);
       nir_def *raw_x = nir_channel(b, coord, 0);
       nir_def *raw_y = dim == GLSL_SAMPLER_DIM_1D ? zero : nir_channel(b, coord, 1);
-      nir_def *in_bounds = nir_ult(b, raw_x, nir_channel(b, ext, 0));
-      if (dim != GLSL_SAMPLER_DIM_1D)
-         in_bounds = nir_iand(b, in_bounds, nir_ult(b, raw_y, nir_channel(b, ext, 1)));
-
-      nir_def *raw_z = zero;
-      if (array || dim == GLSL_SAMPLER_DIM_3D) {
-         raw_z = nir_channel(b, coord, dim == GLSL_SAMPLER_DIM_1D ? 1 : 2);
-         in_bounds = nir_iand(b, in_bounds, nir_ult(b, raw_z, nir_channel(b, ext, 2)));
-      }
-      nir_def *sample = zero;
-      if (ms) {
-         nir_def *raw_sample = nir_u2u32(b, intr->src[2].ssa);
-         in_bounds = nir_iand(b, in_bounds, nir_ult(b, raw_sample, nir_channel(b, ext, 3)));
-         sample = nir_bcsel(b, in_bounds, raw_sample, zero);
-      }
+      nir_def *raw_z =
+         check_z ? nir_channel(b, coord, dim == GLSL_SAMPLER_DIM_1D ? 1 : 2)
+                 : zero;
 
       if (dim == GLSL_SAMPLER_DIM_3D &&
           (format == PIPE_FORMAT_NONE || util_format_get_blocksize(format) >= 8)) {
@@ -2043,6 +2068,8 @@ hk_apple9_texture_load(nir_builder *b, nir_intrinsic_instr *intr,
                          offsetof(struct hk_apple9_storage_descriptor, native_ok)),
             .align_mul = 4, .access = ACCESS_UNIFORM_SAFE_AGX);
          nir_push_if(b, nir_test_mask(b, flags, HK_APPLE9_STORAGE_LINEAR_2D_INDEX));
+         nir_def *in_bounds = hk_apple9_in_bounds(b, raw_x, raw_y, raw_z, zero,
+                                                  ext, dim, true, false);
          nir_def *lin_xyz = hk_apple9_alias_3d_xyz(b, desc, raw_x, raw_y, raw_z, in_bounds);
          nir_def *lin_res = nir_image_load_apple9_agx(
             b, 4 + sparse, 32, index, lin_xyz, zero, zero,
@@ -2050,10 +2077,9 @@ hk_apple9_texture_load(nir_builder *b, nir_intrinsic_instr *intr,
             .image_dim = GLSL_SAMPLER_DIM_2D, .image_array = false,
             .flags = sparse ? 1u : 0u);
          nir_push_else(b, NULL);
-         nir_def *nat_xyz = nir_vec3(b,
-            nir_bcsel(b, in_bounds, raw_x, nir_imm_int(b, -1)),
-            nir_bcsel(b, in_bounds, raw_y, zero),
-            nir_bcsel(b, in_bounds, raw_z, zero));
+         nir_def *nat_x = hk_apple9_clip_x(b, raw_x, raw_y, raw_z, zero, ext,
+                                           dim, true, false, nir_imm_int(b, -1));
+         nir_def *nat_xyz = nir_vec3(b, nat_x, raw_y, raw_z);
          nir_def *nat_res = nir_image_load_apple9_agx(
             b, 4 + sparse, 32, index, nat_xyz, zero, zero,
             .base = 0, .access = access, .dest_type = dest_type,
@@ -2063,10 +2089,22 @@ hk_apple9_texture_load(nir_builder *b, nir_intrinsic_instr *intr,
          fetched = nir_if_phi(b, lin_res, nat_res);
       } else {
          nir_def *oob_x = nir_imm_int(b, ms ? HK_APPLE9_PBE_COORD_MAX : -1);
-         nir_def *xyz = nir_vec3(b,
-            nir_bcsel(b, in_bounds, raw_x, oob_x),
-            nir_bcsel(b, in_bounds, raw_y, zero),
-            nir_bcsel(b, in_bounds, raw_z, zero));
+         nir_def *raw_sample = ms ? nir_u2u32(b, intr->src[2].ssa) : zero;
+         nir_def *x = hk_apple9_clip_x(b, raw_x, raw_y, raw_z, raw_sample, ext,
+                                       dim, check_z, ms, oob_x);
+         /* Keep MSAA sample and array layer strictly in-bounds so
+          * (layer | (sample << 12)) never pollutes upper control bits of the
+          * packed MS coordinate word. */
+         nir_def *sample =
+            ms ? nir_bcsel(b, nir_ult(b, raw_sample, nir_channel(b, ext, 3)),
+                           raw_sample, zero)
+               : zero;
+         nir_def *z =
+            (ms && array)
+               ? nir_bcsel(b, nir_ult(b, raw_z, nir_channel(b, ext, 2)),
+                           raw_z, zero)
+               : raw_z;
+         nir_def *xyz = nir_vec3(b, x, raw_y, z);
          enum glsl_sampler_dim hw_dim =
             (cube || dim == GLSL_SAMPLER_DIM_1D) ? GLSL_SAMPLER_DIM_2D : dim;
          fetched = nir_image_load_apple9_agx(
@@ -2119,19 +2157,10 @@ hk_apple9_native_store(nir_builder *b, nir_intrinsic_instr *intr,
       .align_mul = 16, .access = ACCESS_UNIFORM_SAFE_AGX);
    nir_def *raw_x = nir_channel(b, coord, 0);
    nir_def *raw_y = dim == GLSL_SAMPLER_DIM_1D ? zero : nir_channel(b, coord, 1);
-   nir_def *in_bounds = nir_ult(b, raw_x, nir_channel(b, ext, 0));
-   if (dim != GLSL_SAMPLER_DIM_1D)
-      in_bounds = nir_iand(b, in_bounds, nir_ult(b, raw_y, nir_channel(b, ext, 1)));
-   nir_def *raw_z = zero;
-   if (native_array) {
-      raw_z = nir_channel(b, coord, dim == GLSL_SAMPLER_DIM_1D ? 1 : 2);
-      in_bounds = nir_iand(b, in_bounds, nir_ult(b, raw_z, nir_channel(b, ext, 2)));
-   }
-   nir_def *raw_sample = zero;
-   if (ms) {
-      raw_sample = nir_u2u32(b, intr->src[2].ssa);
-      in_bounds = nir_iand(b, in_bounds, nir_ult(b, raw_sample, nir_channel(b, ext, 3)));
-   }
+   nir_def *raw_z =
+      native_array ? nir_channel(b, coord, dim == GLSL_SAMPLER_DIM_1D ? 1 : 2)
+                   : zero;
+   nir_def *raw_sample = ms ? nir_u2u32(b, intr->src[2].ssa) : zero;
 
    nir_def *data = intr->src[3].ssa;
    nir_alu_type type = nir_intrinsic_src_type(intr);
@@ -2156,6 +2185,9 @@ hk_apple9_native_store(nir_builder *b, nir_intrinsic_instr *intr,
       offsetof(struct hk_apple9_storage_descriptor, pbe)), 5);
 
    if (ms) {
+      nir_def *in_bounds = hk_apple9_in_bounds(b, raw_x, raw_y, raw_z,
+                                               raw_sample, ext, dim,
+                                               native_array, true);
       nir_def *size_B;
       if (array && format == PIPE_FORMAT_NONE) {
          size_B = nir_load_global_constant(b, 1, 32,
@@ -2187,24 +2219,24 @@ hk_apple9_native_store(nir_builder *b, nir_intrinsic_instr *intr,
                       offsetof(struct hk_apple9_storage_descriptor, native_ok)),
          .align_mul = 4, .access = ACCESS_UNIFORM_SAFE_AGX);
       nir_push_if(b, nir_test_mask(b, flags, HK_APPLE9_STORAGE_LINEAR_2D_INDEX));
+      nir_def *in_bounds = hk_apple9_in_bounds(b, raw_x, raw_y, raw_z, zero,
+                                               ext, dim, true, false);
       nir_def *lin_xyz = hk_apple9_alias_3d_xyz(b, desc, raw_x, raw_y, raw_z, in_bounds);
       nir_image_store_apple9_agx(b, index, lin_xyz, padded_data,
          .access = access, .src_type = type,
          .image_dim = GLSL_SAMPLER_DIM_2D, .image_array = false);
       nir_push_else(b, NULL);
-      nir_def *nat_xyz = nir_vec3(b,
-         nir_bcsel(b, in_bounds, raw_x, max_coord),
-         nir_bcsel(b, in_bounds, raw_y, zero),
-         nir_bcsel(b, in_bounds, raw_z, zero));
+      nir_def *nat_x = hk_apple9_clip_x(b, raw_x, raw_y, raw_z, zero, ext,
+                                        dim, true, false, max_coord);
+      nir_def *nat_xyz = nir_vec3(b, nat_x, raw_y, raw_z);
       nir_image_store_apple9_agx(b, index, nat_xyz, padded_data,
          .access = access, .src_type = type,
          .image_dim = GLSL_SAMPLER_DIM_2D, .image_array = true);
       nir_pop_if(b, NULL);
    } else {
-      nir_def *xyz = nir_vec3(b,
-         nir_bcsel(b, in_bounds, raw_x, max_coord),
-         nir_bcsel(b, in_bounds, raw_y, zero),
-         nir_bcsel(b, in_bounds, raw_z, zero));
+      nir_def *x = hk_apple9_clip_x(b, raw_x, raw_y, raw_z, zero, ext,
+                                    dim, native_array, false, max_coord);
+      nir_def *xyz = nir_vec3(b, x, raw_y, raw_z);
       nir_image_store_apple9_agx(b, index, xyz, padded_data,
          .access = access, .src_type = type,
          .image_dim = GLSL_SAMPLER_DIM_2D, .image_array = native_array);

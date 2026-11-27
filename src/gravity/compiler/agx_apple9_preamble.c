@@ -139,9 +139,14 @@ static bool
 apple9_preamble_avoid(const nir_instr *instr, const void *data)
 {
    nir_def *def = nir_instr_def((nir_instr *)instr);
-   /* Boolean and half intermediates can move with an expression, but only
-    * 32-bit results have a validated argument-window transfer. */
-   return !def || def->bit_size != 32 || !apple9_preamble_instruction(instr, data);
+   /* Boolean and half intermediates can move with an expression; 32-bit
+    * results and scalar 1-bit uniform Booleans transfer via 32-bit uniform
+    * words (0/1). */
+   if (!def || !apple9_preamble_instruction(instr, data))
+      return true;
+   if (def->bit_size == 32)
+      return false;
+   return !(def->bit_size == 1 && def->num_components == 1);
 }
 
 static void

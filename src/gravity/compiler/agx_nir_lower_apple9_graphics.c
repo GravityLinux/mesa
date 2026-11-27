@@ -801,6 +801,11 @@ apple9_lower_texel_fetch(nir_builder *b, nir_instr *instr, void *data)
  * clamps coordinates to it, but hardware clamps the level, layer and sample
  * instead; move such fetches out of bounds explicitly. This precedes the
  * native packing of layers and samples.
+ *
+ * Internal meta shaders (e.g. vk_meta_resolve_image2) guarantee valid
+ * level/layer/sample indices by construction, and constant-0 indices are
+ * always in-bounds for valid views while null descriptors bind the zero page
+ * with hardware 0000 swizzle (returning 0 without clamping).
  */
 static bool
 apple9_bound_texel_fetch(nir_builder *b, nir_instr *instr, UNUSED void *data)
@@ -812,13 +817,30 @@ apple9_bound_texel_fetch(nir_builder *b, nir_instr *instr, UNUSED void *data)
        tex->sampler_dim == GLSL_SAMPLER_DIM_BUF || tex->texture_index >= 32 ||
        (tex->backend_flags & AGX_APPLE9_TEXTURE_FETCH_BOUNDED))
       return false;
+   if (b->shader->info.internal) {
+      tex->backend_flags |= AGX_APPLE9_TEXTURE_FETCH_BOUNDED;
+      return false;
+   }
    int coord = nir_tex_instr_src_index(tex, nir_tex_src_coord);
    if (coord < 0)
       return false;
 
    b->cursor = nir_before_instr(instr);
    nir_def *xyz = tex->src[coord].src.ssa;
-   nir_def *valid = nir_imm_true(b);
+   nir_def *x = NULL;
+   nir_def *oob = NULL;
+   bool changed = false;
+
+   /* Lazily materialize x and oob only when a check is emitted so the
+    * constant-0 fast path leaves the NIR instruction stream untouched. */
+#define APPLE9_INIT_FETCH_CLIP()                                               \
+   do {                                                                        \
+      if (!x) {                                                                \
+         x = nir_channel(b, xyz, 0);                                           \
+         oob = nir_imm_int(b, -1);                                             \
+      }                                                                        \
+   } while (0)
+
    /* Multisample images have one level; their fetch keeps a literal zero
     * LOD, if any.
     */
@@ -826,25 +848,53 @@ apple9_bound_texel_fetch(nir_builder *b, nir_instr *instr, UNUSED void *data)
                                       : -1;
    if (lod >= 0) {
       nir_def *level = tex->src[lod].src.ssa;
-      valid = nir_iand(b, valid, nir_ult(b, level,
-         agx_apple9_texture_info(b, tex, 3)));
-      nir_src_rewrite(&tex->src[lod].src,
-                      nir_bcsel(b, valid, level, nir_imm_int(b, 0)));
+      nir_scalar s_lod = nir_scalar_resolved(level, 0);
+      if (!nir_scalar_is_const(s_lod) || nir_scalar_as_uint(s_lod) != 0) {
+         APPLE9_INIT_FETCH_CLIP();
+         nir_def *ok = nir_ult(b, level, agx_apple9_texture_info(b, tex, 3));
+         nir_src_rewrite(&tex->src[lod].src,
+                         nir_bcsel(b, ok, level, nir_imm_int(b, 0)));
+         x = nir_bcsel(b, ok, x, oob);
+         changed = true;
+      }
    }
    if (tex->is_array) {
-      nir_def *layer = nir_channel(b, xyz, tex->coord_components - 1);
-      valid = nir_iand(b, valid, nir_ult(b, layer,
-         agx_apple9_texture_info(b, tex, 2)));
+      unsigned layer_comp = tex->coord_components - 1;
+      nir_scalar s_layer = nir_scalar_resolved(xyz, layer_comp);
+      if (!nir_scalar_is_const(s_layer) || nir_scalar_as_uint(s_layer) != 0) {
+         APPLE9_INIT_FETCH_CLIP();
+         nir_def *layer = nir_channel(b, xyz, layer_comp);
+         nir_def *ok = nir_ult(b, layer, agx_apple9_texture_info(b, tex, 2));
+         if (nir_scalar_is_const(s_layer) && !tex->texture_non_uniform) {
+            nir_def *mask = nir_bcsel(b, ok, nir_imm_int(b, 0), oob);
+            x = nir_ior(b, x, mask);
+         } else {
+            x = nir_bcsel(b, ok, x, oob);
+         }
+         changed = true;
+      }
    }
    int ms = nir_tex_instr_src_index(tex, nir_tex_src_ms_index);
    if (ms >= 0) {
-      valid = nir_iand(b, valid, nir_ult(b, tex->src[ms].src.ssa,
-         agx_apple9_texture_info(b, tex, 4)));
+      nir_def *sample = tex->src[ms].src.ssa;
+      nir_scalar s_ms = nir_scalar_resolved(sample, 0);
+      if (!nir_scalar_is_const(s_ms) || nir_scalar_as_uint(s_ms) != 0) {
+         APPLE9_INIT_FETCH_CLIP();
+         nir_def *ok = nir_ult(b, sample, agx_apple9_texture_info(b, tex, 4));
+         if (nir_scalar_is_const(s_ms) && !tex->texture_non_uniform) {
+            nir_def *mask = nir_bcsel(b, ok, nir_imm_int(b, 0), oob);
+            x = nir_ior(b, x, mask);
+         } else {
+            x = nir_bcsel(b, ok, x, oob);
+         }
+         changed = true;
+      }
    }
-   nir_def *x = nir_bcsel(b, valid, nir_channel(b, xyz, 0), nir_imm_int(b, -1));
-   nir_src_rewrite(&tex->src[coord].src, nir_vector_insert_imm(b, xyz, x, 0));
+#undef APPLE9_INIT_FETCH_CLIP
+   if (changed)
+      nir_src_rewrite(&tex->src[coord].src, nir_vector_insert_imm(b, xyz, x, 0));
    tex->backend_flags |= AGX_APPLE9_TEXTURE_FETCH_BOUNDED;
-   return true;
+   return changed;
 }
 
 static bool

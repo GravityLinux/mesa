@@ -454,6 +454,10 @@ bool agx_nir_lower_apple9_texture_offsets(nir_shader *nir, const char **reason);
  * includes the sampler's LOD bias: the per-draw sampler bias must not be
  * applied again. */
 #define AGX_APPLE9_TEXTURE_BIASED_LEVEL (1 << 13)
+/* Vulkan descriptor lowering proved the bound sampler's unnormalizedCoordinates
+ * statically (immutable sampler), avoiding runtime PIXEL_COORDS normalization. */
+#define AGX_APPLE9_TEXTURE_NORMALIZED_SAMPLER (1 << 14)
+#define AGX_APPLE9_TEXTURE_UNNORMALIZED_SAMPLER (1 << 15)
 
 struct agx_apple9_fs_epilog_key {
    struct agx_apple9_fs_epilog_iface iface;

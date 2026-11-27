@@ -185,9 +185,12 @@ normalize_runtime_coordinates(nir_builder *b, nir_tex_instr *tex,
     * The frontend has already expanded 1D to 2D with unit height, and may
     * have rewritten 2D as layer 0 of a one-layer array. Vulkan also forbids
     * them with ImplicitLod, Dref and Proj sampling and with any bias or
-    * offset (VUID-vkCmdDraw-None-02703/02704), so those samples never take
-    * pixel coordinates. */
-   if (tex->sampler_dim != GLSL_SAMPLER_DIM_2D ||
+    * offset (VUID-vkCmdDraw-None-02703/02704/08610), whereas offset-free
+    * OpImageGather (tg4) is valid and still needs normalization unless the
+    * sampler is statically known to be normalized or the shader is internal. */
+   if (b->shader->info.internal ||
+       (tex->backend_flags & AGX_APPLE9_TEXTURE_NORMALIZED_SAMPLER) ||
+       tex->sampler_dim != GLSL_SAMPLER_DIM_2D ||
        (tex->is_array && !(tex->backend_flags & AGX_TEXTURE_FLAG_ARRAYED_2D)) ||
        nir_tex_instr_is_query(tex) || tex->op == nir_texop_txf ||
        tex->op == nir_texop_tex || tex->op == nir_texop_txb ||
@@ -200,18 +203,33 @@ normalize_runtime_coordinates(nir_builder *b, nir_tex_instr *tex,
    if (src < 0 || tex->texture_index >= 32 || tex->sampler_index >= 32)
       return false;
    b->cursor = nir_before_instr(&tex->instr);
-   nir_def *pixel =
-      agx_apple9_sampler_field(b, tex, AGX_APPLE9_SAMP_PIXEL_COORDS);
+   const bool known_unnorm =
+      (tex->backend_flags & AGX_APPLE9_TEXTURE_UNNORMALIZED_SAMPLER) != 0;
+   nir_def *is_pixel =
+      known_unnorm
+         ? NULL
+         : nir_ine_imm(b,
+                       agx_apple9_sampler_field(b, tex,
+                                                AGX_APPLE9_SAMP_PIXEL_COORDS),
+                       0);
+   nir_def *one = known_unnorm ? NULL : nir_imm_float(b, 1.0f);
    nir_def *coord = tex->src[src].src.ssa;
-   nir_def *normalized[NIR_MAX_VEC_COMPONENTS];
-   for (unsigned c = 0; c < coord->num_components; ++c)
-      normalized[c] = c < 2 ? nir_fdiv(b, nir_channel(b, coord, c),
-                                       nir_u2f32(b, agx_apple9_texture_info(b, tex, c)))
-                            : nir_channel(b, coord, c);
-   nir_src_rewrite(
-      &tex->src[src].src,
-      nir_bcsel(b, nir_ine_imm(b, pixel, 0),
-                nir_vec(b, normalized, coord->num_components), coord));
+   nir_def *scaled[NIR_MAX_VEC_COMPONENTS];
+   for (unsigned c = 0; c < coord->num_components; ++c) {
+      if (c < 2) {
+         /* Keep the per-axis scale factor (pixel_coords ? 1/size : 1.0)
+          * uniform so preamble extraction hoists both frcp and the select out
+          * of the main program, leaving only a compact FMUL per axis. */
+         nir_def *inv =
+            nir_frcp(b, nir_u2f32(b, agx_apple9_texture_info(b, tex, c)));
+         nir_def *scale = known_unnorm ? inv : nir_bcsel(b, is_pixel, inv, one);
+         scaled[c] = nir_fmul(b, nir_channel(b, coord, c), scale);
+      } else {
+         scaled[c] = nir_channel(b, coord, c);
+      }
+   }
+   nir_src_rewrite(&tex->src[src].src,
+                   nir_vec(b, scaled, coord->num_components));
    return true;
 }
 

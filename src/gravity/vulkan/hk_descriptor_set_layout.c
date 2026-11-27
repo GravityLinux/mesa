@@ -378,6 +378,9 @@ hk_CreateDescriptorSetLayout(VkDevice device,
             if (sampler != NULL) {
                BLAKE3_UPDATE_VALUE(sampler->lod_bias_fp16);
                BLAKE3_UPDATE_VALUE(sampler->txl_nudge_fp16);
+               uint8_t pixel_coords =
+                  sampler->planes[0].apple9.runtime_sampler[AGX_APPLE9_SAMP_PIXEL_COORDS] != 0;
+               BLAKE3_UPDATE_VALUE(pixel_coords);
                if (sampler->vk.ycbcr_conversion != NULL)
                   BLAKE3_UPDATE_VALUE(sampler->vk.ycbcr_conversion->state);
             }

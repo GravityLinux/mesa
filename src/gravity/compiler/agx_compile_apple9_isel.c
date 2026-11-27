@@ -708,6 +708,19 @@ apple9_lower_bool_scalar(struct apple9_dag_lower *lower, nir_scalar scalar)
        */
       return apple9_dag_imm(lower, nir_scalar_as_uint(scalar) != 0);
    } else if (nir_def_instr_type(scalar.def) == nir_instr_type_intrinsic &&
+              nir_def_as_intrinsic(scalar.def)->intrinsic ==
+                 nir_intrinsic_load_preamble) {
+      nir_intrinsic_instr *intr = nir_def_as_intrinsic(scalar.def);
+      unsigned word = nir_intrinsic_base(intr) + scalar.comp;
+      if (scalar.def->bit_size != 1 ||
+          word >= AGX_APPLE9_UNIFORM_COUNT - lower->preamble_base)
+         return AGX_APPLE9_VREG_INVALID;
+      /* Rematerialize 0/1 preamble Booleans at each use so uniform compares
+       * fold into SELECT/predicate operands without pinning a GPR. */
+      return apple9_dag_emit(lower, AGX_APPLE9_VIR_IOR_UNIFORM,
+         AGX_APPLE9_ENC_UNIFORM_MOVE, NULL, 0,
+         lower->preamble_base + word);
+   } else if (nir_def_instr_type(scalar.def) == nir_instr_type_intrinsic &&
               (nir_def_as_intrinsic(scalar.def)->intrinsic == nir_intrinsic_load_front_face ||
                nir_def_as_intrinsic(scalar.def)->intrinsic == nir_intrinsic_load_back_face_agx) &&
               lower->nir->info.stage == MESA_SHADER_FRAGMENT) {
@@ -844,6 +857,82 @@ apple9_lower_bool_scalar(struct apple9_dag_lower *lower, nir_scalar scalar)
    if (value != AGX_APPLE9_VREG_INVALID)
       lower->ssa_to_vreg[key] = value;
    return value;
+}
+
+static bool
+apple9_bool_has_compare(const struct apple9_dag_lower *lower, nir_scalar s,
+                        unsigned depth)
+{
+   s = apple9_chase_trivial(s);
+   while (nir_def_instr_type(s.def) == nir_instr_type_alu &&
+          nir_scalar_alu_op(s) == nir_op_inot)
+      s = apple9_chase_trivial(nir_scalar_chase_alu_src(s, 0));
+   if (nir_def_instr_type(s.def) != nir_instr_type_alu)
+      return false;
+   const nir_op op = nir_scalar_alu_op(s);
+   struct apple9_compare cmp;
+   if (apple9_normalize_compare(op, &cmp))
+      return true;
+   if ((op == nir_op_iand || op == nir_op_ior) && depth < 4 &&
+       nir_def_instr(s.def)->block == lower->active_nir_block) {
+      return apple9_bool_has_compare(lower, nir_scalar_chase_alu_src(s, 0),
+                                     depth + 1) ||
+             apple9_bool_has_compare(lower, nir_scalar_chase_alu_src(s, 1),
+                                     depth + 1);
+   }
+   return false;
+}
+
+/* Lower bcsel(predicate, if_true, if_false) directly into chained SELECTs
+ * without materializing intermediate 0/1 booleans for single-use block-local
+ * iand/ior comparison trees:
+ *   bcsel(a & b, T, F) = bcsel(a, bcsel(b, T, F), F)
+ *   bcsel(a | b, T, F) = bcsel(a, T, bcsel(b, T, F))
+ */
+static uint32_t
+apple9_emit_dag_bcsel_pred(struct apple9_dag_lower *lower, nir_scalar predicate,
+                           uint32_t if_true, uint32_t if_false, unsigned depth)
+{
+   predicate = apple9_chase_trivial(predicate);
+   while (nir_def_instr_type(predicate.def) == nir_instr_type_alu &&
+          nir_scalar_alu_op(predicate) == nir_op_inot) {
+      uint32_t temporary = if_true;
+      if_true = if_false;
+      if_false = temporary;
+      predicate = apple9_chase_trivial(nir_scalar_chase_alu_src(predicate, 0));
+   }
+   struct apple9_compare compare;
+   if (nir_def_instr_type(predicate.def) == nir_instr_type_alu) {
+      const nir_op pred_op = nir_scalar_alu_op(predicate);
+      if (apple9_normalize_compare(pred_op, &compare))
+         return apple9_emit_dag_select(lower, predicate, if_true, if_false);
+      const unsigned pred_key =
+         predicate.def->index * APPLE9_SSA_COMPONENTS + predicate.comp;
+      if ((pred_op == nir_op_iand || pred_op == nir_op_ior) && depth < 4 &&
+          nir_def_instr(predicate.def)->block == lower->active_nir_block &&
+          list_is_singular(&predicate.def->uses) &&
+          (pred_key >= lower->ssa_map_count ||
+           lower->ssa_to_vreg[pred_key] == AGX_APPLE9_VREG_INVALID)) {
+         nir_scalar s0 = nir_scalar_chase_alu_src(predicate, 0);
+         nir_scalar s1 = nir_scalar_chase_alu_src(predicate, 1);
+         if (apple9_bool_has_compare(lower, s0, depth + 1) ||
+             apple9_bool_has_compare(lower, s1, depth + 1)) {
+            uint32_t mid = apple9_emit_dag_bcsel_pred(lower, s1, if_true,
+                                                      if_false, depth + 1);
+            if (mid == AGX_APPLE9_VREG_INVALID)
+               return mid;
+            return pred_op == nir_op_iand
+               ? apple9_emit_dag_bcsel_pred(lower, s0, mid, if_false, depth + 1)
+               : apple9_emit_dag_bcsel_pred(lower, s0, if_true, mid, depth + 1);
+         }
+      }
+   }
+   uint32_t condition = apple9_lower_bool_scalar(lower, predicate);
+   uint32_t zero = apple9_dag_zero(lower);
+   if (condition == AGX_APPLE9_VREG_INVALID || zero == AGX_APPLE9_VREG_INVALID)
+      return AGX_APPLE9_VREG_INVALID;
+   return apple9_emit_dag_select_raw(lower, zero, condition, if_true, if_false,
+                                     AGX_APPLE9_SELECT_ULT);
 }
 
 static uint32_t
@@ -2795,34 +2884,13 @@ apple9_lower_dag_scalar(struct apple9_dag_lower *lower, nir_scalar scalar)
             }
             uint32_t if_true = apple9_lower_dag_source(lower, scalar, 1);
             uint32_t if_false = apple9_lower_dag_source(lower, scalar, 2);
-            nir_scalar predicate =
-               apple9_chase_trivial(nir_scalar_chase_alu_src(scalar, 0));
-            while (nir_def_instr_type(predicate.def) == nir_instr_type_alu &&
-                   nir_scalar_alu_op(predicate) == nir_op_inot) {
-               uint32_t temporary = if_true;
-               if_true = if_false;
-               if_false = temporary;
-               predicate = apple9_chase_trivial(
-                  nir_scalar_chase_alu_src(predicate, 0));
-            }
-            struct apple9_compare compare;
             if (if_true == AGX_APPLE9_VREG_INVALID ||
                 if_false == AGX_APPLE9_VREG_INVALID) {
                value = AGX_APPLE9_VREG_INVALID;
-            } else if (nir_def_instr_type(predicate.def) == nir_instr_type_alu &&
-                       apple9_normalize_compare(nir_scalar_alu_op(predicate),
-                                                &compare)) {
-               /* SELECT compares its operands directly. Materialize a
-                * boolean only for users that actually need its value. */
-               value = apple9_emit_dag_select(lower, predicate, if_true, if_false);
             } else {
-               uint32_t condition = apple9_lower_bool_scalar(lower, predicate);
-               uint32_t zero = apple9_dag_zero(lower);
-               if (condition != AGX_APPLE9_VREG_INVALID &&
-                   zero != AGX_APPLE9_VREG_INVALID)
-                  value = apple9_emit_dag_select_raw(
-                     lower, zero, condition, if_true, if_false,
-                     AGX_APPLE9_SELECT_ULT);
+               value = apple9_emit_dag_bcsel_pred(
+                  lower, nir_scalar_chase_alu_src(scalar, 0),
+                  if_true, if_false, 0);
             }
          } else if (op == nir_op_b2i8 || op == nir_op_b2i16 || op == nir_op_b2i32) {
             /* Canonical zero/one fits every integer destination width. */
@@ -3298,7 +3366,6 @@ apple9_lower_dag_scalar(struct apple9_dag_lower *lower, nir_scalar scalar)
       lower->ssa_to_vreg[key] = value;
    return value;
 }
-
 
 static bool
 apple9_lower_buffer_store_operands(struct apple9_dag_lower *lower,
@@ -4672,12 +4739,15 @@ apple9_emit_block(struct apple9_dag_lower *lower, struct util_dynarray *stores,
          if (intr->intrinsic == nir_intrinsic_store_preamble) {
             nir_def *def = intr->src[0].ssa;
             unsigned base = nir_intrinsic_base(intr);
-            if (def->bit_size != 32 ||
+            if ((def->bit_size != 32 &&
+                 !(def->bit_size == 1 && def->num_components == 1)) ||
                 base + def->num_components >
                    AGX_APPLE9_UNIFORM_COUNT - lower->preamble_base)
                return false;
             for (unsigned c = 0; c < def->num_components; ++c) {
-               uint32_t value = apple9_lower_dag_scalar(lower, nir_get_scalar(def, c));
+               uint32_t value = def->bit_size == 1
+                  ? apple9_lower_bool_scalar(lower, nir_get_scalar(def, c))
+                  : apple9_lower_dag_scalar(lower, nir_get_scalar(def, c));
                if (value == AGX_APPLE9_VREG_INVALID ||
                    !agx_apple9_vir_emit_side_effect(&lower->program,
                       AGX_APPLE9_VIR_STORE_UNIFORM, AGX_APPLE9_ENC_STORE_UNIFORM,
@@ -4711,7 +4781,10 @@ apple9_emit_block(struct apple9_dag_lower *lower, struct util_dynarray *stores,
       }
 
       nir_def *def = nir_instr_def(instr);
-      if (def && def->bit_size == 1 && instr->type != nir_instr_type_load_const) {
+      if (def && def->bit_size == 1 && instr->type != nir_instr_type_load_const &&
+          !(instr->type == nir_instr_type_intrinsic &&
+            nir_instr_as_intrinsic(instr)->intrinsic ==
+               nir_intrinsic_load_preamble)) {
          /* A Boolean consumed in another block must be computed while its
           * defining execution mask is still active. In particular, deferring
           * a loop-carried value to the back edge skips its computation for
