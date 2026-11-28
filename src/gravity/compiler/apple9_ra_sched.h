@@ -74,8 +74,6 @@ struct apple9_ra_operand_group {
 };
 
 /* Shared VIR RA classification, operand-group, and latency helpers. */
-bool apple9_ra_async(const struct agx_apple9_vir_instr *ins);
-bool apple9_ra_reads_sources_at_issue(const struct agx_apple9_vir_instr *ins);
 unsigned apple9_ra_source_width(const struct agx_apple9_vir_instr *ins,
                                 unsigned source);
 struct apple9_ra_operand_group

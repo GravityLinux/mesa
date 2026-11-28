@@ -535,6 +535,14 @@ enum agx_apple9_vir_prop {
    AGX_APPLE9_VIR_PROP_REQUIRES_PRIOR_COMPLETION = 1u << 14,
    AGX_APPLE9_VIR_PROP_SPLIT_RESULT              = 1u << 15,
    AGX_APPLE9_VIR_PROP_INT_IMMEDIATE             = 1u << 16,
+   AGX_APPLE9_VIR_PROP_ASYNC_PRODUCER            = 1u << 17,
+   AGX_APPLE9_VIR_PROP_MULTI_COMP_DEST           = 1u << 18,
+   AGX_APPLE9_VIR_PROP_READS_SOURCES_AT_ISSUE    = 1u << 19,
+   AGX_APPLE9_VIR_PROP_SHARES_SLOT               = 1u << 20,
+   AGX_APPLE9_VIR_PROP_REUSE_KILLED_MULTI        = 1u << 21,
+   AGX_APPLE9_VIR_PROP_MASKED_WRITEBACK          = 1u << 22,
+   AGX_APPLE9_VIR_PROP_AFTER_LOGICAL_END         = 1u << 23,
+   AGX_APPLE9_VIR_PROP_LOOP_CONTROL              = 1u << 24,
 };
 
 #define AGX_APPLE9_VIR_ARITY_VARIABLE 0xffu
@@ -1281,24 +1289,9 @@ agx_apple9_instr_requires_prior_completion(
 static inline bool
 agx_apple9_vir_after_logical_end(const struct agx_apple9_vir_instr *ins)
 {
-   if (!ins || ins->local_control)
-      return false;
-   switch (ins->op) {
-   case AGX_APPLE9_VIR_EXEC_MASK_PUSH:
-   case AGX_APPLE9_VIR_EXEC_MASK_ELSE:
-   case AGX_APPLE9_VIR_EXEC_MASK_POP:
-   case AGX_APPLE9_VIR_LOOP_MASK_PUSH:
-   case AGX_APPLE9_VIR_LOOP_MASK_UPDATE:
-   case AGX_APPLE9_VIR_LOOP_MASK_POP:
-   case AGX_APPLE9_VIR_JMP_EXEC_ANY:
-   case AGX_APPLE9_VIR_JMP_EXEC_NONE:
-   case AGX_APPLE9_VIR_BREAK_MASK_UNWIND:
-   case AGX_APPLE9_VIR_ABI_RETURN:
-   case AGX_APPLE9_VIR_HALT:
-      return true;
-   default:
-      return false;
-   }
+   return ins && !ins->local_control &&
+          agx_apple9_vir_opcode_has_prop((enum agx_apple9_vir_opcode)ins->op,
+                                         AGX_APPLE9_VIR_PROP_AFTER_LOGICAL_END);
 }
 
 static inline uint8_t
@@ -1309,6 +1302,26 @@ agx_apple9_instr_fixed_producer_slot(const struct agx_apple9_vir_instr *ins)
    const struct agx_apple9_vir_opcode_info *info =
       agx_apple9_vir_opcode_info((enum agx_apple9_vir_opcode)ins->op);
    return info ? info->fixed_producer_slot : 0;
+}
+
+static inline bool
+agx_apple9_instr_is_async_producer(const struct agx_apple9_vir_instr *ins)
+{
+   if (a9_dst_is_pub(ins->dst) || agx_apple9_instr_fixed_producer_slot(ins) != 0)
+      return true;
+   if (ins->op == AGX_APPLE9_VIR_DEVICE_ATOMIC)
+      return !ins->u.mem.atomic_discard;
+   return agx_apple9_vir_opcode_has_prop((enum agx_apple9_vir_opcode)ins->op,
+                                         AGX_APPLE9_VIR_PROP_ASYNC_PRODUCER);
+}
+
+static inline bool
+agx_apple9_instr_reads_sources_at_issue(const struct agx_apple9_vir_instr *ins)
+{
+   return a9_dst_is_pub(ins->dst) ||
+          agx_apple9_vir_opcode_has_prop(
+             (enum agx_apple9_vir_opcode)ins->op,
+             AGX_APPLE9_VIR_PROP_READS_SOURCES_AT_ISSUE);
 }
 
 static inline bool

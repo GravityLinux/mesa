@@ -2914,7 +2914,7 @@ a9_assign_block(struct a9_ra_ctx *rctx, struct agx_apple9_block *block)
                any_dead = true;
             }
          }
-         if (any_dead && apple9_ra_async(ins)) {
+         if (any_dead && agx_apple9_instr_is_async_producer(ins)) {
             unsigned slot = rctx->async_next++ % ARRAY_SIZE(rctx->async_pending);
             rctx->async_pending[slot].live[0] = live_mask[0];
             rctx->async_pending[slot].live[1] = live_mask[1];
@@ -3072,7 +3072,7 @@ a9_calc_async_dead_gprs(const struct agx_apple9_vir_program *program,
          }
          if (!a9_dst_is_ssa(ins->dst) || ins->dst.comps <= 1 ||
              apple9_ra_value_is_mem(spill, ins->dst.value) ||
-             !apple9_ra_async(ins))
+             !agx_apple9_instr_is_async_producer(ins))
             continue;
 
          unsigned dead = 0;

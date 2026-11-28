@@ -116,10 +116,19 @@ P_HALF = "AGX_APPLE9_VIR_PROP_HALF_OP"
 P_PRIOR = "AGX_APPLE9_VIR_PROP_REQUIRES_PRIOR_COMPLETION"
 P_SPLIT = "AGX_APPLE9_VIR_PROP_SPLIT_RESULT"
 P_INT_IMM = "AGX_APPLE9_VIR_PROP_INT_IMMEDIATE"
+P_ASYNC = "AGX_APPLE9_VIR_PROP_ASYNC_PRODUCER"
+P_MULTI_DEST = "AGX_APPLE9_VIR_PROP_MULTI_COMP_DEST"
+P_READ_AT_ISSUE = "AGX_APPLE9_VIR_PROP_READS_SOURCES_AT_ISSUE"
+P_SHARES_SLOT = "AGX_APPLE9_VIR_PROP_SHARES_SLOT"
+P_REUSE_KILLED_MULTI = "AGX_APPLE9_VIR_PROP_REUSE_KILLED_MULTI"
+P_MASKED_WB = "AGX_APPLE9_VIR_PROP_MASKED_WRITEBACK"
+P_AFTER_END = "AGX_APPLE9_VIR_PROP_AFTER_LOGICAL_END"
+P_LOOP_CTRL = "AGX_APPLE9_VIR_PROP_LOOP_CONTROL"
 VALID_PROPS = {
     P_PURE, P_PURE_MULTI, P_SAT, P_SPEC_U, P_OPT_BAR, P_CTRL, P_COMM,
     P_IADD_SAT, P_OPT_U, P_DUAL_U, P_FP16_HALF, P_INT_HALF, P_NO_DEST, P_HALF,
-    P_PRIOR, P_SPLIT, P_INT_IMM,
+    P_PRIOR, P_SPLIT, P_INT_IMM, P_ASYNC, P_MULTI_DEST, P_READ_AT_ISSUE,
+    P_SHARES_SLOT, P_REUSE_KILLED_MULTI, P_MASKED_WB, P_AFTER_END, P_LOOP_CTRL,
 }
 
 ARITY_VAR = 0xFF
@@ -289,12 +298,16 @@ def _minmax(name: str, select: int, *, half: bool = False,
 # Ordered identically to `enum agx_apple9_vir_opcode` in agx_apple9_ir.h.
 VIR_OPCODES: tuple[VirOpcode, ...] = (
     vir("IMM", K_CUSTOM, arity=0, props=P_PURE),
-    vir("GET_SR", K_CUSTOM, arity=0),
-    vir("DEVICE_LOAD", K_CUSTOM, dep=DEP_MASK_12_17),
-    vir("PUBLICATION_TUPLE", K_CUSTOM),
-    vir("TEXTURE_SAMPLE", K_CUSTOM, dep=DEP_IDX_39_41),
-    vir("IMAGE_STORE", K_CUSTOM, dep=DEP_MASK_12_17, props=P_NO_DEST),
-    vir("BLOCK_IMAGE_STORE", K_CUSTOM, dep=DEP_MASK_12_17, props=P_NO_DEST),
+    vir("GET_SR", K_CUSTOM, arity=0, props=(P_ASYNC, P_SHARES_SLOT)),
+    vir("DEVICE_LOAD", K_CUSTOM, dep=DEP_MASK_12_17,
+        props=(P_ASYNC, P_MULTI_DEST, P_READ_AT_ISSUE, P_SHARES_SLOT,
+               P_REUSE_KILLED_MULTI, P_MASKED_WB)),
+    vir("PUBLICATION_TUPLE", K_CUSTOM, props=P_MULTI_DEST),
+    vir("TEXTURE_SAMPLE", K_CUSTOM, dep=DEP_IDX_39_41,
+        props=(P_ASYNC, P_MULTI_DEST, P_SHARES_SLOT, P_MASKED_WB)),
+    vir("IMAGE_STORE", K_CUSTOM, dep=DEP_MASK_12_17, props=(P_NO_DEST, P_ASYNC)),
+    vir("BLOCK_IMAGE_STORE", K_CUSTOM, dep=DEP_MASK_12_17,
+        props=(P_NO_DEST, P_ASYNC, P_SHARES_SLOT)),
 
     # Bit-unary family.
     vir("BIT_COUNT", K_FAMILY, fam=FAM_BIT_UNARY, dep=DEP_MASK_12_17, arity=1,
@@ -336,7 +349,7 @@ VIR_OPCODES: tuple[VirOpcode, ...] = (
     vir("PACK_FORMAT", K_CUSTOM, dep=DEP_MASK_12_17, props=P_PURE),
     vir("UNPACK_HALF", K_CUSTOM, dep=DEP_IDX_45_47, arity=1, props=P_PURE),
     vir("UNPACK_NORM", K_CUSTOM, dep=DEP_MASK_12_17, arity=1,
-        props=(P_PURE, P_PURE_MULTI)),
+        props=(P_PURE, P_PURE_MULTI, P_MULTI_DEST, P_REUSE_KILLED_MULTI)),
 
     # Integer ALU, logic, uniforms, shifts, extr, minmax.
     vir("IADD", K_FAMILY, fam=FAM_IADD, dep=DEP_MASK_12_17, arity=2,
@@ -350,7 +363,8 @@ VIR_OPCODES: tuple[VirOpcode, ...] = (
         props=(P_PURE, P_COMM, P_OPT_U, P_DUAL_U, P_INT_HALF, P_INT_IMM)),
     vir("IMUL_WIDE", K_CUSTOM, dep=DEP_MASK_12_17, arity=2,
         u_mask=0x3, i_mask=0x2,
-        props=(P_PURE, P_PURE_MULTI, P_COMM, P_OPT_U, P_DUAL_U, P_INT_IMM)),
+        props=(P_PURE, P_PURE_MULTI, P_COMM, P_OPT_U, P_DUAL_U, P_INT_IMM,
+               P_MULTI_DEST, P_REUSE_KILLED_MULTI)),
     vir("IAND", K_FAMILY, fam=FAM_LOGIC, dep=DEP_MASK_45_61, arity=2, u_mask=0x3, i_mask=0x2,
         props=(P_PURE, P_COMM, P_OPT_U, P_INT_IMM)),
     vir("IANDN", K_FAMILY, fam=FAM_LOGIC, dep=DEP_MASK_45_61, arity=2, u_mask=0x3, i_mask=0x2,
@@ -420,7 +434,8 @@ VIR_OPCODES: tuple[VirOpcode, ...] = (
     vir("FMA", K_CUSTOM, dep=DEP_IDX_61_63, arity=3, u_mask=0x7, i_mask=0x6,
         half=0x7, half_hi=0x7, wfimm=0x4,
         props=(P_PURE, P_SAT, P_COMM, P_OPT_U, P_DUAL_U, P_FP16_HALF)),
-    vir("CUBE", K_CUSTOM, dep=DEP_MASK_12_17, arity=3),
+    vir("CUBE", K_CUSTOM, dep=DEP_MASK_12_17, arity=3,
+        props=(P_MULTI_DEST, P_REUSE_KILLED_MULTI)),
     _fspec("FRCP", half=False, family=1, precision=0x48, rounding=0x20,
            reciprocal=True, sat=True),
     _fspec("FRSQ", half=False, family=1, function=1, sat=True, spec_u=True),
@@ -447,39 +462,41 @@ VIR_OPCODES: tuple[VirOpcode, ...] = (
     vir("PREDICATE_COMPARE", K_CUSTOM, dep=DEP_IDX_45_47, arity=2, u_mask=0x3, i_mask=0x2,
         props=(P_CTRL, P_OPT_U, P_DUAL_U, P_NO_DEST)),
     vir("EXEC_MASK_PUSH", K_FIXED, dep=DEP_MASK_12_17, arity=0,
-        props=(P_OPT_BAR, P_CTRL, P_NO_DEST)),
+        props=(P_OPT_BAR, P_CTRL, P_NO_DEST, P_AFTER_END)),
     _fixed_bytes("EXEC_MASK_ELSE", (0x0F, 0x04, 0x04, 0x19), dep=DEP_MASK_12_17,
-                 props=(P_OPT_BAR, P_CTRL, P_NO_DEST)),
+                 props=(P_OPT_BAR, P_CTRL, P_NO_DEST, P_AFTER_END)),
     _fixed_bytes("EXEC_MASK_POP", (0x0F, 0x06, 0x04, 0x01, 0x00, 0x00), dep=DEP_MASK_12_17,
-                 props=(P_OPT_BAR, P_CTRL, P_NO_DEST)),
+                 props=(P_OPT_BAR, P_CTRL, P_NO_DEST, P_AFTER_END)),
     _fixed_bytes("LOOP_MASK_PUSH", (0x0F, 0x05, 0x54, 0x1A), dep=DEP_MASK_12_17,
-                 props=(P_OPT_BAR, P_CTRL, P_NO_DEST)),
+                 props=(P_OPT_BAR, P_CTRL, P_NO_DEST, P_AFTER_END, P_LOOP_CTRL)),
     vir("LOOP_MASK_UPDATE", K_FIXED, dep=DEP_MASK_12_17, arity=0,
-        props=(P_OPT_BAR, P_CTRL, P_NO_DEST)),
+        props=(P_OPT_BAR, P_CTRL, P_NO_DEST, P_AFTER_END, P_LOOP_CTRL)),
     _fixed_bytes("LOOP_MASK_POP", (0x0F, 0x06, 0x04, 0x02, 0x00, 0x00), dep=DEP_MASK_12_17,
-                 props=(P_OPT_BAR, P_CTRL, P_NO_DEST)),
-    vir("JMP_EXEC_ANY", K_FIXED, dep=DEP_MASK_12_17, arity=0, props=(P_CTRL, P_NO_DEST)),
-    vir("JMP_EXEC_NONE", K_FIXED, dep=DEP_MASK_12_17, arity=0, props=(P_CTRL, P_NO_DEST)),
+                 props=(P_OPT_BAR, P_CTRL, P_NO_DEST, P_AFTER_END, P_LOOP_CTRL)),
+    vir("JMP_EXEC_ANY", K_FIXED, dep=DEP_MASK_12_17, arity=0,
+        props=(P_CTRL, P_NO_DEST, P_AFTER_END, P_LOOP_CTRL)),
+    vir("JMP_EXEC_NONE", K_FIXED, dep=DEP_MASK_12_17, arity=0,
+        props=(P_CTRL, P_NO_DEST, P_AFTER_END)),
     vir("BREAK_MASK_UNWIND", K_FIXED, dep=DEP_MASK_12_17, arity=0,
-        props=(P_OPT_BAR, P_CTRL, P_NO_DEST)),
+        props=(P_OPT_BAR, P_CTRL, P_NO_DEST, P_AFTER_END, P_LOOP_CTRL)),
 
     # Fragment interpolation, exports, and tilebuffer ops.
     vir("INTERPOLATION_POSITION", K_FIXED, dep=DEP_MASK_12_17, arity=1,
         half=0x1, half_hi=0x1, clob=0x1),
     vir("ITER", K_CUSTOM),
-    vir("ITER_FLAT", K_FIXED, arity=0),
+    vir("ITER_FLAT", K_FIXED, arity=0, props=(P_ASYNC, P_MULTI_DEST, P_SHARES_SLOT)),
     vir("VARY_STORE", K_FIXED, dep=DEP_MASK_12_17, arity=1, props=P_NO_DEST),
     vir("COVERAGE", K_FIXED, dep=DEP_MASK_12_17, arity=1, props=P_NO_DEST),
     vir("DEPTH_STORE", K_FIXED, dep=DEP_MASK_12_17, arity=2, props=P_NO_DEST),
     vir("TILE_ACCESS", K_FIXED, arity=0,
         exempt=(EXEMPT_PUB, EXEMPT_MEM, EXEMPT_TEX), props=(P_NO_DEST, P_PRIOR)),
-    vir("TILE_LOAD", K_CUSTOM, dep=DEP_MASK_12_17),
+    vir("TILE_LOAD", K_CUSTOM, dep=DEP_MASK_12_17, props=P_ASYNC),
     vir("TILE_STORE", K_CUSTOM, dep=DEP_MASK_12_17, props=P_NO_DEST),
     vir("TILE_FENCE", K_FIXED, dep=DEP_MASK_12_17, arity=0, props=(P_NO_DEST, P_PRIOR)),
 
     # Device stores & atomics.
     vir("DEVICE_STORE", K_CUSTOM, dep=DEP_MASK_12_17, props=P_NO_DEST),
-    vir("DEVICE_ATOMIC", K_CUSTOM, dep=DEP_MASK_12_17),
+    vir("DEVICE_ATOMIC", K_CUSTOM, dep=DEP_MASK_12_17, props=P_READ_AT_ISSUE),
     vir("DEVICE_ATOMIC_RESULT", K_FIXED, arity=1, props=P_NO_DEST),
 
     # Subgroup ops & MMA.
@@ -487,7 +504,7 @@ VIR_OPCODES: tuple[VirOpcode, ...] = (
     vir("SUBGROUP_REDUCE", K_CUSTOM, dep=DEP_MASK_12_17, arity=1),
     vir("SUBGROUP_SHUFFLE", K_CUSTOM, dep=DEP_MASK_12_17, arity=2, i_mask=0x2),
     vir("SUBGROUP_ROTATE", K_CUSTOM, dep=DEP_MASK_12_17, arity=3, i_mask=0x4),
-    vir("MMA", K_CUSTOM, dep=DEP_MASK_12_17),
+    vir("MMA", K_CUSTOM, dep=DEP_MASK_12_17, props=P_MULTI_DEST),
 
     # Barriers, fences, halt, shared/private/spill memory, wait.
     vir("WORKGROUP_BARRIER", K_FIXED, dep=DEP_MASK_12_17, arity=0,
@@ -495,20 +512,26 @@ VIR_OPCODES: tuple[VirOpcode, ...] = (
     vir("DEVICE_FENCE", K_CUSTOM, dep=DEP_MASK_12_17, arity=0,
         exempt=EXEMPT_MEM, props=(P_CTRL, P_NO_DEST, P_PRIOR)),
     _fixed_bytes("HALT", (0x0E, 0x00, 0x00, 0x00),
-                 props=(P_CTRL, P_NO_DEST, P_PRIOR)),
-    vir("SHARED_LOAD", K_CUSTOM, dep=DEP_MASK_12_17, arity=1),
-    vir("SHARED_ATOMIC", K_CUSTOM, dep=DEP_MASK_12_17),
+                 props=(P_CTRL, P_NO_DEST, P_PRIOR, P_AFTER_END)),
+    vir("SHARED_LOAD", K_CUSTOM, dep=DEP_MASK_12_17, arity=1,
+        props=(P_ASYNC, P_MULTI_DEST, P_READ_AT_ISSUE, P_SHARES_SLOT, P_MASKED_WB)),
+    vir("SHARED_ATOMIC", K_CUSTOM, dep=DEP_MASK_12_17,
+        props=(P_ASYNC, P_READ_AT_ISSUE, P_SHARES_SLOT)),
     vir("SHARED_STORE", K_CUSTOM, dep=DEP_MASK_12_17, props=P_NO_DEST),
     vir("LOCAL_STORE", K_CUSTOM, dep=DEP_MASK_12_17, props=P_NO_DEST),
-    vir("PRIVATE_LOAD", K_CUSTOM, dep=DEP_MASK_12_17, arity=1),
+    vir("PRIVATE_LOAD", K_CUSTOM, dep=DEP_MASK_12_17, arity=1,
+        props=(P_ASYNC, P_MULTI_DEST, P_READ_AT_ISSUE, P_SHARES_SLOT)),
     vir("PRIVATE_STORE", K_CUSTOM, dep=DEP_MASK_12_17, props=P_NO_DEST),
-    vir("SPILL_STORE", K_FIXED, dep=DEP_MASK_45_61, arity=1, props=P_NO_DEST),
-    vir("SPILL_LOAD", K_FIXED, dep=DEP_MASK_45_61, arity=0),
+    vir("SPILL_STORE", K_FIXED, dep=DEP_MASK_45_61, arity=1,
+        props=(P_NO_DEST, P_ASYNC, P_READ_AT_ISSUE, P_SHARES_SLOT)),
+    vir("SPILL_LOAD", K_FIXED, dep=DEP_MASK_45_61, arity=0,
+        props=(P_ASYNC, P_SHARES_SLOT, P_MASKED_WB)),
     vir("WAIT", K_FIXED, arity=0, props=(P_CTRL, P_NO_DEST)),
 
     # Native mesh, object calls, linked stage ABI.
     vir("MESH_CONTROL", K_FIXED, dep=DEP_MASK_12_17, arity=2,
-        half=0x3, half_hi=0x3, clob=0x1, fslot=1, falt=2, props=(P_CTRL, P_NO_DEST)),
+        half=0x3, half_hi=0x3, clob=0x1, fslot=1, falt=2,
+        props=(P_CTRL, P_NO_DEST, P_READ_AT_ISSUE)),
     vir("MESH_SUBMIT_SCALAR", K_FIXED, dep=DEP_MASK_12_17, arity=2,
         clob=0x3, props=(P_CTRL, P_NO_DEST, P_PRIOR)),
     vir("MESH_SUBMIT_CHANNEL", K_FIXED, dep=DEP_MASK_12_17, arity=2,
@@ -522,7 +545,7 @@ VIR_OPCODES: tuple[VirOpcode, ...] = (
     vir("OBJECT_GRID_EXPORT", K_FIXED, dep=DEP_MASK_12_17, arity=1, props=P_NO_DEST),
     vir("ENTRY_REG", K_PSEUDO, arity=0),
     _fixed_bytes("ABI_RETURN", (0x8F, 0x02, 0x54, 0x00), dep=DEP_MASK_12_17,
-                 props=(P_OPT_BAR, P_CTRL, P_NO_DEST, P_PRIOR)),
+                 props=(P_OPT_BAR, P_CTRL, P_NO_DEST, P_PRIOR, P_AFTER_END)),
     vir("PACK_NORM_PART", K_CUSTOM, dep=DEP_MASK_12_17, arity=2,
         half=0x3, half_hi=0x3, props=(P_PURE, P_FP16_HALF)),
     vir("HALF_CONV", K_CUSTOM, dep=DEP_IDX_45_47, arity=1, props=P_PURE),
@@ -530,7 +553,7 @@ VIR_OPCODES: tuple[VirOpcode, ...] = (
     vir("BFFMA_PART", K_CUSTOM, dep=DEP_MASK_61_77, arity=3,
         props=(P_PURE, P_COMM)),
     vir("ZERO_HI16", K_CUSTOM, arity=1, props=P_PURE),
-    vir("PUB_MOV", K_CUSTOM, dep=DEP_MASK_45_61, arity=1),
+    vir("PUB_MOV", K_CUSTOM, dep=DEP_MASK_45_61, arity=1, props=P_MULTI_DEST),
 )
 
 

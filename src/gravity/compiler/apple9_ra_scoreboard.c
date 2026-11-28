@@ -75,32 +75,6 @@ apple9_fixed_producer_slot(const struct agx_apple9_vir_instr *ins)
 }
 
 static bool
-apple9_async(const struct agx_apple9_vir_instr *ins)
-{
-   if (apple9_is_publication(ins) || apple9_fixed_producer_slot(ins))
-      return true;
-   switch (ins->op) {
-   case AGX_APPLE9_VIR_DEVICE_LOAD:
-   case AGX_APPLE9_VIR_PRIVATE_LOAD:
-   case AGX_APPLE9_VIR_SHARED_LOAD:
-   case AGX_APPLE9_VIR_SHARED_ATOMIC:
-   case AGX_APPLE9_VIR_TEXTURE_SAMPLE:
-   case AGX_APPLE9_VIR_TILE_LOAD:
-   case AGX_APPLE9_VIR_ITER_FLAT:
-   case AGX_APPLE9_VIR_SPILL_LOAD:
-   case AGX_APPLE9_VIR_SPILL_STORE:
-   case AGX_APPLE9_VIR_IMAGE_STORE:
-   case AGX_APPLE9_VIR_BLOCK_IMAGE_STORE:
-   case AGX_APPLE9_VIR_GET_SR:
-      return true;
-   case AGX_APPLE9_VIR_DEVICE_ATOMIC:
-      return !ins->u.mem.atomic_discard;
-   default:
-      return false;
-   }
-}
-
-static bool
 apple9_pending_active(const struct apple9_pending *p)
 {
    return p->count || p->unknown;
@@ -281,16 +255,8 @@ apple9_retire(struct agx_apple9_vir_program *program,
 static bool
 apple9_loop_control(const struct agx_apple9_vir_instr *ins)
 {
-   switch (ins->op) {
-   case AGX_APPLE9_VIR_LOOP_MASK_PUSH:
-   case AGX_APPLE9_VIR_LOOP_MASK_UPDATE:
-   case AGX_APPLE9_VIR_LOOP_MASK_POP:
-   case AGX_APPLE9_VIR_JMP_EXEC_ANY:
-   case AGX_APPLE9_VIR_BREAK_MASK_UNWIND:
-      return true;
-   default:
-      return false;
-   }
+   return agx_apple9_vir_opcode_has_prop((enum agx_apple9_vir_opcode)ins->op,
+                                         AGX_APPLE9_VIR_PROP_LOOP_CONTROL);
 }
 
 static bool
@@ -344,7 +310,7 @@ apple9_lane_hazard(const struct agx_apple9_vir_instr *ins,
        * Bindless index GPRs (A9_LOC_GPR) for image stores and texture samples
        * are read at issue, like device-load address/index GPRs. */
       for (unsigned s = 0;
-           !apple9_ra_reads_sources_at_issue(producer) && s < producer->nr_srcs;
+           !agx_apple9_instr_reads_sources_at_issue(producer) && s < producer->nr_srcs;
            ++s) {
          struct a9_src psrc = a9_src_at(producer, s);
          if (!a9_src_is_reg(psrc))
@@ -561,10 +527,8 @@ static bool
 apple9_masked_writeback(const struct agx_apple9_vir_instr *producer)
 {
    return !apple9_fixed_producer_slot(producer) &&
-          (producer->op == AGX_APPLE9_VIR_TEXTURE_SAMPLE ||
-           producer->op == AGX_APPLE9_VIR_DEVICE_LOAD ||
-           producer->op == AGX_APPLE9_VIR_SHARED_LOAD ||
-           producer->op == AGX_APPLE9_VIR_SPILL_LOAD);
+          agx_apple9_vir_opcode_has_prop((enum agx_apple9_vir_opcode)producer->op,
+                                         AGX_APPLE9_VIR_PROP_MASKED_WRITEBACK);
 }
 
 static bool
@@ -672,16 +636,8 @@ apple9_shares_slot(const struct agx_apple9_vir_instr *ins)
 {
    return !apple9_fixed_producer_slot(ins) &&
           (apple9_is_publication(ins) ||
-           ins->op == AGX_APPLE9_VIR_DEVICE_LOAD ||
-           ins->op == AGX_APPLE9_VIR_TEXTURE_SAMPLE ||
-           ins->op == AGX_APPLE9_VIR_SHARED_LOAD ||
-           ins->op == AGX_APPLE9_VIR_PRIVATE_LOAD ||
-           ins->op == AGX_APPLE9_VIR_SHARED_ATOMIC ||
-           ins->op == AGX_APPLE9_VIR_SPILL_LOAD ||
-           ins->op == AGX_APPLE9_VIR_SPILL_STORE ||
-           ins->op == AGX_APPLE9_VIR_ITER_FLAT ||
-           ins->op == AGX_APPLE9_VIR_BLOCK_IMAGE_STORE ||
-           ins->op == AGX_APPLE9_VIR_GET_SR);
+           agx_apple9_vir_opcode_has_prop((enum agx_apple9_vir_opcode)ins->op,
+                                          AGX_APPLE9_VIR_PROP_SHARES_SLOT));
 }
 
 /* The first instruction after `after` in the same block that needs the
@@ -1081,7 +1037,7 @@ agx_apple9_schedule_physical(struct agx_apple9_vir_program *program,
             }
          }
 
-         if (apple9_async(ins)) {
+         if (agx_apple9_instr_is_async_producer(ins)) {
             unsigned slot = apple9_fixed_producer_slot(ins);
             const bool share = apple9_shares_slot(ins);
             const bool for_pub = apple9_is_publication(ins);

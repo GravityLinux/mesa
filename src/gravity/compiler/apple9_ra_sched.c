@@ -393,58 +393,6 @@ apple9_ra_exec_pipe(const struct agx_apple9_vir_instr *ins)
    }
 }
 
-bool
-apple9_ra_async(const struct agx_apple9_vir_instr *ins)
-{
-   if (a9_dst_is_pub(ins->dst) || agx_apple9_instr_fixed_producer_slot(ins) != 0)
-      return true;
-   switch (ins->op) {
-   case AGX_APPLE9_VIR_DEVICE_LOAD:
-   case AGX_APPLE9_VIR_PRIVATE_LOAD:
-   case AGX_APPLE9_VIR_SHARED_LOAD:
-   case AGX_APPLE9_VIR_SHARED_ATOMIC:
-   case AGX_APPLE9_VIR_TEXTURE_SAMPLE:
-   case AGX_APPLE9_VIR_TILE_LOAD:
-   case AGX_APPLE9_VIR_ITER_FLAT:
-   case AGX_APPLE9_VIR_SPILL_LOAD:
-   case AGX_APPLE9_VIR_SPILL_STORE:
-   case AGX_APPLE9_VIR_IMAGE_STORE:
-   case AGX_APPLE9_VIR_BLOCK_IMAGE_STORE:
-   case AGX_APPLE9_VIR_GET_SR:
-      return true;
-   case AGX_APPLE9_VIR_DEVICE_ATOMIC:
-      return !ins->u.mem.atomic_discard;
-   default:
-      return false;
-   }
-}
-
-/* Memory operations read their address, index and data registers at issue.
- * Publication producers (PUB_MOV / ALU-to-pub exports) also read their GPR
- * sources at issue before asynchronously publishing to crN. Native Metal
- * overwrites a pending device load's address or index 3,744 times in 4,000
- * public pipelines without waiting. Overwriting atomic, private-load and
- * shared-load inputs right after issue passed the CTS atomic, indexing and
- * shared-memory groups. */
-bool
-apple9_ra_reads_sources_at_issue(const struct agx_apple9_vir_instr *ins)
-{
-   if (a9_dst_is_pub(ins->dst))
-      return true;
-   switch (ins->op) {
-   case AGX_APPLE9_VIR_DEVICE_LOAD:
-   case AGX_APPLE9_VIR_DEVICE_ATOMIC:
-   case AGX_APPLE9_VIR_PRIVATE_LOAD:
-   case AGX_APPLE9_VIR_SHARED_LOAD:
-   case AGX_APPLE9_VIR_SHARED_ATOMIC:
-   case AGX_APPLE9_VIR_SPILL_STORE:
-   case AGX_APPLE9_VIR_MESH_CONTROL:
-      return true;
-   default:
-      return false;
-   }
-}
-
 unsigned
 apple9_ra_source_width(const struct agx_apple9_vir_instr *ins, unsigned source)
 {
@@ -509,14 +457,12 @@ apple9_ra_dest_group(const struct agx_apple9_vir_instr *ins)
     * ops (e.g. MMA tuples) and bindless TEXTURE_SAMPLE GPR indices excluded. */
    bool multi_comp_reuse =
       comps == 1 ||
-      ins->op == AGX_APPLE9_VIR_DEVICE_LOAD ||
-      ins->op == AGX_APPLE9_VIR_IMUL_WIDE ||
-      ins->op == AGX_APPLE9_VIR_UNPACK_NORM ||
-      ins->op == AGX_APPLE9_VIR_CUBE;
+      agx_apple9_vir_opcode_has_prop((enum agx_apple9_vir_opcode)ins->op,
+                                     AGX_APPLE9_VIR_PROP_REUSE_KILLED_MULTI);
    g.reuse_killed =
       multi_comp_reuse &&
-      (!apple9_ra_async(ins) ||
-       (apple9_ra_reads_sources_at_issue(ins) &&
+      (!agx_apple9_instr_is_async_producer(ins) ||
+       (agx_apple9_instr_reads_sources_at_issue(ins) &&
         ins->op != AGX_APPLE9_VIR_DEVICE_ATOMIC)) &&
       !agx_apple9_vir_after_logical_end(ins) &&
       ins->op != AGX_APPLE9_VIR_DEVICE_ATOMIC &&

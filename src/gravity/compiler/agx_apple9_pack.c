@@ -2125,16 +2125,7 @@ agx_apple9_pack_vir_instruction(const struct agx_apple9_vir_instr *instruction,
          return false;
       }
       const bool multi_comp =
-         instruction->op == AGX_APPLE9_VIR_IMUL_WIDE ||
-         instruction->op == AGX_APPLE9_VIR_DEVICE_LOAD ||
-         instruction->op == AGX_APPLE9_VIR_PRIVATE_LOAD ||
-         instruction->op == AGX_APPLE9_VIR_SHARED_LOAD ||
-         instruction->op == AGX_APPLE9_VIR_TEXTURE_SAMPLE ||
-         instruction->op == AGX_APPLE9_VIR_ITER_FLAT ||
-         instruction->op == AGX_APPLE9_VIR_UNPACK_NORM ||
-         instruction->op == AGX_APPLE9_VIR_CUBE ||
-         instruction->op == AGX_APPLE9_VIR_PUB_MOV ||
-         instruction->op == AGX_APPLE9_VIR_MMA;
+         !!(info->props & AGX_APPLE9_VIR_PROP_MULTI_COMP_DEST);
       if (!multi_comp && comps != 1) {
          if (reason)
             *reason = "Apple9 scalar instruction must define a single register";
@@ -2149,20 +2140,7 @@ agx_apple9_pack_vir_instruction(const struct agx_apple9_vir_instr *instruction,
             instruction->producer_scoreboard_slot == info->fixed_producer_slot;
       } else {
          valid_prod_slot =
-            a9_dst_is_pub(instruction->dst) ||
-            instruction->op == AGX_APPLE9_VIR_DEVICE_LOAD ||
-            instruction->op == AGX_APPLE9_VIR_PRIVATE_LOAD ||
-            instruction->op == AGX_APPLE9_VIR_SHARED_LOAD ||
-            instruction->op == AGX_APPLE9_VIR_SHARED_ATOMIC ||
-            instruction->op == AGX_APPLE9_VIR_TEXTURE_SAMPLE ||
-            instruction->op == AGX_APPLE9_VIR_TILE_LOAD ||
-            instruction->op == AGX_APPLE9_VIR_ITER_FLAT ||
-            instruction->op == AGX_APPLE9_VIR_SPILL_LOAD ||
-            instruction->op == AGX_APPLE9_VIR_SPILL_STORE ||
-            instruction->op == AGX_APPLE9_VIR_IMAGE_STORE ||
-            instruction->op == AGX_APPLE9_VIR_BLOCK_IMAGE_STORE ||
-            instruction->op == AGX_APPLE9_VIR_GET_SR ||
-            instruction->op == AGX_APPLE9_VIR_DEVICE_ATOMIC ||
+            agx_apple9_instr_is_async_producer(instruction) ||
             instruction->op == AGX_APPLE9_VIR_DEVICE_ATOMIC_RESULT;
       }
       if (!valid_prod_slot) {
