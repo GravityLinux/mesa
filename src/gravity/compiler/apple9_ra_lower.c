@@ -638,8 +638,12 @@ apple9_ra_lower_to_physical_vir(struct agx_apple9_vir_program *program,
          /* SSA VIR_COLLECT -> parallel copy into contiguous dest tuple. */
          if (ins->op == AGX_APPLE9_VIR_COLLECT) {
             unsigned w = ins->dst.comps;
-            unsigned base = ssa_phys[ins->dst.value];
             struct apple9_ra_copy copies[4];
+            if (w > ARRAY_SIZE(copies)) {
+               ok = false;
+               break;
+            }
+            unsigned base = ssa_phys[ins->dst.value];
             for (unsigned c = 0; c < w; ++c) {
                uint32_t sv = a9_src_at(ins, c).value;
                unsigned dr = base + c;
@@ -666,8 +670,12 @@ apple9_ra_lower_to_physical_vir(struct agx_apple9_vir_program *program,
          /* SSA VIR_SPLIT -> parallel copy for any non-coalesced live lanes. */
          if (ins->op == AGX_APPLE9_VIR_SPLIT) {
             unsigned w = ins->dst.comps;
-            unsigned sbase = ssa_phys[a9_src_at(ins, 0).value];
             struct apple9_ra_copy copies[8];
+            if (w > ARRAY_SIZE(copies)) {
+               ok = false;
+               break;
+            }
+            unsigned sbase = ssa_phys[a9_src_at(ins, 0).value];
             unsigned nc = 0;
             for (unsigned c = 0; c < w; ++c) {
                if (ins->dst.dead_mask & (1u << c))
