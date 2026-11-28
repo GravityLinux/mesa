@@ -10,6 +10,7 @@
 #include "compiler/nir/nir.h"
 #include "util/hash_table.h"
 #include "util/macros.h"
+#include "util/u_worklist.h"
 
 static struct agx_apple9_vir_instr
 apple9_make_wait(unsigned active)
@@ -57,29 +58,16 @@ struct apple9_completion {
    struct apple9_pending pending[7];
 };
 
-/* Publication producers (PUB_MOV and scalar publication ALU exports) complete
- * asynchronously in the publication namespace. Their completion tag is
- * independent of the publication's storage index. */
-static bool
-apple9_is_publication(const struct agx_apple9_vir_instr *ins)
-{
-   return a9_dst_is_pub(ins->dst);
-}
-
-static unsigned
-apple9_fixed_producer_slot(const struct agx_apple9_vir_instr *ins)
-{
-   unsigned slot = agx_apple9_instr_fixed_producer_slot(ins);
-   assert(slot <= AGX_APPLE9_SCOREBOARD_SLOT_6);
-   return slot;
-}
-
-/* MESH_CONTROL is the sole fixed-slot producer; it occupies slot 1 and also
- * completes on a slot-2 wait (slots {1, 2} = mask 0x03). */
+/* MESH_CONTROL is hardwired to both slots {1, 2} (mask 0x03);
+ * MESH_SUBMIT_{SCALAR,CHANNEL} are hardwired to slot 1 only (mask 0x01). */
 static unsigned
 apple9_fixed_slot_mask(const struct agx_apple9_vir_instr *ins)
 {
-   return ins->op == AGX_APPLE9_VIR_MESH_CONTROL ? 0x03u : 0u;
+   if (ins->op == AGX_APPLE9_VIR_MESH_CONTROL)
+      return 0x03u;
+   unsigned slot = agx_apple9_instr_fixed_producer_slot(ins);
+   assert(slot <= AGX_APPLE9_SCOREBOARD_SLOT_6);
+   return slot ? BITFIELD_BIT(slot - 1) : 0u;
 }
 
 static bool
@@ -142,84 +130,44 @@ apple9_complete(struct apple9_completion *state, unsigned mask)
    }
 }
 
-static bool
-apple9_producer_result(const struct agx_apple9_vir_instr *producer,
-                       enum a9_loc_kind kind, unsigned reg)
+static inline bool
+a9_range_overlaps(enum a9_loc_kind k1, unsigned lo1, unsigned n1,
+                  enum a9_loc_kind k2, unsigned lo2, unsigned n2)
 {
-   return a9_dst_valid(producer->dst) &&
-          producer->dst.kind == kind &&
-          reg >= producer->dst.value &&
-          reg - producer->dst.value < producer->dst.comps;
+   return n1 && n2 && k1 == k2 && lo1 < lo2 + n2 && lo2 < lo1 + n1;
 }
 
-static unsigned
-apple9_src_width(const struct agx_apple9_vir_instr *ins, unsigned s)
+static inline bool
+a9_instr_write_range(const struct agx_apple9_vir_instr *ins,
+                     enum a9_loc_kind *kind, unsigned *lo, unsigned *n)
+{
+   /* A discarding SAVE destroys its source just as a destination write would.
+    * A retaining SAVE leaves its source intact. */
+   if (ins->op == AGX_APPLE9_VIR_SPILL_STORE && ins->nr_srcs >= 1 &&
+       a9_src_at(ins, 0).kill) {
+      struct a9_src s0 = a9_src_at(ins, 0);
+      *kind = (enum a9_loc_kind)s0.kind;
+      *lo = s0.value;
+      *n = 1;
+      return true;
+   }
+   if (!a9_dst_valid(ins->dst))
+      return false;
+   *kind = ins->dst.kind;
+   *lo = ins->dst.value;
+   *n = ins->dst.comps;
+   return true;
+}
+
+static inline bool
+a9_producer_matches_src(const struct agx_apple9_vir_instr *prod,
+                        const struct agx_apple9_vir_instr *ins, unsigned s)
 {
    struct a9_src src = a9_src_at(ins, s);
-   if (s == 0 && src.kind == A9_LOC_PUB) {
-      switch (ins->op) {
-      case AGX_APPLE9_VIR_TEXTURE_SAMPLE:
-         if (ins->u.tex.form == AGX_APPLE9_TEX_FORM_GRAD) {
-            unsigned dim = ins->u.tex.dimension;
-            return (dim == 3 || dim == 1 || dim == 4) ? 16 : 8;
-         }
-         if (ins->u.tex.form == AGX_APPLE9_TEX_FORM_LOD)
-            return 4;
-         return (ins->u.tex.dimension == 5 && !ins->u.tex.shadow &&
-                 ins->nr_srcs == 1u + ins->u.tex.texture_bindless +
-                                     ins->u.tex.sampler_bindless)
-                   ? 1
-                   : 2;
-      case AGX_APPLE9_VIR_IMAGE_STORE:
-         return agx_apple9_image_store_pub_count(ins);
-      case AGX_APPLE9_VIR_BLOCK_IMAGE_STORE:
-         return 4;
-      case AGX_APPLE9_VIR_DEPTH_STORE:
-         return 2;
-      default:
-         break;
-      }
-   }
-   return 1;
-}
-
-static bool
-apple9_producer_matches_src_range(const struct agx_apple9_vir_instr *producer,
-                                  struct a9_src src, unsigned width)
-{
-   if (!a9_src_is_reg(src) || !a9_dst_valid(producer->dst) ||
-       producer->dst.kind != (enum a9_loc_kind)src.kind)
-      return false;
-   unsigned p_lo = producer->dst.value;
-   unsigned p_hi = p_lo + producer->dst.comps;
-   unsigned s_lo = src.value;
-   unsigned s_hi = s_lo + width;
-   return p_lo < s_hi && s_lo < p_hi;
-}
-
-static bool
-apple9_producer_matches_instr_src(const struct agx_apple9_vir_instr *producer,
-                                  const struct agx_apple9_vir_instr *ins,
-                                  unsigned s)
-{
-   return apple9_producer_matches_src_range(
-      producer, a9_src_at(ins, s), apple9_src_width(ins, s));
-}
-
-static bool
-apple9_pending_matches_instr_src(const struct apple9_pending *p,
-                                 const struct agx_apple9_vir_instr *ins,
-                                 unsigned s)
-{
-   struct a9_src src = a9_src_at(ins, s);
-   if (!a9_src_is_reg(src))
-      return false;
-   unsigned width = apple9_src_width(ins, s);
-   for (unsigned i = 0; i < p->count; ++i) {
-      if (apple9_producer_matches_src_range(p->producer[i], src, width))
-         return true;
-   }
-   return false;
+   return a9_src_is_reg(src) && a9_dst_valid(prod->dst) &&
+          a9_range_overlaps(prod->dst.kind, prod->dst.value, prod->dst.comps,
+                            (enum a9_loc_kind)src.kind, src.value,
+                            agx_apple9_src_pub_width(ins, s));
 }
 
 /* Wait for every slot in the mask with one standalone WAIT. Its operand is
@@ -253,15 +201,6 @@ apple9_retire(struct agx_apple9_vir_program *program,
    return true;
 }
 
-/* Loop control repeats or leaves the body; results stay pending only across
- * forward execution-mask changes and jumps. */
-static bool
-apple9_loop_control(const struct agx_apple9_vir_instr *ins)
-{
-   return agx_apple9_vir_opcode_has_prop((enum agx_apple9_vir_opcode)ins->op,
-                                         AGX_APPLE9_VIR_PROP_LOOP_CONTROL);
-}
-
 static bool
 apple9_completion_barrier(const struct agx_apple9_vir_instr *ins, bool drain)
 {
@@ -270,8 +209,11 @@ apple9_completion_barrier(const struct agx_apple9_vir_instr *ins, bool drain)
    if (ins->op == AGX_APPLE9_VIR_TILE_FENCE && ins->u.fence.block_store &&
        ins->immediate == 0x300)
       return false;
-   if (agx_apple9_vir_after_logical_end(ins))
-      return drain || apple9_loop_control(ins);
+   if (agx_apple9_vir_after_logical_end(ins)) {
+      return drain ||
+             agx_apple9_vir_opcode_has_prop((enum agx_apple9_vir_opcode)ins->op,
+                                            AGX_APPLE9_VIR_PROP_LOOP_CONTROL);
+   }
    return agx_apple9_instr_requires_prior_completion(ins);
 }
 
@@ -293,57 +235,58 @@ apple9_resource_hazard(const struct agx_apple9_vir_instr *ins,
    return false;
 }
 
+static inline bool
+a9_is_spill_mem(const struct agx_apple9_vir_instr *ins, bool *is_store)
+{
+   if (ins->op == AGX_APPLE9_VIR_SPILL_STORE ||
+       (ins->spill_access && ins->op == AGX_APPLE9_VIR_PRIVATE_STORE)) {
+      *is_store = true;
+      return true;
+   }
+   if (ins->op == AGX_APPLE9_VIR_SPILL_LOAD ||
+       (ins->spill_access && ins->op == AGX_APPLE9_VIR_PRIVATE_LOAD)) {
+      *is_store = false;
+      return true;
+   }
+   return false;
+}
+
 /* Hazards on a lane's own registers and memory. */
 static bool
 apple9_lane_hazard(const struct agx_apple9_vir_instr *ins,
                    const struct agx_apple9_vir_instr *producer)
 {
-   /* A discarding SAVE destroys its source just as a destination write would.
-    * A retaining SAVE leaves its source intact. */
-   bool save = ins->op == AGX_APPLE9_VIR_SPILL_STORE &&
-               ins->nr_srcs >= 1 && a9_src_at(ins, 0).kill;
-   for (unsigned c = 0; c < ins->dst.comps + save; ++c) {
-      enum a9_loc_kind wkind =
-         (enum a9_loc_kind)(save ? a9_src_at(ins, 0).kind : ins->dst.kind);
-      unsigned reg = save ? a9_src_at(ins, 0).value : ins->dst.value + c;
-      if (apple9_producer_result(producer, wkind, reg))
+   enum a9_loc_kind wkind;
+   unsigned wlo, wn;
+   if (a9_instr_write_range(ins, &wkind, &wlo, &wn)) {
+      if (a9_dst_valid(producer->dst) &&
+          a9_range_overlaps(wkind, wlo, wn, producer->dst.kind,
+                            producer->dst.value, producer->dst.comps))
          return true;
       /* Includes texture and image-store parameter publications, which remain
        * borrowed until completion, and scratch SAVE's destructive input.
        * Bindless index GPRs (A9_LOC_GPR) for image stores and texture samples
        * are read at issue, like device-load address/index GPRs. */
-      for (unsigned s = 0;
-           !agx_apple9_instr_reads_sources_at_issue(producer) && s < producer->nr_srcs;
-           ++s) {
-         struct a9_src psrc = a9_src_at(producer, s);
-         if (!a9_src_is_reg(psrc))
-            continue;
-         if ((producer->op == AGX_APPLE9_VIR_IMAGE_STORE ||
-              producer->op == AGX_APPLE9_VIR_TEXTURE_SAMPLE) &&
-             psrc.kind == A9_LOC_GPR)
-            continue;
-         unsigned width = apple9_src_width(producer, s);
-         if (wkind == (enum a9_loc_kind)psrc.kind &&
-             reg >= psrc.value && reg < psrc.value + width)
-            return true;
+      if (!agx_apple9_instr_reads_sources_at_issue(producer)) {
+         for (unsigned s = 0; s < producer->nr_srcs; ++s) {
+            struct a9_src psrc = a9_src_at(producer, s);
+            if (!a9_src_is_reg(psrc))
+               continue;
+            if ((producer->op == AGX_APPLE9_VIR_IMAGE_STORE ||
+                 producer->op == AGX_APPLE9_VIR_TEXTURE_SAMPLE) &&
+                psrc.kind == A9_LOC_GPR)
+               continue;
+            if (a9_range_overlaps(wkind, wlo, wn, (enum a9_loc_kind)psrc.kind,
+                                  psrc.value,
+                                  agx_apple9_src_pub_width(producer, s)))
+               return true;
+         }
       }
    }
-   bool is_spill_load =
-      ins->op == AGX_APPLE9_VIR_SPILL_LOAD ||
-      (ins->spill_access && ins->op == AGX_APPLE9_VIR_PRIVATE_LOAD);
-   bool is_spill_store =
-      ins->op == AGX_APPLE9_VIR_SPILL_STORE ||
-      (ins->spill_access && ins->op == AGX_APPLE9_VIR_PRIVATE_STORE);
-   bool prev_spill_load =
-      producer->op == AGX_APPLE9_VIR_SPILL_LOAD ||
-      (producer->spill_access && producer->op == AGX_APPLE9_VIR_PRIVATE_LOAD);
-   bool prev_spill_store =
-      producer->op == AGX_APPLE9_VIR_SPILL_STORE ||
-      (producer->spill_access && producer->op == AGX_APPLE9_VIR_PRIVATE_STORE);
-   if ((is_spill_load || is_spill_store) &&
-       (prev_spill_load || prev_spill_store) &&
-       ins->immediate == producer->immediate &&
-       (is_spill_store || prev_spill_store))
+   bool ins_store, prod_store;
+   if (a9_is_spill_mem(ins, &ins_store) &&
+       a9_is_spill_mem(producer, &prod_store) &&
+       ins->immediate == producer->immediate && (ins_store || prod_store))
       return true;
    /* Bindings name distinct buffers; global addresses may alias each other. */
    if ((ins->op == AGX_APPLE9_VIR_DEVICE_STORE ||
@@ -367,39 +310,13 @@ apple9_lane_hazard(const struct agx_apple9_vir_instr *ins,
 }
 
 static bool
-apple9_producer_hazard(const struct agx_apple9_vir_instr *ins,
-                       const struct agx_apple9_vir_instr *producer)
+apple9_is_image_write_fence(const struct agx_apple9_vir_instr *ins)
 {
-   return apple9_resource_hazard(ins, producer) ||
-          apple9_lane_hazard(ins, producer);
-}
-
-static enum agx_apple9_completion_class
-apple9_completion_class(const struct agx_apple9_vir_instr *producer)
-{
-   if (apple9_is_publication(producer))
-      return AGX_APPLE9_COMPLETION_PUBLICATION;
-   /* Native T8132 Metal leaves device, threadgroup, private, and SR loads and
-    * returning atomics pending across fences and barriers. Texture reads are
-    * not: before a texture barrier Metal waits for a pending read_write
-    * texture read, and our storage-image barriers have no such form. */
-   switch (producer->op) {
-   case AGX_APPLE9_VIR_DEVICE_LOAD:
-   case AGX_APPLE9_VIR_DEVICE_ATOMIC:
-   case AGX_APPLE9_VIR_PRIVATE_LOAD:
-   case AGX_APPLE9_VIR_SHARED_LOAD:
-   case AGX_APPLE9_VIR_SHARED_ATOMIC:
-   case AGX_APPLE9_VIR_SPILL_LOAD:
-   case AGX_APPLE9_VIR_SPILL_STORE:
-   case AGX_APPLE9_VIR_GET_SR:
-      return AGX_APPLE9_COMPLETION_MEMORY;
-   case AGX_APPLE9_VIR_TEXTURE_SAMPLE:
-      return AGX_APPLE9_COMPLETION_TEXTURE;
-   case AGX_APPLE9_VIR_IMAGE_STORE:
-      return AGX_APPLE9_COMPLETION_IMAGE_STORE;
-   default:
-      return AGX_APPLE9_COMPLETION_OTHER;
-   }
+   return ins->op == AGX_APPLE9_VIR_DEVICE_FENCE &&
+          (ins->immediate == AGX_APPLE9_FENCE_IMAGE_WRITE ||
+           ins->immediate == AGX_APPLE9_FENCE_IMAGE_WRITE_FS ||
+           ins->immediate == AGX_APPLE9_FENCE_IMAGE_WRITE_WORKGROUP ||
+           ins->immediate == AGX_APPLE9_FENCE_IMAGE_WRITE_WORKGROUP_MEM);
 }
 
 /* Producer classes a completion barrier leaves pending. Loop control and
@@ -416,19 +333,17 @@ apple9_completion_exempt(const struct agx_apple9_vir_instr *ins)
        * the rendezvous. */
       return 0;
    }
+   if (apple9_is_image_write_fence(ins)) {
+      /* FENCE_IMAGE_WRITE waits on IMAGE_STORE slots via its own 6-bit
+       * wait_mask without a standalone WAIT; unrelated memory and publications
+       * stay pending while texture reads drain. */
+      return AGX_APPLE9_COMPLETION_MEMORY | AGX_APPLE9_COMPLETION_PUBLICATION |
+             AGX_APPLE9_COMPLETION_IMAGE_STORE;
+   }
    if (ins->op == AGX_APPLE9_VIR_DEVICE_FENCE) {
       switch (ins->immediate) {
       case AGX_APPLE9_FENCE_DEVICE:
          return AGX_APPLE9_COMPLETION_MEMORY;
-      case AGX_APPLE9_FENCE_IMAGE_WRITE:
-      case AGX_APPLE9_FENCE_IMAGE_WRITE_FS:
-      case AGX_APPLE9_FENCE_IMAGE_WRITE_WORKGROUP:
-      case AGX_APPLE9_FENCE_IMAGE_WRITE_WORKGROUP_MEM:
-         /* FENCE_IMAGE_WRITE waits on IMAGE_STORE slots via its own 6-bit
-          * fence_slot_mask without a standalone WAIT; unrelated memory and
-          * publications stay pending while texture reads drain. */
-         return AGX_APPLE9_COMPLETION_MEMORY | AGX_APPLE9_COMPLETION_PUBLICATION |
-                AGX_APPLE9_COMPLETION_IMAGE_STORE;
       case AGX_APPLE9_FENCE_TEX_INVALIDATE:
       case AGX_APPLE9_FENCE_TEX_INVALIDATE_WORKGROUP:
       case AGX_APPLE9_FENCE_TEX_INVALIDATE_WORKGROUP_MEM:
@@ -522,15 +437,11 @@ unstructured:
    return true;
 }
 
-/* Results shown to be written only to the lanes active at issue: native Metal
- * issues a texture sample (k19) or device load (k20) into the same register
- * in both arms with the first still pending. Other asynchronous results have
- * no such evidence yet and keep their cross-arm hazards. */
-static bool
-apple9_masked_writeback(const struct agx_apple9_vir_instr *producer)
+static inline bool
+apple9_masked_writeback(const struct agx_apple9_vir_instr *ins)
 {
-   return !apple9_fixed_producer_slot(producer) &&
-          agx_apple9_vir_opcode_has_prop((enum agx_apple9_vir_opcode)producer->op,
+   return !agx_apple9_instr_fixed_producer_slot(ins) &&
+          agx_apple9_vir_opcode_has_prop((enum agx_apple9_vir_opcode)ins->op,
                                          AGX_APPLE9_VIR_PROP_MASKED_WRITEBACK);
 }
 
@@ -547,39 +458,54 @@ apple9_arms_disjoint(const struct apple9_arms *arms, unsigned a, unsigned b)
 }
 
 static bool
-apple9_pending_hazard(const struct agx_apple9_vir_instr *ins,
-                      const struct apple9_pending *p, bool barrier,
-                      const struct apple9_arms *arms, unsigned arm)
+apple9_producer_needs_wait(const struct agx_apple9_vir_instr *ins,
+                           const struct agx_apple9_vir_instr *prod,
+                           bool barrier, unsigned exempt, bool fenced,
+                           const struct apple9_arms *arms,
+                           unsigned prod_arm, unsigned ins_arm)
+{
+   if (barrier) {
+      if (!(exempt & agx_apple9_instr_completion_class(prod)))
+         return true;
+      /* TILE_ACCESS exempts plain async loads, never returning atomics. */
+      if (ins->op == AGX_APPLE9_VIR_TILE_ACCESS &&
+          (prod->op == AGX_APPLE9_VIR_DEVICE_ATOMIC ||
+           prod->op == AGX_APPLE9_VIR_SHARED_ATOMIC))
+         return true;
+   }
+   if (apple9_resource_hazard(ins, prod))
+      return true;
+   /* Two masked writebacks from opposite arms of a region may target the same
+    * register while the first is pending (k19, k20). Nothing else crosses arms:
+    * an ALU write over another arm's pending load has no such evidence and
+    * failed memory_model.message_passing intermittently on T8132. */
+   if (!(apple9_masked_writeback(prod) && apple9_masked_writeback(ins) &&
+         apple9_arms_disjoint(arms, prod_arm, ins_arm)) &&
+       apple9_lane_hazard(ins, prod))
+      return true;
+   if (fenced && apple9_acquire_hazard(ins, prod))
+      return true;
+   for (unsigned s = 0; s < ins->nr_srcs; ++s) {
+      if (a9_producer_matches_src(prod, ins, s))
+         return true;
+   }
+   return false;
+}
+
+static bool
+apple9_pending_needs_wait(const struct agx_apple9_vir_instr *ins,
+                          const struct apple9_pending *p, bool barrier,
+                          unsigned exempt, const struct apple9_arms *arms,
+                          unsigned arm)
 {
    if (!apple9_pending_active(p))
       return false;
    if (p->unknown)
       return true;
-   const unsigned exempt = barrier ? apple9_completion_exempt(ins) : 0;
    for (unsigned i = 0; i < p->count; ++i) {
-      const struct agx_apple9_vir_instr *prod = p->producer[i];
-      if (barrier && !(exempt & apple9_completion_class(prod)))
-         return true;
-      /* TILE_ACCESS exempts plain async loads, never returning atomics. */
-      if (barrier && ins->op == AGX_APPLE9_VIR_TILE_ACCESS &&
-          (prod->op == AGX_APPLE9_VIR_DEVICE_ATOMIC ||
-           prod->op == AGX_APPLE9_VIR_SHARED_ATOMIC))
-         return true;
-      if (apple9_resource_hazard(ins, prod))
-         return true;
-      /* Two masked writebacks from opposite arms of a region may target
-       * the same register while the first is pending (k19, k20). Nothing
-       * else crosses arms: an ALU write over another arm's pending load
-       * has no such evidence (native Metal orders the arms so it never
-       * happens) and failed memory_model.message_passing intermittently on
-       * T8132 when allowed. */
-      if (!(apple9_masked_writeback(prod) &&
-            apple9_masked_writeback(ins) &&
-            apple9_arms_disjoint(arms, p->arm[i], arm)) &&
-          apple9_lane_hazard(ins, prod))
-         return true;
-      if ((p->fenced_mask & BITFIELD_BIT(i)) &&
-          apple9_acquire_hazard(ins, prod))
+      if (apple9_producer_needs_wait(ins, p->producer[i], barrier, exempt,
+                                     (p->fenced_mask & BITFIELD_BIT(i)) != 0,
+                                     arms, p->arm[i], arm))
          return true;
    }
    return false;
@@ -634,20 +560,29 @@ apple9_merge_pending(struct apple9_completion *to_state,
 /* Producers that may share a counting slot with each other. Publications
  * share only with other publications (never mixing with memory/texture slots).
  * Fixed producers keep their hardware slots to themselves. */
-static bool
+static inline bool
 apple9_shares_slot(const struct agx_apple9_vir_instr *ins)
 {
-   return !apple9_fixed_producer_slot(ins) &&
-          (apple9_is_publication(ins) ||
+   return !agx_apple9_instr_fixed_producer_slot(ins) &&
+          (a9_dst_is_pub(ins->dst) ||
            agx_apple9_vir_opcode_has_prop((enum agx_apple9_vir_opcode)ins->op,
                                           AGX_APPLE9_VIR_PROP_SHARES_SLOT));
+}
+
+static inline bool
+apple9_is_acquire_fence(const struct agx_apple9_vir_instr *ins)
+{
+   return ins->op == AGX_APPLE9_VIR_DEVICE_FENCE ||
+          (ins->op == AGX_APPLE9_VIR_WORKGROUP_BARRIER &&
+           ins->immediate == AGX_APPLE9_WORKGROUP_BARRIER_DEVICE);
 }
 
 /* The first instruction after `after` in the same block that needs the
  * producer's completion, by the same tests the scheduler applies, or NULL. */
 static const struct agx_apple9_vir_instr *
 apple9_first_need(const struct agx_apple9_vir_instr *after,
-                  const struct agx_apple9_vir_instr *producer, bool drain)
+                  const struct agx_apple9_vir_instr *producer, bool drain,
+                  const struct apple9_arms *arms, unsigned prod_arm)
 {
    bool fenced = false;
    unsigned step = 0;
@@ -656,18 +591,12 @@ apple9_first_need(const struct agx_apple9_vir_instr *after,
       if (ins->op == AGX_APPLE9_VIR_WAIT ||
           ins->op == AGX_APPLE9_VIR_DEVICE_ATOMIC_RESULT)
          continue;
-      if (fenced && apple9_acquire_hazard(ins, producer))
+      const bool barrier = apple9_completion_barrier(ins, drain);
+      const unsigned exempt = barrier ? apple9_completion_exempt(ins) : 0;
+      if (apple9_producer_needs_wait(ins, producer, barrier, exempt, fenced,
+                                     arms, prod_arm, arms->of[ins->index]))
          return ins;
-      fenced |= ins->op == AGX_APPLE9_VIR_DEVICE_FENCE;
-      if (apple9_completion_barrier(ins, drain) &&
-          !(apple9_completion_exempt(ins) & apple9_completion_class(producer)))
-         return ins;
-      if (apple9_producer_hazard(ins, producer))
-         return ins;
-      for (unsigned s = 0; s < ins->nr_srcs; ++s) {
-         if (apple9_producer_matches_instr_src(producer, ins, s))
-            return ins;
-      }
+      fenced |= apple9_is_acquire_fence(ins);
    }
    return NULL;
 }
@@ -699,7 +628,7 @@ apple9_slot_joinable(const struct apple9_completion *state, unsigned slot,
       return false;
    for (unsigned i = 0; i < p->count; ++i) {
       if (!apple9_shares_slot(p->producer[i]) ||
-          apple9_is_publication(p->producer[i]) != for_pub)
+          a9_dst_is_pub(p->producer[i]->dst) != for_pub)
          return false;
    }
    return apple9_conflicting_slots(state, BITFIELD_BIT(slot - 1)) ==
@@ -775,16 +704,6 @@ apple9_join_slot(const struct apple9_completion *state,
          best = slot;
    }
    return best;
-}
-
-static bool
-apple9_is_image_write_fence(const struct agx_apple9_vir_instr *ins)
-{
-   return ins->op == AGX_APPLE9_VIR_DEVICE_FENCE &&
-          (ins->immediate == AGX_APPLE9_FENCE_IMAGE_WRITE ||
-           ins->immediate == AGX_APPLE9_FENCE_IMAGE_WRITE_FS ||
-           ins->immediate == AGX_APPLE9_FENCE_IMAGE_WRITE_WORKGROUP ||
-           ins->immediate == AGX_APPLE9_FENCE_IMAGE_WRITE_WORKGROUP_MEM);
 }
 
 bool
@@ -918,6 +837,7 @@ agx_apple9_schedule_physical(struct agx_apple9_vir_program *program,
    }
 
    unsigned emitted_count = 0;
+   bool has_img_store = false;
    struct agx_apple9_vir_instr *last_emitted = NULL;
    for (struct agx_apple9_block *block = program->blocks; block; block = block->next) {
       struct apple9_completion state = {0};
@@ -971,16 +891,11 @@ agx_apple9_schedule_physical(struct agx_apple9_vir_program *program,
          ins->wait_mask = 0;
          const bool is_img_fence = apple9_is_image_write_fence(ins);
          const bool barrier = apple9_completion_barrier(ins, drain);
+         const unsigned exempt = barrier ? apple9_completion_exempt(ins) : 0;
          uint8_t needed_mask = 0;
          for (unsigned slot = 1; slot <= 6; ++slot) {
-            const struct apple9_pending *p = &pending[slot];
-            if (!apple9_pending_active(p))
-               continue;
-            bool needed =
-               apple9_pending_hazard(ins, p, barrier, &arms, arms.of[i]);
-            for (unsigned s = 0; !needed && s < ins->nr_srcs; ++s)
-               needed |= apple9_pending_matches_instr_src(p, ins, s);
-            if (needed)
+            if (apple9_pending_needs_wait(ins, &pending[slot], barrier, exempt,
+                                          &arms, arms.of[i]))
                needed_mask |= (uint8_t)BITFIELD_BIT(slot - 1);
          }
 
@@ -1036,12 +951,16 @@ agx_apple9_schedule_physical(struct agx_apple9_vir_program *program,
             }
          }
 
+         if (ins->op == AGX_APPLE9_VIR_IMAGE_STORE)
+            has_img_store = true;
+
          if (agx_apple9_instr_is_async_producer(ins)) {
-            unsigned slot = apple9_fixed_producer_slot(ins);
+            unsigned slot = agx_apple9_instr_fixed_producer_slot(ins);
             const bool share = apple9_shares_slot(ins);
-            const bool for_pub = apple9_is_publication(ins);
+            const bool for_pub = a9_dst_is_pub(ins->dst);
             const struct agx_apple9_vir_instr *need =
-               share ? apple9_first_need(ins, ins, drain) : NULL;
+               share ? apple9_first_need(ins, ins, drain, &arms, arms.of[i])
+                     : NULL;
             bool joined = false;
             if (share) {
                slot = apple9_join_slot(&state, need, false, &arms,
@@ -1128,9 +1047,7 @@ agx_apple9_schedule_physical(struct agx_apple9_vir_program *program,
          emitted_count++;
          last_emitted = ins;
 
-         if (ins->op == AGX_APPLE9_VIR_DEVICE_FENCE ||
-             (ins->op == AGX_APPLE9_VIR_WORKGROUP_BARRIER &&
-              ins->immediate == AGX_APPLE9_WORKGROUP_BARRIER_DEVICE)) {
+         if (apple9_is_acquire_fence(ins)) {
             for (unsigned slot = 1; slot <= 6; ++slot) {
                if (pending[slot].count)
                   pending[slot].fenced_mask |=
@@ -1158,10 +1075,18 @@ agx_apple9_schedule_physical(struct agx_apple9_vir_program *program,
     * (including loop headers, backedges, and drained blocks). Never clear bits
     * already credited to active_img_slots above; only OR in additional
     * reaching store slots. */
-   bool unfenced_changed = true;
-   while (unfenced_changed) {
-      unfenced_changed = false;
-      for (struct agx_apple9_block *b = program->blocks; b; b = b->next) {
+   if (has_img_store) {
+      u_worklist wl;
+      u_worklist_init(&wl, count, NULL);
+      if (!wl.present || !wl.entries) {
+         u_worklist_fini(&wl);
+         goto cleanup;
+      }
+      for (struct agx_apple9_block *b = program->blocks; b; b = b->next)
+         u_worklist_push_tail(&wl, b, index);
+      while (!u_worklist_is_empty(&wl)) {
+         struct agx_apple9_block *b =
+            u_worklist_pop_head(&wl, struct agx_apple9_block, index);
          uint8_t m = unfenced_in[b->index];
          agx_apple9_foreach_instr_in_block(b, ins) {
             if (ins->op == AGX_APPLE9_VIR_IMAGE_STORE &&
@@ -1180,11 +1105,12 @@ agx_apple9_schedule_physical(struct agx_apple9_vir_program *program,
                if (bsucc[s] && (unfenced_in[bsucc[s]->index] | m) !=
                                   unfenced_in[bsucc[s]->index]) {
                   unfenced_in[bsucc[s]->index] |= m;
-                  unfenced_changed = true;
+                  u_worklist_push_tail(&wl, bsucc[s], index);
                }
             }
          }
       }
+      u_worklist_fini(&wl);
    }
 
    if (!agx_apple9_legalize_waits(program, reason))

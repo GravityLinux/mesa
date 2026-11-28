@@ -562,6 +562,7 @@ struct agx_apple9_vir_opcode_info {
    uint8_t wide_float_imm_mask;
    uint8_t clobber_src_mask;
    uint8_t fixed_producer_slot;
+   uint8_t completion_class;
    uint8_t prior_completion_exempt;
    uint32_t props;
 };
@@ -1275,6 +1276,18 @@ agx_apple9_instr_admits_inline_alu(const struct agx_apple9_vir_instr *ins)
    return true;
 }
 
+static inline enum agx_apple9_completion_class
+agx_apple9_instr_completion_class(const struct agx_apple9_vir_instr *ins)
+{
+   if (a9_dst_is_pub(ins->dst))
+      return AGX_APPLE9_COMPLETION_PUBLICATION;
+   const struct agx_apple9_vir_opcode_info *info =
+      agx_apple9_vir_opcode_info((enum agx_apple9_vir_opcode)ins->op);
+   return (info && info->completion_class)
+             ? (enum agx_apple9_completion_class)info->completion_class
+             : AGX_APPLE9_COMPLETION_OTHER;
+}
+
 /* 2D 16-bit image writes pack a 4-word (4-aligned) publication window
  * {x, y, rg, ba}; all other image writes use an 8-word (8-aligned) window. */
 static inline unsigned
@@ -1282,6 +1295,38 @@ agx_apple9_image_store_pub_count(const struct agx_apple9_vir_instr *ins)
 {
    assert(ins->op == AGX_APPLE9_VIR_IMAGE_STORE);
    return (ins->u.tex.dimension == 0 && ins->u.tex.image_bits == 16) ? 4u : 8u;
+}
+
+/* Number of consecutive publication words read by operand `s` of `ins`
+ * (1 for ordinary scalar sources and GPR operands). */
+static inline unsigned
+agx_apple9_src_pub_width(const struct agx_apple9_vir_instr *ins, unsigned s)
+{
+   struct a9_src src = a9_src_at(ins, s);
+   if (s != 0 || src.kind != A9_LOC_PUB)
+      return 1;
+   switch (ins->op) {
+   case AGX_APPLE9_VIR_TEXTURE_SAMPLE:
+      if (ins->u.tex.form == AGX_APPLE9_TEX_FORM_GRAD) {
+         unsigned dim = ins->u.tex.dimension;
+         return (dim == 3 || dim == 1 || dim == 4) ? 16 : 8;
+      }
+      if (ins->u.tex.form == AGX_APPLE9_TEX_FORM_LOD)
+         return 4;
+      return (ins->u.tex.dimension == 5 && !ins->u.tex.shadow &&
+              ins->nr_srcs == 1u + ins->u.tex.texture_bindless +
+                                  ins->u.tex.sampler_bindless)
+                ? 1
+                : 2;
+   case AGX_APPLE9_VIR_IMAGE_STORE:
+      return agx_apple9_image_store_pub_count(ins);
+   case AGX_APPLE9_VIR_BLOCK_IMAGE_STORE:
+      return 4;
+   case AGX_APPLE9_VIR_DEPTH_STORE:
+      return 2;
+   default:
+      return 1;
+   }
 }
 
 bool agx_apple9_vir_alloc_srcs(struct agx_apple9_vir_instr *I, unsigned nr_srcs);

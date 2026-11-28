@@ -194,6 +194,7 @@ class VirOpcode:
     wide_float_imm_mask: int
     clobber_src_mask: int
     fixed_producer_slot: int
+    completion_class: str
     prior_completion_exempt: tuple[str, ...]
     props: tuple[str, ...]
     payload: FixedBytes | I2FParams | F2IParams | FSpecialParams | MinMaxParams | BitUnaryParams | None = None
@@ -214,6 +215,7 @@ def vir(
     wfimm: int = 0,
     clob: int = 0,
     fslot: int = 0,
+    cclass: str = EXEMPT_OTHER,
     exempt: str | tuple[str, ...] = (),
     props: str | tuple[str, ...] = (),
     payload: FixedBytes | I2FParams | F2IParams | FSpecialParams | MinMaxParams | BitUnaryParams | None = None,
@@ -233,6 +235,7 @@ def vir(
         wide_float_imm_mask=wfimm,
         clobber_src_mask=clob,
         fixed_producer_slot=fslot,
+        completion_class=cclass,
         prior_completion_exempt=_as_tuple(exempt),
         props=_as_tuple(props),
         payload=payload,
@@ -295,14 +298,15 @@ def _minmax(name: str, select: int, *, half: bool = False,
 # Ordered identically to `enum agx_apple9_vir_opcode` in agx_apple9_ir.h.
 VIR_OPCODES: tuple[VirOpcode, ...] = (
     vir("IMM", K_CUSTOM, arity=0, props=P_PURE),
-    vir("GET_SR", K_CUSTOM, arity=0, props=(P_ASYNC, P_SHARES_SLOT)),
-    vir("DEVICE_LOAD", K_CUSTOM, dep=DEP_MASK_12_17,
+    vir("GET_SR", K_CUSTOM, arity=0, cclass=EXEMPT_MEM, props=(P_ASYNC, P_SHARES_SLOT)),
+    vir("DEVICE_LOAD", K_CUSTOM, dep=DEP_MASK_12_17, cclass=EXEMPT_MEM,
         props=(P_ASYNC, P_MULTI_DEST, P_READ_AT_ISSUE, P_SHARES_SLOT,
                P_REUSE_KILLED_MULTI, P_MASKED_WB)),
     vir("PUBLICATION_TUPLE", K_CUSTOM, props=P_MULTI_DEST),
-    vir("TEXTURE_SAMPLE", K_CUSTOM, dep=DEP_IDX_39_41,
+    vir("TEXTURE_SAMPLE", K_CUSTOM, dep=DEP_IDX_39_41, cclass=EXEMPT_TEX,
         props=(P_ASYNC, P_MULTI_DEST, P_SHARES_SLOT, P_MASKED_WB)),
-    vir("IMAGE_STORE", K_CUSTOM, dep=DEP_MASK_12_17, props=(P_NO_DEST, P_ASYNC)),
+    vir("IMAGE_STORE", K_CUSTOM, dep=DEP_MASK_12_17, cclass=EXEMPT_IMG_STORE,
+        props=(P_NO_DEST, P_ASYNC)),
     vir("BLOCK_IMAGE_STORE", K_CUSTOM, dep=DEP_MASK_12_17,
         props=(P_NO_DEST, P_ASYNC, P_SHARES_SLOT)),
 
@@ -493,7 +497,8 @@ VIR_OPCODES: tuple[VirOpcode, ...] = (
 
     # Device stores & atomics.
     vir("DEVICE_STORE", K_CUSTOM, dep=DEP_MASK_12_17, props=P_NO_DEST),
-    vir("DEVICE_ATOMIC", K_CUSTOM, dep=DEP_MASK_12_17, props=P_READ_AT_ISSUE),
+    vir("DEVICE_ATOMIC", K_CUSTOM, dep=DEP_MASK_12_17, cclass=EXEMPT_MEM,
+        props=P_READ_AT_ISSUE),
     vir("DEVICE_ATOMIC_RESULT", K_FIXED, arity=1, props=P_NO_DEST),
 
     # Subgroup ops & MMA.
@@ -510,29 +515,29 @@ VIR_OPCODES: tuple[VirOpcode, ...] = (
         exempt=EXEMPT_MEM, props=(P_CTRL, P_NO_DEST, P_PRIOR)),
     _fixed_bytes("HALT", (0x0E, 0x00, 0x00, 0x00),
                  props=(P_CTRL, P_NO_DEST, P_PRIOR, P_AFTER_END)),
-    vir("SHARED_LOAD", K_CUSTOM, dep=DEP_MASK_12_17, arity=1,
+    vir("SHARED_LOAD", K_CUSTOM, dep=DEP_MASK_12_17, arity=1, cclass=EXEMPT_MEM,
         props=(P_ASYNC, P_MULTI_DEST, P_READ_AT_ISSUE, P_SHARES_SLOT, P_MASKED_WB)),
-    vir("SHARED_ATOMIC", K_CUSTOM, dep=DEP_MASK_12_17,
+    vir("SHARED_ATOMIC", K_CUSTOM, dep=DEP_MASK_12_17, cclass=EXEMPT_MEM,
         props=(P_ASYNC, P_READ_AT_ISSUE, P_SHARES_SLOT)),
     vir("SHARED_STORE", K_CUSTOM, dep=DEP_MASK_12_17, props=P_NO_DEST),
     vir("LOCAL_STORE", K_CUSTOM, dep=DEP_MASK_12_17, props=P_NO_DEST),
-    vir("PRIVATE_LOAD", K_CUSTOM, dep=DEP_MASK_12_17, arity=1,
+    vir("PRIVATE_LOAD", K_CUSTOM, dep=DEP_MASK_12_17, arity=1, cclass=EXEMPT_MEM,
         props=(P_ASYNC, P_MULTI_DEST, P_READ_AT_ISSUE, P_SHARES_SLOT)),
     vir("PRIVATE_STORE", K_CUSTOM, dep=DEP_MASK_12_17, props=P_NO_DEST),
-    vir("SPILL_STORE", K_FIXED, dep=DEP_MASK_45_61, arity=1,
+    vir("SPILL_STORE", K_FIXED, dep=DEP_MASK_45_61, arity=1, cclass=EXEMPT_MEM,
         props=(P_NO_DEST, P_ASYNC, P_READ_AT_ISSUE, P_SHARES_SLOT)),
-    vir("SPILL_LOAD", K_FIXED, dep=DEP_MASK_45_61, arity=0,
+    vir("SPILL_LOAD", K_FIXED, dep=DEP_MASK_45_61, arity=0, cclass=EXEMPT_MEM,
         props=(P_ASYNC, P_SHARES_SLOT, P_MASKED_WB)),
     vir("WAIT", K_FIXED, arity=0, props=(P_CTRL, P_NO_DEST)),
 
     # Native mesh, object calls, linked stage ABI.
     vir("MESH_CONTROL", K_FIXED, dep=DEP_MASK_12_17, arity=2,
         half=0x3, half_hi=0x3, clob=0x1, fslot=1,
-        props=(P_CTRL, P_NO_DEST, P_READ_AT_ISSUE)),
+        props=(P_CTRL, P_NO_DEST, P_ASYNC, P_READ_AT_ISSUE)),
     vir("MESH_SUBMIT_SCALAR", K_FIXED, dep=DEP_MASK_12_17, arity=2,
-        clob=0x3, props=(P_CTRL, P_NO_DEST, P_PRIOR)),
+        clob=0x3, fslot=1, props=(P_CTRL, P_NO_DEST, P_ASYNC, P_PRIOR)),
     vir("MESH_SUBMIT_CHANNEL", K_FIXED, dep=DEP_MASK_12_17, arity=2,
-        clob=0x3, props=(P_CTRL, P_NO_DEST, P_PRIOR)),
+        clob=0x3, fslot=1, props=(P_CTRL, P_NO_DEST, P_ASYNC, P_PRIOR)),
     vir("OBJECT_CALL", K_FIXED, dep=DEP_MASK_12_17, arity=0,
         props=(P_OPT_BAR, P_CTRL, P_NO_DEST, P_PRIOR)),
     _fixed_bytes("OBJECT_RETURN", (0x8F, 0x02, 0x54, 0x00), dep=DEP_MASK_12_17,
@@ -853,6 +858,8 @@ def validate_vir_tables(opcodes: tuple[VirOpcode, ...]) -> None:
             raise ValueError(f"{op.name}: invalid props {op.props!r}")
         if not (0 <= op.fixed_producer_slot <= 6):
             raise ValueError(f"{op.name}: invalid fixed_producer_slot {op.fixed_producer_slot}")
+        if op.completion_class not in VALID_EXEMPTIONS:
+            raise ValueError(f"{op.name}: invalid completion_class {op.completion_class!r}")
         if any(e not in VALID_EXEMPTIONS for e in op.prior_completion_exempt):
             raise ValueError(f"{op.name}: invalid prior_completion_exempt {op.prior_completion_exempt!r}")
         if op.arity != ARITY_VAR and not (0 <= op.arity <= 10):
@@ -1192,6 +1199,8 @@ def render_vir_source(opcodes: tuple[VirOpcode, ...]) -> str:
             fields.append(f".clobber_src_mask = {op.clobber_src_mask:#x}")
         if op.fixed_producer_slot:
             fields.append(f".fixed_producer_slot = {op.fixed_producer_slot}")
+        if op.completion_class != EXEMPT_OTHER:
+            fields.append(f".completion_class = {op.completion_class}")
         if op.prior_completion_exempt:
             fields.append(f".prior_completion_exempt = {_or_expr(op.prior_completion_exempt)}")
         if op.props:
@@ -1880,7 +1889,8 @@ VIR_PACK_RULES: tuple[VirPackRule, ...] = (
                 src_max=("AGX_APPLE9_GPR_COUNT - 1", "AGX_APPLE9_GPR_COUNT"),
                 src_contig=((0, 2),),
                 guard="!I->dst.comps && "
-                      "!I->producer_scoreboard_slot && !I->mesh_control42 && "
+                      "(!I->producer_scoreboard_slot || I->producer_scoreboard_slot == AGX_APPLE9_SCOREBOARD_SLOT_1) && "
+                      "!I->mesh_control42 && "
                       "!a9_src_live(I, 0) && !a9_src_live(I, 1)"),
     VirPackRule("MESH_SUBMIT_CHANNEL", 6, {0: 0xD7, 1: 0x06, 2: 0x54, 4: 0x16},
                 (_fb(24, 7, "s0"), _fb(31, 1, "I->mesh_release")),
@@ -1888,7 +1898,8 @@ VIR_PACK_RULES: tuple[VirPackRule, ...] = (
                 src_max=("AGX_APPLE9_GPR_COUNT - 1", "AGX_APPLE9_GPR_COUNT"),
                 src_contig=((0, 2),),
                 guard="!I->dst.comps && "
-                      "!I->producer_scoreboard_slot && !I->mesh_control42 && "
+                      "(!I->producer_scoreboard_slot || I->producer_scoreboard_slot == AGX_APPLE9_SCOREBOARD_SLOT_1) && "
+                      "!I->mesh_control42 && "
                       "!a9_src_live(I, 0) && !a9_src_live(I, 1)"),
     VirPackRule("PRIVATE_LOAD", 12, {0: 0x6F, 2: 0x54, 5: 0x02, 10: 0x02},
                 (_fb(25, 7, "dst"), _fb(33, 7, "s0"),

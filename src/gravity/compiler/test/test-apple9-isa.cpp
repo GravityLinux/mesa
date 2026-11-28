@@ -683,8 +683,23 @@ TEST(Apple9Isa, GoldenSubgroupMmaCfMeshObjectAndWaitPromotion)
    ms.mesh_release = true;
    EXPECT_TRUE(agx_apple9_pack_vir_instruction(&ms, &packed, &reason));
    EXPECT_TRUE(agx_apple9_instr_requires_prior_completion(&ms));
+   EXPECT_TRUE(agx_apple9_instr_is_async_producer(&ms));
+   EXPECT_EQ(agx_apple9_instr_fixed_producer_slot(&ms), 1u);
+   ms.producer_scoreboard_slot = 1;
+   EXPECT_TRUE(agx_apple9_pack_vir_instruction(&ms, &packed, &reason));
+   ms.producer_scoreboard_slot = 2;
+   EXPECT_FALSE(agx_apple9_pack_vir_instruction(&ms, &packed, &reason));
+   ms.producer_scoreboard_slot = 1;
    ms.srcs[1] = a9_kill(a9_gpr(64));
    EXPECT_FALSE(agx_apple9_pack_vir_instruction(&ms, &packed, &reason));
+
+   auto mss = a9_mk(AGX_APPLE9_VIR_MESH_SUBMIT_SCALAR, a9_dst_none(),
+                    {a9_kill(a9_gpr(4)), a9_kill(a9_gpr(5))}, 0, 0, 1);
+   EXPECT_TRUE(agx_apple9_instr_is_async_producer(&mss));
+   EXPECT_EQ(agx_apple9_instr_fixed_producer_slot(&mss), 1u);
+   EXPECT_TRUE(agx_apple9_pack_vir_instruction(&mss, &packed, &reason));
+   mss.producer_scoreboard_slot = 2;
+   EXPECT_FALSE(agx_apple9_pack_vir_instruction(&mss, &packed, &reason));
 
    /* 3. Dynamic DEP_MASK_12_17 across CF/barrier/return ops, NONE wait rejection, wide promotion. */
    for (auto op : {AGX_APPLE9_VIR_ABI_RETURN, AGX_APPLE9_VIR_DEVICE_FENCE,

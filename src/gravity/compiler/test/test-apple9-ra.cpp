@@ -1340,4 +1340,81 @@ TEST_F(Apple9RaTest, ZeroHi16RaCoalesceExpandGuardsAndPreStoreFence)
       EXPECT_LE(p.publication_count, AGX_APPLE9_PUBLICATION_COUNT);
       EXPECT_GT(verify_pack_all(&p), 0u);
    }
+
+   /* 5. MESH_SUBMIT_{CHANNEL,SCALAR} fixed slot-1 async tracking & inline fence wait. */
+   {
+      agx_apple9_vir_finish(&p);
+      agx_apple9_vir_init(&p);
+      auto *b0 = agx_apple9_block_create(&p);
+      agx_apple9_block_begin(&p, b0);
+      auto emit_phys = [&](agx_apple9_vir_instr ins) {
+         ASSERT_NE(agx_apple9_vir_append_to_block(&p, b0, &ins), nullptr);
+      };
+      agx_apple9_vir_instr mc = {};
+      mc.op = AGX_APPLE9_VIR_MESH_CONTROL;
+      mc.dst = a9_dst_none();
+      mc.nr_srcs = 2;
+      mc.srcs[0] = a9_gpr(4);
+      mc.srcs[0].half = 1;
+      mc.srcs[0].kill = 1;
+      mc.srcs[1] = a9_gpr(5);
+      mc.srcs[1].half = 1;
+      mc.srcs[1].kill = 1;
+      emit_phys(mc);
+
+      agx_apple9_vir_instr mch = {};
+      mch.op = AGX_APPLE9_VIR_MESH_SUBMIT_CHANNEL;
+      mch.dst = a9_dst_none();
+      mch.nr_srcs = 2;
+      mch.srcs[0] = a9_gpr(6);
+      mch.srcs[0].kill = 1;
+      mch.srcs[1] = a9_gpr(7);
+      mch.srcs[1].kill = 1;
+      mch.mesh_release = 1;
+      emit_phys(mch);
+
+      agx_apple9_vir_instr fence = {};
+      fence.op = AGX_APPLE9_VIR_DEVICE_FENCE;
+      fence.dst = a9_dst_none();
+      fence.immediate = AGX_APPLE9_FENCE_DEVICE;
+      emit_phys(fence);
+
+      agx_apple9_vir_instr msc = {};
+      msc.op = AGX_APPLE9_VIR_MESH_SUBMIT_SCALAR;
+      msc.dst = a9_dst_none();
+      msc.nr_srcs = 2;
+      msc.srcs[0] = a9_gpr(8);
+      msc.srcs[0].kill = 1;
+      msc.srcs[1] = a9_gpr(9);
+      msc.srcs[1].kill = 1;
+      emit_phys(msc);
+
+      agx_apple9_vir_instr halt = {};
+      halt.op = AGX_APPLE9_VIR_HALT;
+      halt.dst = a9_dst_none();
+      emit_phys(halt);
+
+      ASSERT_TRUE(agx_apple9_schedule_physical(&p, &reason)) << (reason ?: "");
+      unsigned standalone_waits = 0;
+      agx_apple9_foreach_instr_global(&p, _b, ins) {
+         if (ins->op == AGX_APPLE9_VIR_MESH_CONTROL)
+            EXPECT_EQ(ins->producer_scoreboard_slot, 1u);
+         else if (ins->op == AGX_APPLE9_VIR_MESH_SUBMIT_CHANNEL) {
+            EXPECT_EQ(ins->wait_mask, 0x01u);
+            EXPECT_EQ(ins->producer_scoreboard_slot, 1u);
+         } else if (ins->op == AGX_APPLE9_VIR_DEVICE_FENCE) {
+            EXPECT_EQ(ins->wait_mask, 0x01u);
+         } else if (ins->op == AGX_APPLE9_VIR_MESH_SUBMIT_SCALAR) {
+            EXPECT_EQ(ins->wait_mask, 0u);
+            EXPECT_EQ(ins->producer_scoreboard_slot, 1u);
+         } else if (ins->op == AGX_APPLE9_VIR_WAIT) {
+            EXPECT_EQ(ins->immediate, 0x01u);
+            standalone_waits++;
+         }
+      }
+      /* Only HALT (which has no inline wait field) needs a 2B WAIT(0x01)
+       * to drain the trailing unfenced MESH_SUBMIT_SCALAR. */
+      EXPECT_EQ(standalone_waits, 1u);
+      EXPECT_GT(verify_pack_all(&p), 0u);
+   }
 }
