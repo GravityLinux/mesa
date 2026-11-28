@@ -257,17 +257,9 @@ enum agx_apple9_vir_opcode {
    AGX_APPLE9_VIR_F2U16,
    AGX_APPLE9_VIR_F2I8,
    AGX_APPLE9_VIR_F2U8,
-   /* Native binary16 and bfloat16 conversions. Values occupy 32-bit SSA registers. */
-   AGX_APPLE9_VIR_F2F16,
+   /* Native binary16 and bfloat16 pack pseudos. Values occupy 32-bit SSA registers. */
    AGX_APPLE9_VIR_PACK_HALF_2X16,
-   AGX_APPLE9_VIR_F2BF,
    AGX_APPLE9_VIR_PACK_BFLOAT_2X16,
-   /* Native bfloat16 arithmetic in the low half of word-allocated SSA values;
-    * expanded post-RA to BF2_PART/BFFMA_PART + ZERO_HI16. */
-   AGX_APPLE9_VIR_BFADD,
-   AGX_APPLE9_VIR_BFSUB,
-   AGX_APPLE9_VIR_BFMUL,
-   AGX_APPLE9_VIR_BFFMA,
    AGX_APPLE9_VIR_PACK_UNORM_2X16,
    AGX_APPLE9_VIR_PACK_UNORM_4X8,
    AGX_APPLE9_VIR_PACK_SNORM_2X16,
@@ -892,9 +884,7 @@ union agx_apple9_vir_extra {
    struct {
       /* 16-bit 0x04 encoding (false = 32-bit 0x0C encoding). */
       bool is_16bit : 1;
-      /* Pre-expansion pseudo: emit 16-bit GET_SR + ZERO_HI16. */
-      bool zext16 : 1;
-      uint8_t _pad : 6;
+      uint8_t _pad : 7;
    } sr;
 
    /* AGX_APPLE9_VIR_EXTRA_FENCE (1 byte): TILE_FENCE. */
@@ -2016,15 +2006,7 @@ agx_apple9_vir_is_expand_pseudo(const struct agx_apple9_vir_instr *ins)
    case AGX_APPLE9_VIR_PACK_SRGB_4X8:
    case AGX_APPLE9_VIR_PACK_HALF_2X16:
    case AGX_APPLE9_VIR_PACK_BFLOAT_2X16:
-   case AGX_APPLE9_VIR_F2F16:
-   case AGX_APPLE9_VIR_F2BF:
-   case AGX_APPLE9_VIR_BFADD:
-   case AGX_APPLE9_VIR_BFSUB:
-   case AGX_APPLE9_VIR_BFMUL:
-   case AGX_APPLE9_VIR_BFFMA:
       return true;
-   case AGX_APPLE9_VIR_GET_SR:
-      return ins->u.sr.zext16;
    default:
       return false;
    }

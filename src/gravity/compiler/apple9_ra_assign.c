@@ -1768,7 +1768,9 @@ a9_assign_dest(struct a9_ra_ctx *rctx, struct agx_apple9_vir_instr *ins,
    uint64_t reusable[2] = {0, 0};
    unsigned extra_hint = UINT_MAX;
 
-   if (ins->op == AGX_APPLE9_VIR_MOV && ins->nr_srcs >= 1 && w == 1 &&
+   if ((ins->op == AGX_APPLE9_VIR_MOV ||
+        ins->op == AGX_APPLE9_VIR_ZERO_HI16) &&
+       ins->nr_srcs >= 1 && w == 1 &&
        a9_src_is_ssa(ins->srcs[0]) &&
        !apple9_ra_value_is_mem(rctx->spill, ins->srcs[0].value)) {
       unsigned sr = rctx->phys[ins->srcs[0].value];
@@ -3173,13 +3175,7 @@ a9_instr_compact_alu_eligible(const struct agx_apple9_vir_instr *ins)
    case AGX_APPLE9_VIR_IMM:
       return ins->immediate <= 0x7fu;
    case AGX_APPLE9_VIR_GET_SR:
-      return true;
-   case AGX_APPLE9_VIR_F2F16:
-   case AGX_APPLE9_VIR_F2BF:
-   case AGX_APPLE9_VIR_BFADD:
-   case AGX_APPLE9_VIR_BFSUB:
-   case AGX_APPLE9_VIR_BFMUL:
-   case AGX_APPLE9_VIR_BFFMA:
+   case AGX_APPLE9_VIR_ZERO_HI16:
       return true;
    default:
       return false;
@@ -3641,8 +3637,10 @@ a9_allocate_prepared(struct agx_apple9_vir_program *program,
                if (sv < orig_vcount && BITSET_TEST(constants, sv))
                   nr_web_members++;
             }
-         } else if (ins->op == AGX_APPLE9_VIR_MOV &&
-                    ins->dst.comps == 1 && ins->nr_srcs == 1) {
+         } else if ((ins->op == AGX_APPLE9_VIR_MOV ||
+                     ins->op == AGX_APPLE9_VIR_ZERO_HI16) &&
+                    ins->dst.comps == 1 && ins->nr_srcs == 1 &&
+                    a9_src_is_ssa(ins->srcs[0])) {
             uint32_t sv = ins->srcs[0].value;
             if (sv < orig_vcount && BITSET_TEST(constants, sv))
                nr_web_members++;
@@ -3696,8 +3694,10 @@ a9_allocate_prepared(struct agx_apple9_vir_program *program,
                phi_web_union_noninterfering(rctx.phi_web, rctx.web_members,
                                             phi_interf, orig_vcount, dv, member);
             }
-         } else if (ins->op == AGX_APPLE9_VIR_MOV &&
-                    ins->dst.comps == 1 && ins->nr_srcs == 1) {
+         } else if ((ins->op == AGX_APPLE9_VIR_MOV ||
+                     ins->op == AGX_APPLE9_VIR_ZERO_HI16) &&
+                    ins->dst.comps == 1 && ins->nr_srcs == 1 &&
+                    a9_src_is_ssa(ins->srcs[0])) {
             uint32_t dv = ins->dst.value;
             uint32_t sv = ins->srcs[0].value;
             if (dv >= orig_vcount || sv >= orig_vcount)
@@ -3787,8 +3787,10 @@ a9_allocate_prepared(struct agx_apple9_vir_program *program,
                   goto cleanup;
                }
             }
-         } else if (ins->op == AGX_APPLE9_VIR_MOV &&
-                    ins->dst.comps == 1 && ins->nr_srcs == 1) {
+         } else if ((ins->op == AGX_APPLE9_VIR_MOV ||
+                     ins->op == AGX_APPLE9_VIR_ZERO_HI16) &&
+                    ins->dst.comps == 1 && ins->nr_srcs == 1 &&
+                    a9_src_is_ssa(ins->srcs[0])) {
             uint32_t dv = ins->dst.value;
             uint32_t sv = ins->srcs[0].value;
             if (dv >= orig_vcount || sv >= orig_vcount)

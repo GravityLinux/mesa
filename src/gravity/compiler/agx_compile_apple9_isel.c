@@ -340,6 +340,14 @@ apple9_buffer_address(struct apple9_dag_lower *lower, unsigned argument)
    return address;
 }
 
+static uint32_t
+apple9_dag_emit_zero_hi16(struct apple9_dag_lower *lower, uint32_t value)
+{
+   if (value == AGX_APPLE9_VREG_INVALID)
+      return value;
+   return apple9_dag_emit(lower, AGX_APPLE9_VIR_ZERO_HI16, &value, 1, 0);
+}
+
 uint32_t
 apple9_dag_system(struct apple9_dag_lower *lower,
                   struct apple9_system_source system)
@@ -351,15 +359,16 @@ apple9_dag_system(struct apple9_dag_lower *lower,
    }
    if (lower->cache.system_vreg[system.selector] == AGX_APPLE9_VREG_INVALID) {
       if (system.zext16) {
-         lower->cache.system_vreg[system.selector] = apple9_dag_emit(
+         uint32_t sr_val = apple9_dag_emit(
             lower, AGX_APPLE9_VIR_GET_SR, NULL, 0, system.selector);
-         if (lower->cache.system_vreg[system.selector] != AGX_APPLE9_VREG_INVALID) {
+         if (sr_val != AGX_APPLE9_VREG_INVALID) {
             struct agx_apple9_vir_instr *sr =
                agx_apple9_block_last_instr(lower->program.current_block);
             sr->u.sr.is_16bit = true;
-            sr->u.sr.zext16 = true;
             sr->producer_scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_AUTO;
+            sr_val = apple9_dag_emit_zero_hi16(lower, sr_val);
          }
+         lower->cache.system_vreg[system.selector] = sr_val;
       } else {
          /* Multi-slot async GET_SR reaches r0..r95 and auto-compacts to the
           * 4-byte form when allocated below r64. */
@@ -559,7 +568,8 @@ apple9_try_lower_f2bf_alu(struct apple9_dag_lower *lower, nir_scalar f2bf_s,
 
    nir_op iop = nir_scalar_alu_op(inner_s);
    nir_scalar a, b, c;
-   enum agx_apple9_vir_opcode vop;
+   enum agx_apple9_vir_opcode vop = AGX_APPLE9_VIR_BF2_PART;
+   uint32_t bf_mode = AGX_APPLE9_BF2_ADD;
    unsigned arity = 2;
    if (iop == nir_op_fadd) {
       bool neg0 = false, neg1 = false;
@@ -571,26 +581,27 @@ apple9_try_lower_f2bf_alu(struct apple9_dag_lower *lower, nir_scalar f2bf_s,
          nir_scalar tmp = a;
          a = b;
          b = tmp;
-         vop = AGX_APPLE9_VIR_BFSUB;
+         bf_mode = AGX_APPLE9_BF2_SUB;
       } else {
-         vop = neg1 ? AGX_APPLE9_VIR_BFSUB : AGX_APPLE9_VIR_BFADD;
+         bf_mode = neg1 ? AGX_APPLE9_BF2_SUB : AGX_APPLE9_BF2_ADD;
       }
    } else if (iop == nir_op_fsub) {
       if (!apple9_chase_bf2f(nir_scalar_chase_alu_src(inner_s, 0), &a, NULL) ||
           !apple9_chase_bf2f(nir_scalar_chase_alu_src(inner_s, 1), &b, NULL))
          return AGX_APPLE9_VREG_INVALID;
-      vop = AGX_APPLE9_VIR_BFSUB;
+      bf_mode = AGX_APPLE9_BF2_SUB;
    } else if (iop == nir_op_fmul) {
       if (!apple9_chase_bf2f(nir_scalar_chase_alu_src(inner_s, 0), &a, NULL) ||
           !apple9_chase_bf2f(nir_scalar_chase_alu_src(inner_s, 1), &b, NULL))
          return AGX_APPLE9_VREG_INVALID;
-      vop = AGX_APPLE9_VIR_BFMUL;
+      bf_mode = AGX_APPLE9_BF2_MUL;
    } else if (iop == nir_op_ffma) {
       if (!apple9_chase_bf2f(nir_scalar_chase_alu_src(inner_s, 0), &a, NULL) ||
           !apple9_chase_bf2f(nir_scalar_chase_alu_src(inner_s, 1), &b, NULL) ||
           !apple9_chase_bf2f(nir_scalar_chase_alu_src(inner_s, 2), &c, NULL))
          return AGX_APPLE9_VREG_INVALID;
-      vop = AGX_APPLE9_VIR_BFFMA;
+      vop = AGX_APPLE9_VIR_BFFMA_PART;
+      bf_mode = 0;
       arity = 3;
    } else {
       return AGX_APPLE9_VREG_INVALID;
@@ -606,7 +617,8 @@ apple9_try_lower_f2bf_alu(struct apple9_dag_lower *lower, nir_scalar f2bf_s,
       if (srcs[2] == AGX_APPLE9_VREG_INVALID)
          return AGX_APPLE9_VREG_INVALID;
    }
-   return apple9_dag_emit(lower, vop, srcs, arity, 0);
+   uint32_t part = apple9_dag_emit(lower, vop, srcs, arity, bf_mode);
+   return apple9_dag_emit_zero_hi16(lower, part);
 }
 
 
@@ -2818,9 +2830,16 @@ apple9_lower_dag_scalar(struct apple9_dag_lower *lower, nir_scalar scalar)
                return AGX_APPLE9_VREG_INVALID;
             }
             uint32_t source = apple9_lower_dag_scalar(lower, source_scalar);
-            if (source != AGX_APPLE9_VREG_INVALID)
-               value = apple9_dag_emit(lower,
-                  narrow ? AGX_APPLE9_VIR_F2F16 : AGX_APPLE9_VIR_UNPACK_HALF, &source, 1, half);
+            if (source != AGX_APPLE9_VREG_INVALID) {
+               if (narrow) {
+                  uint32_t conv =
+                     apple9_dag_emit(lower, AGX_APPLE9_VIR_HALF_CONV, &source, 1, 0);
+                  value = apple9_dag_emit_zero_hi16(lower, conv);
+               } else {
+                  value = apple9_dag_emit(lower, AGX_APPLE9_VIR_UNPACK_HALF,
+                                          &source, 1, half);
+               }
+            }
          } else if (op == nir_op_bfmul || op == nir_op_bffma) {
             if (apple9_bf16_denorm_preserve(lower)) {
                lower->reason = "Apple9 bfloat16 ALU requires denorm-preserve lowering";
@@ -2843,9 +2862,10 @@ apple9_lower_dag_scalar(struct apple9_dag_lower *lower, nir_scalar scalar)
                   lower->reason = "unsupported Apple9 bfloat16 ALU width";
                return AGX_APPLE9_VREG_INVALID;
             }
-            value = apple9_dag_emit(
-               lower, op == nir_op_bffma ? AGX_APPLE9_VIR_BFFMA : AGX_APPLE9_VIR_BFMUL,
-               srcs, arity, 0);
+            uint32_t part = apple9_dag_emit(
+               lower, op == nir_op_bffma ? AGX_APPLE9_VIR_BFFMA_PART : AGX_APPLE9_VIR_BF2_PART,
+               srcs, arity, op == nir_op_bffma ? 0u : AGX_APPLE9_BF2_MUL);
+            value = apple9_dag_emit_zero_hi16(lower, part);
          } else if (op == nir_op_f2bf || op == nir_op_bf2f) {
             nir_scalar source_scalar = nir_scalar_chase_alu_src(scalar, 0);
             if ((op == nir_op_f2bf && source_scalar.def->bit_size != 32) ||
@@ -2859,8 +2879,10 @@ apple9_lower_dag_scalar(struct apple9_dag_lower *lower, nir_scalar scalar)
                uint32_t source = apple9_lower_dag_scalar(lower, source_scalar);
                if (source != AGX_APPLE9_VREG_INVALID) {
                   if (op == nir_op_f2bf) {
-                     value = apple9_dag_emit(lower, AGX_APPLE9_VIR_F2BF,
-                                             &source, 1, 0);
+                     uint32_t conv = apple9_dag_emit(
+                        lower, AGX_APPLE9_VIR_HALF_CONV, &source, 1,
+                        AGX_APPLE9_HALF_CONV_BFLOAT);
+                     value = apple9_dag_emit_zero_hi16(lower, conv);
                   } else {
                      value = apple9_dag_shift_imm(lower, nir_op_ishl, source, 16);
                   }
@@ -2922,7 +2944,9 @@ apple9_lower_dag_scalar(struct apple9_dag_lower *lower, nir_scalar scalar)
                return source;
             uint32_t upper;
             if (apple9_const_u32(inputs[1], &upper) && upper == 0) {
-               value = apple9_dag_emit(lower, AGX_APPLE9_VIR_F2F16, &source, 1, 0);
+               uint32_t conv =
+                  apple9_dag_emit(lower, AGX_APPLE9_VIR_HALF_CONV, &source, 1, 0);
+               value = apple9_dag_emit_zero_hi16(lower, conv);
             } else {
                uint32_t sources[] = {source,
                   apple9_lower_dag_scalar(lower, inputs[1])};

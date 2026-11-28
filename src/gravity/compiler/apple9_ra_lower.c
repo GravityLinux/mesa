@@ -791,6 +791,18 @@ apple9_ra_lower_to_physical_vir(struct agx_apple9_vir_program *program,
              a9_src_at(ins, 0).kill)
             ins->dst.value = a9_src_at(ins, 0).value;
 
+         /* ZERO_HI16 clears dst[31:16] in-place. When RA did not coalesce
+          * dst == src0 (e.g. src0 remains live), copy src0 into dst first. */
+         if (ins->op == AGX_APPLE9_VIR_ZERO_HI16 && ins->nr_srcs == 1 &&
+             a9_dst_is_gpr(ins->dst) && a9_src_is_gpr(ins->srcs[0]) &&
+             ins->dst.value != ins->srcs[0].value) {
+            ok = a9_emit_phys_copy(program, ins, ins->dst.value,
+                                   ins->srcs[0].value, &num_copies);
+            if (!ok)
+               break;
+            ins->srcs[0] = a9_gpr(ins->dst.value);
+         }
+
          /* Shader-local private arrays follow the 16B-aligned spill region. */
          if (ins->op == AGX_APPLE9_VIR_PRIVATE_LOAD ||
              ins->op == AGX_APPLE9_VIR_PRIVATE_STORE)

@@ -121,6 +121,7 @@ fold_integer(struct agx_apple9_vir_instr *I, const bool *constant,
    case AGX_APPLE9_VIR_IANDN: value = c[0] & ~c[1]; break;
    case AGX_APPLE9_VIR_IOR: value = c[0] | c[1]; break;
    case AGX_APPLE9_VIR_IXOR: value = c[0] ^ c[1]; break;
+   case AGX_APPLE9_VIR_ZERO_HI16: value = c[0] & 0xffffu; break;
    case AGX_APPLE9_VIR_ISHR:
    case AGX_APPLE9_VIR_USHR:
    case AGX_APPLE9_VIR_ISHL: {
@@ -1027,8 +1028,40 @@ fold_uniform_stores(struct agx_apple9_vir_program *p)
    return true;
 }
 
-/* Whether operand `slot` of I is the constant `value`: an inline immediate,
- * a uniform word the constant table names, or an SSA IMM definition. */
+/* Return the constant value of operand `slot` of I when it is an inline
+ * immediate, a uniform word named by the constant table, or an SSA IMM def. */
+static bool
+source_constant_u32(struct agx_apple9_vir_instr *const *defs,
+                    unsigned value_count,
+                    const struct agx_apple9_uniform_constants *constants,
+                    const struct agx_apple9_vir_instr *I, unsigned slot,
+                    uint32_t *out)
+{
+   if (slot >= I->nr_srcs)
+      return false;
+   struct a9_src s = a9_src_at(I, slot);
+   if (s.kind == A9_LOC_IMM) {
+      *out = s.value;
+      return true;
+   }
+   if (s.kind == A9_LOC_UNIFORM) {
+      if (constants && s.value >= constants->base &&
+          s.value < constants->base + constants->count) {
+         *out = constants->values[s.value - constants->base];
+         return true;
+      }
+      return false;
+   }
+   if (a9_src_is_ssa(s) && s.value < value_count) {
+      const struct agx_apple9_vir_instr *D = defs[s.value];
+      if (D && D->op == AGX_APPLE9_VIR_IMM) {
+         *out = D->immediate;
+         return true;
+      }
+   }
+   return false;
+}
+
 static bool
 source_is_constant(struct agx_apple9_vir_instr *const *defs,
                    unsigned value_count,
@@ -1036,21 +1069,50 @@ source_is_constant(struct agx_apple9_vir_instr *const *defs,
                    const struct agx_apple9_vir_instr *I, unsigned slot,
                    uint32_t value)
 {
-   if (slot >= I->nr_srcs)
+   uint32_t c = 0;
+   return source_constant_u32(defs, value_count, constants, I, slot, &c) &&
+          c == value;
+}
+
+/* Whether operand `slot` of `R` reads only bits [15:0] natively (without
+ * needing a `.half` source modifier). */
+static bool
+reader_only_uses_lo16(struct agx_apple9_vir_instr *const *defs,
+                      unsigned value_count,
+                      const struct agx_apple9_uniform_constants *constants,
+                      const struct agx_apple9_vir_instr *R, unsigned slot)
+{
+   struct a9_src s = a9_src_at(R, slot);
+   if (s.half && !s.hi)
+      return true;
+   switch (R->op) {
+   case AGX_APPLE9_VIR_BF2_PART:
+   case AGX_APPLE9_VIR_BFFMA_PART:
+   case AGX_APPLE9_VIR_ZERO_HI16:
+      return true;
+   case AGX_APPLE9_VIR_UNPACK_HALF:
+      return R->immediate == 0;
+   case AGX_APPLE9_VIR_HALF_CONV:
+      return (R->immediate & AGX_APPLE9_HALF_CONV_WIDEN) &&
+             !(R->immediate & AGX_APPLE9_HALF_CONV_SRC_HI);
+   case AGX_APPLE9_VIR_ISHL:
+      if (R->nr_srcs == 1) {
+         unsigned shift = R->immediate & 31u;
+         unsigned width = R->immediate >> AGX_APPLE9_SHIFT_WIDTH_SHIFT;
+         return shift >= 16u || (width > 0 && width <= 16u);
+      }
       return false;
-   struct a9_src s = a9_src_at(I, slot);
-   if (s.kind == A9_LOC_IMM)
-      return s.value == value;
-   if (s.kind == A9_LOC_UNIFORM) {
-      return constants && s.value >= constants->base &&
-             s.value < constants->base + constants->count &&
-             constants->values[s.value - constants->base] == value;
+   case AGX_APPLE9_VIR_IAND:
+      if (R->nr_srcs == 2 && slot < 2) {
+         uint32_t mask = 0;
+         return source_constant_u32(defs, value_count, constants, R, 1u - slot,
+                                    &mask) &&
+                (mask & 0xffff0000u) == 0;
+      }
+      return false;
+   default:
+      return false;
    }
-   if (a9_src_is_ssa(s) && s.value < value_count) {
-      const struct agx_apple9_vir_instr *D = defs[s.value];
-      return D && D->op == AGX_APPLE9_VIR_IMM && D->immediate == value;
-   }
-   return false;
 }
 
 /* Recognize a 16-bit extract or extension of a 32-bit register x: x & 0xffff,
@@ -1147,6 +1209,7 @@ fold_half_sources(struct agx_apple9_vir_program *p,
    agx_apple9_foreach_instr_global(p, _b, I) {
       total_uses += I->nr_srcs;
       if (I->op == AGX_APPLE9_VIR_UNPACK_HALF ||
+          I->op == AGX_APPLE9_VIR_ZERO_HI16 ||
           I->op == AGX_APPLE9_VIR_IAND ||
           I->op == AGX_APPLE9_VIR_USHR ||
           I->op == AGX_APPLE9_VIR_ISHR)
@@ -1196,6 +1259,60 @@ fold_half_sources(struct agx_apple9_vir_program *p,
 
    bool modified = false;
    agx_apple9_foreach_instr_global(p, _b, D) {
+      if (D->op == AGX_APPLE9_VIR_ZERO_HI16 && a9_dst_is_ssa(D->dst) &&
+          D->dst.comps == 1 && D->dst.value < vcount &&
+          D->nr_srcs == 1 && a9_src_is_ssa(D->srcs[0]) &&
+          D->srcs[0].value < vcount && use_head[D->dst.value] != UINT32_MAX) {
+         const uint32_t x = D->srcs[0].value;
+         const bool x_same_block =
+            defs[x] && agx_apple9_instr_block(defs[x]) == agx_apple9_instr_block(D);
+         bool all = true;
+         for (uint32_t u = use_head[D->dst.value]; u != UINT32_MAX && all;
+              u = nodes[u].next) {
+            struct agx_apple9_vir_instr *R = nodes[u].instruction;
+            const unsigned slot = nodes[u].source;
+            if (!x_same_block &&
+                agx_apple9_instr_block(R) != agx_apple9_instr_block(D)) {
+               all = false;
+               break;
+            }
+            if (reader_only_uses_lo16(defs, vcount, constants, R, slot))
+               continue;
+            const struct agx_apple9_vir_opcode_info *r_info =
+               agx_apple9_vir_opcode_info(R->op);
+            all = slot < 4 && r_info && !a9_dst_is_pub(R->dst) &&
+                  (r_info->props & AGX_APPLE9_VIR_PROP_INT_HALF_SRC) &&
+                  !R->saturate && !R->immediate &&
+                  (r_info->half_src_mask & BITFIELD_BIT(slot)) &&
+                  !a9_src_at(R, slot).half;
+         }
+         if (all) {
+            modified = true;
+            uint32_t cur = use_head[D->dst.value];
+            use_head[D->dst.value] = UINT32_MAX;
+            use_tail[D->dst.value] = UINT32_MAX;
+            while (cur != UINT32_MAX) {
+               uint32_t next = nodes[cur].next;
+               struct agx_apple9_vir_instr *R = nodes[cur].instruction;
+               unsigned source = nodes[cur].source;
+               bool native_lo =
+                  reader_only_uses_lo16(defs, vcount, constants, R, source);
+               struct a9_src *rs = a9_src_ptr(R, source);
+               rs->value = x;
+               if (!native_lo)
+                  rs->half = true;
+               nodes[cur].source = source;
+               nodes[cur].next = UINT32_MAX;
+               if (use_tail[x] == UINT32_MAX)
+                  use_head[x] = cur;
+               else
+                  nodes[use_tail[x]].next = cur;
+               use_tail[x] = cur;
+               cur = next;
+            }
+         }
+         continue;
+      }
       uint32_t x;
       bool hi, sext;
       if (!a9_dst_is_ssa(D->dst) || D->dst.value >= vcount ||
