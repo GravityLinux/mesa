@@ -3377,6 +3377,10 @@ a9_instr_compact_alu_eligible(const struct agx_apple9_vir_instr *ins)
       return ins->u.sr.kind != AGX_APPLE9_GET_SR_SYNC;
    case AGX_APPLE9_VIR_F2F16:
    case AGX_APPLE9_VIR_F2BF:
+   case AGX_APPLE9_VIR_BFADD:
+   case AGX_APPLE9_VIR_BFSUB:
+   case AGX_APPLE9_VIR_BFMUL:
+   case AGX_APPLE9_VIR_BFFMA:
       return true;
    default:
       return false;

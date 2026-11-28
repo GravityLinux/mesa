@@ -239,13 +239,20 @@ soft_fma(nir_builder *b, nir_def *x, nir_def *y, nir_def *z)
    nir_def *s = two_sum(b, s1, t, &e2);
    nir_def *result = pack(b, s, E, nir_fadd(b, e2, rt));
 
-   /* Infinity times a subnormal is infinity (native DAZ gives NaN); then
-    * add the addend natively, which handles infinite and finite z. */
+   /* Infinity times a subnormal is infinity (native DAZ gives NaN), while
+    * infinity times zero is NaN per IEEE 754; otherwise add z natively.
+    * When the product is finite zero, preserve signed-zero rules for 0 + z. */
    nir_def *sign = nir_iand_imm(b, nir_ixor(b, x, y), F32_SIGN);
+   nir_def *zero_sum = nir_bcsel(b, is_zero(b, z),
+                                 nir_iand(b, sign, nir_iand_imm(b, z, F32_SIGN)),
+                                 z);
+   result = nir_bcsel(b, prod_zero, zero_sum, result);
    nir_def *inf = nir_ior_imm(b, sign, F32_EXP_MASK);
    nir_def *any_inf = nir_ior(b, nir_ieq_imm(b, nir_iand_imm(b, x, ~F32_SIGN), F32_EXP_MASK),
                               nir_ieq_imm(b, nir_iand_imm(b, y, ~F32_SIGN), F32_EXP_MASK));
-   return nir_bcsel(b, any_inf, nir_fadd(b, inf, z), result);
+   nir_def *inf_res = nir_bcsel(b, prod_zero, nir_imm_int(b, 0x7fc00000u),
+                                nir_fadd(b, inf, z));
+   return nir_bcsel(b, any_inf, inf_res, result);
 }
 
 /* Integer key ordering finite floats and infinities, with -0 == +0. */
@@ -462,13 +469,79 @@ filter(const nir_alu_instr *alu)
    return preserve_op(alu) && alu->def.num_components == 1;
 }
 
+struct preserve_opts {
+   bool preserve_f32;
+   bool preserve_f2bf;
+};
+
+static bool
+bf16_preserve_op(const nir_alu_instr *alu, bool preserve_f2bf)
+{
+   return alu->op == nir_op_bfmul || alu->op == nir_op_bffma ||
+          (preserve_f2bf && alu->op == nir_op_f2bf);
+}
+
 static bool
 scalar_filter(const nir_instr *instr, const void *data)
 {
    if (instr->type != nir_instr_type_alu)
       return false;
+   const struct preserve_opts *opts = data;
    nir_alu_instr *alu = nir_instr_as_alu(instr);
-   return alu->def.num_components > 1 && preserve_op(alu);
+   return alu->def.num_components > 1 &&
+          (bf16_preserve_op(alu, opts->preserve_f2bf) ||
+           (opts->preserve_f32 && preserve_op(alu)));
+}
+
+/* IEEE-754 round-to-nearest-even FP32 -> BF16 narrowing that preserves
+ * subnormals (hardware F2BF flushes FP32 subnormal inputs to zero). */
+static nir_def *
+build_f2bf_preserve(nir_builder *b, nir_def *x)
+{
+   nir_def *exp = nir_iand_imm(b, x, 0x7f800000u);
+   nir_def *frac = nir_iand_imm(b, x, 0x007fffffu);
+   nir_def *is_nan = nir_iand(b, nir_ieq_imm(b, exp, 0x7f800000u),
+                              nir_ine_imm(b, frac, 0));
+   nir_def *hi = nir_ushr_imm(b, x, 16);
+   nir_def *lsb = nir_iand_imm(b, hi, 1);
+   nir_def *bias = nir_iadd_imm(b, lsb, 0x7fffu);
+   nir_def *rounded = nir_ushr_imm(b, nir_iadd(b, x, bias), 16);
+   nir_def *nan_res = nir_ior_imm(b, hi, 0x0040u);
+   return nir_u2u16(b, nir_bcsel(b, is_nan, nan_res, rounded));
+}
+
+/* Widen BF16 to FP32 bits via integer shift so nir_opt_constant_folding under
+ * DenormFlushToZeroFloat32 cannot flush a constant BF16 subnormal to zero
+ * before the denorm-preserving guard inspects its bits. */
+static nir_def *
+widen_bf16_bits(nir_builder *b, nir_def *v)
+{
+   return nir_ishl_imm(b, nir_u2u32(b, v), 16);
+}
+
+static void
+lower_bf16_to_fp32(nir_builder *b, nir_alu_instr *alu,
+                   struct util_dynarray *work)
+{
+   b->cursor = nir_before_instr(&alu->instr);
+   if (alu->op == nir_op_f2bf) {
+      nir_def_replace(&alu->def,
+                      build_f2bf_preserve(b, nir_ssa_for_alu_src(b, alu, 0)));
+      return;
+   }
+   nir_def *a = widen_bf16_bits(b, nir_ssa_for_alu_src(b, alu, 0));
+   nir_def *y = widen_bf16_bits(b, nir_ssa_for_alu_src(b, alu, 1));
+   nir_def *res;
+   if (alu->op == nir_op_bfmul) {
+      res = nir_fmul(b, a, y);
+   } else {
+      nir_def *c = widen_bf16_bits(b, nir_ssa_for_alu_src(b, alu, 2));
+      res = nir_ffma(b, a, y, c);
+   }
+   nir_alu_instr *fp32_alu = nir_def_as_alu(res);
+   if (fp32_alu)
+      util_dynarray_append(work, fp32_alu);
+   nir_def_replace(&alu->def, build_f2bf_preserve(b, res));
 }
 
 static void
@@ -504,26 +577,49 @@ lower(nir_builder *b, nir_alu_instr *alu)
 bool
 agx_nir_lower_apple9_denorm_preserve(nir_shader *shader)
 {
-   if (!nir_is_denorm_preserve(shader->info.float_controls_execution_mode, 32))
+   const unsigned mode = shader->info.float_controls_execution_mode;
+   const bool preserve_f32 = nir_is_denorm_preserve(mode, 32);
+   const bool preserve_f16 = nir_is_denorm_preserve(mode, 16);
+   const bool ftz_f32 = nir_is_denorm_flush_to_zero(mode, 32);
+   if (!preserve_f32 && !preserve_f16)
       return false;
 
-   bool progress = nir_lower_alu_to_scalar(shader, scalar_filter, NULL);
+   /* Narrowing FP32 -> BF16 preserves FP32 subnormals unless FP32 FTZ is
+    * explicitly active. Existing FP32 ops are only wrapped under preserve_f32
+    * so DenormPreserveFloat16 never overrides DenormFlushToZeroFloat32. */
+   const struct preserve_opts opts = {
+      .preserve_f32 = preserve_f32,
+      .preserve_f2bf = preserve_f32 || (preserve_f16 && !ftz_f32),
+   };
+   bool progress = nir_lower_alu_to_scalar(shader, scalar_filter,
+                                           (void *)&opts);
    nir_foreach_function_impl(impl, shader) {
+      struct util_dynarray bf_work;
       struct util_dynarray work;
+      util_dynarray_init(&bf_work, NULL);
       util_dynarray_init(&work, NULL);
       nir_foreach_block(block, impl) {
          nir_foreach_instr(instr, block) {
-            if (instr->type == nir_instr_type_alu &&
-                filter(nir_instr_as_alu(instr)))
-               util_dynarray_append(&work, nir_instr_as_alu(instr));
+            if (instr->type != nir_instr_type_alu)
+               continue;
+            nir_alu_instr *alu = nir_instr_as_alu(instr);
+            if (bf16_preserve_op(alu, opts.preserve_f2bf) &&
+                alu->def.num_components == 1)
+               util_dynarray_append(&bf_work, alu);
+            else if (preserve_f32 && filter(alu))
+               util_dynarray_append(&work, alu);
          }
       }
       nir_builder b = nir_builder_create(impl);
+      util_dynarray_foreach(&bf_work, nir_alu_instr *, alu)
+         lower_bf16_to_fp32(&b, *alu, &work);
       util_dynarray_foreach(&work, nir_alu_instr *, alu)
          lower(&b, *alu);
-      progress |= work.size != 0;
-      nir_progress(work.size != 0, impl, nir_metadata_none);
+      bool impl_progress = bf_work.size != 0 || work.size != 0;
+      progress |= impl_progress;
+      nir_progress(impl_progress, impl, nir_metadata_none);
       util_dynarray_fini(&work);
+      util_dynarray_fini(&bf_work);
    }
    return progress;
 }

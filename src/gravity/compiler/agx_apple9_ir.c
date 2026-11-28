@@ -3054,6 +3054,55 @@ agx_apple9_expand_pseudos(struct agx_apple9_vir_program *program,
             agx_apple9_vir_remove(program, ins);
             break;
          }
+         case AGX_APPLE9_VIR_BFADD:
+         case AGX_APPLE9_VIR_BFSUB:
+         case AGX_APPLE9_VIR_BFMUL:
+         case AGX_APPLE9_VIR_BFFMA: {
+            const bool is_fma = ins->op == AGX_APPLE9_VIR_BFFMA;
+            const unsigned arity = is_fma ? 3u : 2u;
+            if (ins->immediate || !a9_dst_is_gpr(ins->dst) ||
+                ins->nr_srcs != arity ||
+                ins->dst.value >= AGX_APPLE9_GPR_COUNT) {
+               if (reason)
+                  *reason = "Apple9 bfloat16 ALU pseudo has an invalid contract";
+               return false;
+            }
+            struct agx_apple9_vir_instr part = {
+               .op = is_fma ? AGX_APPLE9_VIR_BFFMA_PART
+                            : AGX_APPLE9_VIR_BF2_PART,
+               .dst = ins->dst,
+               .nr_srcs = arity,
+               .immediate = ins->op == AGX_APPLE9_VIR_BFSUB ? AGX_APPLE9_BF2_SUB
+                          : ins->op == AGX_APPLE9_VIR_BFMUL ? AGX_APPLE9_BF2_MUL
+                                                            : AGX_APPLE9_BF2_ADD,
+               .scoreboard_slot = ins->scoreboard_slot,
+               .producer_scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_NONE,
+            };
+            for (unsigned s = 0; s < arity; ++s) {
+               struct a9_src src = a9_src_at(ins, s);
+               if (!a9_src_is_gpr(src) || src.value >= AGX_APPLE9_GPR_COUNT) {
+                  if (reason)
+                     *reason = "Apple9 bfloat16 ALU source must be a GPR";
+                  return false;
+               }
+               part.srcs[s] = src;
+            }
+            struct agx_apple9_vir_instr zero_hi = {
+               .op = AGX_APPLE9_VIR_ZERO_HI16,
+               .dst = ins->dst,
+               .nr_srcs = 0,
+               .scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_NONE,
+               .producer_scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_NONE,
+            };
+            if (!agx_apple9_vir_insert_before(program, ins, &part) ||
+                !agx_apple9_vir_insert_before(program, ins, &zero_hi)) {
+               if (reason)
+                  *reason = "out of memory expanding Apple9 bfloat16 ALU pseudo";
+               return false;
+            }
+            agx_apple9_vir_remove(program, ins);
+            break;
+         }
          case AGX_APPLE9_VIR_GET_SR: {
             if (ins->u.sr.kind != AGX_APPLE9_GET_SR_ZEXT16)
                break;

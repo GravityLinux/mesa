@@ -232,14 +232,14 @@ apple9_ra_schedule_resources(const struct agx_apple9_vir_instr *ins,
       *writes |= APPLE9_RA_SCHED_PREDICATE;
       return;
    case AGX_APPLE9_VIR_PUBLICATION_TUPLE:
-      /* Texture parameter tuples are unordered with independent texture pairs
-       * (publications are allocated post-schedule) while still observing
-       * publication_handoff and IMAGE_STORE boundaries. Non-texture tuples
-       * (image/block stores, depth pairs) and single-word exports keep strict
-       * publication order so store tuples never pile up past the hardware bank. */
+      /* Texture parameter tuples (including 1D PUB_LAYOUT_SINGLE) are unordered
+       * with independent texture pairs (publications are allocated
+       * post-schedule) while still observing publication_handoff and
+       * IMAGE_STORE boundaries. Non-texture tuples (image/block stores, depth
+       * pairs) keep strict publication order so store tuples never pile up past
+       * the hardware bank. */
       *reads |= APPLE9_RA_SCHED_PUBLICATION;
-      if (!is_tex_publication_tuple(ins) ||
-          ins->u.pub.layout == AGX_APPLE9_PUB_LAYOUT_SINGLE)
+      if (!is_tex_publication_tuple(ins))
          *writes |= APPLE9_RA_SCHED_PUBLICATION;
       return;
    default:

@@ -1208,32 +1208,17 @@ fold_half_sources(struct agx_apple9_vir_program *p,
       for (uint32_t u = use_head[D->dst.value]; u != UINT32_MAX && all;
            u = nodes[u].next) {
          struct agx_apple9_vir_instr *R = nodes[u].instruction;
-         /* An earlier FMA multiplicand swap can relocate src[1] to src[0]. */
-         if (R->op == AGX_APPLE9_VIR_FMA && nodes[u].source == 1 &&
-             R->nr_srcs >= 2 &&
-             (!a9_src_is_ssa(R->srcs[1]) || R->srcs[1].value != D->dst.value) &&
-             a9_src_is_ssa(R->srcs[0]) && R->srcs[0].value == D->dst.value)
-            nodes[u].source = 0;
          const unsigned slot = nodes[u].source;
          const struct agx_apple9_vir_opcode_info *r_info =
             agx_apple9_vir_opcode_info(R->op);
-         const bool fma = R->op == AGX_APPLE9_VIR_FMA;
-         /* FMA's multiplicands commute: a half in A moves to B, which takes
-          * a low half, when B is an ordinary register. */
-         const bool fma_swap = fma && slot == 0 && !hi && R->nr_srcs >= 2 &&
-            a9_src_is_ssa(R->srcs[0]) && a9_src_is_ssa(R->srcs[1]) &&
-            !R->srcs[0].half && !R->srcs[1].half &&
-            R->srcs[1].value != D->dst.value;
          bool reader_ok = false;
          if (slot < 4 && r_info && !a9_dst_is_pub(R->dst)) {
             const uint8_t bit = BITFIELD_BIT(slot);
             if (fp16) {
-               const bool direct_ok =
+               reader_ok =
                   (r_info->props & AGX_APPLE9_VIR_PROP_FP16_HALF_SRC) &&
                   (r_info->half_src_mask & bit) &&
                   (!hi || (r_info->half_src_hi_mask & bit));
-               reader_ok = direct_ok ||
-                           (fma_swap && (r_info->half_src_mask & BITFIELD_BIT(1)));
             } else {
                reader_ok =
                   (r_info->props & AGX_APPLE9_VIR_PROP_INT_HALF_SRC) &&
@@ -1257,12 +1242,6 @@ fold_half_sources(struct agx_apple9_vir_program *p,
          uint32_t next = nodes[cur].next;
          struct agx_apple9_vir_instr *R = nodes[cur].instruction;
          unsigned source = nodes[cur].source;
-         if (fp16 && R->op == AGX_APPLE9_VIR_FMA && source == 0) {
-            struct a9_src tmp = R->srcs[0];
-            R->srcs[0] = R->srcs[1];
-            R->srcs[1] = tmp;
-            source = 1;
-         }
          struct a9_src *rs = a9_src_ptr(R, source);
          rs->value = x;
          rs->half = true;

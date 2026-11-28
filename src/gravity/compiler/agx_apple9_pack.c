@@ -817,11 +817,17 @@ pack_fma_common(const struct agx_apple9_vir_instr *I,
    set_bits(bytes, 36, 1, !!(neg_mask & 4));
    set_bits(bytes, 59, 1, !!(neg_mask & 1) ^ !!(neg_mask & 2));
    if (!is_half && half_mask) {
-      if ((half_mask & 1) || sext_mask || (hi_mask & 2) ||
+      if (sext_mask || (hi_mask & ~half_mask) ||
           (half_mask & inline_mask) || compact)
          return false;
-      if (half_mask & 2)
+      if (half_mask & 1) {
+         set_bits(bytes, 8, 1, 0);
+         set_bits(bytes, 51, 1, !!(hi_mask & 1));
+      }
+      if (half_mask & 2) {
          set_bits(bytes, 24, 1, 0);
+         set_bits(bytes, 52, 1, !!(hi_mask & 2));
+      }
       if (half_mask & 4) {
          set_bits(bytes, 49, 1, 0);
          set_bits(bytes, 40, 1, !!(hi_mask & 4));
@@ -846,6 +852,67 @@ pack_fma_common(const struct agx_apple9_vir_instr *I,
    if (I->saturate)
       set_bits(bytes, 73, 1, 1);
    packed_init(packed, bytes, compact ? 6 : extended ? 12 : sat ? 10 : 8);
+   return true;
+}
+
+static bool
+pack_bf2_part(const struct agx_apple9_vir_instr *I,
+              struct agx_apple9_packed_instruction *packed,
+              enum agx_apple9_dependency_layout *packed_layout)
+{
+   uint32_t source[3];
+   uint8_t live;
+   if (!a9_dst_is_gpr(I->dst) || I->dst.value >= AGX_APPLE9_GPR_COUNT ||
+       I->immediate > AGX_APPLE9_BF2_MUL || I->saturate ||
+       !apple9_pack_alu_srcs(I, 2, source, &live))
+      return false;
+   for (unsigned s = 0; s < 2; ++s) {
+      if (!a9_src_is_gpr(I->srcs[s]) || I->srcs[s].abs || I->srcs[s].neg ||
+          I->srcs[s].half || I->srcs[s].hi || I->srcs[s].sext)
+         return false;
+   }
+   /* 8B native bfloat16 2-src ALU (fadd/fsub/fmul .bfloat):
+    * b0[3]=0 (16b dst), b1[0]=0 & b3[0]=0 (16b srcs), b4=0x01 (8B),
+    * b6=0xc0 & b7[0]=1 (dst/src0/src1 bfloat16), b5[3]=neg1 (fsub). */
+   uint8_t bytes[8] = {0x01, 0x00, 0x1c, 0x00, 0x01, 0x00, 0xc0, 0x01};
+   if (I->immediate == AGX_APPLE9_BF2_MUL)
+      set_bits(bytes, 16, 3, 5);
+   else if (I->immediate == AGX_APPLE9_BF2_SUB)
+      set_bits(bytes, 43, 1, 1);
+   if (!a9_scat2_regs(bytes, I->dst.value, source[0], source[1], live,
+                      AGX_APPLE9_GPR_COUNT))
+      return false;
+   *packed_layout = AGX_APPLE9_DEPENDENCY_MASK_45_47_61_63;
+   packed_init(packed, bytes, sizeof(bytes));
+   return true;
+}
+
+static bool
+pack_bffma_part(const struct agx_apple9_vir_instr *I,
+                struct agx_apple9_packed_instruction *packed,
+                enum agx_apple9_dependency_layout *packed_layout)
+{
+   uint32_t source[3];
+   uint8_t live;
+   if (!a9_dst_is_gpr(I->dst) || I->dst.value >= AGX_APPLE9_GPR_COUNT ||
+       I->immediate || I->saturate ||
+       !apple9_pack_alu_srcs(I, 3, source, &live))
+      return false;
+   for (unsigned s = 0; s < 3; ++s) {
+      if (!a9_src_is_gpr(I->srcs[s]) || I->srcs[s].abs || I->srcs[s].neg ||
+          I->srcs[s].half || I->srcs[s].hi || I->srcs[s].sext)
+         return false;
+   }
+   /* 10B native bfloat16 FMA (ffma .bfloat):
+    * b0[3]=0 (16b dst), b1[0]=0 & b3[0]=0 & b6[1]=0 (16b srcs),
+    * b4=0x86 (10B + src2_bf@34 + disc2@39), b8=0xc0 & b9[0]=1 (dst/src0/src1 bf). */
+   uint8_t bytes[10] = {0x01, 0x00, 0x1e, 0x00, 0x86,
+                        0x00, 0x00, 0x00, 0xc0, 0x01};
+   a9_scat4_dst(bytes, I->dst.value);
+   for (unsigned s = 0; s < 3; ++s)
+      a9_scat4_gpr(bytes, s, source[s], live & BITFIELD_BIT(s));
+   *packed_layout = AGX_APPLE9_DEPENDENCY_MASK_61_63_77_79;
+   packed_init(packed, bytes, sizeof(bytes));
    return true;
 }
 
@@ -1976,6 +2043,10 @@ pack_vir_instruction_body(const struct agx_apple9_vir_instr *instruction,
       return pack_imad(instruction, packed);
    case AGX_APPLE9_VIR_FMA:
       return pack_fma_common(instruction, false, packed, packed_layout);
+   case AGX_APPLE9_VIR_BF2_PART:
+      return pack_bf2_part(instruction, packed, packed_layout);
+   case AGX_APPLE9_VIR_BFFMA_PART:
+      return pack_bffma_part(instruction, packed, packed_layout);
    case AGX_APPLE9_VIR_SELECT:
       return pack_select(instruction, packed, packed_layout);
    case AGX_APPLE9_VIR_PREDICATE_COMPARE:

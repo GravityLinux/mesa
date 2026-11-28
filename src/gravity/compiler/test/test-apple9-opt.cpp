@@ -608,6 +608,298 @@ TEST(Apple9Compiler, NativeBFloatPairAndRoundtripReachOrdinaryNir)
    ralloc_free(b.shader);
 }
 
+TEST(Apple9Packer, NativeBFloat16AluEncodingsAndIsel)
+{
+   /* Exact G16G encodings for BF2_PART (fadd/fsub/fmul .bfloat) and BFFMA_PART. */
+   agx_apple9_packed_instruction packed = {};
+   const char *reason = nullptr;
+
+   /* fadd r0l.bf, r3l.bf.c, r4l.bf.c, wait slot 6 -> 01 86 04 88 01 00 c0 81 */
+   agx_apple9_vir_instr I = {};
+   I.op = AGX_APPLE9_VIR_BF2_PART;
+   I.immediate = AGX_APPLE9_BF2_ADD;
+   I.dst = a9_dst_gpr(0, 1);
+   I.nr_srcs = 2;
+   I.srcs[0] = a9_gpr(3);
+   I.srcs[1] = a9_gpr(4);
+   I.scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_6;
+   ASSERT_TRUE(agx_apple9_pack_vir_instruction(&I, &packed, &reason)) << (reason ?: "");
+   const uint8_t exp_add[] = {0x01, 0x86, 0x04, 0x88, 0x01, 0x00, 0xc0, 0x81};
+   ASSERT_EQ(packed.length, sizeof(exp_add));
+   EXPECT_EQ(memcmp(packed.bytes, exp_add, sizeof(exp_add)), 0);
+
+   /* fsub r0l.bf, r4l.bf.d, r3l.bf.d -> subop 4, neg1@43=1 (b5=0x08). */
+   I.immediate = AGX_APPLE9_BF2_SUB;
+   I.srcs[0] = a9_kill(a9_gpr(4));
+   I.srcs[1] = a9_kill(a9_gpr(3));
+   I.scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_NONE;
+   ASSERT_TRUE(agx_apple9_pack_vir_instruction(&I, &packed, &reason)) << (reason ?: "");
+   const uint8_t exp_sub[] = {0x01, 0x08, 0x1c, 0x06, 0x01, 0x08, 0xc0, 0x01};
+   ASSERT_EQ(packed.length, sizeof(exp_sub));
+   EXPECT_EQ(memcmp(packed.bytes, exp_sub, sizeof(exp_sub)), 0);
+
+   /* fmul r80l.bf, r75l.bf.d, r74l.bf.d -> 01 16 5d 14 01 15 c0 01 */
+   I.immediate = AGX_APPLE9_BF2_MUL;
+   I.dst = a9_dst_gpr(80, 1);
+   I.srcs[0] = a9_kill(a9_gpr(75));
+   I.srcs[1] = a9_kill(a9_gpr(74));
+   ASSERT_TRUE(agx_apple9_pack_vir_instruction(&I, &packed, &reason)) << (reason ?: "");
+   const uint8_t exp_mul[] = {0x01, 0x16, 0x5d, 0x14, 0x01, 0x15, 0xc0, 0x01};
+   ASSERT_EQ(packed.length, sizeof(exp_mul));
+   EXPECT_EQ(memcmp(packed.bytes, exp_mul, sizeof(exp_mul)), 0);
+
+   /* ffma r1l.bf, r2l.bf.d, r1l.bf.d, r1l.bf.d -> 11 04 1e 02 86 02 00 00 c0 01 */
+   agx_apple9_vir_instr F = {};
+   F.op = AGX_APPLE9_VIR_BFFMA_PART;
+   F.dst = a9_dst_gpr(1, 1);
+   F.nr_srcs = 3;
+   F.srcs[0] = a9_kill(a9_gpr(2));
+   F.srcs[1] = a9_kill(a9_gpr(1));
+   F.srcs[2] = a9_kill(a9_gpr(1));
+   ASSERT_TRUE(agx_apple9_pack_vir_instruction(&F, &packed, &reason)) << (reason ?: "");
+   const uint8_t exp_fma[] = {0x11, 0x04, 0x1e, 0x02, 0x86, 0x02, 0x00, 0x00, 0xc0, 0x01};
+   ASSERT_EQ(packed.length, sizeof(exp_fma));
+   EXPECT_EQ(memcmp(packed.bytes, exp_fma, sizeof(exp_fma)), 0);
+
+   /* End-to-end NIR compile of f2bf(fadd/fsub/fmul/ffma(bf2f(...))) emits
+    * native BF16 ALU instructions (trailing c0 01) without FP32 shl widening. */
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+      &apple9_nir_options, "native_bf16_alu");
+   b.shader->info.workgroup_size[0] = 32;
+   b.shader->info.workgroup_size[1] = b.shader->info.workgroup_size[2] = 1;
+   b.shader->info.num_ssbos = 2;
+   auto raw = nir_load_ssbo(&b, 3, 16, nir_imm_int(&b, 1),
+                            nir_imm_int(&b, 0), .access = ACCESS_NON_WRITEABLE, .align_mul = 2);
+   auto x = nir_channel(&b, raw, 0);
+   auto y = nir_channel(&b, raw, 1);
+   auto z = nir_channel(&b, raw, 2);
+   auto r_add = nir_f2bf(&b, nir_fadd(&b, nir_bf2f(&b, x), nir_bf2f(&b, y)));
+   auto r_sub = nir_f2bf(&b, nir_fsub(&b, nir_bf2f(&b, x), nir_bf2f(&b, y)));
+   auto r_mul = nir_f2bf(&b, nir_fmul(&b, nir_bf2f(&b, x), nir_bf2f(&b, y)));
+   auto r_fma = nir_f2bf(&b, nir_ffma(&b, nir_bf2f(&b, x), nir_bf2f(&b, y), nir_bf2f(&b, z)));
+   nir_store_ssbo(&b, nir_vec4(&b, r_add, r_sub, r_mul, r_fma),
+                  nir_imm_int(&b, 0), nir_imm_int(&b, 0), .align_mul = 8);
+   agx_shader_part compiled = {};
+   ASSERT_TRUE(agx_compile_apple9_tiny(b.shader, &compiled, nullptr, &reason))
+      << (reason ?: "");
+   const auto *code = static_cast<const uint8_t *>(compiled.binary);
+   unsigned bf_alu_ops = 0;
+   for (unsigned i = 0; i + 2 <= compiled.info.main_size; i += 2) {
+      if (code[i] == 0xc0 && (code[i + 1] & 0x1f) == 0x01)
+         ++bf_alu_ops;
+   }
+   EXPECT_GE(bf_alu_ops, 4u);
+   free(compiled.binary);
+   ralloc_free(b.shader);
+
+   /* DenormPreserve shaders must NOT select native FTZ BF16 ALU or hardware
+    * F2BF (both flush subnormals). Verify that bfmul, bffma (including
+    * Inf * 0 + subnormal -> NaN), and direct f2bf lower away from hardware
+    * BF16 ops and preserve exact subnormal/RTE/NaN bits under both
+    * DenormPreserveFloat16 and DenormPreserveFloat32. */
+   for (uint32_t mode : {FLOAT_CONTROLS_DENORM_PRESERVE_FP16,
+                         FLOAT_CONTROLS_DENORM_PRESERVE_FP32}) {
+      SCOPED_TRACE(mode);
+      /* 1. Bit-exact numerical verification of subnormal inputs & outputs. */
+      nir_builder nb = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &apple9_nir_options, "bf16_preserve_bits");
+      nb.shader->info.float_controls_execution_mode = mode;
+      nb.fp_math_ctrl = nir_fp_preserve_signed_zero;
+      auto r0 = nir_bfmul(&nb, nir_imm_intN_t(&nb, 0x0080, 16),
+                          nir_imm_intN_t(&nb, 0x3f00, 16));
+      auto r1 = nir_bfmul(&nb, nir_imm_intN_t(&nb, 0x0040, 16),
+                          nir_imm_intN_t(&nb, 0x4000, 16));
+      auto r2 = nir_bffma(&nb, nir_imm_intN_t(&nb, 0x0080, 16),
+                          nir_imm_intN_t(&nb, 0x3f00, 16),
+                          nir_imm_intN_t(&nb, 0x0020, 16));
+      auto r3 = nir_bffma(&nb, nir_imm_intN_t(&nb, 0x7f80, 16),
+                          nir_imm_intN_t(&nb, 0x0000, 16),
+                          nir_imm_intN_t(&nb, 0x0001, 16));
+      auto r4 = nir_bffma(&nb, nir_imm_intN_t(&nb, 0x0001, 16),
+                          nir_imm_intN_t(&nb, 0x8000, 16),
+                          nir_imm_intN_t(&nb, 0x8000, 16));
+      auto r5 = nir_bffma(&nb, nir_imm_intN_t(&nb, 0x0001, 16),
+                          nir_imm_intN_t(&nb, 0x0000, 16),
+                          nir_imm_intN_t(&nb, 0x8000, 16));
+      auto r6 = nir_f2bf(&nb, nir_imm_int(&nb, 0x00408000u));
+      auto r7 = nir_f2bf(&nb, nir_imm_int(&nb, 0x00418000u));
+      auto r8 = nir_f2bf(&nb, nir_imm_int(&nb, 0x7f800001u));
+      auto r9 = nir_f2bf(&nb, nir_imm_int(&nb, 0x7f800000u));
+      auto r10 = nir_f2bf(&nb, nir_imm_int(&nb, 0x80000000u));
+      nir_def *vals[] = {r0, r1, r2, r3, r4, r5, r6, r7, r8, r9, r10};
+      const uint16_t expected[] = {
+         0x0040, 0x0080, 0x0060, 0x7fc0, 0x8000, 0x0000,
+         0x0040, 0x0042, 0x7fc0, 0x7f80, 0x8000,
+      };
+      nir_intrinsic_instr *stores[ARRAY_SIZE(vals)];
+      for (unsigned k = 0; k < ARRAY_SIZE(vals); ++k) {
+         stores[k] = nir_store_ssbo(&nb, vals[k], nir_imm_int(&nb, 0),
+                                    nir_imm_int(&nb, k * 2), .align_mul = 2);
+      }
+      ASSERT_TRUE(agx_nir_lower_apple9_denorm_preserve(nb.shader));
+      nir_foreach_function_impl(impl, nb.shader) {
+         nir_foreach_block(block, impl) {
+            nir_foreach_instr(instr, block) {
+               if (instr->type != nir_instr_type_alu)
+                  continue;
+               nir_op op = nir_instr_as_alu(instr)->op;
+               EXPECT_NE(op, nir_op_bfmul);
+               EXPECT_NE(op, nir_op_bffma);
+               EXPECT_NE(op, nir_op_f2bf);
+            }
+         }
+      }
+      bool p;
+      do {
+         p = nir_opt_constant_folding(nb.shader);
+         p |= nir_opt_copy_prop(nb.shader);
+         p |= nir_opt_dead_cf(nb.shader);
+         p |= nir_opt_dce(nb.shader);
+      } while (p);
+      for (unsigned k = 0; k < ARRAY_SIZE(vals); ++k) {
+         ASSERT_TRUE(nir_src_is_const(stores[k]->src[0])) << "case=" << k;
+         EXPECT_EQ(nir_src_as_uint(stores[k]->src[0]), expected[k]) << "case=" << k;
+      }
+      ralloc_free(nb.shader);
+
+      /* 2. Dynamic SSBO compile of bfmul, bffma, wrapped fmul, and wrapped fadd. */
+      nir_builder db = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &apple9_nir_options, "bf16_denorm_preserve");
+      db.shader->info.workgroup_size[0] = 32;
+      db.shader->info.workgroup_size[1] = db.shader->info.workgroup_size[2] = 1;
+      db.shader->info.num_ssbos = 2;
+      db.shader->info.float_controls_execution_mode = mode;
+      auto in = nir_load_ssbo(&db, 3, 16, nir_imm_int(&db, 1),
+                              nir_imm_int(&db, 0),
+                              .access = ACCESS_NON_WRITEABLE, .align_mul = 2);
+      auto a = nir_channel(&db, in, 0);
+      auto y = nir_channel(&db, in, 1);
+      auto c = nir_channel(&db, in, 2);
+      auto m = nir_bfmul(&db, a, y);
+      auto f = nir_bffma(&db, a, y, c);
+      auto wm = nir_f2bf(&db, nir_fmul(&db, nir_bf2f(&db, m), nir_bf2f(&db, f)));
+      auto wa = nir_f2bf(&db, nir_fadd(&db, nir_bf2f(&db, wm), nir_bf2f(&db, c)));
+      nir_store_ssbo(&db, wa, nir_imm_int(&db, 0), nir_imm_int(&db, 0),
+                     .align_mul = 2);
+      agx_shader_part dcomp = {};
+      ASSERT_TRUE(agx_compile_apple9_tiny(db.shader, &dcomp, nullptr, &reason))
+         << (reason ?: "");
+      free(dcomp.binary);
+      ralloc_free(db.shader);
+   }
+
+   /* 3. Dynamic FP32 producer guard behavior: DenormPreserveFloat32 wraps an
+    *    FP32 fmul feeding f2bf in a slow-path branch, whereas
+    *    DenormPreserveFloat16 | DenormFlushToZeroFloat32 must NOT wrap the
+    *    FP32 fmul (explicit FP32 FTZ remains in force for all FP32 uses). */
+   for (bool ftz32 : {false, true}) {
+      SCOPED_TRACE(ftz32);
+      nir_builder fb = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &apple9_nir_options, "bf16_fp32_ftz_coexist");
+      fb.shader->info.float_controls_execution_mode =
+         ftz32 ? (FLOAT_CONTROLS_DENORM_PRESERVE_FP16 |
+                  FLOAT_CONTROLS_DENORM_FLUSH_TO_ZERO_FP32)
+               : FLOAT_CONTROLS_DENORM_PRESERVE_FP32;
+      auto in = nir_load_ssbo(&fb, 2, 32, nir_imm_int(&fb, 1),
+                              nir_imm_int(&fb, 0),
+                              .access = ACCESS_NON_WRITEABLE, .align_mul = 4);
+      auto prod = nir_fmul(&fb, nir_channel(&fb, in, 0), nir_channel(&fb, in, 1));
+      nir_store_ssbo(&fb, prod, nir_imm_int(&fb, 0), nir_imm_int(&fb, 0),
+                     .align_mul = 4);
+      nir_store_ssbo(&fb, nir_f2bf(&fb, prod), nir_imm_int(&fb, 0),
+                     nir_imm_int(&fb, 4), .align_mul = 2);
+      bool changed = agx_nir_lower_apple9_denorm_preserve(fb.shader);
+      EXPECT_EQ(changed, !ftz32);
+      unsigned ifs = 0;
+      nir_foreach_function_impl(impl, fb.shader) {
+         foreach_list_typed(nir_cf_node, node, node, &impl->body) {
+            if (node->type == nir_cf_node_if)
+               ++ifs;
+         }
+      }
+      EXPECT_EQ(ifs, ftz32 ? 0u : 1u);
+      ralloc_free(fb.shader);
+   }
+
+   /* 4. Under DenormPreserveFloat16 | DenormFlushToZeroFloat32, constant BF16
+    *    subnormal operands of bfmul must survive nir_opt_constant_folding. */
+   {
+      nir_builder cb = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &apple9_nir_options, "bf16_const_subnorm_ftz32");
+      cb.shader->info.float_controls_execution_mode =
+         FLOAT_CONTROLS_DENORM_PRESERVE_FP16 |
+         FLOAT_CONTROLS_DENORM_FLUSH_TO_ZERO_FP32;
+      auto res = nir_bfmul(&cb, nir_imm_intN_t(&cb, 0x0040, 16),
+                           nir_imm_intN_t(&cb, 0x4000, 16));
+      auto store = nir_store_ssbo(&cb, res, nir_imm_int(&cb, 0),
+                                  nir_imm_int(&cb, 0), .align_mul = 2);
+      ASSERT_TRUE(agx_nir_lower_apple9_denorm_preserve(cb.shader));
+      bool p;
+      do {
+         p = nir_opt_constant_folding(cb.shader);
+         p |= nir_opt_copy_prop(cb.shader);
+         p |= nir_opt_dead_cf(cb.shader);
+         p |= nir_opt_dce(cb.shader);
+      } while (p);
+      ASSERT_TRUE(nir_src_is_const(store->src[0]));
+      EXPECT_EQ(nir_src_as_uint(store->src[0]), 0x0080u);
+      ralloc_free(cb.shader);
+   }
+}
+
+TEST(Apple9Packer, MixedFmaAllThreeHalfSourcesWithHiBits)
+{
+   /* Mixed FP32 FMA with all 3 sources as FP16 high halves:
+    * ffma r5, r0h.d, r1h.c, r2h.c -> src0_hi@51, src1_hi@52, src2_hi@40. */
+   agx_apple9_vir_instr I = {};
+   I.op = AGX_APPLE9_VIR_FMA;
+   I.dst = a9_dst_gpr(5, 1);
+   I.nr_srcs = 3;
+   I.srcs[0] = a9_kill(a9_gpr(0));
+   I.srcs[0].half = true; I.srcs[0].hi = true;
+   I.srcs[1] = a9_gpr(1);
+   I.srcs[1].half = true; I.srcs[1].hi = true;
+   I.srcs[2] = a9_gpr(2);
+   I.srcs[2].half = true; I.srcs[2].hi = true;
+
+   agx_apple9_packed_instruction packed = {};
+   const char *reason = nullptr;
+   ASSERT_TRUE(agx_apple9_pack_vir_instruction(&I, &packed, &reason)) << (reason ?: "");
+   ASSERT_EQ(packed.length, 8u);
+   EXPECT_EQ(packed.bytes[0], 0x59u);
+   EXPECT_EQ(packed.bytes[1] & 0x01u, 0u);  /* w0 = 0 (f16) */
+   EXPECT_EQ(packed.bytes[3] & 0x01u, 0u);  /* w1 = 0 (f16) */
+   EXPECT_EQ(packed.bytes[5] & 0x01u, 1u);  /* src2_hi@40 = 1 */
+   EXPECT_EQ(packed.bytes[6] & 0x1au, 0x18u); /* w2@49=0, src0_hi@51=1, src1_hi@52=1 */
+
+   /* VIR optimizer folds all 3 UNPACK_HALF high-half sources directly into FMA. */
+   agx_apple9_vir_program p;
+   agx_apple9_vir_init(&p);
+   auto *b0 = agx_apple9_block_create(&p);
+   agx_apple9_block_begin(&p, b0);
+   uint32_t e0 = agx_apple9_vir_emit_entry_reg(&p, 0);
+   uint32_t e1 = agx_apple9_vir_emit_entry_reg(&p, 1);
+   uint32_t e2 = agx_apple9_vir_emit_entry_reg(&p, 2);
+   uint32_t u0 = agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_UNPACK_HALF, &e0, 1, 1);
+   uint32_t u1 = agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_UNPACK_HALF, &e1, 1, 1);
+   uint32_t u2 = agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_UNPACK_HALF, &e2, 1, 1);
+   uint32_t fs[3] = {u0, u1, u2};
+   uint32_t out = agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_FMA, fs, 3, 0);
+   ASSERT_TRUE(agx_apple9_vir_add_abi_output(&p, out, 0));
+   ASSERT_TRUE(agx_apple9_vir_emit_abi_return(&p));
+   ASSERT_TRUE(agx_apple9_optimize_vir(&p));
+   ASSERT_TRUE(agx_apple9_analyze_uses(&p));
+   const auto *fma = agx_apple9_definition(&p, out);
+   ASSERT_NE(fma, nullptr);
+   EXPECT_EQ(fma->op, AGX_APPLE9_VIR_FMA);
+   for (unsigned s = 0; s < 3; ++s) {
+      EXPECT_TRUE(fma->srcs[s].half) << "s=" << s;
+      EXPECT_TRUE(fma->srcs[s].hi) << "s=" << s;
+   }
+   EXPECT_TRUE(agx_apple9_allocate_shared(&p, &reason)) << (reason ?: "");
+   agx_apple9_vir_finish(&p);
+}
+
 TEST(Apple9Packer, WideMultiplyRequiresAlignedAdjacentProductWords)
 {
    agx_apple9_vir_instr I = {};

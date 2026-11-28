@@ -2254,10 +2254,64 @@ TEST(Apple9RaSched, PublicationTupleInvalidAndSingleLayoutResources)
    ins.u.pub.layout = AGX_APPLE9_PUB_LAYOUT_SINGLE;
    apple9_ra_schedule_resources(&ins, &reads, &writes);
    EXPECT_NE(reads & APPLE9_RA_SCHED_PUBLICATION, 0u);
+   EXPECT_EQ(writes & APPLE9_RA_SCHED_PUBLICATION, 0u);
+
+   ins.u.pub.layout = AGX_APPLE9_PUB_LAYOUT_PAIR;
+   apple9_ra_schedule_resources(&ins, &reads, &writes);
+   EXPECT_NE(reads & APPLE9_RA_SCHED_PUBLICATION, 0u);
    EXPECT_NE(writes & APPLE9_RA_SCHED_PUBLICATION, 0u);
 
    ins.u.pub.layout = AGX_APPLE9_PUB_LAYOUT_TEXTURE_COORDS;
    apple9_ra_schedule_resources(&ins, &reads, &writes);
    EXPECT_NE(reads & APPLE9_RA_SCHED_PUBLICATION, 0u);
    EXPECT_EQ(writes & APPLE9_RA_SCHED_PUBLICATION, 0u);
+}
+
+TEST(Apple9RaSched, SingleLayout1DTexturesOverlapForMLP)
+{
+   /* Verify 3 independent 1D TEXTURE_SAMPLEs with PUB_LAYOUT_SINGLE tuples are
+    * unserialized and hoisted ahead of the first dependent ALU consumer. */
+   struct agx_apple9_vir_program p;
+   agx_apple9_vir_init(&p);
+   struct agx_apple9_block *b0 = agx_apple9_block_create(&p);
+   agx_apple9_block_begin(&p, b0);
+
+   uint32_t c0 = agx_apple9_vir_emit_entry_reg(&p, 0);
+   uint32_t c1 = agx_apple9_vir_emit_entry_reg(&p, 1);
+   uint32_t c2 = agx_apple9_vir_emit_entry_reg(&p, 2);
+   uint32_t coords[3] = {c0, c1, c2};
+   uint32_t acc = c0;
+   for (unsigned i = 0; i < 3; ++i) {
+      uint32_t sample = a9_tex_1d(&p, coords[i], AGX_APPLE9_VREG_INVALID,
+                                  AGX_APPLE9_VREG_INVALID, i, 0, false);
+      ASSERT_NE(sample, AGX_APPLE9_VREG_INVALID);
+      uint32_t s[2] = {acc, sample};
+      acc = agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_FADD, s, 2, 0);
+      ASSERT_NE(acc, AGX_APPLE9_VREG_INVALID);
+   }
+   ASSERT_TRUE(agx_apple9_vir_add_abi_output(&p, acc, 0));
+   ASSERT_TRUE(agx_apple9_vir_emit_abi_return(&p));
+
+   ASSERT_TRUE(agx_apple9_vir_build_logical_cfg(&p));
+
+   apple9_ra_sched_options sopts = {
+      .latency = true,
+      .rejected_pressure_increase = 0,
+   };
+   ASSERT_TRUE(apple9_ra_pressure_schedule_opts(&p, &sopts));
+
+   unsigned samples_before_first_fadd = 0;
+   for (agx_apple9_vir_instr *ins = agx_apple9_block_first_instr(b0); ins;
+        ins = agx_apple9_instr_next(ins)) {
+      if (ins->op == AGX_APPLE9_VIR_FADD)
+         break;
+      if (ins->op == AGX_APPLE9_VIR_TEXTURE_SAMPLE)
+         samples_before_first_fadd++;
+   }
+   EXPECT_EQ(samples_before_first_fadd, 3u);
+
+   const char *reason = nullptr;
+   ASSERT_TRUE(agx_apple9_allocate_shared(&p, &reason))
+      << (reason ? reason : "");
+   agx_apple9_vir_finish(&p);
 }

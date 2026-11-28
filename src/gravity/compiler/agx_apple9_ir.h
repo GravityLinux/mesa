@@ -261,6 +261,12 @@ enum agx_apple9_vir_opcode {
    AGX_APPLE9_VIR_PACK_HALF_2X16,
    AGX_APPLE9_VIR_F2BF,
    AGX_APPLE9_VIR_PACK_BFLOAT_2X16,
+   /* Native bfloat16 arithmetic in the low half of word-allocated SSA values;
+    * expanded post-RA to BF2_PART/BFFMA_PART + ZERO_HI16. */
+   AGX_APPLE9_VIR_BFADD,
+   AGX_APPLE9_VIR_BFSUB,
+   AGX_APPLE9_VIR_BFMUL,
+   AGX_APPLE9_VIR_BFFMA,
    AGX_APPLE9_VIR_PACK_UNORM_2X16,
    AGX_APPLE9_VIR_PACK_UNORM_4X8,
    AGX_APPLE9_VIR_PACK_SNORM_2X16,
@@ -429,6 +435,8 @@ enum agx_apple9_vir_opcode {
     * pseudos by agx_apple9_expand_pseudos(). */
    AGX_APPLE9_VIR_PACK_NORM_PART,
    AGX_APPLE9_VIR_HALF_CONV,
+   AGX_APPLE9_VIR_BF2_PART,
+   AGX_APPLE9_VIR_BFFMA_PART,
    AGX_APPLE9_VIR_ZERO_HI16,
    AGX_APPLE9_VIR_PUB_MOV,
 };
@@ -438,6 +446,12 @@ enum agx_apple9_half_conv_flags {
    AGX_APPLE9_HALF_CONV_BFLOAT = 1u << 1,
    AGX_APPLE9_HALF_CONV_DST_HI = 1u << 2,
    AGX_APPLE9_HALF_CONV_SRC_HI = 1u << 3,
+};
+
+enum {
+   AGX_APPLE9_BF2_ADD = 0,
+   AGX_APPLE9_BF2_SUB = 1,
+   AGX_APPLE9_BF2_MUL = 2,
 };
 
 enum agx_apple9_pub_layout {

@@ -438,6 +438,10 @@ apple9_is_expandable_pseudo(const struct agx_apple9_vir_instr *ins)
    case AGX_APPLE9_VIR_PACK_BFLOAT_2X16:
    case AGX_APPLE9_VIR_F2F16:
    case AGX_APPLE9_VIR_F2BF:
+   case AGX_APPLE9_VIR_BFADD:
+   case AGX_APPLE9_VIR_BFSUB:
+   case AGX_APPLE9_VIR_BFMUL:
+   case AGX_APPLE9_VIR_BFFMA:
       return true;
    case AGX_APPLE9_VIR_GET_SR:
       return ins->u.sr.kind == AGX_APPLE9_GET_SR_ZEXT16;
