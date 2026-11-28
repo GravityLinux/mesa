@@ -2160,8 +2160,14 @@ hk_apple9_graphics_key(struct hk_apple9_graphics_key *key,
    key->vertex.dynamic_stride = true;
    /* Vulkan enables every clip distance the shader writes. */
    key->vertex.clip_distance_enable = 0xff;
-   /* All non-internal fragment shaders link with a draw-time epilog. */
-   key->fs_use_epilog = true;
+   /* All non-internal fragment shaders link with a draw-time epilog. Internal
+    * vk_meta pipelines use VK_PRIMITIVE_TOPOLOGY_META_RECT_LIST_MESA and
+    * compile monolithically against key->blend[] and key->color_map[]. */
+   const bool is_meta_rect =
+      state && state->ia &&
+      !BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_IA_PRIMITIVE_TOPOLOGY) &&
+      state->ia->primitive_topology == VK_PRIMITIVE_TOPOLOGY_META_RECT_LIST_MESA;
+   key->fs_use_epilog = !is_meta_rect;
    key->blend[0].samples = 1;
    for (unsigned rt = 0; rt < ARRAY_SIZE(key->color_map); ++rt)
       key->color_map[rt] = rt;
@@ -2325,6 +2331,31 @@ hk_apple9_graphics_key(struct hk_apple9_graphics_key *key,
    }
 }
 
+void
+hk_apple9_normalize_epilog_key(struct hk_apple9_graphics_key *key)
+{
+   if (!key->fs_use_epilog)
+      return;
+   /* Non-internal fragment shaders link with a draw-time epilog, so per-RT
+    * blend factors/ops, write masks, logic ops, formats, sample counts,
+    * disabled sample masks, alpha-to-coverage/one, and color_map do not affect
+    * compilation. Retain only the blend[0] fields read by the epilog main
+    * (early-depth clamping and single-sample mask mode); targets,
+    * undefined_colors, sample_shading, and zs_self_dep live directly on key
+    * and remain intact. */
+   const bool sample_mask_single_sample =
+      key->blend[0].sample_mask_single_sample;
+   const bool clamp_early_depth = key->blend[0].clamp_early_depth;
+   const uint8_t early_depth_clamp_ubo = key->blend[0].early_depth_clamp_ubo;
+   const uint32_t early_depth_clamp_offset_B =
+      key->blend[0].early_depth_clamp_offset_B;
+   memset(key->blend, 0, sizeof(key->blend));
+   key->blend[0].sample_mask_single_sample = sample_mask_single_sample;
+   key->blend[0].clamp_early_depth = clamp_early_depth;
+   key->blend[0].early_depth_clamp_ubo = early_depth_clamp_ubo;
+   key->blend[0].early_depth_clamp_offset_B = early_depth_clamp_offset_B;
+   memset(key->color_map, 0, sizeof(key->color_map));
+}
 static bool
 hk_apple9_fs_uses_per_vertex_or_bary(const nir_shader *fs)
 {
@@ -3512,9 +3543,11 @@ static void
 hk_apple9_identify_native_pair(uint32_t count, struct vk_shader **shaders,
                                const struct hk_apple9_graphics_key *key)
 {
+   struct hk_apple9_graphics_key norm_key = *key;
+   hk_apple9_normalize_epilog_key(&norm_key);
    struct mesa_blake3 ctx;
    _mesa_blake3_init(&ctx);
-   _mesa_blake3_update(&ctx, key, sizeof(*key));
+   _mesa_blake3_update(&ctx, &norm_key, sizeof(norm_key));
    for (unsigned i = 0; i < count; ++i) {
       struct hk_api_shader *obj =
          container_of(shaders[i], struct hk_api_shader, vk);

@@ -35,29 +35,6 @@ apple9_ra_liveness_finish(struct apple9_ra_liveness_info *info)
    memset(info, 0, sizeof(*info));
 }
 
-bool
-apple9_ra_after_logical_end(const struct agx_apple9_vir_instr *ins)
-{
-   if (!ins || ins->local_control)
-      return false;
-   switch (ins->op) {
-   case AGX_APPLE9_VIR_EXEC_MASK_PUSH:
-   case AGX_APPLE9_VIR_EXEC_MASK_ELSE:
-   case AGX_APPLE9_VIR_EXEC_MASK_POP:
-   case AGX_APPLE9_VIR_LOOP_MASK_PUSH:
-   case AGX_APPLE9_VIR_LOOP_MASK_UPDATE:
-   case AGX_APPLE9_VIR_LOOP_MASK_POP:
-   case AGX_APPLE9_VIR_JMP_EXEC_ANY:
-   case AGX_APPLE9_VIR_JMP_EXEC_NONE:
-   case AGX_APPLE9_VIR_BREAK_MASK_UNWIND:
-   case AGX_APPLE9_VIR_ABI_RETURN:
-   case AGX_APPLE9_VIR_HALT:
-      return true;
-   default:
-      return false;
-   }
-}
-
 static inline bool
 is_valid_gpr(const struct agx_apple9_vir_program *p,
              const BITSET_WORD *pub_defs, uint32_t v)
@@ -158,7 +135,7 @@ can_eliminate_instr(const struct agx_apple9_vir_program *p,
    if (ins->op == AGX_APPLE9_VIR_DEVICE_ATOMIC ||
        ins->op == AGX_APPLE9_VIR_SHARED_ATOMIC)
       return false;
-   if (apple9_ra_after_logical_end(ins))
+   if (agx_apple9_vir_after_logical_end(ins))
       return false;
    return true;
 }

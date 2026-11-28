@@ -1094,6 +1094,51 @@ hk_render_note_image_store(struct hk_rendering_state *render,
 }
 
 static bool
+hk_feedback_apply_promotions(struct hk_cmd_buffer *cmd,
+                             struct hk_rendering_state *render,
+                             struct hk_cs *cs,
+                             const VkRenderingAttachmentInfo *attachments,
+                             const VkRenderingAttachmentInfo zs[2],
+                             uint8_t promote_c, uint8_t promote_ds)
+{
+   bool rebuild_eot_main = false;
+   u_foreach_bit(i, promote_c) {
+      if (is_attachment_stored(&attachments[i])) {
+         render->store_mask |= BITFIELD_BIT(i);
+         rebuild_eot_main = true;
+      }
+      struct hk_image_view *view = render->color_att[i].iview;
+      if (view) {
+         struct hk_image *image =
+            container_of(view->vk.image, struct hk_image, vk);
+         if (image->planes[view->planes[0].image_plane].layout.tiling ==
+             AIL_TILING_LINEAR) {
+            render->linear_store = true;
+            if (cs)
+               cs->linear_store = true;
+         }
+         if (hk_image_view_may_be_read_as_image(view, view->vk.aspects))
+            hk_render_note_image_store(render, cs, view);
+      }
+      if (!(render->raw_color_mask & BITFIELD_BIT(i)))
+         hk_feedback_invalidate_view(cmd, view, VK_IMAGE_ASPECT_COLOR_BIT);
+   }
+   u_foreach_bit(i, promote_ds) {
+      if (is_attachment_stored(&zs[i]))
+         render->ds_store_mask |= BITFIELD_BIT(i);
+      struct hk_image_view *view =
+         i == 0 ? render->depth_att.iview : render->stencil_att.iview;
+      VkImageAspectFlagBits aspect =
+         i == 0 ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_STENCIL_BIT;
+      if (hk_image_view_may_be_read_as_image(view, aspect))
+         hk_render_note_image_store(render, cs, view);
+      if (!(render->raw_ds_mask & BITFIELD_BIT(i)))
+         hk_feedback_invalidate_view(cmd, view, aspect);
+   }
+   return rebuild_eot_main;
+}
+
+static bool
 hk_feedback_prepare_write(struct hk_cmd_buffer *cmd, uint8_t write_color_mask,
                           uint8_t write_ds_mask)
 {
@@ -1182,40 +1227,8 @@ hk_feedback_prepare_write(struct hk_cmd_buffer *cmd, uint8_t write_color_mask,
       render->store_none_ds_mask &= ~promote_ds;
 
       struct hk_cs *cs = cmd->current_cs.gfx;
-      bool rebuild_eot_main = false;
-      u_foreach_bit(i, promote_c) {
-         if (is_attachment_stored(&attachments[i])) {
-            render->store_mask |= BITFIELD_BIT(i);
-            rebuild_eot_main = true;
-         }
-         struct hk_image_view *view = render->color_att[i].iview;
-         if (view) {
-            struct hk_image *image =
-               container_of(view->vk.image, struct hk_image, vk);
-            if (image->planes[view->planes[0].image_plane].layout.tiling ==
-                AIL_TILING_LINEAR) {
-               render->linear_store = true;
-               if (cs)
-                  cs->linear_store = true;
-            }
-            if (hk_image_view_may_be_read_as_image(view, view->vk.aspects))
-               hk_render_note_image_store(render, cs, view);
-         }
-         if (!(render->raw_color_mask & BITFIELD_BIT(i)))
-            hk_feedback_invalidate_view(cmd, view, VK_IMAGE_ASPECT_COLOR_BIT);
-      }
-      u_foreach_bit(i, promote_ds) {
-         if (is_attachment_stored(&zs[i]))
-            render->ds_store_mask |= BITFIELD_BIT(i);
-         struct hk_image_view *view =
-            i == 0 ? render->depth_att.iview : render->stencil_att.iview;
-         VkImageAspectFlagBits aspect =
-            i == 0 ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_STENCIL_BIT;
-         if (hk_image_view_may_be_read_as_image(view, aspect))
-            hk_render_note_image_store(render, cs, view);
-         if (!(render->raw_ds_mask & BITFIELD_BIT(i)))
-            hk_feedback_invalidate_view(cmd, view, aspect);
-      }
+      bool rebuild_eot_main = hk_feedback_apply_promotions(
+         cmd, render, cs, attachments, zs, promote_c, promote_ds);
       if (promote_c) {
          if (rebuild_eot_main)
             render->cr.eot.main =
@@ -1262,38 +1275,8 @@ hk_feedback_prepare_write(struct hk_cmd_buffer *cmd, uint8_t write_color_mask,
    render->store_none_ds_mask &= ~promote_ds;
    render->raw_color_mask |= mask;
    render->raw_ds_mask |= ds_mask;
-   u_foreach_bit(i, promote_c) {
-      if (is_attachment_stored(&attachments[i]))
-         render->store_mask |= BITFIELD_BIT(i);
-      struct hk_image_view *view = render->color_att[i].iview;
-      if (view) {
-         struct hk_image *image =
-            container_of(view->vk.image, struct hk_image, vk);
-         if (image->planes[view->planes[0].image_plane].layout.tiling ==
-             AIL_TILING_LINEAR)
-            render->linear_store = true;
-         if (hk_image_view_may_be_read_as_image(view, view->vk.aspects))
-            hk_render_note_image_store(render, NULL, view);
-      }
-   }
-   u_foreach_bit(i, promote_ds) {
-      if (is_attachment_stored(&zs[i]))
-         render->ds_store_mask |= BITFIELD_BIT(i);
-      struct hk_image_view *view =
-         i == 0 ? render->depth_att.iview : render->stencil_att.iview;
-      if (hk_image_view_may_be_read_as_image(
-             view, i == 0 ? VK_IMAGE_ASPECT_DEPTH_BIT
-                          : VK_IMAGE_ASPECT_STENCIL_BIT))
-         hk_render_note_image_store(render, NULL, view);
-   }
-   u_foreach_bit(i, promote_c & ~render->raw_color_mask)
-      hk_feedback_invalidate_view(cmd, render->color_att[i].iview,
-                                  VK_IMAGE_ASPECT_COLOR_BIT);
-   u_foreach_bit(i, promote_ds & ~render->raw_ds_mask) {
-      hk_feedback_invalidate_view(
-         cmd, i == 0 ? render->depth_att.iview : render->stencil_att.iview,
-         i == 0 ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_STENCIL_BIT);
-   }
+   hk_feedback_apply_promotions(cmd, render, NULL, attachments, zs, promote_c,
+                                promote_ds);
    if (promote_ds)
       hk_feedback_rebuild_zls(render, &info, unaligned_render_area);
    if (render->raw_ds_mask)

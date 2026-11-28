@@ -11,28 +11,6 @@
 #include "util/hash_table.h"
 #include "util/macros.h"
 
-static bool
-apple9_after_logical_end(const struct agx_apple9_vir_instr *ins)
-{
-   if (ins->local_control)
-      return false;
-   switch (ins->op) {
-   case AGX_APPLE9_VIR_EXEC_MASK_PUSH:
-   case AGX_APPLE9_VIR_EXEC_MASK_ELSE:
-   case AGX_APPLE9_VIR_EXEC_MASK_POP:
-   case AGX_APPLE9_VIR_LOOP_MASK_PUSH:
-   case AGX_APPLE9_VIR_LOOP_MASK_UPDATE:
-   case AGX_APPLE9_VIR_LOOP_MASK_POP:
-   case AGX_APPLE9_VIR_JMP_EXEC_ANY:
-   case AGX_APPLE9_VIR_JMP_EXEC_NONE:
-   case AGX_APPLE9_VIR_BREAK_MASK_UNWIND:
-   case AGX_APPLE9_VIR_ABI_RETURN:
-      return true;
-   default:
-      return false;
-   }
-}
-
 static struct agx_apple9_vir_instr
 apple9_make_wait(unsigned active, bool publication_handoff)
 {
@@ -364,12 +342,12 @@ apple9_loop_control(const struct agx_apple9_vir_instr *ins)
 static bool
 apple9_completion_barrier(const struct agx_apple9_vir_instr *ins, bool drain)
 {
-   if (ins->op == AGX_APPLE9_VIR_ABI_RETURN)
+   if (ins->op == AGX_APPLE9_VIR_ABI_RETURN || ins->op == AGX_APPLE9_VIR_HALT)
       return true;
    if (ins->op == AGX_APPLE9_VIR_TILE_FENCE && ins->u.fence.block_store &&
        ins->immediate == 0x300)
       return false;
-   if (apple9_after_logical_end(ins))
+   if (agx_apple9_vir_after_logical_end(ins))
       return drain || apple9_loop_control(ins);
    return agx_apple9_instr_requires_prior_completion(ins);
 }
@@ -532,7 +510,7 @@ apple9_completion_class(const struct agx_apple9_vir_instr *producer)
 static unsigned
 apple9_completion_exempt(const struct agx_apple9_vir_instr *ins)
 {
-   if (apple9_after_logical_end(ins) || agx_apple9_vir_is_pseudo(ins))
+   if (agx_apple9_vir_after_logical_end(ins) || agx_apple9_vir_is_pseudo(ins))
       return 0;
    if (ins->op == AGX_APPLE9_VIR_WORKGROUP_BARRIER &&
        ins->immediate == AGX_APPLE9_WORKGROUP_BARRIER_DEVICE) {

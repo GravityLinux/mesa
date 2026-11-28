@@ -1521,6 +1521,9 @@ pack_device_load(const struct agx_apple9_vir_instr *I,
       return false;
 
    const unsigned bits = I->u.mem.bits ? I->u.mem.bits : 32;
+   /* Canonical VIR sets u.mem.components == 0 (infer element count from
+    * dst.comps) or an element count whose derived GPR width matches dst.comps
+    * (e.g. 4x16-bit -> 2 GPRs). */
    const unsigned mem_comps = I->u.mem.components ? I->u.mem.components : comps;
    uint8_t fmt;
    unsigned gprs;

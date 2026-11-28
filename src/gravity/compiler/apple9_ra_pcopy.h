@@ -125,8 +125,7 @@ struct apple9_ra_validate_error {
    char message[256];
 };
 
-/* Logical block-end helpers (mirrors apple9_after_logical_end in agx_apple9_ra.c). */
-bool apple9_ra_after_logical_end(const struct agx_apple9_vir_instr *ins);
+/* Logical block-end helper. */
 struct agx_apple9_vir_instr *
 apple9_ra_block_logical_end_anchor(const struct agx_apple9_block *block);
 

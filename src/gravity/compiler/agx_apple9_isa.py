@@ -1537,7 +1537,11 @@ VIR_PACK_RULES: tuple[VirPackRule, ...] = (
                       "(I->immediate & 0xffu) >= AGX_APPLE9_EXEC_MASK_SOURCE(0) && "
                       "(I->immediate & 0xffu) <= AGX_APPLE9_EXEC_MASK_SOURCE(7) && "
                       "(((I->immediate & 0xffu) - AGX_APPLE9_EXEC_MASK_SOURCE(0)) % 4) == 0"),
-    VirPackRule("LOOP_MASK_UPDATE", 4, {0: 0x8F, 1: 0x04, 2: 0x54}, (_fb(24, 8, "I->immediate"),), imm_max=255),
+    VirPackRule("LOOP_MASK_UPDATE", 4, {0: 0x8F, 1: 0x04, 2: 0x54}, (_fb(24, 8, "I->immediate"),),
+                guard="!(I->immediate & ~(0x1fu | AGX_APPLE9_LOOP_MASK_INVERT)) && "
+                      "(I->immediate & ~AGX_APPLE9_LOOP_MASK_INVERT) >= AGX_APPLE9_LOOP_MASK_PREDICATE(0) && "
+                      "(I->immediate & ~AGX_APPLE9_LOOP_MASK_INVERT) <= AGX_APPLE9_LOOP_MASK_PREDICATE(AGX_APPLE9_PREDICATE_BANK_COUNT - 1) && "
+                      "(((I->immediate & ~AGX_APPLE9_LOOP_MASK_INVERT) - AGX_APPLE9_LOOP_MASK_PREDICATE(0)) % 4) == 0"),
     VirPackRule("BREAK_MASK_UNWIND", 6, {0: 0x8F, 1: 0x05, 2: 0x54},
                 (_fb(24, 8, "AGX_APPLE9_BREAK_SCOPE_TAG(I->immediate)"),
                  _fb(40, 8, "AGX_APPLE9_BREAK_PREDICATE_BANK(I->immediate)")),

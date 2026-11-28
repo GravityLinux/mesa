@@ -215,6 +215,164 @@ main(void)
       CHECK(hk_make_feature_key(&f_stats) != hk_make_feature_key(&f_pgq));
    }
 
+   /* Epilog FS pipeline-cache hashing ignores epilog-only blend/format/MSAA/
+    * color_map state while retaining early-depth clamp, sample shading,
+    * target count, undefined_colors, and zs_self_dep; monolithic meta-rect
+    * pipelines keep full blend/format/write-mask/color_map hashing. */
+   {
+      struct vk_features feats = {0};
+      const struct vk_input_assembly_state ia_tri = {
+         .primitive_topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST,
+      };
+      const struct vk_input_assembly_state ia_meta = {
+         .primitive_topology = VK_PRIMITIVE_TOPOLOGY_META_RECT_LIST_MESA,
+      };
+      const struct vk_rasterization_state rs_base = {
+         .polygon_mode = VK_POLYGON_MODE_FILL,
+         .depth_clamp_enable = false,
+      };
+      const struct vk_rasterization_state rs_clamp = {
+         .polygon_mode = VK_POLYGON_MODE_FILL,
+         .depth_clamp_enable = true,
+      };
+      const struct vk_multisample_state ms_1x = {
+         .rasterization_samples = VK_SAMPLE_COUNT_1_BIT,
+         .sample_mask = 0x1,
+      };
+      const struct vk_multisample_state ms_4x_a2c = {
+         .rasterization_samples = VK_SAMPLE_COUNT_4_BIT,
+         .sample_mask = 0x5,
+         .alpha_to_coverage_enable = true,
+         .alpha_to_one_enable = true,
+      };
+      const struct vk_multisample_state ms_sample_shade = {
+         .rasterization_samples = VK_SAMPLE_COUNT_4_BIT,
+         .sample_mask = 0xf,
+         .sample_shading_enable = true,
+      };
+      const struct vk_render_pass_state rp_rgba8 = {
+         .color_attachment_count = 1,
+         .color_attachment_formats = {VK_FORMAT_R8G8B8A8_UNORM},
+      };
+      const struct vk_render_pass_state rp_rgba16f = {
+         .color_attachment_count = 1,
+         .color_attachment_formats = {VK_FORMAT_R16G16B16A16_SFLOAT},
+      };
+      const struct vk_render_pass_state rp_undef = {
+         .color_attachment_count = 1,
+         .color_attachment_formats = {VK_FORMAT_UNDEFINED},
+      };
+      const struct vk_render_pass_state rp_two = {
+         .color_attachment_count = 2,
+         .color_attachment_formats = {
+            VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_R8G8B8A8_UNORM,
+         },
+      };
+      const struct vk_color_blend_state cb_opaque = {
+         .attachment_count = 1,
+         .color_write_enables = 1,
+         .attachments = {{
+            .blend_enable = false,
+            .write_mask = 0xf,
+         }},
+      };
+      const struct vk_color_blend_state cb_blend = {
+         .attachment_count = 1,
+         .color_write_enables = 1,
+         .logic_op_enable = true,
+         .logic_op = VK_LOGIC_OP_XOR,
+         .attachments = {{
+            .blend_enable = true,
+            .src_color_blend_factor = VK_BLEND_FACTOR_SRC_ALPHA,
+            .dst_color_blend_factor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
+            .color_blend_op = VK_BLEND_OP_ADD,
+            .src_alpha_blend_factor = VK_BLEND_FACTOR_ONE,
+            .dst_alpha_blend_factor = VK_BLEND_FACTOR_ZERO,
+            .alpha_blend_op = VK_BLEND_OP_MAX,
+            .write_mask = 0x7,
+         }},
+      };
+      const struct vk_color_attachment_location_state cal_remap = {
+         .color_map = {1, 0, 2, 3, 4, 5, 6, 7},
+      };
+
+      struct vk_graphics_pipeline_state st_base = {
+         .ia = &ia_tri, .rs = &rs_base, .ms = &ms_1x,
+         .rp = &rp_rgba8, .cb = &cb_opaque,
+      };
+      blake3_hash h_base, h_other;
+      hk_device_shader_ops.hash_state(&pdev->vk, &st_base, &feats,
+                                      VK_SHADER_STAGE_FRAGMENT_BIT, h_base);
+
+      /* Epilog-only differences must hash identically. */
+      struct vk_graphics_pipeline_state st_epilog_diff = st_base;
+      st_epilog_diff.cb = &cb_blend;
+      st_epilog_diff.rp = &rp_rgba16f;
+      st_epilog_diff.ms = &ms_4x_a2c;
+      st_epilog_diff.cal = &cal_remap;
+      hk_device_shader_ops.hash_state(&pdev->vk, &st_epilog_diff, &feats,
+                                      VK_SHADER_STAGE_FRAGMENT_BIT, h_other);
+      CHECK(memcmp(h_base, h_other, sizeof(h_base)) == 0);
+
+      /* Epilog-main inputs must still produce distinct hashes. */
+      struct vk_graphics_pipeline_state st_clamp = st_base;
+      st_clamp.rs = &rs_clamp;
+      hk_device_shader_ops.hash_state(&pdev->vk, &st_clamp, &feats,
+                                      VK_SHADER_STAGE_FRAGMENT_BIT, h_other);
+      CHECK(memcmp(h_base, h_other, sizeof(h_base)) != 0);
+
+      struct vk_graphics_pipeline_state st_ss = st_base;
+      st_ss.ms = &ms_sample_shade;
+      hk_device_shader_ops.hash_state(&pdev->vk, &st_ss, &feats,
+                                      VK_SHADER_STAGE_FRAGMENT_BIT, h_other);
+      CHECK(memcmp(h_base, h_other, sizeof(h_base)) != 0);
+
+      struct vk_graphics_pipeline_state st_undef = st_base;
+      st_undef.rp = &rp_undef;
+      hk_device_shader_ops.hash_state(&pdev->vk, &st_undef, &feats,
+                                      VK_SHADER_STAGE_FRAGMENT_BIT, h_other);
+      CHECK(memcmp(h_base, h_other, sizeof(h_base)) != 0);
+
+      struct vk_graphics_pipeline_state st_two = st_base;
+      st_two.rp = &rp_two;
+      hk_device_shader_ops.hash_state(&pdev->vk, &st_two, &feats,
+                                      VK_SHADER_STAGE_FRAGMENT_BIT, h_other);
+      CHECK(memcmp(h_base, h_other, sizeof(h_base)) != 0);
+
+      struct vk_graphics_pipeline_state st_zs = st_base;
+      st_zs.pipeline_flags =
+         VK_PIPELINE_CREATE_2_DEPTH_STENCIL_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT;
+      hk_device_shader_ops.hash_state(&pdev->vk, &st_zs, &feats,
+                                      VK_SHADER_STAGE_FRAGMENT_BIT, h_other);
+      CHECK(memcmp(h_base, h_other, sizeof(h_base)) != 0);
+
+      /* Monolithic vk_meta pipelines must keep format/write-mask/sample hashes. */
+      struct vk_graphics_pipeline_state st_meta = st_base;
+      st_meta.ia = &ia_meta;
+      blake3_hash h_meta;
+      hk_device_shader_ops.hash_state(&pdev->vk, &st_meta, &feats,
+                                      VK_SHADER_STAGE_FRAGMENT_BIT, h_meta);
+      CHECK(memcmp(h_base, h_meta, sizeof(h_base)) != 0);
+
+      struct vk_graphics_pipeline_state st_meta_fmt = st_meta;
+      st_meta_fmt.rp = &rp_rgba16f;
+      hk_device_shader_ops.hash_state(&pdev->vk, &st_meta_fmt, &feats,
+                                      VK_SHADER_STAGE_FRAGMENT_BIT, h_other);
+      CHECK(memcmp(h_meta, h_other, sizeof(h_meta)) != 0);
+
+      struct vk_graphics_pipeline_state st_meta_cb = st_meta;
+      st_meta_cb.cb = &cb_blend;
+      hk_device_shader_ops.hash_state(&pdev->vk, &st_meta_cb, &feats,
+                                      VK_SHADER_STAGE_FRAGMENT_BIT, h_other);
+      CHECK(memcmp(h_meta, h_other, sizeof(h_meta)) != 0);
+
+      struct vk_graphics_pipeline_state st_meta_ms = st_meta;
+      st_meta_ms.ms = &ms_4x_a2c;
+      hk_device_shader_ops.hash_state(&pdev->vk, &st_meta_ms, &feats,
+                                      VK_SHADER_STAGE_FRAGMENT_BIT, h_other);
+      CHECK(memcmp(h_meta, h_other, sizeof(h_meta)) != 0);
+   }
+
    /* Application line-strip GS with dynamic line stipple retains TEX6/TEX7
     * exports while leaving FS unstippled for the draw-time stipple prolog. */
    {

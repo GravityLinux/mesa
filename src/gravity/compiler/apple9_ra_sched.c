@@ -517,7 +517,7 @@ apple9_ra_dest_group(const struct agx_apple9_vir_instr *ins)
       (!apple9_ra_async(ins) ||
        (apple9_ra_reads_sources_at_issue(ins) &&
         ins->op != AGX_APPLE9_VIR_DEVICE_ATOMIC)) &&
-      !apple9_ra_after_logical_end(ins) &&
+      !agx_apple9_vir_after_logical_end(ins) &&
       ins->op != AGX_APPLE9_VIR_DEVICE_ATOMIC &&
       !agx_apple9_vir_opcode_has_prop(ins->op, AGX_APPLE9_VIR_PROP_SPLIT_RESULT);
    return g;
@@ -647,7 +647,7 @@ is_pinned_entry(const struct agx_apple9_vir_instr *ins)
 static inline bool
 is_pinned_tail(const struct agx_apple9_vir_instr *ins)
 {
-   return apple9_ra_after_logical_end(ins);
+   return agx_apple9_vir_after_logical_end(ins);
 }
 
 static struct vir_pressure_delta

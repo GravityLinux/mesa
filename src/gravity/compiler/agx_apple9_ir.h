@@ -1214,6 +1214,29 @@ agx_apple9_instr_requires_prior_completion(
              AGX_APPLE9_VIR_PROP_REQUIRES_PRIOR_COMPLETION);
 }
 
+static inline bool
+agx_apple9_vir_after_logical_end(const struct agx_apple9_vir_instr *ins)
+{
+   if (!ins || ins->local_control)
+      return false;
+   switch (ins->op) {
+   case AGX_APPLE9_VIR_EXEC_MASK_PUSH:
+   case AGX_APPLE9_VIR_EXEC_MASK_ELSE:
+   case AGX_APPLE9_VIR_EXEC_MASK_POP:
+   case AGX_APPLE9_VIR_LOOP_MASK_PUSH:
+   case AGX_APPLE9_VIR_LOOP_MASK_UPDATE:
+   case AGX_APPLE9_VIR_LOOP_MASK_POP:
+   case AGX_APPLE9_VIR_JMP_EXEC_ANY:
+   case AGX_APPLE9_VIR_JMP_EXEC_NONE:
+   case AGX_APPLE9_VIR_BREAK_MASK_UNWIND:
+   case AGX_APPLE9_VIR_ABI_RETURN:
+   case AGX_APPLE9_VIR_HALT:
+      return true;
+   default:
+      return false;
+   }
+}
+
 static inline uint8_t
 agx_apple9_instr_fixed_producer_slot(const struct agx_apple9_vir_instr *ins)
 {

@@ -113,28 +113,6 @@ apple9_ra_spill_state_ensure(struct apple9_ra_spill_state *state,
 }
 
 bool
-apple9_ra_vir_after_logical_end(const struct agx_apple9_vir_instr *ins)
-{
-   if (ins->local_control)
-      return false;
-   switch (ins->op) {
-   case AGX_APPLE9_VIR_EXEC_MASK_PUSH:
-   case AGX_APPLE9_VIR_EXEC_MASK_ELSE:
-   case AGX_APPLE9_VIR_EXEC_MASK_POP:
-   case AGX_APPLE9_VIR_LOOP_MASK_PUSH:
-   case AGX_APPLE9_VIR_LOOP_MASK_UPDATE:
-   case AGX_APPLE9_VIR_LOOP_MASK_POP:
-   case AGX_APPLE9_VIR_JMP_EXEC_ANY:
-   case AGX_APPLE9_VIR_JMP_EXEC_NONE:
-   case AGX_APPLE9_VIR_BREAK_MASK_UNWIND:
-   case AGX_APPLE9_VIR_ABI_RETURN:
-      return true;
-   default:
-      return false;
-   }
-}
-
-bool
 apple9_ra_vir_grow_values(struct agx_apple9_vir_program *program,
                           struct apple9_ra_spill_state *state,
                           unsigned extra_count, uint32_t *base_out)
@@ -262,7 +240,7 @@ vir_block_logical_end_anchor(struct agx_apple9_block *block)
    struct agx_apple9_vir_instr *anchor = NULL;
    for (struct agx_apple9_vir_instr *I = agx_apple9_block_last_instr(block); I;
         I = agx_apple9_instr_prev(I)) {
-      if (apple9_ra_vir_after_logical_end(I) || I->op == AGX_APPLE9_VIR_HALT)
+      if (agx_apple9_vir_after_logical_end(I))
          anchor = I;
       else
          break;

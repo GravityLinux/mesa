@@ -2239,7 +2239,7 @@ a9_retire_async_for_instr(struct a9_ra_ctx *rctx,
    if (ins->op == AGX_APPLE9_VIR_WAIT ||
        ins->op == AGX_APPLE9_VIR_DEVICE_FENCE ||
        ins->op == AGX_APPLE9_VIR_WORKGROUP_BARRIER ||
-       apple9_ra_after_logical_end(ins)) {
+       agx_apple9_vir_after_logical_end(ins)) {
       for (unsigned i = 0; i < ARRAY_SIZE(rctx->async_pending); ++i) {
          if (rctx->async_pending[i].active) {
             rctx->async_pending[i].active = false;

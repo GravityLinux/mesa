@@ -922,6 +922,79 @@ check_tess_vbo_pack_pairing(struct hk_device *dev)
    }
 }
 
+static void
+check_epilog_format_pair_id(struct hk_device *dev)
+{
+   const struct vk_render_pass_state rp_unorm = {
+      .color_attachment_count = 1,
+      .color_attachment_formats = {VK_FORMAT_R8G8B8A8_UNORM},
+   };
+   const struct vk_render_pass_state rp_f16 = {
+      .color_attachment_count = 1,
+      .color_attachment_formats = {VK_FORMAT_R16G16B16A16_SFLOAT},
+   };
+   const struct vk_color_blend_state cb_unorm = {
+      .attachment_count = 1,
+      .color_write_enables = 1,
+      .attachments = {{.write_mask = 15}},
+   };
+   const struct vk_color_blend_state cb_f16 = {
+      .attachment_count = 1,
+      .color_write_enables = 1,
+      .attachments = {{.blend_enable = true,
+                       .src_color_blend_factor = VK_BLEND_FACTOR_SRC_ALPHA,
+                       .dst_color_blend_factor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
+                       .color_blend_op = VK_BLEND_OP_ADD,
+                       .write_mask = 7}},
+   };
+   const struct vk_graphics_pipeline_state st_a = {.rp = &rp_unorm, .cb = &cb_unorm};
+   const struct vk_graphics_pipeline_state st_b = {.rp = &rp_f16, .cb = &cb_f16};
+   struct hk_apple9_graphics_key key_a, key_b;
+   hk_apple9_graphics_key(&key_a, &st_a);
+   hk_apple9_graphics_key(&key_b, &st_b);
+   CHECK(key_a.fs_use_epilog && key_b.fs_use_epilog);
+
+   /* Non-internal shaders compile with an epilog so epilog-only blend/format
+    * differences must produce the same apple9_native_pair_id. */
+   nir_shader *fs_nir_a = source(true, 0, 0);
+   nir_shader *fs_nir_b = source(true, 0, 0);
+   fs_nir_a->info.internal = false;
+   fs_nir_b->info.internal = false;
+   struct vk_shader_compile_info infos_a[] = {
+      {.stage = MESA_SHADER_MESH, .nir = source(false, 3, 1),
+       .robustness = &vk_robustness_disabled},
+      {.stage = MESA_SHADER_FRAGMENT, .nir = fs_nir_a,
+       .robustness = &vk_robustness_disabled},
+   };
+   struct vk_shader_compile_info infos_b[] = {
+      {.stage = MESA_SHADER_MESH, .nir = source(false, 3, 1),
+       .robustness = &vk_robustness_disabled},
+      {.stage = MESA_SHADER_FRAGMENT, .nir = fs_nir_b,
+       .robustness = &vk_robustness_disabled},
+   };
+   struct vk_shader *out_a[2] = {0}, *out_b[2] = {0};
+   CHECK(hk_apple9_compile_graphics(dev, 2, infos_a, NULL, &key_a, NULL, NULL,
+                                    out_a) == VK_SUCCESS);
+   CHECK(hk_apple9_compile_graphics(dev, 2, infos_b, NULL, &key_b, NULL, NULL,
+                                    out_b) == VK_SUCCESS);
+   struct hk_api_shader *mesh_a =
+      hk_api_shader_native(container_of(out_a[0], struct hk_api_shader, vk));
+   struct hk_api_shader *fs_b =
+      hk_api_shader_native(container_of(out_b[1], struct hk_api_shader, vk));
+   const blake3_hash zero = {0};
+   CHECK(mesh_a && fs_b);
+   CHECK(memcmp(mesh_a->apple9_native_pair_id, zero, sizeof(zero)) != 0);
+   CHECK(memcmp(mesh_a->apple9_native_pair_id, fs_b->apple9_native_pair_id,
+                sizeof(mesh_a->apple9_native_pair_id)) == 0);
+   for (unsigned i = 0; i < 2; ++i) {
+      hk_api_shader_destroy(&dev->vk, out_a[i], NULL);
+      hk_api_shader_destroy(&dev->vk, out_b[i], NULL);
+   }
+   hk_apple9_bodies_finish(dev);
+   test_reset_usc_heap(dev);
+   CHECK(live_bos == 0);
+}
+
 int
 main(void)
 {
@@ -940,6 +1013,7 @@ main(void)
    simple_mtx_init(&dev->apple9_bodies.lock, mtx_plain);
    list_inithead(&dev->apple9_bodies.slabs);
    simple_mtx_init(&pdev->debug_compile_lock, mtx_plain);
+   check_epilog_format_pair_id(dev);
    for (unsigned v = 1; v <= 32; v = v == 1 ? 3 : v == 3 ? 32 : 33)
       compile_tess(dev, v, false, 0);
    if (hk_apple9_native_tess_enabled()) {

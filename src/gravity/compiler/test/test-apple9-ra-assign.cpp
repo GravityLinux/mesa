@@ -3176,13 +3176,14 @@ TEST_F(Apple9RaAssignTest, Wide64AbiReturnRealSpillAndReload)
    for (unsigned i = 0; i < 32; ++i)
       in[i] = agx_apple9_vir_emit_entry_reg(&p, AGX_APPLE9_ABI_REG_BASE + i);
 
-   /* Derive 64 distinct non-constant values to export in r8..r71. */
+   /* Derive 64 pairwise-distinct non-constant values to export in r8..r71. */
    uint32_t abi_vals[64];
    for (unsigned i = 0; i < 64; ++i) {
       uint32_t a = in[i & 31u];
-      uint32_t b = in[(i + 7u) & 31u];
+      uint32_t b = in[(i + (i < 32u ? 7u : 13u)) & 31u];
       uint32_t s[2] = {a, b};
-      abi_vals[i] = agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_IADD, s, 2, 0);
+      abi_vals[i] = agx_apple9_vir_emit(
+         &p, i < 32u ? AGX_APPLE9_VIR_IADD : AGX_APPLE9_VIR_IXOR, s, 2, 0);
       ASSERT_NE(abi_vals[i], AGX_APPLE9_VREG_INVALID);
    }
 
@@ -3221,18 +3222,25 @@ TEST_F(Apple9RaAssignTest, Wide64AbiReturnRealSpillAndReload)
    PhysVirSim sim;
    uint32_t expected_in[32];
    for (unsigned i = 0; i < 32; ++i) {
-      expected_in[i] = 0x1000u + i * 17u;
+      expected_in[i] = 0x100000u + (i * 0x1021u) + (i * i * 37u);
       sim.gpr[AGX_APPLE9_ABI_REG_BASE + i] = expected_in[i];
    }
    sim.exec_block(p.blocks);
 
    uint32_t expected_out[64];
-   for (unsigned i = 0; i < 64; ++i)
-      expected_out[i] = expected_in[i & 31u] + expected_in[(i + 7u) & 31u];
+   std::set<uint32_t> distinct_out;
+   for (unsigned i = 0; i < 64; ++i) {
+      uint32_t a = expected_in[i & 31u];
+      uint32_t b = expected_in[(i + (i < 32u ? 7u : 13u)) & 31u];
+      expected_out[i] = i < 32u ? (a + b) : (a ^ b);
+   }
    uint32_t expected_acc = 0;
    for (unsigned i = 0; i < 20; ++i)
       expected_acc ^= (expected_out[i] ^ expected_out[63 - i]);
    expected_out[0] = expected_acc;
+   for (unsigned i = 0; i < 64; ++i)
+      distinct_out.insert(expected_out[i]);
+   ASSERT_EQ(distinct_out.size(), 64u);
 
    for (unsigned i = 0; i < 64; ++i)
       EXPECT_EQ(sim.gpr[AGX_APPLE9_ABI_REG_BASE + i], expected_out[i]) << "i=" << i;
@@ -3344,25 +3352,93 @@ TEST_F(Apple9RaAssignTest, GetSrSyncLowBankConstraintAndRetry)
    EXPECT_GT(p.scratch_size, 0u);
    EXPECT_GT(verify_binary_emission(&p), 0u);
 
-   /* Part 2: 65 live values at max_gprs=66 (64 low-bank + 1 high-bank occupied):
-    * GET_SR_SYNC forces eviction out of r0..r63 (or headroom retry) and lands
-    * strictly in r0..r63. */
+   /* Part 2: Deterministic headroom retry — 61 live scalars + a contiguous
+    * 4-comp SHARED_LOAD tuple + GET_SR_SYNC at max_gprs=66: pre-spill the
+    * 4-comp SHARED_STORE consumes the tuple directly (no COLLECT), Braun-Hack
+    * spills farthest-use tuple lanes down to max_gprs, post-spill reloads
+    * split the tuple and require a fresh 4-GPR COLLECT exceeding max_gprs
+    * (needs_spill_headroom=true at headroom=0), and headroom=8 succeeds with
+    * GET_SR_SYNC placed strictly in r0..r63. */
+   auto build_retry_prog = [](agx_apple9_vir_program *prog) {
+      auto *b0 = agx_apple9_block_create(prog);
+      agx_apple9_block_begin(prog, b0);
+
+      uint32_t seed[4];
+      for (unsigned i = 0; i < 4; ++i)
+         seed[i] = agx_apple9_vir_emit_entry_reg(prog, i);
+
+      uint32_t tup =
+         a9_tuple(prog, AGX_APPLE9_VIR_SHARED_LOAD, 4, &seed[0], 1, 0);
+      ASSERT_NE(tup, AGX_APPLE9_VREG_INVALID);
+      auto *ld_ins = agx_apple9_last_instr(prog);
+      ASSERT_NE(ld_ins, nullptr);
+      ld_ins->u.mem.bits = 32;
+      ld_ins->u.mem.components = 4;
+      ld_ins->producer_scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_1;
+
+      std::vector<uint32_t> live(61);
+      for (unsigned i = 0; i < 4; ++i)
+         live[i] = seed[i];
+      for (unsigned i = 4; i < live.size(); ++i) {
+         uint32_t s[2] = {live[i - 1], seed[i & 3u]};
+         live[i] = agx_apple9_vir_emit(prog, AGX_APPLE9_VIR_IADD, s, 2, 0);
+         ASSERT_NE(live[i], AGX_APPLE9_VREG_INVALID);
+      }
+
+      uint32_t sr_val =
+         agx_apple9_vir_emit(prog, AGX_APPLE9_VIR_GET_SR, nullptr, 0, 0x10);
+      ASSERT_NE(sr_val, AGX_APPLE9_VREG_INVALID);
+      auto *sr_ins = agx_apple9_last_instr(prog);
+      ASSERT_NE(sr_ins, nullptr);
+      sr_ins->u.sr.kind = AGX_APPLE9_GET_SR_SYNC;
+
+      /* Touch live[0..60] first so Braun-Hack spills farthest-use tup+0..3. */
+      uint32_t acc = sr_val;
+      for (uint32_t v : live) {
+         uint32_t s[2] = {acc, v};
+         acc = agx_apple9_vir_emit(prog, AGX_APPLE9_VIR_IADD, s, 2, 0);
+         ASSERT_NE(acc, AGX_APPLE9_VREG_INVALID);
+      }
+
+      uint32_t st_srcs[5] = {tup + 0, tup + 1, tup + 2, tup + 3, seed[0]};
+      ASSERT_TRUE(agx_apple9_vir_emit_side_effect(
+         prog, AGX_APPLE9_VIR_SHARED_STORE, st_srcs, 5, 0));
+      auto *st_ins = agx_apple9_last_instr(prog);
+      ASSERT_NE(st_ins, nullptr);
+      st_ins->u.mem.bits = 32;
+      st_ins->u.mem.components = 4;
+
+      for (uint32_t v : live) {
+         uint32_t s[2] = {acc, v};
+         acc = agx_apple9_vir_emit(prog, AGX_APPLE9_VIR_IADD, s, 2, 0);
+         ASSERT_NE(acc, AGX_APPLE9_VREG_INVALID);
+      }
+      for (unsigned c = 0; c < 4; ++c) {
+         uint32_t s[2] = {acc, tup + c};
+         acc = agx_apple9_vir_emit(prog, AGX_APPLE9_VIR_IADD, s, 2, 0);
+         ASSERT_NE(acc, AGX_APPLE9_VREG_INVALID);
+      }
+      ASSERT_TRUE(agx_apple9_vir_add_abi_output(prog, acc, 0));
+      ASSERT_TRUE(agx_apple9_vir_emit_abi_return(prog));
+   };
+
    agx_apple9_vir_program p2;
    agx_apple9_vir_init(&p2);
-   build_prog(&p2, 65);
+   build_retry_prog(&p2);
    auto opts = validated_opts();
    opts.max_gprs = 66;
    opts.skip_schedule = true;
    apple9_ra_assign_result res = {};
-   if (!apple9_ra_allocate_native(&p2, &opts, &res)) {
-      EXPECT_TRUE(res.needs_spill_headroom);
-      agx_apple9_vir_finish(&p2);
-      agx_apple9_vir_init(&p2);
-      build_prog(&p2, 65);
-      opts.spill_headroom = 4;
-      ASSERT_TRUE(apple9_ra_allocate_native(&p2, &opts, &res))
-         << (res.error ? res.error : "");
-   }
+   EXPECT_FALSE(apple9_ra_allocate_native(&p2, &opts, &res));
+   EXPECT_TRUE(res.needs_spill_headroom);
+   agx_apple9_vir_finish(&p2);
+
+   agx_apple9_vir_init(&p2);
+   build_retry_prog(&p2);
+   opts.spill_headroom = 8;
+   res = {};
+   ASSERT_TRUE(apple9_ra_allocate_native(&p2, &opts, &res))
+      << (res.error ? res.error : "");
    unsigned sr2 = 0;
    agx_apple9_foreach_instr_global(&p2, _b, ins) {
       if (ins->op == AGX_APPLE9_VIR_GET_SR &&
@@ -3375,4 +3451,33 @@ TEST_F(Apple9RaAssignTest, GetSrSyncLowBankConstraintAndRetry)
    EXPECT_EQ(sr2, 1u);
    EXPECT_GT(verify_binary_emission(&p2), 0u);
    agx_apple9_vir_finish(&p2);
+}
+
+TEST_F(Apple9RaAssignTest, DeviceLoadRejectsNoncanonicalComponentMismatch)
+{
+   struct agx_apple9_vir_instr ins = {};
+   ins.op = AGX_APPLE9_VIR_DEVICE_LOAD;
+   ins.dst = a9_dst_gpr(0, 2);
+   ins.nr_srcs = 1;
+   ins.srcs[0].kind = A9_LOC_GPR;
+   ins.srcs[0].value = 4;
+   ins.producer_scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_1;
+   ins.u.mem.bits = 32;
+   ins.u.mem.components = 1; /* disagrees with dst.comps == 2 */
+   ins.u.mem.device_load_index_kind =
+      AGX_APPLE9_DEVICE_LOAD_INDEX_RETAINED_GPR;
+
+   struct agx_apple9_packed_instruction packed = {};
+   EXPECT_FALSE(agx_apple9_pack_vir_instruction(&ins, &packed, nullptr));
+
+   ins.u.mem.components = 2;
+   EXPECT_TRUE(agx_apple9_pack_vir_instruction(&ins, &packed, nullptr));
+
+   /* 4x16-bit elements derive 2 destination GPRs (components != dst.comps). */
+   ins.u.mem.bits = 16;
+   ins.u.mem.components = 4;
+   ins.dst = a9_dst_gpr(0, 2);
+   EXPECT_TRUE(agx_apple9_pack_vir_instruction(&ins, &packed, nullptr));
+   ins.dst = a9_dst_gpr(0, 1);
+   EXPECT_FALSE(agx_apple9_pack_vir_instruction(&ins, &packed, nullptr));
 }

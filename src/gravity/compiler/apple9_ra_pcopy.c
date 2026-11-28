@@ -669,7 +669,7 @@ apple9_ra_block_logical_end_anchor(const struct agx_apple9_block *block)
       if (ins->op == AGX_APPLE9_VIR_EXEC_MASK_ELSE && !ins->local_control &&
           anchor && anchor->op == AGX_APPLE9_VIR_EXEC_MASK_POP)
          break;
-      if (apple9_ra_after_logical_end(ins) || ins->op == AGX_APPLE9_VIR_HALT) {
+      if (agx_apple9_vir_after_logical_end(ins)) {
          anchor = ins;
          continue;
       }

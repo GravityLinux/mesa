@@ -495,6 +495,7 @@ hk_hash_graphics_state(struct vk_physical_device *device,
    if (state) {
       struct hk_apple9_graphics_key key;
       hk_apple9_graphics_key(&key, state);
+      hk_apple9_normalize_epilog_key(&key);
       _mesa_blake3_update(&blake3_ctx, &key, sizeof(key));
    }
 
