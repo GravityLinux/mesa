@@ -2252,12 +2252,6 @@ agx_apple9_prepare_publications(struct agx_apple9_vir_program *program,
           apple9_validate_source_contracts(program, reason);
 }
 
-static struct agx_apple9_vir_instr *
-agx_apple9_materialize_pending_result_before(
-   struct agx_apple9_vir_program *program,
-   struct agx_apple9_vir_instr *producer,
-   struct agx_apple9_vir_instr *insert_before, const char **reason);
-
 bool
 agx_apple9_allocate_publications(struct agx_apple9_vir_program *program,
                                  const char **reason)
@@ -2299,22 +2293,16 @@ agx_apple9_allocate_publications(struct agx_apple9_vir_program *program,
 
    const unsigned pub_slot_count = MAX2(program->value_count, 1u);
    uint32_t *pub_slot = malloc(pub_slot_count * sizeof(*pub_slot));
-   unsigned pub_words = BITSET_WORDS(pub_slot_count);
-   BITSET_WORD *pub_ssa = calloc(pub_words, sizeof(BITSET_WORD));
-   if (!pub_slot || !pub_ssa) {
-      free(pub_slot);
-      free(pub_ssa);
+   if (!pub_slot) {
       program->oom = true;
       if (reason)
          *reason = "out of memory allocating Apple9 publications";
       return false;
    }
-   agx_apple9_collect_pub_ssa(program, pub_ssa);
 
    struct apple9_pub_tex {
       struct agx_apple9_vir_instr *ins;
       struct agx_apple9_vir_instr *handoff_ins;
-      bool borrows_pub;
    };
    struct apple9_pub_rec {
       struct agx_apple9_vir_instr *ins;
@@ -2334,7 +2322,6 @@ agx_apple9_allocate_publications(struct agx_apple9_vir_program *program,
    bool ok = pubs && (!nr_tex || (tex && pos_to_tex));
    if (!ok) {
       free(pub_slot);
-      free(pub_ssa);
       free(pubs);
       free(tex);
       free(pos_to_tex);
@@ -2354,20 +2341,9 @@ agx_apple9_allocate_publications(struct agx_apple9_vir_program *program,
          pos_to_tex[ins->index] = ti;
          tex[ti].ins = ins;
          tex[ti].handoff_ins = agx_apple9_texture_handoff(program, ins);
-         bool borrows = false;
-         for (unsigned s = 0; s < ins->nr_srcs; ++s) {
-            struct a9_src src = a9_src_at(ins, s);
-            if (a9_src_is_pub(src) ||
-                (a9_src_is_ssa(src) && src.value < pub_slot_count &&
-                 BITSET_TEST(pub_ssa, src.value)))
-               borrows = true;
-         }
-         tex[ti].borrows_pub = borrows;
          ++ti;
       }
    }
-   free(pub_ssa);
-   pub_ssa = NULL;
 
    /* Precompute cross-block live_out end blocks for all publications in one
     * linear pass over blocks instead of scanning all blocks per publication. */
@@ -2497,14 +2473,11 @@ agx_apple9_allocate_publications(struct agx_apple9_vir_program *program,
    free(pub_live_out_blk);
 
    const unsigned *tex_cons_arr = util_dynarray_begin(&tex_consumers);
-   bool did_retry = false;
-
-retry:
-   agx_apple9_vir_number_instructions(program);
    memset(pub_slot, 0xff, pub_slot_count * sizeof(*pub_slot));
    program->publication_count = max_already_pub;
 
-   unsigned end[AGX_APPLE9_PUBLICATION_COUNT] = {0};
+   unsigned direct_end[AGX_APPLE9_PUBLICATION_COUNT] = {0};
+   unsigned borrow_end[AGX_APPLE9_PUBLICATION_COUNT] = {0};
    bool used[AGX_APPLE9_PUBLICATION_COUNT] = {false};
    for (unsigned p = 0; p < nr_pubs; ++p) {
       const struct apple9_pub_rec *rec = &pubs[p];
@@ -2520,7 +2493,8 @@ retry:
       /* Rotate texture and image-write publication tuples LRU across the
        * compact tier first (cr0..cr31 for texture coords so non-bindless
        * samples stay 14B; cr0..cr63 for mov4 tuples) before spilling into
-       * cr32..cr63 (20B tex) or cr64..cr255 (10B LOGIC_EXPORT). */
+       * cr32..cr63 (20B tex) or cr64..cr255 (10B PUB_MOV). Prefer slots whose
+       * in-flight texture borrows have already completed. */
       bool rotate = linfo && linfo->rotate;
       unsigned compact_bound = rotate ? MIN2(bound, (unsigned)linfo->compact_bound) : bound;
       const unsigned tiers[3] = { compact_bound, MIN2(bound, 64u), bound };
@@ -2535,10 +2509,10 @@ retry:
             bool cand_used = false;
             unsigned cand_end = 0;
             for (unsigned c = 0; c < width; ++c) {
-               available &= (!used[cand + c] || end[cand + c] < i);
+               available &= (!used[cand + c] || borrow_end[cand + c] < i);
                if (used[cand + c]) {
                   cand_used = true;
-                  cand_end = MAX2(cand_end, end[cand + c]);
+                  cand_end = MAX2(cand_end, borrow_end[cand + c]);
                }
             }
             if (!available)
@@ -2554,55 +2528,28 @@ retry:
          }
       }
       if (slot + width > bound) {
-         /* A texture borrows its parameter publication until its result
-          * handoff. Under pressure, materialize the oldest outstanding result
-          * right before the conflicting publication (or at the logical end of
-          * the producer's block across blocks) so all preceding textures
-          * overlap in flight before waiting, then retry with the shortened
-          * lifetime. Each repair completes one previously pending result, so
-          * retries terminate even when the pressure cannot be relieved. */
-         unsigned victim_ti = UINT_MAX;
-         for (unsigned ti = 0; ti < nr_tex; ++ti) {
-            if (!tex[ti].borrows_pub)
-               continue;
-            unsigned t = tex[ti].ins->index;
-            if (t >= i)
-               break;
-            unsigned h = tex[ti].handoff_ins ? tex[ti].handoff_ins->index : UINT_MAX;
-            if (h < i)
-               continue;
-            victim_ti = ti;
-            break;
-         }
-         if (victim_ti != UINT_MAX) {
-            struct agx_apple9_vir_instr *victim = tex[victim_ti].ins;
-            struct agx_apple9_block *victim_blk = agx_apple9_instr_block(victim);
-            struct agx_apple9_vir_instr *insert_before =
-               agx_apple9_instr_next_global(victim);
-            while (insert_before && insert_before != ins &&
-                   agx_apple9_instr_block(insert_before) == victim_blk &&
-                   insert_before->op != AGX_APPLE9_VIR_COVERAGE &&
-                   !agx_apple9_vir_is_control_side_effect(insert_before->op))
-               insert_before = agx_apple9_instr_next_global(insert_before);
-            struct agx_apple9_vir_instr *handoff =
-               agx_apple9_materialize_pending_result_before(
-                  program, victim, insert_before, reason);
-            if (!handoff) {
-               free(pub_slot);
-               free(pubs);
-               free(tex);
-               util_dynarray_fini(&tex_consumers);
-               return false;
+         /* All slots in cr0..cr<bound-1> are still borrowed by in-flight
+          * textures. Reuse the LRU slot whose direct consumers have all
+          * already issued; the physical scoreboard inserts the exact WAR wait
+          * on the still-pending texture before this publication overwrites cr. */
+         unsigned best_direct = UINT_MAX;
+         for (unsigned cand = 0; cand + width <= bound; cand += align) {
+            bool available = true;
+            unsigned cand_direct = 0;
+            for (unsigned c = 0; c < width; ++c) {
+               available &= (!used[cand + c] || direct_end[cand + c] < i);
+               if (used[cand + c])
+                  cand_direct = MAX2(cand_direct, direct_end[cand + c]);
             }
-            /* One result read completes the entire tuple. Keep that handoff
-             * even if its scalar result is dead; ordinary identity copies
-             * for the other components can coalesce through shared SSA. */
-            handoff->publication_handoff = true;
-            tex[victim_ti].handoff_ins = handoff;
-            did_retry = true;
-            goto retry;
+            if (available && cand_direct < best_direct) {
+               slot = cand;
+               best_direct = cand_direct;
+            }
          }
-         *reason = "Apple9 allocator exhausted export publication slots";
+      }
+      if (slot + width > bound) {
+         if (reason)
+            *reason = "Apple9 allocator exhausted export publication slots";
          free(pub_slot);
          free(pubs);
          free(tex);
@@ -2610,31 +2557,35 @@ retry:
          return false;
       }
 
-      unsigned last;
+      unsigned d_last, b_last;
       if (rec->escapes) {
-         last = program->instruction_count;
+         d_last = b_last = program->instruction_count;
       } else {
-         last = i;
+         d_last = i;
          if (rec->last_direct_consumer)
-            last = MAX2(last, rec->last_direct_consumer->index);
-         for (unsigned tc = rec->tex_start; tc < rec->tex_end; ++tc) {
-            unsigned ti = tex_cons_arr[tc];
-            unsigned h = tex[ti].handoff_ins ? tex[ti].handoff_ins->index
-                                             : program->instruction_count;
-            last = MAX2(last, h);
-         }
+            d_last = MAX2(d_last, rec->last_direct_consumer->index);
          if (rec->last_live_out_block) {
             const struct agx_apple9_vir_instr *last_ins =
                agx_apple9_block_last_instr(rec->last_live_out_block);
             if (last_ins)
-               last = MAX2(last, last_ins->index);
+               d_last = MAX2(d_last, last_ins->index);
          }
+         b_last = d_last;
+         for (unsigned tc = rec->tex_start; tc < rec->tex_end; ++tc) {
+            unsigned ti = tex_cons_arr[tc];
+            d_last = MAX2(d_last, tex[ti].ins->index);
+            unsigned h = tex[ti].handoff_ins ? tex[ti].handoff_ins->index
+                                             : program->instruction_count;
+            b_last = MAX2(b_last, h);
+         }
+         b_last = MAX2(b_last, d_last);
       }
 
       for (unsigned c = 0; c < width; ++c) {
          pub_slot[ins->dst.value + c] = slot + c;
          used[slot + c] = true;
-         end[slot + c] = last;
+         direct_end[slot + c] = d_last;
+         borrow_end[slot + c] = b_last;
       }
       program->publication_count = MAX2(program->publication_count, slot + width);
    }
@@ -2665,186 +2616,7 @@ retry:
    free(pubs);
    free(tex);
    util_dynarray_fini(&tex_consumers);
-
-   if (did_retry && !apple9_validate_source_contracts(program, reason))
-      return false;
-
    return true;
-}
-
-static bool
-agx_apple9_vir_is_pending_load(const struct agx_apple9_vir_instr *ins)
-{
-   return ins->op == AGX_APPLE9_VIR_GET_SR ||
-          ins->op == AGX_APPLE9_VIR_PRIVATE_LOAD ||
-          ins->op == AGX_APPLE9_VIR_SPILL_LOAD ||
-          ins->op == AGX_APPLE9_VIR_DEVICE_LOAD ||
-          ins->op == AGX_APPLE9_VIR_SHARED_LOAD ||
-          ins->op == AGX_APPLE9_VIR_SHARED_ATOMIC ||
-          ins->op == AGX_APPLE9_VIR_TILE_LOAD ||
-          ins->op == AGX_APPLE9_VIR_TEXTURE_SAMPLE ||
-          ins->op == AGX_APPLE9_VIR_ITER_FLAT;
-}
-
-/* A SAVE has no register result. Prefer folding its completion into the next
- * instruction that can wait, but do not carry scratch writes across a mask or
- * block boundary. A boundary with no such instruction gets a 2-byte standalone
- * WAIT (avoiding allocating a dummy GPR and emitting IMM+IOR). */
-static struct agx_apple9_vir_instr *
-agx_apple9_materialize_spill_completion(struct agx_apple9_vir_program *program,
-                                        struct agx_apple9_vir_instr *store)
-{
-   uint32_t mask = 0;
-   if (store->producer_scoreboard_slot >= AGX_APPLE9_SCOREBOARD_SLOT_1 &&
-       store->producer_scoreboard_slot <= AGX_APPLE9_SCOREBOARD_SLOT_6)
-      mask = BITFIELD_BIT(store->producer_scoreboard_slot - 1);
-   struct agx_apple9_vir_instr *wait =
-      a9_emit_raw(program, AGX_APPLE9_VIR_WAIT, 0, NULL, 0, mask);
-   if (!wait)
-      return NULL;
-   agx_apple9_vir_move_after(program, wait, store);
-   return wait;
-}
-
-static struct agx_apple9_vir_instr *
-agx_apple9_materialize_pending_result_before(
-   struct agx_apple9_vir_program *program,
-   struct agx_apple9_vir_instr *producer,
-   struct agx_apple9_vir_instr *insert_before, const char **reason)
-{
-   if (producer->op == AGX_APPLE9_VIR_SPILL_STORE)
-      return agx_apple9_materialize_spill_completion(program, producer);
-   const bool atomic = producer->op == AGX_APPLE9_VIR_DEVICE_ATOMIC;
-   if (!agx_apple9_vir_is_pending_load(producer) &&
-       !(atomic && !producer->u.mem.atomic_discard)) {
-      if (reason != NULL)
-         *reason =
-            "Apple9 scoreboard materialization requires a pending producer";
-      return NULL;
-   }
-
-   const uint32_t pending = producer->dst.value;
-   const unsigned components = agx_apple9_vir_dest_components(producer);
-   struct agx_apple9_vir_instr *prev_earliest = producer;
-   if (atomic) {
-      struct agx_apple9_vir_instr *pub = agx_apple9_instr_next_global(producer);
-      if (!pub || pub->op != AGX_APPLE9_VIR_DEVICE_ATOMIC_RESULT) {
-         if (reason != NULL)
-            *reason = "Apple9 atomic publication record is not adjacent";
-         return NULL;
-      }
-      prev_earliest = pub;
-   }
-   struct agx_apple9_vir_instr *earliest =
-      agx_apple9_instr_next_global(prev_earliest);
-   if (insert_before != NULL && insert_before != earliest) {
-      struct agx_apple9_block *pblk = agx_apple9_instr_block(prev_earliest);
-      struct agx_apple9_block *iblk = agx_apple9_instr_block(insert_before);
-      bool invalid_order = iblk->index < pblk->index;
-      if (!invalid_order && iblk == pblk) {
-         for (struct agx_apple9_vir_instr *k = prev_earliest; k;
-              k = agx_apple9_instr_prev(k)) {
-            if (k == insert_before) {
-               invalid_order = true;
-               break;
-            }
-         }
-      }
-      if (invalid_order) {
-         if (reason != NULL)
-            *reason = "Apple9 pending-result materialization is out of order";
-         return NULL;
-      }
-   }
-
-   if (components == 0 || components > 5) {
-      if (reason != NULL)
-         *reason =
-            "Apple9 pending-result materialization has invalid component count";
-      return NULL;
-   }
-   /* Resolve the insertion anchor before emitting the copies: if
-    * program->current_block is still the producer's block, emitting first
-    * would make the new copy the immediate predecessor of insert_before. */
-   struct agx_apple9_vir_instr *attach_after = NULL;
-   if (insert_before == earliest) {
-      attach_after = prev_earliest;
-   } else if (insert_before != NULL) {
-      struct agx_apple9_vir_instr *prev =
-         agx_apple9_instr_prev_global(insert_before);
-      if (prev &&
-          agx_apple9_instr_block(insert_before) != agx_apple9_instr_block(prev) &&
-          agx_apple9_instr_block(prev) == agx_apple9_instr_block(producer) &&
-          !agx_apple9_vir_is_control_side_effect(prev->op))
-         attach_after = prev;
-   }
-
-   uint32_t materialized[5];
-   struct agx_apple9_vir_instr *materialize_instructions[5] = {NULL};
-   /* Consume the pending result through the general integer-logic form.
-    *
-    * The old umin(x, x) bridge was functionally correct, but its compact
-    * destination is limited to r0-r15.  Under genuine scoreboard pressure
-    * those registers can all remain live while r16-r95 are available, which
-    * made materialization itself an artificial allocator bottleneck.  The
-    * hardware-validated extended IOR form consumes the same pending slot,
-    * implements the identical x | x bit-copy, and has a general destination.
-    */
-   for (unsigned c = 0; c < components; ++c) {
-      uint32_t sources[] = {pending + c, pending + c};
-      materialize_instructions[c] =
-         a9_emit_raw(program, AGX_APPLE9_VIR_IOR, 1, sources, 2, 0);
-      if (!materialize_instructions[c]) {
-         if (reason != NULL)
-            *reason = "out of memory materializing an Apple9 pending result";
-         return NULL;
-      }
-      materialized[c] = materialize_instructions[c]->dst.value;
-      /* Reload handoffs are part of the reload itself. Spilling them would
-       * recreate the same pending reload and handoff indefinitely. */
-   }
-
-   if (attach_after) {
-      /* A return handoff belongs to its producer's block, even when the next
-       * instruction starts a successor or loop header. Backedges and other
-       * predecessors must not execute it. */
-      for (unsigned c = 0; c < components; ++c) {
-         agx_apple9_vir_move_after(program, materialize_instructions[c],
-                                   attach_after);
-         attach_after = materialize_instructions[c];
-      }
-   } else if (insert_before != NULL) {
-      for (unsigned c = 0; c < components; ++c)
-         agx_apple9_vir_move_before(program, materialize_instructions[c],
-                                    insert_before);
-   } else if (program->last_block) {
-      for (unsigned c = 0; c < components; ++c)
-         agx_apple9_vir_move_to_block_end(program, materialize_instructions[c],
-                                          program->last_block);
-   }
-
-   agx_apple9_invalidate_uses(program);
-   for (struct agx_apple9_vir_instr *instruction =
-           agx_apple9_instr_next_global(materialize_instructions[components - 1]);
-        instruction; instruction = agx_apple9_instr_next_global(instruction)) {
-      if (instruction->op == AGX_APPLE9_VIR_SPLIT &&
-          instruction->nr_srcs == 1 &&
-          a9_src_is_ssa(a9_src_at(instruction, 0)) &&
-          a9_src_at(instruction, 0).value == pending &&
-          components > 1)
-         continue;
-      const unsigned nr_srcs = agx_apple9_vir_nr_srcs(instruction);
-      for (unsigned s = 0; s < nr_srcs; ++s) {
-         struct a9_src *slot = a9_src_ptr(instruction, s);
-         if (!a9_src_is_ssa(*slot))
-            continue;
-         uint32_t off = slot->value - pending;
-         if (off < components)
-            slot->value = materialized[off];
-      }
-   }
-
-   return materialize_instructions[0];
 }
 
 

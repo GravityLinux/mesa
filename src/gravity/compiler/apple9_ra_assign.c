@@ -146,7 +146,7 @@ a9_is_identity_ior(const struct agx_apple9_vir_program *program,
    if (!agx_apple9_vir_is_identity_ior(ins) ||
        !a9_src_is_ssa(ins->srcs[0]) ||
        !a9_dst_is_ssa(ins->dst) || ins->dst.comps != 1 ||
-       ins->publication_handoff || a9_instr_has_src_mods(ins))
+       ins->memory_volatile || a9_instr_has_src_mods(ins))
       return false;
    uint32_t d = ins->dst.value;
    uint32_t s = ins->srcs[0].value;

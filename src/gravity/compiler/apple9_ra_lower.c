@@ -757,7 +757,7 @@ apple9_ra_lower_to_physical_vir(struct agx_apple9_vir_program *program,
          /* Ordinary physical machine instruction: rewrite in-place. */
          bool pub_dest = ins->dst.kind == A9_LOC_PUB;
          bool dead_scalar_dest =
-            ins->dst.comps == 1 && !pub_dest && !ins->publication_handoff &&
+            ins->dst.comps == 1 && !pub_dest && !ins->memory_volatile &&
             (ins->dst.dead_mask & 1u) != 0;
 
          if (a9_dst_valid(ins->dst) && ins->dst.comps > 0) {

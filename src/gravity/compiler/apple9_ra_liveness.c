@@ -115,7 +115,7 @@ can_eliminate_instr(const struct agx_apple9_vir_program *p,
          return false;
       if (!a9_dst_is_ssa(ins->dst) || ins->dst.value >= p->value_count ||
           (pub_defs && BITSET_TEST(pub_defs, ins->dst.value)) ||
-          ins->publication_handoff)
+          ins->memory_volatile)
          return false;
       if (ins->op == AGX_APPLE9_VIR_MOV || ins->op == AGX_APPLE9_VIR_PHI ||
           ins->op == AGX_APPLE9_VIR_COLLECT || ins->op == AGX_APPLE9_VIR_SPLIT)
@@ -125,7 +125,7 @@ can_eliminate_instr(const struct agx_apple9_vir_program *p,
 
    if (!a9_dst_is_ssa(ins->dst))
       return false;
-   if (ins->publication_handoff || agx_apple9_vir_publishes(ins))
+   if (agx_apple9_vir_publishes(ins))
       return false;
    if (ins->dst.value < p->value_count && pub_defs &&
        BITSET_TEST(pub_defs, ins->dst.value))
@@ -215,9 +215,9 @@ apple9_ra_dce_ex(struct agx_apple9_vir_program *p, bool post_spill_only)
                ins_live[ins->index] = true;
                work[work_top++] = ins;
             }
-            /* Handoffs and publication producers must retain their destinations. */
+            /* Volatile memory ops and publication producers retain their destinations. */
             if (!post_spill_only &&
-                (ins->publication_handoff || agx_apple9_vir_publishes(ins)) &&
+                (ins->memory_volatile || agx_apple9_vir_publishes(ins)) &&
                 a9_dst_is_ssa(ins->dst)) {
                for (unsigned c = 0; c < ins->dst.comps; ++c) {
                   if (ins->dst.value + c < vcount)
@@ -286,7 +286,7 @@ apple9_ra_dce_ex(struct agx_apple9_vir_program *p, bool post_spill_only)
          }
 
          if (!post_spill_only && a9_dst_is_ssa(ins->dst)) {
-            if (ins->publication_handoff || agx_apple9_vir_publishes(ins) ||
+            if (ins->memory_volatile || agx_apple9_vir_publishes(ins) ||
                 (ins->dst.value < vcount && pub_defs &&
                  BITSET_TEST(pub_defs, ins->dst.value))) {
                ins->dst.dead_mask = 0;

@@ -915,8 +915,6 @@ struct agx_apple9_vir_instr {
    uint16_t local_control : 1;
    /* Physical spill/fill traffic lowered from RA_MEM. */
    uint16_t spill_access : 1;
-   /* Preserve a result handoff that releases scarce texture publications. */
-   uint16_t publication_handoff : 1;
    /* Parameter publication export (synchronous, no scoreboard slot or wait fold). */
    uint16_t param_export : 1;
    /* Preserve required memory/texture reads even when their SSA results are dead. */

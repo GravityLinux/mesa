@@ -12,7 +12,7 @@
 #include "util/macros.h"
 
 static struct agx_apple9_vir_instr
-apple9_make_wait(unsigned active, bool publication_handoff)
+apple9_make_wait(unsigned active)
 {
    return (struct agx_apple9_vir_instr){
       .op = AGX_APPLE9_VIR_WAIT,
@@ -20,7 +20,6 @@ apple9_make_wait(unsigned active, bool publication_handoff)
       .immediate = active,
       .producer_scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_NONE,
       .wait_mask = 0,
-      .publication_handoff = publication_handoff,
    };
 }
 
@@ -264,7 +263,7 @@ apple9_retire(struct agx_apple9_vir_program *program,
    }
    if (!active)
       return true;
-   struct agx_apple9_vir_instr wait = apple9_make_wait(active, false);
+   struct agx_apple9_vir_instr wait = apple9_make_wait(active);
    struct agx_apple9_vir_instr *inserted =
       before ? agx_apple9_vir_insert_before(program, before, &wait)
              : agx_apple9_vir_append_to_block(program, block, &wait);
@@ -848,7 +847,6 @@ agx_apple9_legalize_waits(struct agx_apple9_vir_program *program,
             struct agx_apple9_vir_instr *prev = agx_apple9_instr_prev(ins);
             if (prev && prev->op == AGX_APPLE9_VIR_WAIT) {
                prev->immediate |= ins->immediate;
-               prev->publication_handoff |= ins->publication_handoff;
                agx_apple9_vir_remove(program, ins);
             }
             continue;
@@ -875,7 +873,7 @@ agx_apple9_legalize_waits(struct agx_apple9_vir_program *program,
          if (prev && prev->op == AGX_APPLE9_VIR_WAIT) {
             prev->immediate |= mask;
          } else {
-            struct agx_apple9_vir_instr wait = apple9_make_wait(mask, false);
+            struct agx_apple9_vir_instr wait = apple9_make_wait(mask);
             if (!agx_apple9_vir_insert_before(program, ins, &wait)) {
                if (reason)
                   *reason = "out of memory legalizing Apple9 instruction wait_mask";
@@ -1031,17 +1029,16 @@ agx_apple9_schedule_physical(struct agx_apple9_vir_program *program,
                needed_mask |= (uint8_t)BITFIELD_BIT(slot - 1);
          }
 
-         /* Lower coalesced no-op self-copies (e.g. publication_handoff or
-          * materialized-wait IOR rX, rX, rX) to a 2-byte WAIT (or nothing
-          * if already complete) instead of emitting a 4-byte ALU self-copy. */
+         /* Lower coalesced no-op self-copies (e.g. IOR rX, rX, rX) to a
+          * 2-byte WAIT (or nothing if already complete) instead of emitting a
+          * 4-byte ALU self-copy. */
          if (agx_apple9_vir_is_identity_ior(ins) && a9_dst_is_gpr(ins->dst) &&
              ins->srcs[0].kind == A9_LOC_GPR &&
              ins->dst.value == ins->srcs[0].value &&
              !a9_instr_has_inline_srcs(ins) &&
              !ins->saturate && !a9_instr_has_src_mods(ins)) {
             if (needed_mask) {
-               struct agx_apple9_vir_instr wait =
-                  apple9_make_wait(needed_mask, ins->publication_handoff);
+               struct agx_apple9_vir_instr wait = apple9_make_wait(needed_mask);
                if (!agx_apple9_vir_copy_instr(ins, &wait))
                   goto cleanup;
                agx_apple9_invalidate_uses(program);

@@ -1042,9 +1042,8 @@ TEST_F(Apple9RaTest, WaveR9ScoreboardSlotScanEvictionAndLegalizer)
       auto sr = a9_mk(AGX_APPLE9_VIR_GET_SR, a9_dst_gpr(8, 1), {}, 0x109c, 0,
                       AGX_APPLE9_SCOREBOARD_SLOT_AUTO);
       ASSERT_NE(agx_apple9_vir_append_to_block(&p, b0, &sr), nullptr);
-      for (bool handoff : {true, false}) {
+      for (int k = 0; k < 2; ++k) {
          auto sc = a9_mk(AGX_APPLE9_VIR_IOR, a9_dst_gpr(8, 1), {a9_gpr(8), a9_gpr(8)});
-         sc.publication_handoff = handoff;
          ASSERT_NE(agx_apple9_vir_append_to_block(&p, b0, &sc), nullptr);
       }
       ASSERT_TRUE(agx_apple9_schedule_physical(&p, &reason)) << (reason ?: "");
@@ -1053,7 +1052,6 @@ TEST_F(Apple9RaTest, WaveR9ScoreboardSlotScanEvictionAndLegalizer)
       ASSERT_NE(sr_slot, 0u);
       EXPECT_EQ(a9_test_instr(&p, 1)->op, AGX_APPLE9_VIR_WAIT);
       EXPECT_EQ(a9_test_instr(&p, 1)->immediate, agx_apple9_slot_mask(sr_slot));
-      EXPECT_TRUE(a9_test_instr(&p, 1)->publication_handoff);
    }
 }
 

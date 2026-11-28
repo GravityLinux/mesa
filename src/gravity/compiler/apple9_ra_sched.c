@@ -123,11 +123,6 @@ apple9_ra_schedule_resources(const struct agx_apple9_vir_instr *ins,
       return;
    }
 
-   if (ins->publication_handoff) {
-      *reads |= APPLE9_RA_SCHED_PUBLICATION;
-      *writes |= APPLE9_RA_SCHED_PUBLICATION;
-   }
-
    switch (ins->op) {
    case AGX_APPLE9_VIR_MESH_CONTROL:
    case AGX_APPLE9_VIR_MESH_SUBMIT_SCALAR:
@@ -207,14 +202,14 @@ apple9_ra_schedule_resources(const struct agx_apple9_vir_instr *ins,
    case AGX_APPLE9_VIR_TEXTURE_SAMPLE:
       /* Independent TEXTURE_SAMPLEs are unordered with respect to each other
        * (publications are allocated post-schedule), while still observing
-       * device memory writes (IMAGE_STORE, DEVICE_STORE, barriers) and explicit
-       * publication_handoff barriers. If publications were already slot-bound
-       * (A9_LOC_PUB), serialize against other publication ops. */
+       * device memory writes (IMAGE_STORE, DEVICE_STORE, barriers). If
+       * publications were already slot-bound (A9_LOC_PUB), serialize against
+       * other publication ops. */
       *reads |= APPLE9_RA_SCHED_MEM_DEVICE | APPLE9_RA_SCHED_PUBLICATION;
       if (ins->nr_srcs > 0 && a9_src_is_pub(a9_src_at(ins, 0)))
          *writes |= APPLE9_RA_SCHED_PUBLICATION;
       if (ins->memory_volatile)
-         *writes |= APPLE9_RA_SCHED_MEM_DEVICE;
+         *writes |= APPLE9_RA_SCHED_MEM_DEVICE | APPLE9_RA_SCHED_PUBLICATION;
       return;
    case AGX_APPLE9_VIR_TILE_LOAD:
       *reads |= APPLE9_RA_SCHED_TILE;
@@ -234,10 +229,10 @@ apple9_ra_schedule_resources(const struct agx_apple9_vir_instr *ins,
    case AGX_APPLE9_VIR_PUBLICATION_TUPLE:
       /* Texture parameter tuples (including 1D PUB_LAYOUT_SINGLE) are unordered
        * with independent texture pairs (publications are allocated
-       * post-schedule) while still observing publication_handoff and
-       * IMAGE_STORE boundaries. Non-texture tuples (image/block stores, depth
-       * pairs) keep strict publication order so store tuples never pile up past
-       * the hardware bank. */
+       * post-schedule) while still observing IMAGE_STORE and volatile-texture
+       * boundaries. Non-texture tuples (image/block stores, depth pairs) keep
+       * strict publication order so store tuples never pile up past the
+       * hardware bank. */
       *reads |= APPLE9_RA_SCHED_PUBLICATION;
       if (!is_tex_publication_tuple(ins))
          *writes |= APPLE9_RA_SCHED_PUBLICATION;
@@ -1546,7 +1541,7 @@ is_remat_long_span_alu(const struct agx_apple9_vir_program *p,
 {
    if (!ins || !a9_dst_is_ssa(ins->dst) ||
        ins->dst.comps != 1 || agx_apple9_vir_is_pseudo(ins) ||
-       ins->publication_handoff || agx_apple9_vir_publishes(ins) ||
+       agx_apple9_vir_publishes(ins) ||
        ins->memory_volatile || ins->local_control ||
        ins->producer_scoreboard_slot != AGX_APPLE9_SCOREBOARD_SLOT_NONE ||
        ins->wait_mask != 0)

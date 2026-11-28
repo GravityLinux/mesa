@@ -23,7 +23,7 @@ agx_apple9_instr_is_pure_alu(const struct agx_apple9_vir_instr *I)
 
    if ((I->dst.comps != 1 &&
         !(info->props & AGX_APPLE9_VIR_PROP_PURE_ALU_MULTI_DEST)) ||
-       I->publication_handoff || a9_dst_is_pub(I->dst))
+       I->memory_volatile || a9_dst_is_pub(I->dst))
       return false;
 
    return true;
@@ -34,7 +34,7 @@ apple9_instr_is_cse_eligible(const struct agx_apple9_vir_instr *I)
 {
    if (agx_apple9_instr_is_pure_alu(I))
       return true;
-   if (I->publication_handoff)
+   if (I->memory_volatile)
       return false;
    return (I->op == AGX_APPLE9_VIR_ITER && I->dst.comps == 1) ||
           (I->op == AGX_APPLE9_VIR_CUBE &&
@@ -51,7 +51,7 @@ struct expression {
 bool
 agx_apple9_supports_saturate(const struct agx_apple9_vir_instr *I)
 {
-   if (I->publication_handoff || a9_dst_is_pub(I->dst) ||
+   if (I->memory_volatile || a9_dst_is_pub(I->dst) ||
        I->op == AGX_APPLE9_VIR_FMUL_PROJECT)
       return false;
    /* The ordinary SFU saturation bit is ineffective on direct rounding.

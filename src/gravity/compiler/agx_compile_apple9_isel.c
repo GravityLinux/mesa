@@ -4701,8 +4701,6 @@ apple9_emit_block(struct apple9_dag_lower *lower, struct util_dynarray *stores,
             }
             sample->memory_coherent = coherent;
             sample->memory_volatile = is_volatile;
-            if (dead_volatile)
-               sample->publication_handoff = true;
             agx_apple9_invalidate_uses(&lower->program);
             if (emit_sparse) {
                if (!agx_apple9_vir_set_texture_sparse(&lower->program, sample, mask)) {
