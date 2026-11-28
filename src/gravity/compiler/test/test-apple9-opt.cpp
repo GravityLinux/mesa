@@ -548,3 +548,50 @@ TEST_F(Apple9Optimization, SelectXorAndUniformBindlessTexFolding)
    EXPECT_EQ(sample->u.tex.sampler_index, 15u);
    EXPECT_EQ(sample->nr_srcs, 2u);
 }
+
+TEST_F(Apple9Optimization, ZeroHi16FoldAndLo16Elimination)
+{
+   /* 1. Constant fold ZERO_HI16(IMM). */
+   {
+      auto c = imm(0x12345678u);
+      auto z = agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_ZERO_HI16, &c, 1, 0);
+      a9_test_set_output(&p, z);
+      ASSERT_TRUE(opt());
+      const auto *D = agx_apple9_definition(&p, z);
+      ASSERT_EQ(D->op, AGX_APPLE9_VIR_IMM);
+      EXPECT_EQ(D->immediate, 0x5678u);
+   }
+
+   /* 2. Drop ZERO_HI16 when consumers read only bits [15:0] (BF2_PART / ISHL 16 / INT_HALF IADD). */
+   {
+      agx_apple9_vir_finish(&p);
+      agx_apple9_vir_init(&p);
+      auto sr = agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_GET_SR, nullptr, 0, 0xa4);
+      auto z = agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_ZERO_HI16, &sr, 1, 0);
+      auto other = agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_GET_SR, nullptr, 0, 0xa5);
+      auto bf = a9_alu2(&p, AGX_APPLE9_VIR_BF2_PART, z, other, AGX_APPLE9_BF2_ADD);
+      auto sh = agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_ISHL, &z, 1, 16);
+      auto sum = add(z, other);
+      auto out = add(add(bf, sh), sum);
+      a9_test_set_output(&p, out);
+      ASSERT_TRUE(opt());
+      EXPECT_EQ(agx_apple9_definition(&p, bf)->srcs[0].value, sr);
+      EXPECT_FALSE(agx_apple9_definition(&p, bf)->srcs[0].half);
+      EXPECT_EQ(agx_apple9_definition(&p, sh)->srcs[0].value, sr);
+      EXPECT_EQ(agx_apple9_definition(&p, sum)->srcs[0].value, sr);
+      EXPECT_TRUE(agx_apple9_definition(&p, sum)->srcs[0].half);
+   }
+
+   /* 3. Keep ZERO_HI16 when a full 32-bit consumer reads it. */
+   {
+      agx_apple9_vir_finish(&p);
+      agx_apple9_vir_init(&p);
+      auto sr = agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_GET_SR, nullptr, 0, 0xa4);
+      auto z = agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_ZERO_HI16, &sr, 1, 0);
+      auto other = agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_GET_SR, nullptr, 0, 0xa5);
+      auto xr = a9_alu2(&p, AGX_APPLE9_VIR_IXOR, z, other, 0);
+      a9_test_set_output(&p, xr);
+      ASSERT_TRUE(opt());
+      EXPECT_EQ(agx_apple9_definition(&p, xr)->srcs[0].value, z);
+   }
+}

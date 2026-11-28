@@ -562,7 +562,6 @@ struct agx_apple9_vir_opcode_info {
    uint8_t wide_float_imm_mask;
    uint8_t clobber_src_mask;
    uint8_t fixed_producer_slot;
-   uint8_t fixed_producer_alternates;
    uint8_t prior_completion_exempt;
    uint32_t props;
 };
@@ -1163,102 +1162,14 @@ enum agx_apple9_wait_kind {
    AGX_APPLE9_WAIT_MASK,  /* encodes any 6-bit scoreboard mask inline */
 };
 
-static inline enum agx_apple9_dependency_layout
-agx_apple9_instr_dependency_layout(const struct agx_apple9_vir_instr *ins)
-{
-   if (agx_apple9_vir_is_pseudo(ins))
-      return AGX_APPLE9_DEPENDENCY_NONE;
-   const bool multi_wait = util_bitcount(ins->wait_mask) >= 2;
-   const bool abs0 = ins->nr_srcs > 0 && a9_src_cptr(ins, 0)->abs;
-   const bool abs1 = ins->nr_srcs > 1 && a9_src_cptr(ins, 1)->abs;
-   const bool neg0 = ins->nr_srcs > 0 && a9_src_cptr(ins, 0)->neg;
-   switch (ins->op) {
-   case AGX_APPLE9_VIR_TEXTURE_SAMPLE:
-      return agx_apple9_texture_sample_is_wide(ins)
-                ? AGX_APPLE9_DEPENDENCY_MASK_39_41_148_150
-                : AGX_APPLE9_DEPENDENCY_INDEX_39_41;
-   case AGX_APPLE9_VIR_PREDICATE_COMPARE:
-      return ins->u.pred.form == AGX_APPLE9_PREDICATE_FORM_SHORT
-                ? AGX_APPLE9_DEPENDENCY_INDEX_45_47
-                : AGX_APPLE9_DEPENDENCY_INDEX_61_63;
-   case AGX_APPLE9_VIR_IOR_UNIFORM:
-      if (agx_apple9_instr_is_uniform_move(ins) && !multi_wait &&
-          ins->dst.value < 64u)
-         return AGX_APPLE9_DEPENDENCY_INDEX_29_31;
-      break;
-   case AGX_APPLE9_VIR_PUB_MOV:
-      if (ins->immediate == AGX_APPLE9_PUB_MOV_NORMAL && !multi_wait &&
-          ins->dst.value < 64u && ins->dst.comps == 1u &&
-          ins->producer_scoreboard_slot <= AGX_APPLE9_SCOREBOARD_SLOT_1)
-         return AGX_APPLE9_DEPENDENCY_INDEX_29_31;
-      break;
-   case AGX_APPLE9_VIR_FADD:
-   case AGX_APPLE9_VIR_FSUB:
-   case AGX_APPLE9_VIR_FMUL:
-      if (a9_dst_is_pub(ins->dst) || ins->saturate || abs0 || abs1 || neg0 ||
-          multi_wait)
-         return AGX_APPLE9_DEPENDENCY_MASK_45_47_61_63;
-      break;
-   case AGX_APPLE9_VIR_FADD_IMM:
-   case AGX_APPLE9_VIR_FMUL_IMM:
-      if (ins->saturate || multi_wait)
-         return AGX_APPLE9_DEPENDENCY_MASK_45_47_61_63;
-      break;
-   case AGX_APPLE9_VIR_FMA:
-   case AGX_APPLE9_VIR_HFMA:
-      if (ins->saturate || abs0 || abs1 || multi_wait)
-         return AGX_APPLE9_DEPENDENCY_MASK_61_63_77_79;
-      break;
-   case AGX_APPLE9_VIR_SELECT:
-      if (!ins->half_op && (abs0 || abs1 || multi_wait))
-         return AGX_APPLE9_DEPENDENCY_MASK_61_63_93_95;
-      break;
-   case AGX_APPLE9_VIR_HADD:
-   case AGX_APPLE9_VIR_HSUB:
-   case AGX_APPLE9_VIR_HMUL:
-   case AGX_APPLE9_VIR_HMUL_MIXED:
-      if (ins->saturate || abs0 || abs1 || neg0 || multi_wait)
-         return AGX_APPLE9_DEPENDENCY_MASK_45_47_61_63;
-      break;
-   case AGX_APPLE9_VIR_HALF_CONV:
-      if (ins->immediate & AGX_APPLE9_HALF_CONV_BFLOAT)
-         return AGX_APPLE9_DEPENDENCY_MASK_45_47_61_63;
-      break;
-   default:
-      break;
-   }
-   const struct agx_apple9_vir_opcode_info *info =
-      agx_apple9_vir_opcode_info((enum agx_apple9_vir_opcode)ins->op);
-   return info ? info->dependency_layout : AGX_APPLE9_DEPENDENCY_NONE;
-}
+/* Generated from agx_apple9_isa.py (single source of truth with the packer). */
+enum agx_apple9_dependency_layout
+agx_apple9_instr_dependency_layout(const struct agx_apple9_vir_instr *ins);
 
 static inline enum agx_apple9_wait_kind
-agx_apple9_encodable_wait_kind(const struct agx_apple9_vir_instr *ins)
+agx_apple9_dependency_layout_wait_kind(enum agx_apple9_dependency_layout layout)
 {
-   if (agx_apple9_vir_is_pseudo(ins))
-      return AGX_APPLE9_WAIT_NONE;
-   switch (ins->op) {
-   case AGX_APPLE9_VIR_FADD:
-   case AGX_APPLE9_VIR_FSUB:
-   case AGX_APPLE9_VIR_FMUL:
-   case AGX_APPLE9_VIR_FADD_IMM:
-   case AGX_APPLE9_VIR_FMUL_IMM:
-   case AGX_APPLE9_VIR_FMA:
-   case AGX_APPLE9_VIR_HFMA:
-   case AGX_APPLE9_VIR_HADD:
-   case AGX_APPLE9_VIR_HSUB:
-   case AGX_APPLE9_VIR_HMUL:
-   case AGX_APPLE9_VIR_HMUL_MIXED:
-   case AGX_APPLE9_VIR_IOR_UNIFORM:
-   case AGX_APPLE9_VIR_PUB_MOV:
-      /* Profitable compact INDEX -> wide MASK promotion forms. */
-      return AGX_APPLE9_WAIT_MASK;
-   case AGX_APPLE9_VIR_SELECT:
-      return !ins->half_op ? AGX_APPLE9_WAIT_MASK : AGX_APPLE9_WAIT_INDEX;
-   default:
-      break;
-   }
-   switch (agx_apple9_instr_dependency_layout(ins)) {
+   switch (layout) {
    case AGX_APPLE9_DEPENDENCY_NONE:
       return AGX_APPLE9_WAIT_NONE;
    case AGX_APPLE9_DEPENDENCY_INDEX_29_31:
@@ -1274,6 +1185,21 @@ agx_apple9_encodable_wait_kind(const struct agx_apple9_vir_instr *ins)
       return AGX_APPLE9_WAIT_MASK;
    }
    return AGX_APPLE9_WAIT_NONE;
+}
+
+static inline enum agx_apple9_wait_kind
+agx_apple9_encodable_wait_kind(const struct agx_apple9_vir_instr *ins)
+{
+   if (agx_apple9_vir_is_pseudo(ins))
+      return AGX_APPLE9_WAIT_NONE;
+   struct agx_apple9_vir_instr probe = *ins;
+   probe.wait_mask = 0x03u;
+   if (agx_apple9_dependency_layout_wait_kind(
+          agx_apple9_instr_dependency_layout(&probe)) == AGX_APPLE9_WAIT_MASK)
+      return AGX_APPLE9_WAIT_MASK;
+   probe.wait_mask = 0x01u;
+   return agx_apple9_dependency_layout_wait_kind(
+      agx_apple9_instr_dependency_layout(&probe));
 }
 
 static inline bool
@@ -1730,6 +1656,14 @@ bool agx_apple9_optimize_vir_with_constants(
 bool agx_apple9_encode_float_immediate(uint32_t value, uint8_t *encoded);
 bool agx_apple9_encode_float_immediate_wide(uint32_t value, uint8_t *encoded,
                                             bool *low);
+
+static inline bool
+agx_apple9_float_imm_wide_valid(uint32_t bits)
+{
+   uint8_t encoded;
+   bool low;
+   return agx_apple9_encode_float_immediate_wide(bits, &encoded, &low);
+}
 
 
 /* Integer add/multiply-add, logic, integer minmax and select source

@@ -74,6 +74,14 @@ apple9_fixed_producer_slot(const struct agx_apple9_vir_instr *ins)
    return slot;
 }
 
+/* MESH_CONTROL is the sole fixed-slot producer; it occupies slot 1 and also
+ * completes on a slot-2 wait (slots {1, 2} = mask 0x03). */
+static unsigned
+apple9_fixed_slot_mask(const struct agx_apple9_vir_instr *ins)
+{
+   return ins->op == AGX_APPLE9_VIR_MESH_CONTROL ? 0x03u : 0u;
+}
+
 static bool
 apple9_pending_active(const struct apple9_pending *p)
 {
@@ -85,11 +93,8 @@ apple9_producer_slots(const struct agx_apple9_vir_instr *producer)
 {
    assert(producer->producer_scoreboard_slot >= 1 &&
           producer->producer_scoreboard_slot <= 6);
-   unsigned slots = BITFIELD_BIT(producer->producer_scoreboard_slot - 1);
-   if (apple9_fixed_producer_slot(producer))
-      slots |=
-         agx_apple9_vir_opcode_info(producer->op)->fixed_producer_alternates;
-   return slots;
+   unsigned fixed = apple9_fixed_slot_mask(producer);
+   return fixed ? fixed : BITFIELD_BIT(producer->producer_scoreboard_slot - 1);
 }
 
 /* Return the canonical pending slots that conflict with a new reservation.
@@ -112,27 +117,25 @@ apple9_conflicting_slots(const struct apple9_completion *state, unsigned slots)
 }
 
 /* Apply an actual input wait, folded or standalone, to each producer. At a
- * join, slot 1 may contain U0 on one path and an ordinary load on another:
- * waiting on slot 2 completes only the U0 alternative in that list. */
+ * join, slot 1 may contain MESH_CONTROL on one path and an ordinary load on
+ * another: waiting on slot 2 clears only MESH_CONTROL from slot 1. */
 static void
 apple9_complete(struct apple9_completion *state, unsigned mask)
 {
-   for (unsigned slot = 1; slot <= 6; ++slot) {
-      struct apple9_pending *p = &state->pending[slot];
-      if (mask & BITFIELD_BIT(slot - 1)) {
-         *p = (struct apple9_pending){0};
-         continue;
-      }
+   u_foreach_bit(bit, mask & BITFIELD_MASK(6))
+      state->pending[bit + 1] = (struct apple9_pending){0};
+   if ((mask & 0x03u) == 0x02u) {
+      struct apple9_pending *p = &state->pending[1];
       uint8_t count = 0;
       uint8_t new_fenced = 0;
       for (unsigned i = 0; i < p->count; ++i) {
-         if (!(apple9_producer_slots(p->producer[i]) & mask)) {
-            p->issue_id[count] = p->issue_id[i];
-            if (p->fenced_mask & BITFIELD_BIT(i))
-               new_fenced |= (uint8_t)BITFIELD_BIT(count);
-            p->arm[count] = p->arm[i];
-            p->producer[count++] = p->producer[i];
-         }
+         if (p->producer[i]->op == AGX_APPLE9_VIR_MESH_CONTROL)
+            continue;
+         p->issue_id[count] = p->issue_id[i];
+         if (p->fenced_mask & BITFIELD_BIT(i))
+            new_fenced |= (uint8_t)BITFIELD_BIT(count);
+         p->arm[count] = p->arm[i];
+         p->producer[count++] = p->producer[i];
       }
       p->count = count;
       p->fenced_mask = new_fenced;
@@ -681,11 +684,7 @@ apple9_fixed_slots_ahead(const struct agx_apple9_vir_instr *after,
    for (const struct agx_apple9_vir_instr *ins = agx_apple9_instr_next(after);
         ins && ins != stop && step < 512;
         ins = agx_apple9_instr_next(ins), ++step) {
-      unsigned slot = apple9_fixed_producer_slot(ins);
-      if (slot) {
-         slots |= BITFIELD_BIT(slot - 1) |
-                  agx_apple9_vir_opcode_info(ins->op)->fixed_producer_alternates;
-      }
+      slots |= apple9_fixed_slot_mask(ins);
    }
    return slots;
 }
@@ -1086,10 +1085,8 @@ agx_apple9_schedule_physical(struct agx_apple9_vir_program *program,
                   }
                }
             }
-            unsigned reservations = BITFIELD_BIT(slot - 1);
-            if (apple9_fixed_producer_slot(ins))
-               reservations |=
-                  agx_apple9_vir_opcode_info(ins->op)->fixed_producer_alternates;
+            unsigned reservations =
+               apple9_fixed_slot_mask(ins) ?: BITFIELD_BIT(slot - 1);
             /* In particular, never issue another U0 while one is pending.
              * The fully waited double-U0 r6 control timed out, so this is a
              * compiler scheduling invariant, not a claim that replay is safe.
@@ -1187,24 +1184,6 @@ agx_apple9_schedule_physical(struct agx_apple9_vir_program *program,
                }
             }
          }
-      }
-   }
-
-   /* If a FENCE_IMAGE_WRITE still has no reaching IMAGE_STORE (e.g. a barrier
-    * on a path where stores only occur in another branch), fall back to the
-    * union of all IMAGE_STORE scoreboard slots in the program. */
-   unsigned all_img_store_slots = 0;
-   agx_apple9_foreach_instr_global(program, _b, ins) {
-      if (ins->op == AGX_APPLE9_VIR_IMAGE_STORE &&
-          ins->producer_scoreboard_slot >= 1 &&
-          ins->producer_scoreboard_slot <= 6)
-         all_img_store_slots |= BITFIELD_BIT(ins->producer_scoreboard_slot - 1);
-   }
-   if (all_img_store_slots) {
-      agx_apple9_foreach_instr_global(program, _b, ins) {
-         if (apple9_is_image_write_fence(ins) &&
-             !(ins->wait_mask & all_img_store_slots))
-            ins->wait_mask |= (uint8_t)all_img_store_slots;
       }
    }
 

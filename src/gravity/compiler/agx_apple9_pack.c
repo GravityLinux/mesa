@@ -287,14 +287,6 @@ agx_apple9_encode_float_immediate(uint32_t bits, uint8_t *encoded)
    return true;
 }
 
-static inline bool
-apple9_float_imm_wide_valid(uint32_t bits)
-{
-   uint8_t encoded;
-   bool low;
-   return agx_apple9_encode_float_immediate_wide(bits, &encoded, &low);
-}
-
 static inline uint8_t
 apple9_float_imm_enc(uint32_t bits)
 {
@@ -769,26 +761,14 @@ pack_fma_common(const struct agx_apple9_vir_instr *I,
       (inline_mask & 2) ? 0 : source[1],
       (inline_mask & 4) ? 0 : source[2],
    };
-   const bool multi_wait = util_bitcount(I->wait_mask) >= 2;
-   bool extended = !!(abs_mask & 3);
-   bool wide_mask = !extended && (I->saturate || multi_wait);
-   if (!extended && !wide_mask &&
-       I->wait_mask == 0 &&
-       !inline_mask && !abs_mask && !neg_mask &&
-       !half_mask && !hi_mask && !sext_mask &&
+   const enum a9_fma_form form = a9_select_fma_form(I);
+   bool extended = form == A9_FMA_FORM_EXTENDED;
+   bool wide_mask = form == A9_FMA_FORM_WIDE_MASK;
+   if (form == A9_FMA_FORM_COMPACT4 &&
        try_pack_fma4(dst, g[0], g[1], g[2], live, is_half, packed, packed_layout))
       return true;
 
-   bool compact =
-      !is_half && !extended && !wide_mask &&
-      I->wait_mask == 0 &&
-      !abs_mask && !neg_mask && !half_mask &&
-      !(inline_mask & ~2u) &&
-      !(I->srcs[1].kind == A9_LOC_IMM && (source[1] >> 31)) &&
-      dst < 64 &&
-      ((inline_mask & 1u) || g[0] < 64) &&
-      ((inline_mask & 2u) || g[1] < 64) &&
-      ((inline_mask & 4u) || g[2] < 64);
+   bool compact = form == A9_FMA_FORM_COMPACT6;
 
    uint8_t bytes[12] = {is_half ? 0x00 : 0x09, is_half ? 0x00 : 0x01, 0x1e,
                         is_half ? 0x00 : 0x05, 0x81, is_half ? 0x00 : 0x08,
@@ -961,8 +941,7 @@ pack_half_alu(const struct agx_apple9_vir_instr *I,
    if ((I->op == AGX_APPLE9_VIR_HSUB) ^ !!(neg_mask & 2))
       set_bits(bytes, 43, 1, 1);
    unsigned length = 6;
-   const bool multi_wait = util_bitcount(I->wait_mask) >= 2;
-   if (abs_mask || I->saturate || (neg_mask & 1) || multi_wait) {
+   if (a9_select_half_alu_form(I) == A9_HALF_ALU_FORM_EXTENDED) {
       set_bits(bytes, 32, 2, abs_mask ? 2 : 1);
       set_bits(bytes, 49, 1, neg_mask & 1);
       set_bits(bytes, 57, 1, I->saturate);
@@ -1052,24 +1031,14 @@ pack_float2(const struct agx_apple9_vir_instr *instruction,
       *packed_layout = AGX_APPLE9_DEPENDENCY_MASK_45_47_61_63;
       packed_init(packed, bytes, 8);
    } else {
+      const enum a9_float2_form form = a9_select_float2_form(instruction);
       const bool has_abs = abs_mask != 0;
-      const bool multi_wait = util_bitcount(instruction->wait_mask) >= 2;
-      const bool needs_ext =
-         has_abs || instruction->saturate || !!(neg_mask & 1u) || multi_wait;
-      const bool is_base =
-         !needs_ext &&
-         instruction->wait_mask == 0 &&
-         instruction->srcs[0].kind != A9_LOC_UNIFORM &&
-         instruction->srcs[1].kind != A9_LOC_UNIFORM &&
-         !instruction->srcs[0].hi && !instruction->srcs[1].hi &&
-         instruction->op != AGX_APPLE9_VIR_FSUB && !neg_mask &&
-         dst < 64 && s0 < 64 && s1 < 64;
       unsigned length;
-      if (is_base) {
+      if (form == A9_FLOAT2_FORM_COMPACT4) {
          set_bits(bytes, 18, 1, 0);
          length = 4;
          *packed_layout = AGX_APPLE9_DEPENDENCY_NONE;
-      } else if (needs_ext) {
+      } else if (form == A9_FLOAT2_FORM_EXTENDED) {
          set_bits(bytes, 32, 2, has_abs ? 2 : 1);
          set_bits(bytes, 49, 1, neg_mask & 1);
          if (has_abs)
@@ -1187,14 +1156,11 @@ pack_logic(const struct agx_apple9_vir_instr *I,
    uint32_t source[3];
    uint8_t live;
    bool is_export = a9_dst_is_pub(I->dst);
-   if (a9_dst_is_phys(I->dst) && I->nr_srcs == 2 &&
-       !a9_src_is_inline(I->srcs[0]) && !a9_src_is_inline(I->srcs[1]) &&
+   const enum a9_logic_form form = a9_select_logic_form(I);
+   if (form != A9_LOGIC_FORM_EXTENDED &&
        apple9_pack_alu_srcs(I, 2, source, &live)) {
       const unsigned dst = I->dst.value;
-      if (I->op == AGX_APPLE9_VIR_IOR && source[0] == source[1] &&
-          dst < 64 && source[0] < AGX_APPLE9_GPR_COUNT &&
-          util_bitcount(I->wait_mask) <= 1 &&
-          (!is_export || I->producer_scoreboard_slot <= AGX_APPLE9_SCOREBOARD_SLOT_1)) {
+      if (form == A9_LOGIC_FORM_MOV4) {
          const bool src_live = !!(live & 3u);
          uint8_t compact_bytes[4];
          if (agx_apple9_encode_mov4(compact_bytes, dst, source[0], false,
@@ -1204,10 +1170,7 @@ pack_logic(const struct agx_apple9_vir_instr *I,
             *packed_layout = AGX_APPLE9_DEPENDENCY_INDEX_29_31;
             return true;
          }
-      }
-      if (!is_export && I->wait_mask == 0 &&
-          dst < 64 && source[0] < 64 && source[1] < 64 &&
-          I->op != AGX_APPLE9_VIR_IANDN) {
+      } else {
          const unsigned bitop = I->op == AGX_APPLE9_VIR_IAND ? 2u
                               : I->op == AGX_APPLE9_VIR_IXOR ? 3u : 4u;
          bool live0 = !!(live & 1u), live1 = !!(live & 2u);
@@ -1249,7 +1212,7 @@ pack_uniform_store(const struct agx_apple9_vir_instr *I,
       if (regs[s] >= AGX_APPLE9_GPR_COUNT)
          return false;
    }
-   if (copy && I->immediate < 64 && util_bitcount(I->wait_mask) <= 1) {
+   if (a9_select_uniform_store_form(I) == A9_UNIFORM_STORE_FORM_MOV4) {
       const bool src_live = !I->srcs[0].kill;
       uint8_t compact_bytes[4];
       if (agx_apple9_encode_mov4(compact_bytes, I->immediate, regs[0],
@@ -1377,8 +1340,8 @@ pack_select(const struct agx_apple9_vir_instr *instruction,
       if (instruction->srcs[s].neg) neg_mask |= bit;
       if (instruction->srcs[s].kind == A9_LOC_IMM) imm_mask |= bit;
    }
-   const bool multi_wait = util_bitcount(instruction->wait_mask) >= 2;
-   bool extended = !half && (!!(abs_mask & 3u) || multi_wait);
+   bool extended =
+      a9_select_select_form(instruction) == A9_SELECT_FORM_EXTENDED;
    if ((imm_mask & 1) ||
        ((imm_mask & 14) && half) ||
        ((abs_mask | neg_mask) & imm_mask) ||
@@ -2192,6 +2155,7 @@ agx_apple9_pack_vir_instruction(const struct agx_apple9_vir_instr *instruction,
    if (!pack_vir_instruction_body(instruction, packed, &packed_layout,
                                   reason))
       return false;
+   assert(packed_layout == agx_apple9_instr_dependency_layout(instruction));
 
    if (!agx_apple9_dependency_mask_valid(packed_layout, instruction->wait_mask)) {
       if (reason != NULL)

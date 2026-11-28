@@ -1239,3 +1239,113 @@ TEST_F(Apple9RaTest, IandnSafetyAtomicInlineWaitCfgFenceAndAcquireBarrier)
       EXPECT_GT(verify_pack_all(&p), 0u);
    }
 }
+
+TEST_F(Apple9RaTest, ZeroHi16RaCoalesceExpandGuardsAndPreStoreFence)
+{
+   const char *reason = nullptr;
+
+   /* 1. ZERO_HI16 RA coalesces killed src0 in-place and copies live-through src0 cleanly. */
+   for (bool keep_src : {false, true}) {
+      agx_apple9_vir_finish(&p);
+      agx_apple9_vir_init(&p);
+      auto *b0 = agx_apple9_block_create(&p);
+      agx_apple9_block_begin(&p, b0);
+      uint32_t sr = agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_GET_SR, nullptr, 0, 0xa4);
+      auto *sr_ins = agx_apple9_block_last_instr(b0);
+      sr_ins->u.sr.is_16bit = true;
+      sr_ins->producer_scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_AUTO;
+      uint32_t z = agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_ZERO_HI16, &sr, 1, 0);
+      uint32_t out = keep_src ? iadd(z, sr) : a9_alu2(&p, AGX_APPLE9_VIR_IXOR, z, imm(1), 0);
+      a9_test_set_output(&p, out);
+      a9_test_cfg_init(&p, {b0});
+      auto opts = validated_opts();
+      apple9_ra_assign_result res = {};
+      ASSERT_TRUE(apple9_ra_allocate_native(&p, &opts, &res)) << (res.error ?: "");
+      unsigned z_count = 0;
+      agx_apple9_foreach_instr_global(&p, _b, ins) {
+         if (ins->op == AGX_APPLE9_VIR_ZERO_HI16) {
+            EXPECT_EQ(ins->dst.value, ins->srcs[0].value);
+            ++z_count;
+         }
+      }
+      EXPECT_EQ(z_count, 1u);
+      EXPECT_GT(verify_pack_all(&p), 0u);
+   }
+
+   /* 2. Post-expand invariants: schedule_physical rejects unexpanded pseudos,
+    *    and expand_pseudos uniformly rejects nonzero wait_mask on PAIR/TEXTURE_COORDS. */
+   {
+      agx_apple9_vir_finish(&p);
+      agx_apple9_vir_init(&p);
+      auto *b0 = agx_apple9_block_create(&p);
+      agx_apple9_block_begin(&p, b0);
+      auto ph = a9_mk(AGX_APPLE9_VIR_PACK_HALF_2X16, a9_dst_gpr(4, 1), {a9_gpr(1), a9_gpr(2)});
+      ASSERT_NE(agx_apple9_vir_append_to_block(&p, b0, &ph), nullptr);
+      EXPECT_FALSE(agx_apple9_schedule_physical(&p, &reason));
+
+      for (auto layout : {AGX_APPLE9_PUB_LAYOUT_PAIR, AGX_APPLE9_PUB_LAYOUT_TEXTURE_COORDS}) {
+         agx_apple9_vir_finish(&p);
+         agx_apple9_vir_init(&p);
+         b0 = agx_apple9_block_create(&p);
+         agx_apple9_block_begin(&p, b0);
+         auto pt = a9_mk(AGX_APPLE9_VIR_PUBLICATION_TUPLE, a9_dst_pub(0, 2),
+                         layout == AGX_APPLE9_PUB_LAYOUT_PAIR
+                            ? std::initializer_list<a9_src>{a9_gpr(1), a9_gpr(2)}
+                            : std::initializer_list<a9_src>{a9_gpr(1), a9_gpr(2), a9_gpr(3)},
+                         0, 0x01);
+         pt.u.pub.layout = layout;
+         ASSERT_NE(agx_apple9_vir_append_to_block(&p, b0, &pt), nullptr);
+         EXPECT_FALSE(agx_apple9_expand_pseudos(&p, &reason));
+      }
+   }
+
+   /* 3. Pre-store FENCE_IMAGE_WRITE before first IMAGE_STORE stays wait_mask == 0 (07 04). */
+   {
+      agx_apple9_vir_finish(&p);
+      agx_apple9_vir_init(&p);
+      auto *b0 = agx_apple9_block_create(&p);
+      agx_apple9_block_begin(&p, b0);
+      uint32_t gid = get_sr(0xa0), zero = imm(0);
+      ASSERT_TRUE(agx_apple9_vir_emit_side_effect(
+         &p, AGX_APPLE9_VIR_DEVICE_FENCE, nullptr, 0, AGX_APPLE9_FENCE_IMAGE_WRITE));
+      uint32_t xy[2] = {gid, zero}, rgba[4] = {gid, zero, zero, zero};
+      ASSERT_TRUE(agx_apple9_vir_emit_image_store_ex(&p, xy, rgba, zero, 0, 32, false));
+      a9_test_cfg_init(&p, {b0});
+      ASSERT_TRUE(agx_apple9_allocate_shared(&p, &reason)) << (reason ?: "");
+      bool saw_fence = false;
+      agx_apple9_foreach_instr_global(&p, _b, ins) {
+         if (ins->op == AGX_APPLE9_VIR_DEVICE_FENCE &&
+             ins->immediate == AGX_APPLE9_FENCE_IMAGE_WRITE) {
+            EXPECT_EQ(ins->wait_mask, 0u);
+            saw_fence = true;
+         }
+      }
+      EXPECT_TRUE(saw_fence);
+      EXPECT_GT(verify_pack_all(&p), 0u);
+   }
+
+   /* 4. LRU cr0..cr255 reuse under >128 simultaneous in-flight textures (no handoff IORs). */
+   {
+      agx_apple9_vir_finish(&p);
+      agx_apple9_vir_init(&p);
+      auto *b0 = agx_apple9_block_create(&p);
+      agx_apple9_block_begin(&p, b0);
+      uint32_t c = get_sr(0xa0);
+      uint32_t coords[2] = {c, c};
+      uint32_t acc = imm(0);
+      uint32_t texes[140];
+      for (unsigned k = 0; k < 140; ++k) {
+         texes[k] = a9_tex_2d(&p, coords, true, 0, 0, 0);
+         ASSERT_NE(texes[k], AGX_APPLE9_VREG_INVALID);
+      }
+      for (unsigned k = 0; k < 140; ++k)
+         acc = iadd(acc, texes[k]);
+      a9_test_set_output(&p, acc);
+      a9_test_cfg_init(&p, {b0});
+      auto opts = validated_opts();
+      apple9_ra_assign_result res = {};
+      ASSERT_TRUE(apple9_ra_allocate_native(&p, &opts, &res)) << (res.error ?: "");
+      EXPECT_LE(p.publication_count, AGX_APPLE9_PUBLICATION_COUNT);
+      EXPECT_GT(verify_pack_all(&p), 0u);
+   }
+}

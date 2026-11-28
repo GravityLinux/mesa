@@ -194,7 +194,6 @@ class VirOpcode:
     wide_float_imm_mask: int
     clobber_src_mask: int
     fixed_producer_slot: int
-    fixed_producer_alternates: int
     prior_completion_exempt: tuple[str, ...]
     props: tuple[str, ...]
     payload: FixedBytes | I2FParams | F2IParams | FSpecialParams | MinMaxParams | BitUnaryParams | None = None
@@ -215,7 +214,6 @@ def vir(
     wfimm: int = 0,
     clob: int = 0,
     fslot: int = 0,
-    falt: int = 0,
     exempt: str | tuple[str, ...] = (),
     props: str | tuple[str, ...] = (),
     payload: FixedBytes | I2FParams | F2IParams | FSpecialParams | MinMaxParams | BitUnaryParams | None = None,
@@ -235,7 +233,6 @@ def vir(
         wide_float_imm_mask=wfimm,
         clobber_src_mask=clob,
         fixed_producer_slot=fslot,
-        fixed_producer_alternates=falt,
         prior_completion_exempt=_as_tuple(exempt),
         props=_as_tuple(props),
         payload=payload,
@@ -530,7 +527,7 @@ VIR_OPCODES: tuple[VirOpcode, ...] = (
 
     # Native mesh, object calls, linked stage ABI.
     vir("MESH_CONTROL", K_FIXED, dep=DEP_MASK_12_17, arity=2,
-        half=0x3, half_hi=0x3, clob=0x1, fslot=1, falt=2,
+        half=0x3, half_hi=0x3, clob=0x1, fslot=1,
         props=(P_CTRL, P_NO_DEST, P_READ_AT_ISSUE)),
     vir("MESH_SUBMIT_SCALAR", K_FIXED, dep=DEP_MASK_12_17, arity=2,
         clob=0x3, props=(P_CTRL, P_NO_DEST, P_PRIOR)),
@@ -856,8 +853,6 @@ def validate_vir_tables(opcodes: tuple[VirOpcode, ...]) -> None:
             raise ValueError(f"{op.name}: invalid props {op.props!r}")
         if not (0 <= op.fixed_producer_slot <= 6):
             raise ValueError(f"{op.name}: invalid fixed_producer_slot {op.fixed_producer_slot}")
-        if op.fixed_producer_alternates & ~0x3F:
-            raise ValueError(f"{op.name}: invalid fixed_producer_alternates {op.fixed_producer_alternates:#x}")
         if any(e not in VALID_EXEMPTIONS for e in op.prior_completion_exempt):
             raise ValueError(f"{op.name}: invalid prior_completion_exempt {op.prior_completion_exempt!r}")
         if op.arity != ARITY_VAR and not (0 <= op.arity <= 10):
@@ -1119,7 +1114,8 @@ def render_vir_header(opcodes: tuple[VirOpcode, ...]) -> str:
         "extern const struct agx_apple9_texture_offset_pair\n"
         "   agx_apple9_texture_offset_pairs[AGX_APPLE9_TEXTURE_OFFSET_PAIR_COUNT];\n"
         "\n"
-        "#endif\n"
+        + _render_form_ladders_header()
+        + "#endif\n"
     )
 
 
@@ -1196,8 +1192,6 @@ def render_vir_source(opcodes: tuple[VirOpcode, ...]) -> str:
             fields.append(f".clobber_src_mask = {op.clobber_src_mask:#x}")
         if op.fixed_producer_slot:
             fields.append(f".fixed_producer_slot = {op.fixed_producer_slot}")
-        if op.fixed_producer_alternates:
-            fields.append(f".fixed_producer_alternates = {op.fixed_producer_alternates:#x}")
         if op.prior_completion_exempt:
             fields.append(f".prior_completion_exempt = {_or_expr(op.prior_completion_exempt)}")
         if op.props:
@@ -1353,6 +1347,7 @@ def render_vir_source(opcodes: tuple[VirOpcode, ...]) -> str:
         lines.append(f"   {{ .mode = {mode:#06x}, .offset_mode = {ofs_mode:#06x} }},")
     lines.append("};")
     lines.append("")
+    lines += _render_dependency_layout_func(opcodes)
     return "\n".join(lines)
 
 
@@ -1538,7 +1533,7 @@ _F2_IMM_FIELDS = (
     _fb(_sbf("src", (25, 6), (42, 1)), "s0"), _fb(31, 1, "live0"),
     _fb(35, 1, "apple9_float_imm_low(I->immediate)"), _fb(43, 1, "a9_src_at(I, 0).neg"),
 )
-_F2_IMM_GUARD = "!a9_src_at(I, 0).abs && apple9_float_imm_wide_valid(I->immediate)"
+_F2_IMM_GUARD = "!a9_src_at(I, 0).abs && agx_apple9_float_imm_wide_valid(I->immediate)"
 
 VIR_PACK_RULES: tuple[VirPackRule, ...] = (
     VirPackRule("ENTRY_REG", 0, {}, (), nr_srcs=0, has_dest=True,
@@ -1994,7 +1989,7 @@ VIR_PACK_RULES: tuple[VirPackRule, ...] = (
                 dep_layout="AGX_APPLE9_DEPENDENCY_INDEX_29_31",
                 guard="!(I->immediate & ~AGX_APPLE9_PUB_MOV_MODE_MASK) && "
                       "I->immediate == AGX_APPLE9_PUB_MOV_NORMAL && "
-                      "agx_apple9_vir_dest_components(I) == 1 && "
+                      "I->dst.comps == 1 && "
                       "I->producer_scoreboard_slot <= AGX_APPLE9_SCOREBOARD_SLOT_1 && "
                       "util_bitcount(I->wait_mask) <= 1"),
     VirPackRule("PUB_MOV", 10, {0: 0x0B, 1: 0x01, 2: 0x27, 4: 0x42},
@@ -2009,8 +2004,8 @@ VIR_PACK_RULES: tuple[VirPackRule, ...] = (
                       "I->immediate <= AGX_APPLE9_PUB_MOV_PAIR_SPLIT && "
                       "I->producer_scoreboard_slot <= AGX_APPLE9_SCOREBOARD_SLOT_6 && "
                       "(I->immediate == AGX_APPLE9_PUB_MOV_PAIR_SPLIT "
-                      "? (agx_apple9_vir_dest_components(I) == 2 && I->dst.value <= AGX_APPLE9_PUBLICATION_COUNT - 2 && !(I->dst.value & 1u)) "
-                      ": agx_apple9_vir_dest_components(I) == 1)"),
+                      "? (I->dst.comps == 2 && I->dst.value <= AGX_APPLE9_PUBLICATION_COUNT - 2 && !(I->dst.value & 1u)) "
+                      ": I->dst.comps == 1)"),
     VirPackRule("FADD_IMM", 6, {0: 0x09, 2: 0x24, 3: 0x01, 4: 0x80}, _F2_IMM_FIELDS,
                 dep_layout="AGX_APPLE9_DEPENDENCY_INDEX_45_47",
                 guard=f"!I->saturate && util_bitcount(I->wait_mask) <= 1 && {_F2_IMM_GUARD}"),
@@ -2026,6 +2021,342 @@ VIR_PACK_RULES: tuple[VirPackRule, ...] = (
                 dep_layout="AGX_APPLE9_DEPENDENCY_MASK_45_47_61_63",
                 guard=f"(I->saturate || util_bitcount(I->wait_mask) >= 2) && {_F2_IMM_GUARD}"),
 )
+
+
+# =============================================================================
+# Unified Declarative ALU / Store / Texture Form Ladders
+# Single source of truth for BOTH packer form selection (a9_select_*_form in
+# agx_apple9_vir_table.h) AND agx_apple9_instr_dependency_layout() in
+# agx_apple9_vir_table.c.
+# =============================================================================
+
+
+@dataclass(frozen=True)
+class FormStep:
+    name: str
+    dep_layout: str
+    cond: str  # C boolean expression over `const struct agx_apple9_vir_instr *I`
+
+
+@dataclass(frozen=True)
+class FormLadder:
+    name: str
+    ops: tuple[str, ...]
+    steps: tuple[FormStep, ...]
+
+
+_FMA_NO_MODS = (
+    "!I->srcs[0].neg && !I->srcs[1].neg && !I->srcs[2].neg && "
+    "!I->srcs[2].abs && "
+    "!I->srcs[0].half && !I->srcs[1].half && !I->srcs[2].half && "
+    "!I->srcs[0].hi && !I->srcs[1].hi && !I->srcs[2].hi && "
+    "!I->srcs[0].sext && !I->srcs[1].sext && !I->srcs[2].sext"
+)
+
+ALU_FORM_LADDERS: tuple[FormLadder, ...] = (
+    FormLadder(
+        "logic",
+        ("IAND", "IANDN", "IOR", "IXOR"),
+        (
+            FormStep(
+                "MOV4",
+                DEP_IDX_29_31,
+                "I->op == AGX_APPLE9_VIR_IOR && a9_dst_is_phys(I->dst) && "
+                "I->nr_srcs == 2 && a9_src_is_gpr(I->srcs[0]) && a9_src_is_gpr(I->srcs[1]) && "
+                "I->srcs[0].value == I->srcs[1].value && "
+                "I->dst.value < 64u && I->srcs[0].value < AGX_APPLE9_GPR_COUNT && "
+                "util_bitcount(I->wait_mask) <= 1 && "
+                "(!a9_dst_is_pub(I->dst) || I->producer_scoreboard_slot <= AGX_APPLE9_SCOREBOARD_SLOT_1)",
+            ),
+            FormStep(
+                "BITOP4",
+                DEP_NONE,
+                "I->op != AGX_APPLE9_VIR_IANDN && a9_dst_is_gpr(I->dst) && "
+                "I->wait_mask == 0 && I->nr_srcs == 2 && "
+                "a9_src_is_gpr(I->srcs[0]) && a9_src_is_gpr(I->srcs[1]) && "
+                "I->dst.value < 64u && I->srcs[0].value < 64u && I->srcs[1].value < 64u",
+            ),
+            FormStep("EXTENDED", DEP_MASK_45_61, "true"),
+        ),
+    ),
+    FormLadder(
+        "uniform_store",
+        ("STORE_UNIFORM",),
+        (
+            FormStep(
+                "MOV4",
+                DEP_IDX_29_31,
+                "I->u.uni.op == 0 && !a9_dst_valid(I->dst) && I->nr_srcs == 1 && "
+                "a9_src_is_gpr(I->srcs[0]) && I->srcs[0].value < AGX_APPLE9_GPR_COUNT && "
+                "I->immediate < 64u && util_bitcount(I->wait_mask) <= 1",
+            ),
+            FormStep("WIDE", DEP_MASK_12_17, "true"),
+        ),
+    ),
+    FormLadder(
+        "float2",
+        ("FADD", "FSUB", "FMUL", "FMUL_PROJECT"),
+        (
+            FormStep("PROJECT", DEP_NONE, "I->op == AGX_APPLE9_VIR_FMUL_PROJECT"),
+            FormStep("EXPORT", DEP_MASK_45_61, "a9_dst_is_pub(I->dst)"),
+            FormStep(
+                "EXTENDED",
+                DEP_MASK_45_61,
+                "I->saturate || util_bitcount(I->wait_mask) >= 2 || "
+                "(I->nr_srcs > 0 && (a9_src_cptr(I, 0)->abs || a9_src_cptr(I, 0)->neg)) || "
+                "(I->nr_srcs > 1 && a9_src_cptr(I, 1)->abs)",
+            ),
+            FormStep(
+                "COMPACT4",
+                DEP_NONE,
+                "I->op != AGX_APPLE9_VIR_FSUB && I->wait_mask == 0 && "
+                "a9_dst_is_gpr(I->dst) && I->dst.value < 64u && I->nr_srcs == 2 && "
+                "a9_src_is_gpr(I->srcs[0]) && a9_src_is_gpr(I->srcs[1]) && "
+                "I->srcs[0].value < 64u && I->srcs[1].value < 64u && "
+                "!I->srcs[0].hi && !I->srcs[1].hi && !I->srcs[1].neg",
+            ),
+            FormStep("BASE6", DEP_IDX_45_47, "true"),
+        ),
+    ),
+    FormLadder(
+        "half_alu",
+        ("HADD", "HSUB", "HMUL", "HMUL_MIXED"),
+        (
+            FormStep(
+                "EXTENDED",
+                DEP_MASK_45_61,
+                "I->saturate || util_bitcount(I->wait_mask) >= 2 || "
+                "(I->nr_srcs > 0 && (a9_src_cptr(I, 0)->abs || a9_src_cptr(I, 0)->neg)) || "
+                "(I->nr_srcs > 1 && a9_src_cptr(I, 1)->abs)",
+            ),
+            FormStep("BASE6", DEP_IDX_45_47, "true"),
+        ),
+    ),
+    FormLadder(
+        "fma",
+        ("FMA", "HFMA"),
+        (
+            FormStep(
+                "EXTENDED",
+                DEP_MASK_61_77,
+                "(I->nr_srcs > 0 && a9_src_cptr(I, 0)->abs) || "
+                "(I->nr_srcs > 1 && a9_src_cptr(I, 1)->abs)",
+            ),
+            FormStep(
+                "WIDE_MASK",
+                DEP_MASK_61_77,
+                "I->saturate || util_bitcount(I->wait_mask) >= 2",
+            ),
+            FormStep(
+                "COMPACT4",
+                DEP_NONE,
+                f"I->wait_mask == 0 && a9_dst_is_gpr(I->dst) && I->dst.value < 64u && "
+                f"I->nr_srcs == 3 && {_FMA_NO_MODS} && "
+                f"a9_src_is_gpr(I->srcs[0]) && a9_src_is_gpr(I->srcs[1]) && a9_src_is_gpr(I->srcs[2]) && "
+                f"I->srcs[0].value < 64u && I->srcs[1].value < 64u && I->srcs[2].value < 64u && "
+                f"((I->dst.value == I->srcs[2].value && I->srcs[0].value != I->dst.value && I->srcs[1].value != I->dst.value) || "
+                f"(I->dst.value == I->srcs[1].value && I->srcs[0].value != I->dst.value && I->srcs[2].value != I->dst.value) || "
+                f"(I->dst.value == I->srcs[0].value && I->srcs[1].value != I->dst.value && I->srcs[2].value != I->dst.value))",
+            ),
+            FormStep(
+                "COMPACT6",
+                DEP_NONE,
+                f"I->op == AGX_APPLE9_VIR_FMA && I->wait_mask == 0 && "
+                f"a9_dst_is_gpr(I->dst) && I->dst.value < 64u && I->nr_srcs == 3 && {_FMA_NO_MODS} && "
+                f"a9_src_is_gpr(I->srcs[0]) && I->srcs[0].value < 64u && "
+                f"a9_src_is_gpr(I->srcs[2]) && I->srcs[2].value < 64u && "
+                f"((a9_src_is_gpr(I->srcs[1]) && I->srcs[1].value < 64u) || "
+                f"I->srcs[1].kind == A9_LOC_UNIFORM || "
+                f"(I->srcs[1].kind == A9_LOC_IMM && !(I->srcs[1].value >> 31)))",
+            ),
+            FormStep("BASE8", DEP_IDX_61_63, "true"),
+        ),
+    ),
+    FormLadder(
+        "select",
+        ("SELECT",),
+        (
+            FormStep(
+                "EXTENDED",
+                DEP_MASK_61_93,
+                "!I->half_op && (util_bitcount(I->wait_mask) >= 2 || "
+                "(I->nr_srcs > 0 && a9_src_cptr(I, 0)->abs) || "
+                "(I->nr_srcs > 1 && a9_src_cptr(I, 1)->abs))",
+            ),
+            FormStep("BASE10", DEP_IDX_61_63, "true"),
+        ),
+    ),
+    FormLadder(
+        "predicate",
+        ("PREDICATE_COMPARE",),
+        (
+            FormStep("SHORT", DEP_IDX_45_47, "I->u.pred.form == AGX_APPLE9_PREDICATE_FORM_SHORT"),
+            FormStep("EXTENDED", DEP_IDX_61_63, "true"),
+        ),
+    ),
+    FormLadder(
+        "texture",
+        ("TEXTURE_SAMPLE",),
+        (
+            FormStep("WIDE", DEP_MASK_39_148, "agx_apple9_texture_sample_is_wide(I)"),
+            FormStep("NARROW", DEP_IDX_39_41, "true"),
+        ),
+    ),
+)
+
+
+def _render_form_ladders_header() -> str:
+    lines: list[str] = []
+    for ladder in ALU_FORM_LADDERS:
+        up = ladder.name.upper()
+        lines.append(f"enum a9_{ladder.name}_form {{")
+        for idx, step in enumerate(ladder.steps):
+            lines.append(f"   A9_{up}_FORM_{step.name} = {idx},")
+        lines.append("};")
+        lines.append(f"static inline enum a9_{ladder.name}_form")
+        lines.append(f"a9_select_{ladder.name}_form(const struct agx_apple9_vir_instr *I)")
+        lines.append("{")
+        for step in ladder.steps:
+            if step.cond == "true":
+                lines.append(f"   return A9_{up}_FORM_{step.name};")
+            else:
+                lines.append(f"   if ({step.cond})")
+                lines.append(f"      return A9_{up}_FORM_{step.name};")
+        lines.append("}")
+        lines.append("")
+    return "\n".join(lines)
+
+
+def _emit_pack_rule_check(lines: list[str], rule: VirPackRule, op_info: VirOpcode,
+                          *, emit_pack_body: bool) -> None:
+    nr_srcs = rule.nr_srcs if rule.nr_srcs is not None else op_info.arity
+    has_dest = rule.has_dest if rule.has_dest is not None else (P_NO_DEST not in op_info.props)
+    conds = []
+    if nr_srcs != "*":
+        conds.append(f"I->nr_srcs == {nr_srcs}u")
+    if has_dest:
+        conds.append("a9_dst_is_pub(I->dst)" if rule.dest_pub else "a9_dst_is_gpr(I->dst)")
+    else:
+        conds.append("!a9_dst_valid(I->dst)")
+    if rule.dest_comps is not None:
+        conds.append(f"I->dst.comps == {rule.dest_comps}u")
+    if rule.imm_max is not None:
+        conds.append("I->immediate == 0" if rule.imm_max == 0 else f"I->immediate <= ({rule.imm_max})")
+    if rule.imm_in is not None:
+        conds.append("(" + " || ".join(f"I->immediate == {v}u" for v in rule.imm_in) + ")")
+    if rule.prod_slot:
+        conds += ["I->producer_scoreboard_slot >= AGX_APPLE9_SCOREBOARD_SLOT_1",
+                  "I->producer_scoreboard_slot <= AGX_APPLE9_SCOREBOARD_SLOT_6"]
+    if rule.imm_src is not None:
+        conds.append(f"a9_src_at(I, {rule.imm_src}).kind == A9_LOC_IMM")
+    if rule.guard:
+        conds.append(f"({rule.guard})")
+
+    lines.append(f"      if ({' && '.join(conds)}) do {{")
+    joined = " ".join(expr for _, expr in rule.fields) if emit_pack_body else ""
+    if has_dest:
+        dmax = rule.dest_max if rule.dest_max is not None else "AGX_APPLE9_GPR_COUNT"
+        if str(dmax) != "256" or "dst" in joined:
+            lines.append("         const unsigned dst = I->dst.value;")
+        if str(dmax) != "256":
+            lines.append(f"         if (!(dst < ({dmax}))) break;")
+    contig_of = {}
+    for start, count in rule.src_contig:
+        for c in range(1, count):
+            contig_of[start + c] = (start, c)
+    align_of = dict(rule.src_align)
+    if isinstance(nr_srcs, int):
+        for s in range(nr_srcs):
+            if rule.imm_src == s:
+                if emit_pack_body:
+                    lines.append(f"         const uint32_t imm{s} = a9_src_at(I, {s}).value;")
+                continue
+            lines.append(f"         const struct a9_src _src{s} = a9_src_at(I, {s});")
+            src_pred = "a9_src_is_pub" if s < rule.pub_srcs else "a9_src_is_gpr"
+            lines.append(f"         if (!{src_pred}(_src{s})) break;")
+            smax = (rule.src_max[s] if isinstance(rule.src_max, tuple)
+                    else (rule.src_max if rule.src_max is not None else "AGX_APPLE9_GPR_COUNT"))
+            need_s = emit_pack_body or str(smax) != "256" or s in align_of or s in contig_of or any(
+                start == s for start, _ in rule.src_contig
+            )
+            if need_s:
+                lines.append(f"         const unsigned s{s} = _src{s}.value;")
+            if str(smax) != "256":
+                lines.append(f"         if (!(s{s} < ({smax}))) break;")
+            if s in align_of:
+                lines.append(f"         if (s{s} & {align_of[s]}u) break;")
+            if s in contig_of:
+                base_s, off_s = contig_of[s]
+                lines.append(f"         if (s{s} != s{base_s} + {off_s}) break;")
+        if emit_pack_body:
+            for s in range(nr_srcs):
+                if f"live{s}" in joined:
+                    lines.append(f"         const bool live{s} = !_src{s}.kill;")
+    if emit_pack_body:
+        if rule.prod_slot and "slot0" in joined:
+            lines.append("         const unsigned slot0 = I->producer_scoreboard_slot - 1u;")
+        if rule.dep_layout:
+            lines.append(f"         *packed_layout = {rule.dep_layout};")
+        if rule.length == 0:
+            lines.append("         packed->length = 0;")
+        else:
+            init_vals = ", ".join(f"{rule.fixed.get(i, 0):#04x}" for i in range(rule.length))
+            lines.append(f"         uint8_t out[{rule.length}] = {{ {init_vals} }};")
+            for fld, expr in rule.fields:
+                _emit_field_writes(lines, "         ", "out", fld, expr)
+            lines.append(f"         packed_init(packed, out, {rule.length});")
+        lines.append("         return true;")
+    else:
+        eff_layout = rule.dep_layout or op_info.dependency_layout
+        lines.append(f"         return {eff_layout};")
+    lines.append("      } while (0);")
+
+
+def _render_dependency_layout_func(opcodes: tuple[VirOpcode, ...]) -> list[str]:
+    op_by_name = {o.name: o for o in opcodes}
+    rules_by_op: dict[str, list[VirPackRule]] = {}
+    for rule in VIR_PACK_RULES:
+        rules_by_op.setdefault(rule.op, []).append(rule)
+
+    lines = [
+        "enum agx_apple9_dependency_layout",
+        "agx_apple9_instr_dependency_layout(const struct agx_apple9_vir_instr *I)",
+        "{",
+        "   if (agx_apple9_vir_is_pseudo(I))",
+        "      return AGX_APPLE9_DEPENDENCY_NONE;",
+        "   switch (I->op) {",
+    ]
+    for ladder in ALU_FORM_LADDERS:
+        up = ladder.name.upper()
+        for op_name in ladder.ops:
+            lines.append(f"   case {op_by_name[op_name].enum_name}:")
+        lines.append(f"      switch (a9_select_{ladder.name}_form(I)) {{")
+        for step in ladder.steps:
+            lines.append(f"      case A9_{up}_FORM_{step.name}: return {step.dep_layout};")
+        lines.append("      }")
+        lines.append("      break;")
+
+    for op_name, rules in rules_by_op.items():
+        op_info = op_by_name[op_name]
+        layouts = {r.dep_layout or op_info.dependency_layout for r in rules}
+        if len(layouts) <= 1 and (not layouts or next(iter(layouts)) == op_info.dependency_layout):
+            continue
+        lines.append(f"   case {op_info.enum_name}:")
+        for rule in rules:
+            _emit_pack_rule_check(lines, rule, op_info, emit_pack_body=False)
+        lines.append("      break;")
+
+    lines += [
+        "   default:",
+        "      break;",
+        "   }",
+        "   const struct agx_apple9_vir_opcode_info *info =",
+        "      agx_apple9_vir_opcode_info((enum agx_apple9_vir_opcode)I->op);",
+        "   return info ? info->dependency_layout : AGX_APPLE9_DEPENDENCY_NONE;",
+        "}",
+        "",
+    ]
+    return lines
 
 
 def _split_slice_to_bytes(bit: int, width: int) -> list[tuple[int, int, int, int]]:
@@ -2092,6 +2423,20 @@ def validate_pack_specs(opcodes: tuple[VirOpcode, ...]) -> None:
             raise ValueError(f"VirPackRule {rule.op}: unknown dep_layout {rule.dep_layout!r}")
         _validate_bit_layout(f"{rule.op}#{idx}", rule.length, rule.fixed,
                              tuple(f for f, _ in rule.fields))
+    pack_rule_ops = {r.op for r in VIR_PACK_RULES}
+    seen_ladder_ops: set[str] = set()
+    for ladder in ALU_FORM_LADDERS:
+        if not ladder.steps or ladder.steps[-1].cond != "true":
+            raise ValueError(f"FormLadder {ladder.name}: last step must be unconditional fallback 'true'")
+        for step in ladder.steps:
+            if step.dep_layout not in VALID_DEPS:
+                raise ValueError(f"FormLadder {ladder.name}.{step.name}: unknown dep_layout {step.dep_layout!r}")
+        for op_name in ladder.ops:
+            if op_name not in op_by_name:
+                raise ValueError(f"FormLadder {ladder.name}: unknown opcode {op_name!r}")
+            if op_name in seen_ladder_ops or op_name in pack_rule_ops:
+                raise ValueError(f"FormLadder {ladder.name}: duplicate or VirPackRule-overlapping op {op_name!r}")
+            seen_ladder_ops.add(op_name)
 
 
 def _emit_field_writes(lines: list[str], ind: str, arr: str,
@@ -2183,78 +2528,7 @@ def render_pack_header(opcodes: tuple[VirOpcode, ...]) -> str:
         op_info = op_by_name[op_name]
         lines.append(f"   case {op_info.enum_name}: {{")
         for rule in rules:
-            nr_srcs = rule.nr_srcs if rule.nr_srcs is not None else op_info.arity
-            has_dest = rule.has_dest if rule.has_dest is not None else (P_NO_DEST not in op_info.props)
-            conds = []
-            if nr_srcs != "*":
-                conds.append(f"I->nr_srcs == {nr_srcs}u")
-            if has_dest:
-                conds.append("a9_dst_is_pub(I->dst)" if rule.dest_pub else "a9_dst_is_gpr(I->dst)")
-            else:
-                conds.append("!a9_dst_valid(I->dst)")
-            if rule.dest_comps is not None:
-                conds.append(f"I->dst.comps == {rule.dest_comps}u")
-            if rule.imm_max is not None:
-                conds.append("I->immediate == 0" if rule.imm_max == 0 else f"I->immediate <= ({rule.imm_max})")
-            if rule.imm_in is not None:
-                conds.append("(" + " || ".join(f"I->immediate == {v}u" for v in rule.imm_in) + ")")
-            if rule.prod_slot:
-                conds += ["I->producer_scoreboard_slot >= AGX_APPLE9_SCOREBOARD_SLOT_1",
-                          "I->producer_scoreboard_slot <= AGX_APPLE9_SCOREBOARD_SLOT_6"]
-            if rule.imm_src is not None:
-                conds.append(f"a9_src_at(I, {rule.imm_src}).kind == A9_LOC_IMM")
-            if rule.guard:
-                conds.append(f"({rule.guard})")
-
-            lines.append(f"      if ({' && '.join(conds)}) do {{")
-            joined = " ".join(expr for _, expr in rule.fields)
-            if has_dest:
-                dmax = rule.dest_max if rule.dest_max is not None else "AGX_APPLE9_GPR_COUNT"
-                if str(dmax) != "256" or "dst" in joined:
-                    lines.append("         const unsigned dst = I->dst.value;")
-                if str(dmax) != "256":
-                    lines.append(f"         if (!(dst < ({dmax}))) break;")
-            contig_of = {}
-            for start, count in rule.src_contig:
-                for c in range(1, count):
-                    contig_of[start + c] = (start, c)
-            align_of = dict(rule.src_align)
-            if isinstance(nr_srcs, int):
-                for s in range(nr_srcs):
-                    if rule.imm_src == s:
-                        lines.append(f"         const uint32_t imm{s} = a9_src_at(I, {s}).value;")
-                        continue
-                    lines.append(f"         const struct a9_src _src{s} = a9_src_at(I, {s});")
-                    src_pred = "a9_src_is_pub" if s < rule.pub_srcs else "a9_src_is_gpr"
-                    lines.append(f"         if (!{src_pred}(_src{s})) break;")
-                    lines.append(f"         const unsigned s{s} = _src{s}.value;")
-                    smax = (rule.src_max[s] if isinstance(rule.src_max, tuple)
-                            else (rule.src_max if rule.src_max is not None else "AGX_APPLE9_GPR_COUNT"))
-                    if str(smax) != "256":
-                        lines.append(f"         if (!(s{s} < ({smax}))) break;")
-                    if s in align_of:
-                        lines.append(f"         if (s{s} & {align_of[s]}u) break;")
-                    if s in contig_of:
-                        base_s, off_s = contig_of[s]
-                        lines.append(f"         if (s{s} != s{base_s} + {off_s}) break;")
-                for s in range(nr_srcs):
-                    if f"live{s}" in joined:
-                        lines.append(f"         const bool live{s} = !_src{s}.kill;")
-            if rule.prod_slot and "slot0" in joined:
-                lines.append("         const unsigned slot0 = I->producer_scoreboard_slot - 1u;")
-
-            if rule.dep_layout:
-                lines.append(f"         *packed_layout = {rule.dep_layout};")
-            if rule.length == 0:
-                lines.append("         packed->length = 0;")
-            else:
-                init_vals = ", ".join(f"{rule.fixed.get(i, 0):#04x}" for i in range(rule.length))
-                lines.append(f"         uint8_t out[{rule.length}] = {{ {init_vals} }};")
-                for fld, expr in rule.fields:
-                    _emit_field_writes(lines, "         ", "out", fld, expr)
-                lines.append(f"         packed_init(packed, out, {rule.length});")
-            lines.append("         return true;")
-            lines.append("      } while (0);")
+            _emit_pack_rule_check(lines, rule, op_info, emit_pack_body=True)
         lines.append("      return false;\n   }")
     lines.append("   default: *handled = false; return false;\n   }\n}\n#endif\n")
     return "\n".join(lines)

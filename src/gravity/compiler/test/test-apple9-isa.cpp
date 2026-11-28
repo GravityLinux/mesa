@@ -766,11 +766,74 @@ TEST(Apple9Isa, GoldenSubgroupMmaCfMeshObjectAndWaitPromotion)
    expect_promote(a9_mk(AGX_APPLE9_VIR_SPILL_STORE, a9_dst_none(), {a9_gpr(1)}, 0, 0, 1), 4, 10,
                   AGX_APPLE9_DEPENDENCY_INDEX_29_31, AGX_APPLE9_DEPENDENCY_MASK_45_47_61_63);
    auto sl = a9_mk(AGX_APPLE9_VIR_SPILL_LOAD, a9_dst_gpr(4, 1), {}, 0, 0, 6);
+   EXPECT_EQ(agx_apple9_instr_dependency_layout(&sl), AGX_APPLE9_DEPENDENCY_NONE);
+   EXPECT_EQ(agx_apple9_encodable_wait_kind(&sl), AGX_APPLE9_WAIT_MASK);
    a9_test_pack_one(sl, {0x4c, 0x80, 0x00, 0xa7}, "spill_load4");
    for (uint8_t wm : {sm(3), uint8_t{0x25}, uint8_t{0x3f}}) {
       sl.wait_mask = wm;
+      EXPECT_EQ(agx_apple9_instr_dependency_layout(&sl),
+                AGX_APPLE9_DEPENDENCY_MASK_45_47_61_63);
       ASSERT_TRUE(agx_apple9_pack_vir_instruction(&sl, &packed, &reason)) << (reason ?: "");
       EXPECT_EQ(packed.length, 8u);
       EXPECT_EQ(decode_dep(packed.bytes, AGX_APPLE9_DEPENDENCY_MASK_45_47_61_63), wm);
    }
+
+   /* Unified form-ladder dependency-layout parity (compact 4B vs wide forms). */
+   auto ior_cp = a9_mk(AGX_APPLE9_VIR_IOR, a9_dst_gpr(4, 1), {a9_gpr(1), a9_gpr(1)});
+   EXPECT_EQ(agx_apple9_instr_dependency_layout(&ior_cp), AGX_APPLE9_DEPENDENCY_INDEX_29_31);
+   auto ior_bit = a9_mk(AGX_APPLE9_VIR_IOR, a9_dst_gpr(4, 1), {a9_gpr(1), a9_gpr(2)});
+   EXPECT_EQ(agx_apple9_instr_dependency_layout(&ior_bit), AGX_APPLE9_DEPENDENCY_NONE);
+   ior_bit.wait_mask = 0x05;
+   EXPECT_EQ(agx_apple9_instr_dependency_layout(&ior_bit), AGX_APPLE9_DEPENDENCY_MASK_45_47_61_63);
+   auto su_cp = a9_mk(AGX_APPLE9_VIR_STORE_UNIFORM, a9_dst_none(), {a9_gpr(1)}, 8);
+   EXPECT_EQ(agx_apple9_instr_dependency_layout(&su_cp), AGX_APPLE9_DEPENDENCY_INDEX_29_31);
+   EXPECT_EQ(agx_apple9_encodable_wait_kind(&su_cp), AGX_APPLE9_WAIT_MASK);
+   su_cp.wait_mask = 0x05;
+   EXPECT_EQ(agx_apple9_instr_dependency_layout(&su_cp), AGX_APPLE9_DEPENDENCY_MASK_12_17);
+   ASSERT_TRUE(agx_apple9_pack_vir_instruction(&su_cp, &packed, &reason)) << (reason ?: "");
+   auto ss4 = a9_mk(AGX_APPLE9_VIR_SPILL_STORE, a9_dst_none(), {a9_gpr(1)}, 0, 0, 1);
+   EXPECT_EQ(agx_apple9_instr_dependency_layout(&ss4), AGX_APPLE9_DEPENDENCY_INDEX_29_31);
+   ss4.producer_scoreboard_slot = 2;
+   EXPECT_EQ(agx_apple9_instr_dependency_layout(&ss4), AGX_APPLE9_DEPENDENCY_MASK_45_47_61_63);
+}
+
+TEST(Apple9Isa, ZeroHi16AndOpcodeTraits)
+{
+   agx_apple9_packed_instruction packed = {};
+   const char *reason = nullptr;
+
+   /* ZERO_HI16 is a 1-src in-place op: 4B for r0..r63, 8B for r64..r95, rejects s0 != dst. */
+   auto z4 = a9_mk(AGX_APPLE9_VIR_ZERO_HI16, a9_dst_gpr(5, 1), {a9_gpr(5)});
+   a9_test_pack_one(z4, {0x53, 0x00, 0x00, 0x01}, "zero_hi16_4b");
+   auto z8 = a9_mk(AGX_APPLE9_VIR_ZERO_HI16, a9_dst_gpr(70, 1), {a9_gpr(70)});
+   a9_test_pack_one(z8, {0x64, 0x80, 0x0e, 0x00, 0x00, 0x00, 0x00, 0x00}, "zero_hi16_8b");
+   auto zbad = a9_mk(AGX_APPLE9_VIR_ZERO_HI16, a9_dst_gpr(5, 1), {a9_gpr(6)});
+   EXPECT_FALSE(agx_apple9_pack_vir_instruction(&zbad, &packed, &reason));
+
+   /* Generated opcode trait consistency across ISA table. */
+   auto dl = a9_mk(AGX_APPLE9_VIR_DEVICE_LOAD, a9_dst_gpr(0, 4), {a9_gpr(0)});
+   EXPECT_TRUE(agx_apple9_instr_is_async_producer(&dl));
+   EXPECT_TRUE(agx_apple9_instr_reads_sources_at_issue(&dl));
+   EXPECT_TRUE(agx_apple9_vir_opcode_has_prop(AGX_APPLE9_VIR_DEVICE_LOAD,
+                                              AGX_APPLE9_VIR_PROP_MULTI_COMP_DEST));
+   EXPECT_TRUE(agx_apple9_vir_opcode_has_prop(AGX_APPLE9_VIR_DEVICE_LOAD,
+                                              AGX_APPLE9_VIR_PROP_REUSE_KILLED_MULTI));
+   EXPECT_TRUE(agx_apple9_vir_opcode_has_prop(AGX_APPLE9_VIR_DEVICE_LOAD,
+                                              AGX_APPLE9_VIR_PROP_MASKED_WRITEBACK));
+   EXPECT_TRUE(agx_apple9_vir_opcode_has_prop(AGX_APPLE9_VIR_DEVICE_LOAD,
+                                              AGX_APPLE9_VIR_PROP_SHARES_SLOT));
+   auto da = a9_mk(AGX_APPLE9_VIR_DEVICE_ATOMIC, a9_dst_gpr(0, 1), {a9_gpr(0), a9_gpr(1)});
+   EXPECT_TRUE(agx_apple9_instr_is_async_producer(&da));
+   da.u.mem.atomic_discard = true;
+   EXPECT_FALSE(agx_apple9_instr_is_async_producer(&da));
+   auto mc = a9_mk(AGX_APPLE9_VIR_MESH_CONTROL, a9_dst_none(), {a9_gpr(0), a9_gpr(1)});
+   EXPECT_TRUE(agx_apple9_instr_is_async_producer(&mc));
+   EXPECT_TRUE(agx_apple9_instr_reads_sources_at_issue(&mc));
+   EXPECT_EQ(agx_apple9_instr_fixed_producer_slot(&mc), 1u);
+   auto lp = a9_mk(AGX_APPLE9_VIR_LOOP_MASK_PUSH, a9_dst_none());
+   EXPECT_TRUE(agx_apple9_vir_after_logical_end(&lp));
+   EXPECT_TRUE(agx_apple9_vir_opcode_has_prop(AGX_APPLE9_VIR_LOOP_MASK_PUSH,
+                                              AGX_APPLE9_VIR_PROP_LOOP_CONTROL));
+   lp.local_control = 1;
+   EXPECT_FALSE(agx_apple9_vir_after_logical_end(&lp));
 }
