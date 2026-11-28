@@ -1919,7 +1919,11 @@ TEST(Apple9RaSched, CollectDoesNotRetireTexturePublicationOnUnrelatedLane)
 
    /* Instruction indices: 0..4=ENTRY_REG, 5=PUB_TUPLE, 6=TEXTURE_SAMPLE,
     * 7=COLLECT, 8=IADD(col[0]), 9=IADD(col[1]), 10=IADD(sum). */
-   EXPECT_EQ(agx_apple9_publication_end(&p, 5), 9u);
+   agx_apple9_vir_number_instructions(&p);
+   const agx_apple9_vir_instr *handoff =
+      agx_apple9_texture_handoff(&p, a9_test_instr(&p, 6));
+   ASSERT_NE(handoff, nullptr);
+   EXPECT_EQ(handoff->index, 9u);
 
    ASSERT_TRUE(agx_apple9_allocate_shared(&p, &reason))
       << (reason ? reason : "");
@@ -1961,7 +1965,10 @@ TEST(Apple9RaSched, CollectDoesNotRetireTexturePublicationOnUnrelatedLane)
       << (reason ? reason : "");
    /* 0..4=ENTRY_REG, 5=PUB_TUPLE, 6=TEXTURE_SAMPLE, 7=COLLECT, 8=SPLIT,
     * 9=IADD(spl[1]), 10=IADD(spl[0]). */
-   EXPECT_EQ(agx_apple9_publication_end(&p, 5), 10u);
+   agx_apple9_vir_number_instructions(&p);
+   handoff = agx_apple9_texture_handoff(&p, a9_test_instr(&p, 6));
+   ASSERT_NE(handoff, nullptr);
+   EXPECT_EQ(handoff->index, 10u);
    agx_apple9_vir_finish(&p);
 
    /* Also verify COLLECT(unrelated, tex.x) -> SPLIT (lane 1!) preserves exact
@@ -2011,7 +2018,10 @@ TEST(Apple9RaSched, CollectDoesNotRetireTexturePublicationOnUnrelatedLane)
       << (reason ? reason : "");
    /* 0..4=ENTRY_REG, 5=PUB_TUPLE, 6=TEXTURE_SAMPLE, 7=COLLECT, 8=SPLIT,
     * 9=IADD(spl[0]), 10=IADD(spl[1]). */
-   EXPECT_EQ(agx_apple9_publication_end(&p, 5), 10u);
+   agx_apple9_vir_number_instructions(&p);
+   handoff = agx_apple9_texture_handoff(&p, a9_test_instr(&p, 6));
+   ASSERT_NE(handoff, nullptr);
+   EXPECT_EQ(handoff->index, 10u);
 
    ASSERT_TRUE(agx_apple9_allocate_shared(&p, &reason))
       << (reason ? reason : "");

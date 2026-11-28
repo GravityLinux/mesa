@@ -1969,16 +1969,6 @@ bool
 agx_apple9_validate_vir_allocation(const struct agx_apple9_vir_program *program,
                                    const char **reason);
 
-/* Test-only single-shot VIR scoreboard assigner (defined in
- * agx_apple9_ir_test_support.c): allocate pending asynchronous producers to
- * scoreboard slots from final VIR order.  The first capable consumer performs
- * the handoff; later reads use slot 0.  Callers that edit an already-assigned
- * program must reset auto producer slots back to AUTO and clear consumer
- * scoreboard_slot / WAIT masks before calling again. */
-bool
-agx_apple9_assign_vir_scoreboard_slots(struct agx_apple9_vir_program *program,
-                                       const char **reason);
-
 bool agx_apple9_expand_pseudos(struct agx_apple9_vir_program *program,
                                const char **reason);
 

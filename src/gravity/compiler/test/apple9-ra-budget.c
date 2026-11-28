@@ -103,7 +103,6 @@ check_pressure(unsigned count, bool latency, bool masks)
    uint32_t index = agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_IMM, NULL, 0, 0);
    CHECK(agx_apple9_vir_emit_device_store(&p, 0, index, &hash, 1, 32));
    const char *reason = NULL;
-   CHECK(agx_apple9_assign_vir_scoreboard_slots(&p, &reason));
    CHECK(agx_apple9_allocate_publications(&p, &reason));
    struct agx_apple9_vir_program full, second;
    agx_apple9_vir_init(&full);

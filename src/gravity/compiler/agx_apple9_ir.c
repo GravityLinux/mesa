@@ -1522,7 +1522,7 @@ agx_apple9_vir_emit_phi_canonical(struct agx_apple9_vir_program *program,
    return phi ? phi->dst.value : AGX_APPLE9_VREG_INVALID;
 }
 
-bool
+static bool
 agx_apple9_vir_values_form_tuple(const struct agx_apple9_vir_program *program,
                              const uint32_t *values, unsigned components)
 {
@@ -1900,7 +1900,7 @@ agx_apple9_uses(const struct agx_apple9_vir_program *program, uint32_t value)
  * to the new value's chain at its layout position, so passes that edit
  * operands between queries do not rebuild the whole analysis per edit. */
 
-bool
+static bool
 agx_apple9_vir_is_control_side_effect(enum agx_apple9_vir_opcode op)
 {
    return agx_apple9_vir_opcode_has_prop(op,
@@ -2294,6 +2294,12 @@ agx_apple9_prepare_publications(struct agx_apple9_vir_program *program,
    return agx_apple9_validate_value_files(program, reason) &&
           apple9_validate_source_contracts(program, reason);
 }
+
+static struct agx_apple9_vir_instr *
+agx_apple9_materialize_pending_result_before(
+   struct agx_apple9_vir_program *program,
+   struct agx_apple9_vir_instr *producer,
+   struct agx_apple9_vir_instr *insert_before, const char **reason);
 
 bool
 agx_apple9_allocate_publications(struct agx_apple9_vir_program *program,
@@ -2709,7 +2715,7 @@ retry:
    return true;
 }
 
-bool
+static bool
 agx_apple9_vir_is_pending_load(const struct agx_apple9_vir_instr *ins)
 {
    if (ins->op == AGX_APPLE9_VIR_GET_SR)
@@ -2730,7 +2736,7 @@ agx_apple9_vir_is_pending_load(const struct agx_apple9_vir_instr *ins)
  * instruction that can wait, but do not carry scratch writes across a mask or
  * block boundary. A boundary with no such instruction gets a 2-byte standalone
  * WAIT (avoiding allocating a dummy GPR and emitting IMM+IOR). */
-struct agx_apple9_vir_instr *
+static struct agx_apple9_vir_instr *
 agx_apple9_materialize_spill_completion(struct agx_apple9_vir_program *program,
                                         struct agx_apple9_vir_instr *store)
 {
@@ -2746,7 +2752,7 @@ agx_apple9_materialize_spill_completion(struct agx_apple9_vir_program *program,
    return wait;
 }
 
-struct agx_apple9_vir_instr *
+static struct agx_apple9_vir_instr *
 agx_apple9_materialize_pending_result_before(
    struct agx_apple9_vir_program *program,
    struct agx_apple9_vir_instr *producer,

@@ -27,7 +27,7 @@ set_bits(uint8_t *encoded, unsigned start, unsigned width, uint64_t value)
    }
 }
 
-bool
+static bool
 agx_apple9_dependency_slot_valid(enum agx_apple9_dependency_layout layout,
                              uint8_t slot)
 {

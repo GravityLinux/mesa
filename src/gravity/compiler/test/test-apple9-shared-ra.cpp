@@ -189,7 +189,6 @@ check_loop_register_pressure()
       &p, AGX_APPLE9_VIR_IMM, nullptr, 0, 0);
    ASSERT_TRUE(agx_apple9_vir_emit_device_store(&p, 0, index, &hash, 1, 32));
    const char *reason = nullptr;
-   ASSERT_TRUE(agx_apple9_assign_vir_scoreboard_slots(&p, &reason)) << reason;
    if (force_spill) {
       apple9_ra_assign_options opts = apple9_ra_assign_default_options();
       opts.force_spill = true;
@@ -1874,70 +1873,65 @@ TEST(Apple9SharedRa, PublicationTupleSingleConsumerAndLateHandoffPlacement)
 
 TEST(Apple9SharedRa, MaterializeSpillCompletionAndCoalescedSelfCopyUseCompactWait)
 {
-   /* 1. agx_apple9_materialize_spill_completion emits a 2-byte WAIT, no IMM/IOR,
-    *    and repeated legacy scoreboard assignment reuses it without leaving a
-    *    zero-mask WAIT behind. */
+   /* 1. Production agx_apple9_schedule_physical emits a 2-byte WAIT for an
+    *    unconsumed SPILL_STORE, with no IMM/IOR materialization. */
    {
       agx_apple9_vir_program p;
       agx_apple9_vir_init(&p);
       auto *blk = agx_apple9_block_create(&p);
       agx_apple9_block_begin(&p, blk);
-      uint32_t v = agx_apple9_vir_emit_entry_reg(&p, 0);
       ASSERT_TRUE(agx_apple9_vir_emit_side_effect(
-         &p, AGX_APPLE9_VIR_SPILL_STORE, &v, 1, 0));
-      a9_test_instr(&p, 1)->producer_scoreboard_slot =
-         AGX_APPLE9_SCOREBOARD_SLOT_AUTO;
+         &p, AGX_APPLE9_VIR_SPILL_STORE, nullptr, 0, 0));
+      auto *store = agx_apple9_last_instr(&p);
+      store->nr_srcs = 1;
+      store->srcs[0] = a9_gpr(0);
+      store->producer_scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_AUTO;
       p.scratch_size = 16;
-      const unsigned values_before = p.value_count;
 
       const char *reason = nullptr;
-      for (unsigned pass = 0; pass < 2; ++pass) {
-         SCOPED_TRACE(pass);
-         ASSERT_TRUE(agx_apple9_assign_vir_scoreboard_slots(&p, &reason))
-            << (reason ?: "");
-         EXPECT_EQ(p.value_count, values_before);
-         ASSERT_EQ(p.instruction_count, 3u);
-         EXPECT_EQ(a9_test_instr(&p, 2)->op, AGX_APPLE9_VIR_WAIT);
-         EXPECT_EQ(a9_test_instr(&p, 2)->immediate,
-                   1u << (a9_test_instr(&p, 1)->producer_scoreboard_slot - 1));
+      ASSERT_TRUE(agx_apple9_schedule_physical(&p, &reason)) << (reason ?: "");
+      ASSERT_EQ(p.instruction_count, 2u);
+      EXPECT_EQ(a9_test_instr(&p, 1)->op, AGX_APPLE9_VIR_WAIT);
+      EXPECT_EQ(a9_test_instr(&p, 1)->immediate,
+                1u << (a9_test_instr(&p, 0)->producer_scoreboard_slot - 1));
 
-         agx_apple9_packed_instruction packed = {};
-         ASSERT_TRUE(agx_apple9_pack_vir_instruction(a9_test_instr(&p, 2),
-                                                     &packed, &reason))
-            << (reason ?: "");
-         EXPECT_EQ(packed.length, 2u);
-      }
+      agx_apple9_packed_instruction packed = {};
+      ASSERT_TRUE(agx_apple9_pack_vir_instruction(a9_test_instr(&p, 1),
+                                                  &packed, &reason))
+         << (reason ?: "");
+      EXPECT_EQ(packed.length, 2u);
       agx_apple9_vir_finish(&p);
    }
 
-   /* 1b. A pre-existing manual WAIT after SPILL_STORE keeps its mask intact
-    *     across repeated legacy scoreboard assignment passes. */
+   /* 1b. A pre-existing manual WAIT after SPILL_STORE stays intact when
+    *     production agx_apple9_schedule_physical schedules the spill store. */
    {
       agx_apple9_vir_program p;
       agx_apple9_vir_init(&p);
       auto *blk = agx_apple9_block_create(&p);
       agx_apple9_block_begin(&p, blk);
-      uint32_t v = agx_apple9_vir_emit_entry_reg(&p, 0);
       ASSERT_TRUE(agx_apple9_vir_emit_side_effect(
-         &p, AGX_APPLE9_VIR_SPILL_STORE, &v, 1, 0));
-      a9_test_instr(&p, 1)->producer_scoreboard_slot =
-         AGX_APPLE9_SCOREBOARD_SLOT_AUTO;
+         &p, AGX_APPLE9_VIR_SPILL_STORE, nullptr, 0, 0));
+      auto *store = agx_apple9_last_instr(&p);
+      store->nr_srcs = 1;
+      store->srcs[0] = a9_gpr(0);
+      store->producer_scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_AUTO;
       ASSERT_TRUE(agx_apple9_vir_emit_side_effect(
          &p, AGX_APPLE9_VIR_WAIT, nullptr, 0, 0x4u));
       p.scratch_size = 16;
 
       const char *reason = nullptr;
-      for (unsigned pass = 0; pass < 2; ++pass) {
-         SCOPED_TRACE(pass);
-         ASSERT_TRUE(agx_apple9_assign_vir_scoreboard_slots(&p, &reason))
-            << (reason ?: "");
-         ASSERT_EQ(p.instruction_count, 4u);
-         EXPECT_EQ(a9_test_instr(&p, 2)->op, AGX_APPLE9_VIR_WAIT);
-         EXPECT_EQ(a9_test_instr(&p, 2)->immediate,
-                   1u << (a9_test_instr(&p, 1)->producer_scoreboard_slot - 1));
-         EXPECT_EQ(a9_test_instr(&p, 3)->op, AGX_APPLE9_VIR_WAIT);
-         EXPECT_EQ(a9_test_instr(&p, 3)->immediate, 0x4u);
+      ASSERT_TRUE(agx_apple9_schedule_physical(&p, &reason)) << (reason ?: "");
+      ASSERT_TRUE(agx_apple9_validate_vir_allocation(&p, &reason)) << (reason ?: "");
+      ASSERT_GE(store->producer_scoreboard_slot, AGX_APPLE9_SCOREBOARD_SLOT_1);
+      ASSERT_LE(store->producer_scoreboard_slot, AGX_APPLE9_SCOREBOARD_SLOT_6);
+      unsigned wait_mask = 0;
+      agx_apple9_foreach_instr_global(&p, _b, ins) {
+         if (ins->op == AGX_APPLE9_VIR_WAIT)
+            wait_mask |= ins->immediate;
       }
+      EXPECT_NE(wait_mask & 0x4u, 0u);
+      EXPECT_NE(wait_mask & (1u << (store->producer_scoreboard_slot - 1)), 0u);
       agx_apple9_vir_finish(&p);
    }
 

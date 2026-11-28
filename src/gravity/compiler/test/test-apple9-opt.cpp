@@ -512,25 +512,22 @@ TEST_F(Apple9Optimization, MemoryReadsAreNeverPureExpressionCse)
 
 TEST(Apple9Packer, NativeHalfPairDefinesBothHalvesAndRetainsRepeatedInput)
 {
-   uint8_t phys[] = {95, 64};
    agx_apple9_vir_instr I = {};
    I.op = AGX_APPLE9_VIR_PACK_HALF_2X16;
-   I.dst = a9_dst_ssa(0, 1);
-   I.srcs[0] = I.srcs[1] = a9_kill(a9_ssa(1));
+   I.dst = a9_dst_gpr(95, 1);
+   I.srcs[0] = I.srcs[1] = a9_kill(a9_gpr(64));
    I.nr_srcs = 2;
    uint8_t bytes[32];
    unsigned len = 0, ninstrs = 0;
    const char *reason = nullptr;
-   ASSERT_TRUE(a9_test_expand_and_pack(&I, phys, ARRAY_SIZE(phys),
-                                       bytes, sizeof(bytes), &len, &ninstrs, &reason)) << reason;
+   ASSERT_TRUE(a9_test_expand_and_pack(&I, bytes, sizeof(bytes), &len, &ninstrs, &reason)) << reason;
    const uint8_t expected[] = {0xf1,0x81,0x54,0x81,0x00,0x13,
                                0xf1,0x01,0x5c,0x81,0x04,0x13};
    ASSERT_EQ(ninstrs, 2u);
    ASSERT_EQ(len, sizeof(expected));
    EXPECT_EQ(memcmp(bytes, expected, sizeof(expected)), 0);
-   phys[1] = 95;
-   EXPECT_FALSE(a9_test_expand_and_pack(&I, phys, ARRAY_SIZE(phys),
-                                        bytes, sizeof(bytes), &len, &ninstrs, &reason));
+   I.srcs[0] = I.srcs[1] = a9_kill(a9_gpr(95));
+   EXPECT_FALSE(a9_test_expand_and_pack(&I, bytes, sizeof(bytes), &len, &ninstrs, &reason));
 }
 
 TEST(Apple9Packer, NativeBFloatConversionAndPairEncoding)
@@ -541,15 +538,13 @@ TEST(Apple9Packer, NativeBFloatConversionAndPairEncoding)
 
    /* Single f2bf zext: r2l.bfloat = fadd(r0, -0.0), wait slot 6, then mov r2h, 0. */
    {
-      uint8_t phys[] = {2, 0};
       agx_apple9_vir_instr I = {};
       I.op = AGX_APPLE9_VIR_F2BF;
-      I.dst = a9_dst_ssa(0, 1);
-      I.srcs[0] = a9_kill(a9_ssa(1));
+      I.dst = a9_dst_gpr(2, 1);
+      I.srcs[0] = a9_kill(a9_gpr(0));
       I.nr_srcs = 1;
       I.scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_6;
-      ASSERT_TRUE(a9_test_expand_and_pack(&I, phys, ARRAY_SIZE(phys),
-                                          bytes, sizeof(bytes), &len, &ninstrs, &reason)) << reason;
+      ASSERT_TRUE(a9_test_expand_and_pack(&I, bytes, sizeof(bytes), &len, &ninstrs, &reason)) << reason;
       const uint8_t expected[] = {0x21, 0x01, 0x1c, 0x81, 0x01, 0x02, 0x40, 0x80,
                                   0x23, 0x00, 0x00, 0x01};
       ASSERT_EQ(ninstrs, 2u);
@@ -559,23 +554,20 @@ TEST(Apple9Packer, NativeBFloatConversionAndPairEncoding)
 
    /* Paired pack_bfloat_2x16: r2l = f2bf(r0), r2h = f2bf(r1). */
    {
-      uint8_t phys[] = {2, 0, 1};
       agx_apple9_vir_instr I = {};
       I.op = AGX_APPLE9_VIR_PACK_BFLOAT_2X16;
-      I.dst = a9_dst_ssa(0, 1);
-      I.srcs[0] = a9_kill(a9_ssa(1));
-      I.srcs[1] = a9_kill(a9_ssa(2));
+      I.dst = a9_dst_gpr(2, 1);
+      I.srcs[0] = a9_kill(a9_gpr(0));
+      I.srcs[1] = a9_kill(a9_gpr(1));
       I.nr_srcs = 2;
-      ASSERT_TRUE(a9_test_expand_and_pack(&I, phys, ARRAY_SIZE(phys),
-                                          bytes, sizeof(bytes), &len, &ninstrs, &reason)) << reason;
+      ASSERT_TRUE(a9_test_expand_and_pack(&I, bytes, sizeof(bytes), &len, &ninstrs, &reason)) << reason;
       const uint8_t expected[] = {0x21, 0x01, 0x1c, 0x81, 0x01, 0x02, 0x40, 0x00,
                                   0x21, 0x03, 0x1c, 0x81, 0x05, 0x02, 0x40, 0x00};
       ASSERT_EQ(ninstrs, 2u);
       ASSERT_EQ(len, sizeof(expected));
       EXPECT_EQ(memcmp(bytes, expected, sizeof(expected)), 0);
-      phys[1] = 2;
-      EXPECT_FALSE(a9_test_expand_and_pack(&I, phys, ARRAY_SIZE(phys),
-                                           bytes, sizeof(bytes), &len, &ninstrs, &reason));
+      I.srcs[0] = a9_kill(a9_gpr(2));
+      EXPECT_FALSE(a9_test_expand_and_pack(&I, bytes, sizeof(bytes), &len, &ninstrs, &reason));
    }
 }
 
@@ -637,18 +629,18 @@ TEST(Apple9Packer, WideMultiplyRequiresAlignedAdjacentProductWords)
 
 TEST(Apple9Packer, UnormPackingDefinesBothHalvesWithIndependentSources)
 {
-   uint8_t phys[] = {95, 64, 31, 80, 0};
    agx_apple9_vir_instr I = {};
    I.op = AGX_APPLE9_VIR_PACK_UNORM_4X8;
-   I.dst = a9_dst_ssa(0, 1);
+   I.dst = a9_dst_gpr(95, 1);
    I.nr_srcs = 4;
-   for (unsigned s = 0; s < 4; ++s)
-      I.srcs[s] = a9_kill(a9_ssa(s + 1));
+   I.srcs[0] = a9_kill(a9_gpr(64));
+   I.srcs[1] = a9_kill(a9_gpr(31));
+   I.srcs[2] = a9_kill(a9_gpr(80));
+   I.srcs[3] = a9_kill(a9_gpr(0));
    uint8_t bytes[32];
    unsigned len = 0, ninstrs = 0;
    const char *reason = nullptr;
-   ASSERT_TRUE(a9_test_expand_and_pack(&I, phys, ARRAY_SIZE(phys),
-                                       bytes, sizeof(bytes), &len, &ninstrs, &reason)) << reason;
+   ASSERT_TRUE(a9_test_expand_and_pack(&I, bytes, sizeof(bytes), &len, &ninstrs, &reason)) << reason;
    const uint8_t expected[] = {
       0x97,0x04,0x54,0xbe,0x02,0x00,0xf9,0x50,0x44,0xc2,
       0x97,0x04,0x54,0xbf,0x02,0x40,0x01,0x50,0x44,0xc2};
@@ -656,12 +648,10 @@ TEST(Apple9Packer, UnormPackingDefinesBothHalvesWithIndependentSources)
    ASSERT_EQ(len, sizeof(expected));
    EXPECT_EQ(memcmp(bytes, expected, sizeof(expected)), 0);
    /* The second pair must not read a value overwritten by the first. */
-   phys[3] = 95;
-   EXPECT_FALSE(a9_test_expand_and_pack(&I, phys, ARRAY_SIZE(phys),
-                                        bytes, sizeof(bytes), &len, &ninstrs, &reason));
-   phys[3] = 96;
-   EXPECT_FALSE(a9_test_expand_and_pack(&I, phys, ARRAY_SIZE(phys),
-                                        bytes, sizeof(bytes), &len, &ninstrs, &reason));
+   I.srcs[2] = a9_kill(a9_gpr(95));
+   EXPECT_FALSE(a9_test_expand_and_pack(&I, bytes, sizeof(bytes), &len, &ninstrs, &reason));
+   I.srcs[2] = a9_kill(a9_gpr(96));
+   EXPECT_FALSE(a9_test_expand_and_pack(&I, bytes, sizeof(bytes), &len, &ninstrs, &reason));
 }
 
 TEST(Apple9Compiler, NativeUnormPackingSurvivesOrdinaryNirLowering)
@@ -1798,4 +1788,152 @@ TEST_F(Apple9Optimization, VirInstrTaggedUnionContract)
    util_dynarray_fini(&d2);
    agx_apple9_vir_finish(&k1);
    agx_apple9_vir_finish(&k2);
+}
+
+TEST(Apple9Packer, PackerRejectsMismatchedRegisterFile)
+{
+   agx_apple9_packed_instruction packed = {};
+   const char *reason = nullptr;
+
+   /* GPR-only instructions must reject A9_LOC_PUB operands. */
+   {
+      agx_apple9_vir_instr sr = {};
+      sr.op = AGX_APPLE9_VIR_GET_SR;
+      sr.dst = a9_dst_pub(0, 1);
+      sr.u.sr.kind = AGX_APPLE9_GET_SR_SYNC;
+      sr.immediate = 0x10;
+      EXPECT_FALSE(agx_apple9_pack_vir_instruction(&sr, &packed, &reason));
+      sr.dst = a9_dst_gpr(0, 1);
+      EXPECT_TRUE(agx_apple9_pack_vir_instruction(&sr, &packed, &reason)) << (reason ?: "");
+   }
+   {
+      agx_apple9_vir_instr fma = {};
+      fma.op = AGX_APPLE9_VIR_FMA;
+      fma.dst = a9_dst_gpr(0, 1);
+      fma.nr_srcs = 3;
+      fma.srcs[0] = a9_pub(1);
+      fma.srcs[1] = a9_gpr(2);
+      fma.srcs[2] = a9_gpr(3);
+      EXPECT_FALSE(agx_apple9_pack_vir_instruction(&fma, &packed, &reason));
+      fma.srcs[0] = a9_gpr(1);
+      EXPECT_TRUE(agx_apple9_pack_vir_instruction(&fma, &packed, &reason)) << (reason ?: "");
+      fma.dst = a9_dst_pub(0, 1);
+      EXPECT_FALSE(agx_apple9_pack_vir_instruction(&fma, &packed, &reason));
+   }
+   {
+      agx_apple9_vir_instr fadd_imm = {};
+      fadd_imm.op = AGX_APPLE9_VIR_FADD_IMM;
+      fadd_imm.dst = a9_dst_gpr(0, 1);
+      fadd_imm.nr_srcs = 1;
+      fadd_imm.srcs[0] = a9_pub(1);
+      fadd_imm.immediate = 0x3f800000u;
+      EXPECT_FALSE(agx_apple9_pack_vir_instruction(&fadd_imm, &packed, &reason));
+      fadd_imm.srcs[0] = a9_gpr(1);
+      EXPECT_TRUE(agx_apple9_pack_vir_instruction(&fadd_imm, &packed, &reason)) << (reason ?: "");
+      fadd_imm.dst = a9_dst_pub(0, 1);
+      EXPECT_FALSE(agx_apple9_pack_vir_instruction(&fadd_imm, &packed, &reason));
+   }
+   {
+      agx_apple9_vir_instr fmul_imm = {};
+      fmul_imm.op = AGX_APPLE9_VIR_FMUL_IMM;
+      fmul_imm.dst = a9_dst_pub(0, 1);
+      fmul_imm.nr_srcs = 1;
+      fmul_imm.srcs[0] = a9_gpr(1);
+      fmul_imm.immediate = 0x40000000u;
+      EXPECT_FALSE(agx_apple9_pack_vir_instruction(&fmul_imm, &packed, &reason));
+      fmul_imm.dst = a9_dst_gpr(0, 1);
+      EXPECT_TRUE(agx_apple9_pack_vir_instruction(&fmul_imm, &packed, &reason)) << (reason ?: "");
+   }
+   {
+      agx_apple9_vir_instr su = {};
+      su.op = AGX_APPLE9_VIR_STORE_UNIFORM;
+      su.dst = a9_dst_none();
+      su.nr_srcs = 1;
+      su.srcs[0] = a9_pub(2);
+      su.immediate = 0;
+      EXPECT_FALSE(agx_apple9_pack_vir_instruction(&su, &packed, &reason));
+      su.srcs[0] = a9_gpr(2);
+      EXPECT_TRUE(agx_apple9_pack_vir_instruction(&su, &packed, &reason)) << (reason ?: "");
+   }
+   /* PUB-only destinations/sources must reject A9_LOC_GPR operands. */
+   {
+      agx_apple9_vir_instr pm = {};
+      pm.op = AGX_APPLE9_VIR_PUB_MOV;
+      pm.dst = a9_dst_gpr(0, 1);
+      pm.nr_srcs = 1;
+      pm.srcs[0] = a9_gpr(1);
+      EXPECT_FALSE(agx_apple9_pack_vir_instruction(&pm, &packed, &reason));
+      pm.dst = a9_dst_pub(0, 1);
+      EXPECT_TRUE(agx_apple9_pack_vir_instruction(&pm, &packed, &reason)) << (reason ?: "");
+   }
+   {
+      agx_apple9_vir_instr vs = {};
+      vs.op = AGX_APPLE9_VIR_VARY_STORE;
+      vs.dst = a9_dst_none();
+      vs.nr_srcs = 1;
+      vs.srcs[0] = a9_gpr(0);
+      vs.immediate = 0;
+      EXPECT_FALSE(agx_apple9_pack_vir_instruction(&vs, &packed, &reason));
+      vs.srcs[0] = a9_pub(0);
+      EXPECT_TRUE(agx_apple9_pack_vir_instruction(&vs, &packed, &reason)) << (reason ?: "");
+      /* Side-effect ops must reject fabricated destinations and producer slots. */
+      vs.dst = a9_dst_gpr(0, 1);
+      EXPECT_FALSE(agx_apple9_pack_vir_instruction(&vs, &packed, &reason));
+   }
+   /* Scalar ops must reject multi-register dst tuples (e.g. FADD_IMM r95, comps=2). */
+   {
+      agx_apple9_vir_instr fadd_imm = {};
+      fadd_imm.op = AGX_APPLE9_VIR_FADD_IMM;
+      fadd_imm.dst = a9_dst_gpr(95, 2);
+      fadd_imm.nr_srcs = 1;
+      fadd_imm.srcs[0] = a9_gpr(1);
+      fadd_imm.immediate = 0x3f800000u;
+      EXPECT_FALSE(agx_apple9_pack_vir_instruction(&fadd_imm, &packed, &reason));
+      fadd_imm.dst = a9_dst_gpr(0, 2);
+      EXPECT_FALSE(agx_apple9_pack_vir_instruction(&fadd_imm, &packed, &reason));
+   }
+   /* Non-producing fixed-byte ops (e.g. HALT) must reject producer_scoreboard_slot. */
+   {
+      agx_apple9_vir_instr halt = {};
+      halt.op = AGX_APPLE9_VIR_HALT;
+      halt.dst = a9_dst_none();
+      halt.producer_scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_1;
+      EXPECT_FALSE(agx_apple9_pack_vir_instruction(&halt, &packed, &reason));
+      halt.producer_scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_NONE;
+      EXPECT_TRUE(agx_apple9_pack_vir_instruction(&halt, &packed, &reason)) << (reason ?: "");
+   }
+   /* Validator contracts: zero-source indexed DEVICE_LOAD returns false without
+    * aborting, and GET_SR_ZEXT16 rejects a non-NONE scoreboard_slot pre-expansion. */
+   {
+      agx_apple9_vir_program p;
+      agx_apple9_vir_init(&p);
+      ASSERT_TRUE(agx_apple9_vir_emit_side_effect(
+         &p, AGX_APPLE9_VIR_DEVICE_LOAD, nullptr, 0, 0));
+      auto *dl = agx_apple9_last_instr(&p);
+      ASSERT_NE(dl, nullptr);
+      dl->dst = a9_dst_gpr(0, 1);
+      dl->u.mem.bits = 32;
+      dl->u.mem.components = 1;
+      dl->u.mem.device_load_index_kind = AGX_APPLE9_DEVICE_LOAD_INDEX_RETAINED_GPR;
+      dl->producer_scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_6;
+      p.dependencies_finalized = true;
+      EXPECT_FALSE(agx_apple9_validate_vir_allocation(&p, &reason));
+      agx_apple9_vir_finish(&p);
+   }
+   {
+      agx_apple9_vir_program p;
+      agx_apple9_vir_init(&p);
+      ASSERT_TRUE(agx_apple9_vir_emit_side_effect(
+         &p, AGX_APPLE9_VIR_GET_SR, nullptr, 0, 0xa4));
+      auto *sr = agx_apple9_last_instr(&p);
+      ASSERT_NE(sr, nullptr);
+      sr->u.sr.kind = AGX_APPLE9_GET_SR_ZEXT16;
+      sr->dst = a9_dst_gpr(1, 1);
+      sr->scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_1;
+      p.dependencies_finalized = true;
+      EXPECT_FALSE(agx_apple9_validate_vir_allocation(&p, &reason));
+      sr->scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_NONE;
+      EXPECT_TRUE(agx_apple9_validate_vir_allocation(&p, &reason)) << (reason ?: "");
+      agx_apple9_vir_finish(&p);
+   }
 }

@@ -19,7 +19,6 @@ extern "C" {
  * pseudos) through agx_apple9_expand_pseudos() and pack each resulting <=20B
  * hardware instruction sequentially into out_bytes. */
 bool a9_test_expand_and_pack(const struct agx_apple9_vir_instr *ins,
-                             const uint8_t *phys, unsigned phys_count,
                              uint8_t *out_bytes, unsigned max_bytes,
                              unsigned *out_len, unsigned *out_instrs,
                              const char **reason);
