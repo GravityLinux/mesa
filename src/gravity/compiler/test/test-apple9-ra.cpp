@@ -1,0 +1,1243 @@
+/*
+ * Copyright 2026 The Asahi Linux Contributors
+ * SPDX-License-Identifier: MIT
+ */
+
+#include "test-apple9-helpers.h"
+#include "apple9_ra_assign.h"
+#include "apple9_ra_pcopy.h"
+#include "apple9_ra_spill.h"
+
+#include <gtest/gtest.h>
+
+#include <array>
+#include <cstdint>
+#include <set>
+#include <vector>
+
+namespace {
+
+/* Lightweight physical Apple9 VIR interpreter for semantic verification. */
+struct PhysVirSim {
+   std::array<uint32_t, AGX_APPLE9_GPR_COUNT> gpr = {};
+   std::vector<uint32_t> scratch;
+
+   explicit PhysVirSim(unsigned words = 4096) : scratch(words, 0) {}
+
+   void exec_block(const agx_apple9_block *b)
+   {
+      for (const agx_apple9_vir_instr *ins = agx_apple9_block_first_instr(b);
+           ins; ins = agx_apple9_instr_next(ins)) {
+         switch (ins->op) {
+         case AGX_APPLE9_VIR_IMM:
+            gpr.at(ins->dst.value) = ins->immediate;
+            break;
+         case AGX_APPLE9_VIR_IADD:
+            gpr.at(ins->dst.value) = gpr.at(ins->srcs[0].value) + gpr.at(ins->srcs[1].value);
+            break;
+         case AGX_APPLE9_VIR_ISUB:
+            gpr.at(ins->dst.value) = gpr.at(ins->srcs[0].value) - gpr.at(ins->srcs[1].value);
+            break;
+         case AGX_APPLE9_VIR_IOR:
+            gpr.at(ins->dst.value) = gpr.at(ins->srcs[0].value) | gpr.at(ins->srcs[1].value);
+            break;
+         case AGX_APPLE9_VIR_IXOR:
+            gpr.at(ins->dst.value) = gpr.at(ins->srcs[0].value) ^ gpr.at(ins->srcs[1].value);
+            break;
+         case AGX_APPLE9_VIR_IAND:
+            gpr.at(ins->dst.value) = gpr.at(ins->srcs[0].value) & gpr.at(ins->srcs[1].value);
+            break;
+         case AGX_APPLE9_VIR_IMUL_WIDE: {
+            uint64_t prod = (uint64_t)gpr.at(ins->srcs[0].value) * gpr.at(ins->srcs[1].value);
+            gpr.at(ins->dst.value) = (uint32_t)prod;
+            gpr.at(ins->dst.value + 1) = (uint32_t)(prod >> 32);
+            break;
+         }
+         case AGX_APPLE9_VIR_SPILL_STORE:
+            scratch.at(ins->immediate) = gpr.at(ins->srcs[0].value);
+            if (ins->srcs[0].kill)
+               gpr.at(ins->srcs[0].value) = 0xDEADBEEFu; /* Discarding HW SAVE destroys input */
+            break;
+         case AGX_APPLE9_VIR_SPILL_LOAD:
+            gpr.at(ins->dst.value) = scratch.at(ins->immediate);
+            break;
+         case AGX_APPLE9_VIR_PRIVATE_STORE:
+            scratch.at(ins->immediate + gpr.at(ins->srcs[1].value)) = gpr.at(ins->srcs[0].value);
+            break;
+         case AGX_APPLE9_VIR_PRIVATE_LOAD:
+            gpr.at(ins->dst.value) = scratch.at(ins->immediate + gpr.at(ins->srcs[0].value));
+            break;
+         case AGX_APPLE9_VIR_WAIT:
+         case AGX_APPLE9_VIR_HALT:
+         case AGX_APPLE9_VIR_ABI_RETURN:
+         case AGX_APPLE9_VIR_JMP_EXEC_ANY:
+         case AGX_APPLE9_VIR_JMP_EXEC_NONE:
+            break;
+         default:
+            FAIL() << "Unhandled VIR opcode in PhysVirSim: " << ins->op;
+         }
+      }
+   }
+};
+
+static unsigned
+verify_pack_all(const agx_apple9_vir_program *p)
+{
+   unsigned total = 0;
+   agx_apple9_foreach_instr_global(p, _b, ins) {
+      agx_apple9_packed_instruction packed = {};
+      const char *reason = nullptr;
+      EXPECT_TRUE(agx_apple9_pack_vir_instruction(ins, &packed, &reason))
+         << "pack failed op=" << ins->op << ": " << (reason ? reason : "");
+      total += packed.length;
+   }
+   return total;
+}
+
+class Apple9RaTest : public ::testing::Test {
+ protected:
+   agx_apple9_vir_program p;
+   void SetUp() override { agx_apple9_vir_init(&p); }
+   void TearDown() override { agx_apple9_vir_finish(&p); }
+
+   apple9_ra_assign_options validated_opts()
+   {
+      auto o = apple9_ra_assign_default_options();
+      o.validate = true;
+      return o;
+   }
+   uint32_t imm(uint32_t v)
+   {
+      return agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_IMM, nullptr, 0, v);
+   }
+   uint32_t iadd(uint32_t a, uint32_t b)
+   {
+      return a9_alu2(&p, AGX_APPLE9_VIR_IADD, a, b, 0);
+   }
+   uint32_t isub(uint32_t a, uint32_t b)
+   {
+      return a9_alu2(&p, AGX_APPLE9_VIR_ISUB, a, b, 0);
+   }
+   uint32_t ixor(uint32_t a, uint32_t b)
+   {
+      return a9_alu2(&p, AGX_APPLE9_VIR_IXOR, a, b, 0);
+   }
+   uint32_t get_sr(unsigned sel)
+   {
+      return a9_get_sr_async(&p, sel, 0x10);
+   }
+   uint32_t dev_load(unsigned binding, uint32_t idx)
+   {
+      agx_apple9_device_load_contract c = {
+         .index_kind = AGX_APPLE9_DEVICE_LOAD_INDEX_RETAINED_GPR,
+         .scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_AUTO,
+      };
+      return a9_emit_device_load(&p, binding, idx, 1, 32, &c);
+   }
+};
+
+} /* anonymous namespace */
+
+TEST_F(Apple9RaTest, PhiSwapCyclesRotationInLoop)
+{
+   auto *entry = agx_apple9_block_create(&p);
+   auto *hdr = agx_apple9_block_create(&p);
+   auto *body = agx_apple9_block_create(&p);
+   auto *exit_b = agx_apple9_block_create(&p);
+
+   agx_apple9_block_begin(&p, entry);
+   uint32_t ia = imm(10), ib = imm(20), ic = imm(30), ix = imm(100), iy = imm(200);
+
+   agx_apple9_block_begin(&p, hdr);
+   uint32_t pa = agx_apple9_vir_emit_phi_canonical(&p, hdr, 2);
+   uint32_t pb = agx_apple9_vir_emit_phi_canonical(&p, hdr, 2);
+   uint32_t pc = agx_apple9_vir_emit_phi_canonical(&p, hdr, 2);
+   uint32_t px = agx_apple9_vir_emit_phi_canonical(&p, hdr, 2);
+   uint32_t py = agx_apple9_vir_emit_phi_canonical(&p, hdr, 2);
+
+   agx_apple9_block_begin(&p, body);
+   agx_apple9_block_begin(&p, exit_b);
+   ASSERT_TRUE(a9_test_add_abi_output(&p, iadd(iadd(pa, px), isub(pb, pc)), 0));
+   ASSERT_TRUE(a9_test_emit_abi_return(&p));
+
+   a9_test_cfg_init(&p, {entry, hdr, body, exit_b});
+   a9_test_cfg_edge(entry, hdr);
+   a9_test_cfg_edge(hdr, body);
+   a9_test_cfg_edge(hdr, exit_b);
+   a9_test_cfg_edge(body, hdr);
+
+   auto *ins = agx_apple9_block_first_instr(hdr);
+   auto wire = [&](uint32_t s0, uint32_t s1) {
+      *a9_src_ptr(ins, 0) = a9_ssa(s0);
+      *a9_src_ptr(ins, 1) = a9_ssa(s1);
+      ins = agx_apple9_instr_next(ins);
+   };
+   wire(ia, pb); wire(ib, pc); wire(ic, pa); wire(ix, py); wire(iy, px);
+
+   auto opts = validated_opts();
+   opts.max_gprs = 5;
+   apple9_ra_assign_result res = {};
+   ASSERT_TRUE(apple9_ra_allocate_native(&p, &opts, &res)) << (res.error ?: "");
+   EXPECT_FALSE(res.has_spills);
+   EXPECT_LT(res.max_phys_gpr, 5u);
+
+   auto *pe = p.blocks, *ph = pe->next, *pbdy = ph->next, *pex = pbdy->next;
+   unsigned ixors = 0;
+   agx_apple9_foreach_instr_in_block(pbdy, I)
+      ixors += (I->op == AGX_APPLE9_VIR_IXOR);
+   EXPECT_GE(ixors, 6u);
+
+   PhysVirSim sim;
+   sim.exec_block(pe);
+   sim.exec_block(ph);
+   sim.exec_block(pbdy);
+   sim.exec_block(ph);
+   sim.exec_block(pex);
+   EXPECT_EQ(sim.gpr[0], 240u);
+   EXPECT_GT(verify_pack_all(&p), 0u);
+}
+
+TEST_F(Apple9RaTest, CrossBlockLoopSpillingAndScratchCycleAtBound)
+{
+   /* 1. Cross-block loop spilling with full PhysVirSim check. */
+   {
+      auto *entry = agx_apple9_block_create(&p);
+      auto *hdr = agx_apple9_block_create(&p);
+      auto *body = agx_apple9_block_create(&p);
+      auto *exit_b = agx_apple9_block_create(&p);
+
+      agx_apple9_block_begin(&p, entry);
+      uint32_t seed = agx_apple9_vir_emit_entry_reg(&p, 8);
+      uint32_t one = imm(1);
+      constexpr unsigned kLive = 18;
+      uint32_t inv[kLive];
+      inv[0] = iadd(seed, one);
+      for (unsigned i = 1; i < kLive; ++i)
+         inv[i] = iadd(inv[i - 1], one);
+
+      agx_apple9_block_begin(&p, hdr);
+      uint32_t acc_phi = agx_apple9_vir_emit_phi_canonical(&p, hdr, 2);
+      agx_apple9_block_begin(&p, body);
+      uint32_t next_acc = iadd(acc_phi, inv[0]);
+      agx_apple9_block_begin(&p, exit_b);
+      uint32_t sum = acc_phi;
+      for (unsigned i = 0; i < kLive; ++i)
+         sum = iadd(sum, inv[i]);
+      ASSERT_TRUE(a9_test_add_abi_output(&p, sum, 8));
+      ASSERT_TRUE(a9_test_emit_abi_return(&p));
+
+      a9_test_cfg_init(&p, {entry, hdr, body, exit_b});
+      a9_test_cfg_edge(entry, hdr);
+      a9_test_cfg_edge(hdr, body);
+      a9_test_cfg_edge(hdr, exit_b);
+      a9_test_cfg_edge(body, hdr);
+      auto *phi = agx_apple9_block_first_instr(hdr);
+      *a9_src_ptr(phi, 0) = a9_ssa(seed);
+      *a9_src_ptr(phi, 1) = a9_ssa(next_acc);
+
+      auto opts = validated_opts();
+      opts.max_gprs = 16;
+      opts.disable_uniform_remat = true;
+      opts.skip_schedule = true;
+      apple9_ra_assign_result res = {};
+      ASSERT_TRUE(apple9_ra_allocate_native(&p, &opts, &res)) << (res.error ?: "");
+      EXPECT_TRUE(res.has_spills);
+      EXPECT_LT(res.max_phys_gpr, 16u);
+
+      auto *pe = p.blocks, *ph = pe->next, *pb = ph->next, *px = pb->next;
+      PhysVirSim sim;
+      sim.gpr[8] = 3;
+      sim.exec_block(pe);
+      for (unsigned it = 0; it < 4; ++it) {
+         sim.exec_block(ph);
+         sim.exec_block(pb);
+      }
+      sim.exec_block(ph);
+      sim.exec_block(px);
+      uint32_t exp = 3u + 16u;
+      for (unsigned i = 0; i < kLive; ++i)
+         exp += 4u + i;
+      EXPECT_EQ(sim.gpr[8], exp);
+      EXPECT_GT(verify_pack_all(&p), 0u);
+   }
+
+   /* 2. Tight 6-GPR bound with 3 spilled phi swap cycles on loop backedge. */
+   agx_apple9_vir_finish(&p);
+   agx_apple9_vir_init(&p);
+   auto *b0 = agx_apple9_block_create(&p);
+   auto *b1 = agx_apple9_block_create(&p);
+   auto *b_body = agx_apple9_block_create(&p);
+   auto *b2 = agx_apple9_block_create(&p);
+   agx_apple9_block_begin(&p, b0);
+   uint32_t k[6];
+   for (unsigned i = 0; i < 6; ++i)
+      k[i] = imm(1u + i); /* 1..6: each fits in a distinct 4-bit nibble */
+   uint32_t cnt0 = imm(4u);
+
+   agx_apple9_block_begin(&p, b1);
+   uint32_t p_cnt = agx_apple9_vir_emit_phi_canonical(&p, b1, 2);
+   uint32_t phis[6];
+   for (unsigned i = 0; i < 6; ++i)
+      phis[i] = agx_apple9_vir_emit_phi_canonical(&p, b1, 2);
+   ASSERT_TRUE(a9_branch(&p, AGX_APPLE9_VIR_JMP_EXEC_NONE, b2));
+
+   agx_apple9_block_begin(&p, b_body);
+   uint32_t cnt1 = iadd(p_cnt, imm(1u));
+   ASSERT_TRUE(a9_branch(&p, AGX_APPLE9_VIR_JMP_EXEC_ANY, b1));
+
+   agx_apple9_block_begin(&p, b2);
+   /* Bijective base-16 packing: bits [27:24]=p_cnt, [23:0]=6 nibbles phis[0..5]. */
+   auto shl_n = [&](uint32_t v, unsigned bits) {
+      for (unsigned s = 0; s < bits; ++s)
+         v = iadd(v, v);
+      return v;
+   };
+   uint32_t acc = p_cnt;
+   for (unsigned i = 0; i < 6; ++i)
+      acc = iadd(shl_n(acc, 4), phis[i]);
+   ASSERT_TRUE(a9_test_add_abi_output(&p, acc, 2));
+   ASSERT_TRUE(a9_test_emit_abi_return(&p));
+   a9_test_cfg_init(&p, {b0, b1, b_body, b2});
+   a9_test_cfg_edge(b0, b1); a9_test_cfg_edge(b1, b_body);
+   a9_test_cfg_edge(b1, b2); a9_test_cfg_edge(b_body, b1);
+
+   auto *pi = agx_apple9_block_first_instr(b1);
+   auto w = [&](uint32_t a, uint32_t b) {
+      *a9_src_ptr(pi, 0) = a9_ssa(a);
+      *a9_src_ptr(pi, 1) = a9_ssa(b);
+      pi = agx_apple9_instr_next(pi);
+   };
+   w(cnt0, cnt1);
+   for (unsigned i = 0; i < 6; i += 2) {
+      w(k[i], phis[i + 1]);
+      w(k[i + 1], phis[i]);
+   }
+   auto opts = validated_opts();
+   opts.max_gprs = 6;
+   opts.skip_schedule = true;
+   apple9_ra_assign_result res = {};
+   ASSERT_TRUE(apple9_ra_allocate_native(&p, &opts, &res)) << (res.error ?: "");
+   EXPECT_TRUE(res.has_spills);
+   EXPECT_EQ(res.reserved_gprs, 2u);
+
+   /* Execute 1 iteration (odd: swaps each pair) and 2 iterations (even: restores pairs). */
+   auto *pe = p.blocks, *ph = pe->next, *pb = ph->next, *px = pb->next;
+   for (unsigned iters : {1u, 2u}) {
+      PhysVirSim sim;
+      sim.exec_block(pe);
+      for (unsigned it = 0; it < iters; ++it) {
+         sim.exec_block(ph);
+         sim.exec_block(pb);
+      }
+      sim.exec_block(ph);
+      sim.exec_block(px);
+      uint32_t vals[6] = {1, 2, 3, 4, 5, 6};
+      if (iters & 1u) {
+         for (unsigned i = 0; i < 6; i += 2)
+            std::swap(vals[i], vals[i + 1]);
+      }
+      uint32_t exp = 4u + iters;
+      for (unsigned i = 0; i < 6; ++i)
+         exp = (exp << 4) | vals[i];
+      EXPECT_EQ(sim.gpr[2], exp) << "iters=" << iters;
+   }
+   EXPECT_GT(verify_pack_all(&p), 0u);
+}
+
+TEST_F(Apple9RaTest, MultiCompTupleEvictionAndSplitBypassInvariants)
+{
+   /* 1. Double eviction with zero-copy COLLECT bypass preserves live source. */
+   {
+      auto *b0 = agx_apple9_block_create(&p);
+      agx_apple9_block_begin(&p, b0);
+      uint32_t vp = agx_apple9_vir_emit_entry_reg(&p, 0);
+      uint32_t k2 = agx_apple9_vir_emit_entry_reg(&p, 2);
+      uint32_t k4 = agx_apple9_vir_emit_entry_reg(&p, 4);
+      uint32_t k6 = agx_apple9_vir_emit_entry_reg(&p, 6);
+      uint32_t m1s[2] = {k2, k4};
+      uint32_t ev1 = a9_tuple(&p, AGX_APPLE9_VIR_IMUL_WIDE, 2, m1s, 2, 0);
+      uint32_t tk2 = iadd(k2, ev1);
+      uint32_t sib = iadd(k4, k6);
+      uint32_t cs[2] = {sib, vp};
+      uint32_t col = agx_apple9_vir_emit_collect(&p, cs, 2);
+      uint32_t use_o = iadd(vp, ev1 + 1);
+      uint32_t pad = imm(55);
+      uint32_t tk4 = iadd(k4, tk2);
+      uint32_t m2s[2] = {use_o, k6};
+      uint32_t ev2 = a9_tuple(&p, AGX_APPLE9_VIR_IMUL_WIDE, 2, m2s, 2, 0);
+      uint32_t keep = iadd(iadd(iadd(use_o, k6), iadd(tk4, pad)), ev2);
+      uint32_t csum = iadd(col, col + 1);
+      uint32_t total = iadd(keep, csum);
+      ASSERT_TRUE(a9_test_add_abi_output(&p, csum, 0));
+      ASSERT_TRUE(a9_test_add_abi_output(&p, total, 1));
+      ASSERT_TRUE(a9_test_emit_abi_return(&p));
+      a9_test_cfg_init(&p, {b0});
+
+      auto opts = validated_opts();
+      opts.skip_schedule = true;
+      opts.max_gprs = 8;
+      apple9_ra_assign_result res = {};
+      ASSERT_TRUE(apple9_ra_allocate_native(&p, &opts, &res)) << (res.error ?: "");
+      EXPECT_FALSE(res.has_spills);
+
+      PhysVirSim sim;
+      sim.gpr[0] = 1000; sim.gpr[2] = 2; sim.gpr[4] = 4; sim.gpr[6] = 6;
+      sim.exec_block(p.blocks);
+      EXPECT_EQ(sim.gpr[0], 1010u);
+      EXPECT_EQ(sim.gpr[1], 8085u);
+      EXPECT_GT(verify_pack_all(&p), 0u);
+   }
+
+   /* 2. Collect bypass vetoed when later VIR_SPLIT kills source tuple. */
+   {
+      agx_apple9_vir_finish(&p);
+      agx_apple9_vir_init(&p);
+      auto *b0 = agx_apple9_block_create(&p);
+      agx_apple9_block_begin(&p, b0);
+      uint32_t a = agx_apple9_vir_emit_entry_reg(&p, 0);
+      uint32_t b = agx_apple9_vir_emit_entry_reg(&p, 1);
+      uint32_t c = agx_apple9_vir_emit_entry_reg(&p, 2);
+      uint32_t ts[2] = {a, b};
+      uint32_t tup = agx_apple9_vir_emit_collect(&p, ts, 2);
+      uint32_t as[2] = {tup + 1, c};
+      uint32_t alias = agx_apple9_vir_emit_collect(&p, as, 2);
+      uint32_t sp = a9_test_emit_split(&p, tup, 2);
+      uint32_t s0 = iadd(sp, c), s1 = iadd(sp + 1, c), clob = imm(777);
+      uint32_t asum = iadd(alias, alias + 1);
+      uint32_t comb = iadd(iadd(s0, s1), clob);
+      ASSERT_TRUE(a9_test_add_abi_output(&p, asum, 8));
+      ASSERT_TRUE(a9_test_add_abi_output(&p, comb, 9));
+      ASSERT_TRUE(a9_test_emit_abi_return(&p));
+      a9_test_cfg_init(&p, {b0});
+
+      auto opts = validated_opts();
+      opts.skip_schedule = true;
+      apple9_ra_assign_result res = {};
+      ASSERT_TRUE(apple9_ra_allocate_native(&p, &opts, &res)) << (res.error ?: "");
+      PhysVirSim sim;
+      sim.gpr[0] = 100; sim.gpr[1] = 200; sim.gpr[2] = 5;
+      sim.exec_block(p.blocks);
+      EXPECT_EQ(sim.gpr[8], 205u);
+      EXPECT_EQ(sim.gpr[9], 1087u);
+   }
+
+   /* 3. Pre-split lane eviction (killed & non-killed) + cross-block diamond phi cycle. */
+   for (unsigned mode = 0; mode < 2; ++mode) {
+      agx_apple9_vir_finish(&p);
+      agx_apple9_vir_init(&p);
+      auto *b0 = agx_apple9_block_create(&p);
+      auto *bl = agx_apple9_block_create(&p);
+      auto *br = agx_apple9_block_create(&p);
+      auto *b1 = agx_apple9_block_create(&p);
+
+      agx_apple9_block_begin(&p, b0);
+      uint32_t a = agx_apple9_vir_emit_entry_reg(&p, 0);
+      uint32_t b = agx_apple9_vir_emit_entry_reg(&p, 1);
+      uint32_t x0 = agx_apple9_vir_emit_entry_reg(&p, 2);
+      uint32_t y0 = agx_apple9_vir_emit_entry_reg(&p, 3);
+      uint32_t k5 = agx_apple9_vir_emit_entry_reg(&p, 5);
+      uint32_t k7 = agx_apple9_vir_emit_entry_reg(&p, 7);
+      uint32_t ts[2] = {a, b};
+      uint32_t tup = agx_apple9_vir_emit_collect(&p, ts, 2);
+      uint32_t ms[2] = {x0, imm(7u)};
+      uint32_t xw = a9_tuple(&p, AGX_APPLE9_VIR_IMUL_WIDE, 2, ms, 2, 0);
+      uint32_t ev = imm(555u);
+      uint32_t xadj = iadd(xw, iadd(k5, k7));
+
+      agx_apple9_block_begin(&p, bl);
+      agx_apple9_block_begin(&p, br);
+      agx_apple9_block_begin(&p, b1);
+      uint32_t px = agx_apple9_vir_emit_phi_canonical(&p, b1, 2);
+      uint32_t py = agx_apple9_vir_emit_phi_canonical(&p, b1, 2);
+      uint32_t sp = a9_test_emit_split(&p, tup, 2);
+      uint32_t out0 = iadd(iadd(iadd(sp, sp + 1), iadd(px, py)), ev);
+      if (mode == 1)
+         out0 = iadd(out0, iadd(tup, tup + 1));
+      uint32_t out1 = isub(sp + 1, px);
+      ASSERT_TRUE(a9_test_add_abi_output(&p, out0, 0));
+      ASSERT_TRUE(a9_test_add_abi_output(&p, out1, 1));
+      ASSERT_TRUE(a9_test_emit_abi_return(&p));
+
+      a9_test_cfg_init(&p, {b0, bl, br, b1});
+      a9_test_cfg_edge(b0, bl); a9_test_cfg_edge(b0, br);
+      a9_test_cfg_edge(bl, b1); a9_test_cfg_edge(br, b1);
+      auto *fx = agx_apple9_block_first_instr(b1), *fy = agx_apple9_instr_next(fx);
+      fx->srcs[0] = a9_ssa(xadj); fx->srcs[1] = a9_ssa(y0);
+      fy->srcs[0] = a9_ssa(y0);   fy->srcs[1] = a9_ssa(xadj);
+
+      auto opts = validated_opts();
+      opts.skip_schedule = true;
+      opts.max_gprs = 9;
+      apple9_ra_assign_result res = {};
+      ASSERT_TRUE(apple9_ra_allocate_native(&p, &opts, &res)) << (res.error ?: "");
+      EXPECT_FALSE(res.has_spills);
+
+      auto *pb0 = p.blocks, *pbl = pb0->next, *pbr = pbl->next, *pb1 = pbr->next;
+      for (unsigned arm = 0; arm < 2; ++arm) {
+         PhysVirSim sim;
+         sim.gpr[0] = 100; sim.gpr[1] = 200; sim.gpr[2] = 10;
+         sim.gpr[3] = 30;  sim.gpr[5] = 6;   sim.gpr[7] = 7;
+         sim.exec_block(pb0);
+         sim.exec_block(arm == 0 ? pbl : pbr);
+         sim.exec_block(pb1);
+         EXPECT_EQ(sim.gpr[0], mode == 1 ? 1268u : 968u);
+         EXPECT_EQ(sim.gpr[1], arm == 0 ? 117u : 170u);
+      }
+   }
+}
+
+TEST_F(Apple9RaTest, DeferredLoopBreakExitEdgeRestoresDivergentLanes)
+{
+   auto *b_entry = agx_apple9_block_create(&p);
+   auto *b_hdr = agx_apple9_block_create(&p);
+   auto *b_body = agx_apple9_block_create(&p);
+   auto *b_pop = agx_apple9_block_create(&p);
+   auto *b_break = agx_apple9_block_create(&p);
+   auto *b_after = agx_apple9_block_create(&p);
+
+   agx_apple9_block_begin(&p, b_entry);
+   uint32_t limit = agx_apple9_vir_emit_entry_reg(&p, 0);
+   uint32_t base = agx_apple9_vir_emit_entry_reg(&p, 1);
+   uint32_t zero = imm(0), one = imm(1);
+
+   agx_apple9_block_begin(&p, b_hdr);
+   uint32_t idx_phi = agx_apple9_vir_emit_phi_canonical(&p, b_hdr, 2);
+   uint32_t acc_phi = agx_apple9_vir_emit_phi_canonical(&p, b_hdr, 2);
+   uint32_t rem = isub(limit, idx_phi);
+   ASSERT_TRUE(agx_apple9_vir_emit_side_effect(&p, AGX_APPLE9_VIR_LOOP_MASK_UPDATE, &rem, 1, 0));
+   ASSERT_TRUE(a9_branch(&p, AGX_APPLE9_VIR_JMP_EXEC_NONE, b_pop));
+
+   agx_apple9_block_begin(&p, b_body);
+   uint32_t acc_next = iadd(iadd(acc_phi, base), idx_phi);
+   uint32_t idx_next = iadd(idx_phi, one);
+   ASSERT_TRUE(a9_branch(&p, AGX_APPLE9_VIR_JMP_EXEC_ANY, b_hdr));
+
+   agx_apple9_block_begin(&p, b_pop);
+   ASSERT_TRUE(agx_apple9_vir_emit_side_effect(&p, AGX_APPLE9_VIR_LOOP_MASK_POP, nullptr, 0, 0));
+   agx_apple9_block_begin(&p, b_break);
+   agx_apple9_block_begin(&p, b_after);
+   uint32_t e_acc = agx_apple9_vir_emit_phi_canonical(&p, b_after, 1);
+   uint32_t e_idx = agx_apple9_vir_emit_phi_canonical(&p, b_after, 1);
+   uint32_t final_out = iadd(e_acc, base);
+   ASSERT_TRUE(a9_test_add_abi_output(&p, e_acc, 6));
+   ASSERT_TRUE(a9_test_add_abi_output(&p, e_idx, 7));
+   ASSERT_TRUE(a9_test_add_abi_output(&p, final_out, 8));
+   ASSERT_TRUE(a9_test_add_abi_output(&p, e_idx, 9));
+   ASSERT_TRUE(a9_test_emit_abi_return(&p));
+
+   a9_test_cfg_init(&p, {b_entry, b_hdr, b_body, b_pop, b_break, b_after});
+   a9_test_cfg_edge(b_entry, b_hdr); a9_test_cfg_edge(b_hdr, b_body);
+   a9_test_cfg_edge(b_hdr, b_pop);   a9_test_cfg_edge(b_body, b_hdr);
+   a9_test_cfg_edge(b_pop, b_break); a9_test_cfg_edge(b_break, b_after);
+
+   auto *pi = agx_apple9_block_first_instr(b_hdr), *pa = agx_apple9_instr_next(pi);
+   pi->srcs[0] = a9_ssa(zero); pi->srcs[1] = a9_ssa(idx_next);
+   pa->srcs[0] = a9_ssa(base); pa->srcs[1] = a9_ssa(acc_next);
+   auto *ea = agx_apple9_block_first_instr(b_after), *ei = agx_apple9_instr_next(ea);
+   ea->srcs[0] = a9_ssa(acc_phi); ei->srcs[0] = a9_ssa(idx_phi);
+
+   auto opts = validated_opts();
+   opts.skip_schedule = true;
+   apple9_ra_assign_result res = {};
+   ASSERT_TRUE(apple9_ra_allocate_native(&p, &opts, &res)) << (res.error ?: "");
+
+   constexpr unsigned LANES = 8;
+   std::array<std::array<uint32_t, AGX_APPLE9_GPR_COUNT>, LANES> gpr = {};
+   uint32_t active = (1u << LANES) - 1u, saved = 0;
+   for (unsigned l = 0; l < LANES; ++l) {
+      gpr[l][0] = l;
+      gpr[l][1] = 1000u + l * 10u;
+   }
+   const agx_apple9_block *cur = p.blocks;
+   for (unsigned step = 0; cur && step < 256; ++step) {
+      const agx_apple9_block *next = cur->next;
+      bool done = false;
+      agx_apple9_foreach_instr_in_block(cur, ins) {
+         if (ins->op == AGX_APPLE9_VIR_LOOP_MASK_UPDATE) {
+            uint32_t keep = 0;
+            for (unsigned l = 0; l < LANES; ++l)
+               if (((active >> l) & 1u) && gpr[l][ins->srcs[0].value])
+                  keep |= (1u << l);
+            saved |= active & ~keep;
+            active = keep;
+         } else if (ins->op == AGX_APPLE9_VIR_JMP_EXEC_NONE) {
+            if (!active) { next = ins->u.cf.branch_target; break; }
+         } else if (ins->op == AGX_APPLE9_VIR_JMP_EXEC_ANY) {
+            if (active) { next = ins->u.cf.branch_target; break; }
+         } else if (ins->op == AGX_APPLE9_VIR_LOOP_MASK_POP) {
+            active |= saved; saved = 0;
+         } else if (ins->op == AGX_APPLE9_VIR_ABI_RETURN) {
+            done = true; break;
+         } else {
+            for (unsigned l = 0; l < LANES; ++l) {
+               if (!((active >> l) & 1u))
+                  continue;
+               if (ins->op == AGX_APPLE9_VIR_IMM) gpr[l][ins->dst.value] = ins->immediate;
+               else if (ins->op == AGX_APPLE9_VIR_IADD) gpr[l][ins->dst.value] = gpr[l][ins->srcs[0].value] + gpr[l][ins->srcs[1].value];
+               else if (ins->op == AGX_APPLE9_VIR_ISUB) gpr[l][ins->dst.value] = gpr[l][ins->srcs[0].value] - gpr[l][ins->srcs[1].value];
+               else if (ins->op == AGX_APPLE9_VIR_IOR)  gpr[l][ins->dst.value] = gpr[l][ins->srcs[0].value] | gpr[l][ins->srcs[1].value];
+               else if (ins->op == AGX_APPLE9_VIR_IXOR) gpr[l][ins->dst.value] = gpr[l][ins->srcs[0].value] ^ gpr[l][ins->srcs[1].value];
+               else FAIL() << "unexpected op " << ins->op;
+            }
+         }
+      }
+      if (done)
+         break;
+      cur = next;
+   }
+   EXPECT_EQ(active, (1u << LANES) - 1u);
+   for (unsigned l = 0; l < LANES; ++l) {
+      uint32_t bv = 1000u + l * 10u, exp = bv;
+      for (unsigned it = 0; it < l; ++it)
+         exp += bv + it;
+      EXPECT_EQ(gpr[l][8], exp + bv) << "lane " << l;
+      EXPECT_EQ(gpr[l][9], l) << "lane " << l;
+   }
+}
+
+TEST_F(Apple9RaTest, ScratchPrefixEntryRegsAndWide64AbiReturnSpills)
+{
+   /* 1. Entry regs in r1/r3 vacated safely across rotating phi cycle + spills. */
+   {
+      auto *be = agx_apple9_block_create(&p);
+      auto *bh = agx_apple9_block_create(&p);
+      auto *bb = agx_apple9_block_create(&p);
+      auto *bx = agx_apple9_block_create(&p);
+
+      agx_apple9_block_begin(&p, be);
+      uint32_t in1 = agx_apple9_vir_emit_entry_reg(&p, 1);
+      uint32_t in3 = agx_apple9_vir_emit_entry_reg(&p, 3);
+      constexpr unsigned N = 20;
+      uint32_t init[N], phi[N], nextv[N];
+      agx_apple9_vir_instr *pins[N];
+      for (unsigned i = 0; i < N; ++i)
+         init[i] = imm(1u + i); /* 1..20 -> after 3 iters 4..23, each fits in 5 bits */
+      agx_apple9_block_begin(&p, bh);
+      for (unsigned i = 0; i < N; ++i) {
+         phi[i] = agx_apple9_vir_emit_phi_canonical(&p, bh, 2);
+         pins[i] = agx_apple9_last_instr(&p);
+      }
+      agx_apple9_block_begin(&p, bb);
+      uint32_t one = imm(1);
+      for (unsigned i = 0; i < N; ++i)
+         nextv[i] = iadd(phi[(i + 1) % N], one);
+      agx_apple9_block_begin(&p, bx);
+      /* Bijective base-32 packing: 6 phis (30 bits) per word across r8..r11 + entry regs in r12. */
+      auto pack_range = [&](unsigned lo, unsigned hi) {
+         uint32_t acc = phi[lo];
+         for (unsigned i = lo + 1; i < hi; ++i) {
+            for (unsigned s = 0; s < 5; ++s)
+               acc = iadd(acc, acc);
+            acc = iadd(acc, phi[i]);
+         }
+         return acc;
+      };
+      uint32_t out0 = pack_range(0, 6);
+      uint32_t out1 = pack_range(6, 12);
+      uint32_t out2 = pack_range(12, 18);
+      uint32_t out3 = pack_range(18, 20);
+      uint32_t out4 = ixor(in1, iadd(in3, imm(1)));
+      ASSERT_TRUE(a9_test_add_abi_output(&p, out0, 8));
+      ASSERT_TRUE(a9_test_add_abi_output(&p, out1, 9));
+      ASSERT_TRUE(a9_test_add_abi_output(&p, out2, 10));
+      ASSERT_TRUE(a9_test_add_abi_output(&p, out3, 11));
+      ASSERT_TRUE(a9_test_add_abi_output(&p, out4, 12));
+      ASSERT_TRUE(a9_test_emit_abi_return(&p));
+
+      a9_test_cfg_init(&p, {be, bh, bb, bx});
+      a9_test_cfg_edge(be, bh); a9_test_cfg_edge(bh, bb);
+      a9_test_cfg_edge(bh, bx); a9_test_cfg_edge(bb, bh);
+      for (unsigned i = 0; i < N; ++i) {
+         pins[i]->srcs[0] = a9_ssa(init[i]);
+         pins[i]->srcs[1] = a9_ssa(nextv[i]);
+      }
+      auto opts = validated_opts();
+      opts.max_gprs = 16;
+      opts.reserved_gprs = 5;
+      apple9_ra_assign_result res = {};
+      ASSERT_TRUE(apple9_ra_allocate_native(&p, &opts, &res)) << (res.error ?: "");
+      EXPECT_TRUE(res.has_spills);
+
+      PhysVirSim sim;
+      sim.gpr[1] = 0x11110001u; sim.gpr[3] = 0x22220003u;
+      auto *pe = p.blocks, *ph = pe->next, *pbb = ph->next, *px = pbb->next;
+      sim.exec_block(pe);
+      for (unsigned it = 0; it < 3; ++it) { sim.exec_block(ph); sim.exec_block(pbb); }
+      sim.exec_block(ph); sim.exec_block(px);
+      auto exp_range = [&](unsigned lo, unsigned hi) {
+         uint32_t v = 0;
+         for (unsigned i = lo; i < hi; ++i)
+            v = (v << 5) | (1u + ((i + 3u) % N) + 3u);
+         return v;
+      };
+      EXPECT_EQ(sim.gpr[8], exp_range(0, 6));
+      EXPECT_EQ(sim.gpr[9], exp_range(6, 12));
+      EXPECT_EQ(sim.gpr[10], exp_range(12, 18));
+      EXPECT_EQ(sim.gpr[11], exp_range(18, 20));
+      EXPECT_EQ(sim.gpr[12], 0x11110001u ^ (0x22220003u + 1u));
+   }
+
+   /* 2. Wide 64-output VIR_ABI_RETURN with real Braun-Hack spill & reload. */
+   agx_apple9_vir_finish(&p);
+   agx_apple9_vir_init(&p);
+   auto *b0 = agx_apple9_block_create(&p);
+   agx_apple9_block_begin(&p, b0);
+   uint32_t in[32], out[64], ex[20];
+   for (unsigned i = 0; i < 32; ++i)
+      in[i] = agx_apple9_vir_emit_entry_reg(&p, AGX_APPLE9_ABI_REG_BASE + i);
+   for (unsigned i = 0; i < 64; ++i) {
+      uint32_t a = in[i & 31u], b = in[(i + (i < 32u ? 7u : 13u)) & 31u];
+      out[i] = i < 32u ? iadd(a, b) : ixor(a, b);
+   }
+   for (unsigned i = 0; i < 20; ++i)
+      ex[i] = ixor(out[i], out[63 - i]);
+   uint32_t acc = ex[0];
+   for (unsigned i = 1; i < 20; ++i)
+      acc = ixor(acc, ex[i]);
+   out[0] = acc;
+   for (unsigned i = 0; i < 64; ++i)
+      ASSERT_TRUE(a9_test_add_abi_output(&p, out[i], AGX_APPLE9_ABI_REG_BASE + i));
+   ASSERT_TRUE(a9_test_emit_abi_return(&p));
+   a9_test_cfg_init(&p, {b0});
+
+   auto opts = validated_opts();
+   opts.max_gprs = 72;
+   opts.skip_schedule = true;
+   apple9_ra_assign_result res = {};
+   ASSERT_TRUE(apple9_ra_allocate_native(&p, &opts, &res)) << (res.error ?: "");
+   EXPECT_TRUE(res.has_spills);
+
+   PhysVirSim sim;
+   uint32_t ein[32], eout[64];
+   for (unsigned i = 0; i < 32; ++i) {
+      ein[i] = 0x100000u + i * 0x1021u + i * i * 37u;
+      sim.gpr[AGX_APPLE9_ABI_REG_BASE + i] = ein[i];
+   }
+   sim.exec_block(p.blocks);
+   for (unsigned i = 0; i < 64; ++i) {
+      uint32_t a = ein[i & 31u], b = ein[(i + (i < 32u ? 7u : 13u)) & 31u];
+      eout[i] = i < 32u ? (a + b) : (a ^ b);
+   }
+   uint32_t eacc = 0;
+   for (unsigned i = 0; i < 20; ++i)
+      eacc ^= (eout[i] ^ eout[63 - i]);
+   eout[0] = eacc;
+   for (unsigned i = 0; i < 64; ++i)
+      EXPECT_EQ(sim.gpr[AGX_APPLE9_ABI_REG_BASE + i], eout[i]) << "i=" << i;
+   EXPECT_GT(verify_pack_all(&p), 0u);
+}
+
+TEST_F(Apple9RaTest, SpillTupleRematHoistRepairSsaAndCoalesce)
+{
+   struct ScopedSpillState {
+      apple9_ra_spill_state st;
+      ScopedSpillState() { apple9_ra_spill_state_init(&st); }
+      ~ScopedSpillState() { apple9_ra_spill_state_finish(&st); }
+   };
+
+   /* 1. Multi-word tuple spill + contiguous slot coloring. */
+   {
+      auto *b0 = agx_apple9_block_create(&p);
+      agx_apple9_block_begin(&p, b0);
+      uint32_t s[10];
+      for (unsigned i = 0; i < 10; ++i)
+         s[i] = get_sr(i);
+      uint32_t q0 = agx_apple9_vir_emit_collect(&p, &s[0], 4);
+      uint32_t q1 = agx_apple9_vir_emit_collect(&p, &s[4], 4);
+      uint32_t pr = agx_apple9_vir_emit_collect(&p, &s[8], 2);
+      uint32_t sp_p = a9_test_emit_split(&p, pr, 2);
+      uint32_t sp_1 = a9_test_emit_split(&p, q1, 4);
+      uint32_t sp_0 = a9_test_emit_split(&p, q0, 4);
+      agx_apple9_last_instr(&p)->dst.dead_mask = 1u << 1;
+      a9_test_set_output(&p, iadd(iadd(iadd(sp_p, sp_p + 1), iadd(sp_1, sp_1 + 3)),
+                                  iadd(sp_0, sp_0 + 2)));
+      a9_test_cfg_init(&p, {b0});
+
+      ScopedSpillState scoped;
+      auto &st = scoped.st;
+      auto opts = apple9_ra_spill_default_options();
+      opts.max_gprs = 10u + APPLE9_RA_SPILL_RESERVED_GPRS;
+      ASSERT_TRUE(apple9_ra_spill(&p, &st, &opts));
+      EXPECT_TRUE(st.has_spills);
+      apple9_ra_validate_error err = {};
+      EXPECT_TRUE(apple9_ra_validate_ssa(&p, &err)) << err.message;
+
+      std::vector<uint32_t> slot(p.value_count, UINT32_MAX);
+      unsigned fw = 0;
+      ASSERT_TRUE(apple9_ra_spill_coalesce_color_ex(&p, &st, slot.data(), &fw, nullptr));
+      bool saw_tuple = false;
+      for (unsigned v = 0; v < p.value_count; ++v) {
+         if (!apple9_ra_value_is_mem(&st, v))
+            continue;
+         unsigned w = apple9_ra_value_width(&st, v);
+         for (unsigned c = 1; c < w; ++c)
+            EXPECT_EQ(slot[v + c], slot[v] + c);
+         saw_tuple |= (w > 1);
+      }
+      EXPECT_TRUE(saw_tuple);
+   }
+
+   /* 2. Immutable uniform remat achieves 0 spills; mutable STORE_UNIFORM disables it. */
+   for (bool mut : {false, true}) {
+      agx_apple9_vir_finish(&p);
+      agx_apple9_vir_init(&p);
+      auto *b0 = agx_apple9_block_create(&p);
+      agx_apple9_block_begin(&p, b0);
+      if (mut) {
+         uint32_t w = imm(7);
+         ASSERT_TRUE(agx_apple9_vir_emit_side_effect(&p, AGX_APPLE9_VIR_STORE_UNIFORM, &w, 1, 0));
+      }
+      uint32_t ex[10];
+      for (unsigned i = 0; i < 10; ++i) {
+         uint32_t u = agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_IOR_UNIFORM, nullptr, 0, i);
+         ex[i] = iadd(u, imm(i + 1));
+      }
+      uint32_t acc = ex[9];
+      for (int i = 8; i >= 0; --i)
+         acc = iadd(acc, ex[i]);
+      a9_test_set_output(&p, acc);
+      a9_test_cfg_init(&p, {b0});
+
+      ScopedSpillState scoped;
+      auto &st = scoped.st;
+      auto opts = apple9_ra_spill_default_options();
+      opts.max_gprs = mut ? (5u + APPLE9_RA_SPILL_RESERVED_GPRS) : 8u;
+      opts.remat_only = !mut;
+      opts.reserved_gprs = 0;
+      ASSERT_TRUE(apple9_ra_spill(&p, &st, &opts));
+      EXPECT_EQ(st.uniform_remat_used, !mut);
+      EXPECT_EQ(st.has_spills, mut);
+   }
+
+   /* 3. Loop-invariant spill hoisting moves stores from loop into preheader. */
+   auto run_hoist = [&](bool enable) {
+      agx_apple9_vir_finish(&p);
+      agx_apple9_vir_init(&p);
+      auto *pre = agx_apple9_block_create(&p);
+      auto *hdr = agx_apple9_block_create(&p);
+      auto *bdy = agx_apple9_block_create(&p);
+      auto *ext = agx_apple9_block_create(&p);
+      agx_apple9_block_begin(&p, pre);
+      uint32_t inv[4];
+      for (unsigned i = 0; i < 4; ++i) inv[i] = get_sr(i);
+      uint32_t ia = get_sr(10);
+      agx_apple9_block_begin(&p, hdr);
+      uint32_t ap = agx_apple9_vir_emit_phi_canonical(&p, hdr, 2);
+      auto *phi = agx_apple9_last_instr(&p);
+      agx_apple9_block_begin(&p, bdy);
+      uint32_t loc[5], na = ap;
+      for (unsigned i = 0; i < 5; ++i) { loc[i] = get_sr(20 + i); na = iadd(na, loc[i]); }
+      for (unsigned i = 0; i < 4; ++i) na = iadd(na, inv[i]);
+      agx_apple9_block_begin(&p, ext);
+      uint32_t out = ap;
+      for (unsigned i = 0; i < 4; ++i) out = iadd(out, inv[i]);
+      a9_test_set_output(&p, out);
+      a9_test_cfg_init(&p, {pre, hdr, bdy, ext});
+      a9_test_cfg_edge(pre, hdr); a9_test_cfg_edge(hdr, bdy);
+      a9_test_cfg_edge(hdr, ext); a9_test_cfg_edge(bdy, hdr);
+      phi->srcs[0] = a9_ssa(ia); phi->srcs[1] = a9_ssa(na);
+
+      ScopedSpillState scoped;
+      auto &st = scoped.st;
+      auto opts = apple9_ra_spill_default_options();
+      opts.max_gprs = 5u + APPLE9_RA_SPILL_RESERVED_GPRS;
+      opts.hoist_loop_invariant = enable;
+      EXPECT_TRUE(apple9_ra_spill(&p, &st, &opts));
+      auto cnt = [&](agx_apple9_block *blk) {
+         unsigned n = 0;
+         agx_apple9_foreach_instr_in_block(blk, I)
+            n += (I->op == AGX_APPLE9_VIR_MOV && apple9_ra_value_is_mem(&st, I->dst.value) &&
+                  !apple9_ra_value_is_mem(&st, I->srcs[0].value));
+         return n;
+      };
+      return std::pair<unsigned, unsigned>{cnt(pre), cnt(hdr) + cnt(bdy)};
+   };
+   auto no_h = run_hoist(false), yes_h = run_hoist(true);
+   EXPECT_LT(yes_h.second, no_h.second);
+   EXPECT_GT(yes_h.first, no_h.first);
+
+   /* 4. Braun SSA repair over diamond, loop, and 16-pred sideband PHI. */
+   {
+      agx_apple9_vir_finish(&p);
+      agx_apple9_vir_init(&p);
+      agx_apple9_block *tr[31];
+      for (unsigned i = 0; i < 31; ++i) tr[i] = agx_apple9_block_create(&p);
+      auto *mg = agx_apple9_block_create(&p);
+      agx_apple9_block_begin(&p, tr[0]);
+      uint32_t x = imm(0);
+      for (unsigned i = 1; i < 15; ++i) agx_apple9_block_begin(&p, tr[i]);
+      for (unsigned k = 0; k < 16; ++k) {
+         agx_apple9_block_begin(&p, tr[15 + k]);
+         if (k == 0 || k == 13) {
+            ASSERT_TRUE(agx_apple9_vir_emit_side_effect(&p, AGX_APPLE9_VIR_IMM, nullptr, 0, 100 + k));
+            agx_apple9_last_instr(&p)->dst = a9_dst_ssa(x, 1);
+         }
+      }
+      agx_apple9_block_begin(&p, mg);
+      a9_test_set_output(&p, iadd(x, x));
+      std::vector<agx_apple9_block *> all(tr, tr + 31);
+      all.push_back(mg);
+      for (unsigned i = 0; i < all.size(); ++i) {
+         all[i]->cfg_active = true;
+         all[i]->cfg_index = i;
+      }
+      p.num_cfg_blocks = all.size();
+      for (unsigned i = 0; i < 15; ++i) {
+         a9_test_cfg_edge(tr[i], tr[2 * i + 1]);
+         a9_test_cfg_edge(tr[i], tr[2 * i + 2]);
+      }
+      for (unsigned i = 15; i < 31; ++i)
+         a9_test_cfg_edge(tr[i], mg);
+      ASSERT_TRUE(apple9_ra_repair_ssa(&p, nullptr, false));
+      apple9_ra_validate_error err = {};
+      EXPECT_TRUE(apple9_ra_validate_ssa(&p, &err)) << err.message;
+      auto *phi = agx_apple9_block_first_instr(mg);
+      ASSERT_EQ(phi->op, AGX_APPLE9_VIR_PHI);
+      EXPECT_EQ(agx_apple9_vir_nr_srcs(phi), 16u);
+      EXPECT_NE(phi->ext_srcs, nullptr);
+   }
+
+   /* 5. Disjoint spill slots coalesce to 1 word; returning atomic reserves 16B (4 words). */
+   for (bool returning_atomic : {false, true}) {
+      agx_apple9_vir_finish(&p);
+      agx_apple9_vir_init(&p);
+      auto *b0 = agx_apple9_block_create(&p);
+      agx_apple9_block_begin(&p, b0);
+      uint32_t x = imm(7), one = imm(1), res_a = AGX_APPLE9_VREG_INVALID;
+      ASSERT_TRUE(agx_apple9_vir_emit_device_atomic(
+         &p, 0, x, &one, 1, AGX_APPLE9_ATOMIC_ADD, !returning_atomic, &res_a));
+      EXPECT_EQ(apple9_ra_spill_base_words(&p), returning_atomic ? 4u : 0u);
+
+      ScopedSpillState scoped;
+      auto &st = scoped.st;
+      uint32_t acc = x;
+      for (unsigned i = 0; i < 4; ++i) {
+         uint32_t m = a9_test_emit_mov(&p, acc);
+         ASSERT_TRUE(apple9_ra_spill_state_ensure(&st, p.value_count));
+         BITSET_SET(st.is_mem, m);
+         acc = iadd(a9_test_emit_mov(&p, m), x);
+      }
+      a9_test_set_output(&p, acc);
+      a9_test_cfg_init(&p, {b0});
+      std::vector<uint32_t> slot(p.value_count, UINT32_MAX);
+      unsigned fw = 0;
+      ASSERT_TRUE(apple9_ra_spill_coalesce_color_ex(&p, &st, slot.data(), &fw, nullptr));
+      EXPECT_EQ(fw, returning_atomic ? 5u : 1u);
+      EXPECT_EQ(apple9_ra_spill_scratch_bytes(&p, fw), returning_atomic ? 32u : 16u);
+   }
+}
+
+TEST_F(Apple9RaTest, WaveR9ScoreboardSlotScanEvictionAndLegalizer)
+{
+   const char *reason = nullptr;
+
+   /* 1. Ascending 1..6 for PUB_MOV vs descending 6..1 for non-pub + exact self-slot eviction wait. */
+   {
+      auto *b0 = agx_apple9_block_create(&p);
+      agx_apple9_block_begin(&p, b0);
+      auto pub = a9_mk(AGX_APPLE9_VIR_PUB_MOV, a9_dst_pub(0, 1), {a9_gpr(0)}, 0, 0,
+                       AGX_APPLE9_SCOREBOARD_SLOT_AUTO);
+      auto *pub_ins = agx_apple9_vir_append_to_block(&p, b0, &pub);
+      std::vector<agx_apple9_vir_instr *> atomics;
+      for (unsigned k = 0; k < 7; ++k) {
+         auto at = a9_mk(AGX_APPLE9_VIR_DEVICE_ATOMIC, a9_dst_gpr(4 + k, 1),
+                         {a9_gpr(0), a9_gpr(1)}, k, 0, AGX_APPLE9_SCOREBOARD_SLOT_AUTO);
+         at.u.mem.bits = 32; at.u.mem.components = 1;
+         at.u.mem.atomic_op = AGX_APPLE9_ATOMIC_ADD;
+         atomics.push_back(agx_apple9_vir_append_to_block(&p, b0, &at));
+      }
+      for (unsigned k = 0; k < 7; ++k) {
+         auto u = a9_mk(AGX_APPLE9_VIR_IADD, a9_dst_gpr(20 + k, 1), {a9_gpr(4 + k), a9_gpr(0)});
+         agx_apple9_vir_append_to_block(&p, b0, &u);
+      }
+      ASSERT_TRUE(agx_apple9_schedule_physical(&p, &reason)) << (reason ?: "");
+      EXPECT_EQ(pub_ins->producer_scoreboard_slot, AGX_APPLE9_SCOREBOARD_SLOT_1);
+      EXPECT_EQ(atomics[0]->producer_scoreboard_slot, AGX_APPLE9_SCOREBOARD_SLOT_6);
+      EXPECT_EQ(atomics[1]->producer_scoreboard_slot, AGX_APPLE9_SCOREBOARD_SLOT_5);
+      uint8_t pending_slots = agx_apple9_slot_mask(pub_ins->producer_scoreboard_slot);
+      unsigned evict_count = 0;
+      for (auto *a : atomics) {
+         uint8_t bit = agx_apple9_slot_mask(a->producer_scoreboard_slot);
+         if (pending_slots & bit) {
+            /* Reusing an already-pending slot MUST wait on that exact slot bit alone. */
+            EXPECT_EQ(a->wait_mask, bit);
+            ++evict_count;
+         } else {
+            EXPECT_EQ(a->wait_mask, 0u);
+         }
+         pending_slots |= bit;
+      }
+      EXPECT_GE(evict_count, 2u);
+      EXPECT_GT(verify_pack_all(&p), 0u);
+   }
+
+   /* 2. agx_apple9_legalize_waits(): coalesce WAIT+IMM, keep promoted FADD inline,
+    *    split multi-slot INDEX (FMIN, TEX_14B) & NONE (HALT) into 2B WAITs. */
+   {
+      agx_apple9_vir_finish(&p);
+      agx_apple9_vir_init(&p);
+      auto *b0 = agx_apple9_block_create(&p);
+      agx_apple9_block_begin(&p, b0);
+      auto add_i = [&](const agx_apple9_vir_instr &ins) {
+         ASSERT_NE(agx_apple9_vir_append_to_block(&p, b0, &ins), nullptr);
+      };
+      ASSERT_TRUE(agx_apple9_vir_emit_side_effect(&p, AGX_APPLE9_VIR_WAIT, nullptr, 0, 0x01));
+      add_i(a9_mk(AGX_APPLE9_VIR_IMM, a9_dst_gpr(2, 1), {}, 0, 0x04));
+      add_i(a9_mk(AGX_APPLE9_VIR_FADD, a9_dst_gpr(3, 1), {a9_gpr(2), a9_gpr(2)}, 0, 0x09));
+      add_i(a9_mk(AGX_APPLE9_VIR_FMIN, a9_dst_gpr(4, 1), {a9_gpr(2), a9_gpr(3)}, 0, 0x06));
+      add_i(a9_mk(AGX_APPLE9_VIR_TEXTURE_SAMPLE, a9_dst_gpr(8, 4), {a9_pub(0), a9_pub(1)}, 0, 0x12, 2));
+      add_i(a9_mk(AGX_APPLE9_VIR_HALT, a9_dst_none(), {}, 0, 0x20));
+
+      ASSERT_TRUE(agx_apple9_legalize_waits(&p, &reason)) << (reason ?: "");
+      const struct {
+         enum agx_apple9_vir_opcode op;
+         uint8_t wait_mask;
+         uint32_t wait_imm;
+      } expected[] = {
+         {AGX_APPLE9_VIR_WAIT, 0x00, 0x05},
+         {AGX_APPLE9_VIR_IMM, 0x00, 0},
+         {AGX_APPLE9_VIR_FADD, 0x09, 0},
+         {AGX_APPLE9_VIR_WAIT, 0x00, 0x06},
+         {AGX_APPLE9_VIR_FMIN, 0x00, 0},
+         {AGX_APPLE9_VIR_WAIT, 0x00, 0x12},
+         {AGX_APPLE9_VIR_TEXTURE_SAMPLE, 0x00, 0},
+         {AGX_APPLE9_VIR_WAIT, 0x00, 0x20},
+         {AGX_APPLE9_VIR_HALT, 0x00, 0},
+      };
+      ASSERT_EQ(p.instruction_count, sizeof(expected) / sizeof(expected[0]));
+      for (unsigned i = 0; i < p.instruction_count; ++i) {
+         const auto *ins = a9_test_instr(&p, i);
+         EXPECT_EQ(ins->op, expected[i].op) << "i=" << i;
+         EXPECT_EQ(ins->wait_mask, expected[i].wait_mask) << "i=" << i;
+         if (expected[i].op == AGX_APPLE9_VIR_WAIT) {
+            EXPECT_EQ(ins->immediate, expected[i].wait_imm) << "i=" << i;
+         }
+      }
+      EXPECT_GT(verify_pack_all(&p), 0u);
+   }
+
+   /* 3. Unconsumed SPILL_STORE -> 2B WAIT; coalesced self-copy -> 2B WAIT on exact producer slot. */
+   {
+      agx_apple9_vir_finish(&p);
+      agx_apple9_vir_init(&p);
+      auto *b0 = agx_apple9_block_create(&p);
+      agx_apple9_block_begin(&p, b0);
+      auto st = a9_mk(AGX_APPLE9_VIR_SPILL_STORE, a9_dst_none(), {a9_gpr(0)}, 0, 0,
+                      AGX_APPLE9_SCOREBOARD_SLOT_AUTO);
+      ASSERT_NE(agx_apple9_vir_append_to_block(&p, b0, &st), nullptr);
+      ASSERT_TRUE(agx_apple9_vir_emit_side_effect(&p, AGX_APPLE9_VIR_WAIT, nullptr, 0, 0x04));
+      p.scratch_size = 16;
+      ASSERT_TRUE(agx_apple9_schedule_physical(&p, &reason)) << (reason ?: "");
+      unsigned slot = a9_test_instr(&p, 0)->producer_scoreboard_slot;
+      EXPECT_EQ(slot, AGX_APPLE9_SCOREBOARD_SLOT_1);
+      unsigned wmask = 0;
+      agx_apple9_foreach_instr_global(&p, _b, ins)
+         if (ins->op == AGX_APPLE9_VIR_WAIT) wmask |= ins->immediate;
+      EXPECT_EQ(wmask & (0x04u | agx_apple9_slot_mask(slot)), 0x04u | agx_apple9_slot_mask(slot));
+
+      agx_apple9_vir_finish(&p);
+      agx_apple9_vir_init(&p);
+      b0 = agx_apple9_block_create(&p);
+      agx_apple9_block_begin(&p, b0);
+      auto sr = a9_mk(AGX_APPLE9_VIR_GET_SR, a9_dst_gpr(8, 1), {}, 0x109c, 0,
+                      AGX_APPLE9_SCOREBOARD_SLOT_AUTO);
+      ASSERT_NE(agx_apple9_vir_append_to_block(&p, b0, &sr), nullptr);
+      for (bool handoff : {true, false}) {
+         auto sc = a9_mk(AGX_APPLE9_VIR_IOR, a9_dst_gpr(8, 1), {a9_gpr(8), a9_gpr(8)});
+         sc.publication_handoff = handoff;
+         ASSERT_NE(agx_apple9_vir_append_to_block(&p, b0, &sc), nullptr);
+      }
+      ASSERT_TRUE(agx_apple9_schedule_physical(&p, &reason)) << (reason ?: "");
+      ASSERT_EQ(p.instruction_count, 2u);
+      unsigned sr_slot = a9_test_instr(&p, 0)->producer_scoreboard_slot;
+      ASSERT_NE(sr_slot, 0u);
+      EXPECT_EQ(a9_test_instr(&p, 1)->op, AGX_APPLE9_VIR_WAIT);
+      EXPECT_EQ(a9_test_instr(&p, 1)->immediate, agx_apple9_slot_mask(sr_slot));
+      EXPECT_TRUE(a9_test_instr(&p, 1)->publication_handoff);
+   }
+}
+
+TEST_F(Apple9RaTest, IandnSafetyAtomicInlineWaitCfgFenceAndAcquireBarrier)
+{
+   const char *reason = nullptr;
+
+   /* 1. IANDN with two simultaneously pending producers on distinct slots:
+    *    (a) src[0]=imm, src[1]=ld while unrelated atomic p0 is pending -> never commutes, waits only on ld_slot.
+    *    (b) src[0]=p0, src[1]=ld (both pending on distinct slots) -> preserves order and waits on both slots. */
+   for (bool both_pending : {false, true}) {
+      agx_apple9_vir_finish(&p);
+      agx_apple9_vir_init(&p);
+      auto *b0 = agx_apple9_block_create(&p);
+      agx_apple9_block_begin(&p, b0);
+      uint32_t a = imm(0x0f0f), idx = imm(0), one = imm(1), p0 = AGX_APPLE9_VREG_INVALID;
+      ASSERT_TRUE(agx_apple9_vir_emit_device_atomic(
+         &p, 1, idx, &one, 1, AGX_APPLE9_ATOMIC_ADD, false, &p0));
+      uint32_t ld = dev_load(0, idx);
+      uint32_t iandn_v = a9_alu2(&p, AGX_APPLE9_VIR_IANDN, both_pending ? p0 : a, ld, 0);
+      uint32_t out = both_pending ? iandn_v : iadd(iandn_v, p0);
+      a9_test_set_output(&p, out);
+      a9_test_cfg_init(&p, {b0});
+      auto opts = validated_opts();
+      apple9_ra_assign_result res = {};
+      ASSERT_TRUE(apple9_ra_allocate_native(&p, &opts, &res)) << (res.error ?: "");
+      unsigned p0_reg = UINT_MAX, p0_slot = 0, ld_reg = UINT_MAX, ld_slot = 0;
+      uint8_t pending = 0, imm_prev_wait = 0;
+      bool saw_iandn = false;
+      agx_apple9_foreach_instr_global(&p, _b, ins) {
+         if (ins->op == AGX_APPLE9_VIR_IANDN) {
+            saw_iandn = true;
+            ASSERT_NE(p0_slot, 0u);
+            ASSERT_NE(ld_slot, 0u);
+            EXPECT_NE(p0_slot, ld_slot);
+            uint8_t p0_bit = agx_apple9_slot_mask(p0_slot);
+            uint8_t ld_bit = agx_apple9_slot_mask(ld_slot);
+            EXPECT_EQ(ins->srcs[1].value, ld_reg);
+            if (both_pending) {
+               /* Both producers must still be live/pending at IANDN (or retired solely
+                * by the immediately preceding standalone WAIT emitted for IANDN). */
+               EXPECT_EQ(ins->srcs[0].value, p0_reg);
+               uint8_t both = p0_bit | ld_bit;
+               EXPECT_EQ((pending | imm_prev_wait) & both, both);
+               EXPECT_EQ((imm_prev_wait | ins->wait_mask) & both, both);
+            } else {
+               /* Both producers are still pending at IANDN; IANDN waits inline strictly
+                * on ld_slot (src[1]) while leaving unrelated p0_slot pending for IADD. */
+               EXPECT_NE(ins->srcs[0].value, ld_reg);
+               EXPECT_EQ(imm_prev_wait, 0u);
+               EXPECT_EQ(pending & (p0_bit | ld_bit), p0_bit | ld_bit);
+               EXPECT_EQ(ins->wait_mask, ld_bit);
+            }
+            pending &= ~ins->wait_mask;
+            imm_prev_wait = 0;
+            continue;
+         }
+         if (ins->op == AGX_APPLE9_VIR_WAIT) {
+            uint8_t w = ins->immediate & 0x3fu;
+            /* Only count a WAIT immediately before IANDN (after both producers issued). */
+            imm_prev_wait = (!saw_iandn && p0_slot && ld_slot) ? (imm_prev_wait | w) : 0;
+            pending &= ~w;
+            continue;
+         }
+         imm_prev_wait = 0;
+         pending &= ~ins->wait_mask;
+         if (ins->op == AGX_APPLE9_VIR_DEVICE_ATOMIC) {
+            p0_reg = ins->dst.value;
+            p0_slot = ins->producer_scoreboard_slot;
+            pending |= agx_apple9_slot_mask(p0_slot);
+         } else if (ins->op == AGX_APPLE9_VIR_DEVICE_LOAD) {
+            ld_reg = ins->dst.value;
+            ld_slot = ins->producer_scoreboard_slot;
+            pending |= agx_apple9_slot_mask(ld_slot);
+         }
+      }
+      EXPECT_TRUE(saw_iandn);
+      EXPECT_GT(verify_pack_all(&p), 0u);
+   }
+
+   /* 2. DEVICE_ATOMIC folds pending load wait inline into DEP_MASK_12_17 (0 WAIT). */
+   {
+      agx_apple9_vir_finish(&p);
+      agx_apple9_vir_init(&p);
+      auto *b0 = agx_apple9_block_create(&p);
+      agx_apple9_block_begin(&p, b0);
+      uint32_t idx = imm(0), val = dev_load(0, idx), res_v = AGX_APPLE9_VREG_INVALID;
+      ASSERT_TRUE(agx_apple9_vir_emit_device_atomic(
+         &p, 1, idx, &val, 1, AGX_APPLE9_ATOMIC_ADD, false, &res_v));
+      ASSERT_TRUE(agx_apple9_vir_emit_device_store(&p, 2, idx, &res_v, 1, 32));
+      a9_test_cfg_init(&p, {b0});
+      ASSERT_TRUE(agx_apple9_allocate_shared(&p, &reason)) << (reason ?: "");
+      unsigned ld_slot = 0, at_wait = 0, waits = 0;
+      agx_apple9_foreach_instr_global(&p, _b, ins) {
+         waits += (ins->op == AGX_APPLE9_VIR_WAIT);
+         if (ins->op == AGX_APPLE9_VIR_DEVICE_LOAD) ld_slot = ins->producer_scoreboard_slot;
+         if (ins->op == AGX_APPLE9_VIR_DEVICE_ATOMIC) at_wait = ins->wait_mask;
+      }
+      EXPECT_EQ(waits, 0u);
+      EXPECT_EQ(at_wait, agx_apple9_slot_mask(ld_slot));
+      EXPECT_GT(verify_pack_all(&p), 0u);
+   }
+
+   /* 3. CFG image fence fixpoint across conditional branch + reused load wait. */
+   {
+      agx_apple9_vir_finish(&p);
+      agx_apple9_vir_init(&p);
+      auto *b0 = agx_apple9_block_create(&p), *b1 = agx_apple9_block_create(&p);
+      auto *b2 = agx_apple9_block_create(&p), *b3 = agx_apple9_block_create(&p);
+      agx_apple9_block_begin(&p, b0);
+      uint32_t gid = get_sr(0xa0), zero = imm(0);
+      uint32_t xy[2] = {gid, zero}, rgba[4] = {gid, zero, zero, zero};
+      ASSERT_TRUE(agx_apple9_vir_emit_image_store_ex(&p, xy, rgba, zero, 0, 32, false));
+      ASSERT_TRUE(a9_branch(&p, AGX_APPLE9_VIR_JMP_EXEC_NONE, b2));
+      agx_apple9_block_begin(&p, b1);
+      ASSERT_TRUE(agx_apple9_vir_emit_side_effect(
+         &p, AGX_APPLE9_VIR_DEVICE_FENCE, nullptr, 0, AGX_APPLE9_FENCE_IMAGE_WRITE));
+      agx_apple9_block_begin(&p, b2);
+      agx_apple9_block_begin(&p, b3);
+      uint32_t vals[6];
+      for (unsigned k = 0; k < 5; ++k)
+         ASSERT_TRUE(agx_apple9_vir_emit_device_atomic(
+            &p, k + 1, gid, &zero, 1, AGX_APPLE9_ATOMIC_ADD, false, &vals[k]));
+      vals[5] = dev_load(6, gid);
+      ASSERT_TRUE(agx_apple9_vir_emit_side_effect(
+         &p, AGX_APPLE9_VIR_DEVICE_FENCE, nullptr, 0, AGX_APPLE9_FENCE_IMAGE_WRITE));
+      uint32_t acc = vals[0];
+      for (unsigned k = 1; k < 6; ++k) acc = iadd(acc, vals[k]);
+      ASSERT_TRUE(agx_apple9_vir_emit_device_store(&p, 0, gid, &acc, 1, 32));
+      a9_test_cfg_init(&p, {b0, b1, b2, b3});
+      a9_test_cfg_edge(b0, b1); a9_test_cfg_edge(b0, b2);
+      a9_test_cfg_edge(b1, b3); a9_test_cfg_edge(b2, b3);
+
+      ASSERT_TRUE(agx_apple9_allocate_shared(&p, &reason)) << (reason ?: "");
+      unsigned img_slot = 0, fences = 0;
+      agx_apple9_foreach_instr_global(&p, _b, ins) {
+         if (ins->op == AGX_APPLE9_VIR_IMAGE_STORE)
+            img_slot = ins->producer_scoreboard_slot;
+         if (ins->op == AGX_APPLE9_VIR_DEVICE_FENCE &&
+             ins->immediate == AGX_APPLE9_FENCE_IMAGE_WRITE) {
+            ++fences;
+            EXPECT_NE(ins->wait_mask & agx_apple9_slot_mask(img_slot), 0u);
+         }
+      }
+      EXPECT_EQ(fences, 2u);
+      EXPECT_GT(verify_pack_all(&p), 0u);
+   }
+
+   /* 4. Cross-domain acquire barrier orders DEVICE_LOAD <-> SHARED_LOAD. */
+   for (unsigned dir = 0; dir < 2; ++dir) {
+      agx_apple9_vir_finish(&p);
+      agx_apple9_vir_init(&p);
+      auto *b0 = agx_apple9_block_create(&p);
+      agx_apple9_block_begin(&p, b0);
+      uint32_t gid = get_sr(0xa0);
+      uint32_t first = dir == 0 ? dev_load(1, gid)
+                                : a9_emit_local_load(&p, false, gid, 0, 1, 32);
+      ASSERT_TRUE(agx_apple9_vir_emit_side_effect(
+         &p, AGX_APPLE9_VIR_DEVICE_FENCE, nullptr, 0, AGX_APPLE9_FENCE_COMPILER_BARRIER));
+      uint32_t second = dir == 0 ? a9_emit_local_load(&p, false, gid, 0, 1, 32)
+                                 : dev_load(1, gid);
+      uint32_t sum = iadd(first, second);
+      ASSERT_TRUE(agx_apple9_vir_emit_device_store(&p, 0, gid, &sum, 1, 32));
+      a9_test_cfg_init(&p, {b0});
+      ASSERT_TRUE(agx_apple9_allocate_shared(&p, &reason)) << (reason ?: "");
+
+      auto op1 = dir == 0 ? AGX_APPLE9_VIR_DEVICE_LOAD : AGX_APPLE9_VIR_SHARED_LOAD;
+      auto op2 = dir == 0 ? AGX_APPLE9_VIR_SHARED_LOAD : AGX_APPLE9_VIR_DEVICE_LOAD;
+      unsigned slot1 = 0;
+      bool waited = false, seen2 = false;
+      agx_apple9_foreach_instr_global(&p, _b, ins) {
+         if (ins->op == op1 && !slot1)
+            slot1 = ins->producer_scoreboard_slot;
+         if (slot1 && !seen2) {
+            if (ins->op == AGX_APPLE9_VIR_WAIT && (ins->immediate & agx_apple9_slot_mask(slot1)))
+               waited = true;
+            if (ins->op == op2) {
+               if (ins->wait_mask & agx_apple9_slot_mask(slot1))
+                  waited = true;
+               seen2 = true;
+            }
+         }
+      }
+      EXPECT_TRUE(seen2 && waited) << "dir=" << dir;
+      EXPECT_GT(verify_pack_all(&p), 0u);
+   }
+}
