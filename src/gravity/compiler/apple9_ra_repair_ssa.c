@@ -231,8 +231,13 @@ resolve_read(struct repair_ctx *ctx, struct agx_apple9_block *block,
          emit_repair_phi(ctx, block, orig_var, &val);
       if (!phi)
          return orig_var;
-      struct incomplete_phi inc = {.phi = phi, .orig_var = orig_var};
-      util_dynarray_append(&rb->incomplete_phis, inc);
+      struct incomplete_phi *slot =
+         util_dynarray_grow(&rb->incomplete_phis, struct incomplete_phi, 1);
+      if (unlikely(!slot)) {
+         ctx->failed = true;
+         return orig_var;
+      }
+      *slot = (struct incomplete_phi){.phi = phi, .orig_var = orig_var};
    } else if (nr_preds == 1) {
       val = resolve_read(ctx, block->cfg_preds[0], orig_var);
    } else {
@@ -304,14 +309,14 @@ struct trivial_phi_use {
    struct trivial_phi_use *next;
 };
 
-static void
+static bool
 apple9_opt_trivial_phi(struct agx_apple9_vir_program *program,
                        struct agx_apple9_block **cfg_blocks,
                        unsigned num_blocks)
 {
    unsigned alloc = program->value_count;
    if (!alloc)
-      return;
+      return true;
 
    unsigned nr_uses = 0;
    for (unsigned bi = 0; bi < num_blocks; ++bi) {
@@ -332,7 +337,7 @@ apple9_opt_trivial_phi(struct agx_apple9_vir_program *program,
       free(uses);
       free(candidate);
       free(removed);
-      return;
+      return false;
    }
 
    nr_uses = 0;
@@ -365,8 +370,13 @@ apple9_opt_trivial_phi(struct agx_apple9_vir_program *program,
       for (struct agx_apple9_vir_instr *phi = agx_apple9_block_last_instr(cfg_blocks[bi]);
            phi; phi = agx_apple9_instr_prev(phi)) {
          if (phi->op == AGX_APPLE9_VIR_PHI && phi->dest < alloc &&
-             BITSET_TEST(candidate, phi->dest))
-            util_dynarray_append(&worklist, phi);
+             BITSET_TEST(candidate, phi->dest)) {
+            struct agx_apple9_vir_instr **slot =
+               util_dynarray_grow(&worklist, struct agx_apple9_vir_instr *, 1);
+            if (unlikely(!slot))
+               goto oom;
+            *slot = phi;
+         }
       }
    }
 
@@ -401,8 +411,12 @@ apple9_opt_trivial_phi(struct agx_apple9_vir_program *program,
       if (!all_same)
          continue;
 
+      struct agx_apple9_vir_instr **rm_slot =
+         util_dynarray_grow(&to_remove, struct agx_apple9_vir_instr *, 1);
+      if (unlikely(!rm_slot))
+         goto oom;
+      *rm_slot = phi;
       BITSET_SET(removed, dest);
-      util_dynarray_append(&to_remove, phi);
 
       if (same == AGX_APPLE9_VREG_INVALID)
          continue;
@@ -428,8 +442,13 @@ apple9_opt_trivial_phi(struct agx_apple9_vir_program *program,
 
          if (u->I->op == AGX_APPLE9_VIR_PHI && u->I->dest < alloc &&
              BITSET_TEST(candidate, u->I->dest) &&
-             !BITSET_TEST(removed, u->I->dest))
-            util_dynarray_append(&worklist, u->I);
+             !BITSET_TEST(removed, u->I->dest)) {
+            struct agx_apple9_vir_instr **wl_slot =
+               util_dynarray_grow(&worklist, struct agx_apple9_vir_instr *, 1);
+            if (unlikely(!wl_slot))
+               goto oom;
+            *wl_slot = u->I;
+         }
       }
 
       if (last) {
@@ -450,6 +469,16 @@ apple9_opt_trivial_phi(struct agx_apple9_vir_program *program,
    free(candidate);
    free(uses);
    free(pool);
+   return true;
+
+oom:
+   util_dynarray_fini(&to_remove);
+   util_dynarray_fini(&worklist);
+   free(removed);
+   free(candidate);
+   free(uses);
+   free(pool);
+   return false;
 }
 
 /* -------------------------------------------------------------------------
@@ -725,6 +754,8 @@ apple9_ra_repair_ssa(struct agx_apple9_vir_program *program,
       return false;
 
    void *memctx = ralloc_context(NULL);
+   if (!memctx)
+      return false;
    struct agx_apple9_block **cfg_blocks =
       rzalloc_array(memctx, struct agx_apple9_block *, num_blocks);
    struct repair_block *blocks =
@@ -801,6 +832,10 @@ apple9_ra_repair_ssa(struct agx_apple9_vir_program *program,
    BITSET_WORD *redefined = rzalloc_array(memctx, BITSET_WORD, BITSET_WORDS(MAX2(n, 1u)));
    BITSET_WORD *predef_inputs =
       rzalloc_array(memctx, BITSET_WORD, BITSET_WORDS(MAX2(n, 1u)));
+   if (!defined || !redefined || !predef_inputs) {
+      ralloc_free(memctx);
+      return false;
+   }
 
    /* Entry vir_inputs have fixed_phys != INVALID and are not defined by
     * VIR_ENTRY_REG. Mark them pre-defined so any subsequent reload is detected
@@ -808,6 +843,10 @@ apple9_ra_repair_ssa(struct agx_apple9_vir_program *program,
    if (program->fixed_phys) {
       BITSET_WORD *entry_reg_defs =
          rzalloc_array(memctx, BITSET_WORD, BITSET_WORDS(MAX2(n, 1u)));
+      if (!entry_reg_defs) {
+         ralloc_free(memctx);
+         return false;
+      }
       for (unsigned bi = 0; bi < num_blocks; ++bi) {
          for (struct agx_apple9_vir_instr *I = agx_apple9_block_first_instr(cfg_blocks[bi]);
               I; I = agx_apple9_instr_next(I)) {
@@ -1129,8 +1168,8 @@ apple9_ra_repair_ssa(struct agx_apple9_vir_program *program,
       return false;
    }
 
-   apple9_opt_trivial_phi(program, cfg_blocks, num_blocks);
-   bool ok = apple9_reindex_ssa(program, state, rctx.homes, rctx.homes_cap);
+   bool ok = apple9_opt_trivial_phi(program, cfg_blocks, num_blocks) &&
+             apple9_reindex_ssa(program, state, rctx.homes, rctx.homes_cap);
    free(rctx.homes);
    ralloc_free(memctx);
    return ok;

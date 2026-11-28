@@ -7,6 +7,7 @@
 
 #include "gravity/debug.h"
 #include "agx_compile.h"
+#include "agx_compile_apple9_priv.h"
 #include "gravity/clc/gravity_clc.h"
 #include "gravity/layout/layout.h"
 #include "gravity/lib/agx_abi.h"
@@ -24,18 +25,8 @@
 
 /* clang-format off */
 static const struct debug_named_value agx_debug_options[] = {
-   {"shaders",   AGX_DBG_SHADERS,	"Dump shaders in NIR and AIR"},
-   {"shaderdb",  AGX_DBG_SHADERDB,	"Print statistics"},
-   {"verbose",   AGX_DBG_VERBOSE,	"Disassemble verbosely"},
-   {"internal",  AGX_DBG_INTERNAL,	"Dump even internal shaders"},
-   {"novalidate",AGX_DBG_NOVALIDATE,"Skip IR validation in debug builds"},
-   {"noopt",     AGX_DBG_NOOPT,     "Disable backend optimizations"},
-   {"wait",      AGX_DBG_WAIT,      "Wait after all async instructions"},
-   {"nopreamble",AGX_DBG_NOPREAMBLE,"Do not use shader preambles"},
-   {"demand",    AGX_DBG_DEMAND,    "Bound tightly to register demand"},
-   {"nosched",   AGX_DBG_NOSCHED,   "Do not schedule the shader"},
-   {"spill",     AGX_DBG_SPILL,     "Spill (almost) everything"},
-   {"nopromote", AGX_DBG_NOPROMOTE, "Do not promote constants to uniforms"},
+   {"novalidate", AGX_DBG_NOVALIDATE, "Skip IR validation in debug builds"},
+   {"spill",      AGX_DBG_SPILL,      "Spill (almost) everything"},
    DEBUG_NAMED_VALUE_END
 };
 /* clang-format on */
@@ -215,26 +206,44 @@ agx_optimize_loop_nir(nir_shader *nir)
 {
    bool progress;
 
+   NIR_PASS(_, nir, nir_opt_dce);
+
    do {
       progress = false;
+      bool dce = false;
 
-      NIR_PASS(progress, nir, nir_opt_copy_prop);
-      NIR_PASS(progress, nir, nir_opt_remove_phis);
-      NIR_PASS(progress, nir, nir_opt_dce);
-      NIR_PASS(progress, nir, nir_opt_dead_cf);
-      NIR_PASS(progress, nir, nir_opt_cse);
+      NIR_PASS(dce, nir, nir_opt_copy_prop);
+      NIR_PASS(dce, nir, nir_opt_remove_phis);
+      if (dce) {
+         progress = true;
+         NIR_PASS(_, nir, nir_opt_dce);
+         dce = false;
+      }
+      NIR_PASS(dce, nir, nir_opt_dead_cf);
+      NIR_PASS(dce, nir, nir_opt_cse);
 
       nir_opt_peephole_select_options peephole_select_options = {
          .limit = 64,
          .expensive_alu_ok = true,
       };
-      NIR_PASS(progress, nir, nir_opt_peephole_select,
+      NIR_PASS(dce, nir, nir_opt_peephole_select,
                &peephole_select_options);
-      NIR_PASS(progress, nir, nir_opt_phi_precision);
-      NIR_PASS(progress, nir, nir_opt_algebraic);
-      NIR_PASS(progress, nir, nir_opt_constant_folding);
-      NIR_PASS(progress, nir, nir_opt_undef);
-      NIR_PASS(progress, nir, nir_opt_loop_unroll);
+      NIR_PASS(dce, nir, nir_opt_phi_precision);
+      if (dce) {
+         progress = true;
+         NIR_PASS(_, nir, nir_opt_dce);
+         dce = false;
+      }
+      NIR_PASS(dce, nir, nir_opt_algebraic);
+      if (nir->options == &apple9_nir_options)
+         NIR_PASS(dce, nir, apple9_opt_exact_int_float_roundtrip_nir);
+      NIR_PASS(dce, nir, nir_opt_constant_folding);
+      NIR_PASS(dce, nir, nir_opt_undef);
+      NIR_PASS(dce, nir, nir_opt_loop_unroll);
+      if (dce) {
+         progress = true;
+         NIR_PASS(_, nir, nir_opt_dce);
+      }
    } while (progress);
 }
 

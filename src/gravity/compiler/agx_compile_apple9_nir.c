@@ -829,6 +829,74 @@ apple9_legalize_buffer_accesses(nir_shader *nir)
    nir->options = saved_options;
 }
 
+/* Lightweight re-legalization after nir_opt_shrink_vectors() in preamble
+ * preparation: only re-runs ALU/pack cleanup if shrinking a buffer load
+ * reduced its alignment and forced nir_lower_mem_access_bit_sizes() to split
+ * an access. */
+void
+apple9_relegalize_shrunk_buffer_accesses(nir_shader *nir)
+{
+   const nir_lower_mem_access_bit_sizes_options memory_options = {
+      .modes = nir_var_mem_ssbo | nir_var_mem_ubo | nir_var_mem_global |
+               nir_var_mem_constant | nir_var_mem_shared | nir_var_function_temp,
+      .callback = apple9_memory_format,
+   };
+   nir_opt_load_store_update_alignments(nir);
+   if (!nir_lower_mem_access_bit_sizes(nir, &memory_options))
+      return;
+
+   nir_shader_intrinsics_pass(nir, apple9_lower_global_address_pair,
+                              nir_metadata_control_flow, NULL);
+   const nir_shader_compiler_options *saved_options = nir->options;
+   nir_shader_compiler_options memory_alu_options = *saved_options;
+   memory_alu_options.lower_bitfield_extract8 = true;
+   memory_alu_options.lower_bitfield_extract16 = true;
+   memory_alu_options.lower_bitfield_extract = true;
+   memory_alu_options.has_bfe = false;
+   memory_alu_options.lower_extract_byte = true;
+   memory_alu_options.lower_extract_word = true;
+   memory_alu_options.has_pack_32_4x8 = false;
+   memory_alu_options.lower_bit_count = false;
+   memory_alu_options.lower_ufind_msb = false;
+   memory_alu_options.lower_ifind_msb = true;
+   memory_alu_options.lower_find_lsb = true;
+   memory_alu_options.lower_usub_sat = false;
+   memory_alu_options.lower_pack_unorm_2x16 = false;
+   memory_alu_options.lower_pack_unorm_4x8 = false;
+   memory_alu_options.lower_pack_snorm_2x16 = false;
+   memory_alu_options.lower_pack_snorm_4x8 = false;
+   memory_alu_options.lower_unpack_unorm_2x16 = false;
+   memory_alu_options.lower_unpack_unorm_4x8 = false;
+   memory_alu_options.lower_unpack_snorm_2x16 = false;
+   memory_alu_options.lower_unpack_snorm_4x8 = false;
+   memory_alu_options.lower_int64_options |= nir_lower_iadd64 | nir_lower_bcsel64;
+   nir->options = &memory_alu_options;
+   nir_lower_int64(nir);
+   nir_lower_64bit_phis(nir);
+   nir_lower_alu(nir);
+   nir_lower_pack(nir);
+   nir_shader_alu_pass(nir, apple9_lower_memory_pack, nir_metadata_control_flow, NULL);
+   nir_lower_undef_to_zero(nir, NULL);
+   bool progress;
+   do {
+      progress = nir_opt_constant_folding(nir);
+      progress |= nir_opt_copy_prop(nir);
+      progress |= nir_opt_cse(nir);
+      progress |= nir_opt_dce(nir);
+   } while (progress);
+   if (nir_opt_algebraic(nir)) {
+      nir_lower_pack(nir);
+      nir_shader_alu_pass(nir, apple9_lower_memory_pack,
+                          nir_metadata_control_flow, NULL);
+      nir_lower_bit_size(nir, apple9_float_alu_width, NULL);
+      nir_opt_constant_folding(nir);
+      nir_opt_copy_prop(nir);
+      nir_opt_cse(nir);
+      nir_opt_dce(nir);
+   }
+   nir->options = saved_options;
+}
+
 static bool
 apple9_mem_vectorize_cb(unsigned align_mul, unsigned align_offset,
                         unsigned bit_size, unsigned num_components,
@@ -862,7 +930,7 @@ apple9_mem_vectorize_cb(unsigned align_mul, unsigned align_offset,
 }
 
 void
-apple9_prepare_dag(nir_shader *nir)
+apple9_prepare_dag(nir_shader *nir, bool already_cleaned)
 {
    /* Combine adjacent memory and execution barriers before instruction
     * selection. A shared-memory fence followed by a workgroup barrier is
@@ -873,9 +941,11 @@ apple9_prepare_dag(nir_shader *nir)
    /* Legalization preserves vectors it is given, but does not discover
     * adjacent scalar accesses. Canonicalize their addresses first and let
     * NIR retain its alignment, aliasing and wrapping-offset checks. */
-   nir_opt_constant_folding(nir);
-   nir_opt_cse(nir);
-   nir_opt_dce(nir);
+   if (!already_cleaned) {
+      nir_opt_constant_folding(nir);
+      nir_opt_cse(nir);
+      nir_opt_dce(nir);
+   }
    /* Vulkan buffers and descriptors are global memory; their 64-bit
     * addresses are still unsplit here. Vectorize aligned 16/32-bit shared
     * and 32-bit scratch accesses to native vector forms. */
@@ -2293,6 +2363,13 @@ apple9_opt_exact_int_float_roundtrip(nir_builder *b, nir_alu_instr *alu,
    return true;
 }
 
+bool
+apple9_opt_exact_int_float_roundtrip_nir(nir_shader *nir)
+{
+   return nir_shader_alu_pass(nir, apple9_opt_exact_int_float_roundtrip,
+                              nir_metadata_control_flow, NULL);
+}
+
 /* Internal shaders can arrive with generic Asahi options. Preserve operations
  * handled by this backend when running algebraic cleanup after legalization. */
 bool
@@ -2317,8 +2394,7 @@ apple9_opt_algebraic(nir_shader *nir)
       nir->options = &options;
    }
    bool progress = nir_opt_algebraic(nir);
-   progress |= nir_shader_alu_pass(nir, apple9_opt_exact_int_float_roundtrip,
-                                   nir_metadata_control_flow, NULL);
+   progress |= apple9_opt_exact_int_float_roundtrip_nir(nir);
    nir->options = saved;
    return progress;
 }

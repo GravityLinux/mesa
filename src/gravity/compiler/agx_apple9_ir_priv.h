@@ -49,6 +49,9 @@ unsigned agx_apple9_publication_bound(
 unsigned agx_apple9_publication_end(
    const struct agx_apple9_vir_program *program, unsigned producer);
 
+bool agx_apple9_compute_physical_publication_ends(
+   const struct agx_apple9_vir_program *program, unsigned *ends_out);
+
 bool agx_apple9_validate_value_files(
    const struct agx_apple9_vir_program *program, const char **reason);
 

@@ -12,6 +12,8 @@
 #include "agx_apple9_ir.h"
 #include "apple9_ra_pcopy.h"
 
+struct apple9_ra_liveness_info;
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -66,6 +68,12 @@ struct apple9_ra_assign_options {
     * default). Used when extreme 96-GPR spilling shaders need temporary
     * registers for post-spill tuple re-collection or constrained eviction. */
    unsigned spill_headroom;
+
+   /* Program has already been prepared and pressure/latency-scheduled via
+    * apple9_ra_prepare_scheduled(); skip Steps 1-3 and reuse pre_liveness
+    * (read-only) until spilling or live-range splitting refreshes liveness. */
+   bool pre_scheduled;
+   const struct apple9_ra_liveness_info *pre_liveness;
 };
 
 struct apple9_ra_assign_result {
@@ -104,8 +112,22 @@ apple9_ra_assign_default_options(void)
    opts.skip_physical_schedule = false;
    opts.force_spill = false;
    opts.spill_headroom = 0;
+   opts.pre_scheduled = false;
+   opts.pre_liveness = NULL;
    return opts;
 }
+
+/*
+ * Run Steps 1-3 of native Apple9 RA (CFG, PHI canonicalization, identity-copy
+ * elimination, tuple/clobber preparation, pre-RA DCE, optional SSA validation,
+ * and pressure/latency DAG scheduling + liveness) so multiple candidate trials
+ * sharing the same scheduling flags (e.g. remat=true/false, headroom retries)
+ * can clone the prepared VIR and reuse liveness_out read-only.
+ */
+bool apple9_ra_prepare_scheduled(struct agx_apple9_vir_program *program,
+                                 const struct apple9_ra_assign_options *opts,
+                                 struct apple9_ra_liveness_info *liveness_out,
+                                 struct apple9_ra_assign_result *result);
 
 /*
  * End-to-end native Apple9 SSA register allocator driver:

@@ -104,16 +104,22 @@ apple9_ra_spill_coalesce_destroy(struct apple9_ra_spill_interference *g)
 }
 
 static struct apple9_ra_spill_interference *
-apple9_ra_spill_coalesce_prepare(const struct agx_apple9_vir_program *program,
-                                 const struct apple9_ra_spill_state *state)
+apple9_ra_spill_coalesce_prepare_ex(const struct agx_apple9_vir_program *program,
+                                    const struct apple9_ra_spill_state *state,
+                                    bool *oom_out)
 {
+   if (oom_out)
+      *oom_out = false;
    if (!program || !state || !state->is_mem || !program->blocks ||
        program->value_count == 0)
       return NULL;
 
    struct agx_apple9_vir_program *mut = (struct agx_apple9_vir_program *)program;
-   if (mut->num_cfg_blocks == 0 && !agx_apple9_vir_build_logical_cfg(mut))
+   if (mut->num_cfg_blocks == 0 && !agx_apple9_vir_build_logical_cfg(mut)) {
+      if (oom_out)
+         *oom_out = true;
       return NULL;
+   }
 
    unsigned num_blocks = mut->num_cfg_blocks;
    if (!num_blocks)
@@ -122,8 +128,11 @@ apple9_ra_spill_coalesce_prepare(const struct agx_apple9_vir_program *program,
    unsigned alloc = program->value_count;
    struct agx_apple9_block **cfg_blocks =
       calloc(num_blocks, sizeof(*cfg_blocks));
-   if (!cfg_blocks)
+   if (!cfg_blocks) {
+      if (oom_out)
+         *oom_out = true;
       return NULL;
+   }
 
    for (struct agx_apple9_block *b = mut->blocks; b; b = b->next) {
       if (b->cfg_active && b->cfg_index < num_blocks)
@@ -150,6 +159,8 @@ apple9_ra_spill_coalesce_prepare(const struct agx_apple9_vir_program *program,
    struct apple9_ra_spill_interference *g =
       rzalloc(NULL, struct apple9_ra_spill_interference);
    if (!g) {
+      if (oom_out)
+         *oom_out = true;
       free(cfg_blocks);
       return NULL;
    }
@@ -162,6 +173,8 @@ apple9_ra_spill_coalesce_prepare(const struct agx_apple9_vir_program *program,
    g->width = ralloc_array(g, uint8_t, n);
    g->adj = rzalloc_array(g, BITSET_WORD, (size_t)n * g->stride);
    if (!g->node || !g->home || !g->width || !g->adj) {
+      if (oom_out)
+         *oom_out = true;
       free(cfg_blocks);
       ralloc_free(g);
       return NULL;
@@ -194,6 +207,8 @@ apple9_ra_spill_coalesce_prepare(const struct agx_apple9_vir_program *program,
 
    /* Compute exact RA_MEM liveness over logical CFG via shared liveness engine. */
    if (num_blocks > SIZE_MAX / g->stride) {
+      if (oom_out)
+         *oom_out = true;
       free(cfg_blocks);
       ralloc_free(g);
       return NULL;
@@ -210,6 +225,8 @@ apple9_ra_spill_coalesce_prepare(const struct agx_apple9_vir_program *program,
       .flat_live_words = g->stride,
    };
    if (!live_out || !live || !apple9_ra_liveness_run(mut, &lcfg)) {
+      if (oom_out)
+         *oom_out = true;
       free(live_out);
       free(live);
       free(cfg_blocks);
@@ -270,12 +287,19 @@ static bool
 dsatur_color_groups(struct apple9_ra_spill_interference *g, void *memctx,
                     bool contract_same_home, unsigned base_words,
                     unsigned limit_words, unsigned *group_out,
-                    unsigned *color_out, unsigned *high_out)
+                    unsigned *color_out, unsigned *high_out, bool *oom_out)
 {
+   if (oom_out)
+      *oom_out = false;
    if (limit_words < base_words)
       return false;
 
    unsigned *representative = ralloc_array(memctx, unsigned, g->n);
+   if (!representative) {
+      if (oom_out)
+         *oom_out = true;
+      return false;
+   }
    unsigned count = 0;
 
    if (contract_same_home) {
@@ -311,6 +335,11 @@ dsatur_color_groups(struct apple9_ra_spill_interference *g, void *memctx,
    unsigned stride = BITSET_WORDS(count);
    BITSET_WORD *adj = rzalloc_array(memctx, BITSET_WORD, (size_t)count * stride);
    unsigned *degree = rzalloc_array(memctx, unsigned, count);
+   if (!adj || !degree) {
+      if (oom_out)
+         *oom_out = true;
+      return false;
+   }
    for (unsigned x = 0; x < g->n; ++x) {
       unsigned y;
       BITSET_FOREACH_SET(y, neighbors(g, x), g->n) {
@@ -332,6 +361,11 @@ dsatur_color_groups(struct apple9_ra_spill_interference *g, void *memctx,
    BITSET_WORD *blocked =
       rzalloc_array(memctx, BITSET_WORD, (size_t)count * color_stride);
    unsigned *saturation = rzalloc_array(memctx, unsigned, count);
+   if (!blocked || !saturation) {
+      if (oom_out)
+         *oom_out = true;
+      return false;
+   }
    for (unsigned c = 0; c < count; ++c)
       color_out[c] = UINT32_MAX;
 
@@ -404,10 +438,13 @@ write_mem_slots(const struct apple9_ra_spill_interference *g,
 }
 
 bool
-apple9_ra_spill_coalesce_color(const struct agx_apple9_vir_program *program,
-                               const struct apple9_ra_spill_state *state,
-                               uint32_t *mem_slot, unsigned *frame_words)
+apple9_ra_spill_coalesce_color_ex(const struct agx_apple9_vir_program *program,
+                                  const struct apple9_ra_spill_state *state,
+                                  uint32_t *mem_slot, unsigned *frame_words,
+                                  bool *oom_out)
 {
+   if (oom_out)
+      *oom_out = false;
    if (!program || !mem_slot || !frame_words)
       return false;
 
@@ -426,8 +463,14 @@ apple9_ra_spill_coalesce_color(const struct agx_apple9_vir_program *program,
    if (!state || !state->is_mem)
       return true;
 
+   bool prep_oom = false;
    struct apple9_ra_spill_interference *g =
-      apple9_ra_spill_coalesce_prepare(program, state);
+      apple9_ra_spill_coalesce_prepare_ex(program, state, &prep_oom);
+   if (prep_oom) {
+      if (oom_out)
+         *oom_out = true;
+      return false;
+   }
    if (!g) {
       /* Either 0 RA_MEM definitions (done) or >4096 fallback: walk only
        * surviving active-block definitions so DCE'd RA_MEM values stay
@@ -461,9 +504,17 @@ apple9_ra_spill_coalesce_color(const struct agx_apple9_vir_program *program,
    }
 
    void *memctx = ralloc_context(NULL);
+   if (!memctx) {
+      if (oom_out)
+         *oom_out = true;
+      apple9_ra_spill_coalesce_destroy(g);
+      return false;
+   }
    unsigned *group = ralloc_array(memctx, unsigned, g->n);
    unsigned *color = ralloc_array(memctx, unsigned, g->n);
    if (!group || !color) {
+      if (oom_out)
+         *oom_out = true;
       ralloc_free(memctx);
       apple9_ra_spill_coalesce_destroy(g);
       return false;
@@ -476,18 +527,21 @@ apple9_ra_spill_coalesce_color(const struct agx_apple9_vir_program *program,
    unsigned limit = base_words + MIN2(max_words - base_words, MAX2(worst_span, 8u));
 
    unsigned high = base_words;
+   bool oom = false;
    bool ok = dsatur_color_groups(g, memctx, true, base_words, limit,
-                                 group, color, &high);
-   if (!ok) {
+                                 group, color, &high, &oom);
+   if (!ok && !oom) {
       /* Contraction can occasionally increase chromatic number on rare graphs;
        * retry without same-home contraction before failing. */
       ok = dsatur_color_groups(g, memctx, false, base_words, max_words,
-                               group, color, &high);
+                               group, color, &high, &oom);
    }
 
    if (ok) {
       write_mem_slots(g, state, group, color, mem_slot);
       *frame_words = high;
+   } else if (oom && oom_out) {
+      *oom_out = true;
    }
 
    ralloc_free(memctx);

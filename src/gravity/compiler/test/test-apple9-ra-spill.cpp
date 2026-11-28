@@ -14,6 +14,15 @@
 #include "apple9_ra_assign.h"
 #include "apple9_ra_spill.h"
 
+static bool
+apple9_ra_spill_coalesce_color(const struct agx_apple9_vir_program *program,
+                               const struct apple9_ra_spill_state *state,
+                               uint32_t *mem_slot, unsigned *frame_words)
+{
+   return apple9_ra_spill_coalesce_color_ex(program, state, mem_slot,
+                                            frame_words, nullptr);
+}
+
 namespace {
 
 static agx_apple9_block *

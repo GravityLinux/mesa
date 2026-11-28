@@ -53,6 +53,9 @@ struct apple9_ra_spill_state {
 
    /* True if immutable-uniform pure-ALU rematerialization was used. */
    bool uniform_remat_used;
+
+   /* True if apple9_ra_spill() failed due to a host memory allocation error. */
+   bool oom;
 };
 
 struct apple9_ra_spill_options {
@@ -198,10 +201,10 @@ unsigned apple9_ra_spill_scratch_bytes(
  *   values exist), accounting for the 16 B atomic base offset when needed.
  * - Returns false if total scratch bytes exceed AGX_APPLE9_MAX_SCRATCH_BYTES.
  */
-bool apple9_ra_spill_coalesce_color(
+bool apple9_ra_spill_coalesce_color_ex(
    const struct agx_apple9_vir_program *program,
    const struct apple9_ra_spill_state *state,
-   uint32_t *mem_slot, unsigned *frame_words);
+   uint32_t *mem_slot, unsigned *frame_words, bool *oom_out);
 
 /* Internal shared helpers for the Phase 1B spill/repair/coalesce modules. */
 bool apple9_ra_vir_is_publication_instr(const struct agx_apple9_vir_instr *ins);

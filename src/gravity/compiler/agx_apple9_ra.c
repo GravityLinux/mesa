@@ -968,6 +968,8 @@ agx_apple9_schedule_physical(struct agx_apple9_vir_program *program,
    }
    struct agx_apple9_vir_program out;
    if (!apple9_init_physical(&out)) {
+      if (reason)
+         *reason = "out of memory scheduling Apple9 physical completions";
       agx_apple9_vir_finish(&out);
       return false;
    }
@@ -996,8 +998,8 @@ agx_apple9_schedule_physical(struct agx_apple9_vir_program *program,
     * mapping once instead of searching the whole shader for every CFG edge.
     */
    for (struct agx_apple9_block *block = program->blocks; block; block = block->next) {
-      if (block->nir)
-         _mesa_hash_table_insert(nir_blocks, block->nir, block);
+      if (block->nir && !_mesa_hash_table_insert(nir_blocks, block->nir, block))
+         goto cleanup;
    }
    for (unsigned b = 0; b < count; ++b) {
       blocks[b] = agx_apple9_block_create(&out);
@@ -1381,8 +1383,9 @@ agx_apple9_schedule_physical(struct agx_apple9_vir_program *program,
    memset(&out, 0, sizeof(out));
    success = true;
 cleanup:
+   /* Every failure path above is a host allocation failure. */
    if (!success && reason)
-      *reason = "Could not schedule Apple9 physical completions";
+      *reason = "out of memory scheduling Apple9 physical completions";
    free(blocks);
    free(successors);
    free(position);
@@ -1520,18 +1523,101 @@ apple9_estimate_vir_pressure(const struct agx_apple9_vir_program *program)
 }
 
 
-static bool
-apple9_run_native_candidate(struct agx_apple9_vir_program *program,
-                            bool cost_constraints, bool latency,
-                            bool uniform_remat, bool *copy_register,
-                            struct agx_apple9_vir_program *out,
-                            const char **reason)
+struct apple9_ra_presched_cache {
+   struct agx_apple9_vir_program program;
+   struct apple9_ra_liveness_info liveness;
+   bool valid;
+   bool latency;
+};
+
+static void
+apple9_ra_presched_cache_init(struct apple9_ra_presched_cache *cache)
 {
+   agx_apple9_vir_init(&cache->program);
+   apple9_ra_liveness_init(&cache->liveness);
+   cache->valid = false;
+   cache->latency = false;
+}
+
+static void
+apple9_ra_presched_cache_finish(struct apple9_ra_presched_cache *cache)
+{
+   agx_apple9_vir_finish(&cache->program);
+   apple9_ra_liveness_finish(&cache->liveness);
+   cache->valid = false;
+}
+
+static bool
+apple9_ra_presched_cache_prepare(struct apple9_ra_presched_cache *cache,
+                                 const struct agx_apple9_vir_program *program,
+                                 bool latency, bool validate,
+                                 const char **reason)
+{
+   if (cache->valid && cache->latency == latency)
+      return true;
+
+   apple9_ra_presched_cache_finish(cache);
+   apple9_ra_presched_cache_init(cache);
+   if (!agx_apple9_vir_clone(&cache->program, program)) {
+      *reason = "out of memory cloning Apple9 VIR for native RA";
+      return false;
+   }
+
+   struct apple9_ra_assign_options opts = apple9_ra_assign_default_options();
+   opts.latency_schedule = latency;
+   opts.validate = validate;
+
+   struct apple9_ra_assign_result res;
+   if (!apple9_ra_prepare_scheduled(&cache->program, &opts, &cache->liveness,
+                                    &res)) {
+      if (res.validate_err.failed) {
+         static _Thread_local char validate_msg[256];
+         snprintf(validate_msg, sizeof(validate_msg), "%s",
+                  res.validate_err.message);
+         *reason = validate_msg;
+      } else {
+         *reason = res.error ? res.error
+                             : "native Apple9 RA pre-scheduling failed";
+      }
+      apple9_ra_presched_cache_finish(cache);
+      return false;
+   }
+
+   cache->valid = true;
+   cache->latency = latency;
+   return true;
+}
+
+static bool
+apple9_run_native_candidate_cached(struct agx_apple9_vir_program *program,
+                                   struct apple9_ra_presched_cache *cache,
+                                   bool cost_constraints, bool latency,
+                                   bool uniform_remat, bool *copy_register,
+                                   struct agx_apple9_vir_program *out,
+                                   const char **reason)
+{
+   const uint64_t dbg = agx_get_compiler_debug();
+   bool validate = false;
+#ifndef NDEBUG
+   validate = !(dbg & AGX_DBG_NOVALIDATE);
+#endif
+
    unsigned headroom = 0;
    for (unsigned attempt = 0; attempt < 6; ++attempt) {
+      bool use_cached = cache != NULL && cache->valid &&
+                        cache->latency == latency;
+      if (!use_cached && cache != NULL && attempt > 0) {
+         if (!apple9_ra_presched_cache_prepare(cache, program, latency,
+                                               validate, reason))
+            return false;
+         use_cached = true;
+      }
+
       agx_apple9_vir_finish(out);
       agx_apple9_vir_init(out);
-      if (!agx_apple9_vir_clone(out, program)) {
+      const struct agx_apple9_vir_program *src =
+         use_cached ? &cache->program : program;
+      if (!agx_apple9_vir_clone(out, src)) {
          *reason = "out of memory cloning Apple9 VIR for native RA";
          return false;
       }
@@ -1542,13 +1628,12 @@ apple9_run_native_candidate(struct agx_apple9_vir_program *program,
       opts.cost_register_constraints = cost_constraints;
       opts.latency_schedule = latency;
       opts.disable_uniform_remat = !uniform_remat;
-      const uint64_t dbg = agx_get_compiler_debug();
       opts.skip_physical_schedule = true;
       opts.spill_headroom = headroom;
       opts.force_spill = !!(dbg & AGX_DBG_SPILL);
-#ifndef NDEBUG
-      opts.validate = !(dbg & AGX_DBG_NOVALIDATE);
-#endif
+      opts.validate = validate;
+      opts.pre_scheduled = use_cached;
+      opts.pre_liveness = use_cached ? &cache->liveness : NULL;
 
       struct apple9_ra_assign_result res;
       if (apple9_ra_allocate_native(out, &opts, &res))
@@ -1574,6 +1659,7 @@ apple9_run_native_candidate(struct agx_apple9_vir_program *program,
       }
       return false;
    }
+   *reason = "native Apple9 register allocation failed";
    return false;
 }
 
@@ -1606,21 +1692,26 @@ apple9_allocate_native_driver(struct agx_apple9_vir_program *program,
 
    struct agx_apple9_vir_program best;
    agx_apple9_vir_init(&best);
+   struct apple9_ra_presched_cache presched;
+   apple9_ra_presched_cache_init(&presched);
 
    bool copy_register = false;
-   bool ok = apple9_run_native_candidate(program, first_banks, first_latency,
-                                         first_remat, &copy_register,
-                                         &best, reason) &&
+   bool ok = apple9_run_native_candidate_cached(program, &presched,
+                                                first_banks, first_latency,
+                                                first_remat, &copy_register,
+                                                &best, reason) &&
              agx_apple9_schedule_physical(&best, reason);
    if (!ok && !apple9_is_oom_reason(*reason) &&
        (!first_banks || first_latency || !first_remat)) {
       agx_apple9_vir_finish(&best);
       agx_apple9_vir_init(&best);
-      ok = apple9_run_native_candidate(program, true, false, true,
-                                       &copy_register, &best, reason) &&
+      ok = apple9_run_native_candidate_cached(program, &presched,
+                                              true, false, true,
+                                              &copy_register, &best, reason) &&
            agx_apple9_schedule_physical(&best, reason);
    }
 
+   apple9_ra_presched_cache_finish(&presched);
    if (!ok) {
       agx_apple9_vir_finish(&best);
       return false;

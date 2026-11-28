@@ -792,28 +792,61 @@ struct vir_sched_state {
    unsigned inflight_tex_pub_words;
 };
 
+static struct dag *
+a9_dag_create(void *memctx)
+{
+   struct dag *dag = rzalloc(memctx, struct dag);
+   if (!dag)
+      return NULL;
+   list_inithead(&dag->heads);
+   return dag;
+}
+
+static inline void
+a9_dag_add_edge_max_data(struct dag_node *parent, struct dag_node *child,
+                         uintptr_t data, bool *ok)
+{
+   if (unlikely(!*ok))
+      return;
+   util_dynarray_foreach(&parent->edges, struct dag_edge, edge) {
+      if (edge->child == child) {
+         edge->data = MAX2(edge->data, data);
+         return;
+      }
+   }
+   struct dag_edge *slot = util_dynarray_grow(&parent->edges, struct dag_edge, 1);
+   if (unlikely(!slot)) {
+      *ok = false;
+      return;
+   }
+   list_delinit(&child->link);
+   slot->child = child;
+   slot->data = data;
+   child->parent_count++;
+}
+
 /* Edge data distinguishes true SSA data dependencies (1) from pure resource or
  * control-order edges (0) so producer latency is only scored on data edges. */
 static inline void
-add_data_dep(struct vir_sched_node *a, struct vir_sched_node *b)
+add_data_dep(struct vir_sched_node *a, struct vir_sched_node *b, bool *ok)
 {
    assert(a != b && "no self-dependencies");
    if (a && b)
-      dag_add_edge_max_data(&a->dag, &b->dag, 1);
+      a9_dag_add_edge_max_data(&a->dag, &b->dag, 1, ok);
 }
 
 static inline void
-add_order_dep(struct vir_sched_node *a, struct vir_sched_node *b)
+add_order_dep(struct vir_sched_node *a, struct vir_sched_node *b, bool *ok)
 {
    assert(a != b && "no self-dependencies");
    if (a && b)
-      dag_add_edge_max_data(&a->dag, &b->dag, 0);
+      a9_dag_add_edge_max_data(&a->dag, &b->dag, 0, ok);
 }
 
 static inline void
-serialize_node(struct vir_sched_node *a, struct vir_sched_node **b)
+serialize_node(struct vir_sched_node *a, struct vir_sched_node **b, bool *ok)
 {
-   add_order_dep(a, *b);
+   add_order_dep(a, *b, ok);
    *b = a;
 }
 
@@ -925,7 +958,7 @@ create_vir_dag(const struct agx_apple9_vir_program *p,
                struct util_dynarray *orig_order,
                bool serialize_tex_pubs)
 {
-   struct dag *dag = dag_create(memctx);
+   struct dag *dag = a9_dag_create(memctx);
    if (!dag)
       return NULL;
 
@@ -943,7 +976,13 @@ create_vir_dag(const struct agx_apple9_vir_program *p,
       }
       node->instr = I;
       dag_init_node(dag, &node->dag);
-      util_dynarray_append(orig_order, node);
+      struct vir_sched_node **slot =
+         util_dynarray_grow(orig_order, struct vir_sched_node *, 1);
+      if (unlikely(!slot)) {
+         ok = false;
+         break;
+      }
+      *slot = node;
 
       /* SSA read-after-write dependencies (including tuple components). */
       if (I->op == AGX_APPLE9_VIR_SPLIT && agx_apple9_vir_nr_srcs(I) >= 1) {
@@ -951,14 +990,14 @@ create_vir_dag(const struct agx_apple9_vir_program *p,
          for (unsigned c = 0; c < w; ++c) {
             uint32_t v = split_src_lane_val(I, c);
             if (v < p->value_count)
-               add_data_dep(node, last_write[v]);
+               add_data_dep(node, last_write[v], &ok);
          }
       } else {
          const unsigned nr_srcs = agx_apple9_vir_nr_srcs(I);
          for (unsigned s = 0; s < nr_srcs; ++s) {
             uint32_t v = agx_apple9_vir_src(I, s);
             if (v < p->value_count)
-               add_data_dep(node, last_write[v]);
+               add_data_dep(node, last_write[v], &ok);
          }
       }
 
@@ -970,9 +1009,9 @@ create_vir_dag(const struct agx_apple9_vir_program *p,
       }
 
       if (is_pinned_entry(I))
-         serialize_node(node, &preload);
+         serialize_node(node, &preload, &ok);
       else
-         add_order_dep(node, preload);
+         add_order_dep(node, preload, &ok);
 
       /* Implicit hardware resource hazards (memory, barriers, publications,
        * interpolation, tile, mesh, execution state). */
@@ -983,11 +1022,11 @@ create_vir_dag(const struct agx_apple9_vir_program *p,
            is_tex_publication_tuple(I)))
          writes |= APPLE9_RA_SCHED_PUBLICATION;
       u_foreach_bit(r, reads | writes) {
-         add_order_dep(node, resource_writer[r]);
+         add_order_dep(node, resource_writer[r], &ok);
          if (writes & BITFIELD_BIT(r)) {
             for (struct vir_resource_reader *rr = resource_readers[r]; rr;
                  rr = rr->next) {
-               add_order_dep(node, rr->node);
+               add_order_dep(node, rr->node, &ok);
             }
             resource_readers[r] = NULL;
             resource_writer[r] = node;
@@ -1849,13 +1888,24 @@ apple9_ra_remat_cross_block(struct agx_apple9_vir_program *p,
       rzalloc_array(mem_ctx, struct agx_apple9_block *, vcount);
    unsigned *ext_use_blks = rzalloc_array(mem_ctx, unsigned, vcount);
    unsigned *in_blk_uses = rzalloc_array(mem_ctx, unsigned, vcount);
+   uint32_t *seen_stamp = rzalloc_array(mem_ctx, uint32_t, vcount);
+   struct remat_use_node {
+      struct agx_apple9_block *blk;
+      uint32_t next;
+   };
+   struct util_dynarray use_nodes;
+   util_dynarray_init(&use_nodes, mem_ctx);
+   uint32_t *use_head = ralloc_array(mem_ctx, uint32_t, vcount);
+   uint32_t *use_tail = ralloc_array(mem_ctx, uint32_t, vcount);
    BITSET_WORD *disqualify = BITSET_RZALLOC(mem_ctx, vcount);
    BITSET_WORD *pinned_src = BITSET_RZALLOC(mem_ctx, vcount);
    if (!blk_loop_depth || !def_blk || !ext_use_blks || !in_blk_uses ||
-       !disqualify || !pinned_src) {
+       !seen_stamp || !use_head || !use_tail || !disqualify || !pinned_src) {
       ralloc_free(mem_ctx);
       return false;
    }
+   memset(use_head, 0xff, vcount * sizeof(uint32_t));
+   memset(use_tail, 0xff, vcount * sizeof(uint32_t));
 
    if (p->output < vcount)
       BITSET_SET(disqualify, p->output);
@@ -1886,16 +1936,14 @@ apple9_ra_remat_cross_block(struct agx_apple9_vir_program *p,
       }
    }
 
-   /* Scan all uses across the program to find disqualifiers and external-block
-    * use counts. */
+   /* Scan all uses across the program to find disqualifiers, external-block
+    * use counts, and exact per-value external use-block lists (preserving
+    * p->blocks order so cloning visits blocks identically). */
+   uint32_t cur_stamp = 0;
    for (struct agx_apple9_block *blk = p->blocks; blk; blk = blk->next) {
       const bool active = blk->cfg_active;
       const unsigned b = active ? blk->cfg_index : 0;
-      BITSET_WORD *seen_in_blk = active ? BITSET_RZALLOC(mem_ctx, vcount) : NULL;
-      if (active && !seen_in_blk) {
-         ralloc_free(mem_ctx);
-         return false;
-      }
+      const uint32_t stamp = active ? ++cur_stamp : 0u;
       for (struct agx_apple9_vir_instr *I = agx_apple9_block_first_instr(blk);
            I; I = agx_apple9_instr_next(I)) {
          if (I->op == AGX_APPLE9_VIR_DEVICE_ATOMIC_RESULT)
@@ -1938,16 +1986,32 @@ apple9_ra_remat_cross_block(struct agx_apple9_vir_program *p,
                if (!small_imm &&
                    blk_loop_depth[b] > blk_loop_depth[def_blk[v]->cfg_index])
                   BITSET_SET(disqualify, v);
-               if (!BITSET_TEST(seen_in_blk, v)) {
-                  BITSET_SET(seen_in_blk, v);
+               if (seen_stamp[v] != stamp) {
+                  seen_stamp[v] = stamp;
                   ext_use_blks[v]++;
+                  uint32_t node_idx =
+                     util_dynarray_num_elements(&use_nodes, struct remat_use_node);
+                  struct remat_use_node *slot =
+                     util_dynarray_grow(&use_nodes, struct remat_use_node, 1);
+                  if (unlikely(!slot)) {
+                     ralloc_free(mem_ctx);
+                     return false;
+                  }
+                  slot->blk = blk;
+                  slot->next = UINT32_MAX;
+                  struct remat_use_node *nodes = util_dynarray_begin(&use_nodes);
+                  if (use_head[v] == UINT32_MAX) {
+                     use_head[v] = node_idx;
+                  } else {
+                     nodes[use_tail[v]].next = node_idx;
+                  }
+                  use_tail[v] = node_idx;
                }
             }
          }
       }
-      if (seen_in_blk)
-         ralloc_free(seen_in_blk);
    }
+   const struct remat_use_node *use_nodes_ptr = util_dynarray_begin(&use_nodes);
 
    bool any_changed = false;
    for (struct agx_apple9_block *blk = p->blocks; blk; blk = blk->next) {
@@ -2023,7 +2087,9 @@ apple9_ra_remat_cross_block(struct agx_apple9_vir_program *p,
          /* Clone orig (and s0_imm if needed) into every other block that uses v. */
          bool failed = false;
          bool cloned_any = false;
-         for (struct agx_apple9_block *ub = p->blocks; ub; ub = ub->next) {
+         for (uint32_t ni = use_head[v]; ni != UINT32_MAX;
+              ni = use_nodes_ptr[ni].next) {
+            struct agx_apple9_block *ub = use_nodes_ptr[ni].blk;
             if (!ub->cfg_active || ub == blk)
                continue;
             struct agx_apple9_vir_instr *first_u = NULL;

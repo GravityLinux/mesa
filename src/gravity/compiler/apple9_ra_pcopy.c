@@ -1024,20 +1024,30 @@ apple9_ra_lower_phi_edge_internal(struct agx_apple9_vir_program *program,
 }
 
 bool
+apple9_ra_lower_phi_edge_no_reindex(struct agx_apple9_vir_program *program,
+                                    struct agx_apple9_block *pred,
+                                    struct agx_apple9_block *succ,
+                                    const struct apple9_ra_assignment *assign,
+                                    const struct apple9_ra_pcopy_opts *opts)
+{
+   return apple9_ra_lower_phi_edge_internal(program, pred, succ, assign, opts,
+                                            NULL, NULL, 0);
+}
+
+#ifdef APPLE9_RA_VALIDATE
+bool
 apple9_ra_lower_phi_edge(struct agx_apple9_vir_program *program,
                          struct agx_apple9_block *pred,
                          struct agx_apple9_block *succ,
                          const struct apple9_ra_assignment *assign,
                          const struct apple9_ra_pcopy_opts *opts)
 {
-   bool ok = apple9_ra_lower_phi_edge_internal(program, pred, succ, assign, opts,
-                                               NULL, NULL, 0);
+   bool ok = apple9_ra_lower_phi_edge_no_reindex(program, pred, succ, assign, opts);
    if (ok && program)
       agx_apple9_vir_ensure_indexed(program);
    return ok;
 }
 
-#ifdef APPLE9_RA_VALIDATE
 bool
 apple9_ra_lower_all_phi_edges(struct agx_apple9_vir_program *program,
                               const struct apple9_ra_assignment *assign,

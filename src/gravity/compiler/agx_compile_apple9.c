@@ -1067,7 +1067,6 @@ apple9_compile_dag_once(nir_shader *nir, struct agx_shader_part *out,
          lower.program.instructions[i];
       if (!agx_apple9_pack_vir_instruction(instruction, lower.program.phys,
                                            &packed, reason) ||
-          (packed.length > 0 && !apple9_emit_packed(&emitter, &packed)) ||
           (packed.length == 0 &&
            !(instruction->op == AGX_APPLE9_VIR_DEVICE_FENCE &&
              instruction->immediate == AGX_APPLE9_FENCE_COMPILER_BARRIER))) {
@@ -1097,6 +1096,12 @@ apple9_compile_dag_once(nir_shader *nir, struct agx_shader_part *out,
          }
          if (*reason == NULL)
             *reason = "Apple9 DAG instruction pack failed";
+         util_dynarray_fini(&emitter.bytes);
+         free(vir_offsets);
+         goto fail;
+      }
+      if (packed.length > 0 && !apple9_emit_packed(&emitter, &packed)) {
+         *reason = "out of memory emitting Apple9 machine code";
          util_dynarray_fini(&emitter.bytes);
          free(vir_offsets);
          goto fail;
@@ -1390,6 +1395,9 @@ apple9_compile_dag_once(nir_shader *nir, struct agx_shader_part *out,
    return true;
 
 fail:
+   if (lower.program.oom && reason &&
+       (!*reason || !strstr(*reason, "out of memory")))
+      *reason = "out of memory building Apple9 VIR";
    free(lower.load_by_def);
    free(lower.block_load_count);
    free(lower.nir_blocks);

@@ -101,7 +101,8 @@ bool apple9_texture_supported(const nir_tex_instr *tex);
 bool apple9_collect_buffer_map(nir_shader *nir, struct apple9_buffer_map *map,
                                const char **reason);
 void apple9_legalize_buffer_accesses(nir_shader *nir);
-void apple9_prepare_dag(nir_shader *nir);
+void apple9_relegalize_shrunk_buffer_accesses(nir_shader *nir);
+void apple9_prepare_dag(nir_shader *nir, bool already_cleaned);
 bool apple9_compile_dag_body(
    nir_shader *nir, struct agx_shader_part *out,
    struct agx_apple9_compute_profile *profile,
@@ -109,6 +110,7 @@ bool apple9_compile_dag_body(
    const struct apple9_buffer_map *resources,
    const struct agx_apple9_uniform_constants *constants, bool preamble,
    struct apple9_dag_cost *cost, const char **reason);
+bool apple9_opt_exact_int_float_roundtrip_nir(nir_shader *nir);
 bool apple9_opt_algebraic(nir_shader *nir);
 void apple9_lower_idiv(nir_shader *nir);
 void apple9_lower_subgroups(nir_shader *nir);

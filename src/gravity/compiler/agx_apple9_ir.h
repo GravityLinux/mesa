@@ -827,6 +827,8 @@ struct agx_apple9_vir_program {
    /* Fragment execution can update depth/stencil without explicit stores. */
    bool fragment_shader;
    bool physical;
+   /* Set whenever a VIR instruction, block, or value-table allocation fails. */
+   bool oom;
 
    /*
     * Values may enter or leave the bounded program in fixed physical GPRs.
@@ -1312,8 +1314,10 @@ uint32_t agx_apple9_vir_emit_phi_canonical(struct agx_apple9_vir_program *progra
                                            unsigned num_preds);
 /* Convert VIR_PHI + VIR_PHI_SRC records into canonical variable-arity VIR_PHI
  * nodes placed at logical block entry, indexed by block->cfg_preds[]. */
-bool agx_apple9_vir_canonicalize_phis(struct agx_apple9_vir_program *program);
+bool agx_apple9_vir_canonicalize_phis_ex(struct agx_apple9_vir_program *program,
+                                         bool *oom_out);
 #ifdef APPLE9_RA_VALIDATE
+bool agx_apple9_vir_canonicalize_phis(struct agx_apple9_vir_program *program);
 bool agx_apple9_vir_emit_phi_source(struct agx_apple9_vir_program *program,
                                      uint32_t target, uint32_t source);
 #endif

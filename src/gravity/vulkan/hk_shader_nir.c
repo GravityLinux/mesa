@@ -3703,6 +3703,7 @@ hk_lower_nir(struct hk_device *dev, nir_shader *nir,
     * constant offsets, so we want as many offsets to be constant as possible.
     */
    bool progress;
+   NIR_PASS(_, nir, nir_opt_dce);
    do {
       progress = false;
       NIR_PASS(progress, nir, nir_opt_constant_folding);
@@ -4825,31 +4826,47 @@ hk_nir_opts(nir_shader *nir, void *data)
 {
    bool progress;
 
+   NIR_PASS(_, nir, nir_opt_dce);
+
    do {
       progress = false;
+      bool dce = false;
 
-      NIR_PASS(progress, nir, nir_opt_loop);
-      NIR_PASS(progress, nir, nir_opt_copy_prop);
-      NIR_PASS(progress, nir, nir_opt_remove_phis);
-      NIR_PASS(progress, nir, nir_opt_dce);
+      NIR_PASS(dce, nir, nir_opt_loop);
+      NIR_PASS(dce, nir, nir_opt_copy_prop);
+      NIR_PASS(dce, nir, nir_opt_remove_phis);
+      if (dce) {
+         progress = true;
+         NIR_PASS(_, nir, nir_opt_dce);
+         dce = false;
+      }
 
-      NIR_PASS(progress, nir, nir_opt_if, 0);
-      NIR_PASS(progress, nir, nir_opt_dead_cf);
-      NIR_PASS(progress, nir, nir_opt_cse);
+      NIR_PASS(dce, nir, nir_opt_if, 0);
+      NIR_PASS(dce, nir, nir_opt_dead_cf);
+      NIR_PASS(dce, nir, nir_opt_cse);
 
-      NIR_PASS(progress, nir, nir_opt_peephole_select,
+      NIR_PASS(dce, nir, nir_opt_peephole_select,
                &(nir_opt_peephole_select_options){
                   .limit = 8,
                   .expensive_alu_ok = true,
                   .discard_ok = true,
                });
 
-      NIR_PASS(progress, nir, nir_opt_phi_precision);
-      NIR_PASS(progress, nir, nir_opt_algebraic);
-      NIR_PASS(progress, nir, nir_opt_constant_folding);
+      NIR_PASS(dce, nir, nir_opt_phi_precision);
+      if (dce) {
+         progress = true;
+         NIR_PASS(_, nir, nir_opt_dce);
+         dce = false;
+      }
+      NIR_PASS(dce, nir, nir_opt_algebraic);
+      NIR_PASS(dce, nir, nir_opt_constant_folding);
 
-      NIR_PASS(progress, nir, nir_opt_undef);
-      NIR_PASS(progress, nir, hk_apple9_opt_loop_unroll);
+      NIR_PASS(dce, nir, nir_opt_undef);
+      NIR_PASS(dce, nir, hk_apple9_opt_loop_unroll);
+      if (dce) {
+         progress = true;
+         NIR_PASS(_, nir, nir_opt_dce);
+      }
    } while (progress);
 }
 

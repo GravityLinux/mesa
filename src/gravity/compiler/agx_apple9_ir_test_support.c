@@ -447,6 +447,18 @@ agx_apple9_validate_vir_allocation(const struct agx_apple9_vir_program *program,
    if (!agx_apple9_validate_value_files(program, reason))
       return false;
 
+   unsigned *phys_pub_ends = NULL;
+   if (program->physical && program->instruction_count > 0) {
+      phys_pub_ends = malloc(program->instruction_count * sizeof(*phys_pub_ends));
+      if (!phys_pub_ends ||
+          !agx_apple9_compute_physical_publication_ends(program, phys_pub_ends)) {
+         free(phys_pub_ends);
+         if (reason)
+            *reason = "out of memory validating Apple9 publications";
+         return false;
+      }
+   }
+
    unsigned publication_end[AGX_APPLE9_PUBLICATION_COUNT] = {0};
    bool publication_used[AGX_APPLE9_PUBLICATION_COUNT] = {false};
    for (unsigned i = 0; i < program->instruction_count; ++i) {
@@ -526,11 +538,13 @@ agx_apple9_validate_vir_allocation(const struct agx_apple9_vir_program *program,
                }
                if (reads) {
                   if (agx_apple9_instr_block(u) != pub_blk || loop_depth > 0) {
+                     free(phys_pub_ends);
                      if (reason)
                         *reason = "Apple9 texture parameter publication must stay in its consumer's block and loop";
                      return false;
                   }
                   if (++tex_consumers > 1) {
+                     free(phys_pub_ends);
                      if (reason)
                         *reason = "Apple9 texture parameter publication cannot be shared across samples";
                      return false;
@@ -551,11 +565,13 @@ agx_apple9_validate_vir_allocation(const struct agx_apple9_vir_program *program,
             }
          }
       }
-      unsigned end = agx_apple9_publication_end(program, i);
+      unsigned end = phys_pub_ends ? phys_pub_ends[i]
+                                   : agx_apple9_publication_end(program, i);
       for (unsigned c = 0; c < agx_apple9_vir_dest_components(ins); ++c) {
          unsigned index = program->phys[ins->dest + c];
          if (index >= agx_apple9_publication_bound(ins) ||
              (publication_used[index] && publication_end[index] >= i)) {
+            free(phys_pub_ends);
             if (reason)
                *reason = "Apple9 publication slots overlap or exceed the encoding";
             return false;
@@ -564,6 +580,7 @@ agx_apple9_validate_vir_allocation(const struct agx_apple9_vir_program *program,
          publication_end[index] = end;
       }
    }
+   free(phys_pub_ends);
 
    unsigned execution_mask_depth = 0;
    for (unsigned i = 0; i < program->instruction_count; ++i) {
@@ -2093,6 +2110,12 @@ agx_apple9_vir_emit_swap(struct agx_apple9_vir_program *program,
 }
 
 bool
+agx_apple9_vir_canonicalize_phis(struct agx_apple9_vir_program *program)
+{
+   return agx_apple9_vir_canonicalize_phis_ex(program, NULL);
+}
+
+bool
 agx_apple9_resolve_phi_edge(const struct agx_apple9_vir_program *program,
    const struct agx_apple9_vir_instr *edge,
    bool (*emit)(void *data, bool swap, unsigned dest, unsigned source), void *data)
@@ -2265,6 +2288,96 @@ agx_apple9_vir_set_source(struct agx_apple9_vir_program *program,
    *link = use;
    if (!use->next)
       a->last[value] = use;
+}
+
+bool
+agx_apple9_compute_physical_publication_ends(
+   const struct agx_apple9_vir_program *program, unsigned *ends_out)
+{
+   if (!program || !program->physical || !ends_out)
+      return false;
+
+   const unsigned n = program->instruction_count;
+   unsigned next_wait[7];
+   for (unsigned s = 0; s < 7; ++s)
+      next_wait[s] = n;
+
+   unsigned slot_end[AGX_APPLE9_PUBLICATION_COUNT] = {0};
+   unsigned next_pub[AGX_APPLE9_PUBLICATION_COUNT];
+   for (unsigned p = 0; p < AGX_APPLE9_PUBLICATION_COUNT; ++p)
+      next_pub[p] = n;
+
+   for (unsigned pos = n; pos-- > 0;) {
+      const struct agx_apple9_vir_instr *ins = program->instructions[pos];
+      if (agx_apple9_vir_publishes(ins)) {
+         unsigned base = program->phys[ins->dest];
+         unsigned width = agx_apple9_vir_dest_components(ins);
+         if (ins->op != AGX_APPLE9_VIR_PUBLICATION_TUPLE &&
+             ins->encoding != AGX_APPLE9_ENC_LOGIC_EXPORT) {
+            ends_out[pos] = n;
+         } else {
+            bool uniform_next_pub = true;
+            unsigned end = pos;
+            unsigned ref_pub = base < AGX_APPLE9_PUBLICATION_COUNT
+                                  ? next_pub[base] : n;
+            for (unsigned c = 0; c < width; ++c) {
+               unsigned p = base + c;
+               if (p >= AGX_APPLE9_PUBLICATION_COUNT)
+                  continue;
+               if (next_pub[p] != ref_pub)
+                  uniform_next_pub = false;
+               end = MAX2(end, slot_end[p]);
+            }
+            ends_out[pos] = uniform_next_pub
+                               ? end
+                               : agx_apple9_publication_end(program, pos);
+         }
+         for (unsigned c = 0; c < width; ++c) {
+            unsigned p = base + c;
+            if (p < AGX_APPLE9_PUBLICATION_COUNT) {
+               slot_end[p] = 0;
+               next_pub[p] = pos;
+            }
+         }
+      }
+
+      unsigned read_end = n;
+      bool computed_read_end = false;
+      for (unsigned s = 0; s < ins->nr_srcs; ++s) {
+         uint32_t v = ins->src[s];
+         if (v >= program->value_count || !program->publication[v])
+            continue;
+         unsigned p = program->phys[v];
+         if (p >= AGX_APPLE9_PUBLICATION_COUNT)
+            continue;
+         if (!computed_read_end) {
+            if (ins->op == AGX_APPLE9_VIR_COVERAGE ||
+                ins->op == AGX_APPLE9_VIR_DEPTH_STORE ||
+                ins->op == AGX_APPLE9_VIR_BLOCK_IMAGE_STORE ||
+                ins->op == AGX_APPLE9_VIR_IMAGE_STORE) {
+               read_end = pos;
+            } else if (ins->op == AGX_APPLE9_VIR_TEXTURE_SAMPLE) {
+               unsigned slot = ins->producer_scoreboard_slot;
+               read_end = (slot >= 1 && slot <= 6) ? next_wait[slot] : n;
+            } else {
+               read_end = n;
+            }
+            computed_read_end = true;
+         }
+         slot_end[p] = MAX2(slot_end[p], read_end);
+      }
+
+      if (ins->scoreboard_slot >= 1 && ins->scoreboard_slot <= 6)
+         next_wait[ins->scoreboard_slot] = pos;
+      if (ins->op == AGX_APPLE9_VIR_WAIT) {
+         for (unsigned s = 1; s <= 6; ++s) {
+            if (ins->immediate & BITFIELD_BIT(s - 1))
+               next_wait[s] = pos;
+         }
+      }
+   }
+
+   return true;
 }
 
 unsigned

@@ -533,7 +533,7 @@ apple9_compile_graphics(nir_shader *nir, struct agx_shader_part *out,
    }
    /* Use the same structured mask/loop model as compute. Continuations become
     * masked regions with one backedge before instruction selection. */
-   nir_lower_continue_constructs(nir);
+   bool pre_progress = nir_lower_continue_constructs(nir);
    if (nir->info.stage == MESA_SHADER_FRAGMENT) {
       apple9_collect_color(nir, !fs_use_epilog && blend && blend[0].dual_source_by_location);
       nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
@@ -558,32 +558,49 @@ apple9_compile_graphics(nir_shader *nir, struct agx_shader_part *out,
    }
    /* As on Apple8, promote direct accesses to SSA, keep small arrays in
     * registers, and lower larger dynamically indexed arrays to scratch. */
-   nir_lower_array_deref_of_vec(nir, nir_var_function_temp, NULL,
-                               nir_lower_indirect_array_deref_of_vec_load |
-                               nir_lower_indirect_array_deref_of_vec_store);
-   nir_lower_vars_to_ssa(nir);
-   nir_lower_vars_to_scratch(nir, 128, glsl_get_natural_size_align_bytes,
-                              glsl_get_word_size_align_bytes);
-   nir_lower_indirect_derefs_to_if_else_trees(nir, nir_var_function_temp, ~0u);
+   pre_progress |= nir_lower_array_deref_of_vec(
+      nir, nir_var_function_temp, NULL,
+      nir_lower_indirect_array_deref_of_vec_load |
+         nir_lower_indirect_array_deref_of_vec_store);
+   pre_progress |= nir_lower_vars_to_ssa(nir);
+   pre_progress |= nir_lower_vars_to_scratch(nir, 128,
+                                             glsl_get_natural_size_align_bytes,
+                                             glsl_get_word_size_align_bytes);
+   pre_progress |= nir_lower_indirect_derefs_to_if_else_trees(
+      nir, nir_var_function_temp, ~0u);
    /* Frontends may supply vector NIR or pre-simplified scalar NIR. Expose
     * scalar constants to standard algebraic cleanup before expanding math
     * and output packing, rather than relying on a caller-specific pipeline.
+    * Pre-rasterization stages may have new post-preprocess lowering (vertex
+    * input defaults, clip-Z transform), so always run the early fixpoint loop
+    * there. For already-preprocessed Apple9 fragment shaders, skip the loop
+    * only when no temp/vector/continue lowering or scalar cleanup made progress.
     */
-   nir_lower_vars_to_ssa(nir);
-   nir_lower_alu_to_scalar(nir, NULL, NULL);
-   nir_lower_all_phis_to_scalar(nir);
-   bool progress;
-   do {
-      progress = apple9_opt_algebraic(nir);
-      progress |= nir_opt_constant_folding(nir);
-      progress |= nir_opt_copy_prop(nir);
-      progress |= nir_opt_remove_phis(nir);
-      progress |= nir_opt_undef(nir);
-      progress |= nir_opt_loop_unroll(nir);
-      progress |= nir_opt_dead_cf(nir);
-      progress |= nir_opt_dce(nir);
-      progress |= nir_opt_cse(nir);
-   } while (progress);
+   pre_progress |= nir_lower_vars_to_ssa(nir);
+   pre_progress |= nir_lower_alu_to_scalar(nir, NULL, NULL);
+   pre_progress |= nir_lower_all_phis_to_scalar(nir);
+   if (nir->info.stage == MESA_SHADER_FRAGMENT && !pre_progress &&
+       nir->info.io_lowered && nir->options == &apple9_nir_options) {
+      pre_progress |= nir_opt_constant_folding(nir);
+      pre_progress |= nir_opt_copy_prop(nir);
+      pre_progress |= nir_opt_remove_phis(nir);
+      pre_progress |= nir_opt_dead_cf(nir);
+   }
+   if (nir->info.stage != MESA_SHADER_FRAGMENT || pre_progress ||
+       !nir->info.io_lowered || nir->options != &apple9_nir_options) {
+      bool progress;
+      do {
+         progress = apple9_opt_algebraic(nir);
+         progress |= nir_opt_constant_folding(nir);
+         progress |= nir_opt_copy_prop(nir);
+         progress |= nir_opt_remove_phis(nir);
+         progress |= nir_opt_undef(nir);
+         progress |= nir_opt_loop_unroll(nir);
+         progress |= nir_opt_dead_cf(nir);
+         progress |= nir_opt_dce(nir);
+         progress |= nir_opt_cse(nir);
+      } while (progress);
+   }
 
    if (nir->info.stage == MESA_SHADER_FRAGMENT) {
       unsigned samples = blend ? MAX2(blend[0].samples, 1) : 1;

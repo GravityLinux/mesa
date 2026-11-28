@@ -172,8 +172,11 @@ struct agx_apple9_block *
 agx_apple9_block_create(struct agx_apple9_vir_program *program)
 {
    struct agx_apple9_block *block = calloc(1, sizeof(*block));
-   if (!block)
+   if (!block) {
+      if (program)
+         program->oom = true;
       return NULL;
+   }
    block->program = program;
    block->cfg_index = UINT_MAX;
    list_inithead(&block->instructions);
@@ -210,8 +213,11 @@ apple9_cfg_add_edge(struct agx_apple9_block *from, struct agx_apple9_block *to)
       if (!from->cfg_succs[s]) {
          struct agx_apple9_block **preds = realloc(
             to->cfg_preds, (to->num_cfg_preds + 1) * sizeof(*to->cfg_preds));
-         if (!preds)
+         if (!preds) {
+            if (from->program)
+               from->program->oom = true;
             return false;
+         }
          to->cfg_preds = preds;
          to->cfg_preds[to->num_cfg_preds++] = from;
          from->cfg_succs[s] = to;
@@ -244,8 +250,10 @@ agx_apple9_vir_build_logical_cfg(struct agx_apple9_vir_program *program)
       return true;
 
    struct hash_table *nir_blocks = _mesa_pointer_hash_table_create(NULL);
-   if (!nir_blocks)
+   if (!nir_blocks) {
+      program->oom = true;
       return false;
+   }
 
    for (struct agx_apple9_block *b = program->blocks; b; b = b->next) {
       /* Synthetic loop-mask restoration blocks carry no SSA dataflow. */
@@ -256,6 +264,7 @@ agx_apple9_vir_build_logical_cfg(struct agx_apple9_vir_program *program)
       if (b->nir && !_mesa_hash_table_search(nir_blocks, b->nir)) {
          if (!_mesa_hash_table_insert(nir_blocks, b->nir, b)) {
             _mesa_hash_table_destroy(nir_blocks, NULL);
+            program->oom = true;
             return false;
          }
       }
@@ -296,6 +305,7 @@ agx_apple9_vir_build_logical_cfg(struct agx_apple9_vir_program *program)
    if (!reachable || !stack) {
       free(reachable);
       free(stack);
+      program->oom = true;
       return false;
    }
    unsigned sp = 0;
@@ -710,12 +720,16 @@ agx_apple9_vir_ensure_value_capacity(struct agx_apple9_vir_program *program,
       capacity *= 2;
    }
    uint8_t *fixed = realloc(program->fixed_phys, capacity);
-   if (fixed == NULL)
+   if (fixed == NULL) {
+      program->oom = true;
       return false;
+   }
    program->fixed_phys = fixed;
    uint8_t *maximum = realloc(program->max_phys, capacity);
-   if (maximum == NULL)
+   if (maximum == NULL) {
+      program->oom = true;
       return false;
+   }
    program->max_phys = maximum;
    program->value_capacity = capacity;
    return true;
@@ -762,25 +776,35 @@ agx_apple9_vir_append_instruction(struct agx_apple9_vir_program *program)
 {
    agx_apple9_invalidate_uses(program);
    if (program->instruction_count == program->instruction_capacity) {
+      if (program->instruction_capacity > UINT32_MAX / 2) {
+         program->oom = true;
+         return NULL;
+      }
       unsigned capacity =
          program->instruction_capacity ? program->instruction_capacity * 2 : 16;
       void *resized = realloc(program->instructions,
                               capacity * sizeof(*program->instructions));
-      if (resized == NULL)
+      if (resized == NULL) {
+         program->oom = true;
          return NULL;
+      }
       program->instructions = resized;
       program->instruction_capacity = capacity;
    }
 
    if (!program->current_block) {
       struct agx_apple9_block *block = agx_apple9_block_create(program);
-      if (!block)
+      if (!block) {
+         program->oom = true;
          return NULL;
+      }
       agx_apple9_block_begin(program, block);
    }
    struct apple9_instruction_node *node = calloc(1, sizeof(*node));
-   if (!node)
+   if (!node) {
+      program->oom = true;
       return NULL;
+   }
    node->block = program->current_block;
    list_addtail(&node->link, &node->block->instructions);
    if (node->block != program->last_block || program->index_dirty) {
@@ -1495,19 +1519,26 @@ agx_apple9_vir_emit_phi_canonical(struct agx_apple9_vir_program *program,
       agx_apple9_block_last_instr(program->current_block);
    if (!agx_apple9_vir_phi_alloc_srcs(phi, num_preds)) {
       agx_apple9_vir_remove(program, phi);
+      program->oom = true;
       return AGX_APPLE9_VREG_INVALID;
    }
    return value;
 }
 
 bool
-agx_apple9_vir_canonicalize_phis(struct agx_apple9_vir_program *program)
+agx_apple9_vir_canonicalize_phis_ex(struct agx_apple9_vir_program *program,
+                                    bool *oom_out)
 {
+   if (oom_out)
+      *oom_out = false;
    if (!program)
       return false;
 
-   if (program->num_cfg_blocks == 0 && !agx_apple9_vir_build_logical_cfg(program))
+   if (program->num_cfg_blocks == 0 && !agx_apple9_vir_build_logical_cfg(program)) {
+      if (oom_out)
+         *oom_out = true;
       return false;
+   }
 
    agx_apple9_place_phis(program);
    agx_apple9_vir_ensure_indexed(program);
@@ -1521,6 +1552,9 @@ agx_apple9_vir_canonicalize_phis(struct agx_apple9_vir_program *program)
       free(phi_by_value);
       free(has_phi_srcs);
       free(to_remove);
+      program->oom = true;
+      if (oom_out)
+         *oom_out = true;
       return false;
    }
 
@@ -1552,6 +1586,9 @@ agx_apple9_vir_canonicalize_phis(struct agx_apple9_vir_program *program)
       unsigned num_preds = (blk && blk->cfg_active) ? blk->num_cfg_preds : 0;
       if (has_phi_srcs[ins->dest] || agx_apple9_vir_nr_srcs(ins) != num_preds) {
          if (!agx_apple9_vir_phi_alloc_srcs(ins, num_preds)) {
+            program->oom = true;
+            if (oom_out)
+               *oom_out = true;
             ok = false;
             goto done;
          }
@@ -1992,15 +2029,23 @@ agx_apple9_vir_append_live_out(struct agx_apple9_vir_program *program,
    }
 
    if (program->live_out_count == program->live_out_capacity) {
+      if (program->live_out_capacity > UINT32_MAX / 2) {
+         program->oom = true;
+         return false;
+      }
       unsigned capacity = MAX2(program->live_out_capacity * 2, 8);
       uint32_t *resized =
          realloc(program->live_out, capacity * sizeof(*program->live_out));
-      if (resized == NULL)
+      if (resized == NULL) {
+         program->oom = true;
          return false;
+      }
       program->live_out = resized;
       uint8_t *resized_reg = realloc(program->live_out_reg, capacity);
-      if (resized_reg == NULL)
+      if (resized_reg == NULL) {
+         program->oom = true;
          return false;
+      }
       program->live_out_reg = resized_reg;
       program->live_out_capacity = capacity;
    }
@@ -2055,8 +2100,10 @@ agx_apple9_analyze_uses(struct agx_apple9_vir_program *program)
    if (program->index_dirty)
       apple9_vir_refresh_index(program);
    struct agx_apple9_use_analysis *a = calloc(1, sizeof(*a));
-   if (!a)
+   if (!a) {
+      program->oom = true;
       return false;
+   }
    unsigned values = MAX2(program->value_count, 1), uses = 0;
    for (unsigned i = 0; i < program->instruction_count; ++i)
       uses += agx_apple9_vir_nr_srcs(program->instructions[i]);
@@ -2064,8 +2111,10 @@ agx_apple9_analyze_uses(struct agx_apple9_vir_program *program)
    a->first = calloc(values, sizeof(*a->first));
    a->last = calloc(values, sizeof(*a->last));
    a->uses = calloc(MAX2(uses, 1), sizeof(*a->uses));
-   if (!a->definitions || !a->first || !a->last || !a->uses)
+   if (!a->definitions || !a->first || !a->last || !a->uses) {
+      program->oom = true;
       goto fail;
+   }
    unsigned cursor = 0;
    for (unsigned i = 0; i < program->instruction_count; ++i) {
       struct agx_apple9_vir_instr *ins = program->instructions[i];
@@ -2749,12 +2798,13 @@ agx_apple9_prepare_publications(struct agx_apple9_vir_program *program,
    program->publication_capacity = vcap;
    if (!program->publication) {
       program->publication_capacity = 0;
+      program->oom = true;
       if (reason)
          *reason = "out of memory allocating Apple9 publications";
       return false;
    }
    if (!agx_apple9_analyze_uses(program)) {
-      if (reason)
+      if (program->oom && reason)
          *reason = "out of memory analyzing Apple9 VIR uses";
       return false;
    }
@@ -2778,7 +2828,6 @@ agx_apple9_allocate_publications(struct agx_apple9_vir_program *program,
    /* Do not deduplicate texture PUBLICATION_TUPLEs across samples: Apple9
     * TEXTURE_SAMPLE consumes its p0..pN coordinate publication on read, so a
     * second sample reading the same published tuple observes zeroed coords. */
-retry:
    if (!agx_apple9_prepare_publications(program, reason))
       return false;
 
@@ -2787,18 +2836,239 @@ retry:
    program->phys_capacity = vcap;
    if (!program->phys) {
       program->phys_capacity = 0;
+      program->oom = true;
       if (reason)
          *reason = "out of memory allocating Apple9 publications";
       return false;
    }
-   memset(program->phys, AGX_APPLE9_PHYS_INVALID, program->value_count);
-   program->publication_count = 0;
-   unsigned end[AGX_APPLE9_PUBLICATION_COUNT] = {0};
-   bool used[AGX_APPLE9_PUBLICATION_COUNT] = {false};
+
+   unsigned nr_pubs = 0;
+   unsigned nr_tex = 0;
    for (unsigned i = 0; i < program->instruction_count; ++i) {
       const struct agx_apple9_vir_instr *ins = program->instructions[i];
+      if (agx_apple9_vir_publishes(ins))
+         ++nr_pubs;
+      else if (ins->op == AGX_APPLE9_VIR_TEXTURE_SAMPLE)
+         ++nr_tex;
+   }
+
+   if (nr_pubs == 0) {
+      memset(program->phys, AGX_APPLE9_PHYS_INVALID, program->value_count);
+      program->publication_count = 0;
+      return true;
+   }
+
+   struct apple9_pub_tex {
+      struct agx_apple9_vir_instr *ins;
+      struct agx_apple9_vir_instr *handoff_ins;
+      bool borrows_pub;
+   };
+   struct apple9_pub_rec {
+      struct agx_apple9_vir_instr *ins;
+      struct agx_apple9_vir_instr *last_direct_consumer;
+      struct agx_apple9_block *last_live_out_block;
+      unsigned tex_start;
+      unsigned tex_end;
+      bool escapes;
+   };
+
+   struct apple9_pub_rec *pubs = calloc(nr_pubs, sizeof(*pubs));
+   struct apple9_pub_tex *tex = nr_tex ? calloc(nr_tex, sizeof(*tex)) : NULL;
+   unsigned *pos_to_tex =
+      nr_tex ? malloc(MAX2(program->instruction_count, 1u) * sizeof(*pos_to_tex))
+             : NULL;
+   struct util_dynarray tex_consumers = UTIL_DYNARRAY_INIT;
+   bool ok = pubs && (!nr_tex || (tex && pos_to_tex));
+   if (!ok) {
+      free(pubs);
+      free(tex);
+      free(pos_to_tex);
+      program->oom = true;
+      if (reason)
+         *reason = "out of memory allocating Apple9 publications";
+      return false;
+   }
+
+   if (nr_tex) {
+      memset(pos_to_tex, 0xff,
+             MAX2(program->instruction_count, 1u) * sizeof(*pos_to_tex));
+      unsigned ti = 0;
+      for (unsigned i = 0; i < program->instruction_count; ++i) {
+         struct agx_apple9_vir_instr *ins = program->instructions[i];
+         if (ins->op != AGX_APPLE9_VIR_TEXTURE_SAMPLE)
+            continue;
+         pos_to_tex[i] = ti;
+         tex[ti].ins = ins;
+         unsigned h = apple9_texture_handoff(program, i);
+         tex[ti].handoff_ins = (h != UINT_MAX && h < program->instruction_count)
+                                  ? program->instructions[h] : NULL;
+         bool borrows = false;
+         for (unsigned s = 0; s < ins->nr_srcs; ++s)
+            borrows |= program->publication[ins->src[s]];
+         tex[ti].borrows_pub = borrows;
+         ++ti;
+      }
+   }
+
+   /* Precompute cross-block live_out end blocks for all publications in one
+    * linear pass over blocks instead of scanning all blocks per publication. */
+   bool any_live_out = false;
+   for (struct agx_apple9_block *b = program->blocks; b; b = b->next) {
+      if (b->live_out) {
+         any_live_out = true;
+         break;
+      }
+   }
+   struct agx_apple9_block **pub_live_out_blk = NULL;
+   if (any_live_out && program->value_count > 0) {
+      unsigned vwords = BITSET_WORDS(program->value_count);
+      BITSET_WORD *pub_mask = calloc(vwords, sizeof(BITSET_WORD));
+      unsigned *nz_words = malloc(MIN2(nr_pubs, vwords) * sizeof(*nz_words));
+      pub_live_out_blk =
+         calloc(program->value_count, sizeof(*pub_live_out_blk));
+      if (!pub_mask || !nz_words || !pub_live_out_blk) {
+         free(pub_mask);
+         free(nz_words);
+         free(pub_live_out_blk);
+         free(pubs);
+         free(tex);
+         free(pos_to_tex);
+         util_dynarray_fini(&tex_consumers);
+         program->oom = true;
+         if (reason)
+            *reason = "out of memory allocating Apple9 publications";
+         return false;
+      }
+      unsigned nr_nz = 0;
+      for (unsigned i = 0; i < program->instruction_count; ++i) {
+         const struct agx_apple9_vir_instr *ins = program->instructions[i];
+         if ((ins->op == AGX_APPLE9_VIR_PUBLICATION_TUPLE ||
+              ins->encoding == AGX_APPLE9_ENC_LOGIC_EXPORT) &&
+             ins->dest < program->value_count) {
+            unsigned w = BITSET_BITWORD(ins->dest);
+            if (!pub_mask[w])
+               nz_words[nr_nz++] = w;
+            BITSET_SET(pub_mask, ins->dest);
+         }
+      }
+      for (struct agx_apple9_block *b = program->blocks; b; b = b->next) {
+         unsigned boundary = b->next ? b->next->start_index
+                                     : program->instruction_count;
+         if (boundary <= b->start_index || !b->live_out)
+            continue;
+         for (unsigned wi = 0; wi < nr_nz; ++wi) {
+            unsigned w = nz_words[wi];
+            if (w >= b->live_words)
+               continue;
+            BITSET_WORD bits = b->live_out[w] & pub_mask[w];
+            while (bits) {
+               unsigned bit = u_bit_scan(&bits);
+               unsigned v = w * BITSET_WORDBITS + bit;
+               if (v < program->value_count)
+                  pub_live_out_blk[v] = b;
+            }
+         }
+      }
+      free(pub_mask);
+      free(nz_words);
+   }
+
+   unsigned pi = 0;
+   for (unsigned i = 0; i < program->instruction_count; ++i) {
+      struct agx_apple9_vir_instr *ins = program->instructions[i];
       if (!agx_apple9_vir_publishes(ins))
          continue;
+      struct apple9_pub_rec *rec = &pubs[pi++];
+      rec->ins = ins;
+      rec->tex_start = util_dynarray_num_elements(&tex_consumers, unsigned);
+      if (ins->op != AGX_APPLE9_VIR_PUBLICATION_TUPLE &&
+          ins->encoding != AGX_APPLE9_ENC_LOGIC_EXPORT) {
+         rec->escapes = true;
+         rec->tex_end = rec->tex_start;
+         continue;
+      }
+      unsigned last_direct_pos = 0;
+      for (unsigned c = 0; c < ins->dest_components && !rec->escapes; ++c) {
+         for (const struct agx_apple9_use *use =
+                 agx_apple9_uses(program, ins->dest + c);
+              use; use = use->next) {
+            struct agx_apple9_vir_instr *sample = use->instruction;
+            unsigned position = apple9_node(sample)->position;
+            if (sample->op == AGX_APPLE9_VIR_COVERAGE ||
+                sample->op == AGX_APPLE9_VIR_DEPTH_STORE ||
+                sample->op == AGX_APPLE9_VIR_BLOCK_IMAGE_STORE ||
+                sample->op == AGX_APPLE9_VIR_IMAGE_STORE) {
+               if (!rec->last_direct_consumer || position > last_direct_pos) {
+                  rec->last_direct_consumer = sample;
+                  last_direct_pos = position;
+               }
+               continue;
+            }
+            if (sample->op != AGX_APPLE9_VIR_TEXTURE_SAMPLE) {
+               rec->escapes = true;
+               break;
+            }
+            unsigned ti = pos_to_tex[position];
+            assert(ti < nr_tex);
+            unsigned *slot = util_dynarray_grow(&tex_consumers, unsigned, 1);
+            if (!slot) {
+               free(pos_to_tex);
+               free(pub_live_out_blk);
+               free(pubs);
+               free(tex);
+               util_dynarray_fini(&tex_consumers);
+               program->oom = true;
+               if (reason)
+                  *reason = "out of memory allocating Apple9 publications";
+               return false;
+            }
+            *slot = ti;
+         }
+      }
+      rec->tex_end = util_dynarray_num_elements(&tex_consumers, unsigned);
+      if (!rec->escapes && pub_live_out_blk && ins->dest < program->value_count)
+         rec->last_live_out_block = pub_live_out_blk[ins->dest];
+   }
+   free(pos_to_tex);
+   free(pub_live_out_blk);
+
+   const unsigned *tex_cons_arr = util_dynarray_begin(&tex_consumers);
+   bool did_retry = false;
+
+retry:
+   if (program->value_count > program->publication_capacity) {
+      unsigned new_cap = MAX2(program->value_count,
+                              program->publication_capacity * 2u);
+      bool *new_pub = realloc(program->publication, new_cap * sizeof(bool));
+      uint8_t *new_phys = realloc(program->phys, new_cap);
+      if (!new_pub || !new_phys) {
+         if (new_pub)
+            program->publication = new_pub;
+         if (new_phys)
+            program->phys = new_phys;
+         free(pubs);
+         free(tex);
+         util_dynarray_fini(&tex_consumers);
+         program->oom = true;
+         if (reason)
+            *reason = "out of memory allocating Apple9 publications";
+         return false;
+      }
+      memset(new_pub + program->publication_capacity, 0,
+             (new_cap - program->publication_capacity) * sizeof(bool));
+      program->publication = new_pub;
+      program->phys = new_phys;
+      program->publication_capacity = program->phys_capacity = new_cap;
+   }
+   memset(program->phys, AGX_APPLE9_PHYS_INVALID, program->value_count);
+   program->publication_count = 0;
+
+   unsigned end[AGX_APPLE9_PUBLICATION_COUNT] = {0};
+   bool used[AGX_APPLE9_PUBLICATION_COUNT] = {false};
+   for (unsigned p = 0; p < nr_pubs; ++p) {
+      const struct apple9_pub_rec *rec = &pubs[p];
+      const struct agx_apple9_vir_instr *ins = rec->ins;
+      unsigned i = apple9_node(ins)->position;
       unsigned width = ins->dest_components;
       unsigned bound = agx_apple9_publication_bound(ins);
       unsigned align = MAX2(agx_apple9_encoding_info(ins->encoding)
@@ -2842,22 +3112,23 @@ retry:
           * overlap in flight before waiting, then retry with the shortened
           * lifetime. Each repair completes one previously pending result, so
           * retries terminate even when the pressure cannot be relieved. */
-         unsigned victim = UINT_MAX;
-         for (unsigned t = 0; t < i; ++t) {
-            const struct agx_apple9_vir_instr *sample =
-               program->instructions[t];
-            if (sample->op != AGX_APPLE9_VIR_TEXTURE_SAMPLE ||
-                apple9_texture_handoff(program, t) < i)
+         unsigned victim_ti = UINT_MAX;
+         for (unsigned ti = 0; ti < nr_tex; ++ti) {
+            if (!tex[ti].borrows_pub)
                continue;
-            bool borrows_publication = false;
-            for (unsigned s = 0; s < sample->nr_srcs; ++s)
-               borrows_publication |= program->publication[sample->src[s]];
-            if (!borrows_publication)
+            unsigned t = apple9_node(tex[ti].ins)->position;
+            if (t >= i)
+               break;
+            unsigned h = tex[ti].handoff_ins
+                            ? apple9_node(tex[ti].handoff_ins)->position
+                            : UINT_MAX;
+            if (h < i)
                continue;
-            victim = t;
+            victim_ti = ti;
             break;
          }
-         if (victim != UINT_MAX) {
+         if (victim_ti != UINT_MAX) {
+            unsigned victim = apple9_node(tex[victim_ti].ins)->position;
             struct agx_apple9_block *victim_blk =
                agx_apple9_instr_block(program->instructions[victim]);
             unsigned insert_pos = victim + 1;
@@ -2872,18 +3143,50 @@ retry:
                insert_pos++;
             }
             if (!agx_apple9_materialize_pending_result_at(program, victim,
-                                                      insert_pos, reason))
+                                                          insert_pos, reason)) {
+               free(pubs);
+               free(tex);
+               util_dynarray_fini(&tex_consumers);
                return false;
+            }
             /* One result read completes the entire tuple. Keep that handoff
              * even if its scalar result is dead; ordinary identity copies
              * for the other components can coalesce through shared SSA. */
             program->instructions[insert_pos]->publication_handoff = true;
+            tex[victim_ti].handoff_ins = program->instructions[insert_pos];
+            did_retry = true;
             goto retry;
          }
          *reason = "Apple9 allocator exhausted export publication slots";
+         free(pubs);
+         free(tex);
+         util_dynarray_fini(&tex_consumers);
          return false;
       }
-      unsigned last = agx_apple9_publication_end(program, i);
+
+      unsigned last;
+      if (rec->escapes) {
+         last = program->instruction_count;
+      } else {
+         last = i;
+         if (rec->last_direct_consumer)
+            last = MAX2(last, apple9_node(rec->last_direct_consumer)->position);
+         for (unsigned tc = rec->tex_start; tc < rec->tex_end; ++tc) {
+            unsigned ti = tex_cons_arr[tc];
+            unsigned h = tex[ti].handoff_ins
+                            ? apple9_node(tex[ti].handoff_ins)->position
+                            : program->instruction_count;
+            last = MAX2(last, h);
+         }
+         if (rec->last_live_out_block) {
+            struct agx_apple9_block *b = rec->last_live_out_block;
+            unsigned boundary =
+               b->next ? b->next->start_index : program->instruction_count;
+            if (boundary > b->start_index)
+               last = MAX2(last, boundary - 1);
+         }
+      }
+
       for (unsigned c = 0; c < width; ++c) {
          program->phys[ins->dest + c] = slot + c;
          used[slot + c] = true;
@@ -2891,6 +3194,14 @@ retry:
       }
       program->publication_count = MAX2(program->publication_count, slot + width);
    }
+
+   free(pubs);
+   free(tex);
+   util_dynarray_fini(&tex_consumers);
+
+   if (did_retry && !apple9_propagate_source_register_classes(program, reason))
+      return false;
+
    return true;
 }
 
