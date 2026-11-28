@@ -237,7 +237,6 @@ TEST_F(Apple9RaTest, CrossBlockLoopSpillingAndScratchCycleAtBound)
 
       auto opts = validated_opts();
       opts.max_gprs = 16;
-      opts.disable_uniform_remat = true;
       opts.skip_schedule = true;
       apple9_ra_assign_result res = {};
       ASSERT_TRUE(apple9_ra_allocate_native(&p, &opts, &res)) << (res.error ?: "");
@@ -777,21 +776,15 @@ TEST_F(Apple9RaTest, SpillTupleRematHoistRepairSsaAndCoalesce)
       EXPECT_TRUE(saw_tuple);
    }
 
-   /* 2. Immutable uniform remat achieves 0 spills; mutable STORE_UNIFORM disables it. */
-   for (bool mut : {false, true}) {
+   /* 2. Immediate leaf remat achieves 0 spills; non-leaf values still spill. */
+   for (bool spill_required : {false, true}) {
       agx_apple9_vir_finish(&p);
       agx_apple9_vir_init(&p);
       auto *b0 = agx_apple9_block_create(&p);
       agx_apple9_block_begin(&p, b0);
-      if (mut) {
-         uint32_t w = imm(7);
-         ASSERT_TRUE(agx_apple9_vir_emit_side_effect(&p, AGX_APPLE9_VIR_STORE_UNIFORM, &w, 1, 0));
-      }
       uint32_t ex[10];
-      for (unsigned i = 0; i < 10; ++i) {
-         uint32_t u = agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_IOR_UNIFORM, nullptr, 0, i);
-         ex[i] = iadd(u, imm(i + 1));
-      }
+      for (unsigned i = 0; i < 10; ++i)
+         ex[i] = spill_required ? get_sr(i) : imm(i + 1);
       uint32_t acc = ex[9];
       for (int i = 8; i >= 0; --i)
          acc = iadd(acc, ex[i]);
@@ -801,12 +794,11 @@ TEST_F(Apple9RaTest, SpillTupleRematHoistRepairSsaAndCoalesce)
       ScopedSpillState scoped;
       auto &st = scoped.st;
       auto opts = apple9_ra_spill_default_options();
-      opts.max_gprs = mut ? (5u + APPLE9_RA_SPILL_RESERVED_GPRS) : 8u;
-      opts.remat_only = !mut;
+      opts.max_gprs = spill_required ? (5u + APPLE9_RA_SPILL_RESERVED_GPRS) : 6u;
+      opts.remat_only = !spill_required;
       opts.reserved_gprs = 0;
       ASSERT_TRUE(apple9_ra_spill(&p, &st, &opts));
-      EXPECT_EQ(st.uniform_remat_used, !mut);
-      EXPECT_EQ(st.has_spills, mut);
+      EXPECT_EQ(st.has_spills, spill_required);
    }
 
    /* 3. Loop-invariant spill hoisting moves stores from loop into preheader. */

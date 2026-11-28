@@ -36,9 +36,6 @@ struct apple9_ra_assign_options {
     * apple9_ra_pressure_schedule_opts(). */
    bool latency_schedule;
 
-   /* Disable immutable-uniform pure-ALU rematerialization when spilling. */
-   bool disable_uniform_remat;
-
    /* Run apple9_ra_validate_ssa() before scheduling/assignment and
     * apple9_ra_validate_post_ra() after phi-edge lowering. */
    bool validate;
@@ -90,7 +87,6 @@ apple9_ra_assign_default_options(void)
    opts.max_gprs = AGX_APPLE9_GPR_COUNT;
    opts.reserved_gprs = 0;
    opts.latency_schedule = false;
-   opts.disable_uniform_remat = false;
    opts.validate = false;
    opts.keep_ssa_ir = false;
    opts.phys_out = NULL;

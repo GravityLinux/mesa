@@ -527,7 +527,7 @@ node_size(const struct spill_ctx *ctx, unsigned node)
 }
 
 /* -------------------------------------------------------------------------
- * Direct on-VIR immutable-uniform pure-ALU rematerialization (<= 4 ops)
+ * Direct on-VIR immediate leaf rematerialization (VIR_IMM)
  * ------------------------------------------------------------------------- */
 
 static bool
@@ -539,169 +539,13 @@ can_remat_leaf(const struct agx_apple9_vir_instr *I, const BITSET_WORD *is_pub,
           !BITSET_TEST(is_pub, I->dst.value);
 }
 
-static bool
-apple9_vir_remat_alu(const struct agx_apple9_vir_instr *I,
-                     const BITSET_WORD *is_pub, unsigned n)
-{
-   if (!a9_dst_is_ssa(I->dst) || I->dst.comps != 1 ||
-       I->dst.value >= n || BITSET_TEST(is_pub, I->dst.value) ||
-       !agx_apple9_instr_is_pure_alu(I))
-      return false;
-
-   switch (I->op) {
-   case AGX_APPLE9_VIR_IOR_UNIFORM:
-   case AGX_APPLE9_VIR_IADD:
-   case AGX_APPLE9_VIR_ISUB:
-   case AGX_APPLE9_VIR_IAND:
-   case AGX_APPLE9_VIR_IOR:
-   case AGX_APPLE9_VIR_IXOR:
-   case AGX_APPLE9_VIR_ISHR:
-   case AGX_APPLE9_VIR_USHR:
-   case AGX_APPLE9_VIR_ISHL:
-   case AGX_APPLE9_VIR_FADD:
-   case AGX_APPLE9_VIR_FSUB:
-   case AGX_APPLE9_VIR_FMUL:
-   case AGX_APPLE9_VIR_FADD_IMM:
-   case AGX_APPLE9_VIR_FMUL_IMM:
-   case AGX_APPLE9_VIR_SELECT:
-   case AGX_APPLE9_VIR_BIT_COUNT:
-   case AGX_APPLE9_VIR_BIT_REVERSE:
-   case AGX_APPLE9_VIR_UFIND_MSB:
-   case AGX_APPLE9_VIR_U2F32:
-   case AGX_APPLE9_VIR_I2F32:
-   case AGX_APPLE9_VIR_F2I32:
-   case AGX_APPLE9_VIR_F2U32:
-      return true;
-   default:
-      return false;
-   }
-}
-
-static unsigned
-find_apple9_remat(struct agx_apple9_vir_program *program,
-                  struct apple9_ra_spill_state *state,
-                  const struct apple9_ra_spill_options *opts,
-                  struct agx_apple9_block **cfg_blocks, unsigned num_blocks,
-                  const BITSET_WORD *is_pub, const uint8_t *widths,
-                  struct agx_apple9_vir_instr **remat, void *memctx,
-                  unsigned n, unsigned max_extra)
-{
-   /* Preamble writes make uniforms mutable, so forbid uniform-reading recipes
-    * while still discovering pure literal-only ALU chains. */
-   bool allow_uniform_remat = !opts->disable_uniform_remat;
-   for (unsigned bi = 0; bi < num_blocks && allow_uniform_remat; ++bi) {
-      for (struct agx_apple9_vir_instr *I = agx_apple9_block_first_instr(cfg_blocks[bi]);
-           I; I = agx_apple9_instr_next(I)) {
-         if (I->op == AGX_APPLE9_VIR_STORE_UNIFORM) {
-            allow_uniform_remat = false;
-            break;
-         }
-      }
-   }
-
-   uint8_t *cost = rzalloc_array(memctx, uint8_t, MAX2(n, 1u));
-   unsigned *peak = rzalloc_array(memctx, unsigned, MAX2(n, 1u));
-   bool *uses_uniform = rzalloc_array(memctx, bool, MAX2(n, 1u));
-   if (!cost || !peak || !uses_uniform)
-      return 0;
-
-   for (unsigned bi = 0; bi < num_blocks; ++bi) {
-      for (struct agx_apple9_vir_instr *I = agx_apple9_block_first_instr(cfg_blocks[bi]);
-           I; I = agx_apple9_instr_next(I)) {
-         if (can_remat_leaf(I, is_pub, n)) {
-            cost[I->dst.value] = 1;
-            peak[I->dst.value] = widths[I->dst.value];
-         }
-      }
-   }
-
-   unsigned extra = 0;
-   bool progress;
-   do {
-      progress = false;
-      for (unsigned bi = 0; bi < num_blocks; ++bi) {
-         for (struct agx_apple9_vir_instr *I = agx_apple9_block_first_instr(cfg_blocks[bi]);
-              I; I = agx_apple9_instr_next(I)) {
-            if (!apple9_vir_remat_alu(I, is_pub, n) || cost[I->dst.value])
-               continue;
-
-            bool reads_uniform = (I->op == AGX_APPLE9_VIR_IOR_UNIFORM);
-            unsigned nr_srcs = agx_apple9_vir_nr_srcs(I);
-            for (unsigned s = 0; s < nr_srcs; ++s) {
-               if (a9_src_at(I, s).kind == A9_LOC_UNIFORM)
-                  reads_uniform = true;
-            }
-            if (reads_uniform && !allow_uniform_remat)
-               continue;
-
-            unsigned total = 1, held = 0, demand = 0;
-            bool chain_uniform = reads_uniform;
-            for (unsigned s = 0; s < nr_srcs; ++s) {
-               struct a9_src src = a9_src_at(I, s);
-               if (!a9_src_is_ssa(src))
-                  continue;
-               uint32_t sv = src.value;
-               if (sv >= n || BITSET_TEST(is_pub, sv) || !cost[sv]) {
-                  total = 5;
-                  break;
-               }
-               chain_uniform |= uses_uniform[sv];
-               total += cost[sv];
-               demand = MAX2(demand, held + peak[sv]);
-               held += widths[sv];
-            }
-
-            if (total <= 4 && (!chain_uniform || allow_uniform_remat)) {
-               unsigned width = widths[I->dst.value];
-               demand = MAX2(demand, held + width);
-               if (demand - width > max_extra)
-                  continue;
-               peak[I->dst.value] = demand;
-               extra = MAX2(extra, demand - width);
-               cost[I->dst.value] = total;
-               uses_uniform[I->dst.value] = chain_uniform;
-               remat[I->dst.value] = I;
-               if (chain_uniform)
-                  state->uniform_remat_used = true;
-               progress = true;
-            }
-         }
-      }
-   } while (progress);
-
-   return extra;
-}
-
 static struct agx_apple9_vir_instr *
 remat_to_at(struct spill_ctx *ctx, struct agx_apple9_block *block,
             struct agx_apple9_vir_instr *before, uint32_t dst, unsigned node)
 {
    struct agx_apple9_vir_instr *orig = ctx->remat[node];
-   assert(orig && (can_remat_leaf(orig, ctx->is_pub, ctx->n) ||
-                   apple9_vir_remat_alu(orig, ctx->is_pub, ctx->n)));
-
-   struct a9_src new_srcs[AGX_APPLE9_MAX_VIR_SRCS];
-   unsigned nr_srcs = agx_apple9_vir_nr_srcs(orig);
-   assert(nr_srcs <= AGX_APPLE9_MAX_VIR_SRCS);
-
-   for (unsigned s = 0; s < nr_srcs; ++s) {
-      struct a9_src src = a9_src_at(orig, s);
-      src.kill = 0;
-      src.retain = 0;
-      if (a9_src_is_ssa(src)) {
-         uint32_t tmp = AGX_APPLE9_VREG_INVALID;
-         if (!apple9_ra_vir_grow_values(ctx->program, ctx->state, 1, &tmp)) {
-            ctx->state->oom = true;
-            ctx->failed = true;
-            return NULL;
-         }
-         ctx->state->value_width[tmp] = 1;
-         if (!remat_to_at(ctx, block, before, tmp, src.value))
-            return NULL;
-         src.value = tmp;
-      }
-      new_srcs[s] = src;
-   }
+   assert(orig && can_remat_leaf(orig, ctx->is_pub, ctx->n));
+   assert(agx_apple9_vir_nr_srcs(orig) == 0);
 
    struct agx_apple9_block *saved = ctx->program->current_block;
    ctx->program->current_block = block;
@@ -722,8 +566,6 @@ remat_to_at(struct spill_ctx *ctx, struct agx_apple9_block *block,
       return NULL;
    }
    copy->dst = a9_dst_ssa(dst, 1);
-   for (unsigned s = 0; s < nr_srcs; ++s)
-      *a9_src_ptr(copy, s) = new_srcs[s];
 
    vir_insert_at(ctx->program, block, before, copy);
    return copy;
@@ -2242,7 +2084,7 @@ apple9_ra_spill(struct agx_apple9_vir_program *program,
       state->value_width[v] = widths[v];
 
    /* Compute minimum simultaneous GPRs required by any single instruction so
-    * rematerialization scratch temporaries never shrink k below legality. */
+    * we fail cleanly if k cannot legally execute the program. */
    unsigned minimum = 0;
    for (unsigned bi = 0; bi < num_blocks; ++bi) {
       for (struct agx_apple9_vir_instr *I = agx_apple9_block_first_instr(cfg_blocks[bi]);
@@ -2276,11 +2118,6 @@ apple9_ra_spill(struct agx_apple9_vir_program *program,
       ralloc_free(memctx);
       return false;
    }
-
-   unsigned extra_remat = find_apple9_remat(program, state, &opts, cfg_blocks,
-                                            num_blocks, is_pub, widths, remat,
-                                            memctx, n, k - minimum);
-   k -= extra_remat;
 
    /* Step 1: Fresh liveness + global next-use distances. */
    if (!vir_compute_liveness(program, cfg_blocks, is_pub, direct_lanes, state,

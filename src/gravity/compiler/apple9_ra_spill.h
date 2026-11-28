@@ -51,9 +51,6 @@ struct apple9_ra_spill_state {
    /* True if any real RA_MEM spill was emitted (as opposed to remat-only). */
    bool has_spills;
 
-   /* True if immutable-uniform pure-ALU rematerialization was used. */
-   bool uniform_remat_used;
-
    /* True if apple9_ra_spill() failed due to a host memory allocation error. */
    bool oom;
 };
@@ -70,10 +67,6 @@ struct apple9_ra_spill_options {
 
    /* If true, do not emit RA_MEM spills; only rematerialize. */
    bool remat_only;
-
-   /* If true, disable immutable-uniform pure-ALU rematerialization (only
-    * VIR_IMM constants remain rematerializable). */
-   bool disable_uniform_remat;
 
    /* If true, keep a phi in GPR when at least one predecessor holds its source
     * in GPR (reloading on other edges); if false, spill the phi if any source
@@ -95,7 +88,6 @@ apple9_ra_spill_default_options(void)
    opts.reserved_gprs = 0;
    opts.spill_reserved_gprs = APPLE9_RA_SPILL_RESERVED_GPRS;
    opts.remat_only = false;
-   opts.disable_uniform_remat = false;
    opts.spill_partial_phi_sources = true;
    opts.hoist_loop_invariant = true;
    opts.track_spill_homes = true;
@@ -135,7 +127,7 @@ apple9_ra_value_width(const struct apple9_ra_spill_state *state, uint32_t v)
  * in 32-bit GPR units (0..95) + RA_MEM spill class (0..8191 words = 32 KiB).
  *
  * - Ensures logical CFG and canonical variable-arity VIR_PHI form.
- * - Finds immutable-uniform pure-ALU rematerialization trees (<= 4 ops).
+ * - Rematerializes VIR_IMM constant leaves instead of spilling them.
  * - Runs Braun-Hack MIN spilling, block-boundary coupling, and loop-invariant
  *   spill hoisting over logical loop headers.
  * - Emits cross-class VIR_MOV (RA_GPR <-> RA_MEM) for Phase 2 physical spill

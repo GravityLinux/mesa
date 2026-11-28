@@ -26,7 +26,6 @@
 #include "apple9_ra_internal.h"
 #include "agx_apple9_ir_priv.h"
 #include "apple9_ra_sched.h"
-#include "agx_compile.h"
 #include "agx_debug.h"
 
 #include "util/bitscan.h"
@@ -2998,108 +2997,6 @@ a9_assign_block(struct a9_ra_ctx *rctx, struct agx_apple9_block *block)
    return true;
 }
 
-/* Estimate peak simultaneously in-flight dead destination lanes written by
- * multi-component async producers (e.g. vec4 TEXTURE_SAMPLE where only 1-2
- * channels are consumed). Hardware still writes all destination lanes
- * asynchronously, so assign_bound needs room for these dead lanes to avoid
- * forcing WAW WAIT stalls during back-to-back async issue. */
-static unsigned
-a9_calc_async_dead_gprs(const struct agx_apple9_vir_program *program,
-                        const struct apple9_ra_spill_state *spill,
-                        void *memctx)
-{
-   const unsigned vcount = program->value_count;
-   if (!vcount)
-      return 0;
-
-   BITSET_WORD *used = BITSET_RZALLOC(memctx, vcount);
-   if (!used)
-      return 0;
-
-   for (struct agx_apple9_block *b = program->blocks; b; b = b->next) {
-      if (!b->cfg_active)
-         continue;
-      for (struct agx_apple9_vir_instr *ins = agx_apple9_block_first_instr(b);
-           ins; ins = agx_apple9_instr_next(ins)) {
-         if (ins->op == AGX_APPLE9_VIR_SPLIT && ins->nr_srcs >= 1) {
-            /* VIR_SPLIT reads the full contiguous dst.comps-wide source
-             * tuple starting at ins->srcs[0] (matching liveness). */
-            unsigned w = ins->dst.comps;
-            uint32_t s0 = a9_src_at(ins, 0).value;
-            for (unsigned c = 0; c < w; ++c) {
-               uint32_t v = s0 + c;
-               if (v < vcount)
-                  BITSET_SET(used, v);
-            }
-            continue;
-         }
-         const unsigned nr_srcs = agx_apple9_vir_nr_srcs(ins);
-         for (unsigned s = 0; s < nr_srcs; ++s) {
-            uint32_t sv = agx_apple9_vir_src(ins, s);
-            if (sv < vcount)
-               BITSET_SET(used, sv);
-         }
-      }
-   }
-
-   unsigned peak_dead = 0;
-   for (struct agx_apple9_block *b = program->blocks; b; b = b->next) {
-      if (!b->cfg_active)
-         continue;
-      struct {
-         uint32_t dest;
-         uint8_t comps;
-         uint8_t dead;
-         bool active;
-      } pending[6] = {0};
-      unsigned next_slot = 0;
-      unsigned cur_dead = 0;
-
-      for (struct agx_apple9_vir_instr *ins = agx_apple9_block_first_instr(b);
-           ins; ins = agx_apple9_instr_next(ins)) {
-         const bool is_split = ins->op == AGX_APPLE9_VIR_SPLIT && ins->nr_srcs >= 1;
-         const unsigned count = is_split ? ins->dst.comps : agx_apple9_vir_nr_srcs(ins);
-         const uint32_t split_base = is_split ? a9_src_at(ins, 0).value : 0u;
-         for (unsigned idx = 0; idx < count; ++idx) {
-            uint32_t sv = is_split ? (split_base + idx) : agx_apple9_vir_src(ins, idx);
-            for (unsigned k = 0; k < ARRAY_SIZE(pending); ++k) {
-               if (pending[k].active && sv >= pending[k].dest &&
-                   sv < pending[k].dest + pending[k].comps) {
-                  cur_dead -= pending[k].dead;
-                  pending[k].active = false;
-               }
-            }
-         }
-         if (!a9_dst_is_ssa(ins->dst) || ins->dst.comps <= 1 ||
-             apple9_ra_value_is_mem(spill, ins->dst.value) ||
-             !agx_apple9_instr_is_async_producer(ins))
-            continue;
-
-         unsigned dead = 0;
-         for (unsigned c = 0; c < ins->dst.comps; ++c) {
-            if (ins->dst.value + c < vcount &&
-                !BITSET_TEST(used, ins->dst.value + c))
-               dead++;
-         }
-         if (!dead)
-            continue;
-
-         if (pending[next_slot].active)
-            cur_dead -= pending[next_slot].dead;
-         pending[next_slot].dest = ins->dst.value;
-         pending[next_slot].comps = ins->dst.comps;
-         pending[next_slot].dead = (uint8_t)dead;
-         pending[next_slot].active = true;
-         next_slot = (next_slot + 1u) % ARRAY_SIZE(pending);
-         cur_dead += dead;
-         peak_dead = MAX2(peak_dead, cur_dead);
-      }
-   }
-
-   ralloc_free(used);
-   return MIN2(peak_dead, 18u);
-}
-
 static void
 a9_add_fma_peer_dir(struct a9_fma_peers *peers, uint32_t a, uint32_t b,
                     unsigned weight)
@@ -3185,24 +3082,6 @@ a9_instr_compact_alu_eligible(const struct agx_apple9_vir_instr *ins)
 /* =========================================================================
  * Main Entry Points: apple9_ra_allocate_native() & agx_apple9_allocate_shared()
  * ========================================================================= */
-
-static unsigned
-a9_compute_assign_bound(const struct agx_apple9_vir_program *program,
-                        const struct apple9_ra_spill_state *spill,
-                        unsigned effective_demand, unsigned spill_headroom,
-                        unsigned max_gprs, void *memctx)
-{
-   unsigned async_dead_pad = a9_calc_async_dead_gprs(program, spill, memctx);
-   unsigned target_demand =
-      MIN2(MAX2(effective_demand + async_dead_pad + spill_headroom, 6u),
-           max_gprs);
-   unsigned tier_gprs =
-      agx_occupancy_for_register_count(2u * target_demand).max_registers / 2u;
-   if (tier_gprs > 64u && target_demand <= 64u)
-      tier_gprs = 64u;
-   tier_gprs = MIN2(tier_gprs, max_gprs);
-   return MIN2(MAX2(target_demand, tier_gprs), max_gprs);
-}
 
 static bool
 a9_prepare_scheduled(struct agx_apple9_vir_program *program,
@@ -3381,7 +3260,6 @@ a9_allocate_prepared(struct agx_apple9_vir_program *program,
       sopts.max_gprs = spill_target;
       sopts.reserved_gprs = reserved;
       sopts.spill_reserved_gprs = spill_reserved;
-      sopts.disable_uniform_remat = opts.disable_uniform_remat;
       sopts.spill_partial_phi_sources = true;
       sopts.hoist_loop_invariant = true;
       sopts.track_spill_homes = true;
@@ -3460,28 +3338,16 @@ a9_allocate_prepared(struct agx_apple9_vir_program *program,
    const unsigned orig_vcount = program->value_count;
    const unsigned valloc = MAX2(orig_vcount, 1u);
 
-   /* Round up effective demand to the Apple9 (G16G) occupancy tier ceiling when
-    * using the default full register file so coalescing and async-WAW avoidance
-    * never cross a real sub-45 occupancy cliff (18/24/28/32/36/40/44 GPRs).
-    * Include simultaneously in-flight dead async destination lanes so back-to-back
-    * vec4 texture/load issue does not hit WAW WAIT stalls, and cap demand <= 64
-    * on the flat 45..96 shelf at 64 GPRs to preserve 4B compact ALU (r0..r63). */
-   unsigned assign_bound = max_gprs;
-   if (opts.max_gprs == 0 && !opts.force_spill &&
-       effective_demand <= max_gprs) {
-      assign_bound = a9_compute_assign_bound(program, &spill_state,
-                                             effective_demand,
-                                             opts.spill_headroom, max_gprs,
-                                             memctx);
-   }
-
+   /* Allocate directly against the full GPR budget: lowest-register tie-breaking
+    * and compact_r64 already keep small shaders compact without forcing extra
+    * evictions, copies, or async-WAW reuse below sub-45 occupancy caps. */
    rctx.memctx = memctx;
    rctx.program = program;
    rctx.spill = &spill_state;
    rctx.liveness = cur_liveness;
    rctx.num_cfg_blocks = num_blocks;
    rctx.orig_vcount = orig_vcount;
-   rctx.bound = assign_bound;
+   rctx.bound = max_gprs;
    rctx.reserved = reserved;
    rctx.affinity_ssa = UINT32_MAX;
    rctx.affinity_reg = UINT_MAX;
@@ -4103,13 +3969,6 @@ apple9_ra_allocate_native(struct agx_apple9_vir_program *program,
    return ok;
 }
 
-static bool
-a9_is_oom_reason(const char *reason)
-{
-   return reason && (strstr(reason, "out of memory") != NULL ||
-                     strstr(reason, "OOM") != NULL);
-}
-
 bool
 agx_apple9_allocate_shared(struct agx_apple9_vir_program *program,
                            const char **reason)
@@ -4162,30 +4021,17 @@ agx_apple9_allocate_shared(struct agx_apple9_vir_program *program,
       return false;
    }
 
-   /* Compute exact post-schedule GPR demand once to guide remat policy and
-    * decide whether a retry backup clone is even needed. */
+   /* Compute post-schedule GPR demand once to decide whether an emergency
+    * spill_headroom retry backup clone is needed (only when demand > 92 GPRs
+    * or force_spill is set). */
    struct apple9_ra_spill_state empty_spill;
    apple9_ra_spill_state_init(&empty_spill);
    unsigned effective_demand =
       apple9_ra_calc_gpr_demand(program, &prepared_liveness, &empty_spill, 0, NULL);
-
-   bool may_retry = force_spill || effective_demand > AGX_APPLE9_GPR_COUNT - 4u;
-   if (!may_retry) {
-      void *tmp_ctx = ralloc_context(NULL);
-      unsigned bound =
-         tmp_ctx ? a9_compute_assign_bound(program, &empty_spill,
-                                           effective_demand, 0,
-                                           AGX_APPLE9_GPR_COUNT, tmp_ctx)
-                 : AGX_APPLE9_GPR_COUNT;
-      ralloc_free(tmp_ctx);
-      may_retry = effective_demand + 3u >= bound;
-   }
    apple9_ra_spill_state_finish(&empty_spill);
 
-   /* On spilling shaders (effective_demand > 96), remat=false avoids reserving
-    * extra GPR headroom for uniform remat chains and wins 70-100% of the time;
-    * try it first so spilling shaders finish in a single pass. */
-   const bool first_remat = effective_demand <= AGX_APPLE9_GPR_COUNT;
+   const bool may_retry =
+      force_spill || effective_demand > AGX_APPLE9_GPR_COUNT - 4u;
 
    struct agx_apple9_vir_program backup;
    agx_apple9_vir_init(&backup);
@@ -4202,46 +4048,39 @@ agx_apple9_allocate_shared(struct agx_apple9_vir_program *program,
 
    bool ok = false;
    const char *err = NULL;
-   for (unsigned pass = 0; pass < 2 && !ok; ++pass) {
-      if (pass == 1 && (!has_backup || a9_is_oom_reason(err) || first_remat))
-         break;
-
-      const bool use_remat = (pass == 0) ? first_remat : true;
-      unsigned headroom = 0;
-      for (unsigned attempt = 0; attempt < 6; ++attempt) {
-         if (pass > 0 || attempt > 0) {
-            if (!has_backup)
-               break;
-            agx_apple9_vir_finish(program);
-            agx_apple9_vir_init(program);
-            if (!agx_apple9_vir_clone(program, &backup)) {
-               err = "out of memory cloning Apple9 VIR for native RA";
-               break;
-            }
-         }
-
-         struct apple9_ra_assign_options opts = apple9_ra_assign_default_options();
-         opts.max_gprs = 0;
-         opts.latency_schedule = first_latency;
-         opts.disable_uniform_remat = !use_remat;
-         opts.spill_headroom = headroom;
-         opts.force_spill = force_spill;
-         opts.validate = validate;
-
-         memset(&res, 0, sizeof(res));
-         if (a9_allocate_prepared(program, &opts, &prepared_liveness, &res)) {
-            ok = true;
+   unsigned headroom = 0;
+   for (unsigned attempt = 0; attempt < 5; ++attempt) {
+      if (attempt > 0) {
+         if (!has_backup)
+            break;
+         agx_apple9_vir_finish(program);
+         agx_apple9_vir_init(program);
+         if (!agx_apple9_vir_clone(program, &backup)) {
+            err = "out of memory cloning Apple9 VIR for native RA";
             break;
          }
+      }
 
-         if (has_backup && res.needs_spill_headroom && headroom < 16u) {
-            headroom += 4u;
-            continue;
-         }
+      struct apple9_ra_assign_options opts = apple9_ra_assign_default_options();
+      opts.max_gprs = 0;
+      opts.latency_schedule = first_latency;
+      opts.spill_headroom = headroom;
+      opts.force_spill = force_spill;
+      opts.validate = validate;
 
-         err = a9_format_ra_error(&res, "native Apple9 register allocation failed");
+      memset(&res, 0, sizeof(res));
+      if (a9_allocate_prepared(program, &opts, &prepared_liveness, &res)) {
+         ok = true;
          break;
       }
+
+      if (has_backup && res.needs_spill_headroom && headroom < 16u) {
+         headroom += 4u;
+         continue;
+      }
+
+      err = a9_format_ra_error(&res, "native Apple9 register allocation failed");
+      break;
    }
 
    agx_apple9_vir_finish(&backup);
