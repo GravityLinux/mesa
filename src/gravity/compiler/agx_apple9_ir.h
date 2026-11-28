@@ -2008,8 +2008,30 @@ bool
 agx_apple9_validate_mesh_control(const struct agx_apple9_vir_program *program,
                                 const char **reason);
 
-bool agx_apple9_expand_pub_tuples(struct agx_apple9_vir_program *program,
-                                  const char **reason);
+static inline bool
+agx_apple9_vir_is_expand_pseudo(const struct agx_apple9_vir_instr *ins)
+{
+   switch (ins->op) {
+   case AGX_APPLE9_VIR_PUBLICATION_TUPLE:
+   case AGX_APPLE9_VIR_PACK_UNORM_4X8:
+   case AGX_APPLE9_VIR_PACK_SNORM_4X8:
+   case AGX_APPLE9_VIR_PACK_SRGB_4X8:
+   case AGX_APPLE9_VIR_PACK_HALF_2X16:
+   case AGX_APPLE9_VIR_PACK_BFLOAT_2X16:
+   case AGX_APPLE9_VIR_F2F16:
+   case AGX_APPLE9_VIR_F2BF:
+   case AGX_APPLE9_VIR_BFADD:
+   case AGX_APPLE9_VIR_BFSUB:
+   case AGX_APPLE9_VIR_BFMUL:
+   case AGX_APPLE9_VIR_BFFMA:
+      return true;
+   case AGX_APPLE9_VIR_GET_SR:
+      return ins->u.sr.zext16;
+   default:
+      return false;
+   }
+}
+
 bool agx_apple9_expand_pseudos(struct agx_apple9_vir_program *program,
                                const char **reason);
 

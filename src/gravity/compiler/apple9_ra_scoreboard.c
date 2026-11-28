@@ -181,14 +181,27 @@ apple9_src_width(const struct agx_apple9_vir_instr *ins, unsigned s)
 {
    struct a9_src src = a9_src_at(ins, s);
    if (s == 0 && src.kind == A9_LOC_PUB) {
-      if (ins->op == AGX_APPLE9_VIR_TEXTURE_SAMPLE &&
-          ins->u.tex.form == AGX_APPLE9_TEX_FORM_GRAD) {
-         unsigned dim = ins->u.tex.dimension;
-         return (dim == 3 || dim == 1 || dim == 4) ? 16 : 8;
-      } else if (ins->op == AGX_APPLE9_VIR_IMAGE_STORE) {
+      switch (ins->op) {
+      case AGX_APPLE9_VIR_TEXTURE_SAMPLE:
+         if (ins->u.tex.form == AGX_APPLE9_TEX_FORM_GRAD) {
+            unsigned dim = ins->u.tex.dimension;
+            return (dim == 3 || dim == 1 || dim == 4) ? 16 : 8;
+         }
+         if (ins->u.tex.form == AGX_APPLE9_TEX_FORM_LOD)
+            return 4;
+         return (ins->u.tex.dimension == 5 && !ins->u.tex.shadow &&
+                 ins->nr_srcs == 1u + ins->u.tex.texture_bindless +
+                                     ins->u.tex.sampler_bindless)
+                   ? 1
+                   : 2;
+      case AGX_APPLE9_VIR_IMAGE_STORE:
          return agx_apple9_image_store_pub_count(ins);
-      } else if (ins->op == AGX_APPLE9_VIR_BLOCK_IMAGE_STORE) {
+      case AGX_APPLE9_VIR_BLOCK_IMAGE_STORE:
          return 4;
+      case AGX_APPLE9_VIR_DEPTH_STORE:
+         return 2;
+      default:
+         break;
       }
    }
    return 1;
@@ -892,8 +905,13 @@ agx_apple9_schedule_physical(struct agx_apple9_vir_program *program,
       program->dependencies_finalized = true;
       return true;
    }
-   if (!agx_apple9_expand_pub_tuples(program, reason))
-      return false;
+   agx_apple9_foreach_instr_global(program, _b, ins) {
+      if (agx_apple9_vir_is_expand_pseudo(ins)) {
+         if (reason)
+            *reason = "Apple9 multi-instruction pseudo must be expanded before physical scheduling";
+         return false;
+      }
+   }
    agx_apple9_vir_number_instructions(program);
    unsigned count = program->last_block->index + 1;
    /* Machine successors (fall-through and jump target), then logical CFG
@@ -1237,8 +1255,6 @@ agx_apple9_schedule_physical(struct agx_apple9_vir_program *program,
       }
    }
 
-   if (!agx_apple9_expand_pseudos(program, reason))
-      goto cleanup;
    if (!agx_apple9_legalize_waits(program, reason))
       goto cleanup;
    program->dependencies_finalized = true;

@@ -2858,6 +2858,12 @@ agx_apple9_expand_pub_tuple_instr(struct agx_apple9_vir_program *program,
          *reason = "Apple9 publication tuple has an invalid destination";
       return false;
    }
+   if (ins->producer_scoreboard_slot != AGX_APPLE9_SCOREBOARD_SLOT_NONE ||
+       ins->wait_mask != 0) {
+      if (reason)
+         *reason = "Apple9 publication tuple cannot carry scoreboard waits or producer slots";
+      return false;
+   }
    const unsigned base = ins->dst.value;
    if (ins->u.pub.layout == AGX_APPLE9_PUB_LAYOUT_PAIR) {
       const bool split = ins->immediate != 0;
@@ -2961,8 +2967,6 @@ agx_apple9_expand_pub_tuple_instr(struct agx_apple9_vir_program *program,
    }
    if (ins->nr_srcs != linfo->count ||
        ins->dst.comps != linfo->comps ||
-       ins->producer_scoreboard_slot != AGX_APPLE9_SCOREBOARD_SLOT_NONE ||
-       ins->wait_mask != 0 ||
        base > linfo->max_base ||
        (base & (linfo->align - 1u))) {
       if (reason)
@@ -3005,26 +3009,9 @@ agx_apple9_expand_pub_tuple_instr(struct agx_apple9_vir_program *program,
    return true;
 }
 
-bool
-agx_apple9_expand_pub_tuples(struct agx_apple9_vir_program *program,
-                             const char **reason)
-{
-   if (reason)
-      *reason = NULL;
-   if (!program)
-      return true;
-   agx_apple9_foreach_block(program, block) {
-      agx_apple9_foreach_instr_in_block_safe(block, ins) {
-         if (ins->op == AGX_APPLE9_VIR_PUBLICATION_TUPLE &&
-             !agx_apple9_expand_pub_tuple_instr(program, ins, reason))
-            return false;
-      }
-   }
-   return true;
-}
-
 /* Expand every remaining multi-instruction pseudo into 1-instruction hardware
- * VIR ops so every physical VIR instruction packs into at most 20 bytes. */
+ * VIR ops so physical scheduling, wait legalization, and packing operate
+ * exclusively on 1:1 hardware instructions. */
 bool
 agx_apple9_expand_pseudos(struct agx_apple9_vir_program *program,
                           const char **reason)

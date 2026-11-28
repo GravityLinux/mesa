@@ -850,6 +850,9 @@ apple9_ra_lower_to_physical_vir(struct agx_apple9_vir_program *program,
    program->num_cfg_blocks = 0;
    program->dependencies_finalized = false;
 
+   if (!agx_apple9_expand_pseudos(program, error))
+      return false;
+
    if (!agx_apple9_schedule_physical(program, error))
       return false;
 
