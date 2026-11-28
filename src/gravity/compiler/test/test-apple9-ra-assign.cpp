@@ -3163,3 +3163,216 @@ TEST_F(Apple9RaAssignTest, Wide64AbiReturnDuplicateSourcesAndForcedSpill)
    }
    EXPECT_GT(verify_binary_emission(&p), 0u);
 }
+
+TEST_F(Apple9RaAssignTest, Wide64AbiReturnRealSpillAndReload)
+{
+   /* Exceed the GPR budget with 64 distinct non-remattable VIR_ABI_RETURN
+    * sources plus 20 extra live temporaries so Braun-Hack actually spills and
+    * reloads ABI return operands (without force_spill). */
+   auto *b0 = agx_apple9_block_create(&p);
+   agx_apple9_block_begin(&p, b0);
+
+   uint32_t in[32];
+   for (unsigned i = 0; i < 32; ++i)
+      in[i] = agx_apple9_vir_emit_entry_reg(&p, AGX_APPLE9_ABI_REG_BASE + i);
+
+   /* Derive 64 distinct non-constant values to export in r8..r71. */
+   uint32_t abi_vals[64];
+   for (unsigned i = 0; i < 64; ++i) {
+      uint32_t a = in[i & 31u];
+      uint32_t b = in[(i + 7u) & 31u];
+      uint32_t s[2] = {a, b};
+      abi_vals[i] = agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_IADD, s, 2, 0);
+      ASSERT_NE(abi_vals[i], AGX_APPLE9_VREG_INVALID);
+   }
+
+   /* Create 20 additional live values across a high-pressure window (peak 84
+    * live > max_gprs=72) and fold them into abi_vals[0] so none are DCE'd. */
+   uint32_t extras[20];
+   for (unsigned i = 0; i < 20; ++i) {
+      uint32_t s[2] = {abi_vals[i], abi_vals[63 - i]};
+      extras[i] = agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_IXOR, s, 2, 0);
+      ASSERT_NE(extras[i], AGX_APPLE9_VREG_INVALID);
+   }
+   uint32_t acc = extras[0];
+   for (unsigned i = 1; i < 20; ++i) {
+      uint32_t s[2] = {acc, extras[i]};
+      acc = agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_IXOR, s, 2, 0);
+      ASSERT_NE(acc, AGX_APPLE9_VREG_INVALID);
+   }
+   abi_vals[0] = acc;
+
+   for (unsigned i = 0; i < 64; ++i) {
+      ASSERT_TRUE(agx_apple9_vir_add_abi_output(
+         &p, abi_vals[i], AGX_APPLE9_ABI_REG_BASE + i));
+   }
+   ASSERT_TRUE(agx_apple9_vir_emit_abi_return(&p));
+   cfg_init(&p, {b0});
+
+   auto opts = validated_opts();
+   opts.max_gprs = 72;
+   opts.skip_schedule = true;
+   apple9_ra_assign_result res = {};
+   ASSERT_TRUE(apple9_ra_allocate_native(&p, &opts, &res))
+      << (res.error ? res.error : "");
+   EXPECT_TRUE(res.has_spills);
+   EXPECT_GT(res.num_spills_emitted, 0u);
+
+   PhysVirSim sim;
+   uint32_t expected_in[32];
+   for (unsigned i = 0; i < 32; ++i) {
+      expected_in[i] = 0x1000u + i * 17u;
+      sim.gpr[AGX_APPLE9_ABI_REG_BASE + i] = expected_in[i];
+   }
+   sim.exec_block(p.blocks);
+
+   uint32_t expected_out[64];
+   for (unsigned i = 0; i < 64; ++i)
+      expected_out[i] = expected_in[i & 31u] + expected_in[(i + 7u) & 31u];
+   uint32_t expected_acc = 0;
+   for (unsigned i = 0; i < 20; ++i)
+      expected_acc ^= (expected_out[i] ^ expected_out[63 - i]);
+   expected_out[0] = expected_acc;
+
+   for (unsigned i = 0; i < 64; ++i)
+      EXPECT_EQ(sim.gpr[AGX_APPLE9_ABI_REG_BASE + i], expected_out[i]) << "i=" << i;
+   EXPECT_GT(verify_binary_emission(&p), 0u);
+}
+
+TEST_F(Apple9RaAssignTest, AbiOutputFreshNonTailBlockCreatesSink)
+{
+   /* Calling add_abi_output() on a non-tail block that has no VIR_ABI_RETURN
+    * yet must create a fresh KEEP_LIVE sink in current_block rather than
+    * attaching to program->last_block's trailing VIR_ABI_RETURN. */
+   auto *b0 = agx_apple9_block_create(&p);
+   auto *b1 = agx_apple9_block_create(&p);
+
+   agx_apple9_block_begin(&p, b0);
+   uint32_t v0 = emit_imm(41u);
+
+   agx_apple9_block_begin(&p, b1);
+   uint32_t v1 = emit_imm(52u);
+   ASSERT_TRUE(agx_apple9_vir_add_abi_output(&p, v1, 9));
+   ASSERT_TRUE(agx_apple9_vir_emit_abi_return(&p));
+   auto *b1_ret = agx_apple9_block_last_instr(b1);
+   ASSERT_NE(b1_ret, nullptr);
+   ASSERT_EQ(b1_ret->nr_srcs, 1u);
+
+   /* Switch back to b0 (which has no ABI return yet) and add an ABI output. */
+   p.current_block = b0;
+   ASSERT_TRUE(agx_apple9_vir_add_abi_output(&p, v0, 8));
+   auto *b0_sink = agx_apple9_block_last_instr(b0);
+   ASSERT_NE(b0_sink, nullptr);
+   EXPECT_EQ(b0_sink->op, AGX_APPLE9_VIR_ABI_RETURN);
+   EXPECT_EQ(b0_sink->immediate, AGX_APPLE9_ABI_RETURN_KEEP_LIVE);
+   ASSERT_EQ(b0_sink->nr_srcs, 1u);
+   EXPECT_EQ(a9_src_at(b0_sink, 0).value, v0);
+   EXPECT_EQ(a9_src_at(b0_sink, 0).abi_reg, 9u);
+
+   /* b1's return must remain completely untouched. */
+   ASSERT_EQ(b1_ret->nr_srcs, 1u);
+   EXPECT_EQ(a9_src_at(b1_ret, 0).value, v1);
+   EXPECT_EQ(a9_src_at(b1_ret, 0).abi_reg, 10u);
+
+   /* Promoting b0's fresh sink to a real return must keep b0's source. */
+   ASSERT_TRUE(agx_apple9_vir_emit_abi_return(&p));
+   EXPECT_EQ(agx_apple9_block_last_instr(b0), b0_sink);
+   EXPECT_EQ(b0_sink->immediate, 0u);
+   EXPECT_EQ(b0_sink->nr_srcs, 1u);
+   EXPECT_EQ(b1_ret->nr_srcs, 1u);
+}
+
+TEST_F(Apple9RaAssignTest, GetSrSyncLowBankConstraintAndRetry)
+{
+   /* GET_SR_SYNC requires dst in r0..r63. Pin 96 live values across a
+    * GET_SR_SYNC with scheduling barriers so the pressure scheduler cannot
+    * collapse the live set; verify agx_apple9_allocate_shared() spills and
+    * retries cleanly, placing GET_SR_SYNC in r0..r63 and packing cleanly. */
+   auto build_prog = [](agx_apple9_vir_program *prog, unsigned n_live) {
+      auto *b0 = agx_apple9_block_create(prog);
+      agx_apple9_block_begin(prog, b0);
+
+      uint32_t seed[4];
+      for (unsigned i = 0; i < 4; ++i)
+         seed[i] = agx_apple9_vir_emit_entry_reg(prog, i);
+
+      std::vector<uint32_t> live(n_live);
+      for (unsigned i = 0; i < 4; ++i)
+         live[i] = seed[i];
+      for (unsigned i = 4; i < n_live; ++i) {
+         uint32_t s[2] = {live[i - 1], seed[i & 3u]};
+         live[i] = agx_apple9_vir_emit(prog, AGX_APPLE9_VIR_IADD, s, 2, 0);
+         ASSERT_NE(live[i], AGX_APPLE9_VREG_INVALID);
+      }
+
+      ASSERT_TRUE(agx_apple9_vir_emit_side_effect(
+         prog, AGX_APPLE9_VIR_WORKGROUP_BARRIER, nullptr, 0, 0));
+      uint32_t sr_val =
+         agx_apple9_vir_emit(prog, AGX_APPLE9_VIR_GET_SR, nullptr, 0, 0x10);
+      ASSERT_NE(sr_val, AGX_APPLE9_VREG_INVALID);
+      auto *sr_ins = agx_apple9_last_instr(prog);
+      ASSERT_NE(sr_ins, nullptr);
+      sr_ins->u.sr.kind = AGX_APPLE9_GET_SR_SYNC;
+      ASSERT_TRUE(agx_apple9_vir_emit_side_effect(
+         prog, AGX_APPLE9_VIR_WORKGROUP_BARRIER, nullptr, 0, 0));
+
+      uint32_t acc = sr_val;
+      for (unsigned i = 0; i < n_live; ++i) {
+         uint32_t s[2] = {acc, live[i]};
+         acc = agx_apple9_vir_emit(prog, AGX_APPLE9_VIR_IADD, s, 2, 0);
+         ASSERT_NE(acc, AGX_APPLE9_VREG_INVALID);
+      }
+      ASSERT_TRUE(agx_apple9_vir_add_abi_output(prog, acc, 0));
+      ASSERT_TRUE(agx_apple9_vir_emit_abi_return(prog));
+   };
+
+   /* Part 1: 96 live values across GET_SR_SYNC through agx_apple9_allocate_shared(). */
+   build_prog(&p, 96);
+   const char *reason = nullptr;
+   ASSERT_TRUE(agx_apple9_allocate_shared(&p, &reason)) << (reason ?: "");
+
+   unsigned sr_count = 0;
+   agx_apple9_foreach_instr_global(&p, _b, ins) {
+      if (ins->op == AGX_APPLE9_VIR_GET_SR &&
+          ins->u.sr.kind == AGX_APPLE9_GET_SR_SYNC) {
+         sr_count++;
+         EXPECT_TRUE(a9_dst_is_gpr(ins->dst));
+         EXPECT_LT(ins->dst.value, 64u);
+      }
+   }
+   EXPECT_EQ(sr_count, 1u);
+   EXPECT_GT(p.scratch_size, 0u);
+   EXPECT_GT(verify_binary_emission(&p), 0u);
+
+   /* Part 2: 65 live values at max_gprs=66 (64 low-bank + 1 high-bank occupied):
+    * GET_SR_SYNC forces eviction out of r0..r63 (or headroom retry) and lands
+    * strictly in r0..r63. */
+   agx_apple9_vir_program p2;
+   agx_apple9_vir_init(&p2);
+   build_prog(&p2, 65);
+   auto opts = validated_opts();
+   opts.max_gprs = 66;
+   opts.skip_schedule = true;
+   apple9_ra_assign_result res = {};
+   if (!apple9_ra_allocate_native(&p2, &opts, &res)) {
+      EXPECT_TRUE(res.needs_spill_headroom);
+      agx_apple9_vir_finish(&p2);
+      agx_apple9_vir_init(&p2);
+      build_prog(&p2, 65);
+      opts.spill_headroom = 4;
+      ASSERT_TRUE(apple9_ra_allocate_native(&p2, &opts, &res))
+         << (res.error ? res.error : "");
+   }
+   unsigned sr2 = 0;
+   agx_apple9_foreach_instr_global(&p2, _b, ins) {
+      if (ins->op == AGX_APPLE9_VIR_GET_SR &&
+          ins->u.sr.kind == AGX_APPLE9_GET_SR_SYNC) {
+         sr2++;
+         EXPECT_TRUE(a9_dst_is_gpr(ins->dst));
+         EXPECT_LT(ins->dst.value, 64u);
+      }
+   }
+   EXPECT_EQ(sr2, 1u);
+   EXPECT_GT(verify_binary_emission(&p2), 0u);
+   agx_apple9_vir_finish(&p2);
+}

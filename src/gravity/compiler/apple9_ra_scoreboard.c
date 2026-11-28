@@ -33,21 +33,6 @@ apple9_after_logical_end(const struct agx_apple9_vir_instr *ins)
    }
 }
 
-static void
-apple9_track_max_phys_gpr(struct agx_apple9_vir_program *program,
-                          const struct agx_apple9_vir_instr *ins)
-{
-   if (a9_dst_is_gpr(ins->dst)) {
-      for (unsigned c = 0; c < ins->dst.comps; ++c)
-         program->max_phys_gpr = MAX2(program->max_phys_gpr, ins->dst.value + c);
-   }
-   for (unsigned s = 0; s < ins->nr_srcs; ++s) {
-      struct a9_src src = a9_src_at(ins, s);
-      if (a9_src_is_gpr(src))
-         program->max_phys_gpr = MAX2(program->max_phys_gpr, src.value);
-   }
-}
-
 static struct agx_apple9_vir_instr
 apple9_make_wait(unsigned active, bool publication_handoff)
 {
@@ -1047,7 +1032,7 @@ agx_apple9_schedule_physical(struct agx_apple9_vir_program *program,
             }
             ins->producer_scoreboard_slot =
                last_emitted->producer_scoreboard_slot;
-            apple9_track_max_phys_gpr(program, ins);
+            agx_apple9_track_max_phys_gpr(program, ins);
             emitted_count++;
             last_emitted = ins;
             continue;
@@ -1261,7 +1246,7 @@ agx_apple9_schedule_physical(struct agx_apple9_vir_program *program,
             }
          }
 
-         apple9_track_max_phys_gpr(program, ins);
+         agx_apple9_track_max_phys_gpr(program, ins);
          emitted_count++;
          last_emitted = ins;
 

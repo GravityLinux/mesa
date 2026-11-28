@@ -3378,7 +3378,7 @@ TEST(Apple9Vir, LogicNormalizesSinglePendingSourceIntoSourceA)
    }
 }
 
-TEST(Apple9Vir, ExplicitMultiSourceGroupRejectsDifferentSlots)
+TEST(Apple9Vir, ExplicitMultiSourceGroupSharesSlot)
 {
    agx_apple9_vir_program program;
    agx_apple9_vir_init(&program);
@@ -9778,7 +9778,7 @@ TEST(Apple9Compiler, VolumeCubeArrayAndShadowAcceptDynamicCoordinatesAndLod)
    }
 }
 
-TEST(Apple9Vir, FixedTextureSlotRetiresConflictingAutomaticLoad)
+TEST(Apple9Vir, TextureSampleJoinsExistingLoadSlot)
 {
    agx_apple9_vir_program p;
    agx_apple9_vir_init(&p);

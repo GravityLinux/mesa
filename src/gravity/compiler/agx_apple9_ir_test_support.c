@@ -705,6 +705,7 @@ agx_apple9_validate_vir_allocation(const struct agx_apple9_vir_program *program,
       }
       case AGX_APPLE9_VIR_JMP_EXEC_ANY:
       case AGX_APPLE9_VIR_JMP_EXEC_NONE:
+      case AGX_APPLE9_VIR_OBJECT_CALL:
          if (instruction->immediate != 0 || !instruction->u.cf.branch_target ||
              !instruction->u.cf.branch_target->placed) {
             if (reason) *reason = "Apple9 branch targets an unplaced block";
@@ -1458,6 +1459,9 @@ agx_apple9_pack_device_atomic(
          },
       },
       .nr_srcs = comps + 1,
+      .producer_scoreboard_slot =
+         discard_result ? AGX_APPLE9_SCOREBOARD_SLOT_NONE
+                        : AGX_APPLE9_SCOREBOARD_SLOT_6,
       .scoreboard_slot = input_dependency,
    };
    for (unsigned c = 0; c < comps; ++c)

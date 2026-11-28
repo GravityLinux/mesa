@@ -12,6 +12,7 @@ libgravity_compiler_files = files(
   'apple9_ra_sched.c',
   'apple9_ra_pcopy.c',
   'apple9_ra_assign.c',
+  'apple9_ra_lower.c',
   'apple9_ra_spill.c',
   'apple9_ra_repair_ssa.c',
   'apple9_ra_spill_coalesce.c',

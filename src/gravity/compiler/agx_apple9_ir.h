@@ -1550,6 +1550,21 @@ agx_apple9_vir_is_identity_ior(const struct agx_apple9_vir_instr *ins)
           ins->srcs[0].value == ins->srcs[1].value;
 }
 
+static inline void
+agx_apple9_track_max_phys_gpr(struct agx_apple9_vir_program *program,
+                              const struct agx_apple9_vir_instr *ins)
+{
+   if (a9_dst_is_gpr(ins->dst)) {
+      for (unsigned c = 0; c < ins->dst.comps; ++c)
+         program->max_phys_gpr = MAX2(program->max_phys_gpr, ins->dst.value + c);
+   }
+   for (unsigned s = 0; s < ins->nr_srcs; ++s) {
+      struct a9_src src = a9_src_at(ins, s);
+      if (a9_src_is_gpr(src))
+         program->max_phys_gpr = MAX2(program->max_phys_gpr, src.value);
+   }
+}
+
 static inline bool
 agx_apple9_is_block_entry_prefix(const struct agx_apple9_vir_instr *ins)
 {

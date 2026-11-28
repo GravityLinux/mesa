@@ -1936,4 +1936,48 @@ TEST(Apple9Packer, PackerRejectsMismatchedRegisterFile)
       EXPECT_TRUE(agx_apple9_validate_vir_allocation(&p, &reason)) << (reason ?: "");
       agx_apple9_vir_finish(&p);
    }
+   /* Destination bounds check must not wrap on UINT32_MAX (e.g. ENTRY_REG). */
+   {
+      agx_apple9_vir_instr entry = {};
+      entry.op = AGX_APPLE9_VIR_ENTRY_REG;
+      entry.dst = a9_dst_gpr(UINT32_MAX, 1);
+      EXPECT_FALSE(agx_apple9_pack_vir_instruction(&entry, &packed, &reason));
+      entry.dst = a9_dst_gpr(0, 1);
+      EXPECT_TRUE(agx_apple9_pack_vir_instruction(&entry, &packed, &reason)) << (reason ?: "");
+   }
+   /* Returning DEVICE_ATOMIC must require producer_scoreboard_slot in 1..6. */
+   {
+      agx_apple9_vir_instr atomic = {};
+      atomic.op = AGX_APPLE9_VIR_DEVICE_ATOMIC;
+      atomic.dst = a9_dst_gpr(2, 1);
+      atomic.nr_srcs = 2;
+      atomic.srcs[0] = a9_gpr(0);
+      atomic.srcs[1] = a9_gpr(1);
+      atomic.u.mem.bits = 32;
+      atomic.u.mem.components = 1;
+      atomic.u.mem.atomic_op = AGX_APPLE9_ATOMIC_ADD;
+      atomic.producer_scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_NONE;
+      EXPECT_FALSE(agx_apple9_pack_vir_instruction(&atomic, &packed, &reason));
+      atomic.producer_scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_6;
+      EXPECT_TRUE(agx_apple9_pack_vir_instruction(&atomic, &packed, &reason)) << (reason ?: "");
+   }
+   /* Pre-fixup OBJECT_CALL must require immediate == 0 and a placed target. */
+   {
+      agx_apple9_vir_program p;
+      agx_apple9_vir_init(&p);
+      auto *b0 = agx_apple9_block_create(&p);
+      auto *b1 = agx_apple9_block_create(&p);
+      agx_apple9_block_begin(&p, b0);
+      ASSERT_TRUE(agx_apple9_vir_emit_side_effect(
+         &p, AGX_APPLE9_VIR_OBJECT_CALL, nullptr, 0, 2));
+      auto *call = agx_apple9_last_instr(&p);
+      ASSERT_NE(call, nullptr);
+      call->u.cf.branch_target = b1;
+      agx_apple9_block_begin(&p, b1);
+      p.dependencies_finalized = true;
+      EXPECT_FALSE(agx_apple9_validate_vir_allocation(&p, &reason));
+      call->immediate = 0;
+      EXPECT_TRUE(agx_apple9_validate_vir_allocation(&p, &reason)) << (reason ?: "");
+      agx_apple9_vir_finish(&p);
+   }
 }

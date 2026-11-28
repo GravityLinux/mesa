@@ -1479,6 +1479,30 @@ apple9_mem_live_flags(const struct agx_apple9_vir_instr *I, unsigned data,
 }
 
 static bool
+apple9_device_mem_fmt(unsigned bits, unsigned mem_comps,
+                      uint8_t *fmt_out, unsigned *gprs_out)
+{
+   if (bits == 16 && (mem_comps == 2 || mem_comps == 4)) {
+      *gprs_out = mem_comps / 2;
+      *fmt_out = mem_comps == 4 ? 0x07 : 0x09;
+      return true;
+   }
+   if (mem_comps == 1 && (bits == 8 || bits == 16 || bits == 32)) {
+      static const uint8_t s_fmt[] = {0x21, 0x01, 0x11};
+      *gprs_out = 1;
+      *fmt_out = s_fmt[bits == 8 ? 0 : bits == 16 ? 1 : 2];
+      return true;
+   }
+   if (bits == 32 && mem_comps >= 2 && mem_comps <= 4) {
+      static const uint8_t v_fmt[] = {0x11, 0x19, 0x1d, 0x17};
+      *gprs_out = mem_comps;
+      *fmt_out = v_fmt[mem_comps - 1];
+      return true;
+   }
+   return false;
+}
+
+static bool
 pack_device_load(const struct agx_apple9_vir_instr *I,
                  struct agx_apple9_packed_instruction *packed)
 {
@@ -1500,23 +1524,8 @@ pack_device_load(const struct agx_apple9_vir_instr *I,
    const unsigned mem_comps = I->u.mem.components ? I->u.mem.components : comps;
    uint8_t fmt;
    unsigned gprs;
-   if (bits == 16 && (mem_comps == 2 || mem_comps == 4)) {
-      gprs = mem_comps / 2;
-      if (comps != gprs)
-         return false;
-      fmt = mem_comps == 4 ? 0x07 : 0x09;
-   } else if (comps == 1 && (bits == 8 || bits == 16 || bits == 32)) {
-      static const uint8_t s_fmt[] = {0x21, 0x01, 0x11};
-      const unsigned sz = bits == 8 ? 0 : bits == 16 ? 1 : 2;
-      gprs = 1;
-      fmt = s_fmt[sz];
-   } else if (bits == 32 && comps >= 2 && comps <= 4) {
-      static const uint8_t v_fmt[] = {0x11, 0x19, 0x1d, 0x17};
-      gprs = comps;
-      fmt = v_fmt[comps - 1];
-   } else {
+   if (!apple9_device_mem_fmt(bits, mem_comps, &fmt, &gprs) || comps != gprs)
       return false;
-   }
 
    const unsigned dst = I->dst.value;
    if (dst >= AGX_APPLE9_GPR_COUNT || dst > AGX_APPLE9_GPR_COUNT - gprs)
@@ -1570,18 +1579,10 @@ pack_device_store(const struct agx_apple9_vir_instr *I,
       return false;
 
    uint8_t b8;
-   if (I->u.mem.bits == 16 && (comps == 2 || comps == 4)) {
-      b8 = comps == 4 ? 0x07 : 0x09;
-   } else if (comps == 1 &&
-              (I->u.mem.bits == 8 || I->u.mem.bits == 16 || I->u.mem.bits == 32)) {
-      static const uint8_t s_b8[] = {0x21, 0x01, 0x11};
-      b8 = s_b8[I->u.mem.bits == 8 ? 0 : I->u.mem.bits == 16 ? 1 : 2];
-   } else if (I->u.mem.bits == 32 && comps >= 2 && comps <= 4) {
-      static const uint8_t v_b8[] = {0x11, 0x19, 0x1d, 0x17};
-      b8 = v_b8[comps - 1];
-   } else {
+   unsigned fmt_gprs;
+   if (!apple9_device_mem_fmt(I->u.mem.bits, comps, &b8, &fmt_gprs) ||
+       fmt_gprs != gprs)
       return false;
-   }
 
    for (unsigned s = 0; s < I->nr_srcs; ++s) {
       if (!a9_src_is_gpr(a9_src_at(I, s)))
@@ -1637,7 +1638,7 @@ pack_device_atomic(const struct agx_apple9_vir_instr *I,
            ? (a9_dst_valid(I->dst) ||
               I->producer_scoreboard_slot != AGX_APPLE9_SCOREBOARD_SLOT_NONE)
            : (!a9_dst_is_gpr(I->dst) || I->dst.value >= AGX_APPLE9_GPR_COUNT ||
-              I->producer_scoreboard_slot > AGX_APPLE9_SCOREBOARD_SLOT_6)) ||
+              !agx_apple9_device_load_slot_valid(I->producer_scoreboard_slot))) ||
        (!indirect && I->nr_srcs != comps + 1u) ||
        comps != expected_comps || !agx_apple9_atomic_op_valid(I->u.mem.atomic_op))
       return false;
@@ -1648,7 +1649,8 @@ pack_device_atomic(const struct agx_apple9_vir_instr *I,
    }
    const unsigned data = a9_src_at(I, 0).value;
    const unsigned index = a9_src_at(I, comps).value;
-   if (index >= AGX_APPLE9_GPR_COUNT || data + comps > AGX_APPLE9_GPR_COUNT)
+   if (index >= AGX_APPLE9_GPR_COUNT || data >= AGX_APPLE9_GPR_COUNT ||
+       data > AGX_APPLE9_GPR_COUNT - comps)
       return false;
    for (unsigned c = 1; c < comps; ++c) {
       if (a9_src_at(I, c).value != data + c)
@@ -2027,7 +2029,7 @@ agx_apple9_pack_vir_instruction(const struct agx_apple9_vir_instr *instruction,
             : (instruction->op == AGX_APPLE9_VIR_ENTRY_REG
                   ? 256u
                   : AGX_APPLE9_GPR_COUNT);
-      if (!comps || instruction->dst.value + comps > max_reg) {
+      if (!comps || comps > max_reg || instruction->dst.value > max_reg - comps) {
          if (reason)
             *reason = "Apple9 destination register tuple exceeds register file";
          return false;
