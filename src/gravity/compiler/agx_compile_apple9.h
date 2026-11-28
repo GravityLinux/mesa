@@ -33,7 +33,6 @@ uint16_t agx_apple9_texture_mode(bool explicit_lod, bool gradient, bool bias,
                                  unsigned dimension, bool shadow, bool min_lod);
 bool agx_apple9_texture_offset_mode(uint16_t mode, uint16_t *offset_mode);
 
-bool agx_nir_hoist_apple9_uniform_reads(nir_shader *shader);
 bool agx_nir_lower_apple9_math(nir_shader *shader);
 bool agx_nir_opt_apple9_bounds(nir_shader *shader);
 bool agx_nir_lower_apple9_compute_derivatives(nir_shader *shader);
@@ -427,9 +426,7 @@ agx_apple9_block_export_format(enum pipe_format format)
    }
 }
 
-void agx_nir_legalize_apple9_texture_sources(nir_shader *nir);
 bool agx_nir_lower_apple9_runtime_sampler_state(nir_shader *nir, const char **reason);
-bool agx_nir_lower_apple9_texture_offsets(nir_shader *nir, const char **reason);
 
 /* Apple9 backend texture flags. They share nir_tex_instr::backend_flags with
  * the AGX_TEXTURE_FLAG_* bits in agx_nir_texture.h, so keep them disjoint. */
@@ -505,8 +502,6 @@ bool agx_compile_apple9_fragment_mrt(
  * APPLE9_INFO line, so identity checks see state the program bytes don't
  * carry. Call it once the driver has made its last change to the info. */
 void agx_apple9_dump_info(const struct agx_shader_info *info);
-
-bool agx_apple9_vertex_format_supported(enum pipe_format format);
 
 /* Vertex pulling uses ordinary typed buffer loads in the API main. Buffer
  * addresses remain draw state; format, stride and attribute offset specialize
@@ -618,10 +613,6 @@ bool agx_compile_apple9_sw_vs_prolog_key(
 /* The same vertex fetch lowering is used by hardware VS and Poly compute VS. */
 bool agx_nir_lower_apple9_vertex_inputs(
    nir_shader *nir, const struct agx_apple9_vertex_layout *layout, bool software);
-
-/* Compile the bounded procedural vertex stage described above. */
-bool agx_compile_apple9_vertex(nir_shader *nir, struct agx_shader_part *out,
-                               const char **reason);
 
 /* Patch a compiled vertex shader's user-varying VARY_STORE slot immediates to
  * match a new (flat_mask, linear_mask) group ordering without recompilation. */

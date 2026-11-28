@@ -1700,14 +1700,6 @@ agx_compile_apple9_fragment_mrt(
 }
 
 bool
-agx_compile_apple9_vertex(nir_shader *nir, struct agx_shader_part *out,
-                          const char **reason)
-{
-   return nir->info.stage == MESA_SHADER_VERTEX &&
-          apple9_compile_graphics(nir, out, NULL, NULL, NULL, 1, reason);
-}
-
-bool
 agx_compile_apple9_vertex_inputs(
    nir_shader *nir, const struct agx_apple9_vertex_layout *layout,
    struct agx_shader_part *out, const char **reason)

@@ -87,7 +87,7 @@ is_tex_publication_tuple(const struct agx_apple9_vir_instr *ins)
    return linfo && linfo->is_tex;
 }
 
-void
+static void
 apple9_ra_schedule_resources(const struct agx_apple9_vir_instr *ins,
                              uint32_t *reads, uint32_t *writes)
 {
@@ -321,7 +321,18 @@ apple9_ra_dependency_delay(const struct agx_apple9_vir_instr *ins)
    }
 }
 
-enum apple9_ra_exec_pipe
+/* Five independently schedulable Apple9 (G16G) execution pipelines measured on
+ * silicon (70%..97% concurrent dual-issue overlap across distinct pipes). */
+enum apple9_ra_exec_pipe {
+   APPLE9_RA_PIPE_NONE = 0,
+   APPLE9_RA_PIPE_MAIN,  /* 128-wide FP32/FP16/INT-add/logic/select/0xCF MMA */
+   APPLE9_RA_PIPE_IMUL,  /* 32-wide quarter-rate IMAD / IMUL_WIDE */
+   APPLE9_RA_PIPE_SHIFT, /* 32-wide quarter-rate ISHL / USHR / ISHR / EXTR */
+   APPLE9_RA_PIPE_SFU,   /* 32-wide quarter-rate SFU */
+   APPLE9_RA_PIPE_MEM,   /* Load / store / texture / shared / tile / iter */
+};
+
+static enum apple9_ra_exec_pipe
 apple9_ra_exec_pipe(const struct agx_apple9_vir_instr *ins)
 {
    if (agx_apple9_vir_is_pseudo(ins) && ins->op != AGX_APPLE9_VIR_MOV)

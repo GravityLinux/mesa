@@ -9,7 +9,7 @@
 #include "compiler/nir/nir_builtin_builder.h"
 #include "gravity/lib/agx_abi.h"
 
-void
+static void
 agx_nir_legalize_apple9_texture_sources(nir_shader *nir)
 {
    /* Frontends and common image lowering can supply narrow LODs/coordinates.
@@ -656,7 +656,7 @@ agx_apple9_texture_native_offset(const nir_tex_instr *tex, uint16_t *bits)
    return true;
 }
 
-bool
+static bool
 agx_nir_lower_apple9_texture_offsets(nir_shader *nir, const char **reason)
 {
    agx_nir_legalize_apple9_texture_sources(nir);

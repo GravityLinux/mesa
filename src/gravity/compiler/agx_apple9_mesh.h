@@ -489,13 +489,9 @@ bool agx_nir_lower_apple9_mesh(nir_shader *nir,
                                struct agx_apple9_mesh_body_info *info,
                                const char **reason);
 
-struct nir_builder;
 /* Expand collective grid calls after NIR optimization and validate closed
  * regions before selection. Returns success, including when no calls exist. */
 bool agx_nir_lower_apple9_object_calls(struct nir_shader *nir, const char **reason);
-
-bool agx_nir_apple9_object_grid_export(struct nir_builder *b,
-                                       const struct agx_apple9_mesh_key *key);
 
 /* Driver-generated ordinary T1 task NIR. Its draw argument points to three
  * uint32_t mesh group counts passed to launch_mesh_workgroups. Compile through
@@ -612,10 +608,6 @@ struct agx_apple9_native_mesh_options {
    uint64_t outputs_flat, outputs_linear;
 };
 
-/* Number of publishing lanes for packed 8-bit topology indices. */
-nir_def *agx_nir_apple9_index_publication_lanes(struct nir_builder *b,
-                                              nir_def *primitives, unsigned k);
-
 /* Compiler-only native development gate, disabled unless explicitly enabled.
  * This accepts API sizes 1..16 at physical T16, or 1..1024 at explicit T32,
  * and V3/P1 (or V0..256/P0..256 with packed-index publication). It emits the
@@ -627,11 +619,6 @@ bool agx_nir_lower_apple9_native_mesh(nir_shader *nir, bool enable_native_mesh,
                                       const struct agx_apple9_native_mesh_options *options,
                                       struct agx_apple9_mesh_body_info *info,
                                       const char **reason);
-bool agx_compile_apple9_native_mesh(nir_shader *nir, bool enable_native_mesh,
-                                    const struct agx_apple9_native_mesh_options *options,
-                                    struct agx_shader_part *out,
-                                    struct agx_apple9_mesh_body_info *info,
-                                    const char **reason);
 /* Complete compilation after the driver lowers any sysvals introduced by
  * native completion (notably the dynamic provoking vertex mode). */
 bool agx_compile_apple9_native_mesh_lowered(

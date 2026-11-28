@@ -1082,7 +1082,7 @@ agx_nir_lower_apple9_mesh(nir_shader *nir,
    return true;
 }
 
-bool
+static bool
 agx_nir_apple9_object_grid_export(nir_builder *b,
                                   const struct agx_apple9_mesh_key *key)
 {
@@ -1629,7 +1629,7 @@ consume_count(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    return false;
 }
 
-nir_def *
+static nir_def *
 agx_nir_apple9_index_publication_lanes(nir_builder *b, nir_def *primitives,
                                        unsigned k)
 {
@@ -3044,20 +3044,6 @@ agx_nir_lower_apple9_native_mesh(
       nir_lower_vars_to_ssa(nir);
    nir_validate_shader(nir, "native Apple9 mesh completion");
    return true;
-}
-
-bool
-agx_compile_apple9_native_mesh(
-   nir_shader *nir, bool enable_native_mesh,
-   const struct agx_apple9_native_mesh_options *options,
-   struct agx_shader_part *out, struct agx_apple9_mesh_body_info *info,
-   const char **reason)
-{
-   memset(out, 0, sizeof(*out));
-   if (!agx_nir_lower_apple9_native_mesh(nir, enable_native_mesh, options,
-                                         info, reason))
-      return false;
-   return agx_compile_apple9_native_mesh_lowered(nir, options, out, info, reason);
 }
 
 bool

@@ -750,7 +750,7 @@ done:
    return true;
 }
 
-bool
+static bool
 agx_apple9_vir_append_values(struct agx_apple9_vir_program *program, unsigned count)
 {
    agx_apple9_invalidate_uses(program);
@@ -764,7 +764,7 @@ agx_apple9_vir_append_values(struct agx_apple9_vir_program *program, unsigned co
    return true;
 }
 
-struct agx_apple9_vir_instr *
+static struct agx_apple9_vir_instr *
 agx_apple9_vir_append_instruction(struct agx_apple9_vir_program *program)
 {
    agx_apple9_invalidate_uses(program);
@@ -1713,39 +1713,6 @@ agx_apple9_vir_emit_device_atomic(
    return true;
 }
 
-struct agx_apple9_vir_instr *
-agx_apple9_vir_find_or_emit_abi_sink(struct agx_apple9_vir_program *program)
-{
-   struct agx_apple9_block *blk =
-      program->current_block ? program->current_block : program->last_block;
-   if (blk) {
-      struct agx_apple9_vir_instr *last = agx_apple9_block_last_instr(blk);
-      if (last && last->op == AGX_APPLE9_VIR_ABI_RETURN)
-         return last;
-   }
-   return a9_emit_raw(program, AGX_APPLE9_VIR_ABI_RETURN, 0, NULL, 0,
-                      AGX_APPLE9_ABI_RETURN_KEEP_LIVE);
-}
-
-bool
-agx_apple9_vir_add_abi_output(struct agx_apple9_vir_program *program,
-                              uint32_t value, unsigned phys_gpr)
-{
-   if (!program || value >= program->value_count ||
-       phys_gpr >= AGX_APPLE9_GPR_COUNT)
-      return false;
-   struct agx_apple9_vir_instr *ret =
-      agx_apple9_vir_find_or_emit_abi_sink(program);
-   if (!ret)
-      return false;
-   if (!agx_apple9_vir_push_src(ret, a9_abi_src(value, phys_gpr))) {
-      program->oom = true;
-      return false;
-   }
-   agx_apple9_invalidate_uses(program);
-   return true;
-}
-
 uint32_t
 agx_apple9_vir_emit_entry_reg(struct agx_apple9_vir_program *program,
                               unsigned phys_gpr)
@@ -1793,12 +1760,6 @@ agx_apple9_vir_emit_abi_return_srcs(struct agx_apple9_vir_program *program,
       agx_apple9_invalidate_uses(program);
    }
    return true;
-}
-
-bool
-agx_apple9_vir_emit_abi_return(struct agx_apple9_vir_program *program)
-{
-   return agx_apple9_vir_emit_abi_return_srcs(program, NULL, 0);
 }
 
 unsigned
@@ -1896,10 +1857,6 @@ agx_apple9_uses(const struct agx_apple9_vir_program *program, uint32_t value)
    return program->use_analysis->first[value];
 }
 
-/* Rewrite one register source. A valid use analysis stays valid: the use moves
- * to the new value's chain at its layout position, so passes that edit
- * operands between queries do not rebuild the whole analysis per edit. */
-
 static bool
 agx_apple9_vir_is_control_side_effect(enum agx_apple9_vir_opcode op)
 {
@@ -1907,7 +1864,7 @@ agx_apple9_vir_is_control_side_effect(enum agx_apple9_vir_opcode op)
                                          AGX_APPLE9_VIR_PROP_CONTROL_SIDE_EFFECT);
 }
 
-unsigned
+static unsigned
 agx_apple9_publication_bound(const struct agx_apple9_vir_instr *instruction)
 {
    (void)instruction;
@@ -2004,7 +1961,7 @@ apple9_first_real_consumer(const struct agx_apple9_vir_program *program,
 /* The first instruction that completes a texture result. A phi edge copy or
  * tuple pseudo usually coalesces away in allocation, leaving the result pending
  * until the first real hardware consumer. */
-struct agx_apple9_vir_instr *
+static struct agx_apple9_vir_instr *
 agx_apple9_texture_handoff(const struct agx_apple9_vir_program *program,
                            const struct agx_apple9_vir_instr *producer)
 {
@@ -2016,7 +1973,7 @@ agx_apple9_texture_handoff(const struct agx_apple9_vir_program *program,
                                      0, 0);
 }
 
-bool
+static bool
 agx_apple9_validate_value_files(const struct agx_apple9_vir_program *program,
                                 const char **reason)
 {

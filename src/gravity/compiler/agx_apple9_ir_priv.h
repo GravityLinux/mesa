@@ -12,8 +12,7 @@
 extern "C" {
 #endif
 
-/* Internal VIR helpers shared between agx_apple9_ir.c, agx_apple9_pack.c, and
- * agx_apple9_ir_test_support.c (test-only support TU). */
+/* Internal VIR helpers shared between agx_apple9_ir.c and agx_apple9_pack.c. */
 
 struct agx_apple9_use_analysis {
    bool valid;
@@ -41,25 +40,6 @@ bool agx_apple9_atomic_op_valid(enum agx_apple9_atomic_op op);
 
 unsigned agx_apple9_vir_dest_components(
    const struct agx_apple9_vir_instr *instruction);
-
-unsigned agx_apple9_publication_bound(
-   const struct agx_apple9_vir_instr *instruction);
-
-struct agx_apple9_vir_instr *agx_apple9_texture_handoff(
-   const struct agx_apple9_vir_program *program,
-   const struct agx_apple9_vir_instr *producer);
-
-bool agx_apple9_validate_value_files(
-   const struct agx_apple9_vir_program *program, const char **reason);
-
-bool agx_apple9_vir_append_values(struct agx_apple9_vir_program *program,
-                                  unsigned count);
-
-struct agx_apple9_vir_instr *
-agx_apple9_vir_append_instruction(struct agx_apple9_vir_program *program);
-
-struct agx_apple9_vir_instr *
-agx_apple9_vir_find_or_emit_abi_sink(struct agx_apple9_vir_program *program);
 
 #ifdef __cplusplus
 }

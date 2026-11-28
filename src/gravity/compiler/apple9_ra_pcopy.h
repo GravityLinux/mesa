@@ -137,16 +137,6 @@ bool apple9_ra_lower_parallel_copies(const struct apple9_ra_copy *copies,
                                      apple9_ra_pcopy_emit_fn emit,
                                      void *ctx);
 
-/* Lower a parallel copy and emit native VIR instructions (VIR_MOV, VIR_SWAP,
- * VIR_IMM, VIR_SPILL_LOAD, VIR_SPILL_STORE, with A9_LOC_GPR operands)
- * into `block` right before `before` (or at block end if `before == NULL`). */
-bool apple9_ra_emit_parallel_copies_vir(struct agx_apple9_vir_program *program,
-                                        struct agx_apple9_block *block,
-                                        struct agx_apple9_vir_instr *before,
-                                        const struct apple9_ra_copy *copies,
-                                        unsigned num_copies,
-                                        const struct apple9_ra_pcopy_opts *opts);
-
 /* Lower canonical VIR_PHI edge copies for predecessor `pred` -> successor `succ`
  * right before `apple9_ra_block_logical_end_anchor(pred)`.
  * If `succ == NULL`, lowers all outgoing CFG edges of `pred`. */
@@ -157,11 +147,6 @@ bool apple9_ra_lower_phi_edge(struct agx_apple9_vir_program *program,
                               const struct apple9_ra_pcopy_opts *opts);
 
 #ifdef APPLE9_RA_VALIDATE
-bool apple9_ra_lower_all_phi_edges(struct agx_apple9_vir_program *program,
-                                   const struct apple9_ra_assignment *assign,
-                                   const struct apple9_ra_pcopy_opts *opts,
-                                   bool remove_phis);
-
 /* Pre-RA SSA validator: checks logical CFG symmetry & reachability, strict
  * dominance of defs over uses, VIR_PHI placement at block entry + arity ==
  * num_cfg_preds, valid SSA value indices & single definition, and

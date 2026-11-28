@@ -748,7 +748,7 @@ emit_pcopy_op_to_vir(void *vctx, const struct apple9_ra_pcopy_op *op)
    return ok;
 }
 
-bool
+static bool
 apple9_ra_emit_parallel_copies_vir(struct agx_apple9_vir_program *program,
                                    struct agx_apple9_block *block,
                                    struct agx_apple9_vir_instr *before,
@@ -887,9 +887,6 @@ collect_phi_copies_for_succ(const struct agx_apple9_vir_program *program,
                             const struct agx_apple9_block *pred,
                             const struct agx_apple9_block *succ,
                             const struct apple9_ra_assignment *assign,
-                            const bool *ssa_is_imm,
-                            const uint32_t *ssa_imm_val,
-                            unsigned ssa_imm_count,
                             struct util_dynarray *copies)
 {
    unsigned pred_idx = agx_apple9_block_pred_index(succ, pred);
@@ -919,34 +916,18 @@ collect_phi_copies_for_succ(const struct agx_apple9_vir_program *program,
       if (cp.dst.kind != APPLE9_RA_LOC_GPR && cp.dst.kind != APPLE9_RA_LOC_MEM)
          return false;
 
-      /* Lower known scalar literal phi sources directly as APPLE9_RA_LOC_IMM
-       * when compact (2B IMM for dst < 16 & imm <= 0x7f, 4B ZERO for dst < 64
-       * & imm == 0) or on r64..r95 (8B mov_imm32 vs 10B IOR copy), avoiding
-       * register-read WAR cycles and shrinking copies. */
-      if (ssa_is_imm && src_v < ssa_imm_count && ssa_is_imm[src_v] &&
-          cp.count == 1 && cp.dst.kind == APPLE9_RA_LOC_GPR &&
-          cp.src.kind == APPLE9_RA_LOC_GPR && cp.dst.value != cp.src.value) {
-         uint32_t imm = ssa_imm_val[src_v];
-         if (cp.dst.value >= 64u || (cp.dst.value < 16u && imm <= 0x7fu) ||
-             imm == 0u)
-            cp.src = apple9_ra_loc_imm(imm);
-      }
-
       util_dynarray_append(copies, cp);
    }
 
    return true;
 }
 
-static bool
-apple9_ra_lower_phi_edge_internal(struct agx_apple9_vir_program *program,
-                                  struct agx_apple9_block *pred,
-                                  struct agx_apple9_block *succ,
-                                  const struct apple9_ra_assignment *assign,
-                                  const struct apple9_ra_pcopy_opts *opts,
-                                  const bool *ssa_is_imm,
-                                  const uint32_t *ssa_imm_val,
-                                  unsigned ssa_imm_count)
+bool
+apple9_ra_lower_phi_edge(struct agx_apple9_vir_program *program,
+                         struct agx_apple9_block *pred,
+                         struct agx_apple9_block *succ,
+                         const struct apple9_ra_assignment *assign,
+                         const struct apple9_ra_pcopy_opts *opts)
 {
    if (!program || !pred || !pred->cfg_active)
       return false;
@@ -956,15 +937,12 @@ apple9_ra_lower_phi_edge_internal(struct agx_apple9_vir_program *program,
 
    bool ok = true;
    if (succ) {
-      ok = collect_phi_copies_for_succ(program, pred, succ, assign,
-                                       ssa_is_imm, ssa_imm_val, ssa_imm_count,
-                                       &copies);
+      ok = collect_phi_copies_for_succ(program, pred, succ, assign, &copies);
    } else {
       for (unsigned s = 0; s < 2 && ok; ++s) {
          if (pred->cfg_succs[s])
             ok = collect_phi_copies_for_succ(program, pred, pred->cfg_succs[s],
-                                             assign, ssa_is_imm, ssa_imm_val,
-                                             ssa_imm_count, &copies);
+                                             assign, &copies);
       }
    }
 
@@ -987,81 +965,3 @@ apple9_ra_lower_phi_edge_internal(struct agx_apple9_vir_program *program,
    util_dynarray_fini(&copies);
    return ok;
 }
-
-bool
-apple9_ra_lower_phi_edge(struct agx_apple9_vir_program *program,
-                         struct agx_apple9_block *pred,
-                         struct agx_apple9_block *succ,
-                         const struct apple9_ra_assignment *assign,
-                         const struct apple9_ra_pcopy_opts *opts)
-{
-   return apple9_ra_lower_phi_edge_internal(program, pred, succ, assign, opts,
-                                            NULL, NULL, 0);
-}
-
-#ifdef APPLE9_RA_VALIDATE
-bool
-apple9_ra_lower_all_phi_edges(struct agx_apple9_vir_program *program,
-                              const struct apple9_ra_assignment *assign,
-                              const struct apple9_ra_pcopy_opts *opts,
-                              bool remove_phis)
-{
-   if (!program)
-      return false;
-
-   /* Snapshot scalar VIR_IMM SSA definitions once before emitting any physical
-    * edge copies (which use A9_LOC_GPR operands). */
-   unsigned vcount = program->value_count;
-   bool *ssa_is_imm = vcount ? calloc(vcount, sizeof(bool)) : NULL;
-   uint32_t *ssa_imm_val = vcount ? calloc(vcount, sizeof(uint32_t)) : NULL;
-   if (ssa_is_imm && ssa_imm_val) {
-      agx_apple9_foreach_instr_global(program, _b, ins) {
-         if (ins->op == AGX_APPLE9_VIR_IMM &&
-             a9_dst_is_ssa(ins->dst) &&
-             ins->dst.value < vcount && ins->dst.comps == 1) {
-            ssa_is_imm[ins->dst.value] = true;
-            ssa_imm_val[ins->dst.value] = ins->immediate;
-         }
-      }
-   }
-
-   bool ok = true;
-   for (struct agx_apple9_block *b = program->blocks; b; b = b->next) {
-      if (!b->cfg_active)
-         continue;
-      if (!apple9_ra_lower_phi_edge_internal(program, b, NULL, assign, opts,
-                                             ssa_is_imm, ssa_imm_val,
-                                             ssa_is_imm && ssa_imm_val ? vcount : 0)) {
-         ok = false;
-         break;
-      }
-   }
-   free(ssa_is_imm);
-   free(ssa_imm_val);
-   if (!ok)
-      return false;
-
-   if (remove_phis) {
-      struct util_dynarray to_remove;
-      util_dynarray_init(&to_remove, NULL);
-
-      for (struct agx_apple9_block *b = program->blocks; b; b = b->next) {
-         for (struct agx_apple9_vir_instr *ins = agx_apple9_block_first_instr(b);
-              ins; ins = agx_apple9_instr_next(ins)) {
-            if (ins->op == AGX_APPLE9_VIR_PHI)
-               util_dynarray_append(&to_remove, ins);
-         }
-      }
-
-      unsigned nr = util_dynarray_num_elements(
-         &to_remove, struct agx_apple9_vir_instr *);
-      if (nr > 0) {
-         agx_apple9_vir_remove_many(program, util_dynarray_begin(&to_remove),
-                                    nr);
-      }
-      util_dynarray_fini(&to_remove);
-   }
-
-   return true;
-}
-#endif

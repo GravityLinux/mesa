@@ -147,17 +147,6 @@ bool apple9_ra_spill(struct agx_apple9_vir_program *program,
                      const struct apple9_ra_spill_options *opts);
 
 /*
- * Compute peak live 32-bit GPR pressure across all active logical CFG blocks
- * (in power-of-two aligned 32-bit GPR units, excluding RA_MEM and publication
- * values). Useful for verifying the spiller post-condition (demand <= k).
- */
-#ifdef APPLE9_RA_VALIDATE
-unsigned apple9_ra_spill_calc_gpr_demand(
-   const struct agx_apple9_vir_program *program,
-   const struct apple9_ra_spill_state *state);
-#endif
-
-/*
  * Native VIR Braun SSA repair over agx_apple9_block logical CFG.
  *
  * - Reconstructs valid SSA after spilling/reloading/rematerialization.
@@ -171,15 +160,8 @@ bool apple9_ra_repair_ssa(struct agx_apple9_vir_program *program,
                           bool track_spill_homes);
 
 /*
- * Returns true if program contains a returning device atomic, which reserves
- * invocation-frame word 0 (16 B granule = 4 words) below spills.
- */
-bool apple9_ra_returns_device_atomic(
-   const struct agx_apple9_vir_program *program);
-
-/*
  * Base 32-bit word offset in the invocation frame where spill slots begin:
- * 4 words (16 B) when apple9_ra_returns_device_atomic(program), else 0.
+ * 4 words (16 B) when the program contains a returning device atomic, else 0.
  */
 unsigned apple9_ra_spill_base_words(
    const struct agx_apple9_vir_program *program);

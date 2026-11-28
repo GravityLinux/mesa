@@ -73,17 +73,6 @@ struct apple9_ra_operand_group {
    bool reuse_killed;  /* Destination may reuse a killed non-clobber source GPR. */
 };
 
-/* Five independently schedulable Apple9 (G16G) execution pipelines measured on
- * silicon (70%..97% concurrent dual-issue overlap across distinct pipes). */
-enum apple9_ra_exec_pipe {
-   APPLE9_RA_PIPE_NONE = 0,
-   APPLE9_RA_PIPE_MAIN,  /* 128-wide FP32/FP16/INT-add/logic/select/0xCF MMA */
-   APPLE9_RA_PIPE_IMUL,  /* 32-wide quarter-rate IMAD / IMUL_WIDE */
-   APPLE9_RA_PIPE_SHIFT, /* 32-wide quarter-rate ISHL / USHR / ISHR / EXTR */
-   APPLE9_RA_PIPE_SFU,   /* 32-wide quarter-rate SFU */
-   APPLE9_RA_PIPE_MEM,   /* Load / store / texture / shared / tile / iter */
-};
-
 /* Shared VIR RA classification, operand-group, and latency helpers. */
 bool apple9_ra_async(const struct agx_apple9_vir_instr *ins);
 bool apple9_ra_reads_sources_at_issue(const struct agx_apple9_vir_instr *ins);
@@ -94,11 +83,7 @@ apple9_ra_source_group(const struct agx_apple9_vir_instr *ins,
                        unsigned source);
 struct apple9_ra_operand_group
 apple9_ra_dest_group(const struct agx_apple9_vir_instr *ins);
-void apple9_ra_schedule_resources(const struct agx_apple9_vir_instr *ins,
-                                  uint32_t *reads, uint32_t *writes);
 unsigned apple9_ra_dependency_delay(const struct agx_apple9_vir_instr *ins);
-enum apple9_ra_exec_pipe
-apple9_ra_exec_pipe(const struct agx_apple9_vir_instr *ins);
 
 /* Native VIR partial dead code elimination (full pre-RA or post-spill). */
 bool apple9_ra_dce(struct agx_apple9_vir_program *p);
@@ -144,9 +129,6 @@ bool apple9_ra_sparse_bitset_init_checked(struct u_sparse_bitset *s,
                                           unsigned num_bits, void *mem_ctx);
 bool apple9_ra_sparse_bitset_set_checked(struct u_sparse_bitset *s,
                                          unsigned bit);
-bool apple9_ra_sparse_bitset_dup_checked(struct u_sparse_bitset *dst,
-                                         struct u_sparse_bitset *src,
-                                         void *mem_ctx);
 bool apple9_ra_build_defs_and_pub_mask(const struct agx_apple9_vir_program *p,
                                        void *mem_ctx,
                                        struct agx_apple9_vir_instr ***defs_out,

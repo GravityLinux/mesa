@@ -930,12 +930,6 @@ apple9_hoist_uniform_reads(nir_shader *nir, struct hash_table *original_blocks,
    return nir_progress(progress, impl, nir_metadata_control_flow);
 }
 
-bool
-agx_nir_hoist_apple9_uniform_reads(nir_shader *nir)
-{
-   return apple9_hoist_uniform_reads(nir, NULL, true, NULL, NULL);
-}
-
 /* Exposing an address to preamble extraction must not leave every unselected
  * expression live from shader entry. Restore surviving hoisted instructions
  * toward their original blocks. CSE may have shared them with other branches,

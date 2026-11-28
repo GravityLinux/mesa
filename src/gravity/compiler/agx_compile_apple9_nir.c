@@ -740,7 +740,7 @@ apple9_widen_shared_offset(nir_builder *b, nir_intrinsic_instr *intr,
    return true;
 }
 
-void
+static void
 apple9_legalize_buffer_accesses(nir_shader *nir)
 {
    nir_shader_alu_pass(nir, apple9_lower_interleave,
@@ -2372,7 +2372,7 @@ apple9_opt_exact_int_float_roundtrip_nir(nir_shader *nir)
 
 /* Internal shaders can arrive with generic Asahi options. Preserve operations
  * handled by this backend when running algebraic cleanup after legalization. */
-bool
+static bool
 apple9_opt_algebraic(nir_shader *nir)
 {
    const nir_shader_compiler_options *saved = nir->options;

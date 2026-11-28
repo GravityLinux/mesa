@@ -60,7 +60,7 @@ clique(struct apple9_ra_spill_interference *g, const BITSET_WORD *live)
    }
 }
 
-bool
+static bool
 apple9_ra_returns_device_atomic(const struct agx_apple9_vir_program *program)
 {
    if (!program)

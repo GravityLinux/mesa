@@ -357,7 +357,7 @@ apple9_ra_sparse_bitset_set_checked(struct u_sparse_bitset *s, unsigned bit)
    return true;
 }
 
-bool
+static bool
 apple9_ra_sparse_bitset_dup_checked(struct u_sparse_bitset *dst,
                                     struct u_sparse_bitset *src, void *mem_ctx)
 {

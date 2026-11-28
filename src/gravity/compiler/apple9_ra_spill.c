@@ -341,33 +341,6 @@ vir_compute_liveness(struct agx_apple9_vir_program *program,
    return apple9_ra_liveness_run(program, &cfg);
 }
 
-#ifdef APPLE9_RA_VALIDATE
-unsigned
-apple9_ra_spill_calc_gpr_demand(const struct agx_apple9_vir_program *program,
-                                const struct apple9_ra_spill_state *state)
-{
-   if (!program || !program->blocks || program->value_count == 0)
-      return 0;
-
-   struct agx_apple9_vir_program *mut = (struct agx_apple9_vir_program *)program;
-   if (mut->num_cfg_blocks == 0 && !agx_apple9_vir_build_logical_cfg(mut))
-      return 0;
-   if (!mut->num_cfg_blocks)
-      return 0;
-
-   struct apple9_ra_liveness_info liveness;
-   apple9_ra_liveness_init(&liveness);
-   if (!apple9_ra_liveness(mut, &liveness)) {
-      apple9_ra_liveness_finish(&liveness);
-      return 0;
-   }
-
-   unsigned peak = apple9_ra_calc_gpr_demand(mut, &liveness, state, 0, NULL);
-   apple9_ra_liveness_finish(&liveness);
-   return peak;
-}
-#endif
-
 /* -------------------------------------------------------------------------
  * Next-use map (compact flat array, O(live variables))
  * ------------------------------------------------------------------------- */

@@ -1450,9 +1450,8 @@ agx_apple9_block_has_pred(const struct agx_apple9_block *block,
    return agx_apple9_block_pred_index(block, pred) != UINT_MAX;
 }
 
-/* Uses are ordered by machine layout. agx_apple9_vir_set_source keeps them
- * current; other operand edits must invalidate. Pointers remain valid only
- * until the next analysis rebuild. */
+/* Uses are ordered by machine layout; operand edits must invalidate. Pointers
+ * remain valid only until the next analysis rebuild. */
 struct agx_apple9_use {
    struct agx_apple9_vir_instr *instruction;
    unsigned source;
@@ -1489,24 +1488,12 @@ const struct agx_apple9_vir_instr *agx_apple9_definition(
    const struct agx_apple9_vir_program *program, uint32_t value);
 const struct agx_apple9_use *agx_apple9_uses(
    const struct agx_apple9_vir_program *program, uint32_t value);
-#ifdef APPLE9_RA_VALIDATE
-void agx_apple9_vir_set_source(struct agx_apple9_vir_program *program,
-                               struct agx_apple9_vir_instr *instr,
-                               unsigned source, uint32_t value);
-#endif
 
 void agx_apple9_vir_init(struct agx_apple9_vir_program *program);
 void agx_apple9_vir_finish(struct agx_apple9_vir_program *program);
 /* Deep copy. Logical NIR block pointers are copied as they are. */
 bool agx_apple9_vir_clone(struct agx_apple9_vir_program *dst,
                           const struct agx_apple9_vir_program *src);
-/* Test-only helper (defined in agx_apple9_ir_test_support.c): append a
- * serialization of everything an allocation reads from the program: equal keys
- * mean equal programs, with pointers expressed as layout indices and NIR blocks
- * as their relation to the program's blocks. Padding is included, so equal
- * programs may still differ in key. */
-bool agx_apple9_vir_key(const struct agx_apple9_vir_program *program,
-                        struct util_dynarray *key);
 
 struct agx_apple9_block *agx_apple9_block_create(struct agx_apple9_vir_program *program);
 void agx_apple9_block_begin(struct agx_apple9_vir_program *program,
@@ -1739,7 +1726,6 @@ struct agx_apple9_uniform_constants {
 bool agx_apple9_optimize_vir_with_constants(
    struct agx_apple9_vir_program *program,
    const struct agx_apple9_uniform_constants *constants);
-bool agx_apple9_optimize_vir(struct agx_apple9_vir_program *program);
 bool agx_apple9_encode_float_immediate(uint32_t value, uint8_t *encoded);
 bool agx_apple9_encode_float_immediate_wide(uint32_t value, uint8_t *encoded,
                                             bool *low);
@@ -1843,24 +1829,6 @@ bool agx_apple9_vir_emit_side_effect(struct agx_apple9_vir_program *program,
 bool agx_apple9_layout_object_calls(struct agx_apple9_vir_program *program,
                                    const char **reason);
 
-#ifdef APPLE9_RA_VALIDATE
-uint32_t agx_apple9_vir_emit_device_load(
-   struct agx_apple9_vir_program *program, unsigned binding, uint32_t index,
-   const struct agx_apple9_device_load_contract *contract);
-uint32_t agx_apple9_vir_emit_device_load_vector(
-   struct agx_apple9_vir_program *program, unsigned binding, uint32_t index,
-   unsigned components, const struct agx_apple9_device_load_contract *contract);
-#endif
-
-/* Formatless 32-bit write through an ordinary bindless PBE table index, as
- * float or integer data. Pass layer != AGX_APPLE9_VREG_INVALID for a 2D-array
- * PBE descriptor. */
-#ifdef APPLE9_RA_VALIDATE
-bool agx_apple9_vir_emit_image_store(struct agx_apple9_vir_program *program,
-                                   const uint32_t xy[2], const uint32_t rgba[4],
-                                   uint32_t index, uint32_t layer, bool integer);
-#endif
-
 /* Generalized bindless PBE image write:
  * - dimension: 0 = 2D, 1 = Cube, 2 = 2D-array (layered), 3 = 3D
  * - bits: 32 (4 RGBA data words) or 16 (2 packed RG/BA data words)
@@ -1872,15 +1840,6 @@ bool agx_apple9_vir_emit_image_store_ex(struct agx_apple9_vir_program *program,
                                       const uint32_t *data, uint32_t index,
                                       unsigned dimension, unsigned bits,
                                       bool integer);
-
-#ifdef APPLE9_RA_VALIDATE
-uint32_t agx_apple9_vir_emit_shared_load(struct agx_apple9_vir_program *program,
-                                         uint32_t index, unsigned root,
-                                         unsigned components);
-bool agx_apple9_vir_emit_shared_store(struct agx_apple9_vir_program *program,
-                                      const uint32_t *data, unsigned components,
-                                      uint32_t index, unsigned root);
-#endif
 
 enum agx_apple9_subgroup_reduce_op {
    AGX_APPLE9_SUBGROUP_REDUCE_AND = 0,
@@ -2001,28 +1960,12 @@ bool agx_apple9_vir_emit_block_image_store(
    unsigned image, unsigned format, bool multisampled, bool array,
    bool sample_zero);
 
-#ifdef APPLE9_RA_VALIDATE
-uint32_t agx_apple9_vir_emit_texture_sample(
-   struct agx_apple9_vir_program *program, const uint32_t coords[2],
-   uint32_t one, unsigned texture, unsigned sampler);
-uint32_t agx_apple9_vir_emit_texture_lod(
-   struct agx_apple9_vir_program *program, const uint32_t coords[2],
-   uint32_t packed_lod, unsigned texture, unsigned sampler, bool bias);
-#endif
 bool agx_apple9_vir_set_texture_sparse(struct agx_apple9_vir_program *program,
                                        struct agx_apple9_vir_instr *sample,
                                        unsigned mask);
 
 uint32_t agx_apple9_vir_emit_collect(struct agx_apple9_vir_program *program,
                                      const uint32_t *src, unsigned components);
-#ifdef APPLE9_RA_VALIDATE
-uint32_t agx_apple9_vir_emit_split(struct agx_apple9_vir_program *program,
-                                   uint32_t src, unsigned components);
-uint32_t agx_apple9_vir_emit_mov(struct agx_apple9_vir_program *program,
-                                 uint32_t src);
-bool agx_apple9_vir_emit_swap(struct agx_apple9_vir_program *program,
-                              uint32_t a, uint32_t b);
-#endif
 
 /* Allocate or resize a canonical VIR_PHI's predecessor operand array. Uses
  * inline src[] for <= AGX_APPLE9_MAX_VIR_SRCS preds and sideband phi_srcs[]
@@ -2048,21 +1991,11 @@ bool agx_apple9_vir_emit_device_atomic(
    const uint32_t *data, unsigned data_components,
    enum agx_apple9_atomic_op op, bool discard_result, uint32_t *result_out);
 
-#ifdef APPLE9_RA_VALIDATE
-bool agx_apple9_vir_set_device_load_index_kind(
-   struct agx_apple9_vir_program *program, uint32_t value,
-   enum agx_apple9_device_load_index_kind index_kind);
-bool agx_apple9_vir_add_live_out(struct agx_apple9_vir_program *program,
-                                 uint32_t value);
-#endif
-bool agx_apple9_vir_add_abi_output(struct agx_apple9_vir_program *program,
-                                   uint32_t value, unsigned phys_gpr);
 uint32_t agx_apple9_vir_emit_entry_reg(struct agx_apple9_vir_program *program,
                                        unsigned phys_gpr);
 bool agx_apple9_vir_emit_abi_return_srcs(struct agx_apple9_vir_program *program,
                                          const struct a9_src *srcs,
                                          unsigned count);
-bool agx_apple9_vir_emit_abi_return(struct agx_apple9_vir_program *program);
 
 bool agx_apple9_allocate_shared(struct agx_apple9_vir_program *program,
                                  const char **reason);
@@ -2074,11 +2007,6 @@ bool agx_apple9_allocate_publications(struct agx_apple9_vir_program *program,
 bool
 agx_apple9_validate_mesh_control(const struct agx_apple9_vir_program *program,
                                 const char **reason);
-
-/* Test-only allocation validator (defined in agx_apple9_ir_test_support.c). */
-bool
-agx_apple9_validate_vir_allocation(const struct agx_apple9_vir_program *program,
-                                   const char **reason);
 
 bool agx_apple9_expand_pub_tuples(struct agx_apple9_vir_program *program,
                                   const char **reason);
@@ -2097,70 +2025,6 @@ static_assert(sizeof(((struct agx_apple9_packed_instruction *)0)->bytes) == 20,
 bool agx_apple9_pack_vir_instruction(
    const struct agx_apple9_vir_instr *instruction,
    struct agx_apple9_packed_instruction *packed, const char **reason);
-
-#ifdef APPLE9_RA_VALIDATE
-bool agx_apple9_pack_branch(bool any, int64_t displacement,
-                            struct agx_apple9_packed_instruction *packed);
-bool agx_apple9_pack_get_sr(unsigned dst, uint8_t selector, uint8_t datapath,
-                            struct agx_apple9_packed_instruction *packed);
-bool agx_apple9_pack_get_sr_ex(unsigned dst, uint8_t selector, uint8_t datapath,
-                               enum agx_apple9_scoreboard_slot slot,
-                               bool extended,
-                               struct agx_apple9_packed_instruction *packed);
-bool agx_apple9_pack_local_store(unsigned data, unsigned root, unsigned index,
-                                 unsigned bits,
-                                 enum agx_apple9_local_index_kind index_kind,
-                                 unsigned offset_B, bool retain_data,
-                                 bool release_index,
-                                 struct agx_apple9_packed_instruction *packed);
-bool agx_apple9_pack_mov_imm(unsigned dst, unsigned value,
-                             struct agx_apple9_packed_instruction *packed);
-bool agx_apple9_pack_mov_imm32(unsigned dst, uint32_t value,
-                               struct agx_apple9_packed_instruction *packed);
-bool agx_apple9_pack_mov(unsigned dst, unsigned src,
-                         struct agx_apple9_packed_instruction *packed);
-bool agx_apple9_pack_device_load_u32(
-   unsigned dst, unsigned index, unsigned binding,
-   enum agx_apple9_device_load_index_kind index_kind, uint8_t flags,
-   enum agx_apple9_scoreboard_slot incoming_slot,
-   enum agx_apple9_scoreboard_slot producer_slot,
-   struct agx_apple9_packed_instruction *packed);
-bool agx_apple9_pack_device_load_vector_u32(
-   unsigned dst, unsigned index, unsigned binding, unsigned components,
-   enum agx_apple9_device_load_index_kind index_kind, uint8_t flags,
-   enum agx_apple9_scoreboard_slot incoming_slot,
-   enum agx_apple9_scoreboard_slot producer_slot,
-   struct agx_apple9_packed_instruction *packed);
-bool agx_apple9_pack_device_load_vector_u16(
-   unsigned dst, unsigned index, unsigned binding, unsigned components,
-   enum agx_apple9_device_load_index_kind index_kind, uint8_t flags,
-   enum agx_apple9_scoreboard_slot incoming_slot,
-   enum agx_apple9_scoreboard_slot producer_slot,
-   struct agx_apple9_packed_instruction *packed);
-bool agx_apple9_pack_device_load_scalar(
-   unsigned dst, unsigned index, unsigned binding, unsigned bits,
-   enum agx_apple9_device_load_index_kind index_kind, uint8_t flags,
-   enum agx_apple9_scoreboard_slot incoming_slot,
-   enum agx_apple9_scoreboard_slot producer_slot,
-   struct agx_apple9_packed_instruction *packed);
-bool agx_apple9_pack_device_store_scalar(
-   unsigned data, unsigned index, unsigned binding, unsigned bits,
-   enum agx_apple9_scoreboard_slot scoreboard_slot, bool release_index,
-   struct agx_apple9_packed_instruction *packed);
-bool agx_apple9_pack_device_store_vector_u32(
-   unsigned data, unsigned index, unsigned binding, unsigned components,
-   enum agx_apple9_scoreboard_slot scoreboard_slot, bool release_index,
-   struct agx_apple9_packed_instruction *packed);
-bool agx_apple9_pack_device_store_vector_u16(
-   unsigned data, unsigned index, unsigned binding, unsigned components,
-   enum agx_apple9_scoreboard_slot scoreboard_slot, bool release_index,
-   struct agx_apple9_packed_instruction *packed);
-bool agx_apple9_pack_device_atomic(
-   unsigned index, unsigned data, unsigned binding, enum agx_apple9_atomic_op op,
-   bool discard_result,
-   enum agx_apple9_scoreboard_slot input_dependency,
-   struct agx_apple9_packed_instruction *packed);
-#endif
 
 #ifdef __cplusplus
 }

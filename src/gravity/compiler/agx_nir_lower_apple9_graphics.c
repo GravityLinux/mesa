@@ -751,7 +751,7 @@ apple9_pack_color(nir_builder *b, enum pipe_format format, nir_def *color)
 
 /* Vertex channels preserve integer values; packed 32-bit formats are
  * extracted with ordinary NIR shifts and masks. */
-bool
+static bool
 agx_apple9_vertex_format_supported(enum pipe_format format)
 {
    if (format == PIPE_FORMAT_R11G11B10_FLOAT)
