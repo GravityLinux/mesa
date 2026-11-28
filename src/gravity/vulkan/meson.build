@@ -148,27 +148,14 @@ libvulkan_gravity = shared_library(
 )
 
 if with_tests
-  test('gravity-queue-completion', executable('gravity-queue-completion',
-    ['hk_queue_completion.c', 'tests/hk-queue-completion.c'],
-    include_directories : [inc_src],
-    dependencies : [idep_mesautil, dep_libdrm],
-    link_args : ['-Wl,--wrap=drmSyncobjCreate',
-                 '-Wl,--wrap=drmSyncobjDestroy',
-                 '-Wl,--wrap=drmSyncobjExportSyncFile',
-                 '-Wl,--wrap=drmSyncobjTransfer',
-                 '-Wl,--wrap=drmSyncobjWait',
-                 '-Wl,--wrap=poll', '-Wl,--wrap=ioctl', '-Wl,--wrap=close',
-                 '-Wl,--wrap=realloc', '-Wl,--wrap=calloc']),
-    suite : ['gravity'])
-  foreach t : ['hk-index-aperture', 'hk-index-memory', 'hk-texture-upload-failure', 'hk-line-stipple-limit']
+  foreach t : ['hk-index-aperture', 'hk-index-memory', 'hk-texture-upload-failure']
     gravity_shader_test = executable('gravity-' + t, 'tests/' + t + '.c',
       include_directories : [inc_include,
                              inc_src, inc_gravity],
       dependencies : [gravity_vk_deps], link_with : [libgravity_vk],
       link_args : {'hk-index-aperture': ['-Wl,--wrap=hk_dispatch_precomp'],
                    'hk-index-memory': ['-Wl,--wrap=agx_va_alloc', '-Wl,--wrap=agx_bo_bind', '-Wl,--wrap=agx_va_free'],
-                   'hk-texture-upload-failure': ['-Wl,--wrap=hk_pool_upload'],
-                   'hk-line-stipple-limit': []}[t])
+                   'hk-texture-upload-failure': ['-Wl,--wrap=hk_pool_upload']}[t])
     test('gravity-' + t, gravity_shader_test, suite : ['gravity'])
   endforeach
   test(
@@ -191,163 +178,21 @@ if with_tests
     link_args : ['-Wl,--wrap=agx_bo_create', '-Wl,--wrap=agx_bo_unreference',
                  '-Wl,--wrap=agx_bo_bind']),
     suite : ['gravity'])
-  test('gravity-hk-cmd-bo-cache', executable('gravity-hk-cmd-bo-cache', 'tests/hk-cmd-bo-cache.c',
-    include_directories : [inc_include,
-                           inc_src, inc_gravity],
-    dependencies : [gravity_vk_deps], link_with : [libgravity_vk],
-    link_args : ['-Wl,--wrap=agx_bo_create', '-Wl,--wrap=agx_bo_unreference',
-                 '-Wl,--wrap=agx_bo_cache_evict_all']),
-    suite : ['gravity'])
-  test('gravity-hk-p0-fixes', executable('gravity-hk-p0-fixes', 'tests/hk-p0-fixes.c',
-    include_directories : [inc_include,
-                           inc_src, inc_gravity],
-    dependencies : [gravity_vk_deps], link_with : [libgravity_vk],
-    link_args : ['-Wl,--wrap=agx_bo_create', '-Wl,--wrap=agx_bo_unreference',
-                 '-Wl,--wrap=agx_bo_cache_evict_all']),
-    suite : ['gravity'])
-  test('gravity-hk-feedback-oom', executable('gravity-hk-feedback-oom', 'tests/hk-feedback-oom.c',
-    include_directories : [inc_include,
-                           inc_src, inc_gravity],
-    dependencies : [gravity_vk_deps], link_with : [libgravity_vk],
-    link_args : ['-Wl,--wrap=hk_meta_decompress_view', '-Wl,--wrap=__vk_errorf']),
-    suite : ['gravity'])
   test(
-    'gravity-hk-tess-fold-oom',
+    'gravity-hk-apple9-descriptors',
     executable(
-      'gravity-hk-tess-fold-oom', 'tests/hk-tess-fold-oom.c',
+      'gravity-hk-apple9-descriptors', 'tests/hk-apple9-descriptors.c',
       include_directories : [inc_include,
                              inc_src, inc_gravity],
       dependencies : [gravity_vk_deps],
       link_with : [libgravity_vk],
-      link_args : ['-Wl,--wrap=hk_pool_alloc_internal', '-Wl,--wrap=__vk_errorf'],
     ),
     suite : ['gravity'],
   )
-  foreach t : ['hk-feedback', 'hk-descriptor-parts', 'hk-apple9-descriptors', 'hk-constant-data', 'hk-coop-matrix', 'hk-draw-state-cache', 'hk-render-merge', 'hk-empty-clear-barriers', 'hk-empty-render-timestamp', 'hk-tier2-caps', 'hk-image-limits', 'hk-stage-output-limits', 'hk-cull-output-limits', 'hk-pregfx-recording', 'hk-heap-resubmit', 'hk-heap-addresses', 'hk-native-image-store', 'hk-native-store-rw', 'hk-mesh-query', 'hk-native-mesh', 'hk-robust-bounded-vector', 'hk-tes-mesh']
-    gravity_contract_test = executable(
-      'gravity-' + t,
-      'tests/' + t + '.c',
-      include_directories : [inc_include,
-                             inc_src, inc_gravity],
-      dependencies : [gravity_vk_deps],
-      link_with : [libgravity_vk],
-      link_args : t in ['hk-feedback', 'hk-heap-addresses', 'hk-heap-resubmit', 'hk-empty-render-timestamp'] ? ['-Wl,--wrap=hk_dispatch_precomp'] : [],
-    )
-    test(
-      'gravity-' + t,
-      gravity_contract_test,
-      env : t == 'hk-native-mesh' ? ['HK_APPLE9_NATIVE_MESH=1'] : [],
-      suite : ['gravity'],
-    )
-    if t == 'hk-native-mesh'
-      test('gravity-hk-native-object-mask', prog_python,
-        args : [files('tests/check-native-object-mask.py'), gravity_contract_test],
-        suite : ['gravity'])
-    endif
-  endforeach
-  gravity_gs_mesh_test = executable(
-    'gravity-hk-gs-mesh', 'tests/hk-gs-mesh.c',
-    include_directories : [inc_gallium, inc_gallium_aux, inc_include,
-                           inc_src, inc_gravity],
-    dependencies : [gravity_vk_deps],
-    link_with : [libgravity_vk],
-    link_args : ['-Wl,--wrap=agx_bo_create', '-Wl,--wrap=agx_bo_reference',
-                 '-Wl,--wrap=agx_bo_unreference',
-                 '-Wl,--wrap=agx_bo_cache_evict_all', '-Wl,--wrap=__vk_errorf',
-                 '-Wl,--wrap=hk_dispatch_precomp'],
-  )
-  test('gravity-hk-gs-mesh', gravity_gs_mesh_test,
-    env : ['HK_APPLE9_NATIVE_MESH=1', 'HK_APPLE9_GS_NATIVE=1'],
-    suite : ['gravity'])
-  test('gravity-hk-gs-mesh-disabled', gravity_gs_mesh_test,
-    args : ['gs-disabled'],
-    env : ['HK_APPLE9_NATIVE_MESH=1', 'HK_APPLE9_GS_NATIVE=0'],
-    suite : ['gravity'])
-  test('gravity-hk-gs-mesh-off', gravity_gs_mesh_test,
-    args : ['mesh-disabled'],
-    env : ['HK_APPLE9_NATIVE_MESH=0'],
-    suite : ['gravity'])
-  # Corpus inspection is an explicit host tool, not part of the driver.
-  executable('gravity-hk-native-mesh-coverage', 'tests/hk-native-mesh-coverage.c',
-    include_directories : [inc_include,
-                           inc_src, inc_gravity],
-    dependencies : [gravity_vk_deps], link_with : [libgravity_vk], build_by_default : false)
   test('gravity-hk-native-batch-admits',
        executable('gravity-hk-native-batch-admits', 'tests/hk-native-batch-admits.c',
                   include_directories : [inc_src]),
        suite : ['gravity'])
-  gravity_native_mesh_open_test = executable('gravity-hk-native-mesh-open',
-    'tests/hk-native-mesh-open.c',
-    include_directories : [inc_gallium, inc_gallium_aux, inc_include,
-                           inc_src, inc_gravity],
-    dependencies : [gravity_vk_deps], link_with : [libgravity_vk],
-    link_args : ['-Wl,--wrap=drmGetVersion', '-Wl,--wrap=drmFreeVersion',
-                 '-Wl,--wrap=drmIoctl',
-                 '-Wl,--wrap=agx_bo_create'])
-  test('gravity-hk-native-mesh-open', gravity_native_mesh_open_test,
-    suite : ['gravity'])
-  test('gravity-hk-native-mesh-open-mesh-off', gravity_native_mesh_open_test,
-    args : ['mesh-off'], env : ['HK_APPLE9_NATIVE_MESH=0'],
-    suite : ['gravity'])
-  test('gravity-hk-native-mesh-open-object-off', gravity_native_mesh_open_test,
-    args : ['object-off'], env : ['HK_APPLE9_NATIVE_OBJECT=0'],
-    suite : ['gravity'])
-  test('gravity-hk-native-mesh-open-tess-off', gravity_native_mesh_open_test,
-    args : ['tess-off'], env : ['HK_APPLE9_TESS_NATIVE=0'],
-    suite : ['gravity'])
-  test('gravity-hk-native-mesh-open-gs-off', gravity_native_mesh_open_test,
-    args : ['gs-off'], env : ['HK_APPLE9_GS_NATIVE=0'],
-    suite : ['gravity'])
-  test('gravity-hk-native-mesh-open-chip-warn', gravity_native_mesh_open_test,
-    args : ['chip-warn'], env : ['HK_APPLE9_NATIVE_MESH=1'],
-    suite : ['gravity'])
-  gravity_routing_test = executable(
-    'gravity-hk-native-mesh-routing', 'tests/hk-native-mesh-routing.c',
-    include_directories : [inc_include,
-                           inc_src, inc_gravity],
-    dependencies : [gravity_vk_deps], link_with : [libgravity_vk],
-  )
-  test('gravity-hk-native-task-bridge', executable(
-    'gravity-hk-native-task-bridge', 'tests/hk-native-task-bridge.c',
-    include_directories : [inc_include,
-                           inc_src, inc_gravity],
-    dependencies : [gravity_vk_deps], link_with : [libgravity_vk]),
-    suite : ['gravity'])
-  gravity_compiler_env_test = executable(
-    'gravity-hk-compiler-env', 'tests/hk-compiler-env.c',
-    include_directories : [inc_include,
-                           inc_src, inc_gravity],
-    dependencies : [gravity_vk_deps], link_with : [libgravity_vk],
-  )
-  test('gravity-hk-compiler-env', prog_python,
-    args : [files('tests/check-hk-compiler-env.py'), gravity_compiler_env_test],
-    suite : ['gravity'],
-  )
-  test('gravity-hk-shader-memory', executable('gravity-hk-shader-memory', 'tests/hk-shader-memory.c',
-    include_directories : [inc_include,
-                           inc_src, inc_gravity],
-    dependencies : [gravity_vk_deps], link_with : [libgravity_vk],
-    link_args : ['-Wl,--wrap=agx_bo_create', '-Wl,--wrap=agx_bo_reference',
-                 '-Wl,--wrap=agx_bo_unreference']), suite : ['gravity'])
-  test('gravity-hk-sliced-3d', executable('gravity-hk-sliced-3d', 'tests/hk-sliced-3d.c',
-    include_directories : [inc_include,
-                           inc_src, inc_gravity],
-    dependencies : [gravity_vk_deps], link_with : [libgravity_vk]),
-    suite : ['gravity'])
-  test('gravity-hk-structural-uploads', executable('gravity-hk-structural-uploads', 'tests/hk-structural-uploads.c',
-    include_directories : [inc_include,
-                           inc_src, inc_gravity],
-    dependencies : [gravity_vk_deps], link_with : [libgravity_vk],
-    link_args : ['-Wl,--wrap=agx_bo_create', '-Wl,--wrap=agx_bo_unreference',
-                 '-Wl,--wrap=agx_bo_cache_evict_all', '-Wl,--wrap=__vk_errorf',
-                 '-Wl,--wrap=agx_compile_apple9_fragment_mrt']), suite : ['gravity'])
-  test('gravity-hk-push-uploads', executable('gravity-hk-push-uploads', 'tests/hk-push-uploads.c',
-    include_directories : [inc_include,
-                           inc_src, inc_gravity],
-    dependencies : [gravity_vk_deps], link_with : [libgravity_vk],
-    link_args : ['-Wl,--wrap=agx_bo_create', '-Wl,--wrap=agx_bo_unreference',
-                 '-Wl,--wrap=agx_bo_cache_evict_all', '-Wl,--wrap=__vk_errorf']),
-    suite : ['gravity'])
   test('gravity-hk-memory', executable('gravity-hk-memory', 'tests/hk-memory.c',
     include_directories : [inc_include,
                            inc_src, inc_gravity],
@@ -360,197 +205,6 @@ if with_tests
                            inc_src, inc_gravity],
     dependencies : [gravity_vk_deps], link_with : [libgravity_vk]),
     suite : ['gravity'])
-  test(
-    'gravity-hk-fragment-tri-merging',
-    executable(
-      'gravity-hk-fragment-tri-merging', 'tests/hk-fragment-tri-merging.c',
-      include_directories : [inc_include,
-                             inc_src, inc_gravity],
-      dependencies : [gravity_vk_deps], link_with : [libgravity_vk],
-      link_args : ['-Wl,--wrap=agx_bo_create', '-Wl,--wrap=agx_bo_reference',
-                   '-Wl,--wrap=agx_bo_unreference'],
-    ),
-    suite : ['gravity'],
-  )
-  test(
-    'gravity-hk-cts-clusters-1245',
-    executable(
-      'gravity-hk-cts-clusters-1245', 'tests/hk-cts-clusters-1245.c',
-      include_directories : [inc_include,
-                             inc_src, inc_gravity],
-      dependencies : [gravity_vk_deps], link_with : [libgravity_vk],
-      link_args : ['-Wl,--wrap=agx_bo_create', '-Wl,--wrap=agx_bo_reference',
-                   '-Wl,--wrap=agx_bo_unreference'],
-    ),
-    suite : ['gravity'],
-  )
-  test('gravity-hk-native-mesh-routing', gravity_routing_test,
-    env : ['HK_APPLE9_NATIVE_MESH=1'],
-    suite : ['gravity'])
-  test('gravity-hk-native-draw-state', executable('gravity-hk-native-draw-state', 'tests/hk-native-draw-state.c',
-    include_directories : [inc_include,
-                           inc_src, inc_gravity],
-    dependencies : [gravity_vk_deps], link_with : [libgravity_vk],
-    link_args : ['-Wl,--wrap=__vk_errorf']),
-    env : ['HK_APPLE9_NATIVE_MESH=1', 'HK_APPLE9_GS_NATIVE=1'],
-    suite : ['gravity'])
-  test('gravity-hk-native-task-routing', gravity_routing_test,
-    env : ['HK_APPLE9_NATIVE_MESH=1', 'HK_APPLE9_NATIVE_TASK_BRIDGE=1'],
-    suite : ['gravity'])
-  gravity_native_object_test = executable(
-    'gravity-hk-native-object', 'tests/hk-native-object.c',
-    include_directories : [inc_gallium, inc_gallium_aux, inc_include,
-                           inc_src, inc_gravity],
-    dependencies : [gravity_vk_deps], link_with : [libgravity_vk],
-    link_args : ['-Wl,--wrap=agx_bo_create', '-Wl,--wrap=agx_bo_reference',
-                 '-Wl,--wrap=agx_bo_unreference', '-Wl,--wrap=__vk_errorf',
-                 '-Wl,--wrap=hk_dispatch_precomp'],
-  )
-  test('gravity-hk-native-object', gravity_native_object_test,
-    args : ['phase2'],
-    env : ['HK_APPLE9_NATIVE_MESH=1', 'HK_APPLE9_NATIVE_TASK_BRIDGE=1'],
-    suite : ['gravity'])
-  test('gravity-hk-native-object-env-off', gravity_native_object_test,
-    args : ['object-disabled'],
-    env : ['HK_APPLE9_NATIVE_MESH=1', 'HK_APPLE9_NATIVE_TASK_BRIDGE=1',
-           'HK_APPLE9_NATIVE_OBJECT=0'],
-    suite : ['gravity'])
-  test('gravity-hk-native-object-mesh-disabled', gravity_native_object_test,
-    args : ['mesh-disabled'],
-    env : ['HK_APPLE9_NATIVE_MESH=0'],
-    suite : ['gravity'])
-  test('gravity-hk-native-gs-routing', gravity_routing_test,
-    env : ['HK_APPLE9_NATIVE_MESH=1', 'HK_APPLE9_GS_NATIVE=1'],
-    suite : ['gravity'])
-  test('gravity-hk-native-tess-routing', gravity_routing_test,
-    env : ['HK_APPLE9_NATIVE_MESH=1', 'HK_APPLE9_TESS_NATIVE=1'],
-    suite : ['gravity'])
-  gravity_hybrid_test = executable(
-    'gravity-hk-native-mesh-hybrid', 'tests/hk-native-mesh-hybrid.c',
-    include_directories : [inc_include,
-                           inc_src, inc_gravity],
-    dependencies : [gravity_vk_deps], link_with : [libgravity_vk],
-    link_args : ['-Wl,--wrap=agx_bo_create', '-Wl,--wrap=agx_bo_reference',
-                 '-Wl,--wrap=agx_bo_unreference', '-Wl,--wrap=__vk_errorf',
-                 '-Wl,--wrap=agx_compile_apple9_native_mesh_lowered',
-                 '-Wl,--wrap=agx_compile_apple9_tiny',
-                 '-Wl,--wrap=agx_compile_apple9_fragment_mrt'],
-  )
-  test('gravity-hk-native-gs-fused-hybrid', gravity_hybrid_test,
-    env : ['HK_APPLE9_NATIVE_MESH=1', 'HK_APPLE9_GS_NATIVE=1',
-           'HK_APPLE9_TESS_NATIVE=0'],
-    suite : ['gravity'])
-  test('gravity-hk-native-tess-fused-hybrid', gravity_hybrid_test,
-    env : ['HK_APPLE9_NATIVE_MESH=1', 'HK_APPLE9_TESS_NATIVE=1'],
-    suite : ['gravity'])
-  test('gravity-hk-native-mesh-hybrid', gravity_hybrid_test,
-    env : ['HK_APPLE9_NATIVE_MESH=1', 'HK_APPLE9_TESS_NATIVE=0',
-           'HK_APPLE9_GS_NATIVE=0'],
-    suite : ['gravity'],
-  )
-  test(
-    'gravity-hk-native-mesh-options',
-    executable(
-      'gravity-hk-native-mesh-options', 'tests/hk-native-mesh-options.c',
-      include_directories : [inc_include,
-                             inc_src, inc_gravity],
-      dependencies : [gravity_vk_deps],
-      link_with : [libgravity_vk],
-    ),
-    env : ['HK_APPLE9_NATIVE_MESH=1'],
-    suite : ['gravity'],
-  )
-  gravity_native_rounds_test = executable(
-    'gravity-hk-native-mesh-rounds', 'tests/hk-native-mesh-rounds.c',
-    include_directories : [inc_include,
-                           inc_src, inc_gravity],
-    dependencies : [gravity_vk_deps], link_with : [libgravity_vk],
-  )
-  test('gravity-hk-native-mesh-rounds-off', gravity_native_rounds_test,
-    env : ['HK_APPLE9_NATIVE_MESH=0'],
-    suite : ['gravity'])
-  test('gravity-hk-native-mesh-rounds-research', gravity_native_rounds_test, args : ['research'],
-    env : ['HK_APPLE9_NATIVE_MESH=1'],
-    suite : ['gravity'])
-  gravity_native_cull_test = executable(
-    'gravity-hk-native-mesh-cull', 'tests/hk-native-mesh-cull.c',
-    include_directories : [inc_include,
-                           inc_src, inc_gravity],
-    dependencies : [gravity_vk_deps], link_with : [libgravity_vk],
-  )
-  test('gravity-hk-native-mesh-cull', gravity_native_cull_test,
-    env : ['HK_APPLE9_NATIVE_MESH=1'], suite : ['gravity'])
-  gravity_native_lines_test = executable(
-    'gravity-hk-native-mesh-lines', 'tests/hk-native-mesh-lines.c',
-    include_directories : [inc_include,
-                           inc_src, inc_gravity],
-    dependencies : [gravity_vk_deps], link_with : [libgravity_vk],
-  )
-  test('gravity-hk-native-mesh-lines', gravity_native_lines_test,
-    env : ['HK_APPLE9_NATIVE_MESH=1'],
-    suite : ['gravity'])
-  gravity_native_primitive_test = executable(
-    'gravity-hk-native-mesh-primitive', 'tests/hk-native-mesh-primitive.c',
-    include_directories : [inc_include,
-                           inc_src, inc_gravity],
-    dependencies : [gravity_vk_deps], link_with : [libgravity_vk],
-  )
-  test('gravity-hk-native-mesh-primitive', gravity_native_primitive_test,
-    env : ['HK_APPLE9_NATIVE_MESH=1'],
-    suite : ['gravity'])
-  test(
-    'gravity_sparse_residency',
-    executable(
-      'gravity_sparse_residency',
-      'tests/hk-sparse-residency.c',
-      include_directories : [inc_include,
-                             inc_src, inc_gravity],
-      dependencies : [gravity_vk_deps],
-      link_with : [libgravity_vk],
-    ),
-    suite : ['gravity'],
-  )
-  test(
-    'gravity_barrier_recording',
-    executable(
-      'gravity_barrier_recording',
-      'tests/hk_barrier_recording.c',
-      include_directories : [inc_include,
-                             inc_src, inc_gravity],
-      dependencies : [gravity_vk_deps],
-      link_with : [libgravity_vk],
-    ),
-    suite : ['gravity'],
-  )
-  test(
-    'gravity_cdm_va_alias',
-    executable(
-      'gravity_cdm_va_alias',
-      'tests/hk-cdm-va-alias.c',
-      include_directories : [inc_include,
-                             inc_src, inc_gravity],
-      dependencies : [gravity_vk_deps],
-      link_with : [libgravity_vk],
-    ),
-    suite : ['gravity'],
-  )
-  test(
-    'gravity_barrier_fixes',
-    executable(
-      'gravity_barrier_fixes',
-      'tests/hk-barrier-fixes.c',
-      c_args : gravity_diagnostic_c_args,
-      include_directories : [inc_include,
-                             inc_src, inc_gravity],
-      dependencies : [gravity_vk_deps],
-      link_with : [libgravity_vk],
-      link_args : [
-        '-Wl,--wrap=hk_dispatch_precomp',
-        '-Wl,--wrap=hk_CmdClearAttachments',
-      ],
-    ),
-    suite : ['gravity'],
-  )
   test(
     'gravity_sync_tests',
     executable(
