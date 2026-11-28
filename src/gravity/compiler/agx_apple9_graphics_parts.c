@@ -403,397 +403,345 @@ apple9_lower_color_to_epilog(nir_shader *nir,
 }
 
 static bool
-apple9_compile_graphics(nir_shader *nir, struct agx_shader_part *out,
-                        const struct agx_apple9_vertex_layout *layout,
-                        const struct agx_apple9_varying_layout *producer,
-                        const struct agx_apple9_blend *blend,
-                        unsigned nr_targets, const char **reason)
+apple9_fs_preserves_color(const struct agx_apple9_blend *blend,
+                          unsigned nr_targets, uint32_t written_mask)
 {
-   bool preserves_color = false;
-   struct agx_apple9_vs_prolog_iface vs_prolog = {0};
-   struct agx_apple9_fs_epilog_iface fs_epilog = {0};
-   struct apple9_buffer_map reserved_resources = {0};
-   const bool fs_use_epilog =
-      nir->info.stage == MESA_SHADER_FRAGMENT && blend && blend[0].use_epilog;
-   const char *unused_reason = NULL;
-   if (!reason)
-      reason = &unused_reason;
-   memset(out, 0, sizeof(*out));
-   if (reason)
-      *reason = NULL;
+   bool preserves = false;
+   for (unsigned rt = 0; rt < nr_targets; ++rt) {
+      /* With VK_EXT_dynamic_rendering_unused_attachments, a pipeline can
+       * leave an attachment of the render undeclared. The attachment is
+       * still bound and holds earlier draws' values, so preserve it.
+       * Only a target with no attachment needs nothing. */
+      if (blend && blend[rt].color_attachment_unused) {
+         preserves |= blend[rt].format != PIPE_FORMAT_NONE;
+         continue;
+      }
+      bool written = !!(written_mask & BITFIELD_BIT(rt));
+      preserves |= !written ||
+                   (blend && (!blend[rt].colormask || blend[rt].dynamic_enable));
+   }
+   return preserves;
+}
+
+static nir_def *
+apple9_load_disabled_api_samples(nir_builder *b)
+{
+   nir_def *api_mask = nir_load_ubo(b, 1, 32,
+      nir_imm_int(b, AGX_APPLE9_GRAPHICS_SYSVAL_BINDING),
+      nir_imm_int(b, AGX_APPLE9_API_SAMPLE_MASK_OFFSET),
+      .align_mul = 4, .range = 4);
+   return nir_iand_imm(b, nir_inot(b, nir_u2u16(b, api_mask)), 0xff);
+}
+
+static bool
+apple9_lower_fs_fragcolor_vars(nir_shader *nir, bool fs_use_epilog,
+                               unsigned nr_targets)
+{
    /* Legacy gl_FragColor broadcasts to each enabled draw buffer. */
-   agx_nir_lower_printf_buffer(nir);
-   apple9_lower_subgroups(nir);
-   bool writes_frag_color = false;
-   if (nir->info.stage == MESA_SHADER_FRAGMENT) {
-      writes_frag_color = !!(nir->info.outputs_written &
-                             BITFIELD64_BIT(FRAG_RESULT_COLOR));
-      nir_foreach_shader_out_variable(var, nir) {
-         if (var->data.location == FRAG_RESULT_COLOR)
+   bool writes_frag_color = !!(nir->info.outputs_written &
+                               BITFIELD64_BIT(FRAG_RESULT_COLOR));
+   nir_foreach_shader_out_variable(var, nir) {
+      if (var->data.location == FRAG_RESULT_COLOR)
+         writes_frag_color = true;
+   }
+   nir_foreach_block(block, nir_shader_get_entrypoint(nir)) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type == nir_instr_type_intrinsic &&
+             nir_instr_as_intrinsic(instr)->intrinsic ==
+                nir_intrinsic_store_output &&
+             nir_intrinsic_io_semantics(nir_instr_as_intrinsic(instr))
+                   .location == FRAG_RESULT_COLOR)
             writes_frag_color = true;
       }
-      nir_foreach_block(block, nir_shader_get_entrypoint(nir)) {
-         nir_foreach_instr(instr, block) {
-            if (instr->type == nir_instr_type_intrinsic &&
-                nir_instr_as_intrinsic(instr)->intrinsic ==
-                   nir_intrinsic_store_output &&
-                nir_intrinsic_io_semantics(nir_instr_as_intrinsic(instr))
-                      .location == FRAG_RESULT_COLOR)
-               writes_frag_color = true;
-         }
-      }
-      nir_lower_fragcolor(nir, fs_use_epilog ? 1 : nr_targets);
    }
-   /* Move varying arrays into local storage before flattening the interface.
-    * Hardware slots remain static while shader-selected array elements are
-    * handled by the same SSA lowering as local arrays. */
-   nir_lower_io_vars_to_temporaries(nir, nir_shader_get_entrypoint(nir),
-      nir->info.stage == MESA_SHADER_VERTEX ? nir_var_shader_out : nir_var_shader_in);
-   nir_lower_global_vars_to_local(nir);
-   nir_split_var_copies(nir);
-   nir_lower_var_copies(nir);
-   nir_lower_io(nir, nir_var_shader_in | nir_var_shader_out, apple9_io_size,
-                nir_lower_io_use_interpolated_input_intrinsics);
-   if (nir->info.stage == MESA_SHADER_VERTEX &&
-       nir->info.cull_distance_array_size) {
+   nir_lower_fragcolor(nir, fs_use_epilog ? 1 : nr_targets);
+   return writes_frag_color;
+}
+
+static bool
+apple9_lower_vs_io_nir(nir_shader *nir,
+                       const struct agx_apple9_vertex_layout *layout,
+                       struct agx_apple9_vs_prolog_iface *vs_prolog,
+                       struct apple9_buffer_map *reserved_resources,
+                       const char **reason)
+{
+   if (nir->info.cull_distance_array_size) {
       nir_lower_io_to_scalar(nir, nir_var_shader_out, NULL, NULL);
       if (layout && layout->cull_distance_mask)
          apple9_pack_cull_distance(nir);
       else
          agx_nir_lower_cull_distance_vs(nir);
    }
-   if (nir->info.stage == MESA_SHADER_FRAGMENT && producer)
-      apple9_lower_cull_distance_fs(nir, producer);
-   if (nir->info.stage == MESA_SHADER_VERTEX) {
-      /* Position may be wholly or partially undefined, including shaders
-       * used only for side effects with rasterization disabled. The native
-       * export record still requires four words. Choose zero for components
-       * which the shader never writes. */
-      unsigned written = 0;
-      nir_function_impl *impl = nir_shader_get_entrypoint(nir);
-      nir_foreach_block(block, impl) {
-         nir_foreach_instr(instr, block) {
-            if (instr->type != nir_instr_type_intrinsic)
-               continue;
-            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
-            if (intr->intrinsic == nir_intrinsic_store_output &&
-                nir_intrinsic_io_semantics(intr).location == VARYING_SLOT_POS)
-               written |= nir_intrinsic_write_mask(intr) <<
-                          nir_intrinsic_component(intr);
-         }
-      }
-      if (written != 0xf) {
-         nir_builder b = nir_builder_at(nir_before_impl(impl));
-         nir_store_output(&b, nir_imm_vec4(&b, 0, 0, 0, 0), nir_imm_int(&b, 0),
-            .write_mask = 0xf & ~written, .src_type = nir_type_float32,
-            .io_semantics.location = VARYING_SLOT_POS,
-            .io_semantics.num_slots = 1);
-      }
-   }
-   if (nir->info.stage == MESA_SHADER_FRAGMENT) {
-      unsigned fc_targets = fs_use_epilog ? 1 : nr_targets;
-      nir_foreach_block(block, nir_shader_get_entrypoint(nir)) {
-         nir_foreach_instr_safe(instr, block) {
-            if (instr->type != nir_instr_type_intrinsic)
-               continue;
-            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
-            if (intr->intrinsic != nir_intrinsic_store_output)
-               continue;
-            nir_io_semantics semantics = nir_intrinsic_io_semantics(intr);
-            if (semantics.location == FRAG_RESULT_COLOR) {
-               semantics.location = FRAG_RESULT_DATA0;
-               nir_intrinsic_set_io_semantics(intr, semantics);
-               for (unsigned rt = 1; rt < fc_targets; ++rt) {
-                  nir_instr *copy = nir_instr_clone(nir, &intr->instr);
-                  semantics.location = FRAG_RESULT_DATA0 + rt;
-                  nir_intrinsic_set_io_semantics(nir_instr_as_intrinsic(copy),
-                                                 semantics);
-                  nir_instr_insert(nir_before_instr(&intr->instr), copy);
-               }
-            }
-         }
-      }
-      if (nir->info.outputs_written & BITFIELD64_BIT(FRAG_RESULT_COLOR)) {
-         nir->info.outputs_written &= ~BITFIELD64_BIT(FRAG_RESULT_COLOR);
-         nir->info.outputs_written |= BITFIELD64_MASK(fc_targets)
-                                      << FRAG_RESULT_DATA0;
-      }
-   }
 
-   if (nir->info.stage == MESA_SHADER_VERTEX) {
-      if (layout && layout->ignore_point_size)
-         nir_remove_outputs(nir, MESA_SHADER_FRAGMENT, 0,
-                            BITFIELD64_BIT(VARYING_SLOT_PSIZ));
-      if (layout && layout->use_prolog) {
-         if (!apple9_lower_vertex_inputs_to_prolog(nir, layout, &vs_prolog)) {
-            *reason = "Apple9 vertex prolog requires supported vertex inputs";
-            return false;
-         }
-         if (vs_prolog.uses_prolog) {
-            apple9_seed_vs_prolog_resources(&reserved_resources,
-                                            layout->buffer_descriptor_ubo,
-                                            layout->draw_params_ubo);
-         }
-      } else if (!agx_nir_lower_apple9_vertex_inputs(nir, layout, false)) {
-         *reason = "Apple9 vertex inputs require supported naturally aligned formats";
-         return false;
-      }
-      if (layout && layout->capture_xfb)
-         apple9_lower_xfb(nir, layout);
-      if (layout && layout->rasterize_points && !layout->capture_xfb) {
-         /* mesa/st cannot insert point size when the API varying interface
-          * is full. The hardware still needs the separate system output. */
-         if (!nir_shader_intrinsics_pass(nir, apple9_lower_point_size,
-                                           nir_metadata_control_flow, NULL)) {
-            nir_builder b = nir_builder_at(
-               nir_after_impl(nir_shader_get_entrypoint(nir)));
-            /* APIs without a fixed size (zero) default to one pixel. */
-            nir_def *fixed = apple9_load_fixed_point_size(&b);
-            fixed = nir_bcsel(&b, nir_fgt_imm(&b, fixed, 0), fixed,
-                              nir_imm_float(&b, 1.0f));
-            nir_store_output(&b, fixed, nir_imm_int(&b, 0),
-               .io_semantics.location = VARYING_SLOT_PSIZ,
-               .io_semantics.num_slots = 1, .write_mask = 1,
-               .src_type = nir_type_float32);
-         }
-      }
-   }
-   /* Use the same structured mask/loop model as compute. Continuations become
-    * masked regions with one backedge before instruction selection. */
-   bool pre_progress = nir_lower_continue_constructs(nir);
-   if (nir->info.stage == MESA_SHADER_FRAGMENT) {
-      apple9_collect_color(nir, !fs_use_epilog && blend && blend[0].dual_source_by_location);
-      nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
-      /* Opaque visibility can discard earlier fragments for the whole pixel.
-       * An omitted or masked target still needs their values, even when this
-       * shader has no explicit tile load. Use ordered tile access, as for
-       * blending, to preserve those attachments. */
-      for (unsigned rt = 0; !fs_use_epilog && rt < nr_targets; ++rt) {
-         /* With VK_EXT_dynamic_rendering_unused_attachments, a pipeline can
-          * leave an attachment of the render undeclared. The attachment is
-          * still bound and holds earlier draws' values, so preserve it.
-          * Only a target with no attachment needs nothing. */
-         if (blend && blend[rt].color_attachment_unused) {
-            preserves_color |= blend[rt].format != PIPE_FORMAT_NONE;
+   /* Position may be wholly or partially undefined, including shaders
+    * used only for side effects with rasterization disabled. The native
+    * export record still requires four words. Choose zero for components
+    * which the shader never writes. */
+   unsigned written = 0;
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
             continue;
-         }
-         bool written = nir->info.outputs_written &
-                        BITFIELD64_BIT(FRAG_RESULT_DATA0 + rt);
-         preserves_color |= !written ||
-            (blend && (!blend[rt].colormask || blend[rt].dynamic_enable));
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic == nir_intrinsic_store_output &&
+             nir_intrinsic_io_semantics(intr).location == VARYING_SLOT_POS)
+            written |= nir_intrinsic_write_mask(intr) <<
+                       nir_intrinsic_component(intr);
       }
    }
-   /* As on Apple8, promote direct accesses to SSA, keep small arrays in
-    * registers, and lower larger dynamically indexed arrays to scratch. */
-   pre_progress |= nir_lower_array_deref_of_vec(
-      nir, nir_var_function_temp, NULL,
-      nir_lower_indirect_array_deref_of_vec_load |
-         nir_lower_indirect_array_deref_of_vec_store);
-   pre_progress |= nir_lower_vars_to_ssa(nir);
-   pre_progress |= nir_lower_vars_to_scratch(nir, 128,
-                                             glsl_get_natural_size_align_bytes,
-                                             glsl_get_word_size_align_bytes);
-   pre_progress |= nir_lower_indirect_derefs_to_if_else_trees(
-      nir, nir_var_function_temp, ~0u);
-   /* Frontends may supply vector NIR or pre-simplified scalar NIR. Expose
-    * scalar constants to standard algebraic cleanup before expanding math
-    * and output packing, rather than relying on a caller-specific pipeline.
-    * Pre-rasterization stages may have new post-preprocess lowering (vertex
-    * input defaults, clip-Z transform), so always run the early fixpoint loop
-    * there. For already-preprocessed Apple9 fragment shaders, skip the loop
-    * only when no temp/vector/continue lowering or scalar cleanup made progress.
-    */
-   pre_progress |= nir_lower_vars_to_ssa(nir);
-   pre_progress |= nir_lower_alu_to_scalar(nir, NULL, NULL);
-   pre_progress |= nir_lower_all_phis_to_scalar(nir);
-   if (nir->info.stage == MESA_SHADER_FRAGMENT && !pre_progress &&
-       nir->info.io_lowered && nir->options == &apple9_nir_options) {
-      pre_progress |= nir_opt_constant_folding(nir);
-      pre_progress |= nir_opt_copy_prop(nir);
-      pre_progress |= nir_opt_remove_phis(nir);
-      pre_progress |= nir_opt_dead_cf(nir);
-   }
-   if (nir->info.stage != MESA_SHADER_FRAGMENT || pre_progress ||
-       !nir->info.io_lowered || nir->options != &apple9_nir_options) {
-      apple9_nir_opt_loop(nir, true);
+   if (written != 0xf) {
+      nir_builder b = nir_builder_at(nir_before_impl(impl));
+      nir_store_output(&b, nir_imm_vec4(&b, 0, 0, 0, 0), nir_imm_int(&b, 0),
+         .write_mask = 0xf & ~written, .src_type = nir_type_float32,
+         .io_semantics.location = VARYING_SLOT_POS,
+         .io_semantics.num_slots = 1);
    }
 
-   struct apple9_stage_contract contract = {
-      .allow_preamble = true,
-   };
-   if (nir->info.stage == MESA_SHADER_FRAGMENT) {
-      unsigned samples = blend ? MAX2(blend[0].samples, 1) : 1;
-      bool dynamic_samples = blend && blend[0].dynamic_samples;
-      bool single_sampled =
-         !dynamic_samples &&
-         (samples == 1 || (blend && blend[0].multisample_disabled));
-      if (single_sampled) {
-         const nir_lower_single_sampled_options options = {0};
-         nir_lower_single_sampled(nir, &options);
-         nir->info.fs.uses_sample_shading = false;
-      }
-      nir_shader_intrinsics_pass(nir, apple9_lower_barycentric_coord,
-                                 nir_metadata_control_flow, &single_sampled);
-      nir_shader_intrinsics_pass(nir, apple9_expand_barycentric_coord,
-                                 nir_metadata_control_flow, NULL);
-      nir_shader_intrinsics_pass(nir, apple9_lower_interp_at_offset,
-                                 nir_metadata_control_flow, NULL);
-      agx_nir_lower_sample_intrinsics(nir,
-         !(blend && blend[0].sample_mask_single_sample));
-      nir_shader_intrinsics_pass(nir, apple9_lower_sample_state,
-                                 nir_metadata_control_flow, (void *)blend);
-      if (fs_use_epilog) {
-         bool epilog_per_sample =
-            nir->info.fs.uses_sample_shading || blend[0].per_sample;
-         fs_epilog.writes_frag_color = writes_frag_color;
-         fs_epilog.per_sample = epilog_per_sample;
-         unsigned epilog_next_reg = 0;
-         if (!apple9_lower_color_to_epilog(nir, &fs_epilog, &epilog_next_reg)) {
-            if (reason)
-               *reason = "Apple9 fragment epilog requires FP32/32-bit color outputs";
-            return false;
-         }
-         nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
-         agx_nir_lower_discard_zs_emit(nir);
-         nir_function_impl *impl = nir_shader_get_entrypoint(nir);
-         nir_variable *killed_var = nir_local_variable_create(
-            impl, glsl_uint16_t_type(), "epilog killed");
-         if (nir->info.fs.early_fragment_tests) {
-            struct apple9_epilog_demote_state dstate = {
-               .killed = killed_var,
-               .any = false,
-            };
-            nir_shader_intrinsics_pass(nir, apple9_track_demote_samples_var,
-                                       nir_metadata_control_flow, &dstate);
-            nir_shader_gather_info(nir, impl);
-            agx_nir_lower_sample_mask(nir);
-            /* Kill disabled API samples before early ZS tests and memory
-             * side effects so disabled samples never pass early tests, and
-             * initialize killed_var with them before any later demote. */
-            {
-               nir_builder b0 = nir_builder_at(nir_before_impl(impl));
-               nir_def *api_mask = nir_load_ubo(&b0, 1, 32,
-                  nir_imm_int(&b0, AGX_APPLE9_GRAPHICS_SYSVAL_BINDING),
-                  nir_imm_int(&b0, AGX_APPLE9_API_SAMPLE_MASK_OFFSET),
-                  .align_mul = 4, .range = 4);
-               nir_def *disabled = nir_iand_imm(&b0,
-                  nir_inot(&b0, nir_u2u16(&b0, api_mask)), 0xff);
-               nir_sample_mask_agx(&b0, disabled, nir_imm_intN_t(&b0, 0, 16));
-               nir_store_var(&b0, killed_var, disabled, 1);
-            }
-            if (epilog_per_sample)
-               agx_nir_lower_to_per_sample(nir);
-            nir_shader_intrinsics_pass(nir, apple9_clamp_early_depth,
-                                       nir_metadata_none, (void *)blend);
-            apple9_preserve_demotions(nir);
-            if (dstate.any) {
-               nir_builder bend = nir_builder_at(nir_after_impl(impl));
-               nir_export_agx(&bend, nir_u2u32(&bend, nir_load_var(&bend, killed_var)),
-                              .base = epilog_next_reg);
-               fs_epilog.has_killed_mask = true;
-            }
-            fs_epilog.main_defers_zs_test = false;
-         } else {
-            nir_builder b0 = nir_builder_at(nir_before_impl(impl));
-            nir_store_var(&b0, killed_var, nir_imm_intN_t(&b0, 0, 16), 1);
-            if (nir->info.writes_memory &&
-                !(blend && blend[0].writes_memory_stats_only)) {
-               nir_def *api_mask = nir_load_ubo(&b0, 1, 32,
-                  nir_imm_int(&b0, AGX_APPLE9_GRAPHICS_SYSVAL_BINDING),
-                  nir_imm_int(&b0, AGX_APPLE9_API_SAMPLE_MASK_OFFSET),
-                  .align_mul = 4, .range = 4);
-               nir_def *disabled = nir_iand_imm(&b0,
-                  nir_inot(&b0, nir_u2u16(&b0, api_mask)), 0xff);
-               nir_demote_samples(&b0, disabled);
-            }
-            if (epilog_per_sample)
-               agx_nir_lower_to_per_sample(nir);
-            struct apple9_epilog_demote_state dstate = {
-               .killed = killed_var,
-               .any = false,
-            };
-            nir_shader_intrinsics_pass(nir, apple9_lower_demote_samples_to_kill,
-                                       nir_metadata_control_flow, &dstate);
-            if (dstate.any) {
-               nir_builder bend = nir_builder_at(nir_after_impl(impl));
-               nir_export_agx(&bend, nir_u2u32(&bend, nir_load_var(&bend, killed_var)),
-                              .base = epilog_next_reg);
-               fs_epilog.main_defers_zs_test = true;
-               fs_epilog.has_killed_mask = true;
-            }
-         }
-         if (epilog_per_sample) {
-            nir_shader_intrinsics_pass(nir, apple9_lower_active_samples_from_abi,
-                                       nir_metadata_control_flow, NULL);
-         }
-         if (samples == 1 && !dynamic_samples && !epilog_per_sample) {
-            nir_lower_single_sampled_options lss_opts = {
-               .lower_sample_mask_in = true,
-            };
-            nir_lower_single_sampled(nir, &lss_opts);
-         }
-         nir_lower_vars_to_ssa(nir);
-         nir_lower_all_phis_to_scalar(nir);
-         nir_shader_intrinsics_pass(nir, apple9_lower_coverage_sysval,
-                                    nir_metadata_control_flow, NULL);
-         apple9_seed_fs_epilog_resources(&reserved_resources);
-         contract.tile_mode = epilog_per_sample ? APPLE9_TILE_EPILOG_PER_SAMPLE
-                                                : APPLE9_TILE_EPILOG_MAIN;
-         contract.force_abi_return = true;
-         contract.defer_zs_release = epilog_per_sample;
-      } else {
-         struct apple9_color_lower color = {
-            .blend = blend, .nr_targets = nr_targets, .valid = true};
-         nir_shader_intrinsics_pass(nir, apple9_lower_color,
-                                    nir_metadata_none, &color);
-         nir_lower_vars_to_ssa(nir);
-         nir_lower_all_phis_to_scalar(nir);
-         if (blend && blend[0].disabled_samples) {
-            nir_builder b = nir_builder_at(nir_before_impl(nir_shader_get_entrypoint(nir)));
-            nir_demote_samples(&b, nir_imm_intN_t(&b, blend[0].disabled_samples, 16));
-         }
-         nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
-         agx_nir_lower_discard_zs_emit(nir);
-         agx_nir_lower_monolithic_msaa(nir, samples);
-         if (samples == 1 && blend && blend[0].clamp_early_depth &&
-             nir->info.fs.early_fragment_tests) {
-            nir_shader_intrinsics_pass(nir, apple9_clamp_early_depth,
-                                       nir_metadata_control_flow, (void *)blend);
-         }
-         apple9_preserve_demotions(nir);
-         nir_lower_vars_to_ssa(nir);
-         nir_lower_all_phis_to_scalar(nir);
-         nir_shader_intrinsics_pass(nir, apple9_lower_coverage_sysval,
-                                    nir_metadata_control_flow, NULL);
-         if (!color.valid) {
-            if (reason)
-               *reason = "Apple9 render requires FP32 color outputs and standard single-source blending";
-            return false;
-         }
-      }
-   }
-   nir_shader_intrinsics_pass(nir, apple9_lower_fragment_uniform,
-                              nir_metadata_control_flow, NULL);
-   nir_opt_dce(nir);
-   apple9_lower_textures(nir);
-   /* Format lowering can introduce powers and other high-level ALU ops. */
-   apple9_nir_lower_math_tail(nir);
-   if (nir->info.stage == MESA_SHADER_FRAGMENT) {
-      bool valid = true;
-      nir_shader_intrinsics_pass(nir, apple9_lower_window_position,
-                                 nir_metadata_control_flow, &valid);
-      nir_shader_intrinsics_pass(nir, apple9_lower_point_coord,
-                                 nir_metadata_control_flow, &valid);
-      nir_shader_intrinsics_pass(nir, apple9_lower_unwritten_inputs,
-                                 nir_metadata_control_flow, (void *)producer);
-      if (!valid) {
-         *reason = "Apple9 fragment window position requires FP32 XYZW components";
+   if (layout && layout->ignore_point_size)
+      nir_remove_outputs(nir, MESA_SHADER_FRAGMENT, 0,
+                         BITFIELD64_BIT(VARYING_SLOT_PSIZ));
+   if (layout && layout->use_prolog) {
+      if (!apple9_lower_vertex_inputs_to_prolog(nir, layout, vs_prolog)) {
+         *reason = "Apple9 vertex prolog requires supported vertex inputs";
          return false;
       }
-      nir_lower_alu_to_scalar(nir, NULL, NULL);
-      nir_opt_copy_prop(nir);
-      nir_opt_dce(nir);
+      if (vs_prolog->uses_prolog) {
+         apple9_seed_vs_prolog_resources(reserved_resources,
+                                         layout->buffer_descriptor_ubo,
+                                         layout->draw_params_ubo);
+      }
+   } else if (!agx_nir_lower_apple9_vertex_inputs(nir, layout, false)) {
+      *reason = "Apple9 vertex inputs require supported naturally aligned formats";
+      return false;
    }
+   if (layout && layout->capture_xfb)
+      apple9_lower_xfb(nir, layout);
+   if (layout && layout->rasterize_points && !layout->capture_xfb) {
+      /* mesa/st cannot insert point size when the API varying interface
+       * is full. The hardware still needs the separate system output. */
+      if (!nir_shader_intrinsics_pass(nir, apple9_lower_point_size,
+                                      nir_metadata_control_flow, NULL)) {
+         nir_builder b = nir_builder_at(
+            nir_after_impl(nir_shader_get_entrypoint(nir)));
+         /* APIs without a fixed size (zero) default to one pixel. */
+         nir_def *fixed = apple9_load_fixed_point_size(&b);
+         fixed = nir_bcsel(&b, nir_fgt_imm(&b, fixed, 0), fixed,
+                           nir_imm_float(&b, 1.0f));
+         nir_store_output(&b, fixed, nir_imm_int(&b, 0),
+            .io_semantics.location = VARYING_SLOT_PSIZ,
+            .io_semantics.num_slots = 1, .write_mask = 1,
+            .src_type = nir_type_float32);
+      }
+   }
+   return true;
+}
+
+static void
+apple9_lower_fs_io_nir(nir_shader *nir,
+                       const struct agx_apple9_varying_layout *producer,
+                       bool fs_use_epilog, unsigned nr_targets)
+{
+   if (producer)
+      apple9_lower_cull_distance_fs(nir, producer);
+
+   unsigned fc_targets = fs_use_epilog ? 1 : nr_targets;
+   nir_foreach_block(block, nir_shader_get_entrypoint(nir)) {
+      nir_foreach_instr_safe(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic != nir_intrinsic_store_output)
+            continue;
+         nir_io_semantics semantics = nir_intrinsic_io_semantics(intr);
+         if (semantics.location == FRAG_RESULT_COLOR) {
+            semantics.location = FRAG_RESULT_DATA0;
+            nir_intrinsic_set_io_semantics(intr, semantics);
+            for (unsigned rt = 1; rt < fc_targets; ++rt) {
+               nir_instr *copy = nir_instr_clone(nir, &intr->instr);
+               semantics.location = FRAG_RESULT_DATA0 + rt;
+               nir_intrinsic_set_io_semantics(nir_instr_as_intrinsic(copy),
+                                              semantics);
+               nir_instr_insert(nir_before_instr(&intr->instr), copy);
+            }
+         }
+      }
+   }
+   if (nir->info.outputs_written & BITFIELD64_BIT(FRAG_RESULT_COLOR)) {
+      nir->info.outputs_written &= ~BITFIELD64_BIT(FRAG_RESULT_COLOR);
+      nir->info.outputs_written |= BITFIELD64_MASK(fc_targets)
+                                   << FRAG_RESULT_DATA0;
+   }
+}
+
+static bool
+apple9_lower_fs_epilog_main(nir_shader *nir,
+                            const struct agx_apple9_blend *blend,
+                            unsigned samples, bool dynamic_samples,
+                            bool writes_frag_color,
+                            struct agx_apple9_fs_epilog_iface *fs_epilog,
+                            struct apple9_buffer_map *reserved_resources,
+                            struct apple9_stage_contract *contract,
+                            const char **reason)
+{
+   bool epilog_per_sample =
+      nir->info.fs.uses_sample_shading || blend[0].per_sample;
+   fs_epilog->writes_frag_color = writes_frag_color;
+   fs_epilog->per_sample = epilog_per_sample;
+   unsigned epilog_next_reg = 0;
+   if (!apple9_lower_color_to_epilog(nir, fs_epilog, &epilog_next_reg)) {
+      *reason = "Apple9 fragment epilog requires FP32/32-bit color outputs";
+      return false;
+   }
+   nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
+   agx_nir_lower_discard_zs_emit(nir);
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   nir_variable *killed_var = nir_local_variable_create(
+      impl, glsl_uint16_t_type(), "epilog killed");
+   if (nir->info.fs.early_fragment_tests) {
+      struct apple9_epilog_demote_state dstate = {
+         .killed = killed_var,
+         .any = false,
+      };
+      nir_shader_intrinsics_pass(nir, apple9_track_demote_samples_var,
+                                 nir_metadata_control_flow, &dstate);
+      nir_shader_gather_info(nir, impl);
+      agx_nir_lower_sample_mask(nir);
+      /* Kill disabled API samples before early ZS tests and memory
+       * side effects so disabled samples never pass early tests, and
+       * initialize killed_var with them before any later demote. */
+      {
+         nir_builder b0 = nir_builder_at(nir_before_impl(impl));
+         nir_def *disabled = apple9_load_disabled_api_samples(&b0);
+         nir_sample_mask_agx(&b0, disabled, nir_imm_intN_t(&b0, 0, 16));
+         nir_store_var(&b0, killed_var, disabled, 1);
+      }
+      if (epilog_per_sample)
+         agx_nir_lower_to_per_sample(nir);
+      nir_shader_intrinsics_pass(nir, apple9_clamp_early_depth,
+                                 nir_metadata_none, (void *)blend);
+      apple9_preserve_demotions(nir);
+      if (dstate.any) {
+         nir_builder bend = nir_builder_at(nir_after_impl(impl));
+         nir_export_agx(&bend, nir_u2u32(&bend, nir_load_var(&bend, killed_var)),
+                        .base = epilog_next_reg);
+         fs_epilog->has_killed_mask = true;
+      }
+      fs_epilog->main_defers_zs_test = false;
+   } else {
+      nir_builder b0 = nir_builder_at(nir_before_impl(impl));
+      nir_store_var(&b0, killed_var, nir_imm_intN_t(&b0, 0, 16), 1);
+      if (nir->info.writes_memory &&
+          !(blend && blend[0].writes_memory_stats_only)) {
+         nir_demote_samples(&b0, apple9_load_disabled_api_samples(&b0));
+      }
+      if (epilog_per_sample)
+         agx_nir_lower_to_per_sample(nir);
+      struct apple9_epilog_demote_state dstate = {
+         .killed = killed_var,
+         .any = false,
+      };
+      nir_shader_intrinsics_pass(nir, apple9_lower_demote_samples_to_kill,
+                                 nir_metadata_control_flow, &dstate);
+      if (dstate.any) {
+         nir_builder bend = nir_builder_at(nir_after_impl(impl));
+         nir_export_agx(&bend, nir_u2u32(&bend, nir_load_var(&bend, killed_var)),
+                        .base = epilog_next_reg);
+         fs_epilog->main_defers_zs_test = true;
+         fs_epilog->has_killed_mask = true;
+      }
+   }
+   if (epilog_per_sample) {
+      nir_shader_intrinsics_pass(nir, apple9_lower_active_samples_from_abi,
+                                 nir_metadata_control_flow, NULL);
+   }
+   if (samples == 1 && !dynamic_samples && !epilog_per_sample) {
+      nir_lower_single_sampled_options lss_opts = {
+         .lower_sample_mask_in = true,
+      };
+      nir_lower_single_sampled(nir, &lss_opts);
+   }
+   nir_lower_vars_to_ssa(nir);
+   nir_lower_all_phis_to_scalar(nir);
+   nir_shader_intrinsics_pass(nir, apple9_lower_coverage_sysval,
+                              nir_metadata_control_flow, NULL);
+   apple9_seed_fs_epilog_resources(reserved_resources);
+   contract->tile_mode = epilog_per_sample ? APPLE9_TILE_EPILOG_PER_SAMPLE
+                                           : APPLE9_TILE_EPILOG_MAIN;
+   contract->force_abi_return = true;
+   contract->defer_zs_release = epilog_per_sample;
+   return true;
+}
+
+static bool
+apple9_lower_fs_stage_nir(nir_shader *nir,
+                          const struct agx_apple9_blend *blend,
+                          unsigned nr_targets, bool fs_use_epilog,
+                          bool writes_frag_color,
+                          struct agx_apple9_fs_epilog_iface *fs_epilog,
+                          struct apple9_buffer_map *reserved_resources,
+                          struct apple9_stage_contract *contract,
+                          const char **reason)
+{
+   unsigned samples = blend ? MAX2(blend[0].samples, 1) : 1;
+   bool dynamic_samples = blend && blend[0].dynamic_samples;
+   bool single_sampled =
+      !dynamic_samples &&
+      (samples == 1 || (blend && blend[0].multisample_disabled));
+   if (single_sampled) {
+      const nir_lower_single_sampled_options options = {0};
+      nir_lower_single_sampled(nir, &options);
+      nir->info.fs.uses_sample_shading = false;
+   }
+   nir_shader_intrinsics_pass(nir, apple9_lower_barycentric_coord,
+                              nir_metadata_control_flow, &single_sampled);
+   nir_shader_intrinsics_pass(nir, apple9_expand_barycentric_coord,
+                              nir_metadata_control_flow, NULL);
+   nir_shader_intrinsics_pass(nir, apple9_lower_interp_at_offset,
+                              nir_metadata_control_flow, NULL);
+   agx_nir_lower_sample_intrinsics(nir,
+      !(blend && blend[0].sample_mask_single_sample));
+   nir_shader_intrinsics_pass(nir, apple9_lower_sample_state,
+                              nir_metadata_control_flow, (void *)blend);
+   if (fs_use_epilog) {
+      return apple9_lower_fs_epilog_main(nir, blend, samples, dynamic_samples,
+                                         writes_frag_color, fs_epilog,
+                                         reserved_resources, contract, reason);
+   }
+
+   struct apple9_color_lower color = {
+      .blend = blend, .nr_targets = nr_targets, .valid = true};
+   nir_shader_intrinsics_pass(nir, apple9_lower_color,
+                              nir_metadata_none, &color);
+   nir_lower_vars_to_ssa(nir);
+   nir_lower_all_phis_to_scalar(nir);
+   if (blend && blend[0].disabled_samples) {
+      nir_builder b = nir_builder_at(nir_before_impl(nir_shader_get_entrypoint(nir)));
+      nir_demote_samples(&b, nir_imm_intN_t(&b, blend[0].disabled_samples, 16));
+   }
+   nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
+   agx_nir_lower_discard_zs_emit(nir);
+   agx_nir_lower_monolithic_msaa(nir, samples);
+   if (samples == 1 && blend && blend[0].clamp_early_depth &&
+       nir->info.fs.early_fragment_tests) {
+      nir_shader_intrinsics_pass(nir, apple9_clamp_early_depth,
+                                 nir_metadata_control_flow, (void *)blend);
+   }
+   apple9_preserve_demotions(nir);
+   nir_lower_vars_to_ssa(nir);
+   nir_lower_all_phis_to_scalar(nir);
+   nir_shader_intrinsics_pass(nir, apple9_lower_coverage_sysval,
+                              nir_metadata_control_flow, NULL);
+   if (!color.valid) {
+      *reason = "Apple9 render requires FP32 color outputs and standard single-source blending";
+      return false;
+   }
+   return true;
+}
+
+static bool
+apple9_validate_graphics_textures(nir_shader *nir, const char **reason)
+{
    uint32_t texture_mask = 0, sampler_mask = 0;
    bool uses_texel_fetch = false;
    nir_foreach_block(block, nir_shader_get_entrypoint(nir)) {
@@ -824,19 +772,200 @@ apple9_compile_graphics(nir_shader *nir, struct agx_shader_part *out,
       *reason = "Apple9 supports 32 textures and 17 physical samplers per stage";
       return false;
    }
+   return true;
+}
+
+static bool
+apple9_finalize_vs_varyings(nir_shader *nir,
+                            const struct agx_apple9_vertex_layout *layout,
+                            struct agx_apple9_varying_layout *varyings,
+                            const char **reason)
+{
+   if (layout) {
+      for (unsigned i = 0; i < ARRAY_SIZE(varyings->mask); ++i) {
+         if (varyings->mask[i])
+            varyings->group[i] = agx_apple9_varying_group(
+               layout->outputs_flat, layout->outputs_linear, i);
+      }
+   }
+   if (varyings->cull_distance_mask) {
+      varyings->group[VARYING_SLOT_CULL_PRIMITIVE] = 1;
+   } else {
+      if (varyings->mask[VARYING_SLOT_CULL_PRIMITIVE])
+         varyings->group[VARYING_SLOT_CULL_PRIMITIVE] = 2;
+      if (varyings->mask[VARYING_SLOT_CULL_PRIMITIVE + 1])
+         varyings->group[VARYING_SLOT_CULL_PRIMITIVE + 1] = 2;
+   }
+   if (nir->info.stage != MESA_SHADER_VERTEX)
+      return true;
+
+   bool writes_layer = nir->info.outputs_written &
+                       (VARYING_BIT_LAYER | VARYING_BIT_VIEWPORT);
+   if (writes_layer) {
+      apple9_lower_layer_viewport_output(nir, 4 + varyings->count +
+         !!(nir->info.outputs_written & VARYING_BIT_PSIZ));
+   }
+   if (nir->info.clip_distance_array_size) {
+      if (nir->info.clip_distance_array_size > 8) {
+         *reason = "Apple9 supports eight clip distances";
+         return false;
+      }
+      const struct apple9_clip_distance_state state = {
+         .base = 4 + varyings->count + !!(nir->info.outputs_written & VARYING_BIT_PSIZ) +
+                 writes_layer,
+         .enable = layout ? layout->clip_distance_enable : 0xff,
+      };
+      nir_shader_intrinsics_pass(nir, apple9_lower_clip_distance,
+                                 nir_metadata_control_flow, (void *)&state);
+   }
+   return true;
+}
+
+static bool
+apple9_compile_graphics(nir_shader *nir, struct agx_shader_part *out,
+                        const struct agx_apple9_vertex_layout *layout,
+                        const struct agx_apple9_varying_layout *producer,
+                        const struct agx_apple9_blend *blend,
+                        unsigned nr_targets, const char **reason)
+{
+   bool preserves_color = false;
+   struct agx_apple9_vs_prolog_iface vs_prolog = {0};
+   struct agx_apple9_fs_epilog_iface fs_epilog = {0};
+   struct apple9_buffer_map reserved_resources = {0};
+   const bool is_vs = nir->info.stage == MESA_SHADER_VERTEX;
+   const bool is_fs = nir->info.stage == MESA_SHADER_FRAGMENT;
+   const bool fs_use_epilog = is_fs && blend && blend[0].use_epilog;
+   const char *unused_reason = NULL;
+   if (!reason)
+      reason = &unused_reason;
+   memset(out, 0, sizeof(*out));
+   *reason = NULL;
+
+   agx_nir_lower_printf_buffer(nir);
+   apple9_lower_subgroups(nir);
+   bool writes_frag_color =
+      is_fs ? apple9_lower_fs_fragcolor_vars(nir, fs_use_epilog, nr_targets) : false;
+
+   /* Move varying arrays into local storage before flattening the interface.
+    * Hardware slots remain static while shader-selected array elements are
+    * handled by the same SSA lowering as local arrays. */
+   nir_lower_io_vars_to_temporaries(nir, nir_shader_get_entrypoint(nir),
+      is_vs ? nir_var_shader_out : nir_var_shader_in);
+   nir_lower_global_vars_to_local(nir);
+   nir_split_var_copies(nir);
+   nir_lower_var_copies(nir);
+   nir_lower_io(nir, nir_var_shader_in | nir_var_shader_out, apple9_io_size,
+                nir_lower_io_use_interpolated_input_intrinsics);
+
+   if (is_vs && !apple9_lower_vs_io_nir(nir, layout, &vs_prolog,
+                                        &reserved_resources, reason))
+      return false;
+   if (is_fs)
+      apple9_lower_fs_io_nir(nir, producer, fs_use_epilog, nr_targets);
+
+   /* Use the same structured mask/loop model as compute. Continuations become
+    * masked regions with one backedge before instruction selection. */
+   bool pre_progress = nir_lower_continue_constructs(nir);
+   if (is_fs) {
+      apple9_collect_color(nir, !fs_use_epilog && blend && blend[0].dual_source_by_location);
+      nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
+      /* Opaque visibility can discard earlier fragments for the whole pixel.
+       * An omitted or masked target still needs their values, even when this
+       * shader has no explicit tile load. Use ordered tile access, as for
+       * blending, to preserve those attachments. */
+      if (!fs_use_epilog) {
+         uint32_t written_mask =
+            (uint32_t)(nir->info.outputs_written >> FRAG_RESULT_DATA0);
+         preserves_color |= apple9_fs_preserves_color(blend, nr_targets,
+                                                      written_mask);
+      }
+   }
+
+   /* As on Apple8, promote direct accesses to SSA, keep small arrays in
+    * registers, and lower larger dynamically indexed arrays to scratch. */
+   pre_progress |= nir_lower_array_deref_of_vec(
+      nir, nir_var_function_temp, NULL,
+      nir_lower_indirect_array_deref_of_vec_load |
+         nir_lower_indirect_array_deref_of_vec_store);
+   pre_progress |= nir_lower_vars_to_ssa(nir);
+   pre_progress |= nir_lower_vars_to_scratch(nir, 128,
+                                             glsl_get_natural_size_align_bytes,
+                                             glsl_get_word_size_align_bytes);
+   pre_progress |= nir_lower_indirect_derefs_to_if_else_trees(
+      nir, nir_var_function_temp, ~0u);
+   /* Frontends may supply vector NIR or pre-simplified scalar NIR. Expose
+    * scalar constants to standard algebraic cleanup before expanding math
+    * and output packing, rather than relying on a caller-specific pipeline.
+    * Pre-rasterization stages may have new post-preprocess lowering (vertex
+    * input defaults, clip-Z transform), so always run the early fixpoint loop
+    * there. For already-preprocessed Apple9 fragment shaders, skip the loop
+    * only when no temp/vector/continue lowering or scalar cleanup made progress.
+    */
+   pre_progress |= nir_lower_vars_to_ssa(nir);
+   pre_progress |= nir_lower_alu_to_scalar(nir, NULL, NULL);
+   pre_progress |= nir_lower_all_phis_to_scalar(nir);
+   if (is_fs && !pre_progress &&
+       nir->info.io_lowered && nir->options == &apple9_nir_options) {
+      pre_progress |= nir_opt_constant_folding(nir);
+      pre_progress |= nir_opt_copy_prop(nir);
+      pre_progress |= nir_opt_remove_phis(nir);
+      pre_progress |= nir_opt_dead_cf(nir);
+   }
+   if (!is_fs || pre_progress ||
+       !nir->info.io_lowered || nir->options != &apple9_nir_options) {
+      apple9_nir_opt_loop(nir, true);
+   }
+
+   struct apple9_stage_contract contract = {
+      .allow_preamble = true,
+   };
+   if (is_fs && !apple9_lower_fs_stage_nir(nir, blend, nr_targets, fs_use_epilog,
+                                           writes_frag_color, &fs_epilog,
+                                           &reserved_resources, &contract,
+                                           reason))
+      return false;
+
+   nir_shader_intrinsics_pass(nir, apple9_lower_fragment_uniform,
+                              nir_metadata_control_flow, NULL);
+   nir_opt_dce(nir);
+   apple9_lower_textures(nir);
+   /* Format lowering can introduce powers and other high-level ALU ops. */
+   apple9_nir_lower_math_tail(nir);
+
+   if (is_fs) {
+      bool valid = true;
+      nir_shader_intrinsics_pass(nir, apple9_lower_window_position,
+                                 nir_metadata_control_flow, &valid);
+      nir_shader_intrinsics_pass(nir, apple9_lower_point_coord,
+                                 nir_metadata_control_flow, &valid);
+      nir_shader_intrinsics_pass(nir, apple9_lower_unwritten_inputs,
+                                 nir_metadata_control_flow, (void *)producer);
+      if (!valid) {
+         *reason = "Apple9 fragment window position requires FP32 XYZW components";
+         return false;
+      }
+      nir_lower_alu_to_scalar(nir, NULL, NULL);
+      nir_opt_copy_prop(nir);
+      nir_opt_dce(nir);
+   }
+
+   if (!apple9_validate_graphics_textures(nir, reason))
+      return false;
+
    struct agx_apple9_varying_layout varyings = {0};
    if (!apple9_collect_varyings(nir, producer, fs_use_epilog, &varyings, reason))
       return false;
    if (layout && layout->cull_distance_mask &&
        varyings.mask[VARYING_SLOT_CULL_PRIMITIVE])
       varyings.cull_distance_mask = true;
-   if (nir->info.stage == MESA_SHADER_FRAGMENT) {
+   if (is_fs) {
       nir_shader_intrinsics_pass(nir, apple9_lower_flat_input,
                                  nir_metadata_control_flow, &varyings);
       nir_opt_cse(nir);
       nir_opt_dce(nir);
    }
    apple9_gather_fs_info(nir);
+
    struct apple9_buffer_map buffers = reserved_resources;
    if (!apple9_collect_buffer_map(nir, &buffers, contract.force_abi_return,
                                   reason))
@@ -848,47 +977,15 @@ apple9_compile_graphics(nir_shader *nir, struct agx_shader_part *out,
             ? buffers.resource[i].binding < 32
             : buffers.resource[i].kind == AGX_APPLE9_COMPUTE_RESOURCE_UBO;
    if (!valid_buffers) {
-      if (reason)
-         *reason =
-            "Apple9 graphics requires at most 32 supported buffer bindings";
+      *reason = "Apple9 graphics requires at most 32 supported buffer bindings";
       return false;
    }
    if (agx_apple9_trace_enabled())
       nir_print_shader(nir, stderr);
-   if (layout) {
-      for (unsigned i = 0; i < ARRAY_SIZE(varyings.mask); ++i) {
-         if (varyings.mask[i])
-            varyings.group[i] = agx_apple9_varying_group(
-               layout->outputs_flat, layout->outputs_linear, i);
-      }
-   }
-   if (varyings.cull_distance_mask) {
-      varyings.group[VARYING_SLOT_CULL_PRIMITIVE] = 1;
-   } else {
-      if (varyings.mask[VARYING_SLOT_CULL_PRIMITIVE])
-         varyings.group[VARYING_SLOT_CULL_PRIMITIVE] = 2;
-      if (varyings.mask[VARYING_SLOT_CULL_PRIMITIVE + 1])
-         varyings.group[VARYING_SLOT_CULL_PRIMITIVE + 1] = 2;
-   }
-   bool writes_layer = nir->info.outputs_written &
-                       (VARYING_BIT_LAYER | VARYING_BIT_VIEWPORT);
-   if (nir->info.stage == MESA_SHADER_VERTEX && writes_layer) {
-      apple9_lower_layer_viewport_output(nir, 4 + varyings.count +
-         !!(nir->info.outputs_written & VARYING_BIT_PSIZ));
-   }
-   if (nir->info.stage == MESA_SHADER_VERTEX && nir->info.clip_distance_array_size) {
-      if (nir->info.clip_distance_array_size > 8) {
-         *reason = "Apple9 supports eight clip distances";
-         return false;
-      }
-      const struct apple9_clip_distance_state state = {
-         .base = 4 + varyings.count + !!(nir->info.outputs_written & VARYING_BIT_PSIZ) +
-                 writes_layer,
-         .enable = layout ? layout->clip_distance_enable : 0xff,
-      };
-      nir_shader_intrinsics_pass(nir, apple9_lower_clip_distance,
-                                 nir_metadata_control_flow, (void *)&state);
-   }
+
+   if (!apple9_finalize_vs_varyings(nir, layout, &varyings, reason))
+      return false;
+
    contract.varyings = &varyings;
    contract.reserved_buffers =
       reserved_resources.count ? &reserved_resources : NULL;
@@ -1050,12 +1147,8 @@ agx_compile_apple9_fragment_epilog_key(
    /* Early-Z alpha-to-coverage and early-Z discard mask tile stores instead of
     * emitting a late sample demote, so omitted samples must preserve existing
     * tilebuffer color via ordered tile access. */
-   bool preserves_color = a2c_mask != NULL || (early_z && loaded_killed != NULL);
+   uint32_t epilog_written_mask = 0;
    for (unsigned rt = 0; rt < nr_targets; ++rt) {
-      if (blend[rt].color_attachment_unused) {
-         preserves_color |= blend[rt].format != PIPE_FORMAT_NONE;
-         continue;
-      }
       bool written;
       if (key->iface.writes_frag_color) {
          written = !!(key->iface.outputs_written & BITFIELD_BIT(0));
@@ -1063,9 +1156,12 @@ agx_compile_apple9_fragment_epilog_key(
          unsigned loc = key->color_map[rt];
          written = loc < 8 && (key->iface.outputs_written & BITFIELD_BIT(loc));
       }
-      preserves_color |= !written || !blend[rt].colormask ||
-                         blend[rt].dynamic_enable;
+      if (written)
+         epilog_written_mask |= BITFIELD_BIT(rt);
    }
+   bool preserves_color =
+      a2c_mask != NULL || (early_z && loaded_killed != NULL) ||
+      apple9_fs_preserves_color(blend, nr_targets, epilog_written_mask);
 
    struct apple9_color_lower color = {
       .blend = blend,

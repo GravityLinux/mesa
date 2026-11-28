@@ -428,14 +428,6 @@ agx_apple9_block_export_format(enum pipe_format format)
 }
 
 void agx_nir_legalize_apple9_texture_sources(nir_shader *nir);
-struct nir_builder;
-struct nir_tex_instr;
-struct nir_def *agx_apple9_texture_info(struct nir_builder *b,
-                                        const struct nir_tex_instr *tex,
-                                        unsigned field);
-struct nir_def *agx_apple9_sampler_field(struct nir_builder *b,
-                                         const struct nir_tex_instr *tex,
-                                         unsigned field);
 bool agx_nir_lower_apple9_runtime_sampler_state(nir_shader *nir, const char **reason);
 bool agx_nir_lower_apple9_texture_offsets(nir_shader *nir, const char **reason);
 
