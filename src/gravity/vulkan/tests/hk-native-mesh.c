@@ -692,16 +692,13 @@ check_batch_ring_budget(void)
 int
 main(int argc, char **argv)
 {
-   /* The broad logical-workgroup/attribute contract is the explicit research
-    * route. The mask-only compiler fixture does not enable driver routing. */
-   CHECK(hk_apple9_native_mesh_enabled() == (argc == 1));
    glsl_type_singleton_init_or_ref();
    if (argc == 2 && !strcmp(argv[1], "--mask-fixtures")) {
       mask_fixtures();
       glsl_type_singleton_decref();
       return 0;
    }
-   CHECK(argc == 1);
+   CHECK(argc == 1 && hk_apple9_native_mesh_enabled());
    check_ppp_delta();
    check_child_grids();
    check_mesh_ring_fits();

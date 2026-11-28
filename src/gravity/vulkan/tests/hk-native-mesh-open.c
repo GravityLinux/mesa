@@ -13,6 +13,7 @@
 #define CHECK(x) do { if (!(x)) { fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #x); exit(1); } } while (0)
 static jmp_buf stopped;
 static unsigned generation, vm_creates;
+static char variant;
 static uint64_t mock_features;
 static struct agx_device *opening_device;
 
@@ -37,7 +38,7 @@ int __wrap_drmIoctl(int fd, unsigned long request, void *arg)
       CHECK(p == &opening_device->params && opening_device->chip == 0);
       *p = (struct drm_asahi_params_global){
          .features = mock_features,
-         .gpu_generation = generation, .gpu_variant = generation == 17 ? 'P' : 'G',
+         .gpu_generation = generation, .gpu_variant = variant,
          .vm_start = 0, .vm_end = 1ull << 42, .vm_kernel_min_size = 1ull << 26,
          .command_timestamp_frequency_hz = 24000000,
       };
@@ -59,21 +60,24 @@ struct agx_bo *__wrap_agx_bo_create(struct agx_device *dev, size_t size, unsigne
 }
 
 static uint64_t
-check(unsigned gen, uint64_t features, bool expected_native)
+check(unsigned gen, char var, uint64_t features, bool expected_hw_native,
+      bool expected_mesh_avail, bool expected_obj_avail)
 {
    struct hk_physical_device *pdev = calloc(1, sizeof(*pdev));
    CHECK(pdev);
    pdev->dev.fd = 101;
    opening_device = &pdev->dev;
    generation = gen;
+   variant = var;
    mock_features = features;
    vm_creates = 0;
    if (!setjmp(stopped)) {
       agx_open_device(NULL, &pdev->dev);
       CHECK(!"device open returned before allocation boundary");
    }
-   CHECK(agx_has_native_mesh(&pdev->dev) == expected_native);
-   CHECK(hk_apple9_native_mesh_available(pdev) == expected_native);
+   CHECK(agx_has_native_mesh(&pdev->dev) == expected_hw_native);
+   CHECK(hk_apple9_native_mesh_available(pdev) == expected_mesh_avail);
+   CHECK(hk_apple9_native_object_available(pdev) == expected_obj_avail);
    uint64_t flags = hk_physical_device_compiler_flags(pdev);
    CHECK(!pdev->dev.bo_cache.started);
    agx_bo_cache_finish(&pdev->dev);
@@ -128,16 +132,71 @@ check_vdm_render_flags(void)
    free(dev);
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
-   uint64_t positive = check(16, DRM_ASAHI_FEATURE_NATIVE_MESH, true);
-   uint64_t negative = check(16, 0, false);
-   CHECK(positive != negative);
-   CHECK(check(16, DRM_ASAHI_FEATURE_FEW_PRIMITIVES | DRM_ASAHI_FEATURE_FRAGMENT_BARRIER,
-               false) == negative);
-   /* Non-G16G chips do not enable native mesh even if bit 28 is set. */
-   CHECK(check(17, DRM_ASAHI_FEATURE_NATIVE_MESH, false) == negative);
-   check_vdm_render_flags();
-   puts("PASS: bit-28 feature detection, compiler flags, VDM flag mutual exclusion; GPU execution=0");
-   return 0;
+   const char *mode = argc > 1 ? argv[1] : "default";
+   if (!strcmp(mode, "default")) {
+      /* Auto-enable default: zero env vars needed on G16G + kernel bit 28. */
+      CHECK(hk_apple9_native_mesh_enabled());
+      CHECK(hk_apple9_native_object_enabled());
+      CHECK(hk_apple9_native_tess_enabled());
+      CHECK(hk_apple9_native_gs_enabled());
+      uint64_t positive = check(16, 'G', DRM_ASAHI_FEATURE_NATIVE_MESH,
+                                true, true, true);
+      uint64_t negative = check(16, 'G', 0, false, false, false);
+      CHECK(positive != negative);
+      CHECK(check(16, 'G',
+                  DRM_ASAHI_FEATURE_FEW_PRIMITIVES |
+                     DRM_ASAHI_FEATURE_FRAGMENT_BARRIER,
+                  false, false, false) == negative);
+      /* Non-G16G chips (G16C / G17P) stay on SW fallback even with bit 28. */
+      CHECK(check(16, 'C', DRM_ASAHI_FEATURE_NATIVE_MESH,
+                  false, false, false) == negative);
+      CHECK(check(17, 'P', DRM_ASAHI_FEATURE_NATIVE_MESH,
+                  false, false, false) == negative);
+      check_vdm_render_flags();
+      puts("PASS: default auto-enable on G16G+bit28, SW fallback on G16G-no-bit28/G16C/G17P; GPU execution=0");
+      return 0;
+   }
+   if (!strcmp(mode, "mesh-off")) {
+      CHECK(!hk_apple9_native_mesh_enabled());
+      CHECK(!hk_apple9_native_object_enabled());
+      CHECK(!hk_apple9_native_tess_enabled());
+      CHECK(!hk_apple9_native_gs_enabled());
+      uint64_t flags_bit28 = check(16, 'G', DRM_ASAHI_FEATURE_NATIVE_MESH,
+                                   true, false, false);
+      uint64_t flags_none = check(16, 'G', 0, false, false, false);
+      CHECK(flags_bit28 == flags_none);
+      puts("PASS: HK_APPLE9_NATIVE_MESH=0 kill-switch disables all native mesh/object/tess/GS paths");
+      return 0;
+   }
+   if (!strcmp(mode, "object-off")) {
+      CHECK(hk_apple9_native_mesh_enabled());
+      CHECK(!hk_apple9_native_object_enabled());
+      CHECK(hk_apple9_native_tess_enabled());
+      CHECK(hk_apple9_native_gs_enabled());
+      check(16, 'G', DRM_ASAHI_FEATURE_NATIVE_MESH, true, true, false);
+      puts("PASS: HK_APPLE9_NATIVE_OBJECT=0 kill-switch disables native OBJECT while keeping direct mesh");
+      return 0;
+   }
+   if (!strcmp(mode, "tess-off")) {
+      CHECK(hk_apple9_native_mesh_enabled());
+      CHECK(hk_apple9_native_object_enabled());
+      CHECK(!hk_apple9_native_tess_enabled());
+      CHECK(hk_apple9_native_gs_enabled());
+      check(16, 'G', DRM_ASAHI_FEATURE_NATIVE_MESH, true, true, true);
+      puts("PASS: HK_APPLE9_TESS_NATIVE=0 kill-switch disables fused native tessellation");
+      return 0;
+   }
+   if (!strcmp(mode, "gs-off")) {
+      CHECK(hk_apple9_native_mesh_enabled());
+      CHECK(hk_apple9_native_object_enabled());
+      CHECK(hk_apple9_native_tess_enabled());
+      CHECK(!hk_apple9_native_gs_enabled());
+      check(16, 'G', DRM_ASAHI_FEATURE_NATIVE_MESH, true, true, true);
+      puts("PASS: HK_APPLE9_GS_NATIVE=0 kill-switch disables fused native GS");
+      return 0;
+   }
+   fprintf(stderr, "unknown mode: %s\n", mode);
+   return 1;
 }

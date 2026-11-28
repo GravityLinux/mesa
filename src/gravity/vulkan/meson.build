@@ -276,14 +276,27 @@ if with_tests
        executable('gravity-hk-native-batch-admits', 'tests/hk-native-batch-admits.c',
                   include_directories : [inc_src]),
        suite : ['gravity'])
-  test('gravity-hk-native-mesh-open', executable('gravity-hk-native-mesh-open',
+  gravity_native_mesh_open_test = executable('gravity-hk-native-mesh-open',
     'tests/hk-native-mesh-open.c',
     include_directories : [inc_gallium, inc_gallium_aux, inc_include,
                            inc_src, inc_gravity],
     dependencies : [gravity_vk_deps], link_with : [libgravity_vk],
     link_args : ['-Wl,--wrap=drmGetVersion', '-Wl,--wrap=drmFreeVersion',
                  '-Wl,--wrap=drmIoctl',
-                 '-Wl,--wrap=agx_bo_create']), env : ['HK_APPLE9_NATIVE_MESH=1'],
+                 '-Wl,--wrap=agx_bo_create'])
+  test('gravity-hk-native-mesh-open', gravity_native_mesh_open_test,
+    suite : ['gravity'])
+  test('gravity-hk-native-mesh-open-mesh-off', gravity_native_mesh_open_test,
+    args : ['mesh-off'], env : ['HK_APPLE9_NATIVE_MESH=0'],
+    suite : ['gravity'])
+  test('gravity-hk-native-mesh-open-object-off', gravity_native_mesh_open_test,
+    args : ['object-off'], env : ['HK_APPLE9_NATIVE_OBJECT=0'],
+    suite : ['gravity'])
+  test('gravity-hk-native-mesh-open-tess-off', gravity_native_mesh_open_test,
+    args : ['tess-off'], env : ['HK_APPLE9_TESS_NATIVE=0'],
+    suite : ['gravity'])
+  test('gravity-hk-native-mesh-open-gs-off', gravity_native_mesh_open_test,
+    args : ['gs-off'], env : ['HK_APPLE9_GS_NATIVE=0'],
     suite : ['gravity'])
   gravity_routing_test = executable(
     'gravity-hk-native-mesh-routing', 'tests/hk-native-mesh-routing.c',
@@ -421,13 +434,15 @@ if with_tests
                  '-Wl,--wrap=agx_compile_apple9_fragment_mrt'],
   )
   test('gravity-hk-native-gs-fused-hybrid', gravity_hybrid_test,
-    env : ['HK_APPLE9_NATIVE_MESH=1', 'HK_APPLE9_GS_NATIVE=1'],
+    env : ['HK_APPLE9_NATIVE_MESH=1', 'HK_APPLE9_GS_NATIVE=1',
+           'HK_APPLE9_TESS_NATIVE=0'],
     suite : ['gravity'])
   test('gravity-hk-native-tess-fused-hybrid', gravity_hybrid_test,
     env : ['HK_APPLE9_NATIVE_MESH=1', 'HK_APPLE9_TESS_NATIVE=1'],
     suite : ['gravity'])
   test('gravity-hk-native-mesh-hybrid', gravity_hybrid_test,
-    env : ['HK_APPLE9_NATIVE_MESH=1'],
+    env : ['HK_APPLE9_NATIVE_MESH=1', 'HK_APPLE9_TESS_NATIVE=0',
+           'HK_APPLE9_GS_NATIVE=0'],
     suite : ['gravity'],
   )
   test(
@@ -449,6 +464,7 @@ if with_tests
     dependencies : [gravity_vk_deps], link_with : [libgravity_vk],
   )
   test('gravity-hk-native-mesh-rounds-off', gravity_native_rounds_test,
+    env : ['HK_APPLE9_NATIVE_MESH=0'],
     suite : ['gravity'])
   test('gravity-hk-native-mesh-rounds-research', gravity_native_rounds_test, args : ['research'],
     env : ['HK_APPLE9_NATIVE_MESH=1'],
