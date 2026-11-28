@@ -151,13 +151,11 @@ struct hk_mesh_info {
    /* The rasterizing vertex shader draws HK_PP_MAX_VERTICES points per
     * triangle for polygon mode POINT. */
    uint8_t polygon_points;
-   /* Native mesh consumes compute-task grids and per-parent payloads. */
-   bool native_task_bridge;
-   /* Native mesh runs behind a hardware OBJECT stage (no Task Bridge). */
+   /* Native mesh runs behind a hardware OBJECT stage. */
    bool native_object;
    /* Native mesh publishes root.draw.view_index as its rasterizer Layer. */
    bool native_multiview;
-   uint8_t _pad[3];
+   uint8_t _pad[4];
 };
 
 /* Fragment shaders read user per-primitive varyings from the output records,
@@ -213,7 +211,6 @@ hk_mesh_primitives_offset_B(const struct hk_mesh_info *info)
 void hk_mesh_gather_info(const nir_shader *nir, struct hk_mesh_info *info);
 void hk_nir_lower_mesh_main(nir_shader *nir, const struct hk_mesh_info *info);
 void hk_nir_lower_task_main(nir_shader *nir);
-void hk_nir_lower_native_mesh_task(nir_shader *nir);
 uint32_t hk_nir_task_mesh_bound(nir_shader *nir);
 #define HK_MAX_PER_VERTEX_COPIES 4
 
@@ -561,11 +558,6 @@ struct hk_api_shader {
    /* Pipelines own an emulated realization and this optional native leaf. */
    struct hk_api_shader *apple9_native;
 
-   /* Optional secondary Phase 1 Task Bridge native leaf retained alongside a
-    * native OBJECT -> MESH leaf so draw-time rejections cascade cleanly to
-    * Task Bridge before falling back to Emulation. */
-   struct hk_api_shader *apple9_task_bridge;
-
    /* Optional software polygon-mode POINT realization for an application
     * geometry shader compiled with dynamic polygon mode / ESO / GPL. */
    struct hk_api_shader *apple9_gs_polygon_points;
@@ -613,14 +605,6 @@ hk_api_shader_native(const struct hk_api_shader *shader)
       return NULL;
    return shader->apple9_native_leaf ? (struct hk_api_shader *)shader
                                      : shader->apple9_native;
-}
-
-static inline struct hk_api_shader *
-hk_api_shader_task_bridge(const struct hk_api_shader *shader)
-{
-   if (!shader || shader->apple9_native_leaf)
-      return NULL;
-   return shader->apple9_task_bridge;
 }
 
 static inline struct hk_shader *
@@ -715,7 +699,6 @@ hk_api_shader_init_constant_data(struct hk_api_shader *shader)
    const struct hk_api_shader *paths[] = {
       shader,
       shader->apple9_native,
-      shader->apple9_task_bridge,
       shader->apple9_fs_native_per_vertex,
    };
    for (unsigned p = 0; p < ARRAY_SIZE(paths); ++p) {
@@ -864,8 +847,6 @@ struct hk_apple9_graphics_key {
     * export the patch ID via a flat linked mesh varying rather than letting FS
     * bind the rasterizer's generated triangle ID (0x60). */
    bool fs_reads_primitive_id;
-   /* Immutable task records feed native mesh children. API task stays compute. */
-   bool native_task_bridge;
    /* True native hardware OBJECT -> MESH with <= 16 KiB task payload. */
    bool native_object;
    /* Native OBJECT writes emitted child mesh grid for MESH gl_NumWorkGroups. */

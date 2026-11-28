@@ -13,14 +13,7 @@ DEBUG_GET_ONCE_BOOL_OPTION(native_mesh, "HK_APPLE9_NATIVE_MESH", true)
 DEBUG_GET_ONCE_BOOL_OPTION(native_gs, "HK_APPLE9_GS_NATIVE", true)
 DEBUG_GET_ONCE_BOOL_OPTION(native_tess, "HK_APPLE9_TESS_NATIVE", true)
 DEBUG_GET_ONCE_BOOL_OPTION(tess_multipatch, "HK_APPLE9_TESS_MULTIPATCH", true)
-DEBUG_GET_ONCE_BOOL_OPTION(native_task_bridge, "HK_APPLE9_NATIVE_TASK_BRIDGE", true)
 DEBUG_GET_ONCE_BOOL_OPTION(native_object, "HK_APPLE9_NATIVE_OBJECT", true)
-
-bool
-hk_apple9_native_task_bridge_enabled(void)
-{
-   return hk_apple9_native_mesh_enabled() && debug_get_option_native_task_bridge();
-}
 
 bool
 hk_apple9_native_object_enabled(void)

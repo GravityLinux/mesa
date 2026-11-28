@@ -1408,7 +1408,6 @@ hk_apple9_native_mesh_options(nir_shader *nir,
       .link_clip_distances = key->fs_reads_clip_distance,
       .layer_viewport = true,
       .guard_empty_grid = hk_apple9_native_mesh_enabled() &&
-                          !key->native_task_bridge &&
                           !key->native_object &&
                           !key->native_stage_generated,
       .native_object_payload = key->native_object,
@@ -1671,8 +1670,6 @@ hk_apple9_native_mesh_check_info(nir_shader *nir,
       ralloc_free(probe);
       return VK_SUCCESS;
    }
-   if (key->native_task_bridge)
-      hk_nir_lower_native_mesh_task(probe);
 
    struct agx_apple9_native_mesh_options options =
       hk_apple9_native_mesh_options(probe, key);
@@ -1715,8 +1712,6 @@ hk_apple9_compile_native_mesh_program(
          return false;
       }
    }
-   if (key->native_task_bridge)
-      hk_nir_lower_native_mesh_task(nir);
    const struct agx_apple9_native_mesh_options options =
       hk_apple9_native_mesh_options(nir, key);
    if (!options.physical_threads) {
@@ -1962,7 +1957,6 @@ hk_apple9_compile_native_mesh(struct hk_device *dev, nir_shader *nir,
    struct hk_shader *mesh = hk_native_producer_main(obj);
    struct hk_shader *object = hk_native_producer_object(obj);
    hk_mesh_gather_info(nir, &mesh->info.mesh);
-   mesh->info.mesh.native_task_bridge = key->native_task_bridge;
    mesh->info.mesh.native_object = key->native_object;
    /* The API object may be GS; this program executes at the mesh stage. */
    mesh->info.stage = MESA_SHADER_MESH;
@@ -2117,7 +2111,6 @@ hk_apple9_compile_task(struct hk_device *dev, nir_shader *nir,
                        struct hk_shader *shader, const char **reason)
 {
    shader->info.task.payload_B = nir->info.task_payload_size;
-   shader->info.task.max_mesh_groups = hk_nir_task_mesh_bound(nir);
    hk_nir_lower_task_main(nir);
    nir->info.stage = MESA_SHADER_COMPUTE;
    memset(&nir->info.cs, 0, sizeof(nir->info.cs));
@@ -2548,7 +2541,7 @@ hk_apple9_compile_graphics_path(struct hk_device *dev, uint32_t count,
       simple_mtx_lock(lock);
 
    memset(out, 0, count * sizeof(*out));
-   if (native_mesh && !key.native_task_bridge && !key.native_object) {
+   if (native_mesh && !key.native_object) {
       for (unsigned i = 0; i < count; ++i) {
          if (infos[i].stage == MESA_SHADER_TASK) {
             reason = "native mesh does not support API task shaders";
@@ -3699,7 +3692,6 @@ hk_apple9_compile_graphics_mode(struct hk_device *dev, uint32_t count,
    }
 
    bool native = false;
-   bool bridge_fallback = false;
    bool native_decoupled = false;
    /* Explicit compilation role (matching hk_hash_graphics_state's
     * !(stages & VK_SHADER_STAGE_FRAGMENT_BIT)): any partition compiling
@@ -3738,7 +3730,6 @@ hk_apple9_compile_graphics_mode(struct hk_device *dev, uint32_t count,
          result = hk_apple9_native_object_check(dev, task_nir, mesh, &key,
                                                 &native, &reason);
          if (result == VK_SUCCESS && native) {
-            bridge_fallback = hk_apple9_native_task_bridge_enabled();
             native_decoupled =
                key.native_object_decoupled_payload ||
                (state != NULL && standalone_mesh_stage) ||
@@ -3750,13 +3741,6 @@ hk_apple9_compile_graphics_mode(struct hk_device *dev, uint32_t count,
             key.native_object_hw_payload = false;
             key.native_object_decoupled_payload = false;
          }
-      }
-      if (result == VK_SUCCESS && !native &&
-          hk_apple9_native_task_bridge_enabled()) {
-         key.native_task_bridge = true;
-         result = hk_apple9_native_mesh_check(mesh, &key, &native, &reason);
-         if (!native)
-            key.native_task_bridge = false;
       }
    } else if (task && !mesh && !key.polygon_points) {
       /* G7: Standalone TASK shader object / GPL pre-raster library using the
@@ -3853,8 +3837,7 @@ hk_apple9_compile_graphics_mode(struct hk_device *dev, uint32_t count,
    }
 
    struct vk_shader_compile_info native_infos[HK_APPLE9_GFX_STAGES] = {0};
-   struct vk_shader_compile_info bridge_infos[HK_APPLE9_GFX_STAGES] = {0};
-   unsigned cloned = 0, bridge_cloned = 0;
+   unsigned cloned = 0;
    if (result == VK_SUCCESS && native) {
       for (; cloned < count; ++cloned) {
          native_infos[cloned] = infos[cloned];
@@ -3865,20 +3848,7 @@ hk_apple9_compile_graphics_mode(struct hk_device *dev, uint32_t count,
          }
       }
    }
-   if (result == VK_SUCCESS && native && bridge_fallback) {
-      for (; bridge_cloned < count; ++bridge_cloned) {
-         bridge_infos[bridge_cloned] = infos[bridge_cloned];
-         bridge_infos[bridge_cloned].nir =
-            nir_shader_clone(NULL, infos[bridge_cloned].nir);
-         if (!bridge_infos[bridge_cloned].nir) {
-            result = VK_ERROR_OUT_OF_HOST_MEMORY;
-            break;
-         }
-      }
-   }
    if (result != VK_SUCCESS) {
-      for (unsigned i = 0; i < bridge_cloned; ++i)
-         ralloc_free(bridge_infos[i].nir);
       for (unsigned i = 0; i < cloned; ++i)
          ralloc_free(native_infos[i].nir);
       for (unsigned i = 0; i < count; ++i)
@@ -3892,8 +3862,6 @@ hk_apple9_compile_graphics_mode(struct hk_device *dev, uint32_t count,
       result = hk_apple9_compile_graphics_path(
          dev, count, infos, state, &key, fs_interp, alloc, out, false, NULL);
       if (result != VK_SUCCESS || !native) {
-         for (unsigned i = 0; i < bridge_cloned; ++i)
-            ralloc_free(bridge_infos[i].nir);
          for (unsigned i = 0; i < cloned; ++i)
             ralloc_free(native_infos[i].nir);
          return result;
@@ -3901,87 +3869,11 @@ hk_apple9_compile_graphics_mode(struct hk_device *dev, uint32_t count,
    }
 
    struct vk_shader *native_out[HK_APPLE9_GFX_STAGES] = {0};
-   struct vk_shader *bridge_out[HK_APPLE9_GFX_STAGES] = {0};
-   bool has_bridge = false;
    bool native_unsupported = false;
    result = hk_apple9_compile_graphics_path(dev, count, native_infos, state,
                                            &key, fs_interp, alloc,
                                            native_out, true,
                                            &native_unsupported);
-   if (native_unsupported && bridge_cloned) {
-      /* Native object failed late (e.g. spill or returned-atomic frame): retry
-       * the widened Task Bridge before falling back to emulation. */
-      assert(result == VK_ERROR_FEATURE_NOT_PRESENT);
-      key.native_object = false;
-      key.native_object_payload_B = 0;
-      key.native_object_write_child_grid = false;
-      key.native_object_hw_payload = false;
-      key.native_object_decoupled_payload = false;
-      native_decoupled = false;
-      key.native_task_bridge = true;
-      bool bridge_ok = false;
-      nir_shader *bridge_mesh = NULL;
-      for (unsigned i = 0; i < count; ++i) {
-         if (bridge_infos[i].stage == MESA_SHADER_MESH)
-            bridge_mesh = bridge_infos[i].nir;
-      }
-      result = bridge_mesh
-                  ? hk_apple9_native_mesh_check(bridge_mesh, &key, &bridge_ok,
-                                                &reason)
-                  : VK_SUCCESS;
-      if (result == VK_SUCCESS && bridge_ok) {
-         native_unsupported = false;
-         memset(native_out, 0, sizeof(native_out));
-         result = hk_apple9_compile_graphics_path(dev, count, bridge_infos,
-                                                  state, &key, fs_interp, alloc,
-                                                  native_out, true,
-                                                  &native_unsupported);
-         bridge_cloned = 0;
-      } else if (result == VK_SUCCESS) {
-         result = VK_ERROR_FEATURE_NOT_PRESENT;
-      }
-   } else if (result == VK_SUCCESS && !native_unsupported && !native_only &&
-              bridge_cloned) {
-      /* Retain a secondary Task Bridge native leaf alongside the native OBJECT
-       * leaf so draw-time rejections (e.g. groups > 1 && payload > mp_payload_bytes)
-       * cascade Native OBJECT -> Task Bridge -> Emulated. */
-      struct hk_apple9_graphics_key bridge_key = key;
-      bridge_key.native_object = false;
-      bridge_key.native_object_payload_B = 0;
-      bridge_key.native_object_write_child_grid = false;
-      bridge_key.native_object_hw_payload = false;
-      bridge_key.native_object_decoupled_payload = false;
-      bridge_key.native_task_bridge = true;
-      bool bridge_ok = false;
-      nir_shader *bridge_mesh = NULL;
-      for (unsigned i = 0; i < count; ++i) {
-         if (bridge_infos[i].stage == MESA_SHADER_MESH)
-            bridge_mesh = bridge_infos[i].nir;
-      }
-      VkResult bres =
-         bridge_mesh
-            ? hk_apple9_native_mesh_check(bridge_mesh, &bridge_key, &bridge_ok,
-                                          &reason)
-            : VK_SUCCESS;
-      if (bres == VK_SUCCESS && bridge_ok) {
-         bool bridge_unsupported = false;
-         bres = hk_apple9_compile_graphics_path(dev, count, bridge_infos, state,
-                                                &bridge_key, fs_interp, alloc,
-                                                bridge_out, true,
-                                                &bridge_unsupported);
-         bridge_cloned = 0;
-         if (bres == VK_SUCCESS && !bridge_unsupported) {
-            hk_apple9_identify_native_pair(count, bridge_out, &bridge_key);
-            has_bridge = true;
-         } else if (!bridge_unsupported && bres != VK_SUCCESS) {
-            result = bres;
-         }
-      } else if (bres != VK_SUCCESS) {
-         result = bres;
-      }
-   }
-   for (unsigned i = 0; i < bridge_cloned; ++i)
-      ralloc_free(bridge_infos[i].nir);
    if (native_unsupported) {
       assert(result == VK_ERROR_FEATURE_NOT_PRESENT);
       /* Allocation failures remain real Vulkan errors. Only a native-only
@@ -3997,8 +3889,6 @@ hk_apple9_compile_graphics_mode(struct hk_device *dev, uint32_t count,
    }
    if (result != VK_SUCCESS) {
       for (unsigned i = 0; i < count; ++i) {
-         if (bridge_out[i])
-            hk_api_shader_destroy(&dev->vk, bridge_out[i], alloc);
          if (native_out[i])
             hk_api_shader_destroy(&dev->vk, native_out[i], alloc);
          if (out[i])
@@ -4023,9 +3913,6 @@ hk_apple9_compile_graphics_mode(struct hk_device *dev, uint32_t count,
    for (unsigned i = 0; i < count; ++i) {
       struct hk_api_shader *obj = container_of(out[i], struct hk_api_shader, vk);
       obj->apple9_native = container_of(native_out[i], struct hk_api_shader, vk);
-      if (has_bridge)
-         obj->apple9_task_bridge =
-            container_of(bridge_out[i], struct hk_api_shader, vk);
       obj->apple9_native_candidate = infos[i].stage == MESA_SHADER_MESH ||
                                      infos[i].stage == MESA_SHADER_GEOMETRY ||
                                      infos[i].stage == MESA_SHADER_TESS_EVAL;

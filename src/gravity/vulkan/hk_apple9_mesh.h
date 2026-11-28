@@ -20,7 +20,6 @@ bool hk_apple9_native_mesh_available_device(struct hk_device *dev);
 bool hk_apple9_native_gs_enabled(void);
 bool hk_apple9_native_tess_enabled(void);
 bool hk_apple9_tess_multipatch_enabled(void);
-bool hk_apple9_native_task_bridge_enabled(void);
 bool hk_apple9_native_object_enabled(void);
 bool hk_apple9_native_object_available(const struct hk_physical_device *pdev);
 bool hk_apple9_native_object_available_device(struct hk_device *dev);

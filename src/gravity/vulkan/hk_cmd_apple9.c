@@ -1675,8 +1675,8 @@ hk_apple9_track_pre_raster_images(const struct hk_cmd_buffer *cmd,
 }
 
 bool
-hk_apple9_prepare_draw_ex(struct hk_cmd_buffer *cmd, bool reads_buffers,
-                          bool native_mesh, bool native_object)
+hk_apple9_prepare_draw(struct hk_cmd_buffer *cmd, bool reads_buffers,
+                       bool native_mesh)
 {
    if (vk_command_buffer_has_error(&cmd->vk))
       return false;
@@ -1809,11 +1809,10 @@ hk_apple9_prepare_draw_ex(struct hk_cmd_buffer *cmd, bool reads_buffers,
       hk_feedback_invalidate(cmd);
 
    /* What the draw's pre-rasterization work reads. hk-internal pre-raster
-    * work (tessellation, geometry, transform feedback, native task bridge)
-    * keeps the tiling wait. Emulated task draws retain their existing read
-    * classification. Meta draws compile their pipelines like applications', so their
-    * shaders carry a read class (vk_meta vertex shaders read push constants
-    * and its own vertex data). */
+    * work (tessellation, geometry, transform feedback) keeps the tiling wait.
+    * Emulated task draws retain their existing read classification. Meta draws
+    * compile their pipelines like applications', so their shaders carry a read
+    * class (vk_meta vertex shaders read push constants and its own vertex data). */
    uint8_t reads = reads_buffers ? HK_READS_BUFFERS : 0;
    if (cmd->in_meta)
       reads |= HK_READS_META;
@@ -1826,8 +1825,7 @@ hk_apple9_prepare_draw_ex(struct hk_cmd_buffer *cmd, bool reads_buffers,
    if (gfx->xfb_enabled ||
        ((gfx->shaders[MESA_SHADER_TESS_CTRL] ||
          gfx->shaders[MESA_SHADER_TESS_EVAL]) && !fused_native_tess) ||
-       (gfx->shaders[MESA_SHADER_GEOMETRY] && !fused_native_gs) ||
-       (native_mesh && gfx->shaders[MESA_SHADER_TASK] && !native_object))
+       (gfx->shaders[MESA_SHADER_GEOMETRY] && !fused_native_gs))
       reads |= HK_READS_INTERNAL;
    for (unsigned s = 0; s < ARRAY_SIZE(gfx->shaders); ++s) {
       if (s == MESA_SHADER_FRAGMENT || s == MESA_SHADER_COMPUTE || !gfx->shaders[s])
@@ -1843,21 +1841,6 @@ hk_apple9_prepare_draw_ex(struct hk_cmd_buffer *cmd, bool reads_buffers,
    hk_cs_merge_written_images(cs, &gfx->render);
 
    return true;
-}
-
-bool
-hk_apple9_prepare_draw(struct hk_cmd_buffer *cmd, bool reads_buffers,
-                       bool native_mesh)
-{
-   const struct hk_graphics_state *gfx = &cmd->state.gfx;
-   bool native_object =
-      native_mesh && gfx->shaders[MESA_SHADER_TASK] &&
-      gfx->shaders[MESA_SHADER_MESH] &&
-      hk_api_shader_native(gfx->shaders[MESA_SHADER_MESH]) &&
-      hk_api_shader_native(gfx->shaders[MESA_SHADER_MESH])
-         ->variants[HK_MESH_VARIANT_MAIN].info.mesh.native_object;
-   return hk_apple9_prepare_draw_ex(cmd, reads_buffers, native_mesh,
-                                    native_object);
 }
 
 /* The compiler's local roots and ordinary graphics roots share one table.
@@ -2395,7 +2378,7 @@ hk_apple9_draw_impl(struct hk_cmd_buffer *cmd, uint32_t draw_id,
                     struct agx_draw draw, uint64_t native_grid,
                     const uint32_t *native_object_groups,
                     bool native_object_indirect,
-                    uint64_t native_payload, bool use_bridge_leaf)
+                    uint64_t native_payload)
 {
    if (vk_command_buffer_has_error(&cmd->vk))
       return;
@@ -2435,9 +2418,8 @@ hk_apple9_draw_impl(struct hk_cmd_buffer *cmd, uint32_t draw_id,
    /* Mesh shaders have written their records as compute. */
    struct hk_api_shader *mesh = gfx->shaders[MESA_SHADER_MESH];
    if (native_grid) {
-      mesh = use_bridge_leaf ? hk_api_shader_task_bridge(mesh)
-                             : hk_api_shader_native(mesh ?: gs ?: tes);
-      if (!mesh || (use_bridge_leaf && (gs || tes)) ||
+      mesh = hk_api_shader_native(mesh ?: gs ?: tes);
+      if (!mesh ||
           (gs && (!hk_apple9_native_mesh_available_device(dev) ||
                   !hk_apple9_native_gs_enabled())) ||
           (tes && (!hk_apple9_native_mesh_available_device(dev) ||
@@ -2459,9 +2441,7 @@ hk_apple9_draw_impl(struct hk_cmd_buffer *cmd, uint32_t draw_id,
           BITFIELD_MASK(null_samples));
    struct hk_api_shader *fragment_api = gfx->shaders[MESA_SHADER_FRAGMENT];
    if (native_grid && !null_fs) {
-      struct hk_api_shader *paired_fs =
-         use_bridge_leaf ? hk_api_shader_task_bridge(fragment_api)
-                         : hk_api_shader_native(fragment_api);
+      struct hk_api_shader *paired_fs = hk_api_shader_native(fragment_api);
       if (paired_fs &&
           !memcmp(paired_fs->apple9_native_pair_id, mesh->apple9_native_pair_id,
                   sizeof(mesh->apple9_native_pair_id))) {
@@ -2487,19 +2467,14 @@ hk_apple9_draw_impl(struct hk_cmd_buffer *cmd, uint32_t draw_id,
                                mesh && mesh->vk.stage == MESA_SHADER_MESH;
    const bool mesh_accepts_object =
       shaders[0]->info.mesh.native_object ||
-      (!shaders[0]->info.mesh.native_task_bridge &&
-       mesh && mesh->apple9_native_decoupled);
-    if (native_grid &&
-        (!mesh ||
-         (gfx->shaders[MESA_SHADER_TASK] &&
-          (mesh->vk.stage != MESA_SHADER_MESH ||
-           (!(mesh_accepts_object &&
-              (native_object_groups || native_object_indirect) &&
-              !use_bridge_leaf &&
-              hk_apple9_native_object_available_device(dev)) &&
-            !(shaders[0]->info.mesh.native_task_bridge &&
-              !native_object_groups && !native_object_indirect &&
-              hk_apple9_native_task_bridge_enabled())))) || (tes && gs) ||
+      (mesh && mesh->apple9_native_decoupled);
+   if (native_grid &&
+       (!mesh ||
+        (gfx->shaders[MESA_SHADER_TASK] &&
+         (mesh->vk.stage != MESA_SHADER_MESH ||
+          !(mesh_accepts_object &&
+            (native_object_groups || native_object_indirect) &&
+            hk_apple9_native_object_available_device(dev)))) || (tes && gs) ||
          (!gfx->shaders[MESA_SHADER_TASK] &&
           (native_object_groups || native_object_indirect) &&
           !(tes && shaders[0]->info.apple9_tess_fused &&
@@ -3628,7 +3603,7 @@ unsupported:
 void
 hk_apple9_draw(struct hk_cmd_buffer *cmd, uint32_t draw_id, struct agx_draw draw)
 {
-   hk_apple9_draw_impl(cmd, draw_id, draw, 0, NULL, false, 0, false);
+   hk_apple9_draw_impl(cmd, draw_id, draw, 0, NULL, false, 0);
 }
 
 void
@@ -3637,16 +3612,7 @@ hk_apple9_draw_native_mesh(struct hk_cmd_buffer *cmd, uint32_t draw_id,
 {
    hk_apple9_draw_impl(cmd, draw_id,
                        (struct agx_draw){.b = agx_3d(3, 1, 1)}, grid, NULL,
-                       false, 0, false);
-}
-
-void
-hk_apple9_draw_native_task_bridge(struct hk_cmd_buffer *cmd, uint32_t draw_id,
-                                  uint64_t grid, bool secondary_bridge)
-{
-   hk_apple9_draw_impl(cmd, draw_id,
-                       (struct agx_draw){.b = agx_3d(3, 1, 1)}, grid, NULL,
-                       false, 0, secondary_bridge);
+                       false, 0);
 }
 
 void
@@ -3658,7 +3624,7 @@ hk_apple9_draw_native_mesh_draw(struct hk_cmd_buffer *cmd, uint32_t draw_id,
       .start = draw.indexed ? (uint32_t)draw.index_bias : draw.start,
       .start_instance = draw.start_instance,
    };
-   hk_apple9_draw_impl(cmd, draw_id, bind_draw, grid, NULL, false, 0, false);
+   hk_apple9_draw_impl(cmd, draw_id, bind_draw, grid, NULL, false, 0);
 }
 
 void
@@ -3668,7 +3634,7 @@ hk_apple9_draw_native_object(struct hk_cmd_buffer *cmd, uint32_t draw_id,
 {
    hk_apple9_draw_impl(cmd, draw_id,
                        (struct agx_draw){.b = agx_3d(3, 1, 1)}, grid,
-                       object_groups, false, payload, false);
+                       object_groups, false, payload);
 }
 
 void
@@ -3678,7 +3644,7 @@ hk_apple9_draw_native_object_indirect(struct hk_cmd_buffer *cmd,
 {
    hk_apple9_draw_impl(cmd, draw_id,
                        (struct agx_draw){.b = agx_3d(3, 1, 1)}, indirect_addr,
-                       NULL, true, payload, false);
+                       NULL, true, payload);
 }
 
 void
@@ -3691,6 +3657,5 @@ hk_apple9_draw_native_tess_object(struct hk_cmd_buffer *cmd, uint32_t draw_id,
       .start = draw.indexed ? (uint32_t)draw.index_bias : draw.start,
       .start_instance = draw.start_instance,
    };
-   hk_apple9_draw_impl(cmd, draw_id, bind_draw, grid, object_groups, false, 0,
-                       false);
+   hk_apple9_draw_impl(cmd, draw_id, bind_draw, grid, object_groups, false, 0);
 }

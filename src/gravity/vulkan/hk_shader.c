@@ -98,7 +98,6 @@ static once_flag hk_compiler_env_hash_once = ONCE_FLAG_INIT;
  */
 static const char *const hk_codegen_env[] = {
    "HK_APPLE9_NATIVE_MESH",
-   "HK_APPLE9_NATIVE_TASK_BRIDGE",
    "HK_APPLE9_NATIVE_OBJECT",
    "HK_APPLE9_GS_NATIVE",
    "HK_APPLE9_TESS_NATIVE",
@@ -174,8 +173,6 @@ hk_hash_apple9_native_mesh_abi(struct mesa_blake3 *ctx)
       1, /* Native GS runs every invocation of each input primitive. */
       1, /* P1 logical workgroups independent of physical output class. */
       3, /* Unified T32 publication rounds for all non-V3/P1 shapes. */
-      hk_apple9_native_task_bridge_enabled(),
-      2, /* 2D/3D-linearized compute-task records and dynamic overflow bridge. */
       hk_apple9_native_object_enabled(),
       3, /* Native OBJECT->MESH with 0xe0/0xe1 decoupled payload, cond_render, queries, and compact culling. */
       1, /* Guarded empty-grid taskless object/mesh for indirect & cond render. */
@@ -550,15 +547,8 @@ hk_api_shader_destroy(struct vk_device *vk_dev, struct vk_shader *vk_shader,
       container_of(vk_shader, struct hk_api_shader, vk);
 
    if (obj->apple9_native) {
-      assert(!obj->apple9_native->apple9_native &&
-             !obj->apple9_native->apple9_task_bridge);
+      assert(!obj->apple9_native->apple9_native);
       hk_api_shader_destroy(vk_dev, &obj->apple9_native->vk, pAllocator);
-   }
-
-   if (obj->apple9_task_bridge) {
-      assert(!obj->apple9_task_bridge->apple9_native &&
-             !obj->apple9_task_bridge->apple9_task_bridge);
-      hk_api_shader_destroy(vk_dev, &obj->apple9_task_bridge->vk, pAllocator);
    }
 
    if (obj->apple9_gs_polygon_points) {
@@ -770,7 +760,7 @@ hk_deserialize_shader(struct hk_device *dev, struct blob_reader *blob,
 }
 
 /* Version the container independently of the hardware programs it owns. */
-#define HK_SHADER_CONTAINER_VERSION 0x484b001bu
+#define HK_SHADER_CONTAINER_VERSION 0x484b001cu
 
 static VkResult
 hk_deserialize_api_shader_inner(struct vk_device *vk_dev, struct blob_reader *blob,
@@ -822,9 +812,7 @@ hk_deserialize_api_shader_inner(struct vk_device *vk_dev, struct blob_reader *bl
       hk_apple9_native_tess_enabled() &&
       (stage == MESA_SHADER_VERTEX || stage == MESA_SHADER_TESS_CTRL ||
        stage == MESA_SHADER_TESS_EVAL);
-   bool task_leaf =
-      (hk_apple9_native_task_bridge_enabled() || leaf_object_ok) &&
-      stage == MESA_SHADER_TASK;
+   bool task_leaf = leaf_object_ok && stage == MESA_SHADER_TASK;
    if (blob->overrun ||
        (obj->apple9_native_leaf &&
         (!leaf_mesh_ok ||
@@ -850,26 +838,22 @@ hk_deserialize_api_shader_inner(struct vk_device *vk_dev, struct blob_reader *bl
       }
    }
    /* Revalidate cached native task/mesh realizations against this VM's latched
-    * Phase 2 object capability and limits so a mode downgrade rebuilds cleanly
-    * (e.g. selecting Task Bridge) instead of accepting a stale Phase 2 leaf. */
+    * native OBJECT capability and limits so a mode downgrade rebuilds cleanly
+    * instead of accepting a stale native leaf. */
    if (obj->apple9_native_leaf && stage == MESA_SHADER_TASK) {
       const struct hk_shader *t = &obj->variants[0];
-      if (t->info.apple9_native_stage == HK_APPLE9_NATIVE_OBJECT) {
-         uint32_t payload_alloc_B =
-            agx_apple9_task_payload_alloc_bytes(&t->info.apple9_native);
-         if (!leaf_object_ok ||
-             t->info.apple9_native.key.physical_threads >
-                AGX_NATIVE_OBJECT_MAX_THREADS ||
-             t->info.apple9_native.task_payload_size_B >
-                AGX_NATIVE_OBJECT_MAX_PAYLOAD_BYTES ||
-             (t->info.apple9_native.key.hw_payload &&
-              payload_alloc_B > AGX_NATIVE_OBJECT_MP_PAYLOAD_BYTES) ||
-             hk_apple9_native_object_tg_memory_bytes(&t->info.apple9_native) >
-                AGX_NATIVE_OBJECT_MAX_SHARED_BYTES) {
-            hk_api_shader_destroy(vk_dev, &obj->vk, pAllocator);
-            return vk_error(dev, VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT);
-         }
-      } else if (!hk_apple9_native_task_bridge_enabled()) {
+      uint32_t payload_alloc_B =
+         agx_apple9_task_payload_alloc_bytes(&t->info.apple9_native);
+      if (t->info.apple9_native_stage != HK_APPLE9_NATIVE_OBJECT ||
+          !leaf_object_ok ||
+          t->info.apple9_native.key.physical_threads >
+             AGX_NATIVE_OBJECT_MAX_THREADS ||
+          t->info.apple9_native.task_payload_size_B >
+             AGX_NATIVE_OBJECT_MAX_PAYLOAD_BYTES ||
+          (t->info.apple9_native.key.hw_payload &&
+           payload_alloc_B > AGX_NATIVE_OBJECT_MP_PAYLOAD_BYTES) ||
+          hk_apple9_native_object_tg_memory_bytes(&t->info.apple9_native) >
+             AGX_NATIVE_OBJECT_MAX_SHARED_BYTES) {
          hk_api_shader_destroy(vk_dev, &obj->vk, pAllocator);
          return vk_error(dev, VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT);
       }
@@ -878,11 +862,10 @@ hk_deserialize_api_shader_inner(struct vk_device *vk_dev, struct blob_reader *bl
       const struct hk_mesh_info *mi = &m->info.mesh;
       uint32_t mesh_payload_alloc_B =
          agx_apple9_task_payload_alloc_bytes(&m->info.apple9_native);
-      if ((mi->native_object &&
-           (!leaf_object_ok ||
-            (m->info.apple9_native.key.hw_payload &&
-             mesh_payload_alloc_B > AGX_NATIVE_OBJECT_MP_PAYLOAD_BYTES))) ||
-          (mi->native_task_bridge && !hk_apple9_native_task_bridge_enabled())) {
+      if (mi->native_object &&
+          (!leaf_object_ok ||
+           (m->info.apple9_native.key.hw_payload &&
+            mesh_payload_alloc_B > AGX_NATIVE_OBJECT_MP_PAYLOAD_BYTES))) {
          hk_api_shader_destroy(vk_dev, &obj->vk, pAllocator);
          return vk_error(dev, VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT);
       }
@@ -921,49 +904,7 @@ hk_deserialize_api_shader_inner(struct vk_device *vk_dev, struct blob_reader *bl
       }
    }
 
-   bool has_task_bridge = blob_read_uint8(blob);
-   if (blob->overrun ||
-       (has_task_bridge &&
-        (!allow_native || obj->apple9_native_leaf || !obj->apple9_native ||
-         !hk_apple9_native_task_bridge_enabled() ||
-         (stage != MESA_SHADER_TASK && stage != MESA_SHADER_MESH &&
-          stage != MESA_SHADER_FRAGMENT)))) {
-      hk_api_shader_destroy(vk_dev, &obj->vk, pAllocator);
-      return vk_error(dev, VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT);
-   }
-   if (has_task_bridge) {
-      struct vk_shader *bridge = NULL;
-      VkResult result = hk_deserialize_api_shader_inner(
-         vk_dev, blob, binary_version, pAllocator, &bridge, false);
-      if (result != VK_SUCCESS) {
-         hk_api_shader_destroy(vk_dev, &obj->vk, pAllocator);
-         return result;
-      }
-      obj->apple9_task_bridge = container_of(bridge, struct hk_api_shader, vk);
-      bool bridge_valid =
-         bridge->stage == stage &&
-         obj->apple9_task_bridge->apple9_native_leaf;
-      if (bridge_valid && stage == MESA_SHADER_TASK) {
-         bridge_valid =
-            obj->apple9_task_bridge->variants[0].info.apple9_native_stage ==
-            HK_APPLE9_NATIVE_NONE;
-      } else if (bridge_valid && stage == MESA_SHADER_MESH) {
-         const struct hk_mesh_info *bmi =
-            &obj->apple9_task_bridge->variants[HK_MESH_VARIANT_MAIN].info.mesh;
-         bridge_valid = bmi->native_task_bridge && !bmi->native_object;
-      }
-      if (!bridge_valid) {
-         hk_api_shader_destroy(vk_dev, &obj->vk, pAllocator);
-         return vk_error(dev, VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT);
-      }
-   }
-
    if (drop_native_leaf && allow_native) {
-      if (obj->apple9_task_bridge) {
-         hk_api_shader_destroy(vk_dev, &obj->apple9_task_bridge->vk,
-                               pAllocator);
-         obj->apple9_task_bridge = NULL;
-      }
       if (obj->apple9_native) {
          hk_api_shader_destroy(vk_dev, &obj->apple9_native->vk, pAllocator);
          obj->apple9_native = NULL;
@@ -1084,22 +1025,9 @@ hk_api_shader_serialize(struct vk_device *vk_dev,
    blob_write_uint8(blob, obj->apple9_native != NULL);
    if (obj->apple9_native) {
       assert(!obj->apple9_native->apple9_native &&
-             !obj->apple9_native->apple9_task_bridge &&
              obj->apple9_native->apple9_native_leaf &&
              !obj->apple9_native_leaf);
       hk_api_shader_serialize(vk_dev, &obj->apple9_native->vk, blob);
-   }
-
-   blob_write_uint8(blob, obj->apple9_task_bridge != NULL);
-   if (obj->apple9_task_bridge) {
-      assert(!obj->apple9_task_bridge->apple9_native &&
-             !obj->apple9_task_bridge->apple9_task_bridge &&
-             obj->apple9_task_bridge->apple9_native_leaf &&
-             !obj->apple9_native_leaf &&
-             (obj->vk.stage == MESA_SHADER_TASK ||
-              obj->vk.stage == MESA_SHADER_MESH ||
-              obj->vk.stage == MESA_SHADER_FRAGMENT));
-      hk_api_shader_serialize(vk_dev, &obj->apple9_task_bridge->vk, blob);
    }
 
    blob_write_uint8(blob, obj->apple9_gs_polygon_points != NULL);

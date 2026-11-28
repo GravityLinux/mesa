@@ -1978,7 +1978,7 @@ hk_apple9_launch_native_tess_fused(struct hk_cmd_buffer *cmd, uint32_t draw_id,
          hk_apple9_set_draw_ring_usage(cmd, layout, chunk_child_wgs);
          cmd->apple9_draw_unbounded_prims =
             ring_max == UINT64_MAX && !cmd->apple9_draw_ring_limited;
-         if (!hk_apple9_prepare_draw_ex(cmd, draw.indexed, true, true))
+         if (!hk_apple9_prepare_draw(cmd, draw.indexed, true))
             return;
 
          const struct hk_apple9_fused_tess_params tp = {
@@ -2578,27 +2578,25 @@ hk_apple9_native_mesh_state_eligible(struct hk_cmd_buffer *cmd,
    const struct hk_graphics_state *gfx = &cmd->state.gfx;
    const struct vk_dynamic_graphics_state *dyn = &cmd->vk.dynamic_graphics_state;
    bool allow_native_mesh = hk_apple9_native_mesh_enabled();
-   bool allow_task_native = hk_apple9_native_task_bridge_enabled() ||
-                            hk_apple9_native_object_available_device(dev);
+   bool allow_native_object = hk_apple9_native_object_available_device(dev);
    bool allow_taskless_gpu_grid = allow_native_mesh &&
                                   !gfx->shaders[MESA_SHADER_TASK];
-   bool allow_object_cond_render = gfx->shaders[MESA_SHADER_TASK] &&
-                                   hk_apple9_native_object_available_device(dev);
-   bool allow_object_indirect = allow_object_cond_render;
+   bool allow_object_gpu = gfx->shaders[MESA_SHADER_TASK] &&
+                           allow_native_object;
    if (!hk_apple9_native_mesh_available_device(dev) ||
        (direct ? (count_addr ||
                   !(gfx->shaders[MESA_SHADER_TASK]
                        ? hk_apple9_native_object_grid_valid(direct)
                        : hk_apple9_native_mesh_grid_valid(direct)))
-               : (!allow_taskless_gpu_grid && !allow_object_indirect)) ||
-       (gfx->shaders[MESA_SHADER_TASK] && !allow_task_native) ||
+               : (!allow_taskless_gpu_grid && !allow_object_gpu)) ||
+       (gfx->shaders[MESA_SHADER_TASK] && !allow_native_object) ||
        gfx->shaders[MESA_SHADER_GEOMETRY] ||
        gfx->shaders[MESA_SHADER_TESS_EVAL] ||
        (!allow_native_mesh && gfx->render.view_mask) ||
        !hk_apple9_native_layers_samples_eligible(
           gfx, dyn, allow_native_mesh) ||
        (hk_cond_render_applies(cmd) &&
-        !allow_taskless_gpu_grid && !allow_object_cond_render) ||
+        !allow_taskless_gpu_grid && !allow_object_gpu) ||
        (gfx->descriptors.root.draw.pipeline_stats_flags &
         ~HK_APPLE9_MESH_SUPPORTED_STAT_MASK) ||
        (!allow_native_mesh && gfx->occlusion.active_count) ||
@@ -2667,8 +2665,8 @@ hk_apple9_native_mesh_fs_compatible(const struct hk_api_shader *mesh,
 
 /* Maximum workgroup count safe to execute natively in a single mesh render:
  * bounded by Apple9's 2^20 - 1 child-grid total, the per-render TVB primitive
- * cap, and the 64 KiB hardware mesh output ring. Legal indirect or dynamic-task
- * grids above this bound overflow to the paired emulated fallback. */
+ * cap, and the 64 KiB hardware mesh output ring. Legal taskless indirect grids
+ * above this bound overflow to the paired emulated fallback. */
 static uint32_t
 hk_apple9_native_mesh_max_groups(const struct agx_apple9_mesh_layout *layout)
 {
@@ -2707,20 +2705,16 @@ hk_apple9_native_mesh_leaves_eligible(struct hk_cmd_buffer *cmd,
    if (main->info.apple9_native_stage != HK_APPLE9_NATIVE_MESH)
       return false;
    const bool has_task = !!gfx->shaders[MESA_SHADER_TASK];
-   if (main->info.mesh.native_task_bridge && main->info.mesh.native_object)
-      return false;
    const bool decoupled_task_mesh =
-      has_task && !main->info.mesh.native_task_bridge &&
-      !main->info.mesh.native_object && mesh->apple9_native_decoupled &&
+      has_task && !main->info.mesh.native_object &&
+      mesh->apple9_native_decoupled &&
       !main->info.apple9_native.reads_native_payload &&
       !main->info.apple9_native.reads_child_grid &&
       task && task->apple9_native_leaf && task->apple9_native_decoupled &&
       task->variants[0].info.apple9_native_stage == HK_APPLE9_NATIVE_OBJECT;
    const bool use_native_object =
       has_task && (main->info.mesh.native_object || decoupled_task_mesh);
-   if (!decoupled_task_mesh &&
-       (main->info.mesh.native_task_bridge || main->info.mesh.native_object) !=
-          has_task)
+   if (!decoupled_task_mesh && main->info.mesh.native_object != has_task)
       return false;
    const bool needs_mesh_queries =
       gfx->mesh_pg_query ||
@@ -2737,11 +2731,7 @@ hk_apple9_native_mesh_leaves_eligible(struct hk_cmd_buffer *cmd,
     * empty grid on the GPU and launch a safe (1, 1, 1) dummy group; require the
     * compiler-emitted empty-grid guard on the mesh shader binary. Native OBJECT
     * indirect (0x72000600) natively launches zero workgroups on zero counts,
-    * and predicated OBJECT draws check cond_render_predicate in the prologue.
-    * Task-bridge dispatches lack a predicate check and must decline when
-    * conditional rendering applies. */
-   if (hk_cond_render_applies(cmd) && has_task && !use_native_object)
-      return false;
+    * and predicated OBJECT draws check cond_render_predicate in the prologue. */
    if ((!direct || hk_cond_render_applies(cmd)) &&
        !use_native_object &&
        !main->info.apple9_native.guard_empty_grid)
@@ -2833,44 +2823,20 @@ hk_apple9_native_mesh_leaves_eligible(struct hk_cmd_buffer *cmd,
             return false;
       }
    } else if (direct) {
+      assert(!has_task);
       if (!hk_apple9_native_mesh_grid_valid(direct))
          return false;
       uint64_t groups = (uint64_t)direct[0] * direct[1] * direct[2];
-      if (gfx->shaders[MESA_SHADER_TASK]) {
-         if (!task || !task->apple9_native_leaf || !mesh->apple9_native_leaf ||
-             memcmp(task->apple9_native_pair_id, mesh->apple9_native_pair_id,
-                    sizeof(mesh->apple9_native_pair_id)))
+      uint64_t ring_max = 0;
+      if (!agx_apple9_mesh_ring_max_groups(&main->info.apple9_native.layout,
+                                           &ring_max) ||
+          groups > ring_max)
+         return false;
+      if (ring_max != UINT64_MAX) {
+         const uint64_t prim_cap = hk_apple9_native_render_primitives();
+         const uint32_t max_prims = main->info.apple9_native.layout.max_primitives;
+         if (prim_cap && max_prims && groups > prim_cap / max_prims)
             return false;
-         const struct hk_shader *t = &task->variants[0];
-         const uint32_t max_groups =
-            hk_apple9_native_mesh_max_groups(&main->info.apple9_native.layout);
-         if (!hk_apple9_native_task_bridge_enabled() || !max_groups ||
-             groups * ALIGN_POT(t->info.task.payload_B, 16) > UINT32_MAX ||
-             groups * 16 > UINT32_MAX)
-            return false;
-         if (t->info.task.max_mesh_groups == UINT32_MAX) {
-            if (groups > UINT32_MAX / (1u << 22) ||
-                api_mesh->apple9_native_leaf ||
-                (api_fs && api_fs != hk_cmd_buffer_device(cmd)->null_fs &&
-                 api_fs->apple9_native_leaf))
-               return false;
-         } else {
-            groups *= t->info.task.max_mesh_groups;
-            if (groups > max_groups)
-               return false;
-         }
-      } else {
-         uint64_t ring_max = 0;
-         if (!agx_apple9_mesh_ring_max_groups(&main->info.apple9_native.layout,
-                                              &ring_max) ||
-             groups > ring_max)
-            return false;
-         if (ring_max != UINT64_MAX) {
-            const uint64_t prim_cap = hk_apple9_native_render_primitives();
-            const uint32_t max_prims = main->info.apple9_native.layout.max_primitives;
-            if (prim_cap && max_prims && groups > prim_cap / max_prims)
-               return false;
-         }
       }
    } else {
       /* Taskless indirect/indirect-count draws have unknown runtime group
@@ -2878,7 +2844,8 @@ hk_apple9_native_mesh_leaves_eligible(struct hk_cmd_buffer *cmd,
        * legal grids (> max_groups, up to 4,194,304) to the paired emulated
        * fallback so no legal Vulkan draw or side effect is ever dropped.
        * Standalone native-only leaves lack emulated variants and stay direct. */
-      if (gfx->shaders[MESA_SHADER_TASK] || api_mesh->apple9_native_leaf ||
+      assert(!has_task);
+      if (api_mesh->apple9_native_leaf ||
           (api_fs && api_fs != hk_cmd_buffer_device(cmd)->null_fs &&
            api_fs->apple9_native_leaf) ||
           !hk_apple9_native_mesh_max_groups(&main->info.apple9_native.layout))
@@ -2890,10 +2857,9 @@ hk_apple9_native_mesh_leaves_eligible(struct hk_cmd_buffer *cmd,
       main->info.apple9_native.cull_primitive);
 }
 
-enum hk_apple9_native_mesh_route
-hk_apple9_select_native_mesh_route(struct hk_cmd_buffer *cmd,
-                                   const uint32_t *direct,
-                                   uint64_t count_addr)
+bool
+hk_apple9_use_native_mesh(struct hk_cmd_buffer *cmd, const uint32_t *direct,
+                          uint64_t count_addr)
 {
    const struct hk_graphics_state *gfx = &cmd->state.gfx;
    const struct hk_api_shader *api_mesh = gfx->shaders[MESA_SHADER_MESH];
@@ -2902,33 +2868,9 @@ hk_apple9_select_native_mesh_route(struct hk_cmd_buffer *cmd,
    const struct hk_api_shader *null_fs = hk_cmd_buffer_device(cmd)->null_fs;
    const struct hk_api_shader *fs_primary =
       (api_fs && api_fs != null_fs) ? hk_api_shader_native(api_fs) : api_fs;
-   if (hk_apple9_native_mesh_leaves_eligible(
-          cmd, direct, count_addr, hk_api_shader_native(api_mesh),
-          hk_api_shader_native(api_task), fs_primary))
-      return HK_APPLE9_MESH_ROUTE_NATIVE;
-
-   const struct hk_api_shader *bridge_mesh = hk_api_shader_task_bridge(api_mesh);
-   const struct hk_api_shader *bridge_task = hk_api_shader_task_bridge(api_task);
-   if (api_task && bridge_mesh && bridge_task &&
-       bridge_mesh->variants[HK_MESH_VARIANT_MAIN].info.mesh.native_task_bridge &&
-       !bridge_mesh->variants[HK_MESH_VARIANT_MAIN].info.mesh.native_object) {
-      const struct hk_api_shader *bridge_fs =
-         (api_fs && api_fs != null_fs) ? hk_api_shader_task_bridge(api_fs)
-                                       : api_fs;
-      if (hk_apple9_native_mesh_leaves_eligible(cmd, direct, count_addr,
-                                                bridge_mesh, bridge_task,
-                                                bridge_fs))
-         return HK_APPLE9_MESH_ROUTE_TASK_BRIDGE;
-   }
-   return HK_APPLE9_MESH_ROUTE_EMULATED;
-}
-
-bool
-hk_apple9_use_native_mesh(struct hk_cmd_buffer *cmd, const uint32_t *direct,
-                          uint64_t count_addr)
-{
-   return hk_apple9_select_native_mesh_route(cmd, direct, count_addr) !=
-          HK_APPLE9_MESH_ROUTE_EMULATED;
+   return hk_apple9_native_mesh_leaves_eligible(
+      cmd, direct, count_addr, hk_api_shader_native(api_mesh),
+      hk_api_shader_native(api_task), fs_primary);
 }
 
 /* Mesh shader draws run the task and mesh workgroups as compute kernels, and
@@ -2960,34 +2902,17 @@ hk_apple9_draw_mesh(struct hk_cmd_buffer *cmd, uint32_t draw_id,
    if (!mesh || (!direct && !grid_addr))
       return;
 
-   enum hk_apple9_native_mesh_route route =
-      hk_apple9_select_native_mesh_route(cmd, direct, count_addr);
-   bool native = route != HK_APPLE9_MESH_ROUTE_EMULATED;
-   bool use_bridge_leaf = route == HK_APPLE9_MESH_ROUTE_TASK_BRIDGE;
+   bool native = hk_apple9_use_native_mesh(cmd, direct, count_addr);
    bool predicated = hk_cond_render_applies(cmd);
    struct hk_api_shader *native_mesh_api =
-      !native ? NULL
-              : (use_bridge_leaf ? hk_api_shader_task_bridge(mesh)
-                                 : hk_api_shader_native(mesh));
+      native ? hk_api_shader_native(mesh) : NULL;
    struct hk_api_shader *native_task_api =
-      (!native || !task) ? NULL
-                         : (use_bridge_leaf ? hk_api_shader_task_bridge(task)
-                                            : hk_api_shader_native(task));
+      (native && task) ? hk_api_shader_native(task) : NULL;
    struct hk_shader *native_main =
       native_mesh_api ? &native_mesh_api->variants[HK_MESH_VARIANT_MAIN] : NULL;
    struct hk_shader *main = &mesh->variants[HK_MESH_VARIANT_MAIN];
    const struct hk_mesh_info *info = &main->info.mesh;
-   const bool native_object =
-      native && task &&
-      (native_main->info.mesh.native_object ||
-       (!native_main->info.mesh.native_task_bridge &&
-        native_mesh_api->apple9_native_decoupled &&
-        native_task_api &&
-        hk_only_variant(native_task_api)->info.apple9_native_stage ==
-           HK_APPLE9_NATIVE_OBJECT));
-   const bool task_dynamic =
-      native && direct && task && !native_object &&
-      hk_only_variant(native_task_api)->info.task.max_mesh_groups == UINT32_MAX;
+   const bool native_object = native && task != NULL;
    uint64_t draw_primitives = UINT64_MAX;
    uint64_t draw_ring_rows = UINT64_MAX;
    uint32_t draw_ring_stride_gcd = 0;
@@ -2999,20 +2924,16 @@ hk_apple9_draw_mesh(struct hk_cmd_buffer *cmd, uint32_t draw_id,
                   &native_main->info.apple9_native.layout)
              : 0;
    if (native) {
-      /* For indirect and dynamic task-bridge draws, the GPU dispatch clamps
-       * native execution to max_groups (overflowing larger grids to the paired
-       * emulated fallback). Bound CPU admission and ring usage by max_groups
-       * so a legal indirect draw after an ordinary prefix never produces
-       * UINT64_MAX primitives and trips REJECT in stream classification.
-       * Native OBJECT draws with indirect or unbounded EmitMeshTasksEXT counts
-       * are admitted only for wrap-safe layouts (!draw_ring_limited) and set
-       * apple9_draw_unbounded_prims = true. */
-      const bool object_unbounded =
-         native_object &&
-         (!direct ||
-          hk_only_variant(native_task_api)->info.task.max_mesh_groups == UINT32_MAX);
+      /* For taskless indirect draws, the GPU dispatch clamps native execution
+       * to max_groups (overflowing larger grids to the paired emulated
+       * fallback). Bound CPU admission and ring usage by max_groups so a legal
+       * indirect draw after an ordinary prefix never produces UINT64_MAX
+       * primitives and trips REJECT in stream classification. Native OBJECT
+       * indirect draws are admitted only for wrap-safe layouts
+       * (!draw_ring_limited) and set apple9_draw_unbounded_prims = true. */
+      const bool object_unbounded = native_object && !direct;
       uint64_t native_groups = max_groups;
-      if (direct && !task_dynamic && !object_unbounded) {
+      if (direct && !object_unbounded) {
          native_groups =
             (uint64_t)direct[0] * direct[1] * direct[2] *
             (task ? hk_only_variant(native_task_api)->info.task.max_mesh_groups
@@ -3052,14 +2973,14 @@ hk_apple9_draw_mesh(struct hk_cmd_buffer *cmd, uint32_t draw_id,
    }
    if (debug_get_option_mesh_route_log()) {
       struct hk_shader *logged = native ? native_main : main;
-      fprintf(stderr, "HK_MESH_ROUTE native=%u T=%u V=%u P=%u obj=%u bridge=%u\n",
+      fprintf(stderr, "HK_MESH_ROUTE native=%u T=%u V=%u P=%u obj=%u\n",
               native,
               native ? logged->info.apple9_native.key.physical_threads : 0,
               logged->info.mesh.max_vertices, logged->info.mesh.max_primitives,
-              native_object, native && task && !native_object);
+              native_object);
    }
    struct hk_shader *mesh_rast =
-      (!native || (!direct && !native_object) || task_dynamic)
+      (!native || (!direct && !native_object))
          ? hk_apple9_select_mesh_rast(cmd, mesh)
          : NULL;
    const bool rast_polygon_points =
@@ -3068,7 +2989,6 @@ hk_apple9_draw_mesh(struct hk_cmd_buffer *cmd, uint32_t draw_id,
                        (rast_polygon_points ? HK_PP_MAX_VERTICES
                                             : mesa_vertices_per_prim(info->prim));
    uint32_t overflow_min_groups = 0;
-   uint64_t task_emu_params[32] = {0};
    if (native) {
       uint64_t native_queries_gpu = 0;
       if (gfx->mesh_pg_query ||
@@ -3111,123 +3031,51 @@ hk_apple9_draw_mesh(struct hk_cmd_buffer *cmd, uint32_t draw_id,
          cmd->apple9_draw_ring_limited = draw_ring_limited;
          cmd->apple9_draw_unbounded_prims =
             !draw_ring_limited && (native_object || (direct && !task));
-         if (!hk_apple9_prepare_draw_ex(cmd, true, true, native_object))
+         if (!hk_apple9_prepare_draw(cmd, true, true))
             return;
          if (task) {
             struct hk_shader *t = hk_only_variant(native_task_api);
-            if (native_object) {
-               if (!direct) {
-                  uint64_t indirect_grid = grid_addr;
-                  if (count_addr) {
-                     /* The indirect-count clamp is view-independent; dispatch
-                      * it once on the first view (after prepare_draw_ex) and
-                      * reuse the clamped {x, y, z} buffer across views. */
-                     if (!hoisted_indirect_grid) {
-                        hoisted_indirect_grid =
-                           hk_pool_alloc(cmd, 3 * sizeof(uint32_t), 4).gpu;
-                        if (!hoisted_indirect_grid)
-                           return;
-                        libagx_mesh_indirect_native(
-                           cmd, agx_1d(1), AGX_BARRIER_ALL | AGX_PREGFX,
-                           hoisted_indirect_grid, grid_addr, count_addr,
-                           draw_id, AGX_NATIVE_OBJECT_MAX_GROUPS);
-                     }
-                     indirect_grid = hoisted_indirect_grid;
-                     struct hk_cs *cs = hk_cmd_buffer_get_cs(cmd, false);
-                     if (!cs)
+            if (!direct) {
+               uint64_t indirect_grid = grid_addr;
+               if (count_addr) {
+                  /* The indirect-count clamp is view-independent; dispatch
+                   * it once on the first view (after prepare_draw) and
+                   * reuse the clamped {x, y, z} buffer across views. */
+                  if (!hoisted_indirect_grid) {
+                     hoisted_indirect_grid =
+                        hk_pool_alloc(cmd, 3 * sizeof(uint32_t), 4).gpu;
+                     if (!hoisted_indirect_grid)
                         return;
-                     cs->pre_raster_reads |= HK_READS_INTERNAL;
+                     libagx_mesh_indirect_native(
+                        cmd, agx_1d(1), AGX_BARRIER_ALL | AGX_PREGFX,
+                        hoisted_indirect_grid, grid_addr, count_addr,
+                        draw_id, AGX_NATIVE_OBJECT_MAX_GROUPS);
                   }
-                  hk_apple9_draw_native_object_indirect(cmd, draw_id,
-                                                        indirect_grid, 0);
-                  continue;
-               }
-               uint64_t grid =
-                  hk_pool_upload(cmd, direct, 3 * sizeof(uint32_t), 4);
-               if (!grid)
-                  return;
-               uint64_t payload_gpu = 0;
-               uint32_t payload_alloc_B = MAX2(
-                  agx_apple9_task_payload_alloc_bytes(&t->info.apple9_native),
-                  agx_apple9_task_payload_alloc_bytes(&native_main->info.apple9_native));
-               if (payload_alloc_B && !t->info.apple9_native.key.hw_payload) {
-                  payload_gpu = hk_pool_alloc(cmd, payload_alloc_B, 16).gpu;
-                  if (!payload_gpu)
+                  indirect_grid = hoisted_indirect_grid;
+                  struct hk_cs *cs = hk_cmd_buffer_get_cs(cmd, false);
+                  if (!cs)
                      return;
+                  cs->pre_raster_reads |= HK_READS_INTERNAL;
                }
-               hk_apple9_draw_native_object(cmd, draw_id, direct, grid,
-                                            payload_gpu);
+               hk_apple9_draw_native_object_indirect(cmd, draw_id,
+                                                     indirect_grid, 0);
                continue;
             }
-            uint32_t groups = (uint64_t)direct[0] * direct[1] * direct[2];
-            struct agx_ptr params = hk_pool_alloc(cmd, sizeof(struct libagx_mesh_params), 16);
-            if (!params.gpu)
+            uint64_t grid =
+               hk_pool_upload(cmd, direct, 3 * sizeof(uint32_t), 4);
+            if (!grid)
                return;
-            struct libagx_mesh_params *p = params.cpu;
-            *p = (struct libagx_mesh_params){
-               .task_count = groups,
-               .payload_stride_B = ALIGN_POT(t->info.task.payload_B, 16),
-               .task_invocations = hk_mesh_stat(
-                  cmd, VK_QUERY_PIPELINE_STATISTIC_TASK_SHADER_INVOCATIONS_BIT_EXT),
-            };
-            /* Separate allocations for every draw/parent, owned by the command
-             * buffer through native retirement. Native children never allocate
-             * emulated vertex/primitive records or reuse another parent's payload. */
-            if (p->payload_stride_B) {
-               p->payloads = hk_pool_alloc(cmd, groups * p->payload_stride_B, 16).gpu;
-               if (!p->payloads)
+            uint64_t payload_gpu = 0;
+            uint32_t payload_alloc_B = MAX2(
+               agx_apple9_task_payload_alloc_bytes(&t->info.apple9_native),
+               agx_apple9_task_payload_alloc_bytes(&native_main->info.apple9_native));
+            if (payload_alloc_B && !t->info.apple9_native.key.hw_payload) {
+               payload_gpu = hk_pool_alloc(cmd, payload_alloc_B, 16).gpu;
+               if (!payload_gpu)
                   return;
             }
-            p->task_grids = hk_pool_alloc(cmd, groups * 16, 16).gpu;
-            if (!p->task_grids)
-               return;
-            uint64_t overflow_params_gpu = 0;
-            if (task_dynamic) {
-               struct agx_ptr emu_params =
-                  hk_pool_alloc(cmd, sizeof(struct libagx_mesh_params), 16);
-               if (!emu_params.gpu)
-                  return;
-               struct libagx_mesh_params *ep = emu_params.cpu;
-               *ep = (struct libagx_mesh_params){
-                  .payloads = p->payloads,
-                  .task_grids = p->task_grids,
-                  .task_count = groups,
-                  .payload_stride_B = p->payload_stride_B,
-                  .mesh_primitives = gfx->mesh_pg_query,
-                  .mesh_invocations = hk_mesh_stat(
-                     cmd, VK_QUERY_PIPELINE_STATISTIC_MESH_SHADER_INVOCATIONS_BIT_EXT),
-                  .clip_invocations = hk_mesh_stat(
-                     cmd, VK_QUERY_PIPELINE_STATISTIC_CLIPPING_INVOCATIONS_BIT),
-                  .clip_primitives = hk_mesh_stat(
-                     cmd, VK_QUERY_PIPELINE_STATISTIC_CLIPPING_PRIMITIVES_BIT),
-               };
-               for (unsigned v = 0; v < ARRAY_SIZE(ep->primitive_varying_B); ++v) {
-                  ep->primitive_varying_B[v] = hk_mesh_slot_offset_B(
-                     info, info->primitive_slots, VARYING_SLOT_VAR0 + v);
-               }
-               overflow_params_gpu = emu_params.gpu;
-               task_emu_params[view_idx] = emu_params.gpu;
-            }
-            desc->root.draw.draw_id = draw_id;
-            desc->root.draw.mesh_params = params.gpu;
-            desc->root_dirty = true;
-            hk_cmd_buffer_flush_push_descriptors(cmd, desc);
-            gfx->root = hk_cmd_buffer_upload_root(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS);
-            if (!gfx->root)
-               return;
-            struct hk_apple9_prerast_bindings bindings = {0};
-            hk_apple9_dispatch_prerast(cmd, t,
-               agx_3d(direct[0] * t->info.apple9.local_size[0],
-                      direct[1] * t->info.apple9.local_size[1],
-                      direct[2] * t->info.apple9.local_size[2]), &bindings);
-            libagx_mesh_prefix_native(cmd, agx_1d(1024), AGX_BARRIER_ALL | AGX_PREGFX,
-                                      params.gpu, max_groups, overflow_params_gpu);
-            /* HK_READS_INTERNAL retains task/prefix -> tiling ordering. The
-             * object consumes the GPU grid; the mesh consumes the same records. */
-            hk_apple9_draw_native_task_bridge(
-               cmd, draw_id,
-               params.gpu + offsetof(struct libagx_mesh_params, mesh_dispatch),
-               use_bridge_leaf);
+            hk_apple9_draw_native_object(cmd, draw_id, direct, grid,
+                                         payload_gpu);
             continue;
          }
          /* Taskless native object consumes a 3-word GPU grid directly. For
@@ -3261,50 +3109,49 @@ hk_apple9_draw_mesh(struct hk_cmd_buffer *cmd, uint32_t draw_id,
          }
          hk_apple9_draw_native_mesh(cmd, draw_id, grid);
       }
-      if ((direct && !task_dynamic) || native_object ||
-          vk_command_buffer_has_error(&cmd->vk))
+      if (direct || native_object || vk_command_buffer_has_error(&cmd->vk))
          return;
-      /* Indirect/indirect-count grids exceeding max_groups (up to Vulkan's
-       * 4,194,304 total workgroups) and dynamic task draws whose runtime sum
-       * exceeded max_groups skipped native mesh work above; fall through to
-       * the mutually exclusive emulated path so legal draws and side effects
-       * are never dropped. */
-      if (!task_dynamic)
-         overflow_min_groups = max_groups + 1;
+      /* Indirect/indirect-count taskless grids exceeding max_groups (up to
+       * Vulkan's 4,194,304 total workgroups) skipped native mesh work above;
+       * fall through to the mutually exclusive emulated path so legal draws
+       * and side effects are never dropped. */
+      overflow_min_groups = max_groups + 1;
    }
    cmd->apple9_draw_primitives = UINT64_MAX;
    cmd->apple9_draw_unbounded_prims = false;
-   if (!hk_apple9_prepare_draw(cmd, !direct || count_addr || task_dynamic, false))
+   if (!hk_apple9_prepare_draw(cmd, !direct || count_addr, false))
       return;
-   if (task_dynamic) {
-      struct hk_cs *cs = hk_cmd_buffer_get_cs(cmd, false);
-      if (!cs)
-         return;
-      cs->pre_raster_reads |= HK_READS_INTERNAL;
-   }
    struct hk_shader *task_main = task ? hk_only_variant(task) : NULL;
    struct hk_apple9_prerast_bindings bindings = {0};
 
-   /* Draws without a task shader and with a known grid are set up here.
-    * Predicated draws read a grid of zeroes when skipped.
+   /* Direct unpredicated draws have a known workgroup grid on the CPU:
+    * allocate taskless output records or task payloads/grids directly from the
+    * command pool so large task payloads do not exhaust the 512 MiB GPU mesh
+    * heap. Predicated draws read a grid of zeroes when skipped.
     */
    bool cpu_setup = direct && !task && !predicated;
    uint64_t direct_count =
       direct ? (uint64_t)direct[0] * direct[1] * direct[2] : 0;
    uint64_t records_B = direct_count * info->group_stride_B;
+   uint32_t task_payload_stride_B =
+      task_main ? ALIGN_POT(task_main->info.task.payload_B, 16) : 0;
+   uint64_t task_payloads_B = direct_count * task_payload_stride_B;
+   uint64_t task_grids_B = direct_count * 16;
+   bool cpu_task_setup = direct && task_main && !predicated &&
+                         hk_apple9_native_object_grid_valid(direct) &&
+                         task_payloads_B <= UINT32_MAX &&
+                         task_grids_B <= UINT32_MAX;
    if (cpu_setup && records_B > UINT32_MAX) {
       vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
       return;
    }
-   if (!task_dynamic) {
-      if (direct && !cpu_setup)
-         grid_addr = hk_pool_upload(cmd, direct, 3 * sizeof(uint32_t), 4);
-      if (predicated)
-         grid_addr = hk_predicate_indirect(cmd, grid_addr, 3, true);
-      /* Upload or predication failed: the command buffer is in error. */
-      if (!cpu_setup && !grid_addr)
-         return;
-   }
+   if (direct && !cpu_setup && !cpu_task_setup)
+      grid_addr = hk_pool_upload(cmd, direct, 3 * sizeof(uint32_t), 4);
+   if (predicated)
+      grid_addr = hk_predicate_indirect(cmd, grid_addr, 3, true);
+   /* Upload or predication failed: the command buffer is in error. */
+   if (!cpu_setup && !cpu_task_setup && !grid_addr)
+      return;
 
    desc->root.draw.draw_id = draw_id;
 
@@ -3312,39 +3159,46 @@ hk_apple9_draw_mesh(struct hk_cmd_buffer *cmd, uint32_t draw_id,
     * draw has its own records.
     */
    hk_foreach_view(cmd) {
-      uint64_t params_gpu;
-      if (task_dynamic) {
-         params_gpu = task_emu_params[view_idx];
-      } else {
-         struct agx_ptr params =
-            hk_pool_alloc(cmd, sizeof(struct libagx_mesh_params), 16);
-         if (!params.gpu)
-            return;
+      struct agx_ptr params =
+         hk_pool_alloc(cmd, sizeof(struct libagx_mesh_params), 16);
+      if (!params.gpu)
+         return;
 
-         struct libagx_mesh_params *p = params.cpu;
-         *p = (struct libagx_mesh_params){
-            .mesh_primitives = gfx->mesh_pg_query,
-            .mesh_invocations = hk_mesh_stat(
-               cmd, VK_QUERY_PIPELINE_STATISTIC_MESH_SHADER_INVOCATIONS_BIT_EXT),
-            .task_invocations = hk_mesh_stat(
-               cmd, VK_QUERY_PIPELINE_STATISTIC_TASK_SHADER_INVOCATIONS_BIT_EXT),
-            .clip_invocations = hk_mesh_stat(
-               cmd, VK_QUERY_PIPELINE_STATISTIC_CLIPPING_INVOCATIONS_BIT),
-            .clip_primitives = hk_mesh_stat(
-               cmd, VK_QUERY_PIPELINE_STATISTIC_CLIPPING_PRIMITIVES_BIT),
-         };
-         if (cpu_setup) {
-            p->outputs = hk_pool_alloc(cmd, records_B, 16).gpu;
-            p->mesh_count = direct_count;
+      struct libagx_mesh_params *p = params.cpu;
+      *p = (struct libagx_mesh_params){
+         .mesh_primitives = gfx->mesh_pg_query,
+         .mesh_invocations = hk_mesh_stat(
+            cmd, VK_QUERY_PIPELINE_STATISTIC_MESH_SHADER_INVOCATIONS_BIT_EXT),
+         .task_invocations = hk_mesh_stat(
+            cmd, VK_QUERY_PIPELINE_STATISTIC_TASK_SHADER_INVOCATIONS_BIT_EXT),
+         .clip_invocations = hk_mesh_stat(
+            cmd, VK_QUERY_PIPELINE_STATISTIC_CLIPPING_INVOCATIONS_BIT),
+         .clip_primitives = hk_mesh_stat(
+            cmd, VK_QUERY_PIPELINE_STATISTIC_CLIPPING_PRIMITIVES_BIT),
+      };
+      if (cpu_setup) {
+         p->outputs = hk_pool_alloc(cmd, records_B, 16).gpu;
+         if (!p->outputs)
+            return;
+         p->mesh_count = direct_count;
+      } else if (cpu_task_setup) {
+         p->task_count = direct_count;
+         p->payload_stride_B = task_payload_stride_B;
+         if (task_payload_stride_B) {
+            p->payloads = hk_pool_alloc(cmd, task_payloads_B, 16).gpu;
+            if (!p->payloads)
+               return;
          }
-         for (unsigned v = 0; v < ARRAY_SIZE(p->primitive_varying_B); ++v) {
-            p->primitive_varying_B[v] = hk_mesh_slot_offset_B(
-               info, info->primitive_slots, VARYING_SLOT_VAR0 + v);
-         }
-         params_gpu = params.gpu;
+         p->task_grids = hk_pool_alloc(cmd, task_grids_B, 16).gpu;
+         if (!p->task_grids)
+            return;
+      }
+      for (unsigned v = 0; v < ARRAY_SIZE(p->primitive_varying_B); ++v) {
+         p->primitive_varying_B[v] = hk_mesh_slot_offset_B(
+            info, info->primitive_slots, VARYING_SLOT_VAR0 + v);
       }
 
-      desc->root.draw.mesh_params = params_gpu;
+      desc->root.draw.mesh_params = params.gpu;
       desc->root_dirty = true;
       hk_cmd_buffer_flush_push_descriptors(cmd, desc);
       gfx->root =
@@ -3352,33 +3206,28 @@ hk_apple9_draw_mesh(struct hk_cmd_buffer *cmd, uint32_t draw_id,
       if (!gfx->root)
          return;
 
-      if (task_dynamic) {
-         /* Allocate emulated output records inside this fallback render's own
-          * mesh-heap epoch so earlier native render splits and subsequent
-          * emulated draws cannot reset the heap underneath these records. */
-         libagx_mesh_overflow_alloc(cmd, agx_1d(1), AGX_BARRIER_ALL | AGX_PREGFX,
-                                    params_gpu, hk_mesh_heap(cmd),
-                                    info->group_stride_B, vertices);
-      } else {
-         if (!cpu_setup) {
-            libagx_mesh_setup(cmd, agx_1d(1), AGX_BARRIER_ALL | AGX_PREGFX,
-                              params_gpu, grid_addr, count_addr, draw_id,
-                              hk_mesh_heap(cmd), task != NULL,
-                              task_main ? task_main->info.task.payload_B : 0,
-                              info->group_stride_B, vertices,
-                              overflow_min_groups);
-         }
+      if (!cpu_setup && !cpu_task_setup) {
+         libagx_mesh_setup(cmd, agx_1d(1), AGX_BARRIER_ALL | AGX_PREGFX,
+                           params.gpu, grid_addr, count_addr, draw_id,
+                           hk_mesh_heap(cmd), task != NULL,
+                           task_main ? task_main->info.task.payload_B : 0,
+                           info->group_stride_B, vertices,
+                           overflow_min_groups);
+      }
 
-         if (task_main) {
-            hk_apple9_dispatch_prerast(
-               cmd, task_main,
-               agx_grid_indirect(params_gpu +
-                                 offsetof(struct libagx_mesh_params, task_dispatch)),
-               &bindings);
-            libagx_mesh_prefix(cmd, agx_1d(1024), AGX_BARRIER_ALL | AGX_PREGFX,
-                               params_gpu, hk_mesh_heap(cmd),
-                               info->group_stride_B, vertices);
-         }
+      if (task_main) {
+         struct agx_grid task_grid =
+            cpu_task_setup
+               ? agx_3d(direct[0] * task_main->info.apple9.local_size[0],
+                        direct[1] * task_main->info.apple9.local_size[1],
+                        direct[2] * task_main->info.apple9.local_size[2])
+               : agx_grid_indirect(
+                    params.gpu +
+                    offsetof(struct libagx_mesh_params, task_dispatch));
+         hk_apple9_dispatch_prerast(cmd, task_main, task_grid, &bindings);
+         libagx_mesh_prefix(cmd, agx_1d(1024), AGX_BARRIER_ALL | AGX_PREGFX,
+                            params.gpu, hk_mesh_heap(cmd),
+                            info->group_stride_B, vertices);
       }
 
       struct agx_draw draw;
@@ -3393,10 +3242,10 @@ hk_apple9_draw_mesh(struct hk_cmd_buffer *cmd, uint32_t draw_id,
       } else {
          hk_apple9_dispatch_prerast(
             cmd, main,
-            agx_grid_indirect(params_gpu +
+            agx_grid_indirect(params.gpu +
                               offsetof(struct libagx_mesh_params, mesh_dispatch)),
             &bindings);
-         draw = agx_draw_indirect(params_gpu +
+         draw = agx_draw_indirect(params.gpu +
                                   offsetof(struct libagx_mesh_params, draw));
       }
 
