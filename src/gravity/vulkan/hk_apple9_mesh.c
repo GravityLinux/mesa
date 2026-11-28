@@ -60,10 +60,16 @@ hk_apple9_native_mesh_available_device(struct hk_device *dev)
       if (dev && hk_apple9_native_mesh_enabled() &&
           getenv("HK_APPLE9_NATIVE_MESH") != NULL) {
          static bool warned_disabled;
-         if (!p_atomic_xchg(&warned_disabled, true))
-            fprintf(stderr,
-                    "HK_APPLE9_NATIVE_MESH: kernel does not advertise "
-                    "DRM_ASAHI_FEATURE_NATIVE_MESH; refusing native mesh submission\n");
+         if (!p_atomic_xchg(&warned_disabled, true)) {
+            if (dev->dev.chip != AGX_CHIP_G16G)
+               fprintf(stderr,
+                       "HK_APPLE9_NATIVE_MESH: unsupported GPU chip; "
+                       "refusing native mesh submission\n");
+            else
+               fprintf(stderr,
+                       "HK_APPLE9_NATIVE_MESH: kernel does not advertise "
+                       "DRM_ASAHI_FEATURE_NATIVE_MESH; refusing native mesh submission\n");
+         }
       }
       return false;
    }

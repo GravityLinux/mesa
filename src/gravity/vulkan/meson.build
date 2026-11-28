@@ -298,6 +298,9 @@ if with_tests
   test('gravity-hk-native-mesh-open-gs-off', gravity_native_mesh_open_test,
     args : ['gs-off'], env : ['HK_APPLE9_GS_NATIVE=0'],
     suite : ['gravity'])
+  test('gravity-hk-native-mesh-open-chip-warn', gravity_native_mesh_open_test,
+    args : ['chip-warn'], env : ['HK_APPLE9_NATIVE_MESH=1'],
+    suite : ['gravity'])
   gravity_routing_test = executable(
     'gravity-hk-native-mesh-routing', 'tests/hk-native-mesh-routing.c',
     include_directories : [inc_include,

@@ -3,6 +3,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 #include "hk_physical_device.h"
 #include "hk_device.h"
 #include "hk_cmd_buffer.h"
@@ -132,6 +133,45 @@ check_vdm_render_flags(void)
    free(dev);
 }
 
+static void
+check_device_availability_stderr(enum agx_chip chip, uint64_t features,
+                                 bool expected_avail,
+                                 const char *expected_substr)
+{
+   struct hk_physical_device *pdev = calloc(1, sizeof(*pdev));
+   struct hk_device *dev = calloc(1, sizeof(*dev));
+   CHECK(pdev && dev);
+   pdev->dev.chip = dev->dev.chip = chip;
+   pdev->dev.params.features = dev->dev.params.features = features;
+   dev->vk.physical = &pdev->vk;
+
+   int pipefd[2];
+   CHECK(pipe(pipefd) == 0);
+   fflush(stderr);
+   int saved_stderr = dup(STDERR_FILENO);
+   CHECK(saved_stderr >= 0);
+   CHECK(dup2(pipefd[1], STDERR_FILENO) >= 0);
+   close(pipefd[1]);
+
+   bool avail = hk_apple9_native_mesh_available_device(dev);
+   fflush(stderr);
+   CHECK(dup2(saved_stderr, STDERR_FILENO) >= 0);
+   close(saved_stderr);
+
+   char buf[512] = {0};
+   ssize_t n = read(pipefd[0], buf, sizeof(buf) - 1);
+   close(pipefd[0]);
+   CHECK(n >= 0);
+   CHECK(avail == expected_avail);
+   if (expected_substr) {
+      CHECK(strstr(buf, expected_substr) != NULL);
+   } else {
+      CHECK(n == 0);
+   }
+   free(dev);
+   free(pdev);
+}
+
 int main(int argc, char **argv)
 {
    const char *mode = argc > 1 ? argv[1] : "default";
@@ -154,8 +194,24 @@ int main(int argc, char **argv)
                   false, false, false) == negative);
       CHECK(check(17, 'P', DRM_ASAHI_FEATURE_NATIVE_MESH,
                   false, false, false) == negative);
+      /* Default auto-enable must emit zero stderr on fallback devices. */
+      check_device_availability_stderr(AGX_CHIP_G16G, 0, false, NULL);
+      check_device_availability_stderr(AGX_CHIP_G16C, DRM_ASAHI_FEATURE_NATIVE_MESH,
+                                       false, NULL);
+      check_device_availability_stderr(AGX_CHIP_G17P, DRM_ASAHI_FEATURE_NATIVE_MESH,
+                                       false, NULL);
+      check_device_availability_stderr(AGX_CHIP_G16G, DRM_ASAHI_FEATURE_NATIVE_MESH,
+                                       true, NULL);
       check_vdm_render_flags();
-      puts("PASS: default auto-enable on G16G+bit28, SW fallback on G16G-no-bit28/G16C/G17P; GPU execution=0");
+      puts("PASS: default auto-enable on G16G+bit28, silent SW fallback on G16G-no-bit28/G16C/G17P; GPU execution=0");
+      return 0;
+   }
+   if (!strcmp(mode, "chip-warn")) {
+      /* Explicit HK_APPLE9_NATIVE_MESH=1 on unsupported chip reports chip, not missing bit 28. */
+      CHECK(hk_apple9_native_mesh_enabled());
+      check_device_availability_stderr(AGX_CHIP_G16C, DRM_ASAHI_FEATURE_NATIVE_MESH,
+                                       false, "unsupported GPU chip");
+      puts("PASS: explicit HK_APPLE9_NATIVE_MESH=1 on G16C reports unsupported GPU chip");
       return 0;
    }
    if (!strcmp(mode, "mesh-off")) {

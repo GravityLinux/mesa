@@ -2630,7 +2630,10 @@ agx_nir_lower_apple9_native_mesh(
    info->cull_primitive_B = primitive_cull.written ? primitive_cull.base : 0;
    if (info->clip_distances > 8 || info->clip_distances + info->cull_distances > 8)
       return fail(reason, "native mesh supports eight clip plus cull distances");
-   if (4 + varyings.count + (layout->primitive_components != 0) +
+   /* Hardware per-primitive outputs publish a 0xd0 link that consumes two flat
+    * fragment coefficients (word offset and handle), whose indices must fit
+    * within VIR_ITER_FLAT's AGX_APPLE9_MAX_VARYING_COMPONENTS limit (124). */
+   if (4 + varyings.count + (layout->primitive_components != 0 ? 2u : 0u) +
        info->writes_point_size + info->writes_layer_viewport +
        info->clip_distances > 4 + AGX_APPLE9_MAX_VARYING_COMPONENTS)
       return fail(reason, "native mesh varyings and rasterizer outputs exceed the UVS");

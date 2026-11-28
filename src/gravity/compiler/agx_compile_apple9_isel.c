@@ -2470,6 +2470,11 @@ apple9_lower_dag_scalar(struct apple9_dag_lower *lower, nir_scalar scalar)
                        (nir_def_as_intrinsic(scalar.def)->intrinsic ==
                            nir_intrinsic_load_mesh_primitive_handle_apple9_agx
                            ? 1u : 0u);
+         if (cf > AGX_APPLE9_MAX_VARYING_COMPONENTS) {
+            lower->reason =
+               "Apple9 mesh primitive link coefficient exceeds VIR_ITER_FLAT limit";
+            return AGX_APPLE9_VREG_INVALID;
+         }
          value = a9_iter_flat(&lower->program, cf);
       } else if (nir_def_instr_type(scalar.def) == nir_instr_type_intrinsic &&
           (nir_def_as_intrinsic(scalar.def)->intrinsic ==
