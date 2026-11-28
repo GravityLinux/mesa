@@ -10,6 +10,7 @@ gravity_libcl_shader_files = files(
   'query.cl',
   'tessellation.cl',
   'tessellator.cl',
+  'tess_fused.cl',
   'texture.cl',
 )
 
