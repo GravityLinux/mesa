@@ -48,7 +48,8 @@ def caller_mask(rows, entry_lanes):
             write = [value] * 16
         elif op == 'GET_SR':
             dst = int(r['dst'][1:])
-            assert b == bytes([((dst & 15) << 4) | 4, 0xa7, 0x10 | ((dst >> 4) << 6), 6])
+            assert b[:3] == bytes([((dst & 15) << 4) | 4, 0xa7, 0x10 | ((dst >> 4) << 6)])
+            assert len(b) == 4 and (b[3] & 0x1f) == 6 and (b[3] >> 5) < 6
             write = [0xdead0000 | lane for lane in range(16)]
         elif op == 'ZERO_HI16':
             dst = int(r['dst'][1:])
@@ -154,7 +155,8 @@ def callee_publication(rows, lanes=32, grid=(1, 1, 1)):
                 value = r['imm']
             elif op == 'GET_SR':
                 dst = int(r['dst'][1:])
-                assert b == bytes([((dst & 15) << 4) | 4, 0xa7, 0x10 | ((dst >> 4) << 6), 6])
+                assert b[:3] == bytes([((dst & 15) << 4) | 4, 0xa7, 0x10 | ((dst >> 4) << 6)])
+                assert len(b) == 4 and (b[3] & 0x1f) == 6 and (b[3] >> 5) < 6
                 value = 0xdead0000 | lane
             elif op == 'ZERO_HI16':
                 dst = int(r['dst'][1:])

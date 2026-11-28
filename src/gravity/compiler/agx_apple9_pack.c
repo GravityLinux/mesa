@@ -2133,7 +2133,7 @@ agx_apple9_pack_vir_instruction(const struct agx_apple9_vir_instr *instruction,
             instruction->producer_scoreboard_slot == info->fixed_producer_slot;
       } else {
          valid_prod_slot =
-            agx_apple9_vir_is_scalar_pub(instruction) ||
+            a9_dst_is_pub(instruction->dst) ||
             instruction->op == AGX_APPLE9_VIR_DEVICE_LOAD ||
             instruction->op == AGX_APPLE9_VIR_PRIVATE_LOAD ||
             instruction->op == AGX_APPLE9_VIR_SHARED_LOAD ||
@@ -2144,6 +2144,7 @@ agx_apple9_pack_vir_instruction(const struct agx_apple9_vir_instr *instruction,
             instruction->op == AGX_APPLE9_VIR_SPILL_LOAD ||
             instruction->op == AGX_APPLE9_VIR_SPILL_STORE ||
             instruction->op == AGX_APPLE9_VIR_IMAGE_STORE ||
+            instruction->op == AGX_APPLE9_VIR_BLOCK_IMAGE_STORE ||
             instruction->op == AGX_APPLE9_VIR_GET_SR ||
             instruction->op == AGX_APPLE9_VIR_DEVICE_ATOMIC ||
             instruction->op == AGX_APPLE9_VIR_DEVICE_ATOMIC_RESULT;

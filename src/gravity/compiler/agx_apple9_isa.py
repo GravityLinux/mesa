@@ -291,7 +291,7 @@ VIR_OPCODES: tuple[VirOpcode, ...] = (
     vir("PUBLICATION_TUPLE", K_CUSTOM),
     vir("TEXTURE_SAMPLE", K_CUSTOM),
     vir("IMAGE_STORE", K_CUSTOM, props=P_NO_DEST),
-    vir("BLOCK_IMAGE_STORE", K_CUSTOM, fslot=1, props=P_NO_DEST),
+    vir("BLOCK_IMAGE_STORE", K_CUSTOM, props=P_NO_DEST),
 
     # Bit-unary family.
     vir("BIT_COUNT", K_FAMILY, fam=FAM_BIT_UNARY, dep=DEP_MASK_12_17, arity=1,
@@ -476,8 +476,8 @@ VIR_OPCODES: tuple[VirOpcode, ...] = (
     vir("ITER", K_CUSTOM),
     vir("ITER_FLAT", K_FIXED, arity=0),
     vir("VARY_STORE", K_FIXED, dep=DEP_MASK_12_17, arity=1, props=P_NO_DEST),
-    vir("COVERAGE", K_FIXED, dep=DEP_MASK_12_17, arity=1, props=(P_NO_DEST, P_PRIOR)),
-    vir("DEPTH_STORE", K_FIXED, arity=2, props=(P_NO_DEST, P_PRIOR)),
+    vir("COVERAGE", K_FIXED, dep=DEP_MASK_12_17, arity=1, props=P_NO_DEST),
+    vir("DEPTH_STORE", K_FIXED, arity=2, props=P_NO_DEST),
     vir("TILE_ACCESS", K_FIXED, arity=0,
         exempt=(EXEMPT_PUB, EXEMPT_MEM, EXEMPT_TEX), props=(P_NO_DEST, P_PRIOR)),
     vir("TILE_LOAD", K_CUSTOM),
@@ -1597,7 +1597,7 @@ VIR_PACK_RULES: tuple[VirPackRule, ...] = (
                       "(I->immediate & ~0xfcu) == 0x200 || I->immediate == 1) && "
                       "(I->scoreboard_slot == AGX_APPLE9_SCOREBOARD_SLOT_NONE || "
                       "(I->u.fence.block_store && I->immediate == 0x300 && "
-                      "I->scoreboard_slot == AGX_APPLE9_SCOREBOARD_SLOT_1))"),
+                      "I->scoreboard_slot <= AGX_APPLE9_SCOREBOARD_SLOT_6))"),
     VirPackRule("TILE_LOAD", 12, {0: 0x67, 1: 0x0E, 2: 0x54, 6: 0x01, 7: 0x4E},
                 (_fb(BF_DST_LIN, "dst"), _fb(41, 6, "I->immediate"), _fb(63, 3, "slot0")), nr_srcs=0, imm_max=63, prod_slot=True),
     VirPackRule("TILE_LOAD", 12, {0: 0x67, 1: 0x16, 2: 0x54, 7: 0x4E, 11: 0x10},
@@ -1714,15 +1714,19 @@ VIR_PACK_RULES: tuple[VirPackRule, ...] = (
                 guard=f"!I->u.tex.texture_uniform_bindless && agx_apple9_image_store_pub_count(I) == 4u && {_IMG_COMMON_GUARD}"),
     VirPackRule("BLOCK_IMAGE_STORE", 12,
                 {0: 0x57, 1: 0x10, 2: 0x54, 7: 0x80, 10: 0x01},
-                (_fb(25, 8, "s0"), _fb(44, 8, "I->u.tex.texture_index"), _fb(64, 12, _BLK_MODE), _fb(76, 4, "I->immediate")), nr_srcs=3, pub_srcs=3,
+                (_fb(25, 8, "s0"), _fb(44, 8, "I->u.tex.texture_index"),
+                 _fb(60, 3, "slot0 < 4u ? slot0 : slot0 + 1u"),
+                 _fb(64, 12, _BLK_MODE), _fb(76, 4, "I->immediate")), nr_srcs=3, pub_srcs=3,
                 src_max=(253, "AGX_APPLE9_PUBLICATION_COUNT", "AGX_APPLE9_PUBLICATION_COUNT"), src_contig=((0, 3),),
-                src_align=((0, 3),), imm_max=15,
+                src_align=((0, 3),), imm_max=15, prod_slot=True,
                 guard="I->u.tex.dimension == 0 && !I->u.tex.multisampled"),
     VirPackRule("BLOCK_IMAGE_STORE", 12,
                 {0: 0x57, 1: 0x10, 2: 0x54, 7: 0x80, 10: 0x01},
-                (_fb(25, 8, "s0"), _fb(44, 8, "I->u.tex.texture_index"), _fb(64, 12, _BLK_MODE), _fb(76, 4, "I->immediate")), nr_srcs=4, pub_srcs=4,
+                (_fb(25, 8, "s0"), _fb(44, 8, "I->u.tex.texture_index"),
+                 _fb(60, 3, "slot0 < 4u ? slot0 : slot0 + 1u"),
+                 _fb(64, 12, _BLK_MODE), _fb(76, 4, "I->immediate")), nr_srcs=4, pub_srcs=4,
                 src_max=(253, "AGX_APPLE9_PUBLICATION_COUNT", "AGX_APPLE9_PUBLICATION_COUNT", "AGX_APPLE9_PUBLICATION_COUNT"),
-                src_contig=((0, 4),), src_align=((0, 3),), imm_max=15,
+                src_contig=((0, 4),), src_align=((0, 3),), imm_max=15, prod_slot=True,
                 guard="(I->u.tex.dimension == 0 || I->u.tex.dimension == 2) && "
                       "(I->u.tex.dimension == 2 || I->u.tex.multisampled) && "
                       "!(I->u.tex.multisampled && I->u.tex.sample_zero)"),
@@ -1796,40 +1800,26 @@ VIR_PACK_RULES: tuple[VirPackRule, ...] = (
     VirPackRule("IMM", 8, {0: 0x0C, 1: 0x80, 2: 0x02},
                 (_fb(_sbf("dst", (4, 4), (22, 2), (19, 1)), "dst"),
                  _fb(_sbf("val", (8, 7), (33, 4), (42, 2), (48, 8), (56, 4), (25, 7)), "I->immediate"))),
-    VirPackRule("GET_SR", 4, {0: 0x0C, 2: 0x10, 3: 0x06},
-                (_fb(BF_DST_SCAT_LO, "dst"), _fb(8, 8, "I->immediate & 0xffu")), dest_max=64,
-                guard="I->u.sr.kind == AGX_APPLE9_GET_SR_FIXED_SLOT1 && "
-                      "(I->immediate == 0x10c2u || I->immediate == 0x10ddu || I->immediate == 0x10d8u) && "
-                      "I->producer_scoreboard_slot == AGX_APPLE9_SCOREBOARD_SLOT_1"),
-    VirPackRule("GET_SR", 8, {0: 0x0C, 2: 0x11, 3: 0x06},
-                (_fb(BF_DST_SCAT60, "dst"), _fb(8, 8, "I->immediate & 0xffu")),
-                guard="I->u.sr.kind == AGX_APPLE9_GET_SR_FIXED_SLOT1 && "
-                      "(I->immediate == 0x10c2u || I->immediate == 0x10ddu || I->immediate == 0x10d8u) && "
-                      "I->producer_scoreboard_slot == AGX_APPLE9_SCOREBOARD_SLOT_1"),
     VirPackRule("GET_SR", 4, {0: 0x04, 2: 0x10, 3: 0x06},
-                (_fb(BF_DST_SCAT_LO, "dst"), _fb(8, 8, "I->immediate & 0xffu")), dest_max=64,
-                guard="I->u.sr.kind == AGX_APPLE9_GET_SR_16 && "
-                      "I->producer_scoreboard_slot == AGX_APPLE9_SCOREBOARD_SLOT_NONE"),
+                (_fb(BF_DST_SCAT_LO, "dst"), _fb(8, 8, "I->immediate & 0xffu"),
+                 _fb(BF_SLOT0_29, "slot0")), dest_max=64, prod_slot=True,
+                guard="I->u.sr.is_16bit && !I->u.sr.zext16 && I->immediate <= 0xffu"),
     VirPackRule("GET_SR", 8, {0: 0x04, 2: 0x11, 3: 0x06},
-                (_fb(BF_DST_SCAT60, "dst"), _fb(8, 8, "I->immediate & 0xffu")),
-                guard="I->u.sr.kind == AGX_APPLE9_GET_SR_16 && "
-                      "I->producer_scoreboard_slot == AGX_APPLE9_SCOREBOARD_SLOT_NONE"),
+                (_fb(BF_DST_SCAT60, "dst"), _fb(8, 8, "I->immediate & 0xffu"),
+                 _fb(BF_SLOT0_29, "slot0")), prod_slot=True,
+                guard="I->u.sr.is_16bit && !I->u.sr.zext16 && I->immediate <= 0xffu"),
     VirPackRule("GET_SR", 4, {0: 0x0C, 3: 0x06},
                 (_fb(BF_DST_SCAT_LO, "dst"), _fb(8, 8, "I->immediate & 0xffu"),
                  _fb(16, 6, "(I->immediate >> 8) & 0x3fu"),
-                 _fb(BF_SLOT0_29, "I->producer_scoreboard_slot ? I->producer_scoreboard_slot - 1u : 0u")), dest_max=64,
-                guard="(I->u.sr.kind == AGX_APPLE9_GET_SR_SYNC || "
-                      "I->u.sr.kind == AGX_APPLE9_GET_SR_ASYNC) && "
-                      "!((I->immediate >> 8) & 0xc0u) && "
-                      "I->producer_scoreboard_slot <= AGX_APPLE9_SCOREBOARD_SLOT_6"),
+                 _fb(BF_SLOT0_29, "slot0")), dest_max=64, prod_slot=True,
+                guard="!I->u.sr.is_16bit && !I->u.sr.zext16 && "
+                      "!((I->immediate >> 8) & 0xc0u)"),
     VirPackRule("GET_SR", 8, {0: 0x0C, 2: 0x01, 3: 0x06},
                 (_fb(BF_DST_SCAT60, "dst"), _fb(8, 8, "I->immediate & 0xffu"),
                  _fb(17, 5, "(I->immediate >> 9) & 0x1fu"),
-                 _fb(BF_SLOT0_29, "I->producer_scoreboard_slot ? I->producer_scoreboard_slot - 1u : 0u")),
-                guard="(I->u.sr.kind == AGX_APPLE9_GET_SR_SYNC || "
-                      "I->u.sr.kind == AGX_APPLE9_GET_SR_ASYNC) && "
-                      "!((I->immediate >> 8) & 0xc1u) && "
-                      "I->producer_scoreboard_slot <= AGX_APPLE9_SCOREBOARD_SLOT_6"),
+                 _fb(BF_SLOT0_29, "slot0")), prod_slot=True,
+                guard="!I->u.sr.is_16bit && !I->u.sr.zext16 && "
+                      "!((I->immediate >> 8) & 0xc1u)"),
     VirPackRule("IOR_UNIFORM", 4, {0: 0x0B, 2: 0x01, 3: 0x08},
                 (_fb(BF_DST_SCAT_LO, "dst"),
                  _fb(_sbf("uni", (9, 6), (19, 1), (28, 1)), "I->immediate")), nr_srcs=0, dest_max=64,
@@ -1989,20 +1979,21 @@ VIR_PACK_RULES: tuple[VirPackRule, ...] = (
                 (_fb(BF_DST_SCAT_LO, "dst"), _fb(_sbf("src", (9, 6), (28, 1)), "s0"),
                  _fb(15, 1, "live0"), _fb(19, 1, "!live0")),
                 dest_pub=True, dest_max=64,
-                guard="!(I->immediate & ~(AGX_APPLE9_PUB_MOV_MODE_MASK | AGX_APPLE9_PUB_MOV_SLOT1_HAZARD)) && "
-                      "(I->immediate & AGX_APPLE9_PUB_MOV_MODE_MASK) == AGX_APPLE9_PUB_MOV_NORMAL && "
+                guard="!(I->immediate & ~AGX_APPLE9_PUB_MOV_MODE_MASK) && "
+                      "I->immediate == AGX_APPLE9_PUB_MOV_NORMAL && "
                       "agx_apple9_vir_dest_components(I) == 1 && "
-                      "I->producer_scoreboard_slot == AGX_APPLE9_SCOREBOARD_SLOT_NONE"),
+                      "I->producer_scoreboard_slot <= AGX_APPLE9_SCOREBOARD_SLOT_1"),
     VirPackRule("PUB_MOV", 10, {0: 0x0B, 1: 0x01, 2: 0x27, 4: 0x42},
                 (_fb(_sbf("dst", (4, 4), (22, 2), (44, 1), (50, 1)), "dst"),
                  _fb(_sbf("src", (9, 6), (40, 1)), "s0"),
                  _fb(15, 1, "live0"), _fb(19, 1, "!live0"),
-                 _fb(68, 1, "(I->immediate & AGX_APPLE9_PUB_MOV_MODE_MASK) == AGX_APPLE9_PUB_MOV_PAIR_LANE_MAJOR")),
+                 _fb(58, 3, "I->producer_scoreboard_slot ? I->producer_scoreboard_slot - 1u : 0u"),
+                 _fb(68, 1, "I->immediate == AGX_APPLE9_PUB_MOV_PAIR_LANE_MAJOR")),
                 dest_pub=True, dest_max="AGX_APPLE9_PUBLICATION_COUNT",
-                guard="!(I->immediate & ~(AGX_APPLE9_PUB_MOV_MODE_MASK | AGX_APPLE9_PUB_MOV_SLOT1_HAZARD)) && "
-                      "(I->immediate & AGX_APPLE9_PUB_MOV_MODE_MASK) <= AGX_APPLE9_PUB_MOV_PAIR_SPLIT && "
-                      "I->producer_scoreboard_slot == AGX_APPLE9_SCOREBOARD_SLOT_NONE && "
-                      "((I->immediate & AGX_APPLE9_PUB_MOV_MODE_MASK) == AGX_APPLE9_PUB_MOV_PAIR_SPLIT "
+                guard="!(I->immediate & ~AGX_APPLE9_PUB_MOV_MODE_MASK) && "
+                      "I->immediate <= AGX_APPLE9_PUB_MOV_PAIR_SPLIT && "
+                      "I->producer_scoreboard_slot <= AGX_APPLE9_SCOREBOARD_SLOT_6 && "
+                      "(I->immediate == AGX_APPLE9_PUB_MOV_PAIR_SPLIT "
                       "? (agx_apple9_vir_dest_components(I) == 2 && I->dst.value <= AGX_APPLE9_PUBLICATION_COUNT - 2 && !(I->dst.value & 1u)) "
                       ": agx_apple9_vir_dest_components(I) == 1)"),
     VirPackRule("FADD_IMM", 6, {0: 0x09, 2: 0x24, 3: 0x01, 4: 0x80}, _F2_IMM_FIELDS,

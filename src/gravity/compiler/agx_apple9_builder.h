@@ -260,7 +260,6 @@ a9_get_sr_async(struct agx_apple9_vir_program *p, uint8_t selector,
                   ((uint32_t)datapath << 8) | selector);
    if (!ins)
       return AGX_APPLE9_VREG_INVALID;
-   ins->u.sr.kind = AGX_APPLE9_GET_SR_ASYNC;
    ins->producer_scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_AUTO;
    return ins->dst.value;
 }

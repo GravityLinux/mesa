@@ -806,15 +806,6 @@ validate_encoding_constraints(const struct agx_apple9_vir_program *program,
             return false;
          }
       } else {
-         struct apple9_ra_operand_group dg = apple9_ra_dest_group(ins);
-         unsigned max_gpr = dg.max_gpr;
-
-         if (dloc.value > max_gpr) {
-            set_err(err, block_idx, pos,
-                    "encoding %s dest v%u assigned r%u outside allowed r0..r%u",
-                    info->name, ins->dst.value, dloc.value, max_gpr);
-            return false;
-         }
          if (dloc.value + comps > AGX_APPLE9_GPR_COUNT) {
             set_err(err, block_idx, pos,
                     "encoding %s dest tuple v%u (width %u) at r%u overflows GPR bank",
@@ -871,14 +862,6 @@ validate_encoding_constraints(const struct agx_apple9_vir_program *program,
          continue;
       }
 
-      unsigned max_gpr = sg.max_gpr;
-
-      if (sloc.value > max_gpr) {
-         set_err(err, block_idx, pos,
-                 "encoding %s src[%u] v%u assigned r%u outside allowed r0..r%u",
-                 info->name, s, src.value, sloc.value, max_gpr);
-         return false;
-      }
       if (sloc.value + width > AGX_APPLE9_GPR_COUNT) {
          set_err(err, block_idx, pos,
                  "encoding %s src[%u] tuple (width %u) at r%u overflows GPR bank",

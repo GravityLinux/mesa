@@ -1094,11 +1094,11 @@ TEST_F(Apple9RaPcopyTest, ValidatePostRaCatchesEncodingRangeViolations)
    apple9_ra_validate_error err = {};
    ASSERT_TRUE(apple9_ra_validate_post_ra(&p, &assign, &err)) << err.message;
 
-   /* 1. r0..r63 violation: r64 on 4B GET_SR */
+   /* 1. Unified async GET_SR reaches r64..r95 and rejects r96. */
    gpr[v_sr] = 64;
+   EXPECT_TRUE(apple9_ra_validate_post_ra(&p, &assign, &err)) << err.message;
+   gpr[v_sr] = 96;
    EXPECT_FALSE(apple9_ra_validate_post_ra(&p, &assign, &err));
-   EXPECT_NE(std::string(err.message).find("outside allowed"), std::string::npos)
-      << err.message;
    gpr[v_sr] = 10;
 
    /* 2. MOV_IMM32 reaches r64..r95 and rejects r96 */

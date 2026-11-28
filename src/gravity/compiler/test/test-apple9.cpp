@@ -1755,7 +1755,9 @@ TEST(Apple9Packer, NarrowSystemValuesUseNativeZeroExtendPair)
    };
    agx_apple9_vir_instr sr = {};
    sr.op = AGX_APPLE9_VIR_GET_SR;
-   sr.u.sr.kind = AGX_APPLE9_GET_SR_ZEXT16;
+   sr.u.sr.is_16bit = true;
+   sr.u.sr.zext16 = true;
+   sr.producer_scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_1;
    sr.dst = a9_dst_gpr(1, 1);
    sr.immediate = 0xa4;
    uint8_t bytes[32];
@@ -8002,7 +8004,7 @@ TEST(Apple9Compiler, SystemRegisterAndDerivedLoadIndicesShareTheSsaPath)
    for (unsigned i = 0; i + 14 <= compiled.info.binary_size; ++i) {
       const uint8_t *bytes = (const uint8_t *)compiled.binary + i;
       saw_local_index |= (bytes[0] & 0xf) == 0x4 && bytes[1] == 0xa7 &&
-                         bytes[2] == 0x10 && bytes[3] == 0x06 &&
+                         bytes[2] == 0x10 && (bytes[3] & 0x1f) == 0x06 &&
                          bytes[4] == ((bytes[0] & 0xf0) | 0x03);
       scalar_loads += bytes[0] == 0x67 && (bytes[8] & 0xf) == 1 &&
                       bytes[10] == 0 && bytes[11] == 0x40 &&
@@ -8133,7 +8135,7 @@ TEST(Apple9Compiler, VertexExportsStayDistinctThroughCompletion)
    bool vertex_id = false;
    for (unsigned i = 0; i + 4 <= compiled.info.binary_size; ++i) {
       if ((code[i] & 15) == 12 && code[i + 1] == 0xdd && code[i + 2] == 0x10) {
-         vertex_id |= code[i + 3] == 0x06;
+         vertex_id |= (code[i + 3] & 0x1f) == 0x06;
       }
    }
    for (unsigned i = 0; i + 8 <= compiled.info.binary_size; ++i) {
@@ -11369,7 +11371,7 @@ TEST(Apple9Compiler, DepthWritesInitializeCoverageWithoutDiscard)
    unsigned coverage_reads = 0;
    for (unsigned i = 0; i + 4 <= compiled.info.binary_size; ++i)
       coverage_reads += (code[i] & 0xf) == 0xc && code[i+1] == 0xc2 &&
-                        code[i+2] == 0x10 && code[i+3] == 0x06;
+                        code[i+2] == 0x10 && (code[i+3] & 0x1f) == 0x06;
    EXPECT_EQ(coverage_reads, 1u);
    free(compiled.binary);
    ralloc_free(b.shader);
@@ -12865,11 +12867,22 @@ TEST(Apple9Compiler, BlockExportCompilesDynamicCoordinatesAndSparseImages)
       for (unsigned i = 0; i + 18 <= compiled.info.binary_size; ++i) {
          if (code[i] == 0x57 && code[i+8] == (multisampled || array ? 0x28 : 0xa8) &&
              code[i+9] == (multisampled ? (array ? 0x70 : 0x72) : 0x75)) {
+            static const uint8_t blk_b7[6] = {0x80, 0x90, 0xa0, 0xb0, 0xd0, 0xe0};
+            unsigned blk_slot = 0;
+            for (unsigned s = 0; s < 6; ++s) {
+               if (code[i + 7] == blk_b7[s]) {
+                  blk_slot = s + 1;
+                  break;
+               }
+            }
+            EXPECT_NE(blk_slot, 0u);
             EXPECT_EQ(code[i+3] & 7, 0);
             EXPECT_LE(code[i+3], 24);
             EXPECT_EQ(code[i+5], exports << 4);
             EXPECT_EQ(code[i+12], 7);
-            EXPECT_EQ(code[i+13], 0x12);
+            unsigned fence_mask = ((code[i+13] >> 4) & 0xfu) |
+                                  ((code[i+14] & 0x3u) << 4);
+            EXPECT_EQ(fence_mask, 1u << (blk_slot - 1));
             ++exports;
          }
       }
@@ -12890,6 +12903,7 @@ TEST(Apple9Encoding, BlockExportUsesAllocatedTupleAndImageSlot)
    store.srcs[2] = a9_pub(10);
    store.u.tex.texture_index = 9;
    store.immediate = 1;
+   store.producer_scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_1;
    agx_apple9_packed_instruction packed = {};
    const char *reason = nullptr;
    ASSERT_TRUE(agx_apple9_pack_vir_instruction(&store, &packed, &reason));
@@ -13259,12 +13273,10 @@ TEST(Apple9Packer, AcquireFencePacksLikeTheDeviceFence)
 }
 
 /* A barrier still waits for producers outside the memory class: here an
- * asynchronous system-value read. */
-TEST_F(Apple9Completion, BarriersRetireFixedProducers)
+ * asynchronous flat-interpolation load (COMPLETION_OTHER). */
+TEST_F(Apple9Completion, BarriersRetireNonMemoryProducers)
 {
-   auto value = agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_GET_SR, nullptr, 0, 0x10dd);
-   agx_apple9_block_last_instr(p.current_block)->u.sr.kind =
-      AGX_APPLE9_GET_SR_FIXED_SLOT1;
+   auto value = a9_iter_flat(&p, 0);
    ASSERT_TRUE(agx_apple9_vir_emit_side_effect(&p, AGX_APPLE9_VIR_WORKGROUP_BARRIER, nullptr, 0, 0));
    output(value, 0);
    const char *reason = nullptr;
@@ -13527,13 +13539,9 @@ TEST_F(Apple9Completion, AsyncSystemReadsAvoidSlotConflictsAndFoldRealUses)
    auto a = load(zero, 0);
    auto occupied = load(zero, 1);
    auto id = agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_GET_SR, nullptr, 0, 0x10dd);
-   agx_apple9_block_last_instr(p.current_block)->u.sr.kind =
-      AGX_APPLE9_GET_SR_FIXED_SLOT1;
    uint32_t src[] = {id, zero};
    auto first = agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_IXOR, src, 2, 0);
    auto coverage = agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_GET_SR, nullptr, 0, 0x10c2);
-   agx_apple9_block_last_instr(p.current_block)->u.sr.kind =
-      AGX_APPLE9_GET_SR_FIXED_SLOT1;
    src[0] = coverage;
    auto second = agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_IXOR, src, 2, 0);
    output(first, 0);
@@ -13543,10 +13551,13 @@ TEST_F(Apple9Completion, AsyncSystemReadsAvoidSlotConflictsAndFoldRealUses)
    const char *reason = nullptr;
    ASSERT_TRUE(agx_apple9_allocate_shared(&p, &reason)) << reason;
    unsigned reads = 0, consumers = 0;
+   unsigned last_sr_slot = 0;
    for (unsigned i = 0; i < p.instruction_count; ++i) {
       const auto *ins = a9_test_instr(&p, i);
       if (ins->op == AGX_APPLE9_VIR_GET_SR) {
-         EXPECT_EQ(ins->producer_scoreboard_slot, AGX_APPLE9_SCOREBOARD_SLOT_1);
+         EXPECT_GE(ins->producer_scoreboard_slot, AGX_APPLE9_SCOREBOARD_SLOT_1);
+         EXPECT_LE(ins->producer_scoreboard_slot, AGX_APPLE9_SCOREBOARD_SLOT_6);
+         last_sr_slot = ins->producer_scoreboard_slot;
          agx_apple9_packed_instruction packed = {};
          ASSERT_TRUE(agx_apple9_pack_vir_instruction(ins, &packed, &reason)) << reason;
          EXPECT_EQ(packed.length, 4u);
@@ -13556,13 +13567,9 @@ TEST_F(Apple9Completion, AsyncSystemReadsAvoidSlotConflictsAndFoldRealUses)
             &unassigned, &packed, &reason));
          ++reads;
       }
-      /* The loads leave slot 1 to the fixed system-value reads that follow
-       * them, so neither read has to retire a load first. */
-      if (ins->op == AGX_APPLE9_VIR_DEVICE_LOAD)
-         EXPECT_NE(ins->producer_scoreboard_slot, AGX_APPLE9_SCOREBOARD_SLOT_1);
       EXPECT_NE(ins->op, AGX_APPLE9_VIR_WAIT);
       if (ins->op == AGX_APPLE9_VIR_IXOR) {
-         EXPECT_EQ(ins->scoreboard_slot, AGX_APPLE9_SCOREBOARD_SLOT_1);
+         EXPECT_EQ(ins->scoreboard_slot, last_sr_slot);
          ++consumers;
       }
    }
@@ -13882,7 +13889,8 @@ TEST_F(Apple9Completion, BlockImageStoresConsumeTheirCoordinatePublications)
          }
          ++stores;
       } else if (ins->op == AGX_APPLE9_VIR_TILE_FENCE && ins->immediate == 0x300) {
-         EXPECT_EQ(ins->scoreboard_slot, AGX_APPLE9_SCOREBOARD_SLOT_1);
+         EXPECT_GE(ins->scoreboard_slot, AGX_APPLE9_SCOREBOARD_SLOT_1);
+         EXPECT_LE(ins->scoreboard_slot, AGX_APPLE9_SCOREBOARD_SLOT_6);
          ++fences;
       }
    }
@@ -14480,7 +14488,9 @@ TEST(Apple9Packer, SystemRegisterAndZeroExtensionShareDestinationBits)
       EXPECT_EQ(read.bytes[3], 6);
       agx_apple9_vir_instr sr = {};
       sr.op = AGX_APPLE9_VIR_GET_SR;
-      sr.u.sr.kind = AGX_APPLE9_GET_SR_ZEXT16;
+      sr.u.sr.is_16bit = true;
+      sr.u.sr.zext16 = true;
+      sr.producer_scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_1;
       sr.dst = a9_dst_gpr(dst, 1);
       sr.immediate = 0xa4;
       uint8_t pair[16];
@@ -14499,7 +14509,9 @@ TEST(Apple9Packer, SystemRegisterAndZeroExtensionShareDestinationBits)
    EXPECT_FALSE(agx_apple9_pack_get_sr(0, 0xa0, 0x50, &invalid));
    agx_apple9_vir_instr sr = {};
    sr.op = AGX_APPLE9_VIR_GET_SR;
-   sr.u.sr.kind = AGX_APPLE9_GET_SR_ZEXT16;
+   sr.u.sr.is_16bit = true;
+   sr.u.sr.zext16 = true;
+   sr.producer_scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_1;
    sr.dst = a9_dst_gpr(64, 1);
    sr.immediate = 0xa4;
    uint8_t pair[16];
@@ -17922,8 +17934,8 @@ TEST(Apple9Compiler, Native16BitAndFragmentFencedImageStoreEndToEnd)
       {true,  true,  nir_type_uint32,  0x1a, 0x89},
    };
 
-   const uint8_t fs_fence[] = {0x07, 0x24, 0x64, 0x50, 0x06, 0x00};
-   const uint8_t cs_fence[] = {0x07, 0x24, 0x54, 0x50, 0x06, 0x00};
+   const uint8_t fs_fence[] = {0x07, 0x04, 0x66, 0x50, 0x06, 0x00};
+   const uint8_t cs_fence[] = {0x07, 0x04, 0x56, 0x50, 0x06, 0x00};
    const uint8_t tex_inv[]  = {0x07, 0x04, 0x54, 0xd0, 0x06, 0x00};
    const uint8_t tile_600[] = {0x87, 0x02, 0x54, 0x00, 0x06, 0x00};
 
@@ -23501,6 +23513,7 @@ TEST(Apple9IsaUncap, WaveR2Commit1TextureImageBlockTilePubUncaps)
       bis.srcs[0] = a9_pub(252); bis.srcs[1] = a9_pub(253); bis.srcs[2] = a9_pub(254);
       bis.u.tex.texture_index = 20;
       bis.immediate = 7;
+      bis.producer_scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_1;
       ASSERT_TRUE(agx_apple9_pack_vir_instruction(&bis, &packed, &reason))
          << (reason ?: "");
       ASSERT_EQ(packed.length, 12u);
@@ -23937,7 +23950,7 @@ TEST(Apple9Packer, WaveR3aFenceParamExportAndGuards)
       EXPECT_FALSE(agx_apple9_pack_vir_instruction(&f, &packed, &reason));
       f.u.fence.block_store = true;
       f.scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_6;
-      EXPECT_FALSE(agx_apple9_pack_vir_instruction(&f, &packed, &reason));
+      EXPECT_TRUE(agx_apple9_pack_vir_instruction(&f, &packed, &reason));
       f.scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_1;
       EXPECT_TRUE(agx_apple9_pack_vir_instruction(&f, &packed, &reason));
    }
@@ -24092,12 +24105,15 @@ TEST(Apple9Packer, WaveR3aFenceParamExportAndGuards)
       ASSERT_TRUE(agx_apple9_validate_vir_allocation(&p, &reason)) << (reason ?: "");
       agx_apple9_foreach_instr_global(&p, _b, ins) {
          if (ins->op == AGX_APPLE9_VIR_BLOCK_IMAGE_STORE)
-            ins->producer_scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_NONE;
+            ins->producer_scoreboard_slot =
+               ins->producer_scoreboard_slot == AGX_APPLE9_SCOREBOARD_SLOT_1
+                  ? AGX_APPLE9_SCOREBOARD_SLOT_2
+                  : AGX_APPLE9_SCOREBOARD_SLOT_1;
       }
       reason = nullptr;
       EXPECT_FALSE(agx_apple9_validate_vir_allocation(&p, &reason));
       EXPECT_STREQ(reason ? reason : "",
-                   "Apple9 tile fence wait requires a preceding block image store on slot 1");
+                   "Apple9 tile fence wait requires a preceding block image store on the waited slot");
       agx_apple9_vir_finish(&p);
       ralloc_free(b.shader);
    }
@@ -24188,7 +24204,6 @@ TEST(Apple9IsaUncap, WaveR2Commit2ScalarMoveSysAluMemUncaps)
       sr.dst = a9_dst_gpr(95, 1);
       sr.producer_scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_1;
 
-      sr.u.sr.kind = AGX_APPLE9_GET_SR_FIXED_SLOT1;
       sr.immediate = 0x10dd;
       ASSERT_TRUE(agx_apple9_pack_vir_instruction(&sr, &packed, &reason))
          << (reason ?: "");
@@ -24196,7 +24211,6 @@ TEST(Apple9IsaUncap, WaveR2Commit2ScalarMoveSysAluMemUncaps)
       ASSERT_EQ(packed.length, 8u);
       EXPECT_EQ(memcmp(packed.bytes, exp_draw, 8), 0);
 
-      sr.u.sr.kind = AGX_APPLE9_GET_SR_FIXED_SLOT1;
       sr.immediate = 0x10c2;
       ASSERT_TRUE(agx_apple9_pack_vir_instruction(&sr, &packed, &reason))
          << (reason ?: "");
@@ -24205,9 +24219,10 @@ TEST(Apple9IsaUncap, WaveR2Commit2ScalarMoveSysAluMemUncaps)
       EXPECT_EQ(memcmp(packed.bytes, exp_cov, 8), 0);
 
       sr.dst = a9_dst_gpr(80, 1);
-      sr.u.sr.kind = AGX_APPLE9_GET_SR_ZEXT16;
+      sr.u.sr.is_16bit = true;
+      sr.u.sr.zext16 = true;
       sr.immediate = 0x98;
-      sr.producer_scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_NONE;
+      sr.producer_scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_1;
       uint8_t zbytes[32];
       unsigned zlen = 0, zninstrs = 0;
       ASSERT_TRUE(a9_test_expand_and_pack(&sr, zbytes, sizeof(zbytes),

@@ -347,17 +347,16 @@ TEST(Apple9RaSpill, HardLowAndR63ConstraintsPreserved)
    verify_vir_ssa_and_classes(&p, &state);
    EXPECT_LE(apple9_ra_spill_calc_gpr_demand(&p, &state), 5u);
 
-   /* Entry input must still be VIR_ENTRY_REG r0, and all GET_SR_SYNC defs must
-    * retain their r0..r63 opcode register-class constraint. */
+   /* Entry input must still be VIR_ENTRY_REG r0, and all GET_SR defs must
+    * be preserved across spilling. */
    EXPECT_EQ(a9_test_instr(&p, 0)->op, AGX_APPLE9_VIR_ENTRY_REG);
    EXPECT_EQ(a9_test_instr(&p, 0)->immediate, 0u);
-   unsigned preserved_r63 = 0;
+   unsigned preserved_sr = 0;
    agx_apple9_foreach_instr_global(&p, _b, ins) {
-      if (ins->op == AGX_APPLE9_VIR_GET_SR &&
-          apple9_ra_dest_group(ins).max_gpr == 63u)
-         ++preserved_r63;
+      if (ins->op == AGX_APPLE9_VIR_GET_SR)
+         ++preserved_sr;
    }
-   EXPECT_GE(preserved_r63, 8u);
+   EXPECT_GE(preserved_sr, 8u);
 
    apple9_ra_spill_state_finish(&state);
    agx_apple9_vir_finish(&p);

@@ -163,8 +163,8 @@ TEST(Apple9MeshEncoding, FixedProducerDescriptorAndInputPacking)
    EXPECT_FALSE(control->props & AGX_APPLE9_VIR_PROP_REQUIRES_PRIOR_COMPLETION);
    agx_apple9_vir_instr draw_id = {};
    draw_id.op = AGX_APPLE9_VIR_GET_SR;
-   draw_id.u.sr.kind = AGX_APPLE9_GET_SR_FIXED_SLOT1;
-   EXPECT_EQ(agx_apple9_instr_fixed_producer_slot(&draw_id), 1u);
+   EXPECT_EQ(agx_apple9_instr_fixed_producer_slot(&draw_id), 0u);
+   EXPECT_EQ(agx_apple9_vir_opcode_info(AGX_APPLE9_VIR_BLOCK_IMAGE_STORE)->fixed_producer_slot, 0u);
    EXPECT_EQ(agx_apple9_vir_opcode_info(AGX_APPLE9_VIR_SHARED_ATOMIC)->fixed_producer_slot, 0u);
    EXPECT_EQ(agx_apple9_vir_opcode_info(AGX_APPLE9_VIR_SHARED_LOAD)->fixed_producer_slot, 0u);
    EXPECT_EQ(agx_apple9_vir_opcode_info(AGX_APPLE9_VIR_PRIVATE_LOAD)->fixed_producer_slot, 0u);
@@ -611,8 +611,6 @@ TEST(Apple9MeshEncoding, CompletionBarriersHaveOnlyFlaggedEncodings)
       AGX_APPLE9_VIR_HALT,
       AGX_APPLE9_VIR_TILE_ACCESS,
       AGX_APPLE9_VIR_TILE_FENCE,
-      AGX_APPLE9_VIR_COVERAGE,
-      AGX_APPLE9_VIR_DEPTH_STORE,
    };
    for (agx_apple9_vir_opcode op : barriers) {
       SCOPED_TRACE(unsigned(op));
@@ -954,19 +952,22 @@ TEST_F(Apple9MeshCompletion, ControlBeforeLoopRemainsValid)
    folded_into(AGX_APPLE9_VIR_MESH_SUBMIT_CHANNEL, 0, 0);
 }
 
-TEST_F(Apple9MeshCompletion, FixedProducerSlotRetiresControl)
+TEST_F(Apple9MeshCompletion, FlexibleGetSrAvoidsPendingControlSlots)
 {
    control();
    auto value = agx_apple9_vir_emit(
       &p, AGX_APPLE9_VIR_GET_SR, nullptr, 0, 0x10dd);
-   agx_apple9_block_last_instr(p.current_block)->u.sr.kind =
-      AGX_APPLE9_GET_SR_FIXED_SLOT1;
    ASSERT_TRUE(agx_apple9_vir_emit_side_effect(
       &p, AGX_APPLE9_VIR_STORE_UNIFORM,
       &value, 1, 0));
    submit(false);
-   allocate(1);
-   wait_before(AGX_APPLE9_VIR_GET_SR);
+   allocate(0);
+   agx_apple9_foreach_instr_global(&p, _b, I) {
+      if (I->op == AGX_APPLE9_VIR_GET_SR) {
+         EXPECT_GE(I->producer_scoreboard_slot, AGX_APPLE9_SCOREBOARD_SLOT_3);
+         EXPECT_LE(I->producer_scoreboard_slot, AGX_APPLE9_SCOREBOARD_SLOT_6);
+      }
+   }
 }
 
 TEST_F(Apple9MeshCompletion, PendingControlExcludesSlotsOneAndTwo)

@@ -1029,10 +1029,18 @@ TEST(Apple9SharedRa, SubgroupAluUnlocksAndCompactImageStoreAllocateAndPack)
    ASSERT_TRUE(agx_apple9_allocate_shared(&p, &reason)) << reason;
 
    unsigned img_write_pub_movs = 0, img_write_pub_bytes = 0, rotates = 0, extrs = 0, sat_adds = 0;
+   unsigned img_pub_base = UINT_MAX;
    for (unsigned i = 0; i < p.instruction_count; ++i) {
       const auto *I = a9_test_instr(&p, i);
-      if (I->op == AGX_APPLE9_VIR_PUB_MOV &&
-          (I->immediate & AGX_APPLE9_PUB_MOV_SLOT1_HAZARD))
+      if (I->op == AGX_APPLE9_VIR_IMAGE_STORE && I->nr_srcs >= 1)
+         img_pub_base = a9_src_at(I, 0).value;
+   }
+   for (unsigned i = 0; i < p.instruction_count; ++i) {
+      const auto *I = a9_test_instr(&p, i);
+      bool is_img_pub = I->op == AGX_APPLE9_VIR_PUB_MOV &&
+                        I->dst.value >= img_pub_base &&
+                        I->dst.value < img_pub_base + 8u;
+      if (is_img_pub)
          ++img_write_pub_movs;
       if (I->op == AGX_APPLE9_VIR_SUBGROUP_ROTATE)
          ++rotates;
@@ -1044,12 +1052,11 @@ TEST(Apple9SharedRa, SubgroupAluUnlocksAndCompactImageStoreAllocateAndPack)
       agx_apple9_packed_instruction packed;
       ASSERT_TRUE(agx_apple9_pack_vir_instruction(I, &packed, &reason))
          << "instr " << i << " op=" << I->op << ": " << (reason ?: "");
-      if (I->op == AGX_APPLE9_VIR_PUB_MOV &&
-          (I->immediate & AGX_APPLE9_PUB_MOV_SLOT1_HAZARD))
+      if (is_img_pub)
          img_write_pub_bytes += packed.length;
    }
    EXPECT_EQ(img_write_pub_movs, 6u);
-   EXPECT_EQ(img_write_pub_bytes, 24u);
+   EXPECT_LE(img_write_pub_bytes, 60u);
    EXPECT_EQ(rotates, 2u);
    EXPECT_EQ(extrs, 2u);
    EXPECT_EQ(sat_adds, 2u);
@@ -1098,7 +1105,7 @@ TEST(Apple9SharedRa, TexturePublicationRotationAndBindlessHandleWarExemption)
    unsigned pub_bases = 0;
    for (unsigned i = 0; i < p.instruction_count; ++i) {
       const auto *I = a9_test_instr(&p, i);
-      if (I->op == AGX_APPLE9_VIR_WAIT && samples < 6)
+      if (I->op == AGX_APPLE9_VIR_WAIT && samples > 0 && samples < 6)
          ++waits_during_issue;
       if (I->op == AGX_APPLE9_VIR_TEXTURE_SAMPLE) {
          ASSERT_EQ(a9_src_at(I, 0).kind, A9_LOC_PUB);

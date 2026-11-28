@@ -64,12 +64,11 @@ struct apple9_ra_sched_options {
 void apple9_ra_liveness_init(struct apple9_ra_liveness_info *info);
 void apple9_ra_liveness_finish(struct apple9_ra_liveness_info *info);
 
-/* Resolved register-bank and contiguity contract for a VIR operand group
+/* Resolved contiguity and reuse contract for a VIR operand group
  * (one destination tuple or one contiguous source group starting at
  * `source`). Shared across RA scheduling, assignment, and validation. */
 struct apple9_ra_operand_group {
    uint8_t width;      /* Contiguous 32-bit GPR count (1 for scalar). */
-   uint8_t max_gpr;    /* Inclusive maximum base 32-bit GPR (<= 96 - width). */
    bool clobber;       /* Hardware overwrites this source group at issue. */
    bool reuse_killed;  /* Destination may reuse a killed non-clobber source GPR. */
 };

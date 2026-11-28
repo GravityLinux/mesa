@@ -350,20 +350,16 @@ apple9_dag_system(struct apple9_dag_lower *lower,
       memset(lower->cache.system_vreg, 0xff, sizeof(lower->cache.system_vreg));
    }
    if (lower->cache.system_vreg[system.selector] == AGX_APPLE9_VREG_INVALID) {
-      if (system.selector == 0xdd || system.selector == 0xd8) {
+      if (system.zext16) {
          lower->cache.system_vreg[system.selector] = apple9_dag_emit(
-            lower, AGX_APPLE9_VIR_GET_SR, NULL, 0,
-            system.selector | (0x10u << 8));
-         if (lower->cache.system_vreg[system.selector] != AGX_APPLE9_VREG_INVALID)
-            agx_apple9_block_last_instr(lower->program.current_block)->u.sr.kind =
-               AGX_APPLE9_GET_SR_FIXED_SLOT1;
-      } else if (system.zext16) {
-         lower->cache.system_vreg[system.selector] = apple9_dag_emit(
-            lower, AGX_APPLE9_VIR_GET_SR, NULL, 0,
-            system.selector);
-         if (lower->cache.system_vreg[system.selector] != AGX_APPLE9_VREG_INVALID)
-            agx_apple9_block_last_instr(lower->program.current_block)->u.sr.kind =
-               AGX_APPLE9_GET_SR_ZEXT16;
+            lower, AGX_APPLE9_VIR_GET_SR, NULL, 0, system.selector);
+         if (lower->cache.system_vreg[system.selector] != AGX_APPLE9_VREG_INVALID) {
+            struct agx_apple9_vir_instr *sr =
+               agx_apple9_block_last_instr(lower->program.current_block);
+            sr->u.sr.is_16bit = true;
+            sr->u.sr.zext16 = true;
+            sr->producer_scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_AUTO;
+         }
       } else {
          /* Multi-slot async GET_SR reaches r0..r95 and auto-compacts to the
           * 4-byte form when allocated below r64. */
@@ -1246,10 +1242,7 @@ apple9_interpolation_position(struct apple9_dag_lower *lower,
       coverage = apple9_lower_dag_scalar(lower,
                                          nir_get_scalar(bary->src[0].ssa, 0));
    } else {
-      coverage = apple9_dag_emit(lower, AGX_APPLE9_VIR_GET_SR, NULL, 0, 0x10c2);
-      if (coverage != AGX_APPLE9_VREG_INVALID)
-         agx_apple9_block_last_instr(lower->program.current_block)->u.sr.kind =
-            AGX_APPLE9_GET_SR_FIXED_SLOT1;
+      coverage = a9_get_sr_async(&lower->program, 0xc2, 0x10);
    }
    return apple9_dag_emit(lower, AGX_APPLE9_VIR_INTERPOLATION_POSITION, &coverage, 1,
                           at_sample);
@@ -2540,10 +2533,7 @@ apple9_lower_dag_scalar(struct apple9_dag_lower *lower, nir_scalar scalar)
                    * helper invocations for uncovered samples. */
                   nir_def_as_intrinsic(scalar.def)->intrinsic ==
                      nir_intrinsic_load_sample_mask)) {
-         value = apple9_dag_emit(lower, AGX_APPLE9_VIR_GET_SR, NULL, 0, 0x10c2);
-         if (value != AGX_APPLE9_VREG_INVALID)
-            agx_apple9_block_last_instr(lower->program.current_block)->u.sr.kind =
-               AGX_APPLE9_GET_SR_FIXED_SLOT1;
+         value = a9_get_sr_async(&lower->program, 0xc2, 0x10);
       } else if (nir_def_instr_type(scalar.def) == nir_instr_type_intrinsic &&
                  nir_def_as_intrinsic(scalar.def)->intrinsic ==
                     nir_intrinsic_load_exported_agx) {
@@ -4391,7 +4381,7 @@ apple9_emit_block(struct apple9_dag_lower *lower, struct util_dynarray *stores,
                agx_apple9_block_last_instr(lower->program.current_block);
             atomic->u.mem.atomic_op = operation;
             atomic->u.mem.components = components;
-            atomic->producer_scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_1;
+            atomic->producer_scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_AUTO;
             lower->ssa_to_vreg[intr->def.index * APPLE9_SSA_COMPONENTS] = result;
             continue;
          }

@@ -3292,10 +3292,9 @@ TEST_F(Apple9RaAssignTest, AbiOutputFreshNonTailBlockCreatesSink)
 
 TEST_F(Apple9RaAssignTest, GetSrSyncLowBankConstraintAndRetry)
 {
-   /* GET_SR_SYNC requires dst in r0..r63. Pin 96 live values across a
-    * GET_SR_SYNC with scheduling barriers so the pressure scheduler cannot
-    * collapse the live set; verify agx_apple9_allocate_shared() spills and
-    * retries cleanly, placing GET_SR_SYNC in r0..r63 and packing cleanly. */
+   /* Unified async GET_SR reaches r0..r95 (auto-compacting 4B < r64 / 8B >= r64).
+    * Pin 96 live values across a GET_SR with scheduling barriers and verify
+    * agx_apple9_allocate_shared() spills and packs cleanly. */
    auto build_prog = [](agx_apple9_vir_program *prog, unsigned n_live) {
       auto *b0 = agx_apple9_block_create(prog);
       agx_apple9_block_begin(prog, b0);
@@ -3320,7 +3319,6 @@ TEST_F(Apple9RaAssignTest, GetSrSyncLowBankConstraintAndRetry)
       ASSERT_NE(sr_val, AGX_APPLE9_VREG_INVALID);
       auto *sr_ins = agx_apple9_last_instr(prog);
       ASSERT_NE(sr_ins, nullptr);
-      sr_ins->u.sr.kind = AGX_APPLE9_GET_SR_SYNC;
       ASSERT_TRUE(agx_apple9_vir_emit_side_effect(
          prog, AGX_APPLE9_VIR_WORKGROUP_BARRIER, nullptr, 0, 0));
 
@@ -3334,18 +3332,17 @@ TEST_F(Apple9RaAssignTest, GetSrSyncLowBankConstraintAndRetry)
       ASSERT_TRUE(agx_apple9_vir_emit_abi_return(prog));
    };
 
-   /* Part 1: 96 live values across GET_SR_SYNC through agx_apple9_allocate_shared(). */
+   /* Part 1: 96 live values across GET_SR through agx_apple9_allocate_shared(). */
    build_prog(&p, 96);
    const char *reason = nullptr;
    ASSERT_TRUE(agx_apple9_allocate_shared(&p, &reason)) << (reason ?: "");
 
    unsigned sr_count = 0;
    agx_apple9_foreach_instr_global(&p, _b, ins) {
-      if (ins->op == AGX_APPLE9_VIR_GET_SR &&
-          ins->u.sr.kind == AGX_APPLE9_GET_SR_SYNC) {
+      if (ins->op == AGX_APPLE9_VIR_GET_SR) {
          sr_count++;
          EXPECT_TRUE(a9_dst_is_gpr(ins->dst));
-         EXPECT_LT(ins->dst.value, 64u);
+         EXPECT_LT(ins->dst.value, AGX_APPLE9_GPR_COUNT);
       }
    }
    EXPECT_EQ(sr_count, 1u);
@@ -3353,12 +3350,11 @@ TEST_F(Apple9RaAssignTest, GetSrSyncLowBankConstraintAndRetry)
    EXPECT_GT(verify_binary_emission(&p), 0u);
 
    /* Part 2: Deterministic headroom retry — 61 live scalars + a contiguous
-    * 4-comp SHARED_LOAD tuple + GET_SR_SYNC at max_gprs=66: pre-spill the
+    * 4-comp SHARED_LOAD tuple + GET_SR at max_gprs=66: pre-spill the
     * 4-comp SHARED_STORE consumes the tuple directly (no COLLECT), Braun-Hack
     * spills farthest-use tuple lanes down to max_gprs, post-spill reloads
     * split the tuple and require a fresh 4-GPR COLLECT exceeding max_gprs
-    * (needs_spill_headroom=true at headroom=0), and headroom=8 succeeds with
-    * GET_SR_SYNC placed strictly in r0..r63. */
+    * (needs_spill_headroom=true at headroom=0), and headroom=8 succeeds. */
    auto build_retry_prog = [](agx_apple9_vir_program *prog) {
       auto *b0 = agx_apple9_block_create(prog);
       agx_apple9_block_begin(prog, b0);
@@ -3388,9 +3384,6 @@ TEST_F(Apple9RaAssignTest, GetSrSyncLowBankConstraintAndRetry)
       uint32_t sr_val =
          agx_apple9_vir_emit(prog, AGX_APPLE9_VIR_GET_SR, nullptr, 0, 0x10);
       ASSERT_NE(sr_val, AGX_APPLE9_VREG_INVALID);
-      auto *sr_ins = agx_apple9_last_instr(prog);
-      ASSERT_NE(sr_ins, nullptr);
-      sr_ins->u.sr.kind = AGX_APPLE9_GET_SR_SYNC;
 
       /* Touch live[0..60] first so Braun-Hack spills farthest-use tup+0..3. */
       uint32_t acc = sr_val;
@@ -3441,11 +3434,10 @@ TEST_F(Apple9RaAssignTest, GetSrSyncLowBankConstraintAndRetry)
       << (res.error ? res.error : "");
    unsigned sr2 = 0;
    agx_apple9_foreach_instr_global(&p2, _b, ins) {
-      if (ins->op == AGX_APPLE9_VIR_GET_SR &&
-          ins->u.sr.kind == AGX_APPLE9_GET_SR_SYNC) {
+      if (ins->op == AGX_APPLE9_VIR_GET_SR) {
          sr2++;
          EXPECT_TRUE(a9_dst_is_gpr(ins->dst));
-         EXPECT_LT(ins->dst.value, 64u);
+         EXPECT_LT(ins->dst.value, 66u);
       }
    }
    EXPECT_EQ(sr2, 1u);

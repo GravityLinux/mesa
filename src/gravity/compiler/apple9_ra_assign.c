@@ -44,47 +44,8 @@
 #include <string.h>
 
 /* =========================================================================
- * Apple9 VIR classification & on-demand encoding constraints (32-bit GPRs)
+ * Apple9 VIR SSA move/collect emitters (32-bit GPRs)
  * ========================================================================= */
-
-struct a9_gpr_constraint {
-   uint8_t max;
-   bool reuse_killed;
-};
-
-static struct a9_gpr_constraint
-a9_dest_constraint(const struct agx_apple9_vir_instr *ins)
-{
-   struct apple9_ra_operand_group g = apple9_ra_dest_group(ins);
-   return (struct a9_gpr_constraint){
-      .max = g.max_gpr,
-      .reuse_killed = g.reuse_killed,
-   };
-}
-
-static struct a9_gpr_constraint
-a9_src_constraint(const struct agx_apple9_vir_instr *ins, unsigned source)
-{
-   struct apple9_ra_operand_group g = apple9_ra_source_group(ins, source);
-   return (struct a9_gpr_constraint){
-      .max = g.max_gpr,
-   };
-}
-
-static bool
-a9_constraint_window(struct a9_gpr_constraint c, unsigned width,
-                     unsigned reserved, unsigned bound,
-                     unsigned *first, unsigned *last)
-{
-   if (width == 0 || width > bound)
-      return false;
-
-   unsigned f = reserved;
-   unsigned l = MIN2((unsigned)c.max, bound - width);
-   *first = f;
-   *last = l;
-   return f <= l;
-}
 
 static struct agx_apple9_vir_instr *
 a9_emit_ssa_mov_before(struct agx_apple9_vir_program *program,
@@ -1666,180 +1627,17 @@ a9_assign_constrained_sources(struct a9_ra_ctx *rctx,
          s += w;
          continue;
       }
-      uint32_t s0 = s0_src.value;
-
-      struct a9_gpr_constraint c = a9_src_constraint(ins, s);
-
       if (w == 1) {
-         /* Merge constraints across duplicate occurrences of the same value. */
-         bool seen_earlier = false;
-         for (unsigned t = 0; t < ins->nr_srcs; ) {
-            unsigned tw = apple9_ra_source_width(ins, t);
-            struct a9_src ts = a9_src_at(ins, t);
-            if (tw == 1 && a9_src_is_ssa(ts) && ts.value == s0) {
-               if (t < s)
-                  seen_earlier = true;
-               struct a9_gpr_constraint other = a9_src_constraint(ins, t);
-               c.max = MIN2(c.max, other.max);
-            }
-            t += tw;
-         }
-         if (seen_earlier) {
-            s += 1;
-            continue;
-         }
-
-         unsigned cur_r = rctx->phys[s0];
-         assert(cur_r < AGX_APPLE9_GPR_COUNT);
-
-         /* Check if already inside legal window. */
-         if (cur_r <= c.max) {
-            /* Pin if this operand has a nontrivial constraint so later
-             * operands cannot evict it out of its legal bank. */
-            if (c.max + 1u < rctx->bound)
-               gpr_set(rctx->pinned, cur_r);
-            s += 1;
-            continue;
-         }
-
-         /* Relocate `s0` into a legal register inside [first..last] via a
-          * fresh SSA VIR_MOV right before `ins`. */
-         unsigned first, last;
-         if (!a9_constraint_window(c, 1, rctx->reserved, rctx->bound, &first,
-                                   &last)) {
-            rctx->error = "source constraint has no aligned allocatable GPR";
-            return false;
-         }
-
-         /* Pin `s0`'s current register while choosing/evicting so we don't
-          * accidentally evict `s0` itself before reading it. */
-         bool was_pinned = gpr_test(rctx->pinned, cur_r);
-         gpr_set(rctx->pinned, cur_r);
-
-         unsigned moves = 0;
-         unsigned r_dst =
-            a9_choose_window(rctx, s0, 1, first, last, UINT_MAX, &moves);
-         if (r_dst == UINT_MAX) {
-            rctx->needs_spill_headroom = true;
-            rctx->error = "instruction source constraints are unsatisfiable";
-            return false;
-         }
-
-         if (moves > 0) {
-            /* Check if a free GPR exists; if not and COPY_REG is reserved
-             * and `s0` dies here, bridge via COPY_REG to swap cleanly. */
-            uint64_t forbid[2] = {0, 0};
-            gpr_set(forbid, r_dst);
-            if (a9_find_free_eviction_gpr(rctx, forbid) != UINT_MAX) {
-               if (!a9_vacate_window(rctx, r_dst, 1, ins))
-                  return false;
-            } else if (rctx->reserved >= 2 &&
-                       agx_apple9_vir_src_killed(ins, s)) {
-               /* 3-step SSA swap via COPY_REG (r1) when register file is 100%
-                * full and source dies at `ins`:
-                *   tmp (r1) <- victim (r_dst)
-                *   v_reloc (r_dst) <- s0 (cur_r)
-                *   victim_new (cur_r) <- tmp (r1)
-                */
-               uint32_t victim = rctx->reg_to_ssa[r_dst];
-               uint32_t base_v = 0;
-               if (!a9_ra_grow_values(rctx, 3, &base_v))
-                  return false;
-               uint32_t tmp_v = base_v + 0;
-               uint32_t reloc_v = base_v + 1;
-               uint32_t vic_new = base_v + 2;
-
-               if (!a9_emit_ssa_mov_before(rctx->program, rctx->cur_block, ins,
-                                           tmp_v, victim) ||
-                   !a9_emit_ssa_mov_before(rctx->program, rctx->cur_block, ins,
-                                           reloc_v, s0) ||
-                   !a9_emit_ssa_mov_before(rctx->program, rctx->cur_block, ins,
-                                           vic_new, tmp_v)) {
-                  rctx->error = "out of memory emitting COPY_REG swap bridge";
-                  return false;
-               }
-
-               a9_assign_gpr_val(rctx, tmp_v, A9_COPY_REG);
-               a9_assign_gpr_val(rctx, reloc_v, r_dst);
-               a9_assign_gpr_val(rctx, vic_new, cur_r);
-
-               uint32_t vic_orig = rctx->orig_ssa[victim];
-               rctx->orig_ssa[vic_new] = vic_orig;
-               if (unlikely(!a9_set_cur_ssa(rctx, vic_orig, vic_new)))
-                  return false;
-               rctx->any_split = true;
-
-               rctx->reg_to_ssa[r_dst] = reloc_v;
-               rctx->reg_to_ssa[cur_r] = vic_new;
-               if (!was_pinned)
-                  gpr_clear(rctx->pinned, cur_r);
-               gpr_set(rctx->pinned, r_dst);
-
-               for (unsigned t = 0; t < ins->nr_srcs; ++t) {
-                  struct a9_src *tp = a9_src_ptr(ins, t);
-                  if (!a9_src_is_ssa(*tp))
-                     continue;
-                  if (tp->value == s0) {
-                     tp->value = reloc_v;
-                     tp->kill = 1;
-                  } else if (tp->value == victim) {
-                     tp->value = vic_new;
-                  }
-               }
-               s += 1;
-               continue;
-            } else {
-               rctx->needs_spill_headroom = true;
-               rctx->error = "no free GPR available to relocate constrained source";
-               return false;
-            }
-         }
-
-         if (!was_pinned)
-            gpr_clear(rctx->pinned, cur_r);
-
-         uint32_t reloc_v = 0;
-         if (!a9_ra_grow_values(rctx, 1, &reloc_v))
-            return false;
-
-         struct agx_apple9_vir_instr *mov = a9_emit_ssa_mov_before(
-            rctx->program, rctx->cur_block, ins, reloc_v, s0);
-         if (!mov) {
-            rctx->error = "out of memory emitting source relocation VIR_MOV";
-            return false;
-         }
-
-         bool was_killed = agx_apple9_vir_src_killed(ins, s);
-         if (was_killed) {
-            mov->srcs[0].kill = 1;
-            if (rctx->reg_to_ssa[cur_r] == s0) {
-               gpr_clear(rctx->used_gprs, cur_r);
-               rctx->reg_to_ssa[cur_r] = AGX_APPLE9_VREG_INVALID;
-            }
-         }
-
-         gpr_set(rctx->used_gprs, r_dst);
-         gpr_set(rctx->pinned, r_dst);
-         rctx->reg_to_ssa[r_dst] = reloc_v;
-         a9_assign_gpr_val(rctx, reloc_v, r_dst);
-         rctx->any_split = true;
-
-         for (unsigned t = 0; t < ins->nr_srcs; ++t) {
-            struct a9_src *tp = a9_src_ptr(ins, t);
-            if (a9_src_is_ssa(*tp) && tp->value == s0) {
-               tp->value = reloc_v;
-               tp->kill = 1;
-               tp->retain = 0;
-            }
-         }
          s += 1;
          continue;
       }
 
+      uint32_t s0 = s0_src.value;
+
       /* Multi-word source tuple (width 2..4): verify contiguous & in-window. */
       unsigned base_r = rctx->phys[s0];
       bool ok_tuple =
-         base_r < AGX_APPLE9_GPR_COUNT && base_r <= c.max &&
+         base_r < AGX_APPLE9_GPR_COUNT &&
          base_r + w <= rctx->bound;
       for (unsigned k = 1; ok_tuple && k < w; ++k)
          ok_tuple &= (rctx->phys[a9_src_at(ins, s + k).value] == base_r + k);
@@ -1851,12 +1649,12 @@ a9_assign_constrained_sources(struct a9_ra_ctx *rctx,
       }
 
       /* Re-collect into a legal contiguous window via VIR_COLLECT. */
-      unsigned first, last;
-      if (!a9_constraint_window(c, w, rctx->reserved, rctx->bound, &first,
-                                &last)) {
+      if (w > rctx->bound || rctx->reserved > rctx->bound - w) {
          rctx->error = "multi-word source tuple has no legal GPR window";
          return false;
       }
+      unsigned first = rctx->reserved;
+      unsigned last = rctx->bound - w;
 
       /* Pin all current source lanes while picking/vacating so they stay intact
        * for the VIR_COLLECT read. */
@@ -1957,13 +1755,14 @@ a9_assign_dest(struct a9_ra_ctx *rctx, struct agx_apple9_vir_instr *ins,
    }
 
    unsigned w = ins->dst.comps;
-   struct a9_gpr_constraint dc = a9_dest_constraint(ins);
+   struct apple9_ra_operand_group dc = apple9_ra_dest_group(ins);
 
-   unsigned first, last;
-   if (!a9_constraint_window(dc, w, rctx->reserved, rctx->bound, &first, &last)) {
+   if (w == 0 || w > rctx->bound || rctx->reserved > rctx->bound - w) {
       rctx->error = "destination operand has no aligned allocatable GPR window";
       return false;
    }
+   unsigned first = rctx->reserved;
+   unsigned last = rctx->bound - w;
 
    /* Build reusable mask for killed sources when allowed by the encoding. */
    uint64_t reusable[2] = {0, 0};
@@ -3374,7 +3173,7 @@ a9_instr_compact_alu_eligible(const struct agx_apple9_vir_instr *ins)
    case AGX_APPLE9_VIR_IMM:
       return ins->immediate <= 0x7fu;
    case AGX_APPLE9_VIR_GET_SR:
-      return ins->u.sr.kind != AGX_APPLE9_GET_SR_SYNC;
+      return true;
    case AGX_APPLE9_VIR_F2F16:
    case AGX_APPLE9_VIR_F2BF:
    case AGX_APPLE9_VIR_BFADD:

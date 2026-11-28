@@ -29,11 +29,24 @@ count_block_store_mode(const struct agx_shader_part *part, uint16_t mode,
 {
    const auto *code = static_cast<const uint8_t *>(part->binary);
    unsigned found = 0;
+   static const uint8_t blk_b7[6] = {0x80, 0x90, 0xa0, 0xb0, 0xd0, 0xe0};
    for (unsigned i = 0; i + 18 <= part->info.binary_size; ++i) {
-      if (code[i] == 0x57 && code[i + 1] == 0x10 && code[i + 2] == 0x54 &&
-          code[i + 7] == 0x80 && code[i + 8] == (mode & 0xff) &&
+      if (code[i] == 0x57 && (code[i + 1] & 0x0f) == 0x00 &&
+          (code[i + 2] & 0xfc) == 0x54 &&
+          code[i + 8] == (mode & 0xff) &&
           (code[i + 9] & 0x0f) == (mode >> 8) &&
-          code[i + 12] == 0x07 && code[i + 13] == 0x12) {
+          code[i + 12] == 0x07 && (code[i + 13] & 0x0f) == 0x02) {
+         unsigned blk_slot = 0;
+         for (unsigned s = 0; s < 6; ++s) {
+            if (code[i + 7] == blk_b7[s]) {
+               blk_slot = s + 1;
+               break;
+            }
+         }
+         unsigned fence_mask = ((code[i + 13] >> 4) & 0xfu) |
+                               ((code[i + 14] & 0x3u) << 4);
+         if (!blk_slot || !(fence_mask & (1u << (blk_slot - 1))))
+            continue;
          unsigned slot = code[i + 5] >> 4;
          if (!slot_mask || (slot_mask & (1u << slot)))
             ++found;

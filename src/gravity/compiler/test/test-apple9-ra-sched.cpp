@@ -1497,11 +1497,11 @@ TEST(Apple9RaSched, UnifiedOperandGroupsAndLatencyTable)
    EXPECT_EQ(apple9_ra_dependency_delay(&ins), 5u);
    EXPECT_EQ(apple9_ra_exec_pipe(&ins), APPLE9_RA_PIPE_SHIFT);
 
-   ins.u.sr.kind = AGX_APPLE9_GET_SR_ASYNC;
    ins.op = AGX_APPLE9_VIR_GET_SR;
    EXPECT_EQ(apple9_ra_dependency_delay(&ins), 5u);
-   ins.u.sr.kind = AGX_APPLE9_GET_SR_ZEXT16;
-   EXPECT_EQ(apple9_ra_dependency_delay(&ins), 2u);
+   ins.u.sr.is_16bit = true;
+   ins.u.sr.zext16 = true;
+   EXPECT_EQ(apple9_ra_dependency_delay(&ins), 5u);
 
    ins.op = AGX_APPLE9_VIR_PREDICATE_COMPARE;
    EXPECT_EQ(apple9_ra_dependency_delay(&ins), 5u);
@@ -1534,20 +1534,17 @@ TEST(Apple9RaSched, UnifiedOperandGroupsAndLatencyTable)
    ins.u.tex.sampler_bindless = false;
    struct apple9_ra_operand_group tex_dst = apple9_ra_dest_group(&ins);
    EXPECT_EQ(tex_dst.width, 4u);
-   EXPECT_EQ(tex_dst.max_gpr, AGX_APPLE9_GPR_COUNT - 4u);
    EXPECT_FALSE(tex_dst.reuse_killed);
 
    ins.u.tex.texture_bindless = true;
    ins.u.tex.sampler_bindless = true;
    ins.nr_srcs = 4;
    tex_dst = apple9_ra_dest_group(&ins);
-   EXPECT_EQ(tex_dst.max_gpr, AGX_APPLE9_GPR_COUNT - 4u);
+   EXPECT_EQ(tex_dst.width, 4u);
    struct apple9_ra_operand_group bindless_tex = apple9_ra_source_group(&ins, 2);
    struct apple9_ra_operand_group bindless_smp = apple9_ra_source_group(&ins, 3);
    EXPECT_EQ(bindless_tex.width, 1u);
    EXPECT_EQ(bindless_smp.width, 1u);
-   EXPECT_EQ(bindless_tex.max_gpr, AGX_APPLE9_GPR_COUNT - 1u);
-   EXPECT_EQ(bindless_smp.max_gpr, AGX_APPLE9_GPR_COUNT - 1u);
 
    /* Indirect device store: data tuple (w=2), index (w=1), pointer pair (w=2). */
    ins = {};
@@ -1559,10 +1556,8 @@ TEST(Apple9RaSched, UnifiedOperandGroupsAndLatencyTable)
    struct apple9_ra_operand_group idx_g = apple9_ra_source_group(&ins, 2);
    struct apple9_ra_operand_group ptr_g = apple9_ra_source_group(&ins, 3);
    EXPECT_EQ(data_g.width, 2u);
-   EXPECT_EQ(data_g.max_gpr, AGX_APPLE9_GPR_COUNT - 2u);
    EXPECT_EQ(idx_g.width, 1u);
    EXPECT_EQ(ptr_g.width, 2u);
-   EXPECT_EQ(ptr_g.max_gpr, 94u);
 
    /* Private store multi-word data tuple reaches the full 96-GPR bank and retains data. */
    ins = {};
@@ -1573,10 +1568,8 @@ TEST(Apple9RaSched, UnifiedOperandGroupsAndLatencyTable)
    struct apple9_ra_operand_group priv_data = apple9_ra_source_group(&ins, 0);
    struct apple9_ra_operand_group priv_idx = apple9_ra_source_group(&ins, 4);
    EXPECT_EQ(priv_data.width, 4u);
-   EXPECT_EQ(priv_data.max_gpr, AGX_APPLE9_GPR_COUNT - 4u);
    EXPECT_FALSE(priv_data.clobber);
    EXPECT_EQ(priv_idx.width, 1u);
-   EXPECT_EQ(priv_idx.max_gpr, AGX_APPLE9_GPR_COUNT - 1u);
    EXPECT_FALSE(priv_idx.clobber);
 }
 

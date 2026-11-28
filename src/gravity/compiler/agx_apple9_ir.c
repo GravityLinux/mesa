@@ -1042,17 +1042,17 @@ agx_apple9_pub_layout_info(enum agx_apple9_pub_layout layout)
       [AGX_APPLE9_PUB_LAYOUT_IMAGE_WRITE] = {
          .count = 8, .comps = 8, .max_base = 248, .align = 8,
          .skip_at = 255, .skip_len = 0, .compact_bound = 64,
-         .slot1_hazard = true, .rotate = true,
+         .rotate = true,
       },
       [AGX_APPLE9_PUB_LAYOUT_IMAGE_WRITE_16] = {
          .count = 4, .comps = 4, .max_base = 252, .align = 4,
          .skip_at = 255, .skip_len = 0, .compact_bound = 64,
-         .slot1_hazard = true, .rotate = true,
+         .rotate = true,
       },
       [AGX_APPLE9_PUB_LAYOUT_IMAGE_WRITE_2D] = {
          .count = 6, .comps = 8, .max_base = 248, .align = 8,
          .skip_at = 4, .skip_len = 2, .compact_bound = 64,
-         .slot1_hazard = true, .rotate = true,
+         .rotate = true,
       },
       [AGX_APPLE9_PUB_LAYOUT_TEXTURE_COORDS] = {
          .count = 3, .comps = 2, .max_base = 254, .align = 2,
@@ -2718,11 +2718,8 @@ retry:
 static bool
 agx_apple9_vir_is_pending_load(const struct agx_apple9_vir_instr *ins)
 {
-   if (ins->op == AGX_APPLE9_VIR_GET_SR)
-      return ins->u.sr.kind == AGX_APPLE9_GET_SR_ASYNC ||
-             (ins->u.sr.kind == AGX_APPLE9_GET_SR_SYNC &&
-              ins->producer_scoreboard_slot != AGX_APPLE9_SCOREBOARD_SLOT_NONE);
-   return ins->op == AGX_APPLE9_VIR_PRIVATE_LOAD ||
+   return ins->op == AGX_APPLE9_VIR_GET_SR ||
+          ins->op == AGX_APPLE9_VIR_PRIVATE_LOAD ||
           ins->op == AGX_APPLE9_VIR_SPILL_LOAD ||
           ins->op == AGX_APPLE9_VIR_DEVICE_LOAD ||
           ins->op == AGX_APPLE9_VIR_SHARED_LOAD ||
@@ -2893,6 +2890,181 @@ agx_apple9_materialize_pending_result_before(
    return materialize_instructions[0];
 }
 
+
+static bool
+agx_apple9_expand_pub_tuple_instr(struct agx_apple9_vir_program *program,
+                                  struct agx_apple9_vir_instr *ins,
+                                  const char **reason)
+{
+   if (ins->dst.kind != A9_LOC_PUB) {
+      if (reason)
+         *reason = "Apple9 publication tuple has an invalid destination";
+      return false;
+   }
+   const unsigned base = ins->dst.value;
+   if (ins->u.pub.layout == AGX_APPLE9_PUB_LAYOUT_PAIR) {
+      const bool split = ins->immediate != 0;
+      const unsigned moves = split ? 1 : 2;
+      if (ins->nr_srcs != 2 || ins->dst.comps != 2 ||
+          base > AGX_APPLE9_PUBLICATION_COUNT - 2 || (base & 1u) ||
+          (split && a9_src_at(ins, 0).value != a9_src_at(ins, 1).value)) {
+         if (reason)
+            *reason = "Apple9 publication pair has an invalid contract";
+         return false;
+      }
+      for (unsigned c = 0; c < moves; ++c) {
+         struct a9_src ps = a9_src_at(ins, c);
+         if (!a9_src_is_gpr(ps) || ps.value >= AGX_APPLE9_GPR_COUNT) {
+            if (reason)
+               *reason = "Apple9 publication pair source is invalid";
+            return false;
+         }
+         const bool keep =
+            !ps.kill ||
+            (c == 0 && a9_src_at(ins, 1).value == ps.value &&
+             (!split || a9_src_live(ins, 1)));
+         ps.kill = !keep;
+         struct a9_dst mdst = ins->dst;
+         mdst.value += c;
+         mdst.comps = split ? 2 : 1;
+         struct agx_apple9_vir_instr mov = {
+            .op = AGX_APPLE9_VIR_PUB_MOV,
+            .dst = mdst,
+            .nr_srcs = 1,
+            .srcs = {ps},
+            .immediate = split ? AGX_APPLE9_PUB_MOV_PAIR_SPLIT
+                               : AGX_APPLE9_PUB_MOV_PAIR_LANE_MAJOR,
+            .scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_NONE,
+            .producer_scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_NONE,
+         };
+         if (!agx_apple9_vir_insert_before(program, ins, &mov)) {
+            if (reason)
+               *reason = "out of memory expanding Apple9 publication pair";
+            return false;
+         }
+      }
+      agx_apple9_vir_remove(program, ins);
+      return true;
+   }
+   if (ins->u.pub.layout == AGX_APPLE9_PUB_LAYOUT_TEXTURE_COORDS) {
+      if (ins->nr_srcs != 3 || ins->dst.comps != 2 ||
+          base > AGX_APPLE9_PUBLICATION_COUNT - 2 || (base & 1u)) {
+         if (reason)
+            *reason = "Apple9 texture coords tuple has an invalid contract";
+         return false;
+      }
+      for (unsigned s = 0; s < 3; ++s) {
+         struct a9_src ps = a9_src_at(ins, s);
+         if (!a9_src_is_gpr(ps) || ps.value >= AGX_APPLE9_GPR_COUNT) {
+            if (reason)
+               *reason = "Apple9 texture coords source is invalid";
+            return false;
+         }
+      }
+      for (unsigned c = 0; c < 2; ++c) {
+         struct a9_src sc = a9_src_at(ins, c);
+         struct a9_src s2 = a9_src_at(ins, 2);
+         bool dup_coord = c == 0 &&
+            a9_src_at(ins, 0).value == a9_src_at(ins, 1).value;
+         bool dup_scale = sc.value == s2.value;
+         bool keep_c = !sc.kill || dup_coord || (c == 0 && dup_scale) ||
+            (c == 1 && dup_scale && !s2.kill);
+         bool keep_scale = (c == 0) || !s2.kill ||
+            (dup_scale && !sc.kill);
+         sc.kill = !keep_c;
+         s2.kill = !keep_scale;
+         struct a9_dst mdst = ins->dst;
+         mdst.value += c;
+         mdst.comps = 1;
+         mdst.is_pub = 1;
+         struct agx_apple9_vir_instr mul = {
+            .op = AGX_APPLE9_VIR_FMUL,
+            .dst = mdst,
+            .nr_srcs = 2,
+            .srcs = {sc, s2},
+            .param_export = true,
+            .scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_NONE,
+            .producer_scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_NONE,
+         };
+         if (!agx_apple9_vir_insert_before(program, ins, &mul)) {
+            if (reason)
+               *reason = "out of memory expanding Apple9 texture coords";
+            return false;
+         }
+      }
+      agx_apple9_vir_remove(program, ins);
+      return true;
+   }
+   const struct agx_apple9_pub_layout_info *linfo =
+      agx_apple9_pub_layout_info(ins->u.pub.layout);
+   if (!linfo) {
+      if (reason)
+         *reason = "Apple9 publication tuple has an unsupported layout";
+      return false;
+   }
+   if (ins->nr_srcs != linfo->count ||
+       ins->dst.comps != linfo->comps ||
+       ins->producer_scoreboard_slot != AGX_APPLE9_SCOREBOARD_SLOT_NONE ||
+       ins->scoreboard_slot != AGX_APPLE9_SCOREBOARD_SLOT_NONE ||
+       base > linfo->max_base ||
+       (base & (linfo->align - 1u))) {
+      if (reason)
+         *reason = "Apple9 publication tuple violates its layout contract";
+      return false;
+   }
+   for (unsigned c = 0; c < linfo->count; ++c) {
+      struct a9_src ps = a9_src_at(ins, c);
+      const unsigned component =
+         c >= linfo->skip_at ? c + linfo->skip_len : c;
+      if (!a9_src_is_gpr(ps) || ps.value >= AGX_APPLE9_GPR_COUNT ||
+          base + component >= AGX_APPLE9_PUBLICATION_COUNT) {
+         if (reason)
+            *reason = "Apple9 publication tuple operand is out of range";
+         return false;
+      }
+      bool keep = !ps.kill;
+      for (unsigned j = c + 1; j < ins->nr_srcs; ++j)
+         keep |= (a9_src_at(ins, j).value == ps.value);
+      ps.kill = !keep;
+      struct a9_dst mdst = ins->dst;
+      mdst.value += component;
+      mdst.comps = 1;
+      struct agx_apple9_vir_instr mov = {
+         .op = AGX_APPLE9_VIR_PUB_MOV,
+         .dst = mdst,
+         .nr_srcs = 1,
+         .srcs = {ps},
+         .immediate = AGX_APPLE9_PUB_MOV_NORMAL,
+         .scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_NONE,
+         .producer_scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_NONE,
+      };
+      if (!agx_apple9_vir_insert_before(program, ins, &mov)) {
+         if (reason)
+            *reason = "out of memory expanding Apple9 publication tuple";
+         return false;
+      }
+   }
+   agx_apple9_vir_remove(program, ins);
+   return true;
+}
+
+bool
+agx_apple9_expand_pub_tuples(struct agx_apple9_vir_program *program,
+                             const char **reason)
+{
+   if (reason)
+      *reason = NULL;
+   if (!program)
+      return true;
+   agx_apple9_foreach_block(program, block) {
+      agx_apple9_foreach_instr_in_block_safe(block, ins) {
+         if (ins->op == AGX_APPLE9_VIR_PUBLICATION_TUPLE &&
+             !agx_apple9_expand_pub_tuple_instr(program, ins, reason))
+            return false;
+      }
+   }
+   return true;
+}
 
 /* Expand every remaining multi-instruction pseudo into 1-instruction hardware
  * VIR ops so every physical VIR instruction packs into at most 20 bytes. */
@@ -3104,7 +3276,7 @@ agx_apple9_expand_pseudos(struct agx_apple9_vir_program *program,
             break;
          }
          case AGX_APPLE9_VIR_GET_SR: {
-            if (ins->u.sr.kind != AGX_APPLE9_GET_SR_ZEXT16)
+            if (!ins->u.sr.zext16)
                break;
             if (ins->nr_srcs || !a9_dst_is_gpr(ins->dst) ||
                 ins->dst.value >= AGX_APPLE9_GPR_COUNT) {
@@ -3116,9 +3288,9 @@ agx_apple9_expand_pseudos(struct agx_apple9_vir_program *program,
                .op = AGX_APPLE9_VIR_GET_SR,
                .dst = ins->dst,
                .immediate = ins->immediate & 0xffu,
-               .u = { .sr = { .kind = AGX_APPLE9_GET_SR_16 } },
+               .u = { .sr = { .is_16bit = true, .zext16 = false } },
                .nr_srcs = 0,
-               .producer_scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_NONE,
+               .producer_scoreboard_slot = ins->producer_scoreboard_slot,
                .scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_NONE,
             };
             struct agx_apple9_vir_instr zero_hi = {
@@ -3138,159 +3310,8 @@ agx_apple9_expand_pseudos(struct agx_apple9_vir_program *program,
             break;
          }
          case AGX_APPLE9_VIR_PUBLICATION_TUPLE: {
-            if (ins->dst.kind != A9_LOC_PUB) {
-               if (reason)
-                  *reason = "Apple9 publication tuple has an invalid destination";
+            if (!agx_apple9_expand_pub_tuple_instr(program, ins, reason))
                return false;
-            }
-            const unsigned base = ins->dst.value;
-            if (ins->u.pub.layout == AGX_APPLE9_PUB_LAYOUT_PAIR) {
-               const bool split = ins->immediate != 0;
-               const unsigned moves = split ? 1 : 2;
-               if (ins->nr_srcs != 2 || ins->dst.comps != 2 ||
-                   base > AGX_APPLE9_PUBLICATION_COUNT - 2 || (base & 1u) ||
-                   (split && a9_src_at(ins, 0).value != a9_src_at(ins, 1).value)) {
-                  if (reason)
-                     *reason = "Apple9 publication pair has an invalid contract";
-                  return false;
-               }
-               for (unsigned c = 0; c < moves; ++c) {
-                  struct a9_src ps = a9_src_at(ins, c);
-                  if (!a9_src_is_gpr(ps) || ps.value >= AGX_APPLE9_GPR_COUNT) {
-                     if (reason)
-                        *reason = "Apple9 publication pair source is invalid";
-                     return false;
-                  }
-                  const bool keep =
-                     !ps.kill ||
-                     (c == 0 && a9_src_at(ins, 1).value == ps.value &&
-                      (!split || a9_src_live(ins, 1)));
-                  ps.kill = !keep;
-                  struct a9_dst mdst = ins->dst;
-                  mdst.value += c;
-                  mdst.comps = split ? 2 : 1;
-                  struct agx_apple9_vir_instr mov = {
-                     .op = AGX_APPLE9_VIR_PUB_MOV,
-                     .dst = mdst,
-                     .nr_srcs = 1,
-                     .srcs = {ps},
-                     .immediate = split ? AGX_APPLE9_PUB_MOV_PAIR_SPLIT
-                                        : AGX_APPLE9_PUB_MOV_PAIR_LANE_MAJOR,
-                     .scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_NONE,
-                     .producer_scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_NONE,
-                  };
-                  if (!agx_apple9_vir_insert_before(program, ins, &mov)) {
-                     if (reason)
-                        *reason = "out of memory expanding Apple9 publication pair";
-                     return false;
-                  }
-               }
-               agx_apple9_vir_remove(program, ins);
-               break;
-            }
-            if (ins->u.pub.layout == AGX_APPLE9_PUB_LAYOUT_TEXTURE_COORDS) {
-               if (ins->nr_srcs != 3 || ins->dst.comps != 2 ||
-                   base > AGX_APPLE9_PUBLICATION_COUNT - 2 || (base & 1u)) {
-                  if (reason)
-                     *reason = "Apple9 texture coords tuple has an invalid contract";
-                  return false;
-               }
-               for (unsigned s = 0; s < 3; ++s) {
-                  struct a9_src ps = a9_src_at(ins, s);
-                  if (!a9_src_is_gpr(ps) || ps.value >= AGX_APPLE9_GPR_COUNT) {
-                     if (reason)
-                        *reason = "Apple9 texture coords source is invalid";
-                     return false;
-                  }
-               }
-               for (unsigned c = 0; c < 2; ++c) {
-                  struct a9_src sc = a9_src_at(ins, c);
-                  struct a9_src s2 = a9_src_at(ins, 2);
-                  bool dup_coord = c == 0 &&
-                     a9_src_at(ins, 0).value == a9_src_at(ins, 1).value;
-                  bool dup_scale = sc.value == s2.value;
-                  bool keep_c = !sc.kill || dup_coord || (c == 0 && dup_scale) ||
-                     (c == 1 && dup_scale && !s2.kill);
-                  bool keep_scale = (c == 0) || !s2.kill ||
-                     (dup_scale && !sc.kill);
-                  sc.kill = !keep_c;
-                  s2.kill = !keep_scale;
-                  struct a9_dst mdst = ins->dst;
-                  mdst.value += c;
-                  mdst.comps = 1;
-                  mdst.is_pub = 1;
-                  struct agx_apple9_vir_instr mul = {
-                     .op = AGX_APPLE9_VIR_FMUL,
-                     .dst = mdst,
-                     .nr_srcs = 2,
-                     .srcs = {sc, s2},
-                     .param_export = true,
-                     .scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_NONE,
-                     .producer_scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_NONE,
-                  };
-                  if (!agx_apple9_vir_insert_before(program, ins, &mul)) {
-                     if (reason)
-                        *reason = "out of memory expanding Apple9 texture coords";
-                     return false;
-                  }
-               }
-               agx_apple9_vir_remove(program, ins);
-               break;
-            }
-            const struct agx_apple9_pub_layout_info *linfo =
-               agx_apple9_pub_layout_info(ins->u.pub.layout);
-            if (!linfo) {
-               if (reason)
-                  *reason = "Apple9 publication tuple has an unsupported layout";
-               return false;
-            }
-            if (ins->nr_srcs != linfo->count ||
-                ins->dst.comps != linfo->comps ||
-                ins->producer_scoreboard_slot !=
-                   AGX_APPLE9_SCOREBOARD_SLOT_NONE ||
-                ins->scoreboard_slot != AGX_APPLE9_SCOREBOARD_SLOT_NONE ||
-                base > linfo->max_base ||
-                (base & (linfo->align - 1u))) {
-               if (reason)
-                  *reason = "Apple9 publication tuple violates its layout contract";
-               return false;
-            }
-            for (unsigned c = 0; c < linfo->count; ++c) {
-               struct a9_src ps = a9_src_at(ins, c);
-               const unsigned component =
-                  c >= linfo->skip_at ? c + linfo->skip_len : c;
-               if (!a9_src_is_gpr(ps) || ps.value >= AGX_APPLE9_GPR_COUNT ||
-                   base + component >= AGX_APPLE9_PUBLICATION_COUNT) {
-                  if (reason)
-                     *reason = "Apple9 publication tuple operand is out of range";
-                  return false;
-               }
-               bool keep = !ps.kill;
-               for (unsigned j = c + 1; j < ins->nr_srcs; ++j)
-                  keep |= (a9_src_at(ins, j).value == ps.value);
-               ps.kill = !keep;
-               struct a9_dst mdst = ins->dst;
-               mdst.value += component;
-               mdst.comps = 1;
-               struct agx_apple9_vir_instr mov = {
-                  .op = AGX_APPLE9_VIR_PUB_MOV,
-                  .dst = mdst,
-                  .nr_srcs = 1,
-                  .srcs = {ps},
-                  .immediate = AGX_APPLE9_PUB_MOV_NORMAL |
-                               (linfo->slot1_hazard
-                                   ? AGX_APPLE9_PUB_MOV_SLOT1_HAZARD
-                                   : 0u),
-                  .scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_NONE,
-                  .producer_scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_NONE,
-               };
-               if (!agx_apple9_vir_insert_before(program, ins, &mov)) {
-                  if (reason)
-                     *reason = "out of memory expanding Apple9 publication tuple";
-                  return false;
-               }
-            }
-            agx_apple9_vir_remove(program, ins);
             break;
          }
          default:

@@ -2067,8 +2067,8 @@ TEST_F(Apple9Optimization, VirInstrTaggedUnionContract)
    auto *sr2 = agx_apple9_block_last_instr(k2.current_block);
    ASSERT_NE(sr1, nullptr);
    ASSERT_NE(sr2, nullptr);
-   sr1->u.sr.kind = 1u;
-   sr2->u.sr.kind = 1u;
+   sr1->u.sr.is_16bit = true;
+   sr2->u.sr.is_16bit = true;
    uint8_t *raw_u = reinterpret_cast<uint8_t *>(&sr2->u);
    raw_u[sizeof(sr2->u) - 1] = 0xa5u;
    struct util_dynarray d1 = UTIL_DYNARRAY_INIT, d2 = UTIL_DYNARRAY_INIT;
@@ -2092,7 +2092,7 @@ TEST(Apple9Packer, PackerRejectsMismatchedRegisterFile)
       agx_apple9_vir_instr sr = {};
       sr.op = AGX_APPLE9_VIR_GET_SR;
       sr.dst = a9_dst_pub(0, 1);
-      sr.u.sr.kind = AGX_APPLE9_GET_SR_SYNC;
+      sr.producer_scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_1;
       sr.immediate = 0x10;
       EXPECT_FALSE(agx_apple9_pack_vir_instruction(&sr, &packed, &reason));
       sr.dst = a9_dst_gpr(0, 1);
@@ -2219,7 +2219,9 @@ TEST(Apple9Packer, PackerRejectsMismatchedRegisterFile)
          &p, AGX_APPLE9_VIR_GET_SR, nullptr, 0, 0xa4));
       auto *sr = agx_apple9_last_instr(&p);
       ASSERT_NE(sr, nullptr);
-      sr->u.sr.kind = AGX_APPLE9_GET_SR_ZEXT16;
+      sr->u.sr.is_16bit = true;
+      sr->u.sr.zext16 = true;
+      sr->producer_scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_1;
       sr->dst = a9_dst_gpr(1, 1);
       sr->scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_1;
       p.dependencies_finalized = true;

@@ -239,12 +239,15 @@ compile_lowered_fragment(nir_shader *nir, bool use_epilog)
       fprintf(stderr, "fragment compile failed: %s\n", reason ?: "unknown");
    if (ok) {
       const uint8_t *bytes = out.binary;
-      const uint8_t fs_fence[] = {0x07, 0x24, 0x64, 0x50, 0x06, 0x00};
       const uint8_t tex_inv[] = {0x07, 0x04, 0x54, 0xd0, 0x06, 0x00};
       const uint8_t tile_600[] = {0x87, 0x02, 0x54, 0x00, 0x06, 0x00};
       bool has_fs_fence = false, has_tex_inv = false, has_600 = false;
       for (size_t i = 0; i + 6 <= out.info.binary_size; i += 2) {
-         if (!memcmp(bytes + i, fs_fence, 6))
+         unsigned fs_mask = ((bytes[i + 1] >> 4) & 0xfu) |
+                            ((bytes[i + 2] & 0x3u) << 4);
+         if (bytes[i] == 0x07 && (bytes[i + 1] & 0x0f) == 0x04 &&
+             (bytes[i + 2] & 0xfc) == 0x64 && fs_mask != 0 &&
+             bytes[i + 3] == 0x50 && bytes[i + 4] == 0x06 && bytes[i + 5] == 0x00)
             has_fs_fence = true;
          if (!memcmp(bytes + i, tex_inv, 6))
             has_tex_inv = true;

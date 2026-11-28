@@ -312,9 +312,8 @@ apple9_ra_dependency_delay(const struct agx_apple9_vir_instr *ins)
    case AGX_APPLE9_VIR_SUBGROUP_BALLOT:
    case AGX_APPLE9_VIR_DERIVATIVE:
    case AGX_APPLE9_VIR_PREDICATE_COMPARE:
-      return 5;
    case AGX_APPLE9_VIR_GET_SR:
-      return ins->u.sr.kind == AGX_APPLE9_GET_SR_ZEXT16 ? 2 : 5;
+      return 5;
    case AGX_APPLE9_VIR_SELECT:
       return 3;
    default:
@@ -404,11 +403,9 @@ apple9_ra_async(const struct agx_apple9_vir_instr *ins)
    case AGX_APPLE9_VIR_SPILL_LOAD:
    case AGX_APPLE9_VIR_SPILL_STORE:
    case AGX_APPLE9_VIR_IMAGE_STORE:
-      return true;
+   case AGX_APPLE9_VIR_BLOCK_IMAGE_STORE:
    case AGX_APPLE9_VIR_GET_SR:
-      return ins->u.sr.kind == AGX_APPLE9_GET_SR_ASYNC ||
-             ins->u.sr.kind == AGX_APPLE9_GET_SR_FIXED_SLOT1 ||
-             ins->producer_scoreboard_slot != AGX_APPLE9_SCOREBOARD_SLOT_NONE;
+      return true;
    case AGX_APPLE9_VIR_DEVICE_ATOMIC:
       return !ins->u.mem.atomic_discard;
    default:
@@ -417,13 +414,17 @@ apple9_ra_async(const struct agx_apple9_vir_instr *ins)
 }
 
 /* Memory operations read their address, index and data registers at issue.
- * Native Metal overwrites a pending device load's address or index 3,744
- * times in 4,000 public pipelines without waiting. Overwriting atomic,
- * private-load and shared-load inputs right after issue passed the CTS
- * atomic, indexing and shared-memory groups. */
+ * Publication producers (PUB_MOV / ALU-to-pub exports) also read their GPR
+ * sources at issue before asynchronously publishing to crN. Native Metal
+ * overwrites a pending device load's address or index 3,744 times in 4,000
+ * public pipelines without waiting. Overwriting atomic, private-load and
+ * shared-load inputs right after issue passed the CTS atomic, indexing and
+ * shared-memory groups. */
 bool
 apple9_ra_reads_sources_at_issue(const struct agx_apple9_vir_instr *ins)
 {
+   if (a9_dst_is_pub(ins->dst))
+      return true;
    switch (ins->op) {
    case AGX_APPLE9_VIR_DEVICE_LOAD:
    case AGX_APPLE9_VIR_DEVICE_ATOMIC:
@@ -477,7 +478,6 @@ apple9_ra_source_group(const struct agx_apple9_vir_instr *ins, unsigned source)
    unsigned width = apple9_ra_source_width(ins, source);
    return (struct apple9_ra_operand_group){
       .width = (uint8_t)width,
-      .max_gpr = (uint8_t)(AGX_APPLE9_GPR_COUNT - MIN2(width, AGX_APPLE9_GPR_COUNT)),
       .clobber = agx_apple9_instr_clobbers_src(ins, source),
       .reuse_killed = false,
    };
@@ -489,7 +489,6 @@ apple9_ra_dest_group(const struct agx_apple9_vir_instr *ins)
    unsigned comps = ins->dst.comps ? ins->dst.comps : 1u;
    struct apple9_ra_operand_group g = {
       .width = (uint8_t)comps,
-      .max_gpr = (uint8_t)(AGX_APPLE9_GPR_COUNT - MIN2(comps, AGX_APPLE9_GPR_COUNT)),
       .clobber = false,
       .reuse_killed = false,
    };
@@ -498,10 +497,6 @@ apple9_ra_dest_group(const struct agx_apple9_vir_instr *ins)
       g.reuse_killed = (comps == 1);
       return g;
    }
-
-   if (ins->op == AGX_APPLE9_VIR_GET_SR &&
-       ins->u.sr.kind == AGX_APPLE9_GET_SR_SYNC)
-      g.max_gpr = 63;
 
    /* Silicon-proven multi-component killed-source reuse (T08a / T06c):
     * DEVICE_LOAD, IMUL_WIDE, UNPACK_NORM, and CUBE. Keep unprobed multi-comp

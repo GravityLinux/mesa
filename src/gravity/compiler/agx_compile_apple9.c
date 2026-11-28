@@ -862,11 +862,7 @@ apple9_compile_dag_once(nir_shader *nir, struct agx_shader_part *out,
                                     BITFIELD64_BIT(FRAG_RESULT_STENCIL)));
    if (nir->info.stage == MESA_SHADER_FRAGMENT &&
        (nir->info.fs.uses_discard || zs_export)) {
-      uint32_t coverage =
-         apple9_dag_emit(&lower, AGX_APPLE9_VIR_GET_SR, NULL, 0, 0x10c2);
-      if (coverage != AGX_APPLE9_VREG_INVALID)
-         agx_apple9_block_last_instr(lower.program.current_block)->u.sr.kind =
-            AGX_APPLE9_GET_SR_FIXED_SLOT1;
+      uint32_t coverage = a9_get_sr_async(&lower.program, 0xc2, 0x10);
       uint32_t low[] = {coverage, apple9_dag_imm(&lower, 15)};
       uint32_t high[] = {coverage, apple9_dag_imm(&lower, 240)};
       uint32_t affected =

@@ -133,9 +133,12 @@ emit_test_leaf(agx_apple9_vir_program *p, unsigned tag)
    if (!agx_apple9_vir_emit_side_effect(p, AGX_APPLE9_VIR_OBJECT_CALL, nullptr, 0, 0))
       return false;
    uint32_t lane = agx_apple9_vir_emit(p, AGX_APPLE9_VIR_GET_SR, nullptr, 0, 0xa7);
-   if (lane != AGX_APPLE9_VREG_INVALID)
-      agx_apple9_block_last_instr(p->current_block)->u.sr.kind =
-         AGX_APPLE9_GET_SR_ZEXT16;
+   if (lane != AGX_APPLE9_VREG_INVALID) {
+      auto *sr = agx_apple9_block_last_instr(p->current_block);
+      sr->u.sr.is_16bit = true;
+      sr->u.sr.zext16 = true;
+      sr->producer_scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_AUTO;
+   }
    uint32_t value = agx_apple9_vir_emit(p, AGX_APPLE9_VIR_IMM, nullptr, 0, 0x9000 + tag);
    uint32_t sources[] = {lane, value};
    uint32_t sum = agx_apple9_vir_emit(p, AGX_APPLE9_VIR_IADD, sources, 2, 0);
@@ -258,7 +261,8 @@ check_live_values(unsigned pressure, unsigned calls, std::set<unsigned> &lanes)
          case AGX_APPLE9_VIR_DEVICE_LOAD: regs[I->dst.value] = input(I->immediate); break;
          case AGX_APPLE9_VIR_GET_SR:
             EXPECT_EQ(I->immediate, 0xa7u);
-            EXPECT_EQ(I->u.sr.kind, AGX_APPLE9_GET_SR_16);
+            EXPECT_TRUE(I->u.sr.is_16bit);
+            EXPECT_FALSE(I->u.sr.zext16);
             lanes.insert(I->dst.value);
             /* Low 16-bit write leaves upper half undefined until ZERO_HI16. */
             regs[I->dst.value] = 0xdead0000 | lane;
@@ -757,7 +761,7 @@ binary_has_get_sr_zext16(const uint8_t *bin, size_t size, uint8_t selector)
 {
    for (size_t i = 0; i + 8 <= size; i += 2) {
       if ((bin[i] & 0x0f) == 0x04 && bin[i + 1] == selector &&
-          (bin[i + 2] & 0x3f) == 0x10 && bin[i + 3] == 0x06 &&
+          (bin[i + 2] & 0x3f) == 0x10 && (bin[i + 3] & 0x1f) == 0x06 &&
           (bin[i + 4] & 0x0f) == 0x03 && bin[i + 5] == 0x00 &&
           (bin[i + 6] & 0x3f) == 0x00 && bin[i + 7] == 0x01 &&
           (bin[i] & 0xf0) == (bin[i + 4] & 0xf0) &&

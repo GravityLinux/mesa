@@ -30,7 +30,7 @@ check_callee_local_index(const struct agx_shader_part *part, unsigned target)
       if (!memcmp(bytes + i, "\x8f\x12\x54\x00", 4))
          break;
       if (bytes[i + 1] != 0xa7 || (bytes[i + 2] & 0x3f) != 0x10 ||
-          bytes[i + 3] != 0x06)
+          (bytes[i + 3] & 0x1f) != 0x06)
          continue;
       CHECK((bytes[i] & 15) != 0x0c);
       if ((bytes[i] & 15) != 0x04)

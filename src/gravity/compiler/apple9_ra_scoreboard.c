@@ -90,10 +90,9 @@ apple9_async(const struct agx_apple9_vir_instr *ins)
    case AGX_APPLE9_VIR_SPILL_LOAD:
    case AGX_APPLE9_VIR_SPILL_STORE:
    case AGX_APPLE9_VIR_IMAGE_STORE:
-      return true;
+   case AGX_APPLE9_VIR_BLOCK_IMAGE_STORE:
    case AGX_APPLE9_VIR_GET_SR:
-      return ins->u.sr.kind == AGX_APPLE9_GET_SR_ASYNC ||
-             ins->producer_scoreboard_slot != AGX_APPLE9_SCOREBOARD_SLOT_NONE;
+      return true;
    case AGX_APPLE9_VIR_DEVICE_ATOMIC:
       return !ins->u.mem.atomic_discard;
    default:
@@ -176,30 +175,68 @@ apple9_producer_result(const struct agx_apple9_vir_instr *producer,
           reg - producer->dst.value < producer->dst.comps;
 }
 
+static unsigned
+apple9_src_width(const struct agx_apple9_vir_instr *ins, unsigned s)
+{
+   struct a9_src src = a9_src_at(ins, s);
+   if (s == 0 && src.kind == A9_LOC_PUB) {
+      if (ins->op == AGX_APPLE9_VIR_TEXTURE_SAMPLE &&
+          ins->u.tex.form == AGX_APPLE9_TEX_FORM_GRAD) {
+         unsigned dim = ins->u.tex.dimension;
+         return (dim == 3 || dim == 1 || dim == 4) ? 16 : 8;
+      } else if (ins->op == AGX_APPLE9_VIR_IMAGE_STORE) {
+         return agx_apple9_image_store_pub_count(ins);
+      } else if (ins->op == AGX_APPLE9_VIR_BLOCK_IMAGE_STORE) {
+         return 4;
+      }
+   }
+   return 1;
+}
+
+static bool
+apple9_producer_matches_src_range(const struct agx_apple9_vir_instr *producer,
+                                  struct a9_src src, unsigned width)
+{
+   if (!a9_src_is_reg(src) || !a9_dst_valid(producer->dst) ||
+       producer->dst.kind != (enum a9_loc_kind)src.kind)
+      return false;
+   unsigned p_lo = producer->dst.value;
+   unsigned p_hi = p_lo + producer->dst.comps;
+   unsigned s_lo = src.value;
+   unsigned s_hi = s_lo + width;
+   return p_lo < s_hi && s_lo < p_hi;
+}
+
+static bool
+apple9_producer_matches_instr_src(const struct agx_apple9_vir_instr *producer,
+                                  const struct agx_apple9_vir_instr *ins,
+                                  unsigned s)
+{
+   return apple9_producer_matches_src_range(
+      producer, a9_src_at(ins, s), apple9_src_width(ins, s));
+}
+
 static bool
 apple9_producer_matches_src(const struct agx_apple9_vir_instr *producer,
                             struct a9_src src)
 {
-   return a9_src_is_reg(src) &&
-          apple9_producer_result(producer, (enum a9_loc_kind)src.kind, src.value);
+   return apple9_producer_matches_src_range(producer, src, 1);
 }
 
 static bool
-apple9_pending_result(const struct apple9_pending *p, enum a9_loc_kind kind,
-                      unsigned reg)
+apple9_pending_matches_instr_src(const struct apple9_pending *p,
+                                 const struct agx_apple9_vir_instr *ins,
+                                 unsigned s)
 {
+   struct a9_src src = a9_src_at(ins, s);
+   if (!a9_src_is_reg(src))
+      return false;
+   unsigned width = apple9_src_width(ins, s);
    for (unsigned i = 0; i < p->count; ++i) {
-      if (apple9_producer_result(p->producer[i], kind, reg))
+      if (apple9_producer_matches_src_range(p->producer[i], src, width))
          return true;
    }
    return false;
-}
-
-static bool
-apple9_pending_matches_src(const struct apple9_pending *p, struct a9_src src)
-{
-   return a9_src_is_reg(src) &&
-          apple9_pending_result(p, (enum a9_loc_kind)src.kind, src.value);
 }
 
 /* Wait for every slot in the mask with one standalone WAIT. Its operand is
@@ -250,7 +287,7 @@ apple9_can_fold_wait(const struct agx_apple9_vir_instr *ins,
       return true;
    bool reads = false;
    for (unsigned s = 0; s < ins->nr_srcs; ++s)
-      reads |= apple9_producer_matches_src(producer, a9_src_at(ins, s));
+      reads |= apple9_producer_matches_instr_src(producer, ins, s);
    /* An instruction that only orders against the producer (it overwrites
     * the result or a borrowed source, or accesses the same memory) waits in
     * its own dependency field before it executes, as a standalone WAIT
@@ -264,7 +301,7 @@ apple9_can_fold_wait(const struct agx_apple9_vir_instr *ins,
               ins->op == AGX_APPLE9_VIR_OBJECT_GRID_EXPORT ||
               ins->op == AGX_APPLE9_VIR_COVERAGE) &&
              ins->nr_srcs >= 1 &&
-             apple9_producer_matches_src(producer, a9_src_at(ins, 0));
+             apple9_producer_matches_instr_src(producer, ins, 0);
    /* An identity copy explicitly requests materialization, independently of
     * which tuple components or later uses need the completed value. */
    if (agx_apple9_vir_is_identity_ior(ins) &&
@@ -367,18 +404,7 @@ apple9_resource_hazard(const struct agx_apple9_vir_instr *ins,
    if (ins->op == AGX_APPLE9_VIR_TILE_FENCE && ins->u.fence.block_store &&
        ins->immediate == 0x300)
       return producer->op == AGX_APPLE9_VIR_BLOCK_IMAGE_STORE;
-   /* Block-image stores and image-write parameter tuples publish on slot 1,
-    * and image writes wait on slot 1 for their parameters. */
-   const struct agx_apple9_pub_layout_info *linfo =
-      ins->op == AGX_APPLE9_VIR_PUBLICATION_TUPLE
-         ? agx_apple9_pub_layout_info(ins->u.pub.layout)
-         : NULL;
-   return (ins->op == AGX_APPLE9_VIR_BLOCK_IMAGE_STORE ||
-           (linfo && linfo->slot1_hazard) ||
-           (ins->op == AGX_APPLE9_VIR_PUB_MOV &&
-            (ins->immediate & AGX_APPLE9_PUB_MOV_SLOT1_HAZARD)) ||
-           ins->op == AGX_APPLE9_VIR_IMAGE_STORE) &&
-          producer->producer_scoreboard_slot == AGX_APPLE9_SCOREBOARD_SLOT_1;
+   return false;
 }
 
 /* Hazards on a lane's own registers and memory. */
@@ -410,18 +436,7 @@ apple9_lane_hazard(const struct agx_apple9_vir_instr *ins,
               producer->op == AGX_APPLE9_VIR_TEXTURE_SAMPLE) &&
              psrc.kind == A9_LOC_GPR)
             continue;
-         unsigned width = 1;
-         if (s == 0 && psrc.kind == A9_LOC_PUB) {
-            if (producer->op == AGX_APPLE9_VIR_TEXTURE_SAMPLE &&
-                producer->u.tex.form == AGX_APPLE9_TEX_FORM_GRAD) {
-               unsigned dim = producer->u.tex.dimension;
-               width = (dim == 3 || dim == 1 || dim == 4) ? 16 : 8;
-            } else if (producer->op == AGX_APPLE9_VIR_IMAGE_STORE) {
-               width = agx_apple9_image_store_pub_count(producer);
-            } else if (producer->op == AGX_APPLE9_VIR_BLOCK_IMAGE_STORE) {
-               width = 4;
-            }
-         }
+         unsigned width = apple9_src_width(producer, s);
          if (wkind == (enum a9_loc_kind)psrc.kind &&
              reg >= psrc.value && reg < psrc.value + width)
             return true;
@@ -478,9 +493,8 @@ apple9_completion_class(const struct agx_apple9_vir_instr *producer)
 {
    if (apple9_scalar_publication(producer))
       return AGX_APPLE9_COMPLETION_PUBLICATION;
-   /* Native T8132 Metal leaves device and threadgroup loads and returning
-    * atomics pending across fences and barriers. Threadgroup and private
-    * loads have fixed slots but are memory results too. Texture reads are
+   /* Native T8132 Metal leaves device, threadgroup, private, and SR loads and
+    * returning atomics pending across fences and barriers. Texture reads are
     * not: before a texture barrier Metal waits for a pending read_write
     * texture read, and our storage-image barriers have no such form. */
    switch (producer->op) {
@@ -491,11 +505,8 @@ apple9_completion_class(const struct agx_apple9_vir_instr *producer)
    case AGX_APPLE9_VIR_SHARED_ATOMIC:
    case AGX_APPLE9_VIR_SPILL_LOAD:
    case AGX_APPLE9_VIR_SPILL_STORE:
-      return AGX_APPLE9_COMPLETION_MEMORY;
    case AGX_APPLE9_VIR_GET_SR:
-      return apple9_fixed_producer_slot(producer)
-                ? AGX_APPLE9_COMPLETION_OTHER
-                : AGX_APPLE9_COMPLETION_MEMORY;
+      return AGX_APPLE9_COMPLETION_MEMORY;
    case AGX_APPLE9_VIR_TEXTURE_SAMPLE:
       return AGX_APPLE9_COMPLETION_TEXTURE;
    case AGX_APPLE9_VIR_IMAGE_STORE:
@@ -736,10 +747,9 @@ apple9_merge_pending(struct apple9_completion *to_state,
    }
 }
 
-/* Producers that may share a counting slot with each other. Scalar
- * publications share only with other scalar publications (never mixing with
- * memory/texture slots). Fixed producers, atomics and scratch traffic keep a
- * slot to themselves. */
+/* Producers that may share a counting slot with each other. Publications
+ * share only with other publications (never mixing with memory/texture slots).
+ * Fixed producers keep their hardware slots to themselves. */
 static bool
 apple9_shares_slot(const struct agx_apple9_vir_instr *ins)
 {
@@ -752,6 +762,8 @@ apple9_shares_slot(const struct agx_apple9_vir_instr *ins)
            ins->op == AGX_APPLE9_VIR_SHARED_ATOMIC ||
            ins->op == AGX_APPLE9_VIR_SPILL_LOAD ||
            ins->op == AGX_APPLE9_VIR_SPILL_STORE ||
+           ins->op == AGX_APPLE9_VIR_ITER_FLAT ||
+           ins->op == AGX_APPLE9_VIR_BLOCK_IMAGE_STORE ||
            ins->op == AGX_APPLE9_VIR_GET_SR);
 }
 
@@ -777,7 +789,7 @@ apple9_first_need(const struct agx_apple9_vir_instr *after,
       if (apple9_producer_hazard(ins, producer))
          return ins;
       for (unsigned s = 0; s < ins->nr_srcs; ++s) {
-         if (apple9_producer_matches_src(producer, a9_src_at(ins, s)))
+         if (apple9_producer_matches_instr_src(producer, ins, s))
             return ins;
       }
    }
@@ -1034,7 +1046,7 @@ agx_apple9_schedule_physical(struct agx_apple9_vir_program *program,
             bool needed =
                apple9_pending_hazard(ins, p, barrier, &arms, arms.of[i]);
             for (unsigned s = 0; s < ins->nr_srcs; ++s)
-               needed |= apple9_pending_matches_src(p, a9_src_at(ins, s));
+               needed |= apple9_pending_matches_instr_src(p, ins, s);
             if (!needed)
                continue;
             if (!fold && apple9_can_fold_pending(ins, p))
@@ -1153,13 +1165,12 @@ agx_apple9_schedule_physical(struct agx_apple9_vir_program *program,
             }
             if (!slot) {
                /* Samples and memory traffic share six completion tags.
-                * Prefer slot 1 for scalar publications so raw IOR(v, v)
-                * exports pack to 4B MOV4. Keep independent operations pending
-                * until a real hazard, consumer, or tag exhaustion requires
-                * their result handoff. */
-               unsigned first =
-                  (ins->op == AGX_APPLE9_VIR_TEXTURE_SAMPLE || for_pub) ? 1
-                  : ins->op == AGX_APPLE9_VIR_IMAGE_STORE ? 2 : 6;
+                * Prefer slot 1 ascending for publications and compact spill
+                * stores, and slot 6 descending for all other async producers
+                * so compact slot-1 encoders keep slot 1 free as long as
+                * possible. */
+               const unsigned first =
+                  (ins->op == AGX_APPLE9_VIR_TEXTURE_SAMPLE || for_pub) ? 1 : 6;
                const unsigned avoid = apple9_fixed_slots_ahead(ins, need);
                for (unsigned pass = 0; !slot && pass < 2; ++pass) {
                   for (unsigned p = 0; p < 6; ++p) {

@@ -482,7 +482,6 @@ struct agx_apple9_pub_layout_info {
    uint8_t skip_at;
    uint8_t skip_len;
    uint8_t compact_bound;
-   bool slot1_hazard;
    bool is_tex;
    bool rotate;
 };
@@ -496,21 +495,11 @@ enum agx_apple9_texture_form {
    AGX_APPLE9_TEX_FORM_GRAD = 2,
 };
 
-enum agx_apple9_get_sr_kind {
-   AGX_APPLE9_GET_SR_SYNC = 0,
-   AGX_APPLE9_GET_SR_ASYNC = 1,
-   AGX_APPLE9_GET_SR_FIXED_SLOT1 = 2,
-   AGX_APPLE9_GET_SR_ZEXT16 = 3,
-   AGX_APPLE9_GET_SR_16 = 4,
-};
-
 enum agx_apple9_pub_mov_flags {
    AGX_APPLE9_PUB_MOV_NORMAL          = 0u,
    AGX_APPLE9_PUB_MOV_PAIR_LANE_MAJOR = 1u,
    AGX_APPLE9_PUB_MOV_PAIR_SPLIT      = 2u,
    AGX_APPLE9_PUB_MOV_MODE_MASK       = 3u,
-   /* Preserves the slot-1 resource hazard of IMAGE_WRITE_PARAMS*. */
-   AGX_APPLE9_PUB_MOV_SLOT1_HAZARD    = 1u << 2,
 };
 
 enum agx_apple9_vir_kind {
@@ -901,8 +890,11 @@ union agx_apple9_vir_extra {
 
    /* AGX_APPLE9_VIR_EXTRA_SR (1 byte): AGX_APPLE9_VIR_GET_SR. */
    struct {
-      /* enum agx_apple9_get_sr_kind. */
-      uint8_t kind;
+      /* 16-bit 0x04 encoding (false = 32-bit 0x0C encoding). */
+      bool is_16bit : 1;
+      /* Pre-expansion pseudo: emit 16-bit GET_SR + ZERO_HI16. */
+      bool zext16 : 1;
+      uint8_t _pad : 6;
    } sr;
 
    /* AGX_APPLE9_VIR_EXTRA_FENCE (2 bytes): DEVICE_FENCE, TILE_FENCE. */
@@ -1256,9 +1248,6 @@ agx_apple9_instr_fixed_producer_slot(const struct agx_apple9_vir_instr *ins)
 {
    if (agx_apple9_vir_is_pseudo(ins))
       return 0;
-   if (ins->op == AGX_APPLE9_VIR_GET_SR &&
-       ins->u.sr.kind == AGX_APPLE9_GET_SR_FIXED_SLOT1)
-      return AGX_APPLE9_SCOREBOARD_SLOT_1;
    const struct agx_apple9_vir_opcode_info *info =
       agx_apple9_vir_opcode_info((enum agx_apple9_vir_opcode)ins->op);
    return info ? info->fixed_producer_slot : 0;
@@ -2021,6 +2010,8 @@ bool
 agx_apple9_validate_vir_allocation(const struct agx_apple9_vir_program *program,
                                    const char **reason);
 
+bool agx_apple9_expand_pub_tuples(struct agx_apple9_vir_program *program,
+                                  const char **reason);
 bool agx_apple9_expand_pseudos(struct agx_apple9_vir_program *program,
                                const char **reason);
 
