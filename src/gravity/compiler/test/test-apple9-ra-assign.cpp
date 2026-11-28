@@ -152,30 +152,6 @@ verify_binary_emission(const agx_apple9_vir_program *p)
    unsigned total_bytes = 0;
    for (unsigned i = 0; i < p->instruction_count; ++i) {
       const agx_apple9_vir_instr *ins = a9_test_instr(p, i);
-      if (ins->op == AGX_APPLE9_VIR_DEVICE_STORE) {
-         /* Device stores use the scalar/vector helper packers directly. */
-         agx_apple9_packed_instruction packed = {};
-         unsigned gprs = agx_apple9_mem_data_gprs(ins);
-         bool ok = false;
-         if (ins->u.mem.components == 1) {
-            ok = agx_apple9_pack_device_store_scalar(
-               a9_src_at(ins, 0).value,
-               a9_src_at(ins, 1).value, ins->immediate,
-               ins->u.mem.bits,
-               static_cast<agx_apple9_scoreboard_slot>(ins->scoreboard_slot),
-               !a9_src_live(ins, 1), &packed);
-         } else {
-            ok = agx_apple9_pack_device_store_vector_u32(
-               a9_src_at(ins, 0).value,
-               a9_src_at(ins, gprs).value, ins->immediate,
-               ins->u.mem.components,
-               static_cast<agx_apple9_scoreboard_slot>(ins->scoreboard_slot),
-               !a9_src_live(ins, gprs), &packed);
-         }
-         EXPECT_TRUE(ok) << "pack device store failed at insn " << i;
-         total_bytes += packed.length;
-         continue;
-      }
       agx_apple9_packed_instruction packed = {};
       reason = nullptr;
       EXPECT_TRUE(agx_apple9_pack_vir_instruction(ins, &packed, &reason))
@@ -1667,8 +1643,8 @@ TEST_F(Apple9RaAssignTest, IandnPendingSrc1NeverCommutesInPhysicalScoreboard)
          saw_iandn = true;
          EXPECT_NE(ins->srcs[0].value, load_reg);
          EXPECT_EQ(ins->srcs[1].value, load_reg);
-         EXPECT_EQ(ins->scoreboard_slot, AGX_APPLE9_SCOREBOARD_SLOT_NONE);
-         EXPECT_TRUE(saw_wait);
+         EXPECT_EQ(ins->wait_mask, agx_apple9_slot_mask(load_slot));
+         EXPECT_FALSE(saw_wait);
       }
    }
    ASSERT_TRUE(saw_iandn);
@@ -1811,7 +1787,7 @@ TEST_F(Apple9RaAssignTest, CollectCacheLruZeroCopyBypassAndCompactR64Steering)
          srcs, 3, 0);
       agx_apple9_last_instr(&p)->u.mem.components = 1;
       agx_apple9_last_instr(&p)->u.mem.bits = 32;
-      agx_apple9_last_instr(&p)->scoreboard_slot =
+      agx_apple9_last_instr(&p)->producer_scoreboard_slot =
          AGX_APPLE9_SCOREBOARD_SLOT_AUTO;
       agx_apple9_last_instr(&p)->u.mem.device_load_index_kind =
          AGX_APPLE9_DEVICE_LOAD_INDEX_RETAINED_GPR;
@@ -1824,7 +1800,7 @@ TEST_F(Apple9RaAssignTest, CollectCacheLruZeroCopyBypassAndCompactR64Steering)
             hot, 3, 0);
          agx_apple9_last_instr(&p)->u.mem.components = 1;
          agx_apple9_last_instr(&p)->u.mem.bits = 32;
-         agx_apple9_last_instr(&p)->scoreboard_slot =
+         agx_apple9_last_instr(&p)->producer_scoreboard_slot =
             AGX_APPLE9_SCOREBOARD_SLOT_AUTO;
          agx_apple9_last_instr(&p)->u.mem.device_load_index_kind =
             AGX_APPLE9_DEVICE_LOAD_INDEX_RETAINED_GPR;

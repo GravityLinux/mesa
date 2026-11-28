@@ -39,16 +39,19 @@ enum agx_apple9_width {
 };
 
 /*
- * Apple9 instructions encode pending-result dependencies in one of seven
- * physical layouts. VIR names at most one logical slot for every consumer;
- * packing translates it into either a binary slot index or a one-hot mask.
+ * Apple9 instructions encode pending-result dependencies in one of nine
+ * physical layouts. VIR stores a 6-bit wait_mask (bits 0..5 = slots 1..6);
+ * packing translates it into either a binary slot index (popcount <= 1) or a
+ * 6-bit bitmask.
  */
 enum agx_apple9_dependency_layout {
    AGX_APPLE9_DEPENDENCY_NONE = 0,
    AGX_APPLE9_DEPENDENCY_INDEX_29_31,
+   AGX_APPLE9_DEPENDENCY_INDEX_39_41,
    AGX_APPLE9_DEPENDENCY_INDEX_45_47,
    AGX_APPLE9_DEPENDENCY_INDEX_61_63,
    AGX_APPLE9_DEPENDENCY_MASK_12_17,
+   AGX_APPLE9_DEPENDENCY_MASK_39_41_148_150,
    AGX_APPLE9_DEPENDENCY_MASK_45_47_61_63,
    AGX_APPLE9_DEPENDENCY_MASK_61_63_77_79,
    AGX_APPLE9_DEPENDENCY_MASK_61_63_93_95,

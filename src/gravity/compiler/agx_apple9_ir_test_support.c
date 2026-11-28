@@ -188,7 +188,7 @@ agx_apple9_vir_key(const struct agx_apple9_vir_program *program,
          copy.half_op = I->half_op;
          copy.nr_srcs = I->nr_srcs;
          copy.producer_scoreboard_slot = I->producer_scoreboard_slot;
-         copy.scoreboard_slot = I->scoreboard_slot;
+         copy.wait_mask = I->wait_mask;
          switch (agx_apple9_vir_extra_kind(I->op)) {
          case AGX_APPLE9_VIR_EXTRA_NONE:
             break;
@@ -248,7 +248,6 @@ agx_apple9_vir_key(const struct agx_apple9_vir_program *program,
             copy.u.sr = I->u.sr;
             break;
          case AGX_APPLE9_VIR_EXTRA_FENCE:
-            copy.u.fence.slot_mask = I->u.fence.slot_mask;
             copy.u.fence.block_store = I->u.fence.block_store;
             break;
          }
@@ -351,7 +350,7 @@ static inline bool
 apple9_instr_waits_slot(const struct agx_apple9_vir_instr *ins, unsigned slot)
 {
    return slot >= 1 && slot <= 6 &&
-          (ins->scoreboard_slot == slot ||
+          ((ins->wait_mask & BITFIELD_BIT(slot - 1)) ||
            (ins->op == AGX_APPLE9_VIR_WAIT &&
             (ins->immediate & BITFIELD_BIT(slot - 1))));
 }
@@ -614,7 +613,7 @@ agx_apple9_validate_vir_allocation(const struct agx_apple9_vir_program *program,
          if (!a9_dst_is_gpr(instruction->dst) || instruction->dst.comps != 1 ||
              instruction->immediate != 0 ||
              instruction->producer_scoreboard_slot != AGX_APPLE9_SCOREBOARD_SLOT_NONE ||
-             instruction->scoreboard_slot != AGX_APPLE9_SCOREBOARD_SLOT_NONE ||
+             instruction->wait_mask != 0 ||
              instruction->dst.value > APPLE9_LAST_ALLOCATABLE_GPR) {
             if (reason) *reason = "Apple9 PHI has an invalid VIR contract";
             return false;
@@ -626,7 +625,7 @@ agx_apple9_validate_vir_allocation(const struct agx_apple9_vir_program *program,
                    (instruction->immediate == 0 ||
                     instruction->immediate == AGX_APPLE9_ABI_RETURN_KEEP_LIVE) &&
                    instruction->producer_scoreboard_slot == AGX_APPLE9_SCOREBOARD_SLOT_NONE &&
-                   instruction->scoreboard_slot == AGX_APPLE9_SCOREBOARD_SLOT_NONE;
+                   !(instruction->wait_mask & ~BITFIELD_MASK(6));
          for (unsigned s = 0; ok && s < instruction->nr_srcs; ++s) {
             struct a9_src src = a9_src_at(instruction, s);
             if (a9_src_is_gpr(src))
@@ -644,7 +643,7 @@ agx_apple9_validate_vir_allocation(const struct agx_apple9_vir_program *program,
                    instruction->dst.value <= AGX_APPLE9_GPR_COUNT - comps &&
                    instruction->nr_srcs == comps &&
                    instruction->producer_scoreboard_slot == AGX_APPLE9_SCOREBOARD_SLOT_NONE &&
-                   instruction->scoreboard_slot == AGX_APPLE9_SCOREBOARD_SLOT_NONE;
+                   instruction->wait_mask == 0;
          bool identity = true, disjoint = true;
          for (unsigned d = 0; ok && d < comps; ++d) {
             struct a9_src sd = a9_src_at(instruction, d);
@@ -756,28 +755,19 @@ agx_apple9_validate_vir_allocation(const struct agx_apple9_vir_program *program,
          break;
       }
       case AGX_APPLE9_VIR_TILE_FENCE:
-         if (instruction->scoreboard_slot != AGX_APPLE9_SCOREBOARD_SLOT_NONE) {
-            bool valid_producer = false;
-            unsigned slot = instruction->scoreboard_slot;
-            if (instruction->u.fence.block_store && instruction->immediate == 0x300 &&
-                slot >= AGX_APPLE9_SCOREBOARD_SLOT_1 &&
-                slot <= AGX_APPLE9_SCOREBOARD_SLOT_6) {
-               for (const struct agx_apple9_vir_instr *prev =
-                       agx_apple9_instr_prev(instruction);
-                    prev; prev = agx_apple9_instr_prev(prev)) {
-                  if (prev->op == AGX_APPLE9_VIR_BLOCK_IMAGE_STORE &&
-                      prev->producer_scoreboard_slot == slot) {
-                     valid_producer = true;
-                     break;
-                  }
-                  if (prev->producer_scoreboard_slot == slot ||
-                      prev->scoreboard_slot == slot ||
-                      (prev->op == AGX_APPLE9_VIR_WAIT &&
-                       (prev->immediate & BITFIELD_BIT(slot - 1))))
-                     break;
+         if (instruction->u.fence.block_store && instruction->wait_mask) {
+            bool saw_block_store = false;
+            for (const struct agx_apple9_vir_instr *prev =
+                    agx_apple9_instr_prev(instruction);
+                 prev; prev = agx_apple9_instr_prev(prev)) {
+               if (prev->op == AGX_APPLE9_VIR_BLOCK_IMAGE_STORE &&
+                   (instruction->wait_mask &
+                    agx_apple9_slot_mask(prev->producer_scoreboard_slot))) {
+                  saw_block_store = true;
+                  break;
                }
             }
-            if (!valid_producer) {
+            if (!saw_block_store) {
                if (reason)
                   *reason = "Apple9 tile fence wait requires a preceding block image store on the waited slot";
                return false;
@@ -1262,6 +1252,7 @@ a9_test_pack_device_load(unsigned dst, unsigned index, unsigned binding,
    const unsigned gprs = u16_vec ? comps / 2 : comps;
    const bool no_index = index_kind == AGX_APPLE9_DEVICE_LOAD_INDEX_NONE;
    if (dst >= AGX_APPLE9_GPR_COUNT || dst + gprs > AGX_APPLE9_GPR_COUNT ||
+       incoming_slot > AGX_APPLE9_SCOREBOARD_SLOT_6 ||
        (!no_index && index >= AGX_APPLE9_GPR_COUNT) ||
        (!no_index &&
         index_kind != AGX_APPLE9_DEVICE_LOAD_INDEX_RETAINED_GPR &&
@@ -1290,7 +1281,7 @@ a9_test_pack_device_load(unsigned dst, unsigned index, unsigned binding,
       },
       .nr_srcs = 1,
       .producer_scoreboard_slot = producer_slot,
-      .scoreboard_slot = incoming_slot,
+      .wait_mask = agx_apple9_slot_mask(incoming_slot),
    };
    if (!agx_apple9_pack_vir_instruction(&ins, packed, NULL))
       return false;
@@ -1368,7 +1359,8 @@ a9_test_pack_device_store(unsigned data, unsigned index, unsigned binding,
    const bool u16_vec = bits == 16 && (comps == 2 || comps == 4);
    const unsigned gprs = u16_vec ? comps / 2 : comps;
    if (data >= AGX_APPLE9_GPR_COUNT || data + gprs > AGX_APPLE9_GPR_COUNT ||
-       index >= AGX_APPLE9_GPR_COUNT)
+       index >= AGX_APPLE9_GPR_COUNT ||
+       scoreboard_slot > AGX_APPLE9_SCOREBOARD_SLOT_6)
       return false;
    struct a9_src ext_srcs[5] = {0};
    struct agx_apple9_vir_instr ins = {
@@ -1387,7 +1379,7 @@ a9_test_pack_device_store(unsigned data, unsigned index, unsigned binding,
       },
       .nr_srcs = gprs + 1,
       .ext_srcs = (gprs + 1 > A9_INLINE_SRCS) ? ext_srcs : NULL,
-      .scoreboard_slot = scoreboard_slot,
+      .wait_mask = agx_apple9_slot_mask(scoreboard_slot),
    };
    for (unsigned c = 0; c < gprs; ++c)
       *a9_src_ptr(&ins, c) = a9_kill(a9_gpr(data + c));
@@ -1445,7 +1437,8 @@ agx_apple9_pack_device_atomic(
 {
    const unsigned comps = op == AGX_APPLE9_ATOMIC_CMPXCHG ? 2u : 1u;
    if (index >= AGX_APPLE9_GPR_COUNT || data >= AGX_APPLE9_GPR_COUNT ||
-       data + comps > AGX_APPLE9_GPR_COUNT || binding >= 128)
+       data + comps > AGX_APPLE9_GPR_COUNT || binding >= 128 ||
+       input_dependency > AGX_APPLE9_SCOREBOARD_SLOT_6)
       return false;
    struct agx_apple9_vir_instr ins = {
       .op = AGX_APPLE9_VIR_DEVICE_ATOMIC,
@@ -1463,7 +1456,7 @@ agx_apple9_pack_device_atomic(
       .producer_scoreboard_slot =
          discard_result ? AGX_APPLE9_SCOREBOARD_SLOT_NONE
                         : AGX_APPLE9_SCOREBOARD_SLOT_6,
-      .scoreboard_slot = input_dependency,
+      .wait_mask = agx_apple9_slot_mask(input_dependency),
    };
    for (unsigned c = 0; c < comps; ++c)
       ins.srcs[c] = a9_gpr(data + c);
@@ -1484,11 +1477,10 @@ a9_test_expand_and_pack(const struct agx_apple9_vir_instr *ins,
 
    /* Validate the original pseudo's dependency contract before expansion can
     * clear scoreboard fields on emitted sub-instructions (e.g. GET_SR_ZEXT16). */
-   const enum agx_apple9_dependency_layout layout =
-      agx_apple9_instr_dependency_layout(ins);
-   if (ins->scoreboard_slot > AGX_APPLE9_SCOREBOARD_SLOT_6 ||
-       (layout == AGX_APPLE9_DEPENDENCY_NONE &&
-        ins->scoreboard_slot != AGX_APPLE9_SCOREBOARD_SLOT_NONE)) {
+   const enum agx_apple9_wait_kind wkind = agx_apple9_encodable_wait_kind(ins);
+   if ((ins->wait_mask & ~BITFIELD_MASK(6)) ||
+       (wkind == AGX_APPLE9_WAIT_NONE && ins->wait_mask != 0) ||
+       (wkind == AGX_APPLE9_WAIT_INDEX && util_bitcount(ins->wait_mask) > 1)) {
       if (reason)
          *reason =
             "Apple9 instruction dependency does not fit its encoding layout";

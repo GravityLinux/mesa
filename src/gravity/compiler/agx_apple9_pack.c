@@ -28,19 +28,22 @@ set_bits(uint8_t *encoded, unsigned start, unsigned width, uint64_t value)
 }
 
 static bool
-agx_apple9_dependency_slot_valid(enum agx_apple9_dependency_layout layout,
-                             uint8_t slot)
+agx_apple9_dependency_mask_valid(enum agx_apple9_dependency_layout layout,
+                                 uint8_t wait_mask)
 {
-   if (slot > AGX_APPLE9_SCOREBOARD_SLOT_6)
+   if (wait_mask & ~BITFIELD_MASK(6))
       return false;
 
    switch (layout) {
    case AGX_APPLE9_DEPENDENCY_NONE:
-      return slot == AGX_APPLE9_SCOREBOARD_SLOT_NONE;
+      return wait_mask == 0;
    case AGX_APPLE9_DEPENDENCY_INDEX_29_31:
+   case AGX_APPLE9_DEPENDENCY_INDEX_39_41:
    case AGX_APPLE9_DEPENDENCY_INDEX_45_47:
    case AGX_APPLE9_DEPENDENCY_INDEX_61_63:
+      return util_bitcount(wait_mask) <= 1;
    case AGX_APPLE9_DEPENDENCY_MASK_12_17:
+   case AGX_APPLE9_DEPENDENCY_MASK_39_41_148_150:
    case AGX_APPLE9_DEPENDENCY_MASK_45_47_61_63:
    case AGX_APPLE9_DEPENDENCY_MASK_61_63_77_79:
    case AGX_APPLE9_DEPENDENCY_MASK_61_63_93_95:
@@ -52,10 +55,13 @@ agx_apple9_dependency_slot_valid(enum agx_apple9_dependency_layout layout,
 
 static bool
 apple9_pack_dependency(uint8_t *bytes, unsigned length,
-                       enum agx_apple9_dependency_layout layout, uint8_t slot)
+                       enum agx_apple9_dependency_layout layout,
+                       uint8_t wait_mask)
 {
-   if (!agx_apple9_dependency_slot_valid(layout, slot))
+   if (!agx_apple9_dependency_mask_valid(layout, wait_mask))
       return false;
+
+   const unsigned slot = util_last_bit(wait_mask);
 
    switch (layout) {
    case AGX_APPLE9_DEPENDENCY_NONE:
@@ -64,6 +70,11 @@ apple9_pack_dependency(uint8_t *bytes, unsigned length,
       if (length * 8 < 32)
          return false;
       set_bits(bytes, 29, 3, slot);
+      return true;
+   case AGX_APPLE9_DEPENDENCY_INDEX_39_41:
+      if (length * 8 < 42)
+         return false;
+      set_bits(bytes, 39, 3, slot);
       return true;
    case AGX_APPLE9_DEPENDENCY_INDEX_45_47:
       if (length * 8 < 48)
@@ -78,8 +89,13 @@ apple9_pack_dependency(uint8_t *bytes, unsigned length,
    case AGX_APPLE9_DEPENDENCY_MASK_12_17:
       if (length * 8 < 18)
          return false;
-      set_bits(bytes, 12, 6,
-               slot == AGX_APPLE9_SCOREBOARD_SLOT_NONE ? 0 : 1u << (slot - 1));
+      set_bits(bytes, 12, 6, wait_mask);
+      return true;
+   case AGX_APPLE9_DEPENDENCY_MASK_39_41_148_150:
+      if (length * 8 < 151)
+         return false;
+      set_bits(bytes, 39, 3, wait_mask & 0x7u);
+      set_bits(bytes, 148, 3, (wait_mask >> 3) & 0x7u);
       return true;
    case AGX_APPLE9_DEPENDENCY_MASK_45_47_61_63:
    case AGX_APPLE9_DEPENDENCY_MASK_61_63_77_79:
@@ -89,15 +105,8 @@ apple9_pack_dependency(uint8_t *bytes, unsigned length,
          (layout == AGX_APPLE9_DEPENDENCY_MASK_61_63_93_95 ? 32 : 16);
       if (length * 8 < second + 3)
          return false;
-      set_bits(bytes, offset, 3,
-               slot >= AGX_APPLE9_SCOREBOARD_SLOT_1 &&
-                     slot <= AGX_APPLE9_SCOREBOARD_SLOT_3
-                  ? 1u << (slot - 1)
-                  : 0);
-      set_bits(bytes, second, 3,
-               slot >= AGX_APPLE9_SCOREBOARD_SLOT_4
-                  ? 1u << (slot - AGX_APPLE9_SCOREBOARD_SLOT_4)
-                  : 0);
+      set_bits(bytes, offset, 3, wait_mask & 0x7u);
+      set_bits(bytes, second, 3, (wait_mask >> 3) & 0x7u);
       return true;
    }
    }
@@ -760,18 +769,19 @@ pack_fma_common(const struct agx_apple9_vir_instr *I,
       (inline_mask & 2) ? 0 : source[1],
       (inline_mask & 4) ? 0 : source[2],
    };
+   const bool multi_wait = util_bitcount(I->wait_mask) >= 2;
    bool extended = !!(abs_mask & 3);
-   bool sat = !extended && I->saturate;
-   if (!extended && !sat &&
-       I->scoreboard_slot == AGX_APPLE9_SCOREBOARD_SLOT_NONE &&
+   bool wide_mask = !extended && (I->saturate || multi_wait);
+   if (!extended && !wide_mask &&
+       I->wait_mask == 0 &&
        !inline_mask && !abs_mask && !neg_mask &&
        !half_mask && !hi_mask && !sext_mask &&
        try_pack_fma4(dst, g[0], g[1], g[2], live, is_half, packed, packed_layout))
       return true;
 
    bool compact =
-      !is_half && !extended && !sat &&
-      I->scoreboard_slot == AGX_APPLE9_SCOREBOARD_SLOT_NONE &&
+      !is_half && !extended && !wide_mask &&
+      I->wait_mask == 0 &&
       !abs_mask && !neg_mask && !half_mask &&
       !(inline_mask & ~2u) &&
       !(I->srcs[1].kind == A9_LOC_IMM && (source[1] >> 31)) &&
@@ -843,7 +853,7 @@ pack_fma_common(const struct agx_apple9_vir_instr *I,
       set_bits(bytes, 32, 2, 3);
       set_bits(bytes, 80, 2, abs_mask & 3);
       *packed_layout = AGX_APPLE9_DEPENDENCY_MASK_61_63_77_79;
-   } else if (sat) {
+   } else if (wide_mask) {
       set_bits(bytes, 32, 2, 2);
       *packed_layout = AGX_APPLE9_DEPENDENCY_MASK_61_63_77_79;
    } else {
@@ -851,7 +861,7 @@ pack_fma_common(const struct agx_apple9_vir_instr *I,
    }
    if (I->saturate)
       set_bits(bytes, 73, 1, 1);
-   packed_init(packed, bytes, compact ? 6 : extended ? 12 : sat ? 10 : 8);
+   packed_init(packed, bytes, compact ? 6 : extended ? 12 : wide_mask ? 10 : 8);
    return true;
 }
 
@@ -951,7 +961,8 @@ pack_half_alu(const struct agx_apple9_vir_instr *I,
    if ((I->op == AGX_APPLE9_VIR_HSUB) ^ !!(neg_mask & 2))
       set_bits(bytes, 43, 1, 1);
    unsigned length = 6;
-   if (abs_mask || I->saturate || (neg_mask & 1)) {
+   const bool multi_wait = util_bitcount(I->wait_mask) >= 2;
+   if (abs_mask || I->saturate || (neg_mask & 1) || multi_wait) {
       set_bits(bytes, 32, 2, abs_mask ? 2 : 1);
       set_bits(bytes, 49, 1, neg_mask & 1);
       set_bits(bytes, 57, 1, I->saturate);
@@ -1042,10 +1053,12 @@ pack_float2(const struct agx_apple9_vir_instr *instruction,
       packed_init(packed, bytes, 8);
    } else {
       const bool has_abs = abs_mask != 0;
-      const bool needs_ext = has_abs || instruction->saturate || !!(neg_mask & 1u);
+      const bool multi_wait = util_bitcount(instruction->wait_mask) >= 2;
+      const bool needs_ext =
+         has_abs || instruction->saturate || !!(neg_mask & 1u) || multi_wait;
       const bool is_base =
          !needs_ext &&
-         instruction->scoreboard_slot == AGX_APPLE9_SCOREBOARD_SLOT_NONE &&
+         instruction->wait_mask == 0 &&
          instruction->srcs[0].kind != A9_LOC_UNIFORM &&
          instruction->srcs[1].kind != A9_LOC_UNIFORM &&
          !instruction->srcs[0].hi && !instruction->srcs[1].hi &&
@@ -1180,6 +1193,7 @@ pack_logic(const struct agx_apple9_vir_instr *I,
       const unsigned dst = I->dst.value;
       if (I->op == AGX_APPLE9_VIR_IOR && source[0] == source[1] &&
           dst < 64 && source[0] < AGX_APPLE9_GPR_COUNT &&
+          util_bitcount(I->wait_mask) <= 1 &&
           (!is_export || I->producer_scoreboard_slot <= AGX_APPLE9_SCOREBOARD_SLOT_1)) {
          const bool src_live = !!(live & 3u);
          uint8_t compact_bytes[4];
@@ -1191,7 +1205,7 @@ pack_logic(const struct agx_apple9_vir_instr *I,
             return true;
          }
       }
-      if (!is_export && I->scoreboard_slot == AGX_APPLE9_SCOREBOARD_SLOT_NONE &&
+      if (!is_export && I->wait_mask == 0 &&
           dst < 64 && source[0] < 64 && source[1] < 64 &&
           I->op != AGX_APPLE9_VIR_IANDN) {
          const unsigned bitop = I->op == AGX_APPLE9_VIR_IAND ? 2u
@@ -1235,7 +1249,7 @@ pack_uniform_store(const struct agx_apple9_vir_instr *I,
       if (regs[s] >= AGX_APPLE9_GPR_COUNT)
          return false;
    }
-   if (copy && I->immediate < 64) {
+   if (copy && I->immediate < 64 && util_bitcount(I->wait_mask) <= 1) {
       const bool src_live = !I->srcs[0].kill;
       uint8_t compact_bytes[4];
       if (agx_apple9_encode_mov4(compact_bytes, I->immediate, regs[0],
@@ -1363,7 +1377,8 @@ pack_select(const struct agx_apple9_vir_instr *instruction,
       if (instruction->srcs[s].neg) neg_mask |= bit;
       if (instruction->srcs[s].kind == A9_LOC_IMM) imm_mask |= bit;
    }
-   bool extended = !half && !!(abs_mask & 3u);
+   const bool multi_wait = util_bitcount(instruction->wait_mask) >= 2;
+   bool extended = !half && (!!(abs_mask & 3u) || multi_wait);
    if ((imm_mask & 1) ||
        ((imm_mask & 14) && half) ||
        ((abs_mask | neg_mask) & imm_mask) ||
@@ -1757,7 +1772,8 @@ pack_device_atomic(const struct agx_apple9_vir_instr *I,
 
 static bool
 pack_texture_sample(const struct agx_apple9_vir_instr *instruction,
-                    struct agx_apple9_packed_instruction *packed)
+                    struct agx_apple9_packed_instruction *packed,
+                    enum agx_apple9_dependency_layout *packed_layout)
 {
    const bool has_tex_bindless =
       instruction->u.tex.texture_bindless || instruction->u.tex.texture_uniform_bindless;
@@ -1923,8 +1939,7 @@ pack_texture_sample(const struct agx_apple9_vir_instr *instruction,
                           (instruction->u.tex.offset >> 4) & 15,
                           (instruction->u.tex.offset >> 8) & 15);
    }
-   if (has_tex_bindless || dst + instruction->dst.comps > 64 ||
-       coord >= 32) {
+   if (agx_apple9_texture_sample_is_wide(instruction)) {
       uint8_t wide[20] = {0};
       memcpy(wide, bytes, 14);
       wide[9] |= 0x02;
@@ -1934,7 +1949,6 @@ pack_texture_sample(const struct agx_apple9_vir_instr *instruction,
          const unsigned texture_src = instruction->nr_srcs - table_sources;
          wide[10] |= 0x80;
          wide[15] = 0x20;
-         wide[18] = 0x40;
          unsigned texture_reg = instruction->u.tex.texture_uniform_bindless
                                    ? instruction->u.tex.texture_index
                                    : a9_src_at(instruction, texture_src).value;
@@ -1962,9 +1976,11 @@ pack_texture_sample(const struct agx_apple9_vir_instr *instruction,
                   : !a9_src_live(instruction, instruction->nr_srcs - 1));
          }
       }
+      *packed_layout = AGX_APPLE9_DEPENDENCY_MASK_39_41_148_150;
       packed_init(packed, wide, sizeof(wide));
       return true;
    }
+   *packed_layout = AGX_APPLE9_DEPENDENCY_INDEX_39_41;
    packed_init(packed, bytes, sizeof(bytes));
    return true;
 }
@@ -2038,7 +2054,7 @@ pack_vir_instruction_body(const struct agx_apple9_vir_instr *instruction,
    case AGX_APPLE9_VIR_DEVICE_ATOMIC:
       return pack_device_atomic(instruction, packed);
    case AGX_APPLE9_VIR_TEXTURE_SAMPLE:
-      return pack_texture_sample(instruction, packed);
+      return pack_texture_sample(instruction, packed, packed_layout);
    case AGX_APPLE9_VIR_IMAD:
       return pack_imad(instruction, packed);
    case AGX_APPLE9_VIR_FMA:
@@ -2199,7 +2215,7 @@ agx_apple9_pack_vir_instruction(const struct agx_apple9_vir_instr *instruction,
                                   reason))
       return false;
 
-   if (!agx_apple9_dependency_slot_valid(packed_layout, instruction->scoreboard_slot)) {
+   if (!agx_apple9_dependency_mask_valid(packed_layout, instruction->wait_mask)) {
       if (reason != NULL)
          *reason =
             "Apple9 instruction dependency does not fit its encoding layout";
@@ -2207,7 +2223,7 @@ agx_apple9_pack_vir_instruction(const struct agx_apple9_vir_instr *instruction,
    }
 
    if (!apple9_pack_dependency(packed->bytes, packed->length, packed_layout,
-                               instruction->scoreboard_slot)) {
+                               instruction->wait_mask)) {
       if (reason != NULL)
          *reason = "Apple9 could not encode the instruction dependency";
       return false;

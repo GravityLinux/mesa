@@ -1299,7 +1299,7 @@ a9_emit_local_load(struct agx_apple9_vir_program *program, bool is_private,
    ins->u.mem.bits = bits == 32 ? 0 : bits;
    ins->u.mem.components = components;
    ins->producer_scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_AUTO;
-   ins->scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_NONE;
+   ins->wait_mask = 0;
    return ins->dst.value;
 }
 
@@ -1686,7 +1686,7 @@ agx_apple9_vir_emit_device_atomic(
     * use mask zero. A direct pending-load input receives its actual producer
     * slot from the common scoreboard pass. This is independent of
     * returned-result publication below. */
-   instruction->scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_NONE;
+   instruction->wait_mask = 0;
    /* Returning atomics join the common six-slot allocator. The adjacent
     * DEVICE_ATOMIC_RESULT record names both the selected slot and landing GPR;
     * discarded atomics publish no result. */
@@ -2934,7 +2934,7 @@ agx_apple9_expand_pub_tuple_instr(struct agx_apple9_vir_program *program,
             .srcs = {ps},
             .immediate = split ? AGX_APPLE9_PUB_MOV_PAIR_SPLIT
                                : AGX_APPLE9_PUB_MOV_PAIR_LANE_MAJOR,
-            .scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_NONE,
+            .wait_mask = 0,
             .producer_scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_NONE,
          };
          if (!agx_apple9_vir_insert_before(program, ins, &mov)) {
@@ -2983,7 +2983,7 @@ agx_apple9_expand_pub_tuple_instr(struct agx_apple9_vir_program *program,
             .nr_srcs = 2,
             .srcs = {sc, s2},
             .param_export = true,
-            .scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_NONE,
+            .wait_mask = 0,
             .producer_scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_NONE,
          };
          if (!agx_apple9_vir_insert_before(program, ins, &mul)) {
@@ -3005,7 +3005,7 @@ agx_apple9_expand_pub_tuple_instr(struct agx_apple9_vir_program *program,
    if (ins->nr_srcs != linfo->count ||
        ins->dst.comps != linfo->comps ||
        ins->producer_scoreboard_slot != AGX_APPLE9_SCOREBOARD_SLOT_NONE ||
-       ins->scoreboard_slot != AGX_APPLE9_SCOREBOARD_SLOT_NONE ||
+       ins->wait_mask != 0 ||
        base > linfo->max_base ||
        (base & (linfo->align - 1u))) {
       if (reason)
@@ -3035,7 +3035,7 @@ agx_apple9_expand_pub_tuple_instr(struct agx_apple9_vir_program *program,
          .nr_srcs = 1,
          .srcs = {ps},
          .immediate = AGX_APPLE9_PUB_MOV_NORMAL,
-         .scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_NONE,
+         .wait_mask = 0,
          .producer_scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_NONE,
       };
       if (!agx_apple9_vir_insert_before(program, ins, &mov)) {
@@ -3120,8 +3120,7 @@ agx_apple9_expand_pseudos(struct agx_apple9_vir_program *program,
                   .immediate = (pair << 8) | b9,
                   .nr_srcs = 2,
                   .producer_scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_NONE,
-                  .scoreboard_slot = pair == 0 ? ins->scoreboard_slot
-                                               : AGX_APPLE9_SCOREBOARD_SLOT_NONE,
+                  .wait_mask = pair == 0 ? ins->wait_mask : 0u,
                };
                for (unsigned k = 0; k < 2; ++k) {
                   const unsigned s = 2 * pair + k;
@@ -3176,8 +3175,7 @@ agx_apple9_expand_pseudos(struct agx_apple9_vir_program *program,
                   .srcs = {ps},
                   .immediate = (bfloat ? AGX_APPLE9_HALF_CONV_BFLOAT : 0u) |
                                (s ? AGX_APPLE9_HALF_CONV_DST_HI : 0u),
-                  .scoreboard_slot = s == 0 ? ins->scoreboard_slot
-                                            : AGX_APPLE9_SCOREBOARD_SLOT_NONE,
+                  .wait_mask = s == 0 ? ins->wait_mask : 0u,
                   .producer_scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_NONE,
                };
                if (!agx_apple9_vir_insert_before(program, ins, &part)) {
@@ -3207,14 +3205,14 @@ agx_apple9_expand_pseudos(struct agx_apple9_vir_program *program,
                .nr_srcs = 1,
                .srcs = {a9_src_at(ins, 0)},
                .immediate = bfloat ? AGX_APPLE9_HALF_CONV_BFLOAT : 0u,
-               .scoreboard_slot = ins->scoreboard_slot,
+               .wait_mask = ins->wait_mask,
                .producer_scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_NONE,
             };
             struct agx_apple9_vir_instr zero_hi = {
                .op = AGX_APPLE9_VIR_ZERO_HI16,
                .dst = ins->dst,
                .nr_srcs = 0,
-               .scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_NONE,
+               .wait_mask = 0,
                .producer_scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_NONE,
             };
             if (!agx_apple9_vir_insert_before(program, ins, &conv) ||
@@ -3247,7 +3245,7 @@ agx_apple9_expand_pseudos(struct agx_apple9_vir_program *program,
                .immediate = ins->op == AGX_APPLE9_VIR_BFSUB ? AGX_APPLE9_BF2_SUB
                           : ins->op == AGX_APPLE9_VIR_BFMUL ? AGX_APPLE9_BF2_MUL
                                                             : AGX_APPLE9_BF2_ADD,
-               .scoreboard_slot = ins->scoreboard_slot,
+               .wait_mask = ins->wait_mask,
                .producer_scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_NONE,
             };
             for (unsigned s = 0; s < arity; ++s) {
@@ -3263,7 +3261,7 @@ agx_apple9_expand_pseudos(struct agx_apple9_vir_program *program,
                .op = AGX_APPLE9_VIR_ZERO_HI16,
                .dst = ins->dst,
                .nr_srcs = 0,
-               .scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_NONE,
+               .wait_mask = 0,
                .producer_scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_NONE,
             };
             if (!agx_apple9_vir_insert_before(program, ins, &part) ||
@@ -3291,13 +3289,13 @@ agx_apple9_expand_pseudos(struct agx_apple9_vir_program *program,
                .u = { .sr = { .is_16bit = true, .zext16 = false } },
                .nr_srcs = 0,
                .producer_scoreboard_slot = ins->producer_scoreboard_slot,
-               .scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_NONE,
+               .wait_mask = ins->wait_mask,
             };
             struct agx_apple9_vir_instr zero_hi = {
                .op = AGX_APPLE9_VIR_ZERO_HI16,
                .dst = ins->dst,
                .nr_srcs = 0,
-               .scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_NONE,
+               .wait_mask = 0,
                .producer_scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_NONE,
             };
             if (!agx_apple9_vir_insert_before(program, ins, &sr16) ||

@@ -1538,7 +1538,7 @@ is_remat_long_span_alu(const struct agx_apple9_vir_program *p,
        ins->publication_handoff || agx_apple9_vir_publishes(ins) ||
        ins->memory_volatile || ins->local_control ||
        ins->producer_scoreboard_slot != AGX_APPLE9_SCOREBOARD_SLOT_NONE ||
-       ins->scoreboard_slot != AGX_APPLE9_SCOREBOARD_SLOT_NONE)
+       ins->wait_mask != 0)
       return false;
 
    uint32_t v = ins->dst.value;

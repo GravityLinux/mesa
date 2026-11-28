@@ -86,13 +86,13 @@ def caller_mask(rows, entry_lanes):
             stack.append(active)
             active &= predicate ^ (0xffff if b[3] & 32 else 0)
         elif op == 'EXEC_MASK_POP':
-            assert b == bytes.fromhex('0f0604010000') and stack
+            assert len(b) == 6 and b[0] == 0x0f and (b[1] & 0x0f) == 0x06 and (b[2] & 0xfc) == 0x04 and b[3:] == bytes.fromhex('010000') and stack
             active = stack.pop()
         elif op == 'EXEC_MASK_ELSE':
-            assert b == bytes.fromhex('0f040419') and stack
+            assert len(b) == 4 and b[0] == 0x0f and (b[1] & 0x0f) == 0x04 and (b[2] & 0xfc) == 0x04 and b[3] == 0x19 and stack
             active = stack[-1] & ~active
         elif op == 'JMP_EXEC_NONE':
-            assert b[:3] == bytes.fromhex('0f0154') and len(b) == 10
+            assert b[0] == 0x0f and (b[1] & 0x0f) == 0x01 and (b[2] & 0xfc) == 0x54 and len(b) == 10
             target = r['offset'] + int.from_bytes(b[3:9], 'little', signed=True)
             assert target in by_offset
             if not active: pc = by_offset[target]
@@ -100,7 +100,7 @@ def caller_mask(rows, entry_lanes):
             assert not stack
         elif op == 'OBJECT_CALL':
             assert not stack, ('CALL inside an unclosed mask', r['offset'])
-            assert b[:3] == bytes.fromhex('8f1054') and len(b) == 10
+            assert b[0] == 0x8f and (b[1] & 0x0f) == 0x00 and (b[2] & 0xfc) == 0x54 and len(b) == 10
             target = r['offset'] + int.from_bytes(b[3:9], 'little', signed=True)
             assert target in by_offset and target > r['offset']
             trace.append(dict(offset=r['offset'], op=op, active=hex(active)))
@@ -137,11 +137,11 @@ def callee_publication(rows, lanes=32, grid=(1, 1, 1)):
                 stack.append(active); active &= predicate
                 continue
             if op == 'EXEC_MASK_POP':
-                assert b == bytes.fromhex('0f0604010000') and stack
+                assert len(b) == 6 and b[0] == 0x0f and (b[1] & 0x0f) == 0x06 and (b[2] & 0xfc) == 0x04 and b[3:] == bytes.fromhex('010000') and stack
                 active = stack.pop()
                 continue
             if op == 'OBJECT_RETURN':
-                assert b == bytes.fromhex('8f125400') and not stack and active
+                assert len(b) == 4 and b[0] == 0x8f and (b[1] & 0x0f) == 0x02 and (b[2] & 0xfc) == 0x54 and b[3] == 0x00 and not stack and active
                 returned = True
                 break
             if not active:

@@ -19,7 +19,7 @@ test_phys_instr(enum agx_apple9_vir_opcode op, unsigned dest)
       .op = op,
       .dst = dest != AGX_APPLE9_VREG_INVALID ? a9_dst_gpr(dest, 1) : a9_dst_none(),
       .producer_scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_NONE,
-      .scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_NONE,
+      .wait_mask = 0,
    };
 }
 
@@ -204,7 +204,7 @@ check_indexed_spill_hazard_and_cost(void)
                   waited = true;
                if (I->op == AGX_APPLE9_VIR_SPILL_LOAD ||
                    I->op == AGX_APPLE9_VIR_PRIVATE_LOAD) {
-                  if (I->scoreboard_slot == store_slot)
+                  if (I->wait_mask & BITFIELD_BIT(store_slot - 1))
                      waited = true;
                   seen_load = true;
                }

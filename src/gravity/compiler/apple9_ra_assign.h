@@ -129,6 +129,12 @@ bool apple9_ra_allocate_native(struct agx_apple9_vir_program *program,
 bool agx_apple9_schedule_physical(struct agx_apple9_vir_program *program,
                                   const char **reason);
 
+/* Pre-pack wait legalizer (defined in apple9_ra_scoreboard.c): splits any
+ * unencodable wait_mask (NONE or multi-slot INDEX) into a preceding 2-byte
+ * VIR_WAIT and coalesces adjacent VIR_WAIT instructions. */
+bool agx_apple9_legalize_waits(struct agx_apple9_vir_program *program,
+                               const char **reason);
+
 #ifdef __cplusplus
 }
 #endif

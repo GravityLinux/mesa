@@ -1691,11 +1691,10 @@ TEST(Apple9RaSched, IndependentTextureSamplesBatchWithPostSchedulePublications)
          if (pending_slots & ins->immediate)
             saw_tex_wait = true;
          pending_slots &= ~ins->immediate;
-      } else if (ins->scoreboard_slot >= 1 && ins->scoreboard_slot <= 6) {
-         unsigned bit = 1u << (ins->scoreboard_slot - 1);
-         if (pending_slots & bit)
+      } else if (ins->wait_mask) {
+         if (pending_slots & ins->wait_mask)
             saw_tex_wait = true;
-         pending_slots &= ~bit;
+         pending_slots &= ~ins->wait_mask;
       }
       if (ins->op == AGX_APPLE9_VIR_TEXTURE_SAMPLE) {
          if (!saw_tex_wait)

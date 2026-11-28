@@ -109,7 +109,7 @@ TEST(Apple9ObjectEncoding, GridExportPublicationField)
       EXPECT_EQ(packed.bytes[4] | packed.bytes[5] | packed.bytes[7], 0);
       EXPECT_EQ(packed.bytes[6], 0x48);
    }
-   I.scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_1;
+   I.wait_mask = agx_apple9_slot_mask(AGX_APPLE9_SCOREBOARD_SLOT_1);
    {
       I.srcs[0] = a9_pub(7u);
       agx_apple9_packed_instruction packed;
@@ -117,7 +117,7 @@ TEST(Apple9ObjectEncoding, GridExportPublicationField)
       EXPECT_EQ(packed.bytes[1], 0x16);
       EXPECT_EQ(packed.bytes[2], 0x54);
    }
-   I.scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_NONE;
+   I.wait_mask = 0;
    I.srcs[0] = a9_pub(128u);
    agx_apple9_packed_instruction packed;
    ASSERT_TRUE(agx_apple9_pack_vir_instruction(&I, &packed, nullptr));
@@ -249,8 +249,8 @@ check_live_values(unsigned pressure, unsigned calls, std::set<unsigned> &lanes)
                return src.value;
             return regs[src.value];
          };
-         if (I->scoreboard_slot)
-            pending &= ~(1u << (I->scoreboard_slot - 1));
+         if (I->wait_mask)
+            pending &= ~I->wait_mask;
          if (!active && I->op != AGX_APPLE9_VIR_EXEC_MASK_POP &&
              I->op != AGX_APPLE9_VIR_OBJECT_RESUME && I->op != AGX_APPLE9_VIR_WAIT)
             continue;

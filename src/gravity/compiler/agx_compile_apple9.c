@@ -1056,9 +1056,9 @@ apple9_compile_dag_once(nir_shader *nir, struct agx_shader_part *out,
                     src.kind == A9_LOC_PUB ? 'p' : 'r', src.value);
             first = false;
          }
-         fprintf(apple9_log(), " imm=%#x live=%#x slot=%u producer_slot=%u\n",
+         fprintf(apple9_log(), " imm=%#x live=%#x wait=%#x producer_slot=%u\n",
                  instruction->immediate, live_mask,
-                 instruction->scoreboard_slot,
+                 instruction->wait_mask,
                  instruction->producer_scoreboard_slot);
       }
    }
@@ -1152,8 +1152,8 @@ apple9_compile_dag_once(nir_shader *nir, struct agx_shader_part *out,
                        src.kind == A9_LOC_PUB ? 'p' : 'r', src.value);
                first = false;
             }
-            fprintf(apple9_log(), " live=%#x slot=%u producer_slot=%u\n",
-                    live_mask, instruction->scoreboard_slot,
+            fprintf(apple9_log(), " live=%#x wait=%#x producer_slot=%u\n",
+                    live_mask, instruction->wait_mask,
                     instruction->producer_scoreboard_slot);
          }
       }
@@ -1227,8 +1227,8 @@ apple9_compile_dag_once(nir_shader *nir, struct agx_shader_part *out,
                     src.kind == A9_LOC_PUB ? 'p' : 'r', src.value);
             first = false;
          }
-         fprintf(apple9_log(), " imm=%#x wait=%u producer=%u bytes=", ins->immediate,
-                 ins->scoreboard_slot, ins->producer_scoreboard_slot);
+         fprintf(apple9_log(), " imm=%#x wait=%#x producer=%u bytes=", ins->immediate,
+                 ins->wait_mask, ins->producer_scoreboard_slot);
          for (unsigned j = vir_offsets[i]; j < vir_offsets[i + 1]; ++j)
             fprintf(apple9_log(), "%02x", ((const uint8_t *)emitter.bytes.data)[j]);
          fputc('\n', apple9_log());
@@ -1300,7 +1300,7 @@ apple9_compile_dag_once(nir_shader *nir, struct agx_shader_part *out,
                    a9_src_is_reg(ins->srcs[0]) && a9_src_is_reg(ins->srcs[1]) &&
                    ins->srcs[0].kind == ins->srcs[1].kind &&
                    ins->srcs[0].value == ins->srcs[1].value;
-         waits += ins->scoreboard_slot != AGX_APPLE9_SCOREBOARD_SLOT_NONE;
+         waits += ins->wait_mask != 0;
          saves += ins->op == AGX_APPLE9_VIR_SPILL_STORE;
          fills += ins->op == AGX_APPLE9_VIR_SPILL_LOAD;
       }

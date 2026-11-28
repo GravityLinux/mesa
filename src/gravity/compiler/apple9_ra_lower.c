@@ -48,7 +48,7 @@ a9_make_phys_instr(enum agx_apple9_vir_opcode op, uint32_t dest)
       .dst = (dest != AGX_APPLE9_VREG_INVALID) ? a9_dst_gpr(dest, 1)
                                                : a9_dst_none(),
       .producer_scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_NONE,
-      .scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_NONE,
+      .wait_mask = 0,
    };
 }
 
@@ -575,7 +575,7 @@ apple9_ra_lower_to_physical_vir(struct agx_apple9_vir_program *program,
                agx_apple9_vir_remove(program, ins);
             } else if (ins->op == AGX_APPLE9_VIR_IMM) {
                ins->producer_scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_NONE;
-               ins->scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_NONE;
+               ins->wait_mask = 0;
                agx_apple9_track_max_phys_gpr(program, ins);
             } else if (ins->op == AGX_APPLE9_VIR_SPILL_LOAD) {
                ok = a9_emit_phys_spill_load(program, ins, ins->dst.value,
@@ -702,7 +702,7 @@ apple9_ra_lower_to_physical_vir(struct agx_apple9_vir_program *program,
          if (ins->op == AGX_APPLE9_VIR_IMM) {
             ins->dst = a9_dst_gpr(ssa_phys[ins->dst.value], 1);
             ins->producer_scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_NONE;
-            ins->scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_NONE;
+            ins->wait_mask = 0;
             agx_apple9_track_max_phys_gpr(program, ins);
             continue;
          }
@@ -796,7 +796,7 @@ apple9_ra_lower_to_physical_vir(struct agx_apple9_vir_program *program,
              ins->op == AGX_APPLE9_VIR_PRIVATE_STORE)
             ins->immediate += private_base_words;
 
-         ins->scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_NONE;
+         ins->wait_mask = 0;
          if (ins->op == AGX_APPLE9_VIR_DEVICE_LOAD) {
             ins->u.mem.device_load_index_kind =
                agx_apple9_device_load_is_pointer(ins)

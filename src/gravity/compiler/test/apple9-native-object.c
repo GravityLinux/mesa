@@ -18,6 +18,26 @@
    } while (0)
 #include "apple9-mesh-executor.h"
 
+static bool
+is_object_call(const uint8_t *b)
+{
+   return b[0] == 0x8f && (b[1] & 0x0f) == 0x00 && (b[2] & 0xfc) == 0x54;
+}
+
+static bool
+is_object_return(const uint8_t *b)
+{
+   return b[0] == 0x8f && (b[1] & 0x0f) == 0x02 && (b[2] & 0xfc) == 0x54 &&
+          b[3] == 0x00;
+}
+
+static bool
+is_object_resume(const uint8_t *b)
+{
+   return b[0] == 0x0f && (b[1] & 0x0f) == 0x06 && (b[2] & 0xfc) == 0x04 &&
+          b[3] == 0x02 && b[4] == 0x00 && b[5] == 0x00;
+}
+
 static void
 check_callee_local_index(const struct agx_shader_part *part, unsigned target)
 {
@@ -27,7 +47,7 @@ check_callee_local_index(const struct agx_shader_part *part, unsigned target)
     * The 16-bit SR result must have its zero-extension companion before
     * selection consumes it in a 32-bit comparison/address calculation. */
    for (unsigned i = target; i + 4 <= part->info.binary_size; i += 2) {
-      if (!memcmp(bytes + i, "\x8f\x12\x54\x00", 4))
+      if (is_object_return(bytes + i))
          break;
       if (bytes[i + 1] != 0xa7 || (bytes[i + 2] & 0x3f) != 0x10 ||
           (bytes[i + 3] & 0x1f) != 0x06)
@@ -119,7 +139,7 @@ check_variant(unsigned root, unsigned offset, const uint32_t groups[3])
    unsigned calls = 0, returns = 0;
    const uint8_t *bytes = part.binary;
    for (unsigned i = 0; i + 10 <= part.info.binary_size; i += 2) {
-      if (memcmp(bytes + i, "\x8f\x10\x54", 3))
+      if (!is_object_call(bytes + i))
          continue;
       uint64_t raw = 0;
       for (unsigned j = 0; j < 6; ++j)
@@ -127,11 +147,11 @@ check_variant(unsigned root, unsigned offset, const uint32_t groups[3])
       int64_t target = i + ((int64_t)(raw << 16) >> 16);
       CHECK(target > i && target < part.info.binary_size);
       check_callee_local_index(&part, target);
-      CHECK(!memcmp(bytes + i + 10, "\x0f\x06\x04\x02\x00\x00", 6));
+      CHECK(is_object_resume(bytes + i + 10));
       ++calls;
    }
    for (unsigned i = 0; i + 4 <= part.info.binary_size; i += 2)
-      returns += !memcmp(bytes + i, "\x8f\x12\x54\x00", 4);
+      returns += is_object_return(bytes + i);
    CHECK(calls == 1 && returns == 1);
    printf(
       "object root=%u offset=%u groups=%u,%u,%u bytes=%u call=token-free-provisional\n",
@@ -192,19 +212,19 @@ check_multiple_calls(unsigned pressure)
    unsigned calls = 0, returns = 0;
    const uint8_t *bytes = part.binary;
    for (unsigned i = 0; i + 10 <= part.info.binary_size; i += 2) {
-      if (!memcmp(bytes + i, "\x8f\x10\x54", 3)) {
+      if (is_object_call(bytes + i)) {
          uint64_t raw = 0;
          for (unsigned j = 0; j < 6; ++j)
             raw |= (uint64_t)bytes[i + 3 + j] << (8 * j);
          int64_t target = i + ((int64_t)(raw << 16) >> 16);
          CHECK(target > i && target < part.info.binary_size);
          check_callee_local_index(&part, target);
-         CHECK(!memcmp(bytes + i + 10, "\x0f\x06\x04\x02\x00\x00", 6));
+         CHECK(is_object_resume(bytes + i + 10));
          ++calls;
       }
    }
    for (unsigned i = 0; i + 4 <= part.info.binary_size; i += 2)
-      returns += !memcmp(bytes + i, "\x8f\x12\x54\x00", 4);
+      returns += is_object_return(bytes + i);
    CHECK(calls == 2 && returns == 2 && !part.info.scratch_size);
    printf("two NIR calls: live=%u gprs=%u bytes=%u\n", pressure,
           part.info.nr_gprs, part.info.binary_size);
