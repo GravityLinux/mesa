@@ -31,28 +31,6 @@ agx_apple9_encode_literal32(uint8_t out[8], unsigned dst, uint32_t value)
    return true;
 }
 
-/* Native 8-byte 16-bit literal into r0l..r95h (preserving sibling half). */
-static inline bool
-agx_apple9_encode_literal16(uint8_t out[8], unsigned dst, bool hi_half,
-                            uint16_t value)
-{
-   if (dst >= 96)
-      return false;
-   const uint8_t bytes[8] = {
-      (uint8_t)(((dst & 0xf) << 4) | 0x04),
-      (uint8_t)(0x80 | (value & 0x7f)),
-      (uint8_t)((((dst >> 4) & 3) << 6) | (((dst >> 6) & 1) << 3) |
-                ((unsigned)hi_half << 2) | 0x02),
-      0x00,
-      (uint8_t)((value >> 6) & 0x1e),
-      (uint8_t)((value >> 9) & 0x0c),
-      (uint8_t)((value >> 13) & 0x07),
-      0x00,
-   };
-   memcpy(out, bytes, sizeof(bytes));
-   return true;
-}
-
 /* T8132 entry-table loads: base is a full address in a GPR pair, offset is
  * in eight-byte units, and results remain pending on dependency slot 2.
  * The established widths are one or two consecutive 64-bit pointers. */

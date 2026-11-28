@@ -60,9 +60,8 @@ struct a9_dst {
    uint8_t  comps;      /* 0..16 contiguous components */
    uint8_t  dead_mask;  /* bit c = component c is dead */
    uint8_t  half   : 1; /* 16-bit half destination */
-   uint8_t  hi     : 1; /* high 16-bit half destination */
    uint8_t  is_pub : 1; /* pre-RA: SSA dest lives in publication bank */
-   uint8_t  _pad   : 5;
+   uint8_t  _pad   : 6;
 };
 static_assert(sizeof(struct a9_dst) == 8, "a9_dst must stay 8 bytes");
 

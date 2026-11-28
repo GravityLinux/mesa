@@ -286,11 +286,6 @@ TEST(Apple9Isa, GoldenAluMovesModifiersAndWideMul)
       auto imm2 = a9_mk(AGX_APPLE9_VIR_IMM, a9_dst_gpr(15, 1), {}, 0x7fu);
       ASSERT_TRUE(agx_apple9_pack_vir_instruction(&imm2, &packed, &reason));
       EXPECT_EQ(packed.length, 2u);
-      uint8_t b16[8] = {};
-      ASSERT_TRUE(agx_apple9_encode_literal16(b16, 95, true, 0xBEEFu));
-      const uint8_t e16[8] = {0xf4, 0xef, 0x4e, 0x00, 0x1a, 0x0c, 0x05, 0x00};
-      EXPECT_EQ(memcmp(b16, e16, 8), 0);
-      EXPECT_FALSE(agx_apple9_encode_literal16(b16, 96, true, 0));
    }
 
    /* 4B bitwise, 4B in-place FMA/HFMA, 6B FMA u255. */

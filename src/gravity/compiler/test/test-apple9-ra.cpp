@@ -1417,4 +1417,71 @@ TEST_F(Apple9RaTest, ZeroHi16RaCoalesceExpandGuardsAndPreStoreFence)
       EXPECT_EQ(standalone_waits, 1u);
       EXPECT_GT(verify_pack_all(&p), 0u);
    }
+
+   /* 6. Full 96-GPR allocation and >92-GPR emergency spill_headroom retry. */
+   {
+      auto build_headroom_shader = [&]() {
+         agx_apple9_vir_finish(&p);
+         agx_apple9_vir_init(&p);
+         auto *b0 = agx_apple9_block_create(&p);
+         agx_apple9_block_begin(&p, b0);
+         uint32_t idx = get_sr(0xa0);
+         /* Produce a contiguous vec4 tuple via DEVICE_LOAD so pre-RA tuple
+          * canonicalization needs 0 VIR_COLLECTs. Spilling across 96 live GPRs
+          * reloads its lanes separately, forcing post-spill re-collection to
+          * exceed 96 GPRs at headroom=0 and triggering the emergency retry. */
+         agx_apple9_device_load_contract dlc = {
+            .index_kind = AGX_APPLE9_DEVICE_LOAD_INDEX_RETAINED_GPR,
+            .scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_AUTO,
+         };
+         uint32_t dl = a9_emit_device_load(&p, 0, idx, 4, 32, &dlc);
+         constexpr unsigned kLive = 94;
+         uint32_t vals[kLive];
+         for (unsigned i = 0; i < kLive; ++i)
+            vals[i] = get_sr(0xa0 + (i & 3u));
+         ASSERT_TRUE(agx_apple9_vir_emit_side_effect(
+            &p, AGX_APPLE9_VIR_WORKGROUP_BARRIER, nullptr, 0,
+            AGX_APPLE9_WORKGROUP_BARRIER_SHARED));
+         /* Touch vals[] twice so Braun-Hack keeps vals[] hot and spills the
+          * farther-used dl[0..3] lanes individually, then reloads them right at
+          * DEVICE_STORE while 93 GPRs are live (forcing post-spill re-collect
+          * to exceed 96 GPRs at headroom=0). */
+         uint32_t acc = vals[0];
+         for (unsigned i = 1; i < kLive; ++i)
+            acc = iadd(acc, vals[i]);
+         ASSERT_TRUE(agx_apple9_vir_emit_side_effect(
+            &p, AGX_APPLE9_VIR_WORKGROUP_BARRIER, nullptr, 0,
+            AGX_APPLE9_WORKGROUP_BARRIER_SHARED));
+         for (unsigned i = 0; i < kLive; ++i)
+            acc = iadd(acc, vals[i]);
+         uint32_t st[5] = {dl, dl + 1, dl + 2, dl + 3, idx};
+         ASSERT_TRUE(agx_apple9_vir_emit_side_effect(
+            &p, AGX_APPLE9_VIR_DEVICE_STORE, st, 5, 0));
+         auto *si = agx_apple9_last_instr(&p);
+         si->u.mem.bits = 32;
+         si->u.mem.components = 4;
+         for (unsigned i = 0; i < kLive; ++i)
+            acc = iadd(acc, vals[i]);
+         for (unsigned c = 0; c < 4; ++c)
+            acc = iadd(acc, dl + c);
+         a9_test_set_output(&p, acc);
+         a9_test_cfg_init(&p, {b0});
+      };
+
+      /* Single-pass headroom=0 hits the post-spill tuple budget and sets
+       * needs_spill_headroom; agx_apple9_allocate_shared() must clone, retry
+       * with spill_headroom, and pack cleanly. */
+      build_headroom_shader();
+      auto opts = validated_opts();
+      opts.max_gprs = 0;
+      opts.spill_headroom = 0;
+      apple9_ra_assign_result res = {};
+      EXPECT_FALSE(apple9_ra_allocate_native(&p, &opts, &res));
+      EXPECT_TRUE(res.needs_spill_headroom);
+
+      build_headroom_shader();
+      ASSERT_TRUE(agx_apple9_allocate_shared(&p, &reason)) << (reason ?: "");
+      EXPECT_GT(p.scratch_size, 0u);
+      EXPECT_GT(verify_pack_all(&p), 0u);
+   }
 }

@@ -594,4 +594,83 @@ TEST_F(Apple9Optimization, ZeroHi16FoldAndLo16Elimination)
       ASSERT_TRUE(opt());
       EXPECT_EQ(agx_apple9_definition(&p, xr)->srcs[0].value, z);
    }
+
+   /* 4. Drop ZERO_HI16 for native 16-bit consumers: PROP_HALF_OP, HMUL_MIXED
+    *    slot 1, FSAT/SELECT/PRED_CMP(half_op), U16_2F16, SUBGROUP_REDUCE(16B),
+    *    and scalar 16-bit stores. */
+   {
+      agx_apple9_vir_finish(&p);
+      agx_apple9_vir_init(&p);
+      auto sr = agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_GET_SR, nullptr, 0, 0xa4);
+      auto z = agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_ZERO_HI16, &sr, 1, 0);
+      auto other = agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_GET_SR, nullptr, 0, 0xa5);
+      auto ha = a9_alu2(&p, AGX_APPLE9_VIR_HADD, z, other, 0);
+      auto hm = a9_alu2(&p, AGX_APPLE9_VIR_HMUL_MIXED, other, z, 0);
+      auto fs = agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_FSAT, &z, 1, 0);
+      agx_apple9_last_instr(&p)->half_op = 1;
+      uint32_t sel_s[4] = {z, other, imm(1), imm(0)};
+      auto sel = agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_SELECT, sel_s, 4,
+                                     AGX_APPLE9_SELECT_FGT);
+      agx_apple9_last_instr(&p)->half_op = 1;
+      uint32_t pc_s[2] = {z, other};
+      ASSERT_TRUE(agx_apple9_vir_emit_side_effect(
+         &p, AGX_APPLE9_VIR_PREDICATE_COMPARE, pc_s, 2,
+         AGX_APPLE9_PREDICATE_FGT));
+      auto *pc_ins = agx_apple9_last_instr(&p);
+      pc_ins->half_op = 1;
+      auto cvt = agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_U16_2F16, &z, 1, 0);
+      auto red = agx_apple9_vir_emit(
+         &p, AGX_APPLE9_VIR_SUBGROUP_REDUCE, &z, 1,
+         AGX_APPLE9_SUBGROUP_REDUCE_IADD | AGX_APPLE9_SUBGROUP_REDUCE_16BIT);
+      uint32_t st_s[2] = {z, other};
+      ASSERT_TRUE(agx_apple9_vir_emit_side_effect(
+         &p, AGX_APPLE9_VIR_DEVICE_STORE, st_s, 2, 0));
+      auto *st_ins = agx_apple9_last_instr(&p);
+      st_ins->u.mem.bits = 16;
+      st_ins->u.mem.components = 1;
+      auto out = add(add(add(ha, hm), add(fs, sel)), add(cvt, red));
+      a9_test_set_output(&p, out);
+      ASSERT_TRUE(opt());
+      EXPECT_EQ(agx_apple9_definition(&p, ha)->srcs[0].value, sr);
+      EXPECT_EQ(agx_apple9_definition(&p, hm)->srcs[1].value, sr);
+      EXPECT_EQ(agx_apple9_definition(&p, fs)->srcs[0].value, sr);
+      EXPECT_EQ(agx_apple9_definition(&p, sel)->srcs[0].value, sr);
+      EXPECT_EQ(pc_ins->srcs[0].value, sr);
+      EXPECT_EQ(agx_apple9_definition(&p, cvt)->srcs[0].value, sr);
+      EXPECT_EQ(agx_apple9_definition(&p, red)->srcs[0].value, sr);
+      EXPECT_EQ(st_ins->srcs[0].value, sr);
+   }
+
+   /* 5. Negative guards: keep ZERO_HI16 for HMUL_MIXED slot 0 (FP32),
+    *    SELECT(half_op) arm slot 2 (32-bit), and vec2 16-bit DEVICE_STORE. */
+   for (unsigned mode = 0; mode < 3; ++mode) {
+      agx_apple9_vir_finish(&p);
+      agx_apple9_vir_init(&p);
+      auto sr = agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_GET_SR, nullptr, 0, 0xa4);
+      auto z = agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_ZERO_HI16, &sr, 1, 0);
+      auto other = agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_GET_SR, nullptr, 0, 0xa5);
+      if (mode == 0) {
+         auto hm = a9_alu2(&p, AGX_APPLE9_VIR_HMUL_MIXED, z, other, 0);
+         a9_test_set_output(&p, hm);
+         ASSERT_TRUE(opt());
+         EXPECT_EQ(agx_apple9_definition(&p, hm)->srcs[0].value, z);
+      } else if (mode == 1) {
+         uint32_t sel_s[4] = {other, other, z, other};
+         auto sel = agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_SELECT, sel_s, 4,
+                                        AGX_APPLE9_SELECT_FGT);
+         agx_apple9_last_instr(&p)->half_op = 1;
+         a9_test_set_output(&p, sel);
+         ASSERT_TRUE(opt());
+         EXPECT_EQ(agx_apple9_definition(&p, sel)->srcs[2].value, z);
+      } else {
+         uint32_t st_s[2] = {z, other};
+         ASSERT_TRUE(agx_apple9_vir_emit_side_effect(
+            &p, AGX_APPLE9_VIR_DEVICE_STORE, st_s, 2, 0));
+         auto *st_ins = agx_apple9_last_instr(&p);
+         st_ins->u.mem.bits = 16;
+         st_ins->u.mem.components = 2;
+         ASSERT_TRUE(opt());
+         EXPECT_EQ(st_ins->srcs[0].value, z);
+      }
+   }
 }

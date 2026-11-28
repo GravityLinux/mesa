@@ -1085,11 +1085,34 @@ reader_only_uses_lo16(struct agx_apple9_vir_instr *const *defs,
    struct a9_src s = a9_src_at(R, slot);
    if (s.half && !s.hi)
       return true;
+   if (R->op == AGX_APPLE9_VIR_HMUL_MIXED)
+      return slot == 1;
+   if (agx_apple9_vir_opcode_has_prop((enum agx_apple9_vir_opcode)R->op,
+                                      AGX_APPLE9_VIR_PROP_HALF_OP))
+      return true;
    switch (R->op) {
    case AGX_APPLE9_VIR_BF2_PART:
    case AGX_APPLE9_VIR_BFFMA_PART:
    case AGX_APPLE9_VIR_ZERO_HI16:
+   case AGX_APPLE9_VIR_U16_2F16:
+   case AGX_APPLE9_VIR_I16_2F16:
       return true;
+   case AGX_APPLE9_VIR_FSAT:
+      return R->half_op;
+   case AGX_APPLE9_VIR_PREDICATE_COMPARE:
+   case AGX_APPLE9_VIR_SELECT:
+      return R->half_op && slot < 2;
+   case AGX_APPLE9_VIR_SUBGROUP_REDUCE:
+      return (R->immediate & AGX_APPLE9_SUBGROUP_REDUCE_16BIT) != 0;
+   case AGX_APPLE9_VIR_DEVICE_STORE:
+      return slot == 0 && (R->u.mem.bits == 8 || R->u.mem.bits == 16) &&
+             R->u.mem.components == 1;
+   case AGX_APPLE9_VIR_SHARED_STORE:
+   case AGX_APPLE9_VIR_PRIVATE_STORE:
+      return slot == 0 && (R->u.mem.bits == 8 || R->u.mem.bits == 16) &&
+             R->u.mem.components <= 1;
+   case AGX_APPLE9_VIR_LOCAL_STORE:
+      return slot == 0 && (R->u.mem.bits == 8 || R->u.mem.bits == 16);
    case AGX_APPLE9_VIR_UNPACK_HALF:
       return R->immediate == 0;
    case AGX_APPLE9_VIR_HALF_CONV:
