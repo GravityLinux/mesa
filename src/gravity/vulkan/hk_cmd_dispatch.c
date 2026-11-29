@@ -23,6 +23,19 @@
 #include "libagx_shaders.h"
 #include "libcl/tessellator_fold.h"
 
+DEBUG_GET_ONCE_BOOL_OPTION(hk_cdm_flush_start, "HK_CDM_FLUSH_START", true)
+
+static bool
+hk_cdm_needs_entry_flush(const struct hk_cs *cs)
+{
+   /* Compression metadata caches survive command-stream boundaries. The
+    * first image read must invalidate metadata left by an earlier render,
+    * even though this new stream has not written anything yet.
+    */
+   return !cs->head_flushed && !cs->stats.cmds &&
+          debug_get_option_hk_cdm_flush_start();
+}
+
 void
 hk_cmd_bind_compute_shader(struct hk_cmd_buffer *cmd,
                            struct hk_api_shader *shader)
@@ -461,9 +474,9 @@ hk_apple9_dispatch(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       hk_tess_batch_flush(cmd);
 
    bool barrier = !cmd->api_dispatch;
-   bool flush_before =
-      cs->cdm_dirty &&
-      (cs->cdm_compute_barrier ? agx_is_indirect(grid) : barrier);
+   bool flush_before = hk_cdm_needs_entry_flush(cs) ||
+      (cs->cdm_dirty &&
+       (cs->cdm_compute_barrier ? agx_is_indirect(grid) : barrier));
    if (!barrier)
       record_size -= AGX_CDM_BARRIER_LENGTH;
 
@@ -802,7 +815,8 @@ hk_tess_batch_flush(struct hk_cmd_buffer *cmd)
             return;
          }
          /* Whatever came before the batch must be complete. */
-         if (first && cs->cdm_dirty && !cs->cdm_compute_barrier)
+         if (first && (hk_cdm_needs_entry_flush(cs) ||
+                       (cs->cdm_dirty && !cs->cdm_compute_barrier)))
             hk_cdm_cache_flush(dev, cs);
          /* Batched records may fetch indirect grids. */
          hk_cs_note_indirect(cs);
