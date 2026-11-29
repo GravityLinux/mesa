@@ -12,40 +12,36 @@
 #include <string.h>
 
 #include "util/macros.h"
+#include "util/ralloc.h"
 
-static void PRINTFLIKE(4, 5)
-set_err(struct apple9_ra_validate_error *err, unsigned block_index,
-        unsigned instr_index, const char *fmt, ...)
+static bool PRINTFLIKE(4, 5)
+fail_err(struct apple9_ra_validate_error *err, unsigned block_index,
+         unsigned instr_index, const char *fmt, ...)
 {
-   if (!err || err->failed)
-      return;
-   err->failed = true;
-   err->block_index = block_index;
-   err->instr_index = instr_index;
-
-   va_list ap;
-   va_start(ap, fmt);
-   vsnprintf(err->message, sizeof(err->message), fmt, ap);
-   va_end(ap);
+   if (err && !err->failed) {
+      err->failed = true;
+      err->block_index = block_index;
+      err->instr_index = instr_index;
+      va_list ap;
+      va_start(ap, fmt);
+      vsnprintf(err->message, sizeof(err->message), fmt, ap);
+      va_end(ap);
+   }
+   return false;
 }
 
 static void
 clear_err(struct apple9_ra_validate_error *err)
 {
-   if (!err)
-      return;
-   err->failed = false;
-   err->block_index = UINT_MAX;
-   err->instr_index = UINT_MAX;
-   err->message[0] = '\0';
+   if (err)
+      *err = (struct apple9_ra_validate_error){ .block_index = UINT_MAX,
+                                                .instr_index = UINT_MAX };
 }
 
 static inline unsigned
-vir_dest_components(const struct agx_apple9_vir_instr *ins)
+vir_dest_comps(const struct agx_apple9_vir_instr *ins)
 {
-   if (!a9_dst_is_ssa(ins->dst))
-      return 0;
-   return ins->dst.comps ? ins->dst.comps : 1;
+   return a9_dst_is_ssa(ins->dst) ? (ins->dst.comps ? ins->dst.comps : 1u) : 0u;
 }
 
 static inline bool
@@ -58,190 +54,144 @@ is_pub_ssa(const struct agx_apple9_vir_program *program,
 static inline bool
 is_phys_op(const struct agx_apple9_vir_instr *ins)
 {
-   return a9_instr_is_phys_op(ins) ||
-          ins->op == AGX_APPLE9_VIR_SWAP ||
+   return a9_instr_is_phys_op(ins) || ins->op == AGX_APPLE9_VIR_SWAP ||
           ins->op == AGX_APPLE9_VIR_SPILL_LOAD ||
           ins->op == AGX_APPLE9_VIR_SPILL_STORE;
 }
 
+static inline bool
+is_split_dead_lane(const struct agx_apple9_vir_instr *ins, unsigned c)
+{
+   return ins->op == AGX_APPLE9_VIR_SPLIT && (ins->dst.dead_mask & (1u << c));
+}
+
+static inline uint32_t
+vir_split_src_lane(const struct agx_apple9_vir_instr *ins, unsigned c)
+{
+   return ins->nr_srcs == vir_dest_comps(ins)
+             ? agx_apple9_vir_src(ins, c)
+             : (agx_apple9_vir_src(ins, 0) + c);
+}
+
+static inline bool
+cfg_block_valid(struct agx_apple9_block *const *blocks, unsigned n,
+                const struct agx_apple9_block *b)
+{
+   return b && b->cfg_active && b->cfg_index < n && blocks[b->cfg_index] == b;
+}
+
+static inline unsigned
+count_block_refs(struct agx_apple9_block *const *arr, unsigned n,
+                 const struct agx_apple9_block *target)
+{
+   unsigned cnt = 0;
+   for (unsigned i = 0; i < n; ++i)
+      cnt += (arr[i] == target);
+   return cnt;
+}
+
 /* Validate logical CFG symmetry, numbering, inactive blocks, loop_header flags,
- * and reachability from entry. Outputs dense array cfg_blocks[0..num_out-1]. */
+ * and reachability from entry. Allocates cfg_blocks[0..num_out-1] on mem_ctx. */
 static bool
 validate_logical_cfg(const struct agx_apple9_vir_program *program,
-                     struct agx_apple9_block ***blocks_out, unsigned *num_out,
-                     struct apple9_ra_validate_error *err)
+                     void *mem_ctx, struct agx_apple9_block ***blocks_out,
+                     unsigned *num_out, struct apple9_ra_validate_error *err)
 {
    *blocks_out = NULL;
    *num_out = 0;
 
-   if (!program) {
-      set_err(err, UINT_MAX, UINT_MAX, "NULL VIR program");
-      return false;
-   }
-
+   if (!program)
+      return fail_err(err, UINT_MAX, UINT_MAX, "NULL VIR program");
    if (!program->blocks) {
-      if (program->instruction_count != 0) {
-         set_err(err, UINT_MAX, UINT_MAX,
-                 "program has %u instructions but no blocks",
-                 program->instruction_count);
-         return false;
-      }
+      if (program->instruction_count != 0)
+         return fail_err(err, UINT_MAX, UINT_MAX,
+                         "program has %u instructions but no blocks",
+                         program->instruction_count);
       return true;
    }
 
-   unsigned active_count = 0;
+   unsigned active = 0;
    for (struct agx_apple9_block *b = program->blocks; b; b = b->next) {
       if (b->cfg_active) {
-         if (b->cfg_index != active_count) {
-            set_err(err, b->index, UINT_MAX,
-                    "active block %u has cfg_index %u, expected %u", b->index,
-                    b->cfg_index, active_count);
-            return false;
-         }
-         ++active_count;
+         if (b->cfg_index != active)
+            return fail_err(err, b->index, UINT_MAX,
+                            "active block %u has cfg_index %u, expected %u",
+                            b->index, b->cfg_index, active);
+         ++active;
       } else {
-         if (b->cfg_succs[0] || b->cfg_succs[1] || b->num_cfg_preds > 0) {
-            set_err(err, b->index, UINT_MAX,
-                    "inactive block %u carries logical CFG edges", b->index);
-            return false;
-         }
+         if (b->cfg_succs[0] || b->cfg_succs[1] || b->num_cfg_preds > 0)
+            return fail_err(err, b->index, UINT_MAX,
+                            "inactive block %u carries logical CFG edges", b->index);
          if (!b->nir) {
             unsigned idx = 0;
-            for (struct agx_apple9_vir_instr *ins = agx_apple9_block_first_instr(b);
-                 ins; ins = agx_apple9_instr_next(ins), ++idx) {
-               if (ins->dst.kind != A9_LOC_NONE ||
-                   agx_apple9_vir_nr_srcs(ins) > 0) {
-                  set_err(err, b->index, idx,
-                          "inactive synthetic block %u has SSA dataflow", b->index);
-                  return false;
-               }
+            agx_apple9_foreach_instr_in_block(b, ins) {
+               if (ins->dst.kind != A9_LOC_NONE || agx_apple9_vir_nr_srcs(ins) > 0)
+                  return fail_err(err, b->index, idx,
+                                  "inactive synthetic block %u has SSA dataflow",
+                                  b->index);
+               ++idx;
             }
          }
       }
    }
 
-   if (active_count == 0) {
-      set_err(err, UINT_MAX, UINT_MAX,
-              "logical CFG has 0 active blocks (build_logical_cfg not run?)");
-      return false;
-   }
+   if (active == 0 || program->num_cfg_blocks != active)
+      return fail_err(err, UINT_MAX, UINT_MAX,
+                      "logical CFG active block mismatch (num_cfg_blocks=%u, active=%u)",
+                      program->num_cfg_blocks, active);
 
-   if (program->num_cfg_blocks != active_count) {
-      set_err(err, UINT_MAX, UINT_MAX,
-              "program->num_cfg_blocks (%u) != active block count (%u)",
-              program->num_cfg_blocks, active_count);
-      return false;
-   }
-
-   struct agx_apple9_block **blocks = calloc(active_count, sizeof(*blocks));
-   if (!blocks) {
-      set_err(err, UINT_MAX, UINT_MAX, "OOM allocating CFG block table");
-      return false;
-   }
-
+   if (active > (SIZE_MAX / 2) / sizeof(struct agx_apple9_block *))
+      return fail_err(err, UINT_MAX, UINT_MAX, "OOM allocating CFG tables");
+   struct agx_apple9_block **blocks =
+      rzalloc_array(mem_ctx, struct agx_apple9_block *, active);
+   bool *visited = rzalloc_array(mem_ctx, bool, active);
+   unsigned *stack = ralloc_array(mem_ctx, unsigned, active);
+   if (!blocks || !visited || !stack)
+      return fail_err(err, UINT_MAX, UINT_MAX, "OOM allocating CFG tables");
    for (struct agx_apple9_block *b = program->blocks; b; b = b->next) {
       if (b->cfg_active)
          blocks[b->cfg_index] = b;
    }
 
-   /* Verify cfg_succs <-> cfg_preds symmetry and loop_header flags. */
-   for (unsigned i = 0; i < active_count; ++i) {
+   for (unsigned i = 0; i < active; ++i) {
       struct agx_apple9_block *b = blocks[i];
-
+      if (b->num_cfg_preds > 0 && !b->cfg_preds)
+         return fail_err(err, b->index, UINT_MAX,
+                         "block %u has num_cfg_preds=%u but NULL cfg_preds",
+                         b->index, b->num_cfg_preds);
       for (unsigned s = 0; s < 2; ++s) {
          struct agx_apple9_block *succ = b->cfg_succs[s];
          if (!succ)
             continue;
-         if (!succ->cfg_active || succ->cfg_index >= active_count ||
-             blocks[succ->cfg_index] != succ) {
-            set_err(err, b->index, UINT_MAX,
-                    "block %u cfg_succs[%u] points to invalid/inactive block",
-                    b->index, s);
-            free(blocks);
-            return false;
-         }
-
-         unsigned succ_count_in_b =
-            (b->cfg_succs[0] == succ) + (b->cfg_succs[1] == succ);
-         if (succ->num_cfg_preds > 0 && !succ->cfg_preds) {
-            set_err(err, succ->index, UINT_MAX,
-                    "block %u has num_cfg_preds=%u but NULL cfg_preds",
-                    succ->index, succ->num_cfg_preds);
-            free(blocks);
-            return false;
-         }
-         unsigned b_count_in_succ = 0;
-         for (unsigned p = 0; p < succ->num_cfg_preds; ++p) {
-            if (succ->cfg_preds[p] == b)
-               ++b_count_in_succ;
-         }
-         if (b_count_in_succ != succ_count_in_b) {
-            set_err(err, b->index, UINT_MAX,
-                    "CFG edge asymmetry: block %u -> block %u (%u succ refs vs %u pred refs)",
-                    b->index, succ->index, succ_count_in_b, b_count_in_succ);
-            free(blocks);
-            return false;
-         }
-
-         if (succ->cfg_index <= b->cfg_index && !succ->loop_header) {
-            set_err(err, succ->index, UINT_MAX,
-                    "backedge block %u -> block %u targets block without loop_header flag",
-                    b->index, succ->index);
-            free(blocks);
-            return false;
-         }
+         if (!cfg_block_valid(blocks, active, succ) ||
+             (succ->num_cfg_preds > 0 && !succ->cfg_preds))
+            return fail_err(err, b->index, UINT_MAX,
+                            "block %u cfg_succs[%u] points to invalid/inactive block",
+                            b->index, s);
+         unsigned sc = count_block_refs(b->cfg_succs, 2, succ);
+         unsigned pc = count_block_refs(succ->cfg_preds, succ->num_cfg_preds, b);
+         if (pc != sc)
+            return fail_err(err, b->index, UINT_MAX,
+                            "CFG edge asymmetry: block %u -> block %u (%u vs %u)",
+                            b->index, succ->index, sc, pc);
+         if (succ->cfg_index <= b->cfg_index && !succ->loop_header)
+            return fail_err(err, succ->index, UINT_MAX,
+                            "backedge block %u -> block %u missing loop_header flag",
+                            b->index, succ->index);
       }
-
-      if (b->num_cfg_preds > 0 && !b->cfg_preds) {
-         set_err(err, b->index, UINT_MAX,
-                 "block %u has num_cfg_preds=%u but NULL cfg_preds", b->index,
-                 b->num_cfg_preds);
-         free(blocks);
-         return false;
-      }
-
       for (unsigned p = 0; p < b->num_cfg_preds; ++p) {
          struct agx_apple9_block *pred = b->cfg_preds[p];
-         if (!pred || !pred->cfg_active || pred->cfg_index >= active_count ||
-             blocks[pred->cfg_index] != pred) {
-            set_err(err, b->index, UINT_MAX,
-                    "block %u cfg_preds[%u] points to invalid/inactive block",
-                    b->index, p);
-            free(blocks);
-            return false;
-         }
-
-         unsigned b_count_in_pred =
-            (pred->cfg_succs[0] == b) + (pred->cfg_succs[1] == b);
-         unsigned pred_count_in_b = 0;
-         for (unsigned q = 0; q < b->num_cfg_preds; ++q) {
-            if (b->cfg_preds[q] == pred)
-               ++pred_count_in_b;
-         }
-         if (b_count_in_pred != pred_count_in_b) {
-            set_err(err, b->index, UINT_MAX,
-                    "CFG pred asymmetry: block %u lists pred %u (%u times) vs %u succ edges",
-                    b->index, pred->index, pred_count_in_b, b_count_in_pred);
-            free(blocks);
-            return false;
-         }
+         if (!cfg_block_valid(blocks, active, pred) ||
+             count_block_refs(pred->cfg_succs, 2, b) !=
+                count_block_refs(b->cfg_preds, b->num_cfg_preds, pred))
+            return fail_err(err, b->index, UINT_MAX,
+                            "block %u cfg_preds[%u] invalid or asymmetric", b->index, p);
       }
    }
 
-   /* Verify every active block is reachable from entry (cfg_index 0). */
-   bool *visited = calloc(active_count, sizeof(bool));
-   unsigned *stack = malloc(active_count * sizeof(unsigned));
-   if (!visited || !stack) {
-      free(visited);
-      free(stack);
-      free(blocks);
-      set_err(err, UINT_MAX, UINT_MAX, "OOM checking CFG reachability");
-      return false;
-   }
-
-   unsigned sp = 0;
+   unsigned sp = 1;
    visited[0] = true;
-   stack[sp++] = 0;
+   stack[0] = 0;
    while (sp > 0) {
       struct agx_apple9_block *b = blocks[stack[--sp]];
       for (unsigned s = 0; s < 2; ++s) {
@@ -252,116 +202,85 @@ validate_logical_cfg(const struct agx_apple9_vir_program *program,
          }
       }
    }
-
-   bool all_reachable = true;
-   for (unsigned i = 0; i < active_count; ++i) {
-      if (!visited[i]) {
-         set_err(err, blocks[i]->index, UINT_MAX,
-                 "active CFG block %u (cfg_index %u) is unreachable from entry",
-                 blocks[i]->index, i);
-         all_reachable = false;
-         break;
-      }
-   }
-
-   free(visited);
-   free(stack);
-   if (!all_reachable) {
-      free(blocks);
-      return false;
+   for (unsigned i = 0; i < active; ++i) {
+      if (!visited[i])
+         return fail_err(err, blocks[i]->index, UINT_MAX,
+                         "active CFG block %u (cfg_index %u) is unreachable from entry",
+                         blocks[i]->index, i);
    }
 
    *blocks_out = blocks;
-   *num_out = active_count;
+   *num_out = active;
    return true;
 }
 
 /* Cooper-Harvey-Kennedy iterative dominator tree on active CFG blocks. */
 static unsigned
-dom_intersect(const unsigned *idom, const unsigned *rpo_num, unsigned b1,
-              unsigned b2)
+dom_intersect(const unsigned *idom, const unsigned *rpo_num,
+              unsigned b1, unsigned b2)
 {
-   unsigned f1 = b1, f2 = b2;
-   while (f1 != f2) {
-      while (rpo_num[f1] > rpo_num[f2])
-         f1 = idom[f1];
-      while (rpo_num[f2] > rpo_num[f1])
-         f2 = idom[f2];
+   while (b1 != b2) {
+      while (rpo_num[b1] > rpo_num[b2])
+         b1 = idom[b1];
+      while (rpo_num[b2] > rpo_num[b1])
+         b2 = idom[b2];
    }
-   return f1;
+   return b1;
 }
 
 static bool
-compute_dominators(struct agx_apple9_block *const *blocks, unsigned n,
-                   unsigned *idom)
+compute_dominators(void *mem_ctx, struct agx_apple9_block *const *blocks,
+                   unsigned n, unsigned *idom)
 {
-   /* Iterative DFS postorder -> reverse postorder. */
-   unsigned *postorder = malloc(n * sizeof(unsigned));
-   unsigned *rpo = malloc(n * sizeof(unsigned));
-   unsigned *rpo_num = malloc(n * sizeof(unsigned));
-   unsigned *dfs_block = malloc(n * sizeof(unsigned));
-   uint8_t *dfs_edge = malloc(n * sizeof(uint8_t));
-   bool *seen = calloc(n, sizeof(bool));
-   if (!postorder || !rpo || !rpo_num || !dfs_block || !dfs_edge || !seen) {
-      free(postorder);
-      free(rpo);
-      free(rpo_num);
-      free(dfs_block);
-      free(dfs_edge);
-      free(seen);
+   unsigned *rpo = ralloc_array(mem_ctx, unsigned, n);
+   unsigned *rpo_num = ralloc_array(mem_ctx, unsigned, n);
+   unsigned *dfs_blk = ralloc_array(mem_ctx, unsigned, n);
+   uint8_t *dfs_edge = ralloc_array(mem_ctx, uint8_t, n);
+   bool *seen = rzalloc_array(mem_ctx, bool, n);
+   if (!rpo || !rpo_num || !dfs_blk || !dfs_edge || !seen)
       return false;
-   }
 
-   unsigned sp = 0, po_count = 0;
+   unsigned sp = 1, rpo_pos = n;
    seen[0] = true;
-   dfs_block[sp] = 0;
-   dfs_edge[sp] = 0;
-   ++sp;
-
+   dfs_blk[0] = 0;
+   dfs_edge[0] = 0;
    while (sp > 0) {
-      unsigned cur = dfs_block[sp - 1];
+      unsigned cur = dfs_blk[sp - 1];
       uint8_t edge = dfs_edge[sp - 1];
       if (edge < 2) {
          dfs_edge[sp - 1] = edge + 1;
          struct agx_apple9_block *succ = blocks[cur]->cfg_succs[edge];
          if (succ && !seen[succ->cfg_index]) {
             seen[succ->cfg_index] = true;
-            dfs_block[sp] = succ->cfg_index;
-            dfs_edge[sp] = 0;
-            ++sp;
+            dfs_blk[sp] = succ->cfg_index;
+            dfs_edge[sp++] = 0;
          }
       } else {
-         postorder[po_count++] = cur;
+         rpo[--rpo_pos] = cur;
          --sp;
       }
    }
+   assert(rpo_pos == 0);
 
-   assert(po_count == n);
    for (unsigned i = 0; i < n; ++i) {
-      rpo[i] = postorder[n - 1 - i];
       rpo_num[rpo[i]] = i;
       idom[i] = UINT_MAX;
    }
    idom[0] = 0;
 
-   bool changed = true;
-   while (changed) {
+   for (bool changed = true; changed; ) {
       changed = false;
       for (unsigned i = 1; i < n; ++i) {
-         unsigned b_idx = rpo[i];
+         unsigned b_idx = rpo[i], new_idom = UINT_MAX;
          const struct agx_apple9_block *b = blocks[b_idx];
-         unsigned new_idom = UINT_MAX;
-
          for (unsigned p = 0; p < b->num_cfg_preds; ++p) {
             unsigned p_idx = b->cfg_preds[p]->cfg_index;
             if (idom[p_idx] == UINT_MAX)
                continue;
-            if (new_idom == UINT_MAX)
-               new_idom = p_idx;
-            else
-               new_idom = dom_intersect(idom, rpo_num, p_idx, new_idom);
+            new_idom = new_idom == UINT_MAX
+                          ? p_idx
+                          : dom_intersect(idom, rpo_num, p_idx, new_idom);
          }
-
          assert(new_idom != UINT_MAX);
          if (idom[b_idx] != new_idom) {
             idom[b_idx] = new_idom;
@@ -369,24 +288,178 @@ compute_dominators(struct agx_apple9_block *const *blocks, unsigned n,
          }
       }
    }
-
-   free(postorder);
-   free(rpo);
-   free(rpo_num);
-   free(dfs_block);
-   free(dfs_edge);
-   free(seen);
    return true;
 }
 
 static bool
 dominates(const unsigned *idom, unsigned dom, unsigned node)
 {
-   unsigned cur = node;
-   while (cur != dom) {
-      if (cur == 0)
+   while (node != dom) {
+      if (node == 0)
          return false;
-      cur = idom[cur];
+      node = idom[node];
+   }
+   return true;
+}
+
+static bool
+check_ssa_use(const struct agx_apple9_vir_program *program,
+              struct agx_apple9_block *const *blocks, const unsigned *idom,
+              const unsigned *def_block, const int *def_pos,
+              const uint8_t *def_state, unsigned use_bi, int use_pos,
+              unsigned dom_bi, uint32_t v, unsigned src_idx, bool is_phi,
+              struct apple9_ra_validate_error *err)
+{
+   unsigned blk_idx = blocks[use_bi]->index;
+   const char *tag = is_phi ? "VIR_PHI src" : "src";
+   if (v >= program->value_count)
+      return fail_err(err, blk_idx, (unsigned)use_pos,
+                      "%s[%u] = v%u out of range (value_count=%u)",
+                      tag, src_idx, v, program->value_count);
+   if (!def_state[v])
+      return fail_err(err, blk_idx, (unsigned)use_pos,
+                      "%s[%u] uses undefined value v%u", tag, src_idx, v);
+   if (!is_phi && def_block[v] == use_bi) {
+      if (def_pos[v] >= use_pos)
+         return fail_err(err, blk_idx, (unsigned)use_pos,
+                         "dominance violation: src[%u]=v%u used at %d before/at def %d in block %u",
+                         src_idx, v, use_pos, def_pos[v], blk_idx);
+   } else if (!dominates(idom, def_block[v], dom_bi)) {
+      return fail_err(err, blk_idx, (unsigned)use_pos,
+                      "dominance violation: %s[%u]=v%u defined in block %u does not dominate block %u",
+                      tag, src_idx, v, blocks[def_block[v]]->index,
+                      blocks[dom_bi]->index);
+   }
+   return true;
+}
+
+static bool
+validate_ssa_inner(void *mem_ctx, const struct agx_apple9_vir_program *program,
+                   struct apple9_ra_validate_error *err)
+{
+   struct agx_apple9_block **blocks = NULL;
+   unsigned num_blocks = 0;
+   if (!validate_logical_cfg(program, mem_ctx, &blocks, &num_blocks, err))
+      return false;
+   if (num_blocks == 0)
+      return true;
+
+   unsigned vcount = MAX2(program->value_count, 1u);
+   if (vcount > (SIZE_MAX / 2) / sizeof(struct agx_apple9_vir_instr *) ||
+       num_blocks > (SIZE_MAX / 2) / sizeof(unsigned))
+      return fail_err(err, UINT_MAX, UINT_MAX, "OOM in SSA validator");
+   unsigned *def_block = ralloc_array(mem_ctx, unsigned, vcount);
+   int *def_pos = ralloc_array(mem_ctx, int, vcount);
+   const struct agx_apple9_vir_instr **def_instr =
+      rzalloc_array(mem_ctx, const struct agx_apple9_vir_instr *, vcount);
+   uint8_t *def_state = rzalloc_array(mem_ctx, uint8_t, vcount);
+   unsigned *idom = ralloc_array(mem_ctx, unsigned, num_blocks);
+   if (!def_block || !def_pos || !def_instr || !def_state || !idom)
+      return fail_err(err, UINT_MAX, UINT_MAX, "OOM in SSA validator");
+
+   /* Pass 1: block form, PHI/COLLECT/SPLIT contracts, and single-def SSA. */
+   for (unsigned bi = 0; bi < num_blocks; ++bi) {
+      struct agx_apple9_block *b = blocks[bi];
+      bool seen_non_phi = false;
+      unsigned pos = 0;
+
+      for (struct agx_apple9_vir_instr *ins = agx_apple9_block_first_instr(b);
+           ins; ins = agx_apple9_instr_next(ins), ++pos) {
+         unsigned comps = vir_dest_comps(ins);
+         if (ins->op == AGX_APPLE9_VIR_PHI) {
+            unsigned nr = agx_apple9_vir_nr_srcs(ins);
+            if (seen_non_phi || b->num_cfg_preds == 0 ||
+                nr != b->num_cfg_preds || comps != 1)
+               return fail_err(err, b->index, pos,
+                               "invalid VIR_PHI (v%u) in block %u (after_non_phi=%u arity=%u preds=%u comps=%u)",
+                               ins->dst.value, b->index, seen_non_phi, nr,
+                               b->num_cfg_preds, comps);
+         } else if (!agx_apple9_is_block_entry_prefix(ins)) {
+            seen_non_phi = true;
+         }
+
+         if (ins->op != AGX_APPLE9_VIR_PHI &&
+             ins->op != AGX_APPLE9_VIR_ABI_RETURN &&
+             ins->nr_srcs > AGX_APPLE9_MAX_VIR_SRCS)
+            return fail_err(err, b->index, pos,
+                            "instruction has nr_srcs=%u > max %u",
+                            ins->nr_srcs, AGX_APPLE9_MAX_VIR_SRCS);
+         if (ins->op == AGX_APPLE9_VIR_COLLECT &&
+             (comps < 2 || comps > 4 || ins->nr_srcs != comps))
+            return fail_err(err, b->index, pos,
+                            "VIR_COLLECT arity mismatch: comps=%u nr_srcs=%u",
+                            comps, ins->nr_srcs);
+         if (ins->op == AGX_APPLE9_VIR_SPLIT &&
+             (comps < 1 || comps > 5 || ins->nr_srcs != 1 ||
+              !a9_src_is_ssa(a9_src_at(ins, 0))))
+            return fail_err(err, b->index, pos,
+                            "VIR_SPLIT contract violation: comps=%u nr_srcs=%u",
+                            comps, ins->nr_srcs);
+         if (is_phys_op(ins) || comps == 0)
+            continue;
+
+         if (ins->dst.value >= program->value_count ||
+             comps > program->value_count - ins->dst.value)
+            return fail_err(err, b->index, pos,
+                            "dest v%u..v%u out of range (value_count=%u)",
+                            ins->dst.value, ins->dst.value + comps - 1,
+                            program->value_count);
+         for (unsigned c = 0; c < comps; ++c) {
+            if (is_split_dead_lane(ins, c))
+               continue;
+            uint32_t v = ins->dst.value + c;
+            if (def_state[v])
+               return fail_err(err, b->index, pos,
+                               "SSA violation: value v%u defined more than once", v);
+            def_state[v] = 1;
+            def_block[v] = bi;
+            def_pos[v] = (int)pos;
+            def_instr[v] = ins;
+         }
+      }
+   }
+
+   if (!compute_dominators(mem_ctx, blocks, num_blocks, idom))
+      return fail_err(err, UINT_MAX, UINT_MAX, "OOM computing dominators");
+
+   /* Pass 2: source bounds, strict dominance of defs over uses, SPLIT arity. */
+   for (unsigned bi = 0; bi < num_blocks; ++bi) {
+      struct agx_apple9_block *b = blocks[bi];
+      unsigned pos = 0;
+
+      for (struct agx_apple9_vir_instr *ins = agx_apple9_block_first_instr(b);
+           ins; ins = agx_apple9_instr_next(ins), ++pos) {
+         if (is_phys_op(ins))
+            continue;
+         if (ins->op == AGX_APPLE9_VIR_PHI) {
+            for (unsigned p = 0; p < b->num_cfg_preds; ++p) {
+               if (!check_ssa_use(program, blocks, idom, def_block, def_pos,
+                                  def_state, bi, (int)pos,
+                                  b->cfg_preds[p]->cfg_index,
+                                  agx_apple9_vir_src(ins, p), p, true, err))
+                  return false;
+            }
+            continue;
+         }
+         for (unsigned s = 0; s < agx_apple9_vir_nr_srcs(ins); ++s) {
+            struct a9_src src = a9_src_at(ins, s);
+            if (a9_src_is_ssa(src) &&
+                !check_ssa_use(program, blocks, idom, def_block, def_pos,
+                               def_state, bi, (int)pos, bi, src.value, s,
+                               false, err))
+               return false;
+         }
+         if (ins->op == AGX_APPLE9_VIR_SPLIT) {
+            uint32_t s0 = agx_apple9_vir_src(ins, 0);
+            unsigned comps = vir_dest_comps(ins);
+            const struct agx_apple9_vir_instr *src_def = def_instr[s0];
+            if (!src_def || !a9_dst_is_ssa(src_def->dst) ||
+                src_def->dst.value != s0 || vir_dest_comps(src_def) != comps)
+               return fail_err(err, b->index, pos,
+                               "VIR_SPLIT arity mismatch: comps=%u but src v%u defines %u",
+                               comps, s0, src_def ? vir_dest_comps(src_def) : 0u);
+         }
+      }
    }
    return true;
 }
@@ -396,298 +469,16 @@ apple9_ra_validate_ssa(const struct agx_apple9_vir_program *program,
                        struct apple9_ra_validate_error *err)
 {
    clear_err(err);
-
-   struct agx_apple9_block **blocks = NULL;
-   unsigned num_blocks = 0;
-   if (!validate_logical_cfg(program, &blocks, &num_blocks, err))
-      return false;
-
-   if (num_blocks == 0)
-      return true;
-
-   unsigned vcount = MAX2(program->value_count, 1u);
-   unsigned *def_block = malloc(vcount * sizeof(unsigned));
-   int *def_pos = malloc(vcount * sizeof(int));
-   const struct agx_apple9_vir_instr **def_instr =
-      calloc(vcount, sizeof(*def_instr));
-   uint8_t *def_state = calloc(vcount, sizeof(uint8_t)); /* 0=undef,1=instr,2=input */
-   unsigned *idom = malloc(num_blocks * sizeof(unsigned));
-   if (!def_block || !def_pos || !def_instr || !def_state || !idom) {
-      set_err(err, UINT_MAX, UINT_MAX, "OOM in SSA validator");
-      goto fail;
-   }
-
-   /* Pass 1: block form, PHI placement/arity, COLLECT/SPLIT arity, and
-    * single-definition SSA recording. */
-   for (unsigned bi = 0; bi < num_blocks; ++bi) {
-      struct agx_apple9_block *b = blocks[bi];
-      bool seen_non_phi = false;
-      unsigned pos = 0;
-
-      for (struct agx_apple9_vir_instr *ins = agx_apple9_block_first_instr(b);
-           ins; ins = agx_apple9_instr_next(ins), ++pos) {
-         if (ins->op == AGX_APPLE9_VIR_PHI) {
-            if (seen_non_phi) {
-               set_err(err, b->index, pos,
-                       "VIR_PHI (v%u) placed after non-phi instruction in block %u",
-                       ins->dst.value, b->index);
-               goto fail;
-            }
-            if (b->num_cfg_preds == 0) {
-               set_err(err, b->index, pos,
-                       "VIR_PHI (v%u) in block %u with 0 logical predecessors",
-                       ins->dst.value, b->index);
-               goto fail;
-            }
-            unsigned nr = agx_apple9_vir_nr_srcs(ins);
-            if (nr != b->num_cfg_preds) {
-               set_err(err, b->index, pos,
-                       "VIR_PHI (v%u) arity %u != block %u num_cfg_preds %u",
-                       ins->dst.value, nr, b->index, b->num_cfg_preds);
-               goto fail;
-            }
-            if (ins->dst.kind == A9_LOC_NONE ||
-                vir_dest_components(ins) != 1) {
-               set_err(err, b->index, pos,
-                       "VIR_PHI in block %u must define exactly 1 SSA value",
-                       b->index);
-               goto fail;
-            }
-         } else if (!agx_apple9_is_block_entry_prefix(ins)) {
-            seen_non_phi = true;
-         }
-
-         if (ins->op != AGX_APPLE9_VIR_PHI &&
-             ins->op != AGX_APPLE9_VIR_ABI_RETURN) {
-            if (ins->nr_srcs > AGX_APPLE9_MAX_VIR_SRCS) {
-               set_err(err, b->index, pos,
-                       "instruction has nr_srcs=%u > max %u", ins->nr_srcs,
-                       AGX_APPLE9_MAX_VIR_SRCS);
-               goto fail;
-            }
-         }
-
-         if (ins->op == AGX_APPLE9_VIR_COLLECT) {
-            unsigned comps = vir_dest_components(ins);
-            if (ins->dst.kind == A9_LOC_NONE || comps < 2 ||
-                comps > 4 || ins->nr_srcs != comps) {
-               set_err(err, b->index, pos,
-                       "VIR_COLLECT arity mismatch: dest_components=%u nr_srcs=%u",
-                       comps, ins->nr_srcs);
-               goto fail;
-            }
-         } else if (ins->op == AGX_APPLE9_VIR_SPLIT) {
-            unsigned comps = vir_dest_components(ins);
-            if (ins->dst.kind != A9_LOC_SSA || comps < 1 ||
-                comps > 5 || ins->nr_srcs != 1 ||
-                !a9_src_is_ssa(a9_src_at(ins, 0))) {
-               set_err(err, b->index, pos,
-                       "VIR_SPLIT contract violation: dst_kind=%u dest_components=%u nr_srcs=%u src_kind=%u",
-                       ins->dst.kind, comps, ins->nr_srcs,
-                       ins->nr_srcs ? a9_src_at(ins, 0).kind : A9_LOC_NONE);
-               goto fail;
-            }
-         }
-
-         if (is_phys_op(ins))
-            continue;
-
-         unsigned comps = vir_dest_components(ins);
-         if (comps > 0) {
-            if (ins->dst.value >= program->value_count ||
-                comps > program->value_count - ins->dst.value) {
-               set_err(err, b->index, pos,
-                       "dest v%u..v%u out of range (value_count=%u)", ins->dst.value,
-                       ins->dst.value + comps - 1, program->value_count);
-               goto fail;
-            }
-            for (unsigned c = 0; c < comps; ++c) {
-               if (ins->op == AGX_APPLE9_VIR_SPLIT &&
-                   (ins->dst.dead_mask & (1u << c)))
-                  continue;
-               uint32_t v = ins->dst.value + c;
-               if (def_state[v] != 0) {
-                  set_err(err, b->index, pos,
-                          "SSA violation: value v%u defined more than once", v);
-                  goto fail;
-               }
-               def_state[v] = 1;
-               def_block[v] = bi;
-               def_pos[v] = (int)pos;
-               def_instr[v] = ins;
-            }
-         }
-      }
-   }
-
-   if (!compute_dominators(blocks, num_blocks, idom)) {
-      set_err(err, UINT_MAX, UINT_MAX, "OOM computing dominators");
-      goto fail;
-   }
-
-   /* Pass 2: validate source value indices, SPLIT source tuple arity, and
-    * strict dominance of defs over uses. */
-   for (unsigned bi = 0; bi < num_blocks; ++bi) {
-      struct agx_apple9_block *b = blocks[bi];
-      unsigned pos = 0;
-
-      for (struct agx_apple9_vir_instr *ins = agx_apple9_block_first_instr(b);
-           ins; ins = agx_apple9_instr_next(ins), ++pos) {
-         if (is_phys_op(ins))
-            continue;
-
-         if (ins->op == AGX_APPLE9_VIR_PHI) {
-            for (unsigned p = 0; p < b->num_cfg_preds; ++p) {
-               uint32_t v = agx_apple9_vir_src(ins, p);
-               if (v >= program->value_count) {
-                  set_err(err, b->index, pos,
-                          "VIR_PHI (v%u) src[%u] = v%u out of range (value_count=%u)",
-                          ins->dst.value, p, v, program->value_count);
-                  goto fail;
-               }
-               if (def_state[v] == 0) {
-                  set_err(err, b->index, pos,
-                          "VIR_PHI (v%u) src[%u] uses undefined value v%u",
-                          ins->dst.value, p, v);
-                  goto fail;
-               }
-               unsigned pred_cfg = b->cfg_preds[p]->cfg_index;
-               if (!dominates(idom, def_block[v], pred_cfg)) {
-                  set_err(err, b->index, pos,
-                          "dominance violation: VIR_PHI (v%u) src[%u]=v%u defined in block %u does not dominate pred block %u",
-                          ins->dst.value, p, v, blocks[def_block[v]]->index,
-                          b->cfg_preds[p]->index);
-                  goto fail;
-               }
-            }
-            continue;
-         }
-
-         unsigned nr_srcs = agx_apple9_vir_nr_srcs(ins);
-         for (unsigned s = 0; s < nr_srcs; ++s) {
-            struct a9_src src = a9_src_at(ins, s);
-            if (!a9_src_is_ssa(src))
-               continue;
-            uint32_t v = src.value;
-            if (v >= program->value_count) {
-               set_err(err, b->index, pos,
-                       "src[%u] = v%u out of range (value_count=%u)", s, v,
-                       program->value_count);
-               goto fail;
-            }
-            if (def_state[v] == 0) {
-               set_err(err, b->index, pos, "src[%u] uses undefined value v%u", s,
-                       v);
-               goto fail;
-            }
-            if (def_block[v] == bi) {
-               if (def_pos[v] >= (int)pos) {
-                  set_err(err, b->index, pos,
-                          "dominance violation: src[%u]=v%u used at pos %u before/at def pos %d in block %u",
-                          s, v, pos, def_pos[v], b->index);
-                  goto fail;
-               }
-            } else if (!dominates(idom, def_block[v], bi)) {
-               set_err(err, b->index, pos,
-                       "dominance violation: src[%u]=v%u defined in block %u does not dominate use in block %u",
-                       s, v, blocks[def_block[v]]->index, b->index);
-               goto fail;
-            }
-         }
-
-         if (ins->op == AGX_APPLE9_VIR_SPLIT) {
-            uint32_t s0 = agx_apple9_vir_src(ins, 0);
-            if (!ins->nr_srcs || !a9_src_is_ssa(a9_src_at(ins, 0)) ||
-                s0 >= program->value_count) {
-               set_err(err, b->index, pos,
-                       "VIR_SPLIT requires an SSA source (got kind=%u, val=%u)",
-                       ins->nr_srcs ? a9_src_at(ins, 0).kind : A9_LOC_NONE, s0);
-               goto fail;
-            }
-            unsigned comps = vir_dest_components(ins);
-            const struct agx_apple9_vir_instr *src_def = def_instr[s0];
-            if (!src_def || !a9_dst_is_ssa(src_def->dst) ||
-                src_def->dst.value != s0 ||
-                vir_dest_components(src_def) != comps) {
-               set_err(err, b->index, pos,
-                       "VIR_SPLIT arity mismatch: dest_components=%u but src v%u defines %u components",
-                       comps, s0, src_def ? vir_dest_components(src_def) : 0u);
-               goto fail;
-            }
-         }
-      }
-   }
-
-   free(blocks);
-   free(def_block);
-   free(def_pos);
-   free(def_instr);
-   free(def_state);
-   free(idom);
-   return true;
-
-fail:
-   free(blocks);
-   free(def_block);
-   free(def_pos);
-   free(def_instr);
-   free(def_state);
-   free(idom);
-   return false;
+   void *mem_ctx = ralloc_context(NULL);
+   if (!mem_ctx)
+      return fail_err(err, UINT_MAX, UINT_MAX, "OOM in SSA validator");
+   bool ok = validate_ssa_inner(mem_ctx, program, err);
+   ralloc_free(mem_ctx);
+   return ok;
 }
 
-static bool
-val_allows_reuse_killed(const struct agx_apple9_vir_instr *ins)
-{
-   if (agx_apple9_vir_is_pseudo(ins))
-      return true;
-   if (!agx_apple9_vir_opcode_info(ins->op))
-      return false;
-   return apple9_ra_dest_group(ins).reuse_killed;
-}
-
-static bool
-val_allows_mem_operand(const struct agx_apple9_vir_instr *ins)
-{
-   return ins->op == AGX_APPLE9_VIR_MOV || ins->op == AGX_APPLE9_VIR_PHI;
-}
-
-static bool
-get_val_loc(const struct agx_apple9_vir_program *program,
-            const struct apple9_ra_assignment *assign, unsigned mem_slots,
-            uint32_t v, struct apple9_ra_loc *out)
-{
-   if (v >= program->value_count)
-      return false;
-
-   if (assign && assign->is_mem && BITSET_TEST(assign->is_mem, v)) {
-      if (!assign->mem_slot)
-         return false;
-      unsigned slot = assign->mem_slot[v];
-      if (slot >= mem_slots || slot >= APPLE9_RA_MAX_SPILL_SLOTS)
-         return false;
-      *out = apple9_ra_loc_mem(slot);
-      return true;
-   }
-
-   const uint8_t *gpr_map = assign ? assign->gpr : NULL;
-   if (!gpr_map)
-      return false;
-   unsigned gpr = gpr_map[v];
-   if (gpr >= AGX_APPLE9_GPR_COUNT)
-      return false;
-   *out = apple9_ra_loc_gpr(gpr);
-   return true;
-}
-
-/* Compact 8-byte register/memory slot state.
- * Per-block cost: 8 * (96 + mem_slots) bytes = 768 B when no spills
- * (replaces agx_validate_ra.c's 256 KB/block regfile[16384]). */
-enum slot_state {
-   SLOT_UNDEF = 0,
-   SLOT_SSA = 1,
-   SLOT_CONST = 2,
-};
+/* Compact 8-byte register/memory slot state: 768 B/block with 0 spills. */
+enum slot_state { SLOT_UNDEF = 0, SLOT_SSA = 1, SLOT_CONST = 2 };
 
 struct reg_slot {
    uint32_t value;
@@ -696,266 +487,235 @@ struct reg_slot {
 };
 static_assert(sizeof(struct reg_slot) == 8, "compact 8-byte reg_slot");
 
-static inline struct reg_slot
-slot_undef(void)
-{
-   return (struct reg_slot){ .value = 0, .state = SLOT_UNDEF };
-}
-
-static inline struct reg_slot
-slot_ssa(uint32_t v)
-{
-   return (struct reg_slot){ .value = v, .state = SLOT_SSA };
-}
-
-static inline struct reg_slot
-slot_const(uint32_t imm)
-{
-   return (struct reg_slot){ .value = imm, .state = SLOT_CONST };
-}
-
 static inline bool
 slot_equal(struct reg_slot a, struct reg_slot b)
 {
    return a.state == b.state && (a.state == SLOT_UNDEF || a.value == b.value);
 }
 
+static inline const char *
+slot_state_name(uint8_t state)
+{
+   return state == SLOT_SSA ? "other SSA" : state == SLOT_CONST ? "const" : "undef";
+}
+
 static inline struct reg_slot *
 file_slot(struct reg_slot *base, struct apple9_ra_loc loc)
 {
-   if (loc.kind == APPLE9_RA_LOC_GPR)
-      return &base[loc.value];
-   return &base[AGX_APPLE9_GPR_COUNT + loc.value];
+   return &base[loc.kind == APPLE9_RA_LOC_GPR ? loc.value
+                                              : AGX_APPLE9_GPR_COUNT + loc.value];
+}
+
+struct validate_ctx {
+   const struct agx_apple9_vir_program *program;
+   const struct apple9_ra_assignment *assign;
+   const BITSET_WORD *pub_ssa;
+   unsigned mem_slots;
+   struct apple9_ra_validate_error *err;
+};
+
+static bool
+get_val_loc(const struct validate_ctx *vctx, uint32_t v,
+            struct apple9_ra_loc *out)
+{
+   if (v >= vctx->program->value_count || !vctx->assign)
+      return false;
+   const struct apple9_ra_assignment *a = vctx->assign;
+   if (a->is_mem && BITSET_TEST(a->is_mem, v)) {
+      if (!a->mem_slot || a->mem_slot[v] >= vctx->mem_slots ||
+          a->mem_slot[v] >= APPLE9_RA_MAX_SPILL_SLOTS)
+         return false;
+      *out = apple9_ra_loc_mem(a->mem_slot[v]);
+      return true;
+   }
+   if (!a->gpr || a->gpr[v] >= AGX_APPLE9_GPR_COUNT)
+      return false;
+   *out = apple9_ra_loc_gpr(a->gpr[v]);
+   return true;
 }
 
 static bool
-validate_encoding_constraints(const struct agx_apple9_vir_program *program,
-                              const struct apple9_ra_assignment *assign,
-                              const BITSET_WORD *pub_ssa,
-                              unsigned mem_slots,
+validate_operand_loc(const struct validate_ctx *vctx,
+                     const struct agx_apple9_vir_instr *ins, bool is_src,
+                     unsigned src_base, uint32_t base_val, unsigned width,
+                     bool allow_mem, unsigned block_idx, unsigned pos,
+                     const char *label)
+{
+   struct apple9_ra_loc loc;
+   if (!get_val_loc(vctx, base_val, &loc))
+      return fail_err(vctx->err, block_idx, pos,
+                      "%s v%u has invalid/out-of-range assignment", label, base_val);
+   if (loc.kind == APPLE9_RA_LOC_MEM) {
+      if (!allow_mem)
+         return fail_err(vctx->err, block_idx, pos,
+                         "%s v%u cannot access MEM slot m%u directly",
+                         label, base_val, loc.value);
+      return true;
+   }
+   if (loc.value + width > AGX_APPLE9_GPR_COUNT)
+      return fail_err(vctx->err, block_idx, pos,
+                      "%s tuple (width %u) at r%u overflows GPR bank",
+                      label, width, loc.value);
+   for (unsigned c = 1; c < width; ++c) {
+      uint32_t lv = is_src ? agx_apple9_vir_src(ins, src_base + c) : (base_val + c);
+      struct apple9_ra_loc lane;
+      if (!get_val_loc(vctx, lv, &lane) || lane.kind != APPLE9_RA_LOC_GPR ||
+          lane.value != loc.value + c)
+         return fail_err(vctx->err, block_idx, pos,
+                         "%s lane +%u (v%u) is not contiguous (expected r%u)",
+                         label, c, lv, loc.value + c);
+   }
+   return true;
+}
+
+static bool
+validate_encoding_constraints(const struct validate_ctx *vctx,
                               const struct agx_apple9_vir_instr *ins,
-                              unsigned block_idx, unsigned pos,
-                              struct apple9_ra_validate_error *err)
+                              unsigned block_idx, unsigned pos)
 {
    if (agx_apple9_vir_is_pseudo(ins)) {
-      /* Verify contiguous GPR tuple for VIR_COLLECT and valid GPRs for SPLIT. */
       if (ins->op == AGX_APPLE9_VIR_COLLECT && a9_dst_is_ssa(ins->dst) &&
-          !is_pub_ssa(program, pub_ssa, ins->dst.value)) {
-         unsigned comps = vir_dest_components(ins);
-         struct apple9_ra_loc base_loc;
-         if (!get_val_loc(program, assign, mem_slots, ins->dst.value, &base_loc) ||
-             base_loc.kind != APPLE9_RA_LOC_GPR) {
-            set_err(err, block_idx, pos,
-                    "VIR_COLLECT dest v%u must be assigned a GPR", ins->dst.value);
-            return false;
-         }
-         if (base_loc.value + comps > AGX_APPLE9_GPR_COUNT) {
-            set_err(err, block_idx, pos,
-                    "VIR_COLLECT tuple r%u..r%u exceeds GPR bank (%u)",
-                    base_loc.value, base_loc.value + comps - 1,
-                    AGX_APPLE9_GPR_COUNT);
-            return false;
-         }
-         for (unsigned c = 1; c < comps; ++c) {
-            struct apple9_ra_loc lane;
-            if (!get_val_loc(program, assign, mem_slots, ins->dst.value + c, &lane) ||
-                lane.kind != APPLE9_RA_LOC_GPR ||
-                lane.value != base_loc.value + c) {
-               set_err(err, block_idx, pos,
-                       "VIR_COLLECT dest v%u+%u is not contiguous (expected r%u)",
-                       ins->dst.value, c, base_loc.value + c);
-               return false;
-            }
-         }
-      }
+          !is_pub_ssa(vctx->program, vctx->pub_ssa, ins->dst.value))
+         return validate_operand_loc(vctx, ins, false, 0, ins->dst.value,
+                                     vir_dest_comps(ins), false, block_idx,
+                                     pos, "VIR_COLLECT dest");
       return true;
    }
 
    const struct agx_apple9_vir_opcode_info *info =
       agx_apple9_vir_opcode_info(ins->op);
-   if (!info) {
-      set_err(err, block_idx, pos, "invalid VIR opcode %u", ins->op);
+   if (!info)
+      return fail_err(vctx->err, block_idx, pos, "invalid VIR opcode %u", ins->op);
+
+   const bool allow_mem =
+      ins->op == AGX_APPLE9_VIR_MOV || ins->op == AGX_APPLE9_VIR_PHI;
+   unsigned comps = vir_dest_comps(ins);
+   if (comps > 0 && !is_pub_ssa(vctx->program, vctx->pub_ssa, ins->dst.value) &&
+       !validate_operand_loc(vctx, ins, false, 0, ins->dst.value, comps,
+                             allow_mem, block_idx, pos, info->name))
       return false;
-   }
 
-   /* Physical VIR_IMM / SPILL_LOAD / SPILL_STORE encoding checks. */
-   if (is_phys_op(ins)) {
-      if (ins->op == AGX_APPLE9_VIR_IMM && ins->dst.value >= AGX_APPLE9_GPR_COUNT) {
-         set_err(err, block_idx, pos,
-                 "opcode %s dest r%u outside allowed range r0..r%u",
-                 info->name, ins->dst.value, AGX_APPLE9_GPR_COUNT - 1u);
-         return false;
-      }
-      return true;
-   }
-
-   /* Check destination encoding constraints. */
-   unsigned comps = vir_dest_components(ins);
-   if (comps > 0 && !is_pub_ssa(program, pub_ssa, ins->dst.value)) {
-      struct apple9_ra_loc dloc;
-      if (!get_val_loc(program, assign, mem_slots, ins->dst.value, &dloc)) {
-         set_err(err, block_idx, pos,
-                 "dest v%u has invalid/out-of-range assignment", ins->dst.value);
-         return false;
-      }
-      if (dloc.kind == APPLE9_RA_LOC_MEM) {
-         if (!val_allows_mem_operand(ins)) {
-            set_err(err, block_idx, pos,
-                    "encoding %s cannot write directly to MEM slot m%u",
-                    info->name, dloc.value);
-            return false;
-         }
-      } else {
-         if (dloc.value + comps > AGX_APPLE9_GPR_COUNT) {
-            set_err(err, block_idx, pos,
-                    "encoding %s dest tuple v%u (width %u) at r%u overflows GPR bank",
-                    info->name, ins->dst.value, comps, dloc.value);
-            return false;
-         }
-         for (unsigned c = 1; c < comps; ++c) {
-            struct apple9_ra_loc lane;
-            if (!get_val_loc(program, assign, mem_slots, ins->dst.value + c, &lane) ||
-                lane.kind != APPLE9_RA_LOC_GPR ||
-                lane.value != dloc.value + c) {
-               set_err(err, block_idx, pos,
-                       "encoding %s dest tuple v%u+%u is not contiguous (expected r%u)",
-                       info->name, ins->dst.value, c, dloc.value + c);
-               return false;
-            }
-         }
-      }
-   }
-
-   /* Check source encoding constraints & contiguous source tuples. */
    for (unsigned s = 0; s < ins->nr_srcs; ) {
-      struct apple9_ra_operand_group sg = apple9_ra_source_group(ins, s);
-      unsigned width = sg.width;
-      if (s + width > ins->nr_srcs) {
-         set_err(err, block_idx, pos,
-                 "encoding %s source tuple at src[%u] width %u exceeds nr_srcs %u",
-                 info->name, s, width, ins->nr_srcs);
-         return false;
-      }
-
+      unsigned width = apple9_ra_source_group(ins, s).width;
+      if (s + width > ins->nr_srcs)
+         return fail_err(vctx->err, block_idx, pos,
+                         "encoding %s src[%u] width %u exceeds nr_srcs %u",
+                         info->name, s, width, ins->nr_srcs);
       struct a9_src src = a9_src_at(ins, s);
-      if (!a9_src_is_ssa(src) || is_pub_ssa(program, pub_ssa, src.value)) {
-         s += width;
-         continue;
-      }
-
-      struct apple9_ra_loc sloc;
-      if (!get_val_loc(program, assign, mem_slots, src.value, &sloc)) {
-         set_err(err, block_idx, pos,
-                 "encoding %s src[%u] v%u has invalid/out-of-range assignment",
-                 info->name, s, src.value);
+      if (a9_src_is_ssa(src) &&
+          !is_pub_ssa(vctx->program, vctx->pub_ssa, src.value) &&
+          !validate_operand_loc(vctx, ins, true, s, src.value, width,
+                                allow_mem, block_idx, pos, info->name))
          return false;
-      }
-
-      if (sloc.kind == APPLE9_RA_LOC_MEM) {
-         if (!val_allows_mem_operand(ins)) {
-            set_err(err, block_idx, pos,
-                    "encoding %s src[%u] v%u cannot read directly from MEM slot m%u",
-                    info->name, s, src.value, sloc.value);
-            return false;
-         }
-         s += width;
-         continue;
-      }
-
-      if (sloc.value + width > AGX_APPLE9_GPR_COUNT) {
-         set_err(err, block_idx, pos,
-                 "encoding %s src[%u] tuple (width %u) at r%u overflows GPR bank",
-                 info->name, s, width, sloc.value);
-         return false;
-      }
-      for (unsigned c = 1; c < width; ++c) {
-         struct apple9_ra_loc lane;
-         uint32_t sv_c = agx_apple9_vir_src(ins, s + c);
-         if (!get_val_loc(program, assign, mem_slots, sv_c, &lane) ||
-             lane.kind != APPLE9_RA_LOC_GPR ||
-             lane.value != sloc.value + c) {
-            set_err(err, block_idx, pos,
-                    "encoding %s src[%u+%u] tuple is not contiguous (expected r%u)",
-                    info->name, s, c, sloc.value + c);
-            return false;
-         }
-      }
-
       s += width;
    }
-
    return true;
 }
 
-/* Compute exact backward CFG SSA liveness (live_in / live_out per active block)
- * so post-RA validation can verify kill_mask, clobber, and reuse_killed. */
-static inline uint32_t
-vir_split_src_lane(const struct agx_apple9_vir_instr *ins, unsigned c)
+static bool
+check_ssa_slot(const struct validate_ctx *vctx, struct reg_slot *cur,
+               uint32_t sv, unsigned block_idx, unsigned pos, const char *what)
 {
-   return ins->nr_srcs == vir_dest_components(ins)
-             ? agx_apple9_vir_src(ins, c)
-             : (agx_apple9_vir_src(ins, 0) + c);
+   if (is_pub_ssa(vctx->program, vctx->pub_ssa, sv))
+      return true;
+   struct apple9_ra_loc sloc;
+   if (!get_val_loc(vctx, sv, &sloc))
+      return fail_err(vctx->err, block_idx, pos,
+                      "%s v%u has invalid assignment", what, sv);
+   struct reg_slot actual = *file_slot(cur, sloc);
+   if (actual.state != SLOT_SSA || actual.value != sv)
+      return fail_err(vctx->err, block_idx, pos,
+                      "clobbered value: %s v%u expected in %c%u, found %s (v%u)",
+                      what, sv, sloc.kind == APPLE9_RA_LOC_MEM ? 'm' : 'r',
+                      sloc.value, slot_state_name(actual.state), actual.value);
+   return true;
 }
 
 static bool
-compute_liveness(const struct agx_apple9_vir_program *program,
-                 struct agx_apple9_block *const *blocks, unsigned num_blocks,
-                 BITSET_WORD *live_in, BITSET_WORD *live_out,
-                 unsigned live_words)
+step_phys_op(const struct validate_ctx *vctx, const struct agx_apple9_vir_instr *ins,
+             struct reg_slot *cur, bool check_errors, unsigned block_idx, unsigned pos)
 {
-   const struct apple9_ra_liveness_config cfg = {
-      .mode = APPLE9_RA_LIVENESS_VALIDATE,
-      .cfg_blocks = blocks,
-      .num_blocks = num_blocks,
-      .flat_live_in = live_in,
-      .flat_live_out = live_out,
-      .flat_live_words = live_words,
-   };
-   return apple9_ra_liveness_run((struct agx_apple9_vir_program *)program, &cfg);
+   struct apple9_ra_validate_error *err = check_errors ? vctx->err : NULL;
+   uint32_t s0 = ins->nr_srcs ? a9_src_at(ins, 0).value : UINT_MAX;
+   switch (ins->op) {
+   case AGX_APPLE9_VIR_MOV:
+      if (ins->dst.value >= AGX_APPLE9_GPR_COUNT || s0 >= AGX_APPLE9_GPR_COUNT)
+         return fail_err(err, block_idx, pos,
+                         "physical VIR_MOV out of GPR range (r%u <- r%u)",
+                         ins->dst.value, s0);
+      cur[ins->dst.value] = cur[s0];
+      return true;
+   case AGX_APPLE9_VIR_SWAP: {
+      uint32_t s1 = ins->nr_srcs >= 2 ? a9_src_at(ins, 1).value : UINT_MAX;
+      if (s0 >= AGX_APPLE9_GPR_COUNT || s1 >= AGX_APPLE9_GPR_COUNT)
+         return fail_err(err, block_idx, pos, "VIR_SWAP operand out of GPR range");
+      struct reg_slot tmp = cur[s0];
+      cur[s0] = cur[s1];
+      cur[s1] = tmp;
+      return true;
+   }
+   case AGX_APPLE9_VIR_IMM:
+      if (ins->dst.value >= AGX_APPLE9_GPR_COUNT)
+         return fail_err(err, block_idx, pos,
+                         "physical VIR_IMM dest r%u out of GPR range", ins->dst.value);
+      cur[ins->dst.value] = (struct reg_slot){ .value = ins->immediate, .state = SLOT_CONST };
+      return true;
+   case AGX_APPLE9_VIR_SPILL_LOAD:
+      if (ins->dst.value >= AGX_APPLE9_GPR_COUNT || ins->immediate >= vctx->mem_slots)
+         return fail_err(err, block_idx, pos,
+                         "VIR_SPILL_LOAD out of bounds (r%u <- m%u, max_mem=%u)",
+                         ins->dst.value, ins->immediate, vctx->mem_slots);
+      cur[ins->dst.value] = cur[AGX_APPLE9_GPR_COUNT + ins->immediate];
+      return true;
+   case AGX_APPLE9_VIR_SPILL_STORE:
+      if (s0 >= AGX_APPLE9_GPR_COUNT || ins->immediate >= vctx->mem_slots)
+         return fail_err(err, block_idx, pos,
+                         "VIR_SPILL_STORE out of bounds (m%u <- r%u, max_mem=%u)",
+                         ins->immediate, s0, vctx->mem_slots);
+      cur[AGX_APPLE9_GPR_COUNT + ins->immediate] = cur[s0];
+      return true;
+   default:
+      return true;
+   }
 }
 
 static bool
-step_block_regfile(const struct agx_apple9_vir_program *program,
-                   const struct apple9_ra_assignment *assign,
-                   const BITSET_WORD *pub_ssa,
-                   unsigned mem_slots, struct agx_apple9_block *b,
+step_block_regfile(const struct validate_ctx *vctx, struct agx_apple9_block *b,
                    struct reg_slot *cur, bool check_errors,
                    const BITSET_WORD *block_live_out, unsigned live_words,
-                   BITSET_WORD *live_scratch,
-                   struct apple9_ra_validate_error *err)
+                   BITSET_WORD *live_scratch)
 {
    static_assert(AGX_APPLE9_MAX_VIR_SRCS <= 16,
                  "per-instruction source live-after mask fits in uint16_t");
 
-   /* When check_errors is true, walk the block once in reverse using a single
-    * scratch live bitset and record only the per-instruction 16-bit mask of
-    * inline sources that remain live after the instruction. */
+   const struct agx_apple9_vir_program *program = vctx->program;
+   const BITSET_WORD *pub_ssa = vctx->pub_ssa;
    unsigned nr_insns = 0;
-   for (struct agx_apple9_vir_instr *ins = agx_apple9_block_first_instr(b); ins;
-        ins = agx_apple9_instr_next(ins))
-      ++nr_insns;
+   if (check_errors) {
+      agx_apple9_foreach_instr_in_block(b, ins)
+         ++nr_insns;
+   }
 
+   uint16_t stack_live[256];
    uint16_t *src_live_after = NULL;
    if (check_errors && nr_insns > 0) {
-      src_live_after = calloc(nr_insns, sizeof(*src_live_after));
-      if (!src_live_after) {
-         set_err(err, b->index, UINT_MAX, "OOM allocating live_after mask");
-         return false;
-      }
+      src_live_after = nr_insns <= ARRAY_SIZE(stack_live)
+                          ? stack_live
+                          : malloc(nr_insns * sizeof(*src_live_after));
+      if (!src_live_after)
+         return fail_err(vctx->err, b->index, UINT_MAX,
+                         "OOM allocating live_after mask");
 
       memcpy(live_scratch, block_live_out, live_words * sizeof(BITSET_WORD));
-
       unsigned idx = nr_insns;
       for (struct agx_apple9_vir_instr *ins = agx_apple9_block_last_instr(b);
            ins; ins = agx_apple9_instr_prev(ins)) {
-         --idx;
-
+         src_live_after[--idx] = 0;
          if (ins->op == AGX_APPLE9_VIR_PHI || is_phys_op(ins))
             continue;
 
          uint16_t mask = 0;
-         unsigned nr_inline =
-            MIN2((unsigned)ins->nr_srcs, AGX_APPLE9_MAX_VIR_SRCS);
+         unsigned nr_inline = MIN2((unsigned)ins->nr_srcs, AGX_APPLE9_MAX_VIR_SRCS);
          for (unsigned s = 0; s < nr_inline; ++s) {
             struct a9_src src = a9_src_at(ins, s);
             if (a9_src_is_ssa(src) && src.value < program->value_count &&
@@ -964,33 +724,24 @@ step_block_regfile(const struct agx_apple9_vir_program *program,
          }
          src_live_after[idx] = mask;
 
-         unsigned comps = vir_dest_components(ins);
+         unsigned comps = vir_dest_comps(ins);
          for (unsigned c = 0; c < comps; ++c) {
-            if (ins->op == AGX_APPLE9_VIR_SPLIT &&
-                (ins->dst.dead_mask & (1u << c)))
-               continue;
-            uint32_t v = ins->dst.value + c;
-            if (v < program->value_count)
-               BITSET_CLEAR(live_scratch, v);
+            if (!is_split_dead_lane(ins, c) && ins->dst.value + c < program->value_count)
+               BITSET_CLEAR(live_scratch, ins->dst.value + c);
          }
-
          if (ins->op == AGX_APPLE9_VIR_SPLIT) {
             for (unsigned c = 0; c < comps; ++c) {
-               if (ins->dst.dead_mask & (1u << c))
-                  continue;
                uint32_t sv = vir_split_src_lane(ins, c);
-               if (sv < program->value_count &&
+               if (!is_split_dead_lane(ins, c) && sv < program->value_count &&
                    !is_pub_ssa(program, pub_ssa, sv))
                   BITSET_SET(live_scratch, sv);
             }
-            continue;
-         }
-
-         unsigned nr_srcs = agx_apple9_vir_nr_srcs(ins);
-         for (unsigned s = 0; s < nr_srcs; ++s) {
-            uint32_t v = agx_apple9_vir_src(ins, s);
-            if (v < program->value_count && !is_pub_ssa(program, pub_ssa, v))
-               BITSET_SET(live_scratch, v);
+         } else {
+            for (unsigned s = 0; s < agx_apple9_vir_nr_srcs(ins); ++s) {
+               uint32_t v = agx_apple9_vir_src(ins, s);
+               if (v < program->value_count && !is_pub_ssa(program, pub_ssa, v))
+                  BITSET_SET(live_scratch, v);
+            }
          }
       }
    }
@@ -1000,66 +751,8 @@ step_block_regfile(const struct agx_apple9_vir_program *program,
    for (struct agx_apple9_vir_instr *ins = agx_apple9_block_first_instr(b); ins;
         ins = agx_apple9_instr_next(ins), ++pos) {
       if (is_phys_op(ins)) {
-         if (ins->op == AGX_APPLE9_VIR_MOV) {
-            uint32_t s0 = ins->nr_srcs ? a9_src_at(ins, 0).value : UINT_MAX;
-            if (ins->dst.value >= AGX_APPLE9_GPR_COUNT ||
-                ins->nr_srcs < 1 || s0 >= AGX_APPLE9_GPR_COUNT) {
-               if (check_errors)
-                  set_err(err, b->index, pos,
-                          "physical VIR_MOV operand out of GPR range (r%u <- r%u)",
-                          ins->dst.value, s0);
-               goto out;
-            }
-            cur[ins->dst.value] = cur[s0];
-         } else if (ins->op == AGX_APPLE9_VIR_SWAP) {
-            if (ins->nr_srcs < 2 || a9_src_at(ins, 0).value >= AGX_APPLE9_GPR_COUNT ||
-                a9_src_at(ins, 1).value >= AGX_APPLE9_GPR_COUNT) {
-               if (check_errors)
-                  set_err(err, b->index, pos,
-                          "VIR_SWAP operand out of GPR range");
-               goto out;
-            }
-            uint32_t r0 = a9_src_at(ins, 0).value;
-            uint32_t r1 = a9_src_at(ins, 1).value;
-            struct reg_slot tmp = cur[r0];
-            cur[r0] = cur[r1];
-            cur[r1] = tmp;
-         } else if (ins->op == AGX_APPLE9_VIR_IMM) {
-            if (ins->dst.value >= AGX_APPLE9_GPR_COUNT) {
-               if (check_errors)
-                  set_err(err, b->index, pos,
-                          "physical VIR_IMM dest r%u out of GPR range",
-                          ins->dst.value);
-               goto out;
-            }
-            if (check_errors &&
-                !validate_encoding_constraints(program, assign, pub_ssa,
-                                               mem_slots, ins, b->index, pos,
-                                               err))
-               goto out;
-            cur[ins->dst.value] = slot_const(ins->immediate);
-         } else if (ins->op == AGX_APPLE9_VIR_SPILL_LOAD) {
-            if (ins->dst.value >= AGX_APPLE9_GPR_COUNT ||
-                ins->immediate >= mem_slots) {
-               if (check_errors)
-                  set_err(err, b->index, pos,
-                          "VIR_SPILL_LOAD out of bounds (r%u <- m%u, max_mem=%u)",
-                          ins->dst.value, ins->immediate, mem_slots);
-               goto out;
-            }
-            cur[ins->dst.value] = cur[AGX_APPLE9_GPR_COUNT + ins->immediate];
-         } else if (ins->op == AGX_APPLE9_VIR_SPILL_STORE) {
-            uint32_t s0 = ins->nr_srcs ? a9_src_at(ins, 0).value : UINT_MAX;
-            if (ins->nr_srcs < 1 || s0 >= AGX_APPLE9_GPR_COUNT ||
-                ins->immediate >= mem_slots) {
-               if (check_errors)
-                  set_err(err, b->index, pos,
-                          "VIR_SPILL_STORE out of bounds (m%u <- r%u, max_mem=%u)",
-                          ins->immediate, s0, mem_slots);
-               goto out;
-            }
-            cur[AGX_APPLE9_GPR_COUNT + ins->immediate] = cur[s0];
-         }
+         if (!step_phys_op(vctx, ins, cur, check_errors, b->index, pos))
+            goto out;
          continue;
       }
 
@@ -1068,349 +761,266 @@ step_block_regfile(const struct agx_apple9_vir_program *program,
              !is_pub_ssa(program, pub_ssa, ins->dst.value)) {
             unsigned comps = MAX2((unsigned)ins->dst.comps, 1u);
             for (unsigned c = 0; c < comps; ++c) {
-               uint32_t dv = ins->dst.value + c;
                struct apple9_ra_loc dloc;
-               if (!get_val_loc(program, assign, mem_slots, dv, &dloc)) {
-                  if (check_errors)
-                     set_err(err, b->index, pos,
-                             "VIR_PHI dest v%u has invalid assignment", dv);
+               uint32_t dv = ins->dst.value + c;
+               if (!get_val_loc(vctx, dv, &dloc)) {
+                  fail_err(check_errors ? vctx->err : NULL, b->index, pos,
+                           "VIR_PHI dest v%u has invalid assignment", dv);
                   goto out;
                }
-               *file_slot(cur, dloc) = slot_ssa(dv);
+               *file_slot(cur, dloc) = (struct reg_slot){ .value = dv, .state = SLOT_SSA };
             }
          }
          continue;
       }
 
       const uint16_t live_after_mask = src_live_after ? src_live_after[pos] : 0;
+      const unsigned comps = vir_dest_comps(ins);
 
-      /* Check encoding constraints on final pass. */
-      if (check_errors &&
-          !validate_encoding_constraints(program, assign, pub_ssa, mem_slots,
-                                         ins, b->index, pos, err))
-         goto out;
-
-      /* Validate per-operand kill bits against live_after_mask. */
       if (check_errors) {
-         unsigned nr_srcs = agx_apple9_vir_nr_srcs(ins);
-         for (unsigned s = 0; s < nr_srcs && s < AGX_APPLE9_MAX_VIR_SRCS; ++s) {
+         if (!validate_encoding_constraints(vctx, ins, b->index, pos))
+            goto out;
+
+         unsigned nr_inline = MIN2(agx_apple9_vir_nr_srcs(ins), AGX_APPLE9_MAX_VIR_SRCS);
+         for (unsigned s = 0; s < nr_inline; ++s) {
             struct a9_src src = a9_src_at(ins, s);
-            if (!src.kill || !a9_src_is_ssa(src))
-               continue;
-            uint32_t v = src.value;
-            if (is_pub_ssa(program, pub_ssa, v))
-               continue;
-            if (live_after_mask & (1u << s)) {
-               set_err(err, b->index, pos,
-                       "bad kill_mask: src[%u] v%u marked killed but is still live after instruction",
-                       s, v);
+            if (src.kill && a9_src_is_ssa(src) &&
+                !is_pub_ssa(program, pub_ssa, src.value) &&
+                (live_after_mask & (1u << s))) {
+               fail_err(vctx->err, b->index, pos,
+                        "bad kill_mask: src[%u] v%u still live after instruction",
+                        s, src.value);
                goto out;
             }
          }
-      }
 
-      /* Validate all SSA source operands live in their assigned GPR/MEM slot. */
-      if (check_errors) {
          if (ins->op == AGX_APPLE9_VIR_SPLIT) {
-            unsigned comps = vir_dest_components(ins);
             for (unsigned c = 0; c < comps; ++c) {
-               if (ins->dst.dead_mask & (1u << c))
-                  continue;
-               uint32_t sv = vir_split_src_lane(ins, c);
-               if (is_pub_ssa(program, pub_ssa, sv))
-                  continue;
-               struct apple9_ra_loc sloc;
-               if (!get_val_loc(program, assign, mem_slots, sv, &sloc)) {
-                  set_err(err, b->index, pos,
-                          "VIR_SPLIT src lane %u (v%u) has invalid assignment",
-                          c, sv);
+               if (!is_split_dead_lane(ins, c) &&
+                   !check_ssa_slot(vctx, cur, vir_split_src_lane(ins, c),
+                                   b->index, pos, "VIR_SPLIT src"))
                   goto out;
-               }
-               struct reg_slot actual = *file_slot(cur, sloc);
-               if (actual.state != SLOT_SSA || actual.value != sv) {
-                  set_err(err, b->index, pos,
-                          "clobbered value: VIR_SPLIT src v%u expected in %c%u, found %s (v%u)",
-                          sv, sloc.kind == APPLE9_RA_LOC_MEM ? 'm' : 'r',
-                          sloc.value,
-                          actual.state == SLOT_SSA     ? "other SSA"
-                          : actual.state == SLOT_CONST ? "const"
-                                                       : "undef",
-                          actual.value);
-                  goto out;
-               }
             }
          } else if (ins->op == AGX_APPLE9_VIR_MOV && ins->dst.comps > 1 &&
                     ins->nr_srcs == 1) {
             uint32_t s0 = agx_apple9_vir_src(ins, 0);
             for (unsigned c = 0; c < ins->dst.comps; ++c) {
-               uint32_t sv = s0 + c;
-               if (is_pub_ssa(program, pub_ssa, sv))
-                  continue;
-               struct apple9_ra_loc sloc;
-               if (!get_val_loc(program, assign, mem_slots, sv, &sloc)) {
-                  set_err(err, b->index, pos,
-                          "VIR_MOV src v%u+%u has invalid assignment", s0, c);
+               if (!check_ssa_slot(vctx, cur, s0 + c, b->index, pos, "VIR_MOV src"))
                   goto out;
-               }
-               struct reg_slot actual = *file_slot(cur, sloc);
-               if (actual.state != SLOT_SSA || actual.value != sv) {
-                  set_err(err, b->index, pos,
-                          "clobbered value: VIR_MOV src v%u expected in %c%u, found %s (v%u)",
-                          sv, sloc.kind == APPLE9_RA_LOC_MEM ? 'm' : 'r',
-                          sloc.value,
-                          actual.state == SLOT_SSA     ? "other SSA"
-                          : actual.state == SLOT_CONST ? "const"
-                                                       : "undef",
-                          actual.value);
-                  goto out;
-               }
             }
          } else {
-            unsigned nr_srcs = agx_apple9_vir_nr_srcs(ins);
-            for (unsigned s = 0; s < nr_srcs; ++s) {
+            for (unsigned s = 0; s < agx_apple9_vir_nr_srcs(ins); ++s) {
                struct a9_src src = a9_src_at(ins, s);
-               if (!a9_src_is_ssa(src) || is_pub_ssa(program, pub_ssa, src.value))
-                  continue;
-               uint32_t sv = src.value;
-               struct apple9_ra_loc sloc;
-               if (!get_val_loc(program, assign, mem_slots, sv, &sloc)) {
-                  set_err(err, b->index, pos,
-                          "src[%u] v%u has invalid assignment", s, sv);
+               if (a9_src_is_ssa(src) &&
+                   !check_ssa_slot(vctx, cur, src.value, b->index, pos, "src"))
                   goto out;
-               }
-               struct reg_slot actual = *file_slot(cur, sloc);
-               if (actual.state != SLOT_SSA || actual.value != sv) {
-                  set_err(err, b->index, pos,
-                          "clobbered value: src[%u] v%u expected in %c%u, found %s (v%u)",
-                          s, sv, sloc.kind == APPLE9_RA_LOC_MEM ? 'm' : 'r',
-                          sloc.value,
-                          actual.state == SLOT_SSA     ? "other SSA"
-                          : actual.state == SLOT_CONST ? "const"
-                                                       : "undef",
-                          actual.value);
-                  goto out;
-               }
             }
          }
       }
 
-      /* Check AGX_APPLE9_OPERAND_CLOBBER legality and invalidate clobbered
-       * input registers. */
+      /* Check AGX_APPLE9_OPERAND_CLOBBER legality and invalidate clobbered slots. */
       for (unsigned s = 0; s < ins->nr_srcs; ) {
          struct apple9_ra_operand_group sg = apple9_ra_source_group(ins, s);
-         unsigned width = sg.width;
          if (sg.clobber) {
-            for (unsigned c = 0; c < width && s + c < ins->nr_srcs; ++c) {
+            for (unsigned c = 0; c < sg.width && s + c < ins->nr_srcs; ++c) {
                struct a9_src src = a9_src_at(ins, s + c);
                if (!a9_src_is_ssa(src) || is_pub_ssa(program, pub_ssa, src.value))
                   continue;
-               uint32_t sv = src.value;
                if (check_errors && s + c < AGX_APPLE9_MAX_VIR_SRCS &&
                    (live_after_mask & (1u << (s + c)))) {
-                  set_err(err, b->index, pos,
-                          "clobbered operand src[%u] v%u is still live after instruction",
-                          s + c, sv);
+                  fail_err(vctx->err, b->index, pos,
+                           "clobbered operand src[%u] v%u still live after instruction",
+                           s + c, src.value);
                   goto out;
                }
                struct apple9_ra_loc sloc;
-               if (get_val_loc(program, assign, mem_slots, sv, &sloc))
-                  *file_slot(cur, sloc) = slot_undef();
+               if (get_val_loc(vctx, src.value, &sloc))
+                  *file_slot(cur, sloc) = (struct reg_slot){ 0 };
             }
          }
-         s += width;
+         s += sg.width;
       }
 
       /* Check reuse_killed legality when destination GPR overlaps a source GPR. */
-      unsigned comps = vir_dest_components(ins);
-      if (check_errors && comps > 0 &&
-          !agx_apple9_vir_is_pseudo(ins) &&
+      if (check_errors && comps > 0 && !agx_apple9_vir_is_pseudo(ins) &&
           !is_pub_ssa(program, pub_ssa, ins->dst.value)) {
          struct apple9_ra_loc dloc;
-         if (get_val_loc(program, assign, mem_slots, ins->dst.value, &dloc) &&
+         if (get_val_loc(vctx, ins->dst.value, &dloc) &&
              dloc.kind == APPLE9_RA_LOC_GPR) {
-            bool reuse_ok = val_allows_reuse_killed(ins);
+            bool reuse_ok = agx_apple9_vir_opcode_info(ins->op) &&
+                            apple9_ra_dest_group(ins).reuse_killed;
             for (unsigned s = 0; s < ins->nr_srcs; ++s) {
                struct a9_src src = a9_src_at(ins, s);
-               if (!a9_src_is_ssa(src) || is_pub_ssa(program, pub_ssa, src.value))
-                  continue;
-               uint32_t sv = src.value;
                struct apple9_ra_loc sloc;
-               if (!get_val_loc(program, assign, mem_slots, sv, &sloc) ||
-                   sloc.kind != APPLE9_RA_LOC_GPR)
+               if (!a9_src_is_ssa(src) || is_pub_ssa(program, pub_ssa, src.value) ||
+                   !get_val_loc(vctx, src.value, &sloc) ||
+                   sloc.kind != APPLE9_RA_LOC_GPR ||
+                   sloc.value < dloc.value || sloc.value >= dloc.value + comps)
                   continue;
-               if (sloc.value >= dloc.value &&
-                   sloc.value < dloc.value + comps) {
-                  if (!reuse_ok) {
-                     set_err(err, b->index, pos,
-                             "illegal reuse_killed: dest r%u overlaps src[%u] r%u on instruction that forbids source reuse",
-                             dloc.value, s, sloc.value);
-                     goto out;
-                  }
-                  if (s < AGX_APPLE9_MAX_VIR_SRCS &&
-                      (live_after_mask & (1u << s))) {
-                     set_err(err, b->index, pos,
-                             "clobbered live GPR: dest v%u (r%u) overwrites still-live src[%u] v%u",
-                             ins->dst.value, dloc.value, s, sv);
-                     goto out;
-                  }
-                  if (src.retain) {
-                     set_err(err, b->index, pos,
-                             "illegal reuse_killed: dest r%u overwrites retained src[%u] v%u",
-                             dloc.value, s, sv);
-                     goto out;
-                  }
+               if (!reuse_ok || src.retain) {
+                  fail_err(vctx->err, b->index, pos,
+                           "illegal reuse_killed: dest r%u overlaps %s src[%u] r%u",
+                           dloc.value, src.retain ? "retained" : "forbidden",
+                           s, sloc.value);
+                  goto out;
+               }
+               if (s < AGX_APPLE9_MAX_VIR_SRCS && (live_after_mask & (1u << s))) {
+                  fail_err(vctx->err, b->index, pos,
+                           "clobbered live GPR: dest v%u (r%u) overwrites live src[%u] v%u",
+                           ins->dst.value, dloc.value, s, src.value);
+                  goto out;
                }
             }
          }
       }
 
-      /* Record destination lanes into the register/memory file. */
       for (unsigned c = 0; c < comps; ++c) {
-         if (ins->op == AGX_APPLE9_VIR_SPLIT &&
-             (ins->dst.dead_mask & (1u << c)))
-            continue;
          uint32_t dv = ins->dst.value + c;
-         if (is_pub_ssa(program, pub_ssa, dv))
+         if (is_split_dead_lane(ins, c) || is_pub_ssa(program, pub_ssa, dv))
             continue;
          struct apple9_ra_loc dloc;
-         if (!get_val_loc(program, assign, mem_slots, dv, &dloc)) {
-            if (check_errors)
-               set_err(err, b->index, pos, "dest v%u has invalid assignment",
-                       dv);
+         if (!get_val_loc(vctx, dv, &dloc)) {
+            fail_err(check_errors ? vctx->err : NULL, b->index, pos,
+                     "dest v%u has invalid assignment", dv);
             goto out;
          }
-         *file_slot(cur, dloc) = slot_ssa(dv);
+         *file_slot(cur, dloc) = (struct reg_slot){ .value = dv, .state = SLOT_SSA };
       }
    }
 
    ok = true;
 out:
-   free(src_live_after);
+   if (src_live_after != stack_live)
+      free(src_live_after);
    return ok;
 }
 
-bool
-apple9_ra_validate_post_ra(const struct agx_apple9_vir_program *program,
-                           const struct apple9_ra_assignment *assign,
-                           struct apple9_ra_validate_error *err)
+static bool
+check_mem_slot_bound(const struct apple9_ra_assignment *assign, unsigned slot,
+                     unsigned block_idx, unsigned pos, const char *what,
+                     unsigned *mem_slots, struct apple9_ra_validate_error *err)
 {
-   clear_err(err);
+   unsigned limit = assign && assign->max_mem_slots
+                       ? MIN2(assign->max_mem_slots, APPLE9_RA_MAX_SPILL_SLOTS)
+                       : APPLE9_RA_MAX_SPILL_SLOTS;
+   if (slot >= limit)
+      return fail_err(err, block_idx, pos, "%s slot m%u >= limit %u", what, slot, limit);
+   *mem_slots = MAX2(*mem_slots, slot + 1u);
+   return true;
+}
 
+static bool
+phi_edge_const_matches(const struct validate_ctx *vctx, uint32_t expect_val,
+                       uint32_t imm)
+{
+   if (expect_val >= vctx->program->value_count)
+      return false;
+   if (vctx->assign && vctx->assign->is_imm &&
+       BITSET_TEST(vctx->assign->is_imm, expect_val) &&
+       imm == vctx->assign->imm_val[expect_val])
+      return true;
+   agx_apple9_foreach_instr_global(vctx->program, _b, def) {
+      if (def->op == AGX_APPLE9_VIR_IMM && a9_dst_is_ssa(def->dst) &&
+          def->dst.value == expect_val && def->dst.comps == 1)
+         return def->immediate == imm;
+   }
+   return false;
+}
+
+static bool
+validate_post_ra_inner(void *mem_ctx,
+                       const struct agx_apple9_vir_program *program,
+                       const struct apple9_ra_assignment *assign,
+                       struct apple9_ra_validate_error *err)
+{
    struct agx_apple9_block **blocks = NULL;
    unsigned num_blocks = 0;
-   if (!validate_logical_cfg(program, &blocks, &num_blocks, err))
+   if (!validate_logical_cfg(program, mem_ctx, &blocks, &num_blocks, err))
       return false;
-
    if (num_blocks == 0)
       return true;
+   if ((!assign || !assign->gpr) && !(assign && assign->is_mem))
+      return fail_err(err, UINT_MAX, UINT_MAX,
+                      "no physical GPR assignment table (assign->gpr is NULL)");
 
-   const uint8_t *gpr_map = assign ? assign->gpr : NULL;
-   if (!gpr_map && !(assign && assign->is_mem)) {
-      set_err(err, UINT_MAX, UINT_MAX,
-              "no physical GPR assignment table (assign->gpr is NULL)");
-      free(blocks);
-      return false;
-   }
+   if (assign && assign->max_mem_slots > APPLE9_RA_MAX_SPILL_SLOTS)
+      return fail_err(err, UINT_MAX, UINT_MAX,
+                      "assign->max_mem_slots %u > max %u",
+                      assign->max_mem_slots, APPLE9_RA_MAX_SPILL_SLOTS);
 
-   /* Determine tight MEM slot bound. */
    unsigned mem_slots = assign ? assign->max_mem_slots : 0u;
    if (assign && assign->is_mem) {
-      if (!assign->mem_slot) {
-         set_err(err, UINT_MAX, UINT_MAX,
-                 "assign->is_mem set but assign->mem_slot is NULL");
-         free(blocks);
-         return false;
-      }
+      if (!assign->mem_slot)
+         return fail_err(err, UINT_MAX, UINT_MAX,
+                         "assign->is_mem set but assign->mem_slot is NULL");
       for (unsigned v = 0; v < program->value_count; ++v) {
-         if (!BITSET_TEST(assign->is_mem, v))
-            continue;
-         if (assign->is_imm && BITSET_TEST(assign->is_imm, v))
-            continue;
-         unsigned slot = assign->mem_slot[v];
-         if (slot >= APPLE9_RA_MAX_SPILL_SLOTS) {
-            set_err(err, UINT_MAX, UINT_MAX,
-                    "value v%u assigned MEM slot m%u >= max %u", v, slot,
-                    APPLE9_RA_MAX_SPILL_SLOTS);
-            free(blocks);
+         if (BITSET_TEST(assign->is_mem, v) &&
+             !(assign->is_imm && BITSET_TEST(assign->is_imm, v)) &&
+             !check_mem_slot_bound(assign, assign->mem_slot[v], UINT_MAX,
+                                   UINT_MAX, "value MEM", &mem_slots, err))
             return false;
-         }
-         if (assign->max_mem_slots && slot >= assign->max_mem_slots) {
-            set_err(err, UINT_MAX, UINT_MAX,
-                    "value v%u assigned MEM slot m%u >= max_mem_slots %u", v,
-                    slot, assign->max_mem_slots);
-            free(blocks);
-            return false;
-         }
-         mem_slots = MAX2(mem_slots, slot + 1u);
       }
    }
-
    for (unsigned bi = 0; bi < num_blocks; ++bi) {
       unsigned idx = 0;
-      for (struct agx_apple9_vir_instr *ins =
-              agx_apple9_block_first_instr(blocks[bi]);
-           ins; ins = agx_apple9_instr_next(ins), ++idx) {
-         if (ins->op == AGX_APPLE9_VIR_SPILL_LOAD ||
-             ins->op == AGX_APPLE9_VIR_SPILL_STORE) {
-            if (ins->immediate >= APPLE9_RA_MAX_SPILL_SLOTS) {
-               set_err(err, blocks[bi]->index, idx,
-                       "spill instruction slot m%u >= max %u", ins->immediate,
-                       APPLE9_RA_MAX_SPILL_SLOTS);
-               free(blocks);
-               return false;
-            }
-            if (assign && assign->max_mem_slots &&
-                ins->immediate >= assign->max_mem_slots) {
-               set_err(err, blocks[bi]->index, idx,
-                       "spill instruction slot m%u >= max_mem_slots %u",
-                       ins->immediate, assign->max_mem_slots);
-               free(blocks);
-               return false;
-            }
-            mem_slots = MAX2(mem_slots, ins->immediate + 1u);
-         }
+      agx_apple9_foreach_instr_in_block(blocks[bi], ins) {
+         if ((ins->op == AGX_APPLE9_VIR_SPILL_LOAD ||
+              ins->op == AGX_APPLE9_VIR_SPILL_STORE) &&
+             !check_mem_slot_bound(assign, ins->immediate, blocks[bi]->index,
+                                   idx, "spill instruction", &mem_slots, err))
+            return false;
+         ++idx;
       }
    }
 
+   if (program->value_count > UINT32_MAX - BITSET_WORDBITS)
+      return fail_err(err, UINT_MAX, UINT_MAX, "OOM in post-RA validator");
    unsigned vcount = MAX2(program->value_count, 1u);
    unsigned live_words = BITSET_WORDS(vcount);
-   BITSET_WORD *pub_ssa = calloc(live_words, sizeof(BITSET_WORD));
-   BITSET_WORD *live_in =
-      calloc((size_t)num_blocks * live_words, sizeof(BITSET_WORD));
-   BITSET_WORD *live_out =
-      calloc((size_t)num_blocks * live_words, sizeof(BITSET_WORD));
-   BITSET_WORD *live_scratch = malloc(live_words * sizeof(BITSET_WORD));
-
    unsigned total_slots = AGX_APPLE9_GPR_COUNT + mem_slots;
-   struct reg_slot *entry_files =
-      calloc((size_t)num_blocks * total_slots, sizeof(struct reg_slot));
-   struct reg_slot *exit_files =
-      calloc((size_t)num_blocks * total_slots, sizeof(struct reg_slot));
-   struct reg_slot *cur = calloc(total_slots, sizeof(struct reg_slot));
-   bool *visited = calloc(num_blocks, sizeof(bool));
+   if (live_words > (SIZE_MAX / 2) / sizeof(BITSET_WORD) ||
+       num_blocks > (SIZE_MAX / 2) / sizeof(BITSET_WORD) / live_words ||
+       num_blocks > (SIZE_MAX / 2) / sizeof(struct reg_slot) / total_slots)
+      return fail_err(err, UINT_MAX, UINT_MAX, "OOM in post-RA validator");
+   const size_t live_table_bytes = (size_t)num_blocks * live_words * sizeof(BITSET_WORD);
+   const size_t file_table_bytes = (size_t)num_blocks * total_slots * sizeof(struct reg_slot);
 
+   BITSET_WORD *pub_ssa = rzalloc_array(mem_ctx, BITSET_WORD, live_words);
+   BITSET_WORD *live_in = rzalloc_size(mem_ctx, live_table_bytes);
+   BITSET_WORD *live_out = rzalloc_size(mem_ctx, live_table_bytes);
+   BITSET_WORD *live_scratch = ralloc_array(mem_ctx, BITSET_WORD, live_words);
+   struct reg_slot *entry_files = rzalloc_size(mem_ctx, file_table_bytes);
+   struct reg_slot *exit_files = rzalloc_size(mem_ctx, file_table_bytes);
+   struct reg_slot *cur = rzalloc_array(mem_ctx, struct reg_slot, total_slots);
+   bool *visited = rzalloc_array(mem_ctx, bool, num_blocks);
    if (!pub_ssa || !live_in || !live_out || !live_scratch || !entry_files ||
-       !exit_files || !cur || !visited) {
-      set_err(err, UINT_MAX, UINT_MAX, "OOM in post-RA validator");
-      goto fail;
-   }
-   agx_apple9_collect_pub_ssa(program, pub_ssa);
+       !exit_files || !cur || !visited)
+      return fail_err(err, UINT_MAX, UINT_MAX, "OOM in post-RA validator");
 
-   if (!compute_liveness(program, blocks, num_blocks, live_in, live_out,
-                         live_words)) {
-      set_err(err, UINT_MAX, UINT_MAX, "OOM computing liveness");
-      goto fail;
-   }
+   agx_apple9_collect_pub_ssa(program, pub_ssa);
+   const struct apple9_ra_liveness_config lcfg = {
+      .mode = APPLE9_RA_LIVENESS_VALIDATE,
+      .cfg_blocks = blocks,
+      .num_blocks = num_blocks,
+      .flat_live_in = live_in,
+      .flat_live_out = live_out,
+      .flat_live_words = live_words,
+   };
+   if (!apple9_ra_liveness_run((struct agx_apple9_vir_program *)program, &lcfg))
+      return fail_err(err, UINT_MAX, UINT_MAX, "OOM computing liveness");
+
+   const struct validate_ctx vctx = {
+      .program = program, .assign = assign, .pub_ssa = pub_ssa,
+      .mem_slots = mem_slots, .err = err,
+   };
 
    /* Phase 1: Iterative greatest-fixed-point meet of compact GPR[96]+MEM[n]
     * register files across all CFG edges (including loops). */
-   bool changed = true;
-   unsigned iter_guard = 0;
-   const unsigned max_iters = num_blocks * 4u + 16u;
-   while (changed) {
+   const size_t file_bytes = total_slots * sizeof(struct reg_slot);
+   unsigned iter_guard = 0, max_iters = num_blocks * 4u + 16u;
+   for (bool changed = true; changed; ) {
       changed = false;
-      ++iter_guard;
-      assert(iter_guard <= max_iters);
+      assert(++iter_guard <= max_iters);
 
       for (unsigned bi = 0; bi < num_blocks; ++bi) {
          struct agx_apple9_block *b = blocks[bi];
@@ -1426,12 +1036,12 @@ apple9_ra_validate_post_ra(const struct agx_apple9_vir_program *program,
                const struct reg_slot *p_exit =
                   &exit_files[(size_t)p_idx * total_slots];
                if (!have_pred) {
-                  memcpy(entry, p_exit, total_slots * sizeof(struct reg_slot));
+                  memcpy(entry, p_exit, file_bytes);
                   have_pred = true;
                } else {
                   for (unsigned r = 0; r < total_slots; ++r) {
                      if (!slot_equal(entry[r], p_exit[r]))
-                        entry[r] = slot_undef();
+                        entry[r] = (struct reg_slot){ 0 };
                   }
                }
             }
@@ -1439,20 +1049,16 @@ apple9_ra_validate_post_ra(const struct agx_apple9_vir_program *program,
                continue;
          }
 
-         memcpy(cur, entry, total_slots * sizeof(struct reg_slot));
-         if (!step_block_regfile(program, assign, pub_ssa, mem_slots, b, cur,
-                                 false, NULL, 0, NULL, err)) {
-            /* Re-run with check_errors=true to produce crisp diagnostic. */
-            memcpy(cur, entry, total_slots * sizeof(struct reg_slot));
-            step_block_regfile(program, assign, pub_ssa, mem_slots, b, cur, true,
+         memcpy(cur, entry, file_bytes);
+         if (!step_block_regfile(&vctx, b, cur, false, NULL, 0, NULL)) {
+            memcpy(cur, entry, file_bytes);
+            step_block_regfile(&vctx, b, cur, true,
                                &live_out[(size_t)bi * live_words], live_words,
-                               live_scratch, err);
-            goto fail;
+                               live_scratch);
+            return false;
          }
-
-         if (!visited[bi] ||
-             memcmp(exit, cur, total_slots * sizeof(struct reg_slot)) != 0) {
-            memcpy(exit, cur, total_slots * sizeof(struct reg_slot));
+         if (!visited[bi] || memcmp(exit, cur, file_bytes) != 0) {
+            memcpy(exit, cur, file_bytes);
             visited[bi] = true;
             changed = true;
          }
@@ -1463,15 +1069,12 @@ apple9_ra_validate_post_ra(const struct agx_apple9_vir_program *program,
    const bool phis_lowered = assign && assign->phis_lowered;
    for (unsigned bi = 0; bi < num_blocks; ++bi) {
       struct agx_apple9_block *b = blocks[bi];
-      const struct reg_slot *entry = &entry_files[(size_t)bi * total_slots];
-      memcpy(cur, entry, total_slots * sizeof(struct reg_slot));
-
-      if (!step_block_regfile(program, assign, pub_ssa, mem_slots, b, cur, true,
+      memcpy(cur, &entry_files[(size_t)bi * total_slots], file_bytes);
+      if (!step_block_regfile(&vctx, b, cur, true,
                               &live_out[(size_t)bi * live_words], live_words,
-                              live_scratch, err))
-         goto fail;
+                              live_scratch))
+         return false;
 
-      /* Validate outgoing CFG edges against successors' VIR_PHI sources. */
       for (unsigned s = 0; s < 2; ++s) {
          struct agx_apple9_block *succ = b->cfg_succs[s];
          if (!succ)
@@ -1480,20 +1083,17 @@ apple9_ra_validate_post_ra(const struct agx_apple9_vir_program *program,
          assert(pred_idx != UINT_MAX);
 
          unsigned phi_pos = 0;
-         for (struct agx_apple9_vir_instr *phi =
-                 agx_apple9_block_first_instr(succ);
+         for (struct agx_apple9_vir_instr *phi = agx_apple9_block_first_instr(succ);
               phi; phi = agx_apple9_instr_next(phi), ++phi_pos) {
             if (agx_apple9_is_block_entry_prefix(phi))
                continue;
             if (phi->op != AGX_APPLE9_VIR_PHI)
                break;
-            if (pred_idx >= agx_apple9_vir_nr_srcs(phi)) {
-               set_err(err, succ->index, phi_pos,
-                       "VIR_PHI (v%u) arity %u < pred_idx %u for pred block %u",
-                       phi->dst.value, agx_apple9_vir_nr_srcs(phi), pred_idx,
-                       b->index);
-               goto fail;
-            }
+            if (pred_idx >= agx_apple9_vir_nr_srcs(phi))
+               return fail_err(err, succ->index, phi_pos,
+                               "VIR_PHI (v%u) arity %u < pred_idx %u for pred block %u",
+                               phi->dst.value, agx_apple9_vir_nr_srcs(phi),
+                               pred_idx, b->index);
 
             uint32_t sv = agx_apple9_vir_src(phi, pred_idx);
             if (sv == AGX_APPLE9_VREG_INVALID || is_pub_ssa(program, pub_ssa, sv))
@@ -1504,73 +1104,39 @@ apple9_ra_validate_post_ra(const struct agx_apple9_vir_program *program,
                struct apple9_ra_loc check_loc;
                uint32_t loc_owner = (phis_lowered ? phi->dst.value : sv) + c;
                uint32_t expect_val = sv + c;
-               if (!get_val_loc(program, assign, mem_slots, loc_owner,
-                                &check_loc)) {
-                  set_err(err, b->index, UINT_MAX,
-                          "PHI edge block %u -> block %u value v%u has invalid assignment",
-                          b->index, succ->index, loc_owner);
-                  goto fail;
-               }
+               if (!get_val_loc(&vctx, loc_owner, &check_loc))
+                  return fail_err(err, b->index, UINT_MAX,
+                                  "PHI edge block %u -> block %u value v%u has invalid assignment",
+                                  b->index, succ->index, loc_owner);
                struct reg_slot actual = *file_slot(cur, check_loc);
-               bool ok_slot = (actual.state == SLOT_SSA && actual.value == expect_val);
-               if (!ok_slot && actual.state == SLOT_CONST &&
-                   expect_val < program->value_count) {
-                  if (assign && assign->is_imm &&
-                      BITSET_TEST(assign->is_imm, expect_val) &&
-                      actual.value == assign->imm_val[expect_val]) {
-                     ok_slot = true;
-                  } else {
-                     for (const struct agx_apple9_vir_instr *def =
-                             agx_apple9_first_instr(program);
-                          def; def = agx_apple9_instr_next_global(def)) {
-                        if (def->op == AGX_APPLE9_VIR_IMM &&
-                            a9_dst_is_ssa(def->dst) &&
-                            def->dst.value == expect_val &&
-                            def->dst.comps == 1) {
-                           if (def->immediate == actual.value)
-                              ok_slot = true;
-                           break;
-                        }
-                     }
-                  }
-               }
-               if (!ok_slot) {
-                  set_err(err, b->index, UINT_MAX,
-                          "clobbered PHI edge value on block %u -> block %u: expected v%u in %c%u, found %s (v%u)",
-                          b->index, succ->index, expect_val,
-                          check_loc.kind == APPLE9_RA_LOC_MEM ? 'm' : 'r',
-                          check_loc.value,
-                          actual.state == SLOT_SSA     ? "other SSA"
-                          : actual.state == SLOT_CONST ? "const"
-                                                       : "undef",
-                          actual.value);
-                  goto fail;
-               }
+               bool ok_slot =
+                  (actual.state == SLOT_SSA && actual.value == expect_val) ||
+                  (actual.state == SLOT_CONST &&
+                   phi_edge_const_matches(&vctx, expect_val, actual.value));
+               if (!ok_slot)
+                  return fail_err(err, b->index, UINT_MAX,
+                                  "clobbered PHI edge value on block %u -> block %u: expected v%u in %c%u, found %s (v%u)",
+                                  b->index, succ->index, expect_val,
+                                  check_loc.kind == APPLE9_RA_LOC_MEM ? 'm' : 'r',
+                                  check_loc.value, slot_state_name(actual.state),
+                                  actual.value);
             }
          }
       }
    }
-
-   free(blocks);
-   free(pub_ssa);
-   free(live_in);
-   free(live_out);
-   free(live_scratch);
-   free(entry_files);
-   free(exit_files);
-   free(cur);
-   free(visited);
    return true;
+}
 
-fail:
-   free(blocks);
-   free(pub_ssa);
-   free(live_in);
-   free(live_out);
-   free(live_scratch);
-   free(entry_files);
-   free(exit_files);
-   free(cur);
-   free(visited);
-   return false;
+bool
+apple9_ra_validate_post_ra(const struct agx_apple9_vir_program *program,
+                           const struct apple9_ra_assignment *assign,
+                           struct apple9_ra_validate_error *err)
+{
+   clear_err(err);
+   void *mem_ctx = ralloc_context(NULL);
+   if (!mem_ctx)
+      return fail_err(err, UINT_MAX, UINT_MAX, "OOM in post-RA validator");
+   bool ok = validate_post_ra_inner(mem_ctx, program, assign, err);
+   ralloc_free(mem_ctx);
+   return ok;
 }
