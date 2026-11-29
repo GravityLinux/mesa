@@ -4669,7 +4669,7 @@ zink_flush(struct pipe_context *pctx,
       tc_driver_internal_flush_notify(ctx->tc);
    } else {
       bs = ctx->bs;
-      submit_count = bs->usage.submit_count;
+      submit_count = p_atomic_read(&bs->usage.submit_count);
       if (deferred && !(flags & PIPE_FLUSH_FENCE_FD) && pfence)
          deferred_fence = true;
       else

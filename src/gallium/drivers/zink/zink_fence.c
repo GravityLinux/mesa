@@ -164,7 +164,7 @@ zink_fence_finish(struct zink_screen *screen, struct pipe_context *pctx, struct 
 
    if (pctx && mfence->deferred_ctx == pctx) {
       if (mfence->fence == ctx->deferred_fence &&
-          zink_batch_state(mfence->fence)->usage.submit_count == mfence->submit_count) {
+          p_atomic_read(&zink_batch_state(mfence->fence)->usage.submit_count) == mfence->submit_count) {
          zink_context(pctx)->bs->has_work = true;
          /* this must be the current batch */
          pctx->flush(pctx, NULL, !timeout_ns ? PIPE_FLUSH_ASYNC : 0);
@@ -198,7 +198,7 @@ zink_fence_finish(struct zink_screen *screen, struct pipe_context *pctx, struct 
    }
    const uint32_t submit_diff = bs->usage.submit_count - mfence->submit_count;
    const bool submitted = fence->submitted;
-   const bool completed = fence->completed;
+   const bool completed = p_atomic_read(&fence->completed);
    const uint64_t batch_id = fence->batch_id;
    mtx_unlock(&bs->usage.mtx);
 
@@ -221,7 +221,7 @@ zink_fence_finish(struct zink_screen *screen, struct pipe_context *pctx, struct 
     */
    mtx_lock(&bs->usage.mtx);
    if ((uint32_t)(bs->usage.submit_count - mfence->submit_count) == 1 && fence->batch_id == batch_id) {
-      fence->completed = true;
+      p_atomic_set(&fence->completed, true);
       bs->usage.usage = 0;
    }
    mtx_unlock(&bs->usage.mtx);

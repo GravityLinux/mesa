@@ -147,12 +147,12 @@ reset_batch_state_internal(struct zink_screen *screen, struct zink_batch_state *
    /* fence waiters read these under the usage mutex: update them together */
    mtx_lock(&bs->usage.mtx);
    /* only increment batch generation if previously in-use to avoid false detection of batch completion */
-   if (bs->fence.submitted)
+   if (p_atomic_read(&bs->fence.submitted))
       p_atomic_inc(&bs->usage.submit_count);
    /* only reset submitted here so that tc fence desync can pick up the 'completed' flag
     * before the state is reused
     */
-   bs->fence.submitted = false;
+   p_atomic_set(&bs->fence.submitted, false);
    bs->usage.queued = false;
    const uint64_t reset_batch_id = bs->fence.batch_id;
    bs->fence.batch_id = 0;
@@ -196,7 +196,7 @@ zink_reset_batch_state(struct zink_context *ctx, struct zink_batch_state *bs)
 void
 zink_clear_batch_state(struct zink_context *ctx, struct zink_batch_state *bs)
 {
-   bs->fence.completed = true;
+   p_atomic_set(&bs->fence.completed, true);
    zink_reset_batch_state(ctx, bs);
 }
 
@@ -219,7 +219,7 @@ zink_batch_reset_all(struct zink_context *ctx)
 {
    while (ctx->batch_states) {
       struct zink_batch_state *bs = ctx->batch_states;
-      bs->fence.completed = true;
+      p_atomic_set(&bs->fence.completed, true);
       pop_batch_state(ctx);
       zink_reset_batch_state(ctx, bs);
       zink_batch_state_append(&ctx->free_batch_states, &ctx->last_free_batch_state, bs);
@@ -441,9 +441,10 @@ find_completed_batch_state(struct zink_context *ctx)
    while (i) {
       struct zink_batch_state *j = i->next;
       /* only a submitted state can be reused */
-      if (i->fence.submitted &&
+      if (p_atomic_read(&i->fence.submitted) &&
           /* a submitted state must have completed before it can be reused */
-          (zink_screen_check_last_finished(screen, i->fence.batch_id) || i->fence.completed)) {
+          (zink_screen_check_last_finished(screen, i->fence.batch_id) ||
+           p_atomic_read(&i->fence.completed))) {
          pop_batch_state(ctx);
          reset_batch_state_ctx(ctx, i);
          if (ctx->flags & ZINK_CONTEXT_COPY_ONLY) {
@@ -571,7 +572,7 @@ zink_start_batch(struct zink_context *ctx)
          mesa_loge("ZINK: vkBeginCommandBuffer failed (%s)", vk_Result_to_str(result));
    );
 
-   bs->fence.completed = false;
+   p_atomic_set(&bs->fence.completed, false);
 
 #if HAVE_RENDERDOC_INTEGRATION
    if (VKCTX(CmdInsertDebugUtilsLabelEXT) && screen->renderdoc_api) {
