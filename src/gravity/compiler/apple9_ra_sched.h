@@ -122,6 +122,39 @@ bool apple9_ra_liveness_run(struct agx_apple9_vir_program *p,
 bool apple9_ra_liveness(struct agx_apple9_vir_program *p,
                         struct apple9_ra_liveness_info *out);
 
+/* Shared VIR_SPLIT-aware source-lane iteration helpers. */
+static inline unsigned
+apple9_ra_instr_src_count(const struct agx_apple9_vir_program *p,
+                          struct agx_apple9_vir_instr *const *defs,
+                          const struct agx_apple9_vir_instr *ins)
+{
+   if (ins->op != AGX_APPLE9_VIR_SPLIT)
+      return agx_apple9_vir_nr_srcs(ins);
+   if (agx_apple9_vir_nr_srcs(ins) == 0)
+      return 0;
+   if (ins->dst.comps > 1 && agx_apple9_vir_nr_srcs(ins) >= ins->dst.comps)
+      return ins->dst.comps;
+   uint32_t src0 = agx_apple9_vir_src(ins, 0);
+   if (src0 == AGX_APPLE9_VREG_INVALID || src0 >= p->value_count)
+      return 0;
+   const struct agx_apple9_vir_instr *def =
+      defs ? defs[src0] : agx_apple9_definition(p, src0);
+   if (def && a9_dst_valid(def->dst) && def->dst.value == src0 &&
+       def->dst.comps > 1)
+      return MIN3((unsigned)ins->dst.comps, (unsigned)def->dst.comps,
+                  p->value_count - src0);
+   return 1;
+}
+
+static inline uint32_t
+apple9_ra_instr_src_val(const struct agx_apple9_vir_instr *ins, unsigned idx)
+{
+   if (ins->op == AGX_APPLE9_VIR_SPLIT &&
+       !(ins->dst.comps > 1 && agx_apple9_vir_nr_srcs(ins) >= ins->dst.comps))
+      return agx_apple9_vir_src(ins, 0) + idx;
+   return agx_apple9_vir_src(ins, idx);
+}
+
 /* Shared incremental liveness helpers used by the intra-block DAG scheduler. */
 bool apple9_ra_sparse_bitset_init_checked(struct u_sparse_bitset *s,
                                           unsigned num_bits, void *mem_ctx);
@@ -146,10 +179,6 @@ void apple9_ra_flat_bitset_clear_block_vals(
    const struct agx_apple9_vir_program *p,
    struct agx_apple9_vir_instr *const *defs, BITSET_WORD *bits,
    struct u_sparse_bitset *live_out, struct agx_apple9_block *blk);
-bool apple9_ra_liveness_collect_instr_live(
-   const struct agx_apple9_vir_program *p,
-   struct agx_apple9_vir_instr *const *defs, const BITSET_WORD *bits,
-   const struct agx_apple9_vir_instr *ins, struct u_sparse_bitset *out);
 
 /* Exact 32-bit GPR demand calculation (for spilling & budget decisions). */
 unsigned apple9_ra_calc_gpr_demand(const struct agx_apple9_vir_program *program,

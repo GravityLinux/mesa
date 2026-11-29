@@ -49,37 +49,8 @@ clear_src_kills(struct agx_apple9_vir_instr *ins)
       a9_src_ptr(ins, s)->kill = 0;
 }
 
-static inline unsigned
-instr_src_count(const struct agx_apple9_vir_program *p,
-                struct agx_apple9_vir_instr *const *defs,
-                const struct agx_apple9_vir_instr *ins)
-{
-   if (ins->op != AGX_APPLE9_VIR_SPLIT)
-      return agx_apple9_vir_nr_srcs(ins);
-   if (agx_apple9_vir_nr_srcs(ins) == 0)
-      return 0;
-   if (ins->dst.comps > 1 && agx_apple9_vir_nr_srcs(ins) >= ins->dst.comps)
-      return ins->dst.comps;
-   uint32_t src0 = agx_apple9_vir_src(ins, 0);
-   if (src0 == AGX_APPLE9_VREG_INVALID || src0 >= p->value_count)
-      return 0;
-   const struct agx_apple9_vir_instr *def =
-      defs ? defs[src0] : agx_apple9_definition(p, src0);
-   if (def && a9_dst_valid(def->dst) && def->dst.value == src0 &&
-       def->dst.comps > 1)
-      return MIN3((unsigned)ins->dst.comps, (unsigned)def->dst.comps,
-                  p->value_count - src0);
-   return 1;
-}
-
-static inline uint32_t
-instr_src_val(const struct agx_apple9_vir_instr *ins, unsigned idx)
-{
-   if (ins->op == AGX_APPLE9_VIR_SPLIT &&
-       !(ins->dst.comps > 1 && agx_apple9_vir_nr_srcs(ins) >= ins->dst.comps))
-      return agx_apple9_vir_src(ins, 0) + idx;
-   return agx_apple9_vir_src(ins, idx);
-}
+#define instr_src_count apple9_ra_instr_src_count
+#define instr_src_val   apple9_ra_instr_src_val
 
 static bool
 build_defs_and_pub(const struct agx_apple9_vir_program *p, void *mem_ctx,
@@ -315,23 +286,6 @@ apple9_ra_flat_bitset_clear_instr_vals(const struct agx_apple9_vir_program *p,
       if (v < p->value_count)
          BITSET_CLEAR(bits, v);
    }
-}
-
-bool
-apple9_ra_liveness_collect_instr_live(const struct agx_apple9_vir_program *p,
-                                      struct agx_apple9_vir_instr *const *defs,
-                                      const BITSET_WORD *bits,
-                                      const struct agx_apple9_vir_instr *ins,
-                                      struct u_sparse_bitset *out)
-{
-   unsigned cnt = instr_src_count(p, defs, ins);
-   for (unsigned s = 0; s < cnt; ++s) {
-      uint32_t v = instr_src_val(ins, s);
-      if (v < p->value_count && BITSET_TEST(bits, v) &&
-          unlikely(!apple9_ra_sparse_bitset_set_checked(out, v)))
-         return false;
-   }
-   return true;
 }
 
 void

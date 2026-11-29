@@ -17,7 +17,6 @@
 #include "util/ralloc.h"
 #include "util/u_dynarray.h"
 #include "util/u_math.h"
-#include "util/u_worklist.h"
 
 static inline bool
 is_valid_gpr(const struct agx_apple9_vir_program *p,
@@ -27,54 +26,17 @@ is_valid_gpr(const struct agx_apple9_vir_program *p,
           !(pub_defs && BITSET_TEST(pub_defs, v));
 }
 
-static inline unsigned
-split_src_tuple_width(const struct agx_apple9_vir_program *p,
-                      struct agx_apple9_vir_instr *const *defs,
-                      const struct agx_apple9_vir_instr *ins)
-{
-   if (ins->op != AGX_APPLE9_VIR_SPLIT || agx_apple9_vir_nr_srcs(ins) == 0)
-      return 1;
-   uint32_t src0 = agx_apple9_vir_src(ins, 0);
-   if (src0 == AGX_APPLE9_VREG_INVALID || src0 >= p->value_count)
-      return 0;
-   const struct agx_apple9_vir_instr *def =
-      defs ? defs[src0] : agx_apple9_definition(p, src0);
-   if (def && a9_dst_is_ssa(def->dst) && def->dst.value == src0 &&
-       def->dst.comps > 1) {
-      unsigned w = MIN2((unsigned)ins->dst.comps, (unsigned)def->dst.comps);
-      return MIN2(w, p->value_count - src0);
-   }
-   return 1;
-}
+#define instr_src_count apple9_ra_instr_src_count
+#define instr_src_val   apple9_ra_instr_src_val
 
-static inline unsigned
-split_src_lane_count(const struct agx_apple9_vir_program *p,
-                     struct agx_apple9_vir_instr *const *defs,
-                     const struct agx_apple9_vir_instr *ins)
+static inline bool
+push_u32(struct util_dynarray *buf, uint32_t v)
 {
-   if (ins->op != AGX_APPLE9_VIR_SPLIT || agx_apple9_vir_nr_srcs(ins) == 0)
-      return 0;
-   if (ins->dst.comps > 1 && agx_apple9_vir_nr_srcs(ins) >= ins->dst.comps)
-      return ins->dst.comps;
-   return split_src_tuple_width(p, defs, ins);
-}
-
-static inline uint32_t
-split_src_lane_val(const struct agx_apple9_vir_instr *ins, unsigned lane)
-{
-   if (ins->dst.comps > 1 && agx_apple9_vir_nr_srcs(ins) >= ins->dst.comps)
-      return agx_apple9_vir_src(ins, lane);
-   return agx_apple9_vir_src(ins, 0) + lane;
-}
-
-static inline void
-flat_bitset_unpack_sparse(BITSET_WORD *dst, size_t words,
-                          struct u_sparse_bitset *src)
-{
-   memset(dst, 0, words * sizeof(BITSET_WORD));
-   U_SPARSE_BITSET_FOREACH_SET(src, v) {
-      BITSET_SET(dst, v);
-   }
+   uint32_t *slot = util_dynarray_grow(buf, uint32_t, 1);
+   if (unlikely(!slot))
+      return false;
+   *slot = v;
+   return true;
 }
 
 static inline bool
@@ -87,49 +49,43 @@ is_tex_publication_tuple(const struct agx_apple9_vir_instr *ins)
    return linfo && linfo->is_tex;
 }
 
+static inline unsigned
+pub_tuple_words(const struct agx_apple9_vir_instr *pub)
+{
+   const struct agx_apple9_pub_layout_info *linfo =
+      agx_apple9_pub_layout_info(pub->u.pub.layout);
+   return ALIGN_NPOT(MAX2((unsigned)pub->dst.comps, 1u),
+                     linfo ? linfo->align : 1u);
+}
+
 static void
 apple9_ra_schedule_resources(const struct agx_apple9_vir_instr *ins,
                              uint32_t *reads, uint32_t *writes)
 {
-   /* Every lane operation observes the active execution/coverage state. */
+   /* Every lane operation observes active execution/coverage state. */
    *reads = APPLE9_RA_SCHED_STATE;
    *writes = 0;
 
-   switch (ins->op) {
-   case AGX_APPLE9_VIR_MOV:
-   case AGX_APPLE9_VIR_COLLECT:
-   case AGX_APPLE9_VIR_SPLIT:
-   case AGX_APPLE9_VIR_PHI:
-   case AGX_APPLE9_VIR_ENTRY_REG:
-      return;
-   case AGX_APPLE9_VIR_SWAP:
-      *reads = *writes = APPLE9_RA_SCHED_ALL;
-      return;
-   default:
-      break;
-   }
-
-   if (agx_apple9_instr_is_pure_alu(ins))
-      return;
-
-   if (agx_apple9_instr_requires_prior_completion(ins)) {
+   if (ins->op == AGX_APPLE9_VIR_SWAP ||
+       ins->op == AGX_APPLE9_VIR_DEVICE_ATOMIC_RESULT ||
+       agx_apple9_instr_requires_prior_completion(ins)) {
       *reads = *writes = APPLE9_RA_SCHED_ALL;
       return;
    }
-
+   if (agx_apple9_instr_is_pure_alu(ins) ||
+       ins->op == AGX_APPLE9_VIR_MOV || ins->op == AGX_APPLE9_VIR_COLLECT ||
+       ins->op == AGX_APPLE9_VIR_SPLIT || ins->op == AGX_APPLE9_VIR_PHI ||
+       ins->op == AGX_APPLE9_VIR_ENTRY_REG)
+      return;
    if (a9_dst_is_pub(ins->dst)) {
       *reads |= APPLE9_RA_SCHED_PUBLICATION;
       *writes |= APPLE9_RA_SCHED_PUBLICATION;
       return;
    }
 
+   uint32_t mem = 0;
+   bool write_mem = true;
    switch (ins->op) {
-   case AGX_APPLE9_VIR_MESH_CONTROL:
-   case AGX_APPLE9_VIR_MESH_SUBMIT_SCALAR:
-   case AGX_APPLE9_VIR_MESH_SUBMIT_CHANNEL:
-      *reads |= APPLE9_RA_SCHED_MEMORY | APPLE9_RA_SCHED_MESH;
-      *writes |= APPLE9_RA_SCHED_MEMORY | APPLE9_RA_SCHED_MESH;
-      return;
    case AGX_APPLE9_VIR_GET_SR:
    case AGX_APPLE9_VIR_DERIVATIVE:
    case AGX_APPLE9_VIR_MMA:
@@ -143,68 +99,56 @@ apple9_ra_schedule_resources(const struct agx_apple9_vir_instr *ins,
    case AGX_APPLE9_VIR_FMUL_PROJECT:
    case AGX_APPLE9_VIR_CUBE:
       return;
+   case AGX_APPLE9_VIR_MESH_CONTROL:
+   case AGX_APPLE9_VIR_MESH_SUBMIT_SCALAR:
+   case AGX_APPLE9_VIR_MESH_SUBMIT_CHANNEL:
+      mem = APPLE9_RA_SCHED_MEMORY | APPLE9_RA_SCHED_MESH;
+      break;
    case AGX_APPLE9_VIR_VARY_STORE:
    case AGX_APPLE9_VIR_OBJECT_GRID_EXPORT:
-      *reads |= APPLE9_RA_SCHED_PUBLICATION;
-      *writes |= APPLE9_RA_SCHED_PUBLICATION;
-      return;
+      mem = APPLE9_RA_SCHED_PUBLICATION;
+      break;
    case AGX_APPLE9_VIR_DEVICE_LOAD:
-      *reads |= APPLE9_RA_SCHED_MEM_DEVICE;
-      if (ins->memory_volatile)
-         *writes |= APPLE9_RA_SCHED_MEM_DEVICE;
-      return;
+      mem = APPLE9_RA_SCHED_MEM_DEVICE;
+      write_mem = ins->memory_volatile;
+      break;
    case AGX_APPLE9_VIR_SHARED_LOAD:
-      *reads |= APPLE9_RA_SCHED_MEM_SHARED;
-      if (ins->memory_volatile)
-         *writes |= APPLE9_RA_SCHED_MEM_SHARED;
-      return;
+      mem = APPLE9_RA_SCHED_MEM_SHARED;
+      write_mem = ins->memory_volatile;
+      break;
    case AGX_APPLE9_VIR_PRIVATE_LOAD:
    case AGX_APPLE9_VIR_SPILL_LOAD:
-      *reads |= APPLE9_RA_SCHED_MEM_PRIVATE;
-      if (ins->memory_volatile)
-         *writes |= APPLE9_RA_SCHED_MEM_PRIVATE;
-      return;
+      mem = APPLE9_RA_SCHED_MEM_PRIVATE;
+      write_mem = ins->memory_volatile;
+      break;
    case AGX_APPLE9_VIR_DEVICE_STORE:
-      *reads |= APPLE9_RA_SCHED_MEM_DEVICE;
-      *writes |= APPLE9_RA_SCHED_MEM_DEVICE;
-      return;
+      mem = APPLE9_RA_SCHED_MEM_DEVICE;
+      break;
    case AGX_APPLE9_VIR_SHARED_STORE:
    case AGX_APPLE9_VIR_LOCAL_STORE:
    case AGX_APPLE9_VIR_SHARED_ATOMIC:
-      *reads |= APPLE9_RA_SCHED_MEM_SHARED;
-      *writes |= APPLE9_RA_SCHED_MEM_SHARED;
-      return;
+      mem = APPLE9_RA_SCHED_MEM_SHARED;
+      break;
    case AGX_APPLE9_VIR_PRIVATE_STORE:
    case AGX_APPLE9_VIR_SPILL_STORE:
-      *reads |= APPLE9_RA_SCHED_MEM_PRIVATE;
-      *writes |= APPLE9_RA_SCHED_MEM_PRIVATE;
-      return;
+      mem = APPLE9_RA_SCHED_MEM_PRIVATE;
+      break;
    case AGX_APPLE9_VIR_DEVICE_ATOMIC: {
-      /* Keep returning DEVICE_ATOMIC strictly adjacent to its immediately
-       * following DEVICE_ATOMIC_RESULT record. */
       struct agx_apple9_vir_instr *next = agx_apple9_instr_next(ins);
       if (next && next->op == AGX_APPLE9_VIR_DEVICE_ATOMIC_RESULT) {
          *reads = *writes = APPLE9_RA_SCHED_ALL;
-      } else {
-         *reads |= APPLE9_RA_SCHED_MEM_DEVICE;
-         *writes |= APPLE9_RA_SCHED_MEM_DEVICE;
+         return;
       }
-      return;
+      mem = APPLE9_RA_SCHED_MEM_DEVICE;
+      break;
    }
-   case AGX_APPLE9_VIR_DEVICE_ATOMIC_RESULT:
-      *reads = *writes = APPLE9_RA_SCHED_ALL;
-      return;
    case AGX_APPLE9_VIR_IMAGE_STORE:
    case AGX_APPLE9_VIR_BLOCK_IMAGE_STORE:
-      *reads |= APPLE9_RA_SCHED_MEM_DEVICE | APPLE9_RA_SCHED_PUBLICATION;
-      *writes |= APPLE9_RA_SCHED_MEM_DEVICE | APPLE9_RA_SCHED_PUBLICATION;
-      return;
+      mem = APPLE9_RA_SCHED_MEM_DEVICE | APPLE9_RA_SCHED_PUBLICATION;
+      break;
    case AGX_APPLE9_VIR_TEXTURE_SAMPLE:
-      /* Independent TEXTURE_SAMPLEs are unordered with respect to each other
-       * (publications are allocated post-schedule), while still observing
-       * device memory writes (IMAGE_STORE, DEVICE_STORE, barriers). If
-       * publications were already slot-bound (A9_LOC_PUB), serialize against
-       * other publication ops. */
+      /* Independent textures are unordered (pubs allocated post-schedule)
+       * while observing device writes; slot-bound or volatile ops serialize. */
       *reads |= APPLE9_RA_SCHED_MEM_DEVICE | APPLE9_RA_SCHED_PUBLICATION;
       if (ins->nr_srcs > 0 && a9_src_is_pub(a9_src_at(ins, 0)))
          *writes |= APPLE9_RA_SCHED_PUBLICATION;
@@ -212,54 +156,31 @@ apple9_ra_schedule_resources(const struct agx_apple9_vir_instr *ins,
          *writes |= APPLE9_RA_SCHED_MEM_DEVICE | APPLE9_RA_SCHED_PUBLICATION;
       return;
    case AGX_APPLE9_VIR_TILE_LOAD:
-      *reads |= APPLE9_RA_SCHED_TILE;
-      if (ins->memory_volatile)
-         *writes |= APPLE9_RA_SCHED_TILE;
-      return;
+      mem = APPLE9_RA_SCHED_TILE;
+      write_mem = ins->memory_volatile;
+      break;
    case AGX_APPLE9_VIR_TILE_STORE:
-      *reads |= APPLE9_RA_SCHED_TILE;
-      *writes |= APPLE9_RA_SCHED_TILE;
-      return;
+      mem = APPLE9_RA_SCHED_TILE;
+      break;
    case AGX_APPLE9_VIR_PREDICATE_COMPARE:
-      /* Writes only the hardware predicate register; orthogonal to pure ALU
-       * and memory ops while still observing execution/coverage state. */
-      *reads |= APPLE9_RA_SCHED_PREDICATE;
-      *writes |= APPLE9_RA_SCHED_PREDICATE;
-      return;
+      mem = APPLE9_RA_SCHED_PREDICATE;
+      break;
    case AGX_APPLE9_VIR_PUBLICATION_TUPLE:
-      /* Texture parameter tuples (including 1D PUB_LAYOUT_SINGLE) are unordered
-       * with independent texture pairs (publications are allocated
-       * post-schedule) while still observing IMAGE_STORE and volatile-texture
-       * boundaries. Non-texture tuples (image/block stores, depth pairs) keep
-       * strict publication order so store tuples never pile up past the
-       * hardware bank. */
-      *reads |= APPLE9_RA_SCHED_PUBLICATION;
-      if (!is_tex_publication_tuple(ins))
-         *writes |= APPLE9_RA_SCHED_PUBLICATION;
-      return;
+      mem = APPLE9_RA_SCHED_PUBLICATION;
+      write_mem = !is_tex_publication_tuple(ins);
+      break;
    default:
-      if (*writes == APPLE9_RA_SCHED_PUBLICATION)
-         return;
       *reads = *writes = APPLE9_RA_SCHED_ALL;
       return;
    }
+   *reads |= mem;
+   if (write_mem)
+      *writes |= mem;
 }
 
-/* Single hardware-calibrated Apple9 (G16G / T8132 @ 1470 MHz) latency table
- * shared across VIR scheduling, allocation cost evaluation, and RA policy.
- *
- * Exact measured cycle latencies:
- *   - Main ALU (FMA/FADD/FMUL/HFMA/IADD/IAND/IOR/IXOR/MOV): 2
- *   - SELECT: 3
- *   - IMAD / ISHL / USHR / ISHR / EXTR / SFU / async GET_SR: 5
- *   - HRCP / HRCP_F32: 6
- *   - IMUL_WIDE (32x32->64): 7
- *   - 0xCF MMA (8x8x8 FP32/FP16): 18 (17..18 measured)
- *   - SHARED / PRIVATE / SPILL / TILE load: 24 (~75..88 raw cyc)
- *   - DEVICE_LOAD / DEVICE_ATOMIC: 36 (~72..152 raw cyc)
- *   - TEXTURE_SAMPLE: 128 (~166..253 raw cyc, highest priority; stays above
- *     typical 30-45 op weight/address ALU chains so independent texture waves
- *     don't prematurely retire after an earlier texture's WAIT) */
+/* Hardware-calibrated Apple9 (G16G / T8132) dependency latencies shared across
+ * scheduling and RA policy: main ALU=2, SELECT=3, shift/IMAD/SFU=5, HRCP=6,
+ * IMUL_WIDE=7, MMA=18, shared/private/tile=24, device=36, texture=128. */
 unsigned
 apple9_ra_dependency_delay(const struct agx_apple9_vir_instr *ins)
 {
@@ -352,9 +273,8 @@ apple9_ra_source_width(const struct agx_apple9_vir_instr *ins, unsigned source)
 struct apple9_ra_operand_group
 apple9_ra_source_group(const struct agx_apple9_vir_instr *ins, unsigned source)
 {
-   unsigned width = apple9_ra_source_width(ins, source);
    return (struct apple9_ra_operand_group){
-      .width = (uint8_t)width,
+      .width = (uint8_t)apple9_ra_source_width(ins, source),
       .clobber = agx_apple9_instr_clobbers_src(ins, source),
       .reuse_killed = false,
    };
@@ -364,20 +284,12 @@ struct apple9_ra_operand_group
 apple9_ra_dest_group(const struct agx_apple9_vir_instr *ins)
 {
    unsigned comps = ins->dst.comps ? ins->dst.comps : 1u;
-   struct apple9_ra_operand_group g = {
-      .width = (uint8_t)comps,
-      .clobber = false,
-      .reuse_killed = false,
-   };
-
+   struct apple9_ra_operand_group g = { .width = (uint8_t)comps };
    if (agx_apple9_vir_is_pseudo(ins)) {
       g.reuse_killed = (comps == 1);
       return g;
    }
 
-   /* Silicon-proven multi-component killed-source reuse (T08a / T06c):
-    * DEVICE_LOAD, IMUL_WIDE, UNPACK_NORM, and CUBE. Keep unprobed multi-comp
-    * ops (e.g. MMA tuples) and bindless TEXTURE_SAMPLE GPR indices excluded. */
    bool multi_comp_reuse =
       comps == 1 ||
       agx_apple9_vir_opcode_has_prop((enum agx_apple9_vir_opcode)ins->op,
@@ -393,7 +305,9 @@ apple9_ra_dest_group(const struct agx_apple9_vir_instr *ins)
    return g;
 }
 
-/* Native VIR intra-block pressure / latency / resource DAG scheduler. */
+/* -------------------------------------------------------------------------
+ * Native VIR intra-block bottom-up MLP / latency / pressure DAG scheduler
+ * ------------------------------------------------------------------------- */
 
 struct vir_sched_node {
    struct dag_node dag;
@@ -412,16 +326,11 @@ struct vir_pressure_delta {
    int32_t peak_all;
 };
 
-/* Optimal in-flight DEVICE_LOAD wave width measured on G16G (L1/L2/DRAM sweet
- * spot without triggering L2 MSHR thrashing at N >= 8..12). */
+/* Measured G16G in-flight MLP caps: 4 device loads (L2 MSHR sweet spot),
+ * 6 textures / 28 publication words (6 scoreboard slots, p0..p31 bank). */
 #define APPLE9_DEVICE_LOAD_MLP_CAP 4u
-
-/* Optimal in-flight TEXTURE_SAMPLE wave width and borrowed publication footprint
- * (6 hardware scoreboard slots p=1..6 and p0..p31 = 32 words, <= 28 pub words
- * so 6x4-word texture fetches or 3x8-word / 2x12-word grad fetches stay fully
- * batched without overflowing the 32-word texture publication bank). */
-#define APPLE9_TEX_SAMPLE_MLP_CAP 6u
-#define APPLE9_TEX_PUB_WORDS_CAP  28u
+#define APPLE9_TEX_SAMPLE_MLP_CAP  6u
+#define APPLE9_TEX_PUB_WORDS_CAP   28u
 
 struct vir_sched_state {
    const struct agx_apple9_vir_program *p;
@@ -439,62 +348,28 @@ struct vir_sched_state {
    unsigned inflight_tex_pub_words;
 };
 
-static struct dag *
-a9_dag_create(void *memctx)
-{
-   struct dag *dag = rzalloc(memctx, struct dag);
-   if (!dag)
-      return NULL;
-   list_inithead(&dag->heads);
-   return dag;
-}
-
 static inline void
-a9_dag_add_edge_max_data(struct dag_node *parent, struct dag_node *child,
-                         uintptr_t data, bool *ok)
+a9_dag_add_edge(struct vir_sched_node *a, struct vir_sched_node *b,
+                uintptr_t data, bool *ok)
 {
-   if (unlikely(!*ok))
+   if (unlikely(!*ok) || !a || !b)
       return;
-   util_dynarray_foreach(&parent->edges, struct dag_edge, edge) {
-      if (edge->child == child) {
+   assert(a != b && "no self-dependencies");
+   util_dynarray_foreach(&a->dag.edges, struct dag_edge, edge) {
+      if (edge->child == &b->dag) {
          edge->data = MAX2(edge->data, data);
          return;
       }
    }
-   struct dag_edge *slot = util_dynarray_grow(&parent->edges, struct dag_edge, 1);
+   struct dag_edge *slot = util_dynarray_grow(&a->dag.edges, struct dag_edge, 1);
    if (unlikely(!slot)) {
       *ok = false;
       return;
    }
-   list_delinit(&child->link);
-   slot->child = child;
+   list_delinit(&b->dag.link);
+   slot->child = &b->dag;
    slot->data = data;
-   child->parent_count++;
-}
-
-/* Edge data distinguishes true SSA data dependencies (1) from pure resource or
- * control-order edges (0) so producer latency is only scored on data edges. */
-static inline void
-add_data_dep(struct vir_sched_node *a, struct vir_sched_node *b, bool *ok)
-{
-   assert(a != b && "no self-dependencies");
-   if (a && b)
-      a9_dag_add_edge_max_data(&a->dag, &b->dag, 1, ok);
-}
-
-static inline void
-add_order_dep(struct vir_sched_node *a, struct vir_sched_node *b, bool *ok)
-{
-   assert(a != b && "no self-dependencies");
-   if (a && b)
-      a9_dag_add_edge_max_data(&a->dag, &b->dag, 0, ok);
-}
-
-static inline void
-serialize_node(struct vir_sched_node *a, struct vir_sched_node **b, bool *ok)
-{
-   add_order_dep(a, *b, ok);
-   *b = a;
+   b->dag.parent_count++;
 }
 
 static inline bool
@@ -513,12 +388,6 @@ is_pinned_entry(const struct agx_apple9_vir_instr *ins)
    }
 }
 
-static inline bool
-is_pinned_tail(const struct agx_apple9_vir_instr *ins)
-{
-   return agx_apple9_vir_after_logical_end(ins);
-}
-
 static struct vir_pressure_delta
 calc_pressure_delta(const struct agx_apple9_vir_program *p,
                     struct agx_apple9_vir_instr *const *defs,
@@ -527,7 +396,6 @@ calc_pressure_delta(const struct agx_apple9_vir_program *p,
                     const BITSET_WORD *live)
 {
    struct vir_pressure_delta d = {0, 0};
-
    if (ins->op == AGX_APPLE9_VIR_PHI ||
        ins->op == AGX_APPLE9_VIR_DEVICE_ATOMIC_RESULT)
       return d;
@@ -539,45 +407,33 @@ calc_pressure_delta(const struct agx_apple9_vir_program *p,
          if (!is_valid_gpr(p, pub_defs, v))
             continue;
          if (BITSET_TEST(live, v))
-            d.all -= 1;
+            d.all--;
          else
-            dest_dead += 1;
+            dest_dead++;
       }
-   }
-
-   if (ins->op == AGX_APPLE9_VIR_SPLIT) {
-      unsigned w = split_src_lane_count(p, defs, ins);
-      for (unsigned c = 0; c < w; ++c) {
-         uint32_t v = split_src_lane_val(ins, c);
-         if (is_valid_gpr(p, pub_defs, v) && !BITSET_TEST(live, v))
-            d.all += 1;
-      }
-      d.peak_all = MAX2(0, d.all);
-      return d;
    }
 
    int32_t src_new = 0;
-   const unsigned nr_srcs = agx_apple9_vir_nr_srcs(ins);
-   for (unsigned s = 0; s < nr_srcs; ++s) {
-      uint32_t v = agx_apple9_vir_src(ins, s);
-      if (!is_valid_gpr(p, pub_defs, v))
+   const bool is_split = (ins->op == AGX_APPLE9_VIR_SPLIT);
+   const unsigned cnt = instr_src_count(p, defs, ins);
+   for (unsigned s = 0; s < cnt; ++s) {
+      uint32_t v = instr_src_val(ins, s);
+      if (!is_valid_gpr(p, pub_defs, v) || BITSET_TEST(live, v))
          continue;
-      bool dupe = false;
-      for (unsigned prev = 0; prev < s; ++prev) {
-         if (agx_apple9_vir_src(ins, prev) == v) {
-            dupe = true;
-            break;
-         }
+      if (!is_split) {
+         bool dupe = false;
+         for (unsigned prev = 0; prev < s; ++prev)
+            dupe |= (agx_apple9_vir_src(ins, prev) == v);
+         if (dupe)
+            continue;
       }
-      if (!dupe && !BITSET_TEST(live, v)) {
-         d.all += 1;
-         src_new += 1;
-      }
+      d.all++;
+      src_new++;
    }
 
-   /* Simultaneous interference at this instruction: live_before + dest_total
-    * == live_after + dest_dead + src_new. Matches apple9_ra_calc_gpr_demand(). */
-   d.peak_all = dest_dead + src_new;
+   /* Simultaneous interference at issue: live_after + dest_dead + src_new
+    * (matches apple9_ra_calc_gpr_demand()). */
+   d.peak_all = is_split ? MAX2(0, d.all) : (dest_dead + src_new);
    return d;
 }
 
@@ -587,85 +443,64 @@ create_vir_dag(const struct agx_apple9_vir_program *p,
                struct agx_apple9_vir_instr *first_body,
                struct agx_apple9_vir_instr *first_tail, void *memctx,
                struct vir_sched_node **last_write,
-               struct util_dynarray *orig_order,
-               bool serialize_tex_pubs)
+               struct util_dynarray *orig_order, bool serialize_tex_pubs)
 {
-   struct dag *dag = a9_dag_create(memctx);
+   struct dag *dag = rzalloc(memctx, struct dag);
    if (!dag)
       return NULL;
+   list_inithead(&dag->heads);
 
    struct vir_sched_node *preload = NULL;
    struct vir_sched_node *resource_writer[32] = {0};
    struct vir_resource_reader *resource_readers[32] = {0};
-
    bool ok = true;
+
    for (struct agx_apple9_vir_instr *I = first_body; I && I != first_tail;
         I = agx_apple9_instr_next(I)) {
       struct vir_sched_node *node = rzalloc(memctx, struct vir_sched_node);
-      if (!node) {
+      struct vir_sched_node **slot =
+         node ? util_dynarray_grow(orig_order, struct vir_sched_node *, 1) : NULL;
+      if (unlikely(!slot)) {
          ok = false;
          break;
       }
       node->instr = I;
       dag_init_node(dag, &node->dag);
-      struct vir_sched_node **slot =
-         util_dynarray_grow(orig_order, struct vir_sched_node *, 1);
-      if (unlikely(!slot)) {
-         ok = false;
-         break;
-      }
       *slot = node;
 
-      /* SSA read-after-write dependencies (including tuple components). */
-      if (I->op == AGX_APPLE9_VIR_SPLIT && agx_apple9_vir_nr_srcs(I) >= 1) {
-         unsigned w = split_src_lane_count(p, defs, I);
-         for (unsigned c = 0; c < w; ++c) {
-            uint32_t v = split_src_lane_val(I, c);
-            if (v < p->value_count)
-               add_data_dep(node, last_write[v], &ok);
-         }
-      } else {
-         const unsigned nr_srcs = agx_apple9_vir_nr_srcs(I);
-         for (unsigned s = 0; s < nr_srcs; ++s) {
-            uint32_t v = agx_apple9_vir_src(I, s);
-            if (v < p->value_count)
-               add_data_dep(node, last_write[v], &ok);
-         }
+      /* True SSA RAW dependencies (data = 1). */
+      const unsigned cnt = instr_src_count(p, defs, I);
+      for (unsigned s = 0; s < cnt; ++s) {
+         uint32_t v = instr_src_val(I, s);
+         if (v < p->value_count)
+            a9_dag_add_edge(node, last_write[v], 1, &ok);
       }
 
       if (a9_dst_is_ssa(I->dst)) {
-         for (unsigned c = 0; c < I->dst.comps; ++c) {
-            if (I->dst.value + c < p->value_count)
-               last_write[I->dst.value + c] = node;
-         }
+         for (unsigned c = 0; c < I->dst.comps && I->dst.value + c < p->value_count; ++c)
+            last_write[I->dst.value + c] = node;
       }
 
+      a9_dag_add_edge(node, preload, 0, &ok);
       if (is_pinned_entry(I))
-         serialize_node(node, &preload, &ok);
-      else
-         add_order_dep(node, preload, &ok);
+         preload = node;
 
-      /* Implicit hardware resource hazards (memory, barriers, publications,
-       * interpolation, tile, mesh, execution state). */
+      /* Implicit hardware resource order edges (data = 0). */
       uint32_t reads = 0, writes = 0;
       apple9_ra_schedule_resources(I, &reads, &writes);
       if (serialize_tex_pubs &&
-          (I->op == AGX_APPLE9_VIR_TEXTURE_SAMPLE ||
-           is_tex_publication_tuple(I)))
+          (I->op == AGX_APPLE9_VIR_TEXTURE_SAMPLE || is_tex_publication_tuple(I)))
          writes |= APPLE9_RA_SCHED_PUBLICATION;
       u_foreach_bit(r, reads | writes) {
-         add_order_dep(node, resource_writer[r], &ok);
+         a9_dag_add_edge(node, resource_writer[r], 0, &ok);
          if (writes & BITFIELD_BIT(r)) {
-            for (struct vir_resource_reader *rr = resource_readers[r]; rr;
-                 rr = rr->next) {
-               add_order_dep(node, rr->node, &ok);
-            }
+            for (struct vir_resource_reader *rr = resource_readers[r]; rr; rr = rr->next)
+               a9_dag_add_edge(node, rr->node, 0, &ok);
             resource_readers[r] = NULL;
             resource_writer[r] = node;
          } else {
-            struct vir_resource_reader *rr =
-               rzalloc(memctx, struct vir_resource_reader);
-            if (!rr) {
+            struct vir_resource_reader *rr = rzalloc(memctx, struct vir_resource_reader);
+            if (unlikely(!rr)) {
                ok = false;
                break;
             }
@@ -678,60 +513,24 @@ create_vir_dag(const struct agx_apple9_vir_program *p,
          break;
    }
 
-   /* Always clear last_write entries touched by this block (even on OOM). */
    for (struct agx_apple9_vir_instr *I = first_body; I && I != first_tail;
         I = agx_apple9_instr_next(I)) {
       if (a9_dst_is_ssa(I->dst)) {
-         for (unsigned c = 0; c < I->dst.comps; ++c) {
-            if (I->dst.value + c < p->value_count)
-               last_write[I->dst.value + c] = NULL;
-         }
+         for (unsigned c = 0; c < I->dst.comps && I->dst.value + c < p->value_count; ++c)
+            last_write[I->dst.value + c] = NULL;
       }
    }
-
    return ok ? dag : NULL;
 }
 
 static inline bool
-dev_load_is_live(const struct vir_sched_state *s,
-                 const struct agx_apple9_vir_instr *ld)
+instr_dst_is_live(const struct vir_sched_state *s,
+                  const struct agx_apple9_vir_instr *ins)
 {
-   if (ld->op != AGX_APPLE9_VIR_DEVICE_LOAD || !a9_dst_is_ssa(ld->dst))
+   if (!a9_dst_is_ssa(ins->dst))
       return false;
-   for (unsigned c = 0; c < ld->dst.comps; ++c) {
-      uint32_t v = ld->dst.value + c;
-      if (v < s->p->value_count && BITSET_TEST(s->live, v))
-         return true;
-   }
-   return false;
-}
-
-static unsigned
-node_opened_dev_loads(struct vir_sched_state *s,
-                      const struct vir_sched_node *n)
-{
-   unsigned opens = 0;
-   util_dynarray_foreach(&n->dag.edges, struct dag_edge, edge) {
-      if (!edge->data)
-         continue;
-      const struct vir_sched_node *prod =
-         (const struct vir_sched_node *)edge->child;
-      if (prod->instr->op == AGX_APPLE9_VIR_DEVICE_LOAD &&
-          !dev_load_is_live(s, prod->instr))
-         opens++;
-   }
-   return opens;
-}
-
-static inline bool
-tex_sample_is_live(const struct vir_sched_state *s,
-                   const struct agx_apple9_vir_instr *tex)
-{
-   if (tex->op != AGX_APPLE9_VIR_TEXTURE_SAMPLE || !a9_dst_is_ssa(tex->dst))
-      return false;
-   for (unsigned c = 0; c < tex->dst.comps; ++c) {
-      uint32_t v = tex->dst.value + c;
-      if (v < s->p->value_count && BITSET_TEST(s->live, v))
+   for (unsigned c = 0; c < ins->dst.comps && ins->dst.value + c < s->p->value_count; ++c) {
+      if (BITSET_TEST(s->live, ins->dst.value + c))
          return true;
    }
    return false;
@@ -746,49 +545,50 @@ tex_sample_pub_words(const struct agx_apple9_vir_program *p,
       return 4u;
    uint32_t pub_v = agx_apple9_vir_src(tex, 0);
    if (pub_v < p->value_count && defs[pub_v] &&
-       defs[pub_v]->op == AGX_APPLE9_VIR_PUBLICATION_TUPLE) {
-      const struct agx_apple9_vir_instr *pub = defs[pub_v];
-      const struct agx_apple9_pub_layout_info *linfo =
-         agx_apple9_pub_layout_info(pub->u.pub.layout);
-      unsigned align = linfo ? linfo->align : 1u;
-      return ALIGN_NPOT(MAX2((unsigned)pub->dst.comps, 1u), align);
-   }
+       defs[pub_v]->op == AGX_APPLE9_VIR_PUBLICATION_TUPLE)
+      return pub_tuple_words(defs[pub_v]);
    return 4u;
 }
 
-static unsigned
-node_opened_tex_samples(struct vir_sched_state *s,
-                        const struct vir_sched_node *n,
-                        unsigned *opened_pub_words_out)
+static void
+node_opened_mlp(const struct vir_sched_state *s, const struct vir_sched_node *n,
+                unsigned *opened_dev, unsigned *opened_tex,
+                unsigned *opened_tex_pubs)
 {
-   unsigned opens = 0;
-   unsigned pub_words = 0;
+   unsigned dev = 0, tex = 0, pubs = 0;
    util_dynarray_foreach(&n->dag.edges, struct dag_edge, edge) {
       if (!edge->data)
          continue;
-      const struct vir_sched_node *prod =
-         (const struct vir_sched_node *)edge->child;
-      if (prod->instr->op == AGX_APPLE9_VIR_TEXTURE_SAMPLE &&
-          !tex_sample_is_live(s, prod->instr)) {
-         opens++;
-         pub_words += tex_sample_pub_words(s->p, s->defs, prod->instr);
+      const struct agx_apple9_vir_instr *prod =
+         ((const struct vir_sched_node *)edge->child)->instr;
+      if (prod->op == AGX_APPLE9_VIR_DEVICE_LOAD && !instr_dst_is_live(s, prod))
+         dev++;
+      else if (prod->op == AGX_APPLE9_VIR_TEXTURE_SAMPLE &&
+               !instr_dst_is_live(s, prod)) {
+         tex++;
+         pubs += tex_sample_pub_words(s->p, s->defs, prod);
       }
    }
-   if (opened_pub_words_out)
-      *opened_pub_words_out = pub_words;
-   return opens;
+   *opened_dev = dev;
+   *opened_tex = tex;
+   *opened_tex_pubs = pubs;
+}
+
+static inline bool
+delta_over_budget(const struct vir_sched_state *s, struct vir_pressure_delta d)
+{
+   return s->max_all_budget < INT32_MAX &&
+          ((d.all > 0 && s->cur_all + d.all > s->max_all_budget) ||
+           (d.peak_all > 0 && s->cur_all + d.peak_all > s->max_all_budget));
 }
 
 static struct vir_sched_node *
 choose_vir_instr(struct vir_sched_state *s)
 {
    struct vir_sched_node *best = NULL;
-   bool best_over_budget = true;
-   bool best_over_dev_mlp = true;
-   bool best_over_tex_mlp = true;
+   bool best_over_budget = true, best_over_dev_mlp = true, best_over_tex_mlp = true;
    bool best_close_pub = false;
    unsigned best_dependency = 0;
-   int32_t best_score = INT32_MAX;
    struct vir_pressure_delta best_delta = {INT32_MAX, INT32_MAX};
 
    if (s->latency) {
@@ -798,114 +598,83 @@ choose_vir_instr(struct vir_sched_state *s)
       s->position = MAX2(s->position, earliest);
    }
 
-   /* Count publication words of texture PUBLICATION_TUPLEs already waiting in
-    * dag->heads (whose consuming TEXTURE_SAMPLE was already scheduled bottom-up).
-    * Never allow waiting texture publications to pile up past the p0..p31 bank
-    * or let another TEXTURE_SAMPLE issue ahead of an already-open publication. */
+   /* Track open texture PUBLICATION_TUPLEs waiting in dag->heads so p0..p31
+    * never overflows and each texture pairs tightly with its publication. */
    unsigned ready_tex_pub_words = 0;
    list_for_each_entry(struct vir_sched_node, n, &s->dag->heads, dag.link) {
       if (is_tex_publication_tuple(n->instr) &&
-          (!s->latency || n->ready <= s->position)) {
-         const struct agx_apple9_pub_layout_info *linfo =
-            agx_apple9_pub_layout_info(n->instr->u.pub.layout);
-         unsigned align = linfo ? linfo->align : 1u;
-         ready_tex_pub_words +=
-            ALIGN_NPOT(MAX2((unsigned)n->instr->dst.comps, 1u), align);
-      }
+          (!s->latency || n->ready <= s->position))
+         ready_tex_pub_words += pub_tuple_words(n->instr);
    }
 
    list_for_each_entry(struct vir_sched_node, n, &s->dag->heads, dag.link) {
       if (s->latency && n->ready > s->position)
          continue;
 
-      struct vir_pressure_delta delta = calc_pressure_delta(
-         s->p, s->defs, s->pub_defs, n->instr, s->live);
+      struct vir_pressure_delta delta =
+         calc_pressure_delta(s->p, s->defs, s->pub_defs, n->instr, s->live);
+      bool over_budget = s->latency && delta_over_budget(s, delta);
 
-      int32_t score = delta.all;
+      unsigned opened_loads = 0, opened_tex = 0, opened_tex_pubs = 0;
+      bool over_dev_mlp = false, over_tex_mlp = false;
+      if (s->latency) {
+         node_opened_mlp(s, n, &opened_loads, &opened_tex, &opened_tex_pubs);
+         unsigned closed_loads =
+            (n->instr->op == AGX_APPLE9_VIR_DEVICE_LOAD &&
+             instr_dst_is_live(s, n->instr)) ? 1u : 0u;
+         over_dev_mlp = opened_loads > 0 &&
+            s->inflight_dev_loads + opened_loads - closed_loads >
+               APPLE9_DEVICE_LOAD_MLP_CAP;
 
-      bool over_budget = s->latency && s->max_all_budget < INT32_MAX &&
-                         ((delta.all > 0 &&
-                           s->cur_all + delta.all > s->max_all_budget) ||
-                          (delta.peak_all > 0 &&
-                           s->cur_all + delta.peak_all > s->max_all_budget));
+         bool closing_tex = n->instr->op == AGX_APPLE9_VIR_TEXTURE_SAMPLE &&
+                            instr_dst_is_live(s, n->instr);
+         unsigned closed_tex_pubs =
+            closing_tex ? tex_sample_pub_words(s->p, s->defs, n->instr) : 0u;
+         over_tex_mlp = opened_tex > 0 &&
+            (s->inflight_tex_samples + opened_tex - (closing_tex ? 1u : 0u) >
+                s->tex_mlp_cap ||
+             s->inflight_tex_pub_words + opened_tex_pubs -
+                MIN2(s->inflight_tex_pub_words, closed_tex_pubs) >
+                APPLE9_TEX_PUB_WORDS_CAP);
+      }
 
-      unsigned opened_loads = s->latency ? node_opened_dev_loads(s, n) : 0u;
-      unsigned closed_loads =
-         (s->latency && dev_load_is_live(s, n->instr)) ? 1u : 0u;
-      unsigned projected_loads =
-         s->inflight_dev_loads + opened_loads - closed_loads;
-      bool over_dev_mlp = s->latency && opened_loads > 0 &&
-                          projected_loads > APPLE9_DEVICE_LOAD_MLP_CAP;
-
-      unsigned opened_tex_pubs = 0;
-      unsigned opened_tex =
-         s->latency ? node_opened_tex_samples(s, n, &opened_tex_pubs) : 0u;
-      bool closing_tex = s->latency && tex_sample_is_live(s, n->instr);
-      unsigned closed_tex = closing_tex ? 1u : 0u;
-      unsigned closed_tex_pubs =
-         closing_tex ? tex_sample_pub_words(s->p, s->defs, n->instr) : 0u;
-      unsigned projected_tex = s->inflight_tex_samples + opened_tex - closed_tex;
-      unsigned projected_tex_pubs =
-         s->inflight_tex_pub_words + opened_tex_pubs -
-         MIN2(s->inflight_tex_pub_words, closed_tex_pubs);
-      bool over_tex_mlp =
-         s->latency && opened_tex > 0 &&
-         (projected_tex > s->tex_mlp_cap ||
-          projected_tex_pubs > APPLE9_TEX_PUB_WORDS_CAP);
-
+      if (ready_tex_pub_words > 0 &&
+          n->instr->op == AGX_APPLE9_VIR_TEXTURE_SAMPLE)
+         over_tex_mlp = true;
       bool over_mlp = over_dev_mlp || over_tex_mlp;
       bool best_over_mlp = best_over_dev_mlp || best_over_tex_mlp;
 
-      /* Pair texture PUBLICATION_TUPLE immediately before its already-scheduled
-       * TEXTURE_SAMPLE in forward order (right after in bottom-up order) in
-       * both latency and pressure modes so p0..p31 lifetimes never pile up
-       * ahead of all TEXTURE_SAMPLEs and exhaust the publication bank. */
-      bool is_tex_pub = is_tex_publication_tuple(n->instr);
       bool must_close_pub =
-         is_tex_pub &&
-         (!s->latency || ready_tex_pub_words >= 12u ||
-          (!over_budget && !over_mlp));
-      /* Also never schedule another TEXTURE_SAMPLE while a previous texture's
-       * PUBLICATION_TUPLE is still open in dag->heads. */
-      if (ready_tex_pub_words > 0 &&
-          n->instr->op == AGX_APPLE9_VIR_TEXTURE_SAMPLE)
-         over_tex_mlp = over_mlp = true;
+         is_tex_publication_tuple(n->instr) &&
+         (!s->latency || ready_tex_pub_words >= 12u || (!over_budget && !over_mlp));
 
       unsigned dependency = 0;
       if (s->latency && !over_budget && !over_mlp) {
          util_dynarray_foreach(&n->dag.edges, struct dag_edge, edge) {
             if (!edge->data)
                continue;
-            struct vir_sched_node *producer =
-               (struct vir_sched_node *)edge->child;
-            unsigned delay = apple9_ra_dependency_delay(producer->instr);
-            /* Only multi-cycle latencies above the 2-cycle main-ALU baseline
-             * should override register-pressure minimization. */
+            unsigned delay = apple9_ra_dependency_delay(
+               ((struct vir_sched_node *)edge->child)->instr);
             if (delay > 2u)
                dependency = MAX2(dependency, delay - 1u);
          }
       }
 
       bool better = false;
-      if (!best) {
+      if (!best)
          better = true;
-      } else if (must_close_pub != best_close_pub) {
+      else if (must_close_pub != best_close_pub)
          better = must_close_pub;
-      } else if (over_budget != best_over_budget) {
+      else if (over_budget != best_over_budget)
          better = !over_budget;
-      } else if (over_mlp != best_over_mlp) {
+      else if (over_mlp != best_over_mlp)
          better = !over_mlp;
-      } else if (!over_budget && !over_mlp && dependency != best_dependency) {
+      else if (!over_budget && !over_mlp && dependency != best_dependency)
          better = dependency > best_dependency;
-      } else if (score != best_score) {
-         better = score < best_score;
-      } else if (delta.all != best_delta.all) {
+      else if (delta.all != best_delta.all)
          better = delta.all < best_delta.all;
-      } else if (delta.all > 0) {
-         /* Depth-first expansion on positive-pressure ties avoids opening an
-          * entire reduction tree breadth-first. */
-         better = true;
-      }
+      else if (delta.all > 0)
+         better = true; /* Depth-first on positive-pressure ties. */
 
       if (better) {
          best = n;
@@ -914,48 +683,33 @@ choose_vir_instr(struct vir_sched_state *s)
          best_over_tex_mlp = over_tex_mlp;
          best_close_pub = must_close_pub;
          best_dependency = dependency;
-         best_score = score;
          best_delta = delta;
       }
    }
 
-   /* If every ready node would push pressure past the occupancy-tier budget,
-    * scan non-ready heads for a node that either fits within budget or
-    * strictly closes live registers (e.g. an in-flight vector load/texture)
-    * rather than crossing the tier cliff. Pick the earliest-ready such node to
-    * minimize extra stall cycles. */
+   /* If all ready nodes exceed the tier budget, pull the earliest non-ready
+    * head that fits or strictly closes live registers. */
    if (s->latency && s->max_all_budget < INT32_MAX && best && best_over_budget) {
       struct vir_sched_node *fallback = NULL;
       bool fb_fits = false;
       unsigned fb_ready = UINT_MAX;
-      int32_t fb_score = INT32_MAX;
       int32_t fb_delta_all = INT32_MAX;
 
       list_for_each_entry(struct vir_sched_node, n, &s->dag->heads, dag.link) {
          if (n->ready <= s->position)
             continue;
-         struct vir_pressure_delta delta = calc_pressure_delta(
-            s->p, s->defs, s->pub_defs, n->instr, s->live);
-         bool fits = (delta.all <= 0 ||
-                      s->cur_all + delta.all <= s->max_all_budget) &&
-                     (delta.peak_all <= 0 ||
-                      s->cur_all + delta.peak_all <= s->max_all_budget);
+         struct vir_pressure_delta delta =
+            calc_pressure_delta(s->p, s->defs, s->pub_defs, n->instr, s->live);
+         bool fits = !delta_over_budget(s, delta);
          if (!fits && !(delta.all < 0 && delta.all < best_delta.all))
             continue;
-
-         int32_t score = delta.all;
-
-         if (!fallback ||
-             (fits != fb_fits && fits) ||
+         if (!fallback || (fits != fb_fits && fits) ||
              (fits == fb_fits &&
               (n->ready < fb_ready ||
-               (n->ready == fb_ready && score < fb_score) ||
-               (n->ready == fb_ready && score == fb_score &&
-                delta.all < fb_delta_all)))) {
+               (n->ready == fb_ready && delta.all < fb_delta_all)))) {
             fallback = n;
             fb_fits = fits;
             fb_ready = n->ready;
-            fb_score = score;
             fb_delta_all = delta.all;
          }
       }
@@ -963,10 +717,8 @@ choose_vir_instr(struct vir_sched_state *s)
          return fallback;
    }
 
-   /* If every ready node would exceed the in-flight DEVICE_LOAD or
-    * TEXTURE_SAMPLE wave cap, retire the earliest-ready open producer head to
-    * form clean software-pipelined waves on distinct scoreboard slots instead
-    * of bursting in-flight loads/textures past L2/scoreboard/p-reg capacity. */
+   /* If all ready nodes exceed the in-flight load/texture wave cap, retire
+    * the earliest-ready open producer to form clean software-pipelined waves. */
    if (s->latency && best && !best_over_budget &&
        (best_over_dev_mlp || best_over_tex_mlp)) {
       struct vir_sched_node *retire = NULL;
@@ -975,22 +727,15 @@ choose_vir_instr(struct vir_sched_state *s)
          if (n->ready <= s->position)
             continue;
          bool match =
-            (best_over_dev_mlp &&
-             n->instr->op == AGX_APPLE9_VIR_DEVICE_LOAD &&
-             dev_load_is_live(s, n->instr)) ||
-            (best_over_tex_mlp &&
-             n->instr->op == AGX_APPLE9_VIR_TEXTURE_SAMPLE &&
-             tex_sample_is_live(s, n->instr));
+            (best_over_dev_mlp && n->instr->op == AGX_APPLE9_VIR_DEVICE_LOAD &&
+             instr_dst_is_live(s, n->instr)) ||
+            (best_over_tex_mlp && n->instr->op == AGX_APPLE9_VIR_TEXTURE_SAMPLE &&
+             instr_dst_is_live(s, n->instr));
          if (!match)
             continue;
-         if (s->max_all_budget < INT32_MAX) {
-            struct vir_pressure_delta delta = calc_pressure_delta(
-               s->p, s->defs, s->pub_defs, n->instr, s->live);
-            if ((delta.all > 0 && s->cur_all + delta.all > s->max_all_budget) ||
-                (delta.peak_all > 0 &&
-                 s->cur_all + delta.peak_all > s->max_all_budget))
-               continue;
-         }
+         if (delta_over_budget(s, calc_pressure_delta(s->p, s->defs, s->pub_defs,
+                                                      n->instr, s->live)))
+            continue;
          if (!retire || n->ready < ret_ready) {
             retire = n;
             ret_ready = n->ready;
@@ -1025,9 +770,8 @@ compute_schedule_stalls(struct vir_sched_node *const *nodes, unsigned count,
       struct vir_sched_node *node = nodes[reverse ? (count - 1 - k) : k];
       unsigned earliest = issue;
       for (unsigned e = dep_start[node->orig_idx];
-           e < dep_start[node->orig_idx + 1]; ++e) {
+           e < dep_start[node->orig_idx + 1]; ++e)
          earliest = MAX2(earliest, dep_pool[e]->ready);
-      }
       stalls += earliest - issue;
       node->ready = earliest + apple9_ra_dependency_delay(node->instr);
       if (node->instr->op == AGX_APPLE9_VIR_PREDICATE_COMPARE)
@@ -1056,10 +800,8 @@ run_block_schedule_attempt(const struct agx_apple9_vir_program *p,
                            const BITSET_WORD *pub_defs,
                            struct agx_apple9_vir_instr *first_body,
                            struct agx_apple9_vir_instr *first_tail,
-                           const BITSET_WORD *live_after_body,
-                           struct u_sparse_bitset *live_after_sparse,
-                           BITSET_WORD *work_live, size_t live_bytes,
-                           int32_t base_all,
+                           const uint32_t *live_after_vals, unsigned n_live_after,
+                           BITSET_WORD *work_live,
                            bool latency, int32_t max_all_budget,
                            unsigned tex_mlp_cap, bool serialize_tex_pubs,
                            struct vir_sched_node **last_write,
@@ -1075,8 +817,7 @@ run_block_schedule_attempt(const struct agx_apple9_vir_program *p,
    if (!dag)
       return res;
 
-   struct vir_sched_node *const *orig =
-      (struct vir_sched_node *const *)orig_order.data;
+   struct vir_sched_node *const *orig = util_dynarray_begin(&orig_order);
    const unsigned count =
       util_dynarray_num_elements(&orig_order, struct vir_sched_node *);
    if (count <= 1)
@@ -1106,11 +847,9 @@ run_block_schedule_attempt(const struct agx_apple9_vir_program *p,
          }
       }
       dep_start[count] = pos;
-      if (orig_stalls_out) {
-         *orig_stalls_out =
-            compute_schedule_stalls(orig, count, false, dep_pool, dep_start,
-                                    tail_uses_pred);
-      }
+      if (orig_stalls_out)
+         *orig_stalls_out = compute_schedule_stalls(orig, count, false, dep_pool,
+                                                    dep_start, tail_uses_pred);
    }
 
    struct vir_sched_node **sched_nodes =
@@ -1120,118 +859,92 @@ run_block_schedule_attempt(const struct agx_apple9_vir_program *p,
       return res;
 
    struct vir_sched_state s = {
-      .p = p,
-      .defs = defs,
-      .pub_defs = pub_defs,
-      .dag = dag,
-      .live = work_live,
-      .latency = latency,
-      .position = 0,
-      .max_all_budget = max_all_budget,
-      .cur_all = base_all,
-      .inflight_dev_loads = 0,
+      .p = p, .defs = defs, .pub_defs = pub_defs,
+      .dag = dag, .live = work_live, .latency = latency,
+      .max_all_budget = max_all_budget, .cur_all = (int32_t)n_live_after,
       .tex_mlp_cap = tex_mlp_cap ? tex_mlp_cap : APPLE9_TEX_SAMPLE_MLP_CAP,
-      .inflight_tex_samples = 0,
-      .inflight_tex_pub_words = 0,
    };
-   if (live_after_sparse) {
-      U_SPARSE_BITSET_FOREACH_SET(live_after_sparse, v) {
-         BITSET_SET(s.live, v);
-      }
-   } else {
-      memcpy(s.live, live_after_body, live_bytes);
-   }
+   for (unsigned i = 0; i < n_live_after; ++i)
+      BITSET_SET(s.live, live_after_vals[i]);
+
    if (latency) {
       for (unsigned i = 0; i < count; ++i) {
-         if (dev_load_is_live(&s, orig[i]->instr))
+         struct agx_apple9_vir_instr *ins = orig[i]->instr;
+         if (!instr_dst_is_live(&s, ins))
+            continue;
+         if (ins->op == AGX_APPLE9_VIR_DEVICE_LOAD)
             s.inflight_dev_loads++;
-         if (tex_sample_is_live(&s, orig[i]->instr)) {
+         else if (ins->op == AGX_APPLE9_VIR_TEXTURE_SAMPLE) {
             s.inflight_tex_samples++;
-            s.inflight_tex_pub_words +=
-               tex_sample_pub_words(p, defs, orig[i]->instr);
+            s.inflight_tex_pub_words += tex_sample_pub_words(p, defs, ins);
+         }
+      }
+      if (tail_uses_pred) {
+         list_for_each_entry(struct vir_sched_node, n, &s.dag->heads, dag.link) {
+            if (n->instr->op == AGX_APPLE9_VIR_PREDICATE_COMPARE)
+               n->ready = MAX2(n->ready, apple9_ra_dependency_delay(n->instr));
          }
       }
    }
 
-   res.max_all = base_all;
+   res.max_all = (int32_t)n_live_after;
    unsigned nr = 0;
-
-   if (latency && tail_uses_pred) {
-      list_for_each_entry(struct vir_sched_node, n, &s.dag->heads, dag.link) {
-         if (n->instr->op == AGX_APPLE9_VIR_PREDICATE_COMPARE)
-            n->ready = MAX2(n->ready, apple9_ra_dependency_delay(n->instr));
-      }
-   }
-
    while (!list_is_empty(&s.dag->heads)) {
       struct vir_sched_node *node = choose_vir_instr(&s);
       assert(node != NULL);
 
-      struct vir_pressure_delta delta = calc_pressure_delta(
-         p, defs, pub_defs, node->instr, s.live);
+      struct vir_pressure_delta delta =
+         calc_pressure_delta(p, defs, pub_defs, node->instr, s.live);
       res.max_all = MAX2(res.max_all, s.cur_all + delta.peak_all);
       s.cur_all += delta.all;
       res.max_all = MAX2(res.max_all, s.cur_all);
 
-      bool closed_dev_load = false;
-      bool closed_tex_sample = false;
+      bool closed_dev = false, closed_tex = false;
       struct agx_apple9_vir_instr *opened_loads[AGX_APPLE9_MAX_VIR_SRCS];
-      unsigned nr_opened_candidates = 0;
       struct agx_apple9_vir_instr *opened_tex[AGX_APPLE9_MAX_VIR_SRCS];
-      unsigned nr_opened_tex = 0;
+      unsigned nr_opened_loads = 0, nr_opened_tex = 0;
 
       if (latency) {
-         closed_dev_load = dev_load_is_live(&s, node->instr);
-         closed_tex_sample = tex_sample_is_live(&s, node->instr);
+         closed_dev = node->instr->op == AGX_APPLE9_VIR_DEVICE_LOAD &&
+                      instr_dst_is_live(&s, node->instr);
+         closed_tex = node->instr->op == AGX_APPLE9_VIR_TEXTURE_SAMPLE &&
+                      instr_dst_is_live(&s, node->instr);
          s.position = MAX2(s.position, node->ready);
          util_dynarray_foreach(&node->dag.edges, struct dag_edge, edge) {
-            struct vir_sched_node *producer =
-               (struct vir_sched_node *)edge->child;
-            unsigned raw_delay =
-               edge->data ? apple9_ra_dependency_delay(producer->instr) : 1u;
-            /* Keep 2-cycle main-ALU chains immediately schedulable (hidden by
-             * warp interleaving on G16G) so breadth-first bouncing doesn't
-             * fragment live ranges or VIR_COLLECT tuples; enforce full latency
-             * separation for all >2c ops (SELECT/IMAD/SHIFT/SFU/MMA/LOAD/TEX). */
-            unsigned delay = raw_delay <= 2u ? 1u : raw_delay;
-            producer->ready = MAX2(producer->ready, s.position + delay);
-            if (edge->data &&
-                producer->instr->op == AGX_APPLE9_VIR_DEVICE_LOAD &&
-                !dev_load_is_live(&s, producer->instr) &&
-                nr_opened_candidates < ARRAY_SIZE(opened_loads)) {
-               opened_loads[nr_opened_candidates++] = producer->instr;
-            }
-            if (edge->data &&
-                producer->instr->op == AGX_APPLE9_VIR_TEXTURE_SAMPLE &&
-                !tex_sample_is_live(&s, producer->instr) &&
-                nr_opened_tex < ARRAY_SIZE(opened_tex)) {
-               opened_tex[nr_opened_tex++] = producer->instr;
-            }
+            struct vir_sched_node *prod = (struct vir_sched_node *)edge->child;
+            unsigned raw = edge->data ? apple9_ra_dependency_delay(prod->instr) : 1u;
+            /* Keep 2-cycle main-ALU chains adjacent; separate >2c ops. */
+            prod->ready = MAX2(prod->ready, s.position + (raw <= 2u ? 1u : raw));
+            if (!edge->data || instr_dst_is_live(&s, prod->instr))
+               continue;
+            if (prod->instr->op == AGX_APPLE9_VIR_DEVICE_LOAD &&
+                nr_opened_loads < ARRAY_SIZE(opened_loads))
+               opened_loads[nr_opened_loads++] = prod->instr;
+            else if (prod->instr->op == AGX_APPLE9_VIR_TEXTURE_SAMPLE &&
+                     nr_opened_tex < ARRAY_SIZE(opened_tex))
+               opened_tex[nr_opened_tex++] = prod->instr;
          }
          ++s.position;
       }
 
       dag_prune_head(s.dag, &node->dag);
       sched_nodes[nr] = node;
-      res.order[nr] = node->instr;
-      nr++;
+      res.order[nr++] = node->instr;
       apple9_ra_liveness_step_instr(p, defs, pub_defs, s.live, node->instr,
                                     false, NULL);
 
       if (latency) {
-         if (closed_dev_load && s.inflight_dev_loads > 0)
+         if (closed_dev && s.inflight_dev_loads > 0)
             s.inflight_dev_loads--;
-         for (unsigned k = 0; k < nr_opened_candidates; ++k) {
-            if (dev_load_is_live(&s, opened_loads[k]))
-               s.inflight_dev_loads++;
-         }
-         if (closed_tex_sample && s.inflight_tex_samples > 0) {
+         for (unsigned k = 0; k < nr_opened_loads; ++k)
+            s.inflight_dev_loads += instr_dst_is_live(&s, opened_loads[k]);
+         if (closed_tex && s.inflight_tex_samples > 0) {
             s.inflight_tex_samples--;
             unsigned pw = tex_sample_pub_words(p, defs, node->instr);
             s.inflight_tex_pub_words -= MIN2(s.inflight_tex_pub_words, pw);
          }
          for (unsigned k = 0; k < nr_opened_tex; ++k) {
-            if (tex_sample_is_live(&s, opened_tex[k])) {
+            if (instr_dst_is_live(&s, opened_tex[k])) {
                s.inflight_tex_samples++;
                s.inflight_tex_pub_words +=
                   tex_sample_pub_words(p, defs, opened_tex[k]);
@@ -1241,64 +954,17 @@ run_block_schedule_attempt(const struct agx_apple9_vir_program *p,
    }
 
    assert(nr == count);
-   if (live_after_sparse) {
-      U_SPARSE_BITSET_FOREACH_SET(live_after_sparse, v) {
-         BITSET_CLEAR(s.live, v);
-      }
-      for (unsigned i = 0; i < count; ++i)
-         apple9_ra_flat_bitset_clear_instr_vals(p, defs, s.live, orig[i]->instr);
-   }
+   for (unsigned i = 0; i < n_live_after; ++i)
+      BITSET_CLEAR(s.live, live_after_vals[i]);
+   for (unsigned i = 0; i < count; ++i)
+      apple9_ra_flat_bitset_clear_instr_vals(p, defs, s.live, orig[i]->instr);
+
    res.count = count;
-   if (latency) {
+   if (latency)
       res.stalls = compute_schedule_stalls(sched_nodes, count, true, dep_pool,
                                            dep_start, tail_uses_pred);
-   }
    res.valid = true;
    return res;
-}
-
-static void
-refresh_block_liveness_and_kills(const struct agx_apple9_vir_program *p,
-                                 struct agx_apple9_vir_instr *const *defs,
-                                 const BITSET_WORD *pub_defs,
-                                 struct apple9_ra_liveness_info *liveness,
-                                 struct agx_apple9_block *blk,
-                                 BITSET_WORD *work_live, size_t live_words,
-                                 bool sparse_clear)
-{
-   unsigned b = blk->cfg_index;
-   if (sparse_clear) {
-      apple9_ra_flat_bitset_clear_block_vals(p, defs, work_live,
-                                             &liveness->live_out[b], blk);
-      U_SPARSE_BITSET_FOREACH_SET(&liveness->live_out[b], v) {
-         BITSET_SET(work_live, v);
-      }
-   } else {
-      flat_bitset_unpack_sparse(work_live, live_words, &liveness->live_out[b]);
-   }
-   unsigned cur = u_sparse_bitset_count(&liveness->live_out[b]);
-   unsigned block_peak = cur;
-
-   for (struct agx_apple9_vir_instr *I = agx_apple9_block_last_instr(blk);
-        I; I = agx_apple9_instr_prev(I)) {
-      if (I->op == AGX_APPLE9_VIR_PHI) {
-         for (unsigned s = 0; s < I->nr_srcs; ++s)
-            a9_src_ptr(I, s)->kill = 0;
-         continue;
-      }
-      unsigned cur_after = cur;
-      unsigned unlive_defs = apple9_ra_liveness_step_instr(
-         p, defs, pub_defs, work_live, I, true, &cur);
-      block_peak = MAX2(block_peak, cur_after + unlive_defs);
-      block_peak = MAX2(block_peak, cur);
-   }
-
-   if (sparse_clear) {
-      apple9_ra_flat_bitset_clear_block_vals(p, defs, work_live,
-                                             &liveness->live_out[b], blk);
-   }
-
-   liveness->block_peak_gprs[b] = block_peak;
 }
 
 static bool
@@ -1309,16 +975,15 @@ apply_vir_schedule(struct agx_apple9_vir_program *p,
                    unsigned count, struct agx_apple9_vir_instr *const *defs,
                    const BITSET_WORD *pub_defs,
                    struct apple9_ra_liveness_info *liveness,
-                   BITSET_WORD *work_live, size_t live_words, bool sparse_clear)
+                   BITSET_WORD *work_live)
 {
    if (count <= 1)
       return false;
 
-   struct agx_apple9_vir_instr *first_body =
+   struct agx_apple9_vir_instr *slot =
       last_pinned_entry ? agx_apple9_instr_next(last_pinned_entry)
                         : agx_apple9_block_first_instr(blk);
    bool changed = false;
-   struct agx_apple9_vir_instr *slot = first_body;
    for (unsigned i = 0; i < count; ++i, slot = agx_apple9_instr_next(slot)) {
       if (slot != bottom_up_order[count - 1 - i]) {
          changed = true;
@@ -1328,85 +993,81 @@ apply_vir_schedule(struct agx_apple9_vir_program *p,
    if (!changed)
       return false;
 
-   /* Reorder the body's list_head nodes in blk->instructions in O(count);
-    * move helpers defer reindexing until after all blocks are scheduled. */
    struct agx_apple9_vir_instr *anchor = last_pinned_entry;
    for (unsigned k = count; k-- > 0;) {
       struct agx_apple9_vir_instr *ins = bottom_up_order[k];
       if (!anchor) {
          if (agx_apple9_block_first_instr(blk) != ins)
             agx_apple9_vir_move_to_block_start(p, ins, blk);
-      } else {
-         if (agx_apple9_instr_next(anchor) != ins)
-            agx_apple9_vir_move_after(p, ins, anchor);
+      } else if (agx_apple9_instr_next(anchor) != ins) {
+         agx_apple9_vir_move_after(p, ins, anchor);
       }
       anchor = ins;
    }
 
-   /* Intra-block reordering preserves live_in/live_out; refresh this block's
-    * kill_mask and peak pressure directly from its unchanged live_out set. */
-   refresh_block_liveness_and_kills(p, defs, pub_defs, liveness, blk,
-                                    work_live, live_words, sparse_clear);
+   /* Refresh this block's kill flags and peak pressure from unchanged live_out. */
+   unsigned b = blk->cfg_index, cur = 0;
+   U_SPARSE_BITSET_FOREACH_SET(&liveness->live_out[b], v) {
+      BITSET_SET(work_live, v);
+      cur++;
+   }
+   unsigned block_peak = cur;
+   for (struct agx_apple9_vir_instr *I = agx_apple9_block_last_instr(blk);
+        I; I = agx_apple9_instr_prev(I)) {
+      if (I->op == AGX_APPLE9_VIR_PHI) {
+         for (unsigned s = 0; s < I->nr_srcs; ++s)
+            a9_src_ptr(I, s)->kill = 0;
+         continue;
+      }
+      unsigned cur_after = cur;
+      unsigned unlive = apple9_ra_liveness_step_instr(p, defs, pub_defs,
+                                                      work_live, I, true, &cur);
+      block_peak = MAX3(block_peak, cur_after + unlive, cur);
+   }
+   apple9_ra_flat_bitset_clear_block_vals(p, defs, work_live,
+                                          &liveness->live_out[b], blk);
+   liveness->block_peak_gprs[b] = block_peak;
    return true;
 }
 
-/* On shaders with high-pressure blocks (> 46 live GPRs), rematerialize cheap
- * 0-src VIR_IMM constants into external consumer blocks so they do not occupy
- * live-out GPRs across long spans. Small immediates (<= 0x7f, 2-byte IMM) may
- * also be cloned into deeper loops; larger immediates stay at <= def depth. */
+/* On shaders with high-pressure blocks (> 46 live GPRs), rematerialize 0-src
+ * VIR_IMM constants into external consumer blocks so they do not occupy
+ * live-out GPRs across long spans. */
 static bool
 apple9_ra_remat_cross_block(struct agx_apple9_vir_program *p,
                             const struct apple9_ra_liveness_info *liveness)
 {
-   const unsigned vcount = p->value_count;
-   const unsigned nblks = liveness->num_cfg_blocks;
+   const unsigned vcount = p->value_count, nblks = liveness->num_cfg_blocks;
    if (vcount == 0 || nblks <= 1)
       return false;
 
-   bool any_high_pressure = false;
-   for (unsigned b = 0; b < nblks; ++b) {
-      if (liveness->block_peak_gprs[b] > 46) {
-         any_high_pressure = true;
-         break;
-      }
-   }
-   if (!any_high_pressure)
+   bool any_high = false;
+   for (unsigned b = 0; b < nblks && !any_high; ++b)
+      any_high = liveness->block_peak_gprs[b] > 46;
+   if (!any_high)
       return false;
 
    void *mem_ctx = ralloc_context(NULL);
    if (!mem_ctx)
       return false;
 
-   struct agx_apple9_vir_instr **defs = NULL;
-   BITSET_WORD *pub_defs = NULL;
-   if (!apple9_ra_build_defs_and_pub_mask(p, mem_ctx, &defs, &pub_defs)) {
-      ralloc_free(mem_ctx);
-      return false;
-   }
-
    unsigned *blk_loop_depth = rzalloc_array(mem_ctx, unsigned, nblks);
+   struct agx_apple9_vir_instr **cand =
+      rzalloc_array(mem_ctx, struct agx_apple9_vir_instr *, vcount);
    struct agx_apple9_block **def_blk =
       rzalloc_array(mem_ctx, struct agx_apple9_block *, vcount);
-   unsigned *in_blk_uses = rzalloc_array(mem_ctx, unsigned, vcount);
-   uint32_t *seen_stamp = rzalloc_array(mem_ctx, uint32_t, vcount);
-   struct remat_use_node {
-      struct agx_apple9_block *blk;
-      uint32_t next;
-   };
-   struct util_dynarray use_nodes;
-   util_dynarray_init(&use_nodes, mem_ctx);
-   uint32_t *use_head = ralloc_array(mem_ctx, uint32_t, vcount);
-   uint32_t *use_tail = ralloc_array(mem_ctx, uint32_t, vcount);
-   BITSET_WORD *disqualify = BITSET_RZALLOC(mem_ctx, vcount);
-   if (!blk_loop_depth || !def_blk || !in_blk_uses || !seen_stamp ||
-       !use_head || !use_tail || !disqualify) {
+   BITSET_WORD *has_in_blk_use = BITSET_RZALLOC(mem_ctx, vcount);
+   BITSET_WORD *cloned_any = BITSET_RZALLOC(mem_ctx, vcount);
+   uint32_t *clone_stamp = rzalloc_array(mem_ctx, uint32_t, vcount);
+   uint32_t *clone_val = rzalloc_array(mem_ctx, uint32_t, vcount);
+   if (!blk_loop_depth || !cand || !def_blk || !has_in_blk_use ||
+       !cloned_any || !clone_stamp || !clone_val) {
       ralloc_free(mem_ctx);
       return false;
    }
-   memset(use_head, 0xff, vcount * sizeof(uint32_t));
-   memset(use_tail, 0xff, vcount * sizeof(uint32_t));
 
-   for (struct agx_apple9_block *blk = p->blocks; blk; blk = blk->next) {
+   /* Pass 1: Compute loop depths and find live-out 0-src VIR_IMM candidates. */
+   agx_apple9_foreach_block(p, blk) {
       if (!blk->cfg_active)
          continue;
       const unsigned b = blk->cfg_index;
@@ -1417,177 +1078,165 @@ apple9_ra_remat_cross_block(struct agx_apple9_vir_program *p,
                blk_loop_depth[lb]++;
          }
       }
-      for (struct agx_apple9_vir_instr *I = agx_apple9_block_first_instr(blk);
-           I; I = agx_apple9_instr_next(I)) {
+      const bool high_blk = liveness->block_peak_gprs[b] > 46;
+      agx_apple9_foreach_instr_in_block(blk, I) {
          if (I->op == AGX_APPLE9_VIR_IMM && !I->local_control &&
              agx_apple9_vir_nr_srcs(I) == 0 && a9_dst_is_ssa(I->dst) &&
              I->dst.comps == 1 && I->dst.value < vcount &&
-             !BITSET_TEST(pub_defs, I->dst.value))
+             !agx_apple9_vir_publishes(I) &&
+             u_sparse_bitset_test(&liveness->live_out[b], I->dst.value) &&
+             (high_blk || I->immediate <= 0x7fu)) {
+            cand[I->dst.value] = I;
             def_blk[I->dst.value] = blk;
+         }
       }
    }
 
-   uint32_t cur_stamp = 0;
-   for (struct agx_apple9_block *blk = p->blocks; blk; blk = blk->next) {
+   /* Filter out disqualified users and record same-block uses. */
+   agx_apple9_foreach_block(p, blk) {
       const bool active = blk->cfg_active;
-      const unsigned b = active ? blk->cfg_index : 0;
-      const uint32_t stamp = active ? ++cur_stamp : 0u;
-      for (struct agx_apple9_vir_instr *I = agx_apple9_block_first_instr(blk);
-           I; I = agx_apple9_instr_next(I)) {
+      agx_apple9_foreach_instr_in_block(blk, I) {
          if (I->op == AGX_APPLE9_VIR_DEVICE_ATOMIC_RESULT)
             continue;
-         bool bad_user = (!active || I->op == AGX_APPLE9_VIR_PHI ||
-                          I->op == AGX_APPLE9_VIR_SPLIT ||
-                          I->op == AGX_APPLE9_VIR_ABI_RETURN ||
-                          is_pinned_entry(I));
-         const unsigned nr_srcs = agx_apple9_vir_nr_srcs(I);
-         for (unsigned s = 0; s < nr_srcs; ++s) {
+         bool bad_user = !active || I->op == AGX_APPLE9_VIR_PHI ||
+                         I->op == AGX_APPLE9_VIR_SPLIT ||
+                         I->op == AGX_APPLE9_VIR_ABI_RETURN ||
+                         is_pinned_entry(I);
+         for (unsigned s = 0; s < agx_apple9_vir_nr_srcs(I); ++s) {
             uint32_t v = agx_apple9_vir_src(I, s);
-            if (v >= vcount || !def_blk[v])
+            if (v >= vcount || !cand[v])
                continue;
             if (bad_user) {
-               BITSET_SET(disqualify, v);
-               continue;
-            }
-            if (def_blk[v] == blk) {
-               in_blk_uses[v]++;
-            } else {
-               if (defs[v]->immediate > 0x7fu &&
-                   blk_loop_depth[b] > blk_loop_depth[def_blk[v]->cfg_index])
-                  BITSET_SET(disqualify, v);
-               if (seen_stamp[v] != stamp) {
-                  seen_stamp[v] = stamp;
-                  uint32_t node_idx =
-                     util_dynarray_num_elements(&use_nodes, struct remat_use_node);
-                  struct remat_use_node *slot =
-                     util_dynarray_grow(&use_nodes, struct remat_use_node, 1);
-                  if (unlikely(!slot)) {
-                     ralloc_free(mem_ctx);
-                     return false;
-                  }
-                  slot->blk = blk;
-                  slot->next = UINT32_MAX;
-                  struct remat_use_node *nodes = util_dynarray_begin(&use_nodes);
-                  if (use_head[v] == UINT32_MAX)
-                     use_head[v] = node_idx;
-                  else
-                     nodes[use_tail[v]].next = node_idx;
-                  use_tail[v] = node_idx;
-               }
+               cand[v] = NULL;
+            } else if (def_blk[v] == blk) {
+               BITSET_SET(has_in_blk_use, v);
+            } else if (cand[v]->immediate > 0x7fu &&
+                       blk_loop_depth[blk->cfg_index] >
+                          blk_loop_depth[def_blk[v]->cfg_index]) {
+               cand[v] = NULL;
             }
          }
       }
    }
-   const struct remat_use_node *use_nodes_ptr = util_dynarray_begin(&use_nodes);
+
+   /* Pass 2: Clone each surviving VIR_IMM once per external consumer block
+    * immediately before its first use in that block. */
+   bool any_changed = false;
+   uint32_t stamp = 0;
+   agx_apple9_foreach_block(p, ub) {
+      if (!ub->cfg_active)
+         continue;
+      stamp++;
+      agx_apple9_foreach_instr_in_block(ub, I) {
+         if (I->op == AGX_APPLE9_VIR_DEVICE_ATOMIC_RESULT ||
+             I->op == AGX_APPLE9_VIR_PHI)
+            continue;
+         for (unsigned s = 0; s < agx_apple9_vir_nr_srcs(I); ++s) {
+            struct a9_src *sp = a9_src_ptr(I, s);
+            if (!a9_src_is_ssa(*sp) || sp->value >= vcount)
+               continue;
+            uint32_t v = sp->value;
+            if (!cand[v] || def_blk[v] == ub)
+               continue;
+            if (clone_stamp[v] != stamp) {
+               struct agx_apple9_vir_instr *orig = cand[v];
+               uint32_t new_v = AGX_APPLE9_VREG_INVALID;
+               struct agx_apple9_block *saved_blk = p->current_block;
+               p->current_block = ub;
+               bool ok = apple9_ra_vir_grow_values(p, NULL, 1, &new_v) &&
+                         agx_apple9_vir_emit_side_effect(p, orig->op, NULL, 0,
+                                                         orig->immediate);
+               p->current_block = saved_blk;
+               if (!ok) {
+                  BITSET_SET(has_in_blk_use, v);
+                  cand[v] = NULL;
+                  continue;
+               }
+               struct agx_apple9_vir_instr *copy = agx_apple9_block_last_instr(ub);
+               if (!agx_apple9_vir_copy_instr(copy, orig)) {
+                  agx_apple9_vir_remove(p, copy);
+                  BITSET_SET(has_in_blk_use, v);
+                  cand[v] = NULL;
+                  continue;
+               }
+               copy->dst = a9_dst_ssa(new_v, 1);
+               agx_apple9_vir_move_before(p, copy, I);
+               clone_stamp[v] = stamp;
+               clone_val[v] = new_v;
+               BITSET_SET(cloned_any, v);
+               any_changed = true;
+            }
+            sp->value = clone_val[v];
+         }
+      }
+   }
 
    struct util_dynarray to_remove;
    util_dynarray_init(&to_remove, mem_ctx);
-   bool any_changed = false;
-
-   for (struct agx_apple9_block *blk = p->blocks; blk; blk = blk->next) {
-      if (!blk->cfg_active)
-         continue;
-      const unsigned b = blk->cfg_index;
-      const bool high_blk = liveness->block_peak_gprs[b] > 46;
-
-      for (struct agx_apple9_vir_instr *orig = agx_apple9_block_first_instr(blk);
-           orig; orig = agx_apple9_instr_next(orig)) {
-         if (orig->op != AGX_APPLE9_VIR_IMM || !a9_dst_is_ssa(orig->dst) ||
-             orig->dst.value >= vcount)
-            continue;
-         uint32_t v = orig->dst.value;
-         if (def_blk[v] != blk || BITSET_TEST(disqualify, v) ||
-             use_head[v] == UINT32_MAX ||
-             !u_sparse_bitset_test(&liveness->live_out[b], v) ||
-             (!high_blk && orig->immediate > 0x7fu))
-            continue;
-
-         bool failed = false;
-         bool cloned_any = false;
-         for (uint32_t ni = use_head[v]; ni != UINT32_MAX;
-              ni = use_nodes_ptr[ni].next) {
-            struct agx_apple9_block *ub = use_nodes_ptr[ni].blk;
-            if (!ub->cfg_active || ub == blk)
-               continue;
-            struct agx_apple9_vir_instr *first_u = NULL;
-            for (struct agx_apple9_vir_instr *I = agx_apple9_block_first_instr(ub);
-                 I && !first_u; I = agx_apple9_instr_next(I)) {
-               if (I->op == AGX_APPLE9_VIR_DEVICE_ATOMIC_RESULT ||
-                   I->op == AGX_APPLE9_VIR_PHI)
-                  continue;
-               const unsigned nr_srcs = agx_apple9_vir_nr_srcs(I);
-               for (unsigned s = 0; s < nr_srcs; ++s) {
-                  if (agx_apple9_vir_src(I, s) == v) {
-                     first_u = I;
-                     break;
-                  }
-               }
-            }
-            if (!first_u)
-               continue;
-
-            uint32_t new_v = AGX_APPLE9_VREG_INVALID;
-            if (!apple9_ra_vir_grow_values(p, NULL, 1, &new_v)) {
-               failed = true;
-               break;
-            }
-            struct agx_apple9_block *saved_blk = p->current_block;
-            p->current_block = ub;
-            bool ok = agx_apple9_vir_emit_side_effect(
-               p, orig->op, NULL, 0, orig->immediate);
-            p->current_block = saved_blk;
-            if (!ok) {
-               failed = true;
-               break;
-            }
-            struct agx_apple9_vir_instr *copy = agx_apple9_block_last_instr(ub);
-            if (!agx_apple9_vir_copy_instr(copy, orig)) {
-               agx_apple9_vir_remove(p, copy);
-               failed = true;
-               break;
-            }
-            copy->dst = a9_dst_ssa(new_v, 1);
-            agx_apple9_vir_move_before(p, copy, first_u);
-
-            for (struct agx_apple9_vir_instr *I = first_u; I;
-                 I = agx_apple9_instr_next(I)) {
-               if (I->op == AGX_APPLE9_VIR_DEVICE_ATOMIC_RESULT ||
-                   I->op == AGX_APPLE9_VIR_PHI)
-                  continue;
-               const unsigned nr_srcs = agx_apple9_vir_nr_srcs(I);
-               for (unsigned s = 0; s < nr_srcs; ++s) {
-                  struct a9_src *sp = a9_src_ptr(I, s);
-                  if (a9_src_is_ssa(*sp) && sp->value == v)
-                     sp->value = new_v;
-               }
-            }
-            cloned_any = true;
-         }
-
-         if (failed) {
-            if (cloned_any)
-               any_changed = true;
-            break;
-         }
-         if (cloned_any) {
-            if (in_blk_uses[v] == 0) {
-               struct agx_apple9_vir_instr **slot = util_dynarray_grow(
-                  &to_remove, struct agx_apple9_vir_instr *, 1);
-               if (slot)
-                  *slot = orig;
-            }
-            any_changed = true;
-         }
+   for (unsigned v = 0; v < vcount; ++v) {
+      if (cand[v] && BITSET_TEST(cloned_any, v) && !BITSET_TEST(has_in_blk_use, v)) {
+         struct agx_apple9_vir_instr **slot =
+            util_dynarray_grow(&to_remove, struct agx_apple9_vir_instr *, 1);
+         if (slot)
+            *slot = cand[v];
       }
    }
-
    unsigned remove_count =
       util_dynarray_num_elements(&to_remove, struct agx_apple9_vir_instr *);
    if (remove_count > 0)
       agx_apple9_vir_remove_many(p, util_dynarray_begin(&to_remove), remove_count);
-
    ralloc_free(mem_ctx);
    return any_changed;
+}
+
+static bool
+collect_live_after_body(const struct agx_apple9_vir_program *p,
+                        struct agx_apple9_vir_instr *const *defs,
+                        const BITSET_WORD *pub_defs,
+                        struct u_sparse_bitset *live_out,
+                        struct agx_apple9_block *blk,
+                        struct agx_apple9_vir_instr *first_tail,
+                        BITSET_WORD *work_live,
+                        struct util_dynarray *live_after_vals)
+{
+   U_SPARSE_BITSET_FOREACH_SET(live_out, v)
+      BITSET_SET(work_live, v);
+   if (first_tail) {
+      for (struct agx_apple9_vir_instr *T = agx_apple9_block_last_instr(blk);
+           T; T = agx_apple9_instr_prev(T)) {
+         apple9_ra_liveness_step_instr(p, defs, pub_defs, work_live, T, false, NULL);
+         if (T == first_tail)
+            break;
+      }
+   }
+
+   /* Harvest every surviving bit once while clearing work_live back to 0. */
+   U_SPARSE_BITSET_FOREACH_SET(live_out, v) {
+      if (BITSET_TEST(work_live, v)) {
+         BITSET_CLEAR(work_live, v);
+         if (unlikely(!push_u32(live_after_vals, v)))
+            return false;
+      }
+   }
+   for (struct agx_apple9_vir_instr *T = first_tail; T; T = agx_apple9_instr_next(T)) {
+      const unsigned cnt = instr_src_count(p, defs, T);
+      for (unsigned s = 0; s < cnt; ++s) {
+         uint32_t v = instr_src_val(T, s);
+         if (v < p->value_count && BITSET_TEST(work_live, v)) {
+            BITSET_CLEAR(work_live, v);
+            if (unlikely(!push_u32(live_after_vals, v)))
+               return false;
+         }
+      }
+   }
+   return true;
+}
+
+static inline unsigned
+occ_threads(int32_t gprs)
+{
+   unsigned g = MIN2(MAX2((unsigned)MAX2(gprs, 1), 1u), (unsigned)AGX_APPLE9_GPR_COUNT);
+   return agx_occupancy_for_register_count(2u * g).max_threads;
 }
 
 bool
@@ -1597,10 +1246,7 @@ apple9_ra_pressure_schedule_opts(struct agx_apple9_vir_program *p,
    if (!p)
       return false;
 
-   struct apple9_ra_sched_options default_opts = {
-      .latency = true,
-      .rejected_pressure_increase = 0,
-   };
+   struct apple9_ra_sched_options default_opts = { .latency = true };
    struct apple9_ra_sched_options *cfg = opts ? opts : &default_opts;
 
    struct apple9_ra_liveness_info liveness;
@@ -1628,45 +1274,25 @@ apple9_ra_pressure_schedule_opts(struct agx_apple9_vir_program *p,
    }
 
    const size_t live_words = BITSET_WORDS(MAX2(p->value_count, 1u));
-   const size_t live_bytes = live_words * sizeof(BITSET_WORD);
-   const size_t sched_sparse_word_limit = 2u * 1024u * 1024u;
-   const bool sparse_clear =
-      liveness.num_cfg_blocks &&
-      live_words > sched_sparse_word_limit / liveness.num_cfg_blocks;
    struct agx_apple9_vir_instr **defs = NULL;
    BITSET_WORD *pub_defs = NULL;
-   if (!apple9_ra_build_defs_and_pub_mask(p, mem_ctx, &defs, &pub_defs)) {
-      ralloc_free(mem_ctx);
-      apple9_ra_liveness_finish(&liveness);
-      return false;
-   }
    struct vir_sched_node **last_write =
       rzalloc_array(mem_ctx, struct vir_sched_node *, MAX2(p->value_count, 1u));
-   BITSET_WORD *live_after_body =
-      sparse_clear ? NULL : ralloc_array(mem_ctx, BITSET_WORD, live_words);
    BITSET_WORD *work_live = rzalloc_array(mem_ctx, BITSET_WORD, live_words);
-   if (!last_write || (!sparse_clear && !live_after_body) || !work_live) {
-      ralloc_free(mem_ctx);
-      apple9_ra_liveness_finish(&liveness);
-      return false;
-   }
+   if (!apple9_ra_build_defs_and_pub_mask(p, mem_ctx, &defs, &pub_defs) ||
+       !last_write || !work_live)
+      goto fail;
 
    bool any_reordered = false;
-   const bool shader_has_spill_block = liveness.peak_live_gprs > 90u;
-   const int32_t spill_cap = shader_has_spill_block ? 80 : 84;
-   const int32_t flat_cap = shader_has_spill_block ? 80 : 88;
+   const bool shader_spills = liveness.peak_live_gprs > 90u;
+   const int32_t spill_cap = shader_spills ? 80 : 84;
+   const int32_t flat_cap = shader_spills ? 80 : 88;
 
-   for (struct agx_apple9_block *blk = p->blocks; blk; blk = blk->next) {
+   agx_apple9_foreach_block(p, blk) {
       if (!blk->cfg_active)
          continue;
 
-      /* Partition block into:
-       *   [entry: leading VIR_PHI / VIR_ENTRY_REG / opening mask-restore ops]
-       *   [body:  schedulable instructions]
-       *   [tail:  trailing after_logical_end ops]
-       * Scan the tail backwards from block end so opening EXEC_MASK_ELSE /
-       * EXEC_MASK_POP / LOOP_MASK_POP or mid-block control barriers never
-       * truncate the schedulable body. */
+      /* Partition block into [entry | body | tail]. */
       struct agx_apple9_vir_instr *last_entry = NULL;
       struct agx_apple9_vir_instr *I = agx_apple9_block_first_instr(blk);
       while (I && is_pinned_entry(I)) {
@@ -1679,344 +1305,178 @@ apple9_ra_pressure_schedule_opts(struct agx_apple9_vir_program *p,
 
       struct agx_apple9_vir_instr *first_tail = NULL;
       for (struct agx_apple9_vir_instr *T = agx_apple9_block_last_instr(blk);
-           T; T = agx_apple9_instr_prev(T)) {
-         if (is_pinned_tail(T)) {
-            first_tail = T;
-         } else {
-            break;
-         }
+           T && agx_apple9_vir_after_logical_end(T); T = agx_apple9_instr_prev(T)) {
+         first_tail = T;
          if (T == first_body)
             break;
       }
 
-      unsigned body_count = 0;
-      unsigned blk_tex_count = 0;
-      unsigned blk_dev_load_count = 0;
+      unsigned body_count = 0, blk_tex = 0, blk_dev = 0;
       for (I = first_body; I && I != first_tail; I = agx_apple9_instr_next(I)) {
          body_count++;
-         if (I->op == AGX_APPLE9_VIR_TEXTURE_SAMPLE)
-            blk_tex_count++;
-         else if (I->op == AGX_APPLE9_VIR_DEVICE_LOAD)
-            blk_dev_load_count++;
+         blk_tex += (I->op == AGX_APPLE9_VIR_TEXTURE_SAMPLE);
+         blk_dev += (I->op == AGX_APPLE9_VIR_DEVICE_LOAD);
       }
       if (body_count <= 1)
          continue;
 
       void *blk_ctx = ralloc_context(mem_ctx);
-      if (!blk_ctx) {
-         ralloc_free(mem_ctx);
-         apple9_ra_liveness_finish(&liveness);
-         return false;
-      }
+      if (!blk_ctx)
+         goto fail;
 
-      /* Compute exact live set at the end of the schedulable body by walking
-       * backwards across the pinned tail from block live_out. */
-      struct u_sparse_bitset live_after_sparse_storage;
-      struct u_sparse_bitset *live_after_sparse = NULL;
-      int32_t base_all = 0;
-      if (sparse_clear) {
-         if (unlikely(!apple9_ra_sparse_bitset_init_checked(
-                &live_after_sparse_storage, p->value_count, blk_ctx))) {
-            ralloc_free(mem_ctx);
-            apple9_ra_liveness_finish(&liveness);
-            return false;
-         }
-         U_SPARSE_BITSET_FOREACH_SET(&liveness.live_out[blk->cfg_index], v) {
-            BITSET_SET(work_live, v);
-         }
-         if (first_tail) {
-            for (struct agx_apple9_vir_instr *T = agx_apple9_block_last_instr(blk);
-                 T; T = agx_apple9_instr_prev(T)) {
-               apple9_ra_liveness_step_instr(p, defs, pub_defs, work_live, T,
-                                             false, NULL);
-               if (T == first_tail)
-                  break;
-            }
-         }
-         U_SPARSE_BITSET_FOREACH_SET(&liveness.live_out[blk->cfg_index], v) {
-            if (BITSET_TEST(work_live, v) &&
-                unlikely(!apple9_ra_sparse_bitset_set_checked(
-                   &live_after_sparse_storage, v))) {
-               ralloc_free(mem_ctx);
-               apple9_ra_liveness_finish(&liveness);
-               return false;
-            }
-         }
-         if (first_tail) {
-            for (struct agx_apple9_vir_instr *T = first_tail; T;
-                 T = agx_apple9_instr_next(T)) {
-               if (unlikely(!apple9_ra_liveness_collect_instr_live(
-                      p, defs, work_live, T, &live_after_sparse_storage))) {
-                  ralloc_free(mem_ctx);
-                  apple9_ra_liveness_finish(&liveness);
-                  return false;
-               }
-            }
-         }
-         live_after_sparse = &live_after_sparse_storage;
-         U_SPARSE_BITSET_FOREACH_SET(live_after_sparse, v) {
-            base_all++;
-         }
-      } else {
-         flat_bitset_unpack_sparse(live_after_body, live_words,
-                                   &liveness.live_out[blk->cfg_index]);
-         if (first_tail) {
-            for (struct agx_apple9_vir_instr *T = agx_apple9_block_last_instr(blk);
-                 T; T = agx_apple9_instr_prev(T)) {
-               apple9_ra_liveness_step_instr(p, defs, pub_defs, live_after_body,
-                                             T, false, NULL);
-               if (T == first_tail)
-                  break;
-            }
-         }
-         for (size_t w = 0; w < live_words; ++w)
-            base_all += util_bitcount(live_after_body[w]);
-         memcpy(work_live, live_after_body, live_bytes);
-      }
+      struct util_dynarray live_after_arr;
+      util_dynarray_init(&live_after_arr, blk_ctx);
+      if (!collect_live_after_body(p, defs, pub_defs,
+                                   &liveness.live_out[blk->cfg_index], blk,
+                                   first_tail, work_live, &live_after_arr))
+         goto fail;
+      const uint32_t *live_vals = util_dynarray_begin(&live_after_arr);
+      const unsigned n_live = util_dynarray_num_elements(&live_after_arr, uint32_t);
 
       /* Measure original peak pressure across the schedulable body. */
-      int32_t cur_all = base_all;
-      int32_t orig_all = base_all;
+      for (unsigned i = 0; i < n_live; ++i)
+         BITSET_SET(work_live, live_vals[i]);
+      int32_t cur_all = (int32_t)n_live, orig_all = (int32_t)n_live;
       struct agx_apple9_vir_instr *last_body =
          first_tail ? agx_apple9_instr_prev(first_tail)
                     : agx_apple9_block_last_instr(blk);
-      for (struct agx_apple9_vir_instr *B = last_body; B;
-           B = agx_apple9_instr_prev(B)) {
-         struct vir_pressure_delta delta = calc_pressure_delta(
-            p, defs, pub_defs, B, work_live);
+      for (struct agx_apple9_vir_instr *B = last_body; B; B = agx_apple9_instr_prev(B)) {
+         struct vir_pressure_delta delta =
+            calc_pressure_delta(p, defs, pub_defs, B, work_live);
          orig_all = MAX2(orig_all, cur_all + delta.peak_all);
          cur_all += delta.all;
          orig_all = MAX2(orig_all, cur_all);
-         apple9_ra_liveness_step_instr(p, defs, pub_defs, work_live, B, false,
-                                       NULL);
+         apple9_ra_liveness_step_instr(p, defs, pub_defs, work_live, B, false, NULL);
          if (B == first_body)
             break;
       }
-      if (sparse_clear) {
-         U_SPARSE_BITSET_FOREACH_SET(live_after_sparse, v) {
-            BITSET_CLEAR(work_live, v);
-         }
-         for (struct agx_apple9_vir_instr *B = first_body; B && B != first_tail;
-              B = agx_apple9_instr_next(B)) {
-            apple9_ra_flat_bitset_clear_instr_vals(p, defs, work_live, B);
+      for (unsigned i = 0; i < n_live; ++i)
+         BITSET_CLEAR(work_live, live_vals[i]);
+      for (struct agx_apple9_vir_instr *B = first_body; B && B != first_tail;
+           B = agx_apple9_instr_next(B))
+         apple9_ra_flat_bitset_clear_instr_vals(p, defs, work_live, B);
+
+      /* Pressure compression pass (always in pressure-only mode; when
+       * orig_all > 18 in latency mode to find best achievable tier). */
+      struct vir_sched_result pres = {0};
+      bool have_pres = false;
+      int32_t min_all = orig_all;
+      if (!cfg->latency || orig_all > 18) {
+         pres = run_block_schedule_attempt(
+            p, defs, pub_defs, first_body, first_tail, live_vals, n_live,
+            work_live, false, INT32_MAX, 0, orig_all <= 84, last_write,
+            blk_ctx, NULL);
+         if (pres.valid && pres.max_all < orig_all &&
+             (!cfg->latency || occ_threads(pres.max_all) > occ_threads(orig_all) ||
+              orig_all > 84 || (orig_all > 60 && pres.max_all <= 60))) {
+            have_pres = true;
+            min_all = pres.max_all;
          }
       }
 
-      if (cfg->latency) {
-         /* Find the best achievable G16G occupancy tier before granting
-          * latency-hiding slack. Below 45 GPRs, real occupancy steps sharply
-          * at 18/24/28/32/36/40/44 GPRs (2048 -> 896 thr/core); from 45..96
-          * GPRs, occupancy is flat at 832 thr/core so we only compress there
-          * when it unlocks a sub-45 tier, stays within compact r0..r63, or
-          * avoids spilling past 96 GPRs. */
-         void *pres_ctx = NULL;
-         struct vir_sched_result pres = {0};
-         bool have_pres = false;
-         int32_t min_all = orig_all;
-         unsigned orig_occ =
-            agx_occupancy_for_register_count(
-               2u * MIN2(MAX2((unsigned)MAX2(orig_all, 1), 1u),
-                         (unsigned)AGX_APPLE9_GPR_COUNT))
-               .max_threads;
-         /* Compute pressure compression (pres + load sinking). On non-spilling
-          * blocks (orig_all <= 84), never sink TEXTURE_SAMPLEs to dist=1, and
-          * if pressure compression only wins by severely serializing textures
-          * (losing > 2 texture latencies worth of stall hiding), prefer
-          * latency scheduling at orig_all's occupancy tier. */
-         if (orig_all > 18) {
-            pres_ctx = ralloc_context(blk_ctx);
-            pres = run_block_schedule_attempt(
-               p, defs, pub_defs, first_body, first_tail,
-               live_after_body, live_after_sparse, work_live, live_bytes,
-               base_all, false, INT32_MAX, 0, orig_all <= 84,
-               last_write, pres_ctx, NULL);
-            if (pres.valid && pres.max_all < orig_all) {
-               unsigned pres_occ =
-                  agx_occupancy_for_register_count(
-                     2u * MIN2(MAX2((unsigned)MAX2(pres.max_all, 1), 1u),
-                               (unsigned)AGX_APPLE9_GPR_COUNT))
-                     .max_threads;
-               if (pres_occ > orig_occ || orig_all > 84 ||
-                   (orig_all > 60 && pres.max_all <= 60)) {
-                  have_pres = true;
-                  min_all = pres.max_all;
-               }
-            }
-         }
-
-         /* Per-block spilling guard: if this block's minimum pressure already
-          * exceeds 80 GPRs, skip latency scheduling entirely and commit the
-          * pressure-compressed order directly rather than risking spills. Low-
-          * pressure blocks in the same shader still get full latency hiding. */
-         if (min_all > 80) {
-            if (have_pres) {
-               any_reordered |= apply_vir_schedule(p, blk, last_entry, pres.order,
-                                                   pres.count, defs, pub_defs,
-                                                   &liveness, work_live,
-                                                   live_words, sparse_clear);
-            }
-            if (pres_ctx)
-               ralloc_free(pres_ctx);
-            ralloc_free(blk_ctx);
-            continue;
-         }
-
-         unsigned clamped_min =
-            MIN2(MAX2((unsigned)MAX2(min_all, 6), 6u),
-                 (unsigned)AGX_APPLE9_GPR_COUNT);
-         unsigned tier_gprs =
-            MIN2(agx_occupancy_for_register_count(2u * clamped_min)
-                    .max_registers / 2u,
-                 (unsigned)AGX_APPLE9_GPR_COUNT);
-         /* Leave 2 GPRs of RA headroom below each sub-45 G16G occupancy cliff
-          * (18/24/28/32/36/40/44 GPRs). Across the flat 45..96 GPR shelf
-          * (832 thr/core), protect r0..r63 for pure ALU blocks while allowing
-          * up to spill_cap/flat_cap GPRs when high-latency loads/textures
-          * benefit from latency hiding (capped at 80 GPRs when another block
-          * in the shader spills so cross-block live values leave reload room). */
-         const bool has_high_lat_mem =
-            blk_tex_count > 0 || blk_dev_load_count > 0;
-         int32_t safe_tier;
-         if (tier_gprs <= 44u)
-            safe_tier = (int32_t)(tier_gprs - 2u);
-         else
-            safe_tier = (min_all <= 60 && !has_high_lat_mem)
-                           ? 60
-                           : (blk_tex_count >= 4 ? spill_cap : flat_cap);
-         int32_t lat_limit = min_all;
-         if (min_all < safe_tier) {
-            int32_t max_slack =
-               tier_gprs > 44u ? (min_all <= 60 ? 12 : 16) : 8;
-            lat_limit = MIN2(safe_tier, min_all + max_slack);
-         }
-         /* Live T8132 silicon sweeps proved T_bat = 4..6 beats T_bat = 1 by
-          * -13%..-18.6% on 2D texturing (-5.8%..-6.7% DRAM-cold) even when
-          * crossing +1..+3 occupancy tiers across 28/32/36/40/44 GPRs. Grant
-          * multi-texture blocks headroom to form 4..6-wide waves instead of
-          * starving them at the 4-GPR tier boundary. */
-         bool crossed_tier_for_mlp = false;
-         if (blk_tex_count >= 4u && min_all >= 19 && min_all < spill_cap) {
-            int32_t tex_slack = min_all <= 24 ? 8 : 12;
-            int32_t tex_mlp_limit = MIN2(spill_cap, min_all + tex_slack);
-            if (tex_mlp_limit > lat_limit) {
-               lat_limit = tex_mlp_limit;
-               crossed_tier_for_mlp = true;
-            }
-         }
-         /* Similarly allow +4 GPRs of DEVICE_LOAD MLP slack on 25..44 GPR
-          * blocks with >= 4 device loads so independent loads can overlap. */
-         if (blk_dev_load_count >= 4u && min_all >= 25 && min_all <= 44) {
-            int32_t load_mlp_limit = MIN2(spill_cap, min_all + 4);
-            if (load_mlp_limit > lat_limit) {
-               lat_limit = load_mlp_limit;
-               crossed_tier_for_mlp = true;
-            }
-         }
-
-         void *lat_ctx = ralloc_context(blk_ctx);
-         unsigned orig_stalls = 0;
-         struct vir_sched_result lat = run_block_schedule_attempt(
-            p, defs, pub_defs, first_body, first_tail,
-            live_after_body, live_after_sparse, work_live, live_bytes,
-            base_all, true, lat_limit,
-            APPLE9_TEX_SAMPLE_MLP_CAP, false, last_write, lat_ctx,
-            &orig_stalls);
-
-         /* If a wide texture/load wave slightly overshot lat_limit, step down
-          * to a 4-wide texture wave first (when >= 4 textures are present) and
-          * then a 2-wide wave instead of discarding latency hiding altogether. */
-         if (lat.valid && lat.max_all > lat_limit &&
-             (blk_tex_count >= 2 || blk_dev_load_count >= 2)) {
-            const unsigned caps[2] = { blk_tex_count >= 4 ? 4u : 2u, 2u };
-            const unsigned num_retries = blk_tex_count >= 4 ? 2u : 1u;
-            for (unsigned r = 0; r < num_retries; ++r) {
-               int32_t retry_budget =
-                  MAX2(min_all, lat_limit - (r == 0 ? 2 : 4));
-               void *retry_ctx = ralloc_context(blk_ctx);
-               struct vir_sched_result retry = run_block_schedule_attempt(
-                  p, defs, pub_defs, first_body, first_tail,
-                  live_after_body, live_after_sparse, work_live, live_bytes,
-                  base_all, true, retry_budget, caps[r],
-                  false, last_write, retry_ctx, NULL);
-               if (retry.valid && retry.max_all <= lat_limit) {
-                  ralloc_free(lat_ctx);
-                  lat_ctx = retry_ctx;
-                  lat = retry;
-                  break;
-               }
-               ralloc_free(retry_ctx);
-            }
-         }
-
-         bool accept_lat = false;
-         if (lat.valid) {
-            if (lat.max_all > lat_limit) {
-               cfg->rejected_pressure_increase = MAX2(
-                  cfg->rejected_pressure_increase,
-                  (unsigned)MAX2(lat.max_all - min_all, 0));
-            } else {
-               const bool crossed_sub45_tier =
-                  crossed_tier_for_mlp && tier_gprs <= 44u &&
-                  lat.max_all > (int32_t)tier_gprs;
-               const unsigned min_stall_gain =
-                  crossed_sub45_tier ? (blk_tex_count >= 4u ? 32u : 24u) : 1u;
-               const bool enough_stall_gain =
-                  lat.stalls + min_stall_gain <= orig_stalls;
-               if (have_pres) {
-                  /* Accept latency schedule only if it stays within the
-                   * compressed tier ceiling and hides stalls (or matches pres). */
-                  accept_lat = enough_stall_gain ||
-                               (!crossed_sub45_tier &&
-                                lat.max_all <= pres.max_all);
-               } else {
-                  accept_lat =
-                     enough_stall_gain ||
-                     (!crossed_sub45_tier && lat.stalls == orig_stalls &&
-                      lat.max_all < orig_all);
-               }
-            }
-         }
-
-         if (accept_lat) {
-            any_reordered |= apply_vir_schedule(p, blk, last_entry, lat.order,
-                                                lat.count, defs, pub_defs,
-                                                &liveness, work_live,
-                                                live_words, sparse_clear);
-         } else if (have_pres) {
+      /* In pressure-only mode or on near-spill blocks (>80 GPRs), commit
+       * pressure compression directly without risking latency-hiding spills. */
+      if (!cfg->latency || min_all > 80) {
+         if (have_pres)
             any_reordered |= apply_vir_schedule(p, blk, last_entry, pres.order,
                                                 pres.count, defs, pub_defs,
-                                                &liveness, work_live,
-                                                live_words, sparse_clear);
-         }
-
-         ralloc_free(lat_ctx);
-         if (pres_ctx)
-            ralloc_free(pres_ctx);
+                                                &liveness, work_live);
          ralloc_free(blk_ctx);
          continue;
       }
 
-      /* Pure pressure minimization when latency mode is disabled. */
-      void *pres_ctx = ralloc_context(blk_ctx);
-      struct vir_sched_result pres = run_block_schedule_attempt(
-         p, defs, pub_defs, first_body, first_tail,
-         live_after_body, live_after_sparse, work_live, live_bytes,
-         base_all, false, INT32_MAX, 0, orig_all <= 84,
-         last_write, pres_ctx, NULL);
+      /* Compute tier-aware latency budget with MLP slack for multi-tex /
+       * multi-dev-load blocks so independent loads/textures form 4..6-wide waves. */
+      unsigned clamped = MIN2(MAX2((unsigned)MAX2(min_all, 6), 6u),
+                              (unsigned)AGX_APPLE9_GPR_COUNT);
+      unsigned tier_gprs =
+         MIN2(agx_occupancy_for_register_count(2u * clamped).max_registers / 2u,
+              (unsigned)AGX_APPLE9_GPR_COUNT);
+      int32_t safe_tier =
+         tier_gprs <= 44u ? (int32_t)(tier_gprs - 2u)
+         : (min_all <= 60 && !blk_tex && !blk_dev) ? 60
+         : (blk_tex >= 4 ? spill_cap : flat_cap);
+      int32_t max_slack = tier_gprs > 44u ? (min_all <= 60 ? 12 : 16) : 8;
+      int32_t lat_limit = min_all < safe_tier ? MIN2(safe_tier, min_all + max_slack)
+                                              : min_all;
+      bool crossed_tier = false;
+      if (blk_tex >= 4u && min_all >= 19 && min_all < spill_cap) {
+         int32_t tex_lim = MIN2(spill_cap, min_all + (min_all <= 24 ? 8 : 12));
+         if (tex_lim > lat_limit) {
+            lat_limit = tex_lim;
+            crossed_tier = true;
+         }
+      }
+      if (blk_dev >= 4u && min_all >= 25 && min_all <= 44) {
+         int32_t dev_lim = MIN2(spill_cap, min_all + 4);
+         if (dev_lim > lat_limit) {
+            lat_limit = dev_lim;
+            crossed_tier = true;
+         }
+      }
 
-      if (pres.valid && pres.max_all < orig_all) {
+      unsigned orig_stalls = 0;
+      void *lat_ctx = ralloc_context(blk_ctx);
+      struct vir_sched_result lat = lat_ctx
+         ? run_block_schedule_attempt(p, defs, pub_defs, first_body, first_tail,
+                                      live_vals, n_live, work_live, true,
+                                      lat_limit, APPLE9_TEX_SAMPLE_MLP_CAP, false,
+                                      last_write, lat_ctx, &orig_stalls)
+         : (struct vir_sched_result){ 0 };
+
+      /* Fallback step-down to 4-wide (-2) then 2-wide (-4) if 6-wide overshot. */
+      if (lat.valid && lat.max_all > lat_limit && (blk_tex >= 2 || blk_dev >= 2)) {
+         const unsigned caps[2] = { blk_tex >= 4 ? 4u : 2u, 2u };
+         const unsigned n_caps = blk_tex >= 4 ? 2u : 1u;
+         for (unsigned ci = 0; ci < n_caps; ++ci) {
+            void *retry_ctx = ralloc_context(blk_ctx);
+            if (!retry_ctx)
+               break;
+            struct vir_sched_result retry = run_block_schedule_attempt(
+               p, defs, pub_defs, first_body, first_tail, live_vals, n_live,
+               work_live, true, MAX2(min_all, lat_limit - (int32_t)(2u * (ci + 1u))),
+               caps[ci], false, last_write, retry_ctx, NULL);
+            if (retry.valid && retry.max_all <= lat_limit) {
+               ralloc_free(lat_ctx);
+               lat_ctx = retry_ctx;
+               lat = retry;
+               break;
+            }
+            ralloc_free(retry_ctx);
+         }
+      }
+
+      bool accept_lat = false;
+      if (lat.valid) {
+         if (lat.max_all > lat_limit) {
+            cfg->rejected_pressure_increase = MAX2(
+               cfg->rejected_pressure_increase,
+               (unsigned)MAX2(lat.max_all - min_all, 0));
+         } else {
+            bool crossed_sub45 = crossed_tier && tier_gprs <= 44u &&
+                                 lat.max_all > (int32_t)tier_gprs;
+            unsigned min_gain = crossed_sub45 ? (blk_tex >= 4u ? 32u : 24u) : 1u;
+            bool enough_gain = lat.stalls + min_gain <= orig_stalls;
+            accept_lat = enough_gain ||
+                         (!crossed_sub45 &&
+                          (have_pres ? lat.max_all <= pres.max_all
+                                     : (lat.stalls == orig_stalls &&
+                                        lat.max_all < orig_all)));
+         }
+      }
+
+      if (accept_lat)
+         any_reordered |= apply_vir_schedule(p, blk, last_entry, lat.order,
+                                             lat.count, defs, pub_defs,
+                                             &liveness, work_live);
+      else if (have_pres)
          any_reordered |= apply_vir_schedule(p, blk, last_entry, pres.order,
                                              pres.count, defs, pub_defs,
-                                             &liveness, work_live, live_words,
-                                             sparse_clear);
-      }
-      ralloc_free(pres_ctx);
-
+                                             &liveness, work_live);
       ralloc_free(blk_ctx);
    }
 
    ralloc_free(mem_ctx);
-
    if (any_reordered) {
       unsigned global_peak = 0;
       for (unsigned b = 0; b < liveness.num_cfg_blocks; ++b)
@@ -2024,10 +1484,14 @@ apple9_ra_pressure_schedule_opts(struct agx_apple9_vir_program *p,
       liveness.peak_live_gprs = global_peak;
       p->peak_live_gprs = global_peak;
    }
-
    if (cfg->liveness_out)
       *cfg->liveness_out = liveness;
    else
       apple9_ra_liveness_finish(&liveness);
    return true;
+
+fail:
+   ralloc_free(mem_ctx);
+   apple9_ra_liveness_finish(&liveness);
+   return false;
 }
