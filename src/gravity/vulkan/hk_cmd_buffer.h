@@ -1005,6 +1005,8 @@ struct hk_cmd_buffer {
    unsigned sync_scope;
    unsigned sync_render_stages;
    bool sync_render_continuation;
+   /* A graphics/transfer write -> HOST_READ dependency needs device-to-host flush. */
+   bool render_host_flush_required;
    bool sync_fallback;
    bool api_dispatch;
    bool rendering;
@@ -1276,6 +1278,20 @@ hk_cs_merge_written_images(struct hk_cs *cs,
 }
 
 void hk_cs_init_graphics(struct hk_cmd_buffer *cmd, struct hk_cs *cs);
+
+static inline bool
+hk_cmd_sync_append_event(struct hk_cmd_buffer *cmd, struct hk_sync_event event)
+{
+   struct hk_sync_event *slot =
+      util_dynarray_grow(&cmd->sync_events, struct hk_sync_event, 1);
+   if (!slot) {
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+      return false;
+   }
+   *slot = event;
+   return true;
+}
+
 void hk_cmd_sync_work(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                       unsigned stages);
 bool hk_cmd_sync_before_gfx(struct hk_cmd_buffer *cmd, struct hk_cs *cs);
@@ -1435,8 +1451,19 @@ hk_cmd_buffer_get_cs_general(struct hk_cmd_buffer *cmd, struct hk_cs **ptr,
          .feedback_decompression = false,
       };
 
-      util_dynarray_append(&cmd->sync_remap, cs->sync_id);
-      util_dynarray_append(&cmd->sync_first_event, (uint32_t)HK_SYNC_NONE);
+      uint32_t *remap_slot = util_dynarray_grow(&cmd->sync_remap, uint32_t, 1);
+      uint32_t *first_slot =
+         remap_slot ? util_dynarray_grow(&cmd->sync_first_event, uint32_t, 1)
+                    : NULL;
+      if (!first_slot) {
+         if (remap_slot)
+            (void)util_dynarray_pop(&cmd->sync_remap, uint32_t);
+         free(cs);
+         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+         return NULL;
+      }
+      *remap_slot = cs->sync_id;
+      *first_slot = (uint32_t)HK_SYNC_NONE;
 
       list_inithead(&cs->node);
 
@@ -1576,7 +1603,7 @@ hk_cmd_buffer_end_compute_internal(struct hk_cmd_buffer *cmd,
                .src = HK_SYNC_GRAPHICS,
                .dst = stages,
             };
-            util_dynarray_append(&cmd->sync_events, dep);
+            (void)hk_cmd_sync_append_event(cmd, dep);
          }
          hk_cmd_sync_work(cmd, cs, stages);
       }
@@ -1740,7 +1767,7 @@ hk_cmd_buffer_end_graphics(struct hk_cmd_buffer *cmd)
                                    true),
          .dst = trailing_dst,
       };
-      util_dynarray_append(&cmd->sync_events, event);
+      (void)hk_cmd_sync_append_event(cmd, event);
    }
 
    if (mid_pass_split) {

@@ -602,3 +602,45 @@ TEST_F(Sync, InRenderAllCommandsTimestampWaitsOnPrivateQueryFlush)
    ASSERT_TRUE(resolve());
    expect(s2_ts, 0, 0);
 }
+
+TEST_F(Sync, CrossCmdBufHostAvailabilityBarrierWaitsOnPriorRender)
+{
+   /* Same-submit two-CB case: CB1 renders (VDM #1), CB2 records a
+    * graphics-write -> HOST_READ barrier with no local VDM stream and emits
+    * the synthetic ALL_COMMANDS -> COMPUTE_SHADER barrier + CDM availability
+    * write. CB2's CDM stream must wait on CB1's VDM #1. */
+   unsigned cb1_vdm = stream(HK_SYNC_RENDER);
+   work(cb1_vdm, HK_SYNC_GRAPHICS);
+   ASSERT_TRUE(resolve());
+
+   streams.clear(), remap.clear(), events.clear(), next[0] = 1, next[1] = 0;
+   vk_barrier(VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+              VK_PIPELINE_STAGE_2_HOST_BIT);
+   vk_barrier(VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+              VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
+   unsigned cb2_cdm = stream(HK_SYNC_CDM);
+   work(cb2_cdm, HK_SYNC_ALL);
+   ASSERT_TRUE(resolve());
+   expect(cb2_cdm, 1, HK_SYNC_NONE);
+
+   /* Cross-submit two-CB case: Submit 1 ends with VDM #1; Submit 2 has only
+    * the barrier-only CB2 availability CDM stream, which must wait on prior
+    * submit's VDM (index 0). */
+   hk_sync_init(&state);
+   streams.clear(), remap.clear(), events.clear(), next[0] = next[1] = 0;
+   unsigned s1_vdm = stream(HK_SYNC_RENDER);
+   work(s1_vdm, HK_SYNC_GRAPHICS);
+   ASSERT_TRUE(resolve());
+   hk_sync_next_submit_waited(&state, /*vdm_waited_cdm=*/HK_SYNC_NONE,
+                              /*cdm_waited_vdm=*/HK_SYNC_NONE, /*nr_cdm=*/0);
+
+   streams.clear(), remap.clear(), events.clear(), next[0] = next[1] = 0;
+   vk_barrier(VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+              VK_PIPELINE_STAGE_2_HOST_BIT);
+   vk_barrier(VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+              VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
+   unsigned s2_cdm = stream(HK_SYNC_CDM);
+   work(s2_cdm, HK_SYNC_ALL);
+   ASSERT_TRUE(resolve());
+   expect(s2_cdm, 0, HK_SYNC_NONE);
+}

@@ -17,6 +17,7 @@
 #include "gravity/libcl/libagx_dgc.h"
 #include "hk_buffer.h"
 #include "hk_buffer_view.h"
+#include "hk_cmd_buffer.h"
 #include "hk_descriptor_set.h"
 #include "hk_entrypoints.h"
 #include "hk_image.h"
@@ -26,6 +27,7 @@
 #include "util/u_math.h"
 #include "vk_alloc.h"
 #include "vk_format.h"
+#include "vk_instance.h"
 #include "vk_ycbcr_conversion.h"
 
 #define CHECK(c)                                                               \
@@ -35,6 +37,23 @@
          abort();                                                              \
       }                                                                        \
    } while (0)
+
+static unsigned g_fail_bo_alloc_calls;
+
+static struct agx_bo *
+fail_bo_alloc(struct agx_device *dev, size_t size, size_t align,
+              enum agx_bo_flags flags, enum agx_va_flags va_flags,
+              uint64_t fixed_va)
+{
+   (void)dev;
+   (void)size;
+   (void)align;
+   (void)flags;
+   (void)va_flags;
+   (void)fixed_va;
+   g_fail_bo_alloc_calls++;
+   return NULL;
+}
 
 /* FNV-1a 64-bit hash + per-record verification so any 1-bit drift pinpoints
  * the exact test case and byte offset. */
@@ -1018,6 +1037,136 @@ main(int argc, char **argv)
                                &lin_arr_view) != VK_SUCCESS);
       CHECK(lin_arr_view == VK_NULL_HANDLE);
       vk_image_finish(&lin_arr_img.vk);
+
+      /* Verify graphics/transfer-to-HOST_READ barrier tracking across Apple9
+       * chips without touching ordinary present, read-only, or compute-only
+       * dependencies. */
+      const struct {
+         VkPipelineStageFlags2 src, dst;
+         VkAccessFlags2 writes, reads;
+         bool flush;
+      } host_cases[] = {
+         {VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_PIPELINE_STAGE_2_HOST_BIT,
+          VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, VK_ACCESS_2_HOST_READ_BIT, true},
+         {VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_2_HOST_BIT,
+          VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_2_HOST_READ_BIT, true},
+         {VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_2_HOST_BIT,
+          VK_ACCESS_2_MEMORY_WRITE_BIT, VK_ACCESS_2_MEMORY_READ_BIT, true},
+         {VK_PIPELINE_STAGE_2_BLIT_BIT, VK_PIPELINE_STAGE_2_HOST_BIT,
+          VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_ACCESS_2_HOST_READ_BIT, true},
+         {VK_PIPELINE_STAGE_2_HOST_BIT, VK_PIPELINE_STAGE_2_HOST_BIT,
+          VK_ACCESS_2_HOST_WRITE_BIT, VK_ACCESS_2_HOST_READ_BIT, false},
+         {VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_2_HOST_BIT,
+          VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, VK_ACCESS_2_HOST_READ_BIT, false},
+         {VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_PIPELINE_STAGE_2_HOST_BIT,
+          VK_ACCESS_2_SHADER_STORAGE_READ_BIT, VK_ACCESS_2_HOST_READ_BIT, false},
+         {VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+          VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+          VK_ACCESS_2_SHADER_SAMPLED_READ_BIT, false},
+         {VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_PIPELINE_STAGE_2_HOST_BIT,
+          VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, VK_ACCESS_2_HOST_WRITE_BIT, false},
+         {VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_PIPELINE_STAGE_2_HOST_BIT,
+          VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, 0, false},
+      };
+      const enum agx_chip host_chips[] = {
+         AGX_CHIP_G16G, AGX_CHIP_G16C, AGX_CHIP_G17P,
+      };
+      const enum agx_chip saved_chip = dev->dev.chip;
+      for (unsigned c = 0; c < ARRAY_SIZE(host_chips); ++c) {
+         dev->dev.chip = host_chips[c];
+         struct hk_cmd_buffer *hcmd = calloc(1, sizeof(*hcmd));
+         CHECK(hcmd);
+         hcmd->vk.base.device = &dev->vk;
+         hcmd->sync_events = UTIL_DYNARRAY_INIT;
+         for (unsigned i = 0; i < ARRAY_SIZE(host_cases); ++i) {
+            hcmd->render_host_flush_required = false;
+            hk_cmd_sync_barrier(hcmd, host_cases[i].src, host_cases[i].dst,
+                                host_cases[i].writes, host_cases[i].reads);
+            CHECK(hcmd->render_host_flush_required == host_cases[i].flush);
+         }
+         util_dynarray_fini(&hcmd->sync_events);
+         util_dynarray_fini(&hcmd->sync_remap);
+         util_dynarray_fini(&hcmd->sync_first_event);
+         free(hcmd);
+      }
+
+      /* Verify a barrier-only CB (no local VDM stream) still enters
+       * hk_make_render_writes_available() on EndCommandBuffer (covering
+       * graphics/transfer writes from earlier CBs in submission order) and
+       * handles marker BO allocation OOM cleanly, while a non-HOST_READ
+       * barrier-only CB performs no marker allocation. */
+      dev->dev.chip = AGX_CHIP_G16G;
+      struct vk_instance hinst = {0};
+      hinst.base.type = VK_OBJECT_TYPE_INSTANCE;
+      hinst.base.client_visible = true;
+      list_inithead(&hinst.debug_utils.callbacks);
+      mtx_init(&hinst.debug_utils.callbacks_mutex, mtx_plain);
+      list_inithead(&hinst.debug_report.callbacks);
+      mtx_init(&hinst.debug_report.callbacks_mutex, mtx_plain);
+      pdev.vk.instance = &hinst;
+      simple_mtx_init(&dev->cmd_bos.lock, mtx_plain);
+      pthread_mutex_init(&dev->dev.bo_cache.lock, NULL);
+      list_inithead(&dev->dev.bo_cache.lru);
+      list_inithead(&dev->dev.bo_cache.retired);
+      for (unsigned b = 0; b < ARRAY_SIZE(dev->dev.bo_cache.buckets); ++b)
+         list_inithead(&dev->dev.bo_cache.buckets[b]);
+      dev->dev.ops.bo_alloc = fail_bo_alloc;
+      struct hk_cmd_pool hpool = {0};
+      hpool.vk.base.type = VK_OBJECT_TYPE_COMMAND_POOL;
+      hpool.vk.base.device = &dev->vk;
+      hpool.vk.alloc = dev->vk.alloc;
+
+      for (unsigned mode = 0; mode < 3; ++mode) {
+         struct hk_cmd_buffer *hcmd = calloc(1, sizeof(*hcmd));
+         CHECK(hcmd);
+         hcmd->vk.base.type = VK_OBJECT_TYPE_COMMAND_BUFFER;
+         hcmd->vk.base.device = &dev->vk;
+         hcmd->vk.pool = &hpool.vk;
+         hcmd->vk.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+         hcmd->vk.state = MESA_VK_COMMAND_BUFFER_STATE_RECORDING;
+         list_inithead(&hcmd->control_streams);
+         hcmd->sync_events = UTIL_DYNARRAY_INIT;
+         if (mode == 0 || mode == 2) {
+            hk_cmd_sync_barrier(hcmd, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+                                VK_PIPELINE_STAGE_2_HOST_BIT,
+                                VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                                VK_ACCESS_2_HOST_READ_BIT);
+         } else {
+            hk_cmd_sync_barrier(hcmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                                VK_PIPELINE_STAGE_2_HOST_BIT,
+                                VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                                VK_ACCESS_2_HOST_READ_BIT);
+         }
+         if (mode == 2) {
+            /* Force sync_events capacity reservation failure to verify OOM
+             * returns VK_ERROR_OUT_OF_HOST_MEMORY cleanly without allocating
+             * a marker BO or dereferencing NULL. */
+            hcmd->sync_events.size = UINT_MAX - sizeof(struct hk_sync_event) + 1;
+            hcmd->sync_events.capacity = hcmd->sync_events.size;
+         }
+         g_fail_bo_alloc_calls = 0;
+         VkResult end_res = hk_EndCommandBuffer(hk_cmd_buffer_to_handle(hcmd));
+         if (mode == 0) {
+            CHECK(g_fail_bo_alloc_calls >= 1);
+            CHECK(end_res != VK_SUCCESS);
+         } else if (mode == 1) {
+            CHECK(g_fail_bo_alloc_calls == 0);
+            CHECK(end_res == VK_SUCCESS);
+         } else {
+            CHECK(g_fail_bo_alloc_calls == 0);
+            CHECK(end_res == VK_ERROR_OUT_OF_HOST_MEMORY);
+         }
+         util_dynarray_fini(&hcmd->sync_events);
+         util_dynarray_fini(&hcmd->sync_remap);
+         util_dynarray_fini(&hcmd->sync_first_event);
+         free(hcmd);
+      }
+      pthread_mutex_destroy(&dev->dev.bo_cache.lock);
+      simple_mtx_destroy(&dev->cmd_bos.lock);
+      pdev.vk.instance = NULL;
+      mtx_destroy(&hinst.debug_report.callbacks_mutex);
+      mtx_destroy(&hinst.debug_utils.callbacks_mutex);
+      dev->dev.chip = saved_chip;
 
       printf("hk-apple9-descriptors: %u/%zu bit-exact golden checks + 48-bit VA + oversized stride pass\n",
              g_idx, ARRAY_SIZE(g_golden));

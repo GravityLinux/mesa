@@ -277,6 +277,7 @@ hk_reset_cmd_buffer(struct vk_command_buffer *vk_cmd_buffer,
    cmd->heap_min_B = 0;
    cmd->uses_mesh_heap = false;
    cmd->sync_fallback = false;
+   cmd->render_host_flush_required = false;
    cmd->sync_next_group = 0;
    cmd->sync_scope = 0;
    cmd->sync_render_stages = 0;
@@ -542,6 +543,54 @@ merge_control_streams(struct hk_cmd_buffer *cmd)
    }
 }
 
+DEBUG_GET_ONCE_BOOL_OPTION(hk_render_availability, "HK_RENDER_AVAILABILITY", true)
+
+static void
+hk_make_render_writes_available(struct hk_cmd_buffer *cmd)
+{
+   if (!cmd->render_host_flush_required ||
+       !debug_get_option_hk_render_availability())
+      return;
+
+   /* Render retirement can precede visibility of fragment/transfer stores to
+    * the host, including writes recorded in an earlier command buffer in
+    * submission order on the same queue. Use the existing query-availability
+    * sequence: a full CDM cache flush followed by a real private write. A
+    * cache-only stream has no normal compute-completion timestamp. Keep the
+    * private write ordered after all preceding work, without changing earlier
+    * stream dependencies.
+    */
+   /* Reserve sync-array capacity upfront (synthetic barrier + marker work
+    * event + new CDM stream registration) so host OOM sets the command-buffer
+    * error cleanly before mutating control streams.
+    */
+   if (cmd->sync_events.size > UINT_MAX - 2 * sizeof(struct hk_sync_event) ||
+       cmd->sync_remap.size > UINT_MAX - sizeof(uint32_t) ||
+       cmd->sync_first_event.size > UINT_MAX - sizeof(uint32_t) ||
+       !util_dynarray_ensure_cap(&cmd->sync_events,
+                                 cmd->sync_events.size +
+                                    2 * sizeof(struct hk_sync_event)) ||
+       !util_dynarray_ensure_cap(&cmd->sync_remap,
+                                 cmd->sync_remap.size + sizeof(uint32_t)) ||
+       !util_dynarray_ensure_cap(&cmd->sync_first_event,
+                                 cmd->sync_first_event.size + sizeof(uint32_t))) {
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+      return;
+   }
+
+   struct agx_ptr marker = hk_pool_alloc(cmd, 4, 4);
+   if (!marker.gpu)
+      return;
+
+   hk_cmd_sync_barrier(cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                       VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                       VK_ACCESS_2_MEMORY_WRITE_BIT,
+                       VK_ACCESS_2_SHADER_WRITE_BIT);
+   if (vk_command_buffer_has_error(&cmd->vk))
+      return;
+   hk_queue_write(cmd, marker.gpu, 0, false, true);
+}
+
 VKAPI_ATTR VkResult VKAPI_CALL
 hk_EndCommandBuffer(VkCommandBuffer commandBuffer)
 {
@@ -564,6 +613,9 @@ hk_EndCommandBuffer(VkCommandBuffer commandBuffer)
 
    perf_debug(cmd, "End command buffer");
    hk_flush_query_writes(cmd);
+   if (vk_command_buffer_has_error(&cmd->vk))
+      return vk_command_buffer_end(&cmd->vk);
+   hk_make_render_writes_available(cmd);
    hk_cs_end_hint(cmd, HK_CS_END_CMDBUF);
    hk_cmd_buffer_end_compute(cmd);
    hk_cs_end_hint(cmd, HK_CS_END_CMDBUF);
@@ -597,12 +649,17 @@ hk_cmd_sync_work(struct hk_cmd_buffer *cmd, struct hk_cs *cs, unsigned stages)
        * by changes to state that is immutable within a hardware render. Only
        * the fragment stage loads attachments.
        */
-      struct hk_sync_event event = {
+      struct hk_sync_event *cont =
+         util_dynarray_grow(&cmd->sync_events, struct hk_sync_event, 1);
+      if (!cont) {
+         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+         return;
+      }
+      *cont = (struct hk_sync_event){
          .stream = HK_SYNC_NONE,
          .src = cmd->sync_render_stages,
          .dst = (stages & HK_SYNC_FRAGMENT) ? HK_SYNC_FRAGMENT : stages,
       };
-      util_dynarray_append(&cmd->sync_events, event);
       cmd->sync_render_continuation = false;
    }
    cs->sync_stages |= stages;
@@ -617,11 +674,16 @@ hk_cmd_sync_work(struct hk_cmd_buffer *cmd, struct hk_cs *cs, unsigned stages)
          return;
    }
 
-   struct hk_sync_event event = {.stream = cs->sync_id, .dst = stages};
-   hk_sync_index_event(cmd->sync_first_event.data, cs->sync_id,
-                       util_dynarray_num_elements(&cmd->sync_events,
-                                                   struct hk_sync_event));
-   util_dynarray_append(&cmd->sync_events, event);
+   unsigned event_idx =
+      util_dynarray_num_elements(&cmd->sync_events, struct hk_sync_event);
+   struct hk_sync_event *slot =
+      util_dynarray_grow(&cmd->sync_events, struct hk_sync_event, 1);
+   if (!slot) {
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+      return;
+   }
+   hk_sync_index_event(cmd->sync_first_event.data, cs->sync_id, event_idx);
+   *slot = (struct hk_sync_event){.stream = cs->sync_id, .dst = stages};
 }
 
 /* A pre-graphics stream executes before every draw in its render, even when
@@ -931,6 +993,17 @@ hk_cmd_sync_barrier_group(struct hk_cmd_buffer *cmd,
                           VkAccessFlags2 src_access, VkAccessFlags2 dst_access,
                           uint32_t group)
 {
+   /* Fences order completion, but a HOST_READ memory dependency must also
+    * make render stores visible to the CPU. Ending VDM alone does not flush
+    * those stores on Apple9. Coalesce that availability work at command end;
+    * ordinary render/present command buffers need no extra dispatch.
+    */
+   if ((dst & VK_PIPELINE_STAGE_2_HOST_BIT) &&
+       (vk_filter_dst_access_flags2(dst, dst_access) & VK_ACCESS_2_HOST_READ_BIT) &&
+       (hk_sync_stage_mask(src, true) & (HK_SYNC_GRAPHICS | HK_SYNC_TRANSFER)) &&
+       (vk_filter_src_access_flags2(src, src_access) & ~VK_ACCESS_2_HOST_WRITE_BIT))
+      cmd->render_host_flush_required = true;
+
    /* No synchronization may come between a suspended render pass and the
     * one resuming it; if any does, end the render as before. */
    if (cmd->merge_cs && cmd->merge_suspended)
@@ -996,7 +1069,10 @@ hk_cmd_sync_barrier_group(struct hk_cmd_buffer *cmd,
          unsigned count =
             util_dynarray_num_elements(&cmd->sync_events, struct hk_sync_event);
          assert(cmd->merge_event < count);
-         util_dynarray_append(&cmd->sync_events, event);
+         if (!util_dynarray_grow(&cmd->sync_events, struct hk_sync_event, 1)) {
+            vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+            return;
+         }
          struct hk_sync_event *events = cmd->sync_events.data;
          memmove(&events[cmd->merge_event + 1], &events[cmd->merge_event],
                  (count - cmd->merge_event) * sizeof(*events));
@@ -1090,13 +1166,18 @@ hk_cmd_sync_barrier_group(struct hk_cmd_buffer *cmd,
       hk_cmd_buffer_end_graphics(cmd);
    }
 
-   struct hk_sync_event event = {
+   struct hk_sync_event *slot =
+      util_dynarray_grow(&cmd->sync_events, struct hk_sync_event, 1);
+   if (!slot) {
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+      return;
+   }
+   *slot = (struct hk_sync_event){
       .stream = HK_SYNC_NONE,
       .src = src_stages,
       .dst = dst_stages,
       .barrier_group = group,
    };
-   util_dynarray_append(&cmd->sync_events, event);
 }
 
 void
@@ -1137,7 +1218,7 @@ hk_cmd_sync_internal_barrier(struct hk_cmd_buffer *cmd,
       .dst = dst_stages,
       .barrier_group = 0,
    };
-   util_dynarray_append(&cmd->sync_events, event);
+   (void)hk_cmd_sync_append_event(cmd, event);
 }
 
 /* Nothing between the empty pass and its successor has accessed memory. If
