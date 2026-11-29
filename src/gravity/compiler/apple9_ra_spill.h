@@ -184,6 +184,9 @@ bool apple9_ra_spill_coalesce_color_ex(
 bool apple9_ra_vir_grow_values(struct agx_apple9_vir_program *program,
                                struct apple9_ra_spill_state *state,
                                unsigned extra_count, uint32_t *base_out);
+BITSET_WORD *apple9_ra_build_direct_lanes(
+   const struct agx_apple9_vir_program *program, const BITSET_WORD *is_pub,
+   void *memctx, unsigned n);
 
 #ifdef __cplusplus
 }
