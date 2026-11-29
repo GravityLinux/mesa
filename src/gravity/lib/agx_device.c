@@ -490,9 +490,10 @@ agx_open_device(void *memctx, struct agx_device *dev)
          return false;
       }
 
-      bool is_asahi = !strcmp(version->name, "asahi");
+      bool is_supported = !strcmp(version->name, "asahi") ||
+                          !strcmp(version->name, "gravity");
       drmFreeVersion(version);
-      if (!is_asahi)
+      if (!is_supported)
          return false;
 
       dev->ops = agx_device_drm_ops;

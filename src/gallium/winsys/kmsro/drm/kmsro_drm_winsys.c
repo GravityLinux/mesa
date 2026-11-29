@@ -104,6 +104,13 @@ struct pipe_screen *kmsro_drm_screen_create(int kms_fd,
             screen = asahi_drm_screen_create_renderonly(ro->gpu_fd, ro, config);
          }
 #endif
+      } else if (strcmp(render_dev_name, "gravity") == 0) {
+         /* Gravity (Apple9 / G16+) has no native Gallium driver and pairs
+          * with Apple DCP via the Zink renderonly path below.
+          */
+#if !defined(GALLIUM_ZINK)
+         ro->destroy(ro);
+#endif
       }
       else if (strcmp(render_dev_name, "etnaviv") == 0) {
 #if defined(GALLIUM_ETNAVIV)

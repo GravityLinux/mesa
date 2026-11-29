@@ -150,8 +150,9 @@ pipe_loader_drm_probe_fd_nodup(struct pipe_loader_device **dev, int fd, bool zin
       ddev->base.driver_name = strdup("radeonsi");
    }
 
-   /* powervr has no Gallium driver and relies on Zink */
-   if (strcmp(ddev->base.driver_name, "powervr") == 0) {
+   /* powervr and gravity have no native Gallium driver and rely on Zink */
+   if (strcmp(ddev->base.driver_name, "powervr") == 0 ||
+       strcmp(ddev->base.driver_name, "gravity") == 0) {
       FREE(ddev->base.driver_name);
       ddev->base.driver_name = strdup("zink");
    }
@@ -370,6 +371,9 @@ pipe_loader_get_compatible_render_capable_device_fds(int kms_only_fd, unsigned i
    const char * const drivers[] = {
 #if defined(GALLIUM_ASAHI) || defined(GALLIUM_ZINK)
       "asahi",
+#endif
+#if defined(GALLIUM_ZINK)
+      "gravity",
 #endif
 #if defined GALLIUM_ETNAVIV
       "etnaviv",

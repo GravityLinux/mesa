@@ -209,7 +209,7 @@ nouveau_zink_predicate(int fd, const char *driver)
 #endif
 }
 
-/* Choose Zink or native Asahi Gallium for the asahi kernel driver. */
+/* Choose Zink or native Asahi Gallium for the asahi/gravity kernel drivers. */
 static bool
 asahi_use_zink(int fd)
 {
@@ -882,7 +882,9 @@ loader_get_driver_for_fd(int fd)
    driver = loader_get_pci_driver(fd);
    if (!driver) {
       driver = loader_get_kernel_driver_name(fd);
-      if (driver && strcmp(driver, "asahi") == 0 && asahi_use_zink(fd)) {
+      if (driver &&
+          (strcmp(driver, "asahi") == 0 || strcmp(driver, "gravity") == 0) &&
+          asahi_use_zink(fd)) {
          free(driver);
          driver = strdup("zink");
       }

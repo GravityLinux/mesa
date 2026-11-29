@@ -1449,11 +1449,12 @@ hk_create_drm_physical_device(struct vk_instance *_instance,
       goto fail_fd;
    }
 
-   bool is_asahi = (strcmp(version->name, "asahi") == 0);
-   is_asahi |= strcmp(version->name, "virtio_gpu") == 0;
+   bool is_supported = (strcmp(version->name, "asahi") == 0) ||
+                       (strcmp(version->name, "gravity") == 0) ||
+                       (strcmp(version->name, "virtio_gpu") == 0);
    drmFreeVersion(version);
 
-   if (!is_asahi) {
+   if (!is_supported) {
       /* Fail silently */
       result = VK_ERROR_INCOMPATIBLE_DRIVER;
       goto fail_fd;
