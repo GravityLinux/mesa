@@ -92,6 +92,7 @@ if with_tests
         'test/test-apple9-opt.cpp',
         'test/test-apple9-ra-pcopy.cpp',
         'test/test-apple9-ra.cpp',
+        'test/test-apple10.cpp',
       ),
       c_args : [c_msvc_compat_args, no_override_init_args, '-DAPPLE9_RA_VALIDATE=1'],
       cpp_args : ['-DAPPLE9_RA_VALIDATE=1'],

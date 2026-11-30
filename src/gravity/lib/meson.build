@@ -110,4 +110,20 @@ if with_tests
     suite : ['gravity'],
     protocol : 'gtest',
   )
+
+  test(
+    'gravity_libcl_apple10',
+    executable(
+      'gravity_libcl_apple10_test',
+      files('tests/test-libagx-apple10.cpp',
+            'tests/libagx-apple9-programs.c'),
+      c_args : [c_msvc_compat_args, no_override_init_args],
+      gnu_symbol_visibility : 'hidden',
+      include_directories : [inc_gravity],
+      dependencies: [idep_gtest, idep_nir, idep_mesautil, idep_gravity_cl_shaders_h],
+      link_with : [libgravity_lib, libgravity_compiler],
+    ),
+    suite : ['gravity'],
+    protocol : 'gtest',
+  )
 endif
