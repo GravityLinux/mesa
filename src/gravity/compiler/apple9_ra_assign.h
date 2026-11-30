@@ -19,18 +19,30 @@ extern "C" {
 #endif
 
 /*
- * Configuration options for the native Apple9 SSA register allocator
+ * Configuration options for the native Apple9/Apple10 SSA register allocator
  * operating directly on struct agx_apple9_vir_program in 32-bit GPR units
- * (0..95) + RA_MEM spill frame words (0..8191 = 32 KiB max).
+ * (Apple9: 0..95; Apple10: 0..125; G17G setup: 0..27) + RA_MEM spill frame
+ * words (0..8191 = 32 KiB max).
  */
 struct apple9_ra_assign_options {
-   /* Maximum 32-bit GPR budget (0 defaults to AGX_APPLE9_GPR_COUNT = 96). */
+   /* Target GPU architecture (AGX_ARCH_APPLE9 default). */
+   enum agx_arch arch;
+
+   /* Maximum 32-bit GPR budget (0 defaults to agx_arch_gpr_count(arch)). */
    unsigned max_gprs;
 
-   /* Permanently reserved 32-bit GPRs (0, or 1 for r0 copy bridge).
-    * When spilling occurs, up to APPLE9_RA_SPILL_RESERVED_GPRS (3: r0..r2,
-    * shrinking to 2: r0..r1 when frame_words < 2048) are reserved automatically. */
+   /* Permanently reserved 32-bit RA scratch GPRs (placed immediately above
+    * reserved_low_gprs, used as copy bridge / swap / spill index temps).
+    * When spilling occurs, up to APPLE9_RA_SPILL_RESERVED_GPRS (3, shrinking
+    * to 2 when frame_words < arch compact fill threshold) are reserved. */
    unsigned reserved_gprs;
+
+   /* Hardware-reserved low GPR prefix (e.g. 4 for G17G setup r0..r3) that the
+    * allocator and parallel-copy lowerer must leave completely untouched. */
+   unsigned reserved_low_gprs;
+
+   /* Reject spilling (e.g. G17G setup programs with no scratch frame). */
+   bool no_spill;
 
    /* Enable tier-aware latency-hiding scheduling in
     * apple9_ra_pressure_schedule_opts(). */
@@ -48,8 +60,8 @@ struct apple9_ra_assign_options {
    bool force_spill;
 
    /* Extra free GPR headroom reserved in the spiller below max_gprs (0 by
-    * default). Used when extreme 96-GPR spilling shaders need temporary
-    * registers for post-spill tuple re-collection or constrained eviction. */
+    * default). Used when extreme spilling shaders need temporary registers
+    * for post-spill tuple re-collection or constrained eviction. */
    unsigned spill_headroom;
 };
 
@@ -61,9 +73,9 @@ struct apple9_ra_assign_result {
    struct apple9_ra_validate_error validate_err;
 
    /* Allocation summary metrics. */
-   unsigned max_phys_gpr;        /* Highest 32-bit GPR assigned (0..95) */
+   unsigned max_phys_gpr;        /* Highest 32-bit GPR assigned */
    unsigned peak_live_gprs;      /* Peak live 32-bit GPR count */
-   unsigned reserved_gprs;       /* Reserved GPR count used (0, 2, or 5) */
+   unsigned reserved_gprs;       /* Reserved GPR count used (incl. low prefix) */
    unsigned spill_slots;         /* 32-bit spill word count (excl. atomic base) */
    unsigned scratch_size;        /* Total per-invocation scratch bytes (16B aligned) */
    unsigned num_copies_emitted;  /* Physical GPR moves + swaps emitted */
@@ -76,7 +88,17 @@ static inline struct apple9_ra_assign_options
 apple9_ra_assign_default_options(void)
 {
    return (struct apple9_ra_assign_options){
-      .max_gprs = AGX_APPLE9_GPR_COUNT,
+      .arch = AGX_ARCH_APPLE9,
+      .max_gprs = 0,
+   };
+}
+
+static inline struct apple9_ra_assign_options
+apple9_ra_assign_default_options_for_arch(enum agx_arch arch)
+{
+   return (struct apple9_ra_assign_options){
+      .arch = arch,
+      .max_gprs = agx_arch_gpr_count(arch),
    };
 }
 
@@ -118,6 +140,11 @@ bool agx_apple9_legalize_waits(struct agx_apple9_vir_program *program,
 void apple9_ra_assign_rcache_with_dist(struct agx_apple9_vir_program *program,
                                        uint32_t max_dist);
 void apple9_ra_assign_rcache(struct agx_apple9_vir_program *program);
+
+/* Post-RA Apple10 MMA16 chain pass (defined in apple9_ra_scoreboard.c): sets
+ * u.mma16.chain = true on accumulating VIR_MMA16 instructions followed in the
+ * same block by another VIR_MMA16 accumulating into the same D register. */
+void apple10_mark_mma16_chains(struct agx_apple9_vir_program *program);
 
 #ifdef __cplusplus
 }

@@ -13,12 +13,13 @@
 #include "util/u_worklist.h"
 
 static struct agx_apple9_vir_instr
-apple9_make_wait(unsigned active)
+apple9_make_wait(unsigned active, bool register_only)
 {
    return (struct agx_apple9_vir_instr){
       .op = AGX_APPLE9_VIR_WAIT,
       .dst = a9_dst_none(),
       .immediate = active,
+      .wait_register_only = register_only ? 1u : 0u,
       .producer_scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_NONE,
       .wait_mask = 0,
    };
@@ -170,6 +171,44 @@ a9_producer_matches_src(const struct agx_apple9_vir_instr *prod,
                             agx_apple9_src_pub_width(ins, s));
 }
 
+/* Whether every pending producer in `p` is a plain device/shared/private load
+ * (never a texture, atomic, store, spill fill, publication, or unknown join).
+ * On Apple10 (G17G), standalone waits covering only such loads use the fast
+ * register-only form (0x07) unless guarding a barrier/fence. */
+static bool
+apple9_pending_register_loads(const struct apple9_pending *p)
+{
+   if (p->unknown || p->count == 0)
+      return false;
+   for (unsigned i = 0; i < p->count; ++i) {
+      const struct agx_apple9_vir_instr *prod = p->producer[i];
+      if (prod->spill_access)
+         return false;
+      if (prod->op != AGX_APPLE9_VIR_DEVICE_LOAD &&
+          prod->op != AGX_APPLE9_VIR_SHARED_LOAD &&
+          prod->op != AGX_APPLE9_VIR_PRIVATE_LOAD)
+         return false;
+   }
+   return true;
+}
+
+static bool
+apple9_mask_register_only(enum agx_arch arch,
+                          const struct apple9_completion *state,
+                          unsigned mask, bool before_barrier)
+{
+   if (arch != AGX_ARCH_APPLE10 || before_barrier)
+      return false;
+   bool any = false, reg_only = true;
+   u_foreach_bit(bit, mask & BITFIELD_MASK(6)) {
+      if (apple9_pending_active(&state->pending[bit + 1])) {
+         any = true;
+         reg_only &= apple9_pending_register_loads(&state->pending[bit + 1]);
+      }
+   }
+   return any && reg_only;
+}
+
 /* Wait for every slot in the mask with one standalone WAIT. Its operand is
  * the slot mask itself; it reads and writes no register. */
 static bool
@@ -177,7 +216,7 @@ apple9_retire(struct agx_apple9_vir_program *program,
               struct agx_apple9_block *block,
               struct agx_apple9_vir_instr *before,
               struct apple9_completion *state, unsigned mask,
-              unsigned *emitted_count,
+              bool before_barrier, unsigned *emitted_count,
               struct agx_apple9_vir_instr **last_emitted)
 {
    struct apple9_pending *pending = state->pending;
@@ -188,7 +227,9 @@ apple9_retire(struct agx_apple9_vir_program *program,
    }
    if (!active)
       return true;
-   struct agx_apple9_vir_instr wait = apple9_make_wait(active);
+   bool reg_only =
+      apple9_mask_register_only(program->arch, state, active, before_barrier);
+   struct agx_apple9_vir_instr wait = apple9_make_wait(active, reg_only);
    struct agx_apple9_vir_instr *inserted =
       before ? agx_apple9_vir_insert_before(program, before, &wait)
              : agx_apple9_vir_append_to_block(program, block, &wait);
@@ -323,9 +364,11 @@ apple9_is_image_write_fence(const struct agx_apple9_vir_instr *ins)
 }
 
 /* Producer classes a completion barrier leaves pending. Loop control and
- * drained block ends wait for everything, as do unspecialized fences. */
+ * drained block ends wait for everything, as do unspecialized fences. On
+ * Apple10 (G17G), DEVICE_FENCE drains all pending producers unconditionally. */
 static unsigned
-apple9_completion_exempt(const struct agx_apple9_vir_instr *ins)
+apple9_completion_exempt(enum agx_arch arch,
+                         const struct agx_apple9_vir_instr *ins)
 {
    if (agx_apple9_vir_after_logical_end(ins) || agx_apple9_vir_is_pseudo(ins))
       return 0;
@@ -336,14 +379,17 @@ apple9_completion_exempt(const struct agx_apple9_vir_instr *ins)
        * the rendezvous. */
       return 0;
    }
-   if (apple9_is_image_write_fence(ins)) {
-      /* FENCE_IMAGE_WRITE waits on IMAGE_STORE slots via its own 6-bit
-       * wait_mask without a standalone WAIT; unrelated memory and publications
-       * stay pending while texture reads drain. */
-      return AGX_APPLE9_COMPLETION_MEMORY | AGX_APPLE9_COMPLETION_PUBLICATION |
-             AGX_APPLE9_COMPLETION_IMAGE_STORE;
-   }
    if (ins->op == AGX_APPLE9_VIR_DEVICE_FENCE) {
+      if (arch == AGX_ARCH_APPLE10)
+         return 0;
+      if (apple9_is_image_write_fence(ins)) {
+         /* FENCE_IMAGE_WRITE waits on IMAGE_STORE slots via its own 6-bit
+          * wait_mask without a standalone WAIT; unrelated memory and
+          * publications stay pending while texture reads drain. */
+         return AGX_APPLE9_COMPLETION_MEMORY |
+                AGX_APPLE9_COMPLETION_PUBLICATION |
+                AGX_APPLE9_COMPLETION_IMAGE_STORE;
+      }
       switch (ins->immediate) {
       case AGX_APPLE9_FENCE_DEVICE:
          return AGX_APPLE9_COMPLETION_MEMORY;
@@ -596,7 +642,7 @@ apple9_is_acquire_fence(const struct agx_apple9_vir_instr *ins)
 /* The first instruction after `after` in the same block that needs the
  * producer's completion, by the same tests the scheduler applies, or NULL. */
 static const struct agx_apple9_vir_instr *
-apple9_first_need(const struct agx_apple9_vir_instr *after,
+apple9_first_need(enum agx_arch arch, const struct agx_apple9_vir_instr *after,
                   const struct agx_apple9_vir_instr *producer, bool drain,
                   const struct apple9_arms *arms, unsigned prod_arm)
 {
@@ -608,7 +654,7 @@ apple9_first_need(const struct agx_apple9_vir_instr *after,
           ins->op == AGX_APPLE9_VIR_DEVICE_ATOMIC_RESULT)
          continue;
       const bool barrier = apple9_completion_barrier(ins, drain);
-      const unsigned exempt = barrier ? apple9_completion_exempt(ins) : 0;
+      const unsigned exempt = barrier ? apple9_completion_exempt(arch, ins) : 0;
       if (apple9_producer_needs_wait(ins, producer, barrier, exempt, fenced,
                                      arms, prod_arm, arms->of[ins->index]))
          return ins;
@@ -722,6 +768,58 @@ apple9_join_slot(const struct apple9_completion *state,
    return best;
 }
 
+static bool
+apple10_instr_touches_gpr_range(const struct agx_apple9_vir_instr *ins,
+                                unsigned base, unsigned count)
+{
+   if (a9_dst_is_gpr(ins->dst) &&
+       a9_range_overlaps(A9_LOC_GPR, ins->dst.value, ins->dst.comps,
+                         A9_LOC_GPR, base, count))
+      return true;
+   for (unsigned s = 0; s < ins->nr_srcs; ++s) {
+      struct a9_src src = a9_src_at(ins, s);
+      if (a9_src_is_gpr(src) && src.value >= base && src.value < base + count)
+         return true;
+   }
+   return false;
+}
+
+void
+apple10_mark_mma16_chains(struct agx_apple9_vir_program *program)
+{
+   if (!program)
+      return;
+   agx_apple9_foreach_block(program, block) {
+      agx_apple9_foreach_instr_in_block(block, ins) {
+         if (ins->op != AGX_APPLE9_VIR_MMA16)
+            continue;
+         ins->u.mma16.chain = false;
+         if (!ins->u.mma16.accumulate || !a9_dst_is_gpr(ins->dst))
+            continue;
+         const unsigned d = ins->dst.value;
+         for (struct agx_apple9_vir_instr *next = agx_apple9_instr_next(ins);
+              next; next = agx_apple9_instr_next(next)) {
+            if (!apple10_instr_touches_gpr_range(next, d, 8u))
+               continue;
+            if (next->op == AGX_APPLE9_VIR_MMA16 && next->u.mma16.accumulate &&
+                a9_dst_is_gpr(next->dst) && next->dst.value == d) {
+               const unsigned ab_srcs = agx_apple10_mma16_a_words(next) +
+                                        agx_apple10_mma16_b_words(next);
+               bool ab_overlap = false;
+               for (unsigned s = 0; s < ab_srcs && s < next->nr_srcs; ++s) {
+                  struct a9_src src = a9_src_at(next, s);
+                  if (a9_src_is_gpr(src) && src.value >= d && src.value < d + 8u)
+                     ab_overlap = true;
+               }
+               if (!ab_overlap)
+                  ins->u.mma16.chain = true;
+            }
+            break;
+         }
+      }
+   }
+}
+
 bool
 agx_apple9_legalize_waits(struct agx_apple9_vir_program *program,
                           const char **reason)
@@ -737,12 +835,16 @@ agx_apple9_legalize_waits(struct agx_apple9_vir_program *program,
             struct agx_apple9_vir_instr *prev = agx_apple9_instr_prev(ins);
             if (prev && prev->op == AGX_APPLE9_VIR_WAIT) {
                prev->immediate |= ins->immediate;
+               prev->wait_register_only &= ins->wait_register_only;
                agx_apple9_vir_remove(program, ins);
             }
             continue;
          }
 
          const uint8_t mask = ins->wait_mask;
+         const bool reg_only =
+            (program->arch == AGX_ARCH_APPLE10) && ins->wait_register_only;
+         ins->wait_register_only = 0;
          if (!mask)
             continue;
          if (mask & ~BITFIELD_MASK(6)) {
@@ -762,8 +864,9 @@ agx_apple9_legalize_waits(struct agx_apple9_vir_program *program,
          struct agx_apple9_vir_instr *prev = agx_apple9_instr_prev(ins);
          if (prev && prev->op == AGX_APPLE9_VIR_WAIT) {
             prev->immediate |= mask;
+            prev->wait_register_only &= reg_only ? 1u : 0u;
          } else {
-            struct agx_apple9_vir_instr wait = apple9_make_wait(mask);
+            struct agx_apple9_vir_instr wait = apple9_make_wait(mask, reg_only);
             if (!agx_apple9_vir_insert_before(program, ins, &wait)) {
                if (reason)
                   *reason = "out of memory legalizing Apple9 instruction wait_mask";
@@ -867,8 +970,8 @@ agx_apple9_schedule_physical(struct agx_apple9_vir_program *program,
          if (pending[slot].unknown)
             unknown |= BITFIELD_BIT(slot - 1);
       }
-      if (!apple9_retire(program, block, ins, &state, unknown, &emitted_count,
-                         &last_emitted))
+      if (!apple9_retire(program, block, ins, &state, unknown, true,
+                         &emitted_count, &last_emitted))
          goto cleanup;
 
       struct agx_apple9_block *const *succ = &successors[4 * block->index];
@@ -905,9 +1008,12 @@ agx_apple9_schedule_physical(struct agx_apple9_vir_program *program,
          }
 
          ins->wait_mask = 0;
-         const bool is_img_fence = apple9_is_image_write_fence(ins);
+         ins->wait_register_only = 0;
+         const bool is_img_fence =
+            program->arch != AGX_ARCH_APPLE10 && apple9_is_image_write_fence(ins);
          const bool barrier = apple9_completion_barrier(ins, drain);
-         const unsigned exempt = barrier ? apple9_completion_exempt(ins) : 0;
+         const unsigned exempt =
+            barrier ? apple9_completion_exempt(program->arch, ins) : 0;
          uint8_t needed_mask = 0;
          for (unsigned slot = 1; slot <= 6; ++slot) {
             if (apple9_pending_needs_wait(ins, &pending[slot], barrier, exempt,
@@ -924,7 +1030,10 @@ agx_apple9_schedule_physical(struct agx_apple9_vir_program *program,
              !a9_instr_has_inline_srcs(ins) &&
              !ins->saturate && !a9_instr_has_src_mods(ins)) {
             if (needed_mask) {
-               struct agx_apple9_vir_instr wait = apple9_make_wait(needed_mask);
+               bool reg_only = apple9_mask_register_only(
+                  program->arch, &state, needed_mask, false);
+               struct agx_apple9_vir_instr wait =
+                  apple9_make_wait(needed_mask, reg_only);
                if (!agx_apple9_vir_copy_instr(ins, &wait))
                   goto cleanup;
                agx_apple9_invalidate_uses(program);
@@ -937,9 +1046,27 @@ agx_apple9_schedule_physical(struct agx_apple9_vir_program *program,
             continue;
          }
 
+         const bool before_barrier =
+            barrier || ins->op == AGX_APPLE9_VIR_DEVICE_FENCE ||
+            ins->op == AGX_APPLE9_VIR_WORKGROUP_BARRIER ||
+            ins->op == AGX_APPLE9_VIR_TILE_FENCE ||
+            ins->op == AGX_APPLE9_VIR_TILE_ACCESS ||
+            ins->op == AGX_APPLE9_VIR_HALT ||
+            ins->op == AGX_APPLE9_VIR_ABI_RETURN;
+
          if (needed_mask) {
-            ins->wait_mask = needed_mask;
-            apple9_complete(&state, needed_mask);
+            if (program->arch == AGX_ARCH_APPLE10 &&
+                ins->op == AGX_APPLE9_VIR_DEVICE_FENCE &&
+                !agx_apple9_vir_is_pseudo(ins)) {
+               if (!apple9_retire(program, block, ins, &state, needed_mask,
+                                  true, &emitted_count, &last_emitted))
+                  goto cleanup;
+            } else {
+               ins->wait_register_only = apple9_mask_register_only(
+                  program->arch, &state, needed_mask, before_barrier) ? 1u : 0u;
+               ins->wait_mask = needed_mask;
+               apple9_complete(&state, needed_mask);
+            }
          }
 
          /* FENCE_IMAGE_WRITE itself waits on its 6-bit wait_mask in hardware,
@@ -975,7 +1102,8 @@ agx_apple9_schedule_physical(struct agx_apple9_vir_program *program,
             const bool share = apple9_shares_slot(ins);
             const bool for_pub = a9_dst_is_pub(ins->dst);
             const struct agx_apple9_vir_instr *need =
-               share ? apple9_first_need(ins, ins, drain, &arms, arms.of[i])
+               share ? apple9_first_need(program->arch, ins, ins, drain, &arms,
+                                         arms.of[i])
                      : NULL;
             bool joined = false;
             if (share) {
@@ -1032,6 +1160,11 @@ agx_apple9_schedule_physical(struct agx_apple9_vir_program *program,
                unsigned conflicts =
                   apple9_conflicting_slots(&state, reservations);
                if (conflicts) {
+                  bool c_reg_only = apple9_mask_register_only(
+                     program->arch, &state, conflicts, before_barrier);
+                  ins->wait_register_only =
+                     ins->wait_mask ? (ins->wait_register_only & (c_reg_only ? 1u : 0u))
+                                    : (c_reg_only ? 1u : 0u);
                   ins->wait_mask |= (uint8_t)conflicts;
                   apple9_complete(&state, conflicts);
                }
@@ -1074,7 +1207,7 @@ agx_apple9_schedule_physical(struct agx_apple9_vir_program *program,
 
       if (drain) {
          if (!apple9_retire(program, block, NULL, &state, BITFIELD_MASK(6),
-                            &emitted_count, &last_emitted))
+                            false, &emitted_count, &last_emitted))
             goto cleanup;
       } else {
          for (unsigned i = 0; i < 4; ++i) {
@@ -1131,6 +1264,7 @@ agx_apple9_schedule_physical(struct agx_apple9_vir_program *program,
 
    if (!agx_apple9_legalize_waits(program, reason))
       goto cleanup;
+   apple10_mark_mma16_chains(program);
    program->dependencies_finalized = true;
    success = true;
 cleanup:

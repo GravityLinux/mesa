@@ -89,6 +89,7 @@ apple9_ra_schedule_resources(const struct agx_apple9_vir_instr *ins,
    case AGX_APPLE9_VIR_GET_SR:
    case AGX_APPLE9_VIR_DERIVATIVE:
    case AGX_APPLE9_VIR_MMA:
+   case AGX_APPLE9_VIR_MMA16:
    case AGX_APPLE9_VIR_SUBGROUP_REDUCE:
    case AGX_APPLE9_VIR_SUBGROUP_BALLOT:
    case AGX_APPLE9_VIR_SUBGROUP_SHUFFLE:
@@ -201,6 +202,8 @@ apple9_ra_dependency_delay(const struct agx_apple9_vir_instr *ins)
       return 24;
    case AGX_APPLE9_VIR_MMA:
       return 18;
+   case AGX_APPLE9_VIR_MMA16:
+      return 36;
    case AGX_APPLE9_VIR_IMUL_WIDE:
       return 7;
    case AGX_APPLE9_VIR_HRCP:
@@ -264,6 +267,8 @@ apple9_ra_source_width(const struct agx_apple9_vir_instr *ins, unsigned source)
       return 2;
    if (ins->op == AGX_APPLE9_VIR_MMA)
       return agx_apple9_mma_source_width(ins, source);
+   if (ins->op == AGX_APPLE9_VIR_MMA16)
+      return agx_apple10_mma16_source_width(ins, source);
    if (ins->op == AGX_APPLE9_VIR_IMAGE_STORE &&
        source == agx_apple9_image_store_pub_count(ins))
       return 2;
@@ -271,24 +276,75 @@ apple9_ra_source_width(const struct agx_apple9_vir_instr *ins, unsigned source)
 }
 
 struct apple9_ra_operand_group
-apple9_ra_source_group(const struct agx_apple9_vir_instr *ins, unsigned source)
+apple9_ra_source_group_arch(enum agx_arch arch,
+                            const struct agx_apple9_vir_instr *ins,
+                            unsigned source)
 {
-   return (struct apple9_ra_operand_group){
+   struct apple9_ra_operand_group g = {
       .width = (uint8_t)apple9_ra_source_width(ins, source),
+      .align = 1,
+      .max_gpr = 0,
       .clobber = agx_apple9_instr_clobbers_src(ins, source),
       .reuse_killed = false,
+      .tie_src = -1,
    };
+
+   if (ins->op == AGX_APPLE9_VIR_MMA16)
+      g.align = (uint8_t)agx_apple10_mma16_source_align(ins, source);
+
+   if (arch == AGX_ARCH_APPLE10) {
+      /* Apple10 6-bit GPR operand fields (r0..r63):
+       * - PACK_UNORM_4X8: all 4 sources
+       * - dynamic TILE_LOAD mask: src[0] when nr_srcs == 1 && tile_sample_mask == 0
+       * - dynamic TILE_STORE mask: src[1] when nr_srcs == 2 */
+      if (ins->op == AGX_APPLE9_VIR_PACK_UNORM_4X8) {
+         g.max_gpr = 63;
+      } else if (ins->op == AGX_APPLE9_VIR_TILE_LOAD && ins->nr_srcs == 1 &&
+                 ins->u.mem.tile_sample_mask == 0 && source == 0) {
+         g.max_gpr = 63;
+      } else if (ins->op == AGX_APPLE9_VIR_TILE_STORE && ins->nr_srcs == 2 &&
+                 source == 1) {
+         g.max_gpr = 63;
+      }
+   }
+
+   return g;
 }
 
 struct apple9_ra_operand_group
-apple9_ra_dest_group(const struct agx_apple9_vir_instr *ins)
+apple9_ra_source_group(const struct agx_apple9_vir_instr *ins, unsigned source)
+{
+   return apple9_ra_source_group_arch(AGX_ARCH_APPLE9, ins, source);
+}
+
+struct apple9_ra_operand_group
+apple9_ra_dest_group_arch(enum agx_arch arch,
+                          const struct agx_apple9_vir_instr *ins)
 {
    unsigned comps = ins->dst.comps ? ins->dst.comps : 1u;
-   struct apple9_ra_operand_group g = { .width = (uint8_t)comps };
+   struct apple9_ra_operand_group g = {
+      .width = (uint8_t)comps,
+      .align = 1,
+      .max_gpr = 0,
+      .tie_src = -1,
+   };
    if (agx_apple9_vir_is_pseudo(ins)) {
       g.reuse_killed = (comps == 1);
       return g;
    }
+
+   if (ins->op == AGX_APPLE9_VIR_MMA16) {
+      g.align = 8;
+      g.reuse_killed = false;
+      if (ins->u.mma16.accumulate) {
+         g.tie_src = (int8_t)(agx_apple10_mma16_a_words(ins) +
+                              agx_apple10_mma16_b_words(ins));
+      }
+      return g;
+   }
+
+   if (arch == AGX_ARCH_APPLE10 && ins->op == AGX_APPLE9_VIR_TEXTURE_SAMPLE)
+      g.max_gpr = 63;
 
    bool multi_comp_reuse =
       comps == 1 ||
@@ -303,6 +359,12 @@ apple9_ra_dest_group(const struct agx_apple9_vir_instr *ins)
       ins->op != AGX_APPLE9_VIR_DEVICE_ATOMIC &&
       !agx_apple9_vir_opcode_has_prop(ins->op, AGX_APPLE9_VIR_PROP_SPLIT_RESULT);
    return g;
+}
+
+struct apple9_ra_operand_group
+apple9_ra_dest_group(const struct agx_apple9_vir_instr *ins)
+{
+   return apple9_ra_dest_group_arch(AGX_ARCH_APPLE9, ins);
 }
 
 /* -------------------------------------------------------------------------
@@ -1990,9 +2052,9 @@ collect_live_after_body(const struct agx_apple9_vir_program *p,
 }
 
 static inline unsigned
-occ_threads(int32_t gprs)
+occ_threads(int32_t gprs, unsigned max_gprs)
 {
-   unsigned g = MIN2(MAX2((unsigned)MAX2(gprs, 1), 1u), (unsigned)AGX_APPLE9_GPR_COUNT);
+   unsigned g = MIN2(MAX2((unsigned)MAX2(gprs, 1), 1u), max_gprs);
    return agx_occupancy_for_register_count(2u * g).max_threads;
 }
 
@@ -2045,10 +2107,18 @@ apple9_ra_pressure_schedule_opts(struct agx_apple9_vir_program *p,
        !work_live)
       goto fail;
 
+   const unsigned arch_gprs =
+      cfg->max_gprs ? MIN2(cfg->max_gprs, (unsigned)AGX_MAX_GPR_COUNT)
+                    : agx_arch_gpr_count(p->arch);
    bool any_reordered = false;
-   const bool shader_spills = liveness.peak_live_gprs > 90u;
-   const int32_t spill_cap = shader_spills ? 80 : 84;
-   const int32_t flat_cap = shader_spills ? 80 : 88;
+   const bool shader_spills = liveness.peak_live_gprs + 6u > arch_gprs;
+   const int32_t spill_cap =
+      shader_spills ? (int32_t)MAX2(arch_gprs, 16u) - 16
+                    : (int32_t)MAX2(arch_gprs, 12u) - 12;
+   const int32_t flat_cap =
+      shader_spills ? (int32_t)MAX2(arch_gprs, 16u) - 16
+                    : (int32_t)MAX2(arch_gprs, 8u) - 8;
+   const int32_t near_spill = (int32_t)MAX2(arch_gprs, 16u) - 16;
 
    agx_apple9_foreach_block(p, blk) {
       if (!blk->cfg_active)
@@ -2127,19 +2197,20 @@ apple9_ra_pressure_schedule_opts(struct agx_apple9_vir_program *p,
       if (!cfg->latency || orig_all > 18) {
          pres = run_block_schedule_attempt(
             p, defs, pub_defs, first_body, first_tail, live_vals, n_live,
-            work_live, false, INT32_MAX, 0, orig_all <= 84, &scratch,
+            work_live, false, INT32_MAX, 0, orig_all <= spill_cap, &scratch,
             blk_ctx, NULL);
          if (pres.valid && pres.max_all < orig_all &&
-             (!cfg->latency || occ_threads(pres.max_all) > occ_threads(orig_all) ||
-              orig_all > 84 || (orig_all > 60 && pres.max_all <= 60))) {
+             (!cfg->latency ||
+              occ_threads(pres.max_all, arch_gprs) > occ_threads(orig_all, arch_gprs) ||
+              orig_all > spill_cap || (orig_all > 60 && pres.max_all <= 60))) {
             have_pres = true;
             min_all = pres.max_all;
          }
       }
 
-      /* In pressure-only mode or on near-spill blocks (>80 GPRs), commit
-       * pressure compression directly without risking latency-hiding spills. */
-      if (!cfg->latency || min_all > 80) {
+      /* In pressure-only mode or on near-spill blocks, commit pressure
+       * compression directly without risking latency-hiding spills. */
+      if (!cfg->latency || min_all > near_spill) {
          if (have_pres)
             any_reordered |= apply_vir_schedule(p, blk, last_entry, pres.order,
                                                 pres.count, defs, pub_defs,
@@ -2150,11 +2221,10 @@ apple9_ra_pressure_schedule_opts(struct agx_apple9_vir_program *p,
 
       /* Compute tier-aware latency budget with MLP slack for multi-tex /
        * multi-dev-load / multi-shared-load blocks so independent loads form waves. */
-      unsigned clamped = MIN2(MAX2((unsigned)MAX2(min_all, 6), 6u),
-                              (unsigned)AGX_APPLE9_GPR_COUNT);
+      unsigned clamped = MIN2(MAX2((unsigned)MAX2(min_all, 6), 6u), arch_gprs);
       unsigned tier_gprs =
          MIN2(agx_occupancy_for_register_count(2u * clamped).max_registers / 2u,
-              (unsigned)AGX_APPLE9_GPR_COUNT);
+              arch_gprs);
       int32_t safe_tier =
          tier_gprs <= 44u ? (int32_t)(tier_gprs - 2u)
          : (min_all <= 60 && !blk_tex && !blk_dev && blk_shared < 2) ? 60

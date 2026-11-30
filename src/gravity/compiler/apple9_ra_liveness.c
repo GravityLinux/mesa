@@ -1184,6 +1184,10 @@ apple9_ra_compute_half_values(const struct agx_apple9_vir_program *program,
    if (!vcount || !is_half)
       return;
    memset(is_half, 0, BITSET_WORDS(vcount) * sizeof(BITSET_WORD));
+   /* Half-register (rNl/rNh) RA is currently Apple9-only; Apple10 packs all
+    * allocated GPRs as full 32-bit registers. */
+   if (program->arch != AGX_ARCH_APPLE9)
+      return;
 
    /* Pass 1: seed all single-component defs whose opcode supports 16-bit
     * half-register destinations (plus PHI/MOV, refined below). */
@@ -1330,17 +1334,24 @@ apple9_ra_calc_gpr_demand(const struct agx_apple9_vir_program *program,
                  ? 1u
                  : (2u * ins->dst.comps);
          if (!agx_apple9_vir_is_pseudo(ins) && ins->op != AGX_APPLE9_VIR_ENTRY_REG) {
-            if (dst_gpr)
-               max_hdemand = MAX2(max_hdemand, hres + dst_hw);
+            if (dst_gpr) {
+               struct apple9_ra_operand_group dg =
+                  apple9_ra_dest_group_arch(program->arch, ins);
+               unsigned base_h = 2u * ALIGN_POT(reserved, MAX2((unsigned)dg.align, 1u));
+               max_hdemand = MAX2(max_hdemand, base_h + dst_hw);
+            }
             for (unsigned s = 0; s < ins->nr_srcs; ) {
-               unsigned w = apple9_ra_source_width(ins, s);
+               struct apple9_ra_operand_group sg =
+                  apple9_ra_source_group_arch(program->arch, ins, s);
+               unsigned w = sg.width;
                struct a9_src src = a9_src_at(ins, s);
                if (a9_src_is_ssa(src) && !apple9_ra_value_is_mem(spill, src.value)) {
                   unsigned shw = (w == 1 && is_half && src.value < vcount &&
                                   BITSET_TEST(is_half, src.value))
                                     ? 1u
                                     : (2u * w);
-                  max_hdemand = MAX2(max_hdemand, hres + shw);
+                  unsigned base_h = 2u * ALIGN_POT(reserved, MAX2((unsigned)sg.align, 1u));
+                  max_hdemand = MAX2(max_hdemand, base_h + shw);
                }
                s += w;
             }

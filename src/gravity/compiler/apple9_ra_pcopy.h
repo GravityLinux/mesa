@@ -71,7 +71,7 @@ apple9_ra_loc_undef(void)
 struct apple9_ra_copy {
    struct apple9_ra_loc dst; /* Must be GPR or MEM */
    struct apple9_ra_loc src; /* GPR, MEM, IMM, or UNDEF */
-   uint8_t count;            /* 0 or 1 = scalar word; 2..4 = adjacent tuple */
+   uint8_t count;            /* 0 or 1 = scalar word; 2..8 = adjacent tuple */
 };
 
 enum apple9_ra_pcopy_op_kind {
@@ -87,12 +87,12 @@ struct apple9_ra_pcopy_op {
 };
 
 struct apple9_ra_pcopy_opts {
-   /* 96-bit mask of GPRs whose values are live across/after the parallel copy
+   /* 128-bit mask of GPRs whose values are live across/after the parallel copy
     * and must not be clobbered unless they are destinations of the copy. */
    uint64_t live_gprs[2];
-   /* Optional 192-bit half-register live mask (used when has_live_hregs is
+   /* Optional 256-bit half-register live mask (used when has_live_hregs is
     * true; otherwise live_gprs[2] is expanded to both halves per GPR). */
-   uint64_t live_hregs[3];
+   uint64_t live_hregs[4];
    bool has_live_hregs;
    /* Reserved scratch GPRs (e.g. COPY_REG = r0/r1, swap temp = r3), or
     * AGX_APPLE9_PHYS_INVALID if unavailable. */
@@ -112,10 +112,10 @@ typedef bool (*apple9_ra_pcopy_emit_fn)(void *ctx,
 /* Per-SSA-value register/spill assignment view shared by phi-edge lowering
  * and post-RA validation. */
 struct apple9_ra_assignment {
-   /* Per-value physical GPR [0..95] (or AGX_APPLE9_PHYS_INVALID).
+   /* Per-value physical GPR [0..max_gprs-1] (or AGX_APPLE9_PHYS_INVALID).
     * Optional when half_reg is provided. */
    const uint8_t *gpr;
-   /* Optional per-value physical half-register [0..191] (or
+   /* Optional per-value physical half-register [0..2*max_gprs-1] (or
     * AGX_APPLE9_PHYS_INVALID). For 32-bit values, must be even (2 * gpr). */
    const uint8_t *half_reg;
    /* Optional bitset [BITSET_WORDS(program->value_count)] marking 16-bit
@@ -131,6 +131,10 @@ struct apple9_ra_assignment {
    const uint16_t *mem_slot;
    /* Upper bound on spill slots (0 if no spills). */
    unsigned max_mem_slots;
+   /* Optional GPR upper bound (0 defaults to agx_arch_gpr_count(program->arch)). */
+   unsigned max_gprs;
+   /* Optional untouched hardware-reserved low GPR prefix (e.g. 4 for G17G setup). */
+   unsigned reserved_low_gprs;
    /* True if VIR_PHI edge copies have already been emitted into predecessor
     * blocks (so predecessor exit holds phi src in phi dest's location). */
    bool phis_lowered;

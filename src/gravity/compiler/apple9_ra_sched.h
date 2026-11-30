@@ -53,6 +53,8 @@ struct apple9_ra_sched_options {
     * apple9_ra_dependency_delay(). When false, optimizes strictly for minimum
     * 32-bit GPR register pressure. */
    bool latency;
+   /* Optional GPR budget override (0 defaults to agx_arch_gpr_count(p->arch)). */
+   unsigned max_gprs;
    /* Output: largest peak 32-bit GPR pressure increase rejected across blocks. */
    unsigned rejected_pressure_increase;
    /* Optional output: when non-NULL, transfers ownership of the post-schedule
@@ -64,18 +66,28 @@ struct apple9_ra_sched_options {
 void apple9_ra_liveness_init(struct apple9_ra_liveness_info *info);
 void apple9_ra_liveness_finish(struct apple9_ra_liveness_info *info);
 
-/* Resolved contiguity and reuse contract for a VIR operand group
- * (one destination tuple or one contiguous source group starting at
- * `source`). Shared across RA scheduling, assignment, and validation. */
+/* Resolved contiguity, alignment, max-GPR, tie, and reuse contract for a VIR
+ * operand group (one destination tuple or one contiguous source group starting
+ * at `source`). Shared across RA scheduling, assignment, and validation. */
 struct apple9_ra_operand_group {
    uint8_t width;      /* Contiguous 32-bit GPR count (1 for scalar). */
+   uint8_t align;      /* Power-of-2 GPR alignment (1, 2, 4, or 8). */
+   uint8_t max_gpr;    /* Inclusive max GPR for the tuple (0 = uncapped). */
    bool clobber;       /* Hardware overwrites this source group at issue. */
    bool reuse_killed;  /* Destination may reuse a killed non-clobber source GPR. */
+   int8_t tie_src;     /* Dest tied in-place to source group at `tie_src` (-1 = none). */
 };
 
 /* Shared VIR RA classification, operand-group, and latency helpers. */
 unsigned apple9_ra_source_width(const struct agx_apple9_vir_instr *ins,
                                 unsigned source);
+struct apple9_ra_operand_group
+apple9_ra_source_group_arch(enum agx_arch arch,
+                            const struct agx_apple9_vir_instr *ins,
+                            unsigned source);
+struct apple9_ra_operand_group
+apple9_ra_dest_group_arch(enum agx_arch arch,
+                          const struct agx_apple9_vir_instr *ins);
 struct apple9_ra_operand_group
 apple9_ra_source_group(const struct agx_apple9_vir_instr *ins,
                        unsigned source);

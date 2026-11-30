@@ -24,27 +24,27 @@
 #define A9_SPILL_TAG       6u
 
 /* =========================================================================
- * 96-bit GPR bitset helpers (2 uint64_t words, zero heap allocations)
+ * 128-bit GPR bitset helpers (2 uint64_t words, zero heap allocations)
  * ========================================================================= */
 
 static inline bool
 gpr_test(const uint64_t m[2], unsigned r)
 {
-   assert(r < AGX_APPLE9_GPR_COUNT);
+   assert(r < AGX_MAX_GPR_COUNT);
    return ((m[r >> 6] >> (r & 63u)) & 1ull) != 0;
 }
 
 static inline void
 gpr_set(uint64_t m[2], unsigned r)
 {
-   assert(r < AGX_APPLE9_GPR_COUNT);
+   assert(r < AGX_MAX_GPR_COUNT);
    m[r >> 6] |= 1ull << (r & 63u);
 }
 
 static inline void
 gpr_clear(uint64_t m[2], unsigned r)
 {
-   assert(r < AGX_APPLE9_GPR_COUNT);
+   assert(r < AGX_MAX_GPR_COUNT);
    m[r >> 6] &= ~(1ull << (r & 63u));
 }
 
@@ -66,47 +66,47 @@ gpr_test_range(const uint64_t m[2], unsigned r, unsigned count)
 }
 
 /* =========================================================================
- * 192-bit half-register bitset helpers (3 uint64_t words, zero heap allocs)
- * Half-register index h in 0..191: gpr = h >> 1, hi = h & 1.
+ * 256-bit half-register bitset helpers (4 uint64_t words, zero heap allocs)
+ * Half-register index h in 0..255: gpr = h >> 1, hi = h & 1.
  * ========================================================================= */
 
 static inline bool
-hreg_test(const uint64_t m[3], unsigned h)
+hreg_test(const uint64_t m[4], unsigned h)
 {
-   assert(h < AGX_APPLE9_HALF_REGISTER_COUNT);
+   assert(h < AGX_MAX_HALF_REGISTER_COUNT);
    return ((m[h >> 6] >> (h & 63u)) & 1ull) != 0;
 }
 
 static inline void
-hreg_set(uint64_t m[3], unsigned h)
+hreg_set(uint64_t m[4], unsigned h)
 {
-   assert(h < AGX_APPLE9_HALF_REGISTER_COUNT);
+   assert(h < AGX_MAX_HALF_REGISTER_COUNT);
    m[h >> 6] |= 1ull << (h & 63u);
 }
 
 static inline void
-hreg_clear(uint64_t m[3], unsigned h)
+hreg_clear(uint64_t m[4], unsigned h)
 {
-   assert(h < AGX_APPLE9_HALF_REGISTER_COUNT);
+   assert(h < AGX_MAX_HALF_REGISTER_COUNT);
    m[h >> 6] &= ~(1ull << (h & 63u));
 }
 
 static inline void
-hreg_set_range(uint64_t m[3], unsigned h, unsigned count)
+hreg_set_range(uint64_t m[4], unsigned h, unsigned count)
 {
    for (unsigned i = 0; i < count; ++i)
       hreg_set(m, h + i);
 }
 
 static inline void
-hreg_clear_range(uint64_t m[3], unsigned h, unsigned count)
+hreg_clear_range(uint64_t m[4], unsigned h, unsigned count)
 {
    for (unsigned i = 0; i < count; ++i)
       hreg_clear(m, h + i);
 }
 
 static inline bool
-hreg_test_range(const uint64_t m[3], unsigned h, unsigned count)
+hreg_test_range(const uint64_t m[4], unsigned h, unsigned count)
 {
    for (unsigned i = 0; i < count; ++i) {
       if (hreg_test(m, h + i))
@@ -116,25 +116,25 @@ hreg_test_range(const uint64_t m[3], unsigned h, unsigned count)
 }
 
 static inline void
-hreg_set_gpr(uint64_t m[3], unsigned r)
+hreg_set_gpr(uint64_t m[4], unsigned r)
 {
-   assert(r < AGX_APPLE9_GPR_COUNT);
+   assert(r < AGX_MAX_GPR_COUNT);
    hreg_set(m, r * 2u);
    hreg_set(m, r * 2u + 1u);
 }
 
 static inline void
-hreg_clear_gpr(uint64_t m[3], unsigned r)
+hreg_clear_gpr(uint64_t m[4], unsigned r)
 {
-   assert(r < AGX_APPLE9_GPR_COUNT);
+   assert(r < AGX_MAX_GPR_COUNT);
    hreg_clear(m, r * 2u);
    hreg_clear(m, r * 2u + 1u);
 }
 
 static inline bool
-hreg_test_gpr_any(const uint64_t m[3], unsigned r)
+hreg_test_gpr_any(const uint64_t m[4], unsigned r)
 {
-   assert(r < AGX_APPLE9_GPR_COUNT);
+   assert(r < AGX_MAX_GPR_COUNT);
    return hreg_test(m, r * 2u) || hreg_test(m, r * 2u + 1u);
 }
 

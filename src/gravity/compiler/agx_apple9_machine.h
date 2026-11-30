@@ -30,6 +30,7 @@ enum agx_arch {
 #define AGX_APPLE9_UNIFORM_COUNT                 256
 #define AGX_APPLE10_UNIFORM_WORD_COUNT           128
 #define AGX_APPLE9_HALF_REGISTER_COUNT           (2 * AGX_APPLE9_GPR_COUNT)
+#define AGX_MAX_HALF_REGISTER_COUNT              (2 * AGX_MAX_GPR_COUNT)
 
 /* Compact scratch encodings have different address ranges. */
 #define AGX_APPLE9_FILL_WORD_COUNT       1024

@@ -171,16 +171,17 @@ a9_emit_phys_spill_load(struct agx_apple9_vir_program *program,
 {
    if (spill_counter)
       (*spill_counter)++;
-   bool high = word >= AGX_APPLE9_FILL_WORD_COUNT;
+   bool high = word >= agx_arch_fill_word_count(program->arch);
+   unsigned idx_reg = program->reserved_low_gprs + A9_SPILL_INDEX_REG;
    struct agx_apple9_vir_instr load = a9_make_phys_instr(
       high ? AGX_APPLE9_VIR_PRIVATE_LOAD : AGX_APPLE9_VIR_SPILL_LOAD, dst);
    load.immediate = word;
    load.producer_scoreboard_slot = A9_SPILL_TAG;
    load.spill_access = true;
    if (high) {
-      load.srcs[0] = a9_kill(a9_gpr(A9_SPILL_INDEX_REG));
+      load.srcs[0] = a9_kill(a9_gpr(idx_reg));
       load.nr_srcs = 1;
-      if (!a9_emit_phys_imm(program, before, A9_SPILL_INDEX_REG, 0))
+      if (!a9_emit_phys_imm(program, before, idx_reg, 0))
          return false;
    }
    return a9_insert_phys_before(program, before, &load);
@@ -193,7 +194,8 @@ a9_emit_phys_spill_store(struct agx_apple9_vir_program *program,
 {
    if (spill_counter)
       (*spill_counter)++;
-   bool high = word >= AGX_APPLE9_SAVE_WORD_COUNT;
+   bool high = word >= agx_arch_save_word_count(program->arch);
+   unsigned idx_reg = program->reserved_low_gprs + A9_SPILL_INDEX_REG;
    struct agx_apple9_vir_instr store = a9_make_phys_instr(
       high ? AGX_APPLE9_VIR_PRIVATE_STORE : AGX_APPLE9_VIR_SPILL_STORE,
       AGX_APPLE9_VREG_INVALID);
@@ -202,9 +204,9 @@ a9_emit_phys_spill_store(struct agx_apple9_vir_program *program,
    store.immediate = word;
    store.spill_access = true;
    if (high) {
-      store.srcs[1] = a9_gpr(A9_SPILL_INDEX_REG);
+      store.srcs[1] = a9_gpr(idx_reg);
       store.nr_srcs = 2;
-      if (!a9_emit_phys_imm(program, before, A9_SPILL_INDEX_REG, 0))
+      if (!a9_emit_phys_imm(program, before, idx_reg, 0))
          return false;
    } else {
       store.producer_scoreboard_slot = A9_SPILL_TAG;
@@ -296,30 +298,38 @@ a9_phys_pcopy_emit(void *vctx, const struct apple9_ra_pcopy_op *op)
 
 static void
 a9_select_pcopy_scratches(const struct agx_apple9_vir_program *program,
-                          unsigned reserved, bool has_half_mem,
-                          unsigned frame_words, uint8_t *s0_out,
-                          uint8_t *s1_out)
+                          unsigned reserved, unsigned limit,
+                          bool has_half_mem, unsigned frame_words,
+                          uint8_t *s0_out, uint8_t *s1_out)
 {
+   const unsigned low = program->reserved_low_gprs;
+   const unsigned scratch_cnt = reserved > low ? reserved - low : 0u;
+   const unsigned copy_r = low + A9_COPY_REG;
+   const unsigned swap0_r = low + APPLE9_RA_DEFAULT_SWAP_REG0;
+   const unsigned swap1_r = low + APPLE9_RA_DEFAULT_SWAP_REG1;
+   const unsigned idx_r = low + A9_SPILL_INDEX_REG;
+   const unsigned fill_limit = agx_arch_fill_word_count(program->arch);
    uint8_t s0 = AGX_APPLE9_PHYS_INVALID;
    uint8_t s1 = AGX_APPLE9_PHYS_INVALID;
    if (has_half_mem) {
-      /* Keep A9_COPY_REG (r0) dedicated to half-register spill bounce. */
-      if (reserved >= 2 && program->reserved_gprs[APPLE9_RA_DEFAULT_SWAP_REG0])
-         s0 = APPLE9_RA_DEFAULT_SWAP_REG0;
-      if (reserved >= 4 && program->reserved_gprs[APPLE9_RA_DEFAULT_SWAP_REG1])
-         s1 = APPLE9_RA_DEFAULT_SWAP_REG1;
-      else if (reserved >= 3 && frame_words < AGX_APPLE9_FILL_WORD_COUNT &&
-               program->reserved_gprs[A9_SPILL_INDEX_REG])
-         s1 = A9_SPILL_INDEX_REG;
+      /* Keep copy_r dedicated to half-register spill bounce. */
+      if (scratch_cnt >= 2 && swap0_r < limit && program->reserved_gprs[swap0_r])
+         s0 = (uint8_t)swap0_r;
+      if (scratch_cnt >= 4 && swap1_r < limit && program->reserved_gprs[swap1_r])
+         s1 = (uint8_t)swap1_r;
+      else if (scratch_cnt >= 3 && frame_words < fill_limit &&
+               idx_r < limit && program->reserved_gprs[idx_r])
+         s1 = (uint8_t)idx_r;
    } else {
-      s0 = program->reserved_gprs[APPLE9_RA_DEFAULT_SWAP_REG0]
-              ? APPLE9_RA_DEFAULT_SWAP_REG0
-           : program->reserved_gprs[A9_COPY_REG] ? A9_COPY_REG
-                                                 : AGX_APPLE9_PHYS_INVALID;
-      s1 = program->reserved_gprs[APPLE9_RA_DEFAULT_SWAP_REG1]
-              ? APPLE9_RA_DEFAULT_SWAP_REG1
-           : (s0 != A9_COPY_REG && program->reserved_gprs[A9_COPY_REG])
-              ? A9_COPY_REG
+      s0 = (swap0_r < limit && program->reserved_gprs[swap0_r])
+              ? (uint8_t)swap0_r
+           : (copy_r < limit && program->reserved_gprs[copy_r])
+              ? (uint8_t)copy_r
+              : AGX_APPLE9_PHYS_INVALID;
+      s1 = (swap1_r < limit && program->reserved_gprs[swap1_r])
+              ? (uint8_t)swap1_r
+           : (s0 != copy_r && copy_r < limit && program->reserved_gprs[copy_r])
+              ? (uint8_t)copy_r
               : AGX_APPLE9_PHYS_INVALID;
    }
    *s0_out = s0;
@@ -330,24 +340,28 @@ static bool
 a9_emit_phys_parallel_copies(struct agx_apple9_vir_program *program,
                              struct agx_apple9_vir_instr *before,
                              const struct apple9_ra_copy *copies,
-                             unsigned num_copies, const uint64_t live_hregs[3],
+                             unsigned num_copies, const uint64_t live_hregs[4],
                              unsigned reserved, bool has_half_mem,
                              unsigned frame_words, unsigned max_temp_gpr,
                              unsigned *copy_counter, unsigned *spill_counter)
 {
    if (num_copies == 0)
       return true;
+   const unsigned low = program->reserved_low_gprs;
+   const unsigned arch_gprs = agx_arch_gpr_count(program->arch);
+   const unsigned limit = MIN2(max_temp_gpr ? max_temp_gpr : arch_gprs,
+                               (unsigned)AGX_MAX_GPR_COUNT);
    uint8_t s0, s1;
-   a9_select_pcopy_scratches(program, reserved, has_half_mem, frame_words, &s0, &s1);
+   a9_select_pcopy_scratches(program, reserved, limit, has_half_mem, frame_words,
+                             &s0, &s1);
    struct apple9_ra_pcopy_opts opts = {
-      .live_hregs = {live_hregs[0], live_hregs[1], live_hregs[2]},
+      .live_hregs = {live_hregs[0], live_hregs[1], live_hregs[2], live_hregs[3]},
       .has_live_hregs = true,
       .scratch_gpr = s0,
       .scratch_gpr2 = s1,
-      .max_temp_gpr =
-         (uint8_t)MIN2(max_temp_gpr ? max_temp_gpr : AGX_APPLE9_GPR_COUNT,
-                       AGX_APPLE9_GPR_COUNT),
+      .max_temp_gpr = (uint8_t)limit,
    };
+   hreg_set_range(opts.live_hregs, 0, 2u * MIN2(low, limit));
    struct a9_phys_pcopy_ctx ctx = {program, before, copy_counter, spill_counter};
    return apple9_ra_lower_parallel_copies(copies, num_copies, &opts,
                                           a9_phys_pcopy_emit, &ctx);
@@ -420,7 +434,7 @@ a9_compute_block_pcopy_live(struct agx_apple9_block *b, unsigned vcount,
                             const uint8_t *ssa_phys_hreg,
                             const BITSET_WORD *is_half,
                             const struct apple9_ra_spill_state *spill,
-                            unsigned reserved, uint64_t (**pcopy_live_out)[3])
+                            unsigned reserved, uint64_t (**pcopy_live_out)[4])
 {
    *pcopy_live_out = NULL;
    unsigned count = 0;
@@ -436,7 +450,7 @@ a9_compute_block_pcopy_live(struct agx_apple9_block *b, unsigned vcount,
    if (!has_pcopy || !b->live_out || b->live_words == 0)
       return true;
 
-   uint64_t (*pcopy_live)[3] = calloc(count, sizeof(*pcopy_live));
+   uint64_t (*pcopy_live)[4] = calloc(count, sizeof(*pcopy_live));
    void *tmp = ralloc_context(NULL);
    BITSET_WORD *live_ssa = tmp ? rzalloc_array(tmp, BITSET_WORD, b->live_words) : NULL;
    struct agx_apple9_vir_instr **blk_ins =
@@ -453,7 +467,7 @@ a9_compute_block_pcopy_live(struct agx_apple9_block *b, unsigned vcount,
         ins; ins = agx_apple9_instr_next(ins))
       blk_ins[idx++] = ins;
 
-   uint64_t phys_live[3] = {0, 0, 0};
+   uint64_t phys_live[4] = {0, 0, 0, 0};
    for (unsigned k = count; k-- > 0; ) {
       struct agx_apple9_vir_instr *ins = blk_ins[k];
       if (ins->op == AGX_APPLE9_VIR_PHI || ins->op == AGX_APPLE9_VIR_ENTRY_REG)
@@ -461,7 +475,7 @@ a9_compute_block_pcopy_live(struct agx_apple9_block *b, unsigned vcount,
       if (a9_instr_is_phys_op(ins)) {
          if ((ins->op == AGX_APPLE9_VIR_MOV || ins->op == AGX_APPLE9_VIR_IMM ||
               ins->op == AGX_APPLE9_VIR_SPILL_LOAD) &&
-             a9_dst_is_gpr(ins->dst) && ins->dst.value < AGX_APPLE9_GPR_COUNT) {
+             a9_dst_is_gpr(ins->dst) && ins->dst.value < AGX_MAX_GPR_COUNT) {
             if (ins->dst.half)
                hreg_clear(phys_live, a9_hreg(ins->dst.value, ins->dst.hi));
             else
@@ -473,7 +487,7 @@ a9_compute_block_pcopy_live(struct agx_apple9_block *b, unsigned vcount,
             unsigned lim = ins->op == AGX_APPLE9_VIR_SWAP ? 2u : 1u;
             for (unsigned s = 0; s < lim && s < ins->nr_srcs; ++s) {
                struct a9_src src = a9_src_at(ins, s);
-               if (a9_src_is_gpr(src) && src.value < AGX_APPLE9_GPR_COUNT) {
+               if (a9_src_is_gpr(src) && src.value < AGX_MAX_GPR_COUNT) {
                   if (src.half)
                      hreg_set(phys_live, a9_hreg(src.value, src.hi));
                   else
@@ -491,19 +505,20 @@ a9_compute_block_pcopy_live(struct agx_apple9_block *b, unsigned vcount,
       if (ins->op == AGX_APPLE9_VIR_COLLECT ||
           ins->op == AGX_APPLE9_VIR_SPLIT ||
           ins->op == AGX_APPLE9_VIR_PACK_2X16) {
-         uint64_t lh[3] = {phys_live[0], phys_live[1], phys_live[2]};
+         uint64_t lh[4] = {phys_live[0], phys_live[1], phys_live[2], phys_live[3]};
          unsigned max_v = MIN2(vcount, b->live_words * BITSET_WORDBITS), v;
          BITSET_FOREACH_SET(v, live_ssa, max_v) {
             if (!apple9_ra_value_is_mem(spill, v) &&
-                ssa_phys_hreg[v] < AGX_APPLE9_HALF_REGISTER_COUNT) {
+                ssa_phys_hreg[v] < AGX_MAX_HALF_REGISTER_COUNT) {
                unsigned hw = (is_half && BITSET_TEST(is_half, v)) ? 1u : 2u;
                hreg_set_range(lh, ssa_phys_hreg[v], hw);
             }
          }
-         hreg_set_range(lh, 0, MIN2(reserved, AGX_APPLE9_GPR_COUNT) * 2u);
+         hreg_set_range(lh, 0, MIN2(reserved, (unsigned)AGX_MAX_GPR_COUNT) * 2u);
          pcopy_live[k][0] = lh[0];
          pcopy_live[k][1] = lh[1];
          pcopy_live[k][2] = lh[2];
+         pcopy_live[k][3] = lh[3];
       }
       if (ins->op == AGX_APPLE9_VIR_SPLIT && ins->nr_srcs == 1 && ins->dst.comps > 1) {
          uint32_t s0 = a9_src_at(ins, 0).value;
@@ -537,42 +552,47 @@ apple9_ra_lower_phi_edges(struct agx_apple9_vir_program *program,
                           unsigned reserved, unsigned bound,
                           bool has_half_mem)
 {
+   const unsigned low = program->reserved_low_gprs;
+   const unsigned scratch_cnt = reserved > low ? reserved - low : 0u;
+   const unsigned fill_limit = agx_arch_fill_word_count(program->arch);
    for (unsigned bi = 0; bi < num_blocks; ++bi) {
-      uint64_t actual_live[3] = {0, 0, 0};
+      uint64_t actual_live[4] = {0, 0, 0, 0};
       U_SPARSE_BITSET_FOREACH_SET(&liveness->live_out[bi], v) {
          if (v < program->value_count && !apple9_ra_value_is_mem(spill, v) &&
-             phys_hreg[v] < AGX_APPLE9_HALF_REGISTER_COUNT) {
+             phys_hreg[v] < AGX_MAX_HALF_REGISTER_COUNT) {
             unsigned hw = (is_half && BITSET_TEST(is_half, v)) ? 1u : 2u;
             hreg_set_range(actual_live, phys_hreg[v], hw);
          }
       }
       uint8_t s0 = AGX_APPLE9_PHYS_INVALID, s1 = AGX_APPLE9_PHYS_INVALID;
       if (has_half_mem) {
-         if (reserved >= 2)
-            s0 = APPLE9_RA_DEFAULT_SWAP_REG0;
-         if (reserved >= 4)
-            s1 = APPLE9_RA_DEFAULT_SWAP_REG1;
-         else if (reserved >= 3 && assign->max_mem_slots < AGX_APPLE9_FILL_WORD_COUNT)
-            s1 = A9_SPILL_INDEX_REG;
+         if (scratch_cnt >= 2)
+            s0 = (uint8_t)(low + APPLE9_RA_DEFAULT_SWAP_REG0);
+         if (scratch_cnt >= 4)
+            s1 = (uint8_t)(low + APPLE9_RA_DEFAULT_SWAP_REG1);
+         else if (scratch_cnt >= 3 && assign->max_mem_slots < fill_limit)
+            s1 = (uint8_t)(low + A9_SPILL_INDEX_REG);
       } else {
-         s0 = reserved >= 2 ? APPLE9_RA_DEFAULT_SWAP_REG0
-              : reserved >= 1 ? A9_COPY_REG : AGX_APPLE9_PHYS_INVALID;
-         s1 = reserved >= 4 ? APPLE9_RA_DEFAULT_SWAP_REG1
-              : reserved >= 2 ? A9_COPY_REG : AGX_APPLE9_PHYS_INVALID;
+         s0 = scratch_cnt >= 2 ? (uint8_t)(low + APPLE9_RA_DEFAULT_SWAP_REG0)
+              : scratch_cnt >= 1 ? (uint8_t)(low + A9_COPY_REG)
+                                 : AGX_APPLE9_PHYS_INVALID;
+         s1 = scratch_cnt >= 4 ? (uint8_t)(low + APPLE9_RA_DEFAULT_SWAP_REG1)
+              : scratch_cnt >= 2 ? (uint8_t)(low + A9_COPY_REG)
+                                 : AGX_APPLE9_PHYS_INVALID;
       }
-      if (s0 != AGX_APPLE9_PHYS_INVALID && hreg_test_gpr_any(actual_live, s0))
+      if (s0 != AGX_APPLE9_PHYS_INVALID && (s0 >= bound || hreg_test_gpr_any(actual_live, s0)))
          s0 = AGX_APPLE9_PHYS_INVALID;
-      if (s1 != AGX_APPLE9_PHYS_INVALID && hreg_test_gpr_any(actual_live, s1))
+      if (s1 != AGX_APPLE9_PHYS_INVALID && (s1 >= bound || hreg_test_gpr_any(actual_live, s1)))
          s1 = AGX_APPLE9_PHYS_INVALID;
       struct apple9_ra_pcopy_opts edge_opts = {
-         .live_hregs = {actual_live[0], actual_live[1], actual_live[2]},
+         .live_hregs = {actual_live[0], actual_live[1], actual_live[2], actual_live[3]},
          .has_live_hregs = true,
          .scratch_gpr = s0,
          .scratch_gpr2 = s1,
          .max_temp_gpr = (uint8_t)bound,
       };
       hreg_set_range(edge_opts.live_hregs, 0,
-                     MIN2(reserved, AGX_APPLE9_GPR_COUNT) * 2u);
+                     MIN2(reserved, (unsigned)AGX_MAX_GPR_COUNT) * 2u);
       if (!apple9_ra_lower_phi_edge(program, cfg_blocks[bi], NULL, assign, &edge_opts))
          return false;
    }
@@ -703,9 +723,10 @@ a9_lower_ssa_mov(struct agx_apple9_vir_program *program,
                                       a9_hreg_gpr(ssa_phys_hreg[dv + c]),
                                       mem_slot[sv] + c, num_spills);
       } else {
-         ok = a9_emit_phys_spill_load(program, ins, A9_COPY_REG,
+         unsigned copy_reg = program->reserved_low_gprs + A9_COPY_REG;
+         ok = a9_emit_phys_spill_load(program, ins, copy_reg,
                                       mem_slot[sv] + c, num_spills) &&
-              a9_emit_phys_spill_store(program, ins, A9_COPY_REG,
+              a9_emit_phys_spill_store(program, ins, copy_reg,
                                        mem_slot[dv] + c, true, num_spills);
       }
    }
@@ -736,7 +757,7 @@ apple9_ra_lower_to_physical_vir(struct agx_apple9_vir_program *program,
    }
 
    memset(program->reserved_gprs, 0, sizeof(program->reserved_gprs));
-   for (unsigned r = 0; r < reserved && r < AGX_APPLE9_GPR_COUNT; ++r)
+   for (unsigned r = 0; r < reserved && r < AGX_MAX_GPR_COUNT; ++r)
       program->reserved_gprs[r] = true;
    program->max_phys_gpr = 0;
 
@@ -762,7 +783,7 @@ apple9_ra_lower_to_physical_vir(struct agx_apple9_vir_program *program,
       }
    }
 
-   const uint64_t all_live_hregs[3] = {~0ull, ~0ull, ~0ull};
+   const uint64_t all_live_hregs[4] = {~0ull, ~0ull, ~0ull, ~0ull};
    unsigned num_copies = 0, num_spills = 0;
    bool ok = true;
 
@@ -777,7 +798,7 @@ apple9_ra_lower_to_physical_vir(struct agx_apple9_vir_program *program,
          continue;
       }
 
-      uint64_t (*pcopy_live)[3] = NULL;
+      uint64_t (*pcopy_live)[4] = NULL;
       if (!a9_compute_block_pcopy_live(b, vcount, ssa_phys_hreg, is_half, spill,
                                        reserved, &pcopy_live)) {
          program->oom = true;
@@ -849,7 +870,7 @@ apple9_ra_lower_to_physical_vir(struct agx_apple9_vir_program *program,
          }
          if (ins->op == AGX_APPLE9_VIR_COLLECT) {
             unsigned w = ins->dst.comps;
-            struct apple9_ra_copy copies[4];
+            struct apple9_ra_copy copies[8];
             if (w > ARRAY_SIZE(copies)) {
                ok = false;
                break;
@@ -926,8 +947,8 @@ apple9_ra_lower_to_physical_vir(struct agx_apple9_vir_program *program,
                   break;
                }
                unsigned nc = 0;
-               uint64_t ret_live[3] = {0, 0, 0};
-               hreg_set_range(ret_live, 0, MIN2(reserved, AGX_APPLE9_GPR_COUNT) * 2u);
+               uint64_t ret_live[4] = {0, 0, 0, 0};
+               hreg_set_range(ret_live, 0, MIN2(reserved, (unsigned)AGX_MAX_GPR_COUNT) * 2u);
                for (unsigned s = 0; s < ins->nr_srcs; ++s) {
                   struct a9_src src = a9_src_at(ins, s);
                   if (!src.abi_reg || !a9_src_is_ssa(src))
@@ -1223,8 +1244,8 @@ apple9_ra_assign_rcache_with_dist(struct agx_apple9_vir_program *program,
                                   uint32_t max_dist)
 {
    agx_apple9_foreach_block(program, b) {
-      uint32_t next_use[AGX_APPLE9_HALF_REGISTER_COUNT];
-      for (unsigned h = 0; h < AGX_APPLE9_HALF_REGISTER_COUNT; ++h)
+      uint32_t next_use[AGX_MAX_HALF_REGISTER_COUNT];
+      for (unsigned h = 0; h < AGX_MAX_HALF_REGISTER_COUNT; ++h)
          next_use[h] = UINT32_MAX;
 
       uint32_t idx = 0;
@@ -1236,11 +1257,11 @@ apple9_ra_assign_rcache_with_dist(struct agx_apple9_vir_program *program,
 
          if (a9_dst_is_gpr(ins->dst) && ins->dst.comps > 0) {
             if (ins->dst.half && ins->dst.comps == 1 &&
-                ins->dst.value < AGX_APPLE9_GPR_COUNT) {
+                ins->dst.value < AGX_MAX_GPR_COUNT) {
                next_use[a9_hreg(ins->dst.value, ins->dst.hi)] = UINT32_MAX;
             } else {
                unsigned lo = ins->dst.value;
-               unsigned hi = MIN2(lo + ins->dst.comps, AGX_APPLE9_GPR_COUNT);
+               unsigned hi = MIN2(lo + ins->dst.comps, AGX_MAX_GPR_COUNT);
                for (unsigned r = lo; r < hi; ++r) {
                   next_use[r * 2u] = UINT32_MAX;
                   next_use[r * 2u + 1u] = UINT32_MAX;
@@ -1250,7 +1271,7 @@ apple9_ra_assign_rcache_with_dist(struct agx_apple9_vir_program *program,
 
          for (unsigned s = 0; s < ins->nr_srcs; ++s) {
             struct a9_src *ps = a9_src_ptr(ins, s);
-            if (!a9_src_is_gpr(*ps) || ps->value >= AGX_APPLE9_GPR_COUNT)
+            if (!a9_src_is_gpr(*ps) || ps->value >= AGX_MAX_GPR_COUNT)
                continue;
             if (ps->kill) {
                ps->cache = 0u;
@@ -1268,7 +1289,7 @@ apple9_ra_assign_rcache_with_dist(struct agx_apple9_vir_program *program,
 
          for (unsigned s = 0; s < ins->nr_srcs; ++s) {
             const struct a9_src src = a9_src_at(ins, s);
-            if (!a9_src_is_gpr(src) || src.value >= AGX_APPLE9_GPR_COUNT)
+            if (!a9_src_is_gpr(src) || src.value >= AGX_MAX_GPR_COUNT)
                continue;
             if (src.half) {
                next_use[a9_hreg(src.value, src.hi)] = idx;

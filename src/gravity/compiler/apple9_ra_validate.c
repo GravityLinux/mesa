@@ -385,12 +385,12 @@ validate_ssa_inner(void *mem_ctx, const struct agx_apple9_vir_program *program,
                             "instruction has nr_srcs=%u > max %u",
                             ins->nr_srcs, AGX_APPLE9_MAX_VIR_SRCS);
          if (ins->op == AGX_APPLE9_VIR_COLLECT &&
-             (comps < 2 || comps > 4 || ins->nr_srcs != comps))
+             (comps < 2 || comps > 8 || ins->nr_srcs != comps))
             return fail_err(err, b->index, pos,
                             "VIR_COLLECT arity mismatch: comps=%u nr_srcs=%u",
                             comps, ins->nr_srcs);
          if (ins->op == AGX_APPLE9_VIR_SPLIT &&
-             (comps < 1 || comps > 5 || ins->nr_srcs != 1 ||
+             (comps < 1 || comps > 8 || ins->nr_srcs != 1 ||
               !a9_src_is_ssa(a9_src_at(ins, 0))))
             return fail_err(err, b->index, pos,
                             "VIR_SPLIT contract violation: comps=%u nr_srcs=%u",
@@ -502,7 +502,7 @@ slot_state_name(uint8_t state)
 static inline struct reg_slot *
 mem_slot_ptr(struct reg_slot *base, unsigned m)
 {
-   return &base[AGX_APPLE9_HALF_REGISTER_COUNT + m];
+   return &base[AGX_MAX_HALF_REGISTER_COUNT + m];
 }
 
 static inline void
@@ -540,6 +540,8 @@ struct validate_ctx {
    const struct agx_apple9_vir_program *program;
    const struct apple9_ra_assignment *assign;
    const BITSET_WORD *pub_ssa;
+   unsigned max_gprs;
+   unsigned reserved_low_gprs;
    unsigned mem_slots;
    struct apple9_ra_validate_error *err;
 };
@@ -560,7 +562,8 @@ get_val_loc(const struct validate_ctx *vctx, uint32_t v,
    }
    if (a->half_reg) {
       uint8_t h = a->half_reg[v];
-      if (h >= AGX_APPLE9_HALF_REGISTER_COUNT)
+      unsigned r = a9_hreg_gpr(h);
+      if (r >= vctx->max_gprs || r < vctx->reserved_low_gprs)
          return false;
       if (a->is_half && BITSET_TEST(a->is_half, v)) {
          *out = apple9_ra_loc_hreg(h);
@@ -568,10 +571,11 @@ get_val_loc(const struct validate_ctx *vctx, uint32_t v,
       }
       if (h & 1u)
          return false;
-      *out = apple9_ra_loc_gpr(a9_hreg_gpr(h));
+      *out = apple9_ra_loc_gpr(r);
       return true;
    }
-   if (!a->gpr || a->gpr[v] >= AGX_APPLE9_GPR_COUNT)
+   if (!a->gpr || a->gpr[v] >= vctx->max_gprs ||
+       a->gpr[v] < vctx->reserved_low_gprs)
       return false;
    *out = apple9_ra_loc_gpr(a->gpr[v]);
    return true;
@@ -581,8 +585,8 @@ static bool
 validate_operand_loc(const struct validate_ctx *vctx,
                      const struct agx_apple9_vir_instr *ins, bool is_src,
                      unsigned src_base, uint32_t base_val, unsigned width,
-                     bool allow_mem, unsigned block_idx, unsigned pos,
-                     const char *label)
+                     unsigned align, unsigned max_gpr, bool allow_mem,
+                     unsigned block_idx, unsigned pos, const char *label)
 {
    struct apple9_ra_loc loc;
    if (!get_val_loc(vctx, base_val, &loc))
@@ -595,18 +599,31 @@ validate_operand_loc(const struct validate_ctx *vctx,
                          label, base_val, loc.value);
       return true;
    }
+   const unsigned op_bound =
+      max_gpr ? MIN2(vctx->max_gprs, max_gpr + 1u) : vctx->max_gprs;
    if (loc.kind == APPLE9_RA_LOC_HREG) {
       if (width != 1)
          return fail_err(vctx->err, block_idx, pos,
                          "%s multi-word tuple (width %u) cannot use 16-bit half-reg r%u%c",
                          label, width, a9_hreg_gpr(loc.value),
                          a9_hreg_hi(loc.value) ? 'h' : 'l');
+      unsigned r = a9_hreg_gpr(loc.value);
+      if (r < vctx->reserved_low_gprs || r >= op_bound)
+         return fail_err(vctx->err, block_idx, pos,
+                         "%s half-reg r%u%c violates GPR range [r%u..r%u]",
+                         label, r, a9_hreg_hi(loc.value) ? 'h' : 'l',
+                         vctx->reserved_low_gprs, op_bound ? op_bound - 1u : 0u);
       return true;
    }
-   if (loc.value + width > AGX_APPLE9_GPR_COUNT)
+   if (loc.value < vctx->reserved_low_gprs || loc.value + width > op_bound)
       return fail_err(vctx->err, block_idx, pos,
-                      "%s tuple (width %u) at r%u overflows GPR bank",
-                      label, width, loc.value);
+                      "%s tuple (width %u) at r%u violates GPR range [r%u..r%u]",
+                      label, width, loc.value, vctx->reserved_low_gprs,
+                      op_bound ? op_bound - 1u : 0u);
+   if (align > 1u && (loc.value % align) != 0u)
+      return fail_err(vctx->err, block_idx, pos,
+                      "%s tuple (width %u, align %u) at r%u is misaligned",
+                      label, width, align, loc.value);
    for (unsigned c = 1; c < width; ++c) {
       uint32_t lv = is_src ? agx_apple9_vir_src(ins, src_base + c) : (base_val + c);
       struct apple9_ra_loc lane;
@@ -628,8 +645,8 @@ validate_encoding_constraints(const struct validate_ctx *vctx,
       if (ins->op == AGX_APPLE9_VIR_COLLECT && a9_dst_is_ssa(ins->dst) &&
           !is_pub_ssa(vctx->program, vctx->pub_ssa, ins->dst.value))
          return validate_operand_loc(vctx, ins, false, 0, ins->dst.value,
-                                     vir_dest_comps(ins), false, block_idx,
-                                     pos, "VIR_COLLECT dest");
+                                     vir_dest_comps(ins), 1, 0, false,
+                                     block_idx, pos, "VIR_COLLECT dest");
       return true;
    }
 
@@ -641,13 +658,18 @@ validate_encoding_constraints(const struct validate_ctx *vctx,
    const bool allow_mem =
       ins->op == AGX_APPLE9_VIR_MOV || ins->op == AGX_APPLE9_VIR_PHI;
    unsigned comps = vir_dest_comps(ins);
+   struct apple9_ra_operand_group dg =
+      apple9_ra_dest_group_arch(vctx->program->arch, ins);
    if (comps > 0 && !is_pub_ssa(vctx->program, vctx->pub_ssa, ins->dst.value) &&
        !validate_operand_loc(vctx, ins, false, 0, ins->dst.value, comps,
-                             allow_mem, block_idx, pos, info->name))
+                             dg.align, dg.max_gpr, allow_mem, block_idx, pos,
+                             info->name))
       return false;
 
    for (unsigned s = 0; s < ins->nr_srcs; ) {
-      unsigned width = apple9_ra_source_group(ins, s).width;
+      struct apple9_ra_operand_group sg =
+         apple9_ra_source_group_arch(vctx->program->arch, ins, s);
+      unsigned width = sg.width;
       if (s + width > ins->nr_srcs)
          return fail_err(vctx->err, block_idx, pos,
                          "encoding %s src[%u] width %u exceeds nr_srcs %u",
@@ -656,9 +678,26 @@ validate_encoding_constraints(const struct validate_ctx *vctx,
       if (a9_src_is_ssa(src) &&
           !is_pub_ssa(vctx->program, vctx->pub_ssa, src.value) &&
           !validate_operand_loc(vctx, ins, true, s, src.value, width,
-                                allow_mem, block_idx, pos, info->name))
+                                sg.align, sg.max_gpr, allow_mem, block_idx,
+                                pos, info->name))
          return false;
       s += width;
+   }
+
+   if (dg.tie_src >= 0 && comps > 0 && a9_dst_is_ssa(ins->dst)) {
+      unsigned ts = (unsigned)dg.tie_src;
+      if (ts + comps > ins->nr_srcs)
+         return fail_err(vctx->err, block_idx, pos,
+                         "encoding %s tied src %u + width %u exceeds nr_srcs %u",
+                         info->name, ts, comps, ins->nr_srcs);
+      struct apple9_ra_loc dloc, sloc;
+      if (!get_val_loc(vctx, ins->dst.value, &dloc) ||
+          !get_val_loc(vctx, agx_apple9_vir_src(ins, ts), &sloc) ||
+          dloc.kind != APPLE9_RA_LOC_GPR || sloc.kind != APPLE9_RA_LOC_GPR ||
+          dloc.value != sloc.value)
+         return fail_err(vctx->err, block_idx, pos,
+                         "encoding %s tied dest r%u does not match src[%u] r%u",
+                         info->name, dloc.value, ts, sloc.value);
    }
    return true;
 }
@@ -711,9 +750,11 @@ step_phys_op(const struct validate_ctx *vctx, const struct agx_apple9_vir_instr 
 {
    struct apple9_ra_validate_error *err = check_errors ? vctx->err : NULL;
    struct a9_src s0 = ins->nr_srcs ? a9_src_at(ins, 0) : a9_src_none();
+   const unsigned lo = vctx->reserved_low_gprs, hi = vctx->max_gprs;
    switch (ins->op) {
    case AGX_APPLE9_VIR_MOV:
-      if (ins->dst.value >= AGX_APPLE9_GPR_COUNT || s0.value >= AGX_APPLE9_GPR_COUNT)
+      if (ins->dst.value < lo || ins->dst.value >= hi ||
+          s0.value < lo || s0.value >= hi)
          return fail_err(err, block_idx, pos,
                          "physical VIR_MOV out of GPR range (r%u <- r%u)",
                          ins->dst.value, s0.value);
@@ -731,7 +772,7 @@ step_phys_op(const struct validate_ctx *vctx, const struct agx_apple9_vir_instr 
       return true;
    case AGX_APPLE9_VIR_SWAP: {
       struct a9_src s1 = ins->nr_srcs >= 2 ? a9_src_at(ins, 1) : a9_src_none();
-      if (s0.value >= AGX_APPLE9_GPR_COUNT || s1.value >= AGX_APPLE9_GPR_COUNT)
+      if (s0.value < lo || s0.value >= hi || s1.value < lo || s1.value >= hi)
          return fail_err(err, block_idx, pos, "VIR_SWAP operand out of GPR range");
       if (s0.half != s1.half)
          return fail_err(err, block_idx, pos,
@@ -744,16 +785,16 @@ step_phys_op(const struct validate_ctx *vctx, const struct agx_apple9_vir_instr 
          cur[h0] = cur[h1];
          cur[h1] = tmp;
       } else {
-         for (unsigned hi = 0; hi < 2; ++hi) {
-            struct reg_slot tmp = cur[s0.value * 2u + hi];
-            cur[s0.value * 2u + hi] = cur[s1.value * 2u + hi];
-            cur[s1.value * 2u + hi] = tmp;
+         for (unsigned h_bit = 0; h_bit < 2; ++h_bit) {
+            struct reg_slot tmp = cur[s0.value * 2u + h_bit];
+            cur[s0.value * 2u + h_bit] = cur[s1.value * 2u + h_bit];
+            cur[s1.value * 2u + h_bit] = tmp;
          }
       }
       return true;
    }
    case AGX_APPLE9_VIR_IMM:
-      if (ins->dst.value >= AGX_APPLE9_GPR_COUNT)
+      if (ins->dst.value < lo || ins->dst.value >= hi)
          return fail_err(err, block_idx, pos,
                          "physical VIR_IMM dest r%u out of GPR range", ins->dst.value);
       if (ins->dst.half) {
@@ -766,7 +807,7 @@ step_phys_op(const struct validate_ctx *vctx, const struct agx_apple9_vir_instr 
       }
       return true;
    case AGX_APPLE9_VIR_SPILL_LOAD:
-      if (ins->dst.value >= AGX_APPLE9_GPR_COUNT || ins->immediate >= vctx->mem_slots)
+      if (ins->dst.value < lo || ins->dst.value >= hi || ins->immediate >= vctx->mem_slots)
          return fail_err(err, block_idx, pos,
                          "VIR_SPILL_LOAD out of bounds (r%u <- m%u, max_mem=%u)",
                          ins->dst.value, ins->immediate, vctx->mem_slots);
@@ -780,17 +821,17 @@ step_phys_op(const struct validate_ctx *vctx, const struct agx_apple9_vir_instr 
       }
       return true;
    case AGX_APPLE9_VIR_SPILL_STORE:
-      if (s0.value >= AGX_APPLE9_GPR_COUNT || ins->immediate >= vctx->mem_slots)
+      if (s0.value < lo || s0.value >= hi || ins->immediate >= vctx->mem_slots)
          return fail_err(err, block_idx, pos,
                          "VIR_SPILL_STORE out of bounds (m%u <- r%u, max_mem=%u)",
                          ins->immediate, s0.value, vctx->mem_slots);
       if (s0.half) {
          *mem_slot_ptr(cur, ins->immediate) = cur[a9_hreg(s0.value, s0.hi)];
       } else {
-         struct reg_slot lo = cur[s0.value * 2u];
-         struct reg_slot hi = cur[s0.value * 2u + 1u];
+         struct reg_slot lo_slot = cur[s0.value * 2u];
+         struct reg_slot hi_slot = cur[s0.value * 2u + 1u];
          *mem_slot_ptr(cur, ins->immediate) =
-            slot_equal(lo, hi) ? lo : (struct reg_slot){ 0 };
+            slot_equal(lo_slot, hi_slot) ? lo_slot : (struct reg_slot){ 0 };
       }
       return true;
    default:
@@ -800,7 +841,7 @@ step_phys_op(const struct validate_ctx *vctx, const struct agx_apple9_vir_instr 
 
 static inline void
 live_hreg_delta(const struct validate_ctx *vctx, BITSET_WORD *live_scratch,
-                uint16_t hreg_live_count[AGX_APPLE9_HALF_REGISTER_COUNT],
+                uint16_t hreg_live_count[AGX_MAX_HALF_REGISTER_COUNT],
                 uint32_t v, bool add)
 {
    if (v >= vctx->program->value_count)
@@ -866,7 +907,7 @@ step_block_regfile(const struct validate_ctx *vctx, struct agx_apple9_block *b,
       }
 
       memset(live_scratch, 0, live_words * sizeof(BITSET_WORD));
-      uint16_t hreg_live_count[AGX_APPLE9_HALF_REGISTER_COUNT] = {0};
+      uint16_t hreg_live_count[AGX_MAX_HALF_REGISTER_COUNT] = {0};
       unsigned v;
       BITSET_FOREACH_SET(v, block_live_out, program->value_count)
          live_hreg_delta(vctx, live_scratch, hreg_live_count, v, true);
@@ -1012,7 +1053,8 @@ step_block_regfile(const struct validate_ctx *vctx, struct agx_apple9_block *b,
 
       /* Check AGX_APPLE9_OPERAND_CLOBBER legality and invalidate clobbered slots. */
       for (unsigned s = 0; s < ins->nr_srcs; ) {
-         struct apple9_ra_operand_group sg = apple9_ra_source_group(ins, s);
+         struct apple9_ra_operand_group sg =
+            apple9_ra_source_group_arch(program->arch, ins, s);
          if (sg.clobber) {
             for (unsigned c = 0; c < sg.width && s + c < ins->nr_srcs; ++c) {
                struct a9_src src = a9_src_at(ins, s + c);
@@ -1033,15 +1075,16 @@ step_block_regfile(const struct validate_ctx *vctx, struct agx_apple9_block *b,
          s += sg.width;
       }
 
-      /* Check reuse_killed legality when destination register overlaps a source. */
+      /* Check reuse_killed & tied-operand legality when destination overlaps a source. */
       if (check_errors && comps > 0 && !agx_apple9_vir_is_pseudo(ins) &&
           !is_pub_ssa(program, pub_ssa, ins->dst.value)) {
          struct apple9_ra_loc dloc;
          unsigned d_lo = 0, d_hi = 0;
          if (get_val_loc(vctx, ins->dst.value, &dloc) &&
              loc_hreg_range(dloc, comps, &d_lo, &d_hi)) {
-            bool reuse_ok = agx_apple9_vir_opcode_info(ins->op) &&
-                            apple9_ra_dest_group(ins).reuse_killed;
+            struct apple9_ra_operand_group dg =
+               apple9_ra_dest_group_arch(program->arch, ins);
+            bool reuse_ok = agx_apple9_vir_opcode_info(ins->op) && dg.reuse_killed;
             for (unsigned s = 0; s < ins->nr_srcs; ++s) {
                struct a9_src src = a9_src_at(ins, s);
                struct apple9_ra_loc sloc;
@@ -1051,7 +1094,9 @@ step_block_regfile(const struct validate_ctx *vctx, struct agx_apple9_block *b,
                    !loc_hreg_range(sloc, 1u, &s_lo, &s_hi) ||
                    s_hi <= d_lo || s_lo >= d_hi)
                   continue;
-               if (!reuse_ok || src.retain) {
+               bool is_tied_src = dg.tie_src >= 0 && s >= (unsigned)dg.tie_src &&
+                                  s < (unsigned)dg.tie_src + comps;
+               if ((!reuse_ok && !is_tied_src) || src.retain) {
                   fail_err(vctx->err, b->index, pos,
                            "illegal reuse_killed: dest r%u overlaps %s src[%u] r%u",
                            a9_hreg_gpr(d_lo), src.retain ? "retained" : "forbidden",
@@ -1175,7 +1220,7 @@ validate_post_ra_inner(void *mem_ctx,
       return fail_err(err, UINT_MAX, UINT_MAX, "OOM in post-RA validator");
    unsigned vcount = MAX2(program->value_count, 1u);
    unsigned live_words = BITSET_WORDS(vcount);
-   unsigned total_slots = AGX_APPLE9_HALF_REGISTER_COUNT + mem_slots;
+   unsigned total_slots = AGX_MAX_HALF_REGISTER_COUNT + mem_slots;
    if (live_words > (SIZE_MAX / 2) / sizeof(BITSET_WORD) ||
        num_blocks > (SIZE_MAX / 2) / sizeof(BITSET_WORD) / live_words ||
        num_blocks > (SIZE_MAX / 2) / sizeof(struct reg_slot) / total_slots)
@@ -1207,8 +1252,15 @@ validate_post_ra_inner(void *mem_ctx,
    if (!apple9_ra_liveness_run((struct agx_apple9_vir_program *)program, &lcfg))
       return fail_err(err, UINT_MAX, UINT_MAX, "OOM computing liveness");
 
+   const unsigned arch_gprs = agx_arch_gpr_count(program->arch);
+   const unsigned max_gprs =
+      (assign && assign->max_gprs) ? MIN2(assign->max_gprs, arch_gprs) : arch_gprs;
+   const unsigned reserved_low_gprs =
+      MAX2((unsigned)program->reserved_low_gprs,
+           assign ? assign->reserved_low_gprs : 0u);
    const struct validate_ctx vctx = {
       .program = program, .assign = assign, .pub_ssa = pub_ssa,
+      .max_gprs = max_gprs, .reserved_low_gprs = reserved_low_gprs,
       .mem_slots = mem_slots, .err = err,
    };
 

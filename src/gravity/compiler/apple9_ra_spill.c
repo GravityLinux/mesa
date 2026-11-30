@@ -340,9 +340,9 @@ loops_exited(const struct spill_loop_interval *loops, unsigned num_loops,
  * ------------------------------------------------------------------------- */
 
 struct spill_block {
-   uint32_t W_exit[AGX_APPLE9_GPR_COUNT];
+   uint32_t W_exit[AGX_MAX_GPR_COUNT];
    unsigned nW_exit;
-   uint32_t W_entry[AGX_APPLE9_GPR_COUNT];
+   uint32_t W_entry[AGX_MAX_GPR_COUNT];
    unsigned nW_entry;
    uint32_t *S_exit;
    unsigned nS_exit;
@@ -623,7 +623,7 @@ limit_W(struct spill_ctx *ctx, struct agx_apple9_vir_instr *I, unsigned m)
    if (ctx->nW <= m)
       return;
 
-   struct candidate candidates[AGX_APPLE9_GPR_COUNT * 2];
+   struct candidate candidates[AGX_MAX_GPR_COUNT * 2];
    unsigned j = 0, v;
    BITSET_FOREACH_SET(v, ctx->W, ctx->n) {
       assert(j < ARRAY_SIZE(candidates));
@@ -1636,8 +1636,9 @@ apple9_ra_spill(struct agx_apple9_vir_program *program,
 
    struct apple9_ra_spill_options opts =
       opts_in ? *opts_in : apple9_ra_spill_default_options();
-   if (opts.max_gprs == 0 || opts.max_gprs > AGX_APPLE9_GPR_COUNT)
-      opts.max_gprs = AGX_APPLE9_GPR_COUNT;
+   const unsigned arch_gprs = agx_arch_gpr_count(program->arch);
+   if (opts.max_gprs == 0 || opts.max_gprs > arch_gprs)
+      opts.max_gprs = arch_gprs;
    if (!program->blocks || program->value_count == 0)
       return true;
 
