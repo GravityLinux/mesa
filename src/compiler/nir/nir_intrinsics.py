@@ -3451,3 +3451,12 @@ intrinsic("mesh_submit_channel_apple9_agx", [1, 1])
 # Both words are read from a contiguous 32-bit register pair. src1 has no
 # qualified semantic interpretation; native completion supplies measured-safe 0.
 intrinsic("mesh_submit_scalar_apple9_agx", [1, 1])
+
+# Apple10 (G17G) 16x16x16 SIMD-group matrix multiply-accumulate on the neural
+# accelerator: result = A * B + C for the whole subgroup. Every lane holds 8
+# elements of each matrix in one shared layout. A and B are packed 32-bit
+# words (4 for 16-bit elements, 2 for 8-bit elements); C and the result hold
+# 8 32-bit values (f32 for float inputs, i32 for 8-bit integer inputs).
+# FLAGS: bits 0-1 A type, bits 2-3 B type (0 bf16, 1 f16, 2 u8, 3 s8).
+intrinsic("mma16_agx", src_comp=[0, 0, 8], dest_comp=8, bit_sizes=[32],
+          indices=[FLAGS], flags=SUBGROUP_FLAGS)
