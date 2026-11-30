@@ -340,6 +340,14 @@ size_t agx_apple9_build_linked_stub_4(uint8_t *out, size_t capacity,
                                       uint64_t second, uint64_t third,
                                       uint64_t fourth);
 
+/* Byte capacity for an Apple10 (G17G) 2..5-stage linked body stub (push 4B +
+ * up to 4 * (call 10B + exec_pop 4B) + tail-branch 10B + stop 4B = 74 bytes,
+ * rounded up for alignment). */
+#define AGX_APPLE10_LINKED_STUB_MAX_BYTES 80
+size_t agx_apple10_build_linked_stub(uint8_t *out, size_t capacity,
+                                     uint64_t code_va, const uint64_t *stages,
+                                     unsigned nstages);
+
 /* Maximum byte length of a per-sample trampoline built by
  * agx_apple9_build_per_sample_trampoline[_prologs] (4 samples + up to 2
  * prologs + tile + ZS = 256 bytes). */
@@ -363,6 +371,11 @@ size_t agx_apple9_build_per_sample_trampoline(
    uint8_t *out, size_t capacity, uint64_t code_va, uint8_t samples,
    uint64_t prolog_addr, uint64_t main_addr, uint64_t epilog_addr,
    uint16_t tile_access_mode, bool emit_zs_release, bool emit_tile_fence);
+size_t agx_apple10_build_per_sample_trampoline_prologs(
+   uint8_t *out, size_t capacity, uint64_t code_va, uint8_t samples,
+   uint64_t prolog1_addr, uint64_t prolog2_addr, uint64_t main_addr,
+   uint64_t epilog_addr, uint16_t tile_access_mode, bool emit_zs_release,
+   bool emit_tile_fence);
 
 #define AGX_APPLE9_PPP_STATIC_SIZE 0xc0
 void agx_apple9_build_ppp_static(const struct agx_apple9_render_pipeline *pipeline,

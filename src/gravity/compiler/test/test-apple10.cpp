@@ -4,6 +4,7 @@
  */
 
 #include "agx_apple10_pack.h"
+#include "agx_apple9_encoding.h"
 #include "agx_apple9_ir.h"
 #include "agx_apple9_ir_priv.h"
 #include "agx_compile_apple9.h"
@@ -254,7 +255,8 @@ TEST(Apple10Packer, ControlFlowAndBranchBounds)
    int64_t decoded = (int64_t)get_field(far, disp_bits, 19) << 1;
    decoded |= ~(int64_t)0 << 20;
    EXPECT_EQ(decoded, -100000);
-   EXPECT_FALSE(agx_apple10_encode_branch(far, true, 1 << 19));
+   EXPECT_FALSE(agx_apple10_encode_branch(far, true, INT64_C(1) << 47));
+   EXPECT_FALSE(agx_apple10_encode_branch(far, true, -(INT64_C(1) << 47) - 2));
    EXPECT_FALSE(agx_apple10_encode_branch(far, true, 3));
 }
 
@@ -1486,4 +1488,166 @@ TEST(Apple10Packer, IndirectMemoryBasePairUpperBound)
    agx_apple9_vir_instr oob = make_indirect_ld(125);
    EXPECT_FALSE(agx_apple9_pack_vir_instruction_arch(&oob, AGX_ARCH_APPLE10,
                                                      &packed, nullptr));
+}
+
+TEST(Apple10Packer, AbiReturnAndWideRelTargets)
+{
+   /* 1. ABI_RETURN encoding (8 bytes) with wait masks across slots 0..5. */
+   struct agx_apple9_packed_instruction packed = {};
+   agx_apple9_vir_instr ret =
+      mk_a10(AGX_APPLE9_VIR_ABI_RETURN, a9_dst_none(), {}, 0);
+   ASSERT_TRUE(agx_apple9_pack_vir_instruction_arch(&ret, AGX_ARCH_APPLE10,
+                                                    &packed, nullptr));
+   EXPECT_EQ(packed.length, 8u);
+   EXPECT_EQ(hex_of(packed.bytes, packed.length), "270004002000a502");
+
+   ret.wait_mask = BITFIELD_BIT(0);
+   ASSERT_TRUE(agx_apple9_pack_vir_instruction_arch(&ret, AGX_ARCH_APPLE10,
+                                                    &packed, nullptr));
+   EXPECT_EQ(hex_of(packed.bytes, packed.length), "270404002000a502");
+
+   ret.wait_mask = BITFIELD_BIT(1) | BITFIELD_BIT(2) | BITFIELD_BIT(3) |
+                   BITFIELD_BIT(4) | BITFIELD_BIT(5);
+   ASSERT_TRUE(agx_apple9_pack_vir_instruction_arch(&ret, AGX_ARCH_APPLE10,
+                                                    &packed, nullptr));
+   EXPECT_EQ(hex_of(packed.bytes, packed.length), "277804002000a582");
+
+   /* 2. Golden Apple10 CALL & wide branch displacements beyond +/-512 KB. */
+   uint8_t call_bytes[10];
+   ASSERT_TRUE(agx_apple10_encode_call(call_bytes, -0x84));
+   EXPECT_EQ(hex_of(call_bytes, 10), "7e7fdb1e1f00ffc7ff7f");
+
+   ASSERT_TRUE(agx_apple10_encode_call(call_bytes, -0x151dbc));
+   EXPECT_EQ(hex_of(call_bytes, 10), "7e18991e1500fec7ff7f");
+
+   ASSERT_TRUE(agx_apple10_encode_call(call_bytes, -0x26075a));
+   EXPECT_EQ(hex_of(call_bytes, 10), "fe1e331e1300fdc7ff7f");
+
+   /* Wide positive & +/-2 GiB branch displacements across USC arena. */
+   uint8_t br_bytes[10];
+   ASSERT_TRUE(agx_apple10_encode_branch(br_bytes, true, 0x26075a));
+   EXPECT_EQ(br_bytes[0] & 0x7fu, 0x5eu);
+   EXPECT_EQ(br_bytes[6], 0x02u);
+   EXPECT_EQ(br_bytes[7], 0x00u);
+   EXPECT_EQ(br_bytes[8], 0x00u);
+   EXPECT_EQ(br_bytes[9], 0x00u);
+
+   ASSERT_TRUE(agx_apple10_encode_branch(br_bytes, true, INT64_C(0x7ffffffe)));
+   ASSERT_TRUE(agx_apple10_encode_branch(br_bytes, true, -INT64_C(0x80000000)));
+   EXPECT_FALSE(agx_apple10_encode_call(call_bytes, 3));
+}
+
+TEST(Apple10Packer, LinkedPrologAndEpilogPartsCompile)
+{
+   /* 1. Apple10 VS prolog compiles cleanly and ends with Apple10 ABI_RETURN. */
+   struct agx_apple9_vertex_prolog_key vkey = {};
+   vkey.arch = AGX_ARCH_APPLE10;
+   vkey.iface.attribs_read = BITFIELD_BIT(0);
+   vkey.iface.attrib_mask[0] = 0xf;
+   vkey.iface.uses_prolog = true;
+   vkey.format[0] = PIPE_FORMAT_R32G32B32A32_FLOAT;
+   vkey.stride[0] = 16;
+   vkey.buffer[0] = 0;
+   vkey.draw_params_ubo = 1;
+   vkey.buffer_descriptor_ubo = 2;
+
+   struct agx_shader_part vpart = {};
+   const char *reason = nullptr;
+   ASSERT_TRUE(agx_compile_apple9_vertex_prolog_key(&vkey, &vpart, &reason))
+      << (reason ?: "");
+   ASSERT_GE(vpart.info.main_size, 8u);
+   const auto *vbin = static_cast<const uint8_t *>(vpart.binary);
+   /* Ends with Apple10 8-byte ABI_RETURN (opcode a5 02/82), never Apple9 8f 02 54 00. */
+   EXPECT_EQ(vbin[vpart.info.main_size - 2], 0xa5u);
+   EXPECT_EQ(vbin[vpart.info.main_size - 1] & 0x7fu, 0x02u);
+   free(vpart.binary);
+
+   /* 2. Apple10 FS epilog compiles cleanly (both normal tail and per-sample ABI_RETURN). */
+   for (bool per_sample : {false, true}) {
+      struct agx_apple9_fs_epilog_key ekey = {};
+      ekey.arch = AGX_ARCH_APPLE10;
+      ekey.iface.outputs_written = BITFIELD_BIT(0);
+      ekey.iface.uses_epilog = true;
+      ekey.nr_targets = 1;
+      ekey.blend[0].rgb_func = PIPE_BLEND_ADD;
+      ekey.blend[0].alpha_func = PIPE_BLEND_ADD;
+      ekey.blend[0].rgb_src = PIPE_BLENDFACTOR_ONE;
+      ekey.blend[0].rgb_dst = PIPE_BLENDFACTOR_ZERO;
+      ekey.blend[0].alpha_src = PIPE_BLENDFACTOR_ONE;
+      ekey.blend[0].alpha_dst = PIPE_BLENDFACTOR_ZERO;
+      ekey.blend[0].format = PIPE_FORMAT_R8G8B8A8_UNORM;
+      ekey.blend[0].colormask = 0xf;
+      ekey.blend[0].samples = per_sample ? 4 : 1;
+      ekey.per_sample = per_sample;
+      struct agx_shader_part epart = {};
+      reason = nullptr;
+      ASSERT_TRUE(agx_compile_apple9_fragment_epilog_key(&ekey, &epart, &reason))
+         << (reason ?: "");
+      ASSERT_GE(epart.info.main_size, 8u);
+      const auto *ebin = static_cast<const uint8_t *>(epart.binary);
+      if (per_sample) {
+         EXPECT_EQ(ebin[epart.info.main_size - 2], 0xa5u);
+         EXPECT_EQ(ebin[epart.info.main_size - 1] & 0x7fu, 0x02u);
+      }
+      free(epart.binary);
+   }
+
+   /* 3. Apple10 cull and line-stipple prologs compile cleanly and return via ABI_RETURN. */
+   {
+      struct agx_apple9_cull_prolog_key ckey = {};
+      ckey.arch = AGX_ARCH_APPLE10;
+      ckey.count = 2;
+      ckey.cf_base = 4;
+      ckey.standalone = false;
+      struct agx_shader_part cpart = {};
+      reason = nullptr;
+      ASSERT_TRUE(agx_compile_apple9_cull_prolog(&ckey, &cpart, &reason))
+         << (reason ?: "");
+      ASSERT_GE(cpart.info.main_size, 8u);
+      const auto *cbin = static_cast<const uint8_t *>(cpart.binary);
+      EXPECT_EQ(cbin[cpart.info.main_size - 2], 0xa5u);
+      EXPECT_EQ(cbin[cpart.info.main_size - 1] & 0x7fu, 0x02u);
+      free(cpart.binary);
+
+      struct agx_apple9_stipple_prolog_key skey = {};
+      skey.arch = AGX_ARCH_APPLE10;
+      skey.cf_base = 4;
+      skey.standalone = false;
+      struct agx_shader_part spart = {};
+      reason = nullptr;
+      ASSERT_TRUE(agx_compile_apple9_stipple_prolog(&skey, &spart, &reason))
+         << (reason ?: "");
+      ASSERT_GE(spart.info.main_size, 8u);
+      const auto *sbin = static_cast<const uint8_t *>(spart.binary);
+      EXPECT_EQ(sbin[spart.info.main_size - 2], 0xa5u);
+      EXPECT_EQ(sbin[spart.info.main_size - 1] & 0x7fu, 0x02u);
+      free(spart.binary);
+   }
+
+   /* 4. Apple10 epilog-mode FS main compiles cleanly and returns via Apple10 ABI_RETURN. */
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
+                                                  &apple9_nir_options,
+                                                  "a10_fs_epilog_main");
+   nir_def *c = nir_imm_vec4(&b, 0.25f, 0.5f, 0.75f, 1.0f);
+   nir_store_output(&b, c, nir_imm_int(&b, 0),
+                    .base = 0, .write_mask = 0xf,
+                    .src_type = nir_type_float32,
+                    .io_semantics = {.location = FRAG_RESULT_DATA0, .num_slots = 1});
+   struct agx_apple9_blend blend = {};
+   blend.format = PIPE_FORMAT_R8G8B8A8_UNORM;
+   blend.colormask = 0xf;
+   blend.samples = 1;
+   blend.use_epilog = true;
+   struct agx_shader_part fpart = {};
+   reason = nullptr;
+   ASSERT_TRUE(agx_compile_apple9_fragment_mrt_arch(
+                  b.shader, AGX_ARCH_APPLE10, nullptr, &blend, 1, &fpart, &reason))
+      << (reason ?: "");
+   ASSERT_TRUE(fpart.info.apple9_fs_epilog.uses_epilog);
+   ASSERT_GE(fpart.info.main_size, 8u);
+   const auto *fbin = static_cast<const uint8_t *>(fpart.binary);
+   EXPECT_EQ(fbin[fpart.info.main_size - 2], 0xa5u);
+   EXPECT_EQ(fbin[fpart.info.main_size - 1] & 0x7fu, 0x02u);
+   free(fpart.binary);
+   ralloc_free(b.shader);
 }

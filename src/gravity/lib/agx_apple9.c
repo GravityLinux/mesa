@@ -550,12 +550,15 @@ agx_apple9_prepare_compute_dispatch_alloc(
    const bool inline_setup = apple10 && preamble_address;
    const uint8_t *setup = NULL;
    if (inline_setup) {
-      const uint64_t bo_va = body->bo->va->addr;
-      if (preamble_address < bo_va ||
-          preamble_address - bo_va > body->bo->size ||
-          profile->preamble_size > body->bo->size - (preamble_address - bo_va))
+      struct agx_bo *pbo = body->preamble_bo ? body->preamble_bo : body->bo;
+      if (!pbo)
          return false;
-      const uint8_t *binary = agx_bo_map(body->bo);
+      const uint64_t bo_va = pbo->va->addr;
+      if (preamble_address < bo_va ||
+          preamble_address - bo_va > pbo->size ||
+          profile->preamble_size > pbo->size - (preamble_address - bo_va))
+         return false;
+      const uint8_t *binary = agx_bo_map(pbo);
       if (!binary)
          return false;
       setup = binary + (preamble_address - bo_va);
@@ -1421,6 +1424,148 @@ agx_apple9_build_per_sample_trampoline(
 }
 
 static bool
+apple10_emit_call_pop(uint8_t *out, size_t capacity, size_t *pos,
+                      uint64_t code_va, uint64_t target)
+{
+   if (*pos + 14 > capacity)
+      return false;
+   int64_t disp = (int64_t)target - (int64_t)(code_va + *pos);
+   if (disp < -(int64_t)UINT32_MAX || disp > UINT32_MAX ||
+       !agx_apple10_encode_call(out + *pos, disp))
+      return false;
+   *pos += 10;
+   if (!agx_apple10_encode_exec_pop(out + *pos, 2))
+      return false;
+   *pos += 4;
+   return true;
+}
+
+static bool
+apple10_emit_tile_ctrl(uint8_t *out, size_t capacity, size_t *pos, bool access,
+                       uint16_t mode)
+{
+   static const uint8_t entry[6] = {0x07, 0x30, 0x00, 0x05, 0x00, 0x00};
+   static const uint8_t colour_acquire[6] = {0xe7, 0x47, 0x00, 0x05, 0x00, 0x00};
+   static const uint8_t colour_release[6] = {0xe7, 0x17, 0x00, 0x04, 0x00, 0x00};
+   static const uint8_t zs_release[6] = {0x0f, 0x00, 0x00, 0x04, 0x00, 0x00};
+   const uint8_t *bytes = NULL;
+   if (access) {
+      if (mode == 0x600 || mode == 0x700)
+         bytes = entry;
+      else if ((mode & ~0xfcu) == 0x800)
+         bytes = colour_acquire;
+   } else {
+      if (mode == 1)
+         bytes = zs_release;
+      else if ((mode & ~0xfcu) == 0x200)
+         bytes = colour_release;
+   }
+   if (!bytes || *pos + 6 > capacity)
+      return false;
+   memcpy(out + *pos, bytes, 6);
+   *pos += 6;
+   return true;
+}
+
+size_t
+agx_apple10_build_linked_stub(uint8_t *out, size_t capacity, uint64_t code_va,
+                              const uint64_t *stages, unsigned nstages)
+{
+   if (!out || !stages || nstages < 2 || nstages > 5 || (code_va & 1))
+      return 0;
+   for (unsigned i = 0; i < nstages; ++i) {
+      if (!stages[i] || (stages[i] & 1))
+         return 0;
+   }
+   const size_t needed = 4 + (size_t)(nstages - 1) * 14 + 10 + 4;
+   if (capacity < needed)
+      return 0;
+
+   size_t pos = 0;
+   agx_apple10_encode_call_push(out + pos);
+   pos += 4;
+   for (unsigned i = 0; i + 1 < nstages; ++i) {
+      if (!apple10_emit_call_pop(out, capacity, &pos, code_va, stages[i]))
+         return 0;
+   }
+   int64_t jmp_disp = (int64_t)stages[nstages - 1] - (int64_t)(code_va + pos);
+   if (jmp_disp < -(int64_t)UINT32_MAX || jmp_disp > UINT32_MAX ||
+       !agx_apple10_encode_rel_target(out + pos, 0x5e, jmp_disp))
+      return 0;
+   pos += 10;
+   apple9_put_u32(out + pos, 0x0e);
+   pos += 4;
+   return pos;
+}
+
+size_t
+agx_apple10_build_per_sample_trampoline_prologs(
+   uint8_t *out, size_t capacity, uint64_t code_va, uint8_t samples,
+   uint64_t prolog1_addr, uint64_t prolog2_addr, uint64_t main_addr,
+   uint64_t epilog_addr, uint16_t tile_access_mode, bool emit_zs_release,
+   bool emit_tile_fence)
+{
+   if (!out || !main_addr || !epilog_addr ||
+       (samples != 1 && samples != 2 && samples != 4) ||
+       ((code_va | prolog1_addr | prolog2_addr | main_addr | epilog_addr) & 1) ||
+       (tile_access_mode != 0 && tile_access_mode != 0x600 &&
+        tile_access_mode != 0x700))
+      return 0;
+
+   size_t pos = 0;
+   if (pos + 4 > capacity)
+      return 0;
+   agx_apple10_encode_call_push(out + pos);
+   pos += 4;
+
+   if (prolog1_addr &&
+       !apple10_emit_call_pop(out, capacity, &pos, code_va, prolog1_addr))
+      return 0;
+   if (prolog2_addr &&
+       !apple10_emit_call_pop(out, capacity, &pos, code_va, prolog2_addr))
+      return 0;
+
+   if (tile_access_mode &&
+       !apple10_emit_tile_ctrl(out, capacity, &pos, true, tile_access_mode))
+      return 0;
+   if (emit_tile_fence &&
+       !apple10_emit_tile_ctrl(out, capacity, &pos, true, 0x80c))
+      return 0;
+
+   for (unsigned s = 0; s < samples; ++s) {
+      if (pos + 8 > capacity ||
+          !agx_apple9_encode_literal32(out + pos,
+                                       AGX_APPLE9_SAMPLE_MASK_ABI_REG,
+                                       1u << s))
+         return 0;
+      pos += 8;
+      if (!apple10_emit_call_pop(out, capacity, &pos, code_va, main_addr))
+         return 0;
+      if (pos + 8 > capacity ||
+          !agx_apple9_encode_literal32(out + pos,
+                                       AGX_APPLE9_SAMPLE_MASK_ABI_REG,
+                                       1u << s))
+         return 0;
+      pos += 8;
+      if (!apple10_emit_call_pop(out, capacity, &pos, code_va, epilog_addr))
+         return 0;
+   }
+
+   if (emit_zs_release &&
+       !apple10_emit_tile_ctrl(out, capacity, &pos, false, 1))
+      return 0;
+   if (emit_tile_fence &&
+       !apple10_emit_tile_ctrl(out, capacity, &pos, false, 0x020c))
+      return 0;
+
+   if (pos + 4 > capacity)
+      return 0;
+   apple9_put_u32(out + pos, 0x0e);
+   pos += 4;
+   return pos;
+}
+
+static bool
 apple9_build_body_entry(uint8_t *out, uint64_t entry, uint64_t body)
 {
    int64_t displacement = (int64_t)body - (int64_t)entry;
@@ -1496,16 +1641,19 @@ agx_apple9_prepare_graphics_stage(
       if (shader->binary) {
          setup = shader->binary + shader->preamble_offset;
       } else {
+         struct agx_bo *pbo = body->preamble_bo ? body->preamble_bo : body->bo;
+         if (!pbo)
+            return false;
          const uint64_t preamble_va =
             (shader->preamble_base ?: body->addr) + shader->preamble_offset;
-         if (preamble_va < body->bo->va->addr ||
-             preamble_va - body->bo->va->addr > body->bo->size ||
-             setup_size > body->bo->size - (preamble_va - body->bo->va->addr))
+         if (preamble_va < pbo->va->addr ||
+             preamble_va - pbo->va->addr > pbo->size ||
+             setup_size > pbo->size - (preamble_va - pbo->va->addr))
             return false;
-         const uint8_t *binary = agx_bo_map(body->bo);
+         const uint8_t *binary = agx_bo_map(pbo);
          if (!binary)
             return false;
-         setup = binary + (preamble_va - body->bo->va->addr);
+         setup = binary + (preamble_va - pbo->va->addr);
       }
    }
 

@@ -840,6 +840,26 @@ struct hk_apple9_linked_build_ctx {
    struct agx_shader_body *first, *second, *third, *fourth, *fifth;
 };
 
+static struct agx_bo *
+hk_apple9_find_preamble_bo(const struct hk_apple9_linked_build_ctx *ctx,
+                           uint64_t preamble_addr)
+{
+   if (!preamble_addr)
+      return NULL;
+   const struct agx_shader_body *bodies[5] = {
+      ctx->first, ctx->second, ctx->third, ctx->fourth, ctx->fifth,
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(bodies); ++i) {
+      if (!bodies[i] || !bodies[i]->bo)
+         continue;
+      struct agx_bo *bo = bodies[i]->bo;
+      if (preamble_addr >= bo->va->addr &&
+          preamble_addr - bo->va->addr < bo->size)
+         return bo;
+   }
+   return NULL;
+}
+
 static struct hk_apple9_lru_entry *
 hk_apple9_build_linked_entry(struct hk_device *dev, const void *key_ptr,
                              const void *ctx_ptr)
@@ -847,7 +867,31 @@ hk_apple9_build_linked_entry(struct hk_device *dev, const void *key_ptr,
    const struct hk_apple9_linked_entry_key *key = key_ptr;
    const struct hk_apple9_linked_build_ctx *ctx = ctx_ptr;
    struct agx_shader_body *raw_stub = NULL;
-   if (ctx->fourth) {
+   const bool apple10 = agx_is_apple10(&dev->dev);
+   if (apple10) {
+      uint64_t stages[5];
+      unsigned nstages = 0;
+      if (ctx->first)
+         stages[nstages++] = ctx->first->addr;
+      if (ctx->second)
+         stages[nstages++] = ctx->second->addr;
+      if (ctx->third)
+         stages[nstages++] = ctx->third->addr;
+      if (ctx->fourth)
+         stages[nstages++] = ctx->fourth->addr;
+      if (ctx->fifth)
+         stages[nstages++] = ctx->fifth->addr;
+      void *map = NULL;
+      raw_stub = hk_apple9_body_alloc_raw(dev, AGX_APPLE10_LINKED_STUB_MAX_BYTES,
+                                          &map);
+      if (!raw_stub)
+         return NULL;
+      if (!agx_apple10_build_linked_stub(map, AGX_APPLE10_LINKED_STUB_MAX_BYTES,
+                                         raw_stub->addr, stages, nstages)) {
+         agx_shader_body_unreference(&dev->dev, raw_stub);
+         return NULL;
+      }
+   } else if (ctx->fourth) {
       void *map = NULL;
       size_t stub_bytes = ctx->fifth ? HK_APPLE9_LINKED_STUB_5_MAX_BYTES
                                      : AGX_APPLE9_LINKED_STUB_4_MAX_BYTES;
@@ -890,6 +934,7 @@ hk_apple9_build_linked_entry(struct hk_device *dev, const void *key_ptr,
    result->stub_ref = raw_stub;
    result->lru.body = (struct agx_shader_body){
       .bo = raw_stub ? raw_stub->bo : ctx->first->bo,
+      .preamble_bo = hk_apple9_find_preamble_bo(ctx, key->preamble_addr),
       .addr = raw_stub ? raw_stub->addr : ctx->first->addr,
       .mid_addr = raw_stub ? 0 : (ctx->third ? ctx->second->addr : 0),
       .tail_addr = raw_stub ? 0 : (ctx->third ? ctx->third->addr : ctx->second->addr),
@@ -904,7 +949,8 @@ hk_apple9_build_linked_entry(struct hk_device *dev, const void *key_ptr,
 
 /* Returns a referenced linked entry (2-stage when third == NULL, 3-stage when
  * third != NULL and fourth == NULL, or a slab-allocated 4/5-stage stub when
- * fourth != NULL); caller must unreference &entry->lru.body once pinned or unused. */
+ * fourth != NULL; Apple10 always emits a slab-allocated stub); caller must
+ * unreference &entry->lru.body once pinned or unused. */
 static struct hk_apple9_linked_entry *
 hk_apple9_get_linked_entry(struct hk_device *dev,
                            struct agx_shader_body *first,
@@ -915,11 +961,6 @@ hk_apple9_get_linked_entry(struct hk_device *dev,
                            uint64_t preamble_addr, uint32_t frame_extent,
                            uint16_t publication_count, uint8_t stage_kind)
 {
-   /* Apple10 launches shader bodies directly without Apple9 linker stubs or
-    * ABI_RETURN stage chains. */
-   if (agx_is_apple10(&dev->dev))
-      return NULL;
-
    struct hk_apple9_linked_entry_key key;
    memset(&key, 0, sizeof(key));
    key.first_addr = first->addr;
@@ -999,10 +1040,17 @@ hk_apple9_build_per_sample_trampoline(struct hk_device *dev,
       dev, AGX_APPLE9_PER_SAMPLE_TRAMPOLINE_MAX_BYTES, &map);
    if (!raw)
       return NULL;
-   size_t len = agx_apple9_build_per_sample_trampoline_prologs(
-      map, AGX_APPLE9_PER_SAMPLE_TRAMPOLINE_MAX_BYTES, raw->addr, key->samples,
-      key->prolog_addr, key->prolog2_addr, key->main_addr, key->epilog_addr,
-      key->tile_access_mode, key->emit_zs_release, key->emit_tile_fence);
+   size_t len = agx_is_apple10(&dev->dev)
+      ? agx_apple10_build_per_sample_trampoline_prologs(
+           map, AGX_APPLE9_PER_SAMPLE_TRAMPOLINE_MAX_BYTES, raw->addr,
+           key->samples, key->prolog_addr, key->prolog2_addr, key->main_addr,
+           key->epilog_addr, key->tile_access_mode, key->emit_zs_release,
+           key->emit_tile_fence)
+      : agx_apple9_build_per_sample_trampoline_prologs(
+           map, AGX_APPLE9_PER_SAMPLE_TRAMPOLINE_MAX_BYTES, raw->addr,
+           key->samples, key->prolog_addr, key->prolog2_addr, key->main_addr,
+           key->epilog_addr, key->tile_access_mode, key->emit_zs_release,
+           key->emit_tile_fence);
    if (!len) {
       agx_shader_body_unreference(&dev->dev, raw);
       return NULL;
@@ -1026,6 +1074,7 @@ hk_apple9_build_per_sample_trampoline(struct hk_device *dev,
    created->prolog2_ref = ctx->prolog2;
    created->lru.body = (struct agx_shader_body){
       .bo = raw->bo,
+      .preamble_bo = key->preamble_addr ? ctx->fs_main->bo : NULL,
       .addr = raw->addr,
       .first_ref = raw,
       .second_ref = ctx->fs_main,
@@ -1044,11 +1093,6 @@ hk_apple9_get_per_sample_trampoline(
    bool emit_zs_release, bool emit_tile_fence, uint64_t preamble_addr,
    uint32_t frame_extent, uint16_t publication_count)
 {
-   /* Apple10 compiles per-sample fragment shaders monolithically without
-    * Apple9 per-sample trampolines. */
-   if (agx_is_apple10(&dev->dev))
-      return NULL;
-
    struct hk_apple9_per_sample_trampoline_key key;
    memset(&key, 0, sizeof(key));
    key.prolog_addr = prolog ? prolog->addr : 0;
@@ -3004,6 +3048,10 @@ hk_apple9_draw_impl(struct hk_cmd_buffer *cmd, uint32_t draw_id,
          cmd->apple9_linked_fs.scratch_size = scratch_size;
          cmd->apple9_linked_fs.atomic_frame_size = atomic_frame;
       }
+      cmd->apple9_linked_fs.releases_zs =
+         fragment->releases_zs ||
+         (cull_p && cull_p->releases_zs) ||
+         (stipple_p && stipple_p->releases_zs);
       fragment = &cmd->apple9_linked_fs;
    } else if (shaders[1]->b.info.apple9_fs_epilog.uses_epilog) {
       if (!shaders[1]->apple9_body)

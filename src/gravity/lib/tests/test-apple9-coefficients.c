@@ -315,6 +315,56 @@ main(void)
                tramp, 32, base, 4, prolog, main_va, epilog, 0x600, true, true) == 0);
    }
 
+   /* Apple10 (G17G) linked body stub (2..5 stages) and per-sample trampoline */
+   {
+      uint8_t stub[AGX_APPLE10_LINKED_STUB_MAX_BYTES];
+      uint64_t entry = dev->shader_base + 0x200000;
+      uint64_t stages[5] = {
+         dev->shader_base + 0x1000,
+         dev->shader_base + 0x80000,
+         dev->shader_base + 0x180000,
+         dev->shader_base + 0x450000,
+         dev->shader_base + 0x900000,
+      };
+      const size_t expected_len[4] = {32, 46, 60, 74};
+      for (unsigned n = 2; n <= 5; ++n) {
+         memset(stub, 0, sizeof(stub));
+         size_t sz = agx_apple10_build_linked_stub(
+            stub, sizeof(stub), entry, stages, n);
+         CHECK(sz == expected_len[n - 2]);
+         /* push = 9e 60 00 0e */
+         CHECK(stub[0] == 0x9e && stub[1] == 0x60 && stub[2] == 0x00 && stub[3] == 0x0e);
+         for (unsigned s = 0; s + 1 < n; ++s) {
+            size_t off = 4 + s * 14;
+            CHECK((stub[off] & 0x7f) == 0x7e);
+            CHECK(stub[off + 10] == 0xbe && stub[off + 11] == 0x03 &&
+                  stub[off + 12] == 0x40 && stub[off + 13] == 0x0e);
+         }
+         size_t tail = 4 + (n - 1) * 14;
+         CHECK((stub[tail] & 0x7f) == 0x5e);
+         CHECK(stub[tail + 10] == 0x0e && stub[tail + 11] == 0x00 &&
+               stub[tail + 12] == 0x00 && stub[tail + 13] == 0x00);
+      }
+      CHECK(agx_apple10_build_linked_stub(stub, sizeof(stub), entry, stages, 1) == 0);
+      CHECK(agx_apple10_build_linked_stub(stub, sizeof(stub), entry, stages, 6) == 0);
+      CHECK(agx_apple10_build_linked_stub(stub, 30, entry, stages, 2) == 0);
+      CHECK(agx_apple10_build_linked_stub(stub, sizeof(stub), entry + 1, stages, 2) == 0);
+
+      uint8_t tramp[AGX_APPLE9_PER_SAMPLE_TRAMPOLINE_MAX_BYTES];
+      size_t sz4 = agx_apple10_build_per_sample_trampoline_prologs(
+         tramp, sizeof(tramp), entry, 4, stages[0], stages[1], stages[2],
+         stages[3], 0x600, true, true);
+      /* 4 (push) + 2*14 (prologs) + 6 (entry) + 6 (acq) + 4*(8+14+8+14) + 6 (zs) + 6 (rel) + 4 (stop) = 236 */
+      CHECK(sz4 == 236);
+      CHECK(tramp[0] == 0x9e && tramp[1] == 0x60 && tramp[2] == 0x00 && tramp[3] == 0x0e);
+      CHECK(tramp[sz4 - 16] == 0x0f && tramp[sz4 - 13] == 0x04);
+      CHECK(tramp[sz4 - 10] == 0xe7 && tramp[sz4 - 9] == 0x17 && tramp[sz4 - 7] == 0x04);
+      CHECK(tramp[sz4 - 4] == 0x0e && tramp[sz4 - 1] == 0x00);
+      CHECK(agx_apple10_build_per_sample_trampoline_prologs(
+               tramp, sizeof(tramp), entry, 3, 0, 0, stages[2], stages[3], 0,
+               false, false) == 0);
+   }
+
    /* Unified PRIMITIVE_ID crossbar: HW 0x60 fallback when VS omits PRIMITIVE_ID
     * vs flat varying when GS/TES supplies PRIMITIVE_ID. */
    for (unsigned supplied = 0; supplied < 2; ++supplied) {

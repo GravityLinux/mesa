@@ -9,6 +9,7 @@
  */
 
 #include "agx_apple10_pack.h"
+#include "agx_apple9_encoding.h"
 #include "agx_apple9_ir_priv.h"
 
 #include <stdio.h>
@@ -795,25 +796,7 @@ pack_stack_op(uint8_t *bytes, unsigned *length, unsigned op, unsigned source,
 bool
 agx_apple10_encode_branch(uint8_t bytes[10], bool any, int64_t displacement)
 {
-   static const uint8_t disp_bits[19] = {
-      7, 12, 13, 14, 17, 19, 21, 22, 23, 8, 9, 10, 11, 28, 32, 33, 34, 35, 36
-   };
-   if ((displacement & 1) || displacement < -(1 << 19) ||
-       displacement >= (1 << 19))
-      return false;
-   memset(bytes, 0, 10);
-   bytes[0] = any ? 0x5e : 0x3e;
-   bytes[2] = 0x11;
-   bytes[3] = 0x0e;
-   for (unsigned i = 0; i < 19; ++i)
-      put_bit(bytes, disp_bits[i], (displacement >> (i + 1)) & 1);
-   if (displacement < 0) {
-      bytes[6] = 0xff;
-      bytes[7] |= 0xc7;
-      bytes[8] = 0xff;
-      bytes[9] |= 0x7f;
-   }
-   return true;
+   return agx_apple10_encode_rel_target(bytes, any ? 0x5e : 0x3e, displacement);
 }
 
 static bool
@@ -2923,6 +2906,7 @@ agx_apple10_handles(const struct agx_apple9_vir_instr *I)
    case AGX_APPLE9_VIR_SUBGROUP_REDUCE:
    case AGX_APPLE9_VIR_SUBGROUP_SHUFFLE:
    case AGX_APPLE9_VIR_SUBGROUP_ROTATE:
+   case AGX_APPLE9_VIR_ABI_RETURN:
       return true;
    case AGX_APPLE9_VIR_DEVICE_FENCE:
       return I->immediate == AGX_APPLE9_FENCE_DEVICE ||
@@ -3011,6 +2995,15 @@ agx_apple10_pack(const struct agx_apple9_vir_instr *I,
       if (I->wait_mask || !pack_control(I, bytes, &length))
          goto fail;
       emit(packed, bytes, length);
+      return true;
+   }
+   if (I->op == AGX_APPLE9_VIR_ABI_RETURN) {
+      if (I->nr_srcs || I->immediate)
+         goto fail;
+      agx_apple10_encode_return(bytes);
+      if (!put_alu_wait_mask(bytes, I->wait_mask, false))
+         goto fail;
+      emit(packed, bytes, 8);
       return true;
    }
    if (I->op == AGX_APPLE9_VIR_MMA16) {

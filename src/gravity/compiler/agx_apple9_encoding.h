@@ -105,6 +105,74 @@ agx_apple9_encode_exec_pop(uint8_t out[6], unsigned depth)
    return true;
 }
 
+/* Apple10 (G17G) 10-byte PC-relative control-flow target (JMP_EXEC_NONE=0x3e,
+ * JMP_EXEC_ANY=0x5e, CALL=0x7e). Displacements are signed, 2-byte aligned,
+ * relative to the instruction start, with 47 payload bits (48-bit signed byte
+ * displacement). */
+static inline bool
+agx_apple10_encode_rel_target(uint8_t out[10], uint8_t op0,
+                              int64_t displacement)
+{
+   static const uint8_t disp_bits[47] = {
+      /* disp[1..19] */
+      7, 12, 13, 14, 17, 19, 21, 22, 23, 8, 9, 10, 11, 28, 32, 33, 34, 35, 36,
+      /* disp[20..27] (byte 6) */
+      48, 49, 50, 51, 52, 53, 54, 55,
+      /* disp[28..32] (byte 7, mask 0xc7) */
+      56, 57, 58, 62, 63,
+      /* disp[33..40] (byte 8) */
+      64, 65, 66, 67, 68, 69, 70, 71,
+      /* disp[41..47] (byte 9, mask 0x7f) */
+      72, 73, 74, 75, 76, 77, 78,
+   };
+   if (!out || (displacement & 1) || displacement < -(INT64_C(1) << 47) ||
+       displacement >= (INT64_C(1) << 47))
+      return false;
+   memset(out, 0, 10);
+   out[0] = op0;
+   out[2] = 0x11;
+   out[3] = 0x0e;
+   const uint64_t udisp = (uint64_t)displacement;
+   for (unsigned i = 0; i < 47; ++i) {
+      if ((udisp >> (i + 1)) & 1u)
+         out[disp_bits[i] >> 3] |= (uint8_t)(1u << (disp_bits[i] & 7u));
+   }
+   return true;
+}
+
+static inline bool
+agx_apple10_encode_call(uint8_t out[10], int64_t displacement)
+{
+   return agx_apple10_encode_rel_target(out, 0x7e, displacement);
+}
+
+static inline void
+agx_apple10_encode_call_push(uint8_t out[4])
+{
+   const uint8_t bytes[4] = {0x9e, 0x60, 0x00, 0x0e};
+   memcpy(out, bytes, sizeof(bytes));
+}
+
+static inline bool
+agx_apple10_encode_exec_pop(uint8_t out[4], unsigned depth)
+{
+   if (!out || (depth != 1 && depth != 2))
+      return false;
+   /* CF_POP (0x3e) with count=1 -> 0x3e, count=2 -> 0xbe (bit 7 = 1). */
+   const uint8_t bytes[4] = {
+      (uint8_t)(depth == 2 ? 0xbe : 0x3e), 0x03, 0x40, 0x0e,
+   };
+   memcpy(out, bytes, sizeof(bytes));
+   return true;
+}
+
+static inline void
+agx_apple10_encode_return(uint8_t out[8])
+{
+   const uint8_t bytes[8] = {0x27, 0x00, 0x04, 0x00, 0x20, 0x00, 0xa5, 0x02};
+   memcpy(out, bytes, sizeof(bytes));
+}
+
 /* Unified 4-byte Apple9 32-bit MOV / ZERO (opcode 0x0b).
  * - is_zero=true  (op=0): writes 0 to r0..r63 or cr0..cr63 (group 0).
  * - is_zero=false (op=1):

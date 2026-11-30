@@ -17,6 +17,10 @@ struct agx_device;
  */
 struct agx_shader_body {
    struct agx_bo *bo;
+   /* Optional BO owning a linked stage's setup preamble when it differs from
+    * `bo` (e.g. an Apple10 linked stub or per-sample trampoline in its own slab
+    * BO referencing a main shader's preamble in another BO). */
+   struct agx_bo *preamble_bo;
    uint64_t addr;
    /* Optional second and third targets for linked prolog/main/epilog chains:
     * - tail_addr != 0, mid_addr == 0: 2-stage: call `addr` (conv 0),
