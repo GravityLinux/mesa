@@ -310,12 +310,17 @@ hk_preprocess_nir_early(struct vk_physical_device *vk_pdev, nir_shader *nir)
       NIR_PASS(_, nir, nir_lower_returns);
    }
 
+   struct hk_physical_device *pdev =
+      container_of(vk_pdev, struct hk_physical_device, vk);
    /* Unroll loops before lowering indirects via
     * nir_lower_io_vars_to_temporaries */
    UNUSED bool progress = false;
    NIR_PASS(_, nir, nir_lower_global_vars_to_local);
    bool lowered_cmat = false;
-   NIR_PASS(lowered_cmat, nir, hk_nir_lower_cooperative_matrix);
+   if (agx_is_apple10(&pdev->dev))
+      NIR_PASS(lowered_cmat, nir, agx_nir_lower_cooperative_matrix);
+   else
+      NIR_PASS(lowered_cmat, nir, hk_nir_lower_cooperative_matrix);
    if (lowered_cmat || nir->info.cs.has_cooperative_matrix) {
       NIR_PASS(_, nir, nir_opt_dce);
       NIR_PASS(_, nir, nir_lower_returns);

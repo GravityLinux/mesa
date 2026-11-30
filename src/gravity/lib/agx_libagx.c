@@ -120,7 +120,10 @@ agx_compile_apple9_precompiled(struct agx_libagx_cache *cache,
 
    struct agx_shader_part part = {0};
    const char *reason = NULL;
-   if (!agx_compile_apple9_tiny(nir, &part, &p->apple9_profile, &reason)) {
+   const enum agx_arch arch =
+      agx_is_apple10(cache->dev) ? AGX_ARCH_APPLE10 : AGX_ARCH_APPLE9;
+   if (!agx_compile_apple9_tiny_arch(nir, arch, &part, &p->apple9_profile,
+                                     &reason)) {
       fprintf(stderr, "Apple9 internal program %u (%s) compile failed: %s\n",
               program, nir->info.name ?: "unnamed", reason ?: "unknown");
       nir_print_shader(nir, stderr);

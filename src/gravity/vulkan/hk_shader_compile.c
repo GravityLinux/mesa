@@ -385,8 +385,7 @@ hk_apple9_init_render_stage(struct hk_shader *s)
       .image_mask = i->apple9_image_mask,
       .reads_tile = i->apple9_reads_tile,
       .uses_discard = i->apple9_uses_discard,
-      /* TODO(apple10): wire .releases_zs from i->apple9_releases_zs once the
-       * Apple10 compiler exposes it. */
+      .releases_zs = i->apple9_releases_zs,
       .writes_depth = i->depth_layout != FRAG_DEPTH_LAYOUT_UNCHANGED,
       .disable_tri_merging = i->disable_tri_merging,
       .pixel_interlock = i->apple9_pixel_interlock,
@@ -615,11 +614,13 @@ hk_apple9_compile_compute(struct hk_device *dev,
       }
    }
 
+   const enum agx_arch arch =
+      agx_is_apple10(&dev->dev) ? AGX_ARCH_APPLE10 : AGX_ARCH_APPLE9;
    reason = NULL;
    if (empty) {
       shader->b.info.stats.instrs = 1;
-   } else if (agx_compile_apple9_tiny(nir, &shader->b, &shader->info.apple9,
-                                      &reason)) {
+   } else if (agx_compile_apple9_tiny_arch(nir, arch, &shader->b,
+                                           &shader->info.apple9, &reason)) {
       /* Compiled. */
    } else if (reason == agx_apple9_compute_without_effects) {
       /* Optimization removed every store: there is nothing to run. */
@@ -649,6 +650,8 @@ hk_apple9_compile_compute(struct hk_device *dev,
    shader->info.stage = MESA_SHADER_COMPUTE;
    shader->info.clip_distance_array_size = nir->info.clip_distance_array_size;
    shader->info.cull_distance_array_size = nir->info.cull_distance_array_size;
+   shader->info.uses_neural =
+      shader->b.info.uses_neural || shader->info.apple9.uses_neural;
    shader->b.info.outputs = nir->info.outputs_written;
 
    VkResult result = hk_copy_shader_constant_data(dev, shader, nir);
@@ -677,8 +680,8 @@ hk_apple9_finish_shader(struct hk_device *dev, struct hk_shader *shader,
    shader->info.apple9_writes_layer =
       nir->info.stage == MESA_SHADER_VERTEX &&
       !!(nir->info.outputs_written & VARYING_BIT_LAYER);
-   /* TODO(apple10): wire shader->info.uses_neural from the Apple10 compiler
-    * once neural accelerator lowering populates it. */
+   shader->info.uses_neural =
+      shader->b.info.uses_neural || shader->info.apple9.uses_neural;
    VkResult result = hk_copy_shader_constant_data(dev, shader, nir);
    return result == VK_SUCCESS ? hk_upload_shader(dev, shader) : result;
 }
@@ -712,7 +715,10 @@ hk_apple9_compile_prerast(struct hk_device *dev, nir_shader *nir,
       return VK_SUCCESS;
    }
 
-   if (!agx_compile_apple9_tiny(nir, &shader->b, &shader->info.apple9, reason)) {
+   const enum agx_arch arch =
+      agx_is_apple10(&dev->dev) ? AGX_ARCH_APPLE10 : AGX_ARCH_APPLE9;
+   if (!agx_compile_apple9_tiny_arch(nir, arch, &shader->b,
+                                     &shader->info.apple9, reason)) {
       /* Static GS topology can leave the main program with nothing to store:
        * like an empty program, there is nothing to run. */
       if (*reason == agx_apple9_compute_without_effects) {
@@ -786,8 +792,10 @@ hk_apple9_compile_sw_vs(struct hk_device *dev, nir_shader *nir,
          return VK_SUCCESS;
       }
 
-      if (!agx_compile_apple9_sw_vs_body(
-             nir, layout->buffer_descriptor_ubo, layout->draw_params_ubo,
+      const enum agx_arch arch =
+         agx_is_apple10(&dev->dev) ? AGX_ARCH_APPLE10 : AGX_ARCH_APPLE9;
+      if (!agx_compile_apple9_sw_vs_body_arch(
+             nir, arch, layout->buffer_descriptor_ubo, layout->draw_params_ubo,
              0 /* vertex_params_ubo = root UBO 0 */,
              &shader->b, &shader->info.apple9, reason)) {
          if (*reason == agx_apple9_compute_without_effects) {
@@ -976,6 +984,7 @@ hk_apple9_compile_tes(struct hk_device *dev, nir_shader *nir,
       hk_apple9_write_primitive_id(nir);
 
    struct agx_apple9_vertex_layout layout = *vertex;
+   layout.arch = agx_is_apple10(&dev->dev) ? AGX_ARCH_APPLE10 : AGX_ARCH_APPLE9;
    layout.outputs_flat |= VARYING_BIT_PRIMITIVE_ID | VARYING_BIT_VIEWPORT;
    NIR_PASS(_, nir, poly_nir_lower_tes, true);
    layout.rasterize_points = point_mode || hk_apple9_psiz_fits(nir);
@@ -1295,6 +1304,8 @@ hk_apple9_compile_gs(struct hk_device *dev, nir_shader *nir,
                                          reason);
    if (result == VK_SUCCESS) {
       struct agx_apple9_vertex_layout layout = *vertex;
+      layout.arch =
+         agx_is_apple10(&dev->dev) ? AGX_ARCH_APPLE10 : AGX_ARCH_APPLE9;
       layout.outputs_flat |=
          VARYING_BIT_PRIMITIVE_ID | VARYING_BIT_VIEWPORT |
          VARYING_BIT_FOGC | VARYING_BIT_EDGE | VARYING_BIT_TEX6;
@@ -1351,15 +1362,19 @@ hk_apple9_compile_mesh(struct hk_device *dev, nir_shader *nir,
    nir->xfb_info = NULL;
    hk_apple9_lower_prerast_sysvals(nir, MESA_SHADER_COMPUTE);
    NIR_PASS(_, nir, nir_opt_dce);
+   const enum agx_arch arch =
+      agx_is_apple10(&dev->dev) ? AGX_ARCH_APPLE10 : AGX_ARCH_APPLE9;
    VkResult result = VK_SUCCESS;
    hk_assert_final_push_mask(nir, main);
-   if (!agx_compile_apple9_tiny(nir, &main->b, &main->info.apple9, reason))
+   if (!agx_compile_apple9_tiny_arch(nir, arch, &main->b, &main->info.apple9,
+                                     reason))
       result = vk_error(dev, VK_ERROR_FEATURE_NOT_PRESENT);
    else
       result = hk_apple9_finish_shader(dev, main, nir);
 
    if (result == VK_SUCCESS) {
       struct agx_apple9_vertex_layout layout = *vertex;
+      layout.arch = arch;
       layout.outputs_flat |=
          VARYING_BIT_PRIMITIVE_ID | VARYING_BIT_VIEWPORT |
          VARYING_BIT_FOGC | VARYING_BIT_EDGE | VARYING_BIT_TEX6;
@@ -2125,7 +2140,10 @@ hk_apple9_compile_task(struct hk_device *dev, nir_shader *nir,
    hk_apple9_lower_prerast_sysvals(nir, MESA_SHADER_COMPUTE);
    NIR_PASS(_, nir, nir_opt_dce);
    hk_assert_final_push_mask(nir, shader);
-   if (!agx_compile_apple9_tiny(nir, &shader->b, &shader->info.apple9, reason))
+   const enum agx_arch arch =
+      agx_is_apple10(&dev->dev) ? AGX_ARCH_APPLE10 : AGX_ARCH_APPLE9;
+   if (!agx_compile_apple9_tiny_arch(nir, arch, &shader->b,
+                                     &shader->info.apple9, reason))
       return vk_error(dev, VK_ERROR_FEATURE_NOT_PRESENT);
    return hk_apple9_finish_shader(dev, shader, nir);
 }
@@ -2502,8 +2520,10 @@ hk_apple9_compile_fs_stage(struct hk_device *dev, nir_shader *nir,
    const bool dump = hk_apple9_fragment_dump_begin(nir, &dump_nir);
    hk_assert_final_push_mask(nir, shader);
    const char *reason = NULL;
-   const bool compiled = agx_compile_apple9_fragment_mrt(
-      nir, producer, blend, key_in->targets, &shader->b, &reason);
+   const enum agx_arch arch =
+      agx_is_apple10(&dev->dev) ? AGX_ARCH_APPLE10 : AGX_ARCH_APPLE9;
+   const bool compiled = agx_compile_apple9_fragment_mrt_arch(
+      nir, arch, producer, blend, key_in->targets, &shader->b, &reason);
    if (dump) {
       const struct agx_apple9_varying_layout empty_varyings = {0};
       hk_apple9_fragment_dump_end(&dump_nir, compiled,
@@ -3041,6 +3061,8 @@ hk_apple9_compile_graphics_path(struct hk_device *dev, uint32_t count,
             if (!per_vertex.count && hk_per_vertex_copies_used(&per_vertex))
                hk_apple9_write_vertex_weights(nir, &per_vertex);
             struct agx_apple9_vertex_layout vs_layout = key.vertex;
+            vs_layout.arch =
+               agx_is_apple10(&dev->dev) ? AGX_ARCH_APPLE10 : AGX_ARCH_APPLE9;
             /* Dynamic topology (or ESO/GPL without IA state): always run
              * point-size lowering and synthesize default 1.0 when unwritten
              * if output slots fit. */
@@ -4077,6 +4099,7 @@ hk_apple9_compile_internal_mesh_rast(struct hk_device *dev, nir_shader *nir,
    }
 
    struct agx_apple9_vertex_layout layout = {
+      .arch = agx_is_apple10(&dev->dev) ? AGX_ARCH_APPLE10 : AGX_ARCH_APPLE9,
       .outputs_flat = (fs_interp ? fs_interp[0] : 0) |
                       VARYING_BIT_PRIMITIVE_ID | VARYING_BIT_VIEWPORT |
                       VARYING_BIT_FOGC | VARYING_BIT_EDGE | VARYING_BIT_TEX6,

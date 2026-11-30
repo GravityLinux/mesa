@@ -161,8 +161,10 @@ hk_apple9_tile_helper(struct hk_device *dev,
 
    if (!cache_hit) {
       nir = agx_nir_apple9_tilebuffer(&apple9_nir_options, key);
-      if (!agx_compile_apple9_fragment_mrt(nir, NULL, blend, key->count, &part,
-                                           &reason)) {
+      const enum agx_arch arch =
+         agx_is_apple10(&dev->dev) ? AGX_ARCH_APPLE10 : AGX_ARCH_APPLE9;
+      if (!agx_compile_apple9_fragment_mrt_arch(nir, arch, NULL, blend,
+                                                key->count, &part, &reason)) {
          fprintf(stderr, "Apple9 tile helper: %s\n",
                  reason ?: "unsupported shader");
          *error_out = hk_apple9_compile_failure_code(reason);
@@ -471,6 +473,7 @@ struct hk_apple9_fs_epilog {
    uint8_t atomic_frame_size;
    bool reads_tile;
    bool uses_discard;
+   bool releases_zs;
    bool writes_depth;
 };
 
@@ -505,6 +508,7 @@ hk_apple9_build_fs_epilog(struct hk_device *dev, const void *key_ptr,
    created->atomic_frame_size = part.info.apple9_atomic_frame_size;
    created->reads_tile = part.info.apple9_reads_tile;
    created->uses_discard = part.info.apple9_uses_discard;
+   created->releases_zs = part.info.apple9_releases_zs;
    created->writes_depth =
       part.info.depth_layout != FRAG_DEPTH_LAYOUT_UNCHANGED;
    return &created->base;
@@ -650,7 +654,10 @@ hk_apple9_get_stats_prolog(struct hk_device *dev)
    };
    struct agx_shader_part part = {0};
    const char *reason = NULL;
-   bool ok = agx_compile_apple9_fragment_mrt(nir, NULL, &blend, 0, &part, &reason);
+   const enum agx_arch arch =
+      agx_is_apple10(&dev->dev) ? AGX_ARCH_APPLE10 : AGX_ARCH_APPLE9;
+   bool ok = agx_compile_apple9_fragment_mrt_arch(nir, arch, NULL, &blend, 0,
+                                                  &part, &reason);
    ralloc_free(nir);
    if (!ok) {
       fprintf(stderr, "Apple9 FS stats prolog: %s\n",
@@ -1194,6 +1201,8 @@ hk_apple9_dispatch_sw_vs_prolog(
    }
    struct agx_apple9_sw_vs_prolog_key pkey;
    memset(&pkey, 0, sizeof(pkey));
+   pkey.base.arch =
+      agx_is_apple10(&dev->dev) ? AGX_ARCH_APPLE10 : AGX_ARCH_APPLE9;
    hk_apple9_copy_vs_prolog_iface(&pkey.base.iface, &s->b.info.apple9_vs_prolog);
    pkey.base.draw_params_ubo = HK_APPLE9_DRAW_PARAMS_BINDING;
    pkey.base.buffer_descriptor_ubo = HK_APPLE9_VERTEX_BUFFERS_BINDING;
@@ -2734,6 +2743,8 @@ hk_apple9_draw_impl(struct hk_cmd_buffer *cmd, uint32_t draw_id,
          UNSUPPORTED();
       struct agx_apple9_vertex_prolog_key pkey;
       memset(&pkey, 0, sizeof(pkey));
+      pkey.arch =
+         agx_is_apple10(&dev->dev) ? AGX_ARCH_APPLE10 : AGX_ARCH_APPLE9;
       hk_apple9_copy_vs_prolog_iface(&pkey.iface,
                                      &shaders[0]->b.info.apple9_vs_prolog);
       pkey.draw_params_ubo = HK_APPLE9_DRAW_PARAMS_BINDING;
@@ -2866,6 +2877,8 @@ hk_apple9_draw_impl(struct hk_cmd_buffer *cmd, uint32_t draw_id,
       if (need_cull_prolog) {
          struct agx_apple9_cull_prolog_key ckey;
          memset(&ckey, 0, sizeof(ckey));
+         ckey.arch =
+            agx_is_apple10(&dev->dev) ? AGX_ARCH_APPLE10 : AGX_ARCH_APPLE9;
          ckey.mask = cull_mask;
          ckey.count = (uint8_t)cull_count;
          ckey.cf_base = cull_cf_base;
@@ -2877,6 +2890,8 @@ hk_apple9_draw_impl(struct hk_cmd_buffer *cmd, uint32_t draw_id,
       if (need_stipple_prolog) {
          struct agx_apple9_stipple_prolog_key skey;
          memset(&skey, 0, sizeof(skey));
+         skey.arch =
+            agx_is_apple10(&dev->dev) ? AGX_ARCH_APPLE10 : AGX_ARCH_APPLE9;
          skey.cf_base = stipple_cf_base;
          skey.standalone = null_trivial;
          stipple_p = hk_apple9_get_stipple_prolog(dev, &skey);
@@ -2981,6 +2996,8 @@ hk_apple9_draw_impl(struct hk_cmd_buffer *cmd, uint32_t draw_id,
       if (need_cull_prolog) {
          struct agx_apple9_cull_prolog_key ckey;
          memset(&ckey, 0, sizeof(ckey));
+         ckey.arch =
+            agx_is_apple10(&dev->dev) ? AGX_ARCH_APPLE10 : AGX_ARCH_APPLE9;
          ckey.mask = cull_mask;
          ckey.count = (uint8_t)cull_count;
          ckey.cf_base = cull_cf_base;
@@ -2992,6 +3009,8 @@ hk_apple9_draw_impl(struct hk_cmd_buffer *cmd, uint32_t draw_id,
       if (need_stipple_prolog) {
          struct agx_apple9_stipple_prolog_key skey;
          memset(&skey, 0, sizeof(skey));
+         skey.arch =
+            agx_is_apple10(&dev->dev) ? AGX_ARCH_APPLE10 : AGX_ARCH_APPLE9;
          skey.cf_base = stipple_cf_base;
          skey.standalone = false;
          stipple_p = hk_apple9_get_stipple_prolog(dev, &skey);
@@ -3019,6 +3038,8 @@ hk_apple9_draw_impl(struct hk_cmd_buffer *cmd, uint32_t draw_id,
          force_never_in_shader;
       struct agx_apple9_fs_epilog_key ekey;
       memset(&ekey, 0, sizeof(ekey));
+      ekey.arch =
+         agx_is_apple10(&dev->dev) ? AGX_ARCH_APPLE10 : AGX_ARCH_APPLE9;
       hk_apple9_copy_fs_epilog_iface(&ekey.iface,
                                      &shaders[1]->b.info.apple9_fs_epilog);
       ekey.nr_targets = nr_targets;
@@ -3181,6 +3202,8 @@ hk_apple9_draw_impl(struct hk_cmd_buffer *cmd, uint32_t draw_id,
       cmd->apple9_linked_fs.uses_discard =
          fragment->uses_discard || epilog->uses_discard ||
          need_cull_prolog || need_stipple_prolog;
+      cmd->apple9_linked_fs.releases_zs =
+         fragment->releases_zs || epilog->releases_zs;
       cmd->apple9_linked_fs.writes_depth =
          fragment->writes_depth || epilog->writes_depth;
       cmd->apple9_linked_fs.prolog_cull_count =
@@ -3199,6 +3222,8 @@ hk_apple9_draw_impl(struct hk_cmd_buffer *cmd, uint32_t draw_id,
       if (need_cull_prolog) {
          struct agx_apple9_cull_prolog_key ckey;
          memset(&ckey, 0, sizeof(ckey));
+         ckey.arch =
+            agx_is_apple10(&dev->dev) ? AGX_ARCH_APPLE10 : AGX_ARCH_APPLE9;
          ckey.mask = cull_mask;
          ckey.count = (uint8_t)cull_count;
          ckey.cf_base = cull_cf_base;
@@ -3210,6 +3235,8 @@ hk_apple9_draw_impl(struct hk_cmd_buffer *cmd, uint32_t draw_id,
       if (need_stipple_prolog) {
          struct agx_apple9_stipple_prolog_key skey;
          memset(&skey, 0, sizeof(skey));
+         skey.arch =
+            agx_is_apple10(&dev->dev) ? AGX_ARCH_APPLE10 : AGX_ARCH_APPLE9;
          skey.cf_base = stipple_cf_base;
          skey.standalone = false;
          stipple_p = hk_apple9_get_stipple_prolog(dev, &skey);
