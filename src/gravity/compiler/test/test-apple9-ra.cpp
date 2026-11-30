@@ -19,9 +19,9 @@
 
 namespace {
 
-/* Lightweight physical Apple9 VIR interpreter for semantic verification. */
+/* Lightweight physical Apple9/Apple10 VIR interpreter for semantic verification. */
 struct PhysVirSim {
-   std::array<uint32_t, AGX_APPLE9_GPR_COUNT> gpr = {};
+   std::array<uint32_t, AGX_MAX_GPR_COUNT> gpr = {};
    std::vector<uint32_t> scratch;
 
    explicit PhysVirSim(unsigned words = 4096) : scratch(words, 0) {}
@@ -2225,5 +2225,815 @@ TEST_F(Apple9RaTest, MmaReusesKilledAccumulatorInPlace)
          }
       }
       EXPECT_GT(verify_pack_all(&p), 0u);
+   }
+}
+
+TEST_F(Apple9RaTest, Apple10Full126GprAllocAndSpill)
+{
+   /* 1. 116 simultaneously live values fit without spilling on Apple10 (126 GPRs)
+    *    and allocate registers in r96..r125, while spilling on Apple9 (96 GPRs). */
+   auto build_wide_live = [&](unsigned nlive, enum agx_arch arch) {
+      agx_apple9_vir_finish(&p);
+      agx_apple9_vir_init(&p);
+      p.arch = arch;
+      auto *b0 = agx_apple9_block_create(&p);
+      agx_apple9_block_begin(&p, b0);
+      uint32_t seed = agx_apple9_vir_emit_entry_reg(&p, 8);
+      uint32_t one = imm(1);
+      std::vector<uint32_t> vals(nlive);
+      vals[0] = iadd(seed, one);
+      for (unsigned i = 1; i < nlive; ++i)
+         vals[i] = iadd(vals[i - 1], one);
+      uint32_t acc = vals[0];
+      for (unsigned i = 1; i < nlive; ++i)
+         acc = iadd(acc, vals[i]);
+      ASSERT_TRUE(a9_test_add_abi_output(&p, acc, 8));
+      ASSERT_TRUE(a9_test_emit_abi_return(&p));
+      a9_test_cfg_init(&p, {b0});
+   };
+
+   constexpr unsigned kNoSpillLive = 116;
+   build_wide_live(kNoSpillLive, AGX_ARCH_APPLE10);
+   auto opts = apple9_ra_assign_default_options_for_arch(AGX_ARCH_APPLE10);
+   opts.validate = true;
+   opts.skip_schedule = true;
+   apple9_ra_assign_result res = {};
+   ASSERT_TRUE(apple9_ra_allocate_native(&p, &opts, &res)) << (res.error ?: "");
+   EXPECT_FALSE(res.has_spills);
+   EXPECT_GE(res.max_phys_gpr, 96u);
+   EXPECT_LT(res.max_phys_gpr, AGX_APPLE10_GPR_COUNT);
+
+   uint32_t expected_116 = 0;
+   for (unsigned i = 0; i < kNoSpillLive; ++i)
+      expected_116 += 5u + (i + 1u);
+   {
+      PhysVirSim sim;
+      sim.gpr[8] = 5u;
+      sim.exec_block(p.blocks);
+      EXPECT_EQ(sim.gpr[8], expected_116);
+   }
+
+   /* Same 116 live values on Apple9 must spill and stay < 96. */
+   build_wide_live(kNoSpillLive, AGX_ARCH_APPLE9);
+   auto a9_opts = validated_opts();
+   a9_opts.skip_schedule = true;
+   res = {};
+   ASSERT_TRUE(apple9_ra_allocate_native(&p, &a9_opts, &res)) << (res.error ?: "");
+   EXPECT_TRUE(res.has_spills);
+   EXPECT_LT(res.max_phys_gpr, AGX_APPLE9_GPR_COUNT);
+   {
+      PhysVirSim sim;
+      sim.gpr[8] = 5u;
+      sim.exec_block(p.blocks);
+      EXPECT_EQ(sim.gpr[8], expected_116);
+   }
+
+   /* 2. 140 simultaneously live values on Apple10 spill cleanly across r0..r125. */
+   constexpr unsigned kSpillLive = 140;
+   build_wide_live(kSpillLive, AGX_ARCH_APPLE10);
+   opts = apple9_ra_assign_default_options_for_arch(AGX_ARCH_APPLE10);
+   opts.validate = true;
+   opts.skip_schedule = true;
+   res = {};
+   ASSERT_TRUE(apple9_ra_allocate_native(&p, &opts, &res)) << (res.error ?: "");
+   EXPECT_TRUE(res.has_spills);
+   EXPECT_GE(res.max_phys_gpr, 96u);
+   EXPECT_LT(res.max_phys_gpr, AGX_APPLE10_GPR_COUNT);
+   uint32_t expected_140 = 0;
+   for (unsigned i = 0; i < kSpillLive; ++i)
+      expected_140 += 7u + (i + 1u);
+   {
+      PhysVirSim sim;
+      sim.gpr[8] = 7u;
+      sim.exec_block(p.blocks);
+      EXPECT_EQ(sim.gpr[8], expected_140);
+   }
+}
+
+TEST_F(Apple9RaTest, Apple10Setup28GprReservedLowAndNoSpill)
+{
+   /* 1. G17G setup mode: max_gprs=28, reserved_low_gprs=4 (r0..r3 untouched),
+    *    no_spill=true, with loop phi swap cycle exercising max_gprs <= 64. */
+   {
+      agx_apple9_vir_finish(&p);
+      agx_apple9_vir_init(&p);
+      p.arch = AGX_ARCH_APPLE10;
+      auto *entry = agx_apple9_block_create(&p);
+      auto *hdr = agx_apple9_block_create(&p);
+      auto *body = agx_apple9_block_create(&p);
+      auto *exit_b = agx_apple9_block_create(&p);
+
+      agx_apple9_block_begin(&p, entry);
+      uint32_t seed = agx_apple9_vir_emit_entry_reg(&p, 8);
+      uint32_t one = imm(1);
+      constexpr unsigned kLive = 18;
+      uint32_t inv[kLive];
+      inv[0] = iadd(seed, one);
+      for (unsigned i = 1; i < kLive; ++i)
+         inv[i] = iadd(inv[i - 1], one);
+      uint32_t init_a = iadd(seed, imm(10)), init_b = iadd(seed, imm(20));
+
+      agx_apple9_block_begin(&p, hdr);
+      uint32_t pa = agx_apple9_vir_emit_phi_canonical(&p, hdr, 2);
+      uint32_t pb = agx_apple9_vir_emit_phi_canonical(&p, hdr, 2);
+
+      agx_apple9_block_begin(&p, body);
+      uint32_t na = iadd(pb, inv[0]);
+      uint32_t nb = iadd(pa, inv[1]);
+
+      agx_apple9_block_begin(&p, exit_b);
+      uint32_t sum = iadd(pa, pb);
+      for (unsigned i = 0; i < kLive; ++i)
+         sum = iadd(sum, inv[i]);
+      ASSERT_TRUE(a9_test_add_abi_output(&p, sum, 8));
+      ASSERT_TRUE(a9_test_emit_abi_return(&p));
+
+      a9_test_cfg_init(&p, {entry, hdr, body, exit_b});
+      a9_test_cfg_edge(entry, hdr);
+      a9_test_cfg_edge(hdr, body);
+      a9_test_cfg_edge(hdr, exit_b);
+      a9_test_cfg_edge(body, hdr);
+
+      auto *phi0 = agx_apple9_block_first_instr(hdr);
+      auto *phi1 = agx_apple9_instr_next(phi0);
+      *a9_src_ptr(phi0, 0) = a9_ssa(init_a);
+      *a9_src_ptr(phi0, 1) = a9_ssa(na);
+      *a9_src_ptr(phi1, 0) = a9_ssa(init_b);
+      *a9_src_ptr(phi1, 1) = a9_ssa(nb);
+
+      auto opts = apple9_ra_assign_default_options_for_arch(AGX_ARCH_APPLE10);
+      opts.max_gprs = AGX_APPLE10_SETUP_GPR_COUNT; /* 28 */
+      opts.reserved_low_gprs = 4;                  /* r0..r3 untouched */
+      opts.no_spill = true;
+      opts.validate = true;
+      opts.skip_schedule = true;
+      apple9_ra_assign_result res = {};
+      ASSERT_TRUE(apple9_ra_allocate_native(&p, &opts, &res)) << (res.error ?: "");
+      EXPECT_FALSE(res.has_spills);
+      EXPECT_LT(res.max_phys_gpr, AGX_APPLE10_SETUP_GPR_COUNT);
+
+      /* Every physical GPR operand must stay strictly within [r4..r27]. */
+      agx_apple9_foreach_instr_global(&p, _b, ins) {
+         if (a9_dst_is_gpr(ins->dst)) {
+            for (unsigned c = 0; c < ins->dst.comps; ++c) {
+               EXPECT_GE(ins->dst.value + c, 4u);
+               EXPECT_LT(ins->dst.value + c, AGX_APPLE10_SETUP_GPR_COUNT);
+            }
+         }
+         for (unsigned s = 0; s < ins->nr_srcs; ++s) {
+            a9_src src = a9_src_at(ins, s);
+            if (a9_src_is_gpr(src)) {
+               EXPECT_GE(src.value, 4u);
+               EXPECT_LT(src.value, AGX_APPLE10_SETUP_GPR_COUNT);
+            }
+         }
+      }
+
+      /* Simulate 3 loop iterations and verify r0..r3 sentinels stay untouched. */
+      PhysVirSim sim;
+      sim.gpr[0] = 0x11111111u;
+      sim.gpr[1] = 0x22222222u;
+      sim.gpr[2] = 0x33333333u;
+      sim.gpr[3] = 0x44444444u;
+      sim.gpr[8] = 3u;
+      auto *pe = p.blocks, *ph = pe->next, *pbdy = ph->next, *px = pbdy->next;
+      sim.exec_block(pe);
+      for (unsigned it = 0; it < 3; ++it) {
+         sim.exec_block(ph);
+         sim.exec_block(pbdy);
+      }
+      sim.exec_block(ph);
+      sim.exec_block(px);
+      EXPECT_EQ(sim.gpr[0], 0x11111111u);
+      EXPECT_EQ(sim.gpr[1], 0x22222222u);
+      EXPECT_EQ(sim.gpr[2], 0x33333333u);
+      EXPECT_EQ(sim.gpr[3], 0x44444444u);
+      uint32_t a = 13u, b = 23u;
+      for (unsigned it = 0; it < 3; ++it) {
+         uint32_t next_a = b + 4u;
+         uint32_t next_b = a + 5u;
+         a = next_a;
+         b = next_b;
+      }
+      uint32_t exp_sum = a + b;
+      for (unsigned i = 0; i < kLive; ++i)
+         exp_sum += 3u + (i + 1u);
+      EXPECT_EQ(sim.gpr[8], exp_sum);
+   }
+
+   /* 2. Exceeding 24 allocatable GPRs (28 - 4) with no_spill=true must reject. */
+   {
+      agx_apple9_vir_finish(&p);
+      agx_apple9_vir_init(&p);
+      p.arch = AGX_ARCH_APPLE10;
+      auto *b0 = agx_apple9_block_create(&p);
+      agx_apple9_block_begin(&p, b0);
+      constexpr unsigned kTooMany = 28;
+      uint32_t vals[kTooMany];
+      for (unsigned i = 0; i < kTooMany; ++i)
+         vals[i] = get_sr(0xa0 + (i & 3u));
+      uint32_t acc = vals[0];
+      for (unsigned i = 1; i < kTooMany; ++i)
+         acc = iadd(acc, vals[i]);
+      a9_test_set_output(&p, acc);
+      a9_test_cfg_init(&p, {b0});
+
+      auto opts = apple9_ra_assign_default_options_for_arch(AGX_ARCH_APPLE10);
+      opts.max_gprs = AGX_APPLE10_SETUP_GPR_COUNT;
+      opts.reserved_low_gprs = 4;
+      opts.no_spill = true;
+      opts.validate = true;
+      opts.skip_schedule = true;
+      apple9_ra_assign_result res = {};
+      EXPECT_FALSE(apple9_ra_allocate_native(&p, &opts, &res));
+      EXPECT_NE(res.error, nullptr);
+   }
+}
+
+TEST_F(Apple9RaTest, Apple10PerOperandR63CapsUnderHighPressure)
+{
+   p.arch = AGX_ARCH_APPLE10;
+   auto *b0 = agx_apple9_block_create(&p);
+   agx_apple9_block_begin(&p, b0);
+
+   /* Fill >85 live GPRs so values are guaranteed to occupy r64..r125. */
+   constexpr unsigned kLive = 88;
+   uint32_t vals[kLive];
+   for (unsigned i = 0; i < kLive; ++i)
+      vals[i] = get_sr(0xa0 + (i & 3u));
+
+   /* 1. TEXTURE_SAMPLE dest (4 comps) must land entirely in r0..r63. */
+   uint32_t coords[2] = {vals[70], vals[71]};
+   uint32_t tex = a9_tex_2d(&p, coords, true, 0, 0, 0);
+   ASSERT_NE(tex, AGX_APPLE9_VREG_INVALID);
+
+   /* 2. PACK_UNORM_4X8 srcs (including values live in r64+) must all be <= 63. */
+   uint32_t pack_srcs[4] = {vals[72], vals[73], vals[74], vals[75]};
+   uint32_t packed = agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_PACK_UNORM_4X8,
+                                         pack_srcs, 4, 0);
+   ASSERT_NE(packed, AGX_APPLE9_VREG_INVALID);
+
+   /* 3. Dynamic TILE_LOAD (nr_srcs == 1, tile_sample_mask == 0): mask src[0] <= 63. */
+   uint32_t tmask_load = vals[76];
+   uint32_t tload = agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_TILE_LOAD,
+                                        &tmask_load, 1, 0);
+   ASSERT_NE(tload, AGX_APPLE9_VREG_INVALID);
+
+   /* 4. Dynamic TILE_STORE (nr_srcs == 2): mask src[1] <= 63. */
+   uint32_t tstore_srcs[2] = {vals[77], vals[78]};
+   ASSERT_TRUE(agx_apple9_vir_emit_side_effect(&p, AGX_APPLE9_VIR_TILE_STORE,
+                                               tstore_srcs, 2, 0));
+
+   /* Keep all 88 values + results live past all constrained ops. */
+   uint32_t acc = iadd(iadd(tex, packed), tload);
+   for (unsigned i = 0; i < kLive; ++i)
+      acc = iadd(acc, vals[i]);
+   a9_test_set_output(&p, acc);
+   a9_test_cfg_init(&p, {b0});
+
+   auto opts = apple9_ra_assign_default_options_for_arch(AGX_ARCH_APPLE10);
+   opts.validate = true;
+   opts.skip_schedule = true;
+   apple9_ra_assign_result res = {};
+   ASSERT_TRUE(apple9_ra_allocate_native(&p, &opts, &res)) << (res.error ?: "");
+   EXPECT_FALSE(res.has_spills);
+   EXPECT_GT(res.max_phys_gpr, 75u);
+   EXPECT_LT(res.max_phys_gpr, AGX_APPLE10_GPR_COUNT);
+
+   unsigned saw_tex = 0, saw_pack = 0, saw_tload = 0, saw_tstore = 0;
+   agx_apple9_foreach_instr_global(&p, _b, ins) {
+      if (ins->op == AGX_APPLE9_VIR_TEXTURE_SAMPLE) {
+         EXPECT_LE(ins->dst.value + ins->dst.comps, 64u);
+         saw_tex++;
+      } else if (ins->op == AGX_APPLE9_VIR_PACK_NORM_PART) {
+         for (unsigned s = 0; s < ins->nr_srcs; ++s)
+            EXPECT_LE(a9_src_at(ins, s).value, 63u);
+         saw_pack++;
+      } else if (ins->op == AGX_APPLE9_VIR_TILE_LOAD && ins->nr_srcs == 1 &&
+                 ins->u.mem.tile_sample_mask == 0) {
+         EXPECT_LE(a9_src_at(ins, 0).value, 63u);
+         saw_tload++;
+      } else if (ins->op == AGX_APPLE9_VIR_TILE_STORE && ins->nr_srcs == 2) {
+         EXPECT_LE(a9_src_at(ins, 1).value, 63u);
+         saw_tstore++;
+      }
+   }
+   EXPECT_EQ(saw_tex, 1u);
+   EXPECT_EQ(saw_pack, 2u);
+   EXPECT_EQ(saw_tload, 1u);
+   EXPECT_EQ(saw_tstore, 1u);
+}
+
+TEST_F(Apple9RaTest, Apple10CompactSpill512ThresholdFallback)
+{
+   /* Build a shader with 660 simultaneously live values across a barrier so
+    * spill slots exceed Apple10's 512-word compact limit while staying below
+    * Apple9's 1024-word FILL / 2048-word SAVE compact limits. */
+   auto build_heavy_spill = [&](enum agx_arch arch) {
+      agx_apple9_vir_finish(&p);
+      agx_apple9_vir_init(&p);
+      p.arch = arch;
+      auto *b0 = agx_apple9_block_create(&p);
+      agx_apple9_block_begin(&p, b0);
+      uint32_t seed = agx_apple9_vir_emit_entry_reg(&p, 8);
+      uint32_t one = imm(1);
+      constexpr unsigned kLive = 660;
+      std::vector<uint32_t> vals(kLive);
+      vals[0] = iadd(seed, one);
+      for (unsigned i = 1; i < kLive; ++i)
+         vals[i] = iadd(vals[i - 1], one);
+      uint32_t acc = vals[0];
+      for (unsigned i = 1; i < kLive; ++i)
+         acc = iadd(acc, vals[i]);
+      ASSERT_TRUE(a9_test_add_abi_output(&p, acc, 8));
+      ASSERT_TRUE(a9_test_emit_abi_return(&p));
+      a9_test_cfg_init(&p, {b0});
+   };
+
+   uint32_t exp = 0;
+   for (unsigned i = 0; i < 660; ++i)
+      exp += 11u + (i + 1u);
+
+   /* Apple10: compact SPILL_LOAD/STORE < 512, indexed PRIVATE_LOAD/STORE >= 512. */
+   build_heavy_spill(AGX_ARCH_APPLE10);
+   auto opts10 = apple9_ra_assign_default_options_for_arch(AGX_ARCH_APPLE10);
+   opts10.validate = true;
+   opts10.skip_schedule = true;
+   apple9_ra_assign_result res10 = {};
+   ASSERT_TRUE(apple9_ra_allocate_native(&p, &opts10, &res10)) << (res10.error ?: "");
+   EXPECT_TRUE(res10.has_spills);
+   EXPECT_GT(res10.spill_slots, AGX_APPLE10_COMPACT_SPILL_SLOTS);
+   unsigned compact_ld = 0, compact_st = 0, priv_ld = 0, priv_st = 0;
+   agx_apple9_foreach_instr_global(&p, _b, ins) {
+      if (ins->op == AGX_APPLE9_VIR_SPILL_LOAD) {
+         EXPECT_LT(ins->immediate, AGX_APPLE10_COMPACT_SPILL_SLOTS);
+         compact_ld++;
+      } else if (ins->op == AGX_APPLE9_VIR_SPILL_STORE) {
+         EXPECT_LT(ins->immediate, AGX_APPLE10_COMPACT_SPILL_SLOTS);
+         compact_st++;
+      } else if (ins->op == AGX_APPLE9_VIR_PRIVATE_LOAD && ins->spill_access) {
+         EXPECT_GE(ins->immediate, AGX_APPLE10_COMPACT_SPILL_SLOTS);
+         priv_ld++;
+      } else if (ins->op == AGX_APPLE9_VIR_PRIVATE_STORE && ins->spill_access) {
+         EXPECT_GE(ins->immediate, AGX_APPLE10_COMPACT_SPILL_SLOTS);
+         priv_st++;
+      }
+   }
+   EXPECT_GT(compact_ld, 0u);
+   EXPECT_GT(compact_st, 0u);
+   EXPECT_GT(priv_ld, 0u);
+   EXPECT_GT(priv_st, 0u);
+   {
+      PhysVirSim sim(2048);
+      sim.gpr[8] = 11u;
+      sim.exec_block(p.blocks);
+      EXPECT_EQ(sim.gpr[8], exp);
+   }
+
+   /* Apple9: slots in [512, 1023] still use compact SPILL_LOAD/STORE. */
+   build_heavy_spill(AGX_ARCH_APPLE9);
+   auto opts9 = validated_opts();
+   opts9.skip_schedule = true;
+   apple9_ra_assign_result res9 = {};
+   ASSERT_TRUE(apple9_ra_allocate_native(&p, &opts9, &res9)) << (res9.error ?: "");
+   EXPECT_TRUE(res9.has_spills);
+   EXPECT_GT(res9.spill_slots, AGX_APPLE10_COMPACT_SPILL_SLOTS);
+   unsigned a9_priv = 0, a9_high_compact = 0;
+   agx_apple9_foreach_instr_global(&p, _b, ins) {
+      if ((ins->op == AGX_APPLE9_VIR_PRIVATE_LOAD ||
+           ins->op == AGX_APPLE9_VIR_PRIVATE_STORE) &&
+          ins->spill_access)
+         a9_priv++;
+      if ((ins->op == AGX_APPLE9_VIR_SPILL_LOAD ||
+           ins->op == AGX_APPLE9_VIR_SPILL_STORE) &&
+          ins->immediate >= AGX_APPLE10_COMPACT_SPILL_SLOTS)
+         a9_high_compact++;
+   }
+   EXPECT_EQ(a9_priv, 0u);
+   EXPECT_GT(a9_high_compact, 0u);
+}
+
+TEST_F(Apple9RaTest, Apple10Mma16AlignmentTiedLiveAfterAndLoopCoalescing)
+{
+   /* 1. Alignment & tied D==C for both 16-bit (f16) and 8-bit (u8) MMA16,
+    *    plus live-after-C copy insertion when C has a later use. */
+   for (bool use_u8 : {false, true}) {
+      for (bool c_live_after : {false, true}) {
+         agx_apple9_vir_finish(&p);
+         agx_apple9_vir_init(&p);
+         p.arch = AGX_ARCH_APPLE10;
+         auto *b0 = agx_apple9_block_create(&p);
+         agx_apple9_block_begin(&p, b0);
+
+         /* Occupy r0..r2 so alignment of A, B, and C/D is non-trivial. */
+         uint32_t pad[3];
+         for (unsigned i = 0; i < 3; ++i)
+            pad[i] = get_sr(0xa0 + i);
+
+         enum agx_apple10_mma16_type ty =
+            use_u8 ? AGX_APPLE10_MMA16_U8 : AGX_APPLE10_MMA16_F16;
+         unsigned ab_w = agx_apple10_mma16_type_gprs(ty);
+         uint32_t a[4], b[4], c[8];
+         for (unsigned i = 0; i < ab_w; ++i)
+            a[i] = get_sr(0xa0);
+         for (unsigned i = 0; i < ab_w; ++i)
+            b[i] = get_sr(0xa1);
+         for (unsigned i = 0; i < 8; ++i)
+            c[i] = get_sr(0xa2);
+
+         uint32_t d = agx_apple9_vir_emit_mma16(&p, a, b, c, ty, ty);
+         ASSERT_NE(d, AGX_APPLE9_VREG_INVALID);
+
+         uint32_t out = iadd(pad[0], iadd(pad[1], pad[2]));
+         for (unsigned i = 0; i < 8; ++i)
+            out = iadd(out, d + i);
+         if (c_live_after) {
+            for (unsigned i = 0; i < 8; ++i)
+               out = iadd(out, c[i]);
+         }
+         a9_test_set_output(&p, out);
+         a9_test_cfg_init(&p, {b0});
+
+         auto opts = apple9_ra_assign_default_options_for_arch(AGX_ARCH_APPLE10);
+         opts.validate = true;
+         opts.skip_schedule = true;
+         apple9_ra_assign_result res = {};
+         ASSERT_TRUE(apple9_ra_allocate_native(&p, &opts, &res))
+            << "u8=" << use_u8 << " live_c=" << c_live_after << ": "
+            << (res.error ?: "");
+
+         unsigned saw_mma = 0;
+         agx_apple9_foreach_instr_global(&p, _b, ins) {
+            if (ins->op != AGX_APPLE9_VIR_MMA16)
+               continue;
+            saw_mma++;
+            unsigned dr = ins->dst.value;
+            unsigned ar = a9_src_at(ins, 0).value;
+            unsigned br = a9_src_at(ins, ab_w).value;
+            unsigned cr = a9_src_at(ins, 2 * ab_w).value;
+            EXPECT_EQ(dr % 8u, 0u);
+            EXPECT_LE(dr + 8u, 120u); /* 126 rounded down to multiple of 8 */
+            EXPECT_EQ(ar % ab_w, 0u);
+            EXPECT_EQ(br % 4u, 0u);
+            EXPECT_EQ(cr, dr); /* Tied D == C */
+            for (unsigned k = 0; k < ab_w; ++k) {
+               EXPECT_EQ(a9_src_at(ins, k).value, ar + k);
+               EXPECT_EQ(a9_src_at(ins, ab_w + k).value, br + k);
+            }
+            for (unsigned k = 0; k < 8u; ++k)
+               EXPECT_EQ(a9_src_at(ins, 2 * ab_w + k).value, cr + k);
+         }
+         EXPECT_EQ(saw_mma, 1u);
+         if (c_live_after) {
+            EXPECT_GE(res.num_copies_emitted, 8u);
+         }
+      }
+   }
+
+   /* 2. Near-full 126-GPR file with MMA16: D/C must stay <= r112 (112+8 = 120 <= 126),
+    *    never overflowing into r120..r125. */
+   {
+      agx_apple9_vir_finish(&p);
+      agx_apple9_vir_init(&p);
+      p.arch = AGX_ARCH_APPLE10;
+      auto *b0 = agx_apple9_block_create(&p);
+      agx_apple9_block_begin(&p, b0);
+
+      constexpr unsigned kFill = 104;
+      uint32_t live[kFill];
+      for (unsigned i = 0; i < kFill; ++i)
+         live[i] = get_sr(0xa0 + (i & 3u));
+      uint32_t a[4], b[4];
+      for (unsigned i = 0; i < 4; ++i) {
+         a[i] = live[i];
+         b[i] = live[4 + i];
+      }
+      uint32_t d = agx_apple9_vir_emit_mma16(&p, a, b, nullptr,
+                                             AGX_APPLE10_MMA16_BF16,
+                                             AGX_APPLE10_MMA16_BF16);
+      ASSERT_NE(d, AGX_APPLE9_VREG_INVALID);
+      uint32_t acc = d;
+      for (unsigned i = 1; i < 8; ++i)
+         acc = iadd(acc, d + i);
+      for (unsigned i = 0; i < kFill; ++i)
+         acc = iadd(acc, live[i]);
+      a9_test_set_output(&p, acc);
+      a9_test_cfg_init(&p, {b0});
+
+      auto opts = apple9_ra_assign_default_options_for_arch(AGX_ARCH_APPLE10);
+      opts.validate = true;
+      opts.skip_schedule = true;
+      apple9_ra_assign_result res = {};
+      ASSERT_TRUE(apple9_ra_allocate_native(&p, &opts, &res)) << (res.error ?: "");
+      agx_apple9_foreach_instr_global(&p, _b, ins) {
+         if (ins->op == AGX_APPLE9_VIR_MMA16) {
+            EXPECT_EQ(ins->dst.value % 8u, 0u);
+            EXPECT_LE(ins->dst.value + 8u, 120u);
+         }
+      }
+   }
+
+   /* 3. Loop with phi-carried 8-register MMA16 accumulator coalesced with 0 copies
+    *    inside the loop + chain bit set on first of two same-D MMA16s! */
+   {
+      agx_apple9_vir_finish(&p);
+      agx_apple9_vir_init(&p);
+      p.arch = AGX_ARCH_APPLE10;
+      auto *entry = agx_apple9_block_create(&p);
+      auto *hdr = agx_apple9_block_create(&p);
+      auto *body = agx_apple9_block_create(&p);
+      auto *exit_b = agx_apple9_block_create(&p);
+
+      agx_apple9_block_begin(&p, entry);
+      /* Occupy r0 with loop counter / base index so r0..r7 is NOT free for an
+       * 8-aligned accumulator; the allocator must coalesce the phi web into r8..r15. */
+      uint32_t idx_init = get_sr(0xa0);
+      uint32_t c_init[8];
+      for (unsigned i = 0; i < 8; ++i)
+         c_init[i] = imm(0);
+
+      agx_apple9_block_begin(&p, hdr);
+      uint32_t idx_phi = agx_apple9_vir_emit_phi_canonical(&p, hdr, 2);
+      uint32_t acc_phi[8];
+      for (unsigned i = 0; i < 8; ++i)
+         acc_phi[i] = agx_apple9_vir_emit_phi_canonical(&p, hdr, 2);
+
+      agx_apple9_block_begin(&p, body);
+      /* Two back-to-back accumulating MMA16s fed by device loads so we verify:
+       *  - 0 copies for the 8-word accumulator AND loads across the loop
+       *  - chain == true on MMA16 #1, chain == false on MMA16 #2
+       *  - load wait_mask folded inline on MMA16 (0 standalone WAITs) */
+      agx_apple9_device_load_contract dlc = {
+         .index_kind = AGX_APPLE9_DEVICE_LOAD_INDEX_RETAINED_GPR,
+         .scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_AUTO,
+      };
+      uint32_t a1 = a9_emit_device_load(&p, 0, idx_phi, 4, 32, &dlc);
+      uint32_t b1 = a9_emit_device_load(&p, 1, idx_phi, 4, 32, &dlc);
+      uint32_t a1v[4] = {a1, a1 + 1, a1 + 2, a1 + 3};
+      uint32_t b1v[4] = {b1, b1 + 1, b1 + 2, b1 + 3};
+      uint32_t d1 = agx_apple9_vir_emit_mma16(&p, a1v, b1v, acc_phi,
+                                              AGX_APPLE10_MMA16_F16,
+                                              AGX_APPLE10_MMA16_F16);
+      ASSERT_NE(d1, AGX_APPLE9_VREG_INVALID);
+
+      uint32_t one = imm(1);
+      uint32_t idx_next = iadd(idx_phi, one);
+      uint32_t a2 = a9_emit_device_load(&p, 0, idx_next, 4, 32, &dlc);
+      uint32_t b2 = a9_emit_device_load(&p, 1, idx_next, 4, 32, &dlc);
+      uint32_t a2v[4] = {a2, a2 + 1, a2 + 2, a2 + 3};
+      uint32_t b2v[4] = {b2, b2 + 1, b2 + 2, b2 + 3};
+      uint32_t d1v[8];
+      for (unsigned i = 0; i < 8; ++i)
+         d1v[i] = d1 + i;
+      uint32_t d2 = agx_apple9_vir_emit_mma16(&p, a2v, b2v, d1v,
+                                              AGX_APPLE10_MMA16_F16,
+                                              AGX_APPLE10_MMA16_F16);
+      ASSERT_NE(d2, AGX_APPLE9_VREG_INVALID);
+
+      agx_apple9_block_begin(&p, exit_b);
+      uint32_t out = idx_phi;
+      for (unsigned i = 0; i < 8; ++i)
+         out = iadd(out, acc_phi[i]);
+      a9_test_set_output(&p, out);
+
+      a9_test_cfg_init(&p, {entry, hdr, body, exit_b});
+      a9_test_cfg_edge(entry, hdr);
+      a9_test_cfg_edge(hdr, body);
+      a9_test_cfg_edge(hdr, exit_b);
+      a9_test_cfg_edge(body, hdr);
+
+      auto *phi = agx_apple9_block_first_instr(hdr);
+      *a9_src_ptr(phi, 0) = a9_ssa(idx_init);
+      *a9_src_ptr(phi, 1) = a9_ssa(idx_next);
+      phi = agx_apple9_instr_next(phi);
+      for (unsigned i = 0; i < 8; ++i) {
+         *a9_src_ptr(phi, 0) = a9_ssa(c_init[i]);
+         *a9_src_ptr(phi, 1) = a9_ssa(d2 + i);
+         phi = agx_apple9_instr_next(phi);
+      }
+
+      auto opts = apple9_ra_assign_default_options_for_arch(AGX_ARCH_APPLE10);
+      opts.validate = true;
+      opts.skip_schedule = true;
+      apple9_ra_assign_result res = {};
+      ASSERT_TRUE(apple9_ra_allocate_native(&p, &opts, &res)) << (res.error ?: "");
+      EXPECT_FALSE(res.has_spills);
+
+      /* Check 0 copies (IOR/IXOR) inside the loop header and body for the
+       * 8-register accumulator! */
+      auto *pe = p.blocks, *ph = pe->next, *pb = ph->next;
+      unsigned loop_copies = 0;
+      agx_apple9_foreach_instr_in_block(ph, ins)
+         loop_copies += (ins->op == AGX_APPLE9_VIR_IOR || ins->op == AGX_APPLE9_VIR_IXOR);
+      agx_apple9_foreach_instr_in_block(pb, ins)
+         loop_copies += (ins->op == AGX_APPLE9_VIR_IOR || ins->op == AGX_APPLE9_VIR_IXOR);
+      EXPECT_EQ(loop_copies, 0u);
+
+      /* Check MMA16 alignment, tied D1 == D2, chain bit, and inline wait_mask. */
+      std::vector<const agx_apple9_vir_instr *> mmas;
+      agx_apple9_foreach_instr_in_block(pb, ins) {
+         if (ins->op == AGX_APPLE9_VIR_MMA16)
+            mmas.push_back(ins);
+      }
+      ASSERT_EQ(mmas.size(), 2u);
+      EXPECT_EQ(mmas[0]->dst.value % 8u, 0u);
+      EXPECT_EQ(mmas[0]->dst.value, mmas[1]->dst.value);
+      EXPECT_EQ(a9_src_at(mmas[0], 8).value, mmas[0]->dst.value);
+      EXPECT_EQ(a9_src_at(mmas[1], 8).value, mmas[1]->dst.value);
+      EXPECT_TRUE(mmas[0]->u.mma16.chain);
+      EXPECT_FALSE(mmas[1]->u.mma16.chain);
+      EXPECT_NE(mmas[0]->wait_mask, 0u);
+      EXPECT_NE(mmas[1]->wait_mask, 0u);
+   }
+}
+
+TEST_F(Apple9RaTest, Apple10ScoreboardRegisterOnlyWaitAndDeviceFenceDrain)
+{
+   const char *reason = nullptr;
+
+   /* 1. Apple10 standalone WAIT for pure device/shared/private loads marks
+    *    wait_register_only = true; mixing a texture/atomic/spill clears it. */
+   for (int kind = 0; kind < 4; ++kind) {
+      agx_apple9_vir_finish(&p);
+      agx_apple9_vir_init(&p);
+      p.arch = AGX_ARCH_APPLE10;
+      auto *b0 = agx_apple9_block_create(&p);
+      agx_apple9_block_begin(&p, b0);
+
+      /* Load 1 (device load -> slot 6) */
+      auto ld1 = a9_mk(AGX_APPLE9_VIR_DEVICE_LOAD, a9_dst_gpr(4, 1), {a9_gpr(2)}, 0);
+      ld1.u.mem.bits = 32;
+      ld1.u.mem.components = 1;
+      ld1.u.mem.device_load_index_kind = AGX_APPLE9_DEVICE_LOAD_INDEX_RETAINED_GPR;
+      ASSERT_NE(agx_apple9_vir_append_to_block(&p, b0, &ld1), nullptr);
+
+      /* Producer 2:
+       * kind 0: SHARED_LOAD (register load -> wait_register_only = true)
+       * kind 1: PRIVATE_LOAD with spill_access=true (spill -> wait_register_only = false)
+       * kind 2: TEXTURE_SAMPLE (texture -> wait_register_only = false)
+       * kind 3: SPILL_LOAD (spill -> wait_register_only = false) */
+      if (kind == 0) {
+         auto ld2 = a9_mk(AGX_APPLE9_VIR_SHARED_LOAD, a9_dst_gpr(5, 1), {a9_gpr(2)}, 0);
+         ld2.u.mem.bits = 32;
+         ld2.u.mem.components = 1;
+         ASSERT_NE(agx_apple9_vir_append_to_block(&p, b0, &ld2), nullptr);
+      } else if (kind == 1) {
+         auto ld2 = a9_mk(AGX_APPLE9_VIR_PRIVATE_LOAD, a9_dst_gpr(5, 1), {a9_gpr(2)}, 600);
+         ld2.u.mem.bits = 32;
+         ld2.u.mem.components = 1;
+         ld2.spill_access = 1;
+         ASSERT_NE(agx_apple9_vir_append_to_block(&p, b0, &ld2), nullptr);
+      } else if (kind == 2) {
+         auto tex = a9_mk(AGX_APPLE9_VIR_TEXTURE_SAMPLE, a9_dst_gpr(5, 1), {a9_pub(0)}, 0);
+         tex.u.tex.dimension = 0;
+         ASSERT_NE(agx_apple9_vir_append_to_block(&p, b0, &tex), nullptr);
+      } else {
+         auto sl = a9_mk(AGX_APPLE9_VIR_SPILL_LOAD, a9_dst_gpr(5, 1), {}, 10);
+         sl.spill_access = 1;
+         ASSERT_NE(agx_apple9_vir_append_to_block(&p, b0, &sl), nullptr);
+      }
+
+      /* Self-copy IOR on r4 and r5 forces a standalone WAIT if both slots are
+       * needed, or use a compact 4B IADD (wait_kind = INDEX -> 2 slots splits
+       * into standalone VIR_WAIT!). Use two separate consumers or an op with
+       * INDEX wait_kind: compact IADD r6, r4, r5 (no mods, regs < 64) has
+       * wait_kind INDEX when wait_mask has 2 bits? Check: use a coalesced
+       * identity IOR r4, r4, r4 plus wait on both via block-end drain! */
+      auto add = a9_mk(AGX_APPLE9_VIR_FADD, a9_dst_gpr(6, 1), {a9_gpr(4), a9_gpr(5)}, 0);
+      ASSERT_NE(agx_apple9_vir_append_to_block(&p, b0, &add), nullptr);
+
+      /* Force a standalone wait by ending the block (drain) after both loads
+       * on a second pair, OR check the wait emitted before FADD if FADD had
+       * INDEX wait, OR let's use a 1-slot INDEX op: IOR r4, r4, r4 after ld1
+       * and IOR r5, r5, r5 after ld2! Better: test BOTH:
+       *  - identity IOR r4, r4, r4 + identity IOR r5, r5, r5 produces standalone
+       *    VIR_WAIT for ld1 and ld2 individually! */
+      agx_apple9_vir_remove(&p, agx_apple9_block_last_instr(b0));
+      auto id1 = a9_mk(AGX_APPLE9_VIR_IOR, a9_dst_gpr(4, 1), {a9_gpr(4), a9_gpr(4)}, 0);
+      auto id2 = a9_mk(AGX_APPLE9_VIR_IOR, a9_dst_gpr(5, 1), {a9_gpr(5), a9_gpr(5)}, 0);
+      ASSERT_NE(agx_apple9_vir_append_to_block(&p, b0, &id1), nullptr);
+      ASSERT_NE(agx_apple9_vir_append_to_block(&p, b0, &id2), nullptr);
+
+      ASSERT_TRUE(agx_apple9_schedule_physical(&p, &reason)) << (reason ?: "");
+      unsigned waits = 0;
+      bool saw_reg_only = false, saw_drain = false;
+      agx_apple9_foreach_instr_global(&p, _b, ins) {
+         if (ins->op == AGX_APPLE9_VIR_WAIT) {
+            waits++;
+            if (ins->wait_register_only)
+               saw_reg_only = true;
+            else
+               saw_drain = true;
+         }
+      }
+      ASSERT_EQ(waits, 1u) << "adjacent WAITs should coalesce, kind=" << kind;
+      if (kind == 0) {
+         EXPECT_TRUE(saw_reg_only);
+         EXPECT_FALSE(saw_drain);
+      } else {
+         EXPECT_FALSE(saw_reg_only);
+         EXPECT_TRUE(saw_drain);
+      }
+   }
+
+   /* 2. Apple10 DEVICE_FENCE drains ALL pending producers (including plain
+    *    loads & textures) with a draining standalone WAIT (wait_register_only=false),
+    *    while Apple9 DEVICE_FENCE still exempts plain loads. */
+   for (enum agx_arch arch : {AGX_ARCH_APPLE9, AGX_ARCH_APPLE10}) {
+      agx_apple9_vir_finish(&p);
+      agx_apple9_vir_init(&p);
+      p.arch = arch;
+      auto *b0 = agx_apple9_block_create(&p);
+      agx_apple9_block_begin(&p, b0);
+
+      auto ld = a9_mk(AGX_APPLE9_VIR_DEVICE_LOAD, a9_dst_gpr(4, 1), {a9_gpr(2)}, 0);
+      ld.u.mem.bits = 32;
+      ld.u.mem.components = 1;
+      ld.u.mem.device_load_index_kind = AGX_APPLE9_DEVICE_LOAD_INDEX_RETAINED_GPR;
+      ASSERT_NE(agx_apple9_vir_append_to_block(&p, b0, &ld), nullptr);
+
+      auto fence = a9_mk(AGX_APPLE9_VIR_DEVICE_FENCE, a9_dst_none(), {},
+                         AGX_APPLE9_FENCE_DEVICE);
+      ASSERT_NE(agx_apple9_vir_append_to_block(&p, b0, &fence), nullptr);
+
+      auto use = a9_mk(AGX_APPLE9_VIR_IADD, a9_dst_gpr(6, 1), {a9_gpr(4), a9_gpr(4)}, 0);
+      ASSERT_NE(agx_apple9_vir_append_to_block(&p, b0, &use), nullptr);
+      auto halt = a9_mk(AGX_APPLE9_VIR_HALT, a9_dst_none());
+      ASSERT_NE(agx_apple9_vir_append_to_block(&p, b0, &halt), nullptr);
+
+      ASSERT_TRUE(agx_apple9_schedule_physical(&p, &reason)) << (reason ?: "");
+      const agx_apple9_vir_instr *fence_ins = nullptr, *use_ins = nullptr;
+      const agx_apple9_vir_instr *pre_fence_wait = nullptr;
+      agx_apple9_foreach_instr_global(&p, _b, ins) {
+         if (ins->op == AGX_APPLE9_VIR_DEVICE_FENCE) {
+            fence_ins = ins;
+            auto *prev = agx_apple9_instr_prev(ins);
+            if (prev && prev->op == AGX_APPLE9_VIR_WAIT)
+               pre_fence_wait = prev;
+         } else if (ins->op == AGX_APPLE9_VIR_IADD) {
+            use_ins = ins;
+         }
+      }
+      ASSERT_NE(fence_ins, nullptr);
+      ASSERT_NE(use_ins, nullptr);
+      if (arch == AGX_ARCH_APPLE10) {
+         ASSERT_NE(pre_fence_wait, nullptr);
+         EXPECT_NE(pre_fence_wait->immediate, 0u);
+         EXPECT_FALSE(pre_fence_wait->wait_register_only);
+         EXPECT_EQ(fence_ins->wait_mask, 0u);
+         /* Already drained before the fence, so IADD needs no wait. */
+         EXPECT_EQ(use_ins->wait_mask, 0u);
+      } else {
+         /* Apple9 plain DEVICE_FENCE leaves DEVICE_LOAD pending until IADD. */
+         EXPECT_EQ(pre_fence_wait, nullptr);
+         EXPECT_EQ(fence_ins->wait_mask, 0u);
+         EXPECT_NE(use_ins->wait_mask, 0u);
+      }
+   }
+
+   /* 3. VIR_MMA16 folds multi-slot wait_mask inline with 0 standalone WAITs. */
+   {
+      agx_apple9_vir_finish(&p);
+      agx_apple9_vir_init(&p);
+      p.arch = AGX_ARCH_APPLE10;
+      auto *b0 = agx_apple9_block_create(&p);
+      agx_apple9_block_begin(&p, b0);
+
+      /* Issue 8 scalar DEVICE_LOADs into r8..r15: APPLE9_SLOT_SHARE_LIMIT (7)
+       * forces the 8th load onto a second scoreboard slot, so VIR_MMA16 must
+       * wait on 2 slots and fold both inline (0 standalone WAITs). */
+      for (unsigned i = 0; i < 8; ++i) {
+         auto ld = a9_mk(AGX_APPLE9_VIR_DEVICE_LOAD, a9_dst_gpr(8 + i, 1),
+                         {a9_gpr(2)}, i);
+         ld.u.mem.bits = 32;
+         ld.u.mem.components = 1;
+         ld.u.mem.device_load_index_kind = AGX_APPLE9_DEVICE_LOAD_INDEX_RETAINED_GPR;
+         ASSERT_NE(agx_apple9_vir_append_to_block(&p, b0, &ld), nullptr);
+      }
+
+      agx_apple9_vir_instr mma = {};
+      mma.op = AGX_APPLE9_VIR_MMA16;
+      mma.dst = a9_dst_gpr(16, 8);
+      mma.u.mma16.a_type = AGX_APPLE10_MMA16_F16;
+      mma.u.mma16.b_type = AGX_APPLE10_MMA16_F16;
+      mma.u.mma16.accumulate = false;
+      ASSERT_TRUE(agx_apple9_vir_alloc_srcs(&mma, 8));
+      for (unsigned i = 0; i < 4; ++i) {
+         *a9_src_ptr(&mma, i) = a9_gpr(8 + i);
+         *a9_src_ptr(&mma, 4 + i) = a9_gpr(12 + i);
+      }
+      ASSERT_NE(agx_apple9_vir_append_to_block(&p, b0, &mma), nullptr);
+      free(mma.ext_srcs);
+
+      ASSERT_TRUE(agx_apple9_schedule_physical(&p, &reason)) << (reason ?: "");
+      unsigned waits = 0, mma_wait = 0;
+      agx_apple9_foreach_instr_global(&p, _b, ins) {
+         if (ins->op == AGX_APPLE9_VIR_WAIT)
+            waits++;
+         else if (ins->op == AGX_APPLE9_VIR_MMA16)
+            mma_wait = ins->wait_mask;
+      }
+      EXPECT_EQ(waits, 0u);
+      EXPECT_GE(util_bitcount(mma_wait), 2);
    }
 }
