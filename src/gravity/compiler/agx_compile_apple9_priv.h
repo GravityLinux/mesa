@@ -69,6 +69,7 @@ struct apple9_buffer_map {
  * (replaces the old habit of smuggling graphics/mesh flags inside
  * struct apple9_buffer_map). */
 struct apple9_stage_contract {
+   enum agx_arch arch;
    const struct apple9_buffer_map *reserved_buffers;
    const struct agx_apple9_varying_layout *varyings;
    const struct agx_apple9_mesh_key *mesh_key;

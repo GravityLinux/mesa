@@ -1403,6 +1403,43 @@ agx_apple9_vir_emit_mma(struct agx_apple9_vir_program *program,
                    ty_dst == AGX_APPLE9_MMA_F32 ? 2 : 1, srcs, nr_srcs, flags);
 }
 
+uint32_t
+agx_apple9_vir_emit_mma16(struct agx_apple9_vir_program *program,
+                          const uint32_t *src_a, const uint32_t *src_b,
+                          const uint32_t *src_c,
+                          enum agx_apple10_mma16_type a_type,
+                          enum agx_apple10_mma16_type b_type)
+{
+   if (!program || !src_a || !src_b ||
+       !agx_apple10_mma16_types_valid((uint8_t)a_type, (uint8_t)b_type))
+      return AGX_APPLE9_VREG_INVALID;
+
+   const unsigned aw = agx_apple10_mma16_type_gprs(a_type);
+   const unsigned bw = agx_apple10_mma16_type_gprs(b_type);
+   const bool accumulate = src_c != NULL;
+   const unsigned nr_srcs = aw + bw + (accumulate ? 8u : 0u);
+   uint32_t srcs[16];
+   for (unsigned i = 0; i < aw; ++i)
+      srcs[i] = src_a[i];
+   for (unsigned i = 0; i < bw; ++i)
+      srcs[aw + i] = src_b[i];
+   if (accumulate) {
+      for (unsigned i = 0; i < 8u; ++i)
+         srcs[aw + bw + i] = src_c[i];
+   }
+
+   uint32_t base = a9_tuple(program, AGX_APPLE9_VIR_MMA16, 8, srcs, nr_srcs, 0);
+   if (base == AGX_APPLE9_VREG_INVALID)
+      return AGX_APPLE9_VREG_INVALID;
+   struct agx_apple9_vir_instr *ins =
+      agx_apple9_block_last_instr(program->current_block);
+   ins->u.mma16.a_type = (uint8_t)a_type;
+   ins->u.mma16.b_type = (uint8_t)b_type;
+   ins->u.mma16.accumulate = accumulate;
+   ins->u.mma16.chain = false;
+   return base;
+}
+
 /* Publish a coordinate/byte-offset tuple, then export the implicit tile. */
 bool
 agx_apple9_vir_emit_block_image_store(
@@ -1717,7 +1754,7 @@ uint32_t
 agx_apple9_vir_emit_entry_reg(struct agx_apple9_vir_program *program,
                               unsigned phys_gpr)
 {
-   if (phys_gpr >= AGX_APPLE9_GPR_COUNT)
+   if (!program || phys_gpr >= agx_arch_gpr_count(program->arch))
       return AGX_APPLE9_VREG_INVALID;
    return agx_apple9_vir_emit(program, AGX_APPLE9_VIR_ENTRY_REG, NULL, 0,
                               phys_gpr);
@@ -2153,6 +2190,22 @@ apple9_validate_source_contracts(const struct agx_apple9_vir_program *program,
          if (instruction->nr_srcs != expected_srcs ||
              (a9_dst_is_ssa(instruction->dst) &&
               instruction->dst.value + dst_comps > program->value_count))
+            goto invalid;
+         continue;
+      }
+
+      if (instruction->op == AGX_APPLE9_VIR_MMA16) {
+         if (!agx_apple10_mma16_types_valid(instruction->u.mma16.a_type,
+                                            instruction->u.mma16.b_type) ||
+             !a9_dst_valid(instruction->dst) || instruction->dst.comps != 8u)
+            goto invalid;
+         unsigned expected_srcs =
+            agx_apple10_mma16_a_words(instruction) +
+            agx_apple10_mma16_b_words(instruction) +
+            (instruction->u.mma16.accumulate ? 8u : 0u);
+         if (instruction->nr_srcs != expected_srcs ||
+             (a9_dst_is_ssa(instruction->dst) &&
+              instruction->dst.value + 8u > program->value_count))
             goto invalid;
          continue;
       }
@@ -2649,7 +2702,7 @@ agx_apple9_expand_pub_tuple_instr(struct agx_apple9_vir_program *program,
       }
       for (unsigned c = 0; c < moves; ++c) {
          struct a9_src ps = a9_src_at(ins, c);
-         if (!a9_src_is_gpr(ps) || ps.value >= AGX_APPLE9_GPR_COUNT) {
+         if (!a9_src_is_gpr(ps) || ps.value >= agx_arch_gpr_count(program->arch)) {
             if (reason)
                *reason = "Apple9 publication pair source is invalid";
             return false;
@@ -2690,7 +2743,7 @@ agx_apple9_expand_pub_tuple_instr(struct agx_apple9_vir_program *program,
       }
       for (unsigned s = 0; s < 3; ++s) {
          struct a9_src ps = a9_src_at(ins, s);
-         if (!a9_src_is_gpr(ps) || ps.value >= AGX_APPLE9_GPR_COUNT) {
+         if (!a9_src_is_gpr(ps) || ps.value >= agx_arch_gpr_count(program->arch)) {
             if (reason)
                *reason = "Apple9 texture coords source is invalid";
             return false;
@@ -2749,7 +2802,7 @@ agx_apple9_expand_pub_tuple_instr(struct agx_apple9_vir_program *program,
       struct a9_src ps = a9_src_at(ins, c);
       const unsigned component =
          c >= linfo->skip_at ? c + linfo->skip_len : c;
-      if (!a9_src_is_gpr(ps) || ps.value >= AGX_APPLE9_GPR_COUNT ||
+      if (!a9_src_is_gpr(ps) || ps.value >= agx_arch_gpr_count(program->arch) ||
           base + component >= AGX_APPLE9_PUBLICATION_COUNT) {
          if (reason)
             *reason = "Apple9 publication tuple operand is out of range";
@@ -2808,8 +2861,14 @@ agx_apple9_expand_pseudos(struct agx_apple9_vir_program *program,
                   *reason = "Apple9 4x8 pack pseudo has an invalid contract";
                return false;
             }
+            const unsigned max_gprs = agx_arch_gpr_count(program->arch);
+            const unsigned src_max =
+               (program->arch == AGX_ARCH_APPLE10 &&
+                ins->op == AGX_APPLE9_VIR_PACK_UNORM_4X8)
+                  ? 64u
+                  : max_gprs;
             const unsigned dst = ins->dst.value;
-            if (dst >= AGX_APPLE9_GPR_COUNT) {
+            if (dst >= max_gprs) {
                if (reason)
                   *reason = "Apple9 4x8 pack destination exceeds GPR range";
                return false;
@@ -2821,7 +2880,7 @@ agx_apple9_expand_pseudos(struct agx_apple9_vir_program *program,
                      *reason = "Apple9 4x8 pack pseudo has an invalid contract";
                   return false;
                }
-               if (src.value >= AGX_APPLE9_GPR_COUNT || src.value == dst) {
+               if (src.value >= src_max || src.value == dst) {
                   if (reason)
                      *reason = "Apple9 4x8 pack source is invalid or aliases destination";
                   return false;
@@ -2869,11 +2928,12 @@ agx_apple9_expand_pseudos(struct agx_apple9_vir_program *program,
                   *reason = "Apple9 2x16 pack pseudo has an invalid contract";
                return false;
             }
+            const unsigned max_gprs = agx_arch_gpr_count(program->arch);
             const unsigned dst = ins->dst.value;
             const unsigned r0 = a9_src_at(ins, 0).value;
             const unsigned r1 = a9_src_at(ins, 1).value;
-            if (dst >= AGX_APPLE9_GPR_COUNT ||
-                r0 >= AGX_APPLE9_GPR_COUNT || r1 >= AGX_APPLE9_GPR_COUNT ||
+            if (dst >= max_gprs ||
+                r0 >= max_gprs || r1 >= max_gprs ||
                 r0 == dst || r1 == dst) {
                if (reason)
                   *reason = "Apple9 2x16 pack operand is invalid or aliases destination";

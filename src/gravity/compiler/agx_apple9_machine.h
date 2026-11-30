@@ -13,17 +13,77 @@
 extern "C" {
 #endif
 
-/* Apple9 uses two independently addressable 16-bit halves per 32-bit GPR.
+/* Target GPU architecture family shared by VIR, RA, scoreboard, and packers. */
+enum agx_arch {
+   AGX_ARCH_APPLE9 = 0,
+   AGX_ARCH_APPLE10 = 1,
+};
+
+/* Apple9/Apple10 use two independently addressable 16-bit halves per 32-bit GPR.
  * Hardware publication encodings are 8-bit (cr0..cr255). */
 #define AGX_APPLE9_PUBLICATION_COUNT             256
 #define AGX_APPLE9_ALLOCATABLE_PUBLICATION_COUNT 256
+#define AGX_MAX_GPR_COUNT                        128
 #define AGX_APPLE9_GPR_COUNT                     96
+#define AGX_APPLE10_GPR_COUNT                    126
+#define AGX_APPLE10_SETUP_GPR_COUNT              28
 #define AGX_APPLE9_UNIFORM_COUNT                 256
+#define AGX_APPLE10_UNIFORM_WORD_COUNT           128
 #define AGX_APPLE9_HALF_REGISTER_COUNT           (2 * AGX_APPLE9_GPR_COUNT)
 
 /* Compact scratch encodings have different address ranges. */
-#define AGX_APPLE9_FILL_WORD_COUNT 1024
-#define AGX_APPLE9_SAVE_WORD_COUNT 2048
+#define AGX_APPLE9_FILL_WORD_COUNT       1024
+#define AGX_APPLE9_SAVE_WORD_COUNT       2048
+#define AGX_APPLE10_COMPACT_SPILL_SLOTS  512
+
+static inline unsigned
+agx_arch_gpr_count(enum agx_arch arch)
+{
+   return arch == AGX_ARCH_APPLE10 ? AGX_APPLE10_GPR_COUNT
+                                   : AGX_APPLE9_GPR_COUNT;
+}
+
+static inline unsigned
+agx_arch_fill_word_count(enum agx_arch arch)
+{
+   return arch == AGX_ARCH_APPLE10 ? AGX_APPLE10_COMPACT_SPILL_SLOTS
+                                   : AGX_APPLE9_FILL_WORD_COUNT;
+}
+
+static inline unsigned
+agx_arch_save_word_count(enum agx_arch arch)
+{
+   return arch == AGX_ARCH_APPLE10 ? AGX_APPLE10_COMPACT_SPILL_SLOTS
+                                   : AGX_APPLE9_SAVE_WORD_COUNT;
+}
+
+static inline unsigned
+agx_arch_uniform_word_count(enum agx_arch arch)
+{
+   return arch == AGX_ARCH_APPLE10 ? AGX_APPLE10_UNIFORM_WORD_COUNT
+                                   : AGX_APPLE9_UNIFORM_COUNT;
+}
+
+/* Safe 128-bit GPR bitmask helpers that handle max_gprs <= 64 (e.g. 28) without
+ * underflowing (max_gprs - 64). */
+static inline uint64_t
+agx_gpr_mask_lo(unsigned max_gprs)
+{
+   if (max_gprs >= 64u)
+      return ~UINT64_C(0);
+   return max_gprs ? ((UINT64_C(1) << max_gprs) - 1u) : UINT64_C(0);
+}
+
+static inline uint64_t
+agx_gpr_mask_hi(unsigned max_gprs)
+{
+   if (max_gprs <= 64u)
+      return UINT64_C(0);
+   unsigned hi = max_gprs - 64u;
+   if (hi >= 64u)
+      return ~UINT64_C(0);
+   return (UINT64_C(1) << hi) - 1u;
+}
 
 enum agx_apple9_register_file {
    AGX_APPLE9_FILE_NONE = 0,

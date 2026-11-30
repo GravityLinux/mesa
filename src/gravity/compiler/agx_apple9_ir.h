@@ -24,7 +24,7 @@ extern "C" {
 
 #define AGX_APPLE9_VREG_INVALID UINT32_MAX
 #define AGX_APPLE9_PHYS_INVALID UINT8_MAX
-#define AGX_APPLE9_MAX_VIR_SRCS 10
+#define AGX_APPLE9_MAX_VIR_SRCS 16
 #define A9_INLINE_SRCS 4u
 
 enum a9_loc_kind {
@@ -82,7 +82,7 @@ a9_ssa(uint32_t v)
 static inline struct a9_src
 a9_abi_src(uint32_t v, unsigned phys_gpr)
 {
-   assert(phys_gpr < AGX_APPLE9_GPR_COUNT);
+   assert(phys_gpr < AGX_MAX_GPR_COUNT);
    return (struct a9_src){
       .value = v,
       .kind = A9_LOC_SSA,
@@ -436,6 +436,12 @@ enum agx_apple9_vir_opcode {
     * CF 00 FP16 dst). immediate packs agx_apple9_mma_flags(); src[] packs
     * A (1-2 GPRs), B (1-2 GPRs), and optional C (1-2 GPRs). */
    AGX_APPLE9_VIR_MMA,
+   /* Apple10 (G17G) 16x16x16 SIMD-group matrix multiply-accumulate on the
+    * neural accelerator. dst is an 8-register 8-aligned tuple; src[] packs
+    * A (2 or 4 GPRs, aligned to width), B (2 or 4 GPRs, 4-aligned), and
+    * optional C (8 GPRs, 8-aligned, tied in-place to dst when accumulating).
+    * Payload lives in u.mma16. */
+   AGX_APPLE9_VIR_MMA16,
    AGX_APPLE9_VIR_WORKGROUP_BARRIER,
    AGX_APPLE9_VIR_DEVICE_FENCE,
    AGX_APPLE9_VIR_HALT,
@@ -678,6 +684,10 @@ enum agx_apple9_fence_mode {
    AGX_APPLE9_FENCE_TEX_INVALIDATE_WORKGROUP_MEM = 10,
    /* Zero-byte compiler scheduling/ordering barrier (subgroup/WG mem-only). */
    AGX_APPLE9_FENCE_COMPILER_BARRIER = 11,
+   /* Apple10 (G17G): device memory fence requiring full prior producer drain. */
+   AGX_APPLE9_FENCE_DEVICE_G17G = 12,
+   /* Apple10 (G17G): texture cache writeback+invalidate + seq_cst device fence. */
+   AGX_APPLE9_FENCE_TEXTURE = 13,
 };
 
 enum agx_apple9_unpack_norm_mode {
@@ -843,6 +853,7 @@ enum agx_apple9_vir_extra_kind {
    AGX_APPLE9_VIR_EXTRA_PUB,
    AGX_APPLE9_VIR_EXTRA_SR,
    AGX_APPLE9_VIR_EXTRA_FENCE,
+   AGX_APPLE9_VIR_EXTRA_MMA16,
 };
 
 /* Op-family-specific payload for struct agx_apple9_vir_instr. Only the union
@@ -953,6 +964,18 @@ union agx_apple9_vir_extra {
       bool block_store : 1;
       uint8_t _pad : 7;
    } fence;
+
+   /* AGX_APPLE9_VIR_EXTRA_MMA16 (3 bytes): AGX_APPLE9_VIR_MMA16. */
+   struct {
+      /* enum agx_apple10_mma16_type (bf16=0, f16=1, u8=2, s8=3). */
+      uint8_t a_type;
+      uint8_t b_type;
+      /* D = A * B + D (tied in-place to C); otherwise D = A * B. */
+      bool accumulate : 1;
+      /* Next MMA16 in the same block accumulates into the same D tuple. */
+      bool chain : 1;
+      uint8_t _pad : 6;
+   } mma16;
 };
 
 struct agx_apple9_vir_instr {
@@ -979,7 +1002,9 @@ struct agx_apple9_vir_instr {
    uint16_t select_float_immediates : 1;
    /* Half-precision semantic variant for SELECT, PREDICATE_COMPARE, FSAT. */
    uint16_t half_op : 1;
-   uint16_t _flags_pad : 5;
+   /* Apple10 VIR_WAIT: register-only load wait (0x07) instead of full drain (0x0f). */
+   uint16_t wait_register_only : 1;
+   uint16_t _flags_pad : 4;
    /* Scoreboard slot published by an asynchronous producer (NONE or 1..6/AUTO). */
    uint8_t producer_scoreboard_slot;
    /* 6-bit mask of pending scoreboard slots waited on before this instruction
@@ -1153,6 +1178,8 @@ agx_apple9_vir_extra_kind(enum agx_apple9_vir_opcode op)
       return AGX_APPLE9_VIR_EXTRA_SR;
    case AGX_APPLE9_VIR_TILE_FENCE:
       return AGX_APPLE9_VIR_EXTRA_FENCE;
+   case AGX_APPLE9_VIR_MMA16:
+      return AGX_APPLE9_VIR_EXTRA_MMA16;
    case AGX_APPLE9_VIR_TEXTURE_SAMPLE:
    case AGX_APPLE9_VIR_IMAGE_STORE:
    case AGX_APPLE9_VIR_BLOCK_IMAGE_STORE:
@@ -1491,6 +1518,7 @@ struct agx_apple9_use {
 };
 
 struct agx_apple9_vir_program {
+   enum agx_arch arch;
    struct agx_apple9_block *blocks, *last_block, *current_block;
    struct agx_apple9_block *allocated_blocks;
    struct agx_apple9_use_analysis *use_analysis;
@@ -1503,8 +1531,10 @@ struct agx_apple9_vir_program {
    bool fragment_shader;
    /* Set whenever a VIR instruction, block, or value-table allocation fails. */
    bool oom;
+   /* Hardware-reserved low GPR prefix (e.g. 4 for G17G setup r0..r3). */
+   uint8_t reserved_low_gprs;
 
-   bool reserved_gprs[AGX_APPLE9_GPR_COUNT];
+   bool reserved_gprs[AGX_MAX_GPR_COUNT];
 
    unsigned publication_count;
    unsigned peak_live_gprs;
@@ -1994,6 +2024,78 @@ uint32_t agx_apple9_vir_emit_mma(struct agx_apple9_vir_program *program,
                                  const uint32_t *src_b,
                                  const uint32_t *src_c,
                                  uint32_t flags);
+
+/* Apple10 (G17G) 16x16x16 SIMD-group matrix multiply-accumulate (MMA16). */
+enum agx_apple10_mma16_type {
+   AGX_APPLE10_MMA16_BF16 = 0,
+   AGX_APPLE10_MMA16_F16  = 1,
+   AGX_APPLE10_MMA16_U8   = 2,
+   AGX_APPLE10_MMA16_S8   = 3,
+};
+
+static inline unsigned
+agx_apple10_mma16_type_gprs(enum agx_apple10_mma16_type ty)
+{
+   return ty >= AGX_APPLE10_MMA16_U8 ? 2u : 4u;
+}
+
+static inline bool
+agx_apple10_mma16_types_valid(uint8_t a_type, uint8_t b_type)
+{
+   return a_type <= AGX_APPLE10_MMA16_S8 && b_type <= AGX_APPLE10_MMA16_S8 &&
+          (a_type < AGX_APPLE10_MMA16_U8) == (b_type < AGX_APPLE10_MMA16_U8);
+}
+
+static inline unsigned
+agx_apple10_mma16_a_words(const struct agx_apple9_vir_instr *ins)
+{
+   return agx_apple10_mma16_type_gprs(
+      (enum agx_apple10_mma16_type)ins->u.mma16.a_type);
+}
+
+static inline unsigned
+agx_apple10_mma16_b_words(const struct agx_apple9_vir_instr *ins)
+{
+   return agx_apple10_mma16_type_gprs(
+      (enum agx_apple10_mma16_type)ins->u.mma16.b_type);
+}
+
+static inline unsigned
+agx_apple10_mma16_source_width(const struct agx_apple9_vir_instr *ins,
+                               unsigned source)
+{
+   const unsigned aw = agx_apple10_mma16_a_words(ins);
+   const unsigned bw = agx_apple10_mma16_b_words(ins);
+   if (source == 0)
+      return aw;
+   if (source == aw)
+      return bw;
+   if (ins->u.mma16.accumulate && source == aw + bw)
+      return 8u;
+   return 1u;
+}
+
+static inline unsigned
+agx_apple10_mma16_source_align(const struct agx_apple9_vir_instr *ins,
+                               unsigned source)
+{
+   const unsigned aw = agx_apple10_mma16_a_words(ins);
+   const unsigned bw = agx_apple10_mma16_b_words(ins);
+   if (source == 0)
+      return aw; /* A is aligned to its width (2 or 4). */
+   if (source == aw)
+      return 4u; /* B is always 4-aligned. */
+   if (ins->u.mma16.accumulate && source == aw + bw)
+      return 8u; /* C/D is always 8-aligned. */
+   return 1u;
+}
+
+uint32_t agx_apple9_vir_emit_mma16(struct agx_apple9_vir_program *program,
+                                   const uint32_t *src_a,
+                                   const uint32_t *src_b,
+                                   const uint32_t *src_c,
+                                   enum agx_apple10_mma16_type a_type,
+                                   enum agx_apple10_mma16_type b_type);
 
 bool agx_apple9_vir_emit_block_image_store(
    struct agx_apple9_vir_program *program, const uint32_t src[4],

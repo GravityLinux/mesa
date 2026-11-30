@@ -104,6 +104,8 @@ struct agx_apple9_compute_profile {
    uint32_t resource_read_mask;
    uint32_t resource_write_mask;
    bool writes_global;
+   /* Uses the Apple10 neural accelerator (MMA16). */
+   bool uses_neural;
 
    /* Shader-local dispatch and linear invocation-index contract. */
    bool variable_local_size;

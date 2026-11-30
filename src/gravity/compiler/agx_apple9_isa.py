@@ -522,6 +522,7 @@ VIR_OPCODES: tuple[VirOpcode, ...] = (
     vir("SUBGROUP_ROTATE", K_CUSTOM, dep=DEP_MASK_12_17, arity=3, i_mask=0x4),
     vir("MMA", K_CUSTOM, dep=DEP_MASK_12_17,
         props=(P_MULTI_DEST, P_REUSE_KILLED_MULTI)),
+    vir("MMA16", K_CUSTOM, dep=DEP_MASK_12_17, props=P_MULTI_DEST),
 
     # Barriers, fences, halt, shared/private/spill memory, wait.
     vir("WORKGROUP_BARRIER", K_FIXED, dep=DEP_MASK_12_17, arity=0,
@@ -978,7 +979,11 @@ def check_against_ir_header(opcodes: tuple[VirOpcode, ...], header_path: Path) -
             raise ValueError(f"enum {enum_name} mismatch vs {header_path}: {hdr} != {expected}")
 
     hdr_fences = _extract_enum_idents(header_path, "agx_apple9_fence_mode")
-    expected_fences = [r[0] for r in DEVICE_FENCE_MODES] + ["AGX_APPLE9_FENCE_COMPILER_BARRIER"]
+    expected_fences = [r[0] for r in DEVICE_FENCE_MODES] + [
+        "AGX_APPLE9_FENCE_COMPILER_BARRIER",
+        "AGX_APPLE9_FENCE_DEVICE_G17G",
+        "AGX_APPLE9_FENCE_TEXTURE",
+    ]
     if hdr_fences != expected_fences:
         raise ValueError(
             f"enum agx_apple9_fence_mode mismatch vs {header_path}: {hdr_fences} != {expected_fences}"
