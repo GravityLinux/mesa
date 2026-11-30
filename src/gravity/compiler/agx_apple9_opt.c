@@ -4,6 +4,7 @@
  */
 
 #include "agx_apple9_ir.h"
+#include "agx_apple10_pack.h"
 #include "util/bitscan.h"
 #include "util/half_float.h"
 #include "util/hash_table.h"
@@ -281,11 +282,12 @@ fold_select_xor(struct agx_apple9_vir_instr *I,
 }
 
 static void
-select_float_sources(struct agx_apple9_vir_instr *I,
+select_float_sources(struct agx_apple9_vir_instr *I, enum agx_arch arch,
                      struct agx_apple9_vir_instr **definitions,
                      const bool *constant, const uint32_t *values,
                      const struct agx_apple9_uniform_constants *constants)
 {
+   const bool apple10 = arch == AGX_ARCH_APPLE10;
    if (I->nr_srcs > A9_INLINE_SRCS || a9_instr_has_inline_srcs(I) ||
        a9_dst_is_pub(I->dst))
       return;
@@ -320,6 +322,9 @@ select_float_sources(struct agx_apple9_vir_instr *I,
 
    for (unsigned s = 0; s < I->nr_srcs; ++s) {
       if (minmax && s == 0)
+         continue;
+      /* Apple10 native 32-bit SELECT has no abs/neg modifiers on selected arms. */
+      if (apple10 && select && s >= 2)
          continue;
       /* Do not fold FP32 sign/abs bit-masks onto a packed FP16 half source:
        * bit 31 is not the sign bit of the low FP16 lane (bit 15). */
@@ -368,13 +373,22 @@ select_float_sources(struct agx_apple9_vir_instr *I,
 
    if (select) {
       /* When both compare inputs are negated, reversing the relation removes
-       * both negations while preserving equality and unordered NaNs. A lone
-       * src0.neg stays in src0 (bit 65) so src1 remains free for a literal. */
+       * both negations while preserving equality and unordered NaNs. On Apple9
+       * a lone src0.neg stays in src0 (bit 65) so src1 remains free for a
+       * literal; on Apple10 only src1 carries a negate bit (bit 43), so commute
+       * a lone src0.neg into src1. */
       if (I->srcs[0].neg && I->srcs[1].neg) {
          if (condition == AGX_APPLE9_SELECT_FGT) condition = AGX_APPLE9_SELECT_FLT;
          else if (condition == AGX_APPLE9_SELECT_FLT) condition = AGX_APPLE9_SELECT_FGT;
          I->srcs[0].neg = false;
          I->srcs[1].neg = false;
+         I->immediate = (I->immediate & ~0xffu) | condition;
+      } else if (apple10 && I->srcs[0].neg && !I->srcs[1].neg) {
+         if (condition == AGX_APPLE9_SELECT_FGT) condition = AGX_APPLE9_SELECT_FLT;
+         else if (condition == AGX_APPLE9_SELECT_FLT) condition = AGX_APPLE9_SELECT_FGT;
+         struct a9_src tmp = I->srcs[0];
+         I->srcs[0] = I->srcs[1];
+         I->srcs[1] = tmp;
          I->immediate = (I->immediate & ~0xffu) | condition;
       }
       return;
@@ -415,13 +429,17 @@ select_float_sources(struct agx_apple9_vir_instr *I,
  * operand A moves to B by reversing an ordered relation. Run after the
  * selected-value literals, which leave the compare operands first. */
 static void
-inline_compare_literal(struct agx_apple9_vir_instr *I, const bool *constant,
-                       const uint32_t *values)
+inline_compare_literal(struct agx_apple9_vir_instr *I, enum agx_arch arch,
+                       const bool *constant, const uint32_t *values)
 {
    if (!agx_apple9_compare_literal_slot(I, 1) || I->nr_srcs < 2 ||
        !a9_src_is_ssa(I->srcs[0]) || !a9_src_is_ssa(I->srcs[1]))
       return;
    const bool is_float = agx_apple9_compare_is_float(I);
+   /* Apple10 native 32-bit float SELECT has no compare literal encoding. */
+   if (arch == AGX_ARCH_APPLE10 && I->op == AGX_APPLE9_VIR_SELECT &&
+       !I->half_op && is_float)
+      return;
    const bool predicate = I->op == AGX_APPLE9_VIR_PREDICATE_COMPARE;
    const bool extended =
       predicate && I->u.pred.form == AGX_APPLE9_PREDICATE_FORM_EXTENDED;
@@ -479,12 +497,13 @@ inline_compare_literal(struct agx_apple9_vir_instr *I, const bool *constant,
  * form when its slot admits it, commuting it there or negating an add when
  * that is exact. Remaining constants may still select uniform words. */
 static void
-inline_integer_immediates(struct agx_apple9_vir_instr *I, const bool *constant,
-                          const uint32_t *values)
+inline_integer_immediates(struct agx_apple9_vir_instr *I, enum agx_arch arch,
+                          const bool *constant, const uint32_t *values)
 {
+   const bool apple10 = arch == AGX_ARCH_APPLE10;
    bool add = I->op == AGX_APPLE9_VIR_IADD || I->op == AGX_APPLE9_VIR_ISUB;
    bool mad = I->op == AGX_APPLE9_VIR_IMAD && !I->immediate;
-   bool mul_wide = I->op == AGX_APPLE9_VIR_IMUL_WIDE && !I->immediate;
+   bool mul_wide = !apple10 && I->op == AGX_APPLE9_VIR_IMUL_WIDE && !I->immediate;
    bool iminmax = I->op == AGX_APPLE9_VIR_IMIN || I->op == AGX_APPLE9_VIR_IMAX ||
                   I->op == AGX_APPLE9_VIR_UMIN || I->op == AGX_APPLE9_VIR_UMAX;
    bool logic = (I->op == AGX_APPLE9_VIR_IAND || I->op == AGX_APPLE9_VIR_IOR ||
@@ -585,7 +604,7 @@ inline_integer_immediates(struct agx_apple9_vir_instr *I, const bool *constant,
          }
       }
       unsigned int_cnt = (unsigned)int_ok[2] + (unsigned)int_ok[3];
-      unsigned flt_cnt = (unsigned)flt_ok[2] + (unsigned)flt_ok[3];
+      unsigned flt_cnt = apple10 ? 0u : (unsigned)flt_ok[2] + (unsigned)flt_ok[3];
       if (flt_cnt > int_cnt) {
          I->select_float_immediates = true;
          for (unsigned s = 2; s < 4; ++s) {
@@ -737,10 +756,12 @@ inline_texture_image_uniforms(struct agx_apple9_vir_instr *I,
 }
 
 static void
-inline_alu_sources(struct agx_apple9_vir_instr *I,
+inline_alu_sources(struct agx_apple9_vir_instr *I, enum agx_arch arch,
                    const struct uniform_facts *uf,
                    const bool *constant, const uint32_t *values)
 {
+   if (arch == AGX_ARCH_APPLE10 && agx_apple10_handles(I))
+      return;
    const struct agx_apple9_vir_opcode_info *info =
       agx_apple9_vir_opcode_info(I->op);
    if (!info || !(info->props & AGX_APPLE9_VIR_PROP_OPT_UNIFORM_INLINE))
@@ -971,6 +992,8 @@ fold_saturate(struct agx_apple9_vir_program *p, const uint32_t *replacement)
 static bool
 fold_uniform_stores(struct agx_apple9_vir_program *p)
 {
+   if (p->arch == AGX_ARCH_APPLE10)
+      return true;
    agx_apple9_invalidate_uses(p);
    if (!agx_apple9_analyze_uses(p))
       return false;
@@ -1111,12 +1134,13 @@ reader_only_uses_lo16(struct agx_apple9_vir_instr *const *defs,
    switch (R->op) {
    case AGX_APPLE9_VIR_BF2_PART:
    case AGX_APPLE9_VIR_BFFMA_PART:
-   case AGX_APPLE9_VIR_ZERO_HI16:
    case AGX_APPLE9_VIR_U16_2F16:
    case AGX_APPLE9_VIR_I16_2F16:
       return true;
    case AGX_APPLE9_VIR_PACK_2X16:
       return slot < 2;
+   case AGX_APPLE9_VIR_ZERO_HI16:
+      return R->immediate == 0;
    case AGX_APPLE9_VIR_FSAT:
       return R->half_op;
    case AGX_APPLE9_VIR_PREDICATE_COMPARE:
@@ -1377,9 +1401,11 @@ fold_half_sources(struct agx_apple9_vir_program *p,
       }
    }
 
+   const bool apple10 = p->arch == AGX_ARCH_APPLE10;
    bool modified = false;
    agx_apple9_foreach_instr_global(p, _b, D) {
-      if (D->op == AGX_APPLE9_VIR_ZERO_HI16 && a9_dst_is_ssa(D->dst) &&
+      if (D->op == AGX_APPLE9_VIR_ZERO_HI16 && D->immediate == 0 &&
+          a9_dst_is_ssa(D->dst) &&
           D->dst.comps == 1 && D->dst.value < vcount &&
           D->nr_srcs == 1 && a9_src_is_ssa(D->srcs[0]) &&
           D->srcs[0].value < vcount && use_head[D->dst.value] != UINT32_MAX) {
@@ -1400,7 +1426,10 @@ fold_half_sources(struct agx_apple9_vir_program *p,
                continue;
             const struct agx_apple9_vir_opcode_info *r_info =
                agx_apple9_vir_opcode_info(R->op);
-            all = slot < 4 && r_info && !a9_dst_is_pub(R->dst) &&
+            bool a10_ok = !apple10 ||
+                          !((R->op == AGX_APPLE9_VIR_IMAD && slot == 2) ||
+                            (R->op == AGX_APPLE9_VIR_SELECT && !R->half_op));
+            all = slot < 4 && r_info && !a9_dst_is_pub(R->dst) && a10_ok &&
                   (r_info->props & AGX_APPLE9_VIR_PROP_INT_HALF_SRC) &&
                   !R->saturate && !R->immediate &&
                   (r_info->half_src_mask & BITFIELD_BIT(slot)) &&
@@ -1467,7 +1496,12 @@ fold_half_sources(struct agx_apple9_vir_program *p,
                   (r_info->half_src_mask & bit) &&
                   (!hi || (r_info->half_src_hi_mask & bit));
             } else {
+               bool a10_ok = !apple10 ||
+                             !((R->op == AGX_APPLE9_VIR_IMAD && slot == 2) ||
+                               (R->op == AGX_APPLE9_VIR_ISUB && slot == 0 && sext) ||
+                               (R->op == AGX_APPLE9_VIR_SELECT && !R->half_op));
                reader_ok =
+                  a10_ok &&
                   (r_info->props & AGX_APPLE9_VIR_PROP_INT_HALF_SRC) &&
                   !R->saturate && !R->immediate &&
                   (r_info->half_src_mask & bit) &&
@@ -1563,13 +1597,14 @@ agx_apple9_optimize_vir_with_constants(
    agx_apple9_foreach_instr_global(p, _b, I)
       uniform_writes |= I->op == AGX_APPLE9_VIR_STORE_UNIFORM;
 
+   const unsigned uniform_count = agx_arch_uniform_word_count(p->arch);
    if (constants && !uniform_writes) {
       constant_words = _mesa_hash_table_u64_create(NULL);
       if (!constant_words) {
          success = false;
          goto cleanup;
       }
-      assert(constants->base + constants->count <= AGX_APPLE9_UNIFORM_COUNT);
+      assert(constants->base + constants->count <= uniform_count);
       for (unsigned i = 0; i < constants->count; ++i)
          _mesa_hash_table_u64_insert(constant_words, constants->values[i],
             (void *)(uintptr_t)(constants->base + i + 1));
@@ -1606,11 +1641,12 @@ agx_apple9_optimize_vir_with_constants(
          /* A predicate has no SSA destination and cannot be CSE'd as an ALU
           * value, but its explicit operands may still read uniforms. */
          if (I->op == AGX_APPLE9_VIR_PREDICATE_COMPARE) {
-            inline_compare_literal(I, constant, values);
-            inline_alu_sources(I, &uf, constant, values);
+            inline_compare_literal(I, p->arch, constant, values);
+            inline_alu_sources(I, p->arch, &uf, constant, values);
          }
-         inline_texture_image_uniforms(I, definitions, &uf, constant,
-                                       values, uniform_writes ? NULL : constants);
+         if (p->arch != AGX_ARCH_APPLE10)
+            inline_texture_image_uniforms(I, definitions, &uf, constant,
+                                          values, uniform_writes ? NULL : constants);
          drop_zero_load_index(I, constant, values);
          continue;
       }
@@ -1618,11 +1654,11 @@ agx_apple9_optimize_vir_with_constants(
          fold_integer(I, constant, values);
          fold_iadd_shift(I, definitions);
          fold_select_xor(I, definitions, constant, values, uniform_writes);
-         select_float_sources(I, definitions, constant, values,
+         select_float_sources(I, p->arch, definitions, constant, values,
                               uniform_writes ? NULL : constants);
-         inline_integer_immediates(I, constant, values);
-         inline_compare_literal(I, constant, values);
-         inline_alu_sources(I, &uf, constant, values);
+         inline_integer_immediates(I, p->arch, constant, values);
+         inline_compare_literal(I, p->arch, constant, values);
+         inline_alu_sources(I, p->arch, &uf, constant, values);
       }
       for (unsigned c = 0; c < I->dst.comps; ++c)
          definitions[I->dst.value + c] = I;
@@ -1637,7 +1673,7 @@ agx_apple9_optimize_vir_with_constants(
          }
       }
       if (I->op == AGX_APPLE9_VIR_IOR_UNIFORM &&
-          I->immediate < AGX_APPLE9_UNIFORM_COUNT &&
+          I->immediate < uniform_count &&
           (I->nr_srcs == 0 ||
            (I->nr_srcs == 1 && a9_src_is_ssa(I->srcs[0]) &&
             constant[I->srcs[0].value] && !values[I->srcs[0].value])))

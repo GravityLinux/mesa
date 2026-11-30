@@ -822,7 +822,8 @@ apple9_finalize_vs_varyings(nir_shader *nir,
 }
 
 static bool
-apple9_compile_graphics(nir_shader *nir, struct agx_shader_part *out,
+apple9_compile_graphics(nir_shader *nir, enum agx_arch arch,
+                        struct agx_shader_part *out,
                         const struct agx_apple9_vertex_layout *layout,
                         const struct agx_apple9_varying_layout *producer,
                         const struct agx_apple9_blend *blend,
@@ -912,6 +913,7 @@ apple9_compile_graphics(nir_shader *nir, struct agx_shader_part *out,
    }
 
    struct apple9_stage_contract contract = {
+      .arch = arch,
       .allow_preamble = true,
    };
    if (is_fs && !apple9_lower_fs_stage_nir(nir, blend, nr_targets, fs_use_epilog,
@@ -1231,6 +1233,7 @@ agx_compile_apple9_fragment_epilog_key(
    struct apple9_buffer_map reserved = {0};
    apple9_seed_fs_epilog_resources(&reserved);
    const struct apple9_stage_contract contract = {
+      .arch = key->arch,
       .reserved_buffers = &reserved,
       .tile_mode = key->per_sample ? APPLE9_TILE_EPILOG_PER_SAMPLE
                    : key->iface.has_tile_lock ? APPLE9_TILE_EPILOG_TAIL_LOCKED
@@ -1311,6 +1314,7 @@ agx_compile_apple9_cull_prolog(
    apple9_nir_opt_loop(nir, false);
 
    const struct apple9_stage_contract contract = {
+      .arch = key->arch,
       .varyings = &varyings,
       .tile_mode = APPLE9_TILE_PROLOG,
       .force_abi_return = !key->standalone,
@@ -1385,6 +1389,7 @@ agx_compile_apple9_stipple_prolog(
    struct apple9_buffer_map reserved = {0};
    apple9_seed_fs_epilog_resources(&reserved);
    const struct apple9_stage_contract contract = {
+      .arch = key->arch,
       .reserved_buffers = &reserved,
       .varyings = &varyings,
       .tile_mode = APPLE9_TILE_PROLOG,
@@ -1485,6 +1490,7 @@ agx_compile_apple9_vertex_prolog_key(
    apple9_seed_vs_prolog_resources(&reserved, key->buffer_descriptor_ubo,
                                    key->draw_params_ubo);
    const struct apple9_stage_contract contract = {
+      .arch = key->arch,
       .reserved_buffers = reserved.count ? &reserved : NULL,
    };
 
@@ -1540,20 +1546,33 @@ agx_nir_lower_apple9_sw_vs_inputs_to_prolog(
 }
 
 bool
-agx_compile_apple9_sw_vs_body(
-   nir_shader *nir, uint16_t buffer_descriptor_ubo, uint16_t draw_params_ubo,
-   uint16_t vertex_params_ubo, struct agx_shader_part *out,
-   struct agx_apple9_compute_profile *profile, const char **reason)
+agx_compile_apple9_sw_vs_body_arch(
+   nir_shader *nir, enum agx_arch arch, uint16_t buffer_descriptor_ubo,
+   uint16_t draw_params_ubo, uint16_t vertex_params_ubo,
+   struct agx_shader_part *out, struct agx_apple9_compute_profile *profile,
+   const char **reason)
 {
    struct apple9_buffer_map reserved = {0};
    apple9_seed_sw_vs_prolog_resources(&reserved, buffer_descriptor_ubo,
                                       draw_params_ubo, vertex_params_ubo,
                                       false);
    const struct apple9_stage_contract contract = {
+      .arch = arch,
       .reserved_buffers = &reserved,
       .allow_preamble = true,
    };
    return apple9_compile_workgroup_body_ex(nir, out, profile, &contract, reason);
+}
+
+bool
+agx_compile_apple9_sw_vs_body(
+   nir_shader *nir, uint16_t buffer_descriptor_ubo, uint16_t draw_params_ubo,
+   uint16_t vertex_params_ubo, struct agx_shader_part *out,
+   struct agx_apple9_compute_profile *profile, const char **reason)
+{
+   return agx_compile_apple9_sw_vs_body_arch(
+      nir, AGX_ARCH_APPLE9, buffer_descriptor_ubo, draw_params_ubo,
+      vertex_params_ubo, out, profile, reason);
 }
 
 struct apple9_sw_vs_prolog_sysvals {
@@ -1673,6 +1692,7 @@ agx_compile_apple9_sw_vs_prolog_key(
       &reserved, key->base.buffer_descriptor_ubo, key->base.draw_params_ubo,
       key->vertex_params_ubo, key->descriptor_tables);
    const struct apple9_stage_contract contract = {
+      .arch = key->base.arch,
       .reserved_buffers = &reserved,
       .force_abi_return = true,
    };
@@ -1684,14 +1704,26 @@ agx_compile_apple9_sw_vs_prolog_key(
 }
 
 bool
-agx_compile_apple9_fragment_mrt(
-   nir_shader *nir, const struct agx_apple9_varying_layout *varyings,
+agx_compile_apple9_fragment_mrt_arch(
+   nir_shader *nir, enum agx_arch arch,
+   const struct agx_apple9_varying_layout *varyings,
    const struct agx_apple9_blend *blend, unsigned nr_targets,
    struct agx_shader_part *out, const char **reason)
 {
    return nr_targets <= 8 &&
           nir->info.stage == MESA_SHADER_FRAGMENT &&
-          apple9_compile_graphics(nir, out, NULL, varyings, blend, nr_targets, reason);
+          apple9_compile_graphics(nir, arch, out, NULL, varyings, blend,
+                                  nr_targets, reason);
+}
+
+bool
+agx_compile_apple9_fragment_mrt(
+   nir_shader *nir, const struct agx_apple9_varying_layout *varyings,
+   const struct agx_apple9_blend *blend, unsigned nr_targets,
+   struct agx_shader_part *out, const char **reason)
+{
+   return agx_compile_apple9_fragment_mrt_arch(
+      nir, AGX_ARCH_APPLE9, varyings, blend, nr_targets, out, reason);
 }
 
 bool
@@ -1700,7 +1732,8 @@ agx_compile_apple9_vertex_inputs(
    struct agx_shader_part *out, const char **reason)
 {
    return nir->info.stage == MESA_SHADER_VERTEX &&
-          apple9_compile_graphics(nir, out, layout, NULL, NULL, 1, reason);
+          apple9_compile_graphics(nir, layout ? layout->arch : AGX_ARCH_APPLE9,
+                                  out, layout, NULL, NULL, 1, reason);
 }
 
 bool
@@ -1755,17 +1788,36 @@ agx_apple9_patch_vs_varyings(
       size_t off = (size_t)info->apple9_vary_relocs[r] * 2;
       if (off + 8 > info->main_size)
          return false;
-      if (src_bin[off] != 0x57 || (src_bin[off + 1] & 0x0f) != 0x06 ||
-          (src_bin[off + 2] & 0xfc) != 0x54)
+      if (src_bin[off] == 0x57 && (src_bin[off + 1] & 0x0f) == 0x06 &&
+          (src_bin[off + 2] & 0xfc) == 0x54) {
+         unsigned old_slot =
+            ((src_bin[off + 4] >> 5) & 7u) | ((src_bin[off + 5] & 0x3fu) << 3);
+         if (old_slot < 4 || old_slot >= 4 + count)
+            return false;
+         unsigned new_slot = 4 + remap[old_slot - 4];
+         dst_bin[off + 4] =
+            (uint8_t)((src_bin[off + 4] & 0x1fu) | ((new_slot & 7u) << 5));
+         dst_bin[off + 5] = (uint8_t)(0x40u | (new_slot >> 3));
+      } else if (src_bin[off] == 0x35 && src_bin[off + 2] == 0x33 &&
+                 src_bin[off + 6] == 0xa0 && (src_bin[off + 7] & 0x07) == 0x02) {
+         const uint8_t b1 = src_bin[off + 1];
+         const uint8_t b3 = src_bin[off + 3];
+         unsigned old_slot =
+            (b1 & 3u) | (((b3 >> 3) & 3u) << 2) | (((b3 >> 1) & 1u) << 4) |
+            ((b3 & 1u) << 5) | (((b3 >> 7) & 1u) << 6) | (((b3 >> 5) & 1u) << 7);
+         if (old_slot < 4 || old_slot >= 4 + count)
+            return false;
+         unsigned new_slot = 4 + remap[old_slot - 4];
+         if (new_slot >= 256u)
+            return false;
+         dst_bin[off + 1] = (uint8_t)((b1 & 0xfcu) | (new_slot & 3u));
+         dst_bin[off + 3] = (uint8_t)(
+            (b3 & 0x44u) | (((new_slot >> 2) & 3u) << 3) |
+            (((new_slot >> 4) & 1u) << 1) | ((new_slot >> 5) & 1u) |
+            (((new_slot >> 6) & 1u) << 7) | (((new_slot >> 7) & 1u) << 5));
+      } else {
          return false;
-      unsigned old_slot =
-         ((src_bin[off + 4] >> 5) & 7u) | ((src_bin[off + 5] & 0x3fu) << 3);
-      if (old_slot < 4 || old_slot >= 4 + count)
-         return false;
-      unsigned new_slot = 4 + remap[old_slot - 4];
-      dst_bin[off + 4] =
-         (uint8_t)((src_bin[off + 4] & 0x1fu) | ((new_slot & 7u) << 5));
-      dst_bin[off + 5] = (uint8_t)(0x40u | (new_slot >> 3));
+      }
    }
 
    *new_layout = target;

@@ -2304,6 +2304,13 @@ apple9_validate_source_contracts(const struct agx_apple9_vir_program *program,
       }
 
       if (instruction->op == AGX_APPLE9_VIR_DEVICE_LOAD &&
+          instruction->u.mem.setup_table_load) {
+         if (instruction->nr_srcs != 0)
+            goto invalid;
+         continue;
+      }
+
+      if (instruction->op == AGX_APPLE9_VIR_DEVICE_LOAD &&
           agx_apple9_device_load_is_indirect(instruction)) {
          if (instruction->nr_srcs != 2 && instruction->nr_srcs != 3)
             goto invalid;

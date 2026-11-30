@@ -3879,6 +3879,9 @@ agx_apple9_allocate_shared(struct agx_apple9_vir_program *program,
 
    struct apple9_ra_assign_options prep_opts = apple9_ra_assign_default_options();
    prep_opts.arch = program->arch;
+   prep_opts.max_gprs = program->max_gprs;
+   prep_opts.reserved_low_gprs = program->reserved_low_gprs;
+   prep_opts.no_spill = program->no_spill;
    prep_opts.latency_schedule = first_latency;
    prep_opts.validate = validate;
 
@@ -3901,8 +3904,12 @@ agx_apple9_allocate_shared(struct agx_apple9_vir_program *program,
 
    struct agx_apple9_vir_program backup;
    agx_apple9_vir_init(&backup);
-   unsigned arch_gprs = agx_arch_gpr_count(program->arch);
-   bool has_backup = force_spill || effective_demand + 8u > arch_gprs;
+   unsigned arch_gprs = program->max_gprs
+      ? MIN2((unsigned)program->max_gprs, agx_arch_gpr_count(program->arch))
+      : agx_arch_gpr_count(program->arch);
+   bool has_backup = !program->no_spill &&
+                     (force_spill ||
+                      effective_demand + program->reserved_low_gprs + 8u > arch_gprs);
    if (has_backup && !agx_apple9_vir_clone(&backup, program)) {
       if (reason) *reason = "out of memory cloning Apple9 VIR for native RA";
       apple9_ra_liveness_finish(&prepared_liveness);
@@ -3926,10 +3933,12 @@ agx_apple9_allocate_shared(struct agx_apple9_vir_program *program,
 
       struct apple9_ra_assign_options opts = apple9_ra_assign_default_options();
       opts.arch = program->arch;
-      opts.max_gprs = 0;
+      opts.max_gprs = program->max_gprs;
+      opts.reserved_low_gprs = program->reserved_low_gprs;
+      opts.no_spill = program->no_spill;
       opts.latency_schedule = first_latency;
       opts.spill_headroom = headroom;
-      opts.force_spill = force_spill;
+      opts.force_spill = force_spill && !program->no_spill;
       opts.validate = validate;
 
       memset(&res, 0, sizeof(res));

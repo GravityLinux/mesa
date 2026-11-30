@@ -36,6 +36,8 @@ bool agx_apple9_texture_offset_mode(uint16_t mode, uint16_t *offset_mode);
 bool agx_nir_lower_apple9_math(nir_shader *shader);
 bool agx_nir_opt_apple9_bounds(nir_shader *shader);
 bool agx_nir_lower_apple9_compute_derivatives(nir_shader *shader);
+bool agx_nir_lower_apple9_compute_derivatives_arch(nir_shader *shader,
+                                                   enum agx_arch arch);
 bool agx_nir_lower_apple9_denorms(nir_shader *shader);
 bool agx_nir_lower_apple9_denorm_preserve(nir_shader *shader);
 bool agx_nir_lower_apple9_subgroup_denorms(nir_shader *shader);
@@ -65,6 +67,11 @@ extern const char agx_apple9_compute_without_effects[];
  * non-NULL. On success, out owns a malloc-backed main/preamble binary and may
  * be released with free(out->binary), like agx_compile_shader_nir output.
  */
+bool agx_compile_apple9_tiny_arch(nir_shader *nir, enum agx_arch arch,
+                                  struct agx_shader_part *out,
+                                  struct agx_apple9_compute_profile *profile,
+                                  const char **reason);
+
 bool agx_compile_apple9_tiny(nir_shader *nir, struct agx_shader_part *out,
                              struct agx_apple9_compute_profile *profile,
                              const char **reason);
@@ -452,6 +459,7 @@ bool agx_nir_lower_apple9_runtime_sampler_state(nir_shader *nir, const char **re
 #define AGX_APPLE9_TEXTURE_UNNORMALIZED_SAMPLER (1 << 15)
 
 struct agx_apple9_fs_epilog_key {
+   enum agx_arch arch;
    struct agx_apple9_fs_epilog_iface iface;
    uint8_t nr_targets;
    uint8_t color_map[8];
@@ -475,6 +483,7 @@ bool agx_compile_apple9_fragment_epilog_key(
    struct agx_shader_part *out, const char **reason);
 
 struct agx_apple9_cull_prolog_key {
+   enum agx_arch arch;
    bool mask;       /* true: 1 flat uint32 mask; false: `count` linear floats */
    uint8_t count;   /* 1..8 (1 when mask is true) */
    uint8_t cf_base; /* first coefficient index (>= 1) */
@@ -486,6 +495,7 @@ bool agx_compile_apple9_cull_prolog(
    struct agx_shader_part *out, const char **reason);
 
 struct agx_apple9_stipple_prolog_key {
+   enum agx_arch arch;
    uint8_t cf_base; /* first CF index (>= 1): +0..2 TEX6 flat, +3..4 TEX7 linear */
    bool standalone; /* true: complete depth-only FS (tests surviving samples + halts) */
 };
@@ -496,6 +506,12 @@ bool agx_compile_apple9_stipple_prolog(
 
 /* Per-target blend array contains MAX2(nr_targets, 1) entries, up to eight.
  * Entry zero also carries multisample state for depth-only rendering. */
+bool agx_compile_apple9_fragment_mrt_arch(
+   nir_shader *nir, enum agx_arch arch,
+   const struct agx_apple9_varying_layout *varyings,
+   const struct agx_apple9_blend *blend, unsigned nr_targets,
+   struct agx_shader_part *out, const char **reason);
+
 bool agx_compile_apple9_fragment_mrt(
    nir_shader *nir, const struct agx_apple9_varying_layout *varyings,
    const struct agx_apple9_blend *blend, unsigned nr_targets,
@@ -527,6 +543,7 @@ struct agx_apple9_xfb_params {
 #define AGX_APPLE9_VERTEX_DIVISOR_ZERO UINT32_MAX
 
 struct agx_apple9_vertex_layout {
+   enum agx_arch arch;
    uint64_t outputs_flat, outputs_linear;
    uint32_t stride[16];
    uint32_t divisor[16]; /* Zero selects the per-vertex stream. */
@@ -563,6 +580,7 @@ struct agx_apple9_vertex_layout {
 };
 
 struct agx_apple9_vertex_prolog_key {
+   enum agx_arch arch;
    struct agx_apple9_vs_prolog_iface iface;
    uint16_t draw_params_ubo;
    uint16_t buffer_descriptor_ubo;
@@ -602,6 +620,12 @@ struct agx_apple9_sw_vs_prolog_key {
 bool agx_nir_lower_apple9_sw_vs_inputs_to_prolog(
    nir_shader *nir, const struct agx_apple9_vertex_layout *layout,
    struct agx_apple9_vs_prolog_iface *iface);
+
+bool agx_compile_apple9_sw_vs_body_arch(
+   nir_shader *nir, enum agx_arch arch, uint16_t buffer_descriptor_ubo,
+   uint16_t draw_params_ubo, uint16_t vertex_params_ubo,
+   struct agx_shader_part *out, struct agx_apple9_compute_profile *profile,
+   const char **reason);
 
 bool agx_compile_apple9_sw_vs_body(
    nir_shader *nir, uint16_t buffer_descriptor_ubo, uint16_t draw_params_ubo,

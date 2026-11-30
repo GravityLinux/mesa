@@ -246,6 +246,10 @@ struct agx_shader_info {
    uint32_t apple9_texture_mask, apple9_sampler_mask, apple9_image_mask;
    bool apple9_uses_texel_fetch;
    bool apple9_uses_discard;
+   /* Fragment shader releases the ZS tile token (for G17G fragment state). */
+   bool apple9_releases_zs;
+   /* Shader uses the Apple10 (G17G) neural accelerator (MMA16). */
+   bool uses_neural;
    /* Fragment shader with pixel_interlock_{ordered,unordered}. */
    bool apple9_pixel_interlock;
 

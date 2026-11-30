@@ -999,7 +999,7 @@ pack_memory_unified(const struct agx_apple9_vir_instr *I, uint8_t *bytes)
    unsigned base = 0, index = 0, expected_srcs = 0;
    bool gpr_base = false, has_index = false, release_index = false;
    if (table) {
-      if (!load || bits != 32 || components != 1)
+      if (!load || bits != 32 || (components != 1 && components != 2))
          return false;
       expected_srcs = 0;
       base = 2;

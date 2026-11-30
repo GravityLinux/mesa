@@ -1039,7 +1039,8 @@ apple9_ra_lower_to_physical_vir(struct agx_apple9_vir_program *program,
          ins->wait_mask = 0;
          if (ins->op == AGX_APPLE9_VIR_DEVICE_LOAD) {
             ins->u.mem.device_load_index_kind =
-               agx_apple9_device_load_is_pointer(ins)
+               (ins->u.mem.setup_table_load ||
+                agx_apple9_device_load_is_pointer(ins))
                   ? AGX_APPLE9_DEVICE_LOAD_INDEX_NONE
                : a9_src_live(ins, 0)
                   ? AGX_APPLE9_DEVICE_LOAD_INDEX_RETAINED_GPR

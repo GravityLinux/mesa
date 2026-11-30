@@ -5,6 +5,7 @@
 
 #include "agx_compile_apple9_internal.h"
 #include "agx_compile.h"
+#include "agx_apple10_pack.h"
 #include "gravity/debug.h"
 #include "gravity/lib/agx_abi.h"
 #include "agx_nir.h"
@@ -37,6 +38,265 @@ apple9_emit(struct apple9_emitter *emitter, unsigned length,
    memcpy(dst, encoded, length);
    emitter->instructions++;
    return true;
+}
+
+/* Whether an Apple10 setup instruction reads the uniform file: any uniform
+ * operand, uniform move, uniform-pair memory base, or implicit table op. */
+static bool
+apple10_g17g_reads_uniforms(const struct agx_apple9_vir_instr *I)
+{
+   for (unsigned s = 0; s < I->nr_srcs; ++s) {
+      if (a9_src_at(I, s).kind == A9_LOC_UNIFORM)
+         return true;
+   }
+   switch (I->op) {
+   case AGX_APPLE9_VIR_IOR_UNIFORM:
+   case AGX_APPLE9_VIR_TEXTURE_SAMPLE:
+   case AGX_APPLE9_VIR_IMAGE_STORE:
+   case AGX_APPLE9_VIR_BLOCK_IMAGE_STORE:
+      return true;
+   case AGX_APPLE9_VIR_DEVICE_LOAD:
+      return !I->u.mem.global && !I->u.mem.setup_table_load;
+   case AGX_APPLE9_VIR_DEVICE_STORE:
+   case AGX_APPLE9_VIR_DEVICE_ATOMIC:
+      return !I->u.mem.global;
+   default:
+      return false;
+   }
+}
+
+/* Apple10 (G17G) setup programs run inside the launch context and cannot read
+ * the uniform file: launch passes the argument table in r2:r3, whose word i
+ * holds root word i. Rewrite root uniform moves and uniform-pair device loads
+ * to load from [r2:r3 + 4*word], and reject any remaining uniform read so the
+ * preamble trial keeps that work in main. */
+static bool
+apple10_g17g_setup_roots(struct agx_apple9_vir_program *p, unsigned root_words,
+                         const char **reason)
+{
+   if (p->blocks != p->last_block) {
+      *reason = "G17G setup program has control flow";
+      return false;
+   }
+   if (!p->blocks)
+      return true;
+
+   uint32_t pairs[AGX_APPLE10_UNIFORM_WORD_COUNT / 2];
+   memset(pairs, 0xff, sizeof(pairs));
+   bool changed = false;
+
+   agx_apple9_foreach_instr_in_block_safe(p->blocks, I) {
+      if (I->op == AGX_APPLE9_VIR_IOR_UNIFORM && I->nr_srcs == 0 &&
+          a9_dst_is_ssa(I->dst) && I->dst.comps == 1 &&
+          I->immediate < root_words) {
+         const unsigned word = I->immediate;
+         I->op = AGX_APPLE9_VIR_DEVICE_LOAD;
+         I->immediate = 0;
+         memset(&I->u, 0, sizeof(I->u));
+         I->u.mem.bits = 32;
+         I->u.mem.components = 1;
+         I->u.mem.index_shift = 2;
+         I->u.mem.offset = (int16_t)(4u * word);
+         I->u.mem.global = true;
+         I->u.mem.setup_table_load = true;
+         I->u.mem.device_load_index_kind = AGX_APPLE9_DEVICE_LOAD_INDEX_NONE;
+         I->producer_scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_AUTO;
+         changed = true;
+         continue;
+      }
+      if (I->op == AGX_APPLE9_VIR_DEVICE_LOAD && !I->u.mem.global &&
+          !I->u.mem.setup_table_load && I->nr_srcs == 1 &&
+          2u * I->immediate + 1u < root_words) {
+         const unsigned pair = I->immediate;
+         if (pairs[pair] == AGX_APPLE9_VREG_INVALID) {
+            const uint32_t dst = p->value_count;
+            p->value_count += 2;
+            struct agx_apple9_vir_instr load = {
+               .op = AGX_APPLE9_VIR_DEVICE_LOAD,
+               .dst = a9_dst_ssa(dst, 2),
+               .producer_scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_AUTO,
+               .u.mem = {
+                  .bits = 32,
+                  .components = 2,
+                  .index_shift = 2,
+                  .offset = (int16_t)(4u * (2u * pair)),
+                  .global = true,
+                  .setup_table_load = true,
+                  .device_load_index_kind = AGX_APPLE9_DEVICE_LOAD_INDEX_NONE,
+               },
+            };
+            if (!agx_apple9_vir_insert_before(p, I, &load)) {
+               p->value_count = dst;
+               *reason = "out of memory reading a G17G setup root";
+               return false;
+            }
+            pairs[pair] = dst;
+         }
+         I->u.mem.global = true;
+         I->immediate = 0;
+         if (!agx_apple9_vir_push_src(I, a9_ssa(pairs[pair])) ||
+             !agx_apple9_vir_push_src(I, a9_ssa(pairs[pair] + 1))) {
+            *reason = "out of memory rewriting a G17G setup root load";
+            return false;
+         }
+         changed = true;
+         continue;
+      }
+      if (apple10_g17g_reads_uniforms(I)) {
+         *reason = "G17G setup program reads a uniform";
+         return false;
+      }
+   }
+
+   if (changed)
+      agx_apple9_invalidate_uses(p);
+   return true;
+}
+
+/* Deferred Apple10 storage image-store join tracking. */
+struct apple10_join_state {
+   uint32_t pub;    /* publications 0..31 still borrowed by a store */
+   uint64_t gpr[2]; /* GPR sources still borrowed by a store */
+   bool unfenced;   /* writeonly store's texture fence is still owed */
+};
+
+enum apple10_join_kind {
+   APPLE10_JOIN_NONE,
+   APPLE10_JOIN_REGISTERS,
+   APPLE10_JOIN_FULL,
+};
+
+static inline bool
+apple10_native_image_store(const struct agx_apple9_vir_instr *ins,
+                           enum agx_arch arch)
+{
+   return arch == AGX_ARCH_APPLE10 && ins->op == AGX_APPLE9_VIR_IMAGE_STORE;
+}
+
+static void
+apple10_join_add_store(struct apple10_join_state *st,
+                       const struct agx_apple9_vir_instr *ins, unsigned mode)
+{
+   const unsigned pub_count = agx_apple9_image_store_pub_count(ins);
+   st->unfenced = true;
+   if (ins->nr_srcs > 0 && a9_src_is_pub(a9_src_at(ins, 0))) {
+      const unsigned base = a9_src_at(ins, 0).value;
+      if (base < 32)
+         st->pub |= (uint32_t)(BITFIELD64_MASK(pub_count) << base);
+   }
+   if (mode) {
+      for (unsigned s = pub_count; s < ins->nr_srcs; ++s) {
+         const struct a9_src src = a9_src_at(ins, s);
+         if (a9_src_is_gpr(src) && src.value < 128)
+            st->gpr[src.value / 64] |= BITFIELD64_BIT(src.value % 64);
+      }
+   }
+}
+
+static enum apple10_join_kind
+apple10_join_needed(const struct apple10_join_state *st,
+                    const struct agx_apple9_vir_instr *ins)
+{
+   if (!st->pub && !st->gpr[0] && !st->gpr[1] && !st->unfenced)
+      return APPLE10_JOIN_NONE;
+   switch (ins->op) {
+   case AGX_APPLE9_VIR_WORKGROUP_BARRIER:
+   case AGX_APPLE9_VIR_DEVICE_FENCE:
+   case AGX_APPLE9_VIR_DEVICE_ATOMIC:
+   case AGX_APPLE9_VIR_SHARED_ATOMIC:
+   case AGX_APPLE9_VIR_TILE_FENCE:
+   case AGX_APPLE9_VIR_TILE_STORE:
+   case AGX_APPLE9_VIR_BLOCK_IMAGE_STORE:
+   case AGX_APPLE9_VIR_HALT:
+   case AGX_APPLE9_VIR_OBJECT_CALL:
+      return APPLE10_JOIN_FULL;
+   default:
+      break;
+   }
+   if (!a9_dst_valid(ins->dst))
+      return APPLE10_JOIN_NONE;
+   const unsigned n = MAX2((unsigned)ins->dst.comps, 1u);
+   for (unsigned c = 0; c < n; ++c) {
+      const unsigned r = ins->dst.value + c;
+      if (a9_dst_is_pub(ins->dst)) {
+         if (r < 32 && (st->pub & BITFIELD_BIT(r)))
+            return APPLE10_JOIN_REGISTERS;
+      } else if (a9_dst_is_gpr(ins->dst)) {
+         if (r < 128 && (st->gpr[r / 64] & BITFIELD64_BIT(r % 64)))
+            return APPLE10_JOIN_REGISTERS;
+      }
+   }
+   return APPLE10_JOIN_NONE;
+}
+
+static bool
+apple10_join_merge(struct apple10_join_state *dst,
+                   const struct apple10_join_state *src)
+{
+   const bool changed = (src->pub & ~dst->pub) ||
+                        (src->gpr[0] & ~dst->gpr[0]) ||
+                        (src->gpr[1] & ~dst->gpr[1]) ||
+                        (src->unfenced && !dst->unfenced);
+   dst->pub |= src->pub;
+   dst->gpr[0] |= src->gpr[0];
+   dst->gpr[1] |= src->gpr[1];
+   dst->unfenced |= src->unfenced;
+   return changed;
+}
+
+static void
+apple10_join_step(struct apple10_join_state *st,
+                  const struct agx_apple9_vir_instr *ins, enum agx_arch arch,
+                  unsigned mode)
+{
+   if (ins->op != AGX_APPLE9_VIR_JMP_EXEC_ANY &&
+       ins->op != AGX_APPLE9_VIR_JMP_EXEC_NONE) {
+      const enum apple10_join_kind need = apple10_join_needed(st, ins);
+      if (need != APPLE10_JOIN_NONE) {
+         const bool unfenced = st->unfenced && need != APPLE10_JOIN_FULL;
+         *st = (struct apple10_join_state){0};
+         st->unfenced = unfenced;
+      }
+   }
+   if (apple10_native_image_store(ins, arch)) {
+      apple10_join_add_store(st, ins, mode);
+      if (!ins->u.tex.image_write_only)
+         *st = (struct apple10_join_state){0};
+   }
+}
+
+static struct apple10_join_state *
+apple10_join_block_entry(struct agx_apple9_vir_program *program, unsigned mode)
+{
+   unsigned num_blocks = 0;
+   agx_apple9_foreach_block(program, block)
+      block->offset = num_blocks++;
+   struct apple10_join_state *in =
+      calloc(MAX2(num_blocks, 1u), sizeof(*in));
+   if (!in)
+      return NULL;
+
+   bool changed;
+   do {
+      changed = false;
+      unsigned bidx = 0;
+      agx_apple9_foreach_block(program, block) {
+         struct apple10_join_state st = in[bidx];
+         agx_apple9_foreach_instr_in_block(block, ins) {
+            apple10_join_step(&st, ins, program->arch, mode);
+            if ((ins->op == AGX_APPLE9_VIR_JMP_EXEC_ANY ||
+                 ins->op == AGX_APPLE9_VIR_JMP_EXEC_NONE) &&
+                ins->u.cf.branch_target && ins->u.cf.branch_target->placed) {
+               changed |= apple10_join_merge(&in[ins->u.cf.branch_target->offset],
+                                             &st);
+            }
+         }
+         if (block->next)
+            changed |= apple10_join_merge(&in[bidx + 1], &st);
+         ++bidx;
+      }
+   } while (changed);
+   return in;
 }
 
 static bool
@@ -659,12 +919,15 @@ apple9_compile_dag_body(nir_shader *nir, struct agx_shader_part *out,
          }
       }
    }
+   const enum agx_arch arch = contract ? contract->arch : AGX_ARCH_APPLE9;
+   const bool apple10 = arch == AGX_ARCH_APPLE10;
    const struct agx_apple9_varying_layout *varyings =
       (!preamble && contract) ? contract->varyings : NULL;
    const struct agx_apple9_mesh_key *mesh_key =
       contract ? contract->mesh_key : NULL;
+   const bool g17g_setup = apple10 && preamble && !mesh_key;
    struct apple9_dag_lower lower = {
-      .share_exports = varying_exports > 128,
+      .share_exports = !apple10 && varying_exports > 128,
       .nir = nir,
       .perspective_root_reciprocal = AGX_APPLE9_VREG_INVALID,
       .has_abi_return = !preamble && contract && contract->force_abi_return,
@@ -780,12 +1043,19 @@ apple9_compile_dag_body(nir_shader *nir, struct agx_shader_part *out,
       }
    }
    agx_apple9_vir_init(&lower.program);
+   lower.program.arch = arch;
+   if (g17g_setup) {
+      lower.program.max_gprs = AGX_APPLE10_SETUP_GPR_COUNT;
+      lower.program.reserved_low_gprs = 4;
+      lower.program.no_spill = true;
+   }
    memset(lower.entry_vreg, 0xff, sizeof(lower.entry_vreg));
    {
       /* Emit ABI register preloads at the very start of block 0 before any
        * synthetic zero/system-value instructions so agx_preload stays in the
        * preload section of the entry block. */
-      BITSET_DECLARE(entry_regs, AGX_APPLE9_GPR_COUNT) = {0};
+      const unsigned gpr_count = agx_arch_gpr_count(arch);
+      BITSET_DECLARE(entry_regs, AGX_MAX_GPR_COUNT) = {0};
       nir_foreach_block(block, impl) {
          nir_foreach_instr(instr, block) {
             if (instr->type != nir_instr_type_intrinsic)
@@ -795,7 +1065,7 @@ apple9_compile_dag_body(nir_shader *nir, struct agx_shader_part *out,
                continue;
             unsigned base = nir_intrinsic_base(intr);
             if (intr->def.bit_size != 32 ||
-                base + intr->def.num_components > AGX_APPLE9_GPR_COUNT) {
+                base + intr->def.num_components > gpr_count) {
                *reason = "Apple9 ABI entry register out of range";
                goto fail;
             }
@@ -804,7 +1074,7 @@ apple9_compile_dag_body(nir_shader *nir, struct agx_shader_part *out,
          }
       }
       unsigned reg;
-      BITSET_FOREACH_SET(reg, entry_regs, AGX_APPLE9_GPR_COUNT) {
+      BITSET_FOREACH_SET(reg, entry_regs, gpr_count) {
          lower.entry_vreg[reg] =
             agx_apple9_vir_emit_entry_reg(&lower.program, reg);
          if (lower.entry_vreg[reg] == AGX_APPLE9_VREG_INVALID) {
@@ -873,7 +1143,7 @@ apple9_compile_dag_body(nir_shader *nir, struct agx_shader_part *out,
    if (nir->info.stage == MESA_SHADER_FRAGMENT &&
        (nir->info.fs.uses_discard || zs_export)) {
       uint32_t coverage = a9_get_sr_async(&lower.program, 0xc2, 0x10);
-      uint32_t low[] = {coverage, apple9_dag_imm(&lower, 15)};
+      uint32_t low[] = {coverage, apple9_dag_imm(&lower, apple10 ? 0xff : 15)};
       uint32_t high[] = {coverage, apple9_dag_imm(&lower, 240)};
       uint32_t affected =
          apple9_dag_emit(&lower, AGX_APPLE9_VIR_IAND, low, 2, 0);
@@ -1027,12 +1297,44 @@ apple9_compile_dag_body(nir_shader *nir, struct agx_shader_part *out,
    }
    lower.program.fragment_shader = nir->info.stage == MESA_SHADER_FRAGMENT;
 
+   if (g17g_setup &&
+       !apple10_g17g_setup_roots(&lower.program,
+                                 MIN2(lower.preamble_base,
+                                      AGX_APPLE10_UNIFORM_WORD_COUNT),
+                                 reason))
+      goto fail;
+
    if (!agx_apple9_optimize_vir_with_constants(&lower.program, constants)) {
       *reason = "out of memory optimizing Apple9 virtual IR";
       goto fail;
    }
    if (!agx_apple9_allocate_shared(&lower.program, reason))
       goto fail;
+
+   if (g17g_setup) {
+      agx_apple9_foreach_instr_global(&lower.program, _b, ins) {
+         if (apple10_g17g_reads_uniforms(ins)) {
+            *reason = "G17G setup program reads a uniform after allocation";
+            goto fail;
+         }
+         bool outside = false;
+         if (a9_dst_is_gpr(ins->dst)) {
+            outside |= ins->dst.value < 4 ||
+                       ins->dst.value + MAX2((unsigned)ins->dst.comps, 1u) >
+                          AGX_APPLE10_SETUP_GPR_COUNT;
+         }
+         for (unsigned s = 0; s < ins->nr_srcs; ++s) {
+            const struct a9_src src = a9_src_at(ins, s);
+            if (a9_src_is_gpr(src))
+               outside |= src.value < 4 ||
+                          src.value >= AGX_APPLE10_SETUP_GPR_COUNT;
+         }
+         if (outside) {
+            *reason = "G17G setup program uses a register outside its context";
+            goto fail;
+         }
+      }
+   }
 
    if (lower.object_calls &&
        !agx_apple9_layout_object_calls(&lower.program, reason))
@@ -1082,13 +1384,53 @@ apple9_compile_dag_body(nir_shader *nir, struct agx_shader_part *out,
       goto fail;
    }
 
+   const unsigned join_mode = apple10 ? agx_apple10_store_join_mode() : 0u;
+   const bool defer_join = apple10 && join_mode != 0;
+   struct apple10_join_state join = {0};
+   struct apple10_join_state *join_entry = NULL;
+   if (defer_join) {
+      join_entry = apple10_join_block_entry(&lower.program, join_mode);
+      if (!join_entry) {
+         *reason = "out of memory recording Apple10 join points";
+         util_dynarray_fini(&emitter.bytes);
+         free(vir_offsets);
+         goto fail;
+      }
+   }
+
    unsigned instr_idx = 0;
+   unsigned blk_idx = 0;
    agx_apple9_foreach_block(&lower.program, block) {
       block->offset = emitter.bytes.size;
+      if (defer_join)
+         join = join_entry[blk_idx++];
       agx_apple9_foreach_instr_in_block(block, instruction) {
          const unsigned i = instr_idx++;
+         if (defer_join) {
+            const enum apple10_join_kind need =
+               instruction->op == AGX_APPLE9_VIR_JMP_EXEC_ANY ||
+               instruction->op == AGX_APPLE9_VIR_JMP_EXEC_NONE
+                  ? APPLE10_JOIN_NONE
+                  : apple10_join_needed(&join, instruction);
+            if (need != APPLE10_JOIN_NONE) {
+               agx_apple10_pack_store_join(&packed, need == APPLE10_JOIN_FULL);
+               if (!apple9_emit_packed(&emitter, &packed)) {
+                  *reason = "out of memory emitting Apple10 store join";
+                  free(join_entry);
+                  util_dynarray_fini(&emitter.bytes);
+                  free(vir_offsets);
+                  goto fail;
+               }
+               const bool unfenced = join.unfenced && need != APPLE10_JOIN_FULL;
+               join = (struct apple10_join_state){0};
+               join.unfenced = unfenced;
+            }
+            if (apple10_native_image_store(instruction, arch))
+               apple10_join_add_store(&join, instruction, join_mode);
+         }
          vir_offsets[i] = emitter.bytes.size;
-         if (!agx_apple9_pack_vir_instruction(instruction, &packed, reason) ||
+         if (!agx_apple9_pack_vir_instruction_arch(instruction, arch, &packed,
+                                                   reason) ||
              (packed.length == 0 &&
               !(instruction->op == AGX_APPLE9_VIR_DEVICE_FENCE &&
                 instruction->immediate == AGX_APPLE9_FENCE_COMPILER_BARRIER))) {
@@ -1130,15 +1472,29 @@ apple9_compile_dag_body(nir_shader *nir, struct agx_shader_part *out,
             }
             if (*reason == NULL)
                *reason = "Apple9 DAG instruction pack failed";
+            free(join_entry);
             util_dynarray_fini(&emitter.bytes);
             free(vir_offsets);
             goto fail;
          }
          if (packed.length > 0 && !apple9_emit_packed(&emitter, &packed)) {
             *reason = "out of memory emitting Apple9 machine code";
+            free(join_entry);
             util_dynarray_fini(&emitter.bytes);
             free(vir_offsets);
             goto fail;
+         }
+         if (apple10_native_image_store(instruction, arch) &&
+             (!join_mode || !instruction->u.tex.image_write_only)) {
+            agx_apple10_pack_store_join(&packed, true);
+            if (!apple9_emit_packed(&emitter, &packed)) {
+               *reason = "out of memory emitting Apple10 store join";
+               free(join_entry);
+               util_dynarray_fini(&emitter.bytes);
+               free(vir_offsets);
+               goto fail;
+            }
+            join = (struct apple10_join_state){0};
          }
          if (agx_apple9_trace_enabled()) {
             fprintf(apple9_log(), "APPLE9_VIR i=%u op=%u dst=", i,
@@ -1167,6 +1523,19 @@ apple9_compile_dag_body(nir_shader *nir, struct agx_shader_part *out,
                     instruction->producer_scoreboard_slot);
          }
       }
+   }
+   if (defer_join) {
+      if (join.pub || join.gpr[0] || join.gpr[1] || join.unfenced) {
+         agx_apple10_pack_store_join(&packed, true);
+         if (!apple9_emit_packed(&emitter, &packed)) {
+            *reason = "out of memory emitting Apple10 final store join";
+            free(join_entry);
+            util_dynarray_fini(&emitter.bytes);
+            free(vir_offsets);
+            goto fail;
+         }
+      }
+      free(join_entry);
    }
    assert(instr_idx == lower.program.instruction_count);
    vir_offsets[instr_idx] = emitter.bytes.size;
@@ -1199,7 +1568,8 @@ apple9_compile_dag_body(nir_shader *nir, struct agx_shader_part *out,
 
       struct agx_apple9_vir_instr resolved = *instruction;
       resolved.immediate = (uint32_t)(int32_t)displacement;
-      if (!agx_apple9_pack_vir_instruction(&resolved, &packed, reason) ||
+      if (!agx_apple9_pack_vir_instruction_arch(&resolved, arch, &packed,
+                                                reason) ||
           packed.length != 10u) {
          if (*reason == NULL)
             *reason = "could not resolve an Apple9 branch displacement";
@@ -1366,6 +1736,8 @@ apple9_compile_dag_body(nir_shader *nir, struct agx_shader_part *out,
    out->info.apple9_uses_discard = nir->info.stage == MESA_SHADER_FRAGMENT &&
                                     (nir->info.fs.uses_discard || lower.writes_z ||
                                      lower.writes_s);
+   out->info.apple9_releases_zs = lower.releases_zs;
+   out->info.uses_neural = lower.uses_neural;
    out->info.apple9_pixel_interlock = lower.interlock &&
       (nir->info.fs.pixel_interlock_ordered ||
        nir->info.fs.pixel_interlock_unordered);
@@ -1443,6 +1815,7 @@ apple9_compile_dag_body(nir_shader *nir, struct agx_shader_part *out,
       }
       profile->scratch_size = lower.program.scratch_size;
       profile->publication_count = lower.program.publication_count;
+      profile->uses_neural = lower.uses_neural;
       profile->variable_local_size = nir->info.workgroup_size_variable;
       for (unsigned d = 0; d < 3; ++d)
          profile->local_size[d] = nir->info.workgroup_size[d];
@@ -1484,12 +1857,13 @@ apple9_compile_workgroup_body_ex(
    struct agx_apple9_compute_profile *profile,
    const struct apple9_stage_contract *contract, const char **reason_out)
 {
+   const enum agx_arch arch = contract ? contract->arch : AGX_ARCH_APPLE9;
    /* Make every source-level continue an ordinary structured masked region
     * ending at the loop latch. This upstream NIR pass preserves SSA and leaves
     * one backedge, matching the Apple9 loop machine directly. */
    nir_lower_continue_constructs(nir);
 
-   agx_nir_lower_apple9_compute_derivatives(nir);
+   agx_nir_lower_apple9_compute_derivatives_arch(nir, arch);
    apple9_lower_subgroups(nir);
 
    /* Internal compute shaders may use function temporaries just like API
@@ -1519,7 +1893,7 @@ apple9_compile_workgroup_body_ex(
    apple9_lower_idiv(nir);
    agx_nir_opt_apple9_bounds(nir);
    agx_nir_lower_apple9_math(nir);
-   if (agx_nir_lower_apple9_compute_derivatives(nir))
+   if (agx_nir_lower_apple9_compute_derivatives_arch(nir, arch))
       apple9_lower_subgroups(nir);
    nir_lower_alu_to_scalar(nir, NULL, NULL);
    nir_lower_all_phis_to_scalar(nir);
@@ -1568,12 +1942,14 @@ unsupported:
 }
 
 static bool
-apple9_compile_workgroup_body(nir_shader *nir, struct agx_shader_part *out,
+apple9_compile_workgroup_body(nir_shader *nir, enum agx_arch arch,
+                              struct agx_shader_part *out,
                               struct agx_apple9_compute_profile *profile,
                               const struct agx_apple9_mesh_key *native_key,
                               const char **reason_out)
 {
    const struct apple9_stage_contract contract = {
+      .arch = arch,
       .mesh_key = native_key,
       .allow_preamble = true,
    };
@@ -1582,11 +1958,21 @@ apple9_compile_workgroup_body(nir_shader *nir, struct agx_shader_part *out,
 }
 
 bool
+agx_compile_apple9_tiny_arch(nir_shader *nir, enum agx_arch arch,
+                             struct agx_shader_part *out,
+                             struct agx_apple9_compute_profile *profile,
+                             const char **reason)
+{
+   return apple9_compile_workgroup_body(nir, arch, out, profile, NULL, reason);
+}
+
+bool
 agx_compile_apple9_tiny(nir_shader *nir, struct agx_shader_part *out,
                         struct agx_apple9_compute_profile *profile,
                         const char **reason)
 {
-   return apple9_compile_workgroup_body(nir, out, profile, NULL, reason);
+   return agx_compile_apple9_tiny_arch(nir, AGX_ARCH_APPLE9, out, profile,
+                                       reason);
 }
 
 bool
@@ -1594,7 +1980,8 @@ agx_compile_apple9_mesh_lowered(nir_shader *nir,
                                const struct agx_apple9_mesh_key *key,
                                struct agx_shader_part *out, const char **reason)
 {
-   if (!apple9_compile_workgroup_body(nir, out, NULL, key, reason))
+   if (!apple9_compile_workgroup_body(nir, AGX_ARCH_APPLE9, out, NULL, key,
+                                      reason))
       return false;
    out->info.apple9_body_only = true;
    return true;

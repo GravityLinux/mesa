@@ -62,7 +62,7 @@ struct apple9_loop_context {
    unsigned mask_depth;
 };
 
-#define APPLE9_SSA_COMPONENTS 5
+#define APPLE9_SSA_COMPONENTS 8
 
 enum apple9_tile_lock {
    APPLE9_TILE_LOCK_NONE,
@@ -91,6 +91,8 @@ struct apple9_dag_lower {
    bool reads_z;
    bool writes_z;
    bool writes_s;
+   bool releases_zs;
+   bool uses_neural;
    /* Depth/stencil tests inside loops defer their release past the loop. */
    unsigned loop_depth;
    bool zs_release_pending;
@@ -115,7 +117,7 @@ struct apple9_dag_lower {
    bool object_region;
    bool has_abi_return;
    struct util_dynarray abi_outputs;
-   uint32_t entry_vreg[AGX_APPLE9_GPR_COUNT];
+   uint32_t entry_vreg[AGX_MAX_GPR_COUNT];
    /* Top-level perspective 1/w reciprocal, reusable across all dominated blocks. */
    uint32_t perspective_root_reciprocal;
    bool tile_access;

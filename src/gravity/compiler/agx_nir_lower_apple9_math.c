@@ -853,8 +853,9 @@ agx_nir_lower_apple9_math(nir_shader *shader)
  */
 static bool
 lower_compute_derivative(nir_builder *b, nir_intrinsic_instr *intr,
-                         UNUSED void *data)
+                         void *data)
 {
+   const bool *native32 = data;
    bool y, coarse;
    switch (intr->intrinsic) {
    case nir_intrinsic_ddx:
@@ -870,6 +871,8 @@ lower_compute_derivative(nir_builder *b, nir_intrinsic_instr *intr,
    default:
       return false;
    }
+   if (*native32 && intr->def.bit_size == 32)
+      return false;
    coarse = intr->intrinsic == nir_intrinsic_ddx_coarse ||
             intr->intrinsic == nir_intrinsic_ddy_coarse;
    b->cursor = nir_before_instr(&intr->instr);
@@ -885,12 +888,23 @@ lower_compute_derivative(nir_builder *b, nir_intrinsic_instr *intr,
 }
 
 bool
-agx_nir_lower_apple9_compute_derivatives(nir_shader *shader)
+agx_nir_lower_apple9_compute_derivatives_arch(nir_shader *shader,
+                                              enum agx_arch arch)
 {
    if (shader->info.stage != MESA_SHADER_COMPUTE ||
        shader->info.derivative_group != DERIVATIVE_GROUP_LINEAR)
       return false;
 
+   /* On Apple10 (G17G), the hardware derivative instruction also executes in
+    * compute shaders over aligned linear groups of four lanes, so keep 32-bit
+    * derivatives native and lower only narrower bit sizes. */
+   bool native32 = arch == AGX_ARCH_APPLE10;
    return nir_shader_intrinsics_pass(shader, lower_compute_derivative,
-                                      nir_metadata_control_flow, NULL);
+                                      nir_metadata_control_flow, &native32);
+}
+
+bool
+agx_nir_lower_apple9_compute_derivatives(nir_shader *shader)
+{
+   return agx_nir_lower_apple9_compute_derivatives_arch(shader, AGX_ARCH_APPLE9);
 }

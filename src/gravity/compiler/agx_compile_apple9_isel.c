@@ -431,7 +431,7 @@ apple9_uniform_address(const struct apple9_dag_lower *lower, nir_def *address,
                 nir_intrinsic_base(nir_def_as_intrinsic(s.def)) + s.comp;
    }
    if ((word[0] & 1) || word[1] != word[0] + 1 ||
-       word[1] >= AGX_APPLE9_UNIFORM_COUNT)
+       word[1] >= agx_arch_uniform_word_count(lower->program.arch))
       return false;
    *binding = word[0] / 2;
    return true;
@@ -823,7 +823,8 @@ apple9_lower_bool_scalar(struct apple9_dag_lower *lower, nir_scalar scalar)
       nir_intrinsic_instr *intr = nir_def_as_intrinsic(scalar.def);
       unsigned word = nir_intrinsic_base(intr) + scalar.comp;
       if (scalar.def->bit_size != 1 ||
-          word >= AGX_APPLE9_UNIFORM_COUNT - lower->preamble_base)
+          word >= agx_arch_uniform_word_count(lower->program.arch) -
+                  lower->preamble_base)
          return AGX_APPLE9_VREG_INVALID;
       /* Rematerialize 0/1 preamble Booleans at each use so uniform compares
        * fold into SELECT/predicate operands without pinning a GPR. */
@@ -2003,6 +2004,10 @@ apple9_lower_dag_scalar(struct apple9_dag_lower *lower, nir_scalar scalar)
          sample->u.tex.gather = true;
          sample->u.tex.gather_component = tex->is_shadow ? 0 : tex->component;
       }
+      /* Apple10 texture results are one selected channel or the first N. */
+      if (lower->program.arch == AGX_ARCH_APPLE10 && !sample->u.tex.gather &&
+          util_bitcount(mask) > 1)
+         mask = BITFIELD_MASK(util_last_bit(mask));
       if (tex->is_sparse) {
          if (!agx_apple9_vir_set_texture_sparse(&lower->program, sample, mask)) {
             lower->reason = "could not enable Apple9 sparse texture return";
@@ -2095,7 +2100,7 @@ apple9_lower_dag_scalar(struct apple9_dag_lower *lower, nir_scalar scalar)
       } else if (intr && intr->intrinsic ==
                             nir_intrinsic_load_native_pointer_apple9_agx) {
          unsigned word = nir_intrinsic_base(intr) + scalar.comp;
-         if (word >= AGX_APPLE9_UNIFORM_COUNT)
+         if (word >= agx_arch_uniform_word_count(lower->program.arch))
             return AGX_APPLE9_VREG_INVALID;
          /* Rematerialize immutable uniform reads at use time rather than
           * pinning GPRs from the entry block across the whole shader. */
@@ -2566,7 +2571,8 @@ apple9_lower_dag_scalar(struct apple9_dag_lower *lower, nir_scalar scalar)
                     nir_intrinsic_load_exported_agx) {
          nir_intrinsic_instr *intr = nir_def_as_intrinsic(scalar.def);
          unsigned reg = nir_intrinsic_base(intr) + scalar.comp;
-         if (intr->def.bit_size != 32 || reg >= AGX_APPLE9_GPR_COUNT)
+         if (intr->def.bit_size != 32 ||
+             reg >= agx_arch_gpr_count(lower->program.arch))
             return AGX_APPLE9_VREG_INVALID;
          value = lower->entry_vreg[reg];
       } else if (nir_def_instr_type(scalar.def) == nir_instr_type_intrinsic &&
@@ -2575,7 +2581,8 @@ apple9_lower_dag_scalar(struct apple9_dag_lower *lower, nir_scalar scalar)
          nir_intrinsic_instr *intr = nir_def_as_intrinsic(scalar.def);
          unsigned word = nir_intrinsic_base(intr) + scalar.comp;
          if (scalar.def->bit_size != 32 ||
-             word >= AGX_APPLE9_UNIFORM_COUNT - lower->preamble_base)
+             word >= agx_arch_uniform_word_count(lower->program.arch) -
+                     lower->preamble_base)
             return AGX_APPLE9_VREG_INVALID;
          /* A uniform move reads the word without a zero register.
           * Rematerialize immutable uniform imports at each use so bindless
@@ -3681,6 +3688,16 @@ static uint32_t
 apple9_pack_coverage(struct apple9_dag_lower *lower, uint32_t affected,
                      uint32_t live)
 {
+   if (lower->program.arch == AGX_ARCH_APPLE10) {
+      /* Apple10 (G17G) control word: bits 0-7 keep K, bits 24-31 target T.
+       * Target all samples (0xff) and keep affected live covered samples. */
+      uint32_t target_src[] = {affected, lower->coverage_mask};
+      uint32_t target = apple9_dag_emit(lower, AGX_APPLE9_VIR_IAND, target_src, 2, 0);
+      uint32_t keep_src[] = {live, target};
+      uint32_t keep = apple9_dag_emit(lower, AGX_APPLE9_VIR_IAND, keep_src, 2, 0);
+      uint32_t sources[] = {keep, apple9_dag_imm(lower, 0xff000000u)};
+      return apple9_dag_emit(lower, AGX_APPLE9_VIR_IOR, sources, 2, 0);
+   }
    uint32_t low[] = {affected, lower->coverage_mask};
    affected = apple9_dag_emit(lower, AGX_APPLE9_VIR_IAND, low, 2, 0);
    uint32_t middle = apple9_dag_shift_imm(lower, nir_op_ishl, affected, 4);
@@ -3700,6 +3717,7 @@ apple9_pack_coverage(struct apple9_dag_lower *lower, uint32_t affected,
 bool
 apple9_emit_zs_release(struct apple9_dag_lower *lower)
 {
+   lower->releases_zs = true;
    if (lower->defer_zs_release)
       return true;
    if (lower->loop_depth) {
@@ -3962,6 +3980,136 @@ apple9_instr_preserves_vary_batch(const struct apple9_dag_lower *lower,
  * cannot pull a definition across an earlier side effect. Device loads are
  * issued where their NIR instruction occurs and stores are appended exactly
  * where their intrinsic occurs. */
+static bool
+apple9_emit_device_fence(struct apple9_dag_lower *lower, bool acquire)
+{
+   enum agx_apple9_fence_mode mode =
+      lower->program.arch == AGX_ARCH_APPLE10
+         ? AGX_APPLE9_FENCE_DEVICE_G17G
+         : (acquire ? AGX_APPLE9_FENCE_DEVICE_ACQUIRE
+                    : AGX_APPLE9_FENCE_DEVICE);
+   return agx_apple9_vir_emit_side_effect(&lower->program,
+      AGX_APPLE9_VIR_DEVICE_FENCE, NULL, 0, mode);
+}
+
+static bool
+apple9_emit_texture_fence(struct apple9_dag_lower *lower)
+{
+   if (lower->program.arch != AGX_ARCH_APPLE10)
+      return apple9_emit_device_fence(lower, true);
+   return agx_apple9_vir_emit_side_effect(&lower->program,
+      AGX_APPLE9_VIR_DEVICE_FENCE, NULL, 0, AGX_APPLE9_FENCE_TEXTURE);
+}
+
+/* A vector read only as MMA16 A or B operands. Collect it into a register
+ * tuple where it is defined so a loop-invariant operand is not re-collected
+ * in every iteration. */
+static bool
+apple9_mma16_operand_vec(const nir_alu_instr *alu)
+{
+   if (!nir_op_is_vec(alu->op) || alu->def.bit_size != 32 ||
+       (alu->def.num_components != 2 && alu->def.num_components != 4) ||
+       list_is_empty(&alu->def.uses))
+      return false;
+   nir_foreach_use_including_if(use, &alu->def) {
+      if (nir_src_is_if(use))
+         return false;
+      nir_instr *user = nir_src_use_instr(use);
+      if (user->type != nir_instr_type_intrinsic ||
+          nir_instr_as_intrinsic(user)->intrinsic != nir_intrinsic_mma16_agx)
+         return false;
+      nir_intrinsic_instr *mma = nir_instr_as_intrinsic(user);
+      if (use != &mma->src[0] && use != &mma->src[1])
+         return false;
+   }
+   return true;
+}
+
+static bool
+apple9_emit_mma16_operand(struct apple9_dag_lower *lower, nir_alu_instr *alu)
+{
+   uint32_t words[4];
+   const unsigned n = alu->def.num_components;
+   for (unsigned c = 0; c < n; ++c) {
+      words[c] = apple9_lower_dag_scalar(lower, nir_get_scalar(&alu->def, c));
+      if (words[c] == AGX_APPLE9_VREG_INVALID)
+         return false;
+   }
+   const uint32_t tuple = agx_apple9_vir_emit_collect(&lower->program, words, n);
+   if (tuple == AGX_APPLE9_VREG_INVALID) {
+      lower->reason = "could not collect an MMA16 operand";
+      return false;
+   }
+   for (unsigned c = 0; c < n; ++c)
+      lower->ssa_to_vreg[alu->def.index * APPLE9_SSA_COMPONENTS + c] = tuple + c;
+   return true;
+}
+
+static uint32_t
+apple9_mma16_source(struct apple9_dag_lower *lower, nir_def *def, unsigned c)
+{
+   const unsigned key = def->index * APPLE9_SSA_COMPONENTS + c;
+   if (key < lower->ssa_map_count &&
+       lower->ssa_to_vreg[key] != AGX_APPLE9_VREG_INVALID)
+      return lower->ssa_to_vreg[key];
+   return apple9_lower_dag_scalar(lower, nir_get_scalar(def, c));
+}
+
+static bool
+apple9_emit_mma16(struct apple9_dag_lower *lower, nir_intrinsic_instr *intr)
+{
+   const unsigned flags = nir_intrinsic_flags(intr);
+   const unsigned a_type = flags & 3u, b_type = (flags >> 2) & 3u;
+   if (lower->program.arch != AGX_ARCH_APPLE10) {
+      lower->reason = "MMA16 requires Apple10 (G17G) neural accelerator";
+      return false;
+   }
+   if (!agx_apple10_mma16_types_valid((uint8_t)a_type, (uint8_t)b_type)) {
+      lower->reason = "MMA16 has invalid operand types";
+      return false;
+   }
+   const unsigned words = agx_apple10_mma16_type_gprs((enum agx_apple10_mma16_type)a_type);
+   if (intr->src[0].ssa->num_components != words ||
+       intr->src[1].ssa->num_components != words ||
+       intr->src[2].ssa->num_components != 8 ||
+       intr->src[0].ssa->bit_size != 32 || intr->src[1].ssa->bit_size != 32 ||
+       intr->src[2].ssa->bit_size != 32 || intr->def.num_components != 8) {
+      lower->reason = "MMA16 has invalid operands";
+      return false;
+   }
+
+   uint32_t a[4], b[4], c[8];
+   for (unsigned i = 0; i < words; ++i) {
+      a[i] = apple9_mma16_source(lower, intr->src[0].ssa, i);
+      b[i] = apple9_mma16_source(lower, intr->src[1].ssa, i);
+      if (a[i] == AGX_APPLE9_VREG_INVALID || b[i] == AGX_APPLE9_VREG_INVALID)
+         return false;
+   }
+   bool zero = true;
+   for (unsigned i = 0; i < 8; ++i) {
+      uint32_t cv = 0;
+      zero &= apple9_const_u32(nir_get_scalar(intr->src[2].ssa, i), &cv) &&
+              cv == 0;
+   }
+   for (unsigned i = 0; !zero && i < 8; ++i) {
+      c[i] = apple9_lower_dag_scalar(lower, nir_get_scalar(intr->src[2].ssa, i));
+      if (c[i] == AGX_APPLE9_VREG_INVALID)
+         return false;
+   }
+
+   const uint32_t d = agx_apple9_vir_emit_mma16(
+      &lower->program, a, b, zero ? NULL : c,
+      (enum agx_apple10_mma16_type)a_type, (enum agx_apple10_mma16_type)b_type);
+   if (d == AGX_APPLE9_VREG_INVALID) {
+      lower->reason = "could not emit an Apple10 MMA16";
+      return false;
+   }
+   for (unsigned i = 0; i < 8; ++i)
+      lower->ssa_to_vreg[intr->def.index * APPLE9_SSA_COMPONENTS + i] = d + i;
+   lower->uses_neural = true;
+   return true;
+}
+
 bool
 apple9_emit_block(struct apple9_dag_lower *lower, struct util_dynarray *stores,
                   nir_block *block)
@@ -4006,10 +4154,13 @@ apple9_emit_block(struct apple9_dag_lower *lower, struct util_dynarray *stores,
           */
          if (nir_intrinsic_has_access(intr) &&
              (nir_intrinsic_access(intr) & ACCESS_VOLATILE) &&
-             !agx_apple9_vir_emit_side_effect(&lower->program,
-                AGX_APPLE9_VIR_DEVICE_FENCE,
-                NULL, 0, AGX_APPLE9_FENCE_DEVICE_ACQUIRE))
+             !apple9_emit_device_fence(lower, true))
             return false;
+         if (intr->intrinsic == nir_intrinsic_mma16_agx) {
+            if (!apple9_emit_mma16(lower, intr))
+               return false;
+            continue;
+         }
          if (intr->intrinsic == nir_intrinsic_load_barycentric_pixel)
             continue; /* Interpolation mode is consumed by the input operation. */
          /* Acquire the pixel lock at begin_invocation_interlock (or earlier
@@ -4050,33 +4201,43 @@ apple9_emit_block(struct apple9_dag_lower *lower, struct util_dynarray *stores,
             const bool need_dev_wide =
                mem_scope > SCOPE_WORKGROUP && (dev_mem || img_mem);
 
+            const bool apple10 = lower->program.arch == AGX_ARCH_APPLE10;
             if (exec_scope == SCOPE_WORKGROUP) {
                bool emitted_exec = false;
                if (need_dev_wide) {
-                  if (!agx_apple9_vir_emit_side_effect(&lower->program,
-                         AGX_APPLE9_VIR_DEVICE_FENCE, NULL, 0,
-                         acquire ? AGX_APPLE9_FENCE_DEVICE_ACQUIRE
-                                 : AGX_APPLE9_FENCE_DEVICE))
+                  if (!apple9_emit_device_fence(lower, acquire))
+                     return false;
+                  if (apple10 && img_mem && !apple9_emit_texture_fence(lower))
                      return false;
                } else if (mem_scope == SCOPE_WORKGROUP && dev_mem) {
-                  /* Core-local workgroup device-memory + execution barrier (0x0885). */
-                  if (!agx_apple9_vir_emit_side_effect(&lower->program,
-                         AGX_APPLE9_VIR_WORKGROUP_BARRIER, NULL, 0,
-                         AGX_APPLE9_WORKGROUP_BARRIER_DEVICE))
-                     return false;
-                  emitted_exec = true;
+                  if (apple10) {
+                     if (!apple9_emit_device_fence(lower, acquire))
+                        return false;
+                  } else {
+                     /* Core-local workgroup device-memory + execution barrier (0x0885). */
+                     if (!agx_apple9_vir_emit_side_effect(&lower->program,
+                            AGX_APPLE9_VIR_WORKGROUP_BARRIER, NULL, 0,
+                            AGX_APPLE9_WORKGROUP_BARRIER_DEVICE))
+                        return false;
+                     emitted_exec = true;
+                  }
                }
                if (mem_scope == SCOPE_WORKGROUP && img_mem) {
-                  /* Workgroup-scope texture barrier (0x0e51 + 0x0ed1) includes
-                   * execution rendezvous. */
-                  if (!agx_apple9_vir_emit_side_effect(&lower->program,
-                         AGX_APPLE9_VIR_DEVICE_FENCE, NULL, 0,
-                         AGX_APPLE9_FENCE_IMAGE_WRITE_WORKGROUP) ||
-                      !agx_apple9_vir_emit_side_effect(&lower->program,
-                         AGX_APPLE9_VIR_DEVICE_FENCE, NULL, 0,
-                         AGX_APPLE9_FENCE_TEX_INVALIDATE_WORKGROUP))
-                     return false;
-                  emitted_exec = true;
+                  if (apple10) {
+                     if (!apple9_emit_texture_fence(lower))
+                        return false;
+                  } else {
+                     /* Workgroup-scope texture barrier (0x0e51 + 0x0ed1) includes
+                      * execution rendezvous. */
+                     if (!agx_apple9_vir_emit_side_effect(&lower->program,
+                            AGX_APPLE9_VIR_DEVICE_FENCE, NULL, 0,
+                            AGX_APPLE9_FENCE_IMAGE_WRITE_WORKGROUP) ||
+                         !agx_apple9_vir_emit_side_effect(&lower->program,
+                            AGX_APPLE9_VIR_DEVICE_FENCE, NULL, 0,
+                            AGX_APPLE9_FENCE_TEX_INVALIDATE_WORKGROUP))
+                        return false;
+                     emitted_exec = true;
+                  }
                }
                if (shared_mem && mem_scope >= SCOPE_WORKGROUP) {
                   if (!agx_apple9_vir_emit_side_effect(&lower->program,
@@ -4094,20 +4255,24 @@ apple9_emit_block(struct apple9_dag_lower *lower, struct util_dynarray *stores,
                }
             } else {
                if (need_dev_wide) {
-                  if (!agx_apple9_vir_emit_side_effect(&lower->program,
-                         AGX_APPLE9_VIR_DEVICE_FENCE, NULL, 0,
-                         acquire ? AGX_APPLE9_FENCE_DEVICE_ACQUIRE
-                                 : AGX_APPLE9_FENCE_DEVICE))
+                  if (!apple9_emit_device_fence(lower, acquire))
+                     return false;
+                  if (apple10 && img_mem && !apple9_emit_texture_fence(lower))
                      return false;
                } else if (mem_scope == SCOPE_WORKGROUP && img_mem) {
-                  /* Workgroup texture fence without rendezvous (0x0e50 + 0x0ed0). */
-                  if (!agx_apple9_vir_emit_side_effect(&lower->program,
-                         AGX_APPLE9_VIR_DEVICE_FENCE, NULL, 0,
-                         AGX_APPLE9_FENCE_IMAGE_WRITE_WORKGROUP_MEM) ||
-                      !agx_apple9_vir_emit_side_effect(&lower->program,
-                         AGX_APPLE9_VIR_DEVICE_FENCE, NULL, 0,
-                         AGX_APPLE9_FENCE_TEX_INVALIDATE_WORKGROUP_MEM))
-                     return false;
+                  if (apple10) {
+                     if (!apple9_emit_texture_fence(lower))
+                        return false;
+                  } else {
+                     /* Workgroup texture fence without rendezvous (0x0e50 + 0x0ed0). */
+                     if (!agx_apple9_vir_emit_side_effect(&lower->program,
+                            AGX_APPLE9_VIR_DEVICE_FENCE, NULL, 0,
+                            AGX_APPLE9_FENCE_IMAGE_WRITE_WORKGROUP_MEM) ||
+                         !agx_apple9_vir_emit_side_effect(&lower->program,
+                            AGX_APPLE9_VIR_DEVICE_FENCE, NULL, 0,
+                            AGX_APPLE9_FENCE_TEX_INVALIDATE_WORKGROUP_MEM))
+                        return false;
+                  }
                } else if (mem_scope != SCOPE_NONE &&
                           (dev_mem || img_mem || shared_mem)) {
                   /* Subgroup/invocation/workgroup-memory-only barriers need 0
@@ -4608,8 +4773,11 @@ apple9_emit_block(struct apple9_dag_lower *lower, struct util_dynarray *stores,
                    &lower->program, coords, data, index,
                    store_dim, data_bits, integer))
                return false;
-            agx_apple9_block_last_instr(lower->program.current_block)->memory_coherent =
-               coherent;
+            struct agx_apple9_vir_instr *store =
+               agx_apple9_block_last_instr(lower->program.current_block);
+            store->memory_coherent = coherent;
+            store->u.tex.image_write_only =
+               (nir_intrinsic_access(intr) & ACCESS_NON_READABLE) != 0;
             continue;
          }
          if (intr->intrinsic == nir_intrinsic_image_load_apple9_agx) {
@@ -4659,6 +4827,12 @@ apple9_emit_block(struct apple9_dag_lower *lower, struct util_dynarray *stores,
 
             const unsigned sampler =
                bindless_sampler ? 0 : util_bitcount(lower->sampler_mask);
+            /* Apple10 has no coherent bit on TEXTURE_SAMPLE; invalidate the
+             * texture cache explicitly before coherent/volatile image reads. */
+            if (lower->program.arch == AGX_ARCH_APPLE10 &&
+                (coherent || is_volatile) &&
+                !apple9_emit_texture_fence(lower))
+               return false;
             uint32_t result = AGX_APPLE9_VREG_INVALID;
             if (ms) {
                uint32_t sample_word;
@@ -4778,6 +4952,8 @@ apple9_emit_block(struct apple9_dag_lower *lower, struct util_dynarray *stores,
             sample->memory_coherent = coherent;
             sample->memory_volatile = is_volatile;
             agx_apple9_invalidate_uses(&lower->program);
+            if (lower->program.arch == AGX_ARCH_APPLE10 && util_bitcount(mask) > 1)
+               mask = BITFIELD_MASK(util_last_bit(mask));
             if (emit_sparse) {
                if (!agx_apple9_vir_set_texture_sparse(&lower->program, sample, mask)) {
                   lower->reason = "could not enable Apple9 sparse storage load return";
@@ -4810,6 +4986,13 @@ apple9_emit_block(struct apple9_dag_lower *lower, struct util_dynarray *stores,
             unsigned tile_format = agx_apple9_block_export_format(format);
             if (tile_format > 15)
                return false;
+            const struct util_format_description *fdesc =
+               util_format_description(format);
+            if (lower->program.arch == AGX_ARCH_APPLE10 &&
+                fdesc->channel[0].size == 16 &&
+                fdesc->channel[0].normalized &&
+                fdesc->channel[0].type == UTIL_FORMAT_TYPE_UNSIGNED)
+               tile_format |= 0x10;
             unsigned binding = nir_src_as_uint(intr->src[0]);
             unsigned image = util_bitcount(lower->texture_mask) +
                util_bitcount(lower->image_mask & BITFIELD_MASK(binding));
@@ -4859,7 +5042,8 @@ apple9_emit_block(struct apple9_dag_lower *lower, struct util_dynarray *stores,
             if ((def->bit_size != 32 &&
                  !(def->bit_size == 1 && def->num_components == 1)) ||
                 base + def->num_components >
-                   AGX_APPLE9_UNIFORM_COUNT - lower->preamble_base)
+                   agx_arch_uniform_word_count(lower->program.arch) -
+                   lower->preamble_base)
                return false;
             for (unsigned c = 0; c < def->num_components; ++c) {
                uint32_t value = def->bit_size == 1
@@ -4895,6 +5079,13 @@ apple9_emit_block(struct apple9_dag_lower *lower, struct util_dynarray *stores,
             }
             continue;
          }
+      }
+
+      if (instr->type == nir_instr_type_alu &&
+          apple9_mma16_operand_vec(nir_instr_as_alu(instr))) {
+         if (!apple9_emit_mma16_operand(lower, nir_instr_as_alu(instr)))
+            return false;
+         continue;
       }
 
       nir_def *def = nir_instr_def(instr);

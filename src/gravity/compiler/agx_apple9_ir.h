@@ -1556,6 +1556,10 @@ struct agx_apple9_vir_program {
    bool oom;
    /* Hardware-reserved low GPR prefix (e.g. 4 for G17G setup r0..r3). */
    uint8_t reserved_low_gprs;
+   /* Optional explicit GPR cap (0 = full architectural count for arch). */
+   uint8_t max_gprs;
+   /* Reject spilling instead of emitting scratch spills (e.g. G17G setup). */
+   bool no_spill;
 
    bool reserved_gprs[AGX_MAX_GPR_COUNT];
 

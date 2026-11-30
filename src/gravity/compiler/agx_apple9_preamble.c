@@ -155,8 +155,10 @@ apple9_preamble_def_size(nir_def *def, unsigned *size, unsigned *align,
  * main program costs a mov_imm32 and a register, and above r63 a copy too.
  */
 static bool
-apple9_uniform_constant_use(nir_alu_instr *alu, unsigned s, uint32_t *value)
+apple9_uniform_constant_use(nir_alu_instr *alu, unsigned s, enum agx_arch arch,
+                            uint32_t *value)
 {
+   const bool apple10 = arch == AGX_ARCH_APPLE10;
    bool is_float, comparison = false;
    switch (alu->op) {
    case nir_op_flt: case nir_op_fge: case nir_op_feq: case nir_op_fneu:
@@ -168,14 +170,14 @@ apple9_uniform_constant_use(nir_alu_instr *alu, unsigned s, uint32_t *value)
       break;
    case nir_op_ishl: case nir_op_ishr: case nir_op_ushr:
       /* Constant shift amounts already have an immediate encoding. */
-      if (s != 0)
+      if (apple10 || s != 0)
          return false;
       is_float = false;
       break;
    case nir_op_bcsel:
       /* The condition is a boolean; only the selected 32-bit values use
        * these validated uniform operands. */
-      if (s == 0)
+      if (apple10 || s == 0)
          return false;
       is_float = false;
       break;
@@ -183,12 +185,16 @@ apple9_uniform_constant_use(nir_alu_instr *alu, unsigned s, uint32_t *value)
    case nir_op_fmin: case nir_op_fmax:
       is_float = true;
       break;
+   case nir_op_imin: case nir_op_imax: case nir_op_umin: case nir_op_umax:
+      is_float = false;
+      break;
    case nir_op_ffloor: case nir_op_fceil: case nir_op_ftrunc:
    case nir_op_fround_even: case nir_op_frsq: case nir_op_fexp2: case nir_op_flog2:
    case nir_op_bit_count: case nir_op_bitfield_reverse: case nir_op_ufind_msb:
    case nir_op_u2f32: case nir_op_i2f32: case nir_op_f2u32: case nir_op_f2i32:
    case nir_op_iadd: case nir_op_iand: case nir_op_ior: case nir_op_ixor:
-   case nir_op_imin: case nir_op_imax: case nir_op_umin: case nir_op_umax:
+      if (apple10)
+         return false;
       is_float = false;
       break;
    default:
@@ -278,7 +284,7 @@ apple9_constant_count_cmp(const void *a, const void *b)
  * uses this table to select uniforms for the remaining constant operands. */
 static void
 apple9_promote_constants(nir_shader *shader, nir_function_impl *preamble,
-                         unsigned *used, unsigned budget,
+                         enum agx_arch arch, unsigned *used, unsigned budget,
                          struct agx_apple9_uniform_constants *constants)
 {
    nir_function_impl *impl = nir_shader_get_entrypoint(shader);
@@ -298,7 +304,7 @@ apple9_promote_constants(nir_shader *shader, nir_function_impl *preamble,
          nir_alu_instr *alu = nir_instr_as_alu(instr);
          for (unsigned s = 0; s < nir_op_infos[alu->op].num_inputs; ++s) {
             uint32_t value;
-            if (!apple9_uniform_constant_use(alu, s, &value))
+            if (!apple9_uniform_constant_use(alu, s, arch, &value))
                continue;
             uintptr_t index = (uintptr_t)_mesa_hash_table_u64_search(counts, value);
             if (!index) {
@@ -1079,8 +1085,9 @@ apple9_try_preamble_setup(nir_shader *nir,
       /* Setup currently admits ordinary linear ALU/UBO work. Masked setup and
        * scratch have independent execution contracts and are not assumed. */
       if (impl && !apple9_cf_list_has_control_flow(&impl->body)) {
+         const enum agx_arch arch = contract ? contract->arch : AGX_ARCH_APPLE9;
          if (promote_constants)
-            apple9_promote_constants(main, impl,
+            apple9_promote_constants(main, impl, arch,
                                      &sizes[nir_preamble_class_general],
                                      options.preamble_storage_size[nir_preamble_class_general],
                                      &constants);
@@ -1121,7 +1128,13 @@ apple9_try_preamble_setup(nir_shader *nir,
       fprintf(stderr, "APPLE9_PREAMBLE_FALLBACK %s\n", candidate_reason);
    if (oom_reason && apple9_preamble_is_oom_reason(candidate_reason))
       *oom_reason = candidate_reason;
-   *setup_spilled = setup.info.scratch_size != 0;
+   *setup_spilled =
+      setup.info.scratch_size != 0 ||
+      (contract && contract->arch == AGX_ARCH_APPLE10 &&
+       candidate_reason &&
+       (strstr(candidate_reason, "spill") != NULL ||
+        strstr(candidate_reason, "GPR") != NULL ||
+        strstr(candidate_reason, "register") != NULL));
    *preamble_bytes = setup.info.main_size;
    *preamble_words = sizes[nir_preamble_class_general];
    free(setup.binary);
@@ -1147,9 +1160,11 @@ apple9_prepare_preamble_candidate(nir_shader *nir,
       (agx_apple9_debug_flags() &
        (AGX_A9_DBG_ASM | AGX_A9_DBG_BINARY | AGX_A9_DBG_STATS |
         AGX_A9_DBG_TRACE | AGX_A9_DBG_FINAL_NIR)) != 0;
-
+   const unsigned uniform_count =
+      agx_arch_uniform_word_count(contract ? contract->arch : AGX_ARCH_APPLE9);
+   const unsigned preamble_base = apple9_preamble_base(resources);
    unsigned budget =
-      AGX_APPLE9_UNIFORM_COUNT - apple9_preamble_base(resources);
+      uniform_count > preamble_base ? uniform_count - preamble_base : 0;
    bool promote_constants = true;
    const unsigned max_bytes =
       agx_apple9_max_preamble_bytes(nir->info.stage == MESA_SHADER_COMPUTE);

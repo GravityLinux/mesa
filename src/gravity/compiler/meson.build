@@ -28,6 +28,7 @@ libgravity_compiler_files = files(
   'agx_nir_lower_apple9_texture.c',
   'agx_nir_lower_apple9_math.c',
   'agx_nir_lower_apple9_preserve.c',
+  'agx_nir_lower_cooperative_matrix.c',
   'agx_nir_lower_cull_distance.c',
   'agx_nir_lower_frag_sidefx.c',
   'agx_nir_lower_sample_mask.c',
