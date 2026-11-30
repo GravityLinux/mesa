@@ -463,7 +463,8 @@ static uint32_t
 apple9_direct_shader_entry(struct agx_device *dev, void *allocator,
                            struct agx_shader_body *body)
 {
-   if (body->addr < dev->shader_base || (body->addr & 63) ||
+   if (body->mid_addr || body->tail_addr ||
+       body->addr < dev->shader_base || (body->addr & 63) ||
        body->addr - dev->shader_base > UINT32_MAX)
       return 0;
 
@@ -1460,6 +1461,10 @@ agx_apple9_prepare_graphics_stage(
    }
    const bool apple10 = agx_is_apple10(dev);
    struct agx_shader_body *body = apple9_stage_body(shader);
+   if (apple10 && (body->mid_addr || body->tail_addr)) {
+      fprintf(stderr, "Apple10 draw: linked multi-stage shader body is not supported\n");
+      return false;
+   }
    uint32_t entry = apple10
                        ? apple9_direct_shader_entry(dev, allocator, body)
                        : apple9_shader_entry(dev, allocator, body, false);

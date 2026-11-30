@@ -254,6 +254,23 @@ int main(void)
             }
          }
          CHECK(found_preamble);
+
+         /* Apple10 must reject linked multi-stage bodies (mid_addr or tail_addr). */
+         struct agx_shader_body linked_mid = bo.apple9_body;
+         linked_mid.mid_addr = bo.apple9_body.addr + 0x100;
+         struct agx_apple9_render_stage gstage_linked = gstage;
+         gstage_linked.body = &linked_mid;
+         CHECK(!agx_apple9_prepare_graphics_stage(
+            dev, &ga, allocate, &gstage_linked, true, 0x30000, 0x40000,
+            0x50000, 16, 1, &glaunch));
+
+         struct agx_shader_body linked_tail = bo.apple9_body;
+         linked_tail.tail_addr = bo.apple9_body.addr + 0x200;
+         gstage_linked.body = &linked_tail;
+         CHECK(!agx_apple9_prepare_graphics_stage(
+            dev, &ga, allocate, &gstage_linked, true, 0x30000, 0x40000,
+            0x50000, 16, 1, &glaunch));
+
          dev->chip = AGX_CHIP_G16G;
       }
    }

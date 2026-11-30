@@ -1254,3 +1254,236 @@ TEST(Apple10Compiler, GraphicsVertexPatchAndFragmentDiscard)
       ralloc_free(b.shader);
    }
 }
+
+/* [P0-2] SSA-safe agx_apple10_handles() prevents uniform folding into 32-bit
+ * VIR_SELECT during pre-RA optimization, and Apple10 fails loud instead of
+ * falling through to Apple9's incompatible 32-bit SELECT encoding. */
+TEST(Apple10Compiler, SelectSsaNoUniformFoldAndFailLoud)
+{
+   /* 1. Uniform-fed 32-bit VIR_SELECT through opt + RA + pack on Apple10. */
+   {
+      struct agx_apple9_vir_program p;
+      agx_apple9_vir_init(&p);
+      p.arch = AGX_ARCH_APPLE10;
+      struct agx_apple9_block *b0 = agx_apple9_block_create(&p);
+      agx_apple9_block_begin(&p, b0);
+
+      uint32_t tid = agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_GET_SR,
+                                         nullptr, 0, 0x50);
+      uint32_t u0 = agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_IOR_UNIFORM,
+                                        nullptr, 0, 8);
+      uint32_t u1 = agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_IOR_UNIFORM,
+                                        nullptr, 0, 9);
+      uint32_t u2 = agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_IOR_UNIFORM,
+                                        nullptr, 0, 10);
+      uint32_t sel_srcs[4] = {tid, u0, u1, u2};
+      uint32_t sel = agx_apple9_vir_emit(
+         &p, AGX_APPLE9_VIR_SELECT, sel_srcs, 4,
+         AGX_APPLE9_SELECT_ILT | AGX_APPLE9_SELECT_EQUALITY);
+      ASSERT_NE(sel, AGX_APPLE9_VREG_INVALID);
+
+      /* Verify pre-RA SSA VIR_SELECT is claimed by agx_apple10_handles(). */
+      bool checked_ssa = false;
+      agx_apple9_foreach_instr_global(&p, _b, ins) {
+         if (ins->op == AGX_APPLE9_VIR_SELECT) {
+            ASSERT_TRUE(a9_dst_is_ssa(ins->dst));
+            EXPECT_TRUE(agx_apple10_handles(ins));
+            checked_ssa = true;
+         }
+      }
+      ASSERT_TRUE(checked_ssa);
+
+      ASSERT_TRUE(agx_apple9_vir_emit_device_store(&p, 0, tid, &sel, 1, 32));
+      ASSERT_TRUE(agx_apple9_vir_emit_side_effect(&p, AGX_APPLE9_VIR_HALT,
+                                                  nullptr, 0, 0));
+
+      struct agx_apple9_uniform_constants constants = {};
+      ASSERT_TRUE(agx_apple9_optimize_vir_with_constants(&p, &constants));
+
+      /* Verify optimization did NOT fold any uniform into 32-bit VIR_SELECT. */
+      unsigned sel_count = 0;
+      agx_apple9_foreach_instr_global(&p, _b, ins) {
+         if (ins->op == AGX_APPLE9_VIR_SELECT) {
+            sel_count++;
+            EXPECT_FALSE(ins->half_op);
+            for (unsigned s = 0; s < ins->nr_srcs; ++s)
+               EXPECT_NE(a9_src_at(ins, s).kind, A9_LOC_UNIFORM);
+         }
+      }
+      ASSERT_EQ(sel_count, 1u);
+
+      const char *reason = nullptr;
+      ASSERT_TRUE(agx_apple9_allocate_shared(&p, &reason)) << (reason ?: "");
+
+      unsigned packed_sel = 0;
+      agx_apple9_foreach_instr_global(&p, _b, ins) {
+         if (ins->op == AGX_APPLE9_VIR_SELECT) {
+            EXPECT_TRUE(agx_apple10_handles(ins));
+            struct agx_apple9_packed_instruction packed = {};
+            ASSERT_TRUE(agx_apple9_pack_vir_instruction_arch(
+               ins, AGX_ARCH_APPLE10, &packed, &reason))
+               << (reason ?: "");
+            EXPECT_EQ(packed.length, 14u);
+            packed_sel++;
+         }
+      }
+      EXPECT_EQ(packed_sel, 1u);
+      agx_apple9_vir_finish(&p);
+   }
+
+   /* 2. Fail loud: 32-bit VIR_SELECT with uniform source must NOT fall through
+    *    to Apple9's incompatible encoding on AGX_ARCH_APPLE10. */
+   {
+      struct agx_apple9_vir_instr bad = mk_a10(
+         AGX_APPLE9_VIR_SELECT, a9_dst_gpr(5, 1),
+         {gpr(1, false), a9_uni(8), gpr(2, false), gpr(3, false)},
+         AGX_APPLE9_SELECT_ILT | AGX_APPLE9_SELECT_EQUALITY);
+      struct agx_apple9_packed_instruction packed = {};
+      const char *reason = nullptr;
+      EXPECT_FALSE(agx_apple9_pack_vir_instruction_arch(
+         &bad, AGX_ARCH_APPLE10, &packed, &reason));
+      EXPECT_NE(reason, nullptr);
+   }
+}
+
+/* [P0-3] Apple10 16-bit UNORM EOT block image store allows format 0x10..0x17
+ * and sets bit 59 in the packed 12B BLOCK_IMAGE_STORE instruction. */
+TEST(Apple10Compiler, EotBlockImageStoreUnorm16)
+{
+   /* 1. VIR emitter accepts format | 0x10 on Apple10 and rejects it on Apple9. */
+   for (enum agx_arch arch : {AGX_ARCH_APPLE9, AGX_ARCH_APPLE10}) {
+      struct agx_apple9_vir_program p;
+      agx_apple9_vir_init(&p);
+      p.arch = arch;
+      struct agx_apple9_block *b0 = agx_apple9_block_create(&p);
+      agx_apple9_block_begin(&p, b0);
+
+      uint32_t c0 = agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_IMM, nullptr, 0, 0);
+      uint32_t c1 = agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_IMM, nullptr, 0, 0);
+      uint32_t c2 = agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_IMM, nullptr, 0, 0);
+      uint32_t srcs[4] = {c0, c1, c2, AGX_APPLE9_VREG_INVALID};
+      unsigned fmt = agx_apple9_block_export_format(PIPE_FORMAT_R16G16B16A16_UNORM);
+      ASSERT_LE(fmt, 7u);
+      bool ok = agx_apple9_vir_emit_block_image_store(&p, srcs, 0, fmt | 0x10u,
+                                                      false, false, false);
+      if (arch == AGX_ARCH_APPLE10) {
+         ASSERT_TRUE(ok);
+         ASSERT_TRUE(agx_apple9_vir_emit_side_effect(&p, AGX_APPLE9_VIR_HALT,
+                                                     nullptr, 0, 0));
+         const char *reason = nullptr;
+         ASSERT_TRUE(agx_apple9_allocate_shared(&p, &reason)) << (reason ?: "");
+         unsigned saw_bis = 0;
+         agx_apple9_foreach_instr_global(&p, _b, ins) {
+            if (ins->op == AGX_APPLE9_VIR_BLOCK_IMAGE_STORE) {
+               struct agx_apple9_packed_instruction packed = {};
+               ASSERT_TRUE(agx_apple9_pack_vir_instruction_arch(
+                  ins, AGX_ARCH_APPLE10, &packed, &reason))
+                  << (reason ?: "");
+               ASSERT_EQ(packed.length, 12u);
+               EXPECT_EQ(get_bit(packed.bytes, 59), 1u);
+               saw_bis++;
+            }
+         }
+         EXPECT_EQ(saw_bis, 1u);
+      } else {
+         EXPECT_FALSE(ok);
+      }
+      agx_apple9_vir_finish(&p);
+   }
+}
+
+/* [P1-1] 10B PUB_MOV with kill=true on pub >= 64 must never set both release
+ * bits (bit 66 and bit 50) on duplicate GPR operands of IOR(r, r). */
+TEST(Apple10Packer, PubMov10BNoDoubleRelease)
+{
+   const unsigned pubs[] = {64u, 80u, 128u};
+   const unsigned srcs[] = {5u, 64u, 100u, 125u};
+   for (unsigned pub : pubs) {
+      for (unsigned src : srcs) {
+         agx_apple9_vir_instr pm =
+            mk_a10(AGX_APPLE9_VIR_PUB_MOV, a9_dst_pub(pub, 1), {gpr(src, true)});
+         pm.producer_scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_1;
+         struct agx_apple9_packed_instruction packed = {};
+         const char *reason = nullptr;
+         ASSERT_TRUE(agx_apple9_pack_vir_instruction_arch(
+            &pm, AGX_ARCH_APPLE10, &packed, &reason))
+            << (reason ?: "");
+         ASSERT_EQ(packed.length, 10u);
+         EXPECT_FALSE(get_bit(packed.bytes, 66) && get_bit(packed.bytes, 50));
+         EXPECT_EQ(get_bit(packed.bytes, 66), 0u);
+         EXPECT_EQ(get_bit(packed.bytes, 50), 0u);
+      }
+   }
+}
+
+/* [P1-4] Subgroup-scoped image memory barriers on Apple10 emit the 18B
+ * texture fence (image write flush + texture invalidate + device fence). */
+TEST(Apple10Compiler, SubgroupImageBarrierEmitsTextureFence)
+{
+   static const uint8_t tex_fence[18] = {
+      0x87, 0x26, 0x00, 0x06, 0x00, 0x04,
+      0x87, 0x1e, 0x00, 0x06, 0x00, 0x00,
+      0x0f, 0x2b, 0x00, 0x06, 0x00, 0x00,
+   };
+   for (mesa_scope exec_scope : {SCOPE_NONE, SCOPE_WORKGROUP}) {
+      nir_builder b = apple10_compute_builder("subgroup_img_barrier");
+      b.shader->info.num_ssbos = 2;
+      nir_def *gid = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+      nir_def *off = nir_imul_imm(&b, gid, 4);
+      nir_def *val = nir_load_ssbo(&b, 1, 32, nir_imm_int(&b, 0), off,
+                                   .align_mul = 4);
+      nir_barrier(&b,
+                  .execution_scope = exec_scope,
+                  .memory_scope = SCOPE_SUBGROUP,
+                  .memory_semantics =
+                     (nir_memory_semantics)(NIR_MEMORY_ACQ_REL |
+                                            NIR_MEMORY_MAKE_AVAILABLE |
+                                            NIR_MEMORY_MAKE_VISIBLE),
+                  .memory_modes = nir_var_image);
+      nir_store_ssbo(&b, val, nir_imm_int(&b, 1), off,
+                     .write_mask = 1, .align_mul = 4);
+
+      agx_shader_part compiled = {};
+      agx_apple9_compute_profile profile = {};
+      const char *reason = nullptr;
+      ASSERT_TRUE(agx_compile_apple9_tiny_arch(b.shader, AGX_ARCH_APPLE10,
+                                               &compiled, &profile, &reason))
+         << (reason ?: "");
+      const auto *bin = static_cast<const uint8_t *>(compiled.binary);
+      bool found = false;
+      for (size_t off = 0; off + sizeof(tex_fence) <= compiled.info.main_size;
+           ++off) {
+         if (memcmp(bin + off, tex_fence, sizeof(tex_fence)) == 0) {
+            found = true;
+            break;
+         }
+      }
+      EXPECT_TRUE(found) << "missing Apple10 texture fence for exec_scope="
+                         << exec_scope;
+      free(compiled.binary);
+      ralloc_free(b.shader);
+   }
+}
+
+/* [P2-3] pack_memory_unified rejects indirect GPR base pair r125:r126 (OOB for
+ * AGX_APPLE10_GPR_COUNT == 126) while accepting r124:r125. */
+TEST(Apple10Packer, IndirectMemoryBasePairUpperBound)
+{
+   auto make_indirect_ld = [](unsigned base) {
+      agx_apple9_vir_instr I = mk_a10(
+         AGX_APPLE9_VIR_DEVICE_LOAD, a9_dst_gpr(4, 1),
+         {gpr(2, false), gpr(base, false), gpr(base + 1, false)}, 0);
+      I.u.mem.bits = 32;
+      I.u.mem.components = 1;
+      I.u.mem.device_load_index_kind = AGX_APPLE9_DEVICE_LOAD_INDEX_RETAINED_GPR;
+      I.producer_scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_1;
+      return I;
+   };
+   struct agx_apple9_packed_instruction packed = {};
+   agx_apple9_vir_instr ok = make_indirect_ld(124);
+   EXPECT_TRUE(agx_apple9_pack_vir_instruction_arch(&ok, AGX_ARCH_APPLE10,
+                                                    &packed, nullptr));
+   agx_apple9_vir_instr oob = make_indirect_ld(125);
+   EXPECT_FALSE(agx_apple9_pack_vir_instruction_arch(&oob, AGX_ARCH_APPLE10,
+                                                     &packed, nullptr));
+}

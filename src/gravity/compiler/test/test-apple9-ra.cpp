@@ -3038,3 +3038,132 @@ TEST_F(Apple9RaTest, Apple10ScoreboardRegisterOnlyWaitAndDeviceFenceDrain)
       EXPECT_GE(util_bitcount(mma_wait), 2);
    }
 }
+
+/* [P1-2] Apple10 VIR_MMA16 shader with high demand (~118..121) and no_spill=false
+ * must cleanly spill (using 126->120 alignment rounding and widened has_backup)
+ * instead of aborting RA, passing APPLE9_RA_VALIDATE=1. */
+TEST_F(Apple9RaTest, Apple10Mma16HighDemandAlignmentSpill)
+{
+   for (unsigned live_scalars : {98u, 101u}) {
+      agx_apple9_vir_finish(&p);
+      agx_apple9_vir_init(&p);
+      p.arch = AGX_ARCH_APPLE10;
+      p.no_spill = false;
+      auto *b0 = agx_apple9_block_create(&p);
+      agx_apple9_block_begin(&p, b0);
+
+      uint32_t seed = agx_apple9_vir_emit_entry_reg(&p, 8);
+      uint32_t one = imm(1);
+
+      /* Build A (4 regs), B (4 regs), C (8 regs) = 16 regs + live_scalars
+       * simultaneously live across an accumulating VIR_MMA16 (demand ~118..121
+       * with live C retained past MMA16 to force an 8-reg tied relocation copy!). */
+      uint32_t a[4], b[4], c[8];
+      uint32_t cur = iadd(seed, one);
+      for (unsigned i = 0; i < 4; ++i)
+         a[i] = cur = iadd(cur, one);
+      for (unsigned i = 0; i < 4; ++i)
+         b[i] = cur = iadd(cur, one);
+      for (unsigned i = 0; i < 8; ++i)
+         c[i] = cur = iadd(cur, one);
+
+      std::vector<uint32_t> scalars(live_scalars);
+      for (unsigned i = 0; i < live_scalars; ++i)
+         scalars[i] = cur = iadd(cur, one);
+
+      uint32_t d = agx_apple9_vir_emit_mma16(
+         &p, a, b, c, AGX_APPLE10_MMA16_F16, AGX_APPLE10_MMA16_F16);
+      ASSERT_NE(d, AGX_APPLE9_VREG_INVALID);
+
+      /* Keep C, scalars, and D all live past MMA16. */
+      uint32_t acc = d;
+      for (unsigned i = 1; i < 8; ++i)
+         acc = iadd(acc, d + i);
+      for (unsigned i = 0; i < 8; ++i)
+         acc = iadd(acc, c[i]);
+      for (unsigned i = 0; i < live_scalars; ++i)
+         acc = iadd(acc, scalars[i]);
+
+      a9_test_set_output(&p, acc);
+      a9_test_cfg_init(&p, {b0});
+
+      const char *reason = nullptr;
+      ASSERT_TRUE(agx_apple9_allocate_shared(&p, &reason))
+         << "live_scalars=" << live_scalars << " err=" << (reason ?: "");
+
+      unsigned saw_mma = 0;
+      agx_apple9_foreach_instr_global(&p, _b, ins) {
+         if (ins->op == AGX_APPLE9_VIR_MMA16) {
+            EXPECT_EQ(ins->dst.value % 8u, 0u);
+            EXPECT_LE(ins->dst.value + 8u, AGX_APPLE10_GPR_COUNT);
+            EXPECT_EQ(a9_src_at(ins, 0).value % 4u, 0u);
+            EXPECT_EQ(a9_src_at(ins, 4).value % 4u, 0u);
+            EXPECT_EQ(a9_src_at(ins, 8).value, ins->dst.value);
+            saw_mma++;
+         }
+      }
+      EXPECT_EQ(saw_mma, 1u);
+   }
+}
+
+/* [P1-3] Apple10 VIR_ZERO_HI16 with immediate == 1 (ZERO_LO16) caps both dst
+ * and src to r0..r63 even under high register pressure (>80 live values) and
+ * packs cleanly as 4B 03 00 00 00. */
+TEST_F(Apple9RaTest, Apple10ZeroLo16MaxGpr63UnderPressure)
+{
+   p.arch = AGX_ARCH_APPLE10;
+   auto *b0 = agx_apple9_block_create(&p);
+   agx_apple9_block_begin(&p, b0);
+
+   uint32_t seed = agx_apple9_vir_emit_entry_reg(&p, 8);
+   uint32_t one = imm(1);
+   constexpr unsigned kLive = 88;
+   std::vector<uint32_t> vals(kLive);
+   vals[0] = iadd(seed, one);
+   for (unsigned i = 1; i < kLive; ++i)
+      vals[i] = iadd(vals[i - 1], one);
+
+   /* 1. Live-through source (vals[80] also consumed after ZERO_LO16). */
+   uint32_t z_live =
+      agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_ZERO_HI16, &vals[80], 1, 1);
+   ASSERT_NE(z_live, AGX_APPLE9_VREG_INVALID);
+
+   /* 2. Killed source (temp dies at ZERO_LO16). */
+   uint32_t dead_src = iadd(vals[81], vals[82]);
+   uint32_t z_kill =
+      agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_ZERO_HI16, &dead_src, 1, 1);
+   ASSERT_NE(z_kill, AGX_APPLE9_VREG_INVALID);
+
+   uint32_t acc = iadd(z_live, z_kill);
+   for (unsigned i = 0; i < kLive; ++i)
+      acc = iadd(acc, vals[i]);
+   a9_test_set_output(&p, acc);
+   a9_test_cfg_init(&p, {b0});
+
+   auto opts = apple9_ra_assign_default_options_for_arch(AGX_ARCH_APPLE10);
+   opts.validate = true;
+   opts.skip_schedule = true;
+   apple9_ra_assign_result res = {};
+   ASSERT_TRUE(apple9_ra_allocate_native(&p, &opts, &res)) << (res.error ?: "");
+   EXPECT_FALSE(res.has_spills);
+   EXPECT_GT(res.max_phys_gpr, 75u);
+
+   unsigned saw_zlo = 0;
+   agx_apple9_foreach_instr_global(&p, _b, ins) {
+      if (ins->op == AGX_APPLE9_VIR_ZERO_HI16 && ins->immediate == 1) {
+         ASSERT_TRUE(a9_dst_is_gpr(ins->dst));
+         ASSERT_TRUE(a9_src_is_gpr(a9_src_at(ins, 0)));
+         EXPECT_LE(ins->dst.value, 63u);
+         EXPECT_LE(a9_src_at(ins, 0).value, 63u);
+         EXPECT_EQ(ins->dst.value, a9_src_at(ins, 0).value);
+         struct agx_apple9_packed_instruction packed = {};
+         const char *reason = nullptr;
+         ASSERT_TRUE(agx_apple9_pack_vir_instruction_arch(
+            ins, AGX_ARCH_APPLE10, &packed, &reason))
+            << (reason ?: "");
+         EXPECT_EQ(packed.length, 4u);
+         saw_zlo++;
+      }
+   }
+   EXPECT_EQ(saw_zlo, 2u);
+}

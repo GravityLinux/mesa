@@ -1457,7 +1457,10 @@ agx_apple9_vir_emit_block_image_store(
    unsigned image, unsigned format, bool multisampled, bool array,
    bool sample_zero)
 {
-   if (image >= 256 || format > 15 || (multisampled && sample_zero) ||
+   const bool format_ok = program->arch == AGX_ARCH_APPLE10
+                             ? (format & ~0x17u) == 0
+                             : format <= 15u;
+   if (image >= 256 || !format_ok || (multisampled && sample_zero) ||
        !a9_srcs_valid(program, src, array ? 4 : 3))
       return false;
    uint32_t fields[] = {src[0], src[1], src[2], src[2]};

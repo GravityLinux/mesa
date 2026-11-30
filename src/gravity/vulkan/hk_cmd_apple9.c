@@ -531,6 +531,7 @@ struct hk_apple9_cull_prolog {
    uint16_t publication_count;
    uint32_t scratch_size;
    uint8_t atomic_frame_size;
+   bool releases_zs;
 };
 
 HK_DEFINE_KEY_HASH_EQ(hk_apple9_cull_prolog, struct agx_apple9_cull_prolog_key)
@@ -563,6 +564,7 @@ hk_apple9_build_cull_prolog(struct hk_device *dev, const void *key_ptr,
    created->publication_count = part.info.apple9_publication_count;
    created->scratch_size = part.info.scratch_size;
    created->atomic_frame_size = part.info.apple9_atomic_frame_size;
+   created->releases_zs = part.info.apple9_releases_zs;
    return &created->base;
 }
 
@@ -583,6 +585,7 @@ struct hk_apple9_stipple_prolog {
    uint16_t publication_count;
    uint32_t scratch_size;
    uint8_t atomic_frame_size;
+   bool releases_zs;
 };
 
 HK_DEFINE_KEY_HASH_EQ(hk_apple9_stipple_prolog, struct agx_apple9_stipple_prolog_key)
@@ -615,6 +618,7 @@ hk_apple9_build_stipple_prolog(struct hk_device *dev, const void *key_ptr,
    created->publication_count = part.info.apple9_publication_count;
    created->scratch_size = part.info.scratch_size;
    created->atomic_frame_size = part.info.apple9_atomic_frame_size;
+   created->releases_zs = part.info.apple9_releases_zs;
    return &created->base;
 }
 
@@ -911,6 +915,11 @@ hk_apple9_get_linked_entry(struct hk_device *dev,
                            uint64_t preamble_addr, uint32_t frame_extent,
                            uint16_t publication_count, uint8_t stage_kind)
 {
+   /* Apple10 launches shader bodies directly without Apple9 linker stubs or
+    * ABI_RETURN stage chains. */
+   if (agx_is_apple10(&dev->dev))
+      return NULL;
+
    struct hk_apple9_linked_entry_key key;
    memset(&key, 0, sizeof(key));
    key.first_addr = first->addr;
@@ -1035,6 +1044,11 @@ hk_apple9_get_per_sample_trampoline(
    bool emit_zs_release, bool emit_tile_fence, uint64_t preamble_addr,
    uint32_t frame_extent, uint16_t publication_count)
 {
+   /* Apple10 compiles per-sample fragment shaders monolithically without
+    * Apple9 per-sample trampolines. */
+   if (agx_is_apple10(&dev->dev))
+      return NULL;
+
    struct hk_apple9_per_sample_trampoline_key key;
    memset(&key, 0, sizeof(key));
    key.prolog_addr = prolog ? prolog->addr : 0;
@@ -2900,6 +2914,10 @@ hk_apple9_draw_impl(struct hk_cmd_buffer *cmd, uint32_t draw_id,
       }
       cmd->apple9_linked_fs = *fragment;
       cmd->apple9_linked_fs.uses_discard = true;
+      cmd->apple9_linked_fs.releases_zs =
+         fragment->releases_zs ||
+         (cull_p && cull_p->releases_zs) ||
+         (stipple_p && stipple_p->releases_zs);
       cmd->apple9_linked_fs.prolog_cull_count =
          need_cull_prolog ? (uint8_t)cull_count : 0;
       cmd->apple9_linked_fs.prolog_cull_mask = need_cull_prolog && cull_mask;
@@ -3155,6 +3173,7 @@ hk_apple9_draw_impl(struct hk_cmd_buffer *cmd, uint32_t draw_id,
             UNSUPPORTED();
          }
       }
+      bool tramp_releases_zs = false;
       if (ekey.per_sample) {
          uint16_t tile_access_mode = fragment->image_mask ? 0x700 : 0x600;
          bool emit_tile_fence = nr_targets > 0 || fragment->reads_tile ||
@@ -3164,6 +3183,7 @@ hk_apple9_draw_impl(struct hk_cmd_buffer *cmd, uint32_t draw_id,
                                 ekey.iface.writes_stencil ||
                                 ekey.iface.early_fragment_tests ||
                                 ekey.late_zs || ekey.prolog_defers_zs_test;
+         tramp_releases_zs = emit_zs_release;
          tramp_fs_entry = hk_apple9_get_per_sample_trampoline(
             dev, prolog1, prolog2, shaders[1]->apple9_body, epilog->base.body,
             (uint8_t)samples, tile_access_mode, emit_zs_release, emit_tile_fence,
@@ -3203,7 +3223,9 @@ hk_apple9_draw_impl(struct hk_cmd_buffer *cmd, uint32_t draw_id,
          fragment->uses_discard || epilog->uses_discard ||
          need_cull_prolog || need_stipple_prolog;
       cmd->apple9_linked_fs.releases_zs =
-         fragment->releases_zs || epilog->releases_zs;
+         fragment->releases_zs || epilog->releases_zs ||
+         (cull_p && cull_p->releases_zs) ||
+         (stipple_p && stipple_p->releases_zs) || tramp_releases_zs;
       cmd->apple9_linked_fs.writes_depth =
          fragment->writes_depth || epilog->writes_depth;
       cmd->apple9_linked_fs.prolog_cull_count =
@@ -3286,6 +3308,10 @@ hk_apple9_draw_impl(struct hk_cmd_buffer *cmd, uint32_t draw_id,
       cmd->apple9_linked_fs.scratch_size = scratch_size;
       cmd->apple9_linked_fs.atomic_frame_size = atomic_frame;
       cmd->apple9_linked_fs.uses_discard = true;
+      cmd->apple9_linked_fs.releases_zs =
+         fragment->releases_zs ||
+         (cull_p && cull_p->releases_zs) ||
+         (stipple_p && stipple_p->releases_zs);
       cmd->apple9_linked_fs.prolog_cull_count =
          need_cull_prolog ? (uint8_t)cull_count : 0;
       cmd->apple9_linked_fs.prolog_cull_mask = need_cull_prolog && cull_mask;

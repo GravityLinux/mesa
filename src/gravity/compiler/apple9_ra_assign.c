@@ -3451,6 +3451,16 @@ a9_clear_sibling_live_kills(struct agx_apple9_vir_program *program,
 }
 
 static bool
+a9_program_has_align8(struct agx_apple9_vir_program *program)
+{
+   agx_apple9_foreach_instr_global(program, blk, ins) {
+      if (ins->op == AGX_APPLE9_VIR_MMA16)
+         return true;
+   }
+   return false;
+}
+
+static bool
 a9_run_spiller(struct agx_apple9_vir_program *program,
                const struct apple9_ra_assign_options *opts, unsigned *max_gprs_io,
                unsigned *reserved_io, struct apple9_ra_spill_state *spill_state,
@@ -3465,7 +3475,11 @@ a9_run_spiller(struct agx_apple9_vir_program *program,
    unsigned effective_demand = apple9_ra_calc_gpr_demand(
       program, *cur_liveness_io, spill_state, reserved, &min_single);
 
-   unsigned spill_target = max_gprs;
+   const bool has_align8 = a9_program_has_align8(program);
+   unsigned base_target = max_gprs;
+   if (has_align8 && !opts->no_spill && (base_target & ~7u) >= 16u)
+      base_target &= ~7u;
+   unsigned spill_target = base_target;
    unsigned spill_res =
       opts->reserved_low_gprs +
       MAX2(opts->reserved_gprs, APPLE9_RA_SPILL_RESERVED_GPRS);
@@ -3478,12 +3492,16 @@ a9_run_spiller(struct agx_apple9_vir_program *program,
       unsigned floor_gprs = ALIGN_POT(MAX2(min_single + spill_res, 12u), 4u);
       spill_target = MIN2(spill_target, MIN2(floor_gprs + opts->spill_headroom, max_gprs));
       max_gprs = MIN2(max_gprs, floor_gprs + opts->spill_headroom);
-   } else if (opts->spill_headroom > 0) {
+   } else {
       unsigned floor = MAX2(min_single + spill_res, 12u);
-      if (max_gprs > floor + opts->spill_headroom)
-         spill_target = max_gprs - opts->spill_headroom;
-      else if (max_gprs > floor)
-         spill_target = floor;
+      if (opts->spill_headroom > 0) {
+         if (base_target > floor + opts->spill_headroom)
+            spill_target = base_target - opts->spill_headroom;
+         else if (base_target > floor)
+            spill_target = floor;
+      } else if (spill_target < floor) {
+         spill_target = MIN2(max_gprs, floor);
+      }
    }
    *max_gprs_io = max_gprs;
 
@@ -3907,9 +3925,14 @@ agx_apple9_allocate_shared(struct agx_apple9_vir_program *program,
    unsigned arch_gprs = program->max_gprs
       ? MIN2((unsigned)program->max_gprs, agx_arch_gpr_count(program->arch))
       : agx_arch_gpr_count(program->arch);
-   bool has_backup = !program->no_spill &&
-                     (force_spill ||
-                      effective_demand + program->reserved_low_gprs + 8u > arch_gprs);
+   const bool has_align8 = a9_program_has_align8(program);
+   const unsigned align8_slack =
+      has_align8 ? (arch_gprs - (arch_gprs & ~7u)) + 8u : 0u;
+   bool has_backup =
+      !program->no_spill &&
+      (force_spill ||
+       effective_demand + program->reserved_low_gprs + 8u + align8_slack >
+          arch_gprs);
    if (has_backup && !agx_apple9_vir_clone(&backup, program)) {
       if (reason) *reason = "out of memory cloning Apple9 VIR for native RA";
       apple9_ra_liveness_finish(&prepared_liveness);

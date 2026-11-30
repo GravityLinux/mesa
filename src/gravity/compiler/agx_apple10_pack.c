@@ -546,7 +546,6 @@ pack_special(const struct agx_apple9_vir_instr *I, unsigned dst,
    put_bit(bytes, 68, !src16);
    put_bit(bytes, 67, src16);
    put_bit(bytes, 69, src->release);
-   put_bit(bytes, 3, !src16);
    if (d.layout_b) {
       put_bit(bytes, 25, !dst16);
       put_bit(bytes, 44, dst16);
@@ -1050,7 +1049,9 @@ pack_memory_unified(const struct agx_apple9_vir_instr *I, uint8_t *bytes)
       }
       release_index = idx_src.kill && !index_aliased;
    }
-   if (I->nr_srcs != expected_srcs || base > 126 || index > 127)
+   if (I->nr_srcs != expected_srcs ||
+       (gpr_base ? (base + 1u >= AGX_APPLE10_GPR_COUNT) : (base > 126u)) ||
+       index > AGX_APPLE10_MAX_GPR)
       return false;
 
    if (util_bitcount(I->wait_mask) > 1 || (I->wait_mask & ~BITFIELD_MASK(6)))
@@ -1643,16 +1644,20 @@ select_native_ok(const struct agx_apple9_vir_instr *I)
    bool is_float;
    unsigned code;
    if (I->half_op || I->select_float_immediates || I->nr_srcs != 4 ||
-       !a9_dst_is_gpr(I->dst) || I->dst.comps != 1 ||
+       !(a9_dst_is_gpr(I->dst) || a9_dst_is_ssa(I->dst)) || I->dst.comps != 1 ||
        !select_condition(I, &is_float, &code))
       return false;
    unsigned imm_mask = 0, abs_mask = 0, neg_mask = 0;
    for (unsigned s = 0; s < 4; ++s) {
       const struct a9_src src = a9_src_at(I, s);
-      if (src.kind == A9_LOC_UNIFORM || src.half)
+      if (src.half ||
+          !(a9_src_is_gpr(src) || a9_src_is_ssa(src) || src.kind == A9_LOC_IMM))
          return false;
-      if (src.kind == A9_LOC_IMM)
+      if (src.kind == A9_LOC_IMM) {
+         if (src.value > UINT8_MAX)
+            return false;
          imm_mask |= BITFIELD_BIT(s);
+      }
       if (src.abs)
          abs_mask |= BITFIELD_BIT(s);
       if (src.neg)
@@ -2680,9 +2685,10 @@ pack_pub_mov(const struct agx_apple9_vir_instr *I,
       return false;
    }
 
+   /* Never release a duplicate GPR across both operands of IOR(r, r). */
    const struct apple10_operand op = {
       .value = src,
-      .release = a9_src_at(I, 0).kill,
+      .release = false,
    };
    uint8_t bytes[10];
    if (!pack_logic(AGX_APPLE9_VIR_IOR, 0, &op, &op, true, bytes))

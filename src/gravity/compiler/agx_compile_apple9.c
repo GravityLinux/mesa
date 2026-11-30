@@ -211,6 +211,7 @@ apple10_join_needed(const struct apple10_join_state *st,
    case AGX_APPLE9_VIR_TILE_STORE:
    case AGX_APPLE9_VIR_BLOCK_IMAGE_STORE:
    case AGX_APPLE9_VIR_HALT:
+   case AGX_APPLE9_VIR_ABI_RETURN:
    case AGX_APPLE9_VIR_OBJECT_CALL:
       return APPLE10_JOIN_FULL;
    default:

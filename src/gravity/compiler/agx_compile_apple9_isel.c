@@ -4231,22 +4231,21 @@ apple9_emit_block(struct apple9_dag_lower *lower, struct util_dynarray *stores,
                      emitted_exec = true;
                   }
                }
-               if (mem_scope == SCOPE_WORKGROUP && img_mem) {
-                  if (apple10) {
-                     if (!apple9_emit_texture_fence(lower))
-                        return false;
-                  } else {
-                     /* Workgroup-scope texture barrier (0x0e51 + 0x0ed1) includes
-                      * execution rendezvous. */
-                     if (!agx_apple9_vir_emit_side_effect(&lower->program,
-                            AGX_APPLE9_VIR_DEVICE_FENCE, NULL, 0,
-                            AGX_APPLE9_FENCE_IMAGE_WRITE_WORKGROUP) ||
-                         !agx_apple9_vir_emit_side_effect(&lower->program,
-                            AGX_APPLE9_VIR_DEVICE_FENCE, NULL, 0,
-                            AGX_APPLE9_FENCE_TEX_INVALIDATE_WORKGROUP))
-                        return false;
-                     emitted_exec = true;
-                  }
+               if (apple10 && img_mem && !need_dev_wide &&
+                   mem_scope >= SCOPE_SUBGROUP) {
+                  if (!apple9_emit_texture_fence(lower))
+                     return false;
+               } else if (!apple10 && mem_scope == SCOPE_WORKGROUP && img_mem) {
+                  /* Workgroup-scope texture barrier (0x0e51 + 0x0ed1) includes
+                   * execution rendezvous. */
+                  if (!agx_apple9_vir_emit_side_effect(&lower->program,
+                         AGX_APPLE9_VIR_DEVICE_FENCE, NULL, 0,
+                         AGX_APPLE9_FENCE_IMAGE_WRITE_WORKGROUP) ||
+                      !agx_apple9_vir_emit_side_effect(&lower->program,
+                         AGX_APPLE9_VIR_DEVICE_FENCE, NULL, 0,
+                         AGX_APPLE9_FENCE_TEX_INVALIDATE_WORKGROUP))
+                     return false;
+                  emitted_exec = true;
                }
                if (shared_mem && mem_scope >= SCOPE_WORKGROUP) {
                   if (!agx_apple9_vir_emit_side_effect(&lower->program,
@@ -4268,20 +4267,18 @@ apple9_emit_block(struct apple9_dag_lower *lower, struct util_dynarray *stores,
                      return false;
                   if (apple10 && img_mem && !apple9_emit_texture_fence(lower))
                      return false;
+               } else if (apple10 && img_mem && mem_scope >= SCOPE_SUBGROUP) {
+                  if (!apple9_emit_texture_fence(lower))
+                     return false;
                } else if (mem_scope == SCOPE_WORKGROUP && img_mem) {
-                  if (apple10) {
-                     if (!apple9_emit_texture_fence(lower))
-                        return false;
-                  } else {
-                     /* Workgroup texture fence without rendezvous (0x0e50 + 0x0ed0). */
-                     if (!agx_apple9_vir_emit_side_effect(&lower->program,
-                            AGX_APPLE9_VIR_DEVICE_FENCE, NULL, 0,
-                            AGX_APPLE9_FENCE_IMAGE_WRITE_WORKGROUP_MEM) ||
-                         !agx_apple9_vir_emit_side_effect(&lower->program,
-                            AGX_APPLE9_VIR_DEVICE_FENCE, NULL, 0,
-                            AGX_APPLE9_FENCE_TEX_INVALIDATE_WORKGROUP_MEM))
-                        return false;
-                  }
+                  /* Workgroup texture fence without rendezvous (0x0e50 + 0x0ed0). */
+                  if (!agx_apple9_vir_emit_side_effect(&lower->program,
+                         AGX_APPLE9_VIR_DEVICE_FENCE, NULL, 0,
+                         AGX_APPLE9_FENCE_IMAGE_WRITE_WORKGROUP_MEM) ||
+                      !agx_apple9_vir_emit_side_effect(&lower->program,
+                         AGX_APPLE9_VIR_DEVICE_FENCE, NULL, 0,
+                         AGX_APPLE9_FENCE_TEX_INVALIDATE_WORKGROUP_MEM))
+                     return false;
                } else if (mem_scope != SCOPE_NONE &&
                           (dev_mem || img_mem || shared_mem)) {
                   /* Subgroup/invocation/workgroup-memory-only barriers need 0
@@ -5029,7 +5026,8 @@ apple9_emit_block(struct apple9_dag_lower *lower, struct util_dynarray *stores,
             nir_def *def = intr->src[0].ssa;
             unsigned base = nir_intrinsic_base(intr);
             if (def->bit_size != 32 ||
-                base + def->num_components > AGX_APPLE9_GPR_COUNT)
+                base + def->num_components >
+                   agx_arch_gpr_count(lower->program.arch))
                return false;
             for (unsigned c = 0; c < def->num_components; ++c) {
                uint32_t value = apple9_lower_dag_scalar(lower, nir_get_scalar(def, c));

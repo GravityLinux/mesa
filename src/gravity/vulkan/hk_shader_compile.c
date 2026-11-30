@@ -2169,7 +2169,8 @@ hk_apple9_zs_writes(const struct vk_depth_stencil_state *ds,
 
 void
 hk_apple9_graphics_key(struct hk_apple9_graphics_key *key,
-                       const struct vk_graphics_pipeline_state *state)
+                       const struct vk_graphics_pipeline_state *state,
+                       bool apple10)
 {
    memset(key, 0, sizeof(*key));
    key->vertex.draw_params_ubo = HK_APPLE9_DRAW_PARAMS_BINDING;
@@ -2179,21 +2180,22 @@ hk_apple9_graphics_key(struct hk_apple9_graphics_key *key,
    key->vertex.dynamic_stride = true;
    /* Vulkan enables every clip distance the shader writes. */
    key->vertex.clip_distance_enable = 0xff;
-   /* All non-internal fragment shaders link with a draw-time epilog. Internal
-    * vk_meta pipelines use VK_PRIMITIVE_TOPOLOGY_META_RECT_LIST_MESA and
-    * compile monolithically against key->blend[] and key->color_map[]. */
+   /* All non-internal fragment shaders link with a draw-time epilog on Apple9.
+    * Internal vk_meta pipelines use VK_PRIMITIVE_TOPOLOGY_META_RECT_LIST_MESA
+    * and Apple10 compiles monolithic VS/FS stages without Apple9 linker stubs
+    * or ABI_RETURN epilog/prolog chains. */
    const bool is_meta_rect =
       state && state->ia &&
       !BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_IA_PRIMITIVE_TOPOLOGY) &&
       state->ia->primitive_topology == VK_PRIMITIVE_TOPOLOGY_META_RECT_LIST_MESA;
-   key->fs_use_epilog = !is_meta_rect;
+   key->fs_use_epilog = !is_meta_rect && !apple10;
    key->blend[0].samples = 1;
    for (unsigned rt = 0; rt < ARRAY_SIZE(key->color_map); ++rt)
       key->color_map[rt] = rt;
    if (!state) {
       /* Independent shader-object compile (ESO): decouple vertex input,
        * clip-space depth range, and fragment output/blending. */
-      key->vertex.use_prolog = true;
+      key->vertex.use_prolog = !apple10;
       key->clip_negative_one_to_one_dynamic = true;
       key->may_line_stipple = true;
       key->may_polygon_points = true;
@@ -2270,7 +2272,7 @@ hk_apple9_graphics_key(struct hk_apple9_graphics_key *key,
       key->vertex.ignore_point_size = !key->vertex.rasterize_points;
    }
    if (!state->vi || BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_VI)) {
-      key->vertex.use_prolog = true;
+      key->vertex.use_prolog = !apple10;
    } else {
       for (unsigned a = 0; a < 16; ++a) {
          if (!(state->vi->attributes_valid & BITFIELD_BIT(a)))
@@ -2560,10 +2562,16 @@ hk_apple9_compile_graphics_path(struct hk_device *dev, uint32_t count,
 {
    VkResult result = VK_SUCCESS;
    struct hk_apple9_graphics_key key;
-   if (key_in)
+   const bool apple10 = agx_is_apple10(&dev->dev);
+   if (key_in) {
       key = *key_in;
-   else
-      hk_apple9_graphics_key(&key, state);
+      if (apple10) {
+         key.fs_use_epilog = false;
+         key.vertex.use_prolog = false;
+      }
+   } else {
+      hk_apple9_graphics_key(&key, state, apple10);
+   }
    struct agx_apple9_varying_layout varyings = {0};
    struct agx_apple9_mesh_layout native_mesh_layout = {0};
    bool have_native_mesh_layout = false;
@@ -3653,10 +3661,15 @@ hk_apple9_compile_graphics_mode(struct hk_device *dev, uint32_t count,
 {
    assert(count <= HK_APPLE9_GFX_STAGES);
    struct hk_apple9_graphics_key key;
+   const bool apple10 = agx_is_apple10(&dev->dev);
    if (key_in) {
       key = *key_in;
+      if (apple10) {
+         key.fs_use_epilog = false;
+         key.vertex.use_prolog = false;
+      }
    } else {
-      hk_apple9_graphics_key(&key, state);
+      hk_apple9_graphics_key(&key, state, apple10);
       key.native_cond_render = dev->vk.enabled_features.conditionalRendering;
       key.native_mesh_queries =
          dev->vk.enabled_features.meshShaderQueries ||
@@ -4045,7 +4058,7 @@ hk_apple9_compile_internal_gs(struct hk_device *dev, nir_shader *nir,
       .robustness = &rs,
    };
    struct hk_apple9_graphics_key key;
-   hk_apple9_graphics_key(&key, NULL);
+   hk_apple9_graphics_key(&key, NULL, agx_is_apple10(&dev->dev));
    /* The SW-VS/SW-TES feeding a passthrough GS already applied clip-space
     * depth mapping; passthrough GS forwards scalarized POS untouched. */
    key.clip_negative_one_to_one = false;

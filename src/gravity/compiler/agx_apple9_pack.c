@@ -2408,16 +2408,34 @@ agx_apple9_pack_vir_instruction_arch(const struct agx_apple9_vir_instr *instruct
       }
    }
 
-   if (arch == AGX_ARCH_APPLE10 && agx_apple10_handles(instruction)) {
-      const enum agx_apple9_dependency_layout a10_layout =
-         agx_apple10_dependency_layout(instruction);
-      if (!agx_apple9_dependency_mask_valid(a10_layout, instruction->wait_mask)) {
+   if (arch == AGX_ARCH_APPLE10) {
+      if (agx_apple10_handles(instruction)) {
+         const enum agx_apple9_dependency_layout a10_layout =
+            agx_apple10_dependency_layout(instruction);
+         if (!agx_apple9_dependency_mask_valid(a10_layout, instruction->wait_mask)) {
+            if (reason != NULL)
+               *reason =
+                  "Apple10 instruction dependency does not fit its encoding layout";
+            return false;
+         }
+         return agx_apple10_pack(instruction, packed, reason);
+      }
+      /* Never let Apple10-divergent ops silently fall through to Apple9 encodings. */
+      if ((instruction->op == AGX_APPLE9_VIR_SELECT && !instruction->half_op) ||
+          instruction->op == AGX_APPLE9_VIR_TILE_ACCESS ||
+          instruction->op == AGX_APPLE9_VIR_TILE_FENCE ||
+          (instruction->op == AGX_APPLE9_VIR_DEVICE_FENCE &&
+           instruction->immediate != AGX_APPLE9_FENCE_COMPILER_BARRIER) ||
+          ((instruction->op == AGX_APPLE9_VIR_FADD ||
+            instruction->op == AGX_APPLE9_VIR_FSUB ||
+            instruction->op == AGX_APPLE9_VIR_FMUL) &&
+           instruction->nr_srcs == 2 &&
+           (a9_src_at(instruction, 0).abs || a9_src_at(instruction, 1).abs))) {
          if (reason != NULL)
             *reason =
-               "Apple10 instruction dependency does not fit its encoding layout";
+               "Apple10 instruction form is not supported (no Apple9 fallback)";
          return false;
       }
-      return agx_apple10_pack(instruction, packed, reason);
    }
 
    for (unsigned s = 0; s < instruction->nr_srcs; ++s) {
