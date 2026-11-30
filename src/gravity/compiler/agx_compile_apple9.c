@@ -56,10 +56,13 @@ apple10_g17g_reads_uniforms(const struct agx_apple9_vir_instr *I)
    case AGX_APPLE9_VIR_BLOCK_IMAGE_STORE:
       return true;
    case AGX_APPLE9_VIR_DEVICE_LOAD:
-      return !I->u.mem.global && !I->u.mem.setup_table_load;
+      return !I->u.mem.setup_table_load &&
+             !agx_apple9_device_load_is_pointer(I) &&
+             !agx_apple9_device_load_is_indirect(I);
    case AGX_APPLE9_VIR_DEVICE_STORE:
+      return !agx_apple9_device_store_is_indirect(I);
    case AGX_APPLE9_VIR_DEVICE_ATOMIC:
-      return !I->u.mem.global;
+      return !agx_apple9_device_atomic_is_indirect(I);
    default:
       return false;
    }
@@ -104,7 +107,7 @@ apple10_g17g_setup_roots(struct agx_apple9_vir_program *p, unsigned root_words,
          changed = true;
          continue;
       }
-      if (I->op == AGX_APPLE9_VIR_DEVICE_LOAD && !I->u.mem.global &&
+      if (I->op == AGX_APPLE9_VIR_DEVICE_LOAD &&
           !I->u.mem.setup_table_load && I->nr_srcs == 1 &&
           2u * I->immediate + 1u < root_words) {
          const unsigned pair = I->immediate;

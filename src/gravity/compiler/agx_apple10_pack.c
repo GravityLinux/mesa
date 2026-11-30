@@ -930,7 +930,8 @@ pack_memory_unified(const struct agx_apple9_vir_instr *I, uint8_t *bytes)
                      I->op == AGX_APPLE9_VIR_PRIVATE_LOAD;
    const bool table = is_device && I->u.mem.setup_table_load;
    const bool pointer = is_device && agx_apple9_device_load_is_pointer(I);
-   const bool indirect = is_device && I->u.mem.global && !pointer && !table;
+   const bool indirect = load ? agx_apple9_device_load_is_indirect(I)
+                              : agx_apple9_device_store_is_indirect(I);
 
    const unsigned bits = I->u.mem.bits ? I->u.mem.bits : 32u;
    const unsigned components =
@@ -1158,7 +1159,7 @@ pack_atomic(const struct agx_apple9_vir_instr *I, uint8_t *bytes)
    static const uint8_t part_template[8] = {0, 0, 0x04, 0x80, 0x10, 0, 0, 0};
 
    const bool shared = I->op == AGX_APPLE9_VIR_SHARED_ATOMIC;
-   const bool indirect = !shared && I->u.mem.global;
+   const bool indirect = agx_apple9_device_atomic_is_indirect(I);
    const unsigned components =
       I->u.mem.atomic_op == AGX_APPLE9_ATOMIC_CMPXCHG ? 2u : 1u;
    const bool returning = shared || !I->u.mem.atomic_discard;
@@ -3270,12 +3271,17 @@ agx_apple10_pack(const struct agx_apple9_vir_instr *I,
       const bool sat = !!I->saturate;
       const bool sat_signed = sat && a9_src_at(I, 0).sext;
       if (sat) {
+         if (a9_src_at(I, 0).sext != a9_src_at(I, 1).sext)
+            goto fail;
          ops[0].sext = false;
          ops[1].sext = false;
       }
       /* Hardware computes (A << ashift) + B or B - (A << ashift).
-       * VIR computes srcs[0] +/- (srcs[1] << ashift), so A = ops[1], B = ops[0]. */
-      if (!pack_add(bytes, sub, dst, &ops[1], &ops[0], I->immediate, sat,
+       * VIR computes srcs[0] +/- (srcs[1] << ashift). When !sub and
+       * ashift == 0, keep canonical A = ops[0], B = ops[1]. */
+      const bool swap = sub || I->immediate != 0;
+      if (!pack_add(bytes, sub, dst, swap ? &ops[1] : &ops[0],
+                    swap ? &ops[0] : &ops[1], I->immediate, sat,
                     sat_signed))
          goto fail;
       emit(packed, bytes, 12);
@@ -3445,7 +3451,8 @@ agx_apple10_pack(const struct agx_apple9_vir_instr *I,
       emit(packed, bytes, 10);
       goto done;
    default:
-      if (I->immediate || !gather_operands(I, 1, ops) ||
+      if ((I->immediate != 0 && I->immediate != 3) ||
+          !gather_operands(I, 1, ops) ||
           !pack_special(I, dst, &ops[0], bytes))
          goto fail;
       emit(packed, bytes, 10);

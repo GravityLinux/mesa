@@ -1938,11 +1938,13 @@ apple9_lower_dag_scalar(struct apple9_dag_lower *lower, nir_scalar scalar)
                   int32_t q6 = ((int32_t)(packed_const << 4)) >> 20;
                   if (q6 >= 0 && q6 <= 63 * 16 && (q6 & 15) == 0) {
                      uq4_2 = (uint8_t)(q6 >> 4);
-                     use_imm_lod = !handle_count || uq4_2 == 0;
+                     use_imm_lod =
+                        uq4_2 == 0 ||
+                        (!handle_count && lower->program.arch == AGX_ARCH_APPLE9);
                   }
                } else if (packed_const == 0) {
                   if (tex->op == nir_texop_txf)
-                     use_fetch0 = true;
+                     use_fetch0 = lower->program.arch == AGX_ARCH_APPLE9;
                   else
                      use_zero_bias = true;
                }
@@ -2442,7 +2444,12 @@ apple9_lower_dag_scalar(struct apple9_dag_lower *lower, nir_scalar scalar)
                    intr->intrinsic == nir_intrinsic_ddy_fine ||
                    intr->intrinsic == nir_intrinsic_ddx_coarse ||
                    intr->intrinsic == nir_intrinsic_ddy_coarse)) {
-         if (lower->nir->info.stage != MESA_SHADER_FRAGMENT)
+         const bool compute_deriv_ok =
+            lower->program.arch == AGX_ARCH_APPLE10 &&
+            lower->nir->info.stage == MESA_SHADER_COMPUTE &&
+            lower->nir->info.derivative_group == DERIVATIVE_GROUP_LINEAR &&
+            intr->def.bit_size == 32;
+         if (lower->nir->info.stage != MESA_SHADER_FRAGMENT && !compute_deriv_ok)
             return AGX_APPLE9_VREG_INVALID;
          uint32_t source = apple9_lower_dag_scalar(lower,
             nir_get_scalar(intr->src[0].ssa, scalar.comp));
@@ -3240,7 +3247,8 @@ apple9_lower_dag_scalar(struct apple9_dag_lower *lower, nir_scalar scalar)
                          !mask || mask == UINT32_MAX || (mask & (mask + 1)))
                         continue;
                      unsigned width = util_bitcount(mask);
-                     if (s + width < 32) {
+                     if (lower->program.arch == AGX_ARCH_APPLE9 &&
+                         s + width < 32) {
                         uint32_t src = apple9_lower_dag_source(lower, lhs, 1 - i);
                         if (src != AGX_APPLE9_VREG_INVALID)
                            value = a9_bfi_imm(&lower->program, src, s, width);
@@ -3344,7 +3352,8 @@ apple9_lower_dag_scalar(struct apple9_dag_lower *lower, nir_scalar scalar)
                 * (bfi_imm). */
                unsigned s = ffs(mask) - 1;
                uint32_t low_mask = mask >> s;
-               if (s > 0 && !(low_mask & (low_mask + 1))) {
+               if (lower->program.arch == AGX_ARCH_APPLE9 &&
+                   s > 0 && !(low_mask & (low_mask + 1))) {
                   unsigned width = util_bitcount(low_mask);
                   nir_scalar field =
                      apple9_chase_trivial(nir_scalar_chase_alu_src(scalar, 1 - i));
@@ -4921,7 +4930,8 @@ apple9_emit_block(struct apple9_dag_lower *lower, struct util_dynarray *stores,
                   result = a9_tex_volume(&lower->program, coords, word3, 0,
                                          sampler, vir_dim, 0, false, false,
                                          false);
-               } else if (lod_zero && !emit_sparse) {
+               } else if (lod_zero && !emit_sparse &&
+                          lower->program.arch == AGX_ARCH_APPLE9) {
                   result = a9_tex_2d(&lower->program, coords, false, 0, 0,
                                      sampler);
                } else {

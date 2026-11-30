@@ -2408,6 +2408,18 @@ agx_apple9_pack_vir_instruction_arch(const struct agx_apple9_vir_instr *instruct
       }
    }
 
+   if (arch == AGX_ARCH_APPLE10 && agx_apple10_handles(instruction)) {
+      const enum agx_apple9_dependency_layout a10_layout =
+         agx_apple10_dependency_layout(instruction);
+      if (!agx_apple9_dependency_mask_valid(a10_layout, instruction->wait_mask)) {
+         if (reason != NULL)
+            *reason =
+               "Apple10 instruction dependency does not fit its encoding layout";
+         return false;
+      }
+      return agx_apple10_pack(instruction, packed, reason);
+   }
+
    for (unsigned s = 0; s < instruction->nr_srcs; ++s) {
       const struct a9_src src = a9_src_at(instruction, s);
       const unsigned bit = s < 8 ? BITFIELD_BIT(s) : 0u;
@@ -2442,18 +2454,6 @@ agx_apple9_pack_vir_instruction_arch(const struct agx_apple9_vir_instr *instruct
       if (reason)
          *reason = "Apple9 operation has no supported saturation modifier";
       return false;
-   }
-
-   if (arch == AGX_ARCH_APPLE10 && agx_apple10_handles(instruction)) {
-      const enum agx_apple9_dependency_layout a10_layout =
-         agx_apple10_dependency_layout(instruction);
-      if (!agx_apple9_dependency_mask_valid(a10_layout, instruction->wait_mask)) {
-         if (reason != NULL)
-            *reason =
-               "Apple10 instruction dependency does not fit its encoding layout";
-         return false;
-      }
-      return agx_apple10_pack(instruction, packed, reason);
    }
 
    enum agx_apple9_dependency_layout packed_layout =
