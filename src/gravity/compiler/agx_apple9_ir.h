@@ -550,6 +550,7 @@ enum agx_apple9_pub_mov_flags {
    AGX_APPLE9_PUB_MOV_NORMAL          = 0u,
    AGX_APPLE9_PUB_MOV_PAIR_LANE_MAJOR = 1u,
    AGX_APPLE9_PUB_MOV_PAIR_SPLIT      = 2u,
+   AGX_APPLE9_PUB_MOV_BLOCK_STORE     = 3u,
    AGX_APPLE9_PUB_MOV_MODE_MASK       = 3u,
 };
 
@@ -889,7 +890,9 @@ union agx_apple9_vir_extra {
       /* Access uses a global 64-bit address rather than a binding. */
       bool global : 1;
       bool atomic_discard : 1;
-      uint8_t _pad : 6;
+      /* Apple10 (G17G) setup root load from launch argument table [r2:r3 + offset]. */
+      bool setup_table_load : 1;
+      uint8_t _pad : 5;
    } mem;
 
    /* AGX_APPLE9_VIR_EXTRA_TEX (12 bytes): TEXTURE_SAMPLE, IMAGE_STORE,
@@ -928,7 +931,9 @@ union agx_apple9_vir_extra {
       bool texture_uniform_bindless : 1;
       bool sampler_uniform_bindless : 1;
       bool imm_lod : 1;
-      uint8_t _pad : 2;
+      /* Storage image is writeonly (ACCESS_NON_READABLE): Apple10 may defer texture fence. */
+      bool image_write_only : 1;
+      uint8_t _pad : 1;
    } tex;
 
    /* AGX_APPLE9_VIR_EXTRA_CF (8 bytes): JMP_EXEC_ANY, JMP_EXEC_NONE, OBJECT_CALL. */
@@ -1251,7 +1256,14 @@ enum agx_apple9_wait_kind {
 
 /* Generated from agx_apple9_isa.py (single source of truth with the packer). */
 enum agx_apple9_dependency_layout
-agx_apple9_instr_dependency_layout(const struct agx_apple9_vir_instr *ins);
+agx_apple9_instr_dependency_layout_arch(const struct agx_apple9_vir_instr *ins,
+                                        enum agx_arch arch);
+
+static inline enum agx_apple9_dependency_layout
+agx_apple9_instr_dependency_layout(const struct agx_apple9_vir_instr *ins)
+{
+   return agx_apple9_instr_dependency_layout_arch(ins, AGX_ARCH_APPLE9);
+}
 
 static inline enum agx_apple9_wait_kind
 agx_apple9_dependency_layout_wait_kind(enum agx_apple9_dependency_layout layout)
@@ -1263,30 +1275,40 @@ agx_apple9_dependency_layout_wait_kind(enum agx_apple9_dependency_layout layout)
    case AGX_APPLE9_DEPENDENCY_INDEX_39_41:
    case AGX_APPLE9_DEPENDENCY_INDEX_45_47:
    case AGX_APPLE9_DEPENDENCY_INDEX_61_63:
+   case AGX_APPLE10_DEPENDENCY_INDEX:
       return AGX_APPLE9_WAIT_INDEX;
    case AGX_APPLE9_DEPENDENCY_MASK_12_17:
    case AGX_APPLE9_DEPENDENCY_MASK_39_41_148_150:
    case AGX_APPLE9_DEPENDENCY_MASK_45_47_61_63:
    case AGX_APPLE9_DEPENDENCY_MASK_61_63_77_79:
    case AGX_APPLE9_DEPENDENCY_MASK_61_63_93_95:
+   case AGX_APPLE10_DEPENDENCY_MASK:
       return AGX_APPLE9_WAIT_MASK;
    }
    return AGX_APPLE9_WAIT_NONE;
 }
 
 static inline enum agx_apple9_wait_kind
-agx_apple9_encodable_wait_kind(const struct agx_apple9_vir_instr *ins)
+agx_apple9_encodable_wait_kind_arch(const struct agx_apple9_vir_instr *ins,
+                                    enum agx_arch arch)
 {
    if (agx_apple9_vir_is_pseudo(ins))
       return AGX_APPLE9_WAIT_NONE;
    struct agx_apple9_vir_instr probe = *ins;
    probe.wait_mask = 0x03u;
    if (agx_apple9_dependency_layout_wait_kind(
-          agx_apple9_instr_dependency_layout(&probe)) == AGX_APPLE9_WAIT_MASK)
+          agx_apple9_instr_dependency_layout_arch(&probe, arch)) ==
+       AGX_APPLE9_WAIT_MASK)
       return AGX_APPLE9_WAIT_MASK;
    probe.wait_mask = 0x01u;
    return agx_apple9_dependency_layout_wait_kind(
-      agx_apple9_instr_dependency_layout(&probe));
+      agx_apple9_instr_dependency_layout_arch(&probe, arch));
+}
+
+static inline enum agx_apple9_wait_kind
+agx_apple9_encodable_wait_kind(const struct agx_apple9_vir_instr *ins)
+{
+   return agx_apple9_encodable_wait_kind_arch(ins, AGX_ARCH_APPLE9);
 }
 
 static inline bool
@@ -1437,7 +1459,8 @@ static inline bool
 agx_apple9_device_load_is_pointer(const struct agx_apple9_vir_instr *I)
 {
    return I->op == AGX_APPLE9_VIR_DEVICE_LOAD &&
-          I->u.mem.device_load_index_kind == AGX_APPLE9_DEVICE_LOAD_INDEX_NONE;
+          I->u.mem.device_load_index_kind == AGX_APPLE9_DEVICE_LOAD_INDEX_NONE &&
+          !I->u.mem.setup_table_load;
 }
 
 static inline bool
@@ -2169,14 +2192,18 @@ agx_apple9_vir_is_expand_pseudo(const struct agx_apple9_vir_instr *ins)
 bool agx_apple9_expand_pseudos(struct agx_apple9_vir_program *program,
                                const char **reason);
 
-/* One physical Apple9 instruction, used by the compiler and packer tests. */
+/* One physical Apple9/Apple10 instruction, used by the compiler and packer tests. */
 struct agx_apple9_packed_instruction {
-   /* Maximum single Apple9 hardware instruction size is 20 bytes (wide tex). */
-   uint8_t bytes[20];
+   /* Maximum single hardware instruction size is 22 bytes (Apple10 wide tex). */
+   uint8_t bytes[24];
    uint8_t length;
 };
-static_assert(sizeof(((struct agx_apple9_packed_instruction *)0)->bytes) == 20,
-              "single Apple9 hardware instruction cannot exceed 20 bytes");
+static_assert(sizeof(((struct agx_apple9_packed_instruction *)0)->bytes) == 24,
+              "single Apple9/Apple10 hardware instruction buffer must be 24 bytes");
+
+bool agx_apple9_pack_vir_instruction_arch(
+   const struct agx_apple9_vir_instr *instruction, enum agx_arch arch,
+   struct agx_apple9_packed_instruction *packed, const char **reason);
 
 bool agx_apple9_pack_vir_instruction(
    const struct agx_apple9_vir_instr *instruction,

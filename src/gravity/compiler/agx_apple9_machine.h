@@ -116,6 +116,9 @@ enum agx_apple9_dependency_layout {
    AGX_APPLE9_DEPENDENCY_MASK_45_47_61_63,
    AGX_APPLE9_DEPENDENCY_MASK_61_63_77_79,
    AGX_APPLE9_DEPENDENCY_MASK_61_63_93_95,
+   /* Apple10 (G17G) native layouts encoded inside agx_apple10_pack.c. */
+   AGX_APPLE10_DEPENDENCY_INDEX,
+   AGX_APPLE10_DEPENDENCY_MASK,
 };
 
 /*

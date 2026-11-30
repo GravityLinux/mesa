@@ -1196,7 +1196,8 @@ agx_apple9_vir_emit_image_store_ex(struct agx_apple9_vir_program *program,
 {
    unsigned coord_count = dimension == 0 ? 2 : 3;
    unsigned data_count = bits == 16 ? 2 : 4;
-   if (!program || index >= program->value_count || dimension > 3 ||
+   unsigned max_dim = program && program->arch == AGX_ARCH_APPLE10 ? 4u : 3u;
+   if (!program || index >= program->value_count || dimension > max_dim ||
        (bits != 16 && bits != 32) || !a9_srcs_valid(program, coords, coord_count) ||
        !a9_srcs_valid(program, data, data_count))
       return false;
@@ -1215,6 +1216,15 @@ agx_apple9_vir_emit_image_store_ex(struct agx_apple9_vir_program *program,
       nr_pub = 4;
       pub_srcs[0] = coords[0]; pub_srcs[1] = coords[1];
       pub_srcs[2] = data[0];   pub_srcs[3] = data[1];
+   } else if (program->arch == AGX_ARCH_APPLE10 && dimension > 0) {
+      /* Apple10 (G17G) 2DA/3D/Cube/CubeArray layout:
+       * P+0=X, P+1=Y, P+2=R(or RG16), P+3=G(or BA16), P+4=Z/layer,
+       * P+5=0(LOD), P+6=B(or 0), P+7=A(or 0). */
+      pub_srcs[0] = coords[0]; pub_srcs[1] = coords[1];
+      pub_srcs[2] = data[0];   pub_srcs[3] = data[1];
+      pub_srcs[4] = coords[2]; pub_srcs[5] = zero;
+      pub_srcs[6] = bits == 16 ? zero : data[2];
+      pub_srcs[7] = bits == 16 ? zero : data[3];
    } else if (dimension == 3) {
       pub_srcs[0] = coords[0]; pub_srcs[1] = coords[1];
       pub_srcs[2] = coords[2]; pub_srcs[3] = zero;
@@ -1902,11 +1912,35 @@ agx_apple9_vir_is_control_side_effect(enum agx_apple9_vir_opcode op)
 }
 
 static unsigned
-agx_apple9_publication_bound(const struct agx_apple9_vir_instr *instruction)
+agx_apple9_publication_bound(const struct agx_apple9_vir_instr *instruction,
+                             enum agx_arch arch)
 {
-   (void)instruction;
    static_assert(AGX_APPLE9_ALLOCATABLE_PUBLICATION_COUNT <= AGX_APPLE9_PUBLICATION_COUNT,
                  "allocated publication indices must fit within hardware publication range");
+   if (arch == AGX_ARCH_APPLE10 &&
+       instruction->op == AGX_APPLE9_VIR_PUBLICATION_TUPLE) {
+      switch (instruction->u.pub.layout) {
+      case AGX_APPLE9_PUB_LAYOUT_PAIR:
+         /* Apple10 depth/stencil/coverage emit reads publication pair 0. */
+         return 2u;
+      case AGX_APPLE9_PUB_LAYOUT_BLOCK_STORE:
+      case AGX_APPLE9_PUB_LAYOUT_BLOCK_STORE_EXTENDED:
+         /* Apple10 block image store reads publications 0, 1, 2 implicitly. */
+         return 4u;
+      case AGX_APPLE9_PUB_LAYOUT_IMAGE_WRITE:
+      case AGX_APPLE9_PUB_LAYOUT_IMAGE_WRITE_2D:
+      case AGX_APPLE9_PUB_LAYOUT_IMAGE_WRITE_16:
+         /* Apple10 image store base_bits[3] encodes base / 2 (base <= 14). */
+         return 14u + instruction->dst.comps;
+      default: {
+         const struct agx_apple9_pub_layout_info *linfo =
+            agx_apple9_pub_layout_info(instruction->u.pub.layout);
+         if (linfo && linfo->is_tex)
+            return 64u;
+         break;
+      }
+      }
+   }
    return AGX_APPLE9_ALLOCATABLE_PUBLICATION_COUNT;
 }
 
@@ -2537,7 +2571,7 @@ agx_apple9_allocate_publications(struct agx_apple9_vir_program *program,
       struct agx_apple9_vir_instr *ins = rec->ins;
       unsigned i = ins->index;
       unsigned width = ins->dst.comps;
-      unsigned bound = agx_apple9_publication_bound(ins);
+      unsigned bound = agx_apple9_publication_bound(ins, program->arch);
       const struct agx_apple9_pub_layout_info *linfo =
          ins->op == AGX_APPLE9_VIR_PUBLICATION_TUPLE
             ? agx_apple9_pub_layout_info(ins->u.pub.layout)
@@ -2548,7 +2582,8 @@ agx_apple9_allocate_publications(struct agx_apple9_vir_program *program,
        * samples stay 14B; cr0..cr63 for mov4 tuples) before spilling into
        * cr32..cr63 (20B tex) or cr64..cr255 (10B PUB_MOV). Prefer slots whose
        * in-flight texture borrows have already completed. */
-      bool rotate = linfo && linfo->rotate;
+      bool rotate = linfo && linfo->rotate &&
+                    !(program->arch == AGX_ARCH_APPLE10 && bound <= width);
       unsigned compact_bound = rotate ? MIN2(bound, (unsigned)linfo->compact_bound) : bound;
       const unsigned tiers[3] = { compact_bound, MIN2(bound, 64u), bound };
       unsigned slot = bound;
@@ -2783,6 +2818,71 @@ agx_apple9_expand_pub_tuple_instr(struct agx_apple9_vir_program *program,
       agx_apple9_vir_remove(program, ins);
       return true;
    }
+   if (program->arch == AGX_ARCH_APPLE10 &&
+       (ins->u.pub.layout == AGX_APPLE9_PUB_LAYOUT_BLOCK_STORE ||
+        ins->u.pub.layout == AGX_APPLE9_PUB_LAYOUT_BLOCK_STORE_EXTENDED)) {
+      const bool extended =
+         ins->u.pub.layout == AGX_APPLE9_PUB_LAYOUT_BLOCK_STORE_EXTENDED;
+      if (ins->nr_srcs != (extended ? 4u : 3u) || ins->dst.comps != 4u ||
+          base != 0) {
+         if (reason)
+            *reason = "Apple10 block store tuple violates its layout contract";
+         return false;
+      }
+      for (unsigned c = 0; c < 3; ++c) {
+         struct a9_src s0 = a9_src_at(ins, c);
+         if (!a9_src_is_gpr(s0) || s0.value >= agx_arch_gpr_count(program->arch)) {
+            if (reason)
+               *reason = "Apple10 block store tuple operand is out of range";
+            return false;
+         }
+         struct a9_dst mdst = ins->dst;
+         mdst.value = c;
+         mdst.comps = 1;
+         if (extended && c == 2) {
+            struct a9_src s1 = a9_src_at(ins, 3);
+            if (!a9_src_is_gpr(s1) || s1.value >= agx_arch_gpr_count(program->arch)) {
+               if (reason)
+                  *reason = "Apple10 block store tuple operand is out of range";
+               return false;
+            }
+            s0.kill = false;
+            s1.kill = false;
+            struct agx_apple9_vir_instr comb = {
+               .op = AGX_APPLE9_VIR_IOR,
+               .dst = mdst,
+               .nr_srcs = 2,
+               .srcs = {s0, s1},
+               .param_export = true,
+               .wait_mask = 0,
+               .producer_scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_NONE,
+            };
+            if (!agx_apple9_vir_insert_before(program, ins, &comb)) {
+               if (reason)
+                  *reason = "out of memory expanding Apple10 block store tuple";
+               return false;
+            }
+         } else {
+            s0.kill = false;
+            struct agx_apple9_vir_instr mov = {
+               .op = AGX_APPLE9_VIR_PUB_MOV,
+               .dst = mdst,
+               .nr_srcs = 1,
+               .srcs = {s0},
+               .immediate = AGX_APPLE9_PUB_MOV_BLOCK_STORE,
+               .wait_mask = 0,
+               .producer_scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_NONE,
+            };
+            if (!agx_apple9_vir_insert_before(program, ins, &mov)) {
+               if (reason)
+                  *reason = "out of memory expanding Apple10 block store tuple";
+               return false;
+            }
+         }
+      }
+      agx_apple9_vir_remove(program, ins);
+      return true;
+   }
    const struct agx_apple9_pub_layout_info *linfo =
       agx_apple9_pub_layout_info(ins->u.pub.layout);
    if (!linfo) {
@@ -2862,11 +2962,6 @@ agx_apple9_expand_pseudos(struct agx_apple9_vir_program *program,
                return false;
             }
             const unsigned max_gprs = agx_arch_gpr_count(program->arch);
-            const unsigned src_max =
-               (program->arch == AGX_ARCH_APPLE10 &&
-                ins->op == AGX_APPLE9_VIR_PACK_UNORM_4X8)
-                  ? 64u
-                  : max_gprs;
             const unsigned dst = ins->dst.value;
             if (dst >= max_gprs) {
                if (reason)
@@ -2880,7 +2975,7 @@ agx_apple9_expand_pseudos(struct agx_apple9_vir_program *program,
                      *reason = "Apple9 4x8 pack pseudo has an invalid contract";
                   return false;
                }
-               if (src.value >= src_max || src.value == dst) {
+               if (src.value >= max_gprs || src.value == dst) {
                   if (reason)
                      *reason = "Apple9 4x8 pack source is invalid or aliases destination";
                   return false;

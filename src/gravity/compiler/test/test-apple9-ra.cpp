@@ -2506,8 +2506,9 @@ TEST_F(Apple9RaTest, Apple10PerOperandR63CapsUnderHighPressure)
          EXPECT_LE(ins->dst.value + ins->dst.comps, 64u);
          saw_tex++;
       } else if (ins->op == AGX_APPLE9_VIR_PACK_NORM_PART) {
+         /* Apple10 a9 02 pack uses full 7-bit register fields (r0..r125). */
          for (unsigned s = 0; s < ins->nr_srcs; ++s)
-            EXPECT_LE(a9_src_at(ins, s).value, 63u);
+            EXPECT_LT(a9_src_at(ins, s).value, AGX_APPLE10_GPR_COUNT);
          saw_pack++;
       } else if (ins->op == AGX_APPLE9_VIR_TILE_LOAD && ins->nr_srcs == 1 &&
                  ins->u.mem.tile_sample_mask == 0) {

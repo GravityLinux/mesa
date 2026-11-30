@@ -854,7 +854,7 @@ agx_apple9_legalize_waits(struct agx_apple9_vir_program *program,
          }
 
          const enum agx_apple9_wait_kind kind =
-            agx_apple9_encodable_wait_kind(ins);
+            agx_apple9_encodable_wait_kind_arch(ins, program->arch);
          const bool fits =
             kind == AGX_APPLE9_WAIT_MASK ||
             (kind == AGX_APPLE9_WAIT_INDEX && util_bitcount(mask) <= 1);

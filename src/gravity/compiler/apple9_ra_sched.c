@@ -294,13 +294,12 @@ apple9_ra_source_group_arch(enum agx_arch arch,
 
    if (arch == AGX_ARCH_APPLE10) {
       /* Apple10 6-bit GPR operand fields (r0..r63):
-       * - PACK_UNORM_4X8: all 4 sources
        * - dynamic TILE_LOAD mask: src[0] when nr_srcs == 1 && tile_sample_mask == 0
-       * - dynamic TILE_STORE mask: src[1] when nr_srcs == 2 */
-      if (ins->op == AGX_APPLE9_VIR_PACK_UNORM_4X8) {
-         g.max_gpr = 63;
-      } else if (ins->op == AGX_APPLE9_VIR_TILE_LOAD && ins->nr_srcs == 1 &&
-                 ins->u.mem.tile_sample_mask == 0 && source == 0) {
+       * - dynamic TILE_STORE mask: src[1] when nr_srcs == 2
+       * (PACK_UNORM_4X8 / PACK_SNORM_4X8 / PACK_SRGB_4X8 use the 12B a9 02
+       * encoding with full 7-bit register fields x[6]=65, y[6]=42.) */
+      if (ins->op == AGX_APPLE9_VIR_TILE_LOAD && ins->nr_srcs == 1 &&
+          ins->u.mem.tile_sample_mask == 0 && source == 0) {
          g.max_gpr = 63;
       } else if (ins->op == AGX_APPLE9_VIR_TILE_STORE && ins->nr_srcs == 2 &&
                  source == 1) {

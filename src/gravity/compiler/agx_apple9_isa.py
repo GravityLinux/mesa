@@ -1161,6 +1161,7 @@ def render_vir_source(opcodes: tuple[VirOpcode, ...]) -> str:
         " */",
         "",
         '#include "agx_apple9_vir_table.h"',
+        '#include "agx_apple10_pack.h"',
         "",
         "#include <assert.h>",
         "",
@@ -1569,7 +1570,7 @@ _F2_IMM_GUARD = "!a9_src_at(I, 0).abs && agx_apple9_float_imm_wide_valid(I->imme
 
 VIR_PACK_RULES: tuple[VirPackRule, ...] = (
     VirPackRule("ENTRY_REG", 0, {}, (), nr_srcs=0, has_dest=True,
-                dest_max=256, imm_max="AGX_APPLE9_GPR_COUNT - 1"),
+                dest_max=256, imm_max="max_gprs - 1"),
     VirPackRule("DEVICE_FENCE", 0, {}, (), nr_srcs=0,
                 guard="I->immediate == AGX_APPLE9_FENCE_COMPILER_BARRIER",
                 dep_layout="AGX_APPLE9_DEPENDENCY_NONE"),
@@ -2346,7 +2347,7 @@ def _emit_pack_rule_check(lines: list[str], rule: VirPackRule, op_info: VirOpcod
     lines.append(f"      if ({' && '.join(conds)}) do {{")
     joined = " ".join(expr for _, expr in rule.fields) if emit_pack_body else ""
     if has_dest:
-        dmax = rule.dest_max if rule.dest_max is not None else "AGX_APPLE9_GPR_COUNT"
+        dmax = rule.dest_max if rule.dest_max is not None else "max_gprs"
         if str(dmax) != "256" or "dst" in joined:
             lines.append("         const unsigned dst = I->dst.value;")
         if str(dmax) != "256":
@@ -2366,7 +2367,7 @@ def _emit_pack_rule_check(lines: list[str], rule: VirPackRule, op_info: VirOpcod
             src_pred = "a9_src_is_pub" if s < rule.pub_srcs else "a9_src_is_gpr"
             lines.append(f"         if (!{src_pred}(_src{s})) break;")
             smax = (rule.src_max[s] if isinstance(rule.src_max, tuple)
-                    else (rule.src_max if rule.src_max is not None else "AGX_APPLE9_GPR_COUNT"))
+                    else (rule.src_max if rule.src_max is not None else "max_gprs"))
             need_s = emit_pack_body or str(smax) != "256" or s in align_of or s in contig_of or any(
                 start == s for start, _ in rule.src_contig
             )
@@ -2413,10 +2414,15 @@ def _render_dependency_layout_func(opcodes: tuple[VirOpcode, ...]) -> list[str]:
 
     lines = [
         "enum agx_apple9_dependency_layout",
-        "agx_apple9_instr_dependency_layout(const struct agx_apple9_vir_instr *I)",
+        "agx_apple9_instr_dependency_layout_arch(const struct agx_apple9_vir_instr *I,",
+        "                                        enum agx_arch arch)",
         "{",
         "   if (agx_apple9_vir_is_pseudo(I))",
         "      return AGX_APPLE9_DEPENDENCY_NONE;",
+        "   if (arch == AGX_ARCH_APPLE10 && agx_apple10_handles(I))",
+        "      return agx_apple10_dependency_layout(I);",
+        "   const unsigned max_gprs = agx_arch_gpr_count(arch);",
+        "   (void)max_gprs;",
         "   switch (I->op) {",
     ]
     for ladder in ALU_FORM_LADDERS:
@@ -2576,8 +2582,8 @@ def render_pack_header(opcodes: tuple[VirOpcode, ...]) -> str:
         ]
     lines += [
         "static inline bool a9_scat2_regs(uint8_t *b, unsigned dst, unsigned a, unsigned c,",
-        "                                 uint8_t live, uint8_t cache, unsigned max_dst) {",
-        "   if (dst >= max_dst || a >= AGX_APPLE9_GPR_COUNT || c >= AGX_APPLE9_GPR_COUNT) return false;",
+        "                                 uint8_t live, uint8_t cache, unsigned max_dst, unsigned max_gprs) {",
+        "   if (dst >= max_dst || a >= max_gprs || c >= max_gprs) return false;",
         "   a9_scat2_dst(b, dst); a9_scat2_gpr(b, 0, a, live & 1u, cache & 1u); a9_scat2_gpr(b, 1, c, live & 2u, cache & 2u); return true;",
         "}",
         "static inline void a9_scat2_imm_u8(uint8_t *b, uint32_t v, bool b24) {",
@@ -2612,8 +2618,10 @@ def render_pack_header(opcodes: tuple[VirOpcode, ...]) -> str:
 
     lines += [
         "static bool agx_apple9_pack_generated_vir(const struct agx_apple9_vir_instr *I,",
+        "   unsigned max_gprs,",
         "   struct agx_apple9_packed_instruction *packed,",
         "   enum agx_apple9_dependency_layout *packed_layout, bool *handled) {",
+        "   (void)max_gprs;",
         "   *handled = true;",
         "   switch (I->op) {",
     ]
