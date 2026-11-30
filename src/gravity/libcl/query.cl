@@ -152,3 +152,15 @@ libagx_timestamp_nop(global uint32_t *dummy)
    if (dummy)
       *dummy = 0;
 }
+
+/* Minimal 1-thread no-op launch for G17G CDM stream boundaries (before an
+ * indirect dispatch or an end-of-stream timestamp on an otherwise empty
+ * compute stream). Passing dummy=0 performs no memory access while keeping a
+ * side-effecting store in NIR for the compute compiler.
+ */
+KERNEL(1)
+libagx_compute_boundary(global uint32_t *dummy)
+{
+   if (dummy)
+      *dummy = 0;
+}

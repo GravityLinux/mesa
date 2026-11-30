@@ -304,7 +304,7 @@ ail_initialize_compression(struct ail_layout *layout)
        */
       unsigned w_tl = DIV_ROUND_UP(util_next_power_of_two(width_sa), 16);
       unsigned h_tl = DIV_ROUND_UP(util_next_power_of_two(height_sa), 16);
-      unsigned B_per_tl_2 = 8;
+      unsigned B_per_tl_2 = ail_metadata_B_per_tile(layout);
 
       compbuf_B += ALIGN_POT(w_tl * h_tl * B_per_tl_2, AIL_CACHELINE);
 

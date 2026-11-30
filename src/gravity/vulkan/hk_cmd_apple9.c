@@ -1874,9 +1874,11 @@ hk_apple9_prepare_draw(struct hk_cmd_buffer *cmd, bool reads_buffers,
       dyn->rs.depth_bias.representation ==
          VK_DEPTH_BIAS_REPRESENTATION_LEAST_REPRESENTABLE_VALUE_FORCE_UNORM_EXT;
 
+   const bool g17g = agx_is_apple10(&hk_cmd_buffer_device(cmd)->dev);
    const bool split_overflow =
-      cs->scissor.size / AGX_SCISSOR_LENGTH + viewports * views > UINT16_MAX ||
-      (bias && cs->depth_bias.size / AGX_DEPTH_BIAS_LENGTH + views > UINT16_MAX);
+      !g17g &&
+      (cs->scissor.size / AGX_SCISSOR_LENGTH + viewports * views > UINT16_MAX ||
+       (bias && cs->depth_bias.size / AGX_DEPTH_BIAS_LENGTH + views > UINT16_MAX));
    const bool split_bias =
       bias && cs->cr.dbias_is_int != U_TRISTATE_UNSET &&
       cs->cr.dbias_is_int != u_tristate_make(dbias_is_int);
@@ -1955,6 +1957,8 @@ hk_apple9_prepare_draw(struct hk_cmd_buffer *cmd, bool reads_buffers,
       (void)success;
    }
    cs->merge_writes |= writes;
+   cs->fragment_stores |= gfx->shaders[MESA_SHADER_FRAGMENT] &&
+                          gfx->shaders[MESA_SHADER_FRAGMENT]->writes_memory;
    cs->writes_query_stats |= writes_query_stats;
    if (writes && cmd->feedback_raw.size)
       hk_feedback_invalidate(cmd);
@@ -2424,6 +2428,7 @@ hk_apple9_account_draw(struct hk_cs *cs,
                                    draw.b.count[1]));
    }
    cs->stats.cmds++;
+   cs->fragment_stores |= fragment->info.fs.writes_memory;
    if (!cs->pass_count++)
       cs->pass_code = fragment->apple9_body ? fragment->apple9_body->addr :
                       (fragment->bo ? fragment->bo->va->addr : 0);
@@ -3277,6 +3282,7 @@ hk_apple9_draw_impl(struct hk_cmd_buffer *cmd, uint32_t draw_id,
       }
       cmd->apple9_linked_id[0] = link_vs_id;
       cmd->apple9_linked_id[1] = fragment->program_id;
+      cmd->apple9_linked.g17g = agx_is_apple10(&dev->dev);
       agx_apple9_build_ppp_static(&cmd->apple9_linked, cmd->apple9_ppp_static);
       cmd->apple9_linked.ppp_static = cmd->apple9_ppp_static;
    }
@@ -3504,21 +3510,25 @@ hk_apple9_draw_impl(struct hk_cmd_buffer *cmd, uint32_t draw_id,
          goto cleanup;
       bbox[0] = bbox[1] = bbox[2] = bbox[3] = 0;
    }
+   const bool g17g = agx_is_apple10(&dev->dev);
    record->scissor_min[0] = bbox[0];
    record->scissor_min[1] = bbox[1];
    record->scissor_max[0] = bbox[2];
    record->scissor_max[1] = bbox[3];
-   unsigned scissor_count = cs->scissor.size / AGX_SCISSOR_LENGTH;
-   if (scissor_count >= viewports &&
-       !memcmp((uint8_t *)cs->scissor.data +
-                  (scissor_count - viewports) * AGX_SCISSOR_LENGTH,
-               scissors, viewports * sizeof(scissors[0]))) {
-      record->scissor_index = scissor_count - viewports;
-   } else {
-      assert(scissor_count + viewports <= UINT16_MAX);
-      record->scissor_index = scissor_count;
-      util_dynarray_append_array(&cs->scissor, struct agx_scissor_packed,
-                                 scissors, viewports);
+   memcpy(record->scissors, scissors, viewports * sizeof(scissors[0]));
+   if (!g17g) {
+      unsigned scissor_count = cs->scissor.size / AGX_SCISSOR_LENGTH;
+      if (scissor_count >= viewports &&
+          !memcmp((uint8_t *)cs->scissor.data +
+                     (scissor_count - viewports) * AGX_SCISSOR_LENGTH,
+                  scissors, viewports * sizeof(scissors[0]))) {
+         record->scissor_index = scissor_count - viewports;
+      } else {
+         assert(scissor_count + viewports <= UINT16_MAX);
+         record->scissor_index = scissor_count;
+         util_dynarray_append_array(&cs->scissor, struct agx_scissor_packed,
+                                    scissors, viewports);
+      }
    }
    bool bias = dyn->rs.depth_bias.enable && !points && !lines;
    if (bias) {
@@ -3541,21 +3551,26 @@ hk_apple9_draw_impl(struct hk_cmd_buffer *cmd, uint32_t draw_id,
       agx_pack_depth_bias(&depth_bias, dyn->rs.depth_bias.constant_factor * scale,
                           dyn->rs.depth_bias.slope_factor,
                           dyn->rs.depth_bias.clamp);
-      unsigned count = cs->depth_bias.size / AGX_DEPTH_BIAS_LENGTH;
-      if (count && !memcmp((uint8_t *)cs->depth_bias.data +
-                              (count - 1) * AGX_DEPTH_BIAS_LENGTH,
-                           &depth_bias, sizeof(depth_bias))) {
-         record->depth_bias_index = count - 1;
+      if (g17g) {
+         memcpy(record->depth_bias, &depth_bias, sizeof(depth_bias));
       } else {
-         assert(count < UINT16_MAX);
-         record->depth_bias_index = count;
-         util_dynarray_append(&cs->depth_bias, depth_bias);
+         unsigned count = cs->depth_bias.size / AGX_DEPTH_BIAS_LENGTH;
+         if (count && !memcmp((uint8_t *)cs->depth_bias.data +
+                                 (count - 1) * AGX_DEPTH_BIAS_LENGTH,
+                              &depth_bias, sizeof(depth_bias))) {
+            record->depth_bias_index = count - 1;
+         } else {
+            assert(count < UINT16_MAX);
+            record->depth_bias_index = count;
+            util_dynarray_append(&cs->depth_bias, depth_bias);
+         }
       }
    }
    bool stencil = dyn->ds.stencil.test_enable && gfx->render.stencil_att.iview;
-   record->depth_control = 0x200 | (1u << 16) | (bias ? 1u << 17 : 0) |
-                          (stencil ? 3u << 18 : 0) |
-                          (rasterizer_discard ? 1u << 21 : 0);
+   record->depth_control =
+      0x200 | (1u << 16) | (bias ? 1u << 17 : 0) |
+      (stencil ? 3u << 18 : (g17g && !depth_test ? 1u << 18 : 0)) |
+      (rasterizer_discard ? 1u << 21 : 0);
    record->occlusion_index = gfx->occlusion.index;
    record->visibility_mode = rasterizer_discard ? 0 : gfx->occlusion.mode;
    record->depth_control |= record->visibility_mode << 14;

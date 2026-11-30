@@ -73,6 +73,13 @@ struct ail_layout {
    /** Whether compression is used. Requires a non-linear layout. */
    bool compressed;
 
+   /**
+    * G17G compresses 128-bit formats in half tiles: each 16x16 tile has two
+    * 8-byte metadata entries (4 subtile modes and 4 zero bytes each), 16
+    * bytes per tile at every level, sample count, and size.
+    */
+   bool wide_metadata_128bpp;
+
    /** Texture format */
    enum pipe_format format;
 
@@ -340,14 +347,21 @@ static inline bool
 ail_is_level_allocated_compressed(const struct ail_layout *layout,
                                   unsigned level)
 {
-   unsigned width_sa = align(
-      ail_effective_width_sa(layout->width_px, layout->sample_count_sa), 16);
+   unsigned width_sa =
+      ail_effective_width_sa(layout->width_px, layout->sample_count_sa);
+   unsigned height_sa =
+      ail_effective_height_sa(layout->height_px, layout->sample_count_sa);
 
-   unsigned height_sa = align(
-      ail_effective_height_sa(layout->height_px, layout->sample_count_sa), 16);
+   if (!layout->compressed)
+      return false;
 
-   return layout->compressed &&
-          u_minify(MAX2(width_sa, height_sa), level) >= 16;
+   if (layout->wide_metadata_128bpp &&
+       util_format_get_blocksize(layout->format) == 16) {
+      return u_minify(align(width_sa, 16), level) >= 16 ||
+             u_minify(align(height_sa, 8), level) >= 8;
+   }
+
+   return u_minify(MAX2(align(width_sa, 16), align(height_sa, 16)), level) >= 16;
 }
 
 static inline bool
@@ -359,6 +373,15 @@ ail_is_level_logically_compressed(const struct ail_layout *layout,
 
    unsigned height_sa =
       ail_effective_height_sa(layout->height_px, layout->sample_count_sa);
+
+   /* G17G 128bpp metadata covers 16x8 half tiles: a level the hardware
+    * compresses only needs one of them (e.g. 22x11). An 8x8 level is still
+    * written raw.
+    */
+   if (layout->compressed && layout->wide_metadata_128bpp &&
+       util_format_get_blocksize(layout->format) == 16) {
+      return u_minify(width_sa, level) >= 16 && u_minify(height_sa, level) >= 8;
+   }
 
    return layout->compressed &&
           u_minify(MIN2(width_sa, height_sa), level) >= 16;
@@ -504,6 +527,16 @@ ail_subtile_solid_mode(enum pipe_format format)
    default: UNREACHABLE("invalid block size");
    }
    /* clang-format on */
+}
+
+/* Bytes of compression metadata per 16x16 tile. */
+static inline unsigned
+ail_metadata_B_per_tile(const struct ail_layout *layout)
+{
+   return layout->wide_metadata_128bpp &&
+                util_format_get_blocksize(layout->format) == 16
+             ? 16
+             : 8;
 }
 
 /*

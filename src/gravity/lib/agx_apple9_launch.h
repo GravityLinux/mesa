@@ -39,17 +39,30 @@ struct agx_apple9_launch_parameters {
    uint8_t tile_bytes;
    uint8_t samples;
    uint32_t threadgroup_memory_bytes;
+   bool g17g;
+   /* G17G absolute graphics targets, native alloc/frame words, and literal
+    * stage roots. */
+   bool g17g_graphics;
+   /* G17G fragment program releases the depth/stencil token itself. */
+   bool fragment_releases_zs;
    /* Visible compute buffers, after the group-count pointer. */
    unsigned resource_count;
    /* Optional tail transfer to a compiler-owned setup body ending in STOP.
     * Its BO has the same ownership/lifetime as the main shader. */
    uint64_t preamble_address;
    uint64_t launch_address;
-   /* Compute: the root words (agx_apple9_compute_root_words of them), which
-    * the launch materializes as literals instead of loading them from
-    * resource_table. Required for agx_apple9_launch_build. */
+   /* Root words materialized as literals for compute and G17G graphics.
+    * The count is determined by the stage. Required for agx_apple9_launch_build. */
    const uint32_t *root_words;
 };
+
+static inline bool
+agx_apple9_compact_compute(const struct agx_apple9_launch_parameters *params)
+{
+   /* G17G compute always uses the compact form; publications and scratch
+    * extents travel in its 0x0d frame word. */
+   return params->g17g;
+}
 
 /* Current T8132 execution evidence covers these allocation sizes. This does
  * not imply that the compiler implements shared load/store/barrier lowering. */
@@ -61,7 +74,12 @@ size_t agx_apple9_launch_call_offset(enum agx_apple9_launch_stage stage,
 
 /* Build from stage parameters only; no executable input is read.
  * On invalid input leave the destination untouched; on success zero all unused
- * bytes through capacity. The fixed allocation sizes above include padding. */
+ * bytes through capacity and optionally return the encoded byte length (ending
+ * in the 4-byte STOP). */
+bool agx_apple9_launch_build_len(
+   uint8_t *out, size_t capacity, enum agx_apple9_launch_stage stage,
+   const struct agx_apple9_launch_parameters *params, size_t *length_out);
+
 bool agx_apple9_launch_build(uint8_t *out, size_t capacity,
                              enum agx_apple9_launch_stage stage,
                              const struct agx_apple9_launch_parameters *params);

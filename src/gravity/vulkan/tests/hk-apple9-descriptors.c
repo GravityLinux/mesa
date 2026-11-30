@@ -889,10 +889,10 @@ main(int argc, char **argv)
       uint8_t expected[AGX_APPLE9_TEXTURE_TABLE_STRIDE];
       memset(sentinel, 0xa5, sizeof(sentinel));
       memset(expected, 0xa5, sizeof(expected));
-      CHECK(!agx_apple9_pack_texture(sentinel, &bad_stride));
+      CHECK(!agx_apple9_pack_texture(sentinel, dev->dev.chip, &bad_stride));
       CHECK(!memcmp(sentinel, expected, sizeof(sentinel)));
       bad_stride.linear_stride_B = AGX_APPLE9_MAX_TEXTURE_LINEAR_STRIDE;
-      CHECK(agx_apple9_pack_texture(sentinel, &bad_stride));
+      CHECK(agx_apple9_pack_texture(sentinel, dev->dev.chip, &bad_stride));
 
       const VkImageCreateInfo bad_img_ci = {
          .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
@@ -1069,7 +1069,7 @@ main(int argc, char **argv)
           VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, 0, false},
       };
       const enum agx_chip host_chips[] = {
-         AGX_CHIP_G16G, AGX_CHIP_G16C, AGX_CHIP_G17P,
+         AGX_CHIP_G16G, AGX_CHIP_G16C, AGX_CHIP_G17P, AGX_CHIP_G17G,
       };
       const enum agx_chip saved_chip = dev->dev.chip;
       for (unsigned c = 0; c < ARRAY_SIZE(host_chips); ++c) {
@@ -1176,7 +1176,64 @@ main(int argc, char **argv)
       mtx_destroy(&hinst.debug_utils.callbacks_mutex);
       dev->dev.chip = saved_chip;
 
-      printf("hk-apple9-descriptors: %u/%zu bit-exact golden checks + 48-bit VA + oversized stride pass\n",
+      /* Verify CDM entry cache flush is emitted on G17P and G17G (and not
+       * duplicated on re-lookup), while G13G/G16G/G16C start without one. */
+      const enum agx_chip cdm_chips[] = {
+         AGX_CHIP_G13G, AGX_CHIP_G16G, AGX_CHIP_G16C, AGX_CHIP_G17P,
+         AGX_CHIP_G17G,
+      };
+      static uint8_t cdm_pool[4096];
+      for (unsigned c = 0; c < ARRAY_SIZE(cdm_chips); ++c) {
+         struct hk_cmd_buffer *ccmd = calloc(1, sizeof(*ccmd));
+         CHECK(ccmd);
+         dev->dev.chip = cdm_chips[c];
+         ccmd->vk.base.device = &dev->vk;
+         ccmd->sync_events = UTIL_DYNARRAY_INIT;
+         ccmd->sync_remap = UTIL_DYNARRAY_INIT;
+         ccmd->sync_first_event = UTIL_DYNARRAY_INIT;
+         list_inithead(&ccmd->control_streams);
+         ccmd->uploader[HK_CMD_POOL_MAIN].chunks[0].map = cdm_pool;
+         ccmd->uploader[HK_CMD_POOL_MAIN].chunks[0].base = 0x2000000000ull;
+         struct hk_cs *cs = hk_cmd_buffer_get_cs(ccmd, true);
+         CHECK(cs);
+         if (cdm_chips[c] == AGX_CHIP_G17P || cdm_chips[c] == AGX_CHIP_G17G) {
+            uint32_t expected;
+            agx_cdm_barrier(&expected, cdm_chips[c]);
+            CHECK(cs->current == cs->start + AGX_CDM_BARRIER_LENGTH);
+            CHECK(*(uint32_t *)cs->start == expected);
+            CHECK(cs->stats.flushes == 1 && !cs->cdm_dirty);
+         } else {
+            CHECK(cs->current == cs->start && cs->stats.flushes == 0);
+         }
+         uint8_t *cur = cs->current;
+         CHECK(hk_cmd_buffer_get_cs(ccmd, true) == cs);
+         CHECK(cs->current == cur);
+         list_del(&cs->node);
+         free(cs);
+         util_dynarray_fini(&ccmd->sync_events);
+         util_dynarray_fini(&ccmd->sync_remap);
+         util_dynarray_fini(&ccmd->sync_first_event);
+         free(ccmd);
+      }
+
+      /* Verify G17G compiler cache key is distinct from G16G/G17P and does not
+       * collide with native_mesh (bit 57). */
+      pdev.dev.chip = AGX_CHIP_G16G;
+      pdev.dev.params.features = 0;
+      uint64_t f_g16 = hk_physical_device_compiler_flags(&pdev);
+      pdev.dev.params.features = DRM_ASAHI_FEATURE_NATIVE_MESH;
+      uint64_t f_g16_mesh = hk_physical_device_compiler_flags(&pdev);
+      pdev.dev.chip = AGX_CHIP_G17G;
+      pdev.dev.params.features = 0;
+      uint64_t f_g17g = hk_physical_device_compiler_flags(&pdev);
+      CHECK(f_g17g != f_g16);
+      CHECK(f_g17g != f_g16_mesh);
+      CHECK((f_g17g ^ f_g16) == (UINT64_C(1) << 56));
+      pdev.dev.chip = saved_chip;
+      pdev.dev.params.features = 0;
+      dev->dev.chip = saved_chip;
+
+      printf("hk-apple9-descriptors: %u/%zu bit-exact golden checks + 48-bit VA + oversized stride + G17G CDM/cache-key pass\n",
              g_idx, ARRAY_SIZE(g_golden));
    }
    free(dev);

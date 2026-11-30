@@ -24,6 +24,9 @@ struct hk_query_pool {
     * for all other query types
     */
    uint32_t handle;
+
+   /* Whether the pool carries a separate availability word per query. */
+   bool has_available;
 };
 
 VK_DEFINE_NONDISP_HANDLE_CASTS(hk_query_pool, vk.base, VkQueryPool,

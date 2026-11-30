@@ -574,6 +574,7 @@ hk_cs_merge_cdm(struct hk_cs *a, const struct hk_cs *b,
    }
 
    a->timestamp = b->timestamp;
+   a->uses_neural |= b->uses_neural;
 
    a->stats.calls += b->stats.calls;
    a->stats.cmds += b->stats.cmds;
@@ -1389,6 +1390,20 @@ hk_cs_init_graphics(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
    cs->depth_bias = UTIL_DYNARRAY_INIT;
    cs->ppp_index_patches = UTIL_DYNARRAY_INIT;
    cs->ppp_multisamplectl = hk_default_sample_positions(cs->tib.nr_samples);
+
+   if (agx_is_apple10(&hk_cmd_buffer_device(cmd)->dev)) {
+      struct agx_ptr state =
+         hk_pool_context_alloc(cmd, AGX_APPLE9_G17G_PREFIX_STATE_SIZE, 64);
+      if (state.cpu && state.gpu >= AGX_APPLE9_RENDER_CONTEXT_BASE &&
+          state.gpu - AGX_APPLE9_RENDER_CONTEXT_BASE <= UINT32_MAX &&
+          hk_ensure_cs_has_space(cmd, cs, AGX_APPLE9_G17G_PREFIX_BYTES)) {
+         cs->current = agx_apple9_emit_g17g_stream_prefix(
+            cs->current, state.cpu,
+            (uint32_t)(state.gpu - AGX_APPLE9_RENDER_CONTEXT_BASE));
+      } else {
+         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+      }
+   }
 
    /* All graphics state must be reemited in each control stream */
    hk_cmd_buffer_dirty_all(cmd);

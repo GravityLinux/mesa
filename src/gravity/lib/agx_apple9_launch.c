@@ -7,6 +7,8 @@
 #include "gravity/compiler/agx_apple9_profile.h"
 
 #include <string.h>
+#include "util/macros.h"
+#include "util/u_math.h"
 
 /* First of the registers that receive the root words. */
 #define LAUNCH_PENDING_BASE 18
@@ -48,6 +50,29 @@ encode_allocation(uint8_t out[8], enum agx_apple9_launch_stage stage,
                   const struct agx_apple9_launch_parameters *params)
 {
    memset(out, 0, 8);
+   if (stage == AGX_APPLE9_LAUNCH_COMPUTE && agx_apple9_compact_compute(params)) {
+      /* G17G compact launch encodes threadgroup storage in 64-byte units,
+       * split between bits 11-15 and 19-23 of the allocation word. */
+      const uint32_t bytes = params->threadgroup_memory_bytes;
+      const uint32_t units = bytes / 64;
+      write16(out, (bytes ? 0x0f : 0x07) | ((units & 0x1f) << 11));
+      write16(out + 2, 0x0c00 | ((units >> 5) << 3));
+      return;
+   }
+   if (params->g17g_graphics && stage == AGX_APPLE9_LAUNCH_VERTEX) {
+      out[0] = 0x07;
+      out[3] = 0x0c;
+      return;
+   }
+   if (params->g17g_graphics && stage == AGX_APPLE9_LAUNCH_FRAGMENT) {
+      /* G17G native fragment allocation: per-sample colour bytes rounded up
+       * to 8 in byte 7 and log2(samples) in byte 6 bits 6-7. */
+      out[0] = 0x17;
+      out[3] = params->samples == 4 ? 0x1c : 0x2c;
+      out[6] = 0x18 | (util_logbase2(MAX2(params->samples, 1)) << 6);
+      out[7] = ALIGN_POT(params->tile_bytes, 8);
+      return;
+   }
    out[0] = 0x77;
    out[2] = 0x2a;
    out[3] = 0x41;
@@ -71,8 +96,22 @@ encode_allocation(uint8_t out[8], enum agx_apple9_launch_stage stage,
 
 static bool
 encode_target(uint8_t out[10], enum agx_apple9_launch_stage stage,
-              uint64_t shader_base, uint32_t entry_offset)
+              uint64_t shader_base, uint32_t entry_offset, bool compact)
 {
+   if (compact) {
+      /* G17G uses a direct 48-bit 64-byte-aligned USC address split around
+       * the control word (no trampoline). */
+      const uint64_t limit = (UINT64_C(1) << 48) - 1;
+      if (((shader_base | entry_offset) & 63) || shader_base > limit - entry_offset)
+         return false;
+      uint64_t target = shader_base + entry_offset;
+      memset(out, 0, 10);
+      write16(out, (uint16_t)target | 7);
+      write16(out + 2, stage == AGX_APPLE9_LAUNCH_FRAGMENT ? 0x0e58 : 0x0e40);
+      for (unsigned i = 0; i < 4; ++i)
+         out[6 + i] = target >> (16 + 8 * i);
+      return true;
+   }
    if (entry_offset & 1)
       return false;
    if (stage == AGX_APPLE9_LAUNCH_TASK || stage == AGX_APPLE9_LAUNCH_MESH) {
@@ -122,15 +161,21 @@ encode_frame(uint8_t out[10], const struct agx_apple9_launch_parameters *params)
 }
 
 bool
-agx_apple9_launch_build(uint8_t *out, size_t capacity,
-                        enum agx_apple9_launch_stage stage,
-                        const struct agx_apple9_launch_parameters *params)
+agx_apple9_launch_build_len(uint8_t *out, size_t capacity,
+                            enum agx_apple9_launch_stage stage,
+                            const struct agx_apple9_launch_parameters *params,
+                            size_t *length_out)
 {
    if (!out || !params || (unsigned)stage > AGX_APPLE9_LAUNCH_MESH)
       return false;
    bool compute = stage == AGX_APPLE9_LAUNCH_COMPUTE;
    bool mesh =
       stage == AGX_APPLE9_LAUNCH_TASK || stage == AGX_APPLE9_LAUNCH_MESH;
+   bool compact_graphics = !compute && !mesh && params->g17g;
+   bool compact = compact_graphics || (compute && agx_apple9_compact_compute(params));
+   const bool direct_graphics = !compute && !mesh && params->g17g_graphics;
+   const bool absolute_target = compact || direct_graphics;
+   const bool literal_roots = compute || direct_graphics;
    size_t size = compute ? AGX_APPLE9_COMPUTE_LAUNCH_SIZE
                          : AGX_APPLE9_GRAPHICS_LAUNCH_SIZE;
    if (capacity < size || params->publication_count > 1022 ||
@@ -138,6 +183,9 @@ agx_apple9_launch_build(uint8_t *out, size_t capacity,
         (!(compute || mesh) || !agx_apple9_launch_threadgroup_memory_supported(
                         params->threadgroup_memory_bytes))) ||
        (compute && !agx_apple9_launch_call_offset(stage, params->resource_count)) ||
+       (compact_graphics && !direct_graphics &&
+        (params->preamble_address || params->frame_extent_a || params->frame_extent_b ||
+         params->publication_count > (stage == AGX_APPLE9_LAUNCH_VERTEX ? 4 : 0))) ||
        (stage == AGX_APPLE9_LAUNCH_FRAGMENT &&
         (params->tile_bytes > 128 ||
          (params->samples != 1 && params->samples != 2 &&
@@ -158,11 +206,9 @@ agx_apple9_launch_build(uint8_t *out, size_t capacity,
                     : mesh ? AGX_APPLE9_MESH_ARGUMENT_WORDS
                            : AGX_APPLE9_GRAPHICS_ROOT_WORDS;
    unsigned roots = words / 2;
-   if (compute) {
-      /* The root words are known when the launch is emitted: materialize
-       * them instead of loading them from the per-dispatch resource record,
-       * which would put a dependent memory round trip in front of every
-       * dispatch. */
+   if (literal_roots) {
+      /* The root addresses are known when the launch is emitted: materialize
+       * them as literals instead of loading them from memory. */
       if (!params->root_words)
          return false;
       for (unsigned i = 0; i < words; ++i) {
@@ -181,17 +227,57 @@ agx_apple9_launch_build(uint8_t *out, size_t capacity,
    }
    encode_allocation(program + at, stage, params);
    at += 8;
-   if (!encode_target(program + at, stage, params->shader_base, params->entry_offset))
+   if (!encode_target(program + at, stage, params->shader_base,
+                      params->entry_offset, absolute_target))
       return false;
    at += 10;
-   encode_frame(program + at, params);
-   at += 10;
+   if (direct_graphics) {
+      /* G17G graphics frame (control word 0x0d): bits 5-15 hold the stage's
+       * 32-bit publication count, bytes 6-7 hold extent_a in 32-bit words,
+       * and bytes 8-9 hold extent_b in 16-byte units. */
+      write16(program + at, 0x0007 | (params->publication_count << 5));
+      write16(program + at + 2, 0x0d00);
+      write16(program + at + 6,
+              MIN2(DIV_ROUND_UP(params->frame_extent_a, 4), 0xffff));
+      write16(program + at + 8,
+              MIN2(DIV_ROUND_UP(params->frame_extent_b, 16), 0xffff));
+      at += 10;
+   } else if (!compact) {
+      encode_frame(program + at, params);
+      at += 10;
+   } else if (compute && (params->publication_count ||
+                          params->frame_extent_a || params->frame_extent_b)) {
+      /* G17G compact compute frame (control word 0x0d): bits 7-15 hold
+       * publication pairs; extent_a is per-thread scratch in 32-bit words,
+       * extent_b in 16-byte units. */
+      write16(program + at,
+              0x0007 | (((params->publication_count + 1) / 2) << 7));
+      write16(program + at + 2, 0x0d00);
+      write16(program + at + 6,
+              MIN2(DIV_ROUND_UP(params->frame_extent_a, 4), 0xffff));
+      write16(program + at + 8,
+              MIN2(DIV_ROUND_UP(params->frame_extent_b, 16), 0xffff));
+      at += 10;
+   } else if (compact_graphics && stage == AGX_APPLE9_LAUNCH_FRAGMENT) {
+      /* Empty G17G fragment programs use the native fragment frame. */
+      write16(program + at, 0x0147);
+      write16(program + at + 2, 0x0d00);
+      at += 10;
+   }
    /* Only loaded roots are pending on slot 2. */
    for (unsigned i = 0; i < words; ++i) {
       if (!agx_apple9_encode_argument_word(program + at, i, pending + i,
-                                           i == 0 && !compute))
+                                           i == 0 && !literal_roots))
          return false;
       at += 4;
+   }
+   if (direct_graphics && stage == AGX_APPLE9_LAUNCH_FRAGMENT) {
+      /* Release per-pixel tile tokens the fragment program does not release
+       * itself: token 4 always, token 3 (depth/stencil) unless the program
+       * releases it after coverage/depth emit. */
+      write16(program + at, 0x1017 | (params->fragment_releases_zs ? 0 : 0x8));
+      program[at + 3] = 0x04;
+      at += 6;
    }
    if (params->preamble_address) {
       /* Keep compiled setup in the persistent shader BO. Recopying a long
@@ -215,7 +301,17 @@ agx_apple9_launch_build(uint8_t *out, size_t capacity,
    at += 4;
    if (at > size)
       return false;
+   if (length_out)
+      *length_out = at;
    memcpy(out, program, at);
    memset(out + at, 0, capacity - at);
    return true;
+}
+
+bool
+agx_apple9_launch_build(uint8_t *out, size_t capacity,
+                        enum agx_apple9_launch_stage stage,
+                        const struct agx_apple9_launch_parameters *params)
+{
+   return agx_apple9_launch_build_len(out, capacity, stage, params, NULL);
 }

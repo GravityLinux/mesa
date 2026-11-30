@@ -339,3 +339,63 @@ TEST(Apple9Miptree, SparseCompressedAnd64BitOffsets)
    EXPECT_EQ(ail_get_twiddled_block_B(&deep, 0, 0, 0, 1024),
              UINT64_C(0x100000000));
 }
+
+TEST(Apple10Miptree, WideMetadata128bpp)
+{
+   /* 128-bpp compressed images use 16 B/tile metadata on G17G vs 8 B/tile on
+    * Apple9, and qualify down to a single 16x8 half-tile. */
+   ail_layout a9 = {};
+   a9.width_px = 64;
+   a9.height_px = 64;
+   a9.depth_px = 1;
+   a9.sample_count_sa = 1;
+   a9.levels = 4;
+   a9.tiling = AIL_TILING_GPU;
+   a9.compressed = true;
+   a9.format = PIPE_FORMAT_R32G32B32A32_FLOAT;
+   ail_make_miptree(&a9);
+
+   ail_layout a10 = a9;
+   a10.wide_metadata_128bpp = true;
+   ail_make_miptree(&a10);
+
+   EXPECT_EQ(ail_metadata_B_per_tile(&a9), 8u);
+   EXPECT_EQ(ail_metadata_B_per_tile(&a10), 16u);
+   /* Level 0 (64x64 = 4x4 tiles): 16*8=128B on Apple9 vs 16*16=256B on Apple10.
+    * Level 3 (8x8): uncompressed on Apple9, allocated on Apple10 (height>=8). */
+   EXPECT_EQ(a9.level_offsets_compressed_B[1], 128u);
+   EXPECT_EQ(a10.level_offsets_compressed_B[1], 256u);
+   EXPECT_FALSE(ail_is_level_allocated_compressed(&a9, 3));
+   EXPECT_TRUE(ail_is_level_allocated_compressed(&a10, 3));
+   EXPECT_EQ(a9.compression_layer_stride_B, 384u);
+   EXPECT_EQ(a10.compression_layer_stride_B, 640u);
+
+   /* 16x8 128-bpp level is logically compressed on Apple10 (one 16x8 half-tile)
+    * but not on Apple9 (needs full 16x16 tile). */
+   ail_layout half = {};
+   half.width_px = 16;
+   half.height_px = 8;
+   half.depth_px = 1;
+   half.sample_count_sa = 1;
+   half.levels = 1;
+   half.tiling = AIL_TILING_GPU;
+   half.compressed = true;
+   half.format = PIPE_FORMAT_R32G32B32A32_FLOAT;
+   EXPECT_FALSE(ail_is_level_logically_compressed(&half, 0));
+   half.wide_metadata_128bpp = true;
+   EXPECT_TRUE(ail_is_level_allocated_compressed(&half, 0));
+   EXPECT_TRUE(ail_is_level_logically_compressed(&half, 0));
+
+   /* 32-bpp formats stay at 8 B/tile even with wide_metadata_128bpp set. */
+   ail_layout rgba8 = {};
+   rgba8.width_px = 64;
+   rgba8.height_px = 64;
+   rgba8.depth_px = 1;
+   rgba8.sample_count_sa = 1;
+   rgba8.levels = 1;
+   rgba8.tiling = AIL_TILING_GPU;
+   rgba8.compressed = true;
+   rgba8.wide_metadata_128bpp = true;
+   rgba8.format = PIPE_FORMAT_R8G8B8A8_UNORM;
+   EXPECT_EQ(ail_metadata_B_per_tile(&rgba8), 8u);
+}

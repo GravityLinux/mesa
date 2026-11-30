@@ -9,7 +9,8 @@
  * compilation, state emission, command stream construction). Rendered
  * results are meaningless.
  *
- * Reports an Apple M4 (G16G / T8132) GPU by default.
+ * Reports an Apple M4 (G16G / T8132) GPU by default. Set GRAVITY_NOOP_GPU
+ * (or ASAHI_NOOP_GPU) to "g17g" to report an Apple M5 (G17G / T8142) GPU.
  */
 
 #include <stdlib.h>
@@ -133,5 +134,21 @@ drm_shim_driver_init(void)
    shim_device.driver_ioctls = driver_ioctls;
    shim_device.driver_ioctl_count = ARRAY_SIZE(driver_ioctls);
 
-   drm_shim_platform_device_setup("asahi", "/soc/agx", "apple,gpu-g16g");
+   const char *compatible = "apple,gpu-g16g";
+   const char *gpu = getenv("GRAVITY_NOOP_GPU");
+   if (!gpu)
+      gpu = getenv("ASAHI_NOOP_GPU");
+   if (gpu && !strcmp(gpu, "g17g")) {
+      /* T8142 (M5): the fixed 1-TiB USC aperture in a 42-bit UAT, as G16. */
+      params.gpu_generation = 17;
+      params.gpu_variant = 'G';
+      params.chip_id = 0x8142;
+      params.num_cores_per_cluster = 10;
+      params.core_masks[0] = 0x3ff;
+      params.vm_end = (1ull << 42) - 0x4000;
+      params.vm_kernel_min_size = 0x10000000;
+      compatible = "apple,gpu-g17g";
+   }
+
+   drm_shim_platform_device_setup("asahi", "/soc/agx", compatible);
 }

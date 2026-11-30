@@ -257,7 +257,8 @@ hk_physical_device_compiler_flags(const struct hk_physical_device *pdev)
                     ((uint64_t)agx_has_soft_fault((struct agx_device *)&pdev->dev) << 62) |
                     ((uint64_t)pdev->apple9_d3d_mip_rounding << 61) |
                     ((uint64_t)(hk_apple9_native_mesh_enabled() &&
-                                agx_has_native_mesh(&pdev->dev)) << 57);
+                                agx_has_native_mesh(&pdev->dev)) << 57) |
+                    ((uint64_t)agx_is_apple10(&pdev->dev) << 56);
    uint64_t native_obj_hash = 0;
    if (hk_apple9_native_object_available(pdev)) {
       struct mesa_blake3 ctx;
@@ -446,15 +447,50 @@ hk_preprocess_nir_internal(struct vk_physical_device *vk_pdev, nir_shader *nir)
    agx_preprocess_nir(nir);
 }
 
+static bool
+lower_quad_local_index(nir_builder *b, nir_intrinsic_instr *intr,
+                       UNUSED void *data)
+{
+   if (intr->intrinsic != nir_intrinsic_load_local_invocation_index)
+      return false;
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def *id = nir_load_local_invocation_id(b);
+   nir_def *size = nir_load_workgroup_size(b);
+   nir_def *size_x = nir_channel(b, size, 0);
+   nir_def *index = nir_imul(b, nir_channel(b, id, 2),
+                             nir_imul(b, size_x, nir_channel(b, size, 1)));
+   index = nir_iadd(b, index, nir_imul(b, nir_channel(b, id, 1), size_x));
+   index = nir_iadd(b, index, nir_channel(b, id, 0));
+   nir_def_replace(&intr->def, nir_u2uN(b, index, intr->def.bit_size));
+   return true;
+}
+
 static void
 hk_preprocess_nir(struct vk_physical_device *vk_pdev, nir_shader *nir,
                   UNUSED const struct vk_pipeline_robustness_state *rs)
 {
    hk_preprocess_nir_early(vk_pdev, nir);
+   const struct hk_physical_device *pdev =
+      container_of(vk_pdev, struct hk_physical_device, vk);
+   const bool compute = nir->info.stage == MESA_SHADER_COMPUTE;
+   const bool g17g_dispatch_base = compute && agx_is_apple10(&pdev->dev);
+   /* G17G converts the base workgroup to a base invocation when recording
+    * the dispatch. Both offsets are lowered explicitly from the root table. */
+   if (g17g_dispatch_base)
+      NIR_PASS(_, nir, hk_nir_lower_dispatch_base);
    /* Only compute dispatches have a base workgroup. */
    nir_lower_compute_system_values_options csv_options = {
-      .has_base_workgroup_id = nir->info.stage == MESA_SHADER_COMPUTE,
+      .has_base_workgroup_id = compute && !g17g_dispatch_base,
+      /* G17G derivatives difference lanes l^1 and l^2 of linear groups of
+       * four; shuffle_local_ids_for_quad_derivatives lays each 2x2 quad out
+       * as one such group. LocalInvocationIndex is rebuilt from the shuffled
+       * IDs first (lower_quad_local_index). */
+      .shuffle_local_ids_for_quad_derivatives = g17g_dispatch_base,
    };
+   if (g17g_dispatch_base &&
+       nir->info.derivative_group == DERIVATIVE_GROUP_QUADS)
+      NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_quad_local_index,
+               nir_metadata_control_flow, NULL);
    NIR_PASS(_, nir, nir_lower_compute_system_values, &csv_options);
 }
 
@@ -843,7 +879,7 @@ hk_deserialize_shader(struct hk_device *dev, struct blob_reader *blob,
 }
 
 /* Version the container independently of the hardware programs it owns. */
-#define HK_SHADER_CONTAINER_VERSION 0x484b001eu
+#define HK_SHADER_CONTAINER_VERSION 0x484b001fu
 
 static VkResult
 hk_deserialize_api_shader_inner(struct vk_device *vk_dev, struct blob_reader *blob,

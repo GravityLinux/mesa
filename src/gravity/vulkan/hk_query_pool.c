@@ -36,7 +36,7 @@ struct hk_query_report {
 static inline bool
 hk_has_available(const struct hk_query_pool *pool)
 {
-   return pool->vk.query_type != VK_QUERY_TYPE_TIMESTAMP;
+   return pool->has_available;
 }
 
 static uint32_t
@@ -286,7 +286,14 @@ hk_occlusion_prepare_draw(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
             struct agx_ptr slots = hk_pool_alloc(cmd, size, 64);
             if (!slots.cpu)
                return cs;
-            memset(slots.cpu, 0, size);
+            if (agx_is_apple10(&hk_cmd_buffer_device(cmd)->dev)) {
+               /* Visibility adds to the destination. Clear the slots at
+                * execution so resubmitting the buffer starts at zero. */
+               libagx_fill(cmd, agx_1d(size / sizeof(uint32_t)),
+                           AGX_BARRIER_ALL | AGX_PREGFX, slots.gpu, 0);
+            } else {
+               memset(slots.cpu, 0, size);
+            }
             cs->occlusion_base = slots.gpu;
          }
 
@@ -374,6 +381,8 @@ hk_CreateQueryPool(VkDevice device, const VkQueryPoolCreateInfo *pCreateInfo,
       vk_query_pool_create(&dev->vk, pCreateInfo, pAllocator, sizeof(*pool));
    if (!pool)
       return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+
+   pool->has_available = !timestamp || agx_is_apple10(&dev->dev);
 
    /* We place the availability first and then data. Occlusion queries are
     * accumulated into pool->bo by compute (ISP writes cs->occlusion_base), so
@@ -501,6 +510,20 @@ hk_CmdWriteTimestamp2(VkCommandBuffer commandBuffer,
 
    uint64_t report_addr = hk_query_report_addr(pool, query);
    bool after_gfx = cmd->current_cs.gfx != NULL;
+   const bool g17g = agx_is_apple10(&hk_cmd_buffer_device(cmd)->dev);
+
+   /* A G17G render has one firmware end stamp, written asynchronously as the
+    * render completes; later work in the same submission is not ordered after
+    * that write. Split the render into a new control stream for additional
+    * timestamps rather than copying an earlier stamp in post-graphics compute.
+    */
+   if (g17g && after_gfx && cmd->current_cs.gfx->timestamp.end.addr) {
+      perf_debug(cmd, "Splitting render for timestamp");
+      hk_cs_end_hint(cmd, HK_CS_END_RENDER_SPLIT);
+      hk_cmd_buffer_end_graphics(cmd);
+      if (!hk_cmd_buffer_get_cs(cmd, false /* compute */))
+         return;
+   }
 
    /* When writing timestamps for compute, we split the control stream at each
     * write. This ensures we never need to copy compute timestamps, which would
@@ -557,7 +580,7 @@ hk_CmdWriteTimestamp2(VkCommandBuffer commandBuffer,
       return;
 
    if (cs->timestamp.end.addr) {
-      assert(after_gfx && "compute is handled above");
+      assert(after_gfx && !g17g && "handled above");
 
       libagx_copy_timestamp(cmd, agx_1d(1), AGX_BARRIER_ALL | AGX_POSTGFX,
                             report_addr, cs->timestamp.end.addr);
@@ -570,13 +593,21 @@ hk_CmdWriteTimestamp2(VkCommandBuffer commandBuffer,
    }
 
    if (!after_gfx) {
-      /* On Apple9 G16 firmware, a CDM control stream with zero compute
-       * launches (only a barrier + terminate) does not write timestamp_end
-       * unless an earlier launch already ran in the same submission. Emit a
-       * minimal 1-thread no-op launch when the stream has no prior dispatches.
+      /* On Apple9/10 firmware, a CDM control stream with zero compute launches
+       * (only a barrier + terminate) does not write timestamp_end unless an
+       * earlier launch already ran in the same submission. Emit a minimal
+       * 1-thread launch when the stream has no prior dispatches.
        */
-      if (cs->stats.cmds == 0)
-         hk_emit_timestamp_nop(cmd, ts_scope);
+      if (cs->stats.cmds == 0) {
+         if (g17g) {
+            unsigned saved_scope = cmd->sync_scope;
+            cmd->sync_scope = ts_scope;
+            libagx_compute_boundary(cmd, agx_1d(1), AGX_BARRIER_ALL, 0);
+            cmd->sync_scope = saved_scope;
+         } else {
+            hk_emit_timestamp_nop(cmd, ts_scope);
+         }
+      }
 
       /* Close the compute stream right after attaching its end timestamp so
        * subsequent dispatches start in a fresh stream instead of running
@@ -585,6 +616,13 @@ hk_CmdWriteTimestamp2(VkCommandBuffer commandBuffer,
       perf_debug(cmd, "Closing compute stream after timestamp");
       hk_cs_end_hint(cmd, HK_CS_END_QUERY);
       hk_cmd_buffer_end_compute(cmd);
+
+      if (g17g) {
+         /* Publish the separate availability word in a following stream once
+          * firmware has written the timestamp. */
+         hk_queue_write(cmd, hk_query_available_addr(pool, query), 1, false,
+                        true);
+      }
 
       /* Order later work in the same stage scope after this timestamp stream
        * so paired timestamps around a dispatch serialize cleanly.
@@ -596,6 +634,8 @@ hk_CmdWriteTimestamp2(VkCommandBuffer commandBuffer,
          hk_cmd_sync_barrier(cmd, VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT,
                              VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT, 0, 0);
       }
+   } else if (g17g) {
+      hk_queue_write(cmd, hk_query_available_addr(pool, query), 1, true, true);
    }
 
    /* From the Vulkan spec:

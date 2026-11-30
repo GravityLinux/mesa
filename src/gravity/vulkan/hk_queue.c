@@ -262,6 +262,7 @@ asahi_fill_cdm_command(struct hk_device *dev, struct hk_cs *cs,
    size_t len = cs->stream_linked ? cs->root_size : (cs->current - cs->start);
 
    *cmd = (struct drm_asahi_cmd_compute){
+      .flags = cs->uses_neural ? DRM_ASAHI_COMPUTE_NEURAL : 0,
       .cdm_ctrl_stream_base = cs->addr,
       .cdm_ctrl_stream_end = cs->addr + len,
 
@@ -296,8 +297,11 @@ hk_fill_vdm_command(struct hk_device *dev, struct hk_cs *cs,
    static_assert(sizeof(c->zls_ctrl) == sizeof(cs->cr.zls_control));
    memcpy(&c->zls_ctrl, &cs->cr.zls_control, sizeof(cs->cr.zls_control));
 
-   c->isp_zls_pixels =
-      agx_pack_cr_isp_zls_pixels(cs->cr.zls_width, cs->cr.zls_height);
+   c->isp_zls_pixels = agx_is_apple10(&dev->dev)
+                          ? agx_pack_cr_isp_zls_pixels_g17g(cs->cr.zls_width,
+                                                            cs->cr.zls_height)
+                          : agx_pack_cr_isp_zls_pixels(cs->cr.zls_width,
+                                                       cs->cr.zls_height);
 
    c->depth.base = cs->cr.depth.buffer;
    c->depth.stride = cs->cr.depth.stride;
@@ -345,8 +349,13 @@ hk_fill_vdm_command(struct hk_device *dev, struct hk_cs *cs,
    c->eot.usc = cs->cr.eot.main.usc;
    c->partial_bg.usc = cs->cr.bg.partial.usc;
    c->partial_eot.usc = cs->cr.eot.partial.usc;
-   c->bg.rsrc_spec = c->eot.rsrc_spec = 0;
-   c->partial_bg.rsrc_spec = c->partial_eot.rsrc_spec = 0;
+   const bool g17g_color = agx_is_apple10(&dev->dev) && c->sample_size_B != 0;
+   c->bg.rsrc_spec = c->partial_bg.rsrc_spec = g17g_color ? 0x40 : 0;
+   c->eot.rsrc_spec = c->partial_eot.rsrc_spec = 0;
+
+   if (cs->fragment_stores &&
+       (dev->dev.params.features & DRM_ASAHI_FEATURE_FRAGMENT_STORES))
+      c->flags |= DRM_ASAHI_RENDER_FRAGMENT_STORES;
 
    c->isp_scissor_base = cs->uploaded_scissor;
    /* An empty upload may point one past the command pool allocation. There is
@@ -2269,6 +2278,12 @@ queue_submit(struct hk_device *dev, struct hk_queue *queue,
                          sizeof(barrier));
                }
             }
+            if (cs->uses_neural) {
+               struct drm_asahi_cmd_compute *prev_cdm =
+                  (struct drm_asahi_cmd_compute *)((char *)payload.data +
+                                                   cmerge.cdm_off);
+               prev_cdm->flags |= DRM_ASAHI_COMPUTE_NEURAL;
+            }
             cmerge.merged = true;
             hk_rebase_merged_engine_sync(&sync, streams, nr_cmdbuf_streams,
                                          HK_SYNC_CDM, nr_cdm);
@@ -2355,6 +2370,9 @@ queue_submit(struct hk_device *dev, struct hk_queue *queue,
                if (vmerge.dbias_is_int == U_TRISTATE_YES)
                   prev_cmd->flags |= DRM_ASAHI_RENDER_DBIAS_IS_INT;
             }
+            if (cs->fragment_stores &&
+                (dev->dev.params.features & DRM_ASAHI_FEATURE_FRAGMENT_STORES))
+               prev_cmd->flags |= DRM_ASAHI_RENDER_FRAGMENT_STORES;
             vmerge.att_may_sample |= cs->inter_att_may_sample;
             vmerge.att_written |= cs->inter_att_written;
             vmerge.att_sampleable_layout |= cs->inter_att_sampleable_layout;

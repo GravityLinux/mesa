@@ -187,17 +187,6 @@ agx_direct_draw_overreads_indices(struct agx_draw d)
    return range_B > d.index_buffer_range_B;
 }
 
-enum agx_chip {
-   AGX_CHIP_G13G,
-   AGX_CHIP_G13X,
-   AGX_CHIP_G14G,
-   AGX_CHIP_G14X,
-   AGX_CHIP_G16G,
-   AGX_CHIP_G17P,
-   /* Append to retain existing chip values in precompiled inputs. */
-   AGX_CHIP_G16C,
-};
-
 static inline GLOBAL uint32_t *
 agx_cdm_barrier(GLOBAL uint32_t *out, enum agx_chip chip)
 {

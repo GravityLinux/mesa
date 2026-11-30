@@ -279,6 +279,18 @@ agx_bo_map(struct agx_bo *bo)
 }
 
 static inline bool
+agx_chip_is_apple10(enum agx_chip chip)
+{
+   return chip == AGX_CHIP_G17G;
+}
+
+static inline bool
+agx_is_apple10(const struct agx_device *dev)
+{
+   return dev && agx_chip_is_apple10(dev->chip);
+}
+
+static inline bool
 agx_has_soft_fault(struct agx_device *dev)
 {
    return (dev->params.features & DRM_ASAHI_FEATURE_SOFT_FAULTS) &&

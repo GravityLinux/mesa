@@ -17,6 +17,18 @@
 #include "util/u_math.h"
 #endif
 
+enum agx_chip {
+   AGX_CHIP_G13G,
+   AGX_CHIP_G13X,
+   AGX_CHIP_G14G,
+   AGX_CHIP_G14X,
+   AGX_CHIP_G16G,
+   AGX_CHIP_G17P,
+   /* Append to retain existing chip values in precompiled inputs. */
+   AGX_CHIP_G16C,
+   AGX_CHIP_G17G,
+};
+
 enum agx_channel {
    AGX_CHANNEL_R = 0,
    AGX_CHANNEL_G = 1,
@@ -409,6 +421,14 @@ agx_pack_cr_isp_zls_pixels(uint32_t x, uint32_t y)
    assert(x >= 1 && x <= (1u << 15));
    assert(y >= 1 && y <= (1u << 15));
    return ((x - 1u) & 0x7fffu) | (((y - 1u) & 0x7fffu) << 15);
+}
+
+static inline uint32_t
+agx_pack_cr_isp_zls_pixels_g17g(uint32_t x, uint32_t y)
+{
+   assert(x >= 1 && x <= (1u << 16));
+   assert(y >= 1 && y <= (1u << 16));
+   return ((x - 1u) & 0xffffu) | (((y - 1u) & 0xffffu) << 16);
 }
 
 static inline uint32_t

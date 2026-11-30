@@ -288,6 +288,10 @@ struct hk_shader_info {
    struct agx_apple9_mesh_body_info apple9_native;
 
    uint8_t apple9_render_targets;
+   /* Vertex stage writes gl_Layer (VARYING_BIT_LAYER); routed to G17G PPP. */
+   bool apple9_writes_layer;
+   /* Compute kernel uses the Apple10 neural accelerator (MMA16). */
+   bool uses_neural;
    /* Fragment shaders: stippled lines rasterize with the first vertex
     * provoking whatever the API mode, which no other input observes. */
    bool apple9_line_stipple_first;
@@ -788,12 +792,14 @@ bool hk_lower_uvs_index(nir_shader *s, mesa_shader_stage sw_stage,
 
 bool hk_nir_lower_cooperative_matrix(nir_shader *nir);
 
+bool hk_nir_lower_dispatch_base(nir_shader *nir);
+
 bool
 hk_nir_lower_descriptors(nir_shader *nir,
                          const struct vk_pipeline_robustness_state *rs,
                          uint32_t set_layout_count,
                          struct vk_descriptor_set_layout *const *set_layouts,
-                         bool root_uniform);
+                         bool root_uniform, bool native_workgroup_counts);
 
 VkResult hk_apple9_compile_compute(struct hk_device *dev,
                                    struct vk_shader_compile_info *info,

@@ -40,6 +40,7 @@
 
 static void
 hk_get_device_extensions(const struct hk_instance *instance,
+                         const struct agx_device *dev,
                          struct vk_device_extension_table *ext)
 {
    *ext = (struct vk_device_extension_table){
@@ -229,8 +230,9 @@ hk_get_device_extensions(const struct hk_instance *instance,
        * bit 125; fallback resolves use vk_meta blits which also honor the flag. */
       .KHR_maintenance10 = true,
 
-      /* Apple9 native / emulated feature extensions */
-      .EXT_mesh_shader = true,
+      /* Apple9 native / emulated feature extensions (mesh disabled on G17G
+       * until Apple10 mesh support is wired). */
+      .EXT_mesh_shader = !agx_is_apple10(dev),
       .EXT_fragment_shader_interlock = true,
       .KHR_fragment_shader_barycentric = true,
       .EXT_conditional_rendering = true,
@@ -257,6 +259,7 @@ hk_get_device_extensions(const struct hk_instance *instance,
 
 static void
 hk_get_device_features(const struct hk_instance *instance,
+                       const struct agx_device *dev,
                        struct vk_features *features)
 {
    /* Instance options have no device identity. Re-evaluate this feature
@@ -429,7 +432,7 @@ hk_get_device_features(const struct hk_instance *instance,
 
       /* VK_KHR_compute_shader_derivatives */
       .computeDerivativeGroupLinear = true,
-      .computeDerivativeGroupQuads = false,
+      .computeDerivativeGroupQuads = agx_is_apple10(dev),
 
       /* VK_KHR_cooperative_matrix */
       .cooperativeMatrix = true,
@@ -682,11 +685,11 @@ hk_get_device_features(const struct hk_instance *instance,
       /* VK_EXT_mesh_shader: task and mesh workgroups run as compute kernels
        * (or native launches where qualified), then a draw of their output
        * records. Multiview repeats both per view with the view index in the
-       * root table. */
-      .meshShader = true,
-      .taskShader = true,
-      .multiviewMeshShader = true,
-      .meshShaderQueries = true,
+       * root table. Disabled on G17G until Apple10 mesh support is wired. */
+      .meshShader = !agx_is_apple10(dev),
+      .taskShader = !agx_is_apple10(dev),
+      .multiviewMeshShader = !agx_is_apple10(dev),
+      .meshShaderQueries = !agx_is_apple10(dev),
 
       /* VK_EXT_multi_draw */
       .multiDraw = true,
@@ -1525,10 +1528,10 @@ hk_create_drm_physical_device(struct vk_instance *_instance,
       &dispatch_table, &wsi_physical_device_entrypoints, false);
 
    struct vk_device_extension_table supported_extensions;
-   hk_get_device_extensions(instance, &supported_extensions);
+   hk_get_device_extensions(instance, &pdev->dev, &supported_extensions);
 
    struct vk_features supported_features;
-   hk_get_device_features(instance, &supported_features);
+   hk_get_device_features(instance, &pdev->dev, &supported_features);
 
    struct vk_properties properties;
    hk_get_device_properties(&pdev->dev, instance, render_dev, &properties);
@@ -1916,13 +1919,75 @@ static const VkCooperativeMatrixPropertiesKHR hk_apple9_coop_matrix_props[] = {
    },
 };
 
+/* Apple10 (G17G) neural accelerator MMA16 16x16x16 forms: fp16/bf16 (and mixed)
+ * into fp32/fp16/bf16, plus 8-bit integer inputs into a wrapping 32-bit
+ * accumulator. */
+static const struct {
+   VkComponentTypeKHR a, b, c, result;
+} hk_apple10_coop_matrix_types[] = {
+   {VK_COMPONENT_TYPE_FLOAT16_KHR, VK_COMPONENT_TYPE_FLOAT16_KHR,
+    VK_COMPONENT_TYPE_FLOAT32_KHR, VK_COMPONENT_TYPE_FLOAT32_KHR},
+   {VK_COMPONENT_TYPE_FLOAT16_KHR, VK_COMPONENT_TYPE_FLOAT16_KHR,
+    VK_COMPONENT_TYPE_FLOAT16_KHR, VK_COMPONENT_TYPE_FLOAT16_KHR},
+   {VK_COMPONENT_TYPE_FLOAT16_KHR, VK_COMPONENT_TYPE_FLOAT16_KHR,
+    VK_COMPONENT_TYPE_FLOAT32_KHR, VK_COMPONENT_TYPE_FLOAT16_KHR},
+   {VK_COMPONENT_TYPE_FLOAT16_KHR, VK_COMPONENT_TYPE_FLOAT16_KHR,
+    VK_COMPONENT_TYPE_FLOAT16_KHR, VK_COMPONENT_TYPE_FLOAT32_KHR},
+   {VK_COMPONENT_TYPE_BFLOAT16_KHR, VK_COMPONENT_TYPE_BFLOAT16_KHR,
+    VK_COMPONENT_TYPE_FLOAT32_KHR, VK_COMPONENT_TYPE_FLOAT32_KHR},
+   {VK_COMPONENT_TYPE_BFLOAT16_KHR, VK_COMPONENT_TYPE_BFLOAT16_KHR,
+    VK_COMPONENT_TYPE_BFLOAT16_KHR, VK_COMPONENT_TYPE_BFLOAT16_KHR},
+   {VK_COMPONENT_TYPE_BFLOAT16_KHR, VK_COMPONENT_TYPE_BFLOAT16_KHR,
+    VK_COMPONENT_TYPE_FLOAT32_KHR, VK_COMPONENT_TYPE_BFLOAT16_KHR},
+   {VK_COMPONENT_TYPE_BFLOAT16_KHR, VK_COMPONENT_TYPE_BFLOAT16_KHR,
+    VK_COMPONENT_TYPE_BFLOAT16_KHR, VK_COMPONENT_TYPE_FLOAT32_KHR},
+   {VK_COMPONENT_TYPE_FLOAT16_KHR, VK_COMPONENT_TYPE_BFLOAT16_KHR,
+    VK_COMPONENT_TYPE_FLOAT32_KHR, VK_COMPONENT_TYPE_FLOAT32_KHR},
+   {VK_COMPONENT_TYPE_BFLOAT16_KHR, VK_COMPONENT_TYPE_FLOAT16_KHR,
+    VK_COMPONENT_TYPE_FLOAT32_KHR, VK_COMPONENT_TYPE_FLOAT32_KHR},
+   {VK_COMPONENT_TYPE_SINT8_KHR, VK_COMPONENT_TYPE_SINT8_KHR,
+    VK_COMPONENT_TYPE_SINT32_KHR, VK_COMPONENT_TYPE_SINT32_KHR},
+   {VK_COMPONENT_TYPE_SINT8_KHR, VK_COMPONENT_TYPE_SINT8_KHR,
+    VK_COMPONENT_TYPE_UINT32_KHR, VK_COMPONENT_TYPE_UINT32_KHR},
+   {VK_COMPONENT_TYPE_SINT8_KHR, VK_COMPONENT_TYPE_UINT8_KHR,
+    VK_COMPONENT_TYPE_SINT32_KHR, VK_COMPONENT_TYPE_SINT32_KHR},
+   {VK_COMPONENT_TYPE_SINT8_KHR, VK_COMPONENT_TYPE_UINT8_KHR,
+    VK_COMPONENT_TYPE_UINT32_KHR, VK_COMPONENT_TYPE_UINT32_KHR},
+   {VK_COMPONENT_TYPE_UINT8_KHR, VK_COMPONENT_TYPE_SINT8_KHR,
+    VK_COMPONENT_TYPE_SINT32_KHR, VK_COMPONENT_TYPE_SINT32_KHR},
+   {VK_COMPONENT_TYPE_UINT8_KHR, VK_COMPONENT_TYPE_SINT8_KHR,
+    VK_COMPONENT_TYPE_UINT32_KHR, VK_COMPONENT_TYPE_UINT32_KHR},
+   {VK_COMPONENT_TYPE_UINT8_KHR, VK_COMPONENT_TYPE_UINT8_KHR,
+    VK_COMPONENT_TYPE_SINT32_KHR, VK_COMPONENT_TYPE_SINT32_KHR},
+   {VK_COMPONENT_TYPE_UINT8_KHR, VK_COMPONENT_TYPE_UINT8_KHR,
+    VK_COMPONENT_TYPE_UINT32_KHR, VK_COMPONENT_TYPE_UINT32_KHR},
+};
+
 VKAPI_ATTR VkResult VKAPI_CALL
 hk_GetPhysicalDeviceCooperativeMatrixPropertiesKHR(
    VkPhysicalDevice physicalDevice, uint32_t *pPropertyCount,
    VkCooperativeMatrixPropertiesKHR *pProperties)
 {
+   VK_FROM_HANDLE(hk_physical_device, pdev, physicalDevice);
    VK_OUTARRAY_MAKE_TYPED(VkCooperativeMatrixPropertiesKHR, out, pProperties,
                           pPropertyCount);
+
+   if (agx_is_apple10(&pdev->dev)) {
+      for (unsigned i = 0; i < ARRAY_SIZE(hk_apple10_coop_matrix_types); ++i) {
+         vk_outarray_append_typed(VkCooperativeMatrixPropertiesKHR, &out, p) {
+            p->MSize = 16;
+            p->NSize = 16;
+            p->KSize = 16;
+            p->AType = hk_apple10_coop_matrix_types[i].a;
+            p->BType = hk_apple10_coop_matrix_types[i].b;
+            p->CType = hk_apple10_coop_matrix_types[i].c;
+            p->ResultType = hk_apple10_coop_matrix_types[i].result;
+            p->saturatingAccumulation = VK_FALSE;
+            p->scope = VK_SCOPE_SUBGROUP_KHR;
+         }
+      }
+      return vk_outarray_status(&out);
+   }
 
    for (unsigned i = 0; i < ARRAY_SIZE(hk_apple9_coop_matrix_props); ++i) {
       vk_outarray_append_typed(VkCooperativeMatrixPropertiesKHR, &out, p) {

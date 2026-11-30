@@ -129,7 +129,8 @@ hk_clear_image(struct hk_cmd_buffer *cmd, struct hk_image *image,
          assert((layout->layer_stride_B % 16) == 0 && "aligned");
          uint32_t layer_stride_uint4 = layout->layer_stride_B / 16;
 
-         if (ail_is_level_logically_compressed(layout, level)) {
+         const bool compressed = ail_is_level_logically_compressed(layout, level);
+         if (compressed && !agx_is_apple10(&hk_cmd_buffer_device(cmd)->dev)) {
             assert((layout->compression_layer_stride_B % 16) == 0 && "aligned");
             uint32_t meta_layer_stride_tl =
                layout->compression_layer_stride_B / 8;
@@ -157,6 +158,29 @@ hk_clear_image(struct hk_cmd_buffer *cmd, struct hk_image *image,
             libagx_fill_uint4(cmd, agx_2d(DIV_ROUND_UP(size, 16), layer_count),
                               AGX_BARRIER_ALL, address, layer_stride_uint4,
                               c[0], c[1], c[2], c[3]);
+            if (compressed) {
+               /* A uniform body is already valid in raw tile order; publish
+                * uncompressed metadata across all tiles (8 or 16 B/tile). */
+               uint64_t start = layout->level_offsets_compressed_B[level];
+               uint64_t end =
+                  level + 1 < layout->levels &&
+                  ail_is_level_allocated_compressed(layout, level + 1)
+                     ? layout->level_offsets_compressed_B[level + 1]
+                     : layout->compression_layer_stride_B;
+               uint64_t mode = ail_tile_mode_uncompressed(layout->format);
+               uint64_t meta_addr =
+                  image->planes[plane].addr + layout->metadata_offset_B +
+                  ((uint64_t)base_array_layer *
+                   layout->compression_layer_stride_B) +
+                  start;
+               assert(end >= start && (end - start) % 16 == 0);
+               assert(meta_addr % 16 == 0 &&
+                      layout->compression_layer_stride_B % 16 == 0);
+               libagx_fill_uint4(cmd, agx_2d((end - start) / 16, layer_count),
+                                 AGX_BARRIER_ALL, meta_addr,
+                                 layout->compression_layer_stride_B / 16, mode,
+                                 mode >> 32, mode, mode >> 32);
+            }
          }
       }
    }

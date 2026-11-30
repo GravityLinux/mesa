@@ -27,6 +27,7 @@ struct lower_descriptors_ctx {
    const struct hk_descriptor_set_layout *set_layouts[HK_MAX_SETS];
 
    bool root_uniform;
+   bool native_workgroup_counts;
    bool clamp_desc_array_bounds;
    nir_address_format ubo_addr_format;
    nir_address_format ssbo_addr_format;
@@ -290,6 +291,26 @@ _lower_sysval_to_root_table(nir_builder *b, nir_intrinsic_instr *intrin,
 
 #define lower_sysval_to_root_table(b, intrin, member)                          \
    _lower_sysval_to_root_table(b, intrin, hk_root_descriptor_offset(member))
+
+static bool
+lower_dispatch_base(nir_builder *b, nir_intrinsic_instr *intr, UNUSED void *data)
+{
+   switch (intr->intrinsic) {
+   case nir_intrinsic_load_base_workgroup_id:
+      return lower_sysval_to_root_table(b, intr, cs.base_group);
+   case nir_intrinsic_load_base_global_invocation_id:
+      return lower_sysval_to_root_table(b, intr, cs.base_invocation);
+   default:
+      return false;
+   }
+}
+
+bool
+hk_nir_lower_dispatch_base(nir_shader *nir)
+{
+   return nir_shader_intrinsics_pass(nir, lower_dispatch_base,
+                                     nir_metadata_control_flow, NULL);
+}
 
 static bool
 lower_load_push_constant(nir_builder *b, nir_intrinsic_instr *load,
@@ -611,9 +632,12 @@ try_lower_intrin(nir_builder *b, nir_intrinsic_instr *intrin,
       return lower_image_intrin(b, intrin, ctx);
 
    case nir_intrinsic_load_num_workgroups: {
-      /* Task and mesh workgroup counts are lowered with their stages. */
+      /* Task and mesh workgroup counts are lowered with their stages.
+       * On Apple10 (G17G), compute reads num_workgroups natively from SR. */
       if (b->shader->info.stage == MESA_SHADER_TASK ||
-          b->shader->info.stage == MESA_SHADER_MESH)
+          b->shader->info.stage == MESA_SHADER_MESH ||
+          (ctx->native_workgroup_counts &&
+           b->shader->info.stage == MESA_SHADER_COMPUTE))
          return false;
 
       b->cursor = nir_instr_remove(&intrin->instr);
@@ -1030,10 +1054,11 @@ hk_nir_lower_descriptors(nir_shader *nir,
                          const struct vk_pipeline_robustness_state *rs,
                          uint32_t set_layout_count,
                          struct vk_descriptor_set_layout *const *set_layouts,
-                         bool root_uniform)
+                         bool root_uniform, bool native_workgroup_counts)
 {
    struct lower_descriptors_ctx ctx = {
       .root_uniform = root_uniform,
+      .native_workgroup_counts = native_workgroup_counts,
       .clamp_desc_array_bounds =
          rs->storage_buffers !=
             VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT ||

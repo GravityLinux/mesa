@@ -76,7 +76,6 @@ hk_pack_texel_buffer(struct hk_device *dev, enum pipe_format format,
                      uint8_t *apple9_texture, uint8_t *apple9_pbe,
                      uint32_t *apple9_store)
 {
-   (void)dev;
    const struct util_format_description *desc = util_format_description(format);
 
    uint8_t format_swizzle[4] = {
@@ -151,7 +150,7 @@ hk_pack_texel_buffer(struct hk_device *dev, enum pipe_format format,
       .srgb_2_channel = srgb && util_format_colormask(desc) == 0x3,
    };
 
-   bool packed = agx_apple9_pack_texture(apple9_texture, &tex_desc);
+   bool packed = agx_apple9_pack_texture(apple9_texture, dev->dev.chip, &tex_desc);
    assert(packed);
    (void)packed;
 
@@ -174,8 +173,9 @@ hk_pack_texel_buffer(struct hk_device *dev, enum pipe_format format,
             .tiling = AIL_TILING_LINEAR, .format = format,
             .linear_stride_B = AGX_TEXTURE_BUFFER_WIDTH * bs,
          };
-         ok = agx_apple9_pack_pbe(apple9_pbe, format, &layout, rw_base, 0,
-                                  0, 1, false, AGX_TEXTURE_DIMENSION_2D);
+         ok = agx_apple9_pack_pbe(apple9_pbe, dev->dev.chip, format, &layout,
+                                  rw_base, 0, 0, 1, false,
+                                  AGX_TEXTURE_DIMENSION_2D);
       }
       if (!ok)
          agx_apple9_set_null_pbe(apple9_pbe);

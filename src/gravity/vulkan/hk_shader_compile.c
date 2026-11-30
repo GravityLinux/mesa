@@ -379,11 +379,14 @@ hk_apple9_init_render_stage(struct hk_shader *s)
       .per_vertex_count = i->apple9_per_vertex_count,
       .writes_point_size = i->apple9_writes_point_size,
       .writes_layer_viewport = i->writes_layer_viewport,
+      .writes_layer = s->info.apple9_writes_layer,
       .clip_distance_count = i->apple9_clip_distance_count,
       .render_targets = s->info.apple9_render_targets,
       .image_mask = i->apple9_image_mask,
       .reads_tile = i->apple9_reads_tile,
       .uses_discard = i->apple9_uses_discard,
+      /* TODO(apple10): wire .releases_zs from i->apple9_releases_zs once the
+       * Apple10 compiler exposes it. */
       .writes_depth = i->depth_layout != FRAG_DEPTH_LAYOUT_UNCHANGED,
       .disable_tri_merging = i->disable_tri_merging,
       .pixel_interlock = i->apple9_pixel_interlock,
@@ -671,6 +674,11 @@ hk_apple9_finish_shader(struct hk_device *dev, struct hk_shader *shader,
    shader->code_size = shader->b.info.binary_size;
    shader->info.clip_distance_array_size = nir->info.clip_distance_array_size;
    shader->info.cull_distance_array_size = nir->info.cull_distance_array_size;
+   shader->info.apple9_writes_layer =
+      nir->info.stage == MESA_SHADER_VERTEX &&
+      !!(nir->info.outputs_written & VARYING_BIT_LAYER);
+   /* TODO(apple10): wire shader->info.uses_neural from the Apple10 compiler
+    * once neural accelerator lowering populates it. */
    VkResult result = hk_copy_shader_constant_data(dev, shader, nir);
    return result == VK_SUCCESS ? hk_upload_shader(dev, shader) : result;
 }

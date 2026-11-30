@@ -40,13 +40,19 @@ libagx_decompress(global uint64_t *metadata, uint64_t tile_uncompressed,
                   uint32_t tex_index, uint32_t pbe_index,
                   uint32_t metadata_layer_stride_tl, uint16_t metadata_width_tl,
                   uint16_t metadata_height_tl, uint16_t width_px,
-                  uint16_t height_px)
+                  uint16_t height_px, uint32_t wide_metadata)
 {
    uint index_tl = index_metadata(cl_group_id, metadata_width_tl,
                                   metadata_height_tl, metadata_layer_stride_tl);
 
-   if (metadata[index_tl] == tile_uncompressed)
+   if (wide_metadata) {
+      uint q = index_tl * 2;
+      if (metadata[q] == tile_uncompressed &&
+          metadata[q + 1] == tile_uncompressed)
+         return;
+   } else if (metadata[index_tl] == tile_uncompressed) {
       return;
+   }
 
    /* Tiles are 16x16. Each lane handles half a row (8 texels). */
    uint2 coord = cl_group_id.xy * 16;
@@ -90,7 +96,13 @@ libagx_decompress(global uint64_t *metadata, uint64_t tile_uncompressed,
    work_group_barrier(0, memory_scope_work_group);
 
    if (cl_local_id.x == 0) {
-      metadata[index_tl] = tile_uncompressed;
+      if (wide_metadata) {
+         uint q = index_tl * 2;
+         metadata[q] = tile_uncompressed;
+         metadata[q + 1] = tile_uncompressed;
+      } else {
+         metadata[index_tl] = tile_uncompressed;
+      }
    }
 }
 

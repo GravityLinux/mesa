@@ -504,7 +504,7 @@ hk_apple9_init_view_descriptors(struct hk_device *dev,
                            &desc);
          part->min_lod_fp16 = _mesa_float_to_half(min_lod);
          part->min_lod_uint16 = min_lod;
-         if (!agx_apple9_pack_texture(part->texture, &desc)) {
+         if (!agx_apple9_pack_texture(part->texture, dev->dev.chip, &desc)) {
             agx_apple9_set_null_texture(part->texture);
             VkImageUsageFlags req = input ? VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT
                                           : VK_IMAGE_USAGE_SAMPLED_BIT;
@@ -586,7 +586,7 @@ hk_apple9_init_view_descriptors(struct hk_device *dev,
       ro_storage.address = ro_base;
       ro_storage.linear_stride_B = AGX_TEXTURE_BUFFER_WIDTH * bs;
       if (rows <= AGX_TEXTURE_BUFFER_MAX_HEIGHT &&
-          agx_apple9_pack_texture(storage->texture, &ro_storage)) {
+          agx_apple9_pack_texture(storage->texture, dev->dev.chip, &ro_storage)) {
          storage->native_ok |= HK_APPLE9_STORAGE_LINEAR_2D_INDEX;
          unsigned phys_w, phys_h;
          hk_apple9_block_alias_extent(layout, view->vk.base_mip_level,
@@ -600,7 +600,7 @@ hk_apple9_init_view_descriptors(struct hk_device *dev,
          agx_apple9_set_null_texture(storage->texture);
       }
    } else {
-      if (!agx_apple9_pack_texture(storage->texture, &ro_storage))
+      if (!agx_apple9_pack_texture(storage->texture, dev->dev.chip, &ro_storage))
          agx_apple9_set_null_texture(storage->texture);
       if (image->planes[image_plane].sparse_map != NULL)
          storage->native_ok |= HK_APPLE9_STORAGE_SPARSE;
@@ -633,8 +633,9 @@ hk_apple9_init_view_descriptors(struct hk_device *dev,
                .tiling = AIL_TILING_LINEAR, .format = pbe_fmt,
                .linear_stride_B = AGX_TEXTURE_BUFFER_WIDTH * bs,
             };
-            ok = agx_apple9_pack_pbe(storage->pbe, pbe_fmt, &ms_pbe, base, 0,
-                                     0, 1, false, AGX_TEXTURE_DIMENSION_2D);
+            ok = agx_apple9_pack_pbe(storage->pbe, dev->dev.chip, pbe_fmt,
+                                     &ms_pbe, base, 0, 0, 1, false,
+                                     AGX_TEXTURE_DIMENSION_2D);
          }
       } else if (linear_2d_3d) {
          unsigned bs = util_format_get_blocksize(pbe_fmt);
@@ -654,8 +655,9 @@ hk_apple9_init_view_descriptors(struct hk_device *dev,
                .tiling = AIL_TILING_LINEAR, .format = pbe_fmt,
                .linear_stride_B = AGX_TEXTURE_BUFFER_WIDTH * bs,
             };
-            ok = agx_apple9_pack_pbe(storage->pbe, pbe_fmt, &alias_pbe, base, 0,
-                                     0, 1, false, AGX_TEXTURE_DIMENSION_2D);
+            ok = agx_apple9_pack_pbe(storage->pbe, dev->dev.chip, pbe_fmt,
+                                     &alias_pbe, base, 0, 0, 1, false,
+                                     AGX_TEXTURE_DIMENSION_2D);
          }
       } else {
          struct ail_layout pbe_layout;
@@ -675,8 +677,8 @@ hk_apple9_init_view_descriptors(struct hk_device *dev,
                ail_get_layer_level_B(layout, first,
                                      block_view ? view->vk.base_mip_level : 0);
             ok = agx_apple9_pack_pbe(
-               storage->pbe, pbe_fmt, &pbe_layout, base, 0, pbe_level, count,
-               layered,
+               storage->pbe, dev->dev.chip, pbe_fmt, &pbe_layout, base, 0,
+               pbe_level, count, layered,
                layered ? AGX_TEXTURE_DIMENSION_2D_ARRAY
                        : AGX_TEXTURE_DIMENSION_2D);
          }
@@ -690,6 +692,8 @@ hk_apple9_init_view_descriptors(struct hk_device *dev,
 static void
 hk_apple9_init_render_view(struct hk_image_view *view)
 {
+   const struct hk_device *dev =
+      container_of(view->vk.base.device, struct hk_device, vk);
    for (unsigned layered = 0; layered < 2; ++layered) {
       struct hk_apple9_render_view *out = &view->apple9_render[layered];
       struct agx_apple9_texture_desc desc;
@@ -706,7 +710,8 @@ hk_apple9_init_render_view(struct hk_image_view *view)
       out->dimensions[3] = desc.last_level - desc.first_level + 1;
       /* Tile words retain encoded sRGB. Hardware reloads must not decode it. */
       desc.srgb = desc.srgb_2_channel = false;
-      out->texture_valid = agx_apple9_pack_texture(out->texture, &desc);
+      out->texture_valid =
+         agx_apple9_pack_texture(out->texture, dev->dev.chip, &desc);
       out->store_valid = hk_apple9_image_view_eot(view, layered, false, out->store);
    }
 }
@@ -863,9 +868,12 @@ hk_apple9_image_view_eot(const struct hk_image_view *view, bool layered, bool ra
          ? base_addr + layout->metadata_offset_B +
               (view->vk.base_array_layer * layout->compression_layer_stride_B)
          : 0;
-   return agx_apple9_pack_pbe(out, format_for_plane(view, 0), &store_layout,
-                              base, metadata_base, view->vk.base_mip_level,
-                              layered ? layers : 1, layered, dimension);
+   const struct hk_device *dev =
+      container_of(view->vk.base.device, struct hk_device, vk);
+   return agx_apple9_pack_pbe(out, dev->dev.chip, format_for_plane(view, 0),
+                              &store_layout, base, metadata_base,
+                              view->vk.base_mip_level, layered ? layers : 1,
+                              layered, dimension);
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL

@@ -26,7 +26,7 @@
 #include "gravity/layout/layout.h"
 
 bool
-agx_apple9_pack_pbe(void *out, enum pipe_format format,
+agx_apple9_pack_pbe(void *out, enum agx_chip chip, enum pipe_format format,
                     const struct ail_layout *layout, uint64_t layer_base,
                     uint64_t metadata_base, unsigned level,
                     unsigned layer_count, bool layered,
@@ -81,16 +81,24 @@ agx_apple9_pack_pbe(void *out, enum pipe_format format,
    unsigned height = u_minify(layout->height_px, descriptor_level);
    enum agx_layout pbe_layout = agx_translate_layout(layout->tiling);
    const struct ail_pixel_format_entry *fmt = &ail_pixel_format[format];
-   uint32_t header[2] = {
-      (uint32_t)dimension | ((uint32_t)pbe_layout << 4) |
-         ((uint32_t)fmt->channels << 6) | ((uint32_t)fmt->type << 13) |
-         (swizzle << 16) | ((width - 1) << 24),
-      ((width - 1) >> 8) | ((height - 1) << 6) |
-         ((uint32_t)(layout->sample_count_sa == 4) << 24) |
-         ((uint32_t)layout->compressed << 27),
-   };
-   if (!linear && layout->levels > 1) {
-      header[1] |= 1u << 26;
+   const bool samples4 = layout->sample_count_sa == 4;
+   const bool mipmapped = !linear && layout->levels > 1;
+   uint32_t header[2];
+   header[0] = (uint32_t)dimension | ((uint32_t)pbe_layout << 4) |
+               ((uint32_t)fmt->channels << 6) | ((uint32_t)fmt->type << 13) |
+               (swizzle << 16) | ((width - 1) << 24);
+   if (agx_chip_is_apple10(chip)) {
+      /* G17G widens width and height by one bit each and shifts the sample,
+       * mipmap, and compression flags up by two bits for every layout. */
+      header[1] = ((width - 1) >> 8) | ((height - 1) << 7) |
+                  ((uint32_t)samples4 << 26) | ((uint32_t)mipmapped << 28) |
+                  ((uint32_t)layout->compressed << 29);
+   } else {
+      header[1] = ((width - 1) >> 8) | ((height - 1) << 6) |
+                  ((uint32_t)samples4 << 24) | ((uint32_t)mipmapped << 26) |
+                  ((uint32_t)layout->compressed << 27);
+   }
+   if (mipmapped) {
       address |= UINT64_C(1) << 63;
       descriptor[21] |= level << 4;
       descriptor[22] = layout->levels - 1;
@@ -268,7 +276,7 @@ apple9_build_sentinel_constant_program(uint8_t *out, unsigned slots)
  * entry, resource table and program address. */
 static bool
 apple9_compute_launch_params(struct agx_apple9_launch_parameters *out,
-                             uint64_t usc_exec_base,
+                             const struct agx_device *dev,
                              const struct agx_apple9_compute_profile *profile,
                              uint64_t preamble_address)
 {
@@ -276,10 +284,11 @@ apple9_compute_launch_params(struct agx_apple9_launch_parameters *out,
       return false;
 
    struct agx_apple9_launch_parameters params = {
+      .shader_base = dev->shader_base,
       .publication_count = profile->publication_count,
       .preamble_address = preamble_address,
+      .g17g = agx_is_apple10(dev),
    };
-   params.shader_base = usc_exec_base;
    params.resource_count =
       profile->abi == AGX_APPLE9_COMPUTE_ABI_DESCRIPTOR_TABLES
          ? AGX_APPLE9_GRAPHICS_ROOT_WORDS / 2 - 1
@@ -295,23 +304,24 @@ apple9_compute_launch_params(struct agx_apple9_launch_parameters *out,
 }
 
 static bool
-apple9_build_compute_launch(uint8_t *out, uint64_t usc_exec_base,
+apple9_build_compute_launch(uint8_t *out, const struct agx_device *dev,
                             uint64_t launch_address, uint64_t resource_address,
                             const uint32_t *root_words, uint32_t main_offset,
                             const struct agx_apple9_compute_profile *profile,
-                            uint64_t preamble_address)
+                            uint64_t preamble_address, size_t *length_out)
 {
    struct agx_apple9_launch_parameters params;
-   if (main_offset < AGX_APPLE9_ENTRY_HEADER_SIZE + AGX_APPLE9_ENTRY_CODE_OFFSET ||
-       !apple9_compute_launch_params(&params, usc_exec_base, profile,
-                                     preamble_address))
+   if ((!agx_is_apple10(dev) &&
+        main_offset < AGX_APPLE9_ENTRY_HEADER_SIZE + AGX_APPLE9_ENTRY_CODE_OFFSET) ||
+       !apple9_compute_launch_params(&params, dev, profile, preamble_address))
       return false;
    params.entry_offset = main_offset;
    params.resource_table = resource_address;
    params.launch_address = launch_address;
    params.root_words = root_words;
-   return agx_apple9_launch_build(
-      out, AGX_APPLE9_COMPUTE_LAUNCH_SIZE, AGX_APPLE9_LAUNCH_COMPUTE, &params);
+   return agx_apple9_launch_build_len(
+      out, AGX_APPLE9_COMPUTE_LAUNCH_SIZE, AGX_APPLE9_LAUNCH_COMPUTE, &params,
+      length_out);
 }
 
 static bool apple9_build_body_entry(uint8_t *out, uint64_t entry,
@@ -449,6 +459,28 @@ apple9_shader_entry(struct agx_device *dev, void *allocator,
    return entry;
 }
 
+static uint32_t
+apple9_direct_shader_entry(struct agx_device *dev, void *allocator,
+                           struct agx_shader_body *body)
+{
+   if (body->addr < dev->shader_base || (body->addr & 63) ||
+       body->addr - dev->shader_base > UINT32_MAX)
+      return 0;
+
+   /* A shader body in the shared executable arena must stay pinned through
+    * submission even when the launch addresses it directly without a
+    * trampoline. */
+   if (allocator && dev->apple9_pin_entry) {
+      simple_mtx_lock(&dev->apple9_entry_lock);
+      bool pinned = dev->apple9_pin_entry(allocator, body);
+      simple_mtx_unlock(&dev->apple9_entry_lock);
+      if (!pinned)
+         return 0;
+   }
+
+   return (uint32_t)(body->addr - dev->shader_base);
+}
+
 bool
 agx_apple9_prepare_compute_dispatch_alloc(
    struct agx_device *dev, void *allocator,
@@ -465,15 +497,18 @@ agx_apple9_prepare_compute_dispatch_alloc(
        !!preamble_address != !!profile->preamble_size)
       return false;
 
-   uint32_t entry = apple9_shader_entry(dev, allocator, body, true);
+   const bool apple10 = agx_is_apple10(dev);
+   uint32_t entry = apple10
+                       ? apple9_direct_shader_entry(dev, allocator, body)
+                       : apple9_shader_entry(dev, allocator, body, true);
    if (!entry)
       return false;
 
    const size_t record_size = AGX_APPLE9_COMPUTE_SUPERSET_RESOURCE_STRIDE;
    /* The launch materializes its root words from the record's head. */
    struct agx_apple9_launch_parameters lp;
-   if (!apple9_compute_launch_params(&lp, dev->shader_base, profile,
-                                     preamble_address) ||
+   if (!apple9_compute_launch_params(&lp, dev, profile,
+                                     apple10 ? 0 : preamble_address) ||
        4 * agx_apple9_compute_root_words(lp.resource_count) > record_size)
       return false;
    struct agx_ptr record = alloc(allocator, record_size, 64);
@@ -493,6 +528,14 @@ agx_apple9_prepare_compute_dispatch_alloc(
          table.gpu,
          apple9_get_u64(record.cpu), AGX_APPLE9_COMPUTE_SHARED_ROOT, 0,
       };
+      if (apple10) {
+         /* G17G fixed table-base uniforms: u0:u1 textures, u2:u3 storage
+          * images (inline PBEs in the USC aperture, indexed from shader_base
+          * via full 32-bit GPR indices), u4:u5 samplers, root 5 buffer table. */
+         roots[1] = textures ? textures : dev->shader_base;
+         roots[2] = samplers;
+         roots[AGX_APPLE9_G17G_BUFFER_TABLE_ROOT] = table.gpu;
+      }
       memcpy(record.cpu, roots, sizeof(roots));
    } else {
       for (unsigned i = 0; i < resource_count; i++)
@@ -501,13 +544,37 @@ agx_apple9_prepare_compute_dispatch_alloc(
                        resources[i]);
    }
 
-   struct agx_ptr launch = alloc(allocator, AGX_APPLE9_COMPUTE_LAUNCH_SIZE, 64);
+   /* G17G cannot branch from the launch to the preamble: copy the setup over
+    * the launch's trailing STOP so it falls through and ends in its own STOP. */
+   const bool inline_setup = apple10 && preamble_address;
+   const uint8_t *setup = NULL;
+   if (inline_setup) {
+      const uint64_t bo_va = body->bo->va->addr;
+      if (preamble_address < bo_va ||
+          preamble_address - bo_va > body->bo->size ||
+          profile->preamble_size > body->bo->size - (preamble_address - bo_va))
+         return false;
+      const uint8_t *binary = agx_bo_map(body->bo);
+      if (!binary)
+         return false;
+      setup = binary + (preamble_address - bo_va);
+   }
+
+   const size_t setup_size = inline_setup ? profile->preamble_size : 0;
+   const size_t alloc_size =
+      ALIGN_POT(AGX_APPLE9_COMPUTE_LAUNCH_SIZE + setup_size, 64);
+   struct agx_ptr launch = alloc(allocator, alloc_size, 64);
    if (!launch.cpu)
       return false;
-   if (!apple9_build_compute_launch(launch.cpu, dev->shader_base, launch.gpu,
-                                    record.gpu, record.cpu, entry, profile,
-                                    preamble_address))
+   if (setup_size)
+      memset(launch.cpu, 0, alloc_size);
+   size_t len = 0;
+   if (!apple9_build_compute_launch(launch.cpu, dev, launch.gpu, record.gpu,
+                                    record.cpu, entry, profile,
+                                    inline_setup ? 0 : preamble_address, &len))
       return false;
+   if (inline_setup)
+      memcpy((uint8_t *)launch.cpu + len - 4, setup, setup_size);
    *launch_address = launch.gpu;
    return true;
 }
@@ -642,7 +709,8 @@ agx_apple9_set_null_pbe(void *out)
 }
 
 bool
-agx_apple9_pack_texture(void *out, const struct agx_apple9_texture_desc *desc)
+agx_apple9_pack_texture(void *out, enum agx_chip chip,
+                        const struct agx_apple9_texture_desc *desc)
 {
    if ((desc->address & 15) || (desc->address >> 48) ||
        !desc->width || desc->width > 16384 ||
@@ -688,22 +756,31 @@ agx_apple9_pack_texture(void *out, const struct agx_apple9_texture_desc *desc)
 
    uint32_t w = desc->width - 1;
    uint32_t h = desc->height - 1;
-   uint32_t words[2] = {
-      ((uint32_t)desc->dimension & 0xfu) |
-         (((uint32_t)desc->layout & 0x3u) << 4) |
-         (((uint32_t)desc->channels & 0x7fu) << 6) |
-         (((uint32_t)desc->type & 0x7u) << 13) |
-         (((uint32_t)desc->swizzle[0] & 0x7u) << 16) |
-         (((uint32_t)desc->swizzle[1] & 0x7u) << 19) |
-         (((uint32_t)desc->swizzle[2] & 0x7u) << 22) |
-         (((uint32_t)desc->swizzle[3] & 0x7u) << 25) |
-         ((w & 0xfu) << 28),
-      (w >> 4) | (h << 10) |
-         ((uint32_t)(ms && desc->samples == 4) << 24) |
-         ((uint32_t)desc->unk_mipmapped << 26) |
-         ((uint32_t)desc->compressed << 27) |
-         ((uint32_t)desc->mode << 28),
-   };
+   const bool samples4 = ms && desc->samples == 4;
+   uint32_t words[2];
+   words[0] = ((uint32_t)desc->dimension & 0xfu) |
+              (((uint32_t)desc->layout & 0x3u) << 4) |
+              (((uint32_t)desc->channels & 0x7fu) << 6) |
+              (((uint32_t)desc->type & 0x7u) << 13) |
+              (((uint32_t)desc->swizzle[0] & 0x7u) << 16) |
+              (((uint32_t)desc->swizzle[1] & 0x7u) << 19) |
+              (((uint32_t)desc->swizzle[2] & 0x7u) << 22) |
+              (((uint32_t)desc->swizzle[3] & 0x7u) << 25) |
+              ((w & 0xfu) << 28);
+   if (agx_chip_is_apple10(chip)) {
+      /* G17G: width-1 is 15 bits (bits 28..42) and height-1 starts at bit 43.
+       * samples4, unk_mipmapped, and compressed shift up by 2 bits (26/28/29).
+       * Note: bits 28..29 are occupied by unk_mipmapped/compressed on G17G,
+       * and the sparse mode bit position is not yet established (left zero). */
+      words[1] = (w >> 4) | (h << 11) | ((uint32_t)samples4 << 26) |
+                 ((uint32_t)desc->unk_mipmapped << 28) |
+                 ((uint32_t)desc->compressed << 29);
+   } else {
+      words[1] = (w >> 4) | (h << 10) | ((uint32_t)samples4 << 24) |
+                 ((uint32_t)desc->unk_mipmapped << 26) |
+                 ((uint32_t)desc->compressed << 27) |
+                 ((uint32_t)desc->mode << 28);
+   }
    memcpy(descriptor, words, sizeof(words));
 
    uint64_t address = desc->address >> 4;
@@ -1373,9 +1450,6 @@ agx_apple9_prepare_graphics_stage(
 {
    if (!shader->bo || !shader->publication_count_valid)
       return false;
-   unsigned entry = apple9_shader_entry(dev, allocator, apple9_stage_body(shader), false);
-   if (!entry)
-      return false;
    if (shader->preamble_size > AGX_APPLE9_MAX_GRAPHICS_PREAMBLE_BYTES ||
        shader->preamble_offset > shader->binary_size ||
        shader->preamble_size > shader->binary_size - shader->preamble_offset) {
@@ -1384,23 +1458,63 @@ agx_apple9_prepare_graphics_stage(
               (size_t)shader->binary_size);
       return false;
    }
+   const bool apple10 = agx_is_apple10(dev);
+   struct agx_shader_body *body = apple9_stage_body(shader);
+   uint32_t entry = apple10
+                       ? apple9_direct_shader_entry(dev, allocator, body)
+                       : apple9_shader_entry(dev, allocator, body, false);
+   if (!entry)
+      return false;
+
    /* The launch loads GRAPHICS_ROOT_WORDS 32-bit words. Align the following
-    * launch program to 64 bytes; the old 256-byte root reservation copied
-    * another 192 bytes of zeros per stage without any consumer. */
+    * launch program to 64 bytes. */
    enum { roots_size = ALIGN_POT(AGX_APPLE9_GRAPHICS_ROOT_WORDS * 4, 64) };
    const unsigned launch_size = AGX_APPLE9_GRAPHICS_LAUNCH_SIZE;
-   struct agx_ptr state = alloc(allocator, roots_size + launch_size, 64);
+   uint32_t root_words[AGX_APPLE9_GRAPHICS_ROOT_WORDS] = {0};
+   apple9_put_u64(root_words, textures);
+   if (apple10) {
+      /* G17G fixed table bases: u0:u1 textures, u2:u3 PBEs (inline PBEs in
+       * the USC aperture use shader_base == textures; BG/EOT tile helpers
+       * place PBEs in their own textures.gpu table == textures), u4:u5
+       * samplers, root 5 buffer table. */
+      apple9_put_u64(root_words + 2, textures ? textures : dev->shader_base);
+      apple9_put_u64(root_words + 4, samplers);
+      apple9_put_u64(root_words + 2 * AGX_APPLE9_G17G_BUFFER_TABLE_ROOT, table);
+   } else {
+      apple9_put_u64(root_words + 2, samplers);
+      apple9_put_u64(root_words + 4, table);
+   }
+
+   const size_t setup_size = apple10 ? shader->preamble_size : 0;
+   const uint8_t *setup = NULL;
+   if (setup_size) {
+      if (shader->binary) {
+         setup = shader->binary + shader->preamble_offset;
+      } else {
+         const uint64_t preamble_va =
+            (shader->preamble_base ?: body->addr) + shader->preamble_offset;
+         if (preamble_va < body->bo->va->addr ||
+             preamble_va - body->bo->va->addr > body->bo->size ||
+             setup_size > body->bo->size - (preamble_va - body->bo->va->addr))
+            return false;
+         const uint8_t *binary = agx_bo_map(body->bo);
+         if (!binary)
+            return false;
+         setup = binary + (preamble_va - body->bo->va->addr);
+      }
+   }
+
+   const size_t state_size =
+      ALIGN_POT(roots_size + launch_size + setup_size, 64);
+   struct agx_ptr state = alloc(allocator, state_size, 64);
    if (!state.cpu)
       return false;
-   uint8_t *roots = state.cpu;
-   memset(roots, 0, roots_size);
-   apple9_put_u64(roots, textures);
-   apple9_put_u64(roots + 8, samplers);
-   apple9_put_u64(roots + 0x10, table);
+   memset(state.cpu, 0, state_size);
+   memcpy(state.cpu, root_words, sizeof(root_words));
+
    struct agx_apple9_launch_parameters params = {
-      .preamble_address = shader->preamble_size
-         ? (shader->preamble_base ?: apple9_stage_body(shader)->addr) +
-              shader->preamble_offset
+      .preamble_address = shader->preamble_size && !apple10
+         ? (shader->preamble_base ?: body->addr) + shader->preamble_offset
          : 0,
       .shader_base = dev->shader_base,
       .resource_table = state.gpu,
@@ -1410,12 +1524,17 @@ agx_apple9_prepare_graphics_stage(
       .frame_extent_b = shader->scratch_size,
       .tile_bytes = fragment ? tile_bytes : 0,
       .samples = fragment ? samples : 0,
+      .g17g_graphics = apple10,
+      .fragment_releases_zs = fragment && shader->releases_zs,
       .launch_address = state.gpu + roots_size,
+      .root_words = root_words,
    };
-   if (!agx_apple9_launch_build(
-          roots + roots_size, launch_size,
+   uint8_t *program = (uint8_t *)state.cpu + roots_size;
+   size_t len = 0;
+   if (!agx_apple9_launch_build_len(
+          program, launch_size,
           fragment ? AGX_APPLE9_LAUNCH_FRAGMENT : AGX_APPLE9_LAUNCH_VERTEX,
-          &params)) {
+          &params, &len)) {
       fprintf(stderr,
               "Apple9 draw: stage %u launch rejected: entry=0x%x "
               "base=0x%llx roots=0x%llx launch=0x%llx preamble=0x%llx "
@@ -1429,6 +1548,9 @@ agx_apple9_prepare_graphics_stage(
               params.tile_bytes, params.samples);
       return false;
    }
+   /* G17G setup falls through from root publication to its own STOP. */
+   if (setup_size)
+      memcpy(program + len - 4, setup, setup_size);
    *launch = agx_usc_addr(dev, state.gpu + roots_size);
    return true;
 }
@@ -1457,6 +1579,24 @@ agx_apple9_build_ppp_static(const struct agx_apple9_render_pipeline *pipeline,
    apple9_put_u32(ppp + 4, counts[0] | (counts[1] << 8) | (counts[2] << 16));
    uint8_t *group = ppp + 0x40;
    apple9_build_direct_bind_group(group, pipeline->vertex->varying_components);
+   if (pipeline->g17g) {
+      /* G17G selects the varying counts with bit 20 and reads a five-word
+       * block. Its draw state also binds the fixed six-word block at 0x14
+       * and the 0x2c block, which holds the per-draw depth-bias (0x30/0x34)
+       * and scissor (0x38/0x3c) pointers, filled per draw. */
+      apple9_put_u32(ppp, 0x10100000);
+      memcpy(ppp + AGX_APPLE9_G17G_PPP_FIXED,
+             agx_apple9_g17g_fixed_state, sizeof(agx_apple9_g17g_fixed_state));
+      apple9_put_u32(ppp + AGX_APPLE9_G17G_PPP_TILE, 0x300);
+      /* G17G uses different PPP header selectors for the fragment bind,
+       * outputs, and the two groups of rasterizer state. */
+      apple9_put_u32(group, BITFIELD_BIT(24));
+      apple9_put_u32(group + 0x1c, 0x0c280000);
+      apple9_put_u32(group + 0x30, 0x020000e0);
+      apple9_put_u32(group + 0x4c, 0x02000062);
+      apple9_put_u32(group + 0x60, 0x00840002);
+      apple9_put_u32(group + 0x6c, BITFIELD_BIT(23));
+   }
    if (pipeline->fragment->apple9_reads_z ||
        pipeline->fragment->epilog_z_cf_index)
       apple9_put_u32(group + 0x20, apple9_get_u32(group + 0x20) | (1u << 21));
@@ -1469,8 +1609,13 @@ agx_apple9_build_ppp_static(const struct agx_apple9_render_pipeline *pipeline,
    if (pipeline->vertex->writes_point_size) {
       apple9_put_u32(group + 0x20, apple9_get_u32(group + 0x20) | (1u << 18));
    }
-   if (pipeline->vertex->writes_layer_viewport)
-      apple9_put_u32(group + 0x20, apple9_get_u32(group + 0x20) | (3u << 19));
+   if (pipeline->vertex->writes_layer_viewport) {
+      /* G17G viewport output uses bit 19; layer output enables both bits. */
+      uint32_t routing = BITFIELD_BIT(19);
+      if (!pipeline->g17g || pipeline->vertex->writes_layer)
+         routing |= BITFIELD_BIT(20);
+      apple9_put_u32(group + 0x20, apple9_get_u32(group + 0x20) | routing);
+   }
    apple9_put_u32(group + 0x20, apple9_get_u32(group + 0x20) |
                   BITFIELD_MASK(pipeline->vertex->clip_distance_count));
    apple9_put_u32(group + 0x24, p_comps);
@@ -1641,10 +1786,14 @@ agx_apple9_prepare_draw_alloc(
                                    (draw->depth_control & (1u << 21)));
    apple9_put_u32(group + 0x48, (uint32_t)draw->occlusion_index << 17);
    apple9_put_u32(group + 0x34, draw->depth_control |
-                                   (unfilled ? 1u << 26 : 0));
+                                   ((unfilled ||
+                                     (pipeline->g17g &&
+                                      draw->object_type != AGX_OBJECT_TYPE_TRIANGLE))
+                                       ? 1u << 26 : 0));
    apple9_put_u32(group + 0x38, draw->depth_face[0]);
-   apple9_put_u32(group + 0x3c, draw->stencil[0]);
-   apple9_put_u32(group + 0x40, draw->depth_face[1]);
+   /* G17G groups both depth words before both stencil words. */
+   apple9_put_u32(group + 0x3c, pipeline->g17g ? draw->depth_face[1] : draw->stencil[0]);
+   apple9_put_u32(group + 0x40, pipeline->g17g ? draw->stencil[0] : draw->depth_face[1]);
    apple9_put_u32(group + 0x44, draw->stencil[1]);
    for (unsigned face = 0; face < 2; ++face) {
       uint8_t *face2 = group + 0x54 + face * 4;
@@ -1674,7 +1823,9 @@ agx_apple9_prepare_draw_alloc(
    draw->ppp_viewport_words = 8 * viewports + 2;
    draw->ppp_size = viewports > 1
       ? ALIGN_POT(0x100 + draw->ppp_viewport_words * 4, 64) : 0x100;
-   apple9_put_u32(vp, ((viewports - 1) << 12) | 0xc00);
+   uint32_t viewport_header = pipeline->g17g ? ((viewports - 1) << 14) | 0x3000
+                                             : ((viewports - 1) << 12) | 0xc00;
+   apple9_put_u32(vp, viewport_header);
    /* Region clip is tile-granular. The scissor array supplies exact pixel
     * bounds, including empty rectangles and partial edge tiles. */
    for (unsigned v = 0; v < viewports; ++v) {
@@ -1697,9 +1848,49 @@ agx_apple9_prepare_draw_alloc(
                         draw->viewports[v - 1][i]);
    }
    /* PPP depth-bias/scissor record: header followed by two 16-bit indices. */
-   apple9_put_u32(ppp + 0xf0, 0x100);
+   apple9_put_u32(ppp + 0xf0, pipeline->g17g ? 0x400 : 0x100);
    apple9_put_u32(ppp + 0xf4, draw->scissor_index |
                                  ((uint32_t)draw->depth_bias_index << 16));
+   if (pipeline->g17g) {
+      /* G17G scissor test (PPP+0x74 bit 16) reads the draw's scissor entries
+       * through a direct 48-bit GPU pointer: high bits at PPP+0x38 bits 16+,
+       * low word at PPP+0x3c. Consecutive entries serve the viewport index. */
+      const size_t size = viewports * sizeof(draw->scissors[0]);
+      if (previous && previous->scissor_gpu &&
+          previous->viewport_count == draw->viewport_count &&
+          !memcmp(previous->scissors, draw->scissors, size)) {
+         draw->scissor_gpu = previous->scissor_gpu;
+      } else {
+         struct agx_ptr entries = context_alloc(context_allocator, size, 16);
+         if (!entries.cpu || (entries.gpu >> 48))
+            return false;
+         memcpy(entries.cpu, draw->scissors, size);
+         draw->scissor_gpu = entries.gpu;
+      }
+      apple9_put_u32(ppp + 0x38, (uint32_t)(draw->scissor_gpu >> 32) << 16);
+      apple9_put_u32(ppp + 0x3c, (uint32_t)draw->scissor_gpu);
+
+      /* Depth bias (PPP+0x74 bit 17) reads a 12-byte {constant, slope, clamp}
+       * entry through a direct 48-bit GPU pointer: high bits at PPP+0x30
+       * bits 16+, low word at PPP+0x34. Ignored while bias is disabled. */
+      draw->depth_bias_gpu = 0;
+      if (draw->depth_control & (1u << 17)) {
+         if (previous && previous->depth_bias_gpu &&
+             !memcmp(previous->depth_bias, draw->depth_bias,
+                     sizeof(draw->depth_bias))) {
+            draw->depth_bias_gpu = previous->depth_bias_gpu;
+         } else {
+            struct agx_ptr entry =
+               context_alloc(context_allocator, sizeof(draw->depth_bias), 4);
+            if (!entry.cpu || (entry.gpu >> 48))
+               return false;
+            memcpy(entry.cpu, draw->depth_bias, sizeof(draw->depth_bias));
+            draw->depth_bias_gpu = entry.gpu;
+         }
+      }
+      apple9_put_u32(ppp + 0x30, (uint32_t)(draw->depth_bias_gpu >> 32) << 16);
+      apple9_put_u32(ppp + 0x34, (uint32_t)draw->depth_bias_gpu);
+   }
    /* Compare only this canonical 256-byte record, in CPU storage. This
     * bounded check reuses an immutable allocation; it neither scans an arena
     * nor derives byte-range patches. A new batch has no predecessor. */
@@ -1784,6 +1975,29 @@ static_assert(AGX_APPLE9_PPP_RECORD_MAX >=
                  ALIGN_POT(0x100 + (8 * AGX_APPLE9_MAX_VIEWPORTS + 2) * 4, 64),
               "PPP record holds the largest viewport block");
 
+const uint32_t agx_apple9_g17g_fixed_state[6] = {
+   0x00000001, 0x000007aa, 0xe2e00000, 0xf0c00000, 0x00023020, 0x0001ffff,
+};
+
+uint8_t *
+agx_apple9_emit_g17g_stream_prefix(uint8_t *out, void *state_cpu,
+                                   uint32_t state)
+{
+   /* Three PPP state records open each G17G graphics control stream: the
+    * fixed block and two 33-word blocks which reset the remaining PPP
+    * state before the first draw. */
+   uint8_t *map = state_cpu;
+   memset(map, 0, AGX_APPLE9_G17G_PREFIX_STATE_SIZE);
+   memcpy(map, agx_apple9_g17g_fixed_state, sizeof(agx_apple9_g17g_fixed_state));
+   apple9_put_u32(map + 0x18, 0x13d03762);
+   apple9_put_u32(map + 0x9c, 0x13d03760);
+   const uint32_t records[] = {
+      0x600, state, 0x2100, state + 0x18, 0x2100, state + 0x9c,
+   };
+   memcpy(out, records, sizeof(records));
+   return out + sizeof(records);
+}
+
 static const struct agx_apple9_ppp_update direct_ppp[] = {
    {0x00, 0x700}, {0x40, 0x500}, {0x5c, 0x700}, {0x70, 0x500},
    {0x8c, 0xa00}, {0xc0, 0x300}, {0xa0, 0x200}, {0xac, 0x200},
@@ -1833,7 +2047,10 @@ size_t
 agx_apple9_direct_draw_size(const struct agx_apple9_render_pipeline *pipeline)
 {
    assert(pipeline && pipeline->vertex->binary && pipeline->fragment->binary);
-   return 0x78 + (pipeline->index_size ? 20 : 0);
+   /* G17G binds two more PPP blocks and adds a tail word to non-indexed draws. */
+   if (pipeline->index_size)
+      return pipeline->g17g ? 0x9c : 0x8c;
+   return pipeline->g17g ? 0x8c : 0x78;
 }
 
 static uint8_t *
@@ -1843,10 +2060,15 @@ agx_apple9_emit_draw_state(uint8_t *out,
    assert(pipeline && pipeline->vertex->binary && pipeline->fragment->binary);
    assert(pipeline->ppp && !(pipeline->ppp & 0x3f));
 
+   /* G17G enables layer routing in the VDM vertex pipeline word. */
+   uint32_t pipeline_word = pipeline->pipeline_word;
+   if (pipeline->g17g && pipeline->vertex->writes_layer)
+      pipeline_word |= BITFIELD_BIT(6);
+
    uint32_t header[] = {
       0x4000002e, /* direct vertex state, Apple9 envelope */
       0x00000000, /* vertex word 0 */
-      pipeline->pipeline_word,
+      pipeline_word,
       pipeline->vertex_launch,
       pipeline->vertex_state_class,
       apple9_provoking_vertex(pipeline->primitive, pipeline->flatshade_first) |
@@ -1859,6 +2081,32 @@ agx_apple9_emit_draw_state(uint8_t *out,
    };
    memcpy(out, header, sizeof(header));
    out += sizeof(header);
+
+   if (pipeline->g17g) {
+      /* G17G 10-pair PPP update chain: each entry names a block and the
+       * length in words of the next one. */
+      const uint32_t vp = pipeline->ppp_viewport_offset ?: 0xc0;
+      const uint32_t vp_words = pipeline->ppp_viewport_words ?: 10;
+      const uint32_t chain[][2] = {
+         {0x00, 0x700},
+         {0x40, 0x600},
+         {AGX_APPLE9_G17G_PPP_FIXED, 0x500},
+         {0x5c, 0x700},
+         {0x70, 0x500},
+         {0x8c, vp_words << 8},
+         {vp, 0x300},
+         {0xa0, 0x200},
+         {0xac, 0x500},
+         {AGX_APPLE9_G17G_PPP_TILE, 0x300},
+      };
+      for (unsigned i = 0; i < ARRAY_SIZE(chain); ++i) {
+         apple9_put_u32(out, pipeline->ppp + chain[i][0]);
+         apple9_put_u32(out + 4, chain[i][1]);
+         out += 8;
+      }
+      apple9_put_u32(out, pipeline->ppp + 0xf0);
+      return out + 4;
+   }
 
    /* Each update names a block and the length in words of the next one;
     * the viewport block follows the entry at 0x8c.
@@ -1887,6 +2135,7 @@ agx_apple9_emit_direct_draw(uint8_t *out,
 {
    assert(vertex_count > 0 && instance_count > 0);
    out = agx_apple9_emit_draw_state(out, pipeline);
+   uint32_t draw_select = pipeline->g17g ? BITFIELD_BIT(27) : 0;
    if (pipeline->index_size) {
       assert(pipeline->index_size == 1 || pipeline->index_size == 2 ||
              pipeline->index_size == 4);
@@ -1916,14 +2165,20 @@ agx_apple9_emit_direct_draw(uint8_t *out,
       out += sizeof(draw);
    } else {
       uint32_t draw[] = {
-         0x61c40000 | (pipeline->primitive << 8),
+         0x61c40000 | draw_select | (pipeline->primitive << 8),
          vertex_count,
          instance_count,
          vertex_start,
-         0xc0000000,
       };
       memcpy(out, draw, sizeof(draw));
       out += sizeof(draw);
+      /* Bit 27 adds a zero tail word to G17G non-indexed draws. */
+      if (pipeline->g17g) {
+         apple9_put_u32(out, 0);
+         out += sizeof(uint32_t);
+      }
+      apple9_put_u32(out, 0xc0000000);
+      out += sizeof(uint32_t);
    }
    return out;
 }
@@ -1935,6 +2190,7 @@ agx_apple9_emit_indirect_draw(uint8_t *out,
 {
    assert(indirect && !(indirect & 3));
    out = agx_apple9_emit_draw_state(out, pipeline);
+   uint32_t draw_select = pipeline->g17g ? BITFIELD_BIT(27) : 0;
    if (pipeline->index_size) {
       assert(pipeline->index_size == 1 || pipeline->index_size == 2 ||
              pipeline->index_size == 4);
@@ -1961,13 +2217,18 @@ agx_apple9_emit_indirect_draw(uint8_t *out,
       /* As in CDM, the indirect pointer is high word then low word. The
        * VDM consumes count, instances and first vertex at execution time. */
       uint32_t draw[] = {
-         0x64040000 | (pipeline->primitive << 8),
+         0x64040000 | draw_select | (pipeline->primitive << 8),
          indirect >> 32,
          indirect,
-         0xc0000000,
       };
       memcpy(out, draw, sizeof(draw));
       out += sizeof(draw);
+      if (pipeline->g17g) {
+         apple9_put_u32(out, 0);
+         out += sizeof(uint32_t);
+      }
+      apple9_put_u32(out, 0xc0000000);
+      out += sizeof(uint32_t);
    }
    return out;
 }

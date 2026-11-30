@@ -522,9 +522,14 @@ agx_open_device(void *memctx, struct agx_device *dev)
                                                  : AGX_CHIP_G16G;
       break;
    case 17:
-      if (dev->params.gpu_variant != 'P')
+      if (dev->params.gpu_variant == 'P') {
+         dev->chip = AGX_CHIP_G17P;
+      } else if (dev->params.gpu_variant == 'G' &&
+                 dev->params.chip_id == 0x8142) {
+         dev->chip = AGX_CHIP_G17G;
+      } else {
          return false;
-      dev->chip = AGX_CHIP_G17P;
+      }
       break;
    default:
       return false;

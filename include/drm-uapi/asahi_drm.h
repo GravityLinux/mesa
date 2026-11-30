@@ -241,6 +241,12 @@ enum drm_asahi_feature {
 	 * the kernel's per-render multi-cluster 0x1ca48 payload aperture.
 	 */
 	DRM_ASAHI_FEATURE_NATIVE_MESH = (1UL) << 28,
+
+	/**
+	 * @DRM_ASAHI_FEATURE_FRAGMENT_STORES: Render commands accept
+	 * @DRM_ASAHI_RENDER_FRAGMENT_STORES.
+	 */
+	DRM_ASAHI_FEATURE_FRAGMENT_STORES = (1UL) << 26,
 };
 
 /**
@@ -869,6 +875,14 @@ enum drm_asahi_render_flags {
 	 * stream on the CPU. Requires @DRM_ASAHI_FEATURE_NATIVE_MESH.
 	 */
 	DRM_ASAHI_RENDER_NATIVE_MESH = (1U << 28),
+
+	/**
+	 * @DRM_ASAHI_RENDER_FRAGMENT_STORES: A fragment shader of the render
+	 * writes memory (buffer or image stores, atomics). The kernel tells the
+	 * firmware so it orders those writes with the render's completion.
+	 * Requires @DRM_ASAHI_FEATURE_FRAGMENT_STORES.
+	 */
+	DRM_ASAHI_RENDER_FRAGMENT_STORES = (1U << 27),
 };
 
 /**
@@ -1177,6 +1191,13 @@ struct drm_asahi_cmd_render {
 };
 
 /**
+ * DRM_ASAHI_COMPUTE_NEURAL - The command dispatches shaders that use the
+ * neural accelerator matrix instructions. The kernel enables the unit for
+ * each dispatch. Rejected on GPUs without the unit.
+ */
+#define DRM_ASAHI_COMPUTE_NEURAL (1U << 0)
+
+/**
  * struct drm_asahi_cmd_compute - Command to submit compute
  *
  * This command submits a control stream consisting of compute dispatches. There
@@ -1184,7 +1205,7 @@ struct drm_asahi_cmd_render {
  * single compute command, although timestamps are at command granularity.
  */
 struct drm_asahi_cmd_compute {
-	/** @flags: MBZ */
+	/** @flags: Combination of DRM_ASAHI_COMPUTE_* flags. */
 	__u32 flags;
 
 	/** @sampler_count: Number of samplers in the sampler heap. */

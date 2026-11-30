@@ -2818,7 +2818,8 @@ hk_apple9_lower_storage_image(nir_builder *b, nir_intrinsic_instr *intr,
    nir_def *desc = nir_load_from_texture_handle_agx(b, intr->src[0].ssa);
    nir_def *coord = intr->src[1].ssa;
    enum gl_access_qualifier access = nir_intrinsic_access(intr);
-   if (hk_apple9_handle_needs_atomic_coherency(
+   if ((access & ACCESS_ATOMIC) ||
+       hk_apple9_handle_needs_atomic_coherency(
           lower, intr->src[0].ssa, hk_apple9_image_alias_class_for_dim(dim),
           (access & ACCESS_RESTRICT) != 0))
       access |= ACCESS_COHERENT;
@@ -3699,7 +3700,7 @@ hk_lower_nir(struct hk_device *dev, nir_shader *nir,
       hk_apple9_promote_deref_image_atomic_coherency(nir);
 
    NIR_PASS(_, nir, hk_nir_lower_descriptors, rs, set_layout_count,
-            set_layouts, true);
+            set_layouts, true, agx_is_apple10(&dev->dev));
    NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_global,
             nir_address_format_64bit_global);
    NIR_PASS(_, nir, hk_lower_explicit_io_nuw, nir_var_mem_ssbo,

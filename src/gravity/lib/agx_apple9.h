@@ -32,6 +32,14 @@ extern "C" {
 /* Direct resource table slot size; sampler payloads occupy only eight bytes. */
 #define AGX_APPLE9_SAMPLER_TABLE_STRIDE 32
 
+/* G17G (Apple10) texture, storage image (PBE), and sampler instructions take
+ * their table bases from fixed uniform pairs u0:u1, u2:u3, and u4:u5 (entries
+ * are 32 bytes from the base). Descriptor-table roots 0-2 hold those bases,
+ * and the buffer table moves to root 5. */
+#ifndef AGX_APPLE9_G17G_BUFFER_TABLE_ROOT
+#define AGX_APPLE9_G17G_BUFFER_TABLE_ROOT 5
+#endif
+
 /* Linear PBEs encode (row_bytes / 16) - 1 in 16 bits; sampled textures in 18 bits. */
 #define AGX_APPLE9_MAX_LINEAR_STRIDE (1u << 20)
 #define AGX_APPLE9_MAX_TEXTURE_LINEAR_STRIDE ((1u << 18) * 16u)
@@ -69,6 +77,8 @@ struct agx_apple9_render_stage {
    uint32_t image_mask;
    bool uses_discard;
    bool writes_depth;
+   /* G17G fragment program releases the depth/stencil tile token itself. */
+   bool releases_zs;
    bool reads_tile;
    bool disable_tri_merging;
    /* Pixel interlock: order fragments per pixel (fragment control "Pixel
@@ -86,6 +96,7 @@ struct agx_apple9_render_stage {
    uint16_t primitive_components;
    bool writes_point_size;
    bool writes_layer_viewport;
+   bool writes_layer;
    uint8_t clip_distance_count;
    bool reads_point_coord;
    /* Coefficients after the point coordinates: barycentric weights (bit 0
@@ -160,9 +171,22 @@ struct agx_apple9_render_pipeline {
    uint8_t primitive;
    bool primitive_restart;
    bool flatshade_first;
+   bool g17g;
    uint32_t restart_index;
 
 };
+
+/* G17G-only PPP blocks inside the fixed record, below the bind group. */
+#define AGX_APPLE9_G17G_PPP_FIXED         0x14
+#define AGX_APPLE9_G17G_PPP_TILE          0x2c
+#define AGX_APPLE9_G17G_PREFIX_STATE_SIZE 0x120
+#define AGX_APPLE9_G17G_PREFIX_BYTES      24
+extern const uint32_t agx_apple9_g17g_fixed_state[6];
+/* Emit the PPP records that open a G17G graphics control stream. state is
+ * relative to AGX_APPLE9_RENDER_CONTEXT_BASE and state_cpu its mapping, of
+ * AGX_APPLE9_G17G_PREFIX_STATE_SIZE bytes. */
+uint8_t *agx_apple9_emit_g17g_stream_prefix(uint8_t *out, void *state_cpu,
+                                            uint32_t state);
 
 #define AGX_APPLE9_MAX_VIEWPORTS 16
 /* Fixed state, then a viewport block of 8n + 2 words at 0x100. */
@@ -208,6 +232,15 @@ struct agx_apple9_uniform_draw {
    bool pixel_interlock;
    bool flatshade_first;
    uint8_t provoking_vertex;
+   /* G17G: the packed scissor entries of this draw (one per viewport), which
+    * the PPP addresses directly rather than through the render's scissor
+    * array, and their GPU copy. */
+   uint32_t scissors[AGX_APPLE9_MAX_VIEWPORTS][4];
+   uint64_t scissor_gpu;
+   /* G17G depth bias {constant, slope scale, clamp} (f32, the DEPTH_BIAS
+    * layout), read through a per-draw pointer when PPP+0x74 bit 17 is set. */
+   uint32_t depth_bias[3];
+   uint64_t depth_bias_gpu;
 };
 
 /* Clear a record for reuse without touching its large arrays:
@@ -419,18 +452,18 @@ bool agx_apple9_emit_indirect_dispatch(
  */
 void agx_apple9_set_compute_barrier(void *record, unsigned record_size);
 
-/* Pack native Apple9 texture, PBE, and sampler descriptors directly. */
+/* Pack native Apple9 / Apple10 texture, PBE, and sampler descriptors directly. */
 struct agx_apple9_texture_desc;
 struct agx_apple9_sampler_desc;
 struct ail_layout;
-bool agx_apple9_pack_texture(void *out,
+bool agx_apple9_pack_texture(void *out, enum agx_chip chip,
                              const struct agx_apple9_texture_desc *desc);
 void agx_apple9_set_null_texture(void *out);
 void agx_apple9_set_null_pbe(void *out);
 /* layer_base is the selected first layer's level-zero address. The native
  * descriptor retains the allocation's mip tree and selects level separately.
  */
-bool agx_apple9_pack_pbe(void *out, enum pipe_format format,
+bool agx_apple9_pack_pbe(void *out, enum agx_chip chip, enum pipe_format format,
                          const struct ail_layout *layout, uint64_t layer_base,
                          uint64_t metadata_base, unsigned level,
                          unsigned layer_count, bool layered,

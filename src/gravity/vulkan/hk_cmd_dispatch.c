@@ -584,10 +584,25 @@ dispatch(struct hk_cmd_buffer *cmd, struct agx_grid grid)
       if (!cs)
          return;
    }
+   const bool g17g = agx_is_apple10(&hk_cmd_buffer_device(cmd)->dev);
    if (!agx_is_indirect(grid)) {
       for (unsigned d = 0; d < 3; ++d)
          grid.count[d] *= s->info.apple9.local_size[d];
+   } else if (g17g && !cs->stats.cmds) {
+      /* An indirect launch can contain zero groups. Give an otherwise empty
+       * G17G stream one invocation so its fence can retire. */
+      libagx_compute_boundary(cmd, agx_1d(1), AGX_BARRIER_ALL, 0);
+      cs = hk_cmd_buffer_get_cs(cmd, true);
+      if (!cs)
+         return;
    }
+   if (g17g) {
+      struct hk_descriptor_state *desc = &cmd->state.cs.descriptors;
+      for (unsigned d = 0; d < 3; ++d)
+         desc->root.cs.base_invocation[d] =
+            desc->root.cs.base_group[d] * s->info.apple9.local_size[d];
+   }
+   cs->uses_neural |= s->info.uses_neural;
    uint64_t root = hk_cmd_buffer_upload_root(cmd, VK_PIPELINE_BIND_POINT_COMPUTE);
    cmd->api_dispatch = !cmd->in_meta;
    hk_apple9_dispatch(cmd, cs, s->apple9_body, &s->info.apple9, grid, root, s, NULL);

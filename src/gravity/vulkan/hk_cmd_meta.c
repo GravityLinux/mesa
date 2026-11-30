@@ -346,11 +346,12 @@ hk_meta_decompress(struct hk_cmd_buffer *cmd, struct hk_image *image,
 
       struct ail_layout store_layout = *layout;
       store_layout.compressed = false;
-      if (!agx_apple9_pack_texture(descs.cpu, &tdesc) ||
+      if (!agx_apple9_pack_texture(descs.cpu, dev->dev.chip, &tdesc) ||
           !agx_apple9_pack_pbe((uint8_t *)descs.cpu +
                                   AGX_APPLE9_TEXTURE_TABLE_STRIDE,
-                               raw_pf, &store_layout, layer_base, 0, level, 1,
-                               false, AGX_TEXTURE_DIMENSION_2D)) {
+                               dev->dev.chip, raw_pf, &store_layout,
+                               layer_base, 0, level, 1, false,
+                               AGX_TEXTURE_DIMENSION_2D)) {
          vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
          return HK_FEEDBACK_ERR;
       }
@@ -363,12 +364,15 @@ hk_meta_decompress(struct hk_cmd_buffer *cmd, struct hk_image *image,
       uint16_t height_tl = ail_metadata_height_tl(layout, level);
       uint16_t width_px = u_minify(layout->width_px, level);
       uint16_t height_px = u_minify(layout->height_px, level);
-      uint32_t meta_layer_stride_tl = layout->compression_layer_stride_B / 8;
+      unsigned meta_B_per_tile = ail_metadata_B_per_tile(layout);
+      uint32_t meta_layer_stride_tl =
+         layout->compression_layer_stride_B / meta_B_per_tile;
+      uint32_t wide_metadata = meta_B_per_tile == 16;
 
       libagx_decompress(cmd, agx_3d(width_tl * 32, height_tl, 1),
                         AGX_BARRIER_ALL, meta_addr, mode, tex_index, pbe_index,
                         meta_layer_stride_tl, width_tl, height_tl, width_px,
-                        height_px);
+                        height_px, wide_metadata);
    }
    if (cmd->current_cs.cs)
       cmd->current_cs.cs->feedback_decompression = true;
