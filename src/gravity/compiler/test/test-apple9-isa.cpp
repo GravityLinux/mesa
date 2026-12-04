@@ -14,10 +14,17 @@
 
 static_assert(sizeof(struct a9_src) == 8, "a9_src must stay 8 bytes");
 static_assert(sizeof(struct a9_dst) == 8, "a9_dst must stay 8 bytes");
+#if UINTPTR_MAX == UINT64_MAX
 static_assert(sizeof(union agx_apple9_vir_extra) == 16,
               "agx_apple9_vir_extra must stay 16 bytes");
 static_assert(sizeof(struct agx_apple9_vir_instr) == 80,
               "agx_apple9_vir_instr must stay 80 bytes");
+#else
+static_assert(sizeof(union agx_apple9_vir_extra) <= 16,
+              "agx_apple9_vir_extra must stay at most 16 bytes");
+static_assert(sizeof(struct agx_apple9_vir_instr) <= 80,
+              "agx_apple9_vir_instr must stay at most 80 bytes");
+#endif
 
 namespace {
 

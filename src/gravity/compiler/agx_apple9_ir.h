@@ -947,10 +947,17 @@ struct agx_apple9_vir_instr {
    unsigned index;
 };
 
+#if UINTPTR_MAX == UINT64_MAX
 static_assert(sizeof(union agx_apple9_vir_extra) == 16,
               "agx_apple9_vir_extra must stay 16 bytes");
 static_assert(sizeof(struct agx_apple9_vir_instr) == 80,
               "agx_apple9_vir_instr must stay 80 bytes");
+#else
+static_assert(sizeof(union agx_apple9_vir_extra) <= 16,
+              "agx_apple9_vir_extra must stay at most 16 bytes");
+static_assert(sizeof(struct agx_apple9_vir_instr) <= 80,
+              "agx_apple9_vir_instr must stay at most 80 bytes");
+#endif
 
 static inline unsigned
 agx_apple9_vir_nr_srcs(const struct agx_apple9_vir_instr *I)
