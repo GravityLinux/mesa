@@ -1939,6 +1939,7 @@ hk_CmdBeginRendering(VkCommandBuffer commandBuffer,
 
    if (clear_att[clear_count].aspectMask != 0)
       clear_count++;
+   cs->inter_merge_no_clear = (clear_count == 0);
 
    if (clear_count > 0 && incomplete_render_area) {
       const VkClearRect clear_rect = {
@@ -1988,6 +1989,7 @@ hk_CmdEndRendering2KHR(VkCommandBuffer commandBuffer,
       }
    }
    if (cs) {
+      cs->inter_merge_end_ok = false;
       cs->cr.eot.main = (render->flags & VK_RENDERING_SUSPENDING_BIT)
                            ? render->cr.eot.partial : render->cr.eot.main;
       /* zls_last already preserves suspended stores. Its first-stream
@@ -1999,6 +2001,18 @@ hk_CmdEndRendering2KHR(VkCommandBuffer commandBuffer,
    perf_debug(cmd, "End rendering");
    const bool suspend = hk_render_suspend_keeps_open(cmd, cs);
    if (suspend || hk_render_merge_end(cmd, cs)) {
+      if (!suspend && cs) {
+         cs->inter_merge_end_ok = true;
+         cs->inter_elided_partial_load = render->elided_partial_load;
+         cs->inter_store_mask = render->store_mask;
+         cs->inter_ds_store_mask = render->ds_store_mask;
+         cs->inter_raw_color_mask = render->raw_color_mask;
+         cs->inter_raw_ds_mask = render->raw_ds_mask;
+         cs->inter_no_store_color_mask = render->no_store_color_mask;
+         cs->inter_no_store_ds_mask = render->no_store_ds_mask;
+         cs->inter_area = render->area;
+         cs->inter_key = cmd->merge_key;
+      }
       cmd->merge_suspended = suspend;
       memcpy(cmd->merge_chain_load, render->chain_load,
              sizeof(cmd->merge_chain_load));

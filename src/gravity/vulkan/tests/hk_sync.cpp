@@ -724,3 +724,37 @@ TEST_F(Sync, EmptyVdmClearCrossEngineOrderingAndMerge)
    expect_tiling(s3_r, HK_SYNC_NONE);
    EXPECT_EQ(streams[s3_r].wait_tiling.engine[HK_SYNC_CDM], HK_SYNC_NONE);
 }
+
+TEST_F(Sync, VdmUnwaitedSymmetricTracking)
+{
+   /* Submit 1: 2 VDM renders, CDM waits only on VDM #1 -> vdm_unwaited = true. */
+   unsigned v1 = stream(HK_SYNC_RENDER);
+   unsigned v2 = stream(HK_SYNC_RENDER);
+   unsigned c1 = stream(HK_SYNC_CDM);
+   work(v1, HK_SYNC_GRAPHICS);
+   barrier(HK_SYNC_GRAPHICS, HK_SYNC_COMPUTE);
+   work(c1, HK_SYNC_COMPUTE);
+   work(v2, HK_SYNC_GRAPHICS);
+   ASSERT_TRUE(resolve());
+   hk_sync_next_submit_waited2(&state, /*vdm_waited_cdm=*/HK_SYNC_NONE,
+                               /*cdm_waited_vdm=*/1, /*nr_vdm=*/2, /*nr_cdm=*/1);
+   EXPECT_TRUE(state.vdm_unwaited);
+   EXPECT_TRUE(state.cdm_unwaited);
+
+   /* Empty submit preserves both vdm_unwaited and cdm_unwaited. */
+   hk_sync_next_submit_waited2(&state, HK_SYNC_NONE, HK_SYNC_NONE, 0, 0);
+   EXPECT_TRUE(state.vdm_unwaited);
+   EXPECT_TRUE(state.cdm_unwaited);
+
+   /* Submit 2: CDM-only submit that waits on prior VDM (0) clears vdm_unwaited. */
+   hk_sync_next_submit_waited2(&state, /*vdm_waited_cdm=*/HK_SYNC_NONE,
+                               /*cdm_waited_vdm=*/0, /*nr_vdm=*/0, /*nr_cdm=*/1);
+   EXPECT_FALSE(state.vdm_unwaited);
+   EXPECT_TRUE(state.cdm_unwaited);
+
+   /* Submit 3: CDM-only submit without new VDM leaves vdm_unwaited false. */
+   hk_sync_next_submit_waited2(&state, /*vdm_waited_cdm=*/HK_SYNC_NONE,
+                               /*cdm_waited_vdm=*/HK_SYNC_NONE, /*nr_vdm=*/0,
+                               /*nr_cdm=*/2);
+   EXPECT_FALSE(state.vdm_unwaited);
+}

@@ -50,6 +50,9 @@ struct hk_queue {
    bool pending_image_overflow;
    uint16_t pending_image_count;
    struct hk_pending_image pending_images[HK_QUEUE_MAX_PENDING_IMAGES];
+   /* An earlier VDM-only submit had external wait semaphores imported onto VDM,
+    * and no later CDM has joined VDM since. */
+   bool vdm_has_unjoined_wait;
    /* An earlier CDM-only submit had external wait semaphores targeting stages
     * that may execute on VDM, and no later VDM has joined CDM since. */
    bool cdm_has_unjoined_wait;

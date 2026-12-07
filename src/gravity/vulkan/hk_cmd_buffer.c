@@ -254,6 +254,8 @@ hk_reset_cmd_buffer(struct vk_command_buffer *vk_cmd_buffer,
    }
 
    cmd->current_cs.gfx = NULL;
+   cmd->simultaneous_use = false;
+   cmd->submit_count = 0;
    cmd->merge_cs = NULL;
    cmd->merge_pre_cs = NULL;
    cmd->merge_reach = 0;
@@ -452,6 +454,9 @@ hk_BeginCommandBuffer(VkCommandBuffer commandBuffer,
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
    vk_command_buffer_begin(&cmd->vk, pBeginInfo);
+   cmd->simultaneous_use =
+      !!(pBeginInfo->flags & VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT);
+   cmd->submit_count = 0;
 
    perf_debug(cmd, "Begin command buffer");
    /* Secondary command buffers only enqueue commands into vk.cmd_queue via

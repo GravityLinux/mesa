@@ -1359,6 +1359,154 @@ hk_ioctl_barrier(uint32_t index, uint32_t submitted)
    return rebased == HK_SYNC_NONE ? DRM_ASAHI_BARRIER_NONE : rebased;
 }
 
+static bool
+hk_can_inter_merge_vdm(struct hk_device *dev, const struct hk_queue_rw_state *rw,
+                       uint32_t vdm_tiling_waited_vdm, uint32_t nr_vdm,
+                       bool prev_waited_vdm,
+                       const struct hk_cs *head_cs, struct hk_cs *tail_cs,
+                       const struct hk_cs *scissor_cs,
+                       const struct hk_cs *dbias_cs,
+                       struct hk_cs *cs, const struct hk_sync_stream *ws,
+                       uint32_t wait_vdm, uint32_t wait_cdm,
+                       const struct hk_cmd_buffer *cmdbuf)
+{
+   if ((dev->dev.debug & AGX_DBG_NOMERGE) || !head_cs || !tail_cs)
+      return false;
+   if (cmdbuf->simultaneous_use || cmdbuf->submit_count != 0 ||
+       tail_cs->cmd->simultaneous_use || tail_cs->cmd->submit_count != 0)
+      return false;
+   if (wait_cdm != HK_SYNC_NONE)
+      return false;
+   if (wait_vdm != HK_SYNC_NONE && wait_vdm < nr_vdm && !prev_waited_vdm)
+      return false;
+   if (ws->wait_tiling.engine[HK_SYNC_RENDER] != HK_SYNC_NONE &&
+       !hk_defer_render_wait(dev, rw, cs, ws, vdm_tiling_waited_vdm))
+      return false;
+
+   if (!head_cs->inter_merge_end_ok || !cs->inter_merge_end_ok ||
+       !cs->inter_merge_no_clear || !head_cs->is_first_cs || !cs->is_first_cs)
+      return false;
+
+   if (head_cs->apple9_native_mesh || cs->apple9_native_mesh ||
+       tail_cs->timestamp.end.handle || cs->timestamp.end.handle ||
+       head_cs->occlusion_base || cs->occlusion_base ||
+       head_cs->writes_query_stats || cs->writes_query_stats ||
+       head_cs->merge_writes || cs->merge_writes ||
+       head_cs->feedback_color || cs->feedback_color ||
+       head_cs->feedback_decompression || cs->feedback_decompression ||
+       cs->cr.process_empty_tiles || cs->stats.cmds == 0)
+      return false;
+
+   if (cs->addr < AGX_APPLE9_RENDER_CONTEXT_BASE ||
+       cs->addr - AGX_APPLE9_RENDER_CONTEXT_BASE > UINT32_MAX)
+      return false;
+
+   uint32_t *tail_term = (uint32_t *)tail_cs->current - 8;
+   uint32_t *cur_term = (uint32_t *)cs->current - 8;
+   if ((void *)tail_term < tail_cs->chunk.cpu || tail_term[0] != (6u << 29) ||
+       (void *)cur_term < cs->chunk.cpu || cur_term[0] != (6u << 29))
+      return false;
+
+   if (memcmp(&head_cs->inter_key, &cs->inter_key, sizeof(cs->inter_key)) != 0)
+      return false;
+
+   if (head_cs->inter_store_mask != cs->inter_store_mask ||
+       head_cs->inter_ds_store_mask != cs->inter_ds_store_mask ||
+       head_cs->inter_raw_color_mask != cs->inter_raw_color_mask ||
+       head_cs->inter_raw_ds_mask != cs->inter_raw_ds_mask ||
+       head_cs->inter_no_store_color_mask != cs->inter_no_store_color_mask ||
+       head_cs->inter_no_store_ds_mask != cs->inter_no_store_ds_mask ||
+       ((head_cs->inter_elided_partial_load || cs->inter_elided_partial_load) &&
+        memcmp(&head_cs->inter_area, &cs->inter_area,
+               sizeof(cs->inter_area)) != 0))
+      return false;
+
+   if (head_cs->cr.width != cs->cr.width ||
+       head_cs->cr.height != cs->cr.height ||
+       head_cs->cr.layers != cs->cr.layers ||
+       head_cs->ppp_multisamplectl != cs->ppp_multisamplectl ||
+       memcmp(&head_cs->tib, &cs->tib, sizeof(cs->tib)) != 0 ||
+       memcmp(&head_cs->cr.depth, &cs->cr.depth, sizeof(cs->cr.depth)) != 0 ||
+       memcmp(&head_cs->cr.stencil, &cs->cr.stencil, sizeof(cs->cr.stencil)) != 0)
+      return false;
+
+   if (cs->cr.dbias_is_int != U_TRISTATE_UNSET &&
+       head_cs->cr.dbias_is_int != U_TRISTATE_UNSET &&
+       head_cs->cr.dbias_is_int != cs->cr.dbias_is_int)
+      return false;
+
+   const size_t min_scissor = MIN2(scissor_cs->scissor.size, cs->scissor.size);
+   if (min_scissor > 0 &&
+       memcmp(cs->scissor.data, scissor_cs->scissor.data, min_scissor) != 0)
+      return false;
+
+   const size_t min_dbias = MIN2(dbias_cs->depth_bias.size, cs->depth_bias.size);
+   if (min_dbias > 0 &&
+       memcmp(cs->depth_bias.data, dbias_cs->depth_bias.data, min_dbias) != 0)
+      return false;
+
+   return true;
+}
+
+static bool
+hk_can_inter_merge_cdm(struct hk_device *dev, const struct hk_cs *head_cs,
+                       struct hk_cs *tail_cs, struct hk_cs *cs,
+                       uint32_t wait_vdm, bool injected_vdm_wait,
+                       const struct hk_cmd_buffer *cmdbuf)
+{
+   if ((dev->dev.debug & AGX_DBG_NOMERGE) || !head_cs || !tail_cs)
+      return false;
+   if (cmdbuf->simultaneous_use || cmdbuf->submit_count != 0 ||
+       tail_cs->cmd->simultaneous_use || tail_cs->cmd->submit_count != 0)
+      return false;
+   if (injected_vdm_wait || wait_vdm != HK_SYNC_NONE)
+      return false;
+   if (tail_cs->timestamp.end.handle || cs->timestamp.end.handle ||
+       !tail_cs->end_flush || !cs->end_flush ||
+       tail_cs->end_reason == HK_CS_END_PASS_SPLIT ||
+       (tail_cs->sync_stages == HK_SYNC_QUERY) !=
+          (cs->sync_stages == HK_SYNC_QUERY))
+      return false;
+
+   uint32_t *tail_term = (uint32_t *)tail_cs->current - 2;
+   uint32_t *cur_term = (uint32_t *)cs->current - 2;
+   if ((void *)tail_term < tail_cs->chunk.cpu || tail_term[0] != (2u << 29) ||
+       (void *)cur_term < cs->chunk.cpu || cur_term[0] != (2u << 29))
+      return false;
+
+   return true;
+}
+
+static void
+hk_rebase_merged_engine_dep(struct hk_sync_dep *dep,
+                            enum hk_sync_engine engine, uint32_t nr_engine)
+{
+   if (dep->engine[engine] != HK_SYNC_NONE && dep->engine[engine] > nr_engine)
+      dep->engine[engine]--;
+}
+
+static void
+hk_rebase_merged_engine_sync(struct hk_sync_state *sync,
+                             struct hk_sync_stream *streams, size_t nr_streams,
+                             enum hk_sync_engine engine, uint32_t nr_engine)
+{
+   for (unsigned s = 0; s < HK_SYNC_STAGE_COUNT; ++s) {
+      hk_rebase_merged_engine_dep(&sync->frontier[s], engine, nr_engine);
+      hk_rebase_merged_engine_dep(&sync->pending[s], engine, nr_engine);
+      hk_rebase_merged_engine_dep(&sync->cross_frontier[s], engine, nr_engine);
+      hk_rebase_merged_engine_dep(&sync->cross_pending[s], engine, nr_engine);
+   }
+   for (size_t i = 0; i < nr_streams; ++i) {
+      if (streams[i].engine == engine && streams[i].index != HK_SYNC_NONE &&
+          streams[i].index > nr_engine)
+         streams[i].index--;
+      if (streams[i].before[engine] > nr_engine)
+         streams[i].before[engine]--;
+      hk_rebase_merged_engine_dep(&streams[i].wait, engine, nr_engine);
+      hk_rebase_merged_engine_dep(&streams[i].wait_tiling, engine, nr_engine);
+   }
+}
+
 DEBUG_GET_ONCE_BOOL_OPTION(hk_abort_before_submit, "HK_ABORT_BEFORE_SUBMIT", false)
 DEBUG_GET_ONCE_BOOL_OPTION(hk_null_submit, "HK_NULL_SUBMIT", false)
 
@@ -1449,8 +1597,10 @@ queue_submit(struct hk_device *dev, struct hk_queue *queue,
       }
       VkResult result = queue_submit_empty(dev, queue, submit);
       if (result == VK_SUCCESS) {
-         hk_sync_next_submit_waited(&sync, HK_SYNC_NONE, HK_SYNC_NONE, 0);
+         hk_sync_next_submit_waited2(&sync, HK_SYNC_NONE, HK_SYNC_NONE, 0, 0);
          queue->sync = sync;
+         for (unsigned i = 0; i < submit->command_buffer_count; ++i)
+            ((struct hk_cmd_buffer *)submit->command_buffers[i])->submit_count++;
       }
       return result;
    }
@@ -1506,6 +1656,16 @@ queue_submit(struct hk_device *dev, struct hk_queue *queue,
    const uint64_t submit_timeline = queue->drm.timeline_value + 1;
    struct hk_queue_rw_state rw;
    hk_queue_load_rw(queue, &rw);
+   struct hk_cs *merge_head_cs = NULL, *merge_tail_cs = NULL;
+   const struct hk_cs *merge_scissor_cs = NULL, *merge_dbias_cs = NULL;
+   size_t merge_render_off = 0;
+   uint64_t merge_prims = 0;
+   bool merge_waited_vdm = false;
+   struct hk_cs *cdm_head_cs = NULL, *cdm_tail_cs = NULL;
+   size_t merge_cdm_off = 0;
+   uint16_t *reasons =
+      agx_timeline_enabled() ? malloc(command_count * sizeof(*reasons)) : NULL;
+   unsigned reason_count = 0;
 
    for (unsigned i = 0; i < submit->command_buffer_count; ++i) {
       struct hk_cmd_buffer *cmdbuf =
@@ -1514,30 +1674,55 @@ queue_submit(struct hk_device *dev, struct hk_queue *queue,
       struct hk_sync_stream *streams =
          hk_resolve_sync(cmdbuf, &sync, nr_vdm, nr_cdm);
       if (!streams) {
+         free(reasons);
          util_dynarray_fini(&payload);
          STACK_ARRAY_FINISH(syncs);
          return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
       }
+      const size_t nr_cmdbuf_streams =
+         util_dynarray_num_elements(&cmdbuf->sync_remap, uint32_t);
 
       list_for_each_entry(struct hk_cs, cs, &cmdbuf->control_streams, node) {
+         if (cs->inter_patched_jump && !cmdbuf->simultaneous_use) {
+            if (cs->type == HK_CS_VDM) {
+               agx_vdm_terminate((uint32_t *)cs->current - 8);
+            } else {
+               uint32_t *term = (uint32_t *)cs->current - 2;
+               if (cs->end_flush &&
+                   (uint8_t *)cs->end_flush + AGX_CDM_BARRIER_LENGTH ==
+                      (uint8_t *)term)
+                  agx_cdm_barrier(cs->end_flush, dev->dev.chip);
+               agx_cdm_terminate(term);
+            }
+            cs->inter_patched_jump = false;
+         }
          if (slice_cmds == 0 || slice_cmds >= slice_limit) {
             slice_vdm = nr_vdm;
             slice_cdm = nr_cdm;
             slice_cmds = 0;
             slice_waits_vdm = false;
             slice_waits_cdm = false;
+            merge_head_cs = merge_tail_cs = NULL;
+            merge_scissor_cs = merge_dbias_cs = NULL;
+            cdm_head_cs = cdm_tail_cs = NULL;
          }
-         slice_cmds++;
          const struct hk_sync_dep *wait = &streams[cs->sync_id].wait;
          uint32_t wait_vdm = wait->engine[HK_SYNC_RENDER];
          uint32_t wait_cdm = wait->engine[HK_SYNC_CDM];
          UNUSED bool injected_cdm_wait = false;
+         bool injected_vdm_wait = false;
          if (cs->type == HK_CS_VDM && nr_vdm == 0 &&
              queue->cdm_has_unjoined_wait && wait_cdm == HK_SYNC_NONE) {
             /* An earlier CDM-only submit had wait semaphores targeting stages
              * that VDM can execute; join CDM before the first VDM command. */
             wait_cdm = 0;
             injected_cdm_wait = true;
+         } else if (cs->type == HK_CS_CDM && nr_cdm == 0 &&
+                    queue->vdm_has_unjoined_wait && wait_vdm == HK_SYNC_NONE) {
+            /* An earlier VDM-only submit had wait semaphores imported onto VDM;
+             * join VDM once before the first CDM command. */
+            wait_vdm = 0;
+            injected_vdm_wait = true;
          }
          if (cs->type == HK_CS_VDM && wait_cdm != HK_SYNC_NONE) {
             /* VDM subqueue order means a later render does not need to repeat
@@ -1547,9 +1732,76 @@ queue_submit(struct hk_device *dev, struct hk_queue *queue,
             else
                vdm_waited_cdm = wait_cdm;
          } else if (cs->type == HK_CS_CDM && wait_vdm != HK_SYNC_NONE) {
-            if (cdm_waited_vdm == HK_SYNC_NONE || cdm_waited_vdm < wait_vdm)
+            /* CDM subqueue order means a later compute command does not need
+             * to repeat a VDM wait already satisfied by an earlier compute
+             * command on the same queue. */
+            if (cdm_waited_vdm != HK_SYNC_NONE && wait_vdm <= cdm_waited_vdm)
+               wait_vdm = HK_SYNC_NONE;
+            else
                cdm_waited_vdm = wait_vdm;
          }
+
+         if (cs->type == HK_CS_CDM &&
+             hk_can_inter_merge_cdm(dev, cdm_head_cs, cdm_tail_cs, cs,
+                                    wait_vdm, injected_vdm_wait, cmdbuf)) {
+            uint32_t *tail_term = (uint32_t *)cdm_tail_cs->current - 2;
+            if ((uint8_t *)cdm_tail_cs->end_flush + AGX_CDM_BARRIER_LENGTH ==
+                   (uint8_t *)tail_term &&
+                !cs->head_indirect && dev->dev.chip == AGX_CHIP_G16G) {
+               *cdm_tail_cs->end_flush =
+                  hk_device_has_va_alias(dev)
+                     ? hk_apple9_va_alias_barrier_word(dev)
+                     : 0x60000160u;
+            }
+            agx_cdm_jump(tail_term, cs->addr);
+            cdm_tail_cs->inter_patched_jump = true;
+            struct drm_asahi_cmd_compute *prev_cdm =
+               (struct drm_asahi_cmd_compute *)((char *)payload.data +
+                                                merge_cdm_off);
+            prev_cdm->cdm_ctrl_stream_end =
+               cdm_head_cs->addr + cdm_head_cs->root_size;
+            hk_rebase_merged_engine_sync(&sync, streams, nr_cmdbuf_streams,
+                                         HK_SYNC_CDM, nr_cdm);
+            cdm_tail_cs = cs;
+            continue;
+         }
+
+         if (cs->type == HK_CS_VDM && !injected_cdm_wait &&
+             hk_can_inter_merge_vdm(dev, &rw, vdm_tiling_waited_vdm, nr_vdm,
+                                    merge_waited_vdm, merge_head_cs,
+                                    merge_tail_cs, merge_scissor_cs,
+                                    merge_dbias_cs, cs, &streams[cs->sync_id],
+                                    wait_vdm, wait_cdm, cmdbuf)) {
+            uint32_t *tail_term = (uint32_t *)merge_tail_cs->current - 8;
+            agx_vdm_jump(tail_term, cs->addr - AGX_APPLE9_RENDER_CONTEXT_BASE);
+            merge_tail_cs->inter_patched_jump = true;
+            struct drm_asahi_cmd_render *prev_cmd =
+               (struct drm_asahi_cmd_render *)((char *)payload.data + merge_render_off);
+            merge_prims += cs->primitive_count;
+            if ((prev_cmd->flags & DRM_ASAHI_RENDER_FEW_PRIMITIVES) &&
+                !agx_has_few_primitives(merge_prims))
+               prev_cmd->flags &= ~DRM_ASAHI_RENDER_FEW_PRIMITIVES;
+            if (cs->cr.dbias_is_int == U_TRISTATE_YES)
+               prev_cmd->flags |= DRM_ASAHI_RENDER_DBIAS_IS_INT;
+            if (cs->scissor.size > merge_scissor_cs->scissor.size) {
+               prev_cmd->isp_scissor_base = cs->uploaded_scissor;
+               merge_scissor_cs = cs;
+            }
+            if (cs->depth_bias.size > merge_dbias_cs->depth_bias.size) {
+               prev_cmd->isp_dbias_base = cs->uploaded_zbias;
+               merge_dbias_cs = cs;
+            }
+            hk_track_render_writes(dev, queue, &rw, cs, &streams[cs->sync_id],
+                                   true, submit_timeline);
+            hk_rebase_merged_engine_sync(&sync, streams, nr_cmdbuf_streams,
+                                         HK_SYNC_RENDER, nr_vdm);
+            merge_tail_cs = cs;
+            continue;
+         }
+
+         slice_cmds++;
+         if (reasons)
+            reasons[reason_count++] = cs->end_reason | (cs->meta << 8);
          struct drm_asahi_cmd_header header =
             agx_cmd_header(cs->type == HK_CS_CDM,
                            hk_ioctl_barrier(wait_vdm, slice_vdm),
@@ -1594,6 +1846,10 @@ queue_submit(struct hk_device *dev, struct hk_queue *queue,
             }
             *cmd_slot = cmd;
             nr_cdm++;
+            merge_head_cs = merge_tail_cs = NULL;
+            merge_scissor_cs = merge_dbias_cs = NULL;
+            cdm_head_cs = cdm_tail_cs = cs;
+            merge_cdm_off = (char *)cmd_slot - (char *)payload.data;
          } else {
             assert(cs->type == HK_CS_VDM);
             perf_debug(cmdbuf, "%u: Submitting VDM with %u API draws, %u draws",
@@ -1651,6 +1907,12 @@ queue_submit(struct hk_device *dev, struct hk_queue *queue,
             }
             *cmd_slot = cmd;
             nr_vdm++;
+            merge_head_cs = merge_tail_cs = cs;
+            merge_scissor_cs = merge_dbias_cs = cs;
+            merge_render_off = (char *)cmd_slot - (char *)payload.data;
+            merge_prims = cs->primitive_count;
+            merge_waited_vdm = wait_vdm != HK_SYNC_NONE;
+            cdm_head_cs = cdm_tail_cs = NULL;
          }
       }
       free(streams);
@@ -1672,10 +1934,24 @@ queue_submit(struct hk_device *dev, struct hk_queue *queue,
    bool transfer_out_signals = false;
    struct drm_asahi_cmd_header *join = payload.data + last_cmd_offset;
    if (nr_vdm == slice_vdm && !slice_waits_vdm) {
-      assert(join->vdm_barrier == DRM_ASAHI_BARRIER_NONE);
-      join->vdm_barrier = 0;
-      if (cdm_waited_vdm == HK_SYNC_NONE || cdm_waited_vdm < slice_vdm)
-         cdm_waited_vdm = slice_vdm;
+      if (slice_vdm > 0) {
+         if (cdm_waited_vdm == HK_SYNC_NONE || cdm_waited_vdm < slice_vdm) {
+            assert(join->vdm_barrier == DRM_ASAHI_BARRIER_NONE);
+            join->vdm_barrier = 0;
+            cdm_waited_vdm = slice_vdm;
+         }
+      } else if (sync.vdm_unwaited && cdm_waited_vdm == HK_SYNC_NONE) {
+         if (!queue->vdm_has_unjoined_wait &&
+             (submit->signal_count == 0 ||
+              (queue->empty_wait_timeline == 0 &&
+               (dev->dev.ops.syncobj_transfer || dev->dev.fd >= 0)))) {
+            transfer_out_signals |= submit->signal_count > 0;
+         } else {
+            assert(join->vdm_barrier == DRM_ASAHI_BARRIER_NONE);
+            join->vdm_barrier = 0;
+            cdm_waited_vdm = 0;
+         }
+      }
    }
    if (nr_cdm == slice_cdm && !slice_waits_cdm) {
       if (slice_cdm > 0) {
@@ -1690,7 +1966,7 @@ queue_submit(struct hk_device *dev, struct hk_queue *queue,
              (submit->signal_count == 0 ||
               (queue->empty_wait_timeline == 0 &&
                (dev->dev.ops.syncobj_transfer || dev->dev.fd >= 0)))) {
-            transfer_out_signals = submit->signal_count > 0;
+            transfer_out_signals |= submit->signal_count > 0;
          } else {
             assert(join->cdm_barrier == DRM_ASAHI_BARRIER_NONE);
             join->cdm_barrier = 0;
@@ -1726,18 +2002,7 @@ queue_submit(struct hk_device *dev, struct hk_queue *queue,
       .cmdbuf = (uint64_t)(uintptr_t)(payload.data),
    };
 
-   uint16_t *reasons = NULL;
-   if (agx_timeline_enabled()) {
-      reasons = malloc(command_count * sizeof(*reasons));
-      unsigned r = 0;
-      for (unsigned i = 0; reasons && i < submit->command_buffer_count; ++i) {
-         struct hk_cmd_buffer *cmdbuf =
-            (struct hk_cmd_buffer *)submit->command_buffers[i];
-         list_for_each_entry(struct hk_cs, cs, &cmdbuf->control_streams, node) {
-            reasons[r++] = cs->end_reason | (cs->meta << 8);
-         }
-      }
-   }
+   command_count = nr_vdm + nr_cdm;
 
    VkResult result;
    if (command_count <= slice_limit) {
@@ -1814,9 +2079,17 @@ queue_submit(struct hk_device *dev, struct hk_queue *queue,
             }
          }
       }
-      hk_sync_next_submit_waited(&sync, vdm_waited_cdm, cdm_waited_vdm, nr_cdm);
+      if (cdm_waited_vdm != HK_SYNC_NONE) {
+         queue->vdm_has_unjoined_wait = false;
+      } else if (nr_vdm > 0 && nr_cdm == 0 && wait_count > 0) {
+         queue->vdm_has_unjoined_wait = true;
+      }
+      hk_sync_next_submit_waited2(&sync, vdm_waited_cdm, cdm_waited_vdm,
+                                  nr_vdm, nr_cdm);
       queue->sync = sync;
       hk_queue_store_rw(queue, &rw);
+      for (unsigned i = 0; i < submit->command_buffer_count; ++i)
+         ((struct hk_cmd_buffer *)submit->command_buffers[i])->submit_count++;
    }
    return result;
 }

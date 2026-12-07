@@ -575,6 +575,18 @@ enum hk_cs_end {
    HK_CS_END_PASS_SPLIT = 8,  /* HK_GPU_PASS_SPLIT */
 };
 
+/* Identity of a render pass's attachments, for render-pass merging. */
+struct hk_render_merge_key {
+   const struct vk_image *image[HK_MAX_RTS + 2];
+   uint32_t level[HK_MAX_RTS + 2];
+   uint32_t layer[HK_MAX_RTS + 2];
+   VkFormat format[HK_MAX_RTS + 2];
+   /* Conservatively require identical depth/stencil render areas. */
+   VkRect2D ds_area;
+   uint8_t ds_read_only;
+   uint32_t color_count, layer_count, view_mask;
+};
+
 struct hk_cs {
    struct list_head node;
 
@@ -765,6 +777,19 @@ struct hk_cs {
 
    struct hk_render_registers cr;
 
+   bool inter_patched_jump;
+   bool inter_merge_no_clear;
+   bool inter_merge_end_ok;
+   bool inter_elided_partial_load;
+   uint32_t inter_store_mask;
+   uint8_t inter_ds_store_mask;
+   uint8_t inter_raw_color_mask;
+   uint8_t inter_raw_ds_mask;
+   uint8_t inter_no_store_color_mask;
+   uint8_t inter_no_store_ds_mask;
+   VkRect2D inter_area;
+   struct hk_render_merge_key inter_key;
+
    /* Active restart index if one is set. Zero if there is no restart index set
     * yet, since Vulkan does not allow zero restart indices (unlike OpenGL).
     * This is used in place of dirty tracking, because dirty tracking
@@ -893,18 +918,6 @@ enum hk_upload_last {
    HK_UPLOAD_LAST_COUNT,
 };
 
-/* Identity of a render pass's attachments, for render-pass merging. */
-struct hk_render_merge_key {
-   const struct vk_image *image[HK_MAX_RTS + 2];
-   uint32_t level[HK_MAX_RTS + 2];
-   uint32_t layer[HK_MAX_RTS + 2];
-   VkFormat format[HK_MAX_RTS + 2];
-   /* Conservatively require identical depth/stencil render areas. */
-   VkRect2D ds_area;
-   uint8_t ds_read_only;
-   uint32_t color_count, layer_count, view_mask;
-};
-
 /* Barriers postponed while an empty render may supply a later load clear. */
 struct hk_empty_barrier {
    VkPipelineStageFlags2 src, dst;
@@ -1007,6 +1020,8 @@ struct hk_cmd_buffer {
    bool sync_render_continuation;
    /* A graphics/transfer write -> HOST_READ dependency needs device-to-host flush. */
    bool render_host_flush_required;
+   bool simultaneous_use;
+   uint32_t submit_count;
    bool sync_fallback;
    bool api_dispatch;
    bool rendering;

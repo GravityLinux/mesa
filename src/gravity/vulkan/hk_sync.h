@@ -74,6 +74,10 @@ struct hk_sync_state {
     */
    struct hk_sync_dep cross_frontier[HK_SYNC_STAGE_COUNT];
    struct hk_sync_dep cross_pending[HK_SYNC_STAGE_COUNT];
+   /* True when a previously submitted VDM has not yet been waited on by any
+    * compute command on this queue.
+    */
+   bool vdm_unwaited;
    /* True when a previously submitted CDM has not yet been waited on by any
     * render command on this queue.
     */
@@ -166,6 +170,7 @@ hk_sync_init(struct hk_sync_state *state)
       state->cross_frontier[s] = hk_sync_empty();
       state->cross_pending[s] = hk_sync_empty();
    }
+   state->vdm_unwaited = false;
    state->cdm_unwaited = false;
 }
 
@@ -266,9 +271,9 @@ hk_sync_rebase(uint32_t index, uint32_t submitted)
  * (by subqueue FIFO order) and are pruned rather than promoted to 0.
  */
 static inline void
-hk_sync_next_submit_waited(struct hk_sync_state *state,
-                           uint32_t vdm_waited_cdm, uint32_t cdm_waited_vdm,
-                           uint32_t nr_cdm)
+hk_sync_next_submit_waited2(struct hk_sync_state *state,
+                            uint32_t vdm_waited_cdm, uint32_t cdm_waited_vdm,
+                            uint32_t nr_vdm, uint32_t nr_cdm)
 {
    const uint32_t cross_waited[HK_SYNC_ENGINE_COUNT] = {
       [HK_SYNC_RENDER] = cdm_waited_vdm,
@@ -296,10 +301,22 @@ hk_sync_next_submit_waited(struct hk_sync_state *state,
          }
       }
    }
+   if (nr_vdm > 0)
+      state->vdm_unwaited = (cdm_waited_vdm == HK_SYNC_NONE || cdm_waited_vdm < nr_vdm);
+   else if (cdm_waited_vdm != HK_SYNC_NONE)
+      state->vdm_unwaited = false;
    if (nr_cdm > 0)
       state->cdm_unwaited = (vdm_waited_cdm == HK_SYNC_NONE || vdm_waited_cdm < nr_cdm);
    else if (vdm_waited_cdm != HK_SYNC_NONE)
       state->cdm_unwaited = false;
+}
+
+static inline void
+hk_sync_next_submit_waited(struct hk_sync_state *state,
+                           uint32_t vdm_waited_cdm, uint32_t cdm_waited_vdm,
+                           uint32_t nr_cdm)
+{
+   hk_sync_next_submit_waited2(state, vdm_waited_cdm, cdm_waited_vdm, 0, nr_cdm);
 }
 
 static inline void
