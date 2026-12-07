@@ -16,6 +16,7 @@
 #include "hk_shader.h"
 
 #include "nir.h"
+#include "util/bitset.h"
 #include "nir_builder.h"
 #include "nir_builder_opcodes.h"
 #include "nir_intrinsics.h"
@@ -587,6 +588,91 @@ lower_uvs_index(nir_builder *b, nir_intrinsic_instr *intrin, void *data)
    }
 }
 
+static bool
+hk_is_draw_param_buffer(const nir_instr *instr)
+{
+   if (instr->type != nir_instr_type_intrinsic)
+      return false;
+   switch (nir_instr_as_intrinsic(instr)->intrinsic) {
+   case nir_intrinsic_load_tess_param_buffer_poly:
+   case nir_intrinsic_load_geometry_param_buffer_poly:
+   case nir_intrinsic_load_vertex_param_buffer_poly:
+      return true;
+   default:
+      return false;
+   }
+}
+
+/* The software pre-rasterization stages read the per-draw tessellation,
+ * geometry and vertex parameter structs, and memory they point to, through
+ * constant loads. These structs live in command-buffer pool memory that the
+ * CPU rewrites for every draw and that earlier passes of the same stream
+ * write (the tessellator's index buffer, the indirect setup kernels). On
+ * G17G a read hoisted into the launch setup returned stale contents of such
+ * memory (tessellation tess_io max_in_out, the inline tessellator), so make
+ * every load whose address derives from these structs an ordinary global
+ * load, which the preamble never takes.
+ */
+static bool
+hk_unhoist_draw_param_loads(nir_shader *s)
+{
+   nir_function_impl *impl = nir_shader_get_entrypoint(s);
+   /* Replacement loads get fresh indices: give them room up front. */
+   const unsigned nr_defs = impl->ssa_alloc * 2 + 64;
+   BITSET_WORD *derived = calloc(BITSET_WORDS(nr_defs), sizeof(BITSET_WORD));
+#define HK_DERIVED(d) ((d)->index < nr_defs && BITSET_TEST(derived, (d)->index))
+   if (!derived)
+      return false;
+   bool progress = false;
+   /* Two sweeps reach values that flow around loop back edges. */
+   for (unsigned sweep = 0; sweep < 2; ++sweep) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr_safe(instr, block) {
+            nir_def *def = nir_instr_def(instr);
+            if (!def)
+               continue;
+            bool from_param = hk_is_draw_param_buffer(instr);
+            if (instr->type == nir_instr_type_alu) {
+               nir_alu_instr *alu = nir_instr_as_alu(instr);
+               for (unsigned i = 0; i < nir_op_infos[alu->op].num_inputs; ++i)
+                  from_param |= HK_DERIVED(alu->src[i].src.ssa);
+            } else if (instr->type == nir_instr_type_phi) {
+               nir_foreach_phi_src(src, nir_instr_as_phi(instr))
+                  from_param |= HK_DERIVED(src->src.ssa);
+            } else if (instr->type == nir_instr_type_intrinsic) {
+               nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+               if (intr->intrinsic != nir_intrinsic_load_global &&
+                   intr->intrinsic != nir_intrinsic_load_global_constant)
+                  goto mark;
+               if (!HK_DERIVED(intr->src[0].ssa))
+                  goto mark;
+               from_param = true;
+               if (intr->intrinsic == nir_intrinsic_load_global_constant) {
+                  nir_builder b = nir_builder_at(nir_before_instr(instr));
+                  nir_def *repl = nir_load_global(
+                     &b, intr->def.num_components, intr->def.bit_size,
+                     intr->src[0].ssa, .align_mul = nir_intrinsic_align_mul(intr),
+                     .align_offset = nir_intrinsic_align_offset(intr));
+                  nir_def_replace(&intr->def, repl);
+                  def = repl;
+                  progress = true;
+               } else if (nir_intrinsic_access(intr) & ACCESS_CAN_REORDER) {
+                  nir_intrinsic_set_access(
+                     intr, nir_intrinsic_access(intr) & ~ACCESS_CAN_REORDER);
+                  progress = true;
+               }
+            }
+         mark:
+            if (from_param && def->index < nr_defs)
+               BITSET_SET(derived, def->index);
+         }
+      }
+   }
+#undef HK_DERIVED
+   free(derived);
+   return nir_progress(progress, impl, nir_metadata_control_flow);
+}
+
 bool
 hk_lower_uvs_index(nir_shader *s, mesa_shader_stage sw_stage, unsigned nr_vbos)
 {
@@ -594,8 +680,10 @@ hk_lower_uvs_index(nir_shader *s, mesa_shader_stage sw_stage, unsigned nr_vbos)
       .sw_stage = sw_stage,
       .nr_vbos = nr_vbos,
    };
+   bool progress = hk_unhoist_draw_param_loads(s);
    return nir_shader_intrinsics_pass(s, lower_uvs_index,
-                                     nir_metadata_control_flow, &args);
+                                     nir_metadata_control_flow, &args) ||
+          progress;
 }
 
 static bool

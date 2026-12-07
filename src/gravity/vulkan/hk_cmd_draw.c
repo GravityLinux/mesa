@@ -1004,9 +1004,19 @@ hk_apple9_launch_tess(struct hk_cmd_buffer *cmd, struct agx_draw draw)
       !hk_stat_enabled(hk_pipeline_stat_addr(
          cmd,
          VK_QUERY_PIPELINE_STATISTIC_TESSELLATION_CONTROL_SHADER_PATCHES_BIT)) &&
-      !hk_stat_enabled(c_prims) && !hk_stat_enabled(c_inv) && !gfx->xfb_enabled;
+      !hk_stat_enabled(c_prims) && !hk_stat_enabled(c_inv) && !gfx->xfb_enabled &&
+      /* The geometry passes consume the tessellated draw as an indirect draw
+       * right away and are never batched themselves; batched tessellation
+       * feeding them yields wrong GS input on G17G (tessellation
+       * geometry_interaction / invariance primitive_set), so keep it inline.
+       */
+      !gfx->shaders[MESA_SHADER_GEOMETRY] && !getenv("HK_TMP_TESS_INLINE");
    /* A full fold table starts a new batch. */
    bool fold = batch && hk_tess_fold_enabled();
+   if (getenv("HK_TMP_TESS_LOG"))
+      fprintf(stderr, "HK_TMP_TESS batch=%u fold=%u gs=%u indirect=%u patches=%u\n",
+              batch, fold, !!gfx->shaders[MESA_SHADER_GEOMETRY],
+              agx_is_indirect(draw.b), batch_patches);
    if (!batch ||
        (fold && util_dynarray_num_elements(&cmd->tess_batch.fold,
                                            struct hk_tess_fold) >=

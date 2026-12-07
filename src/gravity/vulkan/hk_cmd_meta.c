@@ -356,7 +356,10 @@ hk_meta_decompress(struct hk_cmd_buffer *cmd, struct hk_image *image,
          return HK_FEEDBACK_ERR;
       }
 
-      uint32_t tex_index =
+      /* G17G image stores reach only 2^16 PBEs past u2:u3, so root the
+       * decompression kernel's texture and PBE tables at this pair. */
+      const bool own_table = agx_is_apple10(&dev->dev);
+      uint32_t tex_index = own_table ? 0 :
          (uint32_t)((descs.gpu - dev->dev.shader_base) /
                     AGX_APPLE9_TEXTURE_TABLE_STRIDE);
       uint32_t pbe_index = tex_index + 1;
@@ -369,10 +372,13 @@ hk_meta_decompress(struct hk_cmd_buffer *cmd, struct hk_image *image,
          layout->compression_layer_stride_B / meta_B_per_tile;
       uint32_t wide_metadata = meta_B_per_tile == 16;
 
+      if (own_table)
+         cmd->apple9_precomp_textures = descs.gpu;
       libagx_decompress(cmd, agx_3d(width_tl * 32, height_tl, 1),
                         AGX_BARRIER_ALL, meta_addr, mode, tex_index, pbe_index,
                         meta_layer_stride_tl, width_tl, height_tl, width_px,
                         height_px, wide_metadata);
+      cmd->apple9_precomp_textures = 0;
    }
    if (cmd->current_cs.cs)
       cmd->current_cs.cs->feedback_decompression = true;

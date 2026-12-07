@@ -269,6 +269,8 @@ struct agx_shader_info {
 
    /* Does the shader write layer and/or viewport index? Written together */
    bool writes_layer_viewport;
+   /* Vertex shader writes gl_Layer (not only gl_ViewportIndex). */
+   bool apple9_writes_layer;
 
    /* Does the shader control the sample mask? */
    bool writes_sample_mask;

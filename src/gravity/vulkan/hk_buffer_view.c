@@ -203,6 +203,8 @@ hk_CreateBufferView(VkDevice _device, const VkBufferViewCreateInfo *pCreateInfo,
                         view->vk.elements, hk_buffer_apple9_residency(buffer),
                         &view->apple9, view->apple9_texture, view->apple9_pbe,
                         &view->apple9_store);
+   if (buffer->vk.usage & VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT)
+      view->apple9_pbe_index = hk_g17g_pbe_alloc(device, view->apple9_pbe);
 
    *pBufferView = hk_buffer_view_to_handle(view);
 
@@ -219,5 +221,6 @@ hk_DestroyBufferView(VkDevice _device, VkBufferView bufferView,
    if (!view)
       return;
 
+   hk_g17g_pbe_free(device, view->apple9_pbe_index);
    vk_buffer_view_destroy(&device->vk, pAllocator, &view->vk);
 }

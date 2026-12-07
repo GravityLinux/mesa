@@ -949,7 +949,8 @@ apple9_compile_dag_body(nir_shader *nir, struct agx_shader_part *out,
       .atomic_count =
          util_dynarray_num_elements(&atomics, struct apple9_buffer_atomic),
       .argument_base = resources->descriptor_tables
-                          ? 2 : AGX_APPLE9_COMPUTE_VISIBLE_ARGUMENT_BASE,
+                          ? (apple10 ? AGX_APPLE9_G17G_BUFFER_TABLE_ROOT : 2)
+                          : AGX_APPLE9_COMPUTE_VISIBLE_ARGUMENT_BASE,
       .buffer_table = resources->descriptor_tables,
       /* Native mesh consumes the child grid published for the generated
        * object stage. Graphics root 3 is not the compute group-count root
@@ -1728,6 +1729,8 @@ apple9_compile_dag_body(nir_shader *nir, struct agx_shader_part *out,
       (nir->info.outputs_written & BITFIELD64_BIT(VARYING_SLOT_PSIZ));
    out->info.writes_layer_viewport = nir->info.stage == MESA_SHADER_VERTEX &&
       (nir->info.outputs_written & (VARYING_BIT_LAYER | VARYING_BIT_VIEWPORT));
+   out->info.apple9_writes_layer = nir->info.stage == MESA_SHADER_VERTEX &&
+      (nir->info.outputs_written & VARYING_BIT_LAYER);
    out->info.apple9_clip_distance_count = nir->info.stage == MESA_SHADER_VERTEX
       ? nir->info.clip_distance_array_size : 0;
    /* Interlocked fragments need the same ordered tile access as blending. */

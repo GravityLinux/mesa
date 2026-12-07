@@ -26,6 +26,8 @@ struct hk_buffer_view {
     * native_ok word, see hk_pack_texel_buffer. */
    uint8_t apple9_pbe[AGX_APPLE9_TEXTURE_TABLE_STRIDE];
    uint32_t apple9_store;
+   /* G17G PBE heap entry for storage stores (0 = none / null PBE). */
+   uint32_t apple9_pbe_index;
 };
 
 struct hk_device;

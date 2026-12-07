@@ -119,6 +119,9 @@ hk_CreateInstance(const VkInstanceCreateInfo *pCreateInfo,
       goto fail_alloc;
 
    hk_init_dri_options(instance);
+   /* HK_DEBUG_LOG=1 prints vk_error/vk_errorf messages (e.g. compile rejects
+    * behind VK_ERROR_FEATURE_NOT_PRESENT) through mesa_log. */
+   instance->vk.enable_debug_logging = debug_get_bool_option("HK_DEBUG_LOG", false);
 
    instance->vk.physical_devices.try_create_for_drm =
       hk_create_drm_physical_device;

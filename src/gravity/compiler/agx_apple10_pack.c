@@ -1353,7 +1353,8 @@ g17g_tex_template(const struct agx_apple9_vir_instr *I)
 {
    static const char *const dims[5] = {"2d", "cube", "2da", "3d", "cubea"};
    if (I->u.tex.dimension > 4 || I->u.tex.texture_uniform_bindless ||
-       I->u.tex.sampler_uniform_bindless || I->u.tex.sparse)
+       I->u.tex.sampler_uniform_bindless ||
+       (I->u.tex.sparse && (I->u.tex.lod_query || I->u.tex.multisampled)))
       return NULL;
    if (I->u.tex.multisampled) {
       const char *ms_key = I->u.tex.dimension == 2 ? "f_2dmsa" :
@@ -1407,6 +1408,19 @@ g17g_tex_template(const struct agx_apple9_vir_instr *I)
       if (!strcmp(g17g_tex_templates[i].key, key))
          return &g17g_tex_templates[i];
    }
+   /* Every *_o template is its base form plus bit 111 (constant offset
+    * enable) and the offset field at 112..123, both of which pack_sample
+    * writes, so fall back to the base form for offset variants without a
+    * template of their own (e.g. bias + min LOD clamp + offset). */
+   const size_t len = strlen(key);
+   if (*off && len > 2 && !strcmp(key + len - 2, "_o")) {
+      key[len - 2] = '\0';
+      for (unsigned i = 0; i < ARRAY_SIZE(g17g_tex_templates); ++i) {
+         if (!strcmp(g17g_tex_templates[i].key, key) &&
+             g17g_tex_templates[i].length >= 22)
+            return &g17g_tex_templates[i];
+      }
+   }
    return NULL;
 }
 
@@ -1426,7 +1440,8 @@ tex_read_ok(const struct agx_apple9_vir_instr *I)
 {
    const unsigned mask = I->u.tex.result_mask ? I->u.tex.result_mask : 0xfu;
    return I->u.tex.form == AGX_APPLE9_TEX_FORM_LOD && I->u.tex.fetch &&
-          I->u.tex.imm_lod && I->u.tex.imm_lod_uq4_2 == 0 &&
+          (I->u.tex.fetch_lod_zero ||
+           (I->u.tex.imm_lod && I->u.tex.imm_lod_uq4_2 == 0)) &&
           I->u.tex.texture_bindless && !I->u.tex.texture_uniform_bindless &&
           !I->u.tex.sampler_uniform_bindless && !I->u.tex.sparse &&
           (I->u.tex.dimension == 0 || I->u.tex.dimension == 2 ||
@@ -1546,14 +1561,26 @@ pack_sample(const struct agx_apple9_vir_instr *I,
       sampler = 2u * a9_src_at(I, sidx).value;
    }
    const unsigned slot = I->producer_scoreboard_slot;
-   if (dst + util_bitcount(mask) > 64 || pub > 62 || (pub & 1u) ||
+   if (dst + util_bitcount(mask) + I->u.tex.sparse > 64 || pub > 62 || (pub & 1u) ||
        texture > 255 || sampler > 255 ||
        slot < AGX_APPLE9_SCOREBOARD_SLOT_1 || slot > AGX_APPLE9_SCOREBOARD_SLOT_6)
       return false;
 
    uint8_t bytes[22] = {0};
-   const unsigned length = MAX2((unsigned)t->length, 14u);
+   unsigned length = MAX2((unsigned)t->length, 14u);
    memcpy(bytes, t->bytes, t->length);
+   /* Texture forms are 10 bytes, extended to 14 by bit 64 and to 22 by bit
+    * 80; every 22-byte form also carries bit 143. Bit 127 (22-byte forms
+    * only) returns a residency code after the colour registers: 0 when all
+    * texels are resident, bit 0 set otherwise (silicon, x29 spfb probe). */
+   if (I->u.tex.sparse) {
+      if (length < 22) {
+         put_bit(bytes, 80, 1);
+         put_bit(bytes, 143, 1);
+         length = 22;
+      }
+      put_bit(bytes, 127, 1);
+   }
    /* Never retire helper invocations (bit 18 = 0). */
    put_bit(bytes, 18, 0);
    put_bit(bytes, 32, 1);
@@ -1586,6 +1613,7 @@ pack_sample(const struct agx_apple9_vir_instr *I,
    if (I->u.tex.has_offset && I->u.tex.offset) {
       if (length < 22)
          return false;
+      put_bit(bytes, 111, 1);
       for (unsigned b = 0; b < 12; ++b)
          put_bit(bytes, 112 + b, (I->u.tex.offset >> b) & 1u);
    }
@@ -1829,7 +1857,21 @@ pack_image_store(const struct agx_apple9_vir_instr *I,
     *   3D(3):            bit27=0, bit44=1, bit70=0, bit71=1, bit91=1, bit128=1
     *   Cube(1):          bit27=0, bit44=0, bit70=1, bit71=0, bit91=1, bit128=1
     *   CubeArray(4):     bit27=1, bit44=1, bit70=1, bit71=1, bit91=0, bit128=0 */
-   switch (I->u.tex.dimension) {
+   static int dimexp = -1;
+   if (dimexp < 0) {
+      const char *e = getenv("AGX_G17G_IMGW_DIM");
+      dimexp = e ? atoi(e) : 1;
+   }
+   if (dimexp == 1) {
+      /* Silicon-verified M5 encoding (old Gravity packer): one form for
+       * every dimension. */
+      put_bit(bytes, 27, 1);
+      put_bit(bytes, 44, 0);
+      put_bit(bytes, 70, 0);
+      put_bit(bytes, 71, 0);
+      put_bit(bytes, 91, 1);
+      put_bit(bytes, 128, 1);
+   } else switch (I->u.tex.dimension) {
    case 0: /* 2D */
    case 5: /* 1D */
       put_bit(bytes, 27, 0);
@@ -2620,6 +2662,17 @@ pack_float2_native(const struct agx_apple9_vir_instr *I, unsigned dst,
 static bool
 pub_mov_is_short(const struct agx_apple9_vir_instr *I)
 {
+   /* The 4-byte compact publication move is unverified on M5 silicon and
+    * texture/image parameter tuples written with it misbehave there (old
+    * Gravity always used the 10-byte logic export). AGX_G17G_SHORT_PUBMOV=1
+    * re-enables it for experiments. */
+   static int short_ok = -1;
+   if (short_ok < 0) {
+      const char *e = getenv("AGX_G17G_SHORT_PUBMOV");
+      short_ok = e ? atoi(e) : 0;
+   }
+   if (!short_ok)
+      return false;
    const unsigned mode = I->immediate & AGX_APPLE9_PUB_MOV_MODE_MASK;
    return !(I->immediate & ~AGX_APPLE9_PUB_MOV_MODE_MASK) &&
           mode == AGX_APPLE9_PUB_MOV_NORMAL &&
@@ -3142,7 +3195,14 @@ agx_apple10_pack(const struct agx_apple9_vir_instr *I,
          wait[0] = 0x07;
       for (unsigned i = 0; i < 6; ++i)
          put_bit(wait, 42 + i, (I->immediate >> i) & 1u);
-      put_bit(wait, 30, 1);
+      /* Old Gravity's silicon-verified standalone wait leaves bit 30 clear;
+       * AGX_G17G_WAIT_B30=1 restores it for experiments. */
+      static int b30 = -1;
+      if (b30 < 0) {
+         const char *e = getenv("AGX_G17G_WAIT_B30");
+         b30 = e ? atoi(e) : 0;
+      }
+      put_bit(wait, 30, b30);
       emit(packed, wait, sizeof(wait));
       return true;
    }
@@ -3450,7 +3510,10 @@ agx_apple10_pack(const struct agx_apple9_vir_instr *I,
       emit(packed, bytes, 10);
       goto done;
    default:
-      if ((I->immediate != 0 && I->immediate != 3) ||
+      /* The Apple9 special immediate is a width hint (2 half, 3 f32); G17G
+       * takes the width from the opcode, so both share one encoding. The
+       * cube-map coordinate path emits FRCP with 2. */
+      if (I->immediate > 3 || I->immediate == 1 ||
           !gather_operands(I, 1, ops) ||
           !pack_special(I, dst, &ops[0], bytes))
          goto fail;
@@ -3466,5 +3529,22 @@ done:
 fail:
    if (reason && !*reason)
       *reason = "Apple10 instruction form is not supported";
+   if (debug_get_bool_option("AGX_G17G_PACK_LOG", false)) {
+      fprintf(stderr, "G17G_PACK_REJECT op=%u nr_srcs=%u imm=0x%x dst=%u.%u comps=%u",
+              I->op, I->nr_srcs, I->immediate, I->dst.kind, I->dst.value,
+              I->dst.comps);
+      for (unsigned s = 0; s < I->nr_srcs; ++s)
+         fprintf(stderr, " s%u=%u.%u", s, a9_src_at(I, s).kind, a9_src_at(I, s).value);
+      if (I->op == AGX_APPLE9_VIR_TEXTURE_SAMPLE)
+         fprintf(stderr, " tex[form=%u dim=%u sh=%u ga=%u fe=%u mlod=%u lq=%u off=%u/0x%x sp=%u tb=%u sb=%u tub=%u sub=%u mask=0x%x slot=%u wait=0x%x ms=%u tmpl=%d]",
+                 I->u.tex.form, I->u.tex.dimension, I->u.tex.shadow, I->u.tex.gather,
+                 I->u.tex.fetch, I->u.tex.min_lod, I->u.tex.lod_query,
+                 I->u.tex.has_offset, I->u.tex.offset, I->u.tex.sparse,
+                 I->u.tex.texture_bindless, I->u.tex.sampler_bindless,
+                 I->u.tex.texture_uniform_bindless, I->u.tex.sampler_uniform_bindless,
+                 I->u.tex.result_mask, I->producer_scoreboard_slot, I->wait_mask,
+                 I->u.tex.multisampled, g17g_tex_template(I) != NULL);
+      fprintf(stderr, "\n");
+   }
    return false;
 }

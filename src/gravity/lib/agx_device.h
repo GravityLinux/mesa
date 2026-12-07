@@ -114,6 +114,9 @@ struct agx_device {
    /* VMA heaps */
    simple_mtx_t vma_lock;
    uint64_t shader_base;
+   /* G17G (Apple10) storage PBE heap base (u2:u3 for USC-aperture
+    * descriptors), 0 when unused. See hk_g17g_pbe_alloc. */
+   uint64_t g17g_pbe_base;
    struct util_vma_heap main_heap;
    struct util_vma_heap usc_heap;
    struct util_vma_heap context_heap;

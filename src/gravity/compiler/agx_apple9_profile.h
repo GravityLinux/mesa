@@ -63,6 +63,12 @@ agx_apple9_max_preamble_bytes(bool compute)
 /* Descriptor ABI roots: texture, sampler, buffer, group counts, shared, reserved. */
 #define AGX_APPLE9_COMPUTE_GROUPS_ROOT 3
 #define AGX_APPLE9_COMPUTE_SHARED_ARGUMENT 4
+/* G17G (Apple10) takes texture, PBE and sampler table bases from roots 0-2
+ * (u0:u1, u2:u3, u4:u5), so the descriptor ABI's buffer table moves from
+ * root 2 to root 5. The compiler and the launch record must agree. */
+#ifndef AGX_APPLE9_G17G_BUFFER_TABLE_ROOT
+#define AGX_APPLE9_G17G_BUFFER_TABLE_ROOT 5
+#endif
 /* Conservative per-invocation limit exercised on T8132 in all three stages. */
 #define AGX_APPLE9_MAX_SCRATCH_BYTES 32768
 /* Workgroup memory, as Metal's threadgroup memory limit on M4. */

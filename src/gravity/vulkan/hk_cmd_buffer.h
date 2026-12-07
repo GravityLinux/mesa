@@ -1077,6 +1077,11 @@ struct hk_cmd_op {
 struct hk_cmd_buffer {
    struct vk_command_buffer vk;
 
+   /* Texture (and on G17G, PBE) table root for the next precompiled libagx
+    * dispatches, 0 for shader_base. Lets a meta kernel index its own small
+    * table, inside the G17G 2^16-entry image-store PBE window. */
+   uint64_t apple9_precomp_textures;
+
    struct {
       struct hk_graphics_state gfx;
       struct hk_compute_state cs;

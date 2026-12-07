@@ -379,7 +379,7 @@ hk_apple9_init_render_stage(struct hk_shader *s)
       .per_vertex_count = i->apple9_per_vertex_count,
       .writes_point_size = i->apple9_writes_point_size,
       .writes_layer_viewport = i->writes_layer_viewport,
-      .writes_layer = s->info.apple9_writes_layer,
+      .writes_layer = i->apple9_writes_layer,
       .clip_distance_count = i->apple9_clip_distance_count,
       .render_targets = s->info.apple9_render_targets,
       .image_mask = i->apple9_image_mask,
@@ -677,9 +677,9 @@ hk_apple9_finish_shader(struct hk_device *dev, struct hk_shader *shader,
    shader->code_size = shader->b.info.binary_size;
    shader->info.clip_distance_array_size = nir->info.clip_distance_array_size;
    shader->info.cull_distance_array_size = nir->info.cull_distance_array_size;
-   shader->info.apple9_writes_layer =
-      nir->info.stage == MESA_SHADER_VERTEX &&
-      !!(nir->info.outputs_written & VARYING_BIT_LAYER);
+   /* The compiler lowers the layer store to a generic output slot, so
+    * nir->info.outputs_written no longer carries VARYING_BIT_LAYER here. */
+   shader->info.apple9_writes_layer = shader->b.info.apple9_writes_layer;
    shader->info.uses_neural =
       shader->b.info.uses_neural || shader->info.apple9.uses_neural;
    VkResult result = hk_copy_shader_constant_data(dev, shader, nir);

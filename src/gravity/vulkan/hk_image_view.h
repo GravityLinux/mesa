@@ -44,6 +44,9 @@ struct hk_image_view {
       struct hk_apple9_image_part apple9_sampled, apple9_ia;
    } planes[3];
    struct hk_apple9_storage_descriptor apple9_storage;
+   /* G17G PBE heap entries owned by apple9_storage.pbe_index (one per layer
+    * or 3D slice for layered views). */
+   uint32_t g17g_pbe_count;
 };
 
 VK_DEFINE_NONDISP_HANDLE_CASTS(hk_image_view, vk.base, VkImageView,

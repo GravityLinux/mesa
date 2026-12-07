@@ -35,8 +35,11 @@ poly_tcs_unrolled_id(constant struct poly_tess_params *p, uint3 wg_id)
  * Therefore we do a simple load. No bounds checking needed.
  */
 uint32_t
-poly_load_tes_index(constant struct poly_tess_params *p, uint32_t index)
+poly_load_tes_index(global struct poly_tess_params *p, uint32_t index)
 {
+   /* p->index_buffer is written on the GPU by the prefix-sum pass after the
+    * CPU uploaded the params, so it must not be read as constant memory.
+    */
    /* Swap second and third vertices of each triangle to flip winding order
     * dynamically if needed.
     */

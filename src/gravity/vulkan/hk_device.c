@@ -177,6 +177,155 @@ hk_device_finish_usc_heap(struct hk_device *dev)
    simple_mtx_destroy(&dev->usc_heap_lock);
 }
 
+/* 2^16 entries: the G17G image-store PBE index window (see hk_device.h). */
+#define HK_G17G_PBE_ENTRIES 65536u
+
+static uint32_t
+hk_g17g_pbe_hash(const void *key)
+{
+   return _mesa_hash_data(key, AGX_APPLE9_TEXTURE_TABLE_STRIDE);
+}
+
+static bool
+hk_g17g_pbe_equal(const void *a, const void *b)
+{
+   return !memcmp(a, b, AGX_APPLE9_TEXTURE_TABLE_STRIDE);
+}
+
+VkResult
+hk_g17g_pbe_init(struct hk_device *dev)
+{
+   if (!agx_is_apple10(&dev->dev))
+      return VK_SUCCESS;
+   const size_t size =
+      (size_t)HK_G17G_PBE_ENTRIES * AGX_APPLE9_TEXTURE_TABLE_STRIDE;
+   dev->g17g_pbe.bo = agx_bo_create(&dev->dev, size, 0, 0, "G17G storage PBEs");
+   if (!dev->g17g_pbe.bo)
+      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+   uint8_t *map = agx_bo_map(dev->g17g_pbe.bo);
+   if (!map) {
+      agx_bo_unreference(&dev->dev, dev->g17g_pbe.bo);
+      dev->g17g_pbe.bo = NULL;
+      return VK_ERROR_OUT_OF_HOST_MEMORY;
+   }
+   memset(map, 0, size);
+   agx_apple9_set_null_pbe(map);
+   dev->g17g_pbe.shared =
+      _mesa_hash_table_create(NULL, hk_g17g_pbe_hash, hk_g17g_pbe_equal);
+   if (!dev->g17g_pbe.shared) {
+      agx_bo_unreference(&dev->dev, dev->g17g_pbe.bo);
+      dev->g17g_pbe.bo = NULL;
+      return VK_ERROR_OUT_OF_HOST_MEMORY;
+   }
+   simple_mtx_init(&dev->g17g_pbe.lock, mtx_plain);
+   /* Offsets are indices times the stride; entry 0 stays the null PBE (and
+    * the VMA heap cannot return offset 0 anyway). */
+   util_vma_heap_init(&dev->g17g_pbe.vma, AGX_APPLE9_TEXTURE_TABLE_STRIDE,
+                      (uint64_t)(HK_G17G_PBE_ENTRIES - 1) *
+                         AGX_APPLE9_TEXTURE_TABLE_STRIDE);
+   dev->g17g_pbe.vma.alloc_high = false;
+   dev->dev.g17g_pbe_base = dev->g17g_pbe.bo->va->addr;
+   return VK_SUCCESS;
+}
+
+void
+hk_g17g_pbe_finish(struct hk_device *dev)
+{
+   if (!dev->g17g_pbe.bo)
+      return;
+   _mesa_hash_table_destroy(dev->g17g_pbe.shared, NULL);
+   util_vma_heap_finish(&dev->g17g_pbe.vma);
+   simple_mtx_destroy(&dev->g17g_pbe.lock);
+   agx_bo_unreference(&dev->dev, dev->g17g_pbe.bo);
+   dev->g17g_pbe.bo = NULL;
+   dev->dev.g17g_pbe_base = 0;
+}
+
+static uint32_t
+hk_g17g_pbe_alloc_locked(struct hk_device *dev, const uint8_t *pbe,
+                         unsigned count)
+{
+   const uint64_t size = (uint64_t)count * AGX_APPLE9_TEXTURE_TABLE_STRIDE;
+   uint64_t offset = count ? util_vma_heap_alloc(&dev->g17g_pbe.vma, size,
+                                                 AGX_APPLE9_TEXTURE_TABLE_STRIDE)
+                           : 0;
+   if (!offset) {
+      if (!dev->g17g_pbe.warned)
+         mesa_logw("hk: G17G storage PBE heap exhausted (%u entries); "
+                   "image stores through new views are dropped",
+                   HK_G17G_PBE_ENTRIES);
+      dev->g17g_pbe.warned = true;
+      return 0;
+   }
+   memcpy((uint8_t *)agx_bo_map(dev->g17g_pbe.bo) + offset, pbe, size);
+   return (uint32_t)(offset / AGX_APPLE9_TEXTURE_TABLE_STRIDE);
+}
+
+/* Copy a packed PBE into the heap; returns its index, 0 (the null PBE) when
+ * the heap is unused or full. */
+uint32_t
+hk_g17g_pbe_alloc(struct hk_device *dev, const uint8_t *pbe)
+{
+   if (!dev->g17g_pbe.bo)
+      return 0;
+   simple_mtx_lock(&dev->g17g_pbe.lock);
+   uint32_t index = hk_g17g_pbe_alloc_locked(dev, pbe, 1);
+   simple_mtx_unlock(&dev->g17g_pbe.lock);
+   return index;
+}
+
+/* count consecutive entries (PBE i at index + i), 0 on failure. */
+uint32_t
+hk_g17g_pbe_alloc_n(struct hk_device *dev, const uint8_t *pbes, unsigned count)
+{
+   if (!dev->g17g_pbe.bo)
+      return 0;
+   simple_mtx_lock(&dev->g17g_pbe.lock);
+   uint32_t index = hk_g17g_pbe_alloc_locked(dev, pbes, count);
+   simple_mtx_unlock(&dev->g17g_pbe.lock);
+   return index;
+}
+
+uint32_t
+hk_g17g_pbe_get_shared(struct hk_device *dev, const uint8_t *pbe)
+{
+   if (!dev->g17g_pbe.bo)
+      return 0;
+   simple_mtx_lock(&dev->g17g_pbe.lock);
+   uint32_t index = 0;
+   struct hash_entry *he = _mesa_hash_table_search(dev->g17g_pbe.shared, pbe);
+   if (he) {
+      index = (uint32_t)(uintptr_t)he->data;
+   } else {
+      void *key = ralloc_memdup(dev->g17g_pbe.shared, pbe,
+                                AGX_APPLE9_TEXTURE_TABLE_STRIDE);
+      index = key ? hk_g17g_pbe_alloc_locked(dev, pbe, 1) : 0;
+      if (index)
+         _mesa_hash_table_insert(dev->g17g_pbe.shared, key,
+                                 (void *)(uintptr_t)index);
+   }
+   simple_mtx_unlock(&dev->g17g_pbe.lock);
+   return index;
+}
+
+void
+hk_g17g_pbe_free_n(struct hk_device *dev, uint32_t index, unsigned count)
+{
+   if (!index || !count || !dev->g17g_pbe.bo)
+      return;
+   simple_mtx_lock(&dev->g17g_pbe.lock);
+   util_vma_heap_free(&dev->g17g_pbe.vma,
+                      (uint64_t)index * AGX_APPLE9_TEXTURE_TABLE_STRIDE,
+                      (uint64_t)count * AGX_APPLE9_TEXTURE_TABLE_STRIDE);
+   simple_mtx_unlock(&dev->g17g_pbe.lock);
+}
+
+void
+hk_g17g_pbe_free(struct hk_device *dev, uint32_t index)
+{
+   hk_g17g_pbe_free_n(dev, index, 1);
+}
+
 static VkResult
 hk_check_status(struct vk_device *device)
 {
@@ -344,6 +493,10 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
    }
    hk_apple9_compute_sysvals(dev, sysvals_map);
 
+   result = hk_g17g_pbe_init(dev);
+   if (result != VK_SUCCESS)
+      goto fail_samplers;
+
    result = hk_upload_rodata(dev);
    if (result != VK_SUCCESS)
       goto fail_samplers;
@@ -449,6 +602,7 @@ fail_precomp:
 fail_rodata:
    agx_bo_unreference(&dev->dev, dev->rodata.bo);
 fail_samplers:
+   hk_g17g_pbe_finish(dev);
    if (dev->apple9_fetch_sampler)
       agx_bo_unreference(&dev->dev, dev->apple9_fetch_sampler);
    if (dev->apple9_compute_sysvals)
@@ -501,6 +655,7 @@ hk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
    simple_mtx_destroy(&dev->apple9_tile_helpers.lock);
    simple_mtx_destroy(&dev->sparse_buffers.lock);
 
+   hk_g17g_pbe_finish(dev);
    if (dev->apple9_fetch_sampler)
       agx_bo_unreference(&dev->dev, dev->apple9_fetch_sampler);
    if (dev->apple9_compute_sysvals)

@@ -673,19 +673,46 @@ hk_apple9_init_view_descriptors(struct hk_device *dev,
                                     : view->vk.base_array_layer;
             unsigned count = slices ? view->vk.storage.z_slice_count
                              : layered ? view->vk.layer_count : 1;
+            const unsigned base_level = block_view ? view->vk.base_mip_level : 0;
             uint64_t base = hk_image_base_address(image, image_plane) +
-               ail_get_layer_level_B(layout, first,
-                                     block_view ? view->vk.base_mip_level : 0);
+               ail_get_layer_level_B(layout, first, base_level);
             ok = agx_apple9_pack_pbe(
                storage->pbe, dev->dev.chip, pbe_fmt, &pbe_layout, base, 0,
                pbe_level, count, layered,
                layered ? AGX_TEXTURE_DIMENSION_2D_ARRAY
                        : AGX_TEXTURE_DIMENSION_2D);
+            if (ok && layered && dev->g17g_pbe.bo) {
+               /* G17G layered PBEs drop the layer (every layer of a 2D-array
+                * store lands in layer 0 on M5), so give each layer or 3D
+                * slice its own 2D PBE, indexed pbe_index + layer, as the
+                * silicon-verified old driver did. */
+               uint8_t *pbes = malloc((size_t)count * AGX_APPLE9_TEXTURE_TABLE_STRIDE);
+               ok = pbes != NULL;
+               for (unsigned i = 0; ok && i < count; ++i) {
+                  uint64_t layer_base = hk_image_base_address(image, image_plane) +
+                     ail_get_layer_level_B(layout, first + i, base_level);
+                  ok = agx_apple9_pack_pbe(
+                     pbes + i * AGX_APPLE9_TEXTURE_TABLE_STRIDE, dev->dev.chip,
+                     pbe_fmt, &pbe_layout, layer_base, 0, pbe_level, 1, false,
+                     AGX_TEXTURE_DIMENSION_2D);
+               }
+               if (ok) {
+                  storage->pbe_index = hk_g17g_pbe_alloc_n(dev, pbes, count);
+                  view->g17g_pbe_count = storage->pbe_index ? count : 0;
+               }
+               free(pbes);
+               goto pbe_done;
+            }
          }
       }
-      if (!ok)
+      if (!ok) {
          agx_apple9_set_null_pbe(storage->pbe);
+      } else {
+         storage->pbe_index = hk_g17g_pbe_alloc(dev, storage->pbe);
+         view->g17g_pbe_count = storage->pbe_index ? 1 : 0;
+      }
    }
+pbe_done:
    return VK_SUCCESS;
 }
 
@@ -770,6 +797,7 @@ hk_DestroyImageView(VkDevice _device, VkImageView imageView,
    if (!view)
       return;
 
+   hk_g17g_pbe_free_n(dev, view->apple9_storage.pbe_index, view->g17g_pbe_count);
    vk_image_view_finish(&view->vk);
    vk_free2(&dev->vk.alloc, pAllocator, view);
 }

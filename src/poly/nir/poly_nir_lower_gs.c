@@ -543,6 +543,8 @@ lower_id(nir_builder *b, nir_intrinsic_instr *intr, void *data)
  * summed prior to running the real geometry shader. This is skipped if the
  * counts are statically known.
  */
+static void strip_user_side_effects(nir_shader *shader);
+
 static nir_shader *
 create_geometry_count_shader(nir_shader *gs, struct lower_gs_state *state)
 {
@@ -555,6 +557,9 @@ create_geometry_count_shader(nir_shader *gs, struct lower_gs_state *state)
    } else {
       shader->info.name = "count";
    }
+
+   /* The main geometry shader performs the side effects. */
+   strip_user_side_effects(shader);
 
    NIR_PASS(_, shader, nir_shader_intrinsics_pass, lower_gs_count_instr,
             nir_metadata_control_flow, state);
@@ -744,6 +749,22 @@ strip_side_effect_from_main(nir_builder *b, nir_intrinsic_instr *intr,
    }
 }
 
+/* Remove user stores, image stores and result-less atomics, then the code
+ * that only fed them. */
+static void
+strip_user_side_effects(nir_shader *shader)
+{
+   bool progress;
+   do {
+      progress = false;
+      NIR_PASS(progress, shader, nir_shader_intrinsics_pass,
+               strip_side_effect_from_main, nir_metadata_control_flow,
+               (void *)true);
+      NIR_PASS(progress, shader, nir_opt_dce);
+      NIR_PASS(progress, shader, nir_opt_dead_cf);
+   } while (progress);
+}
+
 /*
  * The stream # is encoded into the lower bits of an index. The stream
  * multiplier is the factor to multiply vertex IDs before adding the stream #.
@@ -765,6 +786,14 @@ create_gs_rast_shader(const nir_shader *gs, const struct lower_gs_state *state,
 {
    /* Don't muck up the original shader */
    nir_shader *shader = nir_shader_clone(NULL, gs);
+
+   /* The pre-rasterization compute shader performs each invocation's memory
+    * side effects exactly once. This shader runs once per output vertex, so
+    * repeating them here multiplies the work (and the writes) by the vertex
+    * count: a store loop in the GS then runs per vertex on the vertex
+    * pipeline and can trip its watchdog. Atomics whose results are used stay.
+    */
+   strip_user_side_effects(shader);
 
    /* Turn into a vertex shader run only for rasterization. Transform feedback
     * was handled in the prepass.
@@ -1495,16 +1524,9 @@ lower_gs(nir_shader *gs, nir_shader **gs_count, nir_shader **gs_copy,
    else
       *gs_count = NULL;
 
-   /* Strip stores and atomics */
-   do {
-      progress = false;
-      NIR_PASS(progress, gs, nir_shader_intrinsics_pass,
-               strip_side_effect_from_main, nir_metadata_control_flow,
-               (void *)true);
-
-      NIR_PASS(progress, gs, nir_opt_dce);
-      NIR_PASS(progress, gs, nir_opt_dead_cf);
-   } while (progress);
+   /* The main shader runs exactly once per invocation and keeps the user
+    * stores and atomics; the count and rasterization shaders drop them.
+    */
 
    NIR_PASS(_, gs, nir_shader_intrinsics_pass, lower_gs_instr,
             nir_metadata_none, &gs_state);
@@ -1525,17 +1547,6 @@ lower_gs(nir_shader *gs, nir_shader **gs_count, nir_shader **gs_copy,
       NIR_PASS(progress, gs, nir_opt_dce);
       NIR_PASS(progress, gs, nir_opt_loop_unroll);
 
-   } while (progress);
-
-   /* Strip remaining atomics, but not stores - since those are from us */
-   do {
-      progress = false;
-      NIR_PASS(progress, gs, nir_shader_intrinsics_pass,
-               strip_side_effect_from_main, nir_metadata_control_flow,
-               (void *)false);
-
-      NIR_PASS(progress, gs, nir_opt_dce);
-      NIR_PASS(progress, gs, nir_opt_dead_cf);
    } while (progress);
 
    /* All those variables we created should've gone away by now */

@@ -1957,8 +1957,18 @@ apple9_lower_dag_scalar(struct apple9_dag_lower *lower, nir_scalar scalar)
                                    sampler, bias);
             }
          }
-         if (fetch && result != AGX_APPLE9_VREG_INVALID)
-            agx_apple9_block_last_instr(lower->program.current_block)->u.tex.fetch = true;
+         if (fetch && result != AGX_APPLE9_VREG_INVALID) {
+            struct agx_apple9_vir_instr *f =
+               agx_apple9_block_last_instr(lower->program.current_block);
+            f->u.tex.fetch = true;
+            /* A level-0 fetch can use the native G17G tex_read form. */
+            int level = nir_tex_instr_src_index(tex, nir_tex_src_lod);
+            f->u.tex.fetch_lod_zero =
+               lod_source >= 0 && nir_src_is_const(tex->src[lod_source].src) &&
+               !nir_src_as_uint(tex->src[lod_source].src) &&
+               (level < 0 || (nir_src_is_const(tex->src[level].src) &&
+                              !nir_src_as_uint(tex->src[level].src)));
+         }
       } else {
          result = a9_tex_2d(
             &lower->program, coords, false, 0, texture,
@@ -4935,8 +4945,12 @@ apple9_emit_block(struct apple9_dag_lower *lower, struct util_dynarray *stores,
                   result = a9_tex_lod(&lower->program, coords, packed_lod, 0,
                                       sampler, false);
                }
-               if (result != AGX_APPLE9_VREG_INVALID)
-                  agx_apple9_block_last_instr(lower->program.current_block)->u.tex.fetch = true;
+               if (result != AGX_APPLE9_VREG_INVALID) {
+                  struct agx_apple9_vir_instr *f =
+                     agx_apple9_block_last_instr(lower->program.current_block);
+                  f->u.tex.fetch = true;
+                  f->u.tex.fetch_lod_zero = lod_zero;
+               }
             }
             if (result == AGX_APPLE9_VREG_INVALID) {
                lower->reason = "could not emit Apple9 native image load";

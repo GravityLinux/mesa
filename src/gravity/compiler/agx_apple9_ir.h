@@ -931,6 +931,8 @@ union agx_apple9_vir_extra {
       bool texture_uniform_bindless : 1;
       bool sampler_uniform_bindless : 1;
       bool imm_lod : 1;
+      /* Texel fetch whose LOD (and level) is the constant 0. */
+      bool fetch_lod_zero : 1;
       /* Storage image is writeonly (ACCESS_NON_READABLE): Apple10 may defer texture fence. */
       bool image_write_only : 1;
       uint8_t _pad : 1;

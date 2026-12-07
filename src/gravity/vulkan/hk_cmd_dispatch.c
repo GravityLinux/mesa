@@ -63,6 +63,10 @@ hk_cdm_compute_barrier(struct hk_device *dev, struct hk_cs *cs)
    assert(cs->current + AGX_CDM_BARRIER_LENGTH < cs->end &&
           "caller must ensure space");
 
+   if (getenv("HK_TMP_FULLBAR")) {
+      hk_cdm_cache_flush(dev, cs);
+      return;
+   }
    if (hk_device_has_va_alias(dev)) {
       if (!hk_apple9_va_alias_uses_0x170(dev)) {
          hk_cdm_cache_flush(dev, cs);
@@ -373,7 +377,8 @@ hk_apple9_dispatch(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
          vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
          return;
       }
-      textures = dev->dev.shader_base;
+      textures = cmd->apple9_precomp_textures ? cmd->apple9_precomp_textures
+                                              : dev->dev.shader_base;
       samplers = dev->apple9_fetch_sampler->va->addr;
    }
 
@@ -506,7 +511,10 @@ hk_apple9_dispatch(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       uint32_t *tail =
          (uint32_t *)((uint8_t *)cs->current + record_size -
                       AGX_CDM_BARRIER_LENGTH);
-      if (hk_device_has_va_alias(dev)) {
+      if (getenv("HK_TMP_FULLBAR")) {
+         agx_cdm_barrier(tail, dev->dev.chip);
+         full_tail_flush = true;
+      } else if (hk_device_has_va_alias(dev)) {
          const uint32_t word = hk_apple9_va_alias_barrier_word(dev);
          *tail = word;
          if (word == 0x60000170u)

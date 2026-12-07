@@ -81,6 +81,7 @@
 
 #include "hk_shader_priv.h"
 
+
 static void
 shared_var_info(const struct glsl_type *type, unsigned *size, unsigned *align)
 {
@@ -2030,7 +2031,6 @@ hk_apple9_texture_load(nir_builder *b, nir_intrinsic_instr *intr,
       offsetof(struct hk_apple9_storage_descriptor, texture)), 5);
    nir_def *zero = nir_imm_int(b, 0);
    nir_def *fetched;
-
    if (dim == GLSL_SAMPLER_DIM_BUF) {
       nir_def *elements = nir_load_global_constant(b, 1, 32,
          nir_iadd_imm(b, desc,
@@ -2140,10 +2140,25 @@ hk_apple9_texture_load(nir_builder *b, nir_intrinsic_instr *intr,
  * block-texel aliases, POT mip tails, and null descriptors where extent == 0).
  * Sparse-resident images map scratch_bo read-write in their primary VA, so
  * unbound writes discard cleanly without per-store residency checks. */
+/* PBE table index of a storage descriptor's PBE: the inline copy at offset
+ * 64 relative to shader_base, or on G17G its PBE heap index (G17G image
+ * stores only reach 2^16 PBE entries past u2:u3). */
+static nir_def *
+hk_apple9_pbe_index(nir_builder *b, nir_def *desc, bool g17g_pbe_heap)
+{
+   if (g17g_pbe_heap)
+      return nir_load_global_constant(b, 1, 32,
+         nir_iadd_imm(b, desc,
+                      offsetof(struct hk_apple9_storage_descriptor, pbe_index)),
+         .align_mul = 4, .access = ACCESS_UNIFORM_SAFE_AGX);
+   return nir_ushr_imm(b, nir_iadd_imm(b, nir_u2u32(b, desc),
+      offsetof(struct hk_apple9_storage_descriptor, pbe)), 5);
+}
+
 static void
 hk_apple9_native_store(nir_builder *b, nir_intrinsic_instr *intr,
                        nir_def *desc, nir_def *coord,
-                       enum gl_access_qualifier access)
+                       enum gl_access_qualifier access, bool g17g_pbe_heap)
 {
    enum glsl_sampler_dim dim = nir_intrinsic_image_dim(intr);
    enum pipe_format format = nir_intrinsic_format(intr);
@@ -2187,8 +2202,7 @@ hk_apple9_native_store(nir_builder *b, nir_intrinsic_instr *intr,
    if (helpers)
       nir_push_if(b, nir_inot(b, nir_is_helper_invocation(b, 1)));
 
-   nir_def *index = nir_ushr_imm(b, nir_iadd_imm(b, nir_u2u32(b, desc),
-      offsetof(struct hk_apple9_storage_descriptor, pbe)), 5);
+   nir_def *index = hk_apple9_pbe_index(b, desc, g17g_pbe_heap);
 
    if (ms) {
       nir_def *in_bounds = hk_apple9_in_bounds(b, raw_x, raw_y, raw_z,
@@ -2234,11 +2248,32 @@ hk_apple9_native_store(nir_builder *b, nir_intrinsic_instr *intr,
       nir_push_else(b, NULL);
       nir_def *nat_x = hk_apple9_clip_x(b, raw_x, raw_y, raw_z, zero, ext,
                                         dim, true, false, max_coord);
-      nir_def *nat_xyz = nir_vec3(b, nat_x, raw_y, raw_z);
-      nir_image_store_apple9_agx(b, index, nat_xyz, padded_data,
-         .access = access, .src_type = type,
-         .image_dim = GLSL_SAMPLER_DIM_2D, .image_array = true);
+      if (g17g_pbe_heap) {
+         nir_def *layer = nir_umin(b, raw_z,
+            nir_iadd_imm(b, nir_umax_imm(b, nir_channel(b, ext, 2), 1), -1));
+         nir_image_store_apple9_agx(b, nir_iadd(b, index, layer),
+            nir_vec3(b, nat_x, raw_y, zero), padded_data,
+            .access = access, .src_type = type,
+            .image_dim = GLSL_SAMPLER_DIM_2D, .image_array = false);
+      } else {
+         nir_def *nat_xyz = nir_vec3(b, nat_x, raw_y, raw_z);
+         nir_image_store_apple9_agx(b, index, nat_xyz, padded_data,
+            .access = access, .src_type = type,
+            .image_dim = GLSL_SAMPLER_DIM_2D, .image_array = true);
+      }
       nir_pop_if(b, NULL);
+   } else if (g17g_pbe_heap && native_array) {
+      /* One 2D PBE per layer/slice (see hk_image_view.c): OOB layers are
+       * already clipped through x; clamp the layer so the index stays
+       * within the view's entries. */
+      nir_def *x = hk_apple9_clip_x(b, raw_x, raw_y, raw_z, zero, ext,
+                                    dim, native_array, false, max_coord);
+      nir_def *layer = nir_umin(b, raw_z,
+         nir_iadd_imm(b, nir_umax_imm(b, nir_channel(b, ext, 2), 1), -1));
+      nir_image_store_apple9_agx(b, nir_iadd(b, index, layer),
+         nir_vec3(b, x, raw_y, zero), padded_data,
+         .access = access, .src_type = type,
+         .image_dim = GLSL_SAMPLER_DIM_2D, .image_array = false);
    } else {
       nir_def *x = hk_apple9_clip_x(b, raw_x, raw_y, raw_z, zero, ext,
                                     dim, native_array, false, max_coord);
@@ -2268,7 +2303,8 @@ hk_apple9_native_store(nir_builder *b, nir_intrinsic_instr *intr,
 static void
 hk_apple9_native_buffer_store(nir_builder *b, nir_intrinsic_instr *intr,
                               nir_def *desc, nir_def *x, bool residency,
-                              enum gl_access_qualifier access)
+                              enum gl_access_qualifier access,
+                              bool g17g_pbe_heap)
 {
    x = nir_u2u32(b, x);
    nir_def *elements = nir_load_global_constant(b, 1, 32,
@@ -2285,8 +2321,7 @@ hk_apple9_native_buffer_store(nir_builder *b, nir_intrinsic_instr *intr,
    nir_def *xyz = nir_vec3(b, nir_iand_imm(b, e, AGX_TEXTURE_BUFFER_WIDTH - 1),
                            nir_ushr_imm(b, e, util_logbase2(AGX_TEXTURE_BUFFER_WIDTH)),
                            nir_imm_int(b, 0));
-   nir_def *index = nir_ushr_imm(b, nir_iadd_imm(b, nir_u2u32(b, desc),
-      offsetof(struct hk_apple9_storage_descriptor, pbe)), 5);
+   nir_def *index = hk_apple9_pbe_index(b, desc, g17g_pbe_heap);
    nir_def *data = intr->src[3].ssa;
    nir_alu_type type = nir_intrinsic_src_type(intr);
    nir_alu_type base = nir_alu_type_get_base_type(type);
@@ -2671,6 +2706,8 @@ struct hk_apple9_atomic_binding {
 struct hk_apple9_storage_lowering {
    /* Test residency before native stores to sparse residency buffers. */
    bool buffer_residency;
+   /* Index PBEs through the G17G device PBE heap (pbe_index). */
+   bool g17g_pbe_heap;
    /* True when hk_apple9_promote_deref_image_atomic_coherency() already
     * analyzed all image ops before descriptor lowering. */
    bool deref_atomics_checked;
@@ -2832,10 +2869,11 @@ hk_apple9_lower_storage_image(nir_builder *b, nir_intrinsic_instr *intr,
       nir_def_replace(&intr->def, res);
    } else if (dim == GLSL_SAMPLER_DIM_BUF) {
       hk_apple9_native_buffer_store(b, intr, desc, nir_channel(b, coord, 0),
-                                    lower->buffer_residency, access);
+                                    lower->buffer_residency, access,
+                                    lower->g17g_pbe_heap);
       nir_instr_remove(&intr->instr);
    } else {
-      hk_apple9_native_store(b, intr, desc, coord, access);
+      hk_apple9_native_store(b, intr, desc, coord, access, lower->g17g_pbe_heap);
       nir_instr_remove(&intr->instr);
    }
 
@@ -3845,6 +3883,7 @@ hk_lower_nir(struct hk_device *dev, nir_shader *nir,
             hk_apple9_lower_texel_buffer, nir_metadata_none, NULL);
    struct hk_apple9_storage_lowering lower = {
       .buffer_residency = (features & HK_FEAT_STORE_BUFFER_RESIDENCY) != 0,
+      .g17g_pbe_heap = dev->dev.g17g_pbe_base != 0,
       .deref_atomics_checked = deref_atomics_checked,
    };
    hk_apple9_scan_image_atomics(nir, &lower);

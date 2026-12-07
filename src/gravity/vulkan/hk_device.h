@@ -13,6 +13,7 @@
 #include "util/simple_mtx.h"
 #include "util/u_queue.h"
 #include "util/u_dynarray.h"
+#include "util/vma.h"
 #include "agx_libagx.h"
 #include "agx_hw.h"
 #include "hk_cmd_pool.h"
@@ -170,6 +171,20 @@ struct hk_device {
     * Apple9's shader cache is virtually tagged, so cross-VA coherency requires
     * a full flush (with the 0x10 drain) instead of 0x60000160.
     */
+   /* G17G image stores index PBEs from u2:u3 with a 2^16-entry window
+    * (silicon: index 0x10001 stores, 0x10006 and above are dropped without
+    * a fault), unlike textures, which index the whole USC aperture. Storage
+    * PBEs live in this heap and descriptors carry their index. */
+   struct {
+      simple_mtx_t lock;
+      struct agx_bo *bo;
+      struct util_vma_heap vma;
+      /* Deduplicated entries for view-less descriptors (descriptor buffers),
+       * keyed by PBE contents, freed with the device. */
+      struct hash_table *shared;
+      bool warned;
+   } g17g_pbe;
+
    simple_mtx_t va_alias_lock;
    struct hash_table_u64 *va_alias_bos;
    uint64_t next_va_bind_id;
@@ -345,4 +360,12 @@ hk_cpu_sub_count(enum hk_cpu_sub sub)
 }
 
 void hk_device_init_usc_heap(struct hk_device *dev);
+VkResult hk_g17g_pbe_init(struct hk_device *dev);
+void hk_g17g_pbe_finish(struct hk_device *dev);
+uint32_t hk_g17g_pbe_alloc(struct hk_device *dev, const uint8_t *pbe);
+uint32_t hk_g17g_pbe_alloc_n(struct hk_device *dev, const uint8_t *pbes,
+                             unsigned count);
+uint32_t hk_g17g_pbe_get_shared(struct hk_device *dev, const uint8_t *pbe);
+void hk_g17g_pbe_free(struct hk_device *dev, uint32_t index);
+void hk_g17g_pbe_free_n(struct hk_device *dev, uint32_t index, unsigned count);
 void hk_device_finish_usc_heap(struct hk_device *dev);

@@ -1216,13 +1216,16 @@ agx_apple9_vir_emit_image_store_ex(struct agx_apple9_vir_program *program,
       nr_pub = 4;
       pub_srcs[0] = coords[0]; pub_srcs[1] = coords[1];
       pub_srcs[2] = data[0];   pub_srcs[3] = data[1];
-   } else if (program->arch == AGX_ARCH_APPLE10 && dimension > 0) {
-      /* Apple10 (G17G) 2DA/3D/Cube/CubeArray layout:
+   } else if (program->arch == AGX_ARCH_APPLE10) {
+      /* Apple10 (G17G) layout for every dimension:
        * P+0=X, P+1=Y, P+2=R(or RG16), P+3=G(or BA16), P+4=Z/layer,
-       * P+5=0(LOD), P+6=B(or 0), P+7=A(or 0). */
+       * P+5=0(LOD), P+6=B(or 0), P+7=A(or 0).
+       * The store always reads all eight publications; 2D must zero the
+       * layer and LOD slots (silicon-verified M5 form) instead of leaving
+       * them unwritten, or the texels land in another layer/level. */
       pub_srcs[0] = coords[0]; pub_srcs[1] = coords[1];
       pub_srcs[2] = data[0];   pub_srcs[3] = data[1];
-      pub_srcs[4] = coords[2]; pub_srcs[5] = zero;
+      pub_srcs[4] = dimension ? coords[2] : zero; pub_srcs[5] = zero;
       pub_srcs[6] = bits == 16 ? zero : data[2];
       pub_srcs[7] = bits == 16 ? zero : data[3];
    } else if (dimension == 3) {

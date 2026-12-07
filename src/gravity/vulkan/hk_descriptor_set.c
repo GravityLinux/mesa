@@ -240,6 +240,7 @@ hk_pack_storage_image(struct hk_device *dev, void *out,
       hk_apple9_set_null_storage_addr(&ext->addr);
       agx_apple9_set_null_pbe(ext->pbe);
       agx_apple9_set_null_texture(ext->texture);
+      /* pbe_index 0: the heap's null PBE. */
    }
    return sizeof(*ext);
 }
@@ -303,7 +304,8 @@ hk_pack_texel_buffer_desc(struct hk_device *dev, void *out,
                           VkDescriptorType type,
                           const struct hk_apple9_texel_metadata *m,
                           const uint8_t *apple9_texture,
-                          const uint8_t *apple9_pbe, uint32_t apple9_store)
+                          const uint8_t *apple9_pbe, uint32_t apple9_store,
+                          uint32_t apple9_pbe_index)
 {
    /* G16 uniform texel buffers carry load metadata, also in mutable bindings. */
    if (type == VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER) {
@@ -323,7 +325,9 @@ hk_pack_texel_buffer_desc(struct hk_device *dev, void *out,
          desc.size_B = m->size_B;
          desc.buf.elements = m->elements;
          desc.buf.base = m->base;
-         desc.buf_residency = m->residency;
+         desc.buf_residency[0] = (uint32_t)m->residency;
+         desc.buf_residency[1] = (uint32_t)(m->residency >> 32);
+         desc.pbe_index = apple9_pbe_index;
          memcpy(desc.pbe, apple9_pbe, sizeof(desc.pbe));
          memcpy(desc.texture, apple9_texture, sizeof(desc.texture));
       } else {
@@ -347,7 +351,7 @@ write_buffer_view_desc(struct hk_descriptor_set *set,
    size_t size = hk_pack_texel_buffer_desc(
       dev, out, type, view ? &view->apple9 : NULL,
       view ? view->apple9_texture : NULL, view ? view->apple9_pbe : NULL,
-      view ? view->apple9_store : 0);
+      view ? view->apple9_store : 0, view ? view->apple9_pbe_index : 0);
    write_desc(set, binding, elem, out, size);
    hk_descriptor_set_note_image(set, binding, elem, 0);
 }
@@ -1158,10 +1162,14 @@ hk_get_texel_buffer_descriptor(struct hk_device *dev, VkDescriptorType type,
          : 0;
       hk_pack_texel_buffer(dev, format, info->address, info->address, elements,
                            residency, &m, texture, native, &store);
+      /* No view owns this descriptor: share a deduplicated, device-lifetime
+       * PBE heap entry (only storage texel buffers store through it). */
+      uint32_t pbe_index = type == VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER
+         ? hk_g17g_pbe_get_shared(dev, native) : 0;
       size = hk_pack_texel_buffer_desc(dev, out, type, &m, texture, native,
-                                       store);
+                                       store, pbe_index);
    } else {
-      size = hk_pack_texel_buffer_desc(dev, out, type, NULL, NULL, NULL, 0);
+      size = hk_pack_texel_buffer_desc(dev, out, type, NULL, NULL, NULL, 0, 0);
    }
    hk_store_descriptor(dst, data_size, out, size);
 }

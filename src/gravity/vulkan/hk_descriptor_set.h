@@ -96,15 +96,21 @@ struct hk_apple9_storage_descriptor {
     *   - 3D multi-slice block-texel aliases (HK_APPLE9_STORAGE_LINEAR_2D_INDEX):
     *     tiled XY + slice stride metadata for 2D-buffer linear indexing. */
    union {
-      uint64_t buf_residency;
+      /* 4-byte aligned so the union stays 12 bytes; read as one 64-bit
+       * value at offset 48 by shaders. */
+      uint32_t buf_residency[2];
       struct {
          uint32_t layer_stride_el;
          uint32_t aligned_width_el;
          uint16_t tile_w_el;
          uint16_t tile_h_el;
-         uint32_t pad;
       } alias_3d;
    };
+   /* [60..63] 4B: G17G (Apple10) PBE heap index of this descriptor's PBE.
+    * G17G image stores index PBEs from u2:u3 with a window of 2^16 32-byte
+    * entries, so PBEs live in a device heap (hk_g17g_pbe_alloc) rather than
+    * being addressed inline from shader_base. Index 0 is a null PBE. */
+   uint32_t pbe_index;
    /* [64..95] 32B (32-byte aligned): inline native Apple9 PBE descriptor
     * (2D or 2D-array for images; 16384-wide linear 2D for MSAA, 3D block-texel
     * aliases, and storage texel buffers). */
@@ -117,6 +123,8 @@ static_assert(sizeof(struct hk_apple9_storage_descriptor) == 128,
               "Apple9 storage descriptor retains the 128-byte ABI");
 static_assert(offsetof(struct hk_apple9_storage_descriptor, addr) == 0,
               "software address info sits at the descriptor base");
+static_assert(offsetof(struct hk_apple9_storage_descriptor, pbe_index) == 60,
+              "G17G PBE heap index sits just before the inline PBE");
 static_assert(offsetof(struct hk_apple9_storage_descriptor, pbe) == 64,
               "inline native PBE is 32-byte aligned at slot 2");
 static_assert(offsetof(struct hk_apple9_storage_descriptor, texture) ==

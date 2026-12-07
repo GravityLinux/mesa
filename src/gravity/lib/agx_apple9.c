@@ -25,6 +25,9 @@
 #include "agx_helpers.h"
 #include "gravity/layout/layout.h"
 
+/* G17G sparse page-size codes (texture address bits 4..5 in sparse mode). */
+#define AGX_G17G_SPARSE_PAGE_16K 1u
+
 bool
 agx_apple9_pack_pbe(void *out, enum agx_chip chip, enum pipe_format format,
                     const struct ail_layout *layout, uint64_t layer_base,
@@ -303,6 +306,19 @@ apple9_compute_launch_params(struct agx_apple9_launch_parameters *out,
    return true;
 }
 
+/* G17G u2:u3. Descriptors in the USC aperture (textures == shader_base)
+ * store through the device PBE heap; meta helpers with their own small
+ * texture table keep their PBEs in it. */
+static uint64_t
+apple10_pbe_root(const struct agx_device *dev, uint64_t textures)
+{
+   if (!textures)
+      textures = dev->shader_base;
+   if (textures == dev->shader_base && dev->g17g_pbe_base)
+      return dev->g17g_pbe_base;
+   return textures;
+}
+
 static bool
 apple9_build_compute_launch(uint8_t *out, const struct agx_device *dev,
                             uint64_t launch_address, uint64_t resource_address,
@@ -531,9 +547,10 @@ agx_apple9_prepare_compute_dispatch_alloc(
       };
       if (apple10) {
          /* G17G fixed table-base uniforms: u0:u1 textures, u2:u3 storage
-          * images (inline PBEs in the USC aperture, indexed from shader_base
-          * via full 32-bit GPR indices), u4:u5 samplers, root 5 buffer table. */
-         roots[1] = textures ? textures : dev->shader_base;
+          * PBEs (the device PBE heap for USC-aperture descriptors, whose
+          * index window is only 2^16 entries), u4:u5 samplers, root 5
+          * buffer table. */
+         roots[1] = apple10_pbe_root(dev, textures);
          roots[2] = samplers;
          roots[AGX_APPLE9_G17G_BUFFER_TABLE_ROOT] = table.gpu;
       }
@@ -774,11 +791,11 @@ agx_apple9_pack_texture(void *out, enum agx_chip chip,
    if (agx_chip_is_apple10(chip)) {
       /* G17G: width-1 is 15 bits (bits 28..42) and height-1 starts at bit 43.
        * samples4, unk_mipmapped, and compressed shift up by 2 bits (26/28/29).
-       * Note: bits 28..29 are occupied by unk_mipmapped/compressed on G17G,
-       * and the sparse mode bit position is not yet established (left zero). */
+       * Bit 30 selects sparse page-table mode; see the address below. */
       words[1] = (w >> 4) | (h << 11) | ((uint32_t)samples4 << 26) |
                  ((uint32_t)desc->unk_mipmapped << 28) |
-                 ((uint32_t)desc->compressed << 29);
+                 ((uint32_t)desc->compressed << 29) |
+                 ((uint32_t)(desc->mode == AGX_IMAGE_MODE_SPARSE) << 30);
    } else {
       words[1] = (w >> 4) | (h << 10) | ((uint32_t)samples4 << 24) |
                  ((uint32_t)desc->unk_mipmapped << 26) |
@@ -788,6 +805,13 @@ agx_apple9_pack_texture(void *out, enum agx_chip chip,
    memcpy(descriptor, words, sizeof(words));
 
    uint64_t address = desc->address >> 4;
+   /* G17G sparse mode: the low two bits of the (folio-aligned) page-table
+    * address select the sparse page size as 4 KiB << (2 * code), measured on
+    * silicon (0: 4 KiB, 1: 16 KiB, 2: 64 KiB). AIL pages are 16 KiB. */
+   if (agx_chip_is_apple10(chip) && desc->mode == AGX_IMAGE_MODE_SPARSE) {
+      assert((address & 3) == 0);
+      address |= AGX_G17G_SPARSE_PAGE_16K;
+   }
    if (desc->layout == AGX_LAYOUT_LINEAR) {
       uint32_t stride_q =
          desc->linear_stride_B >= 16 ? (desc->linear_stride_B - 16) >> 4 : 0;
@@ -1627,7 +1651,7 @@ agx_apple9_prepare_graphics_stage(
        * the USC aperture use shader_base == textures; BG/EOT tile helpers
        * place PBEs in their own textures.gpu table == textures), u4:u5
        * samplers, root 5 buffer table. */
-      apple9_put_u64(root_words + 2, textures ? textures : dev->shader_base);
+      apple9_put_u64(root_words + 2, apple10_pbe_root(dev, textures));
       apple9_put_u64(root_words + 4, samplers);
       apple9_put_u64(root_words + 2 * AGX_APPLE9_G17G_BUFFER_TABLE_ROOT, table);
    } else {

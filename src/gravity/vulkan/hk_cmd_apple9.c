@@ -2295,6 +2295,12 @@ hk_apple9_prepare_hw_resolve(struct hk_cmd_buffer *cmd,
       bool sample0 = att->resolveMode == VK_RESOLVE_MODE_SAMPLE_ZERO_BIT;
       bool average = att->resolveMode == VK_RESOLVE_MODE_AVERAGE_BIT;
       struct hk_image_view *rview = render->color_att[rt].resolve_iview;
+      /* G17G: the sample-0 block export form drops integer and F32 resolves
+       * on silicon (CTS multisample_resolve *_uint/_sint); resolve those
+       * through the meta path unless HK_G17G_HW_RESOLVE_S0=1. */
+      if (sample0 && agx_is_apple10(&hk_cmd_buffer_device(cmd)->dev) &&
+          !debug_get_bool_option("HK_G17G_HW_RESOLVE_S0", false))
+         continue;
       if ((!sample0 && !average) || !rview)
          continue;
       if (rview->vk.format != view->vk.format || rview->plane_count != 1 ||
