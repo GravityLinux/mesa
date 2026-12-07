@@ -365,7 +365,9 @@ hk_fill_vdm_command(struct hk_device *dev, struct hk_cs *cs,
 
    c->isp_oclqry_base = cs->occlusion_base;
 
-   if (cs->cr.process_empty_tiles)
+   if (cs->cr.process_empty_tiles ||
+       (agx_is_apple10(&dev->dev) && c->sample_size_B == 0 &&
+        !c->depth.base && !c->stencil.base))
       c->flags |= DRM_ASAHI_RENDER_PROCESS_EMPTY_TILES;
 
    if (cs->timestamp.end.handle) {

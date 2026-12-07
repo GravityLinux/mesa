@@ -772,6 +772,17 @@ hk_apple9_dispatch_prerast(struct hk_cmd_buffer *cmd, struct hk_shader *s,
    if (!cs)
       return;
 
+   if (agx_is_apple10(&hk_cmd_buffer_device(cmd)->dev) &&
+       agx_is_indirect(grid) && !cs->stats.cmds) {
+      /* An indirect launch can contain zero groups. Give an otherwise empty
+       * G17G stream one invocation so its fence can retire. */
+      libagx_compute_boundary(cmd, agx_1d(1), AGX_BARRIER_ALL | AGX_PREGFX, 0);
+      cs = hk_cmd_buffer_get_cs_general(cmd, &cmd->current_cs.pre_gfx, true,
+                                        HK_SYNC_ALL);
+      if (!cs)
+         return;
+   }
+
    if (s->b.info.apple9_vs_prolog.uses_prolog) {
       hk_apple9_dispatch_sw_vs_prolog(cmd, cs, s, grid, bindings);
       return;
@@ -3261,7 +3272,10 @@ hk_apple9_draw_mesh(struct hk_cmd_buffer *cmd, uint32_t draw_id,
                                   offsetof(struct libagx_mesh_params, draw));
       }
 
-      hk_apple9_draw(cmd, draw_id, draw);
+      /* All emulated task/mesh side effects and queries already ran in
+       * pre_gfx compute; rasterizer discard suppresses all rasterization. */
+      if (!cmd->vk.dynamic_graphics_state.rs.rasterizer_discard_enable)
+         hk_apple9_draw(cmd, draw_id, draw);
    }
 }
 

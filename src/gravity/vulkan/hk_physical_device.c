@@ -230,9 +230,8 @@ hk_get_device_extensions(const struct hk_instance *instance,
        * bit 125; fallback resolves use vk_meta blits which also honor the flag. */
       .KHR_maintenance10 = true,
 
-      /* Apple9 native / emulated feature extensions (mesh disabled on G17G
-       * until Apple10 mesh support is wired). */
-      .EXT_mesh_shader = !agx_is_apple10(dev),
+      /* Apple9 / Apple10 native / emulated feature extensions. */
+      .EXT_mesh_shader = true,
       .EXT_fragment_shader_interlock = true,
       .KHR_fragment_shader_barycentric = true,
       .EXT_conditional_rendering = true,
@@ -685,11 +684,11 @@ hk_get_device_features(const struct hk_instance *instance,
       /* VK_EXT_mesh_shader: task and mesh workgroups run as compute kernels
        * (or native launches where qualified), then a draw of their output
        * records. Multiview repeats both per view with the view index in the
-       * root table. Disabled on G17G until Apple10 mesh support is wired. */
-      .meshShader = !agx_is_apple10(dev),
-      .taskShader = !agx_is_apple10(dev),
-      .multiviewMeshShader = !agx_is_apple10(dev),
-      .meshShaderQueries = !agx_is_apple10(dev),
+       * root table. */
+      .meshShader = true,
+      .taskShader = true,
+      .multiviewMeshShader = true,
+      .meshShaderQueries = true,
 
       /* VK_EXT_multi_draw */
       .multiDraw = true,

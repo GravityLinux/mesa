@@ -3519,13 +3519,19 @@ hk_apple9_draw_impl(struct hk_cmd_buffer *cmd, uint32_t draw_id,
     */
    struct agx_scissor_packed scissors[AGX_APPLE9_MAX_VIEWPORTS];
    int bbox[4] = {INT_MAX, INT_MAX, INT_MIN, INT_MIN};
+   /* G17G hardware line rasterizer breaks Y diamond-corner ties toward the
+    * previous pixel (bottom-left convention: (k-1, k]) rather than Vulkan top-
+    * left [k, k+1). Shifting Y by 1/256 px (one 16.8 subpixel) converts (k-1, k]
+    * bijectively into [k, k+1) without perturbing non-integer coordinates. */
+   const float line_y_bias =
+      (agx_is_apple10(&dev->dev) && lines) ? 0x1p-8f : 0.0f;
    for (unsigned v = 0; v < viewports; ++v) {
       const VkViewport *vp =
          rasterizer_discard ? &discard_viewport : &dyn->vp.viewports[v];
       float transform[6] = {
-         vp->x + vp->width * 0.5f,  vp->width * 0.5f,
-         vp->y + vp->height * 0.5f, vp->height * 0.5f,
-         vp->minDepth,              vp->maxDepth - vp->minDepth,
+         vp->x + vp->width * 0.5f,                vp->width * 0.5f,
+         vp->y + vp->height * 0.5f + line_y_bias, vp->height * 0.5f,
+         vp->minDepth,                            vp->maxDepth - vp->minDepth,
       };
       if (v == 0) {
          for (unsigned axis = 0; axis < 3; ++axis) {
