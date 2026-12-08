@@ -1508,7 +1508,8 @@ hk_apple9_draw_late_zs(const struct vk_dynamic_graphics_state *dyn,
                        const struct hk_rendering_state *render,
                        const struct hk_api_shader *fs)
 {
-   const bool dynamic = dyn->feedback_loops &
+   const bool dynamic =
+      (dyn->feedback_loops | dyn->pipeline_feedback_loops) &
       (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT);
    const bool created = fs && fs->zs_self_dep;
    if (!dynamic && !created)

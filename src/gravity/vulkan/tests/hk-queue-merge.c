@@ -3,11 +3,13 @@
  * invariants in hk_queue_submit().
  */
 #include "../hk_cmd_buffer.h"
+#include "../hk_cmd_draw_priv.h"
 #include "../hk_device.h"
 #include "../hk_entrypoints.h"
 #include "../hk_image.h"
 #include "../hk_image_view.h"
 #include "../hk_queue.h"
+#include "../hk_shader_priv.h"
 #include "libagx_dgc.h"
 #include "vk_alloc.h"
 #include "vk_common_entrypoints.h"
@@ -242,6 +244,8 @@ cmd_add_vdm(struct test_env *e, struct hk_cmd_buffer *cmd,
    cs->cr.layers = 1;
    cs->cr.dbias_is_int = dbias_is_int;
    cs->inter_store_mask = 1;
+   cs->inter_att_written = HK_ATT_COLOR_MASK(0, 0xfu);
+   cs->inter_area = (VkRect2D){{0, 0}, {1920, 1080}};
    cs->inter_key.color_count = 1;
    cs->inter_key.layer_count = 1;
    cs->inter_key.image[0] = rt_image;
@@ -435,20 +439,22 @@ test_bug1_no_merge_on_fs_readback_or_alias(void)
    struct agx_scissor_packed sc = {.opaque = {9, 0, 0, 0}};
    struct vk_image img_b = {};
 
-   /* Case 1: GENERAL + LOAD_OP_LOAD (inter_att_allows_sampling) + non-att
-    * barrier -> MUST NOT merge. */
+   /* Case 1: Potentially sampled attachment component (inter_att_may_sample) +
+    * non-att barrier -> MUST NOT merge. */
    {
       struct test_env e;
       env_init(&e);
       struct hk_cmd_buffer *cb1 = cmd_create(e.dev);
       struct hk_cs *cs1 = cmd_add_vdm(&e, cb1, &img_b, HK_SYNC_GRAPHICS, &sc,
                                       NULL, U_TRISTATE_UNSET);
-      cs1->inter_att_allows_sampling = true;
+      cs1->inter_att_may_sample = HK_ATT_COLOR_MASK(0, 0xfu);
+      cs1->inter_att_sampleable_layout = true;
       struct hk_cmd_buffer *cb2 = cmd_create(e.dev);
       cmd_add_barrier(cb2, HK_SYNC_GRAPHICS, HK_SYNC_FRAGMENT, false);
       struct hk_cs *cs2 = cmd_add_vdm(&e, cb2, &img_b, HK_SYNC_GRAPHICS, &sc,
                                       NULL, U_TRISTATE_UNSET);
-      cs2->inter_att_allows_sampling = true;
+      cs2->inter_att_may_sample = HK_ATT_COLOR_MASK(0, 0xfu);
+      cs2->inter_att_sampleable_layout = true;
       struct hk_cmd_buffer *cbs[] = {cb1, cb2};
       submit_cmds(&e, cbs, 2);
       CHECK(recorded_count == 2);
@@ -459,9 +465,10 @@ test_bug1_no_merge_on_fs_readback_or_alias(void)
    }
 
    /* Case 2: Memory-aliased attachment (inter_att_aliased) + non-att barrier
-    * -> MUST NOT merge; also WAR att_only barrier when CB1 can sample, alias,
-    * or stores linear -> MUST NOT merge (COLOR_ATTACHMENT_OUTPUT srcStage
-    * logically includes FRAGMENT_SHADER reads under Vulkan sync rules). */
+    * -> MUST NOT merge; also WAR att_only barrier when CB1 can sample a
+    * component CB2 writes, alias, or stores linear -> MUST NOT merge
+    * (COLOR_ATTACHMENT_OUTPUT srcStage logically includes FRAGMENT_SHADER
+    * reads under Vulkan sync rules). */
    {
       struct test_env e;
       env_init(&e);
@@ -488,12 +495,14 @@ test_bug1_no_merge_on_fs_readback_or_alias(void)
       struct hk_cmd_buffer *cb1 = cmd_create(e.dev);
       struct hk_cs *cs1 = cmd_add_vdm(&e, cb1, &img_b, HK_SYNC_GRAPHICS, &sc,
                                       NULL, U_TRISTATE_UNSET);
-      if (mode == 0)
-         cs1->inter_att_allows_sampling = true;
-      else if (mode == 1)
+      if (mode == 0) {
+         cs1->inter_att_may_sample = HK_ATT_COLOR_MASK(0, 0xfu);
+         cs1->inter_att_sampleable_layout = true;
+      } else if (mode == 1) {
          cs1->inter_att_aliased = true;
-      else
+      } else {
          cs1->linear_store = true;
+      }
       struct hk_cmd_buffer *cb2 = cmd_create(e.dev);
       /* Valid Vulkan WAR execution barrier: COLOR_ATTACHMENT_OUTPUT ->
        * COLOR_ATTACHMENT_OUTPUT (att_only = true). */
@@ -523,10 +532,12 @@ test_bug1_no_merge_on_fs_readback_or_alias(void)
       cmd_add_barrier(cb2, HK_SYNC_GRAPHICS, HK_SYNC_FRAGMENT, true);
       struct hk_cs *cs2 = cmd_add_vdm(&e, cb2, &img_b, HK_SYNC_GRAPHICS, &sc,
                                       NULL, U_TRISTATE_UNSET);
-      if (mode == 1)
-         cs2->inter_att_allows_sampling = true;
-      else if (mode == 2)
+      if (mode == 1) {
+         cs2->inter_att_may_sample = HK_ATT_COLOR_MASK(0, 0xfu);
+         cs2->inter_att_sampleable_layout = true;
+      } else if (mode == 2) {
          cs2->inter_att_aliased = true;
+      }
       struct hk_cmd_buffer *cbs[] = {cb1, cb2};
       submit_cmds(&e, cbs, 2);
       CHECK(recorded_count == 1);
@@ -544,7 +555,8 @@ test_bug1_no_merge_on_fs_readback_or_alias(void)
       cmd_add_barrier(cb2, HK_SYNC_GRAPHICS, HK_SYNC_FRAGMENT, false);
       struct hk_cs *cs2 = cmd_add_vdm(&e, cb2, &img_b, HK_SYNC_GRAPHICS, &sc,
                                       NULL, U_TRISTATE_UNSET);
-      cs2->inter_att_allows_sampling = true;
+      cs2->inter_att_may_sample = HK_ATT_COLOR_MASK(0, 0xfu);
+      cs2->inter_att_sampleable_layout = true;
       struct hk_cmd_buffer *cbs[] = {cb1, cb2};
       submit_cmds(&e, cbs, 2);
       CHECK(recorded_count == 2);
@@ -554,9 +566,9 @@ test_bug1_no_merge_on_fs_readback_or_alias(void)
       env_fini(&e);
    }
 
-   /* Case 3: 3-CB chain where CB2 (GENERAL, merged without barrier) introduces
-    * sampling, then WAR barrier (both non-att and att_only) before CB3 -> CB3
-    * MUST NOT merge into CB1+CB2. */
+   /* Case 3: 3-CB chain where CB2 (GENERAL read-only, merged without barrier)
+    * introduces sampling, then WAR barrier (both non-att and att_only) before
+    * CB3 writing the same component -> CB3 MUST NOT merge into CB1+CB2. */
    for (unsigned att_only = 0; att_only < 2; ++att_only) {
       struct test_env e;
       env_init(&e);
@@ -565,7 +577,8 @@ test_bug1_no_merge_on_fs_readback_or_alias(void)
       struct hk_cmd_buffer *cb2 = cmd_create(e.dev);
       struct hk_cs *cs2 = cmd_add_vdm(&e, cb2, &img_b, HK_SYNC_GRAPHICS, &sc,
                                       NULL, U_TRISTATE_UNSET);
-      cs2->inter_att_allows_sampling = true;
+      cs2->inter_att_may_sample = HK_ATT_COLOR_MASK(0, 0xfu);
+      cs2->inter_att_sampleable_layout = true;
       struct hk_cmd_buffer *cb3 = cmd_create(e.dev);
       cmd_add_barrier(cb3, HK_SYNC_GRAPHICS, HK_SYNC_FRAGMENT, att_only != 0);
       cmd_add_vdm(&e, cb3, &img_b, HK_SYNC_GRAPHICS, &sc, NULL, U_TRISTATE_UNSET);
@@ -681,7 +694,8 @@ test_bug1_trailing_merge_barrier_preserves_non_att(void)
       struct hk_cmd_buffer *cb2 = cmd_create(e.dev);
       struct hk_cs *cs2 = cmd_add_vdm(&e, cb2, &img_b, HK_SYNC_GRAPHICS, &sc,
                                       NULL, U_TRISTATE_UNSET);
-      cs2->inter_att_allows_sampling = true;
+      cs2->inter_att_may_sample = HK_ATT_COLOR_MASK(0, 0xfu);
+      cs2->inter_att_sampleable_layout = true;
 
       struct hk_cmd_buffer *cbs[] = {cb1, cb2};
       submit_cmds(&e, cbs, 2);
@@ -714,10 +728,15 @@ test_major2_classify_att_alias_and_sampling(void)
    struct hk_image_view view = {0};
    img.vk.base.type = VK_OBJECT_TYPE_IMAGE;
    img.vk.tiling = VK_IMAGE_TILING_OPTIMAL;
+   img.vk.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                  VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
+                  VK_IMAGE_USAGE_SAMPLED_BIT;
+   img.vk.stencil_usage = img.vk.usage;
    img.plane_count = 1;
    img.planes[0].layout.tiling = AIL_TILING_GPU;
    view.vk.base.type = VK_OBJECT_TYPE_IMAGE_VIEW;
    view.vk.image = &img.vk;
+   view.vk.format = VK_FORMAT_R8G8B8A8_UNORM;
    view.planes[0].image_plane = 0;
 
    VkRenderingAttachmentInfo att = {
@@ -732,17 +751,18 @@ test_major2_classify_att_alias_and_sampling(void)
       .colorAttachmentCount = 1,
       .pColorAttachments = &att,
    };
-   bool sampling = true, aliased = true;
+   struct hk_inter_att_classify c;
 
    /* Normal optimal GPU-tiled image -> neither sampling nor aliased. */
-   hk_render_classify_inter_merge_attachments(&color_info, &sampling, &aliased);
-   CHECK(!sampling && !aliased);
+   hk_render_classify_inter_merge_attachments(&color_info, &c);
+   CHECK(!c.has_sampleable_layout && !c.always_sample_mask &&
+         !c.general_sample_mask && !c.att_aliased);
 
    /* Swapchain-aliased image (has_unsafe_alias = true, OPTIMAL, no ALIAS_BIT,
     * external_handle_types = 0) -> MUST set att_aliased on color attachment. */
    img.has_unsafe_alias = true;
-   hk_render_classify_inter_merge_attachments(&color_info, &sampling, &aliased);
-   CHECK(!sampling && aliased);
+   hk_render_classify_inter_merge_attachments(&color_info, &c);
+   CHECK(!c.has_sampleable_layout && c.att_aliased);
 
    /* Same for depth attachment (writable DEPTH_STENCIL_ATTACHMENT_OPTIMAL). */
    att.imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
@@ -750,32 +770,82 @@ test_major2_classify_att_alias_and_sampling(void)
       .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
       .pDepthAttachment = &att,
    };
-   hk_render_classify_inter_merge_attachments(&depth_info, &sampling, &aliased);
-   CHECK(!sampling && aliased);
+   hk_render_classify_inter_merge_attachments(&depth_info, &c);
+   CHECK(!c.has_sampleable_layout && c.att_aliased);
 
    /* Read-only depth attachment does NOT write, so neither flag is set. */
    att.imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
-   hk_render_classify_inter_merge_attachments(&depth_info, &sampling, &aliased);
-   CHECK(!sampling && !aliased);
+   hk_render_classify_inter_merge_attachments(&depth_info, &c);
+   CHECK(!c.has_sampleable_layout && !c.att_aliased);
 
    /* Internally AIL_TILING_LINEAR plane under VK_IMAGE_TILING_OPTIMAL -> aliased. */
    img.has_unsafe_alias = false;
    img.planes[0].layout.tiling = AIL_TILING_LINEAR;
    att.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-   hk_render_classify_inter_merge_attachments(&color_info, &sampling, &aliased);
-   CHECK(!sampling && aliased);
+   hk_render_classify_inter_merge_attachments(&color_info, &c);
+   CHECK(!c.has_sampleable_layout && c.att_aliased);
 
    /* Non-OPTIMAL tiling (e.g. DRM format modifier) -> aliased. */
    img.planes[0].layout.tiling = AIL_TILING_GPU;
    img.vk.tiling = VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT;
-   hk_render_classify_inter_merge_attachments(&color_info, &sampling, &aliased);
-   CHECK(!sampling && aliased);
+   hk_render_classify_inter_merge_attachments(&color_info, &c);
+   CHECK(!c.has_sampleable_layout && c.att_aliased);
 
-   /* GENERAL layout on normal OPTIMAL image -> sampling = true, aliased = false. */
+   /* GENERAL layout on normal OPTIMAL SAMPLED image -> general_sample_mask
+    * populated (NOT always_sample_mask!), has_sampleable_layout = true. */
    img.vk.tiling = VK_IMAGE_TILING_OPTIMAL;
    att.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
-   hk_render_classify_inter_merge_attachments(&color_info, &sampling, &aliased);
-   CHECK(sampling && !aliased);
+   hk_render_classify_inter_merge_attachments(&color_info, &c);
+   CHECK(c.has_sampleable_layout && !c.always_sample_mask &&
+         c.general_sample_mask == HK_ATT_COLOR_MASK(0, 0xfu) &&
+         !c.general_input_mask && !c.att_aliased);
+
+   /* GENERAL layout on image WITHOUT SAMPLED/STORAGE/INPUT_ATTACHMENT usage ->
+    * can NEVER be read by a shader, so no sample masks at all. */
+   img.vk.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+   hk_render_classify_inter_merge_attachments(&color_info, &c);
+   CHECK(!c.has_sampleable_layout && !c.always_sample_mask &&
+         !c.general_sample_mask && !c.att_aliased);
+
+   /* GENERAL layout with INPUT_ATTACHMENT_BIT sets general_input_mask too. */
+   img.vk.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                  VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT;
+   hk_render_classify_inter_merge_attachments(&color_info, &c);
+   CHECK(c.has_sampleable_layout &&
+         c.general_sample_mask == HK_ATT_COLOR_MASK(0, 0xfu) &&
+         c.general_input_mask == HK_ATT_COLOR_MASK(0, 0xfu));
+
+   /* RENDERING_LOCAL_READ / ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT / GENERAL +
+    * VkAttachmentFeedbackLoopInfoEXT -> always_sample_mask unconditionally. */
+   img.vk.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                  VK_IMAGE_USAGE_SAMPLED_BIT;
+   att.imageLayout = VK_IMAGE_LAYOUT_RENDERING_LOCAL_READ;
+   hk_render_classify_inter_merge_attachments(&color_info, &c);
+   CHECK(c.has_sampleable_layout &&
+         c.always_sample_mask == HK_ATT_COLOR_MASK(0, 0xfu) &&
+         !c.general_sample_mask);
+
+   att.imageLayout = VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT;
+   hk_render_classify_inter_merge_attachments(&color_info, &c);
+   CHECK(c.has_sampleable_layout &&
+         c.always_sample_mask == HK_ATT_COLOR_MASK(0, 0xfu));
+
+   VkAttachmentFeedbackLoopInfoEXT fb_info = {
+      .sType = VK_STRUCTURE_TYPE_ATTACHMENT_FEEDBACK_LOOP_INFO_EXT,
+      .feedbackLoopEnable = VK_TRUE,
+   };
+   att.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+   att.pNext = &fb_info;
+   hk_render_classify_inter_merge_attachments(&color_info, &c);
+   CHECK(c.has_sampleable_layout &&
+         c.always_sample_mask == HK_ATT_COLOR_MASK(0, 0xfu));
+   att.pNext = NULL;
+
+   /* GENERAL + LOAD_OP_CLEAR populates initial_written_any & initial_written_full. */
+   att.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+   hk_render_classify_inter_merge_attachments(&color_info, &c);
+   CHECK(c.initial_written_any == HK_ATT_COLOR_MASK(0, 0xfu) &&
+         c.initial_written_full == HK_ATT_COLOR_MASK(0, 0xfu));
 }
 
 /* Minor 3a: hk_cs_merge_cdm() MUST update a->chunk = b->chunk so
@@ -1440,6 +1510,1166 @@ test_q3_ppp_table_relocation_and_resubmit(void)
    }
 }
 
+/* Helper that classifies a dynamic rendering pass and runs
+ * hk_render_track_draw_inter_merge() on a real hk_cmd_buffer + hk_cs, then
+ * mirrors hk_CmdEndRendering2KHR's feedback_color/inter_merge_end_ok checks so
+ * end-to-end queue_submit() tests exercise the exact production logic. */
+struct general_pass_cfg {
+   VkImageLayout color_layout;
+   VkImageLayout depth_layout;
+   VkAttachmentLoadOp color_load_op;
+   VkAttachmentLoadOp depth_load_op;
+   VkImageUsageFlags color_usage;
+   VkImageUsageFlags depth_usage;
+   uint32_t img_width;
+   uint32_t img_height;
+   bool color_aliased;
+   bool color_feedback_info;
+   bool include_depth;
+   bool include_stencil;
+   uint8_t color_write_mask;
+   bool color_write_enable;
+   uint8_t color_map0;
+   bool depth_test_enable;
+   bool depth_write_enable;
+   bool depth_bounds_test_enable;
+   VkCompareOp depth_compare_op;
+   bool stencil_test_enable;
+   uint8_t stencil_write_mask;
+   VkStencilOp stencil_pass_op;
+   bool custom_stencil_faces;
+   struct vk_stencil_test_face_state stencil_front;
+   struct vk_stencil_test_face_state stencil_back;
+   VkCullModeFlags cull_mode;
+   VkPrimitiveTopology primitive_topology;
+   bool rasterizer_discard;
+   uint32_t sample_mask;
+   VkImageAspectFlags dyn_feedback_loops;
+   VkPipelineCreateFlags2KHR pipeline_flags;
+   bool set_rp_attachments;
+   enum vk_rp_attachment_flags rp_attachments;
+   bool elided_partial_load;
+   bool has_fs;
+   bool fs_compiled;
+   uint8_t fs_reads;
+   uint8_t fs_color_outputs;
+   uint8_t fs_undefined_colors;
+   bool fs_color_self_dep;
+   bool fs_zs_self_dep;
+   VkRect2D render_area;
+};
+
+static struct general_pass_cfg
+general_pass_default(void)
+{
+   return (struct general_pass_cfg){
+      .color_layout = VK_IMAGE_LAYOUT_GENERAL,
+      .depth_layout = VK_IMAGE_LAYOUT_GENERAL,
+      .color_load_op = VK_ATTACHMENT_LOAD_OP_LOAD,
+      .depth_load_op = VK_ATTACHMENT_LOAD_OP_LOAD,
+      .color_usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                     VK_IMAGE_USAGE_SAMPLED_BIT,
+      .depth_usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
+                     VK_IMAGE_USAGE_SAMPLED_BIT,
+      .img_width = 1920,
+      .img_height = 1080,
+      .color_write_mask = 0xfu,
+      .color_write_enable = true,
+      .color_map0 = 0,
+      .depth_test_enable = true,
+      .depth_write_enable = true,
+      .depth_compare_op = VK_COMPARE_OP_ALWAYS,
+      .stencil_pass_op = VK_STENCIL_OP_KEEP,
+      .primitive_topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST,
+      .sample_mask = 0xffffu,
+      .has_fs = true,
+      .fs_compiled = true,
+      .fs_reads = HK_READS_IMAGES,
+      .fs_color_outputs = 0x1u,
+      .render_area = {{0, 0}, {1920, 1080}},
+   };
+}
+
+static void
+setup_general_pass_cs(struct test_env *e, struct hk_cmd_buffer *cb,
+                      struct hk_image *color_img, struct hk_image_view *color_view,
+                      struct hk_image *ds_img, struct hk_image_view *ds_view,
+                      const struct general_pass_cfg *cfg,
+                      const struct agx_scissor_packed *sc)
+{
+   color_img->vk.base.type = VK_OBJECT_TYPE_IMAGE;
+   color_img->vk.tiling = VK_IMAGE_TILING_OPTIMAL;
+   color_img->vk.usage = cfg->color_usage;
+   color_img->vk.format = VK_FORMAT_R8G8B8A8_UNORM;
+   color_img->vk.extent = (VkExtent3D){cfg->img_width, cfg->img_height, 1};
+   color_img->vk.samples = 1;
+   color_img->has_unsafe_alias = cfg->color_aliased;
+   color_img->plane_count = 1;
+   color_img->planes[0].layout.tiling = AIL_TILING_GPU;
+
+   color_view->vk.base.type = VK_OBJECT_TYPE_IMAGE_VIEW;
+   color_view->vk.image = &color_img->vk;
+   color_view->vk.format = VK_FORMAT_R8G8B8A8_UNORM;
+   color_view->planes[0].image_plane = 0;
+
+   ds_img->vk.base.type = VK_OBJECT_TYPE_IMAGE;
+   ds_img->vk.tiling = VK_IMAGE_TILING_OPTIMAL;
+   ds_img->vk.usage = cfg->depth_usage;
+   ds_img->vk.stencil_usage = cfg->depth_usage;
+   ds_img->vk.format = VK_FORMAT_D32_SFLOAT_S8_UINT;
+   ds_img->vk.extent = (VkExtent3D){cfg->img_width, cfg->img_height, 1};
+   ds_img->vk.samples = 1;
+   ds_img->plane_count = 2;
+   ds_img->planes[0].layout.tiling = AIL_TILING_GPU;
+   ds_img->planes[1].layout.tiling = AIL_TILING_GPU;
+
+   ds_view->vk.base.type = VK_OBJECT_TYPE_IMAGE_VIEW;
+   ds_view->vk.image = &ds_img->vk;
+   ds_view->vk.format = VK_FORMAT_D32_SFLOAT_S8_UINT;
+   ds_view->planes[0].image_plane = 0;
+
+   VkAttachmentFeedbackLoopInfoEXT fb_info = {
+      .sType = VK_STRUCTURE_TYPE_ATTACHMENT_FEEDBACK_LOOP_INFO_EXT,
+      .feedbackLoopEnable = cfg->color_feedback_info,
+   };
+   VkRenderingAttachmentInfo color_att = {
+      .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+      .pNext = cfg->color_feedback_info ? &fb_info : NULL,
+      .imageView = hk_image_view_to_handle(color_view),
+      .imageLayout = cfg->color_layout,
+      .loadOp = cfg->color_load_op,
+      .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+   };
+   VkRenderingAttachmentInfo depth_att = {
+      .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+      .imageView = cfg->include_depth ? hk_image_view_to_handle(ds_view)
+                                      : VK_NULL_HANDLE,
+      .imageLayout = cfg->depth_layout,
+      .loadOp = cfg->depth_load_op,
+      .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+   };
+   VkRenderingAttachmentInfo stencil_att = {
+      .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+      .imageView = cfg->include_stencil ? hk_image_view_to_handle(ds_view)
+                                        : VK_NULL_HANDLE,
+      .imageLayout = cfg->depth_layout,
+      .loadOp = cfg->depth_load_op,
+      .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+   };
+   VkRenderingInfo rinfo = {
+      .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+      .renderArea = cfg->render_area,
+      .layerCount = 1,
+      .colorAttachmentCount = 1,
+      .pColorAttachments = &color_att,
+      .pDepthAttachment = cfg->include_depth ? &depth_att : NULL,
+      .pStencilAttachment = cfg->include_stencil ? &stencil_att : NULL,
+   };
+
+   struct hk_inter_att_classify classify;
+   hk_render_classify_inter_merge_attachments(&rinfo, &classify);
+
+   struct hk_rendering_state *render = &cb->state.gfx.render;
+   memset(render, 0, sizeof(*render));
+   render->cr.width = cfg->img_width;
+   render->cr.height = cfg->img_height;
+   render->color_att_count = 1;
+   render->color_att[0].iview = color_view;
+   render->color_att[0].vk_format = VK_FORMAT_R8G8B8A8_UNORM;
+   if (cfg->include_depth)
+      render->depth_att.iview = ds_view;
+   if (cfg->include_stencil)
+      render->stencil_att.iview = ds_view;
+   render->tilebuffer.nr_samples = 1;
+   render->area = cfg->render_area;
+   render->always_sample_mask = classify.always_sample_mask;
+   render->general_sample_mask = classify.general_sample_mask;
+   render->general_input_mask = classify.general_input_mask;
+   render->att_written_init = classify.initial_written_any;
+   render->clear_written_full_mask = classify.initial_written_full;
+   render->has_sampleable_layout = classify.has_sampleable_layout;
+   render->unaligned_sampleable =
+      render->has_sampleable_layout && hk_render_area_unaligned(render);
+   render->att_aliased = classify.att_aliased;
+   render->feedback =
+      cfg->dyn_feedback_loops != 0 || cfg->color_feedback_info ||
+      cfg->color_layout == VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT ||
+      (cfg->color_layout == VK_IMAGE_LAYOUT_GENERAL &&
+       cfg->color_load_op == VK_ATTACHMENT_LOAD_OP_NONE);
+
+   struct hk_cs *cs = cmd_add_vdm(e, cb, &color_img->vk, HK_SYNC_GRAPHICS, sc,
+                                  NULL, U_TRISTATE_UNSET);
+   cs->inter_att_written = classify.initial_written_any;
+   cs->inter_att_may_sample = classify.always_sample_mask;
+   cs->inter_att_sampleable_layout = classify.has_sampleable_layout;
+   cs->inter_area_mixed = render->unaligned_sampleable;
+   cs->inter_att_aliased = classify.att_aliased;
+   cs->inter_elided_partial_load = cfg->elided_partial_load;
+   cs->inter_area = cfg->render_area;
+   if (cfg->include_depth) {
+      cs->inter_key.image[HK_MAX_RTS] = &ds_img->vk;
+      cs->inter_key.format[HK_MAX_RTS] = VK_FORMAT_D32_SFLOAT_S8_UINT;
+      cs->inter_key.ds_area = cfg->render_area;
+      cs->inter_ds_store_mask |= BITFIELD_BIT(0);
+   }
+   if (cfg->include_stencil) {
+      cs->inter_key.image[HK_MAX_RTS + 1] = &ds_img->vk;
+      cs->inter_key.format[HK_MAX_RTS + 1] = VK_FORMAT_D32_SFLOAT_S8_UINT;
+      cs->inter_key.ds_area = cfg->render_area;
+      cs->inter_ds_store_mask |= BITFIELD_BIT(1);
+   }
+
+   struct vk_dynamic_graphics_state *dyn = &cb->vk.dynamic_graphics_state;
+   memset(dyn, 0, sizeof(*dyn));
+   if (cfg->pipeline_flags) {
+      struct vk_graphics_pipeline_state pstate = {
+         .pipeline_flags = cfg->pipeline_flags,
+      };
+      struct vk_dynamic_graphics_state pdyn;
+      memset(&pdyn, 0, sizeof(pdyn));
+      vk_dynamic_graphics_state_fill(&pdyn, &pstate);
+      vk_cmd_set_dynamic_graphics_state(&cb->vk, &pdyn);
+   }
+   dyn->feedback_loops = cfg->dyn_feedback_loops;
+   if (cfg->set_rp_attachments) {
+      dyn->rp.attachments = cfg->rp_attachments;
+      BITSET_SET(dyn->set, MESA_VK_DYNAMIC_RP_ATTACHMENTS);
+   }
+   dyn->ia.primitive_topology = cfg->primitive_topology;
+   dyn->rs.cull_mode = cfg->cull_mode;
+   dyn->rs.rasterizer_discard_enable = cfg->rasterizer_discard;
+   dyn->ms.rasterization_samples = 1;
+   dyn->ms.sample_mask = cfg->sample_mask;
+   dyn->cb.color_write_enables = cfg->color_write_enable ? 1u : 0u;
+   dyn->cb.attachments[0].write_mask = cfg->color_write_mask;
+   dyn->cal.color_map[0] = cfg->color_map0;
+   dyn->ds.depth.test_enable = cfg->depth_test_enable;
+   dyn->ds.depth.write_enable = cfg->depth_write_enable;
+   dyn->ds.depth.bounds_test.enable = cfg->depth_bounds_test_enable;
+   dyn->ds.depth.compare_op = cfg->depth_compare_op;
+   dyn->ds.stencil.test_enable = cfg->stencil_test_enable;
+   if (cfg->custom_stencil_faces) {
+      dyn->ds.stencil.front = cfg->stencil_front;
+      dyn->ds.stencil.back = cfg->stencil_back;
+   } else {
+      dyn->ds.stencil.front.write_mask = cfg->stencil_write_mask;
+      dyn->ds.stencil.back.write_mask = cfg->stencil_write_mask;
+      dyn->ds.stencil.front.op.pass = cfg->stencil_pass_op;
+      dyn->ds.stencil.front.op.fail = VK_STENCIL_OP_KEEP;
+      dyn->ds.stencil.front.op.depth_fail = VK_STENCIL_OP_KEEP;
+      dyn->ds.stencil.front.op.compare = VK_COMPARE_OP_ALWAYS;
+      dyn->ds.stencil.back.op = dyn->ds.stencil.front.op;
+   }
+
+   /* Allocate a minimal hk_api_shader with 1 hk_shader variant on stack. */
+   struct {
+      struct hk_api_shader api;
+      struct hk_shader v0;
+   } fs_storage;
+   memset(&fs_storage, 0, sizeof(fs_storage));
+   fs_storage.api.compiled = cfg->fs_compiled;
+   fs_storage.api.pre_raster_reads = cfg->fs_reads;
+   fs_storage.api.fs_color_outputs = cfg->fs_color_outputs;
+   fs_storage.api.fs_undefined_colors = cfg->fs_undefined_colors;
+   fs_storage.api.color_self_dep = cfg->fs_color_self_dep;
+   fs_storage.api.zs_self_dep = cfg->fs_zs_self_dep;
+   cb->state.gfx.shaders[MESA_SHADER_FRAGMENT] =
+      cfg->has_fs ? &fs_storage.api : NULL;
+
+   hk_render_track_draw_inter_merge(cb, cs);
+
+   /* Mirror hk_CmdEndRendering2KHR: render->feedback sets feedback_color and
+    * disqualifies inter_merge_end_ok. */
+   cs->feedback_color |= render->feedback;
+   if (render->feedback)
+      cs->inter_merge_end_ok = false;
+
+   cb->state.gfx.shaders[MESA_SHADER_FRAGMENT] = NULL;
+}
+
+static void
+run_general_pair(const struct general_pass_cfg *p1,
+                 const struct general_pass_cfg *p2, bool att_only_barrier,
+                 bool expect_merge)
+{
+   struct test_env e;
+   env_init(&e);
+   struct agx_scissor_packed sc = {.opaque = {11, 22, 33, 44}};
+   struct hk_image color_img = {0}, ds_img = {0};
+   struct hk_image_view color_view = {0}, ds_view = {0};
+
+   struct hk_cmd_buffer *cb1 = cmd_create(e.dev);
+   setup_general_pass_cs(&e, cb1, &color_img, &color_view, &ds_img, &ds_view,
+                         p1, &sc);
+
+   struct hk_cmd_buffer *cb2 = cmd_create(e.dev);
+   cmd_add_barrier(cb2, HK_SYNC_GRAPHICS, HK_SYNC_FRAGMENT, att_only_barrier);
+   setup_general_pass_cs(&e, cb2, &color_img, &color_view, &ds_img, &ds_view,
+                         p2, &sc);
+
+   struct hk_cmd_buffer *cbs[] = {cb1, cb2};
+   submit_cmds(&e, cbs, 2);
+   if (expect_merge) {
+      CHECK(recorded_count == 1);
+   } else {
+      CHECK(recorded_count == 2);
+      CHECK(recorded[1].hdr.vdm_barrier == 1);
+   }
+
+   cmd_destroy(cb1);
+   cmd_destroy(cb2);
+   env_fini(&e);
+}
+
+/* End-to-end Vulkan 1.3/1.4 unified image layouts (VK_IMAGE_LAYOUT_GENERAL)
+ * inter-CB VDM merge tests:
+ *  - Normal write-only GENERAL render passes (vkd3d-proton / Elden Ring) MUST
+ *    merge across both att_only and non-att barriers.
+ *  - Every legal Vulkan WAR and RAW counterexample MUST NOT merge. */
+static void
+test_general_unified_layout_merge_and_war_raw(void)
+{
+   /* 1. Valid vkd3d-proton GENERAL write-only color+depth passes (FS samples
+    * other textures, writes full RT0 + depth unconditionally, no feedback loop)
+    * -> MUST merge across BOTH att_only and non-att barriers! Also verify
+    * LOAD_OP_CLEAR in Pass 1 with depthCompareOp=LESS merges across att_only. */
+   {
+      struct general_pass_cfg p1 = general_pass_default();
+      p1.include_depth = true;
+      struct general_pass_cfg p2 = p1;
+      run_general_pair(&p1, &p2, true /* att_only */, true /* merge */);
+      run_general_pair(&p1, &p2, false /* non-att */, true /* merge */);
+
+      p1.color_load_op = VK_ATTACHMENT_LOAD_OP_CLEAR;
+      p1.depth_load_op = VK_ATTACHMENT_LOAD_OP_CLEAR;
+      p1.depth_compare_op = VK_COMPARE_OP_LESS;
+      p2.depth_compare_op = VK_COMPARE_OP_LESS;
+      run_general_pair(&p1, &p2, true /* att_only */, true /* merge */);
+   }
+
+   /* 2. Valid GENERAL pass with read-only depth + unused stencil in BOTH passes
+    * (e.g. Z-prepass finished; neither Pass 1 nor Pass 2 writes depth/stencil,
+    * both write RT0) -> MUST merge! */
+   {
+      struct general_pass_cfg p1 = general_pass_default();
+      p1.include_depth = true;
+      p1.include_stencil = true;
+      p1.depth_write_enable = false;
+      p1.stencil_test_enable = false;
+      struct general_pass_cfg p2 = p1;
+      run_general_pair(&p1, &p2, true, true);
+      run_general_pair(&p1, &p2, false, true);
+   }
+
+   /* 3. Valid GENERAL pass when image lacks SAMPLED/STORAGE/INPUT_ATTACHMENT
+    * usage -> even with colorWriteMask=0 + FS read in Pass 1 and write in
+    * Pass 2, attachment can never be read by a shader -> MUST merge! */
+   {
+      struct general_pass_cfg p1 = general_pass_default();
+      p1.color_usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+      p1.color_write_mask = 0;
+      struct general_pass_cfg p2 = general_pass_default();
+      p2.color_usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+      run_general_pair(&p1, &p2, true, true);
+      run_general_pair(&p1, &p2, false, true);
+   }
+
+   /* 4. Valid GENERAL pass when Pass 1 has NO FS image reads (untextured FS or
+    * NULL FS) even with colorWriteMask=0 -> MUST merge across att_only! */
+   {
+      struct general_pass_cfg p1 = general_pass_default();
+      p1.color_write_mask = 0;
+      p1.fs_reads = 0;
+      struct general_pass_cfg p2 = general_pass_default();
+      run_general_pair(&p1, &p2, true, true);
+
+      p1.has_fs = false;
+      run_general_pair(&p1, &p2, true, true);
+   }
+
+   /* 5. Valid GENERAL pass with identical partial colorWriteMask=RGB (0x7) in
+    * BOTH passes (neither writes A, so may_sample=A is disjoint from written=RGB)
+    * -> MUST merge! */
+   {
+      struct general_pass_cfg p1 = general_pass_default();
+      p1.color_write_mask = 0x7u;
+      struct general_pass_cfg p2 = p1;
+      run_general_pair(&p1, &p2, true, true);
+      run_general_pair(&p1, &p2, false, true);
+   }
+
+   /* 6. Valid GENERAL pass with LOAD_OP_CLEAR in Pass 1 (clears all components
+    * across renderArea before draw) -> Pass 1 cannot legally sample RT0 even
+    * if Pass 1's draw has colorWriteMask=0 (no feedback loop, same renderArea)
+    * -> MUST merge! */
+   {
+      struct general_pass_cfg p1 = general_pass_default();
+      p1.color_load_op = VK_ATTACHMENT_LOAD_OP_CLEAR;
+      p1.color_write_mask = 0;
+      struct general_pass_cfg p2 = general_pass_default();
+      run_general_pair(&p1, &p2, true, true);
+   }
+
+   /* --- LEGAL VULKAN WAR & RAW COUNTEREXAMPLES (EVERY ONE MUST SPLIT!) --- */
+
+   /* 7. WAR: Pass 1 has colorWriteMask=0 (or colorWriteEnable=false) + FS read
+    * in GENERAL, att_only barrier, Pass 2 writes RT0 -> MUST NOT merge! */
+   {
+      struct general_pass_cfg p1 = general_pass_default();
+      p1.color_write_mask = 0;
+      struct general_pass_cfg p2 = general_pass_default();
+      run_general_pair(&p1, &p2, true, false);
+
+      p1 = general_pass_default();
+      p1.color_write_enable = false;
+      run_general_pair(&p1, &p2, true, false);
+   }
+
+   /* 8. WAR: Pass 1 has depthWriteEnable=false (or depthTestEnable=false or
+    * depthCompareOp=NEVER or stencilTestEnable=false) + FS read in GENERAL,
+    * att_only barrier, Pass 2 writes depth/stencil -> MUST NOT merge! */
+   {
+      struct general_pass_cfg p1 = general_pass_default();
+      p1.include_depth = true;
+      p1.depth_write_enable = false;
+      struct general_pass_cfg p2 = general_pass_default();
+      p2.include_depth = true;
+      run_general_pair(&p1, &p2, true, false);
+
+      p1.depth_write_enable = true;
+      p1.depth_test_enable = false;
+      run_general_pair(&p1, &p2, true, false);
+
+      p1.depth_test_enable = true;
+      p1.depth_compare_op = VK_COMPARE_OP_NEVER;
+      run_general_pair(&p1, &p2, true, false);
+
+      p1 = general_pass_default();
+      p1.include_stencil = true;
+      p1.stencil_test_enable = false;
+      p2 = general_pass_default();
+      p2.include_stencil = true;
+      p2.stencil_test_enable = true;
+      p2.stencil_write_mask = 0xffu;
+      p2.stencil_pass_op = VK_STENCIL_OP_REPLACE;
+      run_general_pair(&p1, &p2, true, false);
+   }
+
+   /* 9. WAR & RAW: Partial component disjointness — Pass 1 writes R (0x1) and
+    * may read GBA (0xe), Pass 2 writes G (0x2) or RGBA (0xf) -> MUST NOT merge!
+    * Symmetric RAW: Pass 1 writes RGBA (0xf), non-att barrier, Pass 2 writes
+    * RGB (0x7) and may read A (0x8) -> MUST NOT merge! */
+   {
+      struct general_pass_cfg p1 = general_pass_default();
+      p1.color_write_mask = 0x1u;
+      struct general_pass_cfg p2 = general_pass_default();
+      p2.color_write_mask = 0x2u;
+      run_general_pair(&p1, &p2, true, false);
+      p2.color_write_mask = 0xfu;
+      run_general_pair(&p1, &p2, true, false);
+
+      p1 = general_pass_default();
+      p2 = general_pass_default();
+      p2.color_write_mask = 0x7u;
+      run_general_pair(&p1, &p2, false /* non-att RAW */, false);
+   }
+
+   /* 10. WAR: FS does not output to RT0 (fs_color_outputs=0, or
+    * cal.color_map[0]=UNUSED, or fs_undefined_colors=1, or sample_mask=0) +
+    * FS image read in GENERAL, Pass 2 writes RT0 -> MUST NOT merge! */
+   {
+      struct general_pass_cfg p2 = general_pass_default();
+
+      struct general_pass_cfg p1 = general_pass_default();
+      p1.fs_color_outputs = 0;
+      run_general_pair(&p1, &p2, true, false);
+
+      p1 = general_pass_default();
+      p1.color_map0 = MESA_VK_ATTACHMENT_UNUSED;
+      run_general_pair(&p1, &p2, true, false);
+
+      p1 = general_pass_default();
+      p1.fs_undefined_colors = 0x1u;
+      run_general_pair(&p1, &p2, true, false);
+
+      p1 = general_pass_default();
+      p1.sample_mask = 0;
+      run_general_pair(&p1, &p2, true, false);
+   }
+
+   /* 11. WAR & RAW: Feedback loops — dynamic feedback_loops,
+    * VkAttachmentFeedbackLoopInfoEXT, ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT,
+    * and static pipeline color_self_dep / zs_self_dep -> MUST NOT merge! */
+   {
+      struct general_pass_cfg p2 = general_pass_default();
+
+      struct general_pass_cfg p1 = general_pass_default();
+      p1.dyn_feedback_loops = VK_IMAGE_ASPECT_COLOR_BIT;
+      run_general_pair(&p1, &p2, true, false);
+
+      p1 = general_pass_default();
+      p1.color_feedback_info = true;
+      run_general_pair(&p1, &p2, true, false);
+
+      p1 = general_pass_default();
+      p1.color_layout = VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT;
+      run_general_pair(&p1, &p2, true, false);
+
+      p1 = general_pass_default();
+      p1.fs_color_self_dep = true;
+      run_general_pair(&p1, &p2, true, false);
+
+      p1 = general_pass_default();
+      p1.include_depth = true;
+      p1.fs_zs_self_dep = true;
+      p2.include_depth = true;
+      run_general_pair(&p1, &p2, true, false);
+   }
+
+   /* 12. WAR & RAW: VK_KHR_dynamic_rendering_local_read — both
+    * RENDERING_LOCAL_READ layout and GENERAL + INPUT_ATTACHMENT_BIT +
+    * SubpassData (HK_READS_INPUT_ATTACHMENT) -> MUST NOT merge! */
+   {
+      struct general_pass_cfg p1 = general_pass_default();
+      p1.color_layout = VK_IMAGE_LAYOUT_RENDERING_LOCAL_READ;
+      struct general_pass_cfg p2 = general_pass_default();
+      p2.color_layout = VK_IMAGE_LAYOUT_RENDERING_LOCAL_READ;
+      run_general_pair(&p1, &p2, true, false);
+      run_general_pair(&p1, &p2, false, false);
+
+      p1 = general_pass_default();
+      p1.color_usage |= VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT;
+      p1.fs_reads = HK_READS_IMAGES | HK_READS_INPUT_ATTACHMENT;
+      p2 = general_pass_default();
+      p2.color_usage |= VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT;
+      run_general_pair(&p1, &p2, true, false);
+
+      p1 = general_pass_default();
+      p1.color_usage |= VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT;
+      p2 = general_pass_default();
+      p2.color_usage |= VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT;
+      p2.fs_reads = HK_READS_IMAGES | HK_READS_INPUT_ATTACHMENT;
+      run_general_pair(&p1, &p2, false /* RAW */, false);
+   }
+
+   /* 13. RAW: Pass 1 writes RT0 in GENERAL, non-att barrier, Pass 2 has
+    * colorWriteMask=0 + FS image read in GENERAL -> MUST NOT merge! */
+   {
+      struct general_pass_cfg p1 = general_pass_default();
+      struct general_pass_cfg p2 = general_pass_default();
+      p2.color_write_mask = 0;
+      run_general_pair(&p1, &p2, false, false);
+   }
+
+   /* 14. Different renderArea in GENERAL (sampling outside renderArea could
+    * race with attachment writes inside the other pass's renderArea) -> MUST
+    * NOT merge! */
+   {
+      struct general_pass_cfg p1 = general_pass_default();
+      p1.render_area = (VkRect2D){{0, 0}, {960, 1080}};
+      struct general_pass_cfg p2 = general_pass_default();
+      p2.render_area = (VkRect2D){{960, 0}, {960, 1080}};
+      run_general_pair(&p1, &p2, true, false);
+      run_general_pair(&p1, &p2, false, false);
+   }
+
+   /* 15. Aliased image view in GENERAL even when fully written -> MUST NOT
+    * merge! */
+   {
+      struct general_pass_cfg p1 = general_pass_default();
+      p1.color_aliased = true;
+      struct general_pass_cfg p2 = general_pass_default();
+      p2.color_aliased = true;
+      run_general_pair(&p1, &p2, true, false);
+      run_general_pair(&p1, &p2, false, false);
+   }
+}
+
+/* BLOCKER #1: 3-CB A + B + A renderArea mismatch must set vmerge.area_mixed
+ * when CB2 chains onto CB1 so CB3 (with GENERAL or inter_elided_partial_load
+ * and area=A) cannot merge into CB1+CB2. */
+static void
+test_blocker1_3cb_area_aba(void)
+{
+   const VkRect2D area_a = {{0, 0}, {64, 64}};
+   const VkRect2D area_b = {{64, 0}, {64, 64}};
+
+   /* 1a. CB1(OPTIMAL, A) + CB2(OPTIMAL, B) + CB3(GENERAL, A, non-att barrier):
+    * CB1+CB2 merge into 1 VDM and mark vmerge.area_mixed=true; CB3 MUST split! */
+   {
+      struct test_env e;
+      env_init(&e);
+      struct agx_scissor_packed sc = {.opaque = {11, 22, 33, 44}};
+      struct hk_image color_img = {0}, ds_img = {0};
+      struct hk_image_view color_view = {0}, ds_view = {0};
+
+      struct general_pass_cfg p1 = general_pass_default();
+      p1.color_layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+      p1.img_width = 256;
+      p1.img_height = 256;
+      p1.render_area = area_a;
+
+      struct general_pass_cfg p2 = p1;
+      p2.render_area = area_b;
+
+      struct general_pass_cfg p3 = general_pass_default();
+      p3.img_width = 256;
+      p3.img_height = 256;
+      p3.render_area = area_a;
+
+      struct hk_cmd_buffer *cb1 = cmd_create(e.dev);
+      setup_general_pass_cs(&e, cb1, &color_img, &color_view, &ds_img, &ds_view,
+                            &p1, &sc);
+
+      struct hk_cmd_buffer *cb2 = cmd_create(e.dev);
+      cmd_add_barrier(cb2, HK_SYNC_GRAPHICS, HK_SYNC_FRAGMENT, true);
+      setup_general_pass_cs(&e, cb2, &color_img, &color_view, &ds_img, &ds_view,
+                            &p2, &sc);
+
+      struct hk_cmd_buffer *cb3 = cmd_create(e.dev);
+      cmd_add_barrier(cb3, HK_SYNC_GRAPHICS, HK_SYNC_FRAGMENT, false);
+      setup_general_pass_cs(&e, cb3, &color_img, &color_view, &ds_img, &ds_view,
+                            &p3, &sc);
+
+      struct hk_cmd_buffer *cbs[] = {cb1, cb2, cb3};
+      submit_cmds(&e, cbs, 3);
+      CHECK(recorded_count == 2);
+      CHECK(recorded[1].hdr.vdm_barrier == 1);
+
+      cmd_destroy(cb1);
+      cmd_destroy(cb2);
+      cmd_destroy(cb3);
+      env_fini(&e);
+   }
+
+   /* 1b. CB1(OPTIMAL, A) + CB2(OPTIMAL, B) + CB3(OPTIMAL, A, elided_partial_load):
+    * CB3 MUST NOT merge into CB1+CB2. */
+   {
+      struct test_env e;
+      env_init(&e);
+      struct agx_scissor_packed sc = {.opaque = {11, 22, 33, 44}};
+      struct hk_image color_img = {0}, ds_img = {0};
+      struct hk_image_view color_view = {0}, ds_view = {0};
+
+      struct general_pass_cfg p1 = general_pass_default();
+      p1.color_layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+      p1.img_width = 256;
+      p1.img_height = 256;
+      p1.render_area = area_a;
+
+      struct general_pass_cfg p2 = p1;
+      p2.render_area = area_b;
+
+      struct general_pass_cfg p3 = p1;
+      p3.elided_partial_load = true;
+
+      struct hk_cmd_buffer *cb1 = cmd_create(e.dev);
+      setup_general_pass_cs(&e, cb1, &color_img, &color_view, &ds_img, &ds_view,
+                            &p1, &sc);
+      struct hk_cmd_buffer *cb2 = cmd_create(e.dev);
+      cmd_add_barrier(cb2, HK_SYNC_GRAPHICS, HK_SYNC_FRAGMENT, true);
+      setup_general_pass_cs(&e, cb2, &color_img, &color_view, &ds_img, &ds_view,
+                            &p2, &sc);
+      struct hk_cmd_buffer *cb3 = cmd_create(e.dev);
+      cmd_add_barrier(cb3, HK_SYNC_GRAPHICS, HK_SYNC_FRAGMENT, true);
+      setup_general_pass_cs(&e, cb3, &color_img, &color_view, &ds_img, &ds_view,
+                            &p3, &sc);
+
+      struct hk_cmd_buffer *cbs[] = {cb1, cb2, cb3};
+      submit_cmds(&e, cbs, 3);
+      CHECK(recorded_count == 2);
+      CHECK(recorded[1].hdr.vdm_barrier == 1);
+
+      cmd_destroy(cb1);
+      cmd_destroy(cb2);
+      cmd_destroy(cb3);
+      env_fini(&e);
+   }
+
+   /* 1c. Positive control: CB1(OPTIMAL, A) + CB2(OPTIMAL, A) + CB3(GENERAL, A)
+    * -> identical aligned areas MUST merge into 1 VDM. */
+   {
+      struct test_env e;
+      env_init(&e);
+      struct agx_scissor_packed sc = {.opaque = {11, 22, 33, 44}};
+      struct hk_image color_img = {0}, ds_img = {0};
+      struct hk_image_view color_view = {0}, ds_view = {0};
+
+      struct general_pass_cfg p1 = general_pass_default();
+      p1.color_layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+      p1.img_width = 256;
+      p1.img_height = 256;
+      p1.render_area = area_a;
+
+      struct general_pass_cfg p3 = general_pass_default();
+      p3.img_width = 256;
+      p3.img_height = 256;
+      p3.render_area = area_a;
+
+      struct hk_cmd_buffer *cb1 = cmd_create(e.dev);
+      setup_general_pass_cs(&e, cb1, &color_img, &color_view, &ds_img, &ds_view,
+                            &p1, &sc);
+      struct hk_cmd_buffer *cb2 = cmd_create(e.dev);
+      cmd_add_barrier(cb2, HK_SYNC_GRAPHICS, HK_SYNC_FRAGMENT, true);
+      setup_general_pass_cs(&e, cb2, &color_img, &color_view, &ds_img, &ds_view,
+                            &p1, &sc);
+      struct hk_cmd_buffer *cb3 = cmd_create(e.dev);
+      cmd_add_barrier(cb3, HK_SYNC_GRAPHICS, HK_SYNC_FRAGMENT, false);
+      setup_general_pass_cs(&e, cb3, &color_img, &color_view, &ds_img, &ds_view,
+                            &p3, &sc);
+
+      struct hk_cmd_buffer *cbs[] = {cb1, cb2, cb3};
+      submit_cmds(&e, cbs, 3);
+      CHECK(recorded_count == 1);
+
+      cmd_destroy(cb1);
+      cmd_destroy(cb2);
+      cmd_destroy(cb3);
+      env_fini(&e);
+   }
+}
+
+/* BLOCKER #2: Unaligned partial renderArea on sampleable (e.g. compressed
+ * GENERAL) attachments straddles 32x32 tiles and must reject inter-CB merge
+ * even when Pass 1 and Pass 2 have identical renderArea. */
+static void
+test_blocker2_unaligned_general_render_area(void)
+{
+   /* 2a. Unaligned {0,0,50,50} on 256x256 GENERAL -> MUST NOT merge (WAR & RAW). */
+   {
+      struct general_pass_cfg p1 = general_pass_default();
+      p1.img_width = 256;
+      p1.img_height = 256;
+      p1.render_area = (VkRect2D){{0, 0}, {50, 50}};
+      struct general_pass_cfg p2 = p1;
+      run_general_pair(&p1, &p2, true /* att_only WAR */, false);
+      run_general_pair(&p1, &p2, false /* non-att RAW */, false);
+   }
+
+   /* 2b. Unaligned non-zero offset {16,0,48,64} on 256x256 GENERAL -> MUST NOT merge. */
+   {
+      struct general_pass_cfg p1 = general_pass_default();
+      p1.img_width = 256;
+      p1.img_height = 256;
+      p1.render_area = (VkRect2D){{16, 0}, {48, 64}};
+      struct general_pass_cfg p2 = p1;
+      run_general_pair(&p1, &p2, true, false);
+      run_general_pair(&p1, &p2, false, false);
+   }
+
+   /* 2c. Positive control: 32x32 aligned {0,0,64,64} on 256x256 GENERAL -> MUST merge. */
+   {
+      struct general_pass_cfg p1 = general_pass_default();
+      p1.img_width = 256;
+      p1.img_height = 256;
+      p1.render_area = (VkRect2D){{0, 0}, {64, 64}};
+      struct general_pass_cfg p2 = p1;
+      run_general_pair(&p1, &p2, true, true);
+      run_general_pair(&p1, &p2, false, true);
+   }
+
+   /* 2d. Positive control: full-image {0,0,50,50} on 50x50 GENERAL -> MUST merge. */
+   {
+      struct general_pass_cfg p1 = general_pass_default();
+      p1.img_width = 50;
+      p1.img_height = 50;
+      p1.render_area = (VkRect2D){{0, 0}, {50, 50}};
+      struct general_pass_cfg p2 = p1;
+      run_general_pair(&p1, &p2, true, true);
+      run_general_pair(&p1, &p2, false, true);
+   }
+
+   /* 2e. Positive control: unaligned {0,0,50,50} on 256x256 non-sampleable
+    * COLOR_ATTACHMENT_OPTIMAL -> MUST still merge. */
+   {
+      struct general_pass_cfg p1 = general_pass_default();
+      p1.color_layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+      p1.img_width = 256;
+      p1.img_height = 256;
+      p1.render_area = (VkRect2D){{0, 0}, {50, 50}};
+      struct general_pass_cfg p2 = p1;
+      run_general_pair(&p1, &p2, true, true);
+   }
+}
+
+/* BLOCKER #3: Depth/depth-bounds/stencil tests or cull_mode that can suppress
+ * writes must never drop components from may_sample (WAR & RAW). */
+static void
+test_blocker3_depth_stencil_cull_suppressed_writes(void)
+{
+   /* 3a. Exact #1054 WAR & RAW counterexample: depthCompareOp=NEVER +
+    * stencil.depthFailOp=REPLACE writes stencil while suppressing Color write. */
+   {
+      struct general_pass_cfg suppressed = general_pass_default();
+      suppressed.include_depth = true;
+      suppressed.include_stencil = true;
+      suppressed.depth_test_enable = true;
+      suppressed.depth_write_enable = false;
+      suppressed.depth_compare_op = VK_COMPARE_OP_NEVER;
+      suppressed.stencil_test_enable = true;
+      suppressed.custom_stencil_faces = true;
+      suppressed.stencil_front = (struct vk_stencil_test_face_state){
+         .op = {
+            .fail = VK_STENCIL_OP_KEEP,
+            .pass = VK_STENCIL_OP_KEEP,
+            .depth_fail = VK_STENCIL_OP_REPLACE,
+            .compare = VK_COMPARE_OP_ALWAYS,
+         },
+         .write_mask = 0xffu,
+      };
+      suppressed.stencil_back = suppressed.stencil_front;
+
+      struct general_pass_cfg writer = general_pass_default();
+      writer.include_depth = true;
+      writer.include_stencil = true;
+      writer.depth_write_enable = false;
+
+      run_general_pair(&suppressed, &writer, true /* WAR */, false);
+      run_general_pair(&writer, &suppressed, false /* RAW */, false);
+   }
+
+   /* 3b. Dynamic depth test failure (depthCompareOp=LESS) suppresses Color &
+    * Depth writes -> WAR & RAW MUST NOT merge. */
+   {
+      struct general_pass_cfg p1 = general_pass_default();
+      p1.include_depth = true;
+      p1.depth_test_enable = true;
+      p1.depth_write_enable = false;
+      p1.depth_compare_op = VK_COMPARE_OP_LESS;
+
+      struct general_pass_cfg p2 = general_pass_default();
+      p2.include_depth = true;
+      p2.depth_write_enable = false;
+
+      run_general_pair(&p1, &p2, true /* WAR */, false);
+      run_general_pair(&p2, &p1, false /* RAW */, false);
+   }
+
+   /* 3c. Depth bounds test (depthBoundsTestEnable=true) can suppress Color &
+    * Depth writes -> WAR & RAW MUST NOT merge. */
+   {
+      struct general_pass_cfg p1 = general_pass_default();
+      p1.include_depth = true;
+      p1.depth_bounds_test_enable = true;
+
+      struct general_pass_cfg p2 = general_pass_default();
+      p2.include_depth = true;
+
+      run_general_pair(&p1, &p2, true /* WAR */, false);
+      run_general_pair(&p2, &p1, false /* RAW */, false);
+   }
+
+   /* 3d. Stencil test failure (front.compare=EQUAL) suppresses Color & Depth;
+    * honoring cull_mode allows single-sided ALWAYS passes, rejects culled-all
+    * and rejects FRONT-cull on POINT_LIST (points are never face-culled). */
+   {
+      struct general_pass_cfg p1 = general_pass_default();
+      p1.include_depth = true;
+      p1.include_stencil = true;
+      p1.stencil_test_enable = true;
+      p1.custom_stencil_faces = true;
+      p1.stencil_front = (struct vk_stencil_test_face_state){
+         .op = {
+            .fail = VK_STENCIL_OP_REPLACE,
+            .pass = VK_STENCIL_OP_REPLACE,
+            .depth_fail = VK_STENCIL_OP_REPLACE,
+            .compare = VK_COMPARE_OP_EQUAL,
+         },
+         .write_mask = 0xffu,
+      };
+      p1.stencil_back = p1.stencil_front;
+
+      struct general_pass_cfg p2 = general_pass_default();
+      p2.include_depth = true;
+      p2.include_stencil = true;
+
+      run_general_pair(&p1, &p2, true /* WAR */, false);
+      run_general_pair(&p2, &p1, false /* RAW */, false);
+
+      /* Single-sided positive: cull BACK -> back.compare=NEVER is culled,
+       * front unconditionally passes and writes stencil -> MUST merge. */
+      struct general_pass_cfg back_culled = general_pass_default();
+      back_culled.include_depth = true;
+      back_culled.include_stencil = true;
+      back_culled.cull_mode = VK_CULL_MODE_BACK_BIT;
+      back_culled.stencil_test_enable = true;
+      back_culled.custom_stencil_faces = true;
+      back_culled.stencil_front = (struct vk_stencil_test_face_state){
+         .op = {
+            .fail = VK_STENCIL_OP_KEEP,
+            .pass = VK_STENCIL_OP_REPLACE,
+            .depth_fail = VK_STENCIL_OP_KEEP,
+            .compare = VK_COMPARE_OP_ALWAYS,
+         },
+         .write_mask = 0xffu,
+      };
+      back_culled.stencil_back = (struct vk_stencil_test_face_state){
+         .op = {
+            .fail = VK_STENCIL_OP_KEEP,
+            .pass = VK_STENCIL_OP_KEEP,
+            .depth_fail = VK_STENCIL_OP_KEEP,
+            .compare = VK_COMPARE_OP_NEVER,
+         },
+         .write_mask = 0,
+      };
+      run_general_pair(&back_culled, &back_culled, true, true);
+      run_general_pair(&back_culled, &back_culled, false, true);
+
+      /* Single-sided positive: cull FRONT (triangles) -> front.compare=NEVER
+       * is culled, back unconditionally passes and writes stencil -> MUST merge. */
+      struct general_pass_cfg front_culled = back_culled;
+      front_culled.cull_mode = VK_CULL_MODE_FRONT_BIT;
+      front_culled.stencil_front = back_culled.stencil_back;
+      front_culled.stencil_back = back_culled.stencil_front;
+      run_general_pair(&front_culled, &front_culled, true, true);
+      run_general_pair(&front_culled, &front_culled, false, true);
+
+      /* Negative: cull FRONT on POINT_LIST -> points are not culled and use
+       * front face (compare=NEVER) -> MUST NOT merge! */
+      struct general_pass_cfg point_front = front_culled;
+      point_front.primitive_topology = VK_PRIMITIVE_TOPOLOGY_POINT_LIST;
+      run_general_pair(&point_front, &back_culled, true /* WAR */, false);
+
+      /* Negative: cull FRONT_AND_BACK on triangles -> all faces culled ->
+       * MUST NOT drop may_sample -> MUST NOT merge! */
+      struct general_pass_cfg cull_all = back_culled;
+      cull_all.cull_mode = VK_CULL_MODE_FRONT_AND_BACK;
+      run_general_pair(&cull_all, &back_culled, true /* WAR */, false);
+   }
+
+   /* 3e. One-sided stencil write with cullMode=BACK (front.writeMask=0,
+    * back.writeMask=0xff + pass=REPLACE) and conditional stencil op (fail=KEEP)
+    * must keep STENCIL in may_sample -> WAR & RAW MUST NOT merge. */
+   {
+      struct general_pass_cfg onesided = general_pass_default();
+      onesided.include_stencil = true;
+      onesided.cull_mode = VK_CULL_MODE_BACK_BIT;
+      onesided.stencil_test_enable = true;
+      onesided.custom_stencil_faces = true;
+      onesided.stencil_front = (struct vk_stencil_test_face_state){
+         .op = {
+            .fail = VK_STENCIL_OP_KEEP,
+            .pass = VK_STENCIL_OP_KEEP,
+            .depth_fail = VK_STENCIL_OP_KEEP,
+            .compare = VK_COMPARE_OP_ALWAYS,
+         },
+         .write_mask = 0,
+      };
+      onesided.stencil_back = (struct vk_stencil_test_face_state){
+         .op = {
+            .fail = VK_STENCIL_OP_KEEP,
+            .pass = VK_STENCIL_OP_REPLACE,
+            .depth_fail = VK_STENCIL_OP_KEEP,
+            .compare = VK_COMPARE_OP_ALWAYS,
+         },
+         .write_mask = 0xffu,
+      };
+
+      struct general_pass_cfg stencil_writer = general_pass_default();
+      stencil_writer.include_stencil = true;
+      stencil_writer.stencil_test_enable = true;
+      stencil_writer.stencil_write_mask = 0xffu;
+      stencil_writer.stencil_pass_op = VK_STENCIL_OP_REPLACE;
+
+      run_general_pair(&onesided, &stencil_writer, true /* WAR */, false);
+      run_general_pair(&stencil_writer, &onesided, false /* RAW */, false);
+
+      /* Conditional stencil op: compare=EQUAL, fail=KEEP, pass=REPLACE ->
+       * stencil fails leave stencil unwritten -> MUST NOT merge. */
+      struct general_pass_cfg cond_st = stencil_writer;
+      cond_st.custom_stencil_faces = true;
+      cond_st.stencil_front = (struct vk_stencil_test_face_state){
+         .op = {
+            .fail = VK_STENCIL_OP_KEEP,
+            .pass = VK_STENCIL_OP_REPLACE,
+            .depth_fail = VK_STENCIL_OP_REPLACE,
+            .compare = VK_COMPARE_OP_EQUAL,
+         },
+         .write_mask = 0xffu,
+      };
+      cond_st.stencil_back = cond_st.stencil_front;
+      run_general_pair(&cond_st, &stencil_writer, true /* WAR */, false);
+      run_general_pair(&stencil_writer, &cond_st, false /* RAW */, false);
+   }
+}
+
+/* BLOCKER #4: Fast-linked GPL pipeline carries static feedback-loop flags on
+ * state->pipeline_flags (copied into dyn->pipeline_feedback_loops on bind)
+ * even when FS library was compiled with fs->color_self_dep=fs->zs_self_dep=0. */
+static void
+test_blocker4_static_gpl_feedback_loop_flags(void)
+{
+   /* 4a. End-to-end WAR & RAW merge rejection for fast-linked GPL static
+    * COLOR and DEPTH_STENCIL feedback-loop flags (with fs_*_self_dep == false). */
+   {
+      struct general_pass_cfg p1 = general_pass_default();
+      p1.pipeline_flags =
+         VK_PIPELINE_CREATE_2_COLOR_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT;
+      p1.fs_color_self_dep = false;
+      p1.fs_zs_self_dep = false;
+      struct general_pass_cfg p2 = general_pass_default();
+
+      run_general_pair(&p1, &p2, true /* WAR */, false);
+      run_general_pair(&p2, &p1, false /* RAW */, false);
+   }
+   {
+      struct general_pass_cfg p1 = general_pass_default();
+      p1.include_depth = true;
+      p1.include_stencil = true;
+      p1.pipeline_flags =
+         VK_PIPELINE_CREATE_2_DEPTH_STENCIL_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT;
+      p1.fs_color_self_dep = false;
+      p1.fs_zs_self_dep = false;
+      struct general_pass_cfg p2 = general_pass_default();
+      p2.include_depth = true;
+      p2.include_stencil = true;
+
+      run_general_pair(&p1, &p2, true /* WAR */, false);
+      run_general_pair(&p2, &p1, false /* RAW */, false);
+   }
+
+   /* 4b. Direct verification of vk_dynamic_graphics_state_fill,
+    * vk_cmd_set_dynamic_graphics_state, hk_feedback_prepare_draw,
+    * hk_apple9_draw_late_zs, and dirty-bit invalidation on pipeline rebind. */
+   {
+      struct test_env e;
+      env_init(&e);
+      struct hk_cmd_buffer *cb = cmd_create(e.dev);
+
+      struct hk_image ds_img = {0};
+      struct hk_image_view ds_view = {0};
+      ds_img.vk.base.type = VK_OBJECT_TYPE_IMAGE;
+      ds_img.vk.tiling = VK_IMAGE_TILING_OPTIMAL;
+      ds_img.vk.format = VK_FORMAT_D32_SFLOAT_S8_UINT;
+      ds_img.vk.samples = 1;
+      ds_img.plane_count = 2;
+      ds_view.vk.base.type = VK_OBJECT_TYPE_IMAGE_VIEW;
+      ds_view.vk.image = &ds_img.vk;
+      ds_view.vk.format = VK_FORMAT_D32_SFLOAT_S8_UINT;
+
+      struct hk_rendering_state *render = &cb->state.gfx.render;
+      memset(render, 0, sizeof(*render));
+      render->depth_att.iview = &ds_view;
+      cb->rendering = true;
+
+      struct vk_graphics_pipeline_state gpl_fb = {
+         .pipeline_flags =
+            VK_PIPELINE_CREATE_2_COLOR_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT |
+            VK_PIPELINE_CREATE_2_DEPTH_STENCIL_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT,
+      };
+      struct vk_dynamic_graphics_state pdyn_fb;
+      memset(&pdyn_fb, 0, sizeof(pdyn_fb));
+      vk_dynamic_graphics_state_fill(&pdyn_fb, &gpl_fb);
+      CHECK(pdyn_fb.feedback_loops == 0);
+      CHECK(pdyn_fb.pipeline_feedback_loops ==
+            (VK_IMAGE_ASPECT_COLOR_BIT | VK_IMAGE_ASPECT_DEPTH_BIT |
+             VK_IMAGE_ASPECT_STENCIL_BIT));
+
+      vk_dynamic_graphics_state_clear_dirty(&cb->vk.dynamic_graphics_state);
+      vk_cmd_set_dynamic_graphics_state(&cb->vk, &pdyn_fb);
+      CHECK(BITSET_TEST(cb->vk.dynamic_graphics_state.dirty,
+                        MESA_VK_DYNAMIC_ATTACHMENT_FEEDBACK_LOOP_ENABLE));
+      CHECK(hk_cmd_feedback_loops(cb) ==
+            (VK_IMAGE_ASPECT_COLOR_BIT | VK_IMAGE_ASPECT_DEPTH_BIT |
+             VK_IMAGE_ASPECT_STENCIL_BIT));
+
+      cb->vk.dynamic_graphics_state.ds.depth.test_enable = true;
+      cb->vk.dynamic_graphics_state.ds.depth.write_enable = true;
+      cb->vk.dynamic_graphics_state.ds.depth.compare_op = VK_COMPARE_OP_LESS;
+
+      struct hk_api_shader fs_no_self_dep = {0};
+      cb->state.gfx.shaders[MESA_SHADER_FRAGMENT] = &fs_no_self_dep;
+
+      CHECK(hk_apple9_draw_late_zs(&cb->vk.dynamic_graphics_state, render,
+                                   &fs_no_self_dep));
+      CHECK(hk_feedback_prepare_draw(cb));
+      CHECK(render->feedback);
+      CHECK((render->feedback_read_aspects &
+             (VK_IMAGE_ASPECT_COLOR_BIT | VK_IMAGE_ASPECT_DEPTH_BIT |
+              VK_IMAGE_ASPECT_STENCIL_BIT)) ==
+            (VK_IMAGE_ASPECT_COLOR_BIT | VK_IMAGE_ASPECT_DEPTH_BIT |
+             VK_IMAGE_ASPECT_STENCIL_BIT));
+
+      /* Rebinding a non-feedback pipeline clears pipeline_feedback_loops and
+       * dirties ATTACHMENT_FEEDBACK_LOOP_ENABLE. */
+      struct vk_graphics_pipeline_state gpl_plain = {0};
+      struct vk_dynamic_graphics_state pdyn_plain;
+      memset(&pdyn_plain, 0, sizeof(pdyn_plain));
+      vk_dynamic_graphics_state_fill(&pdyn_plain, &gpl_plain);
+      vk_dynamic_graphics_state_clear_dirty(&cb->vk.dynamic_graphics_state);
+      vk_cmd_set_dynamic_graphics_state(&cb->vk, &pdyn_plain);
+      CHECK(cb->vk.dynamic_graphics_state.pipeline_feedback_loops == 0);
+      CHECK(hk_cmd_feedback_loops(cb) == 0);
+      CHECK(BITSET_TEST(cb->vk.dynamic_graphics_state.dirty,
+                        MESA_VK_DYNAMIC_ATTACHMENT_FEEDBACK_LOOP_ENABLE));
+      CHECK(!hk_apple9_draw_late_zs(&cb->vk.dynamic_graphics_state, render,
+                                    &fs_no_self_dep));
+
+      cb->state.gfx.shaders[MESA_SHADER_FRAGMENT] = NULL;
+      cb->rendering = false;
+      cmd_destroy(cb);
+      env_fini(&e);
+   }
+}
+
+/* MAJOR #5: GPL FRAGMENT_SHADER_BIT_EXT library without FOI passes non-NULL
+ * state->rp with MESA_VK_RP_ATTACHMENT_INFO_INVALID; hk_apple9_graphics_key()
+ * must leave fs_undefined_colors=0, while draw-time dyn->rp.attachments still
+ * catches FOI VK_FORMAT_UNDEFINED slots. */
+static void
+test_major5_gpl_fs_library_fs_undefined_colors(void)
+{
+   /* 5a. GPL FS library without FOI -> attachments=INVALID -> fs_undefined_colors==0. */
+   struct vk_render_pass_state rp_incomplete = {
+      .attachments = MESA_VK_RP_ATTACHMENT_INFO_INVALID,
+      .color_attachment_count = 0,
+   };
+   struct vk_graphics_pipeline_state state_lib = {
+      .rp = &rp_incomplete,
+   };
+   struct hk_apple9_graphics_key key;
+   hk_apple9_graphics_key(&key, &state_lib);
+   CHECK(key.undefined_colors == 0);
+   CHECK(key.fs_undefined_colors == 0);
+
+   /* 5b. Complete FOI rp with RT0 defined and RT1 VK_FORMAT_UNDEFINED ->
+    * undefined_colors=0x02, fs_undefined_colors=0xfe. */
+   struct vk_render_pass_state rp_complete = {
+      .attachments = MESA_VK_RP_ATTACHMENT_COLOR_BIT(0),
+      .color_attachment_count = 2,
+      .color_attachment_formats = {
+         VK_FORMAT_R8G8B8A8_UNORM,
+         VK_FORMAT_UNDEFINED,
+      },
+   };
+   struct vk_graphics_pipeline_state state_full = {
+      .rp = &rp_complete,
+   };
+   hk_apple9_graphics_key(&key, &state_full);
+   CHECK(key.undefined_colors == 0x02u);
+   CHECK(key.fs_undefined_colors == 0xfeu);
+
+   /* 5c. Fast-linked GPL draw-time dyn->rp.attachments check: FS compiled with
+    * fs_undefined_colors=0, linked FOI omits RT0 -> MUST NOT merge; linked FOI
+    * includes RT0 -> MUST merge. */
+   {
+      struct general_pass_cfg p1 = general_pass_default();
+      p1.fs_undefined_colors = 0;
+      p1.set_rp_attachments = true;
+      p1.rp_attachments = 0; /* RT0 VK_FORMAT_UNDEFINED in linked FOI */
+      struct general_pass_cfg p2 = general_pass_default();
+      p2.set_rp_attachments = true;
+      p2.rp_attachments = MESA_VK_RP_ATTACHMENT_COLOR_BIT(0);
+
+      run_general_pair(&p1, &p2, true /* WAR */, false);
+      run_general_pair(&p2, &p1, false /* RAW */, false);
+
+      p1.rp_attachments = MESA_VK_RP_ATTACHMENT_COLOR_BIT(0);
+      run_general_pair(&p1, &p2, true, true);
+      run_general_pair(&p1, &p2, false, true);
+   }
+}
+
 int
 main(void)
 {
@@ -1448,6 +2678,12 @@ main(void)
    test_bug1_no_merge_on_fs_readback_or_alias();
    test_bug1_trailing_merge_barrier_preserves_non_att();
    test_major2_classify_att_alias_and_sampling();
+   test_general_unified_layout_merge_and_war_raw();
+   test_blocker1_3cb_area_aba();
+   test_blocker2_unaligned_general_render_area();
+   test_blocker3_depth_stencil_cull_suppressed_writes();
+   test_blocker4_static_gpl_feedback_loop_flags();
+   test_major5_gpl_fs_library_fs_undefined_colors();
    test_minor3a_cdm_merge_updates_chunk();
    test_bug2_dbias_tristate_3cb();
    test_bug3_empty_vdm_cdm_clear_fragment_barriers();

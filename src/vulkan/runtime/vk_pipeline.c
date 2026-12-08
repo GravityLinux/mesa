@@ -1231,6 +1231,11 @@ vk_graphics_pipeline_cmd_bind(struct vk_command_buffer *cmd_buffer,
                                           &gfx_pipeline->linked.dynamic);
    } else {
       cmd_buffer->pipeline_shader_stages &= ~vk_stages;
+      if (cmd_buffer->dynamic_graphics_state.pipeline_feedback_loops != 0) {
+         cmd_buffer->dynamic_graphics_state.pipeline_feedback_loops = 0;
+         BITSET_SET(cmd_buffer->dynamic_graphics_state.dirty,
+                    MESA_VK_DYNAMIC_ATTACHMENT_FEEDBACK_LOOP_ENABLE);
+      }
    }
 }
 

@@ -590,6 +590,7 @@ hk_compile_shaders_timed(struct vk_device *vk_dev, uint32_t shader_count,
    /* Lower shaders, notably lowering I/O. This is a prerequisite for
     * intershader optimization.
     */
+   bool fs_reads_input_attachment = false;
    for (uint32_t i = 0; i < shader_count; i++) {
       /* Shader objects have no pipeline robustness, but still follow the
        * device's robustness features. The runtime passes them disabled.
@@ -625,7 +626,9 @@ hk_compile_shaders_timed(struct vk_device *vk_dev, uint32_t shader_count,
          hk_lower_multiview(nir, state == NULL /* preserve_existing */);
 
       hk_lower_nir(dev, nir, info->robustness, is_multiview,
-                   info->set_layout_count, info->set_layouts, hk_features);
+                   info->set_layout_count, info->set_layouts, hk_features,
+                   info->stage == MESA_SHADER_FRAGMENT
+                      ? &fs_reads_input_attachment : NULL);
 
       if (nir->xfb_info) {
          /* Fold constant offset srcs for IO. */
@@ -651,8 +654,25 @@ hk_compile_shaders_timed(struct vk_device *vk_dev, uint32_t shader_count,
    }
 
    if (shader_count && infos[0].stage != MESA_SHADER_COMPUTE) {
-      return hk_apple9_compile_graphics(dev, shader_count, infos, state, NULL,
-                                        NULL, pAllocator, shaders_out);
+      VkResult result = hk_apple9_compile_graphics(
+         dev, shader_count, infos, state, NULL, NULL, pAllocator, shaders_out);
+      if (result == VK_SUCCESS && fs_reads_input_attachment) {
+         for (uint32_t i = 0; i < shader_count; i++) {
+            if (shaders_out[i] &&
+                shaders_out[i]->stage == MESA_SHADER_FRAGMENT) {
+               struct hk_api_shader *fs =
+                  container_of(shaders_out[i], struct hk_api_shader, vk);
+               fs->pre_raster_reads |= HK_READS_INPUT_ATTACHMENT;
+               if (fs->apple9_native)
+                  fs->apple9_native->pre_raster_reads |=
+                     HK_READS_INPUT_ATTACHMENT;
+               if (fs->apple9_fs_native_per_vertex)
+                  fs->apple9_fs_native_per_vertex->pre_raster_reads |=
+                     HK_READS_INPUT_ATTACHMENT;
+            }
+         }
+      }
+      return result;
    }
 
    for (uint32_t i = 0; i < shader_count; i++) {
@@ -754,7 +774,7 @@ hk_deserialize_shader(struct hk_device *dev, struct blob_reader *blob,
 }
 
 /* Version the container independently of the hardware programs it owns. */
-#define HK_SHADER_CONTAINER_VERSION 0x484b001cu
+#define HK_SHADER_CONTAINER_VERSION 0x484b001du
 
 static VkResult
 hk_deserialize_api_shader_inner(struct vk_device *vk_dev, struct blob_reader *blob,
@@ -874,6 +894,9 @@ hk_deserialize_api_shader_inner(struct vk_device *vk_dev, struct blob_reader *bl
    obj->pre_raster_images.overflow = blob_read_uint8(blob);
    obj->reads_draw_id = blob_read_uint8(blob);
    obj->zs_self_dep = blob_read_uint8(blob);
+   obj->color_self_dep = blob_read_uint8(blob);
+   obj->fs_color_outputs = blob_read_uint8(blob);
+   obj->fs_undefined_colors = blob_read_uint8(blob);
    blob_copy_bytes(blob, &obj->push_constant_mask,
                    sizeof(obj->push_constant_mask));
    bool has_native = blob_read_uint8(blob);
@@ -1013,6 +1036,9 @@ hk_api_shader_serialize(struct vk_device *vk_dev,
    blob_write_uint8(blob, obj->pre_raster_images.overflow);
    blob_write_uint8(blob, obj->reads_draw_id);
    blob_write_uint8(blob, obj->zs_self_dep);
+   blob_write_uint8(blob, obj->color_self_dep);
+   blob_write_uint8(blob, obj->fs_color_outputs);
+   blob_write_uint8(blob, obj->fs_undefined_colors);
    blob_write_bytes(blob, &obj->push_constant_mask,
                     sizeof(obj->push_constant_mask));
 

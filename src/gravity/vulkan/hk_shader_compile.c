@@ -563,7 +563,7 @@ hk_apple9_compile_compute(struct hk_device *dev,
 
    if (!nir->info.io_lowered) {
       hk_lower_nir(dev, nir, info->robustness, false, info->set_layout_count,
-                   info->set_layouts, features);
+                   info->set_layouts, features, NULL);
    }
 
    if (!hk_apple9_texture_bindings(nir)) {
@@ -2199,15 +2199,21 @@ hk_apple9_graphics_key(struct hk_apple9_graphics_key *key,
       key->clip_negative_one_to_one =
          state->vp->depth_clip_negative_one_to_one;
    }
-   if (state->rp) {
+   if (state->rp && vk_render_pass_state_has_attachment_info(state->rp)) {
       for (unsigned rt = 0; rt < MIN2(state->rp->color_attachment_count, 8); ++rt) {
          if (state->rp->color_attachment_formats[rt] == VK_FORMAT_UNDEFINED)
             key->undefined_colors |= BITFIELD_BIT(rt);
       }
+      key->fs_undefined_colors = key->undefined_colors;
+      if (state->rp->color_attachment_count < 8)
+         key->fs_undefined_colors |=
+            (uint8_t)(0xffu << state->rp->color_attachment_count);
    }
    key->sample_shading = state->ms && state->ms->sample_shading_enable;
    key->zs_self_dep = !!(state->pipeline_flags &
                          VK_PIPELINE_CREATE_2_DEPTH_STENCIL_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT);
+   key->color_self_dep = !!(state->pipeline_flags &
+                            VK_PIPELINE_CREATE_2_COLOR_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT);
    key->rasterizer_discard =
       state->rs && state->rs->rasterizer_discard_enable &&
       !BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_RS_RASTERIZER_DISCARD_ENABLE);
@@ -2401,7 +2407,9 @@ hk_apple9_compile_fs_stage(struct hk_device *dev, nir_shader *nir,
    struct agx_apple9_blend blend[8];
    memcpy(blend, key_in->blend, sizeof(blend));
 
-   obj->zs_self_dep = zs_self_dep;
+   obj->zs_self_dep = zs_self_dep || key_in->zs_self_dep;
+   obj->color_self_dep = key_in->color_self_dep;
+   obj->fs_undefined_colors = key_in->fs_undefined_colors;
    shader->info.fs.interp.linear = linear_mask;
    shader->info.fs.interp.flat = flat_mask;
    shader->info.fs.line_stipple_start = line_stipple_start;
@@ -2460,6 +2468,11 @@ hk_apple9_compile_fs_stage(struct hk_device *dev, nir_shader *nir,
    shader->info.fs.writes_memory = real_writes_memory;
    shader->info.fs.early_fragment_tests = nir->info.fs.early_fragment_tests;
    shader->info.fs.inline_statistics = inline_statistics;
+   uint8_t fs_color_outputs =
+      (uint8_t)((nir->info.outputs_written >> FRAG_RESULT_DATA0) & 0xffu);
+   if (nir->info.outputs_written & BITFIELD64_BIT(FRAG_RESULT_COLOR))
+      fs_color_outputs = 0xffu;
+   obj->fs_color_outputs = fs_color_outputs;
    if (key_in->sample_shading) {
       nir->info.fs.uses_sample_shading = true;
       NIR_PASS(_, nir, nir_shader_intrinsics_pass,
@@ -3991,7 +4004,7 @@ hk_apple9_compile_internal_gs(struct hk_device *dev, nir_shader *nir,
       .uniform_buffers = VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT,
       .vertex_inputs = VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT,
    };
-   hk_lower_nir(dev, nir, &rs, false, 0, NULL, 0);
+   hk_lower_nir(dev, nir, &rs, false, 0, NULL, 0, NULL);
    struct vk_shader_compile_info info = {
       .stage = MESA_SHADER_GEOMETRY,
       .nir = nir,

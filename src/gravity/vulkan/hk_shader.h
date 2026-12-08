@@ -493,6 +493,10 @@ enum hk_pre_raster_reads {
    HK_READS_INTERNAL = BITFIELD_BIT(3),
    /* A meta draw (statistics only; its shaders carry their own class). */
    HK_READS_META = BITFIELD_BIT(4),
+   /* Fragment shader lowered SubpassData / input attachment reads (can read
+    * bound attachments in VK_IMAGE_LAYOUT_GENERAL under dynamic rendering
+    * local read even when written). */
+   HK_READS_INPUT_ATTACHMENT = BITFIELD_BIT(5),
 };
 
 struct hk_pre_raster_image_bindings {
@@ -550,10 +554,19 @@ struct hk_api_shader {
     * This is upload metadata and does not change the compiled program. */
    uint64_t push_constant_mask;
 
-   /* Static depth/stencil attachment feedback loop bit from pipeline creation
-    * (VK_PIPELINE_CREATE_2_DEPTH_STENCIL_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT).
-    * Checked at draw time by hk_apple9_draw_late_zs to trigger epilog late_zs. */
+   /* Static attachment feedback loop bits from pipeline creation
+    * (VK_PIPELINE_CREATE_2_{DEPTH_STENCIL,COLOR}_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT).
+    * Checked at draw time by hk_apple9_draw_late_zs and inter-CB VDM merge
+    * hazard tracking. */
    bool zs_self_dep;
+   bool color_self_dep;
+
+   /* Fragment shader API color outputs written (FRAG_RESULT_DATA0..7, before
+    * color_map remapping) and color attachment slots left undefined or beyond
+    * colorAttachmentCount in the pipeline's render-pass interface (0 for ESO
+    * or GPL without fragment output interface). */
+   uint8_t fs_color_outputs;
+   uint8_t fs_undefined_colors;
 
    /* Pipelines own an emulated realization and this optional native leaf. */
    struct hk_api_shader *apple9_native;
@@ -815,10 +828,15 @@ struct hk_apple9_graphics_key {
    bool fs_use_epilog;
    /* Color attachments left VK_FORMAT_UNDEFINED by the pipeline. */
    uint8_t undefined_colors;
+   /* Color attachments undefined or >= rp->color_attachment_count in the
+    * pipeline's render-pass interface (0 when state->rp == NULL). */
+   uint8_t fs_undefined_colors;
    /* sampleShadingEnable: shade and interpolate per sample. */
    bool sample_shading;
    /* The depth/stencil attachment is also read as an input attachment. */
    bool zs_self_dep;
+   /* VK_PIPELINE_CREATE_2_COLOR_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT. */
+   bool color_self_dep;
    /* rasterizerDiscardEnable statically true (not dynamic): no fragment stage
     * can execute, so generic vertex varyings without XFB may be stripped. */
    bool rasterizer_discard;

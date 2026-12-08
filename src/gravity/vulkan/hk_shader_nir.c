@@ -3622,7 +3622,7 @@ hk_lower_nir(struct hk_device *dev, nir_shader *nir,
              const struct vk_pipeline_robustness_state *rs, bool is_multiview,
              uint32_t set_layout_count,
              struct vk_descriptor_set_layout *const *set_layouts,
-             enum hk_feature_key features)
+             enum hk_feature_key features, bool *reads_input_attachment)
 {
    if (HK_PERF(dev, NOROBUST)) {
       rs = &vk_robustness_disabled;
@@ -3634,13 +3634,16 @@ hk_lower_nir(struct hk_device *dev, nir_shader *nir,
    NIR_PASS(_, nir, nir_opt_access, &access_options);
 
    if (nir->info.stage == MESA_SHADER_FRAGMENT) {
-      NIR_PASS(_, nir, nir_lower_input_attachments,
+      bool lowered_ia = false, lowered_subpass = false;
+      NIR_PASS(lowered_ia, nir, nir_lower_input_attachments,
                &(nir_input_attachment_options){
                   .use_view_id_for_layer = is_multiview,
                });
 
-      NIR_PASS(_, nir, nir_shader_tex_pass, lower_subpass_dim, nir_metadata_all,
-               NULL);
+      NIR_PASS(lowered_subpass, nir, nir_shader_tex_pass, lower_subpass_dim,
+               nir_metadata_all, NULL);
+      if (reads_input_attachment && (lowered_ia || lowered_subpass))
+         *reads_input_attachment = true;
       NIR_PASS(_, nir, nir_lower_wpos_center);
    }
 
@@ -4185,6 +4188,9 @@ hk_nir_pre_raster_reads(const nir_shader *nir)
                      reads |= HK_READS_BUFFERS;
                   else
                      reads |= HK_READS_IMAGES;
+                  if (tex->sampler_dim == GLSL_SAMPLER_DIM_SUBPASS ||
+                      tex->sampler_dim == GLSL_SAMPLER_DIM_SUBPASS_MS)
+                     reads |= HK_READS_INPUT_ATTACHMENT;
                }
                continue;
             }
@@ -4206,7 +4212,7 @@ hk_nir_pre_raster_reads(const nir_shader *nir)
                   reads |= HK_READS_IMAGES;
                break;
             case nir_intrinsic_load_input_attachment_coord:
-               reads |= HK_READS_IMAGES;
+               reads |= HK_READS_IMAGES | HK_READS_INPUT_ATTACHMENT;
                break;
             case nir_intrinsic_load_ubo:
             case nir_intrinsic_load_ubo_vec4:

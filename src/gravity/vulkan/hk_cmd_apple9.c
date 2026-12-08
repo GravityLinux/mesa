@@ -1870,6 +1870,7 @@ hk_apple9_prepare_draw(struct hk_cmd_buffer *cmd, bool reads_buffers,
    cs->pre_raster_writes |= pre_raster_writes;
    cs->pre_raster_writes_query_stats |= pre_raster_writes_query_stats;
    cs->linear_store |= gfx->render.linear_store;
+   hk_render_track_draw_inter_merge(cmd, cs);
    hk_cs_merge_written_images(cs, &gfx->render);
 
    return true;

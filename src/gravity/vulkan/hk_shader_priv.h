@@ -117,7 +117,7 @@ void hk_lower_nir(struct hk_device *dev, nir_shader *nir,
                   const struct vk_pipeline_robustness_state *rs,
                   bool is_multiview, uint32_t set_layout_count,
                   struct vk_descriptor_set_layout *const *set_layouts,
-                  enum hk_feature_key features);
+                  enum hk_feature_key features, bool *reads_input_attachment);
 #ifndef NDEBUG
 void hk_assert_final_push_mask(const nir_shader *nir,
                                const struct hk_shader *shader);

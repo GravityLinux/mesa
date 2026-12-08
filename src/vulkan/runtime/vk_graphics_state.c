@@ -2145,6 +2145,15 @@ vk_dynamic_graphics_state_fill(struct vk_dynamic_graphics_state *dyn,
     */
    dyn->feedback_loops = 0;
 
+   dyn->pipeline_feedback_loops = 0;
+   if (p->pipeline_flags &
+       VK_PIPELINE_CREATE_2_COLOR_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT)
+      dyn->pipeline_feedback_loops |= VK_IMAGE_ASPECT_COLOR_BIT;
+   if (p->pipeline_flags &
+       VK_PIPELINE_CREATE_2_DEPTH_STENCIL_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT)
+      dyn->pipeline_feedback_loops |=
+         VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
+
    dyn->rasterization_order_access = p->rasterization_order_access;
 
    get_dynamic_state_groups(dyn->set, groups);
@@ -2404,6 +2413,17 @@ vk_dynamic_graphics_state_copy(struct vk_dynamic_graphics_state *dst,
    }
 
    COPY_IF_SET(ATTACHMENT_FEEDBACK_LOOP_ENABLE, feedback_loops);
+
+   /* Static pipeline/renderpass feedback loops are not dynamic state, so
+    * replace them unconditionally when binding a pipeline or restoring state.
+    * Mark the feedback-loop state dirty on change so driver draw-state caches
+    * re-evaluate late-ZS and feedback tracking when fast-linked GPL pipelines
+    * share the same shaders and differ only in static feedback flags.
+    */
+   if (dst->pipeline_feedback_loops != src->pipeline_feedback_loops) {
+      dst->pipeline_feedback_loops = src->pipeline_feedback_loops;
+      BITSET_SET(dst->dirty, MESA_VK_DYNAMIC_ATTACHMENT_FEEDBACK_LOOP_ENABLE);
+   }
 
    /* rasterization_order_access is not dynamic state, so propagate it
     * unconditionally when copying (e.g., secondary command buffer execution).

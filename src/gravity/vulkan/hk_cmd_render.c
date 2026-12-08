@@ -145,7 +145,7 @@ hk_GetRenderingAreaGranularityKHR(
    *pGranularity = (VkExtent2D){.width = 32, .height = 32};
 }
 
-static bool
+bool
 hk_render_area_unaligned(const struct hk_rendering_state *render)
 {
    const uint32_t align = 32;
@@ -1140,7 +1140,7 @@ hk_feedback_apply_promotions(struct hk_cmd_buffer *cmd,
 
 static bool
 hk_feedback_prepare_write(struct hk_cmd_buffer *cmd, uint8_t write_color_mask,
-                          uint8_t write_ds_mask)
+                          uint8_t write_ds_mask, VkImageAspectFlags fb_loops)
 {
    if (vk_command_buffer_has_error(&cmd->vk))
       return false;
@@ -1151,7 +1151,7 @@ hk_feedback_prepare_write(struct hk_cmd_buffer *cmd, uint8_t write_color_mask,
 
    const uint8_t promote_c = render->store_none_color_mask & write_color_mask;
    const uint8_t promote_ds = render->store_none_ds_mask & write_ds_mask;
-   const bool dyn_fb = cmd->vk.dynamic_graphics_state.feedback_loops != 0;
+   const bool dyn_fb = fb_loops != 0;
    if (!dyn_fb && !promote_c && !promote_ds)
       return true;
 
@@ -1267,8 +1267,7 @@ hk_feedback_prepare_write(struct hk_cmd_buffer *cmd, uint8_t write_color_mask,
    cmd->rendering = true;
    if (dyn_fb)
       render->feedback = true;
-   render->feedback_read_aspects |=
-      cmd->vk.dynamic_graphics_state.feedback_loops;
+   render->feedback_read_aspects |= fb_loops;
    render->no_store_color_mask = next_no_store_c;
    render->store_none_color_mask &= ~promote_c;
    render->no_store_ds_mask = next_no_store_ds;
@@ -1324,9 +1323,10 @@ hk_feedback_prepare_draw(struct hk_cmd_buffer *cmd)
 
    const struct vk_dynamic_graphics_state *dyn =
       &cmd->vk.dynamic_graphics_state;
-   if (dyn->feedback_loops)
-      render->feedback_read_aspects |= dyn->feedback_loops;
-   if (!dyn->feedback_loops && !render->store_none_color_mask &&
+   const VkImageAspectFlags fb_loops = hk_cmd_feedback_loops(cmd);
+   if (fb_loops)
+      render->feedback_read_aspects |= fb_loops;
+   if (!fb_loops && !render->store_none_color_mask &&
        !render->store_none_ds_mask)
       return true;
 
@@ -1341,7 +1341,22 @@ hk_feedback_prepare_draw(struct hk_cmd_buffer *cmd)
          write_ds = render->store_none_ds_mask &
                     hk_feedback_draw_ds_writes(render, &dyn->ds);
    }
-   return hk_feedback_prepare_write(cmd, write_c, write_ds);
+   return hk_feedback_prepare_write(cmd, write_c, write_ds, fb_loops);
+}
+
+static uint8_t
+hk_format_color_component_mask(VkFormat vk_format)
+{
+   enum pipe_format pf = hk_format_to_pipe_format(vk_format);
+   if (pf == PIPE_FORMAT_NONE)
+      return 0xfu;
+   const struct util_format_description *desc = util_format_description(pf);
+   uint8_t mask = 0;
+   for (unsigned c = 0; c < 4; ++c) {
+      if (desc->swizzle[c] <= PIPE_SWIZZLE_W)
+         mask |= BITFIELD_BIT(c);
+   }
+   return mask ?: 0xfu;
 }
 
 bool
@@ -1352,22 +1367,41 @@ hk_feedback_prepare_clear_attachments(struct hk_cmd_buffer *cmd,
    struct hk_rendering_state *render = &cmd->state.gfx.render;
    if (!cmd->rendering || cmd->in_meta)
       return true;
-   if (!render->store_none_color_mask && !render->store_none_ds_mask &&
-       !cmd->vk.dynamic_graphics_state.feedback_loops)
-      return true;
 
+   uint64_t clear_bits = 0;
    uint8_t write_c = 0, write_ds = 0;
    for (uint32_t i = 0; i < attachment_count; ++i) {
       VkImageAspectFlags aspects = attachments[i].aspectMask;
       if ((aspects & VK_IMAGE_ASPECT_COLOR_BIT) &&
-          attachments[i].colorAttachment < HK_MAX_RTS)
-         write_c |= BITFIELD_BIT(attachments[i].colorAttachment);
-      if (aspects & VK_IMAGE_ASPECT_DEPTH_BIT)
+          attachments[i].colorAttachment < HK_MAX_RTS) {
+         unsigned c = attachments[i].colorAttachment;
+         write_c |= BITFIELD_BIT(c);
+         if (render->color_att[c].iview) {
+            clear_bits |= HK_ATT_COLOR_MASK(
+               c, hk_format_color_component_mask(render->color_att[c].vk_format));
+         }
+      }
+      if (aspects & VK_IMAGE_ASPECT_DEPTH_BIT) {
          write_ds |= BITFIELD_BIT(0);
-      if (aspects & VK_IMAGE_ASPECT_STENCIL_BIT)
+         if (render->depth_att.iview)
+            clear_bits |= HK_ATT_DEPTH_BIT;
+      }
+      if (aspects & VK_IMAGE_ASPECT_STENCIL_BIT) {
          write_ds |= BITFIELD_BIT(1);
+         if (render->stencil_att.iview)
+            clear_bits |= HK_ATT_STENCIL_BIT;
+      }
    }
-   return hk_feedback_prepare_write(cmd, write_c, write_ds);
+   render->att_written_init |= clear_bits;
+   if (cmd->current_cs.gfx)
+      cmd->current_cs.gfx->inter_att_written |= clear_bits;
+
+   if (!render->store_none_color_mask && !render->store_none_ds_mask &&
+       !cmd->vk.dynamic_graphics_state.feedback_loops)
+      return true;
+
+   return hk_feedback_prepare_write(cmd, write_c, write_ds,
+                                    cmd->vk.dynamic_graphics_state.feedback_loops);
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -1387,59 +1421,301 @@ hk_CmdSetAttachmentFeedbackLoopEnableEXT(VkCommandBuffer commandBuffer,
 }
 
 static bool
-hk_image_view_has_att_alias(const struct hk_image_view *view)
+hk_image_view_has_att_alias(const struct hk_image_view *view,
+                            VkImageAspectFlagBits aspect)
 {
    const struct vk_image *img = view->vk.image;
    const struct hk_image *hk_img = container_of(img, struct hk_image, vk);
+   unsigned plane = aspect == VK_IMAGE_ASPECT_COLOR_BIT
+                       ? view->planes[0].image_plane
+                       : hk_image_aspects_to_plane(hk_img, aspect);
    return hk_img->has_unsafe_alias ||
           img->tiling != VK_IMAGE_TILING_OPTIMAL ||
           img->external_handle_types != 0 ||
           (img->create_flags & (VK_IMAGE_CREATE_ALIAS_BIT |
                                 VK_IMAGE_CREATE_SPARSE_BINDING_BIT)) != 0 ||
-          hk_img->planes[view->planes[0].image_plane].layout.tiling ==
-             AIL_TILING_LINEAR;
+          (plane < hk_img->plane_count &&
+           hk_img->planes[plane].layout.tiling == AIL_TILING_LINEAR);
+}
+
+static void
+hk_classify_inter_merge_att(const VkRenderingInfo *pRenderingInfo,
+                            const VkRenderingAttachmentInfo *a,
+                            VkImageAspectFlagBits aspect, uint64_t att_bits,
+                            struct hk_inter_att_classify *out)
+{
+   if (!a || !a->imageView)
+      return;
+   if (hk_attachment_is_read_only_layout(pRenderingInfo, a, aspect))
+      return;
+
+   const struct hk_image_view *view = hk_image_view_from_handle(a->imageView);
+   if (hk_image_view_has_att_alias(view, aspect))
+      out->att_aliased = true;
+
+   const bool resuming = (pRenderingInfo->flags & VK_RENDERING_RESUMING_BIT) != 0;
+   if (!resuming && a->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR) {
+      out->initial_written_any |= att_bits;
+      out->initial_written_full |= att_bits;
+   } else if ((!resuming && a->loadOp == VK_ATTACHMENT_LOAD_OP_DONT_CARE) ||
+              a->storeOp == VK_ATTACHMENT_STORE_OP_DONT_CARE) {
+      out->initial_written_any |= att_bits;
+   }
+
+   const VkImageUsageFlags2KHR usage = vk_image_usage(view->vk.image, aspect);
+   const VkImageUsageFlags2KHR shader_read_usage =
+      VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT |
+      VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT;
+   if (!(usage & shader_read_usage))
+      return;
+   if (!hk_layout_allows_sampling(a->imageLayout, aspect))
+      return;
+
+   out->has_sampleable_layout = true;
+   if (a->imageLayout != VK_IMAGE_LAYOUT_GENERAL ||
+       hk_attachment_may_be_sampled(a)) {
+      out->always_sample_mask |= att_bits;
+   } else {
+      out->general_sample_mask |= att_bits;
+      if (usage & VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT)
+         out->general_input_mask |= att_bits;
+   }
 }
 
 void
 hk_render_classify_inter_merge_attachments(
-   const VkRenderingInfo *pRenderingInfo, bool *att_allows_sampling,
-   bool *att_aliased)
+   const VkRenderingInfo *pRenderingInfo, struct hk_inter_att_classify *out)
 {
-   bool allows_sampling = false;
-   bool aliased = false;
+   memset(out, 0, sizeof(*out));
    for (uint32_t i = 0; i < MIN2(pRenderingInfo->colorAttachmentCount, HK_MAX_RTS); i++) {
       const VkRenderingAttachmentInfo *a = &pRenderingInfo->pColorAttachments[i];
       if (!a->imageView)
          continue;
-      if (!hk_attachment_is_read_only_layout(pRenderingInfo, a,
-                                             VK_IMAGE_ASPECT_COLOR_BIT)) {
-         if (hk_layout_allows_sampling(a->imageLayout,
-                                       VK_IMAGE_ASPECT_COLOR_BIT))
-            allows_sampling = true;
-         const struct hk_image_view *view =
-            hk_image_view_from_handle(a->imageView);
-         if (hk_image_view_has_att_alias(view))
-            aliased = true;
-      }
+      const struct hk_image_view *view = hk_image_view_from_handle(a->imageView);
+      const uint64_t att_bits =
+         HK_ATT_COLOR_MASK(i, hk_format_color_component_mask(view->vk.format));
+      hk_classify_inter_merge_att(pRenderingInfo, a, VK_IMAGE_ASPECT_COLOR_BIT,
+                                  att_bits, out);
    }
-   const VkRenderingAttachmentInfo *ds[2] = {
-      pRenderingInfo->pDepthAttachment, pRenderingInfo->pStencilAttachment};
-   for (unsigned i = 0; i < 2; ++i) {
-      if (!ds[i] || !ds[i]->imageView)
+   hk_classify_inter_merge_att(pRenderingInfo, pRenderingInfo->pDepthAttachment,
+                               VK_IMAGE_ASPECT_DEPTH_BIT, HK_ATT_DEPTH_BIT, out);
+   hk_classify_inter_merge_att(pRenderingInfo, pRenderingInfo->pStencilAttachment,
+                               VK_IMAGE_ASPECT_STENCIL_BIT, HK_ATT_STENCIL_BIT,
+                               out);
+}
+
+static bool
+hk_draw_is_polygon_topology(const struct hk_graphics_state *gfx,
+                            const struct vk_dynamic_graphics_state *dyn)
+{
+   if (gfx->shaders[MESA_SHADER_TESS_EVAL] ||
+       gfx->shaders[MESA_SHADER_GEOMETRY] ||
+       gfx->shaders[MESA_SHADER_MESH])
+      return false;
+
+   switch (dyn->ia.primitive_topology) {
+   case VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST:
+   case VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP:
+   case VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN:
+   case VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST_WITH_ADJACENCY:
+   case VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP_WITH_ADJACENCY:
+      return true;
+   default:
+      return false;
+   }
+}
+
+static bool
+hk_stencil_face_writes_unconditionally(
+   const struct vk_stencil_test_face_state *face,
+   bool depth_can_fail, bool depth_can_pass)
+{
+   if (face->write_mask == 0)
+      return false;
+
+   const bool stencil_can_fail = face->op.compare != VK_COMPARE_OP_ALWAYS;
+   const bool stencil_can_pass = face->op.compare != VK_COMPARE_OP_NEVER;
+
+   if (stencil_can_fail && face->op.fail == VK_STENCIL_OP_KEEP)
+      return false;
+   if (stencil_can_pass && depth_can_fail &&
+       face->op.depth_fail == VK_STENCIL_OP_KEEP)
+      return false;
+   if (stencil_can_pass && depth_can_pass &&
+       face->op.pass == VK_STENCIL_OP_KEEP)
+      return false;
+
+   return true;
+}
+
+/* Track per-component attachment writes and legally sampleable GENERAL
+ * attachment components for a draw so inter-CB VDM merging can distinguish
+ * write-only GENERAL render passes (vkd3d-proton unified layouts) from legal
+ * Vulkan fragment-shader WAR/RAW hazards (read-only colorWriteMask=0 /
+ * depthWriteEnable=false / partial component masks / unused attachments /
+ * depth-or-stencil-suppressed writes / dynamic rendering local read /
+ * feedback loops).
+ */
+void
+hk_render_track_draw_inter_merge(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
+{
+   struct hk_graphics_state *gfx = &cmd->state.gfx;
+   struct hk_rendering_state *render = &gfx->render;
+   const struct vk_dynamic_graphics_state *dyn = &cmd->vk.dynamic_graphics_state;
+
+   cs->inter_att_may_sample |= render->always_sample_mask;
+   cs->inter_att_written |= render->att_written_init;
+   cs->inter_att_sampleable_layout |= render->has_sampleable_layout;
+   cs->inter_area_mixed |= render->unaligned_sampleable;
+   cs->inter_att_aliased |= render->att_aliased;
+
+   if (cmd->in_meta)
+      return;
+
+   const struct hk_api_shader *fs = gfx->shaders[MESA_SHADER_FRAGMENT];
+   const VkImageAspectFlags fb_loops = hk_cmd_feedback_loops(cmd);
+   if (fb_loops) {
+      render->feedback = true;
+      cs->feedback_color = true;
+   }
+
+   if (dyn->rs.rasterizer_discard_enable)
+      return;
+
+   const unsigned samples =
+      MAX2(render->tilebuffer.nr_samples ?: dyn->ms.rasterization_samples, 1);
+   const bool full_sample_mask =
+      (dyn->ms.sample_mask & BITFIELD_MASK(samples)) == BITFIELD_MASK(samples);
+
+   /* Points and lines are never face-culled and always use front-face stencil
+    * state; back-face culling always eliminates back-facing polygons. */
+   const bool polygon_only = hk_draw_is_polygon_topology(gfx, dyn);
+   const bool front_reachable =
+      !(dyn->rs.cull_mode & VK_CULL_MODE_FRONT_BIT) || !polygon_only;
+   const bool back_reachable = !(dyn->rs.cull_mode & VK_CULL_MODE_BACK_BIT);
+   const bool any_face_reachable = front_reachable || back_reachable;
+
+   const bool has_depth = render->depth_att.iview != NULL;
+   const bool has_stencil = render->stencil_att.iview != NULL;
+   const bool depth_test_active = has_depth && dyn->ds.depth.test_enable;
+   const bool depth_bounds_active = has_depth && dyn->ds.depth.bounds_test.enable;
+   const bool stencil_test_active = has_stencil && dyn->ds.stencil.test_enable;
+   const bool depth_always_passes =
+      !depth_test_active || dyn->ds.depth.compare_op == VK_COMPARE_OP_ALWAYS;
+   const bool depth_never_passes =
+      depth_test_active && dyn->ds.depth.compare_op == VK_COMPARE_OP_NEVER;
+   const bool front_stencil_always =
+      !front_reachable ||
+      dyn->ds.stencil.front.op.compare == VK_COMPARE_OP_ALWAYS;
+   const bool back_stencil_always =
+      !back_reachable ||
+      dyn->ds.stencil.back.op.compare == VK_COMPARE_OP_ALWAYS;
+   const bool stencil_always_passes =
+      !stencil_test_active ||
+      (any_face_reachable && front_stencil_always && back_stencil_always);
+
+   const bool color_unconditional =
+      any_face_reachable && full_sample_mask &&
+      !depth_bounds_active && depth_always_passes && stencil_always_passes &&
+      !(dyn->cb.logic_op_enable && dyn->cb.logic_op == VK_LOGIC_OP_NO_OP);
+
+   uint64_t draw_written_any = 0;
+   uint64_t draw_written_full = 0;
+
+   for (unsigned i = 0; i < MIN2(render->color_att_count, HK_MAX_RTS); ++i) {
+      if (!render->color_att[i].iview ||
+          (render->no_store_color_mask & BITFIELD_BIT(i)))
          continue;
-      VkImageAspectFlagBits aspect =
-         i ? VK_IMAGE_ASPECT_STENCIL_BIT : VK_IMAGE_ASPECT_DEPTH_BIT;
-      if (!hk_attachment_is_read_only_layout(pRenderingInfo, ds[i], aspect)) {
-         if (hk_layout_allows_sampling(ds[i]->imageLayout, aspect))
-            allows_sampling = true;
-         const struct hk_image_view *view =
-            hk_image_view_from_handle(ds[i]->imageView);
-         if (hk_image_view_has_att_alias(view))
-            aliased = true;
+      const uint8_t loc = dyn->cal.color_map[i];
+      if (loc == MESA_VK_ATTACHMENT_UNUSED)
+         continue;
+      const uint8_t cmask =
+         (dyn->cb.color_write_enables & BITFIELD_BIT(i))
+            ? (dyn->cb.attachments[i].write_mask & 0xfu)
+            : 0;
+      if (!cmask)
+         continue;
+
+      const uint8_t full_cmask =
+         hk_format_color_component_mask(render->color_att[i].vk_format);
+      const uint8_t eff_cmask = cmask & full_cmask;
+      if (!eff_cmask)
+         continue;
+
+      draw_written_any |= HK_ATT_COLOR_MASK(i, eff_cmask);
+
+      const bool rp_color_present =
+         !BITSET_TEST(dyn->set, MESA_VK_DYNAMIC_RP_ATTACHMENTS) ||
+         dyn->rp.attachments == MESA_VK_RP_ATTACHMENT_INFO_INVALID ||
+         (dyn->rp.attachments & MESA_VK_RP_ATTACHMENT_COLOR_BIT(i)) != 0;
+
+      if (color_unconditional && rp_color_present && fs && fs->compiled &&
+          loc < HK_MAX_RTS &&
+          (fs->fs_color_outputs & BITFIELD_BIT(loc)) &&
+          !(fs->fs_undefined_colors & BITFIELD_BIT(i)) &&
+          !(fs->variants[0].info.apple9_undefined_colors & BITFIELD_BIT(i))) {
+         draw_written_full |= HK_ATT_COLOR_MASK(i, eff_cmask);
       }
    }
-   *att_allows_sampling = allows_sampling;
-   *att_aliased = aliased;
+
+   const uint8_t ds_writes = hk_feedback_draw_ds_writes(render, &dyn->ds);
+   if (render->depth_att.iview &&
+       !(render->no_store_ds_mask & BITFIELD_BIT(0)) &&
+       (ds_writes & BITFIELD_BIT(0))) {
+      draw_written_any |= HK_ATT_DEPTH_BIT;
+      if (any_face_reachable && full_sample_mask &&
+          !depth_bounds_active && stencil_always_passes && depth_always_passes)
+         draw_written_full |= HK_ATT_DEPTH_BIT;
+   }
+   if (render->stencil_att.iview &&
+       !(render->no_store_ds_mask & BITFIELD_BIT(1)) &&
+       (ds_writes & BITFIELD_BIT(1))) {
+      draw_written_any |= HK_ATT_STENCIL_BIT;
+      if (any_face_reachable && full_sample_mask &&
+          stencil_test_active && !depth_bounds_active &&
+          (!front_reachable ||
+           hk_stencil_face_writes_unconditionally(&dyn->ds.stencil.front,
+                                                  !depth_always_passes,
+                                                  !depth_never_passes)) &&
+          (!back_reachable ||
+           hk_stencil_face_writes_unconditionally(&dyn->ds.stencil.back,
+                                                  !depth_always_passes,
+                                                  !depth_never_passes)))
+         draw_written_full |= HK_ATT_STENCIL_BIT;
+   }
+
+   cs->inter_att_written |= draw_written_any;
+
+   if (!render->general_sample_mask || !fs)
+      return;
+
+   const bool fs_reads_images =
+      !fs->compiled ||
+      (fs->pre_raster_reads & (HK_READS_IMAGES | HK_READS_UNKNOWN));
+   if (!fs_reads_images)
+      return;
+
+   /* Under Vulkan 1.3/1.4 (VUID-vkCmdDraw-None-10795/10796/10797 and
+    * <<renderpass-feedbackloop>>), without a feedback loop enabled and without
+    * SubpassData local reads, a draw cannot legally read via a non-attachment
+    * descriptor any component written by LOAD_OP_CLEAR or by this draw itself
+    * within the renderArea. Remaining (unwritten / masked-out) components of
+    * GENERAL attachments remain conservatively marked may_sample. */
+   const uint64_t written_this_draw =
+      render->clear_written_full_mask | draw_written_full;
+   uint64_t may_sample = render->general_sample_mask & ~written_this_draw;
+
+   if (!fs->compiled || (fs->pre_raster_reads & HK_READS_INPUT_ATTACHMENT))
+      may_sample |= render->general_input_mask;
+
+   if (fb_loops & VK_IMAGE_ASPECT_COLOR_BIT)
+      may_sample |= render->general_sample_mask & HK_ATT_COLOR_ALL_BITS;
+   if (fb_loops & VK_IMAGE_ASPECT_DEPTH_BIT)
+      may_sample |= render->general_sample_mask & HK_ATT_DEPTH_BIT;
+   if (fb_loops & VK_IMAGE_ASPECT_STENCIL_BIT)
+      may_sample |= render->general_sample_mask & HK_ATT_STENCIL_BIT;
+
+   cs->inter_att_may_sample |= may_sample;
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -1571,10 +1847,15 @@ hk_CmdBeginRendering(VkCommandBuffer commandBuffer,
             render->ds_read_only |= BITFIELD_BIT(i);
       }
    }
-   bool att_allows_sampling = false;
-   bool att_aliased = false;
-   hk_render_classify_inter_merge_attachments(
-      pRenderingInfo, &att_allows_sampling, &att_aliased);
+   struct hk_inter_att_classify inter_classify;
+   hk_render_classify_inter_merge_attachments(pRenderingInfo, &inter_classify);
+   render->always_sample_mask = inter_classify.always_sample_mask;
+   render->general_sample_mask = inter_classify.general_sample_mask;
+   render->general_input_mask = inter_classify.general_input_mask;
+   render->att_written_init = inter_classify.initial_written_any;
+   render->clear_written_full_mask = inter_classify.initial_written_full;
+   render->has_sampleable_layout = inter_classify.has_sampleable_layout;
+   render->att_aliased = inter_classify.att_aliased;
    const VkRenderingAttachmentInfo *feedback_att[HK_MAX_RTS + 2] = {
       pRenderingInfo->pDepthAttachment, pRenderingInfo->pStencilAttachment};
    for (uint32_t i = 0; i < MIN2(pRenderingInfo->colorAttachmentCount, HK_MAX_RTS); i++)
@@ -1695,6 +1976,10 @@ hk_CmdBeginRendering(VkCommandBuffer commandBuffer,
    const bool unaligned_render_area = hk_render_area_unaligned(render);
    render->elided_partial_load =
       incomplete_render_area && !unaligned_render_area;
+   render->unaligned_sampleable =
+      render->has_sampleable_layout && unaligned_render_area;
+   if (incomplete_render_area && hk_cond_render_applies(cmd))
+      render->clear_written_full_mask = 0;
 
    perf_debug(cmd, "Rendering %ux%ux%u@%u %s%s%s", render->cr.width,
               render->cr.height, render->cr.layers,
@@ -1881,8 +2166,14 @@ hk_CmdBeginRendering(VkCommandBuffer commandBuffer,
       render->feedback_read_aspects |= cmd->merge_feedback_read_aspects;
       render->resumed = true;
       cmd->merge_cs->linear_store |= render->linear_store;
-      cmd->merge_cs->inter_att_allows_sampling |= att_allows_sampling;
-      cmd->merge_cs->inter_att_aliased |= att_aliased;
+      cmd->merge_cs->inter_att_may_sample |= inter_classify.always_sample_mask;
+      cmd->merge_cs->inter_att_written |= inter_classify.initial_written_any;
+      cmd->merge_cs->inter_att_sampleable_layout |=
+         inter_classify.has_sampleable_layout;
+      cmd->merge_cs->inter_att_aliased |= inter_classify.att_aliased;
+      if (memcmp(&render->area, &cmd->merge_area, sizeof(render->area)) != 0 ||
+          render->unaligned_sampleable)
+         cmd->merge_cs->inter_area_mixed = true;
       hk_cs_merge_written_images(cmd->merge_cs, render);
       hk_render_inherit_empty_clears(cmd);
       cmd->merge_cs = NULL;
@@ -1903,8 +2194,14 @@ hk_CmdBeginRendering(VkCommandBuffer commandBuffer,
       render->feedback |= cmd->merge_feedback;
       render->merge_reach = cmd->merge_reach;
       cmd->merge_cs->linear_store |= render->linear_store;
-      cmd->merge_cs->inter_att_allows_sampling |= att_allows_sampling;
-      cmd->merge_cs->inter_att_aliased |= att_aliased;
+      cmd->merge_cs->inter_att_may_sample |= inter_classify.always_sample_mask;
+      cmd->merge_cs->inter_att_written |= inter_classify.initial_written_any;
+      cmd->merge_cs->inter_att_sampleable_layout |=
+         inter_classify.has_sampleable_layout;
+      cmd->merge_cs->inter_att_aliased |= inter_classify.att_aliased;
+      if (memcmp(&render->area, &cmd->merge_area, sizeof(render->area)) != 0 ||
+          render->unaligned_sampleable)
+         cmd->merge_cs->inter_area_mixed = true;
       hk_cs_merge_written_images(cmd->merge_cs, render);
       hk_render_inherit_empty_clears(cmd);
       cmd->merge_cs = NULL;
@@ -1924,8 +2221,11 @@ hk_CmdBeginRendering(VkCommandBuffer commandBuffer,
    cs->cr.bg.main = render->cr.bg.main;
    cs->cr.zls_control = render->cr.zls_control;
    cs->linear_store = render->linear_store;
-   cs->inter_att_allows_sampling = att_allows_sampling;
-   cs->inter_att_aliased = att_aliased;
+   cs->inter_att_may_sample = inter_classify.always_sample_mask;
+   cs->inter_att_written = inter_classify.initial_written_any;
+   cs->inter_att_sampleable_layout = inter_classify.has_sampleable_layout;
+   cs->inter_area_mixed = render->unaligned_sampleable;
+   cs->inter_att_aliased = inter_classify.att_aliased;
    hk_cs_merge_written_images(cs, render);
    cs->is_first_cs = true;
 
@@ -2055,6 +2355,7 @@ hk_CmdEndRendering2KHR(VkCommandBuffer commandBuffer,
       }
    }
    if (cs) {
+      cs->feedback_color |= render->feedback;
       cs->inter_merge_end_ok = false;
       cs->cr.eot.main = (render->flags & VK_RENDERING_SUSPENDING_BIT)
                            ? render->cr.eot.partial : render->cr.eot.main;

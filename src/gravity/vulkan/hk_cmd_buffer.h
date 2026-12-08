@@ -310,6 +310,40 @@ struct hk_render_registers {
    } eot;
 };
 
+/* Per-attachment component bitmask for inter-CB VDM WAR/RAW hazard tracking:
+ *  - bits [4*i .. 4*i+3]: RGBA components of color attachment i (0..HK_MAX_RTS-1)
+ *  - bit 32: depth attachment
+ *  - bit 33: stencil attachment
+ */
+static_assert(HK_MAX_RTS <= 8, "color attachment component masks fit in 32 bits");
+#define HK_ATT_COLOR_MASK(i, comps) (((uint64_t)((comps) & 0xfu)) << ((i) * 4u))
+#define HK_ATT_COLOR_ALL_BITS       0xffffffffull
+#define HK_ATT_DEPTH_BIT            BITFIELD64_BIT(32)
+#define HK_ATT_STENCIL_BIT          BITFIELD64_BIT(33)
+
+struct hk_inter_att_classify {
+   /* Non-read-only shader-readable attachments whose layout unconditionally
+    * permits sampling/local-read (non-GENERAL sampleable layouts such as
+    * RENDERING_LOCAL_READ / ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT /
+    * SHARED_PRESENT_KHR, or GENERAL with feedbackLoopEnable / LOAD_OP_NONE). */
+   uint64_t always_sample_mask;
+   /* Non-read-only shader-readable attachments in VK_IMAGE_LAYOUT_GENERAL
+    * (without feedbackLoopEnable / LOAD_OP_NONE). */
+   uint64_t general_sample_mask;
+   /* Subset of general_sample_mask with VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT. */
+   uint64_t general_input_mask;
+   /* Attachments written by loadOp (CLEAR/DONT_CARE) or storeOp (DONT_CARE). */
+   uint64_t initial_written_any;
+   /* Attachments unconditionally cleared across renderArea before draws
+    * (non-resuming LOAD_OP_CLEAR). */
+   uint64_t initial_written_full;
+   /* Any non-read-only attachment has a sampleable layout and shader-readable
+    * image usage (requires identical renderArea across inter-CB merges). */
+   bool has_sampleable_layout;
+   /* Any non-read-only attachment may alias another VkImage/VkBuffer. */
+   bool att_aliased;
+};
+
 struct hk_rendering_state {
    /* Stages that may depend on the open render this pass continued. */
    VkPipelineStageFlags2 merge_reach;
@@ -381,6 +415,16 @@ struct hk_rendering_state {
 
    /* Partial renderArea was 32x32 tile-aligned, so BG/ZLS elided RAM loads. */
    bool elided_partial_load;
+
+   /* Per-component inter-CB VDM merge WAR/RAW classification for this pass. */
+   uint64_t always_sample_mask;
+   uint64_t general_sample_mask;
+   uint64_t general_input_mask;
+   uint64_t att_written_init;
+   uint64_t clear_written_full_mask;
+   bool has_sampleable_layout;
+   bool unaligned_sampleable;
+   bool att_aliased;
 
    /* Color attachments resolved directly in EOT via 1x BLOCK_IMAGE_STORE. */
    uint8_t hw_resolve_mask;
@@ -797,10 +841,17 @@ struct hk_cs {
    bool inter_merge_no_clear;
    bool inter_merge_end_ok;
    bool inter_elided_partial_load;
-   /* Any non-read-only attachment uses a layout that allows shader/input
-    * sampling (e.g. GENERAL, RENDERING_LOCAL_READ, FEEDBACK_LOOP), or may
-    * alias another VkImage/VkBuffer in device memory. */
-   bool inter_att_allows_sampling;
+   /* Per-attachment component bitmasks (HK_ATT_*) of attachment components
+    * that draws in this stream may legally sample from DRAM in fragment
+    * shaders (inter_att_may_sample) and attachment components written by
+    * clears/draws/ops in this stream (inter_att_written), plus whether any
+    * non-read-only attachment uses a sampleable layout (requiring identical
+    * renderArea across inter-CB merges), whether intra-CB merges mixed
+    * distinct renderAreas, or whether any attachment may alias memory. */
+   uint64_t inter_att_may_sample;
+   uint64_t inter_att_written;
+   bool inter_att_sampleable_layout;
+   bool inter_area_mixed;
    bool inter_att_aliased;
    uint32_t inter_store_mask;
    uint8_t inter_ds_store_mask;
@@ -1394,9 +1445,25 @@ bool hk_render_merge_key_init(struct hk_render_merge_key *key,
                               struct hk_image_view *depth,
                               struct hk_image_view *stencil, uint8_t ds_read_only,
                               VkRect2D area);
+bool hk_render_area_unaligned(const struct hk_rendering_state *render);
 void hk_render_classify_inter_merge_attachments(
-   const VkRenderingInfo *pRenderingInfo, bool *att_allows_sampling,
-   bool *att_aliased);
+   const VkRenderingInfo *pRenderingInfo, struct hk_inter_att_classify *out);
+void hk_render_track_draw_inter_merge(struct hk_cmd_buffer *cmd,
+                                      struct hk_cs *cs);
+
+static inline VkImageAspectFlags
+hk_cmd_feedback_loops(const struct hk_cmd_buffer *cmd)
+{
+   const struct vk_dynamic_graphics_state *dyn =
+      &cmd->vk.dynamic_graphics_state;
+   const struct hk_api_shader *fs =
+      cmd->state.gfx.shaders[MESA_SHADER_FRAGMENT];
+   return dyn->feedback_loops | dyn->pipeline_feedback_loops |
+          (fs && fs->color_self_dep ? VK_IMAGE_ASPECT_COLOR_BIT : 0) |
+          (fs && fs->zs_self_dep
+              ? (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)
+              : 0);
+}
 void hk_cmd_empty_barriers_flush(struct hk_cmd_buffer *cmd, bool merge);
 void hk_cmd_render_merge_flush_why(struct hk_cmd_buffer *cmd, const char *why);
 struct hk_cs *hk_render_merge_pre_cs(struct hk_cmd_buffer *cmd, unsigned stages);

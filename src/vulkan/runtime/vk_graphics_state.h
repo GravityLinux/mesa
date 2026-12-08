@@ -973,6 +973,9 @@ struct vk_dynamic_graphics_state {
    /** MESA_VK_DYNAMIC_ATTACHMENT_FEEDBACK_LOOP_ENABLE */
    VkImageAspectFlags feedback_loops;
 
+   /** Static pipeline and render pass feedback loops (from pipeline_flags) */
+   VkImageAspectFlags pipeline_feedback_loops;
+
    /** Rasterization order attachment access flags (from pipeline state) */
    VkImageAspectFlags rasterization_order_access;
 

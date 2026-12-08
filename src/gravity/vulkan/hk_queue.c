@@ -1504,7 +1504,10 @@ struct hk_inter_vdm_merge_state {
    uint64_t prims;
    uint32_t waited_vdm;
    enum u_tristate dbias_is_int;
-   bool att_allows_sampling;
+   uint64_t att_may_sample;
+   uint64_t att_written;
+   bool att_sampleable_layout;
+   bool area_mixed;
    bool linear_store;
    bool att_aliased;
 };
@@ -1537,7 +1540,10 @@ hk_inter_vdm_merge_reset(struct hk_inter_vdm_merge_state *m)
    m->prims = 0;
    m->waited_vdm = HK_SYNC_NONE;
    m->dbias_is_int = U_TRISTATE_UNSET;
-   m->att_allows_sampling = false;
+   m->att_may_sample = 0;
+   m->att_written = 0;
+   m->att_sampleable_layout = false;
+   m->area_mixed = false;
    m->linear_store = false;
    m->att_aliased = false;
 }
@@ -1728,22 +1734,30 @@ hk_can_inter_merge_vdm(struct hk_device *dev, const struct hk_queue_rw_state *rw
 
    /* Refuse to merge across a barrier ordering head_cs (nr_vdm) before cs when
     * either side could read the other's attachment writes from DRAM in fragment
-    * shaders (sampleable/local-read layouts such as GENERAL, linear buffer
-    * aliases, or aliased/sparse/external VkImages):
-    *  - WAR (head_cs reads via FS -> cs overwrites via attachment output):
+    * shaders (unwritten/partial-mask/input-attachment/local-read/feedback
+    * components in sampleable layouts, linear buffer aliases, or aliased/
+    * sparse/external/swapchain VkImages):
+    *  - WAR (m reads component via FS -> cs overwrites component via attachment):
     *    under Vulkan sync rules, COLOR_ATTACHMENT_OUTPUT -> COLOR_ATTACHMENT_OUTPUT
     *    (att_only) logically includes FRAGMENT_SHADER in srcStageMask and needs
     *    no access flags for WAR, so reject on ANY render dependency
-    *    (wait_vdm == nr_vdm) whenever the open chain m can sample/alias.
-    *  - RAW (head_cs writes via attachment output -> cs reads via FS):
+    *    (wait_vdm == nr_vdm) whenever m may sample any component written by cs
+    *    (or m has linear/aliased attachments).
+    *  - RAW (m writes component via attachment -> cs reads component via FS):
     *    requires a non-attachment barrier targeting FRAGMENT_SHADER (or broader),
-    *    so reject on wait_non_att_render == nr_vdm when cs can sample/alias.
+    *    so reject on wait_non_att_render == nr_vdm whenever cs may sample any
+    *    component written by m (or cs has linear/aliased attachments).
+    *  - Normal write-only VK_IMAGE_LAYOUT_GENERAL passes (e.g. vkd3d-proton
+    *    unified image layouts) with no feedback loop and no SubpassData reads
+    *    write all components they target, leaving att_may_sample disjoint from
+    *    att_written so inter-CB VDM merging succeeds cleanly.
     */
    if ((wait_vdm == nr_vdm &&
-        (m->att_allows_sampling || m->linear_store || m->att_aliased)) ||
+        ((m->att_may_sample & cs->inter_att_written) != 0 ||
+         m->linear_store || m->att_aliased)) ||
        (ws->wait_non_att_render == nr_vdm &&
-        (cs->inter_att_allows_sampling || cs->linear_store ||
-         cs->inter_att_aliased)))
+        ((m->att_written & cs->inter_att_may_sample) != 0 ||
+         cs->linear_store || cs->inter_att_aliased)))
       return false;
 
    if (!head_cs->inter_merge_end_ok || !cs->inter_merge_end_ok ||
@@ -1779,9 +1793,11 @@ hk_can_inter_merge_vdm(struct hk_device *dev, const struct hk_queue_rw_state *rw
        head_cs->inter_raw_ds_mask != cs->inter_raw_ds_mask ||
        head_cs->inter_no_store_color_mask != cs->inter_no_store_color_mask ||
        head_cs->inter_no_store_ds_mask != cs->inter_no_store_ds_mask ||
-       ((head_cs->inter_elided_partial_load || cs->inter_elided_partial_load) &&
-        memcmp(&head_cs->inter_area, &cs->inter_area,
-               sizeof(cs->inter_area)) != 0))
+       ((head_cs->inter_elided_partial_load || cs->inter_elided_partial_load ||
+         m->att_sampleable_layout || cs->inter_att_sampleable_layout) &&
+        (m->area_mixed || cs->inter_area_mixed ||
+         memcmp(&head_cs->inter_area, &cs->inter_area,
+                sizeof(cs->inter_area)) != 0)))
       return false;
 
    if (head_cs->cr.width != cs->cr.width ||
@@ -2231,7 +2247,13 @@ queue_submit(struct hk_device *dev, struct hk_queue *queue,
                if (vmerge.dbias_is_int == U_TRISTATE_YES)
                   prev_cmd->flags |= DRM_ASAHI_RENDER_DBIAS_IS_INT;
             }
-            vmerge.att_allows_sampling |= cs->inter_att_allows_sampling;
+            vmerge.att_may_sample |= cs->inter_att_may_sample;
+            vmerge.att_written |= cs->inter_att_written;
+            vmerge.att_sampleable_layout |= cs->inter_att_sampleable_layout;
+            vmerge.area_mixed |= cs->inter_area_mixed;
+            if (memcmp(&vmerge.head_cs->inter_area, &cs->inter_area,
+                       sizeof(cs->inter_area)) != 0)
+               vmerge.area_mixed = true;
             vmerge.linear_store |= cs->linear_store;
             vmerge.att_aliased |= cs->inter_att_aliased;
             hk_track_render_writes(dev, queue, &rw, cs, &streams[cs->sync_id],
@@ -2369,7 +2391,10 @@ queue_submit(struct hk_device *dev, struct hk_queue *queue,
             vmerge.prims = cs->primitive_count;
             vmerge.waited_vdm = wait_vdm;
             vmerge.dbias_is_int = cs->cr.dbias_is_int;
-            vmerge.att_allows_sampling = cs->inter_att_allows_sampling;
+            vmerge.att_may_sample = cs->inter_att_may_sample;
+            vmerge.att_written = cs->inter_att_written;
+            vmerge.att_sampleable_layout = cs->inter_att_sampleable_layout;
+            vmerge.area_mixed = cs->inter_area_mixed;
             vmerge.linear_store = cs->linear_store;
             vmerge.att_aliased = cs->inter_att_aliased;
             /* Keep an open CDM merge chain alive across an independent VDM
