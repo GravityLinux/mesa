@@ -47,7 +47,9 @@ rt_slab_intersect(float3 bmin, float3 bmax, float3 orig, float3 dir,
          float t0 = (lo_b - o) * inv_d;
          float t1 = (hi_b - o) * inv_d;
          float mn = fmin(t0, t1);
-         float mx = fmax(t0, t1);
+         /* Conservative robust slab padding (Ize 2013, 1 + 2*gamma(3)) so
+          * rounding on 1/d never falsely culls a ray grazing a flat/edge AABB. */
+         float mx = fmax(t0, t1) * 1.00000048f;
          tlo = fmax(tlo, mn);
          thi = fmin(thi, mx);
       }
@@ -237,19 +239,33 @@ libagx_rt_eval_bnode(uint64_t bvh_base, uint32_t node_off, uint32_t bvh_kind,
    return (uint4)(packed, nhits | (ninner << 8), block_numa, lbase_16);
 }
 
-static inline bool
-rt_edge_tiebreak(float v0x, float v0y, float v1x, float v1y)
+static inline float
+rt_edge_det(float x0, float y0, float x1, float y1)
 {
-   float tx = v1x - v0x;
+   bool swap = (x0 > x1) || (x0 == x1 && y0 > y1);
+   float px = swap ? x1 : x0;
+   float py = swap ? y1 : y0;
+   float qx = swap ? x0 : x1;
+   float qy = swap ? y0 : y1;
+   float d = px * qy - py * qx;
+   return swap ? -d : d;
+}
+
+static inline bool
+rt_edge_tiebreak(float v0x, float v0y, float v1x, float v1y, bool flip)
+{
+   float tx = flip ? (v0x - v1x) : (v1x - v0x);
    if (tx == 0.0f)
-      return (v1y - v0y) < 0.0f;
+      return (flip ? (v0y - v1y) : (v1y - v0y)) < 0.0f;
    return tx < 0.0f;
 }
 
 static inline bool
-rt_vertex_tiebreak(float v0x, float v1x, float v2x)
+rt_vertex_tiebreak(float v0x, float v1x, float v2x, bool flip)
 {
-   return (v1x - v0x) <= 0.0f && (v2x - v0x) > 0.0f;
+   float a = flip ? (v2x - v0x) : (v1x - v0x);
+   float b = flip ? (v1x - v0x) : (v2x - v0x);
+   return a <= 0.0f && b > 0.0f;
 }
 
 /* Watertight Woop ray-triangle intersection against triangle tri_idx (0 or 1)
@@ -261,6 +277,7 @@ rt_vertex_tiebreak(float v0x, float v1x, float v2x)
  *   .z: as_uint(bary_v)
  *   .w: bit 0 = hit, bit 1 = opaque, bit 2 = frontface, bit 3 = paired
  */
+#pragma OPENCL FP_CONTRACT OFF
 uint4
 libagx_rt_intersect_quad(uint64_t quad_va, uint32_t tri_idx, float3 orig,
                          float3 dir, float tmin, float tmax, uint32_t ray_flags,
@@ -345,9 +362,9 @@ libagx_rt_intersect_quad(uint64_t quad_va, uint32_t tri_idx, float3 orig,
    float cx = vcx - sx * vcz;
    float cy = vcy - sy * vcz;
 
-   float u = cx * by - cy * bx;
-   float v = ax * cy - ay * cx;
-   float w = bx * ay - by * ax;
+   float u = rt_edge_det(cx, cy, bx, by);
+   float v = rt_edge_det(ax, ay, cx, cy);
+   float w = rt_edge_det(bx, by, ax, ay);
 
    bool cond_back = (u < 0.0f) || (v < 0.0f) || (w < 0.0f);
    bool cond_front = (u > 0.0f) || (v > 0.0f) || (w > 0.0f);
@@ -358,12 +375,16 @@ libagx_rt_intersect_quad(uint64_t quad_va, uint32_t tri_idx, float3 orig,
    if (det == 0.0f)
       return (uint4)(0, 0, 0, base_flags);
 
-   /* Watertight shared-edge and closed-fan shared-vertex tie-breaking. */
+   /* Watertight shared-edge and closed-fan shared-vertex tie-breaking.
+    * Canonicalize to CCW orientation in sheared 2D space (flip = det < 0) so
+    * adjacent triangles with opposite winding (e.g. back-facing or paired quad
+    * triangles) still traverse their shared edge in opposite directions. */
+   bool flip = (det < 0.0f);
    bool ea = (u == 0.0f), eb = (v == 0.0f), ec = (w == 0.0f);
    if (ea || eb || ec) {
-      bool edge_ok = (ea && rt_edge_tiebreak(bx, by, cx, cy)) ||
-                     (eb && rt_edge_tiebreak(cx, cy, ax, ay)) ||
-                     (ec && rt_edge_tiebreak(ax, ay, bx, by));
+      bool edge_ok = (ea && rt_edge_tiebreak(bx, by, cx, cy, flip)) ||
+                     (eb && rt_edge_tiebreak(cx, cy, ax, ay, flip)) ||
+                     (ec && rt_edge_tiebreak(ax, ay, bx, by, flip));
       if (!edge_ok)
          return (uint4)(0, 0, 0, base_flags);
 
@@ -371,9 +392,9 @@ libagx_rt_intersect_quad(uint64_t quad_va, uint32_t tri_idx, float3 orig,
       bool is_vb = ea && ec;
       bool is_vc = ea && eb;
       if (is_va || is_vb || is_vc) {
-         bool vert_ok = (is_va && rt_vertex_tiebreak(ax, bx, cx)) ||
-                        (is_vb && rt_vertex_tiebreak(bx, cx, ax)) ||
-                        (is_vc && rt_vertex_tiebreak(cx, ax, bx));
+         bool vert_ok = (is_va && rt_vertex_tiebreak(ax, bx, cx, flip)) ||
+                        (is_vb && rt_vertex_tiebreak(bx, cx, ax, flip)) ||
+                        (is_vc && rt_vertex_tiebreak(cx, ax, bx, flip));
          if (!vert_ok)
             return (uint4)(0, 0, 0, base_flags);
       }
@@ -418,6 +439,8 @@ libagx_rt_intersect_quad(uint64_t quad_va, uint32_t tri_idx, float3 orig,
                         (frontface ? 4u : 0u);
    return (uint4)(as_uint(t), as_uint(bu), as_uint(bv), out_flags);
 }
+
+#pragma OPENCL FP_CONTRACT ON
 
 /* Test a procedural AABB box leaf.
  * Returns uint4: (hit, opaque, prim_id, geometry_id).

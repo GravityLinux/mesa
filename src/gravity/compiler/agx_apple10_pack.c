@@ -2750,6 +2750,55 @@ pack_pub_mov(const struct agx_apple9_vir_instr *I,
 }
 
 static bool
+ior_uniform_is_short(const struct agx_apple9_vir_instr *I)
+{
+   return I->nr_srcs == 0 && a9_dst_is_gpr(I->dst) && I->dst.comps == 1 &&
+          I->dst.value < 64u && I->immediate < 64u &&
+          util_bitcount(I->wait_mask) <= 1;
+}
+
+/* Uniform -> GPR move (4B short form for dst < 64 & u < 64, or Apple10 native
+ * 8B form supporting all GPRs r0..r127, all uniforms u0..u255, and full ALU
+ * wait masks). */
+static bool
+pack_ior_uniform(const struct agx_apple9_vir_instr *I,
+                 struct agx_apple9_packed_instruction *packed)
+{
+   static const uint8_t tmpl[8] = {
+      0x23, 0x00, 0x07, 0x02, 0x22, 0xa0, 0xac, 0x02
+   };
+   static const uint8_t uni_bits[8] = {9, 27, 28, 29, 30, 31, 48, 49};
+
+   if (I->nr_srcs != 0 || !a9_dst_is_gpr(I->dst) || I->dst.comps != 1 ||
+       I->dst.value > AGX_APPLE10_MAX_GPR ||
+       I->immediate >= AGX_APPLE9_UNIFORM_COUNT)
+      return false;
+
+   if (ior_uniform_is_short(I)) {
+      const unsigned dst = I->dst.value;
+      const unsigned uni = I->immediate;
+      const unsigned wait_code = I->wait_mask ? (unsigned)ffs(I->wait_mask) : 0u;
+      uint8_t bytes[4] = {
+         (uint8_t)(((dst & 0xfu) << 4) | 0x0bu),
+         (uint8_t)((uni & 0x3fu) << 1),
+         (uint8_t)(0x01u | (((dst >> 4) & 3u) << 6)),
+         (uint8_t)(0x08u | (wait_code << 5)),
+      };
+      emit(packed, bytes, sizeof(bytes));
+      return true;
+   }
+
+   uint8_t bytes[8];
+   memcpy(bytes, tmpl, sizeof(bytes));
+   put_field(bytes, dst_bits, 7, I->dst.value);
+   put_field(bytes, uni_bits, 8, I->immediate);
+   if (!put_alu_wait_mask(bytes, I->wait_mask, false))
+      return false;
+   emit(packed, bytes, sizeof(bytes));
+   return true;
+}
+
+static bool
 store_uniform_is_short(const struct agx_apple9_vir_instr *I)
 {
    return I->u.uni.op == 0 && I->nr_srcs == 1 && I->immediate < 64u &&
@@ -2963,6 +3012,8 @@ agx_apple10_handles(const struct agx_apple9_vir_instr *I)
    case AGX_APPLE9_VIR_SUBGROUP_ROTATE:
    case AGX_APPLE9_VIR_ABI_RETURN:
       return true;
+   case AGX_APPLE9_VIR_IOR_UNIFORM:
+      return I->nr_srcs == 0;
    case AGX_APPLE9_VIR_DEVICE_FENCE:
       return I->immediate == AGX_APPLE9_FENCE_DEVICE ||
              I->immediate == AGX_APPLE9_FENCE_DEVICE_ACQUIRE ||
@@ -3013,6 +3064,9 @@ agx_apple10_dependency_layout(const struct agx_apple9_vir_instr *I)
    case AGX_APPLE9_VIR_SHARED_ATOMIC:
    case AGX_APPLE9_VIR_DEVICE_ATOMIC:
       return AGX_APPLE10_DEPENDENCY_INDEX;
+   case AGX_APPLE9_VIR_IOR_UNIFORM:
+      return ior_uniform_is_short(I) ? AGX_APPLE10_DEPENDENCY_INDEX
+                                     : AGX_APPLE10_DEPENDENCY_MASK;
    case AGX_APPLE9_VIR_STORE_UNIFORM:
       return store_uniform_is_short(I) ? AGX_APPLE10_DEPENDENCY_INDEX
                                        : AGX_APPLE10_DEPENDENCY_MASK;
@@ -3206,6 +3260,11 @@ agx_apple10_pack(const struct agx_apple9_vir_instr *I,
       }
       put_bit(wait, 30, b30);
       emit(packed, wait, sizeof(wait));
+      return true;
+   }
+   if (I->op == AGX_APPLE9_VIR_IOR_UNIFORM && I->nr_srcs == 0) {
+      if (!pack_ior_uniform(I, packed))
+         goto fail;
       return true;
    }
    if (I->op == AGX_APPLE9_VIR_PUB_MOV) {

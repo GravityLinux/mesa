@@ -35,6 +35,8 @@ ir_node_aabb(global uint8_t *ir, uint32_t id)
 static inline void
 publish(global uint32_t *p, uint32_t v)
 {
+   atomic_work_item_fence(CLK_GLOBAL_MEM_FENCE, memory_order_release,
+                          memory_scope_device);
    atomic_store_explicit((volatile global atomic_uint *)p, v,
                          memory_order_release, memory_scope_device);
 }
@@ -340,7 +342,7 @@ leaf_bounds(constant struct agx_rt_encode_args *a, uint32_t off, uint32_t id)
 static uint32_t
 encode_node_step(constant struct agx_rt_encode_args *a,
                  global struct agx_ir_box_node **cur_ptr,
-                 uint32_t node_off)
+                 uint32_t node_off, bool single_node)
 {
    global struct agx_ir_box_node *src = *cur_ptr;
    global uint8_t *ir = a->ir, *out = a->out;
@@ -419,7 +421,7 @@ encode_node_step(constant struct agx_rt_encode_args *a,
             publish(&q_entries[2 * s], IR_OFFSET(inner[k]) | 1u);
          }
       }
-   } else {
+   } else if (!single_node) {
       uint32_t prev = atomic_fetch_sub_explicit(
          (volatile global atomic_uint *)&q_ctrl[2], 1u, memory_order_acq_rel,
          memory_scope_device);
@@ -547,6 +549,14 @@ libagx_rt_encode(constant struct agx_rt_encode_args *a)
 
    global struct agx_ir_box_node *nodes =
       (global struct agx_ir_box_node *)(a->ir + a->internal_offset);
+   if (count == 1) {
+      if (gid == 0) {
+         *hdr_u32(a->ir_header, AGX_IR_HEADER_DST_NODE) = a->first_block;
+         global struct agx_ir_box_node *root = &nodes[0];
+         encode_node_step(a, &root, 0, true);
+      }
+      return;
+   }
    global uint32_t *q_ctrl = a->work_queue;
    global uint32_t *q_entries = a->work_queue + 4;
 
@@ -557,6 +567,8 @@ libagx_rt_encode(constant struct agx_rt_encode_args *a)
 
    if (gid == 0) {
       publish(hdr_u32(a->ir_header, AGX_IR_HEADER_DST_NODE), a->first_block);
+      atomic_work_item_fence(CLK_GLOBAL_MEM_FENCE, memory_order_release,
+                             memory_scope_device);
       cur = &nodes[count - 1];
       off = 0;
       state = 2;
@@ -580,6 +592,8 @@ libagx_rt_encode(constant struct agx_rt_encode_args *a)
       if (state == 1) {
          uint32_t v = observe(&q_entries[2 * slot]);
          if (v != 0) {
+            atomic_work_item_fence(CLK_GLOBAL_MEM_FENCE, memory_order_acquire,
+                                   memory_scope_device);
             cur = (global struct agx_ir_box_node *)(a->ir + (v & ~1u));
             off = atomic_load_explicit(
                (volatile global atomic_uint *)&q_entries[2 * slot + 1],
@@ -590,7 +604,7 @@ libagx_rt_encode(constant struct agx_rt_encode_args *a)
          }
       }
       if (state == 2) {
-         off = encode_node_step(a, &cur, off);
+         off = encode_node_step(a, &cur, off, false);
          if (off == AGX_IR_NULL_OFFSET)
             state = 0;
       }

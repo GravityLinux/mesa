@@ -122,6 +122,14 @@ hk_rt_get_build_config(VkDevice device,
 }
 
 static void
+hk_rt_cdm_barrier(struct hk_cmd_buffer *cmd)
+{
+   struct hk_cs *cs = cmd->current_cs.cs;
+   if (cs && hk_ensure_cs_has_space(cmd, cs, AGX_CDM_BARRIER_LENGTH))
+      hk_cdm_compute_barrier(hk_cmd_buffer_device(cmd), cs);
+}
+
+static void
 hk_rt_encode(VkCommandBuffer commandBuffer, struct vk_device *vk_device,
              struct vk_meta_device *meta,
              const struct vk_acceleration_structure_build_args *args,
@@ -130,22 +138,34 @@ hk_rt_encode(VkCommandBuffer commandBuffer, struct vk_device *vk_device,
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
 
-   /* Zero the TLAS tables: inactive instances keep empty index entries. */
+   /* Pass 1: Zero TLAS tables and multi-node work queues in one batch. */
+   bool need_pre_barrier = false;
    for (uint32_t i = 0; i < build_count; i++) {
       const struct vk_acceleration_structure_build_state *st = &states[i];
       VkGeometryTypeKHR type = vk_get_as_geometry_type(st->build_info);
-      if (hk_rt_kind(type) != AGX_RT_INSTANCES || !st->leaf_node_count)
-         continue;
-      VK_FROM_HANDLE(vk_acceleration_structure, dst,
-                     st->build_info->dstAccelerationStructure);
-      struct hk_rt_layout l;
-      hk_rt_get_layout(type, st->leaf_node_count, &l);
-      uint32_t bytes = l.first_block * 64 - AGX_RT_TABLES_OFFSET;
-      libagx_fill(cmd, agx_1d(bytes / 4), AGX_BARRIER_ALL,
-                  vk_acceleration_structure_get_va(dst) + AGX_RT_TABLES_OFFSET,
-                  0);
+      if (hk_rt_kind(type) == AGX_RT_INSTANCES && st->leaf_node_count) {
+         VK_FROM_HANDLE(vk_acceleration_structure, dst,
+                        st->build_info->dstAccelerationStructure);
+         struct hk_rt_layout l;
+         hk_rt_get_layout(type, st->leaf_node_count, &l);
+         uint32_t bytes = l.first_block * 64 - AGX_RT_TABLES_OFFSET;
+         libagx_fill(cmd, agx_1d(bytes / 4), AGX_BARRIER_NONE,
+                     vk_acceleration_structure_get_va(dst) + AGX_RT_TABLES_OFFSET,
+                     0);
+         need_pre_barrier = true;
+      }
+      if (st->internal_node_count > 1) {
+         uint64_t scratch = st->build_info->scratchData.deviceAddress;
+         uint64_t work_queue = scratch + st->scratch.sort_buffer_offset[0];
+         uint32_t queue_dwords = 4 + 2 * st->internal_node_count;
+         libagx_fill(cmd, agx_1d(queue_dwords), AGX_BARRIER_NONE, work_queue, 0);
+         need_pre_barrier = true;
+      }
    }
+   if (need_pre_barrier)
+      hk_rt_cdm_barrier(cmd);
 
+   /* Pass 2: Encode all independent BVHs without per-build cache flushes. */
    for (uint32_t i = 0; i < build_count; i++) {
       const struct vk_acceleration_structure_build_state *st = &states[i];
       VK_FROM_HANDLE(vk_acceleration_structure, dst,
@@ -155,15 +175,11 @@ hk_rt_encode(VkCommandBuffer commandBuffer, struct vk_device *vk_device,
       struct hk_rt_layout l;
       hk_rt_get_layout(type, st->leaf_node_count, &l);
 
-      uint64_t work_queue = scratch + st->scratch.sort_buffer_offset[0];
-      uint32_t queue_dwords = 4 + 2 * MAX2(st->internal_node_count, 1);
-      libagx_fill(cmd, agx_1d(queue_dwords), AGX_BARRIER_ALL, work_queue, 0);
-
       struct agx_rt_encode_args ea = {
          .ir = scratch + st->scratch.ir_offset,
          .ir_header = scratch + st->scratch.header_offset,
          .out = vk_acceleration_structure_get_va(dst),
-         .work_queue = work_queue,
+         .work_queue = scratch + st->scratch.sort_buffer_offset[0],
          .internal_offset =
             st->scratch.internal_node_offset - st->scratch.ir_offset,
          .leaf_count = st->leaf_node_count,
@@ -175,26 +191,42 @@ hk_rt_encode(VkCommandBuffer commandBuffer, struct vk_device *vk_device,
          .index_table = l.index_table,
       };
 
-      /* Persistent work-queue workers (bounded to 16 WGs = 1024 threads and
-       * deadlock-free regardless of GPU workgroup concurrency).
+      /* Persistent work-queue workers constrained to a single 64-thread
+       * workgroup so all workers are co-resident and cannot starve gid 0
+       * under multi-process GPU contention.
        */
-      uint32_t workers = MIN2(MAX2(st->internal_node_count, 1), 1024);
-      libagx_rt_encode(cmd, agx_1d(workers), AGX_BARRIER_ALL,
+      uint32_t workers = MIN2(MAX2(st->internal_node_count, 1), 64);
+      libagx_rt_encode(cmd, agx_1d(workers), AGX_BARRIER_NONE,
                        hk_pool_upload(cmd, &ea, sizeof(ea), 16));
+   }
+   if (build_count)
+      hk_rt_cdm_barrier(cmd);
+
+   /* Pass 3: Finalize headers for all encoded BVHs in one batch. */
+   for (uint32_t i = 0; i < build_count; i++) {
+      const struct vk_acceleration_structure_build_state *st = &states[i];
+      VK_FROM_HANDLE(vk_acceleration_structure, dst,
+                     st->build_info->dstAccelerationStructure);
+      VkGeometryTypeKHR type = vk_get_as_geometry_type(st->build_info);
+      uint64_t scratch = st->build_info->scratchData.deviceAddress;
+      struct hk_rt_layout l;
+      hk_rt_get_layout(type, st->leaf_node_count, &l);
 
       struct agx_rt_header_args ha = {
-         .ir_header = ea.ir_header,
-         .out = ea.out,
-         .self_va = ea.out,
-         .kind = ea.kind,
+         .ir_header = scratch + st->scratch.header_offset,
+         .out = vk_acceleration_structure_get_va(dst),
+         .self_va = vk_acceleration_structure_get_va(dst),
+         .kind = hk_rt_kind(type),
          .first_block = l.first_block,
          .leaf_count = st->leaf_node_count,
          .xform_table = l.xform_table,
          .index_table = l.index_table,
       };
-      libagx_rt_header(cmd, agx_1d(1), AGX_BARRIER_ALL,
+      libagx_rt_header(cmd, agx_1d(1), AGX_BARRIER_NONE,
                        hk_pool_upload(cmd, &ha, sizeof(ha), 16));
    }
+   if (build_count)
+      hk_rt_cdm_barrier(cmd);
 }
 
 static const struct vk_acceleration_structure_build_ops hk_as_build_ops = {
@@ -215,13 +247,14 @@ hk_rt_write_buffer_cp(VkCommandBuffer commandBuffer, VkDeviceAddress addr,
    if (!size)
       return;
    uint64_t src = hk_pool_upload(cmd, data, size, 16);
-   libagx_copy_uint(cmd, agx_1d(size / 4), AGX_BARRIER_ALL, addr, src);
+   libagx_copy_uint(cmd, agx_1d(size / 4), AGX_BARRIER_NONE, addr, src);
 }
 
 static void
 hk_rt_flush_buffer_write_cp(VkCommandBuffer commandBuffer)
 {
-   /* write_buffer_cp runs on compute with a full barrier. */
+   VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   hk_rt_cdm_barrier(cmd);
 }
 
 static void
@@ -231,7 +264,7 @@ hk_rt_fill_buffer_addr(VkCommandBuffer commandBuffer, VkDeviceAddress addr,
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
    assert(size % 4 == 0);
    if (size)
-      libagx_fill(cmd, agx_1d(size / 4), AGX_BARRIER_ALL, addr, data);
+      libagx_fill(cmd, agx_1d(size / 4), AGX_BARRIER_NONE, addr, data);
 }
 
 VkResult
@@ -242,12 +275,20 @@ hk_device_init_rt(struct hk_device *dev)
    dev->vk.flush_buffer_write_cp = hk_rt_flush_buffer_write_cp;
    dev->vk.cmd_dispatch_unaligned = hk_cmd_dispatch_unaligned;
    dev->vk.cmd_fill_buffer_addr = hk_rt_fill_buffer_addr;
+   simple_mtx_init(&dev->rt_stack_lock, mtx_plain);
+   dev->rt_stack_bo = NULL;
+   dev->rt_shader_id = 0;
    return VK_SUCCESS;
 }
 
 void
 hk_device_finish_rt(struct hk_device *dev)
 {
+   if (dev->rt_stack_bo) {
+      agx_bo_unreference(&dev->dev, dev->rt_stack_bo);
+      dev->rt_stack_bo = NULL;
+   }
+   simple_mtx_destroy(&dev->rt_stack_lock);
 }
 
 /* ---- state save around the common build (vk_meta compute pipelines) --- */

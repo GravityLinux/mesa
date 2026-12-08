@@ -26,6 +26,19 @@ apple9_trivial_zero(nir_scalar scalar)
          scalar = nir_scalar_chase_alu_src(scalar, scalar.comp);
          continue;
       }
+      if (op == nir_op_unpack_64_2x32_split_x ||
+          op == nir_op_unpack_64_2x32_split_y ||
+          op == nir_op_unpack_64_2x32) {
+         nir_scalar src = nir_scalar_chase_movs(nir_scalar_chase_alu_src(scalar, 0));
+         if (nir_scalar_is_alu(src) &&
+             nir_scalar_alu_op(src) == nir_op_pack_64_2x32_split) {
+            unsigned half = (op == nir_op_unpack_64_2x32)
+                               ? scalar.comp
+                               : (op == nir_op_unpack_64_2x32_split_y ? 1 : 0);
+            scalar = nir_scalar_chase_alu_src(src, half);
+            continue;
+         }
+      }
       if (op != nir_op_iadd)
          return false;
 
