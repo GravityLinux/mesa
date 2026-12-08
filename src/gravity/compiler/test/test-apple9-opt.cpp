@@ -5,6 +5,14 @@
 
 #include "test-apple9-helpers.h"
 #include "apple9_ra_assign.h"
+#include "compiler/glsl_types.h"
+#include "compiler/nir/nir_builder.h"
+
+extern "C" {
+#include "agx_compile.h"
+#include "agx_compile_apple9_priv.h"
+}
+#include "agx_compile_apple9.h"
 
 #include <gtest/gtest.h>
 
@@ -711,4 +719,329 @@ TEST_F(Apple9Optimization, ZeroHi16FoldAndLo16Elimination)
          EXPECT_EQ(agx_apple9_definition(&p, sel)->srcs[0].value, z);
       }
    }
+}
+
+TEST(Apple9OccupancyPreamble, G16GOccupancyShelvesAndCliffBoundaries)
+{
+   auto occ = [](unsigned gprs) {
+      return agx_occupancy_for_register_count(2u * gprs).max_threads;
+   };
+
+   /* Verify every G16G <45 GPR occupancy cliff and the flat 45..96 shelf. */
+   EXPECT_EQ(occ(1), 2048u);
+   EXPECT_EQ(occ(18), 2048u);
+   EXPECT_EQ(occ(19), 1664u);
+   EXPECT_EQ(occ(24), 1664u);
+   EXPECT_EQ(occ(25), 1536u);
+   EXPECT_EQ(occ(28), 1536u);
+   EXPECT_EQ(occ(29), 1280u);
+   EXPECT_EQ(occ(32), 1280u);
+   EXPECT_EQ(occ(33), 1152u);
+   EXPECT_EQ(occ(36), 1152u);
+   EXPECT_EQ(occ(37), 960u);
+   EXPECT_EQ(occ(40), 960u);
+   EXPECT_EQ(occ(41), 896u);
+   EXPECT_EQ(occ(44), 896u);
+   EXPECT_EQ(occ(45), 832u);
+   EXPECT_EQ(occ(52), 832u);
+   EXPECT_EQ(occ(64), 832u);
+   EXPECT_EQ(occ(96), 832u);
+   EXPECT_EQ(occ(120), 832u);
+}
+
+TEST(Apple9OccupancyPreamble, LoopPreambleHoistAndSpillPriorityPreserved)
+{
+   glsl_type_singleton_init_or_ref();
+
+   auto count_frcp = [](const uint8_t *code, unsigned size) {
+      unsigned n = 0;
+      for (unsigned i = 0; i + 10 <= size; i += 2) {
+         if (code[i] == 0xafu && code[i + 1] == 0x00u &&
+             (code[i + 2] & 0xf8u) == 0x50u)
+            ++n;
+      }
+      return n;
+   };
+
+   /* 1. Loop-nested uniform SFU inside control flow stays hoisted to preamble:
+    *    loop-weighted instruction cost keeps valuable loop hoisting intact. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &apple9_nir_options, "occ_loop_hoist");
+      b.shader->info.workgroup_size[0] = 32;
+      b.shader->info.workgroup_size[1] = 1;
+      b.shader->info.workgroup_size[2] = 1;
+      nir_function_impl *impl = nir_shader_get_entrypoint(b.shader);
+      nir_def *u = nir_load_ubo(&b, 2, 32, nir_imm_int(&b, 0),
+                                nir_imm_int(&b, 0), .align_mul = 8, .range = 8);
+      nir_def *id = nir_channel(&b, nir_load_local_invocation_id(&b), 0);
+      nir_variable *acc = nir_local_variable_create(impl, glsl_float_type(), "acc");
+      nir_variable *idx = nir_local_variable_create(impl, glsl_uint_type(), "i");
+      nir_store_var(&b, acc, nir_imm_float(&b, 0.0f), 1);
+      nir_store_var(&b, idx, nir_imm_int(&b, 0), 1);
+      nir_push_loop(&b);
+      {
+         nir_def *i = nir_load_var(&b, idx);
+         nir_break_if(&b, nir_uge(&b, i, id));
+         nir_push_if(&b, nir_ine_imm(&b, i, 3));
+         nir_def *inv = nir_frcp(&b, nir_fadd(&b, nir_channel(&b, u, 0),
+                                              nir_channel(&b, u, 1)));
+         nir_store_var(&b, acc, nir_fadd(&b, nir_load_var(&b, acc), inv), 1);
+         nir_pop_if(&b, nullptr);
+         nir_store_var(&b, idx, nir_iadd_imm(&b, i, 1), 1);
+      }
+      nir_pop_loop(&b, nullptr);
+      nir_store_ssbo(&b, nir_load_var(&b, acc), nir_imm_int(&b, 1),
+                     nir_ishl_imm(&b, id, 2), .align_mul = 4);
+      nir_lower_vars_to_ssa(b.shader);
+      nir_validate_shader(b.shader, "occ_loop_hoist");
+
+      agx_shader_part part = {};
+      agx_apple9_compute_profile profile = {};
+      const char *reason = nullptr;
+      ASSERT_TRUE(agx_compile_apple9_tiny(b.shader, &part, &profile, &reason))
+         << (reason ?: "");
+      ASSERT_GT(part.info.apple9_preamble_size, 0u);
+      EXPECT_EQ(part.info.scratch_size, 0u);
+      EXPECT_LE(part.info.nr_gprs, 18u);
+      const auto *bin = static_cast<const uint8_t *>(part.binary);
+      EXPECT_EQ(count_frcp(bin, part.info.main_size), 0u);
+      EXPECT_GE(count_frcp(bin + part.info.apple9_preamble_offset,
+                           part.info.apple9_preamble_size), 1u);
+      free(part.binary);
+      ralloc_free(b.shader);
+   }
+
+   /* 2. High-pressure flat-shelf (>45 GPR) and spilling (>96 GPR) compute
+    *    shaders still compile cleanly with preambles and zero regressions. */
+   for (unsigned live_n : {54u, 102u}) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &apple9_nir_options, "occ_high_pressure");
+      b.shader->info.workgroup_size[0] = 32;
+      b.shader->info.workgroup_size[1] = 1;
+      b.shader->info.workgroup_size[2] = 1;
+      nir_def *id = nir_channel(&b, nir_load_local_invocation_id(&b), 0);
+      nir_def *u = nir_load_ubo(&b, 2, 32, nir_imm_int(&b, 0),
+                                nir_imm_int(&b, 0), .align_mul = 8, .range = 8);
+      std::vector<nir_def *> vals;
+      vals.reserve(live_n);
+      for (unsigned i = 0; i < live_n; ++i) {
+         nir_def *off = nir_ishl_imm(&b, nir_iadd_imm(&b, id, i * 17u), 2);
+         vals.push_back(nir_load_ssbo(&b, 1, 32, nir_imm_int(&b, 0), off,
+                                      .align_mul = 4));
+      }
+      nir_barrier(&b, .execution_scope = SCOPE_WORKGROUP,
+                  .memory_scope = SCOPE_WORKGROUP,
+                  .memory_semantics = NIR_MEMORY_ACQ_REL,
+                  .memory_modes = nir_var_mem_shared);
+      nir_def *sum = nir_imm_int(&b, 0);
+      nir_push_if(&b, nir_ine_imm(&b, id, 0xffffffffu));
+      nir_def *u_sum = nir_iadd(&b, nir_channel(&b, u, 0),
+                                nir_channel(&b, u, 1));
+      nir_def *inner = u_sum;
+      for (unsigned i = 0; i < live_n; ++i)
+         inner = nir_iadd(&b, inner, vals[i]);
+      nir_store_ssbo(&b, inner, nir_imm_int(&b, 1), nir_ishl_imm(&b, id, 2),
+                     .align_mul = 4);
+      nir_pop_if(&b, nullptr);
+      (void)sum;
+      nir_validate_shader(b.shader, "occ_high_pressure");
+
+      agx_shader_part part = {};
+      agx_apple9_compute_profile profile = {};
+      const char *reason = nullptr;
+      ASSERT_TRUE(agx_compile_apple9_tiny(b.shader, &part, &profile, &reason))
+         << "live_n=" << live_n << ": " << (reason ?: "");
+      EXPECT_GT(part.info.apple9_preamble_size, 0u);
+      if (live_n <= 60u) {
+         EXPECT_EQ(part.info.scratch_size, 0u);
+         EXPECT_GE(part.info.nr_gprs, 45u);
+      } else {
+         EXPECT_GT(part.info.scratch_size, 0u);
+      }
+      free(part.binary);
+      ralloc_free(b.shader);
+   }
+
+   glsl_type_singleton_decref();
+}
+
+TEST(Apple9OccupancyPreamble, PreambleOccupancyCliffAvoidsColdEviction)
+{
+   glsl_type_singleton_init_or_ref();
+
+   /* 60 long-span vec4 entry UBOs + 1 short-span vec4 victim UBO occupy 244 of
+    * the 248 compute preamble uniform words. A cold branch after live[] retires
+    * holds 4 speculatable scalar UBO+SFU chains whose high cost/word evicts
+    * victim into 4 main GPRs across live[0..12] when hoisted, crossing the
+    * 18-GPR cliff (2048 -> 1664 thr/core) for modest cold-branch ALU savings.
+    * Occupancy-aware preamble retry must select the unhoisted preamble and
+    * stay <= 18 GPRs (2048 thr/core). */
+   for (unsigned live_k : {13u, 14u}) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &apple9_nir_options, "occ_preamble_budget_cliff");
+      b.shader->info.workgroup_size[0] = 32;
+      b.shader->info.workgroup_size[1] = 1;
+      b.shader->info.workgroup_size[2] = 1;
+      nir_def *id = nir_channel(&b, nir_load_local_invocation_id(&b), 0);
+      nir_def *idf = nir_u2f32(&b, id);
+
+      std::vector<nir_def *> entry_u;
+      entry_u.reserve(60);
+      for (unsigned i = 0; i < 60; ++i) {
+         entry_u.push_back(nir_load_ubo(&b, 4, 32, nir_imm_int(&b, 0),
+                                        nir_imm_int(&b, i * 16u),
+                                        .align_mul = 16, .range = 16));
+      }
+      nir_def *acc = idf;
+      for (unsigned i = 0; i < 60; ++i) {
+         for (unsigned c = 0; c < 4; ++c) {
+            nir_def *el = nir_channel(&b, entry_u[i], c);
+            acc = nir_fmax(&b, nir_ffma(&b, acc, el, idf), el);
+         }
+      }
+      nir_def *victim = nir_load_ubo(&b, 4, 32, nir_imm_int(&b, 0),
+                                     nir_imm_int(&b, 60u * 16u),
+                                     .align_mul = 16, .range = 16);
+      for (unsigned c = 0; c < 4; ++c) {
+         nir_def *el = nir_channel(&b, victim, c);
+         acc = nir_fmax(&b, nir_ffma(&b, acc, el, idf), el);
+      }
+      std::vector<nir_def *> live;
+      live.reserve(live_k);
+      for (unsigned k = 0; k < live_k; ++k) {
+         nir_def *off = nir_ishl_imm(&b, nir_iadd_imm(&b, id, k * 7u), 2);
+         live.push_back(nir_load_ssbo(&b, 1, 32, nir_imm_int(&b, 1), off,
+                                      .align_mul = 4));
+      }
+      nir_barrier(&b, .execution_scope = SCOPE_WORKGROUP,
+                  .memory_scope = SCOPE_WORKGROUP,
+                  .memory_semantics = NIR_MEMORY_ACQ_REL,
+                  .memory_modes = nir_var_mem_shared);
+      for (unsigned c = 0; c < 4; ++c) {
+         nir_def *el = nir_channel(&b, victim, c);
+         acc = nir_fmax(&b, nir_ffma(&b, acc, el, idf), el);
+      }
+      nir_def *ia = nir_f2u32(&b, acc);
+      for (unsigned k = 0; k < live_k; ++k)
+         ia = nir_iadd(&b, ia, live[k]);
+      nir_store_ssbo(&b, ia, nir_imm_int(&b, 2), nir_ishl_imm(&b, id, 2),
+                     .align_mul = 4);
+
+      nir_push_if(&b, nir_ieq_imm(&b, id, 0x7fffffffu));
+      {
+         nir_def *cold = nir_imm_float(&b, 0.0f);
+         for (unsigned j = 0; j < 4; ++j) {
+            nir_def *cu = nir_load_ubo(&b, 1, 32, nir_imm_int(&b, 0),
+                                       nir_imm_int(&b, (64u * 16u) + j * 16u),
+                                       .access = ACCESS_CAN_SPECULATE,
+                                       .align_mul = 4, .range = 4);
+            nir_def *s = cu;
+            for (unsigned r = 0; r < 3; ++r)
+               s = nir_flog2(&b, nir_fexp2(&b, nir_frcp(&b, nir_frsq(&b, s))));
+            cold = nir_fmax(&b, nir_ffma(&b, cold, s, idf), s);
+         }
+         nir_store_ssbo(&b, cold, nir_imm_int(&b, 2), nir_imm_int(&b, 4),
+                        .align_mul = 4);
+      }
+      nir_pop_if(&b, nullptr);
+
+      nir_def *tail = nir_u2f32(&b, ia);
+      for (unsigned i = 0; i < 60; ++i)
+         tail = nir_fadd(&b, tail, nir_channel(&b, entry_u[i], 0));
+      nir_store_ssbo(&b, tail, nir_imm_int(&b, 2), nir_imm_int(&b, 8),
+                     .align_mul = 4);
+      nir_validate_shader(b.shader, "occ_preamble_budget_cliff");
+
+      agx_shader_part part = {};
+      agx_apple9_compute_profile profile = {};
+      const char *reason = nullptr;
+      ASSERT_TRUE(agx_compile_apple9_tiny(b.shader, &part, &profile, &reason))
+         << "live_k=" << live_k << ": " << (reason ?: "");
+      EXPECT_GT(part.info.apple9_preamble_size, 0u);
+      EXPECT_EQ(part.info.scratch_size, 0u);
+      EXPECT_LE(part.info.nr_gprs, 18u) << "live_k=" << live_k;
+      EXPECT_EQ(agx_occupancy_for_register_count(2u * part.info.nr_gprs).max_threads,
+                2048u)
+         << "live_k=" << live_k;
+      free(part.binary);
+      ralloc_free(b.shader);
+   }
+
+   glsl_type_singleton_decref();
+}
+
+TEST(Apple9OccupancyPreamble, DagBodySampleHoistCliffAvoids832Floor)
+{
+   glsl_type_singleton_init_or_ref();
+
+   /* Anchors hold register pressure right below the G16G <45 GPR occupancy
+    * cliff (44 -> 45 GPRs: 896 -> 832 thr/core). Inside the conditional block,
+    * four store-separated waves issue reorderable read-only SSBO loads padded
+    * with independent ALU. Aggressive NIR load hoisting crosses the stores and
+    * spikes GPRs onto the 832-thread floor without reducing immediate stalls.
+    * apple9_compile_dag_body() must detect the cliff crossing and adopt the
+    * higher-occupancy unhoisted schedule. */
+   for (unsigned anchor_count : {37u, 38u}) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &apple9_nir_options, "occ_hoist_cliff");
+      b.shader->info.workgroup_size[0] = 32;
+      b.shader->info.workgroup_size[1] = 1;
+      b.shader->info.workgroup_size[2] = 1;
+      nir_def *id = nir_channel(&b, nir_load_local_invocation_id(&b), 0);
+      std::vector<nir_def *> anchors;
+      anchors.reserve(anchor_count);
+      for (unsigned i = 0; i < anchor_count; ++i) {
+         nir_def *off = nir_ishl_imm(&b, nir_iadd_imm(&b, id, i * 7u), 2);
+         anchors.push_back(nir_load_ssbo(&b, 1, 32, nir_imm_int(&b, 0), off,
+                                         .align_mul = 4));
+      }
+      nir_barrier(&b, .execution_scope = SCOPE_WORKGROUP,
+                  .memory_scope = SCOPE_WORKGROUP,
+                  .memory_semantics = NIR_MEMORY_ACQ_REL,
+                  .memory_modes = nir_var_mem_shared);
+      nir_push_if(&b, nir_ine_imm(&b, id, 0xffffffffu));
+      {
+         nir_def *acc = nir_imm_int(&b, 0);
+         for (unsigned w = 0; w < 4; ++w) {
+            nir_def *dyn = nir_ixor(&b, nir_imul_imm(&b, id, 3u + 2u * w),
+                                    nir_imm_int(&b, 0x12345u + w * 97u));
+            nir_def *off = nir_ishl_imm(&b, dyn, 2);
+            nir_def *v = nir_load_ssbo(&b, 1, 32, nir_imm_int(&b, 0), off,
+                                       .access = (gl_access_qualifier)(
+                                          ACCESS_CAN_REORDER | ACCESS_NON_WRITEABLE),
+                                       .align_mul = 4);
+            nir_def *pad = nir_ixor(&b, dyn, nir_imm_int(&b, 0x5555u + w));
+            for (unsigned k = 0; k < 4; ++k)
+               pad = nir_ixor(&b, nir_iadd(&b, pad, id), nir_ishr_imm(&b, pad, 3));
+            acc = nir_iadd(&b, acc, nir_iadd(&b, v, pad));
+            nir_store_ssbo(&b, acc, nir_imm_int(&b, 1),
+                           nir_ishl_imm(&b, nir_iadd_imm(&b, id, w * 31u), 2),
+                           .align_mul = 4);
+         }
+      }
+      nir_pop_if(&b, nullptr);
+      nir_def *out_acc = nir_imm_int(&b, 0);
+      for (unsigned i = 0; i < anchor_count; ++i)
+         out_acc = nir_iadd(&b, out_acc, anchors[i]);
+      nir_store_ssbo(&b, out_acc, nir_imm_int(&b, 1), nir_ishl_imm(&b, id, 2),
+                     .align_mul = 4);
+      nir_validate_shader(b.shader, "occ_hoist_cliff");
+
+      agx_shader_part part = {};
+      agx_apple9_compute_profile profile = {};
+      const char *reason = nullptr;
+      ASSERT_TRUE(agx_compile_apple9_tiny(b.shader, &part, &profile, &reason))
+         << "anchors=" << anchor_count << ": " << (reason ?: "");
+      nir_validate_shader(b.shader, "post_occ_hoist_cliff");
+      EXPECT_EQ(part.info.scratch_size, 0u);
+      EXPECT_LE(part.info.nr_gprs, 44u) << "anchors=" << anchor_count;
+      EXPECT_GE(agx_occupancy_for_register_count(2u * part.info.nr_gprs).max_threads,
+                896u)
+         << "anchors=" << anchor_count;
+      free(part.binary);
+      ralloc_free(b.shader);
+   }
+
+   glsl_type_singleton_decref();
 }

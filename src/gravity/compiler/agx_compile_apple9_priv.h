@@ -93,6 +93,66 @@ struct apple9_dag_cost {
    unsigned spills, instructions, gprs;
 };
 
+static inline unsigned
+apple9_dag_occupancy(unsigned gprs)
+{
+   unsigned clamped = MIN2(MAX2(gprs, 1u), (unsigned)AGX_APPLE9_GPR_COUNT);
+   return agx_occupancy_for_register_count(2u * clamped).max_threads;
+}
+
+static inline unsigned
+apple9_prev_occupancy_tier_gprs(unsigned gprs)
+{
+   const unsigned clamped =
+      MIN2(MAX2(gprs, 1u), (unsigned)AGX_APPLE9_GPR_COUNT);
+   const unsigned cur_occ = apple9_dag_occupancy(clamped);
+   if (cur_occ >= apple9_dag_occupancy(1u))
+      return 0;
+   for (unsigned g = clamped - 1u; g > 0; --g) {
+      if (apple9_dag_occupancy(g) > cur_occ)
+         return g;
+   }
+   return 0;
+}
+
+/* Whether shedding a small number of GPRs could reach a higher G16G occupancy
+ * tier. Already-maximal shaders (<= 18 GPRs) and shaders deep on the flat
+ * 45..96 GPR shelf return false, avoiding redundant retries. */
+static inline bool
+apple9_near_occupancy_cliff(unsigned gprs, unsigned margin)
+{
+   if (gprs <= margin)
+      return false;
+   return apple9_dag_occupancy(gprs - margin) > apple9_dag_occupancy(gprs);
+}
+
+static inline bool
+apple9_dag_cost_less(const struct apple9_dag_cost *a,
+                     const struct apple9_dag_cost *b)
+{
+   if (a->weighted_spills != b->weighted_spills)
+      return a->weighted_spills < b->weighted_spills;
+   if (a->spills != b->spills)
+      return a->spills < b->spills;
+   /* When neither candidate spills, prefer higher G16G occupancy tiers unless
+    * the lower-occupancy candidate saves enough dynamic instructions to
+    * outweigh the thread-capacity drop (flat across 45..96 GPRs). */
+   if (a->spills == 0) {
+      const unsigned occ_a = apple9_dag_occupancy(a->gprs);
+      const unsigned occ_b = apple9_dag_occupancy(b->gprs);
+      if (occ_a != occ_b) {
+         const uint64_t score_a = (uint64_t)a->instructions * occ_b;
+         const uint64_t score_b = (uint64_t)b->instructions * occ_a;
+         if (score_a != score_b)
+            return score_a < score_b;
+         return occ_a > occ_b;
+      }
+   }
+   if (a->instructions != b->instructions)
+      return a->instructions < b->instructions;
+   return a->gprs < b->gprs;
+}
+
 struct apple9_color_lower {
    const struct agx_apple9_blend *blend;
    nir_def *src1;

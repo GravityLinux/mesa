@@ -1407,6 +1407,7 @@ struct agx_apple9_block {
    unsigned index;
    BITSET_WORD *live_in, *live_out;
    unsigned live_words; /* Allocated size of live_in and live_out. */
+   unsigned peak_live_gprs;
    unsigned offset;
 };
 

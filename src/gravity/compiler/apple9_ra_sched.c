@@ -1026,6 +1026,7 @@ apply_vir_schedule(struct agx_apple9_vir_program *p,
    }
    apple9_ra_flat_bitset_clear_block_vals(p, defs, work_live,
                                           &liveness->live_out[b], blk);
+   blk->peak_live_gprs = block_peak;
    liveness->block_peak_gprs[b] = block_peak;
    return true;
 }

@@ -954,6 +954,7 @@ apple9_ra_liveness_run(struct agx_apple9_vir_program *p,
 
          for (unsigned i = 0; i < in_cnt; ++i)
             BITSET_CLEAR(work_live, in_arr[i]);
+         blk->peak_live_gprs = block_peak;
          if (info)
             info->block_peak_gprs[b] = block_peak;
          global_peak = MAX2(global_peak, block_peak);

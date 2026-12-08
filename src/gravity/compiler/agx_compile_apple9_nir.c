@@ -1241,7 +1241,8 @@ apple9_kill_live(nir_def *def, void *data)
 
 static unsigned
 apple9_schedule_pressure(nir_block *block, nir_instr **order, unsigned count,
-                         unsigned *width, BITSET_WORD *live, unsigned words)
+                         unsigned *width, BITSET_WORD *live, unsigned words,
+                         unsigned *instr_demand, unsigned *max_point_delta)
 {
    memset(live, 0, words * sizeof(*live));
    struct apple9_word_pressure s = {.width = width, .live = live};
@@ -1253,12 +1254,23 @@ apple9_schedule_pressure(nir_block *block, nir_instr **order, unsigned count,
    if (following)
       apple9_add_live(&following->condition, &s);
    unsigned peak = s.demand;
+   unsigned point_delta = 0;
    while (count) {
       nir_instr *instr = order[--count];
       nir_foreach_def(instr, apple9_kill_live, &s);
       nir_foreach_src(instr, apple9_add_live, &s);
       peak = MAX2(peak, s.demand);
+      if (instr_demand) {
+         if (max_point_delta) {
+            if (s.demand > instr_demand[instr->index])
+               point_delta = MAX2(point_delta, s.demand - instr_demand[instr->index]);
+         } else {
+            instr_demand[instr->index] = s.demand;
+         }
+      }
    }
+   if (max_point_delta)
+      *max_point_delta = point_delta;
    return peak;
 }
 
@@ -1353,9 +1365,84 @@ apple9_hoist_count_bits(const BITSET_WORD *bits, unsigned words)
  * block's G16G occupancy-tier pressure ceiling. */
 static bool apple9_has_samples(nir_shader *nir);
 
-bool
-agx_nir_hoist_apple9_samples(nir_shader *nir)
+static bool
+apple9_hoist_undo_record(struct apple9_hoist_undo *undo, nir_block *block,
+                         nir_instr *const *original, unsigned count,
+                         unsigned peak_delta, unsigned point_delta)
 {
+   if (!undo || undo->oom)
+      return true;
+   if (!undo->mem_ctx) {
+      undo->mem_ctx = ralloc_context(NULL);
+      if (!undo->mem_ctx) {
+         undo->oom = true;
+         return false;
+      }
+      util_dynarray_init(&undo->blocks, undo->mem_ctx);
+   }
+   nir_instr **copy = ralloc_array(undo->mem_ctx, nir_instr *, count);
+   if (!copy) {
+      ralloc_free(undo->mem_ctx);
+      undo->mem_ctx = NULL;
+      undo->oom = true;
+      return false;
+   }
+   memcpy(copy, original, count * sizeof(*copy));
+   struct apple9_hoist_undo_block entry = {
+      .block = block,
+      .order = copy,
+      .count = count,
+      .peak_delta = peak_delta,
+      .point_delta = point_delta,
+   };
+   void *slot =
+      util_dynarray_grow(&undo->blocks, struct apple9_hoist_undo_block, 1);
+   if (!slot) {
+      ralloc_free(undo->mem_ctx);
+      undo->mem_ctx = NULL;
+      undo->oom = true;
+      return false;
+   }
+   memcpy(slot, &entry, sizeof(entry));
+   return true;
+}
+
+void
+apple9_hoist_undo_restore(nir_shader *nir, const struct apple9_hoist_undo *undo)
+{
+   if (!undo || !undo->mem_ctx || undo->oom)
+      return;
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   unsigned count =
+      util_dynarray_num_elements(&undo->blocks, struct apple9_hoist_undo_block);
+   const struct apple9_hoist_undo_block *blocks = undo->blocks.data;
+   for (unsigned b = 0; b < count; ++b) {
+      nir_cursor cursor = nir_after_phis(blocks[b].block);
+      for (unsigned i = 0; i < blocks[b].count; ++i) {
+         nir_instr_move(cursor, blocks[b].order[i]);
+         cursor = nir_after_instr(blocks[b].order[i]);
+      }
+   }
+   if (count)
+      nir_progress(true, impl, nir_metadata_control_flow);
+}
+
+void
+apple9_hoist_undo_fini(struct apple9_hoist_undo *undo)
+{
+   if (!undo)
+      return;
+   ralloc_free(undo->mem_ctx);
+   *undo = (struct apple9_hoist_undo){0};
+}
+
+bool
+apple9_nir_hoist_samples_with_undo(nir_shader *nir,
+                                   struct apple9_hoist_undo *undo,
+                                   unsigned *max_pressure_delta)
+{
+   if (max_pressure_delta)
+      *max_pressure_delta = 0;
    unsigned tex_limit = APPLE9_HOIST_SAMPLE_LIMIT;
    unsigned load_limit = APPLE9_HOIST_LOAD_LIMIT;
    /* How far ahead, in NIR instructions, to look for an op to hoist: an
@@ -1382,8 +1469,9 @@ agx_nir_hoist_apple9_samples(nir_shader *nir)
    unsigned live_words = BITSET_WORDS(impl->ssa_alloc);
    BITSET_WORD *live = rzalloc_array(ctx, BITSET_WORD, MAX2(live_words, 1u));
    nir_instr **original = ralloc_array(ctx, nir_instr *, total + 1);
+   unsigned *orig_demand = undo ? rzalloc_array(ctx, unsigned, total + 1) : NULL;
    if (!s.emitted || !s.pending_tex || !s.pending_load || !s.visited ||
-       !s.order || !width || !live || !original) {
+       !s.order || !width || !live || !original || (undo && !orig_demand)) {
       ralloc_free(ctx);
       return false;
    }
@@ -1415,7 +1503,8 @@ agx_nir_hoist_apple9_samples(nir_shader *nir)
          jump = NULL;
 
       unsigned orig_pressure =
-         apple9_schedule_pressure(block, original, original_count, width, live, live_words);
+         apple9_schedule_pressure(block, original, original_count, width, live,
+                                  live_words, orig_demand, NULL);
       if (orig_pressure >= 96)
          continue;
       /* Use the real G16G occupancy-tier ceiling (18/24/28/32/36/40/44 GPRs
@@ -1449,6 +1538,8 @@ agx_nir_hoist_apple9_samples(nir_shader *nir)
       };
       unsigned prev_tex = UINT_MAX, prev_load = UINT_MAX;
       bool accepted = false;
+      unsigned accepted_pressure = orig_pressure;
+      unsigned accepted_point_delta = 0;
       for (unsigned attempt = 0; attempt < ARRAY_SIZE(attempts); ++attempt) {
          unsigned cur_tex_limit = blk_has_tex ? attempts[attempt].tex : 0u;
          unsigned cur_load_limit = blk_has_load ? attempts[attempt].load : 0u;
@@ -1532,15 +1623,28 @@ agx_nir_hoist_apple9_samples(nir_shader *nir)
          if (!block_progress)
             break;
          assert(original_count == s.count);
+         unsigned cur_point_delta = 0;
          unsigned new_pressure =
-            apple9_schedule_pressure(block, s.order, s.count, width, live, live_words);
+            apple9_schedule_pressure(block, s.order, s.count, width, live,
+                                     live_words, orig_demand, &cur_point_delta);
          if (new_pressure <= max_pressure) {
             accepted = true;
+            accepted_pressure = new_pressure;
+            accepted_point_delta = cur_point_delta;
             break;
          }
       }
       if (!accepted)
          continue;
+
+      unsigned block_peak_delta = accepted_pressure > orig_pressure
+                                     ? accepted_pressure - orig_pressure
+                                     : 0u;
+      apple9_hoist_undo_record(undo, block, original, original_count,
+                               block_peak_delta, accepted_point_delta);
+      if (max_pressure_delta) {
+         *max_pressure_delta = MAX2(*max_pressure_delta, block_peak_delta);
+      }
 
       progress = true;
       /* Rebuild the block: phis, the new order, then the jump. */
@@ -1554,6 +1658,12 @@ agx_nir_hoist_apple9_samples(nir_shader *nir)
    if (progress)
       nir_progress(true, impl, nir_metadata_control_flow);
    return progress;
+}
+
+bool
+agx_nir_hoist_apple9_samples(nir_shader *nir)
+{
+   return apple9_nir_hoist_samples_with_undo(nir, NULL, NULL);
 }
 
 /* Compiler dumps for the compile in progress. Trial compiles write to a
