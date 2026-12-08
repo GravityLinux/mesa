@@ -26,6 +26,7 @@
 #include "hk_image_hazard.h"
 #include "hk_image_view.h"
 #include "hk_physical_device.h"
+#include "hk_rt_pipeline.h"
 #include "hk_shader.h"
 
 #include "libagx_dgc.h"
@@ -94,6 +95,7 @@ hk_free_resettable_cmd_buffer(struct hk_cmd_buffer *cmd, bool release)
    cmd->apple9_null_fs_vertex_id = 0;
    hk_descriptor_state_fini(cmd, &cmd->state.gfx.descriptors);
    hk_descriptor_state_fini(cmd, &cmd->state.cs.descriptors);
+   hk_descriptor_state_fini(cmd, &cmd->state.rt.descriptors);
 
    hk_cmd_free_ops(cmd);
 
@@ -1006,6 +1008,11 @@ hk_CmdBindDescriptorSets2KHR(
       hk_bind_descriptor_sets(cmd, &cmd->state.cs.descriptors,
                               pBindDescriptorSetsInfo);
    }
+
+   if (pBindDescriptorSetsInfo->stageFlags & HK_RT_STAGES) {
+      hk_bind_descriptor_sets(cmd, &cmd->state.rt.descriptors,
+                              pBindDescriptorSetsInfo);
+   }
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -1018,6 +1025,7 @@ hk_CmdBindDescriptorBuffersEXT(VkCommandBuffer commandBuffer,
    for (uint32_t i = 0; i < bufferCount; ++i) {
       cmd->state.gfx.descriptors.descriptor_buffers[i] = pBindingInfos[i].address;
       cmd->state.cs.descriptors.descriptor_buffers[i] = pBindingInfos[i].address;
+      cmd->state.rt.descriptors.descriptor_buffers[i] = pBindingInfos[i].address;
    }
 }
 
@@ -1057,6 +1065,8 @@ hk_CmdSetDescriptorBufferOffsets2EXT(
       hk_set_descriptor_buffer_offsets(&cmd->state.gfx.descriptors, pInfo);
    if (pInfo->stageFlags & VK_SHADER_STAGE_COMPUTE_BIT)
       hk_set_descriptor_buffer_offsets(&cmd->state.cs.descriptors, pInfo);
+   if (pInfo->stageFlags & HK_RT_STAGES)
+      hk_set_descriptor_buffer_offsets(&cmd->state.rt.descriptors, pInfo);
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -1074,6 +1084,8 @@ hk_CmdBindDescriptorBufferEmbeddedSamplers2EXT(
       hk_bind_descriptor_memory(&cmd->state.gfx.descriptors, pInfo->set, addr);
    if (pInfo->stageFlags & VK_SHADER_STAGE_COMPUTE_BIT)
       hk_bind_descriptor_memory(&cmd->state.cs.descriptors, pInfo->set, addr);
+   if (pInfo->stageFlags & HK_RT_STAGES)
+      hk_bind_descriptor_memory(&cmd->state.rt.descriptors, pInfo->set, addr);
 }
 
 static void
@@ -1096,6 +1108,9 @@ hk_CmdPushConstants2KHR(VkCommandBuffer commandBuffer,
 
    if (pPushConstantsInfo->stageFlags & VK_SHADER_STAGE_COMPUTE_BIT)
       hk_push_constants(cmd, &cmd->state.cs.descriptors, pPushConstantsInfo);
+
+   if (pPushConstantsInfo->stageFlags & HK_RT_STAGES)
+      hk_push_constants(cmd, &cmd->state.rt.descriptors, pPushConstantsInfo);
 }
 
 static struct hk_push_descriptor_set *
@@ -1156,6 +1171,11 @@ hk_CmdPushDescriptorSet2KHR(
 
    if (pPushDescriptorSetInfo->stageFlags & VK_SHADER_STAGE_COMPUTE_BIT) {
       hk_push_descriptor_set(cmd, &cmd->state.cs.descriptors,
+                             pPushDescriptorSetInfo);
+   }
+
+   if (pPushDescriptorSetInfo->stageFlags & HK_RT_STAGES) {
+      hk_push_descriptor_set(cmd, &cmd->state.rt.descriptors,
                              pPushDescriptorSetInfo);
    }
 }
@@ -1224,6 +1244,12 @@ hk_cmd_push_constant_mask(const struct hk_cmd_buffer *cmd,
 {
    if (bind_point == VK_PIPELINE_BIND_POINT_COMPUTE) {
       const struct hk_api_shader *shader = cmd->state.cs.shader;
+      return shader ? shader->push_constant_mask : UINT64_MAX;
+   }
+
+   if (bind_point == VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR) {
+      const struct hk_api_shader *shader =
+         cmd->state.rt.pipeline ? cmd->state.rt.pipeline->shader : NULL;
       return shader ? shader->push_constant_mask : UINT64_MAX;
    }
 

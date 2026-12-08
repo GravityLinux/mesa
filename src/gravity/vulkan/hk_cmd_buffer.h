@@ -175,6 +175,7 @@ struct hk_root_descriptor_table {
          uint64_t group_count_addr;
          uint32_t base_group[3];
          uint32_t base_invocation[3];
+         uint64_t rt_params_addr;
       } cs;
    };
 
@@ -197,7 +198,7 @@ struct hk_root_descriptor_table {
 
 /* Bumped whenever hk_root_descriptor_table offsets change: compiled shaders
  * bake them, so pipeline and disk cache keys include it. */
-#define HK_ROOT_LAYOUT_VERSION 8
+#define HK_ROOT_LAYOUT_VERSION 9
 
 /* helper macro for computing root descriptor byte offsets */
 #define hk_root_descriptor_offset(member)                                      \
@@ -600,6 +601,19 @@ struct hk_compute_state {
    struct hk_descriptor_state descriptors;
    struct hk_api_shader *shader;
 };
+
+struct hk_rt_pipeline;
+
+struct hk_rt_state {
+   struct hk_descriptor_state descriptors;
+   struct hk_rt_pipeline *pipeline;
+   uint32_t stack_size;
+};
+
+#define HK_RT_STAGES                                                           \
+   (VK_SHADER_STAGE_RAYGEN_BIT_KHR | VK_SHADER_STAGE_ANY_HIT_BIT_KHR |         \
+    VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR | VK_SHADER_STAGE_MISS_BIT_KHR |       \
+    VK_SHADER_STAGE_INTERSECTION_BIT_KHR | VK_SHADER_STAGE_CALLABLE_BIT_KHR)
 
 /*
  * Represents a firmware timestamp request.  Handle is a kernel timestamp object
@@ -1085,6 +1099,7 @@ struct hk_cmd_buffer {
    struct {
       struct hk_graphics_state gfx;
       struct hk_compute_state cs;
+      struct hk_rt_state rt;
 
       /* VK_EXT_conditional_rendering: draws, dispatches and attachment
        * clears run only when the 32-bit predicate is non-zero (zero if
@@ -1835,6 +1850,9 @@ void hk_cmd_dispatch_unaligned(VkCommandBuffer commandBuffer,
                                uint32_t invocations_y,
                                uint32_t invocations_z);
 
+void hk_cmd_dispatch_rt(struct hk_cmd_buffer *cmd, struct hk_api_shader *s,
+                        uint64_t rt_params_addr, uint32_t workers);
+
 void hk_cmd_bind_vertex_buffer(struct hk_cmd_buffer *cmd, uint32_t vb_idx,
                                struct hk_addr_range addr_range);
 
@@ -1847,6 +1865,8 @@ hk_get_descriptors_state(struct hk_cmd_buffer *cmd,
       return &cmd->state.gfx.descriptors;
    case VK_PIPELINE_BIND_POINT_COMPUTE:
       return &cmd->state.cs.descriptors;
+   case VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR:
+      return &cmd->state.rt.descriptors;
    default:
       UNREACHABLE("Unhandled bind point");
    }

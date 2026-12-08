@@ -166,6 +166,11 @@ struct hk_device {
 
    struct hk_cmd_bo_cache cmd_bos;
 
+   /* VK_KHR_ray_tracing_pipeline state */
+   uint32_t rt_shader_id;
+   simple_mtx_t rt_stack_lock;
+   struct agx_bo *rt_stack_bo;
+
    /* Active multi-VA aliases of physical memory (same physical range mapped at
     * >1 distinct GPU VA, or scratch-page sparse buffers using the RO shadow).
     * Apple9's shader cache is virtually tagged, so cross-VA coherency requires

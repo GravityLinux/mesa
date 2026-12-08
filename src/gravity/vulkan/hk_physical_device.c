@@ -232,8 +232,10 @@ hk_get_device_extensions(const struct hk_instance *instance,
 
       /* Apple9 / Apple10 native / emulated feature extensions. */
       .KHR_deferred_host_operations = true,
+      .KHR_pipeline_library = agx_is_apple10(dev),
       .KHR_acceleration_structure = agx_is_apple10(dev),
       .KHR_ray_query = agx_is_apple10(dev),
+      .KHR_ray_tracing_pipeline = agx_is_apple10(dev),
       .KHR_ray_tracing_maintenance1 = agx_is_apple10(dev),
       .KHR_ray_tracing_position_fetch = agx_is_apple10(dev),
       .EXT_mesh_shader = true,
@@ -697,9 +699,17 @@ hk_get_device_features(const struct hk_instance *instance,
       /* VK_KHR_ray_query */
       .rayQuery = agx_is_apple10(dev),
 
+      /* VK_KHR_ray_tracing_pipeline */
+      .rayTracingPipeline = agx_is_apple10(dev),
+      .rayTracingPipelineShaderGroupHandleCaptureReplay = agx_is_apple10(dev),
+      .rayTracingPipelineShaderGroupHandleCaptureReplayMixed =
+         agx_is_apple10(dev),
+      .rayTracingPipelineTraceRaysIndirect = agx_is_apple10(dev),
+      .rayTraversalPrimitiveCulling = agx_is_apple10(dev),
+
       /* VK_KHR_ray_tracing_maintenance1 */
       .rayTracingMaintenance1 = agx_is_apple10(dev),
-      .rayTracingPipelineTraceRaysIndirect2 = false,
+      .rayTracingPipelineTraceRaysIndirect2 = agx_is_apple10(dev),
 
       /* VK_KHR_ray_tracing_position_fetch */
       .rayTracingPositionFetch = agx_is_apple10(dev),
@@ -1292,6 +1302,16 @@ hk_get_device_properties(const struct agx_device *dev,
       .maxDescriptorSetUpdateAfterBindAccelerationStructures =
          HK_MAX_DESCRIPTORS,
       .minAccelerationStructureScratchOffsetAlignment = 128,
+
+      /* VK_KHR_ray_tracing_pipeline */
+      .shaderGroupHandleSize = 32,
+      .maxRayRecursionDepth = 31,
+      .maxShaderGroupStride = 4096,
+      .shaderGroupBaseAlignment = 64,
+      .shaderGroupHandleCaptureReplaySize = 32,
+      .maxRayDispatchInvocationCount = 1u << 30,
+      .shaderGroupHandleAlignment = 32,
+      .maxRayHitAttributeSize = 32,
 
       /* VK_EXT_mesh_shader: emulated task/mesh stages run on the compute path
        * up to the full 1024-thread workgroup limit (native paths independently

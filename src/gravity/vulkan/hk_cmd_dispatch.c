@@ -894,3 +894,49 @@ hk_tess_batch_flush(struct hk_cmd_buffer *cmd)
       util_dynarray_clear(lane);
    }
 }
+
+
+void
+hk_cmd_dispatch_rt(struct hk_cmd_buffer *cmd, struct hk_api_shader *api_shader,
+                   uint64_t rt_params_addr, uint32_t workers)
+{
+   if (!workers || !api_shader)
+      return;
+   struct hk_shader *s = hk_only_variant(api_shader);
+
+   hk_cmd_flush_empty_clears(cmd);
+   hk_feedback_invalidate(cmd);
+   struct hk_descriptor_state *desc = &cmd->state.rt.descriptors;
+   if (desc->push_dirty)
+      hk_cmd_buffer_flush_push_descriptors(cmd, desc);
+
+   desc->root.cs.rt_params_addr = rt_params_addr;
+   for (unsigned d = 0; d < 3; ++d) {
+      desc->root.cs.base_group[d] = 0;
+      desc->root.cs.base_invocation[d] = 0;
+   }
+   desc->root.constant_data[MESA_SHADER_COMPUTE] =
+      hk_shader_constant_data(api_shader);
+   desc->root_constant_stages = desc->root.constant_data[MESA_SHADER_COMPUTE]
+                                   ? BITFIELD_BIT(MESA_SHADER_COMPUTE)
+                                   : 0;
+   desc->root_dirty = true;
+
+   struct hk_cs *cs = hk_cmd_buffer_get_cs(cmd, true);
+   if (!cs)
+      return;
+   cs->uses_neural |= s->info.uses_neural;
+   uint64_t root =
+      hk_cmd_buffer_upload_root(cmd, VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR);
+   struct agx_grid grid = agx_1d(workers);
+   cmd->api_dispatch = true;
+   hk_apple9_dispatch(cmd, cs, s->apple9_body, &s->info.apple9, grid, root, s,
+                      NULL);
+   cmd->api_dispatch = false;
+
+   /* Serialize access to the device-shared RT call stack across back-to-back
+    * trace dispatches in the same command buffer.
+    */
+   if (hk_ensure_cs_has_space(cmd, cs, AGX_CDM_BARRIER_LENGTH))
+      hk_cdm_compute_barrier(hk_cmd_buffer_device(cmd), cs);
+}

@@ -815,6 +815,11 @@ void hk_api_shader_destroy(struct vk_device *vk_dev,
                            struct vk_shader *vk_shader,
                            const VkAllocationCallbacks *pAllocator);
 
+struct spirv_to_nir_options
+hk_get_spirv_options(struct vk_physical_device *vk_pdev,
+                     mesa_shader_stage stage,
+                     const struct vk_pipeline_robustness_state *rs);
+
 const nir_shader_compiler_options *
 hk_get_nir_options(struct vk_physical_device *vk_pdev, mesa_shader_stage stage,
                    UNUSED const struct vk_pipeline_robustness_state *rs);
