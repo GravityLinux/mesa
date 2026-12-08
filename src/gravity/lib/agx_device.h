@@ -285,8 +285,7 @@ agx_has_soft_fault(struct agx_device *dev)
 static inline bool
 agx_has_native_mesh(const struct agx_device *dev)
 {
-   return dev && dev->chip == AGX_CHIP_G16G &&
-          (dev->params.features & DRM_ASAHI_FEATURE_NATIVE_MESH) != 0;
+   return dev && (dev->params.features & DRM_ASAHI_FEATURE_NATIVE_MESH) != 0;
 }
 
 static uint32_t
