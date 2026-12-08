@@ -78,8 +78,22 @@ mock_syncobj_transfer(struct agx_device *dev, uint32_t dst_handle,
 struct agx_bo *__wrap_agx_bo_create(struct agx_device *, size_t, unsigned,
                                     enum agx_bo_flags, const char *);
 void __wrap_agx_bo_unreference(struct agx_device *, struct agx_bo *);
+int __wrap_drmSyncobjQuery(int, uint32_t *, uint64_t *, uint32_t);
 
 static unsigned live_bos, alloc_seq;
+static struct agx_bo *last_alloc_bo;
+static uint64_t mock_completed_timeline;
+
+int
+__wrap_drmSyncobjQuery(int fd, uint32_t *handles, uint64_t *points,
+                       uint32_t handle_count)
+{
+   (void)fd;
+   (void)handles;
+   for (uint32_t i = 0; i < handle_count; ++i)
+      points[i] = mock_completed_timeline;
+   return 0;
+}
 
 struct agx_bo *
 __wrap_agx_bo_create(struct agx_device *dev, size_t size, unsigned alignment,
@@ -98,6 +112,7 @@ __wrap_agx_bo_create(struct agx_device *dev, size_t size, unsigned alignment,
    bo->refcnt = 1;
    bo->va->addr = 0x200000000ull + (++alloc_seq) * 0x100000ull;
    live_bos++;
+   last_alloc_bo = bo;
    return bo;
 }
 
@@ -108,6 +123,8 @@ __wrap_agx_bo_unreference(struct agx_device *dev, struct agx_bo *bo)
    if (!bo)
       return;
    CHECK(bo->refcnt == 1);
+   if (last_alloc_bo == bo)
+      last_alloc_bo = NULL;
    free(bo->_map);
    free(bo->va);
    free(bo);
@@ -155,6 +172,7 @@ env_init(struct test_env *e)
 static void
 env_fini(struct test_env *e)
 {
+   hk_queue_scratch_finish(e->dev, e->queue);
    free(e->queue);
    free(e->dev);
 }
@@ -231,6 +249,7 @@ cmd_add_vdm(struct test_env *e, struct hk_cmd_buffer *cmd,
 
    cs->scissor = UTIL_DYNARRAY_INIT;
    cs->depth_bias = UTIL_DYNARRAY_INIT;
+   cs->ppp_index_patches = UTIL_DYNARRAY_INIT;
    if (scissor) {
       util_dynarray_append(&cs->scissor, *scissor);
       cs->uploaded_scissor = 0x400000000ull + e->next_vdm_addr;
@@ -1055,6 +1074,372 @@ test_q2_preserve_merge_across_independent_engine(void)
    }
 }
 
+static void
+cs_add_ppp_patch(struct hk_cs *cs, uint32_t *word, uint16_t scissor_idx,
+                 uint16_t dbias_idx)
+{
+   uint32_t val = scissor_idx | ((uint32_t)dbias_idx << 16);
+   *word = val;
+   struct hk_ppp_index_patch patch = {.word = word, .orig_val = val};
+   util_dynarray_append(&cs->ppp_index_patches, patch);
+}
+
+/* Q3: Cross-CB PPP_STATE scissor & depth-bias table relocation (e.g. 4
+ * shadow-map cascades with distinct scissors + distinct depth-bias entries),
+ * subarray dedup, overflow guard, simultaneous-use exclusion, and full
+ * restoration on resubmit. */
+static void
+test_q3_ppp_table_relocation_and_resubmit(void)
+{
+   struct vk_image shadow = {};
+   struct agx_scissor_packed sc[4] = {
+      {.opaque = {0x10, 0x11, 0x12, 0x13}},
+      {.opaque = {0x20, 0x21, 0x22, 0x23}},
+      {.opaque = {0x30, 0x31, 0x32, 0x33}},
+      {.opaque = {0x40, 0x41, 0x42, 0x43}},
+   };
+   struct agx_depth_bias_packed db[3] = {
+      {.opaque = {0x100, 0x101, 0x102}},
+      {.opaque = {0x200, 0x201, 0x202}},
+      {.opaque = {0x300, 0x301, 0x302}},
+   };
+
+   /* Part 1: 4-CB shadow cascade merge with non-prefix scissors + depth-bias,
+    * plus a 5th CB hitting subarray deduplication, followed by resubmit
+    * verifying original PPP index words & VDM terminate restoration. */
+   {
+      struct test_env e;
+      env_init(&e);
+      uint32_t ppp_w[6] = {0};
+
+      /* CB1: sc[0], no depth bias (UNSET). */
+      struct hk_cmd_buffer *cb1 = cmd_create(e.dev);
+      struct hk_cs *cs1 = cmd_add_vdm(&e, cb1, &shadow, HK_SYNC_GRAPHICS,
+                                      &sc[0], NULL, U_TRISTATE_UNSET);
+      cs_add_ppp_patch(cs1, &ppp_w[0], 0, 0);
+
+      /* CB2: sc[1], db[0] (YES). */
+      struct hk_cmd_buffer *cb2 = cmd_create(e.dev);
+      struct hk_cs *cs2 = cmd_add_vdm(&e, cb2, &shadow, HK_SYNC_GRAPHICS,
+                                      &sc[1], &db[0], U_TRISTATE_YES);
+      cs_add_ppp_patch(cs2, &ppp_w[1], 0, 0);
+
+      /* CB3: [sc[2], sc[3]], [db[1], db[2]] (YES), 2 draws. */
+      struct hk_cmd_buffer *cb3 = cmd_create(e.dev);
+      struct hk_cs *cs3 = cmd_add_vdm(&e, cb3, &shadow, HK_SYNC_GRAPHICS,
+                                      &sc[2], &db[1], U_TRISTATE_YES);
+      util_dynarray_append(&cs3->scissor, sc[3]);
+      util_dynarray_append(&cs3->depth_bias, db[2]);
+      cs_add_ppp_patch(cs3, &ppp_w[2], 0, 0);
+      cs_add_ppp_patch(cs3, &ppp_w[3], 1, 1);
+
+      /* CB4: repeats [sc[1]] and [db[2]] -> subarray match at (1, 2)! */
+      struct hk_cmd_buffer *cb4 = cmd_create(e.dev);
+      struct hk_cs *cs4 = cmd_add_vdm(&e, cb4, &shadow, HK_SYNC_GRAPHICS,
+                                      &sc[1], &db[2], U_TRISTATE_YES);
+      cs_add_ppp_patch(cs4, &ppp_w[4], 0, 0);
+
+      struct hk_cmd_buffer *cbs[] = {cb1, cb2, cb3, cb4};
+      submit_cmds(&e, cbs, 4);
+
+      /* All 4 CBs merged into 1 VDM render! */
+      CHECK(recorded_count == 1);
+      CHECK(recorded[0].hdr.cmd_type == DRM_ASAHI_CMD_RENDER);
+      CHECK((recorded[0].render.flags & DRM_ASAHI_RENDER_DBIAS_IS_INT) != 0);
+
+      /* Verify patched PPP index words:
+       * CB1: (0, 0) untouched
+       * CB2: scissor +1 -> (1, 0), dbias +0
+       * CB3 draw 0: scissor +2, dbias +1 -> (2, 1)
+       * CB3 draw 1: scissor +2, dbias +1 -> (3, 2)
+       * CB4: subarray match scissor=1, dbias=2 -> (1, 2) */
+      CHECK(ppp_w[0] == (0u | (0u << 16)));
+      CHECK(ppp_w[1] == (1u | (0u << 16)));
+      CHECK(ppp_w[2] == (2u | (1u << 16)));
+      CHECK(ppp_w[3] == (3u | (2u << 16)));
+      CHECK(ppp_w[4] == (1u | (2u << 16)));
+      CHECK(!cs1->inter_patched_ppp);
+      CHECK(cs2->inter_patched_ppp);
+      CHECK(cs3->inter_patched_ppp);
+      CHECK(cs4->inter_patched_ppp);
+      CHECK(cs1->inter_patched_jump);
+      CHECK(cs2->inter_patched_jump);
+      CHECK(cs3->inter_patched_jump);
+      CHECK(!cs4->inter_patched_jump);
+
+      /* Verify concatenated GPU scratch tables contain exact 4 scissors and 3
+       * depth-bias entries (CB4 subarray hit did not grow either table). */
+      CHECK(last_alloc_bo != NULL);
+      uint64_t sc_base = recorded[0].render.isp_scissor_base;
+      uint64_t db_base = recorded[0].render.isp_dbias_base;
+      CHECK(sc_base >= last_alloc_bo->va->addr &&
+            sc_base + 4 * AGX_SCISSOR_LENGTH <=
+               last_alloc_bo->va->addr + last_alloc_bo->size);
+      CHECK(db_base >= last_alloc_bo->va->addr &&
+            db_base + 3 * AGX_DEPTH_BIAS_LENGTH <=
+               last_alloc_bo->va->addr + last_alloc_bo->size);
+      const uint8_t *sc_mem =
+         (const uint8_t *)last_alloc_bo->_map + (sc_base - last_alloc_bo->va->addr);
+      const uint8_t *db_mem =
+         (const uint8_t *)last_alloc_bo->_map + (db_base - last_alloc_bo->va->addr);
+      CHECK(memcmp(sc_mem, sc, 4 * sizeof(sc[0])) == 0);
+      CHECK(memcmp(db_mem, db, 3 * sizeof(db[0])) == 0);
+
+      /* Resubmit CB3 standalone: MUST restore original PPP index words and
+       * STREAM_TERMINATE, and submit using CB3's original uploaded bases! */
+      submit_cmds(&e, &cb3, 1);
+      CHECK(recorded_count == 1);
+      CHECK(!cs3->inter_patched_ppp);
+      CHECK(!cs3->inter_patched_jump);
+      CHECK(ppp_w[2] == (0u | (0u << 16)));
+      CHECK(ppp_w[3] == (1u | (1u << 16)));
+      CHECK(((uint32_t *)cs3->current - 8)[0] == (6u << 29));
+      CHECK(recorded[0].render.isp_scissor_base == cs3->uploaded_scissor);
+      CHECK(recorded[0].render.isp_dbias_base == cs3->uploaded_zbias);
+
+      /* Resubmit CB1..CB4 again: submit_count > 0 so all restore cleanly and
+       * submit as 4 separate standalone VDMs with original PPP words! */
+      submit_cmds(&e, cbs, 4);
+      CHECK(recorded_count == 4);
+      CHECK(ppp_w[0] == (0u | (0u << 16)));
+      CHECK(ppp_w[1] == (0u | (0u << 16)));
+      CHECK(ppp_w[2] == (0u | (0u << 16)));
+      CHECK(ppp_w[3] == (1u | (1u << 16)));
+      CHECK(ppp_w[4] == (0u | (0u << 16)));
+      CHECK(!cs1->inter_patched_jump && !cs2->inter_patched_jump &&
+            !cs3->inter_patched_jump && !cs4->inter_patched_jump);
+      CHECK(!cs1->inter_patched_ppp && !cs2->inter_patched_ppp &&
+            !cs3->inter_patched_ppp && !cs4->inter_patched_ppp);
+
+      cmd_destroy(cb1);
+      cmd_destroy(cb2);
+      cmd_destroy(cb3);
+      cmd_destroy(cb4);
+      env_fini(&e);
+   }
+
+   /* Part 2: Simultaneous-use CB MUST NOT be patched or relocated. */
+   {
+      struct test_env e;
+      env_init(&e);
+      uint32_t ppp_w[2] = {0};
+      struct hk_cmd_buffer *cb1 = cmd_create(e.dev);
+      struct hk_cs *cs1 = cmd_add_vdm(&e, cb1, &shadow, HK_SYNC_GRAPHICS,
+                                      &sc[0], NULL, U_TRISTATE_UNSET);
+      cs_add_ppp_patch(cs1, &ppp_w[0], 0, 0);
+      struct hk_cmd_buffer *cb2 = cmd_create(e.dev);
+      cb2->simultaneous_use = true;
+      struct hk_cs *cs2 = cmd_add_vdm(&e, cb2, &shadow, HK_SYNC_GRAPHICS,
+                                      &sc[1], NULL, U_TRISTATE_UNSET);
+      cs_add_ppp_patch(cs2, &ppp_w[1], 0, 0);
+
+      struct hk_cmd_buffer *cbs[] = {cb1, cb2};
+      submit_cmds(&e, cbs, 2);
+      CHECK(recorded_count == 2);
+      CHECK(ppp_w[1] == 0);
+      CHECK(!cs2->inter_patched_ppp);
+      cmd_destroy(cb1);
+      cmd_destroy(cb2);
+      env_fini(&e);
+   }
+
+   /* Part 3: UINT16_MAX table overflow guard MUST split cleanly instead of
+    * overflowing 16-bit PPP indices. */
+   {
+      struct test_env e;
+      env_init(&e);
+      uint32_t ppp_w[2] = {0};
+      struct hk_cmd_buffer *cb1 = cmd_create(e.dev);
+      struct hk_cs *cs1 = cmd_add_vdm(&e, cb1, &shadow, HK_SYNC_GRAPHICS,
+                                      &sc[0], NULL, U_TRISTATE_UNSET);
+      /* Grow cs1->scissor to UINT16_MAX entries so appending 1 more overflows. */
+      CHECK(util_dynarray_resize(&cs1->scissor, struct agx_scissor_packed,
+                                 UINT16_MAX));
+      memset(cs1->scissor.data, 0, cs1->scissor.size);
+      memcpy(cs1->scissor.data, &sc[0], sizeof(sc[0]));
+      cs_add_ppp_patch(cs1, &ppp_w[0], 0, 0);
+
+      struct hk_cmd_buffer *cb2 = cmd_create(e.dev);
+      struct hk_cs *cs2 = cmd_add_vdm(&e, cb2, &shadow, HK_SYNC_GRAPHICS,
+                                      &sc[1], NULL, U_TRISTATE_UNSET);
+      cs_add_ppp_patch(cs2, &ppp_w[1], 0, 0);
+
+      struct hk_cmd_buffer *cbs[] = {cb1, cb2};
+      submit_cmds(&e, cbs, 2);
+      CHECK(recorded_count == 2);
+      CHECK(ppp_w[1] == 0);
+      CHECK(!cs2->inter_patched_ppp);
+      cmd_destroy(cb1);
+      cmd_destroy(cb2);
+      env_fini(&e);
+   }
+
+   /* Part 4 (Minor 3b): Peak oversized scratch BOs (> 64 KiB) MUST retire once
+    * idle when normal (<= 64 KiB) uploads follow, rather than being reused
+    * indefinitely by small uploads; oversized uploads still reuse an idle
+    * oversized BO. */
+   {
+      struct test_env e;
+      env_init(&e);
+      e.dev->dev.fd = 1;
+      mock_completed_timeline = 0;
+
+      /* Helper scissor entry count: 4097 * 16 B = 65552 B (> 64 KiB -> 80 KiB BO). */
+      const unsigned big_n = 4097;
+      uint32_t ppp_w[4] = {0};
+
+      /* Submit 1: oversized concatenated scissor table (> 64 KiB). */
+      struct hk_cmd_buffer *cb1 = cmd_create(e.dev);
+      struct hk_cs *cs1 = cmd_add_vdm(&e, cb1, &shadow, HK_SYNC_GRAPHICS,
+                                      &sc[0], NULL, U_TRISTATE_UNSET);
+      CHECK(util_dynarray_resize(&cs1->scissor, struct agx_scissor_packed,
+                                 big_n - 1));
+      memset(cs1->scissor.data, 0, cs1->scissor.size);
+      memcpy(cs1->scissor.data, &sc[0], sizeof(sc[0]));
+      cs_add_ppp_patch(cs1, &ppp_w[0], 0, 0);
+
+      struct hk_cmd_buffer *cb2 = cmd_create(e.dev);
+      struct hk_cs *cs2 = cmd_add_vdm(&e, cb2, &shadow, HK_SYNC_GRAPHICS,
+                                      &sc[1], NULL, U_TRISTATE_UNSET);
+      cs_add_ppp_patch(cs2, &ppp_w[1], 0, 0);
+
+      struct hk_cmd_buffer *cbs1[] = {cb1, cb2};
+      submit_cmds(&e, cbs1, 2);
+      CHECK(recorded_count == 1);
+      CHECK(live_bos == 1);
+      CHECK(last_alloc_bo != NULL && last_alloc_bo->size > 64 * 1024);
+      const unsigned alloc_after_big1 = alloc_seq;
+
+      /* Complete Submit 1, then run another oversized upload: MUST reuse the
+       * idle oversized BO without allocating a second one. */
+      mock_completed_timeline = e.queue->drm.timeline_value;
+
+      struct hk_cmd_buffer *cb3 = cmd_create(e.dev);
+      struct hk_cs *cs3 = cmd_add_vdm(&e, cb3, &shadow, HK_SYNC_GRAPHICS,
+                                      &sc[0], NULL, U_TRISTATE_UNSET);
+      CHECK(util_dynarray_resize(&cs3->scissor, struct agx_scissor_packed,
+                                 big_n - 1));
+      memset(cs3->scissor.data, 0, cs3->scissor.size);
+      memcpy(cs3->scissor.data, &sc[0], sizeof(sc[0]));
+      cs_add_ppp_patch(cs3, &ppp_w[2], 0, 0);
+
+      struct hk_cmd_buffer *cb4 = cmd_create(e.dev);
+      struct hk_cs *cs4 = cmd_add_vdm(&e, cb4, &shadow, HK_SYNC_GRAPHICS,
+                                      &sc[2], NULL, U_TRISTATE_UNSET);
+      cs_add_ppp_patch(cs4, &ppp_w[3], 0, 0);
+
+      struct hk_cmd_buffer *cbs2[] = {cb3, cb4};
+      submit_cmds(&e, cbs2, 2);
+      CHECK(recorded_count == 1);
+      CHECK(live_bos == 1);
+      CHECK(alloc_seq == alloc_after_big1);
+
+      /* Complete Submit 2, then run a small (<= 64 KiB) upload: MUST retire
+       * the oversized BO and allocate a standard 64 KiB BO instead! */
+      mock_completed_timeline = e.queue->drm.timeline_value;
+
+      struct hk_cmd_buffer *cb5 = cmd_create(e.dev);
+      struct hk_cs *cs5 = cmd_add_vdm(&e, cb5, &shadow, HK_SYNC_GRAPHICS,
+                                      &sc[0], NULL, U_TRISTATE_UNSET);
+      cs_add_ppp_patch(cs5, &ppp_w[0], 0, 0);
+      struct hk_cmd_buffer *cb6 = cmd_create(e.dev);
+      struct hk_cs *cs6 = cmd_add_vdm(&e, cb6, &shadow, HK_SYNC_GRAPHICS,
+                                      &sc[3], NULL, U_TRISTATE_UNSET);
+      cs_add_ppp_patch(cs6, &ppp_w[1], 0, 0);
+
+      struct hk_cmd_buffer *cbs3[] = {cb5, cb6};
+      submit_cmds(&e, cbs3, 2);
+      CHECK(recorded_count == 1);
+      CHECK(live_bos == 1);
+      CHECK(last_alloc_bo != NULL && last_alloc_bo->size == 64 * 1024);
+
+      /* Also verify when an idle oversized BO precedes an idle 64 KiB BO in
+       * scratch_bos: start a fresh env, allocate oversized while in-flight,
+       * then a 64 KiB BO after it -> list is [oversized, 64 KiB]. Complete
+       * both, then submit an exact 64 KiB table forcing reclaim: MUST free
+       * the oversized BO and reuse the 64 KiB BO with zero new allocations. */
+      cmd_destroy(cb1);
+      cmd_destroy(cb2);
+      cmd_destroy(cb3);
+      cmd_destroy(cb4);
+      cmd_destroy(cb5);
+      cmd_destroy(cb6);
+      env_fini(&e);
+   }
+   {
+      struct test_env e;
+      env_init(&e);
+      e.dev->dev.fd = 1;
+      mock_completed_timeline = 0;
+
+      const unsigned big_n = 4097;
+      uint32_t ppp_w[4] = {0};
+
+      /* Submit 1: oversized BO (in-flight -> first in scratch_bos). */
+      struct hk_cmd_buffer *cb1 = cmd_create(e.dev);
+      struct hk_cs *cs1 = cmd_add_vdm(&e, cb1, &shadow, HK_SYNC_GRAPHICS,
+                                      &sc[0], NULL, U_TRISTATE_UNSET);
+      CHECK(util_dynarray_resize(&cs1->scissor, struct agx_scissor_packed,
+                                 big_n - 1));
+      memset(cs1->scissor.data, 0, cs1->scissor.size);
+      memcpy(cs1->scissor.data, &sc[0], sizeof(sc[0]));
+      cs_add_ppp_patch(cs1, &ppp_w[0], 0, 0);
+      struct hk_cmd_buffer *cb2 = cmd_create(e.dev);
+      struct hk_cs *cs2 = cmd_add_vdm(&e, cb2, &shadow, HK_SYNC_GRAPHICS,
+                                      &sc[1], NULL, U_TRISTATE_UNSET);
+      cs_add_ppp_patch(cs2, &ppp_w[1], 0, 0);
+      struct hk_cmd_buffer *cbs1[] = {cb1, cb2};
+      submit_cmds(&e, cbs1, 2);
+      CHECK(recorded_count == 1);
+      CHECK(live_bos == 1);
+
+      /* Submit 2 (while Submit 1 still in-flight): small table allocates a
+       * standard 64 KiB BO AFTER the oversized BO -> [80 KiB, 64 KiB]. */
+      struct hk_cmd_buffer *cb3 = cmd_create(e.dev);
+      struct hk_cs *cs3 = cmd_add_vdm(&e, cb3, &shadow, HK_SYNC_GRAPHICS,
+                                      &sc[0], NULL, U_TRISTATE_UNSET);
+      cs_add_ppp_patch(cs3, &ppp_w[2], 0, 0);
+      struct hk_cmd_buffer *cb4 = cmd_create(e.dev);
+      struct hk_cs *cs4 = cmd_add_vdm(&e, cb4, &shadow, HK_SYNC_GRAPHICS,
+                                      &sc[2], NULL, U_TRISTATE_UNSET);
+      cs_add_ppp_patch(cs4, &ppp_w[3], 0, 0);
+      struct hk_cmd_buffer *cbs2[] = {cb3, cb4};
+      submit_cmds(&e, cbs2, 2);
+      CHECK(recorded_count == 1);
+      CHECK(live_bos == 2);
+      const unsigned alloc_before_reclaim = alloc_seq;
+
+      /* Complete both, then submit an exact 64 KiB table (4096 * 16 B) that
+       * overflows scratch_cur's remaining tail and forces reclaim. */
+      mock_completed_timeline = e.queue->drm.timeline_value;
+      struct hk_cmd_buffer *cb5 = cmd_create(e.dev);
+      struct hk_cs *cs5 = cmd_add_vdm(&e, cb5, &shadow, HK_SYNC_GRAPHICS,
+                                      &sc[0], NULL, U_TRISTATE_UNSET);
+      CHECK(util_dynarray_resize(&cs5->scissor, struct agx_scissor_packed,
+                                 4095));
+      memset(cs5->scissor.data, 0, cs5->scissor.size);
+      memcpy(cs5->scissor.data, &sc[0], sizeof(sc[0]));
+      cs_add_ppp_patch(cs5, &ppp_w[0], 0, 0);
+      struct hk_cmd_buffer *cb6 = cmd_create(e.dev);
+      struct hk_cs *cs6 = cmd_add_vdm(&e, cb6, &shadow, HK_SYNC_GRAPHICS,
+                                      &sc[3], NULL, U_TRISTATE_UNSET);
+      cs_add_ppp_patch(cs6, &ppp_w[1], 0, 0);
+      struct hk_cmd_buffer *cbs3[] = {cb5, cb6};
+      submit_cmds(&e, cbs3, 2);
+      CHECK(recorded_count == 1);
+      CHECK(live_bos == 1);
+      CHECK(alloc_seq == alloc_before_reclaim);
+
+      cmd_destroy(cb1);
+      cmd_destroy(cb2);
+      cmd_destroy(cb3);
+      cmd_destroy(cb4);
+      cmd_destroy(cb5);
+      cmd_destroy(cb6);
+      env_fini(&e);
+   }
+}
+
 int
 main(void)
 {
@@ -1067,7 +1452,8 @@ main(void)
    test_bug2_dbias_tristate_3cb();
    test_bug3_empty_vdm_cdm_clear_fragment_barriers();
    test_q2_preserve_merge_across_independent_engine();
+   test_q3_ppp_table_relocation_and_resubmit();
    CHECK(live_bos == 0);
-   puts("PASS hk-queue-merge: Q1/Q2 inter-CB merge checks");
+   puts("PASS hk-queue-merge: Q1/Q2/Q3 inter-CB merge & PPP relocation checks");
    return 0;
 }

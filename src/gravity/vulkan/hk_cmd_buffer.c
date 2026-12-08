@@ -1925,6 +1925,7 @@ hk_cs_init_graphics(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
 
    cs->scissor = UTIL_DYNARRAY_INIT;
    cs->depth_bias = UTIL_DYNARRAY_INIT;
+   cs->ppp_index_patches = UTIL_DYNARRAY_INIT;
    cs->ppp_multisamplectl = hk_default_sample_positions(cs->tib.nr_samples);
 
    /* All graphics state must be reemited in each control stream */

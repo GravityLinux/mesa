@@ -207,7 +207,8 @@ if with_tests
                            inc_src, inc_gravity],
     c_args : gravity_diagnostic_c_args,
     dependencies : [gravity_vk_deps], link_with : [libgravity_vk],
-    link_args : ['-Wl,--wrap=agx_bo_create', '-Wl,--wrap=agx_bo_unreference']),
+    link_args : ['-Wl,--wrap=agx_bo_create', '-Wl,--wrap=agx_bo_unreference',
+                 '-Wl,--wrap=drmSyncobjQuery']),
     suite : ['gravity'])
   test('gravity-hk-device-memory-map', executable('gravity-hk-device-memory-map',
     'tests/hk-device-memory-map.c',

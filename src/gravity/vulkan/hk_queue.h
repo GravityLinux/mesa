@@ -16,6 +16,7 @@ struct drm_asahi_cmd_render;
 struct drm_asahi_sync;
 struct hk_cs;
 struct hk_device;
+struct hk_queue_scratch_bo;
 struct vk_sync_wait;
 
 #define HK_QUEUE_MAX_PENDING_IMAGES 128
@@ -64,6 +65,11 @@ struct hk_queue {
    uint64_t empty_wait_timeline;
    uint8_t empty_wait_engines;
 
+   /* Timeline-retired GPU scratch BOs for submit-time concatenated scissor
+    * and depth-bias tables during inter-CB VDM merges. */
+   struct list_head scratch_bos;
+   struct hk_queue_scratch_bo *scratch_cur;
+
    struct {
       /* Asahi kernel queue ID */
       uint32_t id;
@@ -111,5 +117,7 @@ unsigned hk_fill_submit_wait_syncs(struct drm_asahi_sync *syncs,
 
 void hk_fill_vdm_command(struct hk_device *dev, struct hk_cs *cs,
                          struct drm_asahi_cmd_render *c);
+
+void hk_queue_scratch_finish(struct hk_device *dev, struct hk_queue *queue);
 
 void hk_queue_finish(struct hk_device *dev, struct hk_queue *queue);

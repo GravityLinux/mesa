@@ -1421,10 +1421,42 @@ fail:
 static_assert(HK_MAX_VIEWPORTS == AGX_APPLE9_MAX_VIEWPORTS,
               "Vulkan viewport limit matches the PPP viewport block");
 
+struct hk_apple9_ppp_alloc_ctx {
+   struct hk_cmd_buffer *cmd;
+   void *last_cpu;
+};
+
 static struct agx_ptr
 hk_apple9_context_alloc(void *data, size_t size, size_t alignment)
 {
-   return hk_pool_context_alloc(data, size, alignment);
+   struct hk_apple9_ppp_alloc_ctx *ctx = data;
+   struct agx_ptr ptr = hk_pool_context_alloc(ctx->cmd, size, alignment);
+   if (ptr.cpu) {
+      assert(!ctx->last_cpu);
+      ctx->last_cpu = ptr.cpu;
+   }
+   return ptr;
+}
+
+static inline void
+hk_cs_record_ppp_index_patch(struct hk_cs *cs, void *ppp_cpu,
+                             const struct agx_apple9_uniform_draw *record)
+{
+   if (!ppp_cpu || cs->ppp_patches_oom)
+      return;
+   const uint32_t orig_val =
+      record->scissor_index | ((uint32_t)record->depth_bias_index << 16);
+   assert(!memcmp(record->ppp_record + 0xf4, &orig_val, sizeof(orig_val)));
+   struct hk_ppp_index_patch *slot =
+      util_dynarray_grow(&cs->ppp_index_patches, struct hk_ppp_index_patch, 1);
+   if (!slot) {
+      cs->ppp_patches_oom = true;
+      return;
+   }
+   *slot = (struct hk_ppp_index_patch){
+      .word = (uint32_t *)((uint8_t *)ppp_cpu + 0xf4),
+      .orig_val = orig_val,
+   };
 }
 
 /* Draw parameters (first vertex or index bias, then base instance) and the
@@ -2350,12 +2382,14 @@ hk_apple9_try_cached_draw(struct hk_cmd_buffer *cmd, uint32_t draw_id,
                cmd, stage ? HK_UPLOAD_LAST_FRAGMENT_TABLE : HK_UPLOAD_LAST_VERTEX_TABLE,
                stage_bufs, shader->resource_count * sizeof(uint64_t), 64);
          }
+         struct hk_apple9_ppp_alloc_ctx ppp_ctx = {.cmd = cmd};
          if (!agx_apple9_update_draw_tables_alloc(
-                &dev->dev, cmd, hk_apple9_usc_alloc, cmd, hk_apple9_context_alloc,
-                pipeline, record, tables)) {
+                &dev->dev, cmd, hk_apple9_usc_alloc, &ppp_ctx,
+                hk_apple9_context_alloc, pipeline, record, tables)) {
             vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
             return true;
          }
+         hk_cs_record_ppp_index_patch(cs, ppp_ctx.last_cpu, record);
          pipeline->ppp = record->ppp;
          pipeline->ppp_viewport_offset = record->ppp_viewport_offset;
          pipeline->ppp_viewport_words = record->ppp_viewport_words;
@@ -3530,14 +3564,16 @@ hk_apple9_draw_impl(struct hk_cmd_buffer *cmd, uint32_t draw_id,
       cmd->apple9_prev_cs == cs ? &cmd->apple9_draw[!cmd->apple9_draw_current]
                                 : NULL;
    t_sub = hk_cpu_sub_begin();
+   struct hk_apple9_ppp_alloc_ctx ppp_ctx = {.cmd = cmd};
    bool prepared = agx_apple9_prepare_draw_alloc(
-      &dev->dev, cmd, hk_apple9_usc_alloc, cmd, hk_apple9_context_alloc,
+      &dev->dev, cmd, hk_apple9_usc_alloc, &ppp_ctx, hk_apple9_context_alloc,
       &pipeline, record, previous);
    hk_cpu_sub_end(t_sub, HK_CPU_SUB_PREPARE_ALLOC);
    if (!prepared) {
       vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
       goto cleanup;
    }
+   hk_cs_record_ppp_index_patch(cs, ppp_ctx.last_cpu, record);
    cmd->apple9_draw_current = !cmd->apple9_draw_current;
    cmd->apple9_prev_cs = cs;
    pipeline.ppp = record->ppp;

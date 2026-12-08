@@ -587,6 +587,11 @@ struct hk_render_merge_key {
    uint32_t color_count, layer_count, view_mask;
 };
 
+struct hk_ppp_index_patch {
+   uint32_t *word;
+   uint32_t orig_val;
+};
+
 struct hk_cs {
    struct list_head node;
 
@@ -769,6 +774,12 @@ struct hk_cs {
    struct agx_tilebuffer_layout tib;
 
    struct util_dynarray scissor, depth_bias;
+   /* Patchable Apple9 PPP scissor/depth-bias index words (record + 0xf4)
+    * recorded in host RAM for submit-time cross-CB table relocation and
+    * resubmit restoration without reading back GPU BOs. */
+   struct util_dynarray ppp_index_patches;
+   bool ppp_patches_oom;
+   bool inter_patched_ppp;
    uint64_t uploaded_scissor, uploaded_zbias;
 
    /* We can only set ppp_multisamplectl once per batch. has_sample_locations
@@ -1595,6 +1606,7 @@ hk_cs_destroy(struct hk_cs *cs)
    if (cs->type == HK_CS_VDM) {
       util_dynarray_fini(&cs->scissor);
       util_dynarray_fini(&cs->depth_bias);
+      util_dynarray_fini(&cs->ppp_index_patches);
    } else {
       util_dynarray_fini(&cs->imm_writes);
    }
