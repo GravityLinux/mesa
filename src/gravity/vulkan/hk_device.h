@@ -369,3 +369,5 @@ uint32_t hk_g17g_pbe_get_shared(struct hk_device *dev, const uint8_t *pbe);
 void hk_g17g_pbe_free(struct hk_device *dev, uint32_t index);
 void hk_g17g_pbe_free_n(struct hk_device *dev, uint32_t index, unsigned count);
 void hk_device_finish_usc_heap(struct hk_device *dev);
+VkResult hk_device_init_rt(struct hk_device *dev);
+void hk_device_finish_rt(struct hk_device *dev);

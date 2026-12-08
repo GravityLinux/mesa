@@ -231,6 +231,8 @@ hk_get_device_extensions(const struct hk_instance *instance,
       .KHR_maintenance10 = true,
 
       /* Apple9 / Apple10 native / emulated feature extensions. */
+      .KHR_deferred_host_operations = true,
+      .KHR_acceleration_structure = agx_is_apple10(dev),
       .EXT_mesh_shader = true,
       .EXT_fragment_shader_interlock = true,
       .KHR_fragment_shader_barycentric = true,
@@ -681,6 +683,14 @@ hk_get_device_features(const struct hk_instance *instance,
       /* VK_EXT_memory_priority */
       .memoryPriority = true,
 
+      /* VK_KHR_acceleration_structure */
+      .accelerationStructure = agx_is_apple10(dev),
+      .accelerationStructureCaptureReplay = agx_is_apple10(dev),
+      .accelerationStructureIndirectBuild = false,
+      .accelerationStructureHostCommands = false,
+      .descriptorBindingAccelerationStructureUpdateAfterBind =
+         agx_is_apple10(dev),
+
       /* VK_EXT_mesh_shader: task and mesh workgroups run as compute kernels
        * (or native launches where qualified), then a draw of their output
        * records. Multiview repeats both per view with the view index in the
@@ -1107,6 +1117,7 @@ hk_get_device_properties(const struct agx_device *dev,
       .robustUniformBufferDescriptorSize = HK_APPLE9_DB_BUFFER_SIZE,
       .storageBufferDescriptorSize = HK_APPLE9_DB_BUFFER_SIZE,
       .robustStorageBufferDescriptorSize = HK_APPLE9_DB_BUFFER_SIZE,
+      .accelerationStructureDescriptorSize = HK_APPLE9_DB_ACCEL_STRUCT_SIZE,
       .inputAttachmentDescriptorSize = HK_APPLE9_DB_SAMPLED_SIZE,
       .maxSamplerDescriptorBufferRange = HK_APPLE9_DB_RANGE,
       .maxResourceDescriptorBufferRange = HK_APPLE9_DB_RANGE,
@@ -1256,6 +1267,18 @@ hk_get_device_properties(const struct agx_device *dev,
       .rgba4OpaqueBlackSwizzled = false,
       .resolveSrgbFormatAppliesTransferFunction = true,
       .resolveSrgbFormatSupportsTransferFunctionControl = true,
+
+      /* VK_KHR_acceleration_structure */
+      .maxGeometryCount = (1u << 24) - 1,
+      .maxInstanceCount = (1u << 24) - 1,
+      .maxPrimitiveCount = (1u << 29) - 1,
+      .maxPerStageDescriptorAccelerationStructures = HK_MAX_DESCRIPTORS,
+      .maxPerStageDescriptorUpdateAfterBindAccelerationStructures =
+         HK_MAX_DESCRIPTORS,
+      .maxDescriptorSetAccelerationStructures = HK_MAX_DESCRIPTORS,
+      .maxDescriptorSetUpdateAfterBindAccelerationStructures =
+         HK_MAX_DESCRIPTORS,
+      .minAccelerationStructureScratchOffsetAlignment = 128,
 
       /* VK_EXT_mesh_shader: emulated task/mesh stages run on the compute path
        * up to the full 1024-thread workgroup limit (native paths independently

@@ -1830,6 +1830,11 @@ void hk_cmd_bind_graphics_shader(struct hk_cmd_buffer *cmd,
 void hk_cmd_bind_compute_shader(struct hk_cmd_buffer *cmd,
                                 struct hk_api_shader *shader);
 
+void hk_cmd_dispatch_unaligned(VkCommandBuffer commandBuffer,
+                               uint32_t invocations_x,
+                               uint32_t invocations_y,
+                               uint32_t invocations_z);
+
 void hk_cmd_bind_vertex_buffer(struct hk_cmd_buffer *cmd, uint32_t vb_idx,
                                struct hk_addr_range addr_range);
 

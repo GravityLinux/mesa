@@ -1335,6 +1335,14 @@ hk_dispatch_precomp(struct hk_cmd_buffer *cmd, struct agx_grid grid,
    if (!cs)
       return;
 
+   if (agx_is_indirect(grid) && agx_is_apple10(&dev->dev) && !cs->stats.cmds) {
+      libagx_compute_boundary(cmd, agx_1d(1), barrier, 0);
+      cs = hk_cmd_buffer_get_cs_general(
+         cmd, target, true, cmd->sync_scope ?: HK_SYNC_ALL);
+      if (!cs)
+         return;
+   }
+
    uint64_t args = hk_pool_upload(cmd, data, data_size, 8);
    hk_apple9_dispatch(cmd, cs, &prog->bo->apple9_body, &prog->apple9_profile,
                       grid, args, NULL, NULL);

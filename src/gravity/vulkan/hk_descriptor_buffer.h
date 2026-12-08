@@ -17,6 +17,7 @@
 #define HK_APPLE9_DB_STORAGE_SIZE   128
 #define HK_APPLE9_DB_TEXEL_SIZE     128
 #define HK_APPLE9_DB_BUFFER_SIZE    32
+#define HK_APPLE9_DB_ACCEL_STRUCT_SIZE 32
 #define HK_APPLE9_DB_ALIGNMENT      32
 
 /* Descriptor buffers share the 4 GiB USC aperture with shaders and pools. */

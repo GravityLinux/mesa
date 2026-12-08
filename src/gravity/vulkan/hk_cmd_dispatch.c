@@ -542,7 +542,7 @@ hk_apple9_dispatch(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
 }
 
 static void
-dispatch(struct hk_cmd_buffer *cmd, struct agx_grid grid)
+dispatch_grid(struct hk_cmd_buffer *cmd, struct agx_grid grid, bool unaligned)
 {
    struct hk_shader *s = hk_only_variant(cmd->state.cs.shader);
    if (agx_is_shader_empty(&s->b))
@@ -594,8 +594,10 @@ dispatch(struct hk_cmd_buffer *cmd, struct agx_grid grid)
    }
    const bool g17g = agx_is_apple10(&hk_cmd_buffer_device(cmd)->dev);
    if (!agx_is_indirect(grid)) {
-      for (unsigned d = 0; d < 3; ++d)
-         grid.count[d] *= s->info.apple9.local_size[d];
+      if (!unaligned) {
+         for (unsigned d = 0; d < 3; ++d)
+            grid.count[d] *= s->info.apple9.local_size[d];
+      }
    } else if (g17g && !cs->stats.cmds) {
       /* An indirect launch can contain zero groups. Give an otherwise empty
        * G17G stream one invocation so its fence can retire. */
@@ -662,7 +664,46 @@ hk_CmdDispatchBase(VkCommandBuffer commandBuffer, uint32_t baseGroupX,
    }
    desc->root.cs.group_count_addr = desc->group_count_last_addr;
 
-   dispatch(cmd, agx_3d(groupCountX, groupCountY, groupCountZ));
+   dispatch_grid(cmd, agx_3d(groupCountX, groupCountY, groupCountZ), false);
+}
+
+void
+hk_cmd_dispatch_unaligned(VkCommandBuffer commandBuffer,
+                          uint32_t invocations_x,
+                          uint32_t invocations_y,
+                          uint32_t invocations_z)
+{
+   VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   if (!invocations_x || !invocations_y || !invocations_z)
+      return;
+
+   hk_cmd_flush_empty_clears(cmd);
+   if (!cmd->in_meta)
+      hk_feedback_invalidate(cmd);
+   struct hk_descriptor_state *desc = &cmd->state.cs.descriptors;
+   if (desc->push_dirty)
+      hk_cmd_buffer_flush_push_descriptors(cmd, desc);
+
+   struct hk_shader *s = hk_only_variant(cmd->state.cs.shader);
+   desc->root.cs.base_group[0] = 0;
+   desc->root.cs.base_group[1] = 0;
+   desc->root.cs.base_group[2] = 0;
+
+   VkDispatchIndirectCommand group_count = {
+      .x = DIV_ROUND_UP(invocations_x, s->info.apple9.local_size[0]),
+      .y = DIV_ROUND_UP(invocations_y, s->info.apple9.local_size[1]),
+      .z = DIV_ROUND_UP(invocations_z, s->info.apple9.local_size[2]),
+   };
+   if (!desc->group_count_last_valid ||
+       memcmp(desc->group_count_last, &group_count, sizeof(group_count))) {
+      desc->group_count_last_addr =
+         hk_pool_upload(cmd, &group_count, sizeof(group_count), 8);
+      memcpy(desc->group_count_last, &group_count, sizeof(group_count));
+      desc->group_count_last_valid = desc->group_count_last_addr != 0;
+   }
+   desc->root.cs.group_count_addr = desc->group_count_last_addr;
+
+   dispatch_grid(cmd, agx_3d(invocations_x, invocations_y, invocations_z), true);
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -685,7 +726,7 @@ hk_CmdDispatchIndirect(VkCommandBuffer commandBuffer, VkBuffer _buffer,
    assert(dispatch_addr != 0);
 
    desc->root.cs.group_count_addr = dispatch_addr;
-   dispatch(cmd, agx_grid_indirect(dispatch_addr));
+   dispatch_grid(cmd, agx_grid_indirect(dispatch_addr), false);
 }
 
 /* Fold the libagx passes of batched tessellated draws (see tess_batch in

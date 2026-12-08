@@ -5,6 +5,7 @@ gravity_vk_files = files(
   'hk_gpu_busy.c',
   'hk_gpu_busy.h',
   'hk_gpu_busy_intervals.h',
+  'hk_acceleration_structure.c',
   'hk_buffer.c',
   'hk_buffer.h',
   'hk_buffer_view.c',

@@ -229,6 +229,7 @@ is_idx_intrin(nir_intrinsic_instr *intrin)
 
 static nir_def *
 load_descriptor_for_idx_intrin(nir_builder *b, nir_intrinsic_instr *intrin,
+                               unsigned num_components, unsigned bit_size,
                                const struct lower_descriptors_ctx *ctx)
 {
    nir_def *index = nir_imm_int(b, 0);
@@ -243,7 +244,8 @@ load_descriptor_for_idx_intrin(nir_builder *b, nir_intrinsic_instr *intrin,
    uint32_t binding = nir_intrinsic_binding(intrin);
    index = nir_iadd(b, index, intrin->src[0].ssa);
 
-   return load_descriptor(b, 4, 32, set, binding, index, 0, ctx);
+   return load_descriptor(b, num_components, bit_size, set, binding, index, 0,
+                          ctx);
 }
 
 static bool
@@ -255,11 +257,13 @@ try_lower_load_vulkan_descriptor(nir_builder *b, nir_intrinsic_instr *intrin,
 
    nir_intrinsic_instr *idx_intrin = nir_src_as_intrinsic(intrin->src[0]);
    if (idx_intrin == NULL || !is_idx_intrin(idx_intrin)) {
-      assert(desc_type == nir_descriptor_type_storage_buffer);
+      assert(desc_type == nir_descriptor_type_storage_buffer ||
+             desc_type == nir_descriptor_type_acceleration_structure);
       return false;
    }
 
-   nir_def *desc = load_descriptor_for_idx_intrin(b, idx_intrin, ctx);
+   nir_def *desc = load_descriptor_for_idx_intrin(
+      b, idx_intrin, intrin->def.num_components, intrin->def.bit_size, ctx);
 
    if (desc_type == nir_descriptor_type_uniform_buffer ||
        desc_type == nir_descriptor_type_storage_buffer) {
@@ -978,7 +982,8 @@ lower_ssbo_resource_index(nir_builder *b, nir_intrinsic_instr *intrin,
                           const struct lower_descriptors_ctx *ctx)
 {
    const nir_descriptor_type desc_type = nir_intrinsic_desc_type(intrin);
-   if (desc_type != nir_descriptor_type_storage_buffer)
+   if (desc_type != nir_descriptor_type_storage_buffer &&
+       desc_type != nir_descriptor_type_acceleration_structure)
       return false;
 
    b->cursor = nir_instr_remove(&intrin->instr);
@@ -989,6 +994,22 @@ lower_ssbo_resource_index(nir_builder *b, nir_intrinsic_instr *intrin,
 
    const struct hk_descriptor_set_binding_layout *binding_layout =
       get_binding_layout(set, binding, ctx);
+
+   if (desc_type == nir_descriptor_type_acceleration_structure) {
+      if (ctx->clamp_desc_array_bounds)
+         index =
+            nir_umin(b, index, nir_imm_int(b, binding_layout->array_size - 1));
+      assert(binding_layout->stride > 0 && (binding_layout->stride % 8) == 0 &&
+             (binding_layout->stride >> 3) <= UINT8_MAX);
+      nir_def *set_addr = nir_load_descriptor_set_agx(b, set);
+      nir_def *off =
+         nir_iadd_imm(b, nir_amul_imm(b, index, binding_layout->stride),
+                      binding_layout->offset);
+      nir_def *addr = nir_iadd(b, set_addr, nir_u2u64(b, off));
+      addr = nir_ior_imm(b, addr, (uint64_t)(binding_layout->stride >> 3) << 56);
+      nir_def_rewrite_uses(&intrin->def, addr);
+      return true;
+   }
 
    nir_def *binding_addr;
    uint32_t binding_stride;
@@ -1052,13 +1073,24 @@ lower_ssbo_resource_reindex(nir_builder *b, nir_intrinsic_instr *intrin,
                             const struct lower_descriptors_ctx *ctx)
 {
    const nir_descriptor_type desc_type = nir_intrinsic_desc_type(intrin);
-   if (desc_type != nir_descriptor_type_storage_buffer)
+   if (desc_type != nir_descriptor_type_storage_buffer &&
+       desc_type != nir_descriptor_type_acceleration_structure)
       return false;
 
    b->cursor = nir_instr_remove(&intrin->instr);
 
    nir_def *addr = intrin->src[0].ssa;
    nir_def *index = intrin->src[1].ssa;
+
+   if (desc_type == nir_descriptor_type_acceleration_structure) {
+      nir_def *stride = nir_ishl_imm(b, nir_ushr_imm(b, addr, 56), 3);
+      nir_def *tag = nir_iand_imm(b, addr, ~BITFIELD64_MASK(56));
+      nir_def *base = nir_iand_imm(b, addr, BITFIELD64_MASK(56));
+      nir_def *offset = nir_imul(b, nir_u2u64(b, index), stride);
+      addr = nir_ior(b, tag, nir_iadd(b, base, offset));
+      nir_def_rewrite_uses(&intrin->def, addr);
+      return true;
+   }
 
    nir_def *addr_high32 = nir_channel(b, addr, 1);
    nir_def *stride = nir_ishl_imm(b, nir_ushr_imm(b, addr_high32, 24), 4);
@@ -1076,12 +1108,22 @@ lower_load_ssbo_descriptor(nir_builder *b, nir_intrinsic_instr *intrin,
                            const struct lower_descriptors_ctx *ctx)
 {
    const nir_descriptor_type desc_type = nir_intrinsic_desc_type(intrin);
-   if (desc_type != nir_descriptor_type_storage_buffer)
+   if (desc_type != nir_descriptor_type_storage_buffer &&
+       desc_type != nir_descriptor_type_acceleration_structure)
       return false;
 
    b->cursor = nir_instr_remove(&intrin->instr);
 
    nir_def *addr = intrin->src[0].ssa;
+
+   if (desc_type == nir_descriptor_type_acceleration_structure) {
+      nir_def *base = nir_iand_imm(b, addr, BITFIELD64_MASK(56));
+      nir_def *desc = nir_load_global_constant(
+         b, 1, 64, base, .align_mul = 8, .align_offset = 0,
+         .access = ACCESS_CAN_SPECULATE);
+      nir_def_rewrite_uses(&intrin->def, desc);
+      return true;
+   }
 
    nir_def *desc;
    switch (ctx->ssbo_addr_format) {

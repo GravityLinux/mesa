@@ -79,6 +79,9 @@ hk_descriptor_stride_align_for_type(
       case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER:
          *stride = HK_APPLE9_DB_BUFFER_SIZE;
          return;
+      case VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR:
+         *stride = HK_APPLE9_DB_ACCEL_STRUCT_SIZE;
+         return;
       default:
          /* Dynamic buffers are not allowed in descriptor-buffer layouts. */
          *stride = *alignment = 0;
@@ -113,6 +116,10 @@ hk_descriptor_stride_align_for_type(
    case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER:
    case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER:
       *stride = *alignment = sizeof(struct hk_buffer_address);
+      break;
+
+   case VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR:
+      *stride = *alignment = sizeof(uint64_t);
       break;
 
    case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC:

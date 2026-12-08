@@ -2685,7 +2685,7 @@ apple9_lower_dag_scalar(struct apple9_dag_lower *lower, nir_scalar scalar)
             memory->memory_coherent =
                nir_intrinsic_has_access(load->intr) &&
                (nir_intrinsic_access(load->intr) &
-                (ACCESS_COHERENT | ACCESS_VOLATILE)) != 0;
+                (ACCESS_COHERENT | ACCESS_VOLATILE | ACCESS_ATOMIC)) != 0;
             if (address != AGX_APPLE9_VREG_INVALID &&
                 !apple9_attach_indirect_address(&lower->program, memory,
                                                 address))
@@ -2738,7 +2738,7 @@ apple9_lower_dag_scalar(struct apple9_dag_lower *lower, nir_scalar scalar)
          memory->memory_coherent =
             nir_intrinsic_has_access(load->intr) &&
             (nir_intrinsic_access(load->intr) &
-             (ACCESS_COHERENT | ACCESS_VOLATILE)) != 0;
+             (ACCESS_COHERENT | ACCESS_VOLATILE | ACCESS_ATOMIC)) != 0;
          memory->u.mem.device_load_flags = apple9_current_load_flags(lower);
          memory->producer_scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_AUTO;
          if (address != AGX_APPLE9_VREG_INVALID &&
@@ -3565,7 +3565,7 @@ apple9_emit_buffer_store(struct apple9_dag_lower *lower,
    memory->memory_coherent =
       nir_intrinsic_has_access(store->intr) &&
       (nir_intrinsic_access(store->intr) &
-       (ACCESS_COHERENT | ACCESS_VOLATILE)) != 0;
+       (ACCESS_COHERENT | ACCESS_VOLATILE | ACCESS_ATOMIC)) != 0;
    return address == AGX_APPLE9_VREG_INVALID ||
           apple9_attach_indirect_address(&lower->program, memory, address);
 }
@@ -4746,7 +4746,7 @@ apple9_emit_block(struct apple9_dag_lower *lower, struct util_dynarray *stores,
                                  layered ? 2 : 0;
             bool has_z = store_dim != 0;
             bool coherent = (nir_intrinsic_access(intr) &
-                             (ACCESS_COHERENT | ACCESS_VOLATILE)) != 0;
+                             (ACCESS_COHERENT | ACCESS_VOLATILE | ACCESS_ATOMIC)) != 0;
             uint32_t index = apple9_lower_dag_scalar(lower, nir_get_scalar(intr->src[0].ssa, 0));
             uint32_t coords[3];
             coords[0] = apple9_lower_dag_scalar(lower, nir_get_scalar(intr->src[1].ssa, 0));
@@ -4803,7 +4803,7 @@ apple9_emit_block(struct apple9_dag_lower *lower, struct util_dynarray *stores,
             const bool ms = dim == GLSL_SAMPLER_DIM_MS;
             const enum gl_access_qualifier access = nir_intrinsic_access(intr);
             const bool coherent =
-               (access & (ACCESS_COHERENT | ACCESS_VOLATILE)) != 0;
+               (access & (ACCESS_COHERENT | ACCESS_VOLATILE | ACCESS_ATOMIC)) != 0;
             const bool is_volatile = (access & ACCESS_VOLATILE) != 0;
             const bool bindless_sampler = nir_intrinsic_base(intr) != 0;
             const unsigned color_comps = intr->def.num_components - is_sparse;

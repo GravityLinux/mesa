@@ -31,3 +31,6 @@ struct hk_query_pool {
 
 VK_DEFINE_NONDISP_HANDLE_CASTS(hk_query_pool, vk.base, VkQueryPool,
                                VK_OBJECT_TYPE_QUERY_POOL)
+
+void hk_query_pool_get_addrs(struct hk_query_pool *pool, uint32_t query,
+                             uint64_t *report, uint64_t *avail);

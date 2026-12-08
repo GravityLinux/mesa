@@ -47,6 +47,10 @@ hk_reports_per_query(struct hk_query_pool *pool)
    case VK_QUERY_TYPE_TIMESTAMP:
    case VK_QUERY_TYPE_PRIMITIVES_GENERATED_EXT:
    case VK_QUERY_TYPE_MESH_PRIMITIVES_GENERATED_EXT:
+   case VK_QUERY_TYPE_ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR:
+   case VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SERIALIZATION_SIZE_KHR:
+   case VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SERIALIZATION_BOTTOM_LEVEL_POINTERS_KHR:
+   case VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SIZE_KHR:
       return 1;
    case VK_QUERY_TYPE_PIPELINE_STATISTICS:
       return util_bitcount(pool->vk.pipeline_statistics);
@@ -110,6 +114,14 @@ hk_query_report_addr(struct hk_query_pool *pool,
                      uint32_t query)
 {
    return pool->bo->va->addr + hk_query_offset(pool, query);
+}
+
+void
+hk_query_pool_get_addrs(struct hk_query_pool *pool, uint32_t query,
+                        uint64_t *report, uint64_t *avail)
+{
+   *report = hk_query_report_addr(pool, query);
+   *avail = hk_query_available_addr(pool, query);
 }
 
 static struct hk_query_report *

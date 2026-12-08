@@ -557,6 +557,10 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
    if (result != VK_SUCCESS)
       goto fail_mem_cache;
 
+   result = hk_device_init_rt(dev);
+   if (result != VK_SUCCESS)
+      goto fail_meta;
+
    /* Precompile empty fragment shaders for API-level null fragment shaders. */
    result = hk_apple9_create_null_fs(dev, pAllocator, true, &dev->null_fs);
    if (result != VK_SUCCESS)
@@ -626,6 +630,7 @@ hk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
    if (!dev)
       return;
 
+   hk_device_finish_rt(dev);
    hk_device_finish_meta(dev);
    hk_apple9_shader_caches_finish(dev);
    hk_apple9_tile_helpers_finish(dev);
