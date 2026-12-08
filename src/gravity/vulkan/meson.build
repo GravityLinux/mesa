@@ -149,7 +149,7 @@ libvulkan_gravity = shared_library(
 
 if with_tests
   foreach t : ['hk-index-aperture', 'hk-index-memory', 'hk-texture-upload-failure',
-               'hk-compressed-meta-init']
+               'hk-compressed-meta-init', 'hk-intra-perf']
     gravity_shader_test = executable('gravity-' + t, 'tests/' + t + '.c',
       include_directories : [inc_include,
                              inc_src, inc_gravity],
@@ -157,6 +157,8 @@ if with_tests
       link_args : {'hk-index-aperture': ['-Wl,--wrap=hk_dispatch_precomp'],
                    'hk-compressed-meta-init': ['-Wl,--wrap=hk_dispatch_precomp',
                                                '-Wl,--wrap=hk_apple9_build_bg_eot'],
+                   'hk-intra-perf': ['-Wl,--wrap=hk_dispatch_precomp',
+                                     '-Wl,--wrap=hk_apple9_build_bg_eot'],
                    'hk-index-memory': ['-Wl,--wrap=agx_va_alloc', '-Wl,--wrap=agx_bo_bind', '-Wl,--wrap=agx_va_free'],
                    'hk-texture-upload-failure': ['-Wl,--wrap=hk_pool_upload']}[t])
     test('gravity-' + t, gravity_shader_test, suite : ['gravity'])

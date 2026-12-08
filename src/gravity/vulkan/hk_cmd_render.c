@@ -1727,8 +1727,22 @@ hk_CmdBeginRendering(VkCommandBuffer commandBuffer,
    if (vk_command_buffer_has_error(&cmd->vk))
       return;
 
+   VkRenderingInfo folded_info;
+   VkRenderingAttachmentInfo folded_color[HK_MAX_RTS];
+   VkRenderingAttachmentInfo folded_depth, folded_stencil;
+   uint16_t meta_init_cancelled_mask = 0;
+
+   if (!cmd->in_meta && unlikely(cmd->pending_clears.size)) {
+      pRenderingInfo = hk_cmd_prepare_rendering_pending_clears(
+         cmd, pRenderingInfo, &folded_info, folded_color, &folded_depth,
+         &folded_stencil, &meta_init_cancelled_mask);
+      if (vk_command_buffer_has_error(&cmd->vk))
+         return;
+   }
+
    if (!cmd->in_meta && unlikely(cmd->pending_meta_inits.size)) {
-      hk_cmd_prepare_rendering_meta_inits(cmd, pRenderingInfo);
+      hk_cmd_prepare_rendering_meta_inits_ex(cmd, pRenderingInfo,
+                                             &meta_init_cancelled_mask);
       if (vk_command_buffer_has_error(&cmd->vk))
          return;
    }
@@ -1820,6 +1834,7 @@ hk_CmdBeginRendering(VkCommandBuffer commandBuffer,
 
    memset(render, 0, sizeof(*render));
    cmd->rendering = true;
+   render->meta_init_cancelled_mask = meta_init_cancelled_mask;
    render->raw_color_mask = raw_mask;
    render->no_store_color_mask = no_store_color_mask;
    render->store_none_color_mask = store_none_color_mask;
@@ -2367,7 +2382,9 @@ hk_CmdEndRendering2KHR(VkCommandBuffer commandBuffer,
 
    perf_debug(cmd, "End rendering");
    const bool suspend = hk_render_suspend_keeps_open(cmd, cs);
-   if (suspend || hk_render_merge_end(cmd, cs)) {
+   const bool defer_empty =
+      !suspend && hk_cmd_can_defer_empty_render(cmd, cs, render);
+   if (!defer_empty && (suspend || hk_render_merge_end(cmd, cs))) {
       if (!suspend && cs) {
          cs->inter_merge_end_ok = true;
          cs->inter_elided_partial_load = render->elided_partial_load;
@@ -2439,6 +2456,8 @@ hk_CmdEndRendering2KHR(VkCommandBuffer commandBuffer,
                !cs->stats.cmds << 8 | !render->color_att_count << 9,
             render->flags);
       }
+      if (cs && !cs->end_reason)
+         cs->end_reason = HK_CS_END_RENDER_PASS;
       hk_cs_end_hint(cmd, HK_CS_END_RENDER_PASS);
       hk_cmd_buffer_end_graphics(cmd);
    }

@@ -235,10 +235,12 @@ hk_CmdSetEvent2(VkCommandBuffer commandBuffer, VkEvent _event,
 
    hk_apple9_end_native_batch(cmd);
 
-   /* Flush deferred metadata initializations before setting a host-visible
-    * event so the host cannot observe VK_EVENT_SET ahead of deferred
-    * libagx_fast_clear(0) work emitted at vkEndCommandBuffer().
+   /* Flush deferred clears and metadata initializations before setting a
+    * host-visible event so the host cannot observe VK_EVENT_SET ahead of
+    * deferred clear work emitted at vkEndCommandBuffer().
     */
+   if (unlikely(cmd->pending_clears.size))
+      hk_cmd_flush_all_pending_clears(cmd, HK_SYNC_COMPUTE);
    if (unlikely(cmd->pending_meta_inits.size))
       hk_cmd_flush_all_meta_inits(cmd, HK_SYNC_COMPUTE);
 
@@ -273,6 +275,13 @@ hk_CmdResetEvent2(VkCommandBuffer commandBuffer, VkEvent _event,
 
    hk_apple9_end_native_batch(cmd);
 
+   /* Flush deferred clears before resetting a host-visible event so the host
+    * cannot observe VK_EVENT_RESET ahead of deferred clear work in stageMask
+    * emitted at vkEndCommandBuffer().
+    */
+   if (unlikely(cmd->pending_clears.size))
+      hk_cmd_flush_all_pending_clears(cmd, HK_SYNC_COMPUTE);
+
    perf_debug(cmd, "Reset event");
    if (hk_sync_stage_mask(stageMask, true)) {
       hk_cs_end_hint(cmd, HK_CS_END_EVENT);
@@ -304,6 +313,11 @@ hk_CmdWaitEvents2(VkCommandBuffer commandBuffer, uint32_t eventCount,
 
    perf_debug(cmd, "Wait events");
    hk_cs_end_hint(cmd, HK_CS_END_EVENT);
+
+   if (!cmd->in_meta && unlikely(cmd->pending_clears.size)) {
+      for (uint32_t e = 0; e < eventCount && cmd->pending_clears.size; ++e)
+         hk_cmd_handle_pending_clear_dependency(cmd, &pDependencyInfos[e]);
+   }
 
    if (!cmd->in_meta && unlikely(cmd->pending_meta_inits.size)) {
       for (uint32_t e = 0; e < eventCount; ++e) {

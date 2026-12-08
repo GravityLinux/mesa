@@ -59,7 +59,8 @@ hk_fini_cmd_buffer_storage(struct hk_cmd_buffer *cmd)
       &cmd->large_bos, &cmd->query_adds,
       &cmd->query_writes, &cmd->occlusion_accum, &cmd->sync_events,
       &cmd->sync_remap, &cmd->sync_first_event, &cmd->empty_barriers,
-      &cmd->pending_meta_inits, &cmd->feedback_raw, &cmd->cdm_narrow_barriers,
+      &cmd->pending_meta_inits, &cmd->pending_clears, &cmd->feedback_raw,
+      &cmd->cdm_narrow_barriers,
    };
    for (unsigned i = 0; i < ARRAY_SIZE(arrays); ++i)
       util_dynarray_fini(arrays[i]);
@@ -117,6 +118,7 @@ hk_free_resettable_cmd_buffer(struct hk_cmd_buffer *cmd, bool release)
    util_dynarray_clear(&cmd->sync_events);
    util_dynarray_clear(&cmd->empty_barriers);
    util_dynarray_clear(&cmd->pending_meta_inits);
+   util_dynarray_clear(&cmd->pending_clears);
    util_dynarray_clear(&cmd->sync_remap);
    util_dynarray_clear(&cmd->sync_first_event);
    util_dynarray_clear(&cmd->feedback_raw);
@@ -217,6 +219,7 @@ hk_create_cmd_buffer(struct vk_command_pool *vk_pool,
    cmd->sync_events = UTIL_DYNARRAY_INIT;
    cmd->empty_barriers = UTIL_DYNARRAY_INIT;
    cmd->pending_meta_inits = UTIL_DYNARRAY_INIT;
+   cmd->pending_clears = UTIL_DYNARRAY_INIT;
    cmd->sync_remap = UTIL_DYNARRAY_INIT;
    cmd->sync_first_event = UTIL_DYNARRAY_INIT;
    cmd->feedback_raw = UTIL_DYNARRAY_INIT;
@@ -254,6 +257,7 @@ hk_reset_cmd_buffer(struct vk_command_buffer *vk_cmd_buffer,
    }
 
    cmd->current_cs.gfx = NULL;
+   cmd->end_hint = HK_CS_END_UNKNOWN;
    cmd->simultaneous_use = false;
    cmd->submit_count = 0;
    cmd->merge_cs = NULL;
@@ -615,6 +619,7 @@ hk_EndCommandBuffer(VkCommandBuffer commandBuffer)
 
 
    hk_cmd_render_merge_flush(cmd);
+   hk_cmd_flush_all_pending_clears(cmd, 0);
    hk_cmd_flush_all_meta_inits(cmd, 0);
    assert(cmd->current_cs.gfx == NULL && cmd->current_cs.pre_gfx == NULL &&
           "must end rendering before ending the command buffer");
@@ -628,6 +633,7 @@ hk_EndCommandBuffer(VkCommandBuffer commandBuffer)
    hk_cmd_buffer_end_compute(cmd);
    hk_cs_end_hint(cmd, HK_CS_END_CMDBUF);
    hk_cmd_buffer_end_compute_internal(cmd, &cmd->current_cs.post_gfx);
+   cmd->end_hint = HK_CS_END_UNKNOWN;
 
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    if (likely(!(dev->dev.debug & AGX_DBG_NOMERGE))) {
@@ -1094,6 +1100,7 @@ hk_cmd_sync_barrier_group(struct hk_cmd_buffer *cmd,
                                 cmd->merge_event, count + 1);
          cmd->merge_event++;
          hk_cmd_propagate_meta_init_barrier(cmd, event.src, event.dst);
+         hk_cmd_propagate_pending_clear_barrier(cmd, event.src, event.dst);
          hk_render_merge_trace("barrier kept", src, dst);
          return;
       }
@@ -1198,6 +1205,7 @@ hk_cmd_sync_barrier_group(struct hk_cmd_buffer *cmd,
                   !(dst & VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT),
    };
    hk_cmd_propagate_meta_init_barrier(cmd, src_stages, dst_stages);
+   hk_cmd_propagate_pending_clear_barrier(cmd, src_stages, dst_stages);
 }
 
 void
@@ -1297,6 +1305,7 @@ hk_defer_empty_barriers(struct hk_cmd_buffer *cmd, const VkDependencyInfo *info)
    if (!cmd->merge_cs || !cmd->merge_empty ||
        cmd->merge_suspended || cmd->merge_feedback || cmd->merge_pre_cs ||
        cmd->in_meta || cmd->sync_fallback || cmd->pending_meta_inits.size ||
+       cmd->pending_clears.size ||
        (info->dependencyFlags & ~VK_DEPENDENCY_BY_REGION_BIT))
       return false;
    /* The clear must not be visible through a distinct, consistently
@@ -1361,6 +1370,9 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
 
    hk_apple9_end_native_batch(cmd);
+
+   if (!cmd->in_meta && unlikely(cmd->pending_clears.size))
+      hk_cmd_handle_pending_clear_dependency(cmd, pDependencyInfo);
 
    /* Transitioning from UNDEFINED may repurpose aliased memory whose
     * compression metadata is no longer uncompressed. Invalidate before any
@@ -2037,6 +2049,9 @@ hk_optimize_empty_vdm(struct hk_cmd_buffer *cmd)
    struct hk_cs *cs = cmd->current_cs.gfx;
    struct hk_rendering_state *render = &cmd->state.gfx.render;
 
+   if (hk_cmd_try_defer_empty_vdm(cmd, cs, render))
+      goto destroy_cs;
+
    /* Empty-render loadOp clears execute in the closing render's own
     * attachment/fragment scope (or the enclosing meta scope), never a later
     * command's cmd->sync_scope that forced a deferred merge_cs flush.
@@ -2131,6 +2146,7 @@ hk_optimize_empty_vdm(struct hk_cmd_buffer *cmd)
       }
    }
 
+destroy_cs:
    /* Remove the VDM control stream from the command buffer, now that it is
     * replaced by equivalent other operations.
     */

@@ -429,6 +429,12 @@ struct hk_rendering_state {
    /* Color attachments resolved directly in EOT via 1x BLOCK_IMAGE_STORE. */
    uint8_t hw_resolve_mask;
    uint8_t hw_resolve_sample0_mask;
+
+   /* Attachments (0..HK_MAX_RTS-1 color, HK_MAX_RTS depth, HK_MAX_RTS+1
+    * stencil) whose pending compressed UNDEFINED metadata init was satisfied
+    * by this pass's full-screen LOAD_OP_CLEAR + STORE_OP_STORE; preserved if
+    * a drawless pass is re-deferred into pending_clears. */
+   uint16_t meta_init_cancelled_mask;
 };
 
 struct hk_index_buffer_state {
@@ -1148,6 +1154,11 @@ struct hk_cmd_buffer {
     * clear overwrites every tile; flushed with libagx_fast_clear(0) before
     * any partial render, transfer, read, or command-buffer end. */
    struct util_dynarray pending_meta_inits;
+   /* Deferred intra-command-buffer image/empty-render clears folded into a
+    * subsequent full-screen LOAD_OP_LOAD render pass's tile LOAD_OP_CLEAR,
+    * cancelled when overwritten/discarded, or flushed via CDM before any
+    * conflicting read, write, partial render, event, timestamp, or CB end. */
+   struct util_dynarray pending_clears;
    /* The image barrier being recorded by vkCmdPipelineBarrier2, if any, and
     * whether it transfers queue-family ownership. */
    struct hk_image *barrier_image;
@@ -1785,9 +1796,64 @@ void hk_cmd_flush_all_meta_inits(struct hk_cmd_buffer *cmd,
                                  unsigned extra_dst_stages);
 void hk_cmd_prepare_rendering_meta_inits(struct hk_cmd_buffer *cmd,
                                          const VkRenderingInfo *info);
+void hk_cmd_prepare_rendering_meta_inits_ex(struct hk_cmd_buffer *cmd,
+                                            const VkRenderingInfo *info,
+                                            uint16_t *cancelled_mask_out);
 void hk_cmd_cancel_meta_init_range(struct hk_cmd_buffer *cmd,
                                    const struct hk_image *image,
                                    const VkImageSubresourceRange *range);
+
+struct hk_pending_clear {
+   struct hk_image *image;
+   VkImageAspectFlagBits aspect;
+   VkFormat format;
+   uint32_t level;
+   uint32_t base_layer;
+   uint32_t layer_count;
+   VkClearValue clear_value;
+   unsigned clear_scope;
+   unsigned dep_stages;
+   unsigned post_dst;
+   unsigned meta_init_src;
+   bool from_empty_vdm;
+   bool allow_read;
+   bool needs_meta_init;
+   bool made_available;
+};
+
+bool hk_cmd_can_defer_empty_render(const struct hk_cmd_buffer *cmd,
+                                   const struct hk_cs *cs,
+                                   const struct hk_rendering_state *render);
+bool hk_cmd_try_defer_empty_vdm(struct hk_cmd_buffer *cmd,
+                                const struct hk_cs *cs,
+                                const struct hk_rendering_state *render);
+void hk_cmd_propagate_pending_clear_barrier(struct hk_cmd_buffer *cmd,
+                                            unsigned src_stages,
+                                            unsigned dst_stages);
+void hk_cmd_handle_pending_clear_dependency(struct hk_cmd_buffer *cmd,
+                                            const VkDependencyInfo *info);
+void hk_cmd_flush_pending_clears_for_image(struct hk_cmd_buffer *cmd,
+                                           const struct hk_image *image,
+                                           unsigned extra_dst_stages);
+void hk_cmd_flush_pending_clears_for_buffer(struct hk_cmd_buffer *cmd,
+                                            const struct hk_buffer *buffer,
+                                            unsigned extra_dst_stages);
+void hk_cmd_flush_pending_clears_readable(struct hk_cmd_buffer *cmd,
+                                          unsigned extra_dst_stages);
+bool hk_cmd_has_pending_clears_for_stages(const struct hk_cmd_buffer *cmd,
+                                          unsigned stage_mask);
+void hk_cmd_flush_pending_clears_for_stages(struct hk_cmd_buffer *cmd,
+                                            unsigned stage_mask,
+                                            unsigned extra_dst_stages);
+void hk_cmd_flush_all_pending_clears(struct hk_cmd_buffer *cmd,
+                                     unsigned extra_dst_stages);
+const VkRenderingInfo *hk_cmd_prepare_rendering_pending_clears(
+   struct hk_cmd_buffer *cmd, const VkRenderingInfo *info,
+   VkRenderingInfo *folded_info,
+   VkRenderingAttachmentInfo folded_color[HK_MAX_RTS],
+   VkRenderingAttachmentInfo *folded_depth,
+   VkRenderingAttachmentInfo *folded_stencil,
+   uint16_t *meta_init_cancelled_mask_out);
 
 bool hk_cond_render_applies(struct hk_cmd_buffer *cmd);
 uint64_t hk_predicate_indirect(struct hk_cmd_buffer *cmd, uint64_t in,

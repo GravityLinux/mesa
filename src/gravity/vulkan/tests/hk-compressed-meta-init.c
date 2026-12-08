@@ -108,6 +108,7 @@ reset_cmd(struct hk_cmd_buffer *cmd)
    util_dynarray_clear(&cmd->sync_first_event);
    util_dynarray_clear(&cmd->empty_barriers);
    util_dynarray_clear(&cmd->pending_meta_inits);
+   util_dynarray_clear(&cmd->pending_clears);
    util_dynarray_clear(&cmd->feedback_raw);
    for (unsigned i = 0; i < HK_CMD_POOL_COUNT; ++i)
       cmd->uploader[i].chunks[0].offset = 0;
@@ -247,6 +248,7 @@ main(void)
    cmd->sync_first_event = UTIL_DYNARRAY_INIT;
    cmd->empty_barriers = UTIL_DYNARRAY_INIT;
    cmd->pending_meta_inits = UTIL_DYNARRAY_INIT;
+   cmd->pending_clears = UTIL_DYNARRAY_INIT;
    cmd->feedback_raw = UTIL_DYNARRAY_INIT;
    uint8_t *ctx_pool = calloc(1, HK_CMD_BO_SIZE);
    if (!ctx_pool)
@@ -539,8 +541,8 @@ main(void)
             img_ds.planes[1].addr + img_ds.planes[1].layout.metadata_offset_B);
    }
 
-   /* 5. Full vkCmdClearColorImage cancels deferred init so only the API clear
-    *    dispatch runs (1 dispatch total, not 2). */
+   /* 5. Full vkCmdClearColorImage absorbs deferred init and defers the API
+    *    clear; flushing emits only the API clear (1 dispatch total, not 2). */
    reset_cmd(cmd);
    emit_img_barrier(cmd, &img_unorm, VK_IMAGE_LAYOUT_UNDEFINED,
                     VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
@@ -558,8 +560,14 @@ main(void)
       hk_CmdClearColorImage(hk_cmd_buffer_to_handle(cmd),
                             hk_image_to_handle(&img_unorm),
                             VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &cv, 1, &rng);
+      CHECK(dispatch_count == 0);
+      CHECK(cmd->pending_meta_inits.size == 0);
+      CHECK(util_dynarray_num_elements(&cmd->pending_clears,
+                                       struct hk_pending_clear) == 1);
+      hk_cmd_flush_all_pending_clears(cmd, 0);
       CHECK(dispatch_count == 1);
       CHECK(cmd->pending_meta_inits.size == 0);
+      CHECK(cmd->pending_clears.size == 0);
    }
 
    /* 6. Non-UNDEFINED barrier flushes pending init ahead of transition, and
@@ -1135,6 +1143,7 @@ main(void)
    util_dynarray_fini(&cmd->sync_first_event);
    util_dynarray_fini(&cmd->empty_barriers);
    util_dynarray_fini(&cmd->pending_meta_inits);
+   util_dynarray_fini(&cmd->pending_clears);
    util_dynarray_fini(&cmd->feedback_raw);
    free(ctx_pool);
    free(pool);
