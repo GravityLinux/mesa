@@ -89,7 +89,12 @@ shared_var_info(const struct glsl_type *type, unsigned *size, unsigned *align)
    uint32_t comp_size =
       glsl_type_is_boolean(type) ? 4 : glsl_get_bit_size(type) / 8;
    unsigned length = glsl_get_vector_elements(type);
-   *size = comp_size * length, *align = comp_size;
+   *size = comp_size * length;
+   /* Align power-of-two vectors (vec2/vec4) to their natural vector width up
+    * to 16 B so explicit I/O preserves 4B/8B/16B vector shared-memory
+    * alignment, while keeping vec3 tightly packed to avoid padding shared
+    * arrays. */
+   *align = length == 3 ? comp_size : MIN2(comp_size * length, 16u);
 }
 
 

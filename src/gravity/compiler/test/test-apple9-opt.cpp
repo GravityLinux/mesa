@@ -1045,3 +1045,37 @@ TEST(Apple9OccupancyPreamble, DagBodySampleHoistCliffAvoids832Floor)
 
    glsl_type_singleton_decref();
 }
+
+TEST_F(Apple9Optimization, FoldHalfSourcesDropsIandMaskBeforeIshl16)
+{
+   /* IAND(x, 0xffff) feeding only ISHL 16 is redundant because bits [31:16]
+    * are shifted out; fold_half_sources must drop the mask. */
+   {
+      auto sr = agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_GET_SR, nullptr, 0, 0xa4);
+      auto mask = imm(0xffffu);
+      auto masked = a9_alu2(&p, AGX_APPLE9_VIR_IAND, sr, mask, 0);
+      auto shifted = agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_ISHL, &masked, 1, 16);
+      a9_test_set_output(&p, shifted);
+      ASSERT_TRUE(opt());
+      const auto *shl = agx_apple9_definition(&p, shifted);
+      ASSERT_NE(shl, nullptr);
+      EXPECT_EQ(shl->srcs[0].value, sr);
+      EXPECT_FALSE(shl->srcs[0].half);
+   }
+
+   /* Keep IAND(x, 0xffff) when a consumer reads full 32-bit bits [31:16]. */
+   {
+      agx_apple9_vir_finish(&p);
+      agx_apple9_vir_init(&p);
+      auto sr0 = agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_GET_SR, nullptr, 0, 0xa4);
+      auto sr1 = agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_GET_SR, nullptr, 0, 0xa5);
+      auto mask = imm(0xffffu);
+      auto masked = a9_alu2(&p, AGX_APPLE9_VIR_IAND, sr0, mask, 0);
+      auto combined = a9_alu2(&p, AGX_APPLE9_VIR_IOR, masked, sr1, 0);
+      a9_test_set_output(&p, combined);
+      ASSERT_TRUE(opt());
+      const auto *ior = agx_apple9_definition(&p, combined);
+      ASSERT_NE(ior, nullptr);
+      EXPECT_EQ(ior->srcs[0].value, masked);
+   }
+}

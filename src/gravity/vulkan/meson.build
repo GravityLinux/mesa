@@ -224,6 +224,12 @@ if with_tests
                            inc_src, inc_gravity],
     dependencies : [gravity_vk_deps], link_with : [libgravity_vk]),
     suite : ['gravity'])
+  test('gravity-hk-coopmat', executable('gravity-hk-coopmat',
+    'tests/hk-coopmat.c',
+    include_directories : [inc_include,
+                           inc_src, inc_gravity],
+    dependencies : [gravity_vk_deps], link_with : [libgravity_vk]),
+    suite : ['gravity'])
   test(
     'gravity_sync_tests',
     executable(

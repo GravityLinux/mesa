@@ -1346,11 +1346,16 @@ fold_half_sources(struct agx_apple9_vir_program *p,
       if (use_head[D->dst.value] == UINT32_MAX)
          continue;
       const bool fp16 = D->op == AGX_APPLE9_VIR_UNPACK_HALF;
+      const bool zext_lo16 = !fp16 && !hi && !sext;
       bool all = true;
       for (uint32_t u = use_head[D->dst.value]; u != UINT32_MAX && all;
            u = nodes[u].next) {
          struct agx_apple9_vir_instr *R = nodes[u].instruction;
          const unsigned slot = nodes[u].source;
+         if (zext_lo16 &&
+             agx_apple9_instr_block(R) == agx_apple9_instr_block(D) &&
+             reader_only_uses_lo16(defs, vcount, constants, R, slot))
+            continue;
          const struct agx_apple9_vir_opcode_info *r_info =
             agx_apple9_vir_opcode_info(R->op);
          bool reader_ok = false;
@@ -1384,11 +1389,15 @@ fold_half_sources(struct agx_apple9_vir_program *p,
          uint32_t next = nodes[cur].next;
          struct agx_apple9_vir_instr *R = nodes[cur].instruction;
          unsigned source = nodes[cur].source;
+         bool native_lo = zext_lo16 &&
+            reader_only_uses_lo16(defs, vcount, constants, R, source);
          struct a9_src *rs = a9_src_ptr(R, source);
          rs->value = x;
-         rs->half = true;
-         if (hi) rs->hi = true;
-         if (sext) rs->sext = true;
+         if (!native_lo) {
+            rs->half = true;
+            if (hi) rs->hi = true;
+            if (sext) rs->sext = true;
+         }
          if (x < vcount) {
             nodes[cur].source = source;
             nodes[cur].next = UINT32_MAX;

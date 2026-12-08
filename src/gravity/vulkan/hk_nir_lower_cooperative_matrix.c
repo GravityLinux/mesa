@@ -23,6 +23,21 @@ struct hk_lower_cmat_ctx {
    struct hash_table *type_mapping;
 };
 
+struct hk_lower_cmat_impl_ctx {
+   struct hk_lower_cmat_ctx *shader;
+   nir_function_impl *impl;
+   nir_def *row;
+   nir_def *col0;
+   nir_def *col0_half;
+   nir_def *col1;
+};
+
+static bool
+cmat_is_packed_16bit(struct glsl_cmat_description desc)
+{
+   return glsl_base_type_bit_size(desc.element_type) == 16;
+}
+
 static const struct glsl_type *
 remap_matrix_type(struct hk_lower_cmat_ctx *ctx, const struct glsl_type *orig)
 {
@@ -34,7 +49,14 @@ remap_matrix_type(struct hk_lower_cmat_ctx *ctx, const struct glsl_type *orig)
    if (glsl_type_is_cmat(orig)) {
       struct glsl_cmat_description desc = *glsl_get_cmat_description(orig);
       assert(desc.rows == HK_APPLE9_CMAT_DIM && desc.cols == HK_APPLE9_CMAT_DIM);
-      new_type = glsl_vector_type(desc.element_type, HK_APPLE9_CMAT_LEN);
+      /* Store 16-bit cooperative matrices (f16/bf16) as a single packed u32
+       * matching Apple9's native 0xCF MMA operand/result layout. This avoids
+       * scalarized (phi_lo, phi_hi) pack/unpack round-trips across loop phis
+       * and halves accumulator register/scratch footprint. */
+      if (cmat_is_packed_16bit(desc))
+         new_type = glsl_uint_type();
+      else
+         new_type = glsl_vector_type(desc.element_type, HK_APPLE9_CMAT_LEN);
    } else if (glsl_type_is_array(orig)) {
       const struct glsl_type *elem = glsl_get_array_element(orig);
       const struct glsl_type *new_elem = remap_matrix_type(ctx, elem);
@@ -90,10 +112,13 @@ cmat_src_desc(nir_src src)
 }
 
 static nir_def *
-load_cmat_src(nir_builder *b, nir_src src)
+load_cmat_raw(nir_builder *b, nir_src src)
 {
    nir_deref_instr *deref = nir_src_as_deref(src);
    struct glsl_cmat_description desc = *glsl_get_cmat_description(deref->type);
+
+   if (cmat_is_packed_16bit(desc))
+      return nir_build_load_deref(b, 1, 32, &deref->def, 0);
 
    return nir_build_load_deref(b, HK_APPLE9_CMAT_LEN,
                                glsl_base_type_bit_size(desc.element_type),
@@ -101,10 +126,29 @@ load_cmat_src(nir_builder *b, nir_src src)
 }
 
 static void
-store_cmat_src(nir_builder *b, nir_src dst, nir_def *val)
+store_cmat_raw(nir_builder *b, nir_src dst, nir_def *val)
 {
    nir_store_deref(b, nir_src_as_deref(dst), val,
                    nir_component_mask(val->num_components));
+}
+
+static nir_def *
+load_cmat_vec(nir_builder *b, nir_src src)
+{
+   struct glsl_cmat_description desc = cmat_src_desc(src);
+   nir_def *raw = load_cmat_raw(b, src);
+   if (cmat_is_packed_16bit(desc))
+      return nir_unpack_bits(b, raw, 16);
+   return raw;
+}
+
+static void
+store_cmat_vec(nir_builder *b, nir_src dst, nir_def *vec)
+{
+   struct glsl_cmat_description desc = cmat_src_desc(dst);
+   if (cmat_is_packed_16bit(desc))
+      vec = nir_pack_bits(b, vec, 32);
+   store_cmat_raw(b, dst, vec);
 }
 
 static nir_def *
@@ -146,8 +190,28 @@ glsl_to_apple9_mma_type(enum glsl_base_type type)
    }
 }
 
+static void
+ensure_lane_coords(struct hk_lower_cmat_impl_ctx *ictx)
+{
+   if (ictx->row)
+      return;
+
+   /* SubgroupLocalInvocationId is invariant across the entire function;
+    * compute lane -> (row, col0) once at entry so inner loops do not repeat
+    * coordinate bitops on every cmat_load / cmat_store. */
+   nir_builder b = nir_builder_at(nir_before_impl(ictx->impl));
+   nir_def *lane = nir_load_subgroup_invocation(&b);
+   ictx->row = nir_ior(&b, nir_ushr_imm(&b, nir_iand_imm(&b, lane, 16), 2),
+                           nir_iand_imm(&b, nir_ushr_imm(&b, lane, 1), 3));
+   ictx->col0_half = nir_ior(&b, nir_ushr_imm(&b, nir_iand_imm(&b, lane, 8), 2),
+                                 nir_iand_imm(&b, lane, 1));
+   ictx->col0 = nir_ishl_imm(&b, ictx->col0_half, 1);
+   ictx->col1 = nir_ior_imm(&b, ictx->col0, 1);
+}
+
 static bool
-lower_cmat_load_store(nir_builder *b, nir_intrinsic_instr *intr)
+lower_cmat_load_store(nir_builder *b, nir_intrinsic_instr *intr,
+                      struct hk_lower_cmat_impl_ctx *ictx)
 {
    const bool is_load = intr->intrinsic == nir_intrinsic_cmat_load;
    const struct glsl_cmat_description desc = cmat_src_desc(intr->src[!is_load]);
@@ -164,45 +228,66 @@ lower_cmat_load_store(nir_builder *b, nir_intrinsic_instr *intr)
    const unsigned idx_bits = deref->def.bit_size;
    const struct glsl_type *elem_type = glsl_scalar_type(desc.element_type);
 
+   ensure_lane_coords(ictx);
+   nir_def *row = ictx->row;
+   nir_def *col0 = ictx->col0;
+   nir_def *col0_half = ictx->col0_half;
+   nir_def *col1 = ictx->col1;
+
    nir_deref_instr *base_deref =
       nir_build_deref_cast(b, &deref->def, deref->modes, deref->type,
                            ptr_stride);
    nir_def *stride = nir_u2uN(b, intr->src[2].ssa, idx_bits);
 
-   nir_def *lane = nir_load_subgroup_invocation(b);
-   nir_def *row = nir_ior(b, nir_ushr_imm(b, nir_iand_imm(b, lane, 16), 2),
-                             nir_iand_imm(b, nir_ushr_imm(b, lane, 1), 3));
-   nir_def *col0 = nir_ior(b, nir_ushr_imm(b, nir_iand_imm(b, lane, 8), 1),
-                              nir_ishl_imm(b, nir_iand_imm(b, lane, 1), 1));
+   if (row_major) {
+      nir_def *row_off = nir_imul(b, nir_u2uN(b, row, idx_bits), stride);
+      nir_deref_instr *row_deref =
+         nir_build_deref_ptr_as_array(b, base_deref, row_off);
+
+      /* Each lane owns two horizontally adjacent elements at even col0
+       * (0, 2, 4, 6), forming one contiguous pair at col0_half = col0 >> 1.
+       * Casting without forcing cast.align_mul preserves the true pointer/row
+       * alignment: 4B-aligned 16-bit pairs lower to a single 32-bit load/store
+       * (and 8B-aligned 32-bit pairs to a single 64-bit load/store), while
+       * nir_lower_mem_access_bit_sizes safely splits any less-aligned access. */
+      const struct glsl_type *pair_type =
+         cmat_is_packed_16bit(desc)
+            ? glsl_uint_type()
+            : glsl_vector_type(desc.element_type, HK_APPLE9_CMAT_LEN);
+      unsigned pair_stride = elem_size_B * HK_APPLE9_CMAT_LEN;
+      nir_deref_instr *pair_row =
+         nir_build_deref_cast(b, &row_deref->def, deref->modes, pair_type,
+                              pair_stride);
+      nir_deref_instr *e =
+         nir_build_deref_ptr_as_array(b, pair_row,
+                                      nir_u2uN(b, col0_half, idx_bits));
+      if (is_load) {
+         nir_def *val = nir_load_deref_with_access(b, e, access);
+         store_cmat_raw(b, intr->src[0], val);
+      } else {
+         nir_def *val = load_cmat_raw(b, intr->src[1]);
+         nir_store_deref_with_access(b, e, val,
+                                     nir_component_mask(val->num_components),
+                                     access);
+      }
+      nir_instr_remove(&intr->instr);
+      return true;
+   }
 
    nir_def *elems[HK_APPLE9_CMAT_LEN];
    if (!is_load) {
-      nir_def *src = load_cmat_src(b, intr->src[!is_load]);
+      nir_def *src = load_cmat_vec(b, intr->src[!is_load]);
       for (unsigned p = 0; p < HK_APPLE9_CMAT_LEN; ++p)
          elems[p] = nir_channel(b, src, p);
    }
 
-   nir_deref_instr *row_deref = NULL;
-   if (row_major) {
-      nir_def *row_off = nir_imul(b, nir_u2uN(b, row, idx_bits), stride);
-      row_deref = nir_build_deref_ptr_as_array(b, base_deref, row_off);
-      row_deref = nir_build_deref_cast(b, &row_deref->def, deref->modes,
-                                       elem_type, elem_size_B);
-   }
-
    for (unsigned p = 0; p < HK_APPLE9_CMAT_LEN; ++p) {
-      nir_def *col = p ? nir_iadd_imm(b, col0, 1) : col0;
-      nir_deref_instr *e;
-      if (row_major) {
-         e = nir_build_deref_ptr_as_array(b, row_deref,
-                                          nir_u2uN(b, col, idx_bits));
-      } else {
-         nir_def *col_off = nir_imul(b, nir_u2uN(b, col, idx_bits), stride);
-         e = nir_build_deref_ptr_as_array(b, base_deref, col_off);
-         e = nir_build_deref_cast(b, &e->def, deref->modes, elem_type,
-                                  elem_size_B);
-         e = nir_build_deref_ptr_as_array(b, e, nir_u2uN(b, row, idx_bits));
-      }
+      nir_def *col = p ? col1 : col0;
+      nir_def *col_off = nir_imul(b, nir_u2uN(b, col, idx_bits), stride);
+      nir_deref_instr *e = nir_build_deref_ptr_as_array(b, base_deref, col_off);
+      e = nir_build_deref_cast(b, &e->def, deref->modes, elem_type,
+                               elem_size_B);
+      e = nir_build_deref_ptr_as_array(b, e, nir_u2uN(b, row, idx_bits));
 
       if (is_load)
          elems[p] = nir_load_deref_with_access(b, e, access);
@@ -211,19 +296,20 @@ lower_cmat_load_store(nir_builder *b, nir_intrinsic_instr *intr)
    }
 
    if (is_load)
-      store_cmat_src(b, intr->src[0], nir_vec(b, elems, HK_APPLE9_CMAT_LEN));
+      store_cmat_vec(b, intr->src[0], nir_vec(b, elems, HK_APPLE9_CMAT_LEN));
 
    nir_instr_remove(&intr->instr);
    return true;
 }
 
 static bool
-lower_cmat_instr(nir_builder *b, nir_instr *instr, struct hk_lower_cmat_ctx *ctx)
+lower_cmat_instr(nir_builder *b, nir_instr *instr,
+                 struct hk_lower_cmat_impl_ctx *ictx)
 {
    /* Processed in reverse so cmat intrinsics still see original cmat derefs. */
    if (instr->type == nir_instr_type_deref) {
       nir_deref_instr *deref = nir_instr_as_deref(instr);
-      return remap_type_in_place(ctx, &deref->type);
+      return remap_type_in_place(ictx->shader, &deref->type);
    }
 
    if (instr->type != nir_instr_type_intrinsic)
@@ -235,7 +321,7 @@ lower_cmat_instr(nir_builder *b, nir_instr *instr, struct hk_lower_cmat_ctx *ctx
    switch (intr->intrinsic) {
    case nir_intrinsic_cmat_construct: {
       nir_def *r = nir_replicate(b, intr->src[1].ssa, HK_APPLE9_CMAT_LEN);
-      store_cmat_src(b, intr->src[0], r);
+      store_cmat_vec(b, intr->src[0], r);
       nir_instr_remove(instr);
       return true;
    }
@@ -246,17 +332,17 @@ lower_cmat_instr(nir_builder *b, nir_instr *instr, struct hk_lower_cmat_ctx *ctx
    }
 
    case nir_intrinsic_cmat_extract: {
-      nir_def *mat = load_cmat_src(b, intr->src[0]);
+      nir_def *mat = load_cmat_vec(b, intr->src[0]);
       nir_def *elem = nir_vector_extract(b, mat, intr->src[1].ssa);
       nir_def_replace(&intr->def, elem);
       return true;
    }
 
    case nir_intrinsic_cmat_insert: {
-      nir_def *mat = load_cmat_src(b, intr->src[2]);
+      nir_def *mat = load_cmat_vec(b, intr->src[2]);
       nir_def *r =
          nir_vector_insert(b, mat, intr->src[1].ssa, intr->src[3].ssa);
-      store_cmat_src(b, intr->src[0], r);
+      store_cmat_vec(b, intr->src[0], r);
       nir_instr_remove(instr);
       return true;
    }
@@ -269,7 +355,7 @@ lower_cmat_instr(nir_builder *b, nir_instr *instr, struct hk_lower_cmat_ctx *ctx
 
    case nir_intrinsic_cmat_load:
    case nir_intrinsic_cmat_store:
-      return lower_cmat_load_store(b, intr);
+      return lower_cmat_load_store(b, intr, ictx);
 
    case nir_intrinsic_cmat_muladd: {
       struct glsl_cmat_description dst_desc = cmat_src_desc(intr->src[0]);
@@ -287,28 +373,21 @@ lower_cmat_instr(nir_builder *b, nir_instr *instr, struct hk_lower_cmat_ctx *ctx
             ? AGX_APPLE9_MMA_F32
             : glsl_to_apple9_mma_type(dst_desc.element_type);
 
-      nir_def *a = load_cmat_src(b, intr->src[1]);
-      nir_def *b_mat = load_cmat_src(b, intr->src[2]);
-      nir_def *c = load_cmat_src(b, intr->src[3]);
-
-      if (a->bit_size == 16)
-         a = nir_pack_bits(b, a, 32);
-      if (b_mat->bit_size == 16)
-         b_mat = nir_pack_bits(b, b_mat, 32);
-      if (c->bit_size == 16)
-         c = nir_pack_bits(b, c, 32);
+      /* Raw storage is already packed u32 for 16-bit types and vec2<f32> for
+       * FP32, matching cmat_muladd_agx directly with zero bit-packing. */
+      nir_def *a = load_cmat_raw(b, intr->src[1]);
+      nir_def *b_mat = load_cmat_raw(b, intr->src[2]);
+      nir_def *c = load_cmat_raw(b, intr->src[3]);
 
       unsigned dst_comps = agx_apple9_mma_type_gprs(ty_dst);
       uint32_t flags = agx_apple9_mma_flags(ty_a, ty_b, ty_c, ty_dst, true);
       nir_def *d =
          nir_cmat_muladd_agx(b, dst_comps, a, b_mat, c, .flags = flags);
 
-      if (dst_desc.element_type == GLSL_TYPE_FLOAT16)
-         d = nir_unpack_bits(b, d, 16);
-      else if (dst_desc.element_type == GLSL_TYPE_BFLOAT16)
-         d = nir_f2bf(b, d);
+      if (dst_desc.element_type == GLSL_TYPE_BFLOAT16)
+         d = nir_pack_bits(b, nir_f2bf(b, d), 32);
 
-      store_cmat_src(b, intr->src[0], d);
+      store_cmat_raw(b, intr->src[0], d);
       nir_instr_remove(instr);
       return true;
    }
@@ -318,7 +397,7 @@ lower_cmat_instr(nir_builder *b, nir_instr *instr, struct hk_lower_cmat_ctx *ctx
    case nir_intrinsic_cmat_scalar_op: {
       struct glsl_cmat_description desc = cmat_src_desc(intr->src[0]);
       bool is_bf16 = desc.element_type == GLSL_TYPE_BFLOAT16;
-      nir_def *a = load_cmat_src(b, intr->src[1]);
+      nir_def *a = load_cmat_vec(b, intr->src[1]);
       b->fp_math_ctrl = nir_intrinsic_fp_math_ctrl(intr);
 
       if (is_bf16)
@@ -329,7 +408,7 @@ lower_cmat_instr(nir_builder *b, nir_instr *instr, struct hk_lower_cmat_ctx *ctx
          r = nir_build_alu1(b, nir_intrinsic_alu_op(intr), a);
       } else {
          nir_def *y = intr->intrinsic == nir_intrinsic_cmat_binary_op
-                         ? load_cmat_src(b, intr->src[2])
+                         ? load_cmat_vec(b, intr->src[2])
                          : intr->src[2].ssa;
          if (is_bf16)
             y = nir_bf2f(b, y);
@@ -340,13 +419,13 @@ lower_cmat_instr(nir_builder *b, nir_instr *instr, struct hk_lower_cmat_ctx *ctx
          r = nir_f2bf(b, r);
 
       b->fp_math_ctrl = nir_fp_fast_math;
-      store_cmat_src(b, intr->src[0], r);
+      store_cmat_vec(b, intr->src[0], r);
       nir_instr_remove(instr);
       return true;
    }
 
    case nir_intrinsic_cmat_bitcast: {
-      store_cmat_src(b, intr->src[0], load_cmat_src(b, intr->src[1]));
+      store_cmat_raw(b, intr->src[0], load_cmat_raw(b, intr->src[1]));
       nir_instr_remove(instr);
       return true;
    }
@@ -354,16 +433,18 @@ lower_cmat_instr(nir_builder *b, nir_instr *instr, struct hk_lower_cmat_ctx *ctx
    case nir_intrinsic_cmat_convert: {
       struct glsl_cmat_description dst = cmat_src_desc(intr->src[0]);
       struct glsl_cmat_description src = cmat_src_desc(intr->src[1]);
-      nir_def *ret = load_cmat_src(b, intr->src[1]);
 
-      if (dst.element_type != src.element_type) {
+      if (dst.element_type == src.element_type) {
+         store_cmat_raw(b, intr->src[0], load_cmat_raw(b, intr->src[1]));
+      } else {
+         nir_def *ret = load_cmat_vec(b, intr->src[1]);
          b->fp_math_ctrl = nir_intrinsic_fp_math_ctrl(intr);
          ret = convert_cmat_base_type(b, ret, src.element_type,
                                       dst.element_type);
          b->fp_math_ctrl = nir_fp_fast_math;
+         store_cmat_vec(b, intr->src[0], ret);
       }
 
-      store_cmat_src(b, intr->src[0], ret);
       nir_instr_remove(instr);
       return true;
    }
@@ -383,10 +464,15 @@ lower_cmat_impl(nir_function_impl *impl, struct hk_lower_cmat_ctx *ctx)
          progress = true;
    }
 
+   struct hk_lower_cmat_impl_ctx ictx = {
+      .shader = ctx,
+      .impl = impl,
+   };
+
    nir_builder b = nir_builder_create(impl);
    nir_foreach_block_reverse_safe(block, impl) {
       nir_foreach_instr_reverse_safe(instr, block) {
-         if (lower_cmat_instr(&b, instr, ctx))
+         if (lower_cmat_instr(&b, instr, &ictx))
             progress = true;
       }
    }
