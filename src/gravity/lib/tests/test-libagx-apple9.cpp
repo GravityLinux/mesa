@@ -19,6 +19,7 @@ extern "C" {
 unsigned test_libagx_num_programs(void);
 bool test_libagx_expected_to_fail(unsigned program);
 unsigned test_libagx_fast_clear_4x(void);
+unsigned test_libagx_decompress(void);
 }
 
 class LibagxApple9 : public testing::TestWithParam<unsigned> {
@@ -93,6 +94,76 @@ TEST_F(LibagxBlob, RejectsTrailingFunctionData)
                                            NULL),
                 "invalid kernel function stream; rebuild gravity_clc");
    blob_finish(&serialized);
+   ralloc_free(nir);
+}
+
+TEST_F(LibagxBlob, DecompressDrainsImageWritesBeforeMetadataStore)
+{
+   nir_shader *nir = agx_apple9_libagx_nir(test_libagx_decompress(), NULL);
+   ASSERT_NE(nir, nullptr);
+
+   /* Verify NIR ordering: image_store_apple9_agx -> fence_image_write_apple9_agx
+    * -> workgroup barrier -> metadata store_global. */
+   bool saw_img_store = false;
+   bool saw_fence_after_store = false;
+   bool saw_barrier_after_fence = false;
+   bool saw_meta_store_after_barrier = false;
+   nir_foreach_block(block, nir_shader_get_entrypoint(nir)) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic == nir_intrinsic_image_store_apple9_agx) {
+            saw_img_store = true;
+         } else if (intr->intrinsic ==
+                    nir_intrinsic_fence_image_write_apple9_agx) {
+            if (saw_img_store)
+               saw_fence_after_store = true;
+         } else if (intr->intrinsic == nir_intrinsic_barrier) {
+            if (saw_fence_after_store &&
+                nir_intrinsic_execution_scope(intr) == SCOPE_WORKGROUP)
+               saw_barrier_after_fence = true;
+         } else if (intr->intrinsic == nir_intrinsic_store_global) {
+            if (saw_barrier_after_fence)
+               saw_meta_store_after_barrier = true;
+         }
+      }
+   }
+   EXPECT_TRUE(saw_img_store);
+   EXPECT_TRUE(saw_fence_after_store);
+   EXPECT_TRUE(saw_barrier_after_fence);
+   EXPECT_TRUE(saw_meta_store_after_barrier);
+
+   /* Verify compiled Apple9 machine code emits FENCE_IMAGE_WRITE (0x50 0x06)
+    * with a non-zero scoreboard wait_mask followed by WORKGROUP_BARRIER_NONE
+    * (0x41 0x09). */
+   struct agx_shader_part part = {};
+   struct agx_apple9_compute_profile profile = {};
+   const char *reason = NULL;
+   ASSERT_TRUE(agx_compile_apple9_tiny(nir, &part, &profile, &reason))
+      << (reason ? reason : "unknown reason");
+
+   const uint8_t *code = static_cast<const uint8_t *>(part.binary);
+   int fence_pos = -1;
+   uint8_t fence_wait_mask = 0;
+   int wgbar_pos = -1;
+   for (unsigned off = 0; off + 6 <= part.info.binary_size; off += 2) {
+      if (code[off] == 0x07 && (code[off + 1] & 0x0fu) == 0x04 &&
+          (code[off + 2] & 0xfcu) == 0x54 && code[off + 5] == 0x00) {
+         if (code[off + 3] == 0x50 && code[off + 4] == 0x06) {
+            fence_pos = static_cast<int>(off);
+            fence_wait_mask = ((code[off + 1] >> 4) & 0x0fu) |
+                              ((code[off + 2] & 0x03u) << 4);
+         } else if (code[off + 3] == 0x41 && code[off + 4] == 0x09) {
+            wgbar_pos = static_cast<int>(off);
+         }
+      }
+   }
+   EXPECT_GE(fence_pos, 0);
+   EXPECT_NE(fence_wait_mask, 0u);
+   EXPECT_GT(wgbar_pos, fence_pos);
+
+   free(part.binary);
    ralloc_free(nir);
 }
 

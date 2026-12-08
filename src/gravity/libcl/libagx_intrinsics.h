@@ -28,6 +28,8 @@ void nir_image_store_apple9_agx(uint index, int3 coord, uint4 data,
                                 uint access, uint src_type, uint image_dim,
                                 uint image_array);
 
+void nir_fence_image_write_apple9_agx(void);
+
 uint32_t libagx_twiddle_coordinates(ushort2 coord, uint16_t tile_w_px,
                                     uint16_t tile_h_px,
                                     uint32_t aligned_width_px);

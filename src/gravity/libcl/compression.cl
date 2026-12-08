@@ -83,6 +83,12 @@ libagx_decompress(global uint64_t *metadata, uint64_t tile_uncompressed,
       }
    }
 
+   /* Drain all uncompressed PBE image writes to memory and synchronize all 32
+    * lanes before lane 0 updates the compression metadata to uncompressed.
+    */
+   nir_fence_image_write_apple9_agx();
+   work_group_barrier(0, memory_scope_work_group);
+
    if (cl_local_id.x == 0) {
       metadata[index_tl] = tile_uncompressed;
    }
