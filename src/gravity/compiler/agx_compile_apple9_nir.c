@@ -906,7 +906,14 @@ apple9_mem_vectorize_cb(unsigned align_mul, unsigned align_offset,
    if (low->intrinsic == nir_intrinsic_load_shared ||
        low->intrinsic == nir_intrinsic_store_shared) {
       unsigned align = nir_combined_align(align_mul, align_offset);
-      if (bit_size == 16) {
+      if (num_components == 1) {
+         /* Allow deduplicating overlapping/identical scalar shared accesses
+          * and widening naturally aligned adjacent narrow loads into a native
+          * 16/32-bit scalar access. */
+         if ((bit_size != 8 && bit_size != 16 && bit_size != 32) ||
+             align < bit_size / 8)
+            return false;
+      } else if (bit_size == 16) {
          if ((num_components != 2 && num_components != 4) ||
              align < num_components * 2)
             return false;
@@ -920,10 +927,16 @@ apple9_mem_vectorize_cb(unsigned align_mul, unsigned align_offset,
    } else if (low->intrinsic == nir_intrinsic_load_scratch ||
               low->intrinsic == nir_intrinsic_store_scratch) {
       unsigned align = nir_combined_align(align_mul, align_offset);
-      unsigned req_align = num_components == 3 ? 4 : num_components * 4;
-      if (bit_size != 32 || num_components < 2 || num_components > 4 ||
-          align < req_align)
-         return false;
+      if (num_components == 1) {
+         if ((bit_size != 8 && bit_size != 16 && bit_size != 32) ||
+             align < bit_size / 8)
+            return false;
+      } else {
+         unsigned req_align = num_components == 3 ? 4 : num_components * 4;
+         if (bit_size != 32 || num_components < 2 || num_components > 4 ||
+             align < req_align)
+            return false;
+      }
    }
    return agx_mem_vectorize_cb(align_mul, align_offset, bit_size,
                                num_components, hole_size, low, high, data);
@@ -955,7 +968,11 @@ apple9_prepare_dag(nir_shader *nir, bool already_cleaned)
                nir_var_shader_temp,
       .callback = apple9_mem_vectorize_cb,
    };
-   nir_opt_load_store_vectorize(nir, &vector_options);
+   if (nir_opt_load_store_vectorize(nir, &vector_options)) {
+      nir_opt_copy_prop(nir);
+      nir_opt_cse(nir);
+      nir_opt_dce(nir);
+   }
    /* Shrink unused components of vectorized/frontend loads before legalizing
     * alignments once, avoiding a second full legalization pass during preamble
     * preparation. Volatile loads stay pinned at their full width. */

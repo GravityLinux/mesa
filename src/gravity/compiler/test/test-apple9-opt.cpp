@@ -1079,3 +1079,196 @@ TEST_F(Apple9Optimization, FoldHalfSourcesDropsIandMaskBeforeIshl16)
       EXPECT_EQ(ior->srcs[0].value, masked);
    }
 }
+
+static unsigned
+count_nir_intrinsics(const nir_shader *nir, nir_intrinsic_op op,
+                     unsigned bit_size_filter = 0)
+{
+   unsigned n = 0;
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic != op)
+               continue;
+            if (bit_size_filter && intr->def.bit_size != bit_size_filter)
+               continue;
+            n++;
+         }
+      }
+   }
+   return n;
+}
+
+TEST(Apple9SharedDedup, ScalarSharedLoadsDeduplicateAcrossCmatMuladd)
+{
+   glsl_type_singleton_init_or_ref();
+
+   /* 1. Four cmat_muladd_agx instructions reuse the same two scalar 16-bit
+    *    shared loads (matching column-major B reuse) and one scalar 32-bit
+    *    shared load. apple9_prepare_dag must deduplicate the identical scalar
+    *    loads (8 -> 2 16-bit, 4 -> 1 32-bit) and CSE the redundant packing. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &apple9_nir_options, "shared_dedup_cmat");
+      b.shader->info.workgroup_size[0] = 32;
+      b.shader->info.workgroup_size[1] = 1;
+      b.shader->info.workgroup_size[2] = 1;
+      b.shader->info.shared_size = 512;
+      b.shader->info.cs.has_cooperative_matrix = true;
+
+      nir_def *lane = nir_load_subgroup_invocation(&b);
+      nir_def *off_lo = nir_imul_imm(&b, lane, 2);
+      nir_def *off_hi = nir_iadd_imm(&b, off_lo, 64);
+      nir_def *off_a_shared = nir_imul_imm(&b, lane, 4);
+
+      nir_def *acc = nir_imm_int(&b, 0);
+      uint32_t mma_flags = agx_apple9_mma_flags(AGX_APPLE9_MMA_F16,
+                                                AGX_APPLE9_MMA_F16,
+                                                AGX_APPLE9_MMA_F16,
+                                                AGX_APPLE9_MMA_F16, true);
+      for (unsigned m = 0; m < 4; ++m) {
+         nir_def *a = nir_load_shared(&b, 1, 32, off_a_shared, .base = 256,
+                                      .align_mul = 4);
+         nir_def *b0 = nir_load_shared(&b, 1, 16, off_lo, .base = 0,
+                                       .align_mul = 2);
+         nir_def *b1 = nir_load_shared(&b, 1, 16, off_hi, .base = 0,
+                                       .align_mul = 2);
+         nir_def *b_packed = nir_pack_32_2x16_split(&b, b0, b1);
+         acc = nir_cmat_muladd_agx(&b, 1, a, b_packed, acc, .flags = mma_flags);
+      }
+      nir_store_ssbo(&b, acc, nir_imm_int(&b, 0), nir_ishl_imm(&b, lane, 2),
+                     .align_mul = 4);
+
+      agx_shader_part part = {};
+      agx_apple9_compute_profile profile = {};
+      const char *reason = nullptr;
+      ASSERT_TRUE(agx_compile_apple9_tiny(b.shader, &part, &profile, &reason))
+         << (reason ?: "");
+      EXPECT_EQ(count_nir_intrinsics(b.shader, nir_intrinsic_cmat_muladd_agx), 4u);
+      EXPECT_EQ(count_nir_intrinsics(b.shader, nir_intrinsic_load_shared, 16), 2u);
+      EXPECT_EQ(count_nir_intrinsics(b.shader, nir_intrinsic_load_shared, 32), 1u);
+      free(part.binary);
+      ralloc_free(b.shader);
+   }
+
+   /* 2. Memory safety: aliasing store_shared, workgroup barrier, and volatile
+    *    access must each prevent deduplication of identical scalar loads. */
+   for (unsigned guard = 0; guard < 3; ++guard) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &apple9_nir_options,
+         guard == 0 ? "shared_guard_store" :
+         guard == 1 ? "shared_guard_barrier" : "shared_guard_volatile");
+      b.shader->info.workgroup_size[0] = 32;
+      b.shader->info.workgroup_size[1] = 1;
+      b.shader->info.workgroup_size[2] = 1;
+      b.shader->info.shared_size = 256;
+
+      nir_def *lane = nir_load_subgroup_invocation(&b);
+      nir_def *off = nir_imul_imm(&b, lane, 2);
+      gl_access_qualifier acc =
+         guard == 2 ? ACCESS_VOLATILE : (gl_access_qualifier)0;
+      nir_def *v0 = nir_load_shared(&b, 1, 16, off, .base = 0,
+                                    .access = acc, .align_mul = 2);
+      if (guard == 0) {
+         nir_def *dyn_off = nir_iand_imm(&b, nir_ixor(&b, lane, nir_imm_int(&b, 1)), 31);
+         nir_store_shared(&b, v0, nir_imul_imm(&b, dyn_off, 2), .base = 0,
+                          .align_mul = 2);
+      } else if (guard == 1) {
+         nir_barrier(&b, .execution_scope = SCOPE_WORKGROUP,
+                     .memory_scope = SCOPE_WORKGROUP,
+                     .memory_semantics = NIR_MEMORY_ACQ_REL,
+                     .memory_modes = nir_var_mem_shared);
+      }
+      nir_def *v1 = nir_load_shared(&b, 1, 16, off, .base = 0,
+                                    .access = acc, .align_mul = 2);
+      nir_def *sum = nir_iadd(&b, nir_u2u32(&b, v0), nir_u2u32(&b, v1));
+      nir_store_ssbo(&b, sum, nir_imm_int(&b, 0), nir_ishl_imm(&b, lane, 2),
+                     .align_mul = 4);
+
+      agx_shader_part part = {};
+      agx_apple9_compute_profile profile = {};
+      const char *reason = nullptr;
+      ASSERT_TRUE(agx_compile_apple9_tiny(b.shader, &part, &profile, &reason))
+         << "guard=" << guard << ": " << (reason ?: "");
+      EXPECT_EQ(count_nir_intrinsics(b.shader, nir_intrinsic_load_shared, 16), 2u)
+         << "guard=" << guard;
+      free(part.binary);
+      ralloc_free(b.shader);
+   }
+
+   /* 3. Subgroup safety: cmat_muladd_agx must NOT carry CAN_REORDER and must
+    *    never be hoisted, sunk, or collapsed across divergent control flow. */
+   {
+      EXPECT_EQ(nir_intrinsic_infos[nir_intrinsic_cmat_muladd_agx].flags &
+                   NIR_INTRINSIC_CAN_REORDER,
+                0u);
+
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &apple9_nir_options, "cmat_divergent_cf");
+      b.shader->info.workgroup_size[0] = 32;
+      b.shader->info.workgroup_size[1] = 1;
+      b.shader->info.workgroup_size[2] = 1;
+      b.shader->info.shared_size = 256;
+      b.shader->info.cs.has_cooperative_matrix = true;
+
+      nir_def *lane = nir_load_subgroup_invocation(&b);
+      nir_def *off = nir_imul_imm(&b, lane, 4);
+      nir_def *a = nir_load_shared(&b, 1, 32, off, .base = 0, .align_mul = 4);
+      nir_def *b_mat = nir_load_shared(&b, 1, 32, off, .base = 128, .align_mul = 4);
+      nir_def *c = nir_imm_int(&b, 0);
+      uint32_t mma_flags = agx_apple9_mma_flags(AGX_APPLE9_MMA_F16,
+                                                AGX_APPLE9_MMA_F16,
+                                                AGX_APPLE9_MMA_F16,
+                                                AGX_APPLE9_MMA_F16, true);
+      nir_def *res_then = nullptr;
+      nir_def *res_else = nullptr;
+      nir_push_if(&b, nir_ult_imm(&b, lane, 16));
+      {
+         res_then = nir_cmat_muladd_agx(&b, 1, a, b_mat, c, .flags = mma_flags);
+      }
+      nir_push_else(&b, nullptr);
+      {
+         res_else = nir_cmat_muladd_agx(&b, 1, a, b_mat, c, .flags = mma_flags);
+      }
+      nir_pop_if(&b, nullptr);
+      nir_def *merged = nir_if_phi(&b, res_then, res_else);
+      nir_store_ssbo(&b, merged, nir_imm_int(&b, 0), off, .align_mul = 4);
+
+      agx_preprocess_nir(b.shader);
+      agx_shader_part part = {};
+      agx_apple9_compute_profile profile = {};
+      const char *reason = nullptr;
+      ASSERT_TRUE(agx_compile_apple9_tiny(b.shader, &part, &profile, &reason))
+         << (reason ?: "");
+      /* Both cmat_muladd_agx must remain inside their separate branches. */
+      EXPECT_EQ(count_nir_intrinsics(b.shader, nir_intrinsic_cmat_muladd_agx), 2u);
+      unsigned cmat_in_if = 0;
+      nir_foreach_function_impl(impl, b.shader) {
+         nir_foreach_block(block, impl) {
+            bool inside_if = false;
+            for (nir_cf_node *cf = block->cf_node.parent; cf; cf = cf->parent) {
+               if (cf->type == nir_cf_node_if) {
+                  inside_if = true;
+                  break;
+               }
+            }
+            if (!inside_if)
+               continue;
+            nir_foreach_instr(instr, block) {
+               if (instr->type == nir_instr_type_intrinsic &&
+                   nir_instr_as_intrinsic(instr)->intrinsic ==
+                      nir_intrinsic_cmat_muladd_agx)
+                  cmat_in_if++;
+            }
+         }
+      }
+      EXPECT_EQ(cmat_in_if, 2u);
+      free(part.binary);
+      ralloc_free(b.shader);
+   }
+
+   glsl_type_singleton_decref();
+}

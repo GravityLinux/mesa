@@ -417,6 +417,88 @@ test_packed_bf16_and_element_ops(void)
    ralloc_free(b.shader);
 }
 
+/* Case 4: Reusing a column-major f16 B tile across 4 row-major A tiles and 4
+ * cmat_muladd ops must deduplicate the 4x redundant B shared loads (8 -> 2)
+ * without reordering cmat_muladd_agx. */
+static void
+test_col_major_b_shared_reload_dedup(void)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &apple9_nir_options, "cs_cmat_b_dedup");
+   b.shader->info.workgroup_size[0] = 32;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[2] = 1;
+   b.shader->info.cs.has_cooperative_matrix = true;
+   nir_function_impl *impl = nir_shader_get_entrypoint(b.shader);
+
+   const struct glsl_cmat_description desc_a = {
+      .rows = 8, .cols = 8, .element_type = GLSL_TYPE_FLOAT16,
+      .use = GLSL_CMAT_USE_A,
+   };
+   const struct glsl_cmat_description desc_b = {
+      .rows = 8, .cols = 8, .element_type = GLSL_TYPE_FLOAT16,
+      .use = GLSL_CMAT_USE_B,
+   };
+   const struct glsl_cmat_description desc_c = {
+      .rows = 8, .cols = 8, .element_type = GLSL_TYPE_FLOAT16,
+      .use = GLSL_CMAT_USE_ACCUMULATOR,
+   };
+   const struct glsl_type *f16v2 = glsl_vector_type(GLSL_TYPE_FLOAT16, 2);
+
+   nir_variable *sh_a = nir_variable_create(
+      b.shader, nir_var_mem_shared, glsl_array_type(f16v2, 256, 0), "sh_a");
+   nir_variable *sh_b = nir_variable_create(
+      b.shader, nir_var_mem_shared, glsl_array_type(f16v2, 64, 0), "sh_b");
+   nir_variable *sh_c = nir_variable_create(
+      b.shader, nir_var_mem_shared, glsl_array_type(f16v2, 256, 0), "sh_c");
+
+   nir_variable *ma =
+      nir_local_variable_create(impl, glsl_cmat_type(&desc_a), "ma");
+   nir_variable *mb =
+      nir_local_variable_create(impl, glsl_cmat_type(&desc_b), "mb");
+   nir_variable *mc[4];
+   for (unsigned m = 0; m < 4; ++m) {
+      mc[m] = nir_local_variable_create(impl, glsl_cmat_type(&desc_c), "mc");
+      nir_cmat_construct(&b, &nir_build_deref_var(&b, mc[m])->def,
+                         nir_imm_float16(&b, 0.0f));
+   }
+
+   for (unsigned m = 0; m < 4; ++m) {
+      nir_deref_instr *pa =
+         nir_build_deref_array_imm(&b, nir_build_deref_var(&b, sh_a), m * 32);
+      nir_deref_instr *pb =
+         nir_build_deref_array_imm(&b, nir_build_deref_var(&b, sh_b), 0);
+      nir_cmat_load(&b, &nir_build_deref_var(&b, ma)->def, &pa->def,
+                    nir_imm_int(&b, 4),
+                    .matrix_layout = GLSL_MATRIX_LAYOUT_ROW_MAJOR);
+      nir_cmat_load(&b, &nir_build_deref_var(&b, mb)->def, &pb->def,
+                    nir_imm_int(&b, 4),
+                    .matrix_layout = GLSL_MATRIX_LAYOUT_COLUMN_MAJOR);
+      nir_cmat_muladd(&b, &nir_build_deref_var(&b, mc[m])->def,
+                      &nir_build_deref_var(&b, ma)->def,
+                      &nir_build_deref_var(&b, mb)->def,
+                      &nir_build_deref_var(&b, mc[m])->def);
+   }
+
+   for (unsigned m = 0; m < 4; ++m) {
+      nir_deref_instr *pc =
+         nir_build_deref_array_imm(&b, nir_build_deref_var(&b, sh_c), m * 32);
+      nir_cmat_store(&b, &pc->def, &nir_build_deref_var(&b, mc[m])->def,
+                     nir_imm_int(&b, 4),
+                     .matrix_layout = GLSL_MATRIX_LAYOUT_ROW_MAJOR);
+   }
+   sink_shared_u32_to_global(&b, sh_c);
+
+   unsigned ld32 = 0, ld16 = 0;
+   lower_and_compile_compute(b.shader, &ld32, &ld16, NULL, NULL, NULL);
+   /* 4 distinct row_major A loads (32-bit) + 1 sink load = 5;
+    * 4 identical col_major B loads (2x16-bit each) deduplicate from 8 -> 2. */
+   CHECK(count_intrinsics(b.shader, nir_intrinsic_cmat_muladd_agx) == 4);
+   CHECK(ld32 == 5 && ld16 == 2);
+
+   ralloc_free(b.shader);
+}
+
 int
 main(void)
 {
@@ -425,6 +507,7 @@ main(void)
    test_f16_packed_loop_aligned_row_major();
    test_f16_unaligned_odd_stride_row_major();
    test_packed_bf16_and_element_ops();
+   test_col_major_b_shared_reload_dedup();
 
    glsl_type_singleton_decref();
    puts("Apple9 cooperative matrix lowering: pass");
