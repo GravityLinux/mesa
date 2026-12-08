@@ -2000,11 +2000,34 @@ hk_optimize_empty_vdm(struct hk_cmd_buffer *cmd)
    /* Empty-render loadOp clears execute in the closing render's own
     * attachment/fragment scope (or the enclosing meta scope), never a later
     * command's cmd->sync_scope that forced a deferred merge_cs flush.
+    *
+    * Replacing a drawless VDM render pass with CDM clears moves attachment
+    * work off the VDM subqueue onto CDM. Back-to-back render passes without an
+    * explicit pipeline barrier still rely on attachment/render-engine FIFO
+    * ordering, so bracket the lowered clears with clear_scope -> clear_scope
+    * sync boundaries (closing current_cs.cs before each boundary) to order
+    * VDM -> CDM clear -> VDM without stalling the following pass's tiling or
+    * breaking adjacent CDM clear merging.
     */
    unsigned saved_scope = cmd->sync_scope;
    VkPipelineStageFlags2 saved_move = cmd->merge_move_stage;
-   cmd->sync_scope = cs->render_sync_scope ?: HK_SYNC_FRAGMENT;
+   const unsigned clear_scope = cs->render_sync_scope ?: HK_SYNC_FRAGMENT;
+   const bool has_clear = hk_render_has_clear(render);
+   cmd->sync_scope = clear_scope;
    cmd->merge_move_stage = 0;
+
+   if (has_clear) {
+      if (cmd->current_cs.cs) {
+         hk_cs_end_hint(cmd, HK_CS_END_BARRIER);
+         hk_cmd_buffer_end_compute(cmd);
+      }
+      struct hk_sync_event pre = {
+         .stream = HK_SYNC_NONE,
+         .src = clear_scope,
+         .dst = clear_scope,
+      };
+      (void)hk_cmd_sync_append_event(cmd, pre);
+   }
 
    for (unsigned i = 0; i < render->color_att_count; ++i) {
       clear_attachment_as_image(cmd, render, &render->color_att[i], ~0);
@@ -2015,6 +2038,19 @@ hk_optimize_empty_vdm(struct hk_cmd_buffer *cmd)
 
    clear_attachment_as_image(cmd, render, &render->stencil_att,
                              VK_IMAGE_ASPECT_STENCIL_BIT);
+
+   if (has_clear) {
+      if (cmd->current_cs.cs) {
+         hk_cs_end_hint(cmd, HK_CS_END_BARRIER);
+         hk_cmd_buffer_end_compute(cmd);
+      }
+      struct hk_sync_event post = {
+         .stream = HK_SYNC_NONE,
+         .src = clear_scope,
+         .dst = clear_scope,
+      };
+      (void)hk_cmd_sync_append_event(cmd, post);
+   }
 
    cmd->merge_move_stage = saved_move;
    cmd->sync_scope = saved_scope;

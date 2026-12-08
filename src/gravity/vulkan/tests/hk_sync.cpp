@@ -644,3 +644,83 @@ TEST_F(Sync, CrossCmdBufHostAvailabilityBarrierWaitsOnPriorRender)
    ASSERT_TRUE(resolve());
    expect(s2_cdm, 0, HK_SYNC_NONE);
 }
+
+TEST_F(Sync, EmptyVdmClearCrossEngineOrderingAndMerge)
+{
+   /* VDM #1 -> lowered empty-VDM CDM clear (no API barrier) -> VDM #2.
+    * Bracketing the CDM clear with FRAGMENT -> FRAGMENT events orders both
+    * VDM #1 -> CDM clear and CDM clear -> VDM #2 without fallback and keeps
+    * VDM #2's tiling stage free to overlap the clear. */
+   unsigned r1 = stream(HK_SYNC_RENDER);
+   unsigned gone = stream(HK_SYNC_RENDER);
+   unsigned clear = stream(HK_SYNC_CDM);
+   unsigned r2 = stream(HK_SYNC_RENDER);
+   streams[gone].index = 0;
+   remap[gone] = HK_SYNC_NONE;
+   streams[clear].before[HK_SYNC_RENDER] = 1;
+   streams[r2].index = 2;
+   streams[r2].before[HK_SYNC_RENDER] = 1;
+   work(r1, HK_SYNC_GRAPHICS);
+   barrier(HK_SYNC_FRAGMENT, HK_SYNC_FRAGMENT);
+   work(clear, HK_SYNC_FRAGMENT);
+   barrier(HK_SYNC_FRAGMENT, HK_SYNC_FRAGMENT);
+   work(r2, HK_SYNC_GRAPHICS);
+   ASSERT_TRUE(resolve());
+   expect(r1, HK_SYNC_NONE, HK_SYNC_NONE);
+   expect(clear, 1, HK_SYNC_NONE);
+   expect(r2, 1, 1);
+   expect_tiling(r2, HK_SYNC_NONE);
+   EXPECT_EQ(streams[r2].wait_tiling.engine[HK_SYNC_CDM], HK_SYNC_NONE);
+
+   /* Consecutive empty-VDM clears that merge into one CDM stream must still
+    * resolve without fallback, avoid self-waits, and order VDM #1 -> merged
+    * clear -> VDM #2 cleanly. */
+   hk_sync_init(&state);
+   streams.clear(), remap.clear(), events.clear(), next[0] = next[1] = 0;
+   unsigned m_r1 = stream(HK_SYNC_RENDER);
+   unsigned m_clear1 = stream(HK_SYNC_CDM);
+   unsigned m_clear2 = stream(HK_SYNC_CDM);
+   unsigned m_r2 = stream(HK_SYNC_RENDER);
+   streams[m_clear2].index = 0;
+   remap[m_clear2] = m_clear1;
+   streams[m_r2].before[HK_SYNC_CDM] = 1;
+   work(m_r1, HK_SYNC_GRAPHICS);
+   barrier(HK_SYNC_FRAGMENT, HK_SYNC_FRAGMENT);
+   work(m_clear1, HK_SYNC_FRAGMENT);
+   barrier(HK_SYNC_FRAGMENT, HK_SYNC_FRAGMENT);
+   barrier(HK_SYNC_FRAGMENT, HK_SYNC_FRAGMENT);
+   work(m_clear2, HK_SYNC_FRAGMENT);
+   barrier(HK_SYNC_FRAGMENT, HK_SYNC_FRAGMENT);
+   work(m_r2, HK_SYNC_GRAPHICS);
+   ASSERT_TRUE(resolve());
+   expect(m_clear1, 1, HK_SYNC_NONE);
+   expect(m_r2, 1, 1);
+   expect_tiling(m_r2, HK_SYNC_NONE);
+   EXPECT_EQ(streams[m_r2].wait_tiling.engine[HK_SYNC_CDM], HK_SYNC_NONE);
+
+   /* Cross-submit: VDM #1 in Submit 1 -> empty-VDM CDM clear in Submit 2 ->
+    * VDM #2 in Submit 3 without API barriers between submits. */
+   hk_sync_init(&state);
+   streams.clear(), remap.clear(), events.clear(), next[0] = next[1] = 0;
+   unsigned s1_r = stream(HK_SYNC_RENDER);
+   work(s1_r, HK_SYNC_GRAPHICS);
+   ASSERT_TRUE(resolve());
+   hk_sync_next_submit_waited(&state, HK_SYNC_NONE, HK_SYNC_NONE, 0);
+
+   streams.clear(), remap.clear(), events.clear(), next[0] = next[1] = 0;
+   unsigned s2_clear = stream(HK_SYNC_CDM);
+   barrier(HK_SYNC_FRAGMENT, HK_SYNC_FRAGMENT);
+   work(s2_clear, HK_SYNC_FRAGMENT);
+   barrier(HK_SYNC_FRAGMENT, HK_SYNC_FRAGMENT);
+   ASSERT_TRUE(resolve());
+   expect(s2_clear, 0, HK_SYNC_NONE);
+   hk_sync_next_submit_waited(&state, HK_SYNC_NONE, 0, 1);
+
+   streams.clear(), remap.clear(), events.clear(), next[0] = next[1] = 0;
+   unsigned s3_r = stream(HK_SYNC_RENDER);
+   work(s3_r, HK_SYNC_GRAPHICS);
+   ASSERT_TRUE(resolve());
+   expect(s3_r, 0, 0);
+   expect_tiling(s3_r, HK_SYNC_NONE);
+   EXPECT_EQ(streams[s3_r].wait_tiling.engine[HK_SYNC_CDM], HK_SYNC_NONE);
+}
