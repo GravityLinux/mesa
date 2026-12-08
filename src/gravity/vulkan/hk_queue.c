@@ -1798,6 +1798,8 @@ queue_submit(struct hk_device *dev, struct hk_queue *queue,
             wait_vdm = 0;
             injected_vdm_wait = true;
          }
+         const uint32_t orig_wait_vdm = wait_vdm;
+         const uint32_t orig_wait_cdm = wait_cdm;
          if (cs->type == HK_CS_VDM && wait_cdm != HK_SYNC_NONE) {
             /* VDM subqueue order means a later render does not need to repeat
              * a CDM wait already satisfied by an earlier render's tiling. */
@@ -1951,7 +1953,13 @@ queue_submit(struct hk_device *dev, struct hk_queue *queue,
             }
             *cmd_slot = cmd;
             nr_cdm++;
-            hk_inter_vdm_merge_reset(&vmerge);
+            /* Keep an open VDM merge chain alive across an independent CDM
+             * stream (e.g. vkCmdClearColorImage / async compute with no
+             * dependency on the open render). If this CDM waits on the open
+             * VDM (orig_wait_vdm >= nr_vdm), close the VDM chain. */
+            if (injected_vdm_wait ||
+                (orig_wait_vdm != HK_SYNC_NONE && orig_wait_vdm >= nr_vdm))
+               hk_inter_vdm_merge_reset(&vmerge);
             cdm_head_cs = cdm_tail_cs = cs;
             merge_cdm_off = (char *)cmd_slot - (char *)payload.data;
          } else {
@@ -2026,7 +2034,11 @@ queue_submit(struct hk_device *dev, struct hk_queue *queue,
                .linear_store = cs->linear_store,
                .att_aliased = cs->inter_att_aliased,
             };
-            cdm_head_cs = cdm_tail_cs = NULL;
+            /* Keep an open CDM merge chain alive across an independent VDM
+             * stream that has no dependency on the open CDM. */
+            if (injected_cdm_wait ||
+                (orig_wait_cdm != HK_SYNC_NONE && orig_wait_cdm >= nr_cdm))
+               cdm_head_cs = cdm_tail_cs = NULL;
          }
       }
       free(streams);

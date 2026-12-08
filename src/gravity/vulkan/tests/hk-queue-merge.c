@@ -947,6 +947,114 @@ test_bug3_empty_vdm_cdm_clear_fragment_barriers(void)
    env_fini(&e);
 }
 
+/* Q2: Independent opposite-engine streams (e.g. vkCmdClearColorImage / async
+ * transfer/compute with no barrier from the open VDM) do not split an open
+ * VDM or CDM merge chain, while barrier-dependent streams still split cleanly. */
+static void
+test_q2_preserve_merge_across_independent_engine(void)
+{
+   struct agx_scissor_packed sc = {.opaque = {4, 5, 6, 7}};
+   struct vk_image img_a = {};
+
+   /* VDM1 -> independent CDM transfer clear -> VDM2: VDM1+VDM2 merge! */
+   {
+      struct test_env e;
+      env_init(&e);
+      struct hk_cmd_buffer *cb1 = cmd_create(e.dev);
+      cmd_add_vdm(&e, cb1, &img_a, HK_SYNC_GRAPHICS, &sc, NULL, U_TRISTATE_UNSET);
+      struct hk_cmd_buffer *cb2 = cmd_create(e.dev);
+      cmd_add_cdm(&e, cb2, HK_SYNC_TRANSFER);
+      struct hk_cmd_buffer *cb3 = cmd_create(e.dev);
+      cmd_add_vdm(&e, cb3, &img_a, HK_SYNC_GRAPHICS, &sc, NULL, U_TRISTATE_UNSET);
+
+      struct hk_cmd_buffer *cbs[] = {cb1, cb2, cb3};
+      submit_cmds(&e, cbs, 3);
+
+      CHECK(recorded_count == 2);
+      CHECK(recorded[0].hdr.cmd_type == DRM_ASAHI_CMD_RENDER);
+      CHECK(recorded[1].hdr.cmd_type == DRM_ASAHI_CMD_COMPUTE);
+      CHECK(recorded[1].hdr.vdm_barrier == DRM_ASAHI_BARRIER_NONE);
+      cmd_destroy(cb1);
+      cmd_destroy(cb2);
+      cmd_destroy(cb3);
+      env_fini(&e);
+   }
+
+   /* VDM1 -> GRAPHICS->TRANSFER barrier -> CDM clear -> VDM2: dependent CDM
+    * MUST close VDM1's merge chain (preserving WAR/WAW barrier order). */
+   {
+      struct test_env e;
+      env_init(&e);
+      struct hk_cmd_buffer *cb1 = cmd_create(e.dev);
+      cmd_add_vdm(&e, cb1, &img_a, HK_SYNC_GRAPHICS, &sc, NULL, U_TRISTATE_UNSET);
+      struct hk_cmd_buffer *cb2 = cmd_create(e.dev);
+      cmd_add_barrier(cb2, HK_SYNC_GRAPHICS, HK_SYNC_TRANSFER, false);
+      cmd_add_cdm(&e, cb2, HK_SYNC_TRANSFER);
+      struct hk_cmd_buffer *cb3 = cmd_create(e.dev);
+      cmd_add_vdm(&e, cb3, &img_a, HK_SYNC_GRAPHICS, &sc, NULL, U_TRISTATE_UNSET);
+
+      struct hk_cmd_buffer *cbs[] = {cb1, cb2, cb3};
+      submit_cmds(&e, cbs, 3);
+
+      CHECK(recorded_count == 3);
+      CHECK(recorded[1].hdr.cmd_type == DRM_ASAHI_CMD_COMPUTE);
+      CHECK(recorded[1].hdr.vdm_barrier == 1);
+      cmd_destroy(cb1);
+      cmd_destroy(cb2);
+      cmd_destroy(cb3);
+      env_fini(&e);
+   }
+
+   /* VDM1 -> independent CDM -> TRANSFER->GRAPHICS barrier -> VDM2: VDM2
+    * depends on CDM so it MUST NOT merge into VDM1. */
+   {
+      struct test_env e;
+      env_init(&e);
+      struct hk_cmd_buffer *cb1 = cmd_create(e.dev);
+      cmd_add_vdm(&e, cb1, &img_a, HK_SYNC_GRAPHICS, &sc, NULL, U_TRISTATE_UNSET);
+      struct hk_cmd_buffer *cb2 = cmd_create(e.dev);
+      cmd_add_cdm(&e, cb2, HK_SYNC_TRANSFER);
+      struct hk_cmd_buffer *cb3 = cmd_create(e.dev);
+      cmd_add_barrier(cb3, HK_SYNC_TRANSFER, HK_SYNC_GRAPHICS, false);
+      cmd_add_vdm(&e, cb3, &img_a, HK_SYNC_GRAPHICS, &sc, NULL, U_TRISTATE_UNSET);
+
+      struct hk_cmd_buffer *cbs[] = {cb1, cb2, cb3};
+      submit_cmds(&e, cbs, 3);
+
+      CHECK(recorded_count == 3);
+      CHECK(recorded[2].hdr.cmd_type == DRM_ASAHI_CMD_RENDER);
+      CHECK(recorded[2].hdr.cdm_barrier == 1);
+      cmd_destroy(cb1);
+      cmd_destroy(cb2);
+      cmd_destroy(cb3);
+      env_fini(&e);
+   }
+
+   /* CDM1 -> independent VDM -> CDM2: CDM1+CDM2 merge! */
+   {
+      struct test_env e;
+      env_init(&e);
+      struct hk_cmd_buffer *cb1 = cmd_create(e.dev);
+      cmd_add_cdm(&e, cb1, HK_SYNC_COMPUTE);
+      struct hk_cmd_buffer *cb2 = cmd_create(e.dev);
+      cmd_add_vdm(&e, cb2, &img_a, HK_SYNC_GRAPHICS, &sc, NULL, U_TRISTATE_UNSET);
+      struct hk_cmd_buffer *cb3 = cmd_create(e.dev);
+      cmd_add_cdm(&e, cb3, HK_SYNC_COMPUTE);
+
+      struct hk_cmd_buffer *cbs[] = {cb1, cb2, cb3};
+      submit_cmds(&e, cbs, 3);
+
+      CHECK(recorded_count == 2);
+      CHECK(recorded[0].hdr.cmd_type == DRM_ASAHI_CMD_COMPUTE);
+      CHECK(recorded[1].hdr.cmd_type == DRM_ASAHI_CMD_RENDER);
+      CHECK(recorded[1].hdr.cdm_barrier == DRM_ASAHI_BARRIER_NONE);
+      cmd_destroy(cb1);
+      cmd_destroy(cb2);
+      cmd_destroy(cb3);
+      env_fini(&e);
+   }
+}
+
 int
 main(void)
 {
@@ -958,7 +1066,8 @@ main(void)
    test_minor3a_cdm_merge_updates_chunk();
    test_bug2_dbias_tristate_3cb();
    test_bug3_empty_vdm_cdm_clear_fragment_barriers();
+   test_q2_preserve_merge_across_independent_engine();
    CHECK(live_bos == 0);
-   puts("PASS hk-queue-merge: Q1 inter-CB merge sync/dbias/empty-VDM checks");
+   puts("PASS hk-queue-merge: Q1/Q2 inter-CB merge checks");
    return 0;
 }
