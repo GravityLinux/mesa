@@ -370,7 +370,7 @@ rt_lower_call_and_attrib_derefs(nir_shader *nir, const struct hk_rt_vars *v,
    }
 
    if (progress) {
-      nir_progress(true, impl, nir_metadata_control_flow);
+      nir_progress(true, impl, nir_metadata_none);
       NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_global,
                nir_address_format_64bit_global);
       NIR_PASS(_, nir, nir_remove_dead_variables,
@@ -1008,7 +1008,7 @@ rt_emit_ahit_switch(nir_builder *b, struct hk_rt_pipeline *pipeline,
       rt_lower_call_and_attrib_derefs(ah, &sv, MESA_SHADER_ANY_HIT);
       struct rt_lower_sysvals_ctx sctx = {.v = &sv, .stage = MESA_SHADER_ANY_HIT};
       nir_shader_intrinsics_pass(ah, rt_lower_sysvals_cb,
-                                 nir_metadata_control_flow, &sctx);
+                                 nir_metadata_none, &sctx);
       rt_clean_returns(ah, true);
 
       nir_push_if(b, cond);
@@ -1134,10 +1134,10 @@ rt_emit_isec_switch(nir_builder *b, struct hk_rt_pipeline *pipeline,
       struct rt_lower_sysvals_ctx sctx = {.v = &sv,
                                           .stage = MESA_SHADER_INTERSECTION};
       nir_shader_intrinsics_pass(isec, rt_lower_sysvals_cb,
-                                 nir_metadata_control_flow, &sctx);
+                                 nir_metadata_none, &sctx);
       struct rt_lower_isec_ctx ictx = {.pipeline = pipeline, .v = &sv};
       nir_shader_intrinsics_pass(isec, rt_lower_isec_report_cb,
-                                 nir_metadata_control_flow, &ictx);
+                                 nir_metadata_none, &ictx);
       rt_clean_returns(isec, true);
 
       nir_push_if(b, cond);
@@ -1923,10 +1923,23 @@ hk_rt_compile_monolithic(struct hk_device *dev, struct hk_rt_pipeline *pipeline,
                hk_rt_vars_init(part0, &sv);
                rt_lower_call_and_attrib_derefs(part0, &sv, stg);
                nir_shader_intrinsics_pass(part0, rt_hoist_sysvals_cb,
-                                          nir_metadata_control_flow, NULL);
+                                          nir_metadata_none, NULL);
                struct rt_lower_sysvals_ctx sctx = {.v = &sv, .stage = stg};
                nir_shader_intrinsics_pass(part0, rt_lower_sysvals_cb,
-                                          nir_metadata_control_flow, &sctx);
+                                          nir_metadata_none, &sctx);
+
+               /* Lower any function_temp variables introduced by inlined
+                * libagx RT helpers (position_fetch, matrix/ray transforms)
+                * before nir_lower_shader_calls splits continuations. */
+               NIR_PASS(_, part0, nir_split_var_copies);
+               NIR_PASS(_, part0, nir_lower_var_copies);
+               NIR_PASS(_, part0, nir_lower_vars_to_explicit_types,
+                        nir_var_function_temp,
+                        glsl_get_natural_size_align_bytes);
+               NIR_PASS(_, part0, nir_lower_explicit_io, nir_var_function_temp,
+                        nir_address_format_32bit_offset);
+               NIR_PASS(_, part0, nir_remove_dead_variables,
+                        nir_var_function_temp, NULL);
 
                nir_shader **resume_shaders = NULL;
                uint32_t num_resumes = 0;
@@ -2058,7 +2071,7 @@ hk_rt_compile_monolithic(struct hk_device *dev, struct hk_rt_pipeline *pipeline,
                   nir_store_var(&pb, called_var, nir_imm_false(&pb), 0x1);
 
                   nir_shader_intrinsics_pass(part, rt_lower_call_scratch_cb,
-                                             nir_metadata_control_flow, &pv);
+                                             nir_metadata_none, &pv);
                   part->scratch_size = 0;
 
                   struct rt_lower_calls_ctx cctx = {
@@ -2067,7 +2080,7 @@ hk_rt_compile_monolithic(struct hk_device *dev, struct hk_rt_pipeline *pipeline,
                      .resume_base_id = resume_base,
                   };
                   nir_shader_intrinsics_pass(part, rt_lower_cps_calls_cb,
-                                             nir_metadata_control_flow, &cctx);
+                                             nir_metadata_none, &cctx);
                   rt_clean_returns(part, true);
 
                   pb = nir_builder_at(nir_after_impl(pimpl));
