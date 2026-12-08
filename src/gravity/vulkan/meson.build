@@ -51,6 +51,7 @@ gravity_vk_files = files(
   'hk_nir_lower_cooperative_matrix.c',
   'hk_nir_lower_descriptors.c',
   'hk_nir_lower_mesh.c',
+  'hk_nir_lower_ray_queries.c',
   'hk_nir_fused_vs.c',
   'hk_nir_gs_mesh.c',
   'hk_nir_tess_fused.c',

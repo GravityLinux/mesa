@@ -1051,6 +1051,8 @@ pack_memory_unified(const struct agx_apple9_vir_instr *I, uint8_t *bytes)
 
    uint8_t *part = bytes + 4;
    memcpy(part, load ? load_part : store_part, 10);
+   if (is_device && I->memory_coherent)
+      put_bit(part, 19, 1);
    if (is_shared)
       put_bit(part, 1, 1);
    if (is_private)

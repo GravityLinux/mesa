@@ -141,7 +141,6 @@ collapse(global uint8_t *ir, global struct agx_ir_box_node *src,
       global struct agx_ir_box_node *c =
          (global struct agx_ir_box_node *)(ir + IR_OFFSET(children[best]));
       uint32_t g0 = c->children[0], g1 = c->children[1];
-      publish(&c->bvh_offset, AGX_IR_NULL_OFFSET);
 
       if (g0 == AGX_IR_INVALID) {
          g0 = g1;
@@ -362,7 +361,6 @@ encode_node_step(constant struct agx_rt_encode_args *a,
           g1 != AGX_IR_INVALID && IR_TYPE(g0) != AGX_IR_INTERNAL &&
           IR_TYPE(g1) != AGX_IR_INTERNAL) {
          twin_mask |= 1u << i;
-         publish(&c->bvh_offset, AGX_IR_NULL_OFFSET);
       } else {
          inner[ninner++] = ch[i];
       }
@@ -400,20 +398,33 @@ encode_node_step(constant struct agx_rt_encode_args *a,
 
    global struct agx_ir_box_node *next_node = NULL;
    uint32_t next_off = AGX_IR_NULL_OFFSET;
-   for (uint32_t k = 0; k < ninner; ++k) {
-      global struct agx_ir_box_node *c =
-         (global struct agx_ir_box_node *)(ir + IR_OFFSET(inner[k]));
-      if (k == 0) {
-         /* Take inner[0] directly in this invocation's loop iteration so
-          * encode_node_step genuinely loops (preventing SIMT loop-exit
-          * peeling deadlocks) and mark its original thread as done.
-          */
-         publish(&c->bvh_offset, AGX_IR_NULL_OFFSET);
-         next_node = c;
-         next_off = block + numa;
-      } else {
-         publish(&c->bvh_offset, block + numa + k);
+   global uint32_t *q_ctrl = a->work_queue;
+   global uint32_t *q_entries = a->work_queue + 4;
+   if (ninner > 0) {
+      next_node = (global struct agx_ir_box_node *)(ir + IR_OFFSET(inner[0]));
+      next_off = block + numa;
+      if (ninner > 1) {
+         uint32_t extra = ninner - 1;
+         atomic_fetch_add_explicit((volatile global atomic_uint *)&q_ctrl[2],
+                                   extra, memory_order_acq_rel,
+                                   memory_scope_device);
+         uint32_t slot = atomic_fetch_add_explicit(
+            (volatile global atomic_uint *)&q_ctrl[1], extra,
+            memory_order_acq_rel, memory_scope_device);
+         for (uint32_t k = 1; k < ninner; ++k) {
+            uint32_t s = slot + k - 1;
+            atomic_store_explicit(
+               (volatile global atomic_uint *)&q_entries[2 * s + 1],
+               block + numa + k, memory_order_relaxed, memory_scope_device);
+            publish(&q_entries[2 * s], IR_OFFSET(inner[k]) | 1u);
+         }
       }
+   } else {
+      uint32_t prev = atomic_fetch_sub_explicit(
+         (volatile global atomic_uint *)&q_ctrl[2], 1u, memory_order_acq_rel,
+         memory_scope_device);
+      if (prev == 0)
+         publish(&q_ctrl[3], 1u);
    }
 
    /* leaf records */
@@ -531,30 +542,58 @@ libagx_rt_encode(constant struct agx_rt_encode_args *a)
 {
    uint32_t gid = cl_global_id.x;
    uint32_t count = *hdr_u32(a->ir_header, AGX_IR_HEADER_INTERNAL_COUNT);
-   if (gid >= count)
+   if (count == 0 || gid >= count)
       return;
 
    global struct agx_ir_box_node *nodes =
       (global struct agx_ir_box_node *)(a->ir + a->internal_offset);
-   global struct agx_ir_box_node *cur = &nodes[count - 1 - gid];
+   global uint32_t *q_ctrl = a->work_queue;
+   global uint32_t *q_entries = a->work_queue + 4;
 
-   uint32_t off;
+   global struct agx_ir_box_node *cur = NULL;
+   uint32_t off = AGX_IR_NULL_OFFSET;
+   uint32_t state = 0; /* 0 = idle, 1 = waiting for slot entry, 2 = has node */
+   uint32_t slot = 0;
+
    if (gid == 0) {
       publish(hdr_u32(a->ir_header, AGX_IR_HEADER_DST_NODE), a->first_block);
+      cur = &nodes[count - 1];
       off = 0;
-   } else {
-      off = AGX_IR_UNKNOWN_OFFSET;
+      state = 2;
    }
 
-   while (off != AGX_IR_NULL_OFFSET) {
-      if (off == AGX_IR_UNKNOWN_OFFSET) {
-         off = observe(&cur->bvh_offset);
-         if (off == AGX_IR_UNKNOWN_OFFSET)
-            continue;
-         if (off == AGX_IR_NULL_OFFSET)
+   while (true) {
+      if (state == 0) {
+         if (observe(&q_ctrl[3]) != 0)
             break;
+         uint32_t h = observe(&q_ctrl[0]);
+         uint32_t t = observe(&q_ctrl[1]);
+         if (h < t) {
+            slot = atomic_fetch_add_explicit(
+               (volatile global atomic_uint *)&q_ctrl[0], 1u,
+               memory_order_acq_rel, memory_scope_device);
+            if (slot >= count)
+               break;
+            state = 1;
+         }
       }
-      off = encode_node_step(a, &cur, off);
+      if (state == 1) {
+         uint32_t v = observe(&q_entries[2 * slot]);
+         if (v != 0) {
+            cur = (global struct agx_ir_box_node *)(a->ir + (v & ~1u));
+            off = atomic_load_explicit(
+               (volatile global atomic_uint *)&q_entries[2 * slot + 1],
+               memory_order_relaxed, memory_scope_device);
+            state = 2;
+         } else if (observe(&q_ctrl[3]) != 0) {
+            break;
+         }
+      }
+      if (state == 2) {
+         off = encode_node_step(a, &cur, off);
+         if (off == AGX_IR_NULL_OFFSET)
+            state = 0;
+      }
    }
 }
 

@@ -185,6 +185,7 @@ struct agx_rt_encode_args {
    DEVICE(uint8_t) ir;          /* IR base: node ids are offsets from here */
    DEVICE(uint8_t) ir_header;   /* struct vk_ir_header */
    DEVICE(uint8_t) out;         /* destination AS */
+   DEVICE(uint32_t) work_queue; /* [head, tail, in_flight_m1, done, (ir_off|1, dst_off)...] */
    uint32_t internal_offset;    /* byte offset of the internal nodes from ir */
    uint32_t leaf_count;         /* IR leaves (upper bound) */
    uint32_t kind;               /* enum agx_rt_kind */

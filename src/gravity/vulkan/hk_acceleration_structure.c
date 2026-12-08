@@ -103,6 +103,14 @@ hk_rt_get_as_size(VkDevice device,
    return l.size;
 }
 
+static VkDeviceSize
+hk_rt_get_encode_scratch_size(VkDevice device,
+                              const struct vk_acceleration_structure_build_state *state)
+{
+   return (4 + 2 * (uint64_t)MAX2(state->internal_node_count, 1)) *
+          sizeof(uint32_t);
+}
+
 static void
 hk_rt_get_build_config(VkDevice device,
                        struct vk_acceleration_structure_build_state *state)
@@ -147,10 +155,15 @@ hk_rt_encode(VkCommandBuffer commandBuffer, struct vk_device *vk_device,
       struct hk_rt_layout l;
       hk_rt_get_layout(type, st->leaf_node_count, &l);
 
+      uint64_t work_queue = scratch + st->scratch.sort_buffer_offset[0];
+      uint32_t queue_dwords = 4 + 2 * MAX2(st->internal_node_count, 1);
+      libagx_fill(cmd, agx_1d(queue_dwords), AGX_BARRIER_ALL, work_queue, 0);
+
       struct agx_rt_encode_args ea = {
          .ir = scratch + st->scratch.ir_offset,
          .ir_header = scratch + st->scratch.header_offset,
          .out = vk_acceleration_structure_get_va(dst),
+         .work_queue = work_queue,
          .internal_offset =
             st->scratch.internal_node_offset - st->scratch.ir_offset,
          .leaf_count = st->leaf_node_count,
@@ -162,11 +175,11 @@ hk_rt_encode(VkCommandBuffer commandBuffer, struct vk_device *vk_device,
          .index_table = l.index_table,
       };
 
-      /* One thread per IR internal node (upper-bounded by st->internal_node_count;
-       * extra threads exit immediately on gid >= hdr->ir_internal_node_count).
+      /* Persistent work-queue workers (bounded to 16 WGs = 1024 threads and
+       * deadlock-free regardless of GPU workgroup concurrency).
        */
-      libagx_rt_encode(cmd, agx_1d(MAX2(st->internal_node_count, 1)),
-                       AGX_BARRIER_ALL,
+      uint32_t workers = MIN2(MAX2(st->internal_node_count, 1), 1024);
+      libagx_rt_encode(cmd, agx_1d(workers), AGX_BARRIER_ALL,
                        hk_pool_upload(cmd, &ea, sizeof(ea), 16));
 
       struct agx_rt_header_args ha = {
@@ -187,6 +200,7 @@ hk_rt_encode(VkCommandBuffer commandBuffer, struct vk_device *vk_device,
 static const struct vk_acceleration_structure_build_ops hk_as_build_ops = {
    .get_build_config = hk_rt_get_build_config,
    .get_as_size = hk_rt_get_as_size,
+   .get_encode_scratch_size = hk_rt_get_encode_scratch_size,
    .encode = hk_rt_encode,
 };
 

@@ -233,6 +233,9 @@ hk_get_device_extensions(const struct hk_instance *instance,
       /* Apple9 / Apple10 native / emulated feature extensions. */
       .KHR_deferred_host_operations = true,
       .KHR_acceleration_structure = agx_is_apple10(dev),
+      .KHR_ray_query = agx_is_apple10(dev),
+      .KHR_ray_tracing_maintenance1 = agx_is_apple10(dev),
+      .KHR_ray_tracing_position_fetch = agx_is_apple10(dev),
       .EXT_mesh_shader = true,
       .EXT_fragment_shader_interlock = true,
       .KHR_fragment_shader_barycentric = true,
@@ -690,6 +693,16 @@ hk_get_device_features(const struct hk_instance *instance,
       .accelerationStructureHostCommands = false,
       .descriptorBindingAccelerationStructureUpdateAfterBind =
          agx_is_apple10(dev),
+
+      /* VK_KHR_ray_query */
+      .rayQuery = agx_is_apple10(dev),
+
+      /* VK_KHR_ray_tracing_maintenance1 */
+      .rayTracingMaintenance1 = agx_is_apple10(dev),
+      .rayTracingPipelineTraceRaysIndirect2 = false,
+
+      /* VK_KHR_ray_tracing_position_fetch */
+      .rayTracingPositionFetch = agx_is_apple10(dev),
 
       /* VK_EXT_mesh_shader: task and mesh workgroups run as compute kernels
        * (or native launches where qualified), then a draw of their output
