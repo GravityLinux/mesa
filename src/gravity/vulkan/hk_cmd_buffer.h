@@ -1005,6 +1005,24 @@ struct hk_empty_barrier {
    uint32_t group;
 };
 
+/* RT -> SRV image barriers deferred on an open merge_cs in case an immediate
+ * SRV -> RT transition cancels the round-trip with zero intervening GPU work.
+ * Any uncancelled entry flushes merge_cs and replays before the next GPU
+ * command or non-matching barrier. */
+struct hk_deferred_rt_barrier {
+   struct hk_image *image;
+   VkImageAspectFlags aspects;
+   uint32_t base_level;
+   uint32_t level_count;
+   uint32_t base_layer;
+   uint32_t layer_count;
+   VkImageLayout old_layout;
+   VkImageLayout new_layout;
+   VkPipelineStageFlags2 src, dst;
+   VkAccessFlags2 src_access, dst_access;
+   uint32_t group;
+};
+
 struct hk_cmd_buffer {
    struct vk_command_buffer vk;
 
@@ -1149,6 +1167,7 @@ struct hk_cmd_buffer {
    struct hk_rendering_state *merge_empty_render;
    bool merge_empty;
    struct util_dynarray empty_barriers;
+   struct util_dynarray deferred_rt_barriers;
    /* Deferred compression metadata initializations for compressed images
     * transitioned from VK_IMAGE_LAYOUT_UNDEFINED. Cancelled when a full-image
     * clear overwrites every tile; flushed with libagx_fast_clear(0) before
@@ -1476,18 +1495,20 @@ hk_cmd_feedback_loops(const struct hk_cmd_buffer *cmd)
               : 0);
 }
 void hk_cmd_empty_barriers_flush(struct hk_cmd_buffer *cmd, bool merge);
+void hk_cmd_deferred_rt_barriers_flush(struct hk_cmd_buffer *cmd);
 void hk_cmd_render_merge_flush_why(struct hk_cmd_buffer *cmd, const char *why);
 struct hk_cs *hk_render_merge_pre_cs(struct hk_cmd_buffer *cmd, unsigned stages);
 void hk_render_merge_trace(const char *why, uint64_t a, uint64_t b);
 #define hk_cmd_render_merge_flush(cmd) hk_cmd_render_merge_flush_why(cmd, __func__)
 
 /* Do this before an outside-render operation uploads data or changes the meta
- * state/scope: a pending clear must precede that operation in its original
- * graphics scope, with the original allocation order on the fallback path. */
+ * state/scope: a pending clear or deferred RT -> SRV barrier must precede that
+ * operation in its original scope, with the original allocation order on the
+ * fallback path. */
 static inline void
 hk_cmd_flush_empty_clears(struct hk_cmd_buffer *cmd)
 {
-   if (cmd->empty_barriers.size)
+   if (cmd->empty_barriers.size || cmd->deferred_rt_barriers.size)
       hk_cmd_render_merge_flush(cmd);
 }
 
@@ -1540,6 +1561,7 @@ hk_cmd_buffer_get_cs_general(struct hk_cmd_buffer *cmd, struct hk_cs **ptr,
    if (unlikely(cmd->merge_cs) && ptr != &cmd->merge_pre_cs) {
       if (compute && ptr == &cmd->current_cs.cs && cmd->merge_move_stage &&
           !cmd->merge_suspended && !cmd->empty_barriers.size &&
+          !cmd->deferred_rt_barriers.size &&
           !(cmd->merge_move_stage & cmd->merge_reach))
          return hk_render_merge_pre_cs(cmd, stages);
       hk_cmd_render_merge_flush(cmd);
@@ -1887,6 +1909,8 @@ hk_cmd_buffer_end_graphics(struct hk_cmd_buffer *cmd)
     * from the API barriers that must execute after the converted clears. */
    struct util_dynarray pending = cmd->empty_barriers;
    cmd->empty_barriers = UTIL_DYNARRAY_INIT;
+   struct util_dynarray deferred_rt = cmd->deferred_rt_barriers;
+   cmd->deferred_rt_barriers = UTIL_DYNARRAY_INIT;
    struct hk_cs *cs = cmd->current_cs.gfx;
    /* An empty render kept open for merging ends after its render pass: the
     * empty-render optimization needs that pass's render state back. */
@@ -2014,6 +2038,9 @@ hk_cmd_buffer_end_graphics(struct hk_cmd_buffer *cmd)
    assert(!cmd->empty_barriers.size);
    cmd->empty_barriers = pending;
    hk_cmd_empty_barriers_flush(cmd, false);
+   assert(!cmd->deferred_rt_barriers.size);
+   cmd->deferred_rt_barriers = deferred_rt;
+   hk_cmd_deferred_rt_barriers_flush(cmd);
 }
 
 static inline uint64_t

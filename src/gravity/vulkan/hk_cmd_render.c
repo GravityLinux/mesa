@@ -1727,6 +1727,12 @@ hk_CmdBeginRendering(VkCommandBuffer commandBuffer,
    if (vk_command_buffer_has_error(&cmd->vk))
       return;
 
+   /* Any uncancelled RT -> SRV barrier must flush merge_cs and replay before
+    * the next render pass starts, since any shader (including bindless
+    * descriptors) could sample that image as an SRV. */
+   if (unlikely(cmd->deferred_rt_barriers.size))
+      hk_cmd_render_merge_flush(cmd);
+
    VkRenderingInfo folded_info;
    VkRenderingAttachmentInfo folded_color[HK_MAX_RTS];
    VkRenderingAttachmentInfo folded_depth, folded_stencil;

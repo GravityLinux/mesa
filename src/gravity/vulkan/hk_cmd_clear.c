@@ -562,6 +562,21 @@ hk_flush_meta_inits_filtered(struct hk_cmd_buffer *cmd,
    if (!cmd->pending_meta_inits.size)
       return;
 
+   if (unlikely(cmd->deferred_rt_barriers.size)) {
+      bool any_match = false;
+      util_dynarray_foreach(&cmd->pending_meta_inits,
+                            struct hk_pending_meta_init, e) {
+         if (!(cmd->rendering && hk_meta_init_is_active_attachment(cmd, e)) &&
+             match(e, ctx)) {
+            any_match = true;
+            break;
+         }
+      }
+      if (!any_match)
+         return;
+      hk_cmd_render_merge_flush(cmd);
+   }
+
    struct util_dynarray to_flush = UTIL_DYNARRAY_INIT;
    struct hk_pending_meta_init *entries = cmd->pending_meta_inits.data;
    unsigned count = util_dynarray_num_elements(&cmd->pending_meta_inits,
@@ -1365,6 +1380,19 @@ hk_flush_pending_clears_filtered(struct hk_cmd_buffer *cmd,
 {
    if (!cmd->pending_clears.size)
       return;
+
+   if (unlikely(cmd->deferred_rt_barriers.size)) {
+      bool any_match = false;
+      util_dynarray_foreach(&cmd->pending_clears, struct hk_pending_clear, e) {
+         if (match(e, ctx)) {
+            any_match = true;
+            break;
+         }
+      }
+      if (!any_match)
+         return;
+      hk_cmd_render_merge_flush(cmd);
+   }
 
    struct util_dynarray to_flush = UTIL_DYNARRAY_INIT;
    struct hk_pending_clear *entries = cmd->pending_clears.data;

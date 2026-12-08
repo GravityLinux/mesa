@@ -886,3 +886,125 @@ TEST_F(Sync, EmptyVdmFragmentBracketedCdmClearSyncAndUnwaitedTracking)
    ASSERT_TRUE(resolve());
    expect(s3_v, 0, 0);
 }
+
+TEST_F(Sync, DeferredRtSrvRtCancelPreservesPreAndPostDependencies)
+{
+   /* CDM #1 (COMPUTE) -> merged VDM #1 (Pass 1 + Pass 2 after ceremonial
+    * RT->SRV->RT cancel hoists B1 and B2 ahead of VDM #1 and appends a
+    * trailing COLOR_ATT_OUTPUT -> (FRAGMENT|COMPUTE) barrier on VDM #1 close)
+    * -> CDM #2 (COMPUTE) with no explicit barrier between Pass 2 and CDM #2.
+    * VDM #1 must wait on CDM #1 (via hoisted B2), and CDM #2 must wait on
+    * VDM #1 (via trailing hoisted_dst), with zero fallback. */
+   unsigned c1 = stream(HK_SYNC_CDM);
+   unsigned r1 = stream(HK_SYNC_RENDER);
+   unsigned c2 = stream(HK_SYNC_CDM);
+
+   work(c1, HK_SYNC_COMPUTE);
+   /* Hoisted B1 (group 1) then B2 (group 2) ahead of r1. */
+   events.push_back({HK_SYNC_NONE,
+                     HK_SYNC_FRAGMENT | HK_SYNC_PRE_RASTER |
+                        HK_SYNC_DRAW_INDIRECT,
+                     HK_SYNC_FRAGMENT | HK_SYNC_COMPUTE, 1});
+   events.push_back(
+      {HK_SYNC_NONE, HK_SYNC_FRAGMENT | HK_SYNC_COMPUTE, HK_SYNC_FRAGMENT, 2});
+   work(r1, HK_SYNC_GRAPHICS);
+   /* Trailing barrier emitted when merge_cs closes (merge_hoisted_dst). */
+   barrier(HK_SYNC_FRAGMENT | HK_SYNC_PRE_RASTER | HK_SYNC_DRAW_INDIRECT,
+           HK_SYNC_FRAGMENT | HK_SYNC_COMPUTE);
+   work(c2, HK_SYNC_COMPUTE);
+
+   ASSERT_TRUE(resolve());
+   expect(c1, HK_SYNC_NONE, HK_SYNC_NONE);
+   expect(r1, HK_SYNC_NONE, 1);
+   expect(c2, 1, 1);
+}
+
+TEST_F(Sync, FoldedClearPreservesPriorProducerBarrierChain)
+{
+   /* CDM #1 (COMPUTE) -> B1 (COMPUTE -> TRANSFER) -> folded ClearColorImage
+    * (zero CDM stream emitted) -> B2 (TRANSFER -> FRAGMENT) -> VDM #1.
+    * VDM #1 must still wait on CDM #1 through the empty TRANSFER chain. */
+   unsigned c1 = stream(HK_SYNC_CDM);
+   unsigned r1 = stream(HK_SYNC_RENDER);
+
+   work(c1, HK_SYNC_COMPUTE);
+   vk_barrier(VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+              VK_PIPELINE_STAGE_2_CLEAR_BIT);
+   vk_barrier(VK_PIPELINE_STAGE_2_CLEAR_BIT,
+              VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT);
+   work(r1, HK_SYNC_GRAPHICS);
+
+   ASSERT_TRUE(resolve());
+   expect(c1, HK_SYNC_NONE, HK_SYNC_NONE);
+   expect(r1, HK_SYNC_NONE, 1);
+}
+
+TEST_F(Sync, DeferredRtFlushPreservesTransitiveChainToTransfer)
+{
+   /* VDM #1 (GRAPHICS) -> replayed B1 (COLOR_ATT -> COMPUTE, group 1) ->
+    * B_mid (COMPUTE -> COPY, group 2) -> CDM #1 (TRANSFER).
+    * CDM #1 must wait on VDM #1 across the transitive chain with zero fallback. */
+   unsigned r1 = stream(HK_SYNC_RENDER);
+   unsigned c1 = stream(HK_SYNC_CDM);
+
+   work(r1, HK_SYNC_GRAPHICS);
+   events.push_back({HK_SYNC_NONE,
+                     hk_sync_stage_mask(
+                        VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, true),
+                     hk_sync_stage_mask(VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                                        false),
+                     1});
+   events.push_back(
+      {HK_SYNC_NONE,
+       hk_sync_stage_mask(VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, true),
+       hk_sync_stage_mask(VK_PIPELINE_STAGE_2_COPY_BIT, false), 2});
+   work(c1, HK_SYNC_TRANSFER);
+
+   ASSERT_TRUE(resolve());
+   expect(r1, HK_SYNC_NONE, HK_SYNC_NONE);
+   expect(c1, 1, HK_SYNC_NONE);
+}
+
+TEST_F(Sync, HoistedKeepAndReplayedDeferUseDistinctBarrierGroups)
+{
+   /* CDM #1 (TRANSFER) -> hoisted KEEP (COPY -> FRAG, group 1) ->
+    * VDM #1 (GRAPHICS) -> replayed DEFER (COLOR_ATT -> COMPUTE, group 2) ->
+    * CDM #2 (COMPUTE). Distinct groups ensure DEFER snapshots post-VDM state. */
+   unsigned c1 = stream(HK_SYNC_CDM);
+   unsigned r1 = stream(HK_SYNC_RENDER);
+   unsigned c2 = stream(HK_SYNC_CDM);
+
+   work(c1, HK_SYNC_TRANSFER);
+   events.push_back({HK_SYNC_NONE, HK_SYNC_TRANSFER, HK_SYNC_FRAGMENT, 1});
+   work(r1, HK_SYNC_GRAPHICS);
+   events.push_back({HK_SYNC_NONE,
+                     hk_sync_stage_mask(
+                        VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, true),
+                     HK_SYNC_COMPUTE, 2});
+   work(c2, HK_SYNC_COMPUTE);
+
+   ASSERT_TRUE(resolve());
+   expect(c1, HK_SYNC_NONE, HK_SYNC_NONE);
+   expect(r1, HK_SYNC_NONE, 1);
+   expect(c2, 1, 1);
+}
+
+TEST_F(Sync, InRenderTimestampSplitOrdersAfterRenderAndFlushedClear)
+{
+   /* VDM #1 (first half of render) -> CDM #1 (flushed TRANSFER clear +
+    * HK_SYNC_ALL timestamp) -> VDM #2 (render continuation).
+    * CDM #1 waits on VDM #1, and VDM #2 waits on both VDM #1 and CDM #1. */
+   unsigned r1 = stream(HK_SYNC_RENDER);
+   unsigned c1 = stream(HK_SYNC_CDM);
+   unsigned r2 = stream(HK_SYNC_RENDER);
+
+   work(r1, HK_SYNC_GRAPHICS);
+   work(c1, HK_SYNC_TRANSFER);
+   work(c1, HK_SYNC_ALL);
+   work(r2, HK_SYNC_GRAPHICS);
+
+   ASSERT_TRUE(resolve());
+   expect(r1, HK_SYNC_NONE, HK_SYNC_NONE);
+   expect(c1, 1, HK_SYNC_NONE);
+   expect(r2, 1, 1);
+}

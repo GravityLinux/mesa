@@ -59,8 +59,8 @@ hk_fini_cmd_buffer_storage(struct hk_cmd_buffer *cmd)
       &cmd->large_bos, &cmd->query_adds,
       &cmd->query_writes, &cmd->occlusion_accum, &cmd->sync_events,
       &cmd->sync_remap, &cmd->sync_first_event, &cmd->empty_barriers,
-      &cmd->pending_meta_inits, &cmd->pending_clears, &cmd->feedback_raw,
-      &cmd->cdm_narrow_barriers,
+      &cmd->deferred_rt_barriers, &cmd->pending_meta_inits,
+      &cmd->pending_clears, &cmd->feedback_raw, &cmd->cdm_narrow_barriers,
    };
    for (unsigned i = 0; i < ARRAY_SIZE(arrays); ++i)
       util_dynarray_fini(arrays[i]);
@@ -117,6 +117,7 @@ hk_free_resettable_cmd_buffer(struct hk_cmd_buffer *cmd, bool release)
    util_dynarray_clear(&cmd->occlusion_accum);
    util_dynarray_clear(&cmd->sync_events);
    util_dynarray_clear(&cmd->empty_barriers);
+   util_dynarray_clear(&cmd->deferred_rt_barriers);
    util_dynarray_clear(&cmd->pending_meta_inits);
    util_dynarray_clear(&cmd->pending_clears);
    util_dynarray_clear(&cmd->sync_remap);
@@ -218,6 +219,7 @@ hk_create_cmd_buffer(struct vk_command_pool *vk_pool,
    cmd->occlusion_accum = UTIL_DYNARRAY_INIT;
    cmd->sync_events = UTIL_DYNARRAY_INIT;
    cmd->empty_barriers = UTIL_DYNARRAY_INIT;
+   cmd->deferred_rt_barriers = UTIL_DYNARRAY_INIT;
    cmd->pending_meta_inits = UTIL_DYNARRAY_INIT;
    cmd->pending_clears = UTIL_DYNARRAY_INIT;
    cmd->sync_remap = UTIL_DYNARRAY_INIT;
@@ -1305,7 +1307,7 @@ hk_defer_empty_barriers(struct hk_cmd_buffer *cmd, const VkDependencyInfo *info)
    if (!cmd->merge_cs || !cmd->merge_empty ||
        cmd->merge_suspended || cmd->merge_feedback || cmd->merge_pre_cs ||
        cmd->in_meta || cmd->sync_fallback || cmd->pending_meta_inits.size ||
-       cmd->pending_clears.size ||
+       cmd->pending_clears.size || cmd->deferred_rt_barriers.size ||
        (info->dependencyFlags & ~VK_DEPENDENCY_BY_REGION_BIT))
       return false;
    /* The clear must not be visible through a distinct, consistently
@@ -1347,6 +1349,499 @@ hk_defer_empty_barriers(struct hk_cmd_buffer *cmd, const VkDependencyInfo *info)
    for (unsigned i = 0; i < info->imageMemoryBarrierCount; ++i)
       DEFER(info->pImageMemoryBarriers[i]);
 #undef DEFER
+   return true;
+}
+
+void
+hk_cmd_deferred_rt_barriers_flush(struct hk_cmd_buffer *cmd)
+{
+   if (!cmd->deferred_rt_barriers.size)
+      return;
+   struct util_dynarray pending = cmd->deferred_rt_barriers;
+   cmd->deferred_rt_barriers = UTIL_DYNARRAY_INIT;
+   assert(!cmd->merge_cs);
+   util_dynarray_foreach(&pending, struct hk_deferred_rt_barrier, b) {
+      cmd->barrier_image = b->image;
+      cmd->barrier_qfot = false;
+      hk_cmd_sync_barrier_group(cmd, b->src, b->dst, b->src_access,
+                                b->dst_access, b->group);
+   }
+   cmd->barrier_image = NULL;
+   util_dynarray_fini(&pending);
+}
+
+static bool
+hk_rt_barrier_old_layout_is_strict_attachment(VkImageLayout layout,
+                                              VkImageAspectFlags aspects)
+{
+   if (!aspects)
+      return false;
+   u_foreach_bit(bit, aspects) {
+      VkImageAspectFlagBits a = BITFIELD_BIT(bit);
+      switch (layout) {
+      case VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL:
+         if (a != VK_IMAGE_ASPECT_COLOR_BIT)
+            return false;
+         break;
+      case VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL:
+         if (a != VK_IMAGE_ASPECT_DEPTH_BIT && a != VK_IMAGE_ASPECT_STENCIL_BIT)
+            return false;
+         break;
+      case VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL:
+      case VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_STENCIL_READ_ONLY_OPTIMAL:
+         if (a != VK_IMAGE_ASPECT_DEPTH_BIT)
+            return false;
+         break;
+      case VK_IMAGE_LAYOUT_STENCIL_ATTACHMENT_OPTIMAL:
+      case VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL:
+         if (a != VK_IMAGE_ASPECT_STENCIL_BIT)
+            return false;
+         break;
+      case VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL:
+         if (a != VK_IMAGE_ASPECT_COLOR_BIT && a != VK_IMAGE_ASPECT_DEPTH_BIT &&
+             a != VK_IMAGE_ASPECT_STENCIL_BIT)
+            return false;
+         break;
+      default:
+         return false;
+      }
+   }
+   return true;
+}
+
+static bool
+hk_rt_barrier_new_layout_is_srv(VkImageLayout layout,
+                                VkImageAspectFlags aspects)
+{
+   if (!aspects)
+      return false;
+   u_foreach_bit(bit, aspects) {
+      VkImageAspectFlagBits a = BITFIELD_BIT(bit);
+      switch (layout) {
+      case VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL:
+      case VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL:
+         if (a != VK_IMAGE_ASPECT_COLOR_BIT && a != VK_IMAGE_ASPECT_DEPTH_BIT &&
+             a != VK_IMAGE_ASPECT_STENCIL_BIT)
+            return false;
+         break;
+      case VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL:
+         if (a != VK_IMAGE_ASPECT_DEPTH_BIT && a != VK_IMAGE_ASPECT_STENCIL_BIT)
+            return false;
+         break;
+      case VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_OPTIMAL:
+      case VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL:
+         if (a != VK_IMAGE_ASPECT_DEPTH_BIT)
+            return false;
+         break;
+      case VK_IMAGE_LAYOUT_STENCIL_READ_ONLY_OPTIMAL:
+      case VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_STENCIL_READ_ONLY_OPTIMAL:
+         if (a != VK_IMAGE_ASPECT_STENCIL_BIT)
+            return false;
+         break;
+      default:
+         return false;
+      }
+   }
+   return true;
+}
+
+static bool
+hk_deferred_rt_image_matches_merge(const struct hk_cmd_buffer *cmd,
+                                   const struct hk_image *image,
+                                   VkImageAspectFlags aspects)
+{
+   if (!image || image->vk.tiling != VK_IMAGE_TILING_OPTIMAL ||
+       image->vk.external_handle_types || image->has_unsafe_alias ||
+       image->planes[0].sparse_map ||
+       (image->vk.create_flags &
+        (VK_IMAGE_CREATE_ALIAS_BIT | VK_IMAGE_CREATE_SPARSE_BINDING_BIT |
+         VK_IMAGE_CREATE_SPARSE_ALIASED_BIT)))
+      return false;
+
+   bool matched_att = false;
+   for (unsigned i = 0; i < HK_MAX_RTS + 2; ++i) {
+      const struct vk_image *target = cmd->merge_key.image[i];
+      if (!target)
+         continue;
+      const struct hk_image *t = container_of(target, struct hk_image, vk);
+      if (t != image) {
+         if (t->planes[0].sparse_map || hk_image_overlaps(t, image))
+            return false;
+         continue;
+      }
+      if (i < cmd->merge_key.color_count) {
+         if (aspects & VK_IMAGE_ASPECT_COLOR_BIT)
+            matched_att = true;
+      } else if (i == HK_MAX_RTS) {
+         if (aspects & VK_IMAGE_ASPECT_DEPTH_BIT) {
+            if (cmd->merge_key.ds_read_only & BITFIELD_BIT(0))
+               return false;
+            matched_att = true;
+         }
+      } else if (i == HK_MAX_RTS + 1) {
+         if (aspects & VK_IMAGE_ASPECT_STENCIL_BIT) {
+            if (cmd->merge_key.ds_read_only & BITFIELD_BIT(1))
+               return false;
+            matched_att = true;
+         }
+      }
+   }
+   return matched_att;
+}
+
+static void
+hk_hoist_sync_event_before_merge(struct hk_cmd_buffer *cmd,
+                                 VkPipelineStageFlags2 src,
+                                 VkPipelineStageFlags2 dst,
+                                 VkAccessFlags2 src_access,
+                                 VkAccessFlags2 dst_access, uint32_t group)
+{
+   unsigned b_src = hk_sync_stage_mask(src, true);
+   unsigned b_dst = hk_sync_stage_mask(dst, false);
+   if (cmd->current_cs.cs) {
+      unsigned b_ordered = hk_sync_ordered_stages(
+         b_src, b_dst, vk_filter_src_access_flags2(src, src_access),
+         vk_filter_dst_access_flags2(dst, dst_access));
+      if ((cmd->current_cs.cs->sync_stages & b_ordered) ||
+          (hk_cs_is_behind_other(cmd, cmd->current_cs.cs) && b_ordered)) {
+         hk_cs_end_hint(cmd, HK_CS_END_BARRIER);
+         hk_cmd_buffer_end_compute(cmd);
+      }
+   }
+
+   struct hk_sync_event event = {
+      .stream = HK_SYNC_NONE,
+      .src = b_src,
+      .dst = b_dst,
+      .barrier_group = group,
+   };
+   unsigned count =
+      util_dynarray_num_elements(&cmd->sync_events, struct hk_sync_event);
+   assert(cmd->merge_event < count);
+   if (!util_dynarray_grow(&cmd->sync_events, struct hk_sync_event, 1)) {
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+      return;
+   }
+   struct hk_sync_event *events = cmd->sync_events.data;
+   memmove(&events[cmd->merge_event + 1], &events[cmd->merge_event],
+           (count - cmd->merge_event) * sizeof(*events));
+   events[cmd->merge_event] = event;
+   hk_sync_reindex_events(cmd->sync_first_event.data, events, cmd->merge_event,
+                          count + 1);
+   cmd->merge_event++;
+   hk_cmd_propagate_meta_init_barrier(cmd, event.src, event.dst);
+   hk_cmd_propagate_pending_clear_barrier(cmd, event.src, event.dst);
+}
+
+enum hk_deferred_rt_action {
+   HK_DEFERRED_RT_KEEP = 0,
+   HK_DEFERRED_RT_DEFER = 1,
+   HK_DEFERRED_RT_CANCEL = 2,
+};
+
+static VkPipelineStageFlags2
+hk_merge_expand_dst_reach(VkPipelineStageFlags2 dst)
+{
+   VkPipelineStageFlags2 xdst = hk_merge_expand_stages(dst, false);
+   /* DRAW_INDIRECT_BIT also governs vkCmdDispatchIndirect -> COMPUTE_SHADER. */
+   if (dst & VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT)
+      xdst |= VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+   return xdst;
+}
+
+/* Defer ceremonial RT -> SRV barriers on an open merge_cs and cancel/hoist
+ * them when transitioned straight back SRV -> RT with zero intervening GPU
+ * work. Under bindless descriptors (VK_EXT_descriptor_buffer), any draw,
+ * dispatch, transfer, event, query, or non-matching barrier flushes merge_cs
+ * and replays all uncancelled deferred barriers before executing.
+ */
+static bool
+hk_try_handle_deferred_rt_barriers(struct hk_cmd_buffer *cmd,
+                                   const VkDependencyInfo *info)
+{
+   enum { MAX_BATCH = 32 };
+   if (!cmd->merge_cs || cmd->merge_suspended || cmd->merge_empty ||
+       cmd->merge_feedback || cmd->merge_cs->merge_writes ||
+       cmd->merge_pre_cs || cmd->in_meta || cmd->sync_fallback ||
+       cmd->empty_barriers.size ||
+       (info->dependencyFlags & ~VK_DEPENDENCY_BY_REGION_BIT) ||
+       info->memoryBarrierCount || info->bufferMemoryBarrierCount ||
+       info->imageMemoryBarrierCount == 0 ||
+       info->imageMemoryBarrierCount > MAX_BATCH)
+      return false;
+
+   const unsigned deferred_count = util_dynarray_num_elements(
+      &cmd->deferred_rt_barriers, struct hk_deferred_rt_barrier);
+   if (deferred_count > MAX_BATCH)
+      return false;
+   const struct hk_deferred_rt_barrier *deferred =
+      cmd->deferred_rt_barriers.data;
+
+   const VkPipelineStageFlags2 att_stages =
+      VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT |
+      VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
+      VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
+   const VkAccessFlags2 att_access =
+      VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT |
+      VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT |
+      VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
+      VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+   const VkAccessFlags2 srv_read_access =
+      VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_SAMPLED_READ_BIT |
+      VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_UNIFORM_READ_BIT;
+
+   uint8_t action[MAX_BATCH] = {0};
+   uint32_t level_counts[MAX_BATCH] = {0};
+   uint32_t layer_counts[MAX_BATCH] = {0};
+   bool matched[MAX_BATCH] = {0};
+   unsigned cancel_count = 0, defer_count = 0, keep_count = 0;
+   VkPipelineStageFlags2 cancel_xdst = 0;
+
+   for (unsigned i = 0; i < info->imageMemoryBarrierCount; ++i) {
+      const VkImageMemoryBarrier2 *b = &info->pImageMemoryBarriers[i];
+      if (b->oldLayout == VK_IMAGE_LAYOUT_UNDEFINED ||
+          b->srcQueueFamilyIndex != b->dstQueueFamilyIndex ||
+          (b->srcStageMask & VK_PIPELINE_STAGE_2_HOST_BIT) ||
+          (b->dstStageMask & VK_PIPELINE_STAGE_2_HOST_BIT) ||
+          hk_reads_input_attachments(b->dstStageMask, b->dstAccessMask) ||
+          !b->subresourceRange.aspectMask)
+         return false;
+
+      VK_FROM_HANDLE(hk_image, image, b->image);
+      const uint32_t lc =
+         vk_image_subresource_level_count(&image->vk, &b->subresourceRange);
+      const uint32_t ac =
+         vk_image_subresource_layer_count(&image->vk, &b->subresourceRange);
+      if (!lc || !ac)
+         return false;
+      level_counts[i] = lc;
+      layer_counts[i] = ac;
+
+      /* Check raw API access masks (not vk_filter_*, which strips write
+       * accesses from dst and read accesses from src). */
+      const VkAccessFlags2 raw_src = b->srcAccessMask;
+      const VkAccessFlags2 raw_dst = b->dstAccessMask;
+
+      bool found_cancel = false;
+      for (unsigned j = 0; j < deferred_count; ++j) {
+         const struct hk_deferred_rt_barrier *e = &deferred[j];
+         if (e->image == image) {
+            if (!matched[j] && e->aspects == b->subresourceRange.aspectMask &&
+                e->base_level == b->subresourceRange.baseMipLevel &&
+                e->level_count == lc &&
+                e->base_layer == b->subresourceRange.baseArrayLayer &&
+                e->layer_count == ac && b->oldLayout == e->new_layout &&
+                b->newLayout == e->old_layout && !(raw_src & ~srv_read_access) &&
+                b->dstStageMask != 0 &&
+                !(b->dstStageMask & ~hk_merge_graphics_stages()) &&
+                !(raw_dst & ~att_access)) {
+               matched[j] = true;
+               action[i] = HK_DEFERRED_RT_CANCEL;
+               cancel_count++;
+               cancel_xdst |= hk_merge_expand_dst_reach(e->dst) |
+                              hk_merge_expand_dst_reach(b->dstStageMask);
+               found_cancel = true;
+               break;
+            }
+            return false;
+         } else if (hk_image_overlaps(e->image, image)) {
+            return false;
+         }
+      }
+      if (found_cancel)
+         continue;
+
+      if (b->oldLayout != b->newLayout &&
+          hk_rt_barrier_old_layout_is_strict_attachment(
+             b->oldLayout, b->subresourceRange.aspectMask) &&
+          hk_rt_barrier_new_layout_is_srv(b->newLayout,
+                                          b->subresourceRange.aspectMask) &&
+          hk_deferred_rt_image_matches_merge(cmd, image,
+                                             b->subresourceRange.aspectMask) &&
+          b->srcStageMask != 0 &&
+          !(b->srcStageMask &
+            ~(att_stages | VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT)) &&
+          !(raw_src & ~att_access) && b->dstStageMask != 0 &&
+          !(raw_dst & ~srv_read_access)) {
+         action[i] = HK_DEFERRED_RT_DEFER;
+         defer_count++;
+      } else {
+         action[i] = HK_DEFERRED_RT_KEEP;
+         keep_count++;
+      }
+   }
+
+   if (!cancel_count && !defer_count)
+      return false;
+   /* Never hoist KEEP barriers ahead of pre-existing uncancelled deferred
+    * barriers from earlier calls, which could break transitive execution
+    * dependency chains (V1 --B1--> stage --B_keep--> later_stage). Barriers
+    * in the same VkDependencyInfo do not chain with each other, so KEEP
+    * alongside DEFER/CANCEL when all pre-existing deferred entries are
+    * cancelled is sound as long as hoisted KEEP/CANCEL entries use a distinct
+    * barrier_group from newly deferred entries. */
+   if (keep_count && deferred_count > cancel_count)
+      return false;
+   if (deferred_count - cancel_count + defer_count > MAX_BATCH)
+      return false;
+
+   /* Reject intra-call conflicts involving deferred/cancelled images. */
+   for (unsigned i = 0; i < info->imageMemoryBarrierCount; ++i) {
+      VK_FROM_HANDLE(hk_image, img_i, info->pImageMemoryBarriers[i].image);
+      for (unsigned j = i + 1; j < info->imageMemoryBarrierCount; ++j) {
+         if (action[i] == HK_DEFERRED_RT_KEEP &&
+             action[j] == HK_DEFERRED_RT_KEEP)
+            continue;
+         VK_FROM_HANDLE(hk_image, img_j, info->pImageMemoryBarriers[j].image);
+         if (img_i == img_j || hk_image_overlaps(img_i, img_j))
+            return false;
+      }
+   }
+
+   /* Verify every non-deferred/non-cancelled barrier in this batch is safely
+    * keepable on merge_cs without flushing it, using the exact post-cancel
+    * merge_reach that Pass 2 will observe. */
+   const VkPipelineStageFlags2 saved_reach = cmd->merge_reach;
+   cmd->merge_reach |= cancel_xdst;
+   bool keep_ok = true;
+   for (unsigned i = 0; i < info->imageMemoryBarrierCount; ++i) {
+      if (action[i] != HK_DEFERRED_RT_KEEP)
+         continue;
+      const VkImageMemoryBarrier2 *b = &info->pImageMemoryBarriers[i];
+      VK_FROM_HANDLE(hk_image, image, b->image);
+      const VkPipelineStageFlags2 xsrc =
+         hk_merge_expand_stages(b->srcStageMask, true);
+      const VkPipelineStageFlags2 xdst =
+         hk_merge_expand_stages(b->dstStageMask, false);
+      bool att_bar = hk_render_merge_barrier(b->srcStageMask, b->dstStageMask,
+                                             b->srcAccessMask, b->dstAccessMask);
+      bool img_bar = false;
+      if (!att_bar) {
+         cmd->barrier_image = image;
+         cmd->barrier_qfot = false;
+         img_bar = hk_render_merge_image_barrier(
+            cmd, b->srcStageMask, b->dstStageMask, b->dstAccessMask);
+         cmd->barrier_image = NULL;
+      }
+      bool unrelated = !att_bar && !img_bar && !(xsrc & cmd->merge_reach);
+      if (!att_bar && !img_bar && !unrelated) {
+         keep_ok = false;
+         break;
+      }
+      if (!unrelated && (!img_bar || (xsrc & cmd->merge_reach)))
+         cmd->merge_reach |= xdst;
+   }
+   cmd->merge_reach = saved_reach;
+   if (!keep_ok)
+      return false;
+
+   const unsigned sync_needed = 2 * cancel_count + keep_count;
+   if (sync_needed &&
+       (cmd->sync_events.size >
+           UINT_MAX - sync_needed * sizeof(struct hk_sync_event) ||
+        !util_dynarray_ensure_cap(
+           &cmd->sync_events,
+           cmd->sync_events.size + sync_needed * sizeof(struct hk_sync_event)))) {
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+      return true;
+   }
+   if (defer_count &&
+       !util_dynarray_ensure_cap(
+          &cmd->deferred_rt_barriers,
+          cmd->deferred_rt_barriers.size +
+             defer_count * sizeof(struct hk_deferred_rt_barrier))) {
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+      return true;
+   }
+   /* util_dynarray_ensure_cap() above may realloc cmd->deferred_rt_barriers. */
+   deferred = cmd->deferred_rt_barriers.data;
+
+   uint32_t group = 0;
+   if (cancel_count || keep_count) {
+      group = ++cmd->sync_next_group;
+      assert(group != 0);
+   }
+   uint32_t defer_group = 0;
+   if (defer_count) {
+      defer_group = ++cmd->sync_next_group;
+      assert(defer_group != 0);
+   }
+
+   if (cancel_count) {
+      /* Hoist all cancelled B1 entries first (preserving their original order
+       * and barrier groups), then all cancelling B2 entries in group. */
+      for (unsigned j = 0; j < deferred_count; ++j) {
+         if (!matched[j])
+            continue;
+         const struct hk_deferred_rt_barrier *e = &deferred[j];
+         hk_hoist_sync_event_before_merge(cmd, e->src, e->dst, e->src_access,
+                                          e->dst_access, e->group);
+         cmd->merge_cs->merge_hoisted = true;
+         cmd->merge_cs->merge_hoisted_dst |= hk_sync_stage_mask(e->dst, false);
+         cmd->merge_reach |= hk_merge_expand_dst_reach(e->dst);
+      }
+      for (unsigned i = 0; i < info->imageMemoryBarrierCount; ++i) {
+         if (action[i] != HK_DEFERRED_RT_CANCEL)
+            continue;
+         const VkImageMemoryBarrier2 *b = &info->pImageMemoryBarriers[i];
+         hk_hoist_sync_event_before_merge(cmd, b->srcStageMask, b->dstStageMask,
+                                          b->srcAccessMask, b->dstAccessMask,
+                                          group);
+         cmd->merge_cs->merge_hoisted = true;
+         cmd->merge_cs->merge_hoisted_dst |=
+            hk_sync_stage_mask(b->dstStageMask, false);
+         cmd->merge_reach |= hk_merge_expand_dst_reach(b->dstStageMask);
+      }
+
+      struct hk_deferred_rt_barrier *entries = cmd->deferred_rt_barriers.data;
+      unsigned kept = 0;
+      for (unsigned j = 0; j < deferred_count; ++j) {
+         if (!matched[j]) {
+            if (kept != j)
+               entries[kept] = entries[j];
+            kept++;
+         }
+      }
+      cmd->deferred_rt_barriers.size =
+         kept * sizeof(struct hk_deferred_rt_barrier);
+      hk_render_merge_trace("rt->srv->rt cancelled", cancel_count, kept);
+   }
+
+   for (unsigned i = 0; i < info->imageMemoryBarrierCount; ++i) {
+      if (action[i] != HK_DEFERRED_RT_DEFER)
+         continue;
+      const VkImageMemoryBarrier2 *b = &info->pImageMemoryBarriers[i];
+      struct hk_deferred_rt_barrier entry = {
+         .image = hk_image_from_handle(b->image),
+         .aspects = b->subresourceRange.aspectMask,
+         .base_level = b->subresourceRange.baseMipLevel,
+         .level_count = level_counts[i],
+         .base_layer = b->subresourceRange.baseArrayLayer,
+         .layer_count = layer_counts[i],
+         .old_layout = b->oldLayout,
+         .new_layout = b->newLayout,
+         .src = b->srcStageMask,
+         .dst = b->dstStageMask,
+         .src_access = b->srcAccessMask,
+         .dst_access = b->dstAccessMask,
+         .group = defer_group,
+      };
+      util_dynarray_append(&cmd->deferred_rt_barriers, entry);
+      hk_render_merge_trace("rt->srv deferred", b->srcStageMask,
+                            b->dstStageMask);
+   }
+
+   for (unsigned i = 0; i < info->imageMemoryBarrierCount; ++i) {
+      if (action[i] != HK_DEFERRED_RT_KEEP)
+         continue;
+      const VkImageMemoryBarrier2 *b = &info->pImageMemoryBarriers[i];
+      cmd->barrier_image = hk_image_from_handle(b->image);
+      cmd->barrier_qfot = false;
+      hk_cmd_sync_barrier_group(cmd, b->srcStageMask, b->dstStageMask,
+                                b->srcAccessMask, b->dstAccessMask, group);
+      assert(cmd->merge_cs != NULL);
+   }
+   cmd->barrier_image = NULL;
    return true;
 }
 
@@ -1410,6 +1905,11 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
    if (hk_defer_empty_barriers(cmd, pDependencyInfo))
       return;
    if (cmd->empty_barriers.size)
+      hk_cmd_render_merge_flush(cmd);
+
+   if (hk_try_handle_deferred_rt_barriers(cmd, pDependencyInfo))
+      return;
+   if (unlikely(cmd->deferred_rt_barriers.size))
       hk_cmd_render_merge_flush(cmd);
 
    perf_debug(cmd, "Pipeline barrier");

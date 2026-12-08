@@ -107,6 +107,7 @@ reset_cmd(struct hk_cmd_buffer *cmd)
    util_dynarray_clear(&cmd->sync_remap);
    util_dynarray_clear(&cmd->sync_first_event);
    util_dynarray_clear(&cmd->empty_barriers);
+   util_dynarray_clear(&cmd->deferred_rt_barriers);
    util_dynarray_clear(&cmd->pending_meta_inits);
    util_dynarray_clear(&cmd->pending_clears);
    util_dynarray_clear(&cmd->feedback_raw);
@@ -247,6 +248,7 @@ main(void)
    cmd->sync_remap = UTIL_DYNARRAY_INIT;
    cmd->sync_first_event = UTIL_DYNARRAY_INIT;
    cmd->empty_barriers = UTIL_DYNARRAY_INIT;
+   cmd->deferred_rt_barriers = UTIL_DYNARRAY_INIT;
    cmd->pending_meta_inits = UTIL_DYNARRAY_INIT;
    cmd->pending_clears = UTIL_DYNARRAY_INIT;
    cmd->feedback_raw = UTIL_DYNARRAY_INIT;
@@ -1142,6 +1144,7 @@ main(void)
    util_dynarray_fini(&cmd->sync_remap);
    util_dynarray_fini(&cmd->sync_first_event);
    util_dynarray_fini(&cmd->empty_barriers);
+   util_dynarray_fini(&cmd->deferred_rt_barriers);
    util_dynarray_fini(&cmd->pending_meta_inits);
    util_dynarray_fini(&cmd->pending_clears);
    util_dynarray_fini(&cmd->feedback_raw);

@@ -225,6 +225,9 @@ hk_CmdSetEvent2(VkCommandBuffer commandBuffer, VkEvent _event,
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
    VK_FROM_HANDLE(hk_event, event, _event);
 
+   if (unlikely(cmd->deferred_rt_barriers.size))
+      hk_cmd_render_merge_flush(cmd);
+
    hk_event_invalidate_undefined_barriers(cmd, pDependencyInfo);
 
    /* Device-only events are never queried by the host, and hk_CmdWaitEvents2
@@ -270,6 +273,9 @@ hk_CmdResetEvent2(VkCommandBuffer commandBuffer, VkEvent _event,
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
    VK_FROM_HANDLE(hk_event, event, _event);
 
+   if (unlikely(cmd->deferred_rt_barriers.size))
+      hk_cmd_render_merge_flush(cmd);
+
    if (event->device_only)
       return;
 
@@ -305,6 +311,9 @@ hk_CmdWaitEvents2(VkCommandBuffer commandBuffer, uint32_t eventCount,
 
    if (!cmd->in_meta)
       hk_feedback_invalidate(cmd);
+
+   if (unlikely(cmd->deferred_rt_barriers.size))
+      hk_cmd_render_merge_flush(cmd);
 
    hk_apple9_end_native_batch(cmd);
 
