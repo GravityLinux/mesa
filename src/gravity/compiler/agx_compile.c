@@ -381,21 +381,264 @@ agx_apple9_temp_var_fits_in_regs(const nir_variable *var)
    return word_size <= AGX_APPLE9_MAX_REG_ARRAY_BYTES;
 }
 
+#define AGX_APPLE9_MAX_HOT_CONST_DYN_READ_SITES 8u
+
+struct agx_apple9_temp_usage {
+   unsigned max_indirect_len;
+   unsigned dyn_read_sites;
+   bool has_dyn_write;
+   bool has_const_loop_write;
+   bool has_dyn_in_const_write_loop;
+   bool const_write_loops_overflow;
+   unsigned num_const_write_loops;
+   nir_loop *const_write_loops[8];
+};
+
+static struct agx_apple9_temp_usage *
+agx_temp_usage_get(struct hash_table *ht, nir_variable *var)
+{
+   struct hash_entry *e = _mesa_hash_table_search(ht, var);
+   if (e)
+      return e->data;
+   struct agx_apple9_temp_usage *u = rzalloc(ht, struct agx_apple9_temp_usage);
+   _mesa_hash_table_insert(ht, var, u);
+   return u;
+}
+
+static bool
+agx_deref_indirect_info(nir_deref_instr *deref, nir_variable **out_var,
+                        unsigned *out_indirect_len)
+{
+   uint64_t indirect_len = 1;
+   bool has_indirect = false;
+   nir_deref_instr *cur = deref;
+   while (cur && cur->deref_type != nir_deref_type_var) {
+      nir_deref_instr *parent = nir_deref_instr_parent(cur);
+      if (cur->deref_type == nir_deref_type_array) {
+         if (!nir_src_is_const(cur->arr.index)) {
+            has_indirect = true;
+            unsigned len = parent ? glsl_get_length(parent->type) : 0;
+            if (len == 0 || indirect_len > UINT32_MAX / len)
+               indirect_len = UINT32_MAX;
+            else
+               indirect_len *= len;
+         }
+      } else if (cur->deref_type != nir_deref_type_struct) {
+         has_indirect = true;
+         indirect_len = UINT32_MAX;
+      }
+      cur = parent;
+   }
+
+   if (!cur || cur->deref_type != nir_deref_type_var || !cur->var ||
+       cur->var->data.mode != nir_var_function_temp) {
+      *out_var = NULL;
+      *out_indirect_len = 1;
+      return false;
+   }
+
+   *out_var = cur->var;
+   *out_indirect_len = (unsigned)indirect_len;
+   return has_indirect;
+}
+
+static void
+agx_record_const_write_loops(struct agx_apple9_temp_usage *u,
+                             struct util_dynarray *active_loops)
+{
+   u->has_const_loop_write = true;
+   util_dynarray_foreach(active_loops, nir_loop *, lp) {
+      bool found = false;
+      for (unsigned i = 0; i < u->num_const_write_loops; i++) {
+         if (u->const_write_loops[i] == *lp) {
+            found = true;
+            break;
+         }
+      }
+      if (!found) {
+         if (u->num_const_write_loops < ARRAY_SIZE(u->const_write_loops))
+            u->const_write_loops[u->num_const_write_loops++] = *lp;
+         else
+            u->const_write_loops_overflow = true;
+      }
+   }
+}
+
+static bool
+agx_active_loop_has_const_write(const struct agx_apple9_temp_usage *u,
+                                struct util_dynarray *active_loops)
+{
+   unsigned n = util_dynarray_num_elements(active_loops, nir_loop *);
+   if (n == 0)
+      return false;
+   if (u->const_write_loops_overflow)
+      return true;
+   util_dynarray_foreach(active_loops, nir_loop *, lp) {
+      for (unsigned i = 0; i < u->num_const_write_loops; i++) {
+         if (u->const_write_loops[i] == *lp)
+            return true;
+      }
+   }
+   return false;
+}
+
+static void
+agx_collect_temp_usage_cf(struct exec_list *cf_list,
+                          struct util_dynarray *active_loops,
+                          struct hash_table *usage_ht, bool pass_dynamic)
+{
+   foreach_list_typed(nir_cf_node, node, node, cf_list) {
+      switch (node->type) {
+      case nir_cf_node_block: {
+         nir_block *block = nir_cf_node_as_block(node);
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (!pass_dynamic) {
+               if (intr->intrinsic == nir_intrinsic_store_deref &&
+                   util_dynarray_num_elements(active_loops, nir_loop *) > 0) {
+                  nir_variable *var = NULL;
+                  unsigned ind_len = 1;
+                  bool is_ind = agx_deref_indirect_info(
+                     nir_src_as_deref(intr->src[0]), &var, &ind_len);
+                  if (var && !is_ind) {
+                     agx_record_const_write_loops(
+                        agx_temp_usage_get(usage_ht, var), active_loops);
+                  }
+               }
+               continue;
+            }
+
+            if (intr->intrinsic == nir_intrinsic_load_deref) {
+               nir_variable *var = NULL;
+               unsigned ind_len = 1;
+               bool is_ind = agx_deref_indirect_info(
+                  nir_src_as_deref(intr->src[0]), &var, &ind_len);
+               if (var && is_ind) {
+                  struct agx_apple9_temp_usage *u =
+                     agx_temp_usage_get(usage_ht, var);
+                  u->max_indirect_len = MAX2(u->max_indirect_len, ind_len);
+                  u->dyn_read_sites++;
+                  if (agx_active_loop_has_const_write(u, active_loops))
+                     u->has_dyn_in_const_write_loop = true;
+               }
+            } else if (intr->intrinsic == nir_intrinsic_store_deref) {
+               nir_variable *var = NULL;
+               unsigned ind_len = 1;
+               bool is_ind = agx_deref_indirect_info(
+                  nir_src_as_deref(intr->src[0]), &var, &ind_len);
+               if (var && is_ind) {
+                  struct agx_apple9_temp_usage *u =
+                     agx_temp_usage_get(usage_ht, var);
+                  u->max_indirect_len = MAX2(u->max_indirect_len, ind_len);
+                  u->has_dyn_write = true;
+               }
+            } else {
+               unsigned num_srcs = nir_intrinsic_infos[intr->intrinsic].num_srcs;
+               for (unsigned s = 0; s < num_srcs; s++) {
+                  nir_deref_instr *d = nir_src_as_deref(intr->src[s]);
+                  if (!d || d->modes != nir_var_function_temp)
+                     continue;
+                  nir_variable *var = NULL;
+                  unsigned ind_len = 1;
+                  agx_deref_indirect_info(d, &var, &ind_len);
+                  if (var) {
+                     struct agx_apple9_temp_usage *u =
+                        agx_temp_usage_get(usage_ht, var);
+                     u->max_indirect_len = UINT32_MAX;
+                     u->has_dyn_write = true;
+                  }
+               }
+            }
+         }
+         break;
+      }
+      case nir_cf_node_if: {
+         nir_if *nif = nir_cf_node_as_if(node);
+         agx_collect_temp_usage_cf(&nif->then_list, active_loops, usage_ht,
+                                   pass_dynamic);
+         agx_collect_temp_usage_cf(&nif->else_list, active_loops, usage_ht,
+                                   pass_dynamic);
+         break;
+      }
+      case nir_cf_node_loop: {
+         nir_loop *loop = nir_cf_node_as_loop(node);
+         util_dynarray_append(active_loops, loop);
+         agx_collect_temp_usage_cf(&loop->body, active_loops, usage_ht,
+                                   pass_dynamic);
+         (void)util_dynarray_pop(active_loops, nir_loop *);
+         break;
+      }
+      default:
+         break;
+      }
+   }
+}
+
+struct agx_apple9_scratch_cb_ctx {
+   struct hash_table *usage_ht;
+   unsigned total_reg_bytes;
+};
+
+static bool
+agx_apple9_var_is_hot_static_cold_ro(const nir_variable *var,
+                                     const struct agx_apple9_temp_usage *u,
+                                     unsigned word_size)
+{
+   if (!u || glsl_type_is_cmat(var->type))
+      return false;
+   if (word_size > AGX_APPLE9_MAX_TOTAL_REG_ARRAY_BYTES)
+      return false;
+   if (u->max_indirect_len > AGX_APPLE9_MAX_IF_ELSE_ARRAY_LEN)
+      return false;
+   return u->has_const_loop_write && !u->has_dyn_write &&
+          !u->has_dyn_in_const_write_loop &&
+          u->dyn_read_sites <= AGX_APPLE9_MAX_HOT_CONST_DYN_READ_SITES;
+}
+
 static void
 agx_apple9_vars_to_scratch_cb(struct util_dynarray *vars, void *data)
 {
-   unsigned *total_reg_bytes = data;
+   struct agx_apple9_scratch_cb_ctx *ctx = data;
 
-   util_dynarray_foreach(vars, nir_variable *, var_ptr) {
-      nir_variable *var = *var_ptr;
-      if (!agx_apple9_temp_var_fits_in_regs(var))
-         continue;
+   /* Prioritize variables whose hot-loop accesses are entirely constant-indexed
+    * and whose only dynamic derefs are cold read-only selects (e.g. tiled
+    * accumulators with a rolled epilogue). Demoting these to scratch would
+    * emit device-memory loads/stores on every constant-indexed hot-loop op. */
+   for (unsigned pass = 0; pass < 2; pass++) {
+      util_dynarray_foreach(vars, nir_variable *, var_ptr) {
+         nir_variable *var = *var_ptr;
+         if (!var->data.pass_flags || var->data.mode != nir_var_function_temp)
+            continue;
 
-      unsigned word_size = 0, word_align = 0;
-      glsl_get_word_size_align_bytes(var->type, &word_size, &word_align);
-      if (*total_reg_bytes + word_size <= AGX_APPLE9_MAX_TOTAL_REG_ARRAY_BYTES) {
-         var->data.pass_flags = false;
-         *total_reg_bytes += word_size;
+         unsigned word_size = 0, word_align = 0;
+         glsl_get_word_size_align_bytes(var->type, &word_size, &word_align);
+
+         struct hash_entry *e = _mesa_hash_table_search(ctx->usage_ht, var);
+         const struct agx_apple9_temp_usage *u = e ? e->data : NULL;
+
+         bool keep_in_regs = false;
+         if (pass == 0) {
+            keep_in_regs =
+               agx_apple9_var_is_hot_static_cold_ro(var, u, word_size);
+         } else {
+            unsigned max_ind = u ? u->max_indirect_len
+                                 : agx_type_max_array_elems(var->type);
+            keep_in_regs =
+               !glsl_type_is_cmat(var->type) &&
+               max_ind <= AGX_APPLE9_MAX_IF_ELSE_ARRAY_LEN &&
+               word_size <= AGX_APPLE9_MAX_REG_ARRAY_BYTES;
+         }
+
+         if (!keep_in_regs)
+            continue;
+
+         if (ctx->total_reg_bytes + word_size <=
+             AGX_APPLE9_MAX_TOTAL_REG_ARRAY_BYTES) {
+            var->data.pass_flags = false;
+            ctx->total_reg_bytes += word_size;
+         }
       }
    }
 }
@@ -408,10 +651,23 @@ agx_apple9_lower_indirect_temps(nir_shader *nir)
    progress |= nir_lower_var_copies(nir);
    progress |= nir_lower_vars_to_ssa(nir);
 
-   unsigned total_reg_bytes = 0;
+   struct hash_table *usage_ht = _mesa_pointer_hash_table_create(NULL);
+   struct util_dynarray active_loops;
+   util_dynarray_init(&active_loops, NULL);
+   nir_foreach_function_impl(impl, nir) {
+      agx_collect_temp_usage_cf(&impl->body, &active_loops, usage_ht, false);
+      agx_collect_temp_usage_cf(&impl->body, &active_loops, usage_ht, true);
+   }
+   util_dynarray_fini(&active_loops);
+
+   struct agx_apple9_scratch_cb_ctx cb_ctx = {
+      .usage_ht = usage_ht,
+      .total_reg_bytes = 0,
+   };
    progress |= nir_lower_vars_to_scratch_global(
       nir, glsl_get_word_size_align_bytes,
-      agx_apple9_vars_to_scratch_cb, &total_reg_bytes);
+      agx_apple9_vars_to_scratch_cb, &cb_ctx);
+   _mesa_hash_table_destroy(usage_ht, NULL);
 
    if (nir_lower_indirect_derefs_to_if_else_trees(
           nir, nir_var_function_temp, AGX_APPLE9_MAX_IF_ELSE_ARRAY_LEN)) {

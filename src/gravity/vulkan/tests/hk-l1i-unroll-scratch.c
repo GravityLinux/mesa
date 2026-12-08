@@ -895,6 +895,176 @@ test_apple9_compute_preserves_scratch(void)
    }
 }
 
+/* Case 7: A 128 B accumulator (vec2[16]) whose hot-loop accesses are entirely
+ * constant-indexed and whose only dynamic derefs are cold read-only selects in
+ * a separate rolled epilogue stays in registers (scratch=0, 0 spills). Moving
+ * a dynamic read into the hot loop or adding a dynamic write demotes it back
+ * to 128 B scratch. */
+static void
+test_hot_static_cold_ro_accumulator_stays_in_regs(void)
+{
+   for (unsigned mode = 0; mode < 3; mode++) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &apple9_nir_options,
+         mode == 0 ? "cs_hot_static_cold_ro" :
+         mode == 1 ? "cs_hot_dyn_read_scratch" : "cs_cold_dyn_write_scratch");
+      b.shader->info.workgroup_size[0] = 32;
+      b.shader->info.workgroup_size[1] = 1;
+      b.shader->info.workgroup_size[2] = 1;
+      nir_function_impl *impl = nir_shader_get_entrypoint(b.shader);
+
+      nir_variable *sums = nir_local_variable_create(
+         impl, glsl_array_type(glsl_vec2_type(), 16, 0), "sums");
+      nir_variable *k_var = nir_local_variable_create(impl, glsl_uint_type(), "k");
+      nir_variable *e_var = nir_local_variable_create(impl, glsl_uint_type(), "e");
+
+      nir_def *k_lim = nir_load_ubo(&b, 1, 32, nir_imm_int(&b, 0),
+                                    nir_imm_int(&b, 0), .align_mul = 4, .range = 4);
+      nir_def *addr = nir_load_ubo(&b, 1, 64, nir_imm_int(&b, 0),
+                                   nir_imm_int(&b, 8), .align_mul = 8, .range = 8);
+
+      for (unsigned i = 0; i < 16; i++)
+         nir_store_array_var_imm(&b, sums, i, nir_imm_vec2(&b, 0.0f, 0.0f), 0x3);
+
+      /* Hot rolled loop with 16 constant-indexed updates. */
+      nir_store_var(&b, k_var, nir_imm_int(&b, 0), 1);
+      nir_loop *l_hot = nir_push_loop(&b);
+      l_hot->control = nir_loop_control_dont_unroll;
+      {
+         nir_def *k = nir_load_var(&b, k_var);
+         nir_break_if(&b, nir_uge(&b, k, k_lim));
+         nir_def *kf = nir_u2f32(&b, k);
+         nir_def *extra = nir_imm_vec2(&b, 1.0f, 1.0f);
+         if (mode == 1)
+            extra = nir_load_array_var(&b, sums, nir_iand_imm(&b, k, 15));
+         for (unsigned i = 0; i < 16; i++) {
+            nir_def *cur = nir_load_array_var_imm(&b, sums, i);
+            nir_def *upd = nir_fadd(&b, cur,
+                                    nir_fmul(&b, nir_vec2(&b, kf, kf), extra));
+            nir_store_array_var_imm(&b, sums, i, upd, 0x3);
+         }
+         nir_store_var(&b, k_var, nir_iadd_imm(&b, k, 1), 1);
+      }
+      nir_pop_loop(&b, NULL);
+
+      /* Cold rolled epilogue with dynamic index. */
+      nir_store_var(&b, e_var, nir_imm_int(&b, 0), 1);
+      nir_loop *l_epi = nir_push_loop(&b);
+      l_epi->control = nir_loop_control_dont_unroll;
+      {
+         nir_def *e = nir_load_var(&b, e_var);
+         nir_break_if(&b, nir_uge_imm(&b, e, 16));
+         if (mode == 2)
+            nir_store_array_var(&b, sums, e, nir_imm_vec2(&b, 2.0f, 3.0f), 0x3);
+         nir_def *val = nir_load_array_var(&b, sums, e);
+         nir_def *dst = nir_iadd(&b, addr, nir_u2u64(&b, nir_imul_imm(&b, e, 8)));
+         nir_store_global(&b, val, dst, .write_mask = 0x3, .align_mul = 8);
+         nir_store_var(&b, e_var, nir_iadd_imm(&b, e, 1), 1);
+      }
+      nir_pop_loop(&b, NULL);
+
+      NIR_PASS(_, b.shader, agx_apple9_lower_indirect_temps);
+      if (mode == 0) {
+         CHECK(b.shader->scratch_size == 0);
+         CHECK(count_intrinsics(b.shader, nir_intrinsic_load_scratch) == 0);
+         CHECK(count_intrinsics(b.shader, nir_intrinsic_store_scratch) == 0);
+      } else {
+         CHECK(b.shader->scratch_size >= 128);
+         CHECK(count_intrinsics(b.shader, nir_intrinsic_load_scratch) > 0);
+         CHECK(count_intrinsics(b.shader, nir_intrinsic_store_scratch) > 0);
+      }
+
+      agx_preprocess_nir(b.shader);
+      struct agx_shader_part part = {0};
+      struct agx_apple9_compute_profile profile = {0};
+      const char *reason = NULL;
+      CHECK(agx_compile_apple9_tiny(b.shader, &part, &profile, &reason));
+      if (mode == 0)
+         CHECK(part.info.scratch_size == 0);
+      else
+         CHECK(part.info.scratch_size >= 128);
+
+      free(part.binary);
+      ralloc_free(b.shader);
+   }
+}
+
+/* Case 8: A small inner loop (j=0..2) performing parent-driven indirect local
+ * accesses inside an indirect-local loop (i=0..16) must be prioritized in
+ * Tier 0 even when total_est exceeds the regular L1I budget, so it does not
+ * get capped and block the parent loop from unrolling to SSA. */
+static void
+test_inner_component_loop_inside_indirect_unrolls(void)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &apple9_nir_options, "cs_inner_comp_indirect");
+   nir_function_impl *impl = nir_shader_get_entrypoint(b.shader);
+
+   const struct glsl_type *f16v2 = glsl_vector_type(GLSL_TYPE_FLOAT16, 2);
+   nir_variable *sums =
+      nir_local_variable_create(impl, glsl_array_type(f16v2, 16, 0), "sums");
+   nir_variable *iv = nir_local_variable_create(impl, glsl_uint_type(), "i");
+   nir_variable *jv = nir_local_variable_create(impl, glsl_uint_type(), "j");
+   nir_def *handle = nir_imm_int(&b, 0);
+
+   /* Pad base shader past 1,800 (regular L1I budget) but well below 4,096. */
+   nir_def *pad = nir_imm_vec4(&b, 0, 0, 0, 0);
+   for (unsigned k = 0; k < 85; k++) {
+      nir_def *coord = nir_vec4(&b, nir_imm_int(&b, k), nir_imm_int(&b, 0),
+                                nir_imm_int(&b, 0), nir_imm_int(&b, 0));
+      nir_def *px = nir_bindless_image_load(
+         &b, 4, 32, handle, coord, nir_imm_int(&b, 0), nir_imm_int(&b, 0),
+         .image_dim = GLSL_SAMPLER_DIM_2D, .dest_type = nir_type_float32);
+      pad = nir_fadd(&b, pad, px);
+   }
+   nir_def *p16 = nir_f2f16(&b, nir_channel(&b, pad, 0));
+   for (unsigned i = 0; i < 16; i++)
+      nir_store_array_var_imm(&b, sums, i, nir_vec2(&b, p16, p16), 0x3);
+
+   /* Outer i=0..16 (indirect on sums[i]) wrapping inner j=0..2 (bcsel on
+    * components of sums[i], not itself indexing an array deref). */
+   nir_store_var(&b, iv, nir_imm_int(&b, 0), 1);
+   nir_loop *li = nir_push_loop(&b);
+   li->control = nir_loop_control_unroll;
+   {
+      nir_def *i = nir_load_var(&b, iv);
+      nir_break_if(&b, nir_uge_imm(&b, i, 16));
+      nir_store_var(&b, jv, nir_imm_int(&b, 0), 1);
+      nir_loop *lj = nir_push_loop(&b);
+      lj->control = nir_loop_control_unroll;
+      {
+         nir_def *j = nir_load_var(&b, jv);
+         nir_break_if(&b, nir_uge_imm(&b, j, 2));
+         nir_def *v = nir_load_array_var(&b, sums, i);
+         nir_def *el = nir_bcsel(&b, nir_ieq_imm(&b, j, 0),
+                                 nir_channel(&b, v, 0), nir_channel(&b, v, 1));
+         nir_def *clamped = nir_fmax(&b, el, nir_imm_float16(&b, -1.0f));
+         nir_def *nx = nir_bcsel(&b, nir_ieq_imm(&b, j, 0),
+                                 clamped, nir_channel(&b, v, 0));
+         nir_def *ny = nir_bcsel(&b, nir_ieq_imm(&b, j, 1),
+                                 clamped, nir_channel(&b, v, 1));
+         nir_store_array_var(&b, sums, i, nir_vec2(&b, nx, ny), 0x3);
+         nir_store_var(&b, jv, nir_iadd_imm(&b, j, 1), 1);
+      }
+      nir_pop_loop(&b, NULL);
+      nir_store_var(&b, iv, nir_iadd_imm(&b, i, 1), 1);
+   }
+   nir_pop_loop(&b, NULL);
+
+   nir_def *out = nir_f2f32(&b, nir_load_array_var_imm(&b, sums, 7));
+   nir_store_global(&b, out, nir_imm_int64(&b, 0x80000),
+                    .write_mask = 0x3, .align_mul = 4);
+
+   run_early_unroll_loop(b.shader);
+   NIR_PASS(_, b.shader, agx_apple9_lower_indirect_temps);
+   NIR_PASS(_, b.shader, nir_opt_dce);
+   CHECK(shader_loop_count(b.shader) == 0);
+   CHECK(b.shader->scratch_size == 0);
+   CHECK(count_intrinsics(b.shader, nir_intrinsic_load_scratch) == 0);
+   CHECK(count_intrinsics(b.shader, nir_intrinsic_store_scratch) == 0);
+   ralloc_free(b.shader);
+}
+
 int
 main(void)
 {
@@ -906,6 +1076,8 @@ main(void)
    test_l1i_cap_regression_guards();
    test_indirect_temp_scratch_thresholds();
    test_apple9_compute_preserves_scratch();
+   test_hot_static_cold_ro_accumulator_stays_in_regs();
+   test_inner_component_loop_inside_indirect_unrolls();
 
    glsl_type_singleton_decref();
    puts("L1I unroll priority and bounded indirect scratch: pass");

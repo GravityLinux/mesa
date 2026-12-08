@@ -5009,6 +5009,40 @@ hk_apply_l1i_unroll_caps(const nir_shader *nir, nir_function_impl *impl,
       util_dynarray_num_elements(&loops, struct hk_l1i_loop_node);
    struct hk_l1i_loop_node *nodes = util_dynarray_begin(&loops);
 
+   /* nir_opt_loop_unroll cannot unroll an outer loop while any nested loop
+    * remains inside it. If an eligible loop L is nested inside an eligible
+    * indirect-local ancestor P and L itself performs indirect local/IO derefs
+    * driven by P (e.g. a small inner component loop over arr[p]), promote L
+    * to Tier 0 so Tier 1 cannot cap L and block P — provided the combined
+    * expansion of L and P stays bounded within half the regular L1I budget. */
+   for (unsigned i = 0; i < count; i++) {
+      if (!nodes[i].eligible || nodes[i].indirect_local)
+         continue;
+      uint64_t child_single =
+         hk_sat_mul(nodes[i].body_est, nodes[i].trip_count - 1u);
+      for (int p = nodes[i].parent; p >= 0; p = nodes[p].parent) {
+         if (!nodes[p].eligible || !nodes[p].indirect_local)
+            continue;
+         if (max_iter && nodes[p].trip_count > max_iter)
+            continue;
+         uint64_t parent_eff = hk_sat_add(nodes[p].body_est, child_single);
+         uint64_t combined = hk_sat_add(
+            child_single, hk_sat_mul(parent_eff, nodes[p].trip_count - 1u));
+         if (combined > HK_APPLE9_L1I_UNROLL_INSTR_BUDGET / 2u)
+            continue;
+         bool touches_parent_indirect = false;
+         uint64_t dummy_penalty = 0;
+         hk_analyze_loop_indirect_locals_cf(nir, nodes[p].loop,
+                                            &nodes[i].loop->body,
+                                            &touches_parent_indirect,
+                                            &dummy_penalty);
+         if (touches_parent_indirect) {
+            nodes[i].indirect_local = true;
+            break;
+         }
+      }
+   }
+
    /* Allocate L1I unroll budget in two priority tiers:
     *   Tier 0: loops whose own induction variable indexes a local/IO array
     *           (budget = HK_APPLE9_L1I_INDIRECT_UNROLL_INSTR_BUDGET).
