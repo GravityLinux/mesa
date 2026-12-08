@@ -1101,6 +1101,7 @@ hk_resolve_sync(struct hk_cmd_buffer *cmd, struct hk_sync_state *state,
       struct hk_sync_stream *s = &streams[cs->sync_id];
       s->wait = hk_sync_empty();
       s->wait_tiling = hk_sync_empty();
+      s->wait_non_att_render = HK_SYNC_NONE;
       memcpy(s->before, next, sizeof(next));
       s->engine = cs->type == HK_CS_CDM ? HK_SYNC_CDM : HK_SYNC_RENDER;
       s->index = ++next[s->engine];
@@ -1359,17 +1360,42 @@ hk_ioctl_barrier(uint32_t index, uint32_t submitted)
    return rebased == HK_SYNC_NONE ? DRM_ASAHI_BARRIER_NONE : rebased;
 }
 
+struct hk_inter_vdm_merge_state {
+   struct hk_cs *head_cs;
+   struct hk_cs *tail_cs;
+   const struct hk_cs *scissor_cs;
+   const struct hk_cs *dbias_cs;
+   size_t hdr_off;
+   size_t render_off;
+   uint64_t prims;
+   uint32_t waited_vdm;
+   enum u_tristate dbias_is_int;
+   bool att_allows_sampling;
+   bool linear_store;
+   bool att_aliased;
+};
+
+static void
+hk_inter_vdm_merge_reset(struct hk_inter_vdm_merge_state *m)
+{
+   *m = (struct hk_inter_vdm_merge_state){
+      .waited_vdm = HK_SYNC_NONE,
+      .dbias_is_int = U_TRISTATE_UNSET,
+   };
+}
+
 static bool
 hk_can_inter_merge_vdm(struct hk_device *dev, const struct hk_queue_rw_state *rw,
                        uint32_t vdm_tiling_waited_vdm, uint32_t nr_vdm,
-                       bool prev_waited_vdm,
-                       const struct hk_cs *head_cs, struct hk_cs *tail_cs,
-                       const struct hk_cs *scissor_cs,
-                       const struct hk_cs *dbias_cs,
+                       bool queue_had_prior_vdm,
+                       const struct hk_inter_vdm_merge_state *m,
                        struct hk_cs *cs, const struct hk_sync_stream *ws,
                        uint32_t wait_vdm, uint32_t wait_cdm,
-                       const struct hk_cmd_buffer *cmdbuf)
+                       const struct hk_cmd_buffer *cmdbuf,
+                       uint32_t *needed_vdm_out)
 {
+   const struct hk_cs *head_cs = m->head_cs;
+   struct hk_cs *tail_cs = m->tail_cs;
    if ((dev->dev.debug & AGX_DBG_NOMERGE) || !head_cs || !tail_cs)
       return false;
    if (cmdbuf->simultaneous_use || cmdbuf->submit_count != 0 ||
@@ -1377,10 +1403,48 @@ hk_can_inter_merge_vdm(struct hk_device *dev, const struct hk_queue_rw_state *rw
       return false;
    if (wait_cdm != HK_SYNC_NONE)
       return false;
-   if (wait_vdm != HK_SYNC_NONE && wait_vdm < nr_vdm && !prev_waited_vdm)
-      return false;
-   if (ws->wait_tiling.engine[HK_SYNC_RENDER] != HK_SYNC_NONE &&
+
+   /* Any render wait on head_cs (nr_vdm) also subsumes earlier renders
+    * (< nr_vdm) because hk_sync tracks only the latest render producer per
+    * stage. Track the exact earlier VDM index that head_cs must wait on.
+    */
+   assert(wait_vdm == HK_SYNC_NONE || wait_vdm <= nr_vdm);
+   uint32_t needed_vdm = HK_SYNC_NONE;
+   if (wait_vdm != HK_SYNC_NONE) {
+      if (wait_vdm < nr_vdm) {
+         needed_vdm = wait_vdm;
+      } else {
+         needed_vdm = nr_vdm > 1 ? (nr_vdm - 1)
+                                 : (queue_had_prior_vdm ? 0 : HK_SYNC_NONE);
+      }
+   }
+   *needed_vdm_out = needed_vdm;
+
+   const uint32_t wait_tiling = ws->wait_tiling.engine[HK_SYNC_RENDER];
+   if (wait_tiling != HK_SYNC_NONE &&
+       !(vdm_tiling_waited_vdm != HK_SYNC_NONE &&
+         wait_tiling <= vdm_tiling_waited_vdm) &&
        !hk_defer_render_wait(dev, rw, cs, ws, vdm_tiling_waited_vdm))
+      return false;
+
+   /* Refuse to merge across a barrier ordering head_cs (nr_vdm) before cs when
+    * either side could read the other's attachment writes from DRAM in fragment
+    * shaders (sampleable/local-read layouts such as GENERAL, linear buffer
+    * aliases, or aliased/sparse/external VkImages):
+    *  - WAR (head_cs reads via FS -> cs overwrites via attachment output):
+    *    under Vulkan sync rules, COLOR_ATTACHMENT_OUTPUT -> COLOR_ATTACHMENT_OUTPUT
+    *    (att_only) logically includes FRAGMENT_SHADER in srcStageMask and needs
+    *    no access flags for WAR, so reject on ANY render dependency
+    *    (wait_vdm == nr_vdm) whenever the open chain m can sample/alias.
+    *  - RAW (head_cs writes via attachment output -> cs reads via FS):
+    *    requires a non-attachment barrier targeting FRAGMENT_SHADER (or broader),
+    *    so reject on wait_non_att_render == nr_vdm when cs can sample/alias.
+    */
+   if ((wait_vdm == nr_vdm &&
+        (m->att_allows_sampling || m->linear_store || m->att_aliased)) ||
+       (ws->wait_non_att_render == nr_vdm &&
+        (cs->inter_att_allows_sampling || cs->linear_store ||
+         cs->inter_att_aliased)))
       return false;
 
    if (!head_cs->inter_merge_end_ok || !cs->inter_merge_end_ok ||
@@ -1431,18 +1495,18 @@ hk_can_inter_merge_vdm(struct hk_device *dev, const struct hk_queue_rw_state *rw
       return false;
 
    if (cs->cr.dbias_is_int != U_TRISTATE_UNSET &&
-       head_cs->cr.dbias_is_int != U_TRISTATE_UNSET &&
-       head_cs->cr.dbias_is_int != cs->cr.dbias_is_int)
+       m->dbias_is_int != U_TRISTATE_UNSET &&
+       m->dbias_is_int != cs->cr.dbias_is_int)
       return false;
 
-   const size_t min_scissor = MIN2(scissor_cs->scissor.size, cs->scissor.size);
+   const size_t min_scissor = MIN2(m->scissor_cs->scissor.size, cs->scissor.size);
    if (min_scissor > 0 &&
-       memcmp(cs->scissor.data, scissor_cs->scissor.data, min_scissor) != 0)
+       memcmp(cs->scissor.data, m->scissor_cs->scissor.data, min_scissor) != 0)
       return false;
 
-   const size_t min_dbias = MIN2(dbias_cs->depth_bias.size, cs->depth_bias.size);
+   const size_t min_dbias = MIN2(m->dbias_cs->depth_bias.size, cs->depth_bias.size);
    if (min_dbias > 0 &&
-       memcmp(cs->depth_bias.data, dbias_cs->depth_bias.data, min_dbias) != 0)
+       memcmp(cs->depth_bias.data, m->dbias_cs->depth_bias.data, min_dbias) != 0)
       return false;
 
    return true;
@@ -1495,6 +1559,10 @@ hk_rebase_merged_engine_sync(struct hk_sync_state *sync,
       hk_rebase_merged_engine_dep(&sync->pending[s], engine, nr_engine);
       hk_rebase_merged_engine_dep(&sync->cross_frontier[s], engine, nr_engine);
       hk_rebase_merged_engine_dep(&sync->cross_pending[s], engine, nr_engine);
+      if (engine == HK_SYNC_RENDER &&
+          sync->non_att_pending[s] != HK_SYNC_NONE &&
+          sync->non_att_pending[s] > nr_engine)
+         sync->non_att_pending[s]--;
    }
    for (size_t i = 0; i < nr_streams; ++i) {
       if (streams[i].engine == engine && streams[i].index != HK_SYNC_NONE &&
@@ -1504,6 +1572,10 @@ hk_rebase_merged_engine_sync(struct hk_sync_state *sync,
          streams[i].before[engine]--;
       hk_rebase_merged_engine_dep(&streams[i].wait, engine, nr_engine);
       hk_rebase_merged_engine_dep(&streams[i].wait_tiling, engine, nr_engine);
+      if (engine == HK_SYNC_RENDER &&
+          streams[i].wait_non_att_render != HK_SYNC_NONE &&
+          streams[i].wait_non_att_render > nr_engine)
+         streams[i].wait_non_att_render--;
    }
 }
 
@@ -1654,13 +1726,16 @@ queue_submit(struct hk_device *dev, struct hk_queue *queue,
    uint32_t vdm_tiling_waited_vdm = HK_SYNC_NONE;
    const unsigned slice_limit = max_commands_per_submit(dev);
    const uint64_t submit_timeline = queue->drm.timeline_value + 1;
+   bool queue_had_prior_vdm = sync.vdm_unwaited;
+   for (unsigned s = 0; !queue_had_prior_vdm && s < HK_SYNC_STAGE_COUNT; ++s) {
+      if (sync.frontier[s].engine[HK_SYNC_RENDER] != HK_SYNC_NONE ||
+          sync.pending[s].engine[HK_SYNC_RENDER] != HK_SYNC_NONE)
+         queue_had_prior_vdm = true;
+   }
    struct hk_queue_rw_state rw;
    hk_queue_load_rw(queue, &rw);
-   struct hk_cs *merge_head_cs = NULL, *merge_tail_cs = NULL;
-   const struct hk_cs *merge_scissor_cs = NULL, *merge_dbias_cs = NULL;
-   size_t merge_render_off = 0;
-   uint64_t merge_prims = 0;
-   bool merge_waited_vdm = false;
+   struct hk_inter_vdm_merge_state vmerge;
+   hk_inter_vdm_merge_reset(&vmerge);
    struct hk_cs *cdm_head_cs = NULL, *cdm_tail_cs = NULL;
    size_t merge_cdm_off = 0;
    uint16_t *reasons =
@@ -1702,8 +1777,7 @@ queue_submit(struct hk_device *dev, struct hk_queue *queue,
             slice_cmds = 0;
             slice_waits_vdm = false;
             slice_waits_cdm = false;
-            merge_head_cs = merge_tail_cs = NULL;
-            merge_scissor_cs = merge_dbias_cs = NULL;
+            hk_inter_vdm_merge_reset(&vmerge);
             cdm_head_cs = cdm_tail_cs = NULL;
          }
          const struct hk_sync_dep *wait = &streams[cs->sync_id].wait;
@@ -1766,36 +1840,65 @@ queue_submit(struct hk_device *dev, struct hk_queue *queue,
             continue;
          }
 
+         uint32_t needed_vdm = HK_SYNC_NONE;
          if (cs->type == HK_CS_VDM && !injected_cdm_wait &&
              hk_can_inter_merge_vdm(dev, &rw, vdm_tiling_waited_vdm, nr_vdm,
-                                    merge_waited_vdm, merge_head_cs,
-                                    merge_tail_cs, merge_scissor_cs,
-                                    merge_dbias_cs, cs, &streams[cs->sync_id],
-                                    wait_vdm, wait_cdm, cmdbuf)) {
-            uint32_t *tail_term = (uint32_t *)merge_tail_cs->current - 8;
+                                    queue_had_prior_vdm, &vmerge, cs,
+                                    &streams[cs->sync_id], wait_vdm, wait_cdm,
+                                    cmdbuf, &needed_vdm)) {
+            uint32_t *tail_term = (uint32_t *)vmerge.tail_cs->current - 8;
             agx_vdm_jump(tail_term, cs->addr - AGX_APPLE9_RENDER_CONTEXT_BASE);
-            merge_tail_cs->inter_patched_jump = true;
+            vmerge.tail_cs->inter_patched_jump = true;
             struct drm_asahi_cmd_render *prev_cmd =
-               (struct drm_asahi_cmd_render *)((char *)payload.data + merge_render_off);
-            merge_prims += cs->primitive_count;
-            if ((prev_cmd->flags & DRM_ASAHI_RENDER_FEW_PRIMITIVES) &&
-                !agx_has_few_primitives(merge_prims))
-               prev_cmd->flags &= ~DRM_ASAHI_RENDER_FEW_PRIMITIVES;
-            if (cs->cr.dbias_is_int == U_TRISTATE_YES)
-               prev_cmd->flags |= DRM_ASAHI_RENDER_DBIAS_IS_INT;
-            if (cs->scissor.size > merge_scissor_cs->scissor.size) {
-               prev_cmd->isp_scissor_base = cs->uploaded_scissor;
-               merge_scissor_cs = cs;
+               (struct drm_asahi_cmd_render *)((char *)payload.data +
+                                               vmerge.render_off);
+            if (needed_vdm != HK_SYNC_NONE &&
+                (vmerge.waited_vdm == HK_SYNC_NONE ||
+                 vmerge.waited_vdm < needed_vdm)) {
+               struct drm_asahi_cmd_header *prev_hdr =
+                  (struct drm_asahi_cmd_header *)((char *)payload.data +
+                                                  vmerge.hdr_off);
+               prev_hdr->vdm_barrier = hk_ioctl_barrier(needed_vdm, slice_vdm);
+               slice_waits_vdm |= prev_hdr->vdm_barrier == 0;
+               if (vmerge.waited_vdm == HK_SYNC_NONE &&
+                   (dev->dev.params.features &
+                    DRM_ASAHI_FEATURE_FRAGMENT_BARRIER)) {
+                  prev_cmd->flags |= DRM_ASAHI_RENDER_VDM_BARRIER_FRAGMENT;
+               }
+               vmerge.waited_vdm = needed_vdm;
+               if (!(prev_cmd->flags & DRM_ASAHI_RENDER_VDM_BARRIER_FRAGMENT) &&
+                   (vdm_tiling_waited_vdm == HK_SYNC_NONE ||
+                    vdm_tiling_waited_vdm < needed_vdm)) {
+                  vdm_tiling_waited_vdm = needed_vdm;
+               }
             }
-            if (cs->depth_bias.size > merge_dbias_cs->depth_bias.size) {
+            vmerge.prims += cs->primitive_count;
+            if ((prev_cmd->flags & DRM_ASAHI_RENDER_FEW_PRIMITIVES) &&
+                !agx_has_few_primitives(vmerge.prims))
+               prev_cmd->flags &= ~DRM_ASAHI_RENDER_FEW_PRIMITIVES;
+            if (cs->cr.dbias_is_int != U_TRISTATE_UNSET) {
+               assert(vmerge.dbias_is_int == U_TRISTATE_UNSET ||
+                      vmerge.dbias_is_int == cs->cr.dbias_is_int);
+               vmerge.dbias_is_int = cs->cr.dbias_is_int;
+               if (vmerge.dbias_is_int == U_TRISTATE_YES)
+                  prev_cmd->flags |= DRM_ASAHI_RENDER_DBIAS_IS_INT;
+            }
+            vmerge.att_allows_sampling |= cs->inter_att_allows_sampling;
+            vmerge.linear_store |= cs->linear_store;
+            vmerge.att_aliased |= cs->inter_att_aliased;
+            if (cs->scissor.size > vmerge.scissor_cs->scissor.size) {
+               prev_cmd->isp_scissor_base = cs->uploaded_scissor;
+               vmerge.scissor_cs = cs;
+            }
+            if (cs->depth_bias.size > vmerge.dbias_cs->depth_bias.size) {
                prev_cmd->isp_dbias_base = cs->uploaded_zbias;
-               merge_dbias_cs = cs;
+               vmerge.dbias_cs = cs;
             }
             hk_track_render_writes(dev, queue, &rw, cs, &streams[cs->sync_id],
                                    true, submit_timeline);
             hk_rebase_merged_engine_sync(&sync, streams, nr_cmdbuf_streams,
                                          HK_SYNC_RENDER, nr_vdm);
-            merge_tail_cs = cs;
+            vmerge.tail_cs = cs;
             continue;
          }
 
@@ -1813,6 +1916,7 @@ queue_submit(struct hk_device *dev, struct hk_queue *queue,
           struct drm_asahi_cmd_header *hdr_slot =
              util_dynarray_grow(&payload, struct drm_asahi_cmd_header, 1);
           if (!hdr_slot) {
+             free(reasons);
              free(streams);
              util_dynarray_fini(&payload);
              STACK_ARRAY_FINISH(syncs);
@@ -1839,6 +1943,7 @@ queue_submit(struct hk_device *dev, struct hk_queue *queue,
             struct drm_asahi_cmd_compute *cmd_slot =
                util_dynarray_grow(&payload, struct drm_asahi_cmd_compute, 1);
             if (!cmd_slot) {
+               free(reasons);
                free(streams);
                util_dynarray_fini(&payload);
                STACK_ARRAY_FINISH(syncs);
@@ -1846,8 +1951,7 @@ queue_submit(struct hk_device *dev, struct hk_queue *queue,
             }
             *cmd_slot = cmd;
             nr_cdm++;
-            merge_head_cs = merge_tail_cs = NULL;
-            merge_scissor_cs = merge_dbias_cs = NULL;
+            hk_inter_vdm_merge_reset(&vmerge);
             cdm_head_cs = cdm_tail_cs = cs;
             merge_cdm_off = (char *)cmd_slot - (char *)payload.data;
          } else {
@@ -1900,6 +2004,7 @@ queue_submit(struct hk_device *dev, struct hk_queue *queue,
             struct drm_asahi_cmd_render *cmd_slot =
                util_dynarray_grow(&payload, struct drm_asahi_cmd_render, 1);
             if (!cmd_slot) {
+               free(reasons);
                free(streams);
                util_dynarray_fini(&payload);
                STACK_ARRAY_FINISH(syncs);
@@ -1907,11 +2012,20 @@ queue_submit(struct hk_device *dev, struct hk_queue *queue,
             }
             *cmd_slot = cmd;
             nr_vdm++;
-            merge_head_cs = merge_tail_cs = cs;
-            merge_scissor_cs = merge_dbias_cs = cs;
-            merge_render_off = (char *)cmd_slot - (char *)payload.data;
-            merge_prims = cs->primitive_count;
-            merge_waited_vdm = wait_vdm != HK_SYNC_NONE;
+            vmerge = (struct hk_inter_vdm_merge_state){
+               .head_cs = cs,
+               .tail_cs = cs,
+               .scissor_cs = cs,
+               .dbias_cs = cs,
+               .hdr_off = last_cmd_offset,
+               .render_off = (char *)cmd_slot - (char *)payload.data,
+               .prims = cs->primitive_count,
+               .waited_vdm = wait_vdm,
+               .dbias_is_int = cs->cr.dbias_is_int,
+               .att_allows_sampling = cs->inter_att_allows_sampling,
+               .linear_store = cs->linear_store,
+               .att_aliased = cs->inter_att_aliased,
+            };
             cdm_head_cs = cdm_tail_cs = NULL;
          }
       }

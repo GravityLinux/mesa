@@ -74,6 +74,11 @@ struct hk_sync_state {
     */
    struct hk_sync_dep cross_frontier[HK_SYNC_STAGE_COUNT];
    struct hk_sync_dep cross_pending[HK_SYNC_STAGE_COUNT];
+   /* Latest render producer ordered into each stage by a barrier that is not
+    * strictly attachment-only (e.g. shader read, input attachment, WAR, or
+    * general memory/execution barrier).
+    */
+   uint32_t non_att_pending[HK_SYNC_STAGE_COUNT];
    /* True when a previously submitted VDM has not yet been waited on by any
     * compute command on this queue.
     */
@@ -89,6 +94,10 @@ struct hk_sync_event {
    uint32_t stream;
    unsigned src, dst;
    uint32_t barrier_group;
+   /* For barrier events (stream == HK_SYNC_NONE): true when the barrier only
+    * orders render-pass attachment accesses (no shader/input-attachment reads).
+    */
+   bool att_only;
 };
 
 /* Index raw stream IDs while recording. Barriers carry no stream ID. */
@@ -135,6 +144,10 @@ struct hk_sync_stream {
     * rest may be deferred to its fragment stage.
     */
    struct hk_sync_dep wait_tiling;
+   /* Latest render producer ordered before this stream by a non-attachment-only
+    * barrier (or HK_SYNC_NONE if all render dependencies are attachment-only).
+    */
+   uint32_t wait_non_att_render;
    uint32_t before[HK_SYNC_ENGINE_COUNT];
    uint32_t index;
    enum hk_sync_engine engine;
@@ -152,13 +165,17 @@ hk_sync_empty(void)
 }
 
 static inline void
+hk_sync_join_u32(uint32_t *dst, uint32_t src)
+{
+   if (src != HK_SYNC_NONE && (*dst == HK_SYNC_NONE || *dst < src))
+      *dst = src;
+}
+
+static inline void
 hk_sync_join(struct hk_sync_dep *dst, struct hk_sync_dep src)
 {
-   for (unsigned e = 0; e < HK_SYNC_ENGINE_COUNT; ++e) {
-      if (src.engine[e] != HK_SYNC_NONE &&
-          (dst->engine[e] == HK_SYNC_NONE || dst->engine[e] < src.engine[e]))
-         dst->engine[e] = src.engine[e];
-   }
+   for (unsigned e = 0; e < HK_SYNC_ENGINE_COUNT; ++e)
+      hk_sync_join_u32(&dst->engine[e], src.engine[e]);
 }
 
 static inline void
@@ -169,6 +186,7 @@ hk_sync_init(struct hk_sync_state *state)
       state->pending[s] = hk_sync_empty();
       state->cross_frontier[s] = hk_sync_empty();
       state->cross_pending[s] = hk_sync_empty();
+      state->non_att_pending[s] = HK_SYNC_NONE;
    }
    state->vdm_unwaited = false;
    state->cdm_unwaited = false;
@@ -180,25 +198,52 @@ hk_sync_init(struct hk_sync_state *state)
  * action commands (including across empty command buffers).
  */
 static inline void
-hk_sync_barrier(struct hk_sync_state *state, unsigned src, unsigned dst)
+hk_sync_barrier_ex(struct hk_sync_state *state, unsigned src, unsigned dst,
+                   bool att_only)
 {
    struct hk_sync_dep dep = hk_sync_empty();
    struct hk_sync_dep cross_dep = hk_sync_empty();
+   uint32_t non_att_dep = HK_SYNC_NONE;
    for (unsigned s = 0; s < HK_SYNC_STAGE_COUNT; ++s) {
       if (src & (1u << s)) {
          hk_sync_join(&dep, state->frontier[s]);
          hk_sync_join(&dep, state->pending[s]);
          hk_sync_join(&cross_dep, state->cross_frontier[s]);
          hk_sync_join(&cross_dep, state->cross_pending[s]);
+         hk_sync_join_u32(&non_att_dep, state->non_att_pending[s]);
       }
    }
+   if (!att_only)
+      hk_sync_join_u32(&non_att_dep, dep.engine[HK_SYNC_RENDER]);
 
    for (unsigned s = 0; s < HK_SYNC_STAGE_COUNT; ++s) {
       if (dst & (1u << s)) {
          hk_sync_join(&state->pending[s], dep);
          hk_sync_join(&state->cross_pending[s], cross_dep);
+         hk_sync_join_u32(&state->non_att_pending[s], non_att_dep);
       }
    }
+}
+
+static inline void
+hk_sync_barrier(struct hk_sync_state *state, unsigned src, unsigned dst)
+{
+   hk_sync_barrier_ex(state, src, dst, false);
+}
+
+static inline uint32_t
+hk_sync_pending_non_att_render(const struct hk_sync_state *state,
+                               unsigned stages, enum hk_sync_engine engine,
+                               uint32_t index)
+{
+   uint32_t dep = HK_SYNC_NONE;
+   for (unsigned s = 0; s < HK_SYNC_STAGE_COUNT; ++s) {
+      if (stages & (1u << s))
+         hk_sync_join_u32(&dep, state->non_att_pending[s]);
+   }
+   if (engine == HK_SYNC_RENDER && dep == index)
+      dep = HK_SYNC_NONE;
+   return dep;
 }
 
 static inline struct hk_sync_dep
@@ -300,6 +345,8 @@ hk_sync_next_submit_waited2(struct hk_sync_state *state,
                   : 0;
          }
       }
+      if (state->non_att_pending[s] != HK_SYNC_NONE)
+         state->non_att_pending[s] = 0;
    }
    if (nr_vdm > 0)
       state->vdm_unwaited = (cdm_waited_vdm == HK_SYNC_NONE || cdm_waited_vdm < nr_vdm);

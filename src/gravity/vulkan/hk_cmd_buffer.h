@@ -607,6 +607,11 @@ struct hk_cs {
     * Its fragment dependency must also follow the render when it closes.
     */
    bool merge_attachment_barrier;
+   /* One of those moved attachment barriers targeted FRAGMENT_SHADER (not
+    * strictly attachment stages), so the trailing barrier must not be marked
+    * att_only.
+    */
+   bool merge_attachment_non_att;
    /* Destination sync domains of any hoisted image barrier whose source scope
     * intersects this render; preserved after the render when it closes.
     */
@@ -781,6 +786,11 @@ struct hk_cs {
    bool inter_merge_no_clear;
    bool inter_merge_end_ok;
    bool inter_elided_partial_load;
+   /* Any non-read-only attachment uses a layout that allows shader/input
+    * sampling (e.g. GENERAL, RENDERING_LOCAL_READ, FEEDBACK_LOOP), or may
+    * alias another VkImage/VkBuffer in device memory. */
+   bool inter_att_allows_sampling;
+   bool inter_att_aliased;
    uint32_t inter_store_mask;
    uint8_t inter_ds_store_mask;
    uint8_t inter_raw_color_mask;
@@ -876,7 +886,9 @@ hk_cs_merge_cdm(struct hk_cs *a, const struct hk_cs *b,
    }
 
    agx_cdm_jump(a->current, b->addr);
+   a->chunk = b->chunk;
    a->current = b->current;
+   a->end = b->end;
    a->stream_linked = true;
    a->end_flush = b->end_flush;
 
@@ -1371,6 +1383,9 @@ bool hk_render_merge_key_init(struct hk_render_merge_key *key,
                               struct hk_image_view *depth,
                               struct hk_image_view *stencil, uint8_t ds_read_only,
                               VkRect2D area);
+void hk_render_classify_inter_merge_attachments(
+   const VkRenderingInfo *pRenderingInfo, bool *att_allows_sampling,
+   bool *att_aliased);
 void hk_cmd_empty_barriers_flush(struct hk_cmd_buffer *cmd, bool merge);
 void hk_cmd_render_merge_flush_why(struct hk_cmd_buffer *cmd, const char *why);
 struct hk_cs *hk_render_merge_pre_cs(struct hk_cmd_buffer *cmd, unsigned stages);
@@ -1732,6 +1747,7 @@ hk_cmd_buffer_end_graphics(struct hk_cmd_buffer *cmd)
     * empty-render optimization needs that pass's render state back. */
    const bool restore = cs && cs == cmd->merge_cs && cmd->merge_empty;
    const bool attachment_barrier = cs && cs->merge_attachment_barrier;
+   const bool attachment_non_att = cs && cs->merge_attachment_non_att;
    const unsigned hoisted_dst = cs ? cs->merge_hoisted_dst : 0;
    cmd->merge_cs = NULL;
    cmd->merge_empty = false;
@@ -1824,6 +1840,7 @@ hk_cmd_buffer_end_graphics(struct hk_cmd_buffer *cmd)
          .src = hk_sync_stage_mask(VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
                                    true),
          .dst = trailing_dst,
+         .att_only = (hoisted_dst == 0 && !attachment_non_att),
       };
       (void)hk_cmd_sync_append_event(cmd, event);
    }

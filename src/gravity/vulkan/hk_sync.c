@@ -42,7 +42,7 @@ hk_sync_resolve(struct hk_sync_state *state,
          const struct hk_sync_event *ev = &events[i];
          if (ev->stream == HK_SYNC_NONE) {
             if (ev->barrier_group == 0) {
-               hk_sync_barrier(state, ev->src, ev->dst);
+               hk_sync_barrier_ex(state, ev->src, ev->dst, ev->att_only);
                group = 0;
             } else {
                /* Barriers in one VkDependencyInfo do not form chains with
@@ -58,12 +58,14 @@ hk_sync_resolve(struct hk_sync_state *state,
                   group_source.cross_frontier[s] = state->cross_frontier[s];
                }
                struct hk_sync_state scoped = group_source;
-               hk_sync_barrier(&scoped, ev->src, ev->dst);
+               hk_sync_barrier_ex(&scoped, ev->src, ev->dst, ev->att_only);
                for (unsigned s = 0; s < HK_SYNC_STAGE_COUNT; ++s) {
                   if (ev->dst & (1u << s)) {
                      hk_sync_join(&state->pending[s], scoped.pending[s]);
                      hk_sync_join(&state->cross_pending[s],
                                   scoped.cross_pending[s]);
+                     hk_sync_join_u32(&state->non_att_pending[s],
+                                      scoped.non_att_pending[s]);
                   }
                }
             }
@@ -86,6 +88,10 @@ hk_sync_resolve(struct hk_sync_state *state,
             hk_sync_join(&s->wait_tiling,
                          hk_sync_pending(state, ev->dst & HK_SYNC_TILING,
                                          s->engine, s->index));
+            hk_sync_join_u32(&s->wait_non_att_render,
+                             hk_sync_pending_non_att_render(state, ev->dst,
+                                                            s->engine,
+                                                            s->index));
          }
          struct hk_sync_dep dep = hk_sync_work(state, ev->dst, s->engine, s->index);
          hk_sync_join(&s->wait, dep);
@@ -108,6 +114,7 @@ hk_sync_resolve(struct hk_sync_state *state,
             continue;
          s->wait = (struct hk_sync_dep){{s->before[0], s->before[1]}};
          s->wait_tiling = s->wait;
+         s->wait_non_att_render = s->before[HK_SYNC_RENDER];
          hk_sync_work(state, HK_SYNC_ALL_DOMAINS, s->engine, s->index);
       }
       hk_sync_barrier(state, HK_SYNC_ALL_DOMAINS, HK_SYNC_ALL_DOMAINS);

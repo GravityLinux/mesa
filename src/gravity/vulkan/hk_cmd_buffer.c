@@ -1035,6 +1035,8 @@ hk_cmd_sync_barrier_group(struct hk_cmd_buffer *cmd,
                    hk_sync_stage_mask(VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, true));
             assert(hk_sync_stage_mask(dst, false) == HK_SYNC_FRAGMENT);
             cmd->merge_cs->merge_attachment_barrier = true;
+            cmd->merge_cs->merge_attachment_non_att |=
+               !!(dst & VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT);
          }
          if (image_barrier) {
             perf_debug(cmd, "Hoisting an image barrier ahead of the open render");
@@ -1073,6 +1075,9 @@ hk_cmd_sync_barrier_group(struct hk_cmd_buffer *cmd,
             .src = hk_sync_stage_mask(src, true),
             .dst = hk_sync_stage_mask(dst, false),
             .barrier_group = group,
+            .att_only = !cmd->in_meta && !input_read && !image_barrier &&
+                        !unrelated &&
+                        !(dst & VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT),
          };
          unsigned count =
             util_dynarray_num_elements(&cmd->sync_events, struct hk_sync_event);
@@ -1186,6 +1191,11 @@ hk_cmd_sync_barrier_group(struct hk_cmd_buffer *cmd,
       .src = src_stages,
       .dst = dst_stages,
       .barrier_group = group,
+      .att_only = !cmd->in_meta &&
+                  !hk_reads_input_attachments(dst, raw_dst_access) &&
+                  hk_render_merge_barrier(src, dst, raw_src_access,
+                                          raw_dst_access) &&
+                  !(dst & VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT),
    };
    hk_cmd_propagate_meta_init_barrier(cmd, src_stages, dst_stages);
 }

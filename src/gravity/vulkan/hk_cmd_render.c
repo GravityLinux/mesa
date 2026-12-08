@@ -1386,6 +1386,62 @@ hk_CmdSetAttachmentFeedbackLoopEnableEXT(VkCommandBuffer commandBuffer,
       cmd->state.gfx.render.feedback = true;
 }
 
+static bool
+hk_image_view_has_att_alias(const struct hk_image_view *view)
+{
+   const struct vk_image *img = view->vk.image;
+   const struct hk_image *hk_img = container_of(img, struct hk_image, vk);
+   return hk_img->has_unsafe_alias ||
+          img->tiling != VK_IMAGE_TILING_OPTIMAL ||
+          img->external_handle_types != 0 ||
+          (img->create_flags & (VK_IMAGE_CREATE_ALIAS_BIT |
+                                VK_IMAGE_CREATE_SPARSE_BINDING_BIT)) != 0 ||
+          hk_img->planes[view->planes[0].image_plane].layout.tiling ==
+             AIL_TILING_LINEAR;
+}
+
+void
+hk_render_classify_inter_merge_attachments(
+   const VkRenderingInfo *pRenderingInfo, bool *att_allows_sampling,
+   bool *att_aliased)
+{
+   bool allows_sampling = false;
+   bool aliased = false;
+   for (uint32_t i = 0; i < MIN2(pRenderingInfo->colorAttachmentCount, HK_MAX_RTS); i++) {
+      const VkRenderingAttachmentInfo *a = &pRenderingInfo->pColorAttachments[i];
+      if (!a->imageView)
+         continue;
+      if (!hk_attachment_is_read_only_layout(pRenderingInfo, a,
+                                             VK_IMAGE_ASPECT_COLOR_BIT)) {
+         if (hk_layout_allows_sampling(a->imageLayout,
+                                       VK_IMAGE_ASPECT_COLOR_BIT))
+            allows_sampling = true;
+         const struct hk_image_view *view =
+            hk_image_view_from_handle(a->imageView);
+         if (hk_image_view_has_att_alias(view))
+            aliased = true;
+      }
+   }
+   const VkRenderingAttachmentInfo *ds[2] = {
+      pRenderingInfo->pDepthAttachment, pRenderingInfo->pStencilAttachment};
+   for (unsigned i = 0; i < 2; ++i) {
+      if (!ds[i] || !ds[i]->imageView)
+         continue;
+      VkImageAspectFlagBits aspect =
+         i ? VK_IMAGE_ASPECT_STENCIL_BIT : VK_IMAGE_ASPECT_DEPTH_BIT;
+      if (!hk_attachment_is_read_only_layout(pRenderingInfo, ds[i], aspect)) {
+         if (hk_layout_allows_sampling(ds[i]->imageLayout, aspect))
+            allows_sampling = true;
+         const struct hk_image_view *view =
+            hk_image_view_from_handle(ds[i]->imageView);
+         if (hk_image_view_has_att_alias(view))
+            aliased = true;
+      }
+   }
+   *att_allows_sampling = allows_sampling;
+   *att_aliased = aliased;
+}
+
 VKAPI_ATTR void VKAPI_CALL
 hk_CmdBeginRendering(VkCommandBuffer commandBuffer,
                      const VkRenderingInfo *pRenderingInfo)
@@ -1515,6 +1571,10 @@ hk_CmdBeginRendering(VkCommandBuffer commandBuffer,
             render->ds_read_only |= BITFIELD_BIT(i);
       }
    }
+   bool att_allows_sampling = false;
+   bool att_aliased = false;
+   hk_render_classify_inter_merge_attachments(
+      pRenderingInfo, &att_allows_sampling, &att_aliased);
    const VkRenderingAttachmentInfo *feedback_att[HK_MAX_RTS + 2] = {
       pRenderingInfo->pDepthAttachment, pRenderingInfo->pStencilAttachment};
    for (uint32_t i = 0; i < MIN2(pRenderingInfo->colorAttachmentCount, HK_MAX_RTS); i++)
@@ -1821,6 +1881,8 @@ hk_CmdBeginRendering(VkCommandBuffer commandBuffer,
       render->feedback_read_aspects |= cmd->merge_feedback_read_aspects;
       render->resumed = true;
       cmd->merge_cs->linear_store |= render->linear_store;
+      cmd->merge_cs->inter_att_allows_sampling |= att_allows_sampling;
+      cmd->merge_cs->inter_att_aliased |= att_aliased;
       hk_cs_merge_written_images(cmd->merge_cs, render);
       hk_render_inherit_empty_clears(cmd);
       cmd->merge_cs = NULL;
@@ -1841,6 +1903,8 @@ hk_CmdBeginRendering(VkCommandBuffer commandBuffer,
       render->feedback |= cmd->merge_feedback;
       render->merge_reach = cmd->merge_reach;
       cmd->merge_cs->linear_store |= render->linear_store;
+      cmd->merge_cs->inter_att_allows_sampling |= att_allows_sampling;
+      cmd->merge_cs->inter_att_aliased |= att_aliased;
       hk_cs_merge_written_images(cmd->merge_cs, render);
       hk_render_inherit_empty_clears(cmd);
       cmd->merge_cs = NULL;
@@ -1860,6 +1924,8 @@ hk_CmdBeginRendering(VkCommandBuffer commandBuffer,
    cs->cr.bg.main = render->cr.bg.main;
    cs->cr.zls_control = render->cr.zls_control;
    cs->linear_store = render->linear_store;
+   cs->inter_att_allows_sampling = att_allows_sampling;
+   cs->inter_att_aliased = att_aliased;
    hk_cs_merge_written_images(cs, render);
    cs->is_first_cs = true;
 

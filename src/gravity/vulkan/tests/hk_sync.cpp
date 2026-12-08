@@ -20,6 +20,7 @@ protected:
       hk_sync_stream s = {};
       s.wait = hk_sync_empty();
       s.wait_tiling = hk_sync_empty();
+      s.wait_non_att_render = HK_SYNC_NONE;
       s.before[0] = next[0];
       s.before[1] = next[1];
       s.engine = engine;
@@ -34,9 +35,9 @@ protected:
       events.push_back({id, 0, stages});
    }
 
-   void barrier(unsigned src, unsigned dst)
+   void barrier(unsigned src, unsigned dst, bool att_only = false)
    {
-      events.push_back({HK_SYNC_NONE, src, dst});
+      events.push_back({HK_SYNC_NONE, src, dst, 0, att_only});
    }
 
    bool resolve(bool fallback = false)
@@ -757,4 +758,131 @@ TEST_F(Sync, VdmUnwaitedSymmetricTracking)
                                /*cdm_waited_vdm=*/HK_SYNC_NONE, /*nr_vdm=*/0,
                                /*nr_cdm=*/2);
    EXPECT_FALSE(state.vdm_unwaited);
+}
+
+TEST_F(Sync, AttachmentOnlyVsNonAttachmentRenderBarrierTracking)
+{
+   /* Attachment-only barrier orders render passes without flagging a
+    * fragment-shader/memory-read dependency on the immediately preceding pass. */
+   unsigned r1 = stream(HK_SYNC_RENDER);
+   unsigned r2 = stream(HK_SYNC_RENDER);
+   unsigned r3 = stream(HK_SYNC_RENDER);
+   work(r1, HK_SYNC_GRAPHICS);
+   barrier(HK_SYNC_GRAPHICS | HK_SYNC_DRAW_INDIRECT, HK_SYNC_FRAGMENT,
+           /*att_only=*/true);
+   work(r2, HK_SYNC_GRAPHICS);
+   /* Non-attachment barrier (e.g. COLOR_ATTACHMENT_OUTPUT -> FRAGMENT_SHADER)
+    * records wait_non_att_render on r2. */
+   barrier(HK_SYNC_GRAPHICS | HK_SYNC_DRAW_INDIRECT, HK_SYNC_FRAGMENT,
+           /*att_only=*/false);
+   work(r3, HK_SYNC_GRAPHICS);
+   ASSERT_TRUE(resolve());
+   expect(r2, 1, HK_SYNC_NONE);
+   EXPECT_EQ(streams[r2].wait_non_att_render, HK_SYNC_NONE);
+   expect(r3, 2, HK_SYNC_NONE);
+   EXPECT_EQ(streams[r3].wait_non_att_render, 2u);
+}
+
+TEST_F(Sync, NonAttachmentBarrierPropagatesThroughChainedAttachmentBarrier)
+{
+   unsigned r1 = stream(HK_SYNC_RENDER);
+   unsigned r2 = stream(HK_SYNC_RENDER);
+   work(r1, HK_SYNC_GRAPHICS);
+   barrier(HK_SYNC_GRAPHICS, HK_SYNC_FRAGMENT, /*att_only=*/false);
+   barrier(HK_SYNC_FRAGMENT, HK_SYNC_FRAGMENT, /*att_only=*/true);
+   work(r2, HK_SYNC_GRAPHICS);
+   ASSERT_TRUE(resolve());
+   expect(r2, 1, HK_SYNC_NONE);
+   EXPECT_EQ(streams[r2].wait_non_att_render, 1u);
+
+   /* Cross-submit: non_att_pending rebases to 0 for the next submit. */
+   hk_sync_next_submit_waited2(&state, HK_SYNC_NONE, HK_SYNC_NONE, 2, 0);
+   streams.clear(), remap.clear(), events.clear(), next[0] = next[1] = 0;
+   unsigned r3 = stream(HK_SYNC_RENDER);
+   work(r3, HK_SYNC_GRAPHICS);
+   ASSERT_TRUE(resolve());
+   expect(r3, 0, HK_SYNC_NONE);
+   EXPECT_EQ(streams[r3].wait_non_att_render, 0u);
+}
+
+TEST_F(Sync, TrailingMergeBarrierDistinguishesNonAttVsWarAttOnly)
+{
+   /* Models an open render r1 whose kept attachment barrier also targeted
+    * FRAGMENT_SHADER (hoisted copy + trailing copy both have att_only=false):
+    * r2 must observe BOTH wait.engine[RENDER]==1 AND wait_non_att_render==1.
+    * Then a pure attachment-only WAR barrier between r2 and r3 still records
+    * wait.engine[RENDER]==2 (so hk_can_inter_merge_vdm rejects WAR when r2 can
+    * sample/alias) while keeping wait_non_att_render==1 (not 2). */
+   unsigned r1 = stream(HK_SYNC_RENDER);
+   unsigned r2 = stream(HK_SYNC_RENDER);
+   unsigned r3 = stream(HK_SYNC_RENDER);
+   barrier(HK_SYNC_GRAPHICS | HK_SYNC_DRAW_INDIRECT, HK_SYNC_FRAGMENT,
+           /*att_only=*/false);
+   work(r1, HK_SYNC_GRAPHICS);
+   barrier(HK_SYNC_GRAPHICS | HK_SYNC_DRAW_INDIRECT, HK_SYNC_FRAGMENT,
+           /*att_only=*/false);
+   work(r2, HK_SYNC_GRAPHICS);
+   barrier(HK_SYNC_GRAPHICS | HK_SYNC_DRAW_INDIRECT, HK_SYNC_FRAGMENT,
+           /*att_only=*/true);
+   work(r3, HK_SYNC_GRAPHICS);
+   ASSERT_TRUE(resolve());
+   expect(r2, 1, HK_SYNC_NONE);
+   EXPECT_EQ(streams[r2].wait_non_att_render, 1u);
+   expect(r3, 2, HK_SYNC_NONE);
+   EXPECT_EQ(streams[r3].wait_non_att_render, 1u);
+}
+
+TEST_F(Sync, EmptyVdmFragmentBracketedCdmClearSyncAndUnwaitedTracking)
+{
+   /* Models hk_optimize_empty_vdm() bracketing CDM fast-clears with
+    * HK_SYNC_FRAGMENT -> HK_SYNC_FRAGMENT barriers around clear work. */
+   unsigned v1 = stream(HK_SYNC_RENDER);
+   unsigned c1 = stream(HK_SYNC_CDM);
+   unsigned c2 = stream(HK_SYNC_CDM);
+   unsigned v2 = stream(HK_SYNC_RENDER);
+   work(v1, HK_SYNC_GRAPHICS);
+   /* Empty-VDM clear #1 */
+   barrier(HK_SYNC_FRAGMENT, HK_SYNC_FRAGMENT);
+   work(c1, HK_SYNC_FRAGMENT);
+   barrier(HK_SYNC_FRAGMENT, HK_SYNC_FRAGMENT);
+   /* Consecutive empty-VDM clear #2 */
+   barrier(HK_SYNC_FRAGMENT, HK_SYNC_FRAGMENT);
+   work(c2, HK_SYNC_FRAGMENT);
+   barrier(HK_SYNC_FRAGMENT, HK_SYNC_FRAGMENT);
+   /* Following render pass */
+   work(v2, HK_SYNC_GRAPHICS);
+   ASSERT_TRUE(resolve());
+   expect(v1, HK_SYNC_NONE, HK_SYNC_NONE);
+   expect(c1, 1, HK_SYNC_NONE);
+   expect(c2, 1, 1);
+   expect(v2, 1, 2);
+   expect_tiling(v2, HK_SYNC_NONE);
+
+   /* After submit 1, v2 ran after c1/c2 without being waited on by CDM,
+    * while v2 waited on c2 -> vdm_unwaited = true, cdm_unwaited = false. */
+   hk_sync_next_submit_waited2(&state, /*vdm_waited_cdm=*/2,
+                               /*cdm_waited_vdm=*/1, /*nr_vdm=*/2, /*nr_cdm=*/2);
+   EXPECT_TRUE(state.vdm_unwaited);
+   EXPECT_FALSE(state.cdm_unwaited);
+
+   /* Submit 2: CDM-only empty-VDM clear must wait on Submit 1's v2 (index 0)
+    * and clear vdm_unwaited while setting cdm_unwaited = true. */
+   streams.clear(), remap.clear(), events.clear(), next[0] = next[1] = 0;
+   unsigned s2_c = stream(HK_SYNC_CDM);
+   barrier(HK_SYNC_FRAGMENT, HK_SYNC_FRAGMENT);
+   work(s2_c, HK_SYNC_FRAGMENT);
+   barrier(HK_SYNC_FRAGMENT, HK_SYNC_FRAGMENT);
+   ASSERT_TRUE(resolve());
+   expect(s2_c, 0, 0);
+   hk_sync_next_submit_waited2(&state, /*vdm_waited_cdm=*/HK_SYNC_NONE,
+                               /*cdm_waited_vdm=*/0, /*nr_vdm=*/0, /*nr_cdm=*/1);
+   EXPECT_FALSE(state.vdm_unwaited);
+   EXPECT_TRUE(state.cdm_unwaited);
+
+   /* Submit 3: Render pass must wait on Submit 2's CDM clear (index 0). */
+   streams.clear(), remap.clear(), events.clear(), next[0] = next[1] = 0;
+   unsigned s3_v = stream(HK_SYNC_RENDER);
+   work(s3_v, HK_SYNC_GRAPHICS);
+   ASSERT_TRUE(resolve());
+   expect(s3_v, 0, 0);
 }

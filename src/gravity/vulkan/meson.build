@@ -202,6 +202,13 @@ if with_tests
     dependencies : [gravity_vk_deps], link_with : [libgravity_vk],
     link_args : ['-Wl,--wrap=agx_bo_create', '-Wl,--wrap=agx_bo_unreference',
                  '-Wl,--wrap=agx_bo_cache_evict_all']), suite : ['gravity'])
+  test('gravity-hk-queue-merge', executable('gravity-hk-queue-merge', 'tests/hk-queue-merge.c',
+    include_directories : [inc_include,
+                           inc_src, inc_gravity],
+    c_args : gravity_diagnostic_c_args,
+    dependencies : [gravity_vk_deps], link_with : [libgravity_vk],
+    link_args : ['-Wl,--wrap=agx_bo_create', '-Wl,--wrap=agx_bo_unreference']),
+    suite : ['gravity'])
   test('gravity-hk-device-memory-map', executable('gravity-hk-device-memory-map',
     'tests/hk-device-memory-map.c',
     include_directories : [inc_include,
