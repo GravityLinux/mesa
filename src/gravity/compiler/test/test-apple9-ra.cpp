@@ -1485,3 +1485,105 @@ TEST_F(Apple9RaTest, ZeroHi16RaCoalesceExpandGuardsAndPreStoreFence)
       EXPECT_GT(verify_pack_all(&p), 0u);
    }
 }
+
+TEST_F(Apple9RaTest, WorkgroupBarrierDrainsSharedAndDeviceOps)
+{
+   const char *reason = nullptr;
+
+   /* 1. SHARED_LOAD, SHARED_ATOMIC, and DEVICE_LOAD before WORKGROUP_BARRIER
+    *    (SHARED 0x0961 and NONE 0x0941) must drain inline into the barrier's
+    *    wait_mask even when the loaded value is only consumed after the
+    *    barrier (preventing cross-warp WAR/RAW/WAW races with other warps). */
+   const unsigned barrier_modes[2] = {
+      AGX_APPLE9_WORKGROUP_BARRIER_SHARED,
+      AGX_APPLE9_WORKGROUP_BARRIER_NONE,
+   };
+   for (unsigned bmode : barrier_modes) {
+      for (unsigned kind = 0; kind < 3; ++kind) {
+         agx_apple9_vir_finish(&p);
+         agx_apple9_vir_init(&p);
+         auto *b0 = agx_apple9_block_create(&p);
+         agx_apple9_block_begin(&p, b0);
+         uint32_t gid = get_sr(0xa0);
+         uint32_t zero = imm(0);
+         uint32_t loaded = AGX_APPLE9_VREG_INVALID;
+         agx_apple9_vir_opcode prod_op = AGX_APPLE9_VIR_SHARED_LOAD;
+         if (kind == 0) {
+            loaded = a9_emit_local_load(&p, false, gid, 0, 1, 32);
+            prod_op = AGX_APPLE9_VIR_SHARED_LOAD;
+         } else if (kind == 1) {
+            uint32_t srcs[2] = {zero, gid};
+            loaded = agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_SHARED_ATOMIC,
+                                         srcs, 2, 0);
+            ASSERT_NE(loaded, AGX_APPLE9_VREG_INVALID);
+            auto *sa = agx_apple9_block_last_instr(b0);
+            sa->u.mem.atomic_op = AGX_APPLE9_ATOMIC_ADD;
+            sa->u.mem.components = 1;
+            sa->producer_scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_AUTO;
+            prod_op = AGX_APPLE9_VIR_SHARED_ATOMIC;
+         } else {
+            loaded = dev_load(1, gid);
+            prod_op = AGX_APPLE9_VIR_DEVICE_LOAD;
+         }
+         ASSERT_TRUE(agx_apple9_vir_emit_side_effect(
+            &p, AGX_APPLE9_VIR_WORKGROUP_BARRIER, nullptr, 0, bmode));
+         uint32_t out = iadd(loaded, zero);
+         ASSERT_TRUE(agx_apple9_vir_emit_device_store(&p, 0, gid, &out, 1, 32));
+         a9_test_cfg_init(&p, {b0});
+
+         ASSERT_TRUE(agx_apple9_allocate_shared(&p, &reason)) << (reason ?: "");
+         unsigned prod_slot = 0;
+         unsigned wgbar_wait = 0;
+         unsigned standalone_waits = 0;
+         bool saw_wgbar = false;
+         agx_apple9_foreach_instr_global(&p, _b, ins) {
+            if (ins->op == prod_op)
+               prod_slot = ins->producer_scoreboard_slot;
+            else if (ins->op == AGX_APPLE9_VIR_WORKGROUP_BARRIER) {
+               saw_wgbar = true;
+               wgbar_wait = ins->wait_mask;
+            } else if (ins->op == AGX_APPLE9_VIR_WAIT) {
+               standalone_waits++;
+            }
+         }
+         EXPECT_TRUE(saw_wgbar) << "bmode=" << bmode << " kind=" << kind;
+         EXPECT_NE(prod_slot, 0u) << "bmode=" << bmode << " kind=" << kind;
+         EXPECT_NE(wgbar_wait & agx_apple9_slot_mask(prod_slot), 0u)
+            << "bmode=" << bmode << " kind=" << kind;
+         EXPECT_EQ(standalone_waits, 0u) << "bmode=" << bmode << " kind=" << kind;
+         EXPECT_GT(verify_pack_all(&p), 0u);
+      }
+   }
+
+   /* 2. Thread-private GET_SR stays exempt across WORKGROUP_BARRIER_SHARED so
+    *    only the post-barrier consumer waits on it. */
+   {
+      agx_apple9_vir_finish(&p);
+      agx_apple9_vir_init(&p);
+      auto *b0 = agx_apple9_block_create(&p);
+      agx_apple9_block_begin(&p, b0);
+      uint32_t sr = get_sr(0xa0);
+      ASSERT_TRUE(agx_apple9_vir_emit_side_effect(
+         &p, AGX_APPLE9_VIR_WORKGROUP_BARRIER, nullptr, 0,
+         AGX_APPLE9_WORKGROUP_BARRIER_SHARED));
+      a9_test_set_output(&p, iadd(sr, imm(1)));
+      a9_test_cfg_init(&p, {b0});
+
+      ASSERT_TRUE(agx_apple9_allocate_shared(&p, &reason)) << (reason ?: "");
+      unsigned sr_slot = 0;
+      unsigned wgbar_wait = 0;
+      bool saw_wgbar = false;
+      agx_apple9_foreach_instr_global(&p, _b, ins) {
+         if (ins->op == AGX_APPLE9_VIR_GET_SR)
+            sr_slot = ins->producer_scoreboard_slot;
+         else if (ins->op == AGX_APPLE9_VIR_WORKGROUP_BARRIER) {
+            saw_wgbar = true;
+            wgbar_wait = ins->wait_mask;
+         }
+      }
+      EXPECT_TRUE(saw_wgbar);
+      EXPECT_NE(sr_slot, 0u);
+      EXPECT_EQ(wgbar_wait & agx_apple9_slot_mask(sr_slot), 0u);
+      EXPECT_GT(verify_pack_all(&p), 0u);
+   }
+}

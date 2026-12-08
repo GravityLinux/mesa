@@ -472,6 +472,19 @@ apple9_producer_needs_wait(const struct agx_apple9_vir_instr *ins,
           (prod->op == AGX_APPLE9_VIR_DEVICE_ATOMIC ||
            prod->op == AGX_APPLE9_VIR_SHARED_ATOMIC))
          return true;
+      /* Workgroup execution barriers (0x0961 SHARED and 0x0941 NONE; 0x0885
+       * DEVICE already sets exempt = 0) synchronize warps in the same
+       * workgroup. Any pending shared or device load/atomic must complete
+       * before entering the rendezvous so another warp exiting the barrier
+       * cannot overwrite memory while the read or atomic is still in flight
+       * (cross-warp WAR/RAW/WAW). Thread-private GET_SR, PRIVATE_LOAD, and
+       * SPILL_{LOAD,STORE} remain exempt. */
+      if (ins->op == AGX_APPLE9_VIR_WORKGROUP_BARRIER &&
+          (prod->op == AGX_APPLE9_VIR_SHARED_LOAD ||
+           prod->op == AGX_APPLE9_VIR_SHARED_ATOMIC ||
+           prod->op == AGX_APPLE9_VIR_DEVICE_LOAD ||
+           prod->op == AGX_APPLE9_VIR_DEVICE_ATOMIC))
+         return true;
    }
    if (apple9_resource_hazard(ins, prod))
       return true;
