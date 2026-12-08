@@ -1267,7 +1267,7 @@ hk_feedback_prepare_write(struct hk_cmd_buffer *cmd, uint8_t write_color_mask,
    cmd->rendering = true;
    if (dyn_fb)
       render->feedback = true;
-   render->feedback_read_aspects =
+   render->feedback_read_aspects |=
       cmd->vk.dynamic_graphics_state.feedback_loops;
    render->no_store_color_mask = next_no_store_c;
    render->store_none_color_mask &= ~promote_c;
