@@ -3272,9 +3272,22 @@ hk_apple9_draw_mesh(struct hk_cmd_buffer *cmd, uint32_t draw_id,
                                   offsetof(struct libagx_mesh_params, draw));
       }
 
+      const struct hk_rendering_state *render = &gfx->render;
+      const struct hk_api_shader *fs = gfx->shaders[MESA_SHADER_FRAGMENT];
+      bool has_attachments = render->color_att_count > 0 ||
+                             render->depth_att.iview != NULL ||
+                             render->stencil_att.iview != NULL;
+      bool has_fs_effects =
+         (fs && fs->writes_memory) ||
+         gfx->occlusion.active_count > 0 ||
+         (desc->root.draw.pipeline_stats_flags &
+          VK_QUERY_PIPELINE_STATISTIC_FRAGMENT_SHADER_INVOCATIONS_BIT) != 0;
+
       /* All emulated task/mesh side effects and queries already ran in
-       * pre_gfx compute; rasterizer discard suppresses all rasterization. */
-      if (!cmd->vk.dynamic_graphics_state.rs.rasterizer_discard_enable)
+       * pre_gfx compute; skip the VDM draw when rasterization is discarded or
+       * has no attachments, queries, or fragment side effects. */
+      if (!cmd->vk.dynamic_graphics_state.rs.rasterizer_discard_enable &&
+          (has_attachments || has_fs_effects))
          hk_apple9_draw(cmd, draw_id, draw);
    }
 }
