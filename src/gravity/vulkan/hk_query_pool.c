@@ -906,6 +906,9 @@ hk_CmdCopyQueryPoolResults(VkCommandBuffer commandBuffer, VkQueryPool queryPool,
       hk_cmd_buffer_end_compute(cmd);
    }
 
+   if (!cmd->in_meta && unlikely(cmd->pending_meta_inits.size))
+      hk_cmd_flush_meta_inits_for_buffer(cmd, dst_buffer, HK_SYNC_TRANSFER);
+
    /* Query copies may read timestamps or query results without an API barrier
     * (e.g. VK_QUERY_RESULT_WAIT_BIT). Wait on all prior producers before the
     * copy, while tagging the copy itself with HK_SYNC_TRANSFER so unrelated

@@ -59,7 +59,7 @@ hk_fini_cmd_buffer_storage(struct hk_cmd_buffer *cmd)
       &cmd->large_bos, &cmd->query_adds,
       &cmd->query_writes, &cmd->occlusion_accum, &cmd->sync_events,
       &cmd->sync_remap, &cmd->sync_first_event, &cmd->empty_barriers,
-      &cmd->feedback_raw, &cmd->cdm_narrow_barriers,
+      &cmd->pending_meta_inits, &cmd->feedback_raw, &cmd->cdm_narrow_barriers,
    };
    for (unsigned i = 0; i < ARRAY_SIZE(arrays); ++i)
       util_dynarray_fini(arrays[i]);
@@ -116,6 +116,7 @@ hk_free_resettable_cmd_buffer(struct hk_cmd_buffer *cmd, bool release)
    util_dynarray_clear(&cmd->occlusion_accum);
    util_dynarray_clear(&cmd->sync_events);
    util_dynarray_clear(&cmd->empty_barriers);
+   util_dynarray_clear(&cmd->pending_meta_inits);
    util_dynarray_clear(&cmd->sync_remap);
    util_dynarray_clear(&cmd->sync_first_event);
    util_dynarray_clear(&cmd->feedback_raw);
@@ -215,6 +216,7 @@ hk_create_cmd_buffer(struct vk_command_pool *vk_pool,
    cmd->occlusion_accum = UTIL_DYNARRAY_INIT;
    cmd->sync_events = UTIL_DYNARRAY_INIT;
    cmd->empty_barriers = UTIL_DYNARRAY_INIT;
+   cmd->pending_meta_inits = UTIL_DYNARRAY_INIT;
    cmd->sync_remap = UTIL_DYNARRAY_INIT;
    cmd->sync_first_event = UTIL_DYNARRAY_INIT;
    cmd->feedback_raw = UTIL_DYNARRAY_INIT;
@@ -608,6 +610,7 @@ hk_EndCommandBuffer(VkCommandBuffer commandBuffer)
 
 
    hk_cmd_render_merge_flush(cmd);
+   hk_cmd_flush_all_meta_inits(cmd, 0);
    assert(cmd->current_cs.gfx == NULL && cmd->current_cs.pre_gfx == NULL &&
           "must end rendering before ending the command buffer");
 
@@ -1080,6 +1083,7 @@ hk_cmd_sync_barrier_group(struct hk_cmd_buffer *cmd,
          hk_sync_reindex_events(cmd->sync_first_event.data, events,
                                 cmd->merge_event, count + 1);
          cmd->merge_event++;
+         hk_cmd_propagate_meta_init_barrier(cmd, event.src, event.dst);
          hk_render_merge_trace("barrier kept", src, dst);
          return;
       }
@@ -1178,6 +1182,7 @@ hk_cmd_sync_barrier_group(struct hk_cmd_buffer *cmd,
       .dst = dst_stages,
       .barrier_group = group,
    };
+   hk_cmd_propagate_meta_init_barrier(cmd, src_stages, dst_stages);
 }
 
 void
@@ -1276,7 +1281,7 @@ hk_defer_empty_barriers(struct hk_cmd_buffer *cmd, const VkDependencyInfo *info)
 
    if (!cmd->merge_cs || !cmd->merge_empty ||
        cmd->merge_suspended || cmd->merge_feedback || cmd->merge_pre_cs ||
-       cmd->in_meta || cmd->sync_fallback ||
+       cmd->in_meta || cmd->sync_fallback || cmd->pending_meta_inits.size ||
        (info->dependencyFlags & ~VK_DEPENDENCY_BY_REGION_BIT))
       return false;
    /* The clear must not be visible through a distinct, consistently
@@ -1344,18 +1349,31 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
 
    /* Transitioning from UNDEFINED may repurpose aliased memory whose
     * compression metadata is no longer uncompressed. Invalidate before any
-    * early return or barrier deferral.
+    * early return or barrier deferral. Flush aliasable (ALIAS_BIT / sparse /
+    * external) pending metadata inits ahead of memory/buffer barriers so later
+    * writes through an aliased VkBuffer cannot be clobbered at command-buffer
+    * end.
     */
+   if (!cmd->in_meta && unlikely(cmd->pending_meta_inits.size) &&
+       (pDependencyInfo->memoryBarrierCount ||
+        pDependencyInfo->bufferMemoryBarrierCount)) {
+      hk_cmd_flush_meta_inits_aliasable(cmd, 0);
+   }
+
    for (unsigned i = 0; i < pDependencyInfo->imageMemoryBarrierCount; ++i) {
       const VkImageMemoryBarrier2 *b = &pDependencyInfo->pImageMemoryBarriers[i];
+      VK_FROM_HANDLE(hk_image, image, b->image);
       if (b->oldLayout == VK_IMAGE_LAYOUT_UNDEFINED) {
-         VK_FROM_HANDLE(hk_image, image, b->image);
          const VkImageSubresourceRange *r = &b->subresourceRange;
          hk_feedback_invalidate_range(
             cmd, image, r->aspectMask, r->baseMipLevel,
             vk_image_subresource_level_count(&image->vk, r),
             r->baseArrayLayer,
             vk_image_subresource_layer_count(&image->vk, r));
+         if (!cmd->in_meta && unlikely(cmd->pending_meta_inits.size))
+            hk_cmd_flush_meta_inits_for_image_aliases(cmd, image, 0);
+      } else if (!cmd->in_meta && unlikely(cmd->pending_meta_inits.size)) {
+         hk_cmd_flush_meta_inits_for_image(cmd, image, 0);
       }
    }
 
@@ -1371,7 +1389,7 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
 
    /* Preserve individual pairs rather than creating a cross product of all
     * source and destination scopes. Resource ranges cannot narrow execution
-    * scopes without alias analysis. Layouts have no transition work on AGX.
+    * scopes without alias analysis.
     */
    uint32_t group = ++cmd->sync_next_group;
    assert(group != 0);
@@ -1390,6 +1408,12 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
    }
    cmd->barrier_image = NULL;
 #undef BARRIER
+
+   for (unsigned i = 0; i < pDependencyInfo->imageMemoryBarrierCount; ++i) {
+      const VkImageMemoryBarrier2 *b = &pDependencyInfo->pImageMemoryBarriers[i];
+      if (b->oldLayout == VK_IMAGE_LAYOUT_UNDEFINED)
+         hk_cmd_record_undefined_meta_init(cmd, b);
+   }
 }
 
 void

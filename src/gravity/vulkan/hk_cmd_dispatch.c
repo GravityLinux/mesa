@@ -612,8 +612,12 @@ hk_CmdDispatchBase(VkCommandBuffer commandBuffer, uint32_t baseGroupX,
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
    hk_cmd_flush_empty_clears(cmd);
-   if (!cmd->in_meta)
+   if (!cmd->in_meta) {
+      if (unlikely(cmd->pending_meta_inits.size))
+         hk_cmd_flush_meta_inits_readable(cmd, HK_SYNC_COMPUTE |
+                                                  HK_SYNC_DISPATCH_INDIRECT);
       hk_feedback_invalidate(cmd);
+   }
    struct hk_descriptor_state *desc = &cmd->state.cs.descriptors;
    if (desc->push_dirty)
       hk_cmd_buffer_flush_push_descriptors(cmd, desc);
@@ -649,8 +653,12 @@ hk_CmdDispatchIndirect(VkCommandBuffer commandBuffer, VkBuffer _buffer,
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
    hk_cmd_flush_empty_clears(cmd);
-   if (!cmd->in_meta)
+   if (!cmd->in_meta) {
+      if (unlikely(cmd->pending_meta_inits.size))
+         hk_cmd_flush_meta_inits_readable(cmd, HK_SYNC_COMPUTE |
+                                                  HK_SYNC_DISPATCH_INDIRECT);
       hk_feedback_invalidate(cmd);
+   }
    VK_FROM_HANDLE(hk_buffer, buffer, _buffer);
    struct hk_descriptor_state *desc = &cmd->state.cs.descriptors;
    if (desc->push_dirty)

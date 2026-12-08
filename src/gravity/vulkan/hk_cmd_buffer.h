@@ -1054,6 +1054,11 @@ struct hk_cmd_buffer {
    struct hk_rendering_state *merge_empty_render;
    bool merge_empty;
    struct util_dynarray empty_barriers;
+   /* Deferred compression metadata initializations for compressed images
+    * transitioned from VK_IMAGE_LAYOUT_UNDEFINED. Cancelled when a full-image
+    * clear overwrites every tile; flushed with libagx_fast_clear(0) before
+    * any partial render, transfer, read, or command-buffer end. */
+   struct util_dynarray pending_meta_inits;
    /* The image barrier being recorded by vkCmdPipelineBarrier2, if any, and
     * whether it transfers queue-family ownership. */
    struct hk_image *barrier_image;
@@ -1636,6 +1641,44 @@ hk_cmd_buffer_end_compute(struct hk_cmd_buffer *cmd)
 }
 
 void hk_optimize_empty_vdm(struct hk_cmd_buffer *cmd);
+
+struct hk_pending_meta_init {
+   struct hk_image *image;
+   VkImageAspectFlags aspects;
+   uint32_t base_level;
+   uint32_t level_count;
+   uint32_t base_layer;
+   uint32_t layer_count;
+   unsigned src_stages;
+   unsigned dst_stages;
+   bool allow_read;
+};
+
+void hk_cmd_record_undefined_meta_init(struct hk_cmd_buffer *cmd,
+                                       const VkImageMemoryBarrier2 *b);
+void hk_cmd_propagate_meta_init_barrier(struct hk_cmd_buffer *cmd,
+                                        unsigned src_stages,
+                                        unsigned dst_stages);
+void hk_cmd_flush_meta_inits_for_image(struct hk_cmd_buffer *cmd,
+                                       const struct hk_image *image,
+                                       unsigned extra_dst_stages);
+void hk_cmd_flush_meta_inits_for_image_aliases(struct hk_cmd_buffer *cmd,
+                                               const struct hk_image *image,
+                                               unsigned extra_dst_stages);
+void hk_cmd_flush_meta_inits_aliasable(struct hk_cmd_buffer *cmd,
+                                       unsigned extra_dst_stages);
+void hk_cmd_flush_meta_inits_for_buffer(struct hk_cmd_buffer *cmd,
+                                        const struct hk_buffer *buffer,
+                                        unsigned extra_dst_stages);
+void hk_cmd_flush_meta_inits_readable(struct hk_cmd_buffer *cmd,
+                                      unsigned extra_dst_stages);
+void hk_cmd_flush_all_meta_inits(struct hk_cmd_buffer *cmd,
+                                 unsigned extra_dst_stages);
+void hk_cmd_prepare_rendering_meta_inits(struct hk_cmd_buffer *cmd,
+                                         const VkRenderingInfo *info);
+void hk_cmd_cancel_meta_init_range(struct hk_cmd_buffer *cmd,
+                                   const struct hk_image *image,
+                                   const VkImageSubresourceRange *range);
 
 bool hk_cond_render_applies(struct hk_cmd_buffer *cmd);
 uint64_t hk_predicate_indirect(struct hk_cmd_buffer *cmd, uint64_t in,

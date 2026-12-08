@@ -1395,6 +1395,12 @@ hk_CmdBeginRendering(VkCommandBuffer commandBuffer,
    if (vk_command_buffer_has_error(&cmd->vk))
       return;
 
+   if (!cmd->in_meta && unlikely(cmd->pending_meta_inits.size)) {
+      hk_cmd_prepare_rendering_meta_inits(cmd, pRenderingInfo);
+      if (vk_command_buffer_has_error(&cmd->vk))
+         return;
+   }
+
    uint8_t no_store_color_mask = 0, store_none_color_mask = 0;
    uint8_t no_store_ds_mask = 0, store_none_ds_mask = 0;
    if (!cmd->in_meta) {

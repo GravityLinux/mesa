@@ -1503,6 +1503,13 @@ hk_CmdBlitImage2(VkCommandBuffer commandBuffer,
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    perf_debug(cmd, "Blit image");
 
+   if (unlikely(cmd->pending_meta_inits.size)) {
+      hk_cmd_flush_meta_inits_for_image(
+         cmd, hk_image_from_handle(pBlitImageInfo->srcImage), HK_SYNC_ALL);
+      hk_cmd_flush_meta_inits_for_image(
+         cmd, hk_image_from_handle(pBlitImageInfo->dstImage), HK_SYNC_ALL);
+   }
+
    struct hk_meta_save save;
    hk_meta_begin(cmd, &save, VK_PIPELINE_BIND_POINT_GRAPHICS);
    vk_meta_blit_image2(&cmd->vk, &dev->meta, pBlitImageInfo);
@@ -1516,6 +1523,13 @@ hk_CmdResolveImage2(VkCommandBuffer commandBuffer,
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    perf_debug(cmd, "Resolve");
+
+   if (unlikely(cmd->pending_meta_inits.size)) {
+      hk_cmd_flush_meta_inits_for_image(
+         cmd, hk_image_from_handle(pResolveImageInfo->srcImage), HK_SYNC_ALL);
+      hk_cmd_flush_meta_inits_for_image(
+         cmd, hk_image_from_handle(pResolveImageInfo->dstImage), HK_SYNC_ALL);
+   }
 
    struct hk_meta_save save;
    hk_meta_begin(cmd, &save, VK_PIPELINE_BIND_POINT_GRAPHICS);
@@ -1601,6 +1615,10 @@ hk_CmdCopyBuffer2(VkCommandBuffer commandBuffer, const VkCopyBufferInfo2 *info)
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
    hk_cmd_flush_empty_clears(cmd);
    /* Buffer destinations may alias image storage or its compression metadata. */
+   if (!cmd->in_meta && unlikely(cmd->pending_meta_inits.size)) {
+      hk_cmd_flush_meta_inits_for_buffer(
+         cmd, hk_buffer_from_handle(info->dstBuffer), HK_SYNC_TRANSFER);
+   }
    hk_feedback_invalidate(cmd);
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
 
@@ -1635,6 +1653,9 @@ hk_CmdCopyBufferToImage2(VkCommandBuffer commandBuffer,
    VK_FROM_HANDLE(hk_image, dst_image, pCopyBufferToImageInfo->dstImage);
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
 
+   if (unlikely(cmd->pending_meta_inits.size))
+      hk_cmd_flush_meta_inits_for_image(cmd, dst_image, HK_SYNC_ALL);
+
    bool gfx = hk_copy_requires_gfx(dst_image);
    VkPipelineBindPoint bind_point = hk_bind_point(gfx);
 
@@ -1662,6 +1683,13 @@ hk_CmdCopyImageToBuffer2(VkCommandBuffer commandBuffer,
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    VK_FROM_HANDLE(hk_image, src_image, pCopyImageToBufferInfo->srcImage);
+
+   if (unlikely(cmd->pending_meta_inits.size)) {
+      hk_cmd_flush_meta_inits_for_image(cmd, src_image, HK_SYNC_ALL);
+      hk_cmd_flush_meta_inits_for_buffer(
+         cmd, hk_buffer_from_handle(pCopyImageToBufferInfo->dstBuffer),
+         HK_SYNC_ALL);
+   }
 
    struct hk_meta_save save;
    hk_meta_begin(cmd, &save, VK_PIPELINE_BIND_POINT_COMPUTE);
@@ -1959,6 +1987,11 @@ hk_CmdCopyImage2(VkCommandBuffer commandBuffer,
    VK_FROM_HANDLE(hk_image, src_image, pCopyImageInfo->srcImage);
    VK_FROM_HANDLE(hk_image, dst_image, pCopyImageInfo->dstImage);
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
+
+   if (unlikely(cmd->pending_meta_inits.size)) {
+      hk_cmd_flush_meta_inits_for_image(cmd, src_image, HK_SYNC_ALL);
+      hk_cmd_flush_meta_inits_for_image(cmd, dst_image, HK_SYNC_ALL);
+   }
    bool gfx = hk_copy_requires_gfx(dst_image);
    bool block_copy =
       util_format_is_compressed(src_image->planes[0].layout.format) ||
@@ -1997,6 +2030,8 @@ hk_CmdFillBuffer(VkCommandBuffer commandBuffer, VkBuffer dstBuffer,
    /* Buffer destinations may alias image storage or its compression metadata. */
    hk_feedback_invalidate(cmd);
    VK_FROM_HANDLE(hk_buffer, buffer, dstBuffer);
+   if (!cmd->in_meta && unlikely(cmd->pending_meta_inits.size))
+      hk_cmd_flush_meta_inits_for_buffer(cmd, buffer, HK_SYNC_TRANSFER);
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
 
    size_t range = vk_buffer_range(&buffer->vk, dstOffset, dstRange);
@@ -2044,6 +2079,8 @@ hk_CmdUpdateBuffer(VkCommandBuffer commandBuffer, VkBuffer dstBuffer,
    /* Buffer destinations may alias image storage or its compression metadata. */
    hk_feedback_invalidate(cmd);
    VK_FROM_HANDLE(hk_buffer, buffer, dstBuffer);
+   if (!cmd->in_meta && unlikely(cmd->pending_meta_inits.size))
+      hk_cmd_flush_meta_inits_for_buffer(cmd, buffer, HK_SYNC_TRANSFER);
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    size_t range = vk_buffer_range(&buffer->vk, dstOffset, dstRange);
 
