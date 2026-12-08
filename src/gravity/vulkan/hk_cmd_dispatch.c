@@ -613,6 +613,8 @@ dispatch_grid(struct hk_cmd_buffer *cmd, struct agx_grid grid, bool unaligned)
             desc->root.cs.base_group[d] * s->info.apple9.local_size[d];
    }
    cs->uses_neural |= s->info.uses_neural;
+   cs->uses_rt |= s->info.uses_rt;
+   cs->rt_instanced |= s->info.rt_instanced;
    uint64_t root = hk_cmd_buffer_upload_root(cmd, VK_PIPELINE_BIND_POINT_COMPUTE);
    cmd->api_dispatch = !cmd->in_meta;
    hk_apple9_dispatch(cmd, cs, s->apple9_body, &s->info.apple9, grid, root, s, NULL);
@@ -926,6 +928,8 @@ hk_cmd_dispatch_rt(struct hk_cmd_buffer *cmd, struct hk_api_shader *api_shader,
    if (!cs)
       return;
    cs->uses_neural |= s->info.uses_neural;
+   cs->uses_rt |= s->info.uses_rt;
+   cs->rt_instanced |= s->info.rt_instanced;
    uint64_t root =
       hk_cmd_buffer_upload_root(cmd, VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR);
    struct agx_grid grid = agx_1d(workers);

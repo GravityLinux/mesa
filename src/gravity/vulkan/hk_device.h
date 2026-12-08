@@ -23,6 +23,7 @@
 #include "hk_private.h"
 
 #include "hk_queue.h"
+#include "hk_rt_hw.h"
 #include "hk_usc_heap.h"
 #include "vk_device.h"
 #include "vk_meta.h"
@@ -170,6 +171,7 @@ struct hk_device {
    uint32_t rt_shader_id;
    simple_mtx_t rt_stack_lock;
    struct agx_bo *rt_stack_bo;
+   struct hk_rt_hw rt_hw;
 
    /* Active multi-VA aliases of physical memory (same physical range mapped at
     * >1 distinct GPU VA, or scratch-page sparse buffers using the RO shadow).

@@ -1453,6 +1453,118 @@ agx_apple9_vir_emit_mma16(struct agx_apple9_vir_program *program,
    return base;
 }
 
+bool
+agx_apple9_vir_emit_rt_write(struct agx_apple9_vir_program *program,
+                             const uint32_t *data, unsigned count,
+                             uint32_t x_vreg, uint32_t s_vreg,
+                             uint8_t gb, uint8_t sp, uint8_t off,
+                             uint8_t s_unif, uint8_t b4_flags,
+                             uint8_t b5_flags, uint8_t flags)
+{
+   if (count < 1 || count > 4)
+      return false;
+   const bool s_is_unif = (flags & AGX_APPLE10_RT_FLAG_S_UNIF) != 0;
+   uint32_t srcs[6];
+   for (unsigned i = 0; i < count; ++i)
+      srcs[i] = data[i];
+   srcs[count] = x_vreg;
+   unsigned nr_srcs = count + 1;
+   if (!s_is_unif)
+      srcs[nr_srcs++] = s_vreg;
+   if (!agx_apple9_vir_emit_side_effect(program, AGX_APPLE9_VIR_RT_WRITE,
+                                        srcs, nr_srcs, 0))
+      return false;
+   struct agx_apple9_vir_instr *ins =
+      agx_apple9_block_last_instr(program->current_block);
+   ins->u.rt.gb = gb;
+   ins->u.rt.sp = sp;
+   ins->u.rt.off = off;
+   ins->u.rt.count = (uint8_t)count;
+   ins->u.rt.s_unif = s_unif;
+   ins->u.rt.b4_flags = b4_flags;
+   ins->u.rt.b5_flags = b5_flags;
+   ins->u.rt.flags = flags;
+   ins->u.rt.ext_le = 0;
+   return true;
+}
+
+uint32_t
+agx_apple9_vir_emit_rt_read(struct agx_apple9_vir_program *program,
+                            unsigned count, uint32_t x_vreg, uint32_t s_vreg,
+                            uint8_t gb, uint8_t sp, uint8_t off,
+                            uint8_t s_unif, uint8_t b4_flags, uint8_t b5_flags,
+                            uint8_t flags, uint16_t ext_le)
+{
+   if (count < 1 || count > 4)
+      return AGX_APPLE9_VREG_INVALID;
+   const bool s_is_unif = (flags & AGX_APPLE10_RT_FLAG_S_UNIF) != 0;
+   uint32_t srcs[2] = { x_vreg, s_vreg };
+   unsigned nr_srcs = s_is_unif ? 1u : 2u;
+   uint32_t base = a9_tuple(program, AGX_APPLE9_VIR_RT_READ, count, srcs, nr_srcs, 0);
+   if (base == AGX_APPLE9_VREG_INVALID)
+      return AGX_APPLE9_VREG_INVALID;
+   struct agx_apple9_vir_instr *ins =
+      agx_apple9_block_last_instr(program->current_block);
+   ins->memory_volatile = true;
+   ins->u.rt.gb = gb;
+   ins->u.rt.sp = sp;
+   ins->u.rt.off = off;
+   ins->u.rt.count = (uint8_t)count;
+   ins->u.rt.s_unif = s_unif;
+   ins->u.rt.b4_flags = b4_flags;
+   ins->u.rt.b5_flags = b5_flags;
+   ins->u.rt.flags = flags;
+   ins->u.rt.ext_le = ext_le;
+   return base;
+}
+
+bool
+agx_apple9_vir_emit_rt_vote_ae(struct agx_apple9_vir_program *program,
+                               uint32_t ift_lo, uint32_t ift_hi,
+                               uint8_t u_as_id, uint8_t b13)
+{
+   uint32_t srcs[2] = { ift_lo, ift_hi };
+   return agx_apple9_vir_emit_side_effect(program, AGX_APPLE9_VIR_RT_VOTE_AE,
+                                          srcs, 2,
+                                          ((uint32_t)b13 << 8) | u_as_id);
+}
+
+bool
+agx_apple9_vir_emit_rt_sync(struct agx_apple9_vir_program *program, uint8_t kind)
+{
+   return agx_apple9_vir_emit_side_effect(program, AGX_APPLE9_VIR_RT_SYNC,
+                                          NULL, 0, kind);
+}
+
+bool
+agx_apple9_vir_emit_rt_pub(struct agx_apple9_vir_program *program,
+                           uint32_t val, uint8_t pub_idx, uint8_t flags)
+{
+   return agx_apple9_vir_emit_side_effect(program, AGX_APPLE9_VIR_RT_PUB,
+                                          &val, 1,
+                                          ((uint32_t)flags << 8) | pub_idx);
+}
+
+uint32_t
+agx_apple9_vir_emit_rt_step_read(struct agx_apple9_vir_program *program,
+                                 uint32_t s_vreg)
+{
+   uint32_t base = a9_tuple(program, AGX_APPLE9_VIR_RT_STEP_READ, 1, &s_vreg, 1, 0);
+   if (base == AGX_APPLE9_VREG_INVALID)
+      return AGX_APPLE9_VREG_INVALID;
+   struct agx_apple9_vir_instr *ins =
+      agx_apple9_block_last_instr(program->current_block);
+   ins->memory_volatile = true;
+   return base;
+}
+
+bool
+agx_apple9_vir_emit_rt_vote_af(struct agx_apple9_vir_program *program)
+{
+   return agx_apple9_vir_emit_side_effect(program, AGX_APPLE9_VIR_RT_VOTE_AF,
+                                          NULL, 0, 0);
+}
+
 /* Publish a coordinate/byte-offset tuple, then export the implicit tile. */
 bool
 agx_apple9_vir_emit_block_image_store(
@@ -2230,6 +2342,27 @@ apple9_validate_source_contracts(const struct agx_apple9_vir_program *program,
          if (instruction->nr_srcs != expected_srcs ||
              (a9_dst_is_ssa(instruction->dst) &&
               instruction->dst.value + dst_comps > program->value_count))
+            goto invalid;
+         continue;
+      }
+
+      if (instruction->op == AGX_APPLE9_VIR_RT_WRITE) {
+         const unsigned count = instruction->u.rt.count;
+         const bool s_unif = (instruction->u.rt.flags & AGX_APPLE10_RT_FLAG_S_UNIF) != 0;
+         if (count < 1 || count > 4 ||
+             instruction->nr_srcs != count + (s_unif ? 1u : 2u))
+            goto invalid;
+         continue;
+      }
+
+      if (instruction->op == AGX_APPLE9_VIR_RT_READ) {
+         const unsigned count = instruction->u.rt.count;
+         const bool s_unif = (instruction->u.rt.flags & AGX_APPLE10_RT_FLAG_S_UNIF) != 0;
+         if (count < 1 || count > 4 || !a9_dst_valid(instruction->dst) ||
+             instruction->dst.comps != count ||
+             instruction->nr_srcs != (s_unif ? 1u : 2u) ||
+             (a9_dst_is_ssa(instruction->dst) &&
+              instruction->dst.value + count > program->value_count))
             goto invalid;
          continue;
       }

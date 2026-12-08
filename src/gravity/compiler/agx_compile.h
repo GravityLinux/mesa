@@ -250,6 +250,9 @@ struct agx_shader_info {
    bool apple9_releases_zs;
    /* Shader uses the Apple10 (G17G) neural accelerator (MMA16). */
    bool uses_neural;
+   /* Shader uses the Apple10 (G17G) hardware ray-tracing unit. */
+   bool uses_rt;
+   bool rt_instanced;
    /* Fragment shader with pixel_interlock_{ordered,unordered}. */
    bool apple9_pixel_interlock;
 

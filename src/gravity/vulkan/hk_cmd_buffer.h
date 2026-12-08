@@ -704,6 +704,9 @@ struct hk_cs {
    bool fragment_stores;
    /* A compute dispatch in this stream uses the Apple10 neural accelerator. */
    bool uses_neural;
+   /* A compute dispatch in this stream uses the Apple10 hardware RT unit. */
+   bool uses_rt;
+   bool rt_instanced;
    /* The stream's render stores an attachment that may be read as an image. */
    bool image_store;
    uint64_t written_image_ids[HK_CS_MAX_WRITTEN_IMAGES];

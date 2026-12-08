@@ -11,6 +11,7 @@
 #include <unistd.h>
 
 #include "hk_shader.h"
+#include "hk_rt_hw.h"
 #include "hk_gpu_busy.h"
 #include "util/u_queue.h"
 
@@ -391,7 +392,9 @@ hk_preprocess_nir_early(struct vk_physical_device *vk_pdev, nir_shader *nir)
    NIR_PASS(_, nir, nir_lower_global_vars_to_local);
    NIR_PASS(_, nir, nir_opt_ray_queries);
    bool has_ray_queries = false;
-   NIR_PASS(has_ray_queries, nir, hk_nir_lower_ray_queries);
+   const bool rq_hw = nir->info.stage == MESA_SHADER_COMPUTE &&
+                      hk_rt_hw_supported(&pdev->dev);
+   NIR_PASS(has_ray_queries, nir, hk_nir_lower_ray_queries, rq_hw, true, NULL);
    NIR_PASS(_, nir, nir_lower_global_vars_to_local);
 
    NIR_PASS(_, nir, nir_split_var_copies);

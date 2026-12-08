@@ -2881,6 +2881,213 @@ mma16_tuple_release(const struct agx_apple9_vir_instr *I, unsigned first,
    return true;
 }
 
+/* Apple10 (G17G) hardware ray-tracing R1 (RT.a9 14B write / RT.a8 16B read). */
+static bool
+pack_rt_r1(const struct agx_apple9_vir_instr *I, uint8_t out[16], unsigned *len_out)
+{
+   static const uint8_t D_bits[7] = {4, 59, 60, 7, 61, 23, 19};
+   static const uint8_t X_bits[6] = {85, 87, 88, 89, 90, 91};
+   static const uint8_t S_bits[7] = {45, 46, 47, 62, 26, 31, 8};
+
+   const bool is_read = (I->op == AGX_APPLE9_VIR_RT_READ);
+   const unsigned count = I->u.rt.count;
+   const uint8_t flags = I->u.rt.flags;
+   const bool s_is_unif = (flags & AGX_APPLE10_RT_FLAG_S_UNIF) != 0;
+   const bool x_en = (flags & AGX_APPLE10_RT_FLAG_X_EN) != 0;
+   const bool b10_6 = (flags & AGX_APPLE10_RT_FLAG_B10_6) != 0;
+   const bool sp3_hdr64 = (flags & AGX_APPLE10_RT_FLAG_SP3_HDR64) != 0;
+   const bool b13_04 = (flags & AGX_APPLE10_RT_FLAG_B13_04) != 0;
+   const bool d_hi = (flags & AGX_APPLE10_RT_FLAG_D_HI) != 0;
+   const bool b12_02 = (flags & AGX_APPLE10_RT_FLAG_B12_02) != 0;
+
+   if (count < 1 || count > 4 || (I->wait_mask & ~BITFIELD_MASK(6)))
+      return false;
+
+   unsigned D = 0, X = 0, S = 0;
+   if (is_read) {
+      if (!a9_dst_is_gpr(I->dst) || I->dst.comps != count || I->dst.value > 63 ||
+          I->producer_scoreboard_slot < AGX_APPLE9_SCOREBOARD_SLOT_1 ||
+          I->producer_scoreboard_slot > AGX_APPLE9_SCOREBOARD_SLOT_6)
+         return false;
+      D = I->dst.value;
+      if (!a9_src_is_gpr(a9_src_at(I, 0)) || a9_src_at(I, 0).value > 63)
+         return false;
+      X = a9_src_at(I, 0).value;
+      if (s_is_unif) {
+         S = I->u.rt.s_unif;
+      } else {
+         if (I->nr_srcs < 2 || !a9_src_is_gpr(a9_src_at(I, 1)) ||
+             a9_src_at(I, 1).value > 63)
+            return false;
+         S = a9_src_at(I, 1).value;
+      }
+   } else {
+      if (!a9_src_is_gpr(a9_src_at(I, 0)) || a9_src_at(I, 0).value > 63)
+         return false;
+      D = a9_src_at(I, 0).value;
+      for (unsigned c = 1; c < count; ++c) {
+         if (!a9_src_is_gpr(a9_src_at(I, c)) || a9_src_at(I, c).value != D + c)
+            return false;
+      }
+      if (!a9_src_is_gpr(a9_src_at(I, count)) || a9_src_at(I, count).value > 63)
+         return false;
+      X = a9_src_at(I, count).value;
+      if (s_is_unif) {
+         S = I->u.rt.s_unif;
+      } else {
+         if (I->nr_srcs < count + 2 || !a9_src_is_gpr(a9_src_at(I, count + 1)) ||
+             a9_src_at(I, count + 1).value > 63)
+            return false;
+         S = a9_src_at(I, count + 1).value;
+      }
+   }
+
+   /* Width sub-code & bit 94 (b11[6]) */
+   uint8_t sub = 0;
+   uint8_t b11hi = sp3_hdr64 ? 1u : 0u;
+   if (is_read) {
+      static const uint8_t rd_sub[5] = {0, 0, 8, 12, 6};
+      sub = rd_sub[count];
+   } else {
+      /* Bit 80 (sub[0]) on Apple10 RT.a9 writes is D_release (frees D..D+count-1
+       * in the hardware register renamer!). Keep bit 80 = 0 so live source GPRs
+       * are preserved across the write! */
+      if (count == 1)      { sub = 0; }
+      else if (count == 2) { sub = 8; }
+      else if (count == 3) { sub = 8; b11hi |= 4u; }
+      else                 { sub = 2; b11hi |= 4u; }
+   }
+
+   const uint8_t off = I->u.rt.off;
+   const uint8_t b8 = (uint8_t)(((off >> 4) << 4) | (x_en ? 0x02u : 0x00u));
+   const uint8_t b9 = (uint8_t)(((off & 0x0fu) << 4) | ((I->u.rt.sp & 0x03u) << 2));
+   const uint8_t b5_lo = is_read
+      ? (uint8_t)((I->u.rt.b5_flags & 0x18u) | ((I->producer_scoreboard_slot - 1u) & 0x07u))
+      : (uint8_t)(I->u.rt.b5_flags & 0x1fu);
+
+   memset(out, 0, 16);
+   out[0] = (flags & AGX_APPLE10_RT_FLAG_WAIT_SLOT7) ? 0x2fu : 0x27u;
+   out[2] = 0x01;
+   out[3] = (uint8_t)(I->u.rt.gb | (d_hi ? 0x01u : 0x00u));
+   out[4] = (uint8_t)((I->u.rt.b4_flags & 0xefu) | (s_is_unif ? 0x10u : 0x00u));
+   out[5] = b5_lo;
+   out[6] = is_read ? 0xa8u : 0xa9u;
+   out[7] = 0x02;
+   out[8] = b8;
+   out[9] = b9;
+   out[10] = (uint8_t)((sub & 0x0fu) | (b10_6 ? 0x40u : 0x00u));
+   out[11] = (uint8_t)(b11hi << 4);
+   out[12] = b12_02 ? 0x02u : 0x01u;
+   out[13] = b13_04 ? 0x04u : 0x84u;
+   if (is_read) {
+      out[14] = (uint8_t)(I->u.rt.ext_le & 0xffu);
+      out[15] = (uint8_t)(I->u.rt.ext_le >> 8);
+   }
+   put_field(out, D_bits, 7, D);
+   put_field(out, S_bits, 7, S);
+   put_field(out, X_bits, 6, X);
+   if (!put_alu_wait_mask(out, I->wait_mask, false))
+      return false;
+   *len_out = is_read ? 16u : 14u;
+   return true;
+}
+
+static bool
+pack_rt_vote_ae(const struct agx_apple9_vir_instr *I, uint8_t out[14])
+{
+   if (I->nr_srcs != 2 || !a9_src_is_gpr(a9_src_at(I, 0)) ||
+       !a9_src_is_gpr(a9_src_at(I, 1)))
+      return false;
+   const unsigned reg = a9_src_at(I, 0).value;
+   if ((reg & 1u) || reg >= 32 || a9_src_at(I, 1).value != reg + 1)
+      return false;
+   const uint8_t u_as_id = (uint8_t)(I->immediate & 0xffu);
+   const uint8_t b13 = (uint8_t)((I->immediate >> 8) & 0xffu);
+   const uint8_t b10 = (uint8_t)((reg & 0x0fu) | (((reg >> 4) & 1u) << 5));
+   const uint8_t bytes[14] = {
+      0x27, 0x04, 0x29, 0x01, 0xa2, 0xc1, 0xae, 0x02,
+      0x01, (uint8_t)(0x68u + u_as_id), b10, 0x00, 0x00, b13
+   };
+   memcpy(out, bytes, 14);
+   return true;
+}
+
+static bool
+pack_rt_sync(const struct agx_apple9_vir_instr *I, uint8_t out[6])
+{
+   const uint8_t bytes[6] = { 0x17, (uint8_t)(I->immediate & 0xffu), 0x00, 0x06, 0x00, 0x00 };
+   memcpy(out, bytes, 6);
+   return true;
+}
+
+static bool
+pack_rt_step_read(const struct agx_apple9_vir_instr *I, uint8_t out[16])
+{
+   static const uint8_t D_bits[7] = {4, 59, 60, 7, 61, 23, 19};
+   static const uint8_t S_bits[7] = {45, 46, 47, 62, 26, 31, 8};
+   if (!a9_dst_is_gpr(I->dst) || I->dst.comps != 1 || I->dst.value > 63 ||
+       I->nr_srcs != 1 || !a9_src_is_gpr(a9_src_at(I, 0)) ||
+       a9_src_at(I, 0).value > 63 ||
+       I->producer_scoreboard_slot < AGX_APPLE9_SCOREBOARD_SLOT_1 ||
+       I->producer_scoreboard_slot > AGX_APPLE9_SCOREBOARD_SLOT_6 ||
+       (I->wait_mask & ~BITFIELD_MASK(6)))
+      return false;
+   memset(out, 0, 16);
+   out[0] = 0x07; /* op5 = 0 for 0x88 */
+   out[2] = 0x01;
+   out[3] = 0x08;
+   out[4] = 0x02;
+   out[5] = (uint8_t)((I->producer_scoreboard_slot - 1u) & 0x07u);
+   out[6] = 0x88;
+   out[7] = 0x02;
+   out[8] = 0x00;
+   out[9] = 0x70; /* sp=0, off=+7 */
+   out[12] = 0x01;
+   out[13] = 0x04;
+   put_field(out, D_bits, 7, I->dst.value);
+   put_field(out, S_bits, 7, a9_src_at(I, 0).value);
+   return put_alu_wait_mask(out, I->wait_mask, false);
+}
+
+static bool
+pack_rt_vote_af(uint8_t out[8])
+{
+   static const uint8_t bytes[8] = {0x27, 0x04, 0x09, 0x00, 0x32, 0xc0, 0xaf, 0x02};
+   memcpy(out, bytes, 8);
+   return true;
+}
+
+static bool
+pack_rt_pub(const struct agx_apple9_vir_instr *I, uint8_t out[16], unsigned *len_out)
+{
+   static const uint8_t S_bits[7] = {45, 46, 47, 62, 26, 31, 8};
+   if (I->nr_srcs != 1 || !a9_src_is_gpr(a9_src_at(I, 0)))
+      return false;
+   const unsigned src = a9_src_at(I, 0).value;
+   if (I->immediate == 0x200u) {
+      if (src > 127)
+         return false;
+      static const uint8_t rt2[16] = {
+         0x27, 0x00, 0x21, 0x12, 0x82, 0x00, 0xa8, 0x02,
+         0x00, 0x00, 0x03, 0x00, 0x01, 0x84, 0x01, 0x00
+      };
+      memcpy(out, rt2, 16);
+      put_field(out, S_bits, 7, src);
+      *len_out = 16;
+      return true;
+   }
+   if (src > 63)
+      return false;
+   const unsigned pub = I->immediate & 0x0fu;
+   const bool live = (I->immediate & 0x100u) != 0;
+   out[0] = (uint8_t)((pub << 4) | 0x0bu);
+   out[1] = (uint8_t)((src << 1) | (live ? 0x80u : 0x00u));
+   out[2] = (uint8_t)(0x21u | (live ? 0x00u : 0x08u));
+   out[3] = 0x04u;
+   *len_out = 4;
+   return true;
+}
+
 static bool
 pack_mma16(const struct agx_apple9_vir_instr *I,
            uint8_t bytes[AGX_APPLE10_MMA16_BYTES])
@@ -2946,6 +3153,13 @@ agx_apple10_handles(const struct agx_apple9_vir_instr *I)
       return true;
    switch (I->op) {
    case AGX_APPLE9_VIR_MMA16:
+   case AGX_APPLE9_VIR_RT_WRITE:
+   case AGX_APPLE9_VIR_RT_READ:
+   case AGX_APPLE9_VIR_RT_VOTE_AE:
+   case AGX_APPLE9_VIR_RT_SYNC:
+   case AGX_APPLE9_VIR_RT_PUB:
+   case AGX_APPLE9_VIR_RT_STEP_READ:
+   case AGX_APPLE9_VIR_RT_VOTE_AF:
    case AGX_APPLE9_VIR_DEVICE_LOAD:
    case AGX_APPLE9_VIR_DEVICE_STORE:
    case AGX_APPLE9_VIR_SHARED_LOAD:
@@ -3073,6 +3287,14 @@ agx_apple10_dependency_layout(const struct agx_apple9_vir_instr *I)
    case AGX_APPLE9_VIR_PUB_MOV:
       return pub_mov_is_short(I) ? AGX_APPLE10_DEPENDENCY_INDEX
                                  : AGX_APPLE10_DEPENDENCY_MASK;
+   case AGX_APPLE9_VIR_RT_WRITE:
+   case AGX_APPLE9_VIR_RT_READ:
+   case AGX_APPLE9_VIR_RT_STEP_READ:
+   case AGX_APPLE9_VIR_RT_VOTE_AE:
+   case AGX_APPLE9_VIR_RT_SYNC:
+   case AGX_APPLE9_VIR_RT_PUB:
+   case AGX_APPLE9_VIR_RT_VOTE_AF:
+      return AGX_APPLE9_DEPENDENCY_NONE;
    case AGX_APPLE9_VIR_TEXTURE_SAMPLE:
    case AGX_APPLE9_VIR_IMAGE_STORE:
    case AGX_APPLE9_VIR_ITER:
@@ -3119,6 +3341,44 @@ agx_apple10_pack(const struct agx_apple9_vir_instr *I,
       if (!pack_mma16(I, bytes))
          goto fail;
       emit(packed, bytes, AGX_APPLE10_MMA16_BYTES);
+      return true;
+   }
+   if (I->op == AGX_APPLE9_VIR_RT_WRITE || I->op == AGX_APPLE9_VIR_RT_READ) {
+      unsigned len = 0;
+      if (!pack_rt_r1(I, bytes, &len))
+         goto fail;
+      emit(packed, bytes, len);
+      return true;
+   }
+   if (I->op == AGX_APPLE9_VIR_RT_VOTE_AE) {
+      if (!pack_rt_vote_ae(I, bytes))
+         goto fail;
+      emit(packed, bytes, 14);
+      return true;
+   }
+   if (I->op == AGX_APPLE9_VIR_RT_SYNC) {
+      if (!pack_rt_sync(I, bytes))
+         goto fail;
+      emit(packed, bytes, 6);
+      return true;
+   }
+   if (I->op == AGX_APPLE9_VIR_RT_PUB) {
+      unsigned len = 0;
+      if (!pack_rt_pub(I, bytes, &len))
+         goto fail;
+      emit(packed, bytes, len);
+      return true;
+   }
+   if (I->op == AGX_APPLE9_VIR_RT_STEP_READ) {
+      if (!pack_rt_step_read(I, bytes))
+         goto fail;
+      emit(packed, bytes, 16);
+      return true;
+   }
+   if (I->op == AGX_APPLE9_VIR_RT_VOTE_AF) {
+      if (!pack_rt_vote_af(bytes))
+         goto fail;
+      emit(packed, bytes, 8);
       return true;
    }
    if (I->op == AGX_APPLE9_VIR_DEVICE_LOAD ||

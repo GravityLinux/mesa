@@ -54,6 +54,11 @@ struct agx_apple9_launch_parameters {
    /* Root words materialized as literals for compute and G17G graphics.
     * The count is determined by the stage. Required for agx_apple9_launch_build. */
    const uint32_t *root_words;
+   /* Apple10 (G17G) hardware ray-tracing dispatch uniforms (when rt_te_va != 0). */
+   uint64_t rt_tables_va;
+   uint64_t rt_te_va;
+   uint32_t rt_as_id;
+   bool rt_instanced;
 };
 
 static inline bool

@@ -93,6 +93,8 @@ struct apple9_dag_lower {
    bool writes_s;
    bool releases_zs;
    bool uses_neural;
+   bool uses_rt;
+   bool rt_instanced;
    /* Depth/stencil tests inside loops defer their release past the loop. */
    unsigned loop_depth;
    bool zs_release_pending;

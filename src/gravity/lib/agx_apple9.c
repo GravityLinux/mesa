@@ -130,8 +130,9 @@ apple9_initialize_compute_helpers(void)
    apple9_build_sentinel_constant_program(apple9_compute_constant, 30);
 }
 
-#define APPLE9_CDM_CONFIG   0x00880000u
-#define APPLE9_CDM_CONSTANT 0x01000040u
+#define APPLE9_CDM_CONFIG      0x00880000u
+#define APPLE9_CDM_CONSTANT    0x01000040u
+#define APPLE9_CDM_CONSTANT_RT 0x01000060u
 /* Match the full post-dispatch CDM barrier used by the Apple8 path.
  * GPU cache ordering is independent of asynchronous CPU submission. */
 #define APPLE9_CDM_TAIL     0x600fffffu
@@ -324,7 +325,8 @@ apple9_build_compute_launch(uint8_t *out, const struct agx_device *dev,
                             uint64_t launch_address, uint64_t resource_address,
                             const uint32_t *root_words, uint32_t main_offset,
                             const struct agx_apple9_compute_profile *profile,
-                            uint64_t preamble_address, size_t *length_out)
+                            uint64_t preamble_address, uint64_t rt_te_va,
+                            size_t *length_out)
 {
    struct agx_apple9_launch_parameters params;
    if ((!agx_is_apple10(dev) &&
@@ -335,6 +337,13 @@ apple9_build_compute_launch(uint8_t *out, const struct agx_device *dev,
    params.resource_table = resource_address;
    params.launch_address = launch_address;
    params.root_words = root_words;
+   if (profile->uses_rt && rt_te_va) {
+      params.rt_tables_va = dev->g17g_rt_tables_va;
+      params.rt_te_va = rt_te_va;
+      params.rt_as_id = 0;
+      params.rt_instanced = profile->rt_instanced;
+      params.publication_count = MAX2(params.publication_count, 6u);
+   }
    return agx_apple9_launch_build_len(
       out, AGX_APPLE9_COMPUTE_LAUNCH_SIZE, AGX_APPLE9_LAUNCH_COMPUTE, &params,
       length_out);
@@ -589,10 +598,19 @@ agx_apple9_prepare_compute_dispatch_alloc(
       return false;
    if (setup_size)
       memset(launch.cpu, 0, alloc_size);
+   uint64_t rt_te_va = 0;
+   if (apple10 && profile->uses_rt) {
+      struct agx_ptr te = alloc(allocator, 64, 64);
+      if (!te.cpu)
+         return false;
+      memset(te.cpu, 0, 64);
+      rt_te_va = te.gpu;
+   }
    size_t len = 0;
    if (!apple9_build_compute_launch(launch.cpu, dev, launch.gpu, record.gpu,
                                     record.cpu, entry, profile,
-                                    inline_setup ? 0 : preamble_address, &len))
+                                    inline_setup ? 0 : preamble_address,
+                                    rt_te_va, &len))
       return false;
    if (inline_setup)
       memcpy((uint8_t *)launch.cpu + len - 4, setup, setup_size);
@@ -658,7 +676,7 @@ agx_apple9_emit_direct_dispatch(
    uint64_t shader = ((launch >> 6) & 0xffffffffull) |
                      ((0x40000000ull | (launch >> 40)) << 32);
    apple9_put_u32(record + 0x00, APPLE9_CDM_CONFIG);
-   apple9_put_u32(record + 0x04, APPLE9_CDM_CONSTANT);
+   apple9_put_u32(record + 0x04, profile->uses_rt ? APPLE9_CDM_CONSTANT_RT : APPLE9_CDM_CONSTANT);
    apple9_put_u64(record + 0x08, shader);
    for (unsigned i = 0; i < 3; ++i) {
       apple9_put_u32(record + 0x10 + (i * 4), global[i]);
@@ -685,7 +703,7 @@ agx_apple9_emit_indirect_dispatch(
                      ((0x40000000ull | (launch >> 40)) << 32);
    apple9_put_u32(record + 0x00, APPLE9_CDM_CONFIG |
                   (indirect_local ? 0x10000000 : 0x08000000));
-   apple9_put_u32(record + 0x04, APPLE9_CDM_CONSTANT);
+   apple9_put_u32(record + 0x04, profile->uses_rt ? APPLE9_CDM_CONSTANT_RT : APPLE9_CDM_CONSTANT);
    apple9_put_u64(record + 0x08, shader);
    /* Native Apple9 indirect CDM stores the pointer halves high then low. */
    apple9_put_u32(record + 0x10, indirect >> 32);

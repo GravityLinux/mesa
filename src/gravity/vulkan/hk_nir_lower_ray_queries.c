@@ -8,6 +8,7 @@
  */
 
 #include "hk_shader.h"
+#include "hk_rt_hw.h"
 
 #include "agx_rt.h"
 #include "libagx.h"
@@ -174,9 +175,68 @@ insert_terminate_on_first_hit(nir_builder *b, nir_deref_instr *rq,
    nir_pop_if(b, NULL);
 }
 
+struct hk_rq_var_info {
+   nir_variable *lowered;
+   bool needs_inst;
+   bool needs_prim_meta;
+   bool has_cand_ops;
+   bool proceed_is_empty;
+};
+
+static bool
+rq_proceed_loop_is_empty(nir_intrinsic_instr *proceed_intr)
+{
+   /* Match the common shadow-ray pattern: while (rayQueryProceedEXT(rq)) {}
+    * where the enclosing loop has no side effects, no other intrinsics, and no
+    * live outputs other than the break on !proceed. */
+   nir_block *pblk = proceed_intr->instr.block;
+   nir_cf_node *parent = pblk->cf_node.parent;
+   if (!parent || parent->type != nir_cf_node_loop)
+      return false;
+   nir_loop *loop = nir_cf_node_as_loop(parent);
+   bool saw_break = false;
+   foreach_list_typed(nir_cf_node, node, node, &loop->body) {
+      if (node->type == nir_cf_node_block) {
+         nir_block *blk = nir_cf_node_as_block(node);
+         nir_foreach_instr(instr, blk) {
+            if (instr == &proceed_intr->instr)
+               continue;
+            if (instr->type == nir_instr_type_deref)
+               continue;
+            if (instr->type == nir_instr_type_alu) {
+               nir_alu_instr *alu = nir_instr_as_alu(instr);
+               if (alu->op == nir_op_inot || alu->op == nir_op_b2i32 ||
+                   alu->op == nir_op_mov)
+                  continue;
+            }
+            return false;
+         }
+      } else if (node->type == nir_cf_node_if) {
+         nir_if *nif = nir_cf_node_as_if(node);
+         if (nif->condition.ssa != &proceed_intr->def)
+            return false;
+         /* One branch must be empty, the other must only be a break. */
+         bool then_empty = exec_list_is_singular(&nif->then_list) &&
+            exec_list_is_empty(&nir_if_first_then_block(nif)->instr_list);
+         bool else_break = exec_list_is_singular(&nif->else_list) &&
+            exec_list_is_singular(&nir_if_first_else_block(nif)->instr_list) &&
+            nir_block_first_instr(nir_if_first_else_block(nif))->type == nir_instr_type_jump &&
+            nir_instr_as_jump(nir_block_first_instr(nir_if_first_else_block(nif)))->type == nir_jump_break;
+         if (!(then_empty && else_break))
+            return false;
+         saw_break = true;
+      } else {
+         return false;
+      }
+   }
+   return saw_break;
+}
+
 static void
 lower_rq_initialize(nir_builder *b, nir_intrinsic_instr *instr,
-                    nir_deref_instr *rq)
+                    nir_deref_instr *rq, bool use_hw_rt,
+                    const struct hk_rq_var_info *info,
+                    nir_variable *hw_claimed_as)
 {
    nir_def *accel_struct = instr->src[1].ssa;
    nir_def *flags = instr->src[2].ssa;
@@ -209,18 +269,122 @@ lower_rq_initialize(nir_builder *b, nir_intrinsic_instr *instr,
 
    nir_push_if(b, nir_ine_imm(b, kind_p1, 0));
    {
-      rq_store(b, rq, TRAV_BVH_BASE, accel_struct);
-      rq_store(b, rq, TRAV_BVH_KIND, nir_iadd_imm(b, kind_p1, -1));
-      rq_store(b, rq, TRAV_ORIGIN, origin);
-      rq_store(b, rq, TRAV_DIRECTION, direction);
-      rq_store(b, rq, TRAV_INST_ADDR, nir_imm_int64(b, 0));
-      rq_store(b, rq, TRAV_OPTIONS_SBT, nir_imm_int(b, 0));
+      nir_variable *v_need_sw =
+         nir_local_variable_create(b->impl, glsl_bool_type(), "rq_need_sw");
+      nir_store_var(b, v_need_sw, nir_imm_true(b), 0x1);
 
-      nir_deref_instr *s0 =
-         nir_build_deref_array_imm(b, rq_deref(b, rq, STACK), 0);
-      nir_store_deref(b, s0, nir_imm_int(b, 0), 0x1);
-      rq_store(b, rq, STACK_PTR, nir_imm_int(b, 1));
-      rq_store(b, rq, INCOMPLETE, nir_imm_true(b));
+      if (use_hw_rt) {
+         nir_def *tlas_ok = nir_ine_imm(
+            b,
+            libagx_rt_tlas_hw_ok(b, accel_struct,
+                                 nir_imm_int(b, info->needs_inst ? 1u : 0u)),
+            0);
+         nir_push_if(b, tlas_ok);
+         {
+            nir_def *te_ok = hk_nir_rt_hw_claim_te(b, accel_struct, hw_claimed_as);
+            nir_push_if(b, te_ok);
+            {
+               nir_def *hw_flags = flags;
+               if (!info->has_cand_ops && info->proceed_is_empty) {
+                  nir_def *is_op = nir_test_mask(b, flags, SpvRayFlagsOpaqueKHRMask);
+                  hw_flags = nir_bcsel(b, is_op,
+                                       nir_ior_imm(b, flags, SpvRayFlagsSkipAABBsKHRMask),
+                                       flags);
+               }
+               struct hk_rt_hw_trace_result res = hk_nir_emit_rt_hw_trace(
+                  b, true, hw_flags, cull_mask, origin, tmin, direction, tmax,
+                  true, info->needs_inst);
+               nir_def *no_cands = nir_iand(
+                  b, nir_ieq_imm(b, res.cand_cnt, 0),
+                  nir_ieq_imm(b, nir_iand_imm(b, res.status, HK_RT_HW_STATUS_OVERFLOW), 0));
+               nir_push_if(b, no_cands);
+               {
+                  nir_push_if(b, nir_ine_imm(b, nir_iand_imm(b, res.status, HK_RT_HW_STATUS_HIT_TRI), 0));
+                  {
+                     nir_def *tri_idx = nir_bcsel(
+                        b, nir_ine_imm(b, nir_iand_imm(b, res.status, HK_RT_HW_STATUS_TRI_B), 0),
+                        nir_imm_int(b, 1), nir_imm_int(b, 0));
+                     nir_def *is_front =
+                        nir_ine_imm(b, nir_iand_imm(b, res.status, HK_RT_HW_STATUS_FRONT), 0);
+                     nir_def *is_opaque =
+                        nir_ine_imm(b, nir_iand_imm(b, res.status, HK_RT_HW_STATUS_OPAQUE), 0);
+                     nir_def *prim_addr = nir_ior(b, res.leaf_va, nir_u2u64(b, tri_idx));
+
+                     isec_store(b, closest, TYPE, nir_imm_int(b, HK_RQ_ISECT_TRIANGLE));
+                     isec_store(b, closest, T, res.hit_t);
+                     isec_store(b, closest, BARYCENTRICS,
+                                nir_vec2(b, res.bary_u, res.bary_v));
+                     isec_store(b, closest, FRONTFACE, is_front);
+                     isec_store(b, closest, OPAQUE, is_opaque);
+                     isec_store(b, closest, PRIMITIVE_ADDR, prim_addr);
+
+                     if (info->needs_prim_meta) {
+                        nir_def *prim_off = nir_iadd_imm(
+                           b, nir_ishl_imm(b, tri_idx, 2),
+                           offsetof(struct agx_rt_quad, prim));
+                        nir_def *prim_word = nir_load_global(
+                           b, 1, 32, nir_iadd(b, res.leaf_va, nir_u2u64(b, prim_off)),
+                           .align_mul = 4);
+                        nir_def *prim_id = nir_iand_imm(b, prim_word, 0x3fffffffu);
+                        nir_def *geom_id = nir_iand_imm(
+                           b,
+                           nir_load_global(
+                              b, 1, 32,
+                              nir_iadd_imm(b, res.leaf_va,
+                                           offsetof(struct agx_rt_quad, geometry)),
+                              .align_mul = 4),
+                           0x00ffffffu);
+                        isec_store(b, closest, PRIMITIVE_ID, prim_id);
+                        isec_store(b, closest, GEOMETRY_ID, geom_id);
+                     }
+
+                     if (info->needs_inst) {
+                        nir_def *inst_va = libagx_rt_find_instance(
+                           b, accel_struct, res.leaf_va, origin, direction,
+                           res.obj_orig, res.obj_dir, cull_mask,
+                           nir_imm_int(b, 1u));
+                        isec_store(b, closest, INSTANCE_ADDR, inst_va);
+                        nir_push_if(b, nir_ine_imm(b, inst_va, 0));
+                        {
+                           nir_def *opts = nir_load_global(
+                              b, 1, 32,
+                              nir_iadd_imm(b, inst_va,
+                                           offsetof(struct agx_rt_instance, options_sbt)),
+                              .align_mul = 4);
+                           isec_store(b, closest, OPTIONS_SBT, opts);
+                        }
+                        nir_pop_if(b, NULL);
+                     }
+                  }
+                  nir_pop_if(b, NULL);
+
+                  rq_store(b, rq, STACK_PTR, nir_imm_int(b, 0));
+                  rq_store(b, rq, INCOMPLETE, nir_imm_false(b));
+                  nir_store_var(b, v_need_sw, nir_imm_false(b), 0x1);
+               }
+               nir_pop_if(b, NULL);
+            }
+            nir_pop_if(b, NULL);
+         }
+         nir_pop_if(b, NULL);
+      }
+
+      nir_push_if(b, nir_load_var(b, v_need_sw));
+      {
+         rq_store(b, rq, TRAV_BVH_BASE, accel_struct);
+         rq_store(b, rq, TRAV_BVH_KIND, nir_iadd_imm(b, kind_p1, -1));
+         rq_store(b, rq, TRAV_ORIGIN, origin);
+         rq_store(b, rq, TRAV_DIRECTION, direction);
+         rq_store(b, rq, TRAV_INST_ADDR, nir_imm_int64(b, 0));
+         rq_store(b, rq, TRAV_OPTIONS_SBT, nir_imm_int(b, 0));
+
+         nir_deref_instr *s0 =
+            nir_build_deref_array_imm(b, rq_deref(b, rq, STACK), 0);
+         nir_store_deref(b, s0, nir_imm_int(b, 0), 0x1);
+         rq_store(b, rq, STACK_PTR, nir_imm_int(b, 1));
+         rq_store(b, rq, INCOMPLETE, nir_imm_true(b));
+      }
+      nir_pop_if(b, NULL);
    }
    nir_push_else(b, NULL);
    {
@@ -659,8 +823,19 @@ create_lowered_rq_var(nir_shader *shader, nir_function_impl *impl,
    return nir_variable_create(shader, nir_var_shader_temp, var_type, name);
 }
 
+static struct hk_rq_var_info *
+create_rq_info(void *mem_ctx, nir_shader *shader, nir_function_impl *impl,
+               nir_variable *orig, const struct glsl_type *rq_type)
+{
+   struct hk_rq_var_info *info = rzalloc(mem_ctx, struct hk_rq_var_info);
+   info->lowered = create_lowered_rq_var(shader, impl, orig, rq_type);
+   info->proceed_is_empty = true;
+   return info;
+}
+
 bool
-hk_nir_lower_ray_queries(nir_shader *shader)
+hk_nir_lower_ray_queries(nir_shader *shader, bool use_hw_rt, bool emit_config,
+                         nir_variable *hw_claimed_as)
 {
    bool progress = false;
    const struct glsl_type *rq_type = hk_get_rq_type();
@@ -669,8 +844,8 @@ hk_nir_lower_ray_queries(nir_shader *shader)
    nir_foreach_variable_in_list(var, &shader->variables) {
       if (!var->data.ray_query)
          continue;
-      nir_variable *lowered = create_lowered_rq_var(shader, NULL, var, rq_type);
-      _mesa_hash_table_insert(ht, var, lowered);
+      struct hk_rq_var_info *info = create_rq_info(ht, shader, NULL, var, rq_type);
+      _mesa_hash_table_insert(ht, var, info);
       progress = true;
    }
 
@@ -678,8 +853,8 @@ hk_nir_lower_ray_queries(nir_shader *shader)
       nir_foreach_variable_in_list(var, &impl->locals) {
          if (!var->data.ray_query)
             continue;
-         nir_variable *lowered = create_lowered_rq_var(shader, impl, var, rq_type);
-         _mesa_hash_table_insert(ht, var, lowered);
+         struct hk_rq_var_info *info = create_rq_info(ht, shader, impl, var, rq_type);
+         _mesa_hash_table_insert(ht, var, info);
          progress = true;
       }
 
@@ -687,24 +862,67 @@ hk_nir_lower_ray_queries(nir_shader *shader)
          continue;
 
       struct util_dynarray rq_intrins = UTIL_DYNARRAY_INIT;
+      bool has_init = false;
       nir_foreach_block(block, impl) {
          nir_foreach_instr(instr, block) {
             if (instr->type != nir_instr_type_intrinsic)
                continue;
             nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
-            if (nir_intrinsic_is_ray_query(intr->intrinsic))
-               util_dynarray_append(&rq_intrins, intr);
+            if (!nir_intrinsic_is_ray_query(intr->intrinsic))
+               continue;
+            util_dynarray_append(&rq_intrins, intr);
+            nir_deref_instr *opaque_deref = nir_src_as_deref(intr->src[0]);
+            nir_variable *orig_var = nir_deref_instr_get_variable(opaque_deref);
+            struct hash_entry *ent = _mesa_hash_table_search(ht, orig_var);
+            assert(ent != NULL);
+            struct hk_rq_var_info *info = ent->data;
+            if (intr->intrinsic == nir_intrinsic_rq_initialize) {
+               has_init = true;
+            } else if (intr->intrinsic == nir_intrinsic_rq_confirm_intersection ||
+                       intr->intrinsic == nir_intrinsic_rq_generate_intersection ||
+                       intr->intrinsic == nir_intrinsic_rq_terminate) {
+               info->has_cand_ops = true;
+            } else if (intr->intrinsic == nir_intrinsic_rq_proceed) {
+               if (!rq_proceed_loop_is_empty(intr))
+                  info->proceed_is_empty = false;
+            } else if (intr->intrinsic == nir_intrinsic_rq_load) {
+               if (!nir_intrinsic_committed(intr))
+                  info->has_cand_ops = true;
+               switch (nir_intrinsic_ray_query_value(intr)) {
+               case nir_ray_query_value_intersection_instance_id:
+               case nir_ray_query_value_intersection_instance_custom_index:
+               case nir_ray_query_value_intersection_instance_sbt_index:
+               case nir_ray_query_value_intersection_object_ray_origin:
+               case nir_ray_query_value_intersection_object_ray_direction:
+               case nir_ray_query_value_intersection_object_to_world:
+               case nir_ray_query_value_intersection_world_to_object:
+                  info->needs_inst = true;
+                  break;
+               case nir_ray_query_value_intersection_primitive_index:
+               case nir_ray_query_value_intersection_geometry_index:
+                  info->needs_prim_meta = true;
+                  break;
+               default:
+                  break;
+               }
+            }
          }
       }
 
       nir_builder b = nir_builder_create(impl);
+      if (use_hw_rt && emit_config && has_init) {
+         b.cursor = nir_before_impl(impl);
+         hk_nir_emit_rt_hw_config(&b, true);
+      }
+
       util_dynarray_foreach(&rq_intrins, nir_intrinsic_instr *, intr_p) {
          nir_intrinsic_instr *intr = *intr_p;
          nir_deref_instr *opaque_deref = nir_src_as_deref(intr->src[0]);
          nir_variable *orig_var = nir_deref_instr_get_variable(opaque_deref);
          struct hash_entry *ent = _mesa_hash_table_search(ht, orig_var);
          assert(ent != NULL);
-         nir_variable *lowered_var = ent->data;
+         struct hk_rq_var_info *info = ent->data;
+         nir_variable *lowered_var = info->lowered;
 
          b.cursor = nir_before_instr(&intr->instr);
          nir_deref_instr *rq = hk_lower_rq_deref(&b, opaque_deref, lowered_var);
@@ -712,7 +930,7 @@ hk_nir_lower_ray_queries(nir_shader *shader)
          nir_def *res = NULL;
          switch (intr->intrinsic) {
          case nir_intrinsic_rq_initialize:
-            lower_rq_initialize(&b, intr, rq);
+            lower_rq_initialize(&b, intr, rq, use_hw_rt, info, hw_claimed_as);
             break;
          case nir_intrinsic_rq_terminate:
             lower_rq_terminate(&b, rq);

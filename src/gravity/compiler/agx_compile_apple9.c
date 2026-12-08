@@ -392,9 +392,15 @@ apple9_collect_buffer_map(nir_shader *nir, struct apple9_buffer_map *map,
             map->native_root_words =
                MAX2(map->native_root_words,
                     ALIGN_POT(nir_intrinsic_base(intr) + 2, 4));
+         if (intr->intrinsic == nir_intrinsic_rt_vote_ae_agx)
+            map->native_root_words = MAX2(map->native_root_words, 48u);
          map->writes_global |= intr->intrinsic == nir_intrinsic_store_global_2x32 ||
                                apple9_is_global_atomic(intr->intrinsic) ||
-                               intr->intrinsic == nir_intrinsic_image_store_apple9_agx;
+                               intr->intrinsic == nir_intrinsic_image_store_apple9_agx ||
+                               intr->intrinsic == nir_intrinsic_rt_write_agx ||
+                               intr->intrinsic == nir_intrinsic_rt_pub_agx ||
+                               intr->intrinsic == nir_intrinsic_rt_sync_agx ||
+                               intr->intrinsic == nir_intrinsic_rt_vote_ae_agx;
          if (intr->intrinsic != nir_intrinsic_load_ssbo &&
              intr->intrinsic != nir_intrinsic_load_ubo &&
              intr->intrinsic != nir_intrinsic_store_ssbo &&
@@ -529,7 +535,7 @@ apple9_find_buffer_dag(nir_shader *nir, const struct apple9_buffer_map *map,
                        struct util_dynarray *atomics, const char **reason)
 {
 
-   if ((map->count < 1 && nir->info.stage == MESA_SHADER_COMPUTE) ||
+   if ((map->count < 1 && !map->writes_global && nir->info.stage == MESA_SHADER_COMPUTE) ||
        map->count > ARRAY_SIZE(map->resource)) {
       *reason = "Apple9 buffer compiler requires one to eight resources";
       return false;
@@ -1745,6 +1751,8 @@ apple9_compile_dag_body(nir_shader *nir, struct agx_shader_part *out,
                                      lower.writes_s);
    out->info.apple9_releases_zs = lower.releases_zs;
    out->info.uses_neural = lower.uses_neural;
+   out->info.uses_rt = lower.uses_rt;
+   out->info.rt_instanced = lower.rt_instanced;
    out->info.apple9_pixel_interlock = lower.interlock &&
       (nir->info.fs.pixel_interlock_ordered ||
        nir->info.fs.pixel_interlock_unordered);
@@ -1823,6 +1831,8 @@ apple9_compile_dag_body(nir_shader *nir, struct agx_shader_part *out,
       profile->scratch_size = lower.program.scratch_size;
       profile->publication_count = lower.program.publication_count;
       profile->uses_neural = lower.uses_neural;
+      profile->uses_rt = lower.uses_rt;
+      profile->rt_instanced = lower.rt_instanced;
       profile->variable_local_size = nir->info.workgroup_size_variable;
       for (unsigned d = 0; d < 3; ++d)
          profile->local_size[d] = nir->info.workgroup_size[d];

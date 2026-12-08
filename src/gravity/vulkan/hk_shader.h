@@ -292,6 +292,9 @@ struct hk_shader_info {
    bool apple9_writes_layer;
    /* Compute kernel uses the Apple10 neural accelerator (MMA16). */
    bool uses_neural;
+   /* Compute kernel uses the Apple10 hardware ray-tracing unit. */
+   bool uses_rt;
+   bool rt_instanced;
    /* Fragment shaders: stippled lines rasterize with the first vertex
     * provoking whatever the API mode, which no other input observes. */
    bool apple9_line_stipple_first;
@@ -791,7 +794,7 @@ bool hk_lower_uvs_index(nir_shader *s, mesa_shader_stage sw_stage,
                         unsigned nr_vbos);
 
 bool hk_nir_lower_cooperative_matrix(nir_shader *nir);
-bool hk_nir_lower_ray_queries(nir_shader *nir);
+bool hk_nir_lower_ray_queries(nir_shader *nir, bool use_hw_rt, bool emit_config, nir_variable *hw_claimed_as);
 
 bool hk_nir_lower_dispatch_base(nir_shader *nir);
 

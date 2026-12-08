@@ -3460,3 +3460,29 @@ intrinsic("mesh_submit_scalar_apple9_agx", [1, 1])
 # FLAGS: bits 0-1 A type, bits 2-3 B type (0 bf16, 1 f16, 2 u8, 3 s8).
 intrinsic("mma16_agx", src_comp=[0, 0, 8], dest_comp=8, bit_sizes=[32],
           indices=[FLAGS], flags=SUBGROUP_FLAGS)
+
+# Apple10 (G17G) hardware ray-tracing unit intrinsics.
+# rt_get_sr_agx: read hardware RT special register (0xe8 clique slot, 0xe9 depth|ray_slot, 0xea lane).
+intrinsic("rt_get_sr_agx", dest_comp=1, bit_sizes=[32], indices=[BASE],
+          flags=[CAN_ELIMINATE])
+# rt_load_uniform_agx: read fixed Apple10 uniform register u[BASE].
+intrinsic("rt_load_uniform_agx", dest_comp=1, bit_sizes=[32], indices=[BASE],
+          flags=[CAN_ELIMINATE])
+# rt_write_agx(data[1..4], X, S): Apple10 RT.a9 write.
+# BASE=byte offset, DESC_SET=packed (sp | gb<<8 | s_unif<<16 | b4_flags<<24),
+# FLAGS=packed (b5_flags | rt_flags<<8 | ext_le<<16).
+intrinsic("rt_write_agx", src_comp=[0, 1, 1], indices=[BASE, DESC_SET, FLAGS])
+# rt_read_agx(X, S) -> data[1..4]: Apple10 RT.a8 read.
+intrinsic("rt_read_agx", src_comp=[1, 1], dest_comp=0, bit_sizes=[32],
+          indices=[BASE, DESC_SET, FLAGS])
+# rt_pub_agx(val): 4-byte Apple10 short publication move cr[BASE] = val (FLAGS: bit0=live).
+intrinsic("rt_pub_agx", src_comp=[1], indices=[BASE, FLAGS])
+# rt_sync_agx(): 6-byte Apple10 RT sync (BASE: 0x11 pre-launch, 0x09 join/clique-exit).
+intrinsic("rt_sync_agx", indices=[BASE])
+# rt_vote_ae_agx(ift_va_u32x2): 14-byte Apple10 RT hardware traversal launch.
+# BASE=AS_ID uniform index (46), FLAGS=(b13 & 0xff) | (instanced << 8).
+intrinsic("rt_vote_ae_agx", src_comp=[2], indices=[BASE, FLAGS])
+# rt_step_read_agx(S) -> ctrl_u32: 16-byte Apple10 RT.88 step-loop control poll (gb=08, sp=0, off=7).
+intrinsic("rt_step_read_agx", src_comp=[1], dest_comp=1, bit_sizes=[32])
+# rt_vote_af_agx(): 8-byte Apple10 RT.vote_af step advance.
+intrinsic("rt_vote_af_agx")

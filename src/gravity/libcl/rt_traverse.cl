@@ -529,3 +529,80 @@ libagx_rt_quad_vertex(uint64_t quad_va, uint32_t tri_idx, uint32_t vert_idx)
    }
    return (float4)(q->x[vi], q->y[vi], q->z[vi], 0.0f);
 }
+
+/* Check whether a top-level acceleration structure is eligible for native
+ * Apple10 (M5 / G17G) hardware BVH8 traversal.
+ */
+uint32_t
+libagx_rt_tlas_hw_ok(uint64_t as_va, uint32_t need_inst_lookup)
+{
+   if (as_va == 0u || (as_va & 0x3fful) != 0ul)
+      return 0u;
+   global const struct agx_rt_header *h =
+      (global const struct agx_rt_header *)(as_va + AGX_RT_HEADER_OFFSET);
+   if (h->kind != AGX_RT_INSTANCES)
+      return 0u;
+   uint32_t fl = h->pad0[0];
+   uint32_t forbid = AGX_RT_TLAS_HW_INST_FLAGS | AGX_RT_TLAS_HW_EMPTY |
+                     AGX_RT_TLAS_HW_UNALIGNED;
+   if (need_inst_lookup)
+      forbid |= AGX_RT_TLAS_HW_DUP_XFORM | AGX_RT_TLAS_HW_MANY_INST;
+   return (fl & forbid) == 0u ? 1u : 0u;
+}
+
+/* Resolve the TLAS instance record VA that produced a hardware BLAS leaf hit. */
+uint64_t
+libagx_rt_find_instance(uint64_t tlas_va, uint64_t leaf_va, float3 w_orig,
+                        float3 w_dir, float3 obj_orig, float3 obj_dir,
+                        uint32_t cull_mask, uint32_t check_full_dir)
+{
+   if (tlas_va == 0u || leaf_va == 0u)
+      return 0u;
+   global const struct agx_rt_header *h =
+      (global const struct agx_rt_header *)(tlas_va + AGX_RT_HEADER_OFFSET);
+   uint32_t ninst = h->instance_count;
+   uint32_t size = h->size;
+   uint32_t idx_off = h->index_table;
+
+   uint64_t best_va = 0u;
+   float best_err = INFINITY;
+
+   for (uint32_t i = 0; i < ninst; ++i) {
+      uint32_t ent = *(global const uint32_t *)(tlas_va + idx_off +
+                                                i * AGX_RT_INDEX_SIZE);
+      if (ent < 4u || ent - 4u + AGX_RT_INST_SIZE > size)
+         continue;
+      uint64_t inst_va = tlas_va + (uint64_t)(ent - 4u);
+      global const struct agx_rt_instance *inst =
+         (global const struct agx_rt_instance *)inst_va;
+      if ((inst->mask & cull_mask) == 0u)
+         continue;
+      uint64_t bva = inst->blas_va;
+      if (bva == 0u || leaf_va < bva)
+         continue;
+      global const struct agx_rt_header *bh =
+         (global const struct agx_rt_header *)(bva + AGX_RT_HEADER_OFFSET);
+      if (leaf_va >= bva + (uint64_t)bh->size)
+         continue;
+
+      float3 c0 = (float3)(inst->world_to_object[0], inst->world_to_object[1],
+                           inst->world_to_object[2]);
+      float3 c1 = (float3)(inst->world_to_object[3], inst->world_to_object[4],
+                           inst->world_to_object[5]);
+      float3 c2 = (float3)(inst->world_to_object[6], inst->world_to_object[7],
+                           inst->world_to_object[8]);
+      float3 c3 = (float3)(inst->world_to_object[9], inst->world_to_object[10],
+                           inst->world_to_object[11]);
+      float3 oo = c0 * w_orig.x + c1 * w_orig.y + c2 * w_orig.z + c3;
+      float3 od = c0 * w_dir.x + c1 * w_dir.y + c2 * w_dir.z;
+      float err = fabs(oo.x - obj_orig.x) + fabs(oo.y - obj_orig.y) +
+                  fabs(oo.z - obj_orig.z) + fabs(od.x - obj_dir.x);
+      if (check_full_dir)
+         err += fabs(od.y - obj_dir.y) + fabs(od.z - obj_dir.z);
+      if (best_va == 0u || err < best_err) {
+         best_err = err;
+         best_va = inst_va;
+      }
+   }
+   return best_va;
+}

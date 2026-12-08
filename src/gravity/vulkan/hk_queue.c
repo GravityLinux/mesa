@@ -262,13 +262,17 @@ asahi_fill_cdm_command(struct hk_device *dev, struct hk_cs *cs,
    size_t len = cs->stream_linked ? cs->root_size : (cs->current - cs->start);
 
    *cmd = (struct drm_asahi_cmd_compute){
-      .flags = cs->uses_neural ? DRM_ASAHI_COMPUTE_NEURAL : 0,
+      .flags = (cs->uses_neural ? DRM_ASAHI_COMPUTE_NEURAL : 0) |
+               (cs->uses_rt ? DRM_ASAHI_COMPUTE_RT : 0),
       .cdm_ctrl_stream_base = cs->addr,
       .cdm_ctrl_stream_end = cs->addr + len,
 
       .ts.end.handle = cs->timestamp.end.handle,
       .ts.end.offset = cs->timestamp.end.offset_B,
    };
+   if (cs->uses_rt) {
+      hk_rt_hw_fill_drm_rt(dev, cs->rt_instanced, &cmd->rt);
+   }
 }
 
 void
@@ -1957,7 +1961,8 @@ hk_can_inter_merge_cdm(struct hk_device *dev, const struct hk_cs *head_cs,
       return false;
    /* Prefix CDM chunks are copied into queue scratch BOs (never mutating any
     * CB BO), allowing simultaneous-use and resubmitted CBs to merge freely. */
-   if (tail_cs->stream_linked)
+   if (tail_cs->stream_linked || head_cs->uses_rt || tail_cs->uses_rt ||
+       cs->uses_rt)
       return false;
    if (injected_vdm_wait || wait_vdm != HK_SYNC_NONE)
       return false;

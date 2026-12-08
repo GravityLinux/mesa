@@ -100,6 +100,15 @@ apple9_ra_schedule_resources(const struct agx_apple9_vir_instr *ins,
    case AGX_APPLE9_VIR_FMUL_PROJECT:
    case AGX_APPLE9_VIR_CUBE:
       return;
+   case AGX_APPLE9_VIR_RT_WRITE:
+   case AGX_APPLE9_VIR_RT_READ:
+   case AGX_APPLE9_VIR_RT_VOTE_AE:
+   case AGX_APPLE9_VIR_RT_SYNC:
+   case AGX_APPLE9_VIR_RT_PUB:
+   case AGX_APPLE9_VIR_RT_STEP_READ:
+   case AGX_APPLE9_VIR_RT_VOTE_AF:
+      *reads = *writes = APPLE9_RA_SCHED_ALL;
+      return;
    case AGX_APPLE9_VIR_MESH_CONTROL:
    case AGX_APPLE9_VIR_MESH_SUBMIT_SCALAR:
    case AGX_APPLE9_VIR_MESH_SUBMIT_CHANNEL:
@@ -204,6 +213,9 @@ apple9_ra_dependency_delay(const struct agx_apple9_vir_instr *ins)
       return 18;
    case AGX_APPLE9_VIR_MMA16:
       return 36;
+   case AGX_APPLE9_VIR_RT_READ:
+   case AGX_APPLE9_VIR_RT_STEP_READ:
+      return 24;
    case AGX_APPLE9_VIR_IMUL_WIDE:
       return 7;
    case AGX_APPLE9_VIR_HRCP:
@@ -269,6 +281,10 @@ apple9_ra_source_width(const struct agx_apple9_vir_instr *ins, unsigned source)
       return agx_apple9_mma_source_width(ins, source);
    if (ins->op == AGX_APPLE9_VIR_MMA16)
       return agx_apple10_mma16_source_width(ins, source);
+   if (ins->op == AGX_APPLE9_VIR_RT_WRITE && source == 0)
+      return ins->u.rt.count;
+   if (ins->op == AGX_APPLE9_VIR_RT_VOTE_AE && source == 0)
+      return 2;
    if (ins->op == AGX_APPLE9_VIR_IMAGE_STORE &&
        source == agx_apple9_image_store_pub_count(ins))
       return 2;
@@ -308,6 +324,14 @@ apple9_ra_source_group_arch(enum agx_arch arch,
       } else if (ins->op == AGX_APPLE9_VIR_ZERO_HI16 && ins->immediate == 1 &&
                  source == 0) {
          g.max_gpr = 63;
+      } else if (ins->op == AGX_APPLE9_VIR_RT_WRITE ||
+                 ins->op == AGX_APPLE9_VIR_RT_READ ||
+                 ins->op == AGX_APPLE9_VIR_RT_STEP_READ ||
+                 ins->op == AGX_APPLE9_VIR_RT_PUB) {
+         g.max_gpr = 63;
+      } else if (ins->op == AGX_APPLE9_VIR_RT_VOTE_AE && source == 0) {
+         g.align = 2;
+         g.max_gpr = 31;
       }
    }
 
@@ -348,6 +372,8 @@ apple9_ra_dest_group_arch(enum agx_arch arch,
 
    if (arch == AGX_ARCH_APPLE10 &&
        (ins->op == AGX_APPLE9_VIR_TEXTURE_SAMPLE ||
+        ins->op == AGX_APPLE9_VIR_RT_READ ||
+        ins->op == AGX_APPLE9_VIR_RT_STEP_READ ||
         (ins->op == AGX_APPLE9_VIR_ZERO_HI16 && ins->immediate == 1)))
       g.max_gpr = 63;
 

@@ -652,6 +652,10 @@ hk_apple9_compile_compute(struct hk_device *dev,
    shader->info.cull_distance_array_size = nir->info.cull_distance_array_size;
    shader->info.uses_neural =
       shader->b.info.uses_neural || shader->info.apple9.uses_neural;
+   shader->info.uses_rt =
+      shader->b.info.uses_rt || shader->info.apple9.uses_rt;
+   shader->info.rt_instanced =
+      shader->b.info.rt_instanced || shader->info.apple9.rt_instanced;
    shader->b.info.outputs = nir->info.outputs_written;
 
    VkResult result = hk_copy_shader_constant_data(dev, shader, nir);
@@ -682,6 +686,10 @@ hk_apple9_finish_shader(struct hk_device *dev, struct hk_shader *shader,
    shader->info.apple9_writes_layer = shader->b.info.apple9_writes_layer;
    shader->info.uses_neural =
       shader->b.info.uses_neural || shader->info.apple9.uses_neural;
+   shader->info.uses_rt =
+      shader->b.info.uses_rt || shader->info.apple9.uses_rt;
+   shader->info.rt_instanced =
+      shader->b.info.rt_instanced || shader->info.apple9.rt_instanced;
    VkResult result = hk_copy_shader_constant_data(dev, shader, nir);
    return result == VK_SUCCESS ? hk_upload_shader(dev, shader) : result;
 }

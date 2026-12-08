@@ -53,6 +53,13 @@
  */
 #define AGX_RT_PRIM_ROT_SHIFT 30
 
+/* TLAS hardware-RT capability flags stored in agx_rt_header.pad0[0]. */
+#define AGX_RT_TLAS_HW_INST_FLAGS (1u << 0) /* any instance has Vk flags != 0 */
+#define AGX_RT_TLAS_HW_DUP_XFORM  (1u << 1) /* duplicate (blas_va, world_to_object) */
+#define AGX_RT_TLAS_HW_MANY_INST  (1u << 2) /* > 64 instances */
+#define AGX_RT_TLAS_HW_EMPTY      (1u << 3) /* empty TLAS */
+#define AGX_RT_TLAS_HW_UNALIGNED  (1u << 4) /* TLAS or BLAS VA not 1024B aligned */
+
 enum agx_rt_kind {
    AGX_RT_TRIANGLES = 0,
    AGX_RT_AABBS = 1,

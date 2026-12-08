@@ -86,7 +86,8 @@ apple9_preamble_base(const struct apple9_buffer_map *resources)
 {
    return resources->descriptor_tables
              ? MAX2(AGX_APPLE9_GRAPHICS_ROOT_WORDS, resources->native_root_words)
-             : agx_apple9_compute_preamble_base(resources->count);
+             : MAX2(agx_apple9_compute_preamble_base(resources->count),
+                    resources->native_root_words);
 }
 
 struct apple9_dag_cost {

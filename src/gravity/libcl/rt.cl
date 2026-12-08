@@ -359,7 +359,7 @@ encode_node_step(constant struct agx_rt_encode_args *a,
       global struct agx_ir_box_node *c =
          (global struct agx_ir_box_node *)(ir + IR_OFFSET(ch[i]));
       uint32_t g0 = c->children[0], g1 = c->children[1];
-      if (a->kind != AGX_RT_INSTANCES && g0 != AGX_IR_INVALID &&
+      if (a->kind == AGX_RT_TRIANGLES && g0 != AGX_IR_INVALID &&
           g1 != AGX_IR_INVALID && IR_TYPE(g0) != AGX_IR_INTERNAL &&
           IR_TYPE(g1) != AGX_IR_INTERNAL) {
          twin_mask |= 1u << i;
@@ -443,7 +443,7 @@ encode_node_step(constant struct agx_rt_encode_args *a,
          encode_instance(a, off, lv[j], &fl);
       if (j == 0)
          fl0 = fl;
-      else if (fl != fl0)
+      else if ((fl & 0xffu) != (fl0 & 0xffu))
          mixed = true;
    }
 
@@ -649,6 +649,57 @@ libagx_rt_header(constant struct agx_rt_header_args *a)
    h->xform_table = a->xform_table;
    h->first_block = a->first_block;
    h->one = 1;
+   uint32_t hw_flags = 0;
+   if (a->kind == AGX_RT_INSTANCES) {
+      if ((a->self_va & 0x3fful) != 0ul)
+         hw_flags |= AGX_RT_TLAS_HW_UNALIGNED;
+      if (active == 0) {
+         hw_flags |= AGX_RT_TLAS_HW_EMPTY;
+      } else {
+         uint32_t ninst = a->leaf_count;
+         if (ninst > 64u)
+            hw_flags |= AGX_RT_TLAS_HW_MANY_INST;
+         for (uint32_t i = 0; i < ninst; ++i) {
+            uint32_t ei = *(global const uint32_t *)(a->out + a->index_table +
+                                                     i * AGX_RT_INDEX_SIZE);
+            if (ei < 4u || ei - 4u + AGX_RT_INST_SIZE > h->size)
+               continue;
+            global const struct agx_rt_instance *ii =
+               (global const struct agx_rt_instance *)(a->out + (ei - 4u));
+            if ((ii->blas_va & 0x3fful) != 0ul)
+               hw_flags |= AGX_RT_TLAS_HW_UNALIGNED;
+            if ((ii->options_sbt & 0xfu) != 0u || (ii->options_sbt >> 4) >= 31000u)
+               hw_flags |= AGX_RT_TLAS_HW_INST_FLAGS;
+            if ((hw_flags & (AGX_RT_TLAS_HW_MANY_INST | AGX_RT_TLAS_HW_DUP_XFORM)) == 0u &&
+                ii->blas_va != 0u) {
+               for (uint32_t j = i + 1u; j < ninst; ++j) {
+                  uint32_t ej = *(global const uint32_t *)(a->out + a->index_table +
+                                                           j * AGX_RT_INDEX_SIZE);
+                  if (ej < 4u || ej - 4u + AGX_RT_INST_SIZE > h->size)
+                     continue;
+                  global const struct agx_rt_instance *ij =
+                     (global const struct agx_rt_instance *)(a->out + (ej - 4u));
+                  if (ij->blas_va != ii->blas_va)
+                     continue;
+                  bool same = true;
+                  for (int k = 0; k < 12; ++k) {
+                     if (as_uint(ii->world_to_object[k]) != as_uint(ij->world_to_object[k])) {
+                        same = false;
+                        break;
+                     }
+                  }
+                  if (same) {
+                     hw_flags |= AGX_RT_TLAS_HW_DUP_XFORM;
+                     break;
+                  }
+               }
+            }
+         }
+      }
+   }
+   h->pad0[0] = hw_flags;
+   h->pad0[1] = 0;
+   h->pad0[2] = 0;
    h->levels = a->kind == AGX_RT_INSTANCES ? 3 : 1;
    h->magic = 0x01000000u;
 }
@@ -721,8 +772,15 @@ libagx_rt_copy_fixup(constant struct agx_rt_copy_args *a)
       uint64_t va = valid ? ((global struct agx_rt_instance *)(src + rec))->blas_va : 0;
       ((global uint64_t *)(dst + AGX_RT_SERIAL_HEADER))[gid] = va;
    } else if (a->mode == AGX_RT_COPY_DESERIALIZE && valid) {
-      ((global struct agx_rt_instance *)(dst + rec))->blas_va =
-         ((global uint64_t *)(src + AGX_RT_SERIAL_HEADER))[gid];
+      uint64_t new_va = ((global uint64_t *)(src + AGX_RT_SERIAL_HEADER))[gid];
+      ((global struct agx_rt_instance *)(dst + rec))->blas_va = new_va;
+      if ((new_va & 0x3fful) != 0ul) {
+         global struct agx_rt_header *dh =
+            (global struct agx_rt_header *)(dst + AGX_RT_HEADER_OFFSET);
+         atomic_fetch_or_explicit((volatile global atomic_uint *)&dh->pad0[0],
+                                  AGX_RT_TLAS_HW_UNALIGNED,
+                                  memory_order_relaxed, memory_scope_device);
+      }
    }
 }
 

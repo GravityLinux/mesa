@@ -4180,6 +4180,144 @@ apple9_emit_block(struct apple9_dag_lower *lower, struct util_dynarray *stores,
                return false;
             continue;
          }
+         if (intr->intrinsic == nir_intrinsic_rt_get_sr_agx) {
+            if (lower->program.arch != AGX_ARCH_APPLE10)
+               return false;
+            uint32_t v = a9_get_sr_async(&lower->program,
+                                         (uint8_t)nir_intrinsic_base(intr),
+                                         0x10);
+            if (v == AGX_APPLE9_VREG_INVALID)
+               return false;
+            lower->ssa_to_vreg[intr->def.index * APPLE9_SSA_COMPONENTS] = v;
+            continue;
+         }
+         if (intr->intrinsic == nir_intrinsic_rt_load_uniform_agx) {
+            if (lower->program.arch != AGX_ARCH_APPLE10)
+               return false;
+            uint32_t v = apple9_dag_emit(lower, AGX_APPLE9_VIR_IOR_UNIFORM,
+                                         NULL, 0, nir_intrinsic_base(intr));
+            if (v == AGX_APPLE9_VREG_INVALID)
+               return false;
+            lower->ssa_to_vreg[intr->def.index * APPLE9_SSA_COMPONENTS] = v;
+            continue;
+         }
+         if (intr->intrinsic == nir_intrinsic_rt_write_agx) {
+            if (lower->program.arch != AGX_ARCH_APPLE10)
+               return false;
+            const unsigned count = intr->src[0].ssa->num_components;
+            if (count < 1 || count > 4)
+               return false;
+            uint32_t data[4];
+            for (unsigned c = 0; c < count; ++c) {
+               data[c] = apple9_lower_dag_scalar(lower, nir_get_scalar(intr->src[0].ssa, c));
+               if (data[c] == AGX_APPLE9_VREG_INVALID)
+                  return false;
+            }
+            uint32_t xv = apple9_lower_dag_scalar(lower, nir_get_scalar(intr->src[1].ssa, 0));
+            uint32_t sv = apple9_lower_dag_scalar(lower, nir_get_scalar(intr->src[2].ssa, 0));
+            if (xv == AGX_APPLE9_VREG_INVALID || sv == AGX_APPLE9_VREG_INVALID)
+               return false;
+            const uint32_t ds = nir_intrinsic_desc_set(intr);
+            const uint32_t fl = nir_intrinsic_flags(intr);
+            const uint8_t off = (uint8_t)nir_intrinsic_base(intr);
+            const uint8_t sp = (uint8_t)(ds & 0xffu);
+            const uint8_t gb = (uint8_t)((ds >> 8) & 0xffu);
+            const uint8_t s_unif = (uint8_t)((ds >> 16) & 0xffu);
+            const uint8_t b4_flags = (uint8_t)((ds >> 24) & 0xffu);
+            const uint8_t b5_flags = (uint8_t)(fl & 0xffu);
+            const uint8_t rt_flags = (uint8_t)((fl >> 8) & 0xffu);
+            if (!agx_apple9_vir_emit_rt_write(&lower->program, data, count,
+                                              xv, sv, gb, sp, off, s_unif,
+                                              b4_flags, b5_flags, rt_flags))
+               return false;
+            continue;
+         }
+         if (intr->intrinsic == nir_intrinsic_rt_read_agx) {
+            if (lower->program.arch != AGX_ARCH_APPLE10)
+               return false;
+            const unsigned count = intr->def.num_components;
+            if (count < 1 || count > 4)
+               return false;
+            uint32_t xv = apple9_lower_dag_scalar(lower, nir_get_scalar(intr->src[0].ssa, 0));
+            uint32_t sv = apple9_lower_dag_scalar(lower, nir_get_scalar(intr->src[1].ssa, 0));
+            if (xv == AGX_APPLE9_VREG_INVALID || sv == AGX_APPLE9_VREG_INVALID)
+               return false;
+            const uint32_t ds = nir_intrinsic_desc_set(intr);
+            const uint32_t fl = nir_intrinsic_flags(intr);
+            const uint8_t off = (uint8_t)nir_intrinsic_base(intr);
+            const uint8_t sp = (uint8_t)(ds & 0xffu);
+            const uint8_t gb = (uint8_t)((ds >> 8) & 0xffu);
+            const uint8_t s_unif = (uint8_t)((ds >> 16) & 0xffu);
+            const uint8_t b4_flags = (uint8_t)((ds >> 24) & 0xffu);
+            const uint8_t b5_flags = (uint8_t)(fl & 0xffu);
+            const uint8_t rt_flags = (uint8_t)((fl >> 8) & 0xffu);
+            const uint16_t ext_le = (uint16_t)((fl >> 16) & 0xffffu);
+            uint32_t d = agx_apple9_vir_emit_rt_read(&lower->program, count,
+                                                     xv, sv, gb, sp, off, s_unif,
+                                                     b4_flags, b5_flags, rt_flags,
+                                                     ext_le);
+            if (d == AGX_APPLE9_VREG_INVALID)
+               return false;
+            for (unsigned c = 0; c < count; ++c)
+               lower->ssa_to_vreg[intr->def.index * APPLE9_SSA_COMPONENTS + c] = d + c;
+            continue;
+         }
+         if (intr->intrinsic == nir_intrinsic_rt_pub_agx) {
+            if (lower->program.arch != AGX_ARCH_APPLE10)
+               return false;
+            uint32_t v = apple9_lower_dag_scalar(lower, nir_get_scalar(intr->src[0].ssa, 0));
+            if (v == AGX_APPLE9_VREG_INVALID)
+               return false;
+            if (!agx_apple9_vir_emit_rt_pub(&lower->program, v,
+                                            (uint8_t)nir_intrinsic_base(intr),
+                                            (uint8_t)(nir_intrinsic_flags(intr) & 3u)))
+               return false;
+            continue;
+         }
+         if (intr->intrinsic == nir_intrinsic_rt_sync_agx) {
+            if (lower->program.arch != AGX_ARCH_APPLE10)
+               return false;
+            if (!agx_apple9_vir_emit_rt_sync(&lower->program,
+                                             (uint8_t)nir_intrinsic_base(intr)))
+               return false;
+            continue;
+         }
+         if (intr->intrinsic == nir_intrinsic_rt_vote_ae_agx) {
+            if (lower->program.arch != AGX_ARCH_APPLE10)
+               return false;
+            uint32_t lo = apple9_lower_dag_scalar(lower, nir_get_scalar(intr->src[0].ssa, 0));
+            uint32_t hi = apple9_lower_dag_scalar(lower, nir_get_scalar(intr->src[0].ssa, 1));
+            if (lo == AGX_APPLE9_VREG_INVALID || hi == AGX_APPLE9_VREG_INVALID)
+               return false;
+            const uint32_t fl = nir_intrinsic_flags(intr);
+            if (!agx_apple9_vir_emit_rt_vote_ae(&lower->program, lo, hi,
+                                                (uint8_t)nir_intrinsic_base(intr),
+                                                (uint8_t)(fl & 0xffu)))
+               return false;
+            lower->uses_rt = true;
+            if (fl & 0x100u)
+               lower->rt_instanced = true;
+            continue;
+         }
+         if (intr->intrinsic == nir_intrinsic_rt_step_read_agx) {
+            if (lower->program.arch != AGX_ARCH_APPLE10)
+               return false;
+            uint32_t sv = apple9_lower_dag_scalar(lower, nir_get_scalar(intr->src[0].ssa, 0));
+            if (sv == AGX_APPLE9_VREG_INVALID)
+               return false;
+            uint32_t d = agx_apple9_vir_emit_rt_step_read(&lower->program, sv);
+            if (d == AGX_APPLE9_VREG_INVALID)
+               return false;
+            lower->ssa_to_vreg[intr->def.index * APPLE9_SSA_COMPONENTS] = d;
+            continue;
+         }
+         if (intr->intrinsic == nir_intrinsic_rt_vote_af_agx) {
+            if (lower->program.arch != AGX_ARCH_APPLE10)
+               return false;
+            if (!agx_apple9_vir_emit_rt_vote_af(&lower->program))
+               return false;
+            continue;
+         }
          if (intr->intrinsic == nir_intrinsic_load_barycentric_pixel)
             continue; /* Interpolation mode is consumed by the input operation. */
          /* Acquire the pixel lock at begin_invocation_interlock (or earlier

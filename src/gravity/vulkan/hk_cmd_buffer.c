@@ -577,6 +577,8 @@ hk_cs_merge_cdm(struct hk_cs *a, const struct hk_cs *b,
 
    a->timestamp = b->timestamp;
    a->uses_neural |= b->uses_neural;
+   a->uses_rt |= b->uses_rt;
+   a->rt_instanced |= b->rt_instanced;
 
    a->stats.calls += b->stats.calls;
    a->stats.cmds += b->stats.cmds;

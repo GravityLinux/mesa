@@ -91,6 +91,10 @@ hk_rt_get_layout(VkGeometryTypeKHR type, uint32_t leaves,
       l->size = (uint64_t)l->first_block * 64 + n * (64 + AGX_RT_INST_SIZE);
       break;
    }
+   /* Apple10 (G17G) hardware RT traversal requires 1024-byte aligned AS VAs
+    * (agx_rt_instance.blas_va low 10 bits must be zero). Aligning reported AS
+    * sizes to 1024 bytes ensures packed multi-AS buffers hit the fast HW path. */
+   l->size = ALIGN_POT(l->size, 1024);
 }
 
 static VkDeviceSize
@@ -278,12 +282,13 @@ hk_device_init_rt(struct hk_device *dev)
    simple_mtx_init(&dev->rt_stack_lock, mtx_plain);
    dev->rt_stack_bo = NULL;
    dev->rt_shader_id = 0;
-   return VK_SUCCESS;
+   return hk_rt_hw_init(dev);
 }
 
 void
 hk_device_finish_rt(struct hk_device *dev)
 {
+   hk_rt_hw_finish(dev);
    if (dev->rt_stack_bo) {
       agx_bo_unreference(&dev->dev, dev->rt_stack_bo);
       dev->rt_stack_bo = NULL;

@@ -96,7 +96,8 @@ encode_allocation(uint8_t out[8], enum agx_apple9_launch_stage stage,
 
 static bool
 encode_target(uint8_t out[10], enum agx_apple9_launch_stage stage,
-              uint64_t shader_base, uint32_t entry_offset, bool compact)
+              uint64_t shader_base, uint32_t entry_offset, bool compact,
+              bool rt_compute)
 {
    if (compact) {
       /* G17G uses a direct 48-bit 64-byte-aligned USC address split around
@@ -107,7 +108,7 @@ encode_target(uint8_t out[10], enum agx_apple9_launch_stage stage,
       uint64_t target = shader_base + entry_offset;
       memset(out, 0, 10);
       write16(out, (uint16_t)target | 7);
-      write16(out + 2, stage == AGX_APPLE9_LAUNCH_FRAGMENT ? 0x0e58 : 0x0e40);
+      write16(out + 2, (stage == AGX_APPLE9_LAUNCH_FRAGMENT || rt_compute) ? 0x0e58 : 0x0e40);
       for (unsigned i = 0; i < 4; ++i)
          out[6 + i] = target >> (16 + 8 * i);
       return true;
@@ -158,6 +159,42 @@ encode_frame(uint8_t out[10], const struct agx_apple9_launch_parameters *params)
    write16(out + 3, ((params->publication_count + 1) / 2) << 7);
    write16(out + 5, params->frame_extent_a);
    write16(out + 7, params->frame_extent_b);
+}
+
+static void
+rt_put_field(uint8_t *b, const uint8_t *bits, unsigned n, unsigned val)
+{
+   for (unsigned i = 0; i < n; ++i) {
+      if ((val >> i) & 1u)
+         b[bits[i] >> 3] |= (uint8_t)(1u << (bits[i] & 7u));
+   }
+}
+
+/* Emit a 14-byte Apple10 RT.a9 config write (gb=0x22, S=u46=0) into launch. */
+static void
+encode_rt_cfg_write(uint8_t out[14], unsigned d_reg, unsigned count,
+                    uint8_t sp, uint8_t off)
+{
+   static const uint8_t D_bits[7] = {4, 59, 60, 7, 61, 23, 19};
+   static const uint8_t S_bits[7] = {45, 46, 47, 62, 26, 31, 8};
+   uint8_t sub = (count == 1) ? 1u : (count == 2) ? 9u : 3u;
+   uint8_t b11hi = (count >= 3) ? 4u : 0u;
+   memset(out, 0, 14);
+   out[0] = 0x27;
+   out[2] = 0x01;
+   out[3] = 0x22;
+   out[4] = 0x32; /* b4_flags=0x22 | S_UNIF=0x10 */
+   out[5] = 0x04;
+   out[6] = 0xa9;
+   out[7] = 0x02;
+   out[8] = (uint8_t)((off >> 4) << 4);
+   out[9] = (uint8_t)(((off & 0x0fu) << 4) | ((sp & 0x03u) << 2));
+   out[10] = sub;
+   out[11] = (uint8_t)(b11hi << 4);
+   out[12] = 0x02;
+   out[13] = 0x84;
+   rt_put_field(out, D_bits, 7, d_reg);
+   rt_put_field(out, S_bits, 7, 46); /* u[46] = 0 */
 }
 
 bool
@@ -228,7 +265,8 @@ agx_apple9_launch_build_len(uint8_t *out, size_t capacity,
    encode_allocation(program + at, stage, params);
    at += 8;
    if (!encode_target(program + at, stage, params->shader_base,
-                      params->entry_offset, absolute_target))
+                      params->entry_offset, absolute_target,
+                      compute && params->rt_te_va != 0))
       return false;
    at += 10;
    if (direct_graphics) {
@@ -270,6 +308,64 @@ agx_apple9_launch_build_len(uint8_t *out, size_t capacity,
                                            i == 0 && !literal_roots))
          return false;
       at += 4;
+   }
+   if (compute && params->rt_te_va) {
+      /* Put u[46]=0 first so it is settled before RT.a9 config writes below. */
+      const struct { unsigned u; uint32_t v; } rt_u[] = {
+         { 46, params->rt_as_id },
+         { 14, (uint32_t)params->rt_tables_va },
+         { 15, (uint32_t)(params->rt_tables_va >> 32) },
+         { 16, (uint32_t)params->rt_te_va },
+         { 17, (uint32_t)(params->rt_te_va >> 32) },
+         { 18, 0x00006000u },
+         { 19, 0x00008000u },
+      };
+      for (unsigned k = 0; k < ARRAY_SIZE(rt_u); ++k) {
+         if (!agx_apple9_encode_literal32(program + at, 10, rt_u[k].v))
+            return false;
+         at += 8;
+         if (!agx_apple9_encode_argument_word(program + at, rt_u[k].u, 10, false))
+            return false;
+         at += 4;
+      }
+
+      /* Configure Apple10 RT hardware sp=0 & sp=1 once in the launch program
+       * (never inside main shader warps, avoiding concurrent WG config races). */
+      const bool inst = params->rt_instanced;
+      const uint32_t R = inst ? 0xe8u : 0x70u;
+      const uint32_t U = inst ? 72u : 40u;
+      const uint32_t E = inst ? 8u : 0u;
+      const uint32_t base = inst ? 0x5d8000u : 0x308000u;
+      const uint32_t total = 0x708000u;
+      const uint32_t hdr2 = (0x60u << 24) | ((inst ? 1u : 0u) << 16) | R;
+      const uint64_t tbl = params->rt_tables_va;
+      const uint64_t ta = tbl + 0x0000u, tb = tbl + 0x1000u;
+      const uint64_t tc = tbl + 0x2000u, td = tbl + 0x3000u;
+      const uint64_t te = params->rt_te_va, tf = tbl + 0x5000u;
+      const uint64_t tg = tbl + 0x6000u, ti = tbl + 0x9000u;
+
+      const struct { uint8_t sp, off, cnt; uint32_t w[4]; } cfgs[] = {
+         { 0,  0, 4, { 0, 0, hdr2, U << 16 } },
+         { 0, 16, 4, { (uint32_t)ta, (uint32_t)(ta >> 32), (uint32_t)tb, (uint32_t)(tb >> 32) } },
+         { 0, 32, 4, { (uint32_t)tc, (uint32_t)(tc >> 32), (uint32_t)td, (uint32_t)(td >> 32) } },
+         { 0, 48, 4, { (uint32_t)te, (uint32_t)(te >> 32), (uint32_t)tf, (uint32_t)(tf >> 32) } },
+         { 1,  0, 2, { total, total, 0, 0 } },
+         { 1, 16, 1, { base, 0, 0, 0 } },
+         { 1, 24, 2, { U * 3072u, E, 0, 0 } },
+         { 1, 40, 2, { (uint32_t)tg, (uint32_t)(tg >> 32), 0, 0 } },
+         { 1, 56, 2, { (uint32_t)ti, (uint32_t)(ti >> 32), 0, 0 } },
+      };
+      for (unsigned ci = 0; ci < ARRAY_SIZE(cfgs); ++ci) {
+         if (at + cfgs[ci].cnt * 8 + 14 + 32 > size)
+            return false;
+         for (unsigned w = 0; w < cfgs[ci].cnt; ++w) {
+            if (!agx_apple9_encode_literal32(program + at, 12 + w, cfgs[ci].w[w]))
+               return false;
+            at += 8;
+         }
+         encode_rt_cfg_write(program + at, 12, cfgs[ci].cnt, cfgs[ci].sp, cfgs[ci].off);
+         at += 14;
+      }
    }
    if (direct_graphics && stage == AGX_APPLE9_LAUNCH_FRAGMENT) {
       /* Release per-pixel tile tokens the fragment program does not release

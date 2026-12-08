@@ -112,6 +112,9 @@ struct agx_apple9_compute_profile {
    bool writes_global;
    /* Uses the Apple10 neural accelerator (MMA16). */
    bool uses_neural;
+   /* Uses the Apple10 hardware ray-tracing unit. */
+   bool uses_rt;
+   bool rt_instanced;
 
    /* Shader-local dispatch and linear invocation-index contract. */
    bool variable_local_size;

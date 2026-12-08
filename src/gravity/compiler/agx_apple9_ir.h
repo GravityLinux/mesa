@@ -442,6 +442,14 @@ enum agx_apple9_vir_opcode {
     * optional C (8 GPRs, 8-aligned, tied in-place to dst when accumulating).
     * Payload lives in u.mma16. */
    AGX_APPLE9_VIR_MMA16,
+   /* Apple10 (G17G) hardware ray-tracing unit ops. */
+   AGX_APPLE9_VIR_RT_WRITE,
+   AGX_APPLE9_VIR_RT_READ,
+   AGX_APPLE9_VIR_RT_VOTE_AE,
+   AGX_APPLE9_VIR_RT_SYNC,
+   AGX_APPLE9_VIR_RT_PUB,
+   AGX_APPLE9_VIR_RT_STEP_READ,
+   AGX_APPLE9_VIR_RT_VOTE_AF,
    AGX_APPLE9_VIR_WORKGROUP_BARRIER,
    AGX_APPLE9_VIR_DEVICE_FENCE,
    AGX_APPLE9_VIR_HALT,
@@ -855,6 +863,7 @@ enum agx_apple9_vir_extra_kind {
    AGX_APPLE9_VIR_EXTRA_SR,
    AGX_APPLE9_VIR_EXTRA_FENCE,
    AGX_APPLE9_VIR_EXTRA_MMA16,
+   AGX_APPLE9_VIR_EXTRA_RT,
 };
 
 /* Op-family-specific payload for struct agx_apple9_vir_instr. Only the union
@@ -983,6 +992,30 @@ union agx_apple9_vir_extra {
       bool chain : 1;
       uint8_t _pad : 6;
    } mma16;
+
+   /* AGX_APPLE9_VIR_EXTRA_RT (10 bytes): AGX_APPLE9_VIR_RT_WRITE / RT_READ. */
+   struct {
+      uint8_t gb;        /* base op class (0x00, 0x02, 0x08, 0x22) */
+      uint8_t sp;        /* address space (0..3) */
+      uint8_t off;       /* byte offset (0..255) */
+      uint8_t count;     /* 1..4 32-bit words */
+      uint8_t s_unif;    /* uniform index when S_UNIF flag set */
+      uint8_t b4_flags;  /* b4_lo | (b4_hi & 0xe0) */
+      uint8_t b5_flags;  /* b5_lo (slot/ctrl bits 0..4) */
+      uint8_t flags;     /* AGX_APPLE10_RT_FLAG_* */
+      uint16_t ext_le;   /* 16-bit LE extension word (reads only) */
+   } rt;
+};
+
+enum agx_apple10_rt_flags {
+   AGX_APPLE10_RT_FLAG_S_UNIF    = 1u << 0,
+   AGX_APPLE10_RT_FLAG_X_EN      = 1u << 1,
+   AGX_APPLE10_RT_FLAG_B10_6     = 1u << 2,
+   AGX_APPLE10_RT_FLAG_SP3_HDR64 = 1u << 3,
+   AGX_APPLE10_RT_FLAG_B13_04    = 1u << 4,
+   AGX_APPLE10_RT_FLAG_D_HI      = 1u << 5,
+   AGX_APPLE10_RT_FLAG_B12_02    = 1u << 6,
+   AGX_APPLE10_RT_FLAG_WAIT_SLOT7 = 1u << 7,
 };
 
 struct agx_apple9_vir_instr {
@@ -1187,6 +1220,9 @@ agx_apple9_vir_extra_kind(enum agx_apple9_vir_opcode op)
       return AGX_APPLE9_VIR_EXTRA_FENCE;
    case AGX_APPLE9_VIR_MMA16:
       return AGX_APPLE9_VIR_EXTRA_MMA16;
+   case AGX_APPLE9_VIR_RT_WRITE:
+   case AGX_APPLE9_VIR_RT_READ:
+      return AGX_APPLE9_VIR_EXTRA_RT;
    case AGX_APPLE9_VIR_TEXTURE_SAMPLE:
    case AGX_APPLE9_VIR_IMAGE_STORE:
    case AGX_APPLE9_VIR_BLOCK_IMAGE_STORE:
@@ -2125,6 +2161,28 @@ uint32_t agx_apple9_vir_emit_mma16(struct agx_apple9_vir_program *program,
                                    const uint32_t *src_c,
                                    enum agx_apple10_mma16_type a_type,
                                    enum agx_apple10_mma16_type b_type);
+bool agx_apple9_vir_emit_rt_write(struct agx_apple9_vir_program *program,
+                                  const uint32_t *data, unsigned count,
+                                  uint32_t x_vreg, uint32_t s_vreg,
+                                  uint8_t gb, uint8_t sp, uint8_t off,
+                                  uint8_t s_unif, uint8_t b4_flags,
+                                  uint8_t b5_flags, uint8_t flags);
+uint32_t agx_apple9_vir_emit_rt_read(struct agx_apple9_vir_program *program,
+                                     unsigned count, uint32_t x_vreg,
+                                     uint32_t s_vreg, uint8_t gb, uint8_t sp,
+                                     uint8_t off, uint8_t s_unif,
+                                     uint8_t b4_flags, uint8_t b5_flags,
+                                     uint8_t flags, uint16_t ext_le);
+bool agx_apple9_vir_emit_rt_vote_ae(struct agx_apple9_vir_program *program,
+                                    uint32_t ift_lo, uint32_t ift_hi,
+                                    uint8_t u_as_id, uint8_t b13);
+bool agx_apple9_vir_emit_rt_sync(struct agx_apple9_vir_program *program,
+                                 uint8_t kind);
+bool agx_apple9_vir_emit_rt_pub(struct agx_apple9_vir_program *program,
+                                uint32_t val, uint8_t pub_idx, uint8_t flags);
+uint32_t agx_apple9_vir_emit_rt_step_read(struct agx_apple9_vir_program *program,
+                                          uint32_t s_vreg);
+bool agx_apple9_vir_emit_rt_vote_af(struct agx_apple9_vir_program *program);
 
 bool agx_apple9_vir_emit_block_image_store(
    struct agx_apple9_vir_program *program, const uint32_t src[4],
