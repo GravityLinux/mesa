@@ -14,6 +14,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 
+#include "../hk_entrypoints.h"
 #include "../hk_shader_priv.h"
 #include "compiler/glsl_types.h"
 #include "compiler/nir/nir.h"
@@ -499,6 +500,116 @@ test_col_major_b_shared_reload_dedup(void)
    ralloc_free(b.shader);
 }
 
+/* Case 5: 16x16x16 cooperative matrix decomposes cleanly into 2x2x2 native
+ * 8x8x8 MMAs with packed u32 storage, vectorized row-major A/C IO, and
+ * deduplicated column-major B shared loads. */
+static void
+test_16x16x16_coopmat_lowering(void)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &apple9_nir_options, "cs_cmat_16x16x16");
+   b.shader->info.workgroup_size[0] = 32;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[2] = 1;
+   b.shader->info.cs.has_cooperative_matrix = true;
+   nir_function_impl *impl = nir_shader_get_entrypoint(b.shader);
+
+   const struct glsl_cmat_description desc_a = {
+      .rows = 16, .cols = 16, .element_type = GLSL_TYPE_FLOAT16,
+      .use = GLSL_CMAT_USE_A,
+   };
+   const struct glsl_cmat_description desc_b = {
+      .rows = 16, .cols = 16, .element_type = GLSL_TYPE_FLOAT16,
+      .use = GLSL_CMAT_USE_B,
+   };
+   const struct glsl_cmat_description desc_c = {
+      .rows = 16, .cols = 16, .element_type = GLSL_TYPE_FLOAT16,
+      .use = GLSL_CMAT_USE_ACCUMULATOR,
+   };
+   const struct glsl_type *f16v2 = glsl_vector_type(GLSL_TYPE_FLOAT16, 2);
+
+   nir_variable *sh_a = nir_variable_create(
+      b.shader, nir_var_mem_shared, glsl_array_type(f16v2, 256, 0), "sh_a");
+   nir_variable *sh_b = nir_variable_create(
+      b.shader, nir_var_mem_shared, glsl_array_type(f16v2, 256, 0), "sh_b");
+   nir_variable *sh_c = nir_variable_create(
+      b.shader, nir_var_mem_shared, glsl_array_type(f16v2, 256, 0), "sh_c");
+
+   nir_variable *ma =
+      nir_local_variable_create(impl, glsl_cmat_type(&desc_a), "ma");
+   nir_variable *mb =
+      nir_local_variable_create(impl, glsl_cmat_type(&desc_b), "mb");
+   nir_variable *mc =
+      nir_local_variable_create(impl, glsl_cmat_type(&desc_c), "mc");
+
+   nir_cmat_construct(&b, &nir_build_deref_var(&b, mc)->def,
+                      nir_imm_float16(&b, 0.0f));
+   nir_deref_instr *pa =
+      nir_build_deref_array_imm(&b, nir_build_deref_var(&b, sh_a), 0);
+   nir_deref_instr *pb =
+      nir_build_deref_array_imm(&b, nir_build_deref_var(&b, sh_b), 0);
+   nir_deref_instr *pc =
+      nir_build_deref_array_imm(&b, nir_build_deref_var(&b, sh_c), 0);
+
+   nir_cmat_load(&b, &nir_build_deref_var(&b, ma)->def, &pa->def,
+                 nir_imm_int(&b, 8),
+                 .matrix_layout = GLSL_MATRIX_LAYOUT_ROW_MAJOR);
+   nir_cmat_load(&b, &nir_build_deref_var(&b, mb)->def, &pb->def,
+                 nir_imm_int(&b, 8),
+                 .matrix_layout = GLSL_MATRIX_LAYOUT_COLUMN_MAJOR);
+   nir_cmat_muladd(&b, &nir_build_deref_var(&b, mc)->def,
+                   &nir_build_deref_var(&b, ma)->def,
+                   &nir_build_deref_var(&b, mb)->def,
+                   &nir_build_deref_var(&b, mc)->def);
+   nir_cmat_store(&b, &pc->def, &nir_build_deref_var(&b, mc)->def,
+                  nir_imm_int(&b, 8),
+                  .matrix_layout = GLSL_MATRIX_LAYOUT_ROW_MAJOR);
+   sink_shared_u32_to_global(&b, sh_c);
+
+   unsigned ld32 = 0, ld16 = 0, st32 = 0, st16 = 0;
+   lower_and_compile_compute(b.shader, &ld32, &ld16, &st32, &st16, NULL);
+   /* 2x2x2 = 8 native 8x8x8 MMAs; 4 row_major A loads (+1 sink = 5);
+    * 4 col_major B 8x8 sub-tiles (2x16-bit each = 8, not 16); 4 row_major C stores. */
+   CHECK(count_intrinsics(b.shader, nir_intrinsic_cmat_muladd_agx) == 8);
+   CHECK(ld32 == 5 && ld16 == 8);
+   CHECK(st32 == 4 && st16 == 0);
+   CHECK(b.shader->scratch_size == 0);
+
+   ralloc_free(b.shader);
+}
+
+/* Case 6: Physical device cooperative matrix enumeration advertises all 14
+ * supported entries with the seven 16x16x16 shapes preceding the seven 8x8x8
+ * shapes and identical component-type order within each group. */
+static void
+test_coopmat_properties_order(void)
+{
+   uint32_t count = 0;
+   CHECK(hk_GetPhysicalDeviceCooperativeMatrixPropertiesKHR(
+            VK_NULL_HANDLE, &count, NULL) == VK_SUCCESS);
+   CHECK(count == 14);
+
+   VkCooperativeMatrixPropertiesKHR props[14] = {0};
+   for (unsigned i = 0; i < 14; ++i)
+      props[i].sType = VK_STRUCTURE_TYPE_COOPERATIVE_MATRIX_PROPERTIES_KHR;
+   CHECK(hk_GetPhysicalDeviceCooperativeMatrixPropertiesKHR(
+            VK_NULL_HANDLE, &count, props) == VK_SUCCESS);
+   CHECK(count == 14);
+
+   for (unsigned i = 0; i < 7; ++i) {
+      CHECK(props[i].MSize == 16 && props[i].NSize == 16 && props[i].KSize == 16);
+      CHECK(props[i].scope == VK_SCOPE_SUBGROUP_KHR);
+      CHECK(props[i + 7].MSize == 8 && props[i + 7].NSize == 8 &&
+            props[i + 7].KSize == 8);
+      CHECK(props[i + 7].scope == VK_SCOPE_SUBGROUP_KHR);
+      CHECK(props[i].AType == props[i + 7].AType);
+      CHECK(props[i].BType == props[i + 7].BType);
+      CHECK(props[i].CType == props[i + 7].CType);
+      CHECK(props[i].ResultType == props[i + 7].ResultType);
+      CHECK(props[i].saturatingAccumulation == props[i + 7].saturatingAccumulation);
+   }
+}
+
 int
 main(void)
 {
@@ -508,6 +619,8 @@ main(void)
    test_f16_unaligned_odd_stride_row_major();
    test_packed_bf16_and_element_ops();
    test_col_major_b_shared_reload_dedup();
+   test_16x16x16_coopmat_lowering();
+   test_coopmat_properties_order();
 
    glsl_type_singleton_decref();
    puts("Apple9 cooperative matrix lowering: pass");
