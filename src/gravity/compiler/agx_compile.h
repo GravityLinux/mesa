@@ -306,6 +306,19 @@ agx_is_shader_empty(struct agx_shader_part *s)
 
 #define AGX_MAX_RTS (8)
 
+/* Apple9 indirect function_temp lowering thresholds:
+ * - Keep only small arrays (<= 64 word-bytes = 16 scalar 32-bit GPR slots,
+ *   <= 16 if-else leaves, and <= 128 word-bytes cumulative across a shader)
+ *   in registers via bounded if-else trees.
+ * - Lower larger arrays (such as 128 B / 256 B tile accumulators) to scratch
+ *   so they never explode into 16-64-way SELECT trees and register spills. */
+#define AGX_APPLE9_MAX_REG_ARRAY_BYTES       64u
+#define AGX_APPLE9_MAX_TOTAL_REG_ARRAY_BYTES 128u
+#define AGX_APPLE9_MAX_IF_ELSE_ARRAY_LEN     16u
+
+bool agx_apple9_temp_var_fits_in_regs(const nir_variable *var);
+bool agx_apple9_lower_indirect_temps(nir_shader *nir);
+
 void agx_preprocess_nir(nir_shader *nir);
 bool agx_nir_lower_printf_buffer(nir_shader *nir);
 bool agx_nir_lower_discard_zs_emit(nir_shader *s);

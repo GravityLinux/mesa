@@ -333,6 +333,95 @@ agx_nir_lower_accurate_frcp(nir_shader *nir)
                               nir_metadata_control_flow, NULL);
 }
 
+static unsigned
+agx_type_max_array_elems(const struct glsl_type *type)
+{
+   if (glsl_type_is_cmat(type))
+      return UINT32_MAX;
+
+   if (glsl_type_is_array(type)) {
+      unsigned len = glsl_get_length(type);
+      unsigned inner = agx_type_max_array_elems(glsl_get_array_element(type));
+      if (len == 0 || inner > UINT32_MAX / len)
+         return UINT32_MAX;
+      return len * inner;
+   }
+
+   if (glsl_type_is_matrix(type))
+      return glsl_get_matrix_columns(type) * glsl_get_vector_elements(type);
+
+   if (glsl_type_is_vector(type))
+      return glsl_get_vector_elements(type);
+
+   if (glsl_type_is_struct_or_ifc(type)) {
+      unsigned max_field = 1;
+      for (unsigned i = 0; i < glsl_get_length(type); i++) {
+         unsigned f = agx_type_max_array_elems(glsl_get_struct_field(type, i));
+         if (f == UINT32_MAX)
+            return UINT32_MAX;
+         max_field = MAX2(max_field, f);
+      }
+      return max_field;
+   }
+
+   return 1;
+}
+
+bool
+agx_apple9_temp_var_fits_in_regs(const nir_variable *var)
+{
+   if (!var || var->data.mode != nir_var_function_temp)
+      return false;
+
+   if (agx_type_max_array_elems(var->type) > AGX_APPLE9_MAX_IF_ELSE_ARRAY_LEN)
+      return false;
+
+   unsigned word_size = 0, word_align = 0;
+   glsl_get_word_size_align_bytes(var->type, &word_size, &word_align);
+   return word_size <= AGX_APPLE9_MAX_REG_ARRAY_BYTES;
+}
+
+static void
+agx_apple9_vars_to_scratch_cb(struct util_dynarray *vars, void *data)
+{
+   unsigned *total_reg_bytes = data;
+
+   util_dynarray_foreach(vars, nir_variable *, var_ptr) {
+      nir_variable *var = *var_ptr;
+      if (!agx_apple9_temp_var_fits_in_regs(var))
+         continue;
+
+      unsigned word_size = 0, word_align = 0;
+      glsl_get_word_size_align_bytes(var->type, &word_size, &word_align);
+      if (*total_reg_bytes + word_size <= AGX_APPLE9_MAX_TOTAL_REG_ARRAY_BYTES) {
+         var->data.pass_flags = false;
+         *total_reg_bytes += word_size;
+      }
+   }
+}
+
+bool
+agx_apple9_lower_indirect_temps(nir_shader *nir)
+{
+   bool progress = false;
+   progress |= nir_split_var_copies(nir);
+   progress |= nir_lower_var_copies(nir);
+   progress |= nir_lower_vars_to_ssa(nir);
+
+   unsigned total_reg_bytes = 0;
+   progress |= nir_lower_vars_to_scratch_global(
+      nir, glsl_get_word_size_align_bytes,
+      agx_apple9_vars_to_scratch_cb, &total_reg_bytes);
+
+   if (nir_lower_indirect_derefs_to_if_else_trees(
+          nir, nir_var_function_temp, AGX_APPLE9_MAX_IF_ELSE_ARRAY_LEN)) {
+      progress = true;
+      nir_lower_vars_to_ssa(nir);
+   }
+
+   return progress;
+}
+
 /* Preprocess NIR independent of shader state */
 void
 agx_preprocess_nir(nir_shader *nir)
@@ -340,14 +429,9 @@ agx_preprocess_nir(nir_shader *nir)
    if (!nir)
       return;
 
-   NIR_PASS(_, nir, nir_lower_vars_to_ssa);
-
-   /* Lower large arrays to scratch and small arrays to csel */
-   NIR_PASS(_, nir, nir_lower_vars_to_scratch, 256,
-            glsl_get_natural_size_align_bytes, glsl_get_word_size_align_bytes);
-   NIR_PASS(_, nir, nir_lower_indirect_derefs_to_if_else_trees,
-            nir_var_function_temp, ~0);
-   NIR_PASS(_, nir, nir_split_var_copies);
+   /* Lower large or wide indirectly-indexed local arrays to scratch and only
+    * small bounded arrays to if-else trees / csel. */
+   NIR_PASS(_, nir, agx_apple9_lower_indirect_temps);
    NIR_PASS(_, nir, nir_lower_global_vars_to_local);
    NIR_PASS(_, nir, nir_lower_var_copies);
 

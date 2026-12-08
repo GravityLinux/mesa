@@ -1484,18 +1484,16 @@ apple9_compile_workgroup_body_ex(
    apple9_lower_subgroups(nir);
 
    /* Internal compute shaders may use function temporaries just like API
-    * frontends. Normalize them to the SSA form consumed by this backend. */
+    * frontends. Normalize them to the SSA form consumed by this backend,
+    * without un-lowering scratch that an API frontend intentionally kept out
+    * of register-resident if-else trees. */
    agx_nir_lower_printf_buffer(nir);
-   if (nir->scratch_size <= 128)
+   if (nir->info.internal && nir->scratch_size <= 128)
       nir_lower_scratch_to_var(nir);
    nir_lower_array_deref_of_vec(nir, nir_var_function_temp, NULL,
                                nir_lower_indirect_array_deref_of_vec_load |
                                nir_lower_indirect_array_deref_of_vec_store);
-   nir_lower_vars_to_ssa(nir);
-   nir_lower_vars_to_scratch(nir, 128, glsl_get_natural_size_align_bytes,
-                              glsl_get_word_size_align_bytes);
-   nir_lower_indirect_derefs_to_if_else_trees(nir, nir_var_function_temp, ~0u);
-   nir_lower_vars_to_ssa(nir);
+   agx_apple9_lower_indirect_temps(nir);
    nir_remove_dead_variables(nir, nir_var_mem_shared, NULL);
    nir_lower_vars_to_explicit_types(nir, nir_var_mem_shared,
                                     glsl_get_natural_size_align_bytes);

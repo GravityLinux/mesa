@@ -881,18 +881,13 @@ apple9_compile_graphics(nir_shader *nir, struct agx_shader_part *out,
       }
    }
 
-   /* As on Apple8, promote direct accesses to SSA, keep small arrays in
-    * registers, and lower larger dynamically indexed arrays to scratch. */
+   /* As on Apple8, promote direct accesses to SSA, keep small bounded arrays
+    * in registers, and lower larger dynamically indexed arrays to scratch. */
    pre_progress |= nir_lower_array_deref_of_vec(
       nir, nir_var_function_temp, NULL,
       nir_lower_indirect_array_deref_of_vec_load |
          nir_lower_indirect_array_deref_of_vec_store);
-   pre_progress |= nir_lower_vars_to_ssa(nir);
-   pre_progress |= nir_lower_vars_to_scratch(nir, 128,
-                                             glsl_get_natural_size_align_bytes,
-                                             glsl_get_word_size_align_bytes);
-   pre_progress |= nir_lower_indirect_derefs_to_if_else_trees(
-      nir, nir_var_function_temp, ~0u);
+   pre_progress |= agx_apple9_lower_indirect_temps(nir);
    /* Frontends may supply vector NIR or pre-simplified scalar NIR. Expose
     * scalar constants to standard algebraic cleanup before expanding math
     * and output packing, rather than relying on a caller-specific pipeline.

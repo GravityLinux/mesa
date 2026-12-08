@@ -12,6 +12,7 @@
 
 #include "hk_shader.h"
 #include "hk_gpu_busy.h"
+#include "util/u_dynarray.h"
 #include "util/u_queue.h"
 
 #include "poly/nir/poly_nir.h"
@@ -4651,146 +4652,456 @@ hk_cf_list_est_instrs(struct exec_list *cf_list)
    return count;
 }
 
+static uint64_t
+hk_sat_mul(uint64_t a, uint64_t b)
+{
+   if (a == 0 || b == 0)
+      return 0;
+   if (a > UINT64_MAX / b)
+      return UINT64_MAX;
+   return a * b;
+}
+
+static uint64_t
+hk_sat_add(uint64_t a, uint64_t b)
+{
+   return (a > UINT64_MAX - b) ? UINT64_MAX : a + b;
+}
+
+struct hk_ssa_worklist {
+   nir_def *stack[128];
+   nir_def *visited[128];
+   unsigned sp;
+   unsigned nvisited;
+};
+
 static bool
-hk_loop_has_indirect_local_deref(struct exec_list *cf_list)
+hk_ssa_worklist_push(struct hk_ssa_worklist *wl, nir_def *def)
+{
+   for (unsigned i = 0; i < wl->nvisited; i++) {
+      if (wl->visited[i] == def)
+         return true;
+   }
+   if (wl->nvisited >= ARRAY_SIZE(wl->visited) ||
+       wl->sp >= ARRAY_SIZE(wl->stack))
+      return false;
+   wl->visited[wl->nvisited++] = def;
+   wl->stack[wl->sp++] = def;
+   return true;
+}
+
+/* Return true if SSA value `def` depends on a loop-carried phi in `loop`'s
+ * header block. Only loops on which an array index genuinely depends can turn
+ * that indirect deref into direct accesses when unrolled; outer tile loops
+ * (e.g. a K-blocking loop wrapping inner accumulator loops) do not qualify. */
+static bool
+hk_ssa_depends_on_loop(nir_def *def, nir_loop *loop)
+{
+   nir_block *header = nir_loop_first_block(loop);
+   const unsigned start_idx = header->index;
+   const unsigned end_idx = nir_loop_last_block(loop)->index;
+
+   struct hk_ssa_worklist wl = {0};
+   hk_ssa_worklist_push(&wl, def);
+
+   while (wl.sp > 0) {
+      nir_def *cur = wl.stack[--wl.sp];
+      nir_instr *instr = nir_def_instr(cur);
+      if (!instr || !instr->block ||
+          instr->block->index < start_idx || instr->block->index > end_idx)
+         continue;
+
+      switch (instr->type) {
+      case nir_instr_type_phi: {
+         if (instr->block == header)
+            return true;
+
+         nir_phi_instr *phi = nir_instr_as_phi(instr);
+         nir_foreach_phi_src(psrc, phi) {
+            if (!hk_ssa_worklist_push(&wl, psrc->src.ssa))
+               return true;
+         }
+
+         /* An if-merge phi inside `loop` can also vary per iteration through
+          * its enclosing branch condition. */
+         nir_cf_node *prev = nir_cf_node_prev(&instr->block->cf_node);
+         if (prev && prev->type == nir_cf_node_if &&
+             !hk_ssa_worklist_push(&wl, nir_cf_node_as_if(prev)->condition.ssa))
+            return true;
+         break;
+      }
+      case nir_instr_type_alu: {
+         nir_alu_instr *alu = nir_instr_as_alu(instr);
+         unsigned nsrc = nir_op_infos[alu->op].num_inputs;
+         for (unsigned i = 0; i < nsrc; i++) {
+            if (!hk_ssa_worklist_push(&wl, alu->src[i].src.ssa))
+               return true;
+         }
+         break;
+      }
+      case nir_instr_type_intrinsic: {
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic == nir_intrinsic_load_deref) {
+            for (nir_deref_instr *d = nir_src_as_deref(intr->src[0]); d;
+                 d = nir_deref_instr_parent(d)) {
+               if (d->deref_type == nir_deref_type_array &&
+                   !nir_src_is_const(d->arr.index) &&
+                   !hk_ssa_worklist_push(&wl, d->arr.index.ssa))
+                  return true;
+            }
+         }
+         break;
+      }
+      default:
+         break;
+      }
+   }
+
+   return false;
+}
+
+static void
+hk_analyze_loop_deref(const nir_shader *nir, nir_loop *loop,
+                      nir_deref_instr *deref, unsigned num_components,
+                      bool is_store, bool *indirect_local,
+                      uint64_t *if_else_penalty)
+{
+   if (!deref || !nir_deref_mode_may_be(deref, nir_var_function_temp |
+                                               nir_var_shader_in |
+                                               nir_var_shader_out))
+      return;
+
+   bool depends = false;
+   uint64_t loop_indirect_len = 1;
+   nir_deref_instr *cur = deref;
+   while (cur && cur->deref_type != nir_deref_type_var) {
+      nir_deref_instr *parent = nir_deref_instr_parent(cur);
+      if (cur->deref_type == nir_deref_type_array &&
+          !nir_src_is_const(cur->arr.index) &&
+          parent && hk_ssa_depends_on_loop(cur->arr.index.ssa, loop)) {
+         depends = true;
+         unsigned len = glsl_get_length(parent->type);
+         if (len > 0)
+            loop_indirect_len = hk_sat_mul(loop_indirect_len, len);
+      }
+      cur = parent;
+   }
+
+   if (!depends)
+      return;
+
+   *indirect_local = true;
+
+   /* If the indexed variable will NOT lower to scratch (either an I/O array
+    * lowered via if-else trees on VS/FS, or a small function_temp kept in
+    * registers), estimate the if-else/SELECT tree size that leaving this loop
+    * rolled would emit so we never cap a loop when capping inflates code size. */
+   nir_variable *var =
+      (cur && cur->deref_type == nir_deref_type_var) ? cur->var : NULL;
+   bool lowers_to_if_else = false;
+   if (var) {
+      if (var->data.mode & (nir_var_shader_in | nir_var_shader_out)) {
+         lowers_to_if_else = nir->info.stage == MESA_SHADER_VERTEX ||
+                             nir->info.stage == MESA_SHADER_FRAGMENT;
+      } else if (var->data.mode == nir_var_function_temp) {
+         lowers_to_if_else = agx_apple9_temp_var_fits_in_regs(var);
+      }
+   }
+
+   if (lowers_to_if_else && loop_indirect_len > 1) {
+      uint64_t tree_insns =
+         is_store ? hk_sat_mul(loop_indirect_len, num_components + 2u)
+                  : hk_sat_mul(loop_indirect_len - 1u, num_components + 1u);
+      *if_else_penalty = hk_sat_add(*if_else_penalty, tree_insns);
+   }
+}
+
+static void
+hk_analyze_loop_indirect_locals_cf(const nir_shader *nir, nir_loop *loop,
+                                   struct exec_list *cf_list,
+                                   bool *indirect_local,
+                                   uint64_t *if_else_penalty)
 {
    foreach_list_typed(nir_cf_node, node, node, cf_list) {
       switch (node->type) {
       case nir_cf_node_block: {
          nir_block *block = nir_cf_node_as_block(node);
          nir_foreach_instr(instr, block) {
-            if (instr->type != nir_instr_type_deref)
+            if (instr->type != nir_instr_type_intrinsic)
                continue;
-            nir_deref_instr *deref = nir_instr_as_deref(instr);
-            if (deref->deref_type == nir_deref_type_array &&
-                !nir_src_is_const(deref->arr.index) &&
-                nir_deref_mode_may_be(deref, nir_var_function_temp |
-                                             nir_var_shader_in |
-                                             nir_var_shader_out))
-               return true;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            switch (intr->intrinsic) {
+            case nir_intrinsic_load_deref:
+            case nir_intrinsic_interp_deref_at_centroid:
+            case nir_intrinsic_interp_deref_at_sample:
+            case nir_intrinsic_interp_deref_at_offset:
+            case nir_intrinsic_interp_deref_at_vertex:
+               hk_analyze_loop_deref(nir, loop, nir_src_as_deref(intr->src[0]),
+                                     intr->def.num_components, false,
+                                     indirect_local, if_else_penalty);
+               break;
+            case nir_intrinsic_store_deref:
+               hk_analyze_loop_deref(nir, loop, nir_src_as_deref(intr->src[0]),
+                                     intr->src[1].ssa->num_components, true,
+                                     indirect_local, if_else_penalty);
+               break;
+            case nir_intrinsic_copy_deref: {
+               nir_deref_instr *dst = nir_src_as_deref(intr->src[0]);
+               nir_deref_instr *src = nir_src_as_deref(intr->src[1]);
+               unsigned comps = 1;
+               if (dst && glsl_type_is_vector_or_scalar(dst->type))
+                  comps = glsl_get_components(dst->type);
+               hk_analyze_loop_deref(nir, loop, dst, comps, true,
+                                     indirect_local, if_else_penalty);
+               hk_analyze_loop_deref(nir, loop, src, comps, false,
+                                     indirect_local, if_else_penalty);
+               break;
+            }
+            default:
+               break;
+            }
          }
          break;
       }
       case nir_cf_node_if: {
          nir_if *nif = nir_cf_node_as_if(node);
-         if (hk_loop_has_indirect_local_deref(&nif->then_list) ||
-             hk_loop_has_indirect_local_deref(&nif->else_list))
-            return true;
+         hk_analyze_loop_indirect_locals_cf(nir, loop, &nif->then_list,
+                                            indirect_local, if_else_penalty);
+         hk_analyze_loop_indirect_locals_cf(nir, loop, &nif->else_list,
+                                            indirect_local, if_else_penalty);
          break;
       }
       case nir_cf_node_loop: {
-         nir_loop *loop = nir_cf_node_as_loop(node);
-         if (hk_loop_has_indirect_local_deref(&loop->body))
-            return true;
+         nir_loop *child = nir_cf_node_as_loop(node);
+         hk_analyze_loop_indirect_locals_cf(nir, loop, &child->body,
+                                            indirect_local, if_else_penalty);
          break;
       }
       default:
          break;
       }
    }
-   return false;
+}
+
+struct hk_l1i_loop_node {
+   nir_loop *loop;
+   int parent;
+   unsigned depth;
+   unsigned trip_count;
+   unsigned body_est;
+   uint64_t child_added;
+   uint64_t if_else_penalty;
+   bool eligible;
+   bool indirect_local;
+   bool decided;
+   bool accepted;
+};
+
+static void
+hk_collect_l1i_loops(const nir_shader *nir, struct exec_list *cf_list,
+                     int parent, unsigned depth, unsigned max_iter,
+                     bool clear_unroll_hints, struct util_dynarray *loops,
+                     bool *progress)
+{
+   foreach_list_typed(nir_cf_node, node, node, cf_list) {
+      switch (node->type) {
+      case nir_cf_node_if: {
+         nir_if *nif = nir_cf_node_as_if(node);
+         hk_collect_l1i_loops(nir, &nif->then_list, parent, depth, max_iter,
+                              clear_unroll_hints, loops, progress);
+         hk_collect_l1i_loops(nir, &nif->else_list, parent, depth, max_iter,
+                              clear_unroll_hints, loops, progress);
+         break;
+      }
+      case nir_cf_node_loop: {
+         nir_loop *loop = nir_cf_node_as_loop(node);
+         int my_idx =
+            (int)util_dynarray_num_elements(loops, struct hk_l1i_loop_node);
+         struct hk_l1i_loop_node entry = {
+            .loop = loop,
+            .parent = parent,
+            .depth = depth,
+            .decided = true,
+         };
+
+         const nir_loop_control orig_control = loop->control;
+         if (orig_control != nir_loop_control_dont_unroll) {
+            if (clear_unroll_hints && orig_control == nir_loop_control_unroll) {
+               loop->control = nir_loop_control_none;
+               *progress = true;
+            }
+            if (loop->info) {
+               const nir_loop_info *li = loop->info;
+               unsigned trip_count =
+                  li->max_trip_count ? li->max_trip_count : li->guessed_trip_count;
+               const bool iter_ok =
+                  orig_control == nir_loop_control_unroll ||
+                  !max_iter || trip_count <= max_iter;
+               /* Skip cost-ineligible loops that NIR itself will not unroll so
+                * they never steal budget from eligible sibling loops. */
+               const bool nir_cost_ineligible =
+                  orig_control != nir_loop_control_unroll &&
+                  !(li->force_unroll && !li->guessed_trip_count) &&
+                  (uint64_t)li->instr_cost * trip_count > (uint64_t)max_iter * 26u;
+               if (trip_count > 1 && li->instr_cost > 0 && iter_ok &&
+                   !nir_cost_ineligible) {
+                  entry.eligible = true;
+                  entry.decided = false;
+                  entry.trip_count = trip_count;
+                  /* Estimate scalarized post-lowering body cost so
+                   * pre-scalarization vector/image loops do not underestimate
+                   * post-unroll code size. */
+                  entry.body_est =
+                     MAX2(li->instr_cost, hk_cf_list_est_instrs(&loop->body));
+                  hk_analyze_loop_indirect_locals_cf(
+                     nir, loop, &loop->body, &entry.indirect_local,
+                     &entry.if_else_penalty);
+               }
+            }
+         }
+
+         util_dynarray_append(loops, entry);
+         hk_collect_l1i_loops(nir, &loop->body, my_idx, depth + 1u, max_iter,
+                              clear_unroll_hints, loops, progress);
+         break;
+      }
+      default:
+         break;
+      }
+   }
+}
+
+static uint64_t
+hk_accepted_ancestor_mult(const struct hk_l1i_loop_node *nodes, int parent)
+{
+   uint64_t mult = 1;
+   for (int p = parent; p >= 0; p = nodes[p].parent) {
+      if (nodes[p].accepted)
+         mult = hk_sat_mul(mult, nodes[p].trip_count);
+   }
+   return mult;
 }
 
 static bool
-hk_collect_l1i_unroll_caps(const nir_shader *nir, struct exec_list *cf_list,
-                           unsigned *est_instrs, unsigned *indirect_est_instrs,
-                           bool clear_unroll_hints)
+hk_apply_l1i_unroll_caps(const nir_shader *nir, nir_function_impl *impl,
+                         bool clear_unroll_hints)
 {
    bool progress = false;
    const unsigned max_iter =
       MAX2(nir->options->max_unroll_iterations,
            MAX2(nir->options->max_unroll_iterations_aggressive,
                 nir->options->max_unroll_iterations_fp64));
-   foreach_list_typed(nir_cf_node, node, node, cf_list) {
-      switch (node->type) {
-      case nir_cf_node_if: {
-         nir_if *nif = nir_cf_node_as_if(node);
-         progress |= hk_collect_l1i_unroll_caps(
-            nir, &nif->then_list, est_instrs, indirect_est_instrs,
-            clear_unroll_hints);
-         progress |= hk_collect_l1i_unroll_caps(
-            nir, &nif->else_list, est_instrs, indirect_est_instrs,
-            clear_unroll_hints);
-         break;
-      }
-      case nir_cf_node_loop: {
-         nir_loop *loop = nir_cf_node_as_loop(node);
-         const unsigned child_indirect_before = *indirect_est_instrs;
-         progress |= hk_collect_l1i_unroll_caps(
-            nir, &loop->body, est_instrs, indirect_est_instrs,
-            clear_unroll_hints);
-         const uint64_t child_added =
-            *indirect_est_instrs - child_indirect_before;
-         const nir_loop_control orig_control = loop->control;
-         if (orig_control == nir_loop_control_dont_unroll)
-            break;
-         if (clear_unroll_hints && orig_control == nir_loop_control_unroll) {
-            loop->control = nir_loop_control_none;
-            progress = true;
-         }
-         if (!loop->info)
-            break;
-         const nir_loop_info *li = loop->info;
-         unsigned trip_count =
-            li->max_trip_count ? li->max_trip_count : li->guessed_trip_count;
-         if (trip_count <= 1 || li->instr_cost == 0)
-            break;
-         if (orig_control != nir_loop_control_unroll &&
-             max_iter && trip_count > max_iter)
-            break;
-         /* Skip cost-ineligible loops that NIR itself will not unroll so they
-          * never steal budget from eligible sibling loops. */
-         const bool nir_cost_ineligible =
-            orig_control != nir_loop_control_unroll &&
-            !(li->force_unroll && !li->guessed_trip_count) &&
-            (uint64_t)li->instr_cost * trip_count > (uint64_t)max_iter * 26u;
-         if (nir_cost_ineligible)
-            break;
-         const bool indirect_local =
-            hk_loop_has_indirect_local_deref(&loop->body);
-         /* Estimate scalarized post-lowering body cost so pre-scalarization
-          * vector/image loops do not underestimate post-unroll code size. */
-         unsigned body_est =
-            MAX2(li->instr_cost, hk_cf_list_est_instrs(&loop->body));
-         const uint64_t eff_body = (uint64_t)body_est + child_added;
-         if (indirect_local) {
-            const uint64_t added =
-               (eff_body > HK_APPLE9_L1I_INDIRECT_UNROLL_INSTR_BUDGET)
-                  ? (HK_APPLE9_L1I_INDIRECT_UNROLL_INSTR_BUDGET + 1u)
-                  : eff_body * (trip_count - 1);
-            if ((uint64_t)*indirect_est_instrs + added >
-                HK_APPLE9_L1I_INDIRECT_UNROLL_INSTR_BUDGET) {
-               loop->control = nir_loop_control_dont_unroll;
-               progress = true;
-            } else {
-               *indirect_est_instrs += (unsigned)added;
+
+   unsigned total_est = hk_cf_list_est_instrs(&impl->body);
+
+   struct util_dynarray loops;
+   util_dynarray_init(&loops, NULL);
+   hk_collect_l1i_loops(nir, &impl->body, -1, 0, max_iter, clear_unroll_hints,
+                        &loops, &progress);
+
+   const unsigned count =
+      util_dynarray_num_elements(&loops, struct hk_l1i_loop_node);
+   struct hk_l1i_loop_node *nodes = util_dynarray_begin(&loops);
+
+   /* Allocate L1I unroll budget in two priority tiers:
+    *   Tier 0: loops whose own induction variable indexes a local/IO array
+    *           (budget = HK_APPLE9_L1I_INDIRECT_UNROLL_INSTR_BUDGET).
+    *   Tier 1: regular loops, including outer tile loops that wrap indirect
+    *           inner loops without indexing local arrays themselves
+    *           (budget = HK_APPLE9_L1I_UNROLL_INSTR_BUDGET).
+    *
+    * Within each tier, evaluate loops bottom-up (children before parents) and
+    * smallest added cost first so inner/smaller accumulator-indexing loops
+    * unroll cleanly to SSA before large outer or sibling loops can starve them.
+    */
+   for (unsigned tier = 0; tier < 2; tier++) {
+      const bool want_indirect = (tier == 0);
+      const unsigned budget = want_indirect
+         ? HK_APPLE9_L1I_INDIRECT_UNROLL_INSTR_BUDGET
+         : HK_APPLE9_L1I_UNROLL_INSTR_BUDGET;
+
+      while (true) {
+         int best = -1;
+         uint64_t best_added = UINT64_MAX;
+         unsigned best_depth = 0;
+
+         for (unsigned i = 0; i < count; i++) {
+            const struct hk_l1i_loop_node *n = &nodes[i];
+            if (!n->eligible || n->decided ||
+                n->indirect_local != want_indirect)
+               continue;
+
+            bool has_undecided_child = false;
+            for (unsigned j = i + 1; j < count; j++) {
+               if (!nodes[j].eligible || nodes[j].decided ||
+                   nodes[j].indirect_local != want_indirect)
+                  continue;
+               for (int p = nodes[j].parent; p >= (int)i; p = nodes[p].parent) {
+                  if (p == (int)i) {
+                     has_undecided_child = true;
+                     break;
+                  }
+               }
+               if (has_undecided_child)
+                  break;
             }
+            if (has_undecided_child)
+               continue;
+
+            uint64_t mult = hk_accepted_ancestor_mult(nodes, n->parent);
+            uint64_t eff_body = hk_sat_add(n->body_est, n->child_added);
+            uint64_t single_added = hk_sat_mul(eff_body, n->trip_count - 1u);
+            uint64_t total_added = hk_sat_mul(single_added, mult);
+
+            if (best < 0 ||
+                total_added < best_added ||
+                (total_added == best_added && n->depth > best_depth)) {
+               best = (int)i;
+               best_added = total_added;
+               best_depth = n->depth;
+            }
+         }
+
+         if (best < 0)
             break;
-         }
-         const uint64_t added =
-            (eff_body > HK_APPLE9_L1I_UNROLL_INSTR_BUDGET)
-               ? (HK_APPLE9_L1I_UNROLL_INSTR_BUDGET + 1u)
-               : eff_body * (trip_count - 1);
-         if ((uint64_t)*est_instrs + added > HK_APPLE9_L1I_UNROLL_INSTR_BUDGET) {
-            loop->control = nir_loop_control_dont_unroll;
-            progress = true;
+
+         struct hk_l1i_loop_node *n = &nodes[best];
+         n->decided = true;
+
+         uint64_t mult = hk_accepted_ancestor_mult(nodes, n->parent);
+         uint64_t eff_body = hk_sat_add(n->body_est, n->child_added);
+         uint64_t single_added = hk_sat_mul(eff_body, n->trip_count - 1u);
+         uint64_t total_added = hk_sat_mul(single_added, mult);
+         uint64_t penalty =
+            want_indirect ? hk_sat_mul(n->if_else_penalty, mult) : 0;
+
+         bool fits = hk_sat_add(total_est, total_added) <= budget;
+         bool avoid_if_else_blowup =
+            want_indirect && penalty > 0 && total_added <= penalty;
+
+         if (fits || avoid_if_else_blowup) {
+            n->accepted = true;
+            uint64_t next_est = hk_sat_add(total_est, total_added);
+            total_est = next_est > UINT32_MAX ? UINT32_MAX : (unsigned)next_est;
+
+            /* Propagate expansion up through ancestors, multiplying across
+             * already-accepted outer loops and accumulating into undecided ones. */
+            uint64_t prop = single_added;
+            for (int p = n->parent; p >= 0; p = nodes[p].parent) {
+               if (nodes[p].accepted) {
+                  prop = hk_sat_mul(prop, nodes[p].trip_count);
+               } else {
+                  nodes[p].child_added = hk_sat_add(nodes[p].child_added, prop);
+               }
+            }
          } else {
-            *est_instrs += (unsigned)added;
-            const uint64_t ind_added =
-               (eff_body > HK_APPLE9_L1I_INDIRECT_UNROLL_INSTR_BUDGET)
-                  ? (HK_APPLE9_L1I_INDIRECT_UNROLL_INSTR_BUDGET + 1u)
-                  : eff_body * (trip_count - 1);
-            const uint64_t next_ind =
-               (uint64_t)*indirect_est_instrs + ind_added;
-            *indirect_est_instrs =
-               (next_ind > UINT32_MAX) ? UINT32_MAX : (unsigned)next_ind;
+            n->loop->control = nir_loop_control_dont_unroll;
+            progress = true;
          }
-         break;
-      }
-      default:
-         break;
       }
    }
+
+   util_dynarray_fini(&loops);
    return progress;
 }
 
@@ -4801,12 +5112,11 @@ hk_apple9_cap_loop_unroll_l1i(nir_shader *nir, bool clear_unroll_hints)
    const nir_variable_mode indirect_mask = nir->options->force_indirect_unrolling;
    const bool force_sampler = nir->options->force_indirect_unrolling_sampler;
    nir_foreach_function_impl(impl, nir) {
+      nir_metadata_require(impl, nir_metadata_block_index);
       nir_metadata_require(impl, nir_metadata_loop_analysis, indirect_mask,
                            (int)force_sampler);
-      unsigned est = hk_cf_list_est_instrs(&impl->body);
-      unsigned indirect_est = est;
-      bool impl_progress = hk_collect_l1i_unroll_caps(
-         nir, &impl->body, &est, &indirect_est, clear_unroll_hints);
+      bool impl_progress =
+         hk_apply_l1i_unroll_caps(nir, impl, clear_unroll_hints);
       nir_progress(impl_progress, impl, nir_metadata_all);
       progress |= impl_progress;
    }

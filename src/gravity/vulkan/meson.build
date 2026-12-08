@@ -208,6 +208,12 @@ if with_tests
                            inc_src, inc_gravity],
     dependencies : [gravity_vk_deps], link_with : [libgravity_vk]),
     suite : ['gravity'])
+  test('gravity-hk-l1i-unroll-scratch', executable('gravity-hk-l1i-unroll-scratch',
+    'tests/hk-l1i-unroll-scratch.c',
+    include_directories : [inc_include,
+                           inc_src, inc_gravity],
+    dependencies : [gravity_vk_deps], link_with : [libgravity_vk]),
+    suite : ['gravity'])
   test(
     'gravity_sync_tests',
     executable(
