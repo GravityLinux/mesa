@@ -1083,7 +1083,9 @@ reader_only_uses_lo16(struct agx_apple9_vir_instr *const *defs,
                       const struct agx_apple9_vir_instr *R, unsigned slot)
 {
    struct a9_src s = a9_src_at(R, slot);
-   if (s.half && !s.hi)
+   if (s.hi)
+      return false;
+   if (s.half)
       return true;
    if (R->op == AGX_APPLE9_VIR_HMUL_MIXED)
       return slot == 1;

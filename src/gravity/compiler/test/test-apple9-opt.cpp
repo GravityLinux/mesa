@@ -673,4 +673,42 @@ TEST_F(Apple9Optimization, ZeroHi16FoldAndLo16Elimination)
          EXPECT_EQ(st_ins->srcs[0].value, z);
       }
    }
+
+   /* 6. Negative guards: keep ZERO_HI16 when a consumer reads the upper half
+    *    (.hi) even on opcodes whose un-modified operand reads lo16. */
+   for (unsigned mode = 0; mode < 3; ++mode) {
+      agx_apple9_vir_finish(&p);
+      agx_apple9_vir_init(&p);
+      auto sr = agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_GET_SR, nullptr, 0, 0xa4);
+      auto z = agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_ZERO_HI16, &sr, 1, 0);
+      auto other = agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_GET_SR, nullptr, 0, 0xa5);
+      if (mode == 0) {
+         auto ha = a9_alu2(&p, AGX_APPLE9_VIR_HADD, z, other, 0);
+         auto *ins = agx_apple9_last_instr(&p);
+         ins->srcs[0].half = 1;
+         ins->srcs[0].hi = 1;
+         a9_test_set_output(&p, ha);
+         ASSERT_TRUE(opt());
+         EXPECT_EQ(agx_apple9_definition(&p, ha)->srcs[0].value, z);
+      } else if (mode == 1) {
+         auto hm = a9_alu2(&p, AGX_APPLE9_VIR_HMUL_MIXED, other, z, 0);
+         auto *ins = agx_apple9_last_instr(&p);
+         ins->srcs[1].half = 1;
+         ins->srcs[1].hi = 1;
+         a9_test_set_output(&p, hm);
+         ASSERT_TRUE(opt());
+         EXPECT_EQ(agx_apple9_definition(&p, hm)->srcs[1].value, z);
+      } else {
+         uint32_t sel_s[4] = {z, other, imm(1), imm(0)};
+         auto sel = agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_SELECT, sel_s, 4,
+                                        AGX_APPLE9_SELECT_FGT);
+         auto *ins = agx_apple9_last_instr(&p);
+         ins->half_op = 1;
+         ins->srcs[0].half = 1;
+         ins->srcs[0].hi = 1;
+         a9_test_set_output(&p, sel);
+         ASSERT_TRUE(opt());
+         EXPECT_EQ(agx_apple9_definition(&p, sel)->srcs[0].value, z);
+      }
+   }
 }
