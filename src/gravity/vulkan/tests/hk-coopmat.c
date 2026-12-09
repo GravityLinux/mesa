@@ -1908,6 +1908,69 @@ test_cm2_tensor_clamp_uint_max_dim(void)
    ralloc_free(b.shader);
 }
 
+/* Case 17: Wide WG cmat_convert (32x576 ACC->A on WG=256, matching DeepSeek MLA
+ * flash_attn_cm2 Q->Qf16) must strip along columns so shared scratch stays
+ * <= 16 KiB (well below AGX_APPLE9_MAX_SHARED_BYTES = 32768). */
+static void
+test_cm2_wg_wide_convert_col_strip(void)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &apple9_nir_options, "cs_cm2_wide_convert_32x576");
+   b.shader->info.workgroup_size[0] = 256;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[2] = 1;
+   b.shader->info.min_subgroup_size = 32;
+   b.shader->info.max_subgroup_size = 32;
+   b.shader->info.cs.has_cooperative_matrix = true;
+   nir_function_impl *impl = nir_shader_get_entrypoint(b.shader);
+
+   const struct glsl_cmat_description dq = {
+      .rows = 32, .cols = 576, .element_type = GLSL_TYPE_FLOAT,
+      .use = GLSL_CMAT_USE_ACCUMULATOR, .scope = SCOPE_WORKGROUP,
+   };
+   const struct glsl_cmat_description da = {
+      .rows = 32, .cols = 576, .element_type = GLSL_TYPE_FLOAT16,
+      .use = GLSL_CMAT_USE_A, .scope = SCOPE_WORKGROUP,
+   };
+   const struct glsl_cmat_description db = {
+      .rows = 576, .cols = 32, .element_type = GLSL_TYPE_FLOAT16,
+      .use = GLSL_CMAT_USE_B, .scope = SCOPE_WORKGROUP,
+   };
+   const struct glsl_cmat_description dc = {
+      .rows = 32, .cols = 32, .element_type = GLSL_TYPE_FLOAT,
+      .use = GLSL_CMAT_USE_ACCUMULATOR, .scope = SCOPE_WORKGROUP,
+   };
+
+   nir_variable *mq = nir_local_variable_create(impl, glsl_cmat_type(&dq), "mq");
+   nir_variable *ma = nir_local_variable_create(impl, glsl_cmat_type(&da), "ma");
+   nir_variable *mb = nir_local_variable_create(impl, glsl_cmat_type(&db), "mb");
+   nir_variable *mc = nir_local_variable_create(impl, glsl_cmat_type(&dc), "mc");
+
+   nir_deref_instr *gq = test_global_ptr_deref(&b, 0, glsl_float_type(), 4);
+   nir_deref_instr *gb = test_global_ptr_deref(&b, 8, glsl_float16_t_type(), 2);
+   nir_deref_instr *gc = test_global_ptr_deref(&b, 16, glsl_float_type(), 4);
+
+   nir_cmat_load(&b, &nir_build_deref_var(&b, mq)->def, &gq->def,
+                 nir_imm_int(&b, 576), .matrix_layout = GLSL_MATRIX_LAYOUT_ROW_MAJOR);
+   nir_cmat_convert(&b, &nir_build_deref_var(&b, ma)->def,
+                    &nir_build_deref_var(&b, mq)->def);
+   nir_cmat_load(&b, &nir_build_deref_var(&b, mb)->def, &gb->def,
+                 nir_imm_int(&b, 32), .matrix_layout = GLSL_MATRIX_LAYOUT_ROW_MAJOR);
+   nir_cmat_construct(&b, &nir_build_deref_var(&b, mc)->def, nir_imm_float(&b, 0.0f));
+   nir_cmat_muladd(&b, &nir_build_deref_var(&b, mc)->def,
+                   &nir_build_deref_var(&b, ma)->def,
+                   &nir_build_deref_var(&b, mb)->def,
+                   &nir_build_deref_var(&b, mc)->def);
+   nir_cmat_store(&b, &gc->def, &nir_build_deref_var(&b, mc)->def,
+                  nir_imm_int(&b, 32), .matrix_layout = GLSL_MATRIX_LAYOUT_ROW_MAJOR);
+
+   lower_and_compile_compute(b.shader, NULL, NULL, NULL, NULL, NULL);
+   CHECK(b.shader->info.shared_size > 0 && b.shader->info.shared_size <= 16384u);
+   /* 32x32x576 on 4x2 grid => m=1, n=2, k=72 => 144 MMAs per subgroup. */
+   CHECK(count_intrinsics(b.shader, nir_intrinsic_cmat_muladd_agx) == 144u);
+   ralloc_free(b.shader);
+}
+
 int
 main(void)
 {
@@ -1929,6 +1992,7 @@ main(void)
    test_cm2_flexible_dimensions_properties();
    test_cm2_wg_cooperative_ab_staging();
    test_cm2_tensor_clamp_uint_max_dim();
+   test_cm2_wg_wide_convert_col_strip();
 
    glsl_type_singleton_decref();
    puts("Apple9 cooperative matrix lowering: pass");

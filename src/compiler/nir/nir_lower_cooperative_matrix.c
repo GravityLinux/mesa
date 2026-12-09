@@ -656,9 +656,47 @@ split_cmat_convert(nir_builder *b,
          src_split->box.inner_rows == dst_split->box.inner_rows &&
          src_split->desc.use != GLSL_CMAT_USE_B &&
          dst_split->desc.use != GLSL_CMAT_USE_B;
-      unsigned num_strips = strip_by_row ? src_split->box.outer_rows : 1;
-      unsigned strip_rows = cmat_desc.rows / num_strips;
-      unsigned row_stride = shared_row_stride(info, cmat_desc.cols, strip_rows, elem_bytes);
+      unsigned num_row_strips = strip_by_row ? src_split->box.outer_rows : 1;
+      unsigned strip_rows = cmat_desc.rows / num_row_strips;
+
+      /* Also strip along columns when a single row-strip would exceed our
+       * shared-memory budget (e.g. wide Q tiles like 32x576 on WG=256). */
+      unsigned num_col_strips = 1;
+      unsigned strip_cols = cmat_desc.cols;
+      unsigned src_outer_cols = MAX2(1u, src_split->box.outer_cols);
+      unsigned dst_outer_cols = MAX2(1u, dst_split->box.outer_cols);
+      unsigned src_outer_rows = MAX2(1u, src_split->box.outer_rows);
+      unsigned dst_outer_rows = MAX2(1u, dst_split->box.outer_rows);
+      unsigned max_convert_bytes =
+         info->max_shared_scratch_bytes ? MIN2(info->max_shared_scratch_bytes, 16384u) : 16384u;
+      if (src_split->desc.use != GLSL_CMAT_USE_A &&
+          dst_split->desc.use != GLSL_CMAT_USE_B &&
+          src_outer_rows == num_row_strips &&
+          dst_outer_rows == num_row_strips &&
+          strip_rows * shared_row_stride(info, strip_cols, strip_rows, elem_bytes) * elem_bytes > max_convert_bytes) {
+         /* Pick the smallest divisor of both outer_cols that brings a single
+          * strip under max_convert_bytes (fallback to gcd if still large). */
+         unsigned best_k = 1;
+         unsigned g = src_outer_cols;
+         unsigned b_val = dst_outer_cols;
+         while (b_val) {
+            unsigned t = g % b_val;
+            g = b_val;
+            b_val = t;
+         }
+         for (unsigned k = 2; k <= g; k++) {
+            if ((g % k) != 0 || (cmat_desc.cols % k) != 0)
+               continue;
+            best_k = k;
+            unsigned sc = cmat_desc.cols / k;
+            if (strip_rows * shared_row_stride(info, sc, strip_rows, elem_bytes) * elem_bytes <= max_convert_bytes)
+               break;
+         }
+         num_col_strips = best_k;
+         strip_cols = cmat_desc.cols / num_col_strips;
+      }
+
+      unsigned row_stride = shared_row_stride(info, strip_cols, strip_rows, elem_bytes);
       nir_deref_instr *shared_deref =
          get_shared_scratch_deref(b, info, dst_split->desc.element_type,
                                   strip_rows * row_stride);
@@ -667,64 +705,78 @@ split_cmat_convert(nir_builder *b,
       nir_def *store_valid =
          get_wg_store_valid(b, raw_sgid, src_split->desc.use, src_sg_rows, src_sg_cols);
 
-      unsigned src_per_strip = splits / num_strips;
-      unsigned dst_per_strip = dst_splits / num_strips;
+      unsigned src_per_row_strip = splits / num_row_strips;
+      unsigned dst_per_row_strip = dst_splits / num_row_strips;
+      unsigned src_cols_per_strip = src_per_row_strip / num_col_strips;
+      unsigned dst_cols_per_strip = dst_per_row_strip / num_col_strips;
 
-      for (unsigned strip = 0; strip < num_strips; strip++) {
-         unsigned row_base = strip * strip_rows;
-         for (unsigned s = 0; s < src_per_strip; s++) {
-            unsigned i = strip * src_per_strip + s;
-            nir_variable *temp_var = nir_local_variable_create(impl, dst_split->split_vars[0]->type,
-                                                               "convert_split_tmp");
-            temp_var->data.how_declared = nir_var_hidden;
-            nir_deref_instr *temp_deref = nir_build_deref_var(b, temp_var);
-            nir_deref_instr *src_deref = recreate_derefs(b, &intr->src[1], src_split->split_vars[i]);
-            b->cursor = nir_before_instr(instr);
-            nir_cmat_convert(b, &temp_deref->def, &src_deref->def,
-                             .saturate = nir_intrinsic_saturate(intr),
-                             .cmat_signed_mask = nir_intrinsic_cmat_signed_mask(intr),
-                             .fp_math_ctrl = nir_intrinsic_fp_math_ctrl(intr));
+      for (unsigned rstrip = 0; rstrip < num_row_strips; rstrip++) {
+         unsigned row_base = rstrip * strip_rows;
+         for (unsigned cstrip = 0; cstrip < num_col_strips; cstrip++) {
+            unsigned col_base = cstrip * strip_cols;
+            unsigned s_begin = num_col_strips > 1 ? (cstrip * src_cols_per_strip) : 0;
+            unsigned s_end = num_col_strips > 1 ? (s_begin + src_cols_per_strip) : src_per_row_strip;
+            unsigned d_begin = num_col_strips > 1 ? (cstrip * dst_cols_per_strip) : 0;
+            unsigned d_end = num_col_strips > 1 ? (d_begin + dst_cols_per_strip) : dst_per_row_strip;
 
-            nir_def *row_offset, *col_offset;
-            get_wg_split_offsets(b, raw_sgid, i, &src_split->box, &conv_desc,
-                                 src_sg_rows, src_sg_cols,
-                                 &row_offset, &col_offset);
-            if (row_base)
-               row_offset = nir_iadd_imm(b, row_offset, -(int)row_base);
-            nir_def *this_index = nir_iadd(b, nir_imul_imm(b, row_offset, row_stride), col_offset);
+            for (unsigned s = s_begin; s < s_end; s++) {
+               unsigned i = rstrip * src_per_row_strip + s;
+               nir_variable *temp_var = nir_local_variable_create(impl, dst_split->split_vars[0]->type,
+                                                                  "convert_split_tmp");
+               temp_var->data.how_declared = nir_var_hidden;
+               nir_deref_instr *temp_deref = nir_build_deref_var(b, temp_var);
+               nir_deref_instr *src_deref = recreate_derefs(b, &intr->src[1], src_split->split_vars[i]);
+               b->cursor = nir_before_instr(instr);
+               nir_cmat_convert(b, &temp_deref->def, &src_deref->def,
+                                .saturate = nir_intrinsic_saturate(intr),
+                                .cmat_signed_mask = nir_intrinsic_cmat_signed_mask(intr),
+                                .fp_math_ctrl = nir_intrinsic_fp_math_ctrl(intr));
 
-            nir_deref_instr *ptr = nir_build_deref_ptr_as_array(b, shared_deref, this_index);
-            nir_if *store_if = nir_push_if(b, store_valid);
-            nir_cmat_store(b, &ptr->def, &temp_deref->def, nir_imm_int(b, row_stride),
-                           .matrix_layout = GLSL_MATRIX_LAYOUT_ROW_MAJOR);
-            nir_pop_if(b, store_if);
+               nir_def *row_offset, *col_offset;
+               get_wg_split_offsets(b, raw_sgid, i, &src_split->box, &conv_desc,
+                                    src_sg_rows, src_sg_cols,
+                                    &row_offset, &col_offset);
+               if (row_base)
+                  row_offset = nir_iadd_imm(b, row_offset, -(int)row_base);
+               if (col_base)
+                  col_offset = nir_iadd_imm(b, col_offset, -(int)col_base);
+               nir_def *this_index = nir_iadd(b, nir_imul_imm(b, row_offset, row_stride), col_offset);
+
+               nir_deref_instr *ptr = nir_build_deref_ptr_as_array(b, shared_deref, this_index);
+               nir_if *store_if = nir_push_if(b, store_valid);
+               nir_cmat_store(b, &ptr->def, &temp_deref->def, nir_imm_int(b, row_stride),
+                              .matrix_layout = GLSL_MATRIX_LAYOUT_ROW_MAJOR);
+               nir_pop_if(b, store_if);
+            }
+
+            nir_barrier(b, .execution_scope = SCOPE_WORKGROUP, .memory_scope = SCOPE_WORKGROUP,
+                        .memory_semantics = NIR_MEMORY_ACQ_REL, .memory_modes = nir_var_mem_shared);
+
+            for (unsigned d = d_begin; d < d_end; d++) {
+               unsigned i = rstrip * dst_per_row_strip + d;
+               nir_deref_instr *dst_deref = recreate_derefs(b, &intr->src[0], dst_split->split_vars[i]);
+               b->cursor = nir_before_instr(instr);
+               nir_def *row_offset, *col_offset;
+               get_wg_split_offsets(b, raw_sgid, i, &dst_split->box, &dst_desc,
+                                    dst_sg_rows, dst_sg_cols,
+                                    &row_offset, &col_offset);
+               if (row_base)
+                  row_offset = nir_iadd_imm(b, row_offset, -(int)row_base);
+               if (col_base)
+                  col_offset = nir_iadd_imm(b, col_offset, -(int)col_base);
+
+               nir_def *this_index = nir_iadd(b, nir_imul_imm(b, row_offset, row_stride), col_offset);
+               nir_deref_instr *ptr = nir_build_deref_ptr_as_array(b, shared_deref, this_index);
+
+               nir_cmat_load(b, &dst_deref->def, &ptr->def, nir_imm_int(b, row_stride),
+                             .matrix_layout = GLSL_MATRIX_LAYOUT_ROW_MAJOR);
+            }
+
+            /* Barrier after loads so subsequent operations or loop iterations
+             * safely reuse the shared scratch buffer. */
+            nir_barrier(b, .execution_scope = SCOPE_WORKGROUP, .memory_scope = SCOPE_WORKGROUP,
+                        .memory_semantics = NIR_MEMORY_ACQ_REL, .memory_modes = nir_var_mem_shared);
          }
-
-         nir_barrier(b, .execution_scope = SCOPE_WORKGROUP, .memory_scope = SCOPE_WORKGROUP,
-                     .memory_semantics = NIR_MEMORY_ACQ_REL, .memory_modes = nir_var_mem_shared);
-
-         for (unsigned d = 0; d < dst_per_strip; d++) {
-            unsigned i = strip * dst_per_strip + d;
-            nir_deref_instr *dst_deref = recreate_derefs(b, &intr->src[0], dst_split->split_vars[i]);
-            b->cursor = nir_before_instr(instr);
-            nir_def *row_offset, *col_offset;
-            get_wg_split_offsets(b, raw_sgid, i, &dst_split->box, &dst_desc,
-                                 dst_sg_rows, dst_sg_cols,
-                                 &row_offset, &col_offset);
-            if (row_base)
-               row_offset = nir_iadd_imm(b, row_offset, -(int)row_base);
-
-            nir_def *this_index = nir_iadd(b, nir_imul_imm(b, row_offset, row_stride), col_offset);
-            nir_deref_instr *ptr = nir_build_deref_ptr_as_array(b, shared_deref, this_index);
-
-            nir_cmat_load(b, &dst_deref->def, &ptr->def, nir_imm_int(b, row_stride),
-                          .matrix_layout = GLSL_MATRIX_LAYOUT_ROW_MAJOR);
-         }
-
-         /* Barrier after loads so subsequent operations or loop iterations
-          * safely reuse the shared scratch buffer. */
-         nir_barrier(b, .execution_scope = SCOPE_WORKGROUP, .memory_scope = SCOPE_WORKGROUP,
-                     .memory_semantics = NIR_MEMORY_ACQ_REL, .memory_modes = nir_var_mem_shared);
       }
    } else {
       for (unsigned i = 0; i < splits; i++) {
