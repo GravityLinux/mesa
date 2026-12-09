@@ -273,6 +273,7 @@ encode_instance(constant struct agx_rt_encode_args *a, uint32_t rec_off,
 
    global struct agx_rt_header *bh =
       (global struct agx_rt_header *)(s->base_ptr + AGX_RT_HEADER_OFFSET);
+   d->blas_id = (bh->size >> 4) << 1;
    for (int c = 0; c < 3; ++c) {
       d->blas_min[c] = bh->root_min[c];
       d->blas_max[c] = bh->root_max[c];
@@ -670,9 +671,12 @@ libagx_rt_header(constant struct agx_rt_header_args *a)
                hw_flags |= AGX_RT_TLAS_HW_UNALIGNED;
             if ((ii->options_sbt & 0xfu) != 0u || (ii->options_sbt >> 4) >= 31000u)
                hw_flags |= AGX_RT_TLAS_HW_INST_FLAGS;
-            if ((hw_flags & (AGX_RT_TLAS_HW_MANY_INST | AGX_RT_TLAS_HW_DUP_XFORM)) == 0u &&
+            if ((hw_flags & AGX_RT_TLAS_HW_MANY_INST) == 0u &&
                 ii->blas_va != 0u) {
-               for (uint32_t j = i + 1u; j < ninst; ++j) {
+               bool dup_blas = false;
+               for (uint32_t j = 0u; j < ninst; ++j) {
+                  if (j == i)
+                     continue;
                   uint32_t ej = *(global const uint32_t *)(a->out + a->index_table +
                                                            j * AGX_RT_INDEX_SIZE);
                   if (ej < 4u || ej - 4u + AGX_RT_INST_SIZE > h->size)
@@ -681,18 +685,22 @@ libagx_rt_header(constant struct agx_rt_header_args *a)
                      (global const struct agx_rt_instance *)(a->out + (ej - 4u));
                   if (ij->blas_va != ii->blas_va)
                      continue;
-                  bool same = true;
-                  for (int k = 0; k < 12; ++k) {
-                     if (as_uint(ii->world_to_object[k]) != as_uint(ij->world_to_object[k])) {
-                        same = false;
-                        break;
+                  dup_blas = true;
+                  if (j > i && (hw_flags & AGX_RT_TLAS_HW_DUP_XFORM) == 0u) {
+                     bool same = true;
+                     for (int k = 0; k < 12; ++k) {
+                        if (as_uint(ii->world_to_object[k]) != as_uint(ij->world_to_object[k])) {
+                           same = false;
+                           break;
+                        }
                      }
-                  }
-                  if (same) {
-                     hw_flags |= AGX_RT_TLAS_HW_DUP_XFORM;
-                     break;
+                     if (same)
+                        hw_flags |= AGX_RT_TLAS_HW_DUP_XFORM;
                   }
                }
+               global struct agx_rt_instance *iout =
+                  (global struct agx_rt_instance *)(a->out + (ei - 4u));
+               iout->blas_id = (iout->blas_id & ~1u) | (dup_blas ? 0u : 1u);
             }
          }
       }

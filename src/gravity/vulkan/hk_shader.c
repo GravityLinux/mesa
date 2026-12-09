@@ -394,7 +394,24 @@ hk_preprocess_nir_early(struct vk_physical_device *vk_pdev, nir_shader *nir)
    bool has_ray_queries = false;
    const bool rq_hw = nir->info.stage == MESA_SHADER_COMPUTE &&
                       hk_rt_hw_supported(&pdev->dev);
-   NIR_PASS(has_ray_queries, nir, hk_nir_lower_ray_queries, rq_hw, true, NULL);
+   {
+      bool rq_found = false;
+      nir_foreach_variable_in_list(v, &nir->variables)
+         if (v->data.ray_query)
+            rq_found = true;
+      nir_foreach_function_impl(impl, nir)
+         nir_foreach_variable_in_list(v, &impl->locals)
+            if (v->data.ray_query)
+               rq_found = true;
+      if (rq_found) {
+         NIR_PASS(_, nir, nir_lower_vars_to_ssa);
+         NIR_PASS(_, nir, nir_opt_copy_prop);
+         NIR_PASS(_, nir, nir_opt_constant_folding);
+         NIR_PASS(_, nir, nir_opt_dce);
+         NIR_PASS(_, nir, nir_opt_ray_queries);
+      }
+   }
+   NIR_PASS(has_ray_queries, nir, hk_nir_lower_ray_queries, rq_hw, true, NULL, NULL, NULL);
    NIR_PASS(_, nir, nir_lower_global_vars_to_local);
 
    NIR_PASS(_, nir, nir_split_var_copies);

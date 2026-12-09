@@ -52,7 +52,8 @@ struct hk_rt_dispatch_params {
    uint32_t launch_size[3];
    uint32_t is_indirect2;
    uint32_t num_workers;
-   uint32_t pad[2];
+   uint32_t next_tile;
+   uint32_t pad;
 };
 
 struct hk_rt_stage {

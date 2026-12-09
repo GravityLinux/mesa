@@ -55,6 +55,10 @@ struct nir_variable;
 #define HK_RT_HW_STATUS_TRI_B    (1u << 2)
 #define HK_RT_HW_STATUS_OPAQUE   (1u << 3)
 #define HK_RT_HW_STATUS_OVERFLOW (1u << 4)
+#define HK_RT_HW_VK_FLAG_INSTANCED    (1u << 31)
+#define HK_RT_HW_VK_FLAG_NEED_OBJ_RAY (1u << 30)
+#define HK_RT_HW_VK_FLAG_STATUS_ONLY  (1u << 29)
+#define HK_RT_HW_VK_FLAGS_MASK        0x1fffffffu
 
 /* Offsets within each 64-byte candidate entry in HK_RT_HW_CAND_BASE
  * (4 entries x 64 B = 256 B per ray_slot): */
@@ -134,13 +138,19 @@ void hk_nir_emit_rt_hw_config(struct nir_builder *b, bool instanced);
 struct nir_def *hk_nir_rt_hw_claim_te(struct nir_builder *b,
                                       struct nir_def *as_va,
                                       struct nir_variable *claimed_as);
+/* Readback flags for hk_nir_emit_rt_hw_trace(). */
+#define HK_RT_HW_READ_T_BARY_LEAF (1u << 0)
+#define HK_RT_HW_READ_CAND_CNT    (1u << 1)
+#define HK_RT_HW_READ_OBJ_RAY     (1u << 2)
+#define HK_RT_HW_READ_ALL         (HK_RT_HW_READ_T_BARY_LEAF | HK_RT_HW_READ_CAND_CNT | HK_RT_HW_READ_OBJ_RAY)
+
 struct hk_rt_hw_trace_result
 hk_nir_emit_rt_hw_trace(struct nir_builder *b, bool instanced,
                         struct nir_def *vk_ray_flags,
                         struct nir_def *cull_mask, struct nir_def *orig,
                         struct nir_def *tmin, struct nir_def *dir,
                         struct nir_def *tmax, bool use_ift,
-                        bool need_obj_ray);
+                        uint32_t read_mask);
 void hk_nir_read_rt_hw_cand(struct nir_builder *b, struct nir_def *ray_slot,
                             struct nir_def *cand_idx,
                             struct nir_def **out_type, struct nir_def **out_t,

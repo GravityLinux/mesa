@@ -260,7 +260,7 @@ build_cb_tri_nir(void)
       nir_def *tmin = rt_rd_gpr(&b, 1, hit_base, HK_RT_HW_HIT_TMIN);
       nir_def *raw_vk_flags = rt_rd_gpr(&b, 1, hit_base, HK_RT_HW_HIT_VK_FLAGS);
       nir_def *inst_depth = nir_ushr_imm(&b, raw_vk_flags, 31);
-      nir_def *vk_flags = nir_iand_imm(&b, raw_vk_flags, 0x7fffffffu);
+      nir_def *vk_flags = nir_iand_imm(&b, raw_vk_flags, HK_RT_HW_VK_FLAGS_MASK);
 
       nir_def *orig, *dir, *tmax;
       emit_clique_read_ray(&b, x_ray, inst_depth, &orig, &dir, &tmax);
@@ -413,21 +413,31 @@ build_cb_tri_nir(void)
                                  nir_ior_imm(&b, st_bits, HK_RT_HW_STATUS_OPAQUE));
                               rt_wr_gpr(&b, nir_vec2(&b, new_st, h_t),
                                         hit_base, HK_RT_HW_HIT_STATUS);
-                              rt_wr_gpr(&b, nir_vec2(&b, h_u, h_v),
-                                        hit_base, HK_RT_HW_HIT_BARY_U);
-                              rt_wr_gpr(&b, nir_vec2(&b, leaf_lo, leaf_hi),
-                                        hit_base, HK_RT_HW_HIT_LEAF_LO);
-                              nir_push_if(&b, nir_ine_imm(&b, inst_depth, 0));
+                              nir_def *status_only = nir_ine_imm(
+                                 &b, nir_iand_imm(&b, raw_vk_flags,
+                                                  HK_RT_HW_VK_FLAG_STATUS_ONLY), 0);
+                              nir_push_if(&b, nir_inot(&b, status_only));
                               {
-                                 rt_wr_gpr(&b, nir_vec2(&b, nir_channel(&b, orig, 0),
-                                                        nir_channel(&b, dir, 0)),
-                                           hit_base, HK_RT_HW_HIT_OBJ_OX);
-                                 rt_wr_gpr(&b, nir_vec2(&b, nir_channel(&b, orig, 1),
-                                                        nir_channel(&b, dir, 1)),
-                                           hit_base, HK_RT_HW_HIT_OBJ_OY);
-                                 rt_wr_gpr(&b, nir_vec2(&b, nir_channel(&b, orig, 2),
-                                                        nir_channel(&b, dir, 2)),
-                                           hit_base, HK_RT_HW_HIT_OBJ_OZ);
+                                 rt_wr_gpr(&b, nir_vec2(&b, h_u, h_v),
+                                           hit_base, HK_RT_HW_HIT_BARY_U);
+                                 rt_wr_gpr(&b, nir_vec2(&b, leaf_lo, leaf_hi),
+                                           hit_base, HK_RT_HW_HIT_LEAF_LO);
+                                 nir_def *need_obj = nir_ine_imm(
+                                    &b, nir_iand_imm(&b, raw_vk_flags,
+                                                     HK_RT_HW_VK_FLAG_NEED_OBJ_RAY), 0);
+                                 nir_push_if(&b, need_obj);
+                                 {
+                                    rt_wr_gpr(&b, nir_vec2(&b, nir_channel(&b, orig, 0),
+                                                           nir_channel(&b, dir, 0)),
+                                              hit_base, HK_RT_HW_HIT_OBJ_OX);
+                                    rt_wr_gpr(&b, nir_vec2(&b, nir_channel(&b, orig, 1),
+                                                           nir_channel(&b, dir, 1)),
+                                              hit_base, HK_RT_HW_HIT_OBJ_OY);
+                                    rt_wr_gpr(&b, nir_vec2(&b, nir_channel(&b, orig, 2),
+                                                           nir_channel(&b, dir, 2)),
+                                              hit_base, HK_RT_HW_HIT_OBJ_OZ);
+                                 }
+                                 nir_pop_if(&b, NULL);
                               }
                               nir_pop_if(&b, NULL);
                            }
@@ -626,6 +636,7 @@ hk_rt_hw_init(struct hk_device *dev)
    const uint64_t body_tri_va = code_va + off;
    memcpy(code_cpu + off, cb_tri.binary, cb_tri.info.binary_size);
    off = ALIGN_POT(off + cb_tri.info.binary_size, 64);
+
    assert(off <= 0x10000);
 
    const uint64_t tbl_va = tables_bo->va->addr;
@@ -852,7 +863,7 @@ hk_nir_emit_rt_hw_trace(nir_builder *b, bool instanced,
                         nir_def *cull_mask, nir_def *orig,
                         nir_def *tmin, nir_def *dir,
                         nir_def *tmax, bool use_ift,
-                        bool need_obj_ray)
+                        uint32_t read_mask)
 {
    /* 1. Compute hardware ray slot & on-chip hit bank base. */
    nir_def *sr_ea = nir_rt_get_sr_agx(b, .base = 0xea);
@@ -863,9 +874,12 @@ hk_nir_emit_rt_hw_trace(nir_builder *b, bool instanced,
    /* 2. Clear hit_status & cand_cnt, store tmin & vk_ray_flags in hit bank. */
    rt_wr_gpr(b, nir_vec2(b, nir_imm_int(b, 0), tmax), hit_base, HK_RT_HW_HIT_STATUS);
    rt_wr_gpr(b, nir_vec2(b, nir_imm_int(b, 0), tmin), hit_base, HK_RT_HW_HIT_CAND_CNT);
-   nir_def *stored_vk_flags = instanced
-      ? nir_ior_imm(b, vk_ray_flags, 0x80000000u)
-      : nir_iand_imm(b, vk_ray_flags, 0x7fffffffu);
+   const uint32_t extra_bits =
+      (instanced ? HK_RT_HW_VK_FLAG_INSTANCED : 0u) |
+      ((instanced && (read_mask & HK_RT_HW_READ_OBJ_RAY)) ? HK_RT_HW_VK_FLAG_NEED_OBJ_RAY : 0u) |
+      (!(read_mask & HK_RT_HW_READ_T_BARY_LEAF) ? HK_RT_HW_VK_FLAG_STATUS_ONLY : 0u);
+   nir_def *stored_vk_flags = nir_ior_imm(
+      b, nir_iand_imm(b, vk_ray_flags, HK_RT_HW_VK_FLAGS_MASK), extra_bits);
    rt_wr_gpr(b, stored_vk_flags, hit_base, HK_RT_HW_HIT_VK_FLAGS);
 
    /* 3. Build hardware ray flags word (+28):
@@ -999,17 +1013,29 @@ hk_nir_emit_rt_hw_trace(nir_builder *b, bool instanced,
    nir_pop_if(b, NULL);
 
    /* 7. Read back on-chip hit results from HK_RT_HW_HIT_BASE + x_ray. */
+   const bool need_tbl = !!(read_mask & HK_RT_HW_READ_T_BARY_LEAF);
+   const bool need_cand = !!(read_mask & HK_RT_HW_READ_CAND_CNT);
+   const bool need_obj_ray = !!(read_mask & HK_RT_HW_READ_OBJ_RAY);
    struct hk_rt_hw_trace_result res;
-   nir_def *st_t = rt_rd_gpr(b, 2, hit_base, HK_RT_HW_HIT_STATUS);
-   nir_def *uv = rt_rd_gpr(b, 2, hit_base, HK_RT_HW_HIT_BARY_U);
-   nir_def *lf = rt_rd_gpr(b, 2, hit_base, HK_RT_HW_HIT_LEAF_LO);
-   res.status = nir_channel(b, st_t, 0);
-   res.hit_t = nir_channel(b, st_t, 1);
-   res.bary_u = nir_channel(b, uv, 0);
-   res.bary_v = nir_channel(b, uv, 1);
-   res.leaf_va = nir_pack_64_2x32_split(b, nir_channel(b, lf, 0),
-                                        nir_channel(b, lf, 1));
-   res.cand_cnt = rt_rd_gpr(b, 1, hit_base, HK_RT_HW_HIT_CAND_CNT);
+   if (need_tbl) {
+      nir_def *st_t = rt_rd_gpr(b, 2, hit_base, HK_RT_HW_HIT_STATUS);
+      nir_def *uv = rt_rd_gpr(b, 2, hit_base, HK_RT_HW_HIT_BARY_U);
+      nir_def *lf = rt_rd_gpr(b, 2, hit_base, HK_RT_HW_HIT_LEAF_LO);
+      res.status = nir_channel(b, st_t, 0);
+      res.hit_t = nir_channel(b, st_t, 1);
+      res.bary_u = nir_channel(b, uv, 0);
+      res.bary_v = nir_channel(b, uv, 1);
+      res.leaf_va = nir_pack_64_2x32_split(b, nir_channel(b, lf, 0),
+                                           nir_channel(b, lf, 1));
+   } else {
+      res.status = rt_rd_gpr(b, 1, hit_base, HK_RT_HW_HIT_STATUS);
+      res.hit_t = tmax;
+      res.bary_u = nir_imm_float(b, 0.0f);
+      res.bary_v = nir_imm_float(b, 0.0f);
+      res.leaf_va = nir_imm_int64(b, 0);
+   }
+   res.cand_cnt = need_cand ? rt_rd_gpr(b, 1, hit_base, HK_RT_HW_HIT_CAND_CNT)
+                            : nir_imm_int(b, 0);
    if (instanced && need_obj_ray) {
       nir_def *ox_dx = rt_rd_gpr(b, 2, hit_base, HK_RT_HW_HIT_OBJ_OX);
       nir_def *oy_dy = rt_rd_gpr(b, 2, hit_base, HK_RT_HW_HIT_OBJ_OY);

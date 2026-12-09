@@ -794,7 +794,10 @@ bool hk_lower_uvs_index(nir_shader *s, mesa_shader_stage sw_stage,
                         unsigned nr_vbos);
 
 bool hk_nir_lower_cooperative_matrix(nir_shader *nir);
-bool hk_nir_lower_ray_queries(nir_shader *nir, bool use_hw_rt, bool emit_config, nir_variable *hw_claimed_as);
+bool hk_nir_lower_ray_queries(nir_shader *nir, bool use_hw_rt, bool emit_config,
+                              nir_variable *hw_claimed_as,
+                              nir_variable *rt_stack_base,
+                              nir_variable *rt_params_addr);
 
 bool hk_nir_lower_dispatch_base(nir_shader *nir);
 

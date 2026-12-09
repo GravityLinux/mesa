@@ -173,66 +173,42 @@ libagx_rt_eval_bnode(uint64_t bvh_base, uint32_t node_off, uint32_t bvh_kind,
       (bvh_kind == AGX_RT_AABBS && (ray_flags & HK_RAY_FLAG_SKIP_AABBS));
    uint32_t test_slots = skip_leaves ? ninner : nslots;
 
-   float t0 = -INFINITY, t1 = -INFINITY, t2 = -INFINITY, t3 = -INFINITY;
-   float t4 = -INFINITY, t5 = -INFINITY, t6 = -INFINITY, t7 = -INFINITY;
-   uint32_t s0 = 0xfu, s1 = 0xfu, s2 = 0xfu, s3 = 0xfu;
-   uint32_t s4 = 0xfu, s5 = 0xfu, s6 = 0xfu, s7 = 0xfu;
-   uint32_t nhits = 0;
+   uint32_t packed = 0u;
+   uint32_t nhits = 0u;
+   float best_t = INFINITY;
+   uint32_t best_pos = 0u;
 
-#define RT_TEST_SLOT(K) do { \
-      if ((K) < test_slots) { \
-         uint64_t C = ((uint64_t)(w[2 * (K)] >> 16)) | ((uint64_t)w[2 * (K) + 1] << 16); \
-         uint32_t hz = (uint32_t)((C >> 6) & 0x7fu); \
-         uint32_t hy = (uint32_t)((C >> 13) & 0x7fu); \
-         uint32_t hx = (uint32_t)((C >> 20) & 0x7fu); \
-         uint32_t lz = (uint32_t)((C >> 27) & 0x7fu); \
-         uint32_t ly = (uint32_t)((C >> 34) & 0x7fu); \
-         uint32_t lx = (uint32_t)((C >> 41) & 0x7fu); \
-         float3 bmin = node_orig + (float3)((float)lx, (float)ly, (float)lz) * scale; \
-         float3 bmax = node_orig + (float3)((float)hx, (float)hy, (float)hz) * scale; \
-         float tn; \
-         if (rt_slab_intersect(bmin, bmax, orig, dir, tmin, tmax, &tn)) { \
-            t##K = tn; \
-            s##K = (K); \
-            ++nhits; \
-         } \
-      } \
-   } while (0)
-
-   RT_TEST_SLOT(0);
-   RT_TEST_SLOT(1);
-   RT_TEST_SLOT(2);
-   RT_TEST_SLOT(3);
-   RT_TEST_SLOT(4);
-   RT_TEST_SLOT(5);
-   RT_TEST_SLOT(6);
-   RT_TEST_SLOT(7);
-#undef RT_TEST_SLOT
-
-   /* Branchless 19-pair sorting network: descending by tnear, hits before misses
-    * (so farthest hit is in s0 and pushed first, nearest hit is popped first).
-    */
-#define RT_CSWAP(A, B) do { \
-      bool sw = (s##A == 0xfu && s##B != 0xfu) || \
-                (s##A != 0xfu && s##B != 0xfu && t##A < t##B); \
-      float ft = sw ? t##B : t##A; \
-      t##B = sw ? t##A : t##B; \
-      t##A = ft; \
-      uint32_t st = sw ? s##B : s##A; \
-      s##B = sw ? s##A : s##B; \
-      s##A = st; \
-   } while (0)
-
-   RT_CSWAP(0, 1); RT_CSWAP(2, 3); RT_CSWAP(4, 5); RT_CSWAP(6, 7);
-   RT_CSWAP(0, 2); RT_CSWAP(1, 3); RT_CSWAP(4, 6); RT_CSWAP(5, 7);
-   RT_CSWAP(1, 2); RT_CSWAP(5, 6);
-   RT_CSWAP(0, 4); RT_CSWAP(1, 5); RT_CSWAP(2, 6); RT_CSWAP(3, 7);
-   RT_CSWAP(2, 4); RT_CSWAP(3, 5);
-   RT_CSWAP(1, 2); RT_CSWAP(3, 4); RT_CSWAP(5, 6);
-#undef RT_CSWAP
-
-   uint32_t packed = s0 | (s1 << 4) | (s2 << 8) | (s3 << 12) |
-                     (s4 << 16) | (s5 << 20) | (s6 << 24) | (s7 << 28);
+   /* Compact loop (keeps cold SW fallback tiny and low-GPR inside HW RT shaders)
+    * while placing the nearest hit at the top of the push order (popped first). */
+   for (uint32_t k = 0u; k < test_slots; ++k) {
+      uint64_t C = ((uint64_t)(w[2u * k] >> 16)) | ((uint64_t)w[2u * k + 1u] << 16);
+      uint32_t hz = (uint32_t)((C >> 6) & 0x7fu);
+      uint32_t hy = (uint32_t)((C >> 13) & 0x7fu);
+      uint32_t hx = (uint32_t)((C >> 20) & 0x7fu);
+      uint32_t lz = (uint32_t)((C >> 27) & 0x7fu);
+      uint32_t ly = (uint32_t)((C >> 34) & 0x7fu);
+      uint32_t lx = (uint32_t)((C >> 41) & 0x7fu);
+      float3 bmin = node_orig + (float3)((float)lx, (float)ly, (float)lz) * scale;
+      float3 bmax = node_orig + (float3)((float)hx, (float)hy, (float)hz) * scale;
+      float tn;
+      if (rt_slab_intersect(bmin, bmax, orig, dir, tmin, tmax, &tn)) {
+         packed |= k << (nhits * 4u);
+         if (tn < best_t) {
+            best_t = tn;
+            best_pos = nhits;
+         }
+         ++nhits;
+      }
+   }
+   if (nhits > 1u) {
+      uint32_t top = nhits - 1u;
+      if (best_pos != top) {
+         uint32_t s_best = (packed >> (best_pos * 4u)) & 0xfu;
+         uint32_t s_top = (packed >> (top * 4u)) & 0xfu;
+         packed &= ~((0xfu << (best_pos * 4u)) | (0xfu << (top * 4u)));
+         packed |= (s_top << (best_pos * 4u)) | (s_best << (top * 4u));
+      }
+   }
 
    uint32_t block_numa = block + numa;
    uint32_t lbase_16 = (block_numa + ninner) * 4u;
@@ -478,23 +454,23 @@ libagx_rt_xform_ray(uint64_t inst_va, float3 vec, uint32_t is_point)
 {
    global const struct agx_rt_instance *inst =
       (global const struct agx_rt_instance *)inst_va;
-   float3 c0 = (float3)(inst->world_to_object[0], inst->world_to_object[1],
-                        inst->world_to_object[2]);
-   float3 c1 = (float3)(inst->world_to_object[3], inst->world_to_object[4],
-                        inst->world_to_object[5]);
-   float3 c2 = (float3)(inst->world_to_object[6], inst->world_to_object[7],
-                        inst->world_to_object[8]);
+   float4 m0 = vload4(0, inst->world_to_object);
+   float4 m1 = vload4(1, inst->world_to_object);
+   float4 m2 = vload4(2, inst->world_to_object);
+   float3 c0 = (float3)(m0.x, m0.y, m0.z);
+   float3 c1 = (float3)(m0.w, m1.x, m1.y);
+   float3 c2 = (float3)(m1.z, m1.w, m2.x);
    float3 r = c0 * vec.x + c1 * vec.y + c2 * vec.z;
    if (is_point) {
-      float3 c3 = (float3)(inst->world_to_object[9], inst->world_to_object[10],
-                           inst->world_to_object[11]);
+      float3 c3 = (float3)(m2.y, m2.z, m2.w);
       r += c3;
    }
    return (float4)(r.x, r.y, r.z, 0.0f);
 }
 
 /* Load column `col` (0..3) of the instance's object-to-world (is_otw=1) or
- * world-to-object (is_otw=0) 4x3 column-major matrix.
+ * world-to-object (is_otw=0) 4x3 column-major matrix using coalesced vec4 loads
+ * so multi-column loads CSE into <= 3 128-bit global loads.
  */
 float4
 libagx_rt_load_matrix_col(uint64_t inst_va, uint32_t is_otw, uint32_t col)
@@ -507,8 +483,17 @@ libagx_rt_load_matrix_col(uint64_t inst_va, uint32_t is_otw, uint32_t col)
    } else {
       m = inst->world_to_object;
    }
-   uint32_t base = col * 3u;
-   return (float4)(m[base], m[base + 1u], m[base + 2u], 0.0f);
+   float4 m0 = vload4(0, m);
+   float4 m1 = vload4(1, m);
+   float4 m2 = vload4(2, m);
+   if (col == 0u)
+      return (float4)(m0.x, m0.y, m0.z, 0.0f);
+   else if (col == 1u)
+      return (float4)(m0.w, m1.x, m1.y, 0.0f);
+   else if (col == 2u)
+      return (float4)(m1.z, m1.w, m2.x, 0.0f);
+   else
+      return (float4)(m2.y, m2.z, m2.w, 0.0f);
 }
 
 /* Load un-rotated application vertex `vert_idx` (0..2) of triangle `tri_idx`
@@ -520,14 +505,19 @@ libagx_rt_quad_vertex(uint64_t quad_va, uint32_t tri_idx, uint32_t vert_idx)
    global const struct agx_rt_quad *q =
       (global const struct agx_rt_quad *)quad_va;
    uint32_t rot = q->prim[tri_idx] >> AGX_RT_PRIM_ROT_SHIFT;
-   uint32_t cidx = (vert_idx + 3u - rot) % 3u;
-   uint32_t vi;
-   if (tri_idx == 0) {
-      vi = cidx;
-   } else {
-      vi = (cidx == 0) ? 2u : ((cidx == 1) ? 1u : 3u);
-   }
-   return (float4)(q->x[vi], q->y[vi], q->z[vi], 0.0f);
+   uint32_t cidx = vert_idx + 3u - rot;
+   if (cidx >= 3u)
+      cidx -= 3u;
+   uint32_t vi = (tri_idx == 0u)
+      ? cidx
+      : ((cidx == 0u) ? 2u : ((cidx == 1u) ? 1u : 3u));
+   float4 qx = vload4(0, q->x);
+   float4 qy = vload4(0, q->y);
+   float4 qz = vload4(0, q->z);
+   float vx = (vi == 0u) ? qx.x : ((vi == 1u) ? qx.y : ((vi == 2u) ? qx.z : qx.w));
+   float vy = (vi == 0u) ? qy.x : ((vi == 1u) ? qy.y : ((vi == 2u) ? qy.z : qy.w));
+   float vz = (vi == 0u) ? qz.x : ((vi == 1u) ? qz.y : ((vi == 2u) ? qz.z : qz.w));
+   return (float4)(vx, vy, vz, 0.0f);
 }
 
 /* Check whether a top-level acceleration structure is eligible for native
@@ -580,19 +570,26 @@ libagx_rt_find_instance(uint64_t tlas_va, uint64_t leaf_va, float3 w_orig,
       uint64_t bva = inst->blas_va;
       if (bva == 0u || leaf_va < bva)
          continue;
-      global const struct agx_rt_header *bh =
-         (global const struct agx_rt_header *)(bva + AGX_RT_HEADER_OFFSET);
-      if (leaf_va >= bva + (uint64_t)bh->size)
+      uint32_t bid = inst->blas_id;
+      uint64_t bsz = (uint64_t)(bid >> 1) << 4;
+      if (bsz == 0u) {
+         global const struct agx_rt_header *bh =
+            (global const struct agx_rt_header *)(bva + AGX_RT_HEADER_OFFSET);
+         bsz = (uint64_t)bh->size;
+      }
+      if (leaf_va >= bva + bsz)
          continue;
+      /* Unique BLAS in this TLAS: exact instance identified without matrix multiply! */
+      if (bid & 1u)
+         return inst_va;
 
-      float3 c0 = (float3)(inst->world_to_object[0], inst->world_to_object[1],
-                           inst->world_to_object[2]);
-      float3 c1 = (float3)(inst->world_to_object[3], inst->world_to_object[4],
-                           inst->world_to_object[5]);
-      float3 c2 = (float3)(inst->world_to_object[6], inst->world_to_object[7],
-                           inst->world_to_object[8]);
-      float3 c3 = (float3)(inst->world_to_object[9], inst->world_to_object[10],
-                           inst->world_to_object[11]);
+      float4 m0 = vload4(0, inst->world_to_object);
+      float4 m1 = vload4(1, inst->world_to_object);
+      float4 m2 = vload4(2, inst->world_to_object);
+      float3 c0 = (float3)(m0.x, m0.y, m0.z);
+      float3 c1 = (float3)(m0.w, m1.x, m1.y);
+      float3 c2 = (float3)(m1.z, m1.w, m2.x);
+      float3 c3 = (float3)(m2.y, m2.z, m2.w);
       float3 oo = c0 * w_orig.x + c1 * w_orig.y + c2 * w_orig.z + c3;
       float3 od = c0 * w_dir.x + c1 * w_dir.y + c2 * w_dir.z;
       float err = fabs(oo.x - obj_orig.x) + fabs(oo.y - obj_orig.y) +
