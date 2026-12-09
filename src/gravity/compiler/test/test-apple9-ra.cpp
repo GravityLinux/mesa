@@ -1587,3 +1587,40 @@ TEST_F(Apple9RaTest, WorkgroupBarrierDrainsSharedAndDeviceOps)
       EXPECT_GT(verify_pack_all(&p), 0u);
    }
 }
+
+TEST_F(Apple9RaTest, SpillStoreTracksWarHazard)
+{
+   /* SPILL_STORE (0x0B SAVE) is asynchronous and does not read its source
+    * synchronously at issue; overwriting the spilled GPR must emit a
+    * scoreboard wait on the SPILL_STORE's producer slot. */
+   agx_apple9_vir_instr ss = a9_mk(AGX_APPLE9_VIR_SPILL_STORE, a9_dst_none(),
+                                   {a9_gpr(4)}, 0, 0,
+                                   AGX_APPLE9_SCOREBOARD_SLOT_AUTO);
+   EXPECT_TRUE(agx_apple9_instr_is_async_producer(&ss));
+   EXPECT_FALSE(agx_apple9_instr_reads_sources_at_issue(&ss));
+
+   auto *b0 = agx_apple9_block_create(&p);
+   agx_apple9_block_begin(&p, b0);
+   auto append = [&](agx_apple9_vir_instr ins) {
+      return agx_apple9_vir_append_to_block(&p, b0, &ins);
+   };
+   ASSERT_NE(append(a9_mk(AGX_APPLE9_VIR_GET_SR, a9_dst_gpr(5, 1), {}, 0xa0)), nullptr);
+   ASSERT_NE(append(a9_mk(AGX_APPLE9_VIR_IADD, a9_dst_gpr(4, 1), {a9_gpr(5), a9_imm(7)})), nullptr);
+   auto *store_ins = append(ss);
+   ASSERT_NE(store_ins, nullptr);
+   auto *overwrite_ins = append(a9_mk(AGX_APPLE9_VIR_IADD, a9_dst_gpr(4, 1), {a9_gpr(5), a9_imm(1)}));
+   ASSERT_NE(overwrite_ins, nullptr);
+   ASSERT_NE(append(a9_mk(AGX_APPLE9_VIR_SPILL_LOAD, a9_dst_gpr(6, 1), {}, 0, 0,
+                          AGX_APPLE9_SCOREBOARD_SLOT_AUTO)), nullptr);
+   ASSERT_NE(append(a9_mk(AGX_APPLE9_VIR_IADD, a9_dst_gpr(7, 1), {a9_gpr(4), a9_gpr(6)})), nullptr);
+   p.scratch_size = 16;
+   a9_test_cfg_init(&p, {b0});
+
+   const char *reason = nullptr;
+   ASSERT_TRUE(agx_apple9_schedule_physical(&p, &reason)) << (reason ?: "");
+   ASSERT_GT(store_ins->producer_scoreboard_slot, 0u);
+   uint8_t store_bit = agx_apple9_slot_mask(store_ins->producer_scoreboard_slot);
+   EXPECT_TRUE((overwrite_ins->wait_mask & store_bit) != 0)
+      << "Overwriting spilled GPR r4 after async SPILL_STORE must wait on its scoreboard slot";
+   EXPECT_GT(verify_pack_all(&p), 0u);
+}

@@ -525,7 +525,7 @@ VIR_OPCODES: tuple[VirOpcode, ...] = (
         props=(P_ASYNC, P_MULTI_DEST, P_READ_AT_ISSUE, P_SHARES_SLOT)),
     vir("PRIVATE_STORE", K_CUSTOM, dep=DEP_MASK_12_17, props=P_NO_DEST),
     vir("SPILL_STORE", K_FIXED, dep=DEP_MASK_45_61, arity=1, cclass=EXEMPT_MEM,
-        props=(P_NO_DEST, P_ASYNC, P_READ_AT_ISSUE, P_SHARES_SLOT)),
+        props=(P_NO_DEST, P_ASYNC, P_SHARES_SLOT)),
     vir("SPILL_LOAD", K_FIXED, dep=DEP_MASK_45_61, arity=0, cclass=EXEMPT_MEM,
         props=(P_ASYNC, P_SHARES_SLOT, P_MASKED_WB)),
     vir("WAIT", K_FIXED, arity=0, props=(P_CTRL, P_NO_DEST)),
