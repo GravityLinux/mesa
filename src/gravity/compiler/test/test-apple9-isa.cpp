@@ -854,3 +854,122 @@ TEST(Apple9Isa, ZeroHi16AndOpcodeTraits)
    lp.local_control = 1;
    EXPECT_FALSE(agx_apple9_vir_after_logical_end(&lp));
 }
+
+TEST(Apple9Isa, RegisterCacheBitEncoding)
+{
+   auto get_bit = [](const agx_apple9_packed_instruction &pk, unsigned bit) -> unsigned {
+      return (pk.bytes[bit / 8] >> (bit % 8)) & 1u;
+   };
+   auto pack_ok = [](const agx_apple9_vir_instr &ins) {
+      agx_apple9_packed_instruction pk = {};
+      const char *reason = nullptr;
+      EXPECT_TRUE(agx_apple9_pack_vir_instruction(&ins, &pk, &reason)) << (reason ?: "");
+      return pk;
+   };
+
+   /* 1. Scattered 2-src ALU (FADD 6B): src0 cache@15 disc@19, src1 cache@31 disc@20. */
+   {
+      auto live = a9_mk(AGX_APPLE9_VIR_FADD, a9_dst_gpr(6, 1),
+                        {a9_gpr(1), a9_gpr(2)}, 0, 0x01);
+      auto nocache = a9_mk(AGX_APPLE9_VIR_FADD, a9_dst_gpr(6, 1),
+                           {a9_nocache(a9_gpr(1)), a9_gpr(2)}, 0, 0x01);
+      auto killed = a9_mk(AGX_APPLE9_VIR_FADD, a9_dst_gpr(6, 1),
+                          {a9_kill(a9_gpr(1)), a9_nocache(a9_gpr(2))}, 0, 0x01);
+      auto malformed = live;
+      malformed.srcs[0].kill = 1;
+      malformed.srcs[0].cache = 1;
+
+      auto p_live = pack_ok(live);
+      auto p_nc = pack_ok(nocache);
+      auto p_kill = pack_ok(killed);
+      auto p_mal = pack_ok(malformed);
+
+      EXPECT_EQ(get_bit(p_live, 15), 1u);
+      EXPECT_EQ(get_bit(p_live, 19), 0u);
+      EXPECT_EQ(get_bit(p_live, 31), 1u);
+      EXPECT_EQ(get_bit(p_live, 20), 0u);
+
+      EXPECT_EQ(get_bit(p_nc, 15), 0u);
+      EXPECT_EQ(get_bit(p_nc, 19), 0u);
+      EXPECT_EQ(get_bit(p_nc, 31), 1u);
+      EXPECT_EQ(get_bit(p_nc, 20), 0u);
+
+      EXPECT_EQ(get_bit(p_kill, 15), 0u);
+      EXPECT_EQ(get_bit(p_kill, 19), 1u);
+      EXPECT_EQ(get_bit(p_kill, 31), 0u);
+      EXPECT_EQ(get_bit(p_kill, 20), 0u);
+
+      /* Never set both cache and discard even if kill+cache are both 1. */
+      EXPECT_EQ(get_bit(p_mal, 15), 0u);
+      EXPECT_EQ(get_bit(p_mal, 19), 1u);
+   }
+
+   /* 2. Compact 4B FMA (dst == s2): src_a cache@15 disc@19, src_b cache@31 disc@20. */
+   {
+      auto fma_live = a9_mk(AGX_APPLE9_VIR_FMA, a9_dst_gpr(4, 1),
+                            {a9_gpr(1), a9_gpr(2), a9_kill(a9_gpr(4))});
+      auto fma_nc = a9_mk(AGX_APPLE9_VIR_FMA, a9_dst_gpr(4, 1),
+                          {a9_nocache(a9_gpr(1)), a9_kill(a9_gpr(2)), a9_kill(a9_gpr(4))});
+      auto p_l = pack_ok(fma_live);
+      auto p_n = pack_ok(fma_nc);
+      ASSERT_EQ(p_l.length, 4u);
+      ASSERT_EQ(p_n.length, 4u);
+      EXPECT_EQ(get_bit(p_l, 15), 1u);
+      EXPECT_EQ(get_bit(p_l, 19), 0u);
+      EXPECT_EQ(get_bit(p_n, 15), 0u);
+      EXPECT_EQ(get_bit(p_n, 19), 0u);
+      EXPECT_EQ(get_bit(p_n, 31), 0u);
+      EXPECT_EQ(get_bit(p_n, 20), 1u);
+   }
+
+   /* 3. Linear integer ALU (IADD): src0 cache@49 disc@65, src1 cache@58 disc@66. */
+   {
+      auto iadd_nc = a9_mk(AGX_APPLE9_VIR_IADD, a9_dst_gpr(6, 1),
+                           {a9_nocache(a9_gpr(1)), a9_kill(a9_gpr(2))});
+      auto iadd_c = a9_mk(AGX_APPLE9_VIR_IADD, a9_dst_gpr(6, 1),
+                          {a9_gpr(1), a9_gpr(2)});
+      auto p_nc = pack_ok(iadd_nc);
+      auto p_c = pack_ok(iadd_c);
+      EXPECT_EQ(get_bit(p_c, 49), 1u);
+      EXPECT_EQ(get_bit(p_c, 65), 0u);
+      EXPECT_EQ(get_bit(p_c, 58), 1u);
+      EXPECT_EQ(get_bit(p_c, 66), 0u);
+      EXPECT_EQ(get_bit(p_nc, 49), 0u);
+      EXPECT_EQ(get_bit(p_nc, 65), 0u);
+      EXPECT_EQ(get_bit(p_nc, 58), 0u);
+      EXPECT_EQ(get_bit(p_nc, 66), 1u);
+   }
+
+   /* 4. STORE_UNIFORM (both 4B MOV4 and 10B extended): cache vs discard. */
+   {
+      auto su4_c = a9_mk(AGX_APPLE9_VIR_STORE_UNIFORM, a9_dst_none(), {a9_gpr(3)}, 8);
+      auto su4_nc = a9_mk(AGX_APPLE9_VIR_STORE_UNIFORM, a9_dst_none(), {a9_nocache(a9_gpr(3))}, 8);
+      auto su4_k = a9_mk(AGX_APPLE9_VIR_STORE_UNIFORM, a9_dst_none(), {a9_kill(a9_gpr(3))}, 8);
+      auto p4_c = pack_ok(su4_c), p4_nc = pack_ok(su4_nc), p4_k = pack_ok(su4_k);
+      ASSERT_EQ(p4_c.length, 4u);
+      EXPECT_EQ(get_bit(p4_c, 15), 1u);  EXPECT_EQ(get_bit(p4_c, 19), 0u);
+      EXPECT_EQ(get_bit(p4_nc, 15), 0u); EXPECT_EQ(get_bit(p4_nc, 19), 0u);
+      EXPECT_EQ(get_bit(p4_k, 15), 0u);  EXPECT_EQ(get_bit(p4_k, 19), 1u);
+
+      auto su10_nc = a9_mk(AGX_APPLE9_VIR_STORE_UNIFORM, a9_dst_none(),
+                           {a9_nocache(a9_gpr(70))}, 16, 0x05);
+      auto su10_c = a9_mk(AGX_APPLE9_VIR_STORE_UNIFORM, a9_dst_none(),
+                          {a9_gpr(70)}, 16, 0x05);
+      auto p10_c = pack_ok(su10_c), p10_nc = pack_ok(su10_nc);
+      ASSERT_EQ(p10_c.length, 10u);
+      EXPECT_EQ(get_bit(p10_c, 49), 1u);  EXPECT_EQ(get_bit(p10_c, 65), 0u);
+      EXPECT_EQ(get_bit(p10_nc, 49), 0u); EXPECT_EQ(get_bit(p10_nc, 65), 0u);
+   }
+
+   /* 5. Generated VIR_PACK_RULE (PUB_MOV 4B): cache@15, discard@19. */
+   {
+      auto pm_c = a9_mk(AGX_APPLE9_VIR_PUB_MOV, a9_dst_pub(0, 1), {a9_gpr(5)});
+      auto pm_nc = a9_mk(AGX_APPLE9_VIR_PUB_MOV, a9_dst_pub(0, 1), {a9_nocache(a9_gpr(5))});
+      auto pm_k = a9_mk(AGX_APPLE9_VIR_PUB_MOV, a9_dst_pub(0, 1), {a9_kill(a9_gpr(5))});
+      auto p_c = pack_ok(pm_c), p_nc = pack_ok(pm_nc), p_k = pack_ok(pm_k);
+      ASSERT_EQ(p_c.length, 4u);
+      EXPECT_EQ(get_bit(p_c, 15), 1u);  EXPECT_EQ(get_bit(p_c, 19), 0u);
+      EXPECT_EQ(get_bit(p_nc, 15), 0u); EXPECT_EQ(get_bit(p_nc, 19), 0u);
+      EXPECT_EQ(get_bit(p_k, 15), 0u);  EXPECT_EQ(get_bit(p_k, 19), 1u);
+   }
+}

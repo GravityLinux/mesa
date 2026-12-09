@@ -10,8 +10,10 @@
 
 #include "apple9_ra_internal.h"
 #include "agx_apple9_ir_priv.h"
+#include "c11/threads.h"
 #include "util/bitset.h"
 #include "util/macros.h"
+#include "util/os_misc.h"
 #include "util/ralloc.h"
 #include "util/sparse_bitset.h"
 #include "util/u_math.h"
@@ -691,8 +693,10 @@ apple9_ra_lower_to_physical_vir(struct agx_apple9_vir_program *program,
                ps->kind = A9_LOC_GPR;
                ps->value = ssa_phys[ps->value];
                ps->kill = (ps->kill && !ps->retain);
+               ps->cache = !ps->kill;
             } else {
                ps->kill = 0;
+               ps->cache = 0;
             }
             ps->retain = 0;
          }
@@ -768,6 +772,8 @@ apple9_ra_lower_to_physical_vir(struct agx_apple9_vir_program *program,
        !agx_apple9_schedule_physical(program, error))
       return false;
 
+   apple9_ra_assign_rcache(program);
+
    if (result) {
       result->max_phys_gpr = program->max_phys_gpr;
       result->peak_live_gprs = program->peak_live_gprs;
@@ -778,4 +784,77 @@ apple9_ra_lower_to_physical_vir(struct agx_apple9_vir_program *program,
       result->num_spills_emitted = num_spills;
    }
    return true;
+}
+
+static uint32_t apple9_rcache_dist_value = 6u;
+static once_flag apple9_rcache_dist_once = ONCE_FLAG_INIT;
+
+static void
+apple9_rcache_dist_init(void)
+{
+   const char *env = os_get_option("AGX_APPLE9_RCACHE_DIST");
+   if (!env || !env[0])
+      return;
+   if (strcmp(env, "inf") == 0 || strcmp(env, "INF") == 0) {
+      apple9_rcache_dist_value = UINT32_MAX;
+      return;
+   }
+   char *end = NULL;
+   unsigned long val = strtoul(env, &end, 0);
+   if (end && end != env && *end == '\0')
+      apple9_rcache_dist_value = val >= UINT32_MAX ? UINT32_MAX : (uint32_t)val;
+}
+
+void
+apple9_ra_assign_rcache_with_dist(struct agx_apple9_vir_program *program,
+                                  uint32_t max_dist)
+{
+   agx_apple9_foreach_block(program, b) {
+      uint32_t next_use[AGX_APPLE9_GPR_COUNT];
+      for (unsigned r = 0; r < AGX_APPLE9_GPR_COUNT; ++r)
+         next_use[r] = UINT32_MAX;
+
+      uint32_t idx = 0;
+      agx_apple9_foreach_instr_in_block_rev(b, ins) {
+         if (ins->op == AGX_APPLE9_VIR_ENTRY_REG ||
+             (ins->op == AGX_APPLE9_VIR_DEVICE_FENCE &&
+              ins->immediate == AGX_APPLE9_FENCE_COMPILER_BARRIER))
+            continue;
+
+         if (a9_dst_is_gpr(ins->dst) && ins->dst.comps > 0) {
+            unsigned lo = ins->dst.value;
+            unsigned hi = MIN2(lo + ins->dst.comps, AGX_APPLE9_GPR_COUNT);
+            for (unsigned r = lo; r < hi; ++r)
+               next_use[r] = UINT32_MAX;
+         }
+
+         for (unsigned s = 0; s < ins->nr_srcs; ++s) {
+            struct a9_src *ps = a9_src_ptr(ins, s);
+            if (!a9_src_is_gpr(*ps) || ps->value >= AGX_APPLE9_GPR_COUNT)
+               continue;
+            if (ps->kill) {
+               ps->cache = 0u;
+            } else if (max_dist == UINT32_MAX) {
+               ps->cache = 1u;
+            } else {
+               uint32_t nu = next_use[ps->value];
+               ps->cache = (nu != UINT32_MAX && (idx - nu) <= max_dist) ? 1u : 0u;
+            }
+         }
+
+         for (unsigned s = 0; s < ins->nr_srcs; ++s) {
+            const struct a9_src src = a9_src_at(ins, s);
+            if (a9_src_is_gpr(src) && src.value < AGX_APPLE9_GPR_COUNT)
+               next_use[src.value] = idx;
+         }
+         ++idx;
+      }
+   }
+}
+
+void
+apple9_ra_assign_rcache(struct agx_apple9_vir_program *program)
+{
+   call_once(&apple9_rcache_dist_once, apple9_rcache_dist_init);
+   apple9_ra_assign_rcache_with_dist(program, apple9_rcache_dist_value);
 }

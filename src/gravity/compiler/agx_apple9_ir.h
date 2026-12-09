@@ -47,7 +47,7 @@ struct a9_src {
    uint8_t  sext   : 1; /* sign-extend 16-bit int / signed saturating add */
    uint8_t  kill   : 1; /* last use / hardware discard */
    uint8_t  retain : 1; /* shared tuple lane; never discard at this use */
-   uint8_t  _pad0  : 1;
+   uint8_t  cache  : 1; /* keep GPR in Apple9 per-thread register cache */
    uint8_t  abi_reg;    /* VIR_ABI_RETURN: 0 = unpinned live-out, reg+1 = fixed physical GPR */
    uint8_t  _pad1;
 };
@@ -91,7 +91,7 @@ a9_abi_src(uint32_t v, unsigned phys_gpr)
 static inline struct a9_src
 a9_gpr(unsigned r)
 {
-   return (struct a9_src){ .value = r, .kind = A9_LOC_GPR };
+   return (struct a9_src){ .value = r, .kind = A9_LOC_GPR, .cache = 1u };
 }
 
 static inline struct a9_src
@@ -131,6 +131,14 @@ static inline struct a9_src
 a9_kill(struct a9_src s)
 {
    s.kill = 1u;
+   s.cache = 0u;
+   return s;
+}
+
+static inline struct a9_src
+a9_nocache(struct a9_src s)
+{
+   s.cache = 0u;
    return s;
 }
 

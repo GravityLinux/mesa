@@ -1309,6 +1309,7 @@ apple9_compile_dag_body(nir_shader *nir, struct agx_shader_part *out,
    }
    if (agx_apple9_debug_enabled(AGX_A9_DBG_STATS)) {
       unsigned copies = 0, waits = 0, saves = 0, fills = 0;
+      unsigned rcache_set = 0, rcache_live = 0;
       agx_apple9_foreach_instr_global(&lower.program, _b, ins) {
          copies += ins->op == AGX_APPLE9_VIR_IOR &&
                    !a9_dst_is_pub(ins->dst) &&
@@ -1319,12 +1320,19 @@ apple9_compile_dag_body(nir_shader *nir, struct agx_shader_part *out,
          waits += ins->wait_mask != 0;
          saves += ins->op == AGX_APPLE9_VIR_SPILL_STORE;
          fills += ins->op == AGX_APPLE9_VIR_SPILL_LOAD;
+         for (unsigned s = 0; s < ins->nr_srcs; ++s) {
+            struct a9_src src = a9_src_at(ins, s);
+            if (a9_src_is_gpr(src) && !src.kill) {
+               ++rcache_live;
+               rcache_set += src.cache;
+            }
+         }
       }
-      fprintf(apple9_log(), "%s_CODEGEN stage=%u bytes=%u instructions=%u copies=%u waits=%u saves=%u fills=%u gprs=%u scratch=%u\n",
+      fprintf(apple9_log(), "%s_CODEGEN stage=%u bytes=%u instructions=%u copies=%u waits=%u saves=%u fills=%u gprs=%u scratch=%u rcache_set=%u rcache_live=%u\n",
               preamble ? "APPLE9_PREAMBLE" : "APPLE9",
               nir->info.stage, emitter.bytes.size, lower.program.instruction_count,
               copies, waits, saves, fills, lower.program.peak_live_gprs,
-              lower.program.scratch_size);
+              lower.program.scratch_size, rcache_set, rcache_live);
    }
 
 

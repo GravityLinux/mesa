@@ -113,6 +113,12 @@ bool agx_apple9_schedule_physical(struct agx_apple9_vir_program *program,
 bool agx_apple9_legalize_waits(struct agx_apple9_vir_program *program,
                                const char **reason);
 
+/* Post-RA per-block backward next-use pass setting a9_src.cache only on
+ * short-reuse live GPR reads (controlled by AGX_APPLE9_RCACHE_DIST, default 6). */
+void apple9_ra_assign_rcache_with_dist(struct agx_apple9_vir_program *program,
+                                       uint32_t max_dist);
+void apple9_ra_assign_rcache(struct agx_apple9_vir_program *program);
+
 #ifdef __cplusplus
 }
 #endif

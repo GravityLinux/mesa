@@ -1556,7 +1556,7 @@ agx_apple9_optimize_vir_with_constants(
          struct a9_src src = a9_src_at(I, s);
          src.kill = 0;
          src.retain = 0;
-         src._pad0 = 0;
+         src.cache = 0;
          src.abi_reg = 0;
          src._pad1 = 0;
          key->srcs[s] = src;

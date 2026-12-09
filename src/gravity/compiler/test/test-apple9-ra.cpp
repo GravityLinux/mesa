@@ -1668,3 +1668,64 @@ TEST_F(Apple9RaTest, LargeBlockScheduleSubQuadratic)
    apple9_ra_validate_error verr = {};
    EXPECT_TRUE(apple9_ra_validate_ssa(&p, &verr)) << verr.message;
 }
+
+TEST_F(Apple9RaTest, RegisterCacheNextUseDistance)
+{
+   /* Build a single-block physical VIR sequence with K = 3:
+    *   i0: r10 = fadd(r1[live], r2[live])
+    *         - r1 next used at i3 (dist = 3 <= K) -> cache = 1
+    *         - r2 next used at i4 (dist = 4 >  K) -> cache = 0
+    *   i1: r11 = fadd(r10[kill], r3[live])
+    *         - r10 killed -> cache = 0, kill = 1
+    *         - r3 next used at i2 (dist = 1 <= K) -> cache = 1
+    *   i2: r3  = fadd(r3[live], r11[kill])  (in-place RMW overwrite of r3!)
+    *         - r3 is overwritten by i2's dst, so downstream read at i5 is of
+    *           the NEW r3, not i2's input r3 -> cache = 0!
+    *   i3: r12 = fadd(r1[kill], r3[live])
+    *         - r1 killed -> cache = 0, kill = 1
+    *         - r3 next used at i5 (dist = 2 <= K) -> cache = 1
+    *   i4: r13 = fadd(r2[kill], r12[kill])
+    *         - both killed -> cache = 0
+    *   i5: r14 = fadd(r3[live], r13[kill])
+    *         - r3 live-out (no later use in block) -> cache = 0 under K=3, 1 under inf
+    */
+   auto *b0 = agx_apple9_block_create(&p);
+   agx_apple9_block_begin(&p, b0);
+   auto add = [&](const agx_apple9_vir_instr &ins) {
+      auto *out = agx_apple9_vir_append_to_block(&p, b0, &ins);
+      EXPECT_NE(out, nullptr);
+      return out;
+   };
+
+   auto *i0 = add(a9_mk(AGX_APPLE9_VIR_FADD, a9_dst_gpr(10, 1), {a9_gpr(1), a9_gpr(2)}));
+   auto *i1 = add(a9_mk(AGX_APPLE9_VIR_FADD, a9_dst_gpr(11, 1), {a9_kill(a9_gpr(10)), a9_gpr(3)}));
+   auto *i2 = add(a9_mk(AGX_APPLE9_VIR_FADD, a9_dst_gpr(3, 1), {a9_gpr(3), a9_kill(a9_gpr(11))}));
+   auto *i3 = add(a9_mk(AGX_APPLE9_VIR_FADD, a9_dst_gpr(12, 1), {a9_kill(a9_gpr(1)), a9_gpr(3)}));
+   auto *i4 = add(a9_mk(AGX_APPLE9_VIR_FADD, a9_dst_gpr(13, 1), {a9_kill(a9_gpr(2)), a9_kill(a9_gpr(12))}));
+   auto *i5 = add(a9_mk(AGX_APPLE9_VIR_FADD, a9_dst_gpr(14, 1), {a9_gpr(3), a9_kill(a9_gpr(13))}));
+
+   apple9_ra_assign_rcache_with_dist(&p, 3u);
+   EXPECT_EQ(i0->srcs[0].cache, 1u); EXPECT_EQ(i0->srcs[0].kill, 0u);
+   EXPECT_EQ(i0->srcs[1].cache, 0u); EXPECT_EQ(i0->srcs[1].kill, 0u);
+   EXPECT_EQ(i1->srcs[0].cache, 0u); EXPECT_EQ(i1->srcs[0].kill, 1u);
+   EXPECT_EQ(i1->srcs[1].cache, 1u); EXPECT_EQ(i1->srcs[1].kill, 0u);
+   EXPECT_EQ(i2->srcs[0].cache, 0u); EXPECT_EQ(i2->srcs[0].kill, 0u);
+   EXPECT_EQ(i3->srcs[0].cache, 0u); EXPECT_EQ(i3->srcs[0].kill, 1u);
+   EXPECT_EQ(i3->srcs[1].cache, 1u); EXPECT_EQ(i3->srcs[1].kill, 0u);
+   EXPECT_EQ(i4->srcs[0].cache, 0u); EXPECT_EQ(i4->srcs[0].kill, 1u);
+   EXPECT_EQ(i5->srcs[0].cache, 0u); EXPECT_EQ(i5->srcs[0].kill, 0u);
+
+   /* K = 0 disables all .cache bits while preserving .kill. */
+   apple9_ra_assign_rcache_with_dist(&p, 0u);
+   EXPECT_EQ(i0->srcs[0].cache, 0u); EXPECT_EQ(i0->srcs[0].kill, 0u);
+   EXPECT_EQ(i1->srcs[1].cache, 0u); EXPECT_EQ(i1->srcs[1].kill, 0u);
+   EXPECT_EQ(i3->srcs[1].cache, 0u); EXPECT_EQ(i3->srcs[1].kill, 0u);
+
+   /* K = UINT32_MAX (inf) sets .cache = !kill on every GPR operand. */
+   apple9_ra_assign_rcache_with_dist(&p, UINT32_MAX);
+   EXPECT_EQ(i0->srcs[0].cache, 1u);
+   EXPECT_EQ(i0->srcs[1].cache, 1u);
+   EXPECT_EQ(i1->srcs[0].cache, 0u);
+   EXPECT_EQ(i5->srcs[0].cache, 1u);
+   EXPECT_GT(verify_pack_all(&p), 0u);
+}
