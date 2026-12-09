@@ -82,8 +82,9 @@ struct agx_bo *__wrap_agx_bo_create(struct agx_device *, size_t, unsigned,
 void __wrap_agx_bo_unreference(struct agx_device *, struct agx_bo *);
 int __wrap_drmSyncobjQuery(int, uint32_t *, uint64_t *, uint32_t);
 
-static unsigned live_bos, alloc_seq;
-static struct agx_bo *last_alloc_bo;
+static unsigned live_bos, live_main_bos, live_ctx_bos;
+static unsigned main_alloc_seq, ctx_alloc_seq;
+static struct agx_bo *last_alloc_main_bo, *last_alloc_ctx_bo;
 static uint64_t mock_completed_timeline;
 
 int
@@ -102,7 +103,6 @@ __wrap_agx_bo_create(struct agx_device *dev, size_t size, unsigned alignment,
                      enum agx_bo_flags flags, const char *label)
 {
    (void)alignment;
-   (void)flags;
    (void)label;
    struct agx_bo *bo = calloc(1, sizeof(*bo));
    CHECK(bo);
@@ -111,10 +111,19 @@ __wrap_agx_bo_create(struct agx_device *dev, size_t size, unsigned alignment,
    CHECK(bo->va && bo->_map);
    bo->dev = dev;
    bo->size = size;
+   bo->flags = flags;
    bo->refcnt = 1;
-   bo->va->addr = 0x200000000ull + (++alloc_seq) * 0x100000ull;
+   if (flags & AGX_BO_CONTEXT) {
+      bo->va->addr = AGX_APPLE9_RENDER_CONTEXT_BASE + 0x10000000ull +
+                     (++ctx_alloc_seq) * 0x100000ull;
+      live_ctx_bos++;
+      last_alloc_ctx_bo = bo;
+   } else {
+      bo->va->addr = 0x200000000ull + (++main_alloc_seq) * 0x100000ull;
+      live_main_bos++;
+      last_alloc_main_bo = bo;
+   }
    live_bos++;
-   last_alloc_bo = bo;
    return bo;
 }
 
@@ -125,8 +134,15 @@ __wrap_agx_bo_unreference(struct agx_device *dev, struct agx_bo *bo)
    if (!bo)
       return;
    CHECK(bo->refcnt == 1);
-   if (last_alloc_bo == bo)
-      last_alloc_bo = NULL;
+   if (bo->flags & AGX_BO_CONTEXT) {
+      if (last_alloc_ctx_bo == bo)
+         last_alloc_ctx_bo = NULL;
+      live_ctx_bos--;
+   } else {
+      if (last_alloc_main_bo == bo)
+         last_alloc_main_bo = NULL;
+      live_main_bos--;
+   }
    free(bo->_map);
    free(bo->va);
    free(bo);
@@ -953,8 +969,10 @@ test_minor3a_cdm_merge_updates_chunk(void)
    cs_a->chunk.cpu = buf_a;
    cs_a->chunk.gpu = cs_a->addr;
    cs_a->end = buf_a + 64;
+   /* Case 1: Inline intra-CB CDM merge when cs_b fits in cs_a's chunk:
+    * keeps !stream_linked so immutable inter-CB CDM merge with CB2 succeeds! */
    cs_a->end_flush = buf_a;
-   cs_a->current = agx_cdm_terminate(agx_cdm_barrier(buf_a, AGX_CHIP_G16G));
+   cs_a->current = agx_cdm_barrier(buf_a, AGX_CHIP_G16G);
 
    struct hk_cs cs_b = {0};
    cs_b.cmd = cb1;
@@ -966,27 +984,56 @@ test_minor3a_cdm_merge_updates_chunk(void)
    cs_b.chunk.gpu = cs_b.addr;
    cs_b.end = buf_b + 64;
    cs_b.end_flush = buf_b;
-   cs_b.current = agx_cdm_terminate(agx_cdm_barrier(buf_b, AGX_CHIP_G16G));
+   cs_b.current = agx_cdm_barrier(buf_b, AGX_CHIP_G16G);
    cs_b.stats.cmds = 1;
 
-   /* Intra-CB CDM merge moves tail to cs_b (lower address than cs_a). */
    hk_cs_merge_cdm(cs_a, &cs_b, e.dev);
-   CHECK(cs_a->chunk.cpu == cs_b.chunk.cpu);
-   CHECK(cs_a->chunk.gpu == cs_b.chunk.gpu);
-   CHECK(cs_a->current == cs_b.current);
+   CHECK(!cs_a->stream_linked);
+   cs_a->current = agx_cdm_terminate(cs_a->current);
 
-   /* Inter-CB CDM merge with CB2 MUST succeed! */
+   /* Inter-CB CDM merge with CB2 MUST succeed without mutating CB1 or CB2! */
    struct hk_cmd_buffer *cb2 = cmd_create(e.dev);
-   cmd_add_cdm(&e, cb2, HK_SYNC_COMPUTE);
+   struct hk_cs *cs2 = cmd_add_cdm(&e, cb2, HK_SYNC_COMPUTE);
    struct hk_cmd_buffer *cbs[] = {cb1, cb2};
    submit_cmds(&e, cbs, 2);
    CHECK(recorded_count == 1);
    CHECK(recorded[0].hdr.cmd_type == DRM_ASAHI_CMD_COMPUTE);
+   CHECK(((uint32_t *)cs_a->current - 2)[0] == (2u << 29));
+   CHECK(((uint32_t *)cs2->current - 2)[0] == (2u << 29));
 
-   /* Clear cs_a->start before cmd_destroy() since backing owns buf_b/buf_a. */
+   /* Case 2: Overflow fallback when cs_a has no tail space: hk_cs_merge_cdm
+    * links via agx_cdm_jump, updates chunk = cs_b.chunk (even at a lower
+    * address), sets stream_linked = true, and queue submit does not mutate
+    * the linked CB chunk. */
+   struct hk_cmd_buffer *cb3 = cmd_create(e.dev);
+   struct hk_cs *cs3 = cmd_add_cdm(&e, cb3, HK_SYNC_COMPUTE);
+   free(cs3->start);
+   cs3->start = buf_a;
+   cs3->chunk.cpu = buf_a;
+   cs3->chunk.gpu = cs3->addr;
+   cs3->end_flush = buf_a;
+   cs3->current = agx_cdm_barrier(buf_a, AGX_CHIP_G16G);
+   cs3->end = cs3->current; /* force link path */
+   cs_b.cmd = cb3;
+   cs_b.end_flush = buf_b;
+   cs_b.current = agx_cdm_terminate(agx_cdm_barrier(buf_b, AGX_CHIP_G16G));
+   hk_cs_merge_cdm(cs3, &cs_b, e.dev);
+   CHECK(cs3->stream_linked);
+   CHECK(cs3->chunk.cpu == cs_b.chunk.cpu);
+   CHECK(cs3->chunk.gpu == cs_b.chunk.gpu);
+   CHECK(cs3->current == cs_b.current);
+
+   struct hk_cmd_buffer *cbs2[] = {cb3, cb2};
+   submit_cmds(&e, cbs2, 2);
+   CHECK(recorded_count == 2);
+   CHECK(((uint32_t *)cs3->current - 2)[0] == (2u << 29));
+
+   /* Clear start pointers before cmd_destroy() since backing owns buf_b/buf_a. */
    cs_a->start = NULL;
+   cs3->start = NULL;
    cmd_destroy(cb1);
    cmd_destroy(cb2);
+   cmd_destroy(cb3);
    free(backing);
    env_fini(&e);
 }
@@ -1314,43 +1361,59 @@ test_q3_ppp_table_relocation_and_resubmit(void)
       CHECK(cs2->inter_patched_ppp);
       CHECK(cs3->inter_patched_ppp);
       CHECK(cs4->inter_patched_ppp);
-      CHECK(cs1->inter_patched_jump);
-      CHECK(cs2->inter_patched_jump);
-      CHECK(cs3->inter_patched_jump);
-      CHECK(!cs4->inter_patched_jump);
+      /* All 4 CB VDM streams MUST remain completely immutable (untouched
+       * STREAM_TERMINATE); merged prefix runs from queue context scratch BO
+       * and jumps to cs4->addr. */
+      CHECK(((uint32_t *)cs1->current - 8)[0] == (6u << 29));
+      CHECK(((uint32_t *)cs2->current - 8)[0] == (6u << 29));
+      CHECK(((uint32_t *)cs3->current - 8)[0] == (6u << 29));
+      CHECK(((uint32_t *)cs4->current - 8)[0] == (6u << 29));
+      CHECK(last_alloc_ctx_bo != NULL);
+      uint64_t vdm_base = recorded[0].render.vdm_ctrl_stream_base;
+      CHECK(vdm_base >= last_alloc_ctx_bo->va->addr &&
+            vdm_base + AGX_VDM_STREAM_LINK_LENGTH <=
+               last_alloc_ctx_bo->va->addr + last_alloc_ctx_bo->size);
+      uint32_t expected_jmp[2];
+      agx_vdm_jump(expected_jmp, cs4->addr - AGX_APPLE9_RENDER_CONTEXT_BASE);
+      const uint32_t *vdm_mem =
+         (const uint32_t *)((const uint8_t *)last_alloc_ctx_bo->_map +
+                            (vdm_base - last_alloc_ctx_bo->va->addr));
+      CHECK(vdm_mem[0] == expected_jmp[0] && vdm_mem[1] == expected_jmp[1]);
 
       /* Verify concatenated GPU scratch tables contain exact 4 scissors and 3
        * depth-bias entries (CB4 subarray hit did not grow either table). */
-      CHECK(last_alloc_bo != NULL);
+      CHECK(last_alloc_main_bo != NULL);
       uint64_t sc_base = recorded[0].render.isp_scissor_base;
       uint64_t db_base = recorded[0].render.isp_dbias_base;
-      CHECK(sc_base >= last_alloc_bo->va->addr &&
+      CHECK(sc_base >= last_alloc_main_bo->va->addr &&
             sc_base + 4 * AGX_SCISSOR_LENGTH <=
-               last_alloc_bo->va->addr + last_alloc_bo->size);
-      CHECK(db_base >= last_alloc_bo->va->addr &&
+               last_alloc_main_bo->va->addr + last_alloc_main_bo->size);
+      CHECK(db_base >= last_alloc_main_bo->va->addr &&
             db_base + 3 * AGX_DEPTH_BIAS_LENGTH <=
-               last_alloc_bo->va->addr + last_alloc_bo->size);
+               last_alloc_main_bo->va->addr + last_alloc_main_bo->size);
       const uint8_t *sc_mem =
-         (const uint8_t *)last_alloc_bo->_map + (sc_base - last_alloc_bo->va->addr);
+         (const uint8_t *)last_alloc_main_bo->_map +
+         (sc_base - last_alloc_main_bo->va->addr);
       const uint8_t *db_mem =
-         (const uint8_t *)last_alloc_bo->_map + (db_base - last_alloc_bo->va->addr);
+         (const uint8_t *)last_alloc_main_bo->_map +
+         (db_base - last_alloc_main_bo->va->addr);
       CHECK(memcmp(sc_mem, sc, 4 * sizeof(sc[0])) == 0);
       CHECK(memcmp(db_mem, db, 3 * sizeof(db[0])) == 0);
 
       /* Resubmit CB3 standalone: MUST restore original PPP index words and
-       * STREAM_TERMINATE, and submit using CB3's original uploaded bases! */
+       * submit using CB3's original VDM and uploaded table bases! */
       submit_cmds(&e, &cb3, 1);
       CHECK(recorded_count == 1);
       CHECK(!cs3->inter_patched_ppp);
-      CHECK(!cs3->inter_patched_jump);
       CHECK(ppp_w[2] == (0u | (0u << 16)));
       CHECK(ppp_w[3] == (1u | (1u << 16)));
       CHECK(((uint32_t *)cs3->current - 8)[0] == (6u << 29));
+      CHECK(recorded[0].render.vdm_ctrl_stream_base == cs3->addr);
       CHECK(recorded[0].render.isp_scissor_base == cs3->uploaded_scissor);
       CHECK(recorded[0].render.isp_dbias_base == cs3->uploaded_zbias);
 
-      /* Resubmit CB1..CB4 again: submit_count > 0 so all restore cleanly and
-       * submit as 4 separate standalone VDMs with original PPP words! */
+      /* Resubmit CB1..CB4 again: submit_count > 0 blocks non-prefix PPP
+       * relocation so all 4 restore cleanly and submit as 4 standalone VDMs! */
       submit_cmds(&e, cbs, 4);
       CHECK(recorded_count == 4);
       CHECK(ppp_w[0] == (0u | (0u << 16)));
@@ -1358,8 +1421,6 @@ test_q3_ppp_table_relocation_and_resubmit(void)
       CHECK(ppp_w[2] == (0u | (0u << 16)));
       CHECK(ppp_w[3] == (1u | (1u << 16)));
       CHECK(ppp_w[4] == (0u | (0u << 16)));
-      CHECK(!cs1->inter_patched_jump && !cs2->inter_patched_jump &&
-            !cs3->inter_patched_jump && !cs4->inter_patched_jump);
       CHECK(!cs1->inter_patched_ppp && !cs2->inter_patched_ppp &&
             !cs3->inter_patched_ppp && !cs4->inter_patched_ppp);
 
@@ -1392,6 +1453,95 @@ test_q3_ppp_table_relocation_and_resubmit(void)
       CHECK(!cs2->inter_patched_ppp);
       cmd_destroy(cb1);
       cmd_destroy(cb2);
+      env_fini(&e);
+   }
+
+   /* Part 2b: Simultaneous-use and repeated-submit CBs with prefix-compatible
+    * tables (VDM) or compute streams (CDM) MUST merge cleanly via immutable
+    * queue scratch BOs without mutating any CB BO! */
+   {
+      struct test_env e;
+      env_init(&e);
+      struct hk_cmd_buffer *cb1 = cmd_create(e.dev);
+      cb1->simultaneous_use = true;
+      struct hk_cs *cs1 = cmd_add_vdm(&e, cb1, &shadow, HK_SYNC_GRAPHICS,
+                                      &sc[0], NULL, U_TRISTATE_UNSET);
+      /* Put non-empty VDM prefix words before STREAM_TERMINATE in cs1 so we
+       * verify exact payload copy + trailing jump in context scratch BO. */
+      uint32_t *cs1_buf = cs1->start;
+      cs1_buf[0] = 0x11223344u;
+      cs1_buf[1] = 0x55667788u;
+      cs1_buf[2] = 0x99aabbcdu;
+      cs1_buf[3] = 0xdeadbeefu;
+      cs1->current = agx_vdm_terminate(cs1_buf + 4);
+      struct hk_cmd_buffer *cb2 = cmd_create(e.dev);
+      cb2->simultaneous_use = true;
+      struct hk_cs *cs2 = cmd_add_vdm(&e, cb2, &shadow, HK_SYNC_GRAPHICS,
+                                      &sc[0], NULL, U_TRISTATE_UNSET);
+
+      struct hk_cmd_buffer *vdms[] = {cb1, cb2};
+      for (unsigned rep = 0; rep < 2; ++rep) {
+         submit_cmds(&e, vdms, 2);
+         CHECK(recorded_count == 1);
+         CHECK(recorded[0].hdr.cmd_type == DRM_ASAHI_CMD_RENDER);
+         CHECK(recorded[0].render.vdm_ctrl_stream_base != cs1->addr);
+         CHECK(((uint32_t *)cs1->current - 8)[0] == (6u << 29));
+         CHECK(((uint32_t *)cs2->current - 8)[0] == (6u << 29));
+         CHECK(!cs1->inter_patched_ppp && !cs2->inter_patched_ppp);
+         CHECK(last_alloc_ctx_bo != NULL);
+         uint64_t vdm_base = recorded[0].render.vdm_ctrl_stream_base;
+         CHECK(vdm_base >= last_alloc_ctx_bo->va->addr &&
+               vdm_base + 24 <=
+                  last_alloc_ctx_bo->va->addr + last_alloc_ctx_bo->size);
+         const uint32_t *vdm_mem =
+            (const uint32_t *)((const uint8_t *)last_alloc_ctx_bo->_map +
+                               (vdm_base - last_alloc_ctx_bo->va->addr));
+         CHECK(vdm_mem[0] == 0x11223344u && vdm_mem[1] == 0x55667788u &&
+               vdm_mem[2] == 0x99aabbcdu && vdm_mem[3] == 0xdeadbeefu);
+         uint32_t exp_vdm_jmp[2];
+         agx_vdm_jump(exp_vdm_jmp, cs2->addr - AGX_APPLE9_RENDER_CONTEXT_BASE);
+         CHECK(vdm_mem[4] == exp_vdm_jmp[0] && vdm_mem[5] == exp_vdm_jmp[1]);
+      }
+
+      struct hk_cmd_buffer *cb3 = cmd_create(e.dev);
+      cb3->simultaneous_use = true;
+      struct hk_cs *cs3 = cmd_add_cdm(&e, cb3, HK_SYNC_COMPUTE);
+      const uint32_t orig_flush3 = *cs3->end_flush;
+      struct hk_cmd_buffer *cb4 = cmd_create(e.dev);
+      cb4->simultaneous_use = true;
+      struct hk_cs *cs4 = cmd_add_cdm(&e, cb4, HK_SYNC_COMPUTE);
+      const uint32_t orig_flush4 = *cs4->end_flush;
+
+      struct hk_cmd_buffer *cdms[] = {cb3, cb4};
+      for (unsigned rep = 0; rep < 2; ++rep) {
+         submit_cmds(&e, cdms, 2);
+         CHECK(recorded_count == 1);
+         CHECK(recorded[0].hdr.cmd_type == DRM_ASAHI_CMD_COMPUTE);
+         CHECK(recorded[0].compute.cdm_ctrl_stream_base != cs3->addr);
+         /* Both CB CDM BOs remain 100% immutable (original barrier & term). */
+         CHECK(*cs3->end_flush == orig_flush3);
+         CHECK(*cs4->end_flush == orig_flush4);
+         CHECK(((uint32_t *)cs3->current - 2)[0] == (2u << 29));
+         CHECK(((uint32_t *)cs4->current - 2)[0] == (2u << 29));
+         /* Scratch CDM buffer has narrowed barrier + jump to cs4->addr. */
+         CHECK(last_alloc_main_bo != NULL);
+         uint64_t cdm_base = recorded[0].compute.cdm_ctrl_stream_base;
+         CHECK(cdm_base >= last_alloc_main_bo->va->addr &&
+               cdm_base + 12 <=
+                  last_alloc_main_bo->va->addr + last_alloc_main_bo->size);
+         const uint32_t *cdm_mem =
+            (const uint32_t *)((const uint8_t *)last_alloc_main_bo->_map +
+                               (cdm_base - last_alloc_main_bo->va->addr));
+         CHECK(cdm_mem[0] == 0x60000160u);
+         uint32_t exp_cdm_jmp[2];
+         agx_cdm_jump(exp_cdm_jmp, cs4->addr);
+         CHECK(cdm_mem[1] == exp_cdm_jmp[0] && cdm_mem[2] == exp_cdm_jmp[1]);
+      }
+
+      cmd_destroy(cb1);
+      cmd_destroy(cb2);
+      cmd_destroy(cb3);
+      cmd_destroy(cb4);
       env_fini(&e);
    }
 
@@ -1458,9 +1608,9 @@ test_q3_ppp_table_relocation_and_resubmit(void)
       struct hk_cmd_buffer *cbs1[] = {cb1, cb2};
       submit_cmds(&e, cbs1, 2);
       CHECK(recorded_count == 1);
-      CHECK(live_bos == 1);
-      CHECK(last_alloc_bo != NULL && last_alloc_bo->size > 64 * 1024);
-      const unsigned alloc_after_big1 = alloc_seq;
+      CHECK(live_main_bos == 1);
+      CHECK(last_alloc_main_bo != NULL && last_alloc_main_bo->size > 64 * 1024);
+      const unsigned alloc_after_big1 = main_alloc_seq;
 
       /* Complete Submit 1, then run another oversized upload: MUST reuse the
        * idle oversized BO without allocating a second one. */
@@ -1483,8 +1633,8 @@ test_q3_ppp_table_relocation_and_resubmit(void)
       struct hk_cmd_buffer *cbs2[] = {cb3, cb4};
       submit_cmds(&e, cbs2, 2);
       CHECK(recorded_count == 1);
-      CHECK(live_bos == 1);
-      CHECK(alloc_seq == alloc_after_big1);
+      CHECK(live_main_bos == 1);
+      CHECK(main_alloc_seq == alloc_after_big1);
 
       /* Complete Submit 2, then run a small (<= 64 KiB) upload: MUST retire
        * the oversized BO and allocate a standard 64 KiB BO instead! */
@@ -1502,8 +1652,8 @@ test_q3_ppp_table_relocation_and_resubmit(void)
       struct hk_cmd_buffer *cbs3[] = {cb5, cb6};
       submit_cmds(&e, cbs3, 2);
       CHECK(recorded_count == 1);
-      CHECK(live_bos == 1);
-      CHECK(last_alloc_bo != NULL && last_alloc_bo->size == 64 * 1024);
+      CHECK(live_main_bos == 1);
+      CHECK(last_alloc_main_bo != NULL && last_alloc_main_bo->size == 64 * 1024);
 
       /* Also verify when an idle oversized BO precedes an idle 64 KiB BO in
        * scratch_bos: start a fresh env, allocate oversized while in-flight,
@@ -1543,7 +1693,7 @@ test_q3_ppp_table_relocation_and_resubmit(void)
       struct hk_cmd_buffer *cbs1[] = {cb1, cb2};
       submit_cmds(&e, cbs1, 2);
       CHECK(recorded_count == 1);
-      CHECK(live_bos == 1);
+      CHECK(live_main_bos == 1);
 
       /* Submit 2 (while Submit 1 still in-flight): small table allocates a
        * standard 64 KiB BO AFTER the oversized BO -> [80 KiB, 64 KiB]. */
@@ -1558,8 +1708,8 @@ test_q3_ppp_table_relocation_and_resubmit(void)
       struct hk_cmd_buffer *cbs2[] = {cb3, cb4};
       submit_cmds(&e, cbs2, 2);
       CHECK(recorded_count == 1);
-      CHECK(live_bos == 2);
-      const unsigned alloc_before_reclaim = alloc_seq;
+      CHECK(live_main_bos == 2);
+      const unsigned alloc_before_reclaim = main_alloc_seq;
 
       /* Complete both, then submit an exact 64 KiB table (4096 * 16 B) that
        * overflows scratch_cur's remaining tail and forces reclaim. */
@@ -1579,8 +1729,8 @@ test_q3_ppp_table_relocation_and_resubmit(void)
       struct hk_cmd_buffer *cbs3[] = {cb5, cb6};
       submit_cmds(&e, cbs3, 2);
       CHECK(recorded_count == 1);
-      CHECK(live_bos == 1);
-      CHECK(alloc_seq == alloc_before_reclaim);
+      CHECK(live_main_bos == 1);
+      CHECK(main_alloc_seq == alloc_before_reclaim);
 
       cmd_destroy(cb1);
       cmd_destroy(cb2);

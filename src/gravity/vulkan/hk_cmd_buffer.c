@@ -506,6 +506,81 @@ hk_cmd_upgrade_narrow_cdm_barriers(struct hk_cmd_buffer *cmd,
    __atomic_store_n(&cmd->cdm_narrow_upgraded, target_level, __ATOMIC_RELEASE);
 }
 
+void
+hk_cs_merge_cdm(struct hk_cs *a, const struct hk_cs *b,
+                const struct hk_device *dev)
+{
+   assert(a->type == HK_CS_CDM && b->type == HK_CS_CDM);
+   assert(a->cmd == b->cmd);
+   assert(!a->timestamp.end.handle);
+
+   /* On G16 the compute-only barrier orders every same-VA shader-to-shader
+    * dependency and makes its writes visible, so a junction followed by
+    * compute in the same firmware command needs no drain. Consumers outside
+    * it run in later commands, behind the merged stream's own final flush, so
+    * b must end in one: a stream with nothing to flush (e.g. holding only a
+    * compute timestamp) would leave the narrowed junction as the last flush,
+    * and without the drain the end timestamp never lands. The CDM fetches
+    * indirect grids itself, and cross-VA aliases of the same physical memory
+    * need the bit-4 cache drain on G16G fixed-mapping aliases (or full flush
+    * for sparse page rebinds / RO shadow / other chips) because Apple9's
+    * shader cache is virtually tagged.
+    */
+   if (a->end_flush && b->end_flush &&
+       (uint8_t *)a->end_flush + AGX_CDM_BARRIER_LENGTH ==
+          (uint8_t *)a->current &&
+       !b->head_indirect && dev->dev.chip == AGX_CHIP_G16G) {
+      if (hk_device_has_va_alias(dev)) {
+         const uint32_t word = hk_apple9_va_alias_barrier_word(dev);
+         *a->end_flush = word;
+         if (word == 0x60000170u)
+            hk_cmd_record_narrow_cdm_barrier(a->cmd, a->end_flush);
+      } else {
+         *a->end_flush = 0x60000160;
+         hk_cmd_record_narrow_cdm_barrier(a->cmd, a->end_flush);
+      }
+   }
+
+   /* Prefer inline copy when b is single-chunk and fits in a's remaining tail:
+    * avoids a GPU stream-link jump and keeps !a->stream_linked so the merged
+    * CDM can still inter-CB merge cleanly without mutating CB BOs. */
+   const uint8_t *b_start = b->start;
+   const uint8_t *b_cur = b->current;
+   const size_t b_len = (size_t)(b_cur - b_start);
+   if (!b->stream_linked &&
+       (size_t)((uint8_t *)a->end - (uint8_t *)a->current) >= b_len) {
+      uint8_t *dst = a->current;
+      memcpy(dst, b_start, b_len);
+      util_dynarray_foreach(&a->cmd->cdm_narrow_barriers, uint32_t *, p) {
+         if ((uint8_t *)*p >= b_start && (uint8_t *)*p < b_cur)
+            *p = (uint32_t *)(dst + ((uint8_t *)*p - b_start));
+      }
+      if (b->end_flush && (uint8_t *)b->end_flush >= b_start &&
+          (uint8_t *)b->end_flush < b_cur)
+         a->end_flush =
+            (uint32_t *)(dst + ((uint8_t *)b->end_flush - b_start));
+      else
+         a->end_flush = b->end_flush;
+      a->current = dst + b_len;
+      if (!a->stream_linked)
+         a->root_size = (uint8_t *)a->current - (uint8_t *)a->start;
+   } else {
+      agx_cdm_jump(a->current, b->addr);
+      a->chunk = b->chunk;
+      a->current = b->current;
+      a->end = b->end;
+      a->stream_linked = true;
+      a->end_flush = b->end_flush;
+   }
+
+   a->timestamp = b->timestamp;
+
+   a->stats.calls += b->stats.calls;
+   a->stats.cmds += b->stats.cmds;
+   a->stats.flushes += b->stats.flushes;
+   a->stats.merged++;
+}
+
 /*
  * Merge adjacent compute control streams. Except for reading timestamps, there
  * is no reason to submit two CDM streams back-to-back in the same command

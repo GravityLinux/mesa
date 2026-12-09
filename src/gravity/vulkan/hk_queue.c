@@ -1363,6 +1363,12 @@ hk_ioctl_barrier(uint32_t index, uint32_t submitted)
 #define HK_QUEUE_SCRATCH_BO_SIZE (64 * 1024)
 #define HK_QUEUE_SCRATCH_MAX_IDLE_BOS 4
 
+enum hk_queue_scratch_pool {
+   HK_QUEUE_SCRATCH_MAIN = 0,
+   HK_QUEUE_SCRATCH_CONTEXT = 1,
+   HK_QUEUE_SCRATCH_POOLS = 2,
+};
+
 struct hk_queue_scratch_bo {
    struct list_head node;
    struct agx_bo *bo;
@@ -1375,31 +1381,35 @@ struct hk_queue_scratch_bo {
 void
 hk_queue_scratch_finish(struct hk_device *dev, struct hk_queue *queue)
 {
-   if (!queue->scratch_bos.next)
-      return;
-   list_for_each_entry_safe(struct hk_queue_scratch_bo, sbo,
-                            &queue->scratch_bos, node) {
-      list_del(&sbo->node);
-      agx_bo_unreference(&dev->dev, sbo->bo);
-      free(sbo);
+   for (unsigned p = 0; p < HK_QUEUE_SCRATCH_POOLS; ++p) {
+      if (!queue->scratch_bos[p].next)
+         continue;
+      list_for_each_entry_safe(struct hk_queue_scratch_bo, sbo,
+                               &queue->scratch_bos[p], node) {
+         list_del(&sbo->node);
+         agx_bo_unreference(&dev->dev, sbo->bo);
+         free(sbo);
+      }
+      queue->scratch_cur[p] = NULL;
    }
-   queue->scratch_cur = NULL;
 }
 
 static uint64_t
 hk_queue_scratch_upload(struct hk_device *dev, struct hk_queue *queue,
+                        enum hk_queue_scratch_pool pool,
                         const void *data, size_t size, size_t align,
-                        uint64_t submit_timeline)
+                        size_t tail_pad, uint64_t submit_timeline)
 {
    assert(size > 0 && util_is_power_of_two_nonzero(align));
-   if (!queue->scratch_bos.next)
-      list_inithead(&queue->scratch_bos);
+   if (!queue->scratch_bos[pool].next)
+      list_inithead(&queue->scratch_bos[pool]);
 
-   const bool need_oversized = size > HK_QUEUE_SCRATCH_BO_SIZE;
-   struct hk_queue_scratch_bo *cur = queue->scratch_cur;
+   const size_t min_size = size + tail_pad;
+   const bool need_oversized = min_size > HK_QUEUE_SCRATCH_BO_SIZE;
+   struct hk_queue_scratch_bo *cur = queue->scratch_cur[pool];
    if (cur) {
       size_t off = ALIGN_POT(cur->offset, align);
-      if (off + size <= cur->size) {
+      if (off + min_size <= cur->size) {
          memcpy((uint8_t *)cur->map + off, data, size);
          cur->offset = off + size;
          cur->retire_timeline = MAX2(cur->retire_timeline, submit_timeline);
@@ -1409,7 +1419,7 @@ hk_queue_scratch_upload(struct hk_device *dev, struct hk_queue *queue,
 
    /* Reclaim a completed scratch BO when available; prune excess idle BOs.
     * Prefer standard 64 KiB BOs for normal uploads and only reuse an oversized
-    * scratch BO when size > HK_QUEUE_SCRATCH_BO_SIZE so peak oversized BOs
+    * scratch BO when min_size > HK_QUEUE_SCRATCH_BO_SIZE so peak oversized BOs
     * retire cleanly once idle.
     */
    struct hk_queue_scratch_bo *reused = NULL;
@@ -1419,11 +1429,11 @@ hk_queue_scratch_upload(struct hk_device *dev, struct hk_queue *queue,
        completed > 0) {
       unsigned idle_kept = 0;
       list_for_each_entry_safe(struct hk_queue_scratch_bo, sbo,
-                               &queue->scratch_bos, node) {
+                               &queue->scratch_bos[pool], node) {
          if (sbo->retire_timeline > completed)
             continue;
          const bool is_std = sbo->size == HK_QUEUE_SCRATCH_BO_SIZE;
-         if (!reused && sbo->size >= size && (need_oversized || is_std)) {
+         if (!reused && sbo->size >= min_size && (need_oversized || is_std)) {
             reused = sbo;
             continue;
          }
@@ -1431,8 +1441,8 @@ hk_queue_scratch_upload(struct hk_device *dev, struct hk_queue *queue,
             idle_kept++;
             continue;
          }
-         if (queue->scratch_cur == sbo)
-            queue->scratch_cur = NULL;
+         if (queue->scratch_cur[pool] == sbo)
+            queue->scratch_cur[pool] = NULL;
          list_del(&sbo->node);
          agx_bo_unreference(&dev->dev, sbo->bo);
          free(sbo);
@@ -1444,9 +1454,14 @@ hk_queue_scratch_upload(struct hk_device *dev, struct hk_queue *queue,
       cur = reused;
    } else {
       size_t alloc_size =
-         align64(MAX2(size, (size_t)HK_QUEUE_SCRATCH_BO_SIZE), AIL_PAGESIZE);
+         align64(MAX2(min_size, (size_t)HK_QUEUE_SCRATCH_BO_SIZE), AIL_PAGESIZE);
+      enum agx_bo_flags bo_flags =
+         pool == HK_QUEUE_SCRATCH_CONTEXT ? AGX_BO_CONTEXT : 0;
+      const char *label = pool == HK_QUEUE_SCRATCH_CONTEXT
+                             ? "Queue VDM merge scratch"
+                             : "Queue merge scratch";
       struct agx_bo *bo =
-         agx_bo_create(&dev->dev, alloc_size, 0, 0, "Queue merge scratch");
+         agx_bo_create(&dev->dev, alloc_size, 0, bo_flags, label);
       if (!bo)
          return 0;
       void *map = agx_bo_map(bo);
@@ -1462,11 +1477,11 @@ hk_queue_scratch_upload(struct hk_device *dev, struct hk_queue *queue,
       sbo->bo = bo;
       sbo->map = map;
       sbo->size = alloc_size;
-      list_addtail(&sbo->node, &queue->scratch_bos);
+      list_addtail(&sbo->node, &queue->scratch_bos[pool]);
       cur = sbo;
    }
    if (cur->size == HK_QUEUE_SCRATCH_BO_SIZE)
-      queue->scratch_cur = cur;
+      queue->scratch_cur[pool] = cur;
 
    memcpy(cur->map, data, size);
    cur->offset = size;
@@ -1495,6 +1510,8 @@ struct hk_inter_vdm_merge_state {
    const struct hk_cs *dbias_cs;
    struct util_dynarray scissor_buf;
    struct util_dynarray dbias_buf;
+   struct util_dynarray vdm_buf;
+   bool vdm_merged;
    bool scissor_concat;
    bool scissor_dirty;
    bool dbias_concat;
@@ -1518,6 +1535,7 @@ hk_inter_vdm_merge_init(struct hk_inter_vdm_merge_state *m)
    memset(m, 0, sizeof(*m));
    m->scissor_buf = UTIL_DYNARRAY_INIT;
    m->dbias_buf = UTIL_DYNARRAY_INIT;
+   m->vdm_buf = UTIL_DYNARRAY_INIT;
    m->waited_vdm = HK_SYNC_NONE;
    m->dbias_is_int = U_TRISTATE_UNSET;
 }
@@ -1529,12 +1547,14 @@ hk_inter_vdm_merge_reset(struct hk_inter_vdm_merge_state *m)
    m->tail_cs = NULL;
    m->scissor_cs = NULL;
    m->dbias_cs = NULL;
+   m->vdm_merged = false;
    m->scissor_concat = false;
    m->scissor_dirty = false;
    m->dbias_concat = false;
    m->dbias_dirty = false;
    util_dynarray_clear(&m->scissor_buf);
    util_dynarray_clear(&m->dbias_buf);
+   util_dynarray_clear(&m->vdm_buf);
    m->hdr_off = 0;
    m->render_off = 0;
    m->prims = 0;
@@ -1553,6 +1573,38 @@ hk_inter_vdm_merge_fini(struct hk_inter_vdm_merge_state *m)
 {
    util_dynarray_fini(&m->scissor_buf);
    util_dynarray_fini(&m->dbias_buf);
+   util_dynarray_fini(&m->vdm_buf);
+}
+
+struct hk_inter_cdm_merge_state {
+   struct hk_cs *head_cs;
+   struct hk_cs *tail_cs;
+   size_t cdm_off;
+   struct util_dynarray cdm_buf;
+   bool merged;
+};
+
+static void
+hk_inter_cdm_merge_init(struct hk_inter_cdm_merge_state *m)
+{
+   memset(m, 0, sizeof(*m));
+   m->cdm_buf = UTIL_DYNARRAY_INIT;
+}
+
+static void
+hk_inter_cdm_merge_reset(struct hk_inter_cdm_merge_state *m)
+{
+   m->head_cs = NULL;
+   m->tail_cs = NULL;
+   m->cdm_off = 0;
+   m->merged = false;
+   util_dynarray_clear(&m->cdm_buf);
+}
+
+static void
+hk_inter_cdm_merge_fini(struct hk_inter_cdm_merge_state *m)
+{
+   util_dynarray_fini(&m->cdm_buf);
 }
 
 static bool
@@ -1659,33 +1711,74 @@ hk_apply_table_reloc(const struct hk_cs **table_cs,
 }
 
 static VkResult
-hk_flush_inter_merge_tables(struct hk_device *dev, struct hk_queue *queue,
-                            struct util_dynarray *payload,
-                            struct hk_inter_vdm_merge_state *m,
-                            uint64_t submit_timeline)
+hk_flush_inter_merge_vdm(struct hk_device *dev, struct hk_queue *queue,
+                         struct util_dynarray *payload,
+                         struct hk_inter_vdm_merge_state *m,
+                         uint64_t submit_timeline)
 {
    if (!m->head_cs)
       return VK_SUCCESS;
    struct drm_asahi_cmd_render *prev_cmd =
       (struct drm_asahi_cmd_render *)((char *)payload->data + m->render_off);
+   if (m->vdm_merged) {
+      void *jump_slot =
+         util_dynarray_grow_bytes(&m->vdm_buf, 1, AGX_VDM_STREAM_LINK_LENGTH);
+      if (!jump_slot)
+         return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+      agx_vdm_jump(jump_slot,
+                   m->tail_cs->addr - AGX_APPLE9_RENDER_CONTEXT_BASE);
+      uint64_t gpu = hk_queue_scratch_upload(
+         dev, queue, HK_QUEUE_SCRATCH_CONTEXT, m->vdm_buf.data, m->vdm_buf.size,
+         256, HK_CS_PREFETCH_TAIL, submit_timeline);
+      if (!gpu)
+         return vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+      prev_cmd->vdm_ctrl_stream_base = gpu;
+      m->vdm_merged = false;
+   }
    if (m->scissor_dirty) {
-      uint64_t gpu = hk_queue_scratch_upload(dev, queue, m->scissor_buf.data,
-                                             m->scissor_buf.size, 64,
-                                             submit_timeline);
+      uint64_t gpu = hk_queue_scratch_upload(
+         dev, queue, HK_QUEUE_SCRATCH_MAIN, m->scissor_buf.data,
+         m->scissor_buf.size, 64, 0, submit_timeline);
       if (!gpu)
          return vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
       prev_cmd->isp_scissor_base = gpu;
       m->scissor_dirty = false;
    }
    if (m->dbias_dirty) {
-      uint64_t gpu = hk_queue_scratch_upload(dev, queue, m->dbias_buf.data,
-                                             m->dbias_buf.size, 64,
-                                             submit_timeline);
+      uint64_t gpu = hk_queue_scratch_upload(
+         dev, queue, HK_QUEUE_SCRATCH_MAIN, m->dbias_buf.data,
+         m->dbias_buf.size, 64, 0, submit_timeline);
       if (!gpu)
          return vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
       prev_cmd->isp_dbias_base = gpu;
       m->dbias_dirty = false;
    }
+   return VK_SUCCESS;
+}
+
+static VkResult
+hk_flush_inter_merge_cdm(struct hk_device *dev, struct hk_queue *queue,
+                         struct util_dynarray *payload,
+                         struct hk_inter_cdm_merge_state *m,
+                         uint64_t submit_timeline)
+{
+   if (!m->head_cs || !m->merged)
+      return VK_SUCCESS;
+   void *jump_slot =
+      util_dynarray_grow_bytes(&m->cdm_buf, 1, AGX_CDM_STREAM_LINK_LENGTH);
+   if (!jump_slot)
+      return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+   agx_cdm_jump(jump_slot, m->tail_cs->addr);
+   uint64_t gpu = hk_queue_scratch_upload(
+      dev, queue, HK_QUEUE_SCRATCH_MAIN, m->cdm_buf.data, m->cdm_buf.size, 256,
+      HK_CS_PREFETCH_TAIL, submit_timeline);
+   if (!gpu)
+      return vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+   struct drm_asahi_cmd_compute *prev_cdm =
+      (struct drm_asahi_cmd_compute *)((char *)payload->data + m->cdm_off);
+   prev_cdm->cdm_ctrl_stream_base = gpu;
+   prev_cdm->cdm_ctrl_stream_end = gpu + m->cdm_buf.size;
+   m->merged = false;
    return VK_SUCCESS;
 }
 
@@ -1703,8 +1796,9 @@ hk_can_inter_merge_vdm(struct hk_device *dev, const struct hk_queue_rw_state *rw
    struct hk_cs *tail_cs = m->tail_cs;
    if ((dev->dev.debug & AGX_DBG_NOMERGE) || !head_cs || !tail_cs)
       return false;
-   if (cmdbuf->simultaneous_use || cmdbuf->submit_count != 0 ||
-       tail_cs->cmd->simultaneous_use || tail_cs->cmd->submit_count != 0)
+   /* Prefix streams are copied into queue scratch BOs without mutating any CB
+    * BO; require tail_cs to be a single contiguous chunk. */
+   if (tail_cs->stream_linked)
       return false;
    if (wait_cdm != HK_SYNC_NONE)
       return false;
@@ -1814,7 +1908,11 @@ hk_can_inter_merge_vdm(struct hk_device *dev, const struct hk_queue_rw_state *rw
        m->dbias_is_int != cs->cr.dbias_is_int)
       return false;
 
+   /* Non-prefix PPP scissor/depth-bias relocation patches PPP records in place
+    * on the incoming CB, so gate relocation (not prefix-compatible merges!) on
+    * first-submit non-simultaneous CBs. */
    const bool can_relocate =
+      !cmdbuf->simultaneous_use && cmdbuf->submit_count == 0 &&
       !cs->ppp_patches_oom && cs->ppp_index_patches.size > 0;
    const void *cur_scissor_data =
       m->scissor_concat ? m->scissor_buf.data : m->scissor_cs->scissor.data;
@@ -1842,13 +1940,13 @@ hk_can_inter_merge_vdm(struct hk_device *dev, const struct hk_queue_rw_state *rw
 static bool
 hk_can_inter_merge_cdm(struct hk_device *dev, const struct hk_cs *head_cs,
                        struct hk_cs *tail_cs, struct hk_cs *cs,
-                       uint32_t wait_vdm, bool injected_vdm_wait,
-                       const struct hk_cmd_buffer *cmdbuf)
+                       uint32_t wait_vdm, bool injected_vdm_wait)
 {
    if ((dev->dev.debug & AGX_DBG_NOMERGE) || !head_cs || !tail_cs)
       return false;
-   if (cmdbuf->simultaneous_use || cmdbuf->submit_count != 0 ||
-       tail_cs->cmd->simultaneous_use || tail_cs->cmd->submit_count != 0)
+   /* Prefix CDM chunks are copied into queue scratch BOs (never mutating any
+    * CB BO), allowing simultaneous-use and resubmitted CBs to merge freely. */
+   if (tail_cs->stream_linked)
       return false;
    if (injected_vdm_wait || wait_vdm != HK_SYNC_NONE)
       return false;
@@ -2063,8 +2161,8 @@ queue_submit(struct hk_device *dev, struct hk_queue *queue,
    hk_queue_load_rw(queue, &rw);
    struct hk_inter_vdm_merge_state vmerge;
    hk_inter_vdm_merge_init(&vmerge);
-   struct hk_cs *cdm_head_cs = NULL, *cdm_tail_cs = NULL;
-   size_t merge_cdm_off = 0;
+   struct hk_inter_cdm_merge_state cmerge;
+   hk_inter_cdm_merge_init(&cmerge);
    uint16_t *reasons =
       agx_timeline_enabled() ? malloc(command_count * sizeof(*reasons)) : NULL;
    unsigned reason_count = 0;
@@ -2084,19 +2182,6 @@ queue_submit(struct hk_device *dev, struct hk_queue *queue,
          util_dynarray_num_elements(&cmdbuf->sync_remap, uint32_t);
 
       list_for_each_entry(struct hk_cs, cs, &cmdbuf->control_streams, node) {
-         if (cs->inter_patched_jump && !cmdbuf->simultaneous_use) {
-            if (cs->type == HK_CS_VDM) {
-               agx_vdm_terminate((uint32_t *)cs->current - 8);
-            } else {
-               uint32_t *term = (uint32_t *)cs->current - 2;
-               if (cs->end_flush &&
-                   (uint8_t *)cs->end_flush + AGX_CDM_BARRIER_LENGTH ==
-                      (uint8_t *)term)
-                  agx_cdm_barrier(cs->end_flush, dev->dev.chip);
-               agx_cdm_terminate(term);
-            }
-            cs->inter_patched_jump = false;
-         }
          if (cs->inter_patched_ppp && !cmdbuf->simultaneous_use) {
             util_dynarray_foreach(&cs->ppp_index_patches,
                                   struct hk_ppp_index_patch, p)
@@ -2104,8 +2189,12 @@ queue_submit(struct hk_device *dev, struct hk_queue *queue,
             cs->inter_patched_ppp = false;
          }
          if (slice_cmds == 0 || slice_cmds >= slice_limit) {
-            build_result = hk_flush_inter_merge_tables(
+            build_result = hk_flush_inter_merge_vdm(
                dev, queue, &payload, &vmerge, submit_timeline);
+            if (build_result != VK_SUCCESS)
+               goto fail_build;
+            build_result = hk_flush_inter_merge_cdm(
+               dev, queue, &payload, &cmerge, submit_timeline);
             if (build_result != VK_SUCCESS)
                goto fail_build;
             slice_vdm = nr_vdm;
@@ -2114,7 +2203,7 @@ queue_submit(struct hk_device *dev, struct hk_queue *queue,
             slice_waits_vdm = false;
             slice_waits_cdm = false;
             hk_inter_vdm_merge_reset(&vmerge);
-            cdm_head_cs = cdm_tail_cs = NULL;
+            hk_inter_cdm_merge_reset(&cmerge);
          }
          const struct hk_sync_dep *wait = &streams[cs->sync_id].wait;
          uint32_t wait_vdm = wait->engine[HK_SYNC_RENDER];
@@ -2154,27 +2243,36 @@ queue_submit(struct hk_device *dev, struct hk_queue *queue,
          }
 
          if (cs->type == HK_CS_CDM &&
-             hk_can_inter_merge_cdm(dev, cdm_head_cs, cdm_tail_cs, cs,
-                                    wait_vdm, injected_vdm_wait, cmdbuf)) {
-            uint32_t *tail_term = (uint32_t *)cdm_tail_cs->current - 2;
-            if ((uint8_t *)cdm_tail_cs->end_flush + AGX_CDM_BARRIER_LENGTH ==
-                   (uint8_t *)tail_term &&
-                !cs->head_indirect && dev->dev.chip == AGX_CHIP_G16G) {
-               *cdm_tail_cs->end_flush =
-                  hk_device_has_va_alias(dev)
-                     ? hk_apple9_va_alias_barrier_word(dev)
-                     : 0x60000160u;
+             hk_can_inter_merge_cdm(dev, cmerge.head_cs, cmerge.tail_cs, cs,
+                                    wait_vdm, injected_vdm_wait)) {
+            uint32_t *tail_term = (uint32_t *)cmerge.tail_cs->current - 2;
+            const size_t prefix_bytes =
+               (uint8_t *)tail_term - (uint8_t *)cmerge.tail_cs->start;
+            if (prefix_bytes) {
+               uint8_t *dst =
+                  util_dynarray_grow_bytes(&cmerge.cdm_buf, 1, prefix_bytes);
+               if (!dst) {
+                  build_result = vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+                  goto fail_build;
+               }
+               memcpy(dst, cmerge.tail_cs->start, prefix_bytes);
+               if (prefix_bytes >= AGX_CDM_BARRIER_LENGTH &&
+                   (uint8_t *)cmerge.tail_cs->end_flush +
+                         AGX_CDM_BARRIER_LENGTH ==
+                      (uint8_t *)tail_term &&
+                   !cs->head_indirect && dev->dev.chip == AGX_CHIP_G16G) {
+                  uint32_t barrier =
+                     hk_device_has_va_alias(dev)
+                        ? hk_apple9_va_alias_barrier_word(dev)
+                        : 0x60000160u;
+                  memcpy(dst + prefix_bytes - AGX_CDM_BARRIER_LENGTH, &barrier,
+                         sizeof(barrier));
+               }
             }
-            agx_cdm_jump(tail_term, cs->addr);
-            cdm_tail_cs->inter_patched_jump = true;
-            struct drm_asahi_cmd_compute *prev_cdm =
-               (struct drm_asahi_cmd_compute *)((char *)payload.data +
-                                                merge_cdm_off);
-            prev_cdm->cdm_ctrl_stream_end =
-               cdm_head_cs->addr + cdm_head_cs->root_size;
+            cmerge.merged = true;
             hk_rebase_merged_engine_sync(&sync, streams, nr_cmdbuf_streams,
                                          HK_SYNC_CDM, nr_cdm);
-            cdm_tail_cs = cs;
+            cmerge.tail_cs = cs;
             continue;
          }
 
@@ -2202,6 +2300,19 @@ queue_submit(struct hk_device *dev, struct hk_queue *queue,
                build_result = vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
                goto fail_build;
             }
+            uint32_t *tail_term = (uint32_t *)vmerge.tail_cs->current - 8;
+            const size_t prefix_bytes =
+               (uint8_t *)tail_term - (uint8_t *)vmerge.tail_cs->start;
+            if (prefix_bytes) {
+               void *dst =
+                  util_dynarray_grow_bytes(&vmerge.vdm_buf, 1, prefix_bytes);
+               if (!dst) {
+                  build_result = vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+                  goto fail_build;
+               }
+               memcpy(dst, vmerge.tail_cs->start, prefix_bytes);
+            }
+            vmerge.vdm_merged = true;
             if (plan.scissor_base || plan.dbias_base) {
                util_dynarray_foreach(&cs->ppp_index_patches,
                                      struct hk_ppp_index_patch, p) {
@@ -2212,9 +2323,6 @@ queue_submit(struct hk_device *dev, struct hk_queue *queue,
                }
                cs->inter_patched_ppp = true;
             }
-            uint32_t *tail_term = (uint32_t *)vmerge.tail_cs->current - 8;
-            agx_vdm_jump(tail_term, cs->addr - AGX_APPLE9_RENDER_CONTEXT_BASE);
-            vmerge.tail_cs->inter_patched_jump = true;
             if (plan.needed_vdm != HK_SYNC_NONE &&
                 (vmerge.waited_vdm == HK_SYNC_NONE ||
                  vmerge.waited_vdm < plan.needed_vdm)) {
@@ -2293,6 +2401,11 @@ queue_submit(struct hk_device *dev, struct hk_queue *queue,
             assert(cs->stats.cmds > 0 || cs->stats.flushes > 0 ||
                    cs->timestamp.end.handle);
 
+            build_result = hk_flush_inter_merge_cdm(
+               dev, queue, &payload, &cmerge, submit_timeline);
+            if (build_result != VK_SUCCESS)
+               goto fail_build;
+
             struct drm_asahi_cmd_compute cmd;
             asahi_fill_cdm_command(dev, cs, &cmd);
             hk_gpu_busy_set_pass(queue, cs->pass_code, cs->pass_grid,
@@ -2313,14 +2426,15 @@ queue_submit(struct hk_device *dev, struct hk_queue *queue,
              * VDM (orig_wait_vdm >= nr_vdm), close the VDM chain. */
             if (injected_vdm_wait ||
                 (orig_wait_vdm != HK_SYNC_NONE && orig_wait_vdm >= nr_vdm)) {
-               build_result = hk_flush_inter_merge_tables(
+               build_result = hk_flush_inter_merge_vdm(
                   dev, queue, &payload, &vmerge, submit_timeline);
                if (build_result != VK_SUCCESS)
                   goto fail_build;
                hk_inter_vdm_merge_reset(&vmerge);
             }
-            cdm_head_cs = cdm_tail_cs = cs;
-            merge_cdm_off = (char *)cmd_slot - (char *)payload.data;
+            hk_inter_cdm_merge_reset(&cmerge);
+            cmerge.head_cs = cmerge.tail_cs = cs;
+            cmerge.cdm_off = (char *)cmd_slot - (char *)payload.data;
          } else {
             assert(cs->type == HK_CS_VDM);
             perf_debug(cmdbuf, "%u: Submitting VDM with %u API draws, %u draws",
@@ -2328,7 +2442,7 @@ queue_submit(struct hk_device *dev, struct hk_queue *queue,
             assert(cs->stats.cmds > 0 || cs->cr.process_empty_tiles ||
                    cs->timestamp.end.handle);
 
-            build_result = hk_flush_inter_merge_tables(
+            build_result = hk_flush_inter_merge_vdm(
                dev, queue, &payload, &vmerge, submit_timeline);
             if (build_result != VK_SUCCESS)
                goto fail_build;
@@ -2400,19 +2514,29 @@ queue_submit(struct hk_device *dev, struct hk_queue *queue,
             /* Keep an open CDM merge chain alive across an independent VDM
              * stream that has no dependency on the open CDM. */
             if (injected_cdm_wait ||
-                (orig_wait_cdm != HK_SYNC_NONE && orig_wait_cdm >= nr_cdm))
-               cdm_head_cs = cdm_tail_cs = NULL;
+                (orig_wait_cdm != HK_SYNC_NONE && orig_wait_cdm >= nr_cdm)) {
+               build_result = hk_flush_inter_merge_cdm(
+                  dev, queue, &payload, &cmerge, submit_timeline);
+               if (build_result != VK_SUCCESS)
+                  goto fail_build;
+               hk_inter_cdm_merge_reset(&cmerge);
+            }
          }
       }
       free(streams);
       streams = NULL;
    }
 
-   build_result = hk_flush_inter_merge_tables(dev, queue, &payload, &vmerge,
-                                              submit_timeline);
+   build_result = hk_flush_inter_merge_vdm(dev, queue, &payload, &vmerge,
+                                           submit_timeline);
+   if (build_result != VK_SUCCESS)
+      goto fail_build;
+   build_result = hk_flush_inter_merge_cdm(dev, queue, &payload, &cmerge,
+                                           submit_timeline);
    if (build_result != VK_SUCCESS)
       goto fail_build;
    hk_inter_vdm_merge_fini(&vmerge);
+   hk_inter_cdm_merge_fini(&cmerge);
 
    /* Output semaphores and the queue timeline cover all preceding work. Each
     * engine present in the final ioctl covers its own older work by subqueue
@@ -2593,6 +2717,7 @@ fail_build:
    free(streams);
    free(reasons);
    hk_inter_vdm_merge_fini(&vmerge);
+   hk_inter_cdm_merge_fini(&cmerge);
    util_dynarray_fini(&payload);
    STACK_ARRAY_FINISH(syncs);
    return build_result;
@@ -2732,7 +2857,8 @@ hk_queue_init(struct hk_device *dev, const VkDeviceQueueCreateInfo *pCreateInfo,
 
    queue->vk.driver_submit = hk_queue_submit;
    hk_sync_init(&queue->sync);
-   list_inithead(&queue->scratch_bos);
+   for (unsigned p = 0; p < HK_QUEUE_SCRATCH_POOLS; ++p)
+      list_inithead(&queue->scratch_bos[p]);
 
    int qret = agx_create_command_queue(&dev->dev, drm_priority, &queue->drm.id);
    if (qret < 0) {

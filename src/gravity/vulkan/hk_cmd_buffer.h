@@ -833,7 +833,6 @@ struct hk_cs {
 
    struct hk_render_registers cr;
 
-   bool inter_patched_jump;
    bool inter_merge_no_clear;
    bool inter_merge_end_ok;
    bool inter_elided_partial_load;
@@ -909,54 +908,8 @@ hk_apple9_va_alias_barrier_word(const struct hk_device *dev)
    return full;
 }
 
-static inline void
-hk_cs_merge_cdm(struct hk_cs *a, const struct hk_cs *b,
-                const struct hk_device *dev)
-{
-   assert(a->type == HK_CS_CDM && b->type == HK_CS_CDM);
-   assert(a->cmd == b->cmd);
-   assert(!a->timestamp.end.handle);
-
-   /* On G16 the compute-only barrier orders every same-VA shader-to-shader
-    * dependency and makes its writes visible, so a junction followed by
-    * compute in the same firmware command needs no drain. Consumers outside
-    * it run in later commands, behind the merged stream's own final flush, so
-    * b must end in one: a stream with nothing to flush (e.g. holding only a
-    * compute timestamp) would leave the narrowed junction as the last flush,
-    * and without the drain the end timestamp never lands. The CDM fetches
-    * indirect grids itself, and cross-VA aliases of the same physical memory
-    * need the bit-4 cache drain on G16G fixed-mapping aliases (or full flush
-    * for sparse page rebinds / RO shadow / other chips) because Apple9's
-    * shader cache is virtually tagged.
-    */
-   if (a->end_flush && b->end_flush &&
-       (uint8_t *)a->end_flush + AGX_CDM_BARRIER_LENGTH == a->current &&
-       !b->head_indirect && dev->dev.chip == AGX_CHIP_G16G) {
-      if (hk_device_has_va_alias(dev)) {
-         const uint32_t word = hk_apple9_va_alias_barrier_word(dev);
-         *a->end_flush = word;
-         if (word == 0x60000170u)
-            hk_cmd_record_narrow_cdm_barrier(a->cmd, a->end_flush);
-      } else {
-         *a->end_flush = 0x60000160;
-         hk_cmd_record_narrow_cdm_barrier(a->cmd, a->end_flush);
-      }
-   }
-
-   agx_cdm_jump(a->current, b->addr);
-   a->chunk = b->chunk;
-   a->current = b->current;
-   a->end = b->end;
-   a->stream_linked = true;
-   a->end_flush = b->end_flush;
-
-   a->timestamp = b->timestamp;
-
-   a->stats.calls += b->stats.calls;
-   a->stats.cmds += b->stats.cmds;
-   a->stats.flushes += b->stats.flushes;
-   a->stats.merged++;
-}
+void hk_cs_merge_cdm(struct hk_cs *a, const struct hk_cs *b,
+                     const struct hk_device *dev);
 
 struct hk_uploader {
    /** List of hk_cmd_bo */

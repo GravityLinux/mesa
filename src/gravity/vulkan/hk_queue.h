@@ -65,10 +65,12 @@ struct hk_queue {
    uint64_t empty_wait_timeline;
    uint8_t empty_wait_engines;
 
-   /* Timeline-retired GPU scratch BOs for submit-time concatenated scissor
-    * and depth-bias tables during inter-CB VDM merges. */
-   struct list_head scratch_bos;
-   struct hk_queue_scratch_bo *scratch_cur;
+   /* Timeline-retired GPU scratch BOs for submit-time concatenated scissor/
+    * depth-bias tables and immutable inter-CB VDM/CDM prefix streams:
+    *   [0] = main VA space (tables + CDM prefix streams)
+    *   [1] = render-context aperture (VDM prefix streams) */
+   struct list_head scratch_bos[2];
+   struct hk_queue_scratch_bo *scratch_cur[2];
 
    struct {
       /* Asahi kernel queue ID */
