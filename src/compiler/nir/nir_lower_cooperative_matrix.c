@@ -3575,7 +3575,7 @@ nir_calc_tensor_derefs(nir_builder *b, struct nir_calc_tensor_info *info,
 
       nir_def *this_clamp;
       if (info->clamp_mode != NIR_TENSOR_CLAMP_UNDEFINED) {
-         this_clamp = nir_ior(b, nir_ilt_imm(b, c, 0), nir_ige(b, c, nir_channel(b, info->layout_dims, dim)));
+         this_clamp = nir_ior(b, nir_ilt_imm(b, c, 0), nir_uge(b, c, nir_channel(b, info->layout_dims, dim)));
          info->do_clamp = nir_ior(b, info->do_clamp, this_clamp);
       } else
          this_clamp = nir_imm_false(b);
@@ -3587,7 +3587,7 @@ nir_calc_tensor_derefs(nir_builder *b, struct nir_calc_tensor_info *info,
          c_clamped = nir_imm_int(b, 0);
          break;
       case NIR_TENSOR_CLAMP_EDGE:
-         c_clamped = nir_imin(b, nir_imax_imm(b, c, 0), nir_iadd_imm(b, nir_channel(b, info->layout_dims, dim), -1));
+         c_clamped = nir_umin(b, nir_imax_imm(b, c, 0), nir_iadd_imm(b, nir_channel(b, info->layout_dims, dim), -1));
          break;
       case NIR_TENSOR_CLAMP_REPEAT:
          c_clamped = nir_imod(b, c, nir_channel(b, info->layout_dims, dim));

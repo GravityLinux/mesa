@@ -1858,6 +1858,56 @@ test_cm2_wg_cooperative_ab_staging(void)
       unsetenv("HK_APPLE9_COOPMAT2_STAGE");
 }
 
+/* Case 16: Tensor clamp upper-bound must use unsigned comparison (nir_uge) so
+ * ~0u sentinel dimensions (used by flash_attn_cm2 GQA masks) never falsely
+ * clamp valid coordinates to the constant clamp value. */
+static void
+test_cm2_tensor_clamp_uint_max_dim(void)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &apple9_nir_options, "cs_cm2_clamp_uint_max");
+   b.shader->info.workgroup_size[0] = 32;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[2] = 1;
+   b.shader->info.cs.has_cooperative_matrix = true;
+   nir_function_impl *impl = nir_shader_get_entrypoint(b.shader);
+
+   const struct glsl_cmat_description desc = {
+      .rows = 8, .cols = 8, .element_type = GLSL_TYPE_FLOAT16,
+      .use = GLSL_CMAT_USE_ACCUMULATOR, .scope = SCOPE_SUBGROUP,
+   };
+   nir_variable *mat = nir_local_variable_create(impl, glsl_cmat_type(&desc), "mat");
+   nir_variable *m_clip = nir_local_variable_create(impl, glsl_cmat_type(&desc), "m_clip");
+   nir_deref_instr *g_in = test_global_ptr_deref(&b, 0, glsl_float16_t_type(), 2);
+   nir_deref_instr *g_out = test_global_ptr_deref(&b, 8, glsl_float16_t_type(), 2);
+
+   nir_deref_instr *lay_d =
+      build_tensor_layout_2d(&b, impl, 0xFFFFFFFFu, 64, 8, 8, 0, 1, 1, 1, 0);
+
+   nir_cmat_call_instr *ld =
+      nir_cmat_call_instr_create(b.shader, nir_cmat_call_op_tensor_load, NULL);
+   ld->params[0] = nir_src_for_ssa(&nir_build_deref_var(&b, mat)->def);
+   ld->params[1] = nir_src_for_ssa(&g_in->def);
+   ld->params[2] = nir_src_for_ssa(&lay_d->def);
+   ld->params[3] = nir_src_for_ssa(nir_undef(&b, 1, 32));
+   ld->params[4] = nir_src_for_ssa(&nir_build_deref_var(&b, m_clip)->def);
+   struct nir_cmat_tensor_load tl = {
+      .layout_clamp_mode = NIR_TENSOR_CLAMP_CONSTANT,
+   };
+   nir_cmat_call_set_tensor_load_info(ld, tl);
+   nir_cmat_call_set_cmat_desc(ld, desc);
+   nir_builder_instr_insert(&b, &ld->instr);
+
+   nir_cmat_store(&b, &g_out->def, &nir_build_deref_var(&b, mat)->def,
+                  nir_imm_int(&b, 8), .matrix_layout = GLSL_MATRIX_LAYOUT_ROW_MAJOR);
+
+   lower_and_compile_compute(b.shader, NULL, NULL, NULL, NULL, NULL);
+   /* With signed nir_ige(c, -1), the entire load folds away to constant 0 and
+    * zero global loads remain. With unsigned nir_uge(c, ~0u), loads survive. */
+   CHECK(count_global_load_bytes(b.shader) > 0);
+   ralloc_free(b.shader);
+}
+
 int
 main(void)
 {
@@ -1878,6 +1928,7 @@ main(void)
    test_cm2_flash_attn_shaped_shared_budget();
    test_cm2_flexible_dimensions_properties();
    test_cm2_wg_cooperative_ab_staging();
+   test_cm2_tensor_clamp_uint_max_dim();
 
    glsl_type_singleton_decref();
    puts("Apple9 cooperative matrix lowering: pass");
