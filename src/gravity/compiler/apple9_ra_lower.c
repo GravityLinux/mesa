@@ -1070,6 +1070,67 @@ apple9_ra_lower_to_physical_vir(struct agx_apple9_vir_program *program,
 
    apple9_ra_assign_rcache(program);
 
+   /* Mark MMA D.cache (b4[0]) when D is consumed soon by a non-store ALU/MMA
+    * instruction in the same block before being overwritten. */
+   agx_apple9_foreach_block(program, blk) {
+      agx_apple9_foreach_instr_in_block(blk, ins) {
+         if (ins->op != AGX_APPLE9_VIR_MMA || !a9_dst_is_gpr(ins->dst))
+            continue;
+         ins->dst.cache = 0u;
+         unsigned d0 = ins->dst.value;
+         unsigned dw = ins->dst.comps;
+         uint8_t live_lanes = (uint8_t)((1u << dw) - 1u);
+         unsigned steps = 0;
+         for (struct agx_apple9_vir_instr *next = agx_apple9_instr_next(ins);
+              next && steps < 16u && live_lanes;
+              next = agx_apple9_instr_next(next), ++steps) {
+            if (agx_apple9_vir_opcode_has_prop(
+                   (enum agx_apple9_vir_opcode)next->op,
+                   AGX_APPLE9_VIR_PROP_CONTROL_SIDE_EFFECT))
+               break;
+            bool reads_d = false;
+            for (unsigned s = 0; s < next->nr_srcs; ++s) {
+               struct a9_src src = a9_src_at(next, s);
+               if (a9_src_is_gpr(src) &&
+                   src.value >= d0 && src.value < d0 + dw &&
+                   (live_lanes & (1u << (src.value - d0)))) {
+                  reads_d = true;
+                  break;
+               }
+            }
+            if (reads_d) {
+               switch (next->op) {
+               case AGX_APPLE9_VIR_DEVICE_STORE:
+               case AGX_APPLE9_VIR_SHARED_STORE:
+               case AGX_APPLE9_VIR_LOCAL_STORE:
+               case AGX_APPLE9_VIR_PRIVATE_STORE:
+               case AGX_APPLE9_VIR_SPILL_STORE:
+               case AGX_APPLE9_VIR_IMAGE_STORE:
+               case AGX_APPLE9_VIR_BLOCK_IMAGE_STORE:
+               case AGX_APPLE9_VIR_TILE_STORE:
+               case AGX_APPLE9_VIR_VARY_STORE:
+               case AGX_APPLE9_VIR_DEPTH_STORE:
+               case AGX_APPLE9_VIR_DEVICE_ATOMIC:
+               case AGX_APPLE9_VIR_SHARED_ATOMIC:
+                  break;
+               default:
+                  ins->dst.cache = 1u;
+                  break;
+               }
+               break;
+            }
+            if (a9_dst_is_gpr(next->dst)) {
+               unsigned nd0 = next->dst.value;
+               unsigned ndw = next->dst.comps;
+               for (unsigned c = 0; c < dw; ++c) {
+                  if (d0 + c >= nd0 && d0 + c < nd0 + ndw)
+                     live_lanes &= (uint8_t)~(1u << c);
+               }
+            }
+         }
+      }
+   }
+
    if (result) {
       result->max_phys_gpr = program->max_phys_gpr;
       result->peak_live_gprs = program->peak_live_gprs;

@@ -2185,6 +2185,7 @@ TEST_F(Apple9RaTest, MmaReusesKilledAccumulatorInPlace)
                expected_reg = ins->dst.value;
             else
                EXPECT_EQ(ins->dst.value, expected_reg);
+            EXPECT_EQ(ins->dst.cache, mma_count < 4u ? 1u : 0u);
          }
       }
       EXPECT_EQ(mma_count, 4u);

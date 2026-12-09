@@ -240,13 +240,54 @@ apple9_mma_src_reg(const struct agx_apple9_vir_instr *I, unsigned which)
    return a9_src_at(I, off[which]).value;
 }
 
+static inline bool
+apple9_mma_src_live(const struct agx_apple9_vir_instr *I, unsigned which)
+{
+   bool has_c = agx_apple9_mma_has_c(I->immediate);
+   if (which == 2 && !has_c)
+      return false;
+   unsigned off[3], w[3];
+   agx_apple9_mma_src_layout(I->immediate, off, w);
+   unsigned n = has_c ? 3u : 2u;
+   bool own_live[3] = {false, false, false};
+   unsigned reg[3] = {0, 0, 0};
+   for (unsigned i = 0; i < n; ++i) {
+      reg[i] = a9_src_at(I, off[i]).value;
+      for (unsigned k = 0; k < w[i]; ++k) {
+         if (a9_src_live(I, off[i] + k))
+            own_live[i] = true;
+      }
+   }
+   if (own_live[which])
+      return true;
+   /* Never discard a register that another operand slot of the same MMA marks live. */
+   for (unsigned j = 0; j < n; ++j) {
+      if (j == which || !own_live[j])
+         continue;
+      if (reg[which] < reg[j] + w[j] && reg[j] < reg[which] + w[which])
+         return true;
+   }
+   return false;
+}
+
+static inline bool
+apple9_mma_src_discard(const struct agx_apple9_vir_instr *I, unsigned which)
+{
+   if (which == 2 && !agx_apple9_mma_has_c(I->immediate))
+      return false;
+   return !apple9_mma_src_live(I, which);
+}
+
 static inline uint8_t
 apple9_mma_c_enc(const struct agx_apple9_vir_instr *I)
 {
    if (!agx_apple9_mma_has_c(I->immediate))
       return 0u;
    unsigned src_c = apple9_mma_src_reg(I, 2);
-   return (uint8_t)(((src_c & 0x55u) << 1) | ((src_c & 0xAAu) >> 1));
+   uint8_t enc = (uint8_t)(((src_c & 0x55u) << 1) | ((src_c & 0xAAu) >> 1));
+   if (apple9_mma_src_live(I, 2))
+      enc |= 0x40u;
+   return enc;
 }
 
 /* Exact O(1) IEEE-754 bit extraction for Apple9 FP32 minifloat immediates:

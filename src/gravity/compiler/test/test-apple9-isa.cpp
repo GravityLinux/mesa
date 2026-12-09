@@ -638,31 +638,82 @@ TEST(Apple9Isa, GoldenSubgroupMmaCfMeshObjectAndWaitPromotion)
    const struct {
       agx_apple9_mma_type ta, tb, tc, td;
       bool has_c;
+      bool dst_cache;
       uint8_t d, a, b, c, wait;
+      uint8_t kill_mask; /* bits 0/1/2 = A/B/C all-killed */
       std::initializer_list<uint8_t> exp;
    } mmas[] = {
+      /* mma_f32_inplace: all killed (D=r0, A=r0.d, B=r2.d, C=r4.d) */
       {AGX_APPLE9_MMA_F32, AGX_APPLE9_MMA_F32, AGX_APPLE9_MMA_F32, AGX_APPLE9_MMA_F32, true,
-       0, 0, 2, 4, 6, {0xCF, 0x02, 0x56, 0x00, 0x00, 0x00, 0x04, 0x08, 0x54, 0x40, 0x24, 0x01}},
+       false, 0, 0, 2, 4, 6, 0x7, {0xCF, 0x02, 0x56, 0x00, 0x00, 0x00, 0x04, 0x08, 0xD4, 0x43, 0x24, 0x01}},
+      /* mul_f32: has_c=0, A/B killed -> C.cache=0, C.discard=0 */
+      {AGX_APPLE9_MMA_F32, AGX_APPLE9_MMA_F32, AGX_APPLE9_MMA_F32, AGX_APPLE9_MMA_F32, false,
+       false, 0, 0, 2, 0, 6, 0x3, {0xCF, 0x02, 0x56, 0x00, 0x00, 0x00, 0x04, 0x00, 0xD4, 0x41, 0x24, 0x00}},
+      /* mma_f16_inplace: CF 00 all killed (D=r1, A=r1.d, B=r2.d, C=r3.d) */
       {AGX_APPLE9_MMA_F16, AGX_APPLE9_MMA_F16, AGX_APPLE9_MMA_F16, AGX_APPLE9_MMA_F16, true,
-       1, 1, 2, 3, 6, {0xCF, 0x00, 0x56, 0x02, 0x02, 0x02, 0x04, 0x06, 0x10, 0x42, 0x08, 0x00}},
+       false, 1, 1, 2, 3, 6, 0x7, {0xCF, 0x00, 0x56, 0x02, 0x02, 0x02, 0x04, 0x06, 0x10, 0x62, 0x8C, 0x00}},
+      /* mul_f16: CF 00 has_c=0, A/B killed -> C.cache=0, C.discard=0 */
+      {AGX_APPLE9_MMA_F16, AGX_APPLE9_MMA_F16, AGX_APPLE9_MMA_F16, AGX_APPLE9_MMA_F16, false,
+       false, 1, 1, 2, 0, 6, 0x3, {0xCF, 0x00, 0x56, 0x02, 0x02, 0x02, 0x04, 0x00, 0x10, 0x62, 0x04, 0x00}},
+      /* bf16_bf16_f32: mixed BF16xBF16+F32->F32, all killed */
       {AGX_APPLE9_MMA_BF16, AGX_APPLE9_MMA_BF16, AGX_APPLE9_MMA_F32, AGX_APPLE9_MMA_F32, true,
-       0, 5, 3, 0, 6, {0xCF, 0x02, 0x56, 0x00, 0x00, 0x0A, 0x06, 0x00, 0x40, 0x40, 0x24, 0x01}},
+       false, 0, 5, 3, 0, 6, 0x7, {0xCF, 0x02, 0x56, 0x00, 0x00, 0x0A, 0x06, 0x00, 0xC0, 0x43, 0x24, 0x01}},
+      /* bf16_bf16_bf16: D.cache=1, A/B/C killed */
+      {AGX_APPLE9_MMA_BF16, AGX_APPLE9_MMA_BF16, AGX_APPLE9_MMA_BF16, AGX_APPLE9_MMA_F32, true,
+       true, 0, 0, 1, 5, 6, 0x7, {0xCF, 0x02, 0x56, 0x00, 0x01, 0x00, 0x02, 0x0A, 0x80, 0x43, 0x24, 0x01}},
+      /* mid_reg_f32: odd regs r36..r45, D.cache=1, A/B/C live -> .cache */
       {AGX_APPLE9_MMA_F32, AGX_APPLE9_MMA_F32, AGX_APPLE9_MMA_F32, AGX_APPLE9_MMA_F32, true,
-       68, 72, 70, 74, 1, {0xCF, 0x12, 0x54, 0x44, 0x00, 0x11, 0x8C, 0x85, 0x54, 0x40, 0x24, 0x01}},
+       true, 45, 38, 36, 41, 6, 0x0, {0xCF, 0x02, 0x56, 0x2D, 0x01, 0xCC, 0x49, 0x56, 0x54, 0x40, 0x24, 0x01}},
+      /* high_reg_all_f32: r68..r74, D.cache=1, A/B/C live -> .cache */
+      {AGX_APPLE9_MMA_F32, AGX_APPLE9_MMA_F32, AGX_APPLE9_MMA_F32, AGX_APPLE9_MMA_F32, true,
+       true, 68, 72, 70, 74, 1, 0x0, {0xCF, 0x12, 0x54, 0x44, 0x01, 0x91, 0x8D, 0xC5, 0x54, 0x40, 0x24, 0x01}},
+      /* f16_c_cache: CF 00 D.cache=1, A.cache, B.discard, C.cache */
+      {AGX_APPLE9_MMA_F16, AGX_APPLE9_MMA_F16, AGX_APPLE9_MMA_F16, AGX_APPLE9_MMA_F16, true,
+       true, 3, 1, 3, 2, 6, 0x2, {0xCF, 0x00, 0x56, 0x06, 0x03, 0x02, 0x06, 0x04, 0x15, 0x42, 0x0C, 0x00}},
    };
    for (const auto &tc : mmas) {
       uint32_t flags = agx_apple9_mma_flags(tc.ta, tc.tb, tc.tc, tc.td, tc.has_c);
       unsigned off[3], w[3], n = agx_apple9_mma_src_layout(flags, off, w);
       agx_apple9_vir_instr ins = a9_mk(AGX_APPLE9_VIR_MMA, a9_dst_gpr(tc.d, agx_apple9_mma_type_gprs(tc.td)),
                                        {}, flags, sm(tc.wait));
+      ins.dst.cache = tc.dst_cache ? 1u : 0u;
       a9_src ext[6] = {};
       ins.nr_srcs = n;
       if (n > A9_INLINE_SRCS) ins.ext_srcs = ext;
       const uint8_t regs[3] = {tc.a, tc.b, tc.c};
-      for (unsigned k = 0; k < 3; ++k)
-         for (unsigned c = 0; c < w[k]; ++c)
-            *a9_src_ptr(&ins, off[k] + c) = a9_gpr(regs[k] + c);
+      for (unsigned k = 0; k < 3; ++k) {
+         for (unsigned c = 0; c < w[k]; ++c) {
+            a9_src s = a9_gpr(regs[k] + c);
+            if (tc.kill_mask & (1u << k))
+               s.kill = 1u;
+            *a9_src_ptr(&ins, off[k] + c) = s;
+         }
+      }
       a9_test_pack_one(ins, tc.exp, "mma");
+   }
+
+   /* Partial kill on 2-GPR FP32 operand (only lo killed, hi still live) must
+    * keep cache=1 and discard=0; duplicate overlapping operands (A==B, one
+    * killed and one live) must both keep cache=1 and discard=0. */
+   {
+      uint32_t flags = agx_apple9_mma_flags(AGX_APPLE9_MMA_F32, AGX_APPLE9_MMA_F32,
+                                            AGX_APPLE9_MMA_F32, AGX_APPLE9_MMA_F32, true);
+      agx_apple9_vir_instr ins = a9_mk(AGX_APPLE9_VIR_MMA, a9_dst_gpr(0, 2), {}, flags, sm(6));
+      a9_src ext[6] = {a9_kill(a9_gpr(2)), a9_gpr(3),          /* A: partial kill -> live */
+                       a9_kill(a9_gpr(4)), a9_kill(a9_gpr(5)), /* B: killed */
+                       a9_kill(a9_gpr(6)), a9_kill(a9_gpr(7))};/* C: killed */
+      ins.nr_srcs = 6;
+      ins.ext_srcs = ext;
+      /* A.cache=1 (b5[7]), A.discard=0 (b8[7]), B.discard=1 (b9[0]), C.discard=1 (b9[1]),
+       * swap_pairs(6) = 0x09. */
+      a9_test_pack_one(ins, {0xCF, 0x02, 0x56, 0x00, 0x00, 0x84, 0x08, 0x09, 0x54, 0x43, 0x24, 0x01},
+                       "mma partial kill");
+
+      /* Duplicate A == B (r2_r3): A killed, B live -> both must set cache=1, discard=0. */
+      ext[0] = a9_kill(a9_gpr(2)); ext[1] = a9_kill(a9_gpr(3));
+      ext[2] = a9_gpr(2);          ext[3] = a9_gpr(3);
+      a9_test_pack_one(ins, {0xCF, 0x02, 0x56, 0x00, 0x00, 0x84, 0x05, 0x09, 0x54, 0x42, 0x24, 0x01},
+                       "mma overlap live");
    }
 
    /* 2. GET_SR 4B/8B slots 1..6, OBJECT_CALL/GRID_EXPORT, MESH_*. */
