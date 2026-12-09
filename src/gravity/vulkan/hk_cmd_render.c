@@ -286,6 +286,35 @@ hk_zls_control_make_raw(struct agx_zls_control_packed *packed,
    memcpy(packed, &val, sizeof(val));
 }
 
+static bool
+hk_render_bg_partial_matches_main(const struct hk_rendering_state *load_r)
+{
+   if (load_r->unaligned_render_area)
+      return true;
+   for (unsigned rt = 0; rt < MIN2(load_r->color_att_count, HK_MAX_RTS); ++rt) {
+      if (load_r->color_att[rt].iview &&
+          load_r->color_att[rt].load_op != VK_ATTACHMENT_LOAD_OP_LOAD)
+         return false;
+   }
+   return true;
+}
+
+static bool
+hk_render_eot_partial_matches_main(const struct hk_rendering_state *store_r)
+{
+   if (store_r->hw_resolve_mask)
+      return false;
+   for (unsigned rt = 0; rt < MIN2(store_r->color_att_count, HK_MAX_RTS); ++rt) {
+      if (!store_r->color_att[rt].iview ||
+          (store_r->no_store_color_mask & BITFIELD_BIT(rt)))
+         continue;
+      if (store_r->color_att[rt].store_op != VK_ATTACHMENT_STORE_OP_STORE &&
+          store_r->color_att[rt].resolve_mode == VK_RESOLVE_MODE_NONE)
+         return false;
+   }
+   return true;
+}
+
 /* Build BG/EOT programs and ZLS control lazily once per surviving VDM render
  * stream after clear folding and intra-CB render-pass merging have finalized
  * load and store operations.
@@ -298,23 +327,37 @@ hk_render_materialize_bg_eot_zls(struct hk_cmd_buffer *cmd,
    struct hk_rendering_state *load_r = &rp->render;
    struct hk_rendering_state *store_r = &rp->eot_render;
 
-   cs->cr.bg.partial = hk_apple9_build_bg_eot(
-      cmd, load_r, false, true, load_r->unaligned_render_area);
-   cs->cr.bg.main =
-      rp->split_in
-         ? cs->cr.bg.partial
-         : hk_apple9_build_bg_eot(cmd, load_r, false, false,
-                                  load_r->unaligned_render_area);
+   if (rp->split_in) {
+      cs->cr.bg.partial = hk_apple9_build_bg_eot(
+         cmd, load_r, false, true, load_r->unaligned_render_area);
+      cs->cr.bg.main = cs->cr.bg.partial;
+   } else if (hk_render_bg_partial_matches_main(load_r)) {
+      cs->cr.bg.main = hk_apple9_build_bg_eot(
+         cmd, load_r, false, false, load_r->unaligned_render_area);
+      cs->cr.bg.partial = cs->cr.bg.main;
+   } else {
+      cs->cr.bg.partial = hk_apple9_build_bg_eot(
+         cmd, load_r, false, true, load_r->unaligned_render_area);
+      cs->cr.bg.main = hk_apple9_build_bg_eot(
+         cmd, load_r, false, false, load_r->unaligned_render_area);
+   }
 
-   cs->cr.eot.partial = hk_apple9_build_bg_eot(
-      cmd, store_r, true, true, store_r->unaligned_render_area);
    const bool drop_stores =
       !rp->split_out && !(store_r->flags & VK_RENDERING_SUSPENDING_BIT);
-   cs->cr.eot.main =
-      drop_stores
-         ? hk_apple9_build_bg_eot(cmd, store_r, true, false,
-                                  store_r->unaligned_render_area)
-         : cs->cr.eot.partial;
+   if (!drop_stores) {
+      cs->cr.eot.partial = hk_apple9_build_bg_eot(
+         cmd, store_r, true, true, store_r->unaligned_render_area);
+      cs->cr.eot.main = cs->cr.eot.partial;
+   } else if (hk_render_eot_partial_matches_main(store_r)) {
+      cs->cr.eot.main = hk_apple9_build_bg_eot(
+         cmd, store_r, true, false, store_r->unaligned_render_area);
+      cs->cr.eot.partial = cs->cr.eot.main;
+   } else {
+      cs->cr.eot.partial = hk_apple9_build_bg_eot(
+         cmd, store_r, true, true, store_r->unaligned_render_area);
+      cs->cr.eot.main = hk_apple9_build_bg_eot(
+         cmd, store_r, true, false, store_r->unaligned_render_area);
+   }
 
    struct ail_layout *z_layout = NULL, *s_layout = NULL;
    if (load_r->depth_att.iview) {

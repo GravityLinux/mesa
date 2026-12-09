@@ -7,6 +7,7 @@
 #include "gravity/lib/agx_apple9.h"
 #include "gravity/lib/agx_nir_apple9_tilebuffer.h"
 #include "util/blend.h"
+#include "util/disk_cache.h"
 #include "util/u_math.h"
 #include "util/u_debug.h"
 #include "vk_blend.h"
@@ -59,7 +60,21 @@ hk_apple9_copy_fs_epilog_iface(struct agx_apple9_fs_epilog_iface *dst,
  * clear values, reload textures and store images through tables. */
 struct hk_apple9_tile_helper {
    struct agx_apple9_tilebuffer_key key;
-   struct agx_bo *bo;
+   struct agx_shader_body *body;
+   struct agx_shader_info info;
+};
+
+#define HK_TILE_HELPER_DISK_MAGIC 0x484b5431u
+
+struct hk_tile_helper_disk_key {
+   uint32_t magic;
+   uint32_t chip;
+   struct agx_apple9_tilebuffer_key key;
+};
+
+struct hk_tile_helper_disk_hdr {
+   uint32_t magic;
+   uint32_t binary_size;
    struct agx_shader_info info;
 };
 
@@ -83,11 +98,6 @@ hk_apple9_tile_helper(struct hk_device *dev,
                       const struct agx_apple9_blend *blend,
                       VkResult *error_out)
 {
-   struct hk_apple9_tile_helper *helper = NULL;
-   struct hk_apple9_tile_helper *created = NULL;
-   struct agx_shader_part part = {0};
-   nir_shader *nir = NULL;
-   const char *reason = NULL;
    simple_mtx_lock(&dev->apple9_tile_helpers.lock);
    if (!dev->apple9_tile_helpers.ht) {
       dev->apple9_tile_helpers.ht = _mesa_hash_table_create(
@@ -96,59 +106,132 @@ hk_apple9_tile_helper(struct hk_device *dev,
    struct hash_table *ht = dev->apple9_tile_helpers.ht;
    struct hash_entry *entry = ht ? _mesa_hash_table_search(ht, key) : NULL;
    if (entry) {
-      helper = entry->data;
-      goto done;
+      struct hk_apple9_tile_helper *found = entry->data;
+      simple_mtx_unlock(&dev->apple9_tile_helpers.lock);
+      return found;
    }
+   simple_mtx_unlock(&dev->apple9_tile_helpers.lock);
    if (!ht) {
       *error_out = VK_ERROR_OUT_OF_HOST_MEMORY;
-      goto done;
+      return NULL;
    }
 
-   nir = agx_nir_apple9_tilebuffer(&apple9_nir_options, key);
-   if (!agx_compile_apple9_fragment_mrt(nir, NULL, blend, key->count, &part,
-                                        &reason)) {
-      fprintf(stderr, "Apple9 tile helper: %s\n",
-              reason ?: "unsupported shader");
-      *error_out = hk_apple9_compile_failure_code(reason);
-      goto done;
+   struct agx_shader_part part = {0};
+   nir_shader *nir = NULL;
+   const char *reason = NULL;
+   bool cache_hit = false;
+
+#ifdef ENABLE_SHADER_CACHE
+   struct disk_cache *disk_cache =
+      (dev->vk.physical && !dev->vk.disable_internal_cache)
+         ? hk_device_physical(dev)->vk.disk_cache
+         : NULL;
+   cache_key disk_key;
+   if (disk_cache) {
+      struct hk_tile_helper_disk_key dk;
+      memset(&dk, 0, sizeof(dk));
+      dk.magic = HK_TILE_HELPER_DISK_MAGIC;
+      dk.chip = (uint32_t)dev->dev.chip;
+      dk.key = *key;
+      disk_cache_compute_key(disk_cache, &dk, sizeof(dk), disk_key);
+
+      size_t cached_size = 0;
+      void *cached = disk_cache_get(disk_cache, disk_key, &cached_size);
+      if (cached) {
+         if (cached_size >= sizeof(struct hk_tile_helper_disk_hdr)) {
+            struct hk_tile_helper_disk_hdr hdr;
+            memcpy(&hdr, cached, sizeof(hdr));
+            if (hdr.magic == HK_TILE_HELPER_DISK_MAGIC &&
+                hdr.binary_size > 0 &&
+                hdr.info.binary_size == hdr.binary_size &&
+                cached_size == sizeof(hdr) + hdr.binary_size) {
+               part.binary = malloc(hdr.binary_size);
+               if (part.binary) {
+                  memcpy(part.binary, (uint8_t *)cached + sizeof(hdr),
+                         hdr.binary_size);
+                  part.info = hdr.info;
+                  cache_hit = true;
+               }
+            }
+         }
+         free(cached);
+      }
    }
-   created = calloc(1, sizeof(*created));
+#endif
+
+   if (!cache_hit) {
+      nir = agx_nir_apple9_tilebuffer(&apple9_nir_options, key);
+      if (!agx_compile_apple9_fragment_mrt(nir, NULL, blend, key->count, &part,
+                                           &reason)) {
+         fprintf(stderr, "Apple9 tile helper: %s\n",
+                 reason ?: "unsupported shader");
+         *error_out = hk_apple9_compile_failure_code(reason);
+         free(part.binary);
+         ralloc_free(nir);
+         return NULL;
+      }
+      ralloc_free(nir);
+      nir = NULL;
+
+#ifdef ENABLE_SHADER_CACHE
+      if (disk_cache && part.binary && part.info.binary_size > 0) {
+         const size_t total =
+            sizeof(struct hk_tile_helper_disk_hdr) + part.info.binary_size;
+         uint8_t *buf = malloc(total);
+         if (buf) {
+            struct hk_tile_helper_disk_hdr hdr = {
+               .magic = HK_TILE_HELPER_DISK_MAGIC,
+               .binary_size = part.info.binary_size,
+               .info = part.info,
+            };
+            memcpy(buf, &hdr, sizeof(hdr));
+            memcpy(buf + sizeof(hdr), part.binary, part.info.binary_size);
+            disk_cache_put(disk_cache, disk_key, buf, total, NULL);
+            free(buf);
+         }
+      }
+#endif
+   }
+
+   struct hk_apple9_tile_helper *created = calloc(1, sizeof(*created));
    if (!created) {
+      free(part.binary);
       *error_out = VK_ERROR_OUT_OF_HOST_MEMORY;
-      goto done;
+      return NULL;
    }
    memcpy(&created->key, key, sizeof(*key));
    created->info = part.info;
-   /* Reserve a 1 KiB mapped USC instruction prefetch tail past STOP. */
-   created->bo = agx_bo_create(&dev->dev, part.info.binary_size + 1024, 0,
-                               AGX_BO_EXEC | AGX_BO_LOW_VA | AGX_BO_WRITEBACK,
-                               "Vulkan Apple9 tile helper");
-   if (!created->bo) {
+   struct hk_shader upload = {
+      .code_ptr = part.binary,
+      .code_size = part.info.binary_size,
+   };
+   created->body = hk_apple9_body_upload(dev, &upload);
+   free(part.binary);
+   if (!created->body) {
       free(created);
       *error_out = VK_ERROR_OUT_OF_DEVICE_MEMORY;
-      goto done;
+      return NULL;
    }
-   void *map = agx_bo_map(created->bo);
-   if (!map) {
-      agx_bo_unreference(&dev->dev, created->bo);
+
+   simple_mtx_lock(&dev->apple9_tile_helpers.lock);
+   entry = _mesa_hash_table_search(dev->apple9_tile_helpers.ht, key);
+   if (entry) {
+      struct hk_apple9_tile_helper *existing = entry->data;
+      simple_mtx_unlock(&dev->apple9_tile_helpers.lock);
+      agx_shader_body_unreference(&dev->dev, created->body);
       free(created);
-      *error_out = VK_ERROR_OUT_OF_DEVICE_MEMORY;
-      goto done;
+      return existing;
    }
-   memcpy(map, part.binary, part.info.binary_size);
-   if (!_mesa_hash_table_insert(ht, &created->key, created)) {
-      agx_bo_unreference(&dev->dev, created->bo);
+   if (!_mesa_hash_table_insert(dev->apple9_tile_helpers.ht, &created->key,
+                                created)) {
+      simple_mtx_unlock(&dev->apple9_tile_helpers.lock);
+      agx_shader_body_unreference(&dev->dev, created->body);
       free(created);
       *error_out = VK_ERROR_OUT_OF_HOST_MEMORY;
-      goto done;
+      return NULL;
    }
-   helper = created;
-
-done:
-   free(part.binary);
-   ralloc_free(nir);
    simple_mtx_unlock(&dev->apple9_tile_helpers.lock);
-   return helper;
+   return created;
 }
 
 void
@@ -158,7 +241,7 @@ hk_apple9_tile_helpers_finish(struct hk_device *dev)
       return;
    hash_table_foreach(dev->apple9_tile_helpers.ht, entry) {
       struct hk_apple9_tile_helper *helper = entry->data;
-      agx_bo_unreference(&dev->dev, helper->bo);
+      agx_shader_body_unreference(&dev->dev, helper->body);
       free(helper);
    }
    _mesa_hash_table_destroy(dev->apple9_tile_helpers.ht, NULL);
@@ -1395,7 +1478,8 @@ hk_apple9_build_bg_eot(struct hk_cmd_buffer *cmd,
    if (part_info->apple9_resource_count && !table)
       goto fail;
    struct agx_apple9_render_stage shader = {
-      .bo = helper->bo,
+      .bo = helper->body->bo,
+      .body = helper->body,
       .binary_size = part_info->binary_size,
       .preamble_offset = part_info->apple9_preamble_offset,
       .preamble_size = part_info->apple9_preamble_size,

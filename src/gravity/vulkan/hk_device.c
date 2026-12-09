@@ -428,8 +428,8 @@ fail_mem_cache:
    vk_pipeline_cache_destroy(dev->vk.mem_cache, NULL);
    hk_cmd_bo_cache_finish(dev);
    hk_apple9_shader_caches_finish(dev);
-   hk_apple9_bodies_finish(dev);
    hk_apple9_tile_helpers_finish(dev);
+   hk_apple9_bodies_finish(dev);
    assert(list_is_empty(&dev->apple9_bodies.slabs));
    hk_apple9_shader_caches_destroy_locks(dev);
    simple_mtx_destroy(&dev->apple9_bodies.lock);
@@ -474,8 +474,8 @@ hk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
 
    hk_device_finish_meta(dev);
    hk_apple9_shader_caches_finish(dev);
-   hk_apple9_bodies_finish(dev);
    hk_apple9_tile_helpers_finish(dev);
+   hk_apple9_bodies_finish(dev);
    hk_destroy_internal_shaders(dev, &dev->kernels);
 
    vk_pipeline_cache_destroy(dev->vk.mem_cache, NULL);
