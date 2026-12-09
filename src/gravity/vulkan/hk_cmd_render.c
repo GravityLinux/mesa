@@ -16,6 +16,8 @@
 #include "agx_tilebuffer.h"
 #include "hk_buffer.h"
 #include "hk_cmd_buffer.h"
+#include "hk_descriptor_set.h"
+#include "hk_descriptor_set_layout.h"
 #include "hk_apple9_polygon_points.h"
 #include "hk_device.h"
 #include "hk_entrypoints.h"
@@ -1142,9 +1144,8 @@ hk_draw_is_polygon_topology(const struct hk_graphics_state *gfx,
 }
 
 static bool
-hk_stencil_face_writes_unconditionally(
-   const struct vk_stencil_test_face_state *face,
-   bool depth_can_fail, bool depth_can_pass)
+hk_stencil_face_can_write(const struct vk_stencil_test_face_state *face,
+                          bool depth_always_passes, bool depth_never_passes)
 {
    if (face->write_mask == 0)
       return false;
@@ -1152,16 +1153,124 @@ hk_stencil_face_writes_unconditionally(
    const bool stencil_can_fail = face->op.compare != VK_COMPARE_OP_ALWAYS;
    const bool stencil_can_pass = face->op.compare != VK_COMPARE_OP_NEVER;
 
-   if (stencil_can_fail && face->op.fail == VK_STENCIL_OP_KEEP)
-      return false;
-   if (stencil_can_pass && depth_can_fail &&
-       face->op.depth_fail == VK_STENCIL_OP_KEEP)
-      return false;
-   if (stencil_can_pass && depth_can_pass &&
-       face->op.pass == VK_STENCIL_OP_KEEP)
-      return false;
+   if (stencil_can_fail && face->op.fail != VK_STENCIL_OP_KEEP)
+      return true;
+   if (stencil_can_pass && !depth_always_passes &&
+       face->op.depth_fail != VK_STENCIL_OP_KEEP)
+      return true;
+   if (stencil_can_pass && !depth_never_passes &&
+       face->op.pass != VK_STENCIL_OP_KEEP)
+      return true;
 
-   return true;
+   return false;
+}
+
+static uint64_t
+hk_fs_match_image_token(const struct hk_rendering_state *render,
+                        uint64_t general_sample_mask, uint64_t token)
+{
+   if (token == 0)
+      return 0;
+   if (token == HK_IMAGE_SYNC_WILDCARD)
+      return general_sample_mask;
+
+   const uint64_t id = token & HK_IMAGE_SYNC_ID_MASK;
+   const bool token_aliased = (token & HK_IMAGE_SYNC_ALIAS_FLAG) != 0;
+   uint64_t matched = 0;
+
+   for (unsigned i = 0; i < MIN2(render->color_att_count, HK_MAX_RTS); ++i) {
+      const uint64_t bits = general_sample_mask & HK_ATT_COLOR_MASK(i, 0xfu);
+      if (!bits || !render->color_att[i].iview)
+         continue;
+      const struct hk_image *img =
+         container_of(render->color_att[i].iview->vk.image, struct hk_image, vk);
+      if (!img->sync_id || img->sync_id == id ||
+          (token_aliased && hk_image_is_aliasable(img)))
+         matched |= bits;
+   }
+   if ((general_sample_mask & HK_ATT_DEPTH_BIT) && render->depth_att.iview) {
+      const struct hk_image *img =
+         container_of(render->depth_att.iview->vk.image, struct hk_image, vk);
+      if (!img->sync_id || img->sync_id == id ||
+          (token_aliased && hk_image_is_aliasable(img)))
+         matched |= HK_ATT_DEPTH_BIT;
+   }
+   if ((general_sample_mask & HK_ATT_STENCIL_BIT) && render->stencil_att.iview) {
+      const struct hk_image *img =
+         container_of(render->stencil_att.iview->vk.image, struct hk_image, vk);
+      if (!img->sync_id || img->sync_id == id ||
+          (token_aliased && hk_image_is_aliasable(img)))
+         matched |= HK_ATT_STENCIL_BIT;
+   }
+   return matched;
+}
+
+/* Narrow general_sample_mask to the subset of active GENERAL attachments whose
+ * hk_image token actually appears in bound FS descriptors. Falls back to
+ * general_sample_mask when opaque descriptor buffers, bindless/dynamic
+ * indexing (pre_raster_images.overflow), or unpopulated synthetic shaders are
+ * in use. */
+static uint64_t
+hk_fs_bound_general_sample_mask(const struct hk_cmd_buffer *cmd,
+                                const struct hk_api_shader *fs,
+                                uint64_t general_sample_mask)
+{
+   if (!fs->compiled || fs->pre_raster_images.overflow)
+      return general_sample_mask;
+
+   bool any_bindings = false;
+   for (unsigned s = 0; s < HK_MAX_SETS; ++s) {
+      if (fs->pre_raster_images.bindings[s]) {
+         any_bindings = true;
+         break;
+      }
+   }
+   if (!any_bindings)
+      return general_sample_mask;
+
+   const struct hk_descriptor_state *desc = &cmd->state.gfx.descriptors;
+   const struct hk_rendering_state *render = &cmd->state.gfx.render;
+   uint64_t matched = 0;
+
+   for (unsigned s = 0; s < HK_MAX_SETS; ++s) {
+      uint64_t mask = fs->pre_raster_images.bindings[s];
+      if (!mask)
+         continue;
+      if (desc->descriptor_buffer_sets & BITFIELD_BIT(s))
+         return general_sample_mask;
+
+      const struct hk_descriptor_set *set = desc->sets[s];
+      if (set) {
+         const struct hk_descriptor_set_layout *layout = set->layout;
+         u_foreach_bit64(b, mask) {
+            if (b >= layout->binding_count)
+               return general_sample_mask;
+            const struct hk_descriptor_set_binding_layout *bl =
+               &layout->binding[b];
+            if (!set->image_sync_ids || bl->image_track_idx == UINT16_MAX)
+               return general_sample_mask;
+            uint64_t token =
+               p_atomic_read(&set->image_sync_ids[bl->image_track_idx]);
+            matched |=
+               hk_fs_match_image_token(render, general_sample_mask, token);
+            if (matched == general_sample_mask)
+               return matched;
+         }
+      } else if ((desc->push_bound_sets & BITFIELD_BIT(s)) && desc->push[s]) {
+         const struct hk_push_descriptor_set *push = desc->push[s];
+         if (push->image_sync_overflow)
+            return general_sample_mask;
+         u_foreach_bit64(b, mask) {
+            matched |= hk_fs_match_image_token(render, general_sample_mask,
+                                               push->image_sync_ids[b]);
+            if (matched == general_sample_mask)
+               return matched;
+         }
+      } else {
+         return general_sample_mask;
+      }
+   }
+   return matched;
 }
 
 /* Track per-component attachment writes and legally sampleable GENERAL
@@ -1169,8 +1278,8 @@ hk_stencil_face_writes_unconditionally(
  * write-only GENERAL render passes (vkd3d-proton unified layouts) from legal
  * Vulkan fragment-shader WAR/RAW hazards (read-only colorWriteMask=0 /
  * depthWriteEnable=false / partial component masks / unused attachments /
- * depth-or-stencil-suppressed writes / dynamic rendering local read /
- * feedback loops).
+ * statically-suppressed COMPARE_OP_NEVER or culled writes / dynamic rendering
+ * local read / feedback loops).
  */
 void
 hk_render_track_draw_inter_merge(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
@@ -1204,35 +1313,43 @@ hk_render_track_draw_inter_merge(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
       (dyn->ms.sample_mask & BITFIELD_MASK(samples)) == BITFIELD_MASK(samples);
 
    /* Points and lines are never face-culled and always use front-face stencil
-    * state; back-face culling always eliminates back-facing polygons. */
+    * state; back-face culling eliminates back-facing polygons. */
    const bool polygon_only = hk_draw_is_polygon_topology(gfx, dyn);
    const bool front_reachable =
       !(dyn->rs.cull_mode & VK_CULL_MODE_FRONT_BIT) || !polygon_only;
-   const bool back_reachable = !(dyn->rs.cull_mode & VK_CULL_MODE_BACK_BIT);
+   const bool back_reachable =
+      polygon_only && !(dyn->rs.cull_mode & VK_CULL_MODE_BACK_BIT);
    const bool any_face_reachable = front_reachable || back_reachable;
 
    const bool has_depth = render->depth_att.iview != NULL;
    const bool has_stencil = render->stencil_att.iview != NULL;
    const bool depth_test_active = has_depth && dyn->ds.depth.test_enable;
-   const bool depth_bounds_active = has_depth && dyn->ds.depth.bounds_test.enable;
    const bool stencil_test_active = has_stencil && dyn->ds.stencil.test_enable;
    const bool depth_always_passes =
       !depth_test_active || dyn->ds.depth.compare_op == VK_COMPARE_OP_ALWAYS;
    const bool depth_never_passes =
       depth_test_active && dyn->ds.depth.compare_op == VK_COMPARE_OP_NEVER;
-   const bool front_stencil_always =
+   const bool front_stencil_never =
       !front_reachable ||
-      dyn->ds.stencil.front.op.compare == VK_COMPARE_OP_ALWAYS;
-   const bool back_stencil_always =
+      dyn->ds.stencil.front.op.compare == VK_COMPARE_OP_NEVER;
+   const bool back_stencil_never =
       !back_reachable ||
-      dyn->ds.stencil.back.op.compare == VK_COMPARE_OP_ALWAYS;
-   const bool stencil_always_passes =
-      !stencil_test_active ||
-      (any_face_reachable && front_stencil_always && back_stencil_always);
+      dyn->ds.stencil.back.op.compare == VK_COMPARE_OP_NEVER;
+   const bool stencil_never_passes =
+      stencil_test_active && front_stencil_never && back_stencil_never;
 
-   const bool color_unconditional =
+   /* Under Vulkan's attachment feedback-loop rules (VUID-vkCmdDraw-None-10795/
+    * 10796/10797, 12338/12339/12340, <<renderpass-feedbackloop>>), without a
+    * feedback loop enabled on an aspect, a draw whose pipeline/dynamic state
+    * statically enables writing an attachment component cannot legally sample
+    * that same component in the fragment shader -- even when dynamic depth,
+    * depth-bounds, or stencil testing is enabled (compare_op != ALWAYS). Only
+    * statically impossible passes (COMPARE_OP_NEVER, all faces culled,
+    * sample_mask=0, logicOp=NO_OP, writeMask=0, depthWriteEnable=false, or
+    * all-KEEP stencil) leave the attachment legally sampleable. */
+   const bool color_write_possible =
       any_face_reachable && full_sample_mask &&
-      !depth_bounds_active && depth_always_passes && stencil_always_passes &&
+      !depth_never_passes && !stencil_never_passes &&
       !(dyn->cb.logic_op_enable && dyn->cb.logic_op == VK_LOGIC_OP_NO_OP);
 
    uint64_t draw_written_any = 0;
@@ -1265,7 +1382,7 @@ hk_render_track_draw_inter_merge(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
          dyn->rp.attachments == MESA_VK_RP_ATTACHMENT_INFO_INVALID ||
          (dyn->rp.attachments & MESA_VK_RP_ATTACHMENT_COLOR_BIT(i)) != 0;
 
-      if (color_unconditional && rp_color_present && fs && fs->compiled &&
+      if (color_write_possible && rp_color_present && fs && fs->compiled &&
           loc < HK_MAX_RTS &&
           (fs->fs_color_outputs & BITFIELD_BIT(loc)) &&
           !(fs->fs_undefined_colors & BITFIELD_BIT(i)) &&
@@ -1280,23 +1397,23 @@ hk_render_track_draw_inter_merge(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
        (ds_writes & BITFIELD_BIT(0))) {
       draw_written_any |= HK_ATT_DEPTH_BIT;
       if (any_face_reachable && full_sample_mask &&
-          !depth_bounds_active && stencil_always_passes && depth_always_passes)
+          !depth_never_passes && !stencil_never_passes)
          draw_written_full |= HK_ATT_DEPTH_BIT;
    }
    if (render->stencil_att.iview &&
        !(render->no_store_ds_mask & BITFIELD_BIT(1)) &&
        (ds_writes & BITFIELD_BIT(1))) {
       draw_written_any |= HK_ATT_STENCIL_BIT;
-      if (any_face_reachable && full_sample_mask &&
-          stencil_test_active && !depth_bounds_active &&
-          (!front_reachable ||
-           hk_stencil_face_writes_unconditionally(&dyn->ds.stencil.front,
-                                                  !depth_always_passes,
-                                                  !depth_never_passes)) &&
-          (!back_reachable ||
-           hk_stencil_face_writes_unconditionally(&dyn->ds.stencil.back,
-                                                  !depth_always_passes,
-                                                  !depth_never_passes)))
+      const bool front_st_write =
+         front_reachable &&
+         hk_stencil_face_can_write(&dyn->ds.stencil.front, depth_always_passes,
+                                   depth_never_passes);
+      const bool back_st_write =
+         back_reachable &&
+         hk_stencil_face_can_write(&dyn->ds.stencil.back, depth_always_passes,
+                                   depth_never_passes);
+      if (any_face_reachable && full_sample_mask && stencil_test_active &&
+          (front_st_write || back_st_write))
          draw_written_full |= HK_ATT_STENCIL_BIT;
    }
 
@@ -1311,15 +1428,11 @@ hk_render_track_draw_inter_merge(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
    if (!fs_reads_images)
       return;
 
-   /* Under Vulkan 1.3/1.4 (VUID-vkCmdDraw-None-10795/10796/10797 and
-    * <<renderpass-feedbackloop>>), without a feedback loop enabled and without
-    * SubpassData local reads, a draw cannot legally read via a non-attachment
-    * descriptor any component written by LOAD_OP_CLEAR or by this draw itself
-    * within the renderArea. Remaining (unwritten / masked-out) components of
-    * GENERAL attachments remain conservatively marked may_sample. */
+   const uint64_t fs_bound_mask =
+      hk_fs_bound_general_sample_mask(cmd, fs, render->general_sample_mask);
    const uint64_t written_this_draw =
       render->clear_written_full_mask | draw_written_full;
-   uint64_t may_sample = render->general_sample_mask & ~written_this_draw;
+   uint64_t may_sample = fs_bound_mask & ~written_this_draw;
 
    if (!fs->compiled || (fs->pre_raster_reads & HK_READS_INPUT_ATTACHMENT))
       may_sample |= render->general_input_mask;

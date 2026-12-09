@@ -2885,7 +2885,7 @@ hk_apple9_compile_graphics_path(struct hk_device *dev, uint32_t count,
          nir_shader *nir = infos[i].nir;
          obj->writes_memory = nir->info.writes_memory;
          obj->pre_raster_reads = hk_nir_pre_raster_reads(nir);
-         if (stage != MESA_SHADER_FRAGMENT && stage != MESA_SHADER_COMPUTE) {
+         if (stage != MESA_SHADER_COMPUTE) {
             hk_nir_pre_raster_image_bindings(nir, infos[i].set_layout_count,
                                              infos[i].set_layouts,
                                              &obj->pre_raster_images);
@@ -3442,6 +3442,10 @@ hk_apple9_compile_graphics_path(struct hk_device *dev, uint32_t count,
                                       nir_shader_get_entrypoint(native_pv_nir));
                pv_obj->writes_memory = native_pv_nir->info.writes_memory;
                pv_obj->pre_raster_reads = hk_nir_pre_raster_reads(native_pv_nir);
+               hk_nir_pre_raster_image_bindings(native_pv_nir,
+                                                infos[i].set_layout_count,
+                                                infos[i].set_layouts,
+                                                &pv_obj->pre_raster_images);
                pv_obj->reads_draw_id = hk_nir_reads_draw_id(native_pv_nir);
                pv_obj->push_constant_mask =
                   hk_nir_push_constant_mask(native_pv_nir);

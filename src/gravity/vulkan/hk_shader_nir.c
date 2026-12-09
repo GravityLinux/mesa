@@ -4205,10 +4205,16 @@ hk_nir_pre_raster_reads(const nir_shader *nir)
             switch (intr->intrinsic) {
             case nir_intrinsic_image_load:
             case nir_intrinsic_image_sparse_load:
+            case nir_intrinsic_image_atomic:
+            case nir_intrinsic_image_atomic_swap:
             case nir_intrinsic_image_deref_load:
             case nir_intrinsic_image_deref_sparse_load:
+            case nir_intrinsic_image_deref_atomic:
+            case nir_intrinsic_image_deref_atomic_swap:
             case nir_intrinsic_bindless_image_load:
             case nir_intrinsic_bindless_image_sparse_load:
+            case nir_intrinsic_bindless_image_atomic:
+            case nir_intrinsic_bindless_image_atomic_swap:
             case nir_intrinsic_image_load_apple9_agx:
                if (nir_intrinsic_has_image_dim(intr) &&
                    nir_intrinsic_image_dim(intr) == GLSL_SAMPLER_DIM_BUF)
@@ -4345,6 +4351,8 @@ hk_nir_pre_raster_image_bindings(
             switch (intr->intrinsic) {
             case nir_intrinsic_bindless_image_load:
             case nir_intrinsic_bindless_image_sparse_load:
+            case nir_intrinsic_bindless_image_atomic:
+            case nir_intrinsic_bindless_image_atomic_swap:
             case nir_intrinsic_image_load_apple9_agx:
                if (nir_intrinsic_has_image_dim(intr) &&
                    nir_intrinsic_image_dim(intr) == GLSL_SAMPLER_DIM_BUF)
@@ -4354,8 +4362,12 @@ hk_nir_pre_raster_image_bindings(
                break;
             case nir_intrinsic_image_load:
             case nir_intrinsic_image_sparse_load:
+            case nir_intrinsic_image_atomic:
+            case nir_intrinsic_image_atomic_swap:
             case nir_intrinsic_image_deref_load:
             case nir_intrinsic_image_deref_sparse_load:
+            case nir_intrinsic_image_deref_atomic:
+            case nir_intrinsic_image_deref_atomic_swap:
                if (nir_intrinsic_has_image_dim(intr) &&
                    nir_intrinsic_image_dim(intr) == GLSL_SAMPLER_DIM_BUF)
                   break;

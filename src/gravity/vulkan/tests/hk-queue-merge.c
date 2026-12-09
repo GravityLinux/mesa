@@ -4,6 +4,8 @@
  */
 #include "../hk_cmd_buffer.h"
 #include "../hk_cmd_draw_priv.h"
+#include "../hk_descriptor_set.h"
+#include "../hk_descriptor_set_layout.h"
 #include "../hk_device.h"
 #include "../hk_entrypoints.h"
 #include "../hk_image.h"
@@ -2560,8 +2562,14 @@ test_blocker3_depth_stencil_cull_suppressed_writes(void)
       run_general_pair(&writer, &suppressed, false /* RAW */, false);
    }
 
-   /* 3b. Dynamic depth test failure (depthCompareOp=LESS) suppresses Color &
-    * Depth writes -> WAR & RAW MUST NOT merge. */
+   /* 3b. Elden Ring / vkd3d-proton GENERAL LOAD_OP_LOAD 3D draws with active
+    * depth test (depthCompareOp=LESS / GREATER_OR_EQUAL) and static color
+    * writes (colorWriteMask=0xf, no feedback loop) cannot legally sample RT0:
+    * - Post-Z-prepass (both depthWriteEnable=false) -> MUST merge!
+    * - Normal G-buffer/3D (both depthWriteEnable=true) -> MUST merge!
+    * - WAR on Depth (p1 depthWriteEnable=false, p2 depthWriteEnable=true) ->
+    *   MUST NOT merge (p1 can still sample read-only depth!).
+    * - Active feedback loop on color -> MUST NOT merge! */
    {
       struct general_pass_cfg p1 = general_pass_default();
       p1.include_depth = true;
@@ -2573,12 +2581,31 @@ test_blocker3_depth_stencil_cull_suppressed_writes(void)
       p2.include_depth = true;
       p2.depth_write_enable = false;
 
+      run_general_pair(&p1, &p2, true /* WAR */, true);
+      run_general_pair(&p2, &p1, false /* RAW */, true);
+
+      /* Both writing depth + color with reverse-Z GREATER_OR_EQUAL -> merge. */
+      p1.depth_write_enable = true;
+      p1.depth_compare_op = VK_COMPARE_OP_GREATER_OR_EQUAL;
+      p2.depth_write_enable = true;
+      p2.depth_compare_op = VK_COMPARE_OP_GREATER_OR_EQUAL;
+      run_general_pair(&p1, &p2, true /* WAR */, true);
+      run_general_pair(&p1, &p2, false /* RAW */, true);
+
+      /* Depth WAR: p1 depthWriteEnable=false, p2 depthWriteEnable=true -> split. */
+      p1.depth_write_enable = false;
+      run_general_pair(&p1, &p2, true /* WAR */, false);
+
+      /* Feedback loop active on p1 -> MUST split even with depthCompareOp=LESS. */
+      p1.depth_write_enable = true;
+      p1.dyn_feedback_loops = VK_IMAGE_ASPECT_COLOR_BIT;
       run_general_pair(&p1, &p2, true /* WAR */, false);
       run_general_pair(&p2, &p1, false /* RAW */, false);
    }
 
-   /* 3c. Depth bounds test (depthBoundsTestEnable=true) can suppress Color &
-    * Depth writes -> WAR & RAW MUST NOT merge. */
+   /* 3c. Depth bounds test (depthBoundsTestEnable=true) with static color +
+    * depth writes and no feedback loop -> MUST merge; with colorWriteMask=0 ->
+    * MUST still split! */
    {
       struct general_pass_cfg p1 = general_pass_default();
       p1.include_depth = true;
@@ -2587,13 +2614,18 @@ test_blocker3_depth_stencil_cull_suppressed_writes(void)
       struct general_pass_cfg p2 = general_pass_default();
       p2.include_depth = true;
 
+      run_general_pair(&p1, &p2, true /* WAR */, true);
+      run_general_pair(&p2, &p1, false /* RAW */, true);
+
+      p1.color_write_mask = 0;
       run_general_pair(&p1, &p2, true /* WAR */, false);
       run_general_pair(&p2, &p1, false /* RAW */, false);
    }
 
-   /* 3d. Stencil test failure (front.compare=EQUAL) suppresses Color & Depth;
-    * honoring cull_mode allows single-sided ALWAYS passes, rejects culled-all
-    * and rejects FRONT-cull on POINT_LIST (points are never face-culled). */
+   /* 3d. Non-NEVER stencil test (front.compare=EQUAL) with static color+depth+
+    * stencil writes merges cleanly; statically-impossible COMPARE_OP_NEVER on
+    * all reachable faces, culled-all (FRONT_AND_BACK), and FRONT-cull on
+    * POINT_LIST with front.compare=NEVER MUST split! */
    {
       struct general_pass_cfg p1 = general_pass_default();
       p1.include_depth = true;
@@ -2614,12 +2646,21 @@ test_blocker3_depth_stencil_cull_suppressed_writes(void)
       struct general_pass_cfg p2 = general_pass_default();
       p2.include_depth = true;
       p2.include_stencil = true;
+      p2.stencil_test_enable = true;
+      p2.stencil_write_mask = 0xffu;
+      p2.stencil_pass_op = VK_STENCIL_OP_REPLACE;
 
+      run_general_pair(&p1, &p2, true /* WAR */, true);
+      run_general_pair(&p2, &p1, false /* RAW */, true);
+
+      /* Statically impossible stencil compare=NEVER on both faces -> MUST split! */
+      p1.stencil_front.op.compare = VK_COMPARE_OP_NEVER;
+      p1.stencil_back.op.compare = VK_COMPARE_OP_NEVER;
       run_general_pair(&p1, &p2, true /* WAR */, false);
       run_general_pair(&p2, &p1, false /* RAW */, false);
 
       /* Single-sided positive: cull BACK -> back.compare=NEVER is culled,
-       * front unconditionally passes and writes stencil -> MUST merge. */
+       * front passes and writes stencil -> MUST merge. */
       struct general_pass_cfg back_culled = general_pass_default();
       back_culled.include_depth = true;
       back_culled.include_stencil = true;
@@ -2648,7 +2689,7 @@ test_blocker3_depth_stencil_cull_suppressed_writes(void)
       run_general_pair(&back_culled, &back_culled, false, true);
 
       /* Single-sided positive: cull FRONT (triangles) -> front.compare=NEVER
-       * is culled, back unconditionally passes and writes stencil -> MUST merge. */
+       * is culled, back passes and writes stencil -> MUST merge. */
       struct general_pass_cfg front_culled = back_culled;
       front_culled.cull_mode = VK_CULL_MODE_FRONT_BIT;
       front_culled.stencil_front = back_culled.stencil_back;
@@ -2670,8 +2711,9 @@ test_blocker3_depth_stencil_cull_suppressed_writes(void)
    }
 
    /* 3e. One-sided stencil write with cullMode=BACK (front.writeMask=0,
-    * back.writeMask=0xff + pass=REPLACE) and conditional stencil op (fail=KEEP)
-    * must keep STENCIL in may_sample -> WAR & RAW MUST NOT merge. */
+    * back.writeMask=0xff + pass=REPLACE) and unreachable stencil op
+    * (compare=ALWAYS, pass=KEEP, fail=REPLACE) must keep STENCIL in may_sample
+    * -> WAR & RAW MUST NOT merge. */
    {
       struct general_pass_cfg onesided = general_pass_default();
       onesided.include_stencil = true;
@@ -2706,22 +2748,22 @@ test_blocker3_depth_stencil_cull_suppressed_writes(void)
       run_general_pair(&onesided, &stencil_writer, true /* WAR */, false);
       run_general_pair(&stencil_writer, &onesided, false /* RAW */, false);
 
-      /* Conditional stencil op: compare=EQUAL, fail=KEEP, pass=REPLACE ->
-       * stencil fails leave stencil unwritten -> MUST NOT merge. */
-      struct general_pass_cfg cond_st = stencil_writer;
-      cond_st.custom_stencil_faces = true;
-      cond_st.stencil_front = (struct vk_stencil_test_face_state){
+      /* Unreachable fail op: compare=ALWAYS, pass=KEEP, fail=REPLACE -> no
+       * reachable stencil op writes stencil -> MUST NOT merge. */
+      struct general_pass_cfg noop_st = stencil_writer;
+      noop_st.custom_stencil_faces = true;
+      noop_st.stencil_front = (struct vk_stencil_test_face_state){
          .op = {
-            .fail = VK_STENCIL_OP_KEEP,
-            .pass = VK_STENCIL_OP_REPLACE,
-            .depth_fail = VK_STENCIL_OP_REPLACE,
-            .compare = VK_COMPARE_OP_EQUAL,
+            .fail = VK_STENCIL_OP_REPLACE,
+            .pass = VK_STENCIL_OP_KEEP,
+            .depth_fail = VK_STENCIL_OP_KEEP,
+            .compare = VK_COMPARE_OP_ALWAYS,
          },
          .write_mask = 0xffu,
       };
-      cond_st.stencil_back = cond_st.stencil_front;
-      run_general_pair(&cond_st, &stencil_writer, true /* WAR */, false);
-      run_general_pair(&stencil_writer, &cond_st, false /* RAW */, false);
+      noop_st.stencil_back = noop_st.stencil_front;
+      run_general_pair(&noop_st, &stencil_writer, true /* WAR */, false);
+      run_general_pair(&stencil_writer, &noop_st, false /* RAW */, false);
    }
 }
 
@@ -2902,6 +2944,113 @@ test_major5_gpl_fs_library_fs_undefined_colors(void)
    }
 }
 
+/* Perf #1: FS descriptor image-token tracking narrows general_sample_mask to
+ * active GENERAL attachments whose hk_image sync_id actually appears in bound
+ * FS descriptors, while opaque descriptor buffers fall back conservatively. */
+static void
+test_fs_descriptor_image_token_tracking(void)
+{
+   struct {
+      uint64_t bound_token;
+      bool desc_buf;
+      bool test_depth;
+      bool expect_merge;
+   } cases[] = {
+      /* Unrelated texture bound (sync_id=99) with colorWriteMask=0 -> merges! */
+      {99, false, false, true},
+      /* Active color RT bound (sync_id=10) with colorWriteMask=0 -> splits! */
+      {10, false, false, false},
+      /* Unrelated texture bound (sync_id=99) with depthWriteEnable=false -> merges! */
+      {99, false, true, true},
+      /* Active depth RT bound (sync_id=20) with depthWriteEnable=false -> splits! */
+      {20, false, true, false},
+      /* Opaque descriptor buffer with colorWriteMask=0 -> conservative split! */
+      {99, true, false, false},
+   };
+
+   for (unsigned ci = 0; ci < ARRAY_SIZE(cases); ++ci) {
+      struct test_env e;
+      env_init(&e);
+      struct agx_scissor_packed sc = {.opaque = {11, 22, 33, 44}};
+      struct hk_image color_img = {0}, ds_img = {0};
+      struct hk_image_view color_view = {0}, ds_view = {0};
+
+      struct {
+         struct hk_descriptor_set_layout layout;
+         struct hk_descriptor_set_binding_layout extra[1];
+      } layout_storage;
+      memset(&layout_storage, 0, sizeof(layout_storage));
+      layout_storage.layout.binding_count = 1;
+      layout_storage.layout.binding[0].image_track_idx = 0;
+
+      uint64_t sync_ids[1] = {cases[ci].bound_token};
+      struct hk_descriptor_set dset = {
+         .layout = &layout_storage.layout,
+         .image_sync_ids = sync_ids,
+      };
+
+      struct general_pass_cfg p1 = general_pass_default();
+      p1.include_depth = cases[ci].test_depth;
+      if (cases[ci].test_depth)
+         p1.depth_write_enable = false;
+      else
+         p1.color_write_mask = 0;
+
+      struct general_pass_cfg p2 = general_pass_default();
+      p2.include_depth = cases[ci].test_depth;
+
+      /* Build CB1 with explicit FS bindings & bound descriptor set. */
+      struct hk_cmd_buffer *cb1 = cmd_create(e.dev);
+      color_img.sync_id = 10;
+      ds_img.sync_id = 20;
+      setup_general_pass_cs(&e, cb1, &color_img, &color_view, &ds_img, &ds_view,
+                            &p1, &sc);
+      /* Re-run tracking with explicit FS binding & descriptor state on a fresh
+       * inter_att_may_sample so setup_general_pass_cs's wildcard pass is
+       * replaced cleanly. */
+      struct hk_cs *cs1 =
+         list_first_entry(&cb1->control_streams, struct hk_cs, node);
+      cs1->inter_att_may_sample = 0;
+      cs1->inter_att_written = 0;
+      struct {
+         struct hk_api_shader api;
+         struct hk_shader v0;
+      } fs_storage;
+      memset(&fs_storage, 0, sizeof(fs_storage));
+      fs_storage.api.compiled = true;
+      fs_storage.api.pre_raster_reads = HK_READS_IMAGES;
+      fs_storage.api.pre_raster_images.bindings[0] = BITFIELD64_BIT(0);
+      fs_storage.api.fs_color_outputs = 0x1u;
+      cb1->state.gfx.shaders[MESA_SHADER_FRAGMENT] = &fs_storage.api;
+      cb1->state.gfx.descriptors.sets[0] = &dset;
+      cb1->state.gfx.descriptors.descriptor_buffer_sets =
+         cases[ci].desc_buf ? BITFIELD_BIT(0) : 0;
+      color_img.sync_id = 10;
+      ds_img.sync_id = 20;
+      hk_render_track_draw_inter_merge(cb1, cs1);
+      cb1->state.gfx.shaders[MESA_SHADER_FRAGMENT] = NULL;
+      cb1->state.gfx.descriptors.sets[0] = NULL;
+
+      struct hk_cmd_buffer *cb2 = cmd_create(e.dev);
+      cmd_add_barrier(cb2, HK_SYNC_GRAPHICS, HK_SYNC_FRAGMENT, true);
+      setup_general_pass_cs(&e, cb2, &color_img, &color_view, &ds_img, &ds_view,
+                            &p2, &sc);
+
+      struct hk_cmd_buffer *cbs[] = {cb1, cb2};
+      submit_cmds(&e, cbs, 2);
+      if (cases[ci].expect_merge) {
+         CHECK(recorded_count == 1);
+      } else {
+         CHECK(recorded_count == 2);
+         CHECK(recorded[1].hdr.vdm_barrier == 1);
+      }
+
+      cmd_destroy(cb1);
+      cmd_destroy(cb2);
+      env_fini(&e);
+   }
+}
+
 int
 main(void)
 {
@@ -2914,6 +3063,7 @@ main(void)
    test_blocker1_3cb_area_aba();
    test_blocker2_unaligned_general_render_area();
    test_blocker3_depth_stencil_cull_suppressed_writes();
+   test_fs_descriptor_image_token_tracking();
    test_blocker4_static_gpl_feedback_loop_flags();
    test_major5_gpl_fs_library_fs_undefined_colors();
    test_minor3a_cdm_merge_updates_chunk();
