@@ -5,6 +5,7 @@
 #include "util/format/u_format.h"
 #include "hk_cmd_buffer.h"
 #include "hk_image.h"
+#include "hk_image_hazard.h"
 #include "hk_image_view.h"
 
 /* Repartitioning compressed channels is not a bitcast. Keep the compression
@@ -153,18 +154,6 @@ hk_feedback_images_alias(const struct hk_image *a, const struct hk_image *b)
    return false;
 }
 
-static uint8_t
-hk_feedback_plane_mask(const struct hk_image *image, VkImageAspectFlags aspects)
-{
-   if (!aspects)
-      return BITFIELD_MASK(MAX2(image->plane_count, 1u));
-   if (image->vk.format == VK_FORMAT_D32_SFLOAT_S8_UINT) {
-      return ((aspects & VK_IMAGE_ASPECT_DEPTH_BIT) ? BITFIELD_BIT(0) : 0) |
-             ((aspects & VK_IMAGE_ASPECT_STENCIL_BIT) ? BITFIELD_BIT(1) : 0);
-   }
-   return BITFIELD_BIT(0);
-}
-
 struct hk_feedback_raw {
    const struct hk_image *image;
    unsigned plane, level, layer;
@@ -249,7 +238,7 @@ hk_feedback_invalidate_range(struct hk_cmd_buffer *cmd,
                              unsigned levels, unsigned first_layer,
                              unsigned layers)
 {
-   const uint8_t plane_mask = hk_feedback_plane_mask(image, aspects);
+   const uint8_t plane_mask = hk_image_aspect_plane_mask(image, aspects);
    util_dynarray_foreach(&cmd->feedback_raw, struct hk_feedback_raw, entry) {
       if (entry->image == image) {
          if ((plane_mask & BITFIELD_BIT(entry->plane)) &&

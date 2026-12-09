@@ -41,6 +41,7 @@ gravity_vk_files = files(
   'hk_feedback.h',
   'hk_image.c',
   'hk_image.h',
+  'hk_image_hazard.h',
   'hk_image_view.c',
   'hk_image_view.h',
   'hk_instance.c',

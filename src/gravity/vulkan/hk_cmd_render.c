@@ -20,6 +20,7 @@
 #include "hk_device.h"
 #include "hk_entrypoints.h"
 #include "hk_image.h"
+#include "hk_image_hazard.h"
 #include "hk_feedback.h"
 #include "hk_image_view.h"
 #include "hk_physical_device.h"
@@ -294,36 +295,6 @@ hk_zls_control_make_raw(struct agx_zls_control_packed *packed,
  * also be sampled in GENERAL. GENERAL alone is not a feedback loop, so
  * renders in GENERAL keep barrier hoisting.
  */
-/* Whether an attachment's image layout allows sampling that aspect as a
- * texture during the render pass. Attachment-only optimal layouts cannot be
- * sampled even when dynamic/pipeline feedback loop state is enabled for the
- * aspect (e.g. an unrelated MRT alongside a feedback target).
- */
-static bool
-hk_layout_allows_sampling(VkImageLayout layout, VkImageAspectFlagBits aspect)
-{
-   switch (layout) {
-   case VK_IMAGE_LAYOUT_GENERAL:
-   case VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT:
-   case VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL:
-   case VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL:
-   case VK_IMAGE_LAYOUT_SHARED_PRESENT_KHR:
-   case VK_IMAGE_LAYOUT_RENDERING_LOCAL_READ:
-      return true;
-   case VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL:
-      return aspect == VK_IMAGE_ASPECT_DEPTH_BIT ||
-             aspect == VK_IMAGE_ASPECT_STENCIL_BIT;
-   case VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_OPTIMAL:
-   case VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL:
-      return aspect == VK_IMAGE_ASPECT_DEPTH_BIT;
-   case VK_IMAGE_LAYOUT_STENCIL_READ_ONLY_OPTIMAL:
-   case VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_STENCIL_READ_ONLY_OPTIMAL:
-      return aspect == VK_IMAGE_ASPECT_STENCIL_BIT;
-   default:
-      return false;
-   }
-}
-
 static bool
 hk_attachment_is_clear(const VkRenderingInfo *info,
                        const VkRenderingAttachmentInfo *att)
@@ -361,21 +332,6 @@ hk_attachment_is_deferred_store_none(const VkRenderingInfo *info,
           att->resolveMode == VK_RESOLVE_MODE_NONE &&
           (att->storeOp == VK_ATTACHMENT_STORE_OP_NONE ||
            (info->flags & VK_RENDERING_SUSPENDING_BIT));
-}
-
-static bool
-hk_attachment_may_be_sampled(const VkRenderingAttachmentInfo *att)
-{
-   if (!att || !att->imageView)
-      return false;
-   if (att->imageLayout == VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT)
-      return true;
-   const VkAttachmentFeedbackLoopInfoEXT *loop =
-      vk_find_struct_const(att->pNext, ATTACHMENT_FEEDBACK_LOOP_INFO_EXT);
-   if (loop && loop->feedbackLoopEnable)
-      return true;
-   return att->imageLayout == VK_IMAGE_LAYOUT_GENERAL &&
-          att->loadOp == VK_ATTACHMENT_LOAD_OP_NONE;
 }
 
 static bool
@@ -1048,27 +1004,6 @@ hk_feedback_rebuild_zls(struct hk_rendering_state *render,
  *    sampleable under dynamic/pipeline feedback loops (or prefer_raw after
  *    promotion).
  */
-static bool
-hk_image_view_may_be_read_as_image(const struct hk_image_view *view,
-                                   VkImageAspectFlags aspects)
-{
-   if (!view)
-      return false;
-   const struct hk_image *image =
-      container_of(view->vk.image, struct hk_image, vk);
-   const VkImageUsageFlags2KHR usage = vk_image_usage(&image->vk, aspects);
-   return (usage & (VK_IMAGE_USAGE_SAMPLED_BIT |
-                    VK_IMAGE_USAGE_STORAGE_BIT |
-                    VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT)) != 0 ||
-          image->has_unsafe_alias ||
-          (image->vk.create_flags & (VK_IMAGE_CREATE_ALIAS_BIT |
-                                     VK_IMAGE_CREATE_SPARSE_BINDING_BIT)) != 0 ||
-          image->vk.external_handle_types != 0 ||
-          image->vk.tiling == VK_IMAGE_TILING_LINEAR ||
-          image->planes[view->planes[0].image_plane].layout.tiling ==
-             AIL_TILING_LINEAR;
-}
-
 static void
 hk_render_note_image_store(struct hk_rendering_state *render,
                            struct hk_cs *cs,
@@ -1418,24 +1353,6 @@ hk_CmdSetAttachmentFeedbackLoopEnableEXT(VkCommandBuffer commandBuffer,
    }
    if (cmd->rendering && aspectMask)
       cmd->state.gfx.render.feedback = true;
-}
-
-static bool
-hk_image_view_has_att_alias(const struct hk_image_view *view,
-                            VkImageAspectFlagBits aspect)
-{
-   const struct vk_image *img = view->vk.image;
-   const struct hk_image *hk_img = container_of(img, struct hk_image, vk);
-   unsigned plane = aspect == VK_IMAGE_ASPECT_COLOR_BIT
-                       ? view->planes[0].image_plane
-                       : hk_image_aspects_to_plane(hk_img, aspect);
-   return hk_img->has_unsafe_alias ||
-          img->tiling != VK_IMAGE_TILING_OPTIMAL ||
-          img->external_handle_types != 0 ||
-          (img->create_flags & (VK_IMAGE_CREATE_ALIAS_BIT |
-                                VK_IMAGE_CREATE_SPARSE_BINDING_BIT)) != 0 ||
-          (plane < hk_img->plane_count &&
-           hk_img->planes[plane].layout.tiling == AIL_TILING_LINEAR);
 }
 
 static void

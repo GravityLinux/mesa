@@ -15,6 +15,7 @@
 #include "hk_device.h"
 #include "hk_entrypoints.h"
 #include "hk_image.h"
+#include "hk_image_hazard.h"
 #include "hk_image_view.h"
 #include "hk_feedback.h"
 
@@ -307,71 +308,6 @@ hk_CmdClearDepthStencilImage(VkCommandBuffer commandBuffer, VkImage _image,
  * cleanly to zero even across frame-to-frame UNDEFINED reuse of previously
  * compressed bodies or aliased memory.
  */
-static bool
-hk_image_is_aliasable(const struct hk_image *image)
-{
-   return (image->vk.create_flags & (VK_IMAGE_CREATE_ALIAS_BIT |
-                                     VK_IMAGE_CREATE_SPARSE_BINDING_BIT |
-                                     VK_IMAGE_CREATE_SPARSE_ALIASED_BIT)) != 0 ||
-          image->has_unsafe_alias || image->vk.external_handle_types != 0;
-}
-
-static uint8_t
-hk_image_aspect_plane_mask(const struct hk_image *image,
-                           VkImageAspectFlags aspects)
-{
-   if (image->vk.format == VK_FORMAT_D32_SFLOAT_S8_UINT) {
-      return ((aspects & VK_IMAGE_ASPECT_DEPTH_BIT) ? BITFIELD_BIT(0) : 0) |
-             ((aspects & VK_IMAGE_ASPECT_STENCIL_BIT) ? BITFIELD_BIT(1) : 0);
-   }
-   if (aspects & (VK_IMAGE_ASPECT_PLANE_0_BIT | VK_IMAGE_ASPECT_PLANE_1_BIT |
-                  VK_IMAGE_ASPECT_PLANE_2_BIT)) {
-      uint8_t mask = 0;
-      if (aspects & VK_IMAGE_ASPECT_PLANE_0_BIT)
-         mask |= BITFIELD_BIT(0);
-      if (aspects & VK_IMAGE_ASPECT_PLANE_1_BIT)
-         mask |= BITFIELD_BIT(1);
-      if (aspects & VK_IMAGE_ASPECT_PLANE_2_BIT)
-         mask |= BITFIELD_BIT(2);
-      return mask & BITFIELD_MASK(image->plane_count);
-   }
-   return BITFIELD_MASK(image->plane_count);
-}
-
-static bool
-hk_image_range_has_compressed_level(const struct hk_image *image,
-                                    VkImageAspectFlags aspects,
-                                    uint32_t base_level, uint32_t level_count)
-{
-   uint8_t plane_mask = hk_image_aspect_plane_mask(image, aspects);
-   u_foreach_bit(plane, plane_mask) {
-      const struct ail_layout *layout = &image->planes[plane].layout;
-      if (!layout->compressed || !image->planes[plane].addr)
-         continue;
-      for (uint32_t l = 0; l < level_count; ++l) {
-         if (ail_is_level_logically_compressed(layout, base_level + l))
-            return true;
-      }
-   }
-   return false;
-}
-
-static bool
-hk_layout_is_write_only(VkImageLayout layout)
-{
-   switch (layout) {
-   case VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL:
-   case VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL:
-   case VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL:
-   case VK_IMAGE_LAYOUT_STENCIL_ATTACHMENT_OPTIMAL:
-   case VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL:
-   case VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL:
-      return true;
-   default:
-      return false;
-   }
-}
-
 void
 hk_cmd_record_undefined_meta_init(struct hk_cmd_buffer *cmd,
                                   const VkImageMemoryBarrier2 *b)
@@ -675,43 +611,8 @@ static bool
 hk_meta_init_matches_buffer(const struct hk_pending_meta_init *e,
                             const void *ctx)
 {
-   if (hk_image_is_aliasable(e->image))
-      return true;
-
-   const struct hk_buffer *buf = ctx;
-   if (!buf)
-      return false;
-   if (buf->va && !buf->apple9_index_va)
-      return true;
-
-   unsigned p_count = MAX2(e->image->plane_count, 1u);
-   if (buf->apple9_index_va) {
-      if (!buf->va_bind_bo_key)
-         return false;
-      for (unsigned p = 0; p < p_count; ++p) {
-         if (e->image->planes[p].va_bind_bo_key == buf->va_bind_bo_key)
-            return true;
-      }
-      return false;
-   }
-
-   const uint64_t b0 = buf->vk.device_address;
-   if (!b0 || !buf->vk.size)
-      return false;
-   const uint64_t b1 =
-      buf->vk.size > UINT64_MAX - b0 ? UINT64_MAX : b0 + buf->vk.size;
-   for (unsigned p = 0; p < p_count; ++p) {
-      const struct hk_image_plane *pl = &e->image->planes[p];
-      if (!pl->addr)
-         continue;
-      uint64_t a0 = pl->addr;
-      uint64_t a1 = pl->layout.size_B > UINT64_MAX - a0
-                       ? UINT64_MAX
-                       : a0 + pl->layout.size_B;
-      if (pl->layout.size_B == 0 || (a0 < b1 && b0 < a1))
-         return true;
-   }
-   return false;
+   return hk_image_is_aliasable(e->image) ||
+          hk_image_overlaps_buffer(e->image, ctx);
 }
 
 static bool
@@ -1123,44 +1024,10 @@ static_assert(offsetof(VkClearDepthStencilValue, depth) == 0 &&
               "VkClearValue matches hk_clear_image clear_value layout");
 
 static bool
-hk_layout_is_strict_attachment(VkImageLayout layout,
-                               VkImageAspectFlagBits aspect)
-{
-   switch (layout) {
-   case VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL:
-      return aspect == VK_IMAGE_ASPECT_COLOR_BIT;
-   case VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL:
-      return aspect == VK_IMAGE_ASPECT_DEPTH_BIT ||
-             aspect == VK_IMAGE_ASPECT_STENCIL_BIT;
-   case VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL:
-   case VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_STENCIL_READ_ONLY_OPTIMAL:
-      return aspect == VK_IMAGE_ASPECT_DEPTH_BIT;
-   case VK_IMAGE_LAYOUT_STENCIL_ATTACHMENT_OPTIMAL:
-   case VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL:
-      return aspect == VK_IMAGE_ASPECT_STENCIL_BIT;
-   case VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL:
-      return aspect == VK_IMAGE_ASPECT_COLOR_BIT ||
-             aspect == VK_IMAGE_ASPECT_DEPTH_BIT ||
-             aspect == VK_IMAGE_ASPECT_STENCIL_BIT;
-   default:
-      return false;
-   }
-}
-
-static bool
-hk_layout_is_strict_attachment_or_transfer_dst(VkImageLayout layout,
-                                               VkImageAspectFlagBits aspect)
-{
-   return layout == VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL ||
-          hk_layout_is_strict_attachment(layout, aspect);
-}
-
-static bool
 hk_pending_clear_image_eligible(const struct hk_image *image,
                                 VkImageAspectFlagBits aspect)
 {
-   if (!image || hk_image_is_aliasable(image) ||
-       image->vk.tiling != VK_IMAGE_TILING_OPTIMAL ||
+   if (!hk_image_is_non_aliasable_optimal(image) ||
        image->vk.image_type == VK_IMAGE_TYPE_3D)
       return false;
    if (aspect == VK_IMAGE_ASPECT_COLOR_BIT && image->plane_count > 1)
@@ -1174,33 +1041,6 @@ hk_pending_clear_image_eligible(const struct hk_image *image,
 }
 
 static bool
-hk_pending_clear_images_overlap(const struct hk_image *a,
-                                const struct hk_image *b)
-{
-   if (a == b || hk_feedback_images_alias(a, b))
-      return true;
-   unsigned pa_count = MAX2(a->plane_count, 1u);
-   unsigned pb_count = MAX2(b->plane_count, 1u);
-   for (unsigned p = 0; p < pa_count; ++p) {
-      uint64_t a0 = a->planes[p].addr;
-      uint64_t a_sz = a->planes[p].layout.size_B;
-      if (!a0 || !a_sz)
-         continue;
-      uint64_t a1 = a_sz > UINT64_MAX - a0 ? UINT64_MAX : a0 + a_sz;
-      for (unsigned q = 0; q < pb_count; ++q) {
-         uint64_t b0 = b->planes[q].addr;
-         uint64_t b_sz = b->planes[q].layout.size_B;
-         if (!b0 || !b_sz)
-            continue;
-         uint64_t b1 = b_sz > UINT64_MAX - b0 ? UINT64_MAX : b0 + b_sz;
-         if (a0 < b1 && b0 < a1)
-            return true;
-      }
-   }
-   return false;
-}
-
-static bool
 hk_pending_clear_overlaps_merge_cs(const struct hk_cmd_buffer *cmd,
                                    const struct hk_image *image)
 {
@@ -1211,7 +1051,7 @@ hk_pending_clear_overlaps_merge_cs(const struct hk_cmd_buffer *cmd,
       if (!target)
          continue;
       const struct hk_image *t = container_of(target, struct hk_image, vk);
-      if (hk_pending_clear_images_overlap(t, image))
+      if (hk_images_alias_or_overlap(t, image))
          return true;
    }
    return false;
@@ -1531,40 +1371,7 @@ static bool
 hk_pending_clear_matches_buffer(const struct hk_pending_clear *e,
                                 const void *ctx)
 {
-   const struct hk_buffer *buf = ctx;
-   if (!buf)
-      return false;
-   if (buf->va && !buf->apple9_index_va)
-      return true;
-
-   unsigned p_count = MAX2(e->image->plane_count, 1u);
-   if (buf->apple9_index_va) {
-      if (!buf->va_bind_bo_key)
-         return false;
-      for (unsigned p = 0; p < p_count; ++p) {
-         if (e->image->planes[p].va_bind_bo_key == buf->va_bind_bo_key)
-            return true;
-      }
-      return false;
-   }
-
-   const uint64_t b0 = buf->vk.device_address;
-   if (!b0 || !buf->vk.size)
-      return false;
-   const uint64_t b1 =
-      buf->vk.size > UINT64_MAX - b0 ? UINT64_MAX : b0 + buf->vk.size;
-   for (unsigned p = 0; p < p_count; ++p) {
-      const struct hk_image_plane *pl = &e->image->planes[p];
-      if (!pl->addr)
-         continue;
-      uint64_t a0 = pl->addr;
-      uint64_t a1 = pl->layout.size_B > UINT64_MAX - a0
-                       ? UINT64_MAX
-                       : a0 + pl->layout.size_B;
-      if (pl->layout.size_B == 0 || (a0 < b1 && b0 < a1))
-         return true;
-   }
-   return false;
+   return hk_image_overlaps_buffer(e->image, ctx);
 }
 
 static bool
@@ -2125,21 +1932,6 @@ hk_cmd_try_defer_empty_vdm(struct hk_cmd_buffer *cmd, const struct hk_cs *cs,
 }
 
 static bool
-hk_pending_clear_att_may_be_sampled(const VkRenderingAttachmentInfo *att)
-{
-   if (!att || att->imageView == VK_NULL_HANDLE)
-      return false;
-   if (att->imageLayout == VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT)
-      return true;
-   const VkAttachmentFeedbackLoopInfoEXT *loop =
-      vk_find_struct_const(att->pNext, ATTACHMENT_FEEDBACK_LOOP_INFO_EXT);
-   if (loop && loop->feedbackLoopEnable)
-      return true;
-   return att->imageLayout == VK_IMAGE_LAYOUT_GENERAL &&
-          att->loadOp == VK_ATTACHMENT_LOAD_OP_NONE;
-}
-
-static bool
 hk_pending_clear_att_allows_fold(const struct hk_cmd_buffer *cmd,
                                  const VkRenderingAttachmentInfo *att,
                                  const struct hk_image *image,
@@ -2150,7 +1942,7 @@ hk_pending_clear_att_allows_fold(const struct hk_cmd_buffer *cmd,
    if (att->storeOp != VK_ATTACHMENT_STORE_OP_STORE &&
        att->storeOp != VK_ATTACHMENT_STORE_OP_DONT_CARE)
       return false;
-   if (hk_pending_clear_att_may_be_sampled(att) ||
+   if (hk_attachment_may_be_sampled(att) ||
        (cmd->vk.dynamic_graphics_state.feedback_loops & aspect))
       return false;
    if (hk_layout_is_strict_attachment(att->imageLayout, aspect))

@@ -23,6 +23,7 @@
 #include "hk_entrypoints.h"
 #include "hk_feedback.h"
 #include "hk_image.h"
+#include "hk_image_hazard.h"
 #include "hk_image_view.h"
 #include "hk_physical_device.h"
 #include "hk_shader.h"
@@ -795,41 +796,6 @@ hk_cmd_render_merge_flush_why(struct hk_cmd_buffer *cmd, const char *why)
    assert(!cmd->merge_cs);
 }
 
-/* Whether a barrier's destination scope includes input attachment reads,
- * which hk lowers to image reads: they never see tile contents.
- */
-static bool
-hk_reads_input_attachments(VkPipelineStageFlags2 dst, VkAccessFlags2 dst_access)
-{
-   return vk_filter_dst_access_flags2(dst, dst_access) &
-          VK_ACCESS_2_INPUT_ATTACHMENT_READ_BIT;
-}
-
-/* Whether a barrier between two render passes only orders attachment access,
- * which a single hardware render already orders in each tile.
- */
-static bool
-hk_render_merge_barrier(VkPipelineStageFlags2 src, VkPipelineStageFlags2 dst,
-                        VkAccessFlags2 src_access, VkAccessFlags2 dst_access)
-{
-   const VkPipelineStageFlags2 attachment =
-      VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT |
-      VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
-      VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
-   const VkAccessFlags2 attachment_access =
-      VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT |
-      VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT |
-      VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
-      VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
-
-   if (!src || !dst || (src & ~attachment) ||
-       (dst & ~(attachment | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT)))
-      return false;
-
-   return !(src_access & ~attachment_access) &&
-          !(dst_access & ~attachment_access);
-}
-
 /* Place the sync events recorded from index first onwards ahead of the open
  * render's events, after earlier ones placed there. */
 static void
@@ -888,20 +854,6 @@ hk_merge_expand_stages(VkPipelineStageFlags2 stages, bool source)
                 VK_PIPELINE_STAGE_2_RESOLVE_BIT | VK_PIPELINE_STAGE_2_CLEAR_BIT;
    return stages & ~(VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT |
                      VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT);
-}
-
-static bool
-hk_image_overlaps(const struct hk_image *a, const struct hk_image *b)
-{
-   for (unsigned p = 0; p < a->plane_count; ++p) {
-      for (unsigned q = 0; q < b->plane_count; ++q) {
-         uint64_t a0 = a->planes[p].addr, a1 = a0 + a->planes[p].layout.size_B;
-         uint64_t b0 = b->planes[q].addr, b1 = b0 + b->planes[q].layout.size_B;
-         if (a0 < b1 && b0 < a1)
-            return true;
-      }
-   }
-   return false;
 }
 
 /* Whether the image barrier being recorded may leave the open render R open.
@@ -997,7 +949,7 @@ hk_render_merge_image_barrier(struct hk_cmd_buffer *cmd, VkPipelineStageFlags2 s
       if (!target)
          continue;
       const struct hk_image *t = container_of(target, struct hk_image, vk);
-      if (t == image || t->planes[0].sparse_map || hk_image_overlaps(t, image))
+      if (t == image || t->planes[0].sparse_map || hk_images_overlap_va(t, image))
          return false;
    }
    return true;
@@ -1034,7 +986,7 @@ hk_cmd_sync_barrier_group(struct hk_cmd_buffer *cmd,
        */
       bool input_read = hk_reads_input_attachments(dst, dst_access);
       if (!input_read && ((!cmd->in_meta &&
-           hk_render_merge_barrier(src, dst, src_access, dst_access)) ||
+           hk_barrier_is_attachment_only(src, dst, src_access, dst_access)) ||
           (image_barrier = hk_render_merge_image_barrier(cmd, src, dst, dst_access)) ||
           (unrelated = !cmd->in_meta && !(xsrc & cmd->merge_reach)))) {
          cmd->merge_cs->merge_hoisted |= image_barrier;
@@ -1173,7 +1125,7 @@ hk_cmd_sync_barrier_group(struct hk_cmd_buffer *cmd,
    if (!cmd->sync_fallback && !cmd->in_meta && cmd->current_cs.gfx) {
       bool in_pass_attachment =
          !hk_reads_input_attachments(dst, raw_dst_access) &&
-         hk_render_merge_barrier(src, dst, raw_src_access, raw_dst_access) &&
+         hk_barrier_is_attachment_only(src, dst, raw_src_access, raw_dst_access) &&
          (!(dst & VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT) ||
           (!cmd->state.gfx.render.feedback && raw_dst_access != 0));
       bool in_pass_prerast_to_frag =
@@ -1202,8 +1154,8 @@ hk_cmd_sync_barrier_group(struct hk_cmd_buffer *cmd,
       .barrier_group = group,
       .att_only = !cmd->in_meta &&
                   !hk_reads_input_attachments(dst, raw_dst_access) &&
-                  hk_render_merge_barrier(src, dst, raw_src_access,
-                                          raw_dst_access) &&
+                  hk_barrier_is_attachment_only(src, dst, raw_src_access,
+                                                raw_dst_access) &&
                   !(dst & VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT),
    };
    hk_cmd_propagate_meta_init_barrier(cmd, src_stages, dst_stages);
@@ -1315,10 +1267,9 @@ hk_defer_empty_barriers(struct hk_cmd_buffer *cmd, const VkDependencyInfo *info)
     * without ALIAS cannot expose their cleared contents that way. */
    for (unsigned i = 0; i < HK_MAX_RTS + 2; ++i) {
       const struct vk_image *image = cmd->merge_key.image[i];
-      if (image && (image->tiling != VK_IMAGE_TILING_OPTIMAL ||
-                    image->external_handle_types ||
-                    (image->create_flags & (VK_IMAGE_CREATE_ALIAS_BIT |
-                                            VK_IMAGE_CREATE_SPARSE_BINDING_BIT))))
+      if (image &&
+          !hk_image_is_non_aliasable_optimal(
+             container_of(image, struct hk_image, vk)))
          return false;
    }
    for (unsigned i = 0; i < info->bufferMemoryBarrierCount; ++i) {
@@ -1371,91 +1322,11 @@ hk_cmd_deferred_rt_barriers_flush(struct hk_cmd_buffer *cmd)
 }
 
 static bool
-hk_rt_barrier_old_layout_is_strict_attachment(VkImageLayout layout,
-                                              VkImageAspectFlags aspects)
-{
-   if (!aspects)
-      return false;
-   u_foreach_bit(bit, aspects) {
-      VkImageAspectFlagBits a = BITFIELD_BIT(bit);
-      switch (layout) {
-      case VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL:
-         if (a != VK_IMAGE_ASPECT_COLOR_BIT)
-            return false;
-         break;
-      case VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL:
-         if (a != VK_IMAGE_ASPECT_DEPTH_BIT && a != VK_IMAGE_ASPECT_STENCIL_BIT)
-            return false;
-         break;
-      case VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL:
-      case VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_STENCIL_READ_ONLY_OPTIMAL:
-         if (a != VK_IMAGE_ASPECT_DEPTH_BIT)
-            return false;
-         break;
-      case VK_IMAGE_LAYOUT_STENCIL_ATTACHMENT_OPTIMAL:
-      case VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL:
-         if (a != VK_IMAGE_ASPECT_STENCIL_BIT)
-            return false;
-         break;
-      case VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL:
-         if (a != VK_IMAGE_ASPECT_COLOR_BIT && a != VK_IMAGE_ASPECT_DEPTH_BIT &&
-             a != VK_IMAGE_ASPECT_STENCIL_BIT)
-            return false;
-         break;
-      default:
-         return false;
-      }
-   }
-   return true;
-}
-
-static bool
-hk_rt_barrier_new_layout_is_srv(VkImageLayout layout,
-                                VkImageAspectFlags aspects)
-{
-   if (!aspects)
-      return false;
-   u_foreach_bit(bit, aspects) {
-      VkImageAspectFlagBits a = BITFIELD_BIT(bit);
-      switch (layout) {
-      case VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL:
-      case VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL:
-         if (a != VK_IMAGE_ASPECT_COLOR_BIT && a != VK_IMAGE_ASPECT_DEPTH_BIT &&
-             a != VK_IMAGE_ASPECT_STENCIL_BIT)
-            return false;
-         break;
-      case VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL:
-         if (a != VK_IMAGE_ASPECT_DEPTH_BIT && a != VK_IMAGE_ASPECT_STENCIL_BIT)
-            return false;
-         break;
-      case VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_OPTIMAL:
-      case VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL:
-         if (a != VK_IMAGE_ASPECT_DEPTH_BIT)
-            return false;
-         break;
-      case VK_IMAGE_LAYOUT_STENCIL_READ_ONLY_OPTIMAL:
-      case VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_STENCIL_READ_ONLY_OPTIMAL:
-         if (a != VK_IMAGE_ASPECT_STENCIL_BIT)
-            return false;
-         break;
-      default:
-         return false;
-      }
-   }
-   return true;
-}
-
-static bool
 hk_deferred_rt_image_matches_merge(const struct hk_cmd_buffer *cmd,
                                    const struct hk_image *image,
                                    VkImageAspectFlags aspects)
 {
-   if (!image || image->vk.tiling != VK_IMAGE_TILING_OPTIMAL ||
-       image->vk.external_handle_types || image->has_unsafe_alias ||
-       image->planes[0].sparse_map ||
-       (image->vk.create_flags &
-        (VK_IMAGE_CREATE_ALIAS_BIT | VK_IMAGE_CREATE_SPARSE_BINDING_BIT |
-         VK_IMAGE_CREATE_SPARSE_ALIASED_BIT)))
+   if (!hk_image_is_non_aliasable_optimal(image))
       return false;
 
    bool matched_att = false;
@@ -1465,7 +1336,7 @@ hk_deferred_rt_image_matches_merge(const struct hk_cmd_buffer *cmd,
          continue;
       const struct hk_image *t = container_of(target, struct hk_image, vk);
       if (t != image) {
-         if (t->planes[0].sparse_map || hk_image_overlaps(t, image))
+         if (t->planes[0].sparse_map || hk_images_overlap_va(t, image))
             return false;
          continue;
       }
@@ -1577,19 +1448,6 @@ hk_try_handle_deferred_rt_barriers(struct hk_cmd_buffer *cmd,
    const struct hk_deferred_rt_barrier *deferred =
       cmd->deferred_rt_barriers.data;
 
-   const VkPipelineStageFlags2 att_stages =
-      VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT |
-      VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
-      VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
-   const VkAccessFlags2 att_access =
-      VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT |
-      VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT |
-      VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
-      VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
-   const VkAccessFlags2 srv_read_access =
-      VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_SAMPLED_READ_BIT |
-      VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_UNIFORM_READ_BIT;
-
    uint8_t action[MAX_BATCH] = {0};
    uint32_t level_counts[MAX_BATCH] = {0};
    uint32_t layer_counts[MAX_BATCH] = {0};
@@ -1617,10 +1475,10 @@ hk_try_handle_deferred_rt_barriers(struct hk_cmd_buffer *cmd,
       level_counts[i] = lc;
       layer_counts[i] = ac;
 
-      /* Check raw API access masks (not vk_filter_*, which strips write
-       * accesses from dst and read accesses from src). */
-      const VkAccessFlags2 raw_src = b->srcAccessMask;
-      const VkAccessFlags2 raw_dst = b->dstAccessMask;
+      const enum hk_image_barrier_class bclass = hk_classify_image_barrier(
+         b->oldLayout, b->newLayout, b->subresourceRange.aspectMask,
+         b->srcStageMask, b->dstStageMask, b->srcAccessMask, b->dstAccessMask,
+         hk_merge_graphics_stages(), false);
 
       bool found_cancel = false;
       for (unsigned j = 0; j < deferred_count; ++j) {
@@ -1631,10 +1489,8 @@ hk_try_handle_deferred_rt_barriers(struct hk_cmd_buffer *cmd,
                 e->level_count == lc &&
                 e->base_layer == b->subresourceRange.baseArrayLayer &&
                 e->layer_count == ac && b->oldLayout == e->new_layout &&
-                b->newLayout == e->old_layout && !(raw_src & ~srv_read_access) &&
-                b->dstStageMask != 0 &&
-                !(b->dstStageMask & ~hk_merge_graphics_stages()) &&
-                !(raw_dst & ~att_access)) {
+                b->newLayout == e->old_layout &&
+                bclass == HK_IMG_BARRIER_SRV_TO_RT) {
                matched[j] = true;
                action[i] = HK_DEFERRED_RT_CANCEL;
                cancel_count++;
@@ -1644,25 +1500,16 @@ hk_try_handle_deferred_rt_barriers(struct hk_cmd_buffer *cmd,
                break;
             }
             return false;
-         } else if (hk_image_overlaps(e->image, image)) {
+         } else if (hk_images_overlap_va(e->image, image)) {
             return false;
          }
       }
       if (found_cancel)
          continue;
 
-      if (b->oldLayout != b->newLayout &&
-          hk_rt_barrier_old_layout_is_strict_attachment(
-             b->oldLayout, b->subresourceRange.aspectMask) &&
-          hk_rt_barrier_new_layout_is_srv(b->newLayout,
-                                          b->subresourceRange.aspectMask) &&
+      if (bclass == HK_IMG_BARRIER_RT_TO_SRV &&
           hk_deferred_rt_image_matches_merge(cmd, image,
-                                             b->subresourceRange.aspectMask) &&
-          b->srcStageMask != 0 &&
-          !(b->srcStageMask &
-            ~(att_stages | VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT)) &&
-          !(raw_src & ~att_access) && b->dstStageMask != 0 &&
-          !(raw_dst & ~srv_read_access)) {
+                                             b->subresourceRange.aspectMask)) {
          action[i] = HK_DEFERRED_RT_DEFER;
          defer_count++;
       } else {
@@ -1693,7 +1540,7 @@ hk_try_handle_deferred_rt_barriers(struct hk_cmd_buffer *cmd,
              action[j] == HK_DEFERRED_RT_KEEP)
             continue;
          VK_FROM_HANDLE(hk_image, img_j, info->pImageMemoryBarriers[j].image);
-         if (img_i == img_j || hk_image_overlaps(img_i, img_j))
+         if (img_i == img_j || hk_images_overlap_va(img_i, img_j))
             return false;
       }
    }
@@ -1713,8 +1560,8 @@ hk_try_handle_deferred_rt_barriers(struct hk_cmd_buffer *cmd,
          hk_merge_expand_stages(b->srcStageMask, true);
       const VkPipelineStageFlags2 xdst =
          hk_merge_expand_stages(b->dstStageMask, false);
-      bool att_bar = hk_render_merge_barrier(b->srcStageMask, b->dstStageMask,
-                                             b->srcAccessMask, b->dstAccessMask);
+      bool att_bar = hk_barrier_is_attachment_only(
+         b->srcStageMask, b->dstStageMask, b->srcAccessMask, b->dstAccessMask);
       bool img_bar = false;
       if (!att_bar) {
          cmd->barrier_image = image;
