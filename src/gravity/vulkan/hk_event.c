@@ -225,27 +225,18 @@ hk_CmdSetEvent2(VkCommandBuffer commandBuffer, VkEvent _event,
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
    VK_FROM_HANDLE(hk_event, event, _event);
 
-   if (unlikely(cmd->deferred_rt_barriers.size))
-      hk_cmd_render_merge_flush(cmd);
-
    hk_event_invalidate_undefined_barriers(cmd, pDependencyInfo);
 
    /* Device-only events are never queried by the host, and hk_CmdWaitEvents2
     * enforces the matching VkDependencyInfo via pipeline barriers.
     */
-   if (event->device_only)
+   if (event->device_only) {
+      hk_cmd_note_use(cmd, HK_USE_DEVICE_EVENT, NULL, NULL, NULL, NULL);
       return;
+   }
 
    hk_apple9_end_native_batch(cmd);
-
-   /* Flush deferred clears and metadata initializations before setting a
-    * host-visible event so the host cannot observe VK_EVENT_SET ahead of
-    * deferred clear work emitted at vkEndCommandBuffer().
-    */
-   if (unlikely(cmd->pending_clears.size))
-      hk_cmd_flush_all_pending_clears(cmd, HK_SYNC_COMPUTE);
-   if (unlikely(cmd->pending_meta_inits.size))
-      hk_cmd_flush_all_meta_inits(cmd, HK_SYNC_COMPUTE);
+   hk_cmd_note_use(cmd, HK_USE_ALL, NULL, NULL, NULL, NULL);
 
    VkPipelineStageFlags2 src_stages = 0;
    VkAccessFlags2 src_access = 0;
@@ -273,20 +264,13 @@ hk_CmdResetEvent2(VkCommandBuffer commandBuffer, VkEvent _event,
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
    VK_FROM_HANDLE(hk_event, event, _event);
 
-   if (unlikely(cmd->deferred_rt_barriers.size))
-      hk_cmd_render_merge_flush(cmd);
-
-   if (event->device_only)
+   if (event->device_only) {
+      hk_cmd_note_use(cmd, HK_USE_DEVICE_EVENT, NULL, NULL, NULL, NULL);
       return;
+   }
 
    hk_apple9_end_native_batch(cmd);
-
-   /* Flush deferred clears before resetting a host-visible event so the host
-    * cannot observe VK_EVENT_RESET ahead of deferred clear work in stageMask
-    * emitted at vkEndCommandBuffer().
-    */
-   if (unlikely(cmd->pending_clears.size))
-      hk_cmd_flush_all_pending_clears(cmd, HK_SYNC_COMPUTE);
+   hk_cmd_note_use(cmd, HK_USE_ALL, NULL, NULL, NULL, NULL);
 
    perf_debug(cmd, "Reset event");
    if (hk_sync_stage_mask(stageMask, true)) {
@@ -312,9 +296,6 @@ hk_CmdWaitEvents2(VkCommandBuffer commandBuffer, uint32_t eventCount,
    if (!cmd->in_meta)
       hk_feedback_invalidate(cmd);
 
-   if (unlikely(cmd->deferred_rt_barriers.size))
-      hk_cmd_render_merge_flush(cmd);
-
    hk_apple9_end_native_batch(cmd);
 
    if (HK_PERF(dev, NOBARRIER))
@@ -322,61 +303,8 @@ hk_CmdWaitEvents2(VkCommandBuffer commandBuffer, uint32_t eventCount,
 
    perf_debug(cmd, "Wait events");
    hk_cs_end_hint(cmd, HK_CS_END_EVENT);
+   hk_cmd_note_use(cmd, HK_USE_MERGE_FENCE, NULL, NULL, NULL, NULL);
 
-   if (!cmd->in_meta && unlikely(cmd->pending_clears.size)) {
-      for (uint32_t e = 0; e < eventCount && cmd->pending_clears.size; ++e)
-         hk_cmd_handle_pending_clear_dependency(cmd, &pDependencyInfos[e]);
-   }
-
-   if (!cmd->in_meta && unlikely(cmd->pending_meta_inits.size)) {
-      for (uint32_t e = 0; e < eventCount; ++e) {
-         const VkDependencyInfo *info = &pDependencyInfos[e];
-         if (info->memoryBarrierCount || info->bufferMemoryBarrierCount)
-            hk_cmd_flush_meta_inits_aliasable(cmd, 0);
-         for (unsigned i = 0; i < info->imageMemoryBarrierCount; ++i) {
-            const VkImageMemoryBarrier2 *b = &info->pImageMemoryBarriers[i];
-            const struct hk_image *image = hk_image_from_handle(b->image);
-            if (b->oldLayout == VK_IMAGE_LAYOUT_UNDEFINED)
-               hk_cmd_flush_meta_inits_for_image_aliases(cmd, image, 0);
-            else
-               hk_cmd_flush_meta_inits_for_image(cmd, image, 0);
-         }
-      }
-   }
-
-   uint32_t group = ++cmd->sync_next_group;
-   assert(group != 0);
-   for (uint32_t e = 0; e < eventCount; ++e) {
-      const VkDependencyInfo *info = &pDependencyInfos[e];
-      if (cmd->empty_barriers.size)
-         hk_cmd_render_merge_flush(cmd);
-
-      for (unsigned i = 0; i < info->memoryBarrierCount; ++i) {
-         const VkMemoryBarrier2 *b = &info->pMemoryBarriers[i];
-         hk_cmd_sync_barrier_group(cmd, b->srcStageMask, b->dstStageMask,
-                                   b->srcAccessMask, b->dstAccessMask, group);
-      }
-      for (unsigned i = 0; i < info->bufferMemoryBarrierCount; ++i) {
-         const VkBufferMemoryBarrier2 *b = &info->pBufferMemoryBarriers[i];
-         hk_cmd_sync_barrier_group(cmd, b->srcStageMask, b->dstStageMask,
-                                   b->srcAccessMask, b->dstAccessMask, group);
-      }
-      for (unsigned i = 0; i < info->imageMemoryBarrierCount; ++i) {
-         const VkImageMemoryBarrier2 *b = &info->pImageMemoryBarriers[i];
-         cmd->barrier_image = hk_image_from_handle(b->image);
-         cmd->barrier_qfot = b->srcQueueFamilyIndex != b->dstQueueFamilyIndex;
-         hk_cmd_sync_barrier_group(cmd, b->srcStageMask, b->dstStageMask,
-                                   b->srcAccessMask, b->dstAccessMask, group);
-      }
-      cmd->barrier_image = NULL;
-   }
-
-   for (uint32_t e = 0; e < eventCount; ++e) {
-      const VkDependencyInfo *info = &pDependencyInfos[e];
-      for (unsigned i = 0; i < info->imageMemoryBarrierCount; ++i) {
-         const VkImageMemoryBarrier2 *b = &info->pImageMemoryBarriers[i];
-         if (b->oldLayout == VK_IMAGE_LAYOUT_UNDEFINED)
-            hk_cmd_record_undefined_meta_init(cmd, b);
-      }
-   }
+   for (uint32_t e = 0; e < eventCount; ++e)
+      hk_cmd_record_dependency(cmd, &pDependencyInfos[e]);
 }

@@ -464,7 +464,7 @@ hk_CmdResetQueryPool(VkCommandBuffer commandBuffer, VkQueryPool queryPool,
                      uint32_t firstQuery, uint32_t queryCount)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
-   hk_cmd_render_merge_flush(cmd);
+   hk_cmd_note_use(cmd, HK_USE_MERGE_FENCE, NULL, NULL, NULL, NULL);
    VK_FROM_HANDLE(hk_query_pool, pool, queryPool);
 
    hk_flush_if_timestamp(cmd, pool);
@@ -493,25 +493,10 @@ hk_CmdWriteTimestamp2(VkCommandBuffer commandBuffer,
                       uint32_t query)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
-   hk_cmd_render_merge_flush(cmd);
    hk_apple9_end_native_batch(cmd);
    unsigned stage_mask = hk_sync_stage_mask(stage, true);
-   if (unlikely(cmd->pending_clears.size)) {
-      if (!cmd->rendering) {
-         hk_cmd_flush_all_pending_clears(cmd, 0);
-      } else if (hk_cmd_has_pending_clears_for_stages(cmd, stage_mask)) {
-         /* Split the active render stream before flushing matching deferred
-          * clears onto CDM so the timestamp records after both earlier draws
-          * in this render pass and the flushed clears (HK_CS_END_QUERY
-          * prevents hk_optimize_empty_vdm() from re-deferring).
-          */
-         if (cmd->current_cs.gfx) {
-            hk_cs_end_hint(cmd, HK_CS_END_QUERY);
-            hk_cmd_buffer_end_graphics(cmd);
-         }
-         hk_cmd_flush_pending_clears_for_stages(cmd, stage_mask, 0);
-      }
-   }
+   if (!cmd->rendering)
+      hk_cmd_note_timestamp_use(cmd, stage_mask);
    VK_FROM_HANDLE(hk_query_pool, pool, queryPool);
 
    uint64_t report_addr = hk_query_report_addr(pool, query);
@@ -544,6 +529,8 @@ hk_CmdWriteTimestamp2(VkCommandBuffer commandBuffer,
           * flushes so it cannot become visible before earlier queries complete.
           */
          ts_scope = HK_SYNC_ALL_DOMAINS;
+      cmd->state.gfx.render.ts_stages |= stage_mask;
+      cmd->state.gfx.render.ts_scope |= ts_scope;
    } else {
       const unsigned compute = HK_SYNC_COMPUTE | HK_SYNC_DISPATCH_INDIRECT;
       if (stage_mask && !(stage_mask & ~compute)) {
@@ -750,7 +737,7 @@ hk_CmdBeginQueryIndexedEXT(VkCommandBuffer commandBuffer, VkQueryPool queryPool,
                            uint32_t index)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
-   hk_cmd_render_merge_flush(cmd);
+   hk_cmd_note_use(cmd, HK_USE_MERGE_FENCE, NULL, NULL, NULL, NULL);
    VK_FROM_HANDLE(hk_query_pool, pool, queryPool);
 
    hk_cmd_begin_end_query(cmd, pool, query, index, flags, false);
@@ -761,7 +748,7 @@ hk_CmdEndQueryIndexedEXT(VkCommandBuffer commandBuffer, VkQueryPool queryPool,
                          uint32_t query, uint32_t index)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
-   hk_cmd_render_merge_flush(cmd);
+   hk_cmd_note_use(cmd, HK_USE_MERGE_FENCE, NULL, NULL, NULL, NULL);
    VK_FROM_HANDLE(hk_query_pool, pool, queryPool);
 
    hk_cmd_begin_end_query(cmd, pool, query, index, 0, true);
@@ -907,7 +894,6 @@ hk_CmdCopyQueryPoolResults(VkCommandBuffer commandBuffer, VkQueryPool queryPool,
                            VkDeviceSize stride, VkQueryResultFlags flags)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
-   hk_cmd_render_merge_flush(cmd);
    VK_FROM_HANDLE(hk_query_pool, pool, queryPool);
    VK_FROM_HANDLE(hk_buffer, dst_buffer, dstBuffer);
 
@@ -922,10 +908,7 @@ hk_CmdCopyQueryPoolResults(VkCommandBuffer commandBuffer, VkQueryPool queryPool,
       hk_cmd_buffer_end_compute(cmd);
    }
 
-   if (!cmd->in_meta && unlikely(cmd->pending_clears.size))
-      hk_cmd_flush_pending_clears_for_buffer(cmd, dst_buffer, HK_SYNC_TRANSFER);
-   if (!cmd->in_meta && unlikely(cmd->pending_meta_inits.size))
-      hk_cmd_flush_meta_inits_for_buffer(cmd, dst_buffer, HK_SYNC_TRANSFER);
+   hk_cmd_note_use(cmd, HK_USE_MERGE_FENCE, NULL, NULL, dst_buffer, NULL);
 
    /* Query copies may read timestamps or query results without an API barrier
     * (e.g. VK_QUERY_RESULT_WAIT_BIT). Wait on all prior producers before the

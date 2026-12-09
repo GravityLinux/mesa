@@ -1078,6 +1078,9 @@ main(int argc, char **argv)
          CHECK(hcmd);
          hcmd->vk.base.device = &dev->vk;
          hcmd->sync_events = UTIL_DYNARRAY_INIT;
+         hcmd->ops = UTIL_DYNARRAY_INIT;
+         hcmd->rp_ops = UTIL_DYNARRAY_INIT;
+         hcmd->current_cdm_op_idx = UINT32_MAX;
          for (unsigned i = 0; i < ARRAY_SIZE(host_cases); ++i) {
             hcmd->render_host_flush_required = false;
             hk_cmd_sync_barrier(hcmd, host_cases[i].src, host_cases[i].dst,
@@ -1086,7 +1089,8 @@ main(int argc, char **argv)
          }
          util_dynarray_fini(&hcmd->sync_events);
          util_dynarray_fini(&hcmd->sync_remap);
-         util_dynarray_fini(&hcmd->sync_first_event);
+         util_dynarray_fini(&hcmd->ops);
+         util_dynarray_fini(&hcmd->rp_ops);
          free(hcmd);
       }
 
@@ -1126,6 +1130,9 @@ main(int argc, char **argv)
          hcmd->vk.state = MESA_VK_COMMAND_BUFFER_STATE_RECORDING;
          list_inithead(&hcmd->control_streams);
          hcmd->sync_events = UTIL_DYNARRAY_INIT;
+         hcmd->ops = UTIL_DYNARRAY_INIT;
+         hcmd->rp_ops = UTIL_DYNARRAY_INIT;
+         hcmd->current_cdm_op_idx = UINT32_MAX;
          if (mode == 0 || mode == 2) {
             hk_cmd_sync_barrier(hcmd, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
                                 VK_PIPELINE_STAGE_2_HOST_BIT,
@@ -1158,7 +1165,8 @@ main(int argc, char **argv)
          }
          util_dynarray_fini(&hcmd->sync_events);
          util_dynarray_fini(&hcmd->sync_remap);
-         util_dynarray_fini(&hcmd->sync_first_event);
+         util_dynarray_fini(&hcmd->ops);
+         util_dynarray_fini(&hcmd->rp_ops);
          free(hcmd);
       }
       pthread_mutex_destroy(&dev->dev.bo_cache.lock);

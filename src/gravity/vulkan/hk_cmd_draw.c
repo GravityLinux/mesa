@@ -3634,7 +3634,7 @@ hk_CmdBeginConditionalRenderingEXT(
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
    VK_FROM_HANDLE(hk_buffer, buffer, pConditionalRenderingBegin->buffer);
-   hk_cmd_render_merge_flush(cmd);
+   hk_cmd_note_use(cmd, HK_USE_MERGE_FENCE, NULL, NULL, NULL, NULL);
 
    uint64_t predicate =
       hk_buffer_address(buffer, pConditionalRenderingBegin->offset, true);
@@ -3649,7 +3649,7 @@ VKAPI_ATTR void VKAPI_CALL
 hk_CmdEndConditionalRenderingEXT(VkCommandBuffer commandBuffer)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
-   hk_cmd_render_merge_flush(cmd);
+   hk_cmd_note_use(cmd, HK_USE_MERGE_FENCE, NULL, NULL, NULL, NULL);
    cmd->state.cond_render.active = false;
 }
 

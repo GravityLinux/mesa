@@ -108,7 +108,6 @@ static void
 hk_meta_begin(struct hk_cmd_buffer *cmd, struct hk_meta_save *save,
               VkPipelineBindPoint bind_point)
 {
-   hk_cmd_flush_empty_clears(cmd);
    struct hk_descriptor_state *desc = hk_get_descriptors_state(cmd, bind_point);
 
    if (bind_point == VK_PIPELINE_BIND_POINT_GRAPHICS) {
@@ -150,12 +149,12 @@ hk_meta_begin(struct hk_cmd_buffer *cmd, struct hk_meta_save *save,
    hk_feedback_invalidate(cmd);
    cmd->in_meta = true;
    cmd->sync_scope = HK_SYNC_TRANSFER;
-   /* Its compute work may run ahead of a render kept open for merging. */
-   cmd->merge_move_stage = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT |
-                           VK_PIPELINE_STAGE_2_COPY_BIT |
-                           VK_PIPELINE_STAGE_2_BLIT_BIT |
-                           VK_PIPELINE_STAGE_2_RESOLVE_BIT |
-                           VK_PIPELINE_STAGE_2_CLEAR_BIT;
+   /* Its compute work may run ahead of a render pass when independent. */
+   cmd->cdm_move_stage = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT |
+                         VK_PIPELINE_STAGE_2_COPY_BIT |
+                         VK_PIPELINE_STAGE_2_BLIT_BIT |
+                         VK_PIPELINE_STAGE_2_RESOLVE_BIT |
+                         VK_PIPELINE_STAGE_2_CLEAR_BIT;
 }
 
 static void
@@ -245,7 +244,7 @@ hk_meta_end(struct hk_cmd_buffer *cmd, struct hk_meta_save *save,
    memcpy(desc->root.push, save->push, sizeof(save->push));
    cmd->in_meta = false;
    cmd->sync_scope = 0;
-   cmd->merge_move_stage = 0;
+   cmd->cdm_move_stage = 0;
 }
 
 static inline struct vk_meta_copy_image_properties
@@ -290,7 +289,6 @@ hk_meta_decompress(struct hk_cmd_buffer *cmd, struct hk_image *image,
                 ? HK_FEEDBACK_HIT
                 : HK_FEEDBACK_ERR;
 
-   hk_cmd_render_merge_flush(cmd);
    hk_cmd_buffer_end_compute(cmd);
    hk_cmd_sync_barrier(
       cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
@@ -1503,18 +1501,8 @@ hk_CmdBlitImage2(VkCommandBuffer commandBuffer,
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    perf_debug(cmd, "Blit image");
 
-   if (unlikely(cmd->pending_clears.size)) {
-      hk_cmd_flush_pending_clears_for_image(
-         cmd, hk_image_from_handle(pBlitImageInfo->srcImage), HK_SYNC_ALL);
-      hk_cmd_flush_pending_clears_for_image(
-         cmd, hk_image_from_handle(pBlitImageInfo->dstImage), HK_SYNC_ALL);
-   }
-   if (unlikely(cmd->pending_meta_inits.size)) {
-      hk_cmd_flush_meta_inits_for_image(
-         cmd, hk_image_from_handle(pBlitImageInfo->srcImage), HK_SYNC_ALL);
-      hk_cmd_flush_meta_inits_for_image(
-         cmd, hk_image_from_handle(pBlitImageInfo->dstImage), HK_SYNC_ALL);
-   }
+   hk_cmd_note_use(cmd, 0, hk_image_from_handle(pBlitImageInfo->srcImage),
+                   hk_image_from_handle(pBlitImageInfo->dstImage), NULL, NULL);
 
    struct hk_meta_save save;
    hk_meta_begin(cmd, &save, VK_PIPELINE_BIND_POINT_GRAPHICS);
@@ -1530,18 +1518,8 @@ hk_CmdResolveImage2(VkCommandBuffer commandBuffer,
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    perf_debug(cmd, "Resolve");
 
-   if (unlikely(cmd->pending_clears.size)) {
-      hk_cmd_flush_pending_clears_for_image(
-         cmd, hk_image_from_handle(pResolveImageInfo->srcImage), HK_SYNC_ALL);
-      hk_cmd_flush_pending_clears_for_image(
-         cmd, hk_image_from_handle(pResolveImageInfo->dstImage), HK_SYNC_ALL);
-   }
-   if (unlikely(cmd->pending_meta_inits.size)) {
-      hk_cmd_flush_meta_inits_for_image(
-         cmd, hk_image_from_handle(pResolveImageInfo->srcImage), HK_SYNC_ALL);
-      hk_cmd_flush_meta_inits_for_image(
-         cmd, hk_image_from_handle(pResolveImageInfo->dstImage), HK_SYNC_ALL);
-   }
+   hk_cmd_note_use(cmd, 0, hk_image_from_handle(pResolveImageInfo->srcImage),
+                   hk_image_from_handle(pResolveImageInfo->dstImage), NULL, NULL);
 
    struct hk_meta_save save;
    hk_meta_begin(cmd, &save, VK_PIPELINE_BIND_POINT_GRAPHICS);
@@ -1584,10 +1562,10 @@ static void
 hk_cmd_copy(struct hk_cmd_buffer *cmd, uint64_t dst, uint64_t src, size_t size)
 {
    unsigned saved_scope = cmd->sync_scope;
-   VkPipelineStageFlags2 saved_move = cmd->merge_move_stage;
+   VkPipelineStageFlags2 saved_move = cmd->cdm_move_stage;
    cmd->sync_scope = HK_SYNC_TRANSFER;
-   cmd->merge_move_stage = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT |
-                           VK_PIPELINE_STAGE_2_COPY_BIT;
+   cmd->cdm_move_stage = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT |
+                         VK_PIPELINE_STAGE_2_COPY_BIT;
    /* Use vectorized copies for as much of the buffer as possible. This requires
     * that dst, src, and size are all properly aligned. Failing to check for
     * alignment on the buffers causes subtle and hard-to-debug issues!
@@ -1617,7 +1595,7 @@ hk_cmd_copy(struct hk_cmd_buffer *cmd, uint64_t dst, uint64_t src, size_t size)
       src += chunk;
       size -= chunk;
    }
-   cmd->merge_move_stage = saved_move;
+   cmd->cdm_move_stage = saved_move;
    cmd->sync_scope = saved_scope;
 }
 
@@ -1625,18 +1603,10 @@ VKAPI_ATTR void VKAPI_CALL
 hk_CmdCopyBuffer2(VkCommandBuffer commandBuffer, const VkCopyBufferInfo2 *info)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
-   hk_cmd_flush_empty_clears(cmd);
    /* Buffer destinations may alias image storage or its compression metadata. */
-   if (!cmd->in_meta && unlikely(cmd->pending_clears.size)) {
-      hk_cmd_flush_pending_clears_for_buffer(
-         cmd, hk_buffer_from_handle(info->srcBuffer), HK_SYNC_TRANSFER);
-      hk_cmd_flush_pending_clears_for_buffer(
-         cmd, hk_buffer_from_handle(info->dstBuffer), HK_SYNC_TRANSFER);
-   }
-   if (!cmd->in_meta && unlikely(cmd->pending_meta_inits.size)) {
-      hk_cmd_flush_meta_inits_for_buffer(
-         cmd, hk_buffer_from_handle(info->dstBuffer), HK_SYNC_TRANSFER);
-   }
+   hk_cmd_note_use(cmd, 0, NULL, NULL,
+                   hk_buffer_from_handle(info->srcBuffer),
+                   hk_buffer_from_handle(info->dstBuffer));
    hk_feedback_invalidate(cmd);
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
 
@@ -1671,14 +1641,9 @@ hk_CmdCopyBufferToImage2(VkCommandBuffer commandBuffer,
    VK_FROM_HANDLE(hk_image, dst_image, pCopyBufferToImageInfo->dstImage);
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
 
-   if (unlikely(cmd->pending_clears.size)) {
-      hk_cmd_flush_pending_clears_for_buffer(
-         cmd, hk_buffer_from_handle(pCopyBufferToImageInfo->srcBuffer),
-         HK_SYNC_ALL);
-      hk_cmd_flush_pending_clears_for_image(cmd, dst_image, HK_SYNC_ALL);
-   }
-   if (unlikely(cmd->pending_meta_inits.size))
-      hk_cmd_flush_meta_inits_for_image(cmd, dst_image, HK_SYNC_ALL);
+   hk_cmd_note_use(cmd, 0, dst_image, NULL,
+                   hk_buffer_from_handle(pCopyBufferToImageInfo->srcBuffer),
+                   NULL);
 
    bool gfx = hk_copy_requires_gfx(dst_image);
    VkPipelineBindPoint bind_point = hk_bind_point(gfx);
@@ -1708,18 +1673,9 @@ hk_CmdCopyImageToBuffer2(VkCommandBuffer commandBuffer,
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    VK_FROM_HANDLE(hk_image, src_image, pCopyImageToBufferInfo->srcImage);
 
-   if (unlikely(cmd->pending_clears.size)) {
-      hk_cmd_flush_pending_clears_for_image(cmd, src_image, HK_SYNC_ALL);
-      hk_cmd_flush_pending_clears_for_buffer(
-         cmd, hk_buffer_from_handle(pCopyImageToBufferInfo->dstBuffer),
-         HK_SYNC_ALL);
-   }
-   if (unlikely(cmd->pending_meta_inits.size)) {
-      hk_cmd_flush_meta_inits_for_image(cmd, src_image, HK_SYNC_ALL);
-      hk_cmd_flush_meta_inits_for_buffer(
-         cmd, hk_buffer_from_handle(pCopyImageToBufferInfo->dstBuffer),
-         HK_SYNC_ALL);
-   }
+   hk_cmd_note_use(cmd, 0, src_image, NULL,
+                   hk_buffer_from_handle(pCopyImageToBufferInfo->dstBuffer),
+                   NULL);
 
    struct hk_meta_save save;
    hk_meta_begin(cmd, &save, VK_PIPELINE_BIND_POINT_COMPUTE);
@@ -2018,14 +1974,7 @@ hk_CmdCopyImage2(VkCommandBuffer commandBuffer,
    VK_FROM_HANDLE(hk_image, dst_image, pCopyImageInfo->dstImage);
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
 
-   if (unlikely(cmd->pending_clears.size)) {
-      hk_cmd_flush_pending_clears_for_image(cmd, src_image, HK_SYNC_ALL);
-      hk_cmd_flush_pending_clears_for_image(cmd, dst_image, HK_SYNC_ALL);
-   }
-   if (unlikely(cmd->pending_meta_inits.size)) {
-      hk_cmd_flush_meta_inits_for_image(cmd, src_image, HK_SYNC_ALL);
-      hk_cmd_flush_meta_inits_for_image(cmd, dst_image, HK_SYNC_ALL);
-   }
+   hk_cmd_note_use(cmd, 0, src_image, dst_image, NULL, NULL);
    bool gfx = hk_copy_requires_gfx(dst_image);
    bool block_copy =
       util_format_is_compressed(src_image->planes[0].layout.format) ||
@@ -2060,14 +2009,10 @@ hk_CmdFillBuffer(VkCommandBuffer commandBuffer, VkBuffer dstBuffer,
                  VkDeviceSize dstOffset, VkDeviceSize dstRange, uint32_t data)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
-   hk_cmd_flush_empty_clears(cmd);
    /* Buffer destinations may alias image storage or its compression metadata. */
    hk_feedback_invalidate(cmd);
    VK_FROM_HANDLE(hk_buffer, buffer, dstBuffer);
-   if (!cmd->in_meta && unlikely(cmd->pending_clears.size))
-      hk_cmd_flush_pending_clears_for_buffer(cmd, buffer, HK_SYNC_TRANSFER);
-   if (!cmd->in_meta && unlikely(cmd->pending_meta_inits.size))
-      hk_cmd_flush_meta_inits_for_buffer(cmd, buffer, HK_SYNC_TRANSFER);
+   hk_cmd_note_use(cmd, 0, NULL, NULL, buffer, NULL);
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
 
    size_t range = vk_buffer_range(&buffer->vk, dstOffset, dstRange);
@@ -2075,11 +2020,11 @@ hk_CmdFillBuffer(VkCommandBuffer commandBuffer, VkBuffer dstBuffer,
       vk_meta_buffer_address(&dev->vk, dstBuffer, dstOffset, dstRange);
 
    unsigned saved_scope = cmd->sync_scope;
-   VkPipelineStageFlags2 saved_move = cmd->merge_move_stage;
+   VkPipelineStageFlags2 saved_move = cmd->cdm_move_stage;
    cmd->sync_scope = HK_SYNC_TRANSFER;
-   cmd->merge_move_stage = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT |
-                           VK_PIPELINE_STAGE_2_CLEAR_BIT |
-                           VK_PIPELINE_STAGE_2_COPY_BIT;
+   cmd->cdm_move_stage = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT |
+                         VK_PIPELINE_STAGE_2_CLEAR_BIT |
+                         VK_PIPELINE_STAGE_2_COPY_BIT;
 
    if (util_is_aligned(addr, 16) && util_is_aligned(range, 16)) {
       const uint64_t max_uint4s = 1ull << 26; /* 1 GiB per dispatch */
@@ -2101,7 +2046,7 @@ hk_CmdFillBuffer(VkCommandBuffer commandBuffer, VkBuffer dstBuffer,
          u32s -= chunk;
       }
    }
-   cmd->merge_move_stage = saved_move;
+   cmd->cdm_move_stage = saved_move;
    cmd->sync_scope = saved_scope;
 }
 
@@ -2111,14 +2056,10 @@ hk_CmdUpdateBuffer(VkCommandBuffer commandBuffer, VkBuffer dstBuffer,
                    const void *pData)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
-   hk_cmd_flush_empty_clears(cmd);
    /* Buffer destinations may alias image storage or its compression metadata. */
    hk_feedback_invalidate(cmd);
    VK_FROM_HANDLE(hk_buffer, buffer, dstBuffer);
-   if (!cmd->in_meta && unlikely(cmd->pending_clears.size))
-      hk_cmd_flush_pending_clears_for_buffer(cmd, buffer, HK_SYNC_TRANSFER);
-   if (!cmd->in_meta && unlikely(cmd->pending_meta_inits.size))
-      hk_cmd_flush_meta_inits_for_buffer(cmd, buffer, HK_SYNC_TRANSFER);
+   hk_cmd_note_use(cmd, 0, NULL, NULL, buffer, NULL);
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    size_t range = vk_buffer_range(&buffer->vk, dstOffset, dstRange);
 

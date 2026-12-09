@@ -1220,9 +1220,9 @@ hk_apple9_select_mesh_rast(struct hk_cmd_buffer *cmd,
  * helper loads/stores them. Immutable pool storage can also be shared by later
  * renders with identical inputs until the command buffer is reset. */
 static bool
-hk_apple9_render_inputs(struct hk_cmd_buffer *cmd, const VkRenderingInfo *info)
+hk_apple9_render_inputs(struct hk_cmd_buffer *cmd,
+                        struct hk_rendering_state *render)
 {
-   struct hk_rendering_state *render = &cmd->state.gfx.render;
    if (render->apple9_arguments)
       return true;
 
@@ -1234,8 +1234,7 @@ hk_apple9_render_inputs(struct hk_cmd_buffer *cmd, const VkRenderingInfo *info)
       const struct hk_image_view *view = render->color_att[rt].iview;
       if (!view)
          continue;
-      memcpy(&params[16 + rt * 4],
-             &info->pColorAttachments[rt].clearValue.color, 16);
+      memcpy(&params[16 + rt * 4], render->color_att[rt].clear_colour, 16);
       memcpy(dimensions[rt], view->apple9_render[layered].dimensions, 16);
       dimensions[rt][4] = samples;
    }
@@ -1265,11 +1264,11 @@ hk_apple9_render_inputs(struct hk_cmd_buffer *cmd, const VkRenderingInfo *info)
 }
 
 struct hk_bg_eot
-hk_apple9_build_bg_eot(struct hk_cmd_buffer *cmd, const VkRenderingInfo *info,
+hk_apple9_build_bg_eot(struct hk_cmd_buffer *cmd,
+                       struct hk_rendering_state *render,
                        bool store, bool partial, bool incomplete)
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
-   struct hk_rendering_state *render = &cmd->state.gfx.render;
    /* Keys are hashed as bytes, including padding. */
    struct agx_apple9_tilebuffer_key key;
    memset(&key, 0, sizeof(key));
@@ -1292,14 +1291,14 @@ hk_apple9_build_bg_eot(struct hk_cmd_buffer *cmd, const VkRenderingInfo *info,
       tile_bytes += 4 * agx_apple9_color_words(key.formats[rt]);
       if (!view)
          continue;
-      const VkRenderingAttachmentInfo *att = &info->pColorAttachments[rt];
+      const struct hk_attachment *att = &render->color_att[rt];
       bool load =
-         partial || incomplete || att->loadOp == VK_ATTACHMENT_LOAD_OP_LOAD;
-      bool clear = !load && att->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR;
+         partial || incomplete || att->load_op == VK_ATTACHMENT_LOAD_OP_LOAD;
+      bool clear = !load && att->load_op == VK_ATTACHMENT_LOAD_OP_CLEAR;
       bool write =
          !(render->no_store_color_mask & BITFIELD_BIT(rt)) &&
-         (partial || att->storeOp == VK_ATTACHMENT_STORE_OP_STORE ||
-          att->resolveMode != VK_RESOLVE_MODE_NONE);
+         (partial || att->store_op == VK_ATTACHMENT_STORE_OP_STORE ||
+          att->resolve_mode != VK_RESOLVE_MODE_NONE);
       if (store && !partial && (render->hw_resolve_mask & BITFIELD_BIT(rt))) {
          /* Native HW EOT PBE resolve exports binding (8 + rt) directly into
           * the 1x resolve attachment; only keep the MSAA store (binding rt)
@@ -1308,7 +1307,7 @@ hk_apple9_build_bg_eot(struct hk_cmd_buffer *cmd, const VkRenderingInfo *info,
          if (render->hw_resolve_sample0_mask & BITFIELD_BIT(rt))
             key.resolve_sample0_mask |= BITFIELD_BIT(rt);
          write = !(render->no_store_color_mask & BITFIELD_BIT(rt)) &&
-                 att->storeOp == VK_ATTACHMENT_STORE_OP_STORE;
+                 att->store_op == VK_ATTACHMENT_STORE_OP_STORE;
       }
       if (store ? write : (load || clear))
          key.mask |= BITFIELD_BIT(rt);
@@ -1329,7 +1328,7 @@ hk_apple9_build_bg_eot(struct hk_cmd_buffer *cmd, const VkRenderingInfo *info,
       goto fail;
    const struct agx_shader_info *part_info = &helper->info;
    error = VK_ERROR_OUT_OF_DEVICE_MEMORY;
-   if (!hk_apple9_render_inputs(cmd, info))
+   if (!hk_apple9_render_inputs(cmd, render))
       goto fail;
    const unsigned table_slots = key.resolve_1x_mask ? 16 : 8;
    struct agx_ptr textures =
@@ -1799,10 +1798,9 @@ hk_apple9_prepare_draw(struct hk_cmd_buffer *cmd, bool reads_buffers,
       pre_raster_writes ||
       (gfx->shaders[MESA_SHADER_FRAGMENT] &&
        gfx->shaders[MESA_SHADER_FRAGMENT]->writes_memory);
-   const bool split_hoisted = writes && cs->merge_hoisted;
 
    if (unlikely(split_native || split_occlusion || split_samples ||
-                split_overflow || split_bias || split_hoisted)) {
+                split_overflow || split_bias)) {
       if (split_occlusion && !split_native) {
          perf_debug(cmd, "Splitting control stream for occlusion segments");
          hk_cs_end_hint(cmd, HK_CS_END_QUERY);
@@ -1813,8 +1811,6 @@ hk_apple9_prepare_draw(struct hk_cmd_buffer *cmd, bool reads_buffers,
             perf_debug(cmd, "Splitting Apple9 render: %s",
                        split_overflow ? "scissor/depth bias overflow"
                                       : "depth bias representation");
-         else if (split_hoisted)
-            perf_debug(cmd, "Splitting Apple9 render: memory writes after a hoisted barrier");
          /* The existing partial-render background, EOT and ZLS state stores and
           * reloads attachments. Only the final stream uses the API store ops. */
          hk_cs_end_hint(cmd, HK_CS_END_RENDER_SPLIT);

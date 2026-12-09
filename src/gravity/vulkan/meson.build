@@ -11,6 +11,7 @@ gravity_vk_files = files(
   'hk_buffer_view.h',
   'hk_cmd_buffer.c',
   'hk_cmd_buffer.h',
+  'hk_cmd_opt.c',
   'hk_cmd_clear.c',
   'hk_cmd_dispatch.c',
   'hk_cmd_draw.c',
@@ -157,9 +158,11 @@ if with_tests
       dependencies : [gravity_vk_deps], link_with : [libgravity_vk],
       link_args : {'hk-index-aperture': ['-Wl,--wrap=hk_dispatch_precomp'],
                    'hk-compressed-meta-init': ['-Wl,--wrap=hk_dispatch_precomp',
-                                               '-Wl,--wrap=hk_apple9_build_bg_eot'],
+                                               '-Wl,--wrap=hk_apple9_build_bg_eot',
+                                               '-Wl,--wrap=hk_CmdClearAttachments'],
                    'hk-intra-perf': ['-Wl,--wrap=hk_dispatch_precomp',
-                                     '-Wl,--wrap=hk_apple9_build_bg_eot'],
+                                     '-Wl,--wrap=hk_apple9_build_bg_eot',
+                                     '-Wl,--wrap=hk_CmdClearAttachments'],
                    'hk-index-memory': ['-Wl,--wrap=agx_va_alloc', '-Wl,--wrap=agx_bo_bind', '-Wl,--wrap=agx_va_free'],
                    'hk-texture-upload-failure': ['-Wl,--wrap=hk_pool_upload']}[t])
     test('gravity-' + t, gravity_shader_test, suite : ['gravity'])
@@ -211,7 +214,7 @@ if with_tests
     c_args : gravity_diagnostic_c_args,
     dependencies : [gravity_vk_deps], link_with : [libgravity_vk],
     link_args : ['-Wl,--wrap=agx_bo_create', '-Wl,--wrap=agx_bo_unreference',
-                 '-Wl,--wrap=drmSyncobjQuery']),
+                 '-Wl,--wrap=drmSyncobjQuery', '-Wl,--wrap=hk_apple9_build_bg_eot']),
     suite : ['gravity'])
   test('gravity-hk-device-memory-map', executable('gravity-hk-device-memory-map',
     'tests/hk-device-memory-map.c',

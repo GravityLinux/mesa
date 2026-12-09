@@ -133,6 +133,22 @@ __wrap_agx_bo_unreference(struct agx_device *dev, struct agx_bo *bo)
    live_bos--;
 }
 
+struct hk_bg_eot __wrap_hk_apple9_build_bg_eot(
+   struct hk_cmd_buffer *cmd, struct hk_rendering_state *render, bool store,
+   bool partial, bool incomplete);
+struct hk_bg_eot
+__wrap_hk_apple9_build_bg_eot(struct hk_cmd_buffer *cmd,
+                              struct hk_rendering_state *render, bool store,
+                              bool partial, bool incomplete)
+{
+   (void)cmd;
+   (void)render;
+   (void)store;
+   (void)partial;
+   (void)incomplete;
+   return (struct hk_bg_eot){0};
+}
+
 struct test_env {
    struct hk_device *dev;
    struct hk_queue *queue;
@@ -189,13 +205,16 @@ cmd_create(struct hk_device *dev)
    list_inithead(&cmd->control_streams);
    cmd->sync_events = UTIL_DYNARRAY_INIT;
    cmd->sync_remap = UTIL_DYNARRAY_INIT;
-   cmd->sync_first_event = UTIL_DYNARRAY_INIT;
+   cmd->ops = UTIL_DYNARRAY_INIT;
+   cmd->rp_ops = UTIL_DYNARRAY_INIT;
+   cmd->current_cdm_op_idx = UINT32_MAX;
    return cmd;
 }
 
 static void
 cmd_destroy(struct hk_cmd_buffer *cmd)
 {
+   hk_cmd_free_ops(cmd);
    list_for_each_entry_safe(struct hk_cs, cs, &cmd->control_streams, node) {
       list_del(&cs->node);
       free(cs->start);
@@ -203,7 +222,8 @@ cmd_destroy(struct hk_cmd_buffer *cmd)
    }
    util_dynarray_fini(&cmd->sync_events);
    util_dynarray_fini(&cmd->sync_remap);
-   util_dynarray_fini(&cmd->sync_first_event);
+   util_dynarray_fini(&cmd->ops);
+   util_dynarray_fini(&cmd->rp_ops);
    free(cmd);
 }
 
@@ -276,9 +296,6 @@ cmd_add_vdm(struct test_env *e, struct hk_cmd_buffer *cmd,
 
    cs->sync_id = util_dynarray_num_elements(&cmd->sync_remap, uint32_t);
    util_dynarray_append(&cmd->sync_remap, cs->sync_id);
-   uint32_t ev_idx =
-      util_dynarray_num_elements(&cmd->sync_events, struct hk_sync_event);
-   util_dynarray_append(&cmd->sync_first_event, ev_idx);
    struct hk_sync_event ev = {.stream = cs->sync_id, .src = 0, .dst = stages};
    util_dynarray_append(&cmd->sync_events, ev);
    cs->sync_stages = stages;
@@ -312,9 +329,6 @@ cmd_add_cdm(struct test_env *e, struct hk_cmd_buffer *cmd, unsigned stages)
 
    cs->sync_id = util_dynarray_num_elements(&cmd->sync_remap, uint32_t);
    util_dynarray_append(&cmd->sync_remap, cs->sync_id);
-   uint32_t ev_idx =
-      util_dynarray_num_elements(&cmd->sync_events, struct hk_sync_event);
-   util_dynarray_append(&cmd->sync_first_event, ev_idx);
    struct hk_sync_event ev = {.stream = cs->sync_id, .src = 0, .dst = stages};
    util_dynarray_append(&cmd->sync_events, ev);
    cs->sync_stages = stages;
@@ -633,16 +647,54 @@ test_bug1_trailing_merge_barrier_preserves_non_att(void)
             VK_SUCCESS);
       struct hk_cmd_buffer *cb1 = hk_cmd_buffer_from_handle(vk_cb1);
 
-      struct hk_cs *cs1 = cmd_add_vdm(&e, cb1, &img_b, HK_SYNC_GRAPHICS, &sc,
-                                      NULL, U_TRISTATE_UNSET);
-      uint32_t *cs1_buf = cs1->start;
-      cs1->current = cs1->start;
-      cb1->current_cs.gfx = cs1;
-      cb1->merge_cs = cs1;
-      cb1->merge_empty = false;
-      cb1->merge_reach = hk_merge_graphics_stages();
-      cb1->merge_event = *util_dynarray_element(&cb1->sync_first_event,
-                                                uint32_t, cs1->sync_id);
+      struct hk_image hki = {0};
+      hki.vk = img_b;
+      hki.vk.format = VK_FORMAT_R8G8B8A8_UNORM;
+      hki.vk.tiling = VK_IMAGE_TILING_OPTIMAL;
+      hki.vk.extent = (VkExtent3D){1920, 1080, 1};
+      hki.vk.mip_levels = 1;
+      hki.vk.array_layers = 1;
+      hki.vk.samples = 1;
+      hki.vk.aspects = VK_IMAGE_ASPECT_COLOR_BIT;
+      hki.plane_count = 1;
+      hki.planes[0].addr = 0x100000000ull;
+      hki.planes[0].layout.tiling = AIL_TILING_TWIDDLED;
+      struct hk_image_view iv = {0};
+      iv.vk.image = &hki.vk;
+      iv.vk.format = VK_FORMAT_R8G8B8A8_UNORM;
+      iv.vk.aspects = VK_IMAGE_ASPECT_COLOR_BIT;
+      iv.vk.level_count = 1;
+      iv.vk.layer_count = 1;
+
+      uint32_t *cs1_buf = calloc(64, sizeof(uint32_t));
+      uint32_t *cs2_buf = calloc(64, sizeof(uint32_t));
+      CHECK(cs1_buf && cs2_buf);
+
+      struct hk_cs *cs_pair[2];
+      uint32_t *buf_pair[2] = {cs1_buf, cs2_buf};
+      for (unsigned p = 0; p < 2; ++p) {
+         struct hk_cs *cs = calloc(1, sizeof(*cs));
+         CHECK(cs);
+         cs->cmd = cb1;
+         cs->type = HK_CS_VDM;
+         cs->is_first_cs = true;
+         cs->stats.cmds = 1;
+         cs->primitive_count = 1;
+         cs->sync_stages = HK_SYNC_GRAPHICS;
+         cs->scissor = UTIL_DYNARRAY_INIT;
+         cs->depth_bias = UTIL_DYNARRAY_INIT;
+         cs->ppp_index_patches = UTIL_DYNARRAY_INIT;
+         util_dynarray_append(&cs->scissor, sc);
+         cs->addr = e.next_vdm_addr;
+         e.next_vdm_addr += 0x1000;
+         cs->start = buf_pair[p];
+         cs->chunk.cpu = buf_pair[p];
+         cs->chunk.gpu = cs->addr;
+         cs->root_size = 64 * sizeof(uint32_t);
+         cs->end = buf_pair[p] + 64;
+         cs->current = buf_pair[p];
+         cs_pair[p] = cs;
+      }
 
       const VkPipelineStageFlags2 att_stage =
          VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
@@ -651,6 +703,33 @@ test_bug1_trailing_merge_barrier_preserves_non_att(void)
       const VkAccessFlags2 att_acc =
          VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT |
          VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
+
+      /* Record RP1 -> barrier(s) -> RP2 in cb1; optimizer merges RP1+RP2 and
+       * emits a trailing barrier with exact att_only classification. */
+      struct hk_rendering_state r = {0};
+      r.area = (VkRect2D){{0, 0}, {1920, 1080}};
+      r.layer_count = 1;
+      r.color_att_count = 1;
+      r.store_mask = 1;
+      r.color_att[0] = (struct hk_attachment){
+         .vk_format = VK_FORMAT_R8G8B8A8_UNORM,
+         .iview = &iv,
+         .image_layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+         .load_op = VK_ATTACHMENT_LOAD_OP_LOAD,
+         .store_op = VK_ATTACHMENT_STORE_OP_STORE,
+      };
+      r.cr.width = 1920;
+      r.cr.height = 1080;
+      r.cr.zls_width = 1920;
+      r.cr.zls_height = 1080;
+      r.cr.layers = 1;
+      r.tilebuffer.nr_samples = 1;
+      for (unsigned p = 0; p < 2; ++p)
+         cs_pair[p]->cr = r.cr;
+
+      cb1->state.gfx.render = r;
+      cb1->current_cs.gfx = cs_pair[0];
+      hk_cmd_finish_render_chunk(cb1, true);
 
       if (mode == 0) {
          hk_cmd_sync_barrier_group(cb1, att_stage, fs_stage, 0, 0, 0);
@@ -667,15 +746,17 @@ test_bug1_trailing_merge_barrier_preserves_non_att(void)
                                    0);
       }
 
-      /* Kept open in merge_cs with exact merge_attachment_non_att tracking. */
-      CHECK(cb1->merge_cs == cs1);
-      CHECK(cs1->merge_attachment_barrier);
-      CHECK(cs1->merge_attachment_non_att == !expect_att_only);
+      cb1->state.gfx.render = r;
+      cb1->current_cs.gfx = cs_pair[1];
+      hk_cmd_finish_render_chunk(cb1, true);
 
-      /* Flush merge_cs -> hk_cmd_buffer_end_graphics emits trailing barrier. */
-      hk_cmd_render_merge_flush(cb1);
-      CHECK(cb1->merge_cs == NULL);
-      CHECK(cb1->current_cs.gfx == NULL);
+      hk_cmd_optimize_and_emit(cb1);
+      cb1->emitting = false;
+      CHECK(list_length(&cb1->control_streams) == 1);
+      struct hk_cs *merged_cs =
+         list_first_entry(&cb1->control_streams, struct hk_cs, node);
+      merged_cs->inter_att_written = HK_ATT_COLOR_MASK(0, 0xfu);
+      merged_cs->inter_key.image[0] = &img_b;
 
       unsigned n_ev =
          util_dynarray_num_elements(&cb1->sync_events, struct hk_sync_event);
@@ -708,6 +789,7 @@ test_bug1_trailing_merge_barrier_preserves_non_att(void)
 
       cmd_destroy(cb2);
       free(cs1_buf);
+      free(cs2_buf);
       cb1->vk.state = MESA_VK_COMMAND_BUFFER_STATE_EXECUTABLE;
       CHECK(hk_ResetCommandPool(vk_dev, pool_handle,
                                 VK_COMMAND_POOL_RESET_RELEASE_RESOURCES_BIT) ==

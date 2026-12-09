@@ -104,7 +104,8 @@ hk_cmd_buffer_begin_graphics(struct hk_cmd_buffer *cmd,
 
 static void
 hk_attachment_init(struct hk_attachment *att,
-                   const VkRenderingAttachmentInfo *info)
+                   const VkRenderingAttachmentInfo *info,
+                   VkImageAspectFlagBits aspect)
 {
    if (info == NULL || info->imageView == VK_NULL_HANDLE) {
       *att = (struct hk_attachment){
@@ -124,6 +125,15 @@ hk_attachment_init(struct hk_attachment *att,
       .store_op = info->storeOp,
       .feedback_loop_enable = loop && loop->feedbackLoopEnable,
    };
+
+   if (aspect == VK_IMAGE_ASPECT_COLOR_BIT) {
+      static_assert(sizeof(att->clear_colour) == sizeof(info->clearValue));
+      memcpy(att->clear_colour, &info->clearValue, sizeof(info->clearValue));
+   } else if (aspect == VK_IMAGE_ASPECT_DEPTH_BIT) {
+      att->clear_colour[0] = fui(info->clearValue.depthStencil.depth);
+   } else if (aspect == VK_IMAGE_ASPECT_STENCIL_BIT) {
+      att->clear_colour[1] = info->clearValue.depthStencil.stencil;
+   }
 
    if (info->resolveMode != VK_RESOLVE_MODE_NONE) {
       VK_FROM_HANDLE(hk_image_view, res_iview, info->resolveImageView);
@@ -171,12 +181,11 @@ is_attachment_stored(const VkRenderingAttachmentInfo *att)
           att->resolveMode != VK_RESOLVE_MODE_NONE;
 }
 
-static struct hk_bg_eot
-hk_build_bg_eot(struct hk_cmd_buffer *cmd, const VkRenderingInfo *info,
-                bool store, bool partial_render, bool incomplete_render_area)
+static bool
+is_hk_attachment_stored(const struct hk_attachment *att)
 {
-   return hk_apple9_build_bg_eot(cmd, info, store, partial_render,
-                                 incomplete_render_area);
+   return att->store_op == VK_ATTACHMENT_STORE_OP_STORE ||
+          att->resolve_mode != VK_RESOLVE_MODE_NONE;
 }
 
 static void
@@ -215,47 +224,43 @@ hk_merge_render_iview(struct hk_rendering_state *render,
 static void
 hk_pack_zls_control(struct agx_zls_control_packed *packed,
                     struct ail_layout *z_layout, struct ail_layout *s_layout,
-                    const VkRenderingAttachmentInfo *z,
-                    const VkRenderingAttachmentInfo *s,
-                    bool incomplete_render_area, bool partial_render, bool last,
-                    const bool *chain_load, uint8_t no_store_ds_mask)
+                    const struct hk_attachment *z_load,
+                    const struct hk_attachment *z_store,
+                    const struct hk_attachment *s_load,
+                    const struct hk_attachment *s_store,
+                    bool unaligned_render_area, bool partial_render, bool last,
+                    uint8_t no_store_ds_mask)
 {
    struct agx_zls zls = {0};
 
-   if (z) {
-      zls.z_store = z->storeOp == VK_ATTACHMENT_STORE_OP_STORE ||
-                    z->resolveMode != VK_RESOLVE_MODE_NONE || !last;
+   if (z_load && z_load->iview) {
+      const struct hk_attachment *zs = z_store ?: z_load;
+      zls.z_store = is_hk_attachment_stored(zs) || !last;
       if ((no_store_ds_mask & BITFIELD_BIT(0)) ||
-          (z->loadOp != VK_ATTACHMENT_LOAD_OP_CLEAR &&
-           z->resolveMode == VK_RESOLVE_MODE_NONE &&
-           z->imageLayout != VK_IMAGE_LAYOUT_UNDEFINED &&
-           vk_image_layout_is_read_only(z->imageLayout,
+          (z_load->load_op != VK_ATTACHMENT_LOAD_OP_CLEAR &&
+           zs->resolve_mode == VK_RESOLVE_MODE_NONE &&
+           zs->image_layout != VK_IMAGE_LAYOUT_UNDEFINED &&
+           vk_image_layout_is_read_only(zs->image_layout,
                                         VK_IMAGE_ASPECT_DEPTH_BIT)))
          zls.z_store = false;
 
-      zls.z_load = z->loadOp == VK_ATTACHMENT_LOAD_OP_LOAD || partial_render ||
-                   incomplete_render_area;
+      zls.z_load = z_load->load_op == VK_ATTACHMENT_LOAD_OP_LOAD ||
+                   partial_render || unaligned_render_area;
    }
 
-   if (s) {
-      zls.s_store = s->storeOp == VK_ATTACHMENT_STORE_OP_STORE ||
-                    s->resolveMode != VK_RESOLVE_MODE_NONE || !last;
+   if (s_load && s_load->iview) {
+      const struct hk_attachment *ss = s_store ?: s_load;
+      zls.s_store = is_hk_attachment_stored(ss) || !last;
       if ((no_store_ds_mask & BITFIELD_BIT(1)) ||
-          (s->loadOp != VK_ATTACHMENT_LOAD_OP_CLEAR &&
-           s->resolveMode == VK_RESOLVE_MODE_NONE &&
-           s->imageLayout != VK_IMAGE_LAYOUT_UNDEFINED &&
-           vk_image_layout_is_read_only(s->imageLayout,
+          (s_load->load_op != VK_ATTACHMENT_LOAD_OP_CLEAR &&
+           ss->resolve_mode == VK_RESOLVE_MODE_NONE &&
+           ss->image_layout != VK_IMAGE_LAYOUT_UNDEFINED &&
+           vk_image_layout_is_read_only(ss->image_layout,
                                         VK_IMAGE_ASPECT_STENCIL_BIT)))
          zls.s_store = false;
 
-      zls.s_load = s->loadOp == VK_ATTACHMENT_LOAD_OP_LOAD || partial_render ||
-                   incomplete_render_area;
-   }
-
-   /* A merged or suspend/resume chain loads as its first render pass did. */
-   if (chain_load && !partial_render) {
-      zls.z_load = z && chain_load[0];
-      zls.s_load = s && chain_load[1];
+      zls.s_load = s_load->load_op == VK_ATTACHMENT_LOAD_OP_LOAD ||
+                   partial_render || unaligned_render_area;
    }
 
    agx_pack_zls_control(packed, z_layout, s_layout, &zls);
@@ -277,6 +282,87 @@ hk_zls_control_make_raw(struct agx_zls_control_packed *packed,
    memcpy(&val, packed, sizeof(val));
    val &= ~mask;
    memcpy(packed, &val, sizeof(val));
+}
+
+/* Build BG/EOT programs and ZLS control lazily once per surviving VDM render
+ * stream after clear folding and intra-CB render-pass merging have finalized
+ * load and store operations.
+ */
+void
+hk_render_materialize_bg_eot_zls(struct hk_cmd_buffer *cmd,
+                                 struct hk_render_pass_op *rp)
+{
+   struct hk_cs *cs = rp->cs;
+   struct hk_rendering_state *load_r = &rp->render;
+   struct hk_rendering_state *store_r = &rp->eot_render;
+
+   cs->cr.bg.partial = hk_apple9_build_bg_eot(
+      cmd, load_r, false, true, load_r->unaligned_render_area);
+   cs->cr.bg.main =
+      rp->split_in
+         ? cs->cr.bg.partial
+         : hk_apple9_build_bg_eot(cmd, load_r, false, false,
+                                  load_r->unaligned_render_area);
+
+   cs->cr.eot.partial = hk_apple9_build_bg_eot(
+      cmd, store_r, true, true, store_r->unaligned_render_area);
+   const bool drop_stores =
+      !rp->split_out && !(store_r->flags & VK_RENDERING_SUSPENDING_BIT);
+   cs->cr.eot.main =
+      drop_stores
+         ? hk_apple9_build_bg_eot(cmd, store_r, true, false,
+                                  store_r->unaligned_render_area)
+         : cs->cr.eot.partial;
+
+   struct ail_layout *z_layout = NULL, *s_layout = NULL;
+   if (load_r->depth_att.iview) {
+      struct hk_image *image =
+         container_of(load_r->depth_att.iview->vk.image, struct hk_image, vk);
+      z_layout = &image->planes[0].layout;
+   }
+   if (load_r->stencil_att.iview) {
+      struct hk_image *image =
+         container_of(load_r->stencil_att.iview->vk.image, struct hk_image, vk);
+      s_layout = &image->planes[image->plane_count - 1].layout;
+   }
+
+   hk_pack_zls_control(&cs->cr.zls_control, z_layout, s_layout,
+                       &load_r->depth_att, &store_r->depth_att,
+                       &load_r->stencil_att, &store_r->stencil_att,
+                       load_r->unaligned_render_area, rp->split_in,
+                       drop_stores, store_r->no_store_ds_mask);
+   hk_pack_zls_control(&cs->cr.zls_control_partial, z_layout, s_layout,
+                       &load_r->depth_att, &store_r->depth_att,
+                       &load_r->stencil_att, &store_r->stencil_att,
+                       load_r->unaligned_render_area, true, false,
+                       store_r->no_store_ds_mask);
+   if (store_r->raw_ds_mask) {
+      hk_zls_control_make_raw(&cs->cr.zls_control, store_r->raw_ds_mask);
+      hk_zls_control_make_raw(&cs->cr.zls_control_partial,
+                              store_r->raw_ds_mask);
+   }
+
+   cs->cr.isp_bgobjdepth = load_r->cr.isp_bgobjdepth;
+   cs->cr.isp_bgobjvals = load_r->cr.isp_bgobjvals;
+
+   if (!rp->split_in && !load_r->incomplete_render_area) {
+      bool resolved_clear = false;
+      for (unsigned i = 0; i < MIN2(load_r->color_att_count, HK_MAX_RTS); ++i) {
+         if (load_r->color_att[i].clear &&
+             (!drop_stores || is_hk_attachment_stored(&store_r->color_att[i])))
+            resolved_clear = true;
+      }
+      if (load_r->depth_att.clear &&
+          (!drop_stores || is_hk_attachment_stored(&store_r->depth_att)))
+         resolved_clear = true;
+      if (load_r->stencil_att.clear &&
+          (!drop_stores || is_hk_attachment_stored(&store_r->stencil_att)))
+         resolved_clear = true;
+      cs->cr.process_empty_tiles |=
+         resolved_clear || store_r->hw_resolve_mask != 0;
+   } else if (store_r->hw_resolve_mask != 0) {
+      cs->cr.process_empty_tiles = true;
+   }
 }
 
 /* Render-pass merging: continue the hardware render of a render pass in the
@@ -357,22 +443,14 @@ static bool
 hk_attachment_is_deferred_feedback(const struct hk_cmd_buffer *cmd,
                                    const VkRenderingInfo *info,
                                    const VkRenderingAttachmentInfo *att,
-                                   VkImageAspectFlagBits aspect,
-                                   bool merged_stored)
+                                   VkImageAspectFlagBits aspect)
 {
-   if (merged_stored || !att || !att->imageView ||
-       hk_attachment_is_clear(info, att) ||
+   if (!att || !att->imageView || hk_attachment_is_clear(info, att) ||
        att->resolveMode != VK_RESOLVE_MODE_NONE ||
        !hk_layout_allows_sampling(att->imageLayout, aspect))
       return false;
    const struct hk_device *dev = hk_cmd_buffer_device((struct hk_cmd_buffer *)cmd);
    return hk_attachment_is_compressed_feedback(&dev->dev, att, aspect);
-}
-
-static bool
-hk_render_merge_enabled(const struct hk_cmd_buffer *cmd)
-{
-   return cmd->vk.level == VK_COMMAND_BUFFER_LEVEL_PRIMARY && !cmd->in_meta;
 }
 
 /* Key a render pass that may merge, from its attachment views, or return false.
@@ -421,84 +499,6 @@ hk_render_merge_key_init(struct hk_render_merge_key *key, VkRenderingFlags flags
    return true;
 }
 
-static bool
-hk_render_merge_compatible(const struct hk_cmd_buffer *cmd,
-                           const VkRenderingInfo *info)
-{
-   if (cmd->merge_feedback || !hk_render_merge_enabled(cmd))
-      return false;
-   struct hk_image_view *views[HK_MAX_RTS] = {NULL};
-   struct hk_render_merge_key key;
-   bool empty = cmd->empty_barriers.size != 0;
-   if (empty && memcmp(&info->renderArea, &cmd->merge_empty_render->area,
-                       sizeof(info->renderArea)))
-      return false;
-   if (cmd->merge_elided_partial_load &&
-       memcmp(&info->renderArea, &cmd->merge_area, sizeof(info->renderArea)))
-      return false;
-   const VkRenderingAttachmentInfo *ds[2] = {
-      info->pDepthAttachment, info->pStencilAttachment};
-   struct hk_image_view *ds_views[2] = {NULL};
-   uint8_t ds_read_only = 0, ds_store_mask = 0;
-   for (unsigned i = 0; i < 2; ++i) {
-      if (!ds[i] || !ds[i]->imageView)
-         continue;
-      VkImageAspectFlagBits aspect =
-         i ? VK_IMAGE_ASPECT_STENCIL_BIT : VK_IMAGE_ASPECT_DEPTH_BIT;
-      if (ds[i]->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR ||
-          ds[i]->resolveMode != VK_RESOLVE_MODE_NONE ||
-          hk_attachment_may_be_sampled(ds[i]) ||
-          (cmd->vk.dynamic_graphics_state.feedback_loops & aspect))
-         return false;
-      if (empty && (ds[i]->loadOp != VK_ATTACHMENT_LOAD_OP_LOAD ||
-                    (ds[i]->imageLayout != VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL &&
-                     ds[i]->imageLayout != VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL &&
-                     ds[i]->imageLayout != (i ? VK_IMAGE_LAYOUT_STENCIL_ATTACHMENT_OPTIMAL :
-                                               VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL)) ||
-                    hk_attachment_may_be_sampled(ds[i])))
-         return false;
-      ds_views[i] = hk_image_view_from_handle(ds[i]->imageView);
-      if (vk_image_layout_is_read_only(ds[i]->imageLayout, aspect))
-         ds_read_only |= BITFIELD_BIT(i);
-      if (!hk_attachment_is_read_only_layout(info, ds[i], aspect) &&
-          is_attachment_stored(ds[i]))
-         ds_store_mask |= BITFIELD_BIT(i);
-   }
-   if (cmd->merge_ds_store_mask & ~ds_store_mask)
-      return false;
-
-   uint32_t store_mask = 0;
-   for (unsigned i = 0; i < MIN2(info->colorAttachmentCount, HK_MAX_RTS); ++i) {
-      const VkRenderingAttachmentInfo *att = &info->pColorAttachments[i];
-      views[i] = hk_image_view_from_handle(att->imageView);
-      if (empty && att->imageView &&
-          (att->loadOp != VK_ATTACHMENT_LOAD_OP_LOAD ||
-           (att->imageLayout != VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL &&
-            att->imageLayout != VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL) ||
-           hk_attachment_may_be_sampled(att)))
-         return false;
-      /* Clears would need an in-pass clear over the render area. */
-      if (att->imageView &&
-          (att->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR ||
-           hk_attachment_may_be_sampled(att) ||
-           (cmd->vk.dynamic_graphics_state.feedback_loops & VK_IMAGE_ASPECT_COLOR_BIT)))
-         return false;
-      if (att->imageView &&
-          !hk_attachment_is_read_only_layout(info, att,
-                                             VK_IMAGE_ASPECT_COLOR_BIT) &&
-          is_attachment_stored(att))
-         store_mask |= BITFIELD_BIT(i);
-   }
-   if (cmd->merge_store_mask & ~store_mask)
-      return false;
-
-   return hk_render_merge_key_init(
-             &key, info->flags & ~(empty ? VK_RENDERING_SUSPENDING_BIT : 0),
-             info->layerCount, info->viewMask, info->colorAttachmentCount,
-             views, ds_views[0], ds_views[1], ds_read_only, info->renderArea) &&
-          !memcmp(&key, &cmd->merge_key, sizeof(key));
-}
-
 static void
 hk_compute_no_store_masks(const struct hk_cmd_buffer *cmd,
                           const VkRenderingInfo *info,
@@ -509,31 +509,17 @@ hk_compute_no_store_masks(const struct hk_cmd_buffer *cmd,
 {
    uint8_t no_store_c = 0, store_none_c = 0;
    uint8_t no_store_ds = 0, store_none_ds = 0;
-   const VkImageAspectFlags fb_loops =
-      cmd->vk.dynamic_graphics_state.feedback_loops;
-   const bool merge_compatible =
-      cmd->merge_cs && !cmd->in_meta &&
-      (cmd->merge_suspended
-          ? (info->flags & VK_RENDERING_RESUMING_BIT) != 0
-          : hk_render_merge_compatible(cmd, info));
 
    for (unsigned i = 0; i < MIN2(info->colorAttachmentCount, HK_MAX_RTS); ++i) {
       const VkRenderingAttachmentInfo *a = &info->pColorAttachments[i];
       if (!a->imageView)
          continue;
-      bool merged_stored =
-         merge_compatible && !hk_attachment_may_be_sampled(a) &&
-         !(fb_loops & VK_IMAGE_ASPECT_COLOR_BIT) &&
-         (cmd->merge_suspended
-             ? !(cmd->merge_no_store_color_mask & BITFIELD_BIT(i)) &&
-                  a->storeOp == VK_ATTACHMENT_STORE_OP_STORE
-             : (cmd->merge_store_mask & BITFIELD_BIT(i)) != 0);
       if (hk_attachment_is_read_only_layout(info, a,
                                             VK_IMAGE_ASPECT_COLOR_BIT)) {
          no_store_c |= BITFIELD_BIT(i);
       } else if (hk_attachment_is_deferred_store_none(info, a) ||
                  hk_attachment_is_deferred_feedback(
-                    cmd, info, a, VK_IMAGE_ASPECT_COLOR_BIT, merged_stored)) {
+                    cmd, info, a, VK_IMAGE_ASPECT_COLOR_BIT)) {
          no_store_c |= BITFIELD_BIT(i);
          store_none_c |= BITFIELD_BIT(i);
       }
@@ -546,18 +532,10 @@ hk_compute_no_store_masks(const struct hk_cmd_buffer *cmd,
          continue;
       VkImageAspectFlagBits aspect =
          i ? VK_IMAGE_ASPECT_STENCIL_BIT : VK_IMAGE_ASPECT_DEPTH_BIT;
-      bool merged_stored =
-         merge_compatible && !hk_attachment_may_be_sampled(ds[i]) &&
-         !(fb_loops & aspect) &&
-         (cmd->merge_suspended
-             ? !(cmd->merge_no_store_ds_mask & BITFIELD_BIT(i)) &&
-                  ds[i]->storeOp == VK_ATTACHMENT_STORE_OP_STORE
-             : (cmd->merge_ds_store_mask & BITFIELD_BIT(i)) != 0);
       if (hk_attachment_is_read_only_layout(info, ds[i], aspect)) {
          no_store_ds |= BITFIELD_BIT(i);
       } else if (hk_attachment_is_deferred_store_none(info, ds[i]) ||
-                 hk_attachment_is_deferred_feedback(
-                    cmd, info, ds[i], aspect, merged_stored)) {
+                 hk_attachment_is_deferred_feedback(cmd, info, ds[i], aspect)) {
          no_store_ds |= BITFIELD_BIT(i);
          store_none_ds |= BITFIELD_BIT(i);
       }
@@ -567,120 +545,6 @@ hk_compute_no_store_masks(const struct hk_cmd_buffer *cmd,
    *store_none_color_out = store_none_c;
    *no_store_ds_out = no_store_ds;
    *store_none_ds_out = store_none_ds;
-}
-
-static bool
-hk_render_merge_begin(struct hk_cmd_buffer *cmd, const VkRenderingInfo *info,
-                      uint8_t raw_mask, uint8_t raw_ds_mask,
-                      uint8_t no_store_color_mask, uint8_t store_none_color_mask,
-                      uint8_t no_store_ds_mask, uint8_t store_none_ds_mask)
-{
-   if (!hk_render_merge_compatible(cmd, info))
-      return false;
-
-   const VkRenderingAttachmentInfo *ds[2] = {
-      info->pDepthAttachment, info->pStencilAttachment};
-   uint8_t ds_store_mask = 0;
-   for (unsigned i = 0; i < 2; ++i) {
-      if (ds[i] && ds[i]->imageView &&
-          !(no_store_ds_mask & BITFIELD_BIT(i)) && is_attachment_stored(ds[i]))
-         ds_store_mask |= BITFIELD_BIT(i);
-   }
-   if (cmd->merge_ds_store_mask & ~ds_store_mask)
-      return false;
-
-   uint32_t store_mask = 0;
-   for (unsigned i = 0; i < MIN2(info->colorAttachmentCount, HK_MAX_RTS); ++i) {
-      const VkRenderingAttachmentInfo *att = &info->pColorAttachments[i];
-      if (att->imageView && !(no_store_color_mask & BITFIELD_BIT(i)) &&
-          is_attachment_stored(att))
-         store_mask |= BITFIELD_BIT(i);
-   }
-   /* The merged render ends with this pass's store operations. An attachment
-    * an earlier pass stored but this one does not would lose the earlier
-    * pass's results outside this pass's render area. */
-   if (cmd->merge_store_mask & ~store_mask) {
-      hk_render_merge_trace("begin: store", cmd->merge_store_mask, store_mask);
-      return false;
-   }
-
-   return raw_mask == cmd->merge_raw_color_mask &&
-          raw_ds_mask == cmd->merge_raw_ds_mask &&
-          no_store_color_mask == cmd->merge_no_store_color_mask &&
-          store_none_color_mask == cmd->merge_store_none_color_mask &&
-          no_store_ds_mask == cmd->merge_no_store_ds_mask &&
-          store_none_ds_mask == cmd->merge_store_none_ds_mask;
-}
-
-/* A suspended render pass keeps its render open for the resuming one. Only
- * state commands may come between them, so the resuming pass continues the
- * same render pass instance in one hardware render: loads from the first
- * pass, stores from the last. */
-static bool
-hk_render_suspend_keeps_open(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
-{
-   const struct hk_rendering_state *render = &cmd->state.gfx.render;
-   return cs && !render->feedback &&
-          (render->flags & VK_RENDERING_SUSPENDING_BIT) &&
-          cmd->vk.level == VK_COMMAND_BUFFER_LEVEL_PRIMARY && !cmd->in_meta &&
-          !cmd->sync_fallback && !cmd->current_cs.pre_gfx &&
-          !cmd->current_cs.post_gfx && !cmd->tess_batch.draws;
-}
-
-/* At the end of a render pass, whether its render can stay open. */
-static bool
-hk_render_merge_end(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
-{
-   struct hk_rendering_state *render = &cmd->state.gfx.render;
-   struct hk_image_view *views[HK_MAX_RTS] = {NULL};
-
-   if (!cs || cs->timestamp.end.handle || render->feedback ||
-       render->hw_resolve_mask ||
-       !hk_render_merge_enabled(cmd) ||
-       cmd->sync_fallback || cmd->current_cs.pre_gfx ||
-       cmd->current_cs.post_gfx || cmd->tess_batch.draws ||
-       cmd->state.gfx.occlusion.active_count)
-      return false;
-
-   for (unsigned i = 0; i < MIN2(render->color_att_count, HK_MAX_RTS); ++i) {
-      if (render->color_att[i].resolve_mode != VK_RESOLVE_MODE_NONE)
-         return false;
-      views[i] = render->color_att[i].iview;
-   }
-
-   if (render->depth_att.resolve_mode != VK_RESOLVE_MODE_NONE ||
-       render->stencil_att.resolve_mode != VK_RESOLVE_MODE_NONE)
-      return false;
-
-   /* A render pass that resumed in its render ends it like any other. */
-   return hk_render_merge_key_init(
-      &cmd->merge_key,
-      render->flags & ~(render->resumed ? VK_RENDERING_RESUMING_BIT : 0),
-      render->layer_count, render->view_mask,
-      render->color_att_count, views,
-      render->depth_att.iview, render->stencil_att.iview,
-      render->ds_read_only, render->area);
-}
-
-/* A merged empty chain can still end without any draws. Retain the first
- * pass's clear values so empty-render conversion does not lose them when a
- * later LOAD pass, including suspend/resume, supplies the final render state.
- */
-static void
-hk_render_inherit_empty_clears(struct hk_cmd_buffer *cmd)
-{
-   if (!cmd->merge_empty)
-      return;
-   struct hk_rendering_state *render = &cmd->state.gfx.render;
-   const struct hk_rendering_state *first = cmd->merge_empty_render;
-   for (unsigned i = 0; i < HK_MAX_RTS + 2; ++i) {
-      struct hk_attachment *att = i == HK_MAX_RTS ? &render->depth_att :
-         i == HK_MAX_RTS + 1 ? &render->stencil_att : &render->color_att[i];
-      const struct hk_attachment *old = i == HK_MAX_RTS ? &first->depth_att :
-         i == HK_MAX_RTS + 1 ? &first->stencil_att : &first->color_att[i];
-      att->clear = old->clear;
-      memcpy(att->clear_colour, old->clear_colour, sizeof(att->clear_colour));
-   }
 }
 
 /* A compressed attachment must use raw stores as soon as feedback is possible,
@@ -812,74 +676,6 @@ hk_feedback_ds_discards(const VkRenderingInfo *info,
    return hk_feedback_area_covers_level(info, image, view->vk.base_mip_level);
 }
 
-static bool
-hk_feedback_view_all_raw(struct hk_cmd_buffer *cmd, const VkRenderingInfo *info,
-                         const struct hk_image_view *view,
-                         VkImageAspectFlagBits aspect)
-{
-   const struct hk_image *image = container_of(view->vk.image, struct hk_image, vk);
-   unsigned plane = aspect == VK_IMAGE_ASPECT_COLOR_BIT
-                       ? view->planes[0].image_plane
-                       : hk_image_aspects_to_plane(image, aspect);
-   unsigned level = view->vk.base_mip_level;
-   if (info->viewMask) {
-      u_foreach_bit(v, info->viewMask) {
-         if (!hk_feedback_is_raw(cmd, image, plane, level,
-                                 view->vk.base_array_layer + v))
-            return false;
-      }
-   } else {
-      for (unsigned v = 0; v < info->layerCount; v++) {
-         if (!hk_feedback_is_raw(cmd, image, plane, level,
-                                 view->vk.base_array_layer + v))
-            return false;
-      }
-   }
-   return true;
-}
-
-static bool
-hk_feedback_all_raw(struct hk_cmd_buffer *cmd, const VkRenderingInfo *info,
-                    uint8_t mask, uint8_t ds_mask)
-{
-   u_foreach_bit(i, mask) {
-      const struct hk_image_view *view =
-         hk_image_view_from_handle(info->pColorAttachments[i].imageView);
-      if (!hk_feedback_view_all_raw(cmd, info, view, VK_IMAGE_ASPECT_COLOR_BIT))
-         return false;
-   }
-   const VkRenderingAttachmentInfo *ds[2] = {info->pDepthAttachment,
-                                             info->pStencilAttachment};
-   u_foreach_bit(i, ds_mask) {
-      const struct hk_image_view *view =
-         hk_image_view_from_handle(ds[i]->imageView);
-      VkImageAspectFlagBits aspect =
-         i ? VK_IMAGE_ASPECT_STENCIL_BIT : VK_IMAGE_ASPECT_DEPTH_BIT;
-      if (!hk_feedback_view_all_raw(cmd, info, view, aspect))
-         return false;
-   }
-   return true;
-}
-
-static void
-hk_recompute_standalone_masks(const struct hk_cmd_buffer *cmd,
-                              const VkRenderingInfo *info,
-                              uint8_t *no_store_color_mask,
-                              uint8_t *store_none_color_mask,
-                              uint8_t *no_store_ds_mask,
-                              uint8_t *store_none_ds_mask, uint8_t *raw_mask,
-                              uint8_t *raw_ds_mask)
-{
-   if (cmd->in_meta)
-      return;
-   assert(!cmd->merge_cs);
-   hk_compute_no_store_masks(cmd, info, no_store_color_mask,
-                             store_none_color_mask, no_store_ds_mask,
-                             store_none_ds_mask);
-   *raw_mask &= ~*no_store_color_mask;
-   *raw_ds_mask &= ~*no_store_ds_mask;
-}
-
 static enum hk_feedback_decompress_result
 hk_feedback_decompress_layers(struct hk_cmd_buffer *cmd,
                               const VkRenderingInfo *info,
@@ -946,65 +742,6 @@ hk_feedback_decompress(struct hk_cmd_buffer *cmd, const VkRenderingInfo *info,
 }
 
 static void
-hk_feedback_make_zs_raw(struct hk_rendering_state *render, uint8_t raw_ds_mask)
-{
-   render->raw_ds_mask |= raw_ds_mask;
-   hk_zls_control_make_raw(&render->cr.zls_control, render->raw_ds_mask);
-   hk_zls_control_make_raw(&render->cr.zls_control_partial, render->raw_ds_mask);
-   hk_zls_control_make_raw(&render->zls_last, render->raw_ds_mask);
-   hk_zls_control_make_raw(&render->zls_partial_last, render->raw_ds_mask);
-}
-
-static void
-hk_feedback_rebuild_zls(struct hk_rendering_state *render,
-                        const VkRenderingInfo *info,
-                        bool incomplete_render_area)
-{
-   struct ail_layout *z_layout = NULL, *s_layout = NULL;
-   if (render->depth_att.iview) {
-      struct hk_image *image =
-         container_of(render->depth_att.iview->vk.image, struct hk_image, vk);
-      z_layout = &image->planes[0].layout;
-   }
-   if (render->stencil_att.iview) {
-      struct hk_image *image =
-         container_of(render->stencil_att.iview->vk.image, struct hk_image, vk);
-      s_layout = &image->planes[image->plane_count - 1].layout;
-   }
-   const VkRenderingAttachmentInfo *attach_z =
-      render->depth_att.iview ? info->pDepthAttachment : NULL;
-   const VkRenderingAttachmentInfo *attach_s =
-      render->stencil_att.iview ? info->pStencilAttachment : NULL;
-   const bool drop_stores = !(render->flags & VK_RENDERING_SUSPENDING_BIT);
-   const bool chained = render->resumed || render->merge_reach != 0;
-
-   hk_pack_zls_control(&render->cr.zls_control, z_layout, s_layout, attach_z,
-                       attach_s, incomplete_render_area, false, false,
-                       chained ? render->chain_load : NULL,
-                       render->no_store_ds_mask);
-   hk_pack_zls_control(&render->cr.zls_control_partial, z_layout, s_layout,
-                       attach_z, attach_s, incomplete_render_area, true, false,
-                       NULL, render->no_store_ds_mask);
-   hk_pack_zls_control(&render->zls_last, z_layout, s_layout, attach_z,
-                       attach_s, incomplete_render_area, false, drop_stores,
-                       chained ? render->chain_load : NULL,
-                       render->no_store_ds_mask);
-   hk_pack_zls_control(&render->zls_partial_last, z_layout, s_layout, attach_z,
-                       attach_s, incomplete_render_area, true, drop_stores,
-                       chained ? render->chain_load : NULL,
-                       render->no_store_ds_mask);
-}
-
-/* Reconstruct the active render pass's VkRenderingInfo from saved real
- * per-attachment layouts, loadOps, storeOps, and feedback-loop enables, then:
- * 1) Promote any deferred STORE_OP_NONE attachments that this draw/clear
- *    actually writes (rebuilding partial EOT/ZLS stores and invalidating raw
- *    state if not kept raw).
- * 2) Split and decompress only attachments that are genuinely writable and
- *    sampleable under dynamic/pipeline feedback loops (or prefer_raw after
- *    promotion).
- */
-static void
 hk_render_note_image_store(struct hk_rendering_state *render,
                            struct hk_cs *cs,
                            const struct hk_image_view *view)
@@ -1028,7 +765,7 @@ hk_render_note_image_store(struct hk_rendering_state *render,
    }
 }
 
-static bool
+static void
 hk_feedback_apply_promotions(struct hk_cmd_buffer *cmd,
                              struct hk_rendering_state *render,
                              struct hk_cs *cs,
@@ -1036,12 +773,9 @@ hk_feedback_apply_promotions(struct hk_cmd_buffer *cmd,
                              const VkRenderingAttachmentInfo zs[2],
                              uint8_t promote_c, uint8_t promote_ds)
 {
-   bool rebuild_eot_main = false;
    u_foreach_bit(i, promote_c) {
-      if (is_attachment_stored(&attachments[i])) {
+      if (is_attachment_stored(&attachments[i]))
          render->store_mask |= BITFIELD_BIT(i);
-         rebuild_eot_main = true;
-      }
       struct hk_image_view *view = render->color_att[i].iview;
       if (view) {
          struct hk_image *image =
@@ -1070,7 +804,6 @@ hk_feedback_apply_promotions(struct hk_cmd_buffer *cmd,
       if (!(render->raw_ds_mask & BITFIELD_BIT(i)))
          hk_feedback_invalidate_view(cmd, view, aspect);
    }
-   return rebuild_eot_main;
 }
 
 static bool
@@ -1151,8 +884,6 @@ hk_feedback_prepare_write(struct hk_cmd_buffer *cmd, uint8_t write_color_mask,
    if (dyn_fb)
       render->feedback = true;
 
-   const bool unaligned_render_area = hk_render_area_unaligned(render);
-
    if (!mask && !ds_mask) {
       if (!promote_c && !promote_ds)
          return true;
@@ -1160,37 +891,13 @@ hk_feedback_prepare_write(struct hk_cmd_buffer *cmd, uint8_t write_color_mask,
       render->store_none_color_mask &= ~promote_c;
       render->no_store_ds_mask = next_no_store_ds;
       render->store_none_ds_mask &= ~promote_ds;
-
-      struct hk_cs *cs = cmd->current_cs.gfx;
-      bool rebuild_eot_main = hk_feedback_apply_promotions(
-         cmd, render, cs, attachments, zs, promote_c, promote_ds);
-      if (promote_c) {
-         if (rebuild_eot_main)
-            render->cr.eot.main =
-               hk_build_bg_eot(cmd, &info, true, false, unaligned_render_area);
-         render->cr.eot.partial =
-            hk_build_bg_eot(cmd, &info, true, true, unaligned_render_area);
-         if (cs) {
-            cs->cr.eot.partial = render->cr.eot.partial;
-            cs->cr.eot.main = render->cr.eot.partial;
-         }
-      }
-      if (promote_ds) {
-         hk_feedback_rebuild_zls(render, &info, unaligned_render_area);
-         if (render->raw_ds_mask)
-            hk_feedback_make_zs_raw(render, render->raw_ds_mask);
-         if (cs) {
-            cs->cr.zls_control_partial = render->cr.zls_control_partial;
-            cs->cr.zls_control = cs->is_first_cs
-                                    ? render->cr.zls_control
-                                    : render->cr.zls_control_partial;
-         }
-      }
+      hk_feedback_apply_promotions(cmd, render, cmd->current_cs.gfx,
+                                   attachments, zs, promote_c, promote_ds);
       return !vk_command_buffer_has_error(&cmd->vk);
    }
 
    hk_cs_end_hint(cmd, HK_CS_END_RENDER_SPLIT);
-   hk_cmd_buffer_end_graphics(cmd);
+   hk_cmd_finish_render_chunk(cmd, false);
    hk_cmd_buffer_end_compute(cmd);
    assert(!hk_render_has_clear(render));
    struct hk_rendering_state saved = *render;
@@ -1200,6 +907,7 @@ hk_feedback_prepare_write(struct hk_cmd_buffer *cmd, uint8_t write_color_mask,
       return false;
    *render = saved;
    cmd->rendering = true;
+   render->split_in = true;
    if (dyn_fb)
       render->feedback = true;
    render->feedback_read_aspects |= fb_loops;
@@ -1211,15 +919,6 @@ hk_feedback_prepare_write(struct hk_cmd_buffer *cmd, uint8_t write_color_mask,
    render->raw_ds_mask |= ds_mask;
    hk_feedback_apply_promotions(cmd, render, NULL, attachments, zs, promote_c,
                                 promote_ds);
-   if (promote_ds)
-      hk_feedback_rebuild_zls(render, &info, unaligned_render_area);
-   if (render->raw_ds_mask)
-      hk_feedback_make_zs_raw(render, render->raw_ds_mask);
-   render->cr.bg.main = render->cr.bg.partial;
-   render->cr.eot.main =
-      hk_build_bg_eot(cmd, &info, true, false, unaligned_render_area);
-   render->cr.eot.partial =
-      hk_build_bg_eot(cmd, &info, true, true, unaligned_render_area);
    /* Only clear sync_render_continuation when decompression actually ran and
     * emitted its ALL_COMMANDS -> COMPUTE -> ALL_GRAPHICS barriers. On an
     * all-cache-hit split no barrier was emitted, so the resumed VDM stream
@@ -1644,30 +1343,9 @@ hk_CmdBeginRendering(VkCommandBuffer commandBuffer,
    if (vk_command_buffer_has_error(&cmd->vk))
       return;
 
-   /* Any uncancelled RT -> SRV barrier must flush merge_cs and replay before
-    * the next render pass starts, since any shader (including bindless
-    * descriptors) could sample that image as an SRV. */
-   if (unlikely(cmd->deferred_rt_barriers.size))
-      hk_cmd_render_merge_flush(cmd);
-
-   VkRenderingInfo folded_info;
-   VkRenderingAttachmentInfo folded_color[HK_MAX_RTS];
-   VkRenderingAttachmentInfo folded_depth, folded_stencil;
-   uint16_t meta_init_cancelled_mask = 0;
-
-   if (!cmd->in_meta && unlikely(cmd->pending_clears.size)) {
-      pRenderingInfo = hk_cmd_prepare_rendering_pending_clears(
-         cmd, pRenderingInfo, &folded_info, folded_color, &folded_depth,
-         &folded_stencil, &meta_init_cancelled_mask);
-      if (vk_command_buffer_has_error(&cmd->vk))
-         return;
-   }
-
-   if (!cmd->in_meta && unlikely(cmd->pending_meta_inits.size)) {
-      hk_cmd_prepare_rendering_meta_inits_ex(cmd, pRenderingInfo,
-                                             &meta_init_cancelled_mask);
-      if (vk_command_buffer_has_error(&cmd->vk))
-         return;
+   if (cmd->current_cs.cs) {
+      hk_cs_end_hint(cmd, HK_CS_END_BEGIN_RENDER);
+      hk_cmd_buffer_end_compute(cmd);
    }
 
    uint8_t no_store_color_mask = 0, store_none_color_mask = 0;
@@ -1683,57 +1361,6 @@ hk_CmdBeginRendering(VkCommandBuffer commandBuffer,
    uint8_t raw_ds_mask =
       hk_feedback_ds_mask(cmd, pRenderingInfo, no_store_ds_mask);
 
-   bool merge = false;
-   /* The resuming render pass of a suspended one continues its render. */
-   bool resume = false;
-   if (cmd->merge_cs) {
-      if (cmd->merge_suspended) {
-         resume = (pRenderingInfo->flags & VK_RENDERING_RESUMING_BIT) &&
-                  !cmd->in_meta && raw_mask == cmd->merge_raw_color_mask &&
-                  raw_ds_mask == cmd->merge_raw_ds_mask &&
-                  no_store_color_mask == cmd->merge_no_store_color_mask &&
-                  store_none_color_mask == cmd->merge_store_none_color_mask &&
-                  no_store_ds_mask == cmd->merge_no_store_ds_mask &&
-                  store_none_ds_mask == cmd->merge_store_none_ds_mask;
-         if (!resume)
-            hk_cmd_render_merge_flush(cmd);
-      } else {
-         merge = hk_render_merge_begin(cmd, pRenderingInfo, raw_mask,
-                                       raw_ds_mask, no_store_color_mask,
-                                       store_none_color_mask, no_store_ds_mask,
-                                       store_none_ds_mask);
-         if (!merge) {
-            hk_render_merge_trace(
-               cmd->in_meta ? "begin: meta" : "begin: mismatch",
-               pRenderingInfo->colorAttachmentCount,
-               pRenderingInfo->colorAttachmentCount
-                  ? pRenderingInfo->pColorAttachments[0].loadOp
-                  : ~0ull);
-            hk_cmd_render_merge_flush_why(cmd, NULL);
-         }
-      }
-      /* If a surviving merge/resume still needs any decompression miss, flush
-       * it BEFORE walking attachments so empty-VDM lowering invalidations take
-       * effect before any hit is consumed and standalone deferred no-store
-       * masks can skip unnecessary decompression.
-       */
-      if ((merge || resume) && (raw_mask || raw_ds_mask) &&
-          !hk_feedback_all_raw(cmd, pRenderingInfo, raw_mask, raw_ds_mask)) {
-         hk_cmd_render_merge_flush(cmd);
-         merge = false;
-         resume = false;
-      }
-      if (!merge && !resume) {
-         /* Flushing an open merge makes this a standalone render pass:
-          * recompute deferred no-store masks before decompression so deferred
-          * prefer_raw attachments skip unnecessary decompression.
-          */
-         hk_recompute_standalone_masks(
-            cmd, pRenderingInfo, &no_store_color_mask, &store_none_color_mask,
-            &no_store_ds_mask, &store_none_ds_mask, &raw_mask, &raw_ds_mask);
-      }
-   }
-
    enum hk_feedback_decompress_result decomp = HK_FEEDBACK_HIT;
    if (raw_mask || raw_ds_mask) {
       decomp = hk_feedback_decompress(
@@ -1742,14 +1369,11 @@ hk_CmdBeginRendering(VkCommandBuffer commandBuffer,
       if (decomp == HK_FEEDBACK_ERR)
          return;
    }
-   if (merge)
-      hk_cmd_empty_barriers_flush(cmd, true);
 
-   /* A continued render needs no dependency on itself, and a decompression
-    * dispatch already emitted ALL_COMMANDS -> COMPUTE -> ALL_GRAPHICS.
-    */
+   /* A decompression dispatch already emitted ALL_COMMANDS -> COMPUTE ->
+    * ALL_GRAPHICS. */
    cmd->sync_render_continuation =
-      (pRenderingInfo->flags & VK_RENDERING_RESUMING_BIT) != 0 && !resume &&
+      (pRenderingInfo->flags & VK_RENDERING_RESUMING_BIT) != 0 &&
       decomp != HK_FEEDBACK_DECOMPRESSED;
    cmd->sync_render_stages = cmd->sync_scope ?: HK_SYNC_GRAPHICS;
    cmd->state.gfx.render_gen++;
@@ -1757,8 +1381,8 @@ hk_CmdBeginRendering(VkCommandBuffer commandBuffer,
 
    memset(render, 0, sizeof(*render));
    cmd->rendering = true;
-   render->meta_init_cancelled_mask = meta_init_cancelled_mask;
    render->raw_color_mask = raw_mask;
+   render->raw_ds_mask = raw_ds_mask;
    render->no_store_color_mask = no_store_color_mask;
    render->store_none_color_mask = store_none_color_mask;
    render->no_store_ds_mask = no_store_ds_mask;
@@ -1830,11 +1454,14 @@ hk_CmdBeginRendering(VkCommandBuffer commandBuffer,
    render->color_att_count = pRenderingInfo->colorAttachmentCount;
    for (uint32_t i = 0; i < render->color_att_count; i++) {
       hk_attachment_init(&render->color_att[i],
-                         &pRenderingInfo->pColorAttachments[i]);
+                         &pRenderingInfo->pColorAttachments[i],
+                         VK_IMAGE_ASPECT_COLOR_BIT);
    }
 
-   hk_attachment_init(&render->depth_att, pRenderingInfo->pDepthAttachment);
-   hk_attachment_init(&render->stencil_att, pRenderingInfo->pStencilAttachment);
+   hk_attachment_init(&render->depth_att, pRenderingInfo->pDepthAttachment,
+                      VK_IMAGE_ASPECT_DEPTH_BIT);
+   hk_attachment_init(&render->stencil_att, pRenderingInfo->pStencilAttachment,
+                      VK_IMAGE_ASPECT_STENCIL_BIT);
 
    for (uint32_t i = 0; i < render->color_att_count; i++) {
       hk_merge_render_iview(render, render->color_att[i].iview, false);
@@ -1912,6 +1539,8 @@ hk_CmdBeginRendering(VkCommandBuffer commandBuffer,
       (render->view_mask &&
        render->view_mask != BITFIELD64_MASK(render->cr.layers));
    const bool unaligned_render_area = hk_render_area_unaligned(render);
+   render->incomplete_render_area = incomplete_render_area;
+   render->unaligned_render_area = unaligned_render_area;
    render->elided_partial_load =
       incomplete_render_area && !unaligned_render_area;
    render->unaligned_sampleable =
@@ -1926,30 +1555,18 @@ hk_CmdBeginRendering(VkCommandBuffer commandBuffer,
               incomplete_render_area ? " incomplete" : "",
               unaligned_render_area ? " unaligned" : "");
 
-   if (!merge && !resume) {
-      hk_apple9_prepare_hw_resolve(cmd, pRenderingInfo, incomplete_render_area);
-      u_foreach_bit(i, render->hw_resolve_mask) {
-         struct hk_image_view *rview = render->color_att[i].resolve_iview;
-         const struct hk_image *rimg =
-            container_of(rview->vk.image, struct hk_image, vk);
-         if (rimg->planes[rview->planes[0].image_plane].layout.tiling ==
-             AIL_TILING_LINEAR)
-            render->linear_store = true;
-         if (hk_image_view_may_be_read_as_image(rview, rview->vk.aspects))
-            hk_render_note_image_store(render, NULL, rview);
-         hk_feedback_invalidate_view(cmd, rview, VK_IMAGE_ASPECT_COLOR_BIT);
-      }
+   hk_apple9_prepare_hw_resolve(cmd, pRenderingInfo, incomplete_render_area);
+   u_foreach_bit(i, render->hw_resolve_mask) {
+      struct hk_image_view *rview = render->color_att[i].resolve_iview;
+      const struct hk_image *rimg =
+         container_of(rview->vk.image, struct hk_image, vk);
+      if (rimg->planes[rview->planes[0].image_plane].layout.tiling ==
+          AIL_TILING_LINEAR)
+         render->linear_store = true;
+      if (hk_image_view_may_be_read_as_image(rview, rview->vk.aspects))
+         hk_render_note_image_store(render, NULL, rview);
+      hk_feedback_invalidate_view(cmd, rview, VK_IMAGE_ASPECT_COLOR_BIT);
    }
-
-   render->cr.bg.main = hk_build_bg_eot(cmd, pRenderingInfo, false, false,
-                                        unaligned_render_area);
-   render->cr.bg.partial =
-      hk_build_bg_eot(cmd, pRenderingInfo, false, true, unaligned_render_area);
-
-   render->cr.eot.main =
-      hk_build_bg_eot(cmd, pRenderingInfo, true, false, unaligned_render_area);
-   render->cr.eot.partial =
-      hk_build_bg_eot(cmd, pRenderingInfo, true, true, unaligned_render_area);
 
    render->cr.isp_bgobjvals = 0x300;
 
@@ -1957,14 +1574,11 @@ hk_CmdBeginRendering(VkCommandBuffer commandBuffer,
    const VkRenderingAttachmentInfo *attach_s =
       pRenderingInfo->pStencilAttachment;
 
-   struct ail_layout *z_layout = NULL, *s_layout = NULL;
-
    if (attach_z != NULL && attach_z != VK_NULL_HANDLE && attach_z->imageView) {
       struct hk_image_view *view = render->depth_att.iview;
       struct hk_image *image =
          container_of(view->vk.image, struct hk_image, vk);
-
-      z_layout = &image->planes[0].layout;
+      struct ail_layout *z_layout = &image->planes[0].layout;
 
       unsigned level = view->vk.base_mip_level;
       unsigned first_layer = view->vk.base_array_layer;
@@ -2022,7 +1636,7 @@ hk_CmdBeginRendering(VkCommandBuffer commandBuffer,
 
       /* Stencil is always the last plane (possibly the only plane) */
       unsigned plane = image->plane_count - 1;
-      s_layout = &image->planes[plane].layout;
+      struct ail_layout *s_layout = &image->planes[plane].layout;
       assert(s_layout->format == PIPE_FORMAT_S8_UINT);
 
       unsigned level = view->vk.base_mip_level;
@@ -2059,36 +1673,12 @@ hk_CmdBeginRendering(VkCommandBuffer commandBuffer,
       render->cr.isp_bgobjvals |= attach_s->clearValue.depthStencil.stencil & 0xff;
    }
 
-   hk_pack_zls_control(&render->cr.zls_control, z_layout, s_layout, attach_z,
-                       attach_s, unaligned_render_area, false, false, NULL,
-                       no_store_ds_mask);
-
-   hk_pack_zls_control(&render->cr.zls_control_partial, z_layout, s_layout,
-                       attach_z, attach_s, unaligned_render_area, true, false,
-                       NULL, no_store_ds_mask);
-
-   const bool drop_stores = !(render->flags & VK_RENDERING_SUSPENDING_BIT);
-   /* The first render pass of a chain decides its loads. */
-   if (!resume && !merge) {
-      render->chain_load[0] =
-         attach_z && attach_z->imageView &&
-         (attach_z->loadOp == VK_ATTACHMENT_LOAD_OP_LOAD || unaligned_render_area);
-      render->chain_load[1] =
-         attach_s && attach_s->imageView &&
-         (attach_s->loadOp == VK_ATTACHMENT_LOAD_OP_LOAD || unaligned_render_area);
-   } else {
-      memcpy(render->chain_load, cmd->merge_chain_load, sizeof(render->chain_load));
-   }
-   hk_pack_zls_control(&render->zls_last, z_layout, s_layout, attach_z,
-                       attach_s, unaligned_render_area, false, drop_stores,
-                       (resume || merge) ? render->chain_load : NULL,
-                       no_store_ds_mask);
-   hk_pack_zls_control(&render->zls_partial_last, z_layout, s_layout, attach_z,
-                       attach_s, unaligned_render_area, true, drop_stores,
-                       (resume || merge) ? render->chain_load : NULL,
-                       no_store_ds_mask);
-   if (raw_ds_mask)
-      hk_feedback_make_zs_raw(render, raw_ds_mask);
+   render->chain_load[0] =
+      attach_z && attach_z->imageView &&
+      (attach_z->loadOp == VK_ATTACHMENT_LOAD_OP_LOAD || unaligned_render_area);
+   render->chain_load[1] =
+      attach_s && attach_s->imageView &&
+      (attach_s->loadOp == VK_ATTACHMENT_LOAD_OP_LOAD || unaligned_render_area);
 
    /* If multiview is disabled, always read 0. If multiview is enabled,
     * hk_set_view_index will dirty the root each draw.
@@ -2096,68 +1686,14 @@ hk_CmdBeginRendering(VkCommandBuffer commandBuffer,
    cmd->state.gfx.descriptors.root.draw.view_index = 0;
    cmd->state.gfx.descriptors.root_dirty = true;
 
-   if (resume) {
-      /* Same render pass instance: keep the open render's background and
-       * load configuration; this pass's store operations apply at its end. */
-      perf_debug(cmd, "Resuming the suspended render pass in its render");
-      render->feedback |= cmd->merge_feedback;
-      render->feedback_read_aspects |= cmd->merge_feedback_read_aspects;
-      render->resumed = true;
-      cmd->merge_cs->linear_store |= render->linear_store;
-      cmd->merge_cs->inter_att_may_sample |= inter_classify.always_sample_mask;
-      cmd->merge_cs->inter_att_written |= inter_classify.initial_written_any;
-      cmd->merge_cs->inter_att_sampleable_layout |=
-         inter_classify.has_sampleable_layout;
-      cmd->merge_cs->inter_att_aliased |= inter_classify.att_aliased;
-      if (memcmp(&render->area, &cmd->merge_area, sizeof(render->area)) != 0 ||
-          render->unaligned_sampleable)
-         cmd->merge_cs->inter_area_mixed = true;
-      hk_cs_merge_written_images(cmd->merge_cs, render);
-      hk_render_inherit_empty_clears(cmd);
-      cmd->merge_cs = NULL;
-      cmd->merge_empty = false;
-      cmd->merge_suspended = false;
-      hk_cmd_buffer_dirty_all(cmd);
-      return;
-   }
+   const bool resuming = (render->flags & VK_RENDERING_RESUMING_BIT) != 0;
+   render->split_in = resuming;
 
-   if (render->flags & VK_RENDERING_RESUMING_BIT)
-      return;
-
-   if (merge) {
-      /* Continue the open render. Its background program, made for the
-       * first pass, loads or clears every tile it processes. */
-      perf_debug(cmd, "Merging render pass into the previous render");
-      /* The render's earlier passes may have read their attachments too. */
-      render->feedback |= cmd->merge_feedback;
-      render->merge_reach = cmd->merge_reach;
-      cmd->merge_cs->linear_store |= render->linear_store;
-      cmd->merge_cs->inter_att_may_sample |= inter_classify.always_sample_mask;
-      cmd->merge_cs->inter_att_written |= inter_classify.initial_written_any;
-      cmd->merge_cs->inter_att_sampleable_layout |=
-         inter_classify.has_sampleable_layout;
-      cmd->merge_cs->inter_att_aliased |= inter_classify.att_aliased;
-      if (memcmp(&render->area, &cmd->merge_area, sizeof(render->area)) != 0 ||
-          render->unaligned_sampleable)
-         cmd->merge_cs->inter_area_mixed = true;
-      hk_cs_merge_written_images(cmd->merge_cs, render);
-      hk_render_inherit_empty_clears(cmd);
-      cmd->merge_cs = NULL;
-      cmd->merge_empty = false;
-      hk_cmd_buffer_dirty_all(cmd);
-      return;
-   }
-
-   /* The first control stream of the render pass is special since it gets
-    * the clears. Create it and swap in the clear.
-    */
    assert(!cmd->current_cs.gfx && "not already in a render pass");
    struct hk_cs *cs = hk_cmd_buffer_get_cs(cmd, false /* compute */);
    if (!cs)
       return;
 
-   cs->cr.bg.main = render->cr.bg.main;
-   cs->cr.zls_control = render->cr.zls_control;
    cs->linear_store = render->linear_store;
    cs->inter_att_may_sample = inter_classify.always_sample_mask;
    cs->inter_att_written = inter_classify.initial_written_any;
@@ -2165,22 +1701,14 @@ hk_CmdBeginRendering(VkCommandBuffer commandBuffer,
    cs->inter_area_mixed = render->unaligned_sampleable;
    cs->inter_att_aliased = inter_classify.att_aliased;
    hk_cs_merge_written_images(cs, render);
-   cs->is_first_cs = true;
+   cs->is_first_cs = !resuming;
 
    /* Reordering barrier for post-gfx, in case we had any. */
    hk_cmd_buffer_end_compute_internal(cmd, &cmd->current_cs.post_gfx);
 
-   /* hk_sync orders compute <-> graphics dependencies across streams via
-    * explicit barriers. Only end an open compute stream here when fallback
-    * sync is active or the stream carries a timestamp / HK_SYNC_ALL work
-    * that this render must not delay or overtake.
-    */
-   if (cmd->sync_fallback ||
-       (cmd->current_cs.cs &&
-        (cmd->current_cs.cs->timestamp.end.handle ||
-         cmd->current_cs.cs->sync_stages == HK_SYNC_ALL))) {
-      hk_cs_end_hint(cmd, HK_CS_END_BEGIN_RENDER);
-      hk_cmd_buffer_end_compute(cmd);
+   if (resuming) {
+      cs->inter_merge_no_clear = true;
+      return;
    }
 
    uint32_t clear_count = 0;
@@ -2202,12 +1730,6 @@ hk_CmdBeginRendering(VkCommandBuffer commandBuffer,
       };
 
       render->color_att[i].clear = !incomplete_render_area;
-
-      static_assert(sizeof(render->color_att[i].clear_colour) ==
-                    sizeof(att_info->clearValue));
-      memcpy(render->color_att[i].clear_colour, &att_info->clearValue,
-             sizeof(att_info->clearValue));
-
       resolved_clear |= suspending || is_attachment_stored(att_info);
    }
 
@@ -2222,9 +1744,6 @@ hk_CmdBeginRendering(VkCommandBuffer commandBuffer,
          attach_z->clearValue.depthStencil.depth;
 
       render->depth_att.clear = !incomplete_render_area;
-      render->depth_att.clear_colour[0] =
-         fui(attach_z->clearValue.depthStencil.depth);
-
       resolved_clear |= suspending || is_attachment_stored(attach_z);
    }
 
@@ -2235,9 +1754,6 @@ hk_CmdBeginRendering(VkCommandBuffer commandBuffer,
          attach_s->clearValue.depthStencil.stencil;
 
       render->stencil_att.clear = !incomplete_render_area;
-      render->stencil_att.clear_colour[1] =
-         attach_s->clearValue.depthStencil.stencil;
-
       resolved_clear |= suspending || is_attachment_stored(attach_s);
    }
 
@@ -2255,12 +1771,6 @@ hk_CmdBeginRendering(VkCommandBuffer commandBuffer,
       hk_CmdClearAttachments(hk_cmd_buffer_to_handle(cmd), clear_count,
                              clear_att, 1, &clear_rect);
    } else {
-      /* If a tile is empty, we do not want to process it, as the redundant
-       * roundtrip of memory-->tilebuffer-->memory wastes a tremendous amount of
-       * memory bandwidth. Any draw marks a tile as non-empty, so we only need
-       * to process empty tiles if the background+EOT programs have a side
-       * effect: a fast clear being stored, or a hardware EOT MSAA resolve.
-       */
       cs->cr.process_empty_tiles =
          resolved_clear || render->hw_resolve_mask != 0;
    }
@@ -2275,10 +1785,6 @@ hk_CmdEndRendering2KHR(VkCommandBuffer commandBuffer,
       return;
 
    struct hk_rendering_state *render = &cmd->state.gfx.render;
-
-   /* The last control stream of the render pass is special since it gets its
-    * stores dropped (and runs any hardware EOT MSAA resolves). Swap it in.
-    */
    struct hk_cs *cs = cmd->current_cs.gfx;
    if (render->hw_resolve_mask) {
       if (!cs)
@@ -2288,101 +1794,16 @@ hk_CmdEndRendering2KHR(VkCommandBuffer commandBuffer,
          cs->linear_store |= render->linear_store;
          hk_cs_merge_written_images(cs, render);
       }
-      u_foreach_bit(rt, render->hw_resolve_mask) {
-         render->color_att[rt].resolve_mode = VK_RESOLVE_MODE_NONE;
-      }
    }
-   if (cs) {
+   if (cs)
       cs->feedback_color |= render->feedback;
-      cs->inter_merge_end_ok = false;
-      cs->cr.eot.main = (render->flags & VK_RENDERING_SUSPENDING_BIT)
-                           ? render->cr.eot.partial : render->cr.eot.main;
-      /* zls_last already preserves suspended stores. Its first-stream
-       * loads must retain CLEAR; the partial control would force a load. */
-      cs->cr.zls_control = cs->is_first_cs ? render->zls_last
-                                           : render->zls_partial_last;
-   }
 
    perf_debug(cmd, "End rendering");
-   const bool suspend = hk_render_suspend_keeps_open(cmd, cs);
-   const bool defer_empty =
-      !suspend && hk_cmd_can_defer_empty_render(cmd, cs, render);
-   if (!defer_empty && (suspend || hk_render_merge_end(cmd, cs))) {
-      if (!suspend && cs) {
-         cs->inter_merge_end_ok = true;
-         cs->inter_elided_partial_load = render->elided_partial_load;
-         cs->inter_store_mask = render->store_mask;
-         cs->inter_ds_store_mask = render->ds_store_mask;
-         cs->inter_raw_color_mask = render->raw_color_mask;
-         cs->inter_raw_ds_mask = render->raw_ds_mask;
-         cs->inter_no_store_color_mask = render->no_store_color_mask;
-         cs->inter_no_store_ds_mask = render->no_store_ds_mask;
-         cs->inter_area = render->area;
-         cs->inter_key = cmd->merge_key;
-      }
-      cmd->merge_suspended = suspend;
-      memcpy(cmd->merge_chain_load, render->chain_load,
-             sizeof(cmd->merge_chain_load));
-      /* Keep the render open for a following render pass to continue. */
-      /* A continuing pass stores at least what the passes before it did, so
-       * its mask covers the whole open render. */
-      cmd->merge_store_mask = render->store_mask;
-      cmd->merge_ds_store_mask = render->ds_store_mask;
-      cmd->merge_raw_color_mask = render->raw_color_mask;
-      cmd->merge_raw_ds_mask = render->raw_ds_mask;
-      cmd->merge_no_store_color_mask = render->no_store_color_mask;
-      cmd->merge_store_none_color_mask = render->store_none_color_mask;
-      cmd->merge_no_store_ds_mask = render->no_store_ds_mask;
-      cmd->merge_store_none_ds_mask = render->store_none_ds_mask;
-      cmd->merge_feedback = render->feedback;
-      cmd->merge_feedback_read_aspects = render->feedback_read_aspects;
-      cmd->merge_elided_partial_load = render->elided_partial_load;
-      cmd->merge_area = render->area;
-      cmd->merge_reach = hk_merge_graphics_stages() | render->merge_reach;
-      cmd->merge_cs = cs;
-      /* A render without draws yet: keep its state for the empty-render
-       * optimization in case nothing continues it. */
-      cmd->merge_empty = !cs->stats.cmds;
-      if (cmd->merge_empty) {
-         if (!cmd->merge_empty_render)
-            cmd->merge_empty_render = malloc(sizeof(*render));
-         if (cmd->merge_empty_render) {
-            memcpy(cmd->merge_empty_render, render, sizeof(*render));
-         } else {
-            cmd->merge_cs = NULL;
-            cmd->merge_empty = false;
-            hk_cs_end_hint(cmd, HK_CS_END_RENDER_PASS);
-            hk_cmd_buffer_end_graphics(cmd);
-         }
-      }
-      if (cmd->merge_cs) {
-         /* Barriers before the next pass go ahead of the stream's first event. */
-         cmd->merge_event = *util_dynarray_element(&cmd->sync_first_event, uint32_t,
-                                                   cs->sync_id);
-         assert(cmd->merge_event != HK_SYNC_NONE &&
-                "a stream with draws has a sync event");
-      }
-   } else {
-      if (cs) {
-         /* Why this render is not kept open (diagnostic). */
-         bool resolve = false;
-         for (unsigned i = 0; i < render->color_att_count; ++i)
-            resolve |= render->color_att[i].resolve_mode != VK_RESOLVE_MODE_NONE;
-         hk_render_merge_trace(
-            "end: ineligible",
-            (render->depth_att.iview || render->stencil_att.iview) |
-               resolve << 1 | cmd->sync_fallback << 2 |
-               (cmd->current_cs.pre_gfx || cmd->current_cs.post_gfx) << 3 |
-               !!cmd->tess_batch.draws << 4 |
-               !!cmd->state.gfx.occlusion.active_count << 5 | cmd->in_meta << 6 |
-               (cmd->vk.level != VK_COMMAND_BUFFER_LEVEL_PRIMARY) << 7 |
-               !cs->stats.cmds << 8 | !render->color_att_count << 9,
-            render->flags);
-      }
-      if (cs && !cs->end_reason)
-         cs->end_reason = HK_CS_END_RENDER_PASS;
-      hk_cs_end_hint(cmd, HK_CS_END_RENDER_PASS);
-      hk_cmd_buffer_end_graphics(cmd);
+   hk_cs_end_hint(cmd, HK_CS_END_RENDER_PASS);
+   hk_cmd_finish_render_chunk(cmd, true);
+
+   u_foreach_bit(rt, render->hw_resolve_mask) {
+      render->color_att[rt].resolve_mode = VK_RESOLVE_MODE_NONE;
    }
 
    bool need_resolve = false;

@@ -542,18 +542,18 @@ dispatch(struct hk_cmd_buffer *cmd, struct agx_grid grid)
    if (!agx_is_indirect(grid) &&
        (!grid.count[0] || !grid.count[1] || !grid.count[2]))
       return;
-   /* An API dispatch may run ahead of a render kept open for merging
-    * when nothing orders it after the render. Indirect grids,
-    * statistics and predication stay in place. */
-   const VkPipelineStageFlags2 saved_move = cmd->merge_move_stage;
+   /* An API dispatch may run ahead of a render pass when nothing orders it
+    * after the render. Indirect grids, statistics and predication stay in
+    * place. */
+   const VkPipelineStageFlags2 saved_move = cmd->cdm_move_stage;
    if (!cmd->in_meta)
-      cmd->merge_move_stage =
+      cmd->cdm_move_stage =
          agx_is_indirect(grid) || hk_cond_render_applies(cmd) ||
                hk_stat_enabled(hk_pipeline_stat_addr(
                   cmd, VK_QUERY_PIPELINE_STATISTIC_COMPUTE_SHADER_INVOCATIONS_BIT))
             ? 0 : VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
    struct hk_cs *cs = hk_cmd_buffer_get_cs(cmd, true);
-   cmd->merge_move_stage = saved_move;
+   cmd->cdm_move_stage = saved_move;
    if (!cs)
       return;
    if (hk_cond_render_applies(cmd)) {
@@ -611,16 +611,8 @@ hk_CmdDispatchBase(VkCommandBuffer commandBuffer, uint32_t baseGroupX,
                    uint32_t groupCountZ)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
-   hk_cmd_flush_empty_clears(cmd);
-   if (!cmd->in_meta) {
-      if (unlikely(cmd->pending_clears.size))
-         hk_cmd_flush_pending_clears_readable(cmd, HK_SYNC_COMPUTE |
-                                                      HK_SYNC_DISPATCH_INDIRECT);
-      if (unlikely(cmd->pending_meta_inits.size))
-         hk_cmd_flush_meta_inits_readable(cmd, HK_SYNC_COMPUTE |
-                                                  HK_SYNC_DISPATCH_INDIRECT);
+   if (!cmd->in_meta)
       hk_feedback_invalidate(cmd);
-   }
    struct hk_descriptor_state *desc = &cmd->state.cs.descriptors;
    if (desc->push_dirty)
       hk_cmd_buffer_flush_push_descriptors(cmd, desc);
@@ -655,16 +647,8 @@ hk_CmdDispatchIndirect(VkCommandBuffer commandBuffer, VkBuffer _buffer,
                        VkDeviceSize offset)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
-   hk_cmd_flush_empty_clears(cmd);
-   if (!cmd->in_meta) {
-      if (unlikely(cmd->pending_clears.size))
-         hk_cmd_flush_pending_clears_readable(cmd, HK_SYNC_COMPUTE |
-                                                      HK_SYNC_DISPATCH_INDIRECT);
-      if (unlikely(cmd->pending_meta_inits.size))
-         hk_cmd_flush_meta_inits_readable(cmd, HK_SYNC_COMPUTE |
-                                                  HK_SYNC_DISPATCH_INDIRECT);
+   if (!cmd->in_meta)
       hk_feedback_invalidate(cmd);
-   }
    VK_FROM_HANDLE(hk_buffer, buffer, _buffer);
    struct hk_descriptor_state *desc = &cmd->state.cs.descriptors;
    if (desc->push_dirty)
