@@ -337,6 +337,9 @@ struct nir_cmat_tensor_load {
    uint8_t view_permutations[NIR_TENSOR_VIEW_MAX_PERMUTATIONS];
    uint8_t layout_clamp_mode; /* nir_tensor_clamp_mode */
    bool wg;
+   /* 0 = none, 1 = params[4] is u32 dynamic row element offset,
+    * 2 = params[4] is u32 dynamic col element offset (unclipped loads only). */
+   uint8_t dyn_offset_mode;
 };
 
 #define nir_const_value_to_array(arr, c, components, m) \
@@ -7687,6 +7690,8 @@ struct nir_calc_tensor_info {
    uint32_t cols;
    uint32_t row_imm_offset;
    uint32_t col_imm_offset;
+   nir_def *row_dyn_offset;
+   nir_def *col_dyn_offset;
    uint8_t view_permutations[NIR_TENSOR_VIEW_MAX_PERMUTATIONS];
    bool view_has_dims;
    struct glsl_cmat_description desc;

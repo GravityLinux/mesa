@@ -1895,6 +1895,19 @@ test_cm2_wg_cooperative_ab_staging(void)
       ralloc_free(dead);
    }
 
+   /* 15e: Multi-chunk K (128x256x64 on WG=256 => k_splits=8, chosen_k_stage=2)
+    * must emit a rolled runtime nir_loop over k0 (128 static MMAs instead of
+    * 512 unrolled MMAs) and compile cleanly under APPLE9_RA_VALIDATE. */
+   {
+      nir_shader *rolled = build_cm2_wg_stage_gemm(128, 256, 64, 256, false, 0);
+      lower_and_compile_compute(rolled, NULL, NULL, NULL, NULL, NULL);
+      CHECK(rolled->info.shared_size > 0 && rolled->info.shared_size <= 20480);
+      CHECK(count_intrinsics(rolled, nir_intrinsic_cmat_muladd_agx) == 128);
+      CHECK(count_intrinsics(rolled, nir_intrinsic_load_shared) > 0);
+      CHECK(count_intrinsics(rolled, nir_intrinsic_store_shared) > 0);
+      ralloc_free(rolled);
+   }
+
    if (saved)
       setenv("HK_APPLE9_COOPMAT2_STAGE", saved_buf, 1);
    else

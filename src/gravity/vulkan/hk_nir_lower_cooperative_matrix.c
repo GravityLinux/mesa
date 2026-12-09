@@ -681,9 +681,14 @@ lower_cmat_tensor_load_store(nir_builder *b, nir_cmat_call_instr *call,
    nir_def *clips[HK_APPLE9_CMAT_LEN] = {NULL, NULL};
    if (is_load) {
       if (info.view) {
-         nir_def *clip_src = load_cmat_vec(b, call->params[4]);
-         for (unsigned p = 0; p < HK_APPLE9_CMAT_LEN; p++)
-            clips[p] = nir_channel(b, clip_src, p);
+         if (info.row_dyn_offset || info.col_dyn_offset) {
+            for (unsigned p = 0; p < HK_APPLE9_CMAT_LEN; p++)
+               clips[p] = nir_undef(b, 1, elem_bits);
+         } else {
+            nir_def *clip_src = load_cmat_vec(b, call->params[4]);
+            for (unsigned p = 0; p < HK_APPLE9_CMAT_LEN; p++)
+               clips[p] = nir_channel(b, clip_src, p);
+         }
       }
    } else {
       nir_def *src = load_cmat_vec(b, call->params[1]);

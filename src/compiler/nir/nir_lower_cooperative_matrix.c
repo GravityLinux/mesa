@@ -1763,7 +1763,206 @@ try_split_cmat_muladd_staged(nir_builder *b,
 
    nir_deref_instr **a_cur = ralloc_array(info->split_mats, nir_deref_instr *, m_splits);
 
-   for (unsigned k0 = 0; k0 < k_splits; k0 += chosen_k_stage) {
+   /* When both A and B are staged across multiple K chunks and C/Result share
+    * the same element type, emit a rolled runtime nir_loop over k0 rather than
+    * unrolling k_splits / chosen_k_stage copies. This keeps large unrolled
+    * GEMM shaders (~400 KB) ~4x smaller to avoid L1i cache thrashing. */
+   bool use_k_loop =
+      stage_a && stage_b && k_splits > chosen_k_stage &&
+      c_split->desc.element_type == result_split->desc.element_type;
+
+   if (use_k_loop) {
+      b->cursor = nir_before_instr(instr);
+
+      /* If c_derefs[idx] and dst_derefs[idx] alias the exact same variable
+       * (e.g. sum = muladd(a, b, sum)), accumulate directly in place to avoid
+       * redundant copies; otherwise copy C -> acc before the loop and
+       * acc -> dst after the loop. */
+      bool in_place = true;
+      for (unsigned idx = 0; idx < num_c; idx++) {
+         if (c_derefs[idx]->deref_type != nir_deref_type_var ||
+             dst_derefs[idx]->deref_type != nir_deref_type_var ||
+             c_derefs[idx]->var != dst_derefs[idx]->var) {
+            in_place = false;
+            break;
+         }
+      }
+      if (in_place) {
+         for (unsigned idx = 0; idx < num_c; idx++)
+            acc_derefs[idx] = dst_derefs[idx];
+      } else {
+         for (unsigned idx = 0; idx < num_c; idx++)
+            nir_cmat_copy(b, &acc_derefs[idx]->def, &c_derefs[idx]->def);
+      }
+
+      nir_variable *k0_var =
+         nir_local_variable_create(impl, glsl_uint_type(), "cmat_stage_k0");
+      k0_var->data.how_declared = nir_var_hidden;
+      nir_store_var(b, k0_var, nir_imm_int(b, 0), 1);
+
+      nir_loop *k_loop = nir_push_loop(b);
+      k_loop->control = nir_loop_control_dont_unroll;
+
+      nir_def *k0_val = nir_load_var(b, k0_var);
+      nir_if *exit_if = nir_push_if(b, nir_uge_imm(b, k0_val, k_splits));
+      nir_jump(b, nir_jump_break);
+      nir_pop_if(b, exit_if);
+
+      nir_def *k0_elem = nir_imul_imm(b, k0_val, k_gran);
+
+      /* 1. Cooperatively load & store A chunk [0..M) x [k0..k0+chosen_k_stage) */
+      {
+         nir_if *a_guard = NULL;
+         if (a_coop_total < num_sg)
+            a_guard = nir_push_if(b, nir_ult_imm(b, raw_sgid, a_coop_total));
+
+         unsigned a_outer_r = m_tiles / a_sg_r;
+         unsigned a_outer_c = chosen_k_stage / a_sg_c;
+         for (unsigned or_a = 0; or_a < a_outer_r; or_a++) {
+            for (unsigned oc_a = 0; oc_a < a_outer_c; oc_a++) {
+               struct nir_cmat_tensor_load tl = {0};
+               tl.tensor_view = orig_a_tl.tensor_view;
+               tl.view_has_dims = orig_a_tl.view_has_dims;
+               tl.layout_clamp_mode = orig_a_tl.layout_clamp_mode;
+               for (unsigned p = 0; p < NIR_TENSOR_VIEW_MAX_PERMUTATIONS; p++)
+                  tl.view_permutations[p] = orig_a_tl.view_permutations[p];
+               tl.wg = true;
+               tl.inner_rows = a_sg_r;
+               tl.inner_cols = a_sg_c;
+               tl.split_row_index = or_a * a_sg_r;
+               tl.split_col_index = oc_a * a_sg_c;
+               tl.dyn_offset_mode = 2; /* dynamic col element offset */
+
+               nir_cmat_call_instr *sc =
+                  nir_cmat_call_instr_create(b->shader, nir_cmat_call_op_tensor_load,
+                                             a_op.load_call->callee);
+               sc->params[0] = nir_src_for_ssa(&a_stage_deref->def);
+               sc->params[1] = a_op.load_call->params[1];
+               sc->params[2] = a_op.load_call->params[2];
+               sc->params[3] = a_op.load_call->params[3];
+               sc->params[4] = nir_src_for_ssa(k0_elem);
+               nir_cmat_call_set_tensor_load_info(sc, tl);
+               nir_cmat_call_dup_cmat_desc(sc, a_op.load_call);
+               nir_builder_instr_insert(b, &sc->instr);
+
+               nir_def *sh_r = nir_imul_imm(b, nir_iadd_imm(b, a_sg_row, or_a * a_sg_r), m_gran);
+               nir_def *sh_c = nir_imul_imm(b, nir_iadd_imm(b, a_sg_col, oc_a * a_sg_c), k_gran);
+               nir_def *sh_off = nir_iadd(b, nir_imul_imm(b, sh_r, a_row_stride), sh_c);
+               nir_deref_instr *ptr = nir_build_deref_ptr_as_array(b, shmem_a, sh_off);
+               nir_cmat_store(b, &ptr->def, &a_stage_deref->def,
+                              nir_imm_int(b, a_row_stride),
+                              .matrix_layout = GLSL_MATRIX_LAYOUT_ROW_MAJOR);
+            }
+         }
+
+         if (a_guard)
+            nir_pop_if(b, a_guard);
+      }
+
+      /* 2. Cooperatively load & store B chunk [k0..k0+chosen_k_stage) x [0..N) */
+      {
+         nir_if *b_guard = NULL;
+         if (b_coop_total < num_sg)
+            b_guard = nir_push_if(b, nir_ult_imm(b, raw_sgid, b_coop_total));
+
+         unsigned b_outer_r = chosen_k_stage / b_sg_r;
+         unsigned b_outer_c = n_tiles / b_sg_c;
+         for (unsigned oc_b = 0; oc_b < b_outer_c; oc_b++) {
+            for (unsigned or_b = 0; or_b < b_outer_r; or_b++) {
+               struct nir_cmat_tensor_load tl = {0};
+               tl.tensor_view = orig_b_tl.tensor_view;
+               tl.view_has_dims = orig_b_tl.view_has_dims;
+               tl.layout_clamp_mode = orig_b_tl.layout_clamp_mode;
+               for (unsigned p = 0; p < NIR_TENSOR_VIEW_MAX_PERMUTATIONS; p++)
+                  tl.view_permutations[p] = orig_b_tl.view_permutations[p];
+               tl.wg = true;
+               tl.inner_rows = b_sg_r;
+               tl.inner_cols = b_sg_c;
+               tl.split_row_index = or_b * b_sg_r;
+               tl.split_col_index = oc_b * b_sg_c;
+               tl.dyn_offset_mode = 1; /* dynamic row element offset */
+
+               nir_cmat_call_instr *sc =
+                  nir_cmat_call_instr_create(b->shader, nir_cmat_call_op_tensor_load,
+                                             b_op.load_call->callee);
+               sc->params[0] = nir_src_for_ssa(&b_stage_deref->def);
+               sc->params[1] = b_op.load_call->params[1];
+               sc->params[2] = b_op.load_call->params[2];
+               sc->params[3] = b_op.load_call->params[3];
+               sc->params[4] = nir_src_for_ssa(k0_elem);
+               nir_cmat_call_set_tensor_load_info(sc, tl);
+               nir_cmat_call_dup_cmat_desc(sc, b_op.load_call);
+               nir_builder_instr_insert(b, &sc->instr);
+
+               nir_def *sh_r = nir_imul_imm(b, nir_iadd_imm(b, b_sg_row, or_b * b_sg_r), k_gran);
+               nir_def *sh_c = nir_imul_imm(b, nir_iadd_imm(b, b_sg_col, oc_b * b_sg_c), n_gran);
+               nir_def *sh_off = nir_iadd(b, nir_imul_imm(b, sh_r, b_row_stride), sh_c);
+               nir_deref_instr *ptr = nir_build_deref_ptr_as_array(b, shmem_b, sh_off);
+               nir_cmat_store(b, &ptr->def, &b_stage_deref->def,
+                              nir_imm_int(b, b_row_stride),
+                              .matrix_layout = GLSL_MATRIX_LAYOUT_ROW_MAJOR);
+            }
+         }
+
+         if (b_guard)
+            nir_pop_if(b, b_guard);
+      }
+
+      /* 3. Workgroup barrier so staged A/B chunk is visible in shared memory. */
+      nir_barrier(b, .execution_scope = SCOPE_WORKGROUP,
+                     .memory_scope = SCOPE_WORKGROUP,
+                     .memory_semantics = NIR_MEMORY_ACQ_REL,
+                     .memory_modes = nir_var_mem_shared);
+
+      /* 4. K-outer, (N, M)-inner MMA loop reusing loaded A/B tiles across M/N. */
+      for (unsigned k_local = 0; k_local < chosen_k_stage; k_local++) {
+         for (unsigned m = 0; m < m_splits; m++) {
+            nir_def *sh_r = nir_imul_imm(b, nir_iadd_imm(b, c_sg_row, m * sg_rows), m_gran);
+            nir_def *sh_off = nir_iadd_imm(b, nir_imul_imm(b, sh_r, a_row_stride),
+                                           k_local * k_gran);
+            nir_deref_instr *ptr = nir_build_deref_ptr_as_array(b, shmem_a, sh_off);
+            nir_cmat_load(b, &a_k_derefs[m]->def, &ptr->def,
+                          nir_imm_int(b, a_row_stride),
+                          .matrix_layout = GLSL_MATRIX_LAYOUT_ROW_MAJOR);
+            a_cur[m] = a_k_derefs[m];
+         }
+
+         for (unsigned n = 0; n < n_splits; n++) {
+            nir_def *sh_c = nir_imul_imm(b, nir_iadd_imm(b, c_sg_col, n * sg_cols), n_gran);
+            nir_def *sh_off = nir_iadd_imm(b, sh_c,
+                                           k_local * k_gran * b_row_stride);
+            nir_deref_instr *ptr = nir_build_deref_ptr_as_array(b, shmem_b, sh_off);
+            nir_cmat_load(b, &b_kn_deref->def, &ptr->def,
+                          nir_imm_int(b, b_row_stride),
+                          .matrix_layout = GLSL_MATRIX_LAYOUT_ROW_MAJOR);
+
+            for (unsigned m = 0; m < m_splits; m++) {
+               unsigned idx = m * n_splits + n;
+               nir_cmat_muladd(b, &acc_derefs[idx]->def, &a_cur[m]->def, &b_kn_deref->def,
+                               &acc_derefs[idx]->def,
+                               .saturate = nir_intrinsic_saturate(intr),
+                               .cmat_signed_mask = nir_intrinsic_cmat_signed_mask(intr));
+            }
+         }
+      }
+
+      /* 5. Barrier before next K-chunk or subsequent scratch reuse. */
+      nir_barrier(b, .execution_scope = SCOPE_WORKGROUP,
+                     .memory_scope = SCOPE_WORKGROUP,
+                     .memory_semantics = NIR_MEMORY_ACQ_REL,
+                     .memory_modes = nir_var_mem_shared);
+
+      nir_store_var(b, k0_var, nir_iadd_imm(b, k0_val, chosen_k_stage), 1);
+      nir_pop_loop(b, k_loop);
+
+      if (!in_place) {
+         b->cursor = nir_before_instr(instr);
+         for (unsigned idx = 0; idx < num_c; idx++)
+            nir_cmat_copy(b, &dst_derefs[idx]->def, &acc_derefs[idx]->def);
+      }
+   }
+
+   for (unsigned k0 = 0; !use_k_loop && k0 < k_splits; k0 += chosen_k_stage) {
       b->cursor = nir_before_instr(instr);
 
       /* 1. Cooperatively load & store A chunk [0..M) x [k0..k0+chosen_k_stage) */
@@ -3589,6 +3788,10 @@ nir_calc_tensor_derefs_init(nir_builder *b, struct nir_calc_tensor_info *info,
 
    info->row_imm_offset = tensor_load.split_row_index * desc.rows;
    info->col_imm_offset = tensor_load.split_col_index * desc.cols;
+   info->row_dyn_offset =
+      (!is_store && tensor_load.dyn_offset_mode == 1) ? call->params[4].ssa : NULL;
+   info->col_dyn_offset =
+      (!is_store && tensor_load.dyn_offset_mode == 2) ? call->params[4].ssa : NULL;
    info->desc = desc;
    info->view = NULL;
    if (tensor_load.tensor_view) {
@@ -3716,6 +3919,10 @@ nir_calc_tensor_derefs(nir_builder *b, struct nir_calc_tensor_info *info,
 
    col = nir_iadd_imm(b, col, info->col_imm_offset);
    row = nir_iadd_imm(b, row, info->row_imm_offset);
+   if (info->col_dyn_offset)
+      col = nir_iadd(b, col, info->col_dyn_offset);
+   if (info->row_dyn_offset)
+      row = nir_iadd(b, row, info->row_dyn_offset);
 
    nir_deref_instr *iter_deref = *iter_deref_p;
    iter_deref = nir_build_deref_cast(b, &iter_deref->def, iter_deref->modes,
