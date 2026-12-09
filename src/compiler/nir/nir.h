@@ -329,11 +329,11 @@ typedef enum {
  */
 struct nir_cmat_tensor_load {
    uint32_t tensor_view:1;
-   uint32_t split_row_index:11;
-   uint32_t inner_rows:4;
+   uint32_t split_row_index:10;
+   uint32_t inner_rows:5;
    uint32_t view_has_dims:1;
-   uint32_t split_col_index:11;
-   uint32_t inner_cols:4;
+   uint32_t split_col_index:10;
+   uint32_t inner_cols:5;
    uint8_t view_permutations[NIR_TENSOR_VIEW_MAX_PERMUTATIONS];
    uint8_t layout_clamp_mode; /* nir_tensor_clamp_mode */
    bool wg;
@@ -7641,6 +7641,11 @@ struct nir_lower_coopmat_args {
    unsigned m_gran;
    unsigned n_gran;
    unsigned k_gran;
+   /* Optional row padding in bytes applied to shared-memory scratch buffers
+    * used by workgroup-scope convert/transpose/reduce to avoid bank conflicts. */
+   unsigned shared_row_pad_bytes;
+   /* Optional soft cap in bytes for shared-memory scratch padding (0 = no cap). */
+   unsigned max_shared_scratch_bytes;
 };
 
 bool nir_lower_cooperative_matrix_flexible_dimensions(nir_shader *shader,
