@@ -506,7 +506,10 @@ inline_integer_immediates(struct agx_apple9_vir_instr *I, const bool *constant,
    uint32_t literal[4];
    bool fits[4];
    for (unsigned s = 0; s < arity; ++s) {
-      literal[s] = values[I->srcs[s].value];
+      uint32_t v = values[I->srcs[s].value];
+      if (I->srcs[s].half)
+         v = (I->srcs[s].hi ? (v >> 16) : v) & 0xffffu;
+      literal[s] = v;
       fits[s] = constant[I->srcs[s].value] && literal[s] <= UINT8_MAX;
    }
 
@@ -523,15 +526,19 @@ inline_integer_immediates(struct agx_apple9_vir_instr *I, const bool *constant,
             struct a9_src src = I->srcs[0];
             I->srcs[0] = I->srcs[1]; I->srcs[1] = src;
             literal[1] = literal[0]; fits[1] = true;
-            fits[0] = constant[I->srcs[0].value] && values[I->srcs[0].value] <= UINT8_MAX;
-            literal[0] = values[I->srcs[0].value];
+            uint32_t v0 = values[I->srcs[0].value];
+            if (I->srcs[0].half)
+               v0 = (I->srcs[0].hi ? (v0 >> 16) : v0) & 0xffffu;
+            fits[0] = constant[I->srcs[0].value] && v0 <= UINT8_MAX;
+            literal[0] = v0;
          }
-         if (!fits[1] && !I->dst.half && constant[I->srcs[1].value] &&
+         if (!fits[1] && !I->dst.half && !I->srcs[1].half &&
+             constant[I->srcs[1].value] &&
              -literal[1] <= UINT8_MAX && (sub || !fits[0])) {
             I->op = sub ? AGX_APPLE9_VIR_IADD : AGX_APPLE9_VIR_ISUB;
             literal[1] = -literal[1];
             fits[1] = true;
-         } else if (!fits[1] && !I->dst.half && !sub &&
+         } else if (!fits[1] && !I->dst.half && !sub && !I->srcs[0].half &&
                     constant[I->srcs[0].value] &&
                     -values[I->srcs[0].value] <= UINT8_MAX) {
             struct a9_src src = I->srcs[0];
@@ -1468,8 +1475,9 @@ fold_half_sources(struct agx_apple9_vir_program *p,
                   (!sext || (r_info->half_src_sext_mask & bit));
             }
          }
-         all = slot < 4 && reader_ok && !a9_src_at(R, slot).half &&
-               !a9_src_at(R, slot).hi &&
+         struct a9_src rs = slot < R->nr_srcs ? a9_src_at(R, slot) : a9_src_none();
+         bool half_ok = !rs.hi && (!rs.half || (!fp16 && !sext && !rs.sext));
+         all = slot < 4 && reader_ok && half_ok &&
                agx_apple9_instr_block(R) == agx_apple9_instr_block(D);
       }
       if (!all)

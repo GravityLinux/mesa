@@ -41,6 +41,7 @@ apple9_preamble_alu_supported(const nir_alu_instr *alu)
       [nir_op_f2i8] = true, [nir_op_f2u8] = true, [nir_op_f2f16] = true,
       [nir_op_f2f16_rtne] = true, [nir_op_f2f32] = true, [nir_op_f2bf] = true, [nir_op_bf2f] = true,
       [nir_op_pack_half_2x16] = true, [nir_op_pack_half_2x16_split] = true,
+      [nir_op_pack_32_2x16_split] = true,
       [nir_op_pack_unorm_2x16] = true, [nir_op_pack_unorm_4x8] = true,
       [nir_op_pack_snorm_2x16] = true, [nir_op_pack_snorm_4x8] = true,
       [nir_op_unpack_unorm_2x16] = true, [nir_op_unpack_snorm_2x16] = true,

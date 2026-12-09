@@ -1415,3 +1415,120 @@ TEST(Apple9Opt, HalfRegisterPackUnpackSplitEndToEnd)
 
    glsl_type_singleton_decref();
 }
+
+TEST(Apple9Pack2x16, Pack32_2x16SplitLowersToSingleUnsignedHalfImad)
+{
+   glsl_type_singleton_init_or_ref();
+
+   /* 1. Two dynamic 16-bit shared loads packed via pack_32_2x16_split must
+    *    stay as pack_32_2x16_split through NIR prep and lower to a single
+    *    IMAD(hi.h, 0x10000, lo.h) rather than IAND + ISHL + IOR. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &apple9_nir_options, "pack_2x16_imad");
+      b.shader->info.workgroup_size[0] = 32;
+      b.shader->info.workgroup_size[1] = 1;
+      b.shader->info.workgroup_size[2] = 1;
+      b.shader->info.shared_size = 512;
+
+      nir_def *lane = nir_load_subgroup_invocation(&b);
+      nir_def *off_lo = nir_imul_imm(&b, lane, 2);
+      nir_def *off_hi = nir_iadd_imm(&b, off_lo, 64);
+      nir_def *lo0 = nir_load_shared(&b, 1, 16, off_lo, .base = 0, .align_mul = 2);
+      nir_def *hi0 = nir_load_shared(&b, 1, 16, off_hi, .base = 0, .align_mul = 2);
+      nir_def *lo1 = nir_load_shared(&b, 1, 16, off_lo, .base = 128, .align_mul = 2);
+      nir_def *hi1 = nir_load_shared(&b, 1, 16, off_hi, .base = 128, .align_mul = 2);
+      nir_def *p0 = nir_pack_32_2x16_split(&b, lo0, hi0);
+      nir_def *p1 = nir_pack_32_2x16_split(&b, lo1, hi1);
+      nir_def *out_off = nir_ishl_imm(&b, lane, 2);
+      nir_store_ssbo(&b, p0, nir_imm_int(&b, 0), out_off, .align_mul = 4);
+      nir_store_ssbo(&b, p1, nir_imm_int(&b, 0), nir_iadd_imm(&b, out_off, 128),
+                     .align_mul = 4);
+
+      agx_shader_part part = {};
+      agx_apple9_compute_profile profile = {};
+      const char *reason = nullptr;
+      ASSERT_TRUE(agx_compile_apple9_tiny(b.shader, &part, &profile, &reason))
+         << (reason ?: "");
+
+      unsigned packs = 0, iors = 0, iands = 0;
+      nir_foreach_function_impl(impl, b.shader) {
+         nir_foreach_block(block, impl) {
+            nir_foreach_instr(instr, block) {
+               if (instr->type != nir_instr_type_alu)
+                  continue;
+               nir_op op = nir_instr_as_alu(instr)->op;
+               if (op == nir_op_pack_32_2x16_split) packs++;
+               if (op == nir_op_ior) iors++;
+               if (op == nir_op_iand) iands++;
+            }
+         }
+      }
+      EXPECT_EQ(packs, 2u);
+      EXPECT_EQ(iors, 0u);
+      EXPECT_EQ(iands, 0u);
+      EXPECT_GT(part.info.binary_size, 0u);
+      free(part.binary);
+      ralloc_free(b.shader);
+   }
+
+   /* 2. Packing IMAD(hi.half, u_0x10000, lo.half) clears src0/src2 width bits
+    *    (bits 70 & 72 = 0 for 16-bit) and keeps sext bit 82 = 0 (unsigned
+    *    zero-extension, preserving bit-15-set values like FP16 -1.0 = 0xBC00). */
+   {
+      agx_apple9_vir_instr ins = {};
+      ins.op = AGX_APPLE9_VIR_IMAD;
+      ins.dst = a9_dst_gpr(0, 1);
+      ins.nr_srcs = 3;
+      ins.srcs[0] = a9_gpr(2);
+      ins.srcs[0].half = 1u;
+      ins.srcs[1] = a9_uni(4);
+      ins.srcs[2] = a9_gpr(1);
+      ins.srcs[2].half = 1u;
+      agx_apple9_packed_instruction packed = {};
+      const char *reason = nullptr;
+      ASSERT_TRUE(agx_apple9_pack_vir_instruction(&ins, &packed, &reason))
+         << (reason ?: "");
+      ASSERT_EQ(packed.length, 12u);
+      EXPECT_EQ(packed.bytes[0], 0x9fu);
+      EXPECT_EQ(packed.bytes[1], 0x00u);
+      /* Bit 70 (b8[6]) = src0 width (0 = 16-bit), bit 71 (b8[7]) = src1 width (1 = 32-bit). */
+      EXPECT_EQ((packed.bytes[8] >> 6) & 1u, 0u);
+      EXPECT_EQ((packed.bytes[8] >> 7) & 1u, 1u);
+      /* Bit 72 (b9[0]) = src2 width (0 = 16-bit). */
+      EXPECT_EQ(packed.bytes[9] & 1u, 0u);
+      /* Bit 82 (b10[2]) = src0 sext (0 = unsigned zero-extend). */
+      EXPECT_EQ((packed.bytes[10] >> 2) & 1u, 0u);
+   }
+
+   /* 3. VIR optimization preserves bit-15-set constant (0xBC00 = FP16 -1.0)
+    *    in IMAD half source without mis-inlining as an 8-bit immediate. */
+   {
+      agx_apple9_vir_program p;
+      agx_apple9_vir_init(&p);
+      auto *blk = agx_apple9_block_create(&p);
+      agx_apple9_block_begin(&p, blk);
+      uint32_t hi = agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_GET_SR, nullptr, 0, 0xa4);
+      uint32_t scale = agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_IMM, nullptr, 0, 0x10000u);
+      uint32_t neg_one_f16 = agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_IMM, nullptr, 0, 0xbc00u);
+      uint32_t srcs[3] = {hi, scale, neg_one_f16};
+      uint32_t packed_v = agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_IMAD, srcs, 3, 0);
+      auto *imad = agx_apple9_block_last_instr(blk);
+      imad->srcs[0].half = 1u;
+      imad->srcs[2].half = 1u;
+      a9_test_set_output(&p, packed_v);
+      agx_apple9_uniform_constants c = {.base = 4, .count = 1, .values = {0x10000u}};
+      ASSERT_TRUE(agx_apple9_optimize_vir_with_constants(&p, &c));
+      const auto *opt_imad = agx_apple9_definition(&p, packed_v);
+      ASSERT_NE(opt_imad, nullptr);
+      EXPECT_EQ(opt_imad->op, AGX_APPLE9_VIR_IMAD);
+      EXPECT_TRUE(opt_imad->srcs[0].half);
+      EXPECT_EQ(opt_imad->srcs[1].kind, A9_LOC_UNIFORM);
+      EXPECT_EQ(opt_imad->srcs[1].value, 4u);
+      EXPECT_EQ(opt_imad->srcs[2].kind, A9_LOC_SSA);
+      EXPECT_TRUE(opt_imad->srcs[2].half);
+      agx_apple9_vir_finish(&p);
+   }
+
+   glsl_type_singleton_decref();
+}
