@@ -104,6 +104,21 @@ hk_cmd_buffer_begin_graphics(struct hk_cmd_buffer *cmd,
    cmd->state.gfx.descriptors.root_dirty = true;
 }
 
+static uint8_t
+hk_format_color_component_mask(VkFormat vk_format)
+{
+   enum pipe_format pf = hk_format_to_pipe_format(vk_format);
+   if (pf == PIPE_FORMAT_NONE)
+      return 0xfu;
+   const struct util_format_description *desc = util_format_description(pf);
+   uint8_t mask = 0;
+   for (unsigned c = 0; c < 4; ++c) {
+      if (desc->swizzle[c] <= PIPE_SWIZZLE_W)
+         mask |= BITFIELD_BIT(c);
+   }
+   return mask ?: 0xfu;
+}
+
 static void
 hk_attachment_init(struct hk_attachment *att,
                    const VkRenderingAttachmentInfo *info,
@@ -126,6 +141,9 @@ hk_attachment_init(struct hk_attachment *att,
       .load_op = info->loadOp,
       .store_op = info->storeOp,
       .feedback_loop_enable = loop && loop->feedbackLoopEnable,
+      .full_cmask = aspect == VK_IMAGE_ASPECT_COLOR_BIT
+                       ? hk_format_color_component_mask(iview->vk.format)
+                       : 0,
    };
 
    if (aspect == VK_IMAGE_ASPECT_COLOR_BIT) {
@@ -1023,21 +1041,6 @@ hk_feedback_prepare_draw(struct hk_cmd_buffer *cmd)
    return hk_feedback_prepare_write(cmd, write_c, write_ds, fb_loops);
 }
 
-static uint8_t
-hk_format_color_component_mask(VkFormat vk_format)
-{
-   enum pipe_format pf = hk_format_to_pipe_format(vk_format);
-   if (pf == PIPE_FORMAT_NONE)
-      return 0xfu;
-   const struct util_format_description *desc = util_format_description(pf);
-   uint8_t mask = 0;
-   for (unsigned c = 0; c < 4; ++c) {
-      if (desc->swizzle[c] <= PIPE_SWIZZLE_W)
-         mask |= BITFIELD_BIT(c);
-   }
-   return mask ?: 0xfu;
-}
-
 bool
 hk_feedback_prepare_clear_attachments(struct hk_cmd_buffer *cmd,
                                       uint32_t attachment_count,
@@ -1056,8 +1059,11 @@ hk_feedback_prepare_clear_attachments(struct hk_cmd_buffer *cmd,
          unsigned c = attachments[i].colorAttachment;
          write_c |= BITFIELD_BIT(c);
          if (render->color_att[c].iview) {
-            clear_bits |= HK_ATT_COLOR_MASK(
-               c, hk_format_color_component_mask(render->color_att[c].vk_format));
+            const uint8_t full_cmask =
+               render->color_att[c].full_cmask
+                  ?: hk_format_color_component_mask(
+                        render->color_att[c].vk_format);
+            clear_bits |= HK_ATT_COLOR_MASK(c, full_cmask);
          }
       }
       if (aspects & VK_IMAGE_ASPECT_DEPTH_BIT) {
@@ -1413,7 +1419,8 @@ hk_render_track_draw_inter_merge(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
          continue;
 
       const uint8_t full_cmask =
-         hk_format_color_component_mask(render->color_att[i].vk_format);
+         render->color_att[i].full_cmask
+            ?: hk_format_color_component_mask(render->color_att[i].vk_format);
       const uint8_t eff_cmask = cmask & full_cmask;
       if (!eff_cmask)
          continue;

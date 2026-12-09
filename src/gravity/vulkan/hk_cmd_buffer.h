@@ -273,6 +273,7 @@ struct hk_attachment {
    VkRenderingAttachmentFlagsKHR flags;
 
    bool clear;
+   uint8_t full_cmask;
    uint32_t clear_colour[4];
 };
 
@@ -482,8 +483,13 @@ struct hk_graphics_state {
    /* The bound passthrough geometry shader draws polygon points. */
    bool apple9_polygon_points;
 
-   /* Vertex buffers */
+   /* Vertex buffers & cached GPU descriptor table for hk_apple9_draw_bindings */
    struct hk_addr_range vb[AGX_MAX_VBUFS];
+   uint64_t vb_table[AGX_MAX_VBUFS][4];
+   uint64_t vb_table_gpu;
+   uint32_t vb_dirty_mask;
+   uint32_t vb_nonzero_mask;
+   uint8_t vb_table_slots;
 
    /* Transform feedback buffers */
    struct hk_addr_range xfb[4];
@@ -1670,6 +1676,7 @@ hk_cmd_buffer_dirty_all(struct hk_cmd_buffer *cmd)
 
    vk_dynamic_graphics_state_dirty_all(dyn);
    gfx->dirty = ~0;
+   gfx->vb_dirty_mask = BITFIELD_MASK(ARRAY_SIZE(gfx->vb));
    gfx->shaders_dirty = ~0;
    gfx->descriptors.root_dirty = true;
 }

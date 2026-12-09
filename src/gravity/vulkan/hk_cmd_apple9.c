@@ -1561,20 +1561,59 @@ hk_apple9_draw_bindings(struct hk_cmd_buffer *cmd, struct agx_draw draw)
                   : offsetof(VkDrawIndirectCommand, firstVertex))
          : hk_pool_upload_last(cmd, HK_UPLOAD_LAST_DRAW_PARAMS, params,
                                sizeof(params), 4);
-   uint64_t vertex_buffers[ARRAY_SIZE(gfx->vb)][4] = {0};
-   for (unsigned i = 0; i < ARRAY_SIZE(gfx->vb); ++i) {
-      vertex_buffers[i][0] = gfx->vb[i].addr;
-      vertex_buffers[i][1] = gfx->vb[i].range;
-      /* A null or empty binding is the zero page with range 0. Unbounded
-       * fetches skip the range check, so give it stride 0: every vertex
-       * then reads the zero page at its attribute offset. */
-      vertex_buffers[i][2] = gfx->vb[i].range ? dyn->vi_binding_strides[i] : 0;
+   uint32_t dirty_mask = gfx->vb_dirty_mask;
+   bool changed = false;
+   if (dirty_mask) {
+      u_foreach_bit(i, dirty_mask) {
+         const uint64_t addr = gfx->vb[i].addr;
+         const uint64_t range = gfx->vb[i].range;
+         /* A null or empty binding is the zero page with range 0. Unbounded
+          * fetches skip the range check, so give it stride 0: every vertex
+          * then reads the zero page at its attribute offset. */
+         const uint64_t stride = range ? dyn->vi_binding_strides[i] : 0;
+         if (gfx->vb_table[i][0] != addr || gfx->vb_table[i][1] != range ||
+             gfx->vb_table[i][2] != stride) {
+            gfx->vb_table[i][0] = addr;
+            gfx->vb_table[i][1] = range;
+            gfx->vb_table[i][2] = stride;
+            changed = true;
+         }
+         if (range)
+            gfx->vb_nonzero_mask |= BITFIELD_BIT(i);
+         else
+            gfx->vb_nonzero_mask &= ~BITFIELD_BIT(i);
+      }
+      gfx->vb_dirty_mask = 0;
+   }
+   if (BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_VI_BINDING_STRIDES)) {
+      u_foreach_bit(i, gfx->vb_nonzero_mask) {
+         const uint64_t stride = dyn->vi_binding_strides[i];
+         if (gfx->vb_table[i][2] != stride) {
+            gfx->vb_table[i][2] = stride;
+            changed = true;
+         }
+      }
+   }
+
+   uint32_t needed_mask = gfx->vb_nonzero_mask;
+   if (dyn->vi)
+      needed_mask |= dyn->vi->bindings_valid & BITFIELD_MASK(ARRAY_SIZE(gfx->vb));
+   else
+      needed_mask = BITFIELD_MASK(ARRAY_SIZE(gfx->vb));
+   const unsigned needed_slots = needed_mask ? util_last_bit(needed_mask) : 1;
+
+   uint64_t vertex_buffers = gfx->vb_table_gpu;
+   if (changed || !vertex_buffers || gfx->vb_table_slots < needed_slots) {
+      const unsigned upload_slots = MAX2(needed_slots, gfx->vb_table_slots);
+      vertex_buffers = hk_pool_upload_last(
+         cmd, HK_UPLOAD_LAST_VERTEX_BUFFERS, gfx->vb_table,
+         upload_slots * sizeof(gfx->vb_table[0]), 16);
+      gfx->vb_table_gpu = vertex_buffers;
+      gfx->vb_table_slots = upload_slots;
    }
    return (struct hk_apple9_prerast_bindings){
       .draw_params = draw_params,
-      .vertex_buffers =
-         hk_pool_upload_last(cmd, HK_UPLOAD_LAST_VERTEX_BUFFERS, vertex_buffers,
-                             sizeof(vertex_buffers), 16),
+      .vertex_buffers = vertex_buffers,
    };
 }
 

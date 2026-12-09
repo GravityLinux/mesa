@@ -1361,6 +1361,7 @@ hk_cmd_bind_vertex_buffer(struct hk_cmd_buffer *cmd, uint32_t vb_idx,
 {
    cmd->state.gfx.vb[vb_idx] = addr_range;
    cmd->state.gfx.dirty |= HK_DIRTY_VB;
+   cmd->state.gfx.vb_dirty_mask |= BITFIELD_BIT(vb_idx);
 }
 
 VKAPI_ATTR void VKAPI_CALL
