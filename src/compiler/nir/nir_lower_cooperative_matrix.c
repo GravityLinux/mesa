@@ -3078,9 +3078,130 @@ split_matrix_impl_phase1(nir_function_impl *impl, struct split_info *info)
 }
 
 static bool
+remove_dead_cmat_copies(nir_function_impl *impl)
+{
+   bool any = false, progress;
+   struct set *read_vars = _mesa_pointer_set_create(NULL);
+
+   do {
+      progress = false;
+      _mesa_set_clear(read_vars, NULL);
+
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type == nir_instr_type_intrinsic) {
+               nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+               unsigned nsrcs = nir_intrinsic_infos[intr->intrinsic].num_srcs;
+               for (unsigned s = 0; s < nsrcs; s++) {
+                  nir_deref_instr *d = nir_src_as_deref(intr->src[s]);
+                  nir_variable *v = d ? nir_deref_instr_get_variable(d) : NULL;
+                  if (!v || !glsl_type_is_cmat(v->type))
+                     continue;
+                  bool is_write_only =
+                     (s == 0 && (intr->intrinsic == nir_intrinsic_cmat_construct ||
+                                 intr->intrinsic == nir_intrinsic_cmat_copy ||
+                                 intr->intrinsic == nir_intrinsic_cmat_load ||
+                                 intr->intrinsic == nir_intrinsic_cmat_convert ||
+                                 intr->intrinsic == nir_intrinsic_cmat_transpose ||
+                                 intr->intrinsic == nir_intrinsic_cmat_bitcast ||
+                                 intr->intrinsic == nir_intrinsic_cmat_unary_op ||
+                                 intr->intrinsic == nir_intrinsic_cmat_binary_op ||
+                                 intr->intrinsic == nir_intrinsic_cmat_scalar_op ||
+                                 intr->intrinsic == nir_intrinsic_cmat_muladd ||
+                                 intr->intrinsic == nir_intrinsic_cmat_insert));
+                  if (!is_write_only)
+                     _mesa_set_add(read_vars, v);
+               }
+            } else if (instr->type == nir_instr_type_cmat_call) {
+               nir_cmat_call_instr *call = nir_instr_as_cmat_call(instr);
+               switch (call->op) {
+               case nir_cmat_call_op_tensor_load: {
+                  nir_deref_instr *clip = nir_src_as_deref(call->params[4]);
+                  nir_variable *v = clip ? nir_deref_instr_get_variable(clip) : NULL;
+                  if (v && glsl_type_is_cmat(v->type)) {
+                     struct nir_cmat_tensor_load tl = nir_cmat_call_tensor_load_info(call);
+                     struct glsl_cmat_description od = nir_cmat_call_cmat_desc(call);
+                     if (tl.tensor_view &&
+                         !view_is_unclipped(impl, nir_src_as_deref(call->params[3]),
+                                            od.rows, od.cols))
+                        _mesa_set_add(read_vars, v);
+                  }
+                  break;
+               }
+               case nir_cmat_call_op_tensor_store: {
+                  nir_deref_instr *d = nir_src_as_deref(call->params[1]);
+                  nir_variable *v = d ? nir_deref_instr_get_variable(d) : NULL;
+                  if (v && glsl_type_is_cmat(v->type))
+                     _mesa_set_add(read_vars, v);
+                  break;
+               }
+               case nir_cmat_call_op_reduce:
+               case nir_cmat_call_op_reduce_finish:
+               case nir_cmat_call_op_reduce_2x2:
+                  for (unsigned i = 1; i < call->num_params; i++) {
+                     nir_deref_instr *d = nir_src_as_deref(call->params[i]);
+                     nir_variable *v = d ? nir_deref_instr_get_variable(d) : NULL;
+                     if (v && glsl_type_is_cmat(v->type))
+                        _mesa_set_add(read_vars, v);
+                  }
+                  break;
+               case nir_cmat_call_op_per_element_op:
+                  for (unsigned i = 3; i < call->num_params; i++) {
+                     nir_deref_instr *d = nir_src_as_deref(call->params[i]);
+                     nir_variable *v = d ? nir_deref_instr_get_variable(d) : NULL;
+                     if (v && glsl_type_is_cmat(v->type))
+                        _mesa_set_add(read_vars, v);
+                  }
+                  break;
+               default:
+                  for (unsigned i = 0; i < call->num_params; i++) {
+                     nir_deref_instr *d = nir_src_as_deref(call->params[i]);
+                     nir_variable *v = d ? nir_deref_instr_get_variable(d) : NULL;
+                     if (v && glsl_type_is_cmat(v->type))
+                        _mesa_set_add(read_vars, v);
+                  }
+                  break;
+               }
+            } else if (instr->type == nir_instr_type_call) {
+               nir_call_instr *call = nir_instr_as_call(instr);
+               for (unsigned i = 0; i < call->num_params; i++) {
+                  nir_deref_instr *d = nir_src_as_deref(call->params[i]);
+                  nir_variable *v = d ? nir_deref_instr_get_variable(d) : NULL;
+                  if (v && glsl_type_is_cmat(v->type))
+                     _mesa_set_add(read_vars, v);
+               }
+            }
+         }
+      }
+
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr_safe(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic != nir_intrinsic_cmat_copy)
+               continue;
+            nir_deref_instr *dst = nir_src_as_deref(intr->src[0]);
+            if (!dst || dst->deref_type != nir_deref_type_var || !dst->var ||
+                nir_variable_is_global(dst->var) || !glsl_type_is_cmat(dst->var->type))
+               continue;
+            if (!_mesa_set_search(read_vars, dst->var)) {
+               nir_instr_remove(instr);
+               progress = true;
+               any = true;
+            }
+         }
+      }
+   } while (progress);
+
+   _mesa_set_destroy(read_vars, NULL);
+   return any;
+}
+
+static bool
 split_matrix_impl(nir_function_impl *impl, struct split_info *info)
 {
-   bool progress = false;
+   bool progress = remove_dead_cmat_copies(impl);
    nir_builder b = nir_builder_create(impl);
    nir_foreach_block_reverse (block, impl) {
       nir_foreach_instr_reverse_safe (instr, block) {

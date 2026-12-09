@@ -1852,6 +1852,49 @@ test_cm2_wg_cooperative_ab_staging(void)
    CHECK(count_intrinsics(budget, nir_intrinsic_cmat_muladd_agx) == 32);
    ralloc_free(budget);
 
+   /* 15d: Dead cmat_copy writes (as emitted by spirv-opt -O leaving dead
+    * OpStore %mat_a %load_res while forwarding %load_res straight into muladd)
+    * must be stripped so cooperative A/B staging still triggers. */
+   {
+      nir_shader *dead = build_cm2_wg_stage_gemm(64, 64, 32, 256, false, 0);
+      nir_function_impl *impl = nir_shader_get_entrypoint(dead);
+      nir_builder b = nir_builder_create(impl);
+      nir_variable *t_a = NULL, *t_b = NULL, *m_a = NULL, *m_b = NULL;
+      nir_foreach_function_temp_variable(var, impl) {
+         if (strcmp(var->name, "t_a") == 0) t_a = var;
+         else if (strcmp(var->name, "t_b") == 0) t_b = var;
+         else if (strcmp(var->name, "m_a") == 0) m_a = var;
+         else if (strcmp(var->name, "m_b") == 0) m_b = var;
+      }
+      CHECK(t_a && t_b && m_a && m_b);
+      nir_variable *dead_a = nir_local_variable_create(impl, t_a->type, "dead_a");
+      nir_variable *dead_b = nir_local_variable_create(impl, t_b->type, "dead_b");
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr_safe(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic == nir_intrinsic_cmat_muladd) {
+               b.cursor = nir_before_instr(instr);
+               nir_cmat_copy(&b, &nir_build_deref_var(&b, dead_a)->def,
+                             &nir_build_deref_var(&b, t_a)->def);
+               nir_cmat_copy(&b, &nir_build_deref_var(&b, dead_b)->def,
+                             &nir_build_deref_var(&b, t_b)->def);
+               /* Also point muladd directly at t_a/t_b so m_a/m_b/s_a/s_b become
+                * a dead 2-hop chain like spirv-opt -O produces. */
+               nir_src_rewrite(&intr->src[1], &nir_build_deref_var(&b, t_a)->def);
+               nir_src_rewrite(&intr->src[2], &nir_build_deref_var(&b, t_b)->def);
+            }
+         }
+      }
+      lower_and_compile_compute(dead, NULL, NULL, NULL, NULL, NULL);
+      CHECK(dead->info.shared_size > 0 && dead->info.shared_size <= 20480);
+      CHECK(count_intrinsics(dead, nir_intrinsic_load_shared) > 0);
+      CHECK(count_intrinsics(dead, nir_intrinsic_store_shared) > 0);
+      CHECK(count_global_load_bytes(dead) < unstaged_gload_bytes);
+      ralloc_free(dead);
+   }
+
    if (saved)
       setenv("HK_APPLE9_COOPMAT2_STAGE", saved_buf, 1);
    else
