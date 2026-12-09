@@ -7642,10 +7642,18 @@ struct nir_lower_coopmat_args {
    unsigned n_gran;
    unsigned k_gran;
    /* Optional row padding in bytes applied to shared-memory scratch buffers
-    * used by workgroup-scope convert/transpose/reduce to avoid bank conflicts. */
+    * used by workgroup-scope convert/transpose/reduce/staging to avoid bank
+    * conflicts. */
    unsigned shared_row_pad_bytes;
-   /* Optional soft cap in bytes for shared-memory scratch padding (0 = no cap). */
+   /* Hard cap in bytes for total shader shared memory (existing + scratch,
+    * 0 = no cap). */
    unsigned max_shared_scratch_bytes;
+   /* Enable cooperative K-chunked shared-memory A/B staging for workgroup
+    * tensor_load -> muladd chains. */
+   bool stage_wg_ab;
+   /* Preferred total shared-memory target in bytes when sizing K chunks for
+    * cooperative A/B staging (0 = use max_shared_scratch_bytes). */
+   unsigned stage_target_shared_bytes;
 };
 
 bool nir_lower_cooperative_matrix_flexible_dimensions(nir_shader *shader,

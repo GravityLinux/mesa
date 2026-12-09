@@ -966,10 +966,26 @@ hk_nir_lower_cooperative_matrix(nir_shader *nir)
    NIR_PASS(progress, nir, nir_opt_dead_cf);
 
    /* Split struct-typed local/shader-temp variables before dimension splitting
-    * so cooperative matrix members inside structs are split cleanly. */
+    * so cooperative matrix members inside structs are split cleanly, promote
+    * non-cmat scalars (tensor view clip constants, k/v_use_decode flags) to
+    * SSA, and fold/prune dead branches to convergence before splitting/staging. */
    NIR_PASS(progress, nir, nir_split_var_copies);
    NIR_PASS(progress, nir, nir_split_struct_vars,
             nir_var_function_temp | nir_var_shader_temp);
+   NIR_PASS(progress, nir, nir_lower_vars_to_ssa);
+   for (unsigned iter = 0; iter < 4; iter++) {
+      bool cf_progress = false;
+      NIR_PASS(cf_progress, nir, nir_opt_copy_prop);
+      NIR_PASS(cf_progress, nir, nir_opt_constant_folding);
+      NIR_PASS(cf_progress, nir, nir_opt_dce);
+      NIR_PASS(cf_progress, nir, nir_opt_dead_cf);
+      progress |= cf_progress;
+      if (!cf_progress)
+         break;
+   }
+
+   const char *stage_env = getenv("HK_APPLE9_COOPMAT2_STAGE");
+   bool stage_wg_ab = !stage_env || atoi(stage_env) != 0;
 
    struct nir_lower_coopmat_args args = {
       .m_gran = HK_APPLE9_CMAT_DIM,
@@ -977,6 +993,8 @@ hk_nir_lower_cooperative_matrix(nir_shader *nir)
       .k_gran = HK_APPLE9_CMAT_DIM,
       .shared_row_pad_bytes = 16,
       .max_shared_scratch_bytes = AGX_APPLE9_MAX_SHARED_BYTES,
+      .stage_wg_ab = stage_wg_ab,
+      .stage_target_shared_bytes = 16384,
    };
    bool split_progress =
       nir_lower_cooperative_matrix_flexible_dimensions(nir, &args);

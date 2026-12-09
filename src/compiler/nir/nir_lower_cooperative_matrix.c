@@ -6,6 +6,7 @@
 #include "nir.h"
 #include "nir_deref.h"
 #include "nir_builder.h"
+#include "util/set.h"
 
 /*
  * Lower flexible size cooperative matrix operations down to operations at the supported granularity.
@@ -40,6 +41,7 @@ struct split_mat {
 struct split_info {
    struct hash_table *split_var_info;
    struct hash_table *split_mats;
+   struct set *consumed_instrs;
    unsigned m_gran;
    unsigned n_gran;
    unsigned k_gran;
@@ -48,6 +50,9 @@ struct split_info {
    unsigned inner_box_cols;
    unsigned shared_row_pad_bytes;
    unsigned max_shared_scratch_bytes;
+   unsigned existing_shared_bytes;
+   unsigned stage_target_shared_bytes;
+   bool stage_wg_ab;
    nir_variable *shared_scratch;
    unsigned shared_scratch_bytes;
 };
@@ -62,26 +67,45 @@ static struct split_var_info *find_var_info(struct hash_table *split_var_info,
 }
 
 static unsigned
+shared_scratch_budget(const struct split_info *info, unsigned total_cap)
+{
+   if (!total_cap)
+      return UINT32_MAX;
+   if (total_cap <= info->existing_shared_bytes)
+      return 0;
+   return total_cap - info->existing_shared_bytes;
+}
+
+static unsigned
 shared_row_stride(const struct split_info *info, unsigned cols,
                   unsigned num_rows, unsigned elem_bytes)
 {
    if (!info->shared_row_pad_bytes || !elem_bytes)
       return cols;
 
-   unsigned pad_elems = DIV_ROUND_UP(info->shared_row_pad_bytes, elem_bytes);
+   unsigned pad_bytes = info->shared_row_pad_bytes;
+   unsigned row_bytes = cols * elem_bytes;
+   /* An odd multiple of pad_bytes (e.g. 16 B on 32-bank x 4 B shmem) is
+    * already bank-conflict-free for 8x8 tiles without extra padding. */
+   if (row_bytes % (2 * pad_bytes) == pad_bytes)
+      return cols;
+
+   unsigned pad_elems = DIV_ROUND_UP(pad_bytes, elem_bytes);
    unsigned padded_cols = cols + pad_elems;
+   unsigned budget = shared_scratch_budget(info, info->max_shared_scratch_bytes);
    if (info->max_shared_scratch_bytes &&
-       (uint64_t)num_rows * padded_cols * elem_bytes > info->max_shared_scratch_bytes)
+       (uint64_t)num_rows * padded_cols * elem_bytes > budget)
       return cols;
    return padded_cols;
 }
 
 static nir_deref_instr *
-get_shared_scratch_deref(nir_builder *b, struct split_info *info,
-                         enum glsl_base_type elem_type, unsigned num_elems)
+get_shared_scratch_offset_deref(nir_builder *b, struct split_info *info,
+                                enum glsl_base_type elem_type,
+                                unsigned byte_offset, unsigned total_bytes)
 {
    unsigned elem_bytes = glsl_base_type_bit_size(elem_type) / 8;
-   unsigned needed_bytes = ALIGN_POT(num_elems * elem_bytes, 16);
+   unsigned needed_bytes = ALIGN_POT(total_bytes, 16);
    info->shared_scratch_bytes = MAX2(info->shared_scratch_bytes, needed_bytes);
 
    if (!info->shared_scratch) {
@@ -91,8 +115,25 @@ get_shared_scratch_deref(nir_builder *b, struct split_info *info,
    }
 
    nir_deref_instr *var_deref = nir_build_deref_var(b, info->shared_scratch);
-   return nir_build_deref_cast(b, &var_deref->def, nir_var_mem_shared,
-                               glsl_scalar_type(elem_type), elem_bytes);
+   nir_deref_instr *cast = nir_build_deref_cast(b, &var_deref->def,
+                                                nir_var_mem_shared,
+                                                glsl_scalar_type(elem_type),
+                                                elem_bytes);
+   if (byte_offset) {
+      assert(byte_offset % elem_bytes == 0);
+      cast = nir_build_deref_ptr_as_array(
+         b, cast, nir_imm_int(b, byte_offset / elem_bytes));
+   }
+   return cast;
+}
+
+static nir_deref_instr *
+get_shared_scratch_deref(nir_builder *b, struct split_info *info,
+                         enum glsl_base_type elem_type, unsigned num_elems)
+{
+   unsigned elem_bytes = glsl_base_type_bit_size(elem_type) / 8;
+   return get_shared_scratch_offset_deref(b, info, elem_type, 0,
+                                          num_elems * elem_bytes);
 }
 
 static unsigned get_num_splits_box(const struct split_box *box, enum glsl_cmat_use use)
@@ -921,6 +962,943 @@ split_cmat_scalar_op(nir_builder *b,
 }
 
 static bool
+callee_writes_mem(nir_function *fn, unsigned depth)
+{
+   if (!fn)
+      return false;
+   if (!fn->impl || depth > 4)
+      return true;
+
+   nir_foreach_block(block, fn->impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type == nir_instr_type_intrinsic) {
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            switch (intr->intrinsic) {
+            case nir_intrinsic_store_deref: {
+               nir_deref_instr *dst = nir_src_as_deref(intr->src[0]);
+               if (!dst || !nir_deref_mode_is(dst, nir_var_function_temp))
+                  return true;
+               break;
+            }
+            case nir_intrinsic_copy_deref: {
+               nir_deref_instr *dst = nir_src_as_deref(intr->src[0]);
+               if (!dst || !nir_deref_mode_is(dst, nir_var_function_temp))
+                  return true;
+               break;
+            }
+            case nir_intrinsic_load_deref:
+            case nir_intrinsic_load_param:
+            case nir_intrinsic_load_ubo:
+            case nir_intrinsic_load_ssbo:
+            case nir_intrinsic_load_global:
+            case nir_intrinsic_load_global_constant:
+            case nir_intrinsic_load_push_constant:
+            case nir_intrinsic_load_shared:
+            case nir_intrinsic_load_subgroup_id:
+            case nir_intrinsic_load_subgroup_invocation:
+            case nir_intrinsic_load_local_invocation_index:
+            case nir_intrinsic_load_local_invocation_id:
+            case nir_intrinsic_load_workgroup_id:
+            case nir_intrinsic_load_num_workgroups:
+            case nir_intrinsic_vulkan_resource_index:
+            case nir_intrinsic_load_vulkan_descriptor:
+               break;
+            default:
+               return true;
+            }
+         } else if (instr->type == nir_instr_type_call) {
+            nir_call_instr *call = nir_instr_as_call(instr);
+            if (callee_writes_mem(call->callee, depth + 1))
+               return true;
+         } else if (instr->type == nir_instr_type_cmat_call) {
+            return true;
+         }
+      }
+   }
+   return false;
+}
+
+static bool
+view_is_unclipped(nir_function_impl *impl, nir_deref_instr *view_deref,
+                  unsigned rows, unsigned cols)
+{
+   if (!view_deref)
+      return true;
+   nir_variable *view_var = nir_deref_instr_get_variable(view_deref);
+   if (!view_var || nir_variable_is_global(view_var))
+      return false;
+
+   uint32_t row_off = 0, row_span = 0, col_off = 0, col_span = 0;
+   unsigned seen_mask = 0;
+
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic == nir_intrinsic_copy_deref) {
+            nir_deref_instr *dst = nir_src_as_deref(intr->src[0]);
+            if (dst && nir_deref_instr_get_variable(dst) == view_var)
+               return false;
+            continue;
+         }
+         if (intr->intrinsic != nir_intrinsic_store_deref)
+            continue;
+         nir_deref_instr *dst = nir_src_as_deref(intr->src[0]);
+         if (!dst || nir_deref_instr_get_variable(dst) != view_var)
+            continue;
+         if (dst->deref_type != nir_deref_type_struct)
+            return false;
+         unsigned field = dst->strct.index;
+         if (field < NIR_TENSOR_VIEW_CLIP_ROW_OFFSET ||
+             field > NIR_TENSOR_VIEW_CLIP_COL_SPAN)
+            continue;
+         if (!nir_src_is_const(intr->src[1]))
+            return false;
+         uint32_t val = nir_src_as_uint(intr->src[1]);
+         unsigned bit = 1u << (field - NIR_TENSOR_VIEW_CLIP_ROW_OFFSET);
+         if (seen_mask & bit)
+            return false;
+         seen_mask |= bit;
+         switch (field) {
+         case NIR_TENSOR_VIEW_CLIP_ROW_OFFSET: row_off = val; break;
+         case NIR_TENSOR_VIEW_CLIP_ROW_SPAN:   row_span = val; break;
+         case NIR_TENSOR_VIEW_CLIP_COL_OFFSET: col_off = val; break;
+         case NIR_TENSOR_VIEW_CLIP_COL_SPAN:   col_span = val; break;
+         default: break;
+         }
+      }
+   }
+
+   return seen_mask == 0xf &&
+          row_off == 0 && col_off == 0 &&
+          row_span >= rows && col_span >= cols;
+}
+
+static bool
+src_is_var(nir_src src, nir_variable *var)
+{
+   nir_deref_instr *d = nir_src_as_deref(src);
+   return d && nir_deref_instr_get_variable(d) == var;
+}
+
+static bool
+var_is_dead_clip_temp(nir_function_impl *impl, nir_variable *tmp,
+                      nir_instr *def_copy)
+{
+   if (!tmp || nir_variable_is_global(tmp) || !glsl_type_is_cmat(tmp->type))
+      return false;
+
+   bool seen_clip = false;
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr == def_copy || instr->type == nir_instr_type_deref)
+            continue;
+         if (instr->type == nir_instr_type_cmat_call) {
+            nir_cmat_call_instr *call = nir_instr_as_cmat_call(instr);
+            if (call->op == nir_cmat_call_op_tensor_load &&
+                src_is_var(call->params[4], tmp) &&
+                !src_is_var(call->params[0], tmp)) {
+               struct nir_cmat_tensor_load tl = nir_cmat_call_tensor_load_info(call);
+               struct glsl_cmat_description od = nir_cmat_call_cmat_desc(call);
+               if (!tl.tensor_view ||
+                   view_is_unclipped(impl, nir_src_as_deref(call->params[3]),
+                                     od.rows, od.cols)) {
+                  seen_clip = true;
+                  continue;
+               }
+            }
+            for (unsigned i = 0; i < call->num_params; i++) {
+               if (src_is_var(call->params[i], tmp))
+                  return false;
+            }
+         } else if (instr->type == nir_instr_type_intrinsic) {
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            const nir_intrinsic_info *iinfo = &nir_intrinsic_infos[intr->intrinsic];
+            for (unsigned i = 0; i < iinfo->num_srcs; i++) {
+               if (src_is_var(intr->src[i], tmp))
+                  return false;
+            }
+         } else if (instr->type == nir_instr_type_call) {
+            nir_call_instr *call = nir_instr_as_call(instr);
+            for (unsigned i = 0; i < call->num_params; i++) {
+               if (src_is_var(call->params[i], tmp))
+                  return false;
+            }
+         }
+      }
+   }
+   return seen_clip;
+}
+
+static void
+instr_uses_cmat_var(nir_function_impl *impl, nir_instr *instr,
+                    nir_variable *var, bool *reads_out, bool *writes_out)
+{
+   bool reads = false, writes = false;
+
+   if (instr->type == nir_instr_type_intrinsic) {
+      nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+      const nir_intrinsic_info *iinfo = &nir_intrinsic_infos[intr->intrinsic];
+      switch (intr->intrinsic) {
+      case nir_intrinsic_cmat_copy: {
+         if (src_is_var(intr->src[0], var))
+            writes = true;
+         if (src_is_var(intr->src[1], var)) {
+            nir_deref_instr *dst_d = nir_src_as_deref(intr->src[0]);
+            nir_variable *dst_v = dst_d ? nir_deref_instr_get_variable(dst_d) : NULL;
+            if (!var_is_dead_clip_temp(impl, dst_v, instr))
+               reads = true;
+         }
+         break;
+      }
+      case nir_intrinsic_cmat_construct:
+      case nir_intrinsic_cmat_convert:
+      case nir_intrinsic_cmat_transpose:
+      case nir_intrinsic_cmat_bitcast:
+      case nir_intrinsic_cmat_unary_op:
+      case nir_intrinsic_cmat_binary_op:
+      case nir_intrinsic_cmat_scalar_op:
+      case nir_intrinsic_cmat_insert:
+      case nir_intrinsic_cmat_muladd:
+      case nir_intrinsic_cmat_load:
+         if (src_is_var(intr->src[0], var))
+            writes = true;
+         for (unsigned i = 1; i < iinfo->num_srcs; i++) {
+            if (src_is_var(intr->src[i], var))
+               reads = true;
+         }
+         break;
+      case nir_intrinsic_cmat_store:
+         if (src_is_var(intr->src[1], var))
+            reads = true;
+         break;
+      case nir_intrinsic_cmat_extract:
+         if (src_is_var(intr->src[0], var))
+            reads = true;
+         break;
+      default:
+         for (unsigned i = 0; i < iinfo->num_srcs; i++) {
+            if (src_is_var(intr->src[i], var)) {
+               reads = true;
+               writes = true;
+            }
+         }
+         break;
+      }
+   } else if (instr->type == nir_instr_type_cmat_call) {
+      nir_cmat_call_instr *call = nir_instr_as_cmat_call(instr);
+      switch (call->op) {
+      case nir_cmat_call_op_tensor_load: {
+         if (src_is_var(call->params[0], var))
+            writes = true;
+         if (src_is_var(call->params[4], var)) {
+            struct nir_cmat_tensor_load tl = nir_cmat_call_tensor_load_info(call);
+            struct glsl_cmat_description od = nir_cmat_call_cmat_desc(call);
+            if (tl.tensor_view &&
+                !view_is_unclipped(impl, nir_src_as_deref(call->params[3]),
+                                   od.rows, od.cols))
+               reads = true;
+         }
+         break;
+      }
+      case nir_cmat_call_op_tensor_store:
+         if (src_is_var(call->params[1], var))
+            reads = true;
+         break;
+      case nir_cmat_call_op_reduce:
+      case nir_cmat_call_op_reduce_finish:
+      case nir_cmat_call_op_reduce_2x2:
+         if (src_is_var(call->params[0], var))
+            writes = true;
+         for (unsigned i = 1; i < call->num_params; i++) {
+            if (src_is_var(call->params[i], var))
+               reads = true;
+         }
+         break;
+      case nir_cmat_call_op_per_element_op:
+         if (src_is_var(call->params[0], var))
+            writes = true;
+         for (unsigned i = 3; i < call->num_params; i++) {
+            if (src_is_var(call->params[i], var))
+               reads = true;
+         }
+         break;
+      default:
+         for (unsigned i = 0; i < call->num_params; i++) {
+            if (src_is_var(call->params[i], var)) {
+               reads = true;
+               writes = true;
+            }
+         }
+         break;
+      }
+   } else if (instr->type != nir_instr_type_deref) {
+      /* Conservatively reject unknown consumers if they touch a deref of var. */
+      if (instr->type == nir_instr_type_call) {
+         nir_call_instr *call = nir_instr_as_call(instr);
+         for (unsigned i = 0; i < call->num_params; i++) {
+            if (src_is_var(call->params[i], var)) {
+               reads = true;
+               writes = true;
+            }
+         }
+      }
+   }
+
+   *reads_out = reads;
+   *writes_out = writes;
+}
+
+static bool
+instr_safe_between_load_and_muladd(nir_instr *mid,
+                                   nir_variable *layout_var,
+                                   nir_variable *view_var,
+                                   nir_variable *src_buf_var)
+{
+   switch (mid->type) {
+   case nir_instr_type_alu:
+   case nir_instr_type_load_const:
+   case nir_instr_type_undef:
+   case nir_instr_type_deref:
+      return true;
+   case nir_instr_type_intrinsic: {
+      nir_intrinsic_instr *intr = nir_instr_as_intrinsic(mid);
+      switch (intr->intrinsic) {
+      case nir_intrinsic_load_deref:
+      case nir_intrinsic_load_ubo:
+      case nir_intrinsic_load_ssbo:
+      case nir_intrinsic_load_global:
+      case nir_intrinsic_load_global_constant:
+      case nir_intrinsic_load_push_constant:
+      case nir_intrinsic_load_shared:
+      case nir_intrinsic_load_subgroup_id:
+      case nir_intrinsic_load_subgroup_invocation:
+      case nir_intrinsic_load_local_invocation_index:
+      case nir_intrinsic_load_local_invocation_id:
+      case nir_intrinsic_load_workgroup_id:
+      case nir_intrinsic_load_num_workgroups:
+      case nir_intrinsic_vulkan_resource_index:
+      case nir_intrinsic_load_vulkan_descriptor:
+      case nir_intrinsic_cmat_construct:
+      case nir_intrinsic_cmat_copy:
+      case nir_intrinsic_cmat_unary_op:
+      case nir_intrinsic_cmat_binary_op:
+      case nir_intrinsic_cmat_scalar_op:
+      case nir_intrinsic_cmat_convert:
+      case nir_intrinsic_cmat_transpose:
+      case nir_intrinsic_cmat_bitcast:
+      case nir_intrinsic_cmat_extract:
+      case nir_intrinsic_cmat_insert:
+      case nir_intrinsic_cmat_length:
+      case nir_intrinsic_cmat_get_coordinate:
+         return true;
+      case nir_intrinsic_store_deref: {
+         nir_deref_instr *dst = nir_src_as_deref(intr->src[0]);
+         if (!dst || !nir_deref_mode_is(dst, nir_var_function_temp))
+            return false;
+         nir_variable *v = nir_deref_instr_get_variable(dst);
+         if (!v || v == layout_var || v == view_var || v == src_buf_var)
+            return false;
+         return true;
+      }
+      default:
+         return false;
+      }
+   }
+   case nir_instr_type_cmat_call: {
+      nir_cmat_call_instr *call = nir_instr_as_cmat_call(mid);
+      if (call->op == nir_cmat_call_op_reduce)
+         return true;
+      if (call->op == nir_cmat_call_op_tensor_load &&
+          !callee_writes_mem(call->callee, 0))
+         return true;
+      return false;
+   }
+   default:
+      return false;
+   }
+}
+
+#define WG_STAGE_MAX_COPIES 4
+
+struct wg_stage_operand {
+   nir_cmat_call_instr *load_call;
+   nir_intrinsic_instr *copy_intrs[WG_STAGE_MAX_COPIES];
+   unsigned num_copies;
+};
+
+static bool
+var_dead_after_use(nir_function_impl *impl, nir_variable *var,
+                   nir_instr *use_instr, const struct split_info *info)
+{
+   bool killed_in_block = false;
+   for (nir_instr *cur = nir_instr_next(use_instr); cur; cur = nir_instr_next(cur)) {
+      if (_mesa_set_search(info->consumed_instrs, cur))
+         continue;
+      bool r = false, w = false;
+      instr_uses_cmat_var(impl, cur, var, &r, &w);
+      if (r)
+         return false;
+      if (w) {
+         killed_in_block = true;
+         break;
+      }
+   }
+
+   if (killed_in_block)
+      return true;
+
+   /* If not overwritten in the same block, verify no block reads `var` before
+    * writing it (so `var` is never live across blocks or loop iterations). */
+   nir_foreach_block(b, impl) {
+      bool written_in_b = false;
+      nir_foreach_instr(i, b) {
+         if (_mesa_set_search(info->consumed_instrs, i))
+            continue;
+         bool r = false, w = false;
+         instr_uses_cmat_var(impl, i, var, &r, &w);
+         if (r && !written_in_b)
+            return false;
+         if (w)
+            written_in_b = true;
+      }
+   }
+   return true;
+}
+
+static bool
+find_stageable_tensor_load(nir_function_impl *impl,
+                           nir_intrinsic_instr *muladd,
+                           unsigned src_idx,
+                           const struct split_info *info,
+                           struct wg_stage_operand *out)
+{
+   memset(out, 0, sizeof(*out));
+   nir_deref_instr *src_deref = nir_src_as_deref(muladd->src[src_idx]);
+   if (!src_deref || src_deref->deref_type != nir_deref_type_var)
+      return false;
+   nir_variable *cur_var = src_deref->var;
+   if (!cur_var || nir_variable_is_global(cur_var) || !glsl_type_is_cmat(cur_var->type))
+      return false;
+
+   nir_instr *cur_use = &muladd->instr;
+   nir_cmat_call_instr *load_call = NULL;
+
+   /* Follow 0..WG_STAGE_MAX_COPIES same-block cmat_copy hops back to tensor_load. */
+   for (unsigned hop = 0; hop <= WG_STAGE_MAX_COPIES; hop++) {
+      if (!var_dead_after_use(impl, cur_var, cur_use, info))
+         return false;
+
+      nir_instr *def_instr = NULL;
+      for (nir_instr *cur = nir_instr_prev(cur_use); cur; cur = nir_instr_prev(cur)) {
+         if (_mesa_set_search(info->consumed_instrs, cur))
+            continue;
+         bool r = false, w = false;
+         instr_uses_cmat_var(impl, cur, cur_var, &r, &w);
+         if (r && !w)
+            return false;
+         if (w) {
+            def_instr = cur;
+            break;
+         }
+      }
+      if (!def_instr)
+         return false;
+
+      if (def_instr->type == nir_instr_type_cmat_call) {
+         nir_cmat_call_instr *call = nir_instr_as_cmat_call(def_instr);
+         if (call->op != nir_cmat_call_op_tensor_load)
+            return false;
+         load_call = call;
+         break;
+      }
+
+      if (def_instr->type != nir_instr_type_intrinsic || hop == WG_STAGE_MAX_COPIES)
+         return false;
+      nir_intrinsic_instr *copy = nir_instr_as_intrinsic(def_instr);
+      if (copy->intrinsic != nir_intrinsic_cmat_copy)
+         return false;
+      nir_deref_instr *next_deref = nir_src_as_deref(copy->src[1]);
+      if (!next_deref || next_deref->deref_type != nir_deref_type_var)
+         return false;
+      nir_variable *next_var = next_deref->var;
+      if (!next_var || nir_variable_is_global(next_var) || !glsl_type_is_cmat(next_var->type))
+         return false;
+
+      out->copy_intrs[out->num_copies++] = copy;
+      cur_var = next_var;
+      cur_use = &copy->instr;
+   }
+
+   if (!load_call)
+      return false;
+
+   /* Ensure decode callback has no memory writes and view (if any) does not clip. */
+   if (callee_writes_mem(load_call->callee, 0))
+      return false;
+   struct nir_cmat_tensor_load tl = nir_cmat_call_tensor_load_info(load_call);
+   struct glsl_cmat_description orig_desc = nir_cmat_call_cmat_desc(load_call);
+   if (tl.tensor_view) {
+      nir_deref_instr *view_deref = nir_src_as_deref(load_call->params[3]);
+      if (!view_deref ||
+          !view_is_unclipped(impl, view_deref, orig_desc.rows, orig_desc.cols))
+         return false;
+   }
+
+   /* Verify every instruction strictly between `load_call` and `muladd` is safe
+    * to reorder past `load_call` (no memory stores or writes to layout/view). */
+   nir_deref_instr *src_buf_deref = nir_src_as_deref(load_call->params[1]);
+   nir_deref_instr *layout_deref = nir_src_as_deref(load_call->params[2]);
+   nir_deref_instr *view_deref = tl.tensor_view ? nir_src_as_deref(load_call->params[3]) : NULL;
+   nir_variable *src_buf_var = src_buf_deref ? nir_deref_instr_get_variable(src_buf_deref) : NULL;
+   nir_variable *layout_var = layout_deref ? nir_deref_instr_get_variable(layout_deref) : NULL;
+   nir_variable *view_var = view_deref ? nir_deref_instr_get_variable(view_deref) : NULL;
+
+   for (nir_instr *cur = nir_instr_next(&load_call->instr);
+        cur && cur != &muladd->instr; cur = nir_instr_next(cur)) {
+      bool is_chain_copy = false;
+      for (unsigned c = 0; c < out->num_copies; c++) {
+         if (cur == &out->copy_intrs[c]->instr) {
+            is_chain_copy = true;
+            break;
+         }
+      }
+      if (is_chain_copy || _mesa_set_search(info->consumed_instrs, cur))
+         continue;
+      if (!instr_safe_between_load_and_muladd(cur, layout_var, view_var, src_buf_var))
+         return false;
+   }
+
+   out->load_call = load_call;
+   return true;
+}
+
+static bool
+try_split_cmat_muladd_staged(nir_builder *b,
+                             nir_function_impl *impl,
+                             nir_intrinsic_instr *intr,
+                             struct split_mat *result_split,
+                             struct split_mat *a_split,
+                             struct split_mat *b_split,
+                             struct split_mat *c_split,
+                             struct split_info *info)
+{
+   if (!info->stage_wg_ab || !result_split || !result_split->box.wg_split ||
+       !a_split || !b_split || !c_split)
+      return false;
+
+   unsigned sg_rows = result_split->box.inner_rows;
+   unsigned sg_cols = result_split->box.inner_cols;
+   unsigned num_sg = info->num_sg_mat_per_wg;
+   if (num_sg <= 1)
+      return false;
+
+   unsigned m_splits = result_split->box.outer_rows;
+   unsigned n_splits = result_split->box.outer_cols;
+   unsigned k_splits = a_split->box.outer_cols * a_split->box.inner_cols;
+   if (k_splits == 0 || b_split->box.outer_rows * b_split->box.inner_rows != k_splits)
+      return false;
+
+   struct wg_stage_operand a_op = {0}, b_op = {0};
+   bool stage_a = sg_cols > 1 &&
+      find_stageable_tensor_load(impl, intr, 1, info, &a_op);
+   bool stage_b = sg_rows > 1 &&
+      find_stageable_tensor_load(impl, intr, 2, info, &b_op);
+   if (!stage_a && !stage_b)
+      return false;
+
+   unsigned m_gran = result_split->desc.rows;
+   unsigned n_gran = result_split->desc.cols;
+   unsigned k_gran = a_split->desc.cols;
+   unsigned m_tiles = m_splits * sg_rows;
+   unsigned n_tiles = n_splits * sg_cols;
+   unsigned M = m_tiles * m_gran;
+   unsigned N = n_tiles * n_gran;
+
+   enum glsl_base_type a_elem = a_split->desc.element_type;
+   enum glsl_base_type b_elem = b_split->desc.element_type;
+   unsigned a_elem_bytes = glsl_base_type_bit_size(a_elem) / 8;
+   unsigned b_elem_bytes = glsl_base_type_bit_size(b_elem) / 8;
+
+   unsigned hard_budget = shared_scratch_budget(info, info->max_shared_scratch_bytes);
+   unsigned target_cap = info->stage_target_shared_bytes
+                            ? MIN2(info->stage_target_shared_bytes,
+                                   info->max_shared_scratch_bytes ? info->max_shared_scratch_bytes : info->stage_target_shared_bytes)
+                            : info->max_shared_scratch_bytes;
+   unsigned target_budget = shared_scratch_budget(info, target_cap);
+   if (hard_budget == 0)
+      return false;
+
+   /* Choose largest K_stage_tiles in {4, 2, 1} dividing k_splits that fits
+    * within the target shared-memory budget (falling back to hard_budget only
+    * for K_stage_tiles == 1). */
+   static const unsigned k_cands[] = { 4, 2, 1 };
+   unsigned chosen_k_stage = 0;
+   unsigned a_row_stride = 0, b_row_stride = 0;
+   unsigned a_bytes = 0, b_bytes = 0;
+   unsigned a_sg_r = 1, a_sg_c = 1, b_sg_r = 1, b_sg_c = 1;
+
+   for (unsigned pass = 0; pass < 2 && !chosen_k_stage; pass++) {
+      unsigned budget = (pass == 0) ? target_budget : hard_budget;
+      if (budget == 0)
+         continue;
+      for (unsigned ci = 0; ci < ARRAY_SIZE(k_cands); ci++) {
+         unsigned cand = k_cands[ci];
+         if (pass == 1 && cand > 1)
+            continue;
+         if (k_splits % cand != 0)
+            continue;
+
+         unsigned k_stage = cand * k_gran;
+         unsigned cur_a_sg_r = 1, cur_a_sg_c = 1;
+         unsigned cur_b_sg_r = 1, cur_b_sg_c = 1;
+         unsigned cur_a_stride = 0, cur_b_stride = 0;
+         unsigned cur_a_bytes = 0, cur_b_bytes = 0;
+
+         if (stage_a) {
+            cur_a_sg_r = largest_divisor_le(m_tiles, num_sg);
+            cur_a_sg_c = largest_divisor_le(cand, num_sg / cur_a_sg_r);
+            cur_a_stride = shared_row_stride(info, k_stage, M, a_elem_bytes);
+            cur_a_bytes = ALIGN_POT(M * cur_a_stride * a_elem_bytes, 16);
+         }
+         if (stage_b) {
+            cur_b_sg_c = largest_divisor_le(n_tiles, num_sg);
+            cur_b_sg_r = largest_divisor_le(cand, num_sg / cur_b_sg_c);
+            cur_b_stride = shared_row_stride(info, N, k_stage, b_elem_bytes);
+            cur_b_bytes = ALIGN_POT(k_stage * cur_b_stride * b_elem_bytes, 16);
+         }
+
+         if (cur_a_bytes + cur_b_bytes <= budget) {
+            /* For K_stage=32 (cand==4), avoid excessive unrolled load count
+             * per subgroup unless it keeps tiles/sg compact (<= 8). */
+            unsigned a_per_sg = stage_a ? (m_tiles / cur_a_sg_r) * (cand / cur_a_sg_c) : 0;
+            unsigned b_per_sg = stage_b ? (cand / cur_b_sg_r) * (n_tiles / cur_b_sg_c) : 0;
+            if (cand == 4 && (a_per_sg > 8 || b_per_sg > 8))
+               continue;
+
+            chosen_k_stage = cand;
+            a_row_stride = cur_a_stride;
+            b_row_stride = cur_b_stride;
+            a_bytes = cur_a_bytes;
+            b_bytes = cur_b_bytes;
+            a_sg_r = cur_a_sg_r;
+            a_sg_c = cur_a_sg_c;
+            b_sg_r = cur_b_sg_r;
+            b_sg_c = cur_b_sg_c;
+            break;
+         }
+      }
+   }
+
+   if (!chosen_k_stage)
+      return false;
+
+   unsigned total_stage_bytes = a_bytes + b_bytes;
+   nir_instr *instr = &intr->instr;
+   b->cursor = nir_before_instr(instr);
+
+   nir_deref_instr *shmem_a = stage_a
+      ? get_shared_scratch_offset_deref(b, info, a_elem, 0, total_stage_bytes)
+      : NULL;
+   nir_deref_instr *shmem_b = stage_b
+      ? get_shared_scratch_offset_deref(b, info, b_elem, a_bytes, total_stage_bytes)
+      : NULL;
+
+   /* Prepare accumulator derefs (preserving separate acc_var for k_splits > 1). */
+   unsigned num_c = m_splits * n_splits;
+   nir_deref_instr **dst_derefs = ralloc_array(info->split_mats, nir_deref_instr *, num_c);
+   nir_deref_instr **c_derefs = ralloc_array(info->split_mats, nir_deref_instr *, num_c);
+   nir_deref_instr **acc_derefs = ralloc_array(info->split_mats, nir_deref_instr *, num_c);
+
+   for (unsigned idx = 0; idx < num_c; idx++) {
+      dst_derefs[idx] = recreate_derefs(b, &intr->src[0], result_split->split_vars[idx]);
+      c_derefs[idx] = recreate_derefs(b, &intr->src[3], c_split->split_vars[idx]);
+      if (k_splits > 1) {
+         nir_variable *acc_var =
+            nir_local_variable_create(impl, dst_derefs[idx]->type, "cmat_acc");
+         acc_var->data.how_declared = nir_var_hidden;
+         b->cursor = nir_before_instr(instr);
+         acc_derefs[idx] = nir_build_deref_var(b, acc_var);
+      } else {
+         acc_derefs[idx] = dst_derefs[idx];
+      }
+   }
+
+   b->cursor = nir_before_instr(instr);
+   nir_def *raw_sgid = nir_load_subgroup_id(b);
+
+   /* Subgroup coordinates for reading back from shared memory (C's grid). */
+   unsigned c_sg_total = MAX2(1u, sg_rows * sg_cols);
+   nir_def *c_sgid = (c_sg_total < num_sg)
+      ? nir_bcsel(b, nir_ult_imm(b, raw_sgid, c_sg_total), raw_sgid, nir_imm_int(b, 0))
+      : raw_sgid;
+   nir_def *c_sg_row = (sg_rows > 1)
+      ? ((sg_cols > 1) ? nir_udiv_imm(b, c_sgid, sg_cols) : c_sgid)
+      : nir_imm_int(b, 0);
+   nir_def *c_sg_col = (sg_cols > 1)
+      ? nir_umod_imm(b, c_sgid, sg_cols)
+      : nir_imm_int(b, 0);
+
+   /* Temporary 8x8 tile vars for tile-by-tile staging and shmem readback. */
+   nir_variable *a_stage_var = NULL, *b_stage_var = NULL;
+   nir_deref_instr *a_stage_deref = NULL, *b_stage_deref = NULL;
+   nir_deref_instr **a_k_derefs = NULL;
+   nir_deref_instr *b_kn_deref = NULL;
+
+   if (stage_a) {
+      struct glsl_cmat_description acc_a_desc = a_split->desc;
+      acc_a_desc.use = GLSL_CMAT_USE_ACCUMULATOR;
+      a_stage_var = nir_local_variable_create(impl, glsl_cmat_type(&acc_a_desc),
+                                              "cmat_stage_a_tmp");
+      a_stage_var->data.how_declared = nir_var_hidden;
+      a_stage_deref = nir_build_deref_var(b, a_stage_var);
+
+      a_k_derefs = ralloc_array(info->split_mats, nir_deref_instr *, m_splits);
+      for (unsigned m = 0; m < m_splits; m++) {
+         nir_variable *v = nir_local_variable_create(impl, a_split->split_vars[0]->type,
+                                                     "cmat_stage_a_k");
+         v->data.how_declared = nir_var_hidden;
+         a_k_derefs[m] = nir_build_deref_var(b, v);
+      }
+   }
+
+   if (stage_b) {
+      struct glsl_cmat_description acc_b_desc = b_split->desc;
+      acc_b_desc.use = GLSL_CMAT_USE_ACCUMULATOR;
+      b_stage_var = nir_local_variable_create(impl, glsl_cmat_type(&acc_b_desc),
+                                              "cmat_stage_b_tmp");
+      b_stage_var->data.how_declared = nir_var_hidden;
+      b_stage_deref = nir_build_deref_var(b, b_stage_var);
+
+      nir_variable *v = nir_local_variable_create(impl, b_split->split_vars[0]->type,
+                                                  "cmat_stage_b_kn");
+      v->data.how_declared = nir_var_hidden;
+      b_kn_deref = nir_build_deref_var(b, v);
+   }
+
+   /* Cooperative grid subgroup coordinates for A and B stores. */
+   unsigned a_coop_total = a_sg_r * a_sg_c;
+   unsigned b_coop_total = b_sg_r * b_sg_c;
+   nir_def *a_sg_row = NULL, *a_sg_col = NULL;
+   nir_def *b_sg_row = NULL, *b_sg_col = NULL;
+
+   if (stage_a) {
+      nir_def *asg = (a_coop_total < num_sg)
+         ? nir_bcsel(b, nir_ult_imm(b, raw_sgid, a_coop_total), raw_sgid, nir_imm_int(b, 0))
+         : raw_sgid;
+      a_sg_row = (a_sg_r > 1)
+         ? ((a_sg_c > 1) ? nir_udiv_imm(b, asg, a_sg_c) : asg)
+         : nir_imm_int(b, 0);
+      a_sg_col = (a_sg_c > 1) ? nir_umod_imm(b, asg, a_sg_c) : nir_imm_int(b, 0);
+   }
+   if (stage_b) {
+      nir_def *bsg = (b_coop_total < num_sg)
+         ? nir_bcsel(b, nir_ult_imm(b, raw_sgid, b_coop_total), raw_sgid, nir_imm_int(b, 0))
+         : raw_sgid;
+      b_sg_row = (b_sg_r > 1)
+         ? ((b_sg_c > 1) ? nir_udiv_imm(b, bsg, b_sg_c) : bsg)
+         : nir_imm_int(b, 0);
+      b_sg_col = (b_sg_c > 1) ? nir_umod_imm(b, bsg, b_sg_c) : nir_imm_int(b, 0);
+   }
+
+   struct nir_cmat_tensor_load orig_a_tl = stage_a
+      ? nir_cmat_call_tensor_load_info(a_op.load_call)
+      : (struct nir_cmat_tensor_load){0};
+   struct nir_cmat_tensor_load orig_b_tl = stage_b
+      ? nir_cmat_call_tensor_load_info(b_op.load_call)
+      : (struct nir_cmat_tensor_load){0};
+
+   nir_deref_instr **a_cur = ralloc_array(info->split_mats, nir_deref_instr *, m_splits);
+
+   for (unsigned k0 = 0; k0 < k_splits; k0 += chosen_k_stage) {
+      b->cursor = nir_before_instr(instr);
+
+      /* 1. Cooperatively load & store A chunk [0..M) x [k0..k0+chosen_k_stage) */
+      if (stage_a) {
+         nir_if *a_guard = NULL;
+         if (a_coop_total < num_sg)
+            a_guard = nir_push_if(b, nir_ult_imm(b, raw_sgid, a_coop_total));
+
+         unsigned a_outer_r = m_tiles / a_sg_r;
+         unsigned a_outer_c = chosen_k_stage / a_sg_c;
+         for (unsigned or_a = 0; or_a < a_outer_r; or_a++) {
+            for (unsigned oc_a = 0; oc_a < a_outer_c; oc_a++) {
+               struct nir_cmat_tensor_load tl = {0};
+               tl.tensor_view = orig_a_tl.tensor_view;
+               tl.view_has_dims = orig_a_tl.view_has_dims;
+               tl.layout_clamp_mode = orig_a_tl.layout_clamp_mode;
+               for (unsigned p = 0; p < NIR_TENSOR_VIEW_MAX_PERMUTATIONS; p++)
+                  tl.view_permutations[p] = orig_a_tl.view_permutations[p];
+               tl.wg = true;
+               tl.inner_rows = a_sg_r;
+               tl.inner_cols = a_sg_c;
+               tl.split_row_index = or_a * a_sg_r;
+               tl.split_col_index = k0 + oc_a * a_sg_c;
+
+               nir_cmat_call_instr *sc =
+                  nir_cmat_call_instr_create(b->shader, nir_cmat_call_op_tensor_load,
+                                             a_op.load_call->callee);
+               sc->params[0] = nir_src_for_ssa(&a_stage_deref->def);
+               sc->params[1] = a_op.load_call->params[1];
+               sc->params[2] = a_op.load_call->params[2];
+               sc->params[3] = a_op.load_call->params[3];
+               sc->params[4] = nir_src_for_ssa(&a_stage_deref->def);
+               nir_cmat_call_set_tensor_load_info(sc, tl);
+               nir_cmat_call_dup_cmat_desc(sc, a_op.load_call);
+               nir_builder_instr_insert(b, &sc->instr);
+
+               nir_def *sh_r = nir_imul_imm(b, nir_iadd_imm(b, a_sg_row, or_a * a_sg_r), m_gran);
+               nir_def *sh_c = nir_imul_imm(b, nir_iadd_imm(b, a_sg_col, oc_a * a_sg_c), k_gran);
+               nir_def *sh_off = nir_iadd(b, nir_imul_imm(b, sh_r, a_row_stride), sh_c);
+               nir_deref_instr *ptr = nir_build_deref_ptr_as_array(b, shmem_a, sh_off);
+               nir_cmat_store(b, &ptr->def, &a_stage_deref->def,
+                              nir_imm_int(b, a_row_stride),
+                              .matrix_layout = GLSL_MATRIX_LAYOUT_ROW_MAJOR);
+            }
+         }
+
+         if (a_guard) {
+            nir_pop_if(b, a_guard);
+            b->cursor = nir_before_instr(instr);
+         }
+      }
+
+      /* 2. Cooperatively load & store B chunk [k0..k0+chosen_k_stage) x [0..N) */
+      if (stage_b) {
+         nir_if *b_guard = NULL;
+         if (b_coop_total < num_sg)
+            b_guard = nir_push_if(b, nir_ult_imm(b, raw_sgid, b_coop_total));
+
+         unsigned b_outer_r = chosen_k_stage / b_sg_r;
+         unsigned b_outer_c = n_tiles / b_sg_c;
+         for (unsigned oc_b = 0; oc_b < b_outer_c; oc_b++) {
+            for (unsigned or_b = 0; or_b < b_outer_r; or_b++) {
+               struct nir_cmat_tensor_load tl = {0};
+               tl.tensor_view = orig_b_tl.tensor_view;
+               tl.view_has_dims = orig_b_tl.view_has_dims;
+               tl.layout_clamp_mode = orig_b_tl.layout_clamp_mode;
+               for (unsigned p = 0; p < NIR_TENSOR_VIEW_MAX_PERMUTATIONS; p++)
+                  tl.view_permutations[p] = orig_b_tl.view_permutations[p];
+               tl.wg = true;
+               tl.inner_rows = b_sg_r;
+               tl.inner_cols = b_sg_c;
+               tl.split_row_index = k0 + or_b * b_sg_r;
+               tl.split_col_index = oc_b * b_sg_c;
+
+               nir_cmat_call_instr *sc =
+                  nir_cmat_call_instr_create(b->shader, nir_cmat_call_op_tensor_load,
+                                             b_op.load_call->callee);
+               sc->params[0] = nir_src_for_ssa(&b_stage_deref->def);
+               sc->params[1] = b_op.load_call->params[1];
+               sc->params[2] = b_op.load_call->params[2];
+               sc->params[3] = b_op.load_call->params[3];
+               sc->params[4] = nir_src_for_ssa(&b_stage_deref->def);
+               nir_cmat_call_set_tensor_load_info(sc, tl);
+               nir_cmat_call_dup_cmat_desc(sc, b_op.load_call);
+               nir_builder_instr_insert(b, &sc->instr);
+
+               nir_def *sh_r = nir_imul_imm(b, nir_iadd_imm(b, b_sg_row, or_b * b_sg_r), k_gran);
+               nir_def *sh_c = nir_imul_imm(b, nir_iadd_imm(b, b_sg_col, oc_b * b_sg_c), n_gran);
+               nir_def *sh_off = nir_iadd(b, nir_imul_imm(b, sh_r, b_row_stride), sh_c);
+               nir_deref_instr *ptr = nir_build_deref_ptr_as_array(b, shmem_b, sh_off);
+               nir_cmat_store(b, &ptr->def, &b_stage_deref->def,
+                              nir_imm_int(b, b_row_stride),
+                              .matrix_layout = GLSL_MATRIX_LAYOUT_ROW_MAJOR);
+            }
+         }
+
+         if (b_guard) {
+            nir_pop_if(b, b_guard);
+            b->cursor = nir_before_instr(instr);
+         }
+      }
+
+      /* 3. Workgroup barrier so staged A/B chunk is visible in shared memory. */
+      nir_barrier(b, .execution_scope = SCOPE_WORKGROUP,
+                     .memory_scope = SCOPE_WORKGROUP,
+                     .memory_semantics = NIR_MEMORY_ACQ_REL,
+                     .memory_modes = nir_var_mem_shared);
+
+      /* 4. K-outer, (N, M)-inner MMA loop reusing loaded A/B tiles across M/N. */
+      for (unsigned k_local = 0; k_local < chosen_k_stage; k_local++) {
+         unsigned k = k0 + k_local;
+
+         for (unsigned m = 0; m < m_splits; m++) {
+            if (stage_a) {
+               b->cursor = nir_before_instr(instr);
+               nir_def *sh_r = nir_imul_imm(b, nir_iadd_imm(b, c_sg_row, m * sg_rows), m_gran);
+               nir_def *sh_off = nir_iadd_imm(b, nir_imul_imm(b, sh_r, a_row_stride),
+                                              k_local * k_gran);
+               nir_deref_instr *ptr = nir_build_deref_ptr_as_array(b, shmem_a, sh_off);
+               nir_cmat_load(b, &a_k_derefs[m]->def, &ptr->def,
+                             nir_imm_int(b, a_row_stride),
+                             .matrix_layout = GLSL_MATRIX_LAYOUT_ROW_MAJOR);
+               a_cur[m] = a_k_derefs[m];
+            } else {
+               a_cur[m] = recreate_derefs(b, &intr->src[1],
+                                          a_split->split_vars[m * k_splits + k]);
+            }
+         }
+
+         for (unsigned n = 0; n < n_splits; n++) {
+            nir_deref_instr *b_cur;
+            if (stage_b) {
+               b->cursor = nir_before_instr(instr);
+               nir_def *sh_c = nir_imul_imm(b, nir_iadd_imm(b, c_sg_col, n * sg_cols), n_gran);
+               nir_def *sh_off = nir_iadd_imm(b, sh_c,
+                                              k_local * k_gran * b_row_stride);
+               nir_deref_instr *ptr = nir_build_deref_ptr_as_array(b, shmem_b, sh_off);
+               nir_cmat_load(b, &b_kn_deref->def, &ptr->def,
+                             nir_imm_int(b, b_row_stride),
+                             .matrix_layout = GLSL_MATRIX_LAYOUT_ROW_MAJOR);
+               b_cur = b_kn_deref;
+            } else {
+               unsigned b_outer_row = k / b_split->box.inner_rows;
+               unsigned b_inner_row = k % b_split->box.inner_rows;
+               unsigned b_idx = (b_outer_row * b_split->box.outer_cols + n) *
+                  b_split->box.inner_rows + b_inner_row;
+               b_cur = recreate_derefs(b, &intr->src[2], b_split->split_vars[b_idx]);
+            }
+
+            for (unsigned m = 0; m < m_splits; m++) {
+               unsigned idx = m * n_splits + n;
+               nir_deref_instr *k_c = (k == 0) ? c_derefs[idx] : acc_derefs[idx];
+               nir_deref_instr *k_dst = (k == k_splits - 1) ? dst_derefs[idx] : acc_derefs[idx];
+               b->cursor = nir_before_instr(instr);
+               nir_cmat_muladd(b, &k_dst->def, &a_cur[m]->def, &b_cur->def, &k_c->def,
+                               .saturate = nir_intrinsic_saturate(intr),
+                               .cmat_signed_mask = nir_intrinsic_cmat_signed_mask(intr));
+            }
+         }
+      }
+
+      /* 5. Barrier before next K-chunk or subsequent scratch reuse. */
+      b->cursor = nir_before_instr(instr);
+      nir_barrier(b, .execution_scope = SCOPE_WORKGROUP,
+                     .memory_scope = SCOPE_WORKGROUP,
+                     .memory_semantics = NIR_MEMORY_ACQ_REL,
+                     .memory_modes = nir_var_mem_shared);
+   }
+
+   /* Mark original unstaged tensor_load (and copy) instructions as consumed so
+    * split_matrix_impl removes them safely without invalidating reverse iteration. */
+   if (stage_a) {
+      _mesa_set_add(info->consumed_instrs, &a_op.load_call->instr);
+      for (unsigned c = 0; c < a_op.num_copies; c++)
+         _mesa_set_add(info->consumed_instrs, &a_op.copy_intrs[c]->instr);
+   }
+   if (stage_b) {
+      _mesa_set_add(info->consumed_instrs, &b_op.load_call->instr);
+      for (unsigned c = 0; c < b_op.num_copies; c++)
+         _mesa_set_add(info->consumed_instrs, &b_op.copy_intrs[c]->instr);
+   }
+
+   nir_instr_remove(instr);
+   return true;
+}
+
+static bool
 split_cmat_muladd(nir_builder *b,
                   nir_function_impl *impl,
                   nir_intrinsic_instr *intr,
@@ -931,6 +1909,10 @@ split_cmat_muladd(nir_builder *b,
    struct split_mat *a_split = find_split(info->split_mats, intr, 1);
    struct split_mat *b_split = find_split(info->split_mats, intr, 2);
    struct split_mat *c_split = find_split(info->split_mats, intr, 3);
+
+   if (try_split_cmat_muladd_staged(b, impl, intr, result_split, a_split,
+                                    b_split, c_split, info))
+      return true;
 
    unsigned m_splits = 1;
    unsigned n_splits = 1;
@@ -2050,6 +3032,11 @@ split_matrix_impl(nir_function_impl *impl, struct split_info *info)
    nir_builder b = nir_builder_create(impl);
    nir_foreach_block_reverse (block, impl) {
       nir_foreach_instr_reverse_safe (instr, block) {
+         if (_mesa_set_search(info->consumed_instrs, instr)) {
+            nir_instr_remove(instr);
+            progress = true;
+            continue;
+         }
          b.cursor = nir_before_instr(instr);
          switch (instr->type) {
          case nir_instr_type_intrinsic: {
@@ -2287,6 +3274,7 @@ lower_dimensions(nir_shader *shader, nir_function_impl *impl,
    void *mem_ctx = ralloc_context(NULL);
    struct hash_table *split_mats = _mesa_pointer_hash_table_create(mem_ctx);
    struct hash_table *split_var_info = _mesa_pointer_hash_table_create(mem_ctx);
+   struct set *consumed_instrs = _mesa_pointer_set_create(mem_ctx);
 
    bool progress = false;
    unsigned wg_x = MAX2(1u, shader->info.workgroup_size[0]);
@@ -2297,6 +3285,16 @@ lower_dimensions(nir_shader *shader, nir_function_impl *impl,
       sg_size = shader->info.api_subgroup_size ? shader->info.api_subgroup_size : 32u;
    unsigned num_sg_mat_per_wg = MAX2(1u, (wg_x * wg_y * wg_z) / sg_size);
 
+   unsigned existing_shared_bytes = 0;
+   nir_foreach_variable_with_modes(var, shader, nir_var_mem_shared) {
+      unsigned size = 0, align = 0;
+      glsl_get_natural_size_align_bytes(var->type, &size, &align);
+      if (align > 1)
+         existing_shared_bytes = ALIGN_POT(existing_shared_bytes, align);
+      existing_shared_bytes += size;
+   }
+   existing_shared_bytes = ALIGN_POT(existing_shared_bytes, 16);
+
    unsigned inner_box_rows = 1, inner_box_cols = 1;
    choose_wg_subgroup_grid(shader, impl, args, num_sg_mat_per_wg,
                            &inner_box_rows, &inner_box_cols);
@@ -2304,6 +3302,7 @@ lower_dimensions(nir_shader *shader, nir_function_impl *impl,
    struct split_info split_info = {
       .split_var_info = split_var_info,
       .split_mats = split_mats,
+      .consumed_instrs = consumed_instrs,
       .num_sg_mat_per_wg = num_sg_mat_per_wg,
       .inner_box_rows = inner_box_rows,
       .inner_box_cols = inner_box_cols,
@@ -2312,6 +3311,9 @@ lower_dimensions(nir_shader *shader, nir_function_impl *impl,
       .k_gran = args->k_gran,
       .shared_row_pad_bytes = args->shared_row_pad_bytes,
       .max_shared_scratch_bytes = args->max_shared_scratch_bytes,
+      .existing_shared_bytes = existing_shared_bytes,
+      .stage_target_shared_bytes = args->stage_target_shared_bytes,
+      .stage_wg_ab = args->stage_wg_ab,
    };
 
    progress = split_matrix_impl_phase1(impl, &split_info);
