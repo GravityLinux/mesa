@@ -136,6 +136,7 @@ hk_get_device_extensions(const struct hk_instance *instance,
       /* Other extensions implemented by the common runtime or CPU paths */
       .KHR_calibrated_timestamps = true,
       .KHR_cooperative_matrix = true,
+      .NV_cooperative_matrix2 = true,
       .KHR_shader_bfloat16 = true,
       .KHR_maintenance7 = true,
       .KHR_shader_maximal_reconvergence = true,
@@ -433,6 +434,15 @@ hk_get_device_features(const struct hk_instance *instance,
       /* VK_KHR_cooperative_matrix */
       .cooperativeMatrix = true,
       .cooperativeMatrixRobustBufferAccess = false,
+
+      /* VK_NV_cooperative_matrix2 */
+      .cooperativeMatrixWorkgroupScope = true,
+      .cooperativeMatrixFlexibleDimensions = true,
+      .cooperativeMatrixReductionsNV = true,
+      .cooperativeMatrixConversionsNV = true,
+      .cooperativeMatrixPerElementOperationsNV = true,
+      .cooperativeMatrixTensorAddressing = true,
+      .cooperativeMatrixBlockLoads = true,
 
       /* VK_KHR_shader_bfloat16 */
       .shaderBFloat16Type = true,
@@ -1234,6 +1244,11 @@ hk_get_device_properties(const struct agx_device *dev,
       /* VK_KHR_cooperative_matrix */
       .cooperativeMatrixSupportedStages = VK_SHADER_STAGE_COMPUTE_BIT,
 
+      /* VK_NV_cooperative_matrix2 */
+      .cooperativeMatrixFlexibleDimensionsMaxDimension = 1024,
+      .cooperativeMatrixWorkgroupScopeMaxWorkgroupSize = 512,
+      .cooperativeMatrixWorkgroupScopeReservedSharedMemory = 16384,
+
       /* VK_KHR_maintenance10: the opaque black border of RGBA4 formats is
        * not established. */
       .rgba4OpaqueBlackSwizzled = false,
@@ -1912,6 +1927,56 @@ hk_GetPhysicalDeviceCooperativeMatrixPropertiesKHR(
    for (unsigned i = 0; i < ARRAY_SIZE(hk_apple9_coop_matrix_props); ++i) {
       vk_outarray_append_typed(VkCooperativeMatrixPropertiesKHR, &out, p) {
          *p = hk_apple9_coop_matrix_props[i];
+      }
+   }
+
+   return vk_outarray_status(&out);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+hk_GetPhysicalDeviceCooperativeMatrixFlexibleDimensionsPropertiesNV(
+   VkPhysicalDevice physicalDevice, uint32_t *pPropertyCount,
+   VkCooperativeMatrixFlexibleDimensionsPropertiesNV *pProperties)
+{
+   VK_OUTARRAY_MAKE_TYPED(VkCooperativeMatrixFlexibleDimensionsPropertiesNV, out,
+                          pProperties, pPropertyCount);
+
+   static const struct {
+      VkScopeKHR scope;
+      uint32_t workgroup_invocations;
+   } scopes[] = {
+      { VK_SCOPE_SUBGROUP_KHR, 0 },
+      { VK_SCOPE_WORKGROUP_KHR, 128 },
+      { VK_SCOPE_WORKGROUP_KHR, 256 },
+      { VK_SCOPE_WORKGROUP_KHR, 512 },
+   };
+
+   for (unsigned i = 0; i < ARRAY_SIZE(hk_apple9_coop_matrix_props); ++i) {
+      const VkCooperativeMatrixPropertiesKHR *base =
+         &hk_apple9_coop_matrix_props[i];
+      /* Emit once per unique (AType, BType, CType, ResultType) combo using the
+       * native 8x8x8 granularity entries. */
+      if (base->MSize != 8 || base->NSize != 8 || base->KSize != 8)
+         continue;
+
+      for (unsigned s = 0; s < ARRAY_SIZE(scopes); ++s) {
+         vk_outarray_append_typed(
+            VkCooperativeMatrixFlexibleDimensionsPropertiesNV, &out, p) {
+            *p = (VkCooperativeMatrixFlexibleDimensionsPropertiesNV){
+               .sType =
+                  VK_STRUCTURE_TYPE_COOPERATIVE_MATRIX_FLEXIBLE_DIMENSIONS_PROPERTIES_NV,
+               .MGranularity = 8,
+               .NGranularity = 8,
+               .KGranularity = 8,
+               .AType = base->AType,
+               .BType = base->BType,
+               .CType = base->CType,
+               .ResultType = base->ResultType,
+               .saturatingAccumulation = base->saturatingAccumulation,
+               .scope = scopes[s].scope,
+               .workgroupInvocations = scopes[s].workgroup_invocations,
+            };
+         }
       }
    }
 
