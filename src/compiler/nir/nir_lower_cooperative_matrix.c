@@ -10,36 +10,84 @@
 /*
  * Lower flexible size cooperative matrix operations down to operations at the supported granularity.
  */
+
+/*
+ * Subgroup scope matricies with flexible dimensions just get split into outer rows and columns.
+ * For Workgroup scope matricies there are inner and outer splits.
+ * Inner split is a shape based on the number of subgroups in a workgroup.
+ * If the WG matrix dimension exceeds the inner split then the
+ * outer split handles the workgroup pieces inside the complete matrix.
+ */
 struct split_box {
    unsigned outer_rows;
    unsigned outer_cols;
+   unsigned inner_rows;
+   unsigned inner_cols;
+   bool wg_split;
+};
+
+struct split_var_info {
+   struct split_box c_box;
 };
 
 struct split_mat {
    struct split_box box;
+   struct glsl_cmat_description desc;
+   struct glsl_cmat_description orig_desc;
    nir_variable **split_vars;
 };
 
 struct split_info {
+   struct hash_table *split_var_info;
    struct hash_table *split_mats;
    unsigned m_gran;
    unsigned n_gran;
    unsigned k_gran;
+   unsigned num_sg_mat_per_wg;
+   unsigned inner_box_rows;
+   unsigned inner_box_cols;
 };
 
-static unsigned get_num_splits_box(const struct split_box *box)
+static struct split_var_info *find_type_info(struct hash_table *split_var_info,
+                                             const glsl_type *type)
 {
-   return box->outer_rows * box->outer_cols;
+   struct hash_entry *entry = _mesa_hash_table_search(split_var_info, type);
+   return entry ? entry->data : NULL;
+}
+
+static const glsl_type *
+get_shared_array_type(const struct glsl_cmat_description desc, unsigned size)
+{
+   const struct glsl_type *scalar_type = glsl_simple_type(desc.element_type, 1, 1);
+   return glsl_array_type(scalar_type, size, 0);
+}
+
+static unsigned get_num_splits_box(const struct split_box *box, enum glsl_cmat_use use)
+{
+   unsigned num_split = box->outer_cols * box->outer_rows;
+   if (box->wg_split) {
+      /* for accumlator there should be no need to load/store other subgroups */
+      /* Split the matrix into parts that can be handled by a single
+       * subgroup.
+       * for A/B other subgroup will need access to the rows or columns
+       * so need to add defs for those.
+       */
+      if (use == GLSL_CMAT_USE_A)
+         num_split *= box->inner_cols;
+      else if (use == GLSL_CMAT_USE_B)
+         num_split *= box->inner_rows;
+   }
+   return num_split;
 }
 
 static unsigned get_num_splits(struct split_mat *split)
 {
-   return get_num_splits_box(&split->box);
+   return get_num_splits_box(&split->box, split->desc.use);
 }
 
-static unsigned split_alloc_vars(struct split_mat *split)
+static unsigned split_alloc_vars(struct split_mat *split, enum glsl_cmat_use use)
 {
-   unsigned num_split = get_num_splits_box(&split->box);
+   unsigned num_split = get_num_splits_box(&split->box, use);
    split->split_vars = ralloc_array(split, struct nir_variable *, num_split);
    return num_split;
 }
@@ -129,6 +177,103 @@ get_lower_sizes(struct glsl_cmat_description desc, unsigned m_gran,
    *split_cols_out = split_cols;
 }
 
+static unsigned
+largest_divisor_le(unsigned n, unsigned max_val)
+{
+   for (unsigned d = MIN2(n, max_val); d >= 1; d--) {
+      if (n % d == 0)
+         return d;
+   }
+   return 1;
+}
+
+/*
+ * Get a subgroup ID that is inside the matrix.
+ * This returns a bounded sgid and a nir bool if it's valid or not.
+ * All invalid end up in sgid 0.
+ */
+static nir_def *
+get_safe_sgid_box(nir_builder *b, nir_def *sgid,
+                  const struct split_box *box,
+                  nir_def **sg_valid_out)
+{
+   nir_def *sg_valid = nir_ilt_imm(b, sgid, box->inner_rows * box->inner_cols);
+   if (sg_valid_out)
+      *sg_valid_out = sg_valid;
+   return nir_bcsel(b, sg_valid, sgid, nir_imm_int(b, 0));
+}
+
+static void
+get_c_splits(const struct split_box *box, int split_index,
+             int *outer_row, int *outer_col)
+{
+   *outer_row = split_index / box->outer_cols;
+   *outer_col = split_index % box->outer_cols;
+}
+
+/*
+ * Calculate the row and column offsets
+ * depending on the box split.
+ * It decomposes the outer/inner boxes,
+ * then the outer row/col, and adds the
+ * inner index to the correct offset depending
+ * on the use.
+ */
+static void
+get_wg_split_offsets_imm(unsigned split_index,
+                         const struct split_box *box,
+                         enum glsl_cmat_use use,
+                         unsigned *row_offset_out, unsigned *col_offset_out)
+{
+   unsigned inner_count = (use == GLSL_CMAT_USE_A) ? box->inner_cols :
+                          (use == GLSL_CMAT_USE_B) ? box->inner_rows : 1;
+   int outer_idx = split_index / inner_count;
+   int inner_idx = split_index % inner_count;
+   int outer_row = outer_idx / box->outer_cols;
+   int outer_col = outer_idx % box->outer_cols;
+
+   *row_offset_out = outer_row * box->inner_rows;
+   *col_offset_out = outer_col * box->inner_cols;
+
+   if (use == GLSL_CMAT_USE_A)
+      *col_offset_out += inner_idx;
+   else if (use == GLSL_CMAT_USE_B)
+      *row_offset_out += inner_idx;
+}
+
+/*
+ * Take the split offsets and integrate into NIR calculations
+ * This takes the immediate offsets and calculates the NIR
+ * row/col offsets using the subgroup ID.
+ */
+static void
+get_wg_split_offsets(nir_builder *b, nir_def *sgid, unsigned split_index,
+                     const struct split_box *box,
+                     const struct glsl_cmat_description *desc,
+                     nir_def **row_offset_out, nir_def **col_offset_out)
+{
+   unsigned row_off_imm, col_off_imm;
+   get_wg_split_offsets_imm(split_index, box, desc->use,
+                            &row_off_imm, &col_off_imm);
+
+   bool has_sg_row = (desc->use != GLSL_CMAT_USE_B);
+   bool has_sg_col = (desc->use != GLSL_CMAT_USE_A);
+
+   if (has_sg_row) {
+      nir_def *sg_row = nir_umod_imm(b, nir_udiv_imm(b, sgid, box->inner_cols), box->inner_rows);
+      *row_offset_out = nir_imul_imm(b, nir_iadd_imm(b, sg_row, row_off_imm), desc->rows);
+   } else {
+      *row_offset_out = nir_imm_int(b, row_off_imm * desc->rows);
+   }
+
+   if (has_sg_col) {
+      nir_def *sg_col = nir_umod_imm(b, sgid, box->inner_cols);
+      *col_offset_out = nir_imul_imm(b, nir_iadd_imm(b, sg_col, col_off_imm), desc->cols);
+   } else {
+      *col_offset_out = nir_imm_int(b, col_off_imm * desc->cols);
+   }
+}
+
 static bool
 split_desc(struct glsl_cmat_description *desc, struct split_info *info,
            struct split_box *box)
@@ -136,6 +281,9 @@ split_desc(struct glsl_cmat_description *desc, struct split_info *info,
    unsigned split_rows = 0, split_cols = 0;
    box->outer_cols = 1;
    box->outer_rows = 1;
+   box->inner_rows = 1;
+   box->inner_cols = 1;
+   box->wg_split = desc->scope == SCOPE_WORKGROUP;
 
    get_lower_sizes(*desc, info->m_gran, info->n_gran, info->k_gran, &split_rows, &split_cols);
 
@@ -148,7 +296,16 @@ split_desc(struct glsl_cmat_description *desc, struct split_info *info,
       desc->cols = split_cols;
    }
 
-   if (box->outer_rows == 1 && box->outer_cols == 1)
+   /* for workgroups the shape has to be fixed for all matricies in a matmul */
+   if (box->wg_split) {
+      box->inner_rows = largest_divisor_le(box->outer_rows,
+                                           info->inner_box_rows);
+      box->inner_cols = largest_divisor_le(box->outer_cols,
+                                           info->inner_box_cols);
+      box->outer_rows = box->outer_rows / box->inner_rows;
+      box->outer_cols = box->outer_cols / box->inner_cols;
+   }
+   if (box->outer_rows == 1 && box->outer_cols == 1 && !box->wg_split)
       return false;
    return true;
 }
@@ -164,7 +321,7 @@ split_cmat_construct(nir_builder *b,
       return false;
 
    unsigned splits = get_num_splits(dst_split);
-   if (splits <= 1)
+   if (splits < 1)
       return false;
 
    for (unsigned i = 0; i < splits; i++) {
@@ -189,7 +346,7 @@ split_cmat_copy(nir_builder *b,
       return false;
 
    unsigned splits = get_num_splits(dst_split);
-   if (splits <= 1)
+   if (splits < 1)
       return false;
 
    assert(src_split);
@@ -233,7 +390,7 @@ split_cmat_length(nir_builder *b,
       desc.cols = split_cols;
    }
 
-   if (splits <= 1)
+   if (splits < 1)
       return false;
 
    b->cursor = nir_before_instr(instr);
@@ -256,7 +413,7 @@ split_cmat_insert(nir_builder *b,
       return false;
 
    unsigned splits = get_num_splits(dst_split);
-   if (splits <= 1)
+   if (splits < 1)
       return false;
 
    assert(src_split);
@@ -292,7 +449,7 @@ split_cmat_extract(nir_builder *b,
       return false;
 
    unsigned splits = get_num_splits(src_split);
-   if (splits <= 1)
+   if (splits < 1)
       return false;
 
    b->cursor = nir_before_instr(instr);
@@ -315,6 +472,7 @@ split_cmat_extract(nir_builder *b,
 
 static bool
 split_cmat_convert(nir_builder *b,
+                   nir_function_impl *impl,
                    nir_intrinsic_instr *intr,
                    struct split_info *info)
 {
@@ -328,21 +486,93 @@ split_cmat_convert(nir_builder *b,
    assert(dst_split && src_split);
 
    unsigned splits = get_num_splits(src_split);
-   for (unsigned i = 0; i < splits; i++) {
-      nir_deref_instr *dst_deref = recreate_derefs(b, &intr->src[0], dst_split->split_vars[i]);
-      nir_deref_instr *src_deref = recreate_derefs(b, &intr->src[1], src_split->split_vars[i]);
-      b->cursor = nir_before_instr(instr);
-      nir_cmat_convert(b, &dst_deref->def, &src_deref->def, .saturate = nir_intrinsic_saturate(intr),
-                       .cmat_signed_mask = nir_intrinsic_cmat_signed_mask(intr),
-                       .fp_math_ctrl = nir_intrinsic_fp_math_ctrl(intr));
+   unsigned dst_splits = get_num_splits(dst_split);
+
+   struct glsl_cmat_description dst_desc = src_split->desc;
+   dst_desc.element_type = dst_split->desc.element_type;
+   struct glsl_cmat_description conv_desc = dst_desc;
+   dst_desc.use = dst_split->desc.use;
+
+   /* wg split will have to go via shared memory when changing use type,
+    * since the data distribution across subgroups changes.
+    * Same-use conversions can convert each split independently.
+    */
+   if (src_split->box.wg_split && src_split->desc.use != dst_split->desc.use) {
+      /* allocate shared memory for whole matrix */
+      struct glsl_cmat_description cmat_desc = dst_split->orig_desc;
+
+      const glsl_type *shared_arr_type =
+         get_shared_array_type(dst_split->desc, cmat_desc.cols * cmat_desc.rows);
+      nir_variable *shared_var = nir_variable_create(b->shader, nir_var_mem_shared,
+                                                     shared_arr_type, "mat_convert_tmp");
+      nir_deref_instr *shared_deref = nir_build_deref_var(b, shared_var);
+
+      nir_def *sg_valid;
+      nir_def *sgid = get_safe_sgid_box(b, nir_load_subgroup_id(b), &src_split->box,
+                                        &sg_valid);
+      for (unsigned i = 0; i < splits; i++) {
+         nir_variable *temp_var = nir_local_variable_create(impl, dst_split->split_vars[0]->type,
+                                                            "convert_split_tmp");
+         nir_deref_instr *temp_deref = nir_build_deref_var(b, temp_var);
+         nir_deref_instr *src_deref = recreate_derefs(b, &intr->src[1], src_split->split_vars[i]);
+         b->cursor = nir_before_instr(instr);
+         nir_cmat_convert(b, &temp_deref->def, &src_deref->def,
+                          .saturate = nir_intrinsic_saturate(intr),
+                          .cmat_signed_mask = nir_intrinsic_cmat_signed_mask(intr),
+                          .fp_math_ctrl = nir_intrinsic_fp_math_ctrl(intr));
+
+         nir_def *row_offset, *col_offset;
+         get_wg_split_offsets(b, sgid, i, &src_split->box, &conv_desc,
+                              &row_offset, &col_offset);
+         nir_def *this_index = nir_iadd(b, nir_imul(b, nir_imm_int(b, cmat_desc.cols), row_offset), col_offset);
+
+         nir_deref_instr *ptr = nir_build_deref_array(b, shared_deref, this_index);
+         nir_if *store_if = nir_push_if(b, sg_valid);
+         nir_cmat_store(b, &ptr->def, &temp_deref->def, nir_imm_int(b, cmat_desc.cols),
+                        .matrix_layout = GLSL_MATRIX_LAYOUT_ROW_MAJOR);
+         nir_pop_if(b, store_if);
+      }
+
+      nir_barrier(b, .execution_scope = SCOPE_WORKGROUP, .memory_scope = SCOPE_WORKGROUP,
+                  .memory_semantics = NIR_MEMORY_ACQ_REL, .memory_modes = nir_var_mem_shared);
+
+      /* Use a fresh sgid wrapped via modulo for the load phase, so excess
+       * subgroups load from the same position they will store to (via
+       * get_tensor_idx which also wraps sgid % inner_cols/rows).
+       */
+      nir_def *load_sgid = nir_umod_imm(b, nir_load_subgroup_id(b),
+                                        dst_split->box.inner_rows * dst_split->box.inner_cols);
+
+      for (unsigned i = 0; i < dst_splits; i++) {
+         nir_deref_instr *dst_deref = recreate_derefs(b, &intr->src[0], dst_split->split_vars[i]);
+         b->cursor = nir_before_instr(instr);
+         nir_def *row_offset, *col_offset;
+         get_wg_split_offsets(b, load_sgid, i, &dst_split->box, &dst_desc,
+                              &row_offset, &col_offset);
+
+         nir_def *this_index = nir_iadd(b, nir_imul(b, nir_imm_int(b, cmat_desc.cols), row_offset), col_offset);
+         nir_deref_instr *ptr = nir_build_deref_array(b, shared_deref, this_index);
+
+         nir_cmat_load(b, &dst_deref->def, &ptr->def, nir_imm_int(b, cmat_desc.cols),
+                       .matrix_layout = GLSL_MATRIX_LAYOUT_ROW_MAJOR);
+      }
+   } else {
+      for (unsigned i = 0; i < splits; i++) {
+         nir_deref_instr *dst_deref = recreate_derefs(b, &intr->src[0], dst_split->split_vars[i]);
+         nir_deref_instr *src_deref = recreate_derefs(b, &intr->src[1], src_split->split_vars[i]);
+         b->cursor = nir_before_instr(instr);
+         nir_cmat_convert(b, &dst_deref->def, &src_deref->def, .saturate = nir_intrinsic_saturate(intr),
+                          .cmat_signed_mask = nir_intrinsic_cmat_signed_mask(intr),
+                          .fp_math_ctrl = nir_intrinsic_fp_math_ctrl(intr));
+      }
    }
    nir_instr_remove(instr);
    return true;
 }
 
-
 static bool
 split_cmat_transpose(nir_builder *b,
+                     nir_function_impl *impl,
                      nir_intrinsic_instr *intr,
                      struct split_info *info)
 {
@@ -355,18 +585,77 @@ split_cmat_transpose(nir_builder *b,
 
    assert(dst_split && src_split);
 
+   unsigned src_splits = get_num_splits(src_split);
    unsigned dst_splits = get_num_splits(dst_split);
 
-   for (unsigned i = 0; i < dst_splits; i++) {
-      int r = i / dst_split->box.outer_rows;
-      int c = i % dst_split->box.outer_rows;
-      int out_idx = c * dst_split->box.outer_cols + r;
-      nir_deref_instr *dst_deref = recreate_derefs(b, &intr->src[0], dst_split->split_vars[out_idx]);
-      nir_deref_instr *src_deref = recreate_derefs(b, &intr->src[1], src_split->split_vars[i]);
-      b->cursor = nir_before_instr(instr);
-      nir_cmat_transpose(b, &dst_deref->def, &src_deref->def, .saturate = nir_intrinsic_saturate(intr),
-                         .cmat_signed_mask = nir_intrinsic_cmat_signed_mask(intr),
-                         .fp_math_ctrl = nir_intrinsic_fp_math_ctrl(intr));
+   if (src_split->box.wg_split) {
+      struct glsl_cmat_description cmat_desc = dst_split->orig_desc;
+      const glsl_type *shared_arr_type =
+         get_shared_array_type(dst_split->desc, cmat_desc.cols * cmat_desc.rows);
+      nir_variable *shared_var = nir_variable_create(b->shader, nir_var_mem_shared,
+                                                     shared_arr_type, "mat_transpose_tmp");
+      nir_deref_instr *shared_deref = nir_build_deref_var(b, shared_var);
+
+      nir_def *sg_valid;
+      nir_def *sgid = get_safe_sgid_box(b, nir_load_subgroup_id(b),
+                                        &src_split->box,
+                                        &sg_valid);
+
+      for (unsigned i = 0; i < src_splits; i++) {
+         nir_variable *temp_var = nir_local_variable_create(impl, dst_split->split_vars[0]->type,
+                                                            "transpose_split_tmp");
+         nir_deref_instr *temp_deref = nir_build_deref_var(b, temp_var);
+         nir_deref_instr *src_deref = recreate_derefs(b, &intr->src[1], src_split->split_vars[i]);
+         b->cursor = nir_before_instr(instr);
+         nir_cmat_transpose(b, &temp_deref->def, &src_deref->def, .saturate = nir_intrinsic_saturate(intr),
+                            .cmat_signed_mask = nir_intrinsic_cmat_signed_mask(intr),
+                            .fp_math_ctrl = nir_intrinsic_fp_math_ctrl(intr));
+
+         nir_def *row_offset, *col_offset;
+         get_wg_split_offsets(b, sgid, i, &src_split->box, &src_split->desc,
+                              &row_offset, &col_offset);
+         SWAP(row_offset, col_offset);
+
+         nir_def *this_index = nir_iadd(b, nir_imul(b, nir_imm_int(b, cmat_desc.cols), row_offset), col_offset);
+         nir_deref_instr *ptr = nir_build_deref_array(b, shared_deref, this_index);
+
+         nir_if *store_if = nir_push_if(b, sg_valid);
+         nir_cmat_store(b, &ptr->def, &temp_deref->def, nir_imm_int(b, cmat_desc.cols),
+                        .matrix_layout = GLSL_MATRIX_LAYOUT_ROW_MAJOR);
+         nir_pop_if(b, store_if);
+      }
+
+      nir_barrier(b, .execution_scope = SCOPE_WORKGROUP, .memory_scope = SCOPE_WORKGROUP,
+                  .memory_semantics = NIR_MEMORY_ACQ_REL, .memory_modes = nir_var_mem_shared);
+
+      nir_def *load_sgid = nir_umod_imm(b, nir_load_subgroup_id(b),
+                                        dst_split->box.inner_rows * dst_split->box.inner_cols);
+
+      for (unsigned i = 0; i < dst_splits; i++) {
+         nir_deref_instr *dst_deref = recreate_derefs(b, &intr->src[0], dst_split->split_vars[i]);
+         b->cursor = nir_before_instr(instr);
+         nir_def *row_offset, *col_offset;
+         get_wg_split_offsets(b, load_sgid, i, &dst_split->box, &dst_split->desc,
+                              &row_offset, &col_offset);
+
+         nir_def *this_index = nir_iadd(b, nir_imul(b, nir_imm_int(b, cmat_desc.cols), row_offset), col_offset);
+         nir_deref_instr *ptr = nir_build_deref_array(b, shared_deref, this_index);
+
+         nir_cmat_load(b, &dst_deref->def, &ptr->def, nir_imm_int(b, cmat_desc.cols),
+                       .matrix_layout = GLSL_MATRIX_LAYOUT_ROW_MAJOR);
+      }
+   } else {
+      for (unsigned i = 0; i < dst_splits; i++) {
+         int r, c;
+         get_c_splits(&dst_split->box, i, &r, &c);
+         int out_idx = c * dst_split->box.outer_rows + r;
+         nir_deref_instr *dst_deref = recreate_derefs(b, &intr->src[0], dst_split->split_vars[out_idx]);
+         nir_deref_instr *src_deref = recreate_derefs(b, &intr->src[1], src_split->split_vars[i]);
+         b->cursor = nir_before_instr(instr);
+         nir_cmat_transpose(b, &dst_deref->def, &src_deref->def, .saturate = nir_intrinsic_saturate(intr),
+                            .cmat_signed_mask = nir_intrinsic_cmat_signed_mask(intr),
+                            .fp_math_ctrl = nir_intrinsic_fp_math_ctrl(intr));
+      }
    }
    nir_instr_remove(instr);
    return true;
@@ -385,7 +674,7 @@ split_cmat_bitcast(nir_builder *b,
       return false;
 
    unsigned splits = get_num_splits(dst_split);
-   if (splits <= 1)
+   if (splits < 1)
       return false;
 
    assert(src_split);
@@ -414,7 +703,7 @@ split_cmat_binary_op(nir_builder *b,
       return false;
 
    unsigned splits = get_num_splits(dst_split);
-   if (splits <= 1)
+   if (splits < 1)
       return false;
 
    assert(src0_split);
@@ -446,7 +735,7 @@ split_cmat_unary_op(nir_builder *b,
       return false;
 
    unsigned splits = get_num_splits(dst_split);
-   if (splits <= 1)
+   if (splits < 1)
       return false;
 
    assert(src_split);
@@ -475,7 +764,7 @@ split_cmat_scalar_op(nir_builder *b,
       return false;
 
    unsigned splits = get_num_splits(dst_split);
-   if (splits <= 1)
+   if (splits < 1)
       return false;
 
    assert(src_split);
@@ -516,19 +805,22 @@ split_cmat_muladd(nir_builder *b,
       m_splits = result_split->box.outer_rows;
       n_splits = result_split->box.outer_cols;
 
-      assert(c_split->box.outer_rows == m_splits);
-      assert(c_split->box.outer_cols == n_splits);
-      if (a_split)
-         assert(a_split->box.outer_rows == m_splits);
+      if (!c_split->box.wg_split) {
+         assert(c_split->box.outer_rows == m_splits);
+         assert(c_split->box.outer_cols == n_splits);
+         if (a_split)
+            assert(a_split->box.outer_rows == m_splits);
 
-      if (b_split)
-         assert(b_split->box.outer_cols == n_splits);
+         if (b_split)
+            assert(b_split->box.outer_cols == n_splits);
+      }
    }
 
-   if (a_split && a_split->box.outer_cols > 1) {
+   if (a_split && (a_split->box.outer_cols > 1 || a_split->box.wg_split)) {
       assert(b_split);
-      assert(b_split->box.outer_rows == a_split->box.outer_cols);
-      k_splits = a_split->box.outer_cols;
+      if (!a_split->box.wg_split)
+         assert(b_split->box.outer_rows == a_split->box.outer_cols);
+      k_splits = a_split->box.wg_split ? a_split->box.inner_cols : a_split->box.outer_cols;
    }
 
    for (unsigned m = 0; m < m_splits; m++) {
@@ -545,8 +837,16 @@ split_cmat_muladd(nir_builder *b,
          }
 
          for (unsigned k = 0; k < k_splits; k++) {
-            unsigned a_idx = m * k_splits + k;
-            unsigned b_idx = k * n_splits + n;
+            unsigned a_idx = (a_split && a_split->box.wg_split) ? m * a_split->box.inner_cols + k : (m * k_splits + k);
+            unsigned b_idx;
+            if (b_split && b_split->box.wg_split) {
+               unsigned b_outer_row = k / b_split->box.inner_rows;
+               unsigned b_inner_row = k % b_split->box.inner_rows;
+               b_idx = (b_outer_row * b_split->box.outer_cols + n) *
+                  b_split->box.inner_rows + b_inner_row;
+            } else {
+               b_idx = k * n_splits + n;
+            }
             nir_deref_instr *a_deref = a_split ? recreate_derefs(b, &intr->src[1], a_split->split_vars[a_idx]) : nir_src_as_deref(intr->src[1]);
             nir_deref_instr *b_deref = b_split ? recreate_derefs(b, &intr->src[2], b_split->split_vars[b_idx]) : nir_src_as_deref(intr->src[2]);
             nir_deref_instr *k_c_deref = k == 0 ? c_deref : acc_deref;
@@ -584,8 +884,29 @@ split_cmat_get_coordinate(nir_builder *b,
    adds[1] = nir_umod_imm(b, split_idx, box.outer_cols);
    nir_def *def = nir_cmat_get_coordinate(b, rem_def, .cmat_desc = desc);
 
-   adds[0] = nir_imul_imm(b, adds[0], desc.rows);
-   adds[1] = nir_imul_imm(b, adds[1], desc.cols);
+   if (box.wg_split) {
+      nir_def *sgid = nir_load_subgroup_id(b);
+      nir_def *inner_sg_row = nir_imm_int(b, 0);
+      nir_def *inner_sg_col = nir_imm_int(b, 0);
+
+      if (desc.use != GLSL_CMAT_USE_B &&
+          box.inner_rows > 1)
+         inner_sg_row = nir_umod_imm(b, nir_udiv_imm(b, sgid, box.inner_cols), box.inner_rows);
+
+      if (desc.use != GLSL_CMAT_USE_A)
+         inner_sg_col = nir_umod_imm(b, sgid, box.inner_cols);
+
+      adds[0] = nir_imul_imm(b,
+         nir_iadd(b, nir_imul_imm(b, adds[0], box.inner_cols), inner_sg_row),
+         desc.rows);
+      adds[1] = nir_imul_imm(b,
+         nir_iadd(b, nir_imul_imm(b, adds[1], box.inner_cols), inner_sg_col),
+         desc.cols);
+   } else {
+      adds[0] = nir_imul_imm(b, adds[0], desc.rows);
+      adds[1] = nir_imul_imm(b, adds[1], desc.cols);
+   }
+
    nir_def *add_vec = nir_vec(b, adds, 2);
    def = nir_iadd(b, def, add_vec);
    nir_def_replace(&intr->def, def);
@@ -696,6 +1017,267 @@ split_cmat_reduce_row_col(nir_builder *b,
 }
 
 static void
+split_cmat_reduce_row_col_wg(nir_builder *b,
+                             nir_function_impl *impl,
+                             nir_cmat_call_instr *call,
+                             struct split_mat *src_split,
+                             struct split_mat *dst_split,
+                             const struct glsl_type *temp_type,
+                             nir_deref_instr **temp_derefs)
+{
+   nir_instr *instr = &call->instr;
+   nir_cmat_reduce reduce = nir_cmat_call_reduce_flags(call);
+   int src_splits = get_num_splits(src_split);
+   int inner_rows = src_split->box.inner_rows;
+   int inner_cols = src_split->box.inner_cols;
+   int inner_total = inner_rows * inner_cols;
+   int outer_rows = src_split->box.outer_rows;
+   int outer_cols = src_split->box.outer_cols;
+
+   /* Phase 1: Combine outer splits locally within each subgroup */
+   int num_groups;
+   nir_deref_instr **group_derefs;
+
+   if ((reduce & (NIR_CMAT_REDUCE_ROW | NIR_CMAT_REDUCE_COLUMN)) ==
+       (NIR_CMAT_REDUCE_ROW | NIR_CMAT_REDUCE_COLUMN)) {
+      num_groups = 1;
+      for (int i = 1; i < src_splits; i++) {
+         b->cursor = nir_before_instr(instr);
+         call_reduce_finish(b, call, reduce, &temp_derefs[0]->def,
+                            &temp_derefs[0]->def,
+                            &temp_derefs[i]->def);
+      }
+      group_derefs = temp_derefs;
+   } else if (reduce & NIR_CMAT_REDUCE_ROW) {
+      num_groups = outer_rows;
+      group_derefs = ralloc_array(NULL, nir_deref_instr *, outer_rows);
+      for (int r = 0; r < outer_rows; r++) {
+         int base = r * outer_cols;
+         group_derefs[r] = temp_derefs[base];
+         for (int c = 1; c < outer_cols; c++) {
+            b->cursor = nir_before_instr(instr);
+            call_reduce_finish(b, call, reduce, &group_derefs[r]->def,
+                               &group_derefs[r]->def,
+                               &temp_derefs[base + c]->def);
+         }
+      }
+   } else {
+      num_groups = outer_cols;
+      group_derefs = ralloc_array(NULL, nir_deref_instr *, outer_cols);
+      for (int c = 0; c < outer_cols; c++) {
+         group_derefs[c] = temp_derefs[c];
+         for (int r = 1; r < outer_rows; r++) {
+            b->cursor = nir_before_instr(instr);
+            call_reduce_finish(b, call, reduce, &group_derefs[c]->def,
+                               &group_derefs[c]->def,
+                               &temp_derefs[c + r * outer_cols]->def);
+         }
+      }
+   }
+
+   /* Phase 2: Exchange across inner subgroups via shared memory */
+   int combine_count;
+   if ((reduce & (NIR_CMAT_REDUCE_ROW | NIR_CMAT_REDUCE_COLUMN)) ==
+       (NIR_CMAT_REDUCE_ROW | NIR_CMAT_REDUCE_COLUMN))
+      combine_count = inner_total;
+   else if (reduce & NIR_CMAT_REDUCE_ROW)
+      combine_count = inner_cols;
+   else
+      combine_count = inner_rows;
+
+   if (combine_count > 1) {
+      int matrix_elems = src_split->desc.rows * src_split->desc.cols;
+      int total_shared = num_groups * inner_total * matrix_elems;
+
+      const glsl_type *shared_arr_type =
+         get_shared_array_type(src_split->desc, total_shared);
+      nir_variable *shared_var =
+         nir_variable_create(b->shader, nir_var_mem_shared,
+                             shared_arr_type, "mat_reduce_tmp");
+      nir_deref_instr *shared_deref = nir_build_deref_var(b, shared_var);
+
+      nir_def *sg_valid;
+      nir_def *sgid_safe = get_safe_sgid_box(b, nir_load_subgroup_id(b),
+                                             &src_split->box, &sg_valid);
+      nir_def *inner_sg_row = nir_udiv_imm(b, sgid_safe, inner_cols);
+      nir_def *inner_sg_col = nir_umod_imm(b, sgid_safe, inner_cols);
+
+      for (int g = 0; g < num_groups; g++) {
+         nir_def *slot = nir_iadd_imm(b, sgid_safe, g * inner_total);
+         nir_def *elem_off = nir_imul_imm(b, slot, matrix_elems);
+
+         nir_deref_instr *ptr =
+            nir_build_deref_array(b, shared_deref, elem_off);
+         nir_if *store_if = nir_push_if(b, sg_valid);
+         nir_cmat_store(b, &ptr->def, &group_derefs[g]->def,
+                        nir_imm_int(b, src_split->desc.cols),
+                        .matrix_layout = GLSL_MATRIX_LAYOUT_ROW_MAJOR);
+         nir_pop_if(b, store_if);
+      }
+
+      nir_barrier(b, .execution_scope = SCOPE_WORKGROUP,
+                  .memory_scope = SCOPE_WORKGROUP,
+                  .memory_semantics = NIR_MEMORY_ACQ_REL,
+                  .memory_modes = nir_var_mem_shared);
+
+      nir_variable *load_tmp = nir_local_variable_create(impl, temp_type,
+                                                         "reduce_load_tmp");
+
+      for (int g = 0; g < num_groups; g++) {
+         for (int j = 0; j < combine_count; j++) {
+            nir_def *other_sg;
+            if ((reduce & (NIR_CMAT_REDUCE_ROW | NIR_CMAT_REDUCE_COLUMN)) ==
+                (NIR_CMAT_REDUCE_ROW | NIR_CMAT_REDUCE_COLUMN)) {
+               other_sg = nir_imm_int(b, j);
+            } else if (reduce & NIR_CMAT_REDUCE_ROW) {
+               other_sg = nir_iadd(b,
+                                   nir_imul_imm(b, inner_sg_row, inner_cols),
+                                   nir_imm_int(b, j));
+            } else {
+               other_sg = nir_iadd(b,
+                                   nir_imul_imm(b, nir_imm_int(b, j), inner_cols),
+                                   inner_sg_col);
+            }
+
+            nir_def *slot = nir_iadd_imm(b, other_sg, g * inner_total);
+            nir_def *elem_off = nir_imul_imm(b, slot, matrix_elems);
+
+            nir_deref_instr *ptr =
+               nir_build_deref_array(b, shared_deref, elem_off);
+            nir_deref_instr *load_tmp_deref = nir_build_deref_var(b, load_tmp);
+            nir_cmat_load(b, &load_tmp_deref->def, &ptr->def,
+                          nir_imm_int(b, src_split->desc.cols),
+                          .matrix_layout = GLSL_MATRIX_LAYOUT_ROW_MAJOR);
+
+            if (j == 0) {
+               nir_cmat_copy(b, &group_derefs[g]->def,
+                             &load_tmp_deref->def);
+            } else {
+               call_reduce_finish(b, call, reduce,
+                                  &group_derefs[g]->def,
+                                  &group_derefs[g]->def,
+                                  &load_tmp_deref->def);
+            }
+         }
+      }
+   }
+
+   /* Phase 2.5: Replicate results to all dest inner subgroups.
+    * For changedim, the dest may have more inner subgroups than the
+    * source. Only source-valid subgroups have correct reduce results.
+    * Use shared memory to distribute results to all dest subgroups.
+    */
+   int dst_inner_rows = dst_split ? dst_split->box.inner_rows : 1;
+   int dst_inner_cols = dst_split ? dst_split->box.inner_cols : 1;
+   int dst_inner_total = dst_inner_rows * dst_inner_cols;
+
+   if (dst_split && dst_split->box.wg_split &&
+       (dst_inner_total != inner_total ||
+        dst_inner_rows != inner_rows ||
+        dst_inner_cols != inner_cols)) {
+      int num_unique;
+      if ((reduce & (NIR_CMAT_REDUCE_ROW | NIR_CMAT_REDUCE_COLUMN)) ==
+          (NIR_CMAT_REDUCE_ROW | NIR_CMAT_REDUCE_COLUMN))
+         num_unique = 1;
+      else if (reduce & NIR_CMAT_REDUCE_ROW)
+         num_unique = inner_rows;
+      else
+         num_unique = inner_cols;
+
+      int rep_matrix_elems = src_split->desc.rows * src_split->desc.cols;
+      int rep_total = num_groups * num_unique * rep_matrix_elems;
+
+      const glsl_type *rep_arr_type =
+         get_shared_array_type(src_split->desc, rep_total);
+      nir_variable *rep_var =
+         nir_variable_create(b->shader, nir_var_mem_shared,
+                             rep_arr_type, "mat_reduce_replicate");
+      nir_deref_instr *rep_deref = nir_build_deref_var(b, rep_var);
+
+      nir_def *rep_sgid = nir_load_subgroup_id(b);
+      nir_def *rep_src_valid;
+      nir_def *rep_sgid_safe = get_safe_sgid_box(b, rep_sgid,
+                                                 &src_split->box, &rep_src_valid);
+
+      nir_def *store_key;
+      if ((reduce & (NIR_CMAT_REDUCE_ROW | NIR_CMAT_REDUCE_COLUMN)) ==
+          (NIR_CMAT_REDUCE_ROW | NIR_CMAT_REDUCE_COLUMN))
+         store_key = nir_imm_int(b, 0);
+      else if (reduce & NIR_CMAT_REDUCE_ROW)
+         store_key = nir_udiv_imm(b, rep_sgid_safe, inner_cols);
+      else
+         store_key = nir_umod_imm(b, rep_sgid_safe, inner_cols);
+
+      for (int g = 0; g < num_groups; g++) {
+         nir_def *slot = nir_iadd_imm(b, store_key, g * num_unique);
+         nir_def *elem_off = nir_imul_imm(b, slot, rep_matrix_elems);
+
+         nir_deref_instr *ptr =
+            nir_build_deref_array(b, rep_deref, elem_off);
+         nir_if *sif = nir_push_if(b, rep_src_valid);
+         nir_cmat_store(b, &ptr->def, &group_derefs[g]->def,
+                        nir_imm_int(b, src_split->desc.cols),
+                        .matrix_layout = GLSL_MATRIX_LAYOUT_ROW_MAJOR);
+         nir_pop_if(b, sif);
+      }
+
+      nir_barrier(b, .execution_scope = SCOPE_WORKGROUP,
+                  .memory_scope = SCOPE_WORKGROUP,
+                  .memory_semantics = NIR_MEMORY_ACQ_REL,
+                  .memory_modes = nir_var_mem_shared);
+
+      nir_def *dst_sgid_safe = get_safe_sgid_box(b, rep_sgid,
+                                                 &dst_split->box, NULL);
+
+      nir_def *load_key;
+      if ((reduce & (NIR_CMAT_REDUCE_ROW | NIR_CMAT_REDUCE_COLUMN)) ==
+          (NIR_CMAT_REDUCE_ROW | NIR_CMAT_REDUCE_COLUMN))
+         load_key = nir_imm_int(b, 0);
+      else if (reduce & NIR_CMAT_REDUCE_ROW)
+         load_key = nir_udiv_imm(b, dst_sgid_safe, dst_inner_cols);
+      else
+         load_key = nir_umod_imm(b, dst_sgid_safe, dst_inner_cols);
+
+      for (int g = 0; g < num_groups; g++) {
+         nir_def *slot = nir_iadd_imm(b, load_key, g * num_unique);
+         nir_def *elem_off = nir_imul_imm(b, slot, rep_matrix_elems);
+
+         nir_deref_instr *ptr =
+            nir_build_deref_array(b, rep_deref, elem_off);
+         nir_cmat_load(b, &group_derefs[g]->def, &ptr->def,
+                       nir_imm_int(b, src_split->desc.cols),
+                       .matrix_layout = GLSL_MATRIX_LAYOUT_ROW_MAJOR);
+      }
+   }
+
+   /* Phase 3: Store results to dst_split */
+   if (dst_split) {
+      for (unsigned r = 0; r < dst_split->box.outer_rows; r++) {
+         for (unsigned c = 0; c < dst_split->box.outer_cols; c++) {
+            int didx = r * dst_split->box.outer_cols + c;
+            int gidx;
+            if ((reduce & (NIR_CMAT_REDUCE_ROW | NIR_CMAT_REDUCE_COLUMN)) ==
+                (NIR_CMAT_REDUCE_ROW | NIR_CMAT_REDUCE_COLUMN))
+               gidx = 0;
+            else if (reduce & NIR_CMAT_REDUCE_ROW)
+               gidx = r % num_groups;
+            else
+               gidx = c % num_groups;
+
+            nir_deref_instr *deref = recreate_derefs(b, &call->params[0], dst_split->split_vars[didx]);
+            b->cursor = nir_before_instr(instr);
+            nir_cmat_copy(b, &deref->def, &group_derefs[gidx]->def);
+         }
+      }
+   } else {
+      nir_cmat_copy(b, call->params[0].ssa, &group_derefs[0]->def);
+   }
+
+   if (group_derefs != temp_derefs)
+      ralloc_free(group_derefs);
+}
+
+static void
 split_cmat_reduce_2x2(nir_builder *b,
                       nir_cmat_call_instr *call,
                       struct split_mat *src_split,
@@ -726,6 +1308,130 @@ split_cmat_reduce_2x2(nir_builder *b,
    }
 }
 
+static void
+split_cmat_reduce_2x2_wg(nir_builder *b,
+                         nir_function_impl *impl,
+                         nir_cmat_call_instr *call,
+                         struct split_mat *src_split,
+                         struct split_mat *dst_split)
+{
+   nir_instr *instr = &call->instr;
+   int src_inner_rows = src_split->box.inner_rows;
+   int src_inner_cols = src_split->box.inner_cols;
+   int src_inner_total = src_inner_rows * src_inner_cols;
+   int src_outer_cols = src_split->box.outer_cols;
+   int src_splits = get_num_splits(src_split);
+   int matrix_elems = src_split->desc.rows * src_split->desc.cols;
+   int total_shared = src_splits * src_inner_total * matrix_elems;
+
+   const glsl_type *shared_arr_type =
+      get_shared_array_type(src_split->desc, total_shared);
+   nir_variable *shared_var =
+      nir_variable_create(b->shader, nir_var_mem_shared,
+                          shared_arr_type, "mat_reduce_2x2_tmp");
+   nir_deref_instr *shared_deref = nir_build_deref_var(b, shared_var);
+
+   nir_def *sg_valid;
+   nir_def *sgid_safe = get_safe_sgid_box(b, nir_load_subgroup_id(b),
+                                          &src_split->box, &sg_valid);
+
+   /* Store all source splits to shared memory */
+   for (unsigned i = 0; i < src_splits; i++) {
+      nir_def *slot = nir_iadd_imm(b, sgid_safe, i * src_inner_total);
+      nir_def *elem_off = nir_imul_imm(b, slot, matrix_elems);
+
+      nir_deref_instr *ptr =
+         nir_build_deref_array(b, shared_deref, elem_off);
+      nir_deref_instr *src_deref = recreate_derefs(b, &call->params[1], src_split->split_vars[i]);
+      b->cursor = nir_before_instr(instr);
+      nir_if *store_if = nir_push_if(b, sg_valid);
+      nir_cmat_store(b, &ptr->def, &src_deref->def,
+                     nir_imm_int(b, src_split->desc.cols),
+                     .matrix_layout = GLSL_MATRIX_LAYOUT_ROW_MAJOR);
+      nir_pop_if(b, store_if);
+   }
+
+   nir_barrier(b, .execution_scope = SCOPE_WORKGROUP,
+               .memory_scope = SCOPE_WORKGROUP,
+               .memory_semantics = NIR_MEMORY_ACQ_REL,
+               .memory_modes = nir_var_mem_shared);
+
+   int dst_inner_rows = dst_split ? dst_split->box.inner_rows : 1;
+   int dst_inner_cols = dst_split ? dst_split->box.inner_cols : 1;
+   int dst_outer_rows = dst_split ? dst_split->box.outer_rows : 1;
+   int dst_outer_cols = dst_split ? dst_split->box.outer_cols : 1;
+
+   nir_def *dst_sgid = nir_umod_imm(b, nir_load_subgroup_id(b),
+                                    dst_inner_rows * dst_inner_cols);
+   nir_def *my_sg_row = nir_udiv_imm(b, dst_sgid, dst_inner_cols);
+   nir_def *my_sg_col = nir_umod_imm(b, dst_sgid, dst_inner_cols);
+
+   const struct glsl_type *load_tmp_type = src_split->split_vars[0]->type;
+
+   for (int r = 0; r < dst_outer_rows; r++) {
+      for (int c = 0; c < dst_outer_cols; c++) {
+         int d_idx = c + r * dst_outer_cols;
+
+         /* Full grid position of this dst cell */
+         nir_def *full_dr = nir_iadd_imm(b, my_sg_row,
+                                         r * dst_inner_rows);
+         nir_def *full_dc = nir_iadd_imm(b, my_sg_col,
+                                         c * dst_inner_cols);
+
+         /* Map to 4 source positions in the full grid */
+         nir_def *sr = nir_imul_imm(b, full_dr, 2);
+         nir_def *sc = nir_imul_imm(b, full_dc, 2);
+
+         nir_def *sr_vals[2] = {sr, nir_iadd_imm(b, sr, 1)};
+         nir_def *sc_vals[2] = {sc, nir_iadd_imm(b, sc, 1)};
+
+         nir_deref_instr *src_tmp_derefs[4];
+         for (int k = 0; k < 4; k++) {
+            nir_def *src_r = sr_vals[k / 2];
+            nir_def *src_c = sc_vals[k % 2];
+
+            nir_def *s_outer_r =
+               nir_udiv_imm(b, src_r, src_inner_rows);
+            nir_def *s_sg_r =
+               nir_umod_imm(b, src_r, src_inner_rows);
+            nir_def *s_outer_c =
+               nir_udiv_imm(b, src_c, src_inner_cols);
+            nir_def *s_sg_c =
+               nir_umod_imm(b, src_c, src_inner_cols);
+
+            nir_def *s_outer_idx = nir_iadd(b,
+                                            nir_imul_imm(b, s_outer_r, src_outer_cols),
+                                            s_outer_c);
+            nir_def *s_sgid = nir_iadd(b,
+                                       nir_imul_imm(b, s_sg_r, src_inner_cols),
+                                       s_sg_c);
+            nir_def *slot = nir_iadd(b,
+                                     nir_imul_imm(b, s_outer_idx, src_inner_total),
+                                     s_sgid);
+            nir_def *elem_off = nir_imul_imm(b, slot, matrix_elems);
+
+            nir_deref_instr *ptr =
+               nir_build_deref_array(b, shared_deref, elem_off);
+
+            nir_variable *src_tmp = nir_local_variable_create(impl, load_tmp_type,
+                                                              "reduce_2x2_tmp");
+            src_tmp_derefs[k] = nir_build_deref_var(b, src_tmp);
+            nir_cmat_load(b, &src_tmp_derefs[k]->def, &ptr->def,
+                          nir_imm_int(b, src_split->desc.cols),
+                          .matrix_layout = GLSL_MATRIX_LAYOUT_ROW_MAJOR);
+         }
+
+         nir_deref_instr *dst_deref = dst_split ?
+            recreate_derefs(b, &call->params[0], dst_split->split_vars[d_idx]) :
+            nir_src_as_deref(call->params[0]);
+         b->cursor = nir_before_instr(instr);
+         call_reduce_2x2(b, call, &dst_deref->def,
+                         &src_tmp_derefs[0]->def, &src_tmp_derefs[1]->def,
+                         &src_tmp_derefs[2]->def, &src_tmp_derefs[3]->def);
+      }
+   }
+}
+
 static bool
 split_cmat_call_reduce(nir_builder *b,
                        nir_function_impl *impl,
@@ -747,7 +1453,7 @@ split_cmat_call_reduce(nir_builder *b,
       nir_deref_instr **temp_derefs = ralloc_array(NULL, nir_deref_instr *, src_splits);
 
       const struct glsl_type *temp_type = nir_cmat_call_get_var(call, 1)->type;
-      if (src_splits > 1)
+      if (src_split)
          temp_type = src_split->split_vars[0]->type;
       for (unsigned i = 0; i < src_splits; i++) {
          nir_variable *temp_var = nir_local_variable_create(impl, temp_type,
@@ -764,7 +1470,12 @@ split_cmat_call_reduce(nir_builder *b,
          call_reduce(b, call, reduce, &temp_derefs[i]->def, &src_deref->def);
       }
 
-      split_cmat_reduce_row_col(b, call, src_split, dst_split, temp_derefs);
+      if (src_split && src_split->box.wg_split) {
+         split_cmat_reduce_row_col_wg(b, impl, call, src_split, dst_split, temp_type, temp_derefs);
+      } else {
+         split_cmat_reduce_row_col(b, call, src_split, dst_split, temp_derefs);
+      }
+
       ralloc_free(temp_derefs);
    } else if (reduce & NIR_CMAT_REDUCE_2X2) {
       assert(reduce == NIR_CMAT_REDUCE_2X2);
@@ -772,7 +1483,11 @@ split_cmat_call_reduce(nir_builder *b,
       /* dst can have target dimensions, but src but be at least twice as large */
       assert (src_split);
 
-      split_cmat_reduce_2x2(b, call, src_split, dst_split);
+      if (src_split->box.wg_split) {
+         split_cmat_reduce_2x2_wg(b, impl, call, src_split, dst_split);
+      } else {
+         split_cmat_reduce_2x2(b, call, src_split, dst_split);
+      }
    }
 
    nir_instr_remove(instr);
@@ -794,41 +1509,66 @@ split_cmat_load_store(nir_builder *b,
 
    struct split_mat *split = entry->data;
    unsigned splits = get_num_splits(split);
+   nir_def *base_sgid = NULL;
+
+   if (split->box.wg_split)
+      base_sgid = nir_load_subgroup_id(b);
+
    for (unsigned i = 0; i < splits; i++) {
       nir_deref_instr *new_deref = recreate_derefs(b, &intr->src[!is_load], split->split_vars[i]);
-      nir_deref_instr *ptr_deref;
+      nir_deref_instr *addr_deref = nir_src_as_deref(intr->src[is_load]);
+      unsigned dst_bit_size = addr_deref->def.bit_size;
       nir_def *stride = intr->src[2].ssa;
       nir_def *ptr = intr->src[is_load].ssa;
 
       b->cursor = nir_before_instr(instr);
-      if (i > 0) {
-         nir_deref_instr *addr_deref = nir_src_as_deref(intr->src[is_load]);
-         unsigned dst_bit_size = addr_deref->def.bit_size;
+      if (i > 0 || split->box.wg_split) {
          unsigned deref_bytes_size = glsl_get_explicit_size(addr_deref->type, false);
          const struct glsl_type *scalar_type = glsl_get_scalar_type(glsl_get_cmat_element(new_deref->type));
          unsigned elem_size = glsl_get_explicit_size(scalar_type, false);
          struct glsl_cmat_description desc = *glsl_get_cmat_description(new_deref->type);
-         unsigned row_offset, col_offset;
+         nir_def *row_offset, *col_offset;
 
-         row_offset = (i % split->box.outer_cols) * desc.cols;
-         col_offset = (i / split->box.outer_cols) * desc.rows;
+         if (split->box.wg_split) {
+            nir_def *sgid = base_sgid;
+            struct split_var_info *c_info = find_type_info(info->split_var_info, var->type);
+            if (desc.use == GLSL_CMAT_USE_A && c_info)
+               sgid = nir_udiv_imm(b, sgid, c_info->c_box.inner_cols);
+            else if (desc.use == GLSL_CMAT_USE_B && c_info)
+               sgid = nir_umod_imm(b, sgid, c_info->c_box.inner_cols);
+            else
+               sgid = get_safe_sgid_box(b, sgid, &split->box, NULL);
 
-         if (layout == GLSL_MATRIX_LAYOUT_ROW_MAJOR)
+            get_wg_split_offsets(b, sgid, i, &split->box, &desc,
+                                 &row_offset, &col_offset);
+         } else {
+            int outer_row, outer_col;
+
+            get_c_splits(&split->box, i, &outer_row, &outer_col);
+
+            row_offset = nir_imm_int(b, outer_row * desc.rows);
+            col_offset = nir_imm_int(b, outer_col * desc.cols);
+         }
+
+         if (layout == GLSL_MATRIX_LAYOUT_COLUMN_MAJOR)
             SWAP(row_offset, col_offset);
 
-         ptr_deref = addr_deref;
-         if (row_offset) {
+         nir_deref_instr *ptr_deref = addr_deref;
+         if (!nir_src_is_const(nir_src_for_ssa(row_offset)) ||
+             nir_src_as_uint(nir_src_for_ssa(row_offset)) != 0) {
             ptr_deref = nir_build_deref_cast(b, &ptr_deref->def, addr_deref->modes,
                                              addr_deref->type, deref_bytes_size);
             nir_def *row_index =
-               nir_imul_imm(b, nir_u2uN(b, stride, dst_bit_size), row_offset);
+               nir_imul(b, nir_u2uN(b, stride, dst_bit_size),
+                        nir_u2uN(b, row_offset, dst_bit_size));
             ptr_deref = nir_build_deref_ptr_as_array(b, ptr_deref, row_index);
          }
-         if (col_offset) {
+         if (!nir_src_is_const(nir_src_for_ssa(col_offset)) ||
+             nir_src_as_uint(nir_src_for_ssa(col_offset)) != 0) {
             ptr_deref = nir_build_deref_cast(b, &ptr_deref->def, addr_deref->modes,
                                              scalar_type, elem_size);
             ptr_deref = nir_build_deref_ptr_as_array(
-               b, ptr_deref, nir_imm_intN_t(b, col_offset, dst_bit_size));
+               b, ptr_deref, nir_u2uN(b, col_offset, dst_bit_size));
             ptr_deref = nir_build_deref_cast(b, &ptr_deref->def, addr_deref->modes,
                                              addr_deref->type, deref_bytes_size);
          }
@@ -838,10 +1578,22 @@ split_cmat_load_store(nir_builder *b,
          nir_cmat_load(b, &new_deref->def, ptr, stride,
                        .matrix_layout = layout,
                        .access = nir_intrinsic_access(intr));
-      else
+      else {
+         nir_if *store_if_inner = NULL;
+         if (split->box.wg_split) {
+            int limit = split->box.inner_rows * split->box.inner_cols;
+            if (split->desc.use == GLSL_CMAT_USE_A)
+               limit = split->box.inner_rows;
+            else if (split->desc.use == GLSL_CMAT_USE_B)
+               limit = split->box.inner_cols;
+            store_if_inner = nir_push_if(b, nir_ilt_imm(b, base_sgid, limit));
+         }
          nir_cmat_store(b, ptr, &new_deref->def, stride,
                         .matrix_layout = layout,
                         .access = nir_intrinsic_access(intr));
+         if (split->box.wg_split)
+            nir_pop_if(b, store_if_inner);
+      }
    }
    nir_instr_remove(instr);
    return true;
@@ -860,19 +1612,30 @@ split_cmat_call_per_element_op(nir_builder *b,
 
    assert(src_split);
    int splits = get_num_splits(dst_split);
-   if (splits <= 1)
+   if (splits < 1)
       return false;
 
    for (unsigned i = 0; i < splits; i++) {
-      int r = i / dst_split->box.outer_cols;
-      int c = i % dst_split->box.outer_cols;
       nir_deref_instr *dst_deref = recreate_derefs(b, &call->params[0], dst_split->split_vars[i]);
       nir_deref_instr *src_deref = recreate_derefs(b, &call->params[3], src_split->split_vars[i]);
       struct glsl_cmat_description cmat_desc = *glsl_get_cmat_description(src_split->split_vars[0]->type);
       nir_cmat_call_instr *new_call = nir_cmat_call_instr_create(b->shader, nir_cmat_call_op_per_element_op, call->callee);
       new_call->params[0] = nir_src_for_ssa(&dst_deref->def);
-      new_call->params[1] = nir_src_for_ssa(nir_imm_int(b, cmat_desc.rows * r));
-      new_call->params[2] = nir_src_for_ssa(nir_imm_int(b, cmat_desc.cols * c));
+
+      if (dst_split->box.wg_split) {
+         nir_def *sgid = nir_load_subgroup_id(b);
+         nir_def *row_offset, *col_offset;
+         get_wg_split_offsets(b, sgid, i, &src_split->box, &cmat_desc,
+                              &row_offset, &col_offset);
+
+         new_call->params[1] = nir_src_for_ssa(row_offset);
+         new_call->params[2] = nir_src_for_ssa(col_offset);
+      } else {
+         int r, c;
+         get_c_splits(&dst_split->box, i, &r, &c);
+         new_call->params[1] = nir_src_for_ssa(nir_imm_int(b, cmat_desc.rows * r));
+         new_call->params[2] = nir_src_for_ssa(nir_imm_int(b, cmat_desc.cols * c));
+      }
       new_call->params[3] = nir_src_for_ssa(&src_deref->def);
 
       for (unsigned j = 4; j < call->num_params; j++) {
@@ -906,7 +1669,7 @@ split_cmat_call_tensor_load_store(nir_builder *b,
       clip_split = find_call_split(info->split_mats, call, 4);
    }
    unsigned splits = get_num_splits(split);
-   if (splits <= 1)
+   if (splits < 1)
       return false;
 
    struct nir_cmat_tensor_load tensor_load = nir_cmat_call_tensor_load_info(call);
@@ -924,10 +1687,32 @@ split_cmat_call_tensor_load_store(nir_builder *b,
       split_tensor_load.layout_clamp_mode = tensor_load.layout_clamp_mode;
       for (unsigned p = 0; p < NIR_TENSOR_VIEW_MAX_PERMUTATIONS; p++)
          split_tensor_load.view_permutations[p] = tensor_load.view_permutations[p];
+      split_tensor_load.wg = tensor_load.wg || split->box.wg_split;
 
-      if (i > 0) {
-         split_tensor_load.split_row_index = i / split->box.outer_cols;
-         split_tensor_load.split_col_index = i % split->box.outer_cols;
+      if (split->box.wg_split) {
+         unsigned row_offset, col_offset;
+         get_wg_split_offsets_imm(i, &split->box, split->desc.use,
+                                  &row_offset, &col_offset);
+         if (split->desc.use == GLSL_CMAT_USE_A) {
+            split_tensor_load.inner_rows = split->box.inner_rows;
+            nir_deref_instr *a_deref = nir_src_as_deref(call->params[!is_load]);
+            struct split_var_info *c_info = a_deref ?
+               find_type_info(info->split_var_info, glsl_without_array(a_deref->type)) : NULL;
+            split_tensor_load.inner_cols = c_info ? c_info->c_box.inner_cols : 1;
+         } else if (split->desc.use == GLSL_CMAT_USE_B) {
+            split_tensor_load.inner_rows = 1;
+            split_tensor_load.inner_cols = split->box.inner_cols;
+         } else {
+            split_tensor_load.inner_rows = split->box.inner_rows;
+            split_tensor_load.inner_cols = split->box.inner_cols;
+         }
+         split_tensor_load.split_row_index = row_offset;
+         split_tensor_load.split_col_index = col_offset;
+      } else if (i > 0) {
+         int r, c;
+         get_c_splits(&split->box, i, &r, &c);
+         split_tensor_load.split_row_index = r;
+         split_tensor_load.split_col_index = c;
       }
 
       nir_cmat_call_instr *splitcall = nir_cmat_call_instr_create(b->shader, call->op, call->callee);
@@ -944,6 +1729,46 @@ split_cmat_call_tensor_load_store(nir_builder *b,
 
    nir_instr_remove(instr);
    return true;
+}
+
+static bool
+split_matrix_impl_phase1(nir_function_impl *impl, struct split_info *info)
+{
+   bool progress = false;
+   nir_foreach_block (block, impl) {
+      nir_foreach_instr_safe (instr, block) {
+         switch (instr->type) {
+         case nir_instr_type_intrinsic: {
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            switch (intr->intrinsic) {
+            case nir_intrinsic_cmat_muladd: {
+               const glsl_type *c_var_type = nir_intrinsic_get_var(intr, 3)->type;
+               const glsl_type *b_var_type = nir_intrinsic_get_var(intr, 2)->type;
+               const glsl_type *a_var_type = nir_intrinsic_get_var(intr, 1)->type;
+
+               struct glsl_cmat_description c_desc = *glsl_get_cmat_description(glsl_without_array(c_var_type));
+               struct glsl_cmat_description c_desc2 = *glsl_get_cmat_description(glsl_without_array(c_var_type));
+               struct split_var_info *split_info_a = rzalloc(info->split_var_info, struct split_var_info);
+               struct split_var_info *split_info_b = rzalloc(info->split_var_info, struct split_var_info);
+               split_desc(&c_desc, info, &split_info_a->c_box);
+               split_desc(&c_desc2, info, &split_info_b->c_box);
+
+               _mesa_hash_table_insert(info->split_var_info, b_var_type, split_info_b);
+               _mesa_hash_table_insert(info->split_var_info, a_var_type, split_info_a);
+               progress = true;
+               break;
+            }
+            default:
+               break;
+            }
+            break;
+         }
+         default:
+            break;
+         }
+      }
+   }
+   return progress;
 }
 
 static bool
@@ -974,10 +1799,10 @@ split_matrix_impl(nir_function_impl *impl, struct split_info *info)
                progress |= split_cmat_extract(&b, intr, info);
                break;
             case nir_intrinsic_cmat_convert:
-               progress |= split_cmat_convert(&b, intr, info);
+               progress |= split_cmat_convert(&b, impl, intr, info);
                break;
             case nir_intrinsic_cmat_transpose:
-               progress |= split_cmat_transpose(&b, intr, info);
+               progress |= split_cmat_transpose(&b, impl, intr, info);
                break;
             case nir_intrinsic_cmat_bitcast:
                progress |= split_cmat_bitcast(&b, intr, info);
@@ -1050,7 +1875,7 @@ split_var(nir_shader *shader,
    }
 
    struct glsl_cmat_description desc = *glsl_get_cmat_description(type);
-
+   struct glsl_cmat_description orig_desc = *glsl_get_cmat_description(type);
    struct split_box box;
    if (!split_desc(&desc, info, &box))
        return;
@@ -1062,7 +1887,9 @@ split_var(nir_shader *shader,
       return;
 
    split_mat->box = box;
-   unsigned num_split = split_alloc_vars(split_mat);
+   split_mat->orig_desc = orig_desc;
+   split_mat->desc = desc;
+   unsigned num_split = split_alloc_vars(split_mat, desc.use);
    for (unsigned i = 0; i < num_split; i++) {
       if (!nir_variable_is_global(var)) {
          split_mat->split_vars[i] = nir_local_variable_create(impl,
@@ -1083,16 +1910,25 @@ lower_dimensions(nir_shader *shader, nir_function_impl *impl,
 {
    void *mem_ctx = ralloc_context(NULL);
    struct hash_table *split_mats = _mesa_pointer_hash_table_create(mem_ctx);
+   struct hash_table *split_var_info = _mesa_pointer_hash_table_create(mem_ctx);
 
    bool progress = false;
+   unsigned num_sg_mat_per_wg = MAX2(1, shader->info.workgroup_size[0] / MAX2(1, shader->info.min_subgroup_size));
+   unsigned inner_box_cols = MIN2(num_sg_mat_per_wg, 8);
+   unsigned inner_box_rows = num_sg_mat_per_wg / inner_box_cols;
 
    struct split_info split_info = {
+      .split_var_info = split_var_info,
       .split_mats = split_mats,
+      .num_sg_mat_per_wg = num_sg_mat_per_wg,
+      .inner_box_rows = inner_box_rows,
+      .inner_box_cols = inner_box_cols,
       .m_gran = args->m_gran,
       .n_gran = args->n_gran,
       .k_gran = args->k_gran,
    };
 
+   progress = split_matrix_impl_phase1(impl, &split_info);
    nir_foreach_variable_in_shader(var, shader) {
       split_var(shader, NULL, &split_info, var);
    }
@@ -1102,6 +1938,7 @@ lower_dimensions(nir_shader *shader, nir_function_impl *impl,
 
    progress = split_matrix_impl(impl, &split_info);
    _mesa_hash_table_destroy(split_mats, NULL);
+   _mesa_hash_table_destroy(split_var_info, NULL);
    ralloc_free(mem_ctx);
    return progress;
 }
@@ -1183,6 +2020,9 @@ nir_calc_tensor_derefs_init(nir_builder *b, struct nir_calc_tensor_info *info,
    }
 
    info->cols = orig_desc.cols;
+   info->wg = tensor_load.wg;
+   info->inner_rows = tensor_load.inner_rows;
+   info->inner_cols = tensor_load.inner_cols;
 
    info->decode_fnptr = call->callee;
 
@@ -1274,6 +2114,21 @@ nir_calc_tensor_derefs(nir_builder *b, struct nir_calc_tensor_info *info,
 {
    nir_def *idx;
    nir_def *span_coord[5];
+
+   if (info->wg) {
+      nir_def *sgid = nir_load_subgroup_id(b);
+
+      if (info->desc.use != GLSL_CMAT_USE_B &&
+          info->inner_rows > 1) {
+         nir_def *inner_sg_row = nir_udiv_imm(b, sgid, info->inner_cols);
+         row = nir_iadd(b, row, nir_imul_imm(b, inner_sg_row, info->desc.rows));
+      }
+
+      if (info->desc.use != GLSL_CMAT_USE_A) {
+         nir_def *inner_sg_col = nir_umod_imm(b, sgid, info->inner_cols);
+         col = nir_iadd(b, col, nir_imul_imm(b, inner_sg_col, info->desc.cols));
+      }
+   }
 
    col = nir_iadd_imm(b, col, info->col_imm_offset);
    row = nir_iadd_imm(b, row, info->row_imm_offset);
