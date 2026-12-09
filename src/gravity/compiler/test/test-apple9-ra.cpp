@@ -2137,3 +2137,92 @@ TEST_F(Apple9RaTest, HalfRegisterDiscardSiblingSafetyAndPackCoalescing)
       EXPECT_GT(verify_pack_all(&p), 0u);
    }
 }
+
+TEST_F(Apple9RaTest, MmaReusesKilledAccumulatorInPlace)
+{
+   const char *reason = nullptr;
+
+   /* 1. Chain of CF 02 (2-GPR FP32 D and C) with killed accumulators must
+    *    coalesce D onto C in-place with zero extra MOVs. */
+   {
+      agx_apple9_vir_finish(&p);
+      agx_apple9_vir_init(&p);
+      auto *b0 = agx_apple9_block_create(&p);
+      agx_apple9_block_begin(&p, b0);
+      uint32_t gid = get_sr(0xa0);
+      uint32_t c_init = dev_load(2, gid);
+      uint32_t acc[2] = {c_init, c_init + 1};
+      uint32_t flags = agx_apple9_mma_flags(AGX_APPLE9_MMA_F16,
+                                            AGX_APPLE9_MMA_F16,
+                                            AGX_APPLE9_MMA_F32,
+                                            AGX_APPLE9_MMA_F32, true);
+      for (unsigned k = 0; k < 4; ++k) {
+         uint32_t a = a9_emit_local_load(&p, false, gid, 0, 1, 32);
+         agx_apple9_block_last_instr(b0)->u.mem.offset = k * 4;
+         uint32_t b = a9_emit_local_load(&p, false, gid, 0, 1, 32);
+         agx_apple9_block_last_instr(b0)->u.mem.offset = 64 + k * 4;
+         uint32_t d = agx_apple9_vir_emit_mma(&p, &a, &b, acc, flags);
+         ASSERT_NE(d, AGX_APPLE9_VREG_INVALID);
+         acc[0] = d;
+         acc[1] = d + 1;
+      }
+      ASSERT_TRUE(agx_apple9_vir_emit_device_store(&p, 0, gid, acc, 2, 32));
+      a9_test_cfg_init(&p, {b0});
+
+      ASSERT_TRUE(agx_apple9_allocate_shared(&p, &reason)) << (reason ?: "");
+      unsigned mma_count = 0, mov_count = 0;
+      unsigned expected_reg = UINT_MAX;
+      agx_apple9_foreach_instr_global(&p, _b, ins) {
+         if (ins->op == AGX_APPLE9_VIR_MOV)
+            mov_count++;
+         if (ins->op == AGX_APPLE9_VIR_MMA) {
+            mma_count++;
+            unsigned c_lo = a9_src_at(ins, 2).value;
+            unsigned c_hi = a9_src_at(ins, 3).value;
+            EXPECT_EQ(c_hi, c_lo + 1u);
+            EXPECT_EQ(ins->dst.value, c_lo) << "CF 02 must reuse killed C in-place";
+            if (expected_reg == UINT_MAX)
+               expected_reg = ins->dst.value;
+            else
+               EXPECT_EQ(ins->dst.value, expected_reg);
+         }
+      }
+      EXPECT_EQ(mma_count, 4u);
+      EXPECT_EQ(mov_count, 0u);
+      EXPECT_GT(verify_pack_all(&p), 0u);
+   }
+
+   /* 2. Live C must NOT be clobbered by D when C is still needed afterwards. */
+   {
+      agx_apple9_vir_finish(&p);
+      agx_apple9_vir_init(&p);
+      auto *b0 = agx_apple9_block_create(&p);
+      agx_apple9_block_begin(&p, b0);
+      uint32_t gid = get_sr(0xa0);
+      uint32_t c_init = dev_load(2, gid);
+      uint32_t a = a9_emit_local_load(&p, false, gid, 0, 1, 32);
+      uint32_t b = a9_emit_local_load(&p, false, gid, 0, 1, 32);
+      agx_apple9_block_last_instr(b0)->u.mem.offset = 64;
+      uint32_t c_arr[2] = {c_init, c_init + 1};
+      uint32_t flags = agx_apple9_mma_flags(AGX_APPLE9_MMA_F16,
+                                            AGX_APPLE9_MMA_F16,
+                                            AGX_APPLE9_MMA_F32,
+                                            AGX_APPLE9_MMA_F32, true);
+      uint32_t d = agx_apple9_vir_emit_mma(&p, &a, &b, c_arr, flags);
+      ASSERT_NE(d, AGX_APPLE9_VREG_INVALID);
+      uint32_t sum[2] = {iadd(d, c_init), iadd(d + 1, c_init + 1)};
+      ASSERT_TRUE(agx_apple9_vir_emit_device_store(&p, 0, gid, sum, 2, 32));
+      a9_test_cfg_init(&p, {b0});
+
+      ASSERT_TRUE(agx_apple9_allocate_shared(&p, &reason)) << (reason ?: "");
+      agx_apple9_foreach_instr_global(&p, _b, ins) {
+         if (ins->op == AGX_APPLE9_VIR_MMA) {
+            unsigned d_lo = ins->dst.value;
+            unsigned c_lo = a9_src_at(ins, 2).value;
+            EXPECT_TRUE(d_lo + 1u < c_lo || c_lo + 1u < d_lo)
+               << "CF 02 must not overlap live C";
+         }
+      }
+      EXPECT_GT(verify_pack_all(&p), 0u);
+   }
+}

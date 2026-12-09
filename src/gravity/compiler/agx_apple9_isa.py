@@ -520,7 +520,8 @@ VIR_OPCODES: tuple[VirOpcode, ...] = (
     vir("SUBGROUP_REDUCE", K_CUSTOM, dep=DEP_MASK_12_17, arity=1),
     vir("SUBGROUP_SHUFFLE", K_CUSTOM, dep=DEP_MASK_12_17, arity=2, i_mask=0x2),
     vir("SUBGROUP_ROTATE", K_CUSTOM, dep=DEP_MASK_12_17, arity=3, i_mask=0x4),
-    vir("MMA", K_CUSTOM, dep=DEP_MASK_12_17, props=P_MULTI_DEST),
+    vir("MMA", K_CUSTOM, dep=DEP_MASK_12_17,
+        props=(P_MULTI_DEST, P_REUSE_KILLED_MULTI)),
 
     # Barriers, fences, halt, shared/private/spill memory, wait.
     vir("WORKGROUP_BARRIER", K_FIXED, dep=DEP_MASK_12_17, arity=0,

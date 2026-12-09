@@ -1453,6 +1453,26 @@ a9_assign_dest(struct a9_ra_ctx *rctx, struct agx_apple9_vir_instr *ins)
          if (sh + shw <= hbound)
             hreg_set_range(reusable, sh, shw);
       }
+      if (ins->op == AGX_APPLE9_VIR_MMA && agx_apple9_mma_has_c(ins->immediate)) {
+         unsigned off[3], sw[3];
+         agx_apple9_mma_src_layout(ins->immediate, off, sw);
+         if (sw[2] == w) {
+            struct a9_src c0 = a9_src_at(ins, off[2]);
+            if (a9_src_is_ssa(c0) && !apple9_ra_value_is_mem(rctx->spill, c0.value)) {
+               unsigned ch = rctx->phys[c0.value];
+               bool all_reusable = (ch & 1u) == 0 && ch >= hfirst && ch <= hlast;
+               for (unsigned k = 0; k < sw[2] && all_reusable; ++k) {
+                  struct a9_src ck = a9_src_at(ins, off[2] + k);
+                  all_reusable = a9_src_is_ssa(ck) &&
+                                 !apple9_ra_value_is_mem(rctx->spill, ck.value) &&
+                                 rctx->phys[ck.value] == ch + 2u * k &&
+                                 hreg_test_range(reusable, ch + 2u * k, 2u);
+               }
+               if (all_reusable)
+                  extra_hint = ch;
+            }
+         }
+      }
    }
 
    uint64_t saved_pin[3] = {rctx->pinned[0], rctx->pinned[1], rctx->pinned[2]};
