@@ -179,6 +179,7 @@ bool apple9_collect_buffer_map(nir_shader *nir, struct apple9_buffer_map *map,
                                bool allow_abi_return, const char **reason);
 void apple9_relegalize_shrunk_buffer_accesses(nir_shader *nir);
 void apple9_prepare_dag(nir_shader *nir, bool already_cleaned);
+unsigned apple9_nir_peak_pressure(nir_shader *nir);
 bool apple9_compile_dag_body(
    nir_shader *nir, struct agx_shader_part *out,
    struct agx_apple9_compute_profile *profile,

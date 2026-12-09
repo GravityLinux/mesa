@@ -201,30 +201,6 @@ bool
 apple9_memory_address(nir_shader *nir, nir_intrinsic_instr *intr, nir_def *offset,
                       unsigned element_size, unsigned components, nir_scalar *index,
                       uint8_t *shift, int16_t *displacement);
-struct apple9_hoist_undo_block {
-   nir_block *block;
-   nir_instr **order;
-   unsigned count;
-   unsigned peak_delta;
-   unsigned point_delta;
-};
-
-struct apple9_hoist_undo {
-   void *mem_ctx;
-   struct util_dynarray blocks;
-   bool oom;
-};
-
-bool
-apple9_nir_hoist_samples_with_undo(nir_shader *nir,
-                                   struct apple9_hoist_undo *undo,
-                                   unsigned *max_pressure_delta);
-void
-apple9_hoist_undo_restore(nir_shader *nir,
-                          const struct apple9_hoist_undo *undo);
-void
-apple9_hoist_undo_fini(struct apple9_hoist_undo *undo);
-
 bool
 apple9_nir_sink_loads(nir_shader *nir);
 bool

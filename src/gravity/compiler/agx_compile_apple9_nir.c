@@ -1023,191 +1023,8 @@ apple9_prepare_dag(nir_shader *nir, bool already_cleaned)
                               nir_metadata_control_flow, NULL);
 }
 
-/* At most this many hoisted samples are unconsumed at once: six matches
- * Apple9's six hardware scoreboard slots (s1..s6) 1-to-1 and avoids slot-6
- * serialization regressions measured on G16G silicon at N=8. */
-#define APPLE9_HOIST_SAMPLE_LIMIT 6
-/* Match APPLE9_DEVICE_LOAD_MLP_CAP = 4 so hoisted buffer loads overlap across
- * scoreboard slots without thrashing L2 MSHRs or inflating pressure. */
-#define APPLE9_HOIST_LOAD_LIMIT 4
-
-/* Long-latency texture samples that fetch from memory (queries return without
- * waiting). */
-static bool
-apple9_hoist_tex(nir_instr *instr)
-{
-   return instr->type == nir_instr_type_tex &&
-          !nir_tex_instr_is_query(nir_instr_as_tex(instr));
-}
-
-/* Read-only / invariant buffer loads: safe to cross unrelated stores and
- * atomics within the same basic block, just like texture samples. */
-static bool
-apple9_hoist_ro_load(nir_instr *instr)
-{
-   if (instr->type != nir_instr_type_intrinsic)
-      return false;
-   nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
-   enum gl_access_qualifier access =
-      nir_intrinsic_has_access(intr) ? nir_intrinsic_access(intr) : 0;
-   if (access & (ACCESS_VOLATILE | ACCESS_COHERENT | ACCESS_ATOMIC))
-      return false;
-   switch (intr->intrinsic) {
-   case nir_intrinsic_load_ubo:
-   case nir_intrinsic_load_push_constant:
-   case nir_intrinsic_load_global_constant:
-   case nir_intrinsic_load_global_constant_offset:
-   case nir_intrinsic_load_global_constant_bounded:
-   case nir_intrinsic_load_constant:
-      return true;
-   case nir_intrinsic_load_global:
-   case nir_intrinsic_load_global_2x32:
-   case nir_intrinsic_load_global_bounded:
-   case nir_intrinsic_load_ssbo:
-      return (access & (ACCESS_CAN_REORDER | ACCESS_NON_WRITEABLE)) ==
-             (ACCESS_CAN_REORDER | ACCESS_NON_WRITEABLE);
-   default:
-      return false;
-   }
-}
-
-/* Writable non-volatile, non-coherent buffer loads: may hoist within a basic
- * block across pure ALU and independent loads, but NEVER across any potentially
- * aliasing store, atomic, or image write. */
-static bool
-apple9_hoist_rw_load(nir_instr *instr)
-{
-   if (instr->type != nir_instr_type_intrinsic || apple9_hoist_ro_load(instr))
-      return false;
-   nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
-   enum gl_access_qualifier access =
-      nir_intrinsic_has_access(intr) ? nir_intrinsic_access(intr) : 0;
-   if (access & (ACCESS_VOLATILE | ACCESS_COHERENT | ACCESS_ATOMIC))
-      return false;
-   switch (intr->intrinsic) {
-   case nir_intrinsic_load_global:
-   case nir_intrinsic_load_global_2x32:
-   case nir_intrinsic_load_global_bounded:
-   case nir_intrinsic_load_ssbo:
-      return true;
-   default:
-      return false;
-   }
-}
-
-static bool
-apple9_hoist_load(nir_instr *instr)
-{
-   return apple9_hoist_ro_load(instr) || apple9_hoist_rw_load(instr);
-}
-
-static bool
-apple9_hoist_candidate(nir_instr *instr)
-{
-   return apple9_hoist_tex(instr) || apple9_hoist_load(instr);
-}
-
-/* Instructions that may move up with a hoisted operation, as part of the
- * slice computing its operands: pure ALU and reorderable non-memory-load
- * intrinsics (buffer loads and textures are hoisted on their own rather than
- * pulled inside another op's slice). */
-static bool
-apple9_hoist_movable(nir_instr *instr)
-{
-   switch (instr->type) {
-   case nir_instr_type_alu:
-   case nir_instr_type_load_const:
-   case nir_instr_type_undef:
-   case nir_instr_type_tex:
-      return true;
-   case nir_instr_type_intrinsic:
-      return nir_intrinsic_can_reorder(nir_instr_as_intrinsic(instr));
-   default:
-      return false;
-   }
-}
-
-/* Memory-write fences that writable buffer loads may never cross (whereas
- * textures and non-writeable RO buffer loads may cross them). Image stores and
- * image atomics remain full fences in apple9_hoist_fence() so neither textures
- * nor buffer loads cross them. */
-static bool
-apple9_hoist_write_fence(nir_instr *instr)
-{
-   if (instr->type != nir_instr_type_intrinsic)
-      return false;
-   switch (nir_instr_as_intrinsic(instr)->intrinsic) {
-   case nir_intrinsic_store_global:
-   case nir_intrinsic_store_global_2x32:
-   case nir_intrinsic_store_ssbo:
-   case nir_intrinsic_global_atomic:
-   case nir_intrinsic_global_atomic_swap:
-   case nir_intrinsic_global_atomic_2x32:
-   case nir_intrinsic_global_atomic_swap_2x32:
-   case nir_intrinsic_ssbo_atomic:
-   case nir_intrinsic_ssbo_atomic_swap:
-   case nir_intrinsic_store_shared:
-   case nir_intrinsic_shared_atomic:
-   case nir_intrinsic_shared_atomic_swap:
-      return true;
-   default:
-      return false;
-   }
-}
-
-/* Instructions a hoisted operation may not cross. Stores, atomics and shared
- * memory accesses cannot change what textures or non-writeable RO loads read.
- * Output stores and subgroup operations do not interact with them either.
- * Anything that changes which invocations run (discard, demote, terminate),
- * interlocks, barriers and unknown intrinsics stay fences for all classes. */
-static bool
-apple9_hoist_fence(nir_instr *instr)
-{
-   if (apple9_hoist_movable(instr) || apple9_hoist_rw_load(instr))
-      return false;
-   if (instr->type != nir_instr_type_intrinsic)
-      return true;
-   switch (nir_instr_as_intrinsic(instr)->intrinsic) {
-   case nir_intrinsic_store_output:
-   case nir_intrinsic_store_uvs_agx:
-   case nir_intrinsic_store_global:
-   case nir_intrinsic_store_global_2x32:
-   case nir_intrinsic_store_ssbo:
-   case nir_intrinsic_load_shared:
-   case nir_intrinsic_store_shared:
-   case nir_intrinsic_global_atomic:
-   case nir_intrinsic_global_atomic_swap:
-   case nir_intrinsic_global_atomic_2x32:
-   case nir_intrinsic_global_atomic_swap_2x32:
-   case nir_intrinsic_ssbo_atomic:
-   case nir_intrinsic_ssbo_atomic_swap:
-   case nir_intrinsic_shared_atomic:
-   case nir_intrinsic_shared_atomic_swap:
-   case nir_intrinsic_read_invocation:
-   case nir_intrinsic_read_first_invocation:
-   case nir_intrinsic_shuffle_xor:
-   case nir_intrinsic_shuffle_up:
-   case nir_intrinsic_shuffle_down:
-   case nir_intrinsic_quad_broadcast:
-   case nir_intrinsic_quad_swap_horizontal:
-   case nir_intrinsic_quad_swap_vertical:
-   case nir_intrinsic_quad_swap_diagonal:
-   case nir_intrinsic_rotate:
-   case nir_intrinsic_cmat_muladd_agx:
-   case nir_intrinsic_ballot:
-   case nir_intrinsic_exclusive_scan:
-   case nir_intrinsic_inclusive_scan:
-   case nir_intrinsic_reduce:
-      return false;
-   default:
-      return true;
-   }
-}
-
-/* Scalar-word liveness is a conservative scheduling cost, not a physical
- * register bound: later uniform folding and operand constraints can change
- * allocation. Compare both orders with the same model before extending
- * texture-result lifetimes. */
+/* Pre-RA NIR scalar-word live-register pressure estimate used to score
+ * preamble candidates without running duplicate full backend compiles. */
 struct apple9_word_pressure {
    unsigned *width;
    BITSET_WORD *live;
@@ -1220,7 +1037,7 @@ apple9_record_width(nir_def *def, void *data)
    unsigned *width = data;
    nir_instr *instr = nir_def_instr(def);
    /* Constants, undefs, and rematerialized uniform imports do not occupy
-    * persistent GPRs across hoisted texture lifetimes. */
+    * persistent GPRs across the shader body. */
    if (instr->type == nir_instr_type_load_const ||
        instr->type == nir_instr_type_undef ||
        (instr->type == nir_instr_type_intrinsic &&
@@ -1256,431 +1073,50 @@ apple9_kill_live(nir_def *def, void *data)
    return true;
 }
 
-static unsigned
-apple9_schedule_pressure(nir_block *block, nir_instr **order, unsigned count,
-                         unsigned *width, BITSET_WORD *live, unsigned words,
-                         unsigned *instr_demand, unsigned *max_point_delta)
+unsigned
+apple9_nir_peak_pressure(nir_shader *nir)
 {
-   memset(live, 0, words * sizeof(*live));
-   struct apple9_word_pressure s = {.width = width, .live = live};
-   U_SPARSE_BITSET_FOREACH_SET(&block->live_out, id) {
-      BITSET_SET(live, id);
-      s.demand += width[id];
-   }
-   nir_if *following = nir_block_get_following_if(block);
-   if (following)
-      apple9_add_live(&following->condition, &s);
-   unsigned peak = s.demand;
-   unsigned point_delta = 0;
-   while (count) {
-      nir_instr *instr = order[--count];
-      nir_foreach_def(instr, apple9_kill_live, &s);
-      nir_foreach_src(instr, apple9_add_live, &s);
-      peak = MAX2(peak, s.demand);
-      if (instr_demand) {
-         if (max_point_delta) {
-            if (s.demand > instr_demand[instr->index])
-               point_delta = MAX2(point_delta, s.demand - instr_demand[instr->index]);
-         } else {
-            instr_demand[instr->index] = s.demand;
-         }
-      }
-   }
-   if (max_point_delta)
-      *max_point_delta = point_delta;
-   return peak;
-}
-
-struct apple9_hoist_state {
-   nir_block *block;
-   BITSET_WORD *emitted;
-   /* Emitted samples / buffer loads whose results no emitted instruction has
-    * consumed yet, tracked independently so load hoisting never crowds out
-    * texture waves. */
-   BITSET_WORD *pending_tex;
-   BITSET_WORD *pending_load;
-   /* Readiness walk memo: instructions already found ready in this query. */
-   unsigned *visited;
-   unsigned query;
-   nir_instr **order;
-   unsigned count;
-};
-
-static void apple9_hoist_emit(struct apple9_hoist_state *s, nir_instr *instr);
-
-static bool
-apple9_hoist_emit_src(nir_src *src, void *data)
-{
-   struct apple9_hoist_state *s = data;
-   nir_instr *parent = nir_def_instr(src->ssa);
-   if (parent->block == s->block && parent->type != nir_instr_type_phi &&
-       !BITSET_TEST(s->emitted, parent->index))
-      apple9_hoist_emit(s, parent);
-   return true;
-}
-
-static bool
-apple9_hoist_retire_src(nir_src *src, void *data)
-{
-   struct apple9_hoist_state *s = data;
-   nir_instr *parent = nir_def_instr(src->ssa);
-   if (parent->block == s->block) {
-      BITSET_CLEAR(s->pending_tex, parent->index);
-      BITSET_CLEAR(s->pending_load, parent->index);
-   }
-   return true;
-}
-
-/* Emit an instruction after its unemitted in-block dependencies. */
-static void
-apple9_hoist_emit(struct apple9_hoist_state *s, nir_instr *instr)
-{
-   nir_foreach_src(instr, apple9_hoist_emit_src, s);
-   if (BITSET_TEST(s->emitted, instr->index))
-      return;
-   nir_foreach_src(instr, apple9_hoist_retire_src, s);
-   BITSET_SET(s->emitted, instr->index);
-   s->order[s->count++] = instr;
-}
-
-/* Whether a candidate's unemitted dependency slice can move up to the current
- * position: it contains no fence, no other texture/buffer load (preventing
- * dependent loads from stalling early or dragging RW loads across stores), and
- * does not consume a pending sample or load. */
-static bool
-apple9_hoist_ready_src(nir_src *src, void *data)
-{
-   struct apple9_hoist_state *s = data;
-   nir_instr *parent = nir_def_instr(src->ssa);
-   if (parent->block != s->block || parent->type == nir_instr_type_phi)
-      return true;
-   if (BITSET_TEST(s->emitted, parent->index))
-      return !BITSET_TEST(s->pending_tex, parent->index) &&
-             !BITSET_TEST(s->pending_load, parent->index);
-   if (s->visited[parent->index] == s->query)
-      return true;
-   if (!apple9_hoist_movable(parent) || apple9_hoist_candidate(parent))
-      return false;
-   s->visited[parent->index] = s->query;
-   return nir_foreach_src(parent, apple9_hoist_ready_src, s);
-}
-
-static unsigned
-apple9_hoist_count_bits(const BITSET_WORD *bits, unsigned words)
-{
-   unsigned n = 0;
-   for (unsigned i = 0; i < words; ++i)
-      n += util_bitcount(bits[i]);
-   return n;
-}
-
-/* Issue texture samples and reorderable buffer loads early. Selection follows
- * NIR order, so an op placed right before its first use waits for the whole
- * fetch. Within each region between fences, pull later samples (<= 6) and
- * buffer loads (<= 4, with RW loads stopped at store/atomic fences) forward
- * together with the pure arithmetic computing their operands, bounded by the
- * block's G16G occupancy-tier pressure ceiling. */
-static bool apple9_has_samples(nir_shader *nir);
-
-static bool
-apple9_hoist_undo_record(struct apple9_hoist_undo *undo, nir_block *block,
-                         nir_instr *const *original, unsigned count,
-                         unsigned peak_delta, unsigned point_delta)
-{
-   if (!undo || undo->oom)
-      return true;
-   if (!undo->mem_ctx) {
-      undo->mem_ctx = ralloc_context(NULL);
-      if (!undo->mem_ctx) {
-         undo->oom = true;
-         return false;
-      }
-      util_dynarray_init(&undo->blocks, undo->mem_ctx);
-   }
-   nir_instr **copy = ralloc_array(undo->mem_ctx, nir_instr *, count);
-   if (!copy) {
-      ralloc_free(undo->mem_ctx);
-      undo->mem_ctx = NULL;
-      undo->oom = true;
-      return false;
-   }
-   memcpy(copy, original, count * sizeof(*copy));
-   struct apple9_hoist_undo_block entry = {
-      .block = block,
-      .order = copy,
-      .count = count,
-      .peak_delta = peak_delta,
-      .point_delta = point_delta,
-   };
-   void *slot =
-      util_dynarray_grow(&undo->blocks, struct apple9_hoist_undo_block, 1);
-   if (!slot) {
-      ralloc_free(undo->mem_ctx);
-      undo->mem_ctx = NULL;
-      undo->oom = true;
-      return false;
-   }
-   memcpy(slot, &entry, sizeof(entry));
-   return true;
-}
-
-void
-apple9_hoist_undo_restore(nir_shader *nir, const struct apple9_hoist_undo *undo)
-{
-   if (!undo || !undo->mem_ctx || undo->oom)
-      return;
    nir_function_impl *impl = nir_shader_get_entrypoint(nir);
-   unsigned count =
-      util_dynarray_num_elements(&undo->blocks, struct apple9_hoist_undo_block);
-   const struct apple9_hoist_undo_block *blocks = undo->blocks.data;
-   for (unsigned b = 0; b < count; ++b) {
-      nir_cursor cursor = nir_after_phis(blocks[b].block);
-      for (unsigned i = 0; i < blocks[b].count; ++i) {
-         nir_instr_move(cursor, blocks[b].order[i]);
-         cursor = nir_after_instr(blocks[b].order[i]);
-      }
-   }
-   if (count)
-      nir_progress(true, impl, nir_metadata_control_flow);
-}
-
-void
-apple9_hoist_undo_fini(struct apple9_hoist_undo *undo)
-{
-   if (!undo)
-      return;
-   ralloc_free(undo->mem_ctx);
-   *undo = (struct apple9_hoist_undo){0};
-}
-
-bool
-apple9_nir_hoist_samples_with_undo(nir_shader *nir,
-                                   struct apple9_hoist_undo *undo,
-                                   unsigned *max_pressure_delta)
-{
-   if (max_pressure_delta)
-      *max_pressure_delta = 0;
-   unsigned tex_limit = APPLE9_HOIST_SAMPLE_LIMIT;
-   unsigned load_limit = APPLE9_HOIST_LOAD_LIMIT;
-   /* How far ahead, in NIR instructions, to look for an op to hoist: an
-    * upper bound on how far one moves. */
-   const unsigned horizon = 256;
-   if ((!tex_limit && !load_limit) || !apple9_has_samples(nir))
-      return false;
-
-   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
-   nir_metadata_require(impl, nir_metadata_block_index | nir_metadata_live_defs);
-   unsigned total = nir_index_instrs(impl);
-   unsigned words = BITSET_WORDS(total);
+   nir_metadata_require(impl, nir_metadata_live_defs);
+   unsigned n = MAX2(impl->ssa_alloc, 1u);
+   unsigned live_words = BITSET_WORDS(n);
    void *ctx = ralloc_context(NULL);
    if (!ctx)
-      return false;
-   struct apple9_hoist_state s = {
-      .emitted = rzalloc_array(ctx, BITSET_WORD, words + 1),
-      .pending_tex = rzalloc_array(ctx, BITSET_WORD, words + 1),
-      .pending_load = rzalloc_array(ctx, BITSET_WORD, words + 1),
-      .visited = rzalloc_array(ctx, unsigned, total + 1),
-      .order = ralloc_array(ctx, nir_instr *, total + 1),
-   };
-   unsigned *width = rzalloc_array(ctx, unsigned, MAX2(impl->ssa_alloc, 1u));
-   unsigned live_words = BITSET_WORDS(impl->ssa_alloc);
-   BITSET_WORD *live = rzalloc_array(ctx, BITSET_WORD, MAX2(live_words, 1u));
-   nir_instr **original = ralloc_array(ctx, nir_instr *, total + 1);
-   unsigned *orig_demand = undo ? rzalloc_array(ctx, unsigned, total + 1) : NULL;
-   if (!s.emitted || !s.pending_tex || !s.pending_load || !s.visited ||
-       !s.order || !width || !live || !original || (undo && !orig_demand)) {
+      return 0;
+   unsigned *width = rzalloc_array(ctx, unsigned, n);
+   BITSET_WORD *live = rzalloc_array(ctx, BITSET_WORD, live_words);
+   if (!width || !live) {
       ralloc_free(ctx);
-      return false;
+      return 0;
    }
    nir_foreach_block(b, impl) {
       nir_foreach_instr(i, b)
          nir_foreach_def(i, apple9_record_width, width);
    }
-   bool progress = false;
 
+   unsigned peak = 0;
    nir_foreach_block(block, impl) {
-      s.block = block;
-      s.count = 0;
-      bool block_progress = false;
-      bool blk_has_tex = false, blk_has_load = false;
-      unsigned original_count = 0;
-      nir_foreach_instr(i, block) {
-         if (i->type != nir_instr_type_phi && i->type != nir_instr_type_jump) {
-            original[original_count++] = i;
-            if (apple9_hoist_tex(i))
-               blk_has_tex = true;
-            else if (apple9_hoist_load(i))
-               blk_has_load = true;
-         }
+      memset(live, 0, live_words * sizeof(*live));
+      struct apple9_word_pressure s = { .width = width, .live = live };
+      U_SPARSE_BITSET_FOREACH_SET(&block->live_out, id) {
+         BITSET_SET(live, id);
+         s.demand += width[id];
       }
-      if (!blk_has_tex && !blk_has_load)
-         continue;
-      nir_instr *jump = nir_block_last_instr(block);
-      if (jump && jump->type != nir_instr_type_jump)
-         jump = NULL;
-
-      unsigned orig_pressure =
-         apple9_schedule_pressure(block, original, original_count, width, live,
-                                  live_words, orig_demand, NULL);
-      if (orig_pressure >= 96)
-         continue;
-      /* Use the real G16G occupancy-tier ceiling (18/24/28/32/36/40/44 GPRs
-       * below 45; flat 832 thr/core shelf across 45..96 GPRs). Sub-45 blocks
-       * get bounded intra-tier headroom (<= tier_gprs - 2, at most +4 words);
-       * flat-shelf blocks allow +8 words up to 84 to overlap loads/textures
-       * without triggering spills. */
-      unsigned tier_gprs = MIN2(
-         agx_occupancy_for_register_count(2u * MAX2(orig_pressure, 1u)).max_registers / 2u,
-         (unsigned)AGX_APPLE9_GPR_COUNT);
-      unsigned max_pressure;
-      if (orig_pressure > 84u) {
-         max_pressure = orig_pressure;
-      } else if (orig_pressure > 44u) {
-         max_pressure = MIN2(orig_pressure + 8u, 84u);
-      } else {
-         unsigned tier_cap = tier_gprs > 2u ? tier_gprs - 2u : orig_pressure;
-         max_pressure = MAX2(orig_pressure, MIN2(tier_cap, orig_pressure + 4u));
-      }
-
-      const struct {
-         unsigned tex;
-         unsigned load;
-      } attempts[] = {
-         { tex_limit, load_limit },
-         { tex_limit, 2u },
-         { tex_limit, 0u },
-         { 4u, 2u },
-         { 4u, 0u },
-         { 2u, 0u },
-      };
-      unsigned prev_tex = UINT_MAX, prev_load = UINT_MAX;
-      bool accepted = false;
-      unsigned accepted_pressure = orig_pressure;
-      unsigned accepted_point_delta = 0;
-      for (unsigned attempt = 0; attempt < ARRAY_SIZE(attempts); ++attempt) {
-         unsigned cur_tex_limit = blk_has_tex ? attempts[attempt].tex : 0u;
-         unsigned cur_load_limit = blk_has_load ? attempts[attempt].load : 0u;
-         if (!cur_tex_limit && !cur_load_limit)
+      nir_if *following = nir_block_get_following_if(block);
+      if (following)
+         apple9_add_live(&following->condition, &s);
+      peak = MAX2(peak, s.demand);
+      nir_foreach_instr_reverse(instr, block) {
+         if (instr->type == nir_instr_type_phi ||
+             instr->type == nir_instr_type_jump)
             continue;
-         if (cur_tex_limit == prev_tex && cur_load_limit == prev_load)
-            continue;
-         prev_tex = cur_tex_limit;
-         prev_load = cur_load_limit;
-
-         s.count = 0;
-         block_progress = false;
-         memset(s.emitted, 0, (words + 1) * sizeof(BITSET_WORD));
-         memset(s.pending_tex, 0, (words + 1) * sizeof(BITSET_WORD));
-         memset(s.pending_load, 0, (words + 1) * sizeof(BITSET_WORD));
-
-         nir_foreach_instr(instr, block) {
-            if (instr->type == nir_instr_type_phi || instr == jump ||
-                BITSET_TEST(s.emitted, instr->index))
-               continue;
-
-            /* Before an ordinary instruction, pull later independent samples
-             * and buffer loads of the same region forward while there is room. */
-            if (!apple9_hoist_fence(instr)) {
-               unsigned inflight_tex =
-                  apple9_hoist_count_bits(s.pending_tex, words);
-               unsigned inflight_load =
-                  apple9_hoist_count_bits(s.pending_load, words);
-               bool saw_write_fence = apple9_hoist_write_fence(instr);
-               unsigned scanned = 0;
-               for (nir_instr *next = nir_instr_next(instr);
-                    next && next != jump &&
-                    (inflight_tex < cur_tex_limit ||
-                     inflight_load < cur_load_limit) &&
-                    scanned < horizon && !apple9_hoist_fence(next);
-                    next = nir_instr_next(next), ++scanned) {
-                  if (BITSET_TEST(s.emitted, next->index))
-                     continue;
-                  bool is_tex = apple9_hoist_tex(next);
-                  bool is_ro = !is_tex && apple9_hoist_ro_load(next);
-                  bool is_rw = !is_tex && !is_ro && !saw_write_fence &&
-                               apple9_hoist_rw_load(next);
-                  saw_write_fence |= apple9_hoist_write_fence(next);
-                  if (is_tex) {
-                     if (inflight_tex >= cur_tex_limit)
-                        continue;
-                  } else if (is_ro || is_rw) {
-                     if (inflight_load >= cur_load_limit)
-                        continue;
-                  } else {
-                     continue;
-                  }
-                  ++s.query;
-                  if (!nir_foreach_src(next, apple9_hoist_ready_src, &s))
-                     continue;
-                  apple9_hoist_emit(&s, next);
-                  if (is_tex) {
-                     BITSET_SET(s.pending_tex, next->index);
-                     ++inflight_tex;
-                  } else {
-                     BITSET_SET(s.pending_load, next->index);
-                     ++inflight_load;
-                  }
-                  block_progress = true;
-               }
-            }
-
-            if (BITSET_TEST(s.emitted, instr->index))
-               continue;
-            apple9_hoist_emit(&s, instr);
-            if (apple9_hoist_tex(instr))
-               BITSET_SET(s.pending_tex, instr->index);
-            else if (apple9_hoist_load(instr))
-               BITSET_SET(s.pending_load, instr->index);
-         }
-
-         /* Ops still pending are consumed in later blocks. */
-         memset(s.pending_tex, 0, (words + 1) * sizeof(BITSET_WORD));
-         memset(s.pending_load, 0, (words + 1) * sizeof(BITSET_WORD));
-
-         if (!block_progress)
-            break;
-         assert(original_count == s.count);
-         unsigned cur_point_delta = 0;
-         unsigned new_pressure =
-            apple9_schedule_pressure(block, s.order, s.count, width, live,
-                                     live_words, orig_demand, &cur_point_delta);
-         if (new_pressure <= max_pressure) {
-            accepted = true;
-            accepted_pressure = new_pressure;
-            accepted_point_delta = cur_point_delta;
-            break;
-         }
-      }
-      if (!accepted)
-         continue;
-
-      unsigned block_peak_delta = accepted_pressure > orig_pressure
-                                     ? accepted_pressure - orig_pressure
-                                     : 0u;
-      apple9_hoist_undo_record(undo, block, original, original_count,
-                               block_peak_delta, accepted_point_delta);
-      if (max_pressure_delta) {
-         *max_pressure_delta = MAX2(*max_pressure_delta, block_peak_delta);
-      }
-
-      progress = true;
-      /* Rebuild the block: phis, the new order, then the jump. */
-      nir_cursor cursor = nir_after_phis(block);
-      for (unsigned i = 0; i < s.count; ++i) {
-         nir_instr_move(cursor, s.order[i]);
-         cursor = nir_after_instr(s.order[i]);
+         nir_foreach_def(instr, apple9_kill_live, &s);
+         nir_foreach_src(instr, apple9_add_live, &s);
+         peak = MAX2(peak, s.demand);
       }
    }
    ralloc_free(ctx);
-   if (progress)
-      nir_progress(true, impl, nir_metadata_control_flow);
-   return progress;
-}
-
-bool
-agx_nir_hoist_apple9_samples(nir_shader *nir)
-{
-   return apple9_nir_hoist_samples_with_undo(nir, NULL, NULL);
+   return peak;
 }
 
 /* Compiler dumps for the compile in progress. Trial compiles write to a
@@ -1854,21 +1290,6 @@ agx_nir_hoist_apple9_derivative_sources(nir_shader *nir)
    }
 
    return nir_progress(progress, impl, nir_metadata_control_flow);
-}
-
-
-static bool
-apple9_has_samples(nir_shader *nir)
-{
-   nir_foreach_function_impl(impl, nir) {
-      nir_foreach_block(block, impl) {
-         nir_foreach_instr(instr, block) {
-            if (apple9_hoist_candidate(instr))
-               return true;
-         }
-      }
-   }
-   return false;
 }
 
 

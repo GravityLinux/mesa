@@ -1455,7 +1455,7 @@ apple9_ra_pressure_schedule_opts(struct agx_apple9_vir_program *p,
                (unsigned)MAX2(lat.max_all - min_all, 0));
          } else {
             bool crossed_sub45 = crossed_tier && tier_gprs <= 44u &&
-                                 lat.max_all > (int32_t)tier_gprs;
+                                 lat.max_all > safe_tier;
             unsigned min_gain = crossed_sub45 ? (blk_tex >= 4u ? 32u : 24u) : 1u;
             bool enough_gain = lat.stalls + min_gain <= orig_stalls;
             accept_lat = enough_gain ||

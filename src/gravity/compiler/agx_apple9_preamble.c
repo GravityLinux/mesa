@@ -983,17 +983,38 @@ apple9_preamble_is_oom_reason(const char *reason)
                      strstr(reason, "OOM") != NULL);
 }
 
+struct apple9_preamble_candidate {
+   nir_shader *main_nir;
+   struct agx_shader_part setup;
+   struct agx_apple9_uniform_constants constants;
+   unsigned budget;
+   unsigned extracted_words;
+   unsigned address_hoists;
+   char *setup_log;
+   size_t setup_log_size;
+   bool setup_retried;
+   bool valid;
+};
+
+static void
+apple9_preamble_candidate_fini(struct apple9_preamble_candidate *cand)
+{
+   free(cand->setup.binary);
+   ralloc_free(cand->main_nir);
+   free(cand->setup_log);
+   *cand = (struct apple9_preamble_candidate){0};
+}
+
 static bool
-apple9_try_preamble(nir_shader *nir, struct agx_shader_part *out,
-                   struct agx_apple9_compute_profile *profile,
-                   const struct apple9_stage_contract *contract,
-                   const struct apple9_buffer_map *resources,
-                   unsigned uniform_budget, bool promote_constants,
-                   bool hoist_addresses, struct apple9_dag_cost *cost,
-                   unsigned *preamble_bytes, unsigned *preamble_words,
-                   unsigned *extracted_words,
-                   bool *setup_spilled, unsigned *address_hoists,
-                   const char **oom_reason)
+apple9_try_preamble_setup(nir_shader *nir,
+                          const struct apple9_stage_contract *contract,
+                          const struct apple9_buffer_map *resources,
+                          unsigned uniform_budget, bool promote_constants,
+                          bool hoist_addresses,
+                          struct apple9_preamble_candidate *cand,
+                          unsigned *preamble_bytes, unsigned *preamble_words,
+                          bool *setup_spilled, unsigned *address_hoists,
+                          const char **oom_reason)
 {
    nir_shader *main = apple9_prepare_preamble_main(nir);
    if (!main) {
@@ -1045,19 +1066,14 @@ apple9_try_preamble(nir_shader *nir, struct agx_shader_part *out,
       .avoid_instr_cb = apple9_preamble_avoid,
    };
    unsigned sizes[nir_preamble_num_classes] = {0};
-   struct agx_shader_part setup = {0}, candidate = {0};
+   struct agx_shader_part setup = {0};
    struct agx_apple9_uniform_constants constants = {0};
-   struct agx_apple9_compute_profile candidate_profile = {0};
    const char *candidate_reason = NULL;
    nir_shader *preamble = NULL;
-   if (main)
-      nir_index_instrs(nir_shader_get_entrypoint(main));
-   if (extracted_words)
-      *extracted_words = 0;
-   if (main && nir_opt_preamble(main, &options, sizes)) {
+   nir_index_instrs(nir_shader_get_entrypoint(main));
+   if (nir_opt_preamble(main, &options, sizes)) {
       apple9_restore_unselected_hoists(main, original_blocks);
-      if (extracted_words)
-         *extracted_words = sizes[nir_preamble_class_general];
+      unsigned extracted = sizes[nir_preamble_class_general];
       nir_function_impl *impl = nir_shader_get_preamble(main);
       /* Setup currently admits ordinary linear ALU/UBO work. Masked setup and
        * scratch have independent execution contracts and are not assumed. */
@@ -1085,35 +1101,18 @@ apple9_try_preamble(nir_shader *nir, struct agx_shader_part *out,
              !setup.info.scratch_size &&
              setup.info.main_size > 4 &&
              setup.info.main_size <=
-                agx_apple9_max_preamble_bytes(nir->info.stage == MESA_SHADER_COMPUTE) &&
-             apple9_compile_dag_body(main, &candidate,
-                                     profile ? &candidate_profile : NULL,
-                                     contract, resources, &constants, false,
-                                     cost, &candidate_reason)) {
-            unsigned size = setup.info.main_size;
-            uint8_t *binary = realloc(candidate.binary, candidate.info.binary_size + size);
-            if (binary) {
-               memcpy(binary + candidate.info.binary_size, setup.binary, size);
-               candidate.info.apple9_preamble_offset = candidate.info.binary_size;
-               candidate.info.apple9_preamble_size = size;
-               candidate.info.binary_size += size;
-               candidate.binary = binary;
-               *out = candidate;
-               if (profile) {
-                  candidate_profile.preamble_offset = out->info.apple9_preamble_offset;
-                  candidate_profile.preamble_size = size;
-                  *profile = candidate_profile;
-               }
-               *preamble_words = sizes[nir_preamble_class_general];
-               _mesa_hash_table_destroy(original_blocks, NULL);
-               free(eligibility.state);
-               free(setup.binary);
-               ralloc_free(preamble);
-               ralloc_free(main);
-               return true;
-            } else {
-               candidate_reason = "out of memory concatenating Apple9 preamble binary";
-            }
+                agx_apple9_max_preamble_bytes(nir->info.stage == MESA_SHADER_COMPUTE)) {
+            cand->main_nir = main;
+            cand->setup = setup;
+            cand->constants = constants;
+            cand->budget = uniform_budget;
+            cand->extracted_words = extracted;
+            cand->valid = true;
+            *preamble_words = sizes[nir_preamble_class_general];
+            _mesa_hash_table_destroy(original_blocks, NULL);
+            free(eligibility.state);
+            ralloc_free(preamble);
+            return true;
          }
       }
    }
@@ -1125,7 +1124,6 @@ apple9_try_preamble(nir_shader *nir, struct agx_shader_part *out,
    *preamble_bytes = setup.info.main_size;
    *preamble_words = sizes[nir_preamble_class_general];
    free(setup.binary);
-   free(candidate.binary);
    _mesa_hash_table_destroy(original_blocks, NULL);
    free(eligibility.state);
    ralloc_free(preamble);
@@ -1133,84 +1131,57 @@ apple9_try_preamble(nir_shader *nir, struct agx_shader_part *out,
    return false;
 }
 
-struct apple9_preamble_budget {
-   unsigned budget;
-   unsigned extracted_words;
-};
-
 static bool
-apple9_preamble_trial(nir_shader *nir, struct agx_shader_part *out,
-                     struct agx_apple9_compute_profile *profile,
-                     const struct apple9_stage_contract *contract,
-                     const struct apple9_buffer_map *resources,
-                     bool hoist_addresses, bool abort_on_setup_spill,
-                     struct apple9_dag_cost *cost,
-                     char **log, size_t *log_size, unsigned *address_hoists,
-                     struct apple9_preamble_budget *budget_info,
-                     bool *setup_retried, bool *aborted_on_setup_spill,
-                     const char **oom_reason)
+apple9_prepare_preamble_candidate(nir_shader *nir,
+                                  const struct apple9_stage_contract *contract,
+                                  const struct apple9_buffer_map *resources,
+                                  bool hoist_addresses,
+                                  struct apple9_preamble_candidate *cand,
+                                  const char **oom_reason)
 {
+   *cand = (struct apple9_preamble_candidate){0};
+   if (oom_reason)
+      *oom_reason = NULL;
    const bool capture_log =
       (agx_apple9_debug_flags() &
        (AGX_A9_DBG_ASM | AGX_A9_DBG_BINARY | AGX_A9_DBG_STATS |
         AGX_A9_DBG_TRACE | AGX_A9_DBG_FINAL_NIR)) != 0;
-   FILE *stream = capture_log ? open_memstream(log, log_size) : NULL;
-   FILE *previous = stream ? apple9_swap_log_stream(stream) : NULL;
-   bool ok = false;
-   if (setup_retried)
-      *setup_retried = false;
-   if (aborted_on_setup_spill)
-      *aborted_on_setup_spill = false;
-   if (oom_reason)
-      *oom_reason = NULL;
-   if (budget_info)
-      *budget_info = (struct apple9_preamble_budget){0};
+
    unsigned budget =
       AGX_APPLE9_UNIFORM_COUNT - apple9_preamble_base(resources);
    bool promote_constants = true;
-   /* Constant stores must not discard an otherwise useful preamble when
-    * they cross the code-size policy bound. Retry without them first.
-    * If the extracted expressions alone exceed the bound, reduce their
-    * uniform budget using the measured setup size. Setup code has no
-    * scratch, so when it spills, first stop moving guarded reads out of their
-    * branches (the reads and address chains they bring are what fill the
-    * setup's registers), then halve the budget. Otherwise the shader would
-    * lose its whole preamble and run all of that uniform work per thread. Every
-    * attempt starts from the same prepared NIR and still checks the
-    * assembled code size. Bound retries so pathological setup code cannot
-    * multiply compile time.
-    */
    const unsigned max_bytes =
       agx_apple9_max_preamble_bytes(nir->info.stage == MESA_SHADER_COMPUTE);
    const int safe_reads_override = apple9_safe_reads_override;
    for (unsigned attempt = 0; attempt < 4 && budget; ++attempt) {
-      if (attempt > 0 && setup_retried)
-         *setup_retried = true;
-      unsigned bytes = 0, words = 0, extracted = 0;
+      if (attempt > 0)
+         cand->setup_retried = true;
+      unsigned bytes = 0, words = 0, hoists = 0;
       bool setup_spilled = false;
-      if (apple9_try_preamble(nir, out, profile, contract, resources, budget,
-                             promote_constants, hoist_addresses,
-                             cost, &bytes, &words, &extracted,
-                             &setup_spilled, address_hoists, oom_reason)) {
-         if (budget_info) {
-            *budget_info = (struct apple9_preamble_budget){
-               .budget = budget,
-               .extracted_words = extracted,
-            };
-         }
-         ok = true;
-         break;
+      char *attempt_log = NULL;
+      size_t attempt_log_size = 0;
+      FILE *stream = capture_log ? open_memstream(&attempt_log, &attempt_log_size) : NULL;
+      FILE *previous = stream ? apple9_swap_log_stream(stream) : NULL;
+      bool ok = apple9_try_preamble_setup(nir, contract, resources, budget,
+                                          promote_constants, hoist_addresses,
+                                          cand, &bytes, &words, &setup_spilled,
+                                          &hoists, oom_reason);
+      if (stream) {
+         apple9_swap_log_stream(previous);
+         fclose(stream);
       }
+      if (ok) {
+         cand->address_hoists = hoists;
+         cand->setup_log = attempt_log;
+         cand->setup_log_size = attempt_log_size;
+         apple9_safe_reads_override = safe_reads_override;
+         return true;
+      }
+      free(attempt_log);
       if (oom_reason && *oom_reason)
          break;
-      if (setup_spilled && setup_retried)
-         *setup_retried = true;
-      if (attempt == 0 && setup_spilled && abort_on_setup_spill &&
-          hoist_addresses && address_hoists && *address_hoists > 0) {
-         if (aborted_on_setup_spill)
-            *aborted_on_setup_spill = true;
-         break;
-      }
+      if (setup_spilled)
+         cand->setup_retried = true;
       if (setup_spilled && apple9_safe_reads_enabled()) {
          if (agx_apple9_trace_enabled())
             fprintf(stderr, "APPLE9_PREAMBLE_RETRY setup spilled: safe reads dropped\n");
@@ -1224,21 +1195,56 @@ apple9_preamble_trial(nir_shader *nir, struct agx_shader_part *out,
       } else if (promote_constants) {
          promote_constants = false;
       } else {
-         budget = (uint64_t)MIN2(budget, words) *
-                  max_bytes / bytes;
-         /* Shared setup dependencies make code size nonlinear in result
-          * words. Reserve the last retry for a substantial reduction if
-          * the proportional estimate has not fitted the setup yet. */
+         budget = (uint64_t)MIN2(budget, words) * max_bytes / bytes;
          if (attempt == 2)
             budget = MIN2(budget, words / 2);
       }
    }
    apple9_safe_reads_override = safe_reads_override;
-   if (stream)
-      apple9_swap_log_stream(previous);
-   if (stream)
-      fclose(stream);
-   return ok;
+   return false;
+}
+
+static bool
+apple9_compile_preamble_main(struct apple9_preamble_candidate *cand,
+                             struct agx_shader_part *out,
+                             struct agx_apple9_compute_profile *profile,
+                             const struct apple9_stage_contract *contract,
+                             const struct apple9_buffer_map *resources,
+                             struct apple9_dag_cost *cost,
+                             const char **reason)
+{
+   struct agx_shader_part candidate = {0};
+   struct agx_apple9_compute_profile candidate_profile = {0};
+   const char *candidate_reason = NULL;
+   if (!apple9_compile_dag_body(cand->main_nir, &candidate,
+                                profile ? &candidate_profile : NULL,
+                                contract, resources, &cand->constants, false,
+                                cost, &candidate_reason)) {
+      if (reason && apple9_preamble_is_oom_reason(candidate_reason))
+         *reason = candidate_reason;
+      free(candidate.binary);
+      return false;
+   }
+   unsigned size = cand->setup.info.main_size;
+   uint8_t *binary = realloc(candidate.binary, candidate.info.binary_size + size);
+   if (!binary) {
+      free(candidate.binary);
+      if (reason)
+         *reason = "out of memory concatenating Apple9 preamble binary";
+      return false;
+   }
+   memcpy(binary + candidate.info.binary_size, cand->setup.binary, size);
+   candidate.info.apple9_preamble_offset = candidate.info.binary_size;
+   candidate.info.apple9_preamble_size = size;
+   candidate.info.binary_size += size;
+   candidate.binary = binary;
+   *out = candidate;
+   if (profile) {
+      candidate_profile.preamble_offset = out->info.apple9_preamble_offset;
+      candidate_profile.preamble_size = size;
+      *profile = candidate_profile;
+   }
+   return true;
 }
 
 static bool
@@ -1389,122 +1395,118 @@ apple9_compile_dag_tail(nir_shader *nir, struct agx_shader_part *out,
                                      NULL, false, NULL, reason);
    }
 
-   struct apple9_dag_cost address_cost = {0}, original_cost = {0};
-   char *address_log = NULL, *original_log = NULL;
-   size_t address_size = 0, original_size = 0;
-   unsigned address_hoists = 0;
    apple9_prepared_main = NULL;
    nir_shader *prepared = apple9_prepare_preamble_main(nir);
    apple9_prepared_main = prepared;
-   /* Moving uniform addresses competes with descriptor values and constants
-    * for preamble storage. Run the address-hoisted preamble first (the common
-    * non-spilling case finishes in a single compile). If hoisted setup spills
-    * on attempt 0, try the unhoisted preamble before compiling main with a
-    * degraded hoisted setup; only if unhoisted also spills/retries/fails do we
-    * run the full retried hoisted trial and pick the cheaper result. */
-   struct agx_shader_part original = {0};
-   struct agx_apple9_compute_profile original_profile = {0};
-   bool address_retried = false;
-   bool address_aborted_spill = false;
-   struct apple9_preamble_budget address_budget = {0};
+
+   /* Prepare preamble setup candidates without compiling the main shader yet.
+    * Score address-hoisted vs unhoisted candidates using pre-RA NIR liveness
+    * peak so total full main-shader backend compiles stay capped at <= 2
+    * (1 in the normal case). */
+   struct apple9_preamble_candidate hoisted = {0}, original = {0};
    const char *oom_reason = NULL;
-   bool ok = apple9_preamble_trial(nir, out, profile, contract, &resources,
-                                   true, true, &address_cost,
-                                   &address_log, &address_size,
-                                   &address_hoists, &address_budget,
-                                   &address_retried,
-                                   &address_aborted_spill, &oom_reason);
-   bool use_original = false;
-   /* Cold address/UBO hoists can evict up to a vec4 entry UBO when preamble
-    * extraction approaches the uniform budget (allow a 4-GPR cliff margin);
-    * otherwise restrict speculative unhoisted retries to a narrow 2-GPR cliff
-    * margin so compile time stays bounded across the 19..48 GPR shelves. */
-   const bool preamble_budget_saturated =
-      address_budget.budget > 0 &&
-      address_budget.extracted_words + 16u >= address_budget.budget;
-   const unsigned preamble_cliff_margin =
-      preamble_budget_saturated ? 4u : 2u;
-   if (!oom_reason && !ok && address_aborted_spill) {
-      /* Hoisted setup spilled before main was compiled; try unhoisted first. */
-      bool original_retried = false;
-      bool original_ok = apple9_preamble_trial(
-         nir, &original, profile ? &original_profile : NULL, contract,
-         &resources, false, false, &original_cost, &original_log,
-         &original_size, NULL, NULL, &original_retried, NULL, &oom_reason);
-      if (oom_reason) {
-         /* Propagate host OOM immediately without launching extra trials. */
-      } else if (original_ok && original_cost.spills == 0 && !original_retried) {
-         use_original = true;
-      } else {
-         /* Unhoisted also retried setup, spilled, or failed; run full retried
-          * hoisted trial and pick the cheaper result. */
-         free(address_log);
-         address_log = NULL;
-         address_size = 0;
-         address_hoists = 0;
-         ok = apple9_preamble_trial(nir, out, profile, contract, &resources,
-                                    true, false, &address_cost,
-                                    &address_log, &address_size,
-                                    &address_hoists, &address_budget,
-                                    &address_retried, NULL,
-                                    &oom_reason);
-         if (!oom_reason) {
-            use_original = original_ok &&
-                           (!ok ||
-                            apple9_dag_cost_less(&original_cost, &address_cost));
-         }
-      }
-   } else if (!oom_reason &&
-              (!ok || address_retried ||
-               (address_hoists &&
-                (address_cost.spills ||
-                 apple9_near_occupancy_cliff(address_cost.gprs,
-                                             preamble_cliff_margin))))) {
-      bool original_ok = apple9_preamble_trial(
-         nir, &original, profile ? &original_profile : NULL, contract,
-         &resources, false, false, &original_cost, &original_log,
-         &original_size, NULL, NULL, NULL, NULL, &oom_reason);
-      if (!oom_reason) {
-         use_original = original_ok &&
-                        (!ok ||
-                         apple9_dag_cost_less(&original_cost, &address_cost));
-      }
+   apple9_prepare_preamble_candidate(nir, contract, &resources, true,
+                                     &hoisted, &oom_reason);
+   const bool need_original =
+      !oom_reason &&
+      (!hoisted.valid ||
+       (hoisted.address_hoists > 0 &&
+        (hoisted.setup_retried ||
+         (hoisted.budget > 0 &&
+          hoisted.extracted_words + 16u >= hoisted.budget))));
+   if (need_original) {
+      apple9_prepare_preamble_candidate(nir, contract, &resources, false,
+                                        &original, &oom_reason);
    }
+
+   apple9_prepared_main = NULL;
+   ralloc_free(prepared);
+
    if (oom_reason) {
-      if (ok) {
-         free(out->binary);
-         *out = (struct agx_shader_part){0};
-      }
-      free(original.binary);
-      apple9_prepared_main = NULL;
-      ralloc_free(prepared);
-      free(address_log);
-      free(original_log);
+      apple9_preamble_candidate_fini(&hoisted);
+      apple9_preamble_candidate_fini(&original);
       if (reason)
          *reason = oom_reason;
       return false;
    }
-   if (use_original) {
-      if (ok)
-         free(out->binary);
-      *out = original;
-      if (profile)
-         *profile = original_profile;
-      ok = true;
-   } else {
-      free(original.binary);
-   }
-   apple9_prepared_main = NULL;
-   ralloc_free(prepared);
-   const char *log = use_original ? original_log : address_log;
-   size_t size = use_original ? original_size : address_size;
-   if (log && size)
-      fwrite(log, 1, size, apple9_log());
-   free(address_log);
-   free(original_log);
-   if (ok)
-      return true;
 
+   struct apple9_preamble_candidate *chosen = NULL, *alt = NULL;
+   unsigned chosen_peak = 0, alt_peak = 0;
+   if (hoisted.valid && original.valid) {
+      unsigned peak_h = apple9_nir_peak_pressure(hoisted.main_nir);
+      unsigned peak_o = apple9_nir_peak_pressure(original.main_nir);
+      bool prefer_original =
+         (peak_h > 88u && peak_o < peak_h) ||
+         (apple9_dag_occupancy(peak_o) > apple9_dag_occupancy(peak_h)) ||
+         (peak_o + 2u <= peak_h &&
+          apple9_dag_occupancy(peak_o + 2u) > apple9_dag_occupancy(peak_h + 2u)) ||
+         (hoisted.setup_retried && !original.setup_retried && peak_o <= peak_h);
+      if (prefer_original) {
+         chosen = &original;
+         chosen_peak = peak_o;
+         alt = &hoisted;
+         alt_peak = peak_h;
+      } else {
+         chosen = &hoisted;
+         chosen_peak = peak_h;
+         alt = &original;
+         alt_peak = peak_o;
+      }
+   } else if (hoisted.valid) {
+      chosen = &hoisted;
+   } else if (original.valid) {
+      chosen = &original;
+   }
+
+   if (chosen) {
+      struct apple9_dag_cost chosen_cost = {0};
+      bool ok = apple9_compile_preamble_main(chosen, out, profile, contract,
+                                             &resources, &chosen_cost,
+                                             &oom_reason);
+      if (oom_reason) {
+         if (ok) {
+            free(out->binary);
+            *out = (struct agx_shader_part){0};
+         }
+         apple9_preamble_candidate_fini(&hoisted);
+         apple9_preamble_candidate_fini(&original);
+         if (reason)
+            *reason = oom_reason;
+         return false;
+      }
+      /* Cap total full main-shader backend compiles at <= 2: only compile the
+       * alternate preamble if the chosen one unexpectedly spilled and the
+       * alternate had a lower pre-RA pressure peak. */
+      if (ok && chosen_cost.spills > 0 && alt && alt->valid &&
+          alt_peak < chosen_peak) {
+         struct agx_shader_part alt_out = {0};
+         struct agx_apple9_compute_profile alt_profile = {0};
+         struct apple9_dag_cost alt_cost = {0};
+         bool alt_ok = apple9_compile_preamble_main(
+            alt, &alt_out, profile ? &alt_profile : NULL, contract, &resources,
+            &alt_cost, &oom_reason);
+         if (!oom_reason && alt_ok &&
+             apple9_dag_cost_less(&alt_cost, &chosen_cost)) {
+            free(out->binary);
+            *out = alt_out;
+            if (profile)
+               *profile = alt_profile;
+            chosen = alt;
+         } else {
+            free(alt_out.binary);
+         }
+      }
+      if (ok) {
+         if (chosen->setup_log && chosen->setup_log_size)
+            fwrite(chosen->setup_log, 1, chosen->setup_log_size, apple9_log());
+         apple9_preamble_candidate_fini(&hoisted);
+         apple9_preamble_candidate_fini(&original);
+         return true;
+      }
+   }
+
+   apple9_preamble_candidate_fini(&hoisted);
+   apple9_preamble_candidate_fini(&original);
    return apple9_compile_dag_body(nir, out, profile, contract, &resources,
                                   NULL, false, NULL, reason);
 }

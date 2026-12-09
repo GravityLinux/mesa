@@ -3063,7 +3063,7 @@ agx_apple9_allocate_shared(struct agx_apple9_vir_program *program,
    unsigned long_deps = 0;
    agx_apple9_foreach_instr_global(program, _b, ins)
       long_deps += apple9_ra_dependency_delay(ins) > 2;
-   const bool first_latency = long_deps > 1;
+   const bool first_latency = long_deps > 0;
 
    struct apple9_ra_assign_options prep_opts = apple9_ra_assign_default_options();
    prep_opts.latency_schedule = first_latency;

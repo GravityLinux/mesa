@@ -262,8 +262,7 @@ static bool
 apple9_find_buffer_dag(nir_shader *nir, const struct apple9_buffer_map *map,
                        bool allow_abi_return, struct util_dynarray *loads,
                        struct util_dynarray *stores,
-                       struct util_dynarray *atomics,
-                       struct util_dynarray *temp_instrs, const char **reason)
+                       struct util_dynarray *atomics, const char **reason)
 {
 
    if ((map->count < 1 && nir->info.stage == MESA_SHADER_COMPUTE) ||
@@ -303,7 +302,6 @@ apple9_find_buffer_dag(nir_shader *nir, const struct apple9_buffer_map *map,
             *reason = "Apple9 global access requires a 64-bit address pair";
             return false;
          }
-         nir_instr *prev_before = nir_instr_prev(&intr->instr);
          nir_builder builder = nir_builder_at(nir_before_instr(&intr->instr));
          nir_def *offset = global ? nir_imm_int(&builder, 0) :
                            load || atomic ? intr->src[1].ssa : intr->src[2].ssa;
@@ -334,13 +332,6 @@ apple9_find_buffer_dag(nir_shader *nir, const struct apple9_buffer_map *map,
                            : apple9_memory_address(nir, intr, offset, bit_size / 8, components,
                                                    &index, &index_shift, &byte_offset)) {
             addr_ok = true;
-         }
-         if (temp_instrs) {
-            for (nir_instr *tmp = prev_before ? nir_instr_next(prev_before)
-                                              : nir_block_first_instr(block);
-                 tmp && tmp != &intr->instr; tmp = nir_instr_next(tmp)) {
-               util_dynarray_append(temp_instrs, tmp);
-            }
          }
          if (!addr_ok) {
             *reason =
@@ -551,79 +542,6 @@ agx_apple9_dump_info(const struct agx_shader_info *info)
 }
 
 
-struct apple9_stall_metrics {
-   unsigned tex_d12;
-   unsigned dev_d12;
-   unsigned total_d12;
-   unsigned standalone_waits;
-};
-
-struct apple9_hoist_block_metrics {
-   unsigned unhoisted_peak_live;
-   unsigned hoisted_peak_live;
-   unsigned active_peak_delta;
-   unsigned max_point_delta;
-};
-
-static void
-apple9_measure_stalls(const struct agx_apple9_vir_program *program,
-                      struct apple9_stall_metrics *stalls)
-{
-   *stalls = (struct apple9_stall_metrics){0};
-   agx_apple9_foreach_block(program, block) {
-      unsigned prod_idx[7];
-      enum agx_apple9_vir_opcode prod_op[7];
-      for (unsigned s = 0; s < ARRAY_SIZE(prod_idx); ++s) {
-         prod_idx[s] = UINT_MAX;
-         prod_op[s] = AGX_APPLE9_VIR_IMM;
-      }
-      unsigned idx = 0;
-      agx_apple9_foreach_instr_in_block(block, ins) {
-         unsigned wait_mask = ins->wait_mask;
-         if (ins->op == AGX_APPLE9_VIR_WAIT) {
-            ++stalls->standalone_waits;
-            wait_mask |= ins->immediate;
-         }
-         if (wait_mask) {
-            for (unsigned s = 1; s <= 6; ++s) {
-               if (!(wait_mask & BITFIELD_BIT(s - 1)) ||
-                   prod_idx[s] == UINT_MAX)
-                  continue;
-               if (idx - prod_idx[s] <= 2u) {
-                  ++stalls->total_d12;
-                  if (prod_op[s] == AGX_APPLE9_VIR_TEXTURE_SAMPLE)
-                     ++stalls->tex_d12;
-                  else if (prod_op[s] == AGX_APPLE9_VIR_DEVICE_LOAD)
-                     ++stalls->dev_d12;
-               }
-            }
-         }
-         if (ins->producer_scoreboard_slot >= 1 &&
-             ins->producer_scoreboard_slot <= 6) {
-            prod_idx[ins->producer_scoreboard_slot] = idx;
-            prod_op[ins->producer_scoreboard_slot] = ins->op;
-         }
-         ++idx;
-      }
-   }
-}
-
-static void
-apple9_cleanup_temp_instrs(nir_shader *nir, struct util_dynarray *temp_instrs)
-{
-   unsigned count = util_dynarray_num_elements(temp_instrs, nir_instr *);
-   if (count) {
-      nir_instr **instrs = temp_instrs->data;
-      for (unsigned i = count; i-- > 0;) {
-         nir_instr_remove(instrs[i]);
-         nir_instr_free(instrs[i]);
-      }
-      nir_progress(true, nir_shader_get_entrypoint(nir),
-                   nir_metadata_control_flow);
-   }
-   util_dynarray_fini(temp_instrs);
-}
-
 static void
 apple9_prepare_dag_nir(nir_shader *nir)
 {
@@ -663,21 +581,16 @@ apple9_prepare_dag_nir(nir_shader *nir)
    agx_nir_hoist_apple9_derivative_sources(nir);
 }
 
-static bool
-apple9_compile_dag_once(nir_shader *nir, struct agx_shader_part *out,
+bool
+apple9_compile_dag_body(nir_shader *nir, struct agx_shader_part *out,
                         struct agx_apple9_compute_profile *profile,
                         const struct apple9_stage_contract *contract,
                         const struct apple9_buffer_map *resources,
                         const struct agx_apple9_uniform_constants *constants,
-                        bool preamble, bool hoist,
-                        struct apple9_dag_cost *cost,
-                        struct apple9_stall_metrics *stalls,
-                        const struct apple9_hoist_undo *hoist_undo,
-                        struct apple9_hoist_block_metrics *hmetrics,
+                        bool preamble, struct apple9_dag_cost *cost,
                         const char **reason)
 {
-   if (hoist)
-      agx_nir_hoist_apple9_samples(nir);
+   apple9_prepare_dag_nir(nir);
    if (!agx_nir_lower_apple9_object_calls(nir, reason))
       return false;
    if (agx_apple9_debug_enabled(AGX_A9_DBG_FINAL_NIR))
@@ -686,13 +599,11 @@ apple9_compile_dag_once(nir_shader *nir, struct agx_shader_part *out,
    struct util_dynarray loads = UTIL_DYNARRAY_INIT;
    struct util_dynarray stores = UTIL_DYNARRAY_INIT;
    struct util_dynarray atomics = UTIL_DYNARRAY_INIT;
-   struct util_dynarray temp_instrs = UTIL_DYNARRAY_INIT;
    struct apple9_buffer_map resource_map = *resources;
 
    if (!apple9_find_buffer_dag(nir, &resource_map,
                                !preamble && contract && contract->force_abi_return,
-                               &loads, &stores, &atomics, &temp_instrs, reason)) {
-      apple9_cleanup_temp_instrs(nir, &temp_instrs);
+                               &loads, &stores, &atomics, reason)) {
       util_dynarray_fini(&loads);
       util_dynarray_fini(&stores);
       util_dynarray_fini(&atomics);
@@ -711,7 +622,6 @@ apple9_compile_dag_once(nir_shader *nir, struct agx_shader_part *out,
             nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
             if (!nir_src_is_const(intr->src[0]) || nir_src_as_uint(intr->src[0]) >= 32) {
                *reason = "Apple9 block export requires a constant image binding";
-               apple9_cleanup_temp_instrs(nir, &temp_instrs);
                util_dynarray_fini(&loads);
                util_dynarray_fini(&stores);
                util_dynarray_fini(&atomics);
@@ -1370,75 +1280,29 @@ apple9_compile_dag_once(nir_shader *nir, struct agx_shader_part *out,
       util_dynarray_fini(&emitter.bytes);
       goto fail;
    }
-   if (stalls)
-      apple9_measure_stalls(&lower.program, stalls);
-   const bool collect_hmetrics =
-      hmetrics && hoist_undo && hoist_undo->mem_ctx && !hoist_undo->oom;
-   unsigned prev_tier_max = 0;
-   unsigned ucount = 0;
-   const struct apple9_hoist_undo_block *ublocks = NULL;
-   if (collect_hmetrics) {
-      *hmetrics = (struct apple9_hoist_block_metrics){0};
-      const unsigned gprs = MAX2(lower.program.peak_live_gprs,
-                                 lower.program.max_phys_gpr + 1u);
-      prev_tier_max = apple9_prev_occupancy_tier_gprs(gprs);
-      ucount = util_dynarray_num_elements(&hoist_undo->blocks,
-                                          struct apple9_hoist_undo_block);
-      ublocks = hoist_undo->blocks.data;
-      for (unsigned i = 0; i < ucount; ++i) {
-         hmetrics->max_point_delta =
-            MAX2(hmetrics->max_point_delta, ublocks[i].point_delta);
-      }
-   }
-   if (cost || collect_hmetrics) {
-      if (cost) {
-         *cost = (struct apple9_dag_cost){
-            .gprs = MAX2(lower.program.peak_live_gprs,
-                         lower.program.max_phys_gpr + 1u),
-         };
-      }
+   if (cost) {
+      *cost = (struct apple9_dag_cost){
+         .gprs = MAX2(lower.program.peak_live_gprs,
+                      lower.program.max_phys_gpr + 1u),
+      };
       agx_apple9_foreach_block(&lower.program, block) {
-         if (cost) {
-            unsigned depth = 0;
-            for (nir_cf_node *node = block->nir
-                                        ? block->nir->cf_node.parent : NULL;
-                 node; node = node->parent)
-               depth += node->type == nir_cf_node_loop;
-            /* A loop-depth heuristic, not measured invocation counts. */
-            const unsigned insn_weight = 1u << (2 * MIN2(depth, 4));
-            const uint64_t spill_weight = UINT64_C(1) << (3 * MIN2(depth, 6));
-            agx_apple9_foreach_instr_in_block(block, ins) {
-               if (cost->instructions <= UINT_MAX - insn_weight)
-                  cost->instructions += insn_weight;
-               else
-                  cost->instructions = UINT_MAX;
-               if (ins->op == AGX_APPLE9_VIR_SPILL_STORE ||
-                   ins->op == AGX_APPLE9_VIR_SPILL_LOAD) {
-                  cost->weighted_spills += spill_weight;
-                  ++cost->spills;
-               }
-            }
-         }
-         if (collect_hmetrics && block->cfg_active) {
-            const struct apple9_hoist_undo_block *found = NULL;
-            if (block->nir) {
-               for (unsigned i = 0; i < ucount; ++i) {
-                  if (ublocks[i].block == block->nir) {
-                     found = &ublocks[i];
-                     break;
-                  }
-               }
-            }
-            if (found) {
-               hmetrics->hoisted_peak_live =
-                  MAX2(hmetrics->hoisted_peak_live, block->peak_live_gprs);
-               if (block->peak_live_gprs > prev_tier_max) {
-                  hmetrics->active_peak_delta =
-                     MAX2(hmetrics->active_peak_delta, found->peak_delta);
-               }
-            } else {
-               hmetrics->unhoisted_peak_live =
-                  MAX2(hmetrics->unhoisted_peak_live, block->peak_live_gprs);
+         unsigned depth = 0;
+         for (nir_cf_node *node = block->nir
+                                     ? block->nir->cf_node.parent : NULL;
+              node; node = node->parent)
+            depth += node->type == nir_cf_node_loop;
+         /* A loop-depth heuristic, not measured invocation counts. */
+         const unsigned insn_weight = 1u << (2 * MIN2(depth, 4));
+         const uint64_t spill_weight = UINT64_C(1) << (3 * MIN2(depth, 6));
+         agx_apple9_foreach_instr_in_block(block, ins) {
+            if (cost->instructions <= UINT_MAX - insn_weight)
+               cost->instructions += insn_weight;
+            else
+               cost->instructions = UINT_MAX;
+            if (ins->op == AGX_APPLE9_VIR_SPILL_STORE ||
+                ins->op == AGX_APPLE9_VIR_SPILL_LOAD) {
+               cost->weighted_spills += spill_weight;
+               ++cost->spills;
             }
          }
       }
@@ -1576,7 +1440,6 @@ apple9_compile_dag_once(nir_shader *nir, struct agx_shader_part *out,
          profile->local_size[d] = nir->info.workgroup_size[d];
    }
 
-   apple9_cleanup_temp_instrs(nir, &temp_instrs);
    free(lower.load_by_def);
    free(lower.block_load_count);
    free(lower.nir_blocks);
@@ -1593,7 +1456,6 @@ fail:
    if (lower.program.oom && reason &&
        (!*reason || !strstr(*reason, "out of memory")))
       *reason = "out of memory building Apple9 VIR";
-   apple9_cleanup_temp_instrs(nir, &temp_instrs);
    free(lower.load_by_def);
    free(lower.block_load_count);
    free(lower.nir_blocks);
@@ -1605,182 +1467,6 @@ fail:
    util_dynarray_fini(&stores);
    util_dynarray_fini(&atomics);
    return false;
-}
-
-
-static bool
-apple9_compile_is_oom_reason(const char *reason)
-{
-   return reason && (strstr(reason, "out of memory") != NULL ||
-                     strstr(reason, "OOM") != NULL);
-}
-
-static bool
-apple9_should_retry_unhoisted(bool ok, const struct apple9_dag_cost *cost,
-                              unsigned hoist_delta,
-                              const struct apple9_hoist_block_metrics *hm,
-                              bool have_metrics)
-{
-   if (!ok || cost->spills > 0)
-      return true;
-   const unsigned gprs = cost->gprs;
-   if (!have_metrics) {
-      return hoist_delta > 0 &&
-             apple9_near_occupancy_cliff(gprs, MIN2(hoist_delta + 2u, 8u));
-   }
-   const unsigned prev_tier = apple9_prev_occupancy_tier_gprs(gprs);
-   if (prev_tier == 0 || hm->unhoisted_peak_live > prev_tier)
-      return false;
-   if (hm->active_peak_delta > 0 &&
-       apple9_near_occupancy_cliff(gprs,
-                                   MIN2(hm->active_peak_delta + 2u, 8u)))
-      return true;
-   /* Pre-RA live demand still fits on prev_tier, but hoisting added >= 4 GPRs
-    * of mid-block overlap and post-coloring vector fragmentation overshot
-    * pre-RA live by >= 4 GPRs across the cliff. */
-   const unsigned pre_ra_peak =
-      MAX2(hm->unhoisted_peak_live, hm->hoisted_peak_live);
-   return pre_ra_peak <= prev_tier &&
-          gprs >= pre_ra_peak + 4u &&
-          hm->max_point_delta >= 4u &&
-          apple9_near_occupancy_cliff(gprs, MIN2(hm->max_point_delta, 8u));
-}
-
-bool
-apple9_compile_dag_body(nir_shader *nir, struct agx_shader_part *out,
-                        struct agx_apple9_compute_profile *profile,
-                        const struct apple9_stage_contract *contract,
-                        const struct apple9_buffer_map *resources,
-                        const struct agx_apple9_uniform_constants *constants,
-                        bool preamble, struct apple9_dag_cost *cost,
-                        const char **reason)
-{
-   apple9_prepare_dag_nir(nir);
-   if (preamble) {
-      return apple9_compile_dag_once(nir, out, profile, contract, resources,
-                                     constants, true, true,
-                                     cost, NULL, NULL, NULL, reason);
-   }
-
-   struct apple9_hoist_undo undo = {0};
-   unsigned hoist_delta = 0;
-   bool did_hoist =
-      apple9_nir_hoist_samples_with_undo(nir, &undo, &hoist_delta);
-   if (!did_hoist || undo.oom) {
-      apple9_hoist_undo_fini(&undo);
-      return apple9_compile_dag_once(nir, out, profile, contract, resources,
-                                     constants, false, false,
-                                     cost, NULL, NULL, NULL, reason);
-   }
-
-   /* Task object-call lowering mutates NIR; clone only for task shaders. */
-   nir_shader *hoisted_nir = nir;
-   nir_shader *task_clone = NULL;
-   if (nir->info.stage == MESA_SHADER_TASK) {
-      task_clone = nir_shader_clone(NULL, nir);
-      if (!task_clone) {
-         apple9_hoist_undo_fini(&undo);
-         return apple9_compile_dag_once(nir, out, profile, contract, resources,
-                                        constants, false, false,
-                                        cost, NULL, NULL, NULL, reason);
-      }
-      apple9_hoist_undo_restore(nir, &undo);
-      apple9_hoist_undo_fini(&undo);
-      hoisted_nir = task_clone;
-   }
-
-   const bool capture_log =
-      (agx_apple9_debug_flags() &
-       (AGX_A9_DBG_ASM | AGX_A9_DBG_BINARY | AGX_A9_DBG_STATS |
-        AGX_A9_DBG_TRACE | AGX_A9_DBG_FINAL_NIR)) != 0;
-   char *hoist_log = NULL, *alt_log = NULL;
-   size_t hoist_log_size = 0, alt_log_size = 0;
-
-   struct apple9_dag_cost hoisted_cost = {0};
-   struct apple9_stall_metrics hoisted_stalls = {0};
-   struct apple9_hoist_block_metrics hmetrics = {0};
-   FILE *stream = capture_log ? open_memstream(&hoist_log, &hoist_log_size) : NULL;
-   FILE *previous = stream ? apple9_swap_log_stream(stream) : NULL;
-   bool ok = apple9_compile_dag_once(hoisted_nir, out, profile, contract, resources,
-                                     constants, false, false,
-                                     &hoisted_cost, &hoisted_stalls,
-                                     task_clone ? NULL : &undo,
-                                     task_clone ? NULL : &hmetrics, reason);
-   if (stream) {
-      apple9_swap_log_stream(previous);
-      fclose(stream);
-   }
-
-   bool use_alt = false;
-   struct agx_shader_part alt_out = {0};
-   struct agx_apple9_compute_profile alt_profile = {0};
-   struct apple9_dag_cost alt_cost = {0};
-   struct apple9_stall_metrics alt_stalls = {0};
-   const char *alt_reason = NULL;
-   const bool oom = !ok && reason && apple9_compile_is_oom_reason(*reason);
-   if (!oom &&
-       apple9_should_retry_unhoisted(ok, &hoisted_cost, hoist_delta,
-                                     &hmetrics, !task_clone)) {
-      if (!task_clone)
-         apple9_hoist_undo_restore(nir, &undo);
-      FILE *alt_stream =
-         capture_log ? open_memstream(&alt_log, &alt_log_size) : NULL;
-      FILE *alt_prev = alt_stream ? apple9_swap_log_stream(alt_stream) : NULL;
-      bool alt_ok = apple9_compile_dag_once(
-         nir, &alt_out, profile ? &alt_profile : NULL, contract,
-         resources, constants, false, false, &alt_cost, &alt_stalls,
-         NULL, NULL, &alt_reason);
-      if (alt_stream) {
-         apple9_swap_log_stream(alt_prev);
-         fclose(alt_stream);
-      }
-      if (alt_ok) {
-         const bool alt_improves_occ =
-            alt_cost.spills == 0 && hoisted_cost.spills == 0 &&
-            apple9_dag_occupancy(alt_cost.gprs) >
-               apple9_dag_occupancy(hoisted_cost.gprs);
-         use_alt =
-            !ok ||
-            alt_cost.weighted_spills < hoisted_cost.weighted_spills ||
-            (alt_cost.weighted_spills == hoisted_cost.weighted_spills &&
-             alt_cost.spills < hoisted_cost.spills) ||
-            (alt_improves_occ &&
-             alt_stalls.tex_d12 <= hoisted_stalls.tex_d12 &&
-             alt_stalls.dev_d12 <= hoisted_stalls.dev_d12 &&
-             alt_stalls.total_d12 <= hoisted_stalls.total_d12 &&
-             alt_stalls.standalone_waits <= hoisted_stalls.standalone_waits &&
-             apple9_dag_cost_less(&alt_cost, &hoisted_cost));
-      } else if (!ok && reason && apple9_compile_is_oom_reason(alt_reason)) {
-         *reason = alt_reason;
-      }
-   }
-   apple9_hoist_undo_fini(&undo);
-   ralloc_free(task_clone);
-
-   if (use_alt) {
-      if (ok)
-         free(out->binary);
-      *out = alt_out;
-      if (profile)
-         *profile = alt_profile;
-      if (cost)
-         *cost = alt_cost;
-      if (reason)
-         *reason = NULL;
-      ok = true;
-   } else {
-      free(alt_out.binary);
-      if (ok && cost)
-         *cost = hoisted_cost;
-   }
-
-   const char *log = use_alt ? alt_log : hoist_log;
-   size_t log_size = use_alt ? alt_log_size : hoist_log_size;
-   if (log && log_size)
-      fwrite(log, 1, log_size, apple9_log());
-   free(hoist_log);
-   free(alt_log);
-   return ok;
 }
 
 
