@@ -1395,45 +1395,149 @@ a9_splice_loop_header_phi(struct a9_ra_ctx *rctx,
       if (sp->orig_v == orig_v)
          return true;
    }
+
+   /* If an enclosing loop header was already spliced before this inner loop
+    * header, `orig_v` entering `header` has been renamed to `entry_v` across
+    * this loop body and carries `rctx->phys[entry_v]`. */
+   uint32_t entry_v = orig_v;
+   for (unsigned p = 0; p < header->num_cfg_preds; ++p) {
+      unsigned pi = header->cfg_preds[p]->cfg_index;
+      if (pi < h_idx && rctx->block_visited[pi]) {
+         entry_v = a9_lookup_block_out(rctx, pi, orig_v);
+         break;
+      }
+   }
+
+   /* If every predecessor of `header` is already visited and delivers the same
+    * SSA value `entry_v`, no loop-header PHI is needed. */
+   bool need_phi = false;
+   for (unsigned p = 0; p < header->num_cfg_preds; ++p) {
+      unsigned pi = header->cfg_preds[p]->cfg_index;
+      if (!rctx->block_visited[pi] ||
+          a9_lookup_block_out(rctx, pi, orig_v) != entry_v) {
+         need_phi = true;
+         break;
+      }
+   }
+   if (!need_phi)
+      return true;
+
    struct agx_apple9_vir_instr *phi =
-      a9_emit_synth_phi(rctx, header, orig_v, rctx->phys[orig_v], false);
+      a9_emit_synth_phi(rctx, header, orig_v, rctx->phys[entry_v], false);
    if (!phi)
       return false;
    uint32_t phi_v = phi->dst.value;
 
-   unsigned loop_end = h_idx;
-   for (unsigned p = 0; p < header->num_cfg_preds; ++p)
-      loop_end = MAX2(loop_end, header->cfg_preds[p]->cfg_index);
+   /* Compute exact dominance set of `header`: every active block unreachable
+    * from CFG entry when `header` is removed is dominated by `header`. Using
+    * exact dominance (instead of cfg_index <= loop_end) also covers loop-exit
+    * blocks dominated by `header` that RPO visited before the backedge. */
+   unsigned nb = rctx->num_cfg_blocks;
+   BITSET_WORD *reach = BITSET_RZALLOC(rctx->memctx, MAX2(nb, 1u));
+   unsigned *stack = ralloc_array(rctx->memctx, unsigned, MAX2(nb, 1u));
+   if (!reach || !stack) {
+      rctx->error = "out of memory computing loop-header dominance";
+      return false;
+   }
+   if (h_idx != 0 && nb > 0) {
+      unsigned sp_top = 0;
+      BITSET_SET(reach, 0);
+      stack[sp_top++] = 0;
+      while (sp_top > 0) {
+         struct agx_apple9_block *cur = rctx->cfg_blocks[stack[--sp_top]];
+         for (unsigned s = 0; s < 2; ++s) {
+            struct agx_apple9_block *succ = cur->cfg_succs[s];
+            if (!succ || !succ->cfg_active)
+               continue;
+            unsigned si = succ->cfg_index;
+            if (si == h_idx || BITSET_TEST(reach, si))
+               continue;
+            BITSET_SET(reach, si);
+            stack[sp_top++] = si;
+         }
+      }
+   }
 
-   for (unsigned b = h_idx; b <= loop_end; ++b) {
+   /* Track any already-visited outer loop headers reached by backedges from
+    * visited blocks dominated by `header` whose `block_splits_out` just changed. */
+   struct util_dynarray outer_splices;
+   util_dynarray_init(&outer_splices, rctx->memctx);
+
+   for (unsigned b = 0; b < nb; ++b) {
       if (!rctx->block_visited[b])
          continue;
+      bool dom_blk = !BITSET_TEST(reach, b);
       struct agx_apple9_block *blk = rctx->cfg_blocks[b];
       for (struct agx_apple9_vir_instr *I = agx_apple9_block_first_instr(blk);
            I; I = agx_apple9_instr_next(I)) {
-         if (I == phi)
-            continue;
-         unsigned ns = agx_apple9_vir_nr_srcs(I);
-         for (unsigned s = 0; s < ns; ++s) {
-            if (I->op == AGX_APPLE9_VIR_PHI &&
-                (blk->cfg_preds[s]->cfg_index < h_idx ||
-                 blk->cfg_preds[s]->cfg_index > loop_end))
+         if (I->op == AGX_APPLE9_VIR_PHI) {
+            unsigned ns = agx_apple9_vir_nr_srcs(I);
+            for (unsigned s = 0; s < ns; ++s) {
+               if (BITSET_TEST(reach, blk->cfg_preds[s]->cfg_index))
+                  continue;
+               struct a9_src *sp = a9_src_ptr(I, s);
+               if (a9_src_is_ssa(*sp) && sp->value == entry_v)
+                  sp->value = phi_v;
+            }
+         } else if (dom_blk) {
+            unsigned ns = agx_apple9_vir_nr_srcs(I);
+            for (unsigned s = 0; s < ns; ++s) {
+               struct a9_src *sp = a9_src_ptr(I, s);
+               if (a9_src_is_ssa(*sp) && sp->value == entry_v)
+                  sp->value = phi_v;
+            }
+         }
+      }
+      if (dom_blk &&
+          u_sparse_bitset_test(&rctx->liveness->live_out[b], orig_v) &&
+          a9_lookup_block_out(rctx, b, orig_v) == entry_v) {
+         bool updated = false;
+         util_dynarray_foreach(&rctx->block_splits_out[b], struct a9_split_entry, se) {
+            if (se->orig_v == orig_v) {
+               se->cur_v = phi_v;
+               updated = true;
+               break;
+            }
+         }
+         if (!updated) {
+            struct a9_split_entry *se = util_dynarray_grow(
+               &rctx->block_splits_out[b], struct a9_split_entry, 1);
+            if (unlikely(!se)) {
+               rctx->error = "out of memory recording loop exit split";
+               return false;
+            }
+            *se = (struct a9_split_entry){orig_v, phi_v};
+         }
+         for (unsigned s = 0; s < 2; ++s) {
+            struct agx_apple9_block *succ = blk->cfg_succs[s];
+            if (!succ || !succ->cfg_active)
                continue;
-            struct a9_src *sp = a9_src_ptr(I, s);
-            if (a9_src_is_ssa(*sp) && sp->value == orig_v)
-               sp->value = phi_v;
+            unsigned si = succ->cfg_index;
+            if (!rctx->block_visited[si] || !BITSET_TEST(reach, si))
+               continue;
+            if (!u_sparse_bitset_test(&rctx->liveness->live_in[si], orig_v))
+               continue;
+            bool is_phi_dest = false;
+            agx_apple9_foreach_phi(succ, ophi)
+               is_phi_dest |= (a9_dst_valid(ophi->dst) && ophi->dst.value == orig_v);
+            if (!is_phi_dest) {
+               struct agx_apple9_block **slot =
+                  util_dynarray_grow(&outer_splices, struct agx_apple9_block *, 1);
+               if (unlikely(!slot)) {
+                  rctx->error = "out of memory queuing outer loop header splice";
+                  return false;
+               }
+               *slot = succ;
+            }
          }
       }
-      if (u_sparse_bitset_test(&rctx->liveness->live_out[b], orig_v) &&
-          a9_lookup_block_out(rctx, b, orig_v) == orig_v) {
-         struct a9_split_entry *se = util_dynarray_grow(
-            &rctx->block_splits_out[b], struct a9_split_entry, 1);
-         if (unlikely(!se)) {
-            rctx->error = "out of memory recording loop exit split";
-            return false;
-         }
-         *se = (struct a9_split_entry){orig_v, phi_v};
-      }
+   }
+   ralloc_free(reach);
+   ralloc_free(stack);
+
+   util_dynarray_foreach(&outer_splices, struct agx_apple9_block *, sp) {
+      if (!a9_splice_loop_header_phi(rctx, *sp, orig_v))
+         return false;
    }
    return true;
 }
@@ -1664,6 +1768,16 @@ a9_block_init_live_in(struct a9_ra_ctx *rctx, struct agx_apple9_block *block)
       }
    }
 
+   struct pending_synth_phi {
+      uint32_t orig_v;
+      uint32_t first_v;
+   };
+   struct util_dynarray pending_phis;
+   util_dynarray_init(&pending_phis, rctx->memctx);
+
+   /* Pass 1: place all live-ins that keep an existing SSA/GPR so `used_gprs`
+    * reflects every fixed live-in register before choosing registers for any
+    * synthetic join PHIs. */
    U_SPARSE_BITSET_FOREACH_SET(&rctx->liveness->live_in[block->cfg_index], v) {
       if (v >= rctx->orig_vcount || !BITSET_TEST(rctx->visited, v) ||
           apple9_ra_value_is_mem(rctx->spill, v))
@@ -1690,17 +1804,35 @@ a9_block_init_live_in(struct a9_ra_ctx *rctx, struct agx_apple9_block *block)
                use_v = first_v;
             } else if (first_v != UINT32_MAX &&
                        (first_v != v || !block->loop_header)) {
-               struct agx_apple9_vir_instr *phi =
-                  a9_emit_synth_phi(rctx, block, v, rctx->phys[first_v], true);
-               if (!phi)
+               struct pending_synth_phi *pp = util_dynarray_grow(
+                  &pending_phis, struct pending_synth_phi, 1);
+               if (unlikely(!pp)) {
+                  rctx->error = "out of memory queuing synthetic join phi";
                   return false;
-               use_v = phi->dst.value;
+               }
+               *pp = (struct pending_synth_phi){v, first_v};
+               continue;
             }
          }
          if (use_v != v && unlikely(!a9_set_cur_ssa(rctx, v, use_v)))
             return false;
       }
 
+      unsigned r = rctx->phys[use_v];
+      assert(r < AGX_APPLE9_GPR_COUNT);
+      gpr_set(rctx->used_gprs, r);
+      rctx->reg_to_ssa[r] = use_v;
+   }
+
+   /* Pass 2: emit synthetic join PHIs with full knowledge of fixed live-ins. */
+   util_dynarray_foreach(&pending_phis, struct pending_synth_phi, pp) {
+      struct agx_apple9_vir_instr *phi =
+         a9_emit_synth_phi(rctx, block, pp->orig_v, rctx->phys[pp->first_v], true);
+      if (!phi)
+         return false;
+      uint32_t use_v = phi->dst.value;
+      if (use_v != pp->orig_v && unlikely(!a9_set_cur_ssa(rctx, pp->orig_v, use_v)))
+         return false;
       unsigned r = rctx->phys[use_v];
       assert(r < AGX_APPLE9_GPR_COUNT);
       gpr_set(rctx->used_gprs, r);
