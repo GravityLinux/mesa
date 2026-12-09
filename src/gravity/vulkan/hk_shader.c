@@ -313,7 +313,19 @@ hk_preprocess_nir_early(struct vk_physical_device *vk_pdev, nir_shader *nir)
     * nir_lower_io_vars_to_temporaries */
    UNUSED bool progress = false;
    NIR_PASS(_, nir, nir_lower_global_vars_to_local);
-   NIR_PASS(_, nir, hk_nir_lower_cooperative_matrix);
+   bool lowered_cmat = false;
+   NIR_PASS(lowered_cmat, nir, hk_nir_lower_cooperative_matrix);
+   if (lowered_cmat || nir->info.cs.has_cooperative_matrix) {
+      NIR_PASS(_, nir, nir_opt_dce);
+      NIR_PASS(_, nir, nir_lower_returns);
+      NIR_PASS(_, nir, nir_inline_functions);
+      nir_remove_non_entrypoints(nir);
+      NIR_PASS(_, nir, nir_lower_global_vars_to_local);
+      NIR_PASS(_, nir, nir_opt_copy_prop_vars);
+      NIR_PASS(_, nir, nir_opt_copy_prop);
+      NIR_PASS(_, nir, nir_opt_deref);
+      NIR_PASS(_, nir, nir_opt_dce);
+   }
 
    do {
       progress = false;
