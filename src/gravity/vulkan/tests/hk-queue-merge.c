@@ -3051,6 +3051,112 @@ test_fs_descriptor_image_token_tracking(void)
    }
 }
 
+/* Perf #12: Stage-masked graphics disk-cache keys must prevent vertex-input
+ * state from polluting FS/GS keys and FS/RT/MSAA/feedback state from polluting
+ * VS/GS/TES keys while keeping stage-relevant fields intact. */
+static void
+test_stage_masked_graphics_cache_key(void)
+{
+   struct vk_vertex_input_state vi_a = {
+      .bindings_valid = BITFIELD_BIT(0),
+      .attributes_valid = BITFIELD_BIT(0),
+      .attributes = {
+         [0] = {.binding = 0, .format = VK_FORMAT_R32G32B32_SFLOAT, .offset = 0},
+      },
+   };
+   struct vk_vertex_input_state vi_b = vi_a;
+   vi_b.attributes[0].format = VK_FORMAT_R32G32B32A32_SFLOAT;
+   vi_b.attributes[0].offset = 16;
+
+   struct vk_render_pass_state rp_a = {
+      .attachments = MESA_VK_RP_ATTACHMENT_COLOR_BIT(0),
+      .color_attachment_count = 1,
+      .color_attachment_formats = {VK_FORMAT_R8G8B8A8_UNORM},
+   };
+   struct vk_render_pass_state rp_b = {
+      .attachments = MESA_VK_RP_ATTACHMENT_COLOR_BIT(0) |
+                     MESA_VK_RP_ATTACHMENT_COLOR_BIT(1),
+      .color_attachment_count = 2,
+      .color_attachment_formats = {VK_FORMAT_R8G8B8A8_UNORM,
+                                   VK_FORMAT_R16G16B16A16_SFLOAT},
+   };
+   struct vk_multisample_state ms_a = {.rasterization_samples = 1,
+                                       .sample_shading_enable = false};
+   struct vk_multisample_state ms_b = {.rasterization_samples = 4,
+                                       .sample_shading_enable = true};
+   struct vk_viewport_state vp_a = {.depth_clip_negative_one_to_one = false};
+   struct vk_viewport_state vp_b = {.depth_clip_negative_one_to_one = true};
+   struct vk_tessellation_state ts_a = {.patch_control_points = 3};
+   struct vk_tessellation_state ts_b = {.patch_control_points = 4};
+
+   struct vk_graphics_pipeline_state st_a = {
+      .vi = &vi_a,
+      .rp = &rp_a,
+      .ms = &ms_a,
+      .vp = &vp_a,
+      .ts = &ts_a,
+      .pipeline_flags = 0,
+   };
+   struct vk_graphics_pipeline_state st_b = {
+      .vi = &vi_b,
+      .rp = &rp_a,
+      .ms = &ms_a,
+      .vp = &vp_b,
+      .ts = &ts_b,
+      .pipeline_flags = 0,
+   };
+   struct vk_graphics_pipeline_state st_c = {
+      .vi = &vi_a,
+      .rp = &rp_b,
+      .ms = &ms_b,
+      .vp = &vp_a,
+      .ts = &ts_b,
+      .pipeline_flags =
+         VK_PIPELINE_CREATE_2_COLOR_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT,
+   };
+
+   struct hk_apple9_graphics_key ka, kb, kc;
+
+   /* FS-only: VI, clip-Z, and patch_control_points differences MUST match;
+    * RP/MSAA/feedback differences MUST differ. */
+   hk_apple9_graphics_key(&ka, &st_a);
+   hk_apple9_normalize_epilog_key(&ka);
+   hk_apple9_mask_graphics_key_for_stages(&ka, VK_SHADER_STAGE_FRAGMENT_BIT);
+   hk_apple9_graphics_key(&kb, &st_b);
+   hk_apple9_normalize_epilog_key(&kb);
+   hk_apple9_mask_graphics_key_for_stages(&kb, VK_SHADER_STAGE_FRAGMENT_BIT);
+   hk_apple9_graphics_key(&kc, &st_c);
+   hk_apple9_normalize_epilog_key(&kc);
+   hk_apple9_mask_graphics_key_for_stages(&kc, VK_SHADER_STAGE_FRAGMENT_BIT);
+   CHECK(memcmp(&ka, &kb, sizeof(ka)) == 0);
+   CHECK(memcmp(&ka, &kc, sizeof(ka)) != 0);
+
+   /* VS-only: RP/MSAA/feedback/patch_control_points differences MUST match;
+    * VI/clip-Z differences MUST differ. */
+   hk_apple9_graphics_key(&ka, &st_a);
+   hk_apple9_normalize_epilog_key(&ka);
+   hk_apple9_mask_graphics_key_for_stages(&ka, VK_SHADER_STAGE_VERTEX_BIT);
+   hk_apple9_graphics_key(&kb, &st_b);
+   hk_apple9_normalize_epilog_key(&kb);
+   hk_apple9_mask_graphics_key_for_stages(&kb, VK_SHADER_STAGE_VERTEX_BIT);
+   hk_apple9_graphics_key(&kc, &st_c);
+   hk_apple9_normalize_epilog_key(&kc);
+   hk_apple9_mask_graphics_key_for_stages(&kc, VK_SHADER_STAGE_VERTEX_BIT);
+   CHECK(memcmp(&ka, &kc, sizeof(ka)) == 0);
+   CHECK(memcmp(&ka, &kb, sizeof(ka)) != 0);
+
+   /* TCS-only: patch_control_points differences MUST differ. */
+   hk_apple9_graphics_key(&ka, &st_a);
+   hk_apple9_normalize_epilog_key(&ka);
+   hk_apple9_mask_graphics_key_for_stages(
+      &ka, VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT);
+   hk_apple9_graphics_key(&kc, &st_c);
+   hk_apple9_normalize_epilog_key(&kc);
+   hk_apple9_mask_graphics_key_for_stages(
+      &kc, VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT);
+   CHECK(memcmp(&ka, &kc, sizeof(ka)) != 0);
+}
+
 int
 main(void)
 {
@@ -3064,6 +3170,7 @@ main(void)
    test_blocker2_unaligned_general_render_area();
    test_blocker3_depth_stencil_cull_suppressed_writes();
    test_fs_descriptor_image_token_tracking();
+   test_stage_masked_graphics_cache_key();
    test_blocker4_static_gpl_feedback_loop_flags();
    test_major5_gpl_fs_library_fs_undefined_colors();
    test_minor3a_cdm_merge_updates_chunk();

@@ -178,3 +178,5 @@ bool hk_apple9_cap_loop_unroll_l1i(nir_shader *nir, bool clear_unroll_hints);
 void hk_apple9_graphics_key(struct hk_apple9_graphics_key *key,
                             const struct vk_graphics_pipeline_state *state);
 void hk_apple9_normalize_epilog_key(struct hk_apple9_graphics_key *key);
+void hk_apple9_mask_graphics_key_for_stages(struct hk_apple9_graphics_key *key,
+                                            VkShaderStageFlags stages);

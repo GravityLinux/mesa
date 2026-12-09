@@ -474,6 +474,62 @@ hk_make_feature_key(const struct vk_features *feats)
               ? HK_FEAT_BARYCENTRIC : 0);
 }
 
+void
+hk_apple9_mask_graphics_key_for_stages(struct hk_apple9_graphics_key *key,
+                                       VkShaderStageFlags stages)
+{
+   const bool has_vs = (stages & VK_SHADER_STAGE_VERTEX_BIT) != 0;
+   const bool has_tess =
+      (stages & (VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT |
+                 VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT)) != 0;
+   const bool has_pre_rast =
+      (stages & (VK_SHADER_STAGE_VERTEX_BIT |
+                 VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT |
+                 VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT |
+                 VK_SHADER_STAGE_GEOMETRY_BIT |
+                 VK_SHADER_STAGE_TASK_BIT_EXT |
+                 VK_SHADER_STAGE_MESH_BIT_EXT)) != 0;
+   const bool has_fs = (stages & VK_SHADER_STAGE_FRAGMENT_BIT) != 0;
+
+   if (!has_pre_rast) {
+      memset(&key->vertex, 0, sizeof(key->vertex));
+      key->clip_negative_one_to_one = false;
+      key->clip_negative_one_to_one_dynamic = false;
+      key->rasterizer_discard = false;
+   } else if (!has_vs) {
+      memset(key->vertex.format, 0, sizeof(key->vertex.format));
+      memset(key->vertex.offset, 0, sizeof(key->vertex.offset));
+      memset(key->vertex.buffer, 0, sizeof(key->vertex.buffer));
+      memset(key->vertex.divisor, 0, sizeof(key->vertex.divisor));
+      key->vertex.use_prolog = false;
+      key->vertex.unbounded = false;
+   }
+
+   if (!has_tess)
+      key->static_patch_control_points = 0;
+
+   if (!has_fs) {
+      memset(key->blend, 0, sizeof(key->blend));
+      key->targets = 0;
+      memset(key->color_map, 0, sizeof(key->color_map));
+      key->fs_use_epilog = false;
+      key->undefined_colors = 0;
+      key->fs_undefined_colors = 0;
+      key->sample_shading = false;
+      key->zs_self_dep = false;
+      key->color_self_dep = false;
+      key->no_fs_statistics = false;
+   }
+
+   if (!(stages & (VK_SHADER_STAGE_VERTEX_BIT |
+                   VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT |
+                   VK_SHADER_STAGE_GEOMETRY_BIT |
+                   VK_SHADER_STAGE_FRAGMENT_BIT |
+                   VK_SHADER_STAGE_MESH_BIT_EXT))) {
+      key->is_multiview = false;
+   }
+}
+
 static void
 hk_hash_graphics_state(struct vk_physical_device *device,
                        const struct vk_graphics_pipeline_state *state,
@@ -487,6 +543,7 @@ hk_hash_graphics_state(struct vk_physical_device *device,
       struct hk_apple9_graphics_key key;
       hk_apple9_graphics_key(&key, state);
       hk_apple9_normalize_epilog_key(&key);
+      hk_apple9_mask_graphics_key_for_stages(&key, stages);
       _mesa_blake3_update(&blake3_ctx, &key, sizeof(key));
    }
 
