@@ -394,15 +394,78 @@ node_size(const struct spill_ctx *ctx, unsigned node)
 }
 
 /* -------------------------------------------------------------------------
- * Direct on-VIR immediate leaf rematerialization (VIR_IMM) & spill/reload
+ * Direct on-VIR cheap 0-GPR-source leaf rematerialization & spill/reload
  * ------------------------------------------------------------------------- */
+
+/* System-register selectors whose value is invariant for a given invocation
+ * across control flow (explicitly excluding mutable selectors such as 0xc2
+ * fragment coverage mask). */
+static inline bool
+a9_sr_selector_is_invariant(uint8_t sel)
+{
+   switch (sel) {
+   case 0x82: /* subgroup_invocation */
+   case 0x85: /* subgroup_id */
+   case 0x98: /* workgroup_size.x */
+   case 0x99: /* workgroup_size.y */
+   case 0x9a: /* workgroup_size.z */
+   case 0x9c: /* workgroup_id.x / tile_id.x */
+   case 0x9d: /* workgroup_id.y / tile_id.y */
+   case 0x9e: /* workgroup_id.z / tile_id.z */
+   case 0xa0: /* global_invocation_id.x / pixel_coord.x */
+   case 0xa1: /* global_invocation_id.y / pixel_coord.y */
+   case 0xa2: /* global_invocation_id.z */
+   case 0xa4: /* local_invocation_id.x */
+   case 0xa5: /* local_invocation_id.y */
+   case 0xa6: /* local_invocation_id.z */
+   case 0xa7: /* local_invocation_index */
+   case 0xc3: /* layer_id */
+   case 0xc5: /* front_face */
+   case 0xd8: /* instance_id */
+   case 0xdd: /* vertex_id */
+   case 0xe0: /* mesh_payload_base.lo */
+   case 0xe1: /* mesh_payload_base.hi */
+   case 0xe2: /* mesh_primitive_base.lo */
+   case 0xe3: /* mesh_primitive_base.hi */
+      return true;
+   default:
+      return false;
+   }
+}
 
 static inline bool
 can_remat_leaf(const struct agx_apple9_vir_instr *I, const BITSET_WORD *is_pub,
-               unsigned n)
+               const BITSET_WORD *direct_lanes, const BITSET_WORD *phi_srcs,
+               bool has_uniform_writes, unsigned n)
 {
-   return I->op == AGX_APPLE9_VIR_IMM && a9_dst_is_ssa(I->dst) &&
-          I->dst.comps == 1 && is_tracked_gpr(I->dst.value, n, is_pub);
+   if (!a9_dst_is_ssa(I->dst) || I->memory_volatile ||
+       agx_apple9_vir_nr_srcs(I) != 0 ||
+       !is_tracked_gpr(I->dst.value, n, is_pub))
+      return false;
+
+   if (I->op == AGX_APPLE9_VIR_IMM)
+      return I->dst.comps == 1;
+
+   /* Non-IMM leaves cannot use the RA_MEM is_imm PHI fast path, so keep
+    * PHI-source definitions in the normal spill path to never exceed k
+    * GPRs at a predecessor exit. */
+   if (phi_srcs && BITSET_TEST(phi_srcs, I->dst.value))
+      return false;
+
+   switch (I->op) {
+   case AGX_APPLE9_VIR_IOR_UNIFORM:
+      return !has_uniform_writes && I->dst.comps == 1;
+   case AGX_APPLE9_VIR_GET_SR:
+      return I->dst.comps == 1 &&
+             a9_sr_selector_is_invariant((uint8_t)(I->immediate & 0xffu));
+   case AGX_APPLE9_VIR_ITER:
+      return I->dst.comps == 1;
+   case AGX_APPLE9_VIR_ITER_FLAT:
+      return I->dst.comps == 3 &&
+             !(direct_lanes && BITSET_TEST(direct_lanes, I->dst.value));
+   default:
+      return false;
+   }
 }
 
 static inline void
@@ -441,8 +504,8 @@ insert_reload_at(struct spill_ctx *ctx, struct agx_apple9_block *block,
 {
    if (ctx->remat[node]) {
       struct agx_apple9_vir_instr *orig = ctx->remat[node];
-      assert(can_remat_leaf(orig, ctx->is_pub, ctx->n) &&
-             agx_apple9_vir_nr_srcs(orig) == 0);
+      assert(agx_apple9_vir_nr_srcs(orig) == 0 &&
+             orig->dst.comps == ctx->widths[node]);
       struct agx_apple9_block *saved = ctx->program->current_block;
       ctx->program->current_block = block;
       bool ok = agx_apple9_vir_emit_side_effect(ctx->program, orig->op, NULL,
@@ -460,7 +523,8 @@ insert_reload_at(struct spill_ctx *ctx, struct agx_apple9_block *block,
          ctx->failed = true;
          return;
       }
-      copy->dst = a9_dst_ssa(node, 1);
+      copy->dst = a9_dst_ssa(node, ctx->widths[node]);
+      copy->dst.dead_mask = orig->dst.dead_mask;
       vir_insert_at(ctx->program, block, before, copy);
       return;
    }
@@ -1605,25 +1669,41 @@ apple9_ra_spill(struct agx_apple9_vir_program *program,
    agx_apple9_collect_pub_ssa(program, is_pub);
 
    BITSET_WORD *direct_lanes = apple9_ra_build_direct_lanes(program, is_pub, memctx, n);
+   BITSET_WORD *phi_srcs = BITSET_RZALLOC(memctx, n_alloc);
    uint8_t *widths = rzalloc_array(memctx, uint8_t, n_alloc);
    dist_t *next_uses = rzalloc_array(memctx, dist_t, n_alloc);
    struct agx_apple9_vir_instr **remat =
       rzalloc_array(memctx, struct agx_apple9_vir_instr *, n_alloc);
-   if (!direct_lanes || !widths || !next_uses || !remat)
+   if (!direct_lanes || !phi_srcs || !widths || !next_uses || !remat)
       goto oom;
 
    for (unsigned v = 0; v < n; ++v)
       widths[v] = apple9_ra_value_width(state, v);
 
+   bool has_uniform_writes = false;
    for (unsigned bi = 0; bi < num_blocks; ++bi) {
       agx_apple9_foreach_instr_in_block(cfg_blocks[bi], I) {
-         if (can_remat_leaf(I, is_pub, n))
-            remat[I->dst.value] = I;
+         if (I->op == AGX_APPLE9_VIR_STORE_UNIFORM)
+            has_uniform_writes = true;
+         if (I->op == AGX_APPLE9_VIR_PHI) {
+            for (unsigned s = 0; s < agx_apple9_vir_nr_srcs(I); ++s) {
+               uint32_t sv = agx_apple9_vir_src(I, s);
+               if (sv < n)
+                  BITSET_SET(phi_srcs, sv);
+            }
+         }
          if (a9_dst_is_ssa(I->dst) && I->dst.comps > 1 &&
              is_tracked_gpr(I->dst.value, n, is_pub) &&
              I->op != AGX_APPLE9_VIR_SPLIT &&
              !BITSET_TEST(direct_lanes, I->dst.value))
             widths[I->dst.value] = I->dst.comps;
+      }
+   }
+   for (unsigned bi = 0; bi < num_blocks; ++bi) {
+      agx_apple9_foreach_instr_in_block(cfg_blocks[bi], I) {
+         if (can_remat_leaf(I, is_pub, direct_lanes, phi_srcs,
+                            has_uniform_writes, n))
+            remat[I->dst.value] = I;
       }
    }
    memcpy(state->value_width, widths, n * sizeof(*widths));

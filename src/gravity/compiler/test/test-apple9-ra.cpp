@@ -1440,7 +1440,7 @@ TEST_F(Apple9RaTest, ZeroHi16RaCoalesceExpandGuardsAndPreStoreFence)
          constexpr unsigned kLive = 94;
          uint32_t vals[kLive];
          for (unsigned i = 0; i < kLive; ++i)
-            vals[i] = get_sr(0xa0 + (i & 3u));
+            vals[i] = iadd(idx, imm(i + 1u));
          ASSERT_TRUE(agx_apple9_vir_emit_side_effect(
             &p, AGX_APPLE9_VIR_WORKGROUP_BARRIER, nullptr, 0,
             AGX_APPLE9_WORKGROUP_BARRIER_SHARED));
@@ -1728,4 +1728,124 @@ TEST_F(Apple9RaTest, RegisterCacheNextUseDistance)
    EXPECT_EQ(i1->srcs[0].cache, 0u);
    EXPECT_EQ(i5->srcs[0].cache, 1u);
    EXPECT_GT(verify_pack_all(&p), 0u);
+}
+
+TEST_F(Apple9RaTest, RematerializeUniformSrAndIterLeaves)
+{
+   auto count_op = [&](enum agx_apple9_vir_opcode op) {
+      unsigned c = 0;
+      agx_apple9_foreach_instr_global(&p, _b, ins)
+         c += (ins->op == op);
+      return c;
+   };
+
+   /* 1. IOR_UNIFORM, invariant GET_SR (0xa0), 0-src ITER, and whole-tuple
+    *    ITER_FLAT all rematerialize under tight register pressure (max_gprs=10)
+    *    without emitting any scratch spills. */
+   for (unsigned mode = 0; mode < 4; ++mode) {
+      agx_apple9_vir_finish(&p);
+      agx_apple9_vir_init(&p);
+      auto *b0 = agx_apple9_block_create(&p);
+      agx_apple9_block_begin(&p, b0);
+
+      uint32_t leaf = AGX_APPLE9_VREG_INVALID;
+      enum agx_apple9_vir_opcode leaf_op = AGX_APPLE9_VIR_IOR_UNIFORM;
+      if (mode == 0) {
+         leaf_op = AGX_APPLE9_VIR_IOR_UNIFORM;
+         leaf = agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_IOR_UNIFORM, nullptr, 0, 7);
+      } else if (mode == 1) {
+         leaf_op = AGX_APPLE9_VIR_GET_SR;
+         leaf = get_sr(0xa0);
+      } else if (mode == 2) {
+         leaf_op = AGX_APPLE9_VIR_ITER;
+         leaf = agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_ITER, nullptr, 0, 1);
+      } else {
+         leaf_op = AGX_APPLE9_VIR_ITER_FLAT;
+         leaf = a9_coefficients(&p, 2);
+      }
+      ASSERT_NE(leaf, AGX_APPLE9_VREG_INVALID);
+
+      /* Create enough live non-remat values to force eviction of `leaf` across
+       * the live span when max_gprs is tight, then consume `leaf` at the end. */
+      uint32_t seed = get_sr(0xc2); /* mutable coverage SR: stays non-remat */
+      uint32_t acc = iadd(seed, imm(1));
+      constexpr unsigned kPressure = 7;
+      uint32_t live[kPressure];
+      for (unsigned i = 0; i < kPressure; ++i)
+         live[i] = iadd(acc, imm(i + 2u));
+      for (unsigned i = 0; i < kPressure; ++i)
+         acc = iadd(acc, live[i]);
+
+      if (mode == 3) {
+         /* Consume whole 3-component ITER_FLAT tuple via VIR_SPLIT. */
+         uint32_t sp = a9_test_emit_split(&p, leaf, 3);
+         acc = iadd(acc, sp);
+         acc = iadd(acc, sp + 1);
+         acc = iadd(acc, sp + 2);
+      } else {
+         acc = iadd(acc, leaf);
+      }
+      a9_test_set_output(&p, acc);
+      a9_test_cfg_init(&p, {b0});
+
+      /* Use remat_only = true on apple9_ra_spill directly to prove zero RA_MEM
+       * spills are needed when the leaf is rematerializable. */
+      apple9_ra_spill_options sopts = apple9_ra_spill_default_options();
+      sopts.max_gprs = (mode == 3) ? 12u : 10u;
+      sopts.reserved_gprs = 1u;
+      sopts.remat_only = true;
+      apple9_ra_spill_state st;
+      apple9_ra_spill_state_init(&st);
+      ASSERT_TRUE(apple9_ra_spill(&p, &st, &sopts)) << "mode=" << mode;
+      EXPECT_FALSE(st.has_spills) << "mode=" << mode;
+      EXPECT_GE(count_op(leaf_op), 1u) << "mode=" << mode;
+      apple9_ra_spill_state_finish(&st);
+
+      /* Verify full end-to-end allocation + validation + packing succeeds. */
+      auto opts = validated_opts();
+      opts.max_gprs = (mode == 3) ? 14u : 12u;
+      apple9_ra_assign_result res = {};
+      ASSERT_TRUE(apple9_ra_allocate_native(&p, &opts, &res)) << "mode=" << mode;
+      EXPECT_EQ(p.scratch_size, 0u) << "mode=" << mode;
+      EXPECT_EQ(count_op(AGX_APPLE9_VIR_SPILL_STORE), 0u) << "mode=" << mode;
+      EXPECT_EQ(count_op(AGX_APPLE9_VIR_SPILL_LOAD), 0u) << "mode=" << mode;
+      EXPECT_GT(verify_pack_all(&p), 0u) << "mode=" << mode;
+   }
+
+   /* 2. Safety: mutable GET_SR (0xc2 coverage mask) and IOR_UNIFORM in a
+    *    program with STORE_UNIFORM must NOT be rematerialized (remat_only fails). */
+   for (bool test_uni_write : {false, true}) {
+      agx_apple9_vir_finish(&p);
+      agx_apple9_vir_init(&p);
+      auto *b0 = agx_apple9_block_create(&p);
+      agx_apple9_block_begin(&p, b0);
+
+      uint32_t seed = get_sr(0xc2);
+      uint32_t target = test_uni_write
+                           ? agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_IOR_UNIFORM, nullptr, 0, 7)
+                           : seed;
+      if (test_uni_write) {
+         ASSERT_TRUE(agx_apple9_vir_emit_side_effect(
+            &p, AGX_APPLE9_VIR_STORE_UNIFORM, &seed, 1, 7));
+      }
+      uint32_t acc = iadd(seed, imm(1));
+      constexpr unsigned kPressure = 7;
+      uint32_t live[kPressure];
+      for (unsigned i = 0; i < kPressure; ++i)
+         live[i] = iadd(acc, imm(i + 2u));
+      for (unsigned i = 0; i < kPressure; ++i)
+         acc = iadd(acc, live[i]);
+      acc = iadd(acc, target);
+      a9_test_set_output(&p, acc);
+      a9_test_cfg_init(&p, {b0});
+
+      apple9_ra_spill_options sopts = apple9_ra_spill_default_options();
+      sopts.max_gprs = 9u;
+      sopts.reserved_gprs = 1u;
+      sopts.remat_only = true;
+      apple9_ra_spill_state st;
+      apple9_ra_spill_state_init(&st);
+      EXPECT_FALSE(apple9_ra_spill(&p, &st, &sopts)) << "test_uni_write=" << test_uni_write;
+      apple9_ra_spill_state_finish(&st);
+   }
 }

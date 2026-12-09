@@ -119,6 +119,9 @@ can_eliminate_instr(const struct agx_apple9_vir_program *p,
              (ins->op == AGX_APPLE9_VIR_MOV || ins->op == AGX_APPLE9_VIR_PHI ||
               ins->op == AGX_APPLE9_VIR_COLLECT ||
               ins->op == AGX_APPLE9_VIR_SPLIT ||
+              ins->op == AGX_APPLE9_VIR_GET_SR ||
+              ins->op == AGX_APPLE9_VIR_ITER ||
+              ins->op == AGX_APPLE9_VIR_ITER_FLAT ||
               agx_apple9_instr_is_pure_alu(ins));
    }
 
