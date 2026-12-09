@@ -628,6 +628,43 @@ test_fork_during_close(void)
    finish();
 }
 
+static void
+test_cache_byte_cap(void)
+{
+   init(true);
+   struct agx_device *dev = &test.dev;
+   dev->bo_cache.max_size = 128 * 1024;
+
+   /* A single BO > max_size / 2 skips the cache and closes immediately. */
+   struct agx_bo *huge = new_bo(20, 80 * 1024, 0, 0, 0);
+   agx_bo_unreference(dev, huge);
+   agx_bo_cache_wait(dev);
+   CHECK(test.closed[20] == 1);
+   CHECK(dev->bo_cache.size == 0);
+
+   /* Three 48 KiB BOs (144 KiB > 128 KiB) must immediately evict the oldest
+    * LRU entry (21) while keeping 22 and 23 cached and reusable. */
+   struct agx_bo *b1 = new_bo(21, 48 * 1024, 0, 0, 0);
+   struct agx_bo *b2 = new_bo(22, 48 * 1024, 0, 0, 0);
+   struct agx_bo *b3 = new_bo(23, 48 * 1024, 0, 0, 0);
+   agx_bo_unreference(dev, b1);
+   agx_bo_unreference(dev, b2);
+   CHECK(dev->bo_cache.size == 96 * 1024);
+   CHECK(!test.closed[21] && !test.closed[22]);
+
+   agx_bo_unreference(dev, b3);
+   agx_bo_cache_wait(dev);
+   CHECK(dev->bo_cache.size == 96 * 1024);
+   CHECK(test.closed[21] == 1);
+   CHECK(!test.closed[22] && !test.closed[23]);
+
+   struct agx_bo *reused = agx_bo_cache_fetch(dev, 48 * 1024, 16384, 0);
+   CHECK(reused == b3);
+   p_atomic_set(&reused->refcnt, 1);
+   agx_bo_unreference(dev, reused);
+   finish();
+}
+
 int
 main(void)
 {
@@ -643,6 +680,7 @@ main(void)
    test_invalid_import();
    test_transition_wakes();
    test_fork_during_close();
-   puts("BO reaper: 11 cases passed (including fork and failed worker start)");
+   test_cache_byte_cap();
+   puts("BO reaper: 12 cases passed (including byte cap, fork and failed worker start)");
    return 0;
 }

@@ -207,6 +207,9 @@ struct agx_device {
       /* Current size of the BO cache in bytes (sum of sizes of cached BOs) */
       size_t size;
 
+      /* Soft byte cap on cached BOs (oldest LRU evicted on put when exceeded) */
+      size_t max_size;
+
       /* Number of hits/misses for the BO cache */
       uint64_t hits, misses;
    } bo_cache;

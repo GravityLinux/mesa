@@ -163,12 +163,15 @@ agx_bo_cache_fetch(struct agx_device *dev, size_t size, size_t align,
    return bo;
 }
 
+#define AGX_BO_CACHE_DEFAULT_MAX_MB 128u
+
 static void
 agx_bo_cache_put_locked(struct agx_device *dev, struct agx_bo *bo)
 {
    struct list_head *bucket = agx_bucket(dev, bo->size);
    struct timespec time;
    bool was_empty = list_is_empty(&dev->bo_cache.lru);
+   bool retired_was_empty = list_is_empty(&dev->bo_cache.retired);
 
    /* Add us to the bucket */
    list_addtail(&bo->bucket_link, bucket);
@@ -184,8 +187,21 @@ agx_bo_cache_put_locked(struct agx_device *dev, struct agx_bo *bo)
    /* Update label for debug */
    bo->label = "Unused (BO cache)";
 
-   /* An existing head already has an earlier expiry timer armed. */
-   if (was_empty)
+   /* Enforce the byte cap by immediately retiring the oldest LRU entries. */
+   bool evicted = false;
+   while (dev->bo_cache.size > dev->bo_cache.max_size &&
+          !list_is_empty(&dev->bo_cache.lru)) {
+      struct agx_bo *victim =
+         list_first_entry(&dev->bo_cache.lru, struct agx_bo, lru_link);
+      agx_bo_cache_remove_locked(dev, victim);
+      victim->retired = true;
+      list_addtail(&victim->bucket_link, &dev->bo_cache.retired);
+      evicted = true;
+   }
+
+   /* An existing head already has an earlier expiry timer armed; also wake the
+    * reaper when retired transitions from empty due to cap eviction. */
+   if (was_empty || (evicted && retired_was_empty))
       pthread_cond_signal(&dev->bo_cache.cond);
 }
 
@@ -193,8 +209,10 @@ agx_bo_cache_put_locked(struct agx_device *dev, struct agx_bo *bo)
 static bool
 agx_bo_cache_put(struct agx_device *dev, struct agx_bo *bo)
 {
+   const size_t max_size = dev->bo_cache.max_size;
    if ((bo->flags & AGX_BO_SHARED) ||
-       (bo->va && (bo->va->flags & (AGX_VA_REPLAY | AGX_VA_FIXED)))) {
+       (bo->va && (bo->va->flags & (AGX_VA_REPLAY | AGX_VA_FIXED))) ||
+       max_size == 0 || bo->size > max_size / 2) {
       return false;
    } else {
       pthread_mutex_lock(&dev->bo_cache.lock);
@@ -658,6 +676,16 @@ agx_bo_cache_init(struct agx_device *dev)
    list_inithead(&dev->bo_cache.device_link);
    for (unsigned i = 0; i < ARRAY_SIZE(dev->bo_cache.buckets); ++i)
       list_inithead(&dev->bo_cache.buckets[i]);
+
+   uint64_t max_mb = AGX_BO_CACHE_DEFAULT_MAX_MB;
+   const char *env = getenv("AGX_BO_CACHE_MAX_MB");
+   if (env && *env) {
+      char *end = NULL;
+      unsigned long long parsed = strtoull(env, &end, 10);
+      if (end != env && *end == '\0')
+         max_mb = MIN2(parsed, 4096ull);
+   }
+   dev->bo_cache.max_size = (size_t)(max_mb * 1024ull * 1024ull);
 }
 
 bool
