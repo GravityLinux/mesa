@@ -1632,6 +1632,232 @@ test_cm2_flexible_dimensions_properties(void)
    CHECK(found_bf16_128 && found_bf16_256);
 }
 
+static unsigned
+count_scalar_u16_shared_ops(const nir_shader *nir)
+{
+   unsigned n = 0;
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic == nir_intrinsic_load_shared &&
+                intr->def.bit_size == 16 && intr->def.num_components == 1)
+               n++;
+            else if (intr->intrinsic == nir_intrinsic_store_shared &&
+                     intr->src[0].ssa->bit_size == 16 &&
+                     intr->src[0].ssa->num_components == 1)
+               n++;
+         }
+      }
+   }
+   return n;
+}
+
+static unsigned
+count_global_load_bytes(const nir_shader *nir)
+{
+   unsigned bytes = 0;
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic == nir_intrinsic_load_global ||
+                intr->intrinsic == nir_intrinsic_load_global_constant ||
+                intr->intrinsic == nir_intrinsic_load_global_2x32 ||
+                intr->intrinsic == nir_intrinsic_load_agx)
+               bytes += intr->def.num_components * (intr->def.bit_size / 8);
+         }
+      }
+   }
+   return bytes;
+}
+
+static nir_shader *
+build_cm2_wg_stage_gemm(unsigned M, unsigned N, unsigned K, unsigned wg_size,
+                        bool decode_a, unsigned existing_shared_bytes)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &apple9_nir_options, "cs_cm2_wg_stage");
+   b.shader->info.workgroup_size[0] = wg_size;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[2] = 1;
+   b.shader->info.api_subgroup_size = 32;
+   b.shader->info.min_subgroup_size = 32;
+   b.shader->info.max_subgroup_size = 32;
+   b.shader->info.cs.has_cooperative_matrix = true;
+   nir_function_impl *impl = nir_shader_get_entrypoint(b.shader);
+
+   if (existing_shared_bytes) {
+      nir_variable *sh = nir_variable_create(
+         b.shader, nir_var_mem_shared,
+         glsl_array_type(glsl_uint_type(), existing_shared_bytes / 4, 0),
+         "existing_sh");
+      /* Reference the existing shared array so DCE keeps it alive. */
+      nir_deref_instr *sh_d = nir_build_deref_array_imm(
+         &b, nir_build_deref_var(&b, sh), 0);
+      nir_store_deref(&b, sh_d, nir_load_local_invocation_index(&b), 1);
+      nir_barrier(&b, .execution_scope = SCOPE_WORKGROUP,
+                      .memory_scope = SCOPE_WORKGROUP,
+                      .memory_semantics = NIR_MEMORY_ACQ_REL,
+                      .memory_modes = nir_var_mem_shared);
+   }
+
+   const struct glsl_cmat_description da = {
+      .rows = M, .cols = K, .element_type = GLSL_TYPE_FLOAT16,
+      .use = GLSL_CMAT_USE_A, .scope = SCOPE_WORKGROUP,
+   };
+   const struct glsl_cmat_description db = {
+      .rows = K, .cols = N, .element_type = GLSL_TYPE_FLOAT16,
+      .use = GLSL_CMAT_USE_B, .scope = SCOPE_WORKGROUP,
+   };
+   const struct glsl_cmat_description dc = {
+      .rows = M, .cols = N, .element_type = GLSL_TYPE_FLOAT,
+      .use = GLSL_CMAT_USE_ACCUMULATOR, .scope = SCOPE_WORKGROUP,
+   };
+
+   nir_variable *t_a = nir_local_variable_create(impl, glsl_cmat_type(&da), "t_a");
+   nir_variable *m_a = nir_local_variable_create(impl, glsl_cmat_type(&da), "m_a");
+   nir_variable *s_a = nir_local_variable_create(impl, glsl_cmat_type(&da), "s_a");
+   nir_variable *c_a = nir_local_variable_create(impl, glsl_cmat_type(&da), "c_a");
+
+   nir_variable *t_b = nir_local_variable_create(impl, glsl_cmat_type(&db), "t_b");
+   nir_variable *m_b = nir_local_variable_create(impl, glsl_cmat_type(&db), "m_b");
+   nir_variable *s_b = nir_local_variable_create(impl, glsl_cmat_type(&db), "s_b");
+   nir_variable *c_b = nir_local_variable_create(impl, glsl_cmat_type(&db), "c_b");
+
+   nir_variable *m_c = nir_local_variable_create(impl, glsl_cmat_type(&dc), "m_c");
+   nir_cmat_construct(&b, &nir_build_deref_var(&b, m_c)->def, nir_imm_float(&b, 0.0f));
+
+   nir_deref_instr *g_a = test_global_ptr_deref(&b, 0, glsl_float16_t_type(), 2);
+   nir_deref_instr *g_b = test_global_ptr_deref(&b, 8, glsl_float16_t_type(), 2);
+   nir_deref_instr *g_d = test_global_ptr_deref(&b, 16, glsl_float_type(), 4);
+
+   nir_function *dec_fn = decode_a ? create_decode_f16_fn(b.shader, "stage_dec_a") : NULL;
+   unsigned bs_k = decode_a ? 8 : 1;
+   nir_deref_instr *lay_a =
+      build_tensor_layout_2d(&b, impl, M, K, M, K, K / bs_k, 1, 1, bs_k, 0);
+   nir_deref_instr *lay_b =
+      build_tensor_layout_2d(&b, impl, K, N, K, N, N, 1, 1, 1, 0);
+   nir_deref_instr *lay_d =
+      build_tensor_layout_2d(&b, impl, M, N, M, N, N, 1, 1, 1, 0);
+
+   struct nir_cmat_tensor_load tl = {
+      .layout_clamp_mode = NIR_TENSOR_CLAMP_UNDEFINED,
+   };
+
+   /* Mirror SPIR-V vtn_cmat pattern: dead clip copy + 2-hop cmat_copy chain. */
+   nir_cmat_copy(&b, &nir_build_deref_var(&b, c_a)->def,
+                 &nir_build_deref_var(&b, m_a)->def);
+   nir_cmat_call_instr *la =
+      nir_cmat_call_instr_create(b.shader, nir_cmat_call_op_tensor_load, dec_fn);
+   la->params[0] = nir_src_for_ssa(&nir_build_deref_var(&b, t_a)->def);
+   la->params[1] = nir_src_for_ssa(&g_a->def);
+   la->params[2] = nir_src_for_ssa(&lay_a->def);
+   la->params[3] = nir_src_for_ssa(nir_undef(&b, 1, 32));
+   la->params[4] = nir_src_for_ssa(&nir_build_deref_var(&b, c_a)->def);
+   nir_cmat_call_set_tensor_load_info(la, tl);
+   nir_cmat_call_set_cmat_desc(la, da);
+   nir_builder_instr_insert(&b, &la->instr);
+   nir_cmat_copy(&b, &nir_build_deref_var(&b, m_a)->def,
+                 &nir_build_deref_var(&b, t_a)->def);
+
+   nir_cmat_copy(&b, &nir_build_deref_var(&b, c_b)->def,
+                 &nir_build_deref_var(&b, m_b)->def);
+   nir_cmat_call_instr *lb =
+      nir_cmat_call_instr_create(b.shader, nir_cmat_call_op_tensor_load, NULL);
+   lb->params[0] = nir_src_for_ssa(&nir_build_deref_var(&b, t_b)->def);
+   lb->params[1] = nir_src_for_ssa(&g_b->def);
+   lb->params[2] = nir_src_for_ssa(&lay_b->def);
+   lb->params[3] = nir_src_for_ssa(nir_undef(&b, 1, 32));
+   lb->params[4] = nir_src_for_ssa(&nir_build_deref_var(&b, c_b)->def);
+   nir_cmat_call_set_tensor_load_info(lb, tl);
+   nir_cmat_call_set_cmat_desc(lb, db);
+   nir_builder_instr_insert(&b, &lb->instr);
+   nir_cmat_copy(&b, &nir_build_deref_var(&b, m_b)->def,
+                 &nir_build_deref_var(&b, t_b)->def);
+
+   nir_cmat_copy(&b, &nir_build_deref_var(&b, s_a)->def,
+                 &nir_build_deref_var(&b, m_a)->def);
+   nir_cmat_copy(&b, &nir_build_deref_var(&b, s_b)->def,
+                 &nir_build_deref_var(&b, m_b)->def);
+   nir_cmat_muladd(&b, &nir_build_deref_var(&b, m_c)->def,
+                   &nir_build_deref_var(&b, s_a)->def,
+                   &nir_build_deref_var(&b, s_b)->def,
+                   &nir_build_deref_var(&b, m_c)->def);
+
+   nir_cmat_call_instr *st =
+      nir_cmat_call_instr_create(b.shader, nir_cmat_call_op_tensor_store, NULL);
+   st->params[0] = nir_src_for_ssa(&g_d->def);
+   st->params[1] = nir_src_for_ssa(&nir_build_deref_var(&b, m_c)->def);
+   st->params[2] = nir_src_for_ssa(&lay_d->def);
+   st->params[3] = nir_src_for_ssa(nir_undef(&b, 1, 32));
+   nir_cmat_call_set_tensor_load_info(st, tl);
+   nir_cmat_call_set_cmat_desc(st, dc);
+   nir_builder_instr_insert(&b, &st->instr);
+
+   return b.shader;
+}
+
+/* Case 15: Cooperative K-chunked shared-memory A/B staging (f16, block-decode
+ * K=32, A/B env toggle, and shared-memory budget fallback). */
+static void
+test_cm2_wg_cooperative_ab_staging(void)
+{
+   const char *saved = getenv("HK_APPLE9_COOPMAT2_STAGE");
+   char saved_buf[32] = {0};
+   if (saved)
+      snprintf(saved_buf, sizeof(saved_buf), "%s", saved);
+
+   /* 15a: f16 64x64x32 on WG=256 (4x2 grid): staged vs unstaged comparison. */
+   setenv("HK_APPLE9_COOPMAT2_STAGE", "0", 1);
+   nir_shader *unstaged = build_cm2_wg_stage_gemm(64, 64, 32, 256, false, 0);
+   lower_and_compile_compute(unstaged, NULL, NULL, NULL, NULL, NULL);
+   unsigned unstaged_gload_bytes = count_global_load_bytes(unstaged);
+   unsigned unstaged_shared = unstaged->info.shared_size;
+   CHECK(unstaged_shared == 0);
+   CHECK(count_intrinsics(unstaged, nir_intrinsic_cmat_muladd_agx) == 32);
+   ralloc_free(unstaged);
+
+   setenv("HK_APPLE9_COOPMAT2_STAGE", "1", 1);
+   nir_shader *staged = build_cm2_wg_stage_gemm(64, 64, 32, 256, false, 0);
+   lower_and_compile_compute(staged, NULL, NULL, NULL, NULL, NULL);
+   unsigned staged_gload_bytes = count_global_load_bytes(staged);
+   CHECK(staged->info.shared_size > 0 && staged->info.shared_size <= 16384);
+   CHECK(count_intrinsics(staged, nir_intrinsic_cmat_muladd_agx) == 32);
+   CHECK(count_intrinsics(staged, nir_intrinsic_load_shared) > 0);
+   CHECK(count_intrinsics(staged, nir_intrinsic_store_shared) > 0);
+   CHECK(count_intrinsics(staged, nir_intrinsic_barrier) >= 2);
+   CHECK(count_scalar_u16_shared_ops(staged) == 0);
+   CHECK(staged_gload_bytes > 0 && staged_gload_bytes < unstaged_gload_bytes);
+   ralloc_free(staged);
+
+   /* 15b: Block-decoded A (K=32, bs_k=8) + f16 B on WG=256. */
+   nir_shader *dec = build_cm2_wg_stage_gemm(64, 64, 32, 256, true, 0);
+   lower_and_compile_compute(dec, NULL, NULL, NULL, NULL, NULL);
+   CHECK(dec->info.shared_size > 0 && dec->info.shared_size <= 16384);
+   CHECK(count_intrinsics(dec, nir_intrinsic_cmat_muladd_agx) == 32);
+   CHECK(count_intrinsics(dec, nir_intrinsic_store_shared) > 0);
+   CHECK(count_scalar_u16_shared_ops(dec) == 0);
+   ralloc_free(dec);
+
+   /* 15c: Shared-memory budget fallback when existing shared memory leaves too
+    * little room under AGX_APPLE9_MAX_SHARED_BYTES (32768 B). */
+   nir_shader *budget = build_cm2_wg_stage_gemm(64, 64, 32, 256, false, 30720);
+   lower_and_compile_compute(budget, NULL, NULL, NULL, NULL, NULL);
+   CHECK(budget->info.shared_size == 30720);
+   CHECK(count_intrinsics(budget, nir_intrinsic_cmat_muladd_agx) == 32);
+   ralloc_free(budget);
+
+   if (saved)
+      setenv("HK_APPLE9_COOPMAT2_STAGE", saved_buf, 1);
+   else
+      unsetenv("HK_APPLE9_COOPMAT2_STAGE");
+}
+
 int
 main(void)
 {
@@ -1651,6 +1877,7 @@ main(void)
    test_cm2_wg_multi_muladd_type_reuse();
    test_cm2_flash_attn_shaped_shared_budget();
    test_cm2_flexible_dimensions_properties();
+   test_cm2_wg_cooperative_ab_staging();
 
    glsl_type_singleton_decref();
    puts("Apple9 cooperative matrix lowering: pass");
