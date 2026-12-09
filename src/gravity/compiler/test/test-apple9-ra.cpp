@@ -6,11 +6,13 @@
 #include "test-apple9-helpers.h"
 #include "apple9_ra_assign.h"
 #include "apple9_ra_pcopy.h"
+#include "apple9_ra_sched.h"
 #include "apple9_ra_spill.h"
 
 #include <gtest/gtest.h>
 
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <set>
 #include <vector>
@@ -1623,4 +1625,46 @@ TEST_F(Apple9RaTest, SpillStoreTracksWarHazard)
    EXPECT_TRUE((overwrite_ins->wait_mask & store_bit) != 0)
       << "Overwriting spilled GPR r4 after async SPILL_STORE must wait on its scoreboard slot";
    EXPECT_GT(verify_pack_all(&p), 0u);
+}
+
+TEST_F(Apple9RaTest, LargeBlockScheduleSubQuadratic)
+{
+   /* Build a ~2,000-instruction single basic block with 256 independent ALU
+    * chains, interspersed device loads, and a trailing device store so both
+    * resource-edge dedup (a9_dag_add_edge) and wide ready-set selection
+    * (choose_vir_instr) are exercised heavily. */
+   auto *b0 = agx_apple9_block_create(&p);
+   agx_apple9_block_begin(&p, b0);
+   uint32_t gid = get_sr(0xa0);
+
+   constexpr unsigned kChains = 256;
+   constexpr unsigned kDepth = 7;
+   std::vector<uint32_t> vals(kChains);
+   for (unsigned c = 0; c < kChains; ++c) {
+      uint32_t idx = iadd(gid, imm(c));
+      uint32_t v = (c % 8 == 0) ? dev_load(1, idx) : iadd(idx, imm(c + 1));
+      for (unsigned d = 0; d < kDepth; ++d)
+         v = iadd(v, imm(d + 3));
+      vals[c] = v;
+   }
+   uint32_t acc = vals[0];
+   for (unsigned c = 1; c < kChains; ++c)
+      acc = iadd(acc, vals[c]);
+   ASSERT_TRUE(agx_apple9_vir_emit_device_store(&p, 0, gid, &acc, 1, 32));
+   a9_test_cfg_init(&p, {b0});
+   ASSERT_GT(p.instruction_count, 2000u);
+
+   apple9_ra_sched_options opts = {};
+   opts.latency = true;
+   auto t0 = std::chrono::steady_clock::now();
+   ASSERT_TRUE(apple9_ra_pressure_schedule_opts(&p, &opts));
+   auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                        std::chrono::steady_clock::now() - t0)
+                        .count();
+   /* Sub-quadratic scheduler should finish a >2,000-insn wide block in a few
+    * milliseconds (vs hundreds of ms under O(N^2) scanning). */
+   EXPECT_LT(elapsed_ms, 500) << "Large block schedule took " << elapsed_ms << " ms";
+
+   apple9_ra_validate_error verr = {};
+   EXPECT_TRUE(apple9_ra_validate_ssa(&p, &verr)) << verr.message;
 }
