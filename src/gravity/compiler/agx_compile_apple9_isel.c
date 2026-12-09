@@ -2686,6 +2686,8 @@ apple9_lower_dag_scalar(struct apple9_dag_lower *lower, nir_scalar scalar)
                nir_intrinsic_has_access(load->intr) &&
                (nir_intrinsic_access(load->intr) &
                 (ACCESS_COHERENT | ACCESS_VOLATILE | ACCESS_ATOMIC)) != 0;
+            if (lower->loop_depth > 0 && memory->memory_coherent)
+               lower->has_loop_coherent_device_read = true;
             if (address != AGX_APPLE9_VREG_INVALID &&
                 !apple9_attach_indirect_address(&lower->program, memory,
                                                 address))
@@ -2739,6 +2741,8 @@ apple9_lower_dag_scalar(struct apple9_dag_lower *lower, nir_scalar scalar)
             nir_intrinsic_has_access(load->intr) &&
             (nir_intrinsic_access(load->intr) &
              (ACCESS_COHERENT | ACCESS_VOLATILE | ACCESS_ATOMIC)) != 0;
+         if (lower->loop_depth > 0 && memory->memory_coherent)
+            lower->has_loop_coherent_device_read = true;
          memory->u.mem.device_load_flags = apple9_current_load_flags(lower);
          memory->producer_scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_AUTO;
          if (address != AGX_APPLE9_VREG_INVALID &&
@@ -3658,6 +3662,8 @@ apple9_emit_buffer_atomic(struct apple9_dag_lower *lower,
       return false;
 
    if (!discard) {
+      if (lower->loop_depth > 0)
+         lower->has_loop_coherent_device_read = true;
       const unsigned key = atomic->intr->def.index * APPLE9_SSA_COMPONENTS;
       if (key >= lower->ssa_map_count) {
          lower->reason = "Apple9 atomic has an invalid SSA index";

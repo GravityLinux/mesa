@@ -1804,9 +1804,12 @@ apple9_compile_dag_body(nir_shader *nir, struct agx_shader_part *out,
    out->info.scratch_size = lower.program.scratch_size;
    out->info.local_size = nir->info.shared_size;
    out->info.apple9_publication_count = lower.program.publication_count;
+   bool has_wg_barrier = false;
    agx_apple9_foreach_instr_global(&lower.program, _b, ins) {
       if (ins->op == AGX_APPLE9_VIR_DEVICE_ATOMIC && !ins->u.mem.atomic_discard)
          out->info.apple9_atomic_frame_size = 4;
+      if (ins->op == AGX_APPLE9_VIR_WORKGROUP_BARRIER)
+         has_wg_barrier = true;
    }
    out->info.stats.instrs = emitter.instructions;
    for (unsigned d = 0; d < 3; ++d)
@@ -1822,8 +1825,24 @@ apple9_compile_dag_body(nir_shader *nir, struct agx_shader_part *out,
       profile->resource_read_mask = resource_map.read_mask;
       profile->resource_write_mask = resource_map.write_mask;
       profile->writes_global = resource_map.writes_global;
-      profile->required_threadgroup_memory_bytes = nir->info.shared_size
+      uint32_t tgm = nir->info.shared_size
          ? ALIGN_POT(MAX2(nir->info.shared_size, 128u), 64u) : 0;
+      /* On Apple9 (G16G), Dynamic Caching admits compute workgroups based on
+       * declared threadgroup memory rather than peak GPR usage.  A multi-warp
+       * compute shader that spins on coherent/atomic device memory across
+       * workgroup barriers can otherwise oversubscribe a core's dynamic
+       * register pool and starve sibling workgroups waiting on the same core.
+       * Reserving the full 32 KiB threadgroup memory ceiling bounds per-core
+       * residency so all co-resident workgroups fit simultaneously.
+       */
+      const uint64_t wg_threads = (uint64_t)nir->info.workgroup_size[0] *
+                                  nir->info.workgroup_size[1] *
+                                  nir->info.workgroup_size[2];
+      if (has_wg_barrier && lower.has_loop_coherent_device_read &&
+          (nir->info.workgroup_size_variable || wg_threads > 32) &&
+          out->info.nr_gprs > 24)
+         tgm = MAX2(tgm, AGX_APPLE9_MAX_SHARED_BYTES);
+      profile->required_threadgroup_memory_bytes = tgm;
       for (unsigned i = 0; i < profile->resource_binding_count; ++i) {
          profile->resource_binding[i] = resource_map.resource[i].binding;
          profile->resource_kind[i] = resource_map.resource[i].kind;

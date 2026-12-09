@@ -1532,3 +1532,86 @@ TEST(Apple9Pack2x16, Pack32_2x16SplitLowersToSingleUnsignedHalfImad)
 
    glsl_type_singleton_decref();
 }
+
+TEST(Apple9ComputeResidency, CoherentSpinLoopWithBarrierReservesMaxShared)
+{
+   glsl_type_singleton_init_or_ref();
+
+   auto compile_case = [](bool with_coherent_loop,
+                          agx_apple9_compute_profile *out_profile,
+                          agx_shader_part *out_part) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &apple9_nir_options,
+         with_coherent_loop ? "spin_loop" : "no_spin_loop");
+      b.shader->info.workgroup_size[0] = 512;
+      b.shader->info.workgroup_size[1] = 1;
+      b.shader->info.workgroup_size[2] = 1;
+      b.shader->info.shared_size = 8192;
+
+      nir_def *id = nir_channel(&b, nir_load_local_invocation_id(&b), 0);
+      /* Pin enough live values across the barrier to exceed the 24-GPR
+       * residency tier, matching persistent multi-workgroup BVH kernels. */
+      std::vector<nir_def *> anchors;
+      for (unsigned i = 0; i < 28; ++i) {
+         nir_def *off = nir_ishl_imm(&b, nir_iadd_imm(&b, id, i * 11u), 2);
+         anchors.push_back(nir_load_ssbo(&b, 1, 32, nir_imm_int(&b, 0), off,
+                                         .align_mul = 4));
+      }
+
+      if (with_coherent_loop) {
+         nir_variable *acc_var =
+            nir_local_variable_create(b.impl, glsl_uint_type(), "acc");
+         nir_store_var(&b, acc_var, nir_imm_int(&b, 0), 1);
+         nir_push_loop(&b);
+         {
+            nir_def *v = nir_load_ssbo(&b, 1, 32, nir_imm_int(&b, 0),
+                                       nir_imm_int(&b, 0),
+                                       .access = (gl_access_qualifier)ACCESS_COHERENT,
+                                       .align_mul = 4);
+            nir_store_var(&b, acc_var,
+                          nir_iadd(&b, nir_load_var(&b, acc_var), v), 1);
+            nir_push_if(&b, nir_uge_imm(&b, v, 32));
+            {
+               nir_jump(&b, nir_jump_break);
+            }
+            nir_pop_if(&b, nullptr);
+         }
+         nir_pop_loop(&b, nullptr);
+         anchors[0] = nir_iadd(&b, anchors[0], nir_load_var(&b, acc_var));
+      }
+
+      nir_barrier(&b, .execution_scope = SCOPE_WORKGROUP,
+                  .memory_scope = SCOPE_WORKGROUP,
+                  .memory_semantics = NIR_MEMORY_ACQ_REL,
+                  .memory_modes = nir_var_mem_shared);
+
+      nir_def *sum = nir_imm_int(&b, 0);
+      for (nir_def *a : anchors)
+         sum = nir_iadd(&b, sum, a);
+      nir_store_ssbo(&b, sum, nir_imm_int(&b, 1), nir_ishl_imm(&b, id, 2),
+                     .align_mul = 4);
+
+      nir_lower_vars_to_ssa(b.shader);
+      nir_opt_constant_folding(b.shader);
+      nir_validate_shader(b.shader, "residency_cap");
+
+      const char *reason = nullptr;
+      bool ok = agx_compile_apple9_tiny(b.shader, out_part, out_profile, &reason);
+      EXPECT_TRUE(ok) << (reason ?: "");
+      ralloc_free(b.shader);
+   };
+
+   agx_apple9_compute_profile spin_prof = {}, plain_prof = {};
+   agx_shader_part spin_part = {}, plain_part = {};
+   compile_case(true, &spin_prof, &spin_part);
+   compile_case(false, &plain_prof, &plain_part);
+
+   EXPECT_GT(spin_part.info.nr_gprs, 24u);
+   EXPECT_EQ(spin_prof.required_threadgroup_memory_bytes,
+             (uint32_t)AGX_APPLE9_MAX_SHARED_BYTES);
+   EXPECT_EQ(plain_prof.required_threadgroup_memory_bytes, 8192u);
+
+   free(spin_part.binary);
+   free(plain_part.binary);
+   glsl_type_singleton_decref();
+}

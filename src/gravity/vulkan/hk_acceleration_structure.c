@@ -119,10 +119,22 @@ static void
 hk_rt_get_build_config(VkDevice device,
                        struct vk_acceleration_structure_build_state *state)
 {
+   VK_FROM_HANDLE(hk_device, dev, device);
+
    /* Pairing triangles into quads improves traversal throughput and density. */
    state->config.late_pair_compression =
       vk_get_as_geometry_type(state->build_info) ==
       VK_GEOMETRY_TYPE_TRIANGLES_KHR;
+
+   /* PLOC dispatches 1024-thread (32-warp) persistent workgroups that spin
+    * across workgroups in fetch_task().  On Apple9 (G16G), even a 32 KiB
+    * threadgroup memory reservation admits 2 workgroups/core (64 warps),
+    * exceeding the core's dynamic register pool at peak GPR usage and
+    * deadlocking.  Use the lock-free LBVH builder on Apple9.
+    */
+   if (dev->dev.params.gpu_generation == 16 &&
+       state->config.internal_type == VK_INTERNAL_BUILD_TYPE_PLOC)
+      state->config.internal_type = VK_INTERNAL_BUILD_TYPE_LBVH;
 }
 
 static void

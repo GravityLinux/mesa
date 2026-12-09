@@ -97,6 +97,7 @@ struct apple9_dag_lower {
    bool rt_instanced;
    /* Depth/stencil tests inside loops defer their release past the loop. */
    unsigned loop_depth;
+   bool has_loop_coherent_device_read;
    bool zs_release_pending;
    bool defer_zs_release;
    uint8_t cf_base;
