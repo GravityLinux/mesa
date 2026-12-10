@@ -3214,3 +3214,96 @@ TEST_F(Apple9RaTest, HalfRegisterSpillLiveOutExceeds128)
    ASSERT_TRUE(apple9_ra_allocate_native(&p, &opts, &res)) << (res.error ?: "");
    EXPECT_TRUE(res.has_spills);
 }
+
+/* High-pressure block (> near_spill before a WORKGROUP_BARRIER) whose
+ * post-barrier shared-load/MMA segment fits comfortably below arch_gprs must
+ * still latency-schedule the post-barrier segment without introducing spills. */
+TEST_F(Apple9RaTest, HighPressureBarrierSegmentLatencySched)
+{
+   auto *b0 = agx_apple9_block_create(&p);
+   agx_apple9_block_begin(&p, b0);
+
+   uint32_t gid = get_sr(0xa0);
+   agx_apple9_device_load_contract dlc = {
+      .index_kind = AGX_APPLE9_DEVICE_LOAD_INDEX_RETAINED_GPR,
+      .scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_AUTO,
+   };
+
+   /* 80 live values carried across the entire block so min_all > near_spill (80). */
+   constexpr unsigned kKeep = 80;
+   std::vector<uint32_t> keep(kKeep);
+   for (unsigned i = 0; i < kKeep; ++i)
+      keep[i] = iadd(gid, imm(i + 1u));
+
+   /* Pre-barrier high-pressure device loads pushing block min_all to ~88. */
+   uint32_t dl0 = a9_emit_device_load(&p, 0, gid, 4, 32, &dlc);
+   uint32_t dl1 = a9_emit_device_load(&p, 0, iadd(gid, imm(16u)), 4, 32, &dlc);
+   ASSERT_NE(dl0, AGX_APPLE9_VREG_INVALID);
+   ASSERT_NE(dl1, AGX_APPLE9_VREG_INVALID);
+   uint32_t sh_addr = imm(0);
+   uint32_t st0[5] = {dl0, dl0 + 1, dl0 + 2, dl0 + 3, sh_addr};
+   uint32_t st1[5] = {dl1, dl1 + 1, dl1 + 2, dl1 + 3, iadd(sh_addr, imm(16u))};
+   ASSERT_TRUE(agx_apple9_vir_emit_side_effect(&p, AGX_APPLE9_VIR_SHARED_STORE, st0, 5, 0));
+   agx_apple9_last_instr(&p)->u.mem.bits = 32;
+   agx_apple9_last_instr(&p)->u.mem.components = 4;
+   ASSERT_TRUE(agx_apple9_vir_emit_side_effect(&p, AGX_APPLE9_VIR_SHARED_STORE, st1, 5, 0));
+   agx_apple9_last_instr(&p)->u.mem.bits = 32;
+   agx_apple9_last_instr(&p)->u.mem.components = 4;
+
+   ASSERT_TRUE(agx_apple9_vir_emit_side_effect(
+      &p, AGX_APPLE9_VIR_WORKGROUP_BARRIER, nullptr, 0,
+      AGX_APPLE9_WORKGROUP_BARRIER_SHARED));
+
+   /* Post-barrier segment: 4 independent SHARED_LOAD -> MMA pairs serialized
+    * in input order. Segment pressure is ~83 <= 92, so the scheduler should
+    * hoist multiple SHARED_LOADs before the first MMA without spilling. */
+   uint32_t a_val = agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_SHARED_LOAD, &sh_addr, 1, 0);
+   agx_apple9_last_instr(&p)->u.mem.bits = 32;
+   agx_apple9_last_instr(&p)->u.mem.components = 1;
+   uint32_t mma_flags = agx_apple9_mma_flags(AGX_APPLE9_MMA_F16, AGX_APPLE9_MMA_F16,
+                                             AGX_APPLE9_MMA_F16, AGX_APPLE9_MMA_F16, true);
+   for (unsigned n = 0; n < 4; ++n) {
+      uint32_t b_val = agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_SHARED_LOAD, &sh_addr, 1, 0);
+      auto *ld = agx_apple9_last_instr(&p);
+      ld->u.mem.bits = 32;
+      ld->u.mem.components = 1;
+      ld->u.mem.offset = (n + 1u) * 4u;
+      uint32_t msrcs[3] = {a_val, b_val, keep[n]};
+      keep[n] = agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_MMA, msrcs, 3, mma_flags);
+   }
+
+   uint32_t acc = keep[0];
+   for (unsigned i = 1; i < kKeep; ++i)
+      acc = iadd(acc, keep[i]);
+   ASSERT_TRUE(agx_apple9_vir_emit_device_store(&p, 0, gid, &acc, 1, 32));
+   a9_test_cfg_init(&p, {b0});
+
+   apple9_ra_sched_options sopts = {};
+   sopts.latency = true;
+   ASSERT_TRUE(apple9_ra_pressure_schedule_opts(&p, &sopts));
+
+   /* Count SHARED_LOADs issued after WORKGROUP_BARRIER before the first MMA. */
+   bool past_barrier = false;
+   unsigned loads_before_first_mma = 0;
+   agx_apple9_foreach_instr_in_block(b0, ins) {
+      if (ins->op == AGX_APPLE9_VIR_WORKGROUP_BARRIER) {
+         past_barrier = true;
+         continue;
+      }
+      if (!past_barrier)
+         continue;
+      if (ins->op == AGX_APPLE9_VIR_SHARED_LOAD)
+         loads_before_first_mma++;
+      else if (ins->op == AGX_APPLE9_VIR_MMA)
+         break;
+   }
+   /* Original order had only 2 loads (a_val + b_val[0]) before first MMA;
+    * latency scheduling must hoist additional B loads ahead of the first MMA. */
+   EXPECT_GE(loads_before_first_mma, 3u);
+
+   auto opts = validated_opts();
+   opts.skip_schedule = true;
+   apple9_ra_assign_result res = {};
+   ASSERT_TRUE(apple9_ra_allocate_native(&p, &opts, &res)) << (res.error ?: "");
+   EXPECT_FALSE(res.has_spills);
+}

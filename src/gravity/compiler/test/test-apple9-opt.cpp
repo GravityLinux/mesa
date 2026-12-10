@@ -1634,3 +1634,134 @@ TEST(Apple9ComputeResidency, CoherentSpinLoopWithBarrierReservesMaxShared)
    free(plain_part.binary);
    glsl_type_singleton_decref();
 }
+
+TEST(Apple9Opt, UnalignedU16VecGlobalLoadStoreAndAffineSharedBaseFold)
+{
+   glsl_type_singleton_init_or_ref();
+
+   /* 1. 2-byte-aligned 16-bit vec4/vec2 global loads & stores must stay
+    *    vectorized (not scalarized to 16-bit ops) and compile cleanly. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &apple9_nir_options, "u16_unaligned_bda");
+      b.shader->info.workgroup_size[0] = 64;
+      b.shader->info.workgroup_size[1] = 1;
+      b.shader->info.workgroup_size[2] = 1;
+      nir_def *gid = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+      nir_def *in_ptr = nir_load_ubo(&b, 1, 64, nir_imm_int(&b, 0),
+                                     nir_imm_int(&b, 0), .align_mul = 8,
+                                     .range = 64);
+      nir_def *out_ptr = nir_load_ubo(&b, 1, 64, nir_imm_int(&b, 0),
+                                      nir_imm_int(&b, 8), .align_mul = 8,
+                                      .range = 64);
+      nir_def *off = nir_u2u64(&b, nir_iadd_imm(&b, nir_imul_imm(&b, gid, 12), 2));
+      nir_def *v4 = nir_load_global(&b, 4, 16, nir_iadd(&b, in_ptr, off),
+                                    .align_mul = 2, .align_offset = 0);
+      nir_def *v2 = nir_load_global(&b, 2, 16,
+                                    nir_iadd(&b, in_ptr, nir_iadd_imm(&b, off, 8)),
+                                    .align_mul = 2, .align_offset = 0);
+      nir_store_global(&b, v4, nir_iadd(&b, out_ptr, off),
+                       .write_mask = 0xf, .align_mul = 2, .align_offset = 0);
+      nir_store_global(&b, v2, nir_iadd(&b, out_ptr, nir_iadd_imm(&b, off, 8)),
+                       .write_mask = 0x3, .align_mul = 2, .align_offset = 0);
+
+      agx_preprocess_nir(b.shader);
+      agx_shader_part part = {};
+      agx_apple9_compute_profile profile = {};
+      const char *reason = nullptr;
+      ASSERT_TRUE(agx_compile_apple9_tiny(b.shader, &part, &profile, &reason))
+         << (reason ?: "");
+
+      unsigned gload_vec4 = 0, gload_vec2 = 0, gload_scalar16 = 0;
+      unsigned gstore_vec4 = 0, gstore_vec2 = 0, gstore_scalar16 = 0;
+      nir_foreach_function_impl(impl, b.shader) {
+         nir_foreach_block(block, impl) {
+            nir_foreach_instr(instr, block) {
+               if (instr->type != nir_instr_type_intrinsic)
+                  continue;
+               nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+               if ((intr->intrinsic == nir_intrinsic_load_global ||
+                    intr->intrinsic == nir_intrinsic_load_global_2x32) &&
+                   intr->def.bit_size == 16) {
+                  gload_vec4 += (intr->def.num_components == 4);
+                  gload_vec2 += (intr->def.num_components == 2);
+                  gload_scalar16 += (intr->def.num_components == 1);
+               } else if ((intr->intrinsic == nir_intrinsic_store_global ||
+                           intr->intrinsic == nir_intrinsic_store_global_2x32) &&
+                          intr->src[0].ssa->bit_size == 16) {
+                  gstore_vec4 += (intr->src[0].ssa->num_components == 4);
+                  gstore_vec2 += (intr->src[0].ssa->num_components == 2);
+                  gstore_scalar16 += (intr->src[0].ssa->num_components == 1);
+               }
+            }
+         }
+      }
+      EXPECT_EQ(gload_vec4, 1u);
+      EXPECT_EQ(gload_vec2, 1u);
+      EXPECT_EQ(gload_scalar16, 0u);
+      EXPECT_EQ(gstore_vec4, 1u);
+      EXPECT_EQ(gstore_vec2, 1u);
+      EXPECT_EQ(gstore_scalar16, 0u);
+      free(part.binary);
+      ralloc_free(b.shader);
+   }
+
+   /* 2. Affine constant byte offsets in shared memory (including bases >= 8192
+    *    requiring an 8 KiB chunk split in apple9_shared_address) fold into
+    *    nir_intrinsic_base and pack cleanly. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &apple9_nir_options, "shared_affine_fold");
+      b.shader->info.workgroup_size[0] = 64;
+      b.shader->info.workgroup_size[1] = 1;
+      b.shader->info.workgroup_size[2] = 1;
+      b.shader->info.shared_size = 16384;
+      nir_def *lid = nir_load_local_invocation_index(&b);
+      nir_def *row = nir_ushr_imm(&b, lid, 2);
+      nir_def *col = nir_iand_imm(&b, lid, 3);
+      /* ((row + 3) * 40 + col * 2) * 2 + 10240 -> const offset = 3*80 + 10240 = 10480. */
+      nir_def *elem = nir_iadd(&b, nir_imul_imm(&b, nir_iadd_imm(&b, row, 3), 40),
+                               nir_ishl_imm(&b, col, 1));
+      nir_def *addr = nir_iadd_imm(&b, nir_ishl_imm(&b, elem, 1), 10240);
+      nir_store_shared(&b, lid, addr, .base = 0, .write_mask = 1,
+                       .align_mul = 4, .align_offset = 0);
+      nir_barrier(&b, .execution_scope = SCOPE_WORKGROUP,
+                  .memory_scope = SCOPE_WORKGROUP,
+                  .memory_semantics = NIR_MEMORY_ACQ_REL,
+                  .memory_modes = nir_var_mem_shared);
+      nir_def *val = nir_load_shared(&b, 1, 32, addr, .base = 0,
+                                     .align_mul = 4, .align_offset = 0);
+      nir_store_ssbo(&b, val, nir_imm_int(&b, 0), nir_ishl_imm(&b, lid, 2),
+                     .align_mul = 4);
+
+      agx_preprocess_nir(b.shader);
+      agx_shader_part part = {};
+      agx_apple9_compute_profile profile = {};
+      const char *reason = nullptr;
+      ASSERT_TRUE(agx_compile_apple9_tiny(b.shader, &part, &profile, &reason))
+         << (reason ?: "");
+
+      unsigned folded_loads = 0, folded_stores = 0;
+      nir_foreach_function_impl(impl, b.shader) {
+         nir_foreach_block(block, impl) {
+            nir_foreach_instr(instr, block) {
+               if (instr->type != nir_instr_type_intrinsic)
+                  continue;
+               nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+               if (intr->intrinsic == nir_intrinsic_load_shared &&
+                   nir_intrinsic_base(intr) == 10480u)
+                  folded_loads++;
+               if (intr->intrinsic == nir_intrinsic_store_shared &&
+                   nir_intrinsic_base(intr) == 10480u)
+                  folded_stores++;
+            }
+         }
+      }
+      EXPECT_EQ(folded_loads, 1u);
+      EXPECT_EQ(folded_stores, 1u);
+      free(part.binary);
+      ralloc_free(b.shader);
+   }
+
+   glsl_type_singleton_decref();
+}

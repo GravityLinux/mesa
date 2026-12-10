@@ -2027,6 +2027,160 @@ test_cm2_wg_wide_convert_col_strip(void)
    ralloc_free(b.shader);
 }
 
+/* Case 18: Unclipped 2D transposed tensorViewNV fast path must omit dead clip
+ * branches and redundant linearize/udiv/umod coordinate roundtrips. */
+static void
+run_cm2_2d_tensor_view_case(uint32_t clip_row_span, unsigned *out_if_blocks,
+                            unsigned *out_divmod)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &apple9_nir_options, "cs_cm2_unclipped_view");
+   b.shader->info.workgroup_size[0] = 128;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[2] = 1;
+   b.shader->info.api_subgroup_size = 32;
+   b.shader->info.min_subgroup_size = 32;
+   b.shader->info.max_subgroup_size = 32;
+   b.shader->info.cs.has_cooperative_matrix = true;
+   nir_function_impl *impl = nir_shader_get_entrypoint(b.shader);
+
+   const struct glsl_cmat_description da = {
+      .rows = 64, .cols = 16, .element_type = GLSL_TYPE_FLOAT16,
+      .use = GLSL_CMAT_USE_A, .scope = SCOPE_WORKGROUP,
+   };
+   const struct glsl_cmat_description db = {
+      .rows = 16, .cols = 64, .element_type = GLSL_TYPE_FLOAT16,
+      .use = GLSL_CMAT_USE_B, .scope = SCOPE_WORKGROUP,
+   };
+   const struct glsl_cmat_description dc = {
+      .rows = 64, .cols = 64, .element_type = GLSL_TYPE_FLOAT16,
+      .use = GLSL_CMAT_USE_ACCUMULATOR, .scope = SCOPE_WORKGROUP,
+   };
+
+   nir_variable *ma = nir_local_variable_create(impl, glsl_cmat_type(&da), "ma");
+   nir_variable *mb = nir_local_variable_create(impl, glsl_cmat_type(&db), "mb");
+   nir_variable *mc = nir_local_variable_create(impl, glsl_cmat_type(&dc), "mc");
+   nir_variable *ca = nir_local_variable_create(impl, glsl_cmat_type(&da), "ca");
+   nir_variable *cb = nir_local_variable_create(impl, glsl_cmat_type(&db), "cb");
+
+   nir_cmat_construct(&b, &nir_build_deref_var(&b, mc)->def, nir_imm_float16(&b, 0.0f));
+   nir_cmat_copy(&b, &nir_build_deref_var(&b, ca)->def, &nir_build_deref_var(&b, ma)->def);
+   nir_cmat_copy(&b, &nir_build_deref_var(&b, cb)->def, &nir_build_deref_var(&b, mb)->def);
+
+   nir_deref_instr *g_a = test_global_ptr_deref(&b, 0, glsl_float16_t_type(), 2);
+   nir_deref_instr *g_b = test_global_ptr_deref(&b, 8, glsl_float16_t_type(), 2);
+   nir_deref_instr *g_d = test_global_ptr_deref(&b, 16, glsl_float16_t_type(), 2);
+
+   nir_deref_instr *lay_a =
+      build_tensor_layout_2d(&b, impl, 64, 16, 64, 16, 16, 1, 1, 1, 0);
+   /* Transposed B tensor: memory layout is [64, 16] (N x K), viewed as [16, 64] (K x N). */
+   nir_deref_instr *lay_b =
+      build_tensor_layout_2d(&b, impl, 64, 16, 64, 16, 16, 1, 1, 1, 0);
+   nir_deref_instr *lay_d =
+      build_tensor_layout_2d(&b, impl, 64, 64, 64, 64, 64, 1, 1, 1, 0);
+
+   struct glsl_struct_field vfields[6] = {
+      [NIR_TENSOR_VIEW_DIM] = { .type = glsl_uvec_type(2), .name = "dim" },
+      [NIR_TENSOR_VIEW_STRIDE] = { .type = glsl_uvec_type(2), .name = "stride" },
+      [NIR_TENSOR_VIEW_CLIP_ROW_OFFSET] = { .type = glsl_uint_type(), .name = "clip_row_off" },
+      [NIR_TENSOR_VIEW_CLIP_ROW_SPAN] = { .type = glsl_uint_type(), .name = "clip_row_span" },
+      [NIR_TENSOR_VIEW_CLIP_COL_OFFSET] = { .type = glsl_uint_type(), .name = "clip_col_off" },
+      [NIR_TENSOR_VIEW_CLIP_COL_SPAN] = { .type = glsl_uint_type(), .name = "clip_col_span" },
+   };
+   const struct glsl_type *vtype =
+      glsl_struct_type(vfields, ARRAY_SIZE(vfields), "tensor_view_2d", false);
+   nir_variable *vvar = nir_local_variable_create(impl, vtype, "tview_b");
+   nir_deref_instr *vderef = nir_build_deref_var(&b, vvar);
+   nir_store_deref(&b, nir_build_deref_struct(&b, vderef, NIR_TENSOR_VIEW_CLIP_ROW_OFFSET),
+                   nir_imm_int(&b, 0), 1);
+   nir_store_deref(&b, nir_build_deref_struct(&b, vderef, NIR_TENSOR_VIEW_CLIP_ROW_SPAN),
+                   nir_imm_int(&b, clip_row_span), 1);
+   nir_store_deref(&b, nir_build_deref_struct(&b, vderef, NIR_TENSOR_VIEW_CLIP_COL_OFFSET),
+                   nir_imm_int(&b, 0), 1);
+   nir_store_deref(&b, nir_build_deref_struct(&b, vderef, NIR_TENSOR_VIEW_CLIP_COL_SPAN),
+                   nir_imm_int(&b, 0xffffffffu), 1);
+
+   struct nir_cmat_tensor_load tl_a = {
+      .layout_clamp_mode = NIR_TENSOR_CLAMP_UNDEFINED,
+   };
+   nir_cmat_call_instr *la =
+      nir_cmat_call_instr_create(b.shader, nir_cmat_call_op_tensor_load, NULL);
+   la->params[0] = nir_src_for_ssa(&nir_build_deref_var(&b, ma)->def);
+   la->params[1] = nir_src_for_ssa(&g_a->def);
+   la->params[2] = nir_src_for_ssa(&lay_a->def);
+   la->params[3] = nir_src_for_ssa(nir_undef(&b, 1, 32));
+   la->params[4] = nir_src_for_ssa(&nir_build_deref_var(&b, ca)->def);
+   nir_cmat_call_set_tensor_load_info(la, tl_a);
+   nir_cmat_call_set_cmat_desc(la, da);
+   nir_builder_instr_insert(&b, &la->instr);
+
+   struct nir_cmat_tensor_load tl_b = {
+      .layout_clamp_mode = NIR_TENSOR_CLAMP_UNDEFINED,
+      .tensor_view = 1,
+      .view_has_dims = 0,
+      .view_permutations = { 1, 0, 0, 0, 0 },
+   };
+   nir_cmat_call_instr *lb =
+      nir_cmat_call_instr_create(b.shader, nir_cmat_call_op_tensor_load, NULL);
+   lb->params[0] = nir_src_for_ssa(&nir_build_deref_var(&b, mb)->def);
+   lb->params[1] = nir_src_for_ssa(&g_b->def);
+   lb->params[2] = nir_src_for_ssa(&lay_b->def);
+   lb->params[3] = nir_src_for_ssa(&vderef->def);
+   lb->params[4] = nir_src_for_ssa(&nir_build_deref_var(&b, cb)->def);
+   nir_cmat_call_set_tensor_load_info(lb, tl_b);
+   nir_cmat_call_set_cmat_desc(lb, db);
+   nir_builder_instr_insert(&b, &lb->instr);
+
+   nir_cmat_muladd(&b, &nir_build_deref_var(&b, mc)->def,
+                   &nir_build_deref_var(&b, ma)->def,
+                   &nir_build_deref_var(&b, mb)->def,
+                   &nir_build_deref_var(&b, mc)->def);
+
+   nir_cmat_call_instr *st =
+      nir_cmat_call_instr_create(b.shader, nir_cmat_call_op_tensor_store, NULL);
+   st->params[0] = nir_src_for_ssa(&g_d->def);
+   st->params[1] = nir_src_for_ssa(&nir_build_deref_var(&b, mc)->def);
+   st->params[2] = nir_src_for_ssa(&lay_d->def);
+   st->params[3] = nir_src_for_ssa(nir_undef(&b, 1, 32));
+   nir_cmat_call_set_tensor_load_info(st, tl_a);
+   nir_cmat_call_set_cmat_desc(st, dc);
+   nir_builder_instr_insert(&b, &st->instr);
+
+   lower_and_compile_compute(b.shader, NULL, NULL, NULL, NULL, NULL);
+
+   unsigned if_blocks = 0, divmod_count = 0;
+   nir_foreach_block(block, impl) {
+      for (nir_cf_node *cf = block->cf_node.parent; cf; cf = cf->parent) {
+         if (cf->type == nir_cf_node_if) {
+            if_blocks++;
+            break;
+         }
+      }
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_alu)
+            continue;
+         nir_op op = nir_instr_as_alu(instr)->op;
+         if (op == nir_op_udiv || op == nir_op_umod)
+            divmod_count++;
+      }
+   }
+   CHECK(count_intrinsics(b.shader, nir_intrinsic_cmat_muladd_agx) == 32u);
+   *out_if_blocks = if_blocks;
+   *out_divmod = divmod_count;
+   ralloc_free(b.shader);
+}
+
+static void
+test_cm2_unclipped_2d_tensor_view_fast_path(void)
+{
+   unsigned unclipped_ifs = 0, unclipped_divmod = 0;
+   unsigned clipped_ifs = 0, clipped_divmod = 0;
+   run_cm2_2d_tensor_view_case(0xffffffffu, &unclipped_ifs, &unclipped_divmod);
+   run_cm2_2d_tensor_view_case(8u, &clipped_ifs, &clipped_divmod);
+   CHECK(unclipped_divmod == 0);
+   CHECK(unclipped_ifs < clipped_ifs);
+}
+
 int
 main(void)
 {
@@ -2049,6 +2203,7 @@ main(void)
    test_cm2_wg_cooperative_ab_staging();
    test_cm2_tensor_clamp_uint_max_dim();
    test_cm2_wg_wide_convert_col_strip();
+   test_cm2_unclipped_2d_tensor_view_fast_path();
 
    glsl_type_singleton_decref();
    puts("Apple9 cooperative matrix lowering: pass");
