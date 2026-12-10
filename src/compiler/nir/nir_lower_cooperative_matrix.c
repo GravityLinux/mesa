@@ -5218,6 +5218,7 @@ nir_calc_tensor_derefs_init(nir_builder *b, struct nir_calc_tensor_info *info,
       info->view_has_dims = tensor_load.view_has_dims;
    }
 
+   info->rows = orig_desc.rows;
    info->cols = orig_desc.cols;
    info->wg = tensor_load.wg;
    info->inner_rows = tensor_load.inner_rows;
@@ -5254,23 +5255,111 @@ nir_calc_tensor_derefs_init(nir_builder *b, struct nir_calc_tensor_info *info,
    }
 }
 
+static bool
+cmat_scalar_const_u32(nir_function_impl *impl, nir_def *def, unsigned comp,
+                      uint32_t *val_out)
+{
+   nir_scalar s = nir_scalar_resolved(def, comp);
+   if (nir_scalar_is_const(s)) {
+      *val_out = nir_scalar_as_uint(s);
+      return true;
+   }
+   if (!impl || nir_def_instr_type(def) != nir_instr_type_intrinsic)
+      return false;
+   nir_intrinsic_instr *load = nir_def_as_intrinsic(def);
+   if (load->intrinsic != nir_intrinsic_load_deref)
+      return false;
+   nir_deref_instr *deref = nir_src_as_deref(load->src[0]);
+   if (!deref || deref->deref_type != nir_deref_type_struct)
+      return false;
+   nir_deref_instr *parent = nir_deref_instr_parent(deref);
+   if (!parent || parent->deref_type != nir_deref_type_var)
+      return false;
+   nir_variable *var = nir_deref_instr_get_variable(deref);
+   if (!var || nir_variable_is_global(var))
+      return false;
+   unsigned field = deref->strct.index;
+
+   bool seen = false;
+   uint32_t val = 0;
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type == nir_instr_type_call) {
+            nir_call_instr *call = nir_instr_as_call(instr);
+            for (unsigned i = 0; i < call->num_params; i++) {
+               nir_deref_instr *p = nir_src_as_deref(call->params[i]);
+               if (p && nir_deref_instr_get_variable(p) == var)
+                  return false;
+            }
+            continue;
+         }
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic == nir_intrinsic_copy_deref) {
+            nir_deref_instr *dst = nir_src_as_deref(intr->src[0]);
+            if (dst && nir_deref_instr_get_variable(dst) == var)
+               return false;
+            continue;
+         }
+         if (intr->intrinsic != nir_intrinsic_store_deref)
+            continue;
+         nir_deref_instr *dst = nir_src_as_deref(intr->src[0]);
+         if (!dst || nir_deref_instr_get_variable(dst) != var)
+            continue;
+         if (dst->deref_type != nir_deref_type_struct)
+            return false;
+         if (dst->strct.index != field)
+            continue;
+         if (!(nir_intrinsic_write_mask(intr) & BITFIELD_BIT(comp)))
+            continue;
+         nir_scalar ws = nir_scalar_resolved(intr->src[1].ssa, comp);
+         if (!nir_scalar_is_const(ws))
+            return false;
+         uint32_t wv = nir_scalar_as_uint(ws);
+         if (seen && wv != val)
+            return false;
+         val = wv;
+         seen = true;
+      }
+   }
+   if (!seen)
+      return false;
+   *val_out = val;
+   return true;
+}
+
+static bool
+tensor_view_is_unclipped(nir_function_impl *impl,
+                         const struct nir_calc_tensor_info *info)
+{
+   uint32_t ro = 0, co = 0, rs = 0, cs = 0;
+   return info->rows > 0 && info->cols > 0 &&
+          cmat_scalar_const_u32(impl, info->clip_row_offset, 0, &ro) && ro == 0 &&
+          cmat_scalar_const_u32(impl, info->clip_col_offset, 0, &co) && co == 0 &&
+          cmat_scalar_const_u32(impl, info->clip_row_span, 0, &rs) && rs >= info->rows &&
+          cmat_scalar_const_u32(impl, info->clip_col_span, 0, &cs) && cs >= info->cols;
+}
+
 static nir_def *
 nir_calc_tensor_view_linear(nir_builder *b,
                             struct nir_calc_tensor_info *info,
                             nir_def *row, nir_def *col)
 {
-   nir_def *clipped_row = nir_ior(b,
-                                  nir_ult(b, row, info->clip_row_offset),
-                                  nir_uge(b, row, nir_iadd(b, info->clip_row_span, info->clip_row_offset)));
-   nir_def *clipped_col = nir_ior(b,
-                                  nir_ult(b, col, info->clip_col_offset),
-                                  nir_uge(b, col, nir_iadd(b, info->clip_col_span, info->clip_col_offset)));
-   nir_def *unclipped = nir_inot(b, nir_ior(b, clipped_row, clipped_col));
+   if (!tensor_view_is_unclipped(b->impl, info)) {
+      nir_def *clipped_row = nir_ior(b,
+                                     nir_ult(b, row, info->clip_row_offset),
+                                     nir_uge(b, row, nir_iadd(b, info->clip_row_span, info->clip_row_offset)));
+      nir_def *clipped_col = nir_ior(b,
+                                     nir_ult(b, col, info->clip_col_offset),
+                                     nir_uge(b, col, nir_iadd(b, info->clip_col_span, info->clip_col_offset)));
+      nir_def *unclipped = nir_inot(b, nir_ior(b, clipped_row, clipped_col));
 
-   info->clipped_if = nir_push_if(b, unclipped);
+      info->clipped_if = nir_push_if(b, unclipped);
 
-   row = nir_isub(b, row, info->clip_row_offset);
-   col = nir_isub(b, col, info->clip_col_offset);
+      row = nir_isub(b, row, info->clip_row_offset);
+      col = nir_isub(b, col, info->clip_col_offset);
+   }
 
    /* matrixCoordToLinear */
 
@@ -5314,6 +5403,8 @@ nir_calc_tensor_derefs(nir_builder *b, struct nir_calc_tensor_info *info,
    nir_def *idx;
    nir_def *span_coord[5];
 
+   info->clipped_if = NULL;
+
    if (info->wg) {
       unsigned sg_total = MAX2(1u, (unsigned)info->inner_rows * (unsigned)info->inner_cols);
       nir_def *raw_sgid = nir_load_subgroup_id(b);
@@ -5346,20 +5437,51 @@ nir_calc_tensor_derefs(nir_builder *b, struct nir_calc_tensor_info *info,
                                      glsl_scalar_type(info->desc.element_type),
                                      glsl_base_type_bit_size(info->desc.element_type) / 8);
 
-   if (info->view) {
-      idx = nir_calc_tensor_view_linear(b, info, row, col);
-   } else {
-      /* matrixCoordToLinear */
-      idx = nir_iadd(b, nir_imul_imm(b, row, info->cols), col);
+   /* Fast 2D identity/transpose path: when matrix dimensions match tensor
+    * spans and the view (if any) is unclipped with no custom view dims, map
+    * (row, col) directly to span_coord without linearize/div/mod roundtrips. */
+   int nc = info->spans->num_components;
+   bool direct_2d = false;
+   uint32_t sp0 = 0, sp1 = 0;
+   if (nc == 2 && info->rows > 0 && info->cols > 0 &&
+       cmat_scalar_const_u32(b->impl, info->spans, 0, &sp0) &&
+       cmat_scalar_const_u32(b->impl, info->spans, 1, &sp1)) {
+      if (!info->view) {
+         if (sp1 == info->cols && sp0 >= info->rows) {
+            span_coord[0] = row;
+            span_coord[1] = col;
+            direct_2d = true;
+         }
+      } else if (!info->view_has_dims && !info->view_strides &&
+                 tensor_view_is_unclipped(b->impl, info)) {
+         if (info->view_permutations[0] == 1 && info->view_permutations[1] == 0 &&
+             sp0 == info->cols && sp1 >= info->rows) {
+            span_coord[0] = col;
+            span_coord[1] = row;
+            direct_2d = true;
+         } else if (info->view_permutations[0] == 0 && info->view_permutations[1] == 1 &&
+                    sp1 == info->cols && sp0 >= info->rows) {
+            span_coord[0] = row;
+            span_coord[1] = col;
+            direct_2d = true;
+         }
+      }
    }
 
-   /* linearToSpanCoord */
-   int nc = info->spans->num_components;
+   if (!direct_2d) {
+      if (info->view) {
+         idx = nir_calc_tensor_view_linear(b, info, row, col);
+      } else {
+         /* matrixCoordToLinear */
+         idx = nir_iadd(b, nir_imul_imm(b, row, info->cols), col);
+      }
 
-   for (int dim = nc - 1; dim >= 0; dim--) {
-      nir_def *span_dim = nir_channel(b, info->spans, dim);
-      span_coord[dim] = nir_umod(b, idx, span_dim);
-      idx = nir_udiv(b, idx, span_dim);
+      /* linearToSpanCoord */
+      for (int dim = nc - 1; dim >= 0; dim--) {
+         nir_def *span_dim = nir_channel(b, info->spans, dim);
+         span_coord[dim] = nir_umod(b, idx, span_dim);
+         idx = nir_udiv(b, idx, span_dim);
+      }
    }
 
    /* spanCoordToTensorCoord */

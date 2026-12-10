@@ -7692,6 +7692,7 @@ struct nir_calc_tensor_info {
    nir_def *clip_col_span;
    nir_def *view_dims;
    nir_def *view_strides;
+   uint32_t rows;
    uint32_t cols;
    uint32_t row_imm_offset;
    uint32_t col_imm_offset;
