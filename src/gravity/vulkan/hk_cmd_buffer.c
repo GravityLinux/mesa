@@ -1083,8 +1083,8 @@ hk_CmdBindDescriptorBufferEmbeddedSamplers2EXT(
    VK_FROM_HANDLE(vk_pipeline_layout, pipeline_layout, pInfo->layout);
    const struct hk_descriptor_set_layout *set_layout =
       vk_to_hk_descriptor_set_layout(pipeline_layout->set_layouts[pInfo->set]);
-   assert(set_layout->embedded_samplers);
-   uint64_t addr = set_layout->embedded_samplers->va->addr;
+   assert(set_layout->embedded_samplers.size);
+   uint64_t addr = set_layout->embedded_samplers.addr;
    if (pInfo->stageFlags & HK_GRAPHICS_STAGES)
       hk_bind_descriptor_memory(&cmd->state.gfx.descriptors, pInfo->set, addr);
    if (pInfo->stageFlags & VK_SHADER_STAGE_COMPUTE_BIT)

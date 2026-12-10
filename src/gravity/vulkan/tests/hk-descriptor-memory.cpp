@@ -326,3 +326,50 @@ TEST(HkUscHeap, ReclaimsExcessEmptySlabsAndOversizedSlabs)
    EXPECT_TRUE(dev.live.empty());
    EXPECT_EQ(heap.empty_slabs, 0u);
 }
+
+TEST(HkUscHeap, SuballocatesEmbeddedImmutableSamplers)
+{
+   FakeDevice dev;
+   hk_usc_heap heap;
+   hk_usc_heap_init(&heap, &fake_ops, &dev);
+
+   constexpr unsigned kAlignment = 32; /* HK_APPLE9_DB_ALIGNMENT */
+   constexpr unsigned kCount = 128;
+   std::vector<hk_descriptor_allocation> layouts(kCount);
+   for (unsigned i = 0; i < kCount; ++i) {
+      uint64_t size = (i % 4 + 1) * 64; /* 64..256 B per layout */
+      ASSERT_TRUE(hk_usc_heap_alloc(&heap, size, kAlignment, &layouts[i]));
+      EXPECT_EQ(layouts[i].addr % kAlignment, 0u);
+      EXPECT_EQ(layouts[i].size, size);
+      ASSERT_NE(layouts[i].map, nullptr);
+      memset(layouts[i].map, static_cast<int>(i & 0xff), layouts[i].size);
+   }
+
+   /* All 128 layouts (~20 KiB total) share a single 64 KiB backing slab instead
+    * of allocating 128 x 16 KiB = 2 MiB of individual GEM BOs. */
+   EXPECT_EQ(dev.creates, 1u);
+   EXPECT_EQ(dev.live.size(), 1u);
+
+   for (unsigned i = 0; i < kCount; ++i) {
+      for (unsigned j = i + 1; j < kCount; ++j) {
+         EXPECT_TRUE(layouts[i].addr + layouts[i].size <= layouts[j].addr ||
+                     layouts[j].addr + layouts[j].size <= layouts[i].addr);
+      }
+      const uint8_t *bytes = static_cast<const uint8_t *>(layouts[i].map);
+      for (uint64_t b = 0; b < layouts[i].size; ++b)
+         EXPECT_EQ(bytes[b], static_cast<uint8_t>(i & 0xff));
+   }
+
+   for (auto &alloc : layouts)
+      hk_usc_heap_free(&heap, &alloc);
+
+   /* Reusing a freed slot must not leak stale bytes once caller zeroes it. */
+   hk_descriptor_allocation reused{};
+   ASSERT_TRUE(hk_usc_heap_alloc(&heap, 64, kAlignment, &reused));
+   EXPECT_EQ(dev.creates, 1u);
+   memset(reused.map, 0, reused.size);
+   hk_usc_heap_free(&heap, &reused);
+
+   hk_usc_heap_finish(&heap);
+   EXPECT_TRUE(dev.live.empty());
+}

@@ -8,6 +8,7 @@
 #pragma once
 
 #include "hk_private.h"
+#include "hk_descriptor_memory.h"
 
 #include "vk_descriptor_set_layout.h"
 #include "vk_object.h"
@@ -56,9 +57,10 @@ struct hk_descriptor_set_layout {
    /* Created for VK_EXT_descriptor_buffer: advertised descriptor sizes. */
    bool descriptor_buffer;
 
-   /* Embedded immutable samplers, packed at their binding offsets and bound
-    * with vkCmdBindDescriptorBufferEmbeddedSamplersEXT; else NULL. */
-   struct agx_bo *embedded_samplers;
+   /* Embedded immutable samplers sub-allocated from dev->usc_heap, packed at
+    * their binding offsets and bound with
+    * vkCmdBindDescriptorBufferEmbeddedSamplersEXT; size == 0 when unused. */
+   struct hk_descriptor_allocation embedded_samplers;
 
    /* Number of bindings in this descriptor set */
    uint32_t binding_count;

@@ -180,8 +180,11 @@ hk_descriptor_set_layout_destroy(struct vk_device *vk_dev,
    struct hk_device *dev = container_of(vk_dev, struct hk_device, vk);
    struct hk_descriptor_set_layout *layout =
       vk_to_hk_descriptor_set_layout(vk_layout);
-   if (layout->embedded_samplers)
-      agx_bo_unreference(&dev->dev, layout->embedded_samplers);
+   if (layout->embedded_samplers.size) {
+      simple_mtx_lock(&dev->usc_heap_lock);
+      hk_usc_heap_free(&dev->usc_heap, &layout->embedded_samplers);
+      simple_mtx_unlock(&dev->usc_heap_lock);
+   }
    vk_descriptor_set_layout_destroy(vk_dev, vk_layout);
 }
 
@@ -401,21 +404,20 @@ hk_CreateDescriptorSetLayout(VkDevice device,
    if (pCreateInfo->flags &
        VK_DESCRIPTOR_SET_LAYOUT_CREATE_EMBEDDED_IMMUTABLE_SAMPLERS_BIT_EXT) {
       /* Shaders address it like any descriptor buffer: in the USC aperture. */
-      layout->embedded_samplers = agx_bo_create(
-         &dev->dev, MAX2(buffer_size, HK_APPLE9_DB_ALIGNMENT), 0,
-         AGX_BO_LOW_VA | AGX_BO_WRITEBACK,
-         "Embedded samplers");
-      if (!layout->embedded_samplers) {
+      uint64_t alloc_size = MAX2(buffer_size, HK_APPLE9_DB_ALIGNMENT);
+      simple_mtx_lock(&dev->usc_heap_lock);
+      bool allocated = hk_usc_heap_alloc(
+         &dev->usc_heap, alloc_size, HK_APPLE9_DB_ALIGNMENT,
+         &layout->embedded_samplers);
+      simple_mtx_unlock(&dev->usc_heap_lock);
+      if (!allocated) {
          vk_descriptor_set_layout_unref(&dev->vk, &layout->vk);
          return vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
       }
       layout->vk.destroy = hk_descriptor_set_layout_destroy;
-      void *sampler_map = agx_bo_map(layout->embedded_samplers);
-      if (!sampler_map) {
-         vk_descriptor_set_layout_unref(&dev->vk, &layout->vk);
-         return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
-      }
-      hk_descriptor_pack_embedded_samplers(dev, layout, sampler_map);
+      memset(layout->embedded_samplers.map, 0, layout->embedded_samplers.size);
+      hk_descriptor_pack_embedded_samplers(dev, layout,
+                                           layout->embedded_samplers.map);
    }
 
    *pSetLayout = hk_descriptor_set_layout_to_handle(layout);
