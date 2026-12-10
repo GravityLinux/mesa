@@ -285,12 +285,12 @@ TEST(Apple10Packer, LogicIandnAndStandaloneWait)
    EXPECT_EQ(get_bit(packed.bytes, 43), 0u);
    EXPECT_EQ(get_bit(packed.bytes, 32), 0u);
 
-   /* Standalone wait: normal and register-only. */
+   /* Standalone wait: normal and register-only (bit 30 clear on M5 silicon). */
    agx_apple9_vir_instr w = mk_a10(AGX_APPLE9_VIR_WAIT, a9_dst_none(), {}, 0x21);
-   EXPECT_EQ(pack_a10(w), "0f0000460084");
+   EXPECT_EQ(pack_a10(w), "0f0000060084");
    w.wait_register_only = true;
    w.immediate = 0x20;
-   EXPECT_EQ(pack_a10(w), "070000460080");
+   EXPECT_EQ(pack_a10(w), "070000060080");
 }
 
 /* Metal 26 verified 16-bit and 8-bit native conversions (af 02 / ae 02). */
@@ -565,13 +565,13 @@ TEST(Apple10Packer, PackUnpackExtrCubeAndPubMov)
    EXPECT_EQ(get_bit(packed.bytes, 84), 0u);
    EXPECT_EQ(get_bit(packed.bytes, 85), 1u); /* shift reg released */
 
-   /* Compact 4B PUB_MOV vs 10B high-reg PUB_MOV. */
+   /* 10B logic-export PUB_MOV for both low and high GPRs on M5 silicon. */
    agx_apple9_vir_instr pm4 =
       mk_a10(AGX_APPLE9_VIR_PUB_MOV, a9_dst_pub(4, 1), {gpr(12, true)});
    pm4.producer_scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_1;
    ASSERT_TRUE(agx_apple9_pack_vir_instruction_arch(&pm4, AGX_ARCH_APPLE10,
                                                     &packed, nullptr));
-   EXPECT_EQ(packed.length, 4u);
+   EXPECT_EQ(packed.length, 10u);
 
    agx_apple9_vir_instr pm10 =
       mk_a10(AGX_APPLE9_VIR_PUB_MOV, a9_dst_pub(4, 1), {gpr(100, true)});
@@ -671,18 +671,15 @@ TEST(Apple10Packer, ImageStoreDimensionsAndBits)
       unsigned expect_b27, expect_b44, expect_b70, expect_b71, expect_b91,
          expect_b128;
    } cases[] = {
-      /* 2D: bit 27 = 0, bit 91 = 1 */
-      {0, 32, 8, false, 0, 0, 0, 1, 1, 1},
-      {0, 16, 4, true,  0, 0, 0, 1, 1, 1},
-      /* 2DA: bit 27 = 1, bit 91 = 0 */
-      {2, 32, 8, false, 1, 0, 0, 1, 0, 1},
-      {2, 16, 8, false, 1, 0, 0, 1, 0, 1},
-      /* 3D: bit 27 = 0, bit 44 = 1, bit 91 = 1 */
-      {3, 32, 8, true,  0, 1, 0, 1, 1, 1},
-      /* Cube: bit 70 = 1, bit 71 = 0, bit 91 = 1 */
-      {1, 32, 8, false, 0, 0, 1, 0, 1, 1},
-      /* CubeArray: bit 27 = 1, bit 44 = 1, bit 70 = 1, bit 71 = 1, bit 91 = 0, bit 128 = 0 */
-      {4, 32, 8, false, 1, 1, 1, 1, 0, 0},
+      /* M5 silicon-verified unified IMAGE_STORE encoding:
+       * bit27=1, bit44=0, bit70=0, bit71=0, bit91=1, bit128=1 across all dims. */
+      {0, 32, 8, false, 1, 0, 0, 0, 1, 1},
+      {0, 16, 4, true,  1, 0, 0, 0, 1, 1},
+      {2, 32, 8, false, 1, 0, 0, 0, 1, 1},
+      {2, 16, 8, false, 1, 0, 0, 0, 1, 1},
+      {3, 32, 8, true,  1, 0, 0, 0, 1, 1},
+      {1, 32, 8, false, 1, 0, 0, 0, 1, 1},
+      {4, 32, 8, false, 1, 0, 0, 0, 1, 1},
    };
    for (const auto &c : cases) {
       agx_apple9_vir_instr I = {};

@@ -1190,7 +1190,6 @@ main(int argc, char **argv)
          ccmd->vk.base.device = &dev->vk;
          ccmd->sync_events = UTIL_DYNARRAY_INIT;
          ccmd->sync_remap = UTIL_DYNARRAY_INIT;
-         ccmd->sync_first_event = UTIL_DYNARRAY_INIT;
          list_inithead(&ccmd->control_streams);
          ccmd->uploader[HK_CMD_POOL_MAIN].chunks[0].map = cdm_pool;
          ccmd->uploader[HK_CMD_POOL_MAIN].chunks[0].base = 0x2000000000ull;
@@ -1212,7 +1211,6 @@ main(int argc, char **argv)
          free(cs);
          util_dynarray_fini(&ccmd->sync_events);
          util_dynarray_fini(&ccmd->sync_remap);
-         util_dynarray_fini(&ccmd->sync_first_event);
          free(ccmd);
       }
 

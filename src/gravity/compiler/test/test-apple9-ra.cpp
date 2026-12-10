@@ -2429,9 +2429,10 @@ TEST_F(Apple9RaTest, Apple10Setup28GprReservedLowAndNoSpill)
       auto *b0 = agx_apple9_block_create(&p);
       agx_apple9_block_begin(&p, b0);
       constexpr unsigned kTooMany = 28;
+      uint32_t gid = get_sr(0xa0);
       uint32_t vals[kTooMany];
       for (unsigned i = 0; i < kTooMany; ++i)
-         vals[i] = get_sr(0xa0 + (i & 3u));
+         vals[i] = dev_load(1, gid);
       uint32_t acc = vals[0];
       for (unsigned i = 1; i < kTooMany; ++i)
          acc = iadd(acc, vals[i]);

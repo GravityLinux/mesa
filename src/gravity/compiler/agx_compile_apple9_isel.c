@@ -1051,7 +1051,8 @@ apple9_emit_dag_bcsel_pred(struct apple9_dag_lower *lower, nir_scalar predicate,
                                     AGX_APPLE9_SELECT_ULT);
 
 mark_half:
-   if (dst_half && res != AGX_APPLE9_VREG_INVALID &&
+   if (dst_half && lower->program.arch == AGX_ARCH_APPLE9 &&
+       res != AGX_APPLE9_VREG_INVALID &&
        lower->program.current_block) {
       struct agx_apple9_vir_instr *last =
          agx_apple9_block_last_instr(lower->program.current_block);
@@ -1422,6 +1423,14 @@ apple9_shared_address(struct apple9_dag_lower *lower,
 static uint32_t
 apple9_pack_u16x2(struct apple9_dag_lower *lower, uint32_t lo, uint32_t hi)
 {
+   if (lower->program.arch == AGX_ARCH_APPLE10) {
+      uint32_t lo16 = apple9_dag_emit_zero_hi16(lower, lo);
+      uint32_t hi16 = apple9_dag_shift_imm(lower, nir_op_ishl, hi, 16);
+      if (lo16 == AGX_APPLE9_VREG_INVALID || hi16 == AGX_APPLE9_VREG_INVALID)
+         return AGX_APPLE9_VREG_INVALID;
+      uint32_t pair[2] = {lo16, hi16};
+      return apple9_dag_emit(lower, AGX_APPLE9_VIR_IOR, pair, 2, 0);
+   }
    /* Pack two 16-bit half values into a 32-bit GPR via VIR_PACK_2X16 so the
     * half-register allocator can coalesce (lo, hi) directly into (rNl, rNh)
     * with zero instructions (or a single 4B MOV16 per uncoalesced half). */
@@ -3481,7 +3490,8 @@ apple9_lower_dag_scalar(struct apple9_dag_lower *lower, nir_scalar scalar)
                if (sources[0] != AGX_APPLE9_VREG_INVALID &&
                    sources[1] != AGX_APPLE9_VREG_INVALID) {
                   value = apple9_dag_emit(lower, bin_op, sources, 2, 0);
-                  if (scalar.def->bit_size == 16 &&
+                  if (lower->program.arch == AGX_ARCH_APPLE9 &&
+                      scalar.def->bit_size == 16 &&
                       value != AGX_APPLE9_VREG_INVALID &&
                       (bin_op == AGX_APPLE9_VIR_IADD ||
                        bin_op == AGX_APPLE9_VIR_ISUB ||

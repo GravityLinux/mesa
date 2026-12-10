@@ -679,7 +679,6 @@ hk_cmd_dispatch_unaligned(VkCommandBuffer commandBuffer,
    if (!invocations_x || !invocations_y || !invocations_z)
       return;
 
-   hk_cmd_flush_empty_clears(cmd);
    if (!cmd->in_meta)
       hk_feedback_invalidate(cmd);
    struct hk_descriptor_state *desc = &cmd->state.cs.descriptors;
@@ -906,7 +905,6 @@ hk_cmd_dispatch_rt(struct hk_cmd_buffer *cmd, struct hk_api_shader *api_shader,
       return;
    struct hk_shader *s = hk_only_variant(api_shader);
 
-   hk_cmd_flush_empty_clears(cmd);
    hk_feedback_invalidate(cmd);
    struct hk_descriptor_state *desc = &cmd->state.rt.descriptors;
    if (desc->push_dirty)

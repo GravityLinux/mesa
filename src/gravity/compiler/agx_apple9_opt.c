@@ -1481,7 +1481,7 @@ fold_half_sources(struct agx_apple9_vir_program *p,
              agx_apple9_instr_block(R) == agx_apple9_instr_block(D) &&
              reader_only_uses_lo16(defs, vcount, constants, R, slot))
             continue;
-         if (zext_hi16 &&
+         if (!apple10 && zext_hi16 &&
              agx_apple9_instr_block(R) == agx_apple9_instr_block(D) &&
              reader_accepts_native_hi16(R, slot))
             continue;

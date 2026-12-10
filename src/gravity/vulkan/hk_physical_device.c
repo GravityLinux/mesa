@@ -2027,7 +2027,7 @@ hk_GetPhysicalDeviceCooperativeMatrixPropertiesKHR(
    VK_OUTARRAY_MAKE_TYPED(VkCooperativeMatrixPropertiesKHR, out, pProperties,
                           pPropertyCount);
 
-   if (agx_is_apple10(&pdev->dev)) {
+   if (pdev && agx_is_apple10(&pdev->dev)) {
       for (unsigned i = 0; i < ARRAY_SIZE(hk_apple10_coop_matrix_types); ++i) {
          vk_outarray_append_typed(VkCooperativeMatrixPropertiesKHR, &out, p) {
             p->MSize = 16;
