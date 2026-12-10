@@ -3397,8 +3397,64 @@ hk_rt_pipeline_cmd_bind(struct vk_command_buffer *vk_cmd,
       cmd->state.rt.stack_size = pipeline->default_stack_size;
 }
 
+static VkResult
+hk_rt_pipeline_get_executable_properties(
+   struct vk_device *device, struct vk_pipeline *vk_pipeline,
+   uint32_t *executable_count,
+   VkPipelineExecutablePropertiesKHR *properties)
+{
+   struct hk_rt_pipeline *pipeline =
+      container_of(vk_pipeline, struct hk_rt_pipeline, base);
+   if (!pipeline->shader) {
+      *executable_count = 0;
+      return VK_SUCCESS;
+   }
+   struct vk_shader *shader = &pipeline->shader->vk;
+   return shader->ops->get_executable_properties(device, shader,
+                                                 executable_count, properties);
+}
+
+static VkResult
+hk_rt_pipeline_get_executable_statistics(
+   struct vk_device *device, struct vk_pipeline *vk_pipeline,
+   uint32_t executable_index, uint32_t *statistic_count,
+   VkPipelineExecutableStatisticKHR *statistics)
+{
+   struct hk_rt_pipeline *pipeline =
+      container_of(vk_pipeline, struct hk_rt_pipeline, base);
+   if (!pipeline->shader) {
+      *statistic_count = 0;
+      return VK_SUCCESS;
+   }
+   struct vk_shader *shader = &pipeline->shader->vk;
+   return shader->ops->get_executable_statistics(device, shader,
+                                                 executable_index,
+                                                 statistic_count, statistics);
+}
+
+static VkResult
+hk_rt_pipeline_get_internal_representations(
+   struct vk_device *device, struct vk_pipeline *vk_pipeline,
+   uint32_t executable_index, uint32_t *internal_representation_count,
+   VkPipelineExecutableInternalRepresentationKHR *internal_representations)
+{
+   struct hk_rt_pipeline *pipeline =
+      container_of(vk_pipeline, struct hk_rt_pipeline, base);
+   if (!pipeline->shader) {
+      *internal_representation_count = 0;
+      return VK_SUCCESS;
+   }
+   struct vk_shader *shader = &pipeline->shader->vk;
+   return shader->ops->get_executable_internal_representations(
+      device, shader, executable_index, internal_representation_count,
+      internal_representations);
+}
+
 static const struct vk_pipeline_ops hk_rt_pipeline_ops = {
    .destroy = hk_rt_pipeline_destroy,
+   .get_executable_properties = hk_rt_pipeline_get_executable_properties,
+   .get_executable_statistics = hk_rt_pipeline_get_executable_statistics,
+   .get_internal_representations = hk_rt_pipeline_get_internal_representations,
    .cmd_bind = hk_rt_pipeline_cmd_bind,
 };
 
@@ -3650,6 +3706,32 @@ hk_CreateRayTracingPipelinesKHR(
    }
 
    return first_error;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+hk_CreatePipelineBinariesKHR(VkDevice _device,
+                             const VkPipelineBinaryCreateInfoKHR *pCreateInfo,
+                             const VkAllocationCallbacks *pAllocator,
+                             VkPipelineBinaryHandlesInfoKHR *pBinaries)
+{
+   /* hk_rt_pipeline does not embed Mesa's common struct vk_rt_pipeline, so
+    * guard against vk_common_CreatePipelineBinariesKHR casting it as one. */
+   if (pCreateInfo->pPipelineCreateInfo &&
+       pCreateInfo->pPipelineCreateInfo->pNext &&
+       ((const VkBaseInStructure *)pCreateInfo->pPipelineCreateInfo->pNext)
+             ->sType == VK_STRUCTURE_TYPE_RAY_TRACING_PIPELINE_CREATE_INFO_KHR) {
+      pBinaries->pipelineBinaryCount = 0;
+      return VK_PIPELINE_BINARY_MISSING_KHR;
+   }
+   if (pCreateInfo->pipeline != VK_NULL_HANDLE) {
+      VK_FROM_HANDLE(vk_pipeline, pipeline, pCreateInfo->pipeline);
+      if (pipeline->bind_point == VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR) {
+         pBinaries->pipelineBinaryCount = 0;
+         return VK_ERROR_INITIALIZATION_FAILED;
+      }
+   }
+   return vk_common_CreatePipelineBinariesKHR(_device, pCreateInfo, pAllocator,
+                                              pBinaries);
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL
