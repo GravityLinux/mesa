@@ -435,6 +435,25 @@ TEST_F(Apple9Optimization, HalfAndHiMaskGuards)
       for (unsigned s = 0; s < 3; ++s)
          EXPECT_TRUE(fma->srcs[s].half && fma->srcs[s].hi);
    }
+
+   /* 5. Cascaded USHR(x, 16) -> UNPACK_HALF(..., imm=0) -> FMA preserves .hi. */
+   {
+      agx_apple9_vir_finish(&p);
+      agx_apple9_vir_init(&p);
+      uint32_t raw = agx_apple9_vir_emit_entry_reg(&p, 0);
+      uint32_t b = agx_apple9_vir_emit_entry_reg(&p, 1);
+      uint32_t c = agx_apple9_vir_emit_entry_reg(&p, 2);
+      uint32_t hi16 = agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_USHR, &raw, 1, 16);
+      uint32_t unp = agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_UNPACK_HALF, &hi16, 1, 0);
+      auto out = a9_alu3(&p, AGX_APPLE9_VIR_FMA, unp, b, c, 0);
+      a9_test_set_output(&p, out);
+      ASSERT_TRUE(opt());
+      const auto *fma = agx_apple9_definition(&p, out);
+      ASSERT_NE(fma, nullptr);
+      EXPECT_EQ(agx_apple9_vir_src(fma, 0), raw);
+      EXPECT_TRUE(fma->srcs[0].half);
+      EXPECT_TRUE(fma->srcs[0].hi);
+   }
 }
 
 TEST_F(Apple9Optimization, MinifloatFmaCommuteAndCompareLiterals)

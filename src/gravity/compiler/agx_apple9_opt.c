@@ -1271,9 +1271,10 @@ half_extract(struct agx_apple9_vir_instr *const *defs, unsigned value_count,
    if (!D || D->dst.comps != 1 || D->saturate)
       return false;
    if (D->op == AGX_APPLE9_VIR_UNPACK_HALF && D->nr_srcs == 1 &&
-       a9_src_is_ssa(D->srcs[0]) && D->immediate <= 1) {
+       a9_src_is_ssa(D->srcs[0]) && D->immediate <= 1 &&
+       !(D->immediate && D->srcs[0].hi)) {
       *x = D->srcs[0].value;
-      *hi = D->immediate;
+      *hi = D->immediate || D->srcs[0].hi;
       *sext = false;
       return true;
    }
