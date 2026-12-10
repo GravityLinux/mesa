@@ -1405,13 +1405,25 @@ apple9_shared_address(struct apple9_dag_lower *lower,
       }
    }
 
-   if (total > 0 && total < 8192 && (total & (elem_bytes - 1u)) == 0 &&
+   if (total > 0 && (total & (elem_bytes - 1u)) == 0 &&
        apple9_shared_align(intr, src_idx, offset_B) >= elem_bytes) {
+      uint32_t hi_base = (uint32_t)(total & ~8191ULL);
+      uint32_t lo_imm = (uint32_t)(total & 8191ULL);
       uint32_t dyn = apple9_lower_dag_scalar(lower, dyn_s);
       if (dyn == AGX_APPLE9_VREG_INVALID)
          return AGX_APPLE9_VREG_INVALID;
-      *imm_offset = (int16_t)total;
-      return shift ? apple9_dag_shift_imm(lower, nir_op_ushr, dyn, shift) : dyn;
+      uint32_t idx =
+         shift ? apple9_dag_shift_imm(lower, nir_op_ushr, dyn, shift) : dyn;
+      if (idx == AGX_APPLE9_VREG_INVALID)
+         return AGX_APPLE9_VREG_INVALID;
+      if (hi_base) {
+         uint32_t add[] = {idx, apple9_dag_imm(lower, hi_base >> shift)};
+         idx = apple9_dag_emit(lower, AGX_APPLE9_VIR_IADD, add, 2, 0);
+         if (idx == AGX_APPLE9_VREG_INVALID)
+            return AGX_APPLE9_VREG_INVALID;
+      }
+      *imm_offset = (int16_t)lo_imm;
+      return idx;
    }
 
    uint32_t base = apple9_lower_dag_scalar(lower, base_s);

@@ -759,6 +759,165 @@ apple9_widen_shared_offset(nir_builder *b, nir_intrinsic_instr *intr,
    return true;
 }
 
+static bool
+apple9_ior_is_disjoint_const(nir_scalar other, uint32_t c)
+{
+   if (!c || c >= 65536u)
+      return false;
+   other = apple9_chase_trivial(other);
+   if (!nir_scalar_is_alu(other) || nir_scalar_alu_op(other) != nir_op_ishl)
+      return false;
+   uint32_t sh = 0;
+   if (!apple9_const_u32(nir_scalar_chase_alu_src(other, 1), &sh) || sh >= 32u)
+      return false;
+   return c < (1u << sh);
+}
+
+static uint32_t
+apple9_shared_const_term(nir_scalar s, unsigned depth)
+{
+   s = apple9_chase_trivial(s);
+   if (s.def->bit_size != 32 || depth >= 6)
+      return 0;
+   uint32_t c = 0;
+   if (apple9_const_u32(s, &c))
+      return c;
+   if (!nir_scalar_is_alu(s))
+      return 0;
+   switch (nir_scalar_alu_op(s)) {
+   case nir_op_iadd:
+      return apple9_shared_const_term(nir_scalar_chase_alu_src(s, 0), depth + 1) +
+             apple9_shared_const_term(nir_scalar_chase_alu_src(s, 1), depth + 1);
+   case nir_op_amul:
+   case nir_op_imul:
+      for (unsigned i = 0; i < 2; ++i) {
+         if (apple9_const_u32(nir_scalar_chase_alu_src(s, i), &c)) {
+            return apple9_shared_const_term(nir_scalar_chase_alu_src(s, 1 - i),
+                                            depth + 1) * c;
+         }
+      }
+      return 0;
+   case nir_op_ishl:
+      if (apple9_const_u32(nir_scalar_chase_alu_src(s, 1), &c) && c < 32u)
+         return apple9_shared_const_term(nir_scalar_chase_alu_src(s, 0),
+                                         depth + 1) << c;
+      return 0;
+   case nir_op_ior:
+      for (unsigned i = 0; i < 2; ++i) {
+         nir_scalar other = nir_scalar_chase_alu_src(s, 1 - i);
+         if (apple9_const_u32(nir_scalar_chase_alu_src(s, i), &c) &&
+             apple9_ior_is_disjoint_const(other, c)) {
+            return apple9_shared_const_term(other, depth + 1) + c;
+         }
+      }
+      return 0;
+   default:
+      return 0;
+   }
+}
+
+static nir_def *
+apple9_strip_shared_const_term(nir_builder *b, nir_scalar s, unsigned depth)
+{
+   s = apple9_chase_trivial(s);
+   if (s.def->bit_size != 32 || depth >= 6)
+      return nir_mov_scalar(b, s);
+   uint32_t c = 0;
+   if (apple9_const_u32(s, &c))
+      return NULL;
+   if (!nir_scalar_is_alu(s))
+      return nir_mov_scalar(b, s);
+   nir_op op = nir_scalar_alu_op(s);
+   switch (op) {
+   case nir_op_iadd: {
+      nir_scalar s0 = nir_scalar_chase_alu_src(s, 0);
+      nir_scalar s1 = nir_scalar_chase_alu_src(s, 1);
+      uint32_t c0 = apple9_shared_const_term(s0, depth + 1);
+      uint32_t c1 = apple9_shared_const_term(s1, depth + 1);
+      if (!c0 && !c1)
+         return nir_mov_scalar(b, s);
+      nir_def *d0 = c0 ? apple9_strip_shared_const_term(b, s0, depth + 1)
+                       : nir_mov_scalar(b, s0);
+      nir_def *d1 = c1 ? apple9_strip_shared_const_term(b, s1, depth + 1)
+                       : nir_mov_scalar(b, s1);
+      if (!d0)
+         return d1;
+      if (!d1)
+         return d0;
+      return nir_iadd(b, d0, d1);
+   }
+   case nir_op_amul:
+   case nir_op_imul:
+      for (unsigned i = 0; i < 2; ++i) {
+         if (apple9_const_u32(nir_scalar_chase_alu_src(s, i), &c)) {
+            nir_scalar other = nir_scalar_chase_alu_src(s, 1 - i);
+            if (!apple9_shared_const_term(other, depth + 1))
+               return nir_mov_scalar(b, s);
+            nir_def *d = apple9_strip_shared_const_term(b, other, depth + 1);
+            if (!d)
+               return NULL;
+            return op == nir_op_amul ? nir_amul(b, d, nir_imm_int(b, c))
+                                     : nir_imul_imm(b, d, c);
+         }
+      }
+      return nir_mov_scalar(b, s);
+   case nir_op_ishl:
+      if (apple9_const_u32(nir_scalar_chase_alu_src(s, 1), &c) && c < 32u) {
+         nir_scalar other = nir_scalar_chase_alu_src(s, 0);
+         if (!apple9_shared_const_term(other, depth + 1))
+            return nir_mov_scalar(b, s);
+         nir_def *d = apple9_strip_shared_const_term(b, other, depth + 1);
+         return d ? nir_ishl_imm(b, d, c) : NULL;
+      }
+      return nir_mov_scalar(b, s);
+   case nir_op_ior:
+      for (unsigned i = 0; i < 2; ++i) {
+         nir_scalar other = nir_scalar_chase_alu_src(s, 1 - i);
+         if (apple9_const_u32(nir_scalar_chase_alu_src(s, i), &c) &&
+             apple9_ior_is_disjoint_const(other, c)) {
+            return apple9_strip_shared_const_term(b, other, depth + 1);
+         }
+      }
+      return nir_mov_scalar(b, s);
+   default:
+      return nir_mov_scalar(b, s);
+   }
+}
+
+/* Fold affine constant byte offsets (e.g. ((base + const) * 2 + col)) into
+ * nir_intrinsic_base on load_shared/store_shared so CSE shares one dynamic
+ * base address and isel encodes the displacement in SHARED_LOAD/STORE's
+ * 13-bit hardware immediate offset. */
+static bool
+apple9_fold_shared_base_offset(nir_builder *b, nir_intrinsic_instr *intr,
+                               UNUSED void *data)
+{
+   if (intr->intrinsic != nir_intrinsic_load_shared &&
+       intr->intrinsic != nir_intrinsic_store_shared)
+      return false;
+
+   nir_src *offset = nir_get_io_offset_src(intr);
+   if (offset->ssa->bit_size != 32)
+      return false;
+
+   nir_scalar s = nir_get_scalar(offset->ssa, 0);
+   uint32_t const_B = apple9_shared_const_term(s, 0);
+   uint64_t total = (uint64_t)nir_intrinsic_base(intr) + const_B;
+   if (!const_B || const_B >= 65536u || total >= 65536u)
+      return false;
+
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def *dyn = apple9_strip_shared_const_term(b, s, 0);
+   nir_src_rewrite(offset, dyn ? dyn : nir_imm_int(b, 0));
+   nir_intrinsic_set_base(intr, (unsigned)total);
+   unsigned mul = nir_intrinsic_align_mul(intr);
+   if (mul) {
+      unsigned off = (nir_intrinsic_align_offset(intr) - const_B) & (mul - 1u);
+      nir_intrinsic_set_align_offset(intr, off);
+   }
+   return true;
+}
+
 static void
 apple9_legalize_buffer_accesses(nir_shader *nir)
 {
@@ -1040,6 +1199,13 @@ apple9_prepare_dag(nir_shader *nir, bool already_cleaned)
    }
    nir_shader_intrinsics_pass(nir, apple9_widen_shared_offset,
                               nir_metadata_control_flow, NULL);
+   if (nir_shader_intrinsics_pass(nir, apple9_fold_shared_base_offset,
+                                  nir_metadata_control_flow, NULL)) {
+      nir_opt_constant_folding(nir);
+      nir_opt_copy_prop(nir);
+      nir_opt_cse(nir);
+      nir_opt_dce(nir);
+   }
 }
 
 /* Pre-RA NIR scalar-word live-register pressure estimate used to score
