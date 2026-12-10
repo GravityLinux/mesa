@@ -3168,3 +3168,49 @@ TEST_F(Apple9RaTest, Apple10ZeroLo16MaxGpr63UnderPressure)
    }
    EXPECT_EQ(saw_zlo, 2u);
 }
+
+/* Regression test for spill_block::{W_entry,W_exit} sizing under 16-bit
+ * half-register RA: >128 simultaneously live half-register values across a
+ * block boundary during spilling must fit in AGX_MAX_HALF_REGISTER_COUNT
+ * without overflowing into adjacent spill_block fields. */
+TEST_F(Apple9RaTest, HalfRegisterSpillLiveOutExceeds128)
+{
+   auto *b0 = agx_apple9_block_create(&p);
+   auto *b1 = agx_apple9_block_create(&p);
+   agx_apple9_block_begin(&p, b0);
+
+   uint32_t gid = get_sr(0xa0);
+   agx_apple9_device_load_contract dlc = {
+      .index_kind = AGX_APPLE9_DEVICE_LOAD_INDEX_RETAINED_GPR,
+      .scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_AUTO,
+   };
+   uint32_t seed = a9_emit_device_load(&p, 0, gid, 1, 16, &dlc);
+   ASSERT_NE(seed, AGX_APPLE9_VREG_INVALID);
+
+   constexpr unsigned kLive = 220;
+   std::vector<uint32_t> vals(kLive);
+   uint32_t prev = seed;
+   for (unsigned i = 0; i < kLive; ++i) {
+      uint32_t k = imm(0x3c00u + (i & 0x3ffu));
+      uint32_t s[2] = {prev, k};
+      vals[i] = agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_HADD, s, 2, 0);
+      ASSERT_NE(vals[i], AGX_APPLE9_VREG_INVALID);
+      prev = vals[i];
+   }
+
+   agx_apple9_block_begin(&p, b1);
+   uint32_t acc = vals[0];
+   for (unsigned i = 1; i < kLive; ++i) {
+      uint32_t s[2] = {acc, vals[i]};
+      acc = agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_HADD, s, 2, 0);
+   }
+   ASSERT_TRUE(agx_apple9_vir_emit_device_store(&p, 0, gid, &acc, 1, 16));
+   a9_test_cfg_init(&p, {b0, b1});
+   a9_test_cfg_edge(b0, b1);
+
+   auto opts = validated_opts();
+   opts.max_gprs = 96; /* 192 half-registers < 220 live halves -> spills with >128 W_exit entries */
+   apple9_ra_assign_result res = {};
+   ASSERT_TRUE(apple9_ra_allocate_native(&p, &opts, &res)) << (res.error ?: "");
+   EXPECT_TRUE(res.has_spills);
+}

@@ -340,9 +340,9 @@ loops_exited(const struct spill_loop_interval *loops, unsigned num_loops,
  * ------------------------------------------------------------------------- */
 
 struct spill_block {
-   uint32_t W_exit[AGX_MAX_GPR_COUNT];
+   uint32_t W_exit[AGX_MAX_HALF_REGISTER_COUNT];
    unsigned nW_exit;
-   uint32_t W_entry[AGX_MAX_GPR_COUNT];
+   uint32_t W_entry[AGX_MAX_HALF_REGISTER_COUNT];
    unsigned nW_entry;
    uint32_t *S_exit;
    unsigned nS_exit;
@@ -833,8 +833,10 @@ min_algorithm(struct spill_ctx *ctx)
 
    assert(ctx->failed || next_use_cursor == 0);
    unsigned v;
-   BITSET_FOREACH_SET(v, ctx->W, ctx->n)
+   BITSET_FOREACH_SET(v, ctx->W, ctx->n) {
+      assert(sblock->nW_exit < ARRAY_SIZE(sblock->W_exit));
       sblock->W_exit[sblock->nW_exit++] = v;
+   }
    sblock->S_exit = bitset_members(ctx, ctx->S, &sblock->nS_exit);
    util_dynarray_fini(&local_next_ip);
 }
@@ -983,6 +985,7 @@ compute_w_entry_loop_header(struct spill_ctx *ctx)
           (!through || (through_taken + comps <= through_budget &&
                         in_preheader_w_exit(ctx, block, node)))) {
          insert_W(ctx, node);
+         assert(sb->nW_entry < ARRAY_SIZE(sb->W_entry));
          sb->W_entry[sb->nW_entry++] = node;
          if (through)
             through_taken += comps;
@@ -1093,6 +1096,7 @@ compute_w_entry(struct spill_ctx *ctx)
          unsigned node = candidates[i].node;
          if (ctx->nW + node_size(ctx, node) <= ctx->k) {
             insert_W(ctx, node);
+            assert(sb->nW_entry < ARRAY_SIZE(sb->W_entry));
             sb->W_entry[sb->nW_entry++] = node;
          }
       }
