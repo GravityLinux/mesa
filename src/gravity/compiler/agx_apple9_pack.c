@@ -505,6 +505,8 @@ pack_shift(const struct agx_apple9_vir_instr *I,
       a9_encode_shift_log(bytes, I->op != AGX_APPLE9_VIR_ISHL, dst, source[0],
                           !(live & 1u), variable && !(live & 2u), variable,
                           variable ? 0 : (I->immediate >> AGX_APPLE9_SHIFT_WIDTH_SHIFT));
+   if (I->dst.cache)
+      set_bits(bytes, 32, 1, 1);
    if (variable)
       set_bits(bytes, 51, 7, source[1] & 127);
    else
@@ -671,6 +673,7 @@ pack_iadd(const struct agx_apple9_vir_instr *I,
       set_bits(bytes, 24, 1, I->dst.hi);
       set_bits(bytes, 59, 2, 0);
    }
+   set_bits(bytes, 32, 1, I->dst.cache);
    if (!pack_linear_int_srcs(bytes, I, source, live, cache, 2, 65, 72, 61, 2, 73, 2, false, true))
       return false;
    if (I->immediate) {
@@ -694,6 +697,7 @@ pack_imad(const struct agx_apple9_vir_instr *I,
       return false;
    uint8_t bytes[12] = {0x9f, 0, 0x54, 0, 0x02, 0, 0, 0, 0xd0, 0x2f, 0x2a, 0};
    set_bits(bytes, 25, 7, I->dst.value);
+   set_bits(bytes, 32, 1, I->dst.cache);
    if (!pack_linear_int_srcs(bytes, I, source, live, cache, 3, 73, 81, 70, 1, 82, 0, true, true))
       return false;
    packed_init(packed, bytes, sizeof(bytes));
@@ -717,6 +721,7 @@ pack_mul_wide(const struct agx_apple9_vir_instr *I,
    uint8_t bytes[12] = {0x9f, 0, 0x54, 0, 0x02, 0, 0, 0,
                         0xe0, 0x26, I->immediate ? 0x1e : 0x0a, 0};
    set_bits(bytes, 25, 7, dst);
+   set_bits(bytes, 32, 1, I->dst.cache);
    pack_linear_int_srcs(bytes, I, source, live, cache, 2, 73, 81, 70, 1, 0, 0, false, false);
    packed_init(packed, bytes, sizeof(bytes));
    return true;
@@ -875,7 +880,7 @@ pack_fma_common(const struct agx_apple9_vir_instr *I,
    uint8_t bytes[12] = {is_half ? 0x00 : 0x09, is_half ? 0x00 : 0x01, 0x1e,
                         is_half ? 0x00 : 0x05, 0x81, is_half ? 0x00 : 0x08,
                         is_half ? 0x00 : 0x02, 0};
-   if (!is_half)
+   if (!is_half || I->dst.cache)
       set_bits(bytes, 21, 1, 1);
    a9_scat4_dst(bytes, dst);
    for (unsigned s = 0; s < 3; ++s) {
@@ -975,6 +980,8 @@ pack_bf2_part(const struct agx_apple9_vir_instr *I,
     * b0[3]=0 (16b dst), b1[0]=0 & b3[0]=0 (16b srcs), b4=0x01 (8B),
     * b6=0xc0 & b7[0]=1 (dst/src0/src1 bfloat16), b5[3]=neg1 (fsub). */
    uint8_t bytes[8] = {0x01, 0x00, 0x1c, 0x00, 0x01, 0x00, 0xc0, 0x01};
+   if (I->dst.cache)
+      set_bits(bytes, 21, 1, 1);
    if (I->immediate == AGX_APPLE9_BF2_MUL)
       set_bits(bytes, 16, 3, 5);
    else if (I->immediate == AGX_APPLE9_BF2_SUB)
@@ -1008,6 +1015,8 @@ pack_bffma_part(const struct agx_apple9_vir_instr *I,
     * b4=0x86 (10B + src2_bf@34 + disc2@39), b8=0xc0 & b9[0]=1 (dst/src0/src1 bf). */
    uint8_t bytes[10] = {0x01, 0x00, 0x1e, 0x00, 0x86,
                         0x00, 0x00, 0x00, 0xc0, 0x01};
+   if (I->dst.cache)
+      set_bits(bytes, 21, 1, 1);
    a9_scat4_dst(bytes, I->dst.value);
    for (unsigned s = 0; s < 3; ++s)
       a9_scat4_gpr(bytes, s, source[s], live & BITFIELD_BIT(s), cache & BITFIELD_BIT(s));
@@ -1038,6 +1047,8 @@ pack_half_alu(const struct agx_apple9_vir_instr *I,
       return false;
 
    uint8_t bytes[12] = {0, 0, (I->op == AGX_APPLE9_VIR_HMUL || mixed) ? 0x1d : 0x1c, 0};
+   if (I->dst.cache)
+      set_bits(bytes, 21, 1, 1);
    if (mixed) {
       set_bits(bytes, 0, 1, 1);
       set_bits(bytes, 8, 1, 1);

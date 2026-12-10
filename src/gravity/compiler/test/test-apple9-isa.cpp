@@ -376,6 +376,22 @@ TEST(Apple9Isa, GoldenAluMovesModifiersAndWideMul)
    a9_test_pack_one(a9_mk(AGX_APPLE9_VIR_ISHR, a9_dst_gpr(40, 1),
                           {a9_kill(a9_gpr(45)), a9_uni(240)}),
                     {0xa7, 0x01, 0x54, 0x50, 0x02, 0xb4, 0x80, 0xdf, 0x62, 0x00}, "ishr uni");
+
+   /* dst.cache encodes bit 32 (b4[0]) on linear int ALU and bit 21 (b2[5]) on FP16/BF16 ALU. */
+   auto iadd_c = a9_mk(AGX_APPLE9_VIR_IADD, a9_dst_gpr(6, 1), {a9_gpr(0), a9_gpr(4)}, 1);
+   iadd_c.dst.cache = 1u;
+   a9_test_pack_one(iadd_c, {0x9f, 0x01, 0x54, 0x0c, 0x03, 0x00, 0x22, 0xec, 0x10, 0x05},
+                    "iadd dst.cache");
+   auto ishr_c = a9_mk(AGX_APPLE9_VIR_ISHR, a9_dst_gpr(40, 1), {a9_kill(a9_gpr(45)), a9_uni(240)});
+   ishr_c.dst.cache = 1u;
+   a9_test_pack_one(ishr_c, {0xa7, 0x01, 0x54, 0x50, 0x03, 0xb4, 0x80, 0xdf, 0x62, 0x00},
+                    "ishr dst.cache");
+   auto hadd_c = a9_mk(AGX_APPLE9_VIR_HADD, a9_dst_gpr(4, 1), {a9_gpr(1), a9_gpr(2)});
+   ASSERT_TRUE(agx_apple9_pack_vir_instruction(&hadd_c, &packed, &reason));
+   uint8_t hadd_b2 = packed.bytes[2];
+   hadd_c.dst.cache = 1u;
+   ASSERT_TRUE(agx_apple9_pack_vir_instruction(&hadd_c, &packed, &reason));
+   EXPECT_EQ(packed.bytes[2], (uint8_t)(hadd_b2 | 0x20u));
 }
 
 TEST(Apple9Isa, GoldenFp16Bf16SrgbAndNormPack)

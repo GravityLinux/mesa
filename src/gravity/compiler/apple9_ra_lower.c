@@ -1070,19 +1070,51 @@ apple9_ra_lower_to_physical_vir(struct agx_apple9_vir_program *program,
 
    apple9_ra_assign_rcache(program);
 
-   /* Mark MMA D.cache (b4[0]) when D is consumed soon by a non-store ALU/MMA
-    * instruction in the same block before being overwritten. */
+   /* Mark dst.cache on MMA (b4[0]) and FP16 / linear-int ALU when D is
+    * consumed soon in the same block before being overwritten. Avoid caching
+    * address-only outputs consumed by loads/stores so they do not evict hot
+    * ALU/MMA operands from Apple9's 8-entry per-thread register cache. */
    agx_apple9_foreach_block(program, blk) {
       agx_apple9_foreach_instr_in_block(blk, ins) {
-         if (ins->op != AGX_APPLE9_VIR_MMA || !a9_dst_is_gpr(ins->dst))
+         if (!a9_dst_is_gpr(ins->dst))
+            continue;
+         bool is_mma = ins->op == AGX_APPLE9_VIR_MMA;
+         bool is_fp_half_alu = false;
+         bool is_int_alu = false;
+         switch (ins->op) {
+         case AGX_APPLE9_VIR_HFMA:
+         case AGX_APPLE9_VIR_HADD:
+         case AGX_APPLE9_VIR_HSUB:
+         case AGX_APPLE9_VIR_HMUL:
+         case AGX_APPLE9_VIR_HMUL_MIXED:
+         case AGX_APPLE9_VIR_BF2_PART:
+         case AGX_APPLE9_VIR_BFFMA_PART:
+            is_fp_half_alu = true;
+            break;
+         case AGX_APPLE9_VIR_IADD:
+         case AGX_APPLE9_VIR_ISUB:
+         case AGX_APPLE9_VIR_IMAD:
+         case AGX_APPLE9_VIR_IMUL_WIDE:
+         case AGX_APPLE9_VIR_ISHL:
+         case AGX_APPLE9_VIR_USHR:
+         case AGX_APPLE9_VIR_ISHR:
+            is_int_alu = true;
+            break;
+         default:
+            break;
+         }
+         if (!is_mma && !is_fp_half_alu && !is_int_alu)
             continue;
          ins->dst.cache = 0u;
-         unsigned d0 = ins->dst.value;
-         unsigned dw = ins->dst.comps;
-         uint8_t live_lanes = (uint8_t)((1u << dw) - 1u);
+         bool dst_is_half = ins->dst.half && ins->dst.comps == 1;
+         unsigned dh0 = dst_is_half ? a9_hreg(ins->dst.value, ins->dst.hi)
+                                    : ins->dst.value * 2u;
+         unsigned dhw = dst_is_half ? 1u : ins->dst.comps * 2u;
+         uint32_t live_hmask = dhw >= 32u ? UINT32_MAX : ((1u << dhw) - 1u);
+         unsigned max_steps = is_mma ? 16u : 6u;
          unsigned steps = 0;
          for (struct agx_apple9_vir_instr *next = agx_apple9_instr_next(ins);
-              next && steps < 16u && live_lanes;
+              next && steps < max_steps && live_hmask;
               next = agx_apple9_instr_next(next), ++steps) {
             if (agx_apple9_vir_opcode_has_prop(
                    (enum agx_apple9_vir_opcode)next->op,
@@ -1091,40 +1123,64 @@ apple9_ra_lower_to_physical_vir(struct agx_apple9_vir_program *program,
             bool reads_d = false;
             for (unsigned s = 0; s < next->nr_srcs; ++s) {
                struct a9_src src = a9_src_at(next, s);
-               if (a9_src_is_gpr(src) &&
-                   src.value >= d0 && src.value < d0 + dw &&
-                   (live_lanes & (1u << (src.value - d0)))) {
-                  reads_d = true;
-                  break;
+               if (!a9_src_is_gpr(src))
+                  continue;
+               unsigned sh0 = src.half ? a9_hreg(src.value, src.hi) : src.value * 2u;
+               unsigned shw = src.half ? 1u : 2u;
+               for (unsigned k = 0; k < shw; ++k) {
+                  unsigned h = sh0 + k;
+                  if (h >= dh0 && h < dh0 + dhw &&
+                      (live_hmask & (1u << (h - dh0)))) {
+                     reads_d = true;
+                     break;
+                  }
                }
+               if (reads_d)
+                  break;
             }
             if (reads_d) {
-               switch (next->op) {
-               case AGX_APPLE9_VIR_DEVICE_STORE:
-               case AGX_APPLE9_VIR_SHARED_STORE:
-               case AGX_APPLE9_VIR_LOCAL_STORE:
-               case AGX_APPLE9_VIR_PRIVATE_STORE:
-               case AGX_APPLE9_VIR_SPILL_STORE:
-               case AGX_APPLE9_VIR_IMAGE_STORE:
-               case AGX_APPLE9_VIR_BLOCK_IMAGE_STORE:
-               case AGX_APPLE9_VIR_TILE_STORE:
-               case AGX_APPLE9_VIR_VARY_STORE:
-               case AGX_APPLE9_VIR_DEPTH_STORE:
-               case AGX_APPLE9_VIR_DEVICE_ATOMIC:
-               case AGX_APPLE9_VIR_SHARED_ATOMIC:
-                  break;
-               default:
+               if (is_mma) {
+                  switch (next->op) {
+                  case AGX_APPLE9_VIR_DEVICE_STORE:
+                  case AGX_APPLE9_VIR_SHARED_STORE:
+                  case AGX_APPLE9_VIR_LOCAL_STORE:
+                  case AGX_APPLE9_VIR_PRIVATE_STORE:
+                  case AGX_APPLE9_VIR_SPILL_STORE:
+                  case AGX_APPLE9_VIR_IMAGE_STORE:
+                  case AGX_APPLE9_VIR_BLOCK_IMAGE_STORE:
+                  case AGX_APPLE9_VIR_TILE_STORE:
+                  case AGX_APPLE9_VIR_VARY_STORE:
+                  case AGX_APPLE9_VIR_DEPTH_STORE:
+                  case AGX_APPLE9_VIR_DEVICE_ATOMIC:
+                  case AGX_APPLE9_VIR_SHARED_ATOMIC:
+                     break;
+                  default:
+                     ins->dst.cache = 1u;
+                     break;
+                  }
+               } else if (is_fp_half_alu) {
+                  if (agx_apple9_instr_is_pure_alu(next) ||
+                      next->op == AGX_APPLE9_VIR_SUBGROUP_REDUCE ||
+                      next->op == AGX_APPLE9_VIR_SUBGROUP_SHUFFLE ||
+                      next->op == AGX_APPLE9_VIR_SUBGROUP_ROTATE)
+                     ins->dst.cache = 1u;
+               } else if (agx_apple9_instr_is_pure_alu(next) ||
+                          next->op == AGX_APPLE9_VIR_SUBGROUP_REDUCE ||
+                          next->op == AGX_APPLE9_VIR_SUBGROUP_SHUFFLE ||
+                          next->op == AGX_APPLE9_VIR_SUBGROUP_ROTATE ||
+                          next->op == AGX_APPLE9_VIR_PREDICATE_COMPARE) {
                   ins->dst.cache = 1u;
-                  break;
                }
                break;
             }
             if (a9_dst_is_gpr(next->dst)) {
-               unsigned nd0 = next->dst.value;
-               unsigned ndw = next->dst.comps;
-               for (unsigned c = 0; c < dw; ++c) {
-                  if (d0 + c >= nd0 && d0 + c < nd0 + ndw)
-                     live_lanes &= (uint8_t)~(1u << c);
+               bool nd_half = next->dst.half && next->dst.comps == 1;
+               unsigned ndh0 = nd_half ? a9_hreg(next->dst.value, next->dst.hi)
+                                       : next->dst.value * 2u;
+               unsigned ndhw = nd_half ? 1u : next->dst.comps * 2u;
+               for (unsigned c = 0; c < dhw; ++c) {
+                  if (dh0 + c >= ndh0 && dh0 + c < ndh0 + ndhw)
+                     live_hmask &= ~(1u << c);
                }
             }
          }
