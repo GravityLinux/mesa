@@ -12,6 +12,7 @@
  */
 
 #include "apple9_ra_spill.h"
+#include "apple9_ra_internal.h"
 #include "apple9_ra_sched.h"
 #include "gravity/debug.h"
 #include "util/bitscan.h"
@@ -369,6 +370,7 @@ struct spill_ctx {
    uint32_t ip;
    BITSET_WORD *S;
    uint8_t *widths;
+   uint8_t *hwidths;
    struct agx_apple9_vir_instr **remat;
 
    unsigned k, n, spill_base;
@@ -390,7 +392,7 @@ spill_block(struct spill_ctx *ctx, const struct agx_apple9_block *block)
 static inline unsigned
 node_size(const struct spill_ctx *ctx, unsigned node)
 {
-   return ctx->widths[node];
+   return ctx->hwidths[node];
 }
 
 /* -------------------------------------------------------------------------
@@ -524,6 +526,7 @@ insert_reload_at(struct spill_ctx *ctx, struct agx_apple9_block *block,
          return;
       }
       copy->dst = a9_dst_ssa(node, ctx->widths[node]);
+      copy->dst.half = orig->dst.half;
       copy->dst.dead_mask = orig->dst.dead_mask;
       vir_insert_at(ctx->program, block, before, copy);
       return;
@@ -1650,7 +1653,7 @@ apple9_ra_spill(struct agx_apple9_vir_program *program,
                             opts.remat_only ? 0u : opts.spill_reserved_gprs);
    if (reserved >= opts.max_gprs)
       return false;
-   unsigned k = opts.max_gprs - reserved;
+   unsigned k = 2u * (opts.max_gprs - reserved);
    unsigned n = program->value_count, n_alloc = MAX2(n, 1u);
 
    void *memctx = ralloc_context(NULL);
@@ -1660,21 +1663,24 @@ apple9_ra_spill(struct agx_apple9_vir_program *program,
    struct agx_apple9_block **cfg_blocks =
       rzalloc_array(memctx, struct agx_apple9_block *, num_blocks);
    BITSET_WORD *is_pub = BITSET_RZALLOC(memctx, n_alloc);
-   if (!cfg_blocks || !is_pub)
+   BITSET_WORD *is_half = BITSET_RZALLOC(memctx, n_alloc);
+   if (!cfg_blocks || !is_pub || !is_half)
       goto oom;
    agx_apple9_foreach_block(program, b) {
       if (b->cfg_active && b->cfg_index < num_blocks)
          cfg_blocks[b->cfg_index] = b;
    }
    agx_apple9_collect_pub_ssa(program, is_pub);
+   apple9_ra_compute_half_values(program, is_half);
 
    BITSET_WORD *direct_lanes = apple9_ra_build_direct_lanes(program, is_pub, memctx, n);
    BITSET_WORD *phi_srcs = BITSET_RZALLOC(memctx, n_alloc);
    uint8_t *widths = rzalloc_array(memctx, uint8_t, n_alloc);
+   uint8_t *hwidths = rzalloc_array(memctx, uint8_t, n_alloc);
    dist_t *next_uses = rzalloc_array(memctx, dist_t, n_alloc);
    struct agx_apple9_vir_instr **remat =
       rzalloc_array(memctx, struct agx_apple9_vir_instr *, n_alloc);
-   if (!direct_lanes || !phi_srcs || !widths || !next_uses || !remat)
+   if (!direct_lanes || !phi_srcs || !widths || !hwidths || !next_uses || !remat)
       goto oom;
 
    for (unsigned v = 0; v < n; ++v)
@@ -1699,6 +1705,11 @@ apple9_ra_spill(struct agx_apple9_vir_program *program,
             widths[I->dst.value] = I->dst.comps;
       }
    }
+   for (unsigned v = 0; v < n; ++v) {
+      hwidths[v] = (widths[v] == 1 && BITSET_TEST(is_half, v))
+                      ? 1u
+                      : (uint8_t)(2u * widths[v]);
+   }
    for (unsigned bi = 0; bi < num_blocks; ++bi) {
       agx_apple9_foreach_instr_in_block(cfg_blocks[bi], I) {
          if (can_remat_leaf(I, is_pub, direct_lanes, phi_srcs,
@@ -1719,7 +1730,7 @@ apple9_ra_spill(struct agx_apple9_vir_program *program,
          uint32_t dests[8];
          unsigned nd = vir_instr_dests(I, is_pub, direct_lanes, n, dests);
          for (unsigned d = 0; d < nd; ++d)
-            needed += widths[dests[d]];
+            needed += hwidths[dests[d]];
          for (unsigned s = 0; s < agx_apple9_vir_nr_srcs(I); ++s) {
             uint32_t sv = agx_apple9_vir_src(I, s);
             if (!is_tracked_gpr(sv, n, is_pub))
@@ -1728,7 +1739,7 @@ apple9_ra_spill(struct agx_apple9_vir_program *program,
             for (unsigned prev = 0; prev < s; ++prev)
                dup |= (agx_apple9_vir_src(I, prev) == sv);
             if (!dup)
-               needed += widths[sv];
+               needed += hwidths[sv];
          }
          minimum = MAX2(minimum, needed);
       }
@@ -1772,7 +1783,8 @@ apple9_ra_spill(struct agx_apple9_vir_program *program,
       .memctx = memctx, .program = program, .state = state, .opts = &opts,
       .cfg_blocks = cfg_blocks, .num_blocks = num_blocks,
       .is_pub = is_pub, .direct_lanes = direct_lanes,
-      .W = W, .S = S, .next_uses = next_uses, .widths = widths, .remat = remat,
+      .W = W, .S = S, .next_uses = next_uses, .widths = widths, .hwidths = hwidths,
+      .remat = remat,
       .k = k, .n = n, .spill_base = spill_base, .blocks = blocks,
       .loop_end = loop_end, .freq = freq, .members = members,
       .local_nu = local_nu, .local_touched = local_touched,

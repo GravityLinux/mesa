@@ -74,8 +74,8 @@ apple9_ra_schedule_resources(const struct agx_apple9_vir_instr *ins,
    }
    if (agx_apple9_instr_is_pure_alu(ins) ||
        ins->op == AGX_APPLE9_VIR_MOV || ins->op == AGX_APPLE9_VIR_COLLECT ||
-       ins->op == AGX_APPLE9_VIR_SPLIT || ins->op == AGX_APPLE9_VIR_PHI ||
-       ins->op == AGX_APPLE9_VIR_ENTRY_REG)
+       ins->op == AGX_APPLE9_VIR_SPLIT || ins->op == AGX_APPLE9_VIR_PACK_2X16 ||
+       ins->op == AGX_APPLE9_VIR_PHI || ins->op == AGX_APPLE9_VIR_ENTRY_REG)
       return;
    if (a9_dst_is_pub(ins->dst)) {
       *reads |= APPLE9_RA_SCHED_PUBLICATION;

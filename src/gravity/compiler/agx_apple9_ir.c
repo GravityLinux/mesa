@@ -994,10 +994,10 @@ a9_emit_device_load(struct agx_apple9_vir_program *program, unsigned binding,
       return AGX_APPLE9_VREG_INVALID;
 
    if (!((bits == 32 && components >= 1 && components <= 4) ||
-         (bits == 16 && (components == 2 || components == 4))))
+         (bits == 16 && (components == 1 || components == 2 || components == 4))))
       return AGX_APPLE9_VREG_INVALID;
 
-   const unsigned gprs = bits == 16 ? components / 2 : components;
+   const unsigned gprs = bits == 16 ? MAX2(components / 2u, 1u) : components;
    struct agx_apple9_vir_instr *ins =
       a9_emit_raw(program, AGX_APPLE9_VIR_DEVICE_LOAD, gprs, &index, 1, binding);
    if (!ins)
@@ -1009,7 +1009,7 @@ a9_emit_device_load(struct agx_apple9_vir_program *program, unsigned binding,
    if (bits == 16) {
       ins->u.mem.bits = 16;
       ins->u.mem.components = components;
-      ins->u.mem.index_shift = components == 4 ? 3 : 2;
+      ins->u.mem.index_shift = components == 4 ? 3 : components == 2 ? 2 : 1;
    } else if (components > 1) {
       ins->u.mem.index_shift = components == 2 ? 3 : 4;
    }

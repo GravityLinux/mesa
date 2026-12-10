@@ -273,9 +273,9 @@ apple9_lower_memory_pack(nir_builder *b, nir_alu_instr *alu, void *data)
             break;
          }
       }
-      value = nir_ior(b, nir_u2u32(b, nir_ssa_for_alu_src(b, alu, 0)),
-                        nir_ishl_imm(b, nir_u2u32(b, nir_ssa_for_alu_src(b, alu, 1)), 16));
-      break;
+      /* Keep non-identity pack_32_2x16_split for VIR_PACK_2X16 so half-reg RA
+       * can coalesce (lo, hi) directly into (rNl, rNh). */
+      return false;
    }
    case nir_op_unpack_32_2x16_split_x:
       value = nir_u2u16(b, nir_ssa_for_alu_src(b, alu, 0));

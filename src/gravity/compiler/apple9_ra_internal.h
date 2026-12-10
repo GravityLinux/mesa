@@ -138,23 +138,30 @@ hreg_test_gpr_any(const uint64_t m[3], unsigned r)
    return hreg_test(m, r * 2u) || hreg_test(m, r * 2u + 1u);
 }
 
+void
+apple9_ra_compute_half_values(const struct agx_apple9_vir_program *program,
+                              BITSET_WORD *is_half);
+
 bool
 apple9_ra_lower_phi_edges(struct agx_apple9_vir_program *program,
                           struct agx_apple9_block *const *cfg_blocks,
                           unsigned num_blocks,
                           const struct apple9_ra_liveness_info *liveness,
                           const struct apple9_ra_spill_state *spill,
-                          const uint8_t *phys,
+                          const uint8_t *phys_hreg,
+                          const BITSET_WORD *is_half,
                           const struct apple9_ra_assignment *assign,
-                          unsigned reserved, unsigned bound);
+                          unsigned reserved, unsigned bound,
+                          bool has_half_mem);
 
 bool
 apple9_ra_lower_to_physical_vir(struct agx_apple9_vir_program *program,
-                                const uint8_t *ssa_phys,
+                                const uint8_t *ssa_phys_hreg,
+                                const BITSET_WORD *is_half,
                                 const struct apple9_ra_spill_state *spill,
                                 const uint16_t *mem_slot, unsigned frame_words,
                                 unsigned reserved, unsigned peak_gprs,
-                                unsigned bound,
+                                unsigned bound, bool has_half_mem,
                                 struct apple9_ra_assign_result *result,
                                 const char **error);
 

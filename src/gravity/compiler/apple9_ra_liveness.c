@@ -5,6 +5,7 @@
 
 #include "apple9_ra_sched.h"
 #include "apple9_ra_assign.h"
+#include "apple9_ra_internal.h"
 #include "apple9_ra_spill.h"
 #include "agx_compile.h"
 
@@ -1029,15 +1030,256 @@ apple9_ra_liveness(struct agx_apple9_vir_program *p,
    return apple9_ra_liveness_run(p, &cfg);
 }
 
+static bool
+apple9_ra_def_supports_half(const struct agx_apple9_vir_instr *ins)
+{
+   if (!a9_dst_is_ssa(ins->dst) || ins->dst.comps != 1)
+      return false;
+
+   switch (ins->op) {
+   case AGX_APPLE9_VIR_PHI:
+   case AGX_APPLE9_VIR_MOV:
+   case AGX_APPLE9_VIR_HADD:
+   case AGX_APPLE9_VIR_HSUB:
+   case AGX_APPLE9_VIR_HMUL:
+   case AGX_APPLE9_VIR_HMUL_MIXED:
+   case AGX_APPLE9_VIR_HFMA:
+   case AGX_APPLE9_VIR_HMIN:
+   case AGX_APPLE9_VIR_HMAX:
+   case AGX_APPLE9_VIR_HRCP:
+   case AGX_APPLE9_VIR_HRSQ:
+   case AGX_APPLE9_VIR_HEXP2:
+   case AGX_APPLE9_VIR_HLOG2:
+   case AGX_APPLE9_VIR_HFLOOR:
+   case AGX_APPLE9_VIR_HCEIL:
+   case AGX_APPLE9_VIR_HTRUNC:
+   case AGX_APPLE9_VIR_HROUND_EVEN:
+   case AGX_APPLE9_VIR_U2F16:
+   case AGX_APPLE9_VIR_I2F16:
+   case AGX_APPLE9_VIR_U16_2F16:
+   case AGX_APPLE9_VIR_I16_2F16:
+   case AGX_APPLE9_VIR_F2I16:
+   case AGX_APPLE9_VIR_F2U16:
+      return true;
+   case AGX_APPLE9_VIR_FSAT:
+      return ins->half_op && ins->nr_srcs >= 1 &&
+             !ins->srcs[0].abs && !ins->srcs[0].neg;
+   case AGX_APPLE9_VIR_HALF_CONV:
+      return !(ins->immediate & (AGX_APPLE9_HALF_CONV_WIDEN |
+                                 AGX_APPLE9_HALF_CONV_DST_HI));
+   case AGX_APPLE9_VIR_GET_SR:
+      return ins->u.sr.is_16bit && ins->immediate <= 0xffu;
+   case AGX_APPLE9_VIR_IMM:
+      return ins->immediate <= 0xffffu;
+   case AGX_APPLE9_VIR_SELECT:
+      return ins->dst.half &&
+             !(ins->select_float_immediates &&
+               (ins->srcs[2].kind == A9_LOC_IMM ||
+                ins->srcs[3].kind == A9_LOC_IMM));
+   case AGX_APPLE9_VIR_IADD:
+   case AGX_APPLE9_VIR_ISUB:
+      return ins->dst.half && !ins->saturate && !ins->immediate;
+   case AGX_APPLE9_VIR_IAND:
+   case AGX_APPLE9_VIR_IANDN:
+   case AGX_APPLE9_VIR_IOR:
+   case AGX_APPLE9_VIR_IXOR:
+      return ins->dst.half && !a9_dst_is_pub(ins->dst) && ins->nr_srcs == 2 &&
+             ins->srcs[0].kind != A9_LOC_UNIFORM &&
+             ins->srcs[1].kind != A9_LOC_UNIFORM;
+   case AGX_APPLE9_VIR_DEVICE_LOAD:
+   case AGX_APPLE9_VIR_SHARED_LOAD: {
+      const unsigned mem_comps =
+         ins->u.mem.components ? ins->u.mem.components : ins->dst.comps;
+      return ins->u.mem.bits == 16 && mem_comps == 1;
+   }
+   default:
+      return false;
+   }
+}
+
+static bool
+apple9_ra_src_supports_half(const struct agx_apple9_vir_instr *ins, unsigned s)
+{
+   struct a9_src src = a9_src_at(ins, s);
+   if (src.hi)
+      return false;
+
+   switch (ins->op) {
+   case AGX_APPLE9_VIR_PACK_2X16:
+      return s < 2;
+   case AGX_APPLE9_VIR_HADD:
+   case AGX_APPLE9_VIR_HSUB:
+   case AGX_APPLE9_VIR_HMUL:
+   case AGX_APPLE9_VIR_HFMA:
+   case AGX_APPLE9_VIR_HMIN:
+   case AGX_APPLE9_VIR_HMAX:
+      return true;
+   case AGX_APPLE9_VIR_HMUL_MIXED:
+      return s == 1;
+   case AGX_APPLE9_VIR_HRCP:
+   case AGX_APPLE9_VIR_HRSQ:
+   case AGX_APPLE9_VIR_HSQRT_FACTOR:
+   case AGX_APPLE9_VIR_HEXP2:
+   case AGX_APPLE9_VIR_HLOG2:
+   case AGX_APPLE9_VIR_HFLOOR:
+   case AGX_APPLE9_VIR_HCEIL:
+   case AGX_APPLE9_VIR_HTRUNC:
+   case AGX_APPLE9_VIR_HROUND_EVEN:
+   case AGX_APPLE9_VIR_HRCP_F32:
+      return s == 0;
+   case AGX_APPLE9_VIR_FSAT:
+      return s == 0 && ins->half_op && !src.abs && !src.neg;
+   case AGX_APPLE9_VIR_U16_2F16:
+   case AGX_APPLE9_VIR_I16_2F16:
+      return s == 0;
+   case AGX_APPLE9_VIR_UNPACK_HALF:
+      return s == 0 && ins->immediate == 0;
+   case AGX_APPLE9_VIR_HALF_CONV:
+      return s == 0 && (ins->immediate & AGX_APPLE9_HALF_CONV_WIDEN) &&
+             !(ins->immediate & (AGX_APPLE9_HALF_CONV_BFLOAT |
+                                 AGX_APPLE9_HALF_CONV_SRC_HI));
+   case AGX_APPLE9_VIR_PREDICATE_COMPARE:
+      return s < 2 && ins->half_op;
+   case AGX_APPLE9_VIR_SELECT:
+      if (s < 2)
+         return ins->half_op && !src.abs && !src.neg;
+      if (s < 4)
+         return ins->dst.half;
+      return false;
+   case AGX_APPLE9_VIR_IAND:
+   case AGX_APPLE9_VIR_IANDN:
+   case AGX_APPLE9_VIR_IOR:
+   case AGX_APPLE9_VIR_IXOR:
+      return s < 2 && ins->dst.half && !a9_dst_is_pub(ins->dst) &&
+             ins->nr_srcs == 2 && ins->srcs[0].kind != A9_LOC_UNIFORM &&
+             ins->srcs[1].kind != A9_LOC_UNIFORM;
+   case AGX_APPLE9_VIR_IADD:
+   case AGX_APPLE9_VIR_ISUB:
+      return s < 2 && !ins->saturate && !ins->immediate &&
+             (ins->dst.half || src.half);
+   case AGX_APPLE9_VIR_IMAD:
+      return s < 3 && !ins->saturate && !ins->immediate && src.half &&
+             (s == 0 || !src.sext);
+   case AGX_APPLE9_VIR_FMA:
+      return s < 3 && src.half && !src.sext;
+   case AGX_APPLE9_VIR_FADD:
+   case AGX_APPLE9_VIR_FSUB:
+   case AGX_APPLE9_VIR_FMUL:
+      return s < 2 && !a9_dst_is_pub(ins->dst) && src.half && !src.sext;
+   case AGX_APPLE9_VIR_DEVICE_STORE:
+   case AGX_APPLE9_VIR_SHARED_STORE:
+      return s == 0 && ins->u.mem.bits == 16 && ins->u.mem.components == 1;
+   case AGX_APPLE9_VIR_LOCAL_STORE:
+      return s == 0 && ins->u.mem.bits == 16;
+   default:
+      return false;
+   }
+}
+
+void
+apple9_ra_compute_half_values(const struct agx_apple9_vir_program *program,
+                              BITSET_WORD *is_half)
+{
+   unsigned vcount = program ? program->value_count : 0u;
+   if (!vcount || !is_half)
+      return;
+   memset(is_half, 0, BITSET_WORDS(vcount) * sizeof(BITSET_WORD));
+
+   /* Pass 1: seed all single-component defs whose opcode supports 16-bit
+    * half-register destinations (plus PHI/MOV, refined below). */
+   agx_apple9_foreach_block(program, b) {
+      if (!b->cfg_active)
+         continue;
+      agx_apple9_foreach_instr_in_block(b, ins) {
+         if (apple9_ra_def_supports_half(ins) && ins->dst.value < vcount)
+            BITSET_SET(is_half, ins->dst.value);
+      }
+   }
+
+   /* Pass 2: disqualify any value consumed by a non-half-capable use. */
+   agx_apple9_foreach_block(program, b) {
+      if (!b->cfg_active)
+         continue;
+      agx_apple9_foreach_instr_in_block(b, ins) {
+         if (ins->op == AGX_APPLE9_VIR_PHI)
+            continue;
+         if (ins->op == AGX_APPLE9_VIR_MOV && ins->dst.comps == 1 &&
+             ins->nr_srcs == 1)
+            continue;
+         unsigned ns = agx_apple9_vir_nr_srcs(ins);
+         for (unsigned s = 0; s < ns; ++s) {
+            struct a9_src src = a9_src_at(ins, s);
+            if (!a9_src_is_ssa(src) || src.value >= vcount)
+               continue;
+            if (!apple9_ra_src_supports_half(ins, s))
+               BITSET_CLEAR(is_half, src.value);
+         }
+      }
+   }
+
+   /* Pass 3: fixed-point width agreement across VIR_PHI and scalar VIR_MOV
+    * so every edge/move transfers matching register widths. */
+   bool changed = true;
+   while (changed) {
+      changed = false;
+      agx_apple9_foreach_block(program, b) {
+         if (!b->cfg_active)
+            continue;
+         agx_apple9_foreach_instr_in_block(b, ins) {
+            bool is_phi = ins->op == AGX_APPLE9_VIR_PHI;
+            bool is_mov = ins->op == AGX_APPLE9_VIR_MOV &&
+                          ins->dst.comps == 1 && ins->nr_srcs == 1;
+            if (!is_phi && !is_mov)
+               continue;
+
+            bool dst_half = a9_dst_is_ssa(ins->dst) && ins->dst.comps == 1 &&
+                            ins->dst.value < vcount &&
+                            BITSET_TEST(is_half, ins->dst.value);
+            unsigned ns = agx_apple9_vir_nr_srcs(ins);
+            bool all_srcs_half = dst_half;
+            for (unsigned s = 0; s < ns && all_srcs_half; ++s) {
+               struct a9_src src = a9_src_at(ins, s);
+               if (!a9_src_is_ssa(src) || src.value >= vcount || src.hi ||
+                   !BITSET_TEST(is_half, src.value))
+                  all_srcs_half = false;
+            }
+            if (all_srcs_half)
+               continue;
+
+            if (dst_half) {
+               BITSET_CLEAR(is_half, ins->dst.value);
+               changed = true;
+            }
+            for (unsigned s = 0; s < ns; ++s) {
+               struct a9_src src = a9_src_at(ins, s);
+               if (a9_src_is_ssa(src) && src.value < vcount &&
+                   BITSET_TEST(is_half, src.value)) {
+                  BITSET_CLEAR(is_half, src.value);
+                  changed = true;
+               }
+            }
+         }
+      }
+   }
+}
+
 unsigned
 apple9_ra_calc_gpr_demand(const struct agx_apple9_vir_program *program,
                           const struct apple9_ra_liveness_info *liveness,
                           const struct apple9_ra_spill_state *spill,
                           unsigned reserved, unsigned *min_single_insn_out)
 {
-   unsigned max_demand = reserved, min_single = reserved;
+   unsigned max_hdemand = reserved * 2u;
+   unsigned max_fixed = reserved, min_single = reserved;
    unsigned vcount = program->value_count;
    uint8_t *def_w = NULL;
+   BITSET_WORD *is_half = NULL;
+
+   if (vcount > 0) {
+      is_half = calloc(BITSET_WORDS(vcount), sizeof(BITSET_WORD));
+      if (is_half)
+         apple9_ra_compute_half_values(program, is_half);
+   }
 
    if (min_single_insn_out && vcount > 0 && (def_w = malloc(vcount))) {
       memset(def_w, 1, vcount);
@@ -1052,47 +1294,61 @@ apple9_ra_calc_gpr_demand(const struct agx_apple9_vir_program *program,
       }
    }
 
+   const unsigned hres = reserved * 2u;
    agx_apple9_foreach_block(program, b) {
       if (!b->cfg_active)
          continue;
 
-      unsigned demand = reserved, late_kill = 0;
-      U_SPARSE_BITSET_FOREACH_SET(&liveness->live_in[b->cfg_index], v)
-         demand += !apple9_ra_value_is_mem(spill, v);
-      max_demand = MAX2(max_demand, demand);
+      unsigned hdemand = hres, late_hkill = 0;
+      U_SPARSE_BITSET_FOREACH_SET(&liveness->live_in[b->cfg_index], v) {
+         if (!apple9_ra_value_is_mem(spill, v))
+            hdemand += (is_half && v < vcount && BITSET_TEST(is_half, v)) ? 1u : 2u;
+      }
+      max_hdemand = MAX2(max_hdemand, hdemand);
 
       agx_apple9_foreach_instr_in_block(b, ins) {
          if (ins->op == AGX_APPLE9_VIR_PHI)
             continue;
 
          if (ins->op == AGX_APPLE9_VIR_ENTRY_REG) {
-            max_demand = MAX2(max_demand, ins->immediate + 1u);
+            max_fixed = MAX2(max_fixed, ins->immediate + 1u);
             min_single = MAX2(min_single, ins->immediate + 1u);
          } else if (ins->op == AGX_APPLE9_VIR_ABI_RETURN) {
             for (unsigned s = 0; s < ins->nr_srcs; ++s) {
                unsigned r = a9_src_at(ins, s).abi_reg;
-               max_demand = MAX2(max_demand, r);
+               max_fixed = MAX2(max_fixed, r);
                min_single = MAX2(min_single, r);
             }
          }
 
          const bool dst_gpr = a9_dst_is_ssa(ins->dst) &&
                               !apple9_ra_value_is_mem(spill, ins->dst.value);
+         const unsigned dst_hw =
+            !dst_gpr ? 0u
+            : (ins->dst.comps == 1 && is_half && ins->dst.value < vcount &&
+               BITSET_TEST(is_half, ins->dst.value))
+                 ? 1u
+                 : (2u * ins->dst.comps);
          if (!agx_apple9_vir_is_pseudo(ins) && ins->op != AGX_APPLE9_VIR_ENTRY_REG) {
             if (dst_gpr)
-               max_demand = MAX2(max_demand, reserved + ins->dst.comps);
+               max_hdemand = MAX2(max_hdemand, hres + dst_hw);
             for (unsigned s = 0; s < ins->nr_srcs; ) {
                unsigned w = apple9_ra_source_width(ins, s);
                struct a9_src src = a9_src_at(ins, s);
-               if (a9_src_is_ssa(src) && !apple9_ra_value_is_mem(spill, src.value))
-                  max_demand = MAX2(max_demand, reserved + w);
+               if (a9_src_is_ssa(src) && !apple9_ra_value_is_mem(spill, src.value)) {
+                  unsigned shw = (w == 1 && is_half && src.value < vcount &&
+                                  BITSET_TEST(is_half, src.value))
+                                    ? 1u
+                                    : (2u * w);
+                  max_hdemand = MAX2(max_hdemand, hres + shw);
+               }
                s += w;
             }
          }
 
-         demand = (demand > reserved + late_kill) ? demand - late_kill : reserved;
-         late_kill = 0;
-         unsigned insn_need = reserved + (dst_gpr ? ins->dst.comps : 0u);
+         hdemand = (hdemand > hres + late_hkill) ? hdemand - late_hkill : hres;
+         late_hkill = 0;
+         unsigned insn_hneed = hres + dst_hw;
 
          if (ins->op == AGX_APPLE9_VIR_SPLIT) {
             unsigned comps = ins->dst.comps;
@@ -1101,8 +1357,8 @@ apple9_ra_calc_gpr_demand(const struct agx_apple9_vir_program *program,
                uint32_t s0 = agx_apple9_vir_src(ins, 0);
                for (unsigned c = 0; c < comps; ++c) {
                   if (s0 != AGX_APPLE9_VREG_INVALID &&
-                      !apple9_ra_value_is_mem(spill, s0 + c) && demand > reserved)
-                     demand--;
+                      !apple9_ra_value_is_mem(spill, s0 + c) && hdemand >= hres + 2u)
+                     hdemand -= 2u;
                }
             }
             for (unsigned c = 0; c < comps; ++c) {
@@ -1110,10 +1366,11 @@ apple9_ra_calc_gpr_demand(const struct agx_apple9_vir_program *program,
                    !a9_dst_is_ssa(ins->dst) ||
                    apple9_ra_value_is_mem(spill, ins->dst.value + c))
                   continue;
-               demand++;
+               hdemand += 2u;
             }
-            max_demand = MAX2(max_demand, demand);
-            min_single = MAX2(min_single, zero_copy ? insn_need : insn_need + comps);
+            max_hdemand = MAX2(max_hdemand, hdemand);
+            unsigned split_hneed = zero_copy ? insn_hneed : (insn_hneed + 2u * comps);
+            min_single = MAX2(min_single, (split_hneed + 1u) / 2u);
             continue;
          }
 
@@ -1127,28 +1384,40 @@ apple9_ra_calc_gpr_demand(const struct agx_apple9_vir_program *program,
                dup |= (agx_apple9_vir_src(ins, p) == src.value);
             if (dup)
                continue;
-            insn_need += (def_w && src.value < vcount) ? def_w[src.value] : 1u;
+            unsigned w = (def_w && src.value < vcount) ? def_w[src.value] : 1u;
+            unsigned shw = (w == 1 && is_half && src.value < vcount &&
+                            BITSET_TEST(is_half, src.value))
+                              ? 1u
+                              : (2u * w);
+            insn_hneed += shw;
             if (src.kill) {
-               late_kill += (ins->op == AGX_APPLE9_VIR_MOV &&
-                             ins->dst.comps > 1 && nr_srcs == 1)
-                               ? ins->dst.comps : 1u;
+               if (ins->op == AGX_APPLE9_VIR_MOV &&
+                   ins->dst.comps > 1 && nr_srcs == 1)
+                  late_hkill += 2u * ins->dst.comps;
+               else
+                  late_hkill += (is_half && src.value < vcount &&
+                                 BITSET_TEST(is_half, src.value))
+                                   ? 1u
+                                   : 2u;
             }
          }
 
          if (dst_gpr) {
             for (unsigned c = 0; c < ins->dst.comps; ++c) {
-               demand++;
+               unsigned chw = (ins->dst.comps == 1) ? dst_hw : 2u;
+               hdemand += chw;
                if (c < 8 && (ins->dst.dead_mask & (1u << c)))
-                  late_kill++;
+                  late_hkill += chw;
             }
          }
-         max_demand = MAX2(max_demand, demand);
-         min_single = MAX2(min_single, insn_need);
+         max_hdemand = MAX2(max_hdemand, hdemand);
+         min_single = MAX2(min_single, (insn_hneed + 1u) / 2u);
       }
    }
 
+   free(is_half);
    free(def_w);
    if (min_single_insn_out)
       *min_single_insn_out = min_single;
-   return max_demand;
+   return MAX2((max_hdemand + 1u) / 2u, max_fixed);
 }

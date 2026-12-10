@@ -5,6 +5,7 @@
 
 #include "test-apple9-helpers.h"
 #include "apple9_ra_assign.h"
+#include "apple9_ra_sched.h"
 #include "compiler/glsl_types.h"
 #include "compiler/nir/nir_builder.h"
 
@@ -1266,6 +1267,148 @@ TEST(Apple9SharedDedup, ScalarSharedLoadsDeduplicateAcrossCmatMuladd)
          }
       }
       EXPECT_EQ(cmat_in_if, 2u);
+      free(part.binary);
+      ralloc_free(b.shader);
+   }
+
+   glsl_type_singleton_decref();
+}
+
+TEST(Apple9Opt, HalfRegisterPackUnpackSplitEndToEnd)
+{
+   glsl_type_singleton_init_or_ref();
+
+   /* 1. VIR opt pass: USHR(x, 16) feeding native 16-bit consumers (HADD,
+    *    PACK_2X16, SELECT.half) must fold directly into .hi=1 so USHR dies. */
+   {
+      agx_apple9_vir_program p;
+      agx_apple9_vir_init(&p);
+      auto *b0 = agx_apple9_block_create(&p);
+      agx_apple9_block_begin(&p, b0);
+
+      uint32_t gid = agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_GET_SR, nullptr, 0, 0xa0);
+      agx_apple9_device_load_contract dlc = {
+         .index_kind = AGX_APPLE9_DEVICE_LOAD_INDEX_RETAINED_GPR,
+         .scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_AUTO,
+      };
+      uint32_t w0 = a9_emit_device_load(&p, 0, gid, 1, 32, &dlc);
+      uint32_t w1 = a9_emit_device_load(&p, 1, gid, 1, 32, &dlc);
+      ASSERT_NE(w0, AGX_APPLE9_VREG_INVALID);
+      ASSERT_NE(w1, AGX_APPLE9_VREG_INVALID);
+      uint32_t hi0 = agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_USHR, &w0, 1, 16);
+      uint32_t hi1 = agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_USHR, &w1, 1, 16);
+      uint32_t s_add[2] = {hi0, hi1};
+      uint32_t sum_hi = agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_HADD, s_add, 2, 0);
+      uint32_t s_lo[2] = {w0, w1};
+      uint32_t sum_lo = agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_HMUL, s_lo, 2, 0);
+      uint32_t s_pack[2] = {sum_lo, sum_hi};
+      uint32_t packed = agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_PACK_2X16, s_pack, 2, 0);
+      ASSERT_TRUE(agx_apple9_vir_emit_device_store(&p, 2, gid, &packed, 1, 32));
+      a9_test_cfg_init(&p, {b0});
+
+      ASSERT_TRUE(agx_apple9_optimize_vir_with_constants(&p, nullptr));
+      ASSERT_TRUE(apple9_ra_dce(&p));
+
+      unsigned ushr_cnt = 0, hi_src_cnt = 0;
+      agx_apple9_foreach_instr_global(&p, _blk, ins) {
+         if (ins->op == AGX_APPLE9_VIR_USHR)
+            ushr_cnt++;
+         if (ins->op == AGX_APPLE9_VIR_HADD) {
+            EXPECT_TRUE(ins->srcs[0].hi);
+            EXPECT_TRUE(ins->srcs[1].hi);
+            hi_src_cnt += 2;
+         }
+      }
+      EXPECT_EQ(ushr_cnt, 0u);
+      EXPECT_EQ(hi_src_cnt, 2u);
+
+      const char *reason = nullptr;
+      ASSERT_TRUE(agx_apple9_allocate_shared(&p, &reason)) << (reason ?: "");
+      agx_apple9_foreach_instr_global(&p, _blk, ins) {
+         agx_apple9_packed_instruction packed_ins;
+         ASSERT_TRUE(agx_apple9_pack_vir_instruction(ins, &packed_ins, &reason))
+            << (reason ?: "");
+      }
+      agx_apple9_vir_finish(&p);
+   }
+
+   /* 2. End-to-end NIR compute shader: unpack_32_2x16_split_{x,y} -> FP16 ALU
+    *    + 16-bit bcsel -> pack_32_2x16_split compiles, validates, and packs
+    *    compactly without USHR/ISHL/EXTR repack overhead. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &apple9_nir_options, "half_pack_unpack_split");
+      b.shader->info.workgroup_size[0] = 32;
+      b.shader->info.workgroup_size[1] = 1;
+      b.shader->info.workgroup_size[2] = 1;
+
+      nir_def *gid = nir_channel(&b, nir_load_local_invocation_id(&b), 0);
+      nir_def *off = nir_ishl_imm(&b, gid, 2);
+      nir_def *w0 = nir_load_ssbo(&b, 1, 32, nir_imm_int(&b, 0), off, .align_mul = 4);
+      nir_def *w1 = nir_load_ssbo(&b, 1, 32, nir_imm_int(&b, 1), off, .align_mul = 4);
+
+      nir_def *a0 = nir_unpack_32_2x16_split_x(&b, w0);
+      nir_def *a1 = nir_unpack_32_2x16_split_y(&b, w0);
+      nir_def *b0 = nir_unpack_32_2x16_split_x(&b, w1);
+      nir_def *b1 = nir_unpack_32_2x16_split_y(&b, w1);
+
+      nir_def *sum_lo = nir_fadd(&b, a0, b0);
+      nir_def *sum_hi = nir_fmul(&b, a1, b1);
+      nir_def *sel_hi = nir_bcsel(&b, nir_flt(&b, a0, b0), sum_hi, sum_lo);
+      nir_def *packed = nir_pack_32_2x16_split(&b, sum_lo, sel_hi);
+
+      nir_store_ssbo(&b, packed, nir_imm_int(&b, 2), off, .align_mul = 4);
+
+      agx_shader_part part = {};
+      agx_apple9_compute_profile profile = {};
+      const char *reason = nullptr;
+      ASSERT_TRUE(agx_compile_apple9_tiny(b.shader, &part, &profile, &reason))
+         << (reason ?: "");
+      EXPECT_EQ(part.info.scratch_size, 0u);
+      EXPECT_LE(part.info.nr_gprs, 8u); /* 8-GPR hardware allocation quantum */
+      /* Compact binary: no USHR (12B) + no EXTR/ISHL/IOR (34B) repack! */
+      EXPECT_LE(part.info.main_size, 112u);
+      free(part.binary);
+      ralloc_free(b.shader);
+   }
+
+   /* 3. FP16-heavy compute shader with 24 simultaneously live FP16 accumulators
+    *    packs 2-per-GPR (well under 24 GPRs, zero spills). */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &apple9_nir_options, "fp16_many_accum");
+      b.shader->info.workgroup_size[0] = 32;
+      b.shader->info.workgroup_size[1] = 1;
+      b.shader->info.workgroup_size[2] = 1;
+
+      nir_def *gid = nir_channel(&b, nir_load_local_invocation_id(&b), 0);
+      nir_def *off = nir_ishl_imm(&b, gid, 2);
+      nir_def *w = nir_load_ssbo(&b, 1, 32, nir_imm_int(&b, 0), off, .align_mul = 4);
+      nir_def *x = nir_unpack_32_2x16_split_x(&b, w);
+      nir_def *y = nir_unpack_32_2x16_split_y(&b, w);
+
+      constexpr unsigned kAcc = 24;
+      nir_def *acc[kAcc];
+      for (unsigned i = 0; i < kAcc; ++i) {
+         nir_def *c = nir_imm_float16(&b, 1.0f + 0.0625f * i);
+         acc[i] = nir_ffma(&b, x, c, y);
+      }
+      for (unsigned i = 0; i < kAcc; ++i)
+         acc[i] = nir_ffma(&b, acc[i], y, acc[(i + 1) % kAcc]);
+
+      nir_def *sum = acc[0];
+      for (unsigned i = 1; i < kAcc; ++i)
+         sum = nir_fadd(&b, sum, acc[i]);
+      nir_def *out = nir_pack_32_2x16_split(&b, sum, acc[kAcc - 1]);
+      nir_store_ssbo(&b, out, nir_imm_int(&b, 1), off, .align_mul = 4);
+
+      agx_shader_part part = {};
+      agx_apple9_compute_profile profile = {};
+      const char *reason = nullptr;
+      ASSERT_TRUE(agx_compile_apple9_tiny(b.shader, &part, &profile, &reason))
+         << (reason ?: "");
+      EXPECT_EQ(part.info.scratch_size, 0u);
+      EXPECT_LE(part.info.nr_gprs, 20u);
       free(part.binary);
       ralloc_free(b.shader);
    }

@@ -1849,3 +1849,251 @@ TEST_F(Apple9RaTest, RematerializeUniformSrAndIterLeaves)
       apple9_ra_spill_state_finish(&st);
    }
 }
+
+TEST_F(Apple9RaTest, HalfRegisterPackingCutsGprFootprintAndPressure)
+{
+   /* 1. 16 simultaneously live FP16 scalars pack 2-per-GPR (both .lo and .hi)
+    *    into <= 10 32-bit GPRs instead of 17+. */
+   {
+      agx_apple9_vir_finish(&p);
+      agx_apple9_vir_init(&p);
+      auto *b0 = agx_apple9_block_create(&p);
+      agx_apple9_block_begin(&p, b0);
+
+      uint32_t gid = get_sr(0xa0);
+      agx_apple9_device_load_contract dlc = {
+         .index_kind = AGX_APPLE9_DEVICE_LOAD_INDEX_RETAINED_GPR,
+         .scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_AUTO,
+      };
+      uint32_t seed = a9_emit_device_load(&p, 0, gid, 1, 16, &dlc);
+      ASSERT_NE(seed, AGX_APPLE9_VREG_INVALID);
+
+      constexpr unsigned kLive = 16;
+      uint32_t vals[kLive];
+      uint32_t prev = seed;
+      for (unsigned i = 0; i < kLive; ++i) {
+         uint32_t k = imm(0x3c00u + i); /* FP16 constants */
+         uint32_t s[2] = {prev, k};
+         vals[i] = agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_HADD, s, 2, 0);
+         ASSERT_NE(vals[i], AGX_APPLE9_VREG_INVALID);
+         prev = vals[i];
+      }
+      /* Force all 16 FP16 values simultaneously live across a barrier. */
+      ASSERT_TRUE(agx_apple9_vir_emit_side_effect(
+         &p, AGX_APPLE9_VIR_WORKGROUP_BARRIER, nullptr, 0,
+         AGX_APPLE9_WORKGROUP_BARRIER_SHARED));
+      uint32_t acc = vals[0];
+      for (unsigned i = 1; i < kLive; ++i) {
+         uint32_t s[2] = {acc, vals[i]};
+         acc = agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_HADD, s, 2, 0);
+      }
+      ASSERT_TRUE(agx_apple9_vir_emit_device_store(&p, 0, gid, &acc, 1, 16));
+      a9_test_cfg_init(&p, {b0});
+
+      auto opts = validated_opts();
+      apple9_ra_assign_result res = {};
+      ASSERT_TRUE(apple9_ra_allocate_native(&p, &opts, &res)) << (res.error ?: "");
+      EXPECT_EQ(p.scratch_size, 0u);
+      EXPECT_LE(res.peak_live_gprs, 11u);
+      unsigned lo_defs = 0, hi_defs = 0;
+      agx_apple9_foreach_instr_global(&p, _b, ins) {
+         if (ins->op == AGX_APPLE9_VIR_HADD && a9_dst_is_gpr(ins->dst)) {
+            EXPECT_TRUE(ins->dst.half);
+            if (ins->dst.hi) hi_defs++;
+            else lo_defs++;
+         }
+      }
+      EXPECT_GT(lo_defs, 0u);
+      EXPECT_GT(hi_defs, 0u);
+      EXPECT_GT(verify_pack_all(&p), 0u);
+   }
+
+   /* 2. 120 simultaneously live FP16 values (> 96 GPRs!) must allocate cleanly
+    *    with ZERO spills inside the 96-GPR (192 half-register) file. */
+   {
+      agx_apple9_vir_finish(&p);
+      agx_apple9_vir_init(&p);
+      auto *b0 = agx_apple9_block_create(&p);
+      agx_apple9_block_begin(&p, b0);
+
+      uint32_t gid = get_sr(0xa0);
+      agx_apple9_device_load_contract dlc = {
+         .index_kind = AGX_APPLE9_DEVICE_LOAD_INDEX_RETAINED_GPR,
+         .scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_AUTO,
+      };
+      uint32_t seed = a9_emit_device_load(&p, 0, gid, 1, 16, &dlc);
+      ASSERT_NE(seed, AGX_APPLE9_VREG_INVALID);
+
+      constexpr unsigned kLive = 120;
+      uint32_t vals[kLive];
+      uint32_t prev = seed;
+      for (unsigned i = 0; i < kLive; ++i) {
+         uint32_t k = imm(0x3c00u + (i & 31u));
+         uint32_t s[2] = {prev, k};
+         vals[i] = agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_HADD, s, 2, 0);
+         ASSERT_NE(vals[i], AGX_APPLE9_VREG_INVALID);
+         prev = vals[i];
+      }
+      ASSERT_TRUE(agx_apple9_vir_emit_side_effect(
+         &p, AGX_APPLE9_VIR_WORKGROUP_BARRIER, nullptr, 0,
+         AGX_APPLE9_WORKGROUP_BARRIER_SHARED));
+      uint32_t acc = vals[0];
+      for (unsigned i = 1; i < kLive; ++i) {
+         uint32_t s[2] = {acc, vals[i]};
+         acc = agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_HADD, s, 2, 0);
+      }
+      ASSERT_TRUE(agx_apple9_vir_emit_device_store(&p, 0, gid, &acc, 1, 16));
+      a9_test_cfg_init(&p, {b0});
+
+      auto opts = validated_opts();
+      apple9_ra_assign_result res = {};
+      ASSERT_TRUE(apple9_ra_allocate_native(&p, &opts, &res)) << (res.error ?: "");
+      EXPECT_EQ(p.scratch_size, 0u);
+      EXPECT_EQ(res.num_spills_emitted, 0u);
+      EXPECT_LE(res.peak_live_gprs, 66u);
+      EXPECT_GT(verify_pack_all(&p), 0u);
+   }
+
+   /* 3. Tight GPR cap forcing 16-bit half-register spills/reloads must
+    *    validate cleanly and pack with sibling-safe bounce reloads/stores. */
+   {
+      agx_apple9_vir_finish(&p);
+      agx_apple9_vir_init(&p);
+      auto *b0 = agx_apple9_block_create(&p);
+      agx_apple9_block_begin(&p, b0);
+
+      uint32_t gid = get_sr(0xa0);
+      agx_apple9_device_load_contract dlc = {
+         .index_kind = AGX_APPLE9_DEVICE_LOAD_INDEX_RETAINED_GPR,
+         .scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_AUTO,
+      };
+      uint32_t seed = a9_emit_device_load(&p, 0, gid, 1, 16, &dlc);
+      ASSERT_NE(seed, AGX_APPLE9_VREG_INVALID);
+
+      constexpr unsigned kLive = 28;
+      uint32_t vals[kLive];
+      uint32_t prev = seed;
+      for (unsigned i = 0; i < kLive; ++i) {
+         uint32_t s[2] = {prev, seed};
+         vals[i] = agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_HADD, s, 2, 0);
+         ASSERT_NE(vals[i], AGX_APPLE9_VREG_INVALID);
+         prev = vals[i];
+      }
+      ASSERT_TRUE(agx_apple9_vir_emit_side_effect(
+         &p, AGX_APPLE9_VIR_WORKGROUP_BARRIER, nullptr, 0,
+         AGX_APPLE9_WORKGROUP_BARRIER_SHARED));
+      uint32_t acc = vals[0];
+      for (unsigned i = 1; i < kLive; ++i) {
+         uint32_t s[2] = {acc, vals[i]};
+         acc = agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_HADD, s, 2, 0);
+      }
+      ASSERT_TRUE(agx_apple9_vir_emit_device_store(&p, 0, gid, &acc, 1, 16));
+      a9_test_cfg_init(&p, {b0});
+
+      auto opts = validated_opts();
+      opts.max_gprs = 12u;
+      apple9_ra_assign_result res = {};
+      ASSERT_TRUE(apple9_ra_allocate_native(&p, &opts, &res)) << (res.error ?: "");
+      EXPECT_GT(p.scratch_size, 0u);
+      EXPECT_GT(res.num_spills_emitted, 0u);
+      EXPECT_GT(verify_pack_all(&p), 0u);
+   }
+}
+
+TEST_F(Apple9RaTest, HalfRegisterDiscardSiblingSafetyAndPackCoalescing)
+{
+   /* 1. Two 16-bit values packed into (rNl, rNh) where lo dies before hi:
+    *    lo's last use MUST NOT set src.kill (hardware .discard=1 invalidates
+    *    the whole 32-bit GPR), while hi's final use may safely kill rN. */
+   {
+      agx_apple9_vir_finish(&p);
+      agx_apple9_vir_init(&p);
+      auto *b0 = agx_apple9_block_create(&p);
+      agx_apple9_block_begin(&p, b0);
+
+      uint32_t gid = get_sr(0xa0);
+      agx_apple9_device_load_contract dlc = {
+         .index_kind = AGX_APPLE9_DEVICE_LOAD_INDEX_RETAINED_GPR,
+         .scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_AUTO,
+      };
+      uint32_t a = a9_emit_device_load(&p, 0, gid, 1, 16, &dlc);
+      uint32_t b = a9_emit_device_load(&p, 1, gid, 1, 16, &dlc);
+      ASSERT_NE(a, AGX_APPLE9_VREG_INVALID);
+      ASSERT_NE(b, AGX_APPLE9_VREG_INVALID);
+      uint32_t s1[2] = {a, a};
+      uint32_t c = agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_HADD, s1, 2, 0);
+      /* `a` dies here while `b` (packed in sibling half) is still live! */
+      uint32_t s2[2] = {c, b};
+      uint32_t d = agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_HMUL, s2, 2, 0);
+      ASSERT_TRUE(agx_apple9_vir_emit_device_store(&p, 0, gid, &d, 1, 16));
+      a9_test_cfg_init(&p, {b0});
+
+      auto opts = validated_opts();
+      opts.skip_schedule = true;
+      apple9_ra_assign_result res = {};
+      ASSERT_TRUE(apple9_ra_allocate_native(&p, &opts, &res)) << (res.error ?: "");
+
+      /* Find the two 16-bit loads and verify they packed into one GPR and that
+       * the HADD consuming `a` did NOT set kill while `b` remained live. */
+      unsigned gpr_a = UINT_MAX, gpr_b = UINT_MAX;
+      bool hi_a = false, hi_b = false;
+      agx_apple9_foreach_instr_global(&p, _b, ins) {
+         if (ins->op == AGX_APPLE9_VIR_DEVICE_LOAD && a9_dst_is_gpr(ins->dst)) {
+            if (gpr_a == UINT_MAX) { gpr_a = ins->dst.value; hi_a = ins->dst.hi; }
+            else { gpr_b = ins->dst.value; hi_b = ins->dst.hi; }
+         } else if (ins->op == AGX_APPLE9_VIR_HADD && gpr_a == gpr_b) {
+            EXPECT_FALSE(ins->srcs[0].kill);
+            EXPECT_FALSE(ins->srcs[1].kill);
+         }
+      }
+      EXPECT_EQ(gpr_a, gpr_b);
+      EXPECT_NE(hi_a, hi_b);
+      EXPECT_GT(verify_pack_all(&p), 0u);
+   }
+
+   /* 2. VIR_PACK_2X16 coalescing: lo -> rNl, hi -> rNh, packed -> rN with
+    *    zero copy instructions emitted! */
+   {
+      agx_apple9_vir_finish(&p);
+      agx_apple9_vir_init(&p);
+      auto *b0 = agx_apple9_block_create(&p);
+      agx_apple9_block_begin(&p, b0);
+
+      uint32_t gid = get_sr(0xa0);
+      agx_apple9_device_load_contract dlc = {
+         .index_kind = AGX_APPLE9_DEVICE_LOAD_INDEX_RETAINED_GPR,
+         .scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_AUTO,
+      };
+      uint32_t lo = a9_emit_device_load(&p, 0, gid, 1, 16, &dlc);
+      uint32_t hi = a9_emit_device_load(&p, 1, gid, 1, 16, &dlc);
+      ASSERT_NE(lo, AGX_APPLE9_VREG_INVALID);
+      ASSERT_NE(hi, AGX_APPLE9_VREG_INVALID);
+      uint32_t pair[2] = {lo, hi};
+      uint32_t packed = agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_PACK_2X16, pair, 2, 0);
+      ASSERT_NE(packed, AGX_APPLE9_VREG_INVALID);
+      ASSERT_TRUE(agx_apple9_vir_emit_device_store(&p, 0, gid, &packed, 1, 32));
+      a9_test_cfg_init(&p, {b0});
+
+      auto opts = validated_opts();
+      opts.skip_schedule = true;
+      apple9_ra_assign_result res = {};
+      ASSERT_TRUE(apple9_ra_allocate_native(&p, &opts, &res)) << (res.error ?: "");
+      EXPECT_EQ(res.num_copies_emitted, 0u);
+
+      unsigned gpr_lo = UINT_MAX, gpr_hi = UINT_MAX, gpr_st = UINT_MAX;
+      bool hi_lo = true, hi_hi = false;
+      agx_apple9_foreach_instr_global(&p, _b, ins) {
+         if (ins->op == AGX_APPLE9_VIR_DEVICE_LOAD && a9_dst_is_gpr(ins->dst)) {
+            if (gpr_lo == UINT_MAX) { gpr_lo = ins->dst.value; hi_lo = ins->dst.hi; }
+            else { gpr_hi = ins->dst.value; hi_hi = ins->dst.hi; }
+         } else if (ins->op == AGX_APPLE9_VIR_DEVICE_STORE) {
+            gpr_st = a9_src_at(ins, 0).value;
+         }
+      }
+      EXPECT_EQ(gpr_lo, gpr_st);
+      EXPECT_EQ(gpr_hi, gpr_st);
+      EXPECT_FALSE(hi_lo);
+      EXPECT_TRUE(hi_hi);
+      EXPECT_GT(verify_pack_all(&p), 0u);
+   }
+}

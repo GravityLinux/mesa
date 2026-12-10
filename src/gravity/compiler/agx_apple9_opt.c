@@ -142,10 +142,15 @@ fold_integer(struct agx_apple9_vir_instr *I, const bool *constant,
          value &= BITFIELD_MASK(width);
       break;
    }
+   case AGX_APPLE9_VIR_PACK_2X16:
+      value = (c[0] & 0xffffu) | (c[1] << 16);
+      break;
    default:
       return false;
    }
 
+   if (I->dst.half)
+      value &= 0xffffu;
    I->op = AGX_APPLE9_VIR_IMM;
    agx_apple9_vir_shrink_srcs(I, 0);
    I->immediate = value;
@@ -173,7 +178,7 @@ fold_iadd_shift(struct agx_apple9_vir_instr *I,
    }
 
    if ((I->op != AGX_APPLE9_VIR_IADD && I->op != AGX_APPLE9_VIR_ISUB) ||
-       I->immediate || I->saturate || I->nr_srcs != 2 ||
+       I->dst.half || I->immediate || I->saturate || I->nr_srcs != 2 ||
        !a9_src_is_ssa(I->srcs[0]) || !a9_src_is_ssa(I->srcs[1]) ||
        I->srcs[0].half || I->srcs[1].half)
       return;
@@ -222,7 +227,7 @@ fold_select_xor(struct agx_apple9_vir_instr *I,
                 const bool *constant, const uint32_t *values,
                 bool uniform_writes)
 {
-   if (I->op != AGX_APPLE9_VIR_IXOR || I->nr_srcs != 2 ||
+   if (I->op != AGX_APPLE9_VIR_IXOR || I->dst.half || I->nr_srcs != 2 ||
        !a9_src_is_ssa(I->srcs[0]) || !a9_src_is_ssa(I->srcs[1]))
       return;
 
@@ -231,7 +236,7 @@ fold_select_xor(struct agx_apple9_vir_instr *I,
          continue;
       const struct agx_apple9_vir_instr *S = definitions[I->srcs[1 - c].value];
       if (!S || S->op != AGX_APPLE9_VIR_SELECT ||
-          S->half_op || S->nr_srcs != 4 ||
+          S->half_op || S->dst.half || S->nr_srcs != 4 ||
           !agx_apple9_instr_is_pure_alu(S) ||
           agx_apple9_instr_block(S) != agx_apple9_instr_block(I))
          continue;
@@ -521,12 +526,13 @@ inline_integer_immediates(struct agx_apple9_vir_instr *I, const bool *constant,
             fits[0] = constant[I->srcs[0].value] && values[I->srcs[0].value] <= UINT8_MAX;
             literal[0] = values[I->srcs[0].value];
          }
-         if (!fits[1] && constant[I->srcs[1].value] && -literal[1] <= UINT8_MAX &&
-             (sub || !fits[0])) {
+         if (!fits[1] && !I->dst.half && constant[I->srcs[1].value] &&
+             -literal[1] <= UINT8_MAX && (sub || !fits[0])) {
             I->op = sub ? AGX_APPLE9_VIR_IADD : AGX_APPLE9_VIR_ISUB;
             literal[1] = -literal[1];
             fits[1] = true;
-         } else if (!fits[1] && !sub && constant[I->srcs[0].value] &&
+         } else if (!fits[1] && !I->dst.half && !sub &&
+                    constant[I->srcs[0].value] &&
                     -values[I->srcs[0].value] <= UINT8_MAX) {
             struct a9_src src = I->srcs[0];
             I->srcs[0] = I->srcs[1]; I->srcs[1] = src;
@@ -559,6 +565,8 @@ inline_integer_immediates(struct agx_apple9_vir_instr *I, const bool *constant,
          if (!constant[I->srcs[s].value])
             continue;
          int_ok[s] = !has_arm_mods && literal[s] <= UINT8_MAX;
+         if (I->dst.half)
+            continue;
          uint32_t fval = literal[s];
          if (I->srcs[s].abs) fval &= 0x7fffffffu;
          if (I->srcs[s].neg) fval ^= 0x80000000u;
@@ -744,7 +752,8 @@ inline_alu_sources(struct agx_apple9_vir_instr *I,
       !!(info->props & AGX_APPLE9_VIR_PROP_INLINE_DUAL_UNIFORM);
    const unsigned arity = shift ? I->nr_srcs : info->arity;
    if (!enc_admits_uniform || arity == AGX_APPLE9_VIR_ARITY_VARIABLE ||
-       I->nr_srcs != arity || arity > A9_INLINE_SRCS)
+       I->nr_srcs != arity || arity > A9_INLINE_SRCS ||
+       (I->dst.half && info->family == AGX_APPLE9_VIR_FAMILY_LOGIC))
       return;
 
    /* A later pass may fill logical slots left as registers by an earlier
@@ -984,7 +993,7 @@ fold_uniform_stores(struct agx_apple9_vir_program *p)
          default:
             continue;
          }
-         if (alu->saturate || alu->nr_srcs > A9_INLINE_SRCS)
+         if (alu->saturate || alu->dst.half || alu->nr_srcs > A9_INLINE_SRCS)
             continue;
          bool alu_plain = true;
          for (unsigned s = 0; s < alu->nr_srcs; ++s) {
@@ -1099,11 +1108,21 @@ reader_only_uses_lo16(struct agx_apple9_vir_instr *const *defs,
    case AGX_APPLE9_VIR_U16_2F16:
    case AGX_APPLE9_VIR_I16_2F16:
       return true;
+   case AGX_APPLE9_VIR_PACK_2X16:
+      return slot < 2;
    case AGX_APPLE9_VIR_FSAT:
       return R->half_op;
    case AGX_APPLE9_VIR_PREDICATE_COMPARE:
-   case AGX_APPLE9_VIR_SELECT:
       return R->half_op && slot < 2;
+   case AGX_APPLE9_VIR_SELECT:
+      return (R->half_op && slot < 2) || (R->dst.half && slot >= 2 && slot < 4);
+   case AGX_APPLE9_VIR_IADD:
+   case AGX_APPLE9_VIR_ISUB:
+      return R->dst.half && !R->saturate && !R->immediate && slot < 2;
+   case AGX_APPLE9_VIR_IANDN:
+   case AGX_APPLE9_VIR_IOR:
+   case AGX_APPLE9_VIR_IXOR:
+      return R->dst.half && slot < 2;
    case AGX_APPLE9_VIR_SUBGROUP_REDUCE:
       return (R->immediate & AGX_APPLE9_SUBGROUP_REDUCE_16BIT) != 0;
    case AGX_APPLE9_VIR_DEVICE_STORE:
@@ -1128,6 +1147,8 @@ reader_only_uses_lo16(struct agx_apple9_vir_instr *const *defs,
       }
       return false;
    case AGX_APPLE9_VIR_IAND:
+      if (R->dst.half && slot < 2)
+         return true;
       if (R->nr_srcs == 2 && slot < 2) {
          uint32_t mask = 0;
          return source_constant_u32(defs, value_count, constants, R, 1u - slot,
@@ -1135,6 +1156,73 @@ reader_only_uses_lo16(struct agx_apple9_vir_instr *const *defs,
                 (mask & 0xffff0000u) == 0;
       }
       return false;
+   default:
+      return false;
+   }
+}
+
+/* Whether operand `slot` of `R` natively reads a 16-bit half-register and can
+ * directly encode `.hi = 1` (eliminating `USHR(x, 16)` / `unpack_32_2x16_split_y`). */
+static bool
+reader_accepts_native_hi16(const struct agx_apple9_vir_instr *R, unsigned slot)
+{
+   struct a9_src s = a9_src_at(R, slot);
+   if (s.hi || s.half)
+      return false;
+   switch (R->op) {
+   case AGX_APPLE9_VIR_PACK_2X16:
+      return slot < 2;
+   case AGX_APPLE9_VIR_HADD:
+   case AGX_APPLE9_VIR_HSUB:
+   case AGX_APPLE9_VIR_HMUL:
+   case AGX_APPLE9_VIR_HFMA:
+   case AGX_APPLE9_VIR_HMIN:
+   case AGX_APPLE9_VIR_HMAX:
+      return true;
+   case AGX_APPLE9_VIR_HMUL_MIXED:
+      return slot == 1;
+   case AGX_APPLE9_VIR_HRCP:
+   case AGX_APPLE9_VIR_HRSQ:
+   case AGX_APPLE9_VIR_HSQRT_FACTOR:
+   case AGX_APPLE9_VIR_HEXP2:
+   case AGX_APPLE9_VIR_HLOG2:
+   case AGX_APPLE9_VIR_HFLOOR:
+   case AGX_APPLE9_VIR_HCEIL:
+   case AGX_APPLE9_VIR_HTRUNC:
+   case AGX_APPLE9_VIR_HROUND_EVEN:
+   case AGX_APPLE9_VIR_HRCP_F32:
+      return slot == 0;
+   case AGX_APPLE9_VIR_FSAT:
+      return slot == 0 && R->half_op && !s.abs && !s.neg;
+   case AGX_APPLE9_VIR_U16_2F16:
+   case AGX_APPLE9_VIR_I16_2F16:
+      return slot == 0;
+   case AGX_APPLE9_VIR_UNPACK_HALF:
+      return slot == 0 && R->immediate == 0;
+   case AGX_APPLE9_VIR_HALF_CONV:
+      return slot == 0 && (R->immediate & AGX_APPLE9_HALF_CONV_WIDEN) &&
+             !(R->immediate & (AGX_APPLE9_HALF_CONV_BFLOAT |
+                               AGX_APPLE9_HALF_CONV_SRC_HI));
+   case AGX_APPLE9_VIR_PREDICATE_COMPARE:
+      return slot < 2 && R->half_op;
+   case AGX_APPLE9_VIR_SELECT:
+      if (slot < 2)
+         return R->half_op && !s.abs && !s.neg;
+      if (slot < 4)
+         return R->dst.half;
+      return false;
+   case AGX_APPLE9_VIR_IAND:
+   case AGX_APPLE9_VIR_IANDN:
+   case AGX_APPLE9_VIR_IOR:
+   case AGX_APPLE9_VIR_IXOR:
+      return slot < 2 && R->dst.half && !a9_dst_is_pub(R->dst) &&
+             R->nr_srcs == 2 && R->srcs[0].kind != A9_LOC_UNIFORM &&
+             R->srcs[1].kind != A9_LOC_UNIFORM;
+   case AGX_APPLE9_VIR_DEVICE_STORE:
+   case AGX_APPLE9_VIR_SHARED_STORE:
+      return slot == 0 && R->u.mem.bits == 16 && R->u.mem.components == 1;
+   case AGX_APPLE9_VIR_LOCAL_STORE:
+      return slot == 0 && R->u.mem.bits == 16;
    default:
       return false;
    }
@@ -1347,6 +1435,7 @@ fold_half_sources(struct agx_apple9_vir_program *p,
          continue;
       const bool fp16 = D->op == AGX_APPLE9_VIR_UNPACK_HALF;
       const bool zext_lo16 = !fp16 && !hi && !sext;
+      const bool zext_hi16 = !fp16 && hi && !sext;
       bool all = true;
       for (uint32_t u = use_head[D->dst.value]; u != UINT32_MAX && all;
            u = nodes[u].next) {
@@ -1355,6 +1444,10 @@ fold_half_sources(struct agx_apple9_vir_program *p,
          if (zext_lo16 &&
              agx_apple9_instr_block(R) == agx_apple9_instr_block(D) &&
              reader_only_uses_lo16(defs, vcount, constants, R, slot))
+            continue;
+         if (zext_hi16 &&
+             agx_apple9_instr_block(R) == agx_apple9_instr_block(D) &&
+             reader_accepts_native_hi16(R, slot))
             continue;
          const struct agx_apple9_vir_opcode_info *r_info =
             agx_apple9_vir_opcode_info(R->op);
@@ -1376,6 +1469,7 @@ fold_half_sources(struct agx_apple9_vir_program *p,
             }
          }
          all = slot < 4 && reader_ok && !a9_src_at(R, slot).half &&
+               !a9_src_at(R, slot).hi &&
                agx_apple9_instr_block(R) == agx_apple9_instr_block(D);
       }
       if (!all)
