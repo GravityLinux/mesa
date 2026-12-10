@@ -4185,6 +4185,7 @@ choose_wg_subgroup_grid(nir_shader *shader, nir_function_impl *impl,
                         unsigned *inner_box_cols_out)
 {
    bool has_row_reduce = false;
+   bool has_decoded_a = false, has_decoded_b = false;
    unsigned max_acc_rows = 0, max_acc_cols = 0;
    unsigned min_acc_rows = UINT32_MAX;
    unsigned max_any_rows = 0, max_any_cols = 0;
@@ -4229,6 +4230,15 @@ choose_wg_subgroup_grid(nir_shader *shader, nir_function_impl *impl,
                if ((reduce & NIR_CMAT_REDUCE_ROW) &&
                    !(reduce & NIR_CMAT_REDUCE_COLUMN))
                   has_row_reduce = true;
+            } else if (call->op == nir_cmat_call_op_tensor_load && call->callee) {
+               struct glsl_cmat_description od = nir_cmat_call_cmat_desc(call);
+               if (od.scope == SCOPE_WORKGROUP) {
+                  if (od.use == GLSL_CMAT_USE_A &&
+                      glsl_base_type_bit_size(od.element_type) == 16)
+                     has_decoded_a = true;
+                  else if (od.use == GLSL_CMAT_USE_B)
+                     has_decoded_b = true;
+               }
             }
          }
       }
@@ -4238,11 +4248,25 @@ choose_wg_subgroup_grid(nir_shader *shader, nir_function_impl *impl,
    unsigned ref_cols = max_acc_cols ? max_acc_cols : max_any_cols;
    unsigned min_rows = (min_acc_rows != UINT32_MAX) ? min_acc_rows : max_any_rows;
 
+   /* For quantized/decoded A x unquantized B where M >= N and a 1D (num_sg x 1)
+    * grid keeps per-subgroup accumulator tiles <= 16 (<= 32 acc GPRs) and B
+    * column tiles <= 8 (no extra B SHARED_LOADs vs 2D), keep A unshared (zero
+    * A shmem, direct register decode + SIMD_SHUFFLE) and halve staging shmem. */
+   unsigned m_tiles_per_sg_1d =
+      num_sg ? (ref_rows / (num_sg * args->m_gran)) : 0;
+   unsigned n_tiles_total = ref_cols / args->n_gran;
+   bool direct_quant_a_1d =
+      args->stage_wg_ab && args->direct_unshared_a_shuffle_8x8 &&
+      args->m_gran == 8 && args->k_gran == 8 &&
+      has_decoded_a && !has_decoded_b &&
+      min_rows >= num_sg * args->m_gran && ref_rows >= ref_cols &&
+      n_tiles_total <= 8 && m_tiles_per_sg_1d * n_tiles_total <= 16;
+
    unsigned inner_rows = 1, inner_cols = 1;
    if (num_sg == 4) {
       bool row_reduce_fits = has_row_reduce && min_rows >= 4 * args->m_gran;
       bool tall_narrow = ref_rows >= 4 * args->m_gran && ref_rows > ref_cols;
-      if (row_reduce_fits || tall_narrow) {
+      if (row_reduce_fits || tall_narrow || direct_quant_a_1d) {
          inner_rows = 4;
          inner_cols = 1;
       } else {
@@ -4250,8 +4274,11 @@ choose_wg_subgroup_grid(nir_shader *shader, nir_function_impl *impl,
          inner_cols = 2;
       }
    } else if (num_sg == 8) {
-      if ((has_row_reduce && min_rows >= 4 * args->m_gran) ||
-          ref_rows >= ref_cols) {
+      if (direct_quant_a_1d) {
+         inner_rows = 8;
+         inner_cols = 1;
+      } else if ((has_row_reduce && min_rows >= 4 * args->m_gran) ||
+                 ref_rows >= ref_cols) {
          inner_rows = 4;
          inner_cols = 2;
       } else {
