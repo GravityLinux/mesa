@@ -658,10 +658,20 @@ hk_cmd_finish_render_chunk(struct hk_cmd_buffer *cmd, bool end_pass)
    }
 
    if (!cs) {
-      if (pre_gfx)
-         hk_cs_destroy(pre_gfx);
-      if (post_gfx)
-         hk_cs_destroy(post_gfx);
+      if (pre_gfx) {
+         struct hk_cmd_op op = {
+            .type = HK_OP_CDM_STREAM,
+            .cdm = {
+               .cs = pre_gfx,
+               .stages = pre_gfx->sync_stages ?: HK_SYNC_ALL,
+               .in_meta = cmd->in_meta,
+            },
+         };
+         if (!hk_op_append(cmd, &op))
+            hk_cs_destroy(pre_gfx);
+      }
+      /* Unpaired post_gfx was already appended as an HK_OP_CDM_STREAM in
+       * hk_cmd_buffer_get_cs_general() when !cmd->current_cs.gfx. */
       cmd->end_hint = HK_CS_END_UNKNOWN;
       cmd->uses_heap = false;
       cmd->uses_mesh_heap = false;
@@ -2324,6 +2334,11 @@ hk_emit_empty_vdm_att_clear(struct hk_cmd_buffer *cmd,
 static void
 hk_emit_empty_vdm(struct hk_cmd_buffer *cmd, struct hk_render_pass_op *rp)
 {
+   if (rp->pre_gfx) {
+      hk_emit_attach_cs(cmd, rp->pre_gfx, HK_SYNC_ALL);
+      rp->pre_gfx = NULL;
+   }
+
    struct hk_cs *cs = rp->cs;
    const struct hk_rendering_state *r = &rp->render;
    const unsigned clear_scope = rp->sync_scope ?: HK_SYNC_FRAGMENT;

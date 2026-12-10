@@ -1267,6 +1267,26 @@ main(void)
       CHECK(count_streams(cmd, HK_CS_VDM) == (pass2_samples ? 2u : 1u));
    }
 
+   /* 16. Pre-gfx compute work (e.g. emulated mesh/task shaders when VDM draw
+    *     is skipped for attachmentless passes or rasterizer discard) must be
+    *     preserved when VDM is either empty (has_draws == false) or NULL. */
+   for (unsigned have_vdm = 0; have_vdm < 2; ++have_vdm) {
+      reset_cmd(cmd);
+      if (have_vdm) {
+         struct hk_cs *vdm = hk_cmd_buffer_get_cs(cmd, false);
+         CHECK(vdm != NULL);
+      }
+      struct hk_cs *pre = hk_cmd_buffer_get_cs_general(
+         cmd, &cmd->current_cs.pre_gfx, true, HK_SYNC_ALL);
+      CHECK(pre != NULL);
+      pre->stats.cmds = 1;
+      hk_cs_end_hint(cmd, HK_CS_END_RENDER_PASS);
+      hk_cmd_finish_render_chunk(cmd, true);
+      end_cb(cmd);
+      CHECK(count_streams(cmd, HK_CS_CDM) == 1u);
+      CHECK(count_streams(cmd, HK_CS_VDM) == 0u);
+   }
+
    reset_cmd(cmd);
    util_dynarray_fini(&cmd->sync_events);
    util_dynarray_fini(&cmd->sync_remap);
