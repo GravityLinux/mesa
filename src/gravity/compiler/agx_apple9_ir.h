@@ -60,8 +60,9 @@ struct a9_dst {
    uint8_t  comps;      /* 0..16 contiguous components */
    uint8_t  dead_mask;  /* bit c = component c is dead */
    uint8_t  half   : 1; /* 16-bit half destination */
+   uint8_t  hi     : 1; /* high 16-bit half (rNh) */
    uint8_t  is_pub : 1; /* pre-RA: SSA dest lives in publication bank */
-   uint8_t  _pad   : 6;
+   uint8_t  _pad   : 5;
 };
 static_assert(sizeof(struct a9_dst) == 8, "a9_dst must stay 8 bytes");
 
@@ -92,6 +93,36 @@ static inline struct a9_src
 a9_gpr(unsigned r)
 {
    return (struct a9_src){ .value = r, .kind = A9_LOC_GPR, .cache = 1u };
+}
+
+static inline struct a9_src
+a9_gpr_half(unsigned r, bool hi)
+{
+   return (struct a9_src){
+      .value = r,
+      .kind = A9_LOC_GPR,
+      .half = 1u,
+      .hi = (uint8_t)(hi ? 1u : 0u),
+      .cache = 1u,
+   };
+}
+
+static inline unsigned
+a9_hreg(unsigned r, bool hi)
+{
+   return (r << 1) | (hi ? 1u : 0u);
+}
+
+static inline unsigned
+a9_hreg_gpr(unsigned h)
+{
+   return h >> 1;
+}
+
+static inline bool
+a9_hreg_hi(unsigned h)
+{
+   return (h & 1u) != 0;
 }
 
 static inline struct a9_src
@@ -158,6 +189,18 @@ static inline struct a9_dst
 a9_dst_gpr(unsigned r, uint8_t comps)
 {
    return (struct a9_dst){ .value = r, .kind = A9_LOC_GPR, .comps = comps };
+}
+
+static inline struct a9_dst
+a9_dst_gpr_half(unsigned r, bool hi)
+{
+   return (struct a9_dst){
+      .value = r,
+      .kind = A9_LOC_GPR,
+      .comps = 1u,
+      .half = 1u,
+      .hi = (uint8_t)(hi ? 1u : 0u),
+   };
 }
 
 static inline struct a9_dst
@@ -265,6 +308,7 @@ enum agx_apple9_vir_opcode {
    AGX_APPLE9_VIR_F2I8,
    AGX_APPLE9_VIR_F2U8,
    /* Native binary16 and bfloat16 pack pseudos. Values occupy 32-bit SSA registers. */
+   AGX_APPLE9_VIR_PACK_2X16,
    AGX_APPLE9_VIR_PACK_HALF_2X16,
    AGX_APPLE9_VIR_PACK_BFLOAT_2X16,
    AGX_APPLE9_VIR_PACK_UNORM_2X16,

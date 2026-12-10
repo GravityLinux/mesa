@@ -150,8 +150,18 @@ apple9_local_mem_valid(const struct agx_apple9_vir_instr *I,
        (load && (I->producer_scoreboard_slot < AGX_APPLE9_SCOREBOARD_SLOT_1 ||
                  I->producer_scoreboard_slot > AGX_APPLE9_SCOREBOARD_SLOT_6)))
       return false;
+   const bool scalar16 = !is_private && bits == 16 && comps == 1;
+   if (load) {
+      if (!scalar16 && (I->dst.half || I->dst.hi))
+         return false;
+   } else {
+      if (!scalar16 && (a9_src_at(I, 0).half || a9_src_at(I, 0).hi))
+         return false;
+   }
    for (unsigned s = 0; s < I->nr_srcs; ++s) {
       if (!a9_src_is_gpr(a9_src_at(I, s)))
+         return false;
+      if ((load || s > 0) && (a9_src_at(I, s).half || a9_src_at(I, s).hi))
          return false;
    }
    unsigned data = load ? I->dst.value : a9_src_at(I, 0).value;
@@ -335,13 +345,25 @@ pack_unary_linear_alu(const struct agx_apple9_vir_instr *I,
    unsigned len = 8, disc_bit = 53, file_bit = 61;
    if (info->family == AGX_APPLE9_VIR_FAMILY_I2F) {
       const struct agx_apple9_i2f_desc *d = &agx_apple9_i2f_table[info->family_index];
+      const bool dst_is_16 = !(d->b6_type_bits & 0x04);
+      const bool src_is_16 = !(d->b6_type_bits & 0x08);
+      if (!dst_is_16 && (I->dst.half || I->dst.hi))
+         return false;
       a9_encode_i2f(bytes, dst, source[0], d->b6_type_bits >> 2, !(live & 1u), d->b7);
+      if (dst_is_16)
+         set_bits(bytes, 24, 1, I->dst.hi);
+      if (src_is_16 && !s0_uni)
+         set_bits(bytes, 41, 1, I->srcs[0].hi);
    } else if (info->family == AGX_APPLE9_VIR_FAMILY_F2I) {
       const struct agx_apple9_f2i_desc *d = &agx_apple9_f2i_table[info->family_index];
+      if (d->wide && (I->dst.half || I->dst.hi))
+         return false;
       a9_encode_f2i(bytes, dst, source[0], cache & 1u, d->wide, !(live & 1u), d->b7, d->b8);
+      if (!d->wide)
+         set_bits(bytes, 24, 1, I->dst.hi);
       len = 10; file_bit = 59;
    } else {
-      if (I->immediate)
+      if (I->immediate || I->dst.half || I->dst.hi)
          return false;
       const struct agx_apple9_bit_unary_desc *d = &agx_apple9_bit_unary_table[info->family_index];
       a9_encode_bit_unary(bytes, d->b0, d->b1, dst, source[0], cache & 1u, !(live & 1u));
@@ -382,6 +404,8 @@ pack_fspecial(const struct agx_apple9_vir_instr *instruction,
       return false;
 
    bool reciprocal = desc->reciprocal, wide_factor = desc->wide_factor;
+   if ((!half || wide_factor) && (instruction->dst.half || instruction->dst.hi))
+      return false;
    unsigned precision = half
       ? (reciprocal ? (wide_factor ? 0x44 : 0x46) : (wide_factor ? 0x40 : 0x60))
       : desc->precision;
@@ -394,6 +418,10 @@ pack_fspecial(const struct agx_apple9_vir_instr *instruction,
    a9_encode_fspecial(bytes, desc->family, desc->function, dst,
                       instruction->immediate, source[0], b6 >> 1,
                       precision, rounding);
+   if (half && !wide_factor)
+      set_bits(bytes, 24, 1, instruction->dst.hi);
+   if (half && s0.kind == A9_LOC_GPR)
+      set_bits(bytes, 41, 1, s0.hi);
    if (s0.kind == A9_LOC_UNIFORM)
       pack_integer_source(bytes, source[0], true, false, false, 42, 53, 62);
    if (instruction->saturate)
@@ -593,9 +621,15 @@ pack_iadd(const struct agx_apple9_vir_instr *I,
        (I->saturate || I->srcs[1].kind == A9_LOC_IMM ||
         I->srcs[0].half || I->srcs[1].half))
       return false;
+   if (I->dst.half && (I->saturate || I->immediate))
+      return false;
    uint8_t bytes[10] = {I->op == AGX_APPLE9_VIR_ISUB ? 0x1f : 0x9f, 0x01, 0x54,
                         0, 0x02, 0, 0, I->saturate ? 0xe8 : 0xa8, 0x17, 0x05};
    set_bits(bytes, 25, 7, I->dst.value);
+   if (I->dst.half) {
+      set_bits(bytes, 24, 1, I->dst.hi);
+      set_bits(bytes, 59, 2, 0);
+   }
    if (!pack_linear_int_srcs(bytes, I, source, live, cache, 2, 65, 72, 61, 2, 73, 2, false, true))
       return false;
    if (I->immediate) {
@@ -662,26 +696,34 @@ pack_binary_uniforms(uint8_t *bytes, const struct agx_apple9_vir_instr *I,
 
 /* Compact 4-byte in-place FMA/HFMA (dst == one source, all GPRs < 64). */
 static bool
-try_pack_fma4(unsigned dst, unsigned s0, unsigned s1, unsigned s2,
+try_pack_fma4(unsigned dst, bool dst_hi, unsigned s0, bool s0_hi,
+              unsigned s1, bool s1_hi, unsigned s2, bool s2_hi,
               uint8_t live, uint8_t cache, bool is_half,
               struct agx_apple9_packed_instruction *packed,
               enum agx_apple9_dependency_layout *packed_layout)
 {
    if (dst >= 64 || s0 >= 64 || s1 >= 64 || s2 >= 64)
       return false;
+   if (!is_half && (dst_hi || s0_hi || s1_hi || s2_hi))
+      return false;
+   const unsigned dh = a9_hreg(dst, dst_hi);
+   const unsigned h0 = a9_hreg(s0, s0_hi);
+   const unsigned h1 = a9_hreg(s1, s1_hi);
+   const unsigned h2 = a9_hreg(s2, s2_hi);
    unsigned fma_op = 0, src_a = 0, src_b = 0;
+   bool hi_a = false, hi_b = false;
    bool live_a = false, live_b = false;
    bool cache_a = false, cache_b = false;
-   if (dst == s2 && s0 != dst && s1 != dst) {
-      fma_op = 2; src_a = s0; src_b = s1;
+   if (dh == h2 && h0 != dh && h1 != dh) {
+      fma_op = 2; src_a = s0; src_b = s1; hi_a = s0_hi; hi_b = s1_hi;
       live_a = !!(live & 1u); live_b = !!(live & 2u);
       cache_a = !!(cache & 1u); cache_b = !!(cache & 2u);
-   } else if (dst == s1 && s0 != dst && s2 != dst) {
-      fma_op = 3; src_a = s0; src_b = s2;
+   } else if (dh == h1 && h0 != dh && h2 != dh) {
+      fma_op = 3; src_a = s0; src_b = s2; hi_a = s0_hi; hi_b = s2_hi;
       live_a = !!(live & 1u); live_b = !!(live & 4u);
       cache_a = !!(cache & 1u); cache_b = !!(cache & 4u);
-   } else if (dst == s0 && s1 != dst && s2 != dst) {
-      fma_op = 3; src_a = s1; src_b = s2;
+   } else if (dh == h0 && h1 != dh && h2 != dh) {
+      fma_op = 3; src_a = s1; src_b = s2; hi_a = s1_hi; hi_b = s2_hi;
       live_a = !!(live & 2u); live_b = !!(live & 4u);
       cache_a = !!(cache & 2u); cache_b = !!(cache & 4u);
    } else {
@@ -693,7 +735,7 @@ try_pack_fma4(unsigned dst, unsigned s0, unsigned s1, unsigned s2,
    }
    uint8_t compact_bytes[4];
    if (!agx_apple9_encode_fma4(compact_bytes, dst, src_a, src_b, fma_op,
-                               is_half, false, false, false, true,
+                               is_half, dst_hi, hi_a, hi_b, true,
                                live_a && cache_a, !live_a,
                                live_b && cache_b, !live_b))
       return false;
@@ -754,6 +796,7 @@ pack_fma_common(const struct agx_apple9_vir_instr *I,
    uint32_t source[3];
    uint8_t live, cache;
    if (I->immediate || !a9_dst_is_gpr(I->dst) ||
+       (!is_half && (I->dst.half || I->dst.hi)) ||
        !apple9_pack_alu_srcs(I, 3, source, &live, &cache) ||
        I->srcs[0].kind == A9_LOC_IMM)
       return false;
@@ -781,7 +824,9 @@ pack_fma_common(const struct agx_apple9_vir_instr *I,
    bool extended = form == A9_FMA_FORM_EXTENDED;
    bool wide_mask = form == A9_FMA_FORM_WIDE_MASK;
    if (form == A9_FMA_FORM_COMPACT4 &&
-       try_pack_fma4(dst, g[0], g[1], g[2], live, cache, is_half, packed, packed_layout))
+       try_pack_fma4(dst, I->dst.hi, g[0], I->srcs[0].hi,
+                     g[1], I->srcs[1].hi, g[2], I->srcs[2].hi,
+                     live, cache, is_half, packed, packed_layout))
       return true;
 
    bool compact = form == A9_FMA_FORM_COMPACT6;
@@ -822,7 +867,15 @@ pack_fma_common(const struct agx_apple9_vir_instr *I,
    set_bits(bytes, 35, 1, !!(abs_mask & 4));
    set_bits(bytes, 36, 1, !!(neg_mask & 4));
    set_bits(bytes, 59, 1, !!(neg_mask & 1) ^ !!(neg_mask & 2));
-   if (!is_half && half_mask) {
+   if (is_half) {
+      set_bits(bytes, 3, 1, I->dst.hi);
+      if (I->srcs[0].kind == A9_LOC_GPR)
+         set_bits(bytes, 8, 1, I->srcs[0].hi);
+      if (I->srcs[1].kind == A9_LOC_GPR)
+         set_bits(bytes, 24, 1, I->srcs[1].hi);
+      if (I->srcs[2].kind == A9_LOC_GPR)
+         set_bits(bytes, 40, 1, I->srcs[2].hi);
+   } else if (half_mask) {
       if (sext_mask || (hi_mask & ~half_mask) ||
           (half_mask & inline_mask) || compact)
          return false;
@@ -948,10 +1001,14 @@ pack_half_alu(const struct agx_apple9_vir_instr *I,
       set_bits(bytes, 0, 1, 1);
       set_bits(bytes, 8, 1, 1);
    }
+   set_bits(bytes, 3, 1, I->dst.hi);
    a9_scat2_dst(bytes, I->dst.value);
    for (unsigned s = 0; s < 2; ++s) {
-      if (I->srcs[s].kind != A9_LOC_UNIFORM)
+      if (I->srcs[s].kind != A9_LOC_UNIFORM) {
          a9_scat2_gpr(bytes, s, source[s], live & BITFIELD_BIT(s), cache & BITFIELD_BIT(s));
+         if (s == 1 || !mixed)
+            set_bits(bytes, s ? 24 : 8, 1, I->srcs[s].hi);
+      }
    }
    pack_binary_uniforms(bytes, I, source, true);
    if ((I->op == AGX_APPLE9_VIR_HSUB) ^ !!(neg_mask & 2))
@@ -1110,10 +1167,19 @@ pack_logic_extended(const struct agx_apple9_vir_instr *I,
    uint32_t source[3];
    uint8_t live, cache;
    bool is_export = a9_dst_is_pub(I->dst);
+   const bool half_dst = I->dst.half;
    if (!a9_dst_is_phys(I->dst) ||
        !apple9_pack_alu_srcs(I, 2, source, &live, &cache) ||
        I->srcs[0].kind == A9_LOC_IMM ||
        (a9_src_is_inline(I->srcs[0]) && a9_src_is_inline(I->srcs[1])))
+      return false;
+   if (!half_dst &&
+       (I->dst.hi || I->srcs[0].half || I->srcs[0].hi ||
+        I->srcs[1].half || I->srcs[1].hi))
+      return false;
+   if (half_dst &&
+       (is_export || I->srcs[0].kind == A9_LOC_UNIFORM ||
+        I->srcs[1].kind == A9_LOC_UNIFORM))
       return false;
    const unsigned dst = I->dst.value;
    if (is_export &&
@@ -1163,6 +1229,16 @@ pack_logic_extended(const struct agx_apple9_vir_instr *I,
       set_bits(bytes, 21, 1, 0);
       a9_scat2_imm_u8(bytes, source[1], true);
    }
+   if (half_dst) {
+      set_bits(bytes, 3, 1, 0);
+      set_bits(bytes, 8, 1, 0);
+      set_bits(bytes, 34, 1, I->dst.hi);
+      set_bits(bytes, 35, 1, I->srcs[0].hi);
+      if (!s1_inline) {
+         set_bits(bytes, 24, 1, 0);
+         set_bits(bytes, 36, 1, I->srcs[1].hi);
+      }
+   }
    *packed_layout = AGX_APPLE9_DEPENDENCY_MASK_45_47_61_63;
    packed_init(packed, bytes, sizeof(bytes));
    return true;
@@ -1181,17 +1257,30 @@ pack_logic(const struct agx_apple9_vir_instr *I,
        apple9_pack_alu_srcs(I, 2, source, &live, &cache)) {
       const unsigned dst = I->dst.value;
       if (form == A9_LOGIC_FORM_MOV4) {
+         if (!I->dst.half &&
+             (I->dst.hi || I->srcs[0].half || I->srcs[0].hi ||
+              I->srcs[1].half || I->srcs[1].hi))
+            return false;
          const bool src_live = !!(live & 3u);
          const bool src_cache = src_live && !!(cache & 3u);
          uint8_t compact_bytes[4];
-         if (agx_apple9_encode_mov4(compact_bytes, dst, source[0], false,
-                                    is_export, false, is_export, src_cache,
-                                    !src_live, 0)) {
+         const bool ok = I->dst.half
+            ? agx_apple9_encode_mov4_half(compact_bytes, dst, I->dst.hi,
+                                          source[0], I->srcs[0].hi, false,
+                                          false, src_cache, !src_live, 0)
+            : agx_apple9_encode_mov4(compact_bytes, dst, source[0], false,
+                                     is_export, false, is_export, src_cache,
+                                     !src_live, 0);
+         if (ok) {
             packed_init(packed, compact_bytes, sizeof(compact_bytes));
             *packed_layout = AGX_APPLE9_DEPENDENCY_INDEX_29_31;
             return true;
          }
       } else {
+         if (I->dst.half || I->dst.hi ||
+             I->srcs[0].half || I->srcs[0].hi ||
+             I->srcs[1].half || I->srcs[1].hi)
+            return false;
          const unsigned bitop = I->op == AGX_APPLE9_VIR_IAND ? 2u
                               : I->op == AGX_APPLE9_VIR_IXOR ? 3u : 4u;
          bool live0 = !!(live & 1u), live1 = !!(live & 2u);
@@ -1316,9 +1405,16 @@ pack_minmax(const struct agx_apple9_vir_instr *instruction,
       set_bits(bytes, 43, 1, 1);
    }
    if (half) {
+      set_bits(bytes, 3, 1, instruction->dst.hi);
       set_bits(bytes, 8, 1, 0);
       set_bits(bytes, 17, 1, 0);
       set_bits(bytes, 24, 1, 0);
+      if (instruction->srcs[0].kind == A9_LOC_GPR)
+         set_bits(bytes, 35, 1, instruction->srcs[0].hi);
+      if (instruction->srcs[1].kind == A9_LOC_GPR)
+         set_bits(bytes, 36, 1, instruction->srcs[1].hi);
+   } else if (instruction->dst.half || instruction->dst.hi) {
+      return false;
    }
    pack_binary_uniforms(bytes, instruction, source, half);
    if (instruction->srcs[1].kind == A9_LOC_IMM) {
@@ -1364,6 +1460,11 @@ pack_select(const struct agx_apple9_vir_instr *instruction,
       if (instruction->srcs[s].abs) abs_mask |= bit;
       if (instruction->srcs[s].neg) neg_mask |= bit;
       if (instruction->srcs[s].kind == A9_LOC_IMM) imm_mask |= bit;
+      if (s < 2 && (instruction->srcs[s].half || instruction->srcs[s].hi) && !half)
+         return false;
+      if (s >= 2 && (instruction->srcs[s].half || instruction->srcs[s].hi) &&
+          !instruction->dst.half)
+         return false;
    }
    bool extended =
       a9_select_select_form(instruction) == A9_SELECT_FORM_EXTENDED;
@@ -1436,16 +1537,24 @@ pack_select(const struct agx_apple9_vir_instr *instruction,
    if (half) {
       if (abs_mask || neg_mask)
          return false;
-      /* HALF_COMPARE_SELECT narrows only the FP16 compare inputs (bits 8 & 24);
-       * bit 17 stays 1 when dst.half is false (32-bit bcsel arms and 0/1
-       * Boolean materializations from FP16 comparisons), while future 16-bit
-       * dst selects can set dst.half = true orthogonally. */
+      /* HALF_COMPARE_SELECT narrows the FP16 compare inputs (bits 8 & 24);
+       * compare high-half bits live at bits 51 (src0) and 52 (src1). */
       set_bits(bytes, 8, 1, 0);
       set_bits(bytes, 24, 1, 0);
-      if (instruction->dst.half)
-         set_bits(bytes, 17, 1, 0);
-   } else if (instruction->dst.half) {
-      return false;
+      if (instruction->srcs[0].kind == A9_LOC_GPR)
+         set_bits(bytes, 51, 1, instruction->srcs[0].hi);
+      if (instruction->srcs[1].kind == A9_LOC_GPR)
+         set_bits(bytes, 52, 1, instruction->srcs[1].hi);
+   }
+   if (instruction->dst.half) {
+      /* 16-bit result and select arms (Ds = bit 17 = 0) are orthogonal to
+       * compare width (half_op): dst_hi @ bit 3, src2_hi @ 40, src3_hi @ 72. */
+      set_bits(bytes, 17, 1, 0);
+      set_bits(bytes, 3, 1, instruction->dst.hi);
+      if (instruction->srcs[2].kind == A9_LOC_GPR)
+         set_bits(bytes, 40, 1, instruction->srcs[2].hi);
+      if (instruction->srcs[3].kind == A9_LOC_GPR)
+         set_bits(bytes, 72, 1, instruction->srcs[3].hi);
    }
    *packed_layout = extended ? AGX_APPLE9_DEPENDENCY_MASK_61_63_93_95
                              : AGX_APPLE9_DEPENDENCY_INDEX_61_63;
@@ -1493,6 +1602,10 @@ pack_predicate_compare(const struct agx_apple9_vir_instr *instruction,
        instruction->srcs[0].kind == A9_LOC_IMM ||
        (instruction->srcs[1].kind == A9_LOC_IMM && (half || loop_form)))
       return false;
+   if (!half &&
+       (instruction->srcs[0].half || instruction->srcs[0].hi ||
+        instruction->srcs[1].half || instruction->srcs[1].hi))
+      return false;
    unsigned src0 = source[0], src1 = source[1];
 
    const unsigned predicate_bank =
@@ -1509,6 +1622,12 @@ pack_predicate_compare(const struct agx_apple9_vir_instr *instruction,
                       short_form ? 0x00 : condition);
    set_bits(bytes, short_form ? 40 : 56, 1, (src0 >> 6) & 1);
    set_bits(bytes, short_form ? 42 : 58, 1, (src1 >> 6) & 1);
+   if (half) {
+      if (instruction->srcs[0].kind == A9_LOC_GPR)
+         set_bits(bytes, short_form ? 35 : 51, 1, instruction->srcs[0].hi);
+      if (instruction->srcs[1].kind == A9_LOC_GPR)
+         set_bits(bytes, short_form ? 36 : 52, 1, instruction->srcs[1].hi);
+   }
    if (short_form) {
       pack_binary_uniforms(bytes, instruction, source, false);
    } else {
@@ -1599,6 +1718,9 @@ pack_device_load(const struct agx_apple9_vir_instr *I,
    unsigned gprs;
    if (!apple9_device_mem_fmt(bits, mem_comps, &fmt, &gprs) || comps != gprs)
       return false;
+   const bool scalar16 = bits == 16 && mem_comps == 1;
+   if (!scalar16 && (I->dst.half || I->dst.hi))
+      return false;
 
    const unsigned dst = I->dst.value;
    if (dst >= AGX_APPLE9_GPR_COUNT || dst > AGX_APPLE9_GPR_COUNT - gprs)
@@ -1619,6 +1741,8 @@ pack_device_load(const struct agx_apple9_vir_instr *I,
       bytes, !!(I->u.mem.device_load_flags & AGX_APPLE9_DEVICE_LOAD_HAS_NEXT), dst,
       I->immediate, encoded_index, !pointer, fmt,
       I->producer_scoreboard_slot - AGX_APPLE9_SCOREBOARD_SLOT_1, 0x40u);
+   if (scalar16)
+      set_bits(bytes, 24, 1, I->dst.hi);
    if (pointer || indirect) {
       const unsigned base_src = pointer ? 0 : 1;
       if (!a9_src_is_gpr(a9_src_at(I, base_src)) ||
@@ -1657,8 +1781,13 @@ pack_device_store(const struct agx_apple9_vir_instr *I,
        fmt_gprs != gprs)
       return false;
 
+   const bool scalar16 = I->u.mem.bits == 16 && comps == 1;
+   if (!scalar16 && (a9_src_at(I, 0).half || a9_src_at(I, 0).hi))
+      return false;
    for (unsigned s = 0; s < I->nr_srcs; ++s) {
       if (!a9_src_is_gpr(a9_src_at(I, s)))
+         return false;
+      if (s > 0 && (a9_src_at(I, s).half || a9_src_at(I, s).hi))
          return false;
    }
    const unsigned data = a9_src_at(I, 0).value;
@@ -1686,6 +1815,8 @@ pack_device_store(const struct agx_apple9_vir_instr *I,
     * bytes[12] bits 0..1; base b11 and tail are both 0x10. */
    a9_encode_device_store_raw(bytes, data, I->immediate, index, release_index,
                               b8, 0x10u, 0x10u);
+   if (scalar16)
+      set_bits(bytes, 24, 1, a9_src_at(I, 0).hi);
    if (indirect) {
       bytes[4] = address;
       bytes[12] |= 0x08;
@@ -2066,6 +2197,53 @@ fail:
 }
 
 
+static bool
+apple9_instr_supports_half_dst(const struct agx_apple9_vir_instr *I,
+                               const struct agx_apple9_vir_opcode_info *info)
+{
+   switch (info->family) {
+   case AGX_APPLE9_VIR_FAMILY_HALF_ALU:
+      return true;
+   case AGX_APPLE9_VIR_FAMILY_MINMAX:
+      return !!(info->props & AGX_APPLE9_VIR_PROP_HALF_OP);
+   case AGX_APPLE9_VIR_FAMILY_FSPECIAL: {
+      const struct agx_apple9_fspecial_desc *d =
+         &agx_apple9_fspecial_table[info->family_index];
+      return d->is_half_op && !d->wide_factor;
+   }
+   case AGX_APPLE9_VIR_FAMILY_I2F:
+      return !(agx_apple9_i2f_table[info->family_index].b6_type_bits & 0x04);
+   case AGX_APPLE9_VIR_FAMILY_F2I:
+      return !agx_apple9_f2i_table[info->family_index].wide;
+   case AGX_APPLE9_VIR_FAMILY_IADD:
+      return !I->saturate && !I->immediate;
+   case AGX_APPLE9_VIR_FAMILY_LOGIC:
+      return !a9_dst_is_pub(I->dst);
+   default:
+      break;
+   }
+   switch (I->op) {
+   case AGX_APPLE9_VIR_IMM:
+      return I->immediate <= 0xffffu;
+   case AGX_APPLE9_VIR_GET_SR:
+      return I->u.sr.is_16bit;
+   case AGX_APPLE9_VIR_FSAT:
+      return I->half_op;
+   case AGX_APPLE9_VIR_HALF_CONV:
+      return !(I->immediate & AGX_APPLE9_HALF_CONV_WIDEN);
+   case AGX_APPLE9_VIR_SELECT:
+      return true;
+   case AGX_APPLE9_VIR_DEVICE_LOAD:
+   case AGX_APPLE9_VIR_SHARED_LOAD: {
+      const unsigned mem_comps =
+         I->u.mem.components ? I->u.mem.components : I->dst.comps;
+      return I->u.mem.bits == 16 && mem_comps == 1;
+   }
+   default:
+      return false;
+   }
+}
+
 bool
 agx_apple9_pack_vir_instruction(const struct agx_apple9_vir_instr *instruction,
                                 struct agx_apple9_packed_instruction *packed,
@@ -2117,6 +2295,18 @@ agx_apple9_pack_vir_instruction(const struct agx_apple9_vir_instr *instruction,
       if (!multi_comp && comps != 1) {
          if (reason)
             *reason = "Apple9 scalar instruction must define a single register";
+         return false;
+      }
+      if (instruction->dst.hi && !instruction->dst.half) {
+         if (reason)
+            *reason = "Apple9 high half destination requires dst.half";
+         return false;
+      }
+      if (instruction->dst.half &&
+          (!a9_dst_is_gpr(instruction->dst) || comps != 1 ||
+           !apple9_instr_supports_half_dst(instruction, info))) {
+         if (reason)
+            *reason = "Apple9 instruction does not support a half-register destination";
          return false;
       }
    }

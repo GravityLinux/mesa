@@ -153,6 +153,46 @@ agx_apple9_encode_mov4(uint8_t out[4], unsigned dst, unsigned src,
    return true;
 }
 
+/* Unified 4-byte Apple9 16-bit half-register MOV / ZERO (opcode 0x03).
+ * - is_zero=true  (op=0): writes 0 to r0l..r63h (preserves sibling half).
+ * - is_zero=false (op=1): copies r0l..r127h to r0l..r63h with inline 3-bit
+ *                         wait slot (0..6). */
+static inline bool
+agx_apple9_encode_mov4_half(uint8_t out[4], unsigned dst, bool dst_hi,
+                            unsigned src, bool src_hi, bool is_zero,
+                            bool dst_cache, bool src_cache, bool src_discard,
+                            uint8_t wait_slot)
+{
+   if (!out || dst >= 64 || wait_slot > 6)
+      return false;
+   if (is_zero) {
+      if (src != 0 || src_hi || src_cache || src_discard || wait_slot != 0)
+         return false;
+   } else {
+      if (src >= 128 || (src_cache && src_discard))
+         return false;
+   }
+   uint32_t word = 0x03u;
+   word |= (dst & 0xfu) << 4;
+   if (!is_zero) {
+      word |= (uint32_t)src_hi << 8;
+      word |= (src & 0x3fu) << 9;
+      word |= (uint32_t)src_cache << 15;
+      word |= 1u << 16;
+      word |= (uint32_t)src_discard << 19;
+      word |= ((src >> 6) & 1u) << 28;
+   }
+   word |= (uint32_t)dst_cache << 21;
+   word |= ((dst >> 4) & 3u) << 22;
+   word |= (uint32_t)dst_hi << 24;
+   word |= (uint32_t)wait_slot << 29;
+   out[0] = (uint8_t)(word & 0xffu);
+   out[1] = (uint8_t)((word >> 8) & 0xffu);
+   out[2] = (uint8_t)((word >> 16) & 0xffu);
+   out[3] = (uint8_t)((word >> 24) & 0xffu);
+   return true;
+}
+
 /* 4-byte Apple9 32-bit bitwise AND (op=2), XOR (op=3), OR (op=4) on r0..r63.
  * Cannot carry scoreboard waits, uniforms, immediates, or r64..r95. */
 static inline bool

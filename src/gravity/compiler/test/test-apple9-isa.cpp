@@ -78,9 +78,13 @@ TEST(Apple9Isa, TaggedUnionAndOpcodeTableContract)
       EXPECT_EQ(info->half_src_hi_mask & ~info->half_src_mask, 0u) << info->name;
       EXPECT_EQ(info->half_src_sext_mask & ~info->half_src_mask, 0u) << info->name;
       if (info->inline_uniform_mask || info->inline_immediate_mask || info->half_src_mask) {
-         EXPECT_EQ(agx_apple9_vir_extra_kind(op),
-                   op == AGX_APPLE9_VIR_PREDICATE_COMPARE
-                      ? AGX_APPLE9_VIR_EXTRA_PRED : AGX_APPLE9_VIR_EXTRA_NONE);
+         const enum agx_apple9_vir_extra_kind expected =
+            op == AGX_APPLE9_VIR_PREDICATE_COMPARE ? AGX_APPLE9_VIR_EXTRA_PRED
+            : (op == AGX_APPLE9_VIR_DEVICE_STORE ||
+               op == AGX_APPLE9_VIR_SHARED_STORE ||
+               op == AGX_APPLE9_VIR_LOCAL_STORE) ? AGX_APPLE9_VIR_EXTRA_MEM
+            : AGX_APPLE9_VIR_EXTRA_NONE;
+         EXPECT_EQ(agx_apple9_vir_extra_kind(op), expected) << info->name;
       }
    }
 
@@ -204,7 +208,15 @@ TEST(Apple9Isa, PackerLegalityRegisterFilesAndOrthogonalSelect)
    sel.dst.half = 1;
    ASSERT_TRUE(pack_ok(sel));
    EXPECT_EQ(packed.bytes[2] & 2u, 0u);
+   /* 32-bit compare with 16-bit select arms/dst is valid orthogonally. */
    sel.half_op = false;
+   ASSERT_TRUE(pack_ok(sel)) << (reason ?: "");
+   EXPECT_EQ(packed.bytes[1] & 1u, 1u);
+   EXPECT_EQ(packed.bytes[3] & 1u, 1u);
+   EXPECT_EQ(packed.bytes[2] & 2u, 0u);
+   /* High-half destination without dst.half is always illegal. */
+   sel.dst.half = 0;
+   sel.dst.hi = 1;
    EXPECT_FALSE(pack_ok(sel));
 }
 
@@ -971,5 +983,263 @@ TEST(Apple9Isa, RegisterCacheBitEncoding)
       EXPECT_EQ(get_bit(p_c, 15), 1u);  EXPECT_EQ(get_bit(p_c, 19), 0u);
       EXPECT_EQ(get_bit(p_nc, 15), 0u); EXPECT_EQ(get_bit(p_nc, 19), 0u);
       EXPECT_EQ(get_bit(p_k, 15), 0u);  EXPECT_EQ(get_bit(p_k, 19), 1u);
+   }
+}
+
+TEST(Apple9Isa, HalfRegisterEncodings)
+{
+   auto pack_ok = [](const agx_apple9_vir_instr &ins) {
+      agx_apple9_packed_instruction p = {};
+      const char *reason = nullptr;
+      EXPECT_TRUE(agx_apple9_pack_vir_instruction(&ins, &p, &reason))
+         << (reason ?: "");
+      return p;
+   };
+   auto pack_fail = [](const agx_apple9_vir_instr &ins) {
+      agx_apple9_packed_instruction p = {};
+      const char *reason = nullptr;
+      EXPECT_FALSE(agx_apple9_pack_vir_instruction(&ins, &p, &reason));
+   };
+
+   /* 1. 4B 16-bit MOV (IOR dst, s, s) & ZERO (IMM 0): exact G16G bytes. */
+   {
+      auto mov_l_h = a9_mk(AGX_APPLE9_VIR_IOR, a9_dst_gpr_half(2, false),
+                           {a9_gpr_half(0, true), a9_gpr_half(0, true)},
+                           0, sm(6));
+      auto p = pack_ok(mov_l_h);
+      ASSERT_EQ(p.length, 4u);
+      const uint8_t exp[4] = {0x23, 0x81, 0x01, 0xc0};
+      EXPECT_EQ(memcmp(p.bytes, exp, 4), 0);
+
+      auto mov_h_h = a9_mk(AGX_APPLE9_VIR_IOR, a9_dst_gpr_half(2, true),
+                           {a9_nocache(a9_gpr_half(3, true)),
+                            a9_nocache(a9_gpr_half(3, true))},
+                           0, sm(1));
+      p = pack_ok(mov_h_h);
+      ASSERT_EQ(p.length, 4u);
+      const uint8_t exp2[4] = {0x23, 0x07, 0x01, 0x21};
+      EXPECT_EQ(memcmp(p.bytes, exp2, 4), 0);
+
+      auto z16 = a9_mk(AGX_APPLE9_VIR_IMM, a9_dst_gpr_half(18, true), {}, 0);
+      p = pack_ok(z16);
+      ASSERT_EQ(p.length, 4u);
+      const uint8_t exp_z[4] = {0x23, 0x00, 0x40, 0x01};
+      EXPECT_EQ(memcmp(p.bytes, exp_z, 4), 0);
+
+      auto imm16 = a9_mk(AGX_APPLE9_VIR_IMM, a9_dst_gpr_half(11, true), {}, 3072);
+      p = pack_ok(imm16);
+      ASSERT_EQ(p.length, 8u);
+      EXPECT_EQ(p.bytes[0], 0xb4);
+      EXPECT_EQ(get_bits(p.bytes, 18, 1), 1u); /* dst_hi */
+      EXPECT_EQ(p.bytes[4], 0x10);
+      EXPECT_EQ(p.bytes[5], 0x04);
+
+      /* Out-of-range 16-bit immediate rejected. */
+      pack_fail(a9_mk(AGX_APPLE9_VIR_IMM, a9_dst_gpr_half(1, true), {}, 0x10000u));
+   }
+
+   /* 2. 10B 16-bit bitwise ops (IAND/IXOR/IOR) including same-GPR halves. */
+   {
+      auto and16 = a9_mk(AGX_APPLE9_VIR_IAND, a9_dst_gpr_half(1, true),
+                         {a9_gpr_half(2, true), a9_gpr_half(3, false)},
+                         0, sm(6));
+      auto p = pack_ok(and16);
+      ASSERT_EQ(p.length, 10u);
+      const uint8_t exp[10] = {0x13, 0x84, 0x27, 0x86, 0x0c, 0x00, 0x00, 0x80, 0x00, 0x00};
+      EXPECT_EQ(memcmp(p.bytes, exp, 10), 0);
+
+      /* IOR r2l, r1l, r1h must NOT take MOV4 (different half bits!). */
+      auto or_diff_hi = a9_mk(AGX_APPLE9_VIR_IOR, a9_dst_gpr_half(2, false),
+                              {a9_gpr_half(1, false), a9_gpr_half(1, true)});
+      p = pack_ok(or_diff_hi);
+      ASSERT_EQ(p.length, 10u);
+      EXPECT_EQ(get_bits(p.bytes, 34, 1), 0u);
+      EXPECT_EQ(get_bits(p.bytes, 35, 1), 0u);
+      EXPECT_EQ(get_bits(p.bytes, 36, 1), 1u);
+
+      /* 32-bit IAND must reject half sources. */
+      pack_fail(a9_mk(AGX_APPLE9_VIR_IAND, a9_dst_gpr(1, 1),
+                      {a9_gpr_half(2, true), a9_gpr(3)}));
+   }
+
+   /* 3. FP16 ALU (HADD, HMUL, HFMA 8B & 4B compact, HMUL_MIXED, HMIN, FSPECIAL, FSAT). */
+   {
+      auto hadd = a9_mk(AGX_APPLE9_VIR_HADD, a9_dst_gpr_half(6, true),
+                        {a9_gpr_half(11, false), a9_neg(a9_gpr_half(11, true))});
+      auto p = pack_ok(hadd);
+      ASSERT_EQ(p.length, 6u);
+      EXPECT_EQ(get_bits(p.bytes, 3, 1), 1u);  /* dst_hi */
+      EXPECT_EQ(get_bits(p.bytes, 8, 1), 0u);  /* src0_hi */
+      EXPECT_EQ(get_bits(p.bytes, 24, 1), 1u); /* src1_hi */
+
+      auto hfma8 = a9_mk(AGX_APPLE9_VIR_HFMA, a9_dst_gpr_half(6, true),
+                         {a9_gpr_half(11, true), a9_gpr_half(11, false),
+                          a9_gpr_half(16, true)});
+      p = pack_ok(hfma8);
+      ASSERT_EQ(p.length, 8u);
+      EXPECT_EQ(get_bits(p.bytes, 3, 1), 1u);
+      EXPECT_EQ(get_bits(p.bytes, 8, 1), 1u);
+      EXPECT_EQ(get_bits(p.bytes, 24, 1), 0u);
+      EXPECT_EQ(get_bits(p.bytes, 40, 1), 1u);
+
+      /* 4B compact HFMA matches full half-reg (r5h = r1h * r2l + r5h). */
+      auto hfma4 = a9_mk(AGX_APPLE9_VIR_HFMA, a9_dst_gpr_half(5, true),
+                         {a9_gpr_half(1, true), a9_gpr_half(2, false),
+                          a9_gpr_half(5, true)});
+      p = pack_ok(hfma4);
+      ASSERT_EQ(p.length, 4u);
+      EXPECT_EQ(get_bits(p.bytes, 3, 1), 1u);
+      EXPECT_EQ(get_bits(p.bytes, 8, 1), 1u);
+      EXPECT_EQ(get_bits(p.bytes, 24, 1), 0u);
+
+      /* r5h = r1h * r2l + r5l does NOT match (different half!) -> 8B. */
+      auto hfma_nomatch = a9_mk(AGX_APPLE9_VIR_HFMA, a9_dst_gpr_half(5, true),
+                                {a9_gpr_half(1, true), a9_gpr_half(2, false),
+                                 a9_gpr_half(5, false)});
+      p = pack_ok(hfma_nomatch);
+      ASSERT_EQ(p.length, 8u);
+
+      auto hmin = a9_mk(AGX_APPLE9_VIR_HMIN, a9_dst_gpr_half(16, true),
+                        {a9_gpr_half(20, true), a9_gpr_half(7, true)});
+      p = pack_ok(hmin);
+      ASSERT_EQ(p.length, 6u);
+      EXPECT_EQ(get_bits(p.bytes, 3, 1), 1u);
+      EXPECT_EQ(get_bits(p.bytes, 35, 1), 1u);
+      EXPECT_EQ(get_bits(p.bytes, 36, 1), 1u);
+
+      auto hrcp = a9_mk(AGX_APPLE9_VIR_HRCP, a9_dst_gpr_half(4, true),
+                        {a9_gpr_half(3, true)}, 0x02);
+      p = pack_ok(hrcp);
+      ASSERT_EQ(p.length, 10u);
+      EXPECT_EQ(get_bits(p.bytes, 24, 1), 1u);
+      EXPECT_EQ(get_bits(p.bytes, 41, 1), 1u);
+
+      /* HRCP_F32 writes FP32 dst -> reject dst.hi. */
+      pack_fail(a9_mk(AGX_APPLE9_VIR_HRCP_F32, a9_dst_gpr_half(4, true),
+                      {a9_gpr_half(3, true)}, 0x02));
+
+      auto hsat = a9_mk(AGX_APPLE9_VIR_FSAT, a9_dst_gpr_half(4, true),
+                        {a9_gpr_half(3, true)});
+      hsat.half_op = true;
+      p = pack_ok(hsat);
+      ASSERT_EQ(p.length, 8u);
+      EXPECT_EQ(get_bits(p.bytes, 3, 1), 1u);
+      EXPECT_EQ(get_bits(p.bytes, 8, 1), 1u);
+   }
+
+   /* 4. Conversions (U16_2F16, F2I16, HALF_CONV, UNPACK_HALF) & GET_SR 16b. */
+   {
+      auto u16f = a9_mk(AGX_APPLE9_VIR_U16_2F16, a9_dst_gpr_half(22, true),
+                        {a9_gpr_half(3, true)});
+      auto p = pack_ok(u16f);
+      ASSERT_EQ(p.length, 8u);
+      EXPECT_EQ(get_bits(p.bytes, 24, 1), 1u);
+      EXPECT_EQ(get_bits(p.bytes, 41, 1), 1u);
+
+      auto f2i16 = a9_mk(AGX_APPLE9_VIR_F2I16, a9_dst_gpr_half(6, true),
+                         {a9_gpr(4)});
+      p = pack_ok(f2i16);
+      ASSERT_EQ(p.length, 10u);
+      EXPECT_EQ(get_bits(p.bytes, 24, 1), 1u);
+
+      auto uph = a9_mk(AGX_APPLE9_VIR_UNPACK_HALF, a9_dst_gpr(2, 1),
+                       {a9_gpr_half(5, true)}, 0);
+      p = pack_ok(uph);
+      ASSERT_EQ(p.length, 6u);
+      EXPECT_EQ(get_bits(p.bytes, 35, 1), 1u);
+
+      auto sr = a9_mk(AGX_APPLE9_VIR_GET_SR, a9_dst_gpr_half(0, true), {}, 0x95, 0, 6);
+      sr.u.sr.is_16bit = true;
+      p = pack_ok(sr);
+      ASSERT_EQ(p.length, 4u);
+      const uint8_t exp_sr[4] = {0x04, 0x95, 0x14, 0xa6};
+      EXPECT_EQ(memcmp(p.bytes, exp_sr, 4), 0);
+   }
+
+   /* 5. IADD 16-bit, SELECT (all 5 hi bits), PREDICATE_COMPARE (6B & 10B). */
+   {
+      auto iadd16 = a9_mk(AGX_APPLE9_VIR_IADD, a9_dst_gpr_half(1, true),
+                          {a9_kill(a9_gpr_half(1, true)),
+                           a9_kill(a9_gpr_half(2, false))});
+      auto p = pack_ok(iadd16);
+      ASSERT_EQ(p.length, 10u);
+      EXPECT_EQ(p.bytes[3], 0x03); /* r1h */
+      EXPECT_EQ(get_bits(p.bytes, 59, 2), 0u); /* Ds=0 (16-bit) */
+      EXPECT_EQ(get_bits(p.bytes, 41, 1), 1u); /* src0_hi */
+      EXPECT_EQ(get_bits(p.bytes, 50, 1), 0u); /* src1_hi */
+
+      auto sel16 = a9_mk(AGX_APPLE9_VIR_SELECT, a9_dst_gpr_half(4, true),
+                         {a9_gpr_half(1, true), a9_gpr_half(2, true),
+                          a9_gpr_half(3, true), a9_gpr_half(5, true)},
+                         AGX_APPLE9_SELECT_FLT);
+      sel16.half_op = true;
+      p = pack_ok(sel16);
+      ASSERT_EQ(p.length, 10u);
+      EXPECT_EQ(get_bits(p.bytes, 3, 1), 1u);  /* dst_hi */
+      EXPECT_EQ(get_bits(p.bytes, 17, 1), 0u); /* Ds=0 */
+      EXPECT_EQ(get_bits(p.bytes, 51, 1), 1u); /* src0_hi */
+      EXPECT_EQ(get_bits(p.bytes, 52, 1), 1u); /* src1_hi */
+      EXPECT_EQ(get_bits(p.bytes, 40, 1), 1u); /* src2_hi */
+      EXPECT_EQ(get_bits(p.bytes, 72, 1), 1u); /* src3_hi */
+
+      auto pshort = a9_mk(AGX_APPLE9_VIR_PREDICATE_COMPARE, a9_dst_none(),
+                          {a9_gpr_half(1, true), a9_gpr_half(2, true)},
+                          AGX_APPLE9_PREDICATE_FLT);
+      pshort.half_op = true;
+      pshort.u.pred.form = AGX_APPLE9_PREDICATE_FORM_SHORT;
+      p = pack_ok(pshort);
+      ASSERT_EQ(p.length, 6u);
+      EXPECT_EQ(get_bits(p.bytes, 35, 1), 1u);
+      EXPECT_EQ(get_bits(p.bytes, 36, 1), 1u);
+
+      auto pext = a9_mk(AGX_APPLE9_VIR_PREDICATE_COMPARE, a9_dst_none(),
+                        {a9_gpr_half(1, true), a9_gpr_half(2, false)},
+                        AGX_APPLE9_PREDICATE_EXT_FEQ);
+      pext.half_op = true;
+      pext.u.pred.form = AGX_APPLE9_PREDICATE_FORM_EXTENDED;
+      p = pack_ok(pext);
+      ASSERT_EQ(p.length, 10u);
+      EXPECT_EQ(get_bits(p.bytes, 51, 1), 1u);
+      EXPECT_EQ(get_bits(p.bytes, 52, 1), 0u);
+   }
+
+   /* 6. Scalar 16-bit DEVICE_LOAD / DEVICE_STORE / SHARED_LOAD / SHARED_STORE. */
+   {
+      auto dld = a9_mk(AGX_APPLE9_VIR_DEVICE_LOAD, a9_dst_gpr_half(11, true),
+                       {a9_gpr(4)}, 1, 0, 6);
+      dld.u.mem.bits = 16;
+      dld.u.mem.components = 1;
+      dld.u.mem.device_load_index_kind = AGX_APPLE9_DEVICE_LOAD_INDEX_RETAINED_GPR;
+      auto p = pack_ok(dld);
+      ASSERT_EQ(p.length, 14u);
+      EXPECT_EQ(p.bytes[3], 0x17); /* (11 << 1) | 1 */
+
+      /* 32-bit DEVICE_LOAD must reject dst.hi. */
+      dld.u.mem.bits = 32;
+      pack_fail(dld);
+
+      auto dst = a9_mk(AGX_APPLE9_VIR_DEVICE_STORE, a9_dst_none(),
+                       {a9_gpr_half(6, true), a9_kill(a9_gpr(4))}, 0);
+      dst.u.mem.bits = 16;
+      dst.u.mem.components = 1;
+      p = pack_ok(dst);
+      ASSERT_EQ(p.length, 14u);
+      EXPECT_EQ(p.bytes[3], 0x0d); /* (6 << 1) | 1 */
+
+      auto sld = a9_mk(AGX_APPLE9_VIR_SHARED_LOAD, a9_dst_gpr_half(5, true),
+                       {a9_gpr(1)}, 0, 0, 1);
+      sld.u.mem.bits = 16;
+      sld.u.mem.components = 1;
+      p = pack_ok(sld);
+      ASSERT_EQ(p.length, 14u);
+      EXPECT_EQ(p.bytes[3], 0x0b);
+
+      auto sst = a9_mk(AGX_APPLE9_VIR_SHARED_STORE, a9_dst_none(),
+                       {a9_gpr_half(5, true), a9_gpr(1)}, 0);
+      sst.u.mem.bits = 16;
+      sst.u.mem.components = 1;
+      p = pack_ok(sst);
+      ASSERT_EQ(p.length, 14u);
+      EXPECT_EQ(p.bytes[3], 0x0b);
    }
 }
