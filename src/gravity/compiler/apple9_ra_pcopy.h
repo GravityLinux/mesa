@@ -30,17 +30,24 @@ enum apple9_ra_loc_kind {
    APPLE9_RA_LOC_MEM = 1,
    APPLE9_RA_LOC_IMM = 2,
    APPLE9_RA_LOC_UNDEF = 3,
+   APPLE9_RA_LOC_HREG = 4, /* 16-bit half-register 0..191 (gpr = v >> 1, hi = v & 1) */
 };
 
 struct apple9_ra_loc {
    enum apple9_ra_loc_kind kind;
-   uint32_t value; /* GPR 0..95, MEM slot 0..8191, or 32-bit immediate */
+   uint32_t value; /* GPR 0..95, HREG 0..191, MEM slot 0..8191, or 32-bit imm */
 };
 
 static inline struct apple9_ra_loc
 apple9_ra_loc_gpr(unsigned gpr)
 {
    return (struct apple9_ra_loc){ .kind = APPLE9_RA_LOC_GPR, .value = gpr };
+}
+
+static inline struct apple9_ra_loc
+apple9_ra_loc_hreg(unsigned hreg)
+{
+   return (struct apple9_ra_loc){ .kind = APPLE9_RA_LOC_HREG, .value = hreg };
 }
 
 static inline struct apple9_ra_loc
@@ -83,6 +90,10 @@ struct apple9_ra_pcopy_opts {
    /* 96-bit mask of GPRs whose values are live across/after the parallel copy
     * and must not be clobbered unless they are destinations of the copy. */
    uint64_t live_gprs[2];
+   /* Optional 192-bit half-register live mask (used when has_live_hregs is
+    * true; otherwise live_gprs[2] is expanded to both halves per GPR). */
+   uint64_t live_hregs[3];
+   bool has_live_hregs;
    /* Reserved scratch GPRs (e.g. COPY_REG = r0/r1, swap temp = r3), or
     * AGX_APPLE9_PHYS_INVALID if unavailable. */
    uint8_t scratch_gpr;
@@ -101,8 +112,15 @@ typedef bool (*apple9_ra_pcopy_emit_fn)(void *ctx,
 /* Per-SSA-value register/spill assignment view shared by phi-edge lowering
  * and post-RA validation. */
 struct apple9_ra_assignment {
-   /* Per-value physical GPR [0..95] (or AGX_APPLE9_PHYS_INVALID). */
+   /* Per-value physical GPR [0..95] (or AGX_APPLE9_PHYS_INVALID).
+    * Optional when half_reg is provided. */
    const uint8_t *gpr;
+   /* Optional per-value physical half-register [0..191] (or
+    * AGX_APPLE9_PHYS_INVALID). For 32-bit values, must be even (2 * gpr). */
+   const uint8_t *half_reg;
+   /* Optional bitset [BITSET_WORDS(program->value_count)] marking 16-bit
+    * half-register SSA values (occupied single half in half_reg[v]). */
+   const BITSET_WORD *is_half;
    /* Optional bitset [BITSET_WORDS(program->value_count)] marking RA_MEM. */
    const BITSET_WORD *is_mem;
    /* Optional bitset + value table marking rematerializable immediate phi

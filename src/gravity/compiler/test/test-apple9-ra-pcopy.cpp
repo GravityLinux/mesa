@@ -513,3 +513,304 @@ TEST_F(Apple9RaPcopyTest, ValidatePostRaCatchesClobberedLiveGprLoopAndOutput)
    gpr[v_clob] = 8;
    EXPECT_TRUE(apple9_ra_validate_post_ra(&p, &assign, &err)) << err.message;
 }
+
+namespace {
+
+struct HalfPcopySim {
+   std::array<uint16_t, AGX_APPLE9_HALF_REGISTER_COUNT> hreg;
+   std::vector<uint32_t> mem;
+   std::vector<apple9_ra_pcopy_op> ops;
+
+   explicit HalfPcopySim(unsigned mem_slots = 64) : mem(mem_slots)
+   {
+      for (unsigned h = 0; h < AGX_APPLE9_HALF_REGISTER_COUNT; ++h)
+         hreg[h] = static_cast<uint16_t>(0x1000u + h * 17u);
+      for (unsigned m = 0; m < mem_slots; ++m)
+         mem[m] = 0xCAFE0000u | m;
+   }
+
+   uint32_t read_gpr(unsigned r) const
+   {
+      return uint32_t(hreg[2u * r]) | (uint32_t(hreg[2u * r + 1u]) << 16);
+   }
+   void write_gpr(unsigned r, uint32_t v)
+   {
+      hreg[2u * r] = uint16_t(v & 0xffffu);
+      hreg[2u * r + 1u] = uint16_t(v >> 16);
+   }
+
+   static bool emit_cb(void *ctx, const apple9_ra_pcopy_op *op)
+   {
+      auto *self = static_cast<HalfPcopySim *>(ctx);
+      self->ops.push_back(*op);
+      switch (op->kind) {
+      case APPLE9_RA_PCOPY_MOV: {
+         EXPECT_FALSE(op->dst.kind == APPLE9_RA_LOC_MEM &&
+                      op->src.kind == APPLE9_RA_LOC_MEM);
+         if (op->dst.kind == APPLE9_RA_LOC_HREG && op->src.kind == APPLE9_RA_LOC_HREG) {
+            self->hreg.at(op->dst.value) = self->hreg.at(op->src.value);
+         } else if (op->dst.kind == APPLE9_RA_LOC_HREG && op->src.kind == APPLE9_RA_LOC_MEM) {
+            self->hreg.at(op->dst.value) = uint16_t(self->mem.at(op->src.value) & 0xffffu);
+         } else if (op->dst.kind == APPLE9_RA_LOC_MEM && op->src.kind == APPLE9_RA_LOC_HREG) {
+            self->mem.at(op->dst.value) = uint32_t(self->hreg.at(op->src.value));
+         } else if (op->dst.kind == APPLE9_RA_LOC_GPR && op->src.kind == APPLE9_RA_LOC_GPR) {
+            self->write_gpr(op->dst.value, self->read_gpr(op->src.value));
+         } else if (op->dst.kind == APPLE9_RA_LOC_GPR && op->src.kind == APPLE9_RA_LOC_MEM) {
+            self->write_gpr(op->dst.value, self->mem.at(op->src.value));
+         } else if (op->dst.kind == APPLE9_RA_LOC_MEM && op->src.kind == APPLE9_RA_LOC_GPR) {
+            self->mem.at(op->dst.value) = self->read_gpr(op->src.value);
+         } else {
+            return false;
+         }
+         return true;
+      }
+      case APPLE9_RA_PCOPY_MOV_IMM:
+         if (op->dst.kind == APPLE9_RA_LOC_HREG)
+            self->hreg.at(op->dst.value) = uint16_t(op->src.value & 0xffffu);
+         else if (op->dst.kind == APPLE9_RA_LOC_GPR)
+            self->write_gpr(op->dst.value, op->src.value);
+         else
+            return false;
+         return true;
+      case APPLE9_RA_PCOPY_SWAP:
+         EXPECT_EQ(op->dst.kind, op->src.kind);
+         EXPECT_NE(op->dst.value, op->src.value);
+         if (op->dst.kind == APPLE9_RA_LOC_HREG) {
+            std::swap(self->hreg.at(op->dst.value), self->hreg.at(op->src.value));
+         } else if (op->dst.kind == APPLE9_RA_LOC_GPR) {
+            uint32_t a = self->read_gpr(op->dst.value);
+            uint32_t b = self->read_gpr(op->src.value);
+            self->write_gpr(op->dst.value, b);
+            self->write_gpr(op->src.value, a);
+         } else {
+            return false;
+         }
+         return true;
+      }
+      return false;
+   }
+};
+
+static void
+verify_half_pcopy(const std::vector<apple9_ra_copy> &copies,
+                  const apple9_ra_pcopy_opts &opts, unsigned mem_slots = 32,
+                  std::vector<apple9_ra_pcopy_op> *ops_out = nullptr)
+{
+   HalfPcopySim sim(mem_slots);
+   const auto init_hreg = sim.hreg;
+   const auto init_mem = sim.mem;
+
+   ASSERT_TRUE(apple9_ra_lower_parallel_copies(
+      copies.data(), static_cast<unsigned>(copies.size()), &opts,
+      HalfPcopySim::emit_cb, &sim));
+
+   std::array<bool, AGX_APPLE9_HALF_REGISTER_COUNT> dst_h = {};
+   auto exp_hreg = init_hreg;
+   auto exp_mem = init_mem;
+   auto init_gpr = [&](unsigned r) -> uint32_t {
+      return uint32_t(init_hreg[2u * r]) | (uint32_t(init_hreg[2u * r + 1u]) << 16);
+   };
+
+   for (const auto &c : copies) {
+      unsigned count = c.count ? c.count : 1;
+      for (unsigned w = 0; w < count; ++w) {
+         if (c.src.kind == APPLE9_RA_LOC_UNDEF)
+            continue;
+         if (c.dst.kind == APPLE9_RA_LOC_HREG) {
+            uint16_t v = c.src.kind == APPLE9_RA_LOC_HREG ? init_hreg[c.src.value]
+                       : c.src.kind == APPLE9_RA_LOC_MEM  ? uint16_t(init_mem[c.src.value] & 0xffffu)
+                                                          : uint16_t(c.src.value & 0xffffu);
+            dst_h[c.dst.value] = true;
+            exp_hreg[c.dst.value] = v;
+         } else if (c.dst.kind == APPLE9_RA_LOC_GPR) {
+            uint32_t v = c.src.kind == APPLE9_RA_LOC_GPR ? init_gpr(c.src.value + w)
+                       : c.src.kind == APPLE9_RA_LOC_MEM ? init_mem[c.src.value + w]
+                                                         : (w == 0 ? c.src.value : 0u);
+            dst_h[2u * (c.dst.value + w)] = true;
+            dst_h[2u * (c.dst.value + w) + 1u] = true;
+            exp_hreg[2u * (c.dst.value + w)] = uint16_t(v & 0xffffu);
+            exp_hreg[2u * (c.dst.value + w) + 1u] = uint16_t(v >> 16);
+         } else {
+            uint32_t v = c.src.kind == APPLE9_RA_LOC_HREG ? uint32_t(init_hreg[c.src.value])
+                       : c.src.kind == APPLE9_RA_LOC_GPR  ? init_gpr(c.src.value + w)
+                       : c.src.kind == APPLE9_RA_LOC_MEM  ? init_mem[c.src.value + w]
+                                                          : (w == 0 ? c.src.value : 0u);
+            exp_mem[c.dst.value + w] = v;
+         }
+      }
+   }
+
+   for (unsigned h = 0; h < AGX_APPLE9_HALF_REGISTER_COUNT; ++h) {
+      unsigned r = h >> 1;
+      bool live = opts.has_live_hregs
+                     ? (((opts.live_hregs[h / 64] >> (h % 64)) & 1ull) != 0)
+                     : (((opts.live_gprs[r / 64] >> (r % 64)) & 1ull) != 0);
+      bool scratch = (r == opts.scratch_gpr || r == opts.scratch_gpr2);
+      if (dst_h[h]) {
+         EXPECT_EQ(sim.hreg[h], exp_hreg[h]) << "HREG r" << r << (h & 1 ? "h" : "l");
+      } else if (live && !scratch) {
+         EXPECT_EQ(sim.hreg[h], init_hreg[h])
+            << "Clobbered live sibling HREG r" << r << (h & 1 ? "h" : "l");
+      }
+   }
+   for (unsigned m = 0; m < mem_slots; ++m)
+      EXPECT_EQ(sim.mem[m], exp_mem[m]) << "MEM m" << m;
+
+   if (ops_out)
+      *ops_out = std::move(sim.ops);
+}
+
+} /* anonymous namespace */
+
+TEST(Apple9RaPcopy, HalfRegisterSwapsCyclesAndMixedMoves)
+{
+   std::vector<apple9_ra_pcopy_op> ops;
+
+   /* 1. Same-GPR swap: r0l <-> r0h, zero free temps -> SWAP16; with temp -> 3 MOV16s. */
+   std::vector<apple9_ra_copy> same_gpr = {
+      {apple9_ra_loc_hreg(0), apple9_ra_loc_hreg(1), 1},
+      {apple9_ra_loc_hreg(1), apple9_ra_loc_hreg(0), 1},
+   };
+   verify_half_pcopy(same_gpr, make_zero_free(), 8, &ops);
+   ASSERT_EQ(ops.size(), 1u);
+   EXPECT_EQ(ops[0].kind, APPLE9_RA_PCOPY_SWAP);
+   EXPECT_EQ(ops[0].dst.kind, APPLE9_RA_LOC_HREG);
+
+   verify_half_pcopy(same_gpr, make_zero_free(5), 8, &ops);
+   ASSERT_EQ(ops.size(), 3u);
+   for (const auto &op : ops)
+      EXPECT_EQ(op.kind, APPLE9_RA_PCOPY_MOV);
+
+   /* 2. Half-reg 3-cycle: r0l -> r1l -> r0h -> r0l (preserves r1h!). */
+   std::vector<apple9_ra_copy> h3 = {
+      {apple9_ra_loc_hreg(2), apple9_ra_loc_hreg(0), 1},
+      {apple9_ra_loc_hreg(1), apple9_ra_loc_hreg(2), 1},
+      {apple9_ra_loc_hreg(0), apple9_ra_loc_hreg(1), 1},
+   };
+   verify_half_pcopy(h3, make_zero_free(), 8);
+   verify_half_pcopy(h3, make_zero_free(5), 8);
+
+   /* 3. Mixed 16b + 32b cycle: r0l <- r1l, r1 <- r0 (r0h live & untouched!). */
+   std::vector<apple9_ra_copy> mixed = {
+      {apple9_ra_loc_hreg(0), apple9_ra_loc_hreg(2), 1},
+      {apple9_ra_loc_gpr(1), apple9_ra_loc_gpr(0), 1},
+   };
+   verify_half_pcopy(mixed, make_zero_free(), 8);
+   verify_half_pcopy(mixed, make_zero_free(5), 8);
+
+   /* 4. Mixed 16b + 32b + MEM + IMM cycle. */
+   std::vector<apple9_ra_copy> mixed_mem = {
+      {apple9_ra_loc_hreg(0), apple9_ra_loc_mem(0), 1},
+      {apple9_ra_loc_mem(0), apple9_ra_loc_hreg(2), 1},
+      {apple9_ra_loc_hreg(2), apple9_ra_loc_hreg(0), 1},
+      {apple9_ra_loc_gpr(4), apple9_ra_loc_gpr(5), 1},
+      {apple9_ra_loc_gpr(5), apple9_ra_loc_gpr(4), 1},
+      {apple9_ra_loc_hreg(1), apple9_ra_loc_imm(0x3c00u), 1},
+   };
+   verify_half_pcopy(mixed_mem, make_zero_free(10, 11), 8);
+
+   /* 5. Overlapping destinations (r0 + r0h) rejected. */
+   std::vector<apple9_ra_copy> overlap = {
+      {apple9_ra_loc_gpr(0), apple9_ra_loc_gpr(2), 1},
+      {apple9_ra_loc_hreg(1), apple9_ra_loc_hreg(6), 1},
+   };
+   HalfPcopySim dummy(8);
+   auto opts = make_zero_free(10);
+   EXPECT_FALSE(apple9_ra_lower_parallel_copies(
+      overlap.data(), 2, &opts, HalfPcopySim::emit_cb, &dummy));
+
+   /* 6. Randomized mixed 16b/32b/MEM/IMM fuzz (100 trials). */
+   std::mt19937 rng(0xA916F00Du);
+   for (unsigned trial = 0; trial < 100; ++trial) {
+      std::vector<apple9_ra_copy> copies;
+      std::array<bool, AGX_APPLE9_HALF_REGISTER_COUNT> used_dst = {};
+      unsigned n = 3 + (rng() % 18);
+      for (unsigned i = 0; i < n; ++i) {
+         bool want_half = (rng() % 2) == 0;
+         if (want_half) {
+            unsigned dh = 8 + (rng() % 40); /* avoid scratch r0..r3 */
+            if (used_dst[dh])
+               continue;
+            used_dst[dh] = true;
+            unsigned roll = rng() % 5;
+            apple9_ra_loc src = roll == 0 ? apple9_ra_loc_imm(rng() & 0xffffu)
+                              : roll == 1 ? apple9_ra_loc_mem(rng() % 8)
+                                          : apple9_ra_loc_hreg(8 + (rng() % 40));
+            copies.push_back({apple9_ra_loc_hreg(dh), src, 1});
+         } else {
+            unsigned dr = 4 + (rng() % 20);
+            if (used_dst[2u * dr] || used_dst[2u * dr + 1u])
+               continue;
+            used_dst[2u * dr] = used_dst[2u * dr + 1u] = true;
+            unsigned roll = rng() % 5;
+            apple9_ra_loc src = roll == 0 ? apple9_ra_loc_imm(rng())
+                              : roll == 1 ? apple9_ra_loc_mem(8 + (rng() % 8))
+                                          : apple9_ra_loc_gpr(4 + (rng() % 20));
+            copies.push_back({apple9_ra_loc_gpr(dr), src, 1});
+         }
+      }
+      verify_half_pcopy(copies, make_zero_free(1, 3), 24);
+   }
+}
+
+TEST_F(Apple9RaPcopyTest, ValidatePostRaHalfRegisterInterferenceAlignmentAndDiscard)
+{
+   auto *b0 = agx_apple9_block_create(&p);
+   agx_apple9_block_begin(&p, b0);
+   uint32_t h0 = imm(0x3c00u);
+   uint32_t h1 = imm(0x4000u);
+   uint32_t sum = a9_alu2(&p, AGX_APPLE9_VIR_HADD, h0, h1, 0);
+   uint32_t sum2 = a9_alu2(&p, AGX_APPLE9_VIR_HADD, sum, h1, 0);
+   uint32_t wide = imm(0x12345678u);
+   uint32_t wout = iadd(wide, wide);
+   ASSERT_TRUE(a9_test_set_output(&p, wout));
+   a9_test_cfg_init(&p, {b0});
+
+   /* Mark h0, h1, sum, sum2 as 16-bit half-registers; wide, wout as 32-bit. */
+   std::vector<BITSET_WORD> is_half(BITSET_WORDS(p.value_count), 0);
+   BITSET_SET(is_half.data(), h0);
+   BITSET_SET(is_half.data(), h1);
+   BITSET_SET(is_half.data(), sum);
+   BITSET_SET(is_half.data(), sum2);
+
+   /* Pack h0 -> r2l (4), h1 -> r2h (5), sum -> r2l (4), sum2 -> r3l (6),
+    * wide -> r4 (8), wout -> r4 (8). */
+   std::vector<uint8_t> hreg(p.value_count, 0);
+   hreg[h0] = 4;    /* r2l */
+   hreg[h1] = 5;    /* r2h */
+   hreg[sum] = 4;   /* r2l (reuses dead h0 without clobbering sibling h1!) */
+   hreg[sum2] = 6;  /* r3l */
+   hreg[wide] = 8;  /* r4 */
+   hreg[wout] = 8;  /* r4 */
+
+   apple9_ra_assignment assign = {};
+   assign.half_reg = hreg.data();
+   assign.is_half = is_half.data();
+   apple9_ra_validate_error err = {};
+   EXPECT_TRUE(apple9_ra_validate_post_ra(&p, &assign, &err)) << err.message;
+
+   /* 1. Unaligned 32-bit value at odd half-reg (r4h = 9) must be rejected. */
+   hreg[wide] = 9;
+   EXPECT_FALSE(apple9_ra_validate_post_ra(&p, &assign, &err));
+   hreg[wide] = 8;
+
+   /* 2. Unsafe .discard: kill h0 (r2l) on `sum = hadd h0, h1` while sibling
+    * h1 (r2h) is still live for `sum2` -> MUST FAIL! */
+   agx_apple9_vir_instr *sum_ins =
+      const_cast<agx_apple9_vir_instr *>(agx_apple9_definition(&p, sum));
+   ASSERT_NE(sum_ins, nullptr);
+   sum_ins->srcs[0].kill = 1;
+   EXPECT_FALSE(apple9_ra_validate_post_ra(&p, &assign, &err));
+   EXPECT_NE(std::string(err.message).find("discard"), std::string::npos);
+
+   /* Clearing kill makes it valid again. */
+   sum_ins->srcs[0].kill = 0;
+   EXPECT_TRUE(apple9_ra_validate_post_ra(&p, &assign, &err)) << err.message;
+
+   /* 3. Mixed 16b/32b clobber: placing sum2 at r4h (9) while wide is in r4 (8..9)
+    * wait: wide is defined after sum2; put wide BEFORE sum2? Instead place h1 in
+    * r2l (4) clobbering h0 -> rejected! */
+   hreg[h1] = 4;
+   EXPECT_FALSE(apple9_ra_validate_post_ra(&p, &assign, &err));
+   EXPECT_NE(std::string(err.message).find("clobbered"), std::string::npos);
+}
