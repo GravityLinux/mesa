@@ -496,7 +496,8 @@ hk_cmd_record_dependency(struct hk_cmd_buffer *cmd,
          struct hk_cs *cs = cmd->current_cs.cs;
          if (hk_ensure_cs_has_space(cmd, cs, AGX_CDM_BARRIER_LENGTH)) {
             unsigned dst_stages = hk_sync_stage_mask(dst, false);
-            if (!(dst_stages & HK_SYNC_DISPATCH_INDIRECT) &&
+            if (!cmd->in_meta &&
+                !(dst_stages & HK_SYNC_DISPATCH_INDIRECT) &&
                 !(dst & VK_PIPELINE_STAGE_2_HOST_BIT))
                hk_cdm_compute_barrier(dev, cs);
             else

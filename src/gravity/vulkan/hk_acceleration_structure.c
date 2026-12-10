@@ -142,7 +142,7 @@ hk_rt_cdm_barrier(struct hk_cmd_buffer *cmd)
 {
    struct hk_cs *cs = cmd->current_cs.cs;
    if (cs && hk_ensure_cs_has_space(cmd, cs, AGX_CDM_BARRIER_LENGTH))
-      hk_cdm_compute_barrier(hk_cmd_buffer_device(cmd), cs);
+      hk_cdm_cache_flush(hk_cmd_buffer_device(cmd), cs);
 }
 
 static void
@@ -397,9 +397,11 @@ hk_rt_copy(struct hk_cmd_buffer *cmd, uint64_t src, uint64_t dst,
 
    /* The real size is in the source header; the grid covers the bound. */
    uint32_t qwords = MAX2((uint32_t)DIV_ROUND_UP(max_bytes, 8), 1u);
-   libagx_rt_copy(cmd, agx_1d(qwords), AGX_BARRIER_ALL, args);
-   libagx_rt_copy_fixup(cmd, agx_1d(MAX2(max_instances, 1u)), AGX_BARRIER_ALL,
+   libagx_rt_copy(cmd, agx_1d(qwords), AGX_BARRIER_NONE, args);
+   hk_rt_cdm_barrier(cmd);
+   libagx_rt_copy_fixup(cmd, agx_1d(MAX2(max_instances, 1u)), AGX_BARRIER_NONE,
                         args);
+   hk_rt_cdm_barrier(cmd);
 }
 
 static uint32_t

@@ -511,7 +511,7 @@ hk_apple9_dispatch(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       uint32_t *tail =
          (uint32_t *)((uint8_t *)cs->current + record_size -
                       AGX_CDM_BARRIER_LENGTH);
-      if (getenv("HK_TMP_FULLBAR")) {
+      if (cmd->in_meta || getenv("HK_TMP_FULLBAR")) {
          agx_cdm_barrier(tail, dev->dev.chip);
          full_tail_flush = true;
       } else if (hk_device_has_va_alias(dev)) {
@@ -527,6 +527,7 @@ hk_apple9_dispatch(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       }
    }
    cs->current += record_size;
+   cs->meta |= cmd->in_meta;
    cs->cdm_dirty = !full_tail_flush;
    cs->cdm_compute_barrier = barrier && !full_tail_flush;
    if (full_tail_flush)
@@ -940,5 +941,5 @@ hk_cmd_dispatch_rt(struct hk_cmd_buffer *cmd, struct hk_api_shader *api_shader,
     * trace dispatches in the same command buffer.
     */
    if (hk_ensure_cs_has_space(cmd, cs, AGX_CDM_BARRIER_LENGTH))
-      hk_cdm_compute_barrier(hk_cmd_buffer_device(cmd), cs);
+      hk_cdm_cache_flush(hk_cmd_buffer_device(cmd), cs);
 }

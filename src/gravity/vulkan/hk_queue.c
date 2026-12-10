@@ -2276,7 +2276,10 @@ queue_submit(struct hk_device *dev, struct hk_queue *queue,
                    (uint8_t *)cmerge.tail_cs->end_flush +
                          AGX_CDM_BARRIER_LENGTH ==
                       (uint8_t *)tail_term &&
-                   !cs->head_indirect && dev->dev.chip == AGX_CHIP_G16G) {
+                   !cs->head_indirect && !cmerge.tail_cs->meta && !cs->meta &&
+                   !cmerge.tail_cs->uses_rt && !cs->uses_rt &&
+                   !getenv("HK_TMP_FULLBAR") &&
+                   dev->dev.chip == AGX_CHIP_G16G) {
                   uint32_t barrier =
                      hk_device_has_va_alias(dev)
                         ? hk_apple9_va_alias_barrier_word(dev)
