@@ -690,11 +690,150 @@ fold_saturating_conversion(nir_builder *b, nir_alu_instr *alu, UNUSED void *data
    return true;
 }
 
+static bool
+scalar_is_bounded_u23(nir_scalar s)
+{
+   s = nir_scalar_chase_movs(s);
+   if (nir_scalar_is_const(s))
+      return nir_scalar_as_uint(s) <= 0x7fffffu;
+   if (s.def->bit_size <= 16)
+      return true;
+   if (!nir_scalar_is_alu(s))
+      return false;
+   nir_op op = nir_scalar_alu_op(s);
+   switch (op) {
+   case nir_op_u2u32:
+      return nir_scalar_chase_alu_src(s, 0).def->bit_size <= 16;
+   case nir_op_extract_u8:
+   case nir_op_extract_u16:
+      return true;
+   case nir_op_iand: {
+      for (unsigned i = 0; i < 2; ++i) {
+         nir_scalar c = nir_scalar_chase_movs(nir_scalar_chase_alu_src(s, i));
+         if (nir_scalar_is_const(c) && nir_scalar_as_uint(c) <= 0x7fffffu)
+            return true;
+      }
+      return false;
+   }
+   case nir_op_ushr: {
+      nir_scalar sh = nir_scalar_chase_movs(nir_scalar_chase_alu_src(s, 1));
+      return nir_scalar_is_const(sh) && (nir_scalar_as_uint(sh) & 31u) >= 9u;
+   }
+   case nir_op_ubitfield_extract: {
+      nir_scalar bits = nir_scalar_chase_movs(nir_scalar_chase_alu_src(s, 2));
+      return nir_scalar_is_const(bits) && nir_scalar_as_uint(bits) <= 23u;
+   }
+   default:
+      return false;
+   }
+}
+
+static bool
+scalar_is_bounded_i22(nir_scalar s)
+{
+   s = nir_scalar_chase_movs(s);
+   if (nir_scalar_is_const(s)) {
+      int64_t v = nir_scalar_as_int(s);
+      return v >= -(1LL << 22) && v < (1LL << 22);
+   }
+   if (s.def->bit_size <= 16)
+      return true;
+   if (!nir_scalar_is_alu(s))
+      return false;
+   nir_op op = nir_scalar_alu_op(s);
+   switch (op) {
+   case nir_op_i2i32:
+   case nir_op_u2u32:
+      return nir_scalar_chase_alu_src(s, 0).def->bit_size <= 16;
+   case nir_op_extract_i8:
+   case nir_op_extract_i16:
+   case nir_op_extract_u8:
+   case nir_op_extract_u16:
+      return true;
+   case nir_op_ishr: {
+      nir_scalar sh = nir_scalar_chase_movs(nir_scalar_chase_alu_src(s, 1));
+      return nir_scalar_is_const(sh) && (nir_scalar_as_uint(sh) & 31u) >= 10u;
+   }
+   case nir_op_ibitfield_extract: {
+      nir_scalar bits = nir_scalar_chase_movs(nir_scalar_chase_alu_src(s, 2));
+      return nir_scalar_is_const(bits) && nir_scalar_as_uint(bits) <= 22u;
+   }
+   default:
+      return false;
+   }
+}
+
+/* Apple9's hardware integer->float32 converter (U2F32/I2F32) executes on a
+ * narrower pipe than the main integer/FP32 ALUs. For narrow or bounded
+ * integers that fit in FP32's 23-bit mantissa without rounding, synthesize
+ * bit-exact IEEE-754 conversion using full-rate ALU ops:
+ *   - unsigned u in [0, 2^23-1]:  as_float(u | 0x4b000000) - 8388608.0f
+ *   - signed 8-bit i8:            as_float(u8 ^ 0x4b000080) - 8388736.0f
+ *   - signed 16-bit i16:          as_float(u16 ^ 0x4b008000) - 8421376.0f
+ *   - signed i in [-2^22,2^22-1]: as_float(i + 0x4b400000) - 12582912.0f
+ * The bias subtraction is marked exact so downstream algebraic passes never
+ * reassociate it with unrelated terms.
+ */
+static bool
+lower_small_i2f(nir_builder *b, nir_alu_instr *alu, UNUSED void *data)
+{
+   if (alu->def.bit_size != 32)
+      return false;
+   if (alu->op != nir_op_u2f32 && alu->op != nir_op_i2f32)
+      return false;
+
+   unsigned src_bits = alu->src[0].src.ssa->bit_size;
+   if (src_bits == 1 || src_bits == 64)
+      return false;
+
+   unsigned nc = alu->def.num_components;
+   if (src_bits == 32) {
+      for (unsigned c = 0; c < nc; ++c) {
+         nir_scalar s = nir_scalar_chase_alu_src(nir_get_scalar(&alu->def, c), 0);
+         bool ok = alu->op == nir_op_u2f32 ? scalar_is_bounded_u23(s)
+                                           : scalar_is_bounded_i22(s);
+         if (!ok)
+            return false;
+      }
+   }
+
+   b->cursor = nir_before_instr(&alu->instr);
+   nir_def *src = nir_mov_alu(b, alu->src[0], nc);
+   nir_def *bits;
+   double bias;
+
+   if (alu->op == nir_op_u2f32) {
+      nir_def *u32 = src_bits < 32 ? nir_u2u32(b, src) : src;
+      bits = nir_ior_imm(b, u32, 0x4b000000u);
+      bias = -8388608.0;
+   } else if (src_bits == 8) {
+      nir_def *u32 = nir_u2u32(b, src);
+      bits = nir_ixor(b, u32, nir_imm_int(b, 0x4b000080u));
+      bias = -8388736.0;
+   } else if (src_bits == 16) {
+      nir_def *u32 = nir_u2u32(b, src);
+      bits = nir_ixor(b, u32, nir_imm_int(b, 0x4b008000u));
+      bias = -8421376.0;
+   } else {
+      bits = nir_iadd_imm(b, src, 0x4b400000u);
+      bias = -12582912.0;
+   }
+
+   uint32_t old_ctrl = b->fp_math_ctrl;
+   b->fp_math_ctrl = nir_fp_no_fast_math;
+   nir_def *res = nir_fadd_imm(b, bits, bias);
+   b->fp_math_ctrl = old_ctrl;
+   nir_def_replace(&alu->def, res);
+   return true;
+}
+
 bool
 agx_nir_lower_apple9_math(nir_shader *shader)
 {
    bool progress = agx_nir_lower_apple9_subgroup_denorms(shader);
    progress |= nir_shader_alu_pass(shader, fold_saturating_conversion,
+                                   nir_metadata_control_flow, NULL);
+   progress |= nir_shader_alu_pass(shader, lower_small_i2f,
                                    nir_metadata_control_flow, NULL);
    progress |= nir_shader_lower_instructions(shader, math_filter, lower_math, NULL);
    /* Apple9 has ordinary multiply/add/FMA, but no modeled interpolation
