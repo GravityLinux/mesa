@@ -210,11 +210,22 @@ hk_emit_compressed_meta_init(struct hk_cmd_buffer *cmd, struct hk_image *image,
          if (!ail_is_level_logically_compressed(layout, level))
             continue;
 
+         const bool sliced_3d = hk_image_3d_barrier_is_sliced(image);
+         const uint32_t level_depth = u_minify(layout->depth_px, level);
          uint32_t base_layer =
-            image->vk.image_type == VK_IMAGE_TYPE_3D ? 0 : range->base_layer;
-         uint32_t layer_count = image->vk.image_type == VK_IMAGE_TYPE_3D
-                                   ? u_minify(layout->depth_px, level)
-                                   : range->layer_count;
+            (image->vk.image_type == VK_IMAGE_TYPE_3D && !sliced_3d)
+               ? 0
+               : range->base_layer;
+         uint32_t layer_count =
+            image->vk.image_type == VK_IMAGE_TYPE_3D
+               ? (sliced_3d
+                     ? (base_layer < level_depth
+                           ? MIN2(range->layer_count, level_depth - base_layer)
+                           : 0)
+                     : level_depth)
+               : range->layer_count;
+         if (!layer_count)
+            continue;
 
          uint64_t address =
             image->planes[plane].addr +

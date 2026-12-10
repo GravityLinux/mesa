@@ -1081,6 +1081,83 @@ main(void)
             img_ds.planes[1].addr + img_ds.planes[1].layout.metadata_offset_B);
    }
 
+   /* 16. VK_KHR_maintenance9 3D 2D_ARRAY_COMPATIBLE sliced barriers &
+    *     read-only UNDEFINED transitions:
+    *     (a) UNDEFINED -> TRANSFER_DST on slice 3 of a compressed 3D image
+    *         with maintenance9 enabled only initializes slice 3 (z=1).
+    *     (b) UNDEFINED -> SHADER_READ_ONLY_OPTIMAL (strict read-only layout)
+    *         does not emit destructive fast-clear dispatches. */
+   {
+      struct hk_image img_3d;
+      struct hk_image_view view_3d;
+      struct agx_bo bo_3d = {.handle = 20};
+      memset(&img_3d, 0, sizeof(img_3d));
+      memset(&view_3d, 0, sizeof(view_3d));
+      img_3d.vk.base.type = VK_OBJECT_TYPE_IMAGE;
+      img_3d.vk.base.device = &dev->vk;
+      img_3d.vk.image_type = VK_IMAGE_TYPE_3D;
+      img_3d.vk.create_flags = VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT;
+      img_3d.vk.format = VK_FORMAT_R8G8B8A8_UNORM;
+      img_3d.vk.extent = (VkExtent3D){32, 32, 8};
+      img_3d.vk.mip_levels = 1;
+      img_3d.vk.array_layers = 1;
+      img_3d.vk.samples = VK_SAMPLE_COUNT_1_BIT;
+      img_3d.vk.tiling = VK_IMAGE_TILING_OPTIMAL;
+      img_3d.vk.aspects = VK_IMAGE_ASPECT_COLOR_BIT;
+      img_3d.plane_count = 1;
+      img_3d.planes[0].layout = (struct ail_layout){
+         .width_px = 32,
+         .height_px = 32,
+         .depth_px = 8,
+         .levels = 1,
+         .sample_count_sa = 1,
+         .tiling = AIL_TILING_GPU,
+         .compressed = true,
+         .format = PIPE_FORMAT_R8G8B8A8_UNORM,
+      };
+      ail_make_miptree(&img_3d.planes[0].layout);
+      img_3d.planes[0].addr = 0x240000000ull;
+      img_3d.planes[0].bo = &bo_3d;
+
+      dev->vk.enabled_features.maintenance9 = true;
+      reset_cmd(cmd);
+      VkImageMemoryBarrier2 b = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+         .srcStageMask = VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT,
+         .dstStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+         .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+         .newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+         .image = hk_image_to_handle(&img_3d),
+         .subresourceRange = {
+            .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+            .baseMipLevel = 0,
+            .levelCount = 1,
+            .baseArrayLayer = 3,
+            .layerCount = 1,
+         },
+      };
+      VkDependencyInfo dep = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .imageMemoryBarrierCount = 1,
+         .pImageMemoryBarriers = &b,
+      };
+      hk_CmdPipelineBarrier2(hk_cmd_buffer_to_handle(cmd), &dep);
+      end_cb(cmd);
+      CHECK(dispatch_count == 1);
+      CHECK(dispatches[0].grid.count[2] == 1);
+      CHECK(dispatches[0].fc.meta ==
+            img_3d.planes[0].addr + img_3d.planes[0].layout.metadata_offset_B +
+               3ull * img_3d.planes[0].layout.compression_layer_stride_B);
+
+      reset_cmd(cmd);
+      b.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+      b.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+      hk_CmdPipelineBarrier2(hk_cmd_buffer_to_handle(cmd), &dep);
+      end_cb(cmd);
+      CHECK(dispatch_count == 0);
+      dev->vk.enabled_features.maintenance9 = false;
+   }
+
    reset_cmd(cmd);
    util_dynarray_fini(&cmd->sync_events);
    util_dynarray_fini(&cmd->sync_remap);

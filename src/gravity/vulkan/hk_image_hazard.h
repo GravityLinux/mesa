@@ -31,18 +31,39 @@ struct hk_subresource_range {
    uint32_t layer_count;
 };
 
+static inline bool
+hk_image_3d_barrier_is_sliced(const struct hk_image *image)
+{
+   return image->vk.image_type == VK_IMAGE_TYPE_3D &&
+          (image->vk.create_flags & VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT) &&
+          image->vk.base.device != NULL &&
+          image->vk.base.device->enabled_features.maintenance9;
+}
+
 static inline struct hk_subresource_range
-hk_subresource_range_from_vk(const struct hk_image *image,
-                             const VkImageSubresourceRange *r)
+hk_subresource_range_from_vk_ex(const struct hk_image *image,
+                                const VkImageSubresourceRange *r,
+                                bool allow_3d_slices)
 {
    const uint32_t level_count =
       vk_image_subresource_level_count(&image->vk, r);
-   const uint32_t base_layer =
-      image->vk.image_type == VK_IMAGE_TYPE_3D ? 0 : r->baseArrayLayer;
-   const uint32_t layer_count =
-      image->vk.image_type == VK_IMAGE_TYPE_3D
-         ? image->vk.extent.depth
-         : vk_image_subresource_layer_count(&image->vk, r);
+   uint32_t base_layer, layer_count;
+   if (image->vk.image_type == VK_IMAGE_TYPE_3D) {
+      const uint32_t depth = u_minify(image->vk.extent.depth, r->baseMipLevel);
+      if (allow_3d_slices && hk_image_3d_barrier_is_sliced(image)) {
+         base_layer = r->baseArrayLayer;
+         layer_count =
+            r->layerCount == VK_REMAINING_ARRAY_LAYERS
+               ? (depth > base_layer ? depth - base_layer : 0)
+               : r->layerCount;
+      } else {
+         base_layer = 0;
+         layer_count = depth;
+      }
+   } else {
+      base_layer = r->baseArrayLayer;
+      layer_count = vk_image_subresource_layer_count(&image->vk, r);
+   }
    return (struct hk_subresource_range){
       .aspects = r->aspectMask,
       .base_level = r->baseMipLevel,
@@ -50,6 +71,20 @@ hk_subresource_range_from_vk(const struct hk_image *image,
       .base_layer = base_layer,
       .layer_count = layer_count,
    };
+}
+
+static inline struct hk_subresource_range
+hk_subresource_range_from_vk(const struct hk_image *image,
+                             const VkImageSubresourceRange *r)
+{
+   return hk_subresource_range_from_vk_ex(image, r, false);
+}
+
+static inline struct hk_subresource_range
+hk_barrier_subresource_range_from_vk(const struct hk_image *image,
+                                     const VkImageSubresourceRange *r)
+{
+   return hk_subresource_range_from_vk_ex(image, r, true);
 }
 
 static inline bool
@@ -306,6 +341,24 @@ hk_layout_is_write_only(VkImageLayout layout)
    case VK_IMAGE_LAYOUT_STENCIL_ATTACHMENT_OPTIMAL:
    case VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL:
    case VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL:
+      return true;
+   default:
+      return false;
+   }
+}
+
+static inline bool
+hk_layout_is_read_only(VkImageLayout layout)
+{
+   switch (layout) {
+   case VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL:
+   case VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL:
+   case VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL:
+   case VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL:
+   case VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_OPTIMAL:
+   case VK_IMAGE_LAYOUT_STENCIL_READ_ONLY_OPTIMAL:
+   case VK_IMAGE_LAYOUT_PRESENT_SRC_KHR:
+   case VK_IMAGE_LAYOUT_SHARED_PRESENT_KHR:
       return true;
    default:
       return false;

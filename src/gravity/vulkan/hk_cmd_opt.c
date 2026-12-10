@@ -329,12 +329,13 @@ hk_record_undefined_meta_init_op(struct hk_cmd_buffer *cmd,
    if (cmd->rendering || cmd->in_meta ||
        b->oldLayout != VK_IMAGE_LAYOUT_UNDEFINED ||
        b->newLayout == VK_IMAGE_LAYOUT_UNDEFINED ||
-       b->newLayout == VK_IMAGE_LAYOUT_PREINITIALIZED)
+       b->newLayout == VK_IMAGE_LAYOUT_PREINITIALIZED ||
+       hk_layout_is_read_only(b->newLayout))
       return;
 
    VK_FROM_HANDLE(hk_image, image, b->image);
    const struct hk_subresource_range sr =
-      hk_subresource_range_from_vk(image, &b->subresourceRange);
+      hk_barrier_subresource_range_from_vk(image, &b->subresourceRange);
    if (!sr.level_count || !sr.layer_count ||
        !hk_image_range_has_compressed_level(image, sr.aspects, sr.base_level,
                                             sr.level_count))
@@ -389,7 +390,7 @@ hk_cmd_record_dependency(struct hk_cmd_buffer *cmd,
       if (b->oldLayout == VK_IMAGE_LAYOUT_UNDEFINED) {
          VK_FROM_HANDLE(hk_image, image, b->image);
          const struct hk_subresource_range sr =
-            hk_subresource_range_from_vk(image, &b->subresourceRange);
+            hk_barrier_subresource_range_from_vk(image, &b->subresourceRange);
          hk_feedback_invalidate_range(cmd, image, sr.aspects, sr.base_level,
                                       sr.level_count, sr.base_layer,
                                       sr.layer_count);
@@ -572,7 +573,8 @@ hk_cmd_record_dependency(struct hk_cmd_buffer *cmd,
             .qfot = qfot,
             .in_stream_cdm = in_stream_cdm,
             .image = image,
-            .range = hk_subresource_range_from_vk(image, &b->subresourceRange),
+            .range =
+               hk_barrier_subresource_range_from_vk(image, &b->subresourceRange),
             .old_layout = b->oldLayout,
             .new_layout = b->newLayout,
          },
@@ -1278,8 +1280,9 @@ hk_view_covers_meta_init(const struct hk_rendering_state *r,
    const uint32_t layer_count =
       r->view_mask ? util_last_bit(r->view_mask) : r->layer_count;
    if (image->vk.image_type == VK_IMAGE_TYPE_3D) {
-      return !r->view_mask && view->vk.base_array_layer == 0 &&
-             layer_count >= ext.depth;
+      return !r->view_mask && view->vk.base_array_layer <= mr->base_layer &&
+             view->vk.base_array_layer + layer_count >=
+                mr->base_layer + mr->layer_count;
    }
    if (r->view_mask) {
       return mr->layer_count <= 32 &&
