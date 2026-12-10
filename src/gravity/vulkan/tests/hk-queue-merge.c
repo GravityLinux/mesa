@@ -194,6 +194,7 @@ env_init(struct test_env *e)
    e->queue->vk.base.type = VK_OBJECT_TYPE_QUEUE;
    e->queue->vk.base.device = &e->dev->vk;
    e->queue->drm.id = 1;
+   e->queue->drm.created = true;
    e->queue->drm.syncobj = 10;
    e->queue->drm.timeline_value = 1;
    hk_sync_init(&e->queue->sync);

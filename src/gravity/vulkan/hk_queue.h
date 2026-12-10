@@ -73,8 +73,10 @@ struct hk_queue {
    struct hk_queue_scratch_bo *scratch_cur[2];
 
    struct {
-      /* Asahi kernel queue ID */
+      /* Asahi kernel queue ID (created lazily on first non-empty submit) */
       uint32_t id;
+      uint32_t priority;
+      bool created;
 
       /* Timeline syncobj backing the queue */
       uint32_t syncobj;

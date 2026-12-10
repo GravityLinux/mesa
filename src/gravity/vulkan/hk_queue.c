@@ -2118,6 +2118,17 @@ queue_submit(struct hk_device *dev, struct hk_queue *queue,
       return result;
    }
 
+   if (!queue->drm.created) {
+      int qret = agx_create_command_queue(&dev->dev, queue->drm.priority,
+                                          &queue->drm.id);
+      if (qret < 0) {
+         return vk_device_set_lost(&dev->vk,
+                                   "DRM_IOCTL_ASAHI_QUEUE_CREATE failed: %s",
+                                   strerror(-qret));
+      }
+      queue->drm.created = true;
+   }
+
    const uint64_t pending_empty_wait = queue->empty_wait_timeline;
    const bool join_present_for_threaded =
       hk_wsi_present_queue != queue && queue->drm.present_syncobj != 0 &&
@@ -2888,18 +2899,11 @@ hk_queue_init(struct hk_device *dev, const VkDeviceQueueCreateInfo *pCreateInfo,
    for (unsigned p = 0; p < HK_QUEUE_SCRATCH_POOLS; ++p)
       list_inithead(&queue->scratch_bos[p]);
 
-   int qret = agx_create_command_queue(&dev->dev, drm_priority, &queue->drm.id);
-   if (qret < 0) {
-      vk_queue_finish(&queue->vk);
-      vk_free(&dev->vk.alloc, queue);
-      return vk_errorf(dev, VK_ERROR_INITIALIZATION_FAILED,
-                       "DRM_IOCTL_ASAHI_QUEUE_CREATE failed: %s",
-                       strerror(-qret));
-   }
+   queue->drm.priority = drm_priority;
+   queue->drm.created = false;
 
    if (drmSyncobjCreate(dev->dev.fd, 0, &queue->drm.syncobj)) {
       mesa_loge("drmSyncobjCreate() failed %d\n", errno);
-      agx_destroy_command_queue(&dev->dev, queue->drm.id);
       vk_queue_finish(&queue->vk);
       vk_free(&dev->vk.alloc, queue);
 
@@ -2953,11 +2957,13 @@ hk_queue_finish(struct hk_device *dev, struct hk_queue *queue)
    hk_queue_scratch_finish(dev, queue);
    if (queue->completion_initialized)
       hk_queue_completion_finish(&queue->completion);
-   u_watchdog_forget_queue(dev->dev.fd, queue->drm.id);
+   if (queue->drm.created)
+      u_watchdog_forget_queue(dev->dev.fd, queue->drm.id);
    if (queue->drm.present_syncobj)
       drmSyncobjDestroy(dev->dev.fd, queue->drm.present_syncobj);
    drmSyncobjDestroy(dev->dev.fd, queue->drm.syncobj);
-   agx_destroy_command_queue(&dev->dev, queue->drm.id);
+   if (queue->drm.created)
+      agx_destroy_command_queue(&dev->dev, queue->drm.id);
    vk_queue_finish(&queue->vk);
    vk_free(&dev->vk.alloc, queue);
 }
