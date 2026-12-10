@@ -296,6 +296,9 @@ apple9_lane_hazard(const struct agx_apple9_vir_instr *ins,
        ins->u.mem.global == producer->u.mem.global &&
        (ins->u.mem.global || ins->immediate == producer->immediate))
       return true;
+   if (ins->op == AGX_APPLE9_VIR_IMAGE_STORE &&
+       producer->op == AGX_APPLE9_VIR_TEXTURE_SAMPLE)
+      return true;
    if (ins->op == AGX_APPLE9_VIR_PRIVATE_STORE &&
        producer->op == AGX_APPLE9_VIR_PRIVATE_LOAD)
       return true;

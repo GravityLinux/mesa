@@ -1627,6 +1627,46 @@ TEST_F(Apple9RaTest, SpillStoreTracksWarHazard)
    EXPECT_GT(verify_pack_all(&p), 0u);
 }
 
+TEST_F(Apple9RaTest, ImageStoreWaitsOnTextureSampleWarHazard)
+{
+   /* An IMAGE_STORE that may alias an in-flight TEXTURE_SAMPLE (e.g. MSAA
+    * storage image read-modify-write via image_load + image_store) must wait
+    * on the TEXTURE_SAMPLE scoreboard slot even when their registers and
+    * publications are disjoint. */
+   auto *b0 = agx_apple9_block_create(&p);
+   agx_apple9_block_begin(&p, b0);
+   auto append = [&](agx_apple9_vir_instr ins) {
+      return agx_apple9_vir_append_to_block(&p, b0, &ins);
+   };
+   ASSERT_NE(append(a9_mk(AGX_APPLE9_VIR_IMM, a9_dst_gpr(0, 1), {}, 0)), nullptr);
+   ASSERT_NE(append(a9_mk(AGX_APPLE9_VIR_PUB_MOV, a9_dst_pub(0, 1), {a9_gpr(0)})), nullptr);
+   ASSERT_NE(append(a9_mk(AGX_APPLE9_VIR_PUB_MOV, a9_dst_pub(1, 1), {a9_gpr(0)})), nullptr);
+   auto *tex_ins = append(a9_mk(AGX_APPLE9_VIR_TEXTURE_SAMPLE, a9_dst_gpr(8, 4),
+                                {a9_pub(0), a9_pub(1)}, 0, 0,
+                                AGX_APPLE9_SCOREBOARD_SLOT_AUTO));
+   ASSERT_NE(tex_ins, nullptr);
+   for (unsigned k = 4; k < 8; ++k)
+      ASSERT_NE(append(a9_mk(AGX_APPLE9_VIR_PUB_MOV, a9_dst_pub(k, 1), {a9_gpr(0)})), nullptr);
+   agx_apple9_vir_instr img = a9_mk(AGX_APPLE9_VIR_IMAGE_STORE, a9_dst_none(),
+                                    {a9_pub(4), a9_pub(5), a9_pub(6), a9_pub(7)}, 0, 0,
+                                    AGX_APPLE9_SCOREBOARD_SLOT_AUTO);
+   img.u.tex.texture_uniform_bindless = true;
+   img.u.tex.texture_index = 0;
+   img.u.tex.dimension = 0;
+   img.u.tex.image_bits = 16;
+   auto *img_ins = append(img);
+   ASSERT_NE(img_ins, nullptr);
+   a9_test_cfg_init(&p, {b0});
+
+   const char *reason = nullptr;
+   ASSERT_TRUE(agx_apple9_schedule_physical(&p, &reason)) << (reason ?: "");
+   ASSERT_GT(tex_ins->producer_scoreboard_slot, 0u);
+   uint8_t tex_bit = agx_apple9_slot_mask(tex_ins->producer_scoreboard_slot);
+   EXPECT_NE(img_ins->wait_mask & tex_bit, 0u)
+      << "IMAGE_STORE after in-flight TEXTURE_SAMPLE must wait on its scoreboard slot";
+   EXPECT_GT(verify_pack_all(&p), 0u);
+}
+
 TEST_F(Apple9RaTest, LargeBlockScheduleSubQuadratic)
 {
    /* Build a ~2,000-instruction single basic block with 256 independent ALU
