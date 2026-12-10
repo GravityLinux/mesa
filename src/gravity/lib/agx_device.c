@@ -164,6 +164,7 @@ agx_bo_alloc(struct agx_device *dev, size_t size, size_t align,
    bo->flags = flags;
    bo->handle = bo->uapi_handle = handle;
    bo->prime_fd = -1;
+   agx_bo_account_alloc(bo);
 
    assert(!(flags & AGX_BO_LOW_VA) || !(flags & AGX_BO_CONTEXT));
    enum agx_va_flags va_flags = flags & AGX_BO_CONTEXT  ? AGX_VA_CONTEXT
@@ -325,6 +326,7 @@ retry:
          pthread_mutex_unlock(&dev->bo_map_lock);
          return NULL;
       }
+      agx_bo_account_alloc(bo);
    } else {
       /* Final unreference, resurrection and reaper removal all serialize
        * on bo_map_lock. A queued shared BO still owns its handle and VA. */

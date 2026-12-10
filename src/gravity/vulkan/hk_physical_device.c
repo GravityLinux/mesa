@@ -33,6 +33,7 @@
 #include "vk_shader_module.h"
 
 #include <fcntl.h>
+#include <pthread.h>
 #include <string.h>
 #include <xf86drm.h>
 #include <sys/stat.h>
@@ -1493,7 +1494,32 @@ hk_get_sysmem_heap_size(struct hk_physical_device *pdev)
                                &instance->drirc.misc.heap_memory_percent);
 }
 
-uint64_t hk_process_heap_used[VK_MAX_MEMORY_HEAPS];
+static uint64_t hk_process_heap_used[VK_MAX_MEMORY_HEAPS];
+static pthread_once_t hk_process_heap_atfork_once = PTHREAD_ONCE_INIT;
+
+static void
+hk_process_heap_fork_child(void)
+{
+   for (unsigned i = 0; i < VK_MAX_MEMORY_HEAPS; i++)
+      p_atomic_set(&hk_process_heap_used[i], 0);
+}
+
+static void
+hk_process_heap_register_atfork(void)
+{
+   pthread_atfork(NULL, NULL, hk_process_heap_fork_child);
+}
+
+void
+hk_process_heap_account(uint32_t heap_index, int64_t delta, bool forked)
+{
+   if (unlikely(forked))
+      return;
+
+   assert(heap_index < VK_MAX_MEMORY_HEAPS);
+   pthread_once(&hk_process_heap_atfork_once, hk_process_heap_register_atfork);
+   p_atomic_add(&hk_process_heap_used[heap_index], delta);
+}
 
 VkResult
 hk_create_drm_physical_device(struct vk_instance *_instance,
@@ -1728,10 +1754,19 @@ hk_GetPhysicalDeviceMemoryProperties2(
       switch (sType) {
       case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT: {
          VkPhysicalDeviceMemoryBudgetPropertiesEXT *p = ext;
+         uint64_t total_bo_bytes = agx_bo_process_allocated_bytes();
+         uint64_t bo_cache_bytes = agx_bo_process_cache_bytes();
+         uint64_t live_bo_bytes =
+            total_bo_bytes > bo_cache_bytes ? total_bo_bytes - bo_cache_bytes : 0;
 
          for (unsigned i = 0; i < pdev->mem_heap_count; i++) {
             const struct hk_memory_heap *heap = &pdev->mem_heaps[i];
-            uint64_t used = p_atomic_read(&hk_process_heap_used[i]);
+            uint64_t explicit_used = p_atomic_read(&hk_process_heap_used[i]);
+            /* Include live internal driver BOs while excluding reclaimable
+             * bo_cache entries so reusing a cached BO on vkAllocateMemory
+             * strictly increases heapUsage. */
+            uint64_t used =
+               (i == 0) ? MAX2(explicit_used, live_bo_bytes) : explicit_used;
 
             /* From the Vulkan 1.3.278 spec:
              *
@@ -1739,8 +1774,6 @@ hk_GetPhysicalDeviceMemoryProperties2(
              *    values in which memory usages are returned, with one element
              *    for each memory heap. A heap’s usage is an estimate of how
              *    much memory the process is currently using in that heap."
-             *
-             * TODO: Include internal allocations?
              */
             p->heapUsage[i] = used;
 

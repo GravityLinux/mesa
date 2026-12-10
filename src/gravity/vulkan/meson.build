@@ -214,6 +214,12 @@ if with_tests
     dependencies : [gravity_vk_deps], link_with : [libgravity_vk],
     link_args : ['-Wl,--wrap=agx_bo_create', '-Wl,--wrap=agx_bo_unreference',
                  '-Wl,--wrap=agx_bo_cache_evict_all']), suite : ['gravity'])
+  test('gravity-hk-memory-budget',
+    executable('gravity-hk-memory-budget', 'tests/hk-memory-budget.c',
+      include_directories : [inc_include, inc_src, inc_gravity],
+      dependencies : [gravity_vk_deps], link_with : [libgravity_vk],
+      link_args : ['-Wl,--wrap=drmIoctl']),
+    suite : ['gravity'])
   test('gravity-hk-queue-merge', executable('gravity-hk-queue-merge', 'tests/hk-queue-merge.c',
     include_directories : [inc_include,
                            inc_src, inc_gravity],

@@ -41,6 +41,44 @@ static unsigned agx_api_map_count;
 static uint64_t agx_api_map_bytes;
 static unsigned agx_api_map_unmapping;
 
+/* Process-wide live GEM BO bytes (explicit + internal + cached) and cached BO
+ * bytes across all agx_device instances, for VK_EXT_memory_budget accounting. */
+static int64_t agx_process_bo_bytes;
+static int64_t agx_process_bo_cache_bytes;
+
+void
+agx_bo_account_alloc(struct agx_bo *bo)
+{
+   if (bo->process_accounted || (bo->dev && unlikely(bo->dev->bo_cache.forked)))
+      return;
+
+   bo->process_accounted = true;
+   p_atomic_add(&agx_process_bo_bytes, (int64_t)bo->size);
+}
+
+void
+agx_bo_account_free(struct agx_bo *bo)
+{
+   if (bo->process_accounted) {
+      bo->process_accounted = false;
+      p_atomic_add(&agx_process_bo_bytes, -(int64_t)bo->size);
+   }
+}
+
+uint64_t
+agx_bo_process_allocated_bytes(void)
+{
+   int64_t bytes = p_atomic_read(&agx_process_bo_bytes);
+   return bytes > 0 ? (uint64_t)bytes : 0;
+}
+
+uint64_t
+agx_bo_process_cache_bytes(void)
+{
+   int64_t bytes = p_atomic_read(&agx_process_bo_cache_bytes);
+   return bytes > 0 ? (uint64_t)bytes : 0;
+}
+
 static void
 agx_reaper_fork_prepare(void)
 {
@@ -73,6 +111,8 @@ agx_reaper_fork_child(void)
    agx_api_map_count = 0;
    agx_api_map_bytes = 0;
    agx_api_map_unmapping = 0;
+   p_atomic_set(&agx_process_bo_bytes, 0);
+   p_atomic_set(&agx_process_bo_cache_bytes, 0);
 
    list_for_each_entry(struct agx_device, dev, &agx_reaper_devices,
                        bo_cache.device_link) {
@@ -122,6 +162,7 @@ agx_bo_cache_remove_locked(struct agx_device *dev, struct agx_bo *bo)
    list_del(&bo->bucket_link);
    list_del(&bo->lru_link);
    dev->bo_cache.size -= bo->size;
+   p_atomic_add(&agx_process_bo_cache_bytes, -(int64_t)bo->size);
 }
 
 /* Tries to fetch a BO of sufficient size with the appropriate flags from the
@@ -183,6 +224,7 @@ agx_bo_cache_put_locked(struct agx_device *dev, struct agx_bo *bo)
 
    /* Update statistics */
    dev->bo_cache.size += bo->size;
+   p_atomic_add(&agx_process_bo_cache_bytes, (int64_t)bo->size);
 
    /* Update label for debug */
    bo->label = "Unused (BO cache)";
@@ -193,6 +235,7 @@ agx_bo_cache_put_locked(struct agx_device *dev, struct agx_bo *bo)
           !list_is_empty(&dev->bo_cache.lru)) {
       struct agx_bo *victim =
          list_first_entry(&dev->bo_cache.lru, struct agx_bo, lru_link);
+      agx_bo_account_free(victim);
       agx_bo_cache_remove_locked(dev, victim);
       victim->retired = true;
       list_addtail(&victim->bucket_link, &dev->bo_cache.retired);
@@ -235,6 +278,8 @@ agx_bo_free(struct agx_device *dev, struct agx_bo *bo)
       return;
    }
 
+   agx_bo_account_free(bo);
+
    pthread_mutex_lock(&dev->bo_cache.lock);
    bool was_empty = list_is_empty(&dev->bo_cache.retired);
    bo->retired = true;
@@ -255,6 +300,7 @@ agx_bo_reclaim(struct agx_device *dev, struct agx_bo *bo)
    pthread_mutex_lock(&dev->bo_cache.lock);
    list_del(&bo->bucket_link);
    bo->retired = false;
+   agx_bo_account_alloc(bo);
    pthread_cond_broadcast(&dev->bo_cache.cond);
    pthread_mutex_unlock(&dev->bo_cache.lock);
    p_atomic_set(&bo->refcnt, 1);
@@ -274,6 +320,7 @@ agx_bo_cache_evict_all(struct agx_device *dev)
    bool wake = list_is_empty(&dev->bo_cache.retired) &&
                !list_is_empty(&dev->bo_cache.lru);
    list_for_each_entry_safe(struct agx_bo, bo, &dev->bo_cache.lru, lru_link) {
+      agx_bo_account_free(bo);
       agx_bo_cache_remove_locked(dev, bo);
       bo->retired = true;
       list_addtail(&bo->bucket_link, &dev->bo_cache.retired);
@@ -582,8 +629,10 @@ agx_bo_reap_one(struct agx_device *dev)
       list_del(&bo->bucket_link);
    } else {
       bo = agx_bo_cache_stale_locked(dev);
-      if (bo)
+      if (bo) {
+         agx_bo_account_free(bo);
          agx_bo_cache_remove_locked(dev, bo);
+      }
    }
 
    if (!bo) {
@@ -612,6 +661,7 @@ agx_bo_reap_one(struct agx_device *dev)
    if (bo->api_map)
       agx_api_map_unmapping++;
    struct agx_bo dead = *bo;
+   agx_bo_account_free(&dead);
    memset(bo, 0, sizeof(*bo));
    pthread_mutex_unlock(&agx_api_map_lock);
    pthread_mutex_unlock(&dev->bo_cache.lock);
@@ -1034,6 +1084,7 @@ static void
 agx_bo_finish_create(struct agx_device *dev, struct agx_bo *bo,
                      const char *label)
 {
+   agx_bo_account_alloc(bo);
    bo->label = label;
    agx_shader_body_init_bo(bo);
    if (agx_apple9_debug_enabled(AGX_A9_DBG_BO_LABELS))

@@ -226,7 +226,8 @@ hk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
    }
 
    uint64_t heap_used = p_atomic_add_return(&heap->used, mem->bo->size);
-   p_atomic_add(&hk_process_heap_used[type->heapIndex], mem->bo->size);
+   hk_process_heap_account(type->heapIndex, (int64_t)mem->bo->size,
+                           dev->dev.bo_cache.forked);
    if (heap_used > heap->size) {
       hk_FreeMemory(device, hk_device_memory_to_handle(mem), pAllocator);
       return vk_errorf(device, VK_ERROR_OUT_OF_DEVICE_MEMORY,
@@ -270,8 +271,8 @@ hk_FreeMemory(VkDevice device, VkDeviceMemory _mem,
    const VkMemoryType *type = &pdev->mem_types[mem->vk.memory_type_index];
    struct hk_memory_heap *heap = &pdev->mem_heaps[type->heapIndex];
    p_atomic_add(&heap->used, -((int64_t)mem->bo->size));
-   p_atomic_add(&hk_process_heap_used[type->heapIndex],
-                -((int64_t)mem->bo->size));
+   hk_process_heap_account(type->heapIndex, -((int64_t)mem->bo->size),
+                           dev->dev.bo_cache.forked);
 
    /* Freeing mapped memory implicitly unmaps it. Cached API mappings are
     * returned to the bounded API-map LRU for BO cache reuse and unmapped on

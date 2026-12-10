@@ -134,6 +134,9 @@ struct agx_bo {
     * until the reaper removes its handle from bo_map. */
    bool retired;
 
+   /* Counted in process-wide live GEM BO accounting (agx_process_bo_bytes). */
+   bool process_accounted;
+
    /* For debugging */
    const char *label;
 };
@@ -171,3 +174,8 @@ void *agx_bo_api_map_acquire(struct agx_bo *bo, size_t map_size);
 void agx_bo_api_map_release(struct agx_bo *bo);
 void agx_bo_api_map_detach(struct agx_bo *bo);
 bool agx_bo_api_map_evict_range(void *addr, size_t size);
+
+void agx_bo_account_alloc(struct agx_bo *bo);
+void agx_bo_account_free(struct agx_bo *bo);
+uint64_t agx_bo_process_allocated_bytes(void);
+uint64_t agx_bo_process_cache_bytes(void);
