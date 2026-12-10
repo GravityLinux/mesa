@@ -2240,12 +2240,105 @@ apple9_ra_pressure_schedule_opts(struct agx_apple9_vir_program *p,
       }
 
       /* In pressure-only mode or on near-spill blocks, commit pressure
-       * compression directly without risking latency-hiding spills. */
+       * compression directly without risking latency-hiding spills.
+       * When a latency-scheduled block exceeds near_spill (> arch_gprs - 16)
+       * only because of a high-pressure phase separated by WORKGROUP_BARRIER
+       * (e.g. global-load staging before a shared-load/MMA compute phase in
+       * f32-accumulating cooperative-matrix loops), allow per-segment latency
+       * hiding on barrier-delimited multi-load segments whose own min pressure
+       * leaves RA headroom (<= arch_gprs - 4). */
       if (!cfg->latency || min_all > near_spill) {
          if (have_pres)
             any_reordered |= apply_vir_schedule(p, blk, last_entry, pres.order,
                                                 pres.count, defs, pub_defs,
                                                 &liveness, work_live);
+         if (cfg->latency && min_all > near_spill &&
+             (blk_shared >= 2 || blk_dev >= 2)) {
+            const int32_t high_mem_cap = (int32_t)MAX2(arch_gprs, 4u) - 4;
+            struct agx_apple9_vir_instr *seg_first =
+               last_entry ? agx_apple9_instr_next(last_entry)
+                          : agx_apple9_block_first_instr(blk);
+            struct agx_apple9_vir_instr *seg_prev = last_entry;
+            bool has_barrier = false;
+            for (I = seg_first; I && I != first_tail; I = agx_apple9_instr_next(I)) {
+               if (I->op == AGX_APPLE9_VIR_WORKGROUP_BARRIER) {
+                  has_barrier = true;
+                  break;
+               }
+            }
+            while (has_barrier && seg_first && seg_first != first_tail) {
+               struct agx_apple9_vir_instr *seg_end = seg_first;
+               while (seg_end && seg_end != first_tail &&
+                      seg_end->op != AGX_APPLE9_VIR_WORKGROUP_BARRIER)
+                  seg_end = agx_apple9_instr_next(seg_end);
+               struct agx_apple9_vir_instr *next_prev = seg_end;
+               struct agx_apple9_vir_instr *next_first =
+                  (seg_end && seg_end != first_tail)
+                     ? agx_apple9_instr_next(seg_end) : first_tail;
+
+               unsigned seg_cnt = 0, seg_dev = 0, seg_shared = 0;
+               for (I = seg_first; I && I != seg_end; I = agx_apple9_instr_next(I)) {
+                  seg_cnt++;
+                  seg_dev += (I->op == AGX_APPLE9_VIR_DEVICE_LOAD);
+                  seg_shared += (I->op == AGX_APPLE9_VIR_SHARED_LOAD);
+               }
+               if (seg_cnt > 1 && (seg_shared >= 2 || seg_dev >= 2)) {
+                  void *seg_ctx = ralloc_context(blk_ctx);
+                  struct util_dynarray seg_live_arr;
+                  util_dynarray_init(&seg_live_arr, seg_ctx);
+                  if (seg_ctx &&
+                      collect_live_after_body(p, defs, pub_defs,
+                                              &liveness.live_out[blk->cfg_index],
+                                              blk, seg_end, work_live,
+                                              &seg_live_arr)) {
+                     const uint32_t *slv = util_dynarray_begin(&seg_live_arr);
+                     const unsigned snl =
+                        util_dynarray_num_elements(&seg_live_arr, uint32_t);
+                     for (unsigned i = 0; i < snl; ++i)
+                        BITSET_SET(work_live, slv[i]);
+                     int32_t scur = (int32_t)snl, sorig = (int32_t)snl;
+                     struct agx_apple9_vir_instr *slast =
+                        seg_end ? agx_apple9_instr_prev(seg_end)
+                                : agx_apple9_block_last_instr(blk);
+                     for (struct agx_apple9_vir_instr *B = slast; B;
+                          B = agx_apple9_instr_prev(B)) {
+                        struct vir_pressure_delta d =
+                           calc_pressure_delta(p, defs, pub_defs, B, work_live);
+                        sorig = MAX2(sorig, scur + d.peak_all);
+                        scur += d.all;
+                        sorig = MAX2(sorig, scur);
+                        apple9_ra_liveness_step_instr(p, defs, pub_defs,
+                                                      work_live, B, false, NULL);
+                        if (B == seg_first)
+                           break;
+                     }
+                     for (unsigned i = 0; i < snl; ++i)
+                        BITSET_CLEAR(work_live, slv[i]);
+                     for (struct agx_apple9_vir_instr *B = seg_first;
+                          B && B != seg_end; B = agx_apple9_instr_next(B))
+                        apple9_ra_flat_bitset_clear_instr_vals(p, defs, work_live, B);
+
+                     if (sorig <= high_mem_cap) {
+                        int32_t seg_lim = MIN2(high_mem_cap, sorig + 8);
+                        unsigned seg_orig_stalls = 0;
+                        struct vir_sched_result slat = run_block_schedule_attempt(
+                           p, defs, pub_defs, seg_first, seg_end, slv, snl,
+                           work_live, true, seg_lim, APPLE9_TEX_SAMPLE_MLP_CAP,
+                           false, &scratch, seg_ctx, &seg_orig_stalls);
+                        if (slat.valid && slat.max_all <= seg_lim &&
+                            slat.stalls < seg_orig_stalls) {
+                           any_reordered |= apply_vir_schedule(
+                              p, blk, seg_prev, slat.order, slat.count, defs,
+                              pub_defs, &liveness, work_live);
+                        }
+                     }
+                  }
+                  ralloc_free(seg_ctx);
+               }
+               seg_prev = next_prev;
+               seg_first = next_first;
+            }
+         }
          ralloc_free(blk_ctx);
          continue;
       }
