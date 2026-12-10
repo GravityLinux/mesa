@@ -1072,6 +1072,23 @@ TEST(Apple9Isa, HalfRegisterEncodings)
       EXPECT_EQ(get_bits(p.bytes, 8, 1), 0u);  /* src0_hi */
       EXPECT_EQ(get_bits(p.bytes, 24, 1), 1u); /* src1_hi */
 
+      /* HMUL_MIXED uses mixed float2 encoding (b0[0]=1): b0[3]=0 (16b dst),
+       * b1[0]=1 (32b src0), b3[0]=0 (16b src1), dst.hi at bit 34, src1.hi at bit 36. */
+      auto hmul_m = a9_mk(AGX_APPLE9_VIR_HMUL_MIXED, a9_dst_gpr_half(3, true),
+                          {a9_gpr(1), a9_gpr_half(2, true)});
+      p = pack_ok(hmul_m);
+      ASSERT_EQ(p.length, 6u);
+      EXPECT_EQ(get_bits(p.bytes, 0, 1), 1u);  /* mixed float2 mode */
+      EXPECT_EQ(get_bits(p.bytes, 3, 1), 0u);  /* 16-bit dst (must not set f32 width bit) */
+      EXPECT_EQ(get_bits(p.bytes, 8, 1), 1u);  /* 32-bit src0 */
+      EXPECT_EQ(get_bits(p.bytes, 24, 1), 0u); /* 16-bit src1 (must not set f32 width bit) */
+      EXPECT_EQ(get_bits(p.bytes, 34, 1), 1u); /* dst_hi */
+      EXPECT_EQ(get_bits(p.bytes, 36, 1), 1u); /* src1_hi */
+
+      /* HMUL_MIXED src0 is 32-bit FP32 -> reject half/hi on src0. */
+      pack_fail(a9_mk(AGX_APPLE9_VIR_HMUL_MIXED, a9_dst_gpr_half(3, false),
+                      {a9_gpr_half(1, true), a9_gpr_half(2, false)}));
+
       auto hfma8 = a9_mk(AGX_APPLE9_VIR_HFMA, a9_dst_gpr_half(6, true),
                          {a9_gpr_half(11, true), a9_gpr_half(11, false),
                           a9_gpr_half(16, true)});

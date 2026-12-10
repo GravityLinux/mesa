@@ -993,21 +993,27 @@ pack_half_alu(const struct agx_apple9_vir_instr *I,
    unsigned abs_mask = (I->srcs[0].abs ? 1u : 0u) | (I->srcs[1].abs ? 2u : 0u);
    unsigned neg_mask = (I->srcs[0].neg ? 1u : 0u) | (I->srcs[1].neg ? 2u : 0u);
    if (mixed && (a9_src_is_inline(I->srcs[0]) || a9_src_is_inline(I->srcs[1]) ||
-                 abs_mask || neg_mask))
+                 I->srcs[0].half || I->srcs[0].hi || abs_mask || neg_mask))
       return false;
 
    uint8_t bytes[12] = {0, 0, (I->op == AGX_APPLE9_VIR_HMUL || mixed) ? 0x1d : 0x1c, 0};
    if (mixed) {
       set_bits(bytes, 0, 1, 1);
       set_bits(bytes, 8, 1, 1);
+      set_bits(bytes, 34, 1, I->dst.hi);
+   } else {
+      set_bits(bytes, 3, 1, I->dst.hi);
    }
-   set_bits(bytes, 3, 1, I->dst.hi);
    a9_scat2_dst(bytes, I->dst.value);
    for (unsigned s = 0; s < 2; ++s) {
       if (I->srcs[s].kind != A9_LOC_UNIFORM) {
          a9_scat2_gpr(bytes, s, source[s], live & BITFIELD_BIT(s), cache & BITFIELD_BIT(s));
-         if (s == 1 || !mixed)
+         if (mixed) {
+            if (s == 1)
+               set_bits(bytes, 36, 1, I->srcs[1].hi);
+         } else {
             set_bits(bytes, s ? 24 : 8, 1, I->srcs[s].hi);
+         }
       }
    }
    pack_binary_uniforms(bytes, I, source, true);
