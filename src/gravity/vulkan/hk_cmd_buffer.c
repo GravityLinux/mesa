@@ -552,7 +552,8 @@ hk_cs_merge_cdm(struct hk_cs *a, const struct hk_cs *b,
    const uint8_t *b_cur = b->current;
    const size_t b_len = (size_t)(b_cur - b_start);
    if (!b->stream_linked &&
-       (size_t)((uint8_t *)a->end - (uint8_t *)a->current) >= b_len) {
+       (size_t)((uint8_t *)a->end - (uint8_t *)a->current) >=
+          b_len + HK_CDM_TAIL_RESERVE) {
       uint8_t *dst = a->current;
       memcpy(dst, b_start, b_len);
       util_dynarray_foreach(&a->cmd->cdm_narrow_barriers, uint32_t *, p) {
