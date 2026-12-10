@@ -53,6 +53,7 @@ struct split_info {
    unsigned existing_shared_bytes;
    unsigned stage_target_shared_bytes;
    bool stage_wg_ab;
+   bool direct_unshared_a_shuffle_8x8;
    nir_variable *shared_scratch;
    unsigned shared_scratch_bytes;
 };
@@ -1934,6 +1935,163 @@ emit_stage_chunk_linear(nir_builder *b,
    return true;
 }
 
+/*
+ * Decode/load an unshared 8 x (chosen_k_stage * 8) strip of 16-bit operand A
+ * directly into registers (V = 2 * chosen_k_stage contiguous K-elements per
+ * lane on the lane's MMA row) and redistribute into Apple9's 8x8 MMA lane
+ * layout via intra-subgroup shuffles (zero shared memory, zero barriers).
+ */
+static void
+emit_direct_a_shuffle_8x8(nir_builder *b,
+                          nir_cmat_call_instr *orig_call,
+                          nir_def *m_tile_row_base,
+                          unsigned k0_imm,
+                          nir_def *k0_dyn,
+                          unsigned chosen_k_stage,
+                          enum glsl_base_type a_elem,
+                          nir_deref_instr **out_derefs)
+{
+   assert(chosen_k_stage == 2 || chosen_k_stage == 4);
+   unsigned elem_bits = glsl_base_type_bit_size(a_elem);
+   unsigned elem_bytes = elem_bits / 8;
+   unsigned v_len = chosen_k_stage * 2; /* 4 or 8 contiguous K-elements */
+
+   struct nir_calc_tensor_info tinfo = {0};
+   nir_calc_tensor_derefs_init(b, &tinfo, orig_call);
+   tinfo.wg = false;
+   tinfo.row_imm_offset = 0;
+   tinfo.col_imm_offset = k0_imm;
+   tinfo.row_dyn_offset = NULL;
+   tinfo.col_dyn_offset = k0_dyn;
+
+   bool contig_fast =
+      !tinfo.decode_fnptr &&
+      tinfo.clamp_mode == NIR_TENSOR_CLAMP_UNDEFINED &&
+      !tinfo.view &&
+      tinfo.spans->num_components == 2 &&
+      layout_is_contiguous_2d(b->impl, nir_src_as_deref(orig_call->params[2]),
+                              v_len);
+
+   nir_deref_instr *src_deref = nir_src_as_deref(orig_call->params[1]);
+   if (tinfo.decode_fnptr &&
+       nir_deref_mode_is_one_of(src_deref, nir_var_mem_ssbo | nir_var_mem_ubo)) {
+      nir_def *addr = nir_deref_buffer_address(b, 1, 64, &src_deref->def);
+      src_deref = nir_build_deref_cast(b, addr, nir_var_mem_global,
+                                       src_deref->type, elem_bytes);
+   }
+
+   nir_def *lane = nir_load_subgroup_invocation(b);
+   nir_def *lane_row = nir_ior(b,
+      nir_ushr_imm(b, nir_iand_imm(b, lane, 16), 2),
+      nir_iand_imm(b, nir_ushr_imm(b, lane, 1), 3));
+   nir_def *q = nir_ior(b,
+      nir_ushr_imm(b, nir_iand_imm(b, lane, 8), 2),
+      nir_iand_imm(b, lane, 1));
+   nir_def *row = nir_iadd(b, m_tile_row_base, lane_row);
+   nir_def *col_base = nir_ishl_imm(b, q, util_logbase2(v_len));
+
+   nir_def *elems[8];
+   if (contig_fast) {
+      nir_deref_instr *base_deref = src_deref;
+      nir_calc_tensor_derefs(b, &tinfo, row, col_base, &base_deref);
+      for (unsigned c = 0; c < v_len;) {
+         unsigned w = MIN2(4u, v_len - c);
+         nir_deref_instr *ed = c
+            ? nir_build_deref_ptr_as_array(b, base_deref,
+                  nir_imm_intN_t(b, c, base_deref->def.bit_size))
+            : base_deref;
+         nir_deref_instr *vd = (w > 1)
+            ? nir_build_deref_cast(b, &ed->def, ed->modes,
+                                   glsl_vector_type(a_elem, w), elem_bytes)
+            : ed;
+         nir_def *vec = nir_load_deref(b, vd);
+         for (unsigned k = 0; k < w; k++)
+            elems[c + k] = nir_channel(b, vec, k);
+         c += w;
+      }
+   } else {
+      for (unsigned c = 0; c < v_len; c++) {
+         nir_def *col = c ? nir_iadd_imm(b, col_base, c) : col_base;
+         tinfo.clipped_if = NULL;
+         nir_deref_instr *iter_deref = src_deref;
+         nir_def *idx =
+            nir_calc_tensor_derefs(b, &tinfo, row, col, &iter_deref);
+         nir_def *val;
+         if (!tinfo.decode_fnptr) {
+            if (tinfo.clamp_mode == NIR_TENSOR_CLAMP_CONSTANT &&
+                tinfo.clamp_value) {
+               nir_if *load_if = nir_push_if(b, nir_inot(b, tinfo.do_clamp));
+               nir_def *loaded = nir_load_deref(b, iter_deref);
+               nir_push_else(b, load_if);
+               nir_def *clamped = nir_u2uN(b, tinfo.clamp_value, elem_bits);
+               nir_pop_if(b, load_if);
+               val = nir_if_phi(b, loaded, clamped);
+            } else {
+               val = nir_load_deref(b, iter_deref);
+            }
+         } else {
+            if (tinfo.clamp_mode == NIR_TENSOR_CLAMP_CONSTANT &&
+                tinfo.clamp_value) {
+               val = nir_bcsel(b, tinfo.do_clamp,
+                               nir_u2uN(b, tinfo.clamp_value, elem_bits), idx);
+            } else {
+               val = idx;
+            }
+         }
+         if (tinfo.clipped_if) {
+            nir_push_else(b, tinfo.clipped_if);
+            nir_pop_if(b, tinfo.clipped_if);
+            val = nir_if_phi(b, val, nir_undef(b, 1, elem_bits));
+         }
+         elems[c] = val;
+      }
+   }
+
+   nir_def *w[4];
+   for (unsigned p = 0; p < chosen_k_stage; p++)
+      w[p] = nir_pack_bits(b, nir_vec2(b, elems[2 * p], elems[2 * p + 1]), 32);
+
+   nir_def *out_u32[4];
+   nir_def *b0 = nir_ine_imm(b, nir_iand_imm(b, lane, 1), 0);
+   if (chosen_k_stage == 4) {
+      nir_def *t0 = nir_shuffle_xor(b, nir_bcsel(b, b0, w[0], w[1]),
+                                    nir_imm_int(b, 1));
+      nir_def *t2 = nir_shuffle_xor(b, nir_bcsel(b, b0, w[2], w[3]),
+                                    nir_imm_int(b, 1));
+      nir_def *u0 = nir_bcsel(b, b0, t0, w[0]);
+      nir_def *u1 = nir_bcsel(b, b0, w[1], t0);
+      nir_def *u2 = nir_bcsel(b, b0, t2, w[2]);
+      nir_def *u3 = nir_bcsel(b, b0, w[3], t2);
+
+      nir_def *b1 = nir_ine_imm(b, nir_iand_imm(b, lane, 8), 0);
+      nir_def *s0 = nir_shuffle_xor(b, nir_bcsel(b, b1, u0, u2),
+                                    nir_imm_int(b, 8));
+      nir_def *s1 = nir_shuffle_xor(b, nir_bcsel(b, b1, u1, u3),
+                                    nir_imm_int(b, 8));
+      out_u32[0] = nir_bcsel(b, b1, s0, u0);
+      out_u32[1] = nir_bcsel(b, b1, s1, u1);
+      out_u32[2] = nir_bcsel(b, b1, u2, s0);
+      out_u32[3] = nir_bcsel(b, b1, u3, s1);
+   } else {
+      nir_def *src0 = nir_ior(b, nir_iand_imm(b, lane, ~9u),
+                              nir_iand_imm(b, nir_ushr_imm(b, q, 1), 1));
+      nir_def *src1 = nir_ior_imm(b, src0, 8);
+      nir_def *t0 = nir_shuffle(b, w[0], src0);
+      nir_def *t1 = nir_shuffle(b, w[1], src0);
+      out_u32[0] = nir_bcsel(b, b0, t1, t0);
+      nir_def *s0 = nir_shuffle(b, w[0], src1);
+      nir_def *s1 = nir_shuffle(b, w[1], src1);
+      out_u32[1] = nir_bcsel(b, b0, s1, s0);
+   }
+
+   for (unsigned k_local = 0; k_local < chosen_k_stage; k_local++) {
+      nir_def *u = nir_unpack_bits(b, out_u32[k_local], 16);
+      nir_cmat_construct(b, &out_derefs[k_local]->def, nir_channel(b, u, 0));
+      nir_cmat_insert(b, &out_derefs[k_local]->def, nir_channel(b, u, 1),
+                      &out_derefs[k_local]->def, nir_imm_int(b, 1));
+   }
+}
+
 static bool
 try_split_cmat_muladd_staged(nir_builder *b,
                              nir_function_impl *impl,
@@ -1960,14 +2118,6 @@ try_split_cmat_muladd_staged(nir_builder *b,
    if (k_splits == 0 || b_split->box.outer_rows * b_split->box.inner_rows != k_splits)
       return false;
 
-   struct wg_stage_operand a_op = {0}, b_op = {0};
-   bool stage_a = sg_cols > 1 &&
-      find_stageable_tensor_load(impl, intr, 1, info, &a_op);
-   bool stage_b = sg_rows > 1 &&
-      find_stageable_tensor_load(impl, intr, 2, info, &b_op);
-   if (!stage_a && !stage_b)
-      return false;
-
    unsigned m_gran = result_split->desc.rows;
    unsigned n_gran = result_split->desc.cols;
    unsigned k_gran = a_split->desc.cols;
@@ -1981,13 +2131,32 @@ try_split_cmat_muladd_staged(nir_builder *b,
    unsigned a_elem_bytes = glsl_base_type_bit_size(a_elem) / 8;
    unsigned b_elem_bytes = glsl_base_type_bit_size(b_elem) / 8;
 
+   struct wg_stage_operand a_op = {0}, b_op = {0};
+   bool stage_a = sg_cols > 1 &&
+      find_stageable_tensor_load(impl, intr, 1, info, &a_op);
+   bool direct_a = false;
+   if (!stage_a && sg_cols == 1 && info->direct_unshared_a_shuffle_8x8 &&
+       m_gran == 8 && k_gran == 8 && a_elem_bytes == 2 &&
+       find_stageable_tensor_load(impl, intr, 1, info, &a_op)) {
+      struct nir_cmat_tensor_load a_tl = nir_cmat_call_tensor_load_info(a_op.load_call);
+      bool a_transposed =
+         a_tl.tensor_view && !a_tl.view_has_dims &&
+         a_tl.view_permutations[0] == 1 && a_tl.view_permutations[1] == 0;
+      if (!a_transposed)
+         direct_a = true;
+   }
+   bool stage_b = sg_rows > 1 &&
+      find_stageable_tensor_load(impl, intr, 2, info, &b_op);
+   if (!stage_a && !stage_b && !direct_a)
+      return false;
+
    unsigned hard_budget = shared_scratch_budget(info, info->max_shared_scratch_bytes);
    unsigned target_cap = info->stage_target_shared_bytes
                             ? MIN2(info->stage_target_shared_bytes,
                                    info->max_shared_scratch_bytes ? info->max_shared_scratch_bytes : info->stage_target_shared_bytes)
                             : info->max_shared_scratch_bytes;
    unsigned target_budget = shared_scratch_budget(info, target_cap);
-   if (hard_budget == 0)
+   if ((stage_a || stage_b) && hard_budget == 0)
       return false;
 
    /* Choose largest K_stage_tiles in {4, 2, 1} dividing k_splits that fits
@@ -2001,13 +2170,18 @@ try_split_cmat_muladd_staged(nir_builder *b,
 
    for (unsigned pass = 0; pass < 2 && !chosen_k_stage; pass++) {
       unsigned budget = (pass == 0) ? target_budget : hard_budget;
-      if (budget == 0)
+      if ((stage_a || stage_b) && budget == 0)
          continue;
       for (unsigned ci = 0; ci < ARRAY_SIZE(k_cands); ci++) {
          unsigned cand = k_cands[ci];
          if (pass == 1 && cand > 1)
             continue;
          if (k_splits % cand != 0)
+            continue;
+         /* Keep direct-register A live set compact (<= 8 GPRs per subgroup). */
+         if (direct_a && cand == 4 && m_splits > 2)
+            continue;
+         if (direct_a && !stage_b && cand == 1)
             continue;
 
          unsigned k_stage = cand * k_gran;
@@ -2029,7 +2203,7 @@ try_split_cmat_muladd_staged(nir_builder *b,
             cur_b_bytes = ALIGN_POT(k_stage * cur_b_stride * b_elem_bytes, 16);
          }
 
-         if (cur_a_bytes + cur_b_bytes <= budget) {
+         if (!(stage_a || stage_b) || cur_a_bytes + cur_b_bytes <= budget) {
             /* For K_stage=32 (cand==4), avoid excessive unrolled load count
              * per subgroup unless it keeps tiles/sg compact (<= 8). */
             unsigned a_per_sg = stage_a ? (m_tiles / cur_a_sg_r) * (cand / cur_a_sg_c) : 0;
@@ -2053,6 +2227,12 @@ try_split_cmat_muladd_staged(nir_builder *b,
 
    if (!chosen_k_stage)
       return false;
+
+   if (direct_a && chosen_k_stage != 2 && chosen_k_stage != 4) {
+      direct_a = false;
+      if (!stage_a && !stage_b)
+         return false;
+   }
 
    unsigned total_stage_bytes = a_bytes + b_bytes;
    nir_instr *instr = &intr->instr;
@@ -2104,6 +2284,7 @@ try_split_cmat_muladd_staged(nir_builder *b,
    nir_variable *a_stage_var = NULL, *b_stage_var = NULL;
    nir_deref_instr *a_stage_deref = NULL, *b_stage_deref = NULL;
    nir_deref_instr **a_k_derefs = NULL;
+   nir_deref_instr **a_direct_derefs = NULL;
    nir_deref_instr *b_kn_deref = NULL;
 
    if (stage_a) {
@@ -2120,6 +2301,15 @@ try_split_cmat_muladd_staged(nir_builder *b,
                                                      "cmat_stage_a_k");
          v->data.how_declared = nir_var_hidden;
          a_k_derefs[m] = nir_build_deref_var(b, v);
+      }
+   } else if (direct_a) {
+      unsigned num_a_direct = m_splits * chosen_k_stage;
+      a_direct_derefs = ralloc_array(info->split_mats, nir_deref_instr *, num_a_direct);
+      for (unsigned idx = 0; idx < num_a_direct; idx++) {
+         nir_variable *v = nir_local_variable_create(impl, a_split->split_vars[0]->type,
+                                                     "cmat_direct_a");
+         v->data.how_declared = nir_var_hidden;
+         a_direct_derefs[idx] = nir_build_deref_var(b, v);
       }
    }
 
@@ -2176,7 +2366,7 @@ try_split_cmat_muladd_staged(nir_builder *b,
     * unrolling k_splits / chosen_k_stage copies. This keeps large unrolled
     * GEMM shaders (~400 KB) ~4x smaller to avoid L1i cache thrashing. */
    bool use_k_loop =
-      stage_a && stage_b && k_splits > chosen_k_stage &&
+      (stage_a || direct_a) && stage_b && k_splits > chosen_k_stage &&
       c_split->desc.element_type == result_split->desc.element_type;
 
    if (use_k_loop) {
@@ -2222,10 +2412,19 @@ try_split_cmat_muladd_staged(nir_builder *b,
          ? nir_ishl_imm(b, k0_val, util_logbase2(k_chunk_elems))
          : nir_imul_imm(b, k0_val, k_chunk_elems);
 
-      /* 1. Cooperatively load & store A chunk [0..M) x [k0..k0+chosen_k_stage) */
-      if (!emit_stage_chunk_linear(b, a_op.load_call, &orig_a_tl, shmem_a,
-                                   a_row_stride, M, k_chunk_elems,
-                                   true, 0, k0_elem, a_elem)) {
+      /* 1. Cooperatively stage A chunk into shmem, OR decode unshared A
+       * directly into registers + SIMD_SHUFFLE (zero shmem). */
+      if (direct_a) {
+         for (unsigned m = 0; m < m_splits; m++) {
+            nir_def *m_row_base =
+               nir_imul_imm(b, nir_iadd_imm(b, c_sg_row, m * sg_rows), m_gran);
+            emit_direct_a_shuffle_8x8(b, a_op.load_call, m_row_base, 0, k0_elem,
+                                      chosen_k_stage, a_elem,
+                                      &a_direct_derefs[m * chosen_k_stage]);
+         }
+      } else if (!emit_stage_chunk_linear(b, a_op.load_call, &orig_a_tl, shmem_a,
+                                          a_row_stride, M, k_chunk_elems,
+                                          true, 0, k0_elem, a_elem)) {
          nir_if *a_guard = NULL;
          if (a_coop_total < num_sg)
             a_guard = nir_push_if(b, nir_ult_imm(b, raw_sgid, a_coop_total));
@@ -2333,14 +2532,18 @@ try_split_cmat_muladd_staged(nir_builder *b,
       /* 4. K-outer, (N, M)-inner MMA loop reusing loaded A/B tiles across M/N. */
       for (unsigned k_local = 0; k_local < chosen_k_stage; k_local++) {
          for (unsigned m = 0; m < m_splits; m++) {
-            nir_def *sh_r = nir_imul_imm(b, nir_iadd_imm(b, c_sg_row, m * sg_rows), m_gran);
-            nir_def *sh_off = nir_iadd_imm(b, nir_imul_imm(b, sh_r, a_row_stride),
-                                           k_local * k_gran);
-            nir_deref_instr *ptr = nir_build_deref_ptr_as_array(b, shmem_a, sh_off);
-            nir_cmat_load(b, &a_k_derefs[m]->def, &ptr->def,
-                          nir_imm_int(b, a_row_stride),
-                          .matrix_layout = GLSL_MATRIX_LAYOUT_ROW_MAJOR);
-            a_cur[m] = a_k_derefs[m];
+            if (direct_a) {
+               a_cur[m] = a_direct_derefs[m * chosen_k_stage + k_local];
+            } else {
+               nir_def *sh_r = nir_imul_imm(b, nir_iadd_imm(b, c_sg_row, m * sg_rows), m_gran);
+               nir_def *sh_off = nir_iadd_imm(b, nir_imul_imm(b, sh_r, a_row_stride),
+                                              k_local * k_gran);
+               nir_deref_instr *ptr = nir_build_deref_ptr_as_array(b, shmem_a, sh_off);
+               nir_cmat_load(b, &a_k_derefs[m]->def, &ptr->def,
+                             nir_imm_int(b, a_row_stride),
+                             .matrix_layout = GLSL_MATRIX_LAYOUT_ROW_MAJOR);
+               a_cur[m] = a_k_derefs[m];
+            }
          }
 
          for (unsigned n = 0; n < n_splits; n++) {
@@ -2382,11 +2585,21 @@ try_split_cmat_muladd_staged(nir_builder *b,
       b->cursor = nir_before_instr(instr);
       unsigned k_chunk_elems = chosen_k_stage * k_gran;
 
-      /* 1. Cooperatively load & store A chunk [0..M) x [k0..k0+chosen_k_stage) */
-      if (stage_a &&
-          !emit_stage_chunk_linear(b, a_op.load_call, &orig_a_tl, shmem_a,
-                                   a_row_stride, M, k_chunk_elems,
-                                   true, k0 * k_gran, NULL, a_elem)) {
+      /* 1. Cooperatively load & store A chunk [0..M) x [k0..k0+chosen_k_stage)
+       * OR decode unshared A directly in registers + SIMD_SHUFFLE. */
+      if (direct_a) {
+         for (unsigned m = 0; m < m_splits; m++) {
+            nir_def *m_row_base =
+               nir_imul_imm(b, nir_iadd_imm(b, c_sg_row, m * sg_rows), m_gran);
+            emit_direct_a_shuffle_8x8(b, a_op.load_call, m_row_base,
+                                      k0 * k_gran, NULL,
+                                      chosen_k_stage, a_elem,
+                                      &a_direct_derefs[m * chosen_k_stage]);
+         }
+      } else if (stage_a &&
+                 !emit_stage_chunk_linear(b, a_op.load_call, &orig_a_tl, shmem_a,
+                                          a_row_stride, M, k_chunk_elems,
+                                          true, k0 * k_gran, NULL, a_elem)) {
          nir_if *a_guard = NULL;
          if (a_coop_total < num_sg)
             a_guard = nir_push_if(b, nir_ult_imm(b, raw_sgid, a_coop_total));
@@ -2489,10 +2702,12 @@ try_split_cmat_muladd_staged(nir_builder *b,
       }
 
       /* 3. Workgroup barrier so staged A/B chunk is visible in shared memory. */
-      nir_barrier(b, .execution_scope = SCOPE_WORKGROUP,
-                     .memory_scope = SCOPE_WORKGROUP,
-                     .memory_semantics = NIR_MEMORY_ACQ_REL,
-                     .memory_modes = nir_var_mem_shared);
+      if (stage_a || stage_b) {
+         nir_barrier(b, .execution_scope = SCOPE_WORKGROUP,
+                        .memory_scope = SCOPE_WORKGROUP,
+                        .memory_semantics = NIR_MEMORY_ACQ_REL,
+                        .memory_modes = nir_var_mem_shared);
+      }
 
       /* 4. K-outer, (N, M)-inner MMA loop reusing loaded A/B tiles across M/N. */
       for (unsigned k_local = 0; k_local < chosen_k_stage; k_local++) {
@@ -2509,6 +2724,8 @@ try_split_cmat_muladd_staged(nir_builder *b,
                              nir_imm_int(b, a_row_stride),
                              .matrix_layout = GLSL_MATRIX_LAYOUT_ROW_MAJOR);
                a_cur[m] = a_k_derefs[m];
+            } else if (direct_a) {
+               a_cur[m] = a_direct_derefs[m * chosen_k_stage + k_local];
             } else {
                a_cur[m] = recreate_derefs(b, &intr->src[1],
                                           a_split->split_vars[m * k_splits + k]);
@@ -2548,16 +2765,18 @@ try_split_cmat_muladd_staged(nir_builder *b,
       }
 
       /* 5. Barrier before next K-chunk or subsequent scratch reuse. */
-      b->cursor = nir_before_instr(instr);
-      nir_barrier(b, .execution_scope = SCOPE_WORKGROUP,
-                     .memory_scope = SCOPE_WORKGROUP,
-                     .memory_semantics = NIR_MEMORY_ACQ_REL,
-                     .memory_modes = nir_var_mem_shared);
+      if (stage_a || stage_b) {
+         b->cursor = nir_before_instr(instr);
+         nir_barrier(b, .execution_scope = SCOPE_WORKGROUP,
+                        .memory_scope = SCOPE_WORKGROUP,
+                        .memory_semantics = NIR_MEMORY_ACQ_REL,
+                        .memory_modes = nir_var_mem_shared);
+      }
    }
 
    /* Mark original unstaged tensor_load (and copy) instructions as consumed so
     * split_matrix_impl removes them safely without invalidating reverse iteration. */
-   if (stage_a) {
+   if (stage_a || direct_a) {
       _mesa_set_add(info->consumed_instrs, &a_op.load_call->instr);
       for (unsigned c = 0; c < a_op.num_copies; c++)
          _mesa_set_add(info->consumed_instrs, &a_op.copy_intrs[c]->instr);
@@ -4109,6 +4328,7 @@ lower_dimensions(nir_shader *shader, nir_function_impl *impl,
       .existing_shared_bytes = existing_shared_bytes,
       .stage_target_shared_bytes = args->stage_target_shared_bytes,
       .stage_wg_ab = args->stage_wg_ab,
+      .direct_unshared_a_shuffle_8x8 = args->direct_unshared_a_shuffle_8x8,
    };
 
    progress = split_matrix_impl_phase1(impl, &split_info);

@@ -1000,6 +1000,7 @@ hk_nir_lower_cooperative_matrix(nir_shader *nir)
       .max_shared_scratch_bytes = AGX_APPLE9_MAX_SHARED_BYTES,
       .stage_wg_ab = stage_wg_ab,
       .stage_target_shared_bytes = 20480,
+      .direct_unshared_a_shuffle_8x8 = stage_wg_ab,
    };
    bool split_progress =
       nir_lower_cooperative_matrix_flexible_dimensions(nir, &args);

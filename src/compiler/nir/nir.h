@@ -7657,6 +7657,11 @@ struct nir_lower_coopmat_args {
    /* Preferred total shared-memory target in bytes when sizing K chunks for
     * cooperative A/B staging (0 = use max_shared_scratch_bytes). */
    unsigned stage_target_shared_bytes;
+   /* When A is unshared across subgroups (sg_cols == 1) with 8x8 granularity
+    * and 16-bit elements, decode V=4..8 contiguous K-elements directly in
+    * registers and redistribute into the Apple9 8x8 MMA lane layout via
+    * subgroup shuffles instead of staging A in shared memory. */
+   bool direct_unshared_a_shuffle_8x8;
 };
 
 bool nir_lower_cooperative_matrix_flexible_dimensions(nir_shader *shader,
