@@ -1596,6 +1596,400 @@ layout_is_contiguous_2d(nir_function_impl *impl, nir_deref_instr *layout_deref,
    return seen_bs && seen_st1 && seen_sp1;
 }
 
+#define LINEAR_STAGE_MAX_SPLIT_ITERS 2
+
+struct linear_stage_plan {
+   unsigned vr;
+   unsigned vc;
+   bool is_transposed;
+   unsigned wg_threads;
+   unsigned tiles_per_row;
+   unsigned total_tiles;
+   unsigned iters;
+   unsigned nw;
+   unsigned elems_per_u32;
+   unsigned elem_bits;
+   unsigned elem_bytes;
+};
+
+struct linear_stage_regs {
+   nir_def *r_base[LINEAR_STAGE_MAX_SPLIT_ITERS];
+   nir_def *c_base[LINEAR_STAGE_MAX_SPLIT_ITERS];
+   nir_def *words[LINEAR_STAGE_MAX_SPLIT_ITERS][4][4];
+};
+
+static bool
+plan_linear_stage(const nir_shader *shader,
+                  const struct nir_cmat_tensor_load *orig_tl,
+                  unsigned chunk_rows,
+                  unsigned chunk_cols,
+                  enum glsl_base_type elem_type,
+                  struct linear_stage_plan *out)
+{
+   unsigned elem_bits = glsl_base_type_bit_size(elem_type);
+   unsigned elem_bytes = elem_bits / 8;
+   if (elem_bytes != 1 && elem_bytes != 2 && elem_bytes != 4)
+      return false;
+
+   unsigned wg_threads = MAX2(1u, shader->info.workgroup_size[0]) *
+                         MAX2(1u, shader->info.workgroup_size[1]) *
+                         MAX2(1u, shader->info.workgroup_size[2]);
+   if (wg_threads < 32)
+      return false;
+
+   bool is_transposed =
+      orig_tl->tensor_view && !orig_tl->view_has_dims &&
+      orig_tl->view_permutations[0] == 1 && orig_tl->view_permutations[1] == 0;
+
+   unsigned vr = 0, vc = 0;
+   if (!is_transposed) {
+      unsigned max_vc = MIN2(8u, 16u / elem_bytes);
+      for (unsigned pass = 0; pass < 2 && !vc; pass++) {
+         for (unsigned cand = max_vc; cand >= 2; cand /= 2) {
+            if (cand * elem_bytes < 4 || (chunk_cols % cand) != 0)
+               continue;
+            unsigned total = chunk_rows * (chunk_cols / cand);
+            if (pass == 0 && total < wg_threads)
+               continue;
+            vr = 1;
+            vc = cand;
+            break;
+         }
+      }
+   } else {
+      static const unsigned tr_cands[][2] = {
+         { 4, 4 }, { 4, 2 }, { 2, 4 }, { 2, 2 }, { 4, 1 }, { 2, 1 },
+      };
+      for (unsigned pass = 0; pass < 2 && !vc; pass++) {
+         for (unsigned ci = 0; ci < ARRAY_SIZE(tr_cands); ci++) {
+            unsigned cr = tr_cands[ci][0];
+            unsigned cc = tr_cands[ci][1];
+            if (cc * elem_bytes < 4 || cc * elem_bytes > 16 ||
+                (chunk_rows % cr) != 0 || (chunk_cols % cc) != 0)
+               continue;
+            unsigned total = (chunk_rows / cr) * (chunk_cols / cc);
+            if (pass == 0 && total < wg_threads)
+               continue;
+            vr = cr;
+            vc = cc;
+            break;
+         }
+      }
+   }
+   if (!vr || !vc)
+      return false;
+
+   unsigned tiles_per_row = chunk_cols / vc;
+   unsigned total_tiles = (chunk_rows / vr) * tiles_per_row;
+   *out = (struct linear_stage_plan){
+      .vr = vr,
+      .vc = vc,
+      .is_transposed = is_transposed,
+      .wg_threads = wg_threads,
+      .tiles_per_row = tiles_per_row,
+      .total_tiles = total_tiles,
+      .iters = DIV_ROUND_UP(total_tiles, wg_threads),
+      .nw = (vc * elem_bytes) / 4,
+      .elems_per_u32 = 4 / elem_bytes,
+      .elem_bits = elem_bits,
+      .elem_bytes = elem_bytes,
+   };
+   return true;
+}
+
+static bool
+plan_can_split_prefetch(const struct linear_stage_plan *plan)
+{
+   return plan->iters <= LINEAR_STAGE_MAX_SPLIT_ITERS &&
+          (plan->total_tiles % plan->wg_threads) == 0;
+}
+
+static unsigned
+plan_prefetch_gprs(const struct linear_stage_plan *plan)
+{
+   return plan->iters * plan->vr * plan->nw;
+}
+
+static void
+emit_stage_chunk_linear_load_regs(nir_builder *b,
+                                  nir_cmat_call_instr *orig_call,
+                                  const struct linear_stage_plan *plan,
+                                  bool is_col_dyn,
+                                  unsigned k0_imm,
+                                  nir_def *k0_dyn,
+                                  enum glsl_base_type elem_type,
+                                  struct linear_stage_regs *regs)
+{
+   assert(plan_can_split_prefetch(plan));
+   unsigned vr = plan->vr, vc = plan->vc, nw = plan->nw;
+   unsigned elem_bits = plan->elem_bits, elem_bytes = plan->elem_bytes;
+
+   struct nir_calc_tensor_info tinfo = {0};
+   nir_calc_tensor_derefs_init(b, &tinfo, orig_call);
+   tinfo.wg = false;
+   tinfo.row_imm_offset = is_col_dyn ? 0 : k0_imm;
+   tinfo.col_imm_offset = is_col_dyn ? k0_imm : 0;
+   tinfo.row_dyn_offset = is_col_dyn ? NULL : k0_dyn;
+   tinfo.col_dyn_offset = is_col_dyn ? k0_dyn : NULL;
+
+   bool contig_fast = false;
+   if (!tinfo.decode_fnptr &&
+       tinfo.clamp_mode == NIR_TENSOR_CLAMP_UNDEFINED &&
+       tinfo.spans->num_components == 2 &&
+       (!tinfo.view || plan->is_transposed)) {
+      unsigned contig_v = plan->is_transposed ? vr : vc;
+      contig_fast = layout_is_contiguous_2d(b->impl,
+                                            nir_src_as_deref(orig_call->params[2]),
+                                            contig_v);
+   }
+
+   nir_deref_instr *src_deref = nir_src_as_deref(orig_call->params[1]);
+   if (tinfo.decode_fnptr &&
+       nir_deref_mode_is_one_of(src_deref, nir_var_mem_ssbo | nir_var_mem_ubo)) {
+      nir_def *addr = nir_deref_buffer_address(b, 1, 64, &src_deref->def);
+      src_deref = nir_build_deref_cast(b, addr, nir_var_mem_global,
+                                       src_deref->type, elem_bytes);
+   }
+
+   nir_def *tid = nir_load_local_invocation_index(b);
+   for (unsigned it = 0; it < plan->iters; it++) {
+      nir_def *tile_idx = it ? nir_iadd_imm(b, tid, it * plan->wg_threads) : tid;
+      nir_def *tile_r = (plan->tiles_per_row > 1)
+         ? nir_udiv_imm(b, tile_idx, plan->tiles_per_row) : tile_idx;
+      nir_def *tile_c = (plan->tiles_per_row > 1)
+         ? nir_umod_imm(b, tile_idx, plan->tiles_per_row) : nir_imm_int(b, 0);
+      nir_def *r_base = (vr > 1)
+         ? (util_is_power_of_two_nonzero(vr)
+               ? nir_ishl_imm(b, tile_r, util_logbase2(vr))
+               : nir_imul_imm(b, tile_r, vr))
+         : tile_r;
+      nir_def *c_base = (vc > 1)
+         ? (util_is_power_of_two_nonzero(vc)
+               ? nir_ishl_imm(b, tile_c, util_logbase2(vc))
+               : nir_imul_imm(b, tile_c, vc))
+         : tile_c;
+      regs->r_base[it] = r_base;
+      regs->c_base[it] = c_base;
+
+      nir_def *elems[4][8];
+      if (!plan->is_transposed) {
+         for (unsigned r = 0; r < vr; r++) {
+            nir_def *row = r ? nir_iadd_imm(b, r_base, r) : r_base;
+            if (contig_fast) {
+               tinfo.clipped_if = NULL;
+               nir_deref_instr *base_deref = src_deref;
+               nir_calc_tensor_derefs(b, &tinfo, row, c_base, &base_deref);
+               for (unsigned c = 0; c < vc;) {
+                  unsigned w = MIN2(4u, vc - c);
+                  nir_deref_instr *ed = c
+                     ? nir_build_deref_ptr_as_array(b, base_deref,
+                           nir_imm_intN_t(b, c, base_deref->def.bit_size))
+                     : base_deref;
+                  nir_deref_instr *vd = (w > 1)
+                     ? nir_build_deref_cast(b, &ed->def, ed->modes,
+                                            glsl_vector_type(elem_type, w),
+                                            elem_bytes)
+                     : ed;
+                  nir_def *vec = nir_load_deref(b, vd);
+                  for (unsigned k = 0; k < w; k++)
+                     elems[r][c + k] = nir_channel(b, vec, k);
+                  c += w;
+               }
+               if (tinfo.clipped_if) {
+                  nir_push_else(b, tinfo.clipped_if);
+                  nir_pop_if(b, tinfo.clipped_if);
+                  for (unsigned c = 0; c < vc; c++)
+                     elems[r][c] = nir_if_phi(b, elems[r][c], nir_undef(b, 1, elem_bits));
+               }
+               continue;
+            }
+            for (unsigned c = 0; c < vc; c++) {
+               nir_def *col = c ? nir_iadd_imm(b, c_base, c) : c_base;
+               tinfo.clipped_if = NULL;
+               nir_deref_instr *iter_deref = src_deref;
+               nir_def *idx =
+                  nir_calc_tensor_derefs(b, &tinfo, row, col, &iter_deref);
+               nir_def *val;
+               if (!tinfo.decode_fnptr) {
+                  if (tinfo.clamp_mode == NIR_TENSOR_CLAMP_CONSTANT &&
+                      tinfo.clamp_value) {
+                     nir_if *load_if = nir_push_if(b, nir_inot(b, tinfo.do_clamp));
+                     nir_def *loaded = nir_load_deref(b, iter_deref);
+                     nir_push_else(b, load_if);
+                     nir_def *clamped = nir_u2uN(b, tinfo.clamp_value, elem_bits);
+                     nir_pop_if(b, load_if);
+                     val = nir_if_phi(b, loaded, clamped);
+                  } else {
+                     val = nir_load_deref(b, iter_deref);
+                  }
+               } else {
+                  if (tinfo.clamp_mode == NIR_TENSOR_CLAMP_CONSTANT &&
+                      tinfo.clamp_value) {
+                     val = nir_bcsel(b, tinfo.do_clamp,
+                                     nir_u2uN(b, tinfo.clamp_value, elem_bits), idx);
+                  } else {
+                     val = idx;
+                  }
+               }
+               if (tinfo.clipped_if) {
+                  nir_push_else(b, tinfo.clipped_if);
+                  nir_pop_if(b, tinfo.clipped_if);
+                  val = nir_if_phi(b, val, nir_undef(b, 1, elem_bits));
+               }
+               elems[r][c] = val;
+            }
+         }
+      } else {
+         for (unsigned c = 0; c < vc; c++) {
+            nir_def *col = c ? nir_iadd_imm(b, c_base, c) : c_base;
+            if (contig_fast) {
+               tinfo.clipped_if = NULL;
+               nir_deref_instr *base_deref = src_deref;
+               nir_calc_tensor_derefs(b, &tinfo, r_base, col, &base_deref);
+               for (unsigned r = 0; r < vr;) {
+                  unsigned w = MIN2(4u, vr - r);
+                  nir_deref_instr *ed = r
+                     ? nir_build_deref_ptr_as_array(b, base_deref,
+                           nir_imm_intN_t(b, r, base_deref->def.bit_size))
+                     : base_deref;
+                  nir_deref_instr *vd = (w > 1)
+                     ? nir_build_deref_cast(b, &ed->def, ed->modes,
+                                            glsl_vector_type(elem_type, w),
+                                            elem_bytes)
+                     : ed;
+                  nir_def *vec = nir_load_deref(b, vd);
+                  for (unsigned k = 0; k < w; k++)
+                     elems[r + k][c] = nir_channel(b, vec, k);
+                  r += w;
+               }
+               if (tinfo.clipped_if) {
+                  nir_push_else(b, tinfo.clipped_if);
+                  nir_pop_if(b, tinfo.clipped_if);
+                  for (unsigned r = 0; r < vr; r++)
+                     elems[r][c] = nir_if_phi(b, elems[r][c], nir_undef(b, 1, elem_bits));
+               }
+               continue;
+            }
+            for (unsigned r = 0; r < vr; r++) {
+               nir_def *row = r ? nir_iadd_imm(b, r_base, r) : r_base;
+               tinfo.clipped_if = NULL;
+               nir_deref_instr *iter_deref = src_deref;
+               nir_def *idx =
+                  nir_calc_tensor_derefs(b, &tinfo, row, col, &iter_deref);
+               nir_def *val;
+               if (!tinfo.decode_fnptr) {
+                  if (tinfo.clamp_mode == NIR_TENSOR_CLAMP_CONSTANT &&
+                      tinfo.clamp_value) {
+                     nir_if *load_if = nir_push_if(b, nir_inot(b, tinfo.do_clamp));
+                     nir_def *loaded = nir_load_deref(b, iter_deref);
+                     nir_push_else(b, load_if);
+                     nir_def *clamped = nir_u2uN(b, tinfo.clamp_value, elem_bits);
+                     nir_pop_if(b, load_if);
+                     val = nir_if_phi(b, loaded, clamped);
+                  } else {
+                     val = nir_load_deref(b, iter_deref);
+                  }
+               } else {
+                  if (tinfo.clamp_mode == NIR_TENSOR_CLAMP_CONSTANT &&
+                      tinfo.clamp_value) {
+                     val = nir_bcsel(b, tinfo.do_clamp,
+                                     nir_u2uN(b, tinfo.clamp_value, elem_bits), idx);
+                  } else {
+                     val = idx;
+                  }
+               }
+               if (tinfo.clipped_if) {
+                  nir_push_else(b, tinfo.clipped_if);
+                  nir_pop_if(b, tinfo.clipped_if);
+                  val = nir_if_phi(b, val, nir_undef(b, 1, elem_bits));
+               }
+               elems[r][c] = val;
+            }
+         }
+      }
+
+      for (unsigned r = 0; r < vr; r++) {
+         for (unsigned w = 0; w < nw; w++) {
+            if (elem_bytes == 4) {
+               regs->words[it][r][w] = elems[r][w];
+            } else if (elem_bytes == 2) {
+               regs->words[it][r][w] =
+                  nir_pack_bits(b, nir_vec2(b, elems[r][2 * w],
+                                            elems[r][2 * w + 1]), 32);
+            } else {
+               regs->words[it][r][w] =
+                  nir_pack_bits(b, nir_vec4(b, elems[r][4 * w],
+                                            elems[r][4 * w + 1],
+                                            elems[r][4 * w + 2],
+                                            elems[r][4 * w + 3]), 32);
+            }
+         }
+      }
+   }
+}
+
+static void
+emit_stage_chunk_linear_store_regs(nir_builder *b,
+                                   const struct linear_stage_plan *plan,
+                                   const struct linear_stage_regs *regs,
+                                   nir_deref_instr *shmem_deref,
+                                   nir_def *shmem_base_off,
+                                   unsigned row_stride)
+{
+   unsigned vr = plan->vr, nw = plan->nw;
+   unsigned row_bytes = row_stride * plan->elem_bytes;
+   unsigned elems_per_u32 = plan->elems_per_u32;
+
+   for (unsigned it = 0; it < plan->iters; it++) {
+      nir_def *r_base = regs->r_base[it];
+      nir_def *c_base = regs->c_base[it];
+      for (unsigned r = 0; r < vr; r++) {
+         nir_def *row = r ? nir_iadd_imm(b, r_base, r) : r_base;
+         nir_def *sh_off = nir_iadd(b, nir_imul_imm(b, row, row_stride), c_base);
+         if (shmem_base_off)
+            sh_off = nir_iadd(b, sh_off, shmem_base_off);
+
+         if (nw == 4 && (row_bytes % 16) == 0) {
+            nir_deref_instr *ptr =
+               nir_build_deref_ptr_as_array(b, shmem_deref, sh_off);
+            nir_deref_instr *cast =
+               nir_build_deref_cast(b, &ptr->def, ptr->modes,
+                                    glsl_uvec4_type(), 16);
+            nir_store_deref(b, cast,
+                            nir_vec4(b, regs->words[it][r][0],
+                                     regs->words[it][r][1],
+                                     regs->words[it][r][2],
+                                     regs->words[it][r][3]),
+                            0xf);
+         } else if (nw % 2 == 0 && (row_bytes % 8) == 0) {
+            for (unsigned w = 0; w < nw; w += 2) {
+               nir_def *off = w
+                  ? nir_iadd_imm(b, sh_off, w * elems_per_u32) : sh_off;
+               nir_deref_instr *ptr =
+                  nir_build_deref_ptr_as_array(b, shmem_deref, off);
+               nir_deref_instr *cast =
+                  nir_build_deref_cast(b, &ptr->def, ptr->modes,
+                                       glsl_uvec2_type(), 8);
+               nir_store_deref(b, cast,
+                               nir_vec2(b, regs->words[it][r][w],
+                                        regs->words[it][r][w + 1]), 0x3);
+            }
+         } else {
+            for (unsigned w = 0; w < nw; w++) {
+               nir_def *off = w
+                  ? nir_iadd_imm(b, sh_off, w * elems_per_u32) : sh_off;
+               nir_deref_instr *ptr =
+                  nir_build_deref_ptr_as_array(b, shmem_deref, off);
+               nir_deref_instr *cast =
+                  nir_build_deref_cast(b, &ptr->def, ptr->modes,
+                                       glsl_uint_type(), 4);
+               nir_store_deref(b, cast, regs->words[it][r][w], 0x1);
+            }
+         }
+      }
+   }
+}
+
 /*
  * Cooperatively stage a 2D chunk (chunk_rows x chunk_cols) of a tensor_load
  * into row-major shared memory (row_stride elements/row) using linear thread
@@ -2234,15 +2628,94 @@ try_split_cmat_muladd_staged(nir_builder *b,
          return false;
    }
 
+   struct nir_cmat_tensor_load orig_a_tl = stage_a
+      ? nir_cmat_call_tensor_load_info(a_op.load_call)
+      : (struct nir_cmat_tensor_load){0};
+   struct nir_cmat_tensor_load orig_b_tl = stage_b
+      ? nir_cmat_call_tensor_load_info(b_op.load_call)
+      : (struct nir_cmat_tensor_load){0};
+
+   /* Double-buffered K-chunk shmem prefetch: when two staging buffers fit
+    * within the 16 KiB/WG shmem occupancy tier (preserving >= 2 WGs/core),
+    * accumulator pressure is moderate (num_c <= 16), K_stage >= 16 (cand >= 2),
+    * and linear split-stage load/store uses <= 12 GPRs, overlap next-chunk
+    * global loads with current-chunk MMAs and halve barrier count. */
+   bool double_buf = false;
+   struct linear_stage_plan db_a_plan = {0}, db_b_plan = {0};
+   unsigned db_budget = MIN2(target_budget,
+                             shared_scratch_budget(info, 16384));
+   unsigned num_c_tiles = m_splits * n_splits;
+   if ((stage_a || direct_a) && stage_b && k_splits >= 4 &&
+       num_c_tiles <= 16 &&
+       c_split->desc.element_type == result_split->desc.element_type &&
+       db_budget > 0) {
+      unsigned db_cands[2] = {
+         chosen_k_stage,
+         (!direct_a && chosen_k_stage >= 4 && (chosen_k_stage % 2) == 0)
+            ? (chosen_k_stage / 2) : 0,
+      };
+      for (unsigned ci = 0; ci < 2; ci++) {
+         unsigned cand = db_cands[ci];
+         if (cand < 2 || cand >= k_splits || (k_splits % cand) != 0)
+            continue;
+         if (direct_a && cand != 2 && cand != 4)
+            continue;
+         unsigned k_stage = cand * k_gran;
+         unsigned cur_a_stride = 0, cur_b_stride = 0;
+         unsigned cur_a_bytes = 0, cur_b_bytes = 0;
+         struct linear_stage_plan cur_a_plan = {0}, cur_b_plan = {0};
+         if (stage_a) {
+            cur_a_stride = shared_row_stride(info, k_stage, M, a_elem_bytes);
+            cur_a_bytes = ALIGN_POT(M * cur_a_stride * a_elem_bytes, 16);
+            if (!plan_linear_stage(b->shader, &orig_a_tl, M, k_stage,
+                                   a_elem, &cur_a_plan) ||
+                !plan_can_split_prefetch(&cur_a_plan))
+               continue;
+         }
+         if (stage_b) {
+            cur_b_stride = shared_row_stride(info, N, k_stage, b_elem_bytes);
+            cur_b_bytes = ALIGN_POT(k_stage * cur_b_stride * b_elem_bytes, 16);
+            if (!plan_linear_stage(b->shader, &orig_b_tl, k_stage, N,
+                                   b_elem, &cur_b_plan) ||
+                !plan_can_split_prefetch(&cur_b_plan))
+               continue;
+         }
+         if (2 * (cur_a_bytes + cur_b_bytes) > db_budget)
+            continue;
+         unsigned pref_gprs =
+            (stage_a ? plan_prefetch_gprs(&cur_a_plan) : 0) +
+            (stage_b ? plan_prefetch_gprs(&cur_b_plan) : 0);
+         if (pref_gprs > 12)
+            continue;
+
+         double_buf = true;
+         chosen_k_stage = cand;
+         a_row_stride = cur_a_stride;
+         b_row_stride = cur_b_stride;
+         a_bytes = cur_a_bytes;
+         b_bytes = cur_b_bytes;
+         db_a_plan = cur_a_plan;
+         db_b_plan = cur_b_plan;
+         break;
+      }
+   }
+
    unsigned total_stage_bytes = a_bytes + b_bytes;
+   unsigned alloc_stage_bytes = double_buf ? (2 * total_stage_bytes) : total_stage_bytes;
    nir_instr *instr = &intr->instr;
    b->cursor = nir_before_instr(instr);
 
    nir_deref_instr *shmem_a = stage_a
-      ? get_shared_scratch_offset_deref(b, info, a_elem, 0, total_stage_bytes)
+      ? get_shared_scratch_offset_deref(b, info, a_elem, 0, alloc_stage_bytes)
       : NULL;
    nir_deref_instr *shmem_b = stage_b
-      ? get_shared_scratch_offset_deref(b, info, b_elem, a_bytes, total_stage_bytes)
+      ? get_shared_scratch_offset_deref(b, info, b_elem, a_bytes, alloc_stage_bytes)
+      : NULL;
+   nir_deref_instr *shmem_a1 = (double_buf && stage_a)
+      ? get_shared_scratch_offset_deref(b, info, a_elem, total_stage_bytes, alloc_stage_bytes)
+      : NULL;
+   nir_deref_instr *shmem_b1 = (double_buf && stage_b)
+      ? get_shared_scratch_offset_deref(b, info, b_elem, total_stage_bytes + a_bytes, alloc_stage_bytes)
       : NULL;
 
    /* Prepare accumulator derefs (preserving separate acc_var for k_splits > 1). */
@@ -2352,21 +2825,295 @@ try_split_cmat_muladd_staged(nir_builder *b,
       b_sg_col = (b_sg_c > 1) ? nir_umod_imm(b, bsg, b_sg_c) : nir_imm_int(b, 0);
    }
 
-   struct nir_cmat_tensor_load orig_a_tl = stage_a
-      ? nir_cmat_call_tensor_load_info(a_op.load_call)
-      : (struct nir_cmat_tensor_load){0};
-   struct nir_cmat_tensor_load orig_b_tl = stage_b
-      ? nir_cmat_call_tensor_load_info(b_op.load_call)
-      : (struct nir_cmat_tensor_load){0};
-
    nir_deref_instr **a_cur = ralloc_array(info->split_mats, nir_deref_instr *, m_splits);
+
+   if (double_buf) {
+      b->cursor = nir_before_instr(instr);
+
+      bool in_place = true;
+      for (unsigned idx = 0; idx < num_c; idx++) {
+         if (c_derefs[idx]->deref_type != nir_deref_type_var ||
+             dst_derefs[idx]->deref_type != nir_deref_type_var ||
+             c_derefs[idx]->var != dst_derefs[idx]->var) {
+            in_place = false;
+            break;
+         }
+      }
+      if (in_place) {
+         for (unsigned idx = 0; idx < num_c; idx++)
+            acc_derefs[idx] = dst_derefs[idx];
+      } else {
+         for (unsigned idx = 0; idx < num_c; idx++)
+            nir_cmat_copy(b, &acc_derefs[idx]->def, &c_derefs[idx]->def);
+      }
+
+      unsigned k_chunks = k_splits / chosen_k_stage;
+      unsigned k_chunk_elems = chosen_k_stage * k_gran;
+
+      /* Prologue: load & store chunk 0 into buf[0] (and decode A[0] if direct_a). */
+      if (stage_a) {
+         struct linear_stage_regs a0_regs = {0};
+         emit_stage_chunk_linear_load_regs(b, a_op.load_call, &db_a_plan,
+                                           true, 0, NULL, a_elem, &a0_regs);
+         emit_stage_chunk_linear_store_regs(b, &db_a_plan, &a0_regs,
+                                            shmem_a, NULL, a_row_stride);
+      } else if (direct_a) {
+         for (unsigned m = 0; m < m_splits; m++) {
+            nir_def *m_row_base =
+               nir_imul_imm(b, nir_iadd_imm(b, c_sg_row, m * sg_rows), m_gran);
+            emit_direct_a_shuffle_8x8(b, a_op.load_call, m_row_base, 0, NULL,
+                                      chosen_k_stage, a_elem,
+                                      &a_direct_derefs[m * chosen_k_stage]);
+         }
+      }
+      if (stage_b) {
+         struct linear_stage_regs b0_regs = {0};
+         emit_stage_chunk_linear_load_regs(b, b_op.load_call, &db_b_plan,
+                                           false, 0, NULL, b_elem, &b0_regs);
+         emit_stage_chunk_linear_store_regs(b, &db_b_plan, &b0_regs,
+                                            shmem_b, NULL, b_row_stride);
+      }
+      nir_barrier(b, .execution_scope = SCOPE_WORKGROUP,
+                     .memory_scope = SCOPE_WORKGROUP,
+                     .memory_semantics = NIR_MEMORY_ACQ_REL,
+                     .memory_modes = nir_var_mem_shared);
+
+      if (k_chunks == 2) {
+         /* Unrolled 2-chunk pipeline: prefetch chunk 1 into registers FIRST
+          * (zero SHARED_STORE yet so scheduler overlaps DEVICE_LOADs with
+          * chunk 0 MMAs), run chunk 0 MMAs from buf[0], then store chunk 1
+          * regs into buf[1] followed by a single barrier. */
+         struct linear_stage_regs a1_regs = {0}, b1_regs = {0};
+         if (stage_a) {
+            emit_stage_chunk_linear_load_regs(b, a_op.load_call, &db_a_plan,
+                                              true, k_chunk_elems, NULL,
+                                              a_elem, &a1_regs);
+         }
+         if (stage_b) {
+            emit_stage_chunk_linear_load_regs(b, b_op.load_call, &db_b_plan,
+                                              false, k_chunk_elems, NULL,
+                                              b_elem, &b1_regs);
+         }
+
+         for (unsigned k_local = 0; k_local < chosen_k_stage; k_local++) {
+            for (unsigned m = 0; m < m_splits; m++) {
+               if (direct_a) {
+                  a_cur[m] = a_direct_derefs[m * chosen_k_stage + k_local];
+               } else {
+                  nir_def *sh_r = nir_imul_imm(b, nir_iadd_imm(b, c_sg_row, m * sg_rows), m_gran);
+                  nir_def *sh_off = nir_iadd_imm(b, nir_imul_imm(b, sh_r, a_row_stride),
+                                                 k_local * k_gran);
+                  nir_deref_instr *ptr = nir_build_deref_ptr_as_array(b, shmem_a, sh_off);
+                  nir_cmat_load(b, &a_k_derefs[m]->def, &ptr->def,
+                                nir_imm_int(b, a_row_stride),
+                                .matrix_layout = GLSL_MATRIX_LAYOUT_ROW_MAJOR);
+                  a_cur[m] = a_k_derefs[m];
+               }
+            }
+            for (unsigned n = 0; n < n_splits; n++) {
+               nir_def *sh_c = nir_imul_imm(b, nir_iadd_imm(b, c_sg_col, n * sg_cols), n_gran);
+               nir_def *sh_off = nir_iadd_imm(b, sh_c, k_local * k_gran * b_row_stride);
+               nir_deref_instr *ptr = nir_build_deref_ptr_as_array(b, shmem_b, sh_off);
+               nir_cmat_load(b, &b_kn_deref->def, &ptr->def,
+                             nir_imm_int(b, b_row_stride),
+                             .matrix_layout = GLSL_MATRIX_LAYOUT_ROW_MAJOR);
+               for (unsigned m = 0; m < m_splits; m++) {
+                  unsigned idx = m * n_splits + n;
+                  nir_cmat_muladd(b, &acc_derefs[idx]->def, &a_cur[m]->def, &b_kn_deref->def,
+                                  &acc_derefs[idx]->def,
+                                  .saturate = nir_intrinsic_saturate(intr),
+                                  .cmat_signed_mask = nir_intrinsic_cmat_signed_mask(intr));
+               }
+            }
+         }
+
+         if (stage_a) {
+            emit_stage_chunk_linear_store_regs(b, &db_a_plan, &a1_regs,
+                                               shmem_a1, NULL, a_row_stride);
+         } else if (direct_a) {
+            for (unsigned m = 0; m < m_splits; m++) {
+               nir_def *m_row_base =
+                  nir_imul_imm(b, nir_iadd_imm(b, c_sg_row, m * sg_rows), m_gran);
+               emit_direct_a_shuffle_8x8(b, a_op.load_call, m_row_base,
+                                         k_chunk_elems, NULL,
+                                         chosen_k_stage, a_elem,
+                                         &a_direct_derefs[m * chosen_k_stage]);
+            }
+         }
+         if (stage_b) {
+            emit_stage_chunk_linear_store_regs(b, &db_b_plan, &b1_regs,
+                                               shmem_b1, NULL, b_row_stride);
+         }
+         nir_barrier(b, .execution_scope = SCOPE_WORKGROUP,
+                        .memory_scope = SCOPE_WORKGROUP,
+                        .memory_semantics = NIR_MEMORY_ACQ_REL,
+                        .memory_modes = nir_var_mem_shared);
+      } else {
+         /* Rolled ping-pong loop for k_chunks > 2: chunk c reads buf[ping],
+          * prefetches chunk c+1 into regs overlapped with MMAs, then stores
+          * chunk c+1 into buf[1 - ping] with 1 barrier per chunk. */
+         nir_variable *c_var =
+            nir_local_variable_create(impl, glsl_uint_type(), "cmat_db_k0");
+         c_var->data.how_declared = nir_var_hidden;
+         nir_store_var(b, c_var, nir_imm_int(b, 0), 1);
+
+         nir_loop *k_loop = nir_push_loop(b);
+         k_loop->control = nir_loop_control_dont_unroll;
+
+         nir_def *c_val = nir_load_var(b, c_var);
+         nir_if *exit_if = nir_push_if(b, nir_uge_imm(b, c_val, k_chunks - 1));
+         nir_jump(b, nir_jump_break);
+         nir_pop_if(b, exit_if);
+
+         nir_def *ping = nir_ine_imm(b, nir_iand_imm(b, c_val, 1), 0);
+         nir_def *next_c = nir_iadd_imm(b, c_val, 1);
+         nir_def *next_k_elem = util_is_power_of_two_nonzero(k_chunk_elems)
+            ? nir_ishl_imm(b, next_c, util_logbase2(k_chunk_elems))
+            : nir_imul_imm(b, next_c, k_chunk_elems);
+
+         nir_def *read_a_off = stage_a
+            ? nir_bcsel(b, ping, nir_imm_int(b, total_stage_bytes / a_elem_bytes),
+                        nir_imm_int(b, 0))
+            : NULL;
+         nir_def *write_a_off = stage_a
+            ? nir_bcsel(b, ping, nir_imm_int(b, 0),
+                        nir_imm_int(b, total_stage_bytes / a_elem_bytes))
+            : NULL;
+         nir_def *read_b_off = stage_b
+            ? nir_bcsel(b, ping, nir_imm_int(b, total_stage_bytes / b_elem_bytes),
+                        nir_imm_int(b, 0))
+            : NULL;
+         nir_def *write_b_off = stage_b
+            ? nir_bcsel(b, ping, nir_imm_int(b, 0),
+                        nir_imm_int(b, total_stage_bytes / b_elem_bytes))
+            : NULL;
+
+         struct linear_stage_regs a_next_regs = {0}, b_next_regs = {0};
+         if (stage_a) {
+            emit_stage_chunk_linear_load_regs(b, a_op.load_call, &db_a_plan,
+                                              true, 0, next_k_elem,
+                                              a_elem, &a_next_regs);
+         }
+         if (stage_b) {
+            emit_stage_chunk_linear_load_regs(b, b_op.load_call, &db_b_plan,
+                                              false, 0, next_k_elem,
+                                              b_elem, &b_next_regs);
+         }
+
+         for (unsigned k_local = 0; k_local < chosen_k_stage; k_local++) {
+            for (unsigned m = 0; m < m_splits; m++) {
+               if (direct_a) {
+                  a_cur[m] = a_direct_derefs[m * chosen_k_stage + k_local];
+               } else {
+                  nir_def *sh_r = nir_imul_imm(b, nir_iadd_imm(b, c_sg_row, m * sg_rows), m_gran);
+                  nir_def *sh_off = nir_iadd(b, read_a_off,
+                     nir_iadd_imm(b, nir_imul_imm(b, sh_r, a_row_stride),
+                                  k_local * k_gran));
+                  nir_deref_instr *ptr = nir_build_deref_ptr_as_array(b, shmem_a, sh_off);
+                  nir_cmat_load(b, &a_k_derefs[m]->def, &ptr->def,
+                                nir_imm_int(b, a_row_stride),
+                                .matrix_layout = GLSL_MATRIX_LAYOUT_ROW_MAJOR);
+                  a_cur[m] = a_k_derefs[m];
+               }
+            }
+            for (unsigned n = 0; n < n_splits; n++) {
+               nir_def *sh_c = nir_imul_imm(b, nir_iadd_imm(b, c_sg_col, n * sg_cols), n_gran);
+               nir_def *sh_off = nir_iadd(b, read_b_off,
+                  nir_iadd_imm(b, sh_c, k_local * k_gran * b_row_stride));
+               nir_deref_instr *ptr = nir_build_deref_ptr_as_array(b, shmem_b, sh_off);
+               nir_cmat_load(b, &b_kn_deref->def, &ptr->def,
+                             nir_imm_int(b, b_row_stride),
+                             .matrix_layout = GLSL_MATRIX_LAYOUT_ROW_MAJOR);
+               for (unsigned m = 0; m < m_splits; m++) {
+                  unsigned idx = m * n_splits + n;
+                  nir_cmat_muladd(b, &acc_derefs[idx]->def, &a_cur[m]->def, &b_kn_deref->def,
+                                  &acc_derefs[idx]->def,
+                                  .saturate = nir_intrinsic_saturate(intr),
+                                  .cmat_signed_mask = nir_intrinsic_cmat_signed_mask(intr));
+               }
+            }
+         }
+
+         if (stage_a) {
+            emit_stage_chunk_linear_store_regs(b, &db_a_plan, &a_next_regs,
+                                               shmem_a, write_a_off, a_row_stride);
+         } else if (direct_a) {
+            for (unsigned m = 0; m < m_splits; m++) {
+               nir_def *m_row_base =
+                  nir_imul_imm(b, nir_iadd_imm(b, c_sg_row, m * sg_rows), m_gran);
+               emit_direct_a_shuffle_8x8(b, a_op.load_call, m_row_base,
+                                         0, next_k_elem,
+                                         chosen_k_stage, a_elem,
+                                         &a_direct_derefs[m * chosen_k_stage]);
+            }
+         }
+         if (stage_b) {
+            emit_stage_chunk_linear_store_regs(b, &db_b_plan, &b_next_regs,
+                                               shmem_b, write_b_off, b_row_stride);
+         }
+         nir_barrier(b, .execution_scope = SCOPE_WORKGROUP,
+                        .memory_scope = SCOPE_WORKGROUP,
+                        .memory_semantics = NIR_MEMORY_ACQ_REL,
+                        .memory_modes = nir_var_mem_shared);
+
+         nir_store_var(b, c_var, next_c, 1);
+         nir_pop_loop(b, k_loop);
+      }
+
+      /* Epilogue: run final chunk (k_chunks - 1) MMAs from its static buffer. */
+      b->cursor = nir_before_instr(instr);
+      bool last_buf1 = ((k_chunks - 1) & 1) != 0;
+      nir_deref_instr *last_shmem_a = last_buf1 ? shmem_a1 : shmem_a;
+      nir_deref_instr *last_shmem_b = last_buf1 ? shmem_b1 : shmem_b;
+      for (unsigned k_local = 0; k_local < chosen_k_stage; k_local++) {
+         for (unsigned m = 0; m < m_splits; m++) {
+            if (direct_a) {
+               a_cur[m] = a_direct_derefs[m * chosen_k_stage + k_local];
+            } else {
+               nir_def *sh_r = nir_imul_imm(b, nir_iadd_imm(b, c_sg_row, m * sg_rows), m_gran);
+               nir_def *sh_off = nir_iadd_imm(b, nir_imul_imm(b, sh_r, a_row_stride),
+                                              k_local * k_gran);
+               nir_deref_instr *ptr = nir_build_deref_ptr_as_array(b, last_shmem_a, sh_off);
+               nir_cmat_load(b, &a_k_derefs[m]->def, &ptr->def,
+                             nir_imm_int(b, a_row_stride),
+                             .matrix_layout = GLSL_MATRIX_LAYOUT_ROW_MAJOR);
+               a_cur[m] = a_k_derefs[m];
+            }
+         }
+         for (unsigned n = 0; n < n_splits; n++) {
+            nir_def *sh_c = nir_imul_imm(b, nir_iadd_imm(b, c_sg_col, n * sg_cols), n_gran);
+            nir_def *sh_off = nir_iadd_imm(b, sh_c, k_local * k_gran * b_row_stride);
+            nir_deref_instr *ptr = nir_build_deref_ptr_as_array(b, last_shmem_b, sh_off);
+            nir_cmat_load(b, &b_kn_deref->def, &ptr->def,
+                          nir_imm_int(b, b_row_stride),
+                          .matrix_layout = GLSL_MATRIX_LAYOUT_ROW_MAJOR);
+            for (unsigned m = 0; m < m_splits; m++) {
+               unsigned idx = m * n_splits + n;
+               nir_cmat_muladd(b, &acc_derefs[idx]->def, &a_cur[m]->def, &b_kn_deref->def,
+                               &acc_derefs[idx]->def,
+                               .saturate = nir_intrinsic_saturate(intr),
+                               .cmat_signed_mask = nir_intrinsic_cmat_signed_mask(intr));
+            }
+         }
+      }
+
+      nir_barrier(b, .execution_scope = SCOPE_WORKGROUP,
+                     .memory_scope = SCOPE_WORKGROUP,
+                     .memory_semantics = NIR_MEMORY_ACQ_REL,
+                     .memory_modes = nir_var_mem_shared);
+
+      if (!in_place) {
+         for (unsigned idx = 0; idx < num_c; idx++)
+            nir_cmat_copy(b, &dst_derefs[idx]->def, &acc_derefs[idx]->def);
+      }
+   }
 
    /* When both A and B are staged across multiple K chunks and C/Result share
     * the same element type, emit a rolled runtime nir_loop over k0 rather than
     * unrolling k_splits / chosen_k_stage copies. This keeps large unrolled
     * GEMM shaders (~400 KB) ~4x smaller to avoid L1i cache thrashing. */
    bool use_k_loop =
-      (stage_a || direct_a) && stage_b && k_splits > chosen_k_stage &&
+      !double_buf && (stage_a || direct_a) && stage_b && k_splits > chosen_k_stage &&
       c_split->desc.element_type == result_split->desc.element_type;
 
    if (use_k_loop) {
@@ -2581,7 +3328,7 @@ try_split_cmat_muladd_staged(nir_builder *b,
       }
    }
 
-   for (unsigned k0 = 0; !use_k_loop && k0 < k_splits; k0 += chosen_k_stage) {
+   for (unsigned k0 = 0; !double_buf && !use_k_loop && k0 < k_splits; k0 += chosen_k_stage) {
       b->cursor = nir_before_instr(instr);
       unsigned k_chunk_elems = chosen_k_stage * k_gran;
 
