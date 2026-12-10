@@ -135,15 +135,21 @@ apple9_memory_format(nir_intrinsic_op op, uint8_t bytes, uint8_t bit_size,
       return (nir_mem_access_size_align){.num_components = 1, .bit_size = size * 8,
          .align = size, .shift = nir_mem_access_shift_method_scalar};
    }
+   const bool device_mem = op != nir_intrinsic_load_shared &&
+                           op != nir_intrinsic_store_shared &&
+                           op != nir_intrinsic_load_scratch &&
+                           op != nir_intrinsic_store_scratch;
    if (dwords && alignment >= 4 && bytes >= 12)
       return (nir_mem_access_size_align){.num_components = MIN2(bytes / 4, 4),
                                          .bit_size = 32, .align = 4};
    if (dwords && alignment >= 4 && bytes >= 8)
       return (nir_mem_access_size_align){.num_components = 2, .bit_size = 32, .align = 4};
-   if (bit_size == 16 && alignment >= 8 && bytes >= 8)
-      return (nir_mem_access_size_align){.num_components = 4, .bit_size = 16, .align = 8};
-   if (bit_size == 16 && alignment >= 4 && bytes >= 4)
-      return (nir_mem_access_size_align){.num_components = 2, .bit_size = 16, .align = 4};
+   if (bit_size == 16 && alignment >= (device_mem ? 2 : 8) && bytes >= 8)
+      return (nir_mem_access_size_align){.num_components = 4, .bit_size = 16,
+                                         .align = device_mem ? 2 : 8};
+   if (bit_size == 16 && alignment >= (device_mem ? 2 : 4) && bytes >= 4)
+      return (nir_mem_access_size_align){.num_components = 2, .bit_size = 16,
+                                         .align = device_mem ? 2 : 4};
    if (bit_size == 32 && bytes >= 4 &&
        (op == nir_intrinsic_load_ssbo || op == nir_intrinsic_load_ubo))
       return (nir_mem_access_size_align){.num_components = 1, .bit_size = 32,
