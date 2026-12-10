@@ -2073,11 +2073,12 @@ apple9_ra_pressure_schedule_opts(struct agx_apple9_vir_program *p,
             break;
       }
 
-      unsigned body_count = 0, blk_tex = 0, blk_dev = 0;
+      unsigned body_count = 0, blk_tex = 0, blk_dev = 0, blk_shared = 0;
       for (I = first_body; I && I != first_tail; I = agx_apple9_instr_next(I)) {
          body_count++;
          blk_tex += (I->op == AGX_APPLE9_VIR_TEXTURE_SAMPLE);
          blk_dev += (I->op == AGX_APPLE9_VIR_DEVICE_LOAD);
+         blk_shared += (I->op == AGX_APPLE9_VIR_SHARED_LOAD);
       }
       if (body_count <= 1)
          continue;
@@ -2148,7 +2149,7 @@ apple9_ra_pressure_schedule_opts(struct agx_apple9_vir_program *p,
       }
 
       /* Compute tier-aware latency budget with MLP slack for multi-tex /
-       * multi-dev-load blocks so independent loads/textures form 4..6-wide waves. */
+       * multi-dev-load / multi-shared-load blocks so independent loads form waves. */
       unsigned clamped = MIN2(MAX2((unsigned)MAX2(min_all, 6), 6u),
                               (unsigned)AGX_APPLE9_GPR_COUNT);
       unsigned tier_gprs =
@@ -2156,7 +2157,7 @@ apple9_ra_pressure_schedule_opts(struct agx_apple9_vir_program *p,
               (unsigned)AGX_APPLE9_GPR_COUNT);
       int32_t safe_tier =
          tier_gprs <= 44u ? (int32_t)(tier_gprs - 2u)
-         : (min_all <= 60 && !blk_tex && !blk_dev) ? 60
+         : (min_all <= 60 && !blk_tex && !blk_dev && blk_shared < 2) ? 60
          : (blk_tex >= 4 ? spill_cap : flat_cap);
       int32_t max_slack = tier_gprs > 44u ? (min_all <= 60 ? 12 : 16) : 8;
       int32_t lat_limit = min_all < safe_tier ? MIN2(safe_tier, min_all + max_slack)
@@ -2187,7 +2188,8 @@ apple9_ra_pressure_schedule_opts(struct agx_apple9_vir_program *p,
          : (struct vir_sched_result){ 0 };
 
       /* Fallback step-down to 4-wide (-2) then 2-wide (-4) if 6-wide overshot. */
-      if (lat.valid && lat.max_all > lat_limit && (blk_tex >= 2 || blk_dev >= 2)) {
+      if (lat.valid && lat.max_all > lat_limit &&
+          (blk_tex >= 2 || blk_dev >= 2 || blk_shared >= 2)) {
          const unsigned caps[2] = { blk_tex >= 4 ? 4u : 2u, 2u };
          const unsigned n_caps = blk_tex >= 4 ? 2u : 1u;
          for (unsigned ci = 0; ci < n_caps; ++ci) {
