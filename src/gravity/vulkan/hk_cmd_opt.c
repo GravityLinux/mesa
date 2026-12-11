@@ -79,8 +79,8 @@ hk_cmd_free_ops(struct hk_cmd_buffer *cmd)
          rp->post_gfx = NULL;
       }
    }
-   util_dynarray_clear(&cmd->ops);
-   util_dynarray_clear(&cmd->rp_ops);
+   util_dynarray_fini(&cmd->ops);
+   util_dynarray_fini(&cmd->rp_ops);
 }
 
 void
@@ -2429,8 +2429,11 @@ hk_cmd_optimize_and_emit(struct hk_cmd_buffer *cmd)
       hk_cmd_buffer_end_compute(cmd);
    }
 
-   if (!cmd->ops.size)
+   if (!cmd->ops.size) {
+      util_dynarray_fini(&cmd->ops);
+      util_dynarray_fini(&cmd->rp_ops);
       return;
+   }
 
    /* Run the 3 unified CB-level optimization passes in order:
     *   1. Clear folding & dead-clear elimination
@@ -2673,6 +2676,6 @@ hk_cmd_optimize_and_emit(struct hk_cmd_buffer *cmd)
       hk_cmd_buffer_end_compute(cmd);
    }
 
-   util_dynarray_clear(&cmd->ops);
-   util_dynarray_clear(&cmd->rp_ops);
+   util_dynarray_fini(&cmd->ops);
+   util_dynarray_fini(&cmd->rp_ops);
 }
