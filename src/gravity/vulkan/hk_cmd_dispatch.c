@@ -63,10 +63,6 @@ hk_cdm_compute_barrier(struct hk_device *dev, struct hk_cs *cs)
    assert(cs->current + AGX_CDM_BARRIER_LENGTH < cs->end &&
           "caller must ensure space");
 
-   if (getenv("HK_TMP_FULLBAR")) {
-      hk_cdm_cache_flush(dev, cs);
-      return;
-   }
    if (hk_device_has_va_alias(dev)) {
       if (!hk_apple9_va_alias_uses_0x170(dev)) {
          hk_cdm_cache_flush(dev, cs);
@@ -511,7 +507,7 @@ hk_apple9_dispatch(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       uint32_t *tail =
          (uint32_t *)((uint8_t *)cs->current + record_size -
                       AGX_CDM_BARRIER_LENGTH);
-      if (cmd->in_meta || getenv("HK_TMP_FULLBAR")) {
+      if (cmd->in_meta) {
          agx_cdm_barrier(tail, dev->dev.chip);
          full_tail_flush = true;
       } else if (hk_device_has_va_alias(dev)) {

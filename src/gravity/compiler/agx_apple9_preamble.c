@@ -17,8 +17,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-static _Thread_local bool apple9_tmp_noload; /* TMPDBG */
-static int apple9_tmp_compile_id; /* TMPDBG */
 
 struct apple9_preamble_eligibility {
    /* 0 unknown, 1 rejected/visiting, 2 accepted. Memoize shared DAGs. */
@@ -109,12 +107,6 @@ apple9_preamble_instruction(const nir_instr *instr, const void *data)
       break;
    case nir_instr_type_alu:
       accepted = apple9_preamble_alu_supported(nir_instr_as_alu((nir_instr *)instr)) &&
-                 !(getenv("AGX_TMP_NOFMINMAX") && /* TMPDBG */
-                   (nir_instr_as_alu((nir_instr *)instr)->op == nir_op_fmax ||
-                    nir_instr_as_alu((nir_instr *)instr)->op == nir_op_fmin)) &&
-                 !(getenv("AGX_TMP_NOIMINMAX") && /* TMPDBG */
-                   (nir_instr_as_alu((nir_instr *)instr)->op == nir_op_imax ||
-                    nir_instr_as_alu((nir_instr *)instr)->op == nir_op_imin)) &&
                  nir_foreach_src((nir_instr *)instr, apple9_preamble_source, (void *)data);
       break;
    case nir_instr_type_intrinsic: {
@@ -127,8 +119,7 @@ apple9_preamble_instruction(const nir_instr *instr, const void *data)
                    (nir_intrinsic_access(intr) & ACCESS_CAN_REORDER) &&
                    !(nir_intrinsic_access(intr) & ACCESS_VOLATILE) &&
                    (!eligibility->internal ||
-                    apple9_preamble_safe_read((nir_instr *)instr)) &&
-                   !getenv("AGX_TMP_NOLOADPRE") && !apple9_tmp_noload) || /* TMPDBG */
+                    apple9_preamble_safe_read((nir_instr *)instr))) ||
                   intr->intrinsic == nir_intrinsic_pack_format_agx ||
                   intr->intrinsic == nir_intrinsic_unpack_format_agx) &&
                  nir_foreach_src((nir_instr *)instr, apple9_preamble_source, (void *)data);
@@ -1188,22 +1179,10 @@ apple9_prepare_preamble_candidate(nir_shader *nir,
    const unsigned preamble_base = apple9_preamble_base(resources);
    unsigned budget =
       uniform_count > preamble_base ? uniform_count - preamble_base : 0;
-   if (getenv("AGX_TMP_PRE_BUDGET"))
-      budget = MIN2(budget, (unsigned)atoi(getenv("AGX_TMP_PRE_BUDGET"))); /* TMPDBG */
    bool promote_constants = true;
    const unsigned max_bytes =
       agx_apple9_max_preamble_bytes(nir->info.stage == MESA_SHADER_COMPUTE);
    const int safe_reads_override = apple9_safe_reads_override;
-   { /* TMPDBG */
-      int id = apple9_tmp_compile_id++;
-      const char *r = getenv("AGX_TMP_NOLOAD_RANGE");
-      int lo = -1, hi = -1;
-      if (r) sscanf(r, "%d-%d", &lo, &hi);
-      apple9_tmp_noload = id >= lo && id <= hi;
-      if (getenv("AGX_TMP_NOLOAD_LOG"))
-         fprintf(stderr, "TMPPRE id=%d internal=%d wg=%u ssa=%u\n", id, nir->info.internal,
-                 nir->info.workgroup_size[0], nir_shader_get_entrypoint(nir)->ssa_alloc);
-   }
    for (unsigned attempt = 0; attempt < 4 && budget; ++attempt) {
       if (attempt > 0)
          cand->setup_retried = true;

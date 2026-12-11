@@ -134,7 +134,6 @@ hk_rt_vars_init(nir_shader *nir, struct hk_rt_vars *v)
    const struct glsl_type *u64 = glsl_uint64_t_type();
    const struct glsl_type *f32 = glsl_float_type();
    const struct glsl_type *v3 = glsl_vec_type(3);
-   const struct glsl_type *uv3 = glsl_vector_type(GLSL_TYPE_UINT, 3);
    const struct glsl_type *b1 = glsl_bool_type();
 
 #define V(field, ty, nm)                                                       \

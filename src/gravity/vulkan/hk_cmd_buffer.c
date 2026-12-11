@@ -532,7 +532,7 @@ hk_cs_merge_cdm(struct hk_cs *a, const struct hk_cs *b,
        (uint8_t *)a->end_flush + AGX_CDM_BARRIER_LENGTH ==
           (uint8_t *)a->current &&
        !b->head_indirect && !a->meta && !b->meta &&
-       !a->uses_rt && !b->uses_rt && !getenv("HK_TMP_FULLBAR") &&
+       !a->uses_rt && !b->uses_rt &&
        dev->dev.chip == AGX_CHIP_G16G) {
       if (hk_device_has_va_alias(dev)) {
          const uint32_t word = hk_apple9_va_alias_barrier_word(dev);

@@ -2289,7 +2289,6 @@ queue_submit(struct hk_device *dev, struct hk_queue *queue,
                       (uint8_t *)tail_term &&
                    !cs->head_indirect && !cmerge.tail_cs->meta && !cs->meta &&
                    !cmerge.tail_cs->uses_rt && !cs->uses_rt &&
-                   !getenv("HK_TMP_FULLBAR") &&
                    dev->dev.chip == AGX_CHIP_G16G) {
                   uint32_t barrier =
                      hk_device_has_va_alias(dev)
