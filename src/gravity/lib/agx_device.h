@@ -72,6 +72,8 @@ typedef struct {
 int agx_bo_bind(struct agx_device *dev, struct agx_bo *bo, uint64_t addr,
                 size_t size_B, uint64_t offset_B, uint32_t flags);
 
+int agx_bo_bind_ro_alias(struct agx_device *dev, struct agx_bo *bo);
+
 int agx_bind_timestamps(struct agx_device *dev, struct agx_bo *bo,
                         uint32_t *handle);
 
