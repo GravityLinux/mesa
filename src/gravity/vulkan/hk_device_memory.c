@@ -193,9 +193,7 @@ hk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
    if (pdev->vk.supported_features.sparseResidencyBuffer &&
        !agx_has_soft_fault(&dev->dev) &&
        !(mem->bo->flags & AGX_BO_LOW_VA)) {
-      int ret = agx_bo_bind(&dev->dev, mem->bo,
-                         agx_rw_addr_to_ro(&dev->dev, mem->bo->va->addr),
-                         mem->bo->size, 0, DRM_ASAHI_BIND_READ);
+      int ret = agx_bo_bind_ro_alias(&dev->dev, mem->bo);
       if (ret) {
          agx_bo_unreference(&dev->dev, mem->bo);
          result = vk_error(dev, VK_ERROR_UNKNOWN);

@@ -27,9 +27,11 @@ static struct {
    pthread_mutex_t lock;
    pthread_cond_t cond;
    thrd_t main;
-   bool hold, synchronous, fail_thread;
+   bool hold, synchronous, fail_thread, fail_ro_bind;
    unsigned block, entered[512], closed[512], failed;
    unsigned next_handle, alloc_calls, fail_allocs, import_calls;
+   unsigned ro_binds, last_ro_handle;
+   uint64_t last_ro_addr, last_ro_range;
    int import_fd, other_fd;
    unsigned import_handle, other_handle;
    unsigned wakes;
@@ -138,7 +140,24 @@ static int
 bind_bo(struct agx_device *dev, struct drm_asahi_gem_bind_op *ops,
         uint32_t count)
 {
-   return 0;
+   int ret = 0;
+   pthread_mutex_lock(&test.lock);
+   for (uint32_t i = 0; i < count; ++i) {
+      if (agx_addr_is_ro(dev, ops[i].addr)) {
+         CHECK(ops[i].flags == DRM_ASAHI_BIND_READ);
+         CHECK(ops[i].offset == 0);
+         if (test.fail_ro_bind) {
+            ret = -1;
+            break;
+         }
+         test.ro_binds++;
+         test.last_ro_handle = ops[i].handle;
+         test.last_ro_addr = ops[i].addr;
+         test.last_ro_range = ops[i].range;
+      }
+   }
+   pthread_mutex_unlock(&test.lock);
+   return ret;
 }
 
 static struct agx_bo *
@@ -208,6 +227,7 @@ init(bool start)
    util_vma_heap_init(&dev->usc_heap, 0x2000000000ull, 1ull << 28);
    agx_va_quarantine_init(dev, 1ull << 28, 1ull << 28, 0);
    dev->guard_size = 16384;
+   dev->sparse_ro_offset = 1ull << 38;
    dev->ops.bo_alloc = alloc_bo;
    dev->ops.bo_bind = bind_bo;
    agx_bo_cache_init(dev);
@@ -665,6 +685,98 @@ test_cache_byte_cap(void)
    finish();
 }
 
+static void
+test_ro_alias_bind_once(void)
+{
+   init(true);
+   struct agx_device *dev = &test.dev;
+
+   struct agx_bo *cached = new_bo(10, 16384, 0, 0, 0);
+   CHECK(!agx_bo_bind_ro_alias(dev, cached));
+   CHECK(cached->ro_alias_bound);
+   CHECK(test.ro_binds == 1);
+   CHECK(test.last_ro_handle == cached->uapi_handle);
+   CHECK(test.last_ro_addr == agx_rw_addr_to_ro(dev, cached->va->addr));
+   CHECK(test.last_ro_range == cached->size);
+   agx_bo_unreference(dev, cached);
+   struct agx_bo *reused = agx_bo_create(dev, 16384, 0, 0, "ro-cache");
+   CHECK(reused == cached);
+   CHECK(!agx_bo_bind_ro_alias(dev, reused));
+   CHECK(test.ro_binds == 1);
+   agx_bo_unreference(dev, reused);
+
+   agx_bo_cache_evict_all(dev);
+   agx_bo_cache_wait(dev);
+   CHECK(test.closed[10] == 1);
+   CHECK(!agx_lookup_bo(dev, 10)->ro_alias_bound);
+   struct agx_bo *fresh = new_bo(10, 16384, 0, 0, 0);
+   CHECK(!fresh->ro_alias_bound);
+   CHECK(!agx_bo_bind_ro_alias(dev, fresh));
+   CHECK(fresh->ro_alias_bound);
+   CHECK(test.ro_binds == 2);
+   agx_bo_unreference(dev, fresh);
+
+   block_close(15);
+   agx_bo_unreference(dev, new_bo(15, 16384, AGX_BO_SHARED, 0, 0));
+   wait_count(&test.entered[15], 1);
+
+   test.import_fd = prime_fd();
+   test.import_handle = 20;
+   struct agx_bo *shared =
+      new_bo(20, 16384, AGX_BO_SHARED | AGX_BO_SHAREABLE, 0, 0);
+   shared->prime_fd = dup(test.import_fd);
+   CHECK(!agx_bo_bind_ro_alias(dev, shared));
+   CHECK(shared->ro_alias_bound);
+   CHECK(test.ro_binds == 3);
+
+   struct agx_bo *live_import = agx_bo_import(dev, test.import_fd);
+   CHECK(live_import == shared);
+   CHECK(!agx_bo_bind_ro_alias(dev, live_import));
+   CHECK(test.ro_binds == 3);
+   agx_bo_unreference(dev, live_import);
+
+   agx_bo_unreference(dev, shared);
+   CHECK(shared->retired);
+   struct agx_bo *reclaimed = agx_bo_import(dev, test.import_fd);
+   CHECK(reclaimed == shared);
+   CHECK(!reclaimed->retired && reclaimed->ro_alias_bound);
+   CHECK(!agx_bo_bind_ro_alias(dev, reclaimed));
+   CHECK(test.ro_binds == 3);
+
+   release_close();
+   agx_bo_cache_wait(dev);
+   CHECK(!test.entered[20]);
+   agx_bo_unreference(dev, reclaimed);
+   agx_bo_cache_wait(dev);
+   CHECK(test.closed[20] == 1);
+   close(test.import_fd);
+   test.import_fd = -1;
+
+   struct agx_bo *retry = new_bo(21, 16384, AGX_BO_SHARED, 0, 0);
+   test.fail_ro_bind = true;
+   CHECK(agx_bo_bind_ro_alias(dev, retry) != 0);
+   CHECK(!retry->ro_alias_bound);
+   CHECK(test.ro_binds == 3);
+   test.fail_ro_bind = false;
+   CHECK(!agx_bo_bind_ro_alias(dev, retry));
+   CHECK(retry->ro_alias_bound);
+   CHECK(test.ro_binds == 4);
+   agx_bo_unreference(dev, retry);
+
+   struct agx_bo *retry_priv = new_bo(22, 16384, 0, 0, 0);
+   test.fail_ro_bind = true;
+   CHECK(agx_bo_bind_ro_alias(dev, retry_priv) != 0);
+   CHECK(!retry_priv->ro_alias_bound);
+   CHECK(test.ro_binds == 4);
+   test.fail_ro_bind = false;
+   CHECK(!agx_bo_bind_ro_alias(dev, retry_priv));
+   CHECK(retry_priv->ro_alias_bound);
+   CHECK(test.ro_binds == 5);
+   agx_bo_unreference(dev, retry_priv);
+
+   finish();
+}
+
 int
 main(void)
 {
@@ -681,6 +793,7 @@ main(void)
    test_transition_wakes();
    test_fork_during_close();
    test_cache_byte_cap();
-   puts("BO reaper: 12 cases passed (including byte cap, fork and failed worker start)");
+   test_ro_alias_bind_once();
+   puts("BO reaper: 13 cases passed (including byte cap, fork, RO alias and failed worker start)");
    return 0;
 }
