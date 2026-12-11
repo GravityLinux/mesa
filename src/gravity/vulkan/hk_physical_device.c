@@ -233,7 +233,6 @@ hk_get_device_extensions(const struct hk_instance *instance,
 
       /* Apple9 / Apple10 native / emulated feature extensions. */
       .KHR_deferred_host_operations = true,
-      .KHR_pipeline_library = agx_is_apple10(dev),
       .KHR_acceleration_structure = agx_is_apple10(dev),
       .KHR_ray_query = agx_is_apple10(dev),
       .KHR_ray_tracing_pipeline = agx_is_apple10(dev),
