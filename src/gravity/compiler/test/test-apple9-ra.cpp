@@ -140,6 +140,47 @@ class Apple9RaTest : public ::testing::Test {
 
 } /* anonymous namespace */
 
+TEST_F(Apple9RaTest, DiscardLastUseBeforeLoop)
+{
+   auto *entry = agx_apple9_block_create(&p);
+   auto *header = agx_apple9_block_create(&p);
+   auto *body = agx_apple9_block_create(&p);
+   auto *exit = agx_apple9_block_create(&p);
+
+   agx_apple9_block_begin(&p, entry);
+   uint32_t temporary = imm(100), invariant = imm(200);
+   uint32_t sum = iadd(temporary, invariant);
+   agx_apple9_block_begin(&p, header);
+   agx_apple9_block_begin(&p, body);
+   agx_apple9_block_begin(&p, exit);
+   ASSERT_TRUE(a9_test_add_abi_output(&p, ixor(sum, invariant), 0));
+   ASSERT_TRUE(a9_test_emit_abi_return(&p));
+
+   a9_test_cfg_init(&p, {entry, header, body, exit});
+   a9_test_cfg_edge(entry, header);
+   a9_test_cfg_edge(header, body);
+   a9_test_cfg_edge(body, header);
+   a9_test_cfg_edge(header, exit);
+
+   auto opts = validated_opts();
+   apple9_ra_assign_result res = {};
+   ASSERT_TRUE(apple9_ra_allocate_native(&p, &opts, &res)) << res.error;
+   agx_apple9_foreach_instr_in_block(p.blocks, ins) {
+      if (ins->op != AGX_APPLE9_VIR_IADD)
+         continue;
+
+      ASSERT_TRUE(ins->srcs[0].kill);
+      ASSERT_FALSE(ins->srcs[1].kill);
+      agx_apple9_packed_instruction packed = {};
+      const char *reason = nullptr;
+      ASSERT_TRUE(agx_apple9_pack_vir_instruction(ins, &packed, &reason)) << reason;
+      /* IADD discard bits 65 and 66 release only the temporary. */
+      EXPECT_EQ(packed.bytes[8] & 0x6, 0x2);
+      return;
+   }
+   FAIL() << "missing preheader add";
+}
+
 TEST_F(Apple9RaTest, PhiSwapCyclesRotationInLoop)
 {
    auto *entry = agx_apple9_block_create(&p);
