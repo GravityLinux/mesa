@@ -2016,3 +2016,87 @@ TEST(Apple10Packer, ImageStoreJoinPlacementVir)
       agx_apple9_vir_finish(&p);
    }
 }
+
+TEST(Apple10Packer, ImageStoreJoinBlockEndsAndBackEdges)
+{
+   auto make_store = [](bool write_only, a9_src ext[10]) {
+      for (unsigned i = 0; i < 8; ++i)
+         ext[i] = a9_pub(i);
+      ext[8] = gpr(2, false);
+      ext[9] = gpr(3, false);
+      agx_apple9_vir_instr ins = {};
+      ins.op = AGX_APPLE9_VIR_IMAGE_STORE;
+      ins.dst = a9_dst_none();
+      ins.nr_srcs = 10;
+      ins.ext_srcs = ext;
+      ins.u.tex.image_bits = 32;
+      ins.u.tex.image_write_only = write_only;
+      return ins;
+   };
+   auto is_fence = [](const agx_apple9_vir_instr *ins, uint32_t kind) {
+      return ins && ins->op == AGX_APPLE9_VIR_DEVICE_FENCE &&
+             ins->immediate == kind;
+   };
+
+   for (bool write_only : {false, true}) {
+      SCOPED_TRACE(write_only);
+      struct agx_apple9_vir_program p;
+      agx_apple9_vir_init(&p);
+      p.arch = AGX_ARCH_APPLE10;
+      auto *b0 = agx_apple9_block_create(&p);
+      agx_apple9_block_begin(&p, b0);
+      a9_src ext[10];
+      auto st = make_store(write_only, ext);
+      auto *st_ins = agx_apple9_vir_append_to_block(&p, b0, &st);
+      ASSERT_NE(st_ins, nullptr);
+
+      const char *reason = nullptr;
+      ASSERT_TRUE(agx_apple9_schedule_physical(&p, &reason)) << (reason ?: "");
+      auto *last = agx_apple9_block_last_instr(b0);
+      auto *flush = write_only ? agx_apple9_instr_prev(last)
+                               : agx_apple9_instr_next(st_ins);
+      EXPECT_TRUE(is_fence(flush, AGX_APPLE9_FENCE_IMAGE_WRITE));
+      EXPECT_TRUE(is_fence(flush ? agx_apple9_instr_next(flush) : nullptr,
+                           AGX_APPLE9_FENCE_TEX_INVALIDATE));
+      EXPECT_EQ(is_fence(last, AGX_APPLE9_FENCE_TEX_INVALIDATE), write_only);
+      unsigned fences = 0;
+      agx_apple9_foreach_instr_global(&p, _b, ins)
+         fences += ins->op == AGX_APPLE9_VIR_DEVICE_FENCE;
+      EXPECT_EQ(fences, 2u);
+      agx_apple9_vir_finish(&p);
+   }
+
+   {
+      struct agx_apple9_vir_program p;
+      agx_apple9_vir_init(&p);
+      p.arch = AGX_ARCH_APPLE10;
+      auto *b_loop = agx_apple9_block_create(&p);
+      auto *b_exit = agx_apple9_block_create(&p);
+      agx_apple9_block_begin(&p, b_loop);
+      auto clobber = mk_a10(AGX_APPLE9_VIR_IADD, a9_dst_gpr(2, 1),
+                            {gpr(2, false), a9_imm(1)});
+      auto *clobber_ins = agx_apple9_vir_append_to_block(&p, b_loop, &clobber);
+      a9_src ext[10];
+      auto st = make_store(true, ext);
+      ASSERT_NE(agx_apple9_vir_append_to_block(&p, b_loop, &st), nullptr);
+      auto jmp = mk_a10(AGX_APPLE9_VIR_JMP_EXEC_ANY, a9_dst_none(), {});
+      jmp.u.cf.branch_target = b_loop;
+      ASSERT_NE(agx_apple9_vir_append_to_block(&p, b_loop, &jmp), nullptr);
+
+      agx_apple9_block_begin(&p, b_exit);
+      auto h = mk_a10(AGX_APPLE9_VIR_HALT, a9_dst_none(), {});
+      auto *halt_ins = agx_apple9_vir_append_to_block(&p, b_exit, &h);
+
+      const char *reason = nullptr;
+      ASSERT_TRUE(agx_apple9_schedule_physical(&p, &reason)) << (reason ?: "");
+      auto *wait = agx_apple9_instr_prev(clobber_ins);
+      ASSERT_NE(wait, nullptr);
+      EXPECT_EQ(wait->op, AGX_APPLE9_VIR_WAIT);
+      EXPECT_EQ(wait->immediate, BITFIELD_MASK(6));
+      auto *inv = agx_apple9_instr_prev(halt_ins);
+      EXPECT_TRUE(is_fence(inv, AGX_APPLE9_FENCE_TEX_INVALIDATE));
+      EXPECT_TRUE(is_fence(inv ? agx_apple9_instr_prev(inv) : nullptr,
+                           AGX_APPLE9_FENCE_IMAGE_WRITE));
+      agx_apple9_vir_finish(&p);
+   }
+}
