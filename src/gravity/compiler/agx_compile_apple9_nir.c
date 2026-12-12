@@ -918,6 +918,40 @@ apple9_fold_shared_base_offset(nir_builder *b, nir_intrinsic_instr *intr,
    return true;
 }
 
+static nir_shader_compiler_options
+apple9_memory_alu_options(const nir_shader_compiler_options *base)
+{
+   nir_shader_compiler_options options = *base;
+   options.lower_bitfield_extract8 = true;
+   options.lower_bitfield_extract16 = true;
+   options.lower_bitfield_extract = true;
+   options.has_bfe = false;
+   options.lower_extract_byte = true;
+   options.lower_extract_word = true;
+   options.has_pack_32_4x8 = false;
+   options.lower_bit_count = false;
+   options.lower_ufind_msb = false;
+   options.lower_ifind_msb = true;
+   options.lower_find_lsb = true;
+   options.lower_usub_sat = false;
+   options.lower_pack_unorm_2x16 = false;
+   options.lower_pack_unorm_4x8 = false;
+   options.lower_pack_snorm_2x16 = false;
+   options.lower_pack_snorm_4x8 = false;
+   options.lower_unpack_unorm_2x16 = false;
+   options.lower_unpack_unorm_4x8 = false;
+   options.lower_unpack_snorm_2x16 = false;
+   options.lower_unpack_snorm_4x8 = false;
+   options.lower_int64_options |= nir_lower_iadd64 | nir_lower_bcsel64;
+   return options;
+}
+
+static const nir_lower_mem_access_bit_sizes_options apple9_memory_options = {
+   .modes = nir_var_mem_ssbo | nir_var_mem_ubo | nir_var_mem_global |
+            nir_var_mem_constant | nir_var_mem_shared | nir_var_function_temp,
+   .callback = apple9_memory_format,
+};
+
 static void
 apple9_legalize_buffer_accesses(nir_shader *nir)
 {
@@ -929,41 +963,16 @@ apple9_legalize_buffer_accesses(nir_shader *nir)
    /* The shared zero/scratch-page ABI also applies to software geometry.
     * Resolve its pointer intrinsics before splitting 64-bit addresses. */
    agx_nir_lower_sink_address(nir);
-   const nir_lower_mem_access_bit_sizes_options memory_options = {
-      .modes = nir_var_mem_ssbo | nir_var_mem_ubo | nir_var_mem_global |
-               nir_var_mem_constant | nir_var_mem_shared | nir_var_function_temp,
-      .callback = apple9_memory_format,
-   };
    nir_opt_load_store_update_alignments(nir);
-   nir_lower_mem_access_bit_sizes(nir, &memory_options);
+   nir_lower_mem_access_bit_sizes(nir, &apple9_memory_options);
    nir_shader_intrinsics_pass(nir, apple9_lower_global_address_pair,
                              nir_metadata_control_flow, NULL);
    /* Memory legalization can create ALU operations after preprocessing.
     * Keep native unary bit operations and normalized conversions for
     * selection while expanding the remaining composite operations. */
    const nir_shader_compiler_options *saved_options = nir->options;
-   nir_shader_compiler_options memory_alu_options = *saved_options;
-   memory_alu_options.lower_bitfield_extract8 = true;
-   memory_alu_options.lower_bitfield_extract16 = true;
-   memory_alu_options.lower_bitfield_extract = true;
-   memory_alu_options.has_bfe = false;
-   memory_alu_options.lower_extract_byte = true;
-   memory_alu_options.lower_extract_word = true;
-   memory_alu_options.has_pack_32_4x8 = false;
-   memory_alu_options.lower_bit_count = false;
-   memory_alu_options.lower_ufind_msb = false;
-   memory_alu_options.lower_ifind_msb = true;
-   memory_alu_options.lower_find_lsb = true;
-   memory_alu_options.lower_usub_sat = false;
-   memory_alu_options.lower_pack_unorm_2x16 = false;
-   memory_alu_options.lower_pack_unorm_4x8 = false;
-   memory_alu_options.lower_pack_snorm_2x16 = false;
-   memory_alu_options.lower_pack_snorm_4x8 = false;
-   memory_alu_options.lower_unpack_unorm_2x16 = false;
-   memory_alu_options.lower_unpack_unorm_4x8 = false;
-   memory_alu_options.lower_unpack_snorm_2x16 = false;
-   memory_alu_options.lower_unpack_snorm_4x8 = false;
-   memory_alu_options.lower_int64_options |= nir_lower_iadd64 | nir_lower_bcsel64;
+   nir_shader_compiler_options memory_alu_options =
+      apple9_memory_alu_options(saved_options);
    nir->options = &memory_alu_options;
    nir_lower_int64(nir);
    nir_lower_64bit_phis(nir);
@@ -1014,40 +1023,15 @@ apple9_legalize_buffer_accesses(nir_shader *nir)
 void
 apple9_relegalize_shrunk_buffer_accesses(nir_shader *nir)
 {
-   const nir_lower_mem_access_bit_sizes_options memory_options = {
-      .modes = nir_var_mem_ssbo | nir_var_mem_ubo | nir_var_mem_global |
-               nir_var_mem_constant | nir_var_mem_shared | nir_var_function_temp,
-      .callback = apple9_memory_format,
-   };
    nir_opt_load_store_update_alignments(nir);
-   if (!nir_lower_mem_access_bit_sizes(nir, &memory_options))
+   if (!nir_lower_mem_access_bit_sizes(nir, &apple9_memory_options))
       return;
 
    nir_shader_intrinsics_pass(nir, apple9_lower_global_address_pair,
                               nir_metadata_control_flow, NULL);
    const nir_shader_compiler_options *saved_options = nir->options;
-   nir_shader_compiler_options memory_alu_options = *saved_options;
-   memory_alu_options.lower_bitfield_extract8 = true;
-   memory_alu_options.lower_bitfield_extract16 = true;
-   memory_alu_options.lower_bitfield_extract = true;
-   memory_alu_options.has_bfe = false;
-   memory_alu_options.lower_extract_byte = true;
-   memory_alu_options.lower_extract_word = true;
-   memory_alu_options.has_pack_32_4x8 = false;
-   memory_alu_options.lower_bit_count = false;
-   memory_alu_options.lower_ufind_msb = false;
-   memory_alu_options.lower_ifind_msb = true;
-   memory_alu_options.lower_find_lsb = true;
-   memory_alu_options.lower_usub_sat = false;
-   memory_alu_options.lower_pack_unorm_2x16 = false;
-   memory_alu_options.lower_pack_unorm_4x8 = false;
-   memory_alu_options.lower_pack_snorm_2x16 = false;
-   memory_alu_options.lower_pack_snorm_4x8 = false;
-   memory_alu_options.lower_unpack_unorm_2x16 = false;
-   memory_alu_options.lower_unpack_unorm_4x8 = false;
-   memory_alu_options.lower_unpack_snorm_2x16 = false;
-   memory_alu_options.lower_unpack_snorm_4x8 = false;
-   memory_alu_options.lower_int64_options |= nir_lower_iadd64 | nir_lower_bcsel64;
+   nir_shader_compiler_options memory_alu_options =
+      apple9_memory_alu_options(saved_options);
    nir->options = &memory_alu_options;
    nir_lower_int64(nir);
    nir_lower_64bit_phis(nir);
