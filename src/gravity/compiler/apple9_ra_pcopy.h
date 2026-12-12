@@ -142,6 +142,7 @@ struct apple9_ra_assignment {
 
 struct apple9_ra_validate_error {
    bool failed;
+   bool oom;
    unsigned block_index;
    unsigned instr_index;
    char message[256];

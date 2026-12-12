@@ -2447,6 +2447,7 @@ TEST_F(Apple9RaTest, Apple10Setup28GprReservedLowAndNoSpill)
       opts.skip_schedule = true;
       apple9_ra_assign_result res = {};
       EXPECT_FALSE(apple9_ra_allocate_native(&p, &opts, &res));
+      EXPECT_EQ(p.error, AGX_COMPILE_REGISTER_PRESSURE);
       EXPECT_NE(res.error, nullptr);
    }
 }

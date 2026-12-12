@@ -195,7 +195,7 @@ a9_prepare_tuples_and_clobbers(struct agx_apple9_vir_program *program,
    unsigned def_cap = MAX2(program->value_count, 64u);
    struct agx_apple9_vir_instr **defs = calloc(def_cap, sizeof(*defs));
    if (!defs) {
-      *error = "out of memory preparing VIR tuples";
+      *error = agx_apple9_oom(program, "out of memory preparing VIR tuples");
       return false;
    }
    agx_apple9_foreach_instr_global(program, _b, ins) {
@@ -252,7 +252,8 @@ a9_prepare_tuples_and_clobbers(struct agx_apple9_vir_program *program,
                   if (!apple9_ra_vir_grow_values(program, spill, 1, &copy_v) ||
                       !a9_emit_ssa_before(program, blk, ins, AGX_APPLE9_VIR_MOV,
                                           copy_v, 1, &s0, 1)) {
-                     *error = "out of memory emitting clobber VIR_MOV";
+                     *error = agx_apple9_oom(
+                        program, "out of memory emitting clobber VIR_MOV");
                      ok = false;
                      break;
                   }
@@ -298,7 +299,7 @@ a9_prepare_tuples_and_clobbers(struct agx_apple9_vir_program *program,
                       !a9_emit_ssa_before(program, blk, ins,
                                           AGX_APPLE9_VIR_COLLECT, base, width,
                                           csrcs, width)) {
-                     *error = "out of memory emitting VIR_COLLECT";
+                     *error = agx_apple9_oom(program, "out of memory emitting VIR_COLLECT");
                      ok = false;
                      break;
                   }
@@ -651,12 +652,26 @@ struct a9_ra_ctx {
    uint32_t *blk_use_head, *blk_use_tail, *blk_kill_head, *blk_kill_tail;
 };
 
+static const char *
+a9_register_pressure(struct agx_apple9_vir_program *program, const char *message)
+{
+   if (program->error != AGX_COMPILE_OOM)
+      program->error = AGX_COMPILE_REGISTER_PRESSURE;
+   return message;
+}
+
 static inline bool
 a9_ctx_fail(struct a9_ra_ctx *rctx, const char *msg, bool headroom)
 {
    rctx->needs_spill_headroom |= headroom;
    rctx->error = msg;
    return false;
+}
+
+static bool
+a9_ctx_oom(struct a9_ra_ctx *rctx, const char *msg)
+{
+   return a9_ctx_fail(rctx, agx_apple9_oom(rctx->program, msg), false);
 }
 
 static bool
@@ -683,7 +698,7 @@ a9_ra_ensure_val_cap(struct a9_ra_ctx *rctx, unsigned needed)
    if (vis) rctx->visited = vis;
    if (half) rctx->is_half = half;
    if (!half)
-      return a9_ctx_fail(rctx, "out of memory growing RA value tables", false);
+      return a9_ctx_oom(rctx, "out of memory growing RA value tables");
 
    memset(phys + old_cap, AGX_APPLE9_PHYS_INVALID, new_cap - old_cap);
    for (unsigned v = old_cap; v < new_cap; ++v) {
@@ -702,7 +717,7 @@ static bool
 a9_ra_grow_values(struct a9_ra_ctx *rctx, unsigned extra, uint32_t *base_out)
 {
    if (!apple9_ra_vir_grow_values(rctx->program, rctx->spill, extra, base_out))
-      return a9_ctx_fail(rctx, "out of memory growing VIR values", false);
+      return a9_ctx_oom(rctx, "out of memory growing VIR values");
    return a9_ra_ensure_val_cap(rctx, rctx->program->value_count);
 }
 
@@ -728,7 +743,8 @@ a9_set_cur_ssa(struct a9_ra_ctx *rctx, uint32_t orig_v, uint32_t new_v)
    if (rctx->cur_ssa[orig_v] == orig_v && new_v != orig_v) {
       uint32_t *slot = util_dynarray_grow(&rctx->active_splits, uint32_t, 1);
       if (unlikely(!slot)) {
-         rctx->error = "out of memory tracking active SSA splits";
+         rctx->error = agx_apple9_oom(
+            rctx->program, "out of memory tracking active SSA splits");
          return false;
       }
       *slot = orig_v;
@@ -1202,7 +1218,8 @@ a9_evict_hreg(struct a9_ra_ctx *rctx, unsigned h_victim,
    }
 
    if (h_free == UINT_MAX)
-      return a9_ctx_fail(rctx, "no free GPR available for live-range eviction", true);
+      return a9_ctx_fail(rctx, a9_register_pressure(
+         rctx->program, "no free GPR available for live-range eviction"), true);
 
    uint32_t u_new = 0;
    if (!a9_ra_grow_values(rctx, 1, &u_new))
@@ -1211,7 +1228,7 @@ a9_evict_hreg(struct a9_ra_ctx *rctx, unsigned h_victim,
       BITSET_SET(rctx->is_half, u_new);
    if (!a9_emit_ssa_before(rctx->program, rctx->cur_block, before,
                            AGX_APPLE9_VIR_MOV, u_new, 1, &u, 1))
-      return a9_ctx_fail(rctx, "out of memory emitting eviction VIR_MOV", false);
+      return a9_ctx_oom(rctx, "out of memory emitting eviction VIR_MOV");
 
    uint32_t orig_v = rctx->orig_ssa[u];
    rctx->orig_ssa[u_new] = orig_v;
@@ -1475,7 +1492,8 @@ a9_assign_constrained_sources(struct a9_ra_ctx *rctx,
 
       unsigned first = ALIGN_POT(rctx->reserved, align);
       if (w > op_bound || first > op_bound - w)
-         return a9_ctx_fail(rctx, "constrained source has no legal GPR window", false);
+         return a9_ctx_fail(rctx, a9_register_pressure(
+            rctx->program, "constrained source has no legal GPR window"), false);
       unsigned hfirst = first * 2u, hlast = (op_bound - w) * 2u, moves = 0;
       uint64_t saved_pin[4] = {
          rctx->pinned[0], rctx->pinned[1], rctx->pinned[2], rctx->pinned[3],
@@ -1508,7 +1526,7 @@ a9_assign_constrained_sources(struct a9_ra_ctx *rctx,
       struct agx_apple9_vir_instr *reloc = a9_emit_ssa_before(
          rctx->program, rctx->cur_block, ins, copy_op, tbase, w, csrcs, w);
       if (!reloc)
-         return a9_ctx_fail(rctx, "out of memory emitting source relocation copy", false);
+         return a9_ctx_oom(rctx, "out of memory emitting source relocation copy");
 
       for (unsigned k = 0; k < w && s + k < AGX_APPLE9_MAX_VIR_SRCS; ++k) {
          unsigned dst_s = s + k;
@@ -1611,7 +1629,8 @@ a9_assign_dest(struct a9_ra_ctx *rctx, struct agx_apple9_vir_instr *ins)
       hinted_constraint = false;
    }
    if (w == 0 || w > op_bound || first > op_bound - w) {
-      rctx->error = "destination operand has no aligned allocatable GPR window";
+      rctx->error = a9_register_pressure(
+         rctx->program, "destination operand has no aligned allocatable GPR window");
       return false;
    }
    unsigned halign = (dst_hw == 1u) ? 1u : (align * 2u);
@@ -1780,7 +1799,8 @@ a9_assign_dest(struct a9_ra_ctx *rctx, struct agx_apple9_vir_instr *ins)
 
    if (chosen == UINT_MAX) {
       rctx->needs_spill_headroom = true;
-      rctx->error = "could not find legal GPR window for instruction dest";
+      rctx->error = a9_register_pressure(
+         rctx->program, "could not find legal GPR window for instruction dest");
       return false;
    }
    if (moves > 0) {
@@ -1813,7 +1833,8 @@ a9_emit_synth_phi(struct a9_ra_ctx *rctx, struct agx_apple9_block *block,
        !apple9_ra_spill_state_ensure(rctx->spill, rctx->program->value_count) ||
        !a9_ra_ensure_val_cap(rctx, rctx->program->value_count)) {
       if (!rctx->error)
-         rctx->error = "out of memory emitting synthetic split VIR_PHI";
+         rctx->error = agx_apple9_oom(
+            rctx->program, "out of memory emitting synthetic split VIR_PHI");
       return NULL;
    }
    uint32_t phi_v = phi->dst.value;
@@ -1833,7 +1854,8 @@ a9_emit_synth_phi(struct a9_ra_ctx *rctx, struct agx_apple9_block *block,
       phi_h = a9_choose_window(rctx, phi_v, hw, hw, rctx->reserved * 2u,
                                rctx->bound * 2u - hw, UINT_MAX, &pmoves);
       if (phi_h == UINT_MAX || pmoves > 0) {
-         rctx->error = "no free GPR for synthetic join phi";
+         rctx->error = a9_register_pressure(
+            rctx->program, "no free GPR for synthetic join phi");
          return NULL;
       }
    }
@@ -1843,7 +1865,8 @@ a9_emit_synth_phi(struct a9_ra_ctx *rctx, struct agx_apple9_block *block,
    struct a9_synth_phi *sp = util_dynarray_grow(
       &rctx->block_synth_phis[block->cfg_index], struct a9_synth_phi, 1);
    if (unlikely(!sp)) {
-      rctx->error = "out of memory recording synthetic split phi";
+      rctx->error = agx_apple9_oom(
+         rctx->program, "out of memory recording synthetic split phi");
       return NULL;
    }
    *sp = (struct a9_synth_phi){orig_v, phi};
@@ -1900,7 +1923,8 @@ a9_splice_loop_header_phi(struct a9_ra_ctx *rctx,
    BITSET_WORD *reach = BITSET_RZALLOC(rctx->memctx, MAX2(nb, 1u));
    unsigned *stack = ralloc_array(rctx->memctx, unsigned, MAX2(nb, 1u));
    if (!reach || !stack) {
-      rctx->error = "out of memory computing loop-header dominance";
+      rctx->error = agx_apple9_oom(
+         rctx->program, "out of memory computing loop-header dominance");
       return false;
    }
    if (h_idx != 0 && nb > 0) {
@@ -1967,7 +1991,8 @@ a9_splice_loop_header_phi(struct a9_ra_ctx *rctx,
             struct a9_split_entry *se = util_dynarray_grow(
                &rctx->block_splits_out[b], struct a9_split_entry, 1);
             if (unlikely(!se)) {
-               rctx->error = "out of memory recording loop exit split";
+               rctx->error = agx_apple9_oom(
+                  rctx->program, "out of memory recording loop exit split");
                return false;
             }
             *se = (struct a9_split_entry){orig_v, phi_v};
@@ -1988,7 +2013,8 @@ a9_splice_loop_header_phi(struct a9_ra_ctx *rctx,
                struct agx_apple9_block **slot =
                   util_dynarray_grow(&outer_splices, struct agx_apple9_block *, 1);
                if (unlikely(!slot)) {
-                  rctx->error = "out of memory queuing outer loop header splice";
+                  rctx->error = agx_apple9_oom(
+                     rctx->program, "out of memory queuing outer loop header splice");
                   return false;
                }
                *slot = succ;
@@ -2103,7 +2129,7 @@ a9_blk_list_add(struct a9_ra_ctx *rctx, struct a9_blk_collect_index *cidx,
    struct a9_blk_use_node *node =
       util_dynarray_grow(&cidx->nodes, struct a9_blk_use_node, 1);
    if (unlikely(!node))
-      return a9_ctx_fail(rctx, "out of memory growing VIR_COLLECT index", false);
+      return a9_ctx_oom(rctx, "out of memory growing VIR_COLLECT index");
    *node = (struct a9_blk_use_node){ins, pos, UINT32_MAX};
    if (tail != UINT32_MAX) {
       a9_blk_nodes(cidx)[tail].next = id;
@@ -2112,7 +2138,7 @@ a9_blk_list_add(struct a9_ra_ctx *rctx, struct a9_blk_collect_index *cidx,
           rctx->blk_kill_head[orig_v] == UINT32_MAX) {
          uint32_t *tv = util_dynarray_grow(&cidx->touched, uint32_t, 1);
          if (unlikely(!tv))
-            return a9_ctx_fail(rctx, "out of memory growing VIR_COLLECT touched list", false);
+            return a9_ctx_oom(rctx, "out of memory growing VIR_COLLECT touched list");
          *tv = orig_v;
       }
       head[orig_v] = id;
@@ -2156,7 +2182,7 @@ a9_blk_collect_index_build(struct a9_ra_ctx *rctx,
       uint32_t *kh = ut ? ralloc_array(rctx->memctx, uint32_t, ov) : NULL;
       uint32_t *kt = kh ? ralloc_array(rctx->memctx, uint32_t, ov) : NULL;
       if (!kt)
-         return a9_ctx_fail(rctx, "out of memory allocating VIR_COLLECT index", false);
+         return a9_ctx_oom(rctx, "out of memory allocating VIR_COLLECT index");
       memset(uh, 0xff, ov * sizeof(uint32_t));
       memset(ut, 0xff, ov * sizeof(uint32_t));
       memset(kh, 0xff, ov * sizeof(uint32_t));
@@ -2167,7 +2193,7 @@ a9_blk_collect_index_build(struct a9_ra_ctx *rctx,
 
    cidx->ctx = ralloc_context(rctx->memctx);
    if (!cidx->ctx)
-      return a9_ctx_fail(rctx, "out of memory building block collect index", false);
+      return a9_ctx_oom(rctx, "out of memory building block collect index");
    util_dynarray_init(&cidx->nodes, cidx->ctx);
    util_dynarray_init(&cidx->splits, cidx->ctx);
    util_dynarray_init(&cidx->touched, cidx->ctx);
@@ -2183,7 +2209,7 @@ a9_blk_collect_index_build(struct a9_ra_ctx *rctx,
             util_dynarray_grow(&cidx->splits, struct a9_blk_split_rec, 1);
          if (unlikely(!sr)) {
             a9_blk_collect_index_finish(rctx, cidx);
-            return a9_ctx_fail(rctx, "out of memory recording block VIR_SPLIT", false);
+            return a9_ctx_oom(rctx, "out of memory recording block VIR_SPLIT");
          }
          *sr = (struct a9_blk_split_rec){pos, agx_apple9_vir_src(ins, 0), ins->dst.comps};
       }
@@ -2274,7 +2300,8 @@ a9_block_init_live_in(struct a9_ra_ctx *rctx, struct agx_apple9_block *block)
                struct pending_synth_phi *pp = util_dynarray_grow(
                   &pending_phis, struct pending_synth_phi, 1);
                if (unlikely(!pp)) {
-                  rctx->error = "out of memory queuing synthetic join phi";
+                  rctx->error = agx_apple9_oom(
+                     rctx->program, "out of memory queuing synthetic join phi");
                   return false;
                }
                *pp = (struct pending_synth_phi){v, first_v};
@@ -2345,7 +2372,8 @@ a9_block_assign_phis(struct a9_ra_ctx *rctx, struct agx_apple9_block *block)
                                             UINT_MAX, &moves);
          if (chosen == UINT_MAX || moves > 0) {
             rctx->needs_spill_headroom = true;
-            rctx->error = "no free GPR available for VIR_PHI destination";
+            rctx->error = a9_register_pressure(
+               rctx->program, "no free GPR available for VIR_PHI destination");
             return false;
          }
          a9_occupy_hreg(rctx, dv, chosen);
@@ -2353,7 +2381,8 @@ a9_block_assign_phis(struct a9_ra_ctx *rctx, struct agx_apple9_block *block)
          if (!u_sparse_bitset_test(&rctx->liveness->live_in[bi], dv)) {
             uint32_t *dp = util_dynarray_grow(&dead_phis, uint32_t, 1);
             if (unlikely(!dp)) {
-               rctx->error = "out of memory recording dead VIR_PHI";
+               rctx->error = agx_apple9_oom(
+                  rctx->program, "out of memory recording dead VIR_PHI");
                return false;
             }
             *dp = dv;
@@ -2382,7 +2411,8 @@ a9_assign_split(struct a9_ra_ctx *rctx, struct agx_apple9_vir_instr *ins)
    const bool retain0 = ins->nr_srcs > 0 && a9_src_at(ins, 0).retain;
    if (any_evicted) {
       if (!agx_apple9_vir_alloc_srcs(ins, comps)) {
-         rctx->error = "out of memory expanding VIR_SPLIT sources";
+         rctx->error = agx_apple9_oom(
+            rctx->program, "out of memory expanding VIR_SPLIT sources");
          return false;
       }
       for (unsigned c = 0; c < comps; ++c)
@@ -2428,7 +2458,8 @@ a9_assign_split(struct a9_ra_ctx *rctx, struct agx_apple9_vir_instr *ins)
          rctx->bound * 2u - 2u, UINT_MAX, &moves);
       if (chosen == UINT_MAX) {
          rctx->needs_spill_headroom = true;
-         rctx->error = "no free GPR for live VIR_SPLIT lane";
+         rctx->error = a9_register_pressure(
+            rctx->program, "no free GPR for live VIR_SPLIT lane");
          ok = false;
          break;
       }
@@ -2669,7 +2700,8 @@ a9_block_finish_splits(struct a9_ra_ctx *rctx, struct agx_apple9_block *block)
          struct a9_split_entry *se = util_dynarray_grow(
             &rctx->block_splits_out[bi], struct a9_split_entry, 1);
          if (unlikely(!se)) {
-            rctx->error = "out of memory recording live-out split";
+            rctx->error = agx_apple9_oom(
+               rctx->program, "out of memory recording live-out split");
             return false;
          }
          *se = (struct a9_split_entry){orig_v, cur_v};
@@ -3063,7 +3095,7 @@ a9_build_phi_webs_and_hints(struct a9_ra_ctx *rctx, const BITSET_WORD *constants
    if (!rctx->phi_web || !rctx->web_members || !rctx->phi_prefs ||
        !rctx->dead_groups || !rctx->phi_weights || !depth || !phi_interf) {
       ralloc_free(graph_ctx);
-      *error = "out of memory building phi web";
+      *error = agx_apple9_oom(rctx->program, "out of memory building phi web");
       return false;
    }
 
@@ -3268,7 +3300,7 @@ a9_build_phi_webs_and_hints(struct a9_ra_ctx *rctx, const BITSET_WORD *constants
 
 oom:
    ralloc_free(graph_ctx);
-   *error = "out of memory allocating phi preferences";
+   *error = agx_apple9_oom(rctx->program, "out of memory allocating phi preferences");
    return false;
 }
 
@@ -3292,15 +3324,19 @@ a9_prepare_scheduled(struct agx_apple9_vir_program *program,
    if (!program->blocks || program->instruction_count == 0)
       return true;
    if (program->num_cfg_blocks == 0 && !agx_apple9_vir_build_logical_cfg(program))
-      return a9_res_fail(res, "out of memory building logical CFG");
+      return a9_res_fail(res, agx_apple9_oom(program, "out of memory building logical CFG"));
    if (!a9_strip_and_eliminate_copies(program))
-      return a9_res_fail(res, "out of memory eliminating identity copies");
+      return a9_res_fail(res, agx_apple9_oom(
+         program, "out of memory eliminating identity copies"));
    if (!a9_prepare_tuples_and_clobbers(program, NULL, true, &res->error))
       return false;
    if (!apple9_ra_dce(program))
-      return a9_res_fail(res, "out of memory in pre-RA DCE");
-   if (opts->validate && !apple9_ra_validate_ssa(program, &res->validate_err))
+      return a9_res_fail(res, agx_apple9_oom(program, "out of memory in pre-RA DCE"));
+   if (opts->validate && !apple9_ra_validate_ssa(program, &res->validate_err)) {
+      if (res->validate_err.oom)
+         program->error = AGX_COMPILE_OOM;
       return a9_res_fail(res, res->validate_err.message);
+   }
    if (!opts->skip_schedule) {
       unsigned arch_gprs = agx_arch_gpr_count(program->arch);
       struct apple9_ra_sched_options sched_opts = {
@@ -3309,9 +3345,10 @@ a9_prepare_scheduled(struct agx_apple9_vir_program *program,
          .liveness_out = liveness_out,
       };
       if (!apple9_ra_pressure_schedule_opts(program, &sched_opts))
-         return a9_res_fail(res, "out of memory in pressure/latency scheduler");
+         return a9_res_fail(res, agx_apple9_oom(
+            program, "out of memory in pressure/latency scheduler"));
    } else if (liveness_out && !apple9_ra_liveness(program, liveness_out)) {
-      return a9_res_fail(res, "out of memory in liveness analysis");
+      return a9_res_fail(res, agx_apple9_oom(program, "out of memory in liveness analysis"));
    }
 
    bool has_ssa_pubs = false;
@@ -3329,7 +3366,8 @@ a9_prepare_scheduled(struct agx_apple9_vir_program *program,
           (program->instruction_count != prev_ic || program->value_count != prev_vc)) {
          apple9_ra_liveness_finish(liveness_out);
          if (!apple9_ra_liveness(program, liveness_out))
-            return a9_res_fail(res, "out of memory refreshing liveness after publication allocation");
+            return a9_res_fail(res, agx_apple9_oom(
+               program, "out of memory refreshing liveness after publication allocation"));
       }
    }
    return true;
@@ -3485,7 +3523,8 @@ a9_run_spiller(struct agx_apple9_vir_program *program,
       MAX2(opts->reserved_gprs, APPLE9_RA_SPILL_RESERVED_GPRS);
    if (opts->no_spill) {
       if (opts->force_spill)
-         return a9_res_fail(res, "spilling disabled (no_spill)");
+         return a9_res_fail(res, a9_register_pressure(
+            program, "spilling disabled (no_spill)"));
       spill_res = reserved;
    }
    if (opts->force_spill) {
@@ -3520,12 +3559,14 @@ a9_run_spiller(struct agx_apple9_vir_program *program,
    if (!apple9_ra_spill(program, spill_state, &sopts)) {
       if (!spill_state->oom && !opts->no_spill && spill_target < max_gprs)
          res->needs_spill_headroom = true;
-      return a9_res_fail(res, spill_state->oom ? "out of memory in Braun-Hack spiller"
-                            : opts->no_spill   ? "spilling disabled (no_spill)"
-                                               : "Braun-Hack spiller failed");
+      if (spill_state->oom)
+         return a9_res_fail(res, agx_apple9_oom(
+            program, "out of memory in Braun-Hack spiller"));
+      return a9_res_fail(res, a9_register_pressure(
+         program, opts->no_spill ? "spilling disabled (no_spill)" : "Braun-Hack spiller failed"));
    }
    if (opts->no_spill && spill_state->has_spills)
-      return a9_res_fail(res, "spilling disabled (no_spill)");
+      return a9_res_fail(res, a9_register_pressure(program, "spilling disabled (no_spill)"));
    res->has_spills = spill_state->has_spills;
    if (spill_state->has_spills)
       reserved = spill_res;
@@ -3535,23 +3576,26 @@ a9_run_spiller(struct agx_apple9_vir_program *program,
 
    apple9_ra_liveness_finish(liveness);
    if (!apple9_ra_liveness(program, liveness))
-      return a9_res_fail(res, "out of memory in post-spill liveness");
+      return a9_res_fail(res, agx_apple9_oom(
+         program, "out of memory in post-spill liveness"));
    *cur_liveness_io = liveness;
    if (apple9_ra_calc_gpr_demand(program, liveness, spill_state, reserved, NULL) > max_gprs) {
       res->needs_spill_headroom = !opts->no_spill;
-      return a9_res_fail(res, opts->no_spill
-                                 ? "spilling disabled (no_spill)"
-                                 : "post-spill tuple canonicalization exceeded GPR budget");
+      return a9_res_fail(res, a9_register_pressure(
+         program, opts->no_spill ? "spilling disabled (no_spill)"
+                                 : "post-spill tuple canonicalization exceeded GPR budget"));
    }
 
    if (spill_state->has_spills) {
       uint32_t *slots = ralloc_array(memctx, uint32_t, MAX2(program->value_count, 1u));
       if (!slots)
-         return a9_res_fail(res, "out of memory allocating spill slot map");
+         return a9_res_fail(res, agx_apple9_oom(
+            program, "out of memory allocating spill slot map"));
       bool color_oom = false;
       unsigned fw = 0;
       if (!apple9_ra_spill_coalesce_color_ex(program, spill_state, slots, &fw, &color_oom))
-         return a9_res_fail(res, color_oom ? "out of memory coloring spill slots"
+         return a9_res_fail(res, color_oom ? agx_apple9_oom(
+            program, "out of memory coloring spill slots")
                                            : "spill slot coloring exceeded 32 KiB scratch frame");
       if (apple9_ra_spill_scratch_bytes(program, fw) > AGX_APPLE9_MAX_SCRATCH_BYTES)
          return a9_res_fail(res, "Apple9 scratch frame exceeds 32 KiB limit");
@@ -3600,7 +3644,7 @@ a9_allocate_prepared(struct agx_apple9_vir_program *program,
    unsigned max_gprs = opts.max_gprs ? MIN2(opts.max_gprs, arch_gprs) : arch_gprs;
    unsigned reserved = opts.reserved_low_gprs + opts.reserved_gprs;
    if (reserved >= max_gprs) {
-      res->error = "reserved GPRs exceed available GPR budget";
+      res->error = a9_register_pressure(program, "reserved GPRs exceed available GPR budget");
       return false;
    }
 
@@ -3612,7 +3656,7 @@ a9_allocate_prepared(struct agx_apple9_vir_program *program,
 
    void *memctx = ralloc_context(NULL);
    if (!memctx) {
-      res->error = "out of memory allocating RA context";
+      res->error = agx_apple9_oom(program, "out of memory allocating RA context");
       return false;
    }
 
@@ -3624,13 +3668,13 @@ a9_allocate_prepared(struct agx_apple9_vir_program *program,
 
    if (!cur_liveness) {
       if (!apple9_ra_liveness(program, &liveness)) {
-         res->error = "out of memory in liveness analysis";
+         res->error = agx_apple9_oom(program, "out of memory in liveness analysis");
          goto cleanup;
       }
       cur_liveness = &liveness;
    }
    if (!apple9_ra_spill_state_ensure(&spill_state, program->value_count)) {
-      res->error = "out of memory initializing RA spill state";
+      res->error = agx_apple9_oom(program, "out of memory initializing RA spill state");
       goto cleanup;
    }
    if (!a9_run_spiller(program, &opts, &max_gprs, &reserved, &spill_state,
@@ -3667,7 +3711,8 @@ a9_allocate_prepared(struct agx_apple9_vir_program *program,
        !rctx.precolor_hint || !rctx.pack_partner || !rctx.pack_side ||
        !constants || !rpo ||
        !a9_ra_ensure_val_cap(&rctx, valloc)) {
-      res->error = rctx.error ? rctx.error : "out of memory in RA setup";
+      res->error = rctx.error ? rctx.error : agx_apple9_oom(
+         program, "out of memory in RA setup");
       goto cleanup;
    }
 
@@ -3688,20 +3733,21 @@ a9_allocate_prepared(struct agx_apple9_vir_program *program,
 
    unsigned nr_web_members = 0;
    if (!a9_build_collect_hints(&rctx, constants, &nr_web_members)) {
-      res->error = "out of memory allocating collect use counts";
+      res->error = agx_apple9_oom(program, "out of memory allocating collect use counts");
       goto cleanup;
    }
    if (!a9_build_phi_webs_and_hints(&rctx, constants, nr_web_members, &res->error))
       goto cleanup;
    if (!a9_compute_rpo(rctx.cfg_blocks, num_blocks, rpo)) {
-      res->error = "out of memory computing RPO";
+      res->error = agx_apple9_oom(program, "out of memory computing RPO");
       goto cleanup;
    }
 
    for (unsigned i = 0; i < num_blocks; ++i) {
       if (!a9_assign_block(&rctx, rctx.cfg_blocks[rpo[i]])) {
          res->needs_spill_headroom |= rctx.needs_spill_headroom;
-         res->error = rctx.error ? rctx.error : "register assignment failed";
+         res->error = rctx.error ? rctx.error : a9_register_pressure(
+            program, "register assignment failed");
          goto cleanup;
       }
    }
@@ -3709,7 +3755,8 @@ a9_allocate_prepared(struct agx_apple9_vir_program *program,
    if (rctx.any_split) {
       apple9_ra_liveness_finish(&liveness);
       if (!apple9_ra_liveness(program, &liveness)) {
-         res->error = "out of memory in post-assignment liveness refresh";
+         res->error = agx_apple9_oom(
+            program, "out of memory in post-assignment liveness refresh");
          goto cleanup;
       }
       cur_liveness = &liveness;
@@ -3724,7 +3771,7 @@ a9_allocate_prepared(struct agx_apple9_vir_program *program,
       struct agx_apple9_block *blk = rctx.cfg_blocks[bi];
       BITSET_WORD *new_out = calloc(live_words, sizeof(BITSET_WORD));
       if (!new_out) {
-         res->error = "out of memory populating block liveness";
+         res->error = agx_apple9_oom(program, "out of memory populating block liveness");
          goto cleanup;
       }
       free(blk->live_in);
@@ -3740,7 +3787,7 @@ a9_allocate_prepared(struct agx_apple9_vir_program *program,
    if (spill_state.has_spills) {
       mem_slot_u16 = rzalloc_array(memctx, uint16_t, MAX2(program->value_count, 1u));
       if (!mem_slot_u16) {
-         res->error = "out of memory allocating u16 spill slot map";
+         res->error = agx_apple9_oom(program, "out of memory allocating u16 spill slot map");
          goto cleanup;
       }
       for (unsigned v = 0; v < program->value_count; ++v) {
@@ -3783,6 +3830,8 @@ a9_allocate_prepared(struct agx_apple9_vir_program *program,
 
    if (opts.validate &&
        !apple9_ra_validate_post_ra(program, &assign, &res->validate_err)) {
+      if (res->validate_err.oom)
+         program->error = AGX_COMPILE_OOM;
       res->error = res->validate_err.message;
       goto cleanup;
    }
@@ -3934,6 +3983,7 @@ agx_apple9_allocate_shared(struct agx_apple9_vir_program *program,
        effective_demand + program->reserved_low_gprs + 8u + align8_slack >
           arch_gprs);
    if (has_backup && !agx_apple9_vir_clone(&backup, program)) {
+      program->error = AGX_COMPILE_OOM;
       if (reason) *reason = "out of memory cloning Apple9 VIR for native RA";
       apple9_ra_liveness_finish(&prepared_liveness);
       return false;
@@ -3949,7 +3999,7 @@ agx_apple9_allocate_shared(struct agx_apple9_vir_program *program,
          agx_apple9_vir_finish(program);
          agx_apple9_vir_init(program);
          if (!agx_apple9_vir_clone(program, &backup)) {
-            err = "out of memory cloning Apple9 VIR for native RA";
+            err = agx_apple9_oom(program, "out of memory cloning Apple9 VIR for native RA");
             break;
          }
       }
@@ -3979,6 +4029,8 @@ agx_apple9_allocate_shared(struct agx_apple9_vir_program *program,
 
    agx_apple9_vir_finish(&backup);
    apple9_ra_liveness_finish(&prepared_liveness);
+   if (!ok && program->error == AGX_COMPILE_OK && res.needs_spill_headroom)
+      program->error = AGX_COMPILE_REGISTER_PRESSURE;
    if (!ok && reason)
       *reason = err ? err : "native Apple9 register allocation failed";
    return ok;

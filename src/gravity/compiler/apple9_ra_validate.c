@@ -30,6 +30,14 @@ fail_err(struct apple9_ra_validate_error *err, unsigned block_index,
    return false;
 }
 
+static bool
+fail_oom(struct apple9_ra_validate_error *err, unsigned block, const char *msg)
+{
+   if (err && !err->failed)
+      err->oom = true;
+   return fail_err(err, block, UINT_MAX, "%s", msg);
+}
+
 static void
 clear_err(struct apple9_ra_validate_error *err)
 {
@@ -141,13 +149,13 @@ validate_logical_cfg(const struct agx_apple9_vir_program *program,
                       program->num_cfg_blocks, active);
 
    if (active > (SIZE_MAX / 2) / sizeof(struct agx_apple9_block *))
-      return fail_err(err, UINT_MAX, UINT_MAX, "OOM allocating CFG tables");
+      return fail_oom(err, UINT_MAX, "OOM allocating CFG tables");
    struct agx_apple9_block **blocks =
       rzalloc_array(mem_ctx, struct agx_apple9_block *, active);
    bool *visited = rzalloc_array(mem_ctx, bool, active);
    unsigned *stack = ralloc_array(mem_ctx, unsigned, active);
    if (!blocks || !visited || !stack)
-      return fail_err(err, UINT_MAX, UINT_MAX, "OOM allocating CFG tables");
+      return fail_oom(err, UINT_MAX, "OOM allocating CFG tables");
    for (struct agx_apple9_block *b = program->blocks; b; b = b->next) {
       if (b->cfg_active)
          blocks[b->cfg_index] = b;
@@ -347,7 +355,7 @@ validate_ssa_inner(void *mem_ctx, const struct agx_apple9_vir_program *program,
    unsigned vcount = MAX2(program->value_count, 1u);
    if (vcount > (SIZE_MAX / 2) / sizeof(struct agx_apple9_vir_instr *) ||
        num_blocks > (SIZE_MAX / 2) / sizeof(unsigned))
-      return fail_err(err, UINT_MAX, UINT_MAX, "OOM in SSA validator");
+      return fail_oom(err, UINT_MAX, "OOM in SSA validator");
    unsigned *def_block = ralloc_array(mem_ctx, unsigned, vcount);
    int *def_pos = ralloc_array(mem_ctx, int, vcount);
    const struct agx_apple9_vir_instr **def_instr =
@@ -355,7 +363,7 @@ validate_ssa_inner(void *mem_ctx, const struct agx_apple9_vir_program *program,
    uint8_t *def_state = rzalloc_array(mem_ctx, uint8_t, vcount);
    unsigned *idom = ralloc_array(mem_ctx, unsigned, num_blocks);
    if (!def_block || !def_pos || !def_instr || !def_state || !idom)
-      return fail_err(err, UINT_MAX, UINT_MAX, "OOM in SSA validator");
+      return fail_oom(err, UINT_MAX, "OOM in SSA validator");
 
    /* Pass 1: block form, PHI/COLLECT/SPLIT contracts, and single-def SSA. */
    for (unsigned bi = 0; bi < num_blocks; ++bi) {
@@ -420,7 +428,7 @@ validate_ssa_inner(void *mem_ctx, const struct agx_apple9_vir_program *program,
    }
 
    if (!compute_dominators(mem_ctx, blocks, num_blocks, idom))
-      return fail_err(err, UINT_MAX, UINT_MAX, "OOM computing dominators");
+      return fail_oom(err, UINT_MAX, "OOM computing dominators");
 
    /* Pass 2: source bounds, strict dominance of defs over uses, SPLIT arity. */
    for (unsigned bi = 0; bi < num_blocks; ++bi) {
@@ -471,7 +479,7 @@ apple9_ra_validate_ssa(const struct agx_apple9_vir_program *program,
    clear_err(err);
    void *mem_ctx = ralloc_context(NULL);
    if (!mem_ctx)
-      return fail_err(err, UINT_MAX, UINT_MAX, "OOM in SSA validator");
+      return fail_oom(err, UINT_MAX, "OOM in SSA validator");
    bool ok = validate_ssa_inner(mem_ctx, program, err);
    ralloc_free(mem_ctx);
    return ok;
@@ -902,8 +910,7 @@ step_block_regfile(const struct validate_ctx *vctx, struct agx_apple9_block *b,
             free(src_live_after);
          if (src_sib_live_after && src_sib_live_after != stack_sib_live)
             free(src_sib_live_after);
-         return fail_err(vctx->err, b->index, UINT_MAX,
-                         "OOM allocating live_after mask");
+         return fail_oom(vctx->err, b->index, "OOM allocating live_after mask");
       }
 
       memset(live_scratch, 0, live_words * sizeof(BITSET_WORD));
@@ -1217,14 +1224,14 @@ validate_post_ra_inner(void *mem_ctx,
    }
 
    if (program->value_count > UINT32_MAX - BITSET_WORDBITS)
-      return fail_err(err, UINT_MAX, UINT_MAX, "OOM in post-RA validator");
+      return fail_oom(err, UINT_MAX, "OOM in post-RA validator");
    unsigned vcount = MAX2(program->value_count, 1u);
    unsigned live_words = BITSET_WORDS(vcount);
    unsigned total_slots = AGX_MAX_HALF_REGISTER_COUNT + mem_slots;
    if (live_words > (SIZE_MAX / 2) / sizeof(BITSET_WORD) ||
        num_blocks > (SIZE_MAX / 2) / sizeof(BITSET_WORD) / live_words ||
        num_blocks > (SIZE_MAX / 2) / sizeof(struct reg_slot) / total_slots)
-      return fail_err(err, UINT_MAX, UINT_MAX, "OOM in post-RA validator");
+      return fail_oom(err, UINT_MAX, "OOM in post-RA validator");
    const size_t live_table_bytes = (size_t)num_blocks * live_words * sizeof(BITSET_WORD);
    const size_t file_table_bytes = (size_t)num_blocks * total_slots * sizeof(struct reg_slot);
 
@@ -1238,7 +1245,7 @@ validate_post_ra_inner(void *mem_ctx,
    bool *visited = rzalloc_array(mem_ctx, bool, num_blocks);
    if (!pub_ssa || !live_in || !live_out || !live_scratch || !entry_files ||
        !exit_files || !cur || !visited)
-      return fail_err(err, UINT_MAX, UINT_MAX, "OOM in post-RA validator");
+      return fail_oom(err, UINT_MAX, "OOM in post-RA validator");
 
    agx_apple9_collect_pub_ssa(program, pub_ssa);
    const struct apple9_ra_liveness_config lcfg = {
@@ -1250,7 +1257,7 @@ validate_post_ra_inner(void *mem_ctx,
       .flat_live_words = live_words,
    };
    if (!apple9_ra_liveness_run((struct agx_apple9_vir_program *)program, &lcfg))
-      return fail_err(err, UINT_MAX, UINT_MAX, "OOM computing liveness");
+      return fail_oom(err, UINT_MAX, "OOM computing liveness");
 
    const unsigned arch_gprs = agx_arch_gpr_count(program->arch);
    const unsigned max_gprs =
@@ -1413,7 +1420,7 @@ apple9_ra_validate_post_ra(const struct agx_apple9_vir_program *program,
    clear_err(err);
    void *mem_ctx = ralloc_context(NULL);
    if (!mem_ctx)
-      return fail_err(err, UINT_MAX, UINT_MAX, "OOM in post-RA validator");
+      return fail_oom(err, UINT_MAX, "OOM in post-RA validator");
    bool ok = validate_post_ra_inner(mem_ctx, program, assign, err);
    ralloc_free(mem_ctx);
    return ok;
