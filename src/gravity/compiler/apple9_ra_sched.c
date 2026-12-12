@@ -347,12 +347,6 @@ apple9_ra_source_group_arch(enum agx_arch arch,
 }
 
 struct apple9_ra_operand_group
-apple9_ra_source_group(const struct agx_apple9_vir_instr *ins, unsigned source)
-{
-   return apple9_ra_source_group_arch(AGX_ARCH_APPLE9, ins, source);
-}
-
-struct apple9_ra_operand_group
 apple9_ra_dest_group_arch(enum agx_arch arch,
                           const struct agx_apple9_vir_instr *ins)
 {
@@ -398,12 +392,6 @@ apple9_ra_dest_group_arch(enum agx_arch arch,
       ins->op != AGX_APPLE9_VIR_DEVICE_ATOMIC &&
       !agx_apple9_vir_opcode_has_prop(ins->op, AGX_APPLE9_VIR_PROP_SPLIT_RESULT);
    return g;
-}
-
-struct apple9_ra_operand_group
-apple9_ra_dest_group(const struct agx_apple9_vir_instr *ins)
-{
-   return apple9_ra_dest_group_arch(AGX_ARCH_APPLE9, ins);
 }
 
 /* -------------------------------------------------------------------------

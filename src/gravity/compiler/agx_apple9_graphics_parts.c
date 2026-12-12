@@ -1564,17 +1564,6 @@ agx_compile_apple9_sw_vs_body_arch(
    return apple9_compile_workgroup_body_ex(nir, out, profile, &contract, reason);
 }
 
-bool
-agx_compile_apple9_sw_vs_body(
-   nir_shader *nir, uint16_t buffer_descriptor_ubo, uint16_t draw_params_ubo,
-   uint16_t vertex_params_ubo, struct agx_shader_part *out,
-   struct agx_apple9_compute_profile *profile, const char **reason)
-{
-   return agx_compile_apple9_sw_vs_body_arch(
-      nir, AGX_ARCH_APPLE9, buffer_descriptor_ubo, draw_params_ubo,
-      vertex_params_ubo, out, profile, reason);
-}
-
 struct apple9_sw_vs_prolog_sysvals {
    nir_def *vertex_id;
    nir_def *instance_id;

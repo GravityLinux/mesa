@@ -35,7 +35,6 @@ bool agx_apple9_texture_offset_mode(uint16_t mode, uint16_t *offset_mode);
 
 bool agx_nir_lower_apple9_math(nir_shader *shader);
 bool agx_nir_opt_apple9_bounds(nir_shader *shader);
-bool agx_nir_lower_apple9_compute_derivatives(nir_shader *shader);
 bool agx_nir_lower_apple9_compute_derivatives_arch(nir_shader *shader,
                                                    enum agx_arch arch);
 bool agx_nir_lower_apple9_denorms(nir_shader *shader);
@@ -603,7 +602,7 @@ bool agx_compile_apple9_vertex_prolog_key(
 
 /* Software vertex-shader (compute) prolog key and helpers. The SW-VS body
  * lowers load_input to ABI GPRs via agx_nir_lower_apple9_sw_vs_inputs_to_prolog
- * and compiles via agx_compile_apple9_sw_vs_body (reserving the prolog's UBO
+ * and compiles via agx_compile_apple9_sw_vs_body_arch (reserving the prolog's UBO
  * slots); the prolog compiles via agx_compile_apple9_sw_vs_prolog_key and
  * chains to the body through apple9_shader_entry(..., compute=true). */
 struct agx_apple9_sw_vs_prolog_key {
@@ -626,11 +625,6 @@ bool agx_compile_apple9_sw_vs_body_arch(
    uint16_t draw_params_ubo, uint16_t vertex_params_ubo,
    struct agx_shader_part *out, struct agx_apple9_compute_profile *profile,
    const char **reason);
-
-bool agx_compile_apple9_sw_vs_body(
-   nir_shader *nir, uint16_t buffer_descriptor_ubo, uint16_t draw_params_ubo,
-   uint16_t vertex_params_ubo, struct agx_shader_part *out,
-   struct agx_apple9_compute_profile *profile, const char **reason);
 
 bool agx_compile_apple9_sw_vs_prolog_key(
    const struct agx_apple9_sw_vs_prolog_key *key,

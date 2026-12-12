@@ -902,9 +902,3 @@ agx_nir_lower_apple9_compute_derivatives_arch(nir_shader *shader,
    return nir_shader_intrinsics_pass(shader, lower_compute_derivative,
                                       nir_metadata_control_flow, &native32);
 }
-
-bool
-agx_nir_lower_apple9_compute_derivatives(nir_shader *shader)
-{
-   return agx_nir_lower_apple9_compute_derivatives_arch(shader, AGX_ARCH_APPLE9);
-}

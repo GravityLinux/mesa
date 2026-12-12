@@ -126,15 +126,6 @@ agx_apple9_mesh_ring_usage(const struct agx_apple9_mesh_layout *layout,
 }
 
 bool
-agx_apple9_mesh_ring_fits(const struct agx_apple9_mesh_layout *layout,
-                          uint64_t groups)
-{
-   uint64_t max_groups;
-   return agx_apple9_mesh_ring_max_groups(layout, &max_groups) &&
-          groups <= max_groups;
-}
-
-bool
 agx_apple9_mesh_arguments_build(uint64_t out[AGX_APPLE9_MESH_ARGUMENT_WORDS / 2],
                                 const struct agx_apple9_mesh_arguments *p)
 {

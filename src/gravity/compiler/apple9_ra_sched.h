@@ -90,11 +90,6 @@ apple9_ra_source_group_arch(enum agx_arch arch,
 struct apple9_ra_operand_group
 apple9_ra_dest_group_arch(enum agx_arch arch,
                           const struct agx_apple9_vir_instr *ins);
-struct apple9_ra_operand_group
-apple9_ra_source_group(const struct agx_apple9_vir_instr *ins,
-                       unsigned source);
-struct apple9_ra_operand_group
-apple9_ra_dest_group(const struct agx_apple9_vir_instr *ins);
 unsigned apple9_ra_dependency_delay(const struct agx_apple9_vir_instr *ins);
 
 /* Native VIR partial dead code elimination (full pre-RA or post-spill). */

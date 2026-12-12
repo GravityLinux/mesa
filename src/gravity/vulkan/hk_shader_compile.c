@@ -1254,35 +1254,6 @@ hk_apple9_lower_gs_polygon_points(nir_shader *gs, struct hk_pp_info info,
    NIR_PASS(_, gs, nir_lower_vars_to_ssa);
 }
 
-/* Geometry shaders run as compute kernels writing an output vertex buffer,
- * followed by an ordinary hardware vertex program that rasterizes it.
- * Does not take ownership of nir.
- */
-bool
-hk_apple9_compile_gs_fused_mesh_program(
-   const nir_shader *vs_source, const nir_shader *gs_source,
-   const struct hk_apple9_graphics_key *key, struct agx_shader_part *out,
-   struct agx_apple9_mesh_body_info *info, struct hk_gs_fused_info *fused_info,
-   const char **reason)
-{
-   struct hk_gs_fused_options opts = {
-      .vertex = key->vertex,
-      .fs_reads_clip_distance = key->fs_reads_clip_distance,
-   };
-   nir_shader *mesh =
-      hk_nir_gs_fused_mesh(vs_source, gs_source, &opts, fused_info, reason);
-   if (!mesh)
-      return false;
-   hk_apple9_lower_prerast_sysvals(mesh, MESA_SHADER_COMPUTE);
-   struct hk_apple9_graphics_key stage_key = *key;
-   stage_key.native_stage_generated = true;
-   stage_key.native_gs_fused = true;
-   bool compiled =
-      hk_apple9_compile_native_mesh_program(mesh, &stage_key, out, info, reason);
-   ralloc_free(mesh);
-   return compiled;
-}
-
 static VkResult
 hk_apple9_compile_gs(struct hk_device *dev, nir_shader *nir,
                      const struct agx_apple9_vertex_layout *vertex,

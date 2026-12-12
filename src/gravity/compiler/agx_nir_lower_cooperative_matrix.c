@@ -532,35 +532,3 @@ agx_nir_lower_cooperative_matrix(nir_shader *nir)
    _mesa_hash_table_destroy(map, NULL);
    return progress;
 }
-
-static bool
-lower_bfloat16_instr(nir_builder *b, nir_alu_instr *alu, UNUSED void *data)
-{
-   if (alu->op != nir_op_bf2f && alu->op != nir_op_f2bf)
-      return false;
-   b->cursor = nir_before_instr(&alu->instr);
-   nir_def *x = nir_ssa_for_alu_src(b, alu, 0);
-   nir_def *r;
-   if (alu->op == nir_op_bf2f) {
-      r = nir_ishl_imm(b, nir_u2u32(b, x), 16);
-   } else {
-      if (x->bit_size != 32)
-         x = nir_f2f32(b, x);
-      nir_def *round = nir_iadd_imm(
-         b, nir_iand_imm(b, nir_ushr_imm(b, x, 16), 1), 0x7fff);
-      nir_def *rounded = nir_ushr_imm(b, nir_iadd(b, x, round), 16);
-      nir_def *nan = nir_ior_imm(b, nir_ushr_imm(b, x, 16), 0x40);
-      nir_def *is_nan = nir_ult(b, nir_imm_int(b, 0x7f800000),
-                                nir_iand_imm(b, x, 0x7fffffff));
-      r = nir_u2u16(b, nir_bcsel(b, is_nan, nan, rounded));
-   }
-   nir_def_replace(&alu->def, r);
-   return true;
-}
-
-bool
-agx_nir_lower_bfloat16(nir_shader *nir)
-{
-   return nir_shader_alu_pass(nir, lower_bfloat16_instr,
-                              nir_metadata_control_flow, NULL);
-}

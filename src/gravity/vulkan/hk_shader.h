@@ -49,11 +49,6 @@ nir_shader *hk_nir_gs_fused_mesh(const nir_shader *vs_source,
                                  const struct hk_gs_fused_options *options,
                                  struct hk_gs_fused_info *out_info,
                                  const char **reason);
-bool hk_apple9_compile_gs_fused_mesh_program(
-   const nir_shader *vs_source, const nir_shader *gs_source,
-   const struct hk_apple9_graphics_key *key, struct agx_shader_part *out,
-   struct agx_apple9_mesh_body_info *info, struct hk_gs_fused_info *fused_info,
-   const char **reason);
 
 struct hk_tess_fused_options {
    struct agx_apple9_vertex_layout vertex;
@@ -261,9 +256,6 @@ nir_shader *hk_nir_mesh_rast(const nir_shader *mesh,
 struct hk_apple9_stipple_slots {
    unsigned start, axis;
 };
-
-struct hk_apple9_stipple_slots
-hk_apple9_line_stipple_slots(const nir_shader *last, const nir_shader *fs);
 
 struct hk_shader_info {
    /* A complete compiler contract, qualified by the gated native uploader.

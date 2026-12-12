@@ -107,7 +107,6 @@ void hk_apple9_lower_line_stipple_fs(nir_shader *fs,
                                      struct hk_apple9_stipple_slots slots);
 bool hk_apple9_lower_polygon_slot(nir_builder *b, nir_intrinsic_instr *intr,
                                   void *data);
-void hk_apple9_write_polygon_slot(nir_shader *s, unsigned slot);
 void hk_apple9_write_primitive_id(nir_shader *s);
 bool hk_apple9_polygon_point_budget(const nir_shader *last,
                                     const nir_shader *fs,

@@ -39,8 +39,6 @@ bool agx_apple9_mesh_ring_max_groups(const struct agx_apple9_mesh_layout *layout
                                      uint64_t *max_groups);
 bool agx_apple9_mesh_ring_usage(const struct agx_apple9_mesh_layout *layout,
                                 uint64_t groups, uint64_t *rows, bool *limited);
-bool agx_apple9_mesh_ring_fits(const struct agx_apple9_mesh_layout *layout,
-                               uint64_t groups);
 
 /* Ten pointer-sized argument slots. The first six keep the graphics ABI;
  * local output/grid roots are explicit values, not pointers or GPR numbers.

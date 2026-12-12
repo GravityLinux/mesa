@@ -1064,7 +1064,7 @@ TEST(Apple10Compiler, CooperativeMatrixLowersToMma16)
          nir_cmat_store(&b, ssbo, &nir_build_deref_var(&b, vr)->def,
                         nir_imm_int(&b, 16 * c_bits / 32), .matrix_layout = layout);
 
-         /* Use native Apple10 BF16 path (no agx_nir_lower_bfloat16 needed). */
+         /* Use native Apple10 BF16 path. */
          NIR_PASS(_, b.shader, agx_nir_lower_cooperative_matrix);
          NIR_PASS(_, b.shader, nir_lower_vars_to_ssa);
          NIR_PASS(_, b.shader, nir_lower_explicit_io, nir_var_mem_shared,

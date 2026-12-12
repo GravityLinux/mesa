@@ -133,7 +133,6 @@ bool hk_apple9_native_object_grid_valid(const uint32_t groups[3]);
 
 /* Zero rejects an invalid logical shape before any multiplication overflows. */
 unsigned hk_apple9_native_mesh_threads(const uint16_t local_size[3]);
-bool hk_apple9_native_mesh_shape_eligible(const nir_shader *nir);
 
 bool hk_apple9_native_shader_valid(
    const struct agx_shader_info *code,

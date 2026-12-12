@@ -88,26 +88,6 @@ model_counts_eligible(const uint16_t size[3], unsigned vertices,
 }
 
 bool
-hk_apple9_native_mesh_shape_eligible(const nir_shader *nir)
-{
-   bool points_or_lines = nir->info.mesh.primitive_type == MESA_PRIM_POINTS ||
-                          nir->info.mesh.primitive_type == MESA_PRIM_LINES;
-   return nir->info.stage == MESA_SHADER_MESH && !nir->info.task_payload_size &&
-          (points_or_lines || nir->info.mesh.primitive_type == MESA_PRIM_TRIANGLES) &&
-          !nir->info.workgroup_size_variable &&
-          (!nir->info.api_subgroup_size || nir->info.api_subgroup_size == 32) &&
-          nir->info.derivative_group == DERIVATIVE_GROUP_NONE &&
-          (!(nir->info.per_primitive_outputs &
-             ~(VARYING_BIT_PRIMITIVE_INDICES | VARYING_BIT_CULL_PRIMITIVE)) ||
-           (!(nir->info.per_primitive_outputs &
-              (VARYING_BIT_LAYER | VARYING_BIT_VIEWPORT)) ||
-            nir->info.mesh.max_vertices_out + nir->info.mesh.max_primitives_out <= 256)) &&
-          model_counts_eligible(
-             nir->info.workgroup_size, nir->info.mesh.max_vertices_out,
-             nir->info.mesh.max_primitives_out);
-}
-
-bool
 hk_apple9_native_mesh_enabled(void)
 {
    return debug_get_option_native_mesh();

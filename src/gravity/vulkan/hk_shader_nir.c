@@ -785,35 +785,6 @@ hk_apple9_generic_components(const nir_shader *s, bool outputs)
    return total;
 }
 
-/* The stipple slots: the highest two generic slots neither stage uses,
- * provided the four stipple components fit beside both the last stage's
- * outputs and the fragment shader's inputs within the API output limit.
- * Otherwise zero: the line is drawn unstippled, a known limitation.
- */
-struct hk_apple9_stipple_slots
-hk_apple9_line_stipple_slots(const nir_shader *last, const nir_shader *fs)
-{
-   struct hk_apple9_stipple_slots slots = {0};
-   unsigned used_components = MAX2(hk_apple9_generic_components(last, true),
-                                   hk_apple9_generic_components(fs, false));
-   if (used_components + HK_APPLE9_STIPPLE_COMPONENTS >
-       HK_APPLE9_OUTPUT_COMPONENTS)
-      return slots;
-   uint64_t used = last->info.outputs_written | fs->info.inputs_read;
-   for (int k = 31; k >= 0 && !slots.axis; --k) {
-      unsigned slot = VARYING_SLOT_VAR0 + k;
-      if (used & BITFIELD64_BIT(slot))
-         continue;
-      if (slots.start)
-         slots.axis = slot;
-      else
-         slots.start = slot;
-   }
-   if (!slots.axis)
-      slots.start = 0;
-   return slots;
-}
-
 /*
  * Polygon points are rasterized as points: their hardware facing is always
  * front and their hardware primitive ID counts points. The software polygon
@@ -841,18 +812,6 @@ hk_apple9_lower_polygon_slot(nir_builder *b, nir_intrinsic_instr *intr,
    nir_def *sel = nir_bcsel(b, use_pp, nir_ieq_imm(b, back, 0), &intr->def);
    nir_def_rewrite_uses_after(&intr->def, sel);
    return true;
-}
-
-void
-hk_apple9_write_polygon_slot(nir_shader *s, unsigned slot)
-{
-   nir_function_impl *impl = nir_shader_get_entrypoint(s);
-   nir_builder b = nir_builder_at(nir_after_impl(impl));
-   nir_store_output(&b, nir_imm_int(&b, 0), nir_imm_int(&b, 0),
-                    .write_mask = 0x1, .src_type = nir_type_uint32,
-                    .io_semantics = {.location = slot, .num_slots = 1});
-   s->info.outputs_written |= BITFIELD64_BIT(slot);
-   nir_progress(true, impl, nir_metadata_control_flow);
 }
 
 void
