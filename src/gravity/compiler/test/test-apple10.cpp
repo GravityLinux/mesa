@@ -1648,3 +1648,90 @@ TEST(Apple10Packer, LinkedPrologAndEpilogPartsCompile)
    free(fpart.binary);
    ralloc_free(b.shader);
 }
+
+TEST(Apple10Packer, ImageStoreJoinBytes)
+{
+   enum path { immediate, deferred, reuse, branch, barrier };
+   /* Whole shaders from the pre-migration compiler, including branch offsets,
+    * waits, fences and the final stop. The branch reuses borrowed registers. */
+   static const char *const expected[] = {
+      /* immediate */
+      "04a410a61c000f0000060080030000012b0007802238a00200803b0207802238a002"
+      "80802b0007802238a00a00803b0007802238a00a00802b0207802238a01280803b02"
+      "07802238a01280802b0007802238a01a00803b0007802239a01a00802c000f000006"
+      "000c2504110c2420a0020180009c002008000100872600060004871e000600000f00"
+      "000600800e000000",
+      /* deferred */
+      "04a410a61c000f0000060080030000012b0007802238a00200803b0207802238a002"
+      "80802b0007802238a00a00803b0007802238a00a00802b0207802238a01280803b02"
+      "07802238a01280802b0007802238a01a00803b0007802239a01a00802c000f000006"
+      "000c2504110c2420a0020180009c0020080001000f0000060080872600060004871e"
+      "000600000e000000",
+      /* reuse */
+      "04a410a61c000f0000060080030000012b0007802238a00200803b0207802238a002"
+      "80802b0007802238a00a00803b0007802238a00a00802b0207802238a01280803b02"
+      "07802238a01280802b0007802238a01a00803b0007802239a01a00802c003c000f00"
+      "0006000c2504110d2420a0020080009c0020080001002f01041a2500a30228802100"
+      "ab0007802238a0020080bb0207802238a0028080ab0007802238a00a0080bb000780"
+      "2238a00a0080ab0207802238a0128080bb0207802238a0128080ab0007802238a01a"
+      "0080bb0007802239a01a00800f000006000c2504110d2420a0020080009c00200880"
+      "01000f00000600c0872600060004871e000600000e000000",
+      /* branch */
+      "04a410a60f0000060080030000010a0123800600070200001e00020e1c002b000780"
+      "2238a00200803b0207802238a00280802b0007802238a00a00803b0007802238a00a"
+      "00802b0207802238a01280803b0207802238a01280802b0007802238a01a00803b00"
+      "07802239a01a00802c000f000006000c2504110c2420a0020180009c002008000100"
+      "3e03400e2f01041a2500a302288021000f00000600fc1c00ab0007802238a0020080"
+      "bb0207802238a0028080ab0007802238a00a0080bb0007802238a00a0080ab020780"
+      "2238a0128080bb0207802238a0128080ab0007802238a01a0080bb0007802239a01a"
+      "00802c000f000006000c2504110c2420a0020180009c0020088001000f00000600c0"
+      "872600060004871e000600000e000000",
+      /* barrier */
+      "04a410a61c000f0000060080030000012b0007802238a00200803b0207802238a002"
+      "80802b0007802238a00a00803b0007802238a00a00802b0207802238a01280803b02"
+      "07802238a01280802b0007802238a01a00803b0007802239a01a00802c003c000f00"
+      "0006000c2504110d2420a0020080009c0020080001000f0000060080872600060004"
+      "871e000600000f2b00060000872600060004871e000600000f2b000600000f690006"
+      "00002751000600002f01041a2500a30228802100ab0007802238a0020080bb020780"
+      "2238a0028080ab0007802238a00a0080bb0007802238a00a0080ab0207802238a012"
+      "8080bb0207802238a0128080ab0007802238a01a0080bb0007802239a01a00800f00"
+      "0006000c2504110d2420a0020080009c0020088001000f0000060080872600060004"
+      "871e000600000e000000",
+   };
+   for (auto mode : {immediate, deferred, reuse, branch, barrier}) {
+      SCOPED_TRACE(mode);
+      nir_builder b = apple10_compute_builder("store_join");
+      nir_def *x = nir_channel(&b, nir_load_local_invocation_id(&b), 0);
+      nir_def *zero = nir_imm_int(&b, 0);
+      auto store = [&](nir_def *v) {
+         nir_image_store_apple9_agx(
+            &b, zero, nir_vec3(&b, v, zero, zero), nir_vec4(&b, v, v, v, v),
+            .access = mode == immediate ? gl_access_qualifier(0)
+                                        : ACCESS_NON_READABLE,
+            .src_type = nir_type_uint32, .image_dim = GLSL_SAMPLER_DIM_2D);
+      };
+      if (mode == branch)
+         nir_push_if(&b, nir_ine_imm(&b, x, 0));
+      store(x);
+      if (mode == branch)
+         nir_pop_if(&b, nullptr);
+      if (mode == barrier)
+         nir_barrier(&b, .execution_scope = SCOPE_WORKGROUP,
+                     .memory_scope = SCOPE_DEVICE,
+                     .memory_semantics = NIR_MEMORY_ACQ_REL,
+                     .memory_modes = nir_var_image);
+      if (mode == reuse || mode == branch || mode == barrier)
+         store(nir_iadd_imm(&b, x, 1));
+
+      agx_shader_part compiled = {};
+      agx_apple9_compute_profile profile = {};
+      const char *reason = nullptr;
+      ASSERT_TRUE(agx_compile_apple9_tiny_arch(b.shader, AGX_ARCH_APPLE10,
+                                               &compiled, &profile, &reason))
+         << (reason ?: "");
+      const auto *bytes = static_cast<const uint8_t *>(compiled.binary);
+      EXPECT_TRUE(hex_of(bytes, compiled.info.binary_size) == expected[mode]);
+      free(compiled.binary);
+      ralloc_free(b.shader);
+   }
+}
