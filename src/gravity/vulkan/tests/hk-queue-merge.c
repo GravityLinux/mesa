@@ -16,6 +16,9 @@
 #include "vk_alloc.h"
 #include "vk_common_entrypoints.h"
 #include "vk_drm_syncobj.h"
+#include "vk_instance.h"
+#include "vk_physical_device.h"
+#include <errno.h>
 
 #define CHECK(c)                                                               \
    do {                                                                        \
@@ -37,12 +40,17 @@ static struct recorded_cmd recorded[64];
 static unsigned recorded_count;
 static unsigned submit_calls;
 static unsigned transfer_calls;
+static bool fail_submit, fail_transfer;
 
 static int
 mock_submit(struct agx_device *dev, struct drm_asahi_submit *submit)
 {
    (void)dev;
    submit_calls++;
+   if (fail_submit) {
+      errno = EIO;
+      return -1;
+   }
    const uint8_t *p = (const uint8_t *)(uintptr_t)submit->cmdbuf;
    const uint8_t *end = p + submit->cmdbuf_size;
    while (p < end) {
@@ -76,6 +84,10 @@ mock_syncobj_transfer(struct agx_device *dev, uint32_t dst_handle,
    (void)src_point;
    (void)flags;
    transfer_calls++;
+   if (fail_transfer) {
+      errno = EIO;
+      return -1;
+   }
    return 0;
 }
 
@@ -374,6 +386,56 @@ submit_cmds(struct test_env *e, struct hk_cmd_buffer **cmds, unsigned count)
 /* Bug #1a: Exact uint32_t waited_vdm tracking (Pass 0 -> Pass 1 -> Pass 2
  * waits on Pass 0, Pass 3 merges into Pass 2 and needs Pass 1 -> barrier
  * MUST be lifted from 1 to 2, never dropped). */
+static void
+test_submit_failure(bool after_submit)
+{
+   struct test_env e;
+   env_init(&e);
+
+   /* vk_device_set_lost reports through the instance debug callbacks. */
+   struct vk_instance inst = {0};
+   inst.base.type = VK_OBJECT_TYPE_INSTANCE;
+   inst.base.client_visible = true;
+   list_inithead(&inst.debug_utils.callbacks);
+   mtx_init(&inst.debug_utils.callbacks_mutex, mtx_plain);
+   list_inithead(&inst.debug_report.callbacks);
+   mtx_init(&inst.debug_report.callbacks_mutex, mtx_plain);
+   struct vk_physical_device physical = {.instance = &inst};
+   e.dev->vk.physical = &physical;
+   e.dev->vk.base.device = &e.dev->vk;
+   e.dev->vk.base.client_visible = true;
+   e.queue->drm.present_syncobj = 11;
+   e.queue->drm.present_timeline_value = 1;
+   e.queue->drm.present_joined_value = 1;
+
+   struct hk_cmd_buffer *cmd = cmd_create(e.dev);
+   cmd_add_cdm(&e, cmd, HK_SYNC_COMPUTE);
+   struct vk_command_buffer *vk_cmd = &cmd->vk;
+   struct vk_queue_submit submit = {
+      .command_buffer_count = 1,
+      .command_buffers = &vk_cmd,
+   };
+   fail_submit = !after_submit;
+   fail_transfer = after_submit;
+   struct hk_queue *prev = hk_queue_wsi_present_begin(e.queue);
+   VkResult result = hk_queue_submit(&e.queue->vk, &submit);
+   hk_queue_wsi_present_end(prev);
+   fail_submit = fail_transfer = false;
+
+   CHECK(result == VK_ERROR_DEVICE_LOST);
+   CHECK(vk_device_is_lost_no_report(&e.dev->vk));
+   CHECK(submit_calls == 1 && transfer_calls == (unsigned)after_submit);
+   CHECK(e.queue->drm.timeline_value == (after_submit ? 2 : 1));
+   CHECK(e.queue->drm.present_timeline_value == 1);
+   if (after_submit)
+      CHECK(e.dev->vk._lost.reported);
+
+   cmd_destroy(cmd);
+   mtx_destroy(&inst.debug_report.callbacks_mutex);
+   mtx_destroy(&inst.debug_utils.callbacks_mutex);
+   env_fini(&e);
+}
+
 static void
 test_bug1_exact_waited_vdm_lift(void)
 {
@@ -3161,6 +3223,8 @@ test_stage_masked_graphics_cache_key(void)
 int
 main(void)
 {
+   test_submit_failure(false);
+   test_submit_failure(true);
    test_bug1_exact_waited_vdm_lift();
    test_bug1_subsumed_earlier_pass_dep_lifted();
    test_bug1_no_merge_on_fs_readback_or_alias();
