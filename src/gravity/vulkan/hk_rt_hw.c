@@ -6,6 +6,7 @@
  * table, clean-room clique callbacks, and NIR emission helpers.
  */
 
+#include "util/log.h"
 #include "hk_rt_hw.h"
 
 #include "agx_apple9_encoding.h"
@@ -593,6 +594,7 @@ hk_rt_hw_init(struct hk_device *dev)
    struct agx_apple9_compute_profile p_noop = {0}, p_tri = {0};
    if (!compile_cb_nir(build_cb_noop_nir(), &cb_noop, &p_noop) ||
        !compile_cb_nir(build_cb_tri_nir(), &cb_tri, &p_tri)) {
+      mesa_logw_once("HW RT callback compilation failed, using software RT");
       free(cb_noop.binary);
       free(cb_tri.binary);
       return VK_SUCCESS; /* Gracefully fall back to SW RT if compile fails */
@@ -640,7 +642,7 @@ hk_rt_hw_init(struct hk_device *dev)
    assert(off <= 0x10000);
 
    const uint64_t tbl_va = tables_bo->va->addr;
-   const uint64_t lock_va = tbl_va + 0x18000u; /* 3072 x 4B = 12 KiB zero-init */
+   const uint64_t lock_va = tbl_va + 0x18000u; /* 4096 x 4B = 16 KiB zero-init */
    build_cb_launch_stub(code_cpu + 0, body_noop_va, &p_noop, lock_va);
    build_cb_launch_stub(code_cpu + 256, body_tri_va, &p_tri, lock_va);
 
