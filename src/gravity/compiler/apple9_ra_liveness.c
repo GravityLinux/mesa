@@ -305,12 +305,20 @@ apple9_ra_flat_bitset_clear_block_vals(const struct agx_apple9_vir_program *p,
       apple9_ra_flat_bitset_clear_instr_vals(p, defs, bits, I);
 }
 
+static inline unsigned
+val_hweight(const struct agx_apple9_vir_program *p,
+            const BITSET_WORD *is_half, uint32_t v)
+{
+   return (is_half && v < p->value_count && BITSET_TEST(is_half, v)) ? 1u : 2u;
+}
+
 unsigned
 apple9_ra_liveness_step_instr(const struct agx_apple9_vir_program *p,
                               struct agx_apple9_vir_instr *const *defs,
-                              const BITSET_WORD *pub_defs, BITSET_WORD *live,
+                              const BITSET_WORD *pub_defs,
+                              const BITSET_WORD *is_half, BITSET_WORD *live,
                               struct agx_apple9_vir_instr *ins,
-                              bool update_kill_mask, unsigned *cur_live)
+                              bool update_kill_mask, unsigned *cur_live_hregs)
 {
    if (ins->op == AGX_APPLE9_VIR_PHI ||
        ins->op == AGX_APPLE9_VIR_DEVICE_ATOMIC_RESULT) {
@@ -319,18 +327,19 @@ apple9_ra_liveness_step_instr(const struct agx_apple9_vir_program *p,
       return 0;
    }
 
-   unsigned unlive_defs = 0;
+   unsigned unlive_hdefs = 0;
    if (a9_dst_is_ssa(ins->dst)) {
       for (unsigned c = 0; c < ins->dst.comps; ++c) {
          uint32_t d = ins->dst.value + c;
          if (!is_valid_gpr(p, pub_defs, d))
             continue;
+         unsigned hw = val_hweight(p, is_half, d);
          if (BITSET_TEST(live, d)) {
             BITSET_CLEAR(live, d);
-            if (cur_live)
-               (*cur_live)--;
+            if (cur_live_hregs)
+               *cur_live_hregs -= hw;
          } else if (c >= 8 || !(ins->dst.dead_mask & (1u << c))) {
-            unlive_defs++;
+            unlive_hdefs += hw;
          }
       }
    }
@@ -361,11 +370,11 @@ apple9_ra_liveness_step_instr(const struct agx_apple9_vir_program *p,
       uint32_t v = instr_src_val(ins, s);
       if (is_valid_gpr(p, pub_defs, v) && !BITSET_TEST(live, v)) {
          BITSET_SET(live, v);
-         if (cur_live)
-            (*cur_live)++;
+         if (cur_live_hregs)
+            *cur_live_hregs += val_hweight(p, is_half, v);
       }
    }
-   return unlive_defs;
+   return unlive_hdefs;
 }
 
 /* -------------------------------------------------------------------------
@@ -887,6 +896,18 @@ apple9_ra_liveness_run(struct agx_apple9_vir_program *p,
    u_worklist_fini(&worklist);
 
    /* Pass 3: Unpack converged sets and optionally compute kills & GPR peak. */
+   const BITSET_WORD *is_half = NULL;
+   if (mode == APPLE9_RA_LIVENESS_GPR) {
+      is_half = cfg->is_half;
+      if (!is_half && vcount > 0 && p->arch == AGX_ARCH_APPLE9) {
+         BITSET_WORD *local_half = BITSET_RZALLOC(scratch_ctx, vcount);
+         if (!local_half)
+            goto fail;
+         apple9_ra_compute_half_values(p, local_half);
+         is_half = local_half;
+      }
+   }
+
    struct util_dynarray lo_vregs, in_vregs;
    util_dynarray_init(&lo_vregs, scratch_ctx);
    util_dynarray_init(&in_vregs, scratch_ctx);
@@ -928,7 +949,7 @@ apple9_ra_liveness_run(struct agx_apple9_vir_program *p,
       const unsigned in_cnt = util_dynarray_num_elements(&in_vregs, uint32_t);
 
       if (mode == APPLE9_RA_LIVENESS_GPR) {
-         unsigned cur = 0;
+         unsigned cur_h = 0;
          if (info) {
             for (unsigned i = 0; i < in_cnt; ++i) {
                if (unlikely(!apple9_ra_sparse_bitset_set_checked(&info->live_in[b], in_arr[i])))
@@ -940,24 +961,25 @@ apple9_ra_liveness_run(struct agx_apple9_vir_program *p,
             if (info && unlikely(!apple9_ra_sparse_bitset_set_checked(&info->live_out[b], lv)))
                goto fail;
             BITSET_SET(work_live, lv);
-            cur++;
+            cur_h += val_hweight(p, is_half, lv);
          }
 
-         unsigned block_peak = cur;
+         unsigned block_peak_h = cur_h;
          for (struct agx_apple9_vir_instr *I = agx_apple9_block_last_instr(blk);
               I; I = agx_apple9_instr_prev(I)) {
             if (I->op == AGX_APPLE9_VIR_PHI) {
                clear_src_kills(I);
                continue;
             }
-            unsigned cur_after = cur;
-            unsigned unlive = apple9_ra_liveness_step_instr(
-               p, defs, ctx.pub_defs, work_live, I, true, &cur);
-            block_peak = MAX3(block_peak, cur_after + unlive, cur);
+            unsigned cur_after_h = cur_h;
+            unsigned unlive_h = apple9_ra_liveness_step_instr(
+               p, defs, ctx.pub_defs, is_half, work_live, I, true, &cur_h);
+            block_peak_h = MAX3(block_peak_h, cur_after_h + unlive_h, cur_h);
          }
 
          for (unsigned i = 0; i < in_cnt; ++i)
             BITSET_CLEAR(work_live, in_arr[i]);
+         unsigned block_peak = (block_peak_h + 1u) / 2u;
          blk->peak_live_gprs = block_peak;
          if (info)
             info->block_peak_gprs[b] = block_peak;

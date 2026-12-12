@@ -35,8 +35,8 @@ enum apple9_ra_sched_resource {
    APPLE9_RA_SCHED_ALL         = BITFIELD_MASK(8),
 };
 
-/* Native VIR CFG liveness output (32-bit GPR SSA units, indexed by
- * block->cfg_index for active logical CFG blocks). */
+/* Native VIR CFG liveness output (half-register-aware GPR SSA pressure,
+ * indexed by block->cfg_index for active logical CFG blocks). */
 struct apple9_ra_liveness_info {
    void *mem_ctx;
    unsigned num_cfg_blocks;
@@ -51,11 +51,13 @@ struct apple9_ra_liveness_info {
 struct apple9_ra_sched_options {
    /* Enable tier-aware latency-hiding scheduling using
     * apple9_ra_dependency_delay(). When false, optimizes strictly for minimum
-    * 32-bit GPR register pressure. */
+    * register pressure (in 16-bit half-register units on Apple9, 32-bit GPRs
+    * on Apple10). */
    bool latency;
    /* Optional GPR budget override (0 defaults to agx_arch_gpr_count(p->arch)). */
    unsigned max_gprs;
-   /* Output: largest peak 32-bit GPR pressure increase rejected across blocks. */
+   /* Output: largest peak GPR pressure increase rejected across blocks
+    * (rounded up from half-register units to 32-bit GPRs). */
    unsigned rejected_pressure_increase;
    /* Optional output: when non-NULL, transfers ownership of the post-schedule
     * CFG liveness info to the caller (initialized on success; destroy with
@@ -113,6 +115,7 @@ struct apple9_ra_liveness_config {
    struct agx_apple9_block *const *cfg_blocks;
    unsigned num_blocks;
    const BITSET_WORD *pub_defs;
+   const BITSET_WORD *is_half;
    const BITSET_WORD *direct_lanes;
    const struct apple9_ra_spill_state *spill_state;
    const uint32_t *mem_nodes;
@@ -127,8 +130,8 @@ struct apple9_ra_liveness_config {
 bool apple9_ra_liveness_run(struct agx_apple9_vir_program *p,
                             const struct apple9_ra_liveness_config *cfg);
 
-/* Native VIR sparse-bitset CFG liveness, kill_mask, and peak 32-bit GPR
- * pressure analysis. `out` is initialized by this call (destroy with
+/* Native VIR sparse-bitset CFG liveness, kill_mask, and half-register-aware
+ * peak GPR pressure analysis. `out` is initialized by this call (destroy with
  * apple9_ra_liveness_finish); `out` may be NULL if only kill_mask and
  * p->peak_live_gprs are needed. */
 bool apple9_ra_liveness(struct agx_apple9_vir_program *p,
@@ -179,10 +182,11 @@ bool apple9_ra_build_defs_and_pub_mask(const struct agx_apple9_vir_program *p,
 unsigned apple9_ra_liveness_step_instr(const struct agx_apple9_vir_program *p,
                                        struct agx_apple9_vir_instr *const *defs,
                                        const BITSET_WORD *pub_defs,
+                                       const BITSET_WORD *is_half,
                                        BITSET_WORD *live,
                                        struct agx_apple9_vir_instr *ins,
                                        bool update_kill_mask,
-                                       unsigned *cur_live);
+                                       unsigned *cur_live_hregs);
 void apple9_ra_flat_bitset_clear_instr_vals(
    const struct agx_apple9_vir_program *p,
    struct agx_apple9_vir_instr *const *defs, BITSET_WORD *bits,
@@ -192,7 +196,7 @@ void apple9_ra_flat_bitset_clear_block_vals(
    struct agx_apple9_vir_instr *const *defs, BITSET_WORD *bits,
    struct u_sparse_bitset *live_out, struct agx_apple9_block *blk);
 
-/* Exact 32-bit GPR demand calculation (for spilling & budget decisions). */
+/* Exact half-register-aware GPR demand calculation (for spilling & budget decisions). */
 unsigned apple9_ra_calc_gpr_demand(const struct agx_apple9_vir_program *program,
                                    const struct apple9_ra_liveness_info *liveness,
                                    const struct apple9_ra_spill_state *spill,

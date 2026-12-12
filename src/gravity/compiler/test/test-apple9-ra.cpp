@@ -3308,3 +3308,148 @@ TEST_F(Apple9RaTest, HighPressureBarrierSegmentLatencySched)
    ASSERT_TRUE(apple9_ra_allocate_native(&p, &opts, &res)) << (res.error ?: "");
    EXPECT_FALSE(res.has_spills);
 }
+
+TEST_F(Apple9RaTest, HalfRegisterSchedulerPressureAndLatencyHiding)
+{
+   /* 1. 32 simultaneously live 16-bit FP16 values count as 1 half-reg each
+    *    (~17 GPRs) in liveness & scheduling on Apple9, vs ~33 GPRs for 32-bit
+    *    FADD or Apple10 (where half-reg RA stays opted out). */
+   auto measure_peak = [&](enum agx_arch arch, bool use_fp16) -> unsigned {
+      agx_apple9_vir_finish(&p);
+      agx_apple9_vir_init(&p);
+      p.arch = arch;
+      auto *b0 = agx_apple9_block_create(&p);
+      agx_apple9_block_begin(&p, b0);
+
+      uint32_t gid = get_sr(0xa0);
+      agx_apple9_device_load_contract dlc = {
+         .index_kind = AGX_APPLE9_DEVICE_LOAD_INDEX_RETAINED_GPR,
+         .scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_AUTO,
+      };
+      uint32_t seed = a9_emit_device_load(&p, 0, gid, 1, use_fp16 ? 16 : 32, &dlc);
+      EXPECT_NE(seed, AGX_APPLE9_VREG_INVALID);
+
+      constexpr unsigned kLive = 32;
+      uint32_t vals[kLive];
+      uint32_t prev = seed;
+      const enum agx_apple9_vir_opcode op =
+         use_fp16 ? AGX_APPLE9_VIR_HADD : AGX_APPLE9_VIR_FADD;
+      for (unsigned i = 0; i < kLive; ++i) {
+         uint32_t s[2] = {prev, seed};
+         vals[i] = agx_apple9_vir_emit(&p, op, s, 2, 0);
+         EXPECT_NE(vals[i], AGX_APPLE9_VREG_INVALID);
+         prev = vals[i];
+      }
+      EXPECT_TRUE(agx_apple9_vir_emit_side_effect(
+         &p, AGX_APPLE9_VIR_WORKGROUP_BARRIER, nullptr, 0,
+         AGX_APPLE9_WORKGROUP_BARRIER_SHARED));
+      uint32_t acc = vals[0];
+      for (unsigned i = 1; i < kLive; ++i) {
+         uint32_t s[2] = {acc, vals[i]};
+         acc = agx_apple9_vir_emit(&p, op, s, 2, 0);
+      }
+      EXPECT_TRUE(agx_apple9_vir_emit_device_store(&p, 0, gid, &acc, 1,
+                                                   use_fp16 ? 16 : 32));
+      a9_test_cfg_init(&p, {b0});
+
+      apple9_ra_liveness_info live = {};
+      EXPECT_TRUE(apple9_ra_liveness(&p, &live));
+      unsigned peak = live.peak_live_gprs;
+      apple9_ra_liveness_finish(&live);
+      return peak;
+   };
+
+   const unsigned a9_f16_peak = measure_peak(AGX_ARCH_APPLE9, true);
+   const unsigned a9_f32_peak = measure_peak(AGX_ARCH_APPLE9, false);
+   const unsigned a10_f16_peak = measure_peak(AGX_ARCH_APPLE10, true);
+   EXPECT_LE(a9_f16_peak, 19u);
+   EXPECT_GE(a9_f32_peak, 32u);
+   EXPECT_GE(a10_f16_peak, 32u);
+
+   /* 2. 84 simultaneously live 16-bit FP16 values occupy 84 half-regs (42 GPRs),
+    *    well below near_spill (160 half-regs / 80 GPRs). A coarse 32-bit
+    *    scheduler would treat 84 > 80 as near-spill and disable latency hiding,
+    *    leaving independent 16-bit DEVICE_LOADs serialized with their HADDs. */
+   {
+      agx_apple9_vir_finish(&p);
+      agx_apple9_vir_init(&p);
+      auto *b0 = agx_apple9_block_create(&p);
+      agx_apple9_block_begin(&p, b0);
+
+      uint32_t gid = get_sr(0xa0);
+      agx_apple9_device_load_contract dlc = {
+         .index_kind = AGX_APPLE9_DEVICE_LOAD_INDEX_RETAINED_GPR,
+         .scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_AUTO,
+      };
+      uint32_t seed = a9_emit_device_load(&p, 0, gid, 1, 16, &dlc);
+      ASSERT_NE(seed, AGX_APPLE9_VREG_INVALID);
+
+      constexpr unsigned kLive = 84;
+      uint32_t live_h[kLive];
+      uint32_t prev = seed;
+      for (unsigned i = 0; i < kLive; ++i) {
+         uint32_t s[2] = {prev, seed};
+         live_h[i] = agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_HADD, s, 2, 0);
+         ASSERT_NE(live_h[i], AGX_APPLE9_VREG_INVALID);
+         prev = live_h[i];
+      }
+
+      /* 4 independent 16-bit DEVICE_LOAD -> HADD pairs serialized in input order. */
+      uint32_t pair_out[4];
+      for (unsigned k = 0; k < 4; ++k) {
+         uint32_t idx = iadd(gid, imm(k + 1u));
+         uint32_t ld = a9_emit_device_load(&p, 0, idx, 1, 16, &dlc);
+         ASSERT_NE(ld, AGX_APPLE9_VREG_INVALID);
+         uint32_t s[2] = {ld, live_h[k]};
+         pair_out[k] = agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_HADD, s, 2, 0);
+         ASSERT_NE(pair_out[k], AGX_APPLE9_VREG_INVALID);
+      }
+
+      uint32_t acc = pair_out[0];
+      for (unsigned k = 1; k < 4; ++k) {
+         uint32_t s[2] = {acc, pair_out[k]};
+         acc = agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_HADD, s, 2, 0);
+      }
+      for (unsigned i = 4; i < kLive; ++i) {
+         uint32_t s[2] = {acc, live_h[i]};
+         acc = agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_HADD, s, 2, 0);
+      }
+      ASSERT_TRUE(agx_apple9_vir_emit_device_store(&p, 0, gid, &acc, 1, 16));
+      a9_test_cfg_init(&p, {b0});
+
+      apple9_ra_liveness_info liveness = {};
+      apple9_ra_sched_options sopts = {};
+      sopts.latency = true;
+      sopts.liveness_out = &liveness;
+      ASSERT_TRUE(apple9_ra_pressure_schedule_opts(&p, &sopts));
+      EXPECT_LE(liveness.peak_live_gprs, 54u);
+
+      /* Count how many of the 4 independent DEVICE_LOADs issue before the
+       * first of the 4 consuming HADDs (after skipping the initial seed load
+       * and the 84 setup HADDs). */
+      unsigned loads_before_first_pair_hadd = 0;
+      unsigned total_loads_seen = 0;
+      agx_apple9_foreach_instr_in_block(b0, ins) {
+         if (ins->op == AGX_APPLE9_VIR_DEVICE_LOAD) {
+            total_loads_seen++;
+            if (total_loads_seen > 1u)
+               loads_before_first_pair_hadd++;
+         } else if (ins->op == AGX_APPLE9_VIR_HADD && a9_dst_is_ssa(ins->dst)) {
+            bool is_pair = false;
+            for (unsigned k = 0; k < 4; ++k)
+               is_pair |= (ins->dst.value == pair_out[k]);
+            if (is_pair)
+               break;
+         }
+      }
+      EXPECT_GE(loads_before_first_pair_hadd, 3u);
+      apple9_ra_liveness_finish(&liveness);
+
+      auto opts = validated_opts();
+      opts.skip_schedule = true;
+      apple9_ra_assign_result res = {};
+      ASSERT_TRUE(apple9_ra_allocate_native(&p, &opts, &res)) << (res.error ?: "");
+      EXPECT_FALSE(res.has_spills);
+      EXPECT_GT(verify_pack_all(&p), 0u);
+   }
+}
