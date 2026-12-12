@@ -612,16 +612,6 @@ dispatch_grid(struct hk_cmd_buffer *cmd, struct agx_grid grid, bool unaligned)
    cmd->api_dispatch = !cmd->in_meta;
    hk_apple9_dispatch(cmd, cs, s->apple9_body, &s->info.apple9, grid, root, s, NULL);
    cmd->api_dispatch = false;
-   static int split = -1;
-   int do_split = __atomic_load_n(&split, __ATOMIC_RELAXED);
-   if (do_split < 0) {
-      do_split = getenv("HK_GPU_PASS_SPLIT") != NULL;
-      __atomic_store_n(&split, do_split, __ATOMIC_RELAXED);
-   }
-   if (do_split && !cmd->in_meta) {
-      hk_cs_end_hint(cmd, HK_CS_END_PASS_SPLIT);
-      hk_cmd_buffer_end_compute(cmd);
-   }
 }
 
 VKAPI_ATTR void VKAPI_CALL

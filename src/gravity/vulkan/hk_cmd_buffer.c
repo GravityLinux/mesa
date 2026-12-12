@@ -622,7 +622,6 @@ merge_control_streams(struct hk_cmd_buffer *cmd)
    list_for_each_entry_safe(struct hk_cs, cs, &cmd->control_streams, node) {
       if (cs->type == HK_CS_CDM && last && last->type == HK_CS_CDM &&
           !last->timestamp.end.handle &&
-          last->end_reason != HK_CS_END_PASS_SPLIT &&
           (last->sync_stages == HK_SYNC_QUERY) ==
              (cs->sync_stages == HK_SYNC_QUERY)) {
 

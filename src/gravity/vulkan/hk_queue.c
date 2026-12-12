@@ -1968,7 +1968,6 @@ hk_can_inter_merge_cdm(struct hk_device *dev, const struct hk_cs *head_cs,
       return false;
    if (tail_cs->timestamp.end.handle || cs->timestamp.end.handle ||
        !tail_cs->end_flush || !cs->end_flush ||
-       tail_cs->end_reason == HK_CS_END_PASS_SPLIT ||
        (tail_cs->sync_stages == HK_SYNC_QUERY) !=
           (cs->sync_stages == HK_SYNC_QUERY))
       return false;

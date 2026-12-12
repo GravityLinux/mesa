@@ -647,7 +647,6 @@ enum hk_cs_end {
    HK_CS_END_QUERY = 5,       /* timestamp or occlusion segment */
    HK_CS_END_RENDER_SPLIT = 6,/* scissor/bias/state overflow, render split */
    HK_CS_END_BEGIN_RENDER = 7,/* compute ended by vkCmdBeginRendering */
-   HK_CS_END_PASS_SPLIT = 8,  /* HK_GPU_PASS_SPLIT */
 };
 
 /* Identity of a render pass's attachments, for render-pass merging. */
