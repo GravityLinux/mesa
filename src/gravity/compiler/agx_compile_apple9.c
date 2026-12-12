@@ -178,7 +178,7 @@ apple10_native_image_store(const struct agx_apple9_vir_instr *ins,
 
 static void
 apple10_join_add_store(struct apple10_join_state *st,
-                       const struct agx_apple9_vir_instr *ins, unsigned mode)
+                       const struct agx_apple9_vir_instr *ins)
 {
    const unsigned pub_count = agx_apple9_image_store_pub_count(ins);
    st->unfenced = true;
@@ -187,12 +187,10 @@ apple10_join_add_store(struct apple10_join_state *st,
       if (base < 32)
          st->pub |= (uint32_t)(BITFIELD64_MASK(pub_count) << base);
    }
-   if (mode) {
-      for (unsigned s = pub_count; s < ins->nr_srcs; ++s) {
-         const struct a9_src src = a9_src_at(ins, s);
-         if (a9_src_is_gpr(src) && src.value < 128)
-            st->gpr[src.value / 64] |= BITFIELD64_BIT(src.value % 64);
-      }
+   for (unsigned s = pub_count; s < ins->nr_srcs; ++s) {
+      const struct a9_src src = a9_src_at(ins, s);
+      if (a9_src_is_gpr(src) && src.value < 128)
+         st->gpr[src.value / 64] |= BITFIELD64_BIT(src.value % 64);
    }
 }
 
@@ -250,8 +248,7 @@ apple10_join_merge(struct apple10_join_state *dst,
 
 static void
 apple10_join_step(struct apple10_join_state *st,
-                  const struct agx_apple9_vir_instr *ins, enum agx_arch arch,
-                  unsigned mode)
+                  const struct agx_apple9_vir_instr *ins, enum agx_arch arch)
 {
    if (ins->op != AGX_APPLE9_VIR_JMP_EXEC_ANY &&
        ins->op != AGX_APPLE9_VIR_JMP_EXEC_NONE) {
@@ -263,14 +260,14 @@ apple10_join_step(struct apple10_join_state *st,
       }
    }
    if (apple10_native_image_store(ins, arch)) {
-      apple10_join_add_store(st, ins, mode);
+      apple10_join_add_store(st, ins);
       if (!ins->u.tex.image_write_only)
          *st = (struct apple10_join_state){0};
    }
 }
 
 static struct apple10_join_state *
-apple10_join_block_entry(struct agx_apple9_vir_program *program, unsigned mode)
+apple10_join_block_entry(struct agx_apple9_vir_program *program)
 {
    unsigned num_blocks = 0;
    agx_apple9_foreach_block(program, block)
@@ -287,7 +284,7 @@ apple10_join_block_entry(struct agx_apple9_vir_program *program, unsigned mode)
       agx_apple9_foreach_block(program, block) {
          struct apple10_join_state st = in[bidx];
          agx_apple9_foreach_instr_in_block(block, ins) {
-            apple10_join_step(&st, ins, program->arch, mode);
+            apple10_join_step(&st, ins, program->arch);
             if ((ins->op == AGX_APPLE9_VIR_JMP_EXEC_ANY ||
                  ins->op == AGX_APPLE9_VIR_JMP_EXEC_NONE) &&
                 ins->u.cf.branch_target && ins->u.cf.branch_target->placed) {
@@ -1395,12 +1392,10 @@ apple9_compile_dag_body(nir_shader *nir, struct agx_shader_part *out,
       goto fail;
    }
 
-   const unsigned join_mode = apple10 ? agx_apple10_store_join_mode() : 0u;
-   const bool defer_join = apple10 && join_mode != 0;
    struct apple10_join_state join = {0};
    struct apple10_join_state *join_entry = NULL;
-   if (defer_join) {
-      join_entry = apple10_join_block_entry(&lower.program, join_mode);
+   if (apple10) {
+      join_entry = apple10_join_block_entry(&lower.program);
       if (!join_entry) {
          *reason = "out of memory recording Apple10 join points";
          util_dynarray_fini(&emitter.bytes);
@@ -1413,11 +1408,11 @@ apple9_compile_dag_body(nir_shader *nir, struct agx_shader_part *out,
    unsigned blk_idx = 0;
    agx_apple9_foreach_block(&lower.program, block) {
       block->offset = emitter.bytes.size;
-      if (defer_join)
+      if (apple10)
          join = join_entry[blk_idx++];
       agx_apple9_foreach_instr_in_block(block, instruction) {
          const unsigned i = instr_idx++;
-         if (defer_join) {
+         if (apple10) {
             const enum apple10_join_kind need =
                instruction->op == AGX_APPLE9_VIR_JMP_EXEC_ANY ||
                instruction->op == AGX_APPLE9_VIR_JMP_EXEC_NONE
@@ -1437,7 +1432,7 @@ apple9_compile_dag_body(nir_shader *nir, struct agx_shader_part *out,
                join.unfenced = unfenced;
             }
             if (apple10_native_image_store(instruction, arch))
-               apple10_join_add_store(&join, instruction, join_mode);
+               apple10_join_add_store(&join, instruction);
          }
          vir_offsets[i] = emitter.bytes.size;
          if (!agx_apple9_pack_vir_instruction_arch(instruction, arch, &packed,
@@ -1496,7 +1491,7 @@ apple9_compile_dag_body(nir_shader *nir, struct agx_shader_part *out,
             goto fail;
          }
          if (apple10_native_image_store(instruction, arch) &&
-             (!join_mode || !instruction->u.tex.image_write_only)) {
+             !instruction->u.tex.image_write_only) {
             agx_apple10_pack_store_join(&packed, true);
             if (!apple9_emit_packed(&emitter, &packed)) {
                *reason = "out of memory emitting Apple10 store join";
@@ -1535,7 +1530,7 @@ apple9_compile_dag_body(nir_shader *nir, struct agx_shader_part *out,
          }
       }
    }
-   if (defer_join) {
+   if (apple10) {
       if (join.pub || join.gpr[0] || join.gpr[1] || join.unfenced) {
          agx_apple10_pack_store_join(&packed, true);
          if (!apple9_emit_packed(&emitter, &packed)) {

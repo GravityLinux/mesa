@@ -47,12 +47,6 @@ bool agx_apple10_encode_branch(uint8_t bytes[10], bool any,
 bool agx_apple10_encode_mma16(uint8_t bytes[AGX_APPLE10_MMA16_BYTES],
                               const struct agx_apple10_mma16 *m);
 
-/* Deferred image-store join mode:
- * 0 = immediate texture fence after every image store,
- * 1 = defer join until operand reuse or ordering point,
- * 2 = split join (default: register join on reuse, full fence at ordering). */
-unsigned agx_apple10_store_join_mode(void);
-
 void agx_apple10_pack_store_join(struct agx_apple9_packed_instruction *packed,
                                  bool full);
 

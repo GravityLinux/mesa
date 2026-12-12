@@ -1770,18 +1770,6 @@ pack_select_native(const struct agx_apple9_vir_instr *I, unsigned dst,
    return true;
 }
 
-/* Deferred image-store join helpers. */
-unsigned
-agx_apple10_store_join_mode(void)
-{
-   static int mode = -1;
-   if (mode < 0) {
-      const char *env = getenv("AGX_G17G_DEFER_JOIN");
-      mode = env ? atoi(env) : 2;
-   }
-   return (unsigned)mode;
-}
-
 void
 agx_apple10_pack_store_join(struct agx_apple9_packed_instruction *packed,
                             bool full)
@@ -1853,72 +1841,13 @@ pack_image_store(const struct agx_apple9_vir_instr *I,
    put_field(bytes, mode_bits, 3, 4);
    put_field(bytes, base_bits, 3, base >> 1);
 
-   /* Dimension encoding (verified on applegpu_g17g):
-    *   1D(5) / 2D(0):    bit27=0, bit44=0, bit70=0, bit71=1, bit91=1, bit128=1
-    *   1DA(6) / 2DA(2):  bit27=1, bit44=0, bit70=0, bit71=1, bit91=0, bit128=1
-    *   3D(3):            bit27=0, bit44=1, bit70=0, bit71=1, bit91=1, bit128=1
-    *   Cube(1):          bit27=0, bit44=0, bit70=1, bit71=0, bit91=1, bit128=1
-    *   CubeArray(4):     bit27=1, bit44=1, bit70=1, bit71=1, bit91=0, bit128=0 */
-   static int dimexp = -1;
-   if (dimexp < 0) {
-      const char *e = getenv("AGX_G17G_IMGW_DIM");
-      dimexp = e ? atoi(e) : 1;
-   }
-   if (dimexp == 1) {
-      /* Silicon-verified M5 encoding (old Gravity packer): one form for
-       * every dimension. */
-      put_bit(bytes, 27, 1);
-      put_bit(bytes, 44, 0);
-      put_bit(bytes, 70, 0);
-      put_bit(bytes, 71, 0);
-      put_bit(bytes, 91, 1);
-      put_bit(bytes, 128, 1);
-   } else switch (I->u.tex.dimension) {
-   case 0: /* 2D */
-   case 5: /* 1D */
-      put_bit(bytes, 27, 0);
-      put_bit(bytes, 44, 0);
-      put_bit(bytes, 70, 0);
-      put_bit(bytes, 71, 1);
-      put_bit(bytes, 91, 1);
-      put_bit(bytes, 128, 1);
-      break;
-   case 2: /* 2D_array */
-   case 6: /* 1D_array */
-      put_bit(bytes, 27, 1);
-      put_bit(bytes, 44, 0);
-      put_bit(bytes, 70, 0);
-      put_bit(bytes, 71, 1);
-      put_bit(bytes, 91, 0);
-      put_bit(bytes, 128, 1);
-      break;
-   case 3: /* 3D */
-      put_bit(bytes, 27, 0);
-      put_bit(bytes, 44, 1);
-      put_bit(bytes, 70, 0);
-      put_bit(bytes, 71, 1);
-      put_bit(bytes, 91, 1);
-      put_bit(bytes, 128, 1);
-      break;
-   case 1: /* Cube */
-      put_bit(bytes, 27, 0);
-      put_bit(bytes, 44, 0);
-      put_bit(bytes, 70, 1);
-      put_bit(bytes, 71, 0);
-      put_bit(bytes, 91, 1);
-      put_bit(bytes, 128, 1);
-      break;
-   case 4: /* Cube_array */
-      put_bit(bytes, 27, 1);
-      put_bit(bytes, 44, 1);
-      put_bit(bytes, 70, 1);
-      put_bit(bytes, 71, 1);
-      put_bit(bytes, 91, 0);
-      put_bit(bytes, 128, 0);
-      break;
-   default:
-      return false;
-   }
+   /* The verified image-write form is common to all dimensions. */
+   put_bit(bytes, 27, 1);
+   put_bit(bytes, 44, 0);
+   put_bit(bytes, 70, 0);
+   put_bit(bytes, 71, 0);
+   put_bit(bytes, 91, 1);
+   put_bit(bytes, 128, 1);
 
    if (I->u.tex.imm_lod) {
       const unsigned lod = I->u.tex.imm_lod_uq4_2 >> 2;
@@ -2661,32 +2590,7 @@ pack_float2_native(const struct agx_apple9_vir_instr *I, unsigned dst,
    return true;
 }
 
-static bool
-pub_mov_is_short(const struct agx_apple9_vir_instr *I)
-{
-   /* The 4-byte compact publication move is unverified on M5 silicon and
-    * texture/image parameter tuples written with it misbehave there (old
-    * Gravity always used the 10-byte logic export). AGX_G17G_SHORT_PUBMOV=1
-    * re-enables it for experiments. */
-   static int short_ok = -1;
-   if (short_ok < 0) {
-      const char *e = getenv("AGX_G17G_SHORT_PUBMOV");
-      short_ok = e ? atoi(e) : 0;
-   }
-   if (!short_ok)
-      return false;
-   const unsigned mode = I->immediate & AGX_APPLE9_PUB_MOV_MODE_MASK;
-   return !(I->immediate & ~AGX_APPLE9_PUB_MOV_MODE_MASK) &&
-          mode == AGX_APPLE9_PUB_MOV_NORMAL &&
-          a9_dst_is_pub(I->dst) && I->dst.comps == 1 && I->dst.value < 64u &&
-          I->nr_srcs == 1 && a9_src_is_gpr(a9_src_at(I, 0)) &&
-          a9_src_at(I, 0).value < 64u &&
-          I->producer_scoreboard_slot <= AGX_APPLE9_SCOREBOARD_SLOT_1 &&
-          util_bitcount(I->wait_mask) <= 1;
-}
-
-/* Publication move: 4B compact form (verified native on G17G when dst/src < 64
- * and popcount(wait_mask) <= 1), or 10B native logic export. */
+/* Use the 10-byte logic export for all publication moves. */
 static bool
 pack_pub_mov(const struct agx_apple9_vir_instr *I,
              struct agx_apple9_packed_instruction *packed)
@@ -2701,19 +2605,6 @@ pack_pub_mov(const struct agx_apple9_vir_instr *I,
    const unsigned src = a9_src_at(I, 0).value;
    if (pub >= AGX_APPLE9_PUBLICATION_COUNT || src > AGX_APPLE10_MAX_GPR)
       return false;
-
-   if (pub_mov_is_short(I)) {
-      const bool live = !a9_src_at(I, 0).kill;
-      const unsigned wait_code = I->wait_mask ? (unsigned)ffs(I->wait_mask) : 0u;
-      uint8_t write[4] = {
-         (uint8_t)(((pub & 0xfu) << 4) | 0x0bu),
-         (uint8_t)((src << 1) | (live ? 0x80u : 0u)),
-         (uint8_t)(0x21u | (live ? 0u : 0x08u) | (((pub >> 4) & 3u) << 6)),
-         (uint8_t)(0x04u | (wait_code << 5)),
-      };
-      emit(packed, write, sizeof(write));
-      return true;
-   }
 
    if (mode == AGX_APPLE9_PUB_MOV_PAIR_SPLIT) {
       if (I->dst.comps != 2 || pub > AGX_APPLE9_PUBLICATION_COUNT - 2 ||
@@ -2860,20 +2751,9 @@ agx_apple10_encode_mma16(uint8_t bytes[AGX_APPLE10_MMA16_BYTES],
 }
 
 static bool
-mma16_release_disabled(void)
-{
-   static int disabled = -1;
-   if (disabled < 0)
-      disabled = debug_get_bool_option("AGX_APPLE10_MMA16_NO_RELEASE", false);
-   return disabled;
-}
-
-static bool
 mma16_tuple_release(const struct agx_apple9_vir_instr *I, unsigned first,
                     unsigned words)
 {
-   if (mma16_release_disabled())
-      return false;
    for (unsigned c = 0; c < words; ++c) {
       if (!fixed_src_release(I, first + c))
          return false;
@@ -3285,8 +3165,7 @@ agx_apple10_dependency_layout(const struct agx_apple9_vir_instr *I)
       return store_uniform_is_short(I) ? AGX_APPLE10_DEPENDENCY_INDEX
                                        : AGX_APPLE10_DEPENDENCY_MASK;
    case AGX_APPLE9_VIR_PUB_MOV:
-      return pub_mov_is_short(I) ? AGX_APPLE10_DEPENDENCY_INDEX
-                                 : AGX_APPLE10_DEPENDENCY_MASK;
+      return AGX_APPLE10_DEPENDENCY_MASK;
    case AGX_APPLE9_VIR_RT_WRITE:
    case AGX_APPLE9_VIR_RT_READ:
    case AGX_APPLE9_VIR_RT_STEP_READ:
@@ -3511,14 +3390,7 @@ agx_apple10_pack(const struct agx_apple9_vir_instr *I,
          wait[0] = 0x07;
       for (unsigned i = 0; i < 6; ++i)
          put_bit(wait, 42 + i, (I->immediate >> i) & 1u);
-      /* Old Gravity's silicon-verified standalone wait leaves bit 30 clear;
-       * AGX_G17G_WAIT_B30=1 restores it for experiments. */
-      static int b30 = -1;
-      if (b30 < 0) {
-         const char *e = getenv("AGX_G17G_WAIT_B30");
-         b30 = e ? atoi(e) : 0;
-      }
-      put_bit(wait, 30, b30);
+      put_bit(wait, 30, 0);
       emit(packed, wait, sizeof(wait));
       return true;
    }
