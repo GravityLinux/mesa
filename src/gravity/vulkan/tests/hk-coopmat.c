@@ -553,14 +553,17 @@ test_16x16x16_coopmat_lowering(void)
 
    const struct glsl_cmat_description desc_a = {
       .rows = 16, .cols = 16, .element_type = GLSL_TYPE_FLOAT16,
+      .scope = SCOPE_SUBGROUP,
       .use = GLSL_CMAT_USE_A,
    };
    const struct glsl_cmat_description desc_b = {
       .rows = 16, .cols = 16, .element_type = GLSL_TYPE_FLOAT16,
+      .scope = SCOPE_SUBGROUP,
       .use = GLSL_CMAT_USE_B,
    };
    const struct glsl_cmat_description desc_c = {
       .rows = 16, .cols = 16, .element_type = GLSL_TYPE_FLOAT16,
+      .scope = SCOPE_SUBGROUP,
       .use = GLSL_CMAT_USE_ACCUMULATOR,
    };
    const struct glsl_type *f16v2 = glsl_vector_type(GLSL_TYPE_FLOAT16, 2);
@@ -602,6 +605,15 @@ test_16x16x16_coopmat_lowering(void)
                   nir_imm_int(&b, 8),
                   .matrix_layout = GLSL_MATRIX_LAYOUT_ROW_MAJOR);
    sink_shared_u32_to_global(&b, sh_c);
+
+   /* A partial subgroup must not disable subgroup-scope splitting. */
+   nir_shader *partial = nir_shader_clone(NULL, b.shader);
+   partial->info.workgroup_size[0] = 33;
+   partial->info.min_subgroup_size = 32;
+   CHECK(nir_cooperative_matrix_subgroup_count(partial) == 2);
+   CHECK(hk_nir_lower_cooperative_matrix(partial));
+   CHECK(count_intrinsics(partial, nir_intrinsic_cmat_muladd_agx) == 8);
+   ralloc_free(partial);
 
    unsigned ld32 = 0, ld16 = 0, st32 = 0, st16 = 0;
    lower_and_compile_compute(b.shader, &ld32, &ld16, &st32, &st16, NULL);

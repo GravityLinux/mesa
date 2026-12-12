@@ -7664,7 +7664,7 @@ struct nir_lower_coopmat_args {
    bool direct_unshared_a_shuffle_8x8;
 };
 
-/* Returns zero if the workgroup contains a partial subgroup. */
+/* Returns zero for a workgroup-scope matrix with a partial subgroup. */
 unsigned nir_cooperative_matrix_subgroup_count(const nir_shader *shader);
 
 bool nir_lower_cooperative_matrix_flexible_dimensions(nir_shader *shader,

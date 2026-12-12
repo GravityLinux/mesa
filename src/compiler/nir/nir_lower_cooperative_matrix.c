@@ -5055,9 +5055,22 @@ choose_wg_subgroup_grid(nir_shader *shader, nir_function_impl *impl,
    *inner_box_cols_out = inner_cols;
 }
 
-/* Each tile needs a complete subgroup. A partial subgroup cannot supply
- * all lanes, and rounding down would assign it a tile outside the grid.
- */
+static bool
+contains_workgroup_matrix(const struct glsl_type *type)
+{
+   type = glsl_without_array(type);
+   if (glsl_type_is_cmat(type))
+      return glsl_get_cmat_description(type)->scope == SCOPE_WORKGROUP;
+
+   if (glsl_type_is_struct_or_ifc(type)) {
+      for (unsigned i = 0; i < glsl_get_length(type); i++) {
+         if (contains_workgroup_matrix(glsl_get_struct_field(type, i)))
+            return true;
+      }
+   }
+   return false;
+}
+
 unsigned
 nir_cooperative_matrix_subgroup_count(const nir_shader *shader)
 {
@@ -5069,7 +5082,25 @@ nir_cooperative_matrix_subgroup_count(const nir_shader *shader)
       sg_size = shader->info.api_subgroup_size ? shader->info.api_subgroup_size : 32u;
 
    const unsigned threads = wg_x * wg_y * wg_z;
-   return threads % sg_size == 0 ? threads / sg_size : 0;
+   if (threads % sg_size == 0)
+      return threads / sg_size;
+
+   /* Only workgroup matrices distribute tiles across the subgroup grid.
+    * Rounding down leaves the last subgroup outside it, while rounding up
+    * assigns a tile to an incomplete set of lanes. Subgroup-scope matrices
+    * need no such grid and can still be split independently.
+    */
+   nir_foreach_variable_in_shader(var, shader) {
+      if (contains_workgroup_matrix(var->type))
+         return 0;
+   }
+   nir_foreach_function_impl(impl, shader) {
+      nir_foreach_function_temp_variable(var, impl) {
+         if (contains_workgroup_matrix(var->type))
+            return 0;
+      }
+   }
+   return DIV_ROUND_UP(threads, sg_size);
 }
 
 static bool
