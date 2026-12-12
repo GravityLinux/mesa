@@ -2638,7 +2638,7 @@ queue_submit(struct hk_device *dev, struct hk_queue *queue,
    const struct drm_asahi_sync queue_signal = {
       .sync_type = DRM_ASAHI_SYNC_TIMELINE_SYNCOBJ,
       .handle = queue->drm.syncobj,
-      .timeline_value = ++queue->drm.timeline_value,
+      .timeline_value = submit_timeline,
    };
    if (transfer_out_signals) {
       syncs[wait_count] = queue_signal;
@@ -2670,6 +2670,12 @@ queue_submit(struct hk_device *dev, struct hk_queue *queue,
                                    queue, reasons);
    }
 
+   /* Only the last slice signals this point. Publish it before mirroring
+    * the signal, since a failed transfer cannot undo a successful submit.
+    */
+   if (result == VK_SUCCESS)
+      queue->drm.timeline_value = submit_timeline;
+
    if (result == VK_SUCCESS && transfer_out_signals) {
       for (unsigned i = 0; i < submit->signal_count; ++i) {
          const struct vk_sync_signal *signal = &submit->signals[i];
@@ -2681,8 +2687,9 @@ queue_submit(struct hk_device *dev, struct hk_queue *queue,
                                        queue->drm.syncobj,
                                        queue->drm.timeline_value, 0);
          if (ret) {
-            mesa_loge("syncobj signal transfer failed: %s", strerror(errno));
-            result = VK_ERROR_DEVICE_LOST;
+            result = vk_device_set_lost(&dev->vk,
+                                        "syncobj signal transfer failed: %s",
+                                        strerror(errno));
             break;
          }
       }
@@ -2696,9 +2703,9 @@ queue_submit(struct hk_device *dev, struct hk_queue *queue,
                                     queue->drm.syncobj,
                                     queue->drm.timeline_value, 0);
       if (ret) {
-         mesa_loge("present syncobj mirror transfer failed: %s",
-                   strerror(errno));
-         result = VK_ERROR_DEVICE_LOST;
+         result = vk_device_set_lost(&dev->vk,
+                                     "present syncobj mirror transfer failed: %s",
+                                     strerror(errno));
       } else {
          queue->drm.present_timeline_value = next_present;
       }
