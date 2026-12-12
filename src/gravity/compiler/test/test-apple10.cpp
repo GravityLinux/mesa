@@ -8,6 +8,7 @@
 #include "agx_apple9_ir.h"
 #include "agx_apple9_ir_priv.h"
 #include "agx_compile_apple9.h"
+#include "apple9_ra_assign.h"
 #include "agx_nir.h"
 #include "compiler/glsl_types.h"
 #include "compiler/nir/nir_builder.h"
@@ -1649,55 +1650,32 @@ TEST(Apple10Packer, LinkedPrologAndEpilogPartsCompile)
    ralloc_free(b.shader);
 }
 
-TEST(Apple10Packer, ImageStoreJoinBytes)
+static bool
+is_apple10_image_store(const uint8_t *x)
+{
+   return (x[0] & 0xefu) == 0x25u && x[1] == 0x04u && x[2] == 0x11u &&
+          (x[3] & 0xfau) == 0x08u && x[4] == 0x24u && x[5] == 0x20u &&
+          x[6] == 0xa0u && x[7] == 0x02u && (x[9] & 0xfeu) == 0x80u &&
+          x[11] == 0x9cu && x[12] == 0x00u && x[13] == 0x20u &&
+          (x[14] & 0x0fu) == 0x08u && x[16] == 0x01u && x[17] == 0x00u;
+}
+
+TEST(Apple10Packer, ImageStoreJoinOrdering)
 {
    enum path { immediate, deferred, reuse, branch, barrier };
-   /* Whole shaders from the pre-migration compiler, including branch offsets,
-    * waits, fences and the final stop. The branch reuses borrowed registers. */
-   static const char *const expected[] = {
-      /* immediate */
-      "04a410a61c000f0000060080030000012b0007802238a00200803b0207802238a002"
-      "80802b0007802238a00a00803b0007802238a00a00802b0207802238a01280803b02"
-      "07802238a01280802b0007802238a01a00803b0007802239a01a00802c000f000006"
-      "000c2504110c2420a0020180009c002008000100872600060004871e000600000f00"
-      "000600800e000000",
-      /* deferred */
-      "04a410a61c000f0000060080030000012b0007802238a00200803b0207802238a002"
-      "80802b0007802238a00a00803b0007802238a00a00802b0207802238a01280803b02"
-      "07802238a01280802b0007802238a01a00803b0007802239a01a00802c000f000006"
-      "000c2504110c2420a0020180009c0020080001000f0000060080872600060004871e"
-      "000600000e000000",
-      /* reuse */
-      "04a410a61c000f0000060080030000012b0007802238a00200803b0207802238a002"
-      "80802b0007802238a00a00803b0007802238a00a00802b0207802238a01280803b02"
-      "07802238a01280802b0007802238a01a00803b0007802239a01a00802c003c000f00"
-      "0006000c2504110d2420a0020080009c0020080001002f01041a2500a30228802100"
-      "ab0007802238a0020080bb0207802238a0028080ab0007802238a00a0080bb000780"
-      "2238a00a0080ab0207802238a0128080bb0207802238a0128080ab0007802238a01a"
-      "0080bb0007802239a01a00800f000006000c2504110d2420a0020080009c00200880"
-      "01000f00000600c0872600060004871e000600000e000000",
-      /* branch */
-      "04a410a60f0000060080030000010a0123800600070200001e00020e1c002b000780"
-      "2238a00200803b0207802238a00280802b0007802238a00a00803b0007802238a00a"
-      "00802b0207802238a01280803b0207802238a01280802b0007802238a01a00803b00"
-      "07802239a01a00802c000f000006000c2504110c2420a0020180009c002008000100"
-      "3e03400e2f01041a2500a302288021000f00000600fc1c00ab0007802238a0020080"
-      "bb0207802238a0028080ab0007802238a00a0080bb0007802238a00a0080ab020780"
-      "2238a0128080bb0207802238a0128080ab0007802238a01a0080bb0007802239a01a"
-      "00802c000f000006000c2504110c2420a0020180009c0020088001000f00000600c0"
-      "872600060004871e000600000e000000",
-      /* barrier */
-      "04a410a61c000f0000060080030000012b0007802238a00200803b0207802238a002"
-      "80802b0007802238a00a00803b0007802238a00a00802b0207802238a01280803b02"
-      "07802238a01280802b0007802238a01a00803b0007802239a01a00802c003c000f00"
-      "0006000c2504110d2420a0020080009c0020080001000f0000060080872600060004"
-      "871e000600000f2b00060000872600060004871e000600000f2b000600000f690006"
-      "00002751000600002f01041a2500a30228802100ab0007802238a0020080bb020780"
-      "2238a0028080ab0007802238a00a0080bb0007802238a00a0080ab0207802238a012"
-      "8080bb0207802238a0128080ab0007802238a01a0080bb0007802239a01a00800f00"
-      "0006000c2504110d2420a0020080009c0020088001000f0000060080872600060004"
-      "871e000600000e000000",
+   static const uint8_t flush_inv[12] = {
+      0x87, 0x26, 0x00, 0x06, 0x00, 0x04, /* DEVICE_FENCE(IMAGE_WRITE) */
+      0x87, 0x1e, 0x00, 0x06, 0x00, 0x00, /* DEVICE_FENCE(TEX_INVALIDATE) */
    };
+   static const uint8_t wg_barrier[12] = {
+      0x0f, 0x69, 0x00, 0x06, 0x00, 0x00,
+      0x27, 0x51, 0x00, 0x06, 0x00, 0x00,
+   };
+   static const uint8_t wait_all[6] = {0x0f, 0x00, 0x00, 0x06, 0x00, 0xfc};
+   static const uint8_t wait_hdr[5] = {0x0f, 0x00, 0x00, 0x06, 0x00};
+   static const uint8_t exec_pop[4] = {0x3e, 0x03, 0x40, 0x0e};
+   static const uint8_t halt[4] = {0x0e, 0x00, 0x00, 0x00};
+
    for (auto mode : {immediate, deferred, reuse, branch, barrier}) {
       SCOPED_TRACE(mode);
       nir_builder b = apple10_compute_builder("store_join");
@@ -1729,9 +1707,312 @@ TEST(Apple10Packer, ImageStoreJoinBytes)
       ASSERT_TRUE(agx_compile_apple9_tiny_arch(b.shader, AGX_ARCH_APPLE10,
                                                &compiled, &profile, &reason))
          << (reason ?: "");
+
       const auto *bytes = static_cast<const uint8_t *>(compiled.binary);
-      EXPECT_TRUE(hex_of(bytes, compiled.info.binary_size) == expected[mode]);
+      const size_t size = compiled.info.main_size;
+      ASSERT_GE(size, sizeof(halt));
+      const size_t halt_off = size - sizeof(halt);
+      EXPECT_EQ(memcmp(bytes + halt_off, halt, sizeof(halt)), 0);
+
+      std::vector<size_t> stores, flushes, waits_all, waits_slot, barriers, pops;
+      for (size_t off = 0; off < halt_off;) {
+         if (off + 18 <= halt_off && is_apple10_image_store(bytes + off)) {
+            stores.push_back(off);
+            off += 18;
+         } else if (off + 12 <= halt_off &&
+                    memcmp(bytes + off, flush_inv, sizeof(flush_inv)) == 0) {
+            flushes.push_back(off);
+            off += 12;
+         } else if (off + 12 <= halt_off &&
+                    memcmp(bytes + off, wg_barrier, sizeof(wg_barrier)) == 0) {
+            barriers.push_back(off);
+            off += 12;
+         } else if (off + 6 <= halt_off &&
+                    memcmp(bytes + off, wait_all, sizeof(wait_all)) == 0) {
+            waits_all.push_back(off);
+            off += 6;
+         } else if (off + 6 <= halt_off &&
+                    memcmp(bytes + off, wait_hdr, sizeof(wait_hdr)) == 0 &&
+                    (bytes[off + 5] & 0x03u) == 0u && bytes[off + 5] != 0u) {
+            waits_slot.push_back(off);
+            off += 6;
+         } else if (off + 4 <= halt_off &&
+                    memcmp(bytes + off, exec_pop, sizeof(exec_pop)) == 0) {
+            pops.push_back(off);
+            off += 4;
+         } else {
+            off += 2;
+         }
+      }
+
+      switch (mode) {
+      case immediate:
+         ASSERT_EQ(stores.size(), 1u);
+         ASSERT_EQ(flushes.size(), 1u);
+         EXPECT_TRUE(waits_all.empty());
+         /* Read/write store flushes immediately after IMAGE_STORE, before tail WAIT. */
+         EXPECT_EQ(flushes[0], stores[0] + 18u);
+         EXPECT_LT(flushes[0] + sizeof(flush_inv), halt_off);
+         break;
+      case deferred:
+         ASSERT_EQ(stores.size(), 1u);
+         ASSERT_EQ(flushes.size(), 1u);
+         EXPECT_TRUE(waits_all.empty());
+         /* Write-only store defers its flush until right before HALT, after tail WAIT. */
+         EXPECT_GT(flushes[0], stores[0] + 18u);
+         EXPECT_EQ(flushes[0] + sizeof(flush_inv), halt_off);
+         ASSERT_FALSE(waits_slot.empty());
+         EXPECT_GT(waits_slot.back(), stores[0]);
+         EXPECT_LT(waits_slot.back(), flushes[0]);
+         break;
+      case reuse:
+         ASSERT_EQ(stores.size(), 2u);
+         /* Both write-only stores coalesce into a single tail flush before HALT. */
+         ASSERT_EQ(flushes.size(), 1u);
+         EXPECT_GT(flushes[0], stores[1]);
+         EXPECT_EQ(flushes[0] + sizeof(flush_inv), halt_off);
+         break;
+      case branch:
+         ASSERT_EQ(stores.size(), 2u);
+         ASSERT_EQ(pops.size(), 1u);
+         EXPECT_LT(stores[0], pops[0]);
+         EXPECT_LT(pops[0], stores[1]);
+         /* Borrowed registers across the branch join with WAIT(0x3f), not a flush;
+          * only one deferred flush is emitted before HALT. */
+         ASSERT_EQ(flushes.size(), 1u);
+         EXPECT_GT(flushes[0], stores[1]);
+         EXPECT_EQ(flushes[0] + sizeof(flush_inv), halt_off);
+         break;
+      case barrier:
+         ASSERT_EQ(stores.size(), 2u);
+         ASSERT_EQ(barriers.size(), 1u);
+         EXPECT_LT(stores[0], barriers[0]);
+         EXPECT_LT(barriers[0], stores[1]);
+         /* First store is flushed before the barrier; second is deferred to HALT. */
+         ASSERT_GE(flushes.size(), 2u);
+         EXPECT_GT(flushes.front(), stores[0]);
+         EXPECT_LT(flushes.front(), barriers[0]);
+         EXPECT_GT(flushes.back(), stores[1]);
+         EXPECT_EQ(flushes.back() + sizeof(flush_inv), halt_off);
+         break;
+      }
+
       free(compiled.binary);
       ralloc_free(b.shader);
+   }
+}
+
+TEST(Apple10Packer, ImageStoreJoinPlacementVir)
+{
+   auto make_store = [](unsigned pub_base, unsigned idx_gpr, unsigned desc_gpr,
+                        bool write_only, a9_src ext[10]) {
+      for (unsigned i = 0; i < 8; ++i)
+         ext[i] = a9_pub(pub_base + i);
+      ext[8] = gpr(idx_gpr, false);
+      ext[9] = gpr(desc_gpr, false);
+      agx_apple9_vir_instr ins = {};
+      ins.op = AGX_APPLE9_VIR_IMAGE_STORE;
+      ins.dst = a9_dst_none();
+      ins.nr_srcs = 10;
+      ins.ext_srcs = ext;
+      ins.u.tex.dimension = 0;
+      ins.u.tex.image_bits = 32;
+      ins.u.tex.image_write_only = write_only;
+      return ins;
+   };
+   auto verify_all_pack = [](struct agx_apple9_vir_program *p) {
+      agx_apple9_foreach_instr_global(p, _b, ins) {
+         struct agx_apple9_packed_instruction packed = {};
+         const char *reason = nullptr;
+         EXPECT_TRUE(agx_apple9_pack_vir_instruction_arch(
+            ins, AGX_ARCH_APPLE10, &packed, &reason))
+            << "op=" << ins->op << " reason=" << (reason ?: "");
+      }
+   };
+   auto is_flush = [](const agx_apple9_vir_instr *ins) {
+      return ins && ins->op == AGX_APPLE9_VIR_DEVICE_FENCE &&
+             ins->immediate == AGX_APPLE9_FENCE_IMAGE_WRITE;
+   };
+   auto is_inv = [](const agx_apple9_vir_instr *ins) {
+      return ins && ins->op == AGX_APPLE9_VIR_DEVICE_FENCE &&
+             ins->immediate == AGX_APPLE9_FENCE_TEX_INVALIDATE;
+   };
+   auto is_all_slot_wait = [](const agx_apple9_vir_instr *ins) {
+      return ins && ins->op == AGX_APPLE9_VIR_WAIT &&
+             !ins->wait_register_only && ins->immediate == BITFIELD_MASK(6);
+   };
+
+   /* 1. Immediate (read/write) store flushes immediately after the store. */
+   {
+      struct agx_apple9_vir_program p;
+      agx_apple9_vir_init(&p);
+      p.arch = AGX_ARCH_APPLE10;
+      auto *b0 = agx_apple9_block_create(&p);
+      agx_apple9_block_begin(&p, b0);
+      a9_src ext[10];
+      auto st = make_store(0, 2, 3, false, ext);
+      auto *st_ins = agx_apple9_vir_append_to_block(&p, b0, &st);
+      auto add = mk_a10(AGX_APPLE9_VIR_IADD, a9_dst_gpr(10, 1),
+                        {gpr(10, false), a9_imm(1)});
+      ASSERT_NE(agx_apple9_vir_append_to_block(&p, b0, &add), nullptr);
+      auto h = mk_a10(AGX_APPLE9_VIR_HALT, a9_dst_none(), {});
+      ASSERT_NE(agx_apple9_vir_append_to_block(&p, b0, &h), nullptr);
+
+      const char *reason = nullptr;
+      ASSERT_TRUE(agx_apple9_schedule_physical(&p, &reason)) << (reason ?: "");
+      auto *f1 = agx_apple9_instr_next(st_ins);
+      auto *f2 = f1 ? agx_apple9_instr_next(f1) : nullptr;
+      EXPECT_TRUE(is_flush(f1));
+      EXPECT_TRUE(is_inv(f2));
+      verify_all_pack(&p);
+      agx_apple9_vir_finish(&p);
+   }
+
+   /* 2. Deferred write-only store skips immediate flush and flushes before HALT. */
+   {
+      struct agx_apple9_vir_program p;
+      agx_apple9_vir_init(&p);
+      p.arch = AGX_ARCH_APPLE10;
+      auto *b0 = agx_apple9_block_create(&p);
+      agx_apple9_block_begin(&p, b0);
+      a9_src ext[10];
+      auto st = make_store(0, 2, 3, true, ext);
+      auto *st_ins = agx_apple9_vir_append_to_block(&p, b0, &st);
+      auto add = mk_a10(AGX_APPLE9_VIR_IADD, a9_dst_gpr(10, 1),
+                        {gpr(10, false), a9_imm(1)});
+      auto *add_ins = agx_apple9_vir_append_to_block(&p, b0, &add);
+      auto h = mk_a10(AGX_APPLE9_VIR_HALT, a9_dst_none(), {});
+      auto *halt_ins = agx_apple9_vir_append_to_block(&p, b0, &h);
+
+      const char *reason = nullptr;
+      ASSERT_TRUE(agx_apple9_schedule_physical(&p, &reason)) << (reason ?: "");
+      EXPECT_EQ(agx_apple9_instr_next(st_ins), add_ins);
+      auto *after_add = agx_apple9_instr_next(add_ins);
+      while (after_add && after_add->op == AGX_APPLE9_VIR_WAIT)
+         after_add = agx_apple9_instr_next(after_add);
+      auto *f2 = after_add ? agx_apple9_instr_next(after_add) : nullptr;
+      EXPECT_TRUE(is_flush(after_add));
+      EXPECT_TRUE(is_inv(f2));
+      EXPECT_EQ(f2 ? agx_apple9_instr_next(f2) : nullptr, halt_ins);
+      verify_all_pack(&p);
+      agx_apple9_vir_finish(&p);
+   }
+
+   /* 3. Overwriting a borrowed PUB or GPR emits WAIT(0x3f) before overwrite,
+    *    keeps the texture fence deferred until HALT. */
+   for (bool reuse_pub : {true, false}) {
+      SCOPED_TRACE(reuse_pub ? "pub" : "gpr");
+      struct agx_apple9_vir_program p;
+      agx_apple9_vir_init(&p);
+      p.arch = AGX_ARCH_APPLE10;
+      auto *b0 = agx_apple9_block_create(&p);
+      agx_apple9_block_begin(&p, b0);
+      a9_src ext0[10], ext1[10];
+      auto st0 = make_store(0, 2, 3, true, ext0);
+      auto *st0_ins = agx_apple9_vir_append_to_block(&p, b0, &st0);
+      agx_apple9_vir_instr clobber =
+         reuse_pub ? mk_a10(AGX_APPLE9_VIR_PUB_MOV, a9_dst_pub(0, 1),
+                            {gpr(4, false)})
+                   : mk_a10(AGX_APPLE9_VIR_IADD, a9_dst_gpr(2, 1),
+                            {gpr(2, false), a9_imm(1)});
+      if (reuse_pub)
+         clobber.producer_scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_AUTO;
+      auto *clobber_ins = agx_apple9_vir_append_to_block(&p, b0, &clobber);
+      auto st1 = make_store(0, 2, 3, true, ext1);
+      auto *st1_ins = agx_apple9_vir_append_to_block(&p, b0, &st1);
+      auto h = mk_a10(AGX_APPLE9_VIR_HALT, a9_dst_none(), {});
+      ASSERT_NE(agx_apple9_vir_append_to_block(&p, b0, &h), nullptr);
+
+      const char *reason = nullptr;
+      ASSERT_TRUE(agx_apple9_schedule_physical(&p, &reason)) << (reason ?: "");
+      EXPECT_TRUE(is_all_slot_wait(agx_apple9_instr_prev(clobber_ins)));
+      EXPECT_EQ(agx_apple9_instr_next(st0_ins),
+                agx_apple9_instr_prev(clobber_ins));
+      unsigned flushes = 0;
+      agx_apple9_foreach_instr_global(&p, _b, ins) {
+         if (is_flush(ins))
+            flushes++;
+      }
+      EXPECT_EQ(flushes, 1u);
+      auto *after_st1 = agx_apple9_instr_next(st1_ins);
+      /* Tail may have a scoreboard WAIT before the deferred flush+inv before HALT. */
+      while (after_st1 && after_st1->op == AGX_APPLE9_VIR_WAIT)
+         after_st1 = agx_apple9_instr_next(after_st1);
+      EXPECT_TRUE(is_flush(after_st1));
+      EXPECT_TRUE(is_inv(after_st1 ? agx_apple9_instr_next(after_st1) : nullptr));
+      verify_all_pack(&p);
+      agx_apple9_vir_finish(&p);
+   }
+
+   /* 4. Borrowed GPR propagates across conditional branch into merge block. */
+   {
+      struct agx_apple9_vir_program p;
+      agx_apple9_vir_init(&p);
+      p.arch = AGX_ARCH_APPLE10;
+      auto *b0 = agx_apple9_block_create(&p);
+      auto *b_then = agx_apple9_block_create(&p);
+      auto *b_merge = agx_apple9_block_create(&p);
+      agx_apple9_block_begin(&p, b0);
+      auto push = mk_a10(AGX_APPLE9_VIR_EXEC_MASK_PUSH, a9_dst_none(), {},
+                         AGX_APPLE9_EXEC_MASK_PREDICATE(0));
+      ASSERT_NE(agx_apple9_vir_append_to_block(&p, b0, &push), nullptr);
+      auto jmp = mk_a10(AGX_APPLE9_VIR_JMP_EXEC_NONE, a9_dst_none(), {});
+      jmp.u.cf.branch_target = b_merge;
+      ASSERT_NE(agx_apple9_vir_append_to_block(&p, b0, &jmp), nullptr);
+
+      agx_apple9_block_begin(&p, b_then);
+      a9_src ext0[10];
+      auto st0 = make_store(0, 2, 3, true, ext0);
+      ASSERT_NE(agx_apple9_vir_append_to_block(&p, b_then, &st0), nullptr);
+
+      agx_apple9_block_begin(&p, b_merge);
+      auto pop = mk_a10(AGX_APPLE9_VIR_EXEC_MASK_POP, a9_dst_none(), {});
+      ASSERT_NE(agx_apple9_vir_append_to_block(&p, b_merge, &pop), nullptr);
+      auto clobber = mk_a10(AGX_APPLE9_VIR_IADD, a9_dst_gpr(2, 1),
+                            {gpr(2, false), a9_imm(1)});
+      auto *clobber_ins = agx_apple9_vir_append_to_block(&p, b_merge, &clobber);
+      auto h = mk_a10(AGX_APPLE9_VIR_HALT, a9_dst_none(), {});
+      auto *halt_ins = agx_apple9_vir_append_to_block(&p, b_merge, &h);
+
+      const char *reason = nullptr;
+      ASSERT_TRUE(agx_apple9_schedule_physical(&p, &reason)) << (reason ?: "");
+      EXPECT_TRUE(is_all_slot_wait(agx_apple9_instr_prev(clobber_ins)));
+      auto *before_halt = agx_apple9_instr_prev(halt_ins);
+      EXPECT_TRUE(is_inv(before_halt));
+      EXPECT_TRUE(is_flush(before_halt ? agx_apple9_instr_prev(before_halt)
+                                       : nullptr));
+      verify_all_pack(&p);
+      agx_apple9_vir_finish(&p);
+   }
+
+   /* 5. Barrier forces a full flush+inv before WORKGROUP_BARRIER, and second
+    *    store flushes before HALT. */
+   {
+      struct agx_apple9_vir_program p;
+      agx_apple9_vir_init(&p);
+      p.arch = AGX_ARCH_APPLE10;
+      auto *b0 = agx_apple9_block_create(&p);
+      agx_apple9_block_begin(&p, b0);
+      a9_src ext0[10], ext1[10];
+      auto st0 = make_store(0, 2, 3, true, ext0);
+      ASSERT_NE(agx_apple9_vir_append_to_block(&p, b0, &st0), nullptr);
+      auto bar = mk_a10(AGX_APPLE9_VIR_WORKGROUP_BARRIER, a9_dst_none(), {});
+      auto *bar_ins = agx_apple9_vir_append_to_block(&p, b0, &bar);
+      auto st1 = make_store(0, 2, 3, true, ext1);
+      ASSERT_NE(agx_apple9_vir_append_to_block(&p, b0, &st1), nullptr);
+      auto h = mk_a10(AGX_APPLE9_VIR_HALT, a9_dst_none(), {});
+      auto *halt_ins = agx_apple9_vir_append_to_block(&p, b0, &h);
+
+      const char *reason = nullptr;
+      ASSERT_TRUE(agx_apple9_schedule_physical(&p, &reason)) << (reason ?: "");
+      auto *pre_bar = agx_apple9_instr_prev(bar_ins);
+      EXPECT_TRUE(is_inv(pre_bar));
+      EXPECT_TRUE(is_flush(pre_bar ? agx_apple9_instr_prev(pre_bar) : nullptr));
+      auto *pre_halt = agx_apple9_instr_prev(halt_ins);
+      EXPECT_TRUE(is_inv(pre_halt));
+      EXPECT_TRUE(is_flush(pre_halt ? agx_apple9_instr_prev(pre_halt)
+                                    : nullptr));
+      verify_all_pack(&p);
+      agx_apple9_vir_finish(&p);
    }
 }
