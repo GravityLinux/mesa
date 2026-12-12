@@ -17,6 +17,7 @@
 #include "util/u_printf.h"
 #include "util/u_thread.h"
 #include "util/vma.h"
+#include "gravity/compiler/agx_apple9_machine.h"
 #include "agx_bo.h"
 #include "agx_hw.h"
 #include "layout.h"
@@ -293,6 +294,12 @@ static inline bool
 agx_is_apple10(const struct agx_device *dev)
 {
    return dev && agx_chip_is_apple10(dev->chip);
+}
+
+static inline enum agx_arch
+agx_device_arch(const struct agx_device *dev)
+{
+   return agx_is_apple10(dev) ? AGX_ARCH_APPLE10 : AGX_ARCH_APPLE9;
 }
 
 static inline bool
