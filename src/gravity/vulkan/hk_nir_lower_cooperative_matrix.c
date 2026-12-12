@@ -962,7 +962,8 @@ bool
 hk_nir_lower_cooperative_matrix_with_staging(nir_shader *nir, bool stage_wg_ab)
 {
    if (nir->info.stage != MESA_SHADER_COMPUTE ||
-       !nir->info.cs.has_cooperative_matrix)
+       !nir->info.cs.has_cooperative_matrix ||
+       !nir_cooperative_matrix_subgroup_count(nir))
       return false;
 
    /* Fold specialization constants and prune dead branches inside decode/

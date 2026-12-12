@@ -746,6 +746,18 @@ hk_compile_shaders_timed(struct vk_device *vk_dev, uint32_t shader_count,
       enum hk_feature_key hk_features = hk_make_feature_key(features);
       nir_shader *nir = info->nir;
 
+      /* Preprocessing leaves unsupported matrices intact. Reject them
+       * before attempting to compile unlowered matrix operations.
+       */
+      if (nir->info.stage == MESA_SHADER_COMPUTE &&
+          nir->info.cs.has_cooperative_matrix && !agx_is_apple10(&dev->dev) &&
+          !nir_cooperative_matrix_subgroup_count(nir)) {
+         for (uint32_t j = 0; j < shader_count; j++)
+            ralloc_free(infos[j].nir);
+         memset(shaders_out, 0, shader_count * sizeof(*shaders_out));
+         return vk_error(dev, VK_ERROR_FEATURE_NOT_PRESENT);
+      }
+
       if (lower_mv_layer)
          hk_lower_multiview(nir, state == NULL /* preserve_existing */);
 

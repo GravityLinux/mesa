@@ -5055,24 +5055,37 @@ choose_wg_subgroup_grid(nir_shader *shader, nir_function_impl *impl,
    *inner_box_cols_out = inner_cols;
 }
 
-static bool
-lower_dimensions(nir_shader *shader, nir_function_impl *impl,
-                 const struct nir_lower_coopmat_args *args)
+/* Each tile needs a complete subgroup. A partial subgroup cannot supply
+ * all lanes, and rounding down would assign it a tile outside the grid.
+ */
+unsigned
+nir_cooperative_matrix_subgroup_count(const nir_shader *shader)
 {
-   void *mem_ctx = ralloc_context(NULL);
-   struct hash_table *split_mats = _mesa_pointer_hash_table_create(mem_ctx);
-   struct hash_table *split_var_info = _mesa_pointer_hash_table_create(mem_ctx);
-   struct set *consumed_instrs = _mesa_pointer_set_create(mem_ctx);
-
-   bool progress = false;
    unsigned wg_x = MAX2(1u, shader->info.workgroup_size[0]);
    unsigned wg_y = MAX2(1u, shader->info.workgroup_size[1]);
    unsigned wg_z = MAX2(1u, shader->info.workgroup_size[2]);
    unsigned sg_size = shader->info.min_subgroup_size;
    if (!sg_size)
       sg_size = shader->info.api_subgroup_size ? shader->info.api_subgroup_size : 32u;
-   unsigned num_sg_mat_per_wg = MAX2(1u, (wg_x * wg_y * wg_z) / sg_size);
 
+   const unsigned threads = wg_x * wg_y * wg_z;
+   return threads % sg_size == 0 ? threads / sg_size : 0;
+}
+
+static bool
+lower_dimensions(nir_shader *shader, nir_function_impl *impl,
+                 const struct nir_lower_coopmat_args *args)
+{
+   const unsigned num_sg_mat_per_wg = nir_cooperative_matrix_subgroup_count(shader);
+   if (!num_sg_mat_per_wg)
+      return false;
+
+   void *mem_ctx = ralloc_context(NULL);
+   struct hash_table *split_mats = _mesa_pointer_hash_table_create(mem_ctx);
+   struct hash_table *split_var_info = _mesa_pointer_hash_table_create(mem_ctx);
+   struct set *consumed_instrs = _mesa_pointer_set_create(mem_ctx);
+
+   bool progress = false;
    unsigned existing_shared_bytes = 0;
    nir_foreach_variable_with_modes(var, shader, nir_var_mem_shared) {
       unsigned size = 0, align = 0;

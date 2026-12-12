@@ -1360,9 +1360,18 @@ test_cm2_wg_multi_muladd_type_reuse(void)
    nir_cmat_store(&b, &g_out2->def, &nir_build_deref_var(&b, c2)->def,
                   nir_imm_int(&b, 32), .matrix_layout = GLSL_MATRIX_LAYOUT_ROW_MAJOR);
 
+   struct nir_lower_coopmat_args args = { .m_gran = 8, .n_gran = 8, .k_gran = 8 };
+   /* Reject a partial final subgroup before rewriting any matrices. */
+   b.shader->info.workgroup_size[0] = 17;
+   b.shader->info.workgroup_size[1] = 15;
+   CHECK(!nir_lower_cooperative_matrix_flexible_dimensions(b.shader, &args));
+   CHECK(!hk_nir_lower_cooperative_matrix(b.shader));
+   b.shader->info.workgroup_size[0] = 16;
+   b.shader->info.workgroup_size[1] = 16;
+   CHECK(nir_cooperative_matrix_subgroup_count(b.shader) == 8);
+
    /* Inspect tensor_load inner_cols right after flexible dimension splitting:
     * a1_src must see c1's inner_cols == 1 while a2_src sees c2's inner_cols == 2. */
-   struct nir_lower_coopmat_args args = { .m_gran = 8, .n_gran = 8, .k_gran = 8 };
    CHECK(nir_lower_cooperative_matrix_flexible_dimensions(b.shader, &args));
    bool saw_ic1 = false, saw_ic2 = false;
    nir_foreach_block(block, impl) {
