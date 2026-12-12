@@ -5,6 +5,7 @@
 
 #pragma once
 
+#include "agx_compile_error.h"
 #include "compiler/nir/nir.h"
 #include "util/shader_stats.h"
 #include "util/u_dynarray.h"
@@ -302,6 +303,8 @@ struct agx_shader_info {
 struct agx_shader_part {
    struct agx_shader_info info;
    void *binary;
+   /* Failure detail for the caller. Not part of the cached shader info. */
+   enum agx_compile_error error;
 };
 
 static inline bool

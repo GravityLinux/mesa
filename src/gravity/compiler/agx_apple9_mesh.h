@@ -491,7 +491,9 @@ bool agx_nir_lower_apple9_mesh(nir_shader *nir,
 
 /* Expand collective grid calls after NIR optimization and validate closed
  * regions before selection. Returns success, including when no calls exist. */
-bool agx_nir_lower_apple9_object_calls(struct nir_shader *nir, const char **reason);
+bool agx_nir_lower_apple9_object_calls(struct nir_shader *nir,
+                                  enum agx_compile_error *error,
+                                  const char **reason);
 
 /* Driver-generated ordinary T1 task NIR. Its draw argument points to three
  * uint32_t mesh group counts passed to launch_mesh_workgroups. Compile through

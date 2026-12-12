@@ -657,12 +657,10 @@ struct vk_graphics_pipeline_state;
 struct vk_depth_stencil_state;
 
 static inline VkResult
-hk_apple9_compile_failure_code(const char *reason)
+hk_apple9_compile_failure_code(enum agx_compile_error error)
 {
-   if (!reason || strstr(reason, "out of memory") != NULL ||
-       strstr(reason, "OOM") != NULL)
-      return VK_ERROR_OUT_OF_HOST_MEMORY;
-   return VK_ERROR_FEATURE_NOT_PRESENT;
+   return error == AGX_COMPILE_OOM ? VK_ERROR_OUT_OF_HOST_MEMORY
+                                   : VK_ERROR_FEATURE_NOT_PRESENT;
 }
 
 bool hk_apple9_zs_writes(const struct vk_depth_stencil_state *ds,

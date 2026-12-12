@@ -169,7 +169,7 @@ hk_apple9_tile_helper(struct hk_device *dev,
                                                 key->count, &part, &reason)) {
          fprintf(stderr, "Apple9 tile helper: %s\n",
                  reason ?: "unsupported shader");
-         *error_out = hk_apple9_compile_failure_code(reason);
+         *error_out = hk_apple9_compile_failure_code(part.error);
          free(part.binary);
          ralloc_free(nir);
          return NULL;

@@ -996,13 +996,6 @@ apple9_prepare_preamble_main(nir_shader *nir)
    return main;
 }
 
-static bool
-apple9_preamble_is_oom_reason(const char *reason)
-{
-   return reason && (strstr(reason, "out of memory") != NULL ||
-                     strstr(reason, "OOM") != NULL);
-}
-
 struct apple9_preamble_candidate {
    nir_shader *main_nir;
    struct agx_shader_part setup;
@@ -1140,15 +1133,12 @@ apple9_try_preamble_setup(nir_shader *nir,
    }
    if (agx_apple9_trace_enabled() && candidate_reason)
       fprintf(stderr, "APPLE9_PREAMBLE_FALLBACK %s\n", candidate_reason);
-   if (oom_reason && apple9_preamble_is_oom_reason(candidate_reason))
-      *oom_reason = candidate_reason;
+   if (oom_reason && setup.error == AGX_COMPILE_OOM)
+      *oom_reason = candidate_reason ?: "out of memory compiling Apple9 setup";
    *setup_spilled =
       setup.info.scratch_size != 0 ||
       (contract && contract->arch == AGX_ARCH_APPLE10 &&
-       candidate_reason &&
-       (strstr(candidate_reason, "spill") != NULL ||
-        strstr(candidate_reason, "GPR") != NULL ||
-        strstr(candidate_reason, "register") != NULL));
+       setup.error == AGX_COMPILE_REGISTER_PRESSURE);
    *preamble_bytes = setup.info.main_size;
    *preamble_words = sizes[nir_preamble_class_general];
    free(setup.binary);
@@ -1250,8 +1240,8 @@ apple9_compile_preamble_main(struct apple9_preamble_candidate *cand,
                                 profile ? &candidate_profile : NULL,
                                 contract, resources, &cand->constants, false,
                                 cost, &candidate_reason)) {
-      if (reason && apple9_preamble_is_oom_reason(candidate_reason))
-         *reason = candidate_reason;
+      if (reason && candidate.error == AGX_COMPILE_OOM)
+         *reason = candidate_reason ?: "out of memory compiling Apple9 main";
       free(candidate.binary);
       return false;
    }
@@ -1457,6 +1447,7 @@ apple9_compile_dag_tail(nir_shader *nir, struct agx_shader_part *out,
       apple9_preamble_candidate_fini(&original);
       if (reason)
          *reason = oom_reason;
+      out->error = AGX_COMPILE_OOM;
       return false;
    }
 
@@ -1502,6 +1493,7 @@ apple9_compile_dag_tail(nir_shader *nir, struct agx_shader_part *out,
          apple9_preamble_candidate_fini(&original);
          if (reason)
             *reason = oom_reason;
+         out->error = AGX_COMPILE_OOM;
          return false;
       }
       /* Cap total full main-shader backend compiles at <= 2: only compile the

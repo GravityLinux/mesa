@@ -1214,6 +1214,13 @@ main(int argc, char **argv)
          free(ccmd);
       }
 
+      CHECK(hk_apple9_compile_failure_code(AGX_COMPILE_OOM) ==
+            VK_ERROR_OUT_OF_HOST_MEMORY);
+      CHECK(hk_apple9_compile_failure_code(AGX_COMPILE_REGISTER_PRESSURE) ==
+            VK_ERROR_FEATURE_NOT_PRESENT);
+      CHECK(hk_apple9_compile_failure_code(AGX_COMPILE_UNSUPPORTED) ==
+            VK_ERROR_FEATURE_NOT_PRESENT);
+
       char *env[] = {"AGX_APPLE9_RCACHE_DIST=1", "HK_APPLE9_COOPMAT2_STAGE=0",
                      "HK_G17G_HW_RESOLVE_S0=0", "HK_NO_HW_RT=0", NULL};
       char *changed[] = {"AGX_APPLE9_RCACHE_DIST=2", "HK_APPLE9_COOPMAT2_STAGE=1",

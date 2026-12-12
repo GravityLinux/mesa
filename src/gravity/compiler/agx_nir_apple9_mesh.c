@@ -1161,7 +1161,9 @@ validate_object_regions(struct exec_list *list, struct object_regions *r)
 }
 
 bool
-agx_nir_lower_apple9_object_calls(nir_shader *nir, const char **reason)
+agx_nir_lower_apple9_object_calls(nir_shader *nir,
+                                  enum agx_compile_error *error,
+                                  const char **reason)
 {
    nir_function_impl *impl = nir_shader_get_entrypoint(nir);
    struct util_dynarray calls = UTIL_DYNARRAY_INIT;
@@ -1216,8 +1218,10 @@ agx_nir_lower_apple9_object_calls(nir_shader *nir, const char **reason)
    util_dynarray_fini(&calls);
 
    struct object_regions r = {.ids = _mesa_pointer_hash_table_create(NULL)};
-   if (!r.ids)
+   if (!r.ids) {
+      *error = AGX_COMPILE_OOM;
       return fail(reason, "out of memory validating object call regions");
+   }
    bool valid = validate_object_regions(&impl->body, &r) && !r.active;
    nir_foreach_block(block, impl) {
       nir_foreach_instr(instr, block) {

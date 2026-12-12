@@ -130,6 +130,7 @@ apple10_g17g_setup_roots(struct agx_apple9_vir_program *p, unsigned root_words,
             };
             if (!agx_apple9_vir_insert_before(p, I, &load)) {
                p->value_count = dst;
+               p->error = AGX_COMPILE_OOM;
                *reason = "out of memory reading a G17G setup root";
                return false;
             }
@@ -139,6 +140,7 @@ apple10_g17g_setup_roots(struct agx_apple9_vir_program *p, unsigned root_words,
          I->immediate = 0;
          if (!agx_apple9_vir_push_src(I, a9_ssa(pairs[pair])) ||
              !agx_apple9_vir_push_src(I, a9_ssa(pairs[pair] + 1))) {
+            p->error = AGX_COMPILE_OOM;
             *reason = "out of memory rewriting a G17G setup root load";
             return false;
          }
@@ -857,8 +859,9 @@ apple9_compile_dag_body(nir_shader *nir, struct agx_shader_part *out,
                         bool preamble, struct apple9_dag_cost *cost,
                         const char **reason)
 {
+   out->error = AGX_COMPILE_UNSUPPORTED;
    apple9_prepare_dag_nir(nir);
-   if (!agx_nir_lower_apple9_object_calls(nir, reason))
+   if (!agx_nir_lower_apple9_object_calls(nir, &out->error, reason))
       return false;
    if (agx_apple9_debug_enabled(AGX_A9_DBG_FINAL_NIR))
       nir_print_shader(nir, apple9_log());
@@ -1039,6 +1042,7 @@ apple9_compile_dag_body(nir_shader *nir, struct agx_shader_part *out,
       lower.block_load_count =
          calloc(MAX2(lower.num_nir_blocks, 1u), sizeof(*lower.block_load_count));
       if (!lower.load_by_def || !lower.block_load_count) {
+         lower.program.error = AGX_COMPILE_OOM;
          *reason = "out of memory indexing Apple9 buffer loads";
          goto fail;
       }
@@ -1086,6 +1090,7 @@ apple9_compile_dag_body(nir_shader *nir, struct agx_shader_part *out,
          lower.entry_vreg[reg] =
             agx_apple9_vir_emit_entry_reg(&lower.program, reg);
          if (lower.entry_vreg[reg] == AGX_APPLE9_VREG_INVALID) {
+            lower.program.error = AGX_COMPILE_OOM;
             *reason = "out of memory emitting Apple9 ABI entry preload";
             goto fail;
          }
@@ -1123,12 +1128,14 @@ apple9_compile_dag_body(nir_shader *nir, struct agx_shader_part *out,
    }
    lower.nir_blocks = calloc(impl->num_blocks, sizeof(*lower.nir_blocks));
    if (!lower.nir_blocks) {
+      lower.program.error = AGX_COMPILE_OOM;
       *reason = "out of memory indexing Apple9 blocks";
       goto fail;
    }
    nir_foreach_block(block, impl) {
       lower.nir_blocks[block->index] = agx_apple9_block_create(&lower.program);
       if (!lower.nir_blocks[block->index]) {
+         lower.program.error = AGX_COMPILE_OOM;
          *reason = "out of memory creating Apple9 blocks";
          goto fail;
       }
@@ -1137,6 +1144,7 @@ apple9_compile_dag_body(nir_shader *nir, struct agx_shader_part *out,
    lower.ssa_map_count = impl->ssa_alloc * APPLE9_SSA_COMPONENTS;
    lower.ssa_to_vreg = malloc(lower.ssa_map_count * sizeof(uint32_t));
    if (lower.ssa_to_vreg == NULL) {
+      lower.program.error = AGX_COMPILE_OOM;
       *reason = "out of memory indexing Apple9 NIR";
       goto fail;
    }
@@ -1313,6 +1321,7 @@ apple9_compile_dag_body(nir_shader *nir, struct agx_shader_part *out,
       goto fail;
 
    if (!agx_apple9_optimize_vir_with_constants(&lower.program, constants)) {
+      lower.program.error = AGX_COMPILE_OOM;
       *reason = "out of memory optimizing Apple9 virtual IR";
       goto fail;
    }
@@ -1338,6 +1347,7 @@ apple9_compile_dag_body(nir_shader *nir, struct agx_shader_part *out,
                           src.value >= AGX_APPLE10_SETUP_GPR_COUNT;
          }
          if (outside) {
+            lower.program.error = AGX_COMPILE_REGISTER_PRESSURE;
             *reason = "G17G setup program uses a register outside its context";
             goto fail;
          }
@@ -1388,6 +1398,7 @@ apple9_compile_dag_body(nir_shader *nir, struct agx_shader_part *out,
    unsigned *vir_offsets =
       malloc(((size_t)lower.program.instruction_count + 1) * sizeof(*vir_offsets));
    if (vir_offsets == NULL) {
+      lower.program.error = AGX_COMPILE_OOM;
       *reason = "out of memory recording Apple9 branch boundaries";
       goto fail;
    }
@@ -1397,6 +1408,7 @@ apple9_compile_dag_body(nir_shader *nir, struct agx_shader_part *out,
    if (apple10) {
       join_entry = apple10_join_block_entry(&lower.program);
       if (!join_entry) {
+         lower.program.error = AGX_COMPILE_OOM;
          *reason = "out of memory recording Apple10 join points";
          util_dynarray_fini(&emitter.bytes);
          free(vir_offsets);
@@ -1421,6 +1433,7 @@ apple9_compile_dag_body(nir_shader *nir, struct agx_shader_part *out,
             if (need != APPLE10_JOIN_NONE) {
                agx_apple10_pack_store_join(&packed, need == APPLE10_JOIN_FULL);
                if (!apple9_emit_packed(&emitter, &packed)) {
+                  lower.program.error = AGX_COMPILE_OOM;
                   *reason = "out of memory emitting Apple10 store join";
                   free(join_entry);
                   util_dynarray_fini(&emitter.bytes);
@@ -1484,6 +1497,7 @@ apple9_compile_dag_body(nir_shader *nir, struct agx_shader_part *out,
             goto fail;
          }
          if (packed.length > 0 && !apple9_emit_packed(&emitter, &packed)) {
+            lower.program.error = AGX_COMPILE_OOM;
             *reason = "out of memory emitting Apple9 machine code";
             free(join_entry);
             util_dynarray_fini(&emitter.bytes);
@@ -1494,6 +1508,7 @@ apple9_compile_dag_body(nir_shader *nir, struct agx_shader_part *out,
              !instruction->u.tex.image_write_only) {
             agx_apple10_pack_store_join(&packed, true);
             if (!apple9_emit_packed(&emitter, &packed)) {
+               lower.program.error = AGX_COMPILE_OOM;
                *reason = "out of memory emitting Apple10 store join";
                free(join_entry);
                util_dynarray_fini(&emitter.bytes);
@@ -1534,6 +1549,7 @@ apple9_compile_dag_body(nir_shader *nir, struct agx_shader_part *out,
       if (join.pub || join.gpr[0] || join.gpr[1] || join.unfenced) {
          agx_apple10_pack_store_join(&packed, true);
          if (!apple9_emit_packed(&emitter, &packed)) {
+            lower.program.error = AGX_COMPILE_OOM;
             *reason = "out of memory emitting Apple10 final store join";
             free(join_entry);
             util_dynarray_fini(&emitter.bytes);
@@ -1652,6 +1668,7 @@ apple9_compile_dag_body(nir_shader *nir, struct agx_shader_part *out,
    }
    if (!lower.object_calls && !lower.has_abi_return &&
        !apple9_emit_stop(&emitter)) {
+      lower.program.error = AGX_COMPILE_OOM;
       *reason = "out of memory emitting Apple9 shader stop";
       util_dynarray_fini(&emitter.bytes);
       goto fail;
@@ -1860,9 +1877,12 @@ apple9_compile_dag_body(nir_shader *nir, struct agx_shader_part *out,
    util_dynarray_fini(&loads);
    util_dynarray_fini(&stores);
    util_dynarray_fini(&atomics);
+   out->error = AGX_COMPILE_OK;
    return true;
 
 fail:
+   if (lower.program.error != AGX_COMPILE_OK)
+      out->error = lower.program.error;
    if (lower.program.error == AGX_COMPILE_OOM && reason && !*reason)
       *reason = "out of memory building Apple9 VIR";
    free(lower.load_by_def);
