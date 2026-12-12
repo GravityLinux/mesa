@@ -125,6 +125,13 @@ void
 apple9_ra_compute_half_values(const struct agx_apple9_vir_program *program,
                               BITSET_WORD *is_half);
 
+static inline unsigned
+val_hweight(const struct agx_apple9_vir_program *p, const BITSET_WORD *is_half,
+            uint32_t v)
+{
+   return (is_half && v < p->value_count && BITSET_TEST(is_half, v)) ? 1u : 2u;
+}
+
 bool
 apple9_ra_lower_phi_edges(struct agx_apple9_vir_program *program,
                           struct agx_apple9_block *const *cfg_blocks,

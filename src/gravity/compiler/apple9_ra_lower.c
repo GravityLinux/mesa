@@ -694,15 +694,9 @@ a9_lower_ssa_mov(struct agx_apple9_vir_program *program,
       } else if (d_mem && !s_mem) {
          ok = a9_emit_phys_spill_store_half(program, ins, ssa_phys_hreg[sv],
                                             mem_slot[dv], num_spills);
-      } else if (!d_mem && s_mem) {
+      } else {
          ok = a9_emit_phys_spill_load_half(program, ins, ssa_phys_hreg[dv],
                                            mem_slot[sv], num_spills);
-      } else {
-         unsigned copy_reg = program->reserved_low_gprs + A9_COPY_REG;
-         ok = a9_emit_phys_spill_load(program, ins, copy_reg,
-                                      mem_slot[sv], num_spills) &&
-              a9_emit_phys_spill_store(program, ins, copy_reg,
-                                       mem_slot[dv], true, num_spills);
       }
       agx_apple9_vir_remove(program, ins);
       return ok;

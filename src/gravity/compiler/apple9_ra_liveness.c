@@ -305,13 +305,6 @@ apple9_ra_flat_bitset_clear_block_vals(const struct agx_apple9_vir_program *p,
       apple9_ra_flat_bitset_clear_instr_vals(p, defs, bits, I);
 }
 
-static inline unsigned
-val_hweight(const struct agx_apple9_vir_program *p,
-            const BITSET_WORD *is_half, uint32_t v)
-{
-   return (is_half && v < p->value_count && BITSET_TEST(is_half, v)) ? 1u : 2u;
-}
-
 unsigned
 apple9_ra_liveness_step_instr(const struct agx_apple9_vir_program *p,
                               struct agx_apple9_vir_instr *const *defs,
@@ -1334,7 +1327,7 @@ apple9_ra_calc_gpr_demand(const struct agx_apple9_vir_program *program,
       unsigned hdemand = hres, late_hkill = 0;
       U_SPARSE_BITSET_FOREACH_SET(&liveness->live_in[b->cfg_index], v) {
          if (!apple9_ra_value_is_mem(spill, v))
-            hdemand += (is_half && v < vcount && BITSET_TEST(is_half, v)) ? 1u : 2u;
+            hdemand += val_hweight(program, is_half, v);
       }
       max_hdemand = MAX2(max_hdemand, hdemand);
 
@@ -1434,10 +1427,7 @@ apple9_ra_calc_gpr_demand(const struct agx_apple9_vir_program *program,
                    ins->dst.comps > 1 && nr_srcs == 1)
                   late_hkill += 2u * ins->dst.comps;
                else
-                  late_hkill += (is_half && src.value < vcount &&
-                                 BITSET_TEST(is_half, src.value))
-                                   ? 1u
-                                   : 2u;
+                  late_hkill += val_hweight(program, is_half, src.value);
             }
          }
 

@@ -27,13 +27,6 @@ is_valid_gpr(const struct agx_apple9_vir_program *p,
           !(pub_defs && BITSET_TEST(pub_defs, v));
 }
 
-static inline int32_t
-val_hweight(const struct agx_apple9_vir_program *p,
-            const BITSET_WORD *is_half, uint32_t v)
-{
-   return (is_half && v < p->value_count && BITSET_TEST(is_half, v)) ? 1 : 2;
-}
-
 #define instr_src_count apple9_ra_instr_src_count
 #define instr_src_val   apple9_ra_instr_src_val
 
@@ -1864,7 +1857,7 @@ apply_vir_schedule(struct agx_apple9_vir_program *p,
    unsigned b = blk->cfg_index, cur_h = 0;
    U_SPARSE_BITSET_FOREACH_SET(&liveness->live_out[b], v) {
       BITSET_SET(work_live, v);
-      cur_h += (unsigned)val_hweight(p, is_half, v);
+      cur_h += val_hweight(p, is_half, v);
    }
    unsigned block_peak_h = cur_h;
    for (struct agx_apple9_vir_instr *I = agx_apple9_block_last_instr(blk);
