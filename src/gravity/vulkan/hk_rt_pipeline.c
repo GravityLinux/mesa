@@ -578,21 +578,9 @@ rt_lower_sysvals_cb(nir_builder *b, nir_intrinsic_instr *intr, void *_ctx)
    return true;
 }
 
-/* Convert nir_lower_shader_calls' load_scratch / store_scratch into global
- * memory accesses into the per-worker RT call stack (stack_base + stack_ptr).
- */
 static bool
-rt_lower_call_scratch_cb(nir_builder *b, nir_intrinsic_instr *intr, void *_v)
+rt_lower_scratch(nir_builder *b, nir_intrinsic_instr *intr, nir_def *base)
 {
-   const struct hk_rt_vars *v = _v;
-   if (intr->intrinsic != nir_intrinsic_load_scratch &&
-       intr->intrinsic != nir_intrinsic_store_scratch)
-      return false;
-
-   b->cursor = nir_before_instr(&intr->instr);
-   nir_def *base = nir_iadd(b, nir_load_var(b, v->stack_base),
-                            nir_u2u64(b, nir_load_var(b, v->stack_ptr)));
-
    if (intr->intrinsic == nir_intrinsic_load_scratch) {
       nir_def *addr = nir_iadd(b, base, nir_u2u64(b, intr->src[0].ssa));
       unsigned align_mul = MAX2(nir_intrinsic_align_mul(intr), 1u);
@@ -626,6 +614,24 @@ rt_lower_call_scratch_cb(nir_builder *b, nir_intrinsic_instr *intr, void *_v)
    return true;
 }
 
+/* Convert nir_lower_shader_calls' load_scratch / store_scratch into global
+ * memory accesses into the per-worker RT call stack (stack_base + stack_ptr).
+ */
+static bool
+rt_lower_call_scratch_cb(nir_builder *b, nir_intrinsic_instr *intr, void *_v)
+{
+   const struct hk_rt_vars *v = _v;
+   if (intr->intrinsic != nir_intrinsic_load_scratch &&
+       intr->intrinsic != nir_intrinsic_store_scratch)
+      return false;
+
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def *base = nir_iadd(b, nir_load_var(b, v->stack_base),
+                            nir_u2u64(b, nir_load_var(b, v->stack_ptr)));
+
+   return rt_lower_scratch(b, intr, base);
+}
+
 /* For direct-inlined rgen (outside CPS): lower load_scratch/store_scratch at
  * fixed constant offset stack_base + HK_RT_STACK_BASE_OFF (payload slot). */
 static bool
@@ -640,37 +646,7 @@ rt_lower_rgen_scratch_cb(nir_builder *b, nir_intrinsic_instr *intr, void *_v)
    nir_def *base = nir_iadd_imm(b, nir_load_var(b, v->stack_base),
                                 HK_RT_STACK_BASE_OFF);
 
-   if (intr->intrinsic == nir_intrinsic_load_scratch) {
-      nir_def *addr = nir_iadd(b, base, nir_u2u64(b, intr->src[0].ssa));
-      unsigned align_mul = MAX2(nir_intrinsic_align_mul(intr), 1u);
-      unsigned align_off = nir_intrinsic_align_offset(intr);
-      unsigned comps = intr->def.num_components;
-      unsigned bits = intr->def.bit_size;
-      nir_def *val;
-      if (bits == 1) {
-         val = nir_i2b(b, nir_load_global(b, comps, 32, addr,
-                                          .align_mul = MAX2(align_mul, 4u),
-                                          .align_offset = align_off));
-      } else {
-         val = nir_load_global(b, comps, bits, addr, .align_mul = align_mul,
-                               .align_offset = align_off);
-      }
-      nir_def_replace(&intr->def, val);
-   } else {
-      nir_def *val = intr->src[0].ssa;
-      nir_def *addr = nir_iadd(b, base, nir_u2u64(b, intr->src[1].ssa));
-      unsigned align_mul = MAX2(nir_intrinsic_align_mul(intr), 1u);
-      unsigned align_off = nir_intrinsic_align_offset(intr);
-      unsigned wmask = nir_intrinsic_write_mask(intr);
-      if (val->bit_size == 1) {
-         val = nir_b2i32(b, val);
-         align_mul = MAX2(align_mul, 4u);
-      }
-      nir_store_global(b, val, addr, .write_mask = wmask,
-                       .align_mul = align_mul, .align_offset = align_off);
-      nir_instr_remove(&intr->instr);
-   }
-   return true;
+   return rt_lower_scratch(b, intr, base);
 }
 
 /* Lower rt_trace_ray / rt_execute_callable / rt_resume inside a CPS part. */
