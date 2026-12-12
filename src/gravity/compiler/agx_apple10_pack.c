@@ -1770,25 +1770,6 @@ pack_select_native(const struct agx_apple9_vir_instr *I, unsigned dst,
    return true;
 }
 
-void
-agx_apple10_pack_store_join(struct agx_apple9_packed_instruction *packed,
-                            bool full)
-{
-   static const uint8_t fence[12] = {
-      0x87, 0x26, 0x00, 0x06, 0x00, 0x04,
-      0x87, 0x1e, 0x00, 0x06, 0x00, 0x00
-   };
-   memset(packed, 0, sizeof(*packed));
-   if (!full) {
-      uint8_t wait[6] = {0x0f, 0x00, 0x00, 0x06, 0x00, 0x00};
-      for (unsigned slot = 1; slot <= 6; ++slot)
-         put_bit(wait, 42 + slot - 1, 1);
-      emit(packed, wait, sizeof(wait));
-      return;
-   }
-   emit(packed, fence, sizeof(fence));
-}
-
 /* Native 18-byte storage image store (1D/2D/1DA/2DA/3D/Cube/CubeArray,
  * 16-bit & 32-bit, float & integer, imm & dynamic LOD).
  * Note: 2D uses bit 27 = 0, bit 91 = 1; 2DA uses bit 27 = 1, bit 91 = 0. */

@@ -5,7 +5,6 @@
 
 #include "agx_compile_apple9_internal.h"
 #include "agx_compile.h"
-#include "agx_apple10_pack.h"
 #include "gravity/debug.h"
 #include "gravity/lib/agx_abi.h"
 #include "agx_nir.h"
@@ -156,150 +155,6 @@ apple10_g17g_setup_roots(struct agx_apple9_vir_program *p, unsigned root_words,
    if (changed)
       agx_apple9_invalidate_uses(p);
    return true;
-}
-
-/* Deferred Apple10 storage image-store join tracking. */
-struct apple10_join_state {
-   uint32_t pub;    /* publications 0..31 still borrowed by a store */
-   uint64_t gpr[2]; /* GPR sources still borrowed by a store */
-   bool unfenced;   /* writeonly store's texture fence is still owed */
-};
-
-enum apple10_join_kind {
-   APPLE10_JOIN_NONE,
-   APPLE10_JOIN_REGISTERS,
-   APPLE10_JOIN_FULL,
-};
-
-static inline bool
-apple10_native_image_store(const struct agx_apple9_vir_instr *ins,
-                           enum agx_arch arch)
-{
-   return arch == AGX_ARCH_APPLE10 && ins->op == AGX_APPLE9_VIR_IMAGE_STORE;
-}
-
-static void
-apple10_join_add_store(struct apple10_join_state *st,
-                       const struct agx_apple9_vir_instr *ins)
-{
-   const unsigned pub_count = agx_apple9_image_store_pub_count(ins);
-   st->unfenced = true;
-   if (ins->nr_srcs > 0 && a9_src_is_pub(a9_src_at(ins, 0))) {
-      const unsigned base = a9_src_at(ins, 0).value;
-      if (base < 32)
-         st->pub |= (uint32_t)(BITFIELD64_MASK(pub_count) << base);
-   }
-   for (unsigned s = pub_count; s < ins->nr_srcs; ++s) {
-      const struct a9_src src = a9_src_at(ins, s);
-      if (a9_src_is_gpr(src) && src.value < 128)
-         st->gpr[src.value / 64] |= BITFIELD64_BIT(src.value % 64);
-   }
-}
-
-static enum apple10_join_kind
-apple10_join_needed(const struct apple10_join_state *st,
-                    const struct agx_apple9_vir_instr *ins)
-{
-   if (!st->pub && !st->gpr[0] && !st->gpr[1] && !st->unfenced)
-      return APPLE10_JOIN_NONE;
-   switch (ins->op) {
-   case AGX_APPLE9_VIR_WORKGROUP_BARRIER:
-   case AGX_APPLE9_VIR_DEVICE_FENCE:
-   case AGX_APPLE9_VIR_DEVICE_ATOMIC:
-   case AGX_APPLE9_VIR_SHARED_ATOMIC:
-   case AGX_APPLE9_VIR_TILE_FENCE:
-   case AGX_APPLE9_VIR_TILE_STORE:
-   case AGX_APPLE9_VIR_BLOCK_IMAGE_STORE:
-   case AGX_APPLE9_VIR_HALT:
-   case AGX_APPLE9_VIR_ABI_RETURN:
-   case AGX_APPLE9_VIR_OBJECT_CALL:
-      return APPLE10_JOIN_FULL;
-   default:
-      break;
-   }
-   if (!a9_dst_valid(ins->dst))
-      return APPLE10_JOIN_NONE;
-   const unsigned n = MAX2((unsigned)ins->dst.comps, 1u);
-   for (unsigned c = 0; c < n; ++c) {
-      const unsigned r = ins->dst.value + c;
-      if (a9_dst_is_pub(ins->dst)) {
-         if (r < 32 && (st->pub & BITFIELD_BIT(r)))
-            return APPLE10_JOIN_REGISTERS;
-      } else if (a9_dst_is_gpr(ins->dst)) {
-         if (r < 128 && (st->gpr[r / 64] & BITFIELD64_BIT(r % 64)))
-            return APPLE10_JOIN_REGISTERS;
-      }
-   }
-   return APPLE10_JOIN_NONE;
-}
-
-static bool
-apple10_join_merge(struct apple10_join_state *dst,
-                   const struct apple10_join_state *src)
-{
-   const bool changed = (src->pub & ~dst->pub) ||
-                        (src->gpr[0] & ~dst->gpr[0]) ||
-                        (src->gpr[1] & ~dst->gpr[1]) ||
-                        (src->unfenced && !dst->unfenced);
-   dst->pub |= src->pub;
-   dst->gpr[0] |= src->gpr[0];
-   dst->gpr[1] |= src->gpr[1];
-   dst->unfenced |= src->unfenced;
-   return changed;
-}
-
-static void
-apple10_join_step(struct apple10_join_state *st,
-                  const struct agx_apple9_vir_instr *ins, enum agx_arch arch)
-{
-   if (ins->op != AGX_APPLE9_VIR_JMP_EXEC_ANY &&
-       ins->op != AGX_APPLE9_VIR_JMP_EXEC_NONE) {
-      const enum apple10_join_kind need = apple10_join_needed(st, ins);
-      if (need != APPLE10_JOIN_NONE) {
-         const bool unfenced = st->unfenced && need != APPLE10_JOIN_FULL;
-         *st = (struct apple10_join_state){0};
-         st->unfenced = unfenced;
-      }
-   }
-   if (apple10_native_image_store(ins, arch)) {
-      apple10_join_add_store(st, ins);
-      if (!ins->u.tex.image_write_only)
-         *st = (struct apple10_join_state){0};
-   }
-}
-
-static struct apple10_join_state *
-apple10_join_block_entry(struct agx_apple9_vir_program *program)
-{
-   unsigned num_blocks = 0;
-   agx_apple9_foreach_block(program, block)
-      block->offset = num_blocks++;
-   struct apple10_join_state *in =
-      calloc(MAX2(num_blocks, 1u), sizeof(*in));
-   if (!in)
-      return NULL;
-
-   bool changed;
-   do {
-      changed = false;
-      unsigned bidx = 0;
-      agx_apple9_foreach_block(program, block) {
-         struct apple10_join_state st = in[bidx];
-         agx_apple9_foreach_instr_in_block(block, ins) {
-            apple10_join_step(&st, ins, program->arch);
-            if ((ins->op == AGX_APPLE9_VIR_JMP_EXEC_ANY ||
-                 ins->op == AGX_APPLE9_VIR_JMP_EXEC_NONE) &&
-                ins->u.cf.branch_target && ins->u.cf.branch_target->placed) {
-               changed |= apple10_join_merge(&in[ins->u.cf.branch_target->offset],
-                                             &st);
-            }
-         }
-         if (block->next)
-            changed |= apple10_join_merge(&in[bidx + 1], &st);
-         ++bidx;
-      }
-   } while (changed);
-   return in;
 }
 
 static bool
@@ -1403,50 +1258,11 @@ apple9_compile_dag_body(nir_shader *nir, struct agx_shader_part *out,
       goto fail;
    }
 
-   struct apple10_join_state join = {0};
-   struct apple10_join_state *join_entry = NULL;
-   if (apple10) {
-      join_entry = apple10_join_block_entry(&lower.program);
-      if (!join_entry) {
-         lower.program.error = AGX_COMPILE_OOM;
-         *reason = "out of memory recording Apple10 join points";
-         util_dynarray_fini(&emitter.bytes);
-         free(vir_offsets);
-         goto fail;
-      }
-   }
-
    unsigned instr_idx = 0;
-   unsigned blk_idx = 0;
    agx_apple9_foreach_block(&lower.program, block) {
       block->offset = emitter.bytes.size;
-      if (apple10)
-         join = join_entry[blk_idx++];
       agx_apple9_foreach_instr_in_block(block, instruction) {
          const unsigned i = instr_idx++;
-         if (apple10) {
-            const enum apple10_join_kind need =
-               instruction->op == AGX_APPLE9_VIR_JMP_EXEC_ANY ||
-               instruction->op == AGX_APPLE9_VIR_JMP_EXEC_NONE
-                  ? APPLE10_JOIN_NONE
-                  : apple10_join_needed(&join, instruction);
-            if (need != APPLE10_JOIN_NONE) {
-               agx_apple10_pack_store_join(&packed, need == APPLE10_JOIN_FULL);
-               if (!apple9_emit_packed(&emitter, &packed)) {
-                  lower.program.error = AGX_COMPILE_OOM;
-                  *reason = "out of memory emitting Apple10 store join";
-                  free(join_entry);
-                  util_dynarray_fini(&emitter.bytes);
-                  free(vir_offsets);
-                  goto fail;
-               }
-               const bool unfenced = join.unfenced && need != APPLE10_JOIN_FULL;
-               join = (struct apple10_join_state){0};
-               join.unfenced = unfenced;
-            }
-            if (apple10_native_image_store(instruction, arch))
-               apple10_join_add_store(&join, instruction);
-         }
          vir_offsets[i] = emitter.bytes.size;
          if (!agx_apple9_pack_vir_instruction_arch(instruction, arch, &packed,
                                                    reason) ||
@@ -1491,7 +1307,6 @@ apple9_compile_dag_body(nir_shader *nir, struct agx_shader_part *out,
             }
             if (*reason == NULL)
                *reason = "Apple9 DAG instruction pack failed";
-            free(join_entry);
             util_dynarray_fini(&emitter.bytes);
             free(vir_offsets);
             goto fail;
@@ -1499,23 +1314,9 @@ apple9_compile_dag_body(nir_shader *nir, struct agx_shader_part *out,
          if (packed.length > 0 && !apple9_emit_packed(&emitter, &packed)) {
             lower.program.error = AGX_COMPILE_OOM;
             *reason = "out of memory emitting Apple9 machine code";
-            free(join_entry);
             util_dynarray_fini(&emitter.bytes);
             free(vir_offsets);
             goto fail;
-         }
-         if (apple10_native_image_store(instruction, arch) &&
-             !instruction->u.tex.image_write_only) {
-            agx_apple10_pack_store_join(&packed, true);
-            if (!apple9_emit_packed(&emitter, &packed)) {
-               lower.program.error = AGX_COMPILE_OOM;
-               *reason = "out of memory emitting Apple10 store join";
-               free(join_entry);
-               util_dynarray_fini(&emitter.bytes);
-               free(vir_offsets);
-               goto fail;
-            }
-            join = (struct apple10_join_state){0};
          }
          if (agx_apple9_trace_enabled()) {
             fprintf(apple9_log(), "APPLE9_VIR i=%u op=%u dst=", i,
@@ -1544,20 +1345,6 @@ apple9_compile_dag_body(nir_shader *nir, struct agx_shader_part *out,
                     instruction->producer_scoreboard_slot);
          }
       }
-   }
-   if (apple10) {
-      if (join.pub || join.gpr[0] || join.gpr[1] || join.unfenced) {
-         agx_apple10_pack_store_join(&packed, true);
-         if (!apple9_emit_packed(&emitter, &packed)) {
-            lower.program.error = AGX_COMPILE_OOM;
-            *reason = "out of memory emitting Apple10 final store join";
-            free(join_entry);
-            util_dynarray_fini(&emitter.bytes);
-            free(vir_offsets);
-            goto fail;
-         }
-      }
-      free(join_entry);
    }
    assert(instr_idx == lower.program.instruction_count);
    vir_offsets[instr_idx] = emitter.bytes.size;

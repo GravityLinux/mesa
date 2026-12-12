@@ -880,6 +880,195 @@ agx_apple9_legalize_waits(struct agx_apple9_vir_program *program,
    return true;
 }
 
+/* Deferred Apple10 storage image-store join tracking. */
+struct apple10_join_state {
+   uint32_t pub;    /* publications 0..31 still borrowed by a store */
+   uint64_t gpr[2]; /* GPR sources still borrowed by a store */
+   bool unfenced;   /* writeonly store's texture fence is still owed */
+};
+
+enum apple10_join_kind {
+   APPLE10_JOIN_NONE,
+   APPLE10_JOIN_REGISTERS,
+   APPLE10_JOIN_FULL,
+   APPLE10_JOIN_AFTER_STORE,
+};
+
+static void
+apple10_join_add_store(struct apple10_join_state *st,
+                       const struct agx_apple9_vir_instr *ins)
+{
+   const unsigned pub_count = agx_apple9_image_store_pub_count(ins);
+   st->unfenced = true;
+   if (ins->nr_srcs > 0 && a9_src_is_pub(a9_src_at(ins, 0))) {
+      const unsigned base = a9_src_at(ins, 0).value;
+      if (base < 32)
+         st->pub |= (uint32_t)(BITFIELD64_MASK(pub_count) << base);
+   }
+   for (unsigned s = pub_count; s < ins->nr_srcs; ++s) {
+      const struct a9_src src = a9_src_at(ins, s);
+      if (a9_src_is_gpr(src) && src.value < 128)
+         st->gpr[src.value / 64] |= BITFIELD64_BIT(src.value % 64);
+   }
+}
+
+static enum apple10_join_kind
+apple10_join_needed(const struct apple10_join_state *st,
+                    const struct agx_apple9_vir_instr *ins)
+{
+   if (!st->pub && !st->gpr[0] && !st->gpr[1] && !st->unfenced)
+      return APPLE10_JOIN_NONE;
+   switch (ins->op) {
+   case AGX_APPLE9_VIR_WORKGROUP_BARRIER:
+   case AGX_APPLE9_VIR_DEVICE_FENCE:
+   case AGX_APPLE9_VIR_DEVICE_ATOMIC:
+   case AGX_APPLE9_VIR_SHARED_ATOMIC:
+   case AGX_APPLE9_VIR_TILE_FENCE:
+   case AGX_APPLE9_VIR_TILE_STORE:
+   case AGX_APPLE9_VIR_BLOCK_IMAGE_STORE:
+   case AGX_APPLE9_VIR_HALT:
+   case AGX_APPLE9_VIR_ABI_RETURN:
+   case AGX_APPLE9_VIR_OBJECT_CALL:
+      return APPLE10_JOIN_FULL;
+   default:
+      break;
+   }
+   if (!a9_dst_valid(ins->dst))
+      return APPLE10_JOIN_NONE;
+   const unsigned n = MAX2((unsigned)ins->dst.comps, 1u);
+   for (unsigned c = 0; c < n; ++c) {
+      const unsigned r = ins->dst.value + c;
+      if (a9_dst_is_pub(ins->dst)) {
+         if (r < 32 && (st->pub & BITFIELD_BIT(r)))
+            return APPLE10_JOIN_REGISTERS;
+      } else if (a9_dst_is_gpr(ins->dst)) {
+         if (r < 128 && (st->gpr[r / 64] & BITFIELD64_BIT(r % 64)))
+            return APPLE10_JOIN_REGISTERS;
+      }
+   }
+   return APPLE10_JOIN_NONE;
+}
+
+static bool
+apple10_join_merge(struct apple10_join_state *dst,
+                   const struct apple10_join_state *src)
+{
+   const bool changed = (src->pub & ~dst->pub) ||
+                        (src->gpr[0] & ~dst->gpr[0]) ||
+                        (src->gpr[1] & ~dst->gpr[1]) ||
+                        (src->unfenced && !dst->unfenced);
+   dst->pub |= src->pub;
+   dst->gpr[0] |= src->gpr[0];
+   dst->gpr[1] |= src->gpr[1];
+   dst->unfenced |= src->unfenced;
+   return changed;
+}
+
+/* A read/write store immediately closes all outstanding stores. A write-only
+ * store can defer its fence, but its physical operands remain borrowed until
+ * a wait. Use the same transfer function for the fixed point and insertion.
+ */
+static enum apple10_join_kind
+apple10_join_step(struct apple10_join_state *st,
+                  const struct agx_apple9_vir_instr *ins)
+{
+   if (ins->op == AGX_APPLE9_VIR_JMP_EXEC_ANY ||
+       ins->op == AGX_APPLE9_VIR_JMP_EXEC_NONE)
+      return APPLE10_JOIN_NONE;
+
+   if (ins->op == AGX_APPLE9_VIR_IMAGE_STORE) {
+      if (ins->u.tex.image_write_only) {
+         apple10_join_add_store(st, ins);
+         return APPLE10_JOIN_NONE;
+      }
+      *st = (struct apple10_join_state){0};
+      return APPLE10_JOIN_AFTER_STORE;
+   }
+
+   enum apple10_join_kind need = apple10_join_needed(st, ins);
+   if (need != APPLE10_JOIN_NONE) {
+      bool unfenced = st->unfenced && need != APPLE10_JOIN_FULL;
+      *st = (struct apple10_join_state){.unfenced = unfenced};
+   }
+   return need;
+}
+
+static bool
+apple10_insert_join(struct agx_apple9_vir_program *program,
+                    struct agx_apple9_block *block,
+                    struct agx_apple9_vir_instr *before,
+                    enum apple10_join_kind kind)
+{
+   if (kind == APPLE10_JOIN_REGISTERS) {
+      struct agx_apple9_vir_instr wait = apple9_make_wait(BITFIELD_MASK(6), false);
+      return agx_apple9_vir_insert_before(program, before, &wait) != NULL;
+   }
+
+   struct agx_apple9_vir_instr fence = {
+      .op = AGX_APPLE9_VIR_DEVICE_FENCE,
+      .dst = a9_dst_none(),
+      .immediate = AGX_APPLE9_FENCE_IMAGE_WRITE,
+   };
+   struct agx_apple9_vir_instr *flush =
+      before ? agx_apple9_vir_insert_before(program, before, &fence)
+             : agx_apple9_vir_append_to_block(program, block, &fence);
+   if (!flush)
+      return false;
+
+   fence.immediate = AGX_APPLE9_FENCE_TEX_INVALIDATE;
+   return agx_apple9_vir_insert_after(program, flush, &fence) != NULL;
+}
+
+static bool
+apple10_join_stores(struct agx_apple9_vir_program *program, unsigned count)
+{
+   struct apple10_join_state *in = calloc(count, sizeof(*in));
+   if (!in)
+      return false;
+
+   /* Propagate along machine edges at the branch itself. Fallthrough may
+    * still execute more instructions in the same physical block.
+    */
+   bool changed;
+   do {
+      changed = false;
+      agx_apple9_foreach_block(program, block) {
+         struct apple10_join_state st = in[block->index];
+         agx_apple9_foreach_instr_in_block(block, ins) {
+            apple10_join_step(&st, ins);
+            if ((ins->op == AGX_APPLE9_VIR_JMP_EXEC_ANY ||
+                 ins->op == AGX_APPLE9_VIR_JMP_EXEC_NONE) &&
+                ins->u.cf.branch_target && ins->u.cf.branch_target->placed)
+               changed |= apple10_join_merge(&in[ins->u.cf.branch_target->index],
+                                             &st);
+         }
+         if (block->next)
+            changed |= apple10_join_merge(&in[block->next->index], &st);
+      }
+   } while (changed);
+
+   bool success = false;
+   agx_apple9_foreach_block(program, block) {
+      struct apple10_join_state st = in[block->index];
+      agx_apple9_foreach_instr_in_block_safe(block, ins) {
+         enum apple10_join_kind need = apple10_join_step(&st, ins);
+         if (need == APPLE10_JOIN_NONE)
+            continue;
+         struct agx_apple9_vir_instr *before =
+            need == APPLE10_JOIN_AFTER_STORE ? agx_apple9_instr_next(ins) : ins;
+         if (!apple10_insert_join(program, block, before, need))
+            goto out;
+      }
+      if (!block->next && st.unfenced &&
+          !apple10_insert_join(program, block, NULL, APPLE10_JOIN_FULL))
+         goto out;
+   }
+   success = true;
+out:
+   free(in);
+   return success;
+}
+
 /* Schedule the final physical stream in-place: allocation can introduce earlier
  * uses, register reuse and scratch traffic that do not exist in the original
  * SSA. Pending producers flow forward across execution-mask changes and forward
@@ -1266,6 +1455,14 @@ agx_apple9_schedule_physical(struct agx_apple9_vir_program *program,
    if (!agx_apple9_legalize_waits(program, reason))
       goto cleanup;
    apple10_mark_mma16_chains(program);
+
+   /* Insert the standalone all-slot wait after wait folding, so it cannot
+    * merge with a neighbouring register-only wait or move across a fence.
+    */
+   if (has_img_store && program->arch == AGX_ARCH_APPLE10 &&
+       !apple10_join_stores(program, count))
+      goto cleanup;
+
    program->dependencies_finalized = true;
    success = true;
 cleanup:

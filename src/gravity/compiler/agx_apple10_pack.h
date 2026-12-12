@@ -47,9 +47,6 @@ bool agx_apple10_encode_branch(uint8_t bytes[10], bool any,
 bool agx_apple10_encode_mma16(uint8_t bytes[AGX_APPLE10_MMA16_BYTES],
                               const struct agx_apple10_mma16 *m);
 
-void agx_apple10_pack_store_join(struct agx_apple9_packed_instruction *packed,
-                                 bool full);
-
 #ifdef __cplusplus
 }
 #endif
