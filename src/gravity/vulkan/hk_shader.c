@@ -89,22 +89,6 @@
 static uint64_t hk_compiler_env_hash_value;
 static once_flag hk_compiler_env_hash_once = ONCE_FLAG_INIT;
 
-/* Environment knobs whose value changes generated code: their values key the
- * shader caches. Keep this list next to the knobs; any other AGX_* or
- * HK_APPLE9_* variable (traces, dumps, statistics, runtime switches, or a
- * codegen knob missing here) keys the caches by name only, so output paths
- * never split them while an unlisted knob still does, conservatively.
- * AGX_MESA_DEBUG is keyed by its active codegen bits rather than raw text so
- * non-codegen or compiled-out flags never split the cache.
- */
-static const char *const hk_codegen_env[] = {
-   "HK_APPLE9_NATIVE_MESH",
-   "HK_APPLE9_NATIVE_OBJECT",
-   "HK_APPLE9_GS_NATIVE",
-   "HK_APPLE9_TESS_NATIVE",
-   "HK_APPLE9_TESS_MULTIPATCH",
-};
-
 /* These controls change diagnostics, memory backing, when a variant is
  * compiled, or command recording/submission. They do not change shader code.
  * Keep them available for runtime investigations without splitting caches. */
@@ -127,20 +111,18 @@ hk_env_named(const char *var, const char *const *names, unsigned count)
    return false;
 }
 
-/* How an environment entry keys the caches: 0 not at all, 1 by name, 2 by
- * value. */
-static unsigned
-hk_env_key_kind(const char *var)
+/* Unknown tuning options conservatively key by their full NAME=VALUE. */
+static bool
+hk_codegen_env(const char *var)
 {
-   if (strncmp(var, "AGX_", 4) && strncmp(var, "HK_APPLE9_", 10))
-      return 0;
-   if (agx_apple9_is_debug_env(var) ||
-       hk_env_named(var, hk_ignored_env, ARRAY_SIZE(hk_ignored_env)))
-      return 0;
+   if (strncmp(var, "AGX_", 4) && strncmp(var, "HK_APPLE9_", 10) &&
+       strncmp(var, "HK_G17G_", 8) && strncmp(var, "HK_NO_HW_RT=", 12))
+      return false;
+
    /* AGX_MESA_DEBUG is hashed via active parsed codegen bits below. */
-   if (!strncmp(var, "AGX_MESA_DEBUG=", 15) || !strcmp(var, "AGX_MESA_DEBUG"))
-      return 0;
-   return hk_env_named(var, hk_codegen_env, ARRAY_SIZE(hk_codegen_env)) ? 2 : 1;
+   return strncmp(var, "AGX_MESA_DEBUG=", 15) &&
+          !agx_apple9_is_debug_env(var) &&
+          !hk_env_named(var, hk_ignored_env, ARRAY_SIZE(hk_ignored_env));
 }
 
 static int
@@ -185,25 +167,22 @@ hk_hash_apple9_native_mesh_abi(struct mesa_blake3 *ctx)
    _mesa_blake3_update(ctx, abi, sizeof(abi));
 }
 
-static void
-hk_compiler_env_hash_init(void)
+uint64_t
+hk_compiler_env_hash(char *const *env)
 {
-   extern char **environ;
    const uint64_t dbg_codegen = agx_get_compiler_debug() & AGX_DBG_SPILL;
    unsigned count = 0;
-   for (char **e = environ; e && *e; ++e)
-      count += hk_env_key_kind(*e) != 0;
+   for (char *const *e = env; e && *e; ++e)
+      count += hk_codegen_env(*e);
    if (!count && !dbg_codegen && !hk_apple9_native_mesh_enabled())
-      return;
+      return 0;
 
    const char **vars = count ? malloc(count * sizeof(*vars)) : NULL;
-   if (count && !vars) {
-      hk_compiler_env_hash_value = ~0ull;
-      return;
-   }
+   if (count && !vars)
+      return ~0ull;
    unsigned n = 0;
-   for (char **e = environ; e && *e && n < count; ++e) {
-      if (hk_env_key_kind(*e))
+   for (char *const *e = env; e && *e && n < count; ++e) {
+      if (hk_codegen_env(*e))
          vars[n++] = *e;
    }
    if (n > 1)
@@ -211,13 +190,9 @@ hk_compiler_env_hash_init(void)
 
    struct mesa_blake3 ctx;
    _mesa_blake3_init(&ctx);
-   for (unsigned i = 0; i < n; ++i) {
-      /* Name-only knobs hash "NAME", value knobs "NAME=VALUE". */
-      const size_t len = hk_env_key_kind(vars[i]) == 2 ? strlen(vars[i])
-                                                       : strcspn(vars[i], "=");
-      _mesa_blake3_update(&ctx, vars[i], len);
-      _mesa_blake3_update(&ctx, "", 1);
-   }
+   for (unsigned i = 0; i < n; ++i)
+      _mesa_blake3_update(&ctx, vars[i], strlen(vars[i]) + 1);
+
    if (dbg_codegen) {
       _mesa_blake3_update(&ctx, "AGX_MESA_DEBUG", sizeof("AGX_MESA_DEBUG"));
       _mesa_blake3_update(&ctx, &dbg_codegen, sizeof(dbg_codegen));
@@ -226,8 +201,17 @@ hk_compiler_env_hash_init(void)
       hk_hash_apple9_native_mesh_abi(&ctx);
    blake3_hash hash;
    _mesa_blake3_final(&ctx, hash);
-   memcpy(&hk_compiler_env_hash_value, hash, sizeof(hk_compiler_env_hash_value));
+   uint64_t value;
+   memcpy(&value, hash, sizeof(value));
    free(vars);
+   return value;
+}
+
+static void
+hk_compiler_env_hash_init(void)
+{
+   extern char **environ;
+   hk_compiler_env_hash_value = hk_compiler_env_hash(environ);
 }
 
 static void

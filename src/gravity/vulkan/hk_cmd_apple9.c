@@ -69,6 +69,7 @@ struct hk_apple9_tile_helper {
 struct hk_tile_helper_disk_key {
    uint32_t magic;
    uint32_t chip;
+   uint64_t compiler_flags;
    struct agx_apple9_tilebuffer_key key;
 };
 
@@ -132,6 +133,7 @@ hk_apple9_tile_helper(struct hk_device *dev,
       memset(&dk, 0, sizeof(dk));
       dk.magic = HK_TILE_HELPER_DISK_MAGIC;
       dk.chip = (uint32_t)dev->dev.chip;
+      dk.compiler_flags = hk_physical_device_compiler_flags(hk_device_physical(dev));
       dk.key = *key;
       disk_cache_compute_key(disk_cache, &dk, sizeof(dk), disk_key);
 

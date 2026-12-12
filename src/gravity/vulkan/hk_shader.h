@@ -774,6 +774,9 @@ hk_pre_gs_variant(struct hk_api_shader *obj)
 extern const struct vk_device_shader_ops hk_device_shader_ops;
 
 uint64_t
+hk_compiler_env_hash(char *const *env);
+
+uint64_t
 hk_physical_device_compiler_flags(const struct hk_physical_device *pdev);
 
 static inline nir_address_format

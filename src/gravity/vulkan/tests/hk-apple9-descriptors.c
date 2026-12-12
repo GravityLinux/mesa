@@ -1214,6 +1214,21 @@ main(int argc, char **argv)
          free(ccmd);
       }
 
+      char *env[] = {"AGX_APPLE9_RCACHE_DIST=1", "HK_APPLE9_COOPMAT2_STAGE=0",
+                     "HK_G17G_HW_RESOLVE_S0=0", "HK_NO_HW_RT=0", NULL};
+      char *changed[] = {"AGX_APPLE9_RCACHE_DIST=2", "HK_APPLE9_COOPMAT2_STAGE=1",
+                         "HK_G17G_HW_RESOLVE_S0=1", "HK_NO_HW_RT=1"};
+      uint64_t key = hk_compiler_env_hash(env);
+      for (unsigned i = 0; i < ARRAY_SIZE(changed); ++i) {
+         char *saved = env[i];
+         env[i] = changed[i];
+         CHECK(hk_compiler_env_hash(env) != key);
+         env[i] = saved;
+      }
+      char *reordered[] = {env[3], env[2], env[1], env[0],
+                           "HK_APPLE9_MESH_ROUTE_LOG=1", NULL};
+      CHECK(hk_compiler_env_hash(reordered) == key);
+
       /* Verify G17G compiler cache key is distinct from G16G/G17P and does not
        * collide with native_mesh (bit 57). */
       pdev.dev.chip = AGX_CHIP_G16G;
