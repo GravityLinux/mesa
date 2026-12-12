@@ -9,6 +9,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+DEBUG_GET_ONCE_OPTION(native_mesh_override, "HK_APPLE9_NATIVE_MESH", NULL)
 DEBUG_GET_ONCE_BOOL_OPTION(native_mesh, "HK_APPLE9_NATIVE_MESH", true)
 DEBUG_GET_ONCE_BOOL_OPTION(native_gs, "HK_APPLE9_GS_NATIVE", true)
 DEBUG_GET_ONCE_BOOL_OPTION(native_tess, "HK_APPLE9_TESS_NATIVE", true)
@@ -51,7 +52,7 @@ hk_apple9_native_mesh_available_device(struct hk_device *dev)
 {
    if (!dev || !agx_has_native_mesh(&dev->dev)) {
       if (dev && hk_apple9_native_mesh_enabled() &&
-          getenv("HK_APPLE9_NATIVE_MESH") != NULL &&
+          debug_get_option_native_mesh_override() != NULL &&
           !(dev->dev.params.features & DRM_ASAHI_FEATURE_NATIVE_MESH)) {
          static bool warned_disabled;
          if (!p_atomic_xchg(&warned_disabled, true))

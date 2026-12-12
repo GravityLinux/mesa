@@ -8,6 +8,7 @@
 #include "gravity/compiler/agx_apple9_profile.h"
 #include "nir_builder.h"
 #include "util/hash_table.h"
+#include "util/u_debug.h"
 
 /* Apple9 (G16G) executes 8x8x8 SIMD-group MMA across all 32 lanes with a
  * single uniform layout across A, B, C, and D and across all element types.
@@ -958,7 +959,7 @@ lower_cmat_impl(nir_function_impl *impl, struct hk_lower_cmat_ctx *ctx)
 }
 
 bool
-hk_nir_lower_cooperative_matrix(nir_shader *nir)
+hk_nir_lower_cooperative_matrix_with_staging(nir_shader *nir, bool stage_wg_ab)
 {
    if (nir->info.stage != MESA_SHADER_COMPUTE ||
        !nir->info.cs.has_cooperative_matrix)
@@ -989,8 +990,6 @@ hk_nir_lower_cooperative_matrix(nir_shader *nir)
          break;
    }
 
-   const char *stage_env = getenv("HK_APPLE9_COOPMAT2_STAGE");
-   bool stage_wg_ab = !stage_env || atoi(stage_env) != 0;
 
    struct nir_lower_coopmat_args args = {
       .m_gran = HK_APPLE9_CMAT_DIM,
@@ -1026,4 +1025,17 @@ hk_nir_lower_cooperative_matrix(nir_shader *nir)
 
    _mesa_hash_table_destroy(ctx.type_mapping, NULL);
    return progress;
+}
+
+DEBUG_GET_ONCE_OPTION(coopmat_stage, "HK_APPLE9_COOPMAT2_STAGE", "1")
+
+bool
+hk_nir_lower_cooperative_matrix(nir_shader *nir)
+{
+   if (nir->info.stage != MESA_SHADER_COMPUTE ||
+       !nir->info.cs.has_cooperative_matrix)
+      return false;
+
+   return hk_nir_lower_cooperative_matrix_with_staging(
+      nir, atoi(debug_get_option_coopmat_stage()) != 0);
 }

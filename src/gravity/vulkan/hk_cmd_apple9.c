@@ -2245,6 +2245,7 @@ hk_apple9_set_index_fetch(struct agx_apple9_render_pipeline *pipeline,
          : MIN2(range - offset, (uint64_t)draw.b.count[0] * pipeline->index_size);
 }
 
+DEBUG_GET_ONCE_BOOL_OPTION(hw_resolve_s0, "HK_G17G_HW_RESOLVE_S0", false)
 DEBUG_GET_ONCE_BOOL_OPTION(native_ppp_delta, "HK_APPLE9_NATIVE_PPP_DELTA", true)
 
 static void
@@ -2301,7 +2302,7 @@ hk_apple9_prepare_hw_resolve(struct hk_cmd_buffer *cmd,
        * on silicon (CTS multisample_resolve *_uint/_sint); resolve those
        * through the meta path unless HK_G17G_HW_RESOLVE_S0=1. */
       if (sample0 && agx_is_apple10(&hk_cmd_buffer_device(cmd)->dev) &&
-          !debug_get_bool_option("HK_G17G_HW_RESOLVE_S0", false))
+          !debug_get_option_hw_resolve_s0())
          continue;
       if ((!sample0 && !average) || !rview)
          continue;

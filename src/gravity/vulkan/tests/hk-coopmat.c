@@ -100,7 +100,8 @@ count_alu_op(nir_shader *nir, nir_op op)
 }
 
 static void
-lower_and_compile_compute(nir_shader *nir, unsigned *out_load_shared_32,
+lower_and_compile_compute_with_staging(nir_shader *nir, bool stage_wg_ab,
+                          unsigned *out_load_shared_32,
                           unsigned *out_load_shared_16,
                           unsigned *out_store_shared_32,
                           unsigned *out_store_shared_16,
@@ -112,7 +113,8 @@ lower_and_compile_compute(nir_shader *nir, unsigned *out_load_shared_32,
 
    NIR_PASS(_, nir, nir_lower_global_vars_to_local);
    bool lowered_cmat = false;
-   NIR_PASS(lowered_cmat, nir, hk_nir_lower_cooperative_matrix);
+   NIR_PASS(lowered_cmat, nir, hk_nir_lower_cooperative_matrix_with_staging,
+            stage_wg_ab);
    nir_validate_shader(nir, "after hk_nir_lower_cooperative_matrix");
    if (lowered_cmat || nir->info.cs.has_cooperative_matrix) {
       NIR_PASS(_, nir, nir_opt_dce);
@@ -191,6 +193,13 @@ lower_and_compile_compute(nir_shader *nir, unsigned *out_load_shared_32,
       *out_gprs = part.info.nr_gprs;
 
    free(part.binary);
+}
+
+static void
+lower_and_compile_compute(nir_shader *nir, unsigned *ld32, unsigned *ld16,
+                          unsigned *st32, unsigned *st16, unsigned *gprs)
+{
+   lower_and_compile_compute_with_staging(nir, true, ld32, ld16, st32, st16, gprs);
 }
 
 static void
@@ -1807,22 +1816,16 @@ build_cm2_wg_stage_gemm(unsigned M, unsigned N, unsigned K, unsigned wg_size,
 static void
 test_cm2_wg_cooperative_ab_staging(void)
 {
-   const char *saved = getenv("HK_APPLE9_COOPMAT2_STAGE");
-   char saved_buf[32] = {0};
-   if (saved)
-      snprintf(saved_buf, sizeof(saved_buf), "%s", saved);
-
    /* 15a: f16 64x64x32 on WG=256 (4x2 grid): staged vs unstaged comparison. */
-   setenv("HK_APPLE9_COOPMAT2_STAGE", "0", 1);
    nir_shader *unstaged = build_cm2_wg_stage_gemm(64, 64, 32, 256, false, 0);
-   lower_and_compile_compute(unstaged, NULL, NULL, NULL, NULL, NULL);
+   lower_and_compile_compute_with_staging(unstaged, false, NULL, NULL, NULL,
+                                          NULL, NULL);
    unsigned unstaged_gload_bytes = count_global_load_bytes(unstaged);
    unsigned unstaged_shared = unstaged->info.shared_size;
    CHECK(unstaged_shared == 0);
    CHECK(count_intrinsics(unstaged, nir_intrinsic_cmat_muladd_agx) == 32);
    ralloc_free(unstaged);
 
-   setenv("HK_APPLE9_COOPMAT2_STAGE", "1", 1);
    nir_shader *staged = build_cm2_wg_stage_gemm(64, 64, 32, 256, false, 0);
    lower_and_compile_compute(staged, NULL, NULL, NULL, NULL, NULL);
    unsigned staged_gload_bytes = count_global_load_bytes(staged);
@@ -1907,11 +1910,6 @@ test_cm2_wg_cooperative_ab_staging(void)
       CHECK(count_intrinsics(rolled, nir_intrinsic_store_shared) > 0);
       ralloc_free(rolled);
    }
-
-   if (saved)
-      setenv("HK_APPLE9_COOPMAT2_STAGE", saved_buf, 1);
-   else
-      unsetenv("HK_APPLE9_COOPMAT2_STAGE");
 }
 
 /* Case 16: Tensor clamp upper-bound must use unsigned comparison (nir_uge) so
