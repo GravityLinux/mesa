@@ -570,12 +570,19 @@ hk_apple9_build_cull_prolog(struct hk_device *dev, const void *key_ptr,
 }
 
 static struct hk_apple9_cull_prolog *
-hk_apple9_get_cull_prolog(struct hk_device *dev,
-                          const struct agx_apple9_cull_prolog_key *key)
+hk_apple9_get_cull_prolog(struct hk_device *dev, bool mask, unsigned count,
+                          uint8_t cf_base, bool standalone)
 {
+   struct agx_apple9_cull_prolog_key key;
+   memset(&key, 0, sizeof(key));
+   key.arch = agx_device_arch(&dev->dev);
+   key.mask = mask;
+   key.count = (uint8_t)count;
+   key.cf_base = cf_base;
+   key.standalone = standalone;
    return hk_apple9_part_cache_get(dev, &dev->apple9_cull_prologs,
                                    hk_apple9_cull_prolog_hash,
-                                   hk_apple9_cull_prolog_equal, key,
+                                   hk_apple9_cull_prolog_equal, &key,
                                    hk_apple9_build_cull_prolog, NULL);
 }
 
@@ -624,12 +631,17 @@ hk_apple9_build_stipple_prolog(struct hk_device *dev, const void *key_ptr,
 }
 
 static struct hk_apple9_stipple_prolog *
-hk_apple9_get_stipple_prolog(struct hk_device *dev,
-                             const struct agx_apple9_stipple_prolog_key *key)
+hk_apple9_get_stipple_prolog(struct hk_device *dev, uint8_t cf_base,
+                             bool standalone)
 {
+   struct agx_apple9_stipple_prolog_key key;
+   memset(&key, 0, sizeof(key));
+   key.arch = agx_device_arch(&dev->dev);
+   key.cf_base = cf_base;
+   key.standalone = standalone;
    return hk_apple9_part_cache_get(dev, &dev->apple9_stipple_prologs,
                                    hk_apple9_stipple_prolog_hash,
-                                   hk_apple9_stipple_prolog_equal, key,
+                                   hk_apple9_stipple_prolog_equal, &key,
                                    hk_apple9_build_stipple_prolog, NULL);
 }
 
@@ -2938,24 +2950,15 @@ hk_apple9_draw_impl(struct hk_cmd_buffer *cmd, uint32_t draw_id,
       struct hk_apple9_cull_prolog *cull_p = NULL;
       struct hk_apple9_stipple_prolog *stipple_p = NULL;
       if (need_cull_prolog) {
-         struct agx_apple9_cull_prolog_key ckey;
-         memset(&ckey, 0, sizeof(ckey));
-         ckey.arch = agx_device_arch(&dev->dev);
-         ckey.mask = cull_mask;
-         ckey.count = (uint8_t)cull_count;
-         ckey.cf_base = cull_cf_base;
-         ckey.standalone = null_trivial && !need_stipple_prolog;
-         cull_p = hk_apple9_get_cull_prolog(dev, &ckey);
+         cull_p = hk_apple9_get_cull_prolog(
+            dev, cull_mask, cull_count, cull_cf_base,
+            null_trivial && !need_stipple_prolog);
          if (!cull_p)
             UNSUPPORTED();
       }
       if (need_stipple_prolog) {
-         struct agx_apple9_stipple_prolog_key skey;
-         memset(&skey, 0, sizeof(skey));
-         skey.arch = agx_device_arch(&dev->dev);
-         skey.cf_base = stipple_cf_base;
-         skey.standalone = null_trivial;
-         stipple_p = hk_apple9_get_stipple_prolog(dev, &skey);
+         stipple_p =
+            hk_apple9_get_stipple_prolog(dev, stipple_cf_base, null_trivial);
          if (!stipple_p)
             UNSUPPORTED();
       }
@@ -3063,24 +3066,14 @@ hk_apple9_draw_impl(struct hk_cmd_buffer *cmd, uint32_t draw_id,
       struct hk_apple9_stipple_prolog *stipple_p = NULL;
       struct hk_apple9_stats_prolog *stats_p = NULL;
       if (need_cull_prolog) {
-         struct agx_apple9_cull_prolog_key ckey;
-         memset(&ckey, 0, sizeof(ckey));
-         ckey.arch = agx_device_arch(&dev->dev);
-         ckey.mask = cull_mask;
-         ckey.count = (uint8_t)cull_count;
-         ckey.cf_base = cull_cf_base;
-         ckey.standalone = false;
-         cull_p = hk_apple9_get_cull_prolog(dev, &ckey);
+         cull_p = hk_apple9_get_cull_prolog(
+            dev, cull_mask, cull_count, cull_cf_base, false);
          if (!cull_p)
             UNSUPPORTED();
       }
       if (need_stipple_prolog) {
-         struct agx_apple9_stipple_prolog_key skey;
-         memset(&skey, 0, sizeof(skey));
-         skey.arch = agx_device_arch(&dev->dev);
-         skey.cf_base = stipple_cf_base;
-         skey.standalone = false;
-         stipple_p = hk_apple9_get_stipple_prolog(dev, &skey);
+         stipple_p =
+            hk_apple9_get_stipple_prolog(dev, stipple_cf_base, false);
          if (!stipple_p)
             UNSUPPORTED();
       }
@@ -3290,24 +3283,14 @@ hk_apple9_draw_impl(struct hk_cmd_buffer *cmd, uint32_t draw_id,
       struct hk_apple9_cull_prolog *cull_p = NULL;
       struct hk_apple9_stipple_prolog *stipple_p = NULL;
       if (need_cull_prolog) {
-         struct agx_apple9_cull_prolog_key ckey;
-         memset(&ckey, 0, sizeof(ckey));
-         ckey.arch = agx_device_arch(&dev->dev);
-         ckey.mask = cull_mask;
-         ckey.count = (uint8_t)cull_count;
-         ckey.cf_base = cull_cf_base;
-         ckey.standalone = false;
-         cull_p = hk_apple9_get_cull_prolog(dev, &ckey);
+         cull_p = hk_apple9_get_cull_prolog(
+            dev, cull_mask, cull_count, cull_cf_base, false);
          if (!cull_p)
             UNSUPPORTED();
       }
       if (need_stipple_prolog) {
-         struct agx_apple9_stipple_prolog_key skey;
-         memset(&skey, 0, sizeof(skey));
-         skey.arch = agx_device_arch(&dev->dev);
-         skey.cf_base = stipple_cf_base;
-         skey.standalone = false;
-         stipple_p = hk_apple9_get_stipple_prolog(dev, &skey);
+         stipple_p =
+            hk_apple9_get_stipple_prolog(dev, stipple_cf_base, false);
          if (!stipple_p)
             UNSUPPORTED();
       }
