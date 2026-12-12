@@ -622,7 +622,7 @@ void
 agx_apple9_set_compute_barrier(void *record, unsigned record_size)
 {
    uint8_t *tail = (uint8_t *)record + record_size - 4;
-   apple9_put_u32(tail, 0x60000160);
+   apple9_put_u32(tail, agx_apple9_compute_barrier_word(false));
 }
 
 const char *

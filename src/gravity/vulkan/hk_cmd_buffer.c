@@ -474,6 +474,19 @@ hk_BeginCommandBuffer(VkCommandBuffer commandBuffer,
    return VK_SUCCESS;
 }
 
+struct hk_cdm_caps
+hk_cdm_caps_for_chip(enum agx_chip chip)
+{
+   static const struct hk_cdm_caps caps[] = {
+      [AGX_CHIP_G16G] = {
+         .narrow_junction = true,
+         .fixed_alias_drain = true,
+      },
+   };
+
+   return (unsigned)chip < ARRAY_SIZE(caps) ? caps[chip] : (struct hk_cdm_caps){0};
+}
+
 void
 hk_cmd_record_narrow_cdm_barrier(struct hk_cmd_buffer *cmd, uint32_t *word)
 {
@@ -490,17 +503,17 @@ hk_cmd_upgrade_narrow_cdm_barriers(struct hk_cmd_buffer *cmd,
                                    const struct hk_device *dev)
 {
    /* Monotonic upgrade levels derived from a single atomic decision:
-    *   0 = 0x60000160 (same-VA compute barrier)
-    *   1 = 0x60000170 (G16G fixed-mapping VA-alias drain)
+    *   0 = same-VA compute barrier
+    *   1 = fixed-mapping VA-alias drain
     *   2 = full agx_cdm_barrier (sparse page rebinds, RO shadow, non-G16G) */
-   const bool use_0x170 = hk_apple9_va_alias_uses_0x170(dev);
-   const uint32_t target_level = use_0x170 ? 1u : 2u;
+   const bool drain_aliases = hk_cdm_can_drain_aliases(dev);
+   const uint32_t target_level = drain_aliases ? 1u : 2u;
    if (!cmd->cdm_narrow_barriers.size ||
        __atomic_load_n(&cmd->cdm_narrow_upgraded, __ATOMIC_ACQUIRE) >= target_level)
       return;
 
-   uint32_t alias_barrier = 0x60000170u;
-   if (!use_0x170)
+   uint32_t alias_barrier = agx_apple9_compute_barrier_word(true);
+   if (!drain_aliases)
       agx_cdm_barrier(&alias_barrier, dev->dev.chip);
    util_dynarray_foreach(&cmd->cdm_narrow_barriers, uint32_t *, word) {
       __atomic_store_n(*word, alias_barrier, __ATOMIC_RELAXED);
@@ -508,15 +521,11 @@ hk_cmd_upgrade_narrow_cdm_barriers(struct hk_cmd_buffer *cmd,
    __atomic_store_n(&cmd->cdm_narrow_upgraded, target_level, __ATOMIC_RELEASE);
 }
 
-void
-hk_cs_merge_cdm(struct hk_cs *a, const struct hk_cs *b,
-                const struct hk_device *dev)
+bool
+hk_cdm_junction_barrier(const struct hk_device *dev, const struct hk_cs *a,
+                        const struct hk_cs *b, const void *end, uint32_t *word)
 {
-   assert(a->type == HK_CS_CDM && b->type == HK_CS_CDM);
-   assert(a->cmd == b->cmd);
-   assert(!a->timestamp.end.handle);
-
-   /* On G16 the compute-only barrier orders every same-VA shader-to-shader
+   /* The compute-only barrier orders every same-VA shader-to-shader
     * dependency and makes its writes visible, so a junction followed by
     * compute in the same firmware command needs no drain. Consumers outside
     * it run in later commands, behind the merged stream's own final flush, so
@@ -528,22 +537,30 @@ hk_cs_merge_cdm(struct hk_cs *a, const struct hk_cs *b,
     * for sparse page rebinds / RO shadow / other chips) because Apple9's
     * shader cache is virtually tagged.
     */
-   if (a->end_flush && b->end_flush &&
-       (uint8_t *)a->end_flush + AGX_CDM_BARRIER_LENGTH ==
-          (uint8_t *)a->current &&
-       !b->head_indirect && !a->meta && !b->meta &&
-       !a->uses_rt && !b->uses_rt &&
-       dev->dev.chip == AGX_CHIP_G16G) {
-      if (hk_device_has_va_alias(dev)) {
-         const uint32_t word = hk_apple9_va_alias_barrier_word(dev);
-         *a->end_flush = word;
-         if (word == 0x60000170u)
-            hk_cmd_record_narrow_cdm_barrier(a->cmd, a->end_flush);
-      } else {
-         *a->end_flush = 0x60000160;
-         hk_cmd_record_narrow_cdm_barrier(a->cmd, a->end_flush);
-      }
-   }
+   if (!a->end_flush || !b->end_flush ||
+       (const uint8_t *)a->end_flush + AGX_CDM_BARRIER_LENGTH != end ||
+       b->head_indirect || a->meta || b->meta || a->uses_rt || b->uses_rt ||
+       !hk_cdm_caps_for_chip(dev->dev.chip).narrow_junction)
+      return false;
+
+   const bool alias = hk_device_has_va_alias(dev);
+   if (alias && !hk_cdm_can_drain_aliases(dev))
+      return false;
+
+   *word = agx_apple9_compute_barrier_word(alias);
+   return true;
+}
+
+void
+hk_cs_merge_cdm(struct hk_cs *a, const struct hk_cs *b,
+                const struct hk_device *dev)
+{
+   assert(a->type == HK_CS_CDM && b->type == HK_CS_CDM);
+   assert(a->cmd == b->cmd);
+   assert(!a->timestamp.end.handle);
+
+   if (hk_cdm_junction_barrier(dev, a, b, a->current, a->end_flush))
+      hk_cmd_record_narrow_cdm_barrier(a->cmd, a->end_flush);
 
    /* Prefer inline copy when b is single-chunk and fits in a's remaining tail:
     * avoids a GPU stream-link jump and keeps !a->stream_linked so the merged

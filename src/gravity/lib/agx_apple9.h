@@ -457,6 +457,12 @@ bool agx_apple9_emit_indirect_dispatch(
    bool indirect_local, const struct agx_apple9_compute_profile *profile,
    bool barrier);
 
+static inline uint32_t
+agx_apple9_compute_barrier_word(bool drain_va_aliases)
+{
+   return 0x60000160u | (drain_va_aliases ? (1u << 4) : 0u);
+}
+
 /* Replace the trailing barrier of a dispatch record emitted with one by the
  * compute-only barrier (0x160 in the barrier bits): it orders the following
  * dispatches and makes this one's writes visible to them, but doesn't drain.

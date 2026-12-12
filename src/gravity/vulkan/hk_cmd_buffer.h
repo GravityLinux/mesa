@@ -910,31 +910,24 @@ void hk_cmd_record_narrow_cdm_barrier(struct hk_cmd_buffer *cmd,
 void hk_cmd_upgrade_narrow_cdm_barriers(struct hk_cmd_buffer *cmd,
                                         const struct hk_device *dev);
 
-/*
- * Helper to merge two compute control streams, concatenating the second control
- * stream to the first one. Must sync with hk_cs.
- */
+struct hk_cdm_caps {
+   bool narrow_junction;
+   bool fixed_alias_drain;
+};
+
+struct hk_cdm_caps hk_cdm_caps_for_chip(enum agx_chip chip);
+
 static inline bool
-hk_apple9_va_alias_uses_0x170(const struct hk_device *dev)
+hk_cdm_can_drain_aliases(const struct hk_device *dev)
 {
-   /* Silicon-proven on T8132/G16G (T10e/T10f): 0x60000170 (0x60000160 | BIT(4))
-    * drains virtually-tagged compute caches across fixed-mapping VA aliases.
-    * Keep the full flush for sparse residency / RO-shadow / sparse-rebind
-    * aliases (where freshly rebound sparse pages need additional invalidate
-    * bits beyond BIT(4)) and on chips where cross-VA ordering is not probed. */
-   return dev->dev.chip == AGX_CHIP_G16G &&
+   /* Sparse rebinds and RO shadow mappings require a full invalidate. */
+   return hk_cdm_caps_for_chip(dev->dev.chip).fixed_alias_drain &&
           !hk_device_needs_sparse_cdm_full_flush(dev);
 }
 
-static inline uint32_t
-hk_apple9_va_alias_barrier_word(const struct hk_device *dev)
-{
-   if (hk_apple9_va_alias_uses_0x170(dev))
-      return 0x60000170u;
-   uint32_t full;
-   agx_cdm_barrier(&full, dev->dev.chip);
-   return full;
-}
+bool hk_cdm_junction_barrier(const struct hk_device *dev, const struct hk_cs *a,
+                             const struct hk_cs *b, const void *end,
+                             uint32_t *word);
 
 void hk_cs_merge_cdm(struct hk_cs *a, const struct hk_cs *b,
                      const struct hk_device *dev);

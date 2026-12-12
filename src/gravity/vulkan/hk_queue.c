@@ -2267,17 +2267,10 @@ queue_submit(struct hk_device *dev, struct hk_queue *queue,
                   goto fail_build;
                }
                memcpy(dst, cmerge.tail_cs->start, prefix_bytes);
+               uint32_t barrier;
                if (prefix_bytes >= AGX_CDM_BARRIER_LENGTH &&
-                   (uint8_t *)cmerge.tail_cs->end_flush +
-                         AGX_CDM_BARRIER_LENGTH ==
-                      (uint8_t *)tail_term &&
-                   !cs->head_indirect && !cmerge.tail_cs->meta && !cs->meta &&
-                   !cmerge.tail_cs->uses_rt && !cs->uses_rt &&
-                   dev->dev.chip == AGX_CHIP_G16G) {
-                  uint32_t barrier =
-                     hk_device_has_va_alias(dev)
-                        ? hk_apple9_va_alias_barrier_word(dev)
-                        : 0x60000160u;
+                   hk_cdm_junction_barrier(dev, cmerge.tail_cs, cs, tail_term,
+                                           &barrier)) {
                   memcpy(dst + prefix_bytes - AGX_CDM_BARRIER_LENGTH, &barrier,
                          sizeof(barrier));
                }

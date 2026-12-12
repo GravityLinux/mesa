@@ -63,21 +63,16 @@ hk_cdm_compute_barrier(struct hk_device *dev, struct hk_cs *cs)
    assert(cs->current + AGX_CDM_BARRIER_LENGTH < cs->end &&
           "caller must ensure space");
 
-   if (hk_device_has_va_alias(dev)) {
-      if (!hk_apple9_va_alias_uses_0x170(dev)) {
-         hk_cdm_cache_flush(dev, cs);
-         return;
-      }
-      uint32_t *barrier = (uint32_t *)cs->current;
-      cs->current = agx_cdm_barrier(cs->current, dev->dev.chip);
-      *barrier = 0x60000170u;
-      hk_cmd_record_narrow_cdm_barrier(cs->cmd, barrier);
-   } else {
-      uint32_t *barrier = (uint32_t *)cs->current;
-      cs->current = agx_cdm_barrier(cs->current, dev->dev.chip);
-      *barrier = 0x60000160u;
-      hk_cmd_record_narrow_cdm_barrier(cs->cmd, barrier);
+   const bool alias = hk_device_has_va_alias(dev);
+   if (alias && !hk_cdm_can_drain_aliases(dev)) {
+      hk_cdm_cache_flush(dev, cs);
+      return;
    }
+
+   uint32_t *barrier = (uint32_t *)cs->current;
+   cs->current = agx_cdm_barrier(cs->current, dev->dev.chip);
+   *barrier = agx_apple9_compute_barrier_word(alias);
+   hk_cmd_record_narrow_cdm_barrier(cs->cmd, barrier);
    cs->stats.flushes++;
    cs->cdm_dirty = true;
    cs->cdm_compute_barrier = true;
@@ -511,12 +506,13 @@ hk_apple9_dispatch(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
          agx_cdm_barrier(tail, dev->dev.chip);
          full_tail_flush = true;
       } else if (hk_device_has_va_alias(dev)) {
-         const uint32_t word = hk_apple9_va_alias_barrier_word(dev);
-         *tail = word;
-         if (word == 0x60000170u)
+         if (hk_cdm_can_drain_aliases(dev)) {
+            *tail = agx_apple9_compute_barrier_word(true);
             hk_cmd_record_narrow_cdm_barrier(cmd, tail);
-         else
+         } else {
+            agx_cdm_barrier(tail, dev->dev.chip);
             full_tail_flush = true;
+         }
       } else {
          agx_apple9_set_compute_barrier(cs->current, record_size);
          hk_cmd_record_narrow_cdm_barrier(cmd, tail);
