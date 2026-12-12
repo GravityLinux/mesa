@@ -17,6 +17,7 @@
 #include "util/u_dynarray.h"
 
 #include "agx_apple9_machine.h"
+#include "agx_compile_error.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -1590,8 +1591,7 @@ struct agx_apple9_vir_program {
    unsigned value_count;
    /* Fragment execution can update depth/stencil without explicit stores. */
    bool fragment_shader;
-   /* Set whenever a VIR instruction, block, or value-table allocation fails. */
-   bool oom;
+   enum agx_compile_error error;
    /* Hardware-reserved low GPR prefix (e.g. 4 for G17G setup r0..r3). */
    uint8_t reserved_low_gprs;
    /* Optional explicit GPR cap (0 = full architectural count for arch). */
@@ -1608,6 +1608,13 @@ struct agx_apple9_vir_program {
    unsigned scratch_size; /* Total bytes per invocation, rounded to 16. */
    unsigned spill_slots;
 };
+
+static inline const char *
+agx_apple9_oom(struct agx_apple9_vir_program *program, const char *message)
+{
+   program->error = AGX_COMPILE_OOM;
+   return message;
+}
 
 void agx_apple9_invalidate_uses(struct agx_apple9_vir_program *program);
 bool agx_apple9_analyze_uses(struct agx_apple9_vir_program *program);
@@ -2234,7 +2241,7 @@ bool agx_apple9_allocate_publications(struct agx_apple9_vir_program *program,
                                       const char **reason);
 
 bool
-agx_apple9_validate_mesh_control(const struct agx_apple9_vir_program *program,
+agx_apple9_validate_mesh_control(struct agx_apple9_vir_program *program,
                                 const char **reason);
 
 static inline bool

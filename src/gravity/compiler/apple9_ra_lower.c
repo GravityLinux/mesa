@@ -767,7 +767,8 @@ apple9_ra_lower_to_physical_vir(struct agx_apple9_vir_program *program,
    uint32_t *imm_val = memctx ? rzalloc_array(memctx, uint32_t, valloc) : NULL;
    if (!is_imm || !imm_val) {
       ralloc_free(memctx);
-      *error = "out of memory allocating physical immediate map";
+      *error = agx_apple9_oom(
+         program, "out of memory allocating physical immediate map");
       return false;
    }
    for (struct agx_apple9_block *b = program->blocks; b; b = b->next) {
@@ -801,7 +802,7 @@ apple9_ra_lower_to_physical_vir(struct agx_apple9_vir_program *program,
       uint64_t (*pcopy_live)[4] = NULL;
       if (!a9_compute_block_pcopy_live(b, vcount, ssa_phys_hreg, is_half, spill,
                                        reserved, &pcopy_live)) {
-         program->oom = true;
+         program->error = AGX_COMPILE_OOM;
          ok = false;
          break;
       }
@@ -942,7 +943,7 @@ apple9_ra_lower_to_physical_vir(struct agx_apple9_vir_program *program,
             if (ins->nr_srcs > 0) {
                struct apple9_ra_copy *copies = calloc(ins->nr_srcs, sizeof(*copies));
                if (!copies) {
-                  program->oom = true;
+                  program->error = AGX_COMPILE_OOM;
                   ok = false;
                   break;
                }
@@ -1069,13 +1070,14 @@ apple9_ra_lower_to_physical_vir(struct agx_apple9_vir_program *program,
    ralloc_free(memctx);
    agx_apple9_invalidate_uses(program);
    if (!ok) {
-      *error = program->oom
+      *error = program->error == AGX_COMPILE_OOM
                   ? "out of memory lowering VIR instructions to physical form"
                   : "failed lowering VIR instructions to physical form";
       return false;
    }
    if (!a9_remove_empty_else(program)) {
-      *error = "out of memory removing empty else arms";
+      *error = agx_apple9_oom(
+         program, "out of memory removing empty else arms");
       return false;
    }
 

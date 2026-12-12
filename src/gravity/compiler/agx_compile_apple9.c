@@ -1792,9 +1792,7 @@ apple9_compile_dag_body(nir_shader *nir, struct agx_shader_part *out,
          fprintf(apple9_log(), "%02x", ((const uint8_t *)emitter.bytes.data)[i]);
       fprintf(apple9_log(), "\n");
    }
-   /* nr_gprs is the architectural GPR high-water mark for Apple9.  Keep the
-    * established minimum tier, but do not collapse every program using r16+
-    * back to the old 16-register capture tier. */
+   /* Report the architectural GPR high-water mark, with a minimum of 8. */
    out->info.nr_gprs = MAX2(lower.program.max_phys_gpr + 1, 8);
    out->info.scratch_size = lower.program.scratch_size;
    out->info.local_size = nir->info.shared_size;
@@ -1865,8 +1863,7 @@ apple9_compile_dag_body(nir_shader *nir, struct agx_shader_part *out,
    return true;
 
 fail:
-   if (lower.program.oom && reason &&
-       (!*reason || !strstr(*reason, "out of memory")))
+   if (lower.program.error == AGX_COMPILE_OOM && reason && !*reason)
       *reason = "out of memory building Apple9 VIR";
    free(lower.load_by_def);
    free(lower.block_load_count);

@@ -267,7 +267,8 @@ apple9_dag_emit(struct apple9_dag_lower *lower, enum agx_apple9_vir_opcode op,
    uint32_t value =
       agx_apple9_vir_emit(&lower->program, op, src, nr_srcs, immediate);
    if (value == AGX_APPLE9_VREG_INVALID)
-      lower->reason = "out of memory building Apple9 virtual IR";
+      lower->reason = agx_apple9_oom(
+         &lower->program, "out of memory building Apple9 virtual IR");
    return value;
 }
 
@@ -470,7 +471,7 @@ apple9_attach_indirect_address(struct agx_apple9_vir_program *program,
    ins->u.mem.global = true;
    if (!agx_apple9_vir_push_src(ins, a9_ssa(address)) ||
        !agx_apple9_vir_push_src(ins, a9_ssa(address + 1))) {
-      program->oom = true;
+      program->error = AGX_COMPILE_OOM;
       return false;
    }
    agx_apple9_invalidate_uses(program);
@@ -2022,7 +2023,7 @@ apple9_lower_dag_scalar(struct apple9_dag_lower *lower, nir_scalar scalar)
          }
          for (unsigned h = 0; h < handle_count; ++h) {
             if (!agx_apple9_vir_push_src(sample, a9_ssa(handles[h]))) {
-               lower->program.oom = true;
+               lower->program.error = AGX_COMPILE_OOM;
                return AGX_APPLE9_VREG_INVALID;
             }
          }
@@ -5126,13 +5127,13 @@ apple9_emit_block(struct apple9_dag_lower *lower, struct util_dynarray *stores,
                agx_apple9_block_last_instr(lower->program.current_block);
             sample->u.tex.texture_bindless = true;
             if (!agx_apple9_vir_push_src(sample, a9_ssa(tex_handle))) {
-               lower->program.oom = true;
+               lower->program.error = AGX_COMPILE_OOM;
                return false;
             }
             if (bindless_sampler) {
                sample->u.tex.sampler_bindless = true;
                if (!agx_apple9_vir_push_src(sample, a9_ssa(sampler_handle))) {
-                  lower->program.oom = true;
+                  lower->program.error = AGX_COMPILE_OOM;
                   return false;
                }
             }
@@ -5216,7 +5217,7 @@ apple9_emit_block(struct apple9_dag_lower *lower, struct util_dynarray *stores,
                struct a9_src *slot =
                   util_dynarray_grow(&lower->abi_outputs, struct a9_src, 1);
                if (!slot) {
-                  lower->program.oom = true;
+                  lower->program.error = AGX_COMPILE_OOM;
                   return false;
                }
                *slot = a9_abi_src(value, base + c);

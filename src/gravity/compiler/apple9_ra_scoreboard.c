@@ -868,6 +868,7 @@ agx_apple9_legalize_waits(struct agx_apple9_vir_program *program,
          } else {
             struct agx_apple9_vir_instr wait = apple9_make_wait(mask, reg_only);
             if (!agx_apple9_vir_insert_before(program, ins, &wait)) {
+               program->error = AGX_COMPILE_OOM;
                if (reason)
                   *reason = "out of memory legalizing Apple9 instruction wait_mask";
                return false;
@@ -1270,7 +1271,8 @@ agx_apple9_schedule_physical(struct agx_apple9_vir_program *program,
 cleanup:
    /* Every failure path above is a host allocation failure unless expansion set a reason. */
    if (!success && reason && !*reason)
-      *reason = "out of memory scheduling Apple9 physical completions";
+      *reason = agx_apple9_oom(
+         program, "out of memory scheduling Apple9 physical completions");
    free(successors);
    free(position);
    free(header);

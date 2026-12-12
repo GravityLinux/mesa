@@ -235,7 +235,8 @@ apple9_emit_jump(struct apple9_dag_lower *lower, nir_block *block,
           &lower->program, AGX_APPLE9_VIR_PREDICATE_COMPARE, sources, 2,
           AGX_APPLE9_PREDICATE_EXT_IEQ |
              AGX_APPLE9_PREDICATE_BANK(break_bank))) {
-      lower->reason = "out of memory emitting an Apple9 unconditional break predicate";
+      lower->reason = agx_apple9_oom(
+         &lower->program, "out of memory emitting an Apple9 unconditional break predicate");
       return false;
    }
    agx_apple9_block_last_instr(lower->program.current_block)->u.pred.form =
@@ -247,7 +248,8 @@ apple9_emit_jump(struct apple9_dag_lower *lower, nir_block *block,
    if (ok)
       lower->cache.zero_vreg = AGX_APPLE9_VREG_INVALID;
    if (!ok)
-      lower->reason = "out of memory emitting an Apple9 loop break";
+      lower->reason = agx_apple9_oom(
+         &lower->program, "out of memory emitting an Apple9 loop break");
    return ok;
 }
 
@@ -370,7 +372,8 @@ apple9_emit_condition_predicate(struct apple9_dag_lower *lower,
    if (!agx_apple9_vir_emit_side_effect(
           &lower->program, AGX_APPLE9_VIR_PREDICATE_COMPARE, sources,
           ARRAY_SIZE(sources), plan.immediate)) {
-      lower->reason = "out of memory emitting an Apple9 predicate comparison";
+      lower->reason = agx_apple9_oom(
+         &lower->program, "out of memory emitting an Apple9 predicate comparison");
       return false;
    }
    struct agx_apple9_vir_instr *pred_ins =
@@ -404,7 +407,8 @@ apple9_emit_exec_mask(struct apple9_dag_lower *lower, bool push, bool invert)
       agx_apple9_block_last_instr(lower->program.current_block)
          ->local_control = true;
    if (!ok)
-      lower->reason = "out of memory emitting an Apple9 execution-mask operation";
+      lower->reason = agx_apple9_oom(
+         &lower->program, "out of memory emitting an Apple9 execution-mask operation");
    return ok;
 }
 
@@ -419,7 +423,8 @@ apple9_emit_exec_mask_else(struct apple9_dag_lower *lower)
       agx_apple9_block_last_instr(lower->program.current_block)
          ->local_control = true;
    if (!ok)
-      lower->reason = "out of memory emitting an Apple9 execution-mask else";
+      lower->reason = agx_apple9_oom(
+         &lower->program, "out of memory emitting an Apple9 execution-mask else");
    return ok;
 }
 
@@ -463,7 +468,8 @@ apple9_prepare_phis(struct apple9_dag_lower *lower, nir_block *merge)
          uint32_t merge_vreg = agx_apple9_vir_emit_phi_canonical(
             &lower->program, lower->nir_blocks[merge->index], 0);
          if (merge_vreg == AGX_APPLE9_VREG_INVALID) {
-            lower->reason = "out of memory allocating an Apple9 phi value";
+            lower->reason = agx_apple9_oom(
+               &lower->program, "out of memory allocating an Apple9 phi value");
             return false;
          }
          lower->ssa_to_vreg[key] = merge_vreg;
@@ -514,7 +520,8 @@ apple9_emit_phi_copies_for_edge(struct apple9_dag_lower *lower,
          struct apple9_phi_edge *edge =
             util_dynarray_grow(&lower->phi_edges, struct apple9_phi_edge, 1);
          if (unlikely(!edge)) {
-            lower->reason = "out of memory recording Apple9 phi incoming edge";
+            lower->reason = agx_apple9_oom(
+               &lower->program, "out of memory recording Apple9 phi incoming edge");
             return false;
          }
          *edge = (struct apple9_phi_edge){
@@ -535,7 +542,8 @@ apple9_finalize_phis(struct apple9_dag_lower *lower)
 {
    struct agx_apple9_vir_program *program = &lower->program;
    if (!agx_apple9_vir_build_logical_cfg(program)) {
-      lower->reason = "out of memory building Apple9 logical CFG";
+      lower->reason = agx_apple9_oom(
+         &lower->program, "out of memory building Apple9 logical CFG");
       return false;
    }
    if (!lower->has_phis)
@@ -544,8 +552,8 @@ apple9_finalize_phis(struct apple9_dag_lower *lower)
    struct agx_apple9_vir_instr **phi_by_value =
       calloc(MAX2(program->value_count, 1), sizeof(*phi_by_value));
    if (!phi_by_value) {
-      program->oom = true;
-      lower->reason = "out of memory wiring Apple9 phi operands";
+      lower->reason = agx_apple9_oom(
+         &lower->program, "out of memory wiring Apple9 phi operands");
       return false;
    }
 
@@ -562,8 +570,8 @@ apple9_finalize_phis(struct apple9_dag_lower *lower)
          phi_by_value[ins->dst.value] = ins;
          unsigned num_preds = blk->cfg_active ? blk->num_cfg_preds : 0;
          if (!agx_apple9_vir_phi_alloc_srcs(ins, num_preds)) {
-            program->oom = true;
-            lower->reason = "out of memory allocating Apple9 phi operands";
+            lower->reason = agx_apple9_oom(
+               &lower->program, "out of memory allocating Apple9 phi operands");
             ok = false;
             goto done;
          }
@@ -630,7 +638,7 @@ apple9_emit_loop_mask_op(struct apple9_dag_lower *lower,
    if (ok)
       lower->cache.zero_vreg = AGX_APPLE9_VREG_INVALID;
    if (!ok)
-      lower->reason = failure;
+      lower->reason = agx_apple9_oom(&lower->program, failure);
    return ok;
 }
 
@@ -639,7 +647,8 @@ apple9_emit_loop_backedge(struct apple9_dag_lower *lower,
                           struct agx_apple9_block *header)
 {
    if (!a9_branch(&lower->program, AGX_APPLE9_VIR_JMP_EXEC_ANY, header)) {
-      lower->reason = "out of memory emitting an Apple9 loop backedge";
+      lower->reason = agx_apple9_oom(
+         &lower->program, "out of memory emitting an Apple9 loop backedge");
       return false;
    }
    return true;
@@ -687,7 +696,8 @@ apple9_emit_loop(struct apple9_dag_lower *lower, struct util_dynarray *stores,
    struct agx_apple9_block *header_block = lower->nir_blocks[header->index];
    struct agx_apple9_block *exit_block = agx_apple9_block_create(&lower->program);
    if (!header_block || !exit_block) {
-      lower->reason = "out of memory creating Apple9 loop blocks";
+      lower->reason = agx_apple9_oom(
+         &lower->program, "out of memory creating Apple9 loop blocks");
       return false;
    }
    agx_apple9_block_begin(&lower->program, header_block);
@@ -805,7 +815,8 @@ apple9_emit_skip(struct apple9_dag_lower *lower, struct exec_list *arm,
    *target = agx_apple9_block_create(&lower->program);
    if (!*target ||
        !a9_branch(&lower->program, AGX_APPLE9_VIR_JMP_EXEC_NONE, *target)) {
-      lower->reason = "out of memory emitting an Apple9 forward branch";
+      lower->reason = agx_apple9_oom(
+         &lower->program, "out of memory emitting an Apple9 forward branch");
       return false;
    }
    return true;
@@ -905,7 +916,8 @@ apple9_try_emit_direct_loop_break(struct apple9_dag_lower *lower, nir_if *nif,
    if (remaining_cost > APPLE9_SKIP_COST &&
        !a9_branch(&lower->program, AGX_APPLE9_VIR_JMP_EXEC_NONE,
                   lower->loop->exit_block)) {
-      lower->reason = "out of memory emitting an Apple9 loop exit skip";
+      lower->reason = agx_apple9_oom(
+         &lower->program, "out of memory emitting an Apple9 loop exit skip");
       return false;
    }
 

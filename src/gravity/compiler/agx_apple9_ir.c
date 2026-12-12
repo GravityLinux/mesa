@@ -76,7 +76,7 @@ agx_apple9_block_create(struct agx_apple9_vir_program *program)
    struct agx_apple9_block *block = calloc(1, sizeof(*block));
    if (!block) {
       if (program)
-         program->oom = true;
+         program->error = AGX_COMPILE_OOM;
       return NULL;
    }
    block->program = program;
@@ -99,7 +99,7 @@ agx_apple9_block_begin(struct agx_apple9_vir_program *program,
                        &block->instructions, link) {
       if (program->instruction_count >= AGX_APPLE9_MAX_INSTRUCTIONS ||
           pre_count >= AGX_APPLE9_MAX_INSTRUCTIONS - program->instruction_count) {
-         program->oom = true;
+         program->error = AGX_COMPILE_OOM;
          return;
       }
       ++pre_count;
@@ -132,7 +132,7 @@ apple9_cfg_add_edge(struct agx_apple9_block *from, struct agx_apple9_block *to)
             to->cfg_preds, (to->num_cfg_preds + 1) * sizeof(*to->cfg_preds));
          if (!preds) {
             if (from->program)
-               from->program->oom = true;
+               from->program->error = AGX_COMPILE_OOM;
             return false;
          }
          to->cfg_preds = preds;
@@ -168,7 +168,7 @@ agx_apple9_vir_build_logical_cfg(struct agx_apple9_vir_program *program)
 
    struct hash_table *nir_blocks = _mesa_pointer_hash_table_create(NULL);
    if (!nir_blocks) {
-      program->oom = true;
+      program->error = AGX_COMPILE_OOM;
       return false;
    }
 
@@ -181,7 +181,7 @@ agx_apple9_vir_build_logical_cfg(struct agx_apple9_vir_program *program)
       if (b->nir && !_mesa_hash_table_search(nir_blocks, b->nir)) {
          if (!_mesa_hash_table_insert(nir_blocks, b->nir, b)) {
             _mesa_hash_table_destroy(nir_blocks, NULL);
-            program->oom = true;
+            program->error = AGX_COMPILE_OOM;
             return false;
          }
       }
@@ -222,7 +222,7 @@ agx_apple9_vir_build_logical_cfg(struct agx_apple9_vir_program *program)
    if (!reachable || !stack) {
       free(reachable);
       free(stack);
-      program->oom = true;
+      program->error = AGX_COMPILE_OOM;
       return false;
    }
    unsigned sp = 0;
@@ -335,7 +335,7 @@ apple9_vir_rebind_block(struct agx_apple9_vir_program *program,
    if (node->block->placed != dest->placed) {
       if (dest->placed) {
          if (program->instruction_count >= AGX_APPLE9_MAX_INSTRUCTIONS) {
-            program->oom = true;
+            program->error = AGX_COMPILE_OOM;
             return false;
          }
          ++program->instruction_count;
@@ -436,17 +436,17 @@ apple9_vir_alloc_node(struct agx_apple9_vir_program *program,
    if (program->instruction_count >= AGX_APPLE9_MAX_INSTRUCTIONS ||
        program->unplaced_instructions >=
           AGX_APPLE9_MAX_INSTRUCTIONS - program->instruction_count) {
-      program->oom = true;
+      program->error = AGX_COMPILE_OOM;
       return NULL;
    }
    struct apple9_instruction_node *node = calloc(1, sizeof(*node));
    if (!node) {
-      program->oom = true;
+      program->error = AGX_COMPILE_OOM;
       return NULL;
    }
    if (!agx_apple9_vir_copy_instr(&node->instruction, ins)) {
       free(node);
-      program->oom = true;
+      program->error = AGX_COMPILE_OOM;
       return NULL;
    }
    node->block = block;
@@ -771,20 +771,20 @@ agx_apple9_vir_append_instruction(struct agx_apple9_vir_program *program)
    if (program->instruction_count >= AGX_APPLE9_MAX_INSTRUCTIONS ||
        program->unplaced_instructions >=
           AGX_APPLE9_MAX_INSTRUCTIONS - program->instruction_count) {
-      program->oom = true;
+      program->error = AGX_COMPILE_OOM;
       return NULL;
    }
    if (!program->current_block) {
       struct agx_apple9_block *block = agx_apple9_block_create(program);
       if (!block) {
-         program->oom = true;
+         program->error = AGX_COMPILE_OOM;
          return NULL;
       }
       agx_apple9_block_begin(program, block);
    }
    struct apple9_instruction_node *node = calloc(1, sizeof(*node));
    if (!node) {
-      program->oom = true;
+      program->error = AGX_COMPILE_OOM;
       return NULL;
    }
    node->block = program->current_block;
@@ -828,7 +828,7 @@ a9_emit_srcs(struct agx_apple9_vir_program *program,
       agx_apple9_vir_remove(program, instruction);
       if (dest_components)
          program->value_count = dest;
-      program->oom = true;
+      program->error = AGX_COMPILE_OOM;
       return NULL;
    }
    if (dest_components && op == AGX_APPLE9_VIR_DEVICE_LOAD)
@@ -1671,7 +1671,7 @@ agx_apple9_vir_emit_phi_instr(struct agx_apple9_vir_program *program,
 
    if (!agx_apple9_vir_phi_alloc_srcs(phi, num_preds)) {
       agx_apple9_vir_remove(program, phi);
-      program->oom = true;
+      program->error = AGX_COMPILE_OOM;
       return NULL;
    }
    return phi;
@@ -1909,7 +1909,7 @@ agx_apple9_vir_emit_abi_return_srcs(struct agx_apple9_vir_program *program,
    if (count > 0) {
       if (ret->nr_srcs == 0) {
          if (!agx_apple9_vir_alloc_srcs(ret, count)) {
-            program->oom = true;
+            program->error = AGX_COMPILE_OOM;
             return false;
          }
          for (unsigned i = 0; i < count; ++i)
@@ -1917,7 +1917,7 @@ agx_apple9_vir_emit_abi_return_srcs(struct agx_apple9_vir_program *program,
       } else {
          for (unsigned i = 0; i < count; ++i) {
             if (!agx_apple9_vir_push_src(ret, srcs[i])) {
-               program->oom = true;
+               program->error = AGX_COMPILE_OOM;
                return false;
             }
          }
@@ -1942,7 +1942,7 @@ agx_apple9_analyze_uses(struct agx_apple9_vir_program *program)
       return true;
    struct agx_apple9_use_analysis *a = calloc(1, sizeof(*a));
    if (!a) {
-      program->oom = true;
+      program->error = AGX_COMPILE_OOM;
       return false;
    }
    unsigned values = MAX2(program->value_count, 1), uses = 0;
@@ -1956,7 +1956,7 @@ agx_apple9_analyze_uses(struct agx_apple9_vir_program *program)
    a->last = calloc(values, sizeof(*a->last));
    a->uses = calloc(MAX2(uses, 1), sizeof(*a->uses));
    if (!a->definitions || !a->first || !a->last || !a->uses) {
-      program->oom = true;
+      program->error = AGX_COMPILE_OOM;
       goto fail;
    }
    unsigned cursor = 0;
@@ -2163,12 +2163,13 @@ agx_apple9_texture_handoff(const struct agx_apple9_vir_program *program,
 }
 
 static bool
-agx_apple9_validate_value_files(const struct agx_apple9_vir_program *program,
+agx_apple9_validate_value_files(struct agx_apple9_vir_program *program,
                                 const char **reason)
 {
    unsigned vwords = program->value_count ? BITSET_WORDS(program->value_count) : 0u;
    BITSET_WORD *pub_ssa = vwords ? calloc(vwords, sizeof(BITSET_WORD)) : NULL;
    if (vwords && !pub_ssa) {
+      program->error = AGX_COMPILE_OOM;
       if (reason)
          *reason = "out of memory validating Apple9 value files";
       return false;
@@ -2243,7 +2244,7 @@ invalid:
  * outside loops, is qualified. This is independent of scoreboard retirement:
  * inserting a WAIT cannot make repeated allocation safe. */
 bool
-agx_apple9_validate_mesh_control(const struct agx_apple9_vir_program *program,
+agx_apple9_validate_mesh_control(struct agx_apple9_vir_program *program,
                                 const char **reason)
 {
    const struct agx_apple9_vir_instr *control_ins = NULL;
@@ -2279,13 +2280,15 @@ agx_apple9_validate_mesh_control(const struct agx_apple9_vir_program *program,
     * ancestry. A backward branch may repeat every instruction in its span. */
    struct set *prefix_blocks = _mesa_pointer_set_create(NULL);
    if (!prefix_blocks) {
-      error = "out of memory validating Apple9 MESH_CONTROL";
+      error = agx_apple9_oom(
+         program, "out of memory validating Apple9 MESH_CONTROL");
       goto fail;
    }
    for (const struct agx_apple9_block *b = program->blocks; b; b = b->next) {
       if (!_mesa_set_add(prefix_blocks, b)) {
          _mesa_set_destroy(prefix_blocks, NULL);
-         error = "out of memory validating Apple9 MESH_CONTROL";
+         error = agx_apple9_oom(
+            program, "out of memory validating Apple9 MESH_CONTROL");
          goto fail;
       }
       if (b == control_blk)
@@ -2477,7 +2480,7 @@ agx_apple9_prepare_publications(struct agx_apple9_vir_program *program,
                                 const char **reason)
 {
    if (!agx_apple9_analyze_uses(program)) {
-      if (program->oom && reason)
+      if (program->error == AGX_COMPILE_OOM && reason)
          *reason = "out of memory analyzing Apple9 VIR uses";
       return false;
    }
@@ -2527,7 +2530,7 @@ agx_apple9_allocate_publications(struct agx_apple9_vir_program *program,
    const unsigned pub_slot_count = MAX2(program->value_count, 1u);
    uint32_t *pub_slot = malloc(pub_slot_count * sizeof(*pub_slot));
    if (!pub_slot) {
-      program->oom = true;
+      program->error = AGX_COMPILE_OOM;
       if (reason)
          *reason = "out of memory allocating Apple9 publications";
       return false;
@@ -2558,7 +2561,7 @@ agx_apple9_allocate_publications(struct agx_apple9_vir_program *program,
       free(pubs);
       free(tex);
       free(pos_to_tex);
-      program->oom = true;
+      program->error = AGX_COMPILE_OOM;
       if (reason)
          *reason = "out of memory allocating Apple9 publications";
       return false;
@@ -2603,7 +2606,7 @@ agx_apple9_allocate_publications(struct agx_apple9_vir_program *program,
          free(tex);
          free(pos_to_tex);
          util_dynarray_fini(&tex_consumers);
-         program->oom = true;
+         program->error = AGX_COMPILE_OOM;
          if (reason)
             *reason = "out of memory allocating Apple9 publications";
          return false;
@@ -2689,7 +2692,7 @@ agx_apple9_allocate_publications(struct agx_apple9_vir_program *program,
                free(pubs);
                free(tex);
                util_dynarray_fini(&tex_consumers);
-               program->oom = true;
+               program->error = AGX_COMPILE_OOM;
                if (reason)
                   *reason = "out of memory allocating Apple9 publications";
                return false;
@@ -2907,6 +2910,7 @@ agx_apple9_expand_pub_tuple_instr(struct agx_apple9_vir_program *program,
             .producer_scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_NONE,
          };
          if (!agx_apple9_vir_insert_before(program, ins, &mov)) {
+            program->error = AGX_COMPILE_OOM;
             if (reason)
                *reason = "out of memory expanding Apple9 publication pair";
             return false;
@@ -2956,6 +2960,7 @@ agx_apple9_expand_pub_tuple_instr(struct agx_apple9_vir_program *program,
             .producer_scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_NONE,
          };
          if (!agx_apple9_vir_insert_before(program, ins, &mul)) {
+            program->error = AGX_COMPILE_OOM;
             if (reason)
                *reason = "out of memory expanding Apple9 texture coords";
             return false;
@@ -3004,6 +3009,7 @@ agx_apple9_expand_pub_tuple_instr(struct agx_apple9_vir_program *program,
                .producer_scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_NONE,
             };
             if (!agx_apple9_vir_insert_before(program, ins, &comb)) {
+               program->error = AGX_COMPILE_OOM;
                if (reason)
                   *reason = "out of memory expanding Apple10 block store tuple";
                return false;
@@ -3020,6 +3026,7 @@ agx_apple9_expand_pub_tuple_instr(struct agx_apple9_vir_program *program,
                .producer_scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_NONE,
             };
             if (!agx_apple9_vir_insert_before(program, ins, &mov)) {
+               program->error = AGX_COMPILE_OOM;
                if (reason)
                   *reason = "out of memory expanding Apple10 block store tuple";
                return false;
@@ -3071,6 +3078,7 @@ agx_apple9_expand_pub_tuple_instr(struct agx_apple9_vir_program *program,
          .producer_scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_NONE,
       };
       if (!agx_apple9_vir_insert_before(program, ins, &mov)) {
+         program->error = AGX_COMPILE_OOM;
          if (reason)
             *reason = "out of memory expanding Apple9 publication tuple";
          return false;
@@ -3150,6 +3158,7 @@ agx_apple9_expand_pseudos(struct agx_apple9_vir_program *program,
                   part.srcs[k] = ps;
                }
                if (!agx_apple9_vir_insert_before(program, ins, &part)) {
+                  program->error = AGX_COMPILE_OOM;
                   if (reason)
                      *reason = "out of memory expanding Apple9 4x8 pack pseudo";
                   return false;
@@ -3196,6 +3205,7 @@ agx_apple9_expand_pseudos(struct agx_apple9_vir_program *program,
                   .producer_scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_NONE,
                };
                if (!agx_apple9_vir_insert_before(program, ins, &part)) {
+                  program->error = AGX_COMPILE_OOM;
                   if (reason)
                      *reason = "out of memory expanding Apple9 2x16 pack pseudo";
                   return false;
