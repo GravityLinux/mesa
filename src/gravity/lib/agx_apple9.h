@@ -29,6 +29,16 @@ struct agx_ptr;
 extern "C" {
 #endif
 
+/* The line rasterizer assigns integer Y diamond corners to the preceding
+ * pixel. Shift by one 16.8 subpixel in framebuffer space so the next line
+ * starts in the expected pixel, including for negative viewport heights.
+ */
+static inline float
+agx_apple9_viewport_translate_y(float y, float height, bool lines)
+{
+   return y + height * 0.5f + (lines ? 0x1p-8f : 0.0f);
+}
+
 /* Direct resource table slot size; sampler payloads occupy only eight bytes. */
 #define AGX_APPLE9_SAMPLER_TABLE_STRIDE 32
 

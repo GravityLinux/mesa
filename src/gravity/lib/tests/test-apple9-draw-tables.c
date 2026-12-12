@@ -214,6 +214,9 @@ test_g17g_stream_prefix(void)
 int
 main(void)
 {
+   CHECK(agx_apple9_viewport_translate_y(0, 1020, true) == 510 + 1.0f / 256);
+   CHECK(agx_apple9_viewport_translate_y(1020, -1020, true) == 510 + 1.0f / 256);
+   CHECK(agx_apple9_viewport_translate_y(3.5f, 16, false) == 11.5f);
    check_draw_opcode();
    test_g17g_stream_prefix();
    struct agx_device *dev = calloc(1, sizeof(*dev));
