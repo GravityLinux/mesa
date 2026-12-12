@@ -220,12 +220,13 @@ a9_emit_phys_spill_load_half(struct agx_apple9_vir_program *program,
                              unsigned dst_h, unsigned word,
                              unsigned *spill_counter)
 {
-   /* Load 32-bit spill slot into reserved bounce GPR A9_COPY_REG, then move
+   /* Load 32-bit spill slot into reserved bounce GPR copy_reg, then move
     * only the low 16 bits into dst_h so sibling half (dst_h ^ 1) is preserved. */
-   return a9_emit_phys_spill_load(program, before, A9_COPY_REG, word,
+   unsigned copy_reg = program->reserved_low_gprs + A9_COPY_REG;
+   return a9_emit_phys_spill_load(program, before, copy_reg, word,
                                   spill_counter) &&
           a9_emit_phys_copy_half(program, before, dst_h,
-                                 a9_hreg(A9_COPY_REG, false), true, NULL);
+                                 a9_hreg(copy_reg, false), true, NULL);
 }
 
 static bool
@@ -240,9 +241,10 @@ a9_emit_phys_spill_store_half(struct agx_apple9_vir_program *program,
       return a9_emit_phys_spill_store(program, before, a9_hreg_gpr(src_h),
                                       word, false, spill_counter);
    }
-   return a9_emit_phys_copy_half(program, before, a9_hreg(A9_COPY_REG, false),
+   unsigned copy_reg = program->reserved_low_gprs + A9_COPY_REG;
+   return a9_emit_phys_copy_half(program, before, a9_hreg(copy_reg, false),
                                  src_h, false, NULL) &&
-          a9_emit_phys_spill_store(program, before, A9_COPY_REG, word, true,
+          a9_emit_phys_spill_store(program, before, copy_reg, word, true,
                                    spill_counter);
 }
 
@@ -696,9 +698,10 @@ a9_lower_ssa_mov(struct agx_apple9_vir_program *program,
          ok = a9_emit_phys_spill_load_half(program, ins, ssa_phys_hreg[dv],
                                            mem_slot[sv], num_spills);
       } else {
-         ok = a9_emit_phys_spill_load(program, ins, A9_COPY_REG,
+         unsigned copy_reg = program->reserved_low_gprs + A9_COPY_REG;
+         ok = a9_emit_phys_spill_load(program, ins, copy_reg,
                                       mem_slot[sv], num_spills) &&
-              a9_emit_phys_spill_store(program, ins, A9_COPY_REG,
+              a9_emit_phys_spill_store(program, ins, copy_reg,
                                        mem_slot[dv], true, num_spills);
       }
       agx_apple9_vir_remove(program, ins);

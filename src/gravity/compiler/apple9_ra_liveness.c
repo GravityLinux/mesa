@@ -1206,8 +1206,14 @@ apple9_ra_compute_half_values(const struct agx_apple9_vir_program *program,
    if (!vcount || !is_half)
       return;
    memset(is_half, 0, BITSET_WORDS(vcount) * sizeof(BITSET_WORD));
-   /* Half-register (rNl/rNh) RA is currently Apple9-only; Apple10 packs all
-    * allocated GPRs as full 32-bit registers. */
+   /* Half-register (rNl/rNh) RA is Apple9-only. While agx_apple10_pack.c
+    * encodes source .half/.hi bits on a subset of ops (set_a/set_b, pack_logic,
+    * pack_float2_native, pack_norm_pack, subgroup shuffle/reduce), Apple10
+    * currently has no destination .half/.hi encoding in set_dst(), pack_logic()
+    * (required for 16-bit MOV/SWAP via IOR/IXOR), pack_add(), pack_special(),
+    * pack_int_to_float(), pack_float_to_int(), or pack_memory_unified()
+    * (16-bit scalar loads/stores). Keep Apple10 on full 32-bit GPR allocation
+    * until those destination encodings are verified on M5 silicon. */
    if (program->arch != AGX_ARCH_APPLE9)
       return;
 
@@ -1301,7 +1307,7 @@ apple9_ra_calc_gpr_demand(const struct agx_apple9_vir_program *program,
    uint8_t *def_w = NULL;
    BITSET_WORD *is_half = NULL;
 
-   if (vcount > 0) {
+   if (vcount > 0 && program->arch == AGX_ARCH_APPLE9) {
       is_half = calloc(BITSET_WORDS(vcount), sizeof(BITSET_WORD));
       if (is_half)
          apple9_ra_compute_half_values(program, is_half);

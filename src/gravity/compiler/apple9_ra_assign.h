@@ -20,9 +20,10 @@ extern "C" {
 
 /*
  * Configuration options for the native Apple9/Apple10 SSA register allocator
- * operating directly on struct agx_apple9_vir_program in 32-bit GPR units
- * (Apple9: 0..95; Apple10: 0..125; G17G setup: 0..27) + RA_MEM spill frame
- * words (0..8191 = 32 KiB max).
+ * operating directly on struct agx_apple9_vir_program in 16-bit half-register
+ * units on Apple9 (0..191 half-regs / 0..95 GPRs) and 32-bit GPR units on
+ * Apple10 (0..125 GPRs; G17G setup: 0..27) + RA_MEM spill frame words
+ * (0..8191 = 32 KiB max).
  */
 struct apple9_ra_assign_options {
    /* Target GPU architecture (AGX_ARCH_APPLE9 default). */
@@ -111,9 +112,9 @@ apple9_ra_assign_default_options_for_arch(enum agx_arch arch)
  *   4. Demand check -> Braun-Hack spilling + SSA repair + DSATUR spill-home
  *      coloring (respecting 16 B returning-device-atomic frame reservation)
  *   5. Liveness (live_in / live_out / kill_mask)
- *   6. Dominance-order 32-bit GPR SSA register assignment (phi_web coalescing,
- *      on-demand encoding constraints, compact_alu preference, reuse_killed,
- *      aligned tuples, acyclic SSA live-range splitting / relocation)
+ *   6. Dominance-order half-register / GPR SSA register assignment (phi_web
+ *      coalescing, on-demand encoding constraints, compact_alu preference,
+ *      reuse_killed, aligned tuples, acyclic SSA live-range splitting)
  *   7. Parallel-copy phi-edge lowering + optional post-RA register-file check
  *   8. Physical VIR lowering (IOR copies, 3-IXOR swaps, SPILL_LOAD/SPILL_STORE
  *      and high-offset PRIVATE_LOAD/PRIVATE_STORE using COPY_REG=1 and

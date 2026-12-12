@@ -42,27 +42,10 @@ gpr_set(uint64_t m[2], unsigned r)
 }
 
 static inline void
-gpr_clear(uint64_t m[2], unsigned r)
-{
-   assert(r < AGX_MAX_GPR_COUNT);
-   m[r >> 6] &= ~(1ull << (r & 63u));
-}
-
-static inline void
 gpr_set_range(uint64_t m[2], unsigned r, unsigned count)
 {
    for (unsigned i = 0; i < count; ++i)
       gpr_set(m, r + i);
-}
-
-static inline bool
-gpr_test_range(const uint64_t m[2], unsigned r, unsigned count)
-{
-   for (unsigned i = 0; i < count; ++i) {
-      if (gpr_test(m, r + i))
-         return true;
-   }
-   return false;
 }
 
 /* =========================================================================

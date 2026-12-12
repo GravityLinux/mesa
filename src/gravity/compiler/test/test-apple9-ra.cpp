@@ -3453,3 +3453,65 @@ TEST_F(Apple9RaTest, HalfRegisterSchedulerPressureAndLatencyHiding)
       EXPECT_GT(verify_pack_all(&p), 0u);
    }
 }
+
+/* Half-register spill/reload lowering must bounce through
+ * reserved_low_gprs + A9_COPY_REG and never clobber reserved low ABI GPRs. */
+TEST_F(Apple9RaTest, HalfRegisterSpillRespectsReservedLowGprs)
+{
+   auto *b0 = agx_apple9_block_create(&p);
+   agx_apple9_block_begin(&p, b0);
+
+   uint32_t gid = get_sr(0xa0);
+   agx_apple9_device_load_contract dlc = {
+      .index_kind = AGX_APPLE9_DEVICE_LOAD_INDEX_RETAINED_GPR,
+      .scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_AUTO,
+   };
+   uint32_t seed = a9_emit_device_load(&p, 0, gid, 1, 16, &dlc);
+   ASSERT_NE(seed, AGX_APPLE9_VREG_INVALID);
+
+   constexpr unsigned kLive = 28;
+   uint32_t vals[kLive];
+   uint32_t prev = seed;
+   for (unsigned i = 0; i < kLive; ++i) {
+      uint32_t s[2] = {prev, seed};
+      vals[i] = agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_HADD, s, 2, 0);
+      ASSERT_NE(vals[i], AGX_APPLE9_VREG_INVALID);
+      prev = vals[i];
+   }
+   ASSERT_TRUE(agx_apple9_vir_emit_side_effect(
+      &p, AGX_APPLE9_VIR_WORKGROUP_BARRIER, nullptr, 0,
+      AGX_APPLE9_WORKGROUP_BARRIER_SHARED));
+   uint32_t acc = vals[0];
+   for (unsigned i = 1; i < kLive; ++i) {
+      uint32_t s[2] = {acc, vals[i]};
+      acc = agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_HADD, s, 2, 0);
+   }
+   ASSERT_TRUE(agx_apple9_vir_emit_device_store(&p, 0, gid, &acc, 1, 16));
+   a9_test_cfg_init(&p, {b0});
+
+   auto opts = validated_opts();
+   opts.reserved_low_gprs = 2u;
+   opts.max_gprs = 14u;
+   apple9_ra_assign_result res = {};
+   ASSERT_TRUE(apple9_ra_allocate_native(&p, &opts, &res)) << (res.error ?: "");
+   EXPECT_GT(p.scratch_size, 0u);
+   EXPECT_GT(res.num_spills_emitted, 0u);
+
+   unsigned bounce_loads = 0;
+   agx_apple9_foreach_instr_global(&p, _b, ins) {
+      if (a9_dst_is_gpr(ins->dst)) {
+         EXPECT_GE(ins->dst.value, 2u) << "clobbered reserved low GPR in op=" << ins->op;
+      }
+      for (unsigned s = 0; s < ins->nr_srcs; ++s) {
+         struct a9_src src = a9_src_at(ins, s);
+         if (a9_src_is_gpr(src)) {
+            EXPECT_GE(src.value, 2u) << "read reserved low GPR in op=" << ins->op;
+         }
+      }
+      if (ins->op == AGX_APPLE9_VIR_SPILL_LOAD && a9_dst_is_gpr(ins->dst) &&
+          ins->dst.value == 2u)
+         bounce_loads++;
+   }
+   EXPECT_GT(bounce_loads, 0u);
+   EXPECT_GT(verify_pack_all(&p), 0u);
+}

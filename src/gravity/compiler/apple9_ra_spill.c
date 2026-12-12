@@ -7,8 +7,9 @@
  *
  * Native Apple9 VIR implementation of "Register Spilling and Live-Range
  * Splitting for SSA-Form Programs" by Braun and Hack, operating directly on
- * agx_apple9_vir_program in 32-bit GPR units (0..95) + RA_MEM spill class
- * (0..8191 32-bit words = 32 KiB max).
+ * agx_apple9_vir_program in 16-bit half-register units on Apple9 (0..191
+ * half-regs / 0..95 GPRs) and 32-bit GPR units on Apple10 (0..125 GPRs) +
+ * RA_MEM spill class (0..8191 32-bit words = 32 KiB max).
  */
 
 #include "apple9_ra_spill.h"
@@ -623,10 +624,29 @@ limit_W(struct spill_ctx *ctx, struct agx_apple9_vir_instr *I, unsigned m)
    if (ctx->nW <= m)
       return;
 
-   struct candidate candidates[AGX_MAX_GPR_COUNT * 2];
+   struct candidate candidates_inline[AGX_MAX_HALF_REGISTER_COUNT +
+                                      MAX2(AGX_APPLE9_MAX_VIR_SRCS,
+                                           AGX_APPLE9_MAX_ABI_REGS)];
+   struct candidate *candidates = candidates_inline;
+   unsigned cap = ARRAY_SIZE(candidates_inline);
    unsigned j = 0, v;
    BITSET_FOREACH_SET(v, ctx->W, ctx->n) {
-      assert(j < ARRAY_SIZE(candidates));
+      if (unlikely(j == cap)) {
+         unsigned new_cap = cap * 2u;
+         struct candidate *grown = malloc(new_cap * sizeof(*grown));
+         if (!grown) {
+            if (candidates != candidates_inline)
+               free(candidates);
+            ctx->state->oom = true;
+            ctx->failed = true;
+            return;
+         }
+         memcpy(grown, candidates, j * sizeof(*grown));
+         if (candidates != candidates_inline)
+            free(candidates);
+         candidates = grown;
+         cap = new_cap;
+      }
       dist_t raw = ctx->next_uses[v];
       dist_t rel = (raw == DIST_INFINITY) ? DIST_INFINITY
                    : (raw >= ctx->ip ? raw - ctx->ip : 0);
@@ -648,6 +668,8 @@ limit_W(struct spill_ctx *ctx, struct agx_apple9_vir_instr *I, unsigned m)
          remove_W(ctx, node);
       }
    }
+   if (candidates != candidates_inline)
+      free(candidates);
 }
 
 /* -------------------------------------------------------------------------

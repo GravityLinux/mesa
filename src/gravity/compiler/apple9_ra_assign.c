@@ -2,9 +2,10 @@
  * Copyright 2026 The Asahi Linux Contributors
  * SPDX-License-Identifier: MIT
  *
- * Native Apple9 SSA Register Allocator (Phase 2):
- * Operates directly on struct agx_apple9_vir_program in 32-bit GPR units
- * (0..95, 2 uint64_t bitset words) + RA_MEM spill words (0..8191 = 32 KiB).
+ * Native Apple9/Apple10 SSA Register Allocator:
+ * Operates directly on struct agx_apple9_vir_program in 16-bit half-register
+ * units on Apple9 (0..191 half-regs / 0..95 GPRs, 4 uint64_t bitset words) and
+ * 32-bit GPR units on Apple10 (0..125 GPRs) + RA_MEM spill words (0..8191).
  */
 
 #include "apple9_ra_internal.h"
@@ -3385,7 +3386,7 @@ a9_clear_sibling_live_kills(struct agx_apple9_vir_program *program,
                             void *memctx)
 {
    unsigned vcount = program->value_count;
-   if (!vcount || !is_half)
+   if (!vcount || !is_half || __bitset_is_empty(is_half, BITSET_WORDS(vcount)))
       return;
    unsigned live_words = BITSET_WORDS(vcount);
    BITSET_WORD *live = BITSET_RZALLOC(memctx, vcount);
@@ -3600,19 +3601,20 @@ a9_run_spiller(struct agx_apple9_vir_program *program,
       if (apple9_ra_spill_scratch_bytes(program, fw) > AGX_APPLE9_MAX_SCRATCH_BYTES)
          return a9_res_fail(res, "Apple9 scratch frame exceeds 32 KiB limit");
       bool any_half_mem = false;
-      if (program->value_count > 0) {
+      if (program->arch == AGX_ARCH_APPLE9 && program->value_count > 0) {
          BITSET_WORD *tmp_half = BITSET_RZALLOC(memctx, program->value_count);
-         if (tmp_half) {
-            apple9_ra_compute_half_values(program, tmp_half);
-            for (unsigned v = 0; v < program->value_count; ++v) {
-               if (apple9_ra_value_is_mem(spill_state, v) &&
-                   BITSET_TEST(tmp_half, v)) {
-                  any_half_mem = true;
-                  break;
-               }
+         if (!tmp_half)
+            return a9_res_fail(res, agx_apple9_oom(
+               program, "out of memory classifying spilled half-register values"));
+         apple9_ra_compute_half_values(program, tmp_half);
+         for (unsigned v = 0; v < program->value_count; ++v) {
+            if (apple9_ra_value_is_mem(spill_state, v) &&
+                BITSET_TEST(tmp_half, v)) {
+               any_half_mem = true;
+               break;
             }
-            ralloc_free(tmp_half);
          }
+         ralloc_free(tmp_half);
       }
       *has_half_mem_out = any_half_mem;
       if (fw < agx_arch_fill_word_count(program->arch)) {

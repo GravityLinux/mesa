@@ -24,12 +24,14 @@ extern "C" {
 #define APPLE9_RA_SPILL_RESERVED_GPRS 3u
 
 /*
- * Sideband 2-class SSA state (RA_GPR 0..95 vs RA_MEM 0..8191) for native
- * Apple9 VIR spilling, Braun SSA repair, and DSATUR spill-home coalescing.
+ * Sideband 2-class SSA state (RA_GPR half-reg/GPR file vs RA_MEM 0..8191) for
+ * native Apple9/Apple10 VIR spilling, Braun SSA repair, and DSATUR spill-home
+ * coalescing.
  */
 struct apple9_ra_spill_state {
    /* Bit v is set iff SSA value v resides in RA_MEM (32-bit spill frame words
-    * 0..8191), clear iff it resides in RA_GPR (32-bit GPR units 0..95). */
+    * 0..8191), clear iff it resides in RA_GPR (16-bit half-registers on Apple9
+    * or 32-bit GPRs on Apple10). */
    BITSET_WORD *is_mem;
    /* Bit v is set iff SSA value v is a rematerializable scalar immediate
     * carried directly into phi-edge lowering (never allocated a scratch word;
@@ -124,7 +126,9 @@ apple9_ra_value_width(const struct apple9_ra_spill_state *state, uint32_t v)
 
 /*
  * Native VIR Braun-Hack spiller operating directly on agx_apple9_vir_program
- * in 32-bit GPR units (0..95) + RA_MEM spill class (0..8191 words = 32 KiB).
+ * in 16-bit half-register units on Apple9 (0..191 half-regs / 0..95 GPRs) and
+ * 32-bit GPR units on Apple10 (0..125 GPRs) + RA_MEM spill class (0..8191
+ * words = 32 KiB).
  *
  * - Ensures logical CFG and canonical variable-arity VIR_PHI form.
  * - Rematerializes VIR_IMM constant leaves instead of spilling them.
