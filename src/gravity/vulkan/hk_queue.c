@@ -2021,6 +2021,50 @@ hk_rebase_merged_engine_sync(struct hk_sync_state *sync,
 }
 
 static VkResult
+queue_publish_signals(struct hk_device *dev, struct hk_queue *queue,
+                      const struct vk_queue_submit *submit,
+                      uint64_t submit_timeline, bool transfer_out_signals)
+{
+   /* Only the last slice signals this point. Publish it before mirroring
+    * the signal, since a failed transfer cannot undo a successful submit.
+    */
+   queue->drm.timeline_value = submit_timeline;
+
+   if (transfer_out_signals) {
+      for (unsigned i = 0; i < submit->signal_count; ++i) {
+         const struct vk_sync_signal *signal = &submit->signals[i];
+         assert(vk_sync_type_is_drm_syncobj(signal->sync->type));
+         const struct vk_drm_syncobj *syncobj =
+            vk_sync_as_drm_syncobj(signal->sync);
+         int ret = hk_syncobj_transfer(dev, syncobj->syncobj,
+                                       signal->signal_value,
+                                       queue->drm.syncobj,
+                                       queue->drm.timeline_value, 0);
+         if (ret)
+            return vk_device_set_lost(&dev->vk,
+                                      "syncobj signal transfer failed: %s",
+                                      strerror(errno));
+      }
+   }
+
+   if (hk_wsi_present_queue == queue && queue->drm.present_syncobj != 0) {
+      uint64_t next_present = queue->drm.present_timeline_value + 1;
+      int ret = hk_syncobj_transfer(dev, queue->drm.present_syncobj,
+                                    next_present,
+                                    queue->drm.syncobj,
+                                    queue->drm.timeline_value, 0);
+      if (ret)
+         return vk_device_set_lost(&dev->vk,
+                                   "present syncobj mirror transfer failed: %s",
+                                   strerror(errno));
+
+      queue->drm.present_timeline_value = next_present;
+   }
+
+   return VK_SUCCESS;
+}
+
+static VkResult
 queue_submit(struct hk_device *dev, struct hk_queue *queue,
              struct vk_queue_submit *submit)
 {
@@ -2647,46 +2691,9 @@ queue_submit(struct hk_device *dev, struct hk_queue *queue,
                                    queue, reasons);
    }
 
-   /* Only the last slice signals this point. Publish it before mirroring
-    * the signal, since a failed transfer cannot undo a successful submit.
-    */
    if (result == VK_SUCCESS)
-      queue->drm.timeline_value = submit_timeline;
-
-   if (result == VK_SUCCESS && transfer_out_signals) {
-      for (unsigned i = 0; i < submit->signal_count; ++i) {
-         const struct vk_sync_signal *signal = &submit->signals[i];
-         assert(vk_sync_type_is_drm_syncobj(signal->sync->type));
-         const struct vk_drm_syncobj *syncobj =
-            vk_sync_as_drm_syncobj(signal->sync);
-         int ret = hk_syncobj_transfer(dev, syncobj->syncobj,
-                                       signal->signal_value,
-                                       queue->drm.syncobj,
-                                       queue->drm.timeline_value, 0);
-         if (ret) {
-            result = vk_device_set_lost(&dev->vk,
-                                        "syncobj signal transfer failed: %s",
-                                        strerror(errno));
-            break;
-         }
-      }
-   }
-
-   if (result == VK_SUCCESS && hk_wsi_present_queue == queue &&
-       queue->drm.present_syncobj != 0) {
-      uint64_t next_present = queue->drm.present_timeline_value + 1;
-      int ret = hk_syncobj_transfer(dev, queue->drm.present_syncobj,
-                                    next_present,
-                                    queue->drm.syncobj,
-                                    queue->drm.timeline_value, 0);
-      if (ret) {
-         result = vk_device_set_lost(&dev->vk,
-                                     "present syncobj mirror transfer failed: %s",
-                                     strerror(errno));
-      } else {
-         queue->drm.present_timeline_value = next_present;
-      }
-   }
+      result = queue_publish_signals(dev, queue, submit, submit_timeline,
+                                     transfer_out_signals);
 
    free(reasons);
    util_dynarray_fini(&payload);
