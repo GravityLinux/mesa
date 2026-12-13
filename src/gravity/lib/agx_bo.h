@@ -137,6 +137,10 @@ struct agx_bo {
    /* Counted in process-wide live GEM BO accounting (agx_process_bo_bytes). */
    bool process_accounted;
 
+   /* Read-only shadow VA (agx_rw_addr_to_ro) is bound for this BO's lifetime.
+    * Protected by dev->bo_map_lock when AGX_BO_SHARED is set. */
+   bool ro_alias_bound;
+
    /* For debugging */
    const char *label;
 };

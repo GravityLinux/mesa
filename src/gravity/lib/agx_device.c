@@ -104,6 +104,31 @@ agx_bo_bind(struct agx_device *dev, struct agx_bo *bo, uint64_t addr,
 }
 
 int
+agx_bo_bind_ro_alias(struct agx_device *dev, struct agx_bo *bo)
+{
+   assert(bo->va);
+   assert(!(bo->flags & (AGX_BO_LOW_VA | AGX_BO_CONTEXT)));
+   assert(dev->sparse_ro_offset != 0);
+
+   bool shared = (bo->flags & AGX_BO_SHARED) != 0;
+   if (shared)
+      pthread_mutex_lock(&dev->bo_map_lock);
+
+   int ret = 0;
+   if (!bo->ro_alias_bound) {
+      ret = agx_bo_bind(dev, bo, agx_rw_addr_to_ro(dev, bo->va->addr), bo->size,
+                        0, DRM_ASAHI_BIND_READ);
+      if (!ret)
+         bo->ro_alias_bound = true;
+   }
+
+   if (shared)
+      pthread_mutex_unlock(&dev->bo_map_lock);
+
+   return ret;
+}
+
+int
 agx_bind_timestamps(struct agx_device *dev, struct agx_bo *bo, uint32_t *handle)
 {
    struct drm_asahi_gem_bind_object bind = {
