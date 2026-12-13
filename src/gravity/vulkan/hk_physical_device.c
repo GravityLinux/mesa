@@ -1616,8 +1616,6 @@ hk_create_drm_physical_device(struct vk_instance *_instance,
    struct vk_properties properties;
    hk_get_device_properties(&pdev->dev, instance, render_dev, &properties);
 
-   fprintf(stderr, "WARNING: experimental Gravity (Apple9); not conformant\n");
-
    result = vk_physical_device_init(&pdev->vk, &instance->vk,
                                     &supported_extensions, &supported_features,
                                     &properties, &dispatch_table);
