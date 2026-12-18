@@ -3446,3 +3446,36 @@ fail:
    }
    return false;
 }
+
+bool
+agx_apple10_check_encoding(const struct agx_apple9_vir_instr *I,
+                           const struct agx_apple9_packed_instruction *packed)
+{
+   static int mode = -1;
+   if (mode < 0) {
+      mode = (debug_get_bool_option("AGX_APPLE10_VALIDATE_ENCODING", false) ? 1 : 0) |
+             (debug_get_bool_option("AGX_APPLE10_DUMP_ENCODING", false) ? 2 : 0);
+   }
+   if (!mode)
+      return true;
+   if (mode & 2) {
+      fprintf(stderr, "apple10-encoding %u %d ", I->op, agx_apple10_handles(I));
+      for (unsigned i = 0; i < packed->length; ++i)
+         fprintf(stderr, "%02x", packed->bytes[i]);
+      fprintf(stderr, "\n");
+   }
+   if (!(mode & 1))
+      return true;
+   unsigned pos = 0;
+   while (pos < packed->length) {
+      struct agx_apple10_decoded d;
+      if (!agx_apple10_decode(packed->bytes + pos, packed->length - pos, -1, &d)) {
+         fprintf(stderr, "apple10: op %u: bytes at %u match no form (best %s, %u bad bits)\n",
+                 I->op, pos, d.form >= 0 ? agx_apple10_forms[d.form].name : "none",
+                 d.nr_unknown);
+         return false;
+      }
+      pos += d.length;
+   }
+   return true;
+}

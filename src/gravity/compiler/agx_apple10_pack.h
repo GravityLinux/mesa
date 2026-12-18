@@ -41,6 +41,9 @@ bool agx_apple10_pack(const struct agx_apple9_vir_instr *I,
                       struct agx_apple9_packed_instruction *packed,
                       const char **reason);
 
+bool agx_apple10_check_encoding(const struct agx_apple9_vir_instr *I,
+                                const struct agx_apple9_packed_instruction *packed);
+
 bool agx_apple10_encode_branch(uint8_t bytes[10], bool any,
                                int64_t displacement);
 

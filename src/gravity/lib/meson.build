@@ -124,6 +124,7 @@ if with_tests
       link_with : [libgravity_lib, libgravity_compiler],
     ),
     suite : ['gravity'],
+    env : ['AGX_APPLE10_VALIDATE_ENCODING=1'],
     protocol : 'gtest',
   )
 endif

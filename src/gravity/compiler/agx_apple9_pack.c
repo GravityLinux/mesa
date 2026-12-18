@@ -2321,11 +2321,11 @@ apple9_instr_supports_half_dst(const struct agx_apple9_vir_instr *I,
    }
 }
 
-bool
-agx_apple9_pack_vir_instruction_arch(const struct agx_apple9_vir_instr *instruction,
-                                     enum agx_arch arch,
-                                     struct agx_apple9_packed_instruction *packed,
-                                     const char **reason)
+static bool
+pack_vir_instruction_arch(const struct agx_apple9_vir_instr *instruction,
+                          enum agx_arch arch,
+                          struct agx_apple9_packed_instruction *packed,
+                          const char **reason)
 {
    if (reason != NULL)
       *reason = NULL;
@@ -2495,6 +2495,23 @@ agx_apple9_pack_vir_instruction_arch(const struct agx_apple9_vir_instr *instruct
       return false;
    }
 
+   return true;
+}
+
+bool
+agx_apple9_pack_vir_instruction_arch(const struct agx_apple9_vir_instr *instruction,
+                                     enum agx_arch arch,
+                                     struct agx_apple9_packed_instruction *packed,
+                                     const char **reason)
+{
+   if (!pack_vir_instruction_arch(instruction, arch, packed, reason))
+      return false;
+   if (arch == AGX_ARCH_APPLE10 &&
+       !agx_apple10_check_encoding(instruction, packed)) {
+      if (reason)
+         *reason = "Apple10 encoding does not match a known instruction form";
+      return false;
+   }
    return true;
 }
 
