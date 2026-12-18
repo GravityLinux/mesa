@@ -451,6 +451,15 @@ form("fmul_native", 14, "21 00 05 10 22 80 a0 02 18 00 00 00 00 10",
 form("mov_uniform", 8, "23 00 07 02 22 a0 ac 02",
      DST, WAIT8, F("uniform", 9, 27, 28, 29, 30, 31, 48, 49),
      family="alu", doc="GPR = uniform")
+RT_SRC = F("src", 45, 46, 47, 62, 26, 31, 8)
+form("rt_step_read", 16, "07 00 01 08 02 00 88 02 00 70 00 00 01 04 00 00",
+     DST, WAIT8, RT_SRC, F("slot", 40, 41, 42),
+     family="rt", doc="unverified: packer-only, not yet confirmed by probes")
+form("rt_pub_wide", 16, "27 00 21 12 82 00 a8 02 00 00 03 00 01 84 01 00",
+     RT_SRC, family="rt", doc="unverified: packer-only, not yet confirmed by probes")
+form("rt_vote_af", 8, "27 04 09 00 32 c0 af 02",
+     family="rt", doc="unverified: packer-only, not yet confirmed by probes")
+
 form("mma16", 10, ones(10, 0, 1, 2, 5, 16, 18, 33, 37, 53, 55, 57),
      DST, WAIT8, F("a", 26, 27, 28, 25, 24, 31, 29), F("b", 71, 72, 73, 74, 75, 76, 42),
      F("a_rel", 21), F("b_rel", 41), F("chain", 35), F("no_acc", 65), F("int", 48),

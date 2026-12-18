@@ -2083,9 +2083,10 @@ TEST(Apple10Isa, RandomFieldValuesRoundTrip)
                << form.name << "." << form.fields[i].name;
          }
          for (unsigned bit = 0; bit < form.length * 8u; ++bit) {
-            if (get_bit(form.fixed_mask, bit))
+            if (get_bit(form.fixed_mask, bit)) {
                EXPECT_EQ(get_bit(bytes, bit), get_bit(form.base, bit))
                   << form.name << " bit " << bit;
+            }
          }
 
          agx_apple10_decoded d = {};
@@ -2158,8 +2159,8 @@ TEST(Apple10Isa, DecodeRejectsUnknownAndTruncated)
    const uint8_t junk[16] = {0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
                              0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff};
    agx_apple10_decoded d = {};
-   if (agx_apple10_decode(junk, sizeof(junk), -1, &d))
-      EXPECT_GT(d.nr_unknown, 0u);
+   EXPECT_FALSE(agx_apple10_decode(junk, sizeof(junk), -1, &d));
+   EXPECT_GT(d.nr_unknown, 0u);
 
    int f = form_id("iadd");
    ASSERT_GE(f, 0);
@@ -2197,4 +2198,37 @@ TEST(Apple10Packer, SyncTokensFromForms)
    };
    for (const vec &v : vectors)
       EXPECT_EQ(pack_a10(v.I), v.hex);
+}
+
+TEST(Apple10Packer, RtAndUniformWritesFromForms)
+{
+   agx_apple9_vir_instr step =
+      mk_a10(AGX_APPLE9_VIR_RT_STEP_READ, a9_dst_gpr(2, 1), {gpr(5)});
+   step.producer_scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_2;
+   struct vec {
+      agx_apple9_vir_instr I;
+      const char *hex;
+   };
+   const vec vectors[] = {
+      {mk_a10(AGX_APPLE9_VIR_RT_SYNC, a9_dst_none(), {}, 0x5a), "175a00060000"},
+      {mk_a10(AGX_APPLE9_VIR_RT_VOTE_AF, a9_dst_none(), {}), "2704090032c0af02"},
+      {mk_a10(AGX_APPLE9_VIR_RT_PUB, a9_dst_none(), {gpr(5)}, 0x200),
+       "2700211282a0a8020000030001840100"},
+      {mk_a10(AGX_APPLE9_VIR_RT_PUB, a9_dst_none(), {gpr(5)}, 0x103), "3b8a2104"},
+      {mk_a10(AGX_APPLE9_VIR_RT_PUB, a9_dst_none(), {gpr(5)}, 0x003), "3b0a2904"},
+      {step, "0700010802a1880a0070000001040000"},
+      {mk_a10(AGX_APPLE9_VIR_STORE_UNIFORM, a9_dst_none(), {gpr(5, true)}, 0x13),
+       "3b0a4904"},
+      {mk_a10(AGX_APPLE9_VIR_STORE_UNIFORM, a9_dst_none(), {gpr(5)}, 0x02),
+       "2b0a0104"},
+   };
+   for (const vec &v : vectors) {
+      std::string hex = pack_a10(v.I);
+      EXPECT_EQ(hex, v.hex);
+      std::vector<uint8_t> bytes;
+      decode_hex(hex, bytes);
+      agx_apple10_decoded d = {};
+      EXPECT_TRUE(agx_apple10_decode(bytes.data(), bytes.size(), bytes.size(), &d))
+         << hex;
+   }
 }

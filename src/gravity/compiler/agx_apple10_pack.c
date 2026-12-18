@@ -1819,8 +1819,6 @@ static bool
 pack_block_image_store(const struct agx_apple9_vir_instr *I,
                        struct agx_apple9_packed_instruction *packed)
 {
-   static const uint8_t tex_bits[4] = {82, 64, 24, 67};
-   static const uint8_t tag_bits[3] = {46, 47, 19};
    const bool array = I->u.tex.dimension == 2;
    const bool ms = I->u.tex.multisampled;
    if ((I->u.tex.dimension != 0 && !array) ||
@@ -1830,19 +1828,19 @@ pack_block_image_store(const struct agx_apple9_vir_instr *I,
        !a9_src_is_pub(a9_src_at(I, 2)) || a9_src_at(I, 2).value != 2 ||
        I->u.tex.texture_index >= 16 || (I->immediate & ~0x17u))
       return false;
-   uint8_t bytes[12] = {
-      0x25, 0x00, 0x05, 0x00, 0x24, 0x00, 0xa0, 0x12, 0x00, 0x00, 0x00, 0x00
-   };
-   bytes[9] = (I->immediate & 7u) << 5;
-   bytes[11] = ms ? (array ? 0x85 : 0x95) : (array ? 0x45 : 0x55);
-   put_bit(bytes, 61, ms);
-   put_bit(bytes, 59, !!(I->immediate & 0x10u));
-   put_field(bytes, tex_bits, 4, I->u.tex.texture_index);
-   put_field(bytes, tag_bits, 3, 6);
-   put_bit(bytes, 20, 1);
+   uint8_t bytes[AGX_APPLE10_BLOCK_IMAGE_STORE_LENGTH];
+   memcpy(bytes, agx_apple10_block_image_store_init, sizeof(bytes));
+   A10_PUT(bytes, block_image_store, imm, I->immediate & 7u);
+   A10_PUT(bytes, block_image_store, kind,
+           ms ? (array ? 0x85 : 0x95) : (array ? 0x45 : 0x55));
+   A10_PUT(bytes, block_image_store, ms, ms);
+   A10_PUT(bytes, block_image_store, b59, !!(I->immediate & 0x10u));
+   A10_PUT(bytes, block_image_store, tex, I->u.tex.texture_index);
+   A10_PUT(bytes, block_image_store, tag, 6);
+   A10_PUT(bytes, block_image_store, b20, 1);
    if (!put_alu_wait_mask(bytes, I->wait_mask, true))
       return false;
-   emit(packed, bytes, 12);
+   emit(packed, bytes, sizeof(bytes));
    return true;
 }
 
@@ -1857,19 +1855,10 @@ pack_vary_store(const struct agx_apple9_vir_instr *I,
    const unsigned pub = a9_src_at(I, 0).value;
    if (slot >= 256u || pub >= AGX_APPLE9_PUBLICATION_COUNT)
       return false;
-   uint8_t bytes[8] = {
-      0x35,
-      (uint8_t)(slot & 3u),
-      0x33,
-      (uint8_t)((((slot >> 2) & 3u) << 3) | (((slot >> 4) & 1u) << 1) |
-                ((slot >> 5) & 1u) | (((slot >> 6) & 1u) << 7) |
-                (((slot >> 7) & 1u) << 5)),
-      (uint8_t)(0x24 | (((pub >> 4) & 1u) << 3) | (((pub >> 5) & 1u) << 4) |
-                (((pub >> 6) & 1u) << 7)),
-      (uint8_t)((pub >> 7) & 1u),
-      0xa0,
-      (uint8_t)(((pub & 15u) << 3) | 2u),
-   };
+   uint8_t bytes[AGX_APPLE10_VARY_STORE_LENGTH];
+   memcpy(bytes, agx_apple10_vary_store_init, sizeof(bytes));
+   A10_PUT(bytes, vary_store, slot, slot);
+   A10_PUT(bytes, vary_store, pub, pub);
    if (!put_wait_mask_10_15(bytes, I->wait_mask))
       return false;
    emit(packed, bytes, sizeof(bytes));
@@ -2573,16 +2562,13 @@ pack_rt_vote_ae(const struct agx_apple9_vir_instr *I, uint8_t out[14])
 static bool
 pack_rt_sync(const struct agx_apple9_vir_instr *I, uint8_t out[6])
 {
-   const uint8_t bytes[6] = { 0x17, (uint8_t)(I->immediate & 0xffu), 0x00, 0x06, 0x00, 0x00 };
-   memcpy(out, bytes, 6);
+   put_sync(out, agx_apple10_sync06_init, 0, 1, I->immediate & 0xffu, 0);
    return true;
 }
 
 static bool
 pack_rt_step_read(const struct agx_apple9_vir_instr *I, uint8_t out[16])
 {
-   static const uint8_t D_bits[7] = {4, 59, 60, 7, 61, 23, 19};
-   static const uint8_t S_bits[7] = {45, 46, 47, 62, 26, 31, 8};
    if (!a9_dst_is_gpr(I->dst) || I->dst.comps != 1 || I->dst.value > 63 ||
        I->nr_srcs != 1 || !a9_src_is_gpr(a9_src_at(I, 0)) ||
        a9_src_at(I, 0).value > 63 ||
@@ -2590,59 +2576,46 @@ pack_rt_step_read(const struct agx_apple9_vir_instr *I, uint8_t out[16])
        I->producer_scoreboard_slot > AGX_APPLE9_SCOREBOARD_SLOT_6 ||
        (I->wait_mask & ~BITFIELD_MASK(6)))
       return false;
-   memset(out, 0, 16);
-   out[0] = 0x07; /* op5 = 0 for 0x88 */
-   out[2] = 0x01;
-   out[3] = 0x08;
-   out[4] = 0x02;
-   out[5] = (uint8_t)((I->producer_scoreboard_slot - 1u) & 0x07u);
-   out[6] = 0x88;
-   out[7] = 0x02;
-   out[8] = 0x00;
-   out[9] = 0x70; /* sp=0, off=+7 */
-   out[12] = 0x01;
-   out[13] = 0x04;
-   put_field(out, D_bits, 7, I->dst.value);
-   put_field(out, S_bits, 7, a9_src_at(I, 0).value);
+   memcpy(out, agx_apple10_rt_step_read_init, AGX_APPLE10_RT_STEP_READ_LENGTH);
+   A10_PUT(out, rt_step_read, slot, I->producer_scoreboard_slot - 1u);
+   A10_PUT(out, rt_step_read, dst, I->dst.value);
+   A10_PUT(out, rt_step_read, src, a9_src_at(I, 0).value);
    return put_alu_wait_mask(out, I->wait_mask, false);
 }
 
 static bool
 pack_rt_vote_af(uint8_t out[8])
 {
-   static const uint8_t bytes[8] = {0x27, 0x04, 0x09, 0x00, 0x32, 0xc0, 0xaf, 0x02};
-   memcpy(out, bytes, 8);
+   memcpy(out, agx_apple10_rt_vote_af_init, AGX_APPLE10_RT_VOTE_AF_LENGTH);
    return true;
 }
 
 static bool
 pack_rt_pub(const struct agx_apple9_vir_instr *I, uint8_t out[16], unsigned *len_out)
 {
-   static const uint8_t S_bits[7] = {45, 46, 47, 62, 26, 31, 8};
    if (I->nr_srcs != 1 || !a9_src_is_gpr(a9_src_at(I, 0)))
       return false;
    const unsigned src = a9_src_at(I, 0).value;
    if (I->immediate == 0x200u) {
       if (src > 127)
          return false;
-      static const uint8_t rt2[16] = {
-         0x27, 0x00, 0x21, 0x12, 0x82, 0x00, 0xa8, 0x02,
-         0x00, 0x00, 0x03, 0x00, 0x01, 0x84, 0x01, 0x00
-      };
-      memcpy(out, rt2, 16);
-      put_field(out, S_bits, 7, src);
-      *len_out = 16;
+      memcpy(out, agx_apple10_rt_pub_wide_init, AGX_APPLE10_RT_PUB_WIDE_LENGTH);
+      A10_PUT(out, rt_pub_wide, src, src);
+      *len_out = AGX_APPLE10_RT_PUB_WIDE_LENGTH;
       return true;
    }
    if (src > 63)
       return false;
    const unsigned pub = I->immediate & 0x0fu;
    const bool live = (I->immediate & 0x100u) != 0;
-   out[0] = (uint8_t)((pub << 4) | 0x0bu);
-   out[1] = (uint8_t)((src << 1) | (live ? 0x80u : 0x00u));
-   out[2] = (uint8_t)(0x21u | (live ? 0x00u : 0x08u));
-   out[3] = 0x04u;
-   *len_out = 4;
+   memcpy(out, agx_apple10_a9_mov4_init, AGX_APPLE10_A9_MOV4_LENGTH);
+   A10_PUT(out, a9_mov4, dst, pub);
+   A10_PUT(out, a9_mov4, dst_cache, 1);
+   A10_PUT(out, a9_mov4, dst_uniform, 1);
+   A10_PUT(out, a9_mov4, src, src);
+   A10_PUT(out, a9_mov4, src_cache, live);
+   A10_PUT(out, a9_mov4, src_discard, !live);
+   *len_out = AGX_APPLE10_A9_MOV4_LENGTH;
    return true;
 }
 
@@ -3031,13 +3004,13 @@ agx_apple10_pack(const struct agx_apple9_vir_instr *I,
          goto fail;
       if (store_uniform_is_short(I)) {
          const unsigned wait_code = I->wait_mask ? (unsigned)ffs(I->wait_mask) : 0u;
-         const uint8_t write[4] = {
-            (uint8_t)(((uniform & 15u) << 4) | 0x0bu),
-            (uint8_t)(src << 1),
-            (uint8_t)((release ? 0x09u : 0x01u) | ((uniform >> 4) << 6)),
-            (uint8_t)(0x04u | (wait_code << 5)),
-         };
-         emit(packed, write, sizeof(write));
+         memcpy(bytes, agx_apple10_a9_mov4_init, AGX_APPLE10_A9_MOV4_LENGTH);
+         A10_PUT(bytes, a9_mov4, dst, uniform);
+         A10_PUT(bytes, a9_mov4, dst_uniform, 1);
+         A10_PUT(bytes, a9_mov4, src, src);
+         A10_PUT(bytes, a9_mov4, src_discard, release);
+         A10_PUT(bytes, a9_mov4, wait, wait_code);
+         emit(packed, bytes, AGX_APPLE10_A9_MOV4_LENGTH);
          return true;
       }
       const struct apple10_operand a = {.value = src, .release = release};
