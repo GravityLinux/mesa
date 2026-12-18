@@ -769,7 +769,7 @@ pack_stack_op(uint8_t *bytes, unsigned *length, unsigned op, unsigned source,
               bool invert, unsigned count, bool brk)
 {
    static const uint8_t count_lo[4][2] = {{0, 1}, {0, 0}, {1, 0}, {1, 1}};
-   if (source > 7 || count > 7 || (count >= 4 && op != CF_POP && !brk))
+   if (source > 7 || count > 255 || (count >= 4 && op != CF_POP && !brk))
       return false;
    memset(bytes, 0, 8);
    bytes[0] = (op << 4) | 0x0e;
