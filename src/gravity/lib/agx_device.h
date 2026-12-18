@@ -312,7 +312,11 @@ agx_has_soft_fault(struct agx_device *dev)
 static inline bool
 agx_has_native_mesh(const struct agx_device *dev)
 {
-   return dev && (dev->params.features & DRM_ASAHI_FEATURE_NATIVE_MESH) != 0;
+   /* Apple10 (G17G/G17S/G17C) native mesh/task launch encoding is not yet
+    * implemented in agx_apple9_launch_build_len(); fall back to the emulated
+    * compute path instead of emitting Apple9 launch records on Apple10. */
+   return dev && !agx_is_apple10(dev) &&
+          (dev->params.features & DRM_ASAHI_FEATURE_NATIVE_MESH) != 0;
 }
 
 static uint32_t
