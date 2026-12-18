@@ -2226,3 +2226,65 @@ TEST(Apple10Packer, RtAndUniformWritesFromForms)
          << hex;
    }
 }
+
+TEST(Apple10Packer, UniformSourcesAndImadHalfC)
+{
+   auto check_ok = [](const agx_apple9_vir_instr &I, const char *want_form) {
+      agx_apple9_packed_instruction p = {};
+      const char *reason = nullptr;
+      ASSERT_TRUE(agx_apple9_pack_vir_instruction_arch(&I, AGX_ARCH_APPLE10, &p, &reason))
+         << (reason ?: "");
+      agx_apple10_decoded d = {};
+      ASSERT_TRUE(agx_apple10_decode(p.bytes, p.length, p.length, &d));
+      EXPECT_STREQ(agx_apple10_forms[d.form].name, want_form);
+   };
+   auto check_reject = [](const agx_apple9_vir_instr &I) {
+      agx_apple9_packed_instruction p = {};
+      const char *reason = nullptr;
+      EXPECT_FALSE(agx_apple10_pack(&I, &p, &reason));
+   };
+
+   check_ok(mk_a10(AGX_APPLE9_VIR_IADD, a9_dst_gpr(0, 1), {a9_uni(6), gpr(2)}), "iadd");
+   check_ok(mk_a10(AGX_APPLE9_VIR_IADD, a9_dst_gpr(0, 1), {gpr(2), a9_uni(6)}), "iadd");
+   check_ok(mk_a10(AGX_APPLE9_VIR_ISUB, a9_dst_gpr(0, 1), {a9_uni(6), gpr(2)}), "isub");
+   check_ok(mk_a10(AGX_APPLE9_VIR_ISUB, a9_dst_gpr(0, 1), {gpr(2), a9_uni(6)}), "isub");
+   check_ok(mk_a10(AGX_APPLE9_VIR_IMAD, a9_dst_gpr(0, 1), {a9_uni(6), gpr(2), gpr(3)}), "imad");
+   check_ok(mk_a10(AGX_APPLE9_VIR_IMAD, a9_dst_gpr(0, 1), {gpr(2), a9_uni(6), gpr(3)}), "imad");
+   check_ok(mk_a10(AGX_APPLE9_VIR_IMAD, a9_dst_gpr(0, 1), {gpr(2), gpr(3), a9_uni(6)}), "imad");
+   check_ok(mk_a10(AGX_APPLE9_VIR_IMUL_WIDE, a9_dst_gpr(0, 2), {gpr(2), a9_uni(6)}, 1), "imul_wide");
+   check_ok(mk_a10(AGX_APPLE9_VIR_ISHL, a9_dst_gpr(0, 1), {a9_uni(6), gpr(2)}), "ishl");
+   check_ok(mk_a10(AGX_APPLE9_VIR_ISHL, a9_dst_gpr(0, 1), {gpr(2), a9_uni(6)}), "ishl");
+   check_ok(mk_a10(AGX_APPLE9_VIR_USHR, a9_dst_gpr(0, 1), {a9_uni(6), gpr(2)}), "ushr");
+   check_ok(mk_a10(AGX_APPLE9_VIR_USHR, a9_dst_gpr(0, 1), {gpr(2), a9_uni(6)}), "ushr");
+   check_ok(mk_a10(AGX_APPLE9_VIR_ISHR, a9_dst_gpr(0, 1), {a9_uni(6), gpr(2)}), "ishr");
+   check_ok(mk_a10(AGX_APPLE9_VIR_ISHR, a9_dst_gpr(0, 1), {gpr(2), a9_uni(6)}), "ishr");
+   check_ok(mk_a10(AGX_APPLE9_VIR_IAND, a9_dst_gpr(0, 1), {a9_uni(6), gpr(2)}), "logic");
+   check_ok(mk_a10(AGX_APPLE9_VIR_IXOR, a9_dst_gpr(0, 1), {gpr(2), a9_uni(6)}), "logic");
+
+   /* fadd_native / fmul_native with abs + verified uniform slot. */
+   struct a9_src g2_abs = gpr(2);
+   g2_abs.abs = true;
+   check_ok(mk_a10(AGX_APPLE9_VIR_FADD, a9_dst_gpr(0, 1), {a9_uni(6), g2_abs}), "fadd_native");
+   check_ok(mk_a10(AGX_APPLE9_VIR_FADD, a9_dst_gpr(0, 1), {g2_abs, a9_uni(6)}), "fadd_native");
+   check_ok(mk_a10(AGX_APPLE9_VIR_FMUL, a9_dst_gpr(0, 1), {g2_abs, a9_uni(6)}), "fmul_native");
+
+   /* IMAD 16-bit half c (GPR high half + uniform high half). */
+   struct a9_src g3_hi = gpr(3);
+   g3_hi.half = true;
+   g3_hi.hi = true;
+   check_ok(mk_a10(AGX_APPLE9_VIR_IMAD, a9_dst_gpr(0, 1), {gpr(1), gpr(2), g3_hi}), "imad");
+   struct a9_src u6_hi = a9_uni(6);
+   u6_hi.half = true;
+   u6_hi.hi = true;
+   check_ok(mk_a10(AGX_APPLE9_VIR_IMAD, a9_dst_gpr(0, 1), {gpr(1), gpr(2), u6_hi}), "imad");
+
+   /* FMUL_PROJECT decodes through a9_fmul_project8 with validation enabled. */
+   check_ok(mk_a10(AGX_APPLE9_VIR_FMUL_PROJECT, a9_dst_gpr(0, 1), {gpr(2), gpr(0)}, 1),
+            "a9_fmul_project8");
+
+   /* Reject unverified/illegal uniform combinations. */
+   check_reject(mk_a10(AGX_APPLE9_VIR_IMUL_WIDE, a9_dst_gpr(0, 2), {a9_uni(6), gpr(2)}, 0));
+   check_reject(mk_a10(AGX_APPLE9_VIR_IADD, a9_dst_gpr(0, 1), {a9_uni(6), a9_uni(7)}));
+   check_reject(mk_a10(AGX_APPLE9_VIR_IADD, a9_dst_gpr(0, 1), {a9_uni(128), gpr(2)}));
+   check_reject(mk_a10(AGX_APPLE9_VIR_FMUL, a9_dst_gpr(0, 1), {a9_uni(6), g2_abs}));
+}

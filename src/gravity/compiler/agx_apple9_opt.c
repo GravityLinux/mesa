@@ -760,8 +760,22 @@ inline_alu_sources(struct agx_apple9_vir_instr *I, enum agx_arch arch,
                    const struct uniform_facts *uf,
                    const bool *constant, const uint32_t *values)
 {
-   if (arch == AGX_ARCH_APPLE10 && agx_apple10_handles(I))
+   if (arch == AGX_ARCH_APPLE10 && agx_apple10_handles(I)) {
+      const uint8_t u_mask = agx_apple10_uniform_src_mask(I);
+      if (!u_mask || I->nr_srcs > A9_INLINE_SRCS || a9_instr_has_inline_srcs(I))
+         return;
+      for (unsigned s = 0; s < I->nr_srcs; ++s) {
+         if (!(u_mask & BITFIELD_BIT(s)) || !a9_src_is_ssa(I->srcs[s]) ||
+             I->srcs[s].half || I->srcs[s].abs || I->srcs[s].neg)
+            continue;
+         uint16_t uword = uniform_facts_get(uf, I->srcs[s].value);
+         if (uword && uword - 1u <= 127u) {
+            I->srcs[s] = a9_uni(uword - 1u);
+            return;
+         }
+      }
       return;
+   }
    const struct agx_apple9_vir_opcode_info *info =
       agx_apple9_vir_opcode_info(I->op);
    if (!info || !(info->props & AGX_APPLE9_VIR_PROP_OPT_UNIFORM_INLINE))
@@ -1428,8 +1442,7 @@ fold_half_sources(struct agx_apple9_vir_program *p,
             const struct agx_apple9_vir_opcode_info *r_info =
                agx_apple9_vir_opcode_info(R->op);
             bool a10_ok = !apple10 ||
-                          !((R->op == AGX_APPLE9_VIR_IMAD && slot == 2) ||
-                            (R->op == AGX_APPLE9_VIR_SELECT && !R->half_op));
+                          !(R->op == AGX_APPLE9_VIR_SELECT && !R->half_op);
             all = slot < 4 && r_info && !a9_dst_is_pub(R->dst) && a10_ok &&
                   (r_info->props & AGX_APPLE9_VIR_PROP_INT_HALF_SRC) &&
                   !R->saturate && !R->immediate &&
@@ -1498,7 +1511,7 @@ fold_half_sources(struct agx_apple9_vir_program *p,
                   (!hi || (r_info->half_src_hi_mask & bit));
             } else {
                bool a10_ok = !apple10 ||
-                             !((R->op == AGX_APPLE9_VIR_IMAD && slot == 2) ||
+                             !((R->op == AGX_APPLE9_VIR_IMAD && slot == 2 && sext) ||
                                (R->op == AGX_APPLE9_VIR_ISUB && slot == 0 && sext) ||
                                (R->op == AGX_APPLE9_VIR_SELECT && !R->half_op));
                reader_ok =

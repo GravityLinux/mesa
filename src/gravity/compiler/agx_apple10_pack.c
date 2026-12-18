@@ -83,6 +83,7 @@ enum apple10_family {
 
 struct apple10_operand {
    bool literal;
+   bool uniform;
    uint32_t value;
    bool half, high, sext, release;
 };
@@ -142,16 +143,24 @@ fixed_src_release(const struct agx_apple9_vir_instr *I, unsigned s)
 }
 
 static bool
-gather_operands(const struct agx_apple9_vir_instr *I, unsigned arity,
-                struct apple10_operand *ops)
+gather_operands_ex(const struct agx_apple9_vir_instr *I, unsigned arity,
+                   struct apple10_operand *ops, bool allow_uniform)
 {
    if (I->nr_srcs != arity)
       return false;
    for (unsigned s = 0; s < arity; ++s) {
       const struct a9_src src = a9_src_at(I, s);
       memset(&ops[s], 0, sizeof(ops[s]));
-      if (src.kind == A9_LOC_UNIFORM)
-         return false;
+      if (src.kind == A9_LOC_UNIFORM) {
+         if (!allow_uniform || src.value > 127u)
+            return false;
+         ops[s].uniform = true;
+         ops[s].value = src.value;
+         ops[s].half = src.half;
+         ops[s].high = src.hi;
+         ops[s].sext = src.sext;
+         continue;
+      }
       if (src.kind == A9_LOC_IMM) {
          if (src.value > UINT8_MAX)
             return false;
@@ -179,6 +188,13 @@ gather_operands(const struct agx_apple9_vir_instr *I, unsigned arity,
       ops[s].release = src.kill && !dup;
    }
    return true;
+}
+
+static bool
+gather_operands(const struct agx_apple9_vir_instr *I, unsigned arity,
+                struct apple10_operand *ops)
+{
+   return gather_operands_ex(I, arity, ops, false);
 }
 
 static void
@@ -219,6 +235,23 @@ set_a(uint8_t *bytes, enum apple10_family family,
          put_bit(bytes, 83, 1);
       }
       put_bit(bytes, A_RELEASE, 0);
+      return true;
+   }
+   if (a->uniform) {
+      if (family == FAMILY_MUL64 || (a->sext && (!a->half || family != FAMILY_ADD)))
+         return false;
+      put_field(bytes, a_bits, 8, (a->value << 1) | (a->high ? 1u : 0u));
+      put_bit(bytes, A_WIDE, !a->half);
+      put_bit(bytes, A_RELEASE, 0);
+      if (family == FAMILY_SHIFT) {
+         put_bit(bytes, 68, 1);
+         put_bit(bytes, 69, 0);
+      } else {
+         put_bit(bytes, 81, 1);
+         put_bit(bytes, 83, 0);
+      }
+      if (family == FAMILY_ADD)
+         put_bit(bytes, 87, a->sext);
       return true;
    }
    if (a->sext && (!a->half || family != FAMILY_ADD))
@@ -262,6 +295,19 @@ set_b(uint8_t *bytes, enum apple10_family family, bool subtract,
       put_bit(bytes, lit1, 1);
       return true;
    }
+   if (b->uniform) {
+      if (b->sext && (!b->half || family != FAMILY_ADD || subtract))
+         return false;
+      put_bit(bytes, b_bits[0], b->high);
+      put_field(bytes, family == FAMILY_MUL64 ? b_mul64_reg_bits : b_bits + 1, 7,
+                b->value);
+      put_bit(bytes, B_WIDE, !b->half);
+      put_bit(bytes, lit0, 1);
+      put_bit(bytes, lit1, 0);
+      if (family == FAMILY_ADD && !subtract)
+         put_bit(bytes, 86, b->sext);
+      return true;
+   }
    if (b->sext && (!b->half || family != FAMILY_ADD || subtract))
       return false;
    put_bit(bytes, b_bits[0], b->high);
@@ -285,10 +331,18 @@ set_c(uint8_t *bytes, const struct apple10_operand *c)
       put_bit(bytes, 105, 1);
       return true;
    }
-   if (c->half || c->sext)
+   if (c->sext)
       return false;
-   put_field(bytes, c_bits, 8, c->value << 1);
-   put_bit(bytes, C_WIDE, 1);
+   if (c->uniform) {
+      put_field(bytes, c_bits, 8, (c->value << 1) | (c->high ? 1u : 0u));
+      put_bit(bytes, C_WIDE, !c->half);
+      put_bit(bytes, C_LITERAL, 1);
+      put_bit(bytes, C_RELEASE, 0);
+      put_bit(bytes, 105, 0);
+      return true;
+   }
+   put_field(bytes, c_bits, 8, (c->value << 1) | (c->high ? 1u : 0u));
+   put_bit(bytes, C_WIDE, !c->half);
    put_bit(bytes, C_LITERAL, 0);
    put_bit(bytes, C_RELEASE, c->release);
    put_bit(bytes, 105, 0);
@@ -303,10 +357,12 @@ pack_add(uint8_t *bytes, bool subtract, unsigned dst,
          unsigned ashift, bool sat, bool sat_signed)
 {
    static const uint8_t ashift_code[5] = {1, 2, 3, 4, 0};
-   if (ashift > 4 || (a->literal && b->literal))
+   const bool a_alt = a->literal || a->uniform;
+   const bool b_alt = b->literal || b->uniform;
+   if (ashift > 4 || (a_alt && b_alt))
       return false;
-   if (sat && (a->half || b->half || a->sext || b->sext || a->literal ||
-               b->literal || ashift))
+   if (sat && (a->half || b->half || a->sext || b->sext || a_alt || b_alt ||
+               ashift))
       return false;
    from_template(bytes, subtract ? agx_apple10_isub_init : agx_apple10_iadd_init,
                  AGX_APPLE10_IADD_LENGTH, b_bits + 1);
@@ -331,7 +387,11 @@ static bool
 pack_mad(uint8_t *bytes, unsigned dst, const struct apple10_operand *a,
          const struct apple10_operand *b, const struct apple10_operand *c)
 {
-   if (a->literal && b->literal)
+   const bool a_alt = a->literal || a->uniform;
+   const bool b_alt = b->literal || b->uniform;
+   unsigned uni_cnt = (a->uniform ? 1u : 0u) + (b->uniform ? 1u : 0u) +
+                      (c->uniform ? 1u : 0u);
+   if ((a_alt && b_alt) || uni_cnt > 1u)
       return false;
    from_template(bytes, agx_apple10_imad_init, AGX_APPLE10_IMAD_LENGTH, b_bits + 1);
    put_bit(bytes, 34, 0);
@@ -353,7 +413,8 @@ pack_shift(uint8_t *bytes, uint8_t op, unsigned *length, unsigned dst,
            const struct apple10_operand *value,
            const struct apple10_operand *amount)
 {
-   if (value->literal || value->half || amount->half)
+   if (value->literal || value->half || amount->half ||
+       (value->uniform && (amount->literal || amount->uniform)))
       return false;
    if (op == 0xa3) {
       from_template(bytes, agx_apple10_ishr_init, AGX_APPLE10_ISHR_LENGTH, b_bits + 1);
@@ -602,18 +663,26 @@ pack_logic(enum agx_apple9_vir_opcode op, unsigned dst,
    case AGX_APPLE9_VIR_IXOR:  table = 0x6; break;
    default: return false;
    }
-   if (a->literal || a->sext || b->sext || dst > AGX_APPLE10_MAX_GPR)
+   if (a->literal || a->sext || b->sext || dst > AGX_APPLE10_MAX_GPR ||
+       (a->uniform && (b->literal || b->uniform)))
       return false;
    memcpy(bytes, agx_apple10_logic_init, AGX_APPLE10_LOGIC_LENGTH);
    put_field(bytes, dst_bits, 7, dst);
    put_field(bytes, a_desc, 8, (a->value << 1) | (a->high ? 1u : 0u));
    put_bit(bytes, 31, !a->half);
-   put_bit(bytes, 66, a->release);
+   put_bit(bytes, 64, a->uniform);
+   put_bit(bytes, 66, a->uniform ? 0 : a->release);
    if (b->literal) {
       put_field(bytes, b_desc, 8, b->value);
       put_bit(bytes, 48, 1);
       put_bit(bytes, 49, 1);
       put_bit(bytes, 79, 1);
+   } else if (b->uniform) {
+      put_field(bytes, b_desc, 8, (b->value << 1) | (b->high ? 1u : 0u));
+      put_bit(bytes, 48, 1);
+      put_bit(bytes, 49, 0);
+      put_bit(bytes, 79, !b->half);
+      put_bit(bytes, 50, 0);
    } else {
       put_field(bytes, b_desc, 8, (b->value << 1) | (b->high ? 1u : 0u));
       put_bit(bytes, 79, !b->half);
@@ -2228,7 +2297,8 @@ pack_float2_native(const struct agx_apple9_vir_instr *I, unsigned dst,
    static const uint8_t *const mul_sb = agx_apple10_fmul_native_b + 1;
    const bool mul = I->op == AGX_APPLE9_VIR_FMUL;
    if (dst > AGX_APPLE10_MAX_GPR || ops[0].literal || ops[1].literal ||
-       ops[0].sext || ops[1].sext)
+       ops[0].sext || ops[1].sext || (ops[0].uniform && ops[1].uniform) ||
+       (mul && ops[0].uniform))
       return false;
    unsigned neg = (a9_src_at(I, 0).neg ? 1u : 0u) |
                   (a9_src_at(I, 1).neg ? 2u : 0u);
@@ -2247,7 +2317,8 @@ pack_float2_native(const struct agx_apple9_vir_instr *I, unsigned dst,
       put_bit(bytes, 70, ops[1].high);
       put_bit(bytes, 67, !ops[1].half);
       put_bit(bytes, 79, ops[1].half);
-      put_bit(bytes, 85, ops[1].release);
+      put_bit(bytes, 83, ops[1].uniform);
+      put_bit(bytes, 85, ops[1].uniform ? 0 : ops[1].release);
       put_bit(bytes, 21, util_bitcount(neg) & 1u);
       put_bit(bytes, 82, abs_mask & 1u);
       put_bit(bytes, 91, (abs_mask >> 1) & 1u);
@@ -2259,11 +2330,13 @@ pack_float2_native(const struct agx_apple9_vir_instr *I, unsigned dst,
       put_bit(bytes, 82, ops[0].high);
       put_bit(bytes, 84, !ops[0].half);
       put_bit(bytes, 86, ops[0].half);
-      put_bit(bytes, 75, ops[0].release);
+      put_bit(bytes, 73, ops[0].uniform);
+      put_bit(bytes, 75, ops[0].uniform ? 0 : ops[0].release);
       put_field(bytes, add_s1, 7, ops[1].value);
       put_bit(bytes, 8, ops[1].high);
       put_bit(bytes, 50, ops[1].half);
-      put_bit(bytes, 66, ops[1].release);
+      put_bit(bytes, 51, ops[1].uniform);
+      put_bit(bytes, 66, ops[1].uniform ? 0 : ops[1].release);
       put_bit(bytes, 21, neg & 1u);
       put_bit(bytes, 90, (neg >> 1) & 1u);
       put_bit(bytes, 94, abs_mask & 1u);
@@ -2683,9 +2756,44 @@ float2_needs_apple10(const struct agx_apple9_vir_instr *I)
       return false;
    const struct a9_src s0 = a9_src_at(I, 0);
    const struct a9_src s1 = a9_src_at(I, 1);
-   if (a9_src_is_inline(s0) || a9_src_is_inline(s1))
+   if (s0.kind == A9_LOC_IMM || s1.kind == A9_LOC_IMM)
+      return false;
+   const bool u0 = s0.kind == A9_LOC_UNIFORM;
+   const bool u1 = s1.kind == A9_LOC_UNIFORM;
+   if ((u0 && u1) || (u0 && (I->op == AGX_APPLE9_VIR_FMUL || s0.value > 127u)) ||
+       (u1 && s1.value > 127u))
       return false;
    return s0.abs || s1.abs;
+}
+
+uint8_t
+agx_apple10_uniform_src_mask(const struct agx_apple9_vir_instr *I)
+{
+   switch (I->op) {
+   case AGX_APPLE9_VIR_IADD:
+   case AGX_APPLE9_VIR_ISUB:
+      return !I->saturate ? 0x3u : 0u;
+   case AGX_APPLE9_VIR_IMAD:
+      return !I->immediate ? 0x7u : 0u;
+   case AGX_APPLE9_VIR_IMUL_WIDE:
+      return I->immediate <= 1u ? 0x2u : 0u;
+   case AGX_APPLE9_VIR_ISHL:
+   case AGX_APPLE9_VIR_USHR:
+   case AGX_APPLE9_VIR_ISHR:
+      return (I->nr_srcs == 2u && !I->immediate) ? 0x3u : 0u;
+   case AGX_APPLE9_VIR_IAND:
+   case AGX_APPLE9_VIR_IANDN:
+   case AGX_APPLE9_VIR_IOR:
+   case AGX_APPLE9_VIR_IXOR:
+      return (!I->immediate && !a9_dst_is_pub(I->dst)) ? 0x3u : 0u;
+   case AGX_APPLE9_VIR_FADD:
+   case AGX_APPLE9_VIR_FSUB:
+      return float2_needs_apple10(I) ? 0x3u : 0u;
+   case AGX_APPLE9_VIR_FMUL:
+      return float2_needs_apple10(I) ? 0x2u : 0u;
+   default:
+      return 0u;
+   }
 }
 
 bool
@@ -3166,7 +3274,7 @@ agx_apple10_pack(const struct agx_apple9_vir_instr *I,
    switch (I->op) {
    case AGX_APPLE9_VIR_IADD:
    case AGX_APPLE9_VIR_ISUB: {
-      if (I->immediate > 4 || !gather_operands(I, 2, ops))
+      if (I->immediate > 4 || !gather_operands_ex(I, 2, ops, true))
          goto fail;
       const bool sub = I->op == AGX_APPLE9_VIR_ISUB;
       const bool sat = !!I->saturate;
@@ -3229,14 +3337,15 @@ agx_apple10_pack(const struct agx_apple9_vir_instr *I,
       return true;
    }
    case AGX_APPLE9_VIR_IMAD:
-      if (I->immediate || !gather_operands(I, 3, ops) ||
+      if (I->immediate || !gather_operands_ex(I, 3, ops, true) ||
           !pack_mad(bytes, dst, &ops[0], &ops[1], &ops[2]))
          goto fail;
       emit(packed, bytes, 14);
       goto done;
    case AGX_APPLE9_VIR_IMUL_WIDE:
-      if (I->immediate > 1 || !gather_operands(I, 2, ops) ||
-          ops[0].literal || ops[1].literal || ops[0].half || ops[1].half ||
+      if (I->immediate > 1 || !gather_operands_ex(I, 2, ops, true) ||
+          ops[0].literal || ops[1].literal || ops[0].uniform ||
+          ops[0].half || ops[1].half ||
           dst + 1 > AGX_APPLE10_MAX_GPR)
          goto fail;
       from_template(bytes, agx_apple10_imul_wide_init, AGX_APPLE10_IMUL_WIDE_LENGTH,
@@ -3244,8 +3353,8 @@ agx_apple10_pack(const struct agx_apple9_vir_instr *I,
       if (!set_dst(bytes, dst) || !set_a(bytes, FAMILY_MUL64, &ops[0]) ||
           !set_b(bytes, FAMILY_MUL64, false, &ops[1]))
          goto fail;
-      put_bit(bytes, 43, I->immediate);
-      put_bit(bytes, 95, I->immediate);
+      A10_PUT(bytes, imul_wide, sx_a, I->immediate);
+      A10_PUT(bytes, imul_wide, sx_b, I->immediate);
       emit(packed, bytes, 12);
       goto done;
    case AGX_APPLE9_VIR_ISHL:
@@ -3257,7 +3366,7 @@ agx_apple10_pack(const struct agx_apple9_vir_instr *I,
       unsigned width = 0;
       struct apple10_operand amount = {.literal = true};
       if (variable) {
-         if (I->immediate || !gather_operands(I, 2, ops))
+         if (I->immediate || !gather_operands_ex(I, 2, ops, true))
             goto fail;
          amount = ops[1];
       } else {
@@ -3290,7 +3399,7 @@ agx_apple10_pack(const struct agx_apple9_vir_instr *I,
    case AGX_APPLE9_VIR_IANDN:
    case AGX_APPLE9_VIR_IOR:
    case AGX_APPLE9_VIR_IXOR: {
-      if (I->immediate || !gather_operands(I, 2, ops) ||
+      if (I->immediate || !gather_operands_ex(I, 2, ops, !export_pub) ||
           !pack_logic((enum agx_apple9_vir_opcode)I->op, export_pub ? 0 : dst,
                       &ops[0], &ops[1], true, bytes))
          goto fail;
@@ -3338,7 +3447,7 @@ agx_apple10_pack(const struct agx_apple9_vir_instr *I,
    case AGX_APPLE9_VIR_FSUB:
    case AGX_APPLE9_VIR_FMUL: {
       unsigned length = 0;
-      if (I->immediate || !gather_operands(I, 2, ops) ||
+      if (I->immediate || !gather_operands_ex(I, 2, ops, true) ||
           !pack_float2_native(I, dst, ops, bytes, &length))
          goto fail;
       emit(packed, bytes, length);

@@ -34,6 +34,8 @@ struct agx_apple10_mma16 {
 
 bool agx_apple10_handles(const struct agx_apple9_vir_instr *I);
 
+uint8_t agx_apple10_uniform_src_mask(const struct agx_apple9_vir_instr *I);
+
 enum agx_apple9_dependency_layout
 agx_apple10_dependency_layout(const struct agx_apple9_vir_instr *I);
 
