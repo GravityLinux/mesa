@@ -53,13 +53,13 @@ emit(struct agx_apple9_packed_instruction *packed, const uint8_t *bytes,
    packed->length += length;
 }
 
-static const uint8_t dst_bits[7] = {4, 59, 60, 7, 61, 23, 19};
-static const uint8_t a_bits[8] = {70, 71, 72, 73, 74, 75, 76, 77};
-static const uint8_t b_bits[8] = {8, 9, 29, 30, 31, 47, 64, 65};
-static const uint8_t b_mul64_reg_bits[7] = {9, 28, 29, 31, 30, 64, 65};
-static const uint8_t c_bits[8] = {82, 97, 98, 99, 68, 101, 80, 103};
-static const uint8_t ashift_bits[3] = {80, 82, 88};
-static const uint8_t alu_wait_bits[8] = {10, 11, 12, 13, 14, 63, 22, 3};
+static const uint8_t *const dst_bits = agx_apple10_iadd_dst;
+static const uint8_t *const a_bits = agx_apple10_iadd_a;
+static const uint8_t *const b_bits = agx_apple10_iadd_b;
+static const uint8_t *const b_mul64_reg_bits = agx_apple10_imul_wide_b + 1;
+static const uint8_t *const c_bits = agx_apple10_imad_c;
+static const uint8_t *const ashift_bits = agx_apple10_iadd_ashift;
+static const uint8_t *const alu_wait_bits = agx_apple10_iadd_wait;
 
 enum {
    A_WIDE = 79,
@@ -291,23 +291,6 @@ set_c(uint8_t *bytes, const struct apple10_operand *c)
    return true;
 }
 
-static const uint8_t add_template[12] = {
-   0x2f, 0x00, 0x04, 0x1a, 0x21, 0x00, 0xa3, 0x02, 0x08, 0x80, 0x01, 0x00
-};
-static const uint8_t mad_template[14] = {
-   0x2f, 0x00, 0x04, 0x1a, 0x21, 0x00, 0xa1, 0x02, 0x08, 0x80, 0x00, 0x00,
-   0x00, 0x00
-};
-static const uint8_t mul64_template[12] = {
-   0x2f, 0x00, 0x04, 0x02, 0x21, 0x00, 0xa9, 0x02, 0x08, 0x81, 0x00, 0x30
-};
-static const uint8_t shl_template[14] = {
-   0x27, 0x00, 0x00, 0x1a, 0x22, 0x00, 0xa0, 0x02, 0x08, 0x80, 0x00, 0x34,
-   0x00, 0x00
-};
-static const uint8_t sar_template[12] = {
-   0x2f, 0x00, 0x00, 0x1a, 0x22, 0x00, 0xa3, 0x02, 0x08, 0x80, 0x40, 0x00
-};
 
 /* (A << ashift) + B, or B - (A << ashift). */
 static bool
@@ -321,8 +304,8 @@ pack_add(uint8_t *bytes, bool subtract, unsigned dst,
    if (sat && (a->half || b->half || a->sext || b->sext || a->literal ||
                b->literal || ashift))
       return false;
-   from_template(bytes, add_template, 12, b_bits + 1);
-   bytes[6] = subtract ? 0xa2 : 0xa3;
+   from_template(bytes, subtract ? agx_apple10_isub_init : agx_apple10_iadd_init,
+                 AGX_APPLE10_IADD_LENGTH, b_bits + 1);
    put_bit(bytes, 21, 0);
    put_bit(bytes, 34, 0);
    put_bit(bytes, 69, 0);
@@ -346,7 +329,7 @@ pack_mad(uint8_t *bytes, unsigned dst, const struct apple10_operand *a,
 {
    if (a->literal && b->literal)
       return false;
-   from_template(bytes, mad_template, 14, b_bits + 1);
+   from_template(bytes, agx_apple10_imad_init, AGX_APPLE10_IMAD_LENGTH, b_bits + 1);
    put_bit(bytes, 34, 0);
    put_bit(bytes, 69, 0);
    if ((a->sext && !a->half) || (b->sext && !b->half))
@@ -369,13 +352,13 @@ pack_shift(uint8_t *bytes, uint8_t op, unsigned *length, unsigned dst,
    if (value->literal || value->half || amount->half)
       return false;
    if (op == 0xa3) {
-      from_template(bytes, sar_template, 12, b_bits + 1);
-      *length = 12;
+      from_template(bytes, agx_apple10_ishr_init, AGX_APPLE10_ISHR_LENGTH, b_bits + 1);
+      *length = AGX_APPLE10_ISHR_LENGTH;
    } else {
-      from_template(bytes, shl_template, 14, b_bits + 1);
-      *length = 14;
+      from_template(bytes, op == 0xa1 ? agx_apple10_ushr_init : agx_apple10_ishl_init,
+                    AGX_APPLE10_ISHL_LENGTH, b_bits + 1);
+      *length = AGX_APPLE10_ISHL_LENGTH;
    }
-   bytes[6] = op;
    put_bit(bytes, 68, 0);
    put_bit(bytes, 69, 0);
    put_bit(bytes, 21, 0);
@@ -403,14 +386,6 @@ pack_extract(uint8_t *bytes, unsigned dst, const struct apple10_operand *value,
 static bool
 pack_extr(const struct agx_apple9_vir_instr *I, unsigned dst, uint8_t *bytes)
 {
-   static const uint8_t tmpl[14] = {
-      0x27, 0x00, 0x00, 0x02, 0x22, 0xa0, 0xa2, 0x02, 0x00, 0x80, 0x44, 0x00,
-      0x00, 0x00
-   };
-   static const uint8_t hi_bits[7] = {9, 27, 28, 29, 30, 31, 80};
-   static const uint8_t lo_bits[7] = {97, 98, 99, 100, 101, 102, 103};
-   static const uint8_t imm_bits[5] = {70, 71, 72, 73, 74};
-   static const uint8_t reg_bits[7] = {71, 72, 73, 74, 75, 76, 77};
    if (I->nr_srcs != 3 || I->immediate || dst > AGX_APPLE10_MAX_GPR)
       return false;
    const struct a9_src s_hi = a9_src_at(I, 0);
@@ -420,26 +395,24 @@ pack_extr(const struct agx_apple9_vir_instr *I, unsigned dst, uint8_t *bytes)
        s_hi.value > AGX_APPLE10_MAX_GPR || s_lo.value > AGX_APPLE10_MAX_GPR)
       return false;
 
-   memcpy(bytes, tmpl, sizeof(tmpl));
-   put_field(bytes, dst_bits, 7, dst);
-   put_field(bytes, hi_bits, 7, s_hi.value);
-   put_bit(bytes, 66, fixed_src_release(I, 0));
-   put_field(bytes, lo_bits, 7, s_lo.value);
-   put_bit(bytes, 107, fixed_src_release(I, 1));
+   memcpy(bytes, agx_apple10_extr_init, AGX_APPLE10_EXTR_LENGTH);
+   put_field(bytes, agx_apple10_extr_dst, 7, dst);
+   put_field(bytes, agx_apple10_extr_hi, 7, s_hi.value);
+   put_bit(bytes, agx_apple10_extr_hi_rel[0], fixed_src_release(I, 0));
+   put_field(bytes, agx_apple10_extr_lo, 7, s_lo.value);
+   put_bit(bytes, agx_apple10_extr_lo_rel[0], fixed_src_release(I, 1));
    if (s_sh.kind == A9_LOC_IMM) {
       if (s_sh.value > 31)
          return false;
-      put_field(bytes, imm_bits, 5, s_sh.value);
-      put_bit(bytes, 83, 1);
-      put_bit(bytes, 84, 1);
-      put_bit(bytes, 85, 0);
+      put_field(bytes, agx_apple10_extr_a, 8, s_sh.value);
+      put_field(bytes, agx_apple10_extr_a_lit, 2, 3);
+      put_bit(bytes, agx_apple10_extr_a_rel[0], 0);
    } else if (a9_src_is_gpr(s_sh)) {
       if (s_sh.value > AGX_APPLE10_MAX_GPR)
          return false;
-      put_field(bytes, reg_bits, 7, s_sh.value);
-      put_bit(bytes, 83, 0);
-      put_bit(bytes, 84, 0);
-      put_bit(bytes, 85, fixed_src_release(I, 2));
+      put_field(bytes, agx_apple10_extr_a, 8, s_sh.value << 1);
+      put_field(bytes, agx_apple10_extr_a_lit, 2, 0);
+      put_bit(bytes, agx_apple10_extr_a_rel[0], fixed_src_release(I, 2));
    } else {
       return false;
    }
@@ -533,14 +506,18 @@ pack_special(const struct agx_apple9_vir_instr *I, unsigned dst,
                      &dst16) ||
        src->literal || src->half || dst > AGX_APPLE10_MAX_GPR)
       return false;
-   static const uint8_t layout_a[10] = {
-      0x27, 0x00, 0x04, 0x10, 0x22, 0x20, 0xa0, 0x02, 0x00, 0x00
-   };
-   static const uint8_t layout_b[10] = {
-      0x27, 0x00, 0x04, 0x08, 0x22, 0x20, 0xa0, 0x02, 0x00, 0x00
-   };
-   memcpy(bytes, d.layout_b ? layout_b : layout_a, 10);
-   bytes[6] = d.op;
+   const uint8_t *init;
+   switch (d.op) {
+   case 0xa0: init = agx_apple10_fround_init; break;
+   case 0xa1: init = agx_apple10_frcp_init; break;
+   case 0xa2: init = agx_apple10_fsqrt_factor_init; break;
+   case 0xa3: init = agx_apple10_frsq_init; break;
+   case 0xa4: init = agx_apple10_flog2_init; break;
+   case 0xa5: init = agx_apple10_fexp2_init; break;
+   case 0xa6: init = agx_apple10_fsin_factor_init; break;
+   default: return false;
+   }
+   memcpy(bytes, init, AGX_APPLE10_FROUND_LENGTH);
    put_field(bytes, dst_bits, 7, dst);
    put_field(bytes, d.layout_b ? special_src_b : special_src_a, 7, src->value);
    if (src16)
@@ -558,10 +535,8 @@ pack_special(const struct agx_apple9_vir_instr *I, unsigned dst,
    put_bit(bytes, d.neg, a9_src_at(I, 0).neg);
    put_bit(bytes, d.abs, a9_src_at(I, 0).abs);
    put_bit(bytes, d.sat, I->saturate);
-   if (d.op == 0xa0) {
-      put_bit(bytes, 70, round & 1);
-      put_bit(bytes, 71, round >> 1);
-   }
+   if (d.op == 0xa0)
+      put_field(bytes, agx_apple10_fround_round, 2, round);
    return true;
 }
 
@@ -573,10 +548,7 @@ pack_bit_unary(const struct agx_apple9_vir_instr *I, unsigned dst,
       return false;
    switch (I->op) {
    case AGX_APPLE9_VIR_BIT_REVERSE: {
-      static const uint8_t t[10] = {
-         0x2f, 0x00, 0x00, 0x1a, 0x22, 0x00, 0xa9, 0x02, 0x00, 0x00
-      };
-      memcpy(bytes, t, 10);
+      memcpy(bytes, agx_apple10_bit_reverse_init, AGX_APPLE10_BIT_REVERSE_LENGTH);
       put_field(bytes, special_src_a, 7, src->value);
       put_bit(bytes, 67, 1);
       put_bit(bytes, 25, 1);
@@ -584,10 +556,7 @@ pack_bit_unary(const struct agx_apple9_vir_instr *I, unsigned dst,
       break;
    }
    case AGX_APPLE9_VIR_UFIND_MSB: {
-      static const uint8_t t[10] = {
-         0x2f, 0x80, 0x00, 0x1a, 0x2a, 0x00, 0xab, 0x02, 0x00, 0x00
-      };
-      memcpy(bytes, t, 10);
+      memcpy(bytes, agx_apple10_ufind_msb_init, AGX_APPLE10_UFIND_MSB_LENGTH);
       put_field(bytes, special_src_a, 7, src->value);
       put_bit(bytes, 67, 1);
       put_bit(bytes, 25, 1);
@@ -595,10 +564,7 @@ pack_bit_unary(const struct agx_apple9_vir_instr *I, unsigned dst,
       break;
    }
    case AGX_APPLE9_VIR_BIT_COUNT: {
-      static const uint8_t t[10] = {
-         0x2f, 0x00, 0x00, 0x00, 0x32, 0x30, 0xaa, 0x02, 0x00, 0x00
-      };
-      memcpy(bytes, t, 10);
+      memcpy(bytes, agx_apple10_bit_count_init, AGX_APPLE10_BIT_COUNT_LENGTH);
       put_field(bytes, popcount_src, 7, src->value);
       put_bit(bytes, 31, 1);
       put_bit(bytes, 44, 1);
@@ -622,9 +588,8 @@ pack_logic(enum agx_apple9_vir_opcode op, unsigned dst,
            const struct apple10_operand *a, const struct apple10_operand *b,
            bool wait_slot7, uint8_t *bytes)
 {
-   static const uint8_t fixed[] = {0, 1, 5, 17, 18, 36, 37, 45, 53, 55, 57};
-   static const uint8_t a_desc[8] = {8, 9, 46, 47, 25, 27, 28, 29};
-   static const uint8_t b_desc[8] = {70, 71, 72, 73, 74, 75, 76, 77};
+   static const uint8_t *const a_desc = agx_apple10_logic_a;
+   static const uint8_t *const b_desc = agx_apple10_logic_b;
    unsigned table;
    switch (op) {
    case AGX_APPLE9_VIR_IAND:  table = 0x8; break;
@@ -635,10 +600,8 @@ pack_logic(enum agx_apple9_vir_opcode op, unsigned dst,
    }
    if (a->literal || a->sext || b->sext || dst > AGX_APPLE10_MAX_GPR)
       return false;
-   memset(bytes, 0, 10);
-   put_bits_list(bytes, fixed, ARRAY_SIZE(fixed));
+   memcpy(bytes, agx_apple10_logic_init, AGX_APPLE10_LOGIC_LENGTH);
    put_field(bytes, dst_bits, 7, dst);
-   put_bit(bytes, 44, 1);
    put_field(bytes, a_desc, 8, (a->value << 1) | (a->high ? 1u : 0u));
    put_bit(bytes, 31, !a->half);
    put_bit(bytes, 66, a->release);
@@ -652,10 +615,7 @@ pack_logic(enum agx_apple9_vir_opcode op, unsigned dst,
       put_bit(bytes, 79, !b->half);
       put_bit(bytes, 50, b->release);
    }
-   put_bit(bytes, 16, (table >> 3) & 1u);
-   put_bit(bytes, 33, (table >> 2) & 1u);
-   put_bit(bytes, 43, (table >> 1) & 1u);
-   put_bit(bytes, 32, table & 1u);
+   put_field(bytes, agx_apple10_logic_tt, 4, table);
    put_bit(bytes, 3, wait_slot7);
    return true;
 }
@@ -666,10 +626,7 @@ static bool
 pack_int_to_float(const struct agx_apple9_vir_instr *I, unsigned dst,
                   const struct apple10_operand *src, uint8_t *bytes)
 {
-   static const uint8_t fixed[] = {
-      0, 1, 2, 5, 33, 37, 47, 48, 49, 50, 51, 53, 55, 57
-   };
-   static const uint8_t src_desc[8] = {8, 9, 28, 29, 31, 30, 64, 65};
+   static const uint8_t *const src_desc = agx_apple10_i2f_src;
    bool dst_f32 = false, src_32 = true, is_signed = false;
    switch (I->op) {
    case AGX_APPLE9_VIR_U2F32:
@@ -707,8 +664,7 @@ pack_int_to_float(const struct agx_apple9_vir_instr *I, unsigned dst,
    }
    if (src->literal || dst > AGX_APPLE10_MAX_GPR)
       return false;
-   memset(bytes, 0, 10);
-   put_bits_list(bytes, fixed, ARRAY_SIZE(fixed));
+   memcpy(bytes, agx_apple10_i2f_init, AGX_APPLE10_I2F_LENGTH);
    put_field(bytes, dst_bits, 7, dst);
    put_bit(bytes, 24, 0);
    put_bit(bytes, 25, dst_f32);
@@ -727,10 +683,7 @@ pack_float_to_int(const struct agx_apple9_vir_instr *I, bool negate,
                   unsigned dst, const struct apple10_operand *src,
                   uint8_t *bytes)
 {
-   static const uint8_t fixed[] = {
-      0, 1, 2, 5, 27, 28, 33, 37, 49, 50, 51, 53, 55, 57, 72
-   };
-   static const uint8_t src_desc[8] = {8, 9, 29, 30, 31, 47, 64, 65};
+   static const uint8_t *const src_desc = agx_apple10_f2i_src;
    bool w32 = false, b8 = false, b70 = false, b71 = false, b73 = false;
    switch (I->op) {
    case AGX_APPLE9_VIR_F2I32: w32 = true;  b70 = true;  b71 = false; b73 = false; break;
@@ -744,8 +697,7 @@ pack_float_to_int(const struct agx_apple9_vir_instr *I, bool negate,
    }
    if (src->literal || dst > AGX_APPLE10_MAX_GPR)
       return false;
-   memset(bytes, 0, 10);
-   put_bits_list(bytes, fixed, ARRAY_SIZE(fixed));
+   memcpy(bytes, agx_apple10_f2i_init, AGX_APPLE10_F2I_LENGTH);
    put_field(bytes, dst_bits, 7, dst);
    put_bit(bytes, 24, 0);
    put_bit(bytes, 25, w32);
@@ -892,12 +844,6 @@ pack_memory_unified(const struct agx_apple9_vir_instr *I, uint8_t *bytes)
    static const uint8_t wait_bits[8] = {13, 14, 15, 45, 46, 47, 62, 63};
    static const uint8_t comp_code[5] = {0, 0, 5, 6, 7};
    static const uint8_t scale_code[5] = {1, 4, 2, 3, 0};
-   static const uint8_t load_part[10] = {
-      0x18, 0x02, 0x10, 0xc0, 0x41, 0x00, 0x80, 0x00, 0x00, 0x00
-   };
-   static const uint8_t store_part[10] = {
-      0x01, 0x00, 0x10, 0x80, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00
-   };
 
    const bool is_device = I->op == AGX_APPLE9_VIR_DEVICE_LOAD ||
                           I->op == AGX_APPLE9_VIR_DEVICE_STORE;
@@ -1042,16 +988,14 @@ pack_memory_unified(const struct agx_apple9_vir_instr *I, uint8_t *bytes)
       return false;
    const unsigned wait_code = I->wait_mask ? (unsigned)ffs(I->wait_mask) : 0u;
 
-   memset(bytes, 0, 14);
-   bytes[0] = 0x07;
-   bytes[2] = 0x03;
+   memcpy(bytes, load ? agx_apple10_mem_load_init : agx_apple10_mem_store_init,
+          AGX_APPLE10_MEM_LOAD_LENGTH);
    put_field(bytes, head_reg, 6, reg);
    put_bit(bytes, 3, bits == 32);
    put_field(bytes, head_base, 7, base);
    put_field(bytes, head_index, 7, index);
 
    uint8_t *part = bytes + 4;
-   memcpy(part, load ? load_part : store_part, 10);
    if (is_device && I->memory_coherent)
       put_bit(part, 19, 1);
    if (is_shared)
@@ -1086,12 +1030,6 @@ static const uint8_t spill_wait_bits[6] = {10, 11, 12, 13, 14, 63};
 static bool
 pack_spill(const struct agx_apple9_vir_instr *I, uint8_t *bytes)
 {
-   static const uint8_t store_tmpl[8] = {
-      0x23, 0x00, 0x07, 0x00, 0x26, 0xe0, 0xa4, 0x02
-   };
-   static const uint8_t fill_tmpl[8] = {
-      0x24, 0x80, 0x21, 0x02, 0x26, 0x00, 0xad, 0x02
-   };
    static const uint8_t store_slot[9] = {4, 59, 60, 7, 61, 23, 19, 20, 62};
    static const uint8_t store_src[7] = {9, 27, 28, 29, 30, 31, 48};
    static const uint8_t store_prod[3] = {44, 45, 46};
@@ -1107,7 +1045,7 @@ pack_spill(const struct agx_apple9_vir_instr *I, uint8_t *bytes)
       if (I->nr_srcs != 1 || !a9_src_is_gpr(a9_src_at(I, 0)) ||
           a9_src_at(I, 0).value > AGX_APPLE10_MAX_GPR)
          return false;
-      memcpy(bytes, store_tmpl, 8);
+      memcpy(bytes, agx_apple10_spill_store_init, AGX_APPLE10_SPILL_STORE_LENGTH);
       put_field(bytes, store_src, 7, a9_src_at(I, 0).value);
       put_field(bytes, store_slot, 9, I->immediate);
       put_bit(bytes, 47, 1);
@@ -1118,7 +1056,7 @@ pack_spill(const struct agx_apple9_vir_instr *I, uint8_t *bytes)
       if (I->nr_srcs || !a9_dst_is_gpr(I->dst) ||
           I->dst.value > AGX_APPLE10_MAX_GPR)
          return false;
-      memcpy(bytes, fill_tmpl, 8);
+      memcpy(bytes, agx_apple10_spill_load_init, AGX_APPLE10_SPILL_LOAD_LENGTH);
       put_field(bytes, dst_bits, 7, I->dst.value);
       put_field(bytes, fill_slot, 9, I->immediate);
       put_bit(bytes, 33, 1);
@@ -1143,7 +1081,6 @@ pack_atomic(const struct agx_apple9_vir_instr *I, uint8_t *bytes)
    static const uint8_t op_bits[4] = {5, 11, 19, 60};
    static const uint8_t data_bits[7] = {41, 42, 43, 44, 45, 46, 47};
    static const uint8_t wait_bits[6] = {13, 14, 15, 61, 62, 63};
-   static const uint8_t part_template[8] = {0, 0, 0x04, 0x80, 0x10, 0, 0, 0};
 
    const bool shared = I->op == AGX_APPLE9_VIR_SHARED_ATOMIC;
    const bool indirect = agx_apple9_device_atomic_is_indirect(I);
@@ -1192,15 +1129,12 @@ pack_atomic(const struct agx_apple9_vir_instr *I, uint8_t *bytes)
    bool data_aliased = (data == index) ||
                        (indirect && (data == base || data == base + 1));
 
-   memset(bytes, 0, 12);
-   bytes[0] = 0x07;
-   bytes[2] = 0x03;
+   memcpy(bytes, agx_apple10_atomic_init, AGX_APPLE10_ATOMIC_LENGTH);
    put_field(bytes, head_reg, 6, reg & 63u);
    put_bit(bytes, 3, 1);
    put_field(bytes, head_base, 7, base);
    put_field(bytes, head_index, 7, index);
    uint8_t *part = bytes + 4;
-   memcpy(part, part_template, sizeof(part_template));
    put_bit(part, 12, reg >> 6);
    put_bit(part, 0, returning);
    put_bit(part, 1, shared);
@@ -1555,12 +1489,6 @@ static bool
 pack_select_native(const struct agx_apple9_vir_instr *I, unsigned dst,
                    struct apple10_operand *ops, uint8_t *bytes)
 {
-   static const uint8_t ifixed[] = {
-      1, 5, 16, 17, 18, 25, 27, 32, 33, 37, 50, 51, 53, 55, 57, 108
-   };
-   static const uint8_t ffixed[] = {
-      1, 5, 16, 17, 18, 25, 27, 32, 33, 37, 53, 55, 57, 68, 80, 110
-   };
    static const uint8_t ca_reg[7] = {71, 72, 73, 74, 75, 76, 77};
    static const uint8_t ca_imm[8] = {70, 71, 72, 73, 74, 75, 76, 77};
    static const uint8_t i_cb[7] = {9, 29, 30, 31, 47, 48, 49};
@@ -1578,9 +1506,8 @@ pack_select_native(const struct agx_apple9_vir_instr *I, unsigned dst,
    if (!select_native_ok(I) || !select_condition(I, &is_float, &code) ||
        dst > AGX_APPLE10_MAX_GPR)
       return false;
-   memset(bytes, 0, 14);
    if (is_float) {
-      put_bits_list(bytes, ffixed, ARRAY_SIZE(ffixed));
+      memcpy(bytes, agx_apple10_select_f_init, AGX_APPLE10_SELECT_F_LENGTH);
       put_field(bytes, dst_bits, 7, dst);
       put_field(bytes, ca_reg, 7, ops[0].value);
       put_bit(bytes, 85, ops[0].release);
@@ -1603,7 +1530,7 @@ pack_select_native(const struct agx_apple9_vir_instr *I, unsigned dst,
       static const uint8_t reversed[7] = {0, 3, 2, 1, 4, 6, 5};
       code = reversed[code];
    }
-   put_bits_list(bytes, ifixed, ARRAY_SIZE(ifixed));
+   memcpy(bytes, agx_apple10_select_i_init, AGX_APPLE10_SELECT_I_LENGTH);
    put_field(bytes, dst_bits, 7, dst);
    if (ops[0].literal) {
       put_field(bytes, ca_imm, 8, ops[0].value);
@@ -1631,14 +1558,10 @@ static bool
 pack_image_store(const struct agx_apple9_vir_instr *I,
                  struct agx_apple9_packed_instruction *packed)
 {
-   static const uint8_t tmpl[18] = {
-      0x25, 0x04, 0x11, 0x04, 0x24, 0x20, 0xa0, 0x02, 0x00,
-      0x80, 0x00, 0x8c, 0x00, 0x20, 0x08, 0x00, 0x01, 0x00
-   };
-   static const uint8_t index_bits[9] = {82, 64, 24, 67, 68, 69, 80, 81, 72};
-   static const uint8_t mode_bits[3] = {113, 114, 115};
-   static const uint8_t base_bits[3] = {125, 126, 127};
-   static const uint8_t lod_bits[4] = {117, 118, 119, 120};
+   static const uint8_t *const index_bits = agx_apple10_image_store_index;
+   static const uint8_t *const mode_bits = agx_apple10_image_store_mode;
+   static const uint8_t *const base_bits = agx_apple10_image_store_pub;
+   static const uint8_t *const lod_bits = agx_apple10_image_store_lod;
 
    if (I->wait_mask || I->immediate > 1 || I->u.tex.texture_uniform_bindless)
       return false;
@@ -1665,8 +1588,8 @@ pack_image_store(const struct agx_apple9_vir_instr *I,
    if (index > AGX_APPLE10_MAX_GPR)
       return false;
 
-   uint8_t bytes[18];
-   memcpy(bytes, tmpl, sizeof(bytes));
+   uint8_t bytes[AGX_APPLE10_IMAGE_STORE_LENGTH];
+   memcpy(bytes, agx_apple10_image_store_init, sizeof(bytes));
    put_field(bytes, index_bits, 9, 2u * index);
    put_bit(bytes, 92, 1);
    put_bit(bytes, 85, 0);
@@ -1700,10 +1623,10 @@ static bool
 pack_interpolation(const struct agx_apple9_vir_instr *I,
                    struct agx_apple9_packed_instruction *packed)
 {
-   static const uint8_t iter_coef_bits[7] = {8, 9, 28, 29, 31, 30, 64};
-   static const uint8_t iter_pos_bits[7] = {65, 66, 67, 68, 69, 70, 71};
-   static const uint8_t flat_coef_bits[7] = {44, 45, 46, 47, 24, 26, 31};
-   static const uint8_t ipos_src_bits[7] = {9, 29, 30, 31, 47, 64, 65};
+   static const uint8_t *const iter_coef_bits = agx_apple10_iter_coef;
+   static const uint8_t *const iter_pos_bits = agx_apple10_iter_pos;
+   static const uint8_t *const flat_coef_bits = agx_apple10_iter_flat_coef;
+   static const uint8_t *const ipos_src_bits = agx_apple10_interpolation_position_src;
 
    if (!a9_dst_is_gpr(I->dst))
       return false;
@@ -1713,16 +1636,13 @@ pack_interpolation(const struct agx_apple9_vir_instr *I,
 
    uint8_t bytes[10];
    if (I->op == AGX_APPLE9_VIR_ITER) {
-      static const uint8_t tmpl[10] = {
-         0x27, 0x00, 0x04, 0x0a, 0x22, 0x20, 0xaa, 0x02, 0x10, 0x02
-      };
       const bool at = I->nr_srcs == 1;
       if (I->wait_mask || I->nr_srcs > 1 || I->immediate > 127)
          return false;
       if (at && (!a9_src_is_gpr(a9_src_at(I, 0)) ||
                  a9_src_at(I, 0).value > AGX_APPLE10_MAX_GPR))
          return false;
-      memcpy(bytes, tmpl, sizeof(tmpl));
+      memcpy(bytes, agx_apple10_iter_init, AGX_APPLE10_ITER_LENGTH);
       put_field(bytes, dst_bits, 7, dst);
       put_field(bytes, iter_coef_bits, 7, I->immediate);
       put_bit(bytes, 73, !at);
@@ -1734,17 +1654,14 @@ pack_interpolation(const struct agx_apple9_vir_instr *I,
       return true;
    }
    if (I->op == AGX_APPLE9_VIR_ITER_FLAT) {
-      static const uint8_t tmpl[8] = {
-         0x27, 0x00, 0x04, 0x00, 0x11, 0x00, 0xa6, 0x42
-      };
-      static const uint8_t slot_bits[3] = {40, 41, 42};
+      static const uint8_t *const slot_bits = agx_apple10_iter_flat_slot;
       const unsigned slot = I->producer_scoreboard_slot;
       if (I->wait_mask || I->nr_srcs || I->dst.comps != 3 ||
           dst + 2 > AGX_APPLE10_MAX_GPR || I->immediate > 127 ||
           slot < AGX_APPLE9_SCOREBOARD_SLOT_1 ||
           slot > AGX_APPLE9_SCOREBOARD_SLOT_6)
          return false;
-      memcpy(bytes, tmpl, sizeof(tmpl));
+      memcpy(bytes, agx_apple10_iter_flat_init, AGX_APPLE10_ITER_FLAT_LENGTH);
       put_field(bytes, dst_bits, 7, dst);
       put_field(bytes, flat_coef_bits, 7, I->immediate);
       put_field(bytes, slot_bits, 3, slot - 1u);
@@ -1752,14 +1669,12 @@ pack_interpolation(const struct agx_apple9_vir_instr *I,
       return true;
    }
    /* AGX_APPLE9_VIR_INTERPOLATION_POSITION */
-   static const uint8_t tmpl[10] = {
-      0x27, 0x00, 0x04, 0x1a, 0x2a, 0x00, 0xab, 0x02, 0x00, 0x00
-   };
    if (I->nr_srcs != 1 || I->immediate > 1 ||
        !a9_src_is_gpr(a9_src_at(I, 0)) ||
        a9_src_at(I, 0).value > AGX_APPLE10_MAX_GPR)
       return false;
-   memcpy(bytes, tmpl, sizeof(tmpl));
+   memcpy(bytes, agx_apple10_interpolation_position_init,
+          AGX_APPLE10_INTERPOLATION_POSITION_LENGTH);
    put_field(bytes, dst_bits, 7, dst);
    put_field(bytes, ipos_src_bits, 7, a9_src_at(I, 0).value);
    put_bit(bytes, 73, I->immediate);
@@ -1775,21 +1690,14 @@ static bool
 pack_pack_format(const struct agx_apple9_vir_instr *I,
                  struct agx_apple9_packed_instruction *packed)
 {
-   static const uint8_t rgb10a2[16] = {
-      0x27, 0x00, 0x00, 0x1a, 0x26, 0x00, 0xad, 0x02,
-      0x10, 0x00, 0x21, 0x4c, 0x00, 0x20, 0x00, 0x00
+   static const uint8_t *const src_bits[4] = {
+      agx_apple10_pack_rgb10a2_s0, agx_apple10_pack_rgb10a2_s1,
+      agx_apple10_pack_rgb10a2_s2, agx_apple10_pack_rgb10a2_s3,
    };
-   static const uint8_t rg11b10f[16] = {
-      0x27, 0x00, 0x00, 0x1a, 0x26, 0x00, 0xad, 0x02,
-      0x10, 0x00, 0x21, 0x48, 0x00, 0x30, 0x23, 0x00
+   static const uint8_t *const rel_bits[4] = {
+      agx_apple10_pack_rgb10a2_s0_rel, agx_apple10_pack_rgb10a2_s1_rel,
+      agx_apple10_pack_rgb10a2_s2_rel, agx_apple10_pack_rgb10a2_s3_rel,
    };
-   static const uint8_t src_bits[4][7] = {
-      {9, 29, 30, 31, 47, 64, 65},
-      {71, 72, 73, 74, 75, 76, 77},
-      {97, 98, 99, 100, 69, 87, 88},
-      {101, 105, 102, 104, 106, 107, 112},
-   };
-   static const uint8_t rel_bits[4] = {34, 85, 94, 109};
 
    const bool rgba = I->immediate == AGX_APPLE9_PACK_R10G10B10A2_UNORM;
    const unsigned n = rgba ? 4u : 3u;
@@ -1797,14 +1705,15 @@ pack_pack_format(const struct agx_apple9_vir_instr *I,
        !a9_dst_is_gpr(I->dst) || I->dst.value > AGX_APPLE10_MAX_GPR)
       return false;
    uint8_t bytes[16];
-   memcpy(bytes, rgba ? rgb10a2 : rg11b10f, sizeof(bytes));
+   memcpy(bytes, rgba ? agx_apple10_pack_rgb10a2_init : agx_apple10_pack_rg11b10f_init,
+          sizeof(bytes));
    put_field(bytes, dst_bits, 7, I->dst.value);
    for (unsigned s = 0; s < n; ++s) {
       const struct a9_src src = a9_src_at(I, s);
       if (!a9_src_is_gpr(src) || src.half || src.value > AGX_APPLE10_MAX_GPR)
          return false;
       put_field(bytes, src_bits[s], 7, src.value);
-      put_bit(bytes, rel_bits[s], fixed_src_release(I, s));
+      put_bit(bytes, rel_bits[s][0], fixed_src_release(I, s));
    }
    if (!put_alu_wait_mask(bytes, I->wait_mask, true))
       return false;
@@ -1848,17 +1757,9 @@ static bool
 pack_tile(const struct agx_apple9_vir_instr *I,
           struct agx_apple9_packed_instruction *packed)
 {
-   static const uint8_t store_tmpl[14] = {
-      0x27, 0x00, 0x05, 0x02, 0x21, 0x01, 0xad, 0x02,
-      0x00, 0x00, 0x61, 0x00, 0x00, 0x00
-   };
-   static const uint8_t load_tmpl[14] = {
-      0x27, 0x00, 0x05, 0x02, 0x01, 0x80, 0xbc, 0x02,
-      0x00, 0x00, 0x40, 0x00, 0x20, 0x00
-   };
-   static const uint8_t tile_off_bits[5] = {65, 67, 68, 69, 70};
-   static const uint8_t tile_smask_store_bits[8] = {8, 9, 66, 35, 76, 31, 87, 88};
-   static const uint8_t tile_smask_load_bits[8] = {8, 9, 66, 98, 76, 31, 87, 88};
+   static const uint8_t *const tile_off_bits = agx_apple10_tile_store_off;
+   static const uint8_t *const tile_smask_store_bits = agx_apple10_tile_store_smask;
+   static const uint8_t *const tile_smask_load_bits = agx_apple10_tile_load_smask;
 
    const bool store = I->op == AGX_APPLE9_VIR_TILE_STORE;
    const bool dynamic = store ? (I->nr_srcs == 2)
@@ -1877,7 +1778,8 @@ pack_tile(const struct agx_apple9_vir_instr *I,
       return false;
 
    uint8_t bytes[14];
-   memcpy(bytes, store ? store_tmpl : load_tmpl, 14);
+   memcpy(bytes, store ? agx_apple10_tile_store_init : agx_apple10_tile_load_init,
+          AGX_APPLE10_TILE_STORE_LENGTH);
    put_field(bytes, dst_bits, 7, data);
    put_field(bytes, tile_off_bits, 5, I->immediate);
    const uint8_t *smask_bits = store ? tile_smask_store_bits : tile_smask_load_bits;
@@ -1913,7 +1815,8 @@ static bool
 pack_zs_emit(const struct agx_apple9_vir_instr *I,
              struct agx_apple9_packed_instruction *packed)
 {
-   uint8_t bytes[8] = {0x25, 0x00, 0x12, 0x00, 0x20, 0x00, 0xa0, 0x02};
+   uint8_t bytes[AGX_APPLE10_ZS_EMIT_LENGTH];
+   memcpy(bytes, agx_apple10_zs_emit_init, sizeof(bytes));
    if (I->op == AGX_APPLE9_VIR_COVERAGE) {
       if (I->nr_srcs != 1 || !a9_src_is_pub(a9_src_at(I, 0)) ||
           a9_src_at(I, 0).value != 0 || I->immediate)
@@ -2004,10 +1907,9 @@ static bool
 pack_derivative(const struct agx_apple9_vir_instr *I,
                 struct agx_apple9_packed_instruction *packed)
 {
-   static const uint8_t src_bits[7] = {9, 28, 29, 31, 30, 64, 65};
-   uint8_t bytes[10] = {
-      0x27, 0x00, 0x00, 0x0a, 0x23, 0x20, 0xaa, 0x02, 0x10, 0x00
-   };
+   static const uint8_t *const src_bits = agx_apple10_derivative_src;
+   uint8_t bytes[AGX_APPLE10_DERIVATIVE_LENGTH];
+   memcpy(bytes, agx_apple10_derivative_init, sizeof(bytes));
    if (I->nr_srcs != 1 || I->immediate > 1 || !a9_dst_is_gpr(I->dst) ||
        !a9_src_is_gpr(a9_src_at(I, 0)) || a9_src_at(I, 0).half ||
        I->dst.value > AGX_APPLE10_MAX_GPR ||
@@ -2028,11 +1930,10 @@ static bool
 pack_unpack_norm(const struct agx_apple9_vir_instr *I,
                  struct agx_apple9_packed_instruction *packed)
 {
-   static const uint8_t src_bits[7] = {9, 29, 30, 31, 47, 64, 65};
-   static const uint8_t kind_bits[4] = {67, 70, 71, 73};
-   uint8_t bytes[10] = {
-      0x27, 0x00, 0x00, 0x18, 0x21, 0x00, 0xa8, 0x02, 0x10, 0x00
-   };
+   static const uint8_t *const src_bits = agx_apple10_unpack_norm_src + 1;
+   static const uint8_t *const kind_bits = agx_apple10_unpack_norm_kind;
+   uint8_t bytes[AGX_APPLE10_UNPACK_NORM_LENGTH];
+   memcpy(bytes, agx_apple10_unpack_norm_init, sizeof(bytes));
    const bool f16_dst = !!(I->immediate & AGX_APPLE9_UNPACK_F16);
    const bool high = !!(I->immediate & AGX_APPLE9_UNPACK_HIGH_HALF);
    if (I->nr_srcs != 1 || !a9_dst_is_gpr(I->dst) ||
@@ -2074,11 +1975,10 @@ static bool
 pack_norm_pack(const struct agx_apple9_vir_instr *I,
                struct agx_apple9_packed_instruction *packed)
 {
-   static const uint8_t x_bits[7] = {9, 27, 28, 29, 30, 31, 65};
-   static const uint8_t y_bits[7] = {71, 39, 73, 74, 75, 76, 42};
-   uint8_t bytes[12] = {
-      0x27, 0x00, 0x00, 0x02, 0x21, 0x80, 0xa9, 0x02, 0x00, 0x00, 0x00, 0x00
-   };
+   static const uint8_t *const x_bits = agx_apple10_norm_pack_x + 1;
+   static const uint8_t *const y_bits = agx_apple10_norm_pack_y + 1;
+   uint8_t bytes[AGX_APPLE10_NORM_PACK_LENGTH];
+   memcpy(bytes, agx_apple10_norm_pack_init, sizeof(bytes));
    if (I->nr_srcs != 2 || !a9_dst_is_gpr(I->dst) || I->dst.comps != 1 ||
        I->dst.value > AGX_APPLE10_MAX_GPR)
       return false;
@@ -2148,26 +2048,22 @@ static bool
 pack_cube(unsigned mode, unsigned dst, const struct apple10_operand *ops,
           uint8_t *bytes)
 {
-   static const uint8_t tmpl[14] = {
-      0x27, 0x00, 0x00, 0x00, 0x29, 0x10, 0xa2, 0x02,
-      0x00, 0x00, 0x00, 0x00, 0x00, 0xc0
+   static const uint8_t *const src_bits[3] = {
+      agx_apple10_cube_s0, agx_apple10_cube_s1, agx_apple10_cube_s2,
    };
-   static const uint8_t src_bits[3][7] = {
-      {65, 74, 75, 76, 96, 97, 99},
-      {25, 66, 28, 30, 77, 78, 98},
-      {9, 47, 27, 29, 31, 70, 71},
+   static const uint8_t *const release_bits[3] = {
+      agx_apple10_cube_s0_rel, agx_apple10_cube_s1_rel, agx_apple10_cube_s2_rel,
    };
-   static const uint8_t release_bits[3] = {87, 86, 85};
    if (mode > 2 || dst + (mode == 0 ? 1u : 0u) > AGX_APPLE10_MAX_GPR)
       return false;
-   memcpy(bytes, tmpl, sizeof(tmpl));
+   memcpy(bytes, agx_apple10_cube_init, AGX_APPLE10_CUBE_LENGTH);
    put_field(bytes, dst_bits, 7, dst);
    for (unsigned i = 0; i < 3; ++i) {
       if (ops[i].literal || ops[i].half)
          return false;
       put_field(bytes, src_bits[i], 7, ops[i].value);
-      put_bit(bytes, 80 + i, 1);
-      put_bit(bytes, release_bits[i], ops[i].release);
+      put_bit(bytes, agx_apple10_cube_s0_w[0] + i, 1);
+      put_bit(bytes, release_bits[i][0], ops[i].release);
    }
    put_bit(bytes, 45, mode != 0);
    put_bit(bytes, 73, mode == 2);
@@ -2178,26 +2074,23 @@ pack_cube(unsigned mode, unsigned dst, const struct apple10_operand *ops,
 }
 
 /* Generalized subgroup operations (M5_G17G_METAL26_ISA_FACTS.md §5). */
-static const uint8_t sg_src_a[7] = {9, 29, 30, 31, 47, 64, 65};
-static const uint8_t sg_src_b[7] = {9, 28, 29, 31, 30, 64, 65};
-static const uint8_t sg_lane_imm_bits[5] = {70, 71, 72, 73, 74};
-static const uint8_t sg_lane_reg_bits[7] = {71, 72, 73, 74, 75, 76, 77};
+static const uint8_t *const sg_src_a = agx_apple10_shuffle_idx_src + 1;
+static const uint8_t *const sg_src_b = agx_apple10_reduce_and_src + 1;
+static const uint8_t *const sg_lane_imm_bits = agx_apple10_shuffle_idx_lane;
+static const uint8_t *const sg_lane_reg_bits = agx_apple10_shuffle_idx_lane + 1;
 
 /* SIMD & Quad shuffles (a0..a3, a8..ab, 10 bytes, imm & reg, 16b & 32b). */
 static bool
 pack_subgroup_shuffle(const struct agx_apple9_vir_instr *I, unsigned dst,
                       uint8_t *bytes)
 {
-   static const uint8_t tmpl[10] = {
-      0x27, 0x00, 0x01, 0x18, 0x20, 0x00, 0xa8, 0x02, 0x00, 0x00
-   };
-   static const uint8_t mode_op[6] = {
-      [AGX_APPLE9_SUBGROUP_SHUFFLE_IDX]  = 0xa8,
-      [AGX_APPLE9_SUBGROUP_SHUFFLE_XOR]  = 0xa9,
-      [AGX_APPLE9_SUBGROUP_SHUFFLE_UP]   = 0xaa,
-      [AGX_APPLE9_SUBGROUP_SHUFFLE_DOWN] = 0xab,
-      [AGX_APPLE9_QUAD_SHUFFLE_IDX]      = 0xa0,
-      [AGX_APPLE9_QUAD_SHUFFLE_XOR]      = 0xa1,
+   static const uint8_t *const mode_init[6] = {
+      [AGX_APPLE9_SUBGROUP_SHUFFLE_IDX]  = agx_apple10_shuffle_idx_init,
+      [AGX_APPLE9_SUBGROUP_SHUFFLE_XOR]  = agx_apple10_shuffle_xor_init,
+      [AGX_APPLE9_SUBGROUP_SHUFFLE_UP]   = agx_apple10_shuffle_up_init,
+      [AGX_APPLE9_SUBGROUP_SHUFFLE_DOWN] = agx_apple10_shuffle_down_init,
+      [AGX_APPLE9_QUAD_SHUFFLE_IDX]      = agx_apple10_quad_shuffle_idx_init,
+      [AGX_APPLE9_QUAD_SHUFFLE_XOR]      = agx_apple10_quad_shuffle_xor_init,
    };
    if (I->nr_srcs != 2 || I->immediate > AGX_APPLE9_QUAD_SHUFFLE_XOR ||
        dst > AGX_APPLE10_MAX_GPR)
@@ -2207,8 +2100,7 @@ pack_subgroup_shuffle(const struct agx_apple9_vir_instr *I, unsigned dst,
    if (!a9_src_is_gpr(s0) || s0.value > AGX_APPLE10_MAX_GPR)
       return false;
    const bool wide = !I->half_op && !s0.half;
-   memcpy(bytes, tmpl, sizeof(tmpl));
-   bytes[6] = mode_op[I->immediate];
+   memcpy(bytes, mode_init[I->immediate], AGX_APPLE10_SHUFFLE_IDX_LENGTH);
    put_field(bytes, dst_bits, 7, dst);
    put_bit(bytes, 25, wide);
    put_field(bytes, sg_src_a, 7, s0.value);
@@ -2239,10 +2131,7 @@ static bool
 pack_subgroup_rotate(const struct agx_apple9_vir_instr *I, unsigned dst,
                      uint8_t *bytes)
 {
-   static const uint8_t tmpl[12] = {
-      0x27, 0x00, 0x01, 0x1a, 0x20, 0x00, 0xad, 0x02, 0x00, 0x00, 0x00, 0x90
-   };
-   static const uint8_t fill_bits[7] = {81, 86, 67, 82, 83, 87, 88};
+   static const uint8_t *const fill_bits = agx_apple10_shuffle_fill_down_fill;
    if (I->nr_srcs != 3 || I->immediate || dst > AGX_APPLE10_MAX_GPR)
       return false;
    const struct a9_src s0 = a9_src_at(I, 0);
@@ -2251,7 +2140,7 @@ pack_subgroup_rotate(const struct agx_apple9_vir_instr *I, unsigned dst,
    if (!a9_src_is_gpr(s0) || !a9_src_is_gpr(s_fill) ||
        s0.value > AGX_APPLE10_MAX_GPR || s_fill.value > AGX_APPLE10_MAX_GPR)
       return false;
-   memcpy(bytes, tmpl, sizeof(tmpl));
+   memcpy(bytes, agx_apple10_shuffle_fill_down_init, AGX_APPLE10_SHUFFLE_FILL_DOWN_LENGTH);
    put_field(bytes, dst_bits, 7, dst);
    put_field(bytes, sg_src_a, 7, s0.value);
    put_bit(bytes, 21, fixed_src_release(I, 0));
@@ -2281,9 +2170,6 @@ static bool
 pack_subgroup_reduce(const struct agx_apple9_vir_instr *I, unsigned dst,
                      uint8_t *bytes)
 {
-   static const uint8_t tmpl[10] = {
-      0x27, 0x00, 0x00, 0x08, 0x23, 0x80, 0x00, 0x02, 0x00, 0x00
-   };
    const uint32_t valid_flags = AGX_APPLE9_SUBGROUP_REDUCE_QUAD |
                                 AGX_APPLE9_SUBGROUP_REDUCE_PREFIX |
                                 AGX_APPLE9_SUBGROUP_REDUCE_16BIT;
@@ -2301,29 +2187,28 @@ pack_subgroup_reduce(const struct agx_apple9_vir_instr *I, unsigned dst,
    if (!a9_src_is_gpr(s0) || s0.value > AGX_APPLE10_MAX_GPR)
       return false;
 
-   uint8_t op_byte = 0;
+   const uint8_t *init = NULL;
    bool b25 = !is16, b47 = true, b67 = false, b70 = false;
    switch (op) {
-   case AGX_APPLE9_SUBGROUP_REDUCE_AND:  op_byte = 0xa0; break;
-   case AGX_APPLE9_SUBGROUP_REDUCE_OR:   op_byte = 0xa1; break;
-   case AGX_APPLE9_SUBGROUP_REDUCE_XOR:  op_byte = 0xa2; break;
-   case AGX_APPLE9_SUBGROUP_REDUCE_IADD: op_byte = 0xa3; break;
-   case AGX_APPLE9_SUBGROUP_REDUCE_IMIN: op_byte = 0xa4; b70 = true; break;
-   case AGX_APPLE9_SUBGROUP_REDUCE_IMAX: op_byte = 0xa5; b70 = true; break;
-   case AGX_APPLE9_SUBGROUP_REDUCE_UMIN: op_byte = 0xa6; break;
-   case AGX_APPLE9_SUBGROUP_REDUCE_UMAX: op_byte = 0xa7; break;
-   case AGX_APPLE9_SUBGROUP_REDUCE_FADD: op_byte = 0xac; b25 = false; b67 = true; break;
-   case AGX_APPLE9_SUBGROUP_REDUCE_FMUL: op_byte = 0xad; b25 = false; b67 = true; break;
-   case AGX_APPLE9_SUBGROUP_REDUCE_FMIN: op_byte = 0xab; b25 = true;  break;
-   case AGX_APPLE9_SUBGROUP_REDUCE_FMAX: op_byte = 0xaf; b25 = true;  break;
-   case AGX_APPLE9_SUBGROUP_REDUCE_HADD: op_byte = 0xa8; b25 = true;  b47 = false; break;
-   case AGX_APPLE9_SUBGROUP_REDUCE_HMIN: op_byte = 0xab; b25 = false; break;
-   case AGX_APPLE9_SUBGROUP_REDUCE_HMAX: op_byte = 0xaf; b25 = false; break;
+   case AGX_APPLE9_SUBGROUP_REDUCE_AND:  init = agx_apple10_reduce_and_init; break;
+   case AGX_APPLE9_SUBGROUP_REDUCE_OR:   init = agx_apple10_reduce_or_init; break;
+   case AGX_APPLE9_SUBGROUP_REDUCE_XOR:  init = agx_apple10_reduce_xor_init; break;
+   case AGX_APPLE9_SUBGROUP_REDUCE_IADD: init = agx_apple10_reduce_iadd_init; break;
+   case AGX_APPLE9_SUBGROUP_REDUCE_IMIN: init = agx_apple10_reduce_imin_init; b70 = true; break;
+   case AGX_APPLE9_SUBGROUP_REDUCE_IMAX: init = agx_apple10_reduce_imax_init; b70 = true; break;
+   case AGX_APPLE9_SUBGROUP_REDUCE_UMIN: init = agx_apple10_reduce_umin_init; break;
+   case AGX_APPLE9_SUBGROUP_REDUCE_UMAX: init = agx_apple10_reduce_umax_init; break;
+   case AGX_APPLE9_SUBGROUP_REDUCE_FADD: init = agx_apple10_reduce_fadd_init; b25 = false; b67 = true; break;
+   case AGX_APPLE9_SUBGROUP_REDUCE_FMUL: init = agx_apple10_reduce_fmul_init; b25 = false; b67 = true; break;
+   case AGX_APPLE9_SUBGROUP_REDUCE_FMIN: init = agx_apple10_reduce_fmin_init; b25 = true;  break;
+   case AGX_APPLE9_SUBGROUP_REDUCE_FMAX: init = agx_apple10_reduce_fmax_init; b25 = true;  break;
+   case AGX_APPLE9_SUBGROUP_REDUCE_HADD: init = agx_apple10_reduce_hadd_init; b25 = true;  b47 = false; break;
+   case AGX_APPLE9_SUBGROUP_REDUCE_HMIN: init = agx_apple10_reduce_fmin_init; b25 = false; break;
+   case AGX_APPLE9_SUBGROUP_REDUCE_HMAX: init = agx_apple10_reduce_fmax_init; b25 = false; break;
    default: return false;
    }
 
-   memcpy(bytes, tmpl, sizeof(tmpl));
-   bytes[6] = op_byte;
+   memcpy(bytes, init, AGX_APPLE10_REDUCE_AND_LENGTH);
    put_field(bytes, dst_bits, 7, dst);
    put_bit(bytes, 18, !quad);
    put_bit(bytes, 25, b25);
@@ -2342,12 +2227,9 @@ static bool
 pack_ballot_nonzero(unsigned dst, const struct apple10_operand *cb,
                     uint8_t *bytes)
 {
-   static const uint8_t tmpl[12] = {
-      0x27, 0x00, 0x00, 0x18, 0x21, 0x00, 0xae, 0x02, 0x00, 0x00, 0x00, 0x00
-   };
    if (dst > AGX_APPLE10_MAX_GPR || cb->literal || cb->half)
       return false;
-   memcpy(bytes, tmpl, 12);
+   memcpy(bytes, agx_apple10_ballot_init, AGX_APPLE10_BALLOT_LENGTH);
    put_field(bytes, dst_bits, 7, dst);
    put_bit(bytes, 25, 1);
    put_field(bytes, sg_src_a, 7, cb->value);
@@ -2366,17 +2248,10 @@ pack_float2_native(const struct agx_apple9_vir_instr *I, unsigned dst,
                    const struct apple10_operand *ops, uint8_t *bytes,
                    unsigned *length)
 {
-   static const uint8_t add_tmpl[12] = {
-      0x21, 0x00, 0x04, 0x0a, 0x22, 0x20, 0xa0, 0x02, 0x00, 0x00, 0x12, 0x00
-   };
-   static const uint8_t mul_tmpl[14] = {
-      0x21, 0x00, 0x05, 0x10, 0x22, 0x80, 0xa0, 0x02, 0x18, 0x00, 0x00, 0x00,
-      0x00, 0x10
-   };
-   static const uint8_t add_s0[7] = {83, 65, 67, 68, 69, 70, 71};
-   static const uint8_t add_s1[7] = {9, 28, 29, 31, 30, 80, 48};
-   static const uint8_t mul_sa[7] = {9, 29, 30, 31, 97, 64, 48};
-   static const uint8_t mul_sb[7] = {71, 72, 73, 74, 75, 76, 77};
+   static const uint8_t *const add_s0 = agx_apple10_fadd_native_a + 1;
+   static const uint8_t *const add_s1 = agx_apple10_fadd_native_b + 1;
+   static const uint8_t *const mul_sa = agx_apple10_fmul_native_a + 1;
+   static const uint8_t *const mul_sb = agx_apple10_fmul_native_b + 1;
    const bool mul = I->op == AGX_APPLE9_VIR_FMUL;
    if (dst > AGX_APPLE10_MAX_GPR || ops[0].literal || ops[1].literal ||
        ops[0].sext || ops[1].sext)
@@ -2388,8 +2263,8 @@ pack_float2_native(const struct agx_apple9_vir_instr *I, unsigned dst,
    if (I->op == AGX_APPLE9_VIR_FSUB)
       neg ^= 2u;
    if (mul) {
-      memcpy(bytes, mul_tmpl, sizeof(mul_tmpl));
-      *length = sizeof(mul_tmpl);
+      memcpy(bytes, agx_apple10_fmul_native_init, AGX_APPLE10_FMUL_NATIVE_LENGTH);
+      *length = AGX_APPLE10_FMUL_NATIVE_LENGTH;
       put_field(bytes, mul_sa, 7, ops[0].value);
       put_bit(bytes, 8, ops[0].high);
       put_bit(bytes, 50, ops[0].half);
@@ -2404,8 +2279,8 @@ pack_float2_native(const struct agx_apple9_vir_instr *I, unsigned dst,
       put_bit(bytes, 91, (abs_mask >> 1) & 1u);
       put_bit(bytes, 89, I->saturate);
    } else {
-      memcpy(bytes, add_tmpl, sizeof(add_tmpl));
-      *length = sizeof(add_tmpl);
+      memcpy(bytes, agx_apple10_fadd_native_init, AGX_APPLE10_FADD_NATIVE_LENGTH);
+      *length = AGX_APPLE10_FADD_NATIVE_LENGTH;
       put_field(bytes, add_s0, 7, ops[0].value);
       put_bit(bytes, 82, ops[0].high);
       put_bit(bytes, 84, !ops[0].half);
@@ -2490,10 +2365,7 @@ static bool
 pack_ior_uniform(const struct agx_apple9_vir_instr *I,
                  struct agx_apple9_packed_instruction *packed)
 {
-   static const uint8_t tmpl[8] = {
-      0x23, 0x00, 0x07, 0x02, 0x22, 0xa0, 0xac, 0x02
-   };
-   static const uint8_t uni_bits[8] = {9, 27, 28, 29, 30, 31, 48, 49};
+   static const uint8_t *const uni_bits = agx_apple10_mov_uniform_uniform;
 
    if (I->nr_srcs != 0 || !a9_dst_is_gpr(I->dst) || I->dst.comps != 1 ||
        I->dst.value > AGX_APPLE10_MAX_GPR ||
@@ -2514,8 +2386,8 @@ pack_ior_uniform(const struct agx_apple9_vir_instr *I,
       return true;
    }
 
-   uint8_t bytes[8];
-   memcpy(bytes, tmpl, sizeof(bytes));
+   uint8_t bytes[AGX_APPLE10_MOV_UNIFORM_LENGTH];
+   memcpy(bytes, agx_apple10_mov_uniform_init, sizeof(bytes));
    put_field(bytes, dst_bits, 7, I->dst.value);
    put_field(bytes, uni_bits, 8, I->immediate);
    if (!put_alu_wait_mask(bytes, I->wait_mask, false))
@@ -2533,11 +2405,8 @@ store_uniform_is_short(const struct agx_apple9_vir_instr *I)
 }
 
 /* MMA16 (10 bytes). */
-static const uint8_t mma16_a_bits[7] = {26, 27, 28, 25, 24, 31, 29};
-static const uint8_t mma16_b_bits[7] = {71, 72, 73, 74, 75, 76, 42};
-static const uint8_t mma16_fixed_ones[] = {
-   0, 1, 2, 5, 16, 18, 33, 37, 53, 55, 57
-};
+static const uint8_t *const mma16_a_bits = agx_apple10_mma16_a;
+static const uint8_t *const mma16_b_bits = agx_apple10_mma16_b;
 
 static bool
 mma16_type_int(enum agx_apple10_mma16_type t)
@@ -2564,8 +2433,8 @@ agx_apple10_encode_mma16(uint8_t bytes[AGX_APPLE10_MMA16_BYTES],
        (m->release_b && m->b < m->dst + 8 && m->dst < m->b + words))
       return false;
 
-   memset(bytes, 0, AGX_APPLE10_MMA16_BYTES);
-   put_bits_list(bytes, mma16_fixed_ones, ARRAY_SIZE(mma16_fixed_ones));
+   static_assert(AGX_APPLE10_MMA16_BYTES == AGX_APPLE10_MMA16_LENGTH, "mma16 length");
+   memcpy(bytes, agx_apple10_mma16_init, AGX_APPLE10_MMA16_LENGTH);
    put_field(bytes, dst_bits, 7, m->dst);
    put_field(bytes, mma16_a_bits, 7, m->a);
    put_field(bytes, mma16_b_bits, 7, m->b);
@@ -3425,7 +3294,8 @@ agx_apple10_pack(const struct agx_apple9_vir_instr *I,
           ops[0].literal || ops[1].literal || ops[0].half || ops[1].half ||
           dst + 1 > AGX_APPLE10_MAX_GPR)
          goto fail;
-      from_template(bytes, mul64_template, 12, b_mul64_reg_bits);
+      from_template(bytes, agx_apple10_imul_wide_init, AGX_APPLE10_IMUL_WIDE_LENGTH,
+                    b_mul64_reg_bits);
       if (!set_dst(bytes, dst) || !set_a(bytes, FAMILY_MUL64, &ops[0]) ||
           !set_b(bytes, FAMILY_MUL64, false, &ops[1]))
          goto fail;
@@ -3576,4 +3446,3 @@ fail:
    }
    return false;
 }
-
