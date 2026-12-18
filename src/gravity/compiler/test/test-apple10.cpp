@@ -2166,3 +2166,35 @@ TEST(Apple10Isa, DecodeRejectsUnknownAndTruncated)
    const agx_apple10_form &form = agx_apple10_forms[f];
    EXPECT_FALSE(agx_apple10_decode(form.base, form.length - 1, form.length, &d));
 }
+
+TEST(Apple10Packer, SyncTokensFromForms)
+{
+   struct vec {
+      agx_apple9_vir_instr I;
+      const char *hex;
+   };
+   agx_apple9_vir_instr block_wait =
+      mk_a10(AGX_APPLE9_VIR_TILE_FENCE, a9_dst_none(), {}, 0x300);
+   block_wait.u.fence.block_store = true;
+   const vec vectors[] = {
+      {mk_a10(AGX_APPLE9_VIR_DEVICE_FENCE, a9_dst_none(), {},
+              AGX_APPLE9_FENCE_DEVICE_ACQUIRE), "0f1a00060000"},
+      {mk_a10(AGX_APPLE9_VIR_DEVICE_FENCE, a9_dst_none(), {},
+              AGX_APPLE9_FENCE_DEVICE), "0f2b00060000"},
+      {mk_a10(AGX_APPLE9_VIR_DEVICE_FENCE, a9_dst_none(), {},
+              AGX_APPLE9_FENCE_TEXTURE),
+       "872600060004871e000600000f2b00060000"},
+      {mk_a10(AGX_APPLE9_VIR_DEVICE_FENCE, a9_dst_none(), {},
+              AGX_APPLE9_FENCE_TEX_INVALIDATE), "871e00060000"},
+      {mk_a10(AGX_APPLE9_VIR_WORKGROUP_BARRIER, a9_dst_none(), {}),
+       "0f6900060000275100060000"},
+      {mk_a10(AGX_APPLE9_VIR_TILE_ACCESS, a9_dst_none(), {}, 0x600), "073000050000"},
+      {mk_a10(AGX_APPLE9_VIR_TILE_ACCESS, a9_dst_none(), {}, 0x800), "e74700050000"},
+      {mk_a10(AGX_APPLE9_VIR_TILE_ACCESS, a9_dst_none(), {}, 1), "0f0000050000"},
+      {mk_a10(AGX_APPLE9_VIR_TILE_FENCE, a9_dst_none(), {}, 0x200), "e71700040000"},
+      {mk_a10(AGX_APPLE9_VIR_TILE_FENCE, a9_dst_none(), {}, 1), "0f0000040000"},
+      {block_wait, "0f0000260000"},
+   };
+   for (const vec &v : vectors)
+      EXPECT_EQ(pack_a10(v.I), v.hex);
+}

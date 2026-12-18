@@ -37,6 +37,10 @@ put_field(uint8_t *bytes, const uint8_t *bits, unsigned count, uint32_t value)
       put_bit(bytes, bits[i], (value >> i) & 1u);
 }
 
+#define A10_PUT(bytes, form, field, value)                                     \
+   put_field((bytes), agx_apple10_##form##_##field,                            \
+             ARRAY_SIZE(agx_apple10_##form##_##field), (value))
+
 static inline void
 put_bits_list(uint8_t *bytes, const uint8_t *bits, unsigned count)
 {
@@ -832,16 +836,6 @@ pack_control(const struct agx_apple9_vir_instr *I, uint8_t *bytes,
 static bool
 pack_memory_unified(const struct agx_apple9_vir_instr *I, uint8_t *bytes)
 {
-   static const uint8_t head_reg[6] = {4, 5, 6, 7, 22, 23};
-   static const uint8_t head_base[7] = {9, 10, 11, 12, 13, 14, 15};
-   static const uint8_t head_index[7] = {25, 26, 27, 28, 29, 30, 31};
-   static const uint8_t slot_bits[3] = {3, 4, 20};
-   static const uint8_t comp_bits[4] = {5, 6, 11, 33};
-   static const uint8_t scale_bits[3] = {29, 30, 39};
-   static const uint8_t offset_bits[16] = {
-      21, 22, 23, 24, 25, 26, 27, 28, 72, 73, 74, 75, 76, 77, 78, 79
-   };
-   static const uint8_t wait_bits[8] = {13, 14, 15, 45, 46, 47, 62, 63};
    static const uint8_t comp_code[5] = {0, 0, 5, 6, 7};
    static const uint8_t scale_code[5] = {1, 4, 2, 3, 0};
 
@@ -990,51 +984,39 @@ pack_memory_unified(const struct agx_apple9_vir_instr *I, uint8_t *bytes)
 
    memcpy(bytes, load ? agx_apple10_mem_load_init : agx_apple10_mem_store_init,
           AGX_APPLE10_MEM_LOAD_LENGTH);
-   put_field(bytes, head_reg, 6, reg);
-   put_bit(bytes, 3, bits == 32);
-   put_field(bytes, head_base, 7, base);
-   put_field(bytes, head_index, 7, index);
-
-   uint8_t *part = bytes + 4;
-   if (is_device && I->memory_coherent)
-      put_bit(part, 19, 1);
-   if (is_shared)
-      put_bit(part, 1, 1);
-   if (is_private)
-      put_bit(part, 17, 1);
-   put_bit(part, 7, gpr_base);
-   put_bit(part, 12, reg >> 6);
-   put_bit(part, 9, has_index);
-   put_bit(part, 10, has_index ? release_index : true);
+   A10_PUT(bytes, mem_load, reg, reg & 63u);
+   A10_PUT(bytes, mem_load, w32, bits == 32);
+   A10_PUT(bytes, mem_load, base, base);
+   A10_PUT(bytes, mem_load, index, index);
+   A10_PUT(bytes, mem_load, coherent, is_device && I->memory_coherent);
+   A10_PUT(bytes, mem_load, shared, is_shared);
+   A10_PUT(bytes, mem_load, private, is_private);
+   A10_PUT(bytes, mem_load, gpr_base, gpr_base);
+   A10_PUT(bytes, mem_load, reg_hi, reg >> 6);
+   A10_PUT(bytes, mem_load, has_index, has_index);
+   A10_PUT(bytes, mem_load, index_rel, has_index ? release_index : true);
    if (load) {
-      put_field(part, slot_bits, 3, I->producer_scoreboard_slot - 1u);
+      A10_PUT(bytes, mem_load, slot, I->producer_scoreboard_slot - 1u);
    } else {
       bool data_aliased = has_index && index == reg;
       if (indirect && (base == reg || base + 1 == reg))
          data_aliased = true;
-      put_bit(part, 20, gprs == 1 && components == 1 &&
-                        a9_src_at(I, 0).kill && !data_aliased);
+      A10_PUT(bytes, mem_store, data_rel,
+              gprs == 1 && components == 1 && a9_src_at(I, 0).kill &&
+                 !data_aliased);
    }
-   put_bit(part, 42, bits == 8);
-   put_field(part, comp_bits, 4, comp_code[components]);
-   put_field(part, scale_bits, 3, scale_code[shift]);
-   put_field(part, offset_bits, 16, (uint32_t)offset & 0xffffu);
-   if (wait_code)
-      put_field(part, wait_bits, 8, wait_code);
+   A10_PUT(bytes, mem_load, byte, bits == 8);
+   A10_PUT(bytes, mem_load, comps, comp_code[components]);
+   A10_PUT(bytes, mem_load, scale, scale_code[shift]);
+   A10_PUT(bytes, mem_load, offset, (uint32_t)offset & 0xffffu);
+   A10_PUT(bytes, mem_load, wait, wait_code);
    return true;
 }
 
 /* Spill store / fill (8 bytes, word slots 0..511). */
-static const uint8_t spill_wait_bits[6] = {10, 11, 12, 13, 14, 63};
-
 static bool
 pack_spill(const struct agx_apple9_vir_instr *I, uint8_t *bytes)
 {
-   static const uint8_t store_slot[9] = {4, 59, 60, 7, 61, 23, 19, 20, 62};
-   static const uint8_t store_src[7] = {9, 27, 28, 29, 30, 31, 48};
-   static const uint8_t store_prod[3] = {44, 45, 46};
-   static const uint8_t fill_slot[9] = {9, 27, 28, 25, 30, 31, 29, 49, 62};
-   static const uint8_t fill_prod[3] = {40, 41, 42};
    const bool store = I->op == AGX_APPLE9_VIR_SPILL_STORE;
    const unsigned prod = I->producer_scoreboard_slot;
    if (I->immediate > 511 || prod < AGX_APPLE9_SCOREBOARD_SLOT_1 ||
@@ -1046,26 +1028,20 @@ pack_spill(const struct agx_apple9_vir_instr *I, uint8_t *bytes)
           a9_src_at(I, 0).value > AGX_APPLE10_MAX_GPR)
          return false;
       memcpy(bytes, agx_apple10_spill_store_init, AGX_APPLE10_SPILL_STORE_LENGTH);
-      put_field(bytes, store_src, 7, a9_src_at(I, 0).value);
-      put_field(bytes, store_slot, 9, I->immediate);
-      put_bit(bytes, 47, 1);
-      put_bit(bytes, 50, 1);
-      put_bit(bytes, 34, a9_src_at(I, 0).kill);
-      put_field(bytes, store_prod, 3, prod - 1u);
+      A10_PUT(bytes, spill_store, src, a9_src_at(I, 0).value);
+      A10_PUT(bytes, spill_store, slot, I->immediate);
+      A10_PUT(bytes, spill_store, src_rel, a9_src_at(I, 0).kill);
+      A10_PUT(bytes, spill_store, prod, prod - 1u);
+      A10_PUT(bytes, spill_store, wait, I->wait_mask);
    } else {
       if (I->nr_srcs || !a9_dst_is_gpr(I->dst) ||
           I->dst.value > AGX_APPLE10_MAX_GPR)
          return false;
       memcpy(bytes, agx_apple10_spill_load_init, AGX_APPLE10_SPILL_LOAD_LENGTH);
-      put_field(bytes, dst_bits, 7, I->dst.value);
-      put_field(bytes, fill_slot, 9, I->immediate);
-      put_bit(bytes, 33, 1);
-      put_bit(bytes, 34, 0);
-      put_field(bytes, fill_prod, 3, prod - 1u);
-   }
-   for (unsigned i = 0; i < 6; ++i) {
-      if (I->wait_mask & BITFIELD_BIT(i))
-         put_bit(bytes, spill_wait_bits[i], 1);
+      A10_PUT(bytes, spill_load, dst, I->dst.value);
+      A10_PUT(bytes, spill_load, slot, I->immediate);
+      A10_PUT(bytes, spill_load, prod, prod - 1u);
+      A10_PUT(bytes, spill_load, wait, I->wait_mask);
    }
    return true;
 }
@@ -1074,14 +1050,6 @@ pack_spill(const struct agx_apple9_vir_instr *I, uint8_t *bytes)
 static bool
 pack_atomic(const struct agx_apple9_vir_instr *I, uint8_t *bytes)
 {
-   static const uint8_t head_reg[6] = {4, 5, 6, 7, 22, 23};
-   static const uint8_t head_base[7] = {9, 10, 11, 12, 13, 14, 15};
-   static const uint8_t head_index[7] = {25, 26, 27, 28, 29, 30, 31};
-   static const uint8_t slot_bits[3] = {3, 4, 20};
-   static const uint8_t op_bits[4] = {5, 11, 19, 60};
-   static const uint8_t data_bits[7] = {41, 42, 43, 44, 45, 46, 47};
-   static const uint8_t wait_bits[6] = {13, 14, 15, 61, 62, 63};
-
    const bool shared = I->op == AGX_APPLE9_VIR_SHARED_ATOMIC;
    const bool indirect = agx_apple9_device_atomic_is_indirect(I);
    const unsigned components =
@@ -1130,24 +1098,24 @@ pack_atomic(const struct agx_apple9_vir_instr *I, uint8_t *bytes)
                        (indirect && (data == base || data == base + 1));
 
    memcpy(bytes, agx_apple10_atomic_init, AGX_APPLE10_ATOMIC_LENGTH);
-   put_field(bytes, head_reg, 6, reg & 63u);
-   put_bit(bytes, 3, 1);
-   put_field(bytes, head_base, 7, base);
-   put_field(bytes, head_index, 7, index);
-   uint8_t *part = bytes + 4;
-   put_bit(part, 12, reg >> 6);
-   put_bit(part, 0, returning);
-   put_bit(part, 1, shared);
-   put_bit(part, 7, indirect);
-   put_bit(part, 9, 1);
-   put_bit(part, 10, idx_src.kill && !index_aliased);
+   A10_PUT(bytes, atomic, reg, reg & 63u);
+   A10_PUT(bytes, atomic, w32, 1);
+   A10_PUT(bytes, atomic, base, base);
+   A10_PUT(bytes, atomic, index, index);
+   A10_PUT(bytes, atomic, reg_hi, reg >> 6);
+   A10_PUT(bytes, atomic, returning, returning);
+   A10_PUT(bytes, atomic, shared, shared);
+   A10_PUT(bytes, atomic, indirect, indirect);
+   A10_PUT(bytes, atomic, has_index, 1);
+   A10_PUT(bytes, atomic, index_rel, idx_src.kill && !index_aliased);
    if (returning)
-      put_field(part, slot_bits, 3, I->producer_scoreboard_slot - 1u);
-   put_field(part, op_bits, 4, I->u.mem.atomic_op & 0xfu);
-   put_bit(part, 30, 1); /* scale code 2: 4-byte word index */
-   put_field(part, data_bits, 7, data);
-   put_bit(part, 39, a9_src_at(I, 0).kill && components == 1 && !data_aliased);
-   put_field(part, wait_bits, 6, wait_code);
+      A10_PUT(bytes, atomic, slot, I->producer_scoreboard_slot - 1u);
+   A10_PUT(bytes, atomic, op, I->u.mem.atomic_op & 0xfu);
+   A10_PUT(bytes, atomic, scale, 1);
+   A10_PUT(bytes, atomic, data, data);
+   A10_PUT(bytes, atomic, data_rel,
+           a9_src_at(I, 0).kill && components == 1 && !data_aliased);
+   A10_PUT(bytes, atomic, wait, wait_code);
    return true;
 }
 
@@ -1721,35 +1689,41 @@ pack_pack_format(const struct agx_apple9_vir_instr *I,
    return true;
 }
 
-/* Tile ordering tokens & block-store completion wait (6 bytes). */
-static const uint8_t *
-tile_order_bytes(const struct agx_apple9_vir_instr *I)
+static unsigned
+put_sync(uint8_t *bytes, const uint8_t *init, unsigned b3, unsigned op,
+         unsigned arg, unsigned wait)
 {
-   static const uint8_t entry[6] = {0x07, 0x30, 0x00, 0x05, 0x00, 0x00};
-   static const uint8_t colour_acquire[6] = {0xe7, 0x47, 0x00, 0x05, 0x00, 0x00};
-   static const uint8_t colour_release[6] = {0xe7, 0x17, 0x00, 0x04, 0x00, 0x00};
-   static const uint8_t zs_acquire[6] = {0x0f, 0x00, 0x00, 0x05, 0x00, 0x00};
-   static const uint8_t zs_release[6] = {0x0f, 0x00, 0x00, 0x04, 0x00, 0x00};
-   static const uint8_t block_store_wait[6] = {0x0f, 0x00, 0x00, 0x26, 0x00, 0x00};
+   memcpy(bytes, init, AGX_APPLE10_SYNC06_LENGTH);
+   A10_PUT(bytes, sync06, b3, b3);
+   A10_PUT(bytes, sync06, op, op);
+   A10_PUT(bytes, sync06, arg, arg);
+   A10_PUT(bytes, sync06, wait, wait);
+   return AGX_APPLE10_SYNC06_LENGTH;
+}
+
+/* Tile ordering tokens & block-store completion wait (6 bytes). */
+static bool
+tile_order_bytes(const struct agx_apple9_vir_instr *I, uint8_t *bytes)
+{
    const uint32_t imm = I->immediate;
    if (I->nr_srcs)
-      return NULL;
+      return false;
    if (I->op == AGX_APPLE9_VIR_TILE_ACCESS) {
       if (imm == 0x600 || imm == 0x700)
-         return entry;
+         return put_sync(bytes, agx_apple10_sync05_init, 0, 0, 0x30, 0);
       if ((imm & ~0xfcu) == 0x800)
-         return colour_acquire;
+         return put_sync(bytes, agx_apple10_sync05_init, 0, 0xe, 0x47, 0);
       if (imm == 1)
-         return zs_acquire;
+         return put_sync(bytes, agx_apple10_sync05_init, 1, 0, 0, 0);
    } else if (I->op == AGX_APPLE9_VIR_TILE_FENCE) {
       if (I->u.fence.block_store && imm == 0x300)
-         return block_store_wait;
+         return put_sync(bytes, agx_apple10_sync26_init, 1, 0, 0, 0);
       if ((imm & ~0xfcu) == 0x200)
-         return colour_release;
+         return put_sync(bytes, agx_apple10_sync04_init, 0, 0xe, 0x17, 0);
       if (imm == 1)
-         return zs_release;
+         return put_sync(bytes, agx_apple10_sync04_init, 1, 0, 0, 0);
    }
-   return NULL;
+   return false;
 }
 
 /* Tile load / store (14 bytes). */
@@ -2826,7 +2800,10 @@ agx_apple10_handles(const struct agx_apple9_vir_instr *I)
              I->immediate == AGX_APPLE9_FENCE_TEX_INVALIDATE_WORKGROUP_MEM;
    case AGX_APPLE9_VIR_TILE_ACCESS:
    case AGX_APPLE9_VIR_TILE_FENCE:
-      return tile_order_bytes(I) != NULL;
+      {
+         uint8_t order[AGX_APPLE10_SYNC06_LENGTH];
+         return tile_order_bytes(I, order);
+      }
    case AGX_APPLE9_VIR_FADD:
    case AGX_APPLE9_VIR_FSUB:
    case AGX_APPLE9_VIR_FMUL:
@@ -2902,7 +2879,7 @@ agx_apple10_pack(const struct agx_apple9_vir_instr *I,
 {
    memset(packed, 0, sizeof(*packed));
    struct apple10_operand ops[4];
-   uint8_t bytes[16];
+   uint8_t bytes[24];
 
    if (is_control(I)) {
       unsigned length = 0;
@@ -2994,64 +2971,53 @@ agx_apple10_pack(const struct agx_apple9_vir_instr *I,
       if (I->wait_mask || slot < AGX_APPLE9_SCOREBOARD_SLOT_1 ||
           slot > AGX_APPLE9_SCOREBOARD_SLOT_6)
          goto fail;
-      static const uint8_t wait[6] = {0x0f, 0x00, 0x00, 0x06, 0x00, 0x00};
-      memcpy(bytes, wait, sizeof(wait));
-      put_bit(bytes, 42 + slot - 1, 1);
-      emit(packed, bytes, sizeof(wait));
+      emit(packed, bytes,
+           put_sync(bytes, agx_apple10_sync06_init, 1, 0, 0,
+                    BITFIELD_BIT(slot - 1)));
       return true;
    }
    if (I->op == AGX_APPLE9_VIR_WORKGROUP_BARRIER) {
       if (I->wait_mask)
          goto fail;
-      static const uint8_t barrier[12] = {
-         0x0f, 0x69, 0x00, 0x06, 0x00, 0x00,
-         0x27, 0x51, 0x00, 0x06, 0x00, 0x00
-      };
-      emit(packed, barrier, sizeof(barrier));
+      unsigned n = put_sync(bytes, agx_apple10_sync06_init, 1, 0, 0x69, 0);
+      n += put_sync(bytes + n, agx_apple10_sync06_init, 0, 2, 0x51, 0);
+      emit(packed, bytes, n);
       return true;
    }
    if (I->op == AGX_APPLE9_VIR_DEVICE_FENCE) {
       if (I->wait_mask)
          goto fail;
+      const uint8_t *s06 = agx_apple10_sync06_init;
+      unsigned n = 0;
       switch (I->immediate) {
-      case AGX_APPLE9_FENCE_TEXTURE: {
-         static const uint8_t fence[18] = {
-            0x87, 0x26, 0x00, 0x06, 0x00, 0x04,
-            0x87, 0x1e, 0x00, 0x06, 0x00, 0x00,
-            0x0f, 0x2b, 0x00, 0x06, 0x00, 0x00
-         };
-         emit(packed, fence, sizeof(fence));
-         return true;
-      }
+      case AGX_APPLE9_FENCE_TEXTURE:
+         n += put_sync(bytes + n, s06, 0, 8, 0x26, 1);
+         n += put_sync(bytes + n, s06, 0, 8, 0x1e, 0);
+         n += put_sync(bytes + n, s06, 1, 0, 0x2b, 0);
+         break;
       case AGX_APPLE9_FENCE_IMAGE_WRITE:
       case AGX_APPLE9_FENCE_IMAGE_WRITE_FS:
       case AGX_APPLE9_FENCE_IMAGE_WRITE_WORKGROUP:
-      case AGX_APPLE9_FENCE_IMAGE_WRITE_WORKGROUP_MEM: {
-         static const uint8_t flush[6] = {0x87, 0x26, 0x00, 0x06, 0x00, 0x04};
-         emit(packed, flush, sizeof(flush));
-         return true;
-      }
+      case AGX_APPLE9_FENCE_IMAGE_WRITE_WORKGROUP_MEM:
+         n += put_sync(bytes + n, s06, 0, 8, 0x26, 1);
+         break;
       case AGX_APPLE9_FENCE_TEX_INVALIDATE:
       case AGX_APPLE9_FENCE_TEX_INVALIDATE_WORKGROUP:
-      case AGX_APPLE9_FENCE_TEX_INVALIDATE_WORKGROUP_MEM: {
-         static const uint8_t inv[6] = {0x87, 0x1e, 0x00, 0x06, 0x00, 0x00};
-         emit(packed, inv, sizeof(inv));
-         return true;
-      }
-      case AGX_APPLE9_FENCE_DEVICE_ACQUIRE: {
-         static const uint8_t acq[6] = {0x0f, 0x1a, 0x00, 0x06, 0x00, 0x00};
-         emit(packed, acq, sizeof(acq));
-         return true;
-      }
+      case AGX_APPLE9_FENCE_TEX_INVALIDATE_WORKGROUP_MEM:
+         n += put_sync(bytes + n, s06, 0, 8, 0x1e, 0);
+         break;
+      case AGX_APPLE9_FENCE_DEVICE_ACQUIRE:
+         n += put_sync(bytes + n, s06, 1, 0, 0x1a, 0);
+         break;
       case AGX_APPLE9_FENCE_DEVICE:
-      case AGX_APPLE9_FENCE_DEVICE_G17G: {
-         static const uint8_t dev[6] = {0x0f, 0x2b, 0x00, 0x06, 0x00, 0x00};
-         emit(packed, dev, sizeof(dev));
-         return true;
-      }
+      case AGX_APPLE9_FENCE_DEVICE_G17G:
+         n += put_sync(bytes + n, s06, 1, 0, 0x2b, 0);
+         break;
       default:
          goto fail;
       }
+      emit(packed, bytes, n);
+      return true;
    }
    if (I->op == AGX_APPLE9_VIR_STORE_UNIFORM) {
       if (I->u.uni.op != 0 || I->nr_srcs != 1 ||
@@ -3089,13 +3055,9 @@ agx_apple10_pack(const struct agx_apple9_vir_instr *I,
       if (I->wait_mask || I->nr_srcs || !I->immediate ||
           I->immediate > BITFIELD_MASK(6))
          goto fail;
-      uint8_t wait[6] = {0x0f, 0x00, 0x00, 0x06, 0x00, 0x00};
-      if (I->wait_register_only)
-         wait[0] = 0x07;
-      for (unsigned i = 0; i < 6; ++i)
-         put_bit(wait, 42 + i, (I->immediate >> i) & 1u);
-      put_bit(wait, 30, 0);
-      emit(packed, wait, sizeof(wait));
+      emit(packed, bytes,
+           put_sync(bytes, agx_apple10_sync06_init, !I->wait_register_only,
+                    0, 0, I->immediate));
       return true;
    }
    if (I->op == AGX_APPLE9_VIR_IOR_UNIFORM && I->nr_srcs == 0) {
@@ -3129,10 +3091,9 @@ agx_apple10_pack(const struct agx_apple9_vir_instr *I,
       return true;
    }
    if (I->op == AGX_APPLE9_VIR_TILE_ACCESS || I->op == AGX_APPLE9_VIR_TILE_FENCE) {
-      const uint8_t *order = tile_order_bytes(I);
-      if (I->wait_mask || !order)
+      if (I->wait_mask || !tile_order_bytes(I, bytes))
          goto fail;
-      emit(packed, order, 6);
+      emit(packed, bytes, AGX_APPLE10_SYNC06_LENGTH);
       return true;
    }
    if (I->op == AGX_APPLE9_VIR_BLOCK_IMAGE_STORE) {
