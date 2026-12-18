@@ -81,11 +81,11 @@ def register(form, F, ones):
          F("dst_hi", 18), PSLOT, family="alu", doc="16-bit special register")
     form("a9_get_sr16_8", 8, ones(8, b0=0x04, b2=0x11, b3=0x06), DST_S4, F("sr", *range(8, 16)),
          F("dst_hi", 18), PSLOT, family="alu", doc="16-bit special register")
-    form("a9_get_sr", 4, ones(4, b0=0x0c, b3=0x06), DST6,
-         F("sr", *range(8, 16), 18, 19, 20, 21), PSLOT,
+    form("a9_get_sr", 4, ones(4, 15, b0=0x0c, b3=0x06), DST6,
+         F("sr", *range(8, 15), 18, 19, 20, 21), PSLOT,
          family="alu", doc="32-bit special register")
-    form("a9_get_sr_8", 8, ones(8, b0=0x0c, b2=0x01, b3=0x06), DST_S4,
-         F("sr", *range(8, 16), 17, 18, 19, 20, 21), PSLOT,
+    form("a9_get_sr_8", 8, ones(8, 15, b0=0x0c, b2=0x01, b3=0x06), DST_S4,
+         F("sr", *range(8, 15), 17, 18, 19, 20, 21), PSLOT,
          family="alu", doc="32-bit special register")
 
     F2 = (F("dst_w32", 3), DST_S2, DST_C, *S2A, *S2B, F("dst_hi16", 34),

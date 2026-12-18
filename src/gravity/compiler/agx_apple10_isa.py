@@ -632,7 +632,8 @@ def render_header() -> str:
             out.append(f"static const uint8_t agx_apple10_{fo.name}_{f.name}[{f.width}] = {{"
                        + ", ".join(map(str, f.bits)) + "};")
         out.append("")
-    out += ["extern const struct agx_apple10_form agx_apple10_forms[AGX_APPLE10_FORM_COUNT];", "",
+    out += ["#ifdef __cplusplus", "extern \"C\" {", "#endif", "",
+            "extern const struct agx_apple10_form agx_apple10_forms[AGX_APPLE10_FORM_COUNT];", "",
             "struct agx_apple10_decoded {",
             "   int form;",
             "   unsigned length;",
@@ -643,7 +644,7 @@ def render_header() -> str:
             "                        struct agx_apple10_decoded *out);",
             "unsigned agx_apple10_encode(int form, const uint32_t *values, uint8_t *bytes);",
             "int agx_apple10_field_index(int form, const char *name);",
-            ""]
+            "", "#ifdef __cplusplus", "}", "#endif", ""]
     return "\n".join(out)
 
 
