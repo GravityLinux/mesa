@@ -2278,9 +2278,11 @@ TEST(Apple10Packer, UniformSourcesAndImadHalfC)
    u6_hi.hi = true;
    check_ok(mk_a10(AGX_APPLE9_VIR_IMAD, a9_dst_gpr(0, 1), {gpr(1), gpr(2), u6_hi}), "imad");
 
-   /* FMUL_PROJECT decodes through a9_fmul_project8 with validation enabled. */
+   /* FMUL_PROJECT and HADD/HMUL decode cleanly with validation enabled. */
    check_ok(mk_a10(AGX_APPLE9_VIR_FMUL_PROJECT, a9_dst_gpr(0, 1), {gpr(2), gpr(0)}, 1),
             "a9_fmul_project8");
+   check_ok(mk_a10(AGX_APPLE9_VIR_HADD, a9_dst_gpr(0, 1), {gpr(1), gpr(2)}), "a9_hadd6");
+   check_ok(mk_a10(AGX_APPLE9_VIR_HMUL, a9_dst_gpr(0, 1), {gpr(1), gpr(2)}), "a9_hmul6");
 
    /* Reject unverified/illegal uniform combinations. */
    check_reject(mk_a10(AGX_APPLE9_VIR_IMUL_WIDE, a9_dst_gpr(0, 2), {a9_uni(6), gpr(2)}, 0));
