@@ -55,6 +55,17 @@ agx_apple9_isa_tables = custom_target(
   ],
 )
 
+agx_apple10_isa_tables = custom_target(
+  'agx_apple10_isa_tables',
+  input : ['agx_apple10_isa.py', 'agx_apple10_isa_apple9.py'],
+  output : ['agx_apple10_isa.h', 'agx_apple10_isa.c'],
+  command : [
+    prog_python, '@INPUT0@',
+    '--out-h', '@OUTPUT0@',
+    '--out-c', '@OUTPUT1@',
+  ],
+)
+
 with_apple9_ra_validate = with_tests or not with_mesa_ndebug
 gravity_compiler_c_args = [no_override_init_args, '-Wno-c2x-extensions']
 if with_apple9_ra_validate
@@ -64,7 +75,7 @@ endif
 
 libgravity_compiler = static_library(
   'gravity_compiler',
-  [libgravity_compiler_files, agx_apple9_isa_tables],
+  [libgravity_compiler_files, agx_apple9_isa_tables, agx_apple10_isa_tables],
   dependencies: [idep_gravity_debug, idep_nir, idep_mesautil, idep_gravity_cl, idep_libpoly],
   c_args : gravity_compiler_c_args,
   gnu_symbol_visibility : 'hidden',
@@ -93,7 +104,7 @@ if with_tests
         'test/test-apple9-ra-pcopy.cpp',
         'test/test-apple9-ra.cpp',
         'test/test-apple10.cpp',
-      ),
+      ) + [agx_apple10_isa_tables[0]],
       c_args : [c_msvc_compat_args, no_override_init_args, '-DAPPLE9_RA_VALIDATE=1'],
       cpp_args : ['-DAPPLE9_RA_VALIDATE=1'],
       gnu_symbol_visibility : 'hidden',
@@ -101,6 +112,7 @@ if with_tests
       link_with : [libgravity_compiler],
     ),
     suite : ['gravity'],
+    env : ['AGX_APPLE10_VALIDATE_ENCODING=1'],
     protocol : 'gtest',
   )
 endif
