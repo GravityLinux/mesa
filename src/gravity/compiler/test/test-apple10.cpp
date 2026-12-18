@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: MIT
  */
 
+#include "agx_apple10_isa.h"
 #include "agx_apple10_pack.h"
 #include "agx_apple9_encoding.h"
 #include "agx_apple9_ir.h"
@@ -1947,4 +1948,221 @@ TEST(Apple10Packer, ImageStoreJoinBlockEndsAndBackEdges)
                            AGX_APPLE9_FENCE_IMAGE_WRITE));
       agx_apple9_vir_finish(&p);
    }
+}
+
+static void
+decode_hex(const std::string &hex, std::vector<uint8_t> &out)
+{
+   out.clear();
+   for (size_t i = 0; i + 1 < hex.size(); i += 2)
+      out.push_back((uint8_t)strtoul(hex.substr(i, 2).c_str(), nullptr, 16));
+}
+
+static int
+form_id(const char *name)
+{
+   for (int i = 0; i < AGX_APPLE10_FORM_COUNT; ++i) {
+      if (!strcmp(agx_apple10_forms[i].name, name))
+         return i;
+   }
+   return -1;
+}
+
+static uint32_t
+decoded_field(const agx_apple10_decoded &d, const char *name)
+{
+   int idx = agx_apple10_field_index(d.form, name);
+   EXPECT_GE(idx, 0) << agx_apple10_forms[d.form].name << "." << name;
+   return idx >= 0 ? d.values[idx] : ~0u;
+}
+
+TEST(Apple10Isa, EveryFormInitDecodesToItself)
+{
+   for (int f = 0; f < AGX_APPLE10_FORM_COUNT; ++f) {
+      const agx_apple10_form &form = agx_apple10_forms[f];
+      agx_apple10_decoded d = {};
+      ASSERT_TRUE(agx_apple10_decode(form.base, form.length, form.length, &d))
+         << form.name;
+      EXPECT_EQ(d.form, f) << form.name << " decoded as "
+                           << agx_apple10_forms[d.form].name;
+      EXPECT_EQ(d.length, form.length) << form.name;
+      EXPECT_EQ(d.nr_unknown, 0u) << form.name;
+
+      uint8_t bytes[32] = {};
+      ASSERT_EQ(agx_apple10_encode(f, d.values, bytes), form.length);
+      EXPECT_EQ(hex_of(bytes, form.length), hex_of(form.base, form.length))
+         << form.name;
+   }
+}
+
+TEST(Apple10Isa, FieldsAreDisjointAndOutsideFixedBits)
+{
+   for (int f = 0; f < AGX_APPLE10_FORM_COUNT; ++f) {
+      const agx_apple10_form &form = agx_apple10_forms[f];
+      std::vector<bool> used(form.length * 8, false);
+      for (unsigned i = 0; i < form.nr_fields; ++i) {
+         const agx_apple10_field &field = form.fields[i];
+         for (unsigned b = 0; b < field.count; ++b) {
+            unsigned bit = field.bits[b];
+            ASSERT_LT(bit, form.length * 8u) << form.name << "." << field.name;
+            EXPECT_FALSE(used[bit]) << form.name << "." << field.name;
+            EXPECT_FALSE(get_bit(form.fixed_mask, bit))
+               << form.name << "." << field.name << " bit " << bit;
+            used[bit] = true;
+         }
+      }
+   }
+}
+
+static const char *const apple10_known_overlaps[][2] = {
+   {"logic", "spill_store"},
+   {"a9_fmax6", "a9_pcmp6"},
+   {"a9_fmin6", "a9_pcmp6"},
+   {"a9_umax6", "a9_pcmp6"},
+   {"a9_umin6", "a9_pcmp6"},
+   {"a9_imax6", "a9_pcmp6"},
+   {"a9_imin6", "a9_pcmp6"},
+};
+
+static bool
+known_overlap(const char *a, const char *b)
+{
+   for (const auto &pair : apple10_known_overlaps) {
+      if ((!strcmp(pair[0], a) && !strcmp(pair[1], b)) ||
+          (!strcmp(pair[0], b) && !strcmp(pair[1], a)))
+         return true;
+   }
+   return false;
+}
+
+TEST(Apple10Isa, FormOverlapsAreKnown)
+{
+   for (int i = 0; i < AGX_APPLE10_FORM_COUNT; ++i) {
+      for (int j = i + 1; j < AGX_APPLE10_FORM_COUNT; ++j) {
+         const agx_apple10_form &a = agx_apple10_forms[i];
+         const agx_apple10_form &b = agx_apple10_forms[j];
+         unsigned len = std::min(a.length, b.length);
+         bool overlap = true;
+         for (unsigned k = 0; k < len && overlap; ++k) {
+            if ((a.base[k] ^ b.base[k]) & a.fixed_mask[k] & b.fixed_mask[k])
+               overlap = false;
+         }
+         if (!overlap)
+            continue;
+         EXPECT_TRUE(known_overlap(a.name, b.name))
+            << a.name << " overlaps " << b.name;
+      }
+   }
+}
+
+TEST(Apple10Isa, RandomFieldValuesRoundTrip)
+{
+   uint32_t state = 0x9e3779b9u;
+   auto next = [&state]() {
+      state ^= state << 13;
+      state ^= state >> 17;
+      state ^= state << 5;
+      return state;
+   };
+
+   for (int f = 0; f < AGX_APPLE10_FORM_COUNT; ++f) {
+      const agx_apple10_form &form = agx_apple10_forms[f];
+      for (unsigned iter = 0; iter < 64; ++iter) {
+         uint32_t values[32] = {};
+         for (unsigned i = 0; i < form.nr_fields; ++i) {
+            unsigned n = form.fields[i].count;
+            values[i] = next() & (n >= 32 ? ~0u : ((1u << n) - 1));
+         }
+         uint8_t bytes[32] = {};
+         ASSERT_EQ(agx_apple10_encode(f, values, bytes), form.length);
+
+         for (unsigned i = 0; i < form.nr_fields; ++i) {
+            EXPECT_EQ(get_field(bytes, form.fields[i].bits,
+                                form.fields[i].count),
+                      values[i])
+               << form.name << "." << form.fields[i].name;
+         }
+         for (unsigned bit = 0; bit < form.length * 8u; ++bit) {
+            if (get_bit(form.fixed_mask, bit))
+               EXPECT_EQ(get_bit(bytes, bit), get_bit(form.base, bit))
+                  << form.name << " bit " << bit;
+         }
+
+         agx_apple10_decoded d = {};
+         ASSERT_TRUE(agx_apple10_decode(bytes, form.length, -1, &d))
+            << form.name << " " << hex_of(bytes, form.length);
+         if (d.form != f) {
+            EXPECT_TRUE(known_overlap(form.name, agx_apple10_forms[d.form].name))
+               << form.name << " decoded as " << agx_apple10_forms[d.form].name;
+            continue;
+         }
+         EXPECT_EQ(d.nr_unknown, 0u) << form.name;
+         uint8_t again[32] = {};
+         ASSERT_EQ(agx_apple10_encode(d.form, d.values, again), form.length);
+         EXPECT_EQ(hex_of(again, form.length), hex_of(bytes, form.length))
+            << form.name;
+      }
+   }
+}
+
+TEST(Apple10Isa, PackedHardwareVectorsDecodeAndReencode)
+{
+   struct vec {
+      agx_apple9_vir_instr I;
+      const char *form;
+      std::vector<std::pair<const char *, uint32_t>> fields;
+   } vectors[] = {
+      {mk_a10(AGX_APPLE9_VIR_IADD, a9_dst_gpr(2, 1), {gpr(1, true), gpr(3, true)}),
+       "iadd", {{"dst", 2}, {"a", 2}, {"a_rel", 1}, {"b", 6}, {"b_rel", 1}, {"wait", 0x80}}},
+      {mk_a10(AGX_APPLE9_VIR_ISUB, a9_dst_gpr(2, 1), {gpr(1, false), gpr(3, false)}),
+       "isub", {{"dst", 2}, {"a", 6}, {"a_rel", 0}, {"b", 2}, {"b_rel", 0}}},
+      {mk_a10(AGX_APPLE9_VIR_IMAD, a9_dst_gpr(2, 1),
+              {gpr(1, true), gpr(3, true), gpr(4, true)}),
+       "imad", {{"dst", 2}, {"a", 2}, {"b", 6}, {"c", 8}, {"c_rel", 1}}},
+      {mk_a10(AGX_APPLE9_VIR_ISHL, a9_dst_gpr(2, 1), {gpr(1, true), gpr(3, true)}),
+       "ishl", {{"dst", 2}, {"a", 6}, {"b", 2}}},
+      {mk_a10(AGX_APPLE9_VIR_USHR, a9_dst_gpr(2, 1), {gpr(1, true)}, 3),
+       "ushr", {{"dst", 2}, {"a", 3}, {"a_lit", 3}, {"b", 2}}},
+      {mk_a10(AGX_APPLE9_VIR_ISHR, a9_dst_gpr(2, 1), {gpr(1, false), gpr(3, false)}),
+       "ishr", {{"dst", 2}, {"a", 6}, {"b", 2}, {"b_rel", 0}}},
+      {mk_a10(AGX_APPLE9_VIR_IMUL_WIDE, a9_dst_gpr(2, 2),
+              {gpr(1, true), gpr(3, true)}),
+       "imul_wide", {{"dst", 2}, {"a", 2}, {"b", 6}}},
+   };
+
+   for (const vec &v : vectors) {
+      std::string hex = pack_a10(v.I);
+      ASSERT_EQ(hex.rfind("FAILED", 0), std::string::npos) << hex;
+      std::vector<uint8_t> bytes;
+      decode_hex(hex, bytes);
+
+      agx_apple10_decoded d = {};
+      ASSERT_TRUE(agx_apple10_decode(bytes.data(), bytes.size(), bytes.size(),
+                                     &d))
+         << hex;
+      EXPECT_EQ(d.form, form_id(v.form)) << hex << " decoded as "
+                                         << agx_apple10_forms[d.form].name;
+      EXPECT_EQ(d.length, bytes.size());
+      EXPECT_EQ(d.nr_unknown, 0u) << hex;
+      for (const auto &fv : v.fields)
+         EXPECT_EQ(decoded_field(d, fv.first), fv.second) << v.form << " " << hex;
+
+      uint8_t again[32] = {};
+      ASSERT_EQ(agx_apple10_encode(d.form, d.values, again), bytes.size());
+      EXPECT_EQ(hex_of(again, bytes.size()), hex);
+   }
+}
+
+TEST(Apple10Isa, DecodeRejectsUnknownAndTruncated)
+{
+   const uint8_t junk[16] = {0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+                             0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff};
+   agx_apple10_decoded d = {};
+   if (agx_apple10_decode(junk, sizeof(junk), -1, &d))
+      EXPECT_GT(d.nr_unknown, 0u);
+
+   int f = form_id("iadd");
+   ASSERT_GE(f, 0);
+   const agx_apple10_form &form = agx_apple10_forms[f];
+   EXPECT_FALSE(agx_apple10_decode(form.base, form.length - 1, form.length, &d));
 }
