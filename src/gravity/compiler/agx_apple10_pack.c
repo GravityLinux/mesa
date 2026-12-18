@@ -725,28 +725,39 @@ static bool
 pack_stack_op(uint8_t *bytes, unsigned *length, unsigned op, unsigned source,
               bool invert, unsigned count, bool brk)
 {
-   static const uint8_t count_lo[4][2] = {{0, 1}, {0, 0}, {1, 0}, {1, 1}};
-   if (source > 7 || count > 255 || (count >= 4 && op != CF_POP && !brk))
+   static const uint8_t count_code[4] = {2, 0, 1, 3};
+   if (source > 7 || count > 255 || (count >= 4 && op != CF_POP && !brk) ||
+       (brk && op != CF_PUSH))
       return false;
-   memset(bytes, 0, 8);
-   bytes[0] = (op << 4) | 0x0e;
-   bytes[3] = 0x0e;
-   if (op == CF_POP || op == CF_ELSE) {
-      bytes[1] |= 0x03;
-      bytes[2] |= 0x40;
+   const bool ext = count >> 2;
+   const uint8_t *init;
+   switch (op) {
+   case CF_PUSH:
+      init = ext ? agx_apple10_cf_push_ext_init : agx_apple10_cf_push_init;
+      break;
+   case CF_POP:
+      init = ext ? agx_apple10_cf_pop_ext_init : agx_apple10_cf_pop_init;
+      break;
+   case CF_ELSE:
+      init = ext ? agx_apple10_cf_else_ext_init : agx_apple10_cf_else_init;
+      break;
+   case CF_LOOP_UPDATE:
+      init = ext ? agx_apple10_cf_loop_update_ext_init
+                 : agx_apple10_cf_loop_update_init;
+      break;
+   default:
+      return false;
    }
-   for (unsigned i = 0; i < 3; ++i)
-      put_bit(bytes, 12 + i, (source >> i) & 1u);
-   put_bit(bytes, 17, invert);
-   put_bit(bytes, 20, brk);
-   put_bit(bytes, 7, count_lo[count & 3][0]);
-   put_bit(bytes, 19, count_lo[count & 3][1]);
-   *length = 4;
-   if (count >> 2) {
-      bytes[2] |= 0x01;
-      bytes[4] = count >> 2;
-      *length = 8;
-   }
+   *length = ext ? AGX_APPLE10_CF_PUSH_EXT_LENGTH : AGX_APPLE10_CF_PUSH_LENGTH;
+   memset(bytes, 0, AGX_APPLE10_CF_PUSH_EXT_LENGTH);
+   memcpy(bytes, init, *length);
+   A10_PUT(bytes, cf_push_ext, source, source);
+   A10_PUT(bytes, cf_push_ext, invert, invert);
+   A10_PUT(bytes, cf_push_ext, count, count_code[count & 3]);
+   if (brk)
+      A10_PUT(bytes, cf_push, brk, 1);
+   if (ext)
+      A10_PUT(bytes, cf_push_ext, count_hi, count >> 2);
    return true;
 }
 
