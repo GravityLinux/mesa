@@ -83,10 +83,10 @@ def register(form, F, ones):
          F("dst_hi", 18), PSLOT, family="alu", doc="16-bit special register")
     form("a9_get_sr", 4, ones(4, 15, b0=0x0c, b3=0x06), DST6,
          F("sr", *range(8, 15), 18, 19, 20, 21), PSLOT,
-         family="alu", doc="32-bit special register")
+         family="alu", doc="32-bit special register (bit 15=1 separates from a9_imm2)")
     form("a9_get_sr_8", 8, ones(8, 15, b0=0x0c, b2=0x01, b3=0x06), DST_S4,
          F("sr", *range(8, 15), 17, 18, 19, 20, 21), PSLOT,
-         family="alu", doc="32-bit special register")
+         family="alu", doc="32-bit special register (bit 15=1 separates from a9_imm2)")
 
     F2 = (F("dst_w32", 3), DST_S2, DST_C, *S2A, *S2B, F("dst_hi16", 34),
           F("a_hi16", 35, doc="half source high"),
@@ -97,17 +97,36 @@ def register(form, F, ones):
         b = ones(6, 0, 3, 8, 24) | (op << 16)
         form(f"a9_{n}6", 6, b, *F2, W45, family="alu", doc=n)
         form(f"a9_{n}8", 8, b | (1 << 32), *F2, *F2X, family="alu", doc=n)
+        form(f"a9_{n}_export8", 8, b | (1 << 32) | (1 << 38),
+             F("dst_w32", 3), F("dst", 4, 5, 6, 7, 22, 23, 44, 50), DST_C,
+             *S2A, *S2B, F("b_neg", 43), F("slot", 58, 59, 60), WM45,
+             family="alu", doc=f"{n} publication export")
         L = 10 if n == "fadd" else 12
         form(f"a9_{n}{L}", L, b | (2 << 32), *F2, *F2X, F("a_abs", 64), F("b_abs", 65),
              family="alu", doc=n)
+    form("a9_fmul_project8", 8, ones(8, 0, 3, 8, 24) | (7 << 16),
+         F("dst", 4, 5, 6, 7, 22, 23, 60), DST_C,
+         F("a_w32", 8), F("a", *R6(9), 56), F("a_cache", 15), F("a_discard", 19),
+         F("a_uniform", 39),
+         F("b_w32", 24), F("b", *R6(25), 58), F("b_cache", 31), F("b_discard", 20),
+         F("imm", *range(40, 48), doc="varying component index"),
+         F("pub_export", 54, doc="set by Metal for direct publication export"),
+         family="alu", doc="perspective-divide multiply (FMUL_PROJECT)")
 
-    MM = (F("dst_hi16", 3), DST_S2, DST_C, *S2A, *S2B, F("dst_w32", 17),
-          F("unk_18", 18, doc="clear for float literal / negated b"),
-          F("a_hi16", 35), F("b_hi16", 36, doc="half source high; literal bit 0"),
-          F("b_neg", 43), W45)
-    for sel, n in ((0, "fmax"), (1, "fmin"), (4, "umax"), (5, "umin"), (6, "imax"), (7, "imin")):
-        form(f"a9_{n}6", 6, ones(6, 1, 8, 17, 18, 24) | (sel << 32), *MM, family="alu",
-             doc=f"{n}; fp16 when !dst_w32" if n[0] == "f" else n)
+    # Bit 17 (dst_w32) + bit 3 (dst_hi16) disambiguate min/max from a9_pcmp6:
+    # (1,0)=32-bit min/max, (0,hi)=16-bit min/max, (1,1)=a9_pcmp6.
+    MM32 = (DST_S2, DST_C, *S2A, *S2B,
+            F("unk_18", 18, doc="clear for float literal / negated b"),
+            F("a_hi16", 35), F("b_hi16", 36, doc="half source high; literal bit 0"),
+            F("b_neg", 43), W45)
+    MM16 = (F("dst_hi16", 3), *MM32)
+    for sel, n32, n16 in ((0, "fmax", "hmax"), (1, "fmin", "hmin"),
+                          (4, "umax", "u16max"), (5, "umin", "u16min"),
+                          (6, "imax", "i16max"), (7, "imin", "i16min")):
+        form(f"a9_{n32}6", 6, ones(6, 1, 8, 17, 18, 24) | (sel << 32), *MM32,
+             family="alu", doc=f"{n32} (32-bit)")
+        form(f"a9_{n16}6", 6, ones(6, 1, 18) | (sel << 32), *MM16,
+             family="alu", doc=f"{n16} (16-bit)")
 
     PC = (F("invert", 4), F("bank", 5, 6, 7), F("a_w32", 8), F("a_discard", 19),
           F("b_discard", 20, doc="last use; literal sign / bit 7"), F("b_w32", 24),

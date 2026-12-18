@@ -140,28 +140,35 @@ def src8(name: str, regbits: tuple[int, ...], hi: int = 8) -> Field:
 # Integer add / multiply-add / shift family (byte 6 = 0xaN, byte 7 = 0x02).
 # ---------------------------------------------------------------------------
 
-_ADD_COMMON = (DST, WAIT8, A8, F("a_wide", 79), F("a_rel", 85), F("a_lit", 81, 83),
+_ADD_COMMON = (DST, WAIT8, A8, F("a_wide", 79), F("a_rel", 85),
+               F("a_lit", 81, 83, doc="0:GPR 1:uniform 3:imm8"),
                B8, F("b_wide", 67))
 
 IADD = form("iadd", 12, "2f 00 04 1a 21 00 a3 02 08 80 01 00",
-            *_ADD_COMMON, F("b_lit", 34), F("b_rel", 69),
+            *_ADD_COMMON, F("dst_w32", 25, doc="1:32-bit 0:16-bit zero-extended"),
+            F("dst_cache", 35), F("a_cache", 84), F("b_cache", 15),
+            F("b_lit", 34, doc="with b_rel: 0,x=GPR 1,0=uniform 1,1=imm8"), F("b_rel", 69),
             F("sx_b", 86), F("sx_a", 87), ASHIFT, F("sat", 68),
             F("dst_uniform", 36),
             family="alu", doc="d = (a << ashift) + b")
 ISUB = form("isub", 12, "2f 00 04 1a 21 00 a2 02 08 80 01 00",
-            *_ADD_COMMON, F("b_lit", 21), F("b_rel", 34),
+            *_ADD_COMMON, F("b_lit", 21, doc="with b_rel: 0,x=GPR 1,0=uniform 1,1=imm8"),
+            F("b_rel", 34),
             F("sat_s", 86), F("sx_a", 87), F("sat_s2", 43), ASHIFT, F("sat", 68),
             family="alu", doc="d = b - (a << ashift)")
 IMAD = form("imad", 14, "2f 00 04 1a 21 00 a1 02 08 80 00 00 00 00",
-            *_ADD_COMMON, F("b_lit", 34), F("b_rel", 69),
-            C8, F("c_wide", 86), F("c_rel", 87), F("c_lit", 96), F("c_lit2", 105),
+            *_ADD_COMMON, F("b_lit", 34, doc="with b_rel: 0,x=GPR 1,0=uniform 1,1=imm8"),
+            F("b_rel", 69),
+            C8, F("c_wide", 86), F("c_rel", 87),
+            F("c_lit", 96, doc="with c_lit2: 0,0=GPR 1,0=uniform 1,1=imm8"), F("c_lit2", 105),
             F("sx_a", 95), F("sx_b", 94),
             family="alu", doc="d = a * b + c")
 IMUL_WIDE = form("imul_wide", 12, "2f 00 04 02 21 00 a9 02 08 81 00 30",
                  DST, WAIT8, A8, F("a_wide", 79), F("a_rel", 85), F("a_lit", 81, 83),
-                 B8_MUL64, F("b_wide", 67), F("b_lit", 34), F("b_rel", 69),
-                 F("signed", 43), F("sx", 95),
-                 family="alu", doc="64-bit d = a * b")
+                 B8_MUL64, F("b_wide", 67),
+                 F("b_lit", 34, doc="with b_rel=0: uniform source"), F("b_rel", 69),
+                 F("sx_a", 43, doc="signed operand a"), F("sx_b", 95, doc="signed operand b"),
+                 family="alu", doc="64-bit d = a * b (independent per-operand signedness)")
 ISHL = form("ishl", 14, "27 00 00 1a 22 00 a0 02 08 80 00 34 00 00",
             DST, WAIT8, A8, F("a_wide", 79), F("a_rel", 85), F("a_lit", 68, 69),
             B8, F("b_wide", 67), F("b_lit", 21), F("b_rel", 34),
@@ -210,6 +217,9 @@ for _n, (_op, _lb, _neg, _abs, _sat) in _SPECIAL.items():
     _flds += [F("dst_w32", 25), F("dst_w16", 44)] if _lb else [F("dst_w32", 27), F("dst_w16", 25)]
     if _n == "fround":
         _flds.append(F("round", 70, 71, doc="0 even, 1 floor, 2 ceil, 3 trunc"))
+    if _n == "frcp":
+        _flds += [F("src_cache", 15), F("dst_cache", 35),
+                  F("iter_wait", 21, doc="wait on iterator pipeline; deadlocks without iter")]
     form(_n, 10, _base, *_flds, family="alu", doc="transcendental / rounding unit")
 
 form("bit_reverse", 10, "2f 00 00 1a 22 00 a9 02 00 00",
@@ -225,8 +235,9 @@ form("bit_count", 10, "2f 00 00 00 32 30 aa 02 00 00",
 
 LOGIC = form("logic", 10, ones(10, 0, 1, 5, 17, 18, 36, 37, 44, 45, 53, 55, 57),
              DST, WAIT8, F("a", 8, 9, 46, 47, 25, 27, 28, 29), F("a_wide", 31), F("a_rel", 66),
+             F("a_uniform", 64, doc="uniform operand a"),
              F("b", 70, 71, 72, 73, 74, 75, 76, 77),
-             F("b_lit", 48, 49), F("b_wide", 79), F("b_rel", 50),
+             F("b_lit", 48, 49, doc="0:GPR 1:uniform 3:imm8"), F("b_wide", 79), F("b_rel", 50),
              F("tt", 32, 43, 33, 16, doc="truth table: (0,0) (0,1) (1,0) (1,1)"),
              F("dst_gpr", 36, doc="0 = publication destination"), F("dst_hi", 20),
              F("slot", 40, 41, 42, doc="producer slot for publication writes"),
@@ -234,6 +245,7 @@ LOGIC = form("logic", 10, ones(10, 0, 1, 5, 17, 18, 36, 37, 44, 45, 53, 55, 57),
 
 form("i2f", 10, ones(10, 0, 1, 2, 5, 33, 37, 47, 48, 49, 50, 51, 53, 55, 57),
      DST, WAIT8, F("src", 8, 9, 28, 29, 31, 30, 64, 65), F("dst_f32", 25),
+     F("dst_cache", 35), F("src_cache", 15),
      F("src_w32", 67), F("signed", 70), F("src_rel", 69), F("ctl24", 24), F("ctl68", 68),
      family="alu", doc="integer to float")
 form("f2i", 10, ones(10, 0, 1, 2, 5, 27, 28, 33, 37, 49, 50, 51, 53, 55, 57, 72),
@@ -361,8 +373,8 @@ form("image_store", 18, "25 04 11 04 24 20 a0 02 00 80 00 8c 00 20 08 00 01 00",
      family="image")
 
 form("iter", 10, "27 00 04 0a 22 20 aa 02 10 02",
-     DST, F("coef", 8, 9, 28, 29, 31, 30, 64), F("pos", 65, 66, 67, 68, 69, 70, 71),
-     F("center", 73), F("pos_rel", 74),
+     DST, F("dst_cache", 35), F("coef", 8, 9, 28, 29, 31, 30, 64),
+     F("pos", 65, 66, 67, 68, 69, 70, 71), F("center", 73), F("pos_rel", 74),
      family="varying", doc="perspective-correct varying interpolation")
 form("iter_flat", 8, "27 00 04 00 11 00 a6 42",
      DST, F("coef", 44, 45, 46, 47, 24, 26, 31), F("slot", 40, 41, 42),
@@ -439,13 +451,17 @@ form("ballot", 12, "27 00 00 18 21 00 ae 02 00 00 00 00",
      F("src_rel", 34), F("cmp", 68, 69, 83, 90),
      family="subgroup", doc="ballot of src != 0")
 form("fadd_native", 12, "21 00 04 0a 22 20 a0 02 00 00 12 00",
-     DST, WAIT8, F("a", 82, 83, 65, 67, 68, 69, 70, 71), F("a_w32", 84), F("a_w16", 86),
-     F("a_rel", 75), F("b", 8, 9, 28, 29, 31, 30, 80, 48), F("b_w16", 50), F("b_rel", 66),
+     DST, WAIT8, F("dst_cache", 35),
+     F("a", 82, 83, 65, 67, 68, 69, 70, 71), F("a_w32", 84), F("a_w16", 86),
+     F("a_uniform", 73), F("a_rel", 75),
+     F("b", 8, 9, 28, 29, 31, 30, 80, 48), F("b_w16", 50), F("b_uniform", 51), F("b_rel", 66),
      F("a_neg", 21), F("b_neg", 90), F("a_abs", 94), F("b_abs", 79), F("sat", 76),
      family="alu", doc="f32 add with modifiers")
 form("fmul_native", 14, "21 00 05 10 22 80 a0 02 18 00 00 00 00 10",
-     DST, WAIT8, F("a", 8, 9, 29, 30, 31, 97, 64, 48), F("a_w16", 50), F("a_rel", 66),
-     F("b", 70, 71, 72, 73, 74, 75, 76, 77), F("b_w32", 67), F("b_w16", 79), F("b_rel", 85),
+     DST, WAIT8, F("dst_cache", 35),
+     F("a", 8, 9, 29, 30, 31, 97, 64, 48), F("a_w16", 50), F("a_rel", 66),
+     F("b", 70, 71, 72, 73, 74, 75, 76, 77), F("b_w32", 67), F("b_w16", 79),
+     F("b_uniform", 83), F("b_rel", 85),
      F("neg", 21), F("a_abs", 82), F("b_abs", 91), F("sat", 89),
      family="alu", doc="f32 multiply with modifiers")
 form("mov_uniform", 8, "23 00 07 02 22 a0 ac 02",
@@ -454,11 +470,11 @@ form("mov_uniform", 8, "23 00 07 02 22 a0 ac 02",
 RT_SRC = F("src", 45, 46, 47, 62, 26, 31, 8)
 form("rt_step_read", 16, "07 00 01 08 02 00 88 02 00 70 00 00 01 04 00 00",
      DST, WAIT8, RT_SRC, F("slot", 40, 41, 42),
-     family="rt", doc="unverified: packer-only, not yet confirmed by probes")
+     family="rt", doc="hardware-verified on M5 Pro via VK_KHR_ray_query")
 form("rt_pub_wide", 16, "27 00 21 12 82 00 a8 02 00 00 03 00 01 84 01 00",
-     RT_SRC, family="rt", doc="unverified: packer-only, not yet confirmed by probes")
+     RT_SRC, family="rt", doc="hardware-verified on M5 Pro via VK_KHR_ray_query")
 form("rt_vote_af", 8, "27 04 09 00 32 c0 af 02",
-     family="rt", doc="unverified: packer-only, not yet confirmed by probes")
+     family="rt", doc="hardware-verified on M5 Pro via VK_KHR_ray_query")
 
 form("mma16", 10, ones(10, 0, 1, 2, 5, 16, 18, 33, 37, 53, 55, 57),
      DST, WAIT8, F("a", 26, 27, 28, 25, 24, 31, 29), F("b", 71, 72, 73, 74, 75, 76, 42),

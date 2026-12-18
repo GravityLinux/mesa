@@ -2016,12 +2016,6 @@ TEST(Apple10Isa, FieldsAreDisjointAndOutsideFixedBits)
 
 static const char *const apple10_known_overlaps[][2] = {
    {"logic", "spill_store"},
-   {"a9_fmax6", "a9_pcmp6"},
-   {"a9_fmin6", "a9_pcmp6"},
-   {"a9_umax6", "a9_pcmp6"},
-   {"a9_umin6", "a9_pcmp6"},
-   {"a9_imax6", "a9_pcmp6"},
-   {"a9_imin6", "a9_pcmp6"},
 };
 
 static bool
