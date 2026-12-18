@@ -2721,6 +2721,9 @@ agx_apple9_allocate_publications(struct agx_apple9_vir_program *program,
       unsigned i = ins->index;
       unsigned width = ins->dst.comps;
       unsigned bound = agx_apple9_publication_bound(ins, program->arch);
+      if (program->arch == AGX_ARCH_APPLE10 && rec->last_direct_consumer &&
+          rec->last_direct_consumer->op == AGX_APPLE9_VIR_COVERAGE)
+         bound = 1u;
       const struct agx_apple9_pub_layout_info *linfo =
          ins->op == AGX_APPLE9_VIR_PUBLICATION_TUPLE
             ? agx_apple9_pub_layout_info(ins->u.pub.layout)
