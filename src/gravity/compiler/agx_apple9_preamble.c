@@ -183,7 +183,7 @@ apple9_uniform_constant_use(nir_alu_instr *alu, unsigned s, enum agx_arch arch,
       break;
    case nir_op_ishl: case nir_op_ishr: case nir_op_ushr:
       /* Constant shift amounts already have an immediate encoding. */
-      if (apple10 || s != 0)
+      if (s != 0)
          return false;
       is_float = false;
       break;
@@ -199,13 +199,18 @@ apple9_uniform_constant_use(nir_alu_instr *alu, unsigned s, enum agx_arch arch,
       is_float = true;
       break;
    case nir_op_imin: case nir_op_imax: case nir_op_umin: case nir_op_umax:
+   case nir_op_iadd: case nir_op_iand: case nir_op_ior: case nir_op_ixor:
+      is_float = false;
+      break;
+   case nir_op_isub:
+      if (!apple10)
+         return false;
       is_float = false;
       break;
    case nir_op_ffloor: case nir_op_fceil: case nir_op_ftrunc:
    case nir_op_fround_even: case nir_op_frsq: case nir_op_fexp2: case nir_op_flog2:
    case nir_op_bit_count: case nir_op_bitfield_reverse: case nir_op_ufind_msb:
    case nir_op_u2f32: case nir_op_i2f32: case nir_op_f2u32: case nir_op_f2i32:
-   case nir_op_iadd: case nir_op_iand: case nir_op_ior: case nir_op_ixor:
       if (apple10)
          return false;
       is_float = false;
@@ -264,6 +269,7 @@ apple9_uniform_constant_use(nir_alu_instr *alu, unsigned s, enum agx_arch arch,
    switch (alu->op) {
    case nir_op_iadd:
       return *value > UINT8_MAX && -*value > UINT8_MAX;
+   case nir_op_isub:
    case nir_op_iand: case nir_op_ior: case nir_op_ixor:
    case nir_op_imin: case nir_op_imax: case nir_op_umin: case nir_op_umax:
       return *value > UINT8_MAX;

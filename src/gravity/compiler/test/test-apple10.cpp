@@ -2534,3 +2534,129 @@ TEST(Apple10Packer, RegisterCacheHints)
    else
       unsetenv("AGX_APPLE10_RCACHE");
 }
+
+TEST(Apple10Compiler, UniformCommuteModifiersAndIntPreambleConstants)
+{
+   /* 1. VIR optimizer commutes FMUL / IMUL_WIDE to place uniform in slot 1 and
+    * preserves half/sext/abs/neg modifiers on Apple10 uniform sources. */
+   {
+      struct agx_apple9_vir_program p;
+      agx_apple9_vir_init(&p);
+      p.arch = AGX_ARCH_APPLE10;
+      struct agx_apple9_block *b0 = agx_apple9_block_create(&p);
+      agx_apple9_block_begin(&p, b0);
+
+      uint32_t u = agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_IOR_UNIFORM, NULL, 0, 10);
+      uint32_t g = agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_GET_SR, NULL, 0, 0x50);
+
+      /* uniform * abs(g) -> commuted to abs(g) * uniform */
+      uint32_t fm_srcs[2] = {u, g};
+      uint32_t fm_v = agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_FMUL, fm_srcs, 2, 0);
+      struct agx_apple9_vir_instr *fm = agx_apple9_block_last_instr(p.current_block);
+      fm->srcs[1].abs = true;
+
+      /* iadd with half+hi+sext uniform source */
+      uint32_t add_srcs[2] = {u, g};
+      uint32_t add_v = agx_apple9_vir_emit(&p, AGX_APPLE9_VIR_IADD, add_srcs, 2, 0);
+      struct agx_apple9_vir_instr *add = agx_apple9_block_last_instr(p.current_block);
+      add->srcs[0].half = true;
+      add->srcs[0].hi = true;
+      add->srcs[0].sext = true;
+
+      /* Keep both live via ABI_RETURN. */
+      uint32_t ret_srcs[2] = {fm_v, add_v};
+      agx_apple9_vir_emit_side_effect(&p, AGX_APPLE9_VIR_ABI_RETURN, ret_srcs, 2, 0);
+
+      ASSERT_TRUE(agx_apple9_optimize_vir_with_constants(&p, NULL));
+      EXPECT_EQ(fm->srcs[0].kind, A9_LOC_SSA);
+      EXPECT_TRUE(fm->srcs[0].abs);
+      EXPECT_EQ(fm->srcs[1].kind, A9_LOC_UNIFORM);
+      EXPECT_EQ(fm->srcs[1].value, 10u);
+
+      EXPECT_EQ(add->srcs[0].kind, A9_LOC_UNIFORM);
+      EXPECT_EQ(add->srcs[0].value, 10u);
+      EXPECT_TRUE(add->srcs[0].half);
+      EXPECT_TRUE(add->srcs[0].hi);
+      EXPECT_TRUE(add->srcs[0].sext);
+      agx_apple9_vir_finish(&p);
+   }
+
+   /* 2. Large 32-bit integer constants in a loop promote into the Apple10
+    * preamble and inline directly as uniform operands of iadd/logic. */
+   {
+      nir_builder b = apple10_compute_builder("a10_int_const_preamble");
+      b.shader->info.num_ssbos = 2;
+      b.shader->info.num_ubos = 1;
+      nir_def *u0 = nir_load_ubo(&b, 1, 32, nir_imm_int(&b, 0), nir_imm_int(&b, 0),
+                                 .align_mul = 4, .range = 4);
+      nir_def *u1 = nir_load_ubo(&b, 1, 32, nir_imm_int(&b, 0), nir_imm_int(&b, 4),
+                                 .align_mul = 4, .range = 4);
+      nir_def *ubo_bias = nir_iadd(&b, nir_imul(&b, u0, u1), nir_imm_int(&b, 7));
+      nir_def *gid = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+      nir_def *off = nir_imul_imm(&b, gid, 4);
+      nir_def *x = nir_load_ssbo(&b, 1, 32, nir_imm_int(&b, 0), off, .align_mul = 4);
+      nir_variable *acc = nir_local_variable_create(b.impl, glsl_uint_type(), "acc");
+      nir_variable *iv = nir_local_variable_create(b.impl, glsl_uint_type(), "i");
+      nir_store_var(&b, acc, nir_iadd(&b, x, ubo_bias), 1);
+      nir_store_var(&b, iv, nir_imm_int(&b, 0), 1);
+      nir_push_loop(&b);
+      {
+         nir_def *i = nir_load_var(&b, iv);
+         nir_push_if(&b, nir_uge(&b, i, x));
+         nir_jump(&b, nir_jump_break);
+         nir_pop_if(&b, NULL);
+         nir_def *a = nir_load_var(&b, acc);
+         nir_def *c0 = nir_imm_int(&b, 0x12345678u);
+         nir_def *c1 = nir_imm_int(&b, 0x9e3779b9u);
+         nir_def *c2 = nir_imm_int(&b, 0x85ebca6bu);
+         nir_def *c3 = nir_imm_int(&b, 0xc2b2ae35u);
+         a = nir_iadd(&b, a, c0);
+         a = nir_ixor(&b, a, c1);
+         a = nir_iand(&b, a, c2);
+         a = nir_ior(&b, a, c3);
+         a = nir_ishl(&b, c1, nir_iand_imm(&b, a, 31));
+         nir_store_var(&b, acc, a, 1);
+         nir_store_var(&b, iv, nir_iadd_imm(&b, i, 1), 1);
+      }
+      nir_pop_loop(&b, NULL);
+      nir_store_ssbo(&b, nir_load_var(&b, acc), nir_imm_int(&b, 1), off, .align_mul = 4);
+
+      agx_shader_part compiled = {};
+      agx_apple9_compute_profile profile = {};
+      const char *reason = nullptr;
+      ASSERT_TRUE(agx_compile_apple9_tiny_arch(b.shader, AGX_ARCH_APPLE10,
+                                               &compiled, &profile, &reason))
+         << (reason ?: "");
+      EXPECT_GT(compiled.info.main_size, 0u);
+      EXPECT_GT(compiled.info.apple9_preamble_size, 0u);
+
+      /* Walk the main shader stream and confirm promoted constants inlined as
+       * uniform operands on iadd/logic rather than materializing a9_imm8. */
+      const uint8_t *code = static_cast<const uint8_t *>(compiled.binary);
+      unsigned uni_alu_ops = 0, imm8_ops = 0;
+      unsigned pos = 0;
+      while (pos < compiled.info.main_size) {
+         agx_apple10_decoded d = {};
+         ASSERT_TRUE(agx_apple10_decode(code + pos,
+                                        compiled.info.main_size - pos, -1, &d));
+         const char *nm = agx_apple10_forms[d.form].name;
+         if (!strcmp(nm, "a9_imm8"))
+            imm8_ops++;
+         else if (!strcmp(nm, "iadd") &&
+                  (decoded_field(d, "a_lit") == 1u ||
+                   (decoded_field(d, "b_lit") == 1u && decoded_field(d, "b_rel") == 0u)))
+            uni_alu_ops++;
+         else if (!strcmp(nm, "logic") &&
+                  (decoded_field(d, "a_uniform") == 1u ||
+                   decoded_field(d, "b_lit") == 1u))
+            uni_alu_ops++;
+         pos += d.length;
+         if (!strcmp(nm, "stop"))
+            break;
+      }
+      EXPECT_GE(uni_alu_ops, 4u);
+      EXPECT_EQ(imm8_ops, 0u);
+      free(compiled.binary);
+      ralloc_free(b.shader);
+   }
+}

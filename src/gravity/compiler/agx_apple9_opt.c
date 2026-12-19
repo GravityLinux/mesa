@@ -764,15 +764,51 @@ inline_alu_sources(struct agx_apple9_vir_instr *I, enum agx_arch arch,
       const uint8_t u_mask = agx_apple10_uniform_src_mask(I);
       if (!u_mask || I->nr_srcs > A9_INLINE_SRCS || a9_instr_has_inline_srcs(I))
          return;
+      const bool float_mods = I->op == AGX_APPLE9_VIR_FADD ||
+                              I->op == AGX_APPLE9_VIR_FSUB ||
+                              I->op == AGX_APPLE9_VIR_FMUL;
+      const bool half_ok = float_mods ||
+                           I->op == AGX_APPLE9_VIR_IADD ||
+                           I->op == AGX_APPLE9_VIR_ISUB ||
+                           I->op == AGX_APPLE9_VIR_IMAD;
+      const bool commute_slot1 =
+         I->nr_srcs == 2u && u_mask == BITFIELD_BIT(1) &&
+         (I->op == AGX_APPLE9_VIR_FMUL || I->op == AGX_APPLE9_VIR_IMUL_WIDE);
       for (unsigned s = 0; s < I->nr_srcs; ++s) {
-         if (!(u_mask & BITFIELD_BIT(s)) || !a9_src_is_ssa(I->srcs[s]) ||
-             I->srcs[s].half || I->srcs[s].abs || I->srcs[s].neg)
+         const bool can_commute = commute_slot1 && s == 0u;
+         if (!(u_mask & BITFIELD_BIT(s)) && !can_commute)
             continue;
-         uint16_t uword = uniform_facts_get(uf, I->srcs[s].value);
-         if (uword && uword - 1u <= 127u) {
-            I->srcs[s] = a9_uni(uword - 1u);
-            return;
+         const struct a9_src src = I->srcs[s];
+         if (!a9_src_is_ssa(src))
+            continue;
+         if ((src.half && !half_ok) ||
+             ((src.abs || src.neg) && !float_mods))
+            continue;
+         if (src.sext) {
+            if (!src.half ||
+                (I->op != AGX_APPLE9_VIR_IADD &&
+                 !(I->op == AGX_APPLE9_VIR_ISUB && s == 1u)))
+               continue;
          }
+         uint16_t uword = uniform_facts_get(uf, src.value);
+         if (!uword || uword - 1u > 127u)
+            continue;
+         struct a9_src uni = a9_uni(uword - 1u);
+         uni.half = src.half;
+         uni.hi = src.hi;
+         uni.sext = src.sext;
+         uni.abs = src.abs;
+         uni.neg = src.neg;
+         if (can_commute) {
+            if (I->op == AGX_APPLE9_VIR_IMUL_WIDE &&
+                I->srcs[0].sext != I->srcs[1].sext)
+               continue;
+            I->srcs[0] = I->srcs[1];
+            I->srcs[1] = uni;
+         } else {
+            I->srcs[s] = uni;
+         }
+         return;
       }
       return;
    }
