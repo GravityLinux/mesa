@@ -938,15 +938,16 @@ pack_control(const struct agx_apple9_vir_instr *I, uint8_t *bytes,
  * for device, threadgroup (shared, PART bit 1), and thread (private, PART
  * bit 17) across 8/16/32-bit x 1/2/3/4 components.
  *
- * Compact 8B (bit 63 = 0) and 10B (bit 63 = 1, bit 64 = 0) zero-offset forms
- * are gated by AGX_APPLE10_COMPACT_MEM=store|all|1 pending live silicon
- * verification of scoreboard signaling without the 14B load trailer bits. */
+ * Zero-offset accesses use the compact 8B (bit 63 = 0) and 10B (bit 63 = 1,
+ * bit 64 = 0) forms. AGX_APPLE10_COMPACT_MEM=off forces 14B, =store limits
+ * compact forms to stores. */
 static unsigned
 apple10_compact_mem_mode(void)
 {
    const char *env = getenv("AGX_APPLE10_COMPACT_MEM");
-   if (!env || !env[0] || !strcmp(env, "0") || !strcmp(env, "off") ||
-       !strcmp(env, "false"))
+   if (!env || !env[0])
+      return 2;
+   if (!strcmp(env, "0") || !strcmp(env, "off") || !strcmp(env, "false"))
       return 0;
    if (!strcmp(env, "store") || !strcmp(env, "stores"))
       return 1;

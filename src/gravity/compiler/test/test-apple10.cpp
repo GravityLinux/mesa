@@ -85,6 +85,29 @@ gpr(uint32_t r, bool kill = false, bool cache = false)
    return s;
 }
 
+struct scoped_env {
+   std::string name, saved;
+   bool had;
+   scoped_env(const char *n, const char *v) : name(n)
+   {
+      const char *s = getenv(n);
+      had = s != nullptr;
+      if (s)
+         saved = s;
+      if (v)
+         setenv(n, v, 1);
+      else
+         unsetenv(n);
+   }
+   ~scoped_env()
+   {
+      if (had)
+         setenv(name.c_str(), saved.c_str(), 1);
+      else
+         unsetenv(name.c_str());
+   }
+};
+
 static nir_builder
 apple10_compute_builder(const char *name)
 {
@@ -360,6 +383,8 @@ TEST(Apple10Packer, Native16And8BitConversions)
  * plus 1-word and 2-word G17G setup table loads and 8-byte spill forms. */
 TEST(Apple10Packer, UnifiedMemorySetupTableAndSpill)
 {
+   scoped_env full_forms("AGX_APPLE10_COMPACT_MEM", "off");
+
    /* Hardware-verified device load: r5 = u2:u3[r3 * 4], index kept, slot 3. */
    agx_apple9_vir_instr dl =
       mk_a10(AGX_APPLE9_VIR_DEVICE_LOAD, a9_dst_gpr(5, 1), {gpr(3, false)}, 1);
@@ -2444,6 +2469,10 @@ TEST(Apple10Packer, CompactMemoryVaryStoreWait5AndShortUniform)
    ld32.u.mem.index_shift = 2;
    ld32.u.mem.device_load_index_kind = AGX_APPLE9_DEVICE_LOAD_INDEX_RETAINED_GPR;
    ld32.producer_scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_2;
+
+   unsetenv("AGX_APPLE10_COMPACT_MEM");
+   EXPECT_EQ(pack_a10(st32), "0f00030201061040");
+   EXPECT_EQ(pack_a10(ld32).size(), 16u); /* compact forms by default */
 
    setenv("AGX_APPLE10_COMPACT_MEM", "store", 1);
    EXPECT_EQ(pack_a10(st32), "0f00030201061040");
