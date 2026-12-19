@@ -843,7 +843,7 @@ apple9_compile_graphics(nir_shader *nir, enum agx_arch arch,
    *reason = NULL;
 
    agx_nir_lower_printf_buffer(nir);
-   apple9_lower_subgroups(nir);
+   apple9_lower_subgroups(nir, arch);
    bool writes_frag_color =
       is_fs ? apple9_lower_fs_fragcolor_vars(nir, fs_use_epilog, nr_targets) : false;
 

@@ -1452,8 +1452,8 @@ apple9_pack_u16x2(struct apple9_dag_lower *lower, uint32_t lo, uint32_t hi)
 }
 
 bool
-apple9_subgroup_reduce_op(nir_op op, unsigned bits, bool scan,
-                          uint32_t float_controls,
+apple9_subgroup_reduce_op(enum agx_arch arch, nir_op op, unsigned bits,
+                          bool scan, uint32_t float_controls,
                           enum agx_apple9_subgroup_reduce_op *out)
 {
    enum agx_apple9_subgroup_reduce_op resolved;
@@ -1501,7 +1501,8 @@ apple9_subgroup_reduce_op(nir_op op, unsigned bits, bool scan,
    case nir_op_fadd:
       if (bits == 32 && !nir_is_denorm_preserve(float_controls, 32)) {
          resolved = AGX_APPLE9_SUBGROUP_REDUCE_FADD;
-      } else if (bits == 16 && !nir_is_denorm_flush_to_zero(float_controls, 16)) {
+      } else if (bits == 16 && agx_arch_has_f16_add_reduce(arch) &&
+                 !nir_is_denorm_flush_to_zero(float_controls, 16)) {
          resolved = AGX_APPLE9_SUBGROUP_REDUCE_HADD;
       } else {
          return false;
@@ -2282,7 +2283,7 @@ apple9_lower_dag_scalar(struct apple9_dag_lower *lower, nir_scalar scalar)
          unsigned bits = scalar.def->bit_size;
          if ((cluster != 0 && cluster != 4 && cluster < 32) ||
              !apple9_subgroup_reduce_op(
-                nir_intrinsic_reduction_op(intr), bits, false,
+                lower->program.arch, nir_intrinsic_reduction_op(intr), bits, false,
                 lower->nir->info.float_controls_execution_mode, &reduce_op)) {
             lower->reason = "Apple9 native reduction requires supported SIMD or quad op";
             return AGX_APPLE9_VREG_INVALID;
@@ -2298,7 +2299,7 @@ apple9_lower_dag_scalar(struct apple9_dag_lower *lower, nir_scalar scalar)
          enum agx_apple9_subgroup_reduce_op scan_op;
          unsigned bits = scalar.def->bit_size;
          if (!apple9_subgroup_reduce_op(
-                nir_intrinsic_reduction_op(intr), bits, true,
+                lower->program.arch, nir_intrinsic_reduction_op(intr), bits, true,
                 lower->nir->info.float_controls_execution_mode, &scan_op)) {
             lower->reason = "Apple9 subgroup scan op is unsupported";
             return AGX_APPLE9_VREG_INVALID;

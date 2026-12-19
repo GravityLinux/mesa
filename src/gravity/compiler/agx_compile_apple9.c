@@ -1699,7 +1699,7 @@ apple9_compile_workgroup_body_ex(
    nir_lower_continue_constructs(nir);
 
    agx_nir_lower_apple9_compute_derivatives_arch(nir, arch);
-   apple9_lower_subgroups(nir);
+   apple9_lower_subgroups(nir, arch);
 
    /* Internal compute shaders may use function temporaries just like API
     * frontends. Normalize them to the SSA form consumed by this backend,
@@ -1729,7 +1729,7 @@ apple9_compile_workgroup_body_ex(
    agx_nir_opt_apple9_bounds(nir);
    agx_nir_lower_apple9_math(nir);
    if (agx_nir_lower_apple9_compute_derivatives_arch(nir, arch))
-      apple9_lower_subgroups(nir);
+      apple9_lower_subgroups(nir, arch);
    nir_lower_alu_to_scalar(nir, NULL, NULL);
    nir_lower_all_phis_to_scalar(nir);
 

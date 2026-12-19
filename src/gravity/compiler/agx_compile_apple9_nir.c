@@ -2227,14 +2227,19 @@ apple9_subgroup_operand_uniform(const nir_def *def, unsigned depth)
    }
 }
 
+struct apple9_subgroup_ctx {
+   const nir_shader *nir;
+   enum agx_arch arch;
+};
+
 static bool
 apple9_lower_subgroup_filter(const nir_intrinsic_instr *intr, const void *data)
 {
    if (intr->def.num_components != 1)
       return true;
-   const nir_shader *nir = data;
-   uint32_t float_controls =
-      nir ? nir->info.float_controls_execution_mode : 0;
+   const struct apple9_subgroup_ctx *ctx = data;
+   const enum agx_arch arch = ctx->arch;
+   uint32_t float_controls = ctx->nir->info.float_controls_execution_mode;
    unsigned bits = intr->def.bit_size;
 
    switch (intr->intrinsic) {
@@ -2242,12 +2247,12 @@ apple9_lower_subgroup_filter(const nir_intrinsic_instr *intr, const void *data)
       unsigned cluster = nir_intrinsic_cluster_size(intr);
       if (cluster != 0 && cluster != 4 && cluster < 32)
          return true;
-      return !apple9_subgroup_reduce_op(nir_intrinsic_reduction_op(intr), bits,
+      return !apple9_subgroup_reduce_op(arch, nir_intrinsic_reduction_op(intr), bits,
                                         false, float_controls, NULL);
    }
    case nir_intrinsic_inclusive_scan:
    case nir_intrinsic_exclusive_scan:
-      return !apple9_subgroup_reduce_op(nir_intrinsic_reduction_op(intr), bits,
+      return !apple9_subgroup_reduce_op(arch, nir_intrinsic_reduction_op(intr), bits,
                                         true, float_controls, NULL);
    case nir_intrinsic_shuffle_xor:
    case nir_intrinsic_shuffle_up:
@@ -2391,9 +2396,9 @@ apple9_subgroup_width(const nir_instr *instr, void *data)
    if (instr->type != nir_instr_type_intrinsic)
       return 0;
    const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
-   const nir_shader *nir = data;
-   uint32_t float_controls =
-      nir ? nir->info.float_controls_execution_mode : 0;
+   const struct apple9_subgroup_ctx *ctx = data;
+   const enum agx_arch arch = ctx->arch;
+   uint32_t float_controls = ctx->nir->info.float_controls_execution_mode;
    switch (intr->intrinsic) {
    case nir_intrinsic_read_invocation:
    case nir_intrinsic_read_first_invocation:
@@ -2411,7 +2416,7 @@ apple9_subgroup_width(const nir_instr *instr, void *data)
       unsigned cluster = nir_intrinsic_cluster_size(intr);
       if (intr->def.bit_size == 16 &&
           (cluster == 0 || cluster == 4 || cluster >= 32) &&
-          apple9_subgroup_reduce_op(nir_intrinsic_reduction_op(intr), 16, false,
+          apple9_subgroup_reduce_op(arch, nir_intrinsic_reduction_op(intr), 16, false,
                                     float_controls, NULL))
          return 0;
       return intr->def.bit_size > 1 && intr->def.bit_size < 32 ? 32 : 0;
@@ -2419,7 +2424,7 @@ apple9_subgroup_width(const nir_instr *instr, void *data)
    case nir_intrinsic_inclusive_scan:
    case nir_intrinsic_exclusive_scan:
       if (intr->def.bit_size == 16 &&
-          apple9_subgroup_reduce_op(nir_intrinsic_reduction_op(intr), 16, true,
+          apple9_subgroup_reduce_op(arch, nir_intrinsic_reduction_op(intr), 16, true,
                                     float_controls, NULL))
          return 0;
       return intr->def.bit_size > 1 && intr->def.bit_size < 32 ? 32 : 0;
@@ -2432,16 +2437,17 @@ apple9_subgroup_width(const nir_instr *instr, void *data)
 }
 
 void
-apple9_lower_subgroups(nir_shader *nir)
+apple9_lower_subgroups(nir_shader *nir, enum agx_arch arch)
 {
+   struct apple9_subgroup_ctx ctx = {.nir = nir, .arch = arch};
    agx_nir_lower_apple9_subgroup_denorms(nir);
-   nir_lower_bit_size(nir, apple9_subgroup_width, nir);
+   nir_lower_bit_size(nir, apple9_subgroup_width, &ctx);
    /* Pass 1: scalarize vectors and split 64-bit shuffles/rotates before
     * falling back to generic shuffles so native 32-bit scalar ops stay native.
     */
    nir_lower_subgroups_options subgroups = {
       .filter = apple9_lower_subgroup_filter,
-      .filter_data = nir,
+      .filter_data = &ctx,
       .subgroup_size = 32,
       .ballot_bit_size = 32,
       .ballot_components = 1,

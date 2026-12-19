@@ -58,6 +58,15 @@ agx_arch_save_word_count(enum agx_arch arch)
                                    : AGX_APPLE9_SAVE_WORD_COUNT;
 }
 
+/* Apple10 HADD subgroup reductions give wrong f16 sums: full reductions and
+ * scans of vector components fail CTS, and no combination of the w32, b47 and
+ * float bits fixed the vector scans. Widen f16 add reductions to f32 there. */
+static inline bool
+agx_arch_has_f16_add_reduce(enum agx_arch arch)
+{
+   return arch != AGX_ARCH_APPLE10;
+}
+
 static inline unsigned
 agx_arch_uniform_word_count(enum agx_arch arch)
 {

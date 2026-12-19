@@ -191,7 +191,7 @@ bool apple9_compile_dag_body(
    struct apple9_dag_cost *cost, const char **reason);
 bool apple9_opt_exact_int_float_roundtrip_nir(nir_shader *nir);
 void apple9_lower_idiv(nir_shader *nir);
-void apple9_lower_subgroups(nir_shader *nir);
+void apple9_lower_subgroups(nir_shader *nir, enum agx_arch arch);
 void apple9_nir_opt_loop(nir_shader *nir, bool unroll);
 void apple9_nir_lower_math_tail(nir_shader *nir);
 bool apple9_compile_workgroup_body_ex(

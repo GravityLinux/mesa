@@ -234,8 +234,8 @@ apple9_lower_bool_scalar(struct apple9_dag_lower *lower, nir_scalar scalar);
 int
 apple9_per_vertex_slot(const struct apple9_dag_lower *lower, int index);
 bool
-apple9_subgroup_reduce_op(nir_op op, unsigned bits, bool scan,
-                          uint32_t float_controls,
+apple9_subgroup_reduce_op(enum agx_arch arch, nir_op op, unsigned bits,
+                          bool scan, uint32_t float_controls,
                           enum agx_apple9_subgroup_reduce_op *out);
 uint32_t
 apple9_lower_dag_scalar(struct apple9_dag_lower *lower, nir_scalar scalar);
