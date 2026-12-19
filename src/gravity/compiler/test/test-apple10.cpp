@@ -2199,22 +2199,95 @@ TEST(Apple10Packer, RtAndUniformWritesFromForms)
    agx_apple9_vir_instr step =
       mk_a10(AGX_APPLE9_VIR_RT_STEP_READ, a9_dst_gpr(2, 1), {gpr(5)});
    step.producer_scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_2;
+
+   agx_apple9_vir_instr rt_rd_unif =
+      mk_a10(AGX_APPLE9_VIR_RT_READ, a9_dst_gpr(5, 1), {gpr(12)});
+   rt_rd_unif.producer_scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_2;
+   rt_rd_unif.u.rt.gb = 0x02;
+   rt_rd_unif.u.rt.sp = 2;
+   rt_rd_unif.u.rt.off = 0x33;
+   rt_rd_unif.u.rt.count = 1;
+   rt_rd_unif.u.rt.s_unif = 19;
+   rt_rd_unif.u.rt.b4_flags = 0x22;
+   rt_rd_unif.u.rt.flags = AGX_APPLE10_RT_FLAG_S_UNIF | AGX_APPLE10_RT_FLAG_X_EN |
+                           AGX_APPLE10_RT_FLAG_WAIT_SLOT7;
+
+   agx_apple9_vir_instr rt_rd_gpr =
+      mk_a10(AGX_APPLE9_VIR_RT_READ, a9_dst_gpr(8, 2), {gpr(3), gpr(14)});
+   rt_rd_gpr.producer_scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_4;
+   rt_rd_gpr.u.rt.gb = 0x02;
+   rt_rd_gpr.u.rt.sp = 3;
+   rt_rd_gpr.u.rt.off = 0x04;
+   rt_rd_gpr.u.rt.count = 2;
+   rt_rd_gpr.u.rt.b4_flags = 0x22;
+   rt_rd_gpr.u.rt.flags = AGX_APPLE10_RT_FLAG_X_EN | AGX_APPLE10_RT_FLAG_SP3_HDR64 |
+                          AGX_APPLE10_RT_FLAG_WAIT_SLOT7;
+   rt_rd_gpr.u.rt.ext_le = 0x1234;
+
+   a9_src wr_unif_srcs[5] = {gpr(4), gpr(5), gpr(6), gpr(7), gpr(11)};
+   agx_apple9_vir_instr rt_wr_unif = mk_a10(AGX_APPLE9_VIR_RT_WRITE, a9_dst_none(), {});
+   rt_wr_unif.nr_srcs = 5;
+   rt_wr_unif.ext_srcs = wr_unif_srcs;
+   rt_wr_unif.u.rt.gb = 0x02;
+   rt_wr_unif.u.rt.sp = 2;
+   rt_wr_unif.u.rt.off = 0x24;
+   rt_wr_unif.u.rt.count = 4;
+   rt_wr_unif.u.rt.s_unif = 19;
+   rt_wr_unif.u.rt.b4_flags = 0x22;
+   rt_wr_unif.u.rt.flags = AGX_APPLE10_RT_FLAG_S_UNIF | AGX_APPLE10_RT_FLAG_X_EN;
+
+   a9_src wr_cfg_srcs[5] = {gpr(6), gpr(7), gpr(8), gpr(9), gpr(0)};
+   agx_apple9_vir_instr rt_wr_cfg = mk_a10(AGX_APPLE9_VIR_RT_WRITE, a9_dst_none(), {});
+   rt_wr_cfg.nr_srcs = 5;
+   rt_wr_cfg.ext_srcs = wr_cfg_srcs;
+   rt_wr_cfg.u.rt.gb = 0x22;
+   rt_wr_cfg.u.rt.sp = 0;
+   rt_wr_cfg.u.rt.off = 48;
+   rt_wr_cfg.u.rt.count = 4;
+   rt_wr_cfg.u.rt.s_unif = 46;
+   rt_wr_cfg.u.rt.b4_flags = 0x22;
+   rt_wr_cfg.u.rt.b5_flags = 0x04;
+   rt_wr_cfg.u.rt.flags = AGX_APPLE10_RT_FLAG_S_UNIF | AGX_APPLE10_RT_FLAG_B12_02;
+
+   a9_src wr_gpr3_srcs[5] = {gpr(9), gpr(10), gpr(11), gpr(15), gpr(22)};
+   agx_apple9_vir_instr rt_wr_gpr3 = mk_a10(AGX_APPLE9_VIR_RT_WRITE, a9_dst_none(), {});
+   rt_wr_gpr3.nr_srcs = 5;
+   rt_wr_gpr3.ext_srcs = wr_gpr3_srcs;
+   rt_wr_gpr3.u.rt.gb = 0x02;
+   rt_wr_gpr3.u.rt.sp = 2;
+   rt_wr_gpr3.u.rt.off = 0x40;
+   rt_wr_gpr3.u.rt.count = 3;
+   rt_wr_gpr3.u.rt.b4_flags = 0xa6;
+   rt_wr_gpr3.u.rt.b5_flags = 0x08;
+   rt_wr_gpr3.u.rt.flags = AGX_APPLE10_RT_FLAG_B10_6 | AGX_APPLE10_RT_FLAG_B13_04;
+
+   agx_apple9_vir_instr vote_ae =
+      mk_a10(AGX_APPLE9_VIR_RT_VOTE_AE, a9_dst_none(), {gpr(18), gpr(19)},
+             (0xa0u << 8) | 46u);
+
    struct vec {
       agx_apple9_vir_instr I;
       const char *hex;
+      const char *form;
    };
    const vec vectors[] = {
-      {mk_a10(AGX_APPLE9_VIR_RT_SYNC, a9_dst_none(), {}, 0x5a), "175a00060000"},
-      {mk_a10(AGX_APPLE9_VIR_RT_VOTE_AF, a9_dst_none(), {}), "2704090032c0af02"},
+      {mk_a10(AGX_APPLE9_VIR_RT_SYNC, a9_dst_none(), {}, 0x5a), "175a00060000", "sync06"},
+      {mk_a10(AGX_APPLE9_VIR_RT_VOTE_AF, a9_dst_none(), {}), "2704090032c0af02", "rt_vote_af"},
+      {vote_ae, "27042901a2c1ae020196220000a0", "rt_vote_ae"},
+      {rt_rd_unif, "3f0001063261a8123238000301840000", "rt_read"},
+      {rt_rd_gpr, "af00010222c3a842024ca81001843412", "rt_read"},
+      {rt_wr_unif, "270001063260a9122248a2420184", "rt_write"},
+      {rt_wr_cfg, "270001a232c4a95a300002400284", "rt_write"},
+      {rt_wr_gpr3, "b7000106a6c8a9024008e8430104", "rt_write"},
       {mk_a10(AGX_APPLE9_VIR_RT_PUB, a9_dst_none(), {gpr(5)}, 0x200),
-       "2700211282a0a8020000030001840100"},
-      {mk_a10(AGX_APPLE9_VIR_RT_PUB, a9_dst_none(), {gpr(5)}, 0x103), "3b8a2104"},
-      {mk_a10(AGX_APPLE9_VIR_RT_PUB, a9_dst_none(), {gpr(5)}, 0x003), "3b0a2904"},
-      {step, "0700010802a1880a0070000001040000"},
+       "2700211282a0a8020000030001840100", "rt_pub_wide"},
+      {mk_a10(AGX_APPLE9_VIR_RT_PUB, a9_dst_none(), {gpr(5)}, 0x103), "3b8a2104", "a9_mov4"},
+      {mk_a10(AGX_APPLE9_VIR_RT_PUB, a9_dst_none(), {gpr(5)}, 0x003), "3b0a2904", "a9_mov4"},
+      {step, "0700010802a1880a0070000001040000", "rt_step_read"},
       {mk_a10(AGX_APPLE9_VIR_STORE_UNIFORM, a9_dst_none(), {gpr(5, true)}, 0x13),
-       "3b0a4904"},
+       "3b0a4904", "a9_mov4"},
       {mk_a10(AGX_APPLE9_VIR_STORE_UNIFORM, a9_dst_none(), {gpr(5)}, 0x02),
-       "2b0a0104"},
+       "2b0a0104", "a9_mov4"},
    };
    for (const vec &v : vectors) {
       std::string hex = pack_a10(v.I);
@@ -2222,8 +2295,12 @@ TEST(Apple10Packer, RtAndUniformWritesFromForms)
       std::vector<uint8_t> bytes;
       decode_hex(hex, bytes);
       agx_apple10_decoded d = {};
-      EXPECT_TRUE(agx_apple10_decode(bytes.data(), bytes.size(), bytes.size(), &d))
+      ASSERT_TRUE(agx_apple10_decode(bytes.data(), bytes.size(), bytes.size(), &d))
          << hex;
+      EXPECT_STREQ(agx_apple10_forms[d.form].name, v.form);
+      uint8_t again[32] = {};
+      ASSERT_EQ(agx_apple10_encode(d.form, d.values, again), bytes.size());
+      EXPECT_EQ(hex_of(again, bytes.size()), hex);
    }
 }
 

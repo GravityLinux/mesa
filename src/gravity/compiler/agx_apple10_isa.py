@@ -468,6 +468,34 @@ form("mov_uniform", 8, "23 00 07 02 22 a0 ac 02",
      DST, WAIT8, F("uniform", 9, 27, 28, 29, 30, 31, 48, 49),
      family="alu", doc="GPR = uniform")
 RT_SRC = F("src", 45, 46, 47, 62, 26, 31, 8)
+RT_X = F("x", 85, 87, 88, 89, 90, 91)
+_RT_R1 = (DST, WAIT8, RT_SRC, RT_X, F("d_hi", 24),
+          F("gb", 25, 27, 29, 30, doc="granularity/bank bits (byte 3 bits 1,3,5,6)"),
+          F("s_unif", 36, doc="1 = src is uniform index, 0 = GPR"),
+          F("b4_flags", 32, 34, 35, 37, 38, 39,
+            doc="byte 4 flags excl. fixed bit 1 and s_unif"),
+          F("x_en", 65, doc="enable X index register"),
+          F("sp", 74, 75, doc="RT address space (0=cfg/ctrl, 2=local RAM, 3=clique leaf)"),
+          F("off", 76, 77, 78, 79, 68, 69, 70, 71, doc="byte offset"),
+          F("sub", 80, 81, 82, 83, doc="width sub-code (bit 80 is D release on write)"),
+          F("b10_6", 86, doc="instanced X2 +0x100 bank select"),
+          F("sp3_hdr64", 92, doc="sp=3 64-bit header mode"),
+          F("b12_mode", 96, 97, doc="1 = standard, 2 = cfg write"),
+          F("b13_hi", 111, doc="1 unless B13_04 mode"))
+form("rt_read", 16, "27 00 01 00 02 00 a8 02 00 00 00 00 01 84 00 00",
+     *_RT_R1, F("slot", 40, 41, 42, doc="producer scoreboard slot (0..5)"),
+     F("b5_flags", 43, 44, doc="byte 5 flags (bits 3..4)"),
+     F("ext", *range(112, 128), doc="16-bit extended control word"),
+     family="rt", doc="RT local/cfg/clique read (1..4 words)")
+form("rt_write", 14, "27 00 01 00 02 00 a9 02 00 00 00 00 01 84",
+     *_RT_R1, F("b5_flags", 40, 41, 42, 43, 44, doc="byte 5 flags (bits 0..4)"),
+     F("wide_wr", 94, doc="count >= 3 words"),
+     family="rt", doc="RT local/cfg write (1..4 words)")
+form("rt_vote_ae", 14, "27 04 29 01 a2 c1 ae 02 01 00 00 00 00 00",
+     F("as_id", *range(72, 80), doc="0x68 + acceleration-structure uniform id"),
+     F("reg", 80, 81, 82, 83, 85, doc="even IFT VA register pair base (r0..r30)"),
+     F("flags", *range(104, 112), doc="traversal launch flags (byte 13)"),
+     family="rt", doc="RT BVH traversal launch / vote")
 form("rt_step_read", 16, "07 00 01 08 02 00 88 02 00 70 00 00 01 04 00 00",
      DST, WAIT8, RT_SRC, F("slot", 40, 41, 42),
      family="rt", doc="hardware-verified on M5 Pro via VK_KHR_ray_query")

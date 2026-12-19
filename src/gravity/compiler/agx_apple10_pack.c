@@ -2516,10 +2516,6 @@ mma16_tuple_release(const struct agx_apple9_vir_instr *I, unsigned first,
 static bool
 pack_rt_r1(const struct agx_apple9_vir_instr *I, uint8_t out[16], unsigned *len_out)
 {
-   static const uint8_t D_bits[7] = {4, 59, 60, 7, 61, 23, 19};
-   static const uint8_t X_bits[6] = {85, 87, 88, 89, 90, 91};
-   static const uint8_t S_bits[7] = {45, 46, 47, 62, 26, 31, 8};
-
    const bool is_read = (I->op == AGX_APPLE9_VIR_RT_READ);
    const unsigned count = I->u.rt.count;
    const uint8_t flags = I->u.rt.flags;
@@ -2530,8 +2526,10 @@ pack_rt_r1(const struct agx_apple9_vir_instr *I, uint8_t out[16], unsigned *len_
    const bool b13_04 = (flags & AGX_APPLE10_RT_FLAG_B13_04) != 0;
    const bool d_hi = (flags & AGX_APPLE10_RT_FLAG_D_HI) != 0;
    const bool b12_02 = (flags & AGX_APPLE10_RT_FLAG_B12_02) != 0;
+   const bool wait_slot7 = (flags & AGX_APPLE10_RT_FLAG_WAIT_SLOT7) != 0;
 
-   if (count < 1 || count > 4 || (I->wait_mask & ~BITFIELD_MASK(6)))
+   if (count < 1 || count > 4 || (I->wait_mask & ~BITFIELD_MASK(6)) ||
+       (I->u.rt.gb & 0x95u) || !(I->u.rt.b4_flags & 0x02u))
       return false;
 
    unsigned D = 0, X = 0, S = 0;
@@ -2573,9 +2571,9 @@ pack_rt_r1(const struct agx_apple9_vir_instr *I, uint8_t out[16], unsigned *len_
       }
    }
 
-   /* Width sub-code & bit 94 (b11[6]) */
+   /* Width sub-code & bit 94 (wide_wr). */
    uint8_t sub = 0;
-   uint8_t b11hi = sp3_hdr64 ? 1u : 0u;
+   bool wide_wr = false;
    if (is_read) {
       static const uint8_t rd_sub[5] = {0, 0, 8, 12, 6};
       sub = rd_sub[count];
@@ -2585,42 +2583,48 @@ pack_rt_r1(const struct agx_apple9_vir_instr *I, uint8_t out[16], unsigned *len_
        * are preserved across the write! */
       if (count == 1)      { sub = 0; }
       else if (count == 2) { sub = 8; }
-      else if (count == 3) { sub = 8; b11hi |= 4u; }
-      else                 { sub = 2; b11hi |= 4u; }
+      else if (count == 3) { sub = 8; wide_wr = true; }
+      else                 { sub = 2; wide_wr = true; }
    }
 
-   const uint8_t off = I->u.rt.off;
-   const uint8_t b8 = (uint8_t)(((off >> 4) << 4) | (x_en ? 0x02u : 0x00u));
-   const uint8_t b9 = (uint8_t)(((off & 0x0fu) << 4) | ((I->u.rt.sp & 0x03u) << 2));
-   const uint8_t b5_lo = is_read
-      ? (uint8_t)((I->u.rt.b5_flags & 0x18u) | ((I->producer_scoreboard_slot - 1u) & 0x07u))
-      : (uint8_t)(I->u.rt.b5_flags & 0x1fu);
+   const unsigned gb_val = ((I->u.rt.gb >> 1) & 1u) |
+                           (((I->u.rt.gb >> 3) & 1u) << 1) |
+                           (((I->u.rt.gb >> 5) & 1u) << 2) |
+                           (((I->u.rt.gb >> 6) & 1u) << 3);
+   const unsigned b4_val = (I->u.rt.b4_flags & 1u) |
+                           (((I->u.rt.b4_flags >> 2) & 3u) << 1) |
+                           (((I->u.rt.b4_flags >> 5) & 7u) << 3);
 
-   memset(out, 0, 16);
-   out[0] = (flags & AGX_APPLE10_RT_FLAG_WAIT_SLOT7) ? 0x2fu : 0x27u;
-   out[2] = 0x01;
-   out[3] = (uint8_t)(I->u.rt.gb | (d_hi ? 0x01u : 0x00u));
-   out[4] = (uint8_t)((I->u.rt.b4_flags & 0xefu) | (s_is_unif ? 0x10u : 0x00u));
-   out[5] = b5_lo;
-   out[6] = is_read ? 0xa8u : 0xa9u;
-   out[7] = 0x02;
-   out[8] = b8;
-   out[9] = b9;
-   out[10] = (uint8_t)((sub & 0x0fu) | (b10_6 ? 0x40u : 0x00u));
-   out[11] = (uint8_t)(b11hi << 4);
-   out[12] = b12_02 ? 0x02u : 0x01u;
-   out[13] = b13_04 ? 0x04u : 0x84u;
    if (is_read) {
-      out[14] = (uint8_t)(I->u.rt.ext_le & 0xffu);
-      out[15] = (uint8_t)(I->u.rt.ext_le >> 8);
+      memcpy(out, agx_apple10_rt_read_init, AGX_APPLE10_RT_READ_LENGTH);
+      A10_PUT(out, rt_read, slot, (I->producer_scoreboard_slot - 1u) & 0x07u);
+      A10_PUT(out, rt_read, b5_flags, (I->u.rt.b5_flags >> 3) & 0x03u);
+      A10_PUT(out, rt_read, ext, I->u.rt.ext_le);
+      *len_out = AGX_APPLE10_RT_READ_LENGTH;
+   } else {
+      memcpy(out, agx_apple10_rt_write_init, AGX_APPLE10_RT_WRITE_LENGTH);
+      A10_PUT(out, rt_write, b5_flags, I->u.rt.b5_flags & 0x1fu);
+      A10_PUT(out, rt_write, wide_wr, wide_wr);
+      *len_out = AGX_APPLE10_RT_WRITE_LENGTH;
    }
-   put_field(out, D_bits, 7, D);
-   put_field(out, S_bits, 7, S);
-   put_field(out, X_bits, 6, X);
-   if (!put_alu_wait_mask(out, I->wait_mask, false))
-      return false;
-   *len_out = is_read ? 16u : 14u;
-   return true;
+
+   /* Common _RT_R1 fields share identical bit positions on rt_read and rt_write. */
+   A10_PUT(out, rt_read, dst, D);
+   A10_PUT(out, rt_read, src, S);
+   A10_PUT(out, rt_read, x, X);
+   A10_PUT(out, rt_read, d_hi, d_hi);
+   A10_PUT(out, rt_read, gb, gb_val);
+   A10_PUT(out, rt_read, s_unif, s_is_unif);
+   A10_PUT(out, rt_read, b4_flags, b4_val);
+   A10_PUT(out, rt_read, x_en, x_en);
+   A10_PUT(out, rt_read, sp, I->u.rt.sp & 0x03u);
+   A10_PUT(out, rt_read, off, I->u.rt.off);
+   A10_PUT(out, rt_read, sub, sub & 0x0fu);
+   A10_PUT(out, rt_read, b10_6, b10_6);
+   A10_PUT(out, rt_read, sp3_hdr64, sp3_hdr64);
+   A10_PUT(out, rt_read, b12_mode, b12_02 ? 2u : 1u);
+   A10_PUT(out, rt_read, b13_hi, !b13_04);
+   return put_alu_wait_mask(out, I->wait_mask, wait_slot7);
 }
 
 static bool
@@ -2632,14 +2636,10 @@ pack_rt_vote_ae(const struct agx_apple9_vir_instr *I, uint8_t out[14])
    const unsigned reg = a9_src_at(I, 0).value;
    if ((reg & 1u) || reg >= 32 || a9_src_at(I, 1).value != reg + 1)
       return false;
-   const uint8_t u_as_id = (uint8_t)(I->immediate & 0xffu);
-   const uint8_t b13 = (uint8_t)((I->immediate >> 8) & 0xffu);
-   const uint8_t b10 = (uint8_t)((reg & 0x0fu) | (((reg >> 4) & 1u) << 5));
-   const uint8_t bytes[14] = {
-      0x27, 0x04, 0x29, 0x01, 0xa2, 0xc1, 0xae, 0x02,
-      0x01, (uint8_t)(0x68u + u_as_id), b10, 0x00, 0x00, b13
-   };
-   memcpy(out, bytes, 14);
+   memcpy(out, agx_apple10_rt_vote_ae_init, AGX_APPLE10_RT_VOTE_AE_LENGTH);
+   A10_PUT(out, rt_vote_ae, as_id, (0x68u + (I->immediate & 0xffu)) & 0xffu);
+   A10_PUT(out, rt_vote_ae, reg, reg);
+   A10_PUT(out, rt_vote_ae, flags, (I->immediate >> 8) & 0xffu);
    return true;
 }
 
@@ -3237,19 +3237,15 @@ agx_apple10_pack(const struct agx_apple9_vir_instr *I,
       return true;
    }
    if (I->op == AGX_APPLE9_VIR_ZERO_HI16) {
-      /* ZERO_LO16 (immediate == 1, dst < 64): 03 00 00 00. */
+      /* ZERO_LO16 (immediate == 1, dst < 64): a9_mov4_half_zero. */
       if (I->immediate != 1u || I->wait_mask || I->nr_srcs != 1 ||
           !a9_dst_is_gpr(I->dst) || I->dst.value >= 64u ||
           !a9_src_is_gpr(a9_src_at(I, 0)) ||
           a9_src_at(I, 0).value != I->dst.value)
          goto fail;
-      const unsigned dst = I->dst.value;
-      uint8_t z[4] = {
-         (uint8_t)(((dst & 0xfu) << 4) | 0x03u),
-         0x00,
-         (uint8_t)((dst >> 4) << 6),
-         0x00,
-      };
+      uint8_t z[AGX_APPLE10_A9_MOV4_HALF_ZERO_LENGTH];
+      memcpy(z, agx_apple10_a9_mov4_half_zero_init, sizeof(z));
+      A10_PUT(z, a9_mov4_half_zero, dst, I->dst.value);
       emit(packed, z, sizeof(z));
       return true;
    }
