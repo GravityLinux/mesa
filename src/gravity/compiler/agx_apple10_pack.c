@@ -85,8 +85,18 @@ struct apple10_operand {
    bool literal;
    bool uniform;
    uint32_t value;
-   bool half, high, sext, release;
+   bool half, high, sext, release, cache;
 };
+
+static bool
+apple10_rcache_enabled(void)
+{
+   const char *env = getenv("AGX_APPLE10_RCACHE");
+   if (!env || !env[0])
+      return true;
+   return strcmp(env, "0") != 0 && strcmp(env, "off") != 0 &&
+          strcmp(env, "false") != 0;
+}
 
 static inline bool
 put_alu_wait_mask(uint8_t *bytes, uint8_t wait_mask, bool wait_slot7)
@@ -186,6 +196,7 @@ gather_operands_ex(const struct agx_apple9_vir_instr *I, unsigned arity,
          }
       }
       ops[s].release = src.kill && !dup;
+      ops[s].cache = src.cache && !ops[s].release;
    }
    return true;
 }
@@ -352,7 +363,7 @@ set_c(uint8_t *bytes, const struct apple10_operand *c)
 
 /* (A << ashift) + B, or B - (A << ashift). */
 static bool
-pack_add(uint8_t *bytes, bool subtract, unsigned dst,
+pack_add(uint8_t *bytes, bool subtract, unsigned dst, bool dst_cache,
          const struct apple10_operand *a, const struct apple10_operand *b,
          unsigned ashift, bool sat, bool sat_signed)
 {
@@ -373,6 +384,11 @@ pack_add(uint8_t *bytes, bool subtract, unsigned dst,
    if (!set_dst(bytes, dst) || !set_a(bytes, FAMILY_ADD, a) ||
        !set_b(bytes, FAMILY_ADD, subtract, b))
       return false;
+   if (!subtract && apple10_rcache_enabled()) {
+      A10_PUT(bytes, iadd, dst_cache, dst_cache);
+      A10_PUT(bytes, iadd, a_cache, !a_alt && !a->release && a->cache);
+      A10_PUT(bytes, iadd, b_cache, !b_alt && !b->release && b->cache);
+   }
    if (sat) {
       put_bit(bytes, 68, 1);
       if (sat_signed) {
@@ -602,6 +618,10 @@ pack_special(const struct agx_apple9_vir_instr *I, unsigned dst,
    put_bit(bytes, d.sat, I->saturate);
    if (d.op == 0xa0)
       put_field(bytes, agx_apple10_fround_round, 2, round);
+   if (d.op == 0xa1 && apple10_rcache_enabled()) {
+      A10_PUT(bytes, frcp, dst_cache, I->dst.cache);
+      A10_PUT(bytes, frcp, src_cache, !src->release && src->cache);
+   }
    return true;
 }
 
@@ -746,6 +766,10 @@ pack_int_to_float(const struct agx_apple9_vir_instr *I, unsigned dst,
    put_bit(bytes, 68, 0);
    put_bit(bytes, 70, is_signed);
    put_bit(bytes, 69, src->release);
+   if (apple10_rcache_enabled()) {
+      A10_PUT(bytes, i2f, dst_cache, I->dst.cache);
+      A10_PUT(bytes, i2f, src_cache, !src->release && src->cache);
+   }
    return true;
 }
 
@@ -1744,6 +1768,8 @@ pack_interpolation(const struct agx_apple9_vir_instr *I,
          return false;
       memcpy(bytes, agx_apple10_iter_init, AGX_APPLE10_ITER_LENGTH);
       put_field(bytes, dst_bits, 7, dst);
+      if (apple10_rcache_enabled())
+         A10_PUT(bytes, iter, dst_cache, I->dst.cache);
       put_field(bytes, iter_coef_bits, 7, I->immediate);
       put_bit(bytes, 73, !at);
       if (at) {
@@ -2396,6 +2422,8 @@ pack_float2_native(const struct agx_apple9_vir_instr *I, unsigned dst,
       put_bit(bytes, 76, I->saturate);
    }
    put_field(bytes, dst_bits, 7, dst);
+   if (apple10_rcache_enabled())
+      A10_PUT(bytes, fadd_native, dst_cache, I->dst.cache);
    return true;
 }
 
@@ -2476,6 +2504,8 @@ pack_ior_uniform(const struct agx_apple9_vir_instr *I,
       uint8_t bytes[AGX_APPLE10_A9_MOV4_UNIFORM_LENGTH];
       memcpy(bytes, agx_apple10_a9_mov4_uniform_init, sizeof(bytes));
       A10_PUT(bytes, a9_mov4_uniform, dst, I->dst.value);
+      if (apple10_rcache_enabled())
+         A10_PUT(bytes, a9_mov4_uniform, dst_cache, I->dst.cache);
       A10_PUT(bytes, a9_mov4_uniform, src, I->immediate);
       A10_PUT(bytes, a9_mov4_uniform, wait, wait_code);
       emit(packed, bytes, sizeof(bytes));
@@ -3177,14 +3207,20 @@ agx_apple10_pack(const struct agx_apple9_vir_instr *I,
          A10_PUT(bytes, a9_mov4, dst, uniform);
          A10_PUT(bytes, a9_mov4, dst_uniform, 1);
          A10_PUT(bytes, a9_mov4, src, src);
+         if (apple10_rcache_enabled())
+            A10_PUT(bytes, a9_mov4, src_cache, !release && a9_src_at(I, 0).cache);
          A10_PUT(bytes, a9_mov4, src_discard, release);
          A10_PUT(bytes, a9_mov4, wait, wait_code);
          emit(packed, bytes, AGX_APPLE10_A9_MOV4_LENGTH);
          return true;
       }
-      const struct apple10_operand a = {.value = src, .release = release};
+      const struct apple10_operand a = {
+         .value = src,
+         .release = release,
+         .cache = !release && a9_src_at(I, 0).cache,
+      };
       const struct apple10_operand zero = {.literal = true};
-      if (!pack_add(bytes, false, 0, &a, &zero, 0, false, false))
+      if (!pack_add(bytes, false, 0, false, &a, &zero, 0, false, false))
          goto fail;
       put_field(bytes, dst_bits, 7, uniform);
       put_bit(bytes, 36, 1);
@@ -3335,7 +3371,8 @@ agx_apple10_pack(const struct agx_apple9_vir_instr *I,
        * VIR computes srcs[0] +/- (srcs[1] << ashift). When !sub and
        * ashift == 0, keep canonical A = ops[0], B = ops[1]. */
       const bool swap = sub || I->immediate != 0;
-      if (!pack_add(bytes, sub, dst, swap ? &ops[1] : &ops[0],
+      if (!pack_add(bytes, sub, dst, I->dst.cache,
+                    swap ? &ops[1] : &ops[0],
                     swap ? &ops[0] : &ops[1], I->immediate, sat,
                     sat_signed))
          goto fail;

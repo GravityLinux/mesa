@@ -77,10 +77,11 @@ mk_a10(agx_apple9_vir_opcode op, a9_dst dst,
 }
 
 static a9_src
-gpr(uint32_t r, bool kill = false)
+gpr(uint32_t r, bool kill = false, bool cache = false)
 {
    a9_src s = a9_gpr(r);
    s.kill = kill ? 1u : 0u;
+   s.cache = cache ? 1u : 0u;
    return s;
 }
 
@@ -2462,4 +2463,74 @@ TEST(Apple10Packer, CompactMemoryVaryStoreWait5AndShortUniform)
    EXPECT_EQ(pack_a10(st32).size(), 28u);
 
    restore_env();
+}
+
+TEST(Apple10Packer, RegisterCacheHints)
+{
+   auto check_fields = [](const agx_apple9_vir_instr &I, const char *want_form,
+                          std::initializer_list<std::pair<const char *, uint32_t>> expected) {
+      agx_apple9_packed_instruction p = {};
+      ASSERT_TRUE(agx_apple9_pack_vir_instruction_arch(&I, AGX_ARCH_APPLE10,
+                                                       &p, nullptr));
+      agx_apple10_decoded d = {};
+      ASSERT_TRUE(agx_apple10_decode(p.bytes, p.length, p.length, &d));
+      EXPECT_STREQ(agx_apple10_forms[d.form].name, want_form);
+      for (const auto &kv : expected)
+         EXPECT_EQ(decoded_field(d, kv.first), kv.second) << want_form << "." << kv.first;
+   };
+
+   /* IADD: dst_cache (35), a_cache (84), b_cache (15), mutually exclusive with *_rel. */
+   agx_apple9_vir_instr add =
+      mk_a10(AGX_APPLE9_VIR_IADD, a9_dst_gpr(2, 1),
+             {gpr(1, false, true), gpr(3, false, true)});
+   add.dst.cache = 1u;
+   check_fields(add, "iadd", {{"dst_cache", 1}, {"a_cache", 1}, {"b_cache", 1},
+                              {"a_rel", 0}, {"b_rel", 0}});
+
+   /* Kill overrides cache on each source independently. */
+   add.srcs[0] = gpr(1, true, true);
+   check_fields(add, "iadd", {{"dst_cache", 1}, {"a_cache", 0}, {"b_cache", 1},
+                              {"a_rel", 1}, {"b_rel", 0}});
+
+   /* FRCP & I2F: dst_cache (35) + src_cache (15). */
+   agx_apple9_vir_instr rcp =
+      mk_a10(AGX_APPLE9_VIR_FRCP, a9_dst_gpr(4, 1), {gpr(2, false, true)});
+   rcp.dst.cache = 1u;
+   check_fields(rcp, "frcp", {{"dst_cache", 1}, {"src_cache", 1}, {"src_rel", 0}});
+
+   agx_apple9_vir_instr i2f =
+      mk_a10(AGX_APPLE9_VIR_I2F32, a9_dst_gpr(4, 1), {gpr(2, false, true)});
+   i2f.dst.cache = 1u;
+   check_fields(i2f, "i2f", {{"dst_cache", 1}, {"src_cache", 1}, {"src_rel", 0}});
+
+   /* ITER, FADD_NATIVE, FMUL_NATIVE: dst_cache (35). */
+   agx_apple9_vir_instr it =
+      mk_a10(AGX_APPLE9_VIR_ITER, a9_dst_gpr(1, 1), {}, 2);
+   it.dst.cache = 1u;
+   check_fields(it, "iter", {{"dst_cache", 1}});
+
+   a9_src g2_abs = gpr(2);
+   g2_abs.abs = true;
+   agx_apple9_vir_instr fadd =
+      mk_a10(AGX_APPLE9_VIR_FADD, a9_dst_gpr(1, 1), {g2_abs, gpr(3)});
+   fadd.dst.cache = 1u;
+   check_fields(fadd, "fadd_native", {{"dst_cache", 1}});
+
+   agx_apple9_vir_instr fmul =
+      mk_a10(AGX_APPLE9_VIR_FMUL, a9_dst_gpr(1, 1), {g2_abs, gpr(3)});
+   fmul.dst.cache = 1u;
+   check_fields(fmul, "fmul_native", {{"dst_cache", 1}});
+
+   /* AGX_APPLE10_RCACHE=0 suppresses all Apple10 cache hint bits for A/B testing. */
+   const char *saved = getenv("AGX_APPLE10_RCACHE");
+   std::string saved_str = saved ? saved : "";
+   setenv("AGX_APPLE10_RCACHE", "0", 1);
+   check_fields(add, "iadd", {{"dst_cache", 0}, {"a_cache", 0}, {"b_cache", 0}});
+   check_fields(rcp, "frcp", {{"dst_cache", 0}, {"src_cache", 0}});
+   check_fields(i2f, "i2f", {{"dst_cache", 0}, {"src_cache", 0}});
+   check_fields(it, "iter", {{"dst_cache", 0}});
+   if (saved)
+      setenv("AGX_APPLE10_RCACHE", saved_str.c_str(), 1);
+   else
+      unsetenv("AGX_APPLE10_RCACHE");
 }

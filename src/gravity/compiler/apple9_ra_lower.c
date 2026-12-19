@@ -21,6 +21,9 @@
 #include <stdlib.h>
 #include <string.h>
 
+static uint32_t apple9_rcache_dist_value = 6u;
+static once_flag apple9_rcache_dist_once = ONCE_FLAG_INIT;
+
 static bool
 a9_insert_phys_before(struct agx_apple9_vir_program *program,
                       struct agx_apple9_vir_instr *before,
@@ -1091,10 +1094,13 @@ apple9_ra_lower_to_physical_vir(struct agx_apple9_vir_program *program,
 
    apple9_ra_assign_rcache(program);
 
-   /* Mark dst.cache on MMA (b4[0]) and FP16 / linear-int ALU when D is
+   /* Mark dst.cache on MMA (b4[0]) and FP16 / linear-int ALU (plus Apple10
+    * native float/conv/iter ops with verified bit 35 dst_cache) when D is
     * consumed soon in the same block before being overwritten. Avoid caching
     * address-only outputs consumed by loads/stores so they do not evict hot
-    * ALU/MMA operands from Apple9's 8-entry per-thread register cache. */
+    * ALU/MMA operands from the per-thread register cache. */
+   const bool apple10 = program->arch == AGX_ARCH_APPLE10;
+   const bool apple10_dst_cache_en = apple10 && apple9_rcache_dist_value != 0;
    agx_apple9_foreach_block(program, blk) {
       agx_apple9_foreach_instr_in_block(blk, ins) {
          if (!a9_dst_is_gpr(ins->dst))
@@ -1102,6 +1108,7 @@ apple9_ra_lower_to_physical_vir(struct agx_apple9_vir_program *program,
          bool is_mma = ins->op == AGX_APPLE9_VIR_MMA;
          bool is_fp_half_alu = false;
          bool is_int_alu = false;
+         bool is_a10_cached = false;
          switch (ins->op) {
          case AGX_APPLE9_VIR_HFMA:
          case AGX_APPLE9_VIR_HADD:
@@ -1121,12 +1128,30 @@ apple9_ra_lower_to_physical_vir(struct agx_apple9_vir_program *program,
          case AGX_APPLE9_VIR_ISHR:
             is_int_alu = true;
             break;
+         case AGX_APPLE9_VIR_FADD:
+         case AGX_APPLE9_VIR_FSUB:
+         case AGX_APPLE9_VIR_FMUL:
+         case AGX_APPLE9_VIR_FRCP:
+         case AGX_APPLE9_VIR_HRCP:
+         case AGX_APPLE9_VIR_HRCP_F32:
+         case AGX_APPLE9_VIR_U2F32:
+         case AGX_APPLE9_VIR_I2F32:
+         case AGX_APPLE9_VIR_U2F16:
+         case AGX_APPLE9_VIR_I2F16:
+         case AGX_APPLE9_VIR_U16_2F16:
+         case AGX_APPLE9_VIR_I16_2F16:
+         case AGX_APPLE9_VIR_ITER:
+         case AGX_APPLE9_VIR_IOR_UNIFORM:
+            is_a10_cached = apple10_dst_cache_en;
+            break;
          default:
             break;
          }
-         if (!is_mma && !is_fp_half_alu && !is_int_alu)
+         if (!is_mma && !is_fp_half_alu && !is_int_alu && !is_a10_cached)
             continue;
          ins->dst.cache = 0u;
+         if (apple10 && !apple10_dst_cache_en)
+            continue;
          bool dst_is_half = ins->dst.half && ins->dst.comps == 1;
          unsigned dh0 = dst_is_half ? a9_hreg(ins->dst.value, ins->dst.hi)
                                     : ins->dst.value * 2u;
@@ -1186,6 +1211,7 @@ apple9_ra_lower_to_physical_vir(struct agx_apple9_vir_program *program,
                       next->op == AGX_APPLE9_VIR_SUBGROUP_ROTATE)
                      ins->dst.cache = 1u;
                } else if (agx_apple9_instr_is_pure_alu(next) ||
+                          next->op == AGX_APPLE9_VIR_FMUL_PROJECT ||
                           next->op == AGX_APPLE9_VIR_SUBGROUP_REDUCE ||
                           next->op == AGX_APPLE9_VIR_SUBGROUP_SHUFFLE ||
                           next->op == AGX_APPLE9_VIR_SUBGROUP_ROTATE ||
@@ -1219,9 +1245,6 @@ apple9_ra_lower_to_physical_vir(struct agx_apple9_vir_program *program,
    }
    return true;
 }
-
-static uint32_t apple9_rcache_dist_value = 6u;
-static once_flag apple9_rcache_dist_once = ONCE_FLAG_INIT;
 
 static void
 apple9_rcache_dist_init(void)
