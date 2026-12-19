@@ -32,7 +32,10 @@ static bool
 agx_apple9_dependency_mask_valid(enum agx_apple9_dependency_layout layout,
                                  uint8_t wait_mask)
 {
-   if (wait_mask & ~BITFIELD_MASK(6))
+   /* Only Apple10 layouts can name its seventh slot (hardware slot 6). */
+   const bool apple10 = layout == AGX_APPLE10_DEPENDENCY_INDEX ||
+                        layout == AGX_APPLE10_DEPENDENCY_MASK;
+   if (wait_mask & ~BITFIELD_MASK(apple10 ? 7 : 6))
       return false;
 
    switch (layout) {

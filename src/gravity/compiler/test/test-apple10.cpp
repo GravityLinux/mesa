@@ -2689,3 +2689,62 @@ TEST(Apple10Compiler, UniformCommuteModifiersAndIntPreambleConstants)
       ralloc_free(b.shader);
    }
 }
+
+/* Apple10 hardware slot 6 as the seventh scoreboard slot: memory producers
+ * encode it in their 3-bit slot field, memory consumers as wait code 7 and
+ * WAIT8 ALU consumers as mask bit 6 (instruction bit 22). Apple9 layouts and
+ * the 4-byte forms do not name it. */
+TEST(Apple10Packer, SeventhScoreboardSlot)
+{
+   agx_apple9_packed_instruction packed = {};
+   struct agx_apple10_decoded d = {};
+   auto decoded_value = [&](const char *name) {
+      int idx = agx_apple10_field_index(d.form, name);
+      EXPECT_GE(idx, 0) << name;
+      return idx >= 0 ? d.values[idx] : ~0u;
+   };
+
+   for (const char *mode : {"off", "all"}) {
+      scoped_env mem("AGX_APPLE10_COMPACT_MEM", mode);
+      agx_apple9_vir_instr ld =
+         mk_a10(AGX_APPLE9_VIR_DEVICE_LOAD, a9_dst_gpr(5, 1), {gpr(3, false)}, 1);
+      ld.u.mem.bits = 32;
+      ld.u.mem.components = 1;
+      ld.u.mem.index_shift = 2;
+      ld.u.mem.device_load_index_kind = AGX_APPLE9_DEVICE_LOAD_INDEX_RETAINED_GPR;
+      ld.producer_scoreboard_slot = AGX_APPLE10_SCOREBOARD_SLOT_7;
+      ld.wait_mask = 0x40;
+      ASSERT_TRUE(agx_apple9_pack_vir_instruction_arch(&ld, AGX_ARCH_APPLE10,
+                                                       &packed, nullptr))
+         << mode;
+      ASSERT_TRUE(agx_apple10_decode(packed.bytes, packed.length, packed.length, &d));
+      EXPECT_EQ(decoded_value("slot"), 6u) << mode;
+      EXPECT_EQ(decoded_value("wait"), 7u) << mode;
+
+      ld.wait_mask = 0x80;
+      EXPECT_FALSE(agx_apple9_pack_vir_instruction_arch(&ld, AGX_ARCH_APPLE10,
+                                                        &packed, nullptr));
+   }
+
+   agx_apple9_vir_instr add =
+      mk_a10(AGX_APPLE9_VIR_IADD, a9_dst_gpr(1, 1), {gpr(2), gpr(3)});
+   add.wait_mask = 0x41;
+   ASSERT_TRUE(agx_apple9_pack_vir_instruction_arch(&add, AGX_ARCH_APPLE10,
+                                                    &packed, nullptr));
+   EXPECT_EQ(get_bit(packed.bytes, 10), 1u);
+   EXPECT_EQ(get_bit(packed.bytes, 22), 1u);
+   EXPECT_EQ(get_bit(packed.bytes, 3), 1u);
+   add.wait_mask = 0x80;
+   EXPECT_FALSE(agx_apple9_pack_vir_instruction_arch(&add, AGX_ARCH_APPLE10,
+                                                     &packed, nullptr));
+   add.wait_mask = 0x40;
+   EXPECT_FALSE(agx_apple9_pack_vir_instruction_arch(&add, AGX_ARCH_APPLE9,
+                                                     &packed, nullptr));
+
+   /* Uniform moves (4-byte wait code, 8-byte WAIT6 form) cannot name it. */
+   agx_apple9_vir_instr uni = mk_a10(AGX_APPLE9_VIR_IOR_UNIFORM,
+                                     a9_dst_gpr(4, 1), {}, 7);
+   uni.wait_mask = 0x40;
+   EXPECT_FALSE(agx_apple9_pack_vir_instruction_arch(&uni, AGX_ARCH_APPLE10,
+                                                     &packed, nullptr));
+}

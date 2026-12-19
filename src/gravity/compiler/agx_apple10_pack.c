@@ -101,9 +101,11 @@ apple10_rcache_enabled(void)
 static inline bool
 put_alu_wait_mask(uint8_t *bytes, uint8_t wait_mask, bool wait_slot7)
 {
-   if (wait_mask & ~BITFIELD_MASK(6))
+   /* WAIT8 forms (those that also set the hw slot 7 bit) can name hw slot 6
+    * through the full 8-bit mask. */
+   if (wait_mask & ~BITFIELD_MASK(wait_slot7 ? 7 : 6))
       return false;
-   for (unsigned i = 0; i < 6; ++i) {
+   for (unsigned i = 0; i < 7; ++i) {
       if (wait_mask & BITFIELD_BIT(i))
          put_bit(bytes, alu_wait_bits[i], 1);
    }
@@ -1026,7 +1028,7 @@ pack_memory_unified(const struct agx_apple9_vir_instr *I, uint8_t *bytes,
    if (load) {
       if (!a9_dst_is_gpr(I->dst) || I->dst.comps != gprs ||
           I->producer_scoreboard_slot < AGX_APPLE9_SCOREBOARD_SLOT_1 ||
-          I->producer_scoreboard_slot > AGX_APPLE9_SCOREBOARD_SLOT_6)
+          I->producer_scoreboard_slot > AGX_APPLE10_SCOREBOARD_SLOT_7)
          return false;
       reg = I->dst.value;
    } else {
@@ -1100,7 +1102,7 @@ pack_memory_unified(const struct agx_apple9_vir_instr *I, uint8_t *bytes,
        index > AGX_APPLE10_MAX_GPR)
       return false;
 
-   if (util_bitcount(I->wait_mask) > 1 || (I->wait_mask & ~BITFIELD_MASK(6)))
+   if (util_bitcount(I->wait_mask) > 1 || (I->wait_mask & ~BITFIELD_MASK(7)))
       return false;
    const unsigned wait_code = I->wait_mask ? (unsigned)ffs(I->wait_mask) : 0u;
 
@@ -1245,7 +1247,7 @@ pack_atomic(const struct agx_apple9_vir_instr *I, uint8_t *bytes)
    }
    if (reg > AGX_APPLE10_MAX_GPR || data + components > AGX_APPLE10_GPR_COUNT ||
        index > AGX_APPLE10_MAX_GPR || base > 127 ||
-       util_bitcount(I->wait_mask) > 1 || (I->wait_mask & ~BITFIELD_MASK(6)))
+       util_bitcount(I->wait_mask) > 1 || (I->wait_mask & ~BITFIELD_MASK(7)))
       return false;
    const unsigned wait_code = I->wait_mask ? (unsigned)ffs(I->wait_mask) : 0u;
 
@@ -1431,7 +1433,7 @@ pack_tex_read(const struct agx_apple9_vir_instr *I,
    if (dst + util_bitcount(mask) > 64 || pub > 60 || (pub & 1u) ||
        a9_src_at(I, 1).value != pub + 1 || a9_src_at(I, 2).value != pub + 2 ||
        a9_src_at(I, 3).value != pub + 3 || 2u * index > 255u ||
-       slot < AGX_APPLE9_SCOREBOARD_SLOT_1 || slot > AGX_APPLE9_SCOREBOARD_SLOT_6)
+       slot < AGX_APPLE9_SCOREBOARD_SLOT_1 || slot > AGX_APPLE10_SCOREBOARD_SLOT_7)
       return false;
    uint8_t bytes[AGX_APPLE10_TEX14_LENGTH];
    memcpy(bytes, agx_apple10_tex14_init, sizeof(bytes));
@@ -1488,7 +1490,7 @@ pack_sample(const struct agx_apple9_vir_instr *I,
    const unsigned slot = I->producer_scoreboard_slot;
    if (dst + util_bitcount(mask) + I->u.tex.sparse > 64 || pub > 62 || (pub & 1u) ||
        texture > 255 || sampler > 255 ||
-       slot < AGX_APPLE9_SCOREBOARD_SLOT_1 || slot > AGX_APPLE9_SCOREBOARD_SLOT_6)
+       slot < AGX_APPLE9_SCOREBOARD_SLOT_1 || slot > AGX_APPLE10_SCOREBOARD_SLOT_7)
       return false;
 
    const bool offset = I->u.tex.has_offset && I->u.tex.offset;
@@ -2483,7 +2485,8 @@ ior_uniform_is_short(const struct agx_apple9_vir_instr *I)
 {
    return I->nr_srcs == 0 && a9_dst_is_gpr(I->dst) && I->dst.comps == 1 &&
           I->dst.value < 64u && I->immediate < AGX_APPLE9_UNIFORM_COUNT &&
-          util_bitcount(I->wait_mask) <= 1;
+          util_bitcount(I->wait_mask) <= 1 &&
+          !(I->wait_mask & ~BITFIELD_MASK(6));
 }
 
 /* Uniform -> GPR move (4B short a9_mov4_uniform for dst < 64 & u0..u255 with
@@ -3351,7 +3354,7 @@ agx_apple10_pack(const struct agx_apple9_vir_instr *I,
          goto fail;
    }
    const unsigned dst = I->dst.value;
-   if (I->wait_mask & ~BITFIELD_MASK(6))
+   if (I->wait_mask & ~BITFIELD_MASK(7))
       goto fail;
 
    switch (I->op) {
@@ -3385,6 +3388,8 @@ agx_apple10_pack(const struct agx_apple9_vir_instr *I,
       if (!gather_operands(I, 4, ops) ||
           !pack_select_native(I, dst, ops, bytes))
          goto fail;
+      if (I->wait_mask & ~BITFIELD_MASK(6))
+         goto fail;
       for (unsigned i = 0; i < 6; ++i) {
          if (I->wait_mask & BITFIELD_BIT(i))
             put_bit(bytes, slot_bits[i], 1);
@@ -3411,6 +3416,8 @@ agx_apple10_pack(const struct agx_apple9_vir_instr *I,
       static const uint8_t slot_bits[6] = {10, 11, 12, 13, 14, 63};
       if (I->immediate || !gather_operands(I, 1, ops) ||
           !pack_ballot_nonzero(dst, &ops[0], bytes))
+         goto fail;
+      if (I->wait_mask & ~BITFIELD_MASK(6))
          goto fail;
       for (unsigned i = 0; i < 6; ++i) {
          if (I->wait_mask & BITFIELD_BIT(i))

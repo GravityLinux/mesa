@@ -10,6 +10,7 @@
 #include "compiler/nir/nir.h"
 #include "util/hash_table.h"
 #include "util/macros.h"
+#include "util/u_debug.h"
 #include "util/u_worklist.h"
 
 static struct agx_apple9_vir_instr
@@ -56,8 +57,18 @@ struct apple9_pending {
 /* Pending instructions include fixed producers with no GPR result. Each is
  * stored once, under the slot selected by its machine descriptor. */
 struct apple9_completion {
-   struct apple9_pending pending[7];
+   struct apple9_pending pending[8];
 };
+
+/* Apple10 hardware slot 6 is reachable from WAIT8 ALU masks and memory wait
+ * codes but not from any standalone wait. It is used as an overflow slot for
+ * a load whose first consumer, later in the same block, waits for it in-line,
+ * so no drain, merge or legalized wait ever has to name it. */
+#define APPLE10_SLOT7 AGX_APPLE10_SCOREBOARD_SLOT_7
+#define APPLE10_SLOT7_BIT BITFIELD_BIT(APPLE10_SLOT7 - 1)
+#define APPLE9_ALL_SLOTS BITFIELD_MASK(APPLE10_SLOT7)
+
+DEBUG_GET_ONCE_BOOL_OPTION(apple10_slot7, "AGX_APPLE10_SCOREBOARD_SLOT7", false)
 
 /* MESH_CONTROL is hardwired to both slots {1, 2} (mask 0x03);
  * MESH_SUBMIT_{SCALAR,CHANNEL} are hardwired to slot 1 only (mask 0x01). */
@@ -81,7 +92,7 @@ static unsigned
 apple9_producer_slots(const struct agx_apple9_vir_instr *producer)
 {
    assert(producer->producer_scoreboard_slot >= 1 &&
-          producer->producer_scoreboard_slot <= 6);
+          producer->producer_scoreboard_slot <= APPLE10_SLOT7);
    unsigned fixed = apple9_fixed_slot_mask(producer);
    return fixed ? fixed : BITFIELD_BIT(producer->producer_scoreboard_slot - 1);
 }
@@ -94,7 +105,7 @@ static unsigned
 apple9_conflicting_slots(const struct apple9_completion *state, unsigned slots)
 {
    unsigned conflicts = 0;
-   for (unsigned slot = 1; slot <= 6; ++slot) {
+   for (unsigned slot = 1; slot <= APPLE10_SLOT7; ++slot) {
       const struct apple9_pending *p = &state->pending[slot];
       bool conflict = p->unknown && (slots & BITFIELD_BIT(slot - 1));
       for (unsigned i = 0; i < p->count; ++i)
@@ -111,7 +122,7 @@ apple9_conflicting_slots(const struct apple9_completion *state, unsigned slots)
 static void
 apple9_complete(struct apple9_completion *state, unsigned mask)
 {
-   u_foreach_bit(bit, mask & BITFIELD_MASK(6))
+   u_foreach_bit(bit, mask & APPLE9_ALL_SLOTS)
       state->pending[bit + 1] = (struct apple9_pending){0};
    if ((mask & 0x03u) == 0x02u) {
       struct apple9_pending *p = &state->pending[1];
@@ -200,7 +211,7 @@ apple9_mask_register_only(enum agx_arch arch,
    if (arch != AGX_ARCH_APPLE10 || before_barrier)
       return false;
    bool any = false, reg_only = true;
-   u_foreach_bit(bit, mask & BITFIELD_MASK(6)) {
+   u_foreach_bit(bit, mask & APPLE9_ALL_SLOTS) {
       if (apple9_pending_active(&state->pending[bit + 1])) {
          any = true;
          reg_only &= apple9_pending_register_loads(&state->pending[bit + 1]);
@@ -580,7 +591,7 @@ apple9_merge_pending(struct apple9_completion *to_state,
 {
    struct apple9_pending *to = to_state->pending;
    const struct apple9_pending *from = from_state->pending;
-   for (unsigned slot = 1; slot <= 6; ++slot) {
+   for (unsigned slot = 1; slot <= APPLE10_SLOT7; ++slot) {
       struct apple9_pending *t = &to[slot];
       const struct apple9_pending *f = &from[slot];
       t->unknown |= f->unknown;
@@ -768,6 +779,45 @@ apple9_join_slot(const struct apple9_completion *state,
    return best;
 }
 
+/* Whether a producer may take Apple10 slot 7 instead of joining a full slot
+ * or evicting one. Its first consumer must be in this block and wait for it
+ * in-line; both must encode the slot, checked by packing them. */
+static bool
+apple10_slot7_eligible(enum agx_arch arch,
+                       const struct apple9_completion *state,
+                       const struct agx_apple9_vir_instr *ins,
+                       const struct agx_apple9_vir_instr *need)
+{
+   if (!need || apple9_pending_active(&state->pending[APPLE10_SLOT7]))
+      return false;
+   switch (ins->op) {
+   case AGX_APPLE9_VIR_DEVICE_LOAD:
+   case AGX_APPLE9_VIR_SHARED_LOAD:
+   case AGX_APPLE9_VIR_PRIVATE_LOAD:
+   case AGX_APPLE9_VIR_TEXTURE_SAMPLE:
+      break;
+   default:
+      return false;
+   }
+   if (ins->spill_access || !a9_dst_is_gpr(ins->dst) ||
+       agx_apple9_instr_fixed_producer_slot(ins))
+      return false;
+   if (need->op == AGX_APPLE9_VIR_DEVICE_FENCE ||
+       agx_apple9_vir_is_identity_ior(need) ||
+       agx_apple9_encodable_wait_kind_arch(need, arch) == AGX_APPLE9_WAIT_NONE)
+      return false;
+
+   struct agx_apple9_packed_instruction packed;
+   struct agx_apple9_vir_instr probe = *ins;
+   probe.producer_scoreboard_slot = APPLE10_SLOT7;
+   if (!agx_apple9_pack_vir_instruction_arch(&probe, arch, &packed, NULL))
+      return false;
+   probe = *need;
+   probe.wait_mask = APPLE10_SLOT7_BIT;
+   probe.wait_register_only = 0;
+   return agx_apple9_pack_vir_instruction_arch(&probe, arch, &packed, NULL);
+}
+
 static bool
 apple10_instr_touches_gpr_range(const struct agx_apple9_vir_instr *ins,
                                 unsigned base, unsigned count)
@@ -847,9 +897,11 @@ agx_apple9_legalize_waits(struct agx_apple9_vir_program *program,
          ins->wait_register_only = 0;
          if (!mask)
             continue;
-         if (mask & ~BITFIELD_MASK(6)) {
+         const uint8_t slots =
+            program->arch == AGX_ARCH_APPLE10 ? APPLE9_ALL_SLOTS : BITFIELD_MASK(6);
+         if (mask & ~slots) {
             if (reason)
-               *reason = "Apple9 instruction wait_mask exceeds 6 scoreboard slots";
+               *reason = "Apple9 instruction wait_mask exceeds the scoreboard slots";
             return false;
          }
 
@@ -861,12 +913,21 @@ agx_apple9_legalize_waits(struct agx_apple9_vir_program *program,
          if (fits)
             continue;
 
+         /* No standalone wait names Apple10 slot 7: keep it in-line. */
+         const uint8_t keep = mask & APPLE10_SLOT7_BIT;
+         if (keep && kind != AGX_APPLE9_WAIT_INDEX) {
+            if (reason)
+               *reason = "Apple10 slot 7 wait must stay on its consumer";
+            return false;
+         }
+
          struct agx_apple9_vir_instr *prev = agx_apple9_instr_prev(ins);
          if (prev && prev->op == AGX_APPLE9_VIR_WAIT) {
-            prev->immediate |= mask;
+            prev->immediate |= mask & ~keep;
             prev->wait_register_only &= reg_only ? 1u : 0u;
          } else {
-            struct agx_apple9_vir_instr wait = apple9_make_wait(mask, reg_only);
+            struct agx_apple9_vir_instr wait =
+               apple9_make_wait(mask & ~keep, reg_only);
             if (!agx_apple9_vir_insert_before(program, ins, &wait)) {
                program->error = AGX_COMPILE_OOM;
                if (reason)
@@ -874,7 +935,7 @@ agx_apple9_legalize_waits(struct agx_apple9_vir_program *program,
                return false;
             }
          }
-         ins->wait_mask = 0;
+         ins->wait_mask = keep;
       }
    }
    return true;
@@ -1145,6 +1206,8 @@ agx_apple9_schedule_physical(struct agx_apple9_vir_program *program,
       }
    }
 
+   const bool slot7 =
+      program->arch == AGX_ARCH_APPLE10 && debug_get_option_apple10_slot7();
    unsigned emitted_count = 0;
    bool has_img_store = false;
    struct agx_apple9_vir_instr *last_emitted = NULL;
@@ -1205,7 +1268,7 @@ agx_apple9_schedule_physical(struct agx_apple9_vir_program *program,
          const unsigned exempt =
             barrier ? apple9_completion_exempt(program->arch, ins) : 0;
          uint8_t needed_mask = 0;
-         for (unsigned slot = 1; slot <= 6; ++slot) {
+         for (unsigned slot = 1; slot <= APPLE10_SLOT7; ++slot) {
             if (apple9_pending_needs_wait(ins, &pending[slot], barrier, exempt,
                                           &arms, arms.of[i]))
                needed_mask |= (uint8_t)BITFIELD_BIT(slot - 1);
@@ -1214,7 +1277,8 @@ agx_apple9_schedule_physical(struct agx_apple9_vir_program *program,
          /* Lower coalesced no-op self-copies (e.g. IOR rX, rX, rX) to a
           * 2-byte WAIT (or nothing if already complete) instead of emitting a
           * 4-byte ALU self-copy. */
-         if (agx_apple9_vir_is_identity_ior(ins) && a9_dst_is_gpr(ins->dst) &&
+         if (!(needed_mask & APPLE10_SLOT7_BIT) &&
+             agx_apple9_vir_is_identity_ior(ins) && a9_dst_is_gpr(ins->dst) &&
              ins->srcs[0].kind == A9_LOC_GPR &&
              ins->dst.value == ins->srcs[0].value &&
              !a9_instr_has_inline_srcs(ins) &&
@@ -1321,6 +1385,16 @@ agx_apple9_schedule_physical(struct agx_apple9_vir_program *program,
                      break;
                   }
                }
+               if (!slot && slot7 &&
+                   apple10_slot7_eligible(program->arch, &state, ins,
+                                          need ?: apple9_first_need(
+                                                     program->arch, ins, ins,
+                                                     drain, &arms, arms.of[i]))) {
+                  slot = APPLE10_SLOT7;
+                  if (!need)
+                     need = apple9_first_need(program->arch, ins, ins, drain,
+                                              &arms, arms.of[i]);
+               }
                if (!slot && share) {
                   slot = apple9_join_slot(&state, need, true, &arms,
                                           arms.of[i], for_pub);
@@ -1387,12 +1461,18 @@ agx_apple9_schedule_physical(struct agx_apple9_vir_program *program,
          last_emitted = ins;
 
          if (apple9_is_acquire_fence(ins)) {
-            for (unsigned slot = 1; slot <= 6; ++slot) {
+            for (unsigned slot = 1; slot <= APPLE10_SLOT7; ++slot) {
                if (pending[slot].count)
                   pending[slot].fenced_mask |=
                      (uint8_t)BITFIELD_MASK(pending[slot].count);
             }
          }
+      }
+
+      if (apple9_pending_active(&pending[APPLE10_SLOT7])) {
+         if (reason)
+            *reason = "Apple10 slot 7 producer outlived its block";
+         goto cleanup;
       }
 
       if (drain) {

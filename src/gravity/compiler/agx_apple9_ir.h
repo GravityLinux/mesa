@@ -819,6 +819,9 @@ enum agx_apple9_scoreboard_slot {
    AGX_APPLE9_SCOREBOARD_SLOT_4 = 4,
    AGX_APPLE9_SCOREBOARD_SLOT_5 = 5,
    AGX_APPLE9_SCOREBOARD_SLOT_6 = 6,
+   /* Apple10 hardware slot 6. No standalone wait names it, so only producers
+    * whose first consumer waits for it in-line may use it. */
+   AGX_APPLE10_SCOREBOARD_SLOT_7 = 7,
    AGX_APPLE9_SCOREBOARD_SLOT_AUTO = 0xff,
 };
 
