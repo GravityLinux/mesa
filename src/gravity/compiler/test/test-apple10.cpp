@@ -2367,3 +2367,99 @@ TEST(Apple10Packer, UniformSourcesAndImadHalfC)
    check_reject(mk_a10(AGX_APPLE9_VIR_IADD, a9_dst_gpr(0, 1), {a9_uni(128), gpr(2)}));
    check_reject(mk_a10(AGX_APPLE9_VIR_FMUL, a9_dst_gpr(0, 1), {a9_uni(6), g2_abs}));
 }
+
+TEST(Apple10Packer, CompactMemoryVaryStoreWait5AndShortUniform)
+{
+   /* VARY_STORE wait slot 5 must encode in bit 63 (WAIT8), not bit 15. */
+   agx_apple9_vir_instr vs =
+      mk_a10(AGX_APPLE9_VIR_VARY_STORE, a9_dst_none(), {a9_pub(5)}, 7);
+   vs.wait_mask = BITFIELD_BIT(5);
+   agx_apple9_packed_instruction packed = {};
+   ASSERT_TRUE(agx_apple9_pack_vir_instruction_arch(&vs, AGX_ARCH_APPLE10,
+                                                    &packed, nullptr));
+   ASSERT_EQ(packed.length, 8u);
+   EXPECT_EQ(get_bit(packed.bytes, 15), 0u);
+   EXPECT_EQ(get_bit(packed.bytes, 63), 1u);
+   agx_apple10_decoded d = {};
+   ASSERT_TRUE(agx_apple10_decode(packed.bytes, packed.length, packed.length, &d));
+   EXPECT_STREQ(agx_apple10_forms[d.form].name, "vary_store");
+   EXPECT_EQ(decoded_field(d, "wait"), BITFIELD_BIT(5));
+   EXPECT_EQ(decoded_field(d, "slot"), 7u);
+   EXPECT_EQ(decoded_field(d, "pub"), 5u);
+
+   /* IOR_UNIFORM uses 4B a9_mov4_uniform for u64..u127 into r0..r63, and
+    * 8B mov_uniform for dst >= 64 or multi-slot wait masks. */
+   agx_apple9_vir_instr uhi =
+      mk_a10(AGX_APPLE9_VIR_IOR_UNIFORM, a9_dst_gpr(10, 1), {}, 96);
+   uhi.wait_mask = BITFIELD_BIT(2);
+   ASSERT_TRUE(agx_apple9_pack_vir_instruction_arch(&uhi, AGX_ARCH_APPLE10,
+                                                    &packed, nullptr));
+   ASSERT_EQ(packed.length, 4u);
+   ASSERT_TRUE(agx_apple10_decode(packed.bytes, packed.length, packed.length, &d));
+   EXPECT_STREQ(agx_apple10_forms[d.form].name, "a9_mov4_uniform");
+   EXPECT_EQ(decoded_field(d, "dst"), 10u);
+   EXPECT_EQ(decoded_field(d, "src"), 96u);
+   EXPECT_EQ(decoded_field(d, "wait"), 3u);
+
+   uhi.dst = a9_dst_gpr(70, 1);
+   ASSERT_TRUE(agx_apple9_pack_vir_instruction_arch(&uhi, AGX_ARCH_APPLE10,
+                                                    &packed, nullptr));
+   ASSERT_EQ(packed.length, 8u);
+   ASSERT_TRUE(agx_apple10_decode(packed.bytes, packed.length, packed.length, &d));
+   EXPECT_STREQ(agx_apple10_forms[d.form].name, "mov_uniform");
+
+   /* Compact 8B / 10B zero-offset memory forms gated by AGX_APPLE10_COMPACT_MEM. */
+   const char *saved = getenv("AGX_APPLE10_COMPACT_MEM");
+   std::string saved_str = saved ? saved : "";
+   auto restore_env = [&]() {
+      if (saved)
+         setenv("AGX_APPLE10_COMPACT_MEM", saved_str.c_str(), 1);
+      else
+         unsetenv("AGX_APPLE10_COMPACT_MEM");
+   };
+
+   /* 32-bit zero-offset device store -> 8B mem_store8 matching Metal alu1/add_rr. */
+   agx_apple9_vir_instr st32 =
+      mk_a10(AGX_APPLE9_VIR_DEVICE_STORE, a9_dst_none(),
+             {gpr(0, true), gpr(1, true)}, 0);
+   st32.u.mem.bits = 32;
+   st32.u.mem.components = 1;
+   st32.u.mem.index_shift = 2;
+
+   /* 16-bit zero-offset device store (scale=4 needs bit 71) -> 10B mem_store10
+    * matching Metal alu1/add16. */
+   agx_apple9_vir_instr st16 =
+      mk_a10(AGX_APPLE9_VIR_DEVICE_STORE, a9_dst_none(),
+             {gpr(1, true), gpr(0, true)}, 0);
+   st16.u.mem.bits = 16;
+   st16.u.mem.components = 1;
+   st16.u.mem.index_shift = 1;
+
+   /* 32-bit zero-offset device load -> 8B mem_load8 (with mode=all). */
+   agx_apple9_vir_instr ld32 =
+      mk_a10(AGX_APPLE9_VIR_DEVICE_LOAD, a9_dst_gpr(0, 1), {gpr(1, false)}, 2);
+   ld32.u.mem.bits = 32;
+   ld32.u.mem.components = 1;
+   ld32.u.mem.index_shift = 2;
+   ld32.u.mem.device_load_index_kind = AGX_APPLE9_DEVICE_LOAD_INDEX_RETAINED_GPR;
+   ld32.producer_scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_2;
+
+   setenv("AGX_APPLE10_COMPACT_MEM", "store", 1);
+   EXPECT_EQ(pack_a10(st32), "0f00030201061040");
+   EXPECT_EQ(pack_a10(st16), "17000300010610808000");
+   EXPECT_EQ(pack_a10(ld32).size(), 28u); /* 14B load under mode=store */
+
+   setenv("AGX_APPLE10_COMPACT_MEM", "all", 1);
+   EXPECT_EQ(pack_a10(ld32).size(), 16u); /* 8B mem_load8 under mode=all */
+   ASSERT_TRUE(agx_apple9_pack_vir_instruction_arch(&ld32, AGX_ARCH_APPLE10,
+                                                    &packed, nullptr));
+   ASSERT_TRUE(agx_apple10_decode(packed.bytes, packed.length, packed.length, &d));
+   EXPECT_STREQ(agx_apple10_forms[d.form].name, "mem_load8");
+   EXPECT_EQ(decoded_field(d, "slot"), 1u);
+
+   /* Nonzero offset always uses 14B form. */
+   st32.u.mem.offset = 4;
+   EXPECT_EQ(pack_a10(st32).size(), 28u);
+
+   restore_env();
+}

@@ -910,11 +910,28 @@ pack_control(const struct agx_apple9_vir_instr *I, uint8_t *bytes,
    }
 }
 
-/* Unified Apple10 memory load/store (14 bytes = 4B HEAD + 10B PART) for
- * device, threadgroup (shared, PART bit 1), and thread (private, PART bit 17)
- * across 8/16/32-bit x 1/2/3/4 components. */
+/* Unified Apple10 memory load/store (8/10/14 bytes = 4B HEAD + 4/6/10B PART)
+ * for device, threadgroup (shared, PART bit 1), and thread (private, PART
+ * bit 17) across 8/16/32-bit x 1/2/3/4 components.
+ *
+ * Compact 8B (bit 63 = 0) and 10B (bit 63 = 1, bit 64 = 0) zero-offset forms
+ * are gated by AGX_APPLE10_COMPACT_MEM=store|all|1 pending live silicon
+ * verification of scoreboard signaling without the 14B load trailer bits. */
+static unsigned
+apple10_compact_mem_mode(void)
+{
+   const char *env = getenv("AGX_APPLE10_COMPACT_MEM");
+   if (!env || !env[0] || !strcmp(env, "0") || !strcmp(env, "off") ||
+       !strcmp(env, "false"))
+      return 0;
+   if (!strcmp(env, "store") || !strcmp(env, "stores"))
+      return 1;
+   return 2;
+}
+
 static bool
-pack_memory_unified(const struct agx_apple9_vir_instr *I, uint8_t *bytes)
+pack_memory_unified(const struct agx_apple9_vir_instr *I, uint8_t *bytes,
+                    unsigned *length_out)
 {
    static const uint8_t comp_code[5] = {0, 0, 5, 6, 7};
    static const uint8_t scale_code[5] = {1, 4, 2, 3, 0};
@@ -1062,34 +1079,69 @@ pack_memory_unified(const struct agx_apple9_vir_instr *I, uint8_t *bytes)
       return false;
    const unsigned wait_code = I->wait_mask ? (unsigned)ffs(I->wait_mask) : 0u;
 
-   memcpy(bytes, load ? agx_apple10_mem_load_init : agx_apple10_mem_store_init,
-          AGX_APPLE10_MEM_LOAD_LENGTH);
-   A10_PUT(bytes, mem_load, reg, reg & 63u);
-   A10_PUT(bytes, mem_load, w32, bits == 32);
-   A10_PUT(bytes, mem_load, base, base);
-   A10_PUT(bytes, mem_load, index, index);
-   A10_PUT(bytes, mem_load, coherent, is_device && I->memory_coherent);
-   A10_PUT(bytes, mem_load, shared, is_shared);
-   A10_PUT(bytes, mem_load, private, is_private);
-   A10_PUT(bytes, mem_load, gpr_base, gpr_base);
-   A10_PUT(bytes, mem_load, reg_hi, reg >> 6);
-   A10_PUT(bytes, mem_load, has_index, has_index);
-   A10_PUT(bytes, mem_load, index_rel, has_index ? release_index : true);
+   const unsigned compact_mode = apple10_compact_mem_mode();
+   const bool allow_compact =
+      offset == 0 && (load ? (compact_mode >= 2) : (compact_mode >= 1));
+   const bool use_8b = allow_compact && bits != 8 && scale_code[shift] < 4u;
+   const bool use_10b = allow_compact && !use_8b;
+   const unsigned length =
+      use_8b ? AGX_APPLE10_MEM_LOAD8_LENGTH
+             : use_10b ? AGX_APPLE10_MEM_LOAD10_LENGTH
+                       : AGX_APPLE10_MEM_LOAD_LENGTH;
+
+   if (use_8b) {
+      memcpy(bytes, load ? agx_apple10_mem_load8_init : agx_apple10_mem_store8_init,
+             AGX_APPLE10_MEM_LOAD8_LENGTH);
+   } else if (use_10b) {
+      memcpy(bytes, load ? agx_apple10_mem_load10_init : agx_apple10_mem_store10_init,
+             AGX_APPLE10_MEM_LOAD10_LENGTH);
+   } else {
+      memcpy(bytes, load ? agx_apple10_mem_load_init : agx_apple10_mem_store_init,
+             AGX_APPLE10_MEM_LOAD_LENGTH);
+   }
+
+   /* Common 8-byte header + low PART fields share identical bit positions
+    * across mem_{load,store}{8,10,14}. */
+   A10_PUT(bytes, mem_load8, reg, reg & 63u);
+   A10_PUT(bytes, mem_load8, w32, bits == 32);
+   A10_PUT(bytes, mem_load8, base, base);
+   A10_PUT(bytes, mem_load8, index, index);
+   A10_PUT(bytes, mem_load8, coherent, is_device && I->memory_coherent);
+   A10_PUT(bytes, mem_load8, shared, is_shared);
+   A10_PUT(bytes, mem_load8, private, is_private);
+   A10_PUT(bytes, mem_load8, gpr_base, gpr_base);
+   A10_PUT(bytes, mem_load8, reg_hi, reg >> 6);
+   A10_PUT(bytes, mem_load8, has_index, has_index);
+   A10_PUT(bytes, mem_load8, index_rel, has_index ? release_index : true);
    if (load) {
-      A10_PUT(bytes, mem_load, slot, I->producer_scoreboard_slot - 1u);
+      A10_PUT(bytes, mem_load8, slot, I->producer_scoreboard_slot - 1u);
    } else {
       bool data_aliased = has_index && index == reg;
       if (indirect && (base == reg || base + 1 == reg))
          data_aliased = true;
-      A10_PUT(bytes, mem_store, data_rel,
+      A10_PUT(bytes, mem_store8, data_rel,
               gprs == 1 && components == 1 && a9_src_at(I, 0).kill &&
                  !data_aliased);
    }
-   A10_PUT(bytes, mem_load, byte, bits == 8);
-   A10_PUT(bytes, mem_load, comps, comp_code[components]);
-   A10_PUT(bytes, mem_load, scale, scale_code[shift]);
-   A10_PUT(bytes, mem_load, offset, (uint32_t)offset & 0xffffu);
-   A10_PUT(bytes, mem_load, wait, wait_code);
+   if (use_8b) {
+      A10_PUT(bytes, mem_load8, comps, comp_code[components]);
+      A10_PUT(bytes, mem_load8, scale, scale_code[shift]);
+      A10_PUT(bytes, mem_load8, offset, 0);
+      A10_PUT(bytes, mem_load8, wait, wait_code);
+   } else if (use_10b) {
+      A10_PUT(bytes, mem_load10, byte, bits == 8);
+      A10_PUT(bytes, mem_load10, comps, comp_code[components]);
+      A10_PUT(bytes, mem_load10, scale, scale_code[shift]);
+      A10_PUT(bytes, mem_load10, offset, 0);
+      A10_PUT(bytes, mem_load10, wait, wait_code);
+   } else {
+      A10_PUT(bytes, mem_load, byte, bits == 8);
+      A10_PUT(bytes, mem_load, comps, comp_code[components]);
+      A10_PUT(bytes, mem_load, scale, scale_code[shift]);
+      A10_PUT(bytes, mem_load, offset, (uint32_t)offset & 0xffffu);
+      A10_PUT(bytes, mem_load, wait, wait_code);
+   }
+   *length_out = length;
    return true;
 }
 
@@ -1939,7 +1991,7 @@ pack_vary_store(const struct agx_apple9_vir_instr *I,
    memcpy(bytes, agx_apple10_vary_store_init, sizeof(bytes));
    A10_PUT(bytes, vary_store, slot, slot);
    A10_PUT(bytes, vary_store, pub, pub);
-   if (!put_wait_mask_10_15(bytes, I->wait_mask))
+   if (!put_alu_wait_mask(bytes, I->wait_mask, false))
       return false;
    emit(packed, bytes, sizeof(bytes));
    return true;
@@ -2401,13 +2453,13 @@ static bool
 ior_uniform_is_short(const struct agx_apple9_vir_instr *I)
 {
    return I->nr_srcs == 0 && a9_dst_is_gpr(I->dst) && I->dst.comps == 1 &&
-          I->dst.value < 64u && I->immediate < 64u &&
+          I->dst.value < 64u && I->immediate < AGX_APPLE9_UNIFORM_COUNT &&
           util_bitcount(I->wait_mask) <= 1;
 }
 
-/* Uniform -> GPR move (4B short form for dst < 64 & u < 64, or Apple10 native
- * 8B form supporting all GPRs r0..r127, all uniforms u0..u255, and full ALU
- * wait masks). */
+/* Uniform -> GPR move (4B short a9_mov4_uniform for dst < 64 & u0..u255 with
+ * single wait slot, or Apple10 native 8B mov_uniform supporting r0..r127 and
+ * full ALU wait masks). */
 static bool
 pack_ior_uniform(const struct agx_apple9_vir_instr *I,
                  struct agx_apple9_packed_instruction *packed)
@@ -2420,15 +2472,12 @@ pack_ior_uniform(const struct agx_apple9_vir_instr *I,
       return false;
 
    if (ior_uniform_is_short(I)) {
-      const unsigned dst = I->dst.value;
-      const unsigned uni = I->immediate;
       const unsigned wait_code = I->wait_mask ? (unsigned)ffs(I->wait_mask) : 0u;
-      uint8_t bytes[4] = {
-         (uint8_t)(((dst & 0xfu) << 4) | 0x0bu),
-         (uint8_t)((uni & 0x3fu) << 1),
-         (uint8_t)(0x01u | (((dst >> 4) & 3u) << 6)),
-         (uint8_t)(0x08u | (wait_code << 5)),
-      };
+      uint8_t bytes[AGX_APPLE10_A9_MOV4_UNIFORM_LENGTH];
+      memcpy(bytes, agx_apple10_a9_mov4_uniform_init, sizeof(bytes));
+      A10_PUT(bytes, a9_mov4_uniform, dst, I->dst.value);
+      A10_PUT(bytes, a9_mov4_uniform, src, I->immediate);
+      A10_PUT(bytes, a9_mov4_uniform, wait, wait_code);
       emit(packed, bytes, sizeof(bytes));
       return true;
    }
@@ -3039,9 +3088,10 @@ agx_apple10_pack(const struct agx_apple9_vir_instr *I,
        I->op == AGX_APPLE9_VIR_SHARED_STORE ||
        I->op == AGX_APPLE9_VIR_PRIVATE_LOAD ||
        I->op == AGX_APPLE9_VIR_PRIVATE_STORE) {
-      if (!pack_memory_unified(I, bytes))
+      unsigned len = 0;
+      if (!pack_memory_unified(I, bytes, &len))
          goto fail;
-      emit(packed, bytes, 14);
+      emit(packed, bytes, len);
       return true;
    }
    if (I->op == AGX_APPLE9_VIR_SPILL_STORE ||

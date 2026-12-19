@@ -151,6 +151,11 @@ IADD = form("iadd", 12, "2f 00 04 1a 21 00 a3 02 08 80 01 00",
             F("sx_b", 86), F("sx_a", 87), ASHIFT, F("sat", 68),
             F("dst_uniform", 36),
             family="alu", doc="d = (a << ashift) + b")
+form("iadd_export", 12, "2f 00 04 0a 21 00 a3 02 08 80 01 00",
+     *_ADD_COMMON, F("dst_w32", 25), F("dst_cache", 35), F("a_cache", 84), F("b_cache", 15),
+     F("b_lit", 34), F("b_rel", 69), F("sx_b", 86), F("sx_a", 87), ASHIFT, F("sat", 68),
+     F("slot", 40, 41, 42, doc="producer slot for publication export"),
+     family="alu", doc="pub = (a << ashift) + b (bit 28 = 0 selects publication export)")
 ISUB = form("isub", 12, "2f 00 04 1a 21 00 a2 02 08 80 01 00",
             *_ADD_COMMON, F("b_lit", 21, doc="with b_rel: 0,x=GPR 1,0=uniform 1,1=imm8"),
             F("b_rel", 34),
@@ -248,6 +253,12 @@ form("i2f", 10, ones(10, 0, 1, 2, 5, 33, 37, 47, 48, 49, 50, 51, 53, 55, 57),
      F("dst_cache", 35), F("src_cache", 15),
      F("src_w32", 67), F("signed", 70), F("src_rel", 69), F("ctl24", 24), F("ctl68", 68),
      family="alu", doc="integer to float")
+form("i2f_export", 10, "27 00 00 0a 22 00 af 02 00 00",
+     DST, WAIT8, F("src", 8, 9, 28, 29, 31, 30, 64, 65), F("dst_f32", 25),
+     F("dst_cache", 35), F("src_cache", 15),
+     F("src_w32", 67), F("signed", 70), F("src_rel", 69),
+     F("slot", 44, 45, 46, doc="producer slot for publication export"),
+     family="alu", doc="integer to float publication export (bit 47=0, bit 27=1)")
 form("f2i", 10, ones(10, 0, 1, 2, 5, 27, 28, 33, 37, 49, 50, 51, 53, 55, 57, 72),
      DST, WAIT8, F("src", 8, 9, 29, 30, 31, 47, 64, 65), F("dst_w32", 25), F("dst_w8", 35),
      F("src_w16", 67), F("src_w32", 68), F("kind", 70, 71, 73), F("neg", 43), F("src_rel", 69),
@@ -284,14 +295,36 @@ form("select_f_s0lit", 14, ones(14, 1, 5, 16, 17, 18, 25, 27, 32, 33, 37, 53, 55
      F("cond", 22, 90, 94), F("ca_abs", 109), F("cb_abs", 108), F("cb_neg", 43),
      family="alu")
 
-# Unified memory: 4-byte head + 10-byte part.
+# Unified memory: 4-byte head + 4/6/10-byte part (bit 63 = ext, bit 64 = wide).
 _MEM_HEAD = (F("reg", 4, 5, 6, 7, 22, 23), F("w32", 3), F("base", 9, 10, 11, 12, 13, 14, 15),
              F("index", 25, 26, 27, 28, 29, 30, 31))
+_MEM_PART8 = (F("coherent", 51), F("shared", 33), F("private", 49), F("gpr_base", 39),
+              F("reg_hi", 44), F("has_index", 41), F("index_rel", 42),
+              F("comps", 37, 38, 43), F("scale", 61, 62),
+              F("offset", 53, 54, 55, 56, 57, 58, 59, 60),
+              F("wait", 45, 46, 47, doc="1-based single wait slot code"))
+_MEM_PART10 = (F("coherent", 51), F("shared", 33), F("private", 49), F("gpr_base", 39),
+               F("reg_hi", 44), F("has_index", 41), F("index_rel", 42), F("byte", 74),
+               F("comps", 37, 38, 43, 65), F("scale", 61, 62, 71),
+               F("offset", 53, 54, 55, 56, 57, 58, 59, 60),
+               F("wait", 45, 46, 47, 77, 78, 79, doc="1-based single wait slot code"))
 _MEM_PART = (F("coherent", 51), F("shared", 33), F("private", 49), F("gpr_base", 39),
              F("reg_hi", 44), F("has_index", 41), F("index_rel", 42), F("byte", 74),
              F("comps", 37, 38, 43, 65), F("scale", 61, 62, 71),
              F("offset", 53, 54, 55, 56, 57, 58, 59, 60, 104, 105, 106, 107, 108, 109, 110, 111),
              F("wait", 45, 46, 47, 77, 78, 79, 94, 95, doc="1-based single wait slot code"))
+form("mem_load8", 8, "07 00 03 00 18 02 10 40",
+     *_MEM_HEAD, *_MEM_PART8, F("slot", 35, 36, 52),
+     family="memory", doc="compact 8B device/threadgroup/thread load (bit 63 = 0)")
+form("mem_store8", 8, "07 00 03 00 01 00 10 00",
+     *_MEM_HEAD, *_MEM_PART8, F("data_rel", 52),
+     family="memory", doc="compact 8B device/threadgroup/thread store (bit 63 = 0)")
+form("mem_load10", 10, "07 00 03 00 18 02 10 80 00 00",
+     *_MEM_HEAD, *_MEM_PART10, F("slot", 35, 36, 52),
+     family="memory", doc="compact 10B load for 8/16-bit stride (bit 63 = 1, bit 64 = 0)")
+form("mem_store10", 10, "07 00 03 00 01 00 10 80 00 00",
+     *_MEM_HEAD, *_MEM_PART10, F("data_rel", 52),
+     family="memory", doc="compact 10B store for 8/16-bit stride (bit 63 = 1, bit 64 = 0)")
 form("mem_load", 14, "07 00 03 00 18 02 10 c0 41 00 80 00 00 00",
      *_MEM_HEAD, *_MEM_PART, F("slot", 35, 36, 52),
      family="memory", doc="device/threadgroup/thread load")
@@ -375,16 +408,23 @@ form("image_store", 18, "25 04 11 04 24 20 a0 02 00 80 00 8c 00 20 08 00 01 00",
 form("iter", 10, "27 00 04 0a 22 20 aa 02 10 02",
      DST, F("dst_cache", 35), F("coef", 8, 9, 28, 29, 31, 30, 64),
      F("pos", 65, 66, 67, 68, 69, 70, 71), F("center", 73), F("pos_rel", 74),
+     F("hint75", 75, doc="hardware-verified non-functional hint bit"),
+     F("retire", 52, doc="early helper-lane retirement when no derivatives"),
      family="varying", doc="perspective-correct varying interpolation")
 form("iter_flat", 8, "27 00 04 00 11 00 a6 42",
      DST, F("coef", 44, 45, 46, 47, 24, 26, 31), F("slot", 40, 41, 42),
+     F("dst_cache", 37), F("retire", 52),
      family="varying", doc="flat varying load (3 words)")
 form("interpolation_position", 10, "27 00 04 1a 2a 00 ab 02 00 00",
      DST, WAIT6, F("src", 9, 29, 30, 31, 47, 64, 65), F("sample", 73), F("src_rel", 21),
      family="varying")
 form("vary_store", 8, "35 00 33 00 24 00 a0 02",
-     WAIT6, F("slot", 8, 9, 27, 28, 25, 24, 31, 29),
+     WAIT8, F("slot", 8, 9, 27, 28, 25, 24, 31, 29),
      F("pub", 59, 60, 61, 62, 35, 36, 39, 40),
+     F("hint19", 19, doc="hardware-verified non-functional hint"),
+     F("hint20", 20, doc="hardware-verified non-functional hint"),
+     F("hint46", 46, doc="hardware-verified non-functional hint"),
+     F("hint47", 47, doc="hardware-verified non-functional hint"),
      family="varying", doc="vertex output store from publication")
 form("zs_emit", 8, "25 00 12 00 20 00 a0 02",
      WAIT8, F("depth_stencil", 18), F("stencil", 24), F("both", 23),
@@ -392,6 +432,8 @@ form("zs_emit", 8, "25 00 12 00 20 00 a0 02",
 form("tile_store", 14, "27 00 05 02 21 01 ad 02 00 00 61 00 00 00",
      DST, WAIT8, F("off", 65, 67, 68, 69, 70), F("smask", 8, 9, 66, 35, 76, 31, 87, 88),
      F("smask_imm", 91), F("smask_b92", 92), F("src_rel", 80),
+     F("hint90", 90, doc="hardware-verified non-functional hint"),
+     F("hint94", 94, doc="hardware-verified non-functional hint"),
      family="tile")
 form("tile_load", 14, "27 00 05 02 01 80 bc 02 00 00 40 00 20 00",
      DST, WAIT8, F("off", 65, 67, 68, 69, 70), F("smask", 8, 9, 66, 98, 76, 31, 87, 88),
@@ -422,7 +464,8 @@ form("pack_rgb10a2", 16, "27 00 00 1a 26 00 ad 02 10 00 21 4c 00 20 00 00",
 form("pack_rg11b10f", 16, "27 00 00 1a 26 00 ad 02 10 00 21 48 00 30 23 00",
      *_PF_COMMON, family="alu", doc="R11G11B10_FLOAT pack")
 form("cube", 14, "27 00 00 00 29 10 a2 02 00 00 00 00 00 c0",
-     DST, WAIT8, F("s0", 65, 74, 75, 76, 96, 97, 99), F("s1", 25, 66, 28, 30, 77, 78, 98),
+     DST, WAIT8, F("dst_cache", 35),
+     F("s0", 65, 74, 75, 76, 96, 97, 99), F("s1", 25, 66, 28, 30, 77, 78, 98),
      F("s2", 9, 47, 27, 29, 31, 70, 71), F("s0_w", 80), F("s1_w", 81), F("s2_w", 82),
      F("s0_rel", 87), F("s1_rel", 86), F("s2_rel", 85),
      F("mode", 45, 73, 79, 83, 84),
@@ -467,6 +510,13 @@ form("fmul_native", 14, "21 00 05 10 22 80 a0 02 18 00 00 00 00 10",
 form("mov_uniform", 8, "23 00 07 02 22 a0 ac 02",
      DST, WAIT8, F("uniform", 9, 27, 28, 29, 30, 31, 48, 49),
      family="alu", doc="GPR = uniform")
+form("pub_mov8", 8, "23 00 07 02 22 80 a4 02",
+     DST, WAIT8, F("src", 9, 27, 28, 29, 30, 31, 48), F("src_cache", 15),
+     F("src_rel", 34), F("slot", 40, 41, 42, doc="producer scoreboard slot"),
+     family="alu", doc="compact 8B publication write: pub = GPR")
+form("pub_zero8", 8, "23 00 06 02 20 80 a0 02",
+     DST, WAIT8, F("slot", 40, 41, 42, doc="producer scoreboard slot"),
+     family="alu", doc="compact 8B publication zero: pub = 0")
 RT_SRC = F("src", 45, 46, 47, 62, 26, 31, 8)
 RT_X = F("x", 85, 87, 88, 89, 90, 91)
 _RT_R1 = (DST, WAIT8, RT_SRC, RT_X, F("d_hi", 24),

@@ -96,6 +96,9 @@ def register(form, F, ones):
     for op, n in ((4, "fadd"), (5, "fmul")):
         b = ones(6, 0, 3, 8, 24) | (op << 16)
         form(f"a9_{n}6", 6, b, *F2, W45, family="alu", doc=n)
+        form(f"a9_{n}_export6", 6, b | (1 << 38),
+             F("dst_w32", 3), DST_S2, DST_C, *S2A, *S2B, F("b_neg", 43), W45,
+             family="alu", doc=f"{n} compact 6B publication export")
         form(f"a9_{n}8", 8, b | (1 << 32), *F2, *F2X, family="alu", doc=n)
         form(f"a9_{n}_export8", 8, b | (1 << 32) | (1 << 38),
              F("dst_w32", 3), F("dst", 4, 5, 6, 7, 22, 23, 44, 50), DST_C,
@@ -110,11 +113,12 @@ def register(form, F, ones):
         form(f"a9_h{n[1:]}10", 10, hb | (2 << 32), *F2, *F2X, F("a_abs", 64), F("b_abs", 65),
              family="alu", doc=f"fp16 h{n[1:]}")
     form("a9_fmul_project8", 8, ones(8, 0, 3, 8, 24) | (7 << 16),
-         F("dst", 4, 5, 6, 7, 22, 23, 60), DST_C,
+         F("dst_w32", 3), F("dst", 4, 5, 6, 7, 22, 23, 60), DST_C,
          F("a_w32", 8), F("a", *R6(9), 56), F("a_cache", 15), F("a_discard", 19),
          F("a_uniform", 39),
          F("b_w32", 24), F("b", *R6(25), 58), F("b_cache", 31), F("b_discard", 20),
          F("imm", *range(40, 48), doc="varying component index"),
+         F("dst_hi16", 50, doc="high half destination when dst_w32 = 0"),
          F("pub_export", 54, doc="set by Metal for direct publication export"),
          family="alu", doc="perspective-divide multiply (FMUL_PROJECT)")
 
@@ -160,5 +164,6 @@ def register(form, F, ones):
     form("a9_ffma10", 10, fb | (2 << 32) | (1 << 49), *FMA, F("c_bf16", 34), F("dst_bf16", 70),
          F("a_bf16", 71), F("b_bf16", 72), F("sat", 73), WM61,
          family="alu", doc="d = a * b + c")
-    form("a9_ffma12", 12, fb | (3 << 32) | (1 << 49), *FMA, F("sat", 73), F("a_abs", 80), F("b_abs", 81),
+    form("a9_ffma12", 12, fb | (3 << 32) | (1 << 49), *FMA, F("pub_export", 54),
+         F("sat", 73), F("a_abs", 80), F("b_abs", 81),
          WM61, family="alu", doc="d = a * b + c")
