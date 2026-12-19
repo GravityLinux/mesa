@@ -67,6 +67,14 @@ agx_arch_has_f16_add_reduce(enum agx_arch arch)
    return arch != AGX_ARCH_APPLE10;
 }
 
+/* Apple10 drops operand B of Apple9-form fp16 ALU ops whose sources carry
+ * the extended-form abs bits, so keep fp16 fabs as a separate IAND there. */
+static inline bool
+agx_arch_has_f16_abs_modifier(enum agx_arch arch)
+{
+   return arch != AGX_ARCH_APPLE10;
+}
+
 static inline unsigned
 agx_arch_uniform_word_count(enum agx_arch arch)
 {

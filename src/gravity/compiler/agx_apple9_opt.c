@@ -361,6 +361,9 @@ select_float_sources(struct agx_apple9_vir_instr *I, enum agx_arch arch,
             break;
          if (minmax && producer->op == AGX_APPLE9_VIR_IAND)
             break;
+         if (half && producer->op == AGX_APPLE9_VIR_IAND &&
+             !agx_arch_has_f16_abs_modifier(arch))
+            break;
          /* Compose modifiers from the outside in. Absolute value discards
           * any negation inside it, but keeps an outer negation. */
          if (producer->op == AGX_APPLE9_VIR_IAND)
