@@ -241,11 +241,10 @@ hk_can_compress(const struct agx_device *dev, VkFormat format, unsigned plane,
    if (dev->debug & AGX_DBG_NOCOMPRESS)
       return false;
 
-   /* G17G: the decompression meta kernel addresses its PBE relative to
-    * shader_base, outside the 2^16-entry window G17G image stores reach
-    * from u2:u3 (now the device PBE heap), and lossless compression is
-    * otherwise unqualified on M5 silicon. HK_G17G_COMPRESS=1 opts in. */
-   if (agx_is_apple10(dev) && !debug_get_bool_option("HK_G17G_COMPRESS", false))
+   /* G17G misreads tiles whose metadata the driver sets to the 8bpp
+    * uncompressed mode (cleared R8 images read back that mode byte), so keep
+    * 8bpp formats, including the S8 stencil plane, uncompressed. */
+   if (agx_is_apple10(dev) && vk_format_get_blocksize(format) == 1)
       return false;
 
    /* TODO: Handle compression with sparse. This should be doable but it's a bit
