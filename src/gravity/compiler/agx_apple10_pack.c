@@ -88,16 +88,6 @@ struct apple10_operand {
    bool half, high, sext, release, cache;
 };
 
-static bool
-apple10_rcache_enabled(void)
-{
-   const char *env = getenv("AGX_APPLE10_RCACHE");
-   if (!env || !env[0])
-      return true;
-   return strcmp(env, "0") != 0 && strcmp(env, "off") != 0 &&
-          strcmp(env, "false") != 0;
-}
-
 static inline bool
 put_alu_wait_mask(uint8_t *bytes, uint8_t wait_mask, bool wait_slot7)
 {
@@ -386,7 +376,7 @@ pack_add(uint8_t *bytes, bool subtract, unsigned dst, bool dst_cache,
    if (!set_dst(bytes, dst) || !set_a(bytes, FAMILY_ADD, a) ||
        !set_b(bytes, FAMILY_ADD, subtract, b))
       return false;
-   if (!subtract && apple10_rcache_enabled()) {
+   if (!subtract) {
       A10_PUT(bytes, iadd, dst_cache, dst_cache);
       A10_PUT(bytes, iadd, a_cache, !a_alt && !a->release && a->cache);
       A10_PUT(bytes, iadd, b_cache, !b_alt && !b->release && b->cache);
@@ -620,7 +610,7 @@ pack_special(const struct agx_apple9_vir_instr *I, unsigned dst,
    put_bit(bytes, d.sat, I->saturate);
    if (d.op == 0xa0)
       put_field(bytes, agx_apple10_fround_round, 2, round);
-   if (d.op == 0xa1 && apple10_rcache_enabled()) {
+   if (d.op == 0xa1) {
       A10_PUT(bytes, frcp, dst_cache, I->dst.cache);
       A10_PUT(bytes, frcp, src_cache, !src->release && src->cache);
    }
@@ -768,10 +758,8 @@ pack_int_to_float(const struct agx_apple9_vir_instr *I, unsigned dst,
    put_bit(bytes, 68, 0);
    put_bit(bytes, 70, is_signed);
    put_bit(bytes, 69, src->release);
-   if (apple10_rcache_enabled()) {
-      A10_PUT(bytes, i2f, dst_cache, I->dst.cache);
-      A10_PUT(bytes, i2f, src_cache, !src->release && src->cache);
-   }
+   A10_PUT(bytes, i2f, dst_cache, I->dst.cache);
+   A10_PUT(bytes, i2f, src_cache, !src->release && src->cache);
    return true;
 }
 
@@ -941,21 +929,7 @@ pack_control(const struct agx_apple9_vir_instr *I, uint8_t *bytes,
  * bit 17) across 8/16/32-bit x 1/2/3/4 components.
  *
  * Zero-offset accesses use the compact 8B (bit 63 = 0) and 10B (bit 63 = 1,
- * bit 64 = 0) forms. AGX_APPLE10_COMPACT_MEM=off forces 14B, =store limits
- * compact forms to stores. */
-static unsigned
-apple10_compact_mem_mode(void)
-{
-   const char *env = getenv("AGX_APPLE10_COMPACT_MEM");
-   if (!env || !env[0])
-      return 2;
-   if (!strcmp(env, "0") || !strcmp(env, "off") || !strcmp(env, "false"))
-      return 0;
-   if (!strcmp(env, "store") || !strcmp(env, "stores"))
-      return 1;
-   return 2;
-}
-
+ * bit 64 = 0) forms. */
 static bool
 pack_memory_unified(const struct agx_apple9_vir_instr *I, uint8_t *bytes,
                     unsigned *length_out)
@@ -1106,9 +1080,7 @@ pack_memory_unified(const struct agx_apple9_vir_instr *I, uint8_t *bytes,
       return false;
    const unsigned wait_code = I->wait_mask ? (unsigned)ffs(I->wait_mask) : 0u;
 
-   const unsigned compact_mode = apple10_compact_mem_mode();
-   const bool allow_compact =
-      offset == 0 && (load ? (compact_mode >= 2) : (compact_mode >= 1));
+   const bool allow_compact = offset == 0;
    const bool use_8b = allow_compact && bits != 8 && scale_code[shift] < 4u;
    const bool use_10b = allow_compact && !use_8b;
    const unsigned length =
@@ -1771,8 +1743,7 @@ pack_interpolation(const struct agx_apple9_vir_instr *I,
          return false;
       memcpy(bytes, agx_apple10_iter_init, AGX_APPLE10_ITER_LENGTH);
       put_field(bytes, dst_bits, 7, dst);
-      if (apple10_rcache_enabled())
-         A10_PUT(bytes, iter, dst_cache, I->dst.cache);
+      A10_PUT(bytes, iter, dst_cache, I->dst.cache);
       put_field(bytes, iter_coef_bits, 7, I->immediate);
       put_bit(bytes, 73, !at);
       if (at) {
@@ -2425,8 +2396,7 @@ pack_float2_native(const struct agx_apple9_vir_instr *I, unsigned dst,
       put_bit(bytes, 76, I->saturate);
    }
    put_field(bytes, dst_bits, 7, dst);
-   if (apple10_rcache_enabled())
-      A10_PUT(bytes, fadd_native, dst_cache, I->dst.cache);
+   A10_PUT(bytes, fadd_native, dst_cache, I->dst.cache);
    return true;
 }
 
@@ -2508,8 +2478,7 @@ pack_ior_uniform(const struct agx_apple9_vir_instr *I,
       uint8_t bytes[AGX_APPLE10_A9_MOV4_UNIFORM_LENGTH];
       memcpy(bytes, agx_apple10_a9_mov4_uniform_init, sizeof(bytes));
       A10_PUT(bytes, a9_mov4_uniform, dst, I->dst.value);
-      if (apple10_rcache_enabled())
-         A10_PUT(bytes, a9_mov4_uniform, dst_cache, I->dst.cache);
+      A10_PUT(bytes, a9_mov4_uniform, dst_cache, I->dst.cache);
       A10_PUT(bytes, a9_mov4_uniform, src, I->immediate);
       A10_PUT(bytes, a9_mov4_uniform, wait, wait_code);
       emit(packed, bytes, sizeof(bytes));
@@ -3211,8 +3180,7 @@ agx_apple10_pack(const struct agx_apple9_vir_instr *I,
          A10_PUT(bytes, a9_mov4, dst, uniform);
          A10_PUT(bytes, a9_mov4, dst_uniform, 1);
          A10_PUT(bytes, a9_mov4, src, src);
-         if (apple10_rcache_enabled())
-            A10_PUT(bytes, a9_mov4, src_cache, !release && a9_src_at(I, 0).cache);
+         A10_PUT(bytes, a9_mov4, src_cache, !release && a9_src_at(I, 0).cache);
          A10_PUT(bytes, a9_mov4, src_discard, release);
          A10_PUT(bytes, a9_mov4, wait, wait_code);
          emit(packed, bytes, AGX_APPLE10_A9_MOV4_LENGTH);

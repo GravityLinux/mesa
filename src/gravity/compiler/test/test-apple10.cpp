@@ -85,29 +85,6 @@ gpr(uint32_t r, bool kill = false, bool cache = false)
    return s;
 }
 
-struct scoped_env {
-   std::string name, saved;
-   bool had;
-   scoped_env(const char *n, const char *v) : name(n)
-   {
-      const char *s = getenv(n);
-      had = s != nullptr;
-      if (s)
-         saved = s;
-      if (v)
-         setenv(n, v, 1);
-      else
-         unsetenv(n);
-   }
-   ~scoped_env()
-   {
-      if (had)
-         setenv(name.c_str(), saved.c_str(), 1);
-      else
-         unsetenv(name.c_str());
-   }
-};
-
 static nir_builder
 apple10_compute_builder(const char *name)
 {
@@ -379,12 +356,11 @@ TEST(Apple10Packer, Native16And8BitConversions)
    }
 }
 
-/* Unified 14-byte Apple10 memory across device/shared/private, 8/16/32b x 1..4,
- * plus 1-word and 2-word G17G setup table loads and 8-byte spill forms. */
+/* Unified Apple10 memory (compact 8B/10B zero-offset and 14B offset forms)
+ * across device/shared/private, 8/16/32b x 1..4, plus 1-word and 2-word G17G
+ * setup table loads and 8-byte spill forms. */
 TEST(Apple10Packer, UnifiedMemorySetupTableAndSpill)
 {
-   scoped_env full_forms("AGX_APPLE10_COMPACT_MEM", "off");
-
    /* Hardware-verified device load: r5 = u2:u3[r3 * 4], index kept, slot 3. */
    agx_apple9_vir_instr dl =
       mk_a10(AGX_APPLE9_VIR_DEVICE_LOAD, a9_dst_gpr(5, 1), {gpr(3, false)}, 1);
@@ -393,11 +369,11 @@ TEST(Apple10Packer, UnifiedMemorySetupTableAndSpill)
    dl.u.mem.index_shift = 2;
    dl.u.mem.device_load_index_kind = AGX_APPLE9_DEVICE_LOAD_INDEX_RETAINED_GPR;
    dl.producer_scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_3;
-   EXPECT_EQ(pack_a10(dl), "5f040306100200c0410080000000");
+   EXPECT_EQ(pack_a10(dl), "5f04030610020040");
 
    /* High register device load (r100). */
    dl.dst = a9_dst_gpr(100, 1);
-   EXPECT_EQ(pack_a10(dl), "4f048306101200c0410080000000");
+   EXPECT_EQ(pack_a10(dl), "4f04830610120040");
 
    /* Pointer load: r1..r2 = r20:r21[+20], slot 6. */
    agx_apple9_vir_instr ptr =
@@ -492,6 +468,20 @@ TEST(Apple10Packer, UnifiedMemorySetupTableAndSpill)
          }
       }
       agx_apple9_packed_instruction packed = {};
+      ASSERT_TRUE(agx_apple9_pack_vir_instruction_arch(&I, AGX_ARCH_APPLE10,
+                                                       &packed, nullptr))
+         << "op=" << mc.op << " bits=" << mc.bits << " comps=" << mc.comps;
+      const bool needs_10b =
+         mc.bits == 8 || (mc.bits == 16 && (!shared || mc.comps == 1));
+      ASSERT_EQ(packed.length, needs_10b ? 10u : 8u);
+      EXPECT_EQ(get_bit(packed.bytes + 4, 1), shared ? 1u : 0u);
+      EXPECT_EQ(get_bit(packed.bytes + 4, 17), shared ? 0u : 1u);
+
+      /* Nonzero offset selects the 14-byte form. */
+      if (shared)
+         I.u.mem.offset = 4;
+      else
+         I.immediate = 1;
       ASSERT_TRUE(agx_apple9_pack_vir_instruction_arch(&I, AGX_ARCH_APPLE10,
                                                        &packed, nullptr))
          << "op=" << mc.op << " bits=" << mc.bits << " comps=" << mc.comps;
@@ -2434,15 +2424,7 @@ TEST(Apple10Packer, CompactMemoryVaryStoreWait5AndShortUniform)
    ASSERT_TRUE(agx_apple10_decode(packed.bytes, packed.length, packed.length, &d));
    EXPECT_STREQ(agx_apple10_forms[d.form].name, "mov_uniform");
 
-   /* Compact 8B / 10B zero-offset memory forms gated by AGX_APPLE10_COMPACT_MEM. */
-   const char *saved = getenv("AGX_APPLE10_COMPACT_MEM");
-   std::string saved_str = saved ? saved : "";
-   auto restore_env = [&]() {
-      if (saved)
-         setenv("AGX_APPLE10_COMPACT_MEM", saved_str.c_str(), 1);
-      else
-         unsetenv("AGX_APPLE10_COMPACT_MEM");
-   };
+   /* Compact 8B / 10B zero-offset memory forms. */
 
    /* 32-bit zero-offset device store -> 8B mem_store8 matching Metal alu1/add_rr. */
    agx_apple9_vir_instr st32 =
@@ -2461,7 +2443,7 @@ TEST(Apple10Packer, CompactMemoryVaryStoreWait5AndShortUniform)
    st16.u.mem.components = 1;
    st16.u.mem.index_shift = 1;
 
-   /* 32-bit zero-offset device load -> 8B mem_load8 (with mode=all). */
+   /* 32-bit zero-offset device load -> 8B mem_load8. */
    agx_apple9_vir_instr ld32 =
       mk_a10(AGX_APPLE9_VIR_DEVICE_LOAD, a9_dst_gpr(0, 1), {gpr(1, false)}, 2);
    ld32.u.mem.bits = 32;
@@ -2470,17 +2452,9 @@ TEST(Apple10Packer, CompactMemoryVaryStoreWait5AndShortUniform)
    ld32.u.mem.device_load_index_kind = AGX_APPLE9_DEVICE_LOAD_INDEX_RETAINED_GPR;
    ld32.producer_scoreboard_slot = AGX_APPLE9_SCOREBOARD_SLOT_2;
 
-   unsetenv("AGX_APPLE10_COMPACT_MEM");
-   EXPECT_EQ(pack_a10(st32), "0f00030201061040");
-   EXPECT_EQ(pack_a10(ld32).size(), 16u); /* compact forms by default */
-
-   setenv("AGX_APPLE10_COMPACT_MEM", "store", 1);
    EXPECT_EQ(pack_a10(st32), "0f00030201061040");
    EXPECT_EQ(pack_a10(st16), "17000300010610808000");
-   EXPECT_EQ(pack_a10(ld32).size(), 28u); /* 14B load under mode=store */
-
-   setenv("AGX_APPLE10_COMPACT_MEM", "all", 1);
-   EXPECT_EQ(pack_a10(ld32).size(), 16u); /* 8B mem_load8 under mode=all */
+   EXPECT_EQ(pack_a10(ld32).size(), 16u);
    ASSERT_TRUE(agx_apple9_pack_vir_instruction_arch(&ld32, AGX_ARCH_APPLE10,
                                                     &packed, nullptr));
    ASSERT_TRUE(agx_apple10_decode(packed.bytes, packed.length, packed.length, &d));
@@ -2490,8 +2464,6 @@ TEST(Apple10Packer, CompactMemoryVaryStoreWait5AndShortUniform)
    /* Nonzero offset always uses 14B form. */
    st32.u.mem.offset = 4;
    EXPECT_EQ(pack_a10(st32).size(), 28u);
-
-   restore_env();
 }
 
 TEST(Apple10Packer, RegisterCacheHints)
@@ -2549,19 +2521,6 @@ TEST(Apple10Packer, RegisterCacheHints)
       mk_a10(AGX_APPLE9_VIR_FMUL, a9_dst_gpr(1, 1), {g2_abs, gpr(3)});
    fmul.dst.cache = 1u;
    check_fields(fmul, "fmul_native", {{"dst_cache", 1}});
-
-   /* AGX_APPLE10_RCACHE=0 suppresses all Apple10 cache hint bits for A/B testing. */
-   const char *saved = getenv("AGX_APPLE10_RCACHE");
-   std::string saved_str = saved ? saved : "";
-   setenv("AGX_APPLE10_RCACHE", "0", 1);
-   check_fields(add, "iadd", {{"dst_cache", 0}, {"a_cache", 0}, {"b_cache", 0}});
-   check_fields(rcp, "frcp", {{"dst_cache", 0}, {"src_cache", 0}});
-   check_fields(i2f, "i2f", {{"dst_cache", 0}, {"src_cache", 0}});
-   check_fields(it, "iter", {{"dst_cache", 0}});
-   if (saved)
-      setenv("AGX_APPLE10_RCACHE", saved_str.c_str(), 1);
-   else
-      unsetenv("AGX_APPLE10_RCACHE");
 }
 
 TEST(Apple10Compiler, UniformCommuteModifiersAndIntPreambleConstants)
@@ -2704,22 +2663,23 @@ TEST(Apple10Packer, SeventhScoreboardSlot)
       return idx >= 0 ? d.values[idx] : ~0u;
    };
 
-   for (const char *mode : {"off", "all"}) {
-      scoped_env mem("AGX_APPLE10_COMPACT_MEM", mode);
+   for (uint32_t offset : {0u, 4u}) {
       agx_apple9_vir_instr ld =
          mk_a10(AGX_APPLE9_VIR_DEVICE_LOAD, a9_dst_gpr(5, 1), {gpr(3, false)}, 1);
       ld.u.mem.bits = 32;
       ld.u.mem.components = 1;
       ld.u.mem.index_shift = 2;
+      ld.u.mem.offset = offset;
       ld.u.mem.device_load_index_kind = AGX_APPLE9_DEVICE_LOAD_INDEX_RETAINED_GPR;
       ld.producer_scoreboard_slot = AGX_APPLE10_SCOREBOARD_SLOT_7;
       ld.wait_mask = 0x40;
       ASSERT_TRUE(agx_apple9_pack_vir_instruction_arch(&ld, AGX_ARCH_APPLE10,
                                                        &packed, nullptr))
-         << mode;
+         << "offset=" << offset;
+      ASSERT_EQ(packed.length, offset == 0 ? 8u : 14u);
       ASSERT_TRUE(agx_apple10_decode(packed.bytes, packed.length, packed.length, &d));
-      EXPECT_EQ(decoded_value("slot"), 6u) << mode;
-      EXPECT_EQ(decoded_value("wait"), 7u) << mode;
+      EXPECT_EQ(decoded_value("slot"), 6u) << "offset=" << offset;
+      EXPECT_EQ(decoded_value("wait"), 7u) << "offset=" << offset;
 
       ld.wait_mask = 0x80;
       EXPECT_FALSE(agx_apple9_pack_vir_instruction_arch(&ld, AGX_ARCH_APPLE10,
